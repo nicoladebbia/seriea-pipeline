@@ -357,7 +357,7 @@ import json as _json
 import tempfile as _tempfile
 
 
-def atomic_write_json(path: Path, data, indent: int = 2, cls=None, encoding: str = "utf-8", **dump_kwargs):
+def atomic_write_json(path: Path, data, indent: int | None = 2, cls=None, encoding: str = "utf-8", **dump_kwargs):
     """Write JSON atomically: write to temp file, then rename.
 
     The ONLY way JSON state files are written in this repo (guard:

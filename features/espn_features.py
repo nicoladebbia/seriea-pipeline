@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -160,9 +160,9 @@ def _sub_involvements(players: pd.DataFrame) -> pd.DataFrame:
     p = players[players["source"].astype(object) == SOURCE]
     subs = p[~p["is_starter"].astype(bool)]
     inv = subs["goals"].fillna(0) + subs["assists"].fillna(0)
-    out = inv.groupby([subs["match_id"].astype("int64"), subs["is_home"].astype(bool)]).sum()
-    out = out.rename("sub_goal_inv").reset_index()
-    return out.rename(columns={"match_id": "event_id"})
+    summed = inv.groupby([subs["match_id"].astype("int64"), subs["is_home"].astype(bool)]).sum()
+    frame = summed.rename("sub_goal_inv").reset_index()
+    return frame.rename(columns={"match_id": "event_id"})
 
 
 def team_match_stats(index: pd.DataFrame, shots: pd.DataFrame | None, players: pd.DataFrame | None) -> pd.DataFrame:
@@ -542,7 +542,7 @@ def squad_features(
     value_cols = ["minutes", "xg_minutes", "xg", "xa", "total_shots", "shots_on_target", "gk_prevented", "gk_matches"]
     histories: dict[int, _History] = {}
     for pid, grp in p.groupby("player_id", sort=False):
-        histories[int(pid)] = _History(
+        histories[int(cast(int, pid))] = _History(
             grp["event_id"].to_numpy(),
             grp["date"].to_numpy(dtype="datetime64[ns]"),
             grp[value_cols].to_numpy(dtype="float64", na_value=np.nan),
@@ -550,7 +550,7 @@ def squad_features(
 
     # per team: its matches in date order and who played in each
     per_event: dict[tuple[str, int], list[tuple[int, float, bool, bool]]] = {}
-    for team, event, pid, minutes, starter, pos in zip(
+    for team, event, pid, played_min, starter, pos in zip(
         p["team"].astype(object),
         p["event_id"],
         p["player_id"].astype("int64"),
@@ -559,7 +559,7 @@ def squad_features(
         p["position"].astype(object),
         strict=True,
     ):
-        per_event.setdefault((team, int(event)), []).append((int(pid), float(minutes), bool(starter), pos == "G"))
+        per_event.setdefault((team, int(event)), []).append((int(pid), float(played_min), bool(starter), pos == "G"))
     team_events: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     firsts = p.groupby(["team", "event_id"])["date"].first().reset_index().sort_values(["team", "date", "event_id"])
     for team, grp in firsts.groupby("team", sort=False):

@@ -371,7 +371,8 @@ def shotmap_stats(shots: pd.DataFrame, calendar: dict[str, list[er.EspnMatch]]) 
         if match is None:
             continue
         # astype(object) first: on a float column where(..., None) keeps NaN.
-        records = group.astype(object).where(group.notna(), None).to_dict("records")
+        boxed = group.astype(object)
+        records = boxed.mask(group.isna(), None).to_dict("records")
         for row in shotmap_stats_rows(records, match):  # type: ignore[arg-type]
             row["source"] = er.SOURCE
             rows.append(row)
