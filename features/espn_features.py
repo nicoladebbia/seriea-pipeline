@@ -5,6 +5,7 @@ Source tables (written by ``scripts/data/build_espn_record.py``):
     data/external/espn/matches.parquet                  one row per finished match, boxscore by side
     data/external/sofascore/all_shots_with_xg.parquet   one row per shot, with our own xG
     data/external/sofascore/player_match_stats.parquet  one row per player who played
+    data/external/espn/players.parquet                  one row per player (birth date)
 
 Three families, every column prefixed ``es_`` (``home_es_*`` / ``away_es_*`` per
 side, bare ``es_*`` for the match):
@@ -48,6 +49,7 @@ SOFA_DIR = DATA_DIR / "external" / "sofascore"
 INDEX_PATH = ESPN_DIR / "matches.parquet"
 SHOTS_PATH = SOFA_DIR / "all_shots_with_xg.parquet"
 PLAYERS_PATH = SOFA_DIR / "player_match_stats.parquet"
+DIRECTORY_PATH = ESPN_DIR / "players.parquet"
 
 SOURCE = "espn"
 
@@ -456,6 +458,7 @@ _SQUAD_COLS = (
     "sq_rotation",
     "sq_continuity",
     "sq_gk_prevented",
+    "sq_age",
 )
 
 
@@ -490,8 +493,30 @@ class _History:
         return np.asarray(self.sums[end] - self.sums[max(0, end - size)])
 
 
-def squad_features(long: pd.DataFrame, players: pd.DataFrame, shots: pd.DataFrame, stats: pd.DataFrame) -> pd.DataFrame:
-    """Per side per row: the recent squad's own per-90 output, rotation and keeper form."""
+def _birth_dates(directory: pd.DataFrame | None) -> dict[int, np.datetime64]:
+    if directory is None or directory.empty or "date_of_birth" not in directory:
+        return {}
+    born = pd.to_datetime(directory["date_of_birth"], errors="coerce")
+    known = born.notna()
+    return dict(
+        zip(
+            directory.loc[known, "player_id"].astype("int64"),
+            born[known].to_numpy(dtype="datetime64[ns]"),
+            strict=True,
+        )
+    )
+
+
+def squad_features(
+    long: pd.DataFrame,
+    players: pd.DataFrame,
+    shots: pd.DataFrame,
+    stats: pd.DataFrame,
+    directory: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Per side per row: the recent squad's own per-90 output, rotation, age and keeper form."""
+    birth = _birth_dates(directory)
+    year = np.timedelta64(int(365.25 * 24 * 3600), "s")
     p = players[players["source"].astype(object) == SOURCE].copy()
     p["event_id"] = p["match_id"].astype("int64")
     p["date"] = pd.to_datetime(p["date"], errors="coerce")
@@ -579,12 +604,17 @@ def squad_features(long: pd.DataFrame, players: pd.DataFrame, shots: pd.DataFram
             continue
         weighted = {"xg": 0.0, "xa": 0.0, "shots": 0.0, "sot": 0.0}
         covered_xg = covered_shots = experience = 0.0
+        age_sum = age_weight = 0.0
         top = np.nan
         for pid, mins in minutes.items():
             weight = 11.0 * mins / total
             hist = histories[pid]
             n_before = hist.before(date, own)
             experience += weight * n_before
+            born = birth.get(pid)
+            if born is not None:
+                age_sum += weight * float((date - born) / year)
+                age_weight += weight
             w = hist.window(n_before, PLAYER_WINDOW)
             played, xg_minutes = w[0], w[1]
             if played >= MIN_PLAYER_MINUTES:
@@ -608,6 +638,9 @@ def squad_features(long: pd.DataFrame, players: pd.DataFrame, shots: pd.DataFram
             out["sq_sot90"][i] = weighted["sot"] * 11.0 / covered_shots
         out["sq_coverage"][i] = covered_xg / 11.0
         out["sq_experience"][i] = experience / 11.0
+        # at least half the recent minutes must have a birth date behind them
+        if age_weight >= 5.5:
+            out["sq_age"][i] = age_sum / age_weight
         out["sq_rotation"][i] = float(len(set().union(*starters)))
         if len(starters) >= 2 and starters[-1]:
             out["sq_continuity"][i] = len(starters[-1] & starters[-2]) / max(len(starters[-1]), 1)
@@ -650,7 +683,7 @@ def _match_level(features: pd.DataFrame) -> pd.DataFrame:
             out[f"es_mix_{stat}_away_{window}"] = away
             out[f"es_mix_{stat}_total_{window}"] = home + away
             out[f"es_mix_{stat}_diff_{window}"] = home - away
-    for stat in ("sq_xg90", "sq_xa90", "sq_shots90", "sq_experience", "sq_gk_prevented"):
+    for stat in ("sq_xg90", "sq_xa90", "sq_shots90", "sq_experience", "sq_gk_prevented", "sq_age"):
         h, a = f"home_es_{stat}", f"away_es_{stat}"
         if h in features and a in features:
             out[f"es_{stat}_diff"] = features[h] - features[a]
@@ -682,7 +715,8 @@ def add_espn_features(matches: pd.DataFrame) -> pd.DataFrame:
     per_side = form_features(long, stats)
     blocks = [_pivot(per_side, base), rating_features(base, events, stats)]
     if players is not None and not players.empty and shots is not None and not shots.empty:
-        blocks.append(_pivot(squad_features(long, players, shots, stats), base))
+        directory = _read(DIRECTORY_PATH, ["player_id", "date_of_birth"])
+        blocks.append(_pivot(squad_features(long, players, shots, stats, directory), base))
     features = pd.concat(blocks, axis=1)
     features = pd.concat([features, _match_level(features)], axis=1)
     log.info(

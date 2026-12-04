@@ -58,6 +58,10 @@ def _load_extra_matches() -> pd.DataFrame:
                     "match_date": pd.to_datetime(date, errors="coerce"),
                     "source": source,
                 })
+    if not records:
+        # no file, or files with no usable row: an empty frame has no
+        # "match_date" column and dropna(subset=...) raised KeyError
+        return pd.DataFrame(columns=["team", "match_date", "source"])
     df = pd.DataFrame(records).dropna(subset=["match_date"])
     return df
 

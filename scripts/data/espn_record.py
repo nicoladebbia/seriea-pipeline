@@ -145,8 +145,26 @@ def _int(value: Any) -> int | None:
         return None
 
 
+def is_league_match(event: dict[str, Any]) -> bool:
+    """False for a play-off filed under the league's slug.
+
+    ESPN lists the 2022-23 relegation play-off (Spezia - Verona, 2023-06-11,
+    ``season.slug == "relegation-playoff"``) in the same feed as the 380 league
+    matches, and under the SAME home/away pairing as the league match of
+    2023-03-05. A calendar keyed on the pairing kept the later one: the play-off
+    replaced the real fixture. Every other slug on record is a league match
+    ("regular-season" in 2022-23, "2023-24-italian-serie-a" and the like in
+    the other seasons, or none), so the test is for the play-off, not for
+    one spelling of "league".
+    """
+    slug = ((event.get("season") or {}).get("slug") or "").strip().lower()
+    return "playoff" not in slug and "play-off" not in slug
+
+
 def match_from_event(event: dict[str, Any], season: str) -> EspnMatch | None:
-    """A scoreboard event -> EspnMatch; None when it is not a usable fixture."""
+    """A scoreboard event -> EspnMatch; None when it is not a usable league fixture."""
+    if not is_league_match(event):
+        return None
     comp = (event.get("competitions") or [{}])[0]
     sides = {c.get("homeAway"): c for c in comp.get("competitors") or []}
     home, away = sides.get("home"), sides.get("away")
@@ -762,7 +780,8 @@ def incident_rows(summary: dict[str, Any], match: EspnMatch) -> list[dict[str, A
         return rows
     ids = athlete_ids(summary)
     for row in rows:
-        row["season"] = match.season
+        # No season column: the table's readers join the season in from the id
+        # mapping, and a second "season" turned that join into season_x / season_y.
         for name_col, id_col in (("player_name", "player_id"), ("player_in_name", "player_in_id")):
             name = row.get(name_col)
             if name and fold(name) in ids:

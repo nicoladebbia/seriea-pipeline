@@ -14,6 +14,9 @@ Reads ``data/external/espn/{scoreboards,summaries}`` (written by
     data/external/sofascore/shotmap_stats.parquet       per-side shot aggregate
     data/external/espn/lineups.parquet                  the whole matchday squad
     data/external/espn/matches.parquet                  one row per finished match (index)
+    data/external/espn/players.parquet                  one row per player: profile + career in the record
+    data/parsed/european_matches.json                   every club's UEFA matches (fixture congestion)
+    data/parsed/coppa_italia_matches.json               every club's Coppa Italia / Supercoppa matches
 
 and fills ``data/parsed/matches.parquet`` (NaN cells only, plus a row for any
 finished match football-data.co.uk has not published yet).
@@ -42,7 +45,7 @@ from typing import Any
 import pandas as pd
 
 from config.settings import DATA_DIR, atomic_write_json, atomic_write_parquet, season_file_suffix
-from scraper.espn_archive import ARCHIVE_DIR, read_gz, summary_path
+from scraper.espn_archive import ARCHIVE_DIR, athlete_path, read_gz, summary_path
 from scripts.data import espn_record as er
 
 log = logging.getLogger(__name__)
@@ -51,6 +54,14 @@ SOFA_DIR = DATA_DIR / "external" / "sofascore"
 MATCHES_PATH = DATA_DIR / "parsed" / "matches.parquet"
 INDEX_PATH = ARCHIVE_DIR / "matches.parquet"
 LINEUPS_PATH = ARCHIVE_DIR / "lineups.parquet"
+PLAYER_DIR_PATH = ARCHIVE_DIR / "players.parquet"
+EUROPEAN_PATH = DATA_DIR / "parsed" / "european_matches.json"
+COPPA_PATH = DATA_DIR / "parsed" / "coppa_italia_matches.json"
+# ESPN competition slug -> which congestion file the match belongs to.
+_DOMESTIC_CUPS = ("ita.coppa_italia", "ita.super_cup")
+
+INCH_CM = 2.54
+POUND_KG = 0.45359237
 
 # table -> (path, how match_id is typed in that table)
 TABLES: dict[str, tuple[Path, type]] = {
@@ -260,6 +271,10 @@ def _merge(path: Path, new_rows: list[dict[str, Any]], replaced: set[int], id_ty
             ids = {id_type(i) for i in replaced}
             is_espn = old["source"].astype(object) == er.SOURCE if "source" in old else False
             old = old[~(old["match_id"].isin(ids) & is_espn)]
+        if old.empty and not new.empty:
+            # Nothing of the old file survives: its columns must not either
+            # (a column the parser no longer writes would live on as all-NaN).
+            return new
         frame = pd.concat([old, new], ignore_index=True) if not new.empty else old
     else:
         frame = new
@@ -361,6 +376,153 @@ def shotmap_stats(shots: pd.DataFrame, calendar: dict[str, list[er.EspnMatch]]) 
             row["source"] = er.SOURCE
             rows.append(row)
     return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# matches outside the league (fixture congestion)
+# ---------------------------------------------------------------------------
+
+
+def cup_matches(root: Path | None = None) -> dict[str, list[dict[str, Any]]]:
+    """{"european": [...], "coppa": [...]} from the archived club calendars.
+
+    One row per match (a tie between two Serie A clubs is listed in both
+    clubs' files and kept once), with canonical team names and the date in
+    Italy. League matches and friendlies are not rows: the league is already
+    the frame the features are built on, and a friendly is not a fixture a
+    squad is rotated for.
+    """
+    from config.team_names import normalize_team
+
+    base = (root or ARCHIVE_DIR) / "schedules"
+    seen: dict[str, dict[str, Any]] = {}
+    kinds: dict[str, str] = {}
+    if not base.exists():
+        return {"european": [], "coppa": []}
+    for file in sorted(base.glob("*/*.json.gz")):
+        try:
+            payload = read_gz(file)
+        except (OSError, ValueError) as exc:
+            log.warning("unreadable schedule %s: %s", file.name, exc)
+            continue
+        for event in payload.get("events") or []:
+            slug = str((event.get("league") or {}).get("slug") or "")
+            kind = "european" if slug.startswith("uefa.") else "coppa" if slug in _DOMESTIC_CUPS else None
+            event_id = str(event.get("id") or "")
+            if kind is None or not event_id or event_id in seen:
+                continue
+            comp = (event.get("competitions") or [{}])[0]
+            status = ((comp.get("status") or {}).get("type")) or {}
+            if not status.get("completed"):
+                continue
+            sides = {c.get("homeAway"): c for c in comp.get("competitors") or []}
+            home, away = sides.get("home"), sides.get("away")
+            try:
+                kickoff = pd.Timestamp(str(event.get("date"))).tz_convert(er.ROME)
+            except (ValueError, TypeError):
+                continue
+            if not home or not away:
+                continue
+            seen[event_id] = {
+                "event_id": event_id,
+                "date": kickoff.date().isoformat(),
+                "home_team": normalize_team((home.get("team") or {}).get("displayName") or ""),
+                "away_team": normalize_team((away.get("team") or {}).get("displayName") or ""),
+                "competition": slug,
+                "source": er.SOURCE,
+            }
+            kinds[event_id] = kind
+    out: dict[str, list[dict[str, Any]]] = {"european": [], "coppa": []}
+    for event_id, row in sorted(seen.items(), key=lambda kv: (kv[1]["date"], kv[0])):
+        out[kinds[event_id]].append(row)
+    return out
+
+
+def write_cup_matches(root: Path | None = None) -> dict[str, int]:
+    """Write the two congestion files; an empty archive leaves existing files alone."""
+    rows = cup_matches(root)
+    if rows["european"]:
+        atomic_write_json(EUROPEAN_PATH, rows["european"], indent=None)
+    if rows["coppa"]:
+        atomic_write_json(COPPA_PATH, rows["coppa"], indent=None)
+    return {kind: len(items) for kind, items in rows.items()}
+
+
+# ---------------------------------------------------------------------------
+# player directory
+# ---------------------------------------------------------------------------
+
+
+def _profile(player_id: int, root: Path | None = None) -> dict[str, Any]:
+    """Birth date, height, weight, country and listed position from the athlete file."""
+    path = athlete_path(player_id, root)
+    empty: dict[str, Any] = {
+        "date_of_birth": None,
+        "height_cm": None,
+        "weight_kg": None,
+        "citizenship": None,
+        "listed_position": None,
+        "has_profile": False,
+    }
+    if not path.exists():
+        return empty
+    try:
+        raw = read_gz(path)
+    except (OSError, ValueError):
+        return empty
+    if (raw.get("_archive") or {}).get("missing"):
+        return empty
+    born = str(raw.get("dateOfBirth") or "")[:10] or None
+    height, weight = raw.get("height"), raw.get("weight")
+    return {
+        "date_of_birth": born,
+        # ESPN writes 0 for "not recorded"
+        "height_cm": round(float(height) * INCH_CM, 1) if height else None,
+        "weight_kg": round(float(weight) * POUND_KG, 1) if weight else None,
+        "citizenship": raw.get("citizenship") or None,
+        "listed_position": er.position_group(((raw.get("position") or {}).get("abbreviation")) or ""),
+        "has_profile": True,
+    }
+
+
+def player_directory(players: pd.DataFrame, lineups: pd.DataFrame, root: Path | None = None) -> pd.DataFrame:
+    """One row per player: who he is and what the record holds of him."""
+    if lineups.empty:
+        return pd.DataFrame()
+    squads = lineups.sort_values("date").groupby("player_id")
+    out = squads.agg(
+        player_name=("player_name", "last"),
+        first_date=("date", "first"),
+        last_date=("date", "last"),
+        last_team=("team", "last"),
+        clubs=("team", "nunique"),
+        squads=("match_id", "nunique"),
+    )
+    if not players.empty:
+        played = players[players["source"].astype(object) == er.SOURCE]
+        sums = {
+            "appearances": ("match_id", "nunique"),
+            "starts": ("is_starter", "sum"),
+            "minutes": ("minutes", "sum"),
+            "goals": ("goals", "sum"),
+            "assists": ("assists", "sum"),
+            "shots": ("total_shots", "sum"),
+            "shots_on_target": ("shots_on_target", "sum"),
+            "yellow_cards": ("yellow_cards", "sum"),
+            "red_cards": ("red_cards", "sum"),
+        }
+        career = played.groupby("player_id").agg(**sums)
+        for col in ("xg", "xa"):
+            if col in played:
+                # min_count=1: a player with no xG on record at all stays NaN, never 0
+                career[col] = pd.to_numeric(played[col], errors="coerce").groupby(played["player_id"]).sum(min_count=1)
+        usual = played.dropna(subset=["position"]).groupby("player_id")["position"].agg(lambda s: s.value_counts().index[0])
+        out = out.join(career, how="left").join(usual.rename("position"), how="left")
+    profiles = pd.DataFrame([{"player_id": int(pid), **_profile(int(pid), root)} for pid in out.index])
+    out = out.reset_index().merge(profiles, on="player_id", how="left")
+    if "position" in out:
+        out["position"] = out["position"].fillna(out["listed_position"])
+    return out.sort_values("player_id").reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
@@ -526,6 +688,10 @@ def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
             int(e): (int(h), int(a))
             for e, h, a in zip(ht["event_id"], ht["home_ht_score"], ht["away_ht_score"], strict=True)
         }
+    directory = player_directory(frames["players"], frames["lineups"], root)
+    if not directory.empty:
+        atomic_write_parquet(PLAYER_DIR_PATH, directory)
+    cups = write_cup_matches(root)
     fixtures = write_fixtures(calendar, half_times)
     ground_truth = update_matches(index, shots_ready) if not index.empty else {}
 
@@ -535,6 +701,9 @@ def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
         "finished": sum(1 for ms in calendar.values() for m in ms if m.status == "finished"),
         "parsed_now": len(pending),
         "rows": {name: int(len(frame)) for name, frame in frames.items()},
+        "cup_matches": cups,
+        "players_known": int(len(directory)),
+        "players_with_profile": int(directory["has_profile"].sum()) if not directory.empty else 0,
         "matches_parquet": ground_truth,
     }
     log.info("ESPN record: %s", json.dumps(report))

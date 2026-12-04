@@ -240,7 +240,9 @@ def test_heal_from_espn_fills_incidents_and_team_stats_only_where_sofascore_left
     ts = int(datetime(2026, 9, 4, 18, 45, tzinfo=timezone.utc).timestamp())
     monkeypatch.setattr(mu, "_load_fixtures", lambda season, league="serie_a": [
         _fx(102, "Genoa", "Como", ts), _fx(101, "Inter", "Napoli", ts + 86400),
-        _fx(103, "Roma", "Atalanta", ts + 10 * 86400)])                  # 103: not kicked off yet
+        # 103 has not kicked off: its time is relative to NOW, because a fixed
+        # date ten days after the others became "played" once the calendar passed it
+        _fx(103, "Roma", "Atalanta", int(datetime.now(timezone.utc).timestamp()) + 10 * 86400)])
     fetched = []
 
     def fake_summary(league, date, home, away):

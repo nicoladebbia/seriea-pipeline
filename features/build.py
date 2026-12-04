@@ -672,6 +672,30 @@ class Step19UnderstatXg(FeaturePlugin):
         return state
 
 
+def _player_table_lacks(*columns: str) -> list[str]:
+    """Columns of ``columns`` the player table on disk does not carry.
+
+    The four steps below were written against Sofascore's 80-column player
+    vocabulary (ratings, passes, duels, carries). The table is now built from
+    ESPN (``scripts/data/build_espn_record.py``), which records 14 stats per
+    player and no rating. Until 2026-12-04 these steps met that table with a
+    KeyError caught as "failed (non-critical)" on every build, a warning that
+    said nothing about why. They now say what is missing and step aside;
+    ``espn_record`` (step 44) is the player/team step for this table. An
+    absent file answers [] so each step keeps its own missing-file message.
+    """
+    path = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
+    if not path.exists():
+        return []
+    try:
+        import pyarrow.parquet as pq
+
+        present = set(pq.read_schema(path).names)
+    except Exception:  # unreadable schema: let the step itself report it
+        return []
+    return [c for c in columns if c not in present]
+
+
 class Step19bSofascore(FeaturePlugin):
     """Step 19b: Sofascore per-match player features (rolling xG, xA, etc.)."""
     name = "sofascore"
@@ -690,6 +714,11 @@ class Step19bSofascore(FeaturePlugin):
     def apply(self, state: FeatureState) -> FeatureState:
         if not HAS_SOFASCORE:
             log.info("Skipping Sofascore features (module not available)")
+            return state
+        _lacks = _player_table_lacks("rating", "accurate_passes")
+        if _lacks:
+            log.info("Skipping Sofascore features: the player table has no %s (not a Sofascore-sourced table)",
+                     ", ".join(_lacks))
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_sofascore_features(state.feature_df)
@@ -735,6 +764,11 @@ class Step19cPlayerDepth(FeaturePlugin):
         if not (HAS_PLAYER_DEPTH and HAS_SOFASCORE):
             log.info("Skipping player depth features (dependencies not available)")
             return state
+        _lacks = _player_table_lacks("rating")
+        if _lacks:
+            log.info("Skipping player depth features: the player table has no %s (not a Sofascore-sourced table)",
+                     ", ".join(_lacks))
+            return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_player_depth_features(state.feature_df)
         log.info("  Player depth added %d new columns",
@@ -758,6 +792,11 @@ class Step19c2LineupXg(FeaturePlugin):
     def apply(self, state: FeatureState) -> FeatureState:
         if not HAS_LINEUP_XG:
             log.info("Skipping lineup xG features (module not available)")
+            return state
+        _lacks = _player_table_lacks("rating")
+        if _lacks:
+            log.info("Skipping lineup xG features: the player table has no %s (not a Sofascore-sourced table)",
+                     ", ".join(_lacks))
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_lineup_xg_features(
@@ -786,6 +825,11 @@ class Step19c3XiQuality(FeaturePlugin):
     def apply(self, state: FeatureState) -> FeatureState:
         if not HAS_XI_QUALITY:
             log.info("Skipping xi_quality features (module not available)")
+            return state
+        _lacks = _player_table_lacks("rating")
+        if _lacks:
+            log.info("Skipping xi_quality features: the player table has no %s (not a Sofascore-sourced table)",
+                     ", ".join(_lacks))
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_xi_quality_features(
@@ -1624,9 +1668,20 @@ def build_features(season: str | None = None) -> pd.DataFrame:
         feature_df = feature_df.sort_values("_sort_date").reset_index(drop=True)
         feature_df.drop(columns=["_sort_date"], inplace=True)
     else:
+        # One league on disk (the Serie A-only build): run it under its own
+        # name, exactly as the multi-league branch does, and write the
+        # per-league file too. goal_process, the dashboard and the health
+        # check read features_{league}.parquet; before this a single-league
+        # build wrote features.parquet only and left them without input.
+        only = str(leagues[0])
         feature_df = _build_features_for_matches(
-            matches, season
+            matches, season, league=only
         )
+        if not feature_df.empty:
+            league_out = features_path(league=only)
+            _atomic_to_parquet(feature_df, league_out)
+            log.info("Per-league features saved: %s (%d rows x %d cols)",
+                     league_out, len(feature_df), len(feature_df.columns))
 
     # Tag columns: mark which are safe for ML input vs metadata/leakage
     ml_cols = get_ml_feature_columns(feature_df)

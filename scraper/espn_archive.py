@@ -20,6 +20,8 @@ Layout under ``data/external/espn/``::
 
     scoreboards/{season}/{yyyymmdd}.json.gz   one per calendar day ESPN lists
     summaries/{season}/{event_id}.json.gz     one per finished match
+    athletes/{player_id}.json.gz              one per player: birth date, height, weight, country
+    schedules/{season}/{team_id}.json.gz      one per club per season: every match in EVERY competition
 
 Etiquette, because this is somebody else's server: one request at a time, a
 fixed pause between requests, and a 403 / 429 ends the run on the spot (a retry
@@ -32,6 +34,8 @@ Usage::
     python -m scraper.espn_archive                      # current season, incremental
     python -m scraper.espn_archive --from 2010-2011     # backfill every season since
     python -m scraper.espn_archive --season 2019-2020   # one season
+    python -m scraper.espn_archive --athletes           # profiles of every player in lineups.parquet
+    python -m scraper.espn_archive --schedules --from 2010-2011   # all-competition club calendars
 """
 
 from __future__ import annotations
@@ -53,6 +57,9 @@ from config.settings import DATA_DIR, get_current_season
 log = logging.getLogger(__name__)
 
 BASE_URL = "https://site.api.espn.com/apis/site/v2/sports/soccer"
+# The athlete record lives on the core API (specimen 2026-12-04, Yann Sommer
+# 93197: dateOfBirth, height in inches, weight in pounds, citizenship, position).
+CORE_URL = "https://sports.core.api.espn.com/v2/sports/soccer/leagues"
 LEAGUE_SLUGS = {"serie_a": "ita.1"}
 ARCHIVE_DIR = DATA_DIR / "external" / "espn"
 
@@ -69,6 +76,9 @@ DROPPED_KEYS = ("news", "videos", "article", "broadcasts")
 SETTLE_HOURS = 12
 # A cached future day is re-listed after this long (kickoff times move).
 FUTURE_DAY_TTL_H = 24
+# The season being played: a club's all-competition calendar is re-listed
+# after this long (cup draws and European fixtures are added as they are made).
+SCHEDULE_TTL_H = 24
 
 
 class EspnRefused(RuntimeError):
@@ -94,6 +104,14 @@ def scoreboard_path(season: str, day: str, root: Path | None = None) -> Path:
 
 def summary_path(season: str, event_id: str, root: Path | None = None) -> Path:
     return (root or ARCHIVE_DIR) / "summaries" / season / f"{event_id}.json.gz"
+
+
+def schedule_path(season: str, team_id: int | str, root: Path | None = None) -> Path:
+    return (root or ARCHIVE_DIR) / "schedules" / season / f"{team_id}.json.gz"
+
+
+def athlete_path(player_id: int | str, root: Path | None = None) -> Path:
+    return (root or ARCHIVE_DIR) / "athletes" / f"{player_id}.json.gz"
 
 
 def read_gz(path: Path) -> dict[str, Any]:
@@ -125,9 +143,9 @@ class EspnClient:
         if wait > 0:
             time.sleep(wait)
 
-    def get(self, path: str, params: dict[str, str]) -> dict[str, Any] | None:
+    def get(self, path: str, params: dict[str, str], base: str = BASE_URL) -> dict[str, Any] | None:
         """JSON for one endpoint; None when ESPN says the resource does not exist."""
-        url = f"{BASE_URL}/{path}"
+        url = f"{base}/{path}"
         last_error = ""
         for pause in (0, *RETRY_PAUSES_S):
             if pause:
@@ -290,13 +308,132 @@ def archive(
     return report
 
 
+def archive_athletes(
+    client: EspnClient, player_ids: list[int], league: str = "serie_a", root: Path | None = None
+) -> dict[str, int]:
+    """One profile file per player not yet on disk.
+
+    A profile is fetched once and never again: what it is kept for (birth
+    date, height, country) does not change. A player ESPN has no record for
+    gets a marker file (``_archive.missing``) so he is not asked for on every
+    run.
+    """
+    slug = LEAGUE_SLUGS[league]
+    stats = {"players": len(player_ids), "fetched": 0, "missing": 0}
+    for player_id in sorted(set(player_ids)):
+        target = athlete_path(player_id, root)
+        if target.exists():
+            continue
+        stamp = {"fetched_at": datetime.now(UTC).isoformat(), "player_id": int(player_id)}
+        profile = client.get(f"{slug}/athletes/{player_id}", {}, base=CORE_URL)
+        if profile is None:
+            write_gz(target, {"_archive": {**stamp, "missing": True}})
+            stats["missing"] += 1
+            continue
+        profile["_archive"] = stamp
+        write_gz(target, profile)
+        stats["fetched"] += 1
+        if stats["fetched"] % 500 == 0:
+            log.info("ESPN athletes: %d fetched (%d requests so far)", stats["fetched"], client.requests_made)
+    return stats
+
+
+def season_team_ids(season: str, root: Path | None = None) -> list[str]:
+    """ESPN team ids of the clubs in a season, from the archived league scoreboards."""
+    base = (root or ARCHIVE_DIR) / "scoreboards" / season
+    ids: set[str] = set()
+    if not base.exists():
+        return []
+    for day_file in sorted(base.glob("*.json.gz")):
+        try:
+            board = read_gz(day_file)
+        except (OSError, ValueError):
+            continue
+        for event in board.get("events") or []:
+            for side in ((event.get("competitions") or [{}])[0].get("competitors")) or []:
+                team_id = str((side.get("team") or {}).get("id") or "")
+                if team_id:
+                    ids.add(team_id)
+    return sorted(ids)
+
+
+def _schedule_needs_fetch(path: Path, season: str, now: datetime) -> bool:
+    """A finished season's calendar is final; the current one is re-listed daily."""
+    if not path.exists():
+        return True
+    if season != get_current_season():
+        return False
+    try:
+        fetched_raw = (read_gz(path).get("_archive") or {}).get("fetched_at")
+        fetched = datetime.fromisoformat(str(fetched_raw))
+    except (OSError, ValueError, TypeError):
+        return True
+    return (now - fetched) > timedelta(hours=SCHEDULE_TTL_H)
+
+
+def archive_schedules(
+    client: EspnClient, seasons: list[str], root: Path | None = None, now: datetime | None = None
+) -> dict[str, int]:
+    """Every club's calendar across ALL competitions (league, cups, Europe).
+
+    ``soccer/all/teams/{id}/schedule?season=YYYY`` (specimen 2026-12-04, Inter
+    110, season 2024: 38 league, 15 Champions League, 4 Coppa Italia, 2 Super
+    Cup, 5 friendlies) is the one request that says when a club played outside
+    the league, which is what fixture congestion is measured from.
+    """
+    now = now or datetime.now(UTC)
+    stats = {"clubs": 0, "fetched": 0, "missing": 0}
+    for season in sorted(seasons, reverse=True):
+        for team_id in season_team_ids(season, root):
+            stats["clubs"] += 1
+            target = schedule_path(season, team_id, root)
+            if not _schedule_needs_fetch(target, season, now):
+                continue
+            payload = client.get(f"all/teams/{team_id}/schedule", {"season": str(_season_start_year(season))})
+            if payload is None:
+                stats["missing"] += 1
+                continue
+            payload["_archive"] = {"fetched_at": now.isoformat(), "season": season, "team_id": team_id}
+            write_gz(target, payload)
+            stats["fetched"] += 1
+    return stats
+
+
+def _roster_player_ids(root: Path | None = None) -> list[int]:
+    """Every player id in the line-up table the record builder writes."""
+    import pandas as pd
+
+    path = (root or ARCHIVE_DIR) / "lineups.parquet"
+    if not path.exists():
+        return []
+    return sorted({int(p) for p in pd.read_parquet(path, columns=["player_id"])["player_id"].dropna()})
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--season", help="one season, e.g. 2019-2020")
     parser.add_argument("--from", dest="first", help=f"backfill from this season (earliest {FIRST_SEASON})")
     parser.add_argument("--interval", type=float, default=REQUEST_INTERVAL_S, help="seconds between requests")
+    parser.add_argument("--athletes", action="store_true", help="fetch the profile of every player in lineups.parquet")
+    parser.add_argument("--schedules", action="store_true", help="fetch every club's all-competition calendar")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    if args.athletes:
+        ids = _roster_player_ids()
+        if not ids:
+            log.error("no player ids: run scripts.data.build_espn_record first (it writes lineups.parquet)")
+            return 1
+        try:
+            counts = archive_athletes(EspnClient(interval_s=args.interval), ids)
+        except EspnRefused as exc:
+            log.error("ESPN refused the request, run stopped: %s", exc)
+            return 2
+        except EspnUnavailable as exc:
+            log.error("ESPN unavailable, run stopped: %s", exc)
+            return 1
+        log.info("ESPN athletes done: %s", counts)
+        return 0
 
     current = get_current_season()
     if args.season:
@@ -305,6 +442,17 @@ def main() -> int:
         seasons = seasons_between(args.first, current)
     else:
         seasons = [current]
+    if args.schedules:
+        try:
+            counts = archive_schedules(EspnClient(interval_s=args.interval), seasons)
+        except EspnRefused as exc:
+            log.error("ESPN refused the request, run stopped: %s", exc)
+            return 2
+        except EspnUnavailable as exc:
+            log.error("ESPN unavailable, run stopped: %s", exc)
+            return 1
+        log.info("ESPN schedules done: %s", counts)
+        return 0
     try:
         report = archive(seasons, interval_s=args.interval)
     except EspnRefused as exc:
