@@ -21,6 +21,7 @@ This engine combines three prediction approaches for maximum accuracy:
 Expected improvement: 50.8% -> 55%+ accuracy
 """
 
+import importlib.util
 import json
 import logging
 import os
@@ -86,11 +87,14 @@ try:
 except ImportError:
     SENTIMENT_AVAILABLE = False
 
-# Import Phase 5: Deep Learning Models
+# Phase 5: Deep Learning Models. OPTIONAL (the `deep` extra = torch) and only DETECTED
+# here: models.deep_learning, and torch with it, is imported by _init_deep() when the
+# method has weight. Its weight is 0 from every production source, and importing torch
+# into each pipeline process for nothing put its bundled libomp next to the one
+# xgboost/lightgbm load (segfault) — and without torch the import took the engine down.
 try:
-    from models.deep_learning import DeepPredictor
-    DEEP_LEARNING_AVAILABLE = True
-except ImportError:
+    DEEP_LEARNING_AVAILABLE = importlib.util.find_spec("torch") is not None
+except (ImportError, ValueError):
     DEEP_LEARNING_AVAILABLE = False
 
 # Import Phase 6: Calibration Pipeline (Draw Detection, Confidence Filtering, Home Calibration)
@@ -2624,6 +2628,33 @@ class EnsemblePredictor:
             log.debug("Could not load optimized weights: %s", e)
             return None
 
+    def _init_deep(self) -> bool:
+        """Load the deep method if it has weight; True when it joined the ensemble.
+
+        Optional method: it needs torch (the `deep` extra) and trained artifacts under
+        data/models/deep. With weight 0 nothing is imported. Whatever goes wrong, the
+        method is reported unavailable and the other methods carry on.
+        """
+        weight = self.weights.get("deep", 0)
+        if weight <= 0:
+            return False
+        if not DEEP_LEARNING_AVAILABLE:
+            log.warning(
+                "Deep method has weight %.2f but PyTorch is not installed (optional extra: "
+                "uv pip install -e '.[deep]') - method unavailable, the others carry on", weight)
+            return False
+        try:
+            from models.deep_learning import DeepPredictor
+            self.deep_predictor = DeepPredictor()
+            if self.deep_predictor.load():
+                self.available_methods.append("deep")
+                log.info("Deep learning models loaded")
+                return True
+            log.warning("Deep learning models not trained yet")
+        except Exception as e:  # noqa: BLE001 - an optional method never takes the engine down
+            log.warning(f"Deep learning not available: {e}")
+        return False
+
     def initialize(self) -> bool:
         """Initialize all prediction components."""
         success = True
@@ -2705,16 +2736,7 @@ class EnsemblePredictor:
             self.phase4_features.append("sentiment")
 
         # Phase 5: Deep Learning (skip if weight is 0 — saves memory + init time)
-        if DEEP_LEARNING_AVAILABLE and self.weights.get("deep", 0) > 0:
-            try:
-                self.deep_predictor = DeepPredictor()
-                if self.deep_predictor.load():
-                    self.available_methods.append("deep")
-                    log.info("Deep learning models loaded")
-                else:
-                    log.warning("Deep learning models not trained yet")
-            except Exception as e:
-                log.warning(f"Deep learning not available: {e}")
+        self._init_deep()
 
         # Phase 6: Calibration Pipeline (Draw Detection, Confidence Filtering, Home Calibration)
         if CALIBRATION_AVAILABLE:
