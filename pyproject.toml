@@ -1,62 +1,115 @@
+# Single source of truth for what this project needs and how it is checked.
+#
+#   uv venv --python 3.13 .venv
+#   uv pip install -e ".[dev]"                 # dev / test machine: core + web + pytest, ruff, mypy, stubs
+#   uv pip install -e ".[web,ai,scraping]"     # production machine: every launchd job
+#
+# macOS prerequisite (not a Python package): `brew install libomp` — the xgboost and
+# lightgbm wheels load Homebrew's OpenMP runtime.
+#
+# Editable (-e) is the only supported install: the code resolves `data/`, `logs/` and
+# `.env` relative to the checkout (config/settings.py PROJECT_ROOT), so a wheel copied
+# into site-packages would look for its data there.
+
 [project]
 name = "seriea-pipeline"
 version = "1.0.0"
-description = "FBref Serie A scraper and ML feature engineering pipeline"
-requires-python = ">=3.11"
+description = "Serie A prediction and betting-intelligence pipeline"
+# numpy 2.5 (the version that passes today) dropped Python 3.11.
+requires-python = ">=3.12"
+
+# Core = imported at module top level on a live path (launchd jobs, web/app.py, cli.py),
+# or loaded by the daily run / the test suite with no fallback. Lower bounds are the
+# major.minor that passes the suite today (2026-12-04); nothing older has been tried.
 dependencies = [
-    "requests>=2.31",
-    "beautifulsoup4>=4.12",
-    "lxml>=5.0",
-    "pandas>=2.1",
-    "pyarrow>=14.0",
-    "click>=8.1",
-    "python-dateutil>=2.8",
-    "scikit-learn>=1.3",
-    "xgboost>=2.0",
-    "lightgbm>=4.0",
-    "numpy>=1.24",
-    "optuna>=3.4",
-    "scipy>=1.11",
-    "catboost>=1.2",
-    "python-dotenv>=1.0",
-    "google-genai>=1.0",
-    "groq>=0.12",
+    # numerics / storage
+    "numpy>=2.5",
+    # pandas 3 breaks tests/test_transfer_multisource.py::test_merge_flags_and_skips_loan_return_date
+    # (a missing transfer_date comes back as nan; scraper/wiki_transfers.py and the test
+    # expect None). Lift the cap only together with that fix.
+    "pandas>=2.3,<3",
+    "pyarrow>=26.0",            # parquet engine behind every read_parquet / to_parquet
+    "scipy>=1.18",
+    # models
+    "scikit-learn>=1.9",
+    "catboost>=1.2",            # the served models (O/U, 1X2)
+    "xgboost>=3.4",             # ml/models.py fold models (retrain)
+    "lightgbm>=4.7",            # ml/models.py fold models (retrain)
+    "optuna>=5.1",              # ml/tuning.py imports it at module level
+    "joblib>=1.6",              # scripts/prediction/predict_league.py
+    # fetching / parsing
+    "requests>=2.34",
+    "curl-cffi>=0.17",          # Sofascore / ESPN / FotMob clients (browser TLS fingerprint)
+    "beautifulsoup4>=4.15",
+    "lxml>=6.2",                # BeautifulSoup(..., "lxml") and pandas.read_html
+    "openpyxl>=3.1",            # pandas.read_excel in scripts/fantacalcio/import_rosters.py
+    "python-dateutil>=4.0",
+    # config / cli / bot
+    "click>=8.5",
+    "python-dotenv>=1.2",
+    # Not only the dashboard: scripts/pipeline/telegram_bot.py (a launchd job) imports
+    # web.advisor at module level, and web/advisor.py imports flask at module level.
+    "flask>=3.1",
+    # config/bankroll.yaml: without PyYAML scripts/betting/bankroll_loader.py silently falls
+    # back to hardcoded defaults that lack the three exposure caps.
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
-web = ["flask>=3.0"]
-deep = ["tensorflow>=2.15"]
-scraping = ["selenium>=4.15", "botasaurus>=4.0"]
+# Dashboard extras (web/app.py). flask itself is core (see above); flask-compress is
+# guarded: without it the dashboard serves uncompressed responses.
+web = ["flask-compress>=1.26"]
+# The "deep" ensemble method (models/deep_learning.py). Its ensemble weight is 0 and the
+# engine imports torch only when a weight > 0 is configured, so this is NOT part of any
+# default install (tests/test_optional_torch.py pins both halves). torch bundles its own
+# libomp.dylib, which segfaults next to the Homebrew one xgboost / lightgbm load when both
+# end up in one process — install it only to train the deep model.
+deep = ["torch>=2.15"]
+# LLM SDKs, each imported inside the function that needs it or behind a try/except:
+# Telegram free text + web advisor (anthropic), sentiment (google-genai, groq; off unless
+# RUN_SENTIMENT=1), bet reasoning (openai). anthropic and openai are not in the reference
+# venv, so they carry no tested lower bound.
+ai = ["anthropic", "google-genai>=3.7", "groq>=1.7", "openai"]
+# Browser-driven scrapers, each imported inside the function that needs it: Understat
+# (selenium), FBref (botasaurus), Sofascore ingest (sofascore-wrapper, pulls playwright).
+# Not in the reference venv: the bounds are the previous declaration, untested here.
+scraping = ["selenium>=4.15", "botasaurus>=4.0", "sofascore-wrapper>=1.1"]
+# `scripts/pipeline/scheduler.py` daemon mode only (launchd uses the one-shot modes).
+# The code uses the 3.x API (BlockingScheduler / CronTrigger).
+daemon = ["apscheduler>=3.10,<4"]
+# scripts/analysis/feature_importance_analysis.py (one-shot, guarded).
+analysis = ["shap"]
+dev = [
+    "seriea-pipeline[web]",     # the dashboard as it runs in production (14 test files import web.app)
+    "pytest>=9.2",
+    "ruff>=0.16",
+    "mypy>=2.4",
+    # stubs for the third-party packages the code imports that publish them separately
+    "pandas-stubs>=2.3,<3",
+    "scipy-stubs>=1.18",
+    "types-PyYAML>=6.0",
+    "types-python-dateutil>=2.9",
+]
 
 [project.scripts]
 seriea = "cli:main"
 
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.backends._legacy:_Backend"
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
 
-# =============================================================================
-# Ruff - Fast Python linter and formatter
-# =============================================================================
-[tool.ruff]
-target-version = "py311"
-line-length = 120
+# Flat layout with several top-level packages: name them, or setuptools refuses to guess.
+[tool.setuptools]
+py-modules = ["cli"]
 
-[tool.ruff.lint]
-select = ["E", "F", "W", "B", "I", "UP", "S", "BLE", "DTZ003", "DTZ005"]
-ignore = ["E501", "S101", "B905"]
-# E = pycodestyle errors
-# F = pyflakes (unused imports, undefined names)
-# W = pycodestyle warnings
-# B = flake8-bugbear (common bug patterns)
-# I = isort (import ordering)
-# UP = pyupgrade (modernize syntax for target Python version)
-# S = bandit (security checks)
-# BLE = blind except (bare except: blocks)
-
-[tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101", "DTZ003", "DTZ005"]       # Allow assert in tests
-"scripts/legacy/*" = ["ALL"]  # Ignore legacy scripts
+[tool.setuptools.packages.find]
+where = ["."]
+include = [
+    "config*", "features*", "ml*", "models*", "parser*",
+    "scraper*", "scripts*", "storage*", "web*",
+]
+# scripts/data has no __init__.py (a PEP 420 namespace package) and must still be found.
+namespaces = true
 
 # =============================================================================
 # Pytest configuration
@@ -70,4 +123,403 @@ addopts = "-v --tb=short"
 markers = [
     "integration: marks tests as integration tests (deselect with '-m \"not integration\"')",
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
+]
+
+# =============================================================================
+# Ruff — `ruff check .` exits 0 on this gate
+# =============================================================================
+# ENFORCED repo-wide: every rule of the families in `select` that is not listed under
+# `ignore` or in a per-file entry below. That includes undefined names (F821), bad
+# string formats (F5xx), bare `except:` (E722), mutable default arguments (B006), the
+# naive-datetime rules DTZ003 / DTZ005, and the bandit rules for eval / exec /
+# shell=True / SQL built from strings / requests without a timeout.
+# DEFERRED: the rules under "deferred" in `ignore` (too many violations to fix in one
+# pass) and the per-file entries (a handful of violations each; the rule stays enforced
+# in every other file). Counts are from 2026-12-04, ruff 0.17. To tighten: fix a rule's
+# violations, delete its line, run `ruff check .`.
+# NOT gated: `ruff format --check` (440 of 513 files would be reformatted).
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I", "UP", "S", "BLE", "DTZ003", "DTZ005"]
+# E = pycodestyle errors
+# F = pyflakes (unused imports, undefined names)
+# W = pycodestyle warnings
+# B = flake8-bugbear (common bug patterns)
+# I = isort (import ordering)
+# UP = pyupgrade (modernize syntax for target Python version)
+# S = bandit (security checks)
+# BLE = blind except (bare except: blocks)
+ignore = [
+    # --- off by design ---
+    "E501",    # line length
+    "S101",    # assert
+    "B905",    # zip() without strict=
+    # --- deferred: violations / files on 2026-12-04 ---
+    "UP006",   # 1700 /  97  typing.List / Dict instead of list / dict
+    "BLE001",  #  980 / 135  except Exception
+    "F541",    #  239 /  61  f-string without placeholders
+    "F401",    #  228 / 108  unused import
+    "UP035",   #  218 / 106  deprecated typing import
+    "I001",    #  184 /  95  unsorted imports
+    "UP045",   #  116 /  44  Optional[X] instead of X | None
+    "S110",    #  113 /  35  try / except / pass
+    "F841",    #  113 /  61  unused local variable
+    "E702",    #  111 /  18  several statements on one line (semicolon)
+    "E402",    #   97 /  43  import not at top of file (sys.path.insert before imports)
+    "E741",    #   97 /  19  ambiguous variable name (l, O, I)
+    "B007",    #   80 /  48  unused loop variable
+    "UP017",   #   69 /  31  timezone.utc instead of datetime.UTC
+    "E701",    #   51 /   9  several statements on one line (colon)
+    "UP037",   #   37 /  11  quoted annotation
+    "B023",    #   29 /  13  closure captures a loop variable
+    "E712",    #   23 /  10  comparison to True / False
+    "S301",    #   19 /  15  pickle
+    "S603",    #   19 /  10  subprocess call
+    "S112",    #   13 /  10  try / except / continue
+    "S324",    #    9 /   8  md5 / sha1
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "DTZ003", "DTZ005"]       # Allow assert in tests
+"scripts/legacy/*" = ["ALL"]  # Ignore legacy scripts
+# --- deferred, per file: the rule stays enforced everywhere else ---
+"features/creative_factors.py" = ["UP034"]
+"features/prediction_calibration.py" = ["UP024"]
+"ml/correction_layer.py" = ["UP024"]
+"ml/statistical_validation.py" = ["S607"]
+"scraper/cloudflare_solver.py" = ["UP031"]
+"scraper/xcomp_scraper.py" = ["W293"]
+"scripts/betting/auto_settle.py" = ["UP031"]
+"scripts/betting/bet_journal.py" = ["S607"]
+"scripts/betting/betting_unified.py" = ["S311"]
+"scripts/betting/extended_markets.py" = ["E731"]
+"scripts/betting/fair_odds_tracker.py" = ["UP024"]
+"scripts/data/odds_fetcher.py" = ["W293"]
+"scripts/data/odds_tracker.py" = ["UP034"]
+"scripts/diagnostics/epl_rich_features_test.py" = ["S607"]
+"scripts/diagnostics/paper_trade_draw_boost.py" = ["E401"]
+"scripts/fantacalcio/news.py" = ["S314"]
+"scripts/models/btts_corners_model.py" = ["F601"]       # "Sassuolo" keyed twice in six dicts
+"scripts/models/ml_market_predictions.py" = ["W293"]
+"scripts/models/train_unified.py" = ["F811"]
+"scripts/pipeline/monitor.py" = ["S310"]
+"scripts/pipeline/notify.py" = ["S310", "S607"]
+"scripts/pipeline/run_full_pipeline.py" = ["F823"]      # line 1701: `json` used before a later local import
+"scripts/pipeline/scheduler.py" = ["S607"]
+"scripts/pipeline/telegram_bot.py" = ["F601", "S310"]   # "get_match_context" keyed twice
+"scripts/prediction/comparative_markets.py" = ["F811"]
+"scripts/prediction/player_positions.py" = ["UP024"]
+"scripts/utils/error_handling.py" = ["UP047"]
+"scripts/utils/ledger.py" = ["UP024"]
+"tests/test_fetch_upcoming_matches.py" = ["S105"]
+"tests/test_secret_redaction.py" = ["S105"]
+"web/app.py" = ["E401", "E731", "S104", "S607"]
+
+# =============================================================================
+# Mypy — `mypy .` exits 0 on this gate
+# =============================================================================
+# Every file is checked. Three tiers, all named here:
+#   STRICT   (28 modules, the override marked STRICT): the `--strict` flag set.
+#   DEFAULT  (every module in neither list, 234 files today, and any new file): mypy's
+#            default checks. Bodies of unannotated functions are not checked at this tier.
+#   DEFERRED (209 modules, the last override): errors not reported yet — 2,186 default-level
+#            errors on 2026-12-04 (mypy 2.4.1, pandas-stubs 2.3.3, scipy-stubs 1.18.1).
+# To tighten: fix a module and delete its line from DEFERRED; once it is clean under
+# `mypy --strict`, add it to STRICT. `warn_unused_configs` flags a deferred entry whose
+# module no longer exists.
+[tool.mypy]
+python_version = "3.12"
+warn_unused_configs = true
+warn_redundant_casts = true
+# The per-function "bodies of untyped functions are not checked" note: said once, above.
+disable_error_code = ["annotation-unchecked"]
+
+# Installed, but published without type information. (joblib, anthropic and
+# sofascore_wrapper are imported only by DEFERRED modules today; add their pattern to
+# the matching list when one of those modules leaves DEFERRED.)
+[[tool.mypy.overrides]]
+module = ["sklearn.*", "catboost.*", "pyarrow.*"]
+ignore_missing_imports = true
+
+# Optional extras (deep / ai / scraping / daemon / analysis). Never followed, installed
+# or not, so `mypy .` gives the same answer on a dev machine and on a production one.
+[[tool.mypy.overrides]]
+module = [
+    "torch.*", "selenium.*", "botasaurus.*", "undetected_chromedriver.*",
+    "google.*", "groq.*", "openai.*", "apscheduler.*", "shap.*",
+]
+ignore_missing_imports = true
+follow_imports = "skip"
+
+# STRICT. (`strict = true` is global-only in mypy, hence the flag list.)
+[[tool.mypy.overrides]]
+module = [
+    "config.api_keys",
+    "features.gk_quality",
+    "features.home_away",
+    "features.odds_features",
+    "features.rest_days",
+    "features.rolling",
+    "features.shot_level_xg",
+    "features.situational_xg",
+    "features.sofascore_indices",
+    "features.understat_features",
+    "features.xg_trends",
+    "ml.poisson",
+    "models.schemas",
+    "models.simulator.backtests.odds_fallback",
+    "models.simulator.backtests.report",
+    "models.simulator.backtests.roi_bootstrap",
+    "models.simulator.backtests.stake_policies",
+    "models.simulator.base_rates.corner_rates",
+    "models.simulator.base_rates.lineup_allocator",
+    "models.simulator.base_rates.shot_generator",
+    "scraper.odds",
+    "scripts.betting.verify_invariants",
+    "scripts.diagnostics.validate_walkforward_core",
+    "scripts.fantacalcio.scorer_check",
+    "scripts.utils.json_utils",
+    "scripts.utils.parsing",
+    "scripts.utils.state_backup",
+    "storage.paths",
+]
+disallow_any_generics = true
+disallow_subclassing_any = true
+disallow_untyped_calls = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+disallow_untyped_decorators = true
+warn_unused_ignores = true
+warn_return_any = true
+no_implicit_reexport = true
+strict_equality = true
+extra_checks = true
+
+# DEFERRED. One module per line so a fix is a one-line deletion.
+[[tool.mypy.overrides]]
+ignore_errors = true
+module = [
+    # cli.py: 1 modules, 1 errors
+    "cli",
+    # config: 1 modules, 1 errors
+    "config.managers",
+    # features: 41 modules, 340 errors
+    "features.advanced_player_sofascore",
+    "features.bankroll_manager",
+    "features.base",
+    "features.bookmaker_analysis",
+    "features.build",
+    "features.captain_features",
+    "features.card_timing",
+    "features.congestion",
+    "features.creative_factors",
+    "features.cross_market_analysis",
+    "features.derived",
+    "features.draw_detection",
+    "features.enhanced_momentum",
+    "features.enhanced_weather",
+    "features.european_congestion",
+    "features.fbref_features",
+    "features.formation_analysis",
+    "features.goal_features",
+    "features.h2h",
+    "features.injury_impact",
+    "features.league_position",
+    "features.lineup_stats",
+    "features.lineup_xg",
+    "features.manager",
+    "features.market_intelligence",
+    "features.match_patterns",
+    "features.missing_players",
+    "features.player_depth",
+    "features.player_impact",
+    "features.player_xg_model",
+    "features.prediction_calibration",
+    "features.pressing",
+    "features.referee",
+    "features.sentiment_analysis",
+    "features.sofascore_features",
+    "features.substitution_features",
+    "features.team_aggregates",
+    "features.transfer_impact_analysis",
+    "features.value_betting",
+    "features.venue",
+    "features.xi_quality",
+    # ml: 11 modules, 110 errors
+    "ml.calibration",
+    "ml.correction_layer",
+    "ml.data",
+    "ml.draw_specialist",
+    "ml.ensemble",
+    "ml.evaluation",
+    "ml.feature_selection",
+    "ml.persistence",
+    "ml.training",
+    "ml.tuning",
+    "ml.walkforward_core",
+    # models: 5 modules, 39 errors
+    "models.deep_learning",
+    "models.simulator.backtests.harness",
+    "models.simulator.base_rates.card_rates",
+    "models.simulator.base_rates.player_profiles",
+    "models.simulator.markets",
+    # parser: 4 modules, 34 errors
+    "parser.events",
+    "parser.html_parser",
+    "parser.html_utils",
+    "parser.lineups",
+    # scraper: 18 modules, 91 errors
+    "scraper.espn_lineups",
+    "scraper.fbref_fast",
+    "scraper.fixtures",
+    "scraper.footballdata_lineups",
+    "scraper.historical",
+    "scraper.injuries",
+    "scraper.lineup_fetcher",
+    "scraper.referee",
+    "scraper.sofascore_client",
+    "scraper.sofascore_friendlies",
+    "scraper.sofascore_lineups",
+    "scraper.sofascore_standings",
+    "scraper.transfermarkt",
+    "scraper.understat_scraper",
+    "scraper.upcoming",
+    "scraper.weather",
+    "scraper.wiki_transfers",
+    "scraper.xcomp_scraper",
+    # scripts: 121 modules, 1493 errors
+    "scripts.analysis.backtest_multimarket",
+    "scripts.analysis.backtest_preseason_signal",
+    "scripts.analysis.backtest_unified",
+    "scripts.analysis.calibration_analysis",
+    "scripts.analysis.clv_analysis",
+    "scripts.analysis.data_quality_report",
+    "scripts.analysis.feature_importance_analysis",
+    "scripts.analysis.feedback_analyzer",
+    "scripts.analysis.high_confidence_analyzer",
+    "scripts.analysis.live_reconciliation",
+    "scripts.analysis.performance_dashboard",
+    "scripts.analysis.performance_tracker",
+    "scripts.analysis.player_analyzer",
+    "scripts.analysis.player_data_audit",
+    "scripts.analysis.player_history",
+    "scripts.analysis.roster_reconciliation",
+    "scripts.analysis.train_draw_specialist",
+    "scripts.betting.auto_settle",
+    "scripts.betting.bankroll_loader",
+    "scripts.betting.benchmark_tracker",
+    "scripts.betting.bet_journal",
+    "scripts.betting.betting_unified",
+    "scripts.betting.clv_capture",
+    "scripts.betting.clv_tracker",
+    "scripts.betting.entry_timer",
+    "scripts.betting.extended_markets",
+    "scripts.betting.fair_odds_tracker",
+    "scripts.betting.inplay",
+    "scripts.betting.italian_market_standards",
+    "scripts.betting.ledger",
+    "scripts.betting.live_bet_context",
+    "scripts.betting.market_promotion",
+    "scripts.betting.odds_edge_monitor",
+    "scripts.betting.parlay_generator",
+    "scripts.betting.parlay_tracker",
+    "scripts.betting.picks",
+    "scripts.betting.player_predictions",
+    "scripts.betting.player_prop_odds",
+    "scripts.betting.player_props",
+    "scripts.betting.prop_tracker",
+    "scripts.betting.risk_controls",
+    "scripts.data.backfill_transfer_windows",
+    "scripts.data.build_match_id_mapping",
+    "scripts.data.build_player_metadata",
+    "scripts.data.build_team_rates",
+    "scripts.data.live_espn",
+    "scripts.data.live_monitor",
+    "scripts.data.match_record_chain",
+    "scripts.data.matchday_updater",
+    "scripts.data.odds_fetcher",
+    "scripts.data.refresh_transfers",
+    "scripts.data.results_fetcher",
+    "scripts.data.scrape_epl_match_reports",
+    "scripts.data.scrape_fbref_missing",
+    "scripts.data.scrape_sofascore",
+    "scripts.data.scrape_understat_matches",
+    "scripts.data.substitution_tracker",
+    "scripts.data.transfer_change_detector",
+    "scripts.diagnostics.deep_backtest_1x2",
+    "scripts.diagnostics.deep_backtest_1x2_subset",
+    "scripts.diagnostics.epl_loss_pattern",
+    "scripts.diagnostics.epl_targeted_filter",
+    "scripts.diagnostics.paper_trade_draw_boost",
+    "scripts.diagnostics.subset_alpha_fresh",
+    "scripts.diagnostics.subset_alpha_search",
+    "scripts.fantacalcio.backtest",
+    "scripts.fantacalcio.build_auction_board",
+    "scripts.fantacalcio.build_auction_page",
+    "scripts.fantacalcio.import_rosters",
+    "scripts.fantacalcio.live_scores",
+    "scripts.fantacalcio.pred_ledger",
+    "scripts.fantacalcio.probabili",
+    "scripts.fantacalcio.tracker",
+    "scripts.fantacalcio.trades",
+    "scripts.fantacalcio.voti",
+    "scripts.fantacalcio.xi_advisor",
+    "scripts.models.btts_corners_model",
+    "scripts.models.cards_model",
+    "scripts.models.comprehensive_markets",
+    "scripts.models.goal_process",
+    "scripts.models.handicap_model",
+    "scripts.models.model_challenger",
+    "scripts.models.optimize_unified",
+    "scripts.models.over_under_model",
+    "scripts.models.retrain_draw_detector",
+    "scripts.models.retrain_no_odds_catboost",
+    "scripts.models.train_league",
+    "scripts.models.train_no_odds",
+    "scripts.models.train_over_under",
+    "scripts.models.train_unified",
+    "scripts.models.train_walkforward",
+    "scripts.pipeline.health_check",
+    "scripts.pipeline.learning_loop",
+    "scripts.pipeline.monitor",
+    "scripts.pipeline.notify",
+    "scripts.pipeline.pipeline_state",
+    "scripts.pipeline.refresh_weekly_data",
+    "scripts.pipeline.run_full_pipeline",
+    "scripts.pipeline.scheduler",
+    "scripts.pipeline.telegram_bot",
+    "scripts.pipeline.weekly_retrain",
+    "scripts.prediction.ai_reasoning",
+    "scripts.prediction.best_bets",
+    "scripts.prediction.comparative_markets",
+    "scripts.prediction.component_ledger",
+    "scripts.prediction.current_form_calculator",
+    "scripts.prediction.ensemble_prediction_engine",
+    "scripts.prediction.generate_epl_supplementary",
+    "scripts.prediction.generate_unified_report",
+    "scripts.prediction.h2h_generator",
+    "scripts.prediction.lineup_predictor",
+    "scripts.prediction.match_stats_predictor",
+    "scripts.prediction.player_positions",
+    "scripts.prediction.predict_league",
+    "scripts.prediction.predict_unified",
+    "scripts.prediction.sentiment_analyzer",
+    "scripts.prediction.settle_shadow_log",
+    "scripts.prediction.weather_integration",
+    "scripts.utils.alert_system",
+    "scripts.utils.error_handling",
+    "scripts.utils.logging_config",
+    # tests: 4 modules, 8 errors
+    "tests.test_lineup_preseason",
+    "tests.test_live_loop",
+    "tests.test_live_ping_gate",
+    "tests.test_transfer_multisource",
+    # web: 3 modules, 69 errors
+    "web.advisor",
+    "web.app",
+    "web.match_markets",
 ]

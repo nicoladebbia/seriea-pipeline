@@ -30,16 +30,45 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 
+# torch is an OPTIONAL dependency (the `deep` extra). This module must import cleanly
+# without it: everything that needs torch lives under `if TORCH_AVAILABLE:` below, and
+# asking for one of those names without torch raises ONE clear ImportError (__getattr__).
+# OSError: an installed torch whose native libraries fail to load is just as unusable.
 try:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
     from torch.utils.data import Dataset, DataLoader
     TORCH_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError):
     TORCH_AVAILABLE = False
 
 log = logging.getLogger(__name__)
+
+TORCH_MISSING_MESSAGE = (
+    "PyTorch is not importable, so the deep model cannot be trained or loaded. "
+    "It is an optional extra: uv pip install -e '.[deep]'"
+)
+
+# Names defined only when torch is importable (the `if TORCH_AVAILABLE:` block).
+_TORCH_ONLY = (
+    "LSTMFormModel",
+    "TransformerMatchModel",
+    "SquadInteractionModel",
+    "DeepEnsemble",
+    "MatchSequenceDataset",
+    "DeepModelTrainer",
+)
+
+
+def __getattr__(name: str):
+    """Without torch the guarded classes do not exist; name the reason instead of a bare
+    "cannot import name" (PEP 562: only called for names the module does not define).
+    It is an ImportError so `from models.deep_learning import X` keeps the message —
+    which means `hasattr` raises as well: test TORCH_AVAILABLE instead."""
+    if name in _TORCH_ONLY:
+        raise ImportError(TORCH_MISSING_MESSAGE, name="torch")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # =============================================================================
@@ -367,358 +396,358 @@ if TORCH_AVAILABLE:
             return combined / combined.sum(dim=-1, keepdim=True)
 
 
-# =============================================================================
-# DATA PREPARATION
-# =============================================================================
+    # =============================================================================
+    # DATA PREPARATION
+    # =============================================================================
 
-class MatchSequenceDataset(Dataset):
-    """Dataset for training sequence models."""
+    class MatchSequenceDataset(Dataset):
+        """Dataset for training sequence models."""
 
-    def __init__(
-        self,
-        matches_df,
-        sequence_length: int = 10,
-        features: List[str] = None,
-    ):
-        """Initialize dataset.
+        def __init__(
+            self,
+            matches_df,
+            sequence_length: int = 10,
+            features: List[str] = None,
+        ):
+            """Initialize dataset.
 
-        Args:
-            matches_df: DataFrame with match data
-            sequence_length: Number of historical matches per sample
-            features: Features to extract per match
-        """
-        self.sequence_length = sequence_length
-        self.features = features or [
-            "goals_scored", "goals_conceded", "xg", "xga",
-            "points", "is_home", "shots", "shots_on_target",
-            "possession", "pass_accuracy",
-        ]
+            Args:
+                matches_df: DataFrame with match data
+                sequence_length: Number of historical matches per sample
+                features: Features to extract per match
+            """
+            self.sequence_length = sequence_length
+            self.features = features or [
+                "goals_scored", "goals_conceded", "xg", "xga",
+                "points", "is_home", "shots", "shots_on_target",
+                "possession", "pass_accuracy",
+            ]
 
-        self.samples = []
-        self.labels = []
+            self.samples = []
+            self.labels = []
 
-        self._prepare_data(matches_df)
+            self._prepare_data(matches_df)
 
-    def _prepare_data(self, df):
-        """Prepare sequences from match data."""
-        # Group by team
-        teams = df["home_team"].unique().tolist() + df["away_team"].unique().tolist()
-        teams = list(set(teams))
+        def _prepare_data(self, df):
+            """Prepare sequences from match data."""
+            # Group by team
+            teams = df["home_team"].unique().tolist() + df["away_team"].unique().tolist()
+            teams = list(set(teams))
 
-        for team in teams:
-            team_matches = df[
-                (df["home_team"] == team) | (df["away_team"] == team)
-            ].sort_values("match_date")
+            for team in teams:
+                team_matches = df[
+                    (df["home_team"] == team) | (df["away_team"] == team)
+                ].sort_values("match_date")
 
-            for i in range(self.sequence_length, len(team_matches)):
-                # Get sequence
-                seq_matches = team_matches.iloc[i - self.sequence_length:i]
-                target_match = team_matches.iloc[i]
+                for i in range(self.sequence_length, len(team_matches)):
+                    # Get sequence
+                    seq_matches = team_matches.iloc[i - self.sequence_length:i]
+                    target_match = team_matches.iloc[i]
 
-                # Extract features
-                sequence = self._extract_sequence(seq_matches, team)
-                label = self._get_label(target_match, team)
+                    # Extract features
+                    sequence = self._extract_sequence(seq_matches, team)
+                    label = self._get_label(target_match, team)
 
-                if sequence is not None and label is not None:
-                    self.samples.append(sequence)
-                    self.labels.append(label)
+                    if sequence is not None and label is not None:
+                        self.samples.append(sequence)
+                        self.labels.append(label)
 
-    def _extract_sequence(self, matches, team) -> Optional[np.ndarray]:
-        """Extract feature sequence for a team."""
-        sequence = []
+        def _extract_sequence(self, matches, team) -> Optional[np.ndarray]:
+            """Extract feature sequence for a team."""
+            sequence = []
 
-        for _, match in matches.iterrows():
-            is_home = match["home_team"] == team
-            prefix = "home" if is_home else "away"
-            opp_prefix = "away" if is_home else "home"
+            for _, match in matches.iterrows():
+                is_home = match["home_team"] == team
+                prefix = "home" if is_home else "away"
+                opp_prefix = "away" if is_home else "home"
 
-            features = []
-            for feat in self.features:
-                if feat == "is_home":
-                    val = 1.0 if is_home else 0.0
-                elif feat == "goals_scored":
-                    val = match.get(f"{prefix}_score", 0)
-                    val = float(val) if val is not None and not np.isnan(val) else 0.0
-                elif feat == "goals_conceded":
-                    val = match.get(f"{opp_prefix}_score", 0)
-                    val = float(val) if val is not None and not np.isnan(val) else 0.0
-                elif feat == "xg":
-                    val = match.get(f"{prefix}_us_team_xg", 1.0)
-                    val = float(val) if val is not None and not np.isnan(val) else 1.0
-                elif feat == "xga":
-                    val = match.get(f"{opp_prefix}_us_team_xg", 1.0)
-                    val = float(val) if val is not None and not np.isnan(val) else 1.0
-                elif feat == "points":
-                    home_score = match.get("home_score", 0)
-                    away_score = match.get("away_score", 0)
-                    home_score = float(home_score) if home_score is not None and not np.isnan(home_score) else 0.0
-                    away_score = float(away_score) if away_score is not None and not np.isnan(away_score) else 0.0
-                    if is_home:
-                        val = 3 if home_score > away_score else (1 if home_score == away_score else 0)
+                features = []
+                for feat in self.features:
+                    if feat == "is_home":
+                        val = 1.0 if is_home else 0.0
+                    elif feat == "goals_scored":
+                        val = match.get(f"{prefix}_score", 0)
+                        val = float(val) if val is not None and not np.isnan(val) else 0.0
+                    elif feat == "goals_conceded":
+                        val = match.get(f"{opp_prefix}_score", 0)
+                        val = float(val) if val is not None and not np.isnan(val) else 0.0
+                    elif feat == "xg":
+                        val = match.get(f"{prefix}_us_team_xg", 1.0)
+                        val = float(val) if val is not None and not np.isnan(val) else 1.0
+                    elif feat == "xga":
+                        val = match.get(f"{opp_prefix}_us_team_xg", 1.0)
+                        val = float(val) if val is not None and not np.isnan(val) else 1.0
+                    elif feat == "points":
+                        home_score = match.get("home_score", 0)
+                        away_score = match.get("away_score", 0)
+                        home_score = float(home_score) if home_score is not None and not np.isnan(home_score) else 0.0
+                        away_score = float(away_score) if away_score is not None and not np.isnan(away_score) else 0.0
+                        if is_home:
+                            val = 3 if home_score > away_score else (1 if home_score == away_score else 0)
+                        else:
+                            val = 3 if away_score > home_score else (1 if home_score == away_score else 0)
+                    elif feat == "shots":
+                        val = match.get(f"{prefix}_roll_10_shots_on_target", 10)
+                        val = float(val) if val is not None and not np.isnan(val) else 10.0
+                    elif feat == "shots_on_target":
+                        val = match.get(f"{prefix}_roll_10_shots_on_target", 4)
+                        val = float(val) if val is not None and not np.isnan(val) else 4.0
+                    elif feat == "possession":
+                        val = 50.0  # Default possession
+                    elif feat == "pass_accuracy":
+                        val = 80.0  # Default pass accuracy
                     else:
-                        val = 3 if away_score > home_score else (1 if home_score == away_score else 0)
-                elif feat == "shots":
-                    val = match.get(f"{prefix}_roll_10_shots_on_target", 10)
-                    val = float(val) if val is not None and not np.isnan(val) else 10.0
-                elif feat == "shots_on_target":
-                    val = match.get(f"{prefix}_roll_10_shots_on_target", 4)
-                    val = float(val) if val is not None and not np.isnan(val) else 4.0
-                elif feat == "possession":
-                    val = 50.0  # Default possession
-                elif feat == "pass_accuracy":
-                    val = 80.0  # Default pass accuracy
+                        col = f"{prefix}_{feat}"
+                        val = match.get(col, 0)
+                        val = float(val) if val is not None and not np.isnan(val) else 0.0
+
+                    features.append(val)
+
+                sequence.append(features)
+
+            arr = np.array(sequence, dtype=np.float32)
+            # Replace any remaining NaN/inf with 0
+            arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+            return arr
+
+        def _get_label(self, match, team) -> Optional[int]:
+            """Get outcome label (0=loss, 1=draw, 2=win for team)."""
+            is_home = match["home_team"] == team
+            home_score = match.get("home_score")
+            away_score = match.get("away_score")
+
+            if home_score is None or away_score is None:
+                return None
+
+            if is_home:
+                if home_score > away_score:
+                    return 2  # Win
+                elif home_score == away_score:
+                    return 1  # Draw
                 else:
-                    col = f"{prefix}_{feat}"
-                    val = match.get(col, 0)
-                    val = float(val) if val is not None and not np.isnan(val) else 0.0
-
-                features.append(val)
-
-            sequence.append(features)
-
-        arr = np.array(sequence, dtype=np.float32)
-        # Replace any remaining NaN/inf with 0
-        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-        return arr
-
-    def _get_label(self, match, team) -> Optional[int]:
-        """Get outcome label (0=loss, 1=draw, 2=win for team)."""
-        is_home = match["home_team"] == team
-        home_score = match.get("home_score")
-        away_score = match.get("away_score")
-
-        if home_score is None or away_score is None:
-            return None
-
-        if is_home:
-            if home_score > away_score:
-                return 2  # Win
-            elif home_score == away_score:
-                return 1  # Draw
+                    return 0  # Loss
             else:
-                return 0  # Loss
-        else:
-            if away_score > home_score:
-                return 2
-            elif home_score == away_score:
-                return 1
-            else:
-                return 0
+                if away_score > home_score:
+                    return 2
+                elif home_score == away_score:
+                    return 1
+                else:
+                    return 0
 
-    def __len__(self):
-        return len(self.samples)
+        def __len__(self):
+            return len(self.samples)
 
-    def __getitem__(self, idx):
-        return (
-            torch.tensor(self.samples[idx], dtype=torch.float32),
-            torch.tensor(self.labels[idx], dtype=torch.long),
-        )
+        def __getitem__(self, idx):
+            return (
+                torch.tensor(self.samples[idx], dtype=torch.float32),
+                torch.tensor(self.labels[idx], dtype=torch.long),
+            )
 
 
-# =============================================================================
-# TRAINING
-# =============================================================================
+    # =============================================================================
+    # TRAINING
+    # =============================================================================
 
-class DeepModelTrainer:
-    """Trainer for deep learning models."""
+    class DeepModelTrainer:
+        """Trainer for deep learning models."""
 
-    def __init__(
-        self,
-        model_dir: Path = None,
-        device: str = None,
-    ):
-        if model_dir is None:
-            from config.settings import MODELS_DIR
-            model_dir = MODELS_DIR / "deep"
+        def __init__(
+            self,
+            model_dir: Path = None,
+            device: str = None,
+        ):
+            if model_dir is None:
+                from config.settings import MODELS_DIR
+                model_dir = MODELS_DIR / "deep"
 
-        self.model_dir = Path(model_dir)
-        self.model_dir.mkdir(parents=True, exist_ok=True)
+            self.model_dir = Path(model_dir)
+            self.model_dir.mkdir(parents=True, exist_ok=True)
 
-        if device is None:
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.device = device
+            if device is None:
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+            self.device = device
 
-        # Models
-        self.lstm_model = None
-        self.transformer_model = None
-        self.squad_model = None
-        self.meta_model = None
+            # Models
+            self.lstm_model = None
+            self.transformer_model = None
+            self.squad_model = None
+            self.meta_model = None
 
-    def train_lstm(
-        self,
-        train_loader: DataLoader,
-        val_loader: DataLoader = None,
-        epochs: int = 50,
-        lr: float = 0.001,
-    ) -> Dict:
-        """Train LSTM form model."""
-        log.info("Training LSTM Form Model...")
+        def train_lstm(
+            self,
+            train_loader: DataLoader,
+            val_loader: DataLoader = None,
+            epochs: int = 50,
+            lr: float = 0.001,
+        ) -> Dict:
+            """Train LSTM form model."""
+            log.info("Training LSTM Form Model...")
 
-        model = LSTMFormModel(
-            input_size=10,
-            hidden_size=64,
-            num_layers=2,
-        ).to(self.device)
+            model = LSTMFormModel(
+                input_size=10,
+                hidden_size=64,
+                num_layers=2,
+            ).to(self.device)
 
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, mode='min', patience=5, factor=0.5
-        )
-        criterion = nn.CrossEntropyLoss()
+            optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer, mode='min', patience=5, factor=0.5
+            )
+            criterion = nn.CrossEntropyLoss()
 
-        best_val_loss = float('inf')
-        history = {"train_loss": [], "val_loss": [], "val_acc": []}
+            best_val_loss = float('inf')
+            history = {"train_loss": [], "val_loss": [], "val_acc": []}
 
-        for epoch in range(epochs):
-            # Training
-            model.train()
-            train_loss = 0
-            for batch_x, batch_y in train_loader:
-                batch_x = batch_x.to(self.device)
-                batch_y = batch_y.to(self.device)
+            for epoch in range(epochs):
+                # Training
+                model.train()
+                train_loss = 0
+                for batch_x, batch_y in train_loader:
+                    batch_x = batch_x.to(self.device)
+                    batch_y = batch_y.to(self.device)
 
-                optimizer.zero_grad()
-                outputs = model(batch_x)
-                loss = criterion(outputs, batch_y)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                optimizer.step()
+                    optimizer.zero_grad()
+                    outputs = model(batch_x)
+                    loss = criterion(outputs, batch_y)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    optimizer.step()
 
-                train_loss += loss.item()
+                    train_loss += loss.item()
 
-            train_loss /= len(train_loader)
-            history["train_loss"].append(train_loss)
+                train_loss /= len(train_loader)
+                history["train_loss"].append(train_loss)
 
-            # Validation
-            if val_loader:
-                model.eval()
-                val_loss = 0
-                correct = 0
-                total = 0
+                # Validation
+                if val_loader:
+                    model.eval()
+                    val_loss = 0
+                    correct = 0
+                    total = 0
 
-                with torch.no_grad():
-                    for batch_x, batch_y in val_loader:
-                        batch_x = batch_x.to(self.device)
-                        batch_y = batch_y.to(self.device)
+                    with torch.no_grad():
+                        for batch_x, batch_y in val_loader:
+                            batch_x = batch_x.to(self.device)
+                            batch_y = batch_y.to(self.device)
 
-                        outputs = model(batch_x)
-                        loss = criterion(outputs, batch_y)
-                        val_loss += loss.item()
+                            outputs = model(batch_x)
+                            loss = criterion(outputs, batch_y)
+                            val_loss += loss.item()
 
-                        _, predicted = outputs.max(1)
-                        total += batch_y.size(0)
-                        correct += predicted.eq(batch_y).sum().item()
+                            _, predicted = outputs.max(1)
+                            total += batch_y.size(0)
+                            correct += predicted.eq(batch_y).sum().item()
 
-                val_loss /= len(val_loader)
-                val_acc = correct / total
-                history["val_loss"].append(val_loss)
-                history["val_acc"].append(val_acc)
+                    val_loss /= len(val_loader)
+                    val_acc = correct / total
+                    history["val_loss"].append(val_loss)
+                    history["val_acc"].append(val_acc)
 
-                scheduler.step(val_loss)
+                    scheduler.step(val_loss)
 
-                if val_loss < best_val_loss:
-                    best_val_loss = val_loss
-                    torch.save(model.state_dict(), self.model_dir / "lstm_best.pt")
+                    if val_loss < best_val_loss:
+                        best_val_loss = val_loss
+                        torch.save(model.state_dict(), self.model_dir / "lstm_best.pt")
 
-                if (epoch + 1) % 10 == 0:
-                    log.info(f"Epoch {epoch+1}/{epochs} - Train: {train_loss:.4f}, "
-                             f"Val: {val_loss:.4f}, Acc: {val_acc:.1%}")
+                    if (epoch + 1) % 10 == 0:
+                        log.info(f"Epoch {epoch+1}/{epochs} - Train: {train_loss:.4f}, "
+                                 f"Val: {val_loss:.4f}, Acc: {val_acc:.1%}")
 
-        self.lstm_model = model
-        return history
+            self.lstm_model = model
+            return history
 
-    def train_transformer(
-        self,
-        train_loader: DataLoader,
-        val_loader: DataLoader = None,
-        epochs: int = 50,
-        lr: float = 0.0005,
-    ) -> Dict:
-        """Train Transformer context model."""
-        log.info("Training Transformer Model...")
+        def train_transformer(
+            self,
+            train_loader: DataLoader,
+            val_loader: DataLoader = None,
+            epochs: int = 50,
+            lr: float = 0.0005,
+        ) -> Dict:
+            """Train Transformer context model."""
+            log.info("Training Transformer Model...")
 
-        model = TransformerMatchModel(
-            input_size=10,
-            d_model=64,
-            nhead=4,
-            num_layers=2,
-        ).to(self.device)
+            model = TransformerMatchModel(
+                input_size=10,
+                d_model=64,
+                nhead=4,
+                num_layers=2,
+            ).to(self.device)
 
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs)
-        criterion = nn.CrossEntropyLoss()
+            optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs)
+            criterion = nn.CrossEntropyLoss()
 
-        best_val_loss = float('inf')
-        history = {"train_loss": [], "val_loss": [], "val_acc": []}
+            best_val_loss = float('inf')
+            history = {"train_loss": [], "val_loss": [], "val_acc": []}
 
-        for epoch in range(epochs):
-            model.train()
-            train_loss = 0
+            for epoch in range(epochs):
+                model.train()
+                train_loss = 0
 
-            for batch_x, batch_y in train_loader:
-                batch_x = batch_x.to(self.device)
-                batch_y = batch_y.to(self.device)
+                for batch_x, batch_y in train_loader:
+                    batch_x = batch_x.to(self.device)
+                    batch_y = batch_y.to(self.device)
 
-                optimizer.zero_grad()
-                outputs = model(batch_x)
-                loss = criterion(outputs, batch_y)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                optimizer.step()
+                    optimizer.zero_grad()
+                    outputs = model(batch_x)
+                    loss = criterion(outputs, batch_y)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    optimizer.step()
 
-                train_loss += loss.item()
+                    train_loss += loss.item()
 
-            train_loss /= len(train_loader)
-            history["train_loss"].append(train_loss)
-            scheduler.step()
+                train_loss /= len(train_loader)
+                history["train_loss"].append(train_loss)
+                scheduler.step()
 
-            if val_loader:
-                model.eval()
-                val_loss = 0
-                correct = 0
-                total = 0
+                if val_loader:
+                    model.eval()
+                    val_loss = 0
+                    correct = 0
+                    total = 0
 
-                with torch.no_grad():
-                    for batch_x, batch_y in val_loader:
-                        batch_x = batch_x.to(self.device)
-                        batch_y = batch_y.to(self.device)
+                    with torch.no_grad():
+                        for batch_x, batch_y in val_loader:
+                            batch_x = batch_x.to(self.device)
+                            batch_y = batch_y.to(self.device)
 
-                        outputs = model(batch_x)
-                        loss = criterion(outputs, batch_y)
-                        val_loss += loss.item()
+                            outputs = model(batch_x)
+                            loss = criterion(outputs, batch_y)
+                            val_loss += loss.item()
 
-                        _, predicted = outputs.max(1)
-                        total += batch_y.size(0)
-                        correct += predicted.eq(batch_y).sum().item()
+                            _, predicted = outputs.max(1)
+                            total += batch_y.size(0)
+                            correct += predicted.eq(batch_y).sum().item()
 
-                val_loss /= len(val_loader)
-                val_acc = correct / total
-                history["val_loss"].append(val_loss)
-                history["val_acc"].append(val_acc)
+                    val_loss /= len(val_loader)
+                    val_acc = correct / total
+                    history["val_loss"].append(val_loss)
+                    history["val_acc"].append(val_acc)
 
-                if val_loss < best_val_loss:
-                    best_val_loss = val_loss
-                    torch.save(model.state_dict(), self.model_dir / "transformer_best.pt")
+                    if val_loss < best_val_loss:
+                        best_val_loss = val_loss
+                        torch.save(model.state_dict(), self.model_dir / "transformer_best.pt")
 
-                if (epoch + 1) % 10 == 0:
-                    log.info(f"Epoch {epoch+1}/{epochs} - Train: {train_loss:.4f}, "
-                             f"Val: {val_loss:.4f}, Acc: {val_acc:.1%}")
+                    if (epoch + 1) % 10 == 0:
+                        log.info(f"Epoch {epoch+1}/{epochs} - Train: {train_loss:.4f}, "
+                                 f"Val: {val_loss:.4f}, Acc: {val_acc:.1%}")
 
-        self.transformer_model = model
-        return history
+            self.transformer_model = model
+            return history
 
-    def save_models(self):
-        """Save all trained models."""
-        if self.lstm_model:
-            torch.save(self.lstm_model.state_dict(), self.model_dir / "lstm_final.pt")
-        if self.transformer_model:
-            torch.save(self.transformer_model.state_dict(), self.model_dir / "transformer_final.pt")
-        if self.squad_model:
-            torch.save(self.squad_model.state_dict(), self.model_dir / "squad_final.pt")
-        if self.meta_model:
-            torch.save(self.meta_model.state_dict(), self.model_dir / "meta_final.pt")
+        def save_models(self):
+            """Save all trained models."""
+            if self.lstm_model:
+                torch.save(self.lstm_model.state_dict(), self.model_dir / "lstm_final.pt")
+            if self.transformer_model:
+                torch.save(self.transformer_model.state_dict(), self.model_dir / "transformer_final.pt")
+            if self.squad_model:
+                torch.save(self.squad_model.state_dict(), self.model_dir / "squad_final.pt")
+            if self.meta_model:
+                torch.save(self.meta_model.state_dict(), self.model_dir / "meta_final.pt")
 
-        log.info(f"Models saved to {self.model_dir}")
+            log.info(f"Models saved to {self.model_dir}")
 
 
 # =============================================================================
@@ -743,7 +772,7 @@ class DeepPredictor:
     def load(self) -> bool:
         """Load trained models."""
         if not TORCH_AVAILABLE:
-            log.warning("PyTorch not available")
+            log.warning(TORCH_MISSING_MESSAGE)
             return False
 
         try:
@@ -977,7 +1006,7 @@ if __name__ == "__main__":
     print("=" * 60)
 
     if not TORCH_AVAILABLE:
-        print("PyTorch not installed. Run: pip install torch")
+        print(TORCH_MISSING_MESSAGE)
     else:
         print(f"PyTorch version: {torch.__version__}")
         print(f"CUDA available: {torch.cuda.is_available()}")
