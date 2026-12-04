@@ -168,6 +168,11 @@ try:
 except ImportError:
     HAS_FIRST_HALF_SPLITS = False
 try:
+    from features.espn_features import add_espn_features
+    HAS_ESPN_FEATURES = True
+except ImportError:
+    HAS_ESPN_FEATURES = False
+try:
     from features.european_congestion import add_european_congestion_features
     HAS_EUROPEAN_CONGESTION = True
 except ImportError:
@@ -1288,6 +1293,29 @@ class Step43EuropeanCongestion(FeaturePlugin):
         return state
 
 
+class Step44EspnRecord(FeaturePlugin):
+    """Step 44: form, xG ratings and squad strength from the ESPN match record."""
+    name = "espn_record"
+    version = "1.0"
+    dependencies = []
+    data_inputs = [
+        "data/external/espn/matches.parquet",
+        "data/external/sofascore/all_shots_with_xg.parquet",
+        "data/external/sofascore/player_match_stats.parquet",
+    ]
+    non_critical = True
+
+    def apply(self, state: FeatureState) -> FeatureState:
+        if not HAS_ESPN_FEATURES:
+            log.info("Skipping ESPN record features (module not available)")
+            return state
+        _cols_before = len(state.feature_df.columns)
+        state.feature_df = add_espn_features(state.feature_df)
+        log.info("  Step 44 (espn_record) added %d new columns",
+                 len(state.feature_df.columns) - _cols_before)
+        return state
+
+
 # ────────────────────────────────────────────────────────────────────────────
 #  Pipeline Assembly & Public API
 # ────────────────────────────────────────────────────────────────────────────
@@ -1376,6 +1404,7 @@ def _create_pipeline(league: str | None = None) -> FeaturePipeline:
     pipeline.register(Step41MissingPlayers())
     pipeline.register(Step42FirstHalfSplits())
     pipeline.register(Step43EuropeanCongestion())
+    pipeline.register(Step44EspnRecord())
 
     return pipeline
 

@@ -194,10 +194,23 @@ def referee_from_summary(summary: dict[str, Any] | None) -> str | None:
     ``{"fullName": "Davide Massa", "position": {"name": "Referee"}}`` once the
     match is ``post`` and is EMPTY pre-kickoff. Full names, the same space as
     nine seasons of ``matches.parquet`` ("Davide Massa", not "D Massa").
+
+    Summaries of matches played before 2026-27 use an older shape (archive
+    specimen: Inter 2024-25, ``{"fullName": "Maria Ferrieri Caputi",
+    "order": 1}``): the referee alone, no ``position``. So when NO official
+    carries a position, the one with ``order`` 1 is the referee; a list that
+    names positions and has no "Referee" among them still answers None.
     """
-    for official in ((summary or {}).get("gameInfo") or {}).get("officials") or []:
+    officials = ((summary or {}).get("gameInfo") or {}).get("officials") or []
+    for official in officials:
         role = ((official.get("position") or {}).get("name") or "").strip().lower()
         if role == "referee":
+            name = (official.get("fullName") or official.get("displayName") or "").strip()
+            return name or None
+    if any(official.get("position") for official in officials):
+        return None
+    for official in officials:
+        if official.get("order") == 1:
             name = (official.get("fullName") or official.get("displayName") or "").strip()
             return name or None
     return None
@@ -331,31 +344,49 @@ def incident_rows_from_summary(summary: dict[str, Any] | None, match_id: int) ->
             continue
         is_home = ev.get("is_home")
         row: dict[str, Any] = {
-            "match_id": int(match_id), "incident_type": kind, "incident_class": "",
-            "minute": int(ev.get("minute") or 0), "added_time": int(ev.get("added_time") or 0),
-            "player_name": "", "player_id": "", "is_home": is_home,
-            "player_in_name": None, "player_in_id": None, "card_type": None,
-            "goal_type": None, "assist_player": None, "confirmed": None, "source": "espn",
+            "match_id": int(match_id),
+            "incident_type": kind,
+            "incident_class": "",
+            "minute": int(ev.get("minute") or 0),
+            "added_time": int(ev.get("added_time") or 0),
+            "player_name": "",
+            "player_id": "",
+            "is_home": is_home,
+            "player_in_name": None,
+            "player_in_id": None,
+            "card_type": None,
+            "goal_type": None,
+            "assist_player": None,
+            "confirmed": None,
+            "source": "espn",
         }
         if kind == "goal":
             goal_type = ev.get("goal_type") or "regular"
             if goal_type == "ownGoal" and is_home is not None:
                 row["is_home"] = not is_home
-            row.update(incident_class=goal_type, goal_type=goal_type,
-                       player_name=ev.get("player") or "",
-                       player_id=_pseudo_player_id(ev.get("player") or ""),
-                       assist_player=ev.get("assist") or "")
+            row.update(
+                incident_class=goal_type,
+                goal_type=goal_type,
+                player_name=ev.get("player") or "",
+                player_id=_pseudo_player_id(ev.get("player") or ""),
+                assist_player=ev.get("assist") or "",
+            )
         elif kind == "card":
             card_type = ev.get("card_type") or "yellow"
-            row.update(incident_class=card_type, card_type=card_type,
-                       player_name=ev.get("player") or "",
-                       player_id=_pseudo_player_id(ev.get("player") or ""))
+            row.update(
+                incident_class=card_type,
+                card_type=card_type,
+                player_name=ev.get("player") or "",
+                player_id=_pseudo_player_id(ev.get("player") or ""),
+            )
         else:
-            row.update(incident_class="regular",
-                       player_name=ev.get("player_out") or "",
-                       player_id=_pseudo_player_id(ev.get("player_out") or ""),
-                       player_in_name=ev.get("player_in") or "",
-                       player_in_id=_pseudo_player_id(ev.get("player_in") or ""))
+            row.update(
+                incident_class="regular",
+                player_name=ev.get("player_out") or "",
+                player_id=_pseudo_player_id(ev.get("player_out") or ""),
+                player_in_name=ev.get("player_in") or "",
+                player_in_id=_pseudo_player_id(ev.get("player_in") or ""),
+            )
         rows.append(row)
     return rows
 
@@ -371,7 +402,13 @@ def half_time_from_summary(summary: dict[str, Any] | None) -> tuple[int, int] | 
         parts = []
         for side in (home_side, away_side):
             first = (side.get("linescores") or [])[0]
-            parts.append(int(float(first.get("displayValue") if first.get("displayValue") not in (None, "") else first.get("value"))))
+            parts.append(
+                int(
+                    float(
+                        first.get("displayValue") if first.get("displayValue") not in (None, "") else first.get("value")
+                    )
+                )
+            )
         return parts[0], parts[1]
     except (IndexError, TypeError, ValueError):
         return first_half_from_summary(summary)
@@ -420,9 +457,7 @@ def _parse_key_event(ke: dict[str, Any], home_id: str) -> dict[str, Any] | None:
         base["type"] = "goal"
         base["player"] = _participant(ke, 0)
         base["assist"] = _participant(ke, 1)
-        base["goal_type"] = (
-            "ownGoal" if "own" in slug else "penalty" if "penalty" in slug else "regular"
-        )
+        base["goal_type"] = "ownGoal" if "own" in slug else "penalty" if "penalty" in slug else "regular"
         if base["goal_type"] == "ownGoal" and base["is_home"] is not None:
             # ESPN credits the beneficiary; we store the scorer's side (see docstring)
             base["is_home"] = not base["is_home"]
@@ -515,8 +550,9 @@ def _minutes_played(player: dict[str, Any], events: list[dict[str, Any]], clock_
     return end
 
 
-def parse_rosters(rosters: list[dict[str, Any]], events: list[dict[str, Any]] | None = None,
-                  clock_minute: int | None = None) -> dict[str, list[dict[str, Any]]]:
+def parse_rosters(
+    rosters: list[dict[str, Any]], events: list[dict[str, Any]] | None = None, clock_minute: int | None = None
+) -> dict[str, list[dict[str, Any]]]:
     """live_player_stats for one match: {"home": [...], "away": [...]}."""
     out: dict[str, list[dict[str, Any]]] = {"home": [], "away": []}
     for team in rosters or []:
@@ -602,8 +638,14 @@ def fetch_live_data_for_match(home: str, away: str, date: str | None = None) -> 
         elif derived != score:
             merged = [max(score[0], derived[0]), max(score[1], derived[1])]
             if merged != score:
-                log.info("ESPN header score %s trails goal events %s for %s vs %s — using %s",
-                         score, derived, home, away, merged)
+                log.info(
+                    "ESPN header score %s trails goal events %s for %s vs %s — using %s",
+                    score,
+                    derived,
+                    home,
+                    away,
+                    merged,
+                )
             score = merged
         clock_minute, _ = _minute({"displayValue": clock})
         if state == "post":
