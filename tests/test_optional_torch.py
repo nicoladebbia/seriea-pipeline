@@ -24,6 +24,9 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 
+# find_spec locates torch without importing it into this process.
+TORCH_INSTALLED = importlib.util.find_spec("torch") is not None
+
 # A finder that refuses torch. NOT `sys.modules["torch"] = None`: scipy's array-API
 # helper reads sys.modules["torch"] when the key exists and dies on the None.
 BLOCK_TORCH = """
@@ -43,8 +46,14 @@ sys.meta_path.insert(0, _NoTorch())
 
 
 def _child(code: str, *, block_torch: bool) -> dict:
-    """Run `code` in a fresh interpreter at the repo root; it prints one JSON line last."""
-    script = (BLOCK_TORCH if block_torch else "import sys\n") + textwrap.dedent(code)
+    """Run `code` in a fresh interpreter at the repo root; it prints one JSON line last.
+
+    `block_torch` installs the finder only where torch exists. In a default install
+    (no torch) the child therefore takes the real "not installed" path, not the
+    simulated one.
+    """
+    blocked = block_torch and TORCH_INSTALLED
+    script = (BLOCK_TORCH if blocked else "import sys\n") + textwrap.dedent(code)
     proc = subprocess.run([sys.executable, "-c", script], cwd=REPO, capture_output=True, text=True, timeout=300)
     assert proc.returncode == 0, f"child exited {proc.returncode}:\n{proc.stderr[-3000:]}"
     return json.loads(proc.stdout.strip().splitlines()[-1])
@@ -167,10 +176,7 @@ def test_production_weights_never_import_torch():
     assert out["deep_module_loaded"] is False
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("torch") is None,
-    reason="torch (the optional `deep` extra) is not installed",
-)
+@pytest.mark.skipif(not TORCH_INSTALLED, reason="torch (the optional `deep` extra) is not installed")
 def test_with_torch_every_guarded_class_is_defined_and_runs():
     out = _child(
         """

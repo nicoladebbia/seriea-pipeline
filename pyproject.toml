@@ -1,7 +1,7 @@
 # Single source of truth for what this project needs and how it is checked.
 #
 #   uv venv --python 3.13 .venv
-#   uv pip install -e ".[dev]"                 # dev / test machine: core + dashboard + pytest, ruff, mypy
+#   uv pip install -e ".[dev]"                 # dev / test machine: core + web + pytest, ruff, mypy, stubs
 #   uv pip install -e ".[web,ai,scraping]"     # production machine: every launchd job
 #
 # macOS prerequisite (not a Python package): `brew install libomp` — the xgboost and
@@ -44,17 +44,21 @@ dependencies = [
     "lxml>=6.2",                # BeautifulSoup(..., "lxml") and pandas.read_html
     "openpyxl>=3.1",            # pandas.read_excel in scripts/fantacalcio/import_rosters.py
     "python-dateutil>=4.0",
-    # config / cli
+    # config / cli / bot
     "click>=8.5",
     "python-dotenv>=1.2",
+    # Not only the dashboard: scripts/pipeline/telegram_bot.py (a launchd job) imports
+    # web.advisor at module level, and web/advisor.py imports flask at module level.
+    "flask>=3.1",
     # config/bankroll.yaml: without PyYAML scripts/betting/bankroll_loader.py silently falls
     # back to hardcoded defaults that lack the three exposure caps.
     "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
-# Flask dashboard (web/app.py, web/advisor.py). flask-compress is guarded: no gzip without it.
-web = ["flask>=3.1", "flask-compress>=1.26"]
+# Dashboard extras (web/app.py). flask itself is core (see above); flask-compress is
+# guarded: without it the dashboard serves uncompressed responses.
+web = ["flask-compress>=1.26"]
 # The "deep" ensemble method (models/deep_learning.py). Its ensemble weight is 0 and the
 # engine imports torch only when a weight > 0 is configured, so this is NOT part of any
 # default install (tests/test_optional_torch.py pins both halves). torch bundles its own
@@ -76,7 +80,7 @@ daemon = ["apscheduler>=3.10,<4"]
 # scripts/analysis/feature_importance_analysis.py (one-shot, guarded).
 analysis = ["shap"]
 dev = [
-    "seriea-pipeline[web]",     # 14 test files import web.app / web.advisor
+    "seriea-pipeline[web]",     # the dashboard as it runs in production (14 test files import web.app)
     "pytest>=9.2",
     "ruff>=0.16",
     "mypy>=2.4",

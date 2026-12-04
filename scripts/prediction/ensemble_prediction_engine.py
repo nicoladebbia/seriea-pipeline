@@ -2644,13 +2644,15 @@ class EnsemblePredictor:
                 "uv pip install -e '.[deep]') - method unavailable, the others carry on", weight)
             return False
         try:
-            from models.deep_learning import DeepPredictor
+            from models.deep_learning import TORCH_AVAILABLE, DeepPredictor
             self.deep_predictor = DeepPredictor()
             if self.deep_predictor.load():
                 self.available_methods.append("deep")
                 log.info("Deep learning models loaded")
                 return True
-            log.warning("Deep learning models not trained yet")
+            # installed but not importable: load() has already logged the real reason
+            if TORCH_AVAILABLE:
+                log.warning("Deep learning models not trained yet")
         except Exception as e:  # noqa: BLE001 - an optional method never takes the engine down
             log.warning(f"Deep learning not available: {e}")
         return False

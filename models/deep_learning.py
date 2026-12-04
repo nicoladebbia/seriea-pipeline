@@ -63,7 +63,9 @@ _TORCH_ONLY = (
 
 def __getattr__(name: str):
     """Without torch the guarded classes do not exist; name the reason instead of a bare
-    "cannot import name" (PEP 562: only called for names the module does not define)."""
+    "cannot import name" (PEP 562: only called for names the module does not define).
+    It is an ImportError so `from models.deep_learning import X` keeps the message —
+    which means `hasattr` raises as well: test TORCH_AVAILABLE instead."""
     if name in _TORCH_ONLY:
         raise ImportError(TORCH_MISSING_MESSAGE, name="torch")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
