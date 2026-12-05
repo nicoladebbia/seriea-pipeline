@@ -5364,7 +5364,8 @@ def api_live_props(match_slug):
             card_type = ev.get("card_type", "yellow")
             if player:
                 key = strip_accents(player).lower()
-                event_lookup.setdefault(key, []).append(f"{card_type.capitalize()} card {min_str}")
+                label = {"yellowRed": "Second yellow"}.get(card_type, f"{card_type.capitalize()} card")
+                event_lookup.setdefault(key, []).append(f"{label} {min_str}")
 
     def _get_live_evidence(player_name, market, pstats_data, result):
         """Build human-readable live evidence string."""

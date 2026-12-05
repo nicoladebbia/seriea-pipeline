@@ -41,7 +41,11 @@ Verified on 2026-08/09 specimens (14-day sweep of both leagues):
   goal is stored with ``is_home`` flipped to the scorer's side.
 * ``penalty---scored``: a goal, ``team`` = scoring team. ``penalty---missed``
   is not a goal and is dropped.
-* ``red-card``: ``card_type=red``. VAR incidents are dropped (no slug seen).
+* ``red-card``: ``card_type=red``, and ``yellowRed`` when the event's text
+  opens "Second yellow card to ...": a sending-off for two cautions has the
+  same slug as a straight red and only the wording tells them apart (340 of
+  778 red cards from 2017-18 on, every one with its text). VAR incidents are
+  dropped (no slug seen).
 
 The header score can trail the ``keyEvents`` feed by a tick; ``score`` is
 therefore the per-side max of the header and the score derived from goal
@@ -531,6 +535,11 @@ def _participant(event: dict[str, Any], idx: int) -> str:
     return ""
 
 
+def _is_second_yellow(ke: dict[str, Any]) -> bool:
+    """A sending-off for two cautions, by the event's own wording."""
+    return str(ke.get("text") or "").lstrip().lower().startswith("second yellow")
+
+
 def _parse_key_event(ke: dict[str, Any], home_id: str) -> dict[str, Any] | None:
     slug = ((ke.get("type") or {}).get("type") or "").lower()
     minute, added = _minute(ke.get("clock"))
@@ -553,7 +562,7 @@ def _parse_key_event(ke: dict[str, Any], home_id: str) -> dict[str, Any] | None:
     if "card" in slug:
         base["type"] = "card"
         base["player"] = _participant(ke, 0)
-        if "yellow" in slug and "red" in slug:
+        if "red" in slug and ("yellow" in slug or _is_second_yellow(ke)):
             base["card_type"] = "yellowRed"
         elif "red" in slug:
             base["card_type"] = "red"
@@ -621,7 +630,8 @@ def _minutes_played(player: dict[str, Any], events: list[dict[str, Any]], clock_
     # A sent-off player's clock stops at the card.
     end = clock_minute
     for e in events:
-        if e.get("type") == "card" and e.get("card_type") == "red" and _fold(e.get("player", "")) == me:
+        sent_off = e.get("type") == "card" and e.get("card_type") in ("red", "yellowRed")
+        if sent_off and _fold(e.get("player", "")) == me:
             end = min(end, int(e.get("minute") or clock_minute))
     if player["subbed_in"]:
         for e in events:

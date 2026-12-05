@@ -82,7 +82,7 @@ def _load(key: str) -> tuple[dict, er.EspnMatch]:
     spec = SPECIMENS[key]
     summary = read_gz(FIXTURES / f"archive_summary_{spec['season']}_{spec['event_id']}.json.gz")
     board = read_gz(FIXTURES / f"archive_scoreboard_{spec['season']}_{spec['day']}.json.gz")
-    match = er.match_from_event(board["events"][0], spec["season"])
+    match = er.match_from_event(board["events"][0], str(spec["season"]))
     assert match is not None
     return summary, match
 
@@ -1296,3 +1296,43 @@ def test_a_penalty_against_the_post_is_a_missed_penalty(specimens):
     assert (added["shot_x"], added["shot_y"]) == pytest.approx((11.5, 50.0))
     assert sum(s["is_penalty"] for s in shots) == SPECIMENS["old"]["penalties"] + 1
     assert added["situation"] == "penalty" and added["body_part"] == "right-foot" and added["zone"] is None
+
+
+def _with_the_red_card_reworded(summary: dict, text: str) -> dict:
+    out = copy.deepcopy(summary)
+    card = next(ke for ke in out["keyEvents"] if (ke.get("type") or {}).get("type") == "red-card")
+    card["text"] = text
+    return out
+
+
+def test_a_sending_off_for_two_cautions_is_told_from_a_straight_red_by_the_events_wording(specimens):
+    """ESPN gives both the slug ``red-card``; only the text says "Second yellow
+    card to ...". Every card in the incidents table was "red", so nothing could
+    tell which sendings-off leave the season's caution count alone (340 of the
+    778 red cards from 2017-18 on)."""
+    summary, match, parsed = specimens["new"]
+    straight = next(r for r in parsed["incidents"] if r["incident_type"] == "card" and r["card_type"] != "yellow")
+    assert (straight["player_name"], straight["card_type"]) == ("Kristian Thorstvedt", "red")
+    assert {p["second_yellow"] for p in parsed["players"]} == {0}
+
+    twice = er.parse_summary(
+        _with_the_red_card_reworded(summary, "Second yellow card to Kristian Thorstvedt (Sassuolo) for a bad foul."),
+        match,
+    )
+    card = next(r for r in twice["incidents"] if r["incident_type"] == "card" and r["card_type"] != "yellow")
+    assert (card["player_name"], card["card_type"], card["incident_class"]) == (
+        "Kristian Thorstvedt",
+        "yellowRed",
+        "yellowRed",
+    )
+    flagged = [p["player_name"] for p in twice["players"] if p["second_yellow"]]
+    assert flagged == ["Kristian Thorstvedt"]
+    sent_off = next(p for p in twice["players"] if p["player_name"] == "Kristian Thorstvedt")
+    assert sent_off["minutes"] == 31 and sent_off["red_cards"] == 1  # still a sending-off for the clock
+
+
+def test_with_no_key_events_nobody_can_say_how_a_man_was_sent_off(specimens):
+    summary, match, _ = specimens["new"]
+    bare = copy.deepcopy(summary)
+    bare["keyEvents"] = []
+    assert {p["second_yellow"] for p in er.parse_summary(bare, match)["players"]} == {None}

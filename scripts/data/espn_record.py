@@ -780,11 +780,15 @@ def _minutes(starter: bool, came_on: int | None, went_off: int | None, sent_off:
     return max(1, end - start)
 
 
-def _event_minutes(summary: dict[str, Any]) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
-    """({folded name: minute came on}, {went off}, {sent off}) from the key events."""
+def _event_minutes(
+    summary: dict[str, Any],
+) -> tuple[dict[str, int], dict[str, int], dict[str, int], set[tuple[str, bool | None]]]:
+    """({folded name: minute came on}, {went off}, {sent off}, {(folded name,
+    is_home) sent off for a second yellow}) from the key events."""
     came_on: dict[str, int] = {}
     went_off: dict[str, int] = {}
     sent_off: dict[str, int] = {}
+    two_cautions: set[tuple[str, bool | None]] = set()
     for ev in le.parse_key_events(summary.get("keyEvents") or [], le._home_id(summary)):
         minute = min(int(ev.get("minute") or 0), 90)
         if ev.get("type") == "substitution":
@@ -795,7 +799,9 @@ def _event_minutes(summary: dict[str, Any]) -> tuple[dict[str, int], dict[str, i
         elif ev.get("type") == "card" and ev.get("card_type") in ("red", "yellowRed"):
             if ev.get("player"):
                 sent_off.setdefault(fold(ev["player"]), minute)
-    return came_on, went_off, sent_off
+                if ev.get("card_type") == "yellowRed":
+                    two_cautions.add((fold(ev["player"]), ev.get("is_home")))
+    return came_on, went_off, sent_off, two_cautions
 
 
 def _stat_map(entry: dict[str, Any]) -> dict[str, Any]:
@@ -913,7 +919,9 @@ def squad_rows(summary: dict[str, Any], match: EspnMatch) -> tuple[list[dict[str
     """(player_match_stats rows for everyone who played, lineup rows for the whole squad).
 
     One row per athlete in each: see ``roster_entries``."""
-    came_on, went_off, sent_off = _event_minutes(summary)
+    came_on, went_off, sent_off, two_cautions = _event_minutes(summary)
+    # No key events at all = nobody can say how a man was sent off: blank, not "no".
+    has_events = bool(summary.get("keyEvents"))
     players: list[dict[str, Any]] = []
     lineups: list[dict[str, Any]] = []
     for team_block in summary.get("rosters") or []:
@@ -985,6 +993,12 @@ def squad_rows(summary: dict[str, Any], match: EspnMatch) -> tuple[list[dict[str
                     "saves": stats.get("saves"),
                     "yellow_cards": stats.get("yellowCards"),
                     "red_cards": stats.get("redCards"),
+                    # Sent off for two cautions. The feed's own yellowCards for such a
+                    # match is 0 on some rows and 1 on others; neither caution counts
+                    # toward the season's ban (see lineup_predictor).
+                    "second_yellow": (
+                        int((key, is_home) in two_cautions or (key, None) in two_cautions) if has_events else None
+                    ),
                     "own_goals": stats.get("ownGoals"),
                     "goals_conceded": stats.get("goalsConceded") if position_group(detail or "") == "G" else None,
                     "shots_faced": stats.get("shotsFaced") if position_group(detail or "") == "G" else None,

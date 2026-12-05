@@ -28,9 +28,9 @@
 > | `data/external/espn/matches.parquet` | one row per ESPN event | the index: ids, kickoff, score, HT, formations, referee, attendance, home/away xG |
 > | `data/external/espn/lineups.parquet` | player × match | starters, bench, shirt, formation place. One row per athlete per match (273,497 rows, 0 duplicates). `role` is the feed's flag except in a side listed with more than eleven starters (`espn_record.roster_entries`, see below) |
 > | `data/external/espn/players.parquet` | player | directory with profile fields (`has_profile`) |
-> | `data/external/sofascore/player_match_stats.parquet` | player × match | minutes, goals, assists, shots, SoT, fouls, cards, saves, `xg`, `xa` (shot model). One row per athlete who played (181,254 rows, 0 duplicates) |
+> | `data/external/sofascore/player_match_stats.parquet` | player × match | minutes, goals, assists, shots, SoT, fouls, cards, saves, `xg`, `xa` (shot model). One row per athlete who played (181,254 rows, 0 duplicates). `second_yellow` (2026-12-05): 1 = sent off for two cautions (the red-card event's text opens "Second yellow"; 566 rows), 0 = not, blank = the match has no key events (none today). On such a row the feed's own `yellow_cards` is 0 on some matches and 1 on others, so the flag is the fact, and neither caution counts toward the season's ban |
 > | `data/external/sofascore/match_team_stats.parquet` | team × match × period | 14 stats per side + `xg` |
-> | `data/external/sofascore/match_incidents.parquet` | event | goals, cards, substitutions with minute |
+> | `data/external/sofascore/match_incidents.parquet` | event | goals, cards, substitutions with minute. `card_type` / `incident_class`: `yellow`, `red` (straight, 883) or `yellowRed` (a second yellow, 566; every one was `red` before 2026-12-05) |
 > | `data/external/sofascore/all_shots_with_xg.parquet` | shot | coordinates (0–1 through 2025-26, raw Opta 0–100 from 2026-27, normalised on parse), situation, body part, `xg` |
 > | `data/external/sofascore/shotmap_stats.parquet` | team × match | shot aggregates |
 > | `data/parsed/matches.parquet` | match | GROUND TRUTH. Spine = football-data.co.uk (results + closing odds, 2005-06 →); ESPN fills stats, xG, referee, attendance, formations. `match_id` = `{date}_{home}_{away}` |
@@ -5139,8 +5139,10 @@ start model is fitted on the seasons before it (from 2017-18) and scored on ever
 `last_eleven_right` (of the eleven predicted, how many started), `sum_of_probabilities` (about 11), `buckets` (what a
 stated start % turned out to be), `by_season`, `first_weeks_of_a_season`. `gate[h]` = `{passed, skill, z, eleven_right,
 last_eleven_right, club_matches, test_seasons}`; passed = skill >= 0.02, z >= 2.5, 200 club-matches. `bans`: of the men
-sent off, or booked for the N-th time in a season, the share who started the next match (the ban features rest on it:
-5 and 10 are bans, 4 and 6 are not). `formation`: the hit rate of "most used in the last five".
+sent off, or cautioned for the N-th time in a season (cautions that COUNT: not the two of a sending-off for a second
+yellow), the share who started the next match, for every count with five cases or more, plus `ban_counts`, the ladder
+the predictor uses (5, 10, 14, 17, 19, then every caution: the rulebook's, and the record agrees at 5, 10 and 14; a
+17th has no case yet, so it is a rule, not a measurement). `formation`: the hit rate of "most used in the last five".
 
 **Readers:** `lineup_predictor.read_gate` (no passed gate = no start probability in the line-up file),
 `health_check.check_lineup_predictions`, `/api/lineup-accuracy`. **Read the numbers here, never from a doc.**
@@ -5188,7 +5190,7 @@ when `lineup_predictor.is_stale`: file absent, over 12 h old, or older than the 
 predictor it replaced read one Sofascore JSON per match.
 
 **Inputs:** `data/external/espn/lineups.parquet` (matchday squads: who started, where, in which shape),
-`player_match_stats.parquet` (minutes, cards), `data/external/espn/players.parquet` (`listed_position`, for a man no
+`player_match_stats.parquet` (minutes, cards, `second_yellow`), `data/external/espn/players.parquet` (`listed_position`, for a man no
 sheet gives a line), the newest `data/external/injuries/injuries_*.parquet` when at most 2 days old, and the fixture
 list in `predictions.json`.
 

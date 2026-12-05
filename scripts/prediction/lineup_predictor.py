@@ -21,9 +21,9 @@ The model
 One gradient-boosted classifier on what the record held BEFORE the match
 (``ClubHistory.rows``): how often and how long the man played in the club's
 last ten matches (recent ones weigh more), whether he started the last one and
-the one before, how many squads in a row he has missed, a red card or a fifth /
-tenth / fifteenth yellow of the season in the last match, the days since it,
-his line. It is fitted at run time on every played match since 2017-18: no
+the one before, how many squads in a row he has missed, a red card or a caution
+that carries a ban in the last match (``is_ban_count``), the days since it, his
+line. It is fitted at run time on every played match since 2017-18: no
 model file, nothing to go stale, and a fixture is served on the row it will be
 trained on once played (one builder for both).
 
@@ -63,6 +63,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 from config.settings import DATA_DIR, atomic_write_json
 from scripts.utils.match_timing import now_utc
@@ -80,8 +81,16 @@ BACKTEST_PATH = DATA_DIR / "models" / "lineup" / "backtest.json"
 
 WINDOW = 10  # club matches a man's habits are read from
 DECAY = 0.75  # weight of a match relative to the one after it
-TRAIN_FROM = "2017-2018"  # the yellow-card ban is at 5 / 10 / 15 from here on (measured)
-YELLOW_BAN_EVERY = 5
+TRAIN_FROM = "2017-2018"
+# The cautions of a season that carry a one-match ban, and every one after the
+# last (Codice di Giustizia Sportiva, art. 19). The record agrees where it has
+# cases (``validate`` writes them under ``bans``): after a 5th or 10th caution
+# a man starts the next match 1-3% of the time and after a 14th 2 times in 7,
+# against 75-90% after any other; nobody in it has reached a 17th. "Every
+# fifth" was the first reading and put the third ban at 15.
+# The two cautions of a sending-off do NOT count (``second_yellow``): counted,
+# the men who had one started 40% of the matches after their "5th"; left out, 3%.
+YELLOW_BAN_COUNTS = (5, 10, 14, 17, 19)
 SHORT_REST_DAYS = 4
 LONG_GAP_DAYS = 60
 REST_CAP_DAYS = 30
@@ -217,6 +226,21 @@ _SQUAD_COLS = (
 )
 
 
+_STAT_KEYS = ("match_id", "team", "player_id")
+_STAT_COLS = ("minutes", "goals", "xg", "yellow_cards", "red_cards", "second_yellow")
+
+
+def is_ban_count(count: Any) -> Any:
+    """Does the caution that made a man's season count ``count`` carry a ban?
+    A number or an array of them."""
+    return np.isin(count, YELLOW_BAN_COUNTS) | (np.asarray(count) > YELLOW_BAN_COUNTS[-1])
+
+
+def cautions_to_ban(count: int) -> int:
+    """How many more cautions until the next one that carries a ban."""
+    return next((c for c in YELLOW_BAN_COUNTS if c > count), count + 1) - count
+
+
 def load_squads(
     lineups_path: Path | None = None, stats_path: Path | None = None, players_path: Path | None = None
 ) -> pd.DataFrame:
@@ -232,9 +256,14 @@ def load_squads(
     missing = [c for c in _SQUAD_COLS if c not in squads.columns]
     if missing:
         raise LineupRecordUnusable(f"{lineups_path.name} has no column {', '.join(missing)}")
-    stats = pd.read_parquet(
-        stats_path, columns=["match_id", "team", "player_id", "minutes", "goals", "xg", "yellow_cards", "red_cards"]
-    )
+    # a column the file does not have is named here, not left to "no predicted eleven"
+    have = set(pq.read_schema(stats_path).names)
+    gone = [c for c in _STAT_KEYS + _STAT_COLS if c not in have]
+    if gone:
+        raise LineupRecordUnusable(
+            f"{stats_path.name} has no column {', '.join(gone)} (run scripts.data.build_espn_record --full)"
+        )
+    stats = pd.read_parquet(stats_path, columns=list(_STAT_KEYS + _STAT_COLS))
     listed = None
     if players_path.exists():
         try:
@@ -259,7 +288,8 @@ def squads_frame(squads: pd.DataFrame, stats: pd.DataFrame, listed: pd.DataFrame
     squads["started"] = (squads["role"] == "starter").astype(float)
     stats = stats.drop_duplicates(["match_id", "team", "player_id"])
     squads = squads.merge(stats, on=["match_id", "team", "player_id"], how="left")
-    for col in ("minutes", "goals", "xg", "yellow_cards", "red_cards"):
+    for col in _STAT_COLS:
+        # a blank ``second_yellow`` (a match with no key events) leaves the caution counted
         squads[col] = pd.to_numeric(squads[col], errors="coerce").fillna(0.0)
     sides = squads.drop_duplicates(["match_id", "team"])[["match_id", "team"]]
     pairs = sides.merge(sides, on="match_id", suffixes=("", "_other"))
@@ -282,8 +312,8 @@ class ClubHistory:
     goals: np.ndarray
     xg: np.ndarray
     red: np.ndarray
-    yellow: np.ndarray
-    season_yellows: np.ndarray  # running count within the season, that match included
+    yellow: np.ndarray  # a caution that counts toward the ban (not one of a sending-off's two)
+    season_yellows: np.ndarray  # running count of those within the season, that match included
     line_before: np.ndarray  # (n + 1) x men: his line as last listed BEFORE that match (his profile's until a sheet gives one)
     slot: np.ndarray  # where he started (ESPN's place), "" when he did not
 
@@ -314,7 +344,7 @@ class ClubHistory:
             out[r, c] = values
             return out
 
-        yellow = grid(rows["yellow_cards"].to_numpy())
+        yellow = grid(np.where(rows["second_yellow"].to_numpy() > 0, 0.0, rows["yellow_cards"].to_numpy()))
         season_yellows = np.zeros((n, m))
         seasons = matches["season"].to_numpy()
         for season in pd.unique(seasons):
@@ -394,10 +424,7 @@ class ClubHistory:
                 "red_last": self.red[last, cand],
                 "red_before": self.red[last - 1, cand] if last >= 1 else 0.0,
                 "yel_ban": (
-                    (self.yellow[last, cand] > 0)
-                    & (self.season_yellows[last, cand] > 0)
-                    & (self.season_yellows[last, cand] % YELLOW_BAN_EVERY == 0)
-                    & same_season
+                    (self.yellow[last, cand] > 0) & is_ban_count(self.season_yellows[last, cand]) & same_season
                 ).astype(float),
             }
         )
@@ -563,9 +590,11 @@ def _score(test: pd.DataFrame, histories: dict[str, ClubHistory], horizon: int) 
 
 
 def _measured_bans(histories: dict[str, ClubHistory], train_from: str) -> dict:
-    """Of the men who started and were sent off, or took the yellow that made
+    """Of the men who started and were sent off, or took the caution that made
     their season's count N, the share who started the club's next match of that
-    season. The ban features rest on this; the thresholds are not typed in."""
+    season. What ``YELLOW_BAN_COUNTS`` is held against: a count with five cases
+    or more is listed, so a ban the rule names and the record has not seen yet
+    is absent here, not confirmed."""
     red: list[float] = []
     by_count: dict[int, list[float]] = {}
     for hist in histories.values():
@@ -583,8 +612,9 @@ def _measured_bans(histories: dict[str, ClubHistory], train_from: str) -> dict:
         "yellow_count": {
             str(k): {"n": len(v), "started_next": round(float(np.mean(v)), 3)}
             for k, v in sorted(by_count.items())
-            if len(v) >= 20
+            if len(v) >= 5
         },
+        "ban_counts": [*YELLOW_BAN_COUNTS, f"every one after {YELLOW_BAN_COUNTS[-1]}"],
     }
 
 
@@ -916,11 +946,12 @@ def predict_club(
         j = col[r.player_id]
         yellows, reds = int(hist.yellow[in_season, j].sum()), int(hist.red[in_season, j].sum())
         if yellows >= 3 or reds:
-            to_ban = (YELLOW_BAN_EVERY - yellows % YELLOW_BAN_EVERY) % YELLOW_BAN_EVERY
+            to_ban = cautions_to_ban(yellows)
             season_cards[str(int(r.player_id))] = {
                 "name": hist.names.get(int(r.player_id), ""),
                 "yellows": yellows,
                 "reds": reds,
+                "next_ban_at": yellows + to_ban,
                 "risk_level": "high" if to_ban == 1 else "medium" if to_ban == 2 else "low",
             }
     at_risk = [{"name": c["name"], "yellows": c["yellows"]} for c in season_cards.values() if c["risk_level"] == "high"]

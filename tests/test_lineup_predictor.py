@@ -43,7 +43,7 @@ class Record:
         self.next_id = 1000
         self.names: dict[int, str] = {}
 
-    def _side(self, mid, day, team, eleven, bench, shape, lines, yellow, red, came_on):
+    def _side(self, mid, day, team, eleven, bench, shape, lines, yellow, red, came_on, two_cautions=frozenset()):
         season = lp._season_of(pd.Timestamp(day))
         for pid, place in zip(eleven, SHAPES[shape], strict=True):
             self.squads.append(
@@ -71,7 +71,8 @@ class Record:
                     "goals": 0.0,
                     "xg": 0.1,
                     "yellow_cards": float(pid in yellow),
-                    "red_cards": float(pid in red),
+                    "red_cards": float(pid in red or pid in two_cautions),
+                    "second_yellow": float(pid in two_cautions),
                 }
             )
         for pid in bench:
@@ -101,7 +102,8 @@ class Record:
                         "goals": 0.0,
                         "xg": 0.0,
                         "yellow_cards": float(pid in yellow),
-                        "red_cards": float(pid in red),
+                        "red_cards": float(pid in red or pid in two_cautions),
+                        "second_yellow": float(pid in two_cautions),
                     }
                 )
 
@@ -118,10 +120,26 @@ class Record:
         yellow=(),
         red=(),
         came_on=(),
+        two_cautions=(),
     ):
+        """``two_cautions``: sent off for a second yellow. The feed gives such a
+        man a yellow card on some rows and none on others: name him in
+        ``yellow`` too for the first kind."""
         mid = self.next_id
         self.next_id += 1
-        self._side(mid, day, team, list(eleven), list(bench), shape, lines or {}, set(yellow), set(red), set(came_on))
+        self._side(
+            mid,
+            day,
+            team,
+            list(eleven),
+            list(bench),
+            shape,
+            lines or {},
+            set(yellow),
+            set(red),
+            set(came_on),
+            frozenset(two_cautions),
+        )
         self._side(mid, day, opponent, list(range(9001, 9012)), [], "4-4-2", {}, set(), set(), set())
         return mid
 
@@ -222,6 +240,19 @@ def test_a_record_that_cannot_be_read_as_squads_says_which_file_and_why(tmp_path
         lp.load_squads(tmp_path / "lineups.parquet", tmp_path / "stats.parquet", tmp_path / "players.parquet")
 
 
+def test_a_player_table_built_before_second_yellows_were_told_apart_is_named_not_read(tmp_path):
+    """The ban count needs to know which sendings-off were two cautions. A table
+    without the column would count them, and the reader would never say so."""
+    rec = Record()
+    rec.play("2026-09-01", "Inter", ELEVEN, BENCH)
+    pd.DataFrame(rec.squads).to_parquet(tmp_path / "lineups.parquet")
+    pd.DataFrame(rec.stats).drop(columns="second_yellow").to_parquet(tmp_path / "stats.parquet")
+    with pytest.raises(lp.LineupRecordUnusable, match=r"stats.parquet has no column second_yellow \(run .*--full\)"):
+        lp.load_squads(tmp_path / "lineups.parquet", tmp_path / "stats.parquet", tmp_path / "players.parquet")
+    pd.DataFrame(rec.stats).to_parquet(tmp_path / "stats.parquet")
+    assert len(lp.load_squads(tmp_path / "lineups.parquet", tmp_path / "stats.parquet", tmp_path / "players.parquet"))
+
+
 # --- bans -----------------------------------------------------------------------
 
 
@@ -249,6 +280,66 @@ def test_a_ban_is_the_fifth_yellow_of_the_season_or_a_red_in_the_last_match():
     # the match after next: the ban is served in the match between, so it is not an input at all
     assert not {"yel_ban", "red_last", "red_before"} & set(lp.FEATURES[lp.AFTER])
     assert {"yel_ban", "red_last", "red_before"} <= set(lp.FEATURES[lp.NEXT])
+
+
+def test_the_bans_of_a_season_fall_at_the_fifth_tenth_fourteenth_caution_not_every_fifth():
+    """The ladder shortens (5, 10, 14, 17, 19, then every caution). "Every fifth"
+    put the third ban at 15: measured on the record, a man starts the match
+    after his 14th caution 2 times in 7 and after his 12th or 13th 85-93%."""
+    assert [n for n in range(1, 23) if lp.is_ban_count(n)] == [5, 10, 14, 17, 19, 20, 21, 22]
+    assert [lp.cautions_to_ban(n) for n in (0, 3, 4, 5, 9, 12, 13, 14, 16, 18, 19, 25)] == [
+        5, 2, 1, 5, 1, 2, 1, 3, 1, 1, 1, 1,
+    ]  # fmt: skip
+
+    dates = days("2026-08-22", 16, every=7)
+    rec = Record()
+    for day in dates:
+        rec.play(day, "Inter", ELEVEN, BENCH, yellow={3})  # booked in every match
+    hist = lp.club_histories(rec.frame())["Inter"]
+
+    def banned_after(n: int) -> bool:
+        return bool(hist.rows(n, season="2026-2027", rest_days=7.0).set_index("player_id").loc[3, "yel_ban"])
+
+    assert [n for n in range(1, 17) if banned_after(n)] == [5, 10, 14]
+
+
+def test_the_cautions_of_a_sending_off_for_two_yellows_do_not_count_toward_the_ban():
+    """Measured on the record since 2017-18: counted, the men with such a match
+    behind them started 40% of the matches after their "fifth" caution; left
+    out, 3% (and 78% after the sixth). The feed gives the match one yellow card
+    on some rows and none on others, so the flag decides, not the card count."""
+    dates = days("2026-08-22", 6)
+    rec = Record()
+    for i, day in enumerate(dates):
+        # 3 and 4 are booked in the first four matches; in the fifth both are sent off
+        # for a second yellow (3's row carries a yellow card, 4's does not); booked again in the sixth
+        rec.play(
+            day,
+            "Inter",
+            ELEVEN,
+            BENCH,
+            yellow={3, 4} if i < 4 or i == 5 else {3} if i == 4 else set(),
+            two_cautions={3, 4} if i == 4 else set(),
+        )
+    hist = lp.club_histories(rec.frame())["Inter"]
+
+    after_sending_off = hist.rows(5, season="2026-2027", rest_days=7.0).set_index("player_id")
+    assert after_sending_off.loc[[3, 4], "red_last"].tolist() == [1, 1]  # the red card is the ban
+    assert after_sending_off.loc[[3, 4], "yel_ban"].tolist() == [0, 0]  # not a fifth caution
+
+    after_the_next_booking = hist.rows(6, season="2026-2027", rest_days=7.0).set_index("player_id")
+    assert after_the_next_booking.loc[[3, 4], "yel_ban"].tolist() == [1, 1]  # THIS is the fifth
+
+    lineup = lp.predict_club(hist, ByHabit(), fixture_day=pd.Timestamp("2026-10-03"), rest_days=7.0)
+    gone = {u["player_id"]: u["description"] for u in lineup["unavailable"]}
+    assert gone == {3: "Yellow card no. 5 v Filler", 4: "Yellow card no. 5 v Filler"}
+    assert lineup["yellow_cards"]["3"] == {
+        "name": "Player 3",
+        "yellows": 5,
+        "reds": 1,
+        "next_ban_at": 10,
+        "risk_level": "low",
+    }
 
 
 def test_a_banned_man_is_not_in_the_eleven_and_is_named_with_the_match_that_banned_him():
@@ -289,7 +380,7 @@ def test_a_man_one_yellow_from_a_ban_is_flagged_and_the_count_is_the_seasons():
         rec.play(day, "Inter", ELEVEN, BENCH, yellow={3} if i < 4 else set())
     lineup = lp.predict_club(lp.club_histories(rec.frame())["Inter"], ByHabit(), fixture_day=pd.Timestamp("2026-09-26"))
     assert lineup["suspension_risk"] == [{"name": "Player 3", "yellows": 4}]
-    assert lineup["yellow_cards"]["3"]["risk_level"] == "high"
+    assert lineup["yellow_cards"]["3"]["risk_level"] == "high" and lineup["yellow_cards"]["3"]["next_ban_at"] == 5
     assert next(p for p in lineup["predicted_xi"] if p["player_id"] == 3)["season_yellows"] == 4
 
 

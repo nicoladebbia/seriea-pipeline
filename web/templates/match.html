@@ -362,7 +362,7 @@ function renderTimeline(events, m) {
       const ct = (e.card_type || '').toLowerCase();
       const isRed = ct.includes('red');
       icon = `<div class="timeline-icon timeline-icon--${isRed ? 'red' : 'yellow'}">${isRed ? '&#9646;' : '&#9646;'}</div>`;
-      text = `<strong>${e.player}</strong> <span class="text-tertiary">${e.card_type}</span>`;
+      text = `<strong>${e.player}</strong> <span class="text-tertiary">${ct === 'yellowred' ? 'second yellow' : e.card_type}</span>`;
     } else if (e._type === 'sub') {
       icon = '<div class="timeline-icon timeline-icon--sub">&#8644;</div>';
       const offPart = e.player_out
