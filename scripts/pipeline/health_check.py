@@ -661,38 +661,12 @@ def check_data_quality() -> Dict:
         except Exception as e:
             checks["prediction_probs"] = {"status": "ERROR", "error": str(e)}
 
-    # Check predictions-odds consistency
-    odds_path = DATA_DIR / "upcoming" / "odds.json"
-    if preds_path.exists() and odds_path.exists():
-        try:
-            with open(odds_path) as f:
-                odds = json.load(f)
-            # Re-load predictions to avoid NameError if probability check failed
-            with open(preds_path) as f:
-                _preds_for_consistency = json.load(f)
-            odds_matches = set(odds.keys()) if isinstance(odds, dict) else set()
-            pred_matches = set()
-            pred_list = _preds_for_consistency.get("predictions", []) if isinstance(_preds_for_consistency, dict) else _preds_for_consistency
-            for p in pred_list:
-                if isinstance(p, dict) and p.get("match"):
-                    pred_matches.add(p["match"])
-            missing_odds = pred_matches - odds_matches
-            if missing_odds:
-                checks["data_consistency"] = {
-                    "status": "WARNING",
-                    "predictions_count": len(pred_matches),
-                    "odds_count": len(odds_matches),
-                    "missing_odds_for": len(missing_odds),
-                    "examples": list(missing_odds)[:3],
-                }
-            else:
-                checks["data_consistency"] = {
-                    "status": "OK",
-                    "predictions_count": len(pred_matches),
-                    "odds_count": len(odds_matches),
-                }
-        except Exception as e:
-            checks["data_consistency"] = {"status": "ERROR", "error": str(e)}
+    # Predictions against prices is the validator's question
+    # (data_validator._check_cross_coverage, read at every pipeline run). A
+    # second version lived here: the slate against odds.json name by name, every
+    # prediction expected to be priced, two rounds ahead, when the free file
+    # prices one. It said WARNING on every keyless run ("missing odds for 10")
+    # and nobody saw it, because it carried no `issues` list. Deleted 2026-12-05.
 
     return checks
 
@@ -2037,6 +2011,71 @@ def check_managers_on_file() -> Dict:
                       f"{age_days * 24:.0f}h ago"}
 
 
+GRADE_GRACE_HOURS = 36  # the match's own day plus the overnight ingest; the archive dates a match, it does not time it
+
+
+def check_predictions_graded(now: datetime | None = None) -> Dict:
+    """Has every prediction archived for a match that should have been played
+    by now been graded?
+
+    The grader's empty list used to mean three things: nothing archived,
+    nothing played yet, and a match table it could not read. From the 2026-12
+    rebuild until 2026-12-05 it was the third (the rebuilt table had no
+    ``result`` column, the read failed inside a broad ``except``), and Track
+    Record, Analytics, the learning loop and calibration drift all reported an
+    empty record over 8,112 played matches. The grader raises now; this is the
+    standing question about what the reader is shown.
+
+    CRITICAL: the match table cannot be graded against (the grader's reason).
+    WARNING: a prediction archived for a match dated more than
+    GRADE_GRACE_HOURS ago has no grade, named. A postponed fixture is the
+    benign case and still worth its line: the archive holds a prediction for a
+    day the match was not played on, and nothing else will ever say so."""
+    from datetime import timedelta
+
+    now = now or now_utc()
+    out: Dict = {"status": "OK", "archived": 0, "graded": 0, "ungraded": [], "detail": ""}
+    try:
+        from scripts.analysis import feedback_analyzer as fa
+        from scripts.utils.json_utils import load_json_safe
+
+        archive = load_json_safe(fa.ARCHIVE_PATH)
+        if not archive or not isinstance(archive, dict):
+            out["detail"] = "no prediction archived yet"
+            return out
+        entries = {key: entry for key, entry in archive.items() if isinstance(entry, dict)}
+        out["archived"] = len(entries)
+        try:
+            graded = fa.match_predictions_to_results(league=None)
+        except fa.GradingUnavailable as exc:
+            out["status"] = "CRITICAL"
+            out["detail"] = f"no prediction can be graded: {exc}"
+            return out
+        done = {row.get("archive_key") for row in graded}
+        out["graded"] = len(done)
+        cutoff = (now - timedelta(hours=GRADE_GRACE_HOURS)).date().isoformat()
+        late = sorted(
+            (str(entry.get("date"))[:10], entry.get("match") or f"{entry.get('home_team')} vs {entry.get('away_team')}")
+            for key, entry in entries.items()
+            if key not in done and str(entry.get("date") or "")[:10] and str(entry.get("date"))[:10] < cutoff
+        )
+        if late:
+            out["status"] = "WARNING"
+            out["ungraded"] = [f"{match} ({day})" for day, match in late]
+            shown = ", ".join(out["ungraded"][-5:])
+            more = f" and {len(late) - 5} older" if len(late) > 5 else ""
+            out["detail"] = (f"{len(late)} archived prediction(s) for a match dated before {cutoff} have no grade: "
+                             f"{shown}{more} (postponed, or the match never reached the table)")
+        else:
+            waiting = len(entries) - len(done)
+            out["detail"] = f"{len(done)} of {len(entries)} archived prediction(s) graded, {waiting} not played yet"
+        return out
+    except Exception as exc:  # noqa: BLE001
+        out["status"] = "UNKNOWN"
+        out["detail"] = f"{type(exc).__name__}: {exc}"
+        return out
+
+
 def check_preseason_coverage() -> Dict:
     """Which clubs will face matchweek 1 with NO pre-season signal.
 
@@ -2156,6 +2195,31 @@ def check_preseason_coverage() -> Dict:
         return out
 
 
+def _sub_check_issues(group: str, checks: Dict) -> list[tuple[str, str]]:
+    """Every sub-check that has something to say, said.
+
+    The report used to read a sub-check's `issues` list and nothing else, so a
+    WARNING that carried none was dropped (probabilities that do not sum to
+    one; predictions against odds, on every keyless run) and so was a
+    sub-check that raised inside itself (ERROR). The first says what it holds;
+    the second says it did not run."""
+    said: list[tuple[str, str]] = []
+    for name, data in checks.items():
+        if not isinstance(data, dict):
+            continue
+        status = data.get("status")
+        if status in ("WARNING", "CRITICAL"):
+            lines = data.get("issues") or [
+                ", ".join(f"{key}={value}" for key, value in data.items() if key not in ("status", "issues"))[:300]
+                or "no detail given"
+            ]
+            said.extend((status, f"{group} ({name}): {line}") for line in lines)
+        elif status in ("ERROR", "UNKNOWN"):
+            why = data.get("error") or data.get("detail") or "no reason given"
+            said.append(("WARNING", f"{group} ({name}): the check could not run: {why}"))
+    return said
+
+
 def run_health_check() -> Dict:
     """Run all health checks and return unified result."""
     result = {
@@ -2179,6 +2243,7 @@ def run_health_check() -> Dict:
         "engine_row_parity": check_engine_row_parity(),
         "stadiums_on_file": check_stadiums_on_file(),
         "managers_on_file": check_managers_on_file(),
+        "predictions_graded": check_predictions_graded(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
         "calibration_drift": check_calibration_drift(),
@@ -2326,20 +2391,31 @@ def run_health_check() -> Dict:
     if grounds.get("status") == "WARNING":
         issues.append(("WARNING", f"Stadiums: {grounds.get('detail')}"))
 
-    # Data quality issues
-    dq = result.get("data_quality", {})
-    for check_name, check_data in dq.items():
-        if isinstance(check_data, dict) and check_data.get("status") in ("WARNING", "CRITICAL"):
-            for iss in check_data.get("issues", []):
-                issues.append((check_data["status"], f"Data quality ({check_name}): {iss}"))
+    grading = result.get("predictions_graded", {})
+    if grading.get("status") in ("WARNING", "CRITICAL"):
+        issues.append((grading["status"], f"Prediction grading: {grading.get('detail')}"))
 
-    # Silent-failure issues (the classes the 2026-05-31 diagnostic found —
-    # things that left every other check GREEN while the pipeline rotted).
-    sf = result.get("silent_failures", {})
-    for check_name, check_data in sf.items():
-        if isinstance(check_data, dict) and check_data.get("status") in ("WARNING", "CRITICAL"):
-            for iss in check_data.get("issues", []):
-                issues.append((check_data["status"], f"Silent failure ({check_name}): {iss}"))
+    crew = result.get("managers_on_file", {})
+    if crew.get("status") == "WARNING":
+        issues.append(("WARNING", f"Managers: {crew.get('detail')}"))
+
+    # Data quality issues, and the silent-failure classes the 2026-05-31
+    # diagnostic found (things that left every other check GREEN while the
+    # pipeline rotted).
+    issues.extend(_sub_check_issues("Data quality", result.get("data_quality", {})))
+    issues.extend(_sub_check_issues("Silent failure", result.get("silent_failures", {})))
+
+    # A check that did not run is not a check that passed. One that raised
+    # inside itself came back ERROR / UNKNOWN and nothing here read it.
+    for name, check in result.items():
+        if not isinstance(check, dict) or check.get("status") not in ("ERROR", "UNKNOWN"):
+            continue
+        if (name, check["status"]) == ("preseason_coverage", "UNKNOWN"):
+            continue  # said above, in its own words
+        if name == "feature_model_alignment" and check.get("issues"):
+            continue  # said above, as a mismatch line
+        why = check.get("error") or check.get("detail") or check.get("reason") or "no reason given"
+        issues.append(("WARNING", f"Health check {name} could not run: {why}"))
 
     result["issues"] = issues
 
