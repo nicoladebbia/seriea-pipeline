@@ -574,14 +574,20 @@ def test_every_shot_is_priced_and_the_price_is_rolled_up_per_side_half_and_playe
     world.build()
     frames = world.frames()
     shots, team_stats, players, index = frames["shots"], frames["team_stats"], frames["players"], frames["index"]
-    assert len(shots) == 16 + 25 + 16 and shots["xg"].notna().all()
+    assert len(shots) == 17 + 25 + 17 and shots["xg"].notna().all()
     assert shots["xg"].equals(shots["xg_predicted"])
     penalties = shots[shots["is_penalty"] == 1]
     assert len(penalties) == 6 and (penalties["xg"] == PENALTY_XG).all()
-    open_play = shots[shots["is_penalty"] == 0]
+    open_play = shots[(shots["is_penalty"] == 0) & shots["shot_x"].notna()]
     recomputed = [_model_xg(r.shot_x, r.shot_y, r.is_header) for r in open_play.itertuples()]
     assert open_play["xg"].to_numpy() == pytest.approx(np.round(recomputed, 4), abs=1e-9)
     assert open_play["xg"].nunique() > 30  # a real spread, not one number
+    # a shot read from a line with no play behind it has no position: it is priced from where the model
+    # puts a shot it cannot locate (the fixture model knows one place, 15 / 50)
+    nowhere = shots[shots["shot_x"].isna()]
+    assert list(nowhere["player_name"]) == ["Patrizio Masini"] * 2
+    assert set(nowhere["match_id"].astype(int)) == {OLD["event_id"], CLONE["event_id"]}
+    assert (nowhere["xg"] == round(_model_xg(15.0, 50.0, 0), 4)).all()
 
     for spec in (OLD, NEW, CLONE):
         mid = spec["event_id"]
@@ -614,11 +620,11 @@ def test_every_shot_is_priced_and_the_price_is_rolled_up_per_side_half_and_playe
             assert len(no_shot) >= 5 and (no_shot["xg"] == 0.0).all()
             assert side_players["xa"].notna().all()
 
-    # Masini took one shot (his own stat line says so) that ESPN left out of the typed plays:
-    # his xG is not known, and it is not zero
+    # Masini took one shot (his own stat line says so) that ESPN attached no play to: it is read from
+    # the commentary line, so his xG is that shot's
     for mid in (OLD["event_id"], CLONE["event_id"]):
         masini = _rows_of(players, mid).set_index("player_name").loc["Patrizio Masini"]
-        assert masini["total_shots"] == 1 and pd.isna(masini["xg"])
+        assert masini["total_shots"] == 1 and masini["xg"] == pytest.approx(_model_xg(15.0, 50.0, 0), abs=1e-4)
     # the assist is credited to the man who gave it
     old_shots = _rows_of(shots, OLD["event_id"])
     header = old_shots[(old_shots["player_name"] == "Leo Østigard") & (old_shots["is_goal"] == 1)].iloc[0]
@@ -656,7 +662,7 @@ def test_without_a_model_and_without_enough_shots_to_fit_one_xg_stays_empty(worl
     assert frames["team_stats"]["xg"].isna().all() and frames["players"]["xg"].isna().all()
     assert "home_xg" not in frames["index"] or frames["index"]["home_xg"].isna().all()
     # everything that does not need the model is there all the same
-    assert len(frames["shots"]) == 57 and frames["shots"]["shot_x"].notna().all()
+    assert len(frames["shots"]) == 59 and frames["shots"]["shot_x"].notna().sum() == 57
     truth = pd.read_parquet(world.matches).set_index("match_id")
     assert pd.isna(truth.loc["2025-11-09_Genoa_Fiorentina", "home_xg"])
     assert truth.loc["2025-11-09_Genoa_Fiorentina", "away_xg"] == 9.99
@@ -669,7 +675,7 @@ def test_without_a_model_and_without_enough_shots_to_fit_one_xg_stays_empty(worl
     _rewrite(world.summary(NEW), lambda summary: None)
     assert world.build()["parsed_now"] == 1
     after = world.frames()
-    assert after["shots"]["xg"].notna().all() and len(after["shots"]) == 57
+    assert after["shots"]["xg"].notna().all() and len(after["shots"]) == 59
     assert after["index"]["home_xg"].notna().all()
     assert pd.read_parquet(world.matches).set_index("match_id").loc["2025-11-09_Genoa_Fiorentina", "home_xg"] > 0
 

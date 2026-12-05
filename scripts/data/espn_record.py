@@ -37,7 +37,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
 
 from config.team_names import normalize_team
@@ -72,8 +72,24 @@ SHOT_OUTCOME = {
     "Penalty - Missed": "miss",
     "Shot Blocked": "block",
     "Shot Hit Woodwork": "post",
+    "Penalty - Hit Woodwork": "post",
 }
-_PENALTY_TYPES = {"Penalty - Scored", "Penalty - Saved", "Penalty - Missed"}
+_PENALTY_TYPES = {"Penalty - Scored", "Penalty - Saved", "Penalty - Missed", "Penalty - Hit Woodwork"}
+
+# Two kinds of shot carry no shot type and are read from the commentary line
+# itself ("Attempt saved. Name (Team) ..."): a direct free kick that does not
+# score, which ESPN types "Free Kick" like the award of one, and a shot whose
+# line has no play attached at all. Measured 2026-12-04 on every archived match
+# from 2014-15 on: with both, the plays count what ESPN's own boxscore counts
+# for 96-100% of the sides of a season (52-81% without).
+_FREE_KICK = "Free Kick"
+_ATTEMPT_RE = re.compile(r"^Attempt (saved|missed|blocked)\. (.+?) \(([^()]+)\)")
+_ATTEMPT_OUTCOME = {"saved": "save", "missed": "miss", "blocked": "block"}
+_ASSIST_RE = re.compile(r"Assisted by (.+?)(?: with a | following a |\.)")
+# Fewer typed plays than this and the commentary is text only (2010-11 and
+# 2011-12): its lines are not read as shots, because the goals of those seasons
+# are worded differently and some files carry another match's commentary.
+MIN_TYPED_PLAYS = 10
 
 # Opta's shot zones as the commentary words them, most specific first.
 ZONES = (
@@ -241,6 +257,19 @@ def half_time(summary: dict[str, Any]) -> tuple[int, int] | None:
     return out[0], out[1]
 
 
+def boxscore(summary: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The boxscore by side under ESPN's own stat names; a side ESPN did not record is ``{}``.
+
+    ESPN serves a boxscore whose every stat is 0 for a match it kept no stats
+    of (96 archived matches on 2026-12-04, 38 of them in 2022-23), and for ONE
+    side of three more. Possession 0, passes 0 and shots 0 in a match with 19
+    shots in the commentary is not a measurement, it is "not recorded", like an
+    attendance of 0: every stat of that side is absent, never zero.
+    """
+    box = le.boxscore_by_side(summary.get("boxscore") or {})
+    return {side: stats if any(stats.values()) else {} for side, stats in box.items()}
+
+
 def match_facts(summary: dict[str, Any]) -> dict[str, Any]:
     """Venue, crowd, referee, formations and the boxscore by ESPN's own stat names."""
     info = summary.get("gameInfo") or {}
@@ -259,7 +288,7 @@ def match_facts(summary: dict[str, Any]) -> dict[str, Any]:
         "home_formation": formations["home"],
         "away_formation": formations["away"],
         "half_time": half_time(summary),
-        "boxscore": le.boxscore_by_side(summary.get("boxscore") or {}),
+        "boxscore": boxscore(summary),
     }
 
 
@@ -268,8 +297,10 @@ def match_facts(summary: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _clock(play: dict[str, Any]) -> tuple[int | None, int]:
-    m = _CLOCK_RE.search(((play.get("clock") or {}).get("displayValue")) or "")
+def _clock(play: dict[str, Any], entry: dict[str, Any] | None = None) -> tuple[int | None, int]:
+    """(minute, added time) from the play's clock, else from the commentary line's own time."""
+    shown = (play.get("clock") or {}).get("displayValue") or ((entry or {}).get("time") or {}).get("displayValue")
+    m = _CLOCK_RE.search(shown or "")
     if not m:
         return None, 0
     return int(m.group(1)), int(m.group(2) or 0)
@@ -293,7 +324,11 @@ def _play_side(play: dict[str, Any], match: EspnMatch) -> bool | None:
             return True
         if team_id == match.away_espn_id:
             return False
-    name = team.get("displayName") or ""
+    return _side_named(team.get("displayName") or "", match)
+
+
+def _side_named(name: str, match: EspnMatch) -> bool | None:
+    """True = home, False = away, None when the name is neither club of this match."""
     if name:
         canonical = normalize_team(name)
         if canonical == match.home_team:
@@ -327,7 +362,7 @@ def shot_situation(text: str, play_type: str) -> str:
     lowered = text.lower()
     if play_type in _PENALTY_TYPES:
         return "penalty"
-    if play_type == "Goal - Free-kick" or "direct free kick" in lowered or "from a free kick" in lowered:
+    if play_type in ("Goal - Free-kick", _FREE_KICK) or "direct free kick" in lowered or "from a free kick" in lowered:
         return "free-kick"
     if "following a corner" in lowered:
         return "corner"
@@ -395,22 +430,83 @@ def _participants(play: dict[str, Any], ids: dict[str, int]) -> list[tuple[int |
     return out
 
 
+class _Shot(NamedTuple):
+    """One commentary line that is a shot, however ESPN typed it."""
+
+    play: dict[str, Any]
+    play_type: str
+    text: str
+    outcome: str
+    is_home: bool
+    attempt: re.Match[str] | None  # the line's own wording, when the shot was read from it
+
+
+def _has_typed_plays(commentary: list[dict[str, Any]]) -> bool:
+    typed = sum(1 for entry in commentary if ((entry.get("play") or {}).get("type") or {}).get("text"))
+    return typed >= MIN_TYPED_PLAYS
+
+
+def _shot(entry: dict[str, Any], match: EspnMatch, read_wording: bool) -> _Shot | None:
+    """The shot a commentary line describes, or None when it describes none.
+
+    A play with a shot type is a shot of that type. With ``read_wording`` (the
+    commentary is a typed one, see ``MIN_TYPED_PLAYS``) a "Free Kick" play and
+    a line with no typed play are shots too when the line is worded as an
+    attempt; the outcome and the side then come from the wording.
+    """
+    play = entry.get("play") or {}
+    play_type = (play.get("type") or {}).get("text") or ""
+    text = entry.get("text") or play.get("text") or ""
+    outcome = SHOT_OUTCOME.get(play_type)
+    is_home = _play_side(play, match)
+    attempt = None
+    if outcome is None:
+        if not read_wording or play_type not in ("", _FREE_KICK):
+            return None
+        attempt = _ATTEMPT_RE.match(text)
+        if attempt is None:
+            return None
+        named = _side_named(attempt.group(3), match)
+        # The line names the shooter's club: a play that names the other one
+        # belongs to another event (3 "Free Kick" plays, all in 2012-13).
+        if named is None or (is_home is not None and is_home != named):
+            return None
+        outcome, is_home = _ATTEMPT_OUTCOME[attempt.group(1)], named
+    if is_home is None:
+        return None
+    return _Shot(play, play_type, text, outcome, is_home, attempt)
+
+
+def _people_in_wording(attempt: re.Match[str], text: str, ids: dict[str, int]) -> list[tuple[int | None, str]]:
+    """Shooter and assister of a line with no play behind it, from the line itself.
+
+    The shooter stands right before his club's name, so his name is kept even
+    when the squad list does not know it. The assister is cut out of running
+    text: he is kept only when the squad list has him.
+    """
+    shooter = attempt.group(2)
+    people: list[tuple[int | None, str]] = [(ids.get(fold(shooter)), shooter)]
+    assist = _ASSIST_RE.search(text)
+    if assist and fold(assist.group(1)) in ids:
+        people.append((ids[fold(assist.group(1))], assist.group(1)))
+    return people
+
+
 def shot_rows(summary: dict[str, Any], match: EspnMatch) -> list[dict[str, Any]]:
     """One row per shot, in commentary order. Own goals are not shots."""
     rows: list[dict[str, Any]] = []
     ids = athlete_ids(summary)
-    for entry in summary.get("commentary") or []:
-        play = entry.get("play") or {}
-        play_type = (play.get("type") or {}).get("text") or ""
-        outcome = SHOT_OUTCOME.get(play_type)
-        if outcome is None:
+    commentary = summary.get("commentary") or []
+    read_wording = _has_typed_plays(commentary)
+    for entry in commentary:
+        shot = _shot(entry, match, read_wording)
+        if shot is None:
             continue
-        is_home = _play_side(play, match)
-        if is_home is None:
-            continue
-        text = entry.get("text") or play.get("text") or ""
-        minute, added = _clock(play)
+        play, play_type, text, outcome, is_home = shot.play, shot.play_type, shot.text, shot.outcome, shot.is_home
+        minute, added = _clock(play, entry)
         people = _participants(play, ids)
+        if not people and shot.attempt is not None:
+            people = _people_in_wording(shot.attempt, text, ids)
         shooter_id, shooter = people[0] if people else (None, "")
         assist_id, assister = people[1] if len(people) > 1 else (None, "")
         body = shot_body_part(text, play_type)
@@ -458,7 +554,7 @@ def shot_rows(summary: dict[str, Any], match: EspnMatch) -> list[dict[str, Any]]
                 "added_time": added,
                 "period": _period(play, minute),
                 "zone": zone,
-                    "from_cross": int("with a cross" in lowered),
+                "from_cross": int("with a cross" in lowered),
                 "from_through_ball": int("with a through ball" in lowered),
                 "from_headed_pass": int("with a headed pass" in lowered),
                 "assist_player_id": assist_id,
@@ -491,21 +587,26 @@ def period_counts(summary: dict[str, Any], match: EspnMatch) -> dict[tuple[int, 
     half with nothing counted would otherwise read as a half with no shots.
     """
     counts = {(p, side): _empty_period() for p in (1, 2) for side in (True, False)}
+    commentary = summary.get("commentary") or []
+    read_wording = _has_typed_plays(commentary)
     typed = 0
-    for entry in summary.get("commentary") or []:
+    for entry in commentary:
         play = entry.get("play") or {}
         play_type = (play.get("type") or {}).get("text") or ""
-        if not play_type:
+        # the same reading of a line as the shot table's: a half counts the shots that table holds
+        shot = _shot(entry, match, read_wording)
+        if not play_type and shot is None:
             continue
-        minute, _ = _clock(play)
+        minute, _ = _clock(play, entry)
         period = _period(play, minute)
-        is_home = _play_side(play, match)
+        is_home = shot.is_home if shot is not None else _play_side(play, match)
         if period is None or is_home is None:
             continue
-        typed += 1
+        if play_type:
+            typed += 1
         bucket = counts[(period, is_home)]
-        outcome = SHOT_OUTCOME.get(play_type)
-        if outcome is not None:
+        if shot is not None:
+            outcome = shot.outcome
             bucket["total_shots"] += 1
             if outcome in ("goal", "save"):
                 bucket["shots_on_target"] += 1
@@ -528,14 +629,18 @@ def period_counts(summary: dict[str, Any], match: EspnMatch) -> dict[tuple[int, 
             bucket["yellow_cards"] += 1
         elif play_type == "Red Card":
             bucket["red_cards"] += 1
-    return counts if typed >= 10 else None
+    return counts if typed >= MIN_TYPED_PLAYS else None
 
 
 def team_stat_rows(summary: dict[str, Any], match: EspnMatch) -> list[dict[str, Any]]:
-    """match_team_stats rows: ALL from the boxscore, 1ST / 2ND from the plays."""
-    box = le.boxscore_by_side(summary.get("boxscore") or {})
+    """match_team_stats rows: ALL from the boxscore, 1ST / 2ND from the plays.
+
+    A boxscore ESPN served and did not fill in (``boxscore``) still gives the
+    two ALL rows, every stat empty: the match's xG is rolled up onto them later.
+    """
+    box = boxscore(summary)
     rows: list[dict[str, Any]] = []
-    has_box = any(box[side] for side in ("home", "away"))
+    has_box = any(le.boxscore_by_side(summary.get("boxscore") or {}).values())
     for is_home, side in ((True, "home"), (False, "away")):
         team = match.home_team if is_home else match.away_team
         opponent = match.away_team if is_home else match.home_team
