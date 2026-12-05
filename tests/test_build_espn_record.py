@@ -164,6 +164,7 @@ def _write_model(path: Path) -> None:
     coef[sx.FEATURES.index("header")] = MODEL_HEADER
     model = {
         "seasons": [],  # three matches complete no season, so the stored model is current and no fit is tried
+        "metrics": {"shots": 0, "goals": 0, "penalties": 0},  # what a model of no season was fitted on
         "features": list(sx.FEATURES),
         "folds": {},
         "all": {"mean": [0.0] * len(coef), "std": [1.0] * len(coef), "coef": coef, "intercept": MODEL_INTERCEPT},
@@ -1151,6 +1152,76 @@ def test_a_correction_never_erases_a_cell_and_never_touches_a_row_espn_does_not_
     assert after.loc["2025-11-09_Genoa_Fiorentina", "home_possession"] == 12.3
     assert after.loc["2024-11-10_Genoa_Fiorentina", "home_possession"] == 41.3
     assert report == {"filled_cells": 1, "new_rows": 0, "unmatched": 0}
+
+
+def _leave_the_away_boxscore_unfilled(summary: dict) -> None:
+    away = next(t for t in summary["boxscore"]["teams"] if t["homeAway"] == "away")
+    for stat in away["statistics"]:
+        stat["displayValue"] = "0"
+
+
+def test_the_zeros_of_a_boxscore_espn_did_not_fill_in_are_taken_back_out_of_the_ground_truth(world):
+    """Until 2026-12 a boxscore ESPN served with every stat 0 was read as a measurement and filled into
+    matches.parquet: possession 0, tackles 0, passes 0 on 195 sides of 99 imported rows (96 matches on both
+    sides, 3 on one). The parser now reads such a side as not recorded, but a build that only fills empty
+    cells would have left those zeros in the ground truth, and in every rolling mean, for good."""
+    stems = list(br._BOX_TO_MATCHES.values())
+    assert len(stems) == 10 and "possession" in stems
+    truth = pd.read_parquet(world.matches)
+    by_id = {match_id: pos for pos, match_id in zip(truth.index, truth["match_id"], strict=True)}
+    # what the old reading left behind: the away side of one match, every cell this module fills at 0
+    for stem in stems:
+        truth.at[by_id["2024-11-10_Genoa_Fiorentina"], f"away_{stem}"] = 0.0
+    # zeros that are nobody's mistake: a side ESPN did record, and a match ESPN has nothing on
+    truth.at[by_id["2025-11-09_Genoa_Fiorentina"], "away_possession"] = 0.0
+    truth.at[by_id["2025-11-09_Genoa_Fiorentina"], "away_tackles"] = 0.0
+    truth.at[by_id["2025-11-08_Torino_Udinese"], "home_possession"] = 0.0
+    truth.at[by_id["2025-11-08_Torino_Udinese"], "home_saves"] = 0.0
+    truth.to_parquet(world.matches)
+    _rewrite(world.summary(CLONE), _leave_the_away_boxscore_unfilled)
+
+    report = world.build()["matches_parquet"]
+    assert report["cleared_cells"] == 10
+    after = pd.read_parquet(world.matches)
+    assert after.dtypes.equals(truth.dtypes) and len(after) == len(truth) + 1
+    rows = after.set_index("match_id")
+    clone = rows.loc["2024-11-10_Genoa_Fiorentina"]
+    assert all(pd.isna(clone[f"away_{stem}"]) for stem in stems)
+    assert pd.isna(clone["away_passing_accuracy"])
+    # the side ESPN did record is filled as ever, its real zero included
+    home = _box(_fixture_summary(OLD), "home")
+    assert clone["home_possession"] == home["possessionPct"] == 41.3 and clone["home_offsides"] == 0.0
+    assert clone["home_tackles"] == home["totalTackles"] > 0
+    # and the zeros that were never this boxscore's are where they were
+    assert rows.loc["2025-11-09_Genoa_Fiorentina", "away_possession"] == 0.0
+    assert rows.loc["2025-11-09_Genoa_Fiorentina", "away_tackles"] == 0.0
+    assert rows.loc["2025-11-08_Torino_Udinese", "home_possession"] == 0.0
+    assert rows.loc["2025-11-08_Torino_Udinese", "home_saves"] == 0.0
+
+    # nothing is left to take back, and nothing is filled back in
+    assert world.build()["matches_parquet"] == {"filled_cells": 0, "new_rows": 0, "unmatched": 0}
+    assert world.build(full=True)["matches_parquet"] == {"filled_cells": 0, "new_rows": 0, "unmatched": 0}
+    pd.testing.assert_frame_equal(pd.read_parquet(world.matches), after)
+
+
+def test_a_full_rebuild_starts_over_an_index_it_cannot_read(world):
+    """The full build is the way out of a damaged table. It reads the index to keep the row of a match whose
+    summary it cannot read this time; an index that is itself unreadable must not stop it."""
+    world.build()
+    good = world.frames()["index"]
+    world.tables["index"].write_bytes(b"not a parquet file")
+    with pytest.raises((OSError, ValueError)):
+        world.build()  # the daily build has nothing to compare the archive with: it says so
+    assert world.tables["index"].read_bytes() == b"not a parquet file"
+
+    report = world.build(full=True)
+    assert report["parsed_now"] == 3
+    rebuilt = world.frames()["index"]
+    pd.testing.assert_frame_equal(
+        rebuilt.sort_values("event_id").reset_index(drop=True),
+        good.sort_values("event_id").reset_index(drop=True),
+        check_dtype=False,
+    )
 
 
 def _correct_the_home_side_of_the_new_match(summary: dict) -> None:

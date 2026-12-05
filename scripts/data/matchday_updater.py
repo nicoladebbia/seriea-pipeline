@@ -880,9 +880,10 @@ def _espn_post_summary(league: str, match_date: str, home: str, away: str) -> di
 
 def _espn_stat_values(summary: dict) -> dict[str, float | None]:
     """{matches.parquet column: value} from the post-match boxscore, plus the
-    derived passing accuracy. Absent stats are absent, not zero."""
-    from scripts.data.live_espn import boxscore_by_side
-    sides = boxscore_by_side(summary.get("boxscore") or {})
+    derived passing accuracy. Absent stats are absent, not zero, and so is a
+    side whose boxscore ESPN served without filling it in (every stat 0)."""
+    from scripts.data.espn_record import boxscore
+    sides = boxscore(summary)
     out: dict[str, float | None] = {}
     for espn_key, stems in _ESPN_STAT_STEMS.items():
         for side in ("home", "away"):

@@ -553,6 +553,10 @@ def update_matches(index: pd.DataFrame, shots_ready: bool, path: Path | None = N
     the tables. A cell the index has nothing for is left as it is. Both kinds
     of write are counted in ``filled_cells``.
 
+    The one thing taken back is this module's own mistake: the zeros of a
+    boxscore ESPN served and did not fill in (``_clear_unrecorded``, counted
+    in ``cleared_cells`` when there were any).
+
     A match with no row is appended only when both club names are canonical
     (a value of ``TEAM_NAME_MAP``). An unknown spelling is not a new match, it
     is a known match under a name the normaliser has never seen: ESPN's "Chievo
@@ -570,6 +574,7 @@ def update_matches(index: pd.DataFrame, shots_ready: bool, path: Path | None = N
     canonical = set(TEAM_NAME_MAP.values())
     unknown: set[str] = set()
     new_rows: list[dict[str, Any]] = []
+    cleared = 0
     for row in index.itertuples(index=False):
         key = (row.season, row.home_team, row.away_team)
         pos = lookup.get(key)
@@ -581,6 +586,7 @@ def update_matches(index: pd.DataFrame, shots_ready: bool, path: Path | None = N
                 continue
             new_rows.append(_new_match_row(row, matches.columns))
             continue
+        cleared += _clear_unrecorded(matches, pos, row)
         if "data_source" in matches.columns and matches.at[pos, "data_source"] == er.SOURCE:
             for col, value in _espn_cells(row).items():
                 report["filled_cells"] += _fill(matches, pos, col, value, overwrite=True)
@@ -601,6 +607,9 @@ def update_matches(index: pd.DataFrame, shots_ready: bool, path: Path | None = N
         matches = pd.concat([matches, pd.DataFrame(new_rows)], ignore_index=True)
         matches = matches.sort_values(["match_date", "match_id"]).reset_index(drop=True)
         report["new_rows"] = len(new_rows)
+    if cleared:
+        report["cleared_cells"] = cleared
+        log.info("%d cell(s) of %s emptied: zeros of a boxscore ESPN did not fill in", cleared, path.name)
     if unknown:
         report["unknown_teams"] = sorted(unknown)
         log.error(
@@ -630,6 +639,37 @@ def _fill(frame: pd.DataFrame, pos: Any, col: str, value: Any, overwrite: bool =
         return 0
     frame.at[pos, col] = value
     return 1
+
+
+def _empty(value: Any) -> bool:
+    return value is None or bool(pd.isna(value))
+
+
+def _clear_unrecorded(matches: pd.DataFrame, pos: Any, row: Any) -> int:
+    """Empty the zeros a boxscore ESPN served and did not fill in left in a row; cells emptied.
+
+    Until 2026-12 such a boxscore was read as a measurement and filled in here:
+    possession 0, tackles 0, passes 0 on 195 sides of 99 rows, which every
+    rolling mean then read. A side cannot have had no possession: where the
+    row says 0 and the index has no boxscore for that side, the zeros in the
+    columns this module fills (``_BOX_TO_MATCHES``) are that boxscore's, and
+    they are emptied. A real zero (no offside in a match whose boxscore is on
+    record) is never touched.
+    """
+    cleared = 0
+    for side in ("home", "away"):
+        possession = f"{side}_possession"
+        if possession not in matches.columns or not _empty(getattr(row, possession, None)):
+            continue
+        held = matches.at[pos, possession]
+        if _empty(held) or held != 0:
+            continue
+        for stem in _BOX_TO_MATCHES.values():
+            col = f"{side}_{stem}"
+            if col in matches.columns and not _empty(matches.at[pos, col]) and matches.at[pos, col] == 0:
+                matches.at[pos, col] = None
+                cleared += 1
+    return cleared
 
 
 def _share(part: Any, whole: Any) -> float | None:
@@ -704,6 +744,19 @@ def _espn_cells(row: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _stored_index(full: bool) -> pd.DataFrame | None:
+    """The index on disk, None when there is none. A full build starts over an index it cannot read."""
+    if not INDEX_PATH.exists():
+        return None
+    try:
+        return pd.read_parquet(INDEX_PATH)
+    except (OSError, ValueError) as exc:
+        if not full:
+            raise
+        log.warning("index %s is unreadable (%s): the full build starts it over", INDEX_PATH, exc)
+        return None
+
+
 def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
     calendar = load_calendar(root)
     if not calendar:
@@ -713,7 +766,7 @@ def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
     for matches in calendar.values():
         weeks.update(matchweeks(matches))
 
-    index = pd.read_parquet(INDEX_PATH) if INDEX_PATH.exists() else None
+    index = _stored_index(full)
     pending = pending_events(calendar, index, full, root)
     rows, index_rows = parse_events(pending, weeks)
     # Only what was actually parsed is replaced. A summary that could not be
