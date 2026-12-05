@@ -4,6 +4,8 @@
 row-level block: which line, model vs market Over probability, and the slip's
 verdict (selected / near-miss / none / gated / no odds / no model).
 """
+from pathlib import Path
+
 import pytest
 
 from web.app import _ou_signal
@@ -164,9 +166,23 @@ def test_factor_veto_is_its_own_status_not_a_near_miss():
 
 
 def test_importing_the_web_app_in_a_test_starts_no_background_writer():
-    """Both loops write the real tree (settlement, the market-analysis chain);
-    the intel loop acts on its first tick whenever odds_full.json is on disk."""
+    """The market-analysis loop writes the real tree and acts on its first tick
+    whenever odds_full.json is on disk."""
     import web.app as appmod
 
     assert appmod._in_test_process() is True
-    assert appmod._auto_settle_thread is None and appmod._intel_maint_thread is None
+    assert appmod._intel_maint_thread is None
+
+
+def test_the_web_process_runs_no_settlement_loop():
+    """A thread in the dashboard settled the journal every five minutes beside
+    the launchd job that does the same, armed for good by twelve superseded rows
+    (63 runs in one day's log) and with a shorter list of steps than the job.
+    The job settles; POST /api/settle stays as the button for a person."""
+    import web.app as appmod
+
+    source = Path(appmod.__file__).read_text()
+    for gone in ("_auto_settle_loop", "start_auto_settle", "_has_unsettled_past_bets"):
+        assert gone not in source, f"web/app.py carries {gone} again"
+    rules = {rule.rule for rule in appmod.app.url_map.iter_rules()}
+    assert "/api/settle/scheduler" not in rules and "/api/settle" in rules

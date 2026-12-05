@@ -56,8 +56,11 @@ def test_a_check_that_cannot_run_says_so_and_does_not_stop_the_settlement(monkey
     assert cards == []
 
 
-@pytest.mark.parametrize("settled, checked", [(1, 1), (0, 0)])
-def test_the_settlement_job_reaches_the_check_when_it_settled_something(monkeypatch, settled, checked):
+@pytest.fixture
+def settle_job(monkeypatch, tmp_path):
+    """run_settle with everything around the after-settlement step stubbed: the
+    journal's newest settlement stamp is ``state["newest"]``, this run's own
+    count is ``state["settled"]``, the marker lives in tmp."""
     import ml.correction_layer as correction_layer
     import scripts.betting.auto_settle as auto_settle
     import scripts.betting.bet_journal as bet_journal
@@ -69,19 +72,62 @@ def test_the_settlement_job_reaches_the_check_when_it_settled_something(monkeypa
         def load(self):
             return None
 
-    calls: list[str] = []
+    state = {"newest": "", "settled": 0, "risk": 0, "match_day": True, "streak": 1, "streak_cards": []}
+    monkeypatch.setattr(scheduler, "_RISK_CHECK_MARKER", tmp_path / "risk_check_state.json")
+    monkeypatch.setattr(scheduler, "_newest_settlement", lambda: state["newest"])
     monkeypatch.setattr(scheduler, "_maybe_proof_of_edge", lambda: None)
-    monkeypatch.setattr(scheduler, "is_match_day", lambda *a, **k: True)
+    monkeypatch.setattr(scheduler, "is_match_day", lambda *a, **k: state["match_day"])
     monkeypatch.setattr(scheduler, "_post_settlement_wrap", lambda result: None)
     monkeypatch.setattr(scheduler, "run_post_matchday_ingest", lambda: {})
-    monkeypatch.setattr(scheduler, "_post_settlement_risk_check", lambda: calls.append("risk") or {})
+    monkeypatch.setattr(scheduler, "_post_settlement_risk_check", lambda: state.__setitem__("risk", state["risk"] + 1) or {})
     monkeypatch.setattr(component_ledger, "run", lambda: {})
     monkeypatch.setattr(correction_layer, "CorrectionLayer", _Layer)
     monkeypatch.setattr(bet_journal, "get_pending_bets", lambda *a, **k: [])
-    monkeypatch.setattr(bet_journal, "get_journal_stats", lambda *a, **k: {"current_streak": 1})
+    monkeypatch.setattr(bet_journal, "get_journal_stats", lambda *a, **k: {"current_streak": state["streak"]})
+    monkeypatch.setattr("scripts.pipeline.notify.notify_loss_streak",
+                        lambda n, **k: state["streak_cards"].append(n))
     monkeypatch.setattr(
-        auto_settle, "run", lambda days_from=3: {"settlement": {"settled": settled, "profit": 5.97}, "alerts": []}
+        auto_settle, "run",
+        lambda days_from=3: {"settlement": {"settled": state["settled"], "profit": 5.97}, "alerts": []},
     )
+    return state
 
+
+def test_the_settlement_job_checks_the_gates_once_per_settlement_in_the_journal(settle_job):
+    state = settle_job
+    assert scheduler.run_settle() is True and state["risk"] == 0  # nothing settled, ever
+
+    state.update(settled=1, newest="2026-12-05T21:40:00+00:00")  # this run settled one
+    assert scheduler.run_settle() is True and state["risk"] == 1
+
+    state["settled"] = 0  # the next ticks settle nothing and the journal has nothing new
+    assert scheduler.run_settle() is True and scheduler.run_settle() is True
+    assert state["risk"] == 1
+
+
+def test_a_settlement_made_by_another_path_is_checked_too(settle_job):
+    """The dashboard's button (pressed by an open betting page a minute after
+    the whistle) settles the same journal. This job then settles nothing: until
+    2026-12-05 that meant no risk check and no loss-streak card for that bet."""
+    state = settle_job
+    state.update(settled=0, newest="2026-12-05T21:40:00+00:00", streak=-5)
     assert scheduler.run_settle() is True
-    assert len(calls) == checked
+    assert state["risk"] == 1 and state["streak_cards"] == [5]
+    assert scheduler.run_settle() is True
+    assert state["risk"] == 1 and state["streak_cards"] == [5]  # once per settlement
+
+    # and on a day with no match and nothing pending, where the job stops early
+    state.update(match_day=False, newest="2026-12-06T10:00:00+00:00")
+    assert scheduler.run_settle() is True
+    assert state["risk"] == 2
+
+
+def test_the_newest_settlement_is_read_from_the_journal_in_utc(monkeypatch):
+    import scripts.betting.bet_journal as bet_journal
+
+    monkeypatch.setattr(bet_journal, "get_settled_bets", lambda *a, **k: [
+        {"settled_at": "2026-12-04T23:10:00+00:00"}, {"settled_at": None}, {"settled_at": "2026-12-05T22:40:00+01:00"},
+    ])
+    assert scheduler._newest_settlement() == "2026-12-05T21:40:00+00:00"
+    monkeypatch.setattr(bet_journal, "get_settled_bets", lambda *a, **k: [])
+    assert scheduler._newest_settlement() == ""

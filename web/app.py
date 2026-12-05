@@ -4852,12 +4852,6 @@ def api_system():
         "lessons": lessons.get("lessons", []) if isinstance(lessons, dict) else [],
         "market_adjustments": market_adj,
         "deployment_state": deployment,
-        "auto_settle": {
-            "active": _auto_settle_active,
-            "last_run": _auto_settle_last_run,
-            "last_result": _auto_settle_last_result,
-            "interval_seconds": SETTLE_CHECK_INTERVAL,
-        },
         "active_leagues": _active_leagues_info(),
     })
 
@@ -7295,132 +7289,14 @@ def api_open_bets():
 
 
 # ---------------------------------------------------------------------------
-# Background Auto-Settlement Scheduler
+# No settlement loop here (2026-12-05). A thread in this process settled the
+# journal every five minutes beside the launchd settlement job, which does the
+# same every five minutes. It was armed for good by twelve superseded rows of
+# last spring (63 runs in one day's log), and it ran a shorter list of steps
+# than the job: whichever settled first decided what happened afterwards. The
+# job settles (scripts.pipeline.scheduler settle); POST /api/settle is the
+# button for a person.
 # ---------------------------------------------------------------------------
-# Runs every 5 minutes while the Flask app is running.  Checks if there are
-# unsettled bets whose match dates have passed, and if so fetches results
-# from ESPN and settles them.  Costs no API credits; ESPN is asked only when a
-# journaled match is past its final whistle and still without a result.
-# ---------------------------------------------------------------------------
-
-_auto_settle_thread = None
-_auto_settle_active = False
-_auto_settle_last_run = ""
-_auto_settle_last_result = {}
-
-SETTLE_CHECK_INTERVAL = 300   # 5 minutes between checks
-SETTLE_QUIET_HOURS = (2, 10)  # Don't check between 2 AM and 10 AM (no matches)
-
-
-def _auto_settle_loop():
-    """Background loop: check for unsettled bets and settle when matches complete."""
-    global _auto_settle_active, _auto_settle_last_run, _auto_settle_last_result
-    import time as _time
-    _auto_settle_active = True
-    log.info("Auto-settle scheduler started (every %ds)", SETTLE_CHECK_INTERVAL)
-
-    while _auto_settle_active:
-        try:
-            _time.sleep(SETTLE_CHECK_INTERVAL)
-
-            # Skip quiet hours (no matches finishing at 3 AM)
-            hour = now_local().hour
-            if SETTLE_QUIET_HOURS[0] <= hour < SETTLE_QUIET_HOURS[1]:
-                continue
-
-            # Skip if another settlement or refresh is already running
-            if _settle_running or _smart_refresh_running or _pipeline_running:
-                continue
-
-            # Check if there are unsettled bets with past match dates
-            has_unsettled = _has_unsettled_past_bets()
-            if not has_unsettled:
-                continue
-
-            # Run full settlement (same flow as /api/settle)
-            log.info("Auto-settle: found unsettled past bets, fetching results...")
-            _auto_settle_last_run = now_utc().isoformat()
-            try:
-                from scripts.data.results_fetcher import fetch_and_settle
-                summary = fetch_and_settle()
-                settled = summary.get("settled", 0)
-
-                # Also settle player props
-                prop_summary = {}
-                try:
-                    from scripts.betting.prop_tracker import settle_props
-                    prop_summary = settle_props()
-                    if prop_summary.get("total_settled", 0) > 0:
-                        log.info("Auto-settle: settled %d player props",
-                                 prop_summary["total_settled"])
-                except Exception as e:
-                    log.warning("Auto-settle prop settlement failed: %s", e)
-
-                # Post-settle matchday update removed — module scripts.pipeline.matchday_update
-                # does not exist. Settlement proceeds without post-settle data ingest.
-
-                _auto_settle_last_result = {
-                    "settled": settled,
-                    "summary": summary,
-                    "prop_settlement": prop_summary,
-                }
-
-                if settled > 0:
-                    log.info("Auto-settle: settled %d bets | P&L: %+.2f | Balance: %.2f",
-                             settled, summary.get("profit", 0), summary.get("new_balance", 0))
-
-                    # Settlement notification (milestone/drawdown pings removed
-                    # 2026-08-27 — the settlement card carries drawdown inline)
-                    try:
-                        from scripts.pipeline.notify import notify_settlement
-                        won = summary.get("won", 0)
-                        lost = summary.get("lost", 0)
-                        push = summary.get("push", 0)
-                        profit = summary.get("profit", summary.get("net_profit", 0)) or 0
-                        new_balance = summary.get("new_balance", summary.get("balance", 0)) or 0
-                        notify_settlement(
-                            settled=settled, won=won, lost=lost, push=push,
-                            profit=profit, balance=new_balance,
-                        )
-                    except Exception as e:
-                        log.debug("Auto-settle notification failed: %s", e)
-                else:
-                    log.debug("Auto-settle: no new results to settle")
-            except Exception as e:
-                log.error("Auto-settle failed: %s", e)
-                _auto_settle_last_result = {"error": str(e)}
-
-        except Exception as e:
-            log.error("Auto-settle loop error: %s", e)
-
-    log.info("Auto-settle scheduler stopped")
-
-
-def _has_unsettled_past_bets() -> bool:
-    """Check if there are pending/superseded bets whose match date has passed or is today.
-
-    Same-day matches can finish within ~2 hours, so we check today's matches
-    too (the settle flow will skip any that haven't completed yet).
-    """
-    try:
-        journal_path = BETTING_DIR / "bet_journal.json"
-        if not journal_path.exists():
-            return False
-        with open(journal_path) as f:
-            journal = json.load(f)
-        bets = journal.get("bets", {})
-        today = now_local().strftime("%Y-%m-%d")
-        for bet in bets.values():
-            status = bet.get("status", "")
-            if status not in ("pending", "superseded"):
-                continue
-            match_date = bet.get("date", "9999-99-99")
-            if match_date <= today:  # <= includes same-day matches
-                return True
-        return False
-    except Exception:
-        return False
-
 
 # ---------------------------------------------------------------------------
 # Background Market-Intel Maintenance
@@ -7479,34 +7355,6 @@ def start_intel_maintenance():
     _intel_maint_active = True
     _intel_maint_thread = threading.Thread(target=_intel_maintenance_loop, daemon=True)
     _intel_maint_thread.start()
-
-
-def start_auto_settle():
-    """Start the background auto-settlement thread."""
-    global _auto_settle_thread, _auto_settle_active
-    if _auto_settle_thread and _auto_settle_thread.is_alive():
-        return  # Already running
-    _auto_settle_active = True
-    _auto_settle_thread = threading.Thread(target=_auto_settle_loop, daemon=True)
-    _auto_settle_thread.start()
-
-
-def stop_auto_settle():
-    """Stop the background auto-settlement thread."""
-    global _auto_settle_active
-    _auto_settle_active = False
-
-
-@app.route("/api/settle/scheduler")
-def api_settle_scheduler():
-    """Check auto-settle scheduler status."""
-    return jsonify({
-        "active": _auto_settle_active,
-        "last_run": _auto_settle_last_run,
-        "last_result": _auto_settle_last_result,
-        "interval_seconds": SETTLE_CHECK_INTERVAL,
-        "quiet_hours": list(SETTLE_QUIET_HOURS),
-    })
 
 
 # ---------------------------------------------------------------------------
@@ -7598,9 +7446,8 @@ def _in_test_process() -> bool:
     return "pytest" in sys.modules or bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
-# Start auto-settle on app startup (outside of debug reloader, never under pytest)
+# Start the market-intel thread on app startup (outside of debug reloader, never under pytest)
 if (os.environ.get("WERKZEUG_RUN_MAIN") == "true" or not app.debug) and not _in_test_process():
-    start_auto_settle()
     start_intel_maintenance()
 
     # The live loop is its own launchd process (com.seriea-pipeline.live-loop); nothing to arm here.
