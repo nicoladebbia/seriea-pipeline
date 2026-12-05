@@ -253,7 +253,6 @@ class PlayerXGDatabase:
 
         self.loaded = True
         log.info(f"Built {len(self.profiles)} player profiles for {len(self.team_profiles)} teams")
-        self.validate_against_squads()
         return True
 
     def get_team_top_contributors(self, team: str, n: int = 5, metric: str = "xg_xa_per_90") -> List[Tuple[str, float]]:
@@ -313,7 +312,6 @@ class PlayerXGDatabase:
 
         self.loaded = True
         log.info(f"Loaded {len(self.profiles)} player profiles")
-        self.validate_against_squads()
         return True
 
 
@@ -386,63 +384,6 @@ class PlayerXGDatabase:
                  added, len(self.profiles), len(self.team_profiles))
         self.loaded = True
         return True
-
-    def validate_against_squads(self, squads_path: Path = None) -> int:
-        """Remove profiles for players no longer at their listed team.
-
-        Cross-references current squad rosters to prune departed players.
-
-        Args:
-            squads_path: Path to current_squads.json. Uses default if None.
-
-        Returns:
-            Number of profiles removed.
-        """
-        if squads_path is None:
-            squads_path = DATA_DIR / "squads" / "current_squads.json"
-
-        if not squads_path.exists():
-            return 0
-
-        try:
-            with open(squads_path) as f:
-                squad_data = json.load(f)
-        except Exception:
-            return 0
-
-        teams = squad_data.get("teams", {})
-        if not teams:
-            return 0
-
-        # Build set of (normalized_name, team) for current players
-        current_players = set()
-        for team_name, team_data in teams.items():
-            for player in team_data.get("players", []):
-                norm = normalize_player_name(player.get("name", ""))
-                if norm:
-                    current_players.add((norm, team_name))
-
-        # Find profiles to remove
-        to_remove = []
-        for key, profile in self.profiles.items():
-            team = profile.team
-            # Only validate teams that appear in squad data
-            if team not in teams:
-                continue
-            norm = normalize_player_name(profile.player_name)
-            if (norm, team) not in current_players:
-                to_remove.append(key)
-
-        # Remove departed players
-        for key in to_remove:
-            profile = self.profiles.pop(key)
-            team_dict = self.team_profiles.get(profile.team, {})
-            team_dict.pop(profile.player_name, None)
-
-        if to_remove:
-            log.info(f"Removed {len(to_remove)} departed player profiles from xG database")
-
-        return len(to_remove)
 
 
 class LineupXGPredictor:

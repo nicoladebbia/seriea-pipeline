@@ -401,7 +401,6 @@ module = [
     "scripts.betting.picks",
     "scripts.betting.player_predictions",
     "scripts.betting.player_prop_odds",
-    "scripts.betting.player_props",
     "scripts.betting.prop_tracker",
     "scripts.betting.risk_controls",
     "scripts.data.backfill_transfer_windows",

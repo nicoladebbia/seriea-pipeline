@@ -3842,7 +3842,6 @@ def api_betting():
     standings_raw = _load_all_leagues_json("standings.json", "standings")
     h2h_raw = _load_all_leagues_json("h2h_upcoming.json", "h2h")
     extended_raw = _load_json(UPCOMING_DIR / "extended_markets.json")
-    player_props_raw = _load_json(UPCOMING_DIR / "player_props.json")
 
     # Step 2: additional data sources
     sentiment_raw = _load_json(UPCOMING_DIR / "sentiment_analysis.json")
@@ -3873,7 +3872,6 @@ def api_betting():
     standings = standings_raw.get("standings", {}) if isinstance(standings_raw, dict) else {}
     h2h_map = h2h_raw.get("h2h", {}) if isinstance(h2h_raw, dict) else {}
     ext_matches = extended_raw.get("matches", {}) if isinstance(extended_raw, dict) else {}
-    pp_matches = player_props_raw.get("matches", {}) if isinstance(player_props_raw, dict) else {}
 
     sentiment_list = sentiment_raw.get("matches", []) if isinstance(sentiment_raw, dict) else []
     sentiment_by_match = _index_list_by_match(sentiment_list)
@@ -4107,9 +4105,6 @@ def api_betting():
             "neutral_factors": pred.get("neutral_factors", []),
             "draw_analysis": pred.get("draw_analysis", {}),
 
-            # Player props
-            "player_props": pp_matches.get(match_key, {}),
-
             # All bets for this match
             "bets": bets_by_match.get(match_key, []),
 
@@ -4275,7 +4270,6 @@ def api_betting():
         "corners_predictions": corners_predictions,
         "match_context": match_context,
         "extended_markets": ext_matches,
-        "player_props": pp_matches,
         "parlays": parlay_raw if isinstance(parlay_raw, dict) else {},
         "pipeline_running": _pipeline_running,
         # NEW: match-centric unified data
@@ -5435,10 +5429,6 @@ def api_live_props(match_slug):
     # Load prop value bets
     prop_vb = _load_json(UPCOMING_DIR / "player_prop_value_bets.json")
     all_bets = prop_vb.get("bets", []) if isinstance(prop_vb, dict) else []
-
-    # Also load base props for richer data
-    prop_base = _load_json(UPCOMING_DIR / "player_props.json")
-    pp_matches = prop_base.get("matches", {}) if isinstance(prop_base, dict) else {}
 
     # Filter bets for this match (try normalized key match)
     norm_target = None

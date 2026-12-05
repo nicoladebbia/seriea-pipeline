@@ -5974,17 +5974,6 @@ These dirs contain many files (often one per match, day, or experiment). Summari
 
 ---
 
-### `data/squads/`
-
-- **Description:** Squad snapshots  
-- **File count:** 2  
-- **Total size:** 152.0KB  
-- **Extensions:** {'.json': 2}  
-- **Newest file:** `data/squads/current_squads.json` (120.5KB, 2026-04-21)  
-- **Schema:** dict with 4 keys: `['fetched_at', 'source', 'season', 'teams']`
-
----
-
 ### `data/understat/`
 
 - **Description:** Historic per-season understat dumps  

@@ -65,7 +65,6 @@ def _player_stats(tmp_path: Path) -> Path:
 def predictor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LineupXGPredictor:
     matches, stats = _match_record(tmp_path), _player_stats(tmp_path)
     db = PlayerXGDatabase()
-    monkeypatch.setattr(db, "validate_against_squads", lambda *a, **k: 0)
     assert db.build_from_sofascore(stats)
     monkeypatch.setattr(LineupXGPredictor, "__init__", lambda self, player_db: None)
     p = LineupXGPredictor(db)

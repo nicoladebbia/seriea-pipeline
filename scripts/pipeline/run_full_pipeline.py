@@ -6,7 +6,6 @@ Runs the complete betting AI pipeline with all models and intelligence systems.
 Pipeline Steps:
  1. Fetch multi-market odds
  2. Sync matches from Odds API
- 3. Refresh squad rosters (API-Football / Football-Data.org)
  4. Save per-bookmaker data
  5. Bookmaker analysis (sharp/soft divergence)
  6. Track odds movement (enhanced with per-bookmaker snapshots)
@@ -15,15 +14,11 @@ Pipeline Steps:
  9. Fetch confirmed lineups (pre-kickoff)
 10. Fetch injury data
 11. Ensemble predictions (enhanced with confirmed lineups)
-11b. Formation predictions (SofaScore position-based)
-11c. Match stats predictions (shots, cards, possession, fouls)
+11b. Match stats predictions (shots, cards, possession, fouls)
 12. Generate current standings
 13. Generate H2H records
 14. Extended markets (double chance, team totals, exact score, etc.)
-15. Player props (goalscorer predictions)
 16. Sentiment analysis (Perplexity AI)
-17. Player analysis
-18. Intelligence adjustments (enhanced with market intel)
 19. Over/Under model
 20. Handicap model
 21. Cards model
@@ -1589,22 +1584,9 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
         odds_analysis_ready.set()
         shared["timings"]["group_a"] = time.time() - t0
 
-    # ---- Group B: Independent steps (3, 9, 10) ----
+    # ---- Group B: Independent steps (9, 10) ----
     def group_b():
         t0 = time.time()
-        # Step 3: Refresh squads
-        ts_step(3, total_steps, "Refreshing Squad Data")
-        try:
-            from scraper.squad_fetcher import fetch_and_save_squads
-            squad_data = fetch_and_save_squads()
-            teams_count = len(squad_data.get("teams", {}))
-            total_players = sum(len(t.get("players", [])) for t in squad_data.get("teams", {}).values())
-            source = squad_data.get("source", "unknown")
-            ts_print(f"  Squad data: {teams_count} teams, {total_players} players (source: {source})")
-        except Exception as e:
-            ts_print(f"  Squad refresh warning: {e}")
-            log.warning(f"Squad refresh error: {e}")
-
         # Step 9: Fetch lineups
         ts_step(9, total_steps, "Fetching Confirmed Lineups")
         try:
@@ -1685,7 +1667,7 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
     with ThreadPoolExecutor(max_workers=3) as executor:
         futures = {
             executor.submit(group_a): "Group A (odds chain)",
-            executor.submit(group_b): "Group B (squads/lineups/injuries)",
+            executor.submit(group_b): "Group B (lineups/injuries)",
             executor.submit(group_c): "Group C (cross-market/intel)",
         }
         for future in as_completed(futures):
@@ -1853,18 +1835,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         except Exception as e:
             print(f"  Historical odds refresh warning: {e}")
             log.warning(f"Historical odds refresh error: {e}")
-
-        step(3, total_steps, "Refreshing Squad Data")
-        try:
-            from scraper.squad_fetcher import fetch_and_save_squads
-            squad_data = fetch_and_save_squads()
-            teams_count = len(squad_data.get("teams", {}))
-            total_players = sum(len(t.get("players", [])) for t in squad_data.get("teams", {}).values())
-            source = squad_data.get("source", "unknown")
-            print(f"  Squad data: {teams_count} teams, {total_players} players (source: {source})")
-        except Exception as e:
-            print(f"  Squad refresh warning: {e}")
-            log.warning(f"Squad refresh error: {e}")
 
         step(4, total_steps, "Saving Per-Bookmaker Data")
         try:
@@ -2195,19 +2165,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     except Exception as e:
         print(f"  Extended markets warning: {e}")
         log.warning(f"Extended markets error: {e}")
-
-    # =========================================================================
-    # Step 15: Player Props (Goalscorer Predictions)
-    # =========================================================================
-    step(15, total_steps, "Generating Player Props")
-    try:
-        from scripts.betting.player_props import generate_player_props
-        pp = generate_player_props()
-        total_players = sum(len(m["players"]) for m in pp.get("matches", {}).values())
-        print(f"  Generated player props for {pp.get('match_count', 0)} matches ({total_players} players)")
-    except Exception as e:
-        print(f"  Player props warning: {e}")
-        log.warning(f"Player props error: {e}")
 
     # =========================================================================
     # Step 16: Sentiment Analysis — DISABLED 2026-05-06
@@ -2803,7 +2760,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     output_files = [
         "data/quality_report.json",
         "data/quality/correlation_report.json",
-        "data/squads/current_squads.json",
         "data/upcoming/odds.json",
         "data/upcoming/odds_totals.json",
         "data/upcoming/odds_spreads.json",
@@ -2829,7 +2785,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         "data/upcoming/h2h_upcoming.json",
         "data/upcoming/extended_markets.json",
         "data/upcoming/unified_report.json",
-        "data/upcoming/player_props.json",
         "data/upcoming/results.json",
         "data/betting/betting_slip.json",
         "data/upcoming/unified_bet_slip.json",
@@ -2935,7 +2890,7 @@ def main():
     parser.add_argument("--bankroll", type=float, default=0,
                        help="Bankroll amount (default: 0 = auto-load from journal)")
     parser.add_argument("--snapshot-only", action="store_true",
-                       help="Only run Steps 1-6 (fetch + snapshot + squads, one odds fetch)")
+                       help="Only run Steps 1-6 (fetch + snapshot, one odds fetch)")
     parser.add_argument("--pre-kickoff", action="store_true",
                        help="Pre-kickoff mode: fetch lineups + quick predictions (~25s)")
     parser.add_argument("--live-monitor", action="store_true",

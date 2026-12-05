@@ -1827,30 +1827,14 @@ function renderTabSquads(m, mk) {
     }
   }
 
-  // Goalscorer predictions
+  // Likely scorers: the forwards of the predicted eleven, by xG per 90. The
+  // goal probabilities are on the match page (the measured player engine).
   {
-    const pp = m.player_props || {};
-    const propsPlayers = pp.players || [];
-    const propsLookup = {};
-    for (const p of propsPlayers) {
-      const n = (p.name || '').toLowerCase();
-      propsLookup[n] = p;
-      const parts = n.split(' ');
-      if (parts.length > 1) propsLookup['_sur_' + parts[parts.length - 1] + '_' + (p.team||'')] = p;
-    }
-    function getPropsForPlayer(name, team) {
-      const n = (name || '').toLowerCase();
-      if (propsLookup[n]) return propsLookup[n];
-      const parts = n.split(' ');
-      if (parts.length > 1) return propsLookup['_sur_' + parts[parts.length - 1] + '_' + team] || null;
-      return null;
-    }
     const scorerPositions = new Set(['F', 'FWD', 'ST', 'LS', 'RS', 'CF', 'RW', 'LW', 'CAM', 'LAM', 'RAM', 'SS']);
     const byXg = (a, b) => (b.xg_per90 ?? -1) - (a.xg_per90 ?? -1);
     const sides = [[m.home_team, hlp], [m.away_team, alp]];
-    const hasScorerData = sides.some(([t, tl]) => (tl.predicted_xi || []).length > 0);
-    if (hasScorerData || propsPlayers.length) {
-      html += `<div><div style="font-size:10px;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-tertiary);margin-bottom:var(--space-2);">Goalscorer Predictions</div>
+    if (sides.some(([, tl]) => (tl.predicted_xi || []).length > 0)) {
+      html += `<div><div style="font-size:10px;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-tertiary);margin-bottom:var(--space-2);">Likely Scorers</div>
       <div class="vb-grid-2">`;
       for (const [team, tl] of sides) {
         const xi = tl.predicted_xi || [];
@@ -1859,19 +1843,11 @@ function renderTabSquads(m, mk) {
         html += `<div><div style="font-size:10px;color:var(--text-tertiary);margin-bottom:4px;">${team}</div>
         <table class="vb-table"><thead><tr><th style="text-align:left;">Player</th><th>xG / 90</th><th>Start%</th><th>Status</th></tr></thead><tbody>`;
         for (const p of scorers.slice(0, 5)) {
-          const props = getPropsForPlayer(p.name, team);
           const statusCol = { certain: 'var(--green)', likely: 'var(--accent)', rotation: 'var(--amber)' }[p.status] || 'var(--text-tertiary)';
-          if (props && props.xg_per_90) {
-            html += `<tr><td style="font-size:12px;color:var(--text-secondary);">${p.name}</td>
-              <td class="vb-mono" style="text-align:center;color:var(--emerald);">${(props.xg_per_90||0).toFixed(2)} xG</td>
-              <td class="vb-mono" style="text-align:center;color:${(props.anytime_goal_prob||0)>0.3?'var(--green)':'var(--text-secondary)'};">${((props.anytime_goal_prob||0)*100).toFixed(0)}%</td>
-              <td style="text-align:center;font-size:12px;color:${statusCol};">${p.status || ''}</td></tr>`;
-          } else {
-            html += `<tr><td style="font-size:12px;color:var(--text-secondary);">${p.name}</td>
-              <td class="vb-mono" style="text-align:center;color:var(--text-tertiary);">${p.xg_per90 == null ? '\u2014' : p.xg_per90.toFixed(2)}</td>
-              <td class="vb-mono" style="text-align:center;color:var(--text-tertiary);">${startPct(p.start_pct)}</td>
-              <td style="text-align:center;font-size:12px;color:${statusCol};">${p.status || ''}</td></tr>`;
-          }
+          html += `<tr><td style="font-size:12px;color:var(--text-secondary);">${p.name}</td>
+            <td class="vb-mono" style="text-align:center;color:var(--text-tertiary);">${p.xg_per90 == null ? '—' : p.xg_per90.toFixed(2)}</td>
+            <td class="vb-mono" style="text-align:center;color:var(--text-tertiary);">${startPct(p.start_pct)}</td>
+            <td style="text-align:center;font-size:12px;color:${statusCol};">${p.status || ''}</td></tr>`;
         }
         html += `</tbody></table></div>`;
       }

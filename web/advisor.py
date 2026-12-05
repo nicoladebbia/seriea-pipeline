@@ -1008,29 +1008,6 @@ def _tool_get_player_stats(args: dict) -> str:
     except Exception as e:
         log.warning("Sofascore player lookup failed: %s", e)
 
-    # 3. Upcoming match props from player_props.json
-    props = load_json_safe(UPCOMING_DIR / "player_props.json")
-    for match_key, match_data in props.get("matches", {}).items():
-        if isinstance(match_data, dict):
-            for p in match_data.get("players", []):
-                if isinstance(p, dict) and all(
-                    w in _normalize_name(p.get("name", "")) for w in _normalize_name(player_q).split()
-                ):
-                    result["upcoming_props"] = {
-                        "match": match_key,
-                        "name": p.get("name"),
-                        "xg_per_90": p.get("xg_per_90"),
-                        "xa_per_90": p.get("xa_per_90"),
-                        "anytime_goal_prob": p.get("anytime_goal_prob"),
-                        "anytime_fair_odds": p.get("anytime_fair_odds"),
-                        "assist_prob": p.get("assist_prob"),
-                        "shots_expected": p.get("shots_expected"),
-                        "to_be_carded_prob": p.get("to_be_carded_prob"),
-                    }
-                    break
-        if "upcoming_props" in result:
-            break
-
     # 4. Market value + contract + salary estimate (2026-27 squad data). Lets the
     #    assistant answer "he earns X/month, has N years left, and last season
     #    played…" in one breath. Salary is a Capology ESTIMATE (fixed gross, excl.
@@ -2171,8 +2148,56 @@ def _tool_get_match_context(args: dict) -> str:
     return json.dumps(result, default=str)
 
 
+_PLAYER_TABLE = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
+_PLAYER_GATE = DATA_DIR / "models" / "player_floors" / "backtest.json"
+# The player markets a scorer question is about, as the engine names them.
+_SCORER_MARKETS = (("goalscorer", "goal"), ("assists", "assist"), ("shots_o15", "shots_over_1_5"),
+                   ("sot_o05", "shot_on_target"))
+_TIER_NOTE = (
+    "Every probability is the player engine's (scripts/betting/player_predictions), given the line-up named in "
+    "`lineup` (confirmed = the official sheet, predicted = the line-up model, recent = the last eleven). "
+    "tier A = this market passed its walk-forward test against the position's base rate; B = measured and short "
+    "of the bar, or the blend of a starter's and a substitute's price for a man who is not certain to start; "
+    "C = the position's base rate (he has no rate of his own). Say the tier when you quote a number. "
+    "season_* are this season's league totals for this club in the match record; null = not in the record."
+)
+
+
+def _season_scoring(team: str, season: str) -> dict[int, dict]:
+    """{player_id: this season's league totals at ``team``}, from the match
+    record's player table. A total nobody counted is absent, never 0."""
+    import pandas as pd
+
+    if not _PLAYER_TABLE.exists():
+        return {}
+    rows = pd.read_parquet(
+        _PLAYER_TABLE,
+        columns=["season", "date", "team", "player_id", "minutes", "goals", "assists", "total_shots", "xg"],
+    )
+    rows = rows[(rows["season"].astype(str) == season) & (rows["team"] == team) & (rows["minutes"] > 0)]
+    out: dict[int, dict] = {}
+    for pid, his in rows.sort_values("date").groupby("player_id"):
+        last3 = his.tail(3)
+        out[int(pid)] = {
+            "season_matches": int(len(his)),
+            "season_minutes": int(his["minutes"].sum()),
+            "season_goals": int(his["goals"].sum()),
+            "season_assists": int(his["assists"].sum()),
+            "season_xg": round(float(his["xg"].sum()), 2),
+            "season_shots": int(his["total_shots"].sum()),
+            "last_3_goals": int(last3["goals"].sum()),
+            "last_3_shots": int(last3["total_shots"].sum()),
+        }
+    return out
+
+
 def _tool_get_match_scorers(args: dict) -> str:
-    """Get ranked goalscorer candidates for a match with probabilities and season stats."""
+    """Who is likely to score in a fixture: the measured player engine's
+    probabilities for the men expected to play, each with its tier."""
+    from config.settings import get_current_season
+    from scripts.betting.player_predictions import match_player_floors
+    from web.match_markets import _player_tier
+
     home = args.get("home_team", "")
     away = args.get("away_team", "")
     h = _resolve_team(home)
@@ -2180,94 +2205,51 @@ def _tool_get_match_scorers(args: dict) -> str:
     if not h or not a:
         return json.dumps({"error": f"Could not resolve teams: {home}, {away}"})
 
-    result: dict[str, Any] = {"home_team": h, "away_team": a, "scorers": []}
-
-    # 1. Get anytime goal probabilities from player_props.json
-    props = load_json_safe(UPCOMING_DIR / "player_props.json")
-    props_by_name: dict[str, dict] = {}
-    for match_key, match_data in props.get("matches", {}).items():
-        if h in match_key and a in match_key:
-            for p in match_data.get("players", []):
-                props_by_name[p.get("name", "")] = {
-                    "anytime_goal_prob": p.get("anytime_goal_prob"),
-                    "anytime_fair_odds": p.get("anytime_fair_odds"),
-                    "two_plus_prob": p.get("two_plus_prob"),
-                    "first_goal_prob": p.get("first_goal_prob"),
-                    "assist_prob": p.get("assist_prob"),
-                    "shots_expected": p.get("shots_expected"),
-                    "sot_expected": p.get("sot_expected"),
-                    "xg_per_90": p.get("xg_per_90"),
-                    "xa_per_90": p.get("xa_per_90"),
-                    "to_be_carded_prob": p.get("to_be_carded_prob"),
-                    "team": p.get("team"),
-                }
-            break
-
-    # 2. Get season stats from parquet for both squads
-    season_stats: dict[str, dict] = {}
+    result: dict[str, Any] = {"home_team": h, "away_team": a}
+    fixture = _find_match(h, a, load_json_safe(UPCOMING_DIR / "predictions.json").get("predictions", []))
     try:
-        import pandas as pd
-        df = pd.read_parquet(DATA_DIR / "parsed" / "player_stats.parquet")
-        current = df[df["season"] == "2025-2026"] if "season" in df.columns else df[df["match_date"] >= "2025-08-01"]
-        for team in [h, a]:
-            team_df = current[current["team"] == team]
-            agg = team_df.groupby("player").agg(
-                goals=("goals", "sum"),
-                assists=("assists", "sum"),
-                xg=("xg", "sum"),
-                minutes=("minutes", "sum"),
-                matches=("player", "count"),
-                shots=("shots", "sum"),
-                shots_on_target=("shots_on_target", "sum"),
-            )
-            for name, row in agg.iterrows():
-                mins = row["minutes"]
-                per90 = mins / 90 if mins > 0 else 1
-                season_stats[name] = {
-                    "team": team,
-                    "goals": int(row["goals"]),
-                    "assists": int(row["assists"]),
-                    "xg": round(row["xg"], 2) if row["xg"] == row["xg"] else 0,
-                    "minutes": int(mins),
-                    "matches": int(row["matches"]),
-                    "goals_per_90": round(row["goals"] / per90, 2),
-                    "shots_per_90": round(row["shots"] / per90, 1) if row["shots"] == row["shots"] else 0,
-                }
-                # Recent form: last 3 matches goals
-                player_recent = team_df[team_df["player"] == name].sort_values("match_date", ascending=False).head(3)
-                season_stats[name]["last_3_goals"] = int(player_recent["goals"].sum())
-                season_stats[name]["last_3_shots"] = int(player_recent["shots"].sum()) if "shots" in player_recent else 0
-    except Exception as e:
-        log.warning("Match scorers parquet lookup failed: %s", e)
+        floors = match_player_floors(f"{h} vs {a}", h, a, "serie_a", date=(fixture or {}).get("date"))
+    except Exception as e:  # noqa: BLE001 - the tool says why it has nothing, it does not raise into the chat
+        log.warning("Match scorers: the player engine could not price %s vs %s: %s", h, a, e)
+        return json.dumps({**result, "error": f"The player engine could not price this match: {e}"})
+    if not floors:
+        return json.dumps({**result, "error": "No line-up to price for this match (no eleven on file for either club)."})
 
-    # 3. Merge and rank
-    all_players: dict[str, dict] = {}
+    gate = (load_json_safe(_PLAYER_GATE).get("gate")) or {}
+    season = get_current_season()
+    scorers: list[dict] = []
+    for side, team in (("home", h), ("away", a)):
+        totals = _season_scoring(team, season)
+        rows = []
+        for pl in floors.get(f"{side}_players") or []:
+            markets = pl.get("markets") or {}
+            goal = markets.get("goalscorer") or {}
+            if goal.get("prob") is None:
+                continue
+            row: dict[str, Any] = {
+                "name": pl.get("player_name"),
+                "team": team,
+                "position": pl.get("position"),
+                "lineup": pl.get("lineup"),
+                "start_prob": pl.get("start_prob"),
+                "projected_minutes": pl.get("proj_minutes"),
+            }
+            for key, label in _SCORER_MARKETS:
+                market = markets.get(key) or {}
+                if market.get("prob") is None:
+                    continue
+                row[f"{label}_prob"] = market["prob"]
+                row[f"{label}_tier"] = _player_tier(key, market, pl.get("role"), gate)[0]
+            row["goal_fair_odds"] = goal.get("odds_implied")
+            row.update(totals.get(int(pl["player_id"]), {}) if pl.get("player_id") is not None else {})
+            rows.append(row)
+        rows.sort(key=lambda r: r["goal_prob"], reverse=True)
+        result[f"{side}_scorers"] = rows[:8]
+        scorers.extend(rows[:8])
+    result["top_scorer_overall"] = max(scorers, key=lambda r: r["goal_prob"])["name"] if scorers else None
+    result["_note"] = _TIER_NOTE
 
-    # Add players from props (they're the ones expected to play)
-    for name, p_data in props_by_name.items():
-        all_players[name] = {**p_data, **(season_stats.get(name, {}))}
-
-    # Add top season scorers who might not be in props
-    for name, s_data in season_stats.items():
-        if name not in all_players and s_data.get("goals", 0) >= 3:
-            all_players[name] = s_data
-
-    # Sort by anytime goal probability (if available), then by season goals/90
-    scorers = sorted(
-        [{"name": k, **v} for k, v in all_players.items()],
-        key=lambda x: (x.get("anytime_goal_prob") or 0, x.get("goals_per_90", 0)),
-        reverse=True,
-    )
-
-    # Return top scorers per team
-    home_scorers = [s for s in scorers if s.get("team") == h][:8]
-    away_scorers = [s for s in scorers if s.get("team") == a][:8]
-
-    result["home_scorers"] = home_scorers
-    result["away_scorers"] = away_scorers
-    result["top_scorer_overall"] = scorers[0]["name"] if scorers else None
-
-    # Player prop odds if available
+    # A bookmaker's anytime-scorer prices, when a keyed fetch wrote them
     prop_odds = load_json_safe(UPCOMING_DIR / "player_prop_odds.json")
     for match_key, odds_data in prop_odds.get("matches", {}).items():
         if h in match_key and a in match_key:
@@ -3229,7 +3211,7 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_match_scorers",
-        "description": "Get ranked goalscorer candidates for a match. Returns both teams' players with: anytime goal probability, first goal probability, season goals, xG, goals/90, shots/90, recent form (last 3 games goals/shots), assist probability, card probability, and bookmaker goalscorer odds. Use when asked 'who will score', 'goalscorer picks', 'who to watch', or player prop bets for a specific match.",
+        "description": "Get ranked goalscorer candidates for a match, from the measured player engine. Returns, per side, the men expected to play (line-up basis: confirmed, predicted or recent) with: the probability to score, to assist, to take 2+ shots and to have a shot on target, each with its measured tier (A/B/C), the fair odds of a goal, start probability, projected minutes and this season's totals in the match record (matches, minutes, goals, assists, xG, shots, goals and shots in the last 3). Bookmaker goalscorer odds when a price was fetched. Use when asked 'who will score', 'goalscorer picks', 'who to watch', or player prop bets for a specific match.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -3403,7 +3385,7 @@ After calling tools, do NOT just summarize the data. Your job is to THINK DEEPER
 - For "best bets" / "what should I bet": call get_value_bets.
 - For player questions: call get_player_stats (it has club season data, per-90s, team ranking, wage/contract, Understat xG history, AND World Cup 2026 performance). ALWAYS call it — even when the question is specifically about a player's WORLD CUP form ("how did David do at the World Cup?", "his WC goals", "did he play well for his country"). The WC data lives INSIDE get_player_stats (world_cup_2026 field); there is no separate World Cup player tool. Never answer a player's WC performance from memory — call get_player_stats first. If the world_cup_2026 field is absent after the call, THEN say he didn't feature.
 - For team questions: call get_team_detail (has top scorers, form, standings, recent results).
-- For "who will score" / goalscorer questions: call get_match_scorers. It has anytime goal probabilities, xG/90, season goals, recent form, and bookmaker odds per player.
+- For "who will score" / goalscorer questions: call get_match_scorers. It has each expected player's goal probability with its measured tier, this season's goals and xG, the last 3 matches, and bookmaker odds when a price was fetched.
 - For "settle my bets" / "update results" / "check if my bets won" / "refresh results": call settle_bets. This fetches live results and settles everything. Then call get_results and get_bankroll_status to show the user what happened.
 - For "place the X bet" / "back X" / "bet on X" / "I want X" / "place all bets": call place_bet. If multiple bets match, present them and ask which one. After placing, confirm with bet details.
 - For "my bets" / "pending bets" / "what have I placed?": call manage_bets with action=list.
@@ -3459,7 +3441,7 @@ Do NOT use numbered headers like "1. Verdict" in your output — weave it natura
 - CRITICAL: Distinguish between UPCOMING matches (not yet played) and PAST matches (already played).
 - For UPCOMING matches ("who is the best player in X vs Y?", "who to watch", "key player"):
   → The match HASN'T HAPPENED yet — there are NO ratings or scores.
-  → Call get_match_prediction (has the prediction, its factors and the line-ups) AND/OR get_match_scorers (has goal probabilities, form, xG/90).
+  → Call get_match_prediction (has the prediction, its factors and the line-ups) AND/OR get_match_scorers (has goal probabilities with their tier, season totals, last 3 matches).
   → Answer based on form, season stats, xG, and predicted lineups. Do NOT call get_match_players for upcoming matches.
 - For PAST matches ("who was the best player in X vs Y", "show me match ratings", "how did X play"):
   → Call get_match_players(home="X", away="Y") — returns BOTH teams' full rated lineups + match events in ONE call
@@ -3500,7 +3482,7 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
 
 ## GOALSCORER ANALYSIS RULES
 - Call get_match_scorers to get ranked candidates with real probabilities.
-- Present a table: Player | Team | Goal Prob | Fair Odds | Season Goals | xG/90 | Last 3 Goals
+- Present a table: Player | Team | Goal Prob (tier) | Fair Odds | Season Goals | Season xG | Last 3 Goals
 - Give a clear pick: "Best anytime goalscorer bet: [Player] at [fair odds]. If bookmakers offer above [X], it's value."
 - Flag hot streaks: "Scored in last 2 of 3 games" matters more than season totals.
 - Compare fair odds vs. bookmaker odds when available. Fair odds below bookmaker = value.
@@ -3508,12 +3490,11 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
 - Don't just list — rank and opine. "Lautaro is the obvious pick but overpriced. Better value on [secondary striker]."
 
 ## CRITICAL: PLAYER PROP ODDS COMPARISON
-- Our model's anytime goal probabilities are ROUGH ESTIMATES based on xG/90 extrapolation. They are NOT specialized goalscorer models.
-- Bookmakers have dedicated goalscorer models with FAR more data and better calibration.
-- NEVER claim a "100% edge" or "bookmaker error" on player props. If our fair odds are 7.63 and the bookmaker offers 3.75, the bookmaker is almost certainly MORE accurate — they price these markets professionally.
-- Only claim genuine value on player props when the difference is small (e.g., our fair odds 2.27 vs bookmaker 2.50 = potential small edge).
-- When our model says low probability (e.g., 13%) but bookmaker offers short odds (e.g., 3.75), tell the user: "The bookmaker thinks this player scores more often than our model suggests. The bookmaker's goalscorer pricing is usually more reliable than our xG-based estimate."
-- For player props, be HONEST about our model's limitations. We're strong on match outcomes (1X2, O/U) but player props are outside our core competency.
+- The goal probability is the player engine's: the player's own rate in the match record, given the minutes his role implies, scored walk-forward against the base rate of his position. Its tier says how far that test got (A passed, B measured and short or a starter/substitute blend, C the position's base rate). It has NOT been scored against bookmaker prices.
+- Bookmakers price these markets professionally. NEVER claim a "100% edge" or a "bookmaker error" on a player prop. If our fair odds are 7.63 and the bookmaker offers 3.75, the bookmaker is almost certainly the more accurate one.
+- Only call a player prop possible value when the gap is small (e.g. our fair odds 2.27 against 2.50 offered) AND the tier is A, and say it is a paper angle: no player market stakes real money until its settled paper record clears the promotion bar.
+- When our number is low (e.g. 13%) and the bookmaker's price is short (e.g. 3.75), say so plainly: "The bookmaker thinks he scores more often than our engine does, and the bookmaker is usually right."
+- A tier C number is the average for his position, not a read on the player: say that instead of quoting it as his.
 
 ## BANKROLL ANALYSIS RULES
 - Show ROI, current balance, peak, and drawdown from peak.

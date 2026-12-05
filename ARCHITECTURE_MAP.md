@@ -368,7 +368,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scraper/lineup_fetcher.py` — grade A · keep
 - **Does:** Multi-source confirmed lineup fetcher (chain: ESPN → football-data.org → API-Football, a backup asked only for a match inside the lineup window that still has no sheet) with player name fuzzy matching and 60-90 min pre-kickoff confirmation. Writes `confirmed_lineups.json` (this run's sheets plus the ones on file confirmed in the last 12h: `merge_sheets` / `fresh_sheets`) and `lineup_chain_status.json` (why each source did or did not deliver, every run). To change how long a team sheet counts, the file is this one (`SHEET_KEEP_HOURS`); `health_check.check_lineup_sources` reads the sheets through `fresh_sheets`.
-- **Talks to:** imported_by: features/player_xg_model.py, scraper/squad_fetcher.py, scripts/pipeline/health_check.py, scripts/pipeline/run_full_pipeline.py, web/app.py; invoked by the lineup stages of scripts/pipeline/scheduler.py; imports: config/leagues.py (ACTIVE_LEAGUES, infer_league), config/settings.py (DATA_DIR, atomic_write_json, get_current_season), config/team_names.py (normalize_team), features/player_xg_model.py (PlayerXGDatabase), scraper/espn_lineups.py (fetch_lineups_espn), scraper/footballdata_lineups.py (fetch_lineups_footballdata), scripts/utils/match_timing.py (classify_match_window)
+- **Talks to:** imported_by: features/player_xg_model.py, scripts/pipeline/health_check.py, scripts/pipeline/run_full_pipeline.py, web/app.py; invoked by the lineup stages of scripts/pipeline/scheduler.py; imports: config/leagues.py (ACTIVE_LEAGUES, infer_league), config/settings.py (DATA_DIR, atomic_write_json, get_current_season), config/team_names.py (normalize_team), features/player_xg_model.py (PlayerXGDatabase), scraper/espn_lineups.py (fetch_lineups_espn), scraper/footballdata_lineups.py (fetch_lineups_footballdata), scripts/utils/match_timing.py (classify_match_window)
 - **Quality signals:** 100+ LOC (partial read), LineupFetcher class with API key fallback, player name normalization (unicode handling, accent stripping), fuzzy matching threshold (0.75), @dataclass MatchLineup, comprehensive multi-league support.
 
 
@@ -397,11 +397,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Scrape match incidents (goals, cards, subs, captain data) from Sofascore API with persistent session, connection reuse, and exponential backoff.
 - **Talks to:** imported_by: scripts/data/matchday_updater.py; imports: pandas, curl_cffi (optional), requests (fallback)
 - **Quality signals:** 572 LOC, session reuse with impersonation rotation, 8+ consecutive failure detection with 3-min pause + reset, exponential backoff (up to 60s), checkpoint saves every 100 matches, retry logic. Comprehensive incident parsing (_parse_incidents, _parse_captains) with dataclass-like row dicts.
-
-#### 🟢 `scraper/squad_fetcher.py` — grade B · keep
-- **Does:** Live squad roster fetcher from API-Football (primary) and Football-Data.org (fallback) with 7-day cache TTL.
-- **Talks to:** imported_by: scripts/pipeline/run_full_pipeline.py; imports: config/settings.py (DATA_DIR), config/team_names.py (TEAM_NAME_MAP), scraper/lineup_fetcher.py (normalize_player_name, standardize_api_team_name), requests (optional)
-- **Quality signals:** 80+ LOC (partial read), SquadFetcher class, position mapping for API-Football/Football-Data.org, cache freshness check (_is_cache_fresh), 7-day TTL.
 
 #### 🟢 `scraper/transfermarkt.py` — grade A · keep
 - **Does:** Scrape player market values and transfer data from Transfermarkt HTML (fallback) after preferred kaggle/transfermarkt-datasets option.
@@ -1351,11 +1346,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imports: config/{api_keys, settings, team_names}, scripts/betting/{player_predictions, prop_tracker}; Imported by: run_full_pipeline.py, scheduler.py
 - **Quality signals:** 707 LOC; API integration (Odds API); player fuzzy matching; model prediction alignment; value identification; proper error handling for API failures; live fetch capability
 
-#### 🟢 `scripts/betting/player_props.py` — grade B · keep
-- **Does:** Player props calculator: computes Poisson-based player prop probabilities (anytime scorer, shots O/U, fouls, tackles, etc.) from Sofascore rolling stats.
-- **Talks to:** Imports: config/settings.py; Imported by: run_full_pipeline.py
-- **Quality signals:** ~200 LOC; Poisson-based probability models; uses Sofascore rolling stats; lightweight alternative to ML models; integrated into pipeline for quick prop calculation
-
 #### 🟢 `scripts/betting/prop_tracker.py` — grade B · keep
 - **Does:** Player prop settlement and calibration: settles individual player prop outcomes, computes performance metrics per player/market, and generates calibration adjustments for probability rescaling.
 - **Talks to:** Imports: config/{settings, team_names}, scripts/utils/{ledger, parsing}; Imported by: player_prop_odds.py, web/app.py
@@ -1595,11 +1585,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Failed download tracking helper for scraper retry logic; stores and loads persistent JSON dict of failed URLs for subsequent retry attempts.
 - **Talks to:** Imports config/settings.py (atomic_write_json). Imported by scripts/data/scrape_sofascore.py.
 - **Quality signals:** 26 lines, 2 functions. Type hints (dict), docstrings. Safe JSON fallback on corrupt/missing files. Handles directory creation. No dead code. Directly used by 3 data scrapers for fault tolerance.
-
-#### 🔧 `scripts/utils/squad_maintenance.py` — grade B · keep
-- **Does:** Squad data quality utilities for checking freshness, validating against Understat xG data, identifying missing/stale teams, and printing injury summaries.
-- **Talks to:** Imports config/settings.py (DATA_DIR), config/team_names.py (SERIE_A_2025_26, normalize_team). No importers recorded.
-- **Quality signals:** 196 lines, 4 functions. Good docstrings, minimal type hints (should add List[Dict], Dict, etc). Uses pandas for Understat data. Includes emoji console output for visual feedback. Minor: hardcoded UNDERSTAT_TEAM_MAP should be in config; error handling is basic (print statements instead of logging).
 
 #### 🟢 `scripts/utils/state_backup.py` — grade A · keep
 - **Does:** Daily off-disk snapshot of the small state that cannot be re-derived. `run()` tars `data/betting`, `data/fantacalcio`, `data/monitoring` and `data/pipeline_state.json` into `state_<UTC stamp>.tar.gz` under the iCloud Drive folder `seriea-backups` (override with `SERIEA_BACKUP_DEST` or the `dest` argument), writing a `.part` file and renaming it, then keeps the newest `KEEP` archives and writes the heartbeat `data/monitoring/state_backup.json` (`ran_at`, `dest`, `bytes`, `kept`). It exits loudly when the destination's parent (iCloud Drive) is missing. `python -m scripts.utils.state_backup` prints the archive path.

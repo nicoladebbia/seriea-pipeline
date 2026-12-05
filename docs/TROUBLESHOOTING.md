@@ -38,8 +38,7 @@ The pipeline loads `.env` automatically via `python-dotenv`. Make sure the `.env
 FBref blocks aggressive scraping. The system has built-in rate limiting (12s delay), but if blocked:
 
 1. Wait 30-60 minutes before retrying
-2. The pipeline falls back to `current_squads.json` (covers ~7 teams) and xG profiles (all 20 teams)
-3. Historical data already downloaded is not affected
+2. Historical data already downloaded is not affected
 
 ### `ModuleNotFoundError: No module named 'catboost'`
 
@@ -207,10 +206,6 @@ All 634 profiles have `position: null`. This is a known limitation. The system:
 - Cross-references squad data when available
 - Infers position from xG patterns (high xG = forward, etc.)
 - Falls back to generic weights if position unknown
-
-### `current_squads.json has only 7 teams`
-
-FBref scraping was blocked before completing all 20 teams. The system falls back to xG profiles (which cover all 20 teams) for player-level features.
 
 ### Parquet file corruption
 
