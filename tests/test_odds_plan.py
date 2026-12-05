@@ -309,6 +309,9 @@ class FakeOddsApi:
         self.calls: list[dict] = []
         self.rejected = 0
         self.context = "setup"
+        self.broken: set[str] = set()  # event ids whose per-event request answers HTTP 500
+        self.listing_down = False  # the free /events listing answers HTTP 500
+        self.over = {1.5: 1.3, 2.5: 1.95}  # the Over price every book quotes, by line
 
     @property
     def remaining(self) -> int:
@@ -331,14 +334,17 @@ class FakeOddsApi:
         home, away = event["home_team"], event["away_team"]
         shapes = {
             "h2h": [{"name": home, "price": 2.1}, {"name": away, "price": 3.6}, {"name": "Draw", "price": 3.3}],
-            "totals": [{"name": "Over", "price": 1.95, "point": 2.5}, {"name": "Under", "price": 1.9, "point": 2.5}],
+            "totals": [
+                {"name": "Over", "price": self.over[2.5], "point": 2.5},
+                {"name": "Under", "price": 1.9, "point": 2.5},
+            ],
             "spreads": [{"name": home, "price": 1.9, "point": -0.5}, {"name": away, "price": 1.95, "point": 0.5}],
             "btts": [{"name": "Yes", "price": 1.8}, {"name": "No", "price": 2.0}],
             "draw_no_bet": [{"name": home, "price": 1.5}, {"name": away, "price": 2.6}],
         }
         lines = [
             {"name": side, "price": price, "point": point}
-            for point, over, under in ((1.5, 1.3, 3.4), (3.5, 3.1, 1.36))
+            for point, over, under in ((1.5, self.over[1.5], 3.4), (3.5, 3.1, 1.36))
             for side, price in (("Over", over), ("Under", under))
         ]
         return [
@@ -378,11 +384,15 @@ class FakeOddsApi:
         elif tail == ["events"]:
             kind, cost = "events_list", 0
             body = [self._public(e) for e in self._listed(sport)]
+            if self.listing_down:
+                status, body = 500, {"message": "internal error"}
         elif len(tail) == 3 and tail[0] == "events" and tail[2] == "odds":
             kind, event_id = "event", tail[1]
             event = next((e for e in self._listed(sport) if e["id"] == event_id), None)
             if event is None:
                 status, cost, body = 404, 0, {"message": "event not found"}
+            elif event_id in self.broken:
+                status, cost, body = 500, 0, {"message": "internal error"}
             else:
                 cost = len(set(markets)) * len(regions)
                 body = self._public(event, markets)
@@ -428,6 +438,8 @@ class World:
         self.clock = clock
         self.api = api
         self.closes = closes  # capture_clv(from_cache=...) calls made by the closing stage
+        self.datetime: type[datetime] = datetime  # the frozen datetime class, for modules with their own clock
+        self.real_capture_clv = None  # clv_capture.capture_clv as it was before the stub above replaced it
 
     def write_fixtures(self, events: dict[str, list[dict]]) -> None:
         """The Sofascore season files — BOTH leagues, as on the real disk."""
@@ -496,6 +508,8 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(of, "requests", api)
     monkeypatch.setattr(of.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(odds_tracker, "save_snapshot", lambda odds=None: None)
+    real_capture_clv = clv_capture.capture_clv
+    monkeypatch.setattr(clv_capture, "DATA_DIR", data)
     monkeypatch.setattr(
         clv_capture, "capture_clv", lambda dry_run=False, from_cache=False: closes.append(from_cache) or {"captured": 0}
     )
@@ -503,7 +517,10 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(sched, "ACTIVE_LEAGUES", ["serie_a"])
     _use_plan(monkeypatch, FREE_PLAN)
 
-    yield World(data, clock, api, closes)
+    sandbox = World(data, clock, api, closes)
+    sandbox.datetime = Frozen
+    sandbox.real_capture_clv = real_capture_clv
+    yield sandbox
 
     if old_tz is None:
         os.environ.pop("TZ", None)
@@ -757,6 +774,524 @@ def test_the_closing_capture_is_critical_and_reaches_the_journal(world):
     assert problem and "HARD STOP" in problem and world.api.calls == []
 
 
+def test_a_t30_with_no_kickoff_inside_its_window_buys_nothing(world):
+    """Fired for another league's match, or run by hand hours early: there is
+    no slot to price, so no bulk call is paid for one — and nothing went wrong."""
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    _one_slot(world, kickoff)
+    world.clock.now = kickoff - timedelta(hours=3)
+    assert of.fetch_commit_odds() == ({}, None)
+    # the API's own free listing was asked before the answer was allowed to be "none"
+    assert [(c["kind"], c["sport"], c["cost"]) for c in world.api.calls] == [("events_list", SERIE_A_KEY, 0)]
+
+
+def test_the_commit_is_bought_whole_or_not_at_all(world):
+    """One credit short of the slot: the bulk call alone would fit above the
+    hard stop, and used to be paid before the slot's O/U 1.5 lines were refused
+    one by one."""
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    _one_slot(world, kickoff)
+    world.clock.now = kickoff - timedelta(minutes=38)
+    cost = settings.lean_capture_cost(2)
+    left = of.HARD_STOP_REMAINING + cost - 1
+    world.api.used = FREE_PLAN - left
+    world.seed_usage(left, world.clock.now, FREE_PLAN - left)
+    odds, problem = of.fetch_commit_odds()
+    assert problem and "HARD STOP" in problem
+    assert world.api.calls == [], "part of a commit was bought"
+
+    world.api.used -= 1  # exactly enough: the whole slot, and the close of it stays payable
+    world.seed_usage(left + 1, world.clock.now, FREE_PLAN - left - 1)
+    odds, problem = of.fetch_commit_odds()
+    assert problem is None and len(world.api.paid()) == 3
+    assert world.api.remaining == of.HARD_STOP_REMAINING
+
+
+def _bulk_on_disk(world, *matches: tuple[str, str, datetime]) -> None:
+    """odds_full.json as an earlier bulk call left it, under the names given."""
+    path = world.data / "upcoming" / "odds_full.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = {
+        f"{home} vs {away}": {
+            "home_team": home,
+            "away_team": away,
+            "commence_time": kickoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        for home, away, kickoff in matches
+    }
+    path.write_text(json.dumps({"fetched_at": (world.clock.now - timedelta(hours=5)).isoformat(), "matches": rows}))
+
+
+def test_the_commit_is_costed_on_every_fixture_the_calendar_or_the_disk_knows(world):
+    """The disk holds one of the slot's two fixtures (the morning call ran
+    before the API listed the other). Costed on the disk's names alone the
+    commit looked a credit cheaper, was let through, and its second line was
+    refused after the bulk call had been paid."""
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    _one_slot(world, kickoff)
+    world.clock.now = kickoff - timedelta(minutes=38)
+    _bulk_on_disk(world, ("Inter", "Udinese", kickoff))
+    left = of.HARD_STOP_REMAINING + settings.lean_capture_cost(2) - 1  # pays for one line, not for two
+    world.api.used = FREE_PLAN - left
+    world.seed_usage(left, world.clock.now, FREE_PLAN - left)
+    odds, problem = of.fetch_commit_odds()
+    assert problem and "HARD STOP" in problem
+    assert world.api.calls == [], "part of a commit was bought"
+
+    # ... and a fixture the two spell differently is one event, not two: at exactly
+    # the cost of the slot the commit is bought, not refused for four events
+    _bulk_on_disk(world, ("Internazionale", "Udinese", kickoff), ("AS Roma", "Atalanta", kickoff))
+    world.api.used -= 1
+    world.seed_usage(left + 1, world.clock.now, FREE_PLAN - left - 1)
+    odds, problem = of.fetch_commit_odds()
+    assert problem is None and len(world.api.paid()) == 3
+    assert world.api.remaining == of.HARD_STOP_REMAINING
+
+
+def test_a_slot_that_cannot_be_ruled_out_is_a_problem(world):
+    """The scheduler fired for a kickoff only its own listing knew. When the
+    T-30 run cannot read that listing either, "no slot" would be a guess — and
+    a quiet exit on a guess is a bet that silently never happened."""
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    world.api.events = {SERIE_A_KEY: [_event("sa0", SERIE_A_KEY, kickoff, "Inter", "Udinese")]}  # no calendar row
+    world.clock.now = kickoff - timedelta(minutes=38)
+    world.api.listing_down = True
+    odds, problem = of.fetch_commit_odds()
+    assert odds == {} and problem and "could not be read" in problem
+    assert world.api.paid() == []
+    assert of.list_upcoming_events("serie_a") == []  # the public listing keeps its contract: [] on any failure
+
+    world.api.listing_down = False  # the listing answers: the slot is found, costed and bought
+    odds, problem = of.fetch_commit_odds()
+    assert problem is None and "Inter vs Udinese" in odds
+    assert world.api.used == settings.lean_capture_cost(1)
+
+
+def test_a_machine_with_no_key_has_nothing_to_commit_and_nothing_failed(world, monkeypatch, caplog):
+    """No key is a standing state the health check reports, not a capture that
+    failed: a failure card per kickoff slot would repeat it eight times a round."""
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    _one_slot(world, kickoff)
+    world.clock.now = kickoff - timedelta(minutes=38)
+    monkeypatch.setattr(of, "API_KEY", "")
+    with caplog.at_level("WARNING"):
+        assert of.fetch_commit_odds() == ({}, None)
+    assert world.api.calls == []
+    assert any("no Odds API key is configured" in r.getMessage() for r in caplog.records)
+
+
+def test_a_betting_gate_that_cannot_be_read_does_not_take_the_tick_down(world, monkeypatch, caplog):
+    """buys_prices_for is asked inside the scheduler tick that also owns the
+    lineups, the T-30 launch and settlement. A broken engine gate answers with
+    the engine's own default (Serie A on, the rest gated) and a warning."""
+    import scripts.betting.betting_unified as betting_unified
+
+    def broken(league):
+        raise RuntimeError("deployment state unreadable")
+
+    monkeypatch.setattr(leagues_cfg, "ACTIVE_LEAGUES", ["serie_a", "premier_league"])
+    monkeypatch.setattr(betting_unified, "_league_betting_enabled", broken)
+    with caplog.at_level("WARNING"):
+        assert of.buys_prices_for("serie_a") is True
+        assert of.buys_prices_for("premier_league") is False
+    assert any("betting gate could not be read" in r.getMessage() for r in caplog.records)
+    monkeypatch.setattr(of, "ODDS_PROFILE", "full")  # full buys for every active league and does not ask
+    assert of.buys_prices_for("premier_league") is True
+
+
+def test_the_days_dashboard_call_is_claimed_once(world):
+    """The morning and evening jobs are both RunAtLoad: a wake starts two
+    pipelines in the same second, and only one of them may buy the call."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    start = Barrier(8)
+
+    def claim(_):
+        start.wait(timeout=10)
+        return of._claim_bulk_day("serie_a", "2027-01-08")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert sorted(pool.map(claim, range(8))) == [False] * 7 + [True]
+    assert of._claim_bulk_day("premier_league", "2027-01-08") is True  # the latch is per league
+    assert of._claim_bulk_day("serie_a", "2027-01-09") is True  # and per day
+    of._set_bulk_day("serie_a", None)  # a call that did not land gives the day back
+    assert of._claim_bulk_day("serie_a", "2027-01-09") is True
+
+
+def test_a_response_without_the_header_does_not_refresh_the_remaining_figure(world):
+    """`last_call` moves on every response; the remaining figure is dated by
+    the response that carried it, or January's balance would pass for February's."""
+    world.clock.now = datetime(2027, 1, 31, 23, 0, tzinfo=UTC)
+    of.track_api_call(credits_remaining=5, estimated_cost=2, endpoint="bulk")  # January ends below the hard stop
+    assert of.check_quota_budget(commit=True, cost=4)[0] is False
+    world.clock.now = datetime(2027, 2, 1, 6, 0, tzinfo=UTC)
+    of.track_api_call(credits_remaining=None, estimated_cost=0, endpoint="events_list")  # no header on this one
+    usage = of._load_usage()
+    assert mt.to_utc(usage["remaining_at"]) < mt.to_utc(usage["last_call"])
+    assert of._known_remaining(usage) is None
+    assert of.check_quota_budget(commit=True, cost=4)[0] is True
+
+
+def test_the_spend_of_one_run_is_read_from_a_counter_that_never_changes_source(world):
+    """monthly_used goes from the tracker's own sum to the API's count on a
+    month's first response; a before/after difference across that switch is a
+    large negative number, not what the run spent."""
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    _one_slot(world, kickoff)
+    world.clock.now = kickoff - timedelta(minutes=38)
+    usage = of._load_usage()
+    usage.update(monthly_calls={"2027-01": 3000}, total_calls=3000)  # the paid plan's spend, before the switch
+    of._save_usage(usage)
+    before = of.get_usage_summary()
+    assert of.fetch_commit_odds()[1] is None
+    after = of.get_usage_summary()
+    assert after["credits_tracked"] - before["credits_tracked"] == world.api.used == settings.lean_capture_cost(2)
+    assert after["monthly_used"] - before["monthly_used"] < 0
+
+
+def _old_line(kickoff: datetime, home: str, away: str) -> dict:
+    return {
+        "home_team": home,
+        "away_team": away,
+        "commence_time": kickoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "alternate_totals": {"1.5": {"over": 1.9, "under": 1.9, "all_bookmakers": []}},
+    }
+
+
+def test_a_slot_event_never_keeps_an_older_line(world, caplog):
+    """After a capture a slot event has the line just bought, or no line: the
+    engine and the closing-line capture read this file with no freshness check."""
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    slot = _one_slot(world, kickoff)
+    world.clock.now = kickoff - timedelta(minutes=38)
+    path = world.data / "upcoming" / "odds_extra_markets.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # what the full profile's last sweep left behind, days ago: no capture stamps
+    path.write_text(
+        json.dumps(
+            {
+                "fetched_at": "2026-12-30T08:00:00+00:00",
+                "matches": {
+                    "Inter vs Udinese": _old_line(kickoff, "Inter", "Udinese"),
+                    "Roma vs Atalanta": _old_line(kickoff, "Roma", "Atalanta"),
+                    "Milan vs Como": _old_line(kickoff + timedelta(hours=3), "Milan", "Como"),
+                },
+            }
+        )
+    )
+    world.api.broken = {slot[1]["id"]}  # Roma vs Atalanta: its per-event request fails
+    with caplog.at_level("WARNING"):
+        odds, problem = of.fetch_commit_odds()
+
+    assert problem is None and "Roma vs Atalanta" in odds  # the bulk call landed: h2h and O/U 2.5 are fresh
+    lines = world.extra_lines()
+    assert set(lines) == {"Inter vs Udinese"}, "an old line survived the capture"
+    assert lines["Inter vs Udinese"]["alternate_totals"]["1.5"]["over"] == 1.3
+    assert any("NOT captured for Roma vs Atalanta" in r.getMessage() for r in caplog.records)
+
+    # a re-fire asks for the missing line again instead of reusing a capture that did not price the slot
+    world.api.broken = set()
+    world.clock.now += timedelta(minutes=15)
+    of.fetch_commit_odds()
+    assert set(world.extra_lines()) == {"Inter vs Udinese", "Roma vs Atalanta"}
+
+    # another slot's line survives a capture it is not part of only while it is inside the cache window
+    later = _old_line(kickoff + timedelta(hours=3), "Milan", "Como")
+    of.save_extra_markets({"Milan vs Como": later}, merge=True, markets=[of.LEAN_EVENT_MARKET])
+    world.clock.now += timedelta(minutes=10)
+    of.save_extra_markets({}, merge=True, markets=[of.LEAN_EVENT_MARKET], drop={"Inter vs Udinese"})
+    assert set(world.extra_lines()) == {"Roma vs Atalanta", "Milan vs Como"}
+    world.clock.now += timedelta(minutes=of.CACHE_DURATION_MINUTES)  # Milan kicks off in two hours; its line aged out
+    of.save_extra_markets({}, merge=True, markets=[of.LEAN_EVENT_MARKET])
+    assert world.extra_lines() == {}
+
+
+def _place_bets(world, monkeypatch) -> dict:
+    """Over 1.5 on Inter-Udinese and Over 2.5 on Roma-Atalanta in the real
+    journal (on the world's disk), at the prices the fake API quotes."""
+    import scripts.betting.bet_journal as bet_journal
+
+    world.data.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(bet_journal, "JOURNAL_PATH", world.data / "bet_journal.json")
+    ids = {}
+    for match, line, taken, sharp in (("Inter vs Udinese", 1.5, 1.33, 1.3), ("Roma vs Atalanta", 2.5, 2.0, 1.95)):
+        ids[line] = bet_journal.add_bet(
+            {
+                "match": match,
+                "date": "2027-01-09",
+                "market": f"O/U {line}",
+                "selection": f"Over {line}",
+                "model_prob": 0.8,
+                "sharp_implied_prob": 0.75,
+                "edge_pct": 3.0,
+                "odds": taken,
+                "bookmaker": "Unibet",
+                "avg_odds": taken,
+                "pinnacle_odds": sharp,
+                "entry_sharp_odds": sharp,
+                "entry_sharp_book": "Pinnacle",
+                "stake": 10.0,
+                "confidence": "MEDIUM",
+                "factors": [],
+            }
+        )
+    return ids
+
+
+def _committed(world, monkeypatch, kickoff: datetime, later: datetime | None = None):
+    """A slot priced by its T-30 capture, two bets journaled on those prices
+    and the scheduler's post-T-30 CLV capture — the real capture_clv, not the
+    world's stub."""
+    import scripts.betting.bet_journal as bet_journal
+    import scripts.betting.clv_capture as clv_capture
+
+    slot = _one_slot(world, kickoff, later=later)
+    monkeypatch.setattr(clv_capture, "capture_clv", world.real_capture_clv)
+
+    world.clock.now = kickoff - timedelta(minutes=38)
+    assert of.fetch_commit_odds()[1] is None
+    world.clock.now += timedelta(seconds=40)  # the engine journals on the prices just bought
+    ids = _place_bets(world, monkeypatch)
+    world.clock.now += timedelta(seconds=20)
+    summary = world.real_capture_clv(from_cache=True)
+    assert summary["captured"] == 2 and summary["entry_snapshot"] == 2
+
+    def bets() -> dict:
+        return {
+            line: next(b for b in bet_journal.get_pending_bets() if b["bet_id"] == bet_id)
+            for line, bet_id in ids.items()
+        }
+
+    matches = [{"match": "Inter vs Udinese", "league": "serie_a", "kickoff_utc": kickoff}]
+    return bet_journal, bets, slot, matches
+
+
+def test_the_t30_snapshot_is_the_entry_and_only_the_closing_capture_is_the_close(world, monkeypatch):
+    """The T-30 run reads its own capture back into the journal. That price is
+    what the bet was made on: stored, but with no book behind it, so the stake
+    gate's movement leg does not count a movement of exactly zero."""
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    bj, bets, _slot, matches = _committed(world, monkeypatch, kickoff)
+    for line, entry in ((1.5, 1.3), (2.5, 1.95)):
+        bet = bets()[line]
+        assert bet["closing_odds"] == entry and bet["closing_source"].endswith("(entry snapshot)")
+        assert bj.closing_book(bet) is None and bet["clv_move_pct"] is None
+
+    world.api.over = {1.5: 1.25, 2.5: 1.85}  # the line moves our way
+    world.clock.now = kickoff - timedelta(minutes=8)
+    assert sched._dispatch_odds_stage(STAGES["odds_T5m"], matches) is True
+    for line, entry, close in ((1.5, 1.3, 1.25), (2.5, 1.95, 1.85)):
+        bet = bets()[line]
+        assert bet["closing_odds"] == close and bj.closing_book(bet) == "Pinnacle"
+        assert bet["clv_move_pct"] == round((1 / close - 1 / entry) * 100, 2)
+
+
+def test_a_closing_capture_that_does_not_land_writes_no_close(world, monkeypatch, caplog):
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    bj, bets, _slot, matches = _committed(world, monkeypatch, kickoff, later=kickoff + timedelta(minutes=100))
+    world.clock.now = kickoff - timedelta(minutes=8)
+    events, world.api.events = world.api.events, {}  # the API answers with nothing at T-5
+    with caplog.at_level("ERROR"):
+        assert sched._dispatch_odds_stage(STAGES["odds_T5m"], matches) is False
+    assert any("did NOT land" in r.getMessage() and "Inter vs Udinese" in r.getMessage() for r in caplog.records)
+    for bet in bets().values():
+        assert bj.closing_book(bet) is None and bet["clv_move_pct"] is None, "an entry price became evidence"
+
+    # the next slot's capture finds the match in play, a goal up: that is not a close either
+    world.api.events = events
+    world.api.over = {1.5: 1.02, 2.5: 1.2}
+    world.clock.now = kickoff + timedelta(minutes=50)
+    assert of.fetch_commit_odds()[1] is None
+    assert world.real_capture_clv(from_cache=True)["captured"] == 0
+    assert {line: bet["closing_odds"] for line, bet in bets().items()} == {1.5: 1.3, 2.5: 1.95}
+    assert all(bj.closing_book(bet) is None for bet in bets().values())
+
+
+def test_a_closing_capture_that_misses_one_line_closes_the_rest(world, monkeypatch):
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    bj, bets, slot, matches = _committed(world, monkeypatch, kickoff)
+    world.api.over = {1.5: 1.25, 2.5: 1.85}
+    world.api.broken = {slot[0]["id"]}  # Inter vs Udinese: no alternate_totals at T-5
+    world.clock.now = kickoff - timedelta(minutes=8)
+    assert sched._dispatch_odds_stage(STAGES["odds_T5m"], matches) is True
+    low, high = bets()[1.5], bets()[2.5]
+    assert high["closing_odds"] == 1.85 and bj.closing_book(high) == "Pinnacle"  # the bulk call carried O/U 2.5
+    assert low["closing_odds"] == 1.3 and bj.closing_book(low) is None  # no line bought: still the entry, no evidence
+    assert "Inter vs Udinese" not in world.extra_lines(), "the T-30 line was left standing as the close"
+
+
+def test_on_full_a_run_served_from_the_cache_does_not_redate_the_prices(world, monkeypatch):
+    """full: a T-30 re-fired by a late team sheet is answered from the
+    60-minute market cache and rewrites the odds files. Dated with the time of
+    that rewrite, the prices the bet was made on looked newer than the bet, and
+    the CLV capture stored them as its close: Pinnacle tag, movement 0.00."""
+    import scripts.betting.bet_journal as bet_journal
+
+    _use_plan(monkeypatch, 100_000)
+    world.api.allowance = 100_000
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    _one_slot(world, kickoff)
+
+    read_at = world.clock.now = kickoff - timedelta(minutes=38)
+    assert "Roma vs Atalanta" in of.fetch_and_save_odds(use_cache=True)  # the T-30 run buys
+    bought = len(world.api.paid())
+    world.clock.now += timedelta(seconds=40)
+    _place_bets(world, monkeypatch)
+
+    world.clock.now = kickoff - timedelta(minutes=23)  # the team sheet lands: the T-30 runs again
+    assert "Roma vs Atalanta" in of.fetch_and_save_odds(use_cache=True)
+    assert bought and len(world.api.paid()) == bought, "the re-fire was not answered from the cache"
+    for name in ("odds_full.json", "odds_extra_markets.json"):
+        saved = json.loads((world.data / "upcoming" / name).read_text())
+        assert mt.to_utc(saved["fetched_at"]) == read_at, f"{name} re-dated the prices it holds"
+
+    summary = world.real_capture_clv(from_cache=True)
+    assert (summary["captured"], summary["entry_snapshot"]) == (2, 2)
+    for bet in bet_journal.get_pending_bets():
+        assert bet["closing_source"].endswith("(entry snapshot)"), bet["closing_source"]
+        assert bet_journal.closing_book(bet) is None and bet["clv_move_pct"] is None
+
+    # a fetch that does pay is dated now
+    world.clock.now = kickoff - timedelta(minutes=8)
+    of.fetch_and_save_odds(use_cache=False)
+    saved = json.loads((world.data / "upcoming" / "odds_full.json").read_text())
+    assert mt.to_utc(saved["fetched_at"]) == world.clock.now
+
+
+def test_a_cached_price_that_cannot_say_when_it_was_read_is_never_a_close(world, monkeypatch):
+    """Evidence is not assumed: a file with no read time (written by hand, by an
+    older build, by anything that is not a capture) closes no bet."""
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    bj, bets, _slot, _matches = _committed(world, monkeypatch, kickoff)
+    world.api.over = {1.5: 1.25, 2.5: 1.85}
+    world.clock.now = kickoff - timedelta(minutes=8)
+    assert of.capture_slot("serie_a", within_minutes=30, purpose="closing", critical=True)[1] is None
+    for name in ("odds_full.json", "odds_extra_markets.json"):
+        path = world.data / "upcoming" / name
+        payload = json.loads(path.read_text())
+        path.write_text(json.dumps({k: v for k, v in payload.items() if k not in ("fetched_at", "captured")}))
+
+    summary = world.real_capture_clv(from_cache=True)
+    assert (summary["captured"], summary["undated"], summary["entry_snapshot"]) == (2, 2, 0)
+    for bet in bets().values():
+        assert bet["closing_source"].endswith("(undated snapshot)")
+        assert bj.closing_book(bet) is None and bet["clv_move_pct"] is None
+
+
+def test_each_price_is_dated_by_the_request_that_bought_it():
+    """The bulk file and the per-event file are bought by different requests.
+    A double-chance or BTTS price read from the per-event file is as old as
+    THAT file, whatever the bulk file says."""
+    import scripts.betting.clv_capture as clv
+
+    bet = {"placed_at": "2027-01-09T13:23:00+00:00"}
+    entry = {
+        clv.SNAPSHOT_AT: "2027-01-09T13:52:00+00:00",  # the closing capture's bulk call
+        clv.ALT_SNAPSHOT_AT: "2027-01-09T13:22:00+00:00",  # the per-event prices are still the T-30's
+        clv.EXTRAS_MARKETS: ["alternate_totals", "double_chance"],
+    }
+    assert clv._snapshot_note(bet, entry, "totals.2.5.over (3 bm) [Pinnacle]") is None
+    assert clv._snapshot_note(bet, entry, "alt_totals.1.5.over (3 bm) [Pinnacle]") == clv.ENTRY_SNAPSHOT_NOTE
+    assert clv._snapshot_note(bet, entry, "dc.1X (3 bookmakers) [Pinnacle]") == clv.ENTRY_SNAPSHOT_NOTE
+    assert clv._snapshot_note(bet, entry, "btts.Yes") is None  # BTTS came with the bulk file on this entry
+    # an entry with no stamp key was fetched by the capture itself: read now
+    assert clv._snapshot_note(bet, {"totals": []}, "totals.2.5.over (3 bm) [Pinnacle]") is None
+    # a cached entry that cannot say when, or a bet that cannot say when: no evidence
+    assert clv._snapshot_note(bet, {clv.SNAPSHOT_AT: None}, "totals.2.5.over") == clv.UNDATED_SNAPSHOT_NOTE
+    assert clv._snapshot_note({}, entry, "totals.2.5.over") == clv.UNDATED_SNAPSHOT_NOTE
+    # neither note leaves a book tag where bet_journal.closing_book() reads it
+    from scripts.betting.bet_journal import closing_book
+
+    for note in (clv.ENTRY_SNAPSHOT_NOTE, clv.UNDATED_SNAPSHOT_NOTE):
+        assert closing_book({"closing_source": f"totals.2.5.over (3 bm) [Pinnacle] {note}"}) is None
+    assert closing_book({"closing_source": "totals.2.5.over (3 bm) [Pinnacle]"}) == "Pinnacle"
+
+
+def test_lean_spends_nothing_on_a_league_no_money_is_bet_on(world, monkeypatch):
+    """Until config.leagues.ACTIVE_LEAGUES drops the Premier League the match
+    clock still sees its kickoffs. On lean none of them may cost a credit: its
+    closing captures would run on the critical tier, below the floor a Serie A
+    commit has to leave."""
+    import scripts.betting.betting_unified as betting_unified
+
+    monkeypatch.setattr(leagues_cfg, "ACTIVE_LEAGUES", ["serie_a", "premier_league"])
+    monkeypatch.setattr(sched, "ACTIVE_LEAGUES", ["serie_a", "premier_league"])
+    monkeypatch.setattr(betting_unified, "_league_betting_enabled", lambda league: league == "serie_a")
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    events = {
+        SERIE_A_KEY: [_event("sa0", SERIE_A_KEY, kickoff + timedelta(hours=3), "Inter", "Udinese")],
+        EPL_KEY: [_event("epl0", EPL_KEY, kickoff, "Arsenal", "Chelsea")],
+    }
+    world.api.events = events
+    world.write_fixtures(events)
+    epl = [{"match": "Arsenal vs Chelsea", "league": "premier_league", "kickoff_utc": kickoff}]
+    assert "premier_league" in {k.get("league") for k in sched.get_kickoff_times()}  # the clock does see it
+
+    world.clock.now = kickoff - timedelta(hours=1)  # 08:00 in New York: the morning run's per-league step
+    assert settings.daily_run_slot(world.clock.now.astimezone(NY).hour) == "morning"
+    assert of.fetch_and_save_odds(league="premier_league") == {}
+    world.clock.now = kickoff - timedelta(minutes=38)  # the T-30 its kickoff fires prices Serie A: no slot there
+    assert of.fetch_commit_odds() == ({}, None)
+    world.clock.now = kickoff - timedelta(minutes=8)
+    assert sched._dispatch_odds_stage(STAGES["odds_T5m"], epl) is True
+    assert of.capture_slot("premier_league", within_minutes=30, purpose="closing", critical=True)[1]
+    assert world.closes == [], "a capture that was never asked for is not a close"
+    assert world.api.paid() == []
+    # the one thing asked about the Premier League is the match clock's free kickoff listing
+    assert {(c["kind"], c["cost"]) for c in world.api.calls if c["sport"] == EPL_KEY} == {("events_list", 0)}
+
+    # the gate is the betting engine's own: a league whose betting is switched on is bought
+    monkeypatch.setattr(betting_unified, "_league_betting_enabled", lambda league: True)
+    assert sched._dispatch_odds_stage(STAGES["odds_T5m"], epl) is True
+    assert {c["sport"] for c in world.api.paid()} == {EPL_KEY} and world.closes == [True]
+
+
+def test_the_month_a_plan_changes_reads_the_apis_own_count(world):
+    """In the month a plan is switched the tracker's own sum still holds the old
+    plan's spend. The API's x-requests-used does not, and the scheduler's free
+    listing brings it in on its first tick."""
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    _one_slot(world, kickoff)
+    world.clock.now = datetime(2027, 1, 8, 8, 0, tzinfo=NY).astimezone(UTC)  # Friday morning, 25h out
+    usage = of._load_usage()
+    usage["monthly_calls"] = {"2027-01": 3000}  # what the paid plan had spent before the switch
+    of._save_usage(usage)
+    assert of.get_usage_summary()["monthly_used"] == 3000
+    assert of.check_budget_pacing(of.PRIORITY_DASHBOARD)[0] is False
+
+    of.list_upcoming_events("serie_a")
+    summary = of.get_usage_summary()
+    assert (summary["monthly_used"], summary["api_remaining"]) == (0, FREE_PLAN)
+    assert "Inter vs Udinese" in of.fetch_and_save_odds(use_cache=True)
+    assert of.get_usage_summary()["monthly_used"] == 2
+
+    # and a figure the API reported last month says nothing about this one
+    world.clock.now = datetime(2027, 2, 1, 12, 0, tzinfo=UTC)
+    assert of.get_usage_summary()["monthly_used"] == 0
+
+
+def test_a_fetch_without_spreads_empties_the_spreads_file_only_on_lean(world, monkeypatch):
+    """Lean never asks for spreads, so the last full fetch's lines must not
+    stand under the matches just saved. On full a fetch without spreads is a
+    spreads request that FAILED, and the last good file stays."""
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    _one_slot(world, kickoff)
+    world.clock.now = kickoff - timedelta(minutes=38)
+    odds, _problem = of.fetch_commit_odds()
+    spreads = world.data / "upcoming" / "odds_spreads.json"
+    last_good = {"Inter vs Udinese": {"home_team": "Inter", "away_team": "Udinese", "spreads": [{"line": -0.5}]}}
+
+    spreads.write_text(json.dumps(last_good))
+    of.save_odds(odds)
+    assert json.loads(spreads.read_text()) == {}
+
+    spreads.write_text(json.dumps(last_good))
+    monkeypatch.setattr(of, "ODDS_PROFILE", "full")
+    of.save_odds(odds)
+    assert json.loads(spreads.read_text()) == last_good
+
+
 def test_the_morning_call_is_one_bulk_request_a_day_and_only_near_a_kickoff(world):
     kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)  # Saturday 15:00 CET
     _one_slot(world, kickoff)
@@ -848,19 +1383,15 @@ def test_every_disabled_job_exits_without_a_request(world, monkeypatch, caplog):
 
 
 def test_a_clv_snapshot_on_lean_reads_the_closing_capture_from_disk(world, monkeypatch):
-    import importlib
-
     import scripts.betting.bet_journal as bet_journal
+    import scripts.betting.clv_capture as clv_capture
 
-    clv_capture = importlib.import_module("scripts.betting.clv_capture")
-    monkeypatch.undo()  # drop the world's capture_clv stub: this test runs the real one
-    _use_plan(monkeypatch, FREE_PLAN)
     monkeypatch.setattr(bet_journal, "get_pending_bets", lambda *a, **k: [{"id": "x", "match": "Inter vs Udinese"}])
     monkeypatch.setattr(bet_journal, "update_clv", lambda *a, **k: pytest.fail("no price, nothing to write"))
     monkeypatch.setattr(of, "fetch_snapshot", lambda *a, **k: pytest.fail("a CLV snapshot bought odds on lean"))
     read_from_disk = []
     monkeypatch.setattr(clv_capture, "_load_cached_odds", lambda: read_from_disk.append(1) or {})
-    result = clv_capture.capture_clv(from_cache=False)
+    result = world.real_capture_clv(from_cache=False)  # the function itself: the world stubs the module's name
     assert read_from_disk == [1] and result["captured"] == 0
 
 
@@ -909,6 +1440,68 @@ def test_the_match_clock_never_sees_a_league_that_is_not_active(world):
     assert of.fetch_and_save_odds(league="premier_league") == {}
     assert of.capture_slot("premier_league", within_minutes=30, purpose="closing")[1]
     assert world.api.calls == []
+
+
+def test_a_quiet_midweek_is_not_a_stale_odds_alarm_on_lean(world, monkeypatch):
+    """Lean buys odds only near a kickoff, so "odds fetched at least once a
+    day" would warn every Monday to Thursday and train the reader to ignore
+    the health channel. A fetch is owed from the first morning run that had
+    the next kickoff inside the lookahead — and unknown fails closed."""
+    import scripts.pipeline.monitor as monitor
+
+    monkeypatch.setattr(monitor, "DATA_DIR", world.data)
+    monkeypatch.setattr(monitor, "datetime", world.datetime)
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)  # Saturday 15:00 CET = 09:00 on the Mac
+    _one_slot(world, kickoff)
+    world.data.mkdir(parents=True, exist_ok=True)
+    last_fetch = datetime(2027, 1, 3, 19, 40, tzinfo=UTC)  # the close of last Sunday's late match
+    (world.data / "pipeline_state.json").write_text(json.dumps({"last_odds_fetch": last_fetch.isoformat()}))
+
+    def status_at(day: int, hour: int) -> dict:
+        world.clock.now = datetime(2027, 1, day, hour, 0, tzinfo=NY).astimezone(UTC)
+        return monitor.check_odds_fetch_staleness()
+
+    quiet = status_at(6, 12)  # Wednesday noon: 3 days without a fetch, by design
+    assert quiet["status"] == "OK" and "no fetch is owed" in quiet["detail"] and quiet["age_hours"] > 60
+    assert status_at(7, 20)["status"] == "OK"  # Thursday evening: inside 36h now, but no morning run has seen it
+    owed = status_at(8, 12)  # Friday noon: the morning run should have bought the call
+    assert owed["status"] == "WARNING" and "threshold" in owed["detail"]
+
+    # the same silence on the full profile is the alarm it always was
+    monkeypatch.setattr(of, "ODDS_PROFILE", "full")
+    assert status_at(6, 12)["status"] == "WARNING"
+    # and on lean with a calendar that cannot name the next kickoff: unknown is not "fine"
+    monkeypatch.setattr(of, "ODDS_PROFILE", "lean")
+    world.write_fixtures({})
+    assert status_at(6, 12)["status"] == "WARNING"
+
+
+def test_a_gated_leagues_kickoff_owes_no_fetch_on_lean(world, monkeypatch):
+    """An active league whose betting is gated has kickoffs, and lean buys
+    nothing for it: its midweek round must not re-arm the stale-odds alarm."""
+    import scripts.betting.betting_unified as betting_unified
+    import scripts.pipeline.monitor as monitor
+
+    monkeypatch.setattr(monitor, "DATA_DIR", world.data)
+    monkeypatch.setattr(monitor, "datetime", world.datetime)
+    monkeypatch.setattr(leagues_cfg, "ACTIVE_LEAGUES", ["serie_a", "premier_league"])
+    monkeypatch.setattr(betting_unified, "_league_betting_enabled", lambda league: league == "serie_a")
+    events = {
+        SERIE_A_KEY: [_event("sa0", SERIE_A_KEY, datetime(2027, 1, 9, 14, 0, tzinfo=UTC), "Inter", "Udinese")],
+        EPL_KEY: [_event("epl0", EPL_KEY, datetime(2027, 1, 6, 20, 0, tzinfo=UTC), "Arsenal", "Chelsea")],
+    }
+    world.api.events = events
+    world.write_fixtures(events)
+    world.data.mkdir(parents=True, exist_ok=True)
+    last_fetch = datetime(2027, 1, 3, 19, 40, tzinfo=UTC)
+    (world.data / "pipeline_state.json").write_text(json.dumps({"last_odds_fetch": last_fetch.isoformat()}))
+
+    world.clock.now = datetime(2027, 1, 6, 12, 0, tzinfo=NY).astimezone(UTC)  # Wednesday noon, Arsenal play tonight
+    quiet = monitor.check_odds_fetch_staleness()
+    assert quiet["status"] == "OK" and "no fetch is owed" in quiet["detail"]
+    # the engine switches the league on: its kickoff is now a fetch lean owes
+    monkeypatch.setattr(betting_unified, "_league_betting_enabled", lambda league: True)
+    assert monitor.check_odds_fetch_staleness()["status"] == "WARNING"
 
 
 def test_the_live_monitor_follows_the_active_leagues_only():
@@ -1331,4 +1924,7 @@ def test_a_nearly_empty_allowance_starves_the_closing_capture_last(world):
     after = [c for c in api.paid("closing") if c["at"] > min(c["at"] for c in refused)]
     assert len({c["at"] for c in after}) == len(refused)
     assert api.paid()[-1]["context"] == "closing"
-    assert api.remaining < settings.lean_capture_cost(1), "the round ended with credits a closing capture could use"
+    # they spent credits no commit was allowed to touch
+    assert min(c["remaining"] for c in api.paid("closing")) < of.HARD_STOP_REMAINING
+    # a refused commit is refused WHOLE: no bulk call paid for a slot whose lines could not follow
+    assert all(_slot_calls(api, "T-30", kickoff, 45, 10) == [] for kickoff in slots if kickoff > refused[0]["at"])

@@ -651,8 +651,11 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     print(f"\n[2/6] Checking odds freshness...")
     from scripts.data.odds_fetcher import get_usage_summary, is_lean
 
-    def _credits_this_month() -> int:
-        return int(get_usage_summary().get("monthly_used") or 0)
+    def _credits_billed() -> int:
+        # The tracker's running sum, not monthly_used: that figure changes source
+        # (own sum to the API's x-requests-used) on a month's first response, and
+        # a before/after difference across the switch is not a spend.
+        return int(get_usage_summary().get("credits_tracked") or 0)
 
     odds_stale = needs_odds_refresh(state, max_age_hours=4.0)
     if odds_stale and is_lean():
@@ -667,9 +670,9 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
         try:
             from scripts.data.odds_fetcher import fetch_and_save_odds
 
-            used_before = _credits_this_month()
+            used_before = _credits_billed()
             odds = fetch_and_save_odds(use_cache=False)
-            summary["credits_used"] += _credits_this_month() - used_before  # what the API billed
+            summary["credits_used"] += _credits_billed() - used_before  # what the API billed
             odds_were_refreshed = True
             summary["odds_updated"] = True
             print(f"  Fetched odds for {len(odds)} matches")
@@ -699,9 +702,9 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             for league in extra_leagues:
                 display = LEAGUE_DISPLAY_NAMES.get(league, league)
                 try:
-                    used_before = _credits_this_month()
+                    used_before = _credits_billed()
                     league_odds = fetch_league_odds(league, use_cache=False)
-                    summary["credits_used"] += _credits_this_month() - used_before
+                    summary["credits_used"] += _credits_billed() - used_before
                     print(f"  {display}: fetched odds for {len(league_odds)} matches")
                 except Exception as e:
                     print(f"  {display}: odds fetch error: {e}")
@@ -1154,7 +1157,9 @@ def run_pre_kickoff(bankroll: float = 1000.0):
         if odds_problem:
             print(f"  NO FRESH COMMIT PRICES: {odds_problem}")
     except Exception as e:
-        print(f"  Odds warning: {e}")
+        # A raise is not "no odds today": the commit prices are unknown.
+        odds_problem = f"the commit-price fetch raised {type(e).__name__}: {e}"
+        print(f"  NO FRESH COMMIT PRICES: {odds_problem}")
     # Per-event pick markets (first half, HT/FT, player props) for events inside
     # 6.5h; 45-min refresh gate inside, so repeated T-30 cycles cost nothing.
     try:
@@ -1183,6 +1188,14 @@ def run_pre_kickoff(bankroll: float = 1000.0):
             for m in imminent:
                 print(f"    >> {m}")
         if not imminent and not approaching:
+            if odds_problem:
+                # Nothing to classify AND the capture failed: the run was fired
+                # for a kickoff it could not price. That is not "nothing to update".
+                print(f"  ABORTED: no commit prices ({odds_problem})")
+                _notify_t30_failure("aborted at Step 1", f"no commit prices ({odds_problem})")
+                elapsed = time.time() - start_time
+                banner(f"PRE-KICKOFF ABORTED ({elapsed:.1f}s)")
+                return None
             print(f"  No matches approaching kickoff - nothing to update")
             elapsed = time.time() - start_time
             banner(f"PRE-KICKOFF COMPLETE ({elapsed:.1f}s)")

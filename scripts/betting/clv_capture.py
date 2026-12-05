@@ -37,7 +37,7 @@ from typing import Dict, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from config.settings import DATA_DIR, atomic_write_json
-from scripts.utils.match_timing import now_utc
+from scripts.utils.match_timing import now_utc, to_utc
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
@@ -54,13 +54,36 @@ _ODDS_FILES = [
 ]
 
 
+# When each price of a cached entry was read (see _load_cached_odds). The bulk
+# markets and the per-event ones are bought by different requests.
+SNAPSHOT_AT = "_snapshot_at"
+ALT_SNAPSHOT_AT = "_alt_snapshot_at"
+# The markets of a cached entry that were read from the per-event (extras) file.
+EXTRAS_MARKETS = "_extras_markets"
+# Source prefix (_match_bet_to_odds) -> the entry key that price is read from.
+_SOURCE_MARKET = {"alt_totals": "alternate_totals", "dc": "double_chance", "dnb": "draw_no_bet", "btts": "btts"}
+# Appended to the source of a price read no later than the bet was placed. It
+# also removes the "[Book]" tag from the END of the source, which is where
+# bet_journal.closing_book() reads it: no movement number is derived.
+ENTRY_SNAPSHOT_NOTE = "(entry snapshot)"
+# The same, for a cached price that cannot say when it was read (or a bet that
+# cannot say when it was placed): it cannot be shown to be later than the bet.
+UNDATED_SNAPSHOT_NOTE = "(undated snapshot)"
+
+
 def _load_cached_odds() -> Dict:
     """Load odds from cached files and merge extra markets.
 
     odds_full.json has: {"matches": {"Match Key": {h2h, totals, spreads}}}
     odds_extra_markets.json has: {"matches": {"Match Key": {btts, double_chance, draw_no_bet, ...}}}
 
-    We merge both so CLV can be captured for all market types.
+    We merge both so CLV can be captured for all market types. Every entry is
+    stamped with when its prices were read (SNAPSHOT_AT from the file's
+    `fetched_at`; ALT_SNAPSHOT_AT from the per-match `captured` stamp the lean
+    slot capture writes, else the extras file's `fetched_at`) and with which of
+    its markets came from the extras file (EXTRAS_MARKETS). The stamp KEYS are
+    always set, to None when the file cannot say: that is how _snapshot_note
+    tells a cached entry from one fetched live.
     """
     odds = {}
 
@@ -74,10 +97,16 @@ def _load_cached_odds() -> Dict:
 
                 if "matches" in data and isinstance(data["matches"], dict):
                     odds = data["matches"]
+                    for row in odds.values():
+                        if isinstance(row, dict):
+                            row[SNAPSHOT_AT] = data.get("fetched_at")
                 elif isinstance(data, dict) and any(
                     isinstance(v, dict) and "h2h" in v for v in data.values()
                 ):
                     odds = data
+                    for row in odds.values():
+                        if isinstance(row, dict):
+                            row[SNAPSHOT_AT] = None  # a bare file does not say when it was read
                 else:
                     continue
 
@@ -97,16 +126,21 @@ def _load_cached_odds() -> Dict:
             with open(extra_path) as f:
                 extra = json.load(f)
             extra_matches = extra.get("matches", {})
+            stamps = extra.get("captured") or {}
             merged = 0
             for match_key, extra_data in extra_matches.items():
                 if match_key not in odds:
                     odds[match_key] = {}
+                taken = []
                 for mkt_key in ("btts", "double_chance", "draw_no_bet",
                                 "alternate_totals", "alternate_spreads",
                                 "team_totals_raw"):
                     if mkt_key in extra_data:
                         odds[match_key][mkt_key] = extra_data[mkt_key]
+                        taken.append(mkt_key)
                         merged += 1
+                odds[match_key][ALT_SNAPSHOT_AT] = stamps.get(match_key) or extra.get("fetched_at")
+                odds[match_key][EXTRAS_MARKETS] = taken
             log.info("Merged extra markets from %s: %d entries from %d matches",
                      extra_path.name, merged, len(extra_matches))
         except Exception as e:
@@ -401,10 +435,34 @@ def _match_bet_to_odds(bet: Dict, odds_data: Dict) -> Tuple[float, str] | None:
     return None
 
 
+def _snapshot_note(bet: Dict, entry: Dict, source: str) -> str | None:
+    """Why the price about to be stored is not a close, or None when it is one.
+
+    ENTRY_SNAPSHOT_NOTE: it was read no later than the bet was placed — the
+    snapshot the bet was priced on, not a later one. UNDATED_SNAPSHOT_NOTE: a
+    cached price whose read time, or a bet whose placing time, is unknown; it
+    cannot be shown to be later than the bet, and evidence is not assumed.
+
+    Each price is dated by the request that bought it: a market merged from the
+    per-event file by that file's stamp, everything else by the bulk file's. An
+    entry with no stamp key at all was not read from disk — it was fetched by
+    this very call (or handed in by a test), so it is read now.
+    """
+    if SNAPSHOT_AT not in entry and ALT_SNAPSHOT_AT not in entry:
+        return None
+    market = _SOURCE_MARKET.get(source.split(".", 1)[0])
+    from_extras = market is not None and market in (entry.get(EXTRAS_MARKETS) or ())
+    read_at = to_utc(entry.get(ALT_SNAPSHOT_AT) if from_extras else entry.get(SNAPSHOT_AT))
+    placed_at = to_utc(bet.get("placed_at"))
+    if read_at is None or placed_at is None:
+        return UNDATED_SNAPSHOT_NOTE
+    return ENTRY_SNAPSHOT_NOTE if read_at <= placed_at else None
+
+
 def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
     """Main CLV capture flow.
 
-    Returns summary: {captured, skipped, no_match, errors}
+    Returns summary: {captured, skipped, no_match, entry_snapshot, undated, errors}
     """
     from scripts.betting.bet_journal import get_pending_bets, update_clv
 
@@ -444,6 +502,8 @@ def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
     captured = 0
     skipped = 0
     no_match = 0
+    entry_snapshot = 0
+    undated = 0
 
     for bet in pending:
         bet_id = bet.get("bet_id", "?")
@@ -471,6 +531,20 @@ def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
             continue
 
         closing_odds, source = result
+        note = _snapshot_note(bet, _match_entry(bet, odds_data) or {}, source)
+        if note:
+            # The T-30 run reads its own capture back: this price is the bet's
+            # ENTRY. It is stored, so the row freezes at kickoff like any other
+            # and never takes an in-play quote as a first close — but with the
+            # note in place of the book tag, so no line movement is derived from
+            # it and the stake gate's quality leg does not count it. The closing
+            # capture overwrites it with the real, tagged close; when that one
+            # misses, the bet has no evidence rather than a movement of zero.
+            source = f"{source} {note}"
+            if note == ENTRY_SNAPSHOT_NOTE:
+                entry_snapshot += 1
+            else:
+                undated += 1
         clv_pct = round(((bet_odds / closing_odds) - 1.0) * 100, 2) if closing_odds > 1.0 else 0.0
 
         if dry_run:
@@ -493,13 +567,16 @@ def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
         "captured": captured,
         "skipped": skipped,
         "no_match": no_match,
+        "entry_snapshot": entry_snapshot,  # of `captured`: entry prices, not closes
+        "undated": undated,  # of `captured`: prices that cannot say when they were read
         "total_pending": len(pending),
         "dry_run": dry_run,
         "timestamp": now_utc().isoformat(),
     }
 
-    log.info("CLV capture: %d captured, %d frozen (kickoff passed), %d no match",
-             captured, skipped, no_match)
+    log.info("CLV capture: %d captured (%d of them the bet's own entry snapshot, awaiting the closing "
+             "capture; %d undated), %d frozen (kickoff passed), %d no match",
+             captured, entry_snapshot, undated, skipped, no_match)
     return summary
 
 

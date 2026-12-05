@@ -24,6 +24,7 @@ import json
 import logging
 import sys
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -195,6 +196,7 @@ def track_api_call(
     estimated_cost: int = 1,
     endpoint: str = "",
     billed: int | None = None,
+    api_used: int | None = None,
 ) -> int:
     """Track an API call using the API's own header as source of truth.
 
@@ -272,6 +274,11 @@ def track_api_call(
 
     if credits_remaining is not None:
         usage["remaining_credits"] = credits_remaining
+        usage["remaining_at"] = usage["last_call"]
+    if api_used is not None:
+        # `x-requests-used`: the API's own count since the allowance last reset.
+        usage["api_used"] = api_used
+        usage["api_used_at"] = usage["last_call"]
 
     usage["history"].append({
         "timestamp": now_utc().isoformat(),
@@ -296,11 +303,29 @@ def _known_remaining(usage: Dict) -> int | None:
     remaining = usage.get("remaining_credits")
     if remaining is None:
         return None
-    last = to_utc(usage.get("last_call"))
+    # `remaining_at` is when the figure was read. Files written before it existed
+    # only have `last_call`, which a response without the header moves too.
+    last = to_utc(usage.get("remaining_at") or usage.get("last_call"))
     now = now_utc()
     if last is not None and (last.year, last.month) != (now.year, now.month):
         return None
     return remaining
+
+
+def _month_used(usage: Dict) -> int:
+    """Credits used this month. The API's own `x-requests-used` when it was read
+    this (UTC) month: it resets with the allowance, counts every client of the
+    key, and follows a change of plan the day it happens. Until this month's
+    first response, what this tracker added up itself. The tracker's sum alone
+    is wrong in the month a plan is switched: it still holds the old plan's
+    spend, so the page showed "3,000 of 500" and pacing held the morning call
+    back for the rest of the month."""
+    api_used = usage.get("api_used")
+    read_at = to_utc(usage.get("api_used_at"))
+    now = now_utc()
+    if api_used is not None and read_at is not None and (read_at.year, read_at.month) == (now.year, now.month):
+        return int(api_used)
+    return int(usage.get("monthly_calls", {}).get(now_local().strftime("%Y-%m"), 0))
 
 
 def check_quota_budget(critical: bool = False, commit: bool = False, cost: int = 0) -> Tuple[bool, str]:
@@ -407,8 +432,7 @@ def check_budget_pacing(priority: int = PRIORITY_EXTRAS, critical: bool = False)
 
     usage = _load_usage()
     now = now_local()
-    month_key = now.strftime("%Y-%m")
-    month_used = usage.get("monthly_calls", {}).get(month_key, 0)
+    month_used = _month_used(usage)
 
     # Compute pacing
     import calendar as _cal
@@ -473,9 +497,8 @@ def get_usage_summary() -> Dict:
     """Get API usage summary."""
     usage = _load_usage()
     today = now_local().strftime("%Y-%m-%d")
-    month = now_local().strftime("%Y-%m")
 
-    monthly_used = usage["monthly_calls"].get(month, 0)
+    monthly_used = _month_used(usage)
     api_remaining = _known_remaining(usage)  # None until this month's first response
 
     # Monthly reset = first day of next month, 00:00 UTC (Odds API convention)
@@ -507,6 +530,10 @@ def get_usage_summary() -> Dict:
         "hard_stop": HARD_STOP_REMAINING,
         "status": status,
         "api_remaining": api_remaining,  # Authoritative if present
+        # Running sum of every credit this tracker recorded, never reset: the one
+        # figure a before/after delta may be taken from (monthly_used changes
+        # source — own sum to the API's count — on a month's first response).
+        "credits_tracked": usage.get("total_calls", 0),
         "request_count": usage.get("request_count", 0),
         "undercount_events": usage.get("undercount_events", 0),  # lifetime, debugging only
         # Recent TRUE undercounts (billed more than estimated) from the rolling
@@ -542,13 +569,38 @@ def lean_blocks(what: str) -> bool:
     return True
 
 
-def _league_is_active(league: str, what: str) -> bool:
-    """False, with one INFO line, for a league outside config.leagues.ACTIVE_LEAGUES:
-    no request is made for a league the system is not running."""
+def buys_prices_for(league: str) -> bool:
+    """True when a credit may be spent on `league`: it is in
+    config.leagues.ACTIVE_LEAGUES and — on the lean profile — real money is bet
+    on it (betting_unified._league_betting_enabled, the engine's own gate, read
+    and not re-implemented). The lean allowance is the money path's: a gated
+    league's prices decide and measure no bet, and its closing captures would run
+    on the critical tier, below the floor a Serie A commit has to leave."""
     from config.leagues import ACTIVE_LEAGUES
-    if league in ACTIVE_LEAGUES:
+    if league not in ACTIVE_LEAGUES:
+        return False
+    if not is_lean():
         return True
-    log.info("%s: %s is not in ACTIVE_LEAGUES — no request made", what, league)
+    try:
+        from scripts.betting.betting_unified import _league_betting_enabled
+        return bool(_league_betting_enabled(league))
+    except Exception as e:  # noqa: BLE001 - asked inside the scheduler tick, see below
+        # The engine's gate could not be read (betting_unified failed to import,
+        # or the gate raised). The tick that asks also owns lineups, the T-30
+        # launch and settlement, so the answer is the engine's documented
+        # default — Serie A on, every other league gated — and never a raise.
+        log.warning("buys_prices_for(%s): the betting gate could not be read (%s: %s) — assuming its "
+                    "default, only serie_a is bet", league, type(e).__name__, e)
+        return league == "serie_a"
+
+
+def _league_is_active(league: str, what: str) -> bool:
+    """buys_prices_for, with one INFO line when the answer is no: no request is
+    made for a league the system is not running or not betting."""
+    if buys_prices_for(league):
+        return True
+    log.info("%s: no request made for %s — not in ACTIVE_LEAGUES, or betting is gated for it and the "
+             "lean Odds API profile spends only where money is bet", what, league)
     return False
 
 
@@ -577,6 +629,7 @@ def _track_response(response, estimated_cost: int, endpoint: str) -> Tuple[int, 
         estimated_cost=estimated_cost,
         endpoint=endpoint,
         billed=_int_header(response, "x-requests-last"),
+        api_used=_int_header(response, "x-requests-used"),
     )
     return real_cost, remaining
 
@@ -671,6 +724,31 @@ def _save_to_cache(market: str, data: List[Dict], sport_key: str = SERIE_A_KEY):
     }
 
     atomic_write_json(cache_path, cache, indent=None)
+
+
+def _prices_read_at(markets, league: str = "serie_a") -> datetime | None:
+    """When the prices behind `markets` were read from the API: the oldest
+    `cached_at` among their market caches. fetch_market_odds and the extras
+    sweep stamp the cache on every paid response and serve it for
+    CACHE_DURATION_MINUTES, so this is the read time whether the call just paid
+    or was answered from the cache. None when a cache cannot say.
+
+    The saved files carry it as `fetched_at`. Stamped with the time of the SAVE,
+    a run served from the cache re-dated prices up to an hour old as new: the
+    odds clock on the dashboard restarted, and the CLV capture stored a bet's
+    own entry price as a later close, sharp-book tag and all.
+    """
+    sport_key = _resolve_sport_key(league)
+    stamps = []
+    for market in markets:
+        try:
+            cached_at = to_utc(json.loads(_get_cache_path(market, sport_key).read_text()).get("cached_at"))
+        except (OSError, ValueError, AttributeError):
+            return None
+        if cached_at is None:
+            return None
+        stamps.append(cached_at)
+    return min(stamps) if stamps else None
 
 
 def clear_cache():
@@ -1479,40 +1557,60 @@ def process_extra_markets(raw_extra: Dict[str, Dict]) -> Dict[str, Dict]:
 
 
 def save_extra_markets(extra_data: Dict[str, Dict], league: str = "serie_a", merge: bool = False,
-                       markets: List[str] | None = None) -> Path:
+                       markets: List[str] | None = None, drop: set | None = None,
+                       read_at: datetime | None = None) -> Path:
     """Save processed extra markets to JSON.
 
-    merge=True is the lean slot capture: it prices ONE kickoff slot, so the
-    matches already on file that have not kicked off (and are not in this
-    capture) are kept, and everything that has kicked off is dropped. A plain
-    overwrite would delete another slot's lines; keeping a played match's lines
-    would leave a stale price under a fixture name that recurs next season.
+    `read_at` is when the prices were read from the API, when that is not now (a
+    sweep answered from the cache, see _prices_read_at): `fetched_at` is the age
+    of the prices, not of the file.
+
+    merge=True is the lean slot capture. It prices ONE kickoff slot, so a row
+    already on file is kept only when all of this holds: it is not in this
+    capture, it is not in `drop` (the slot's own events: one whose request
+    failed must not keep an older line for the engine to price and the CLV
+    capture to close on), it has not kicked off, and it was itself bought inside
+    the cache window (the `captured` stamps written here). A row with no stamp
+    comes from the full profile's sweep and is days old by the first lean T-30.
     """
     output_dir = DATA_DIR / "upcoming"
     output_dir.mkdir(parents=True, exist_ok=True)
     _suffix = f"_{league}" if league != "serie_a" else ""
     output_path = output_dir / f"odds_extra_markets{_suffix}.json"
+    now = now_utc()
 
+    captured: Dict[str, str] = {}
     if merge:
         try:
-            previous = json.loads(output_path.read_text()).get("matches", {})
-        except (OSError, ValueError, AttributeError):
-            previous = {}
-        now = now_utc()
+            on_file = json.loads(output_path.read_text())
+        except (OSError, ValueError):
+            on_file = {}
+        if not isinstance(on_file, dict):
+            on_file = {}
+        stamps = on_file.get("captured") or {}
+        fresh_for = timedelta(minutes=CACHE_DURATION_MINUTES)
         kept = {}
-        for key, row in (previous or {}).items():
-            kickoff = to_utc(row.get("commence_time")) if isinstance(row, dict) else None
-            if key not in extra_data and kickoff is not None and kickoff > now:
+        for key, row in (on_file.get("matches") or {}).items():
+            if key in extra_data or key in (drop or ()) or not isinstance(row, dict):
+                continue
+            kickoff = to_utc(row.get("commence_time"))
+            taken = to_utc(stamps.get(key))
+            if kickoff is not None and kickoff > now and taken is not None and now - taken < fresh_for:
                 kept[key] = row
+                captured[key] = stamps[key]
+        captured.update({key: now.isoformat() for key in extra_data})
         extra_data = {**kept, **extra_data}
 
-    atomic_write_json(output_path, {
-        "fetched_at": now_utc().isoformat(),
+    payload = {
+        "fetched_at": (read_at or now).isoformat(),
         "source": "the-odds-api.com (per-event endpoint)",
         "markets": list(markets) if markets is not None else list(PER_EVENT_MARKETS.keys()),
         "match_count": len(extra_data),
         "matches": extra_data,
-    }, indent=2)
+    }
+    if merge:
+        payload["captured"] = captured  # match -> when its lines were bought
+    atomic_write_json(output_path, payload, indent=2)
 
     log.info(f"Saved extra markets for {len(extra_data)} matches to {output_path}")
     return output_path
@@ -1982,8 +2080,14 @@ def process_all_markets(raw_data: Dict[str, List[Dict]]) -> Dict[str, Dict]:
 # SAVING DATA
 # =============================================================================
 
-def save_odds(odds_data: Dict[str, Dict], league: str = "serie_a") -> Dict[str, Path]:
-    """Save odds to multiple JSON files. Non-serie_a leagues use suffixed filenames."""
+def save_odds(odds_data: Dict[str, Dict], league: str = "serie_a",
+              read_at: datetime | None = None) -> Dict[str, Path]:
+    """Save odds to multiple JSON files. Non-serie_a leagues use suffixed filenames.
+
+    `read_at` is when the prices were read from the API, when that is not now (a
+    run answered from the market cache, see _prices_read_at): odds_full's
+    `fetched_at` is the age of the prices, not of the file.
+    """
     from scripts.utils.match_timing import filter_prematch_only
 
     # Filter out live and completed matches before saving
@@ -2043,10 +2147,11 @@ def save_odds(odds_data: Dict[str, Dict], league: str = "serie_a") -> Dict[str, 
     if spreads_odds:
         atomic_write_json(spreads_path, spreads_odds, indent=2)
         output_paths["spreads"] = spreads_path
-    elif spreads_path.exists():
-        # This fetch carried no spreads (the lean profile never asks for them):
-        # empty the file rather than leave the last full fetch's lines standing
-        # as if they belonged to the matches just saved.
+    elif is_lean() and spreads_path.exists():
+        # The lean profile never asks for spreads: empty the file rather than
+        # leave the last full fetch's lines standing as if they belonged to the
+        # matches just saved. On the full profile a fetch without spreads is a
+        # FAILED spreads request, and the last good file stays.
         atomic_write_json(spreads_path, {}, indent=2)
 
     # Save BTTS odds
@@ -2082,7 +2187,7 @@ def save_odds(odds_data: Dict[str, Dict], league: str = "serie_a") -> Dict[str, 
     # Save full unified data
     full_path = output_dir / f"odds_full{_suffix}.json"
     atomic_write_json(full_path, {
-        "fetched_at": now_utc().isoformat(),
+        "fetched_at": (read_at or now_utc()).isoformat(),
         "source": "the-odds-api.com",
         "league": league,
         "markets": list(MARKETS.keys()) + list(EXTRA_MARKETS.keys()),
@@ -2190,15 +2295,90 @@ def _save_lean_state(state: Dict) -> None:
     atomic_write_json(LEAN_STATE_FILE, state, indent=2)
 
 
+@contextmanager
+def _lean_state_update():
+    """Read-modify-write of the lean state file under an advisory lock; the
+    state yielded is saved on a clean exit. The morning and evening jobs are
+    both RunAtLoad, so a wake starts two pipelines in the same second: without
+    the lock both find the day unclaimed and both buy the dashboard call, and a
+    concurrent writer can drop the capture a re-fired T-30 relies on. Never
+    nest it: flock is per open file, a second open in the same process blocks."""
+    import fcntl
+    LEAN_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(LEAN_STATE_FILE.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            state = _load_lean_state()
+            yield state
+            _save_lean_state(state)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def _set_bulk_day(league: str, day: str | None) -> None:
     """The local day of the last bulk fetch (the dashboard call's once-a-day latch)."""
-    state = _load_lean_state()
-    days = state.setdefault("bulk_day", {})
-    if day is None:
-        days.pop(league, None)
-    else:
+    with _lean_state_update() as state:
+        days = state.setdefault("bulk_day", {})
+        if day is None:
+            days.pop(league, None)
+        else:
+            days[league] = day
+
+
+def _claim_bulk_day(league: str, day: str) -> bool:
+    """Take the day's one dashboard call. False when another run already has it."""
+    with _lean_state_update() as state:
+        days = state.setdefault("bulk_day", {})
+        if days.get(league) == day:
+            return False
         days[league] = day
-    _save_lean_state(state)
+        return True
+
+
+def _slot_from_free_sources(league: str, within_minutes: int,
+                            disk: Dict[str, Dict]) -> Tuple[set, int] | None:
+    """The matches ("Home vs Away") kicking off inside the window and how many
+    events that is, from what costs nothing: the fixture calendar and the odds
+    on disk, and — before the answer is allowed to be "none" — the API's own
+    free /events listing, which knows a kickoff the other two have missed or
+    have at the wrong hour. It answers two questions before a credit is spent:
+    is there a slot at all, and what will its capture cost.
+
+    The count is the larger of the calendar's and the disk's, not the size of
+    their union: the calendar can spell a club differently from the API, and one
+    fixture must not be paid for twice — while a fixture only one of the two
+    knows must still be paid for.
+
+    None when the calendar and the disk name no kickoff AND the listing could
+    not be read: "no slot" would then be a guess.
+    """
+    now = now_utc()
+    horizon = now + timedelta(minutes=within_minutes)
+    calendar, on_disk = set(), set()
+    try:
+        from scripts.utils.match_timing import _load_sofascore_fixtures
+        for fixture in _load_sofascore_fixtures(now):
+            kickoff = to_utc(fixture.get("commence_time"))
+            if fixture.get("league") == league and kickoff is not None and kickoff <= horizon:
+                calendar.add(f"{fixture.get('home_team')} vs {fixture.get('away_team')}")
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        log.warning("Lean odds: fixture calendar unreadable (%s)", e)
+    for key, row in disk.items():
+        kickoff = to_utc(row.get("commence_time"))
+        if kickoff is not None and kickoff <= horizon:
+            on_disk.add(key)
+    if calendar or on_disk:
+        return calendar | on_disk, max(len(calendar), len(on_disk))
+    listing = _events_listing(league)
+    if listing is None:
+        return None
+    listed = set()
+    for event in listing:
+        kickoff = to_utc(event.get("commence_time"))
+        if kickoff is not None and now < kickoff <= horizon:
+            listed.add(f"{normalize_team(event.get('home_team', ''))} vs "
+                       f"{normalize_team(event.get('away_team', ''))}")
+    return listed, len(listed)
 
 
 def _next_kickoff(league: str, disk: Dict[str, Dict]) -> datetime | None:
@@ -2277,9 +2457,12 @@ def _lean_dashboard_odds(league: str) -> Dict[str, Dict]:
                     "Serving %d upcoming matches from disk.", msg, len(disk))
         return disk
 
-    # Claim the day BEFORE the request: the morning and evening jobs are both
-    # RunAtLoad, so a wake starts two pipelines in the same second.
-    _set_bulk_day(league, today)
+    # Claim the day BEFORE the request, under the state lock: the morning and
+    # evening jobs are both RunAtLoad, so a wake starts two pipelines in the
+    # same second.
+    if not _claim_bulk_day(league, today):
+        log.info("Lean odds: another run took today's call — %d upcoming matches from disk, no request", len(disk))
+        return disk
     unified, _raw, problem = _lean_bulk(league)
     if problem:
         _set_bulk_day(league, None)
@@ -2299,9 +2482,14 @@ def capture_slot(league: str = "serie_a", *, within_minutes: int, purpose: str,
 
     Returns (unified odds, problem). `problem` is None when the bulk request
     landed; otherwise it is the reason there is no fresh price.
+
+    After a capture every event of the slot has the line just bought or NO
+    line: an event whose request failed or was refused loses whatever older
+    line was on disk (see save_extra_markets), so neither the betting engine
+    nor the closing-line capture can read a stale price as this capture's.
     """
     if not _league_is_active(league, f"{purpose} capture"):
-        return {}, f"{league} is not an active league"
+        return {}, f"no prices are bought for {league} on this profile"
     if not check_api_key() or not HAS_REQUESTS:
         return {}, "no Odds API key (or the requests library is missing)"
 
@@ -2350,18 +2538,24 @@ def capture_slot(league: str = "serie_a", *, within_minutes: int, purpose: str,
         _track_response(resp, event_cost, f"slot_{LEAN_EVENT_MARKET}_{sport_key}")
         raw_extra[match_key] = _parse_event_markets(data, home, away, event.get("commence_time", ""))
 
-    if raw_extra:
-        save_extra_markets(process_extra_markets(raw_extra), league=league, merge=True,
-                           markets=[LEAN_EVENT_MARKET])
+    slot_keys = {
+        f"{normalize_team(event.get('home_team', ''))} vs {normalize_team(event.get('away_team', ''))}"
+        for event in slot
+    }
+    save_extra_markets(process_extra_markets(raw_extra) if raw_extra else {}, league=league, merge=True,
+                       markets=[LEAN_EVENT_MARKET], drop=slot_keys)
+    missed = sorted(slot_keys - set(raw_extra))
+    if missed:
+        log.warning("%s capture [%s]: %s NOT captured for %s — no line for them is left on disk, so nothing "
+                    "is priced or closed on an older one", purpose, league, LEAN_EVENT_MARKET, ", ".join(missed))
     if not slot:
         log.warning("%s capture [%s]: the API lists no event kicking off within %d min — bulk prices only",
                     purpose, league, within_minutes)
 
-    state = _load_lean_state()
-    state.setdefault("capture", {})[league] = {
-        "at": now.isoformat(), "purpose": purpose, "matches": sorted(raw_extra),
-    }
-    _save_lean_state(state)
+    with _lean_state_update() as state:
+        state.setdefault("capture", {})[league] = {
+            "at": now.isoformat(), "purpose": purpose, "matches": sorted(raw_extra),
+        }
 
     try:
         from scripts.data.odds_tracker import save_snapshot as save_ts_snapshot
@@ -2386,29 +2580,61 @@ def fetch_commit_odds(league: str = "serie_a") -> Tuple[Dict[str, Dict], str | N
     made — the hard stop is holding the last credits for the closing line, the
     key is dead, the API is down — the odds on disk come back WITH the reason:
     they can be a day old, and a commit must not be priced on them.
+
+    Settled before the first request, from what costs nothing:
+      - no kickoff of the league inside the commit window (a T-30 fired for
+        another league's match, or run by hand hours early): nothing is bought
+        and ({}, None) comes back — no prices, so nothing to commit, and nothing
+        went wrong;
+      - no Odds API key on the machine: ({}, None) as well. Nothing can be
+        bought, and that is a standing state the health check reports
+        (monitor.check_odds_api_key), not this run failing;
+      - a slot that cannot be ruled out (the calendar and the disk name no
+        kickoff and the free listing could not be read): the disk comes back
+        with the reason, like any capture that did not land;
+      - the commit is bought whole or not at all: the allowance must cover the
+        bulk call AND the slot's lines, or the bulk call would be paid for a
+        slot whose O/U 1.5 lines are then refused one by one.
     """
     if not is_lean():
         return fetch_and_save_odds(use_cache=True, league=league), None
 
     disk = _disk_odds(league)
+    if not _league_is_active(league, "T-30 capture"):
+        return disk, f"no prices are bought for {league} on this profile"
+    if not API_KEY:
+        log.warning("T-30 capture [%s]: no Odds API key is configured — nothing bought, nothing to commit", league)
+        return {}, None
     now = now_utc()
-    horizon = now + timedelta(minutes=_plan.LEAN_COMMIT_SLOT_MINUTES)
-    due = set()
-    for key, row in disk.items():
-        kickoff = to_utc(row.get("commence_time"))
-        if kickoff is not None and kickoff <= horizon:
-            due.add(key)
+    window = _plan.LEAN_COMMIT_SLOT_MINUTES
+    found = _slot_from_free_sources(league, window, disk)
+    if found is None:
+        unknown = (f"no {league} kickoff is known inside the {window}-minute commit window and the free "
+                   "/events listing could not be read, so a slot cannot be ruled out")
+        log.warning("T-30 capture [%s]: %s", league, unknown)
+        return disk, unknown
+    slot, slot_size = found
+    if not slot:
+        log.info("T-30 capture [%s]: no kickoff inside the %d-minute commit window — nothing bought, "
+                 "nothing to commit", league, window)
+        return {}, None
+    # The names the API itself lists, when a bulk fetch is on disk: the calendar
+    # may spell a club differently, and one fixture must not be counted twice.
+    due = {key for key in slot if key in disk} or slot
     last = (_load_lean_state().get("capture") or {}).get(league) or {}
     captured_at = to_utc(last.get("at"))
-    if (due and captured_at is not None
+    if (captured_at is not None
             and now - captured_at < timedelta(minutes=CACHE_DURATION_MINUTES)
             and due <= set(last.get("matches") or [])):
         log.info("T-30 capture [%s]: reusing the %s capture of %s (%d slot event(s) already priced) — no request",
                  league, last.get("purpose", "?"), last.get("at"), len(due))
         return disk, None
 
-    unified, problem = capture_slot(league, within_minutes=_plan.LEAN_COMMIT_SLOT_MINUTES,
-                                    purpose="T-30", commit=True)
+    ok, msg = check_quota_budget(commit=True, cost=_plan.lean_capture_cost(slot_size))
+    if not ok:
+        log.warning("T-30 capture [%s]: not bought — %s", league, msg)
+        return disk, msg
+    unified, problem = capture_slot(league, within_minutes=window, purpose="T-30", commit=True)
     if problem:
         return disk, problem
     return unified, None
@@ -2522,8 +2748,9 @@ def fetch_and_save_odds(markets: List[str] = None, use_cache: bool = True, leagu
 
     log.info(f"Valid matches: {valid_count}/{len(unified_data)}")
 
-    # Save (league-aware: non-serie_a writes to suffixed files)
-    save_odds(unified_data, league=league)
+    # Save (league-aware: non-serie_a writes to suffixed files), dated with when
+    # the prices were READ: with use_cache=True that can be most of an hour ago.
+    save_odds(unified_data, league=league, read_at=_prices_read_at(raw_data, league))
 
     _bump_last_odds_fetch()
 
@@ -2532,7 +2759,8 @@ def fetch_and_save_odds(markets: List[str] = None, use_cache: bool = True, leagu
     raw_extra = fetch_extra_markets_per_event(use_cache=use_cache, league=league)
     if raw_extra:
         extra_processed = process_extra_markets(raw_extra)
-        save_extra_markets(extra_processed, league=league)
+        save_extra_markets(extra_processed, league=league,
+                           read_at=_prices_read_at(["extra_markets_per_event"], league))
     else:
         log.warning("No extra markets data from per-event endpoint")
 
@@ -2733,22 +2961,13 @@ def show_usage_dashboard():
 # SNAPSHOT MODE (no cache, saves timestamped snapshot)
 # =============================================================================
 
-def list_upcoming_events(league: str = "serie_a") -> List[Dict]:
-    """List upcoming events for a league via the FREE /events endpoint.
-
-    The Odds API bills /events at 0 credits. This is our authoritative, always-current
-    source for upcoming fixtures + kickoff times across any supported league (including
-    EPL, which isn't maintained in manual_matches.json).
-
-    Returns a list of dicts with keys: id, sport_key, commence_time (ISO8601 UTC),
-    home_team, away_team. Empty list on any failure.
-
-    The circuit breaker is bypassed for this call (it's free), but we still honor
-    HTTP errors — if the API key is dead, we return [] and log.
-    """
+def _events_listing(league: str = "serie_a") -> List[Dict] | None:
+    """The FREE /events listing, or None when it could not be read (no key, no
+    requests library, an HTTP error, the network). An empty list is the API
+    saying it lists no event; None is not knowing."""
     sport_key = _resolve_sport_key(league)
     if not check_api_key() or not HAS_REQUESTS:
-        return []
+        return None
 
     url = f"{API_BASE_URL}/sports/{sport_key}/events"
     try:
@@ -2760,19 +2979,33 @@ def list_upcoming_events(league: str = "serie_a") -> List[Dict]:
             log.warning("list_upcoming_events: 401 — quota exhausted or key dead")
         else:
             log.warning("list_upcoming_events: HTTP %s", e.response.status_code)
-        return []
+        return None
     except Exception as e:
         log.warning("list_upcoming_events failed for %s: %s", league, e)
-        return []
+        return None
 
     # /events is billed at 0 credits; still log for visibility.
-    remaining_hdr = resp.headers.get("x-requests-remaining")
-    remaining = int(remaining_hdr) if remaining_hdr is not None else None
-    track_api_call(credits_remaining=remaining, estimated_cost=0,
-                   endpoint=f"events_list_{sport_key}")
+    _billed, remaining = _track_response(resp, 0, f"events_list_{sport_key}")
     log.info("list_upcoming_events(%s): %d events, remaining=%s",
              league, len(events), remaining if remaining is not None else "?")
     return events
+
+
+def list_upcoming_events(league: str = "serie_a") -> List[Dict]:
+    """List upcoming events for a league via the FREE /events endpoint.
+
+    The Odds API bills /events at 0 credits. This is our authoritative, always-current
+    source for upcoming fixtures + kickoff times across any supported league (including
+    EPL, which isn't maintained in manual_matches.json).
+
+    Returns a list of dicts with keys: id, sport_key, commence_time (ISO8601 UTC),
+    home_team, away_team. Empty list on any failure (_events_listing tells a
+    failure from an empty answer, for the caller that must not guess).
+
+    The circuit breaker is bypassed for this call (it's free), but we still honor
+    HTTP errors — if the API key is dead, we return [] and log.
+    """
+    return _events_listing(league) or []
 
 
 def fetch_snapshot(league: str = "serie_a") -> Dict[str, Dict]:

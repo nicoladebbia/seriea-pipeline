@@ -96,11 +96,16 @@ def load_results() -> Dict[str, Dict]:
 
 
 def fetch_fresh_results(days: int = 3) -> Dict[str, Dict]:
-    """Fetch fresh results from the Odds API."""
+    """Fetch fresh results (results_fetcher.fetch_scores: ESPN, no credits)."""
     try:
         from scripts.data.results_fetcher import fetch_scores, parse_scores, save_results
         raw = fetch_scores(days_from=days)
         results = parse_scores(raw)
+        if not results:
+            # fetch_scores asks ESPN only about days with an unsettled journaled
+            # match. An empty answer is "nothing was asked", not "nothing was
+            # played": the results already on file stay.
+            return load_results()
         save_results(results)
         return results
     except Exception as e:

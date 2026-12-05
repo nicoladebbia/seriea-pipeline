@@ -385,6 +385,26 @@ def test_fetch_and_settle_hands_espn_finals_to_the_unchanged_grader(espn, monkey
     assert espn.requests == [("ita.1", "20261129")]
 
 
+def test_an_answer_with_nothing_in_it_never_replaces_the_results_on_file(espn, monkeypatch):
+    """The Odds API returned every recent score, asked or not. ESPN is asked
+    only about days with an unsettled journaled match, so "nothing" is the
+    common answer — and the prediction tracker used to save it over results.json."""
+    import scripts.betting.prediction_tracker as tracker
+
+    on_file = {"Inter vs Udinese": {"home_score": 2, "away_score": 0, "completed": True}}
+    saved = []
+    monkeypatch.setattr(tracker, "load_results", lambda: on_file)
+    monkeypatch.setattr(rf, "save_results", saved.append)
+
+    assert tracker.fetch_fresh_results() == on_file  # nothing journaled: nothing asked
+    assert saved == [] and espn.requests == []
+
+    espn.boards["20261129"] = _board("2026-11-29")  # a journaled match with a final: that answer IS saved
+    espn.journals.write("real", {"match": "Roma vs Monza", "date": "2026-11-29", "league": "serie_a"})
+    fresh = tracker.fetch_fresh_results()
+    assert fresh["Roma vs Monza"]["total_goals"] == 4 and saved == [fresh]
+
+
 def test_the_results_fetcher_no_longer_knows_the_odds_api():
     source = Path(rf.__file__).read_text()
     for gone in ("the-odds-api", "apiKey", "/scores/", "get_odds_api_key", "import requests"):

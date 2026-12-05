@@ -176,9 +176,44 @@ def test_a_serie_a_match_merely_approaching_is_held_to_the_same_price_contract(t
 def test_missing_commit_prices_with_no_serie_a_match_near_is_not_a_failure(t30):
     # Nothing Step 5 could commit for Serie A: the price problem flips no decision.
     t30["windows"][SA] = "distant"
-    t30["odds_problem"] = "no Serie A kickoff inside the commit window"
+    t30["odds_problem"] = "the bulk odds request returned nothing"
     rfp.run_pre_kickoff(1000.0)
     assert t30["engine"] == 1 and t30["failures"] == []
+
+
+def test_a_commit_price_fetch_that_raises_is_a_failure_card_not_a_quiet_exit(t30, monkeypatch):
+    """Step 1 swallowed its exception, left no odds, and the run ended on
+    "nothing to update": a T-30 that could not price its kickoff, in silence."""
+    import scripts.data.odds_fetcher as odds_fetcher
+
+    def boom():
+        raise RuntimeError("lean state unreadable")
+    monkeypatch.setattr(odds_fetcher, "fetch_commit_odds", boom)
+    rfp.run_pre_kickoff(1000.0)
+    assert t30["engine"] == 0 and t30["tickets"] == 0
+    (stage, reason), = t30["failures"]
+    assert stage == "aborted at Step 1"
+    assert reason == "no commit prices (the commit-price fetch raised RuntimeError: lean state unreadable)"
+
+
+def test_a_failed_capture_with_nothing_on_disk_is_a_failure_card_too(t30, monkeypatch):
+    # No odds to classify AND a reason there are none: fired for a kickoff it could not price.
+    import scripts.data.odds_fetcher as odds_fetcher
+    monkeypatch.setattr(odds_fetcher, "fetch_commit_odds", lambda: ({}, "HARD STOP: 9 credits remaining"))
+    rfp.run_pre_kickoff(1000.0)
+    assert t30["engine"] == 0
+    (stage, reason), = t30["failures"]
+    assert stage == "aborted at Step 1" and reason == "no commit prices (HARD STOP: 9 credits remaining)"
+
+
+def test_no_kickoff_inside_the_commit_window_is_a_quiet_exit(t30, monkeypatch):
+    """fetch_commit_odds answers ({}, None) when the T-30 was fired with no
+    kickoff of the league inside its window (another league's match, a run by
+    hand): nothing was bought, nothing is committed, nothing went wrong."""
+    import scripts.data.odds_fetcher as odds_fetcher
+    monkeypatch.setattr(odds_fetcher, "fetch_commit_odds", lambda: ({}, None))
+    rfp.run_pre_kickoff(1000.0)
+    assert t30["engine"] == 0 and t30["tickets"] == 0 and t30["failures"] == []
 
 
 def test_engine_failure_sends_the_failure_card_not_the_no_action_ticket(t30, monkeypatch):

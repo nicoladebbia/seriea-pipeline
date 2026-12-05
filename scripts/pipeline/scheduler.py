@@ -579,10 +579,19 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
         leagues_to_fetch = set(ACTIVE_LEAGUES)
 
     try:
-        from scripts.data.odds_fetcher import check_budget_pacing, fetch_tagged_snapshot
+        from scripts.data.odds_fetcher import buys_prices_for, check_budget_pacing, fetch_tagged_snapshot
     except Exception as e:
         log.warning("odds stage %s: odds_fetcher unavailable — %s", stage["name"], e)
         return False
+
+    # A league no price is bought for (not active, or betting-gated on the lean
+    # profile) is not a capture that failed: it is not asked at all.
+    named = {str(league) for league in leagues_to_fetch}
+    asked = {league for league in named if buys_prices_for(league)}
+    if not asked:
+        log.info("odds stage %s: no request — no price is bought for %s on this profile",
+                 stage["name"], ", ".join(sorted(named)))
+        return True
 
     # Adaptive budget pacing: drop low-priority stages if monthly spend is ahead of schedule.
     # Critical stages (T-5m closing line) bypass via critical=True.
@@ -595,9 +604,10 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
         return True  # Returning True so retry_if_empty doesn't fire forever
 
     ok_all = True
-    for league in sorted(leagues_to_fetch):
+    landed = []
+    for league in sorted(asked):
         try:
-            fetch_tagged_snapshot(
+            snapshot = fetch_tagged_snapshot(
                 league=league,
                 include_extra_markets=bool(stage.get("include_extra_markets")),
                 critical=is_critical,
@@ -607,7 +617,20 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
             log.warning("odds stage %s: fetch failed for %s — %s",
                         stage["name"], league, e)
             ok_all = False
-    if is_critical:
+            continue
+        if snapshot:
+            landed.append(league)
+    if is_critical and not landed:
+        # No capture, no close: the prices on disk are the ones the bets were
+        # made on, and reading them into the journal here would call an entry
+        # price a closing price. The window is one tick wide, so there is no
+        # retry — the bets on this slot stay without a same-book close and the
+        # stake gate does not count them.
+        log.error("odds stage %s: the closing capture did NOT land for %s — no closing price is written for "
+                  "the bets on %s", stage["name"], ", ".join(sorted(asked)),
+                  ", ".join(str(m.get("match")) for m in matches))
+        ok_all = False
+    elif is_critical:
         # The closing capture is bought to be the close of the bets on this slot.
         # Until 2026-12 nothing read it into the journal with its book: the only
         # tagged close a bet ever got was the T-30 run's own snapshot, i.e. its
@@ -619,7 +642,7 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
                      stage["name"], clv.get("captured", 0))
         except Exception as e:  # noqa: BLE001 - CLV bookkeeping must not fail the stage
             log.warning("odds stage %s: closing-line capture failed — %s", stage["name"], e)
-    if stage.get("include_extra_markets") and "serie_a" in leagues_to_fetch:
+    if stage.get("include_extra_markets") and "serie_a" in asked:
         # Pick markets ride the T-6h / T-3h extra-market stages (same pacing
         # priority); the fetcher's own 45-min gate dedups repeats.
         try:

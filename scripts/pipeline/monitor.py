@@ -31,7 +31,7 @@ import json
 import logging
 import os
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Dict
 
@@ -255,6 +255,50 @@ def check_pipeline_staleness() -> Dict:
     }
 
 
+def _lean_odds_not_due() -> str | None:
+    """Why no odds fetch is owed right now on the lean Odds API profile, or None
+    when one is owed (always None on the full profile, which fetches every day).
+
+    Lean buys odds only on a morning run with a kickoff inside
+    LEAN_DASHBOARD_LOOKAHEAD_HOURS — of a league it buys prices for
+    (odds_fetcher.buys_prices_for: active AND bet) — then at T-30 and at the close. A quiet
+    midweek is days without a fetch BY DESIGN, so the once-a-day threshold
+    would sit in the health channel as a permanent false alarm. A fetch is owed
+    from the first morning run that had the next kickoff inside the lookahead.
+    A calendar that cannot name the next kickoff is "unknown", and unknown
+    falls through to the threshold (fail closed).
+    """
+    try:
+        from config.settings import DAILY_RUN_HOURS, LEAN_DASHBOARD_LOOKAHEAD_HOURS
+        from scripts.data.odds_fetcher import buys_prices_for, is_lean
+        from scripts.utils.match_timing import _load_sofascore_fixtures, to_utc
+    except ImportError as e:
+        log.warning("lean odds-due check unavailable: %s", e)
+        return None
+    if not is_lean():
+        return None
+    try:
+        fixtures = _load_sofascore_fixtures(now_utc(), horizon_days=None)
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        log.warning("lean odds-due check: fixture calendar unreadable: %s", e)
+        return None
+    # An active league whose betting is gated has kickoffs and no fetch owed.
+    bought = {league: buys_prices_for(league) for league in {str(f.get("league") or "") for f in fixtures}}
+    kickoffs = [to_utc(f.get("commence_time")) for f in fixtures if bought[str(f.get("league") or "")]]
+    upcoming = [k for k in kickoffs if k is not None]
+    if not upcoming:
+        return None
+    next_kickoff = min(upcoming)
+    local_now = now_local()
+    last_morning = local_now.replace(hour=DAILY_RUN_HOURS["morning"], minute=0, second=0, microsecond=0)
+    if last_morning > local_now:
+        last_morning -= timedelta(days=1)
+    if next_kickoff - last_morning <= timedelta(hours=LEAN_DASHBOARD_LOOKAHEAD_HOURS):
+        return None
+    return (f"lean Odds API profile: no fetch is owed — the next kickoff ({next_kickoff:%Y-%m-%d %H:%M} UTC) was "
+            f"more than {LEAN_DASHBOARD_LOOKAHEAD_HOURS}h away at the last morning run")
+
+
 def check_odds_fetch_staleness() -> Dict:
     """Check when odds were last fetched, using both pipeline_state and api_usage."""
     state = load_json_safe(DATA_DIR / "pipeline_state.json")
@@ -278,6 +322,14 @@ def check_odds_fetch_staleness() -> Dict:
         return {"status": "WARNING", "detail": "No odds fetch recorded", "last_fetch": None}
 
     if age > MAX_ODDS_FETCH_AGE_HOURS:
+        not_due = _lean_odds_not_due()
+        if not_due:
+            return {
+                "status": "OK",
+                "detail": f"Last fetch {age:.1f}h ago; {not_due}",
+                "last_fetch": last_fetch,
+                "age_hours": round(age, 1),
+            }
         return {
             "status": "WARNING",
             "detail": f"Last odds fetch {age:.1f}h ago (threshold: {MAX_ODDS_FETCH_AGE_HOURS}h)",
