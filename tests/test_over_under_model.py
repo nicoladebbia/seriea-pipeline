@@ -35,7 +35,7 @@ def test_goal_prediction_audit_fields_default_empty():
         home_defense_strength=0.0, away_defense_strength=0.0,
     )
     assert gp.ou_ml == {} and gp.ou_poisson == {} and gp.ou_blend_weight == {}
-    assert oum.DEFAULT_ML_BLEND_WEIGHT == 0.65
+    assert oum.DEFAULT_ML_BLEND_WEIGHT == 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -144,3 +144,39 @@ def test_refresh_from_predictions_writes_nothing_when_there_is_nothing_to_serve(
     assert oum.refresh_from_predictions(src) == 0
     assert saved == []
 
+
+
+# ---------------------------------------------------------------------------
+# the served probability is the trained model's (2026-12-04)
+# ---------------------------------------------------------------------------
+
+def _one_fixture(monkeypatch, weights):
+    """Frosinone v Inter as it was served: four goal factors stacked on the
+    Poisson total. Returns the GoalPrediction."""
+    monkeypatch.setattr(oum, "load_predictions", lambda: [{
+        "match": "Frosinone vs Inter", "date": "2026-12-05",
+        "home_xg": 1.38, "away_xg": 1.91,
+        "home_factors": ["hot_home"], "away_factors": ["big_away_favorite", "away_favorite", "hot_away"],
+    }])
+    monkeypatch.setattr(oum, "load_totals_odds", lambda: {})
+    monkeypatch.setattr(oum, "load_form_data", lambda: {})
+    monkeypatch.setattr(oum, "load_blend_weights", lambda path=None: weights)
+    preds, _bets = oum.generate_over_under_predictions(
+        ml_ou_probs={"Frosinone vs Inter": {1.5: 0.7927, 2.5: 0.5424}})
+    return preds[0]
+
+
+def test_a_line_with_a_trained_model_is_served_as_the_model_says(monkeypatch):
+    gp = _one_fixture(monkeypatch, weights={})
+    assert gp.ou_poisson["2.5"] > 0.70          # the typed-in total still says 3.9 goals
+    assert gp.over_2_5 == 0.542                 # and moves nothing
+    assert gp.over_1_5 == 0.793
+    assert gp.ou_ml == {"2.5": 0.5424, "1.5": 0.7927}
+    assert gp.ou_blend_weight == {"2.5": 1.0, "1.5": 1.0}
+
+
+def test_a_deployed_weight_still_blends_the_two_legs(monkeypatch):
+    gp = _one_fixture(monkeypatch, weights={"2.5": 0.5})
+    assert gp.ou_blend_weight["2.5"] == 0.5 and gp.ou_blend_weight["1.5"] == 1.0
+    assert gp.over_2_5 == round(0.5 * 0.5424 + 0.5 * gp.ou_poisson["2.5"], 3)
+    assert gp.over_1_5 == 0.793

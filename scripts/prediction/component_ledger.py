@@ -22,7 +22,8 @@ The O/U leg — the model that actually places bets (O/U Over / Alt O/U are the
 only enabled markets) — rides the same rows: snapshot() attaches the ML, Poisson
 and served (blended) P(over) per bet line from goal_predictions.json, settle()
 grades each leg against the real goal total, and refit_ou_blend() fits the
-per-line ML share of the blend (default 0.65 since March) through the same
+per-line ML share of the blend (default 1.0: the served number is the trained
+model, see over_under_model.DEFAULT_ML_BLEND_WEIGHT) through the same
 shrink + time-ordered holdout gate, writing data/models/ou_blend_weights.json
 ONLY on a pass. over_under_model reads that override at predict time.
 
@@ -49,7 +50,7 @@ OU_WEIGHTS_OVERRIDE = ROOT / "data" / "models" / "ou_blend_weights.json"
 CORE = ("ml", "market", "xg", "player_xg", "factor")   # 1X2 components
 OU_LINES = ("1.5", "2.5")          # the bet lines (the only enabled markets)
 OU_LEGS = ("ml", "poisson", "served")
-OU_DEFAULT_ML_WEIGHT = 0.65        # over_under_model.DEFAULT_ML_BLEND_WEIGHT
+OU_DEFAULT_ML_WEIGHT = 1.0         # over_under_model.DEFAULT_ML_BLEND_WEIGHT (a test holds the two equal)
 OU_REFIT_N = 60                    # settled O/U rows per line before a 1-parameter refit
 ROLL_RECENT = 20      # rot alarm window
 ROLL_BASE = 100       # trailing baseline window
@@ -57,6 +58,11 @@ ROT_BRIER_DELTA = 0.04
 REFIT_N = 100         # settled rows with all core components before refit
 REFIT_HOLDOUT = 0.2   # newest slice, time-ordered
 REFIT_SHRINK = 0.5    # pull fitted weights halfway toward current
+# A refit is deployed when it beats the weights in use on the holdout by a
+# paired z of this much (market_promotion.PROMOTION_BAR's number). "Lower mean
+# log-loss on the newest fifth" was the rule: 12 to 20 matches, a coin flip for
+# two sets of weights that are equally good, re-tossed after every matchweek.
+REFIT_Z = 2.5
 DRIFT_ALERT_N = 15    # serving features outside the training band per row
 
 
@@ -365,8 +371,8 @@ def drift_alarm() -> str | None:
     return fired
 
 
-def _mix_ll(rows: list[dict], w: dict) -> float:
-    tot = 0.0
+def _mix_losses(rows: list[dict], w: dict) -> list[float]:
+    out = []
     for e in rows:
         p = {"H": 0.0, "D": 0.0, "A": 0.0}
         for name, wt in w.items():
@@ -374,8 +380,25 @@ def _mix_ll(rows: list[dict], w: dict) -> float:
             for k, f in (("H", "prob_H"), ("D", "prob_D"), ("A", "prob_A")):
                 p[k] += wt * float(c[f])
         s = sum(p.values()) or 1.0
-        tot += -math.log(max(p[e["outcome"]] / s, 1e-6))
-    return tot / len(rows)
+        out.append(-math.log(max(p[e["outcome"]] / s, 1e-6)))
+    return out
+
+
+def _mix_ll(rows: list[dict], w: dict) -> float:
+    return sum(_mix_losses(rows, w)) / len(rows)
+
+
+def _paired_z(new: list[float], cur: list[float]) -> float:
+    """z of the mean per-match loss saved by `new` over `cur` on the same
+    matches (positive = new is better). 0.0 when it cannot be told apart."""
+    d = [c - n for n, c in zip(new, cur, strict=True)]
+    if len(d) < 2:
+        return 0.0
+    mean = sum(d) / len(d)
+    var = sum((x - mean) ** 2 for x in d) / (len(d) - 1)
+    if var <= 0:
+        return 0.0
+    return mean / math.sqrt(var / len(d))
 
 
 def refit_weights(current: dict | None = None) -> dict:
@@ -383,8 +406,8 @@ def refit_weights(current: dict | None = None) -> dict:
 
     Coordinate-descent on the simplex over settled rows holding ALL core
     components, shrunk toward the current weights, judged on the newest
-    REFIT_HOLDOUT slice. Writes the override ONLY when the holdout log-loss
-    beats the current weights'. Below the data floor: report-only.
+    REFIT_HOLDOUT slice. Writes the override ONLY when it beats the current
+    weights there by a paired z of REFIT_Z. Below the data floor: report-only.
     """
     led = _load()
     rows = [e for e in _settled_rows(led)
@@ -421,32 +444,40 @@ def refit_weights(current: dict | None = None) -> dict:
     w = {k: round(cur[k] + REFIT_SHRINK * (w[k] - cur[k]), 4) for k in CORE}
     s = sum(w.values())
     w = {k: round(v / s, 4) for k, v in w.items()}
-    ll_new, ll_cur = _mix_ll(hold, w), _mix_ll(hold, cur)
+    loss_new, loss_cur = _mix_losses(hold, w), _mix_losses(hold, cur)
+    ll_new, ll_cur = sum(loss_new) / len(hold), sum(loss_cur) / len(hold)
+    z = _paired_z(loss_new, loss_cur)
     report = {"status": "gated-fail", "n": len(rows),
               "holdout_ll_new": round(ll_new, 4),
               "holdout_ll_current": round(ll_cur, 4),
+              "holdout_z": round(z, 2), "z_needed": REFIT_Z,
               "weights_fitted": w, "weights_current": cur}
-    if ll_new < ll_cur:
+    if z >= REFIT_Z:
         atomic_write_json(WEIGHTS_OVERRIDE, {
             "weights": w, "fitted_at": datetime.now(UTC).isoformat(),
             "n_settled": len(rows),
             "holdout_ll_new": round(ll_new, 4),
             "holdout_ll_current": round(ll_cur, 4),
+            "holdout_z": round(z, 2),
             "provenance": "component_ledger.refit_weights",
         }, indent=1)
         report["status"] = "deployed"
     return report
 
 
-def _blend_ll(rows: list[dict], line: str, w: float) -> float:
-    tot = 0.0
+def _blend_losses(rows: list[dict], line: str, w: float) -> list[float]:
+    out = []
     for e in rows:
         v = e["ou"][line]
         y = int(e["total_goals"] > float(line))
         p = w * float(v["ml"]) + (1 - w) * float(v["poisson"])
         p = min(max(p, 1e-6), 1 - 1e-6)
-        tot += -math.log(p if y else 1 - p)
-    return tot / len(rows)
+        out.append(-math.log(p if y else 1 - p))
+    return out
+
+
+def _blend_ll(rows: list[dict], line: str, w: float) -> float:
+    return sum(_blend_losses(rows, line, w)) / len(rows)
 
 
 def _ou_rows(led: dict, line: str) -> list[dict]:
@@ -463,8 +494,9 @@ def refit_ou_blend(current: dict | None = None) -> dict:
     Same discipline as refit_weights: grid over w in [0, 1] on the older
     rows, shrink halfway toward the current weight, judge on the newest
     REFIT_HOLDOUT slice, write data/models/ou_blend_weights.json ONLY for
-    lines whose new weight beats the current one there. Below OU_REFIT_N
-    rows a line is report-only. Lines not refit keep their deployed value.
+    lines whose new weight beats the current one there by a paired z of
+    REFIT_Z. Below OU_REFIT_N rows a line is report-only. Lines not refit
+    keep their deployed value.
     """
     led = _load()
     deployed: dict = {}
@@ -489,11 +521,14 @@ def refit_ou_blend(current: dict | None = None) -> dict:
         grid = [i / 20 for i in range(21)]
         best = min(grid, key=lambda w: _blend_ll(train, line, w))
         w = round(cur + REFIT_SHRINK * (best - cur), 4)
-        ll_new, ll_cur = _blend_ll(hold, line, w), _blend_ll(hold, line, cur)
+        loss_new, loss_cur = _blend_losses(hold, line, w), _blend_losses(hold, line, cur)
+        ll_new, ll_cur = sum(loss_new) / len(hold), sum(loss_cur) / len(hold)
+        z = _paired_z(loss_new, loss_cur)
         r = {"status": "gated-fail", "n": len(rows), "fitted_raw": best,
              "fitted": w, "current": cur,
-             "holdout_ll_new": round(ll_new, 4), "holdout_ll_current": round(ll_cur, 4)}
-        if abs(w - cur) > 1e-6 and ll_new < ll_cur:
+             "holdout_ll_new": round(ll_new, 4), "holdout_ll_current": round(ll_cur, 4),
+             "holdout_z": round(z, 2), "z_needed": REFIT_Z}
+        if abs(w - cur) > 1e-6 and z >= REFIT_Z:
             new_weights[line] = w
             r["status"] = "deployed"
             changed = True

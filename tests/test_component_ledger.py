@@ -304,13 +304,28 @@ def test_refit_ou_blend_below_floor_is_report_only(monkeypatch, tmp_path):
 def test_refit_ou_blend_deploys_toward_the_informative_leg(monkeypatch, tmp_path):
     _patch_ou(monkeypatch, tmp_path)
     _seed_ou_ledger(cl.LEDGER, 100)                     # ML informative throughout
-    rep = cl.refit_ou_blend()
+    rep = cl.refit_ou_blend(current={"2.5": 0.3})       # a deployed weight that leans on noise
     r = rep["lines"]["2.5"]
-    assert rep["status"] == "deployed" and r["fitted_raw"] > 0.65
-    assert 0.65 < r["fitted"] <= 0.65 + 0.5 * (1.0 - 0.65) + 1e-9   # shrunk halfway
+    assert rep["status"] == "deployed" and r["fitted_raw"] > 0.3
+    assert 0.3 < r["fitted"] <= 0.3 + 0.5 * (1.0 - 0.3) + 1e-9      # shrunk halfway
     assert r["holdout_ll_new"] < r["holdout_ll_current"]
+    assert r["holdout_z"] >= cl.REFIT_Z
     w = json.loads(cl.OU_WEIGHTS_OVERRIDE.read_text())["weights"]
     assert w["2.5"] == r["fitted"] and "1.5" not in w   # 1.5 had no rows → untouched
+
+
+def test_the_served_weight_is_the_trained_model_until_a_refit_earns_otherwise(monkeypatch, tmp_path):
+    """Default 1.0 in both modules; with the model leg informative the fit asks
+    for nothing else, so nothing is deployed."""
+    from scripts.models import over_under_model as oum
+
+    assert cl.OU_DEFAULT_ML_WEIGHT == oum.DEFAULT_ML_BLEND_WEIGHT == 1.0
+    _patch_ou(monkeypatch, tmp_path)
+    _seed_ou_ledger(cl.LEDGER, 100)
+    rep = cl.refit_ou_blend()
+    r = rep["lines"]["2.5"]
+    assert r["current"] == 1.0 and r["fitted"] == 1.0
+    assert rep["status"] == "gated-fail" and not cl.OU_WEIGHTS_OVERRIDE.exists()
 
 
 def test_refit_ou_blend_refuses_when_the_holdout_disagrees(monkeypatch, tmp_path):
@@ -318,12 +333,46 @@ def test_refit_ou_blend_refuses_when_the_holdout_disagrees(monkeypatch, tmp_path
     # ML informative on the older 80 rows, anti-informative on the newest 20
     # (the holdout): the train fit WANTS to move toward ML, the gate must refuse.
     _seed_ou_ledger(cl.LEDGER, 100, ml_good_until=80)
-    rep = cl.refit_ou_blend()
+    rep = cl.refit_ou_blend(current={"2.5": 0.3})
     r = rep["lines"]["2.5"]
     assert r["fitted"] != r["current"]                  # true positive: it would have moved
     assert rep["status"] == "gated-fail" and r["status"] == "gated-fail"
     assert r["holdout_ll_new"] >= r["holdout_ll_current"]
     assert not cl.OU_WEIGHTS_OVERRIDE.exists()
+
+
+def test_a_better_mean_on_the_holdout_is_not_enough_to_deploy(monkeypatch, tmp_path):
+    """Ledgers with no signal in either leg: whichever weight the older rows
+    prefer is a hair better or worse on the newest twenty by chance. Measured
+    on 400 of them: "lower mean log-loss" deployed a new weight on 48.5%, a
+    paired z of REFIT_Z on 0.8%."""
+    import random
+    from datetime import date, timedelta
+
+    _patch_ou(monkeypatch, tmp_path)
+    ledgers, better_mean, deployed = 150, 0, 0
+    for seed in range(ledgers):
+        rng = random.Random(seed)  # noqa: S311 - test fixture
+        matches = {}
+        for i in range(100):
+            d = (date(2026, 1, 1) + timedelta(days=i)).isoformat()
+            over = rng.random() < 0.5
+            matches[f"{d}_A{i}_B{i}"] = {
+                "date": d, "home": f"A{i}", "away": f"B{i}", "settled_at": "x",
+                "outcome": "H", "components": {}, "grades": {},
+                "ou": {"2.5": {"ml": round(0.5 + rng.uniform(-0.08, 0.08), 3),
+                               "poisson": round(0.5 + rng.uniform(-0.08, 0.08), 3),
+                               "served": 0.5, "w": 0.5}},
+                "total_goals": 3 if over else 2,
+            }
+        cl.LEDGER.write_text(json.dumps({"matches": matches, "alarm_state": {}}))
+        cl.OU_WEIGHTS_OVERRIDE.unlink(missing_ok=True)
+        r = cl.refit_ou_blend(current={"2.5": 0.5})["lines"]["2.5"]
+        better_mean += r["fitted"] != r["current"] and r["holdout_ll_new"] < r["holdout_ll_current"]
+        deployed += r["status"] == "deployed"
+        assert (r["status"] == "deployed") == (r["fitted"] != r["current"] and r["holdout_z"] >= cl.REFIT_Z)
+    assert better_mean > 0.35 * ledgers      # what the old rule would have deployed
+    assert deployed <= 0.03 * ledgers
 
 
 def test_run_reports_ou_blend_status(monkeypatch, tmp_path):

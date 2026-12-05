@@ -49,10 +49,27 @@ ODDS_SANITY = {
 # Trend: 3.05 (2020-21) → 2.56 (2022-24) → 2.44 (2025-26). League getting more defensive.
 SERIE_A_AVG_GOALS = 2.50
 
-# Share of the ML O/U classifier in the served probability (rest = Poisson).
-# The default is the March-2026 constant; component_ledger.refit_ou_blend can
-# deploy a per-line override (holdout-gated) to OU_BLEND_WEIGHTS.
-DEFAULT_ML_BLEND_WEIGHT = 0.65
+# Share of the trained O/U classifier in the served probability (rest = the
+# Poisson total below). It is 1.0: the served number IS the model the trainer
+# scores against the base rate and the price, so the evidence that unlocks real
+# stakes is about the probability that is bet.
+#
+# It was 0.65 (a March-2026 constant) with 35% on a Poisson total nobody had
+# measured. Measured 2026-12-04, walk-forward, the same 1,520 matches, with the
+# CLEAN version of that leg (the frame's strength-based expected goals, none of
+# the typed-in GOAL_FACTORS on top): corr(expected total, goals) 0.045;
+# Poisson log-loss 0.6456 on the 1.5 line (base rate 0.5831, model 0.5823) and
+# 0.7498 on 2.5 (0.7014 / 0.6980) - worse than guessing the base rate, z +5.3
+# and +4.2. The 65/35 blend against the model alone: +0.0050 on 1.5 (z +1.8,
+# worse), -0.0012 on 2.5 (z -0.4, noise); a weight fitted on earlier seasons
+# only came out 1.0 / 0.9 / 1.0 and 0.7 / 0.7 / 0.8 and bought +0.0007 and
+# -0.0006. The served leg was that total plus stacked modifiers (Frosinone v
+# Inter: four factors, +1.0 goal, 3.92 expected, Over 2.5 at 75% next to the
+# model's 54%).
+#
+# component_ledger.refit_ou_blend can still deploy a per-line weight to
+# OU_BLEND_WEIGHTS, on a paired z over settled matches, not on a better mean.
+DEFAULT_ML_BLEND_WEIGHT = 1.0
 OU_BLEND_WEIGHTS = DATA_DIR / "models" / "ou_blend_weights.json"
 
 
@@ -668,8 +685,9 @@ def generate_over_under_predictions(
 
     Args:
         ml_ou_probs: Optional dict of {match_key: {line: P(over)}} from the
-            dedicated O/U CatBoost classifier. When provided, blends ML + Poisson
-            at the deployed per-line ML weight (default 65/35).
+            dedicated O/U CatBoost classifier. When provided, the served
+            probability is the classifier's, unless a per-line weight has been
+            deployed (DEFAULT_ML_BLEND_WEIGHT explains why the default is 1.0).
     """
 
     log.info("=" * 60)
@@ -750,10 +768,10 @@ def generate_over_under_predictions(
             ensemble_away_xg=blended_away_xg,
         )
 
-        # Blend ML O/U classifier with Poisson probabilities (default 65% ML,
-        # 35% Poisson; per-line override from the component ledger's gated refit).
-        # The ML model captures non-linear feature interactions that Poisson misses,
-        # while Poisson regularizes with structural goal-scoring properties.
+        # The served probability of a line with a trained classifier is the
+        # classifier's (w_ml 1.0, see DEFAULT_ML_BLEND_WEIGHT), unless the
+        # component ledger has deployed a per-line weight. Both legs are kept
+        # on the prediction so the ledger can go on grading the Poisson one.
         if ml_ou_probs and match_key in ml_ou_probs:
             match_ml = ml_ou_probs[match_key]
             for line_val, attr_name in [
