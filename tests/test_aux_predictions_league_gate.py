@@ -37,7 +37,9 @@ def _goal_pred(match):
     # band a high-confidence row gets. (O/U 2.5 can't be used here: its band
     # is [7.0, 7.0] because the golden-zone -0.5 runs AFTER the first min
     # check — see the session notes, that is a config finding, not a test bug.)
-    return [{"match": match, "date": "2026-09-05", "over_1_5": 0.84}]
+    # ou_ml: the promoted O/U model's leg. Without it over_1_5 is a Poisson-only
+    # total and the scanner refuses to price it (has_ou_model_leg).
+    return [{"match": match, "date": "2026-09-05", "over_1_5": 0.84, "ou_ml": {"1.5": 0.86}}]
 
 
 def test_precondition_ungated_scanner_prices_an_epl_match():

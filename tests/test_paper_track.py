@@ -62,7 +62,7 @@ def test_gated_league_candidate_goes_to_paper_journal_only(
     monkeypatch.setattr(bu, "UPCOMING", upcoming)
     monkeypatch.setattr(bu, "load_odds_full", lambda: _odds(_EPL))
     monkeypatch.setattr(bu, "load_goal_predictions", lambda: [
-        {"match": _EPL, "date": "2099-01-03", "over_1_5": 0.84}])
+        {"match": _EPL, "date": "2099-01-03", "over_1_5": 0.84, "ou_ml": {"1.5": 0.86}}])
     # premier_league must be gated for this test to mean anything
     # (rejection-test-needs-a-true-positive rule).
     assert not bu._league_betting_enabled("premier_league")

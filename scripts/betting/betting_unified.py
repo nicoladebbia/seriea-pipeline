@@ -892,6 +892,25 @@ def load_market_adjustments() -> Dict:
 # =============================================================================
 # 4. EDGE LAYER -- True probability calculation + edge detection
 # =============================================================================
+def has_ou_model_leg(goal_pred: Dict, line: float) -> bool:
+    """True when the O/U classifier contributed to this line's probability.
+
+    ``over_X_Y`` in a goal prediction is the served blend only when a promoted
+    O/U model exists for the line (``ou_ml`` then carries its leg). With no
+    promoted model the same key holds the Poisson total ALONE, and that total
+    is not a model of the total: fed raw it lost to the base rate on every
+    totals market (goal-process walk-forward, over 2.5 skill -0.068). Until
+    2026-12-04 the scanners priced it as if nothing had changed, so a retrain
+    that failed its gate, or an empty models folder, still produced O/U bets.
+    """
+    legs = goal_pred.get("ou_ml") or {}
+    try:
+        key = str(float(line))
+    except (TypeError, ValueError):
+        return False
+    return legs.get(key) is not None
+
+
 def remove_overround(odds_list: List[float]) -> List[float]:
     """Remove overround from odds to get true implied probabilities.
 
@@ -1052,6 +1071,8 @@ class UnifiedBettingEngine:
         self.slip: BetSlip | None = None
         # Rejections recorded AFTER an edge was computed — makes "0 bets" auditable.
         self.near_misses: List[Dict] = []
+        # (match, line) pairs a scanner refused for want of a promoted O/U model
+        self.no_model_lines: set = set()
 
     def top_near_misses(self, n: int = 10) -> List[Dict]:
         """Closest-to-band rejections first (gap_pp 0 = inside the edge band,
@@ -1659,6 +1680,10 @@ class UnifiedBettingEngine:
 
                 if model_over <= 0:
                     continue
+                if not has_ou_model_leg(gp, line):
+                    # Poisson-only total: displayed, never bet (has_ou_model_leg)
+                    self.no_model_lines.add((match, float(line)))
+                    continue
                 model_under = 1 - model_over
 
                 pin_over = get_pinnacle_odds(bookmakers, "over")
@@ -1962,6 +1987,13 @@ class UnifiedBettingEngine:
                 n_books = line_data.get("bookmakers_count", 0)
 
                 if not all([best_over > 1, best_under > 1, avg_over > 1, avg_under > 1]):
+                    continue
+
+                if not has_ou_model_leg(gp, line):
+                    # no goal prediction for the match, or a Poisson-only total:
+                    # never bet (this scanner also used to fall back to a
+                    # Poisson on DEFAULT xG when the match had no prediction)
+                    self.no_model_lines.add((match_key, line))
                     continue
 
                 # Get model probability
@@ -2953,6 +2985,7 @@ class UnifiedBettingEngine:
         except Exception:
             pass
         self.near_misses = []
+        self.no_model_lines = set()
         log.info("\nScanning markets for value (market rules applied)...")
         all_bets = []
 
@@ -3054,6 +3087,13 @@ class UnifiedBettingEngine:
 
         log.info("\n  TOTAL: %d value bets across %d market types",
                  len(all_bets), len(set(b.market for b in all_bets)) if all_bets else 0)
+        if self.no_model_lines:
+            _nm_matches = sorted({m for m, _ in self.no_model_lines})
+            log.warning(
+                "  O/U NOT PRICED on %d match(es), %d line(s): no promoted O/U model behind the "
+                "probability (Poisson-only total). First: %s. Train with "
+                "`python -m scripts.models.train_over_under --lines 1.5 2.5`, then run the daily pipeline.",
+                len(_nm_matches), len(self.no_model_lines), ", ".join(_nm_matches[:3]))
 
         # -- Apply intelligence filters --
         pre_intel = len(all_bets)
