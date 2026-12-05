@@ -60,6 +60,13 @@
 > fixture, and both O/U models read it). The league table (`*_league_pos`, `*_league_points`, zones, points gaps, position momentum) now counts
 > only matches dated before the match's own day; it used to include results of the same day.
 >
+> **Venue columns, 2026-12-04:** `travel_distance_km`, `travel_distance_norm`, `altitude_diff`, `long_travel`, `altitude_advantage`,
+> `home_stadium_capacity` and `*_travel_fatigue` come from one hand-kept table, `features.venue.SERIE_A_STADIUMS` (46 clubs: everyone in the
+> record since 2005-06). A club not in it is blank on all of them; until that day it read 0.0 km (2,869 of 8,111 rows), and Atalanta's
+> ground stood at 352 m (measured: 265). The per-column tables further down predate this and still show 0% blank and a 0 median.
+> `features/enhanced_weather.py` (typical weather by month and city when the archive was missing) is deleted: no `weather.parquet` = no
+> weather columns and a build WARNING.
+>
 > **Known gaps after the rebuild:** no Understat / FBref columns (`us_*`, `fb_roll_*` are absent from the frame),
 > no Sofascore ratings, no per-player passes / tackles / duels (ESPN does not publish them), xG only where shot
 > coordinates exist (2013-14 →).
@@ -719,7 +726,7 @@ So a relegated club having **no** pre-season signal is correct — it is not in 
 
   ⚠️ **`data/models/serie_a/` is NOT the Serie A production model directory.** It is written by `ml.persistence.save_model` and never read: `_league_model_dir()` returns `MODELS_DIR` *root* for Serie A, and `_load_league_model()` only runs for `league != "serie_a"`. Anything measured there describes a trained-but-undeployed model. `premier_league/` **is** read and live.
 
-- **`signing_integration` is excluded from ML training as of 2026-08-01 — measured worthless.** Over 7,980 matches it takes **three** distinct values (1.00 / 0.30 / 0.65) with **93.3% of rows at 1.00**, and it ranks **62/68 at 0.0–0.1% importance** in all three CatBoost/LightGBM/XGBoost models under `models/serie_a/`. Its source, `INTEGRATION_CURVES`, is 32 hand-invented constants whose position-specificity never surfaces because nearly every row sits at the fully-integrated plateau. It is **still computed** (so already-trained models keep loading — prediction selects by model metadata, never by `get_ml_feature_columns`) but is withheld from the next retrain. Its sibling **`squad_disruption` is KEPT** — same module, but rank 10/68, 24/68 and 19/68 in those same models. Do not collapse the two in a cleanup.
+- **`signing_integration` no longer exists (removed in the 2026-12 rebuild, with `INTEGRATION_CURVES`); no model on disk lists it. The history below is why.** It was excluded from ML training on 2026-08-01, measured worthless. Over 7,980 matches it takes **three** distinct values (1.00 / 0.30 / 0.65) with **93.3% of rows at 1.00**, and it ranks **62/68 at 0.0–0.1% importance** in all three CatBoost/LightGBM/XGBoost models under `models/serie_a/`. Its source, `INTEGRATION_CURVES`, is 32 hand-invented constants whose position-specificity never surfaces because nearly every row sits at the fully-integrated plateau. It is **still computed** (so already-trained models keep loading — prediction selects by model metadata, never by `get_ml_feature_columns`) but is withheld from the next retrain. Its sibling **`squad_disruption` is KEPT** — same module, but rank 10/68, 24/68 and 19/68 in those same models. Do not collapse the two in a cleanup.
 
   **Counter-evidence, recorded honestly.** Measured directly off `draw_detector.cbm` (its metadata stores no importances): `home_signing_integration` is rank **98/697 at 0.24%** — not zero. But `away_signing_integration` is rank 684/697 at **0.00%**, and the identical one-side-alive/mirror-exactly-zero pattern holds for `squad_disruption` (away 0.21% / home 0.00%) and `jan_arrivals` (away 0.08% / home 0.00%). A feature carrying real squad-integration signal should not matter for the home side and be exactly nil for the away side; that asymmetry is the signature of arbitrary selection among noisy correlated columns. **294 of 697 features sit at exactly zero**, the top five are all odds/market features (3.4–5.0% each), and the whole draw blend is worth `avg_ll_improvement=0.00278`. The exclusion is a judgement call resting on the model-independent resolution argument, not a slam dunk.
 - **✅ Loan-to-permanent double-count FIXED 2026-07-14** — `_loan_to_permanent_outs()` drops the phantom "End of loan" OUT for a bought-back loanee (real IN + End-of-loan OUT same player) from BOTH `compute_net_squad_delta` and the live `squad_disruption` departure loop. A bought-back loanee counts as an arrival, not a departure. 12 tests in `tests/test_transfer_delta.py`.
@@ -1412,7 +1419,7 @@ Run the feature pipeline: `python3 -m features.build` (entry point: `build_featu
 | 26b | `Step26bDerby` | `is_derby` |
 | 26c | `Step26cGoalFeatures` | `league_avg_goals`, `rolling_goals_diff` |
 | 27 | `Step27LeagueDrawFeatures` | `league_draw_rate`, `home_draw_tendency_*`, `matchup_competitiveness` |
-| 28 | `Step28Venue` | `travel_distance`, `altitude_diff` |
+| 28 | `Step28Venue` | `travel_distance_km`, `travel_distance_norm`, `altitude_diff`, `long_travel`, `altitude_advantage`, `home_stadium_capacity` (blank for a club with no ground in `features.venue.SERIE_A_STADIUMS`) |
 | 29 | `Step29Weather` | `weather_*` (11 cols) |
 | 30 | `Step30Odds` | `odds_*`, `overround` |
 | 30b | `Step30bDerivedOdds` | `market_*_prob`, `pinnacle_*_prob` |

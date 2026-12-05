@@ -351,17 +351,15 @@ class TestFeaturePipeline:
         overlap = forbidden & set(ml_cols)
         assert len(overlap) == 0, f"ML columns include forbidden cols: {overlap}"
 
-    def test_signing_integration_is_withheld_but_its_siblings_are_not(self, features_df):
-        """The INTEGRATION_CURVES output is excluded from training; the rest of
-        the transfer module is not.
+    def test_signing_integration_is_gone_and_squad_disruption_is_offered(self, features_df):
+        """`signing_integration` is no longer built; its sibling still trains.
 
-        Measured 2026-08-01: `signing_integration` takes 3 distinct values over
-        7,980 matches (93.3% identical) and ranks 62/68 in all three live Serie A
-        models at 0.0-0.1% importance. Its sibling `squad_disruption` ranks
-        10/68, 24/68 and 19/68 in those same models -- so a blanket exclusion of
-        the transfer features would throw away a genuinely useful one.
-
-        This pins the DISTINCTION, which a careless cleanup would collapse.
+        Measured 2026-08-01: `signing_integration` took 3 distinct values over
+        7,980 matches (93.3% identical) and ranked 62/68 in the live models. The
+        2026-12 rebuild removed the column and the curve behind it.
+        `squad_disruption` ranked 10/68, 24/68 and 19/68 in those same models,
+        so a blanket removal of the transfer features would throw a useful one
+        away. This pins the distinction.
         """
         from features.build import get_ml_feature_columns
 
@@ -369,9 +367,7 @@ class TestFeaturePipeline:
         present = set(features_df.columns)
 
         for side in ("home", "away"):
-            col = f"{side}_signing_integration"
-            if col in present:
-                assert col not in ml_cols, f"{col} must not be offered to training"
+            assert f"{side}_signing_integration" not in present
             sib = f"{side}_squad_disruption"
             if sib in present:
                 assert sib in ml_cols, (
