@@ -1458,7 +1458,7 @@ def run_matchday_update(
             from scripts.prediction.standings_generator import generate_current_standings
             standings = generate_current_standings()
             summary["standings_regenerated"] = bool(standings)
-            log.info("Standings regenerated: %d teams", len(standings))
+            log.info("Standings regenerated: %d teams", len((standings or {}).get("standings") or {}))
         except Exception as e:
             log.error("Failed to regenerate standings: %s", e)
             summary["standings_regenerated"] = False
@@ -1489,10 +1489,9 @@ def run_matchday_update(
             summary["bets_settled"] = None
 
     # Step 6d: refresh the player bio metadata the player detail page reads.
-    # Cheap (~6s, no network — it re-walks the match JSONs just fetched above)
-    # and it must run here: this file previously had no writer at all and sat
-    # frozen from 2026-02-17, leaving every bio on /player stale and every
-    # player who arrived after that date with no bio at all.
+    # Cheap (no network: it reads the ESPN player directory the record build
+    # above just wrote) and it must run here: this file once had no writer at
+    # all and sat frozen from 2026-02-17, every bio on /player a birthday stale.
     if _player_meta_needs_refresh(
         DATA_DIR / "features" / "player_metadata.json",
         summary.get("matches_fetched"),
