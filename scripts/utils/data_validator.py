@@ -18,7 +18,7 @@ Usage:
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -270,6 +270,26 @@ def _check_field_completeness(issues: dict[str, list]) -> None:
                     issues["warning"].append(f"{fname}: {mk} missing field '{field}'")
 
 
+def _priced_through(odds: Any) -> str | None:
+    """The day of the last kickoff the odds file prices (YYYY-MM-DD), None when it prices nothing dated."""
+    matches = odds.get("matches") if isinstance(odds, dict) else None
+    if not isinstance(matches, dict):
+        return None
+    days = [str(m.get("commence_time") or "")[:10] for m in matches.values() if isinstance(m, dict)]
+    days = [d for d in days if len(d) == 10]
+    return max(days) if days else None
+
+
+def _prediction_days(preds: Any) -> dict[str, str]:
+    """match -> the day it is played, "" when the prediction carries no date."""
+    rows = preds.get("predictions", preds) if isinstance(preds, dict) else preds
+    return {
+        p["match"]: str(p.get("date") or "")[:10]
+        for p in (rows if isinstance(rows, list) else [])
+        if isinstance(p, dict) and p.get("match")
+    }
+
+
 def _check_cross_coverage(issues: dict[str, list]) -> None:
     """Check supplementary files cover all prediction matches — per league.
 
@@ -277,6 +297,16 @@ def _check_cross_coverage(issues: dict[str, list]) -> None:
     Serie A odds file alone is how the Aug-24 league-contamination bug showed
     up as a permanent (and misread) "missing 18/32" warning. Each prediction
     file is checked against ITS league's odds file.
+
+    A price can only be missing where the source publishes one. The predictions
+    look ten days ahead (two rounds); football-data's free file lists the next
+    round only, and a book lists a round about a week out. Counting the second
+    round as "missing" made this a standing CRITICAL on every keyless run
+    (2026-12-04: "missing 10/19", every one of the ten a week away, all nine
+    matches of the weekend priced). So the odds file is held to the matches up
+    to the last day it prices, and to anything played today or tomorrow whatever
+    it prices. An undated prediction is expected to be priced (fail closed), and
+    so is everything when the file prices nothing dated.
     """
     league_pairs = list(zip(_league_files("predictions"), _league_files("odds_full")))
     supplementary = {
@@ -285,6 +315,7 @@ def _check_cross_coverage(issues: dict[str, list]) -> None:
         "market_intelligence.json": "info",
         "sentiment_analysis.json": "info",
     }
+    soon = (now_utc() + timedelta(days=1)).strftime("%Y-%m-%d")
 
     for pred_fname, odds_fname in league_pairs:
         preds = load_json_safe(UPCOMING_DIR / pred_fname)
@@ -300,10 +331,25 @@ def _check_cross_coverage(issues: dict[str, list]) -> None:
             data = load_json_safe(UPCOMING_DIR / fname)
             file_keys = _extract_match_keys(data)
             missing = pred_keys - file_keys
-            if missing and len(missing) > len(pred_keys) * 0.25:
+            expected = pred_keys
+            if fname == odds_fname:
+                through, days = _priced_through(data), _prediction_days(preds)
+                later = {k for k in missing if through and days.get(k, "") > max(through, soon)}
+                if later:
+                    missing, expected = missing - later, pred_keys - later
+                    issues["info"].append(
+                        f"{fname}: {len(later)} {pred_fname} matches are played after {through}, "
+                        f"the last day the source prices"
+                    )
+            if missing and len(missing) > len(expected) * 0.25:
                 issues[level].append(
-                    f"{fname}: missing {len(missing)}/{len(pred_keys)} "
+                    f"{fname}: missing {len(missing)}/{len(expected)} "
                     f"{pred_fname} matches"
+                )
+            elif missing and fname == odds_fname:
+                issues["warning"].append(
+                    f"{fname}: no price for {', '.join(sorted(missing))} "
+                    f"({len(missing)}/{len(expected)} {pred_fname} matches the source should list)"
                 )
 
 
