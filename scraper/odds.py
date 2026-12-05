@@ -19,17 +19,23 @@ CSV columns include:
 from __future__ import annotations
 
 import logging
+import os
+import time
 from io import StringIO
+from typing import Any
 
 import pandas as pd
 import requests
 
-from config.settings import DATA_DIR, DEFAULT_LEAGUE, LEAGUES
+from config.settings import DATA_DIR, DEFAULT_LEAGUE, LEAGUES, get_current_season
 
 log = logging.getLogger(__name__)
 
 ODDS_DIR = DATA_DIR / "external" / "odds"
 BASE_URL = "https://www.football-data.co.uk/mmz4281"
+# football-data.co.uk rewrites the file of the season in play after every round
+# (results, match counts and the closing prices). A finished season's file is final.
+SEASON_FILE_MAX_AGE_H = 20.0
 
 
 # Season code mapping: "2024-2025" -> "2425"
@@ -129,6 +135,95 @@ def download_odds(season: str, league: str | None = None) -> pd.DataFrame:
 
     log.info("Downloaded %d matches with odds for %s %s", len(df), league_name, season)
     return df
+
+
+def _result_rows(frame: pd.DataFrame) -> int:
+    """Rows of a season file that are a match (the files end in blank lines)."""
+    if frame.empty or "HomeTeam" not in frame.columns or "AwayTeam" not in frame.columns:
+        return 0
+    return int(frame.dropna(subset=["HomeTeam", "AwayTeam"]).shape[0])
+
+
+def refresh_season_file(
+    season: str | None = None, league: str | None = None, max_age_hours: float = SEASON_FILE_MAX_AGE_H
+) -> dict[str, Any]:
+    """Bring the season in play's football-data.co.uk file up to date.
+
+    ``download_odds`` is cache-first: it reads the file on disk when there is
+    one and never looks at the site again. That is right for a finished season
+    and wrong for the one being played: until 2026-12-05 the current season's
+    file was whatever the first download held, so no match played after it
+    ever had a closing price in the feature frame, and the O/U benchmark
+    against the market (the evidence that unlocks real stakes) stopped
+    growing the day the file was fetched.
+
+    This is the fetch, kept apart from every reader: called by the daily
+    ingest and the weekly job, never by a feature build. The file is asked
+    for again only when the copy on disk is older than ``max_age_hours``.
+    A download that fails, does not parse, or holds fewer matches than the
+    copy on disk (a truncated body, an error page) changes nothing. An
+    identical file is not rewritten; its mtime moves so the next look is
+    ``max_age_hours`` away.
+
+    ``status``: fresh (not asked) / updated / unchanged / failed / rejected /
+    not_current (a finished season is never refreshed).
+    """
+    league = league or DEFAULT_LEAGUE
+    season = season or get_current_season()
+    league_code, league_name = LEAGUES[league]
+    cache_path = ODDS_DIR / f"{league_code}_{_season_code(season)}.csv"
+    report: dict[str, Any] = {"season": season, "status": "fresh", "rows_before": None, "rows_after": None}
+    if season != get_current_season():
+        report["status"] = "not_current"
+        return report
+
+    held_text: str | None = None
+    if cache_path.exists():
+        try:
+            held_text = cache_path.read_text()
+            report["rows_before"] = _result_rows(pd.read_csv(StringIO(held_text)))
+        except (OSError, ValueError):
+            held_text, report["rows_before"] = None, None  # unreadable: any good download replaces it
+        else:
+            age_h = (time.time() - cache_path.stat().st_mtime) / 3600
+            if age_h <= max_age_hours:
+                report["rows_after"] = report["rows_before"]
+                return report
+
+    url = f"{BASE_URL}/{_season_code(season)}/{league_code}.csv"
+    try:
+        resp = requests.get(url, timeout=30)
+        resp.raise_for_status()
+        fresh = pd.read_csv(StringIO(resp.text))
+    except (requests.RequestException, ValueError) as exc:
+        report.update(status="failed", error=f"{type(exc).__name__}: {exc}", rows_after=report["rows_before"])
+        log.warning("football-data.co.uk %s %s not refreshed (%s): the copy on disk stands",
+                    league_name, season, report["error"])
+        return report
+
+    rows = _result_rows(fresh)
+    if rows == 0 or rows < (report["rows_before"] or 0):
+        report.update(status="rejected", rows_after=report["rows_before"],
+                      error=f"the download holds {rows} matches, the copy on disk {report['rows_before']}")
+        log.warning("football-data.co.uk %s %s download refused: %s", league_name, season, report["error"])
+        return report
+
+    report["rows_after"] = rows
+    if held_text is not None and resp.text == held_text:
+        os.utime(cache_path, None)
+        report["status"] = "unchanged"
+        return report
+    ODDS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = cache_path.with_suffix(".csv.tmp")
+    try:
+        tmp.write_text(resp.text)
+        tmp.replace(cache_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    report["status"] = "updated"
+    log.info("football-data.co.uk %s %s: %s -> %d matches", league_name, season, report["rows_before"], rows)
+    return report
 
 
 def download_all_odds(

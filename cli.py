@@ -59,7 +59,10 @@ def fetch_weather():
 
     matches_path = parsed_path("matches")
     if not matches_path.exists():
-        log.error("matches.parquet not found. It is produced by scripts/pipeline/refresh_weekly_data.py (weekly-data-refresh).")
+        log.error(
+            "matches.parquet not found. It is produced by `python cli.py import-historical` and filled by "
+            "`python -m scripts.data.build_espn_record --refresh`."
+        )
         return
 
     matches = pd.read_parquet(matches_path)

@@ -1337,6 +1337,16 @@ def run_matchday_update(
             if dry_run:
                 log.info("[%s] dry run: the ESPN record is not fetched", league)
                 continue
+            # The season's football-data.co.uk file carries the closing prices
+            # the feature frame scores every model against. Asked for at most
+            # once in SEASON_FILE_MAX_AGE_H, however often this runs, and
+            # whatever ESPN answers below.
+            try:
+                from scraper.odds import refresh_season_file
+                summary["football_data"] = refresh_season_file(season, league=league)
+            except Exception as e:  # noqa: BLE001 - reported, the ESPN ingest still runs
+                log.warning("[%s] football-data.co.uk refresh failed: %s", league, e)
+                summary["football_data"] = {"status": "failed", "error": f"{type(e).__name__}: {e}"}
             try:
                 from scripts.data.build_espn_record import refresh as refresh_espn_record
                 espn = refresh_espn_record(season=season)

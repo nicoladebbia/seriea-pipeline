@@ -96,12 +96,13 @@ def test_a_dateless_fixture_is_dropped_rather_than_keyed_on_nothing(isolated):
 def test_team_names_are_kept_verbatim_the_way_matches_parquet_stores_them(isolated):
     """matches.parquet's own EPL rows read '2005-08-13_Aston Villa_Bolton'.
 
-    The space is preserved there, so it is preserved here. This repo has three
+    The space is preserved there, so it is preserved here. This repo had three
     conventions in flight — verbatim (matches.parquet), `.replace(" ", "_")`
-    (_fallback_ingest_from_results below) and `.replace(" ", "-")`
-    (build_match_id_mapping.canonical_id) — and they only agree for Serie A,
-    whose 20 team names happen to be single words. Anything writing this column
-    must match the file, not the other two.
+    (_fallback_ingest_from_results below) and `.replace(" ", "-")` (the
+    mapping script deleted 2026-12-05; the mapping now copies the id from
+    matches.parquet) — and they only agree for Serie A, whose 20 team names
+    happen to be single words. Anything writing this column must match the
+    file, not the other one.
     """
     pairs = [({}, _fixture(1, "Aston Villa", "Newcastle", KICKOFF))]
     mu.update_matches_parquet(pairs, season="2025-2026", league="premier_league")
@@ -388,6 +389,22 @@ def _espn_only(monkeypatch, refresh):
     for name in ("detect_new_matches", "_fallback_ingest_from_results", "backfill_referees", "heal_from_espn"):
         monkeypatch.setattr(mu, name, forbidden(name))
     monkeypatch.setattr(mu, "_player_meta_needs_refresh", lambda *a, **k: False)
+    return _season_file(monkeypatch, lambda season, league=None: {"season": season, "status": "fresh"})
+
+
+def _season_file(monkeypatch, answer) -> list:
+    """Stand in for the football-data.co.uk fetch (it would ask the site and
+    write data/external/odds); returns the list its calls are recorded in."""
+    import scraper.odds as so
+
+    asked: list = []
+
+    def refresh_season_file(season=None, league=None, **_):
+        asked.append((season, league))
+        return answer(season, league=league)
+
+    monkeypatch.setattr(so, "refresh_season_file", refresh_season_file)
+    return asked
 
 
 def test_serie_a_is_ingested_from_the_espn_record_and_nothing_else(monkeypatch):
@@ -397,7 +414,7 @@ def test_serie_a_is_ingested_from_the_espn_record_and_nothing_else(monkeypatch):
         calls.append(season)
         return {"new_matches": 3, "matches_added": 2, "fetch_error": None}
 
-    _espn_only(monkeypatch, refresh)
+    season_file = _espn_only(monkeypatch, refresh)
     out = mu.run_matchday_update(season="2026-2027", regenerate_standings=False, leagues=["serie_a"])
 
     assert calls == ["2026-2027"]
@@ -405,6 +422,21 @@ def test_serie_a_is_ingested_from_the_espn_record_and_nothing_else(monkeypatch):
     assert out["matches_parquet_added"] == 2
     assert out["espn_record"] == {"new_matches": 3, "matches_added": 2, "fetch_error": None}
     assert mu._should_rebuild_features(out), "new matches must trigger the feature rebuild"
+    # the season's football-data.co.uk file (closing prices) is asked for in the same pass
+    assert season_file == [("2026-2027", "serie_a")]
+    assert out["football_data"] == {"season": "2026-2027", "status": "fresh"}
+
+
+def test_a_football_data_refresh_that_raises_is_reported_and_the_ingest_stands(monkeypatch):
+    _espn_only(monkeypatch, lambda season=None, **_: {"new_matches": 1, "matches_added": 1, "fetch_error": None})
+
+    def boom(season, league=None):
+        raise OSError("read-only volume")
+
+    _season_file(monkeypatch, boom)
+    out = mu.run_matchday_update(season="2026-2027", regenerate_standings=False, leagues=["serie_a"])
+    assert out["football_data"] == {"status": "failed", "error": "OSError: read-only volume"}
+    assert out["espn_record"]["new_matches"] == 1 and out["matches_parquet_added"] == 1
 
 
 def test_an_unreachable_espn_is_reported_not_raised_and_rebuilds_nothing(monkeypatch):
@@ -417,15 +449,17 @@ def test_an_unreachable_espn_is_reported_not_raised_and_rebuilds_nothing(monkeyp
     def boom(season=None, **_):
         raise RuntimeError("disk full")
 
-    _espn_only(monkeypatch, boom)
+    season_file = _espn_only(monkeypatch, boom)
     out = mu.run_matchday_update(season="2026-2027", regenerate_standings=False, leagues=["serie_a"])
     assert out["espn_record"] == {"error": "RuntimeError: disk full"}
+    assert season_file == [("2026-2027", "serie_a")]  # the closing prices do not wait on ESPN
 
 
 def test_a_dry_run_never_fetches_the_espn_record(monkeypatch):
     def refresh(season=None, **_):
         raise AssertionError("a dry run fetched")
 
-    _espn_only(monkeypatch, refresh)
+    season_file = _espn_only(monkeypatch, refresh)
     out = mu.run_matchday_update(season="2026-2027", dry_run=True, leagues=["serie_a"])
     assert out["dry_run"] is True and out["new_matches_detected"] == 0
+    assert season_file == [] and "football_data" not in out
