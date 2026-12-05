@@ -30,6 +30,24 @@ def test_no_naive_now_in_repo():
     assert not lines, f"{len(lines)} naive clock reads:\n  " + "\n  ".join(lines[:40])
 
 
+def test_no_stored_stamp_comes_from_pandas_naive_clock():
+    """``pd.Timestamp.now().isoformat()`` is ``datetime.now().isoformat()`` by another
+    name, and ruff's DTZ rules do not see it. The draw detector's ``trained_at`` was
+    written that way until 2026-12-05: local time with no offset, read back as UTC
+    by ``to_utc`` (a model trained at 12:14 in New York was dated 12:14 UTC, five
+    hours before the frame it was trained on)."""
+    import re
+
+    pattern = re.compile(r"Timestamp\.(now|today)\(\s*\)\s*\.\s*(isoformat|strftime)")
+    hits = []
+    for folder in ("config", "features", "ml", "models", "parser", "pipeline", "scraper", "scripts", "storage", "web"):
+        for path in (ROOT / folder).rglob("*.py"):
+            for n, line in enumerate(path.read_text(errors="ignore").splitlines(), 1):
+                if pattern.search(line):
+                    hits.append(f"{path.relative_to(ROOT)}:{n}")
+    assert not hits, "naive pandas clock written out as a stamp (use now_utc()): " + ", ".join(hits)
+
+
 def test_clock_helpers_are_aware_and_normalise_naive_as_utc():
     from datetime import datetime, timezone
 

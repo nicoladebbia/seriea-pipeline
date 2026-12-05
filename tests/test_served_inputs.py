@@ -17,16 +17,35 @@ from ml.draw_specialist import draw_detector_features
 from ml.feature_selection import exclude_odds, unserved_columns
 
 PRICES = [
-    "odds_B365H", "odds_PSCH", "odds_AvgC_gt_2.5", "pinnacle_home_prob", "market_draw_prob", "market_ou_over_prob",
-    "line_vel_pin_home", "steam_move_flag", "ah_line_abs", "ou_consistency",
+    "odds_B365H",
+    "odds_PSCH",
+    "odds_AvgC_gt_2.5",
+    "pinnacle_home_prob",
+    "market_draw_prob",
+    "market_ou_over_prob",
+    "line_vel_pin_home",
+    "steam_move_flag",
+    "ah_line_abs",
+    "ou_consistency",
 ]
 # the seven "disagreement" columns the old filter kept
 FORMER_KEEP = [
-    "market_elo_disagreement", "sharp_soft_home_div", "sharp_soft_draw_div", "sharp_soft_away_div",
-    "odds_consistency", "odds_home_fav", "sharp_soft_x_elo",
+    "market_elo_disagreement",
+    "sharp_soft_home_div",
+    "sharp_soft_draw_div",
+    "sharp_soft_away_div",
+    "odds_consistency",
+    "odds_home_fav",
+    "sharp_soft_x_elo",
 ]
 REFEREE = ["ref_avg_yellows", "ref_matches_officiated", "ref_away_team_cards"]
-SERVED = ["elo_diff", "home_roll_5_points", "es_xg_for_home_5", "weather_temperature_2m_min", "home_preferred_formation"]
+SERVED = [
+    "elo_diff",
+    "home_roll_5_points",
+    "es_xg_for_home_5",
+    "weather_temperature_2m_min",
+    "home_preferred_formation",
+]
 
 
 def test_no_price_and_no_referee_column_survives_the_filter():
@@ -59,8 +78,15 @@ def test_the_draw_detector_reads_no_price_and_serving_uses_the_trainers_definiti
     out = draw_detector_features(row)
     added = set(out.columns) - set(row.columns)
     assert added == {
-        "abs_elo_diff", "elo_close", "form_diff_abs", "total_goals_form", "goals_form_diff", "defense_parity",
-        "attack_weakness", "combined_draw_tendency", "draw_tendency_product",
+        "abs_elo_diff",
+        "elo_close",
+        "form_diff_abs",
+        "total_goals_form",
+        "goals_form_diff",
+        "defense_parity",
+        "attack_weakness",
+        "combined_draw_tendency",
+        "draw_tendency_product",
     }
     # the same row with other prices gives the same inputs
     repriced = row.assign(odds_B365H=9.0, odds_B365D=9.0, odds_B365A=1.1, odds_PSD=9.0)
@@ -70,7 +96,7 @@ def test_the_draw_detector_reads_no_price_and_serving_uses_the_trainers_definiti
     # one definition: neither side carries a copy of the formulas
     for source in (inspect.getsource(trainer), inspect.getsource(engine.DrawDetector)):
         assert "draw_detector_features" in source
-        assert "draw_tendency_product\"] =" not in source and "odds_" not in source
+        assert 'draw_tendency_product"] =' not in source and "odds_" not in source
 
 
 class _RecordingModel:
@@ -103,6 +129,33 @@ def test_an_input_the_served_row_lacks_reaches_the_draw_model_as_missing_not_as_
     assert "es_squad_xg90_home" in caplog.text
 
 
+def test_a_blank_the_pipeline_holds_is_not_reported_as_a_missing_column(caplog):
+    """Two managers who have never met have no head-to-head win rate: the served
+    row holds that input blank, the engine drops it, and the detector reads NaN
+    as it was trained to. That is not "an input absent from the served row"
+    (five WARNINGs on a slate of seventeen, 2026-12-05); a column the frame no
+    longer has still is."""
+    from scripts.prediction.ensemble_prediction_engine import DrawDetector
+
+    detector = DrawDetector()
+    detector.model = _RecordingModel()
+    detector.feature_names = [*detector.model.feature_names_, "manager_h2h_home_winrate"]
+    detector.loaded = True
+    row = pd.DataFrame({"elo_diff": [12.0], "es_squad_xg90_home": [1.4]})
+    held_blank = frozenset({"manager_h2h_home_winrate"})
+
+    with caplog.at_level("WARNING"):
+        detector.predict_draw_prob(row, held_blank)
+    assert np.isnan(detector.model.seen["manager_h2h_home_winrate"].iloc[0])
+    assert "absent from the served row" not in caplog.text
+
+    detector.feature_names.append("a_column_that_was_renamed")
+    with caplog.at_level("WARNING"):
+        detector.predict_draw_prob(row, held_blank)
+    assert "1 input(s) absent" in caplog.text and "a_column_that_was_renamed" in caplog.text
+    assert "manager_h2h_home_winrate" not in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # the health check that finds the next one
 # ---------------------------------------------------------------------------
@@ -116,10 +169,10 @@ def _frames(tmp_path, served_rows: int = 3):
             "season": ["2024-2025"] * 4 + ["2025-2026"] * 4 + ["2026-2027"] * 4,
             "match_date": pd.date_range("2025-01-01", periods=12, freq="7D"),
             "elo_diff": np.arange(12.0),
-            "ref_avg_yellows": [4.0] * 12,                       # filled in training
-            "weather_rain_sum": [np.nan] * 4 + [1.0] * 8,        # filled in the newest two seasons
-            "home_xi_quality_score": [np.nan] * 11 + [1.0],      # sparse in training too
-            "old_only": [1.0] * 4 + [np.nan] * 8,                # filled only before the window
+            "ref_avg_yellows": [4.0] * 12,  # filled in training
+            "weather_rain_sum": [np.nan] * 4 + [1.0] * 8,  # filled in the newest two seasons
+            "home_xi_quality_score": [np.nan] * 11 + [1.0],  # sparse in training too
+            "old_only": [1.0] * 4 + [np.nan] * 8,  # filled only before the window
         }
     )
     played.to_parquet(features / "features_serie_a.parquet")
@@ -154,7 +207,9 @@ def test_the_check_names_the_model_and_the_inputs_it_will_never_be_served(monkey
     assert result["models"] == {"ou_2_5": ["ref_avg_yellows", "weather_rain_sum"]}
     assert "ou_2_5: 2 (ref_avg_yellows, weather_rain_sum)" in result["detail"]
 
-    clean = hc.check_served_inputs({"draw_detector": tmp_path / "draw.cbm"}, feature_names=lambda path: lists[path.name])
+    clean = hc.check_served_inputs(
+        {"draw_detector": tmp_path / "draw.cbm"}, feature_names=lambda path: lists[path.name]
+    )
     assert clean["status"] == "OK" and clean["models"] == {}
 
 
@@ -166,7 +221,9 @@ def test_the_check_says_nothing_when_no_fixture_is_served_and_says_so_when_it_ca
 
     _frames(tmp_path, served_rows=0)
     (tmp_path / "m.cbm").write_bytes(b"x")
-    quiet = hc.check_served_inputs({"m": tmp_path / "m.cbm"}, feature_names=lambda path: ["elo_diff", "ref_avg_yellows"])
+    quiet = hc.check_served_inputs(
+        {"m": tmp_path / "m.cbm"}, feature_names=lambda path: ["elo_diff", "ref_avg_yellows"]
+    )
     assert quiet["status"] == "OK" and "no upcoming fixture" in quiet["detail"]
 
     def broken(path):
@@ -188,7 +245,7 @@ def test_an_input_that_is_one_rare_value_on_every_served_row_is_named_too(monkey
             "season": ["2025-2026"] * 200,
             "match_date": np.repeat(pd.date_range("2025-09-01", periods=20, freq="7D"), 10),
             "market_elo_disagreement": rng.normal(-0.08, 0.07, 200).round(4),
-            "is_derby": [1.0] * 10 + [0.0] * 190,       # 0 on every fixture is an ordinary week
+            "is_derby": [1.0] * 10 + [0.0] * 190,  # 0 on every fixture is an ordinary week
             # one value per matchday by construction: the same on every fixture is right
             "league_avg_goals": np.repeat(np.linspace(2.5, 2.9, 20).round(4), 10),
             "elo_diff": rng.normal(0, 80, 200),
@@ -211,7 +268,12 @@ def test_an_input_that_is_one_rare_value_on_every_served_row_is_named_too(monkey
 
     # two fixtures sharing a value prove nothing
     pd.DataFrame(
-        {"market_elo_disagreement": [0.0] * 2, "is_derby": [0.0] * 2, "league_avg_goals": [2.7] * 2, "elo_diff": [1.0, 2.0]}
+        {
+            "market_elo_disagreement": [0.0] * 2,
+            "is_derby": [0.0] * 2,
+            "league_avg_goals": [2.7] * 2,
+            "elo_diff": [1.0, 2.0],
+        }
     ).to_parquet(features / "upcoming_features_serie_a.parquet")
     assert hc.check_served_inputs({"1x2": tmp_path / "m.cbm"}, feature_names=lambda path: names)["status"] == "OK"
 
@@ -224,10 +286,17 @@ def test_a_signed_xg_column_is_not_clipped_as_an_impossible_value():
 
     from features.build import _validate_features
 
-    signed = ["home_goals_minus_xg_cumulative", "away_goals_conceded_minus_xga_cumulative", "home_adj_xg_balance_5",
-              "goal_total_vs_xg", "home_es_goals_minus_xg_15", "away_es_conceded_minus_xga_15", "xg_diff"]
+    signed = [
+        "home_goals_minus_xg_cumulative",
+        "away_goals_conceded_minus_xga_cumulative",
+        "home_adj_xg_balance_5",
+        "goal_total_vs_xg",
+        "home_es_goals_minus_xg_15",
+        "away_es_conceded_minus_xga_15",
+        "xg_diff",
+    ]
     frame = pd.DataFrame({name: [-1.5, 0.0, 2.25] for name in signed})
-    frame["home_roll_5_xg_for"] = [-0.01, 0.9, 1.4]            # a raw xG average: a negative IS impossible
+    frame["home_roll_5_xg_for"] = [-0.01, 0.9, 1.4]  # a raw xG average: a negative IS impossible
     out = _validate_features(frame.copy())
     for name in signed:
         assert list(out[name]) == [-1.5, 0.0, 2.25], name
@@ -256,8 +325,8 @@ def test_the_archive_keeps_the_last_row_each_fixture_was_served_as(monkeypatch, 
     assert fb.archive_served_rows(second, "serie_a", now) == 3
 
     held = pd.read_parquet(fb.served_rows_path("serie_a")).set_index("match_id")
-    assert held.loc["a", "elo_diff"] == 10.0                 # the row "a" was last served as
-    assert held.loc["b", "elo_diff"] == 21.0                 # replaced by the newer build
+    assert held.loc["a", "elo_diff"] == 10.0  # the row "a" was last served as
+    assert held.loc["b", "elo_diff"] == 21.0  # replaced by the newer build
     assert held.loc["b", "built_at"].startswith("2026-12-05")
     assert fb.served_rows_path("serie_a").parent == tmp_path
 
@@ -285,15 +354,20 @@ def test_the_archive_records_how_many_results_each_row_was_built_on(monkeypatch,
 
     monkeypatch.setattr(fb, "upcoming_features_path", lambda league: tmp_path / f"upcoming_features_{league}.parquet")
     played = pd.Series(pd.to_datetime(["2026-11-29", "2026-11-30", "2026-12-04", "2026-12-05", None]))
-    rows = _served(["a", "b", "c"], ["2026-12-05", "2026-12-06", "2026-11-29"], "2026-12-05T08:00:00+00:00", elo_diff=[1.0, 2.0, 3.0])
+    rows = _served(
+        ["a", "b", "c"],
+        ["2026-12-05", "2026-12-06", "2026-11-29"],
+        "2026-12-05T08:00:00+00:00",
+        elo_diff=[1.0, 2.0, 3.0],
+    )
 
-    assert list(fb.results_known_before(rows["match_date"], played)) == [3, 4, 0]   # the match's own day is not known
+    assert list(fb.results_known_before(rows["match_date"], played)) == [3, 4, 0]  # the match's own day is not known
     fb.archive_served_rows(rows, "serie_a", pd.Timestamp("2026-12-05T08:00:00Z"), played_dates=played)
     held = pd.read_parquet(fb.served_rows_path("serie_a")).set_index("match_id")
     assert held["known_results"].to_dict() == {"a": 3, "b": 4, "c": 0}
 
 
-EARLIER = 4          # played matches dated before the compared matchday in _served_and_trained
+EARLIER = 4  # played matches dated before the compared matchday in _served_and_trained
 
 
 def _served_and_trained(tmp_path, capacity_served, capacity_trained, knew=EARLIER, n=6):
@@ -302,23 +376,29 @@ def _served_and_trained(tmp_path, capacity_served, capacity_trained, knew=EARLIE
     features.mkdir(parents=True, exist_ok=True)
     ids = [f"2026-11-21_H{i}_A{i}" for i in range(n)]
     served = _served(
-        ids, ["2026-11-21"] * n, "2026-11-21T08:00:00+00:00",
-        elo_diff=np.arange(n, dtype=float), capacity_ratio=capacity_served,
-        weather_rain_sum=[0.0] * n, home_league_pos=[np.nan] + [3.0] * (n - 1),
+        ids,
+        ["2026-11-21"] * n,
+        "2026-11-21T08:00:00+00:00",
+        elo_diff=np.arange(n, dtype=float),
+        capacity_ratio=capacity_served,
+        weather_rain_sum=[0.0] * n,
+        home_league_pos=[np.nan] + [3.0] * (n - 1),
     )
     if knew is not None:
         served["known_results"] = knew
     served.to_parquet(features / "served_rows_serie_a.parquet")
     before = [f"2026-11-14_P{i}_Q{i}" for i in range(EARLIER)]
-    pd.DataFrame({
-        "match_id": [*before, *ids, "2026-11-28_X_Y"],
-        "match_date": pd.to_datetime(["2026-11-14"] * EARLIER + ["2026-11-21"] * n + ["2026-11-28"]),
-        "home_score": [2.0] * EARLIER + [1.0] * n + [np.nan],
-        "elo_diff": [0.0] * EARLIER + [*np.arange(n, dtype=float), 9.0],
-        "capacity_ratio": [0.5] * EARLIER + [*capacity_trained, 0.0],
-        "weather_rain_sum": [4.2] * (EARLIER + n + 1),                   # the measured day, not the forecast
-        "home_league_pos": [5.0] * EARLIER + [np.nan] + [3.0] * n,
-    }).to_parquet(features / "features_serie_a.parquet")
+    pd.DataFrame(
+        {
+            "match_id": [*before, *ids, "2026-11-28_X_Y"],
+            "match_date": pd.to_datetime(["2026-11-14"] * EARLIER + ["2026-11-21"] * n + ["2026-11-28"]),
+            "home_score": [2.0] * EARLIER + [1.0] * n + [np.nan],
+            "elo_diff": [0.0] * EARLIER + [*np.arange(n, dtype=float), 9.0],
+            "capacity_ratio": [0.5] * EARLIER + [*capacity_trained, 0.0],
+            "weather_rain_sum": [4.2] * (EARLIER + n + 1),  # the measured day, not the forecast
+            "home_league_pos": [5.0] * EARLIER + [np.nan] + [3.0] * n,
+        }
+    ).to_parquet(features / "features_serie_a.parquet")
 
 
 def test_an_input_served_as_one_value_and_trained_on_another_is_named(monkeypatch, tmp_path):
@@ -336,7 +416,7 @@ def test_an_input_served_as_one_value_and_trained_on_another_is_named(monkeypatc
     )
 
     assert result["status"] == "WARNING"
-    assert result["models"] == {"ou_2_5": ["capacity_ratio"]}      # not the forecast weather, not the shared NaN
+    assert result["models"] == {"ou_2_5": ["capacity_ratio"]}  # not the forecast weather, not the shared NaN
     assert result["differs"] == {"capacity_ratio": 4} and result["matches"] == 6
     assert "capacity_ratio 4/6" in result["detail"]
 
@@ -345,7 +425,7 @@ def test_rows_that_agree_pass_and_too_few_matches_say_so(monkeypatch, tmp_path):
     from scripts.pipeline import health_check as hc
 
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
-    assert hc.check_served_vs_trained({})["status"] == "OK"                 # nothing kept yet
+    assert hc.check_served_vs_trained({})["status"] == "OK"  # nothing kept yet
     (tmp_path / "ou.cbm").write_bytes(b"x")
     models, names = {"ou_2_5": tmp_path / "ou.cbm"}, (lambda path: ["elo_diff", "capacity_ratio", "home_league_pos"])
 
@@ -436,30 +516,52 @@ def test_a_check_that_cannot_run_does_not_pass(monkeypatch, tmp_path):
 
 def _blank_frame():
     """Two seasons; which inputs are ever blank is the point."""
-    return pd.DataFrame({
-        "season": ["2024-2025"] * 4 + ["2025-2026"] * 4,
-        "home_roll_5_goals_scored": [1.0, 2.0, np.nan, 1.5, 0.5, np.nan, 2.5, 3.0],   # rolling, blank at season start
-        "h2h_home_win_rate": [0.5, np.nan, 0.6, 0.2, np.nan, 0.4, 0.9, 0.1],          # no earlier meeting
-        "home_squad_value": [100.0, 200.0, 300.0, np.nan, 500.0, 700.0, 900.0, np.nan],   # a season's median
-        "home_stadium_capacity": [30000.0, 40000.0, np.nan, 50000.0, 60000.0, 20000.0, np.nan, 25000.0],
-        "elo_diff": [-200.0, -50.0, 0.0, 40.0, 60.0, 100.0, 150.0, 300.0],            # never blank
-        "odds_B365H": [2.0, np.nan, 1.8, 2.2, np.nan, 3.0, 1.5, 2.5],                 # a price: left blank
-        "home_team": list("abcdefgh"),
-    })
+    return pd.DataFrame(
+        {
+            "season": ["2024-2025"] * 4 + ["2025-2026"] * 4,
+            "home_roll_5_goals_scored": [
+                1.0,
+                2.0,
+                np.nan,
+                1.5,
+                0.5,
+                np.nan,
+                2.5,
+                3.0,
+            ],  # rolling, blank at season start
+            "h2h_home_win_rate": [0.5, np.nan, 0.6, 0.2, np.nan, 0.4, 0.9, 0.1],  # no earlier meeting
+            "home_squad_value": [100.0, 200.0, 300.0, np.nan, 500.0, 700.0, 900.0, np.nan],  # a season's median
+            "home_stadium_capacity": [30000.0, 40000.0, np.nan, 50000.0, 60000.0, 20000.0, np.nan, 25000.0],
+            "elo_diff": [-200.0, -50.0, 0.0, 40.0, 60.0, 100.0, 150.0, 300.0],  # never blank
+            "odds_B365H": [2.0, np.nan, 1.8, 2.2, np.nan, 3.0, 1.5, 2.5],  # a price: left blank
+            "home_team": list("abcdefgh"),
+        }
+    )
 
 
 def test_a_blank_takes_the_value_the_loaders_imputer_wrote_into_one():
     from ml.data import blank_fill_values
 
-    fills = blank_fill_values(_blank_frame(), ["home_roll_5_goals_scored", "h2h_home_win_rate", "home_squad_value",
-                                               "home_stadium_capacity", "elo_diff", "odds_B365H", "home_team", "nowhere"])
+    fills = blank_fill_values(
+        _blank_frame(),
+        [
+            "home_roll_5_goals_scored",
+            "h2h_home_win_rate",
+            "home_squad_value",
+            "home_stadium_capacity",
+            "elo_diff",
+            "odds_B365H",
+            "home_team",
+            "nowhere",
+        ],
+    )
 
-    assert fills["home_roll_5_goals_scored"] == 0.0                      # not the 1.75 median serving used
+    assert fills["home_roll_5_goals_scored"] == 0.0  # not the 1.75 median serving used
     assert fills["h2h_home_win_rate"] == pytest.approx(1 / 3)
-    assert fills["home_squad_value"] == 700.0                            # the newest season's median, not all-time 300
-    assert fills["home_stadium_capacity"] == 0.0                         # what a club with no stadium on file was trained at
-    assert fills["elo_diff"] == 50.0                                     # never blank in training: the median says least
-    assert "odds_B365H" not in fills                                     # the imputer leaves a price blank; so does serving
+    assert fills["home_squad_value"] == 700.0  # the newest season's median, not all-time 300
+    assert fills["home_stadium_capacity"] == 0.0  # what a club with no stadium on file was trained at
+    assert fills["elo_diff"] == 50.0  # never blank in training: the median says least
+    assert "odds_B365H" not in fills  # the imputer leaves a price blank; so does serving
     assert "home_team" not in fills and "nowhere" not in fills
 
 
@@ -467,13 +569,14 @@ def test_the_xg_regressors_rule_is_their_own_trainers():
     from ml.data import blank_fill_values, impute_by_name
 
     frame = _blank_frame().assign(home_elo=[1500.0, np.nan, 1600.0, 1700.0, 1550.0, 1650.0, 1750.0, 1450.0])
-    fills = blank_fill_values(frame, ["home_squad_value", "h2h_home_win_rate", "home_stadium_capacity", "home_elo"],
-                              impute=impute_by_name)
+    fills = blank_fill_values(
+        frame, ["home_squad_value", "h2h_home_win_rate", "home_stadium_capacity", "home_elo"], impute=impute_by_name
+    )
 
-    assert fills["home_squad_value"] == 0.0                              # train_unified knows no season medians
+    assert fills["home_squad_value"] == 0.0  # train_unified knows no season medians
     assert fills["h2h_home_win_rate"] == pytest.approx(1 / 3)
-    assert fills["home_stadium_capacity"] == 0.0                         # was served as 30,000
-    assert fills["home_elo"] == 1450.0                                   # the trainer forward-fills an Elo
+    assert fills["home_stadium_capacity"] == 0.0  # was served as 30,000
+    assert fills["home_elo"] == 1450.0  # the trainer forward-fills an Elo
 
 
 def test_an_input_the_row_lacks_and_one_it_holds_blank_are_filled_alike():
@@ -482,14 +585,15 @@ def test_an_input_the_row_lacks_and_one_it_holds_blank_are_filled_alike():
     names = ["elo_diff", "home_roll_5_goals_scored", "home_squad_value", "odds_B365H"]
     fills = {"elo_diff": 50.0, "home_roll_5_goals_scored": 0.0, "home_squad_value": 700.0}
     lacks = pd.DataFrame([{"elo_diff": -120.0, "extra": 1.0}])
-    blank = pd.DataFrame([{"odds_B365H": np.nan, "home_squad_value": np.nan, "home_roll_5_goals_scored": np.nan,
-                           "elo_diff": -120.0}])
+    blank = pd.DataFrame(
+        [{"odds_B365H": np.nan, "home_squad_value": np.nan, "home_roll_5_goals_scored": np.nan, "elo_diff": -120.0}]
+    )
 
     for row in (lacks, blank):
         X = fill_blanks_as_trained(row, names, fills)
-        assert list(X.columns) == names                                  # training order, whatever the row's
+        assert list(X.columns) == names  # training order, whatever the row's
         assert X.iloc[0, :3].tolist() == [-120.0, 0.0, 700.0]
-        assert np.isnan(X.iloc[0, 3])                                    # no trained fill: stays blank
+        assert np.isnan(X.iloc[0, 3])  # no trained fill: stays blank
 
 
 class _Capture:
@@ -524,7 +628,7 @@ def test_each_predictor_serves_a_blank_as_its_trainer_filled_it():
     clf._blank_fills = {"home_stadium_capacity": 0.0, "home_roll_5_goals_scored": 0.0}
     X = clf._prepare_features(row)
     assert list(X.columns) == clf.feature_names
-    assert X.iloc[0].tolist() == [80.0, 0.0, 0.0, 0.0]                   # the rolling blank is 0.0, not a league median
+    assert X.iloc[0].tolist() == [80.0, 0.0, 0.0, 0.0]  # the rolling blank is 0.0, not a league median
 
 
 # ---------------------------------------------------------------------------
@@ -535,7 +639,9 @@ def test_each_predictor_serves_a_blank_as_its_trainer_filled_it():
 def _parity_files(tmp_path):
     features = tmp_path / "features"
     features.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame({"home_team": ["Inter"], "away_team": ["Milan"]}).to_parquet(features / "upcoming_features_serie_a.parquet")
+    pd.DataFrame({"home_team": ["Inter"], "away_team": ["Milan"]}).to_parquet(
+        features / "upcoming_features_serie_a.parquet"
+    )
     pd.DataFrame({"home_team": ["Inter"], "away_team": ["Roma"]}).to_parquet(features / "features_serie_a.parquet")
     return features / "upcoming_features_serie_a.parquet"
 
@@ -551,7 +657,7 @@ def test_the_engine_row_is_measured_once_per_build_and_again_when_anything_moves
         calls.append(1)
         return {"fixtures": 19, "models": {"ou_2_5": {"inputs": 45, "differ": {}}, "xg": {"inputs": 124, "differ": {}}}}
 
-    assert hc.check_engine_row_parity(measure)["status"] == "OK" and calls == []      # nothing served yet
+    assert hc.check_engine_row_parity(measure)["status"] == "OK" and calls == []  # nothing served yet
     served = _parity_files(tmp_path)
 
     first = hc.check_engine_row_parity(measure)
@@ -559,9 +665,9 @@ def test_the_engine_row_is_measured_once_per_build_and_again_when_anything_moves
     assert hc.check_engine_row_parity(measure)["status"] == "OK" and len(calls) == 1  # kept, not re-taken every 30 min
     assert (tmp_path / "monitoring" / "engine_row_parity.json").exists()
 
-    pd.DataFrame({"home_team": ["Inter", "Napoli"], "away_team": ["Milan", "Lecce"]}).to_parquet(served)   # a new build
+    pd.DataFrame({"home_team": ["Inter", "Napoli"], "away_team": ["Milan", "Lecce"]}).to_parquet(served)  # a new build
     hc.check_engine_row_parity(measure)
-    (tmp_path / "ou.cbm").write_bytes(b"retrained")                                  # a new model
+    (tmp_path / "ou.cbm").write_bytes(b"retrained")  # a new model
     hc.check_engine_row_parity(measure)
     assert len(calls) == 3
 
@@ -578,13 +684,20 @@ def test_a_model_fed_something_else_is_named_and_a_failed_measurement_is_not_a_p
 
     failed = hc.check_engine_row_parity(broken)
     assert failed["status"] == "WARNING" and "not served from its pipeline row" in failed["detail"]
-    assert not (tmp_path / "monitoring" / "engine_row_parity.json").exists()         # so the next cycle measures again
+    assert not (tmp_path / "monitoring" / "engine_row_parity.json").exists()  # so the next cycle measures again
 
-    skewed = hc.check_engine_row_parity(lambda: {"fixtures": 19, "models": {
-        "catboost_no_odds": {"inputs": 30, "differ": {"elo_diff": 19, "h2h_home_win_rate": 12}},
-        "ou_2_5": {"inputs": 45, "differ": {}},
-    }})
-    assert skewed["status"] == "WARNING" and skewed["models"] == {"catboost_no_odds": {"elo_diff": 19, "h2h_home_win_rate": 12}}
+    skewed = hc.check_engine_row_parity(
+        lambda: {
+            "fixtures": 19,
+            "models": {
+                "catboost_no_odds": {"inputs": 30, "differ": {"elo_diff": 19, "h2h_home_win_rate": 12}},
+                "ou_2_5": {"inputs": 45, "differ": {}},
+            },
+        }
+    )
+    assert skewed["status"] == "WARNING" and skewed["models"] == {
+        "catboost_no_odds": {"elo_diff": 19, "h2h_home_win_rate": 12}
+    }
     assert "elo_diff 19/19" in skewed["detail"] and "ou_2_5" not in skewed["detail"]
 
 
@@ -594,8 +707,11 @@ def test_on_the_files_on_disk_every_model_is_fed_its_trainers_row():
     the old blank defaults move home_stadium_capacity and the manager flags."""
     from config.settings import DATA_DIR, MODELS_DIR
 
-    needed = [DATA_DIR / "features" / "upcoming_features_serie_a.parquet", DATA_DIR / "features" / "features_serie_a.parquet",
-              MODELS_DIR / "universal" / "over_under" / "ou_2_5_catboost_latest.cbm"]
+    needed = [
+        DATA_DIR / "features" / "upcoming_features_serie_a.parquet",
+        DATA_DIR / "features" / "features_serie_a.parquet",
+        MODELS_DIR / "universal" / "over_under" / "ou_2_5_catboost_latest.cbm",
+    ]
     if not all(path.exists() for path in needed):
         pytest.skip("no served fixtures or models on disk")
     from scripts.pipeline import health_check as hc

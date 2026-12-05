@@ -464,29 +464,37 @@ class DrawDetector:
             log.debug("Failed to load draw detector: %s", e)
             return False
 
-    def _prepare_features(self, features: pd.DataFrame) -> pd.DataFrame:
-        """The detector's inputs in training order: the trainer's definition, not a copy of it."""
+    def _prepare_features(self, features: pd.DataFrame, held_blank: frozenset = frozenset()) -> pd.DataFrame:
+        """The detector's inputs in training order: the trainer's definition, not a copy of it.
+
+        ``held_blank``: the inputs the pipeline row holds blank for this match
+        (``FeatureBuilder.last_held_blank``)."""
         from ml.draw_specialist import draw_detector_features
 
         features = draw_detector_features(features)
         missing = [f for f in self.feature_names if f not in features.columns]
         if missing:
             # NaN, never 0.0: a zero is a measurement the row does not hold.
-            log.warning(
-                "Draw detector: %d input(s) absent from the served row (%s) — read as missing",
-                len(missing),
-                ", ".join(missing[:5]),
-            )
+            # A blank the pipeline holds for this match is the trained value of
+            # such a match and says nothing; an input the frame does not have
+            # at all is a column that was renamed or dropped under the model.
+            unknown = [f for f in missing if f not in held_blank]
+            if unknown:
+                log.warning(
+                    "Draw detector: %d input(s) absent from the served row (%s) — read as missing",
+                    len(unknown),
+                    ", ".join(unknown[:5]),
+                )
             features = pd.concat([features, pd.DataFrame(np.nan, index=features.index, columns=missing)], axis=1)
         return features[self.feature_names]
 
-    def predict_draw_prob(self, features: pd.DataFrame) -> float:
+    def predict_draw_prob(self, features: pd.DataFrame, held_blank: frozenset = frozenset()) -> float:
         """Predict calibrated draw probability."""
         if not self.loaded:
             return None
 
         try:
-            raw_prob = self.model.predict_proba(self._prepare_features(features))[0][1]
+            raw_prob = self.model.predict_proba(self._prepare_features(features, held_blank))[0][1]
 
             if self.calibrator is not None:
                 cal_prob = float(self.calibrator.predict([raw_prob])[0])
@@ -499,17 +507,27 @@ class DrawDetector:
             log.debug("Draw detector prediction failed: %s", e)
             return None
 
-    def blend_draw_prob(self, ensemble_probs: Dict, features: pd.DataFrame) -> Dict:
+    def blend_draw_prob(
+        self,
+        ensemble_probs: Dict,
+        features: pd.DataFrame,
+        held_blank: frozenset = frozenset(),
+        weight_scale: float = 1.0,
+    ) -> Dict:
         """Blend draw detector output with ensemble probabilities.
 
         Replaces ensemble draw prob with weighted average of ensemble and
-        detector, then renormalizes H/A proportionally.
+        detector, then renormalizes H/A proportionally. ``weight_scale`` is the
+        engine's fallback scale (``ML_CACHE_FALLBACK_SCALE`` on a row built from
+        the team cache, 1.0 on a pipeline row): the detector reads the same row
+        as the 1X2 model and was the one leg still blended at full weight on a
+        row that is an approximation.
         """
-        draw_prob = self.predict_draw_prob(features)
+        draw_prob = self.predict_draw_prob(features, held_blank)
         if draw_prob is None:
             return ensemble_probs
 
-        alpha = self.BLEND_ALPHA
+        alpha = self.BLEND_ALPHA * weight_scale
         old_d = ensemble_probs["prob_D"]
         new_d = (1 - alpha) * old_d + alpha * draw_prob
 
@@ -1352,6 +1370,7 @@ class FeatureBuilder:
     def _load_prebuilt(self) -> None:
         self._prebuilt = {}
         self.last_feature_source = "cache"
+        self.last_held_blank: frozenset = frozenset()
         try:
             from features.build import upcoming_features_path
 
@@ -1474,7 +1493,10 @@ class FeatureBuilder:
         "sharp_soft_",
         "ah_line",
         "h2h_",
-        "manager_h2h_",
+        # manager_h2h_* is NOT here: it belongs to one pair of managers, the
+        # engine has no later step that recomputes it (it does for h2h_*), and
+        # the newest played row's value is two other men's record. A fallback
+        # row carries none, which the models read as their trainers' blank.
         "home_prob_",
         "away_prob_",
         "draw_prob_",
@@ -1558,6 +1580,11 @@ class FeatureBuilder:
         "prob_best",
         "prob_pinnacle",
         "prob_market",
+        # who manages the club and for how long: the club's last home (or away)
+        # row may be the previous man's, and his tenure, days and "new" flag
+        # came with it (Sassuolo read 148 days in post for a man 27 days in).
+        # A fallback row carries no manager column; the pipeline row has them.
+        "manager",
     )
 
     def _extract_team_features(self, row: pd.Series, side: str) -> Dict:
@@ -2004,8 +2031,13 @@ class FeatureBuilder:
         # What it holds BLANK stays blank too: whatever was computed in its
         # place is dropped, and each model reads the absence the way its
         # trainer filled a blank.
+        # ``last_held_blank`` lets a predictor tell "the pipeline holds this
+        # blank for this match" (two managers who have never met) from "the
+        # frame has no such column".
+        self.last_held_blank = frozenset()
         if prebuilt is not None:
-            for _k in self._prebuilt_blanks(home_team, away_team, match_date):
+            self.last_held_blank = frozenset(self._prebuilt_blanks(home_team, away_team, match_date))
+            for _k in self.last_held_blank:
                 features.pop(_k, None)
 
         return pd.DataFrame([dict(features)])
@@ -3089,7 +3121,12 @@ class EnsemblePredictor:
         # Fresh ablation (3 seasons, 1050 matches): avg LL improvement +0.0037,
         # avg accuracy +0.43pp. Consistent LL gain in all 3 test seasons.
         if self.draw_detector.loaded and match_features is not None:
-            ensemble_probs = self.draw_detector.blend_draw_prob(ensemble_probs, match_features)
+            ensemble_probs = self.draw_detector.blend_draw_prob(
+                ensemble_probs,
+                match_features,
+                getattr(self.feature_builder, "last_held_blank", frozenset()),
+                weight_scale=getattr(self, "_ml_weight_scale", 1.0),
+            )
 
         # Formation adjustment DISABLED — formation matchup data has look-ahead bias
         # and the signal is too weak relative to the noise it introduces.

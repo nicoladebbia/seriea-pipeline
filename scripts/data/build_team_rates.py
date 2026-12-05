@@ -19,6 +19,7 @@ import pandas as pd
 
 from config.leagues import ACTIVE_LEAGUES
 from config.settings import DATA_DIR, atomic_write_json
+from scripts.utils.match_timing import now_utc
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
@@ -79,7 +80,7 @@ def build_team_rates() -> Dict:
             }
 
     return {
-        "generated_at": pd.Timestamp.now().isoformat(),
+        "generated_at": now_utc().isoformat(),
         "lookback_seasons": list(LOOKBACK_SEASONS),
         "min_matches": MIN_MATCHES,
         "n_teams": len(rates),

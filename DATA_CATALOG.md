@@ -385,7 +385,7 @@ x 960 columns). A dash is a team-level step: its columns arrive through the pivo
 | 16 | `card_timing` | match_incidents.parquet | card-timing rates | 30 |
 | 17 | `league_position` | matches | table position, zone flags, position momentum | 30 |
 | 18 | `league_position_context` | matches | `points_to_cl_zone`, `points_to_relegation` | 2 |
-| 19 | `manager` | matches + `config.managers` | `*_manager_*`, `manager_h2h_*` | 9 |
+| 19 | `manager` | matches + `config.managers` (the dated history, `manager_history_serie_a.parquet`) | `*_manager_tenure` / `_days` / `_is_new` / `_changed`, `manager_h2h_matches` / `_home_winrate` | 10 |
 | 20 | `congestion` | matches | fixture density | 7 |
 | 21 | `suspensions` | match-level yellow cards | `*_suspended_count`, `*_at_risk_count` | 2 |
 | 22 | `formations` | lineups from the ESPN record | `formation_*` | 14 |
@@ -840,7 +840,7 @@ unreliable = df[df.days_dark > 3]   # scraper blind here — trust neither verdi
 **Still NEVER a model feature.** This makes rumors *studyable*, which is the precondition for ever deciding whether they earn a feature slot — not a promotion of rumors to one.
 
 ### Auto-refresh (transfers)
-- **`com.seriea-pipeline.transfer-refresh` plist** (`config/launchd/`, daily 06:00, `RunAtLoad: false`) runs `scripts/data/refresh_transfers.py` → scrapes confirmed + market values + rumors. Window-gated (summer 06-01→09-05, winter 01-01→02-05); exits instantly off-window. NOT auto-loaded — load with `launchctl load ~/Library/LaunchAgents/...` when wanted.
+- **`com.seriea-pipeline.transfer-refresh` plist** (`config/launchd/`, 06:00 and 18:00, `RunAtLoad: false`) runs `scripts/data/refresh_transfers.py` → scrapes confirmed + market values + rumors. Window-gated (summer 06-01→09-05, winter 01-01→02-05); exits instantly off-window. NOT auto-loaded — load with `launchctl load ~/Library/LaunchAgents/...` when wanted.
 
 ### `data/external/injuries/injuries_YYYY-MM-DD.parquet`
 - **One snapshot per day the pipeline runs** (Transfermarkt, ESPN fallback); ~60 players each
@@ -1032,7 +1032,7 @@ block built on the record that exists is `es_*` (`features/espn_features.py`).
 | `h2h_draw_rate`, `h2h_home_win_rate`, `h2h_away_win_rate` | Uninformative prior = 1/3 each when no history |
 | `h2h_goals_avg`, `h2h_btts_rate`, `h2h_over_2_5_rate` | Goal patterns in head-to-head |
 | `h2h_current_venue_*` | Same stats but limited to matches at this specific venue |
-| `manager_h2h_home_winrate`, `manager_h2h_matches` | Head-to-head between current managers (not just clubs) |
+| `manager_h2h_home_winrate`, `manager_h2h_matches` | Head-to-head between the two managers at any clubs, counted from played matches before the row (see 11.17) |
 
 **Source:** `features/h2h.py` via `Step10H2H`.
 **Leakage safety:** Uses `match_date` cutoff — only H2H meetings BEFORE current match are counted.
@@ -1163,17 +1163,30 @@ What The Odds API actually offers for Serie A, by endpoint — **memorise this; 
 
 **Source:** `features/formation_analysis.py` via `Step25Formations`.
 
-### 11.17 Manager (8 cols)
+### 11.17 Manager (2 names + 10 cols)
 
 | Column | Meaning |
 |--------|---------|
-| `home_manager`, `away_manager` | Current manager name |
-| `home_manager_tenure` | Days since appointment |
-| `home_manager_is_new` | 1 if tenure < 30 days |
-| `home_manager_changed` | 1 if different from last match |
-| `manager_h2h_home_winrate`, `manager_h2h_matches`, `manager_h2h_confidence` | Head-to-head between these specific managers |
+| `home_manager`, `away_manager` | Who was in charge on the match day (`config.managers.resolve_manager`, accents folded: one spelling per man). Filled on 16,221 of 16,224 team-matches; the three blanks are days between two tenures, all before 2013 |
+| `{side}_manager_tenure` | The club's matches in the record under this spell, this one included. A spell is a man and his appointment date: a second stay starts at 1, a manager back from a ban carries on |
+| `{side}_manager_days` | Days since he was appointed (exact where the match count cannot be: a manager who arrived while the club was outside the record) |
+| `{side}_manager_changed` | 1 when the bench changed since the club's previous league match. For a club that was outside the record last season: was he appointed after the last day anybody played before this season? Blank when that cannot be told |
+| `{side}_manager_is_new` | Within the first three matches of a spell that began with a change |
+| `manager_h2h_matches` | Played matches between the two managers before the row, either way round, at any clubs (max 25: Allegri v Gasperini) |
+| `manager_h2h_home_winrate` | Share of those won by today's home manager. **Blank when they have never met** (38% of rows); the trainer writes the fit rows' median into a blank, as it does for `_manager_days` |
 
-**Source:** `features/manager.py` via `Step22Manager`.
+**Source:** `features/manager.py` via `Step22Manager`, on names written by the `backfill_managers` pre-step.
+
+**Rewritten 2026-12-05.** Before: the names came from a table typed into `config/managers.py` (wrong man on 639 of the 7,970 team-matches from 2016-17 on, nobody on 591; in 2026-27 15% of rows blank and 12 of 20 clubs under the wrong manager). The head-to-head was computed at a pair's FIRST meeting in a given home/away order and reused for every later one, so `manager_h2h_matches` never exceeded 3 and "never met" read as a 0.0 win rate; O/U 2.5 read that count. A promoted club's long-standing manager was "new" and "changed". `manager_h2h_confidence` (a bucket of the count) is gone.
+
+### `data/external/transfermarkt/manager_history_serie_a.parquet` (who managed each club, dated to the day)
+
+- **3,906 tenures, 45 clubs** (every club of the record since 2005-06, back to each club's first manager). Columns: `team` (the record's name), `manager` (as the site spells it), `start_date`, `end_date` (ISO; blank while in post), `tm_club_id`, `source`, `fetched_at`.
+- **Writer:** `scraper/transfermarkt.refresh_manager_history(league, members=None, full=False)`, called by `scripts/data/refresh_transfers.py` on every run (06:00 and 18:00, in and out of the transfer window) with this season's clubs (`current_league_teams`, already read by that job). One request, the league's managers page; a club's own staff-history page is fetched only when that page names somebody the file does not have in post there, when the file has no rows for the club, or when the page does not list one of this season's clubs at all (it is one row per club that HAS a manager: a sacking with nobody appointed yet is a row that disappears). `full=True` re-reads all 45 clubs (one page each, about three minutes). A refusal, an unparsed page or a page that cannot be fetched keeps what is on disk, and one club's failure does not stop the others.
+- **Confirmed or not:** each run writes `manager_history_serie_a_status.json` beside the file (`config.managers.manager_history_status`). `confirmed_at` moves only on a run that left nothing open (`config.managers.MANAGER_OPEN_ENDS`): `missing` (a club of the record with no rows), `unparsed`, `unread` (page not fetched), `unconfirmed` (the club's own page and the league's page disagree about who is in post, either way round), `unmapped` (a club on the league's page that is not in the team map), `unknown_members` (this season's clubs could not be read, so an unlisted club could not be noticed). `absent` lists the clubs the league's page did not name; each is re-read.
+- **Reader:** `config/managers.py` (`manager_spell`, `resolve_manager`), the only source of who was in charge. No file = every manager column blank.
+- **Rules of the lookup** (`_in_charge`): the match on a handover day belongs to the outgoing manager; a stand-in's spell inside a manager's wins while it lasts; rows that end before they start (eleven, all before 1990) hold no day. 140 team-matches are held by more than one tenure.
+- **Standing check:** `health_check.check_managers_on_file` (WARNING): a club with a fixture coming and nobody on file, no file, or a file not confirmed for 3 days.
 
 ### 11.18 Rest + congestion (10 cols)
 

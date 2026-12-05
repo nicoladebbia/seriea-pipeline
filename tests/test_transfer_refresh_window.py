@@ -55,6 +55,12 @@ class TestOffWindowStillTracksSquadChanges:
         for name in ("scrape_transfers", "scrape_rumors"):
             monkeypatch.setattr(tm, name,
                                 lambda *a, **k: calls.append("WINDOW_ONLY") or __import__("pandas").DataFrame())
+        # Added to the job on 2026-12-05 and, unstubbed, it asked Transfermarkt
+        # for the league's managers page from inside this test (twice a suite
+        # run) and then tried to touch the live history file.
+        monkeypatch.setattr(tm, "refresh_manager_history", lambda league, members=None: calls.append("managers") or {
+            "rows": 3906, "fetched": [], "changed": [], "unparsed": [], "unconfirmed": [], "unmapped": [],
+            "missing": [], "blocked": False, "error": None, "confirmed": True})
 
         # The in-window run goes on past the two scrapers above: the rumor
         # history and the Wikipedia cross-check. Left as they were, this test
@@ -94,9 +100,11 @@ class TestOffWindowStillTracksSquadChanges:
         assert "changes" in spy, "Recent Changes froze at deadline day"
         assert "WINDOW_ONLY" not in spy, "window-only sources must not be scraped off-window"
         assert "WIKI" not in spy, "Wikipedia's window page is closed off-window"
+        assert spy.count("managers") == 1, "a manager is sacked in November as easily as in July"
 
     def test_inside_the_window_everything_runs(self, spy, monkeypatch):
         assert self._run(monkeypatch, date(2026, 7, 1)) == 0
         assert "squad" in spy and "changes" in spy
         assert "WINDOW_ONLY" in spy, "the full run must still fetch transfers + rumors"
         assert "WIKI" in spy, "the full run must still reach the Wikipedia cross-check"
+        assert spy.count("managers") == 1

@@ -131,6 +131,24 @@ def main() -> int:
     except Exception as e:  # noqa: BLE001 — fail-soft
         _log(f"prior-season squads FAILED: {type(e).__name__}: {e}")
 
+    # 2c. Who manages each club. One request (the league's managers page); a
+    #     club's own history page only when that page names somebody the file
+    #     does not have in post, or does not list one of this season's clubs at
+    #     all (a sacking with nobody appointed yet). Every mode: managers change
+    #     all year.
+    try:
+        from config.managers import manager_open_ends
+        from scraper.transfermarkt import refresh_manager_history
+        mg = refresh_manager_history(args.league, members=teams)
+        open_ends = manager_open_ends(mg)
+        if mg.get("error"):
+            open_ends.append(str(mg["error"]))
+        _log(f"manager history: {mg['rows']} tenures, {len(mg['fetched'])} club(s) re-read"
+             + (f", new in post at {', '.join(mg['changed'])}" if mg["changed"] else "")
+             + (f", NOT confirmed: {'; '.join(open_ends)}" if not mg.get("confirmed") else ""))
+    except Exception as e:  # noqa: BLE001 — fail-soft
+        _log(f"manager history FAILED: {type(e).__name__}: {e}")
+
     if not in_window:
         # Squad + change detection only. Everything below this point is
         # window-specific: no confirmed transfers are registered, no rumors are

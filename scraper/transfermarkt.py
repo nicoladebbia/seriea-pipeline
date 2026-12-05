@@ -1017,3 +1017,229 @@ def _parse_market_value(text: str) -> Optional[float]:
         return float(text.replace(",", ""))
     except ValueError:
         return None
+
+
+# ────────────────────────────────────────────────────────────────────────────
+#  Manager history
+# ────────────────────────────────────────────────────────────────────────────
+# Who was in charge of a club on a given day, dated to the day, for every club
+# of the record. config/managers.py reads the file; until 2026-12-05 it read a
+# table typed into itself (wrong man on 639 team-matches, nobody on 591).
+#
+# Specimens verified 2026-12-05 (Udinese): a club's staff-history page is one
+# `table.items`, seven cells a row, name in `td.hauptlink a`, appointed and
+# end-of-post in cells 3 and 4 as dd/mm/yyyy, end blank while in post. The page
+# lists caretakers with the managers: the caretaker-only view (`/personalie_id/10`)
+# was fetched for all 45 clubs that day and each of its 80 rows was already on
+# the default page, so it is not requested. The league's managers page names
+# each club's current manager, one row a club, with the club's
+# `/startseite/verein/<id>` link.
+
+
+_COMPETITION_SLUGS = {"serie_a": "serie-a", "premier_league": "premier-league"}
+
+
+def _parse_manager_history(html: str) -> list[dict]:
+    """The tenures on one club's staff-history page, newest first as the page
+    has them: ``manager``, ``start_date``, ``end_date`` (None while in post).
+    A row with no appointment date cannot be placed in time and is left out."""
+    table = BeautifulSoup(html, "lxml").select_one("table.items")
+    body = table.find("tbody") if table is not None else None
+    if body is None:
+        return []
+    tenures: list[dict] = []
+    for tr in body.find_all("tr", recursive=False):
+        cells = tr.find_all("td", recursive=False)
+        name = tr.select_one("td.hauptlink a")
+        if name is None or len(cells) < 4:
+            continue
+        start = _tm_date_iso(cells[2].get_text(strip=True))
+        if not start:
+            continue
+        row = {
+            "manager": name.get_text(strip=True),
+            "start_date": start,
+            "end_date": _tm_date_iso(cells[3].get_text(strip=True)),
+        }
+        if row not in tenures:  # two co-caretakers of one name are listed twice
+            tenures.append(row)
+    return tenures
+
+
+def _parse_current_managers(html: str) -> dict[int, str]:
+    """{verein id: manager} from the league's managers page."""
+    table = BeautifulSoup(html, "lxml").select_one("table.items")
+    body = table.find("tbody") if table is not None else None
+    if body is None:
+        return {}
+    current: dict[int, str] = {}
+    for tr in body.find_all("tr", recursive=False):
+        name = tr.select_one("td.hauptlink a")
+        club = tr.select_one("a[href*='/startseite/verein/']")
+        m = re.search(r"/startseite/verein/(\d+)", club.get("href", "")) if club is not None else None
+        if name is not None and m:
+            current[int(m.group(1))] = name.get_text(strip=True)
+    return current
+
+
+def _manager_key(name: object) -> str:
+    """Accent- and case-folded name: "Kosta Runjaić" and "Kosta Runjaic" are one man."""
+    from config.managers import manager_name
+
+    return manager_name(name).lower()
+
+
+def refresh_manager_history(league: str = "serie_a", *, members: set[str] | None = None, full: bool = False,
+                            delay: float = 4.0) -> dict:
+    """Keep ``manager_history_{league}.parquet`` current. Returns what it did.
+
+    It reads the league's managers page (one request) and then a club's own
+    page only when there is a reason to:
+
+    * the league's page names a manager the file does not have in post there;
+    * the file has no rows for the club (so a missing file is rebuilt whole by
+      the scheduled job, not left holding this season's twenty);
+    * the club is one of this season's (``members``, from
+      ``current_league_teams``; asked for when not given) and the league's page
+      does not list it. That page is one row per club that HAS a manager, so a
+      sacking with nobody appointed yet is a row that disappears: without this
+      the sacked man stayed in post on file and the run confirmed it.
+
+    ``full=True`` re-reads every club of the record (45 for Serie A, one page
+    each): a re-take by hand.
+
+    What is on disk is never made worse: a refusal stops the run with
+    everything fetched so far saved; a page that parses to nothing, or (outside
+    a re-take) to fewer tenures than the file holds for the club, leaves the
+    club's rows alone; a page that cannot be fetched is skipped and the run
+    goes on to the next club; an empty table is never written.
+
+    Every run writes its summary beside the file (``config.managers
+    .manager_history_status``); health_check reads ``confirmed_at`` from it, and
+    that moves only on a run that left nothing open (``config.managers
+    .MANAGER_OPEN_ENDS``):
+
+    * ``missing``: a club of the record with no rows on file;
+    * ``unparsed``: a club whose page gave nothing usable;
+    * ``unread``: a club whose page could not be fetched;
+    * ``unconfirmed``: a club whose own page and the league's page disagree
+      about who is in post (the two are edited at different times): the
+      league's page names a man the club's does not have, or lists nobody
+      where the club's still has one;
+    * ``unmapped``: a club on the league's page that is not in the team map;
+    * ``unknown_members``: this season's clubs could not be read, so a club
+      missing from the league's page could not be noticed.
+    """
+    from config import managers as _managers
+    from scripts.utils.match_timing import now_utc
+
+    teams = _get_league_teams(league)
+    by_id = {cid: name for name, (_slug, cid) in teams.items()}
+    path = _managers.manager_history_file(league)
+    df = pd.read_parquet(path) if path.exists() else None
+    summary: dict = {"fetched": [], "changed": [], "absent": [], "missing": [], "unparsed": [], "unread": [],
+                     "unconfirmed": [], "unmapped": [], "unknown_members": False,
+                     "rows": 0 if df is None else len(df), "blocked": False, "error": None, "confirmed": False}
+
+    def on_file(team: str) -> int:
+        return 0 if df is None or df.empty else int((df["team"] == team).sum())
+
+    def in_post(team: str) -> set[str]:
+        if df is None or df.empty:
+            return set()
+        rows = df[(df["team"] == team) & df["end_date"].isna()]
+        return {_manager_key(m) for m in rows["manager"]}
+
+    named: dict[str, str] = {}  # club -> the man the league's page has in post
+    absent: set[str] = set()  # this season's clubs the league's page does not list
+    try:
+        current = _parse_current_managers(_get_page(
+            f"{TM_BASE}/{_COMPETITION_SLUGS[league]}/trainer/pokalwettbewerb/{_COMPETITION_IDS[league]}"))
+        if not current:
+            summary["error"] = "the league's managers page parsed to no club (layout change?)"
+            log.warning("Manager history: %s", summary["error"])
+            if not full:
+                return _record_manager_refresh(league, summary)
+        else:
+            summary["unmapped"] = sorted(f"verein {cid} ({manager})" for cid, manager in current.items()
+                                         if cid not in by_id)
+            named = {by_id[cid]: manager for cid, manager in current.items() if cid in by_id}
+            if members is None:
+                time.sleep(delay)
+                members = current_league_teams(get_current_season(), league)
+            if members is None:
+                summary["unknown_members"] = True
+                log.warning("Manager history: this season's clubs could not be read, so a club the league's page "
+                            "does not list would go unnoticed; the run confirms nothing")
+            else:
+                absent = set(members) - set(named)
+                summary["absent"] = sorted(absent)
+        wanted = sorted(teams) if full else sorted(
+            {team for team, manager in named.items() if _manager_key(manager) not in in_post(team)}
+            | {team for team in teams if not on_file(team)}
+            | absent)
+        if wanted:
+            time.sleep(delay)
+        for i, team in enumerate(wanted):
+            slug, cid = teams[team]
+            try:
+                tenures = _parse_manager_history(_get_page(f"{TM_BASE}/{slug}/mitarbeiterhistorie/verein/{cid}"))
+            except requests.RequestException as e:  # not a refusal: this club's page only
+                summary["unread"].append(team)
+                log.warning("Manager history: %s's page could not be fetched (%s: %s); its rows on file are kept",
+                            team, type(e).__name__, e)
+                time.sleep(delay)
+                continue
+            time.sleep(delay)
+            summary["fetched"].append(team)
+            held = on_file(team)
+            if not tenures or (not full and len(tenures) < held):
+                summary["unparsed"].append(team)
+                log.warning("Manager history: %s's page parsed to %d tenure(s) where the file holds %d; "
+                            "its rows on file are kept", team, len(tenures), held)
+                continue
+            before = in_post(team)
+            stamp = now_utc().isoformat(timespec="seconds")
+            df = _replace_club_rows(df, [{"team": team, **t, "tm_club_id": cid, "source": "transfermarkt",
+                                          "fetched_at": stamp} for t in tenures], team)
+            _write_cache(path, df)
+            if in_post(team) != before:
+                summary["changed"].append(team)
+            if team in named and _manager_key(named[team]) not in in_post(team):
+                summary["unconfirmed"].append(team)
+                log.warning("Manager history: the league's page has %s at %s, the club's own page does not yet",
+                            named[team], team)
+            elif team in absent and in_post(team):
+                summary["unconfirmed"].append(team)
+                log.warning("Manager history: the league's page lists nobody at %s, the club's own page still has "
+                            "somebody in post", team)
+            if len(wanted) > 10 and (i + 1) % 10 == 0:
+                log.info("Manager history: %d/%d clubs", i + 1, len(wanted))
+    except TransfermarktBlocked as e:
+        summary["blocked"], summary["error"] = True, str(e)
+        log.warning("Manager history: Transfermarkt refused (%s); %d club(s) fetched before it", e, len(summary["fetched"]))
+    except requests.RequestException as e:  # the league's page itself
+        summary["error"] = f"the league's managers page could not be read ({type(e).__name__}: {e})"
+        log.warning("Manager history: %s", summary["error"])
+    summary["rows"] = 0 if df is None else len(df)
+    summary["missing"] = sorted(team for team in teams if not on_file(team))
+    summary["confirmed"] = (not summary["blocked"] and not summary["error"] and path.exists()
+                            and not _managers.manager_open_ends(summary))
+    return _record_manager_refresh(league, summary)
+
+
+def _record_manager_refresh(league: str, summary: dict) -> dict:
+    """Write the run's summary beside the history; ``confirmed_at`` is this
+    run's time when it confirmed the file, else the last time one did."""
+    from config import managers as _managers
+    from config.settings import atomic_write_json
+    from scripts.utils.match_timing import now_utc
+
+    now = now_utc().isoformat(timespec="seconds")
+    last = _managers.manager_history_status(league).get("confirmed_at")
+    status = {**summary, "checked_at": now, "confirmed_at": now if summary["confirmed"] else last}
+    try:
+        atomic_write_json(_managers.manager_history_status_file(league), status)
+    except OSError as e:
+        log.warning("Manager history: the refresh status could not be written (%s)", e)
+    return summary

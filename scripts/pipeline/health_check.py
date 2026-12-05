@@ -1839,13 +1839,14 @@ def _measure_engine_row_parity() -> Dict:
     if not builder.load_historical():
         raise RuntimeError("the engine could not load the feature frame")
     form = load_json_safe(DATA_DIR / "upcoming" / "current_form.json") or None
-    rows = []
+    rows, held_blank = [], []
     for fixture in served.itertuples():
         row = builder.build_match_features(fixture.home_team, fixture.away_team, form_data=form,
                                            match_date=fixture.match_date)
         if row is None or builder.last_feature_source != "pipeline":
             raise RuntimeError(f"{fixture.home_team} v {fixture.away_team} was not served from its pipeline row")
         rows.append(row)
+        held_blank.append(builder.last_held_blank)
 
     fed: Dict[str, Tuple[list, list]] = {}       # model -> (its inputs, the matrix it is fed per fixture)
     over_under = eng.OverUnderPredictor()
@@ -1861,7 +1862,8 @@ def _measure_engine_row_parity() -> Dict:
         fed["xg"] = (list(xg.feature_names), [xg._prepare_features(r) for r in rows])
     draw = eng.DrawDetector()
     if draw.load_model():
-        fed["draw_detector"] = (list(draw.feature_names), [draw._prepare_features(r) for r in rows])
+        fed["draw_detector"] = (list(draw.feature_names),
+                                [draw._prepare_features(r, b) for r, b in zip(rows, held_blank, strict=True)])
 
     def tail(df: "pd.DataFrame", names: list) -> "pd.DataFrame":
         return df.tail(n).reset_index(drop=True).reindex(columns=names)
@@ -1970,6 +1972,69 @@ def check_stadiums_on_file() -> Dict:
                 "detail": f"no stadium on file for {', '.join(clubs)}: travel distance, altitude and capacity are "
                           "blank on their fixtures (add the ground to features.venue.SERIE_A_STADIUMS)"}
     return {"status": "OK", "clubs": [], "detail": "every club with a fixture coming has its ground on file"}
+
+
+MANAGER_HISTORY_MAX_AGE_DAYS = 3  # the transfer-refresh job confirms it twice a day
+
+
+def check_managers_on_file() -> Dict:
+    """Is somebody on file as managing every club with a fixture coming, from a
+    history that is still being checked against its source?
+
+    The manager columns (time in charge, new-manager flags, the two managers'
+    record against each other) come from who was in charge on the day, read
+    from the dated history the transfer-refresh job keeps. Until 2026-12-05
+    that was a table typed into ``config/managers.py``: three promoted clubs
+    had no line and none of the nine changes of 2026 was in it, so 12 of 20
+    clubs were served and trained under the wrong man with nothing saying so.
+    This names a club nobody manages on its match day, a history that is not
+    on disk, and one that has stopped being confirmed against its source (with
+    what the last refresh could not settle).
+    """
+    served_path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+    if not served_path.exists():
+        return {"status": "OK", "detail": "no fixture rows built yet", "clubs": []}
+    try:
+        import pandas as pd
+
+        from config.managers import (
+            clubs_without_a_manager,
+            manager_history_file,
+            manager_history_status,
+            manager_open_ends,
+        )
+        from scripts.utils.match_timing import to_utc
+
+        clubs = clubs_without_a_manager(pd.read_parquet(served_path, columns=["home_team", "away_team", "match_date"]))
+        on_disk = manager_history_file().exists()
+        last_run = manager_history_status()
+        confirmed_at = to_utc(last_run.get("confirmed_at"))
+        age_days = (now_utc() - confirmed_at).total_seconds() / 86400 if confirmed_at else None
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"manager check failed: {type(e).__name__}: {e}", "clubs": []}
+    # what the last refresh could not settle, in its own words
+    open_ends = manager_open_ends(last_run)
+    if last_run.get("error"):
+        open_ends.append(str(last_run["error"]))
+    why = f" (last refresh: {'; '.join(open_ends)})" if open_ends else ""
+    problems = []
+    if not on_disk:
+        problems.append("no manager history on disk: every manager column is blank "
+                        "(python -m scripts.data.refresh_transfers builds it)")
+    else:
+        if clubs:
+            problems.append(f"nobody on file as managing {', '.join(clubs)} on their match day: their manager "
+                            "columns are blank")
+        if age_days is None:
+            problems.append(f"the manager history has never been confirmed against Transfermarkt{why}")
+        elif age_days > MANAGER_HISTORY_MAX_AGE_DAYS:
+            problems.append(f"the manager history was last confirmed against Transfermarkt {age_days:.0f} days ago: "
+                            f"a change since then is not in the frame{why}")
+    if problems:
+        return {"status": "WARNING", "clubs": clubs, "history_age_days": age_days, "detail": "; ".join(problems)}
+    return {"status": "OK", "clubs": [], "history_age_days": age_days,
+            "detail": "every club with a fixture coming has its manager on file, from a history confirmed "
+                      f"{age_days * 24:.0f}h ago"}
 
 
 def check_preseason_coverage() -> Dict:
@@ -2113,6 +2178,7 @@ def run_health_check() -> Dict:
         "served_vs_trained": check_served_vs_trained(),
         "engine_row_parity": check_engine_row_parity(),
         "stadiums_on_file": check_stadiums_on_file(),
+        "managers_on_file": check_managers_on_file(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
         "calibration_drift": check_calibration_drift(),

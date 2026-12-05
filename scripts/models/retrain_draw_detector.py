@@ -38,6 +38,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from config.settings import MODELS_DIR, atomic_write_json
 from ml.draw_specialist import draw_detector_features
 from ml.evaluation import MIN_GATE_TEST_MATCHES
+from scripts.utils.match_timing import now_utc
 from storage.paths import features_path
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -298,7 +299,7 @@ def train_and_evaluate(dry_run: bool = False) -> Dict:
             pickle.dump(final_calibrator, f)
 
         metadata = {
-            "trained_at": pd.Timestamp.now().isoformat(),
+            "trained_at": now_utc().isoformat(),
             "n_train": len(X_tr_full),
             "n_features": len(all_cols),
             "feature_names": all_cols,

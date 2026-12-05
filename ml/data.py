@@ -64,7 +64,13 @@ def _is_shot_quality_feature(col: str) -> bool:
     return "_shot_" in col and "quality" not in col.lower() or "_avg_xg_per_shot" in col
 
 def _is_manager_feature(col: str) -> bool:
-    return "manager_tenure" in col or "manager_new" in col or "manager_changed" in col
+    return "manager_" in col and col.endswith(("_tenure", "_is_new", "_changed", "_days", "_h2h_matches",
+                                               "_h2h_home_winrate"))
+
+
+#: Manager columns with no neutral zero: 0 days is "appointed today" and a 0.0
+#: head-to-head win rate is "lost every meeting". A blank is the fit rows' median.
+_MANAGER_MEDIAN_SUFFIXES = ("_manager_days", "manager_h2h_home_winrate")
 
 def _is_market_feature(col: str) -> bool:
     return any(kw in col for kw in ("squad_value", "transfer_", "net_spend", "market_value"))
@@ -106,7 +112,7 @@ def _smart_impute(df: pd.DataFrame, cols: list[str], fit_mask: pd.Series | None 
       - xG trends:       0.0  (no over/under-performance = neutral)
       - Referee:         per-column median (league-average tendency)
       - Player agg / GK / Shot quality: per-season median
-      - Manager:         0 tenure, 0 flags (unknown = no data)
+      - Manager:         0 tenure, 0 flags, 0 meetings; median days in charge and head-to-head win rate
       - Market/transfer: per-season median
       - Odds:            NOT imputed (genuinely missing for some seasons)
       - Everything else: 0.0  (safe neutral for tree-based models)
@@ -151,7 +157,7 @@ def _smart_impute(df: pd.DataFrame, cols: list[str], fit_mask: pd.Series | None 
             X[col] = X[col].fillna(fit_df[col].median())
 
         elif _is_manager_feature(col):
-            X[col] = X[col].fillna(0.0)
+            X[col] = X[col].fillna(fit_df[col].median() if col.endswith(_MANAGER_MEDIAN_SUFFIXES) else 0.0)
 
         elif _is_advanced_player_feature(col) or _is_advanced_shot_feature(col):
             # Advanced ratio features: per-season median (only exist for FBref seasons)

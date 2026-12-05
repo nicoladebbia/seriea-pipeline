@@ -133,10 +133,10 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imported by 24 files across features, scraper, scripts, web, and utils modules (see fact card for full list). Exports: LEAGUE_REGISTRY, ACTIVE_LEAGUES, DERBIES, PROMOTED_TEAMS, backward-compat MATCHWEEKS_PER_SEASON, helper functions (get_league_config, get_derbies, get_promoted_teams, infer_league, get_matchweeks).
 - **Quality signals:** Frozen dataclass LeagueConfig with 13 immutable fields per league, 5 leagues registered with complete metadata, comprehensive DERBIES dict with intensity levels (3=city, 2=regional, 1=traditional), PROMOTED_TEAMS per league per season, helper functions with proper error handling (KeyError with message), backward-compatible aliases. Well-commented. No dead code.
 
-#### 🔧 `config/managers.py` — grade B · keep
-- **Does:** Static historical manager tenure data for Serie A and Premier League; supports manager-change feature engineering and form discontinuity detection.
-- **Talks to:** Imports: pandas. Called by (intended): features/manager_changes.py, features/build.py. Exports: MANAGER_TENURES list of 475 tuples, resolve_manager(team, match_date), backfill_managers(matches DataFrame).
-- **Quality signals:** Static data module with 475 tuples spanning Serie A (2017-present) and Premier League (2005-present). Two functions: resolve_manager (date range lookup with fallback), backfill_managers (NaN-fill helper). Fact card shows live=true but imported_by=["features/build.py"], meaning only one importer. Code is clean with no dead branches, but data is stale (last update appears to be late 2025 or early 2026, with future manager placeholders).
+#### 🟢 `config/managers.py` — grade A · keep
+- **Does:** Who was in charge of a club on a match day, read from the dated staff history `data/external/transfermarkt/manager_history_{league}.parquet`. No data of its own since 2026-12-05 (the 475-tuple typed table is deleted: it was wrong on 639 team-matches and blank on 591).
+- **Talks to:** Imports: pandas. Imported by: features/build.py (`backfill_managers` pre-step), features/manager.py (`manager_spell`, `manager_name`), scraper/transfermarkt.py (`manager_name`), scripts/pipeline/health_check.py (`clubs_without_a_manager`, `manager_history_file`). Exports: Spell, manager_name, manager_spell, resolve_manager, clubs_without_a_manager, backfill_managers.
+- **To change who is on file:** nothing here. The file is kept by `scraper/transfermarkt.refresh_manager_history` (transfer-refresh job, 06:00 and 18:00). The overlap rules (handover day, stand-in inside a manager's spell) are `_in_charge`. Tests: tests/test_manager_history.py.
 
 #### 🟢 `config/settings.py` — grade A · keep
 - **Does:** Global configuration constants for FBref scraping, HTTP client setup, seasons list, league codes, directory paths, and atomic file write utilities.
@@ -424,9 +424,9 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** Used by 2 specialized models; reads from storage paths.
 
 #### 🟢 `features/manager.py` — grade A · keep
-- **Does:** Manager tenure and head-to-head features: tracks manager history, detects new appointments, computes manager vs manager historical win rates.
-- **Talks to:** Imported by: features/build.py. Functions: get_manager_h2h(), add_manager_features(). ~239 LOC.
-- **Quality signals:** Manager tenure tracking: 6 features (tenure, is_new flag, manager_changed). H2H computation: wins_home, wins_away, draws, total, home_winrate, confidence levels. Proper handling of missing manager data (NaN when unavailable). Leakage-safe: uses only prior matches for H2H. ~50+ lines dedicated to manager state machine logic. Comments explain confidence thresholds (5+ matches=high, 3+=medium, 1+=low, 0=none).
+- **Does:** The ten manager columns: matches and days in charge, changed / new flags, and the two managers' record against each other, all as of the row's own day (rewritten 2026-12-05: the head-to-head used to be frozen at a pair's first meeting).
+- **Talks to:** Imported by: features/build.py (`Step22Manager`). Imports config/managers.py (`manager_spell` for the appointment date). One function, `add_manager_features()`; `MANAGER_COLUMNS` lists what it writes.
+- **To change a manager column:** here; definitions in DATA_CATALOG.md 11.17; the trainer's blank rule for them is `ml/data.py::_is_manager_feature`. Tests: tests/test_manager_features.py.
 
 #### 🟢 `features/market_intelligence.py` — grade B · keep
 - **Does:** Market intelligence aggregation: unifies signals from bookmaker analysis, odds movement, and cross-market correlations into composite score.

@@ -204,10 +204,13 @@ Sides: `home_`, `away_` (team-specific) and `home_home_`, `away_away_` (venue-sp
 
 | Feature | Description |
 |---------|-------------|
-| `home_manager_tenure` / `away_manager_tenure` | Games managed (current stint) |
-| `home_manager_new` | 1 if new manager (<5 games) |
-| `home_manager_changed` | 1 if manager changed this season |
-| `manager_h2h_*` | Manager vs manager historical record |
+| `home_manager_tenure` / `away_manager_tenure` | The club's matches in the record under this spell |
+| `home_manager_days` / `away_manager_days` | Days since he was appointed |
+| `home_manager_is_new` / `away_manager_is_new` | First three matches of a spell that began with a change |
+| `home_manager_changed` / `away_manager_changed` | 1 when the bench changed since the club's previous league match |
+| `manager_h2h_matches`, `manager_h2h_home_winrate` | The two managers' earlier meetings (any clubs), as of the row; win rate blank when they never met |
+
+Definitions and source: DATA_CATALOG.md section 11.17.
 
 ### Contextual Features (Steps 23-26)
 

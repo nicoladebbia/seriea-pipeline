@@ -127,3 +127,49 @@ def test_team_cache_coalesces_nan_from_previous_rows():
     assert cache["roll_5_corners"] == 5.4    # NaN falls back to older row
     # match-level coalesce: odds_ prefix carried from the older row
     assert fb._latest_match_features.get("odds_B365H") == 1.8
+
+
+def test_the_fallback_row_does_not_carry_two_other_managers_head_to_head():
+    """h2h_* is recomputed for the pair later in the engine; nothing recomputes
+    the managers' head-to-head, so the newest played row's value reached every
+    fallback fixture as its own (found 2026-12-05)."""
+    fb = FeatureBuilder(league="serie_a")
+    fb.df = pd.DataFrame([
+        {"match_date": "2026-08-30", "home_team": "Inter", "away_team": "Como", "home_elo": 1610.0,
+         "manager_h2h_home_winrate": 0.75, "manager_h2h_matches": 8.0, "league_avg_goals": 2.7},
+    ])
+    fb._build_team_cache()
+    assert fb._latest_match_features == {"league_avg_goals": 2.7}
+
+
+
+def test_the_fallback_row_does_not_carry_the_previous_managers_tenure():
+    """The club's last away row can be another man's: his days in post, his
+    tenure count and his "new" flag are not this fixture's."""
+    fb = FeatureBuilder(league="serie_a")
+    fb.df = pd.DataFrame([
+        {"match_date": "2026-11-01", "home_team": "Como", "away_team": "Sassuolo", "away_elo": 1480.0,
+         "away_manager": "The Previous Man", "away_manager_days": 148.0, "away_manager_tenure": 12.0,
+         "away_manager_is_new": 0.0, "away_manager_changed": 0.0},
+    ])
+    fb._build_team_cache()
+    assert fb.team_features["Sassuolo_away"] == {"team": "Sassuolo", "elo": 1480.0}
+
+
+def test_the_draw_blend_costs_weight_on_a_fallback_row():
+    """Every other model leg is halved on a row built from the team cache; the
+    draw detector was blended at full weight on the same approximation."""
+    from scripts.prediction.ensemble_prediction_engine import ML_CACHE_FALLBACK_SCALE, DrawDetector
+
+    detector = DrawDetector.__new__(DrawDetector)
+    detector.BLEND_ALPHA = 0.32
+    detector.predict_draw_prob = lambda features, held_blank=frozenset(): 0.50
+    before = {"prob_H": 0.50, "prob_D": 0.20, "prob_A": 0.30}
+
+    full = detector.blend_draw_prob(before, pd.DataFrame([{}]))
+    half = detector.blend_draw_prob(before, pd.DataFrame([{}]), weight_scale=ML_CACHE_FALLBACK_SCALE)
+    assert full["prob_D"] == pytest.approx(0.20 + 0.32 * 0.30)
+    assert half["prob_D"] == pytest.approx(0.20 + 0.16 * 0.30)
+    for probs in (full, half):
+        assert sum(probs.values()) == pytest.approx(1.0)
+        assert probs["prob_H"] / probs["prob_A"] == pytest.approx(0.50 / 0.30)   # H and A keep their ratio
