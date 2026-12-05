@@ -823,6 +823,18 @@ def status_of(prob: float) -> str:
     return "certain" if prob >= 0.90 else "likely" if prob >= 0.70 else "rotation"
 
 
+def newest_injury_list(injuries_dir: Path | None = None) -> tuple[Path | None, pd.Timestamp | None]:
+    """(file, the day it was taken) of the newest daily injury snapshot, or
+    (None, None). The day is the file's name: `injuries_2026-12-05.parquet`."""
+    injuries_dir = injuries_dir or INJURIES_DIR
+    best: tuple[Path | None, pd.Timestamp | None] = (None, None)
+    for path in injuries_dir.glob("injuries_*.parquet") if injuries_dir.exists() else []:
+        taken = pd.to_datetime(path.stem.split("_", 1)[1], format="%Y-%m-%d", errors="coerce")
+        if pd.notna(taken) and (best[1] is None or taken > best[1]):
+            best = (path, taken)
+    return best
+
+
 def listed_out(
     team: str,
     fixture_day: pd.Timestamp,
@@ -835,17 +847,9 @@ def listed_out(
     lists as out on the fixture's day, from the newest daily snapshot when it is
     at most ``INJURY_MAX_AGE_DAYS`` old. A name the squad does not hold, or
     holds twice, matches nobody."""
-    injuries_dir = injuries_dir or INJURIES_DIR
     today = today if today is not None else pd.Timestamp(now_utc().date())
-    files = sorted(injuries_dir.glob("injuries_*.parquet")) if injuries_dir.exists() else []
-    if not files:
-        return {}
-    newest = files[-1]
-    try:
-        taken = pd.Timestamp(newest.stem.split("_", 1)[1])
-    except ValueError:
-        return {}
-    if (today - taken).days > INJURY_MAX_AGE_DAYS:
+    newest, taken = newest_injury_list(injuries_dir)
+    if newest is None or taken is None or (today - taken).days > INJURY_MAX_AGE_DAYS:
         return {}
     try:
         table = pd.read_parquet(newest)
@@ -1076,8 +1080,12 @@ def is_stale(
         return True
     if now_utc().timestamp() - written > max_age_hours * 3600:
         return True
-    # the gate file too: a start % must not outlive a gate that stopped passing
-    for source in sources if sources is not None else (LINEUPS_PATH, PLAYER_STATS_PATH, FIXTURES_PATH, BACKTEST_PATH):
+    # the gate file too (a start % must not outlive a gate that stopped passing),
+    # and the day's injury list: a man listed out this morning is not in the eleven
+    if sources is None:
+        injury_list, _taken = newest_injury_list()
+        sources = (LINEUPS_PATH, PLAYER_STATS_PATH, FIXTURES_PATH, BACKTEST_PATH, *([injury_list] if injury_list else []))
+    for source in sources:
         try:
             if source.stat().st_mtime > written:
                 return True

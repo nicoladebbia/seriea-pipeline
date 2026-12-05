@@ -822,6 +822,7 @@ def checked(world, tmp_path, monkeypatch):
 
     gate = tmp_path / "backtest.json"
     gate.write_text(json.dumps({"generated_at": "2026-12-01T05:00:00+00:00", "gate": {"1": OPEN[lp.NEXT]}}))
+    _injuries(lp.INJURIES_DIR, "2026-12-01", [])  # yesterday's list, nobody out
     monkeypatch.setattr(lp, "FIXTURES_PATH", world["fixtures"])
     monkeypatch.setattr(lp, "OUT_PATH", world["out"])
     monkeypatch.setattr(lp, "BACKTEST_PATH", gate)
@@ -894,6 +895,48 @@ def test_a_match_day_fixture_missing_from_the_file_is_not_called_a_gap(world, ch
     _fixture_list(world["fixtures"], [("2026-12-03", "Roma", "Como"), ("2026-12-05", "Inter", "Milan")])
     out = hc.check_lineup_predictions(NOW)
     assert out["status"] == "WARNING" and out["clubs"] == ["Como", "Roma"]
+
+
+def test_an_injury_list_too_old_for_the_predictor_is_said(world, checked, quick_model):
+    """The predictor drops a list more than INJURY_MAX_AGE_DAYS old, and then
+    nobody is left out of an eleven for injury. Until 2026-12-05 the list was
+    taken once a week (only when no file of the last seven days existed) and
+    nothing said so: four days of seven the elevens ignored the injured."""
+    hc, _gate = checked
+    _fixture_list(world["fixtures"], [("2026-12-05", "Inter", "Milan")])
+    _generate(world, OPEN)
+    _stamp(world, "2026-12-02T06:00:00+00:00")
+    out = hc.check_lineup_predictions(NOW)
+    assert out["status"] == "OK" and out["injury_list_age_days"] == 1
+
+    (lp.INJURIES_DIR / "injuries_2026-12-01.parquet").rename(lp.INJURIES_DIR / "injuries_2026-11-29.parquet")
+    out = hc.check_lineup_predictions(NOW)
+    assert out["status"] == "WARNING" and out["injury_list_age_days"] == 3
+    assert "the injury list on file was taken 3 days ago (limit 2)" in out["detail"]
+    assert "nobody is left out of a predicted eleven for injury" in out["detail"]
+
+    (lp.INJURIES_DIR / "injuries_2026-11-29.parquet").unlink()
+    out = hc.check_lineup_predictions(NOW)
+    assert out["status"] == "WARNING" and "no injury list on file" in out["detail"]
+
+
+def test_a_new_days_injury_list_makes_the_file_stale(tmp_path, monkeypatch):
+    """The file is rewritten when the day's list lands, not up to twelve hours later."""
+    monkeypatch.setattr(lp, "INJURIES_DIR", tmp_path / "injuries")
+    for name in ("LINEUPS_PATH", "PLAYER_STATS_PATH", "FIXTURES_PATH", "BACKTEST_PATH"):
+        monkeypatch.setattr(lp, name, tmp_path / f"{name}.absent")
+    out = tmp_path / "lineups.json"
+    out.write_text("{}")
+    now = datetime.now(UTC).timestamp()
+    os.utime(out, (now - 3600, now - 3600))
+    _injuries(lp.INJURIES_DIR, "2026-12-04", [])
+    older = lp.INJURIES_DIR / "injuries_2026-12-04.parquet"
+    os.utime(older, (now - 7200, now - 7200))
+    assert lp.newest_injury_list() == (older, pd.Timestamp("2026-12-04"))
+    assert not lp.is_stale(out)
+    _injuries(lp.INJURIES_DIR, "2026-12-05", [])  # written now: after the line-up file
+    assert lp.newest_injury_list()[1] == pd.Timestamp("2026-12-05")
+    assert lp.is_stale(out)
 
 
 def test_the_report_reads_the_lineup_check(monkeypatch):

@@ -2173,6 +2173,23 @@ def check_lineup_predictions(now: datetime | None = None) -> Dict:
                 "ago: the weekly job's lineup_gate step is not re-taking it"
             )
 
+        # The injury list is a day's list, and the predictor drops one older than
+        # its limit: then nobody is left out of an eleven for injury, silently.
+        _injury_file, injuries_taken = lp.newest_injury_list()
+        if injuries_taken is None:
+            problems.append(
+                "no injury list on file: nobody is left out of a predicted eleven for injury "
+                "(the day's list is taken by the first pipeline run of the day, scraper.injuries)"
+            )
+        else:
+            list_age = (now.date() - injuries_taken.date()).days
+            out["injury_list_age_days"] = list_age
+            if list_age > lp.INJURY_MAX_AGE_DAYS:
+                problems.append(
+                    f"the injury list on file was taken {list_age} days ago (limit {lp.INJURY_MAX_AGE_DAYS}): "
+                    "nobody is left out of a predicted eleven for injury"
+                )
+
         if problems:
             out["status"] = "WARNING"
             out["detail"] = "; ".join(problems)

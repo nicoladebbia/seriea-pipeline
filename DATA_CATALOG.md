@@ -794,7 +794,7 @@ unreliable = df[df.days_dark > 3]   # scraper blind here — trust neither verdi
 - **`com.seriea-pipeline.transfer-refresh` plist** (`config/launchd/`, 06:00 and 18:00, `RunAtLoad: false`) runs `scripts/data/refresh_transfers.py` → scrapes confirmed + market values + rumors. Window-gated (summer 06-01→09-05, winter 01-01→02-05); exits instantly off-window. NOT auto-loaded — load with `launchctl load ~/Library/LaunchAgents/...` when wanted.
 
 ### `data/external/injuries/injuries_YYYY-MM-DD.parquet`
-- **One snapshot per day the pipeline runs** (Transfermarkt, ESPN fallback); ~60 players each
+- **One snapshot per day** (Transfermarkt, one page per club, ESPN only for a club Transfermarkt gave nothing for); ~60-70 players each. Taken by the first pipeline run of the day (`scraper.injuries.get_current_injuries(auto_scrape=True)`: the full run's step 10 and the incremental run's step 4b). Until 2026-12-05 a snapshot was taken only when no file of the last seven days existed, so the list was weekly: the line-up predictor drops a list more than 2 days old and left nobody out for injury four days of seven. A day's list that could not be taken is asked for again after 6h (`SCRAPE_RETRY_HOURS`, `.last_attempt.json` beside the snapshots), never by every run. A request path reads the newest file and never asks. `health_check.check_lineup_predictions` WARNs when the newest list is older than the predictor accepts.
 - Read for the list of absentees on the match page (`injury_adjustments` on a prediction: who is out, it moves no number)
 - **Not a feature source (2026-12-05).** The archive on disk starts 2026-12-04; `features/injury_impact.py` and its pipeline step are deleted (see step 32 in the provenance table). The club list in `scraper/injuries.py` is a season literal: check it against the fixture list at every promotion.
 
@@ -5751,7 +5751,7 @@ These dirs contain many files (often one per match, day, or experiment). Summari
 
 ### `data/external/injuries/`
 
-- **Description:** Weekly injury snapshots (one file per Friday)  
+- **Description:** Daily injury snapshots, one file per day since 2026-12-04 (see the section above; the April files listed here are gone)  
 - **File count:** 12  
 - **Total size:** 87.1KB  
 - **Extensions:** {'.parquet': 12}  

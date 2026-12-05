@@ -736,20 +736,23 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     else:
         print(f"\n[4/6] Sentiment is fresh, skipping")
 
-    # ── Step 4b: Auto-refresh stale data sources ──
-    # Injuries: refresh if >48h stale (uses Football-Data API, 0 credits)
-    injuries_path = DATA_DIR / "upcoming" / "injuries.json"
-    if _is_data_stale(injuries_path, max_age_hours=48.0):
-        print(f"\n[4b/6] Auto-refreshing stale injuries (>48h old)...")
-        try:
-            from scraper.injuries import get_current_injuries
-            injuries = get_current_injuries(auto_scrape=True)
-            if injuries:
-                print(f"  Refreshed injuries for {len(injuries)} teams")
-                summary["injuries_refreshed"] = True
-        except Exception as e:
-            print(f"  Injury refresh warning: {e}")
-            log.warning(f"Incremental injury refresh: {e}")
+    # ── Step 4b: The day's injury list ──
+    # Taken once a day by whichever run comes first (Transfermarkt, one page per
+    # club, no key). Until 2026-12-05 this step tested the age of a file nothing
+    # writes (upcoming/injuries.json), so it ran every time, and then failed on
+    # `if injuries:` (a DataFrame has no truth value): a WARNING on every run.
+    try:
+        from scraper import injuries as injury_lists
+
+        todays = injury_lists.INJURIES_DIR / f"injuries_{injury_lists.date.today().isoformat()}.parquet"
+        had_today = todays.exists()
+        listed = injury_lists.get_current_injuries(auto_scrape=True)
+        if not had_today and todays.exists():
+            print(f"\n[4b/6] Today's injury list taken: {len(listed)} players out")
+            summary["injuries_refreshed"] = True
+    except Exception as e:
+        print(f"  Injury refresh warning: {e}")
+        log.warning(f"Incremental injury refresh: {e}")
 
     # Features: rebuild daily (local computation, 0 credits) so rolling windows
     # stay fresh — was 72h, dropped to 24h after finding that 3-day stale rolling
@@ -1488,12 +1491,13 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
         ts_step(10, total_steps, "Fetching Injury Data")
         try:
             from scraper.injuries import get_current_injuries
-            injuries_df = get_current_injuries(auto_scrape=not quick)
+            # the day's list: taken here when no run has taken it yet today
+            injuries_df = get_current_injuries(auto_scrape=True)
             if not injuries_df.empty:
                 n_teams = injuries_df["team"].nunique() if "team" in injuries_df.columns else 0
                 ts_print(f"  Loaded {len(injuries_df)} injuries across {n_teams} teams")
             else:
-                ts_print(f"  No injury data available (run with --full to scrape)")
+                ts_print(f"  No injury data available")
         except Exception as e:
             ts_print(f"  Injury data warning: {e}")
             log.warning(f"Injury data error: {e}")
@@ -1854,9 +1858,8 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         step(10, total_steps, "Fetching Injury Data")
         try:
             from scraper.injuries import get_current_injuries
-            # Always try to scrape if data is >48h old
-            _inj_stale = _is_data_stale(DATA_DIR / "external" / "injuries", 48)
-            injuries_df = get_current_injuries(auto_scrape=_inj_stale or not quick)
+            # the day's list: taken here when no run has taken it yet today
+            injuries_df = get_current_injuries(auto_scrape=True)
             if not injuries_df.empty:
                 n_teams = injuries_df["team"].nunique() if "team" in injuries_df.columns else 0
                 print(f"  Loaded {len(injuries_df)} injuries across {n_teams} teams")
