@@ -159,11 +159,12 @@ def _shot_aggregates(shots: pd.DataFrame) -> pd.DataFrame:
     ]
     # min_count=1: a side whose shots carry no xG at all stays NaN, never 0.
     out = s.groupby(["event_id", "is_home"])[cols].sum(min_count=1)
-    # A side with no row in a match the shot table covers did not shoot: that is
-    # an xG of 0 (what ``apply_xg`` writes on its team-stat row), not an unknown
-    # one. Left blank it drops out of every rolling mean, and the side's worst
-    # attacking day never counts against it.
-    events = out.index.get_level_values("event_id").unique()
+    # A side with no row in a match whose shots are priced did not shoot: that
+    # is an xG of 0 (what ``apply_xg`` writes on its team-stat row, under the
+    # same condition), not an unknown one. Left blank it drops out of every
+    # rolling mean, and the side's worst attacking day never counts against it.
+    # In a match with no priced shot nothing is known of either side's xG.
+    events = pd.Index(s.loc[s["xg"].notna(), "event_id"].unique())
     both = pd.MultiIndex.from_product([events, [True, False]], names=["event_id", "is_home"])
     silent = both.difference(cast(pd.MultiIndex, out.index))
     if len(silent):

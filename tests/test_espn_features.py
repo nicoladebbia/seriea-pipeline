@@ -1150,6 +1150,11 @@ def test_a_side_that_took_no_shot_has_an_xg_of_zero_not_an_unknown_one(league):
     assert np.isnan(silent["xg_per_shot"])
     # a match the shot table does not cover at all is still unknown on both sides, not two zeros
     assert np.isnan(stats.loc[(unseen, True), "xg"]) and np.isnan(stats.loc[(unseen, False), "xg"])
+    # and so is a match whose shots carry no xG (no model yet): the silent side is not the one known number
+    unpriced = shots.copy()
+    unpriced.loc[unpriced["match_id"] == str(event), "xg"] = np.nan
+    blank = ef.team_match_stats(tables.index, unpriced, tables.players).set_index(["event_id", "is_home"])
+    assert np.isnan(blank.loc[(event, True), "xg"]) and np.isnan(blank.loc[(event, False), "xg"])
     # and the other matches are what they were
     whole = ef.team_match_stats(tables.index, tables.shots, tables.players).set_index(["event_id", "is_home"])
     others = [key for key in stats.index if key[0] not in (event, unseen)]
