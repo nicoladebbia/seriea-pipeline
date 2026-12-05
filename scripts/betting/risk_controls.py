@@ -31,6 +31,11 @@ from scripts.utils.match_timing import now_utc
 
 log = logging.getLogger(__name__)
 
+# Rewritten by EVERY check_risk_gates() call, including the ones a read makes
+# (ledger.get_metrics -> alerts). A named constant so a test can point it at a
+# temp dir: five tests used to rewrite the live file with their fixture bets.
+RISK_STATE_PATH = DATA_DIR / "betting" / "risk_state.json"
+
 
 # =============================================================================
 # CONFIGURATION
@@ -389,9 +394,8 @@ def check_risk_gates(
 def _save_risk_state(state: Dict):
     """Persist risk state for monitoring/dashboard."""
     from config.settings import atomic_write_json
-    path = DATA_DIR / "betting" / "risk_state.json"
     try:
-        atomic_write_json(path, state)
+        atomic_write_json(RISK_STATE_PATH, state)
     except Exception as e:
         log.warning("Failed to save risk state: %s", e)
 

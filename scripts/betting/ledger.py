@@ -51,7 +51,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 JOURNAL_PATH = DATA_DIR / "betting" / "bet_journal.json"
 BANKROLL_PATH = DATA_DIR / "betting" / "bankroll.json"
 HISTORY_PATH = DATA_DIR / "betting" / "history.json"
-_LEDGER_LOCK_PATH = DATA_DIR / "betting" / ".ledger.lock"
+_LEDGER_LOCK_NAME = ".ledger.lock"
 # Legacy snapshot written by features/bankroll_manager.py — NOT a ledger cache,
 # but readers still open it, so verify_invariants() checks it until retired.
 STATE_JSON_PATH = DATA_DIR / "bankroll" / "state.json"
@@ -84,9 +84,15 @@ def _atomic_write(path: Path, data: Any) -> None:
 def _ledger_lock() -> Iterator[None]:
     """Process-level advisory lock. Serializes concurrent ledger writes
     (e.g. launchd settlement + dashboard auto-settle firing together).
+
+    Lives next to the journal this ledger is derived from, resolved at call
+    time: data/betting/.ledger.lock in production, exactly as before, and a
+    caller that points JOURNAL_PATH elsewhere (tests) takes the lock with it
+    instead of rewriting the live one.
     """
-    _LEDGER_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    lock_file = open(_LEDGER_LOCK_PATH, "w")
+    lock_path = JOURNAL_PATH.parent / _LEDGER_LOCK_NAME
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = open(lock_path, "w")
     try:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         yield
@@ -604,7 +610,7 @@ def ensure_initial_bankroll_metadata(default: float = DEFAULT_INITIAL_BANKROLL) 
     """Persist initial_bankroll into journal metadata if absent. Returns True
     if it wrote. Idempotent; never overwrites an existing value."""
     from scripts.betting.bet_journal import journal_lock
-    with journal_lock(), _ledger_lock():
+    with journal_lock(JOURNAL_PATH), _ledger_lock():
         j = _read_journal()
         md = j.setdefault("metadata", {})
         if md.get("initial_bankroll") is not None:
@@ -628,7 +634,7 @@ def rebuild_caches() -> dict:
     Safe to call repeatedly; idempotent. Returns a summary dict.
     """
     from scripts.betting.bet_journal import journal_lock
-    with journal_lock(), _ledger_lock():
+    with journal_lock(JOURNAL_PATH), _ledger_lock():
         j = _read_journal()
         initial = float(j.get("metadata", {}).get("initial_bankroll", 1000.0))
         settled = _settled_chronological(j)
@@ -722,7 +728,7 @@ def supersede_bet(bet_id: str, new_bet_id: str | None = None) -> bool:
     -> ledger_lock (inner).
     """
     from scripts.betting.bet_journal import journal_lock
-    with journal_lock():
+    with journal_lock(JOURNAL_PATH):
         j = _read_journal()
         bets = j.get("bets", {})
         if not isinstance(bets, dict) or bet_id not in bets:
@@ -760,7 +766,7 @@ def supersede_many(
     marked = 0
     now_iso = now_utc().isoformat()
     from scripts.betting.bet_journal import journal_lock
-    with journal_lock():
+    with journal_lock(JOURNAL_PATH):
         j = _read_journal()
         bets = j.get("bets", {})
         if not isinstance(bets, dict):

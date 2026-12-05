@@ -35,11 +35,10 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from config.settings import atomic_write_json
+from config.settings import atomic_write_json, in_test_process
 from scripts.utils.match_timing import now_local, timedelta
 
 LOG_DIR = PROJECT_ROOT / "logs"
-LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -48,10 +47,12 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 log = logging.getLogger("telegram-bot")
 log.setLevel(logging.INFO)
 
-# File handler
-_fh = logging.FileHandler(LOG_DIR / "telegram-bot.log")
-_fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-log.addHandler(_fh)
+# File handler (never in a test process: importing the bot must not open the live log)
+if not in_test_process():
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    _fh = logging.FileHandler(LOG_DIR / "telegram-bot.log")
+    _fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(_fh)
 
 # Console handler (for interactive use)
 _ch = logging.StreamHandler()

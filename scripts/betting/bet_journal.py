@@ -24,6 +24,7 @@ Usage:
 
 import contextlib
 import fcntl
+import inspect
 import json
 import logging
 import shutil
@@ -73,32 +74,52 @@ LEGACY_FILES = {
 # FILE LOCKING — prevents race conditions between pipeline and auto_settle
 # =============================================================================
 
-_JOURNAL_LOCK_PATH = DATA_DIR / "betting" / ".journal.lock"
+_JOURNAL_LOCK_NAME = ".journal.lock"
+
+
+def _journal_lock_path(journal_path: Path | None = None) -> Path:
+    """The lock sits NEXT TO the journal it guards, resolved at call time.
+
+    It used to be one constant under data/betting/, so a caller that pointed
+    the journal somewhere else (every test does) still opened -- and so
+    rewrote -- the live `.journal.lock`: 40 tests touched it in one suite run.
+    Every real journal (bet, paper, picks, in-play) lives in data/betting/, so
+    in production this is still the single `data/betting/.journal.lock` and
+    the four of them keep sharing it.
+    """
+    return (journal_path or JOURNAL_PATH).parent / _JOURNAL_LOCK_NAME
 
 
 def _with_journal_lock(func):
-    """Decorator: acquire advisory file lock before journal read/write."""
+    """Decorator: acquire advisory file lock before journal read/write.
+
+    The lock follows the wrapped function's own `journal_path` argument when
+    it takes one (positional or keyword), else the default journal.
+    """
+    params = list(inspect.signature(func).parameters)
+    path_idx = params.index("journal_path") if "journal_path" in params else None
+
     @wraps(func)
     def wrapper(*args, **kwargs):
-        _JOURNAL_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(_JOURNAL_LOCK_PATH, "w") as lock_fd:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            try:
-                return func(*args, **kwargs)
-            finally:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        journal_path = kwargs.get("journal_path")
+        if journal_path is None and path_idx is not None and len(args) > path_idx:
+            journal_path = args[path_idx]
+        with journal_lock(journal_path):
+            return func(*args, **kwargs)
     return wrapper
 
 
 
 @contextlib.contextmanager
-def journal_lock():
+def journal_lock(journal_path: Path | None = None):
     """Context-manager form of the journal lock. Use from external modules
     (e.g. scripts.betting.ledger) that need to hold the lock across multiple
-    journal reads/writes without per-function-decorator granularity.
+    journal reads/writes without per-function-decorator granularity. Pass the
+    journal being guarded when it is not this module's JOURNAL_PATH.
     """
-    _JOURNAL_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    lock_fd = open(_JOURNAL_LOCK_PATH, "w")
+    lock_path = _journal_lock_path(journal_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = open(lock_path, "w")
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         yield

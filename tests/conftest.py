@@ -148,6 +148,65 @@ def sample_odds():
     }
 
 
+@pytest.fixture
+def ledger_in_tmp(tmp_path, monkeypatch):
+    """The whole ledger in tmp_path: its journal and the caches rebuilt from it.
+
+    ledger.rebuild_caches() runs at the end of EVERY settlement path and reads
+    the ledger module's own JOURNAL_PATH, so redirecting bet_journal alone left
+    it rebuilding the real bankroll.json / history.json. Same file name as the
+    journal redirects use, so both modules agree on one journal, as in production.
+    """
+    from scripts.betting import ledger as _ledger
+    for name, fname in (("JOURNAL_PATH", "bet_journal.json"), ("BANKROLL_PATH", "bankroll.json"),
+                        ("HISTORY_PATH", "history.json"), ("STATE_JSON_PATH", "bankroll_state.json")):
+        monkeypatch.setattr(_ledger, name, tmp_path / fname)
+    return tmp_path
+
+
+@pytest.fixture
+def engine_artifacts_in_tmp(tmp_path, monkeypatch):
+    """A test that builds the prediction engine (or calls run_predictions) asks
+    for this. The engine writes as it loads: the player-xG profiles and the
+    formation database are rebuilt and SAVED on every init, each prediction is
+    appended to the prediction ledger, and a run with fixtures on disk goes on
+    to write current_form.json, weather.json and predictions.json. Every JSON
+    the modules below write under data/ lands at the same relative path under
+    tmp_path instead. Only the writes move: the engine still reads whatever
+    real data is on disk. (A writer this list misses is refused by the
+    tripwire and named in the failure; add its module here.)"""
+    import importlib
+
+    from config import settings as _settings
+    from ml import correction_layer as _cl
+
+    out = tmp_path / "engine_data"
+    real = Path(_settings.DATA_DIR)
+
+    def _write_under_tmp(path, *args, **kwargs):
+        path = Path(path)
+        if path.is_relative_to(real):
+            path = out / path.relative_to(real)
+        return _settings.atomic_write_json(path, *args, **kwargs)
+
+    for name in ("features.formation_analysis", "features.player_xg_model",
+                 "scripts.prediction.ensemble_prediction_engine", "scripts.prediction.predict_unified",
+                 "scripts.prediction.current_form_calculator", "scripts.prediction.weather_integration",
+                 "scripts.prediction.referee_integration"):
+        monkeypatch.setattr(importlib.import_module(name), "atomic_write_json", _write_under_tmp)
+    monkeypatch.setattr(_cl, "PREDICTION_LEDGER_PATH", out / "predictions" / "prediction_ledger.jsonl")
+    return out
+
+
+@pytest.fixture(autouse=True)
+def _risk_state_isolated(tmp_path, monkeypatch):
+    """risk_state.json is rewritten by every check_risk_gates() call, and a
+    plain read reaches one (ledger.get_metrics -> alerts -> the gates). The
+    live file flipped from reduce_stakes=true to false after a suite run."""
+    from scripts.betting import risk_controls as _rc
+    monkeypatch.setattr(_rc, "RISK_STATE_PATH", tmp_path / "risk_state.json")
+
+
 @pytest.fixture(autouse=True)
 def _promotion_state_isolated(tmp_path, monkeypatch):
     """market_promotion.json is rewritten after every settle; a test that

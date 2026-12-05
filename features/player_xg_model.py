@@ -290,8 +290,7 @@ class PlayerXGDatabase:
             for key, profile in self.profiles.items()
         }
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(path, data, indent=2)
+        atomic_write_json(path, data, indent=2)  # makes the parent directory itself
         log.info(f"Saved {len(data)} player profiles to {path}")
 
     def load(self, path: Path = None) -> bool:

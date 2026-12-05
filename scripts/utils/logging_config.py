@@ -12,14 +12,12 @@ Provides consistent logging across all modules with:
 import json
 import logging
 import logging.handlers
-import os
 import sys
 from pathlib import Path
 
 # Project paths
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 LOG_DIR = PROJECT_ROOT / "logs"
-LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # Log files
 MAIN_LOG = LOG_DIR / "pipeline.log"
@@ -33,9 +31,25 @@ PERFORMANCE_LOG = LOG_DIR / "performance.log"
 # notify, web/app.py). Only run_full_pipeline.py imports THIS module, so a
 # security control installed here would have protected almost nothing.
 from config.settings import (  # noqa: E402
+    in_test_process,
     install_secret_redaction,
 )
 from scripts.utils.match_timing import now_utc
+
+if not in_test_process():
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _rotating_file_handler(path: Path, max_bytes: int, backup_count: int) -> logging.Handler:
+    """The rotating handler for a real log file; a NullHandler in a test
+    process. A handler opens its file the moment it is built, and both loggers
+    below are built at import (`pipeline_logger`), so the guard has to sit
+    here and not only in setup_logging()."""
+    if in_test_process():
+        return logging.NullHandler()
+    return logging.handlers.RotatingFileHandler(
+        path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
+    )
 
 
 class ColoredFormatter(logging.Formatter):
@@ -96,10 +110,9 @@ def setup_logging(
     Returns:
         Configured root logger
     """
-    # Never write logs/ from a test run. PYTEST_CURRENT_TEST exists only while a
-    # test body runs; `pytest` in sys.modules also covers collection-time imports
+    # Never write logs/ from a test run, collection-time imports included
     # (this module attaches its handlers at import, via pipeline_logger below).
-    if os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules:
+    if in_test_process():
         file_output = False
 
     # Get root logger
@@ -188,12 +201,7 @@ class APICallLogger:
         self.log_file = API_LOG
 
         # Set up dedicated file handler
-        handler = logging.handlers.RotatingFileHandler(
-            self.log_file,
-            maxBytes=5 * 1024 * 1024,
-            backupCount=3,
-            encoding="utf-8"
-        )
+        handler = _rotating_file_handler(self.log_file, 5 * 1024 * 1024, 3)
         handler.setFormatter(JSONFormatter())
         self.logger.addHandler(handler)
         self.logger.setLevel(logging.INFO)
@@ -229,12 +237,7 @@ class PerformanceLogger:
         self.logger = logging.getLogger("performance")
         self.log_file = PERFORMANCE_LOG
 
-        handler = logging.handlers.RotatingFileHandler(
-            self.log_file,
-            maxBytes=5 * 1024 * 1024,
-            backupCount=3,
-            encoding="utf-8"
-        )
+        handler = _rotating_file_handler(self.log_file, 5 * 1024 * 1024, 3)
         handler.setFormatter(JSONFormatter())
         self.logger.addHandler(handler)
         self.logger.setLevel(logging.INFO)

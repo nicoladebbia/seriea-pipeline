@@ -61,7 +61,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger(__name__)
 
 MARKET_MODELS_DIR = MODELS_DIR / "markets"
-MARKET_MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # =============================================================================
@@ -356,6 +355,7 @@ def train_all_models(df: pd.DataFrame, features: List[str], test_season: str = "
 
     results = {}
     model_dir = MARKET_MODELS_DIR
+    model_dir.mkdir(parents=True, exist_ok=True)  # here, not at import: only the trainer writes models
 
     # Verify no target leakage
     TARGET_COLS = {"total_goals", "over_2_5", "btts", "total_cards", "total_corners",

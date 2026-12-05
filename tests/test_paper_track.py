@@ -29,7 +29,6 @@ def tmp_journals(tmp_path, monkeypatch):
     paper = tmp_path / "paper_journal.json"
     monkeypatch.setattr(bj, "JOURNAL_PATH", real)
     monkeypatch.setattr(bj, "PAPER_JOURNAL_PATH", paper)
-    monkeypatch.setattr(bj, "_JOURNAL_LOCK_PATH", tmp_path / ".journal.lock")
     return real, paper
 
 

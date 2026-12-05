@@ -1,7 +1,7 @@
 """Market promotion gate: a paper market earns real stakes by its settled record.
 
-Every test redirects BOTH journals and the state file to tmp_path: the
-2026-07-13 ledger drift was a test writing its fixture into the real
+Every test redirects BOTH journals, the ledger and the state file to tmp_path:
+the 2026-07-13 ledger drift was a test writing its fixture into the real
 bankroll, and this gate writes into the real journal on purpose.
 """
 from datetime import UTC, datetime, timedelta
@@ -14,9 +14,11 @@ from scripts.betting import picks as P
 
 
 @pytest.fixture(autouse=True)
-def _isolated_journals(tmp_path, monkeypatch):
+def _isolated_journals(tmp_path, monkeypatch, ledger_in_tmp):
+    # ledger_in_tmp: the full-time settler ends in ledger.rebuild_caches(),
+    # which reads the ledger's OWN journal path and rewrote the real
+    # bankroll.json / history.json from the real journal on every run.
     monkeypatch.setattr(BJ, "JOURNAL_PATH", tmp_path / "bet_journal.json")
-    monkeypatch.setattr(BJ, "_JOURNAL_LOCK_PATH", tmp_path / ".journal.lock")
     monkeypatch.setattr(P, "PICKS_JOURNAL_PATH", tmp_path / "picks_journal.json")
     monkeypatch.setattr(MP, "STATE_PATH", tmp_path / "market_promotion.json")
     monkeypatch.setattr(P, "GOAL_TIMELINE", tmp_path / "missing.parquet")

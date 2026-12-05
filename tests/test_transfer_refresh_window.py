@@ -44,7 +44,7 @@ class TestWindowIsDerivedNotLiteral:
 
 class TestOffWindowStillTracksSquadChanges:
     @pytest.fixture
-    def spy(self, monkeypatch):
+    def spy(self, monkeypatch, tmp_path):
         calls: list[str] = []
         monkeypatch.setattr(rt, "_run_change_detection", lambda a: calls.append("changes"))
 
@@ -55,6 +55,19 @@ class TestOffWindowStillTracksSquadChanges:
         for name in ("scrape_transfers", "scrape_rumors"):
             monkeypatch.setattr(tm, name,
                                 lambda *a, **k: calls.append("WINDOW_ONLY") or __import__("pandas").DataFrame())
+
+        # The in-window run goes on past the two scrapers above: the rumor
+        # history and the Wikipedia cross-check. Left as they were, this test
+        # fetched en.wikipedia.org for real and wrote two parquets into the
+        # live data/external/transfermarkt/. The history runs for real against
+        # tmp_path; the network step is a spy like the rest.
+        import scraper.wiki_transfers as wk
+        import scripts.data.rumor_history as rh
+        monkeypatch.setattr(rh, "TM_DIR", tmp_path)
+        monkeypatch.setattr(wk, "WIKI_DIR", tmp_path)
+        monkeypatch.setattr(wk, "scrape_wiki_transfers",
+                            lambda season: calls.append("WIKI") or __import__("pandas").DataFrame())
+        monkeypatch.setattr(wk, "enrich_transfers_with_wiki", lambda season: None)
         return calls
 
     def _run(self, monkeypatch, today):
@@ -80,8 +93,10 @@ class TestOffWindowStillTracksSquadChanges:
         assert "squad" in spy, "squad values froze for four months"
         assert "changes" in spy, "Recent Changes froze at deadline day"
         assert "WINDOW_ONLY" not in spy, "window-only sources must not be scraped off-window"
+        assert "WIKI" not in spy, "Wikipedia's window page is closed off-window"
 
     def test_inside_the_window_everything_runs(self, spy, monkeypatch):
         assert self._run(monkeypatch, date(2026, 7, 1)) == 0
         assert "squad" in spy and "changes" in spy
         assert "WINDOW_ONLY" in spy, "the full run must still fetch transfers + rumors"
+        assert "WIKI" in spy, "the full run must still reach the Wikipedia cross-check"

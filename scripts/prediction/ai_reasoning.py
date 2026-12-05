@@ -43,9 +43,8 @@ OPENAI_MODEL = "gpt-4o-mini"  # Best value: $0.15/1M input, $0.60/1M output
 if not OPENAI_API_KEY:
     log.warning("OPENAI_API_KEY not set - AI reasoning will be disabled")
 
-# Cache directory
+# Cache directory (created by the first write: atomic_write_json makes the parent)
 CACHE_DIR = DATA_DIR / "ai_reasoning_cache"
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def get_cache_key(bet_data: Dict) -> str:
