@@ -232,3 +232,131 @@ def test_a_signed_xg_column_is_not_clipped_as_an_impossible_value():
     for name in signed:
         assert list(out[name]) == [-1.5, 0.0, 2.25], name
     assert list(out["home_roll_5_xg_for"]) == [0.0, 0.9, 1.4]
+
+
+# ---------------------------------------------------------------------------
+# served rows are kept and put next to the rows the models are then trained on
+# ---------------------------------------------------------------------------
+
+
+def _served(match_ids, dates, built_at, **cols) -> pd.DataFrame:
+    return pd.DataFrame({"match_id": match_ids, "match_date": pd.to_datetime(dates), "built_at": built_at, **cols})
+
+
+def test_the_archive_keeps_the_last_row_each_fixture_was_served_as(monkeypatch, tmp_path):
+    from features import build as fb
+
+    monkeypatch.setattr(fb, "upcoming_features_path", lambda league: tmp_path / f"upcoming_features_{league}.parquet")
+    now = pd.Timestamp("2026-12-05T08:00:00Z")
+    first = _served(["a", "b"], ["2026-12-05", "2026-12-06"], "2026-12-04T08:00:00+00:00", elo_diff=[10.0, 20.0])
+    assert fb.archive_served_rows(first, "serie_a", pd.Timestamp("2026-12-04T08:00:00Z")) == 2
+
+    # the next day: "a" has kicked off and is no longer a fixture, "b" is rebuilt, "c" is new
+    second = _served(["b", "c"], ["2026-12-06", "2026-12-12"], "2026-12-05T08:00:00+00:00", elo_diff=[21.0, 30.0])
+    assert fb.archive_served_rows(second, "serie_a", now) == 3
+
+    held = pd.read_parquet(fb.served_rows_path("serie_a")).set_index("match_id")
+    assert held.loc["a", "elo_diff"] == 10.0                 # the row "a" was last served as
+    assert held.loc["b", "elo_diff"] == 21.0                 # replaced by the newer build
+    assert held.loc["b", "built_at"].startswith("2026-12-05")
+    assert fb.served_rows_path("serie_a").parent == tmp_path
+
+    # a row long past its match is dropped
+    later = pd.Timestamp("2027-02-20T08:00:00Z")
+    third = _served(["z"], ["2027-02-21"], later.isoformat(), elo_diff=[1.0])
+    assert fb.archive_served_rows(third, "serie_a", later) == 1
+
+
+def test_a_failed_archive_never_fails_the_build(monkeypatch, tmp_path):
+    from features import build as fb
+
+    monkeypatch.setattr(fb, "upcoming_features_path", lambda league: tmp_path / "missing_dir" / "u.parquet")
+    rows = _served(["a"], ["2026-12-05"], "2026-12-05T08:00:00+00:00", elo_diff=[1.0])
+    assert fb.archive_served_rows(rows, "serie_a", pd.Timestamp("2026-12-05T08:00:00Z")) == 0
+
+
+def _served_and_trained(tmp_path, capacity_served, capacity_trained, built="2026-11-21T08:00:00+00:00", n=6):
+    features = tmp_path / "features"
+    features.mkdir(parents=True, exist_ok=True)
+    ids = [f"2026-11-21_H{i}_A{i}" for i in range(n)]
+    _served(
+        ids, ["2026-11-21"] * n, built,
+        elo_diff=np.arange(n, dtype=float), capacity_ratio=capacity_served,
+        weather_rain_sum=[0.0] * n, home_league_pos=[np.nan] + [3.0] * (n - 1),
+    ).to_parquet(features / "served_rows_serie_a.parquet")
+    pd.DataFrame({
+        "match_id": [*ids, "2026-11-28_X_Y"], "home_score": [1.0] * n + [np.nan],
+        "elo_diff": [*np.arange(n, dtype=float), 9.0], "capacity_ratio": [*capacity_trained, 0.0],
+        "weather_rain_sum": [4.2] * (n + 1),                   # the measured day, not the forecast
+        "home_league_pos": [np.nan] + [3.0] * n,
+    }).to_parquet(features / "features_serie_a.parquet")
+
+
+def test_an_input_served_as_one_value_and_trained_on_another_is_named(monkeypatch, tmp_path):
+    """capacity_ratio: 0.0 on every fixture, the real gate once the match is played."""
+    from scripts.pipeline import health_check as hc
+
+    _served_and_trained(tmp_path, [0.0] * 6, [0.83, 0.71, 0.0, 0.95, 0.66, 0.0])
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    (tmp_path / "ou.cbm").write_bytes(b"x")
+    (tmp_path / "x.cbm").write_bytes(b"x")
+    lists = {"ou.cbm": ["elo_diff", "capacity_ratio", "weather_rain_sum", "home_league_pos"], "x.cbm": ["elo_diff"]}
+
+    result = hc.check_served_vs_trained(
+        {"ou_2_5": tmp_path / "ou.cbm", "1x2": tmp_path / "x.cbm"}, feature_names=lambda path: lists[path.name]
+    )
+
+    assert result["status"] == "WARNING"
+    assert result["models"] == {"ou_2_5": ["capacity_ratio"]}      # not the forecast weather, not the shared NaN
+    assert result["differs"] == {"capacity_ratio": 4} and result["matches"] == 6
+    assert "capacity_ratio 4/6" in result["detail"]
+
+
+def test_rows_that_agree_pass_and_too_few_matches_say_so(monkeypatch, tmp_path):
+    from scripts.pipeline import health_check as hc
+
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    assert hc.check_served_vs_trained({})["status"] == "OK"                 # nothing kept yet
+    (tmp_path / "ou.cbm").write_bytes(b"x")
+    models, names = {"ou_2_5": tmp_path / "ou.cbm"}, (lambda path: ["elo_diff", "capacity_ratio", "home_league_pos"])
+
+    same = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+    _served_and_trained(tmp_path, same, same)
+    clean = hc.check_served_vs_trained(models, feature_names=names)
+    assert clean["status"] == "OK" and clean["matches"] == 6 and "6 played matches" in clean["detail"]
+
+    # one odd match in six is under the share: noted nowhere, not a pattern
+    _served_and_trained(tmp_path, same, [0.5, 0.6, 0.7, 0.8, 0.9, 0.2])
+    assert hc.check_served_vs_trained(models, feature_names=names)["status"] == "OK"
+
+    # three played matches cannot say anything either way
+    _served_and_trained(tmp_path, [0.0] * 3, [0.8] * 3, n=3)
+    few = hc.check_served_vs_trained(models, feature_names=names)
+    assert few["status"] == "OK" and few["matches"] == 3 and "5 needed" in few["detail"]
+
+
+def test_a_row_served_before_the_match_day_is_counted_not_compared(monkeypatch, tmp_path):
+    """Yesterday's row lacks results the frame rightly has: a late build, not a leaking input."""
+    from scripts.pipeline import health_check as hc
+
+    _served_and_trained(tmp_path, [0.0] * 6, [0.8] * 6, built="2026-11-19T08:00:00+00:00")
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    (tmp_path / "ou.cbm").write_bytes(b"x")
+
+    result = hc.check_served_vs_trained({"ou_2_5": tmp_path / "ou.cbm"}, feature_names=lambda path: ["capacity_ratio"])
+
+    assert result["status"] == "OK" and result["matches"] == 0 and result["stale_rows"] == 6
+
+
+def test_a_check_that_cannot_run_does_not_pass(monkeypatch, tmp_path):
+    from scripts.pipeline import health_check as hc
+
+    _served_and_trained(tmp_path, [0.0] * 6, [0.8] * 6)
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    (tmp_path / "ou.cbm").write_bytes(b"x")
+
+    def broken(path):
+        raise RuntimeError("model file unreadable")
+
+    failed = hc.check_served_vs_trained({"ou_2_5": tmp_path / "ou.cbm"}, feature_names=broken)
+    assert failed["status"] == "WARNING" and "unreadable" in failed["detail"]

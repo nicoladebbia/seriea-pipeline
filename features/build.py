@@ -1524,6 +1524,40 @@ def _create_pipeline(league: str | None = None) -> FeaturePipeline:
     return pipeline
 
 
+_NUMERIC_DTYPES = ("float64", "float32", "int64", "int32")
+
+
+def identical_columns(df: pd.DataFrame) -> list[str]:
+    """Numeric columns that repeat an earlier column on every row, blanks included.
+
+    The frame's column set has to follow from the code, not from the rows of the
+    day. Until 2026-12-04 this step dropped the later of any two columns that
+    correlated at |r| >= 0.999 on a random 2,000-row sample, so the same code
+    kept one set of columns at 18:47 and another at 21:34 (37 drops, then 42:
+    ``home_form_points_5`` went, and the engine's form formulas lost the input
+    they are checked against), and the training frame held ``odds_AvgH`` while
+    the fixture rows built minutes later held ``odds_PSH``. A model input that
+    leaves both frames that way is fed blank and no check can see it.
+
+    A value-for-value copy is the one redundancy that cannot flip as matches are
+    added: two columns that differ on any played row differ for good. A rescaled
+    or near-identical column stays; the trainers choose among inputs themselves.
+    """
+    first: dict[bytes, str] = {}
+    copies: list[str] = []
+    for col in df.columns:
+        if str(df[col].dtype) not in _NUMERIC_DTYPES:
+            continue
+        values = df[col].to_numpy(dtype="float64", na_value=np.nan) + 0.0   # -0.0 -> 0.0
+        values = np.where(np.isnan(values), np.nan, values)                  # one NaN bit pattern
+        key = values.tobytes()
+        if key in first:
+            copies.append(col)
+        else:
+            first[key] = col
+    return copies
+
+
 def _build_features_for_matches(
     matches: pd.DataFrame, season: str | None = None, league: str | None = None
 ) -> pd.DataFrame:
@@ -1575,56 +1609,13 @@ def _build_features_for_matches(
         for col in high_null_cols[:50]:
             log.info("  [high-null %.1f%%] %s", null_pct[col] * 100, col)
 
-    # 4. Drop exact-duplicate columns (|r| >= 0.999)
-    #
-    # Sparse columns (e.g. xi_minutes_continuity, only populated for matches
-    # with lineup data) used to be dropped here as false-positive duplicates:
-    # pandas .corr() does pairwise complete-case analysis, so two columns that
-    # share only ~5 non-NaN rows and happen to be perfectly correlated on
-    # those 5 rows give |r|=1.0 — even though they're conceptually unrelated.
-    #
-    # Fix: require a minimum NON-NaN overlap of MIN_PAIR_OVERLAP rows before
-    # we trust the correlation enough to drop a column.
-    MIN_PAIR_OVERLAP = 200
-    numeric_cols = [c for c in feature_df.columns if feature_df[c].dtype in ("float64", "float32", "int64", "int32")]
-    if len(numeric_cols) > 1:
-        dup_to_drop = set()
-        # Use dropna so the all-pairs correlation is computed on the same
-        # complete-case sample. Filling NaN with 0 would inflate correlations
-        # between columns with shared missingness patterns.
-        sample = feature_df[numeric_cols].dropna(axis=0, how="any")
-        if len(sample) < 200:
-            # Not enough complete rows for a reliable matrix-wide correlation.
-            # Fall back to pairwise correlation but enforce per-pair overlap
-            # checks below to avoid the sparse-column false-positive bug.
-            sample = feature_df[numeric_cols]
-        if len(sample) > 2000:
-            sample = sample.sample(2000, random_state=42)
-        corr = sample.corr().abs()
-        # Per-pair non-NaN overlap (only meaningful when we used pairwise
-        # mode; on the dropna'd sample every pair has the full row count).
-        non_null_count = sample.notna().sum()
-        for i in range(len(numeric_cols)):
-            if numeric_cols[i] in dup_to_drop:
-                continue
-            for j in range(i + 1, len(numeric_cols)):
-                if numeric_cols[j] in dup_to_drop:
-                    continue
-                if corr.iloc[i, j] >= 0.999:
-                    # Estimate the pair's non-NaN overlap; if both columns
-                    # have many NaNs the actual overlap can be tiny even
-                    # when each individually has decent coverage.
-                    pair_overlap = min(non_null_count.iloc[i], non_null_count.iloc[j])
-                    if pair_overlap < MIN_PAIR_OVERLAP:
-                        continue
-                    dup_to_drop.add(numeric_cols[j])
-        if dup_to_drop:
-            feature_df = feature_df.drop(columns=list(dup_to_drop))
-            log.info(
-                "Dropped %d exact-duplicate columns (|r| >= 0.999, overlap >= %d):", len(dup_to_drop), MIN_PAIR_OVERLAP
-            )
-            for col in sorted(dup_to_drop)[:30]:
-                log.info("  [exact-dup] %s", col)
+    # 4. Drop columns that are value-for-value copies of an earlier one
+    copies = identical_columns(feature_df)
+    if copies:
+        feature_df = feature_df.drop(columns=copies)
+        log.info("Dropped %d columns that copy an earlier column value for value:", len(copies))
+        for col in sorted(copies)[:50]:
+            log.info("  [copy] %s", col)
 
     # 5. Sanitize column names — XGBoost rejects <, >, [, ] in feature names
     bad_chars = {"<": "_lt_", ">": "_gt_", "[": "_lb_", "]": "_rb_"}
@@ -1882,6 +1873,41 @@ def upcoming_features_path(league: str) -> Path:
     return DATA_DIR / "features" / f"upcoming_features_{league}.parquet"
 
 
+SERVED_ROWS_KEEP_DAYS = 45   # how long a served row is kept after its match date
+
+
+def served_rows_path(league: str) -> Path:
+    """The last row each fixture was served as, kept until the match has been
+    played and the row can be put next to the one the models are then trained
+    on (health_check.check_served_vs_trained). It lives beside the served file,
+    so whatever redirects that file redirects this one."""
+    return upcoming_features_path(league).with_name(f"served_rows_{league}.parquet")
+
+
+def archive_served_rows(feats: pd.DataFrame, league: str, now) -> int:
+    """Keep the newest served row of every fixture; returns how many are held.
+
+    A fixture is rebuilt every day until it kicks off, so the row that stays is
+    the one the models last saw before the match. A row whose match date is
+    more than SERVED_ROWS_KEEP_DAYS old is dropped. Never fails the build.
+    """
+    try:
+        path = served_rows_path(league)
+        rows = feats.copy()
+        if path.exists():
+            held = pd.read_parquet(path)
+            rows = pd.concat([held[~held["match_id"].isin(set(rows["match_id"]))], rows], ignore_index=True)
+        oldest = pd.Timestamp(now).tz_localize(None) - pd.Timedelta(SERVED_ROWS_KEEP_DAYS, unit="D")
+        rows = rows[pd.to_datetime(rows["match_date"]) >= oldest].reset_index(drop=True)
+        tmp = path.with_name(path.name + ".tmp")
+        rows.to_parquet(tmp, index=False)
+        tmp.replace(path)
+        return len(rows)
+    except Exception:
+        log.exception("upcoming features: could not archive the served %s rows", league)
+        return 0
+
+
 def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10, now=None) -> dict:
     """Run the REAL 58-step feature pipeline over the next `horizon_days` of
     fixtures and persist one row per fixture to upcoming_features_{league}.parquet.
@@ -1938,7 +1964,9 @@ def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10, now=None) 
         feats.to_parquet(tmp, index=False)
         tmp.replace(out)
         written[league] = len(feats)
-        log.info("upcoming features: wrote %d %s rows -> %s", len(feats), league, out.name)
+        held = archive_served_rows(feats, league, now)
+        log.info("upcoming features: wrote %d %s rows -> %s (%d served rows held for comparison)",
+                 len(feats), league, out.name, held)
     return written
 
 
@@ -2200,16 +2228,9 @@ def _add_contextual_features(df: pd.DataFrame) -> pd.DataFrame:
     # Do NOT overwrite here; the proxy heuristic (matches_played < 38) fails for
     # returning teams like Sassuolo that have extensive historical data.
 
-    # 9. Nothing-to-play-for indicator (mid-table 8-14, late season >28)
-    if "home_league_position" in df.columns and "matchweek" in df.columns:
-        mw = pd.to_numeric(df["matchweek"], errors="coerce").fillna(19)
-        for prefix in ["home", "away"]:
-            pos_col = f"{prefix}_league_position"
-            if pos_col in df.columns:
-                pos = pd.to_numeric(df[pos_col], errors="coerce").fillna(10)
-                # Mid-table (8-14), late season (>28), not fighting for anything
-                df[f"{prefix}_nothing_to_play_for"] = ((pos >= 8) & (pos <= 14) & (mw >= 28)).astype(int)
-                added += 1
+    # 9. Nothing-to-play-for is written by creative_factors (from the table). A
+    # second version lived here behind a column name the frame never had
+    # (home_league_position), so it never ran.
 
     log.info("Added %d contextual timing/situation features", added)
     return df
@@ -2356,23 +2377,24 @@ def _add_derby_features(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _add_league_position_context(df: pd.DataFrame) -> pd.DataFrame:
-    """Add league position context features derived from standings data.
+    """Add the position zone of each side, derived from the standings.
 
     Columns added:
-      points_to_cl_zone    - Points gap to 4th place (positive = above, negative = below)
-      points_to_relegation - Points gap to 18th place (positive = safe margin)
       home_position_zone   - 1=title, 2=CL, 3=EL, 4=mid, 5=relegation
       away_position_zone   - same for away team
+
+    The points gaps to 4th and 18th place (``*_points_to_cl_zone``,
+    ``*_points_to_relegation``) are written by the standings step itself, from
+    the table. Until 2026-12-04 they were written here as a straight line
+    through the two sides' own (position, points), which is the gap only when
+    one of the two happens to be 4th or 18th.
     """
     for prefix in ("home", "away"):
         pos_col = f"{prefix}_league_pos"
-        pts_col = f"{prefix}_league_points"
-
-        if pos_col not in df.columns or pts_col not in df.columns:
+        if pos_col not in df.columns:
             continue
 
         pos = pd.to_numeric(df[pos_col], errors="coerce")
-        pts = pd.to_numeric(df[pts_col], errors="coerce")
 
         # Position zone classification
         zone = pd.Series(4, index=df.index)  # default: midtable
@@ -2382,44 +2404,7 @@ def _add_league_position_context(df: pd.DataFrame) -> pd.DataFrame:
         zone = zone.where(pos.isna() | (pos < 18), 5)  # relegation: 18-20
         df[f"{prefix}_position_zone"] = zone.where(pos.notna())
 
-    # Points gaps: compute actual point difference to 4th and 18th place
-    if "home_league_points" in df.columns and "home_league_pos" in df.columns:
-        home_pos = pd.to_numeric(df["home_league_pos"], errors="coerce")
-        away_pos = pd.to_numeric(df["away_league_pos"], errors="coerce")
-        home_pts = pd.to_numeric(df["home_league_points"], errors="coerce")
-        away_pts = pd.to_numeric(df["away_league_points"], errors="coerce")
-
-        pts_at_4 = pd.Series(np.nan, index=df.index)
-        pts_at_18 = pd.Series(np.nan, index=df.index)
-
-        for target_pos, pts_series in [(4, pts_at_4), (18, pts_at_18)]:
-            exact_home = home_pos == target_pos
-            pts_series[exact_home] = home_pts[exact_home]
-            exact_away = (~exact_home) & (away_pos == target_pos)
-            pts_series[exact_away] = away_pts[exact_away]
-            remaining = pts_series.isna() & home_pos.notna() & away_pos.notna()
-            if remaining.any():
-                pos_range = (away_pos[remaining] - home_pos[remaining]).replace(0, np.nan)
-                pts_per_pos = (away_pts[remaining] - home_pts[remaining]) / pos_range
-                pts_series[remaining] = home_pts[remaining] + pts_per_pos * (target_pos - home_pos[remaining])
-
-        for prefix in ("home", "away"):
-            pts = pd.to_numeric(df[f"{prefix}_league_points"], errors="coerce")
-            df[f"{prefix}_points_to_cl_zone"] = (pts - pts_at_4).round(1)
-            df[f"{prefix}_points_to_relegation"] = (pts - pts_at_18).round(1)
-
-    added = sum(
-        1
-        for c in [
-            "home_position_zone",
-            "away_position_zone",
-            "home_points_to_cl_zone",
-            "away_points_to_cl_zone",
-            "home_points_to_relegation",
-            "away_points_to_relegation",
-        ]
-        if c in df.columns
-    )
+    added = sum(1 for c in ("home_position_zone", "away_position_zone") if c in df.columns)
     log.info("Added %d league position context features", added)
     return df
 

@@ -212,6 +212,48 @@ def test_pipeline_values_survive_build_match_features(monkeypatch, tmp_path):
     assert fb.last_feature_source == "cache"
 
 
+@pytest.mark.skipif(not _FEATURES_PARQUET.exists(), reason="features parquet not present")
+def test_no_fresher_source_replaces_a_value_the_pipeline_row_has(monkeypatch, tmp_path):
+    """Every value of a pipeline-built row reaches the models, whatever else
+    the engine knows. Measured 2026-12-04 on the 19 served fixtures: the form
+    file's Elo replaced the frame's on 19 of 19 (elo_diff -262.9 -> -251.0),
+    the engine's own head-to-head on 15, its five-match form on 7. The older
+    test above passed all along: it passed no form file and looked only at a
+    list of prefixes."""
+    fb = eng.FeatureBuilder(league="serie_a")
+    monkeypatch.setattr(fb_mod, "upcoming_features_path", lambda league: tmp_path / "none.parquet")
+    assert fb.load_historical()
+    played = pd.read_parquet(_FEATURES_PARQUET)
+    # the frame keeps one of two identical columns, so which of these it has can change
+    contested = [c for c in ("home_elo", "away_elo", "elo_diff", "h2h_matches_played", "home_form_points_5",
+                             "home_league_pos") if c in played.columns]
+    assert {"home_elo", "away_elo", "h2h_matches_played", "home_league_pos"} <= set(contested)
+    played = played[played["season"] == played["season"].max()].dropna(subset=contested)
+    row = played.iloc[-1]
+    home, away, date = row["home_team"], row["away_team"], pd.Timestamp(row["match_date"])
+    fb._prebuilt = {(home, away, str(date.date())): row}
+    # every other source says something else, loudly
+    form = {"matchups": {f"{home} vs {away}": {
+        "home_form": {"elo": float(row["home_elo"]) + 55.0, "total_points": 15},
+        "away_form": {"elo": float(row["away_elo"]) - 55.0, "total_points": 0},
+    }}}
+    fb._standings_cache = {home: {"position": 20}, away: {"position": 1}}
+    monkeypatch.setattr(fb, "_get_h2h_features", lambda *a, **k: {
+        "h2h_matches_played": 99.0, "h2h_home_win_rate": 0.01, "h2h_draw_rate": 0.01,
+        "h2h_weighted_home_win_rate": 0.01, "h2h_goals_avg": 9.0,
+    })
+
+    out = fb.build_match_features(home, away, form_data=form, match_date=date).iloc[0]
+
+    assert fb.last_feature_source == "pipeline"
+    served = fb._prebuilt_row(home, away, date)
+    assert len(served) > 500
+    changed = [c for c, v in served.items() if not np.isclose(float(out[c]), v)]
+    assert changed == [], f"the engine replaced pipeline values: {changed[:10]}"
+    for col in contested:
+        assert out[col] == float(row[col])
+
+
 def test_build_upcoming_features_returns_only_the_fixture_rows(monkeypatch):
     """Exercises the whole function with the 58-step pipeline stubbed out —
     the tail that selects fixture rows out of the combined frame once referenced
@@ -233,3 +275,50 @@ def test_build_upcoming_features_returns_only_the_fixture_rows(monkeypatch):
     assert len(out) == 2
     assert sorted(out["match_id"]) == ["2026-09-04_Genoa_Como", "2026-09-05_Roma_Lazio"]
     assert out["home_score"].isna().all() and (out["home_elo"] == 1500.0).all()
+
+
+# ── the frame's column set follows from the code, not from the day's rows ──
+
+
+def _noisy_frame(n=3000, seed=0):
+    rng = np.random.default_rng(seed)
+    base = rng.normal(size=n)
+    return pd.DataFrame({
+        "form": base,
+        "form_rescaled": base * 3.0,                           # r = 1.0, not a copy
+        "form_nearly": base + rng.normal(scale=1e-3, size=n),  # r > 0.999, not a copy
+        "form_copy": base.copy(),
+        "name": ["x"] * n,
+    })
+
+
+def test_a_column_that_only_correlates_with_another_is_kept():
+    """The old rule dropped the later of two columns at |r| >= 0.999 on a 2,000-row
+    sample: home_form_points_5 left the frame between two builds of the same code."""
+    df = _noisy_frame()
+    assert df["form"].corr(df["form_nearly"]) > 0.999
+    assert fb_mod.identical_columns(df) == ["form_copy"]
+
+
+def test_a_copy_is_recognised_across_dtypes_and_blanks():
+    df = pd.DataFrame({
+        "shots": [3, 0, 7, 2],
+        "shots_float": [3.0, -0.0, 7.0, 2.0],            # int vs float, 0 vs -0.0
+        "xg": [0.4, np.nan, 1.1, np.nan],
+        "xg_again": [0.4, np.nan, 1.1, np.nan],          # same blanks
+        "xg_fuller": [0.4, 0.0, 1.1, np.nan],            # same where both are filled, one blank fewer
+    })
+    assert fb_mod.identical_columns(df) == ["shots_float", "xg_again"]
+
+
+def test_adding_rows_never_takes_a_column_away():
+    """The fixture rows are built from the played rows plus the unplayed ones. A
+    column the training frame keeps must survive that build: on 2026-12-04 the
+    training frame held odds_AvgH and the fixture rows held odds_PSH."""
+    played = _noisy_frame(seed=1)
+    kept_on_played = set(played.columns) - set(fb_mod.identical_columns(played))
+    fixtures = pd.DataFrame({c: [np.nan] * 19 for c in played.columns if c != "name"}).assign(name="x")
+    for extra in (fixtures, played.sample(500, random_state=3), _noisy_frame(n=40, seed=9)):
+        combined = pd.concat([played, extra], ignore_index=True)
+        kept = set(combined.columns) - set(fb_mod.identical_columns(combined))
+        assert kept_on_played <= kept

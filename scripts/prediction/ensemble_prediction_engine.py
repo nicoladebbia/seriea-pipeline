@@ -35,12 +35,15 @@ import pandas as pd
 
 class _NumpySafeEncoder(json.JSONEncoder):
     """JSON encoder that handles numpy types."""
+
     def default(self, obj):
         if isinstance(obj, (np.bool_, np.generic)):
             return obj.item()
         if isinstance(obj, np.ndarray):
             return obj.tolist()
         return super().default(obj)
+
+
 import sys
 
 from scipy.stats import poisson
@@ -53,6 +56,7 @@ from scripts.utils.match_timing import now_local, now_utc
 # Import formation analysis
 try:
     from features.formation_analysis import FormationDatabase
+
     FORMATION_AVAILABLE = True
 except ImportError:
     FORMATION_AVAILABLE = False
@@ -65,24 +69,28 @@ try:
         compute_late_goal_trend,
         compute_momentum_composite,
     )
+
     ENHANCED_MOMENTUM_AVAILABLE = True
 except ImportError:
     ENHANCED_MOMENTUM_AVAILABLE = False
 
 try:
     from features.market_intelligence import MarketIntelligence
+
     MARKET_INTELLIGENCE_AVAILABLE = True
 except ImportError:
     MARKET_INTELLIGENCE_AVAILABLE = False
 
 try:
     from features.enhanced_weather import get_enhanced_weather_features
+
     ENHANCED_WEATHER_AVAILABLE = True
 except ImportError:
     ENHANCED_WEATHER_AVAILABLE = False
 
 try:
     from features.sentiment_analysis import get_match_sentiment_features
+
     SENTIMENT_AVAILABLE = True
 except ImportError:
     SENTIMENT_AVAILABLE = False
@@ -105,6 +113,7 @@ try:
         CalibrationPipeline,
         list_strategies,
     )
+
     CALIBRATION_AVAILABLE = True
 except ImportError:
     CALIBRATION_AVAILABLE = False
@@ -116,6 +125,7 @@ try:
         append_to_ledger,
         extract_context_features,
     )
+
     CORRECTION_LAYER_AVAILABLE = True
 except ImportError:
     CORRECTION_LAYER_AVAILABLE = False
@@ -164,11 +174,11 @@ log = logging.getLogger(__name__)
 ML_CACHE_FALLBACK_SCALE = 0.5
 
 ENSEMBLE_WEIGHTS = {
-    "factor": 0.035,       # Market-anchored + situational factors
-    "xg": 0.124,           # xG + Poisson distribution
-    "ml": 0.605,           # ML classifier (no-odds CatBoost, 126 features)
-    "player_xg": 0.032,    # Player-level xG
-    "market": 0.205,       # Market-implied probabilities
+    "factor": 0.035,  # Market-anchored + situational factors
+    "xg": 0.124,  # xG + Poisson distribution
+    "ml": 0.605,  # ML classifier (no-odds CatBoost, 126 features)
+    "player_xg": 0.032,  # Player-level xG
+    "market": 0.205,  # Market-implied probabilities
 }
 # Phase 6 (Apr 26 2026) attempted to lift market weight 0.205→0.305 based on
 # an offline 2-component sweep showing +2.7pp accuracy. Reverted: the original
@@ -190,9 +200,9 @@ ENSEMBLE_WEIGHTS = {
 ENSEMBLE_WEIGHTS_WITH_DEEP = {
     "factor": 0.035,
     "xg": 0.124,
-    "ml": 0.605,           # 126-feature no-odds CatBoost
+    "ml": 0.605,  # 126-feature no-odds CatBoost
     "player_xg": 0.032,
-    "deep": 0.00,          # Disabled: insufficient data for deep learning
+    "deep": 0.00,  # Disabled: insufficient data for deep learning
     "market": 0.205,
 }
 
@@ -221,6 +231,7 @@ FALLBACK_WEIGHTS = {
 # =============================================================================
 # XG MODEL - Poisson-based predictions
 # =============================================================================
+
 
 class XGPredictor:
     """Predicts win probabilities using xG regression + Poisson distribution."""
@@ -335,7 +346,7 @@ class XGPredictor:
                 elif "roll_" in col:
                     feature_dict[col] = 0.0
                 elif "h2h_" in col:
-                    feature_dict[col] = 1/3 if "rate" in col else (3 if "matches" in col else 1)
+                    feature_dict[col] = 1 / 3 if "rate" in col else (3 if "matches" in col else 1)
                 elif "in_relegation" in col or "in_title" in col:
                     feature_dict[col] = 0
                 elif "stadium_capacity" in col:
@@ -412,6 +423,7 @@ class XGPredictor:
 # DRAW DETECTOR (binary draw vs non-draw, isotonic-calibrated)
 # =============================================================================
 
+
 class DrawDetector:
     """Binary draw detector that blends with the 3-class model's draw probability.
 
@@ -458,8 +470,7 @@ class DrawDetector:
                     self.BLEND_ALPHA = meta.get("blend_alpha", 0.32)
 
             self.loaded = True
-            log.info("Loaded draw detector (%d features, alpha=%.2f)",
-                     len(self.feature_names), self.BLEND_ALPHA)
+            log.info("Loaded draw detector (%d features, alpha=%.2f)", len(self.feature_names), self.BLEND_ALPHA)
             return True
 
         except Exception as e:
@@ -474,15 +485,18 @@ class DrawDetector:
         try:
             # The detector's own inputs: the trainer's definition, not a copy of it.
             from ml.draw_specialist import draw_detector_features
+
             features = draw_detector_features(features)
 
             missing = [f for f in self.feature_names if f not in features.columns]
             if missing:
                 # NaN, never 0.0: a zero is a measurement the row does not hold.
-                log.warning("Draw detector: %d input(s) absent from the served row (%s) — read as missing",
-                            len(missing), ", ".join(missing[:5]))
-                features = pd.concat(
-                    [features, pd.DataFrame(np.nan, index=features.index, columns=missing)], axis=1)
+                log.warning(
+                    "Draw detector: %d input(s) absent from the served row (%s) — read as missing",
+                    len(missing),
+                    ", ".join(missing[:5]),
+                )
+                features = pd.concat([features, pd.DataFrame(np.nan, index=features.index, columns=missing)], axis=1)
             X = features[self.feature_names]
 
             raw_prob = self.model.predict_proba(X)[0][1]
@@ -532,6 +546,7 @@ class DrawDetector:
 # EXTRA-COMPETITION CONGESTION (Coppa Italia + UCL + UEL)
 # =============================================================================
 
+
 class XCompLoader:
     """Load Coppa Italia + European competition timelines for congestion features.
 
@@ -543,13 +558,22 @@ class XCompLoader:
 
     # FotMob → our team name mapping (only mismatches)
     _NAME_MAP = {
-        'Chievo Verona': 'Chievo', 'Hellas Verona': 'Verona',
-        'Union Brescia': 'Brescia', 'Alma Juventus Fano': '_skip_',
-        'FC Empoli': 'Empoli', 'Parma Calcio 1913': 'Parma',
-        'Como 1907': 'Como', 'Spezia Calcio': 'Spezia', 'SPAL 2013': 'SPAL',
-        'AC Milan': 'Milan', 'FC Internazionale': 'Inter',
-        'Internazionale': 'Inter', 'Inter Milan': 'Inter',
-        'AS Roma': 'Roma', 'SS Lazio': 'Lazio', 'SSC Napoli': 'Napoli',
+        "Chievo Verona": "Chievo",
+        "Hellas Verona": "Verona",
+        "Union Brescia": "Brescia",
+        "Alma Juventus Fano": "_skip_",
+        "FC Empoli": "Empoli",
+        "Parma Calcio 1913": "Parma",
+        "Como 1907": "Como",
+        "Spezia Calcio": "Spezia",
+        "SPAL 2013": "SPAL",
+        "AC Milan": "Milan",
+        "FC Internazionale": "Inter",
+        "Internazionale": "Inter",
+        "Inter Milan": "Inter",
+        "AS Roma": "Roma",
+        "SS Lazio": "Lazio",
+        "SSC Napoli": "Napoli",
     }
 
     def __init__(self):
@@ -615,6 +639,7 @@ class XCompLoader:
 # META-LEARNER COMBINER (replaces fixed-weight blending)
 # =============================================================================
 
+
 class MetaLearnerCombiner:
     """Logistic regression meta-learner trained on sub-predictor outputs.
 
@@ -634,6 +659,7 @@ class MetaLearnerCombiner:
         """Load trained meta-learner + scaler."""
         try:
             import pickle
+
             path = MODELS_DIR / "universal" / "meta_learner.pkl"
             if not path.exists():
                 return False
@@ -670,11 +696,21 @@ class MetaLearnerCombiner:
             import numpy as np
 
             # Build feature vector: [ml_H, ml_D, ml_A, mkt_H, mkt_D, mkt_A, xg_H, xg_D, xg_A]
-            X = np.array([[
-                ml_probs["prob_H"], ml_probs["prob_D"], ml_probs["prob_A"],
-                market_probs["prob_H"], market_probs["prob_D"], market_probs["prob_A"],
-                xg_probs["prob_H"], xg_probs["prob_D"], xg_probs["prob_A"],
-            ]])
+            X = np.array(
+                [
+                    [
+                        ml_probs["prob_H"],
+                        ml_probs["prob_D"],
+                        ml_probs["prob_A"],
+                        market_probs["prob_H"],
+                        market_probs["prob_D"],
+                        market_probs["prob_A"],
+                        xg_probs["prob_H"],
+                        xg_probs["prob_D"],
+                        xg_probs["prob_A"],
+                    ]
+                ]
+            )
 
             X_scaled = self.scaler.transform(X)
             probs = self.model.predict_proba(X_scaled)[0]
@@ -693,6 +729,7 @@ class MetaLearnerCombiner:
 # =============================================================================
 # ML CLASSIFIER
 # =============================================================================
+
 
 class MLClassifier:
     """Multi-model ensemble classifier for match outcome prediction.
@@ -769,17 +806,24 @@ class MLClassifier:
                 if cal_path.exists():
                     try:
                         import pickle
+
                         with open(cal_path, "rb") as f:
                             self._calibrators = pickle.load(f)
-                        log.info("Loaded no-odds CatBoost (%d features) + calibration — independent ML signal",
-                                 len(self.feature_names))
+                        log.info(
+                            "Loaded no-odds CatBoost (%d features) + calibration — independent ML signal",
+                            len(self.feature_names),
+                        )
                     except Exception as cal_e:
                         log.warning("Failed to load calibrators: %s", cal_e)
-                        log.info("Loaded no-odds CatBoost (%d features, uncalibrated) — independent ML signal",
-                                 len(self.feature_names))
+                        log.info(
+                            "Loaded no-odds CatBoost (%d features, uncalibrated) — independent ML signal",
+                            len(self.feature_names),
+                        )
                 else:
-                    log.info("Loaded no-odds CatBoost (%d features, no calibration) — independent ML signal",
-                             len(self.feature_names))
+                    log.info(
+                        "Loaded no-odds CatBoost (%d features, no calibration) — independent ML signal",
+                        len(self.feature_names),
+                    )
                 return True
         except Exception as e:
             log.info("No-odds model not available (%s), trying ensemble", e)
@@ -787,15 +831,18 @@ class MLClassifier:
         # Priority 2: Multi-model ensemble (XGB + LGB + CB with blend weights)
         try:
             from ml.ensemble import WeightedAverageEnsemble
+
             ens = WeightedAverageEnsemble.load("universal")
             ens.blend_calibrator = None
             self.ensemble = ens
             self.use_ensemble = True
             self.feature_names = ens.feature_names
             self.loaded = True
-            log.info("Loaded multi-model ensemble (%d features, weights: %s)",
-                     len(self.feature_names),
-                     ", ".join(f"{mt}={w:.3f}" for mt, w in zip(ens.model_order, ens.weights)))
+            log.info(
+                "Loaded multi-model ensemble (%d features, weights: %s)",
+                len(self.feature_names),
+                ", ".join(f"{mt}={w:.3f}" for mt, w in zip(ens.model_order, ens.weights)),
+            )
             return True
         except Exception as e:
             log.info("Ensemble not available (%s), falling back to single CatBoost", e)
@@ -826,8 +873,7 @@ class MLClassifier:
                     self.feature_names = meta.get("feature_names", [])
 
             self.loaded = True
-            log.info(f"Loaded single CatBoost from {model_path.name} "
-                     f"with {len(self.feature_names)} features")
+            log.info(f"Loaded single CatBoost from {model_path.name} with {len(self.feature_names)} features")
             return True
 
         except Exception as e:
@@ -847,14 +893,14 @@ class MLClassifier:
         # Priority 1: Multi-model ensemble
         try:
             from ml.ensemble import WeightedAverageEnsemble
+
             ens = WeightedAverageEnsemble.load(self.league)
             ens.blend_calibrator = None
             self.ensemble = ens
             self.use_ensemble = True
             self.feature_names = ens.feature_names
             self.loaded = True
-            log.info("Loaded %s multi-model ensemble (%d features)",
-                     self.league, len(self.feature_names))
+            log.info("Loaded %s multi-model ensemble (%d features)", self.league, len(self.feature_names))
             return True
         except Exception as e:
             log.info("%s ensemble not available (%s), trying CatBoost", self.league, e)
@@ -873,9 +919,7 @@ class MLClassifier:
                     log.warning("No CatBoost model found in %s", model_dir)
                     return False
                 latest_path = cbm_files[0]
-                meta_path = latest_path.with_name(
-                    latest_path.name.replace(".cbm", "_metadata.json")
-                )
+                meta_path = latest_path.with_name(latest_path.name.replace(".cbm", "_metadata.json"))
 
             self.model = CatBoostClassifier()
             self.model.load_model(str(latest_path))
@@ -887,8 +931,7 @@ class MLClassifier:
                     self.feature_names = meta.get("feature_names", [])
 
             self.loaded = True
-            log.info("Loaded %s CatBoost from %s (%d features)",
-                     self.league, latest_path.name, len(self.feature_names))
+            log.info("Loaded %s CatBoost from %s (%d features)", self.league, latest_path.name, len(self.feature_names))
             return True
 
         except Exception as e:
@@ -901,7 +944,7 @@ class MLClassifier:
         Uses features.parquet (the same data used for training) to compute
         column means. Cached after first call.
         """
-        if hasattr(self, '_train_means_cache'):
+        if hasattr(self, "_train_means_cache"):
             return self._train_means_cache
 
         self._train_means_cache = {}
@@ -910,6 +953,7 @@ class MLClassifier:
             if features_path.exists() and self.feature_names:
                 import pandas as _pd
                 import pyarrow.parquet as _pq
+
                 # Get available columns from parquet schema (no data read)
                 schema = _pq.read_schema(features_path)
                 available_cols = set(schema.names)
@@ -959,10 +1003,7 @@ class MLClassifier:
             # Calibration maps raw CatBoost outputs to true probabilities using
             # per-class isotonic regression fitted on OOF predictions.
             if self._calibrators:
-                cal_proba = np.array([
-                    self._calibrators[cls].predict([proba[cls]])[0]
-                    for cls in range(3)
-                ])
+                cal_proba = np.array([self._calibrators[cls].predict([proba[cls]])[0] for cls in range(3)])
                 cal_total = cal_proba.sum()
                 if cal_total > 0:
                     proba = cal_proba / cal_total
@@ -994,9 +1035,17 @@ class MLClassifier:
         # During training, these are set to 1 if ANY column in the group has data.
         # Without this, the model sees 0.0 at prediction time and thinks "no data".
         gk_cols = [c for c in features.columns if "_gk_" in c or "psxg" in c.lower()]
-        shot_cols = [c for c in features.columns if ("_shot_" in c and "quality" not in c.lower()) or "_avg_xg_per_shot" in c]
-        odds_cols = [c for c in features.columns if any(c.startswith(p) or c.endswith(p.rstrip("_")) for p in
-                     ["B365", "BW", "IW", "PS", "WH", "VC", "odds_", "implied_prob_", "overround"])]
+        shot_cols = [
+            c for c in features.columns if ("_shot_" in c and "quality" not in c.lower()) or "_avg_xg_per_shot" in c
+        ]
+        odds_cols = [
+            c
+            for c in features.columns
+            if any(
+                c.startswith(p) or c.endswith(p.rstrip("_"))
+                for p in ["B365", "BW", "IW", "PS", "WH", "VC", "odds_", "implied_prob_", "overround"]
+            )
+        ]
 
         features["_has_gk_data"] = int(bool(gk_cols) and not features[gk_cols].isna().all(axis=1).all())
         features["_has_shot_data"] = int(bool(shot_cols) and not features[shot_cols].isna().all(axis=1).all())
@@ -1008,7 +1057,8 @@ class MLClassifier:
         if missing:
             log.warning(
                 "ML classifier: %d/%d features missing, filling with defaults: %s",
-                len(missing), len(self.feature_names),
+                len(missing),
+                len(self.feature_names),
                 missing[:10] if len(missing) <= 10 else f"{missing[:5]}... ({len(missing)} total)",
             )
 
@@ -1021,7 +1071,7 @@ class MLClassifier:
         for col in missing:
             if "h2h_" in col:
                 if "rate" in col:
-                    X[col] = 1/3  # Uninformative prior
+                    X[col] = 1 / 3  # Uninformative prior
                 else:
                     X[col] = 0
             elif "elo" in col:
@@ -1033,8 +1083,12 @@ class MLClassifier:
         nan_count = X.isna().sum().sum()
         if nan_count > 0:
             nan_cols = X.columns[X.isna().any()].tolist()
-            log.info("ML classifier: %d NaN values in %d columns, filling with %d training means",
-                     nan_count, len(nan_cols), len(train_means))
+            log.info(
+                "ML classifier: %d NaN values in %d columns, filling with %d training means",
+                nan_count,
+                len(nan_cols),
+                len(train_means),
+            )
 
         X = X[self.feature_names]
         # Fill remaining NaN with training means (not 0.0)
@@ -1059,15 +1113,16 @@ class MLClassifier:
             if qpath.exists():
                 try:
                     data = json.loads(qpath.read_text())
-                    if (data.get("source_mtime") == src_mtime
-                            and set(self.feature_names)
-                            <= set(data.get("quantiles", {}))):
+                    if data.get("source_mtime") == src_mtime and set(self.feature_names) <= set(
+                        data.get("quantiles", {})
+                    ):
                         self._train_quantiles_cache = data["quantiles"]
                         return self._train_quantiles_cache
                 except (OSError, ValueError):
                     pass
             import pandas as _pd
             import pyarrow.parquet as _pq
+
             schema = _pq.read_schema(features_path)
             available = set(schema.names)
             cols = [c for c in self.feature_names if c in available]
@@ -1081,14 +1136,17 @@ class MLClassifier:
             for col in cols:
                 s = _pd.to_numeric(df[col], errors="coerce").dropna()
                 if len(s) >= 100:
-                    quantiles[col] = [float(s.quantile(0.005)),
-                                      float(s.quantile(0.995))]
-            atomic_write_json(qpath, {
-                "source_mtime": src_mtime,
-                "built_at": datetime.now(timezone.utc).isoformat(),
-                "n_features": len(quantiles),
-                "quantiles": quantiles,
-            }, indent=None)
+                    quantiles[col] = [float(s.quantile(0.005)), float(s.quantile(0.995))]
+            atomic_write_json(
+                qpath,
+                {
+                    "source_mtime": src_mtime,
+                    "built_at": datetime.now(timezone.utc).isoformat(),
+                    "n_features": len(quantiles),
+                    "quantiles": quantiles,
+                },
+                indent=None,
+            )
             self._train_quantiles_cache = quantiles
             log.info("ML classifier: built %d training quantile bands", len(quantiles))
         except Exception as e:
@@ -1126,8 +1184,8 @@ class MLClassifier:
             return None
         try:
             from catboost import Pool
-            arr = np.asarray(self.model.get_feature_importance(
-                type="ShapValues", data=Pool(self._last_X)))
+
+            arr = np.asarray(self.model.get_feature_importance(type="ShapValues", data=Pool(self._last_X)))
             if arr.ndim == 3:
                 cls = int(np.argmax(self.model.predict_proba(self._last_X)[0]))
                 row = arr[0, cls, :-1]
@@ -1136,11 +1194,18 @@ class MLClassifier:
                 row, cls_label = arr[0, :-1], None
             names = list(self._last_X.columns)
             top = np.argsort(-np.abs(row))[:5]
-            return {"class": cls_label,
-                    "drivers": [{"feature": names[i],
-                                 "value": round(float(self._last_X.iloc[0, i]), 4),
-                                 "shap": round(float(row[i]), 4)}
-                                for i in top if abs(row[i]) > 1e-9]}
+            return {
+                "class": cls_label,
+                "drivers": [
+                    {
+                        "feature": names[i],
+                        "value": round(float(self._last_X.iloc[0, i]), 4),
+                        "shap": round(float(row[i]), 4),
+                    }
+                    for i in top
+                    if abs(row[i]) > 1e-9
+                ],
+            }
         except Exception as e:
             log.debug("SHAP explain failed: %s", e)
             return None
@@ -1149,6 +1214,7 @@ class MLClassifier:
 # =============================================================================
 # PLAYER XG PREDICTOR - Lineup-based predictions
 # =============================================================================
+
 
 class PlayerXGPredictor:
     """Predicts match outcomes using player-level xG data."""
@@ -1288,6 +1354,7 @@ class PlayerXGPredictor:
 # FEATURE BUILDER - Build features for upcoming matches
 # =============================================================================
 
+
 class FeatureBuilder:
     """Build features for upcoming matches from historical data."""
 
@@ -1339,6 +1406,7 @@ class FeatureBuilder:
         self.last_feature_source = "cache"
         try:
             from features.build import upcoming_features_path
+
             path = upcoming_features_path(self.league or "serie_a")
             if not path.exists():
                 log.info("No pre-built upcoming feature rows at %s — cache fallback", path.name)
@@ -1347,17 +1415,36 @@ class FeatureBuilder:
             for _, r in rows.iterrows():
                 key = (str(r["home_team"]), str(r["away_team"]), str(pd.Timestamp(r["match_date"]).date()))
                 self._prebuilt[key] = r
-            log.info("Loaded %d pre-built upcoming feature rows (%s, %s)", len(self._prebuilt), path.name,
-                     pd.Timestamp(path.stat().st_mtime, unit="s").strftime("%Y-%m-%d %H:%M"))
+            log.info(
+                "Loaded %d pre-built upcoming feature rows (%s, %s)",
+                len(self._prebuilt),
+                path.name,
+                pd.Timestamp(path.stat().st_mtime, unit="s").strftime("%Y-%m-%d %H:%M"),
+            )
         except Exception as e:
             log.warning("Could not load pre-built upcoming rows: %s", e)
 
     # identity / target / bookkeeping columns of a feature row — never features
-    _PREBUILT_SKIP = frozenset({
-        "match_id", "home_team", "away_team", "match_date", "season", "league",
-        "league_name", "home_score", "away_score", "result", "built_at",
-        "sofascore_id", "fbref_id", "understat_id", "referee", "venue",
-    })
+    _PREBUILT_SKIP = frozenset(
+        {
+            "match_id",
+            "home_team",
+            "away_team",
+            "match_date",
+            "season",
+            "league",
+            "league_name",
+            "home_score",
+            "away_score",
+            "result",
+            "built_at",
+            "sofascore_id",
+            "fbref_id",
+            "understat_id",
+            "referee",
+            "venue",
+        }
+    )
 
     def _prebuilt_row(self, home_team: str, away_team: str, match_date) -> Optional[Dict]:
         if not getattr(self, "_prebuilt", None) or match_date is None:
@@ -1408,14 +1495,23 @@ class FeatureBuilder:
     # Non-prefixed columns that the model uses and must be cached from
     # the most recent match row (they are match-level, not team-level).
     _MATCH_LEVEL_PREFIXES = (
-        "odds_", "pinnacle_", "market_", "sharp_soft_",
-        "ah_line", "h2h_", "manager_h2h_",
-        "home_prob_", "away_prob_", "draw_prob_",
-        "weather_", "travel_distance",
+        "odds_",
+        "pinnacle_",
+        "market_",
+        "sharp_soft_",
+        "ah_line",
+        "h2h_",
+        "manager_h2h_",
+        "home_prob_",
+        "away_prob_",
+        "draw_prob_",
+        "weather_",
+        "travel_distance",
         "line_vel_",
         # League-context features: slowly-moving expanding averages — the
         # latest played row's value IS the correct value for the next fixture.
-        "league_", "matchweek_avg_goals",
+        "league_",
+        "matchweek_avg_goals",
     )
 
     # Matchup-specific features that must NOT be cached from a random
@@ -1423,12 +1519,23 @@ class FeatureBuilder:
     # features when stale.  Fresh values come from odds injection or are
     # computed per-matchup.
     _EXCLUDE_FROM_CACHE = {
-        "home_prob_best", "draw_prob_best", "away_prob_best",
-        "market_home_prob", "market_draw_prob", "market_away_prob",
-        "pinnacle_home_prob", "pinnacle_draw_prob", "pinnacle_away_prob",
-        "market_goal_total", "market_ou_over_prob", "market_ou_under_prob",
-        "pinnacle_ou_over_prob", "pinnacle_ou_under_prob",
-        "sharp_soft_home_div", "sharp_soft_draw_div", "sharp_soft_away_div",
+        "home_prob_best",
+        "draw_prob_best",
+        "away_prob_best",
+        "market_home_prob",
+        "market_draw_prob",
+        "market_away_prob",
+        "pinnacle_home_prob",
+        "pinnacle_draw_prob",
+        "pinnacle_away_prob",
+        "market_goal_total",
+        "market_ou_over_prob",
+        "market_ou_under_prob",
+        "pinnacle_ou_over_prob",
+        "pinnacle_ou_under_prob",
+        "sharp_soft_home_div",
+        "sharp_soft_draw_div",
+        "sharp_soft_away_div",
         "sharp_soft_ou_div",
     }
 
@@ -1475,7 +1582,9 @@ class FeatureBuilder:
     # Suffixes of team-prefixed columns that are matchup-specific and must
     # NOT be cached from a previous match (they depend on the opponent).
     _TEAM_EXCLUDE_SUFFIXES = (
-        "prob_best", "prob_pinnacle", "prob_market",
+        "prob_best",
+        "prob_pinnacle",
+        "prob_market",
     )
 
     def _extract_team_features(self, row: pd.Series, side: str) -> Dict:
@@ -1491,14 +1600,16 @@ class FeatureBuilder:
 
         for col in row.index:
             if col.startswith(prefix) and pd.notna(row[col]):
-                key = col[len(prefix):]  # Strip prefix
+                key = col[len(prefix) :]  # Strip prefix
                 if any(key.startswith(s) or key == s for s in self._TEAM_EXCLUDE_SUFFIXES):
                     continue
                 features[key] = row[col]
 
         return features
 
-    def build_match_features(self, home_team: str, away_team: str, form_data: Dict = None, match_date=None) -> pd.DataFrame:
+    def build_match_features(
+        self, home_team: str, away_team: str, form_data: Dict = None, match_date=None
+    ) -> pd.DataFrame:
         """Build feature row for an upcoming match."""
         if self.df is None:
             if not self.load_historical():
@@ -1511,7 +1622,7 @@ class FeatureBuilder:
         # model was trained on but the team cache doesn't capture.
         # They'll be overridden by fresh data (odds injection, H2H computation)
         # later in the pipeline.
-        if hasattr(self, '_latest_match_features'):
+        if hasattr(self, "_latest_match_features"):
             features.update(self._latest_match_features)
 
         # Prefer the pipeline-built row for this exact fixture; the team cache
@@ -1675,7 +1786,7 @@ class FeatureBuilder:
         # Pinnacle odds: fallback from B365 or Max if not available.
         # Use float('nan') as final fallback — 0 is invalid for odds and would
         # corrupt interaction features. Tree models handle NaN natively.
-        _nan = float('nan')
+        _nan = float("nan")
         if "odds_PSH" not in features or pd.isna(features.get("odds_PSH")):
             features["odds_PSH"] = features.get("odds_B365H", features.get("odds_MaxH", _nan))
         if "odds_PSD" not in features or pd.isna(features.get("odds_PSD")):
@@ -1708,6 +1819,7 @@ class FeatureBuilder:
         # Approximate temperature by month (°C) — from league registry
         try:
             from config.leagues import LEAGUE_REGISTRY
+
             _lcfg = LEAGUE_REGISTRY.get(self.league)
             _temp = _lcfg.avg_monthly_temps[month - 1] if _lcfg and _lcfg.avg_monthly_temps else 12
         except Exception:
@@ -1717,9 +1829,16 @@ class FeatureBuilder:
         features.setdefault("weather_wind_direction_10m_dominant", 200)
 
         # Line velocity features — 0 = no odds movement (65% coverage in training)
-        for lv_col in ["line_vel_pin_home", "line_vel_pin_draw", "line_vel_pin_away",
-                        "line_vel_mkt_home", "line_vel_mkt_draw", "line_vel_mkt_away",
-                        "line_vel_ou_over", "line_vel_ou_under"]:
+        for lv_col in [
+            "line_vel_pin_home",
+            "line_vel_pin_draw",
+            "line_vel_pin_away",
+            "line_vel_mkt_home",
+            "line_vel_mkt_draw",
+            "line_vel_mkt_away",
+            "line_vel_ou_over",
+            "line_vel_ou_under",
+        ]:
             features.setdefault(lv_col, 0.0)
 
         # rolling_goals_diff: home_roll_5_goals_scored - away_roll_5_goals_scored
@@ -1759,10 +1878,10 @@ class FeatureBuilder:
         psh = features.get("odds_PSH", features.get("odds_B365H", 2.5))
         psd = features.get("odds_PSD", features.get("odds_B365D", 3.3))
         psa = features.get("odds_PSA", features.get("odds_B365A", 3.0))
-        pin_total = (1/psh + 1/psd + 1/psa) if psh and psd and psa else 1.0
-        features.setdefault("pinnacle_home_prob", round(1/psh / pin_total, 4) if psh else 0.33)
-        features.setdefault("pinnacle_away_prob", round(1/psa / pin_total, 4) if psa else 0.33)
-        features.setdefault("draw_prob_best", round(1/psd / pin_total, 4) if psd else 0.28)
+        pin_total = (1 / psh + 1 / psd + 1 / psa) if psh and psd and psa else 1.0
+        features.setdefault("pinnacle_home_prob", round(1 / psh / pin_total, 4) if psh else 0.33)
+        features.setdefault("pinnacle_away_prob", round(1 / psa / pin_total, 4) if psa else 0.33)
+        features.setdefault("draw_prob_best", round(1 / psd / pin_total, 4) if psd else 0.28)
 
         # goal_total_vs_xg: market O/U line minus rolling xG total (mirrors build.py Step 18)
         # market_goal_total isn't available at prediction time (not in parquet).
@@ -1774,7 +1893,7 @@ class FeatureBuilder:
         features.setdefault("promoted_derby", 0)
 
         # season_phase: 1=early, 2=mid-early, 3=mid, 4=mid-late, 5=late
-        _month_to_phase = {8:1, 9:1, 10:2, 11:2, 12:3, 1:3, 2:4, 3:4, 4:5, 5:5, 6:5, 7:1}
+        _month_to_phase = {8: 1, 9: 1, 10: 2, 11: 2, 12: 3, 1: 3, 2: 4, 3: 4, 4: 5, 5: 5, 6: 5, 7: 1}
         features.setdefault("season_phase", _month_to_phase.get(ref_date.month, 3))
 
         # day_of_week: 0=Mon ... 6=Sun (training mean ~4.9 = Sat/Sun heavy)
@@ -1782,8 +1901,10 @@ class FeatureBuilder:
 
         # attack_defense_mismatch: ratio-based (mirrors build.py Step 10)
         # home_attack/away_defense - away_attack/home_defense
-        features.setdefault("attack_defense_mismatch",
-                            round(home_attack / max(away_defense, 0.1) - away_attack / max(home_defense, 0.1), 3))
+        features.setdefault(
+            "attack_defense_mismatch",
+            round(home_attack / max(away_defense, 0.1) - away_attack / max(home_defense, 0.1), 3),
+        )
 
         # rest_x_close_elo: rest advantage × closeness of Elo (interaction)
         # MUST use binary gate (|elo_diff| < 50) to match training in build.py:1783-1784
@@ -1794,16 +1915,15 @@ class FeatureBuilder:
         # altitude_diff: home stadium altitude - away stadium altitude (meters)
         try:
             from features.venue import get_altitude_difference
+
             features.setdefault("altitude_diff", get_altitude_difference(home_team, away_team))
         except Exception as e:
             log.debug("Altitude diff unavailable: %s", e)
             features.setdefault("altitude_diff", 0.0)
 
         # rolling_gd_diff: goal difference differential (home GD - away GD)
-        h_gd = (features.get("home_roll_5_goals_scored", 1.3) -
-                features.get("home_roll_5_goals_conceded", 1.1))
-        a_gd = (features.get("away_roll_5_goals_scored", 1.1) -
-                features.get("away_roll_5_goals_conceded", 1.3))
+        h_gd = features.get("home_roll_5_goals_scored", 1.3) - features.get("home_roll_5_goals_conceded", 1.1)
+        a_gd = features.get("away_roll_5_goals_scored", 1.1) - features.get("away_roll_5_goals_conceded", 1.3)
         features.setdefault("rolling_gd_diff", round(h_gd - a_gd, 4))
 
         # formation_total_advantage: 0 = the pairing has gone as the league has
@@ -1821,8 +1941,9 @@ class FeatureBuilder:
         a_dis = float(features.get("away_squad_disruption", 0) or 0)
         h_mgr_new = 1.0 if features.get("home_manager_is_new") else 0.0
         a_mgr_new = 1.0 if features.get("away_manager_is_new") else 0.0
-        features.setdefault("combined_disruption",
-                            round((h_inj - a_inj) + (h_dis - a_dis) + (h_mgr_new - a_mgr_new) * 0.3, 3))
+        features.setdefault(
+            "combined_disruption", round((h_inj - a_inj) + (h_dis - a_dis) + (h_mgr_new - a_mgr_new) * 0.3, 3)
+        )
 
         # congestion_asymmetry: rest days differential (mirrors creative_factors.py)
         # Training uses home_rest_days - away_rest_days, NOT congestion_index
@@ -1835,33 +1956,58 @@ class FeatureBuilder:
         features.setdefault("new_mgr_x_home", round(float(h_mgr_new) * features.get("elo_diff", 0) * -0.1, 3))
 
         # Captain features — 0 = no data / neutral signal (matches training fillna)
-        for cap_col in ["home_captain_played", "away_captain_played",
-                         "home_captain_consistency", "away_captain_consistency",
-                         "home_captain_effect", "away_captain_effect"]:
+        for cap_col in [
+            "home_captain_played",
+            "away_captain_played",
+            "home_captain_consistency",
+            "away_captain_consistency",
+            "home_captain_effect",
+            "away_captain_effect",
+        ]:
             features.setdefault(cap_col, 0.0)
 
         # Card/goal timing features — 0 = no data / neutral signal
-        for ct_col in ["home_ct_early_sub_r5", "home_ct_first_sub_min_r5",
-                        "home_ct_goals_first_15_rate", "home_ct_goals_last_15_rate",
-                        "home_ct_total_goals_conceded_r5", "home_ct_cards_before_30_r5",
-                        "away_ct_cards_before_30_r5", "away_ct_total_goals_scored_r5",
-                        "away_ct_conceded_last_15_rate", "away_ct_early_sub_r5",
-                        "away_ct_goals_first_15_rate"]:
+        for ct_col in [
+            "home_ct_early_sub_r5",
+            "home_ct_first_sub_min_r5",
+            "home_ct_goals_first_15_rate",
+            "home_ct_goals_last_15_rate",
+            "home_ct_total_goals_conceded_r5",
+            "home_ct_cards_before_30_r5",
+            "away_ct_cards_before_30_r5",
+            "away_ct_total_goals_scored_r5",
+            "away_ct_conceded_last_15_rate",
+            "away_ct_early_sub_r5",
+            "away_ct_goals_first_15_rate",
+        ]:
             features.setdefault(ct_col, 0.0)
 
         # Referee features — defaults when no referee is assigned.
         # Overridden in predict() if a referee name is known.
-        for ref_col in ["ref_avg_yellows", "ref_avg_reds", "ref_avg_fouls",
-                         "ref_avg_penalties", "ref_matches_officiated",
-                         "ref_strictness_score", "ref_home_bias",
-                         "ref_home_cards_bias", "ref_avg_total_goals",
-                         "ref_avg_xg", "ref_xg_vs_league",
-                         "ref_strictness_trend", "ref_big_match_card_modifier",
-                         "ref_home_team_cards", "ref_away_team_cards",
-                         "ref_vs_home_team_bias", "ref_vs_away_team_bias",
-                         # 4 features from referee_assignments (comprehensive_markets)
-                         "ref_matches", "ref_avg_yellows_given",
-                         "ref_avg_reds_given", "ref_total_cards_mean"]:
+        for ref_col in [
+            "ref_avg_yellows",
+            "ref_avg_reds",
+            "ref_avg_fouls",
+            "ref_avg_penalties",
+            "ref_matches_officiated",
+            "ref_strictness_score",
+            "ref_home_bias",
+            "ref_home_cards_bias",
+            "ref_avg_total_goals",
+            "ref_avg_xg",
+            "ref_xg_vs_league",
+            "ref_strictness_trend",
+            "ref_big_match_card_modifier",
+            "ref_home_team_cards",
+            "ref_away_team_cards",
+            "ref_vs_home_team_bias",
+            "ref_vs_away_team_bias",
+            # 4 features from referee_assignments (comprehensive_markets)
+            "ref_matches",
+            "ref_avg_yellows_given",
+            "ref_avg_reds_given",
+            "ref_total_cards_mean",
+        ]:
             features.setdefault(ref_col, 0.0)
 
         # --- Compute matchup-specific derived features (mirrors the exact
@@ -1880,6 +2026,16 @@ class FeatureBuilder:
                 features.setdefault(_k, _v)
         else:
             features.update(_inter)
+
+        # The pipeline's row is the row the models were trained on. Everything
+        # above may fill what it lacks; nothing above may replace a value it
+        # has. Measured 2026-12-04 on the 19 served fixtures: this function
+        # handed the models its own Elo (current_form.json, a second
+        # implementation: elo_diff -262.9 became -251.0) on 19 of 19, its own
+        # head-to-head (ten meetings where the frame counts seven) on 15 and
+        # its own five-match form on 7, in place of the pipeline's values.
+        if prebuilt is not None:
+            features.update(prebuilt)
 
         return pd.DataFrame([features])
 
@@ -1908,9 +2064,7 @@ class FeatureBuilder:
                     ctx["matchweek_avg_goals"] = float(cur_total.mean())
             if "matchweek" in self.df.columns and "season" in self.df.columns:
                 cur = self.df["season"].max()
-                mw = pd.to_numeric(
-                    self.df.loc[self.df["season"] == cur, "matchweek"],
-                    errors="coerce").dropna()
+                mw = pd.to_numeric(self.df.loc[self.df["season"] == cur, "matchweek"], errors="coerce").dropna()
                 ctx["next_matchweek"] = float(mw.max()) + 1 if len(mw) else 1.0
         except Exception as e:
             log.debug("League context unavailable: %s", e)
@@ -1926,18 +2080,22 @@ class FeatureBuilder:
         returned: fresher upstream values (odds injection, real weather) win.
         """
         import math
+
         out: Dict = {}
 
         def put(key, value):
-            if key not in f and value is not None and not (
-                    isinstance(value, float) and math.isnan(value)):
+            if key not in f and value is not None and not (isinstance(value, float) and math.isnan(value)):
                 out[key] = value
 
         # --- Elo-form blend (features/derived.py _add_elo_enhancements) ---
-        h_elo = f.get("home_elo");  h_elo = 1500.0 if h_elo is None or pd.isna(h_elo) else float(h_elo)
-        a_elo = f.get("away_elo");  a_elo = 1500.0 if a_elo is None or pd.isna(a_elo) else float(a_elo)
-        h_f5 = f.get("home_form_points_5"); h_f5 = 7.5 if h_f5 is None or pd.isna(h_f5) else float(h_f5)
-        a_f5 = f.get("away_form_points_5"); a_f5 = 7.5 if a_f5 is None or pd.isna(a_f5) else float(a_f5)
+        h_elo = f.get("home_elo")
+        h_elo = 1500.0 if h_elo is None or pd.isna(h_elo) else float(h_elo)
+        a_elo = f.get("away_elo")
+        a_elo = 1500.0 if a_elo is None or pd.isna(a_elo) else float(a_elo)
+        h_f5 = f.get("home_form_points_5")
+        h_f5 = 7.5 if h_f5 is None or pd.isna(h_f5) else float(h_f5)
+        a_f5 = f.get("away_form_points_5")
+        a_f5 = 7.5 if a_f5 is None or pd.isna(a_f5) else float(a_f5)
         h_blend = round(0.75 * h_elo + 0.25 * (1400 + (h_f5 / 15.0) * 200), 1)
         a_blend = round(0.75 * a_elo + 0.25 * (1400 + (a_f5 / 15.0) * 200), 1)
         put("elo_form_blend_diff", round(h_blend - a_blend, 1))
@@ -1967,13 +2125,15 @@ class FeatureBuilder:
         # --- Interactions (features/build.py _add_interaction_features) ---
         atk_diff = f.get("attack_strength_diff", 0) or 0
         form_diff = (f.get("home_form_points_5", 0) or 0) - (f.get("away_form_points_5", 0) or 0)
-        put("attack_form_alignment", round(float(atk_diff) * form_diff / 10, 3))    # build.py:2437
+        put("attack_form_alignment", round(float(atk_diff) * form_diff / 10, 3))  # build.py:2437
         elo_diff = f.get("elo_diff", 0) or 0
-        put("form_elo_signal", round(form_diff * float(elo_diff) / 100, 3))          # build.py:2458
+        put("form_elo_signal", round(form_diff * float(elo_diff) / 100, 3))  # build.py:2458
 
         # --- Draw-convergence (build.py _add_league_draw_features) ---
-        h_atk = f.get("home_attack_strength"); a_atk = f.get("away_attack_strength")
-        h_def = f.get("home_defense_strength"); a_def = f.get("away_defense_strength")
+        h_atk = f.get("home_attack_strength")
+        a_atk = f.get("away_attack_strength")
+        h_def = f.get("home_defense_strength")
+        a_def = f.get("away_defense_strength")
         if h_def is not None and a_def is not None and pd.notna(h_def) and pd.notna(a_def):
             put("both_defenses_strong", min(float(h_def), float(a_def)))
         if h_atk is not None and a_atk is not None and pd.notna(h_atk) and pd.notna(a_atk):
@@ -1985,8 +2145,10 @@ class FeatureBuilder:
         put("defense_mismatch_score", round(_a_atk / max(_h_def, 0.1), 3))
 
         # btts_probability_naive (goal_features.py:123,134 — rates rounded 4, product rounded 4)
-        h_gs = f.get("home_roll_5_goals_scored"); h_gs = 1.0 if h_gs is None or pd.isna(h_gs) else float(h_gs)
-        a_gs = f.get("away_roll_5_goals_scored"); a_gs = 1.0 if a_gs is None or pd.isna(a_gs) else float(a_gs)
+        h_gs = f.get("home_roll_5_goals_scored")
+        h_gs = 1.0 if h_gs is None or pd.isna(h_gs) else float(h_gs)
+        a_gs = f.get("away_roll_5_goals_scored")
+        a_gs = 1.0 if a_gs is None or pd.isna(a_gs) else float(a_gs)
         h_rate = round(1 - math.exp(-h_gs), 4)
         a_rate = round(1 - math.exp(-a_gs), 4)
         put("btts_probability_naive", round(h_rate * a_rate, 4))
@@ -1994,6 +2156,7 @@ class FeatureBuilder:
         # --- Poisson expectancy (features/derived.py _add_poisson_expectancy) ---
         try:
             from scipy.stats import poisson as _poisson
+
             LEAGUE_AVG_GOALS = 1.35
             p_h_atk = 1.0 if h_atk is None or pd.isna(h_atk) else float(h_atk)
             p_a_atk = 1.0 if a_atk is None or pd.isna(a_atk) else float(a_atk)
@@ -2004,7 +2167,7 @@ class FeatureBuilder:
             put("poisson_home_xg", round(hxg, 3))
             put("poisson_away_xg", round(axg, 3))
             prob_H = prob_D = prob_A = 0.0
-            for i in range(8):                       # max_goals=7, matches training
+            for i in range(8):  # max_goals=7, matches training
                 p_i = _poisson.pmf(i, hxg)
                 for j in range(8):
                     joint = p_i * _poisson.pmf(j, axg)
@@ -2022,23 +2185,22 @@ class FeatureBuilder:
             raxg = out.get("poisson_away_xg", f.get("poisson_away_xg", round(axg, 3)))
             total_xg = float(rhxg) + float(raxg)
             for line in (1.5, 2.5, 3.5):
-                put(f"poisson_over_{str(line).replace('.', '_')}",
-                    round(1 - _poisson.cdf(int(line), total_xg), 4))
-            put("poisson_btts",
-                round((1 - _poisson.pmf(0, float(rhxg))) * (1 - _poisson.pmf(0, float(raxg))), 4))
+                put(f"poisson_over_{str(line).replace('.', '_')}", round(1 - _poisson.cdf(int(line), total_xg), 4))
+            put("poisson_btts", round((1 - _poisson.pmf(0, float(rhxg))) * (1 - _poisson.pmf(0, float(raxg))), 4))
         except Exception as e:
             log.debug("Poisson expectancy unavailable: %s", e)
 
         # --- League context (exact expanding values from played history) ---
         ctx = self._league_context()
         if "league_avg_goals" in ctx:
-            out["league_avg_goals"] = ctx["league_avg_goals"]      # exact > carried
+            out["league_avg_goals"] = ctx["league_avg_goals"]  # exact > carried
         if "matchweek_avg_goals" in ctx:
             out["matchweek_avg_goals"] = ctx["matchweek_avg_goals"]
 
         # is_run_in (build.py:2099: mw >= round(max_mw * 0.79))
         try:
             from config.leagues import get_matchweeks
+
             mw = ctx.get("next_matchweek")
             if mw is not None:
                 put("is_run_in", int(mw >= round(get_matchweeks(self.league) * 0.79)))
@@ -2050,7 +2212,7 @@ class FeatureBuilder:
         put("elo_xg_signal", round((float(elo_diff) / 100) * float(us_xg_diff), 3))
 
         # Static-era / rare-context flags — 0 is the correct modern default
-        put("is_no_crowd_match", 0)            # COVID-era flag, 0 since 2021
+        put("is_no_crowd_match", 0)  # COVID-era flag, 0 since 2021
         put("derby_home_advantage_boost", 0.0)  # non-derby default
 
         # promoted_vs_established (features/creative_factors.py:256)
@@ -2125,9 +2287,9 @@ class FeatureBuilder:
         b365h = f.get("odds_B365H", 2.5) or 2.5
         b365d = f.get("odds_B365D", 3.3) or 3.3
         b365a = f.get("odds_B365A", 3.0) or 3.0
-        inv_sum = 1/max(b365h, 1.01) + 1/max(b365d, 1.01) + 1/max(b365a, 1.01)
-        out.setdefault("implied_draw_prob", round((1/max(b365d, 1.01)) / inv_sum, 4))
-        out.setdefault("implied_home_prob", round((1/max(b365h, 1.01)) / inv_sum, 4))
+        inv_sum = 1 / max(b365h, 1.01) + 1 / max(b365d, 1.01) + 1 / max(b365a, 1.01)
+        out.setdefault("implied_draw_prob", round((1 / max(b365d, 1.01)) / inv_sum, 4))
+        out.setdefault("implied_home_prob", round((1 / max(b365h, 1.01)) / inv_sum, 4))
         out.setdefault("odds_overround", round(inv_sum - 1, 4))
 
         # Elo × attack interaction (importance: 1.13)
@@ -2150,7 +2312,7 @@ class FeatureBuilder:
 
         # B365 vs Pinnacle disagreement (importance: 0.99)
         pin_away = f.get("pinnacle_away_prob", 0.33) or 0.33
-        out.setdefault("b365_pin_disagreement", round(abs(1/max(b365h, 1.01) - (1 - pin_away)), 4))
+        out.setdefault("b365_pin_disagreement", round(abs(1 / max(b365h, 1.01) - (1 - pin_away)), 4))
 
         # Goals per shot × defense (importance: 0.67)
         gps = f.get("home_goals_per_shot_roll_5", 0.1) or 0.1
@@ -2171,7 +2333,7 @@ class FeatureBuilder:
         out.setdefault("formation_flex_diff", round(h_flex - a_flex, 4))
 
         # Elo squared (non-linear elo effect) (importance: 0.28)
-        out.setdefault("elo_diff_sq", round(elo_diff ** 2 * (1 if elo_diff >= 0 else -1), 1))
+        out.setdefault("elo_diff_sq", round(elo_diff**2 * (1 if elo_diff >= 0 else -1), 1))
 
         # Congestion differential (importance: 0.09)
         h_cong = f.get("home_congestion_5", 0) or 0
@@ -2202,9 +2364,8 @@ class FeatureBuilder:
             "h2h_over25_rate": None,
         }
 
-        pair_mask = (
-            ((self.df["home_team"] == home_team) & (self.df["away_team"] == away_team)) |
-            ((self.df["home_team"] == away_team) & (self.df["away_team"] == home_team))
+        pair_mask = ((self.df["home_team"] == home_team) & (self.df["away_team"] == away_team)) | (
+            (self.df["home_team"] == away_team) & (self.df["away_team"] == home_team)
         )
 
         # Filter to only matches BEFORE the target date (prevent temporal leakage)
@@ -2279,7 +2440,7 @@ class FeatureBuilder:
 
         # Weighted: exponential decay (most recent matches weighted more)
         if match_outcomes:
-            weights = [0.9 ** i for i in range(len(match_outcomes))]
+            weights = [0.9**i for i in range(len(match_outcomes))]
             weighted_wins = sum(w for w, r in zip(weights, match_outcomes) if r == 1)
             weighted_rate = weighted_wins / sum(weights)
         else:
@@ -2349,8 +2510,12 @@ class FeatureBuilder:
         contextual["away_form_trend"] = away_form_3 / 3 - away_form_5 / 5 if away_form_5 > 0 else 0
 
         # Clean sheet signals
-        contextual["home_clean_sheet_signal"] = features.get("home_clean_sheet_rate", 0.3) * (1 - features.get("away_scoring_rate", 0.7))
-        contextual["away_clean_sheet_signal"] = features.get("away_clean_sheet_rate", 0.25) * (1 - features.get("home_scoring_rate", 0.75))
+        contextual["home_clean_sheet_signal"] = features.get("home_clean_sheet_rate", 0.3) * (
+            1 - features.get("away_scoring_rate", 0.7)
+        )
+        contextual["away_clean_sheet_signal"] = features.get("away_clean_sheet_rate", 0.25) * (
+            1 - features.get("home_scoring_rate", 0.75)
+        )
 
         # Recent big win (proxy from goal difference in form)
         home_gd = features.get("home_roll_3_goals_scored", 4) - features.get("home_roll_3_goals_conceded", 3)
@@ -2365,6 +2530,7 @@ class FeatureBuilder:
 # OVER/UNDER ML PREDICTOR
 # =============================================================================
 
+
 class OverUnderPredictor:
     """Loads and runs dedicated O/U CatBoost binary classifiers.
 
@@ -2373,7 +2539,7 @@ class OverUnderPredictor:
     """
 
     def __init__(self):
-        self.models: Dict[float, Any] = {}   # line -> CatBoostClassifier
+        self.models: Dict[float, Any] = {}  # line -> CatBoostClassifier
         self.feature_names: Dict[float, list] = {}  # line -> feature list
         self.loaded = False
 
@@ -2404,7 +2570,8 @@ class OverUnderPredictor:
                     self.feature_names[line] = meta.get("feature_names", [])
                     log.info(
                         "Loaded O/U %.1f model (%d features, CV ll=%.4f)",
-                        line, len(self.feature_names[line]),
+                        line,
+                        len(self.feature_names[line]),
                         meta.get("cv_metrics", {}).get("overall_log_loss", 0),
                     )
                 except Exception as e:
@@ -2458,11 +2625,17 @@ class OverUnderPredictor:
 # ENSEMBLE PREDICTOR
 # =============================================================================
 
+
 class EnsemblePredictor:
     """Combines Factor, xG, ML, and Player-level predictions."""
 
-    def __init__(self, weights: Dict[str, float] = None, strategy: str = "default",
-                 live_mode: bool = True, league: str = "serie_a"):
+    def __init__(
+        self,
+        weights: Dict[str, float] = None,
+        strategy: str = "default",
+        live_mode: bool = True,
+        league: str = "serie_a",
+    ):
         self.strategy = strategy
         self.league = league
         # live_mode=True logs predictions to the ledger for rolling corrections.
@@ -2540,8 +2713,7 @@ class EnsemblePredictor:
                 data = json.load(f)
             w = data.get("weights", {})
             if set(w) != set(ENSEMBLE_WEIGHTS):
-                log.warning("Ledger weights keys %s != expected %s, ignoring",
-                            sorted(w), sorted(ENSEMBLE_WEIGHTS))
+                log.warning("Ledger weights keys %s != expected %s, ignoring", sorted(w), sorted(ENSEMBLE_WEIGHTS))
                 return None
             vals = list(w.values())
             if not all(isinstance(v, (int, float)) and 0.0 <= v <= 0.95 for v in vals):
@@ -2550,8 +2722,12 @@ class EnsemblePredictor:
             if abs(sum(vals) - 1.0) > 0.01:
                 log.warning("Ledger weights sum to %.3f, ignoring", sum(vals))
                 return None
-            log.info("Loaded ledger-refit ensemble weights (n=%s, fitted %s): %s",
-                     data.get("n_settled", "?"), data.get("fitted_at", "?"), w)
+            log.info(
+                "Loaded ledger-refit ensemble weights (n=%s, fitted %s): %s",
+                data.get("n_settled", "?"),
+                data.get("fitted_at", "?"),
+                w,
+            )
             return dict(w)
         except Exception as e:
             log.debug("Could not load ledger weights: %s", e)
@@ -2571,8 +2747,7 @@ class EnsemblePredictor:
             with open(weights_path) as f:
                 data = json.load(f)
             if data.get("status") != "active":
-                log.info("Feedback weights status=%s, using hardcoded weights",
-                         data.get("status", "unknown"))
+                log.info("Feedback weights status=%s, using hardcoded weights", data.get("status", "unknown"))
                 return None
             optimized = data.get("optimized_weights", {})
             if not optimized:
@@ -2582,8 +2757,7 @@ class EnsemblePredictor:
             if abs(total - 1.0) > 0.05:
                 log.warning("Optimized weights sum to %.3f (expected ~1.0), ignoring", total)
                 return None
-            log.info("Loaded feedback-optimized weights (n_settled=%d): %s",
-                     data.get("n_settled", 0), optimized)
+            log.info("Loaded feedback-optimized weights (n_settled=%d): %s", data.get("n_settled", 0), optimized)
             return optimized
         except Exception as e:
             log.debug("Could not load optimized weights: %s", e)
@@ -2602,10 +2776,13 @@ class EnsemblePredictor:
         if not DEEP_LEARNING_AVAILABLE:
             log.warning(
                 "Deep method has weight %.2f but PyTorch is not installed (optional extra: "
-                "uv pip install -e '.[deep]') - method unavailable, the others carry on", weight)
+                "uv pip install -e '.[deep]') - method unavailable, the others carry on",
+                weight,
+            )
             return False
         try:
             from models.deep_learning import TORCH_AVAILABLE, DeepPredictor
+
             self.deep_predictor = DeepPredictor()
             if self.deep_predictor.load():
                 self.available_methods.append("deep")
@@ -2744,14 +2921,15 @@ class EnsemblePredictor:
                 self.correction_layer = CorrectionLayer()
                 if self.correction_layer.load():
                     self.phase4_features.append("correction_layer")
-                    log.info("Correction layer loaded (static=%s, rolling_buckets=%d)",
-                             self.correction_layer.static.is_fitted,
-                             len(self.correction_layer.rolling.buckets))
+                    log.info(
+                        "Correction layer loaded (static=%s, rolling_buckets=%d)",
+                        self.correction_layer.static.is_fitted,
+                        len(self.correction_layer.rolling.buckets),
+                    )
                     # Disable LiveBiasCorrector when correction layer is active
                     # to avoid double correction. Setting _loaded=True prevents re-load,
                     # _corrections=None makes active→False and correct()→passthrough.
-                    if (self.calibration_pipeline and
-                            hasattr(self.calibration_pipeline, 'live_bias')):
+                    if self.calibration_pipeline and hasattr(self.calibration_pipeline, "live_bias"):
                         lbc = self.calibration_pipeline.live_bias
                         lbc._loaded = True
                         lbc._corrections = None
@@ -2813,16 +2991,20 @@ class EnsemblePredictor:
                 home, away, form_data, match_date=match.get("date")
             )
             self._ml_weight_scale = (
-                1.0 if getattr(self.feature_builder, "last_feature_source", "cache") == "pipeline"
+                1.0
+                if getattr(self.feature_builder, "last_feature_source", "cache") == "pipeline"
                 else ML_CACHE_FALLBACK_SCALE
             )
             if match_features is not None:
-                match_features = self._inject_odds_into_features(match_features, home, away, match_date=match.get("date"))
+                match_features = self._inject_odds_into_features(
+                    match_features, home, away, match_date=match.get("date")
+                )
                 # Inject computed referee features (same 17 features as training)
                 referee_name = match.get("referee", "")
                 if referee_name:
                     try:
                         from scripts.prediction.referee_integration import get_referee_features_for_prediction
+
                         ref_feats = get_referee_features_for_prediction(referee_name, home, away)
                         for feat_name, feat_val in ref_feats.items():
                             match_features[feat_name] = feat_val
@@ -2891,9 +3073,7 @@ class EnsemblePredictor:
 
         # 4. PLAYER XG PREDICTION
         if "player_xg" in self.available_methods:
-            player_result = self.player_xg_predictor.predict(
-                home, away, confirmed_lineups=confirmed_lineups
-            )
+            player_result = self.player_xg_predictor.predict(home, away, confirmed_lineups=confirmed_lineups)
             if player_result:
                 predictions["player_xg"] = {
                     "prob_H": player_result["prob_H"],
@@ -2905,9 +3085,7 @@ class EnsemblePredictor:
                     "home_lineup_xg": player_result["home_lineup_xg"],
                     "away_lineup_xg": player_result["away_lineup_xg"],
                 }
-                component_probs["lineup_source"] = player_result.get(
-                    "lineup_source", "predicted"
-                )
+                component_probs["lineup_source"] = player_result.get("lineup_source", "predicted")
 
         # 5. DEEP LEARNING PREDICTION (Phase 5)
         if "deep" in self.available_methods and self.deep_predictor:
@@ -3009,7 +3187,10 @@ class EnsemblePredictor:
         lesson_away_xg = xg_details.get("away_xg", 1.1)
 
         # Determine preliminary prediction for confidence_shift matching
-        if ensemble_probs["prob_H"] >= ensemble_probs["prob_D"] and ensemble_probs["prob_H"] >= ensemble_probs["prob_A"]:
+        if (
+            ensemble_probs["prob_H"] >= ensemble_probs["prob_D"]
+            and ensemble_probs["prob_H"] >= ensemble_probs["prob_A"]
+        ):
             pre_predicted = "HOME"
         elif ensemble_probs["prob_A"] >= ensemble_probs["prob_D"]:
             pre_predicted = "AWAY"
@@ -3026,18 +3207,20 @@ class EnsemblePredictor:
         lessons_shadow = None
         if self._lessons_data:
             try:
-                _shadow_base = {k: ensemble_probs[k]
-                                for k in ("prob_H", "prob_D", "prob_A")}
+                _shadow_base = {k: ensemble_probs[k] for k in ("prob_H", "prob_D", "prob_A")}
                 _shadow_probs, lessons_applied = self._apply_lessons(
-                    dict(_shadow_base), home, away, pre_predicted,
-                    lesson_home_xg, lesson_away_xg,
+                    dict(_shadow_base),
+                    home,
+                    away,
+                    pre_predicted,
+                    lesson_home_xg,
+                    lesson_away_xg,
                     match_key=f"{match.get('date', '')}_{home}_{away}",
                 )
                 if lessons_applied:
                     lessons_shadow = {
                         "base": {k: round(float(v), 4) for k, v in _shadow_base.items()},
-                        "adjusted": {k: round(float(_shadow_probs[k]), 4)
-                                     for k in ("prob_H", "prob_D", "prob_A")},
+                        "adjusted": {k: round(float(_shadow_probs[k]), 4) for k in ("prob_H", "prob_D", "prob_A")},
                         "ids": lessons_applied,
                     }
             except Exception as e:
@@ -3072,7 +3255,10 @@ class EnsemblePredictor:
             max_prob = calibrated_result["confidence"]
             draw_analysis = calibrated_result.get("draw_analysis")
         else:
-            if ensemble_probs["prob_H"] >= ensemble_probs["prob_D"] and ensemble_probs["prob_H"] >= ensemble_probs["prob_A"]:
+            if (
+                ensemble_probs["prob_H"] >= ensemble_probs["prob_D"]
+                and ensemble_probs["prob_H"] >= ensemble_probs["prob_A"]
+            ):
                 predicted = "HOME"
             elif ensemble_probs["prob_A"] >= ensemble_probs["prob_D"]:
                 predicted = "AWAY"
@@ -3128,9 +3314,15 @@ class EnsemblePredictor:
                     md = row["match_date"] if "match_date" in row.index else ""
                     match_date_str = str(md)[:10] if md else ""
                 append_to_ledger(
-                    home, away, match_date_str,
-                    ensemble_probs["prob_H"], ensemble_probs["prob_D"], ensemble_probs["prob_A"],
-                    predicted, max_prob, correction_deltas,
+                    home,
+                    away,
+                    match_date_str,
+                    ensemble_probs["prob_H"],
+                    ensemble_probs["prob_D"],
+                    ensemble_probs["prob_A"],
+                    predicted,
+                    max_prob,
+                    correction_deltas,
                 )
             except Exception as e:
                 log.debug("Prediction ledger write failed: %s", e)
@@ -3224,6 +3416,7 @@ class EnsemblePredictor:
         # Detect market anomalies (cup matches, corrupted data)
         try:
             from scripts.data.odds_fetcher import detect_market_anomaly
+
             if self.league == "serie_a":
                 odds_path = DATA_DIR / "upcoming" / "odds_full.json"
             else:
@@ -3244,6 +3437,7 @@ class EnsemblePredictor:
         # Add market intelligence from aggregated signals
         try:
             from features.market_intelligence import get_match_intelligence
+
             intel = get_match_intelligence(f"{home} vs {away}")
             if intel and intel.get("signals_available", 0) > 0:
                 result["market_intelligence"] = {
@@ -3280,7 +3474,9 @@ class EnsemblePredictor:
                 "rest_advantage": float(mf.get("rest_advantage", 0)) if pd.notna(mf.get("rest_advantage")) else None,
                 "home_post_intl_break": bool(mf.get("home_post_intl_break", 0)),
                 "away_post_intl_break": bool(mf.get("away_post_intl_break", 0)),
-                "congestion_asymmetry": float(mf.get("congestion_asymmetry", 0)) if pd.notna(mf.get("congestion_asymmetry")) else None,
+                "congestion_asymmetry": float(mf.get("congestion_asymmetry", 0))
+                if pd.notna(mf.get("congestion_asymmetry"))
+                else None,
             }
 
         # Phase 4: Add market intelligence
@@ -3310,12 +3506,8 @@ class EnsemblePredictor:
             try:
                 if self.feature_builder.df is not None:
                     match_date = pd.Timestamp.now()
-                    home_momentum = compute_big_win_momentum(
-                        self.feature_builder.df, home, match_date
-                    )
-                    away_momentum = compute_big_win_momentum(
-                        self.feature_builder.df, away, match_date
-                    )
+                    home_momentum = compute_big_win_momentum(self.feature_builder.df, home, match_date)
+                    away_momentum = compute_big_win_momentum(self.feature_builder.df, away, match_date)
                     result["momentum_analysis"] = {
                         "home_big_win_recency": round(home_momentum["big_win_recency"], 2),
                         "away_big_win_recency": round(away_momentum["big_win_recency"], 2),
@@ -3339,7 +3531,8 @@ class EnsemblePredictor:
                 away_results = matchup.get("away_form", {}).get("form_string", "")
 
                 sentiment = get_match_sentiment_features(
-                    home, away,
+                    home,
+                    away,
                     home_position=home_pos,
                     away_position=away_pos,
                     home_results=list(home_results),
@@ -3362,18 +3555,20 @@ class EnsemblePredictor:
     # Max (best across all), Avg (market average).
     _BOOKMAKER_TO_PREFIX = {
         "Pinnacle": "PS",
-        "888sport": "B365",        # Closest proxy for Bet365 (same parent company)
-        "Bet365": "B365",          # Direct match if available
+        "888sport": "B365",  # Closest proxy for Bet365 (same parent company)
+        "Bet365": "B365",  # Direct match if available
         "William Hill": "WH",
         "Betway": "BW",
         "Betfair Sportsbook": "BFD",
-        "Betfair": "BFE",          # Betfair Exchange
+        "Betfair": "BFE",  # Betfair Exchange
         "Ladbrokes": "LB",
         "Unibet (UK)": "UN",
         "Coral": "CL",
     }
 
-    def _inject_odds_into_features(self, features: pd.DataFrame, home: str, away: str, match_date: str | None = None) -> pd.DataFrame:
+    def _inject_odds_into_features(
+        self, features: pd.DataFrame, home: str, away: str, match_date: str | None = None
+    ) -> pd.DataFrame:
         """Inject current market odds into feature DataFrame.
 
         Reads per-bookmaker data from odds_bookmakers.json and maps each
@@ -3508,7 +3703,7 @@ class EnsemblePredictor:
                 d_val = features[d_col].iloc[0] if len(features) else 0
                 a_val = features[a_col].iloc[0] if len(features) else 0
                 if h_val > 1 and d_val > 1 and a_val > 1:
-                    raw_h, raw_d, raw_a = 1/h_val, 1/d_val, 1/a_val
+                    raw_h, raw_d, raw_a = 1 / h_val, 1 / d_val, 1 / a_val
                     total = raw_h + raw_d + raw_a
                     if total > 0:
                         features[f"{prob_prefix}_home_prob"] = round(raw_h / total, 4)
@@ -3560,7 +3755,9 @@ class EnsemblePredictor:
 
         # Pre-step: derive pinnacle_draw_prob from home+away if missing
         # (must happen BEFORE coalescing *_prob_best, which reads pinnacle_draw_prob)
-        if "pinnacle_draw_prob" not in features.columns or pd.isna(features["pinnacle_draw_prob"].iloc[0] if "pinnacle_draw_prob" in features.columns else None):
+        if "pinnacle_draw_prob" not in features.columns or pd.isna(
+            features["pinnacle_draw_prob"].iloc[0] if "pinnacle_draw_prob" in features.columns else None
+        ):
             if "pinnacle_home_prob" in features.columns and "pinnacle_away_prob" in features.columns:
                 pin_h = features["pinnacle_home_prob"].iloc[0]
                 pin_a = features["pinnacle_away_prob"].iloc[0]
@@ -3650,13 +3847,12 @@ class EnsemblePredictor:
             new_cols = {}
 
             # Generic diff: scan home_ss_r5_*/home_ss_shot_r5_* → diff_ss_r5_*/diff_ss_shot_r5_*
-            for prefix, diff_prefix in [("home_ss_r5_", "diff_ss_r5_"),
-                                        ("home_ss_shot_r5_", "diff_ss_shot_r5_")]:
+            for prefix, diff_prefix in [("home_ss_r5_", "diff_ss_r5_"), ("home_ss_shot_r5_", "diff_ss_shot_r5_")]:
                 away_prefix = prefix.replace("home_", "away_")
                 for col in list(features.columns):
                     if not col.startswith(prefix):
                         continue
-                    suffix = col[len(prefix):]
+                    suffix = col[len(prefix) :]
                     diff_col = f"{diff_prefix}{suffix}"
                     a_col = f"{away_prefix}{suffix}"
                     if diff_col in features.columns or a_col not in features.columns:
@@ -3689,9 +3885,7 @@ class EnsemblePredictor:
                 if pin_h is not None and pin_a is not None:
                     try:
                         if not pd.isna(pin_h) and not pd.isna(pin_a):
-                            new_cols["pinnacle_draw_prob"] = round(
-                                max(0, 1.0 - float(pin_h) - float(pin_a)), 4
-                            )
+                            new_cols["pinnacle_draw_prob"] = round(max(0, 1.0 - float(pin_h) - float(pin_a)), 4)
                     except (TypeError, ValueError) as e:
                         log.debug(f"Failed to derive Pinnacle draw prob: {e}")
 
@@ -3702,8 +3896,8 @@ class EnsemblePredictor:
             _league_avg_goals = 2.67  # fallback
             _league_draw_rate = 0.27
             _league_home_win_rate = 0.43
-            _fb = getattr(self, 'feature_builder', None)
-            _fb_df = getattr(_fb, 'df', None) if _fb else None
+            _fb = getattr(self, "feature_builder", None)
+            _fb_df = getattr(_fb, "df", None) if _fb else None
             if _fb_df is not None and len(_fb_df) > 0:
                 try:
                     _latest = _fb_df
@@ -3740,7 +3934,9 @@ class EnsemblePredictor:
                 h_m = row.get("home_roll_3_points", 0) or 0
                 a_m = row.get("away_roll_3_points", 0) or 0
                 try:
-                    new_cols["momentum_diff"] = float(h_m) - float(a_m) if not pd.isna(h_m) and not pd.isna(a_m) else 0.0
+                    new_cols["momentum_diff"] = (
+                        float(h_m) - float(a_m) if not pd.isna(h_m) and not pd.isna(a_m) else 0.0
+                    )
                 except (TypeError, ValueError):
                     new_cols["momentum_diff"] = 0.0
 
@@ -3750,13 +3946,18 @@ class EnsemblePredictor:
             except Exception:
                 _md = now_local()
             _CAL_DEFAULTS = {
-                "kickoff_hour": 15, "is_night_match": 0, "is_evening_kickoff": 0,
+                "kickoff_hour": 15,
+                "is_night_match": 0,
+                "is_evening_kickoff": 0,
                 "is_weekend": float(_md.weekday() >= 5),
-                "is_december": float(_md.month == 12), "is_may": float(_md.month == 5),
-                "is_january": float(_md.month == 1), "is_august": float(_md.month == 8),
+                "is_december": float(_md.month == 12),
+                "is_may": float(_md.month == 5),
+                "is_january": float(_md.month == 1),
+                "is_august": float(_md.month == 8),
                 # Training uses matchweek >= 33 (build.py:1443); MW33 ≈ mid-April
                 "is_late_season": float(_md.month == 5 or (_md.month == 4 and _md.day >= 15)),
-                "is_early_kickoff": 0, "is_monday_night": 0,
+                "is_early_kickoff": 0,
+                "is_monday_night": 0,
             }
             for col, val in _CAL_DEFAULTS.items():
                 if col not in features.columns:
@@ -3887,10 +4088,7 @@ class EnsemblePredictor:
 
         matches = odds_data.get("matches", odds_data)
         if isinstance(matches, list):
-            matches = {
-                m.get("match", f"{m.get('home_team', '?')} vs {m.get('away_team', '?')}"): m
-                for m in matches
-            }
+            matches = {m.get("match", f"{m.get('home_team', '?')} vs {m.get('away_team', '?')}"): m for m in matches}
 
         for match_key, match_data in matches.items():
             h2h = match_data.get("h2h", {})
@@ -4096,10 +4294,8 @@ class EnsemblePredictor:
         # --- META-LEARNER PATH (preferred when all 3 core predictors available) ---
         # Ablation-validated: v1+meta(C=0.5)+db=1.06+pT=1.00 → LL=0.9675
         # Beats fixed-weight (0.9694) by -0.0019 and market (0.9714) by -0.0039
-        if (self.meta_learner.loaded
-                and "ml" in predictions and "market" in predictions and "xg" in predictions):
-            meta_result = self.meta_learner.combine(
-                predictions["ml"], predictions["market"], predictions["xg"])
+        if self.meta_learner.loaded and "ml" in predictions and "market" in predictions and "xg" in predictions:
+            meta_result = self.meta_learner.combine(predictions["ml"], predictions["market"], predictions["xg"])
             if meta_result is not None:
                 prob_H = meta_result["prob_H"]
                 prob_D = meta_result["prob_D"]
@@ -4110,10 +4306,13 @@ class EnsemblePredictor:
                 # weather, and player availability insights.
                 secondary_weight = 0.0
                 sec_H, sec_D, sec_A = 0.0, 0.0, 0.0
+
                 def _probs_valid(d):
                     """Check all prob values are finite floats (not None/NaN)."""
-                    return all(isinstance(d.get(k), (int, float)) and not np.isnan(d[k])
-                               for k in ("prob_H", "prob_D", "prob_A"))
+                    return all(
+                        isinstance(d.get(k), (int, float)) and not np.isnan(d[k])
+                        for k in ("prob_H", "prob_D", "prob_A")
+                    )
 
                 if "factor" in predictions and _probs_valid(predictions["factor"]):
                     f = predictions["factor"]
@@ -4145,15 +4344,19 @@ class EnsemblePredictor:
                 prob_D = max(0.001, min(0.999, prob_D))
                 prob_A = max(0.001, min(0.999, prob_A))
                 total = prob_H + prob_D + prob_A
-                prob_H, prob_D, prob_A = prob_H/total, prob_D/total, prob_A/total
+                prob_H, prob_D, prob_A = prob_H / total, prob_D / total, prob_A / total
 
                 # Capture betting probabilities AFTER draw boost + clip (same
                 # rationale as fixed-weight path — calibrated probs are best).
                 raw_H, raw_D, raw_A = prob_H, prob_D, prob_A
 
                 return {
-                    "prob_H": prob_H, "prob_D": prob_D, "prob_A": prob_A,
-                    "raw_prob_H": raw_H, "raw_prob_D": raw_D, "raw_prob_A": raw_A,
+                    "prob_H": prob_H,
+                    "prob_D": prob_D,
+                    "prob_A": prob_A,
+                    "raw_prob_H": raw_H,
+                    "raw_prob_D": raw_D,
+                    "raw_prob_A": raw_A,
                 }
 
         # --- FIXED-WEIGHT PATH (fallback) ---
@@ -4168,9 +4371,7 @@ class EnsemblePredictor:
                 other_total = sum(v for k, v in weights.items() if k != "player_xg")
                 if other_total > 0:
                     weights = {
-                        k: (target_w if k == "player_xg"
-                            else v - (v / other_total) * boost)
-                        for k, v in weights.items()
+                        k: (target_w if k == "player_xg" else v - (v / other_total) * boost) for k, v in weights.items()
                     }
                 log.info(f"Confirmed lineups: player_xg weight {old_w:.2f} → {target_w:.2f} (re-normalized)")
 
@@ -4214,7 +4415,7 @@ class EnsemblePredictor:
         else:
             # All methods returned NaN or had 0 weight — fall back to uniform
             log.error("All prediction methods failed or returned NaN, using uniform probs")
-            prob_H, prob_D, prob_A = 1/3, 1/3, 1/3
+            prob_H, prob_D, prob_A = 1 / 3, 1 / 3, 1 / 3
 
         # Draw boost REMOVED — was fighting post-ensemble temperature scaling.
         # Post-ensemble temperature scaling REMOVED — was distorting calibration.
@@ -4271,8 +4472,13 @@ class EnsemblePredictor:
         self._lessons_dirty = False
 
     def _apply_lessons(
-        self, probs: Dict, home: str, away: str, predicted: str,
-        home_xg: float = 1.3, away_xg: float = 1.1,
+        self,
+        probs: Dict,
+        home: str,
+        away: str,
+        predicted: str,
+        home_xg: float = 1.3,
+        away_xg: float = 1.1,
         match_key: str = "",
     ) -> tuple:
         """Apply persistent lessons to adjust probabilities.
@@ -4435,6 +4641,7 @@ class EnsemblePredictor:
 # MAIN PREDICTION PIPELINE
 # =============================================================================
 
+
 def _load_league_matches(league: str) -> List[Dict]:
     """Load UPCOMING matches for a given league, freshest source first.
 
@@ -4475,8 +4682,7 @@ def _load_league_matches(league: str) -> List[Dict]:
 
     raw = odds_data.get("matches", odds_data)
     if isinstance(raw, list):
-        items = [(m.get("match", f"{m.get('home_team','?')} vs {m.get('away_team','?')}"), m)
-                 for m in raw]
+        items = [(m.get("match", f"{m.get('home_team', '?')} vs {m.get('away_team', '?')}"), m) for m in raw]
     else:
         items = list(raw.items())
 
@@ -4488,22 +4694,25 @@ def _load_league_matches(league: str) -> List[Dict]:
         date_str = ct[:10] if ct else ""
         time_str = ct[11:16] if len(ct) >= 16 else ""
 
-        matches.append({
-            "match": f"{home} vs {away}",
-            "home_team": home,
-            "away_team": away,
-            "date": date_str,
-            "time": time_str,
-            "commence_time": ct,
-            "league": league,
-        })
+        matches.append(
+            {
+                "match": f"{home} vs {away}",
+                "home_team": home,
+                "away_team": away,
+                "date": date_str,
+                "time": time_str,
+                "commence_time": ct,
+                "league": league,
+            }
+        )
 
     kept = [m for m in matches if _is_future(m, now)]
     if len(kept) != len(matches):
         log.warning(
-            "%s odds fallback: %d/%d fixtures are in the past and were dropped "
-            "(the Odds API file is not advancing)",
-            league, len(matches) - len(kept), len(matches),
+            "%s odds fallback: %d/%d fixtures are in the past and were dropped (the Odds API file is not advancing)",
+            league,
+            len(matches) - len(kept),
+            len(matches),
         )
     return kept
 
@@ -4517,6 +4726,7 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
                 Default "serie_a" preserves backward compatibility.
     """
     from config.leagues import LEAGUE_REGISTRY
+
     league_display = LEAGUE_REGISTRY[league].name if league in LEAGUE_REGISTRY else league
     log.info("=" * 70)
     log.info("ENSEMBLE PREDICTION ENGINE — %s", league_display)
@@ -4536,9 +4746,12 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
     # THIS league's file and ride this league's betting gate downstream.
     foreign = [m for m in matches if m.get("league", league) != league]
     if foreign:
-        log.warning("Dropping %d fixture(s) tagged for a different league than %s: %s",
-                    len(foreign), league,
-                    sorted({m.get("league", "?") for m in foreign}))
+        log.warning(
+            "Dropping %d fixture(s) tagged for a different league than %s: %s",
+            len(foreign),
+            league,
+            sorted({m.get("league", "?") for m in foreign}),
+        )
         matches = [m for m in matches if m.get("league", league) == league]
     if not matches:
         log.error("No upcoming %s matches found!", league_display)
@@ -4586,6 +4799,7 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
     injury_map: Dict[str, list] = {}
     try:
         from scraper.injuries import get_current_injuries
+
         injuries_df = get_current_injuries()
         if not injuries_df.empty and "team" in injuries_df.columns:
             for _, row in injuries_df.iterrows():
@@ -4593,8 +4807,7 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
                 player = row.get("player_name", "")
                 if team and player:
                     injury_map.setdefault(team, []).append(player)
-            log.info(f"Loaded injuries for {len(injury_map)} teams "
-                     f"({sum(len(v) for v in injury_map.values())} total)")
+            log.info(f"Loaded injuries for {len(injury_map)} teams ({sum(len(v) for v in injury_map.values())} total)")
     except Exception as e:
         log.debug(f"No injury data available: {e}")
 
@@ -4607,7 +4820,7 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
         ensemble._load_lessons()
 
     for match in matches:
-        match_name = match.get("match", f"{match.get('home_team','?')} vs {match.get('away_team','?')}")
+        match_name = match.get("match", f"{match.get('home_team', '?')} vs {match.get('away_team', '?')}")
 
         # Get factor analysis
         try:
@@ -4619,9 +4832,7 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
         if use_ensemble:
             # Use ensemble — gracefully skip this match if it fails
             try:
-                pred = ensemble.predict(
-                    match, factors, form_data, confirmed_lineups=confirmed_lineups
-                )
+                pred = ensemble.predict(match, factors, form_data, confirmed_lineups=confirmed_lineups)
             except Exception as e:
                 log.error("Ensemble prediction FAILED for %s: %s — skipping match", match_name, e)
                 continue  # Skip this match, don't crash the entire batch
@@ -4679,9 +4890,12 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
                 pred["expected_goals"] = round(xg_details["home_xg"] + xg_details["away_xg"], 2)
                 pred["home_xg"] = round(xg_details["home_xg"], 2)
                 pred["away_xg"] = round(xg_details["away_xg"], 2)
-            elif (player_xg and player_xg.get("home_lineup_xg")
-                  and player_xg.get("away_lineup_xg")
-                  and player_xg["home_lineup_xg"] != player_xg["away_lineup_xg"]):
+            elif (
+                player_xg
+                and player_xg.get("home_lineup_xg")
+                and player_xg.get("away_lineup_xg")
+                and player_xg["home_lineup_xg"] != player_xg["away_lineup_xg"]
+            ):
                 # Only use player xG if values differ (not default fallbacks)
                 pred["home_xg"] = round(float(player_xg["home_lineup_xg"]), 2)
                 pred["away_xg"] = round(float(player_xg["away_lineup_xg"]), 2)
@@ -4691,6 +4905,7 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
                 # -ln(P(draw)) correlates with total goals; scale factor calibrated
                 # so that average P(draw)≈0.25 yields ~2.7 total goals (league avg)
                 import math as _math
+
                 _probs = pred.get("probabilities", {})
                 _ph = _probs.get("home", 0.4)
                 _pd = max(_probs.get("draw", 0.3), 0.05)
@@ -4710,26 +4925,15 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
             if home_injured or away_injured:
                 try:
                     from features.injury_impact import compute_injury_xg_adjustment
+
                     if home_injured:
-                        h_adj = compute_injury_xg_adjustment(
-                            home_team, away_team, home_injured
-                        )
-                        pred["home_xg"] = round(
-                            pred.get("home_xg", 1.3) + h_adj["team_xg_adj"], 2
-                        )
-                        pred["away_xg"] = round(
-                            pred.get("away_xg", 1.3) + h_adj["opponent_xg_adj"], 2
-                        )
+                        h_adj = compute_injury_xg_adjustment(home_team, away_team, home_injured)
+                        pred["home_xg"] = round(pred.get("home_xg", 1.3) + h_adj["team_xg_adj"], 2)
+                        pred["away_xg"] = round(pred.get("away_xg", 1.3) + h_adj["opponent_xg_adj"], 2)
                     if away_injured:
-                        a_adj = compute_injury_xg_adjustment(
-                            away_team, home_team, away_injured
-                        )
-                        pred["away_xg"] = round(
-                            pred.get("away_xg", 1.3) + a_adj["team_xg_adj"], 2
-                        )
-                        pred["home_xg"] = round(
-                            pred.get("home_xg", 1.3) + a_adj["opponent_xg_adj"], 2
-                        )
+                        a_adj = compute_injury_xg_adjustment(away_team, home_team, away_injured)
+                        pred["away_xg"] = round(pred.get("away_xg", 1.3) + a_adj["team_xg_adj"], 2)
+                        pred["home_xg"] = round(pred.get("home_xg", 1.3) + a_adj["opponent_xg_adj"], 2)
                     # Ensure non-negative
                     pred["home_xg"] = max(0.1, pred.get("home_xg", 1.3))
                     pred["away_xg"] = max(0.1, pred.get("away_xg", 1.3))
@@ -4764,10 +4968,12 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
 
     # Sort by confidence
     confidence_order = {"VERY HIGH": 0, "HIGH": 1, "MEDIUM-HIGH": 2, "MEDIUM": 3, "LOW": 4}
-    predictions.sort(key=lambda x: (
-        confidence_order.get(x.get("confidence_level", x.get("confidence", "MEDIUM")), 5),
-        -x["probabilities"]["home"]
-    ))
+    predictions.sort(
+        key=lambda x: (
+            confidence_order.get(x.get("confidence_level", x.get("confidence", "MEDIUM")), 5),
+            -x["probabilities"]["home"],
+        )
+    )
 
     # Tag each prediction with its league for downstream filtering
     for pred in predictions:
@@ -4786,7 +4992,7 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
             "total_matches": len(predictions),
             "high_confidence": len([p for p in predictions if p.get("confidence_level") in ["VERY HIGH", "HIGH"]]),
             "medium_confidence": len([p for p in predictions if p.get("confidence_level") == "MEDIUM-HIGH"]),
-        }
+        },
     }
 
     # League-aware output path: Serie A -> predictions.json, others -> predictions_{league}.json
@@ -4802,8 +5008,9 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
     return output
 
 
-def _get_betting_recommendation(outcome: str, h_prob: float, d_prob: float, a_prob: float,
-                                 confidence: str, market_implied: dict | None = None) -> str:
+def _get_betting_recommendation(
+    outcome: str, h_prob: float, d_prob: float, a_prob: float, confidence: str, market_implied: dict | None = None
+) -> str:
     """Generate betting recommendation based on ensemble prediction.
 
     Includes draw edge signal: when ML draw probability >= 30% and is at least 2%
@@ -4852,6 +5059,7 @@ def print_ensemble_predictions(output: Dict):
     """Print ensemble predictions in a readable format."""
     league = output.get("league", "serie_a")
     from config.leagues import LEAGUE_REGISTRY
+
     league_display = LEAGUE_REGISTRY[league].name if league in LEAGUE_REGISTRY else league.upper()
     print("\n" + "=" * 80)
     print(f"{league_display} PREDICTIONS - ENSEMBLE MODEL")
@@ -4859,7 +5067,7 @@ def print_ensemble_predictions(output: Dict):
     print(f"Generated: {output.get('generated_at', 'Unknown')}")
     print(f"Model: {output.get('model_version', 'Unknown')}")
     print(f"Methods: {', '.join(output.get('methods_available', ['factor']))}")
-    if output.get('phase4_features'):
+    if output.get("phase4_features"):
         print(f"Phase 4: {', '.join(output.get('phase4_features', []))}")
 
     predictions = output.get("predictions", [])
@@ -4881,7 +5089,9 @@ def print_ensemble_predictions(output: Dict):
                 if method == "xg_details":
                     print(f"    xG: Home {comp_probs['home_xg']:.2f} - Away {comp_probs['away_xg']:.2f}")
                 elif isinstance(comp_probs, dict) and "prob_H" in comp_probs:
-                    print(f"    {method.upper()}: H {comp_probs['prob_H']:.1%} D {comp_probs['prob_D']:.1%} A {comp_probs['prob_A']:.1%}")
+                    print(
+                        f"    {method.upper()}: H {comp_probs['prob_H']:.1%} D {comp_probs['prob_D']:.1%} A {comp_probs['prob_A']:.1%}"
+                    )
 
         # Factors
         if pred.get("home_factors"):
@@ -4893,27 +5103,33 @@ def print_ensemble_predictions(output: Dict):
         market = pred.get("market_intelligence", {})
         if market:
             print(f"\n  Market Intelligence:")
-            print(f"    Sharp score: {market.get('sharp_score', 0):+.3f} | "
-                  f"Movement: {market.get('movement_magnitude', 0):.1f}%")
+            print(
+                f"    Sharp score: {market.get('sharp_score', 0):+.3f} | "
+                f"Movement: {market.get('movement_magnitude', 0):.1f}%"
+            )
             if market.get("has_value"):
-                best = market.get('best_bet', 'home')
-                edge = market.get(f'{best}_edge', 0)
+                best = market.get("best_bet", "home")
+                edge = market.get(f"{best}_edge", 0)
                 print(f"    VALUE DETECTED: {best.upper()} (edge: {edge:+.1%})")
 
         # Phase 4: Momentum Analysis
         momentum = pred.get("momentum_analysis", {})
         if momentum:
             print(f"\n  Momentum:")
-            print(f"    Home: Big win recency {momentum.get('home_big_win_recency', 0):.2f} | "
-                  f"Away: {momentum.get('away_big_win_recency', 0):.2f}")
+            print(
+                f"    Home: Big win recency {momentum.get('home_big_win_recency', 0):.2f} | "
+                f"Away: {momentum.get('away_big_win_recency', 0):.2f}"
+            )
 
         # Phase 4: Sentiment
         sentiment = pred.get("sentiment_analysis", {})
         if sentiment:
             print(f"\n  Sentiment/Motivation:")
-            print(f"    Home: {sentiment.get('home_motivation', 0.5):.2f} | "
-                  f"Away: {sentiment.get('away_motivation', 0.5):.2f} | "
-                  f"Diff: {sentiment.get('sentiment_diff', 0):+.3f}")
+            print(
+                f"    Home: {sentiment.get('home_motivation', 0.5):.2f} | "
+                f"Away: {sentiment.get('away_motivation', 0.5):.2f} | "
+                f"Diff: {sentiment.get('sentiment_diff', 0):+.3f}"
+            )
 
         # Recommendation
         rec = pred.get("betting_recommendation", "")

@@ -929,7 +929,6 @@ def add_venue_features(df: pd.DataFrame) -> pd.DataFrame:
     - travel_distance_km: Away team's travel distance
     - altitude_diff: Altitude difference (home - away)
     - home_stadium_capacity: Home team's stadium capacity
-    - capacity_ratio: Attendance / Capacity (atmosphere indicator)
     - is_neutral_venue: Whether played at neutral venue
     - long_travel: Flag for travel > 500km
     - altitude_advantage: Flag for altitude > 200m difference
@@ -942,7 +941,6 @@ def add_venue_features(df: pd.DataFrame) -> pd.DataFrame:
     df["travel_distance_km"] = 0.0
     df["altitude_diff"] = 0.0
     df["home_stadium_capacity"] = np.nan
-    df["capacity_ratio"] = 0.0
     df["is_neutral_venue"] = 0
     df["long_travel"] = 0
     df["altitude_advantage"] = 0
@@ -964,16 +962,14 @@ def add_venue_features(df: pd.DataFrame) -> pd.DataFrame:
         df.at[idx, "altitude_diff"] = alt_diff
         df.at[idx, "altitude_advantage"] = 1 if alt_diff > 200 else 0
 
-        # Capacity
+        # Capacity. Nothing here reads the match's own attendance: the crowd is
+        # counted after kick-off. ``capacity_ratio`` (attendance / capacity) did,
+        # and until 2026-12-04 it was an input of both O/U models and the draw
+        # detector: the real gate on every training row, a flat 0.0 on every
+        # fixture they were asked about, which is what an empty 2020-21 ground
+        # looked like to them.
         capacity = get_stadium_capacity(home_team)
         df.at[idx, "home_stadium_capacity"] = capacity
-
-        # Capacity ratio (atmosphere)
-        attendance = row.get("attendance", 0)
-        if pd.notna(attendance) and capacity is not None and capacity > 0:
-            attendance_val = pd.to_numeric(attendance, errors="coerce")
-            if pd.notna(attendance_val) and attendance_val > 0:
-                df.at[idx, "capacity_ratio"] = round(min(1.0, attendance_val / capacity), 2)
 
     # Normalize travel distance (0-1 scale, max ~1500km across top-5 leagues)
     df["travel_distance_norm"] = df["travel_distance_km"] / 1500

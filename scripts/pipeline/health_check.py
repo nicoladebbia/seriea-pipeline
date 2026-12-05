@@ -1744,6 +1744,92 @@ def check_served_inputs(models: Dict[str, Path] | None = None, feature_names=Non
             "detail": f"every input of {len(lists)} model(s) that is filled in training is carried by the served fixtures"}
 
 
+SERVED_TRAINED_MIN_MATCHES = 5     # fewer played matches with a same-day served row: nothing to say yet
+SERVED_TRAINED_SHARE = 0.2         # an input that differs on at least this share of them is named
+SERVED_TRAINED_FORECAST = ("weather_",)   # served from a forecast, trained on the measured day: differs by design
+
+
+def check_served_vs_trained(models: Dict[str, Path] | None = None, feature_names=None) -> Dict:
+    """Was each played match shown to the models as the row it is now trained on?
+
+    ``features.build.archive_served_rows`` keeps the last row every fixture was
+    served as. Once the match is in the training frame the two rows are put
+    side by side, model input by model input: a value that differs is an input
+    that means one thing in training and another when a bet is priced. Found
+    by hand four times on 2026-12-04, by rebuilding two played matchweeks as
+    fixtures: ``capacity_ratio`` (the match's own attendance in training, 0.0
+    on every fixture, in both O/U models), a league table that read results of
+    the match's own day, a training frame one merge older than the code that
+    serves, and an engine replacing the frame's Elo and head-to-head with its
+    own. A fill-rate check sees none of them: every one was a filled column.
+
+    Only rows served on the match's own day are compared (an older row lacks
+    results the frame legitimately has; those are counted as ``stale_rows``).
+    Inputs that differ on SERVED_TRAINED_SHARE of at least
+    SERVED_TRAINED_MIN_MATCHES matches are named per model.
+    """
+    import numpy as np
+    import pandas as pd
+    import pyarrow.parquet as pq
+
+    served_path = DATA_DIR / "features" / "served_rows_serie_a.parquet"
+    train_path = DATA_DIR / "features" / "features_serie_a.parquet"
+    if not served_path.exists() or not train_path.exists():
+        return {"status": "OK", "detail": "no served rows kept yet (the next daily build starts the record)",
+                "models": {}, "matches": 0}
+    if feature_names is None:
+        def feature_names(path: Path) -> list:
+            from catboost import CatBoost
+            model = CatBoost()
+            model.load_model(str(path))
+            return list(model.feature_names_)
+    try:
+        lists = {name: feature_names(path) for name, path in (models or _active_models()).items() if path.exists()}
+        wanted = sorted({f for names in lists.values() for f in names
+                         if not f.startswith(SERVED_TRAINED_FORECAST)})
+        served_cols = set(pq.read_schema(served_path).names)
+        train_cols = set(pq.read_schema(train_path).names)
+        shared = [c for c in wanted if c in served_cols and c in train_cols]
+        served = pd.read_parquet(served_path, columns=["match_id", "match_date", "built_at", *shared])
+        train = pd.read_parquet(train_path, columns=["match_id", "home_score", *shared])
+        train = train[train["home_score"].notna()].drop_duplicates("match_id").set_index("match_id")
+        served = served[served["match_id"].isin(train.index)].drop_duplicates("match_id", keep="last")
+        built = pd.to_datetime(served["built_at"], errors="coerce", utc=True).dt.tz_localize(None).dt.normalize()
+        fresh = built >= pd.to_datetime(served["match_date"], errors="coerce").dt.normalize()
+        stale_rows = int((~fresh).sum())
+        served = served[fresh].set_index("match_id")
+        n = len(served)
+        if n < SERVED_TRAINED_MIN_MATCHES:
+            return {"status": "OK", "models": {}, "matches": n, "stale_rows": stale_rows,
+                    "detail": f"{n} played match(es) with a same-day served row, {SERVED_TRAINED_MIN_MATCHES} needed "
+                              f"({stale_rows} served before their match day, not compared)"}
+        trained = train.reindex(served.index)
+        differs: Dict[str, int] = {}
+        for col in shared:
+            a = pd.to_numeric(served[col], errors="coerce").to_numpy(dtype=float)
+            b = pd.to_numeric(trained[col], errors="coerce").to_numpy(dtype=float)
+            same = (np.isnan(a) & np.isnan(b)) | np.isclose(a, b, rtol=1e-6, atol=1e-9)
+            if (~same).sum() >= max(1, int(np.ceil(SERVED_TRAINED_SHARE * n))):
+                differs[col] = int((~same).sum())
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"served-vs-trained check failed: {type(e).__name__}: {e}",
+                "models": {}, "matches": 0}
+    per_model = {name: sorted((f for f in names if f in differs), key=lambda f: -differs[f])
+                 for name, names in lists.items()}
+    per_model = {name: cols for name, cols in per_model.items() if cols}
+    if per_model:
+        parts = [f"{name}: {len(cols)} ({', '.join(f'{c} {differs[c]}/{n}' for c in cols[:4])}"
+                 f"{' ...' if len(cols) > 4 else ''})" for name, cols in per_model.items()]
+        return {"status": "WARNING", "models": per_model, "matches": n, "stale_rows": stale_rows,
+                "differs": differs,
+                "detail": f"model inputs served as one value and trained on another, on {n} played matches — "
+                          + "; ".join(parts)
+                          + " — the input reads something the fixture row cannot know, or the two rows are built differently"}
+    return {"status": "OK", "models": {}, "matches": n, "stale_rows": stale_rows,
+            "detail": f"{n} played matches were served the rows they are trained on ({len(shared)} inputs of "
+                      f"{len(lists)} model(s); {stale_rows} served before their match day, not compared)"}
+
+
 def check_preseason_coverage() -> Dict:
     """Which clubs will face matchweek 1 with NO pre-season signal.
 
@@ -1882,6 +1968,7 @@ def run_health_check() -> Dict:
         "log_sizes": check_log_sizes(),
         "feature_model_alignment": check_feature_model_alignment(),
         "served_inputs": check_served_inputs(),
+        "served_vs_trained": check_served_vs_trained(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
         "calibration_drift": check_calibration_drift(),
@@ -2016,6 +2103,10 @@ def run_health_check() -> Dict:
     si = result.get("served_inputs", {})
     if si.get("status") == "WARNING":
         issues.append(("WARNING", f"Served inputs: {si.get('detail')}"))
+
+    st = result.get("served_vs_trained", {})
+    if st.get("status") == "WARNING":
+        issues.append(("WARNING", f"Served vs trained: {st.get('detail')}"))
 
     # Data quality issues
     dq = result.get("data_quality", {})

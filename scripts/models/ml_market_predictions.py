@@ -119,7 +119,7 @@ def generate_ml_predictions() -> Dict:
                 "derby_home_advantage_boost": 0,
                 "league_home_win_rate": 0.46, "league_draw_rate": 0.27,
                 "league_avg_goals": 2.62,
-                "capacity_ratio": 0, "long_travel": 0, "altitude_advantage": 0,
+                "long_travel": 0, "altitude_advantage": 0,
                 "steam_move_flag": 0, "pressing_mismatch": 0,
                 "injury_x_elo": 0, "press_mismatch_x_elo": 0,
                 "combined_disruption": 0,
