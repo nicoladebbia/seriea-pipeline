@@ -448,7 +448,7 @@ arguments), the maintainer's memory directory (per-path, not in the repo), and u
 directories of stored analyses and LLM narratives: `data/ai_reasoning_cache/`,
 `data/analysis/`, `data/diagnostics/`, `data/experiments/`, `data/feedback/`,
 `data/optimization/`, `data/quality/`, `data/pipeline/proof_of_edge_state.json`,
-`data/upcoming/{match_reasoning,sentiment_analysis,bookmaker_analysis,player_analysis}.json`.
+`data/upcoming/{match_reasoning,sentiment_analysis,bookmaker_analysis}.json`.
 
 Cannot be withheld: the code's structure encodes the decisions; test names, docstrings and
 the ROI comments beside thresholds carry rationale. A repo-level read can re-verify
@@ -470,7 +470,7 @@ tar -czf ../seriea-cold-pack.tgz \
   --exclude=data/ai_reasoning_cache --exclude=data/analysis --exclude=data/diagnostics \
   --exclude=data/experiments --exclude=data/feedback --exclude=data/optimization --exclude=data/quality \
   --exclude=proof_of_edge_state.json --exclude=match_reasoning.json --exclude=sentiment_analysis.json \
-  --exclude=bookmaker_analysis.json --exclude=player_analysis.json \
+  --exclude=bookmaker_analysis.json \
   --exclude='*_metadata.json' --exclude='backtest.json' --exclude='backtest_results.json' \
   --exclude='rare_events.json' --exclude='halves_backtest.json' \
   --exclude='summary.json' --exclude='market_promotion.json' --exclude='*report*.json' \

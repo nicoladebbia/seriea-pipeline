@@ -580,13 +580,6 @@ function formDots(s) {
   ).join('');
 }
 
-function strengthBar(v) {
-  if (!v) return '';
-  const pct = Math.min(100, v);
-  const col = v >= 80 ? 'var(--green)' : v >= 60 ? 'var(--amber)' : 'var(--red)';
-  return `<div class="vb-flex" style="gap:4px"><div style="width:48px;background:var(--bg-tertiary);border-radius:2px;height:4px;position:relative"><div style="position:absolute;height:4px;border-radius:2px;width:${pct}%;background:${col}"></div></div><span style="font-size:10px;color:${col}">${Math.round(v)}</span></div>`;
-}
-
 function probBar(ourProb, impliedProb, label) {
   const edge = ourProb - impliedProb;
   const edgePct = (edge * 100).toFixed(1);
@@ -1699,21 +1692,6 @@ function renderTabMarkets(m, mk) {
     html += `</div></details>`;
   }
 
-  // Intelligence adjustments
-  const ia = m.intelligence_adjustments || [];
-  if (ia.length) {
-    html += `<details style="margin-bottom:var(--space-4);"><summary style="font-size:12px;color:var(--text-tertiary);cursor:pointer;padding:4px 0;">Probability Adjustments (${ia.length})</summary>
-    <div class="vb-space-y" style="margin-top:4px;">`;
-    for (const adj of ia) {
-      html += `<div class="vb-inner-card" style="font-size:12px;">
-        <span style="color:var(--text-tertiary);">${adj.source || 'unknown'}</span>
-        <span style="margin-left:var(--space-2);color:var(--accent);">${adj.home_shift > 0 ? '+' : ''}${((adj.home_shift||0)*100).toFixed(1)}pp H</span>
-        <span style="margin-left:4px;color:var(--amber);">${adj.draw_shift > 0 ? '+' : ''}${((adj.draw_shift||0)*100).toFixed(1)}pp D</span>
-        <span style="margin-left:4px;color:var(--red);">${adj.away_shift > 0 ? '+' : ''}${((adj.away_shift||0)*100).toFixed(1)}pp A</span>
-      </div>`;
-    }
-    html += `</div></details>`;
-  }
 
   return html || `<div style="font-size:13px;color:var(--text-tertiary);">No market data available</div>`;
 }
@@ -1848,31 +1826,6 @@ function renderTabSquads(m, mk) {
         <div class="vb-grid-2">${homeHtml}${awayHtml}</div>
       </div>`;
     }
-  }
-
-  // Player analysis
-  const pa = m.player_analysis || {};
-  if (pa.home_key_players || pa.away_key_players || pa.key_matchups) {
-    html += `<div style="margin-bottom:var(--space-4);"><div style="font-size:10px;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-tertiary);margin-bottom:var(--space-2);">Key Players & Matchups</div>`;
-    if (pa.key_matchups && pa.key_matchups.length) {
-      html += `<div class="vb-space-y" style="margin-bottom:var(--space-3);">`;
-      for (const mu of pa.key_matchups.slice(0, 5)) {
-        html += `<div class="vb-inner-card vb-flex-between" style="font-size:12px;">
-          <span style="color:var(--accent);">${mu.home_player || mu.player_1 || ''}</span>
-          <span style="color:var(--text-tertiary);">vs</span>
-          <span style="color:var(--red);">${mu.away_player || mu.player_2 || ''}</span>
-          ${mu.advantage ? `<span style="font-size:10px;color:var(--text-tertiary);">${mu.advantage}</span>` : ''}
-        </div>`;
-      }
-      html += `</div>`;
-    }
-    if (m.home_strength || m.away_strength) {
-      html += `<div class="vb-flex" style="gap:var(--space-4);font-size:12px;">
-        <div class="vb-flex" style="gap:var(--space-2);"><span style="color:var(--text-tertiary);">${m.home_team} Squad:</span>${strengthBar(m.home_strength)}</div>
-        <div class="vb-flex" style="gap:var(--space-2);"><span style="color:var(--text-tertiary);">${m.away_team} Squad:</span>${strengthBar(m.away_strength)}</div>
-      </div>`;
-    }
-    html += `</div>`;
   }
 
   // Goalscorer predictions

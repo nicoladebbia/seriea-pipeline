@@ -55,10 +55,6 @@ FBref HTML ──> Parser ──> Parquet Tables ──> Feature Build (36 steps
     │                   │                   │
     └───────────────────┼───────────────────┘
                         ▼
-              intelligence_integrator
-              (sentiment ±8pp, player ±7pp, market ±5pp)
-                        │
-                        ▼
               betting_engine + bankroll_manager
               (Kelly criterion, drawdown limits)
                         │
@@ -209,11 +205,9 @@ The production prediction engine (~1,700 lines) combines 6 methods:
 5. **Deep Learning** (0.00): Disabled — LSTM/Transformer loaded but zero-weighted
 6. **Market-Based** (0.205): Sharp bookmaker consensus (Pinnacle, Betfair Exchange, Matchbook)
 
-Post-ensemble adjustments via `scripts/prediction/intelligence_integrator.py`:
-- Sentiment: ±8 percentage points (Perplexity AI)
-- Player analysis: ±7 percentage points
-- Market intelligence: ±5 percentage points
-- Combined cap: ±15 percentage points
+Nothing moves the probabilities after calibration. Until 2026-12-05
+`scripts/prediction/intelligence_integrator.py` shifted the 1X2 by up to 15 points on sentiment, a typed "squad
+strength" score and the market's direction; none of the three was ever measured and only the full run applied them.
 
 ### Betting System
 

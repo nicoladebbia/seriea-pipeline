@@ -380,7 +380,6 @@ module = [
     "scripts.analysis.high_confidence_analyzer",
     "scripts.analysis.performance_dashboard",
     "scripts.analysis.performance_tracker",
-    "scripts.analysis.player_analyzer",
     "scripts.analysis.player_data_audit",
     "scripts.analysis.player_history",
     "scripts.analysis.roster_reconciliation",

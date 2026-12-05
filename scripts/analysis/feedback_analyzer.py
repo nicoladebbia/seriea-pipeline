@@ -2,7 +2,7 @@
 """FEEDBACK ANALYZER - Post-Settlement Analysis
 
 Reads predictions_archive.json + matches.parquet, computes per-method Brier scores,
-factor effectiveness, intelligence adjustment effectiveness, and xG accuracy.
+factor effectiveness and xG accuracy.
 
 Outputs: data/feedback/analysis.json
 
@@ -178,7 +178,6 @@ def match_predictions_to_results(league: str | None = "serie_a"):
             "component_predictions": pred.get("component_predictions", {}),
             "methods_used": pred.get("methods_used", []),
             "weights_applied": pred.get("weights_applied", {}),
-            "intelligence_adjustments": pred.get("intelligence_adjustments", []),
             "home_factors": pred.get("home_factors", []),
             "away_factors": pred.get("away_factors", []),
             "neutral_factors": pred.get("neutral_factors", []),
@@ -328,79 +327,6 @@ def compute_method_brier_scores(matched: list) -> dict:
         ranked = sorted(result.items(), key=lambda x: x[1]["mean_brier"])
         for rank, (method, _) in enumerate(ranked, 1):
             result[method]["rank"] = rank
-
-    return result
-
-
-def compute_intelligence_effectiveness(matched: list) -> dict:
-    """For each adjustment source, compare Brier with vs without the adjustment."""
-    sources = {}
-
-    for m in matched:
-        adjustments = m.get("intelligence_adjustments", [])
-        if not adjustments:
-            continue
-
-        actual = m["actual_outcome"]
-        probs = m.get("probabilities", {})
-        post_brier = brier_score(probs, actual)
-
-        for adj in adjustments:
-            source = adj.get("source", "unknown")
-            home_shift = adj.get("home_shift", 0)
-            draw_shift = adj.get("draw_shift", 0)
-            away_shift = adj.get("away_shift", 0)
-
-            # Reconstruct pre-adjustment probabilities
-            pre_probs = {
-                "home": probs.get("home", 0) - home_shift,
-                "draw": probs.get("draw", 0) - draw_shift,
-                "away": probs.get("away", 0) - away_shift,
-            }
-            # Re-normalize
-            total = sum(pre_probs.values())
-            if total > 0:
-                pre_probs = {k: v / total for k, v in pre_probs.items()}
-
-            pre_brier = brier_score(pre_probs, actual)
-
-            if source not in sources:
-                sources[source] = {"helped": 0, "hurt": 0, "neutral": 0, "total": 0,
-                                   "brier_improvement_sum": 0.0}
-
-            improvement = pre_brier - post_brier  # positive = adjustment helped
-            sources[source]["total"] += 1
-            sources[source]["brier_improvement_sum"] += improvement
-
-            if improvement > 0.005:
-                sources[source]["helped"] += 1
-            elif improvement < -0.005:
-                sources[source]["hurt"] += 1
-            else:
-                sources[source]["neutral"] += 1
-
-    result = {}
-    for source, data in sources.items():
-        n = data["total"]
-        mean_improvement = round(data["brier_improvement_sum"] / n, 4) if n > 0 else 0
-        helped_pct = round(data["helped"] / n, 4) if n > 0 else 0
-
-        if mean_improvement > 0.005:
-            verdict = "beneficial"
-        elif mean_improvement < -0.005:
-            verdict = "detrimental"
-        else:
-            verdict = "neutral"
-
-        result[source] = {
-            "total_applications": n,
-            "helped": data["helped"],
-            "hurt": data["hurt"],
-            "neutral": data["neutral"],
-            "helped_pct": helped_pct,
-            "mean_brier_improvement": mean_improvement,
-            "verdict": verdict,
-        }
 
     return result
 
@@ -563,7 +489,6 @@ def run_feedback_analysis() -> dict:
 
     overall = compute_overall_metrics(matched)
     method_brier = compute_method_brier_scores(matched)
-    intelligence = compute_intelligence_effectiveness(matched)
     factors = compute_factor_effectiveness(matched)
     xg_accuracy = compute_xg_accuracy(matched)
     factor_count = compute_factor_count_accuracy(matched)
@@ -573,7 +498,6 @@ def run_feedback_analysis() -> dict:
         "n_settled": len(matched),
         "overall": overall,
         "method_brier_scores": method_brier,
-        "intelligence_effectiveness": intelligence,
         "factor_effectiveness": factors,
         "factor_count_accuracy": factor_count,
         "xg_accuracy": xg_accuracy,

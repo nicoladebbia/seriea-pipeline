@@ -3320,7 +3320,6 @@ def api_dashboard():
     cross_market = _load_json(UPCOMING_DIR / "cross_market_signals.json")
     odds_movement = _load_json(UPCOMING_DIR / "odds_movement.json")
     sentiment_raw = _load_json(UPCOMING_DIR / "sentiment_analysis.json")
-    player_raw = _load_json(UPCOMING_DIR / "player_analysis.json")
     weather_raw = _load_json(UPCOMING_DIR / "weather.json")
     referees_raw = _load_json(UPCOMING_DIR / "referees.json")
     lineups_raw = _load_json(UPCOMING_DIR / "confirmed_lineups.json")
@@ -3405,9 +3404,6 @@ def api_dashboard():
 
     sentiment_list = sentiment_raw.get("matches", []) if isinstance(sentiment_raw, dict) else sentiment_raw if isinstance(sentiment_raw, list) else []
     sentiment_by_match = _index_list_by_match(sentiment_list)
-
-    player_list = player_raw.get("matches", []) if isinstance(player_raw, dict) else player_raw if isinstance(player_raw, list) else []
-    player_by_match = _index_list_by_match(player_list)
 
     # referees.json is a flat dict: {"Team vs Team": "Referee Name"}
     referees_map = referees_raw if isinstance(referees_raw, dict) else {}
@@ -3525,7 +3521,6 @@ def api_dashboard():
             "sentiment": sentiment_by_match.get(match_key, {}),
 
             # Player analysis
-            "player_analysis": player_by_match.get(match_key, {}),
 
             # Weather
             "weather": weather_matches.get(match_key, {}),
@@ -3827,7 +3822,6 @@ def api_betting():
     h2h_raw = _load_all_leagues_json("h2h_upcoming.json", "h2h")
     extended_raw = _load_json(UPCOMING_DIR / "extended_markets.json")
     player_props_raw = _load_json(UPCOMING_DIR / "player_props.json")
-    player_raw = _load_json(UPCOMING_DIR / "player_analysis.json")
 
     # Step 2: additional data sources
     sentiment_raw = _load_json(UPCOMING_DIR / "sentiment_analysis.json")
@@ -3859,9 +3853,6 @@ def api_betting():
     h2h_map = h2h_raw.get("h2h", {}) if isinstance(h2h_raw, dict) else {}
     ext_matches = extended_raw.get("matches", {}) if isinstance(extended_raw, dict) else {}
     pp_matches = player_props_raw.get("matches", {}) if isinstance(player_props_raw, dict) else {}
-
-    player_list = player_raw.get("matches", []) if isinstance(player_raw, dict) else player_raw if isinstance(player_raw, list) else []
-    player_by_match = _index_list_by_match(player_list)
 
     sentiment_list = sentiment_raw.get("matches", []) if isinstance(sentiment_raw, dict) else []
     sentiment_by_match = _index_list_by_match(sentiment_list)
@@ -4022,7 +4013,6 @@ def api_betting():
         home_form = pred.get("home_form", {})
         away_form = pred.get("away_form", {})
         formation = pred.get("formation_analysis", {})
-        pa = player_by_match.get(match_key, {})
         h2h = h2h_map.get(match_key, {})
         home_st = standings.get(home, {})
         away_st = standings.get(away, {})
@@ -4090,11 +4080,6 @@ def api_betting():
             "neutral_factors": pred.get("neutral_factors", []),
             "draw_analysis": pred.get("draw_analysis", {}),
 
-            # Player analysis
-            "player_analysis": pa,
-            "home_strength": pa.get("home_strength", 0),
-            "away_strength": pa.get("away_strength", 0),
-
             # Player props
             "player_props": pp_matches.get(match_key, {}),
 
@@ -4135,9 +4120,6 @@ def api_betting():
 
             # AI reasoning
             "ai_reasoning": ai_reasoning_text,
-
-            # Intelligence adjustments
-            "intelligence_adjustments": pred.get("intelligence_adjustments", []),
 
             # Predicted lineups
             "lineup_prediction": lineup_pred_matches2.get(match_key, {}),
@@ -4181,7 +4163,6 @@ def api_betting():
             "home_ppg": m["home_ppg"], "away_ppg": m["away_ppg"],
             "home_elo": m["home_elo"], "away_elo": m["away_elo"],
             "h2h": m["h2h"],
-            "home_strength": m["home_strength"], "away_strength": m["away_strength"],
             "home_formation": m["home_formation"], "away_formation": m["away_formation"],
             "predicted_stats": m["predicted_stats"],
         }
@@ -4787,7 +4768,6 @@ def api_system():
     if fb_analysis:
         feedback_loop["overall"] = fb_analysis.get("overall", {})
         feedback_loop["method_brier_scores"] = fb_analysis.get("method_brier_scores", {})
-        feedback_loop["intelligence_effectiveness"] = fb_analysis.get("intelligence_effectiveness", {})
         feedback_loop["xg_accuracy"] = fb_analysis.get("xg_accuracy", {})
         feedback_loop["factor_count_accuracy"] = fb_analysis.get("factor_count_accuracy", {})
     if fb_weights:
@@ -8347,48 +8327,13 @@ def api_team(team_name):
     except ImportError:
         pass
 
-    # ── 4. Player analysis / squad ──
-    player_data = _load_json(UPCOMING_DIR / "player_analysis.json", {})
-    match_analyses = []
-    if isinstance(player_data, dict):
-        match_analyses = player_data.get("matches", [])
-    elif isinstance(player_data, list):
-        match_analyses = player_data
-    for analysis in match_analyses:
-        if not isinstance(analysis, dict):
-            continue
-        home_t = analysis.get("home_team", "")
-        away_t = analysis.get("away_team", "")
-        if team.lower() not in (home_t.lower(), away_t.lower()):
-            continue
-        # Determine which side this team is on
-        if team.lower() == home_t.lower():
-            squad_data = analysis.get("home_squad", {})
-        else:
-            squad_data = analysis.get("away_squad", {})
-        if isinstance(squad_data, dict):
-            data["squad"] = {
-                "rating": squad_data.get("squad_rating", analysis.get("home_strength" if team.lower() == home_t.lower() else "away_strength", 0)),
-                "key_players": squad_data.get("key_players", {}),
-                "total_xg": squad_data.get("total_xg", 0),
-                "squad_depth": squad_data.get("squad_depth", 0),
-                "strengths": squad_data.get("strengths", []),
-                "weaknesses": squad_data.get("weaknesses", []),
-                "players": [],  # filled below from league parquet
-            }
-            break
-
-    # Populate squad.players from the league-appropriate Sofascore parquet.
-    # Works for both leagues; player_analyzer.py doesn't serialize the player
-    # list itself, so we build it here from primary data.
+    # ── 4. Squad: the record's rows for this club and nothing else ──
+    # (A 0-100 "squad rating", "depth", "key players" and strengths / weaknesses
+    # used to come from player_analysis.json: typed formulas, "more minutes =
+    # higher rating". No number without a source is on a page.)
     _roster = _load_team_squad_roster(team)
     if _roster:
-        if "squad" not in data or not isinstance(data.get("squad"), dict):
-            data["squad"] = {
-                "rating": 0, "key_players": {}, "total_xg": 0, "squad_depth": 0,
-                "strengths": [], "weaknesses": [], "players": [],
-            }
-        data["squad"]["players"] = _roster
+        data["squad"] = {"players": _roster}
         data["squad"]["top_scorers"] = sorted(
             [p for p in _roster if p.get("goals", 0) > 0],
             key=lambda p: (p.get("goals", 0), p.get("assists", 0)),
@@ -8397,8 +8342,7 @@ def api_team(team_name):
         data["squad"]["most_played"] = sorted(
             _roster, key=lambda p: p.get("minutes", 0), reverse=True
         )[:5]
-        if not data["squad"].get("total_xg"):
-            data["squad"]["total_xg"] = round(sum(p.get("xg") or 0 for p in _roster), 1)
+        data["squad"]["total_xg"] = round(sum(p.get("xg") or 0 for p in _roster), 1)
 
     # ── 5. Upcoming prediction (all leagues) ──
     archive = _load_json(UPCOMING_DIR / "predictions_archive.json", {})

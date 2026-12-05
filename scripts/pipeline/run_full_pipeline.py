@@ -483,19 +483,7 @@ def _refresh_lineup_predictions(summary: dict) -> None:
 
 
 def _run_supplementary_analysis(summary: dict):
-    """Run player analysis and sentiment: local computations."""
-
-    # Player analysis
-    print(f"    Player analysis...")
-    try:
-        from scripts.analysis.player_analyzer import analyze_all_upcoming_matches as analyze_players
-        results = analyze_players()
-        if results:
-            print(f"      {len(results)} matches analyzed")
-            summary["player_analysis_updated"] = True
-    except Exception as e:
-        print(f"      Player analysis warning: {e}")
-        log.debug(f"Incremental player analysis: {e}")
+    """Sentiment, when it is switched on: a local computation."""
 
     # Sentiment analysis — DISABLED 2026-05-06 unless RUN_SENTIMENT=1.
     # See cost audit comment at Step 16 ($73/mo Groq compound-beta).
@@ -527,7 +515,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     5. Archive predictions, update pipeline state
 
     Market analysis (bookmaker, cross-market, intelligence) and supplementary
-    data (player analysis, lineups, sentiment) are LOCAL computations on
+    data (lineups, sentiment when switched on) are LOCAL computations on
     already-fetched data — zero additional API credits.
 
     Returns a summary dict suitable for the web UI.
@@ -738,15 +726,15 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     else:
         print(f"\n[3/6] Market analysis is fresh, skipping")
 
-    # ── Step 4: Supplementary analysis (if data stale) ──
-    player_path = DATA_DIR / "upcoming" / "player_analysis.json"
-    supplementary_stale = _is_data_stale(player_path, max_age_hours=12.0)
-
-    if supplementary_stale or odds_were_refreshed:
-        print(f"\n[4/6] Refreshing supplementary analysis (0 API credits)...")
+    # ── Step 4: Sentiment (opt-in: nothing runs unless RUN_SENTIMENT=1) ──
+    sentiment_path = DATA_DIR / "upcoming" / "sentiment_analysis.json"
+    if os.environ.get("RUN_SENTIMENT") != "1":
+        print(f"\n[4/6] Sentiment is off (RUN_SENTIMENT≠1), skipping")
+    elif _is_data_stale(sentiment_path, max_age_hours=12.0) or odds_were_refreshed:
+        print(f"\n[4/6] Refreshing sentiment...")
         _run_supplementary_analysis(summary)
     else:
-        print(f"\n[4/6] Supplementary analysis is fresh, skipping")
+        print(f"\n[4/6] Sentiment is fresh, skipping")
 
     # ── Step 4b: Auto-refresh stale data sources ──
     # Injuries: refresh if >48h stale (uses Football-Data API, 0 credits)
@@ -896,7 +884,6 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     refreshed = []
     if summary["odds_updated"]: refreshed.append("odds")
     if summary["market_analysis_updated"]: refreshed.append("market")
-    if summary.get("player_analysis_updated"): refreshed.append("players")
     if summary.get("lineup_predictions_updated"): refreshed.append("lineups")
     if refreshed:
         print(f"  Refreshed: {', '.join(refreshed)}")
@@ -1630,7 +1617,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     odds = {}
     predictions = []
     sentiment_results = []
-    player_results = []
     market_intel_results = {}
     report = None
 
@@ -2131,83 +2117,11 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     else:
         print(f"[16/{total_steps}] Sentiment analysis SKIPPED (RUN_SENTIMENT≠1, see CLAUDE.md cost audit)")
 
-    # =========================================================================
-    # Step 17: Player Analysis
-    # =========================================================================
-    step(17, total_steps, "Running Player Analysis")
-    try:
-        from scripts.analysis.player_analyzer import analyze_all_upcoming_matches as analyze_players
-
-        player_results = analyze_players()
-        home_adv = sum(1 for p in player_results if p.home_strength > p.away_strength)
-        away_adv = sum(1 for p in player_results if p.away_strength > p.home_strength)
-        print(f"  Analyzed players for {len(player_results)} matches")
-        print(f"  Squad advantage: {home_adv} home, {away_adv} away")
-    except Exception as e:
-        print(f"  Player analysis warning: {e}")
-        log.warning(f"Player analysis error: {e}")
-
-    # =========================================================================
-    # Step 18: Apply Intelligence Adjustments (Enhanced with market intel)
-    # =========================================================================
-    step(18, total_steps, "Applying Intelligence Adjustments")
-    try:
-        from scripts.prediction.intelligence_integrator import apply_all_intelligence
-
-        pred_path = DATA_DIR / "upcoming" / "predictions.json"
-        with open(pred_path) as f:
-            pred_data = json.load(f)
-
-        # Build lookup maps by match name
-        sentiment_map = {s.match: s for s in sentiment_results}
-        player_map = {p.match: p for p in player_results}
-
-        adjusted_count = 0
-        market_intel_count = 0
-        for pred in pred_data.get("predictions", []):
-            match_name = pred.get("match", "")
-            sentiment = sentiment_map.get(match_name)
-            player = player_map.get(match_name)
-            intel = market_intel_results.get(match_name)
-
-            if sentiment or player or intel:
-                apply_all_intelligence(
-                    pred,
-                    sentiment=sentiment,
-                    player_analysis=player,
-                    market_intel=intel,
-                )
-                adjusted_count += 1
-                if intel:
-                    market_intel_count += 1
-
-        pred_data["intelligence_applied"] = True
-        pred_data["intelligence_sources"] = []
-        if sentiment_results:
-            pred_data["intelligence_sources"].append("web_search_sentiment")
-        if player_results:
-            pred_data["intelligence_sources"].append("player_analysis")
-        if market_intel_count > 0:
-            pred_data["intelligence_sources"].append("market_intelligence")
-
-        # Preserve league field through enrichment (file-level league wins, then team inference)
-        from config.leagues import infer_league as _infer_league
-        _file_lg = pred_data.get("league")
-        for _p in pred_data.get("predictions", []):
-            _p.setdefault("league", _file_lg or _infer_league(_p.get("home_team"), _p.get("away_team")))
-        from config.settings import atomic_write_json as _awj2
-        _awj2(pred_path, pred_data, cls=_get_json_encoder())
-
-        print(f"  Applied intelligence to {adjusted_count}/{len(pred_data.get('predictions', []))} predictions")
-        if sentiment_results:
-            print(f"  Perplexity sentiment: {len(sentiment_results)} matches")
-        if player_results:
-            print(f"  Player analysis: {len(player_results)} matches")
-        if market_intel_count > 0:
-            print(f"  Market intelligence: {market_intel_count} matches")
-    except Exception as e:
-        print(f"  Intelligence integration warning: {e}")
-        log.warning(f"Intelligence integration error: {e}")
+    # Steps 17 (a 0-100 "squad strength" from typed formulas) and 18 (that score,
+    # sentiment and the market signals moving the 1X2 by up to 15 points after
+    # calibration) were deleted on 2026-12-05: nothing had measured either, the
+    # release gate scores the model without them, and only this path applied
+    # them (the incremental refresh served the model's own number).
 
     # =========================================================================
     # Step 18b: EPL Supplementary Data (bookmaker, cross-market, sentiment,
@@ -2489,7 +2403,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
                     "home_xg": pred.get("home_xg"),
                     "away_xg": pred.get("away_xg"),
                     "confidence_level": pred.get("confidence_level", "MEDIUM"),
-                    "intelligence_adjustments": pred.get("intelligence_adjustments", []),
                     "market_intelligence": pred.get("market_intelligence", {}),
                 }
                 for s in sentiment_results:
@@ -2620,12 +2533,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             if method_brier:
                 best = min(method_brier.items(), key=lambda x: x[1]["mean_brier"])
                 print(f"  Best method: {best[0]} (Brier: {best[1]['mean_brier']:.4f})")
-
-            # Intelligence effectiveness
-            intel = fb_analysis.get("intelligence_effectiveness", {})
-            for source, data in intel.items():
-                print(f"  Intelligence [{source}]: {data['verdict']} "
-                      f"(helped {data['helped']}/{data['total_applications']})")
 
         # Run weight optimization
         opt_result = run_weight_optimization()
@@ -2786,7 +2693,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         "data/upcoming/market_intelligence.json",
         "data/upcoming/predictions.json",
         "data/upcoming/sentiment_analysis.json",
-        "data/upcoming/player_analysis.json",
         "data/upcoming/goal_predictions.json",
         "data/upcoming/margin_predictions.json",
         "data/upcoming/cards_predictions.json",

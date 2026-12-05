@@ -15,10 +15,12 @@ Every test computes the OLD value alongside the new one and asserts they differ,
 so the test fails against the code it was written to pin.
 """
 
+import importlib.util
+from pathlib import Path
+
 import pytest
 
 from features.prediction_calibration import CalibrationPipeline
-from scripts.prediction.intelligence_integrator import apply_all_intelligence
 
 
 class _DrawCandidateDetector:
@@ -107,66 +109,22 @@ def test_a_row_with_no_override_is_untouched_by_the_fix():
     )
 
 
-def test_calibration_and_the_integrator_agree_on_the_pick():
-    """Finding B, pinned: the two stages composed must not disagree.
+# --- nothing moves the 1X2 after calibration -------------------------------------
 
-    `calibrate_prediction` used to flip the pick to DRAW on a draw candidate;
-    `apply_all_intelligence` re-derives by unconditional argmax and silently
-    undid it, so the same match got a different pick depending only on whether
-    it happened to take the integrator path (48 of 216 archived rows, 22%).
-    """
-    c = _calibrator(_DrawCandidateDetector(True))
-    calibrated = c.calibrate_prediction("Bologna", "Udinese", dict(BOLOGNA))
-
-    # Precondition: this is the shape that used to diverge — the old override's
-    # condition is armed, so stage 1 said DRAW and stage 2 said HOME.
-    assert BOLOGNA["prob_D"] > 0.28
-    assert BOLOGNA["prob_D"] >= max(BOLOGNA["prob_H"], BOLOGNA["prob_A"]) - 0.03
-
-    # Compose them the way run_full_pipeline Step 18 does: the calibrated dict
-    # itself is handed to the integrator, which mutates it in place.
-    stage1_pick = calibrated["predicted_outcome"]
-    integrated = apply_all_intelligence(calibrated)
-
-    assert stage1_pick == integrated["predicted_outcome"], (
-        f"stages disagree: calibration={stage1_pick} "
-        f"integrator={integrated['predicted_outcome']}"
-    )
-    # And the invariant survives the composition.
-    key = {"HOME": "home", "DRAW": "draw", "AWAY": "away"}[integrated["predicted_outcome"]]
-    assert integrated["confidence"] == pytest.approx(
-        integrated["probabilities"][key], abs=1e-3
-    )
+ROOT = Path(__file__).resolve().parents[1]
 
 
-# --- intelligence_integrator: derive from full precision, not the 3dp copy ---
-
-# Two outcomes inside the same 0.0005 rounding bucket: draw leads by 5e-5, but
-# both round to 0.400, and the old code's `p["home"] >= p["draw"]` tie-break
-# then hands the match to HOME.
-TIE_AFTER_ROUNDING = {"home": 0.40040, "draw": 0.40045, "away": 0.19915}
-
-
-def test_a_rounding_tie_does_not_let_the_display_copy_pick_the_match():
-    p = dict(TIE_AFTER_ROUNDING)
-
-    # Precondition — assert the trap is actually armed, or the test proves
-    # nothing (a rejection test needs a true positive).
-    assert round(p["home"], 3) == round(p["draw"], 3), "rounding bucket assumption"
-    assert p["draw"] > p["home"], "draw must genuinely lead"
-
-    res = apply_all_intelligence({"probabilities": p})
-
-    # The old code read the rounded copy and picked HOME on the >= tie.
-    assert res["predicted_outcome"] == "DRAW"
-    assert res["confidence"] == pytest.approx(p["draw"])
-
-
-def test_integrator_confidence_matches_its_own_pick():
-    key = {"HOME": "home", "DRAW": "draw", "AWAY": "away"}
-    res = apply_all_intelligence({"probabilities": dict(TIE_AFTER_ROUNDING)})
-    pick = res["predicted_outcome"]
-
-    # Full precision, not the rounded display value it used to report.
-    assert res["confidence"] == pytest.approx(TIE_AFTER_ROUNDING[key[pick]])
-    assert res["confidence"] != pytest.approx(res["probabilities"][key[pick]], abs=0)
+def test_nothing_moves_the_1x2_after_calibration():
+    """Until 2026-12-05 a "Step 18" re-derived the pick after calibration and
+    moved the probabilities by up to 15 points on three typed-in signals: a
+    0-100 "squad strength" (60 + minutes / 100 per man), web sentiment and the
+    market's own direction. Nothing had measured any of them, the release gate
+    scores the model without them, and only the full run applied them: the
+    same match was served a different number by the incremental refresh (48 of
+    216 archived rows had taken that path). The step and its two modules are
+    deleted; this fails if either comes back."""
+    assert importlib.util.find_spec("scripts.prediction.intelligence_integrator") is None
+    assert importlib.util.find_spec("scripts.analysis.player_analyzer") is None
+    pipeline = (ROOT / "scripts" / "pipeline" / "run_full_pipeline.py").read_text()
+    for name in ("apply_all_intelligence", "intelligence_adjustments", "player_analysis.json"):
+        assert name not in pipeline, f"run_full_pipeline.py names {name} again"

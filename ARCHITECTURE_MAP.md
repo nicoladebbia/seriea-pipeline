@@ -220,7 +220,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scraper/lineup_fetcher.py` — grade A · keep
 - **Does:** Multi-source confirmed lineup fetcher (cascade: Sofascore → ESPN → football-data.org → API-Football) with player name fuzzy matching and 60-90 min pre-kickoff confirmation. Writes `confirmed_lineups.json` (this run's sheets plus the ones on file confirmed in the last 12h: `merge_sheets` / `fresh_sheets`) and `lineup_chain_status.json` (why each source did or did not deliver, every run). To change how long a team sheet counts, the file is this one (`SHEET_KEEP_HOURS`); `health_check.check_lineup_sources` reads the sheets through `fresh_sheets`.
-- **Talks to:** imported_by: features/player_xg_model.py, scraper/squad_fetcher.py, scripts/analysis/player_analyzer.py, scripts/pipeline/run_full_pipeline.py, web/app.py; imports: config/leagues.py (get_league_config, LEAGUE_REGISTRY), config/settings.py, config/team_names.py (normalize_team), features/player_xg_model.py, scraper/footballdata_lineups.py, scraper/sofascore_lineups.py, scripts/utils/match_timing.py
+- **Talks to:** imported_by: features/player_xg_model.py, scraper/squad_fetcher.py, scripts/pipeline/run_full_pipeline.py, web/app.py; imports: config/leagues.py (get_league_config, LEAGUE_REGISTRY), config/settings.py, config/team_names.py (normalize_team), features/player_xg_model.py, scraper/footballdata_lineups.py, scraper/sofascore_lineups.py, scripts/utils/match_timing.py
 - **Quality signals:** 100+ LOC (partial read), LineupFetcher class with API key fallback, player name normalization (unicode handling, accent stripping), fuzzy matching threshold (0.75), @dataclass MatchLineup, comprehensive multi-league support.
 
 
@@ -1051,11 +1051,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** imports: config/settings.py. Imported by: scripts/pipeline/run_full_pipeline.py, scripts/prediction/generate_epl_supplementary.py
 - **Quality signals:** 165 lines with single public function generate_h2h_for_upcoming. Reads matches.parquet, computes head-to-head aggregates (total meetings, home/away wins, draws, avg goals). Supports per-league filtering. Merges results into shared file for multi-league support. Missing: validation against duplicates, edge case handling for matches with mismatched team name normalization.
 
-#### 🟢 `scripts/prediction/intelligence_integrator.py` — grade A · keep
-- **Does:** Applies soft intelligence adjustments (sentiment, player analysis, market intelligence) to ensemble probabilities with bounded shifts.
-- **Talks to:** No imports or importers. Imported by: scripts/pipeline/run_full_pipeline.py
-- **Quality signals:** 272 lines of well-architected probability adjustment system. 5 public functions: apply_sentiment_adjustment, apply_player_adjustment, apply_market_intelligence_adjustment, apply_all_intelligence, _apply_and_normalize. IntelligenceAdjustment dataclass tracks all adjustments. Maximum shift limits defined (8pp sentiment, 7pp player, 5pp market, 15pp combined). Re-normalization ensures probabilities sum to 1.0. Comprehensive docstrings with examples. Type hints throughout.
-
 #### 🟢 `scripts/prediction/lineup_predictor.py` — grade A · keep (rewritten 2026-12-05)
 - **Does:** A start probability for every squad member, from the match record alone, and from it each club's predicted eleven, bench, shape and who is banned or listed injured. Writes `data/upcoming/lineup_predictions.json` (+ one copy a day under `data/lineup_history/`) and, with `--validate`, the gate file `data/models/lineup/backtest.json`. Replaces the 2,600-line Sofascore-era predictor (one JSON per match, friendlies, typed scoring constants), which had written nothing since the 2026-12 rebuild.
 - **Talks to:** imports config/settings.py, scripts/utils/match_timing.py. Imported by: scripts/pipeline/run_full_pipeline.py (`_refresh_lineup_predictions`, step 5c), scripts/pipeline/refresh_weekly_data.py (`step_lineup_gate`), scripts/pipeline/health_check.py (`check_lineup_predictions`), web/app.py (`assess_lineup_impact`, `/api/lineup-accuracy`), scripts/prediction/generate_epl_supplementary.py.
@@ -1331,11 +1326,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** Implements analysis by confidence (analyze_by_confidence), loads bet history and validation data. Builds defaultdict for confidence metrics. Code snippet shows load_bet_history and load_validation_data functions with pandas optional dependency. Fact card: dead_candidate=true, zero importers. Likely superseded by performance_dashboard.py which provides similar tracking in an integrated way
 - **Verdict reason:** Dead candidate with zero importers. Likely superseded by performance_dashboard.py which provides comprehensive tracking integrated into the main pipeline. Duplicate functionality, remove
 
-#### 🟢 `scripts/analysis/player_analyzer.py` — grade A · keep
-- **Does:** Deep player-level analysis system for Serie A matches: scrapes player stats from FBref, detects key players, tracks form, quantifies injury impact, analyzes formation-player fit, and assesses individual matchups.
-- **Talks to:** imported_by: scripts/pipeline/run_full_pipeline.py; imports: config/leagues.py, config/settings.py, config/team_names.py, scraper/lineup_fetcher.py (normalize_player_name), scripts/utils/parsing.py (get_cache_path)
-- **Quality signals:** Large, comprehensive system with multiple data classes (PlayerStats, TeamSquad, PlayerMatchup, MatchPlayerAnalysis) and classes (PlayerDataScraper, PlayerAnalyzer). Caching system with CACHE_DIR and CACHE_DURATION_DAYS. Position importance weights. Free data sources (FBref, Understat, Transfermarkt). Multiple entry points (analyze_all_upcoming_matches, get_player_factors). Used by main pipeline. Optional requests/bs4 dependencies with HAS_SCRAPING flag
-
 #### ⚫ `scripts/analysis/player_data_audit.py` — grade B · keep (CLEANUP_PLAN keep-list, 2026-06-01: valid standalone; reconciled 2026-09-06)
 - **Does:** Audits player data coverage across all seasons: reports per-season row counts in player_stats.parquet and understat_players.parquet, raw HTML file counts, registry coverage, and identifies seasons needing scraping.
 - **Talks to:** imports: config/settings.py (DATA_DIR, RAW_HTML_DIR, SEASONS), storage/paths.py (parsed_path); imported_by: none
@@ -1469,7 +1459,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/utils/parsing.py` — grade A · keep
 - **Does:** Lightweight parsing utilities: extracts numeric lines from market strings (e.g., Over 2.5 becomes 2.5) and generates MD5-hashed cache file paths.
-- **Talks to:** No imports. Imported by formation_analyzer.py, player_analyzer.py, live_bet_context.py, parlay_generator.py, prop_tracker.py, web/app.py.
+- **Talks to:** No imports. Imported by formation_analyzer.py, live_bet_context.py, parlay_generator.py, prop_tracker.py, web/app.py.
 - **Quality signals:** 36 lines, 2 functions. Type hints (Optional[float]), clear docstrings with examples. Regex-based line extraction handles +/- prefixes and decimal points. MD5 cache path is deterministic and safe. No dead code.
 
 #### 🟢 `scripts/utils/scraper_state.py` — grade A · keep

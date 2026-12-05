@@ -80,7 +80,6 @@ def archive_predictions():
                 "component_predictions": pred.get("component_predictions", {}),
                 "methods_used": pred.get("methods_used", []),
                 "weights_applied": pred.get("weights_applied", {}),
-                "intelligence_adjustments": pred.get("intelligence_adjustments", []),
                 "home_factors": pred.get("home_factors", []),
                 "away_factors": pred.get("away_factors", []),
                 "neutral_factors": pred.get("neutral_factors", []),

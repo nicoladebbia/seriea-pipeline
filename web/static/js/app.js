@@ -341,7 +341,6 @@ async function pollSmartRefresh() {
         if (data.odds_updated) lines.push('Odds updated');
         if (data.market_analysis_updated) lines.push('Market intelligence refreshed');
         if (data.predictions_updated) lines.push('Predictions refreshed');
-        if (data.player_analysis_updated) lines.push('Player analysis refreshed');
         if (data.lineup_predictions_updated) lines.push('Lineup predictions refreshed');
         if (data.new_results && data.new_results.length) {
           lines.push(`${data.new_results.length} new result(s) fetched`);

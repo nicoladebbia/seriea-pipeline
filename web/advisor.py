@@ -240,16 +240,6 @@ def _tool_get_match_prediction(args: dict) -> str:
             for b in match_bets
         ]
 
-    # Inject player analysis narrative
-    pa = load_json_safe(UPCOMING_DIR / "player_analysis.json")
-    for m in pa.get("matches", []):
-        if m.get("home_team") == h_canon and m.get("away_team") == a_canon:
-            result["player_analysis"] = m.get("analysis_summary", "")
-            result["home_strength"] = m.get("home_strength")
-            result["away_strength"] = m.get("away_strength")
-            result["key_factors"] = m.get("key_factors", [])
-            break
-
     # Inject sentiment narrative
     sa = load_json_safe(UPCOMING_DIR / "sentiment_analysis.json")
     for m in sa.get("matches", []):
@@ -3455,7 +3445,7 @@ Do NOT use numbered headers like "1. Verdict" in your output — weave it natura
 - CRITICAL: Distinguish between UPCOMING matches (not yet played) and PAST matches (already played).
 - For UPCOMING matches ("who is the best player in X vs Y?", "who to watch", "key player"):
   → The match HASN'T HAPPENED yet — there are NO ratings or scores.
-  → Call get_match_prediction (has player_analysis, lineups, strengths) AND/OR get_match_scorers (has goal probabilities, form, xG/90).
+  → Call get_match_prediction (has the prediction, its factors and the line-ups) AND/OR get_match_scorers (has goal probabilities, form, xG/90).
   → Answer based on form, season stats, xG, and predicted lineups. Do NOT call get_match_players for upcoming matches.
 - For PAST matches ("who was the best player in X vs Y", "show me match ratings", "how did X play"):
   → Call get_match_players(home="X", away="Y") — returns BOTH teams' full rated lineups + match events in ONE call

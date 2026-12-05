@@ -10,7 +10,6 @@ Usage:
 Input files (all optional — missing data is gracefully skipped):
     predictions_unified.json    — Ensemble probabilities + betting recs
     unified_bet_slip.json       — Selected value bets + stakes
-    player_analysis.json        — Player-level analysis
     current_form.json           — Team form + matchup data
     h2h_upcoming.json           — Head-to-head history
     market_intelligence.json    — Market analysis + line movements
@@ -118,7 +117,6 @@ def generate_unified_report(data_dir: Optional[Path] = None) -> dict:
     if not predictions:
         predictions = load_json_safe(data_dir / "predictions_unified.json", default=None)
     bet_slip = load_json_safe(data_dir / "unified_bet_slip.json", default=None)
-    player_analysis = load_json_safe(data_dir / "player_analysis.json", default=None)
     current_form = load_json_safe(data_dir / "current_form.json", default=None)
     h2h = load_json_safe(data_dir / "h2h_upcoming.json", default=None)
     market_intel = load_json_safe(data_dir / "market_intelligence.json", default=None)
@@ -139,7 +137,6 @@ def generate_unified_report(data_dir: Optional[Path] = None) -> dict:
 
     # ── Build match indexes ────────────────────────────────────────
     pred_index = _extract_matches(predictions, "predictions")
-    player_index = _extract_matches(player_analysis, "matches")
     form_index = _extract_matches(current_form, "matchups")
     h2h_index = _extract_matches(h2h, "h2h")
     intel_index = _extract_matches(market_intel, "matches")
@@ -175,7 +172,7 @@ def generate_unified_report(data_dir: Optional[Path] = None) -> dict:
 
     # ── Collect all unique match keys ──────────────────────────────
     all_match_keys = set()
-    for idx in [pred_index, player_index, form_index, h2h_index, intel_index,
+    for idx in [pred_index, form_index, h2h_index, intel_index,
                 weather_index, lineup_index, cross_index, book_index, goal_index,
                 margin_index, ext_index, odds_index, sent_index, btts_index,
                 ref_index]:
@@ -192,7 +189,7 @@ def generate_unified_report(data_dir: Optional[Path] = None) -> dict:
 
         # Get display name from prediction or any source
         display_name = None
-        for idx in [pred_index, goal_index, player_index, ext_index, odds_index]:
+        for idx in [pred_index, goal_index, ext_index, odds_index]:
             entry = idx.get(norm_key)
             if isinstance(entry, dict):
                 display_name = entry.get("match", entry.get("match_name"))
@@ -259,12 +256,6 @@ def generate_unified_report(data_dir: Optional[Path] = None) -> dict:
                 "under_2_5_prob": gp.get("under_2_5"),
                 "btts_yes_prob": gp.get("btts_yes"),
             }
-
-        # ─ Player analysis ─
-        pa = player_index.get(norm_key)
-        if pa and isinstance(pa, dict):
-            sources_used.add("players")
-            match["players"] = pa
 
         # ─ Current form ─
         form = form_index.get(norm_key)

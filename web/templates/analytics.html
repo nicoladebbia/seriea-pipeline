@@ -295,11 +295,6 @@
         </div>
         <div id="brier-scores"></div>
       </div>
-      <!-- Intelligence Effectiveness -->
-      <div style="margin-bottom:var(--space-4);">
-        <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-tertiary);font-weight:600;margin-bottom:var(--space-2);">Intelligence Adjustments</div>
-        <div id="intel-effectiveness"></div>
-      </div>
       <!-- Weight Changes -->
       <div>
         <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-tertiary);font-weight:600;margin-bottom:var(--space-2);">Weight Optimization</div>
@@ -604,21 +599,6 @@ function renderModelHealth(feedback, weights) {
         <div class="perf-bar-fill" style="width:${pct}%;background:${color};"></div>
       </div>
       <div class="perf-metric-row__value">${b.mean_brier.toFixed(3)}</div>
-    </div>`;
-  }).join('');
-
-  // Intelligence effectiveness
-  const intel = feedback.intelligence_effectiveness || {};
-  document.getElementById('intel-effectiveness').innerHTML = Object.entries(intel).map(([name, v]) => {
-    const verdict = v.verdict || 'unknown';
-    const color = verdict === 'beneficial' ? 'var(--green)' : verdict === 'harmful' ? 'var(--red)' : 'var(--amber)';
-    const icon = verdict === 'beneficial' ? '+' : verdict === 'harmful' ? '-' : '~';
-    return `<div class="perf-kv-row">
-      <span style="color:var(--text-tertiary);">${name.replace(/_/g, ' ')}</span>
-      <div style="display:flex;align-items:center;gap:var(--space-2);">
-        <span style="color:var(--text-tertiary);">${v.helped || 0}/${v.total_applications || 0} helped</span>
-        <span style="font-weight:700;font-family:var(--font-mono);color:${color};">${icon}${((v.mean_brier_improvement || 0) * 100).toFixed(1)}pp</span>
-      </div>
     </div>`;
   }).join('');
 
