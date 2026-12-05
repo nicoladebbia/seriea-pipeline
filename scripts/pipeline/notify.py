@@ -1453,15 +1453,17 @@ def notify_market_promotion(transitions: list[dict]) -> dict:
     CLAUDE.md calls the gate "the product" and it pushed nothing until now.
 
     Each transition: {kind, market, reason, n, roi_pct, z}. `kind` is one of
-    "promoted" | "demoted" | "stake_up" | "stake_down".
+    "promoted" | "demoted" | "stake_up" | "stake_down" | "to_real" | "to_paper".
     """
     if not transitions:
         return {}
 
     icons = {"promoted": "\U0001f7e2", "demoted": "\U0001f534",
-             "stake_up": "⬆️", "stake_down": "⬇️"}
+             "stake_up": "⬆️", "stake_down": "⬇️",
+             "to_real": "💶", "to_paper": "📝"}
     words = {"promoted": "PROMOTED to real stakes", "demoted": "DEMOTED to paper",
-             "stake_up": "full stake unlocked", "stake_down": "stake halved"}
+             "stake_up": "full stake unlocked", "stake_down": "stake halved",
+             "to_real": "real stakes on", "to_paper": "back to paper"}
 
     head = ", ".join(f"{t['market']} {words.get(t['kind'], t['kind'])}" for t in transitions[:3])
     msg = f"Market gate moved: {head}"
@@ -1486,7 +1488,7 @@ def notify_market_promotion(transitions: list[dict]) -> dict:
         tg.blank()
     tg.italic("The gate decided this from the settled record. Nobody edited a number.")
 
-    level = "warning" if any(t.get("kind") in ("demoted", "stake_down") for t in transitions) else "success"
+    level = "warning" if any(t.get("kind") in ("demoted", "stake_down", "to_paper") for t in transitions) else "success"
     return notify(msg[:250], title="Market gate moved", level=level,
                   category="alert", priority=PRIORITY_URGENT, tg_html=tg.build())
 

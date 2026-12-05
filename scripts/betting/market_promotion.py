@@ -47,7 +47,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from statistics import mean, pstdev
 
-from config.settings import DATA_DIR
+from config.settings import DATA_DIR, MODELS_DIR
 
 log = logging.getLogger(__name__)
 
@@ -70,9 +70,30 @@ PIPELINE_STATUS = "pick:promoted"
 # Scored against PROMOTION_BAR on their real record; never promoted (already
 # real) and never demoted here (betting_unified owns the switch).
 INCUMBENT_MARKETS = {"ou_over_1_5": ("O/U 1.5", "Over"), "ou_over_2_5": ("O/U 2.5", "Over")}
-# Serie A go-live. The O/U model has been refit since the incumbent record was
-# built, so the since-go-live record is the one on the model actually betting.
-INCUMBENT_LIVE_FROM = "2026-08-27T00:00:00+00:00"
+# Go-live of the model actually betting. 2026-12-05: every model was retrained
+# from an empty folder on the rebuilt ESPN record, so the record that counts
+# starts again here (it was 2026-08-27, the Serie A go-live of the old models).
+INCUMBENT_LIVE_FROM = "2026-12-05T00:00:00+00:00"
+# RUNG ZERO, below the stake ladder (2026-12-05): PAPER until the PRICE is
+# beaten. The incumbents were retrained from scratch and scored, for the first
+# time, against the price of the day instead of the base rate
+# (train_over_under.market_benchmark, 1,520 out-of-fold matches): O/U 2.5 lost
+# to the de-vigged market (log-loss 0.6917 vs 0.6847, z -1.78; "Over when the
+# model is 2pp above the market" returned -3.8% on 809 bets) and O/U 1.5 has no
+# price history to be measured against at all. A model that loses to the price
+# finds "edges" that are its own errors, so an incumbent stakes real money only
+# with evidence against the price, from either side:
+#   (a) the trainer's benchmark for its line says ``beats_market``, or
+#   (b) its PAPER record since go-live clears PROMOTION_BAR, the bar every
+#       other paper market has to clear.
+# Until then its bets are journaled on paper at the T-30 timing, which is what
+# builds (b). See price_evidence / real_stakes_allowed.
+OU_MODELS_DIR = MODELS_DIR / "universal" / "over_under"
+BENCHMARK_WORDS = {
+    "no_edge": "the model does not beat the market price out of fold",
+    "no_prices": "there is no price history to measure the model against",
+    "insufficient": "too few priced matches to measure the model against the market",
+}
 # Stake ladder for an incumbent (2026-09-06, closing the Kelly 0.15 question):
 # the engine stakes it at PROMOTED_KELLY_SCALE x Kelly and x cap — what a
 # freshly promoted market gets — until its since-go-live real record clears
@@ -330,7 +351,7 @@ _EMPTY_REC = {"n": 0, "won": 0, "roi_pct": 0.0, "z": 0.0, "profit": 0.0,
               "mean_clv_move_pct": None, "n_clv_move": 0, "clv_move_z": 0.0}
 
 
-def incumbent_records(real_settled: list[dict], *, live_from: str = INCUMBENT_LIVE_FROM,
+def incumbent_records(real_settled: list[dict], *, live_from: str | None = None,
                       incumbents: dict = INCUMBENT_MARKETS) -> dict[str, dict]:
     """The real-money record of each incumbent market (engine bets: no `extra`,
     not a promoted mirror), scored against PROMOTION_BAR exactly as a paper
@@ -338,6 +359,7 @@ def incumbent_records(real_settled: list[dict], *, live_from: str = INCUMBENT_LI
     `live_from`. `bar_passed` / `distance` say whether the incumbent would
     clear the bar it imposes on the props; `would_demote` applies the
     demotion bar to the real record. Neither changes where money goes."""
+    live_from = live_from or INCUMBENT_LIVE_FROM  # read at call time: the go-live moves with a rebuild
     out: dict[str, dict] = {}
     for key, (market, side) in incumbents.items():
         bets = [dict(b, market=key) for b in real_settled
@@ -396,6 +418,53 @@ def incumbent_stake_scale(market: str, selection: str, state: dict | None = None
     return float(row["stake_scale"]), str(row.get("stake_reason") or "")
 
 
+def benchmark_verdict(key: str, models_dir: Path | None = None) -> str | None:
+    """The trainer's market-benchmark verdict for an incumbent's line, read from
+    the metadata of the model that is serving (None: no model, or a model
+    trained before the benchmark existed)."""
+    line = key.removeprefix("ou_over_")
+    path = (models_dir or OU_MODELS_DIR) / f"ou_{line}_catboost_metadata.json"
+    try:
+        with open(path) as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return None
+    verdict = (meta.get("market_benchmark") or {}).get("verdict")
+    return str(verdict) if verdict else None
+
+
+def price_evidence(key: str, paper_since: dict | None, models_dir: Path | None = None) -> tuple[bool, str]:
+    """(real stakes allowed?, why) for an incumbent: rung zero of the ladder.
+    Fail closed: no model, no verdict, or a verdict short of ``beats_market``
+    is paper unless the paper record since go-live has cleared PROMOTION_BAR."""
+    verdict = benchmark_verdict(key, models_dir)
+    if verdict == "beats_market":
+        return True, "the model beats the market price out of fold"
+    rec = paper_since or dict(_EMPTY_REC)
+    if rec.get("n", 0) and not bar_misses(rec):
+        return True, (f"paper record cleared the bar (n={rec['n']}, ROI {rec['roi_pct']:+.1f}%, "
+                      f"z {rec['z']:+.2f})")
+    why = BENCHMARK_WORDS.get(verdict or "", "the serving model carries no market benchmark")
+    return False, f"paper: {why}; paper record {rec.get('n', 0)}/{PROMOTION_BAR['min_settled']} settled"
+
+
+def real_stakes_allowed(market: str, selection: str, state: dict | None = None) -> tuple[bool, str]:
+    """(real money?, why) for an engine bet. True for anything that is not an
+    incumbent (the engine's market config decides those). For an incumbent,
+    what evaluate_promotions wrote (``real_stakes``); no evaluated row is
+    PAPER: fail closed, a missing state file must never be the reason money
+    moves."""
+    key = next((k for k, (m, side) in INCUMBENT_MARKETS.items()
+                if m == market and str(selection or "").startswith(side)), None)
+    if key is None:
+        return True, ""
+    st = state if state is not None else load_state()
+    row = (st.get("incumbents") or {}).get(key)
+    if not row or row.get("real_stakes") is None:
+        return False, "paper: incumbent record not evaluated yet"
+    return bool(row["real_stakes"]), str(row.get("real_stakes_reason") or "")
+
+
 def should_demote(real_rec: dict | None, bar: dict = DEMOTION_BAR) -> tuple[bool, str]:
     if not real_rec or real_rec["n"] < bar["min_real_bets"]:
         return False, ""
@@ -424,7 +493,8 @@ def is_promoted(market_key: str, state: dict | None = None) -> bool:
 
 def evaluate_promotions(paper_settled: list[dict] | None = None, real_settled: list[dict] | None = None,
                         *, real_all: list[dict] | None = None, now: datetime | None = None,
-                        path: Path | None = None, write: bool = True) -> dict:
+                        path: Path | None = None, write: bool = True,
+                        engine_paper: list[dict] | None = None, models_dir: Path | None = None) -> dict:
     """Re-read both journals and rewrite the state. Idempotent. Every market
     seen in the paper journal gets a row; a promotion or demotion is a state
     transition with its record snapshot and reason, and is logged at WARNING
@@ -448,8 +518,30 @@ def evaluate_promotions(paper_settled: list[dict] | None = None, real_settled: l
     transitions: list[dict] = []
     prev_scale = {k: (r or {}).get("stake_scale")
                   for k, r in (state.get("incumbents") or {}).items()}
+    prev_real = {k: (r or {}).get("real_stakes")
+                 for k, r in (state.get("incumbents") or {}).items()}
     state["incumbents"] = incumbent_records(real_all)
+    if engine_paper is None:
+        from scripts.betting.bet_journal import PAPER_JOURNAL_PATH
+        engine_paper = get_settled_bets(journal_path=PAPER_JOURNAL_PATH)
     for key, row in state["incumbents"].items():
+        # Rung zero: the engine's own paper bets on this market since go-live
+        # (the paper journal also holds gated-league candidates: Serie A only).
+        own = [dict(b, market=key) for b in engine_paper
+               if b.get("market") == row["market"] and str(b.get("selection") or "").startswith(row["side"])
+               and (b.get("league") or "serie_a") == "serie_a"]
+        row["paper_since_live"] = market_record(own, since=row["live_from"]).get(key) or dict(_EMPTY_REC)
+        row["benchmark_verdict"] = benchmark_verdict(key, models_dir)
+        row["real_stakes"], row["real_stakes_reason"] = price_evidence(key, row["paper_since_live"], models_dir)
+        if prev_real.get(key) is not None and prev_real[key] != row["real_stakes"]:
+            log.warning("Incumbent %s moves to %s: %s", key,
+                        "REAL stakes" if row["real_stakes"] else "PAPER", row["real_stakes_reason"])
+            transitions.append({
+                "kind": "to_real" if row["real_stakes"] else "to_paper",
+                "market": key, "reason": row["real_stakes_reason"],
+                "n": row["paper_since_live"]["n"], "roi_pct": row["paper_since_live"]["roi_pct"],
+                "z": row["paper_since_live"]["z"],
+            })
         # Compared against the PERSISTED scale, so a steady state never re-pushes
         # however often this runs. A market sitting on the demotion boundary CAN
         # oscillate 1.0 -> 0.5 -> 1.0 across settlements and get a card each time:

@@ -4,6 +4,7 @@ Every test redirects BOTH journals, the ledger and the state file to tmp_path:
 the 2026-07-13 ledger drift was a test writing its fixture into the real
 bankroll, and this gate writes into the real journal on purpose.
 """
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -11,6 +12,16 @@ import pytest
 from scripts.betting import bet_journal as BJ
 from scripts.betting import market_promotion as MP
 from scripts.betting import picks as P
+
+
+
+@pytest.fixture(autouse=True)
+def _ladder_pinned_at_the_go_live_these_records_were_written_for(monkeypatch):
+    """The bets below are dated September 2026, after the Serie A go-live of
+    2026-08-27. The go-live moved to 2026-12-05 when every model was retrained
+    on the rebuilt record; the ladder arithmetic these tests pin did not."""
+    import scripts.betting.market_promotion as _mp
+    monkeypatch.setattr(_mp, "INCUMBENT_LIVE_FROM", "2026-08-27T00:00:00+00:00")
 
 
 @pytest.fixture(autouse=True)
@@ -563,3 +574,93 @@ def test_api_open_bets_lists_every_pending_real_bet_with_its_reason_and_flags_ea
     assert "Open Bets" in client.get("/open-bets").get_data(as_text=True)
     assert client.get("/value-bets").status_code == 404                        # the duplicate page is gone
     assert client.get("/betting").get_data(as_text=True).count("sidebar__nav-label\">Value Bets") == 1
+
+
+# ---------------------------------------------------------------------------
+# Rung zero: an incumbent is PAPER until it has evidence against the price
+# ---------------------------------------------------------------------------
+
+def _ou_meta(models_dir, line_str, verdict):
+    models_dir.mkdir(parents=True, exist_ok=True)
+    body = {"market_benchmark": {"verdict": verdict}} if verdict else {}
+    (models_dir / f"ou_{line_str}_catboost_metadata.json").write_text(json.dumps(body))
+
+
+def _engine_paper(n_won, n_lost, market="O/U 1.5", selection="Over 1.5", odds=1.41,
+                  placed="2026-12-13T17:00:00+00:00", league="serie_a"):
+    rows = []
+    for i in range(n_won + n_lost):
+        won = i < n_won
+        rows.append({"market": market, "selection": selection, "status": "won" if won else "lost",
+                     "stake": 10.0, "odds": odds, "profit": round(10 * (odds - 1), 2) if won else -10.0,
+                     "placed_at": placed, "league": league, "pipeline_status": "paper"})
+    return rows
+
+
+def test_an_incumbent_is_paper_until_the_model_beats_the_price_or_the_paper_record_clears_the_bar(tmp_path):
+    models = tmp_path / "over_under"
+    # no model on disk at all: paper, and the reason says what is missing
+    ok, why = MP.price_evidence("ou_over_1_5", None, models)
+    assert not ok and why.startswith("paper: the serving model carries no market benchmark")
+
+    # the measured state of 2026-12-05: 2.5 loses to the market, 1.5 cannot be measured
+    _ou_meta(models, "2_5", "no_edge")
+    _ou_meta(models, "1_5", "no_prices")
+    assert MP.price_evidence("ou_over_2_5", None, models) == (
+        False, "paper: the model does not beat the market price out of fold; paper record 0/50 settled")
+    ok, why = MP.price_evidence("ou_over_1_5", None, models)
+    assert not ok and "no price history" in why
+
+    # (a) the trainer's benchmark flips the line to real
+    _ou_meta(models, "2_5", "beats_market")
+    assert MP.price_evidence("ou_over_2_5", None, models)[0] is True
+
+    # (b) a paper record that clears PROMOTION_BAR does it without the benchmark...
+    cleared = MP.market_record([dict(b, market="k") for b in _engine_paper(58, 2)])["k"]
+    assert not MP.bar_misses(cleared)
+    ok, why = MP.price_evidence("ou_over_1_5", cleared, models)
+    assert ok and "paper record cleared the bar (n=60" in why
+    # ...and one that does not (a good-looking 30 bets) leaves it on paper
+    thin = MP.market_record([dict(b, market="k") for b in _engine_paper(28, 2)])["k"]
+    ok, why = MP.price_evidence("ou_over_1_5", thin, models)
+    assert not ok and "paper record 30/50 settled" in why
+
+
+def test_the_gate_writes_real_stakes_per_incumbent_and_announces_only_the_flip(tmp_path, monkeypatch):
+    models, state_path, cards = tmp_path / "over_under", tmp_path / "market_promotion.json", []
+    import scripts.pipeline.notify as N
+    monkeypatch.setattr(N, "notify_market_promotion", lambda transitions: cards.append(transitions))
+    _ou_meta(models, "1_5", "no_prices")
+    _ou_meta(models, "2_5", "no_edge")
+
+    def run(paper):
+        return MP.evaluate_promotions([], [], real_all=[], path=state_path, engine_paper=paper, models_dir=models)
+
+    st = run([])
+    assert st["incumbents"]["ou_over_1_5"]["real_stakes"] is False
+    assert st["incumbents"]["ou_over_2_5"]["benchmark_verdict"] == "no_edge"
+    assert MP.real_stakes_allowed("O/U 1.5", "Over 1.5", st)[0] is False
+    assert cards == [], "the first evaluation is a state, not a transition"
+
+    # an EPL paper bet and a bet from before the go-live are not this market's record
+    noise = _engine_paper(58, 2, league="premier_league") + _engine_paper(58, 2, placed="2026-05-13T17:00:00+00:00")
+    st = run(noise)
+    assert st["incumbents"]["ou_over_1_5"]["paper_since_live"]["n"] == 0 and cards == []
+
+    st = run(noise + _engine_paper(58, 2))
+    row = st["incumbents"]["ou_over_1_5"]
+    assert row["real_stakes"] is True and row["paper_since_live"]["n"] == 60
+    assert MP.real_stakes_allowed("O/U 1.5", "Over 1.5", st)[0] is True
+    assert MP.real_stakes_allowed("O/U 2.5", "Over 2.5", st)[0] is False, "the other line earned nothing"
+    assert [t["kind"] for t in cards[-1]] == ["to_real"] and cards[-1][0]["market"] == "ou_over_1_5"
+
+    n_cards = len(cards)
+    run(noise + _engine_paper(58, 2))
+    assert len(cards) == n_cards, "a steady state never re-pushes"
+
+
+def test_no_evaluated_state_is_paper_and_a_non_incumbent_is_not_this_gates_business():
+    assert MP.real_stakes_allowed("O/U 1.5", "Over 1.5", {"incumbents": {}}) == (
+        False, "paper: incumbent record not evaluated yet")
+    assert MP.real_stakes_allowed("O/U 1.5", "Over 1.5", {"incumbents": {"ou_over_1_5": {"stake_scale": 0.5}}})[0] is False
+    assert MP.real_stakes_allowed("1X2", "Home", {"incumbents": {}}) == (True, "")
