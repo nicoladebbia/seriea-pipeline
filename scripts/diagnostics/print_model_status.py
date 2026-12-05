@@ -24,6 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:      # run as a script: make `scripts.*` i
 METADATA = PROJECT_ROOT / "data" / "models" / "universal" / "catboost_no_odds_metadata.json"
 OU_DIR = PROJECT_ROOT / "data" / "models" / "universal" / "over_under"
 JOURNAL = PROJECT_ROOT / "data" / "betting" / "bet_journal.json"
+PROMOTION_STATE = PROJECT_ROOT / "data" / "betting" / "market_promotion.json"
 
 REALISTIC_CEILING = 0.55   # Pinnacle closing line / academic SOTA (1X2)
 LEGACY_CAL_GATE = 0.03     # the old fixed O/U calibration bar — informational now
@@ -132,6 +133,25 @@ def market_line(market: dict | None) -> str:
             f"z {market.get('model_vs_market_z'):+.2f}){blend}")
 
 
+def money_line(line: float, state: dict | None) -> str:
+    """Where the money stands for one O/U line, read from the promotion gate's
+    own state file (market_promotion.evaluate_promotions): the gate decides,
+    this prints. "[BET]" only says the market is enabled; an enabled market
+    with no price evidence behind it stakes nothing real, and until 2026-12-05
+    this report said [BET] beside two models on paper."""
+    key = "ou_over_" + f"{line:g}".replace(".", "_")
+    inc = ((state or {}).get("incumbents") or {}).get(key)
+    if not isinstance(inc, dict) or "real_stakes" not in inc:
+        return "PAPER — the promotion gate has no evaluated state for this line (no state = paper)"
+    reason = str(inc.get("real_stakes_reason") or "no reason recorded")
+    if not inc["real_stakes"]:
+        return f"PAPER — {reason.removeprefix('paper: ')}"   # the gate's own string opens with it
+    scale = inc.get("stake_scale")
+    at = f" at stake x{scale:g}" if isinstance(scale, int | float) else ""
+    ladder = f" ({inc['stake_reason']})" if inc.get("stake_reason") else ""
+    return f"REAL STAKES{at}{ladder} — {reason}"
+
+
 def gate_line(gate: dict | None) -> str:
     """One sentence for what the 1X2 model was released against."""
     if not gate:
@@ -205,7 +225,8 @@ def _f(x, fmt=".4f", missing="   n/a"):
     return format(x, fmt) if isinstance(x, int | float) else missing
 
 
-def render_ou(lines: list[dict], edge: dict | None, markets: list[str] | None) -> list[str]:
+def render_ou(lines: list[dict], edge: dict | None, markets: list[str] | None,
+              promotion_state: dict | None = None) -> list[str]:
     o: list[str] = []
     o.append("  Enabled betting markets: "
              + (", ".join(markets) if markets else "(BettingConfig unavailable)"))
@@ -218,6 +239,8 @@ def render_ou(lines: list[dict], edge: dict | None, markets: list[str] | None) -
         tag = "[BET]" if s["bet"] else "[not bet]"
         o.append(f"  Line {s['line']:<4} trained {s['trained_at']}   "
                  f"{s['n_features']} features   {s['n_rows']} rows   {tag}")
+        if s["bet"]:
+            o.append(f"    Money      : {money_line(s['line'], promotion_state)}")
         h = s["holdout"]
         if h["log_loss"] is not None:
             span = "→".join(h["dates"]) if h.get("dates") else "newest 15%"
@@ -331,7 +354,7 @@ def main() -> int:
     print("=" * 64)
     print("  MODEL STATUS — read from production metadata")
     print("=" * 64)
-    for line in render_ou(ou_lines, edge, enabled_markets()):
+    for line in render_ou(ou_lines, edge, enabled_markets(), _load_json(PROMOTION_STATE)):
         print(line)
     if meta_1x2 is None:
         print(f"  WARNING: {METADATA} not found — 1X2 section skipped")

@@ -173,3 +173,36 @@ def test_an_old_metadata_file_says_what_it_cannot_tell():
     assert "not the same rows" in pms.naive_line(old["cv"])
     unstamped = pms.ou_line_status(_cv_meta(overall_naive_log_loss=0.7014))  # naive, no z yet
     assert "significance not recorded" in pms.naive_line(unstamped["cv"])
+
+
+def test_an_enabled_line_says_whether_the_money_is_real():
+    """[BET] is the market switch. The gate's state file says whether a stake is
+    real: both incumbents were on paper (rung zero) under a report that printed
+    [BET] and nothing else."""
+    s = pms.ou_line_status(_ou_meta(2.5))
+    paper = {"incumbents": {"ou_over_2_5": {
+        "real_stakes": False,
+        "real_stakes_reason": "paper: the model does not beat the market price out of fold; paper record 0/50 settled",
+        "stake_scale": 0.5, "stake_reason": "since go-live 0/30 settled"}}}
+    text = "\n".join(pms.render_ou([s], None, ["O/U_Over"], paper))
+    assert "Money      : PAPER — the model does not beat the market price" in text
+    assert "REAL STAKES" not in text
+
+    real = {"incumbents": {"ou_over_2_5": {
+        "real_stakes": True, "real_stakes_reason": "the model beats the market price out of fold",
+        "stake_scale": 0.5, "stake_reason": "since go-live 4/30 settled"}}}
+    text = "\n".join(pms.render_ou([s], None, ["O/U_Over"], real))
+    assert "Money      : REAL STAKES at stake x0.5 (since go-live 4/30 settled) — the model beats" in text
+
+
+def test_no_evaluated_state_reads_as_paper_never_as_real():
+    s = pms.ou_line_status(_ou_meta(1.5))
+    for state in (None, {}, {"incumbents": {}}, {"incumbents": {"ou_over_1_5": {"stake_scale": 0.5}}},
+                  {"incumbents": {"ou_over_2_5": {"real_stakes": True}}}):       # the other line's state
+        text = "\n".join(pms.render_ou([s], None, ["O/U_Over"], state))
+        assert "Money      : PAPER — the promotion gate has no evaluated state" in text, state
+
+
+def test_a_line_that_is_not_bet_has_no_money_line():
+    s = pms.ou_line_status(_ou_meta(3.5))
+    assert "Money" not in "\n".join(pms.render_ou([s], None, ["O/U_Over"], {"incumbents": {}}))
