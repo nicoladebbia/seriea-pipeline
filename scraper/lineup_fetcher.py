@@ -28,6 +28,63 @@ from config.settings import DATA_DIR, atomic_write_json
 from config.team_names import normalize_team as _canonical_normalize
 
 LINEUP_CHAIN_FILE = DATA_DIR / "upcoming" / "lineup_chain_status.json"
+# A team sheet belongs to one match: half a day after it was confirmed it is history.
+SHEET_KEEP_HOURS = 12.0
+
+
+def _stamp(value: object) -> Optional[datetime]:
+    try:
+        when = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def fresh_sheets(path: Path, now: Optional[datetime] = None) -> Dict[str, dict]:
+    """The team sheets on file confirmed in the last ``SHEET_KEEP_HOURS``.
+
+    A sheet is dated by its own ``confirmed_at``, or by the file's
+    ``fetched_at`` when it was written before sheets carried one. A sheet
+    nobody can date is not counted: it cannot be told from last week's.
+    """
+    now = now or datetime.now(UTC)
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("matches"), dict):
+        return {}
+    written = _stamp(data.get("fetched_at"))
+    out: Dict[str, dict] = {}
+    for match_key, sheet in data["matches"].items():
+        if not isinstance(sheet, dict):
+            continue
+        when = _stamp(sheet.get("confirmed_at")) or written
+        if when is not None and 0 <= (now - when).total_seconds() <= SHEET_KEEP_HOURS * 3600:
+            out[match_key] = sheet
+    return out
+
+
+def merge_sheets(new: Dict[str, dict], on_file: Dict[str, dict], now: datetime) -> Dict[str, dict]:
+    """This run's sheets, plus the fresh ones on file it did not return.
+
+    Every run used to replace the file with what it had just fetched. A run
+    for the 18:00 kickoff no longer gets the 15:00 match's sheet back from the
+    source, so that sheet disappeared from the file while its match was being
+    played, and the health report said "no team sheet" for a match whose sheet
+    had been delivered on time (Frosinone v Inter, 2026-12-05). ``confirmed_at``
+    is when a match's sheet was first seen.
+    """
+    merged: Dict[str, dict] = {}
+    for match_key, sheet in on_file.items():
+        if match_key not in new:
+            merged[match_key] = sheet
+    for match_key, sheet in new.items():
+        if isinstance(sheet, dict):
+            first_seen = (on_file.get(match_key) or {}).get("confirmed_at")
+            sheet["confirmed_at"] = first_seen or now.isoformat()
+        merged[match_key] = sheet
+    return merged
 
 
 def lineup_chain_reason(chain: Dict[str, dict]) -> str:
@@ -567,17 +624,21 @@ def fetch_and_save_lineups(odds_data: Dict = None,
                     lineup.get("home_team"), lineup.get("away_team")
                 )
 
+        # Earlier matches' sheets stay on file while they are fresh (merge_sheets)
+        saved_at = datetime.now(UTC)
+        kept = merge_sheets(confirmed, fresh_sheets(output_path, saved_at), saved_at)
+
         # Determine primary source for metadata
         sources = set()
-        for lineup in confirmed.values():
+        for lineup in kept.values():
             sources.add(lineup.get("source_api", "unknown"))
 
         atomic_write_json(output_path, {
-            "fetched_at": datetime.now(UTC).isoformat(),
+            "fetched_at": saved_at.isoformat(),
             "sources": sorted(sources),
-            "matches": confirmed,
+            "matches": kept,
         }, indent=2)
-        log.info("Saved %d confirmed lineups to %s (sources: %s)",
-                 len(confirmed), output_path, ", ".join(sorted(sources)))
+        log.info("Saved %d confirmed lineups to %s (%d from this run; sources: %s)",
+                 len(kept), output_path, len(confirmed), ", ".join(sorted(sources)))
 
     return confirmed

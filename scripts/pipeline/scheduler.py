@@ -1178,8 +1178,11 @@ def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
                 # dashboard material; the order ticket carries an "XI ✓" flag
                 # per match instead.
                 if confirmed_matches:
-                    log.info("Lineups confirmed for %s (no notification — ticket carries the flag)",
-                             ", ".join(confirmed_matches))
+                    # the file also holds earlier kickoffs' sheets: name the ones asked for
+                    _asked = [mk for mk in actions_needed["lineup_fetch"] if mk in confirmed_matches]
+                    if _asked:
+                        log.info("Lineups confirmed for %s (no notification — ticket carries the flag)",
+                                 ", ".join(_asked))
                     # Fantacalcio T-60: official XIs are the biggest p_play
                     # update of the week — rebuild the advice and push a diff
                     # while the league deadline (first kickoff) is still open.

@@ -130,7 +130,7 @@ def test_espn_parser_on_the_roma_atalanta_specimen(monkeypatch):
     assert es.fetch_lineups_espn(odds, league="ligue_1") == {}   # no ESPN code mapped: nothing, no error
 
 
-def _health_env(tmp_path, monkeypatch, kickoff_iso, chain=None, sheets=()):
+def _health_env(tmp_path, monkeypatch, kickoff_iso, chain=None, sheets=(), sheets_at="2026-09-06T15:05:00+00:00"):
     import scripts.pipeline.health_check as hc
     up = tmp_path / "upcoming"
     up.mkdir(parents=True, exist_ok=True)
@@ -138,7 +138,9 @@ def _health_env(tmp_path, monkeypatch, kickoff_iso, chain=None, sheets=()):
     if chain is not None:
         (up / "lineup_chain_status.json").write_text(json.dumps(chain))
     if sheets:
-        (up / "confirmed_lineups.json").write_text(json.dumps({"matches": {k: {} for k in sheets}}))
+        (up / "confirmed_lineups.json").write_text(
+            json.dumps({"fetched_at": sheets_at, "matches": {k: {"home_lineup": ["a"] * 11} for k in sheets}})
+        )
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
     return hc
 
@@ -184,7 +186,99 @@ def test_health_names_a_fetcher_that_never_ran(tmp_path, monkeypatch):
     from datetime import UTC, datetime
     hc = _health_env(tmp_path, monkeypatch, "2026-09-06T16:00:00Z")   # no chain file at all
     out = hc.check_lineup_sources(now=datetime(2026, 9, 6, 15, 45, tzinfo=UTC), probe=lambda: 200)
-    assert out["status"] == "CRITICAL" and "nessun run del fetcher" in out["reason"]
+    assert out["status"] == "CRITICAL" and "no fetch run on file" in out["reason"]
+
+
+def test_health_counts_a_sheet_an_earlier_run_delivered(tmp_path, monkeypatch):
+    """Frosinone v Inter, 2026-12-05: its sheet came at T-55; the run for the
+    next kickoff returned that match's sheet only, and from then on the report
+    said CRITICAL "no team sheet" for a match being played on its sheet."""
+    from datetime import UTC, datetime
+    later_run = {"checked_at": "2026-09-06T17:06:00+00:00", "confirmed": ["Napoli vs Lecce"], "reason": None}
+    now = datetime(2026, 9, 6, 17, 20, tzinfo=UTC)          # 80 minutes after kickoff
+    hc = _health_env(tmp_path, monkeypatch, "2026-09-06T16:00:00Z", chain=later_run,
+                     sheets=("Bologna vs Sassuolo", "Napoli vs Lecce"))
+    out = hc.check_lineup_sources(now=now, probe=lambda: 200)
+    assert out["status"] == "OK" and out["missing_sheets"] == []
+    # without it the match IS missing, and the reason is not "no run": a run happened
+    hc = _health_env(tmp_path, monkeypatch, "2026-09-06T16:00:00Z", chain=later_run, sheets=("Napoli vs Lecce",))
+    out = hc.check_lineup_sources(now=now, probe=lambda: 200)
+    assert out["status"] == "CRITICAL" and out["missing_sheets"] == ["Bologna vs Sassuolo"]
+    assert "2026-09-06T17:06Z, had sheets for other matches only" in out["reason"]
+
+
+def test_health_does_not_count_a_sheet_from_another_day_or_one_nobody_can_date(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+    now = datetime(2026, 9, 6, 15, 45, tzinfo=UTC)
+    stale = _health_env(tmp_path, monkeypatch, "2026-09-06T16:00:00Z", sheets=("Bologna vs Sassuolo",),
+                        sheets_at="2026-09-05T15:05:00+00:00")
+    assert stale.check_lineup_sources(now=now, probe=lambda: 200)["status"] == "CRITICAL"
+    undated = _health_env(tmp_path, monkeypatch, "2026-09-06T16:00:00Z", sheets=("Bologna vs Sassuolo",), sheets_at=None)
+    assert undated.check_lineup_sources(now=now, probe=lambda: 200)["status"] == "CRITICAL"
+    fresh = _health_env(tmp_path, monkeypatch, "2026-09-06T16:00:00Z", sheets=("Bologna vs Sassuolo",))
+    assert fresh.check_lineup_sources(now=now, probe=lambda: 200)["status"] == "OK"
+
+
+def _sheet(home: str, away: str) -> dict:
+    return {"home_team": home, "away_team": away, "home_lineup": ["a"] * 11, "away_lineup": ["b"] * 11,
+            "home_bench": [], "away_bench": [], "source_api": "espn", "lineup_source": "confirmed"}
+
+
+def test_a_later_run_keeps_the_sheet_of_the_match_that_kicked_off_before(tmp_path, monkeypatch):
+    import scraper.espn_lineups as es
+    import scraper.sofascore_lineups as ss
+
+    monkeypatch.setattr(lf, "LINEUP_CHAIN_FILE", tmp_path / "lineup_chain_status.json")
+    monkeypatch.setattr(lf, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(ss, "fetch_all_lineups", lambda *a, **k: {})
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: None)
+    odds = {"Frosinone vs Inter": {"commence_time": "2026-12-05T17:00:00Z"},
+            "Napoli vs Lecce": {"commence_time": "2026-12-05T19:45:00Z"}}
+    path = tmp_path / "upcoming" / "confirmed_lineups.json"
+
+    monkeypatch.setattr(es, "fetch_lineups_espn", lambda *a, **k: {"Frosinone vs Inter": _sheet("Frosinone", "Inter")})
+    assert set(lf.fetch_and_save_lineups(odds, deadline_sec=0)) == {"Frosinone vs Inter"}
+    first = json.loads(path.read_text())["matches"]["Frosinone vs Inter"]["confirmed_at"]
+
+    # the run for the next kickoff: the source returns that match alone
+    monkeypatch.setattr(es, "fetch_lineups_espn", lambda *a, **k: {"Napoli vs Lecce": _sheet("Napoli", "Lecce")})
+    assert set(lf.fetch_and_save_lineups(odds, deadline_sec=0)) == {"Napoli vs Lecce"}   # the run's own sheets
+    saved = json.loads(path.read_text())
+    assert set(saved["matches"]) == {"Frosinone vs Inter", "Napoli vs Lecce"}
+    assert saved["matches"]["Frosinone vs Inter"]["confirmed_at"] == first
+    assert saved["matches"]["Frosinone vs Inter"]["home_lineup"] == ["a"] * 11
+    # and the run's status still says what THIS run confirmed
+    assert json.loads((tmp_path / "lineup_chain_status.json").read_text())["confirmed"] == ["Napoli vs Lecce"]
+
+    # a sheet returned again keeps the time it was first seen
+    monkeypatch.setattr(es, "fetch_lineups_espn", lambda *a, **k: {"Frosinone vs Inter": _sheet("Frosinone", "Inter")})
+    lf.fetch_and_save_lineups(odds, deadline_sec=0)
+    assert json.loads(path.read_text())["matches"]["Frosinone vs Inter"]["confirmed_at"] == first
+
+
+def test_merge_drops_a_sheet_older_than_half_a_day_and_one_nobody_can_date(tmp_path):
+    from datetime import UTC, datetime
+    now = datetime(2026, 12, 6, 14, 0, tzinfo=UTC)
+    path = tmp_path / "confirmed_lineups.json"
+    path.write_text(json.dumps({
+        "fetched_at": "2026-12-06T13:10:00+00:00",
+        "matches": {
+            "Yesterday vs Match": {"confirmed_at": "2026-12-05T16:05:00+00:00"},      # 22h: history
+            "Lunch vs Kickoff": {"confirmed_at": "2026-12-06T10:35:00+00:00"},        # 3.5h: being played
+            "Written vs Before": {},                                                  # no stamp: the file's
+            "From vs Tomorrow": {"confirmed_at": "2026-12-07T10:00:00+00:00"},        # a clock that is wrong
+        },
+    }))
+    assert set(lf.fresh_sheets(path, now)) == {"Lunch vs Kickoff", "Written vs Before"}
+    merged = lf.merge_sheets({"Genoa vs Torino": {"home_lineup": []}}, lf.fresh_sheets(path, now), now)
+    assert set(merged) == {"Lunch vs Kickoff", "Written vs Before", "Genoa vs Torino"}
+    assert merged["Genoa vs Torino"]["confirmed_at"] == now.isoformat()
+    # no file, a broken file, a file with no date at all: nothing is counted
+    assert lf.fresh_sheets(tmp_path / "absent.json", now) == {}
+    path.write_text("{not json")
+    assert lf.fresh_sheets(path, now) == {}
+    path.write_text(json.dumps({"matches": {"Nobody vs Knows": {}}}))
+    assert lf.fresh_sheets(path, now) == {}
 
 
 def test_late_sheet_retriggers_the_prediction_update():

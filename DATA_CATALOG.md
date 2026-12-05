@@ -5189,6 +5189,13 @@ sources: {sofascore: {n, last_failure_status}, espn: {n}, football_data: {key_se
 no_lineup_field}, api_football: {key_set, n, error}}, reason}` — `reason` is the one-line Italian
 explanation the scheduler pushes to Telegram (once per match) when a match has no team sheet.
 
+**A sheet stays on file for 12 hours (`SHEET_KEEP_HOURS`, 2026-12-05).** Every sheet carries `confirmed_at` (when it was first
+seen) and a run writes its own sheets PLUS the fresh ones already on file (`merge_sheets`, `fresh_sheets`). Until then each run
+replaced the file: the run for the next kickoff no longer gets the earlier match's sheet back from the source, so that sheet
+vanished while its match was being played and `health_check.check_lineup_sources` (which looks 3h past kickoff) said CRITICAL
+"no team sheet" for a match whose sheet had arrived at T-55 (Frosinone v Inter). The check reads the file through `fresh_sheets`:
+a sheet from another day, or one nobody can date, is not counted. `lineup_chain_status.json` `confirmed` is still the last RUN's.
+
 **Readers:** `scripts/betting/player_predictions.py::match_player_floors` (the official sheet wins
 over the predicted XI; names accent-folded to the pms spelling — ESPN writes `Pasalic`),
 `scripts/fantacalcio/lineup_check.py`, `scripts/pipeline/scheduler.py` (confirmation + notice).

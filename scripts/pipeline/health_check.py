@@ -1112,16 +1112,22 @@ def check_lineup_sources(now: datetime | None = None, probe=None) -> Dict:
         rep = json.loads((DATA_DIR / "upcoming" / "lineup_chain_status.json").read_text())
     except (OSError, ValueError):
         rep = {}
-    try:
-        sheets = set(json.loads((DATA_DIR / "upcoming" / "confirmed_lineups.json").read_text()).get("matches", {}))
-    except (OSError, ValueError):
-        sheets = set()
+    from scraper.lineup_fetcher import fresh_sheets
+
+    # the sheets on file, not the last run's alone: a later run for another
+    # kickoff does not return this match's sheet again
+    sheets = set(fresh_sheets(DATA_DIR / "upcoming" / "confirmed_lineups.json", now))
     sheets |= set(rep.get("confirmed") or [])
     due = [mk for mk, dt in near if (dt - now).total_seconds() <= LINEUP_DUE_MIN * 60 and mk not in sheets]
     if due:
         out["missing_sheets"] = due
         out["status"] = "CRITICAL"
-        why = rep.get("reason") or "nessun run del fetcher registrato"
+        if rep.get("reason"):
+            why = rep["reason"]
+        elif rep.get("checked_at"):
+            why = f"the last fetch run, {str(rep['checked_at'])[:16]}Z, had sheets for other matches only"
+        else:
+            why = "no fetch run on file"
         out["reason"] = (out["reason"] + " · " if out["reason"] else "") + \
             f"no team sheet for {', '.join(due)} ({why})"
     return out
