@@ -168,7 +168,7 @@
 | 5 | `data/parsed/events.parquet` | **12,095** | 373/380 union | ⚠ dual-keyed — see callout | FBref scorebox + Sofascore incidents | 2026-07-17 |
 | 6 | `data/parsed/goalkeeper_stats.parquet` | **6,897** | **380/380** | ✅ | FBref HTMLs (no fallback yet) | 2026-07-16 |
 | 7 | `data/parsed/shots.parquet` | 9,213 | **0** | ❌ FBref stopped serving `shots_all` | **Sofascore shotmap does NOT replace it** — see §`shots.parquet` | 64 days ago |
-| 8 | `data/parsed/match_id_mapping.parquet` | 15,889 | **380/380** hash + sofascore + understat | ✅ rebuilt 2026-07-17 | `build_match_id_mapping.py` | 2026-07-17 |
+| 8 | `data/parsed/match_id_mapping.parquet` | 8,111 | 131/131 with an ESPN event id (6,211 in all, from 2010-11) | ✅ written by every ESPN build | `build_espn_record.write_match_id_mapping` | 2026-12-05 |
 
 > ⚠️ **"330" was never the season — a Serie A season is 380.** Until 2026-07-16 this
 > table read `330/330 ✅` in several rows, which looks like *complete* and was not:
@@ -829,33 +829,19 @@ unreliable = df[df.days_dark > 3]   # scraper blind here — trust neither verdi
 
 ## 7. Cross-source mapping — match_id_mapping.parquet
 
-**File:** `data/parsed/match_id_mapping.parquet` (NEW today)
-**Rows:** 7,930 (all SA matches)
-**Columns:** `match_id` (canonical), `fbref_hash`, `sofascore_id`, `understat_id`, `match_date`, `home_team`, `away_team`, `season`, `league`
+**File:** `data/parsed/match_id_mapping.parquet` — one row per `matches.parquet` row (8,111 on 2026-12-05).
+**Columns:** `match_id` (canonical `{date}_{home}_{away}`), `match_date`, `home_team`, `away_team`, `season`, `league`, `sofascore_id`.
 
-### Why it exists
-- `matches.parquet` uses `2025-08-23_Genoa_Lecce` format (date+teams)
-- FBref files use 8-char hex hash (`0078428e`)
-- Sofascore uses numeric ID (`13981421`)
-- Understat uses its own numeric ID (`29844`)
+`sofascore_id` is **ESPN's event id, as text** (the column keeps the name every reader selects; the tables under `data/external/sofascore/` are the ESPN record's since the 2026-12 rebuild). It is the only join between those tables (keyed on the event id) and the features (keyed on the canonical id): shot-level xG, situational xG, first-half splits and the goal timeline all inner-join on it, so a match missing here has shots and incidents on disk that no feature reads.
 
-**Without this mapping, you can't join FBref player_stats + Sofascore shotmap + Understat xG onto the same match.**
-
-### Coverage
-- `fbref_hash` found: 3,370/7,930 (42.5%) — post-2017 matches
-- `sofascore_id` found: 3,370/7,930 (42.5%)
-- `understat_id` found: 3,365/7,930 (42.4%)
-- **Pre-2017 matches:** no external source has them indexed, only exist in matches.parquet
+### Coverage (2026-12-05)
+- 6,211 of 8,111 rows carry an event id: every match from 2010-11 on. 2005-06 to 2009-10 exist only in the football-data.co.uk spine and have none.
+- There is no `fbref_hash` and no `understat_id` any more: neither source is read.
 
 ### How it's built
-`scripts/data/build_match_id_mapping.py`:
-1. Reads all `data/raw/html/*/fixtures.html` → (home, away, date) → fbref_hash
-2. Reads all `data/external/sofascore/fixtures_YYYY_YYYY.json` → sofascore_id
-3. Reads `data/external/understat/matches_xg.parquet` → understat_id
-4. Joins all three against matches.parquet on (home, away, date)
+`scripts.data.build_espn_record.write_match_id_mapping`, at the end of **every** ESPN build (so with every daily ingest). Joined on `(season, home, away)`, the key `update_matches` uses: a pairing is played once a season and the two feeds do not always agree on the day (football-data.co.uk has Roma v Inter on 2012-02-04, ESPN on the 5th). Written only when it differs from the file on disk.
 
-### Auto-refresh
-Now runs as Step 8 in the weekly orchestrator (added today).
+> **Until 2026-12-05 a separate script (`build_match_id_mapping.py`, deleted) built this file and only the weekly job ran it.** The copy on disk predated the archive's extension back to 2010-11: ids for 2,281 of the record's 6,211 matches, nothing before 2020-21. 64 shot-quality columns (`*_shot_*`, `*_xg_share_*`, `*_xg_conceded_share_*`; eight of them inputs of each O/U model) were blank for ten seasons of shots lying next to them, and the goal timeline held 2,124 matches. `health_check._mapping_coverage` now counts the record's matches the mapping does not hold (it used to warn only when no row had an id), and `goal_process.build_goal_timeline` rebuilds when the mapping is newer than its watermark, not only the incidents.
 
 ---
 
@@ -867,34 +853,19 @@ Now runs as Step 8 in the weekly orchestrator (added today).
 - Does: matches.parquet update + injuries + features rebuild (if >24h stale) + predictions
 - **Bottleneck:** Odds API quota — if exhausted, pipeline aborts early
 
-### Level 2 — Weekly (NEW)
-**`com.seriea-pipeline.weekly-data-refresh.plist`** (Monday 04:00)
+### Level 2 — Weekly
+**`com.seriea-pipeline.weekly-data-refresh.plist`** (Monday 05:00) runs `scripts/pipeline/refresh_weekly_data.py`: four in-process steps, rewritten 2026-12-05 for the rebuilt sources.
 
-Runs `scripts/pipeline/refresh_weekly_data.py` which does 13 steps:
+| # | Step | What it runs | Output |
+|---|------|--------------|--------|
+| 1 | `espn_record` | `build_espn_record.refresh()` (the daily ingest's own call) | the ESPN tables, `matches.parquet` cells, `match_id_mapping.parquet` |
+| 2 | `football_data` | `scraper.odds.refresh_season_file(max_age_hours=0)` | `data/external/odds/I1_<season>.csv` (results and closing prices of the season in play) |
+| 3 | `weather` | `scraper.weather.fetch_weather_for_matches(played matches)` | `data/external/weather.parquet` (measured weather; this job is its only writer, the archive is ~5 days behind) |
+| 4 | `id_mapping` | `health_check._mapping_coverage` | a check: every match of the record is in the mapping |
 
-| # | Step | Source | Output |
-|---|------|--------|--------|
-| 1 | FBref fixtures.html refresh | botasaurus → fbref.com | `data/raw/html/2025_2026/fixtures.html` |
-| 2 | FBref missing match HTMLs | `scrape_fbref_missing.py` — **run it visible; `--headless` cannot pass Cloudflare Turnstile** (measured 2026-07-16: headless = a 27 KB wall, visible = a 426 KB report in ~6s). The weekly job passes `--headless`, probes one page, reports, and exits 0. | `data/raw/html/2025-2026/{fbref_8hex}.html` |
-| 3 | Parse player_stats | `parse_all_player_stats --season 2025-2026 --append` | player_stats.parquet |
-| 4 | Parse lineups | `parse_all_lineups --season 2025-2026 --append` | lineups.parquet |
-| 5 | Parse events | `parse_all_events --season 2025-2026 --append` | events.parquet |
-| 6 | Parse goalkeeper_stats | `parse_all_goalkeeper_stats --season 2025-2026 --append` | goalkeeper_stats.parquet |
-| 7 | Parse shots — **WATCH, not a required step** (2026-08-25) | `parse_all_shots --season CURRENT_SEASON --append` | shots.parquet. Still exits 1 — FBref removed `shots_all` in 2025-26 and it is still absent from all 8 cached 2026-27 reports (re-measured 2026-08-25). Its result is now recorded in `watches`, NOT `results`, so it no longer gates the job's exit code; it ran in the required loop before, which made `refresh_weekly_data` return 1 every single week on a dead upstream it cannot act on. Still executed, because a True here is the only signal that FBref restored the table. |
+Each step is independent; the exit code is 1 when any failed. **A step is added only if it can succeed from this machine.** The schedule this replaced (FBref download and five parsers, a Sofascore scrape, Understat, worldfootball referees, a Sofascore-to-FBref fill) read five sources that all refuse this machine: it could only exit 1, and a Sofascore scrape that answered would have written over the ESPN record. Those scripts are deleted.
 
-> ⚠️ `--season` is **required** on all five parsers — there is no all-seasons
-> default. `refresh_weekly_data.py` passes `--season CURRENT_SEASON`; the bare
-> form shown here before 2026-07-16 was never what the job ran, and running it
-> would rewrite the legacy 2024-25 `player_stats` slice (see that file's
-> `--season` comment). Only the named season is parsed.
-| 8 | Sofascore refresh | `scrape_sofascore.py --season 2025-2026` | 4 sofascore parquets |
-| 9 | Understat refresh | `scrape_understat_xg()` + `parse_all_understat` | understat/matches_xg.parquet |
-| 10 | Referee refresh | `scrape_all_referee_assignments` | referee_assignments.parquet |
-| 11 | Weather backfill | `fetch_weather_for_matches` w/ new home_team fallback | weather.parquet |
-| 12 | match_id mapping rebuild | `build_match_id_mapping.py` | match_id_mapping.parquet |
-| 13 | **Sofascore→FBref fallback** | `fallback_sofascore_to_fbref.py` (NEW) | fills player_stats, lineups, events from Sofascore when FBref fails |
-
-**All 13 steps are independent try/except** — one failure doesn't kill the rest.
+**The season's football-data.co.uk file is also asked for by the daily ingest** (`run_matchday_update`, at most once in 20 hours): `download_odds` is cache-first and until 2026-12-05 nothing ever asked the site again, so no match played after the first download had a closing price in the feature frame.
 
 Logs: `logs/launchd-weekly-data-refresh.log` + `logs/weekly-data-refresh.log`
 

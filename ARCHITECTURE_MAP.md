@@ -25,7 +25,6 @@ Flask web app + cli.py. This is the entire command/subscription surface.
 | health-monitor | `monitor --quiet` | `scripts/pipeline/monitor.py` |
 | matchweek-retrain | `weekly_retrain` | `scripts/pipeline/weekly_retrain.py` |
 | weekly-data-refresh | `refresh_weekly_data` | `scripts/pipeline/refresh_weekly_data.py` |
-| refresh-understat | `refresh_understat_players` | `scripts/data/refresh_understat_players.py` |
 | scrape-epl-current | `scrape_epl_match_reports` | `scripts/data/scrape_epl_match_reports.py` |
 | sofascore-watcher | `sofascore_watcher` | `scripts/data/sofascore_watcher.py` |
 | friendlies-refresh | `scraper.sofascore_friendlies` | `scraper/sofascore_friendlies.py` |
@@ -57,7 +56,11 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 > `scripts/pipeline/_refresh_fbref_fixtures.py`, had been failing silently since
 > April behind a `TypeError` that named the write and not Cloudflare. Neither had
 > a map entry. The pattern is not "files go missing", it is **a whole directory
-> nobody can see, so nothing in it can be missed.**
+> nobody can see, so nothing in it can be missed.** (Both files, the five
+> `parse_all_*` FBref parsers, `fallback_sofascore_to_fbref`,
+> `rekey_legacy_hash_ids`, `build_match_id_mapping` and
+> `refresh_understat_players` were deleted on 2026-12-05 with the weekly
+> schedule that called them: every source they read refuses this machine.)
 >
 > **Partial coverage started 2026-08-01** (`scripts/data/` section below). It is
 > seeded, NOT complete — files added since are listed there; the ~30 pre-existing
@@ -100,14 +103,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** content-owned key (`sofascore_player_id`, not position/order), atomic tmp+replace write, refuses to overwrite on an empty extraction, deterministic date-ordered walk, 8 tests in `tests/test_player_metadata_build.py` — all exercising state transitions (a correction landing, a thin JSON not erasing, idempotence) and each verified to fail against a mutated implementation.
 - ⚠️ **`market_value` is display-only — never a training feature.** Sofascore's `proposedMarketValueRaw` is the valuation served when the JSON was last fetched, not as of that kickoff, so a backfilled 2019 match carries today's number. `market_value_as_of` stamps the source match date.
 - ⚠️ **`age` in the file is a convenience copy.** Storing a computed age is what made the old file rot; derive from `date_of_birth`.
-
-#### 🔧 `scripts/data/rekey_legacy_hash_ids.py` — grade A · keep (idempotent one-shot)
-- **Does:** Rewrites legacy FBref-hash `match_id`s (`0005cd5f`) to the canonical `{date}_{home}_{away}` in `data/parsed/player_stats.parquet` and `goalkeeper_stats.parquet`. Dry-run by default; `--apply` writes. Safe to re-run — rows already canonical are skipped.
-- **Talks to:** imports `storage.paths.parsed_path`, pandas. No importers (CLI one-shot). Reads+writes the two parquets above, atomically via tmp+`os.replace`.
-- **Why it exists:** the writer keyed rows by `html_path.stem`, and FBref saves reports as `{hash}.html`. The 2026-07-17 fix repaired the writer and re-keyed only 2025-26; **2017-18 → 2023-24 stayed 100% hash-keyed for another 13 months**. A hash-vs-canonical mismatch never raises — `merge(on="match_id")` just returns nothing — so `adv_roll5_*` (76 cols), `tagg_roll5_*` (52) and player_impact's key-player block (8) were 0% filled for seven of the nine seasons in the training window, while the (season, team)-aggregating families next to them looked fine.
-- **To re-key any other parquet the old stem-keyed writer fed, the file is this one.** `goalkeeper_stats` has no `match_date` of its own and is served by the donor map derived from `player_stats` (same 2,640 ids, verified).
-- **Quality signals:** explicit home/away merge rather than groupby-apply, refuses to write below a 90% reconstruction floor, never mints a half-built id from a blank field, only ever touches hash-shaped ids; 12 tests in `tests/test_rekey_legacy_hash_ids.py`, each verified to fail against a mutated implementation (donor-overrides-local, no blank guard, no hash filter, one-sided-match accepted).
-- ⚠️ **A canonical id is authoritative even when the frame's own columns disagree with it.** Never "correct" one from the row — `matches.parquet` owns that id.
 
 ### `cli.py/` — 1 files
 
@@ -236,7 +231,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scraper/referee.py` — grade B · keep
 - **Does:** Scrape referee-per-match data from worldfootball.net for Series A, filling the missing referee column in historical imports.
-- **Talks to:** imported_by: cli.py, features/build.py, scripts/pipeline/refresh_weekly_data.py; imports: config/settings.py (DATA_DIR), config/team_names.py (normalize_team), pandas, requests, BeautifulSoup
+- **Talks to:** imported_by: cli.py, features/build.py; imports: config/settings.py (DATA_DIR), config/team_names.py (normalize_team), pandas, requests, BeautifulSoup
 - **Quality signals:** 80+ LOC (partial read), worldfootball.net scraper with season ID mappings, regex-based referee/team parsing, multi-league support (WF_LEAGUE_SLUGS, WF_COMP_CODES).
 
 
@@ -271,7 +266,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scraper/understat_scraper.py` — grade B · keep
 - **Does:** Scrape xG data from Understat for Serie A (2014+) using headless Chrome; falls back to regex extraction if JS fails.
-- **Talks to:** imported_by: scripts/pipeline/refresh_weekly_data.py, scripts/pipeline/run_full_pipeline.py; imports: config/settings.py, pandas, requests, Selenium (optional)
+- **Talks to:** imported_by: scripts/data/scrape_understat_matches.py (`SEASON_MAP` only; no scheduled caller and no dashboard button since 2026-12-05: the site serves a page with no data); imports: config/settings.py, pandas, requests, Selenium (optional)
 - **Quality signals:** 100+ LOC (partial read), UnderstatScraper class with headless Chrome via Selenium, JS extraction + regex fallback, rate limiting (3s), season map builder, league slug mapping.
 
 #### ⚫ `scraper/upcoming.py` — grade B · keep
@@ -281,7 +276,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scraper/weather.py` — grade A · keep
 - **Does:** Fetch historical weather data from Open-Meteo API (free, no key) for match venues using city coords; supports Serie A and EPL.
-- **Talks to:** imported_by: cli.py, scripts/pipeline/refresh_weekly_data.py, scripts/pipeline/run_full_pipeline.py; imports: config/settings.py (DATA_DIR), pandas, requests
+- **Talks to:** imported_by: cli.py, scripts/pipeline/refresh_weekly_data.py; imports: config/settings.py (DATA_DIR), pandas, requests
 - **Quality signals:** 80+ LOC (partial read), static VENUE_COORDS mapping for 30+ cities (Serie A + EPL + historical teams), archive-api.open-meteo.com endpoint, cached at weather.parquet.
 
 #### ⚫ `scraper/xcomp_scraper.py` — grade B · keep
@@ -425,11 +420,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Advanced momentum metrics: big win momentum, comeback patterns, late goal trends, pressure response, scoring patterns with time-decay weighting.
 - **Talks to:** Imported by: features/build.py, scripts/prediction/ensemble_prediction_engine.py. Functions: add_momentum_features(), compute_big_win_momentum(), compute_comeback_momentum(), compute_late_goal_trend(), compute_pressure_response(), add_enhanced_momentum_features(), compute_momentum_composite().
 - **Quality signals:** Specialized momentum detection; 9 functions cover different momentum aspects (big wins, comebacks, late goals, pressure response). Used in build.py and ensemble prediction.
-
-#### 🟢 `features/enhanced_weather.py` — grade B · keep
-- **Does:** Weather impact modeling: temperature, wind, rain effects on game dynamics with venue-specific patterns.
-- **Talks to:** Imports: features/venue.py. Imported by: features/build.py, scripts/prediction/ensemble_prediction_engine.py.
-- **Quality signals:** Depends on venue.py for stadium data; used in 2 prediction contexts.
 
 #### 🟢 `features/european_congestion.py` — grade B · keep
 - **Does:** European competition congestion flags: identifies teams playing European matches (UEFA, Champions League) and their scheduling stress.
@@ -618,8 +608,8 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `features/venue.py` — grade A · keep
 - **Does:** Venue features: stadium-specific effects (travel distance, altitude, capacity) with haversine distance calculation and all-league stadium database.
-- **Talks to:** Imported by: features/build.py, features/enhanced_weather.py, scripts/prediction/ensemble_prediction_engine.py. Functions: haversine_distance(), get_travel_distance(), get_altitude_difference(), get_stadium_capacity(), add_venue_features(). Constants: SERIE_A_STADIUMS, EPL_STADIUMS, LA_LIGA_STADIUMS, BUNDESLIGA_STADIUMS, LIGUE_1_STADIUMS, ALL_STADIUMS.
-- **Quality signals:** Comprehensive venue data: haversine distance for travel calculations, altitude differences, stadium capacities for 5 leagues. Constants define stadium databases (SERIE_A_STADIUMS, etc.). Used in 3 contexts (build, enhanced_weather, ensemble). Proper geographic calculations.
+- **Talks to:** Imported by: features/build.py, scripts/prediction/ensemble_prediction_engine.py. Functions: haversine_distance(), get_travel_distance(), get_altitude_difference(), get_stadium_capacity(), add_venue_features(). Constants: SERIE_A_STADIUMS, EPL_STADIUMS, LA_LIGA_STADIUMS, BUNDESLIGA_STADIUMS, LIGUE_1_STADIUMS, ALL_STADIUMS.
+- **Quality signals:** Comprehensive venue data: haversine distance for travel calculations, altitude differences, stadium capacities for 5 leagues. Constants define stadium databases (SERIE_A_STADIUMS, etc.). Used in 2 contexts (build, ensemble). Proper geographic calculations.
 
 #### 🟢 `features/xg_trends.py` — grade B · keep
 - **Does:** xG trend analysis: rolling xG momentum, directional trends (increasing/decreasing efficiency), xG regression detection.
@@ -885,11 +875,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** No imports or exporters.
 - **Quality signals:** Empty module package — only docstring present. Serves as documentation of module scope but no code.
 
-#### 🔧 `scripts/pipeline/_refresh_fbref_fixtures.py` — grade B · keep
-- **Does:** One-shot scraper that fetches and saves FBref Serie A fixture schedule HTML using Selenium/botasaurus for use by FBref HTML parsers.
-- **Talks to:** No imports; standalone script with __main__ entry point. Called via subprocess from refresh_weekly_data.py (fact card shows 0 importers).
-- **Quality signals:** ~75 LOC, focused single-purpose scraper. Has error handling (3 retries, JS overlay dismissal), basic logging, size validation. No type hints. Not imported by other modules — intended as standalone CLI/subprocess tool per docstring ('Called by refresh_weekly_data.py').
-
 #### 🟢 `scripts/pipeline/health_check.py` — grade A · keep
 - **Does:** Production health check system that validates system-wide integrity in seconds: data freshness, model staleness, betting performance, and missing dependencies.
 - **Talks to:** Imported by: monitor.py (run_health_check), scheduler.py (indirectly via monitor). Imports: config/settings.py. Internal checks reference: DATA_DIR, MODELS_DIR paths and betting health from auto_settle data.
@@ -920,10 +905,11 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imported by: health_check.py, run_full_pipeline.py, web/app.py. Imports: config/settings.py. Reads/writes data/pipeline_state.json (state file).
 - **Quality signals:** ~130 LOC with 9 functions managing state lifecycle (load, save, mark_predicted, mark_settled, get_new_results, etc). Clean API with safe defaults. Uses typing hints for return types. Good docstring. No external API calls.
 
-#### 🟢 `scripts/pipeline/refresh_weekly_data.py` — grade B · keep
-- **Does:** Weekly data refresh orchestrator (runs Mondays at 04:00): refreshes FBref HTMLs, parses stats, updates Sofascore/Understat scrapes, referee assignments, and weather backfill.
-- **Talks to:** Not imported by modules (runs as scheduled task); imports: config/leagues.py, scraper/{referee,understat_scraper,weather}.py, scripts/pipeline/notify.py. Orchestrates step_refresh_fbref_fixtures via subprocess.
-- **Quality signals:** ~80 LOC with clear step-based orchestration pattern. Each step wrapped in try/except for resilience (partial failures allowed). Uses subprocess.run with timeouts (3600s). Basic logging of success/failure. Has docstring explaining all 6 steps. No type hints.
+#### 🟢 `scripts/pipeline/refresh_weekly_data.py` — grade A · keep
+- **Does:** The weekly job (launchd `weekly-data-refresh`, Monday 05:00), rewritten 2026-12-05 for the rebuilt sources. Four in-process steps, each of which can succeed from this machine: `espn_record` (`build_espn_record.refresh`), `football_data` (`scraper.odds.refresh_season_file`, asked whatever the file's age), `weather` (the measured-weather archive for played matches; this job is its only writer), `id_mapping` (`health_check._mapping_coverage`). Exit 1 when any step failed; one failing never stops the others.
+- **Talks to:** Not imported (scheduled). Imports inside each step: `scripts/data/build_espn_record.py`, `scraper/odds.py`, `scraper/weather.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/notify.py` (the run card).
+- **To add a weekly step, the file is this one — and the step must be able to succeed from this machine.** The pre-rebuild schedule (FBref download + five parsers, Sofascore scrape, Understat, worldfootball referees) could only exit 1 and is deleted with its scripts; a Sofascore scrape that answered would have written over the ESPN record.
+- **Quality signals:** `STEPS` tuple is the whole schedule; `tests/test_weekly_refresh.py` holds the list, the exit code per failing step (differential), the card, and that no step imports a refused source.
 
 #### 🟢 `scripts/pipeline/run_full_pipeline.py` — grade A · keep
 - **Does:** Complete 32-step betting intelligence pipeline: orchestrates odds fetching, squad/lineup updates, ensemble predictions, model ensembles (over/under, handicap, cards, BTTS), betting engine, parlay generation, and result settlement.
