@@ -109,3 +109,32 @@ def test_the_market_verdict_is_printed_in_words():
                        "blend_vs_market": 0.01, "blend_vs_market_z": 2.9})
     assert won.startswith("BEATS THE MARKET")
 
+
+
+def test_the_1x2_section_says_what_the_model_was_released_against_and_what_the_price_says():
+    """Beating the base rate reads as exactly that, with the market line under it."""
+    from scripts.diagnostics.print_model_status import gate_line, render_1x2
+
+    meta = {
+        "variant": "universal/no_odds", "n_features": 38, "saved_at": "2026-12-04T21:40:00+00:00",
+        "cv_summary": {"last3_accuracy": 0.5123, "last3_logloss": 1.0001, "last3_brier": 0.1999},
+        "release_gate": {"mode": "baseline", "n_matches": 1140, "candidate_log_loss": 1.0001,
+                         "naive_log_loss": 1.0891, "skill_vs_naive": 0.0817, "vs_naive_z": 6.5},
+        "market_benchmark": {"verdict": "no_edge", "n": 1650, "model_log_loss": 1.0019,
+                             "market_log_loss": 0.9622, "model_vs_market": -0.0397,
+                             "model_vs_market_z": -5.42},
+    }
+
+    text = "\n".join(render_1x2(meta))
+
+    assert "vs the base rate on the same 1140 matches" in text and "1.0891" in text
+    assert "not an edge" in text
+    assert "NO EDGE OVER THE MARKET" in text and "z -5.42" in text
+
+    relative = gate_line({"mode": "relative", "n_matches": 400, "candidate_log_loss": 0.99,
+                          "incumbent_log_loss": 0.995})
+    assert "previous model" in relative and "0.995" in relative
+    assert "retrain" in gate_line({"mode": "absolute"})
+    assert gate_line(None) == "not recorded"
+    # metadata written before the benchmark existed says so, it does not go blank
+    assert "retrain" in "\n".join(render_1x2({"cv_summary": {}}))

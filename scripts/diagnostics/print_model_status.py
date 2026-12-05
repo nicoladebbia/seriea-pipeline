@@ -87,12 +87,12 @@ def ou_line_status(meta: dict) -> dict:
 
 
 def market_line(market: dict | None) -> str:
-    """One sentence for the O/U line's standing against the pre-match market."""
+    """One sentence for a model's standing against the pre-match market."""
     if not market:
         return "not measured (metadata predates the market benchmark: retrain to get it)"
     verdict = market.get("verdict")
     if verdict == "no_prices":
-        return "cannot be measured: no price history for this line in the feature frame"
+        return "cannot be measured: no price history for it in the feature frame"
     if verdict == "insufficient":
         return f"not enough priced matches ({market.get('n', 0)})"
     head = "BEATS THE MARKET" if verdict == "beats_market" else "NO EDGE OVER THE MARKET"
@@ -102,6 +102,24 @@ def market_line(market: dict | None) -> str:
     return (f"{head} — model ll {market.get('model_log_loss')} vs market {market.get('market_log_loss')} "
             f"on {market.get('n')} priced matches ({market.get('model_vs_market'):+.4f}, "
             f"z {market.get('model_vs_market_z'):+.2f}){blend}")
+
+
+def gate_line(gate: dict | None) -> str:
+    """One sentence for what the 1X2 model was released against."""
+    if not gate:
+        return "not recorded"
+    mode = gate.get("mode")
+    if mode == "relative":
+        return (f"vs the previous model on {gate.get('n_matches')} matches neither trained on: "
+                f"ll {gate.get('candidate_log_loss')} vs {gate.get('incumbent_log_loss')}")
+    if mode == "baseline":
+        return (f"vs the base rate on the same {gate.get('n_matches')} matches: "
+                f"ll {gate.get('candidate_log_loss')} vs {gate.get('naive_log_loss')} "
+                f"(skill {gate.get('skill_vs_naive')}, z {gate.get('vs_naive_z')}); "
+                "better than guessing, which is not an edge")
+    if mode == "absolute":
+        return "a fixed threshold (metadata predates the measured gate: retrain to get it)"
+    return str(gate.get("reason") or mode)
 
 
 def journal_edge(journal: dict, prefix: str = "O/U", now: datetime | None = None) -> dict:
@@ -245,6 +263,8 @@ def render_1x2(meta: dict) -> list[str]:
     if cv.get("all_folds_accuracy") is not None:
         o.append(f"    Walk-forward all folds:    acc {cv['all_folds_accuracy']:.2%}"
                  f"   ll {_f(cv.get('all_folds_logloss'))}")
+    o.append(f"    Release gate:              {gate_line(meta.get('release_gate'))}")
+    o.append(f"    Against the 1X2 price:     {market_line(meta.get('market_benchmark'))}")
     held = []
     if metrics.get("accuracy") is not None:
         held.append(f"acc {metrics['accuracy']:.2%}")

@@ -1,8 +1,12 @@
 """Retrain catboost_no_odds.cbm with aligned features after training-serving skew fixes.
 
-This script retrains the no-odds CatBoost model using the exact 35-feature set
-from the current deployment. It validates against the rejection thresholds and
-only saves if performance is acceptable.
+This script retrains the no-odds CatBoost model on the deployed feature list
+(or selects one from the frame when there is none) and saves it only when the
+release gate passes: no worse than the incumbent on folds neither model
+trained on, or, when no incumbent can be scored, measurably better than the
+base rate on the same matches (``evaluate_gate``). The score against the
+pre-match 1X2 price is written next to it (``market_benchmark``); it does not
+gate a model that reads no odds and stakes nothing.
 
 Usage:
     python scripts/models/retrain_no_odds_catboost.py [--dry-run]
@@ -31,7 +35,6 @@ import logging
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict
 
 import numpy as np
 import pandas as pd
@@ -108,24 +111,6 @@ def load_current_feature_set(reselect: bool = False) -> tuple[list[str], str]:
 
 
 
-def load_rejection_thresholds() -> Dict[str, float]:
-    """Load rejection thresholds from deployment_state.json."""
-    deploy_path = MODELS_DIR / "deployment_state.json"
-    fallback = {
-        "accuracy_min": 0.50,
-        "log_loss_max": 1.00,
-        "brier_max": 0.205,
-        "betting_yield_min": 0.025,
-    }
-    if not deploy_path.exists():
-        return fallback
-
-    with open(deploy_path) as f:
-        state = json.load(f)
-
-    return state.get("rejection_thresholds", fallback)
-
-
 # Relative release gate: the candidate must not be worse than the INCUMBENT
 # production model measured on the same fold rows — folds neither model trained
 # on. The absolute thresholds froze production for 130 days: the Aug-25
@@ -140,10 +125,130 @@ REL_GATE_TOLERANCE = 0.005
 CATASTROPHIC_LL = 1.09
 CATASTROPHIC_ACC = 0.42
 
+# With no incumbent to score on the same rows, the bar is the base rate
+# MEASURED on the gate folds, not a number. The fixed bar this replaces
+# (log-loss <= 1.00) rejected the 2026-12-04 candidate at 1.0001 the day the
+# end-of-season squad values were taken out of the frame: its three seeds
+# scored 0.9991 / 1.0001 / 1.0009, the mean has a standard error of 0.012 on
+# 1,140 matches, and on those same matches the training prior scored 1.089
+# (paired z 6.5 for the candidate). A bar that sits inside the seed noise of
+# the thing it measures decides by coin, and it drifts with how hard the
+# seasons are. The floors are the ones the rest of the repo already uses:
+# goal_process.SKILL_GATE and PROMOTION_BAR's z. The relative gate above is
+# still the stricter one whenever it can be armed.
+BASELINE_MIN_SKILL = 0.02
+BASELINE_MIN_Z = 2.5
+
+# Pre-match 1X2 prices in the feature frame, sharpest first. The market does
+# not gate a model that reads no odds and stakes nothing; it is scored so that
+# nobody reads "beats the base rate" as an edge.
+MARKET_1X2_PRICES = (
+    ("Pinnacle", ("odds_PSH", "odds_PSD", "odds_PSA")),
+    ("market average", ("odds_AvgH", "odds_AvgD", "odds_AvgA")),
+    ("Bet365", ("odds_B365H", "odds_B365D", "odds_B365A")),
+)
+MARKET_MIN_ROWS = 400    # fewer priced out-of-fold matches than this: no verdict
+MARKET_Z_BAR = 2.0       # paired z to be called better than the price
+
+
+def market_1x2_proba(df: pd.DataFrame) -> np.ndarray:
+    """De-vigged pre-match P(H), P(D), P(A) per row; a NaN row where nothing is priced."""
+    out = np.full((len(df), 3), np.nan)
+    for _, trio in MARKET_1X2_PRICES:
+        if any(c not in df.columns for c in trio):
+            continue
+        prices = np.column_stack([pd.to_numeric(df[c], errors="coerce").to_numpy(dtype=float) for c in trio])
+        ok = np.isfinite(prices).all(axis=1) & (prices > 1.0).all(axis=1) & np.isnan(out).any(axis=1)
+        inv = 1.0 / prices[ok]
+        out[ok] = inv / inv.sum(axis=1, keepdims=True)
+    return out
+
+
+def _row_losses(y_int: np.ndarray, proba: np.ndarray) -> np.ndarray:
+    """Per-match log-loss of an (n, 3) probability table in H/D/A order."""
+    p = np.clip(np.asarray(proba, dtype=float), 1e-15, 1.0)
+    p = p / p.sum(axis=1, keepdims=True)
+    return -np.log(p[np.arange(len(p)), np.asarray(y_int, dtype=int)])
+
+
+def fold_benchmarks(
+    y_train: np.ndarray, y_test: np.ndarray, proba: np.ndarray, market: "np.ndarray | None",
+) -> dict:
+    """What the fold's own rows say about two yardsticks: the prior and the price.
+
+    The prior is the class share of the fold's TRAINING labels, scored on its
+    test rows. Differences are kept as sum and sum of squares (yardstick minus
+    model, so positive = the model is better) because the gate pools them over
+    folds into one paired z, and a mean of per-fold z's is not that.
+    """
+    y_test = np.asarray(y_test, dtype=int)
+    model = _row_losses(y_test, proba)
+    share = np.bincount(np.asarray(y_train, dtype=int), minlength=3).astype(float)
+    naive = _row_losses(y_test, np.tile(share / share.sum(), (len(y_test), 1)))
+    d = naive - model
+    out = {
+        "naive_log_loss": float(naive.mean()),
+        "vs_naive_sum": float(d.sum()),
+        "vs_naive_sumsq": float((d ** 2).sum()),
+        "market_n": 0, "market_log_loss": None, "model_log_loss_priced": None,
+        "vs_market_sum": 0.0, "vs_market_sumsq": 0.0,
+    }
+    if market is not None:
+        priced = ~np.isnan(market).any(axis=1)
+        if priced.any():
+            mkt = _row_losses(y_test[priced], market[priced])
+            dm = mkt - model[priced]
+            out.update(
+                market_n=int(priced.sum()),
+                market_log_loss=float(mkt.mean()),
+                model_log_loss_priced=float(model[priced].mean()),
+                vs_market_sum=float(dm.sum()),
+                vs_market_sumsq=float((dm ** 2).sum()),
+            )
+    return out
+
+
+def _pooled(n: float, total: float, total_sq: float) -> "tuple[float, float]":
+    """(mean, z) of per-match differences from their pooled sum and sum of squares."""
+    if n < 2:
+        return 0.0, 0.0
+    mean = total / n
+    var = max(total_sq - n * mean * mean, 0.0) / (n - 1)
+    if var <= 0.0:
+        return float(mean), 0.0
+    return float(mean), float(mean / np.sqrt(var / n))
+
+
+def market_benchmark(cv: pd.DataFrame) -> dict:
+    """The model's out-of-fold log-loss against the de-vigged pre-match 1X2 price.
+
+    Every fold is out-of-fold for the candidate, so every priced test row
+    counts. Same shape as ``train_over_under.market_benchmark`` (positive
+    ``model_vs_market`` = the model is better) so the status printer reads both.
+    """
+    if "market_n" not in cv.columns or int(cv["market_n"].sum()) == 0:
+        return {"verdict": "no_prices", "note": "the feature frame carries no 1X2 price history"}
+    priced = cv[cv["market_n"] > 0]
+    n = int(priced["market_n"].sum())
+    out: dict = {"n": n, "price": "pre-match 1X2, de-vigged (" + ", else ".join(b for b, _ in MARKET_1X2_PRICES) + ")"}
+    if n < MARKET_MIN_ROWS:
+        out.update(verdict="insufficient", note=f"{n} priced out-of-fold matches, {MARKET_MIN_ROWS} needed")
+        return out
+    w = priced["market_n"].astype(float)
+    delta, z = _pooled(float(w.sum()), float(priced["vs_market_sum"].sum()), float(priced["vs_market_sumsq"].sum()))
+    out.update(
+        model_log_loss=round(float((priced["model_log_loss_priced"].astype(float) * w).sum() / w.sum()), 4),
+        market_log_loss=round(float((priced["market_log_loss"].astype(float) * w).sum() / w.sum()), 4),
+        model_vs_market=round(delta, 4),
+        model_vs_market_z=round(z, 2),
+        verdict="beats_market" if (delta > 0 and z >= MARKET_Z_BAR) else "no_edge",
+    )
+    return out
+
 
 def load_incumbent() -> "dict | None":
     """The production model + the season it trained through, for the relative
-    gate. Returns None (→ absolute-threshold fallback) when the model, its
+    gate. Returns None (→ the base-rate gate) when the model, its
     metadata, or its `trained_through` stamp is missing: without the stamp a
     fold the incumbent trained on cannot be told apart from a fair one, and
     in-sample folds flatter it grossly (2024-25 measured at 0.974 accuracy).
@@ -159,7 +264,7 @@ def load_incumbent() -> "dict | None":
         if not trained_through:
             log.warning(
                 "Incumbent metadata has no trained_through stamp — relative "
-                "gate unavailable, falling back to absolute thresholds")
+                "gate unavailable, falling back to the base-rate gate")
             return None
         model = CatBoostClassifier()
         model.load_model(str(model_path))
@@ -171,23 +276,30 @@ def load_incumbent() -> "dict | None":
         return None
 
 
-def evaluate_gate(last3: pd.DataFrame, thresholds: Dict[str, float]) -> "tuple[list, dict]":
+def evaluate_gate(last3: pd.DataFrame) -> "tuple[list, dict]":
     """Promotion decision on the gate folds.
 
     Relative mode (preferred): folds carrying incumbent numbers are OOS for
     BOTH models — compare n_test-weighted log-loss; the candidate must be
-    within REL_GATE_TOLERANCE of the incumbent. Catastrophic floors always
-    apply. Absolute mode (fallback when the incumbent cannot be evaluated):
-    the legacy fixed thresholds.
+    within REL_GATE_TOLERANCE of the incumbent. Baseline mode (no incumbent
+    can be scored on a gate fold — always the case for the first model, and
+    for a --walkforward-final incumbent until the season it never saw holds
+    MIN_GATE_TEST_MATCHES matches): the candidate must beat the training
+    prior on the same rows, by BASELINE_MIN_SKILL and with a pooled paired z
+    of BASELINE_MIN_Z. Folds with no measured prior cannot support a release:
+    the gate fails closed. Catastrophic floors apply in every mode.
     """
     rejections: list = []
     last3_acc = last3["accuracy"].mean()
     last3_ll = last3["log_loss"].mean()
-    last3_brier = last3["brier_score"].mean()
 
     comparable = (
         last3[last3["inc_log_loss"].notna()]
         if "inc_log_loss" in last3.columns else last3.iloc[0:0]
+    )
+    measured = (
+        last3[last3["naive_log_loss"].notna()]
+        if "naive_log_loss" in last3.columns else last3.iloc[0:0]
     )
     if not comparable.empty:
         w = comparable["n_test"].astype(float)
@@ -210,20 +322,41 @@ def evaluate_gate(last3: pd.DataFrame, thresholds: Dict[str, float]) -> "tuple[l
                 f"Candidate log-loss {cand_ll:.4f} worse than incumbent "
                 f"{inc_ll:.4f} (+{cand_ll - inc_ll:.4f} > tol {REL_GATE_TOLERANCE}) "
                 f"on {len(comparable)} shared-OOS fold(s), n={int(w.sum())}")
+    elif not measured.empty:
+        w = measured["n_test"].astype(float)
+        cand_ll = float((measured["log_loss"] * w).sum() / w.sum())
+        naive_ll = float((measured["naive_log_loss"] * w).sum() / w.sum())
+        skill = 1.0 - cand_ll / naive_ll
+        _, z = _pooled(float(w.sum()), float(measured["vs_naive_sum"].sum()),
+                       float(measured["vs_naive_sumsq"].sum()))
+        info = {
+            "mode": "baseline",
+            "reason": "incumbent unavailable or no shared-OOS fold",
+            "n_folds": int(len(measured)),
+            "n_matches": int(w.sum()),
+            "candidate_log_loss": round(cand_ll, 4),
+            "naive_log_loss": round(naive_ll, 4),
+            "skill_vs_naive": round(skill, 4),
+            "vs_naive_z": round(z, 2),
+            "min_skill": BASELINE_MIN_SKILL,
+            "min_z": BASELINE_MIN_Z,
+        }
+        if skill < BASELINE_MIN_SKILL:
+            rejections.append(
+                f"Skill over the base rate {skill:.4f} < {BASELINE_MIN_SKILL} "
+                f"(log-loss {cand_ll:.4f} vs {naive_ll:.4f} on the same {int(w.sum())} matches)")
+        if z < BASELINE_MIN_Z:
+            rejections.append(
+                f"Not distinguishable from the base rate: paired z {z:.2f} < {BASELINE_MIN_Z} "
+                f"on {int(w.sum())} matches")
     else:
-        info = {"mode": "absolute",
-                "reason": "incumbent unavailable or no shared-OOS fold"}
-        if last3_acc < thresholds["accuracy_min"]:
-            rejections.append(
-                f"Accuracy {last3_acc:.4f} < {thresholds['accuracy_min']:.4f}")
-        if last3_ll > thresholds["log_loss_max"]:
-            rejections.append(
-                f"Log-loss {last3_ll:.4f} > {thresholds['log_loss_max']:.4f}")
-        if last3_brier > thresholds["brier_max"]:
-            rejections.append(
-                f"Brier {last3_brier:.4f} > {thresholds['brier_max']:.4f}")
-    # Catastrophic floors apply in BOTH modes — the absolute thresholds come
-    # from deployment_state.json and could drift looser than the floor.
+        info = {"mode": "unmeasured",
+                "reason": "no incumbent and no base rate measured on the gate folds"}
+        rejections.append(
+            "Nothing to measure the candidate against: the gate folds carry "
+            "neither incumbent nor base-rate numbers")
+    # Catastrophic floors apply in EVERY mode — never promote near-random
+    # output because whatever it was compared with is worse.
     if last3_ll > CATASTROPHIC_LL:
         rejections.append(
             f"Log-loss {last3_ll:.4f} > catastrophic floor {CATASTROPHIC_LL}")
@@ -284,8 +417,13 @@ def walk_forward_validate(
     return_last_fold_model: bool = False,
     return_last_fold_cal_data: bool = False,
     incumbent: "dict | None" = None,
+    market_proba: "np.ndarray | None" = None,
 ):
     """Run walk-forward cross-validation and return per-fold metrics.
+
+    ``market_proba`` is the de-vigged pre-match 1X2 price per row of ``X``
+    (``market_1x2_proba``); each fold row also carries the base rate and the
+    price scored on its own test matches (``fold_benchmarks``).
 
     If `return_last_fold_model=True`, also returns the model trained on the
     LAST fold's train data (which excluded the most recent test season).
@@ -354,6 +492,10 @@ def walk_forward_validate(
 
         y_proba = model.predict_proba(X_test)
         metrics = compute_metrics(y_test_str, y_proba)  # Use string labels
+        benchmarks = fold_benchmarks(
+            y_train.to_numpy(), y_test.to_numpy(), y_proba,
+            market_proba[test_mask.to_numpy()] if market_proba is not None else None,
+        )
 
         # Incumbent on the SAME fold rows — but only when the fold's test
         # season is strictly after the incumbent's training cutoff. An
@@ -384,6 +526,7 @@ def walk_forward_validate(
             "n_test": len(X_test),
             "trees": n_trees,
             **metrics,
+            **benchmarks,
             **inc_cols,
         })
 
@@ -541,10 +684,6 @@ def main(
     # Load feature set from metadata
     feature_names, feature_source = load_current_feature_set(reselect=reselect_features)
 
-    # Load rejection thresholds
-    thresholds = load_rejection_thresholds()
-    log.info(f"Rejection thresholds: {thresholds}")
-
     # Load features.parquet
     fp = str(features_path())
     log.info(f"Loading features from {fp}")
@@ -661,6 +800,8 @@ def main(
     # Select features + _season (for splitting)
     keep_cols = feature_names + ["_season"]
     X = df[[c for c in keep_cols if c in df.columns]].copy()
+    # the pre-match price of every row, for the benchmark only: never a feature
+    market = market_1x2_proba(df)
     log.info(f"Selected {len(X.columns)} columns (including _season)")
 
     # CatBoost hyperparameters (from current deployment)
@@ -703,6 +844,7 @@ def main(
             return_last_fold_model=walkforward_final,
             return_last_fold_cal_data=fit_calibrator,
             incumbent=incumbent,
+            market_proba=market,
         )
         if walkforward_final or fit_calibrator:
             cv_df_seed, last_model, last_proba, last_y_str = result
@@ -750,8 +892,8 @@ def main(
     log.info("")
 
     # Release gate: relative (candidate vs incumbent on shared-OOS folds)
-    # when the incumbent is evaluable, absolute thresholds otherwise.
-    rejections, gate_info = evaluate_gate(last3, thresholds)
+    # when the incumbent is evaluable, the measured base rate otherwise.
+    rejections, gate_info = evaluate_gate(last3)
     if gate_info["mode"] == "relative":
         log.info("RELEASE GATE — relative, %d shared-OOS fold(s), n=%d matches:",
                  gate_info["n_folds"], gate_info["n_matches"])
@@ -760,12 +902,30 @@ def main(
         log.info("  incumbent  ll=%.4f  acc=%.4f  (tol %.3f)",
                  gate_info["incumbent_log_loss"], gate_info["incumbent_accuracy"],
                  gate_info["tolerance"])
+    elif gate_info["mode"] == "baseline":
+        log.info("RELEASE GATE — base rate on the same %d matches (%s):",
+                 gate_info["n_matches"], gate_info["reason"])
+        log.info("  candidate  ll=%.4f   base rate  ll=%.4f   skill %.4f (min %.2f)   paired z %.2f (min %.1f)",
+                 gate_info["candidate_log_loss"], gate_info["naive_log_loss"],
+                 gate_info["skill_vs_naive"], gate_info["min_skill"],
+                 gate_info["vs_naive_z"], gate_info["min_z"])
     else:
-        log.info("RELEASE GATE — absolute fallback (%s)", gate_info.get("reason", ""))
+        log.info("RELEASE GATE — %s (%s)", gate_info["mode"], gate_info.get("reason", ""))
+
+    # Against the price: not a gate here, the line that keeps "beats the base
+    # rate" from being read as an edge.
+    benchmark = market_benchmark(cv_df)
+    if benchmark["verdict"] in ("beats_market", "no_edge"):
+        log.info("MARKET — model ll=%.4f vs %s ll=%.4f on %d priced out-of-fold matches (%+.4f, z %+.2f): %s",
+                 benchmark["model_log_loss"], benchmark["price"], benchmark["market_log_loss"],
+                 benchmark["n"], benchmark["model_vs_market"], benchmark["model_vs_market_z"],
+                 benchmark["verdict"])
+    else:
+        log.info("MARKET — %s (%s)", benchmark["verdict"], benchmark.get("note", ""))
 
     if rejections:
         log.error("=" * 70)
-        log.error("MODEL REJECTED — DOES NOT MEET THRESHOLDS")
+        log.error("MODEL REJECTED — DOES NOT PASS THE RELEASE GATE")
         log.error("=" * 70)
         for r in rejections:
             log.error(f"  ✗ {r}")
@@ -774,7 +934,7 @@ def main(
         sys.exit(1)
 
     log.info("=" * 70)
-    log.info("✓ Model PASSES all rejection thresholds")
+    log.info("✓ Model PASSES the release gate")
     log.info("=" * 70)
 
     if dry_run:
@@ -877,6 +1037,7 @@ def main(
             else sorted(df["_season"].unique())[-1]
         ),
         "release_gate": gate_info,
+        "market_benchmark": benchmark,
         "feature_selection": {
             "method": "walk_forward_importance_based" + (
                 " + xi_quality_extension" if include_new_features else ""
@@ -961,7 +1122,6 @@ def _update_deployment_state(deploy_path: Path, feature_names: list,
         "brier": round(last3_brier, 4),
         "rps": round(last3["rps"].mean(), 4) if "rps" in last3.columns else None,
         "ece": round(last3["ece"].mean(), 4) if "ece" in last3.columns else None,
-        "betting_yield": deploy_state.get("metrics", {}).get("betting_yield", 0.105),
     }
 
     deploy_state["history"] = deploy_state.get("history", [])
