@@ -83,13 +83,38 @@ def test_rare_events_are_tier_c_and_unbuilt_engines_are_listed_not_priced():
     assert not any("Vince" in r["bet_type"] for r in out["markets"])
 
 
-def test_player_floors_are_tier_a_except_goalscorer():
-    out = _build()
+def test_a_player_rows_tier_is_read_from_the_engines_backtest():
+    """Every floor row was tier A by a constant, on a validation run against a
+    player table that no longer exists. The tier is the gate of the market IN
+    THE ROLE the row is priced for."""
+    gate = {"starter": {"shots_o15": {"passed": True, "skill": 0.083}, "goalscorer": {"passed": False, "skill": 0.004}},
+            "sub": {"shots_o15": {"passed": False, "skill": 0.009}}}
+    out = _build(floors_gate=gate)
     by = {p["bet_type"]: p for p in out["players"]}
-    assert by["Tiri totali del giocatore"]["tier"] == "A"
+    assert by["Tiri totali del giocatore"]["tier"] == "A" and by["Tiri totali del giocatore"]["skill"] == 0.083
     assert by["Tiri totali del giocatore"]["player"] == "Kean"
-    assert by["Giocatore marcatore"]["tier"] == "C"
-    assert by["Tiri totali del giocatore"]["contribution_pct"] is None  # placeholder until step 3
+    assert by["Giocatore marcatore"]["tier"] == "B"             # measured, short of the gate
+    assert by["Tiri totali del giocatore"]["contribution_pct"] is None
+
+    bench = {"home_players": [{**PLAYERS["home_players"][0], "role": "sub"}], "away_players": []}
+    on_bench = {p["bet_type"]: p for p in _build(floors_gate=gate, players=bench)["players"]}
+    assert on_bench["Tiri totali del giocatore"]["tier"] == "B" and on_bench["Tiri totali del giocatore"]["role"] == "sub"
+    assert on_bench["Giocatore marcatore"]["tier"] == "C"       # nobody measured a substitute's goal
+
+
+def test_no_backtest_file_means_no_tier_above_c():
+    out = _build()
+    assert {p["tier"] for p in out["players"]} == {"C"}
+    assert out["counts"]["C"] >= 2
+
+
+def test_a_row_priced_at_the_positions_base_rate_is_tier_c_whatever_the_market():
+    gate = {"starter": {"shots_o15": {"passed": True, "skill": 0.083}}}
+    players = {"home_players": [{"player_name": "New Signing", "position": None, "proj_minutes": 82.0, "role": "starter",
+                                 "markets": {"shots_o15": {"prob": 0.25, "label": "Shots Over 1.5", "source": "position_base"}}}],
+               "away_players": []}
+    row = _build(floors_gate=gate, players=players)["players"][0]
+    assert row["tier"] == "C" and row["basis"] == "position_base" and row["skill"] is None
 
 
 def test_missing_artifacts_degrade_to_empty_groups_and_are_named():
@@ -184,6 +209,34 @@ def test_player_rows_carry_split_and_contribution_with_the_halves_gate():
     measured = {"1h": 0.4, "2h": 0.45, "both": 0.18, "timing": "measured"}
     r = _split_row(measured, gate, "shots_o05")
     assert r["tier"] == "A" and r["1h_pct"] == 40.0 and r["both_pct"] == 18.0
-    assert _split_row(measured, gate, "sot_o05")["tier"] == "B"                 # not in the gate
+    assert _split_row(measured, {"shots_o05": {"passed": False, "skill": 0.01}}, "shots_o05")["tier"] == "B"
+    assert _split_row(measured, gate, "sot_o05")["tier"] == "C"                 # not in the gate: nobody measured it
     assert _split_row({**measured, "timing": "flat", "both": None}, gate, "shots_o05")["tier"] == "C"
     assert _split_row(None, gate, "shots_o05") is None
+
+
+def test_the_per_half_tier_is_a_starters():
+    """The per-half backtest scores a starter's 45/rest split. A substitute's
+    split (the second half alone) and a predicted starter's blend took its
+    tier A and its skill."""
+    from web.match_markets import _split_row
+    gate = {"shots_o05": {"passed": True, "skill": 0.03}}
+    measured = {"1h": 0.0, "2h": 0.3, "both": 0.0, "timing": "measured"}
+    assert _split_row(measured, gate, "shots_o05", "starter")["tier"] == "A"
+    for role in ("sub", "mixed"):
+        row = _split_row(measured, gate, "shots_o05", role)
+        assert row["tier"] == "C" and row["skill"] is None and row["2h_pct"] == 30.0
+
+
+def test_a_predicted_starters_blend_does_not_take_the_starters_tier():
+    """A predicted starter is priced P(starts) x starter + (1 - P(starts)) x
+    substitute. The backtest scores each role at its own minutes and nobody
+    scored the blend: it showed tier A with the starter's skill while its
+    substitute leg had failed the gate."""
+    gate = {"starter": {"shots_o15": {"passed": True, "skill": 0.083}, "goalscorer": {"passed": True, "skill": 0.02}},
+            "sub": {"shots_o15": {"passed": False, "skill": 0.009}}}
+    blended = {"home_players": [{**PLAYERS["home_players"][0], "role": "mixed", "start_prob": 0.6}], "away_players": []}
+    by = {p["bet_type"]: p for p in _build(floors_gate=gate, players=blended)["players"]}
+    shots = by["Tiri totali del giocatore"]
+    assert shots["tier"] == "B" and shots["skill"] is None and shots["role"] == "mixed"
+    assert by["Giocatore marcatore"]["tier"] == "C"            # one leg was never measured

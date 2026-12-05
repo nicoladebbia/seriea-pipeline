@@ -1650,26 +1650,22 @@ _COMPARATIVE_CACHE: dict = {"df": None, "mtime": 0.0, "base_rates": None}
 from scripts.betting.player_predictions import (  # noqa: E402
     lineup_entries as _lineup_entries,
     match_player_floors as _match_player_floors,
+    played_fixture_rows as _played_fixture_rows,
     player_engine as _player_engine,
     recent_xi as _recent_xi,
 )
 
-# Markets shown on the page, in display order. Goalscorer last (weakest, +6.9%).
+# Markets shown on the page, in display order: every market the engine prices
+# (player_predictions.TARGETS; a test holds the lists to it). How good each one
+# is, is on the match page's tier, read from the engine's backtest file.
 _FLOOR_DISPLAY_MARKETS = [
     "shots_o15", "sot_o05", "shots_o05", "shots_o25",
-    "sot_o15", "fouls_o05", "fouled_o05", "goalscorer",
-    "tackles_o05", "tackles_o15", "tackles_o25",
-    "passes_o195", "passes_o295", "passes_o395",
-    "duels_o25", "duels_o45", "intercepts_o05", "intercepts_o15",
+    "sot_o15", "fouls_o05", "fouls_o15", "fouled_o05", "goalscorer", "assists",
 ]
-# Headline-eligible subset: the near-universal floors (P(>=20 passes) ~ 0.9 for
-# half the pitch, tackles O0.5 / duels O2.5 similar) stay display-only —
-# otherwise they'd hijack every top-6 slot and bury the shots/SoT signal.
+# The markets a player's collapsed row may lead with.
 _FLOOR_HEADLINE_MARKETS = [
     "shots_o15", "sot_o05", "shots_o05", "shots_o25",
     "sot_o15", "fouls_o05", "fouled_o05", "goalscorer",
-    "tackles_o15", "tackles_o25", "passes_o395",
-    "duels_o45", "intercepts_o15",
 ]
 
 
@@ -1695,29 +1691,39 @@ def _attach_player_floors(proj_by_match: dict) -> None:
     # show the neutral outcome (occurred / didn't), never a red ❌.
     _GRADE_MIN_PROB = 0.55
 
-    def _actual_xi(home, away):
-        """For a PAST match: the actual starters + their actual stats, joined on
-        date+teams (not teams alone — double fixtures would mis-grade). Returns
-        ({name: actual_row}, match_date) or ({}, None) if the match hasn't been
-        played / isn't in pms.
+    def _actual_xi(home, away, date):
+        """For a match that has been PLAYED: its starters and their counts, by
+        the fixture's own date and sides. Returns ({name: actual_row}, day), or
+        ({}, None) when the record has no such match yet.
+
+        Until 2026-12-05 the date was not asked: the clubs' LAST meeting on file
+        (either ground, any season) made every upcoming fixture "past", so the
+        page showed last season's eleven and graded this week's numbers against
+        that result.
         """
-        mrows = pms[((pms["team"] == home) & (pms["opponent"] == away))
-                    | ((pms["team"] == away) & (pms["opponent"] == home))]
+        mrows = _played_fixture_rows(pms, home, away, date)
         if not len(mrows):
             return {}, None
-        last_date = mrows["date"].max()
-        played = mrows[(mrows["date"] == last_date) & (mrows["is_starter"] == True)]  # noqa: E712
-        return {r["player_name"]: r for _, r in played.iterrows()}, last_date
+        played = mrows[mrows["is_starter"] == True]  # noqa: E712
+        return {r["player_name"]: r for _, r in played.iterrows()}, mrows["date"].min()
 
     for match_key, proj in proj_by_match.items():
         lp = lp_matches.get(match_key)
         # For a PAST match, prefer the ACTUAL starters (so display + grading show
         # the same real XI). Detect "past" = we have the played row in pms.
-        actual_by_name, _ = _actual_xi(proj.get("home_team", ""), proj.get("away_team", ""))
+        actual_by_name, played_on = _actual_xi(proj.get("home_team", ""), proj.get("away_team", ""), proj.get("date"))
         is_past = bool(actual_by_name)
         if lp and not is_past:
             home_xi = _lineup_entries(lp.get("home_lineup", {}))
             away_xi = _lineup_entries(lp.get("away_lineup", {}))
+        elif is_past:
+            # the eleven that started it, off the record's own rows
+            def _started(team):
+                return [{"player_name": r["player_name"], "player_id": r["player_id"],
+                         "position": r["position"] if r["position"] == r["position"] else None,
+                         "is_starter": True, "lineup": "actual", "xi_status": None, "start_pct": None}
+                        for r in actual_by_name.values() if r["team"] == team]
+            home_xi, away_xi = _started(proj.get("home_team", "")), _started(proj.get("away_team", ""))
         else:
             home_xi = _recent_xi(pms, proj.get("home_team", ""))
             away_xi = _recent_xi(pms, proj.get("away_team", ""))
@@ -1726,6 +1732,8 @@ def _attach_player_floors(proj_by_match: dict) -> None:
         result = predict_match_players(
             proj.get("home_team", ""), proj.get("away_team", ""),
             home_xi, away_xi, pms=pms, base_rates=base_rates,
+            # graded against the result, so priced on what was known before it
+            as_of=played_on if is_past else None,
         )
 
         def _grade(name, market_key, prob):
@@ -1737,11 +1745,14 @@ def _attach_player_floors(proj_by_match: dict) -> None:
             cfg = _FLOOR_TARGETS.get(market_key)
             if not cfg:
                 return None
-            occurred = bool(row[cfg["col"]] >= cfg["line"] + 1)
+            count = row[cfg["col"]]
+            if count != count:      # the record holds no count for him in this match
+                return None
+            occurred = bool(count >= cfg["line"] + 1)
             graded = prob >= _GRADE_MIN_PROB
             return {
                 "occurred": occurred,
-                "actual": int(row[cfg["col"]]),
+                "actual": int(count),
                 "hit": occurred if graded else None,  # None = neutral (sub-threshold)
             }
 
@@ -1795,7 +1806,7 @@ def _attach_player_floors(proj_by_match: dict) -> None:
             "note": (f"Leak-free predictions vs ACTUAL result · {src}. "
                      "HIT/MISS only on ≥55% calls (a 17% call not hitting is correct, not a miss)."
                      if is_past else
-                     f"Validated leak-free model · {src}. Display only — betting gated."),
+                     f"Each player's own rate over his earlier matches · {src}. Display only."),
         }
 
 
@@ -2319,9 +2330,9 @@ def api_projections():
     except Exception as e:  # noqa: BLE001 - the page must render without the simulator
         log.warning("goal-process rows skipped on /api/projections: %s", e)
 
-    # Player floor markets (shots / SoT / fouls O-U per likely starter).
-    # Validated leak-free engine (see .plans/player-props-deep-plan.md): every
-    # market beats base rate on walk-forward Brier. DISPLAY only — betting gated.
+    # Player floor markets (shots / SoT / fouls / goal / assist per likely
+    # starter). DISPLAY only; what each market is worth is in
+    # data/models/player_floors/backtest.json (player_predictions.validate).
     try:
         _attach_player_floors({p.get("match"): p for p in projections})
     except Exception as e:

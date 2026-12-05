@@ -676,7 +676,7 @@ def test_player_rows_come_from_the_official_sheet_when_it_exists(monkeypatch, tm
     # names come back in the pms spelling, resolved by accent-folded match
     assert away["Éderson"]["lineup"] == "confirmed" and away["Éderson"]["is_starter"] and away["Éderson"]["player_id"] == 2
     assert away["Mario Pašalić"]["is_starter"] is False and away["Mario Pašalić"]["start_pct"] == 0.0
-    assert away["Atalanta 3"]["player_id"] is None and away["Atalanta 3"]["position"] == "M"
+    assert away["Atalanta 3"]["player_id"] is None and away["Atalanta 3"]["position"] is None
 
     # a partial sheet (fewer than MIN_CONFIRMED_XI names) is not an XI: fall back
     conf.write_text(json.dumps({"matches": {"Roma vs Atalanta": {"home_lineup": ["Paulo Dybala"], "away_lineup": ["Éderson"]}}}))
@@ -693,28 +693,26 @@ def test_uncertain_starter_is_priced_as_a_start_sub_mixture(monkeypatch):
     import scripts.betting.player_predictions as pp
     calls = []
 
-    def fake_predict(*, player_name, is_starter=True, proj_minutes=None, **kw):
-        calls.append((player_name, is_starter, proj_minutes))
+    def fake_predict(*, player_name, is_starter=True, **kw):
+        calls.append((player_name, is_starter))
         p = 0.6 if is_starter else 0.2
         one = {"label": "x", "prob": p, "odds_implied": round(1 / p, 2), "source": "player",
                "calibrated": False, "expected": 2.0 if is_starter else 0.5,
                "split": {"1h": p / 2, "2h": p / 2, "both": None, "exp_1h": 1.0, "exp_2h": 1.0, "timing": "measured"}}
-        return {"player_name": player_name, "proj_minutes": 80.0 if is_starter else proj_minutes,
+        return {"player_name": player_name, "proj_minutes": 80.0 if is_starter else pp.SUB_MINUTES,
                 "markets": {k: dict(one, split=dict(one["split"])) for k in pp.TARGETS}}
     monkeypatch.setattr(pp, "predict_player_markets", fake_predict)
     monkeypatch.setattr(pp, "start_calibration", lambda: [(0.0, 0.0), (1.0, 1.0)])   # identity: arithmetic only
     monkeypatch.setattr(pp, "_get_floor_calibration", lambda pms: None)
-    monkeypatch.setattr(pp, "_get_dispersion", lambda pms: None)
-    monkeypatch.setattr(pp, "_get_possession", lambda pms, league: (None, None))
     pms = pd.DataFrame({"player_name": [], "player_id": [], "position": [], "date": []})
     away = [
-        {"player_name": "Mario Pašalić", "player_id": 1, "position": "M", "is_starter": True, "proj_minutes": 75.0,
+        {"player_name": "Mario Pašalić", "player_id": 1, "position": "M", "is_starter": True,
          "lineup": "predicted", "xi_status": "likely", "start_pct": 72.0},
-        {"player_name": "Éderson", "player_id": 2, "position": "M", "is_starter": True, "proj_minutes": 80.0,
+        {"player_name": "Éderson", "player_id": 2, "position": "M", "is_starter": True,
          "lineup": "predicted", "xi_status": "certain", "start_pct": 100.0},
-        {"player_name": "Ademola Lookman", "player_id": 3, "position": "F", "is_starter": True, "proj_minutes": None,
+        {"player_name": "Ademola Lookman", "player_id": 3, "position": "F", "is_starter": True,
          "lineup": "confirmed", "xi_status": "confirmed", "start_pct": 100.0},
-        {"player_name": "Nicolò Zaniolo", "player_id": 4, "position": "F", "is_starter": False, "proj_minutes": 12.0,
+        {"player_name": "Nicolò Zaniolo", "player_id": 4, "position": "F", "is_starter": False,
          "lineup": "predicted", "xi_status": None, "start_pct": 30.0},
     ]
     out = pp.predict_match_players("Roma", "Atalanta", [], away, pms=pms, base_rates={})
@@ -729,7 +727,7 @@ def test_uncertain_starter_is_priced_as_a_start_sub_mixture(monkeypatch):
         assert "start_mix" not in by[name]          # identity map: a 100% starter is not mixed
     assert by["Éderson"]["markets"]["shots_o15"]["prob"] == 0.6 and by["Nicolò Zaniolo"]["markets"]["shots_o15"]["prob"] == 0.2
     # exactly one extra (sub-branch) call, for the uncertain starter only
-    assert [c for c in calls if c[1] is False and c[2] == pp.SUB_FALLBACK_MINUTES] == [("Mario Pašalić", False, 20.0)]
+    assert [c for c in calls if c[1] is False] == [("Mario Pašalić", False), ("Nicolò Zaniolo", False)]
 
 
 def test_player_who_never_entered_is_void_not_pending(tmp_path, monkeypatch):
@@ -796,20 +794,18 @@ def test_every_predicted_starter_is_mixed_through_the_measured_calibration(monke
 
     import scripts.betting.player_predictions as pp
 
-    def fake_predict(*, player_name, is_starter=True, proj_minutes=None, **kw):
+    def fake_predict(*, player_name, is_starter=True, **kw):
         p = 0.6 if is_starter else 0.2
         one = {"label": "x", "prob": p, "odds_implied": 1.67, "source": "player", "calibrated": False,
                "expected": 2.0 if is_starter else 0.5, "split": None}
-        return {"player_name": player_name, "proj_minutes": 80.0 if is_starter else proj_minutes,
+        return {"player_name": player_name, "proj_minutes": 80.0 if is_starter else pp.SUB_MINUTES,
                 "markets": {k: dict(one) for k in pp.TARGETS}}
     monkeypatch.setattr(pp, "predict_player_markets", fake_predict)
     monkeypatch.setattr(pp, "start_calibration", lambda: [(0.0, 0.1), (0.72, 0.43), (1.0, 0.83)])
     monkeypatch.setattr(pp, "_get_floor_calibration", lambda pms: None)
-    monkeypatch.setattr(pp, "_get_dispersion", lambda pms: None)
-    monkeypatch.setattr(pp, "_get_possession", lambda pms, league: (None, None))
-    away = [{"player_name": "Mario Pašalić", "player_id": 1, "position": "M", "is_starter": True, "proj_minutes": 75.0,
+    away = [{"player_name": "Mario Pašalić", "player_id": 1, "position": "M", "is_starter": True,
              "lineup": "predicted", "xi_status": "likely", "start_pct": 72.0},
-            {"player_name": "Éderson", "player_id": 2, "position": "M", "is_starter": True, "proj_minutes": 80.0,
+            {"player_name": "Éderson", "player_id": 2, "position": "M", "is_starter": True,
              "lineup": "predicted", "xi_status": "certain", "start_pct": 100.0}]
     out = pp.predict_match_players("Roma", "Atalanta", [], away, pms=pd.DataFrame(), base_rates={})
     by = {p["player_name"]: p for p in out["away_players"]}

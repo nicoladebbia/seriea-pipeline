@@ -2309,59 +2309,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
 
     # =========================================================================
-    # Step 22c: Player-Level Predictions (CatBoost per-player markets)
-    # =========================================================================
-    step(22, total_steps, "Running Player-Level Predictions")
-    try:
-        import json as _json
-
-        from scripts.betting.player_predictions import build_player_features, load_player_data, predict_player_markets
-
-        pms = load_player_data()
-        pms = build_player_features(pms)
-
-        # Get upcoming lineups from Sofascore data
-        lineups_path = DATA_DIR / "upcoming" / "lineups.json"
-        player_preds_all = {}
-
-        if lineups_path.exists():
-            with open(lineups_path) as f:
-                lineups = _json.load(f)
-
-            for match_key, match_data in lineups.items():
-                match_preds = {"home_players": [], "away_players": []}
-                for side, is_home in [("home", True), ("away", False)]:
-                    players = match_data.get(f"{side}_lineup", [])
-                    for p in players:
-                        pred = predict_player_markets(
-                            player_name=p.get("player_name", ""),
-                            player_id=p.get("player_id", 0),
-                            team=match_data.get(f"{side}_team", ""),
-                            opponent=match_data.get(f"{'away' if is_home else 'home'}_team", ""),
-                            position=p.get("position", "M"),
-                            is_home=is_home,
-                            pms=pms,
-                        )
-                        if pred and pred.get("markets"):
-                            match_preds[f"{side}_players"].append(pred)
-                player_preds_all[match_key] = match_preds
-
-            out_path = DATA_DIR / "upcoming" / "player_predictions.json"
-            from config.settings import atomic_write_json as _awj3
-            _awj3(out_path, player_preds_all)
-            total_players = sum(
-                len(m.get("home_players", [])) + len(m.get("away_players", []))
-                for m in player_preds_all.values()
-            )
-            print(f"  Generated player predictions for {total_players} players across {len(player_preds_all)} matches")
-        else:
-            # Fallback: use latest Sofascore data for current season starters
-            print("  No lineups.json found — skipping player predictions (run lineup scraper first)")
-    except Exception as e:
-        print(f"  Player predictions warning: {e}")
-        log.warning(f"Player predictions error: {e}")
-
-    # =========================================================================
     # Step 22d: Player Prop Odds & Value Scanner
     # =========================================================================
     step(22, total_steps, "Fetching Player Prop Odds & Scanning for Value")

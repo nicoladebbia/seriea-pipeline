@@ -1,62 +1,56 @@
 """
-Player-Level Floor Prediction Engine for Serie A / EPL
-======================================================
-Predicts per-player per-match floor markets:
-  1. Anytime Goalscorer (P(goals >= 1))
-  2. Player Shots O/U 0.5, 1.5, 2.5
-  3. Player Shots on Target O/U 0.5, 1.5
-  4. Player Fouls Committed O/U 0.5, 1.5
-  5. Player Fouls Drawn O/U 0.5
-  6. Player Tackles O/U 0.5, 1.5, 2.5
-  7. Player Passes Completed O/U 19.5, 29.5, 39.5 — negative binomial tail
-     (measured per-player over-dispersion 4.25x vs Poisson; tackles at 1.12
-     stay Poisson like fouls)
-  8. Player Duels Won O/U 2.5, 4.5 (dispersion 1.29 — Poisson + isotonic)
-  9. Player Interceptions O/U 0.5, 1.5 (dispersion 1.07 — Poisson)
+Player floor engine: per-player, per-match "at least N" markets for Serie A.
 
-Method (validated 2026-06-04 — see .plans/player-props-deep-plan.md):
-  Per-player EMPIRICAL per-90 rate, computed as an expanding mean over the
-  player's prior matches where they played 60+ minutes (leak-free, no current
-  match), scaled by LEAK-FREE projected minutes, fed through a Poisson tail to
-  P(>= k).
+Markets (``TARGETS``), each counted from a column of the match record's
+player table (``data/external/sofascore/player_match_stats.parquet``, written
+by ``scripts/data/build_espn_record.py``, every row ``source="espn"``):
 
-Why this and NOT a CatBoost stack / xG model:
-  - A 20-factor GBM overfit and died on the within-position control (6% vs 6%).
-  - The empirical per-90 rate SURVIVES every control: permutation (corr 0.43 ->
-    -0.005 shuffled), within-forwards (+0.34 spread), 7-season walk-forward
-    (corr 0.38-0.48, stable), and is naturally calibrated.
-  - Poisson on LEAK-FREE projected minutes beat the binary rate on a leak-free
-    test: Brier 0.1532 vs 0.1646 (base 0.1753), decile-calibration max error
-    0.066 vs 0.201, and held on the Over-1.5 tail (0.0468 vs 0.0509).
-  - The signal is a stable VOLUME HABIT (shots/SoT/fouls at 25-60% base rate),
-    not a rare binary (scorer 8%) dominated by single-match luck.
+  goals            Anytime goalscorer
+  assists          Anytime assist
+  total_shots      Shots over 0.5 / 1.5 / 2.5
+  shots_on_target  Shots on target over 0.5 / 1.5
+  fouls            Fouls committed over 0.5 / 1.5
+  was_fouled       Fouls drawn over 0.5
 
-Output contract (consumed by player_prop_odds.py + prop_tracker.py):
-  predict_match_players(...) -> {
-    home_team, away_team,
-    home_players: [ {player_name, player_id, team, opponent, position, is_home,
-                     proj_minutes, markets: {<key>: {label, prob, odds_implied}}} ],
-    away_players: [ ... ]
-  }
-  Each markets[key]["prob"] is the calibrated P(player clears the line).
+**A market with no column in the record is not in the table.** Tackles,
+completed passes, duels won and interceptions were ten more markets until
+2026-12-05: the ESPN roster does not count them, the Sofascore table that did
+is gone, and the first missing column raised ``KeyError: 'accurate_passes'``
+inside ``build_player_features``, which took every market down with it (no
+player row on any page from the rebuild on). They are deleted with the
+negative-binomial tail and the possession adjustment that only passes used.
+``tests/test_player_floors.py`` holds the table to the record's schema.
 
-Data source: data/external/sofascore/player_match_stats.parquet (101,875 SA rows
-+ premier_league variant, 2017-2026, 100% fill on shots/SoT/fouls/minutes).
-Per-event prop odds (player_shots, player_shots_on_target, player_goal_scorer_*)
-ARE fetched by player_prop_odds.py. BETTING stays gated (config betting_rules.json
-Player_Props) until a forward sample shows edge vs the line — predictability is
-validated, EDGE is not (and can't be backtested from one stale odds snapshot).
+Method: the player's own per-90 rate, an expanding mean over his PRIOR matches
+of 60+ minutes (the current match is never in it), times his projected
+minutes, through a Poisson tail to P(count >= k). A player with fewer than
+``MIN_PRIOR_MATCHES`` such matches gets his position's base rate instead.
+
+How good each market is, is read from a file, never from this docstring:
+``validate()`` walks forward season by season (calibration and base rates
+fitted on earlier seasons only), scores the served probability of every
+starter against the base rate of his POSITION, and writes
+``data/models/player_floors/backtest.json``. ``web/match_markets.py`` reads the
+tier of a player row from that file at request time; no file, no tier above C.
+
+Output contract (``predict_match_players``):
+  {home_team, away_team,
+   home_players: [{player_name, player_id, team, opponent, position, is_home,
+                   proj_minutes, prior_matches,
+                   markets: {<key>: {label, prob, odds_implied, source,
+                                     calibrated, expected, split}}}],
+   away_players: [...]}
 """
 
 import json
 import logging
 import math
+import weakref
 from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy import stats as _sps
 
 from config.settings import atomic_write_json
 from config.team_names import normalize_team_safe
@@ -69,33 +63,19 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = BASE_DIR / "data"
 SS_DIR = DATA_DIR / "external" / "sofascore"
 
+
+class PlayerRecordUnusable(ValueError):
+    """The player table is there and cannot feed the engine (a column a market
+    is counted from is missing). Not the same as "no table yet"."""
+
+
 def _canon(s: pd.Series) -> pd.Series:
-    """Canonicalise a column of team names.
+    """Canonicalise a column of team names with ``normalize_team_safe``.
 
-    This was a hand-typed six-entry dict covering Serie A only, which put the
-    two documented traps of this repo into one production engine. Team names
-    reach here straight from the Sofascore parquets, but the fixture side (and
-    therefore every lookup below) uses CANONICAL names, so any club the dict
-    did not know became a key nobody queries:
-
-    * "Liverpool FC" and "Liverpool" existed side by side as SEPARATE keys, so
-      the possession prior for Liverpool was built from part of its history and
-      the 2025-26 rows sat under a key no fixture ever asks for.
-    * "Coventry City" meant newly-promoted Coventry had no prior at all, so
-      every Coventry player silently lost the possession adjustment.
-
-    ``normalize_team_safe`` is a strict superset of the six entries (verified
-    name by name) and knows both active leagues, so it cannot go stale on a
-    promotion the way the literal did.
-
-    The reverse risk of a fuzzy normaliser is OVER-collapse: fusing two distinct
-    clubs into one key would merge their priors, the mirror of the bug above.
-    Audited across all four stats parquets and every team-ish column — the only
-    multi-source group is "Liverpool"/"Liverpool FC", which is the intended
-    merge. ``test_distinct_clubs_do_not_fuse`` pins the shared-name pairs.
-
-    Mapped over the DISTINCT values rather than per cell: these frames run to
-    ~100k rows over a few dozen clubs, and it keeps the collapse set auditable.
+    The fixture side (and so every lookup below) uses CANONICAL names; a club
+    filed under another spelling is a key nobody queries. Mapped over the
+    DISTINCT values rather than per cell: the frame runs to ~180k rows over a
+    few dozen clubs.
     """
     uniq = s.dropna().astype(str).unique()
     lookup = {v: normalize_team_safe(v) for v in uniq}
@@ -114,19 +94,15 @@ MAX_P90 = {
     "was_fouled": 6.0,
     "goals": 1.5,
     "assists": 1.0,
-    "accurate_passes": 95.0,   # p99 = 89
-    "tackles": 7.0,            # p99 = 6
-    "duels_won": 14.0,         # p99 = 13
-    "interceptions": 6.0,      # p99 = 5
 }
 
 # ── market definitions ───────────────────────────────────────────────────────
 # col: the per-match count column; line: "Over <line>" means count >= line+1;
 # k = line + 1 is the threshold for the Poisson tail P(count >= k).
+# Every col is a column of the match record's player table. A market whose
+# column the record does not hold does not belong here (see the module docstring).
 TARGETS = {
     "goalscorer":  {"col": "goals",           "line": 0, "label": "Anytime Goalscorer"},
-    # 2026-09-05: same rate engine as goalscorer, same tier C (declared, not
-    # measured); priced against player_assists on the per-event feed.
     "assists":     {"col": "assists",         "line": 0, "label": "Anytime Assist"},
     "shots_o05":   {"col": "total_shots",     "line": 0, "label": "Shots Over 0.5"},
     "shots_o15":   {"col": "total_shots",     "line": 1, "label": "Shots Over 1.5"},
@@ -136,22 +112,23 @@ TARGETS = {
     "fouls_o05":   {"col": "fouls",           "line": 0, "label": "Fouls Committed Over 0.5"},
     "fouls_o15":   {"col": "fouls",           "line": 1, "label": "Fouls Committed Over 1.5"},
     "fouled_o05":  {"col": "was_fouled",      "line": 0, "label": "Fouls Drawn Over 0.5"},
-    "tackles_o05": {"col": "tackles",         "line": 0, "label": "Tackles Over 0.5"},
-    "tackles_o15": {"col": "tackles",         "line": 1, "label": "Tackles Over 1.5"},
-    "tackles_o25": {"col": "tackles",         "line": 2, "label": "Tackles Over 2.5"},
-    "passes_o195": {"col": "accurate_passes", "line": 19, "label": "Passes Completed Over 19.5", "dist": "nbinom"},
-    "passes_o295": {"col": "accurate_passes", "line": 29, "label": "Passes Completed Over 29.5", "dist": "nbinom"},
-    "passes_o395": {"col": "accurate_passes", "line": 39, "label": "Passes Completed Over 39.5", "dist": "nbinom"},
-    "duels_o25":      {"col": "duels_won",     "line": 2, "label": "Duels Won Over 2.5"},
-    "duels_o45":      {"col": "duels_won",     "line": 4, "label": "Duels Won Over 4.5"},
-    "intercepts_o05": {"col": "interceptions", "line": 0, "label": "Interceptions Over 0.5"},
-    "intercepts_o15": {"col": "interceptions", "line": 1, "label": "Interceptions Over 1.5"},
 }
 
 # Distinct count columns we build per-90 priors for.
 _RATE_COLS = sorted({t["col"] for t in TARGETS.values()})
-# Columns whose targets declare an over-dispersed (negative binomial) tail.
-_NBINOM_COLS = sorted({t["col"] for t in TARGETS.values() if t.get("dist") == "nbinom"})
+# A player is priced GIVEN his role in the match (a prop on a player who never
+# enters is void): a starter at his own mean minutes when starting, a substitute
+# at SUB_MINUTES. Measured on the record (2026-12-05): substitute appearances
+# last 21.1 minutes on average, median 19; pricing each substitute at his own
+# prior substitute minutes instead moved Brier by under 0.001 either way.
+STARTER, SUB = "starter", "sub"
+# a predicted starter priced as P(starts) x starter + (1 - P(starts)) x substitute
+MIXED = "mixed"
+SUB_MINUTES = 20.0
+STARTER_MINUTES_UNKNOWN = 82.0   # a starter the record has never seen start
+# What the engine reads from the player table besides the count columns.
+_RECORD_COLS = ("player_id", "player_name", "team", "opponent", "position", "date", "minutes",
+                "is_starter", "is_home", "match_id", "season")
 
 # ---- per-interval split (E3, 2026-09-05) --------------------------------------
 # A player's expected events in a half = per-90 rate × minutes ON THE PITCH in
@@ -164,9 +141,9 @@ _NBINOM_COLS = sorted({t["col"] for t in TARGETS.values() if t.get("dist") == "n
 #     std of a player's own 1st-half share is 0.058 vs 0.056 binomial noise at
 #     that n — a player's shot-minute profile carries NO information beyond the
 #     league share, so no per-player timing term is fitted (it would be noise).
-#   • fouls, tackles, duels, passes, interceptions have no minute stamp in any
-#     catalog file → a flat 50/50 timing share, declared on the row
-#     (`timing: "flat"`), never validated; only shots / SoT halves are backtested.
+#   • fouls, goals and assists by player have no minute stamp in the player
+#     table → a flat 50/50 timing share, declared on the row (`timing: "flat"`),
+#     never validated; only shots / SoT halves are backtested.
 _SHOTS_PATH = SS_DIR / "all_shots_with_xg.parquet"
 _HALF_SHARE_CACHE: dict = {}
 
@@ -198,8 +175,7 @@ def _half_minutes(proj_minutes: float, is_starter: bool) -> tuple[float, float]:
     return m - h2, h2
 
 
-def _interval_split(lam90: float, k: int, dist: str, r: float | None,
-                    proj_minutes: float, is_starter: bool, share_1h: float) -> dict:
+def _interval_split(lam90: float, k: int, proj_minutes: float, is_starter: bool, share_1h: float) -> dict:
     """P(≥k) in each half and P(≥1 in BOTH halves) from a 90-minute expected
     count `lam90` (already scaled to proj_minutes). Halves are independent
     Poisson thinnings of the match process, so 'nei due tempi' is a product."""
@@ -210,9 +186,9 @@ def _interval_split(lam90: float, k: int, dist: str, r: float | None,
     lam1 = lam90 * (m1 / total) * (2.0 * share_1h)
     lam2 = lam90 * (m2 / total) * (2.0 * (1.0 - share_1h))
     return {
-        "1h": round(_count_tail(lam1, k, dist, r), 4),
-        "2h": round(_count_tail(lam2, k, dist, r), 4),
-        "both": round(_count_tail(lam1, 1, dist, r) * _count_tail(lam2, 1, dist, r), 4) if k == 1 else None,
+        "1h": round(_count_tail(lam1, k), 4),
+        "2h": round(_count_tail(lam2, k), 4),
+        "both": round(_count_tail(lam1, 1) * _count_tail(lam2, 1), 4) if k == 1 else None,
         "exp_1h": round(lam1, 3), "exp_2h": round(lam2, 3),
         "timing": "measured" if abs(share_1h - 0.5) > 1e-9 else "flat",
     }
@@ -222,26 +198,35 @@ def _interval_split(lam90: float, k: int, dist: str, r: float | None,
 # DATA LOADING
 # =============================================================================
 
-def load_player_data(league: str = "serie_a") -> pd.DataFrame:
-    """Load Sofascore player_match_stats for the given league.
+def _player_table_path(league: str = "serie_a") -> Path:
+    return SS_DIR / ("player_match_stats.parquet" if league == "serie_a"
+                     else f"player_match_stats_{league}.parquet")
 
-    league: "serie_a" -> player_match_stats.parquet
-            "premier_league" -> player_match_stats_premier_league.parquet
+
+def load_player_data(league: str = "serie_a") -> pd.DataFrame:
+    """The match record's player table for one league, ready for the priors.
+
+    Raises ``PlayerRecordUnusable`` naming the columns when a column a market
+    is counted from (or one the engine reads) is not in the file: a bare
+    ``KeyError`` from deep inside the priors was caught by every caller as "no
+    player rows" for a week. A count the record holds blank for a row STAYS
+    blank (it used to be filled with 0, i.e. "he played and did not shoot"):
+    the row then feeds neither a rate nor a base rate.
     """
-    fname = (
-        "player_match_stats.parquet"
-        if league == "serie_a"
-        else "player_match_stats_premier_league.parquet"
-    )
-    path = SS_DIR / fname
+    path = _player_table_path(league)
     log.info("Loading %s …", path.name)
     pms = pd.read_parquet(path)
+    missing = [c for c in (*_RATE_COLS, *_RECORD_COLS) if c not in pms.columns]
+    if missing:
+        unpriced = sorted(k for k, t in TARGETS.items() if t["col"] in missing)
+        raise PlayerRecordUnusable(
+            f"{path.name} has no column {missing}"
+            + (f": the markets {unpriced} are counted from them" if unpriced else ""))
     pms["team"] = _canon(pms["team"])
     pms["opponent"] = _canon(pms["opponent"])
     pms["date"] = pd.to_datetime(pms["date"])
-    for c in _RATE_COLS + ["minutes"]:
-        if c in pms.columns:
-            pms[c] = pd.to_numeric(pms[c], errors="coerce").fillna(0.0)
+    for c in [*_RATE_COLS, "minutes"]:
+        pms[c] = pd.to_numeric(pms[c], errors="coerce")
     return pms.sort_values("date").reset_index(drop=True)
 
 
@@ -255,12 +240,13 @@ def build_player_features(pms: pd.DataFrame) -> pd.DataFrame:
     For each rate column writes ``<col>_p90_prior`` = expanding mean of the
     player's per-90 count over PRIOR matches with minutes >= MIN_MINUTES_FOR_RATE
     (shifted, so the current match is excluded). Also writes ``min_prior`` =
-    expanding mean of prior minutes (the leak-free projected-minutes estimate)
-    and ``prior_n`` = count of prior 60+min matches.
+    expanding mean of prior minutes, ``start_min_prior`` = the same over the
+    matches he STARTED (a starter's projected minutes; his cameos off the bench
+    are not in it) and ``prior_n`` = count of prior 60+min matches.
 
     The same construction is used at training/eval and prediction time, so a
     player's latest row carries exactly the prior the engine would use for the
-    next fixture.
+    next fixture. A match whose count is blank is in no mean (NaN is skipped).
     """
     df = pms.sort_values(["player_id", "date"]).copy()
     is60 = df["minutes"] >= MIN_MINUTES_FOR_RATE
@@ -284,6 +270,10 @@ def build_player_features(pms: pd.DataFrame) -> pd.DataFrame:
     df["min_prior"] = df["minutes"].groupby(gid).transform(
         lambda s: s.shift().expanding().mean()
     )
+    # mean minutes of his PRIOR starts: what a starter is projected at
+    df["start_min_prior"] = df["minutes"].where(df["is_starter"] == True).groupby(gid).transform(  # noqa: E712
+        lambda s: s.shift().expanding().mean()
+    )
     # count of prior 60+min matches (current excluded)
     df["prior_n"] = (
         is60.astype(int).groupby(gid).transform(lambda s: s.shift().fillna(0).cumsum())
@@ -291,19 +281,38 @@ def build_player_features(pms: pd.DataFrame) -> pd.DataFrame:
     return df.sort_values("date").reset_index(drop=True)
 
 
-def _count_tail(lam: float, k: int, dist: str = "poisson", r: float | None = None) -> float:
-    """P(N >= k) for a count with mean lam. k is the threshold (line + 1).
+def next_match_priors(pdf: pd.DataFrame) -> tuple[dict[str, float | None], int, float | None]:
+    """(per-90 rate by column, 60+min matches, mean minutes when starting) over
+    EVERY match of one player's rows: the priors of the match he has not played
+    yet. The minutes fall back to his mean over all appearances when the record
+    has never seen him start.
 
-    dist: "poisson" (default) or "nbinom" with dispersion r (var = lam + lam²/r).
-    nbinom without a fitted r falls back to Poisson rather than guessing one.
+    The ``*_p90_prior`` columns of his latest row are the priors that row was
+    played on, so they leave his latest match out. The engine read them for the
+    next fixture until 2026-12-05: every served number was one match behind the
+    rows it is validated on, and a player with exactly ``MIN_PRIOR_MATCHES``
+    matches of 60 minutes was still priced as his position.
+    ``test_the_next_match_is_priced_on_the_priors_its_row_will_carry`` plays the
+    next match and compares.
     """
-    if lam <= 0:
+    minutes = pdf["minutes"]
+    is60 = minutes >= MIN_MINUTES_FOR_RATE
+    priors: dict[str, float | None] = {}
+    for col in _RATE_COLS:
+        rate = (pdf[col] / minutes * 90.0)[is60].mean()
+        cap = MAX_P90.get(col)
+        priors[col] = None if pd.isna(rate) else float(min(rate, cap) if cap is not None else rate)
+    mean_minutes = minutes[pdf["is_starter"] == True].mean()  # noqa: E712
+    if pd.isna(mean_minutes):
+        mean_minutes = minutes.mean()
+    return priors, int(is60.sum()), (None if pd.isna(mean_minutes) else float(mean_minutes))
+
+
+def _count_tail(lam: float, k: int) -> float:
+    """Poisson P(N >= k) for a count with mean lam. k is the threshold (line + 1)."""
+    if not lam > 0:        # zero, negative or NaN
         return 0.0
-    if dist == "nbinom" and r is not None and r > 0:
-        p = r / (r + lam)
-        return float(max(0.0, min(1.0, _sps.nbinom.sf(k - 1, r, p))))
-    # Poisson: P(N >= k) = 1 - sum_{i=0}^{k-1} e^-lam lam^i / i!  (stable series,
-    # no scipy on the hot path)
+    # P(N >= k) = 1 - sum_{i=0}^{k-1} e^-lam lam^i / i!  (stable series)
     cdf = 0.0
     term = math.exp(-lam)
     for i in range(k):
@@ -313,183 +322,159 @@ def _count_tail(lam: float, k: int, dist: str = "poisson", r: float | None = Non
     return max(0.0, min(1.0, 1.0 - cdf))
 
 
-def fit_dispersion(pms: pd.DataFrame) -> dict[str, float]:
-    """Method-of-moments NB dispersion r per over-dispersed column.
+def _role_rows(feat: pd.DataFrame, role: str) -> pd.DataFrame:
+    started = feat["is_starter"] == True  # noqa: E712
+    return feat[started] if role == STARTER else feat[~started]
 
-    Parameterization: var = m + m²/r (bigger r → closer to Poisson). Per-player
-    var/mean over 60+min rows for players with ≥10 such matches; r_i = m_i² /
-    (var_i − m_i); column r = median over players, clipped to [1, 50]. If the
-    column is near-Poisson overall (median var/mean ≤ 1.1) we return the cap —
-    fitting tiny excesses would just amplify noise.
+
+def _row_minutes(feat: pd.DataFrame, role: str) -> np.ndarray:
+    """The minutes each PLAYED row would have been projected at before kickoff,
+    given the role it was played in: the same rule as ``_projected_minutes``."""
+    if role == SUB:
+        return np.full(len(feat), SUB_MINUTES)
+    return feat["start_min_prior"].fillna(feat["min_prior"]).fillna(STARTER_MINUTES_UNKNOWN).to_numpy(dtype=float)
+
+
+def _projected_minutes(role: str, start_minutes: float | None) -> float:
+    if role == SUB:
+        return SUB_MINUTES
+    return float(start_minutes) if start_minutes is not None else STARTER_MINUTES_UNKNOWN
+
+
+def _raw_probs(feat: pd.DataFrame, key: str, role: str) -> np.ndarray:
+    """The uncalibrated P(clears the line) of every row of a priors frame, from
+    the row's own prior rate and the minutes of its role: what the engine says
+    for a player with a rate before any calibration."""
+    cfg = TARGETS[key]
+    lam = feat[f"{cfg['col']}_p90_prior"].to_numpy(dtype=float) * _row_minutes(feat, role) / 90.0
+    return np.array([_count_tail(float(x), cfg["line"] + 1) for x in lam])
+
+
+def _rated_rows(feat: pd.DataFrame, col: str, role: str) -> pd.DataFrame:
+    """Rows of one role the engine would price from the player's own rate, with
+    a count to grade them against."""
+    rows = _role_rows(feat, role)
+    return rows[(rows["prior_n"] >= MIN_PRIOR_MATCHES) & rows[f"{col}_p90_prior"].notna() & rows[col].notna()]
+
+
+def compute_position_base_rates(pms_feat: pd.DataFrame) -> dict[str, dict[str, dict[str, float]]]:
+    """{role: {market: {position: P(clears the line), "_overall": ...}}}: what a
+    player with fewer than MIN_PRIOR_MATCHES is priced at, the rate of his
+    position IN HIS ROLE. Computed from the data; a row with no count for the
+    market's column is not a miss, it is not counted.
+
+    Until 2026-12-05 there was one table (matches of 60+ minutes) and a
+    substitute got it times minutes/75, a factor nobody measured.
     """
-    sub = pms[pms["minutes"] >= MIN_MINUTES_FOR_RATE]
-    out: dict[str, float] = {}
-    for col in _NBINOM_COLS:
-        g = sub.groupby("player_id")[col].agg(["mean", "var", "count"])
-        g = g[(g["count"] >= 10) & (g["mean"] > 0) & g["var"].notna()]
-        if not len(g):
-            out[col] = 50.0
-            continue
-        if float((g["var"] / g["mean"]).median()) <= 1.1:
-            out[col] = 50.0
-            continue
-        excess = g["var"] - g["mean"]
-        ok = excess > 1e-9
-        r_i = g.loc[ok, "mean"] ** 2 / excess[ok]
-        out[col] = float(np.clip(float(np.median(r_i)), 1.0, 50.0))
-    return out
-
-
-_DISP_CACHE: dict = {"disp": None, "mtime": 0.0}
-
-
-def _get_dispersion(pms_feat: pd.DataFrame) -> dict[str, float]:
-    """Cached dispersion fits, rebuilt only when the data changes."""
-    path = SS_DIR / "player_match_stats.parquet"
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        mtime = 0.0
-    if _DISP_CACHE["disp"] is None or _DISP_CACHE["mtime"] != mtime:
-        _DISP_CACHE["disp"] = fit_dispersion(pms_feat)
-        _DISP_CACHE["mtime"] = mtime
-    return _DISP_CACHE["disp"]
-
-
-# ── possession context — passes adjustment (validated 2026-06-11) ────────────
-# lam_passes *= (clip(exp_match_poss / player_poss_ctx, 0.6, 1.6)) ** 0.5.
-# Ablation: beta=0.5 beat the raw habit rate on passes_o295/o395 in 8/8
-# season cells (delta -0.0002..-0.0019 Brier); beta=1.0 was mixed. Applied to
-# accurate_passes only — tackles showed no validated possession link. Any
-# missing prior (new team, missing parquet, unknown player) degrades to
-# factor 1.0 = the plain validated habit rate.
-_POSS_BETA = 0.5
-_POSS_RATIO_CLIP = (0.6, 1.6)
-_POSS_CACHE: dict = {"key": None, "team": None, "player": None}
-
-
-def _get_possession(
-    pms: pd.DataFrame, league: str = "serie_a",
-) -> tuple[dict[str, float] | None, dict[int, float] | None]:
-    """(team → latest leak-free possession prior, player_id → latest context).
-
-    Both are expanding means over PRIOR matches only (shifted), mirroring the
-    per-90 priors. Returns (None, None) when the team-stats parquet is missing.
-    """
-    fname = (
-        "match_team_stats.parquet"
-        if league == "serie_a"
-        else "match_team_stats_premier_league.parquet"
-    )
-    path = SS_DIR / fname
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        return None, None
-    key = (league, mtime)
-    if _POSS_CACHE["key"] == key:
-        return _POSS_CACHE["team"], _POSS_CACHE["player"]
-    mts = pd.read_parquet(path)
-    mts = mts[mts["period"] == "ALL"][["match_id", "team", "possession", "date"]].copy()
-    mts["team"] = _canon(mts["team"])
-    mts["date"] = pd.to_datetime(mts["date"])
-    mts = mts.sort_values("date")
-    mts["poss_prior"] = mts.groupby("team")["possession"].transform(
-        lambda s: s.shift().expanding().mean()
-    )
-    latest = mts.dropna(subset=["poss_prior"]).drop_duplicates("team", keep="last")
-    team_prior = dict(zip(latest["team"], latest["poss_prior"].astype(float)))
-
-    joined = pms.merge(
-        mts[["match_id", "team", "possession"]], on=["match_id", "team"], how="inner"
-    ).sort_values("date")
-    joined["poss_ctx"] = joined.groupby("player_id")["possession"].transform(
-        lambda s: s.shift().expanding().mean()
-    )
-    latest_p = joined.dropna(subset=["poss_ctx"]).drop_duplicates("player_id", keep="last")
-    player_ctx = dict(zip(latest_p["player_id"].astype(int), latest_p["poss_ctx"].astype(float)))
-
-    _POSS_CACHE.update(key=key, team=team_prior, player=player_ctx)
-    return team_prior, player_ctx
-
-
-def compute_position_base_rates(pms_feat: pd.DataFrame) -> dict[str, dict[str, float]]:
-    """Live fallback rates: P(clear line) by position, over 60+min matches.
-
-    Used when a player has < MIN_PRIOR_MATCHES of history. Computed from the
-    data, never hardcoded.
-    """
-    sub = pms_feat[pms_feat["minutes"] >= MIN_MINUTES_FOR_RATE]
-    rates: dict[str, dict[str, float]] = {}
-    for key, cfg in TARGETS.items():
-        col, line = cfg["col"], cfg["line"]
-        hit = (sub[col] >= line + 1)
-        by_pos = hit.groupby(sub["position"]).mean()
-        rates[key] = {str(p): float(v) for p, v in by_pos.items()}
-        rates[key]["_overall"] = float(hit.mean())
+    rates: dict[str, dict[str, dict[str, float]]] = {}
+    for role in (STARTER, SUB):
+        rows = _role_rows(pms_feat, role)
+        rates[role] = {}
+        for key, cfg in TARGETS.items():
+            col, line = cfg["col"], cfg["line"]
+            seen = rows[rows[col].notna()]
+            hit = (seen[col] >= line + 1)
+            by_pos = hit.groupby(seen["position"]).mean()
+            rates[role][key] = {str(pos): float(v) for pos, v in by_pos.items()}
+            rates[role][key]["_overall"] = float(hit.mean()) if len(hit) else 0.0
     return rates
 
 
 # =============================================================================
-# CALIBRATION — light isotonic on the markets the ECE diagnostic flags as off
+# CALIBRATION — isotonic, raw Poisson probability -> observed hit rate
 # =============================================================================
-# Measured 2026-06-04: 6/9 floor markets already empirically calibrated (ECE
-# <0.03) — fitting isotonic on those adds noise. Only the low "at least one"
-# bars over-predict slightly (Poisson zero-inflation: 1-exp(-λ) overstates
-# "≥1" when real counts have more zeros than Poisson). We fit maps for ALL
-# markets out-of-fold but only APPLY where the raw ECE warrants it; markets
-# already OK get an identity-ish map so the round-trip is a no-op.
-_CALIB_CACHE: dict = {"maps": None, "mtime": 0.0}
-# Markets whose RAW prob the ECE diagnostic flagged (>0.03). Others pass through.
-# 2026-06-11: passes (all lines) + low tackles bars flagged — NB fixes dispersion
-# but not zero-inflation (tactical benchings / early subs); isotonic mops up.
-_CALIBRATE_MARKETS = {
-    "shots_o05", "fouls_o05", "fouled_o05",
-    "tackles_o05", "tackles_o15",
-    "passes_o195", "passes_o295", "passes_o395",
-    "duels_o25", "duels_o45", "intercepts_o05",
-}
+# The low "at least one" bars over-predict (1 - exp(-λ) overstates "≥1" when
+# real counts have more zeros than a Poisson: an early substitution, a game
+# state). Every market gets a map PER ROLE, fitted on that role's rows built
+# the way the engine serves them, and only on rows before the ones it is
+# applied to.
+#
+# Until 2026-12-05 there was one map per market, for a hand-picked set of
+# markets, fitted on starters and substitutes together at each row's mean
+# minutes over ALL appearances. Measured walk-forward on the last four seasons
+# (Brier, served vs raw): it made a starter's number WORSE on six markets of
+# ten (shots over 0.5: 0.1952 against 0.1922 raw) and a substitute's far worse
+# (0.2547 against 0.2095), because a row played off the bench at a "projected"
+# 60 minutes taught the map that the Poisson overshoots. Per role, at the
+# role's minutes: 0.1879 and 0.2048. validate() scores served and raw side by
+# side on every run.
+_CALIB_CACHE: dict = {"maps": None, "frame": None}
+_MIN_CALIBRATION_ROWS = 500
 
 
-def _build_floor_calibration(pms_feat) -> dict:
-    """Fit a per-market isotonic map (raw Poisson prob -> empirical hit rate).
+def _build_floor_calibration(pms_feat: pd.DataFrame) -> dict[str, dict]:
+    """{role: {market: IsotonicRegression}}, raw Poisson prob -> hit rate.
 
-    Out-of-fold by construction: priors are leak-free (prior-only), so the raw
-    prob never saw the current match's outcome. Fitted only for the flagged
-    markets; returns {market_key: IsotonicRegression}.
+    The raw probability never saw the match it is graded on (priors are
+    prior-only), and the map is used on matches after the frame's last one. A
+    market with fewer than ``_MIN_CALIBRATION_ROWS`` rated rows in a role gets
+    no map there and is served raw.
     """
     from sklearn.isotonic import IsotonicRegression
 
-    m = pms_feat[(pms_feat["prior_n"] >= MIN_PRIOR_MATCHES)
-                 & pms_feat["min_prior"].notna()]
-    disp = _get_dispersion(pms_feat)
-    maps: dict = {}
-    for key in _CALIBRATE_MARKETS:
-        cfg = TARGETS[key]
-        col, line = cfg["col"], cfg["line"]
-        dist = cfg.get("dist", "poisson")
-        k = line + 1
-        lam = (m[f"{col}_p90_prior"].fillna(0).to_numpy()
-               * m["min_prior"].to_numpy() / 90.0)
-        raw = np.array([_count_tail(float(x), k, dist, disp.get(col)) for x in lam])
-        hit = (m[col] >= k).astype(int).to_numpy()
-        iso = IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0)
-        iso.fit(raw, hit)
-        maps[key] = iso
+    maps: dict[str, dict] = {STARTER: {}, SUB: {}}
+    for role in (STARTER, SUB):
+        for key, cfg in TARGETS.items():
+            m = _rated_rows(pms_feat, cfg["col"], role)
+            if len(m) < _MIN_CALIBRATION_ROWS:
+                continue
+            hit = (m[cfg["col"]] >= cfg["line"] + 1).astype(int).to_numpy()
+            iso = IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0)
+            iso.fit(_raw_probs(m, key, role), hit)
+            maps[role][key] = iso
     return maps
 
 
-def _get_floor_calibration(pms_feat) -> dict:
-    """Cached calibration maps, rebuilt only when the data changes."""
-    path = SS_DIR / "player_match_stats.parquet"
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        mtime = 0.0
-    if _CALIB_CACHE["maps"] is None or _CALIB_CACHE["mtime"] != mtime:
+def _get_floor_calibration(pms_feat: pd.DataFrame) -> dict[str, dict]:
+    """The maps of THIS frame, built once per frame object. (The cache was keyed
+    on the parquet's mtime while the maps came from whatever frame the caller
+    passed: the first caller's frame served every later one.)"""
+    held = _CALIB_CACHE["frame"]
+    if _CALIB_CACHE["maps"] is None or held is None or held() is not pms_feat:
         _CALIB_CACHE["maps"] = _build_floor_calibration(pms_feat)
-        _CALIB_CACHE["mtime"] = mtime
+        _CALIB_CACHE["frame"] = weakref.ref(pms_feat)
     return _CALIB_CACHE["maps"]
+
+
+_AS_OF_CACHE: dict = {}
+_AS_OF_CACHE_MAX = 16
+
+
+def _engine_as_of(pms_feat: pd.DataFrame, as_of: pd.Timestamp) -> tuple[dict, dict]:
+    """(position base rates, calibration maps) of the rows dated BEFORE ``as_of``.
+
+    A played match is graded on the page against its own result. The player's
+    rows were already cut at the match day; the maps and the base rates were the
+    whole frame's, the graded match and everything after it included. One build
+    per day asked for, per frame object.
+    """
+    key = pd.Timestamp(as_of)
+    held = _AS_OF_CACHE.get(key)
+    if held is not None and held[0]() is pms_feat:
+        return held[1], held[2]
+    before = pms_feat[pms_feat["date"] < key]
+    built = (weakref.ref(pms_feat), compute_position_base_rates(before), _build_floor_calibration(before))
+    while len(_AS_OF_CACHE) >= _AS_OF_CACHE_MAX:
+        _AS_OF_CACHE.pop(next(iter(_AS_OF_CACHE)))
+    _AS_OF_CACHE[key] = built
+    return built[1], built[2]
+
+
+def played_fixture_rows(pms: pd.DataFrame, home: str, away: str, date) -> pd.DataFrame:
+    """The record's player rows of ONE fixture, by its sides and its own day
+    (a kickoff near midnight can be filed a calendar day apart in two feeds);
+    empty when the record does not hold it. The date is asked because the same
+    pairing is played every season, at both grounds."""
+    try:
+        day = pd.Timestamp(str(date)[:10])
+    except (TypeError, ValueError):
+        return pms.iloc[0:0]
+    if day is pd.NaT:
+        return pms.iloc[0:0]
+    near = (pms["date"] - day).abs() <= pd.Timedelta(1, "D")
+    home_side = (pms["team"] == home) & (pms["opponent"] == away) & (pms["is_home"] == True)  # noqa: E712
+    away_side = (pms["team"] == away) & (pms["opponent"] == home) & (pms["is_home"] == False)  # noqa: E712
+    return pms[near & (home_side | away_side)]
 
 
 # =============================================================================
@@ -497,27 +482,28 @@ def _get_floor_calibration(pms_feat) -> dict:
 # =============================================================================
 
 def _player_market_probs(
-    p90_priors: dict[str, float],
+    p90_priors: dict[str, float | None],
     proj_minutes: float,
-    position: str,
+    position: str | None,
     prior_n: int,
-    base_rates: dict[str, dict[str, float]],
-    calib: dict | None = None,
-    disp: dict[str, float] | None = None,
-    is_starter: bool = True,
+    base_rates: dict[str, dict[str, dict[str, float]]],
+    calib: dict[str, dict] | None = None,
+    role: str = STARTER,
 ) -> dict[str, dict]:
-    """Compute every market's prob for one player from their priors.
+    """Every market's probability for one player in one role.
 
-    calib: optional {market_key: IsotonicRegression} from _get_floor_calibration.
-    Applied only to player-rate probs on the flagged markets (the low "≥1" bars
-    that over-predict). Position-fallback probs aren't calibrated (different
-    process; they already shrink for minutes).
+    A player with a rate of his own (``prior_n`` >= MIN_PRIOR_MATCHES and a
+    rate on file for the market's column): Poisson tail at his rate times
+    ``proj_minutes``, then the role's calibration map. Otherwise the base rate
+    of his position in that role (of everybody in that role when the position
+    is unknown), which no map touches.
     """
     markets: dict[str, dict] = {}
     proj_minutes = float(max(0.0, min(98.0, proj_minutes)))
+    role_calib = (calib or {}).get(role) or {}
+    role_rates = (base_rates or {}).get(role) or {}
     for key, cfg in TARGETS.items():
         col, line, label = cfg["col"], cfg["line"], cfg["label"]
-        dist = cfg.get("dist", "poisson")
         k = line + 1
         rate = p90_priors.get(col)
         calibrated = False
@@ -525,20 +511,17 @@ def _player_market_probs(
         lam = None
         if prior_n >= MIN_PRIOR_MATCHES and rate is not None and not math.isnan(rate):
             lam = rate * proj_minutes / 90.0
-            prob = _count_tail(lam, k, dist, (disp or {}).get(col))
+            prob = _count_tail(lam, k)
             src = "player"
-            if calib and key in calib:
-                prob = float(calib[key].predict([prob])[0])
+            if key in role_calib:
+                prob = float(role_calib[key].predict([prob])[0])
                 calibrated = True
-            split = _interval_split(lam, k, dist, (disp or {}).get(col), proj_minutes, is_starter,
-                                    _get_half_shares().get(col, 0.5))
+            split = _interval_split(lam, k, proj_minutes, role == STARTER, _get_half_shares().get(col, 0.5))
         else:
-            # Fallback: position base rate (scaled toward proj minutes for subs)
-            pos_rate = base_rates.get(key, {}).get(str(position))
+            pos_rate = role_rates.get(key, {}).get(str(position))
             if pos_rate is None:
-                pos_rate = base_rates.get(key, {}).get("_overall", 0.0)
-            # base rates are for 60+min; shrink for low projected minutes
-            prob = float(pos_rate) * min(1.0, proj_minutes / 75.0)
+                pos_rate = role_rates.get(key, {}).get("_overall", 0.0)
+            prob = float(pos_rate)
             src = "position_base"
         prob = max(0.0, min(0.99, prob))
         markets[key] = {
@@ -547,7 +530,7 @@ def _player_market_probs(
             "odds_implied": round(1.0 / max(prob, 0.01), 2),
             "source": src,
             "calibrated": calibrated,
-            "expected": round(lam, 3) if lam is not None else None,   # 90' expected count, feeds contribution %
+            "expected": round(lam, 3) if lam is not None else None,   # expected count, feeds contribution %
             "split": split,                                             # None on the position-base fallback
         }
     return markets
@@ -555,63 +538,58 @@ def _player_market_probs(
 
 def predict_player_markets(
     player_name: str,
-    player_id: int,
+    player_id: int | None,
     team: str,
     opponent: str,
-    position: str,
+    position: str | None,
     is_home: bool,
     is_starter: bool = True,
-    proj_minutes: float | None = None,
     pms: pd.DataFrame | None = None,
     base_rates: dict | None = None,
     calib: dict | None = None,
-    disp: dict[str, float] | None = None,
-    poss_factor: float | None = None,
+    as_of: pd.Timestamp | None = None,
 ) -> dict:
-    """Predict all floor markets for a single player in an upcoming match.
+    """All floor markets for one player in an upcoming match, GIVEN his role.
 
-    proj_minutes: caller-supplied projected minutes (from lineup_predictions.json
-        avg_minutes * start_pct). If None, uses the player's leak-free min_prior,
-        or 82 (starter) / 20 (sub) as a last resort.
-    poss_factor: optional possession multiplier for the passes rate (computed by
-        predict_match_players from team priors + player context; None = 1.0).
+    ``as_of``: price a match that has since been PLAYED the way it was priced
+    before kickoff: his rows, the position base rates and the calibration maps
+    all dated before that day (the page that grades a prediction against the
+    result must not hand it the result).
+
+    The minutes are the engine's own (``_projected_minutes``): a caller cannot
+    pass any, because the calibration maps and the backtest are built on rows
+    projected by that rule and a number priced at other minutes is one nobody
+    measured. (A predicted line-up used to pass its own average minutes for a
+    starter and average × start% for a bench player.)
     """
     if pms is None:
         pms = build_player_features(load_player_data())
+    if as_of is not None and (base_rates is None or calib is None):
+        base_rates, calib = _engine_as_of(pms, as_of)
     if base_rates is None:
         base_rates = compute_position_base_rates(pms)
     if calib is None:
         calib = _get_floor_calibration(pms)
-    if disp is None:
-        disp = _get_dispersion(pms)
+    role = STARTER if is_starter else SUB
 
-    # Resolve player by id; fall back to exact name match (lineup_predictions.json
-    # carries names but no ids — SA names match the pms 100%, see plan).
+    # Resolve player by id; fall back to exact name match (a team sheet carries
+    # names, not the record's ids).
     pdf = pms[pms["player_id"] == player_id].sort_values("date") if player_id not in (None, -1) \
         else pms.iloc[0:0]
     if len(pdf) == 0 and player_name:
         pdf = pms[pms["player_name"] == player_name].sort_values("date")
+    if as_of is not None:
+        pdf = pdf[pdf["date"] < as_of]
     if len(pdf) == 0:
-        # Unknown player: position base only, default minutes.
-        priors: dict[str, float] = {}
+        # Unknown player: the base rate of his position in this role.
+        priors: dict[str, float | None] = {}
         prior_n = 0
-        min_prior = 82.0 if is_starter else 20.0
+        start_minutes = None
     else:
-        latest = pdf.iloc[-1]
-        priors = {c: latest.get(f"{c}_p90_prior") for c in _RATE_COLS}
-        priors = {c: (float(v) if pd.notna(v) else None) for c, v in priors.items()}
-        prior_n = int(latest.get("prior_n", 0) or 0)
-        min_prior = float(latest.get("min_prior")) if pd.notna(latest.get("min_prior")) else (
-            82.0 if is_starter else 20.0
-        )
+        priors, prior_n, start_minutes = next_match_priors(pdf)
+    proj_minutes = _projected_minutes(role, start_minutes)
 
-    if proj_minutes is None:
-        proj_minutes = min_prior
-    if poss_factor and priors.get("accurate_passes"):
-        priors["accurate_passes"] = priors["accurate_passes"] * float(poss_factor)
-
-    markets = _player_market_probs(priors, proj_minutes, position, prior_n, base_rates, calib, disp,
-                                   is_starter=is_starter)
+    markets = _player_market_probs(priors, proj_minutes, position, prior_n, base_rates, calib, role=role)
     return {
         "player_name": player_name,
         "player_id": player_id,
@@ -619,13 +597,13 @@ def predict_player_markets(
         "opponent": opponent,
         "position": position,
         "is_home": is_home,
+        "role": role,
         "proj_minutes": round(float(proj_minutes), 1),
         "prior_matches": prior_n,
         "markets": markets,
     }
 
 
-SUB_FALLBACK_MINUTES = 20.0  # the engine's own "sub" default (see predict_player_markets)
 _START_CALIBRATION_PATH = DATA_DIR / "models" / "player_floors" / "start_calibration.json"
 _START_CAL_CACHE: dict = {"mtime": None, "knots": None}
 
@@ -749,10 +727,13 @@ def measure_start_calibration(archive_dir: Path | None = None, pms=None, *, min_
 def _mix_start_sub(start: dict, sub: dict, s: float) -> dict:
     """s × start-branch + (1 − s) × sub-branch on every probability and expected
     count, incl. the per-half split; labels/source/calibration stay from the
-    start branch. Stamps `start_mix` so a consumer can tell."""
+    start branch. Stamps `start_mix` and the role MIXED: validate() scores a
+    starter and a substitute, each at his own minutes, and nobody has scored
+    the blend, so the row may not carry the starter's measured tier."""
     def mix(a, b):
         return round(s * float(a) + (1.0 - s) * float(b), 4) if (a is not None and b is not None) else a
     out = dict(start)
+    out["role"] = MIXED
     out["proj_minutes"] = round(s * float(start.get("proj_minutes") or 0.0)
                                 + (1.0 - s) * float(sub.get("proj_minutes") or 0.0), 1)
     out["start_mix"] = round(s, 3)
@@ -782,46 +763,41 @@ def predict_match_players(
     pms: pd.DataFrame | None = None,
     base_rates: dict | None = None,
     league: str = "serie_a",
+    as_of: pd.Timestamp | None = None,
 ) -> dict:
     """Predict all player floor markets for both teams in a match.
 
-    Each lineup entry: {"player_name", "player_id", "position",
-                        optional "proj_minutes", optional "is_starter"}.
+    ``as_of``: see predict_player_markets (a played match, priced as before it).
+
+    Each lineup entry: {"player_name", "player_id", "position", optional
+    "is_starter" (default True)}; a predicted entry also carries "lineup":
+    "predicted" and its "start_pct".
     """
     if pms is None:
         pms = build_player_features(load_player_data(league))
-    if base_rates is None:
-        base_rates = compute_position_base_rates(pms)
-    calib = _get_floor_calibration(pms)
-    disp = _get_dispersion(pms)
-    team_prior, player_ctx = _get_possession(pms, league)
+    if as_of is not None:
+        # the caller's base rates are the whole frame's: not for a played match
+        base_rates, calib = _engine_as_of(pms, as_of)
+    else:
+        if base_rates is None:
+            base_rates = compute_position_base_rates(pms)
+        calib = _get_floor_calibration(pms)
 
     def _side(lineup, team, opponent, is_home):
-        tp = (team_prior or {}).get(team)
-        op = (team_prior or {}).get(opponent)
-        exp_poss = 100.0 * tp / (tp + op) if (tp and op) else None
         out = []
         for pl in lineup:
-            pid = pl.get("player_id")
-            poss_factor = None
-            if exp_poss is not None and pid is not None:
-                ctx = (player_ctx or {}).get(int(pid))
-                if ctx and ctx > 0:
-                    ratio = float(np.clip(exp_poss / ctx, *_POSS_RATIO_CLIP))
-                    poss_factor = ratio ** _POSS_BETA
             common = dict(
                 player_name=pl.get("player_name") or pl.get("name", ""),
                 player_id=int(pl["player_id"]) if pl.get("player_id") is not None else -1,
-                team=team, opponent=opponent, position=pl.get("position", "M"), is_home=is_home,
-                pms=pms, base_rates=base_rates, calib=calib, disp=disp, poss_factor=poss_factor,
+                team=team, opponent=opponent, position=pl.get("position"), is_home=is_home,
+                pms=pms, base_rates=base_rates, calib=calib, as_of=as_of,
             )
-            pred = predict_player_markets(is_starter=pl.get("is_starter", True),
-                                          proj_minutes=pl.get("proj_minutes"), **common)
+            pred = predict_player_markets(is_starter=pl.get("is_starter", True), **common)
             s_start = pl.get("start_pct")
             if (pred and pred.get("markets") and pl.get("lineup") == "predicted" and pl.get("is_starter", True)
                     and isinstance(s_start, int | float)):
                 # A PREDICTED starter is priced as the mixture
-                #   P(starts) × P(market | starts) + (1 − P(starts)) × P(market | 20' off the bench)
+                #   P(starts) × P(market | starts) + (1 − P(starts)) × P(market | off the bench)
                 # with P(starts) = the predictor's start% passed through the MEASURED
                 # isotonic calibration (a 'certain' 99.7% actually starts 82% of the
                 # time, a 'likely' 72% starts 43%). Until 2026-09-05 a predicted starter
@@ -829,7 +805,7 @@ def predict_match_players(
                 # calibration is measured, not assumed (measure_start_calibration).
                 s_cal = calibrated_start_prob(s_start)
                 if s_cal < 1.0:
-                    sub = predict_player_markets(is_starter=False, proj_minutes=SUB_FALLBACK_MINUTES, **common)
+                    sub = predict_player_markets(is_starter=False, **common)
                     if sub and sub.get("markets"):
                         pred = _mix_start_sub(pred, sub, s_cal)
             if pred and pred.get("markets"):
@@ -870,53 +846,65 @@ _HALVES_SKILL_GATE = 0.02
 _HALVES_N_GATE = 200
 
 
-def validate_halves(league: str = "serie_a", test_seasons=("2023-2024", "2024-2025", "2025-2026"),
+def _walk_forward_seasons(feat: pd.DataFrame, n: int = 4) -> tuple[str, ...]:
+    """The last ``n`` seasons of the frame that have a season before them to fit
+    on. Read from the data: a season literal here stopped at 2025-26."""
+    seasons = sorted(str(s) for s in feat["season"].dropna().unique())
+    return tuple(seasons[1:][-n:])
+
+
+def validate_halves(league: str = "serie_a", test_seasons: tuple[str, ...] | None = None,
                     pms: pd.DataFrame | None = None, shots: pd.DataFrame | None = None,
                     out_path: Path | None = None, shares: dict[str, float] | None = None,
                     min_test_rows: int = 50) -> dict:
     """Walk-forward Brier of P(≥k in the 1st half) / P(≥k in the 2nd half) /
-    P(≥1 in both) against the base rate of the seasons before the test season.
-    Inputs are leak-free: the player's per-90 prior and `min_prior` as the
-    projected minutes (what the page would have served), starters only.
-    Ground truth: shots per half from all_shots_with_xg (Sofascore match id)."""
+    P(≥1 in both) against the rate of the player's POSITION among the starters
+    of the seasons before the test season (the all-positions rate until
+    2026-12-05, which a forward beats by being a forward).
+    Inputs are leak-free: the player's per-90 prior and the minutes a starter
+    is projected at (`_row_minutes`: what the page would have served), starters
+    only. Ground truth: shots per half from all_shots_with_xg (the record's
+    match id, a string there and an int in the player table). A match the shot
+    table does not cover is not a match where nobody shot: its rows are left out
+    (the table starts two seasons after the player table)."""
     if pms is None:
         pms = build_player_features(load_player_data(league))
+    if test_seasons is None:
+        test_seasons = _walk_forward_seasons(pms)
     sh = shots if shots is not None else pd.read_parquet(_SHOTS_PATH, columns=["match_id", "player_id", "time", "shot_type"])
     sh = sh.copy()
     sh["match_id"] = pd.to_numeric(sh["match_id"], errors="coerce").astype("Int64")
-    sh["on"] = sh["shot_type"].isin(["goal", "save"])
-    per = sh.groupby(["match_id", "player_id"]).agg(
-        s1=("time", lambda t: int((t <= 45).sum())), s2=("time", lambda t: int((t > 45).sum())),
-        o1=("on", lambda o: int((o & (sh.loc[o.index, "time"] <= 45)).sum())),
-        o2=("on", lambda o: int((o & (sh.loc[o.index, "time"] > 45)).sum()))).reset_index()
+    first, on = sh["time"] <= 45, sh["shot_type"].isin(["goal", "save"])
+    sh = sh.assign(s1=first.astype(int), s2=(~first).astype(int), o1=(on & first).astype(int), o2=(on & ~first).astype(int))
+    per = sh.groupby(["match_id", "player_id"])[["s1", "s2", "o1", "o2"]].sum().reset_index()
     rows = pms[(pms["is_starter"] == True) & (pms["prior_n"] >= MIN_PRIOR_MATCHES)].copy()  # noqa: E712
+    rows = rows[rows["match_id"].isin(set(per["match_id"].dropna().astype(int)))]
+    rows["_minutes"] = _row_minutes(rows, STARTER)
+    rows["season"] = rows["season"].astype(str)
     rows = rows.merge(per, on=["match_id", "player_id"], how="left").fillna({"s1": 0, "s2": 0, "o1": 0, "o2": 0})
     shares = shares if shares is not None else _get_half_shares()
     out: dict = {}
     for mk in _HALVES_MARKETS:
         col, k = TARGETS[mk]["col"], TARGETS[mk]["line"] + 1
         a1, a2 = ("s1", "s2") if col == "total_shots" else ("o1", "o2")
-        acc = {h: {"y": [], "p": [], "pb": []} for h in ("1h", "2h", "both")}
+        acc: dict[str, dict[str, list]] = {h: {"y": [], "p": [], "pb": []} for h in ("1h", "2h", "both")}
         for ts in test_seasons:
             train = rows[rows["season"] < ts]
-            test = rows[rows["season"] == ts]
+            test = rows[(rows["season"] == ts) & rows[f"{col}_p90_prior"].notna()]
             if len(test) < min_test_rows or not len(train):
                 continue
-            base = {"1h": float((train[a1] >= k).mean()), "2h": float((train[a2] >= k).mean()),
-                    "both": float(((train[a1] >= 1) & (train[a2] >= 1)).mean())}
-            for _, r in test.iterrows():
-                rate = r.get(f"{col}_p90_prior")
-                if rate is None or pd.isna(rate):
+            truth = {"1h": test[a1] >= k, "2h": test[a2] >= k, "both": (test[a1] >= 1) & (test[a2] >= 1)}
+            seen = {"1h": train[a1] >= k, "2h": train[a2] >= k, "both": (train[a1] >= 1) & (train[a2] >= 1)}
+            splits = [_interval_split(rate * mins / 90.0, k, mins, True, shares.get(col, 0.5))
+                      for rate, mins in zip(test[f"{col}_p90_prior"].astype(float), test["_minutes"].astype(float))]
+            for h, a in acc.items():
+                if splits[0][h] is None:      # 'both' exists only on the ≥1 lines
                     continue
-                mins = float(r["min_prior"]) if pd.notna(r.get("min_prior")) else 82.0
-                sp = _interval_split(rate * mins / 90.0, k, "poisson", None, mins, True, shares.get(col, 0.5))
-                truth = {"1h": float(r[a1] >= k), "2h": float(r[a2] >= k), "both": float((r[a1] >= 1) and (r[a2] >= 1))}
-                for h in acc:
-                    if sp[h] is None:
-                        continue
-                    acc[h]["y"].append(truth[h])
-                    acc[h]["p"].append(sp[h])
-                    acc[h]["pb"].append(base[h])
+                by_pos = seen[h].groupby(train["position"]).mean().to_dict()
+                overall = float(seen[h].mean())
+                a["y"].extend(truth[h].astype(float).tolist())
+                a["p"].extend(s[h] for s in splits)
+                a["pb"].extend(float(by_pos.get(pos, overall)) for pos in test["position"])
         for h, a in acc.items():
             if not a["y"]:
                 continue
@@ -924,14 +912,14 @@ def validate_halves(league: str = "serie_a", test_seasons=("2023-2024", "2024-20
             brier, bb = float(np.mean((ph - y) ** 2)), float(np.mean((pb - y) ** 2))
             skill = float(1 - brier / bb) if bb > 0 else 0.0
             n_ev = int(y.sum())
-            out[f"{mk}:{h}"] = {"n": int(len(y)), "n_events": n_ev, "base_rate": float(y.mean()),
-                                "brier": round(brier, 5), "brier_base": round(bb, 5), "skill": round(skill, 4),
+            out[f"{mk}:{h}"] = {"n": int(len(y)), "n_events": n_ev, "base_rate": round(float(y.mean()), 4),
+                                "brier": round(brier, 5), "brier_position": round(bb, 5), "skill": round(skill, 4),
                                 "passed": bool(skill >= _HALVES_SKILL_GATE and min(n_ev, len(y) - n_ev) >= _HALVES_N_GATE)}
     # market-level gate (what the page reads): every served half passes
     gate = {mk: {"passed": all(out.get(f"{mk}:{h}", {}).get("passed") for h in ("1h", "2h")),
                  "skill": min(out.get(f"{mk}:{h}", {}).get("skill", 0.0) for h in ("1h", "2h"))}
             for mk in _HALVES_MARKETS if f"{mk}:1h" in out}
-    result = {"generated_at": pd.Timestamp.utcnow().isoformat(), "league": league, "test_seasons": list(test_seasons),
+    result = {"generated_at": datetime.now(UTC).isoformat(), "league": league, "test_seasons": list(test_seasons),
               "half_shares": {c: round(v, 4) for c, v in shares.items() if c in ("total_shots", "shots_on_target")},
               "per_half": out, "gate": gate}
     out_path = out_path or _HALVES_BACKTEST_PATH
@@ -941,50 +929,120 @@ def validate_halves(league: str = "serie_a", test_seasons=("2023-2024", "2024-20
 
 
 # =============================================================================
-# VALIDATION (leak-free walk-forward Brier vs base rate) — `python … validate`
+# VALIDATION — walk-forward, every market against the base rate of the
+# player's position. `python -m scripts.betting.player_predictions validate`
 # =============================================================================
 
-def validate(league: str = "serie_a") -> dict[str, dict]:
-    """Leak-free walk-forward Brier per market. Prints + returns the table.
+_BACKTEST_PATH = DATA_DIR / "models" / "player_floors" / "backtest.json"
+_FLOOR_SKILL_GATE = 0.02     # the bar every measured market in this repo clears
+_FLOOR_N_GATE = 200          # of both outcomes
 
-    A market is trustworthy iff its Brier beats the base-rate Brier on held-out
-    seasons. This is the gate that decides which markets get displayed/bet.
+
+def _clustered_z(diff: np.ndarray, clusters: np.ndarray) -> float | None:
+    """z of a mean per-row difference with the match as the unit: the starters
+    of one match share its game state, so their rows are not independent."""
+    per = pd.Series(diff).groupby(pd.Series(clusters).to_numpy()).sum()
+    if len(per) < 2:
+        return None
+    sd = float(per.std(ddof=1))
+    return float(per.mean() / (sd / math.sqrt(len(per)))) if sd > 0 else None
+
+
+def _score_market(a: dict[str, list]) -> dict:
+    y, pr, raw = np.asarray(a["y"]), np.asarray(a["p"]), np.asarray(a["raw"])
+    pb, pp_ = np.asarray(a["pb"]), np.asarray(a["pp"])
+    brier, b_raw = float(np.mean((pr - y) ** 2)), float(np.mean((raw - y) ** 2))
+    b_base, b_pos = float(np.mean((pb - y) ** 2)), float(np.mean((pp_ - y) ** 2))
+    n_ev = int(y.sum())
+    skill_pos = float(1 - brier / b_pos) if b_pos > 0 else 0.0
+    z = _clustered_z((pp_ - y) ** 2 - (pr - y) ** 2, np.asarray(a["m"]))
+    return {
+        "n": int(len(y)), "n_events": n_ev, "base_rate": round(float(y.mean()), 4),
+        "brier": round(brier, 5), "brier_raw": round(b_raw, 5),
+        "brier_base": round(b_base, 5), "brier_position": round(b_pos, 5),
+        "skill_vs_base": round(float(1 - brier / b_base) if b_base > 0 else 0.0, 4),
+        "skill_vs_position": round(skill_pos, 4),
+        "z_vs_position": round(z, 2) if z is not None else None,
+        "passed": bool(skill_pos >= _FLOOR_SKILL_GATE and min(n_ev, len(y) - n_ev) >= _FLOOR_N_GATE),
+    }
+
+
+def validate(league: str = "serie_a", test_seasons: tuple[str, ...] | None = None,
+             pms: pd.DataFrame | None = None, out_path: Path | None = None,
+             min_test_rows: int = 200, write: bool = True) -> dict:
+    """Walk-forward score of every market in each role, written to ``backtest.json``.
+
+    For each test season the calibration maps and the base rates are fitted on
+    the seasons BEFORE it. The rows are that season's appearances the engine
+    prices from the player's own rate (>= ``MIN_PRIOR_MATCHES`` prior matches of
+    60 minutes), each at the probability the page serves for that role: his
+    prior rate, the role's minutes, the role's calibration map. Starters and
+    substitutes are scored apart, because they are priced apart. Brier against
+
+      * ``brier_base``      the earlier seasons' hit rate in that role, and
+      * ``brier_position``  the same by position: what a reader who knows only
+        "a forward starts" would say. The gate is on this one. Beating the
+        all-positions rate is free (forwards shoot more than centre-backs).
+
+    A market passes in a role with skill >= ``_FLOOR_SKILL_GATE`` against the
+    position rate and >= ``_FLOOR_N_GATE`` of both outcomes. ``z_vs_position``
+    is that difference with the match as the unit. ``brier_raw`` is the same
+    rows without the calibration map, so the file says what the map is worth.
+    ``web/match_markets.py`` reads ``gate[role][market]`` for a row's tier.
     """
-    from sklearn.metrics import brier_score_loss
+    feat = pms if pms is not None else build_player_features(load_player_data(league))
+    if test_seasons is None:
+        test_seasons = _walk_forward_seasons(feat)
+    season = feat["season"].astype(str)
+    acc: dict[str, dict[str, dict[str, list]]] = {
+        role: {k: {"y": [], "p": [], "raw": [], "pb": [], "pp": [], "m": []} for k in TARGETS}
+        for role in (STARTER, SUB)}
+    used: list[str] = []
+    for ts in test_seasons:
+        train = feat[season < ts]
+        test_season = feat[season == ts]
+        if not len(train) or not len(test_season):
+            continue
+        maps = _build_floor_calibration(train)
+        rates = compute_position_base_rates(train)
+        season_used = False
+        for role in (STARTER, SUB):
+            for key, cfg in TARGETS.items():
+                col, k = cfg["col"], cfg["line"] + 1
+                test = _rated_rows(test_season, col, role)
+                role_rates = rates[role][key]
+                if len(test) < min_test_rows:
+                    continue
+                season_used = True
+                raw = _raw_probs(test, key, role)
+                served = maps[role][key].predict(raw) if key in maps[role] else raw
+                overall = role_rates["_overall"]
+                a = acc[role][key]
+                a["y"].extend((test[col] >= k).astype(float).tolist())
+                a["raw"].extend(np.clip(raw, 0.0, 0.99).tolist())
+                a["p"].extend(np.clip(served, 0.0, 0.99).tolist())
+                a["pb"].extend([overall] * len(test))
+                a["pp"].extend([float(role_rates.get(str(pos), overall)) for pos in test["position"]])
+                a["m"].extend(test["match_id"].tolist())
+        if season_used:
+            used.append(ts)
 
-    pms_all = build_player_features(load_player_data(league))
-    disp = fit_dispersion(pms_all)
-    pms = pms_all[(pms_all["prior_n"] >= MIN_PRIOR_MATCHES)
-                  & pms_all["min_prior"].notna()].copy()
-    if disp:
-        log.info("NB dispersion fits: %s", {c: round(r, 1) for c, r in disp.items()})
-
-    results: dict[str, dict] = {}
-    log.info("%-26s %8s %8s %8s  %s", "MARKET", "base", "model", "lift%", "verdict")
-    for key, cfg in TARGETS.items():
-        col, line = cfg["col"], cfg["line"]
-        dist = cfg.get("dist", "poisson")
-        k = line + 1
-        hit = (pms[col] >= k).astype(int).values
-        lam = (pms[f"{col}_p90_prior"].fillna(0).values
-               * pms["min_prior"].values / 90.0)
-        prob = np.array([_count_tail(float(lm), k, dist, disp.get(col)) for lm in lam])
-        base = np.full(len(hit), hit.mean())
-        b_model = brier_score_loss(hit, np.clip(prob, 0, 1))
-        b_base = brier_score_loss(hit, base)
-        lift = (b_base - b_model) / b_base * 100
-        verdict = "TRUST" if lift > 1.0 else "weak"
-        results[key] = {
-            "base_brier": round(float(b_base), 4),
-            "model_brier": round(float(b_model), 4),
-            "lift_pct": round(float(lift), 1),
-            "verdict": verdict,
-            "n": int(len(hit)),
-        }
-        log.info("%-26s %8.4f %8.4f %+8.1f  %s",
-                 cfg["label"], b_base, b_model, lift, verdict)
-    return results
-
+    markets = {role: {key: {"label": TARGETS[key]["label"], **_score_market(a)}
+                      for key, a in acc[role].items() if a["y"]}
+               for role in (STARTER, SUB)}
+    result = {
+        "generated_at": datetime.now(UTC).isoformat(), "league": league, "test_seasons": used,
+        "rows": "appearances priced from the player's own rate, at the minutes of the role they were played in",
+        "gate_rule": {"skill_vs_position": _FLOOR_SKILL_GATE, "min_of_both_outcomes": _FLOOR_N_GATE},
+        "markets": markets,
+        "gate": {role: {k: {"passed": v["passed"], "skill": v["skill_vs_position"]} for k, v in by.items()}
+                 for role, by in markets.items()},
+    }
+    if write:
+        out_path = out_path or _BACKTEST_PATH
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(out_path, result, indent=2)
+    return result
 
 
 # =============================================================================
@@ -1014,18 +1072,16 @@ def player_engine():
 
 def lineup_entries(side_lineup: dict) -> list:
     """Flatten a lineup_predictions side into [{player_name, player_id, position,
-    proj_minutes, is_starter}], using start_pct * avg_minutes for projected mins."""
+    is_starter, lineup, xi_status, start_pct}]. No minutes: the engine projects
+    its own (see predict_player_markets)."""
     out = []
     for grp, starter in (("predicted_xi", True), ("bench", False)):
         for p in side_lineup.get(grp, []) or []:
-            avg_min = float(p.get("avg_minutes") or (82.0 if starter else 20.0))
             start_pct = float(p.get("start_pct") or (100.0 if starter else 0.0))
-            proj_min = avg_min if starter else avg_min * (start_pct / 100.0)
             out.append({
                 "player_name": p.get("name") or p.get("player_name", ""),
                 "player_id": p.get("player_id"),
-                "position": p.get("position", "M"),
-                "proj_minutes": proj_min,
+                "position": p.get("position"),
                 "is_starter": starter,
                 # the basis of the row: a PREDICTED XI, with the predictor's own
                 # status/start% so a consumer can say "expected, not official"
@@ -1058,8 +1114,9 @@ def confirmed_entries(names: list, bench: list, pms) -> list:
             out.append({
                 "player_name": known or name,
                 "player_id": int(row["player_id"]) if row is not None else None,
-                "position": str(row["position"]) if row is not None else "M",
-                "proj_minutes": None,
+                # a name the record does not know has no position: he is priced
+                # at the base rate of everybody in his role, not as a midfielder
+                "position": str(row["position"]) if row is not None and pd.notna(row["position"]) else None,
                 "is_starter": starter,
                 "lineup": "confirmed",
                 "xi_status": "confirmed",
@@ -1069,27 +1126,30 @@ def confirmed_entries(names: list, bench: list, pms) -> list:
 
 
 def recent_xi(pms, team: str) -> list:
-    """Fallback likely-XI: the team's most-recent match starters from pms
-    (names + ids straight from sofascore so they resolve)."""
+    """Fallback likely-XI: the eleven the team started its most recent match
+    with (names and ids straight from the record, so they resolve)."""
     tdf = pms[pms["team"] == team]
     if not len(tdf):
         return []
     last_date = tdf["date"].max()
-    last = tdf[(tdf["date"] == last_date) & (tdf["minutes"] >= 60)]
+    last = tdf[(tdf["date"] == last_date) & (tdf["is_starter"] == True)]  # noqa: E712
     return [{
         "player_name": r["player_name"], "player_id": r["player_id"],
-        "position": r["position"], "is_starter": True,
-        "proj_minutes": None,  # engine uses the player's leak-free min_prior
+        "position": r["position"] if pd.notna(r["position"]) else None, "is_starter": True,
         "lineup": "recent", "xi_status": None, "start_pct": None,
     } for _, r in last.iterrows()]
 
 
-def match_player_floors(match_key: str, home: str, away: str, league: str = "serie_a"):
+def match_player_floors(match_key: str, home: str, away: str, league: str = "serie_a", date=None):
     """Player floor markets for one fixture, or None when there is no engine
     (parquet missing) or no XI to price. The OFFICIAL sheet from
     confirmed_lineups.json when it holds this match, else the predicted XI from
     lineup_predictions, else the most recent starters. Every row says which
-    (`lineup`). Serie A only: the priors are Serie A."""
+    (`lineup`). Serie A only: the priors are Serie A.
+
+    ``date``: the fixture's day. A match stays in predictions.json for hours
+    after the settlement run has put it in the record; priced then with no
+    cut-off, every player's rate had the match on the page in it."""
     if league != "serie_a":
         return None
     pms, base_rates = player_engine()
@@ -1116,8 +1176,10 @@ def match_player_floors(match_key: str, home: str, away: str, league: str = "ser
         away_xi = recent_xi(pms, away)
     if not home_xi and not away_xi:
         return None
+    played = played_fixture_rows(pms, home, away, date) if date else pms.iloc[0:0]
     return predict_match_players(home, away, home_xi, away_xi, pms=pms,
-                                 base_rates=base_rates, league=league)
+                                 base_rates=base_rates, league=league,
+                                 as_of=played["date"].min() if len(played) else None)
 
 if __name__ == "__main__":
     import sys
@@ -1127,7 +1189,13 @@ if __name__ == "__main__":
 
     if mode == "validate":
         res = validate(league)
-        print(json.dumps(res, indent=2))
+        print("test seasons:", ", ".join(res["test_seasons"]))
+        for role, by in res["markets"].items():
+            print(role.upper())
+            for v in by.values():
+                print(f"  {v['label']:26s} n={v['n']:6d} base={v['base_rate']:.3f} brier={v['brier']:.4f} raw={v['brier_raw']:.4f} "
+                      f"position={v['brier_position']:.4f} skill={v['skill_vs_position']:+.4f} z={v['z_vs_position']} "
+                      f"{'PASS' if v['passed'] else '-'}")
     elif mode == "calibrate-start":
         res = measure_start_calibration()
         print(json.dumps({k: v for k, v in res.items() if k != "knots"}, indent=1))
@@ -1137,25 +1205,4 @@ if __name__ == "__main__":
         res = validate_halves(league)
         print(json.dumps({"half_shares": res["half_shares"], "gate": res["gate"]}, indent=1))
         for k, v in res["per_half"].items():
-            print(f"{k:16s} n={v['n']:6d} base={v['base_rate']:.3f} brier={v['brier']:.4f} base_brier={v['brier_base']:.4f} skill={v['skill']:+.4f} {'PASS' if v['passed'] else '-'}")
-    elif mode == "predict":
-        pms = build_player_features(load_player_data(league))
-        latest = pms[pms["minutes"] >= 60].sort_values("date").iloc[-1]
-        team, opp = latest["team"], latest["opponent"]
-        log.info("Example: %s vs %s", team, opp)
-        starters = pms[(pms["team"] == team)
-                       & (pms["date"] == latest["date"])
-                       & (pms["minutes"] >= 60)]
-        base_rates = compute_position_base_rates(pms)
-        for _, pl in starters.iterrows():
-            pred = predict_player_markets(
-                player_name=pl["player_name"], player_id=pl["player_id"],
-                team=team, opponent=opp, position=pl["position"],
-                is_home=bool(pl["is_home"]), pms=pms, base_rates=base_rates,
-            )
-            mk = pred["markets"]
-            log.info("  %-24s (%s, %.0f'): SoT0.5=%.0f%%  Shots1.5=%.0f%%  Goal=%.0f%%",
-                     pl["player_name"], pl["position"], pred["proj_minutes"],
-                     mk["sot_o05"]["prob"] * 100,
-                     mk["shots_o15"]["prob"] * 100,
-                     mk["goalscorer"]["prob"] * 100)
+            print(f"{k:16s} n={v['n']:6d} base={v['base_rate']:.3f} brier={v['brier']:.4f} position={v['brier_position']:.4f} skill={v['skill']:+.4f} {'PASS' if v['passed'] else '-'}")

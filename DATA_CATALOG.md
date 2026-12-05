@@ -910,7 +910,7 @@ unreliable = df[df.days_dark > 3]   # scraper blind here — trust neither verdi
 - **Bottleneck:** Odds API quota — if exhausted, pipeline aborts early
 
 ### Level 2 — Weekly
-**`com.seriea-pipeline.weekly-data-refresh.plist`** (Monday 05:00) runs `scripts/pipeline/refresh_weekly_data.py`: four in-process steps, rewritten 2026-12-05 for the rebuilt sources.
+**`com.seriea-pipeline.weekly-data-refresh.plist`** (Monday 05:00) runs `scripts/pipeline/refresh_weekly_data.py`: five in-process steps, rewritten 2026-12-05 for the rebuilt sources.
 
 | # | Step | What it runs | Output |
 |---|------|--------------|--------|
@@ -918,6 +918,7 @@ unreliable = df[df.days_dark > 3]   # scraper blind here — trust neither verdi
 | 2 | `football_data` | `scraper.odds.refresh_season_file(max_age_hours=0)` | `data/external/odds/I1_<season>.csv` (results and closing prices of the season in play) |
 | 3 | `weather` | `scraper.weather.fetch_weather_for_matches(played matches)` | `data/external/weather.parquet` (measured weather; this job is its only writer, the archive is ~5 days behind) |
 | 4 | `id_mapping` | `health_check._mapping_coverage` | a check: every match of the record is in the mapping |
+| 5 | `player_floors` | `player_predictions.validate()` + `validate_halves()` on one priors frame (~5 s, no network) | `data/models/player_floors/backtest.json`, `halves_backtest.json` |
 
 Each step is independent; the exit code is 1 when any failed. **A step is added only if it can succeed from this machine.** The schedule this replaced (FBref download and five parsers, a Sofascore scrape, Understat, worldfootball referees, a Sofascore-to-FBref fill) read five sources that all refuse this machine: it could only exit 1, and a Sofascore scrape that answered would have written over the ESPN record. Those scripts are deleted.
 
@@ -5164,7 +5165,55 @@ _Detailed per-match ML breakdown by component._
 
 ## 8. PREDICTIONS — predicted lineups
 
+### `data/models/player_floors/backtest.json` and `halves_backtest.json` (the tier of a player row)
+
+**Writer:** `scripts/betting/player_predictions.py::validate` / `validate_halves`, run every Monday by the weekly job's
+`player_floors` step (and by hand: `python3 -m scripts.betting.player_predictions validate` / `validate-halves`). Input: the
+record's player table (`data/external/sofascore/player_match_stats.parquet`, `source="espn"`) and, for the halves,
+`all_shots_with_xg.parquet`.
+
+`backtest.json`: `{generated_at, league, test_seasons (the last four seasons of the table that have a season before them),
+rows, gate_rule, markets: {starter|sub: {<market>: {label, n, n_events, base_rate, brier, brier_raw, brier_base,
+brier_position, skill_vs_base, skill_vs_position, z_vs_position, passed}}}, gate: {starter|sub: {<market>: {passed, skill}}}}`.
+Walk-forward: for each test season the calibration maps and the base rates are fitted on the seasons before it; the rows are
+that season's appearances the engine prices from the player's own rate, at the probability served for the role they were
+played in. `brier_position` is the base rate of the player's POSITION in that role and the gate is on it (skill >= 0.02,
+>= 200 of both outcomes); `brier_raw` is the same rows without the calibration map.
+
+First run on the record, 2026-12-05 (seasons 2023-24 to 2026-27; 23,304 starters' rows, 7,629 substitutes'):
+
+| Market | Starter: skill vs position (z) | Substitute: skill vs position (z) |
+|---|---|---|
+| Anytime goalscorer | +0.021 (5.3) pass | +0.004 (1.1) |
+| Anytime assist | +0.005 (2.1) | -0.002 (-0.8) |
+| Shots over 0.5 / 1.5 / 2.5 | +0.059 / +0.083 / +0.084, all pass | +0.026 pass / +0.022 pass / +0.009 |
+| Shots on target over 0.5 / 1.5 | +0.037 / +0.044, both pass | +0.011 / +0.002 |
+| Fouls committed over 0.5 / 1.5 | +0.058 / +0.071, both pass | +0.028 / +0.023, both pass |
+| Fouls drawn over 0.5 | +0.081 pass | +0.046 pass |
+
+Read the file for the current numbers; this table is the first run only. The same rows under the engine as it stood until
+that day (one calibration map for both roles, mean minutes over ALL appearances): shots over 0.5 for a starter 0.1952 Brier
+served against 0.1922 raw (the map made six markets of ten worse), +0.023 skill; for a substitute 0.2547 against 0.2095 raw.
+
+`halves_backtest.json`: `{generated_at, league, test_seasons, half_shares, per_half: {"<market>:1h|2h|both": {n, n_events,
+base_rate, brier, brier_position, skill, passed}}, gate: {<market>: {passed, skill}}}` for shots O0.5 / O1.5 and shots on
+target O0.5, starters only, against the position's rate (the all-positions rate until 2026-12-05: skill 0.07 to 0.21 then,
+0.02 to 0.06 now; all three still pass). A match the shot table does not cover (2010-11, 2011-12) is left out, not counted
+as a match without shots.
+
+**Reader:** `web/match_markets.py::assemble_market_inputs` at request time (`floors_gate`, `halves_gate`).
+`_player_tier`: A = the market passed in the row's role, B = measured and short, C = the row is the position's base rate
+(a player with fewer than ten 60-minute matches) or nothing was measured. **No file = no player row above tier C.**
+
+**What the player table cannot feed.** `accurate_passes`, `tackles`, `duels_won`, `interceptions`, `key_passes`, `rating`,
+`touches` are not columns of the ESPN player table (they are of the TEAM table, per match). The ten floor markets counted
+from the first four were deleted on 2026-12-05.
+
 ### `data/models/player_floors/start_calibration.json`
+
+**Not on disk since the 2026-12 rebuild** (the models folder was emptied and `data/lineup_history/` holds no archive yet: a
+refit needs 500 joined rows). Until it exists a predicted starter is mixed at the predictor's raw start%.
+
 
 **Writer:** `python3 -m scripts.betting.player_predictions calibrate-start`
 (`measure_start_calibration`): joins every `data/lineup_history/predictions_*.json` (the

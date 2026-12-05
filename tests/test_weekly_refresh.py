@@ -30,7 +30,7 @@ OK = StepResult(True, "fine")
 
 
 def test_the_job_is_exactly_these_four_steps_in_this_order():
-    assert [name for name, _ in rwd.STEPS] == ["espn_record", "football_data", "weather", "id_mapping"]
+    assert [name for name, _ in rwd.STEPS] == ["espn_record", "football_data", "weather", "id_mapping", "player_floors"]
 
 
 def test_no_step_reaches_for_a_source_that_refuses_this_machine():
@@ -58,8 +58,12 @@ def test_no_step_reaches_for_a_source_that_refuses_this_machine():
 # ---------------------------------------------------------------------------
 
 
+STEP_NAMES = [name for name, _ in rwd.STEPS]
+N_STEPS = len(STEP_NAMES)
+
+
 def _steps(monkeypatch, **outcomes) -> list[str]:
-    """Replace the four steps; a value that is an exception is raised by its step."""
+    """Replace every step; a value that is an exception is raised by its step."""
     ran: list[str] = []
 
     def make(name):
@@ -94,9 +98,9 @@ def card(tmp_path, monkeypatch) -> list[dict]:
 def test_a_step_that_raises_has_failed_and_the_steps_after_it_still_run(monkeypatch):
     ran = _steps(monkeypatch, football_data=RuntimeError("socket closed"))
     results = rwd.run_steps()
-    assert ran == ["espn_record", "football_data", "weather", "id_mapping"]
+    assert ran == STEP_NAMES
     assert results["football_data"] == StepResult(False, "RuntimeError: socket closed")
-    assert [name for name, r in results.items() if r.ok] == ["espn_record", "weather", "id_mapping"]
+    assert [name for name, r in results.items() if r.ok] == [n for n in STEP_NAMES if n != "football_data"]
 
 
 def test_every_step_ok_exits_zero_with_a_success_card(monkeypatch, card):
@@ -104,10 +108,10 @@ def test_every_step_ok_exits_zero_with_a_success_card(monkeypatch, card):
     assert rwd.main() == 0
     assert len(card) == 1
     assert card[0]["name"] == "weekly-data-refresh" and card[0]["status"] == "success"
-    assert card[0]["details"] == {"Steps OK": "4/4"} and card[0]["error"] is None
+    assert card[0]["details"] == {"Steps OK": f"{N_STEPS}/{N_STEPS}"} and card[0]["error"] is None
 
 
-@pytest.mark.parametrize("failing", ["espn_record", "football_data", "weather", "id_mapping"])
+@pytest.mark.parametrize("failing", STEP_NAMES)
 def test_any_one_step_failing_moves_the_exit_code_and_is_named_on_the_card(monkeypatch, card, failing):
     """Differential: the same run with one step's outcome changed."""
     _steps(monkeypatch)
@@ -117,13 +121,13 @@ def test_any_one_step_failing_moves_the_exit_code_and_is_named_on_the_card(monke
     good, bad = card
     assert good["status"] == "success"
     assert bad["status"] == "warn" and bad["error"] == f"1 step(s) failed: {failing}"
-    assert bad["details"] == {"Steps OK": "3/4", failing: "the reason"}
+    assert bad["details"] == {"Steps OK": f"{N_STEPS - 1}/{N_STEPS}", failing: "the reason"}
 
 
 def test_every_step_failing_is_a_fail_card(monkeypatch, card):
     _steps(monkeypatch, **{name: StepResult(False, "down") for name, _ in rwd.STEPS})
     assert rwd.main() == 1
-    assert card[0]["status"] == "fail" and card[0]["details"]["Steps OK"] == "0/4"
+    assert card[0]["status"] == "fail" and card[0]["details"]["Steps OK"] == f"0/{N_STEPS}"
 
 
 def test_a_card_that_cannot_be_sent_does_not_change_the_exit_code(monkeypatch, card):
@@ -366,3 +370,54 @@ def test_the_system_page_row_is_the_last_ingest_run_not_the_last_match_played(sy
     stale = time.time() - (wa.MATCH_RECORD_FRESH_HOURS + 1) * 3600
     os.utime(calendar, (stale, stale))
     assert wa._live_data_freshness(cached)["match_record"]["fresh"] is False
+
+
+# ---------------------------------------------------------------------------
+# player_floors: the evidence behind a player row's tier, measured again
+# ---------------------------------------------------------------------------
+
+
+def _floors(monkeypatch, *, starter_gate: dict, sub_gate: dict, halves_gate: dict, seasons=("2024-2025", "2025-2026")):
+    from scripts.betting import player_predictions as floors
+
+    calls: list[str] = []
+    monkeypatch.setattr(floors, "load_player_data", lambda *a, **k: calls.append("load") or "frame")
+    monkeypatch.setattr(floors, "build_player_features", lambda frame: calls.append("features") or "feat")
+
+    def validate(pms=None, **kw):
+        calls.append(f"validate:{pms}")
+        return {
+            "test_seasons": list(seasons),
+            "markets": {"starter": dict(starter_gate), "sub": dict(sub_gate)},
+            "gate": {"starter": starter_gate, "sub": sub_gate},
+        }
+
+    def validate_halves(pms=None, **kw):
+        calls.append(f"halves:{pms}")
+        return {"gate": halves_gate}
+
+    monkeypatch.setattr(floors, "validate", validate)
+    monkeypatch.setattr(floors, "validate_halves", validate_halves)
+    return calls
+
+
+def test_player_floors_scores_both_backtests_on_one_frame_and_says_what_passed(monkeypatch):
+    yes, no = {"passed": True, "skill": 0.05}, {"passed": False, "skill": 0.001}
+    calls = _floors(
+        monkeypatch,
+        starter_gate={"shots_o05": yes, "assists": no},
+        sub_gate={"shots_o05": no},
+        halves_gate={"shots_o05": yes},
+    )
+    result = rwd.step_player_floors()
+    assert calls == ["load", "features", "validate:feat", "halves:feat"]
+    assert result == StepResult(
+        True,
+        "seasons 2024-2025 to 2025-2026: 1/2 markets pass for a starter, 0/1 for a substitute, 1/1 per half",
+    )
+
+
+def test_player_floors_with_nothing_scored_has_failed(monkeypatch):
+    _floors(monkeypatch, starter_gate={}, sub_gate={}, halves_gate={}, seasons=())
+    result = rwd.step_player_floors()
+    assert not result.ok and "enough rated starters" in result.detail

@@ -12,6 +12,10 @@ plus the one table nothing else writes:
                      forecasts for fixtures, the archive is ~5 days behind
   4. id_mapping      every match of the record is in match_id_mapping.parquet
                      (a check; step 1 wrote the file)
+  5. player_floors   the player markets scored again on the record as it now
+                     stands (``player_predictions.validate`` and
+                     ``validate_halves``): the two files the match page reads a
+                     player row's tier from. Nothing else writes them
 
 No Odds API call. Each step is independent: one failing does not stop the
 others, and the exit code is 1 when any of them failed.
@@ -115,12 +119,33 @@ def step_id_mapping() -> StepResult:
     return StepResult(True, f"{found.get('with_event_id', 0)} matches joined to the record")
 
 
+def step_player_floors() -> StepResult:
+    """Walk-forward score of every player market, per role, and of the per-half split."""
+    from scripts.betting import player_predictions as floors
+
+    feat = floors.build_player_features(floors.load_player_data())
+    full = floors.validate(pms=feat)
+    halves = floors.validate_halves(pms=feat)
+    if not full["markets"].get(floors.STARTER):
+        return StepResult(False, "no season of the record had enough rated starters to score a market")
+    passed = {role: sorted(k for k, g in by.items() if g["passed"]) for role, by in full["gate"].items()}
+    halves_passed = sorted(k for k, g in halves["gate"].items() if g["passed"])
+    return StepResult(
+        True,
+        f"seasons {full['test_seasons'][0]} to {full['test_seasons'][-1]}: "
+        f"{len(passed[floors.STARTER])}/{len(full['gate'][floors.STARTER])} markets pass for a starter, "
+        f"{len(passed.get(floors.SUB, []))}/{len(full['gate'].get(floors.SUB, {}))} for a substitute, "
+        f"{len(halves_passed)}/{len(halves['gate'])} per half",
+    )
+
+
 #: In order. A new step must be one that can succeed from this machine (module docstring).
 STEPS: tuple[tuple[str, Callable[[], StepResult]], ...] = (
     ("espn_record", step_espn_record),
     ("football_data", step_football_data),
     ("weather", step_weather),
     ("id_mapping", step_id_mapping),
+    ("player_floors", step_player_floors),
 )
 
 
