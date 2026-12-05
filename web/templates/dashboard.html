@@ -329,7 +329,10 @@ function _renderLeanCell(pk) {
   const edge = p.edge_pct != null ? `${p.edge_pct > 0 ? '+' : ''}${Number(p.edge_pct).toFixed(1)}%` : '';
   const who = p.player ? `${p.player.split(' ').slice(-1)[0]} ` : '';
   const sel = `${who}${(p.selection || '').replace('Over ', 'O')}`;
-  const title = `Paper pick (no money): ${p.bet_type || ''} ${p.player ? p.player + ' ' : ''}${p.selection || ''} @ ${p.odds || '?'} (${p.book || ''}, ${p.n_books || '?'} book${p.n_books === 1 ? '' : 's'}), tier ${p.tier || '?'}. ${pk.reason || ''}${pk.journaled_bet_id ? ' · journaled' : ''}`;
+  // who published the price and when: a published sample (the free fixtures
+  // file) is shown and settled, and is not a price a bet could be taken at
+  const priced = p.price_source ? ` Price: ${p.price_source}${p.priced_at ? ', sampled ' + _fmtAgeShort(_minsAgo(p.priced_at)) + ' ago' : ', undated'}.` : '';
+  const title = `Paper pick (no money): ${p.bet_type || ''} ${p.player ? p.player + ' ' : ''}${p.selection || ''} @ ${p.odds || '?'} (${p.book || ''}, ${p.n_books || '?'} book${p.n_books === 1 ? '' : 's'}), tier ${p.tier || '?'}. ${pk.reason || ''}${pk.journaled_bet_id ? ' · journaled' : ''}${priced}`;
   return `<td class="bet-cell"><span class="bet-pill bet-pill--lean" title="${title.replace(/"/g, '&quot;')}">LEAN ${sel}<span class="bet-pill__sub">${edge} · ${p.tier || '?'}</span></span></td>`;
 }
 

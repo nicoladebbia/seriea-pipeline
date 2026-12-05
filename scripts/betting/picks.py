@@ -55,6 +55,7 @@ LABEL_VALUE, LABEL_LEAN, LABEL_NO_EDGE = "VALUE", "LEAN", "NO_EDGE"
 MIN_ODDS = 1.10            # below this the price carries no information
 OVERCONFIDENCE_CAP = 12.0  # = bet_journal.MAX_EDGE_PCT; >10% edge ran 38% WR live
 PICK_JOURNAL_WINDOW_H = 3.0  # journal a LEAN only inside the T-30 timing window
+LIVE_PICK_SOURCE = "the-odds-api.com"  # the only writer of pick_markets_raw.json (odds_fetcher.fetch_pick_markets)
 MIN_STAT_ROWS_FOR_DNP = 22   # a match's player stats are "in" when both XIs (≥22 rows) are on disk
 MIN_PROB_PCT = 20.0        # a "+9% edge" on a 3% event is inside the model's own error
 _TIER_RANK = {"A": 0, "B": 1, "C": 2}
@@ -164,8 +165,49 @@ def _match_player(sofa_name: str, feed_names: list[str]) -> str | None:
 
 
 def build_price_book(odds_match: dict | None, extra_match: dict | None,
-                     pick_event: dict | None) -> dict[tuple, dict]:
-    """Every real price for one match keyed (market, selection, point, player)."""
+                     pick_event: dict | None, *, extra_stamp: dict | None = None) -> dict[tuple, dict]:
+    """Every real price for one match keyed (market, selection, point, player).
+
+    Each entry carries ``source`` and ``priced_at``: who published the price
+    and when THEY sampled it. The bulk odds row holds its own; the per-event
+    extras file holds one for the file (``extra_stamp``, see ``_extra_stamp``);
+    a per-event capture is the Odds API's at its ``fetched_at``. A price with
+    no stamp is kept and shown, and is never one a bet could be taken at
+    (``journal_lean``).
+    """
+    book = _unstamped_price_book(odds_match, extra_match, pick_event)
+    om, stamp = odds_match or {}, extra_stamp or {}
+    bulk = {"source": om.get("source"), "priced_at": om.get("priced_at")}
+    extras = {"source": stamp.get("source"), "priced_at": stamp.get("priced_at")}
+    event = {"source": LIVE_PICK_SOURCE, "priced_at": (pick_event or {}).get("fetched_at")}
+    for entry in book.values():
+        origin = entry.pop("_from")
+        entry.update(bulk if origin == "bulk" else extras if origin == "extras" else event)
+    return book
+
+
+def _extra_stamp(extra_file: dict | None, match_key: str | None = None) -> dict:
+    """Source and sampling time of one match's lines in the per-event extras
+    file. Its ``source`` reads "the-odds-api.com (per-event endpoint)": the host
+    is the source. A lean capture keeps another slot's rows for up to the cache
+    window (``captured``: match -> when its lines were bought), so a match's
+    stamp is the OLDER of its own and the file's: the file's alone would date a
+    kept row by a later capture it was not part of."""
+    from scripts.utils.match_timing import to_utc
+    raw = extra_file or {}
+    source = str(raw.get("source") or "").split(" ")[0] or None
+    priced_at = raw.get("priced_at") or raw.get("fetched_at")
+    own = (raw.get("captured") or {}).get(match_key) if match_key else None
+    if own:
+        own_at, file_at = to_utc(own), to_utc(priced_at)
+        if file_at is None or (own_at is not None and own_at < file_at):
+            priced_at = own
+    return {"source": source, "priced_at": priced_at}
+
+
+def _unstamped_price_book(odds_match: dict | None, extra_match: dict | None,
+                          pick_event: dict | None) -> dict[tuple, dict]:
+    """The prices, each tagged ``_from`` bulk / extras / event for ``build_price_book``."""
     book: dict[tuple, dict] = {}
     om = odds_match or {}
     h2h = om.get("h2h") or {}
@@ -174,7 +216,7 @@ def build_price_book(odds_match: dict | None, extra_match: dict | None,
         o = h2h.get(f"best_{sel}")
         if o and n:
             book[("h2h", sel, None, None)] = {"odds": float(o), "book": "best of market",
-                                              "avg": h2h.get(sel), "n_books": n}
+                                              "avg": h2h.get(sel), "n_books": n, "_from": "bulk"}
     for t in om.get("totals") or []:
         try:
             line = float(t.get("line"))
@@ -185,7 +227,7 @@ def build_price_book(odds_match: dict | None, extra_match: dict | None,
             o = t.get(f"best_{side}")
             if o and nb:
                 book[("totals", side, line, None)] = {"odds": float(o), "book": "best of market",
-                                                      "avg": t.get(side), "n_books": nb}
+                                                      "avg": t.get(side), "n_books": nb, "_from": "bulk"}
     xm = extra_match or {}
     for line_s, t in (xm.get("alternate_totals") or {}).items():
         try:
@@ -197,18 +239,20 @@ def build_price_book(odds_match: dict | None, extra_match: dict | None,
             o = t.get(f"best_{side}")
             if o and nb and ("totals", side, line, None) not in book:
                 book[("totals", side, line, None)] = {"odds": float(o), "book": "best of market",
-                                                      "avg": t.get(side), "n_books": nb}
+                                                      "avg": t.get(side), "n_books": nb, "_from": "extras"}
     bt = xm.get("btts") or {}
     for sel in ("yes", "no"):
         o = bt.get(f"best_{sel}")
         if o:
             book[("btts", sel, None, None)] = {"odds": float(o), "book": "best of market",
-                                               "avg": bt.get(sel), "n_books": int(bt.get("bookmakers_count") or 1)}
+                                               "avg": bt.get(sel), "n_books": int(bt.get("bookmakers_count") or 1),
+                                               "_from": "extras"}
     for sel, d in (xm.get("double_chance") or {}).items():
         o = (d or {}).get("best")
         if o:
             book[("double_chance", sel, None, None)] = {"odds": float(o), "book": "best of market",
-                                                        "avg": d.get("avg"), "n_books": int(d.get("bookmakers_count") or 1)}
+                                                        "avg": d.get("avg"), "n_books": int(d.get("bookmakers_count") or 1),
+                                                        "_from": "extras"}
     if pick_event:
         home_raw, away_raw = pick_event.get("home_raw", ""), pick_event.get("away_raw", "")
         side_of = {home_raw: "home", away_raw: "away", "Draw": "draw"}
@@ -255,7 +299,7 @@ def build_price_book(odds_match: dict | None, extra_match: dict | None,
         for key, prices in raw.items():
             e = _entry(prices)
             if e:
-                book[key] = e
+                book[key] = {**e, "_from": "event"}
     return book
 
 
@@ -294,7 +338,8 @@ def annotate_rows(rows: list[dict], book: dict[tuple, dict]) -> int:
             continue
         r.update({"market_key": mk, "odds": e["odds"], "book": e["book"], "n_books": e["n_books"],
                   "implied_pct": round(100.0 / e["odds"], 1),
-                  "edge_pct": round((p * e["odds"] - 1) * 100, 1)})
+                  "edge_pct": round((p * e["odds"] - 1) * 100, 1),
+                  "price_source": e.get("source"), "priced_at": e.get("priced_at")})
         n += 1
     return n
 
@@ -310,9 +355,10 @@ def match_price_book(match_key: str, league: str = "serie_a") -> dict[tuple, dic
     """The price book for one match from the three odds artifacts on disk."""
     odds_file = "odds_full.json" if league == "serie_a" else f"odds_full_{league}.json"
     odds = (_read(UPCOMING / odds_file, {}) or {}).get("matches", {})
-    extra = (_read(UPCOMING / "odds_extra_markets.json", {}) or {}).get("matches", {})
+    extra_file = _read(UPCOMING / "odds_extra_markets.json", {}) or {}
     ev = _pick_event_for(_read(PICK_MARKETS_RAW, {}), match_key)
-    return build_price_book(odds.get(match_key), extra.get(match_key), ev)
+    return build_price_book(odds.get(match_key), (extra_file.get("matches") or {}).get(match_key), ev,
+                            extra_stamp=_extra_stamp(extra_file, match_key))
 
 
 def attach_prices(match_key: str, payload: dict, league: str = "serie_a") -> dict:
@@ -431,7 +477,7 @@ def _engine_note(match_key: str, c: dict, slip: dict) -> str | None:
 def _pick_view(c: dict) -> dict:
     return {k: c.get(k) for k in ("group", "bet_type", "selection", "player", "team", "tier", "source",
                                   "probability_pct", "odds", "book", "n_books", "implied_pct", "edge_pct",
-                                  "in_band", "thin", "market_key", "engine_note",
+                                  "in_band", "thin", "market_key", "engine_note", "price_source", "priced_at",
                                   "lineup", "xi_status", "start_pct", "start_prob")}
 
 
@@ -776,7 +822,8 @@ def build_picks(league: str = "serie_a", *, journal: bool = False,
     preds = preds_raw.get("predictions", []) if isinstance(preds_raw, dict) else preds_raw
     odds_file = "odds_full.json" if league == "serie_a" else f"odds_full_{league}.json"
     odds = (_read(UPCOMING / odds_file, {}) or {}).get("matches", {})
-    extra = (_read(UPCOMING / "odds_extra_markets.json", {}) or {}).get("matches", {})
+    extra_file = _read(UPCOMING / "odds_extra_markets.json", {}) or {}
+    extra = extra_file.get("matches") or {}
     store = _read(PICK_MARKETS_RAW, {})
     slip = _read(UPCOMING / "unified_bet_slip.json", {}) or {}
     candidates = _read(UPCOMING / "betting_candidates.json", {}) or {}
@@ -801,7 +848,7 @@ def build_picks(league: str = "serie_a", *, journal: bool = False,
         rows = (payload.get("markets") or []) + (payload.get("players") or [])
         om = odds.get(match_key) or {}
         ev = _pick_event_for(store, match_key)
-        book = build_price_book(om, extra.get(match_key), ev)
+        book = build_price_book(om, extra.get(match_key), ev, extra_stamp=_extra_stamp(extra_file, match_key))
         line = build_match_pick(match_key, rows, book, slip=slip, candidates=candidates, band=band)
         ko = _kickoff(om.get("commence_time") or (ev or {}).get("commence"))
         if ko and ko < now:
@@ -900,8 +947,13 @@ def journal_lean(match_key: str, date: str, lean: dict, league: str, *, placed_a
     0.5' is shots as well as shots on target (found by the fan-out test:
     the full-time 1x2 was blocked as a duplicate of the first-half one)."""
     from scripts.betting.bet_journal import add_bet
-    from scripts.betting.betting_unified import PAPER_STAKE
+    from scripts.betting.betting_unified import PAPER_STAKE, price_is_takeable
     ou = _ou_parts(lean.get("selection") or "") if lean.get("market_key") != "player_assists" else ("over", 0.5)
+    # The record written here is what promotes a market to real stakes, so each
+    # entry says what its price was. With no Odds API capture the slate is
+    # priced from the free fixtures file ("best of market" over a sample a day
+    # or more old): shown, settled, and not evidence (market_promotion).
+    takeable, _why = price_is_takeable(str(lean.get("priced_at") or ""), placed_at, str(lean.get("price_source") or ""))
     return add_bet({
         "match": match_key, "date": date, "league": league,
         "market": lean["market_key"], "selection": _sel_text(lean),
@@ -919,7 +971,9 @@ def journal_lean(match_key: str, date: str, lean: dict, league: str, *, placed_a
                   "side": (ou[0] if ou else None), "line": (ou[1] if ou else None),
                   # the XI basis at journal time, so the paper record can be split
                   # confirmed vs predicted before any market earns real stakes
-                  "lineup": lean.get("lineup"), "start_pct": lean.get("start_pct")},
+                  "lineup": lean.get("lineup"), "start_pct": lean.get("start_pct"),
+                  "takeable_price": takeable, "price_source": lean.get("price_source"),
+                  "priced_at": lean.get("priced_at")},
     }, journal_path=PICKS_JOURNAL_PATH, dedup_by_market=True)
 
 

@@ -2277,6 +2277,9 @@ def _handle_picks(max_matches: int = 20) -> str:
                "grassetto = la migliore · ➖ niente da giocare\n"
                "✓ backtest superato · ~ solo tasso base · % = edge sulla quota · "
                "XI prob. = giocatore atteso, formazione non ufficiale</i>")
+    price_note = _paper_price_note([a for x in paper_all for a in x])
+    if price_note:
+        out.append(price_note)
     try:
         from scripts.betting.picks import picks_record
         rec = picks_record("serie_a")
@@ -2289,6 +2292,27 @@ def _handle_picks(max_matches: int = 20) -> str:
     except Exception:  # noqa: BLE001 - the record is a footer, never a failure
         pass
     return "\n".join(out) + _fanta_age_note(doc.get("generated_at"))
+
+
+def _paper_price_note(paper: list[dict], now: datetime | None = None) -> str:
+    """One line under the cards when paper bets sit on a price nobody could
+    take when the card is read: the gate's own rule (price_is_takeable), asked
+    again at every render because a price ages. With no Odds API key the slate
+    is priced from the free fixtures file, sampled a day or more before; those
+    picks are settled like any other and promote nothing (market_promotion
+    .pick_counts_as_evidence). Silent when every price can be taken."""
+    from scripts.betting.betting_unified import LIVE_PRICE_SOURCES, price_is_takeable
+    from scripts.utils.match_timing import now_utc
+    at = now or now_utc()
+    off = [a for a in paper
+           if not price_is_takeable(str(a.get("priced_at") or ""), at, str(a.get("price_source") or ""))[0]]
+    if not off:
+        return ""
+    samples = sorted({str(a["price_source"]) for a in off
+                      if a.get("price_source") and a["price_source"] not in LIVE_PRICE_SOURCES})
+    why = f"campione pubblicato da {', '.join(samples)}" if samples else "quota vecchia o senza orario"
+    return (f"\n<i>ℹ️ {len(off)} di {len(paper)} quote carta non si possono prendere adesso ({why}): "
+            "la carta si chiude lo stesso, ma non conta per promuovere un mercato (/record).</i>")
 
 
 def _paper_bets(p: dict, lean: dict | None) -> list[dict]:

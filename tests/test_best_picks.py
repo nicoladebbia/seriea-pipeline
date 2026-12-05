@@ -139,6 +139,33 @@ def test_handle_picks_renders_every_label_and_tolerates_missing(tmp_path, monkey
     assert out.count("<b>Over") == 1 and out.count("<b>Genoa") == 1  # only the best bet is bold
 
 
+def test_the_picks_card_says_when_its_paper_prices_cannot_be_taken():
+    """With no Odds API key the slate is priced from the free fixtures file.
+    The card shows those picks and says, once, that nobody could take the
+    price: the verdict is the gate's own rule, asked again when the card is
+    read, and the line is absent when every price is a fresh live capture."""
+    from datetime import UTC, datetime
+
+    import scripts.pipeline.telegram_bot as tb
+
+    now = datetime(2026, 12, 5, 16, 30, tzinfo=UTC)
+    live = {"bet_type": "1x2 finale", "selection": "1", "odds": 2.0, "edge_pct": 4.0,
+            "price_source": "the-odds-api.com", "priced_at": "2026-12-05T16:05:00+00:00"}
+    sample = dict(live, price_source="football-data.co.uk", priced_at="2026-12-04T14:39:27+00:00")
+    assert tb._paper_price_note([live, dict(live)], now) == ""
+    assert tb._paper_price_note([], now) == ""
+    note = tb._paper_price_note([live, sample, dict(sample)], now)
+    assert "2 di 3 quote carta non si possono prendere adesso" in note
+    assert "campione pubblicato da football-data.co.uk" in note and "non conta per promuovere" in note
+    # a live capture that has aged out, and a pick with no stamp at all: said too, with no source to blame
+    stale = dict(live, priced_at="2026-12-05T09:00:00+00:00")
+    bare = {"bet_type": "1x2 finale", "selection": "1", "odds": 2.0, "edge_pct": 4.0}
+    assert "2 di 2" in tb._paper_price_note([stale, bare], now)
+    assert "quota vecchia o senza orario" in tb._paper_price_note([stale, bare], now)
+    # the same capture read half a day later is no longer one a bet can be taken at
+    assert "1 di 1" in tb._paper_price_note([live], datetime(2026, 12, 6, 9, 0, tzinfo=UTC))
+
+
 def test_ai_budget_gate_caps_and_rolls_over(tmp_path, monkeypatch):
     import json
     from datetime import date

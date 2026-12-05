@@ -446,6 +446,31 @@ def counts_toward_price_evidence(entry: dict) -> bool:
     return (entry.get("extra") or {}).get("takeable_price") is True
 
 
+#: The day the pick engine began stamping what each paper pick's price was.
+#: Every pick before it was priced from a live Odds API capture (the only
+#: source until the paid plan ended on 2026-09-30; nothing was journaled
+#: between then and this date) and carries no stamp.
+PICK_PRICE_STAMP_FROM = "2026-12-05"
+
+
+def pick_counts_as_evidence(entry: dict) -> bool:
+    """Does this paper PICK count toward the bar that promotes its market?
+
+    The same rule as the incumbents' rung zero, on the other paper journal: a
+    market must not earn real stakes on a record of prices nobody could take.
+    Until 2026-12-05 the pick engine's record had no such rule, and with no
+    Odds API key it journals from the free fixtures file ("best of market"
+    across a sample a day or more old), a softer price than the one on offer
+    at T-30. A stamped entry counts when the stamp says takeable; an unstamped
+    one counts only when it predates the stamp. No stamp and no date: no.
+    """
+    stamp = (entry.get("extra") or {}).get("takeable_price")
+    if stamp is not None:
+        return stamp is True
+    placed = str(entry.get("placed_at") or "")
+    return bool(placed) and placed[:10] < PICK_PRICE_STAMP_FROM
+
+
 def price_evidence(key: str, paper_since: dict | None, models_dir: Path | None = None) -> tuple[bool, str]:
     """(real stakes allowed?, why) for an incumbent: rung zero of the ladder.
     Fail closed: no model, no verdict, or a verdict short of ``beats_market``
@@ -584,11 +609,17 @@ def evaluate_promotions(paper_settled: list[dict] | None = None, real_settled: l
     markets: dict = state.setdefault("markets", {})
     real_by = market_record(real_settled)
     seen = {b.get("market") for b in paper_settled if b.get("market")}
+    # Only picks taken at a price that could be taken promote a market; the
+    # rest are a record to look at (pick_counts_as_evidence).
+    pick_evidence = [b for b in paper_settled if pick_counts_as_evidence(b)]
+    pick_indicative = [b for b in paper_settled if not pick_counts_as_evidence(b)]
     for mk in sorted(seen | set(markets)):
         row = markets.setdefault(mk, {"status": "paper", "since": now.isoformat(), "record_from": None})
-        paper_rec = market_record(paper_settled, since=row.get("record_from")).get(mk) or \
+        paper_rec = market_record(pick_evidence, since=row.get("record_from")).get(mk) or \
             dict(_EMPTY_REC)
         row["paper"] = paper_rec
+        row["paper_indicative"] = (market_record(pick_indicative, since=row.get("record_from")).get(mk)
+                                   or dict(_EMPTY_REC))
         row["real"] = real_by.get(mk)
         if row["status"] == "promoted":
             demote, why = should_demote(row["real"])
@@ -607,6 +638,8 @@ def evaluate_promotions(paper_settled: list[dict] | None = None, real_settled: l
                 row["distance"] = "promoted"
             continue
         ok, why = passes_bar(paper_rec)
+        if not ok and row["paper_indicative"]["n"]:
+            why += f"; {row['paper_indicative']['n']} more settled on old prices, not counted"
         row["distance"] = why
         if ok:
             row.update({"status": "promoted", "since": now.isoformat(), "reason": f"promoted: {why}",
@@ -674,6 +707,13 @@ def journal_promoted(paper_entry: dict, picks_bet_id: str, *, bankroll: float | 
     into the real journal at half Kelly: below rung zero while the line is on
     paper, and a second real bet on the same selection once it is not."""
     from scripts.betting.bet_journal import add_bet
+    if (paper_entry.get("extra") or {}).get("takeable_price") is not True:
+        # A promoted market still bets only a price that can be taken: the
+        # mirror is real money at the paper entry's odds.
+        log.info("Promoted mirror skipped for %s: %s %s @ %s is not a price a bet can be taken at (%s)",
+                 picks_bet_id, paper_entry.get("match"), paper_entry.get("selection"), paper_entry.get("odds"),
+                 (paper_entry.get("extra") or {}).get("price_source") or "no source")
+        return None
     incumbent = incumbent_for_pick(paper_entry)
     if incumbent:
         log.info("Promoted mirror skipped for %s: %s %s is the engine's own market (%s)", picks_bet_id,

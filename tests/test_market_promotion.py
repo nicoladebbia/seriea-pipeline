@@ -159,6 +159,66 @@ def test_evaluate_promotes_then_demotes_on_the_real_record_and_restarts_the_pape
     assert again["markets"]["player_shots_on_target"]["record_from"] == later.isoformat()
 
 
+def test_a_market_is_not_promoted_on_prices_nobody_could_take():
+    """With no Odds API key the pick engine journals from the free fixtures
+    file: best of market over a sample a day or more old. 40 of 60 on those
+    prices is a record to look at, and it promotes nothing."""
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    placed = "2026-12-06T17:00:00+00:00"
+
+    def picks(takeable):
+        extra = {} if takeable is None else {"takeable_price": takeable}
+        return [dict(b, extra=dict(extra)) for b in _settled("h2h_h1", 40, 20, placed=placed)]
+
+    row = MP.evaluate_promotions(picks(False), [], now=now)["markets"]["h2h_h1"]
+    assert row["status"] == "paper" and row["paper"]["n"] == 0 and row["paper_indicative"]["n"] == 60
+    assert row["distance"] == "0/50 settled; 60 more settled on old prices, not counted"
+    assert not MP.is_promoted("h2h_h1")
+    # an unstamped pick from after the stamp began is not evidence either: fail closed
+    row = MP.evaluate_promotions(picks(None), [], now=now)["markets"]["h2h_h1"]
+    assert row["status"] == "paper" and row["paper_indicative"]["n"] == 60
+    # the same record at prices a bet could be taken at clears the bar
+    row = MP.evaluate_promotions(picks(True), [], now=now)["markets"]["h2h_h1"]
+    assert row["status"] == "promoted" and row["snapshot"]["n"] == 60 and row["paper_indicative"]["n"] == 0
+
+
+@pytest.mark.parametrize("entry,counts", [
+    ({"placed_at": "2026-12-06T17:00:00+00:00", "extra": {"takeable_price": True}}, True),
+    ({"placed_at": "2026-12-06T17:00:00+00:00", "extra": {"takeable_price": False}}, False),
+    # the stamp decides even on an old entry
+    ({"placed_at": "2026-09-06T17:00:00+00:00", "extra": {"takeable_price": False}}, False),
+    # before the stamp existed every pick was priced from a live capture
+    ({"placed_at": "2026-09-06T17:00:00+00:00", "extra": {"player": "x"}}, True),
+    ({"placed_at": "2026-09-06T17:00:00+00:00", "extra": None}, True),
+    # the day the stamp began, and anything undated: no
+    ({"placed_at": "2026-12-05T15:36:15+00:00", "extra": {}}, False),
+    ({"placed_at": None}, False),
+    ({}, False),
+])
+def test_which_paper_picks_count_toward_a_markets_bar(entry, counts):
+    assert MP.pick_counts_as_evidence(entry) is counts
+
+
+def test_a_promoted_market_mirrors_only_a_price_a_bet_can_be_taken_at(monkeypatch):
+    """The mirror is real money at the paper entry's odds, so a promoted
+    market's pick on a published sample stays on paper."""
+    monkeypatch.setattr("scripts.betting.bankroll_loader.get_effective_bankroll", lambda: 1000.0)
+    now = datetime(2026, 12, 6, 17, 0, tzinfo=UTC)
+    lean = {"market_key": "h2h_h1", "bet_type": "1° tempo 1x2", "selection": "1", "probability_pct": 60.0,
+            "implied_pct": 49.5, "edge_pct": 8.0, "odds": 2.02, "book": "best of market", "tier": "A"}
+    state = {"markets": {"h2h_h1": {"status": "promoted"}}}
+    sample = P.journal_lean("Juventus vs Milan", "2026-12-06", dict(
+        lean, price_source="football-data.co.uk", priced_at="2026-12-04T14:39:27+00:00"), "serie_a", placed_at=now)
+    stale = P.journal_lean("Roma vs Lazio", "2026-12-06", dict(
+        lean, price_source="the-odds-api.com", priced_at="2026-12-05T09:00:00+00:00"), "serie_a", placed_at=now)
+    assert P._mirror_if_promoted(sample, state) is None and P._mirror_if_promoted(stale, state) is None
+    assert BJ.get_pending_bets() == []
+    live = P.journal_lean("Napoli vs Lecce", "2026-12-06", dict(
+        lean, price_source="the-odds-api.com", priced_at="2026-12-06T16:40:00+00:00"), "serie_a", placed_at=now)
+    assert P._mirror_if_promoted(live, state)
+    assert [b["match"] for b in BJ.get_pending_bets()] == ["Napoli vs Lecce"]
+
+
 # ---- real stake ---------------------------------------------------------------
 def test_promoted_stake_is_half_the_ou_kelly_and_capped():
     # p 0.60 @ 2.02: full Kelly 20.8%; x0.15 x0.5 = 1.56% -> capped at 1.5% of 1000
@@ -175,7 +235,8 @@ def test_promoted_pick_is_mirrored_into_the_real_journal_and_settled_with_it(mon
     now = datetime(2026, 10, 25, 17, 0, tzinfo=UTC)
     lean = {"market_key": "player_shots_on_target", "bet_type": "Tiri in porta", "selection": "Over 1.5",
             "player": "Nico Gonzalez", "team": "Juventus", "probability_pct": 60.0, "implied_pct": 49.5,
-            "edge_pct": 8.0, "odds": 2.02, "book": "1xBet", "tier": "A", "source": "player_floors"}
+            "edge_pct": 8.0, "odds": 2.02, "book": "1xBet", "tier": "A", "source": "player_floors",
+            "price_source": "the-odds-api.com", "priced_at": "2026-10-25T16:40:00+00:00"}
     # (the journal refuses edge_pct > 12: a real LEAN above the cap is flagged and sinks anyway)
     pid = P.journal_lean("Juventus vs Milan", "2026-10-25", lean, "serie_a", placed_at=now)
     # not promoted -> no mirror
@@ -209,7 +270,8 @@ def test_settle_picks_settles_the_linked_real_bet_and_re_evaluates(monkeypatch):
     monkeypatch.setattr("scripts.betting.bankroll_loader.get_effective_bankroll", lambda: 1000.0)
     now = datetime(2026, 10, 25, 17, 0, tzinfo=UTC)
     lean = {"market_key": "h2h", "bet_type": "1x2 finale", "selection": "1", "probability_pct": 60.0,
-            "implied_pct": 50.0, "edge_pct": 9.0, "odds": 2.0, "book": "best of market", "tier": "A"}
+            "implied_pct": 50.0, "edge_pct": 9.0, "odds": 2.0, "book": "best of market", "tier": "A",
+            "price_source": "the-odds-api.com", "priced_at": "2026-10-25T16:40:00+00:00"}
     pid = P.journal_lean("Juventus vs Milan", "2026-10-25", lean, "serie_a", placed_at=now)
     assert P._mirror_if_promoted(pid, {"markets": {"h2h": {"status": "promoted"}}})
     calls = []
@@ -862,7 +924,8 @@ def test_a_promoted_pick_market_never_mirrors_the_engines_own_line(tmp_path):
     that market would have put the incumbents into the REAL journal at half
     Kelly: below rung zero, or twice once the engine stakes them itself."""
     entry = {"match": "Udinese vs Lazio", "date": "2026-12-13", "market": "totals", "selection": "Over 2.5",
-             "model_prob": 0.62, "odds": 2.05, "stake": 10.0, "edge_pct": 6.0, "pipeline_status": "pick"}
+             "model_prob": 0.62, "odds": 2.05, "stake": 10.0, "edge_pct": 6.0, "pipeline_status": "pick",
+             "extra": {"takeable_price": True}}
     assert MP.incumbent_for_pick(entry) == "ou_over_2_5"
     assert MP.incumbent_for_pick(dict(entry, selection="Over 1.5")) == "ou_over_1_5"
     assert MP.journal_promoted(entry, "pick-1", bankroll=1000.0) is None

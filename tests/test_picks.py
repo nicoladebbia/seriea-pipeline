@@ -77,7 +77,9 @@ def test_price_book_maps_every_specimen_naming_convention():
     assert book[("btts", "yes", None, None)]["odds"] == 1.85
     assert book[("double_chance", "1X", None, None)]["odds"] == 1.3
     # team names -> sides; best across books; Draw kept
-    assert book[("h2h_h1", "away", None, None)] == {"odds": 4.51, "book": "Pinnacle", "avg": 4.38, "n_books": 2}
+    assert book[("h2h_h1", "away", None, None)] == {
+        "odds": 4.51, "book": "Pinnacle", "avg": 4.38, "n_books": 2,
+        "source": "the-odds-api.com", "priced_at": EVENT["fetched_at"]}
     assert book[("h2h_h1", "draw", None, None)]["odds"] == 2.17
     assert book[("totals_h1", "over", 0.5, None)]["odds"] == 1.46       # .5 and 1.0 lines are distinct keys
     assert book[("totals_h1", "over", 1.0, None)]["odds"] == 2.13
@@ -86,11 +88,14 @@ def test_price_book_maps_every_specimen_naming_convention():
     assert book[("correct_score", "1-0", None, None)]["odds"] == 7.68
     assert book[("correct_score", "0-2", None, None)]["odds"] == 19.01
     assert book[("player_goal_scorer_anytime", "yes", None, "goncalo matias ramos")] == \
-        {"odds": 3.5, "book": "William Hill", "avg": 3.4, "n_books": 2}
+        {"odds": 3.5, "book": "William Hill", "avg": 3.4, "n_books": 2,
+         "source": "the-odds-api.com", "priced_at": EVENT["fetched_at"]}
     assert book[("player_shots", "over", 1.5, "francisco conceicao")]["odds"] == 1.36
     assert book[("player_assists", "over", 0.5, "francisco conceicao")]["odds"] == 3.75
     # first-half BTTS / double chance: 'Yes'/'No' and '<Home> or Draw' naming, best across books
-    assert book[("btts_h1", "yes", None, None)] == {"odds": 4.57, "book": "Pinnacle", "avg": 4.335, "n_books": 2}
+    assert book[("btts_h1", "yes", None, None)] == {
+        "odds": 4.57, "book": "Pinnacle", "avg": 4.335, "n_books": 2,
+        "source": "the-odds-api.com", "priced_at": EVENT["fetched_at"]}
     assert book[("btts_h1", "no", None, None)]["odds"] == 1.22
     assert book[("double_chance_h1", "1X", None, None)]["odds"] == 1.19
     assert book[("double_chance_h1", "X2", None, None)]["odds"] == 1.67
@@ -240,7 +245,65 @@ def test_journal_lean_keeps_two_players_apart_and_carries_extra(tmp_path, monkey
     assert b["market"] == "player_shots" and b["selection"] == "Gonçalo Ramos Over 0.5"
     assert b["stake"] == 10.0 and b["pipeline_status"] == "pick:lean"
     assert b["extra"] == {"bet_type": "Tiri totali del giocatore", "player": "Gonçalo Ramos", "team": "Milan",
-                          "source": "player_floors", "tier": "A", "side": "over", "line": 0.5, "lineup": None, "start_pct": None}
+                          "source": "player_floors", "tier": "A", "side": "over", "line": 0.5, "lineup": None, "start_pct": None,
+                          # a candidate with no price stamp: kept, settled, and not a price a bet could be taken at
+                          "takeable_price": False, "price_source": None, "priced_at": None}
+
+
+def test_every_price_says_who_published_it_and_when():
+    """The bulk row holds its own stamp, the extras file one for the file, a
+    per-event capture is the Odds API's at its fetch time."""
+    odds = dict(ODDS, source="football-data.co.uk", priced_at="2026-09-04T14:39:27+00:00")
+    stamp = P._extra_stamp({"source": "the-odds-api.com (per-event endpoint)", "fetched_at": "2026-09-06T18:10:00+00:00"})
+    assert stamp == {"source": "the-odds-api.com", "priced_at": "2026-09-06T18:10:00+00:00"}
+    # a lean capture keeps another slot's rows: a kept match is dated by when ITS
+    # lines were bought, never by the later capture; a match in this capture by
+    # the read time (the writer stamps `captured` with the clock, the file with the read)
+    merged = {"source": "the-odds-api.com (per-event endpoint)", "fetched_at": "2026-09-06T18:10:00+00:00",
+              "captured": {"Roma vs Lazio": "2026-09-06T17:25:00+00:00", "Juventus vs AC Milan": "2026-09-06T18:12:00+00:00"}}
+    assert P._extra_stamp(merged, "Roma vs Lazio")["priced_at"] == "2026-09-06T17:25:00+00:00"
+    assert P._extra_stamp(merged, "Juventus vs AC Milan")["priced_at"] == "2026-09-06T18:10:00+00:00"
+    assert P._extra_stamp(merged, "Genoa vs Torino")["priced_at"] == "2026-09-06T18:10:00+00:00"
+    assert P._extra_stamp({}, "Roma vs Lazio") == {"source": None, "priced_at": None}
+    book = P.build_price_book(odds, EXTRA, EVENT, extra_stamp=stamp)
+    assert all("_from" not in e and "source" in e and "priced_at" in e for e in book.values())
+    bulk, extras, event = book[("h2h", "home", None, None)], book[("btts", "yes", None, None)], book[("h2h_h1", "away", None, None)]
+    assert (bulk["source"], bulk["priced_at"]) == ("football-data.co.uk", "2026-09-04T14:39:27+00:00")
+    assert (extras["source"], extras["priced_at"]) == ("the-odds-api.com", "2026-09-06T18:10:00+00:00")
+    assert (event["source"], event["priced_at"]) == ("the-odds-api.com", EVENT["fetched_at"])
+    assert book[("totals", "over", 4.5, None)]["source"] == "the-odds-api.com"     # an alternate line is the extras file's
+    assert book[("totals", "over", 2.5, None)]["source"] == "football-data.co.uk"
+    # no stamp anywhere: the price is kept and carries none
+    bare = P.build_price_book(ODDS, EXTRA, None)
+    assert bare[("btts", "yes", None, None)]["source"] is None and bare[("btts", "yes", None, None)]["priced_at"] is None
+
+    rows = [_row("1x2 finale", "1", 50.0)]
+    P.annotate_rows(rows, book)
+    assert rows[0]["price_source"] == "football-data.co.uk" and rows[0]["priced_at"] == "2026-09-04T14:39:27+00:00"
+    assert P._pick_view(rows[0])["price_source"] == "football-data.co.uk"
+
+
+def test_a_paper_pick_records_whether_its_price_could_have_been_taken(tmp_path, monkeypatch):
+    """With no Odds API key the slate is priced from the free fixtures file,
+    sampled a day or more before: a paper pick on it is settled like any other
+    and must say what its price was."""
+    monkeypatch.setattr(P, "PICKS_JOURNAL_PATH", tmp_path / "picks_journal.json")
+    from scripts.betting.bet_journal import _load_journal
+
+    now = datetime(2026, 12, 5, 16, 30, tzinfo=UTC)
+    lean = {"market_key": "h2h", "bet_type": "1x2 finale", "selection": "2", "probability_pct": 66.0,
+            "edge_pct": 0.3, "odds": 1.52, "book": "best of market", "tier": "A", "source": "ensemble"}
+    cases = {
+        "Frosinone vs Inter": ("football-data.co.uk", "2026-12-04T14:39:27+00:00", False),   # a published sample, 26h old
+        "Napoli vs Lecce": ("the-odds-api.com", "2026-12-05T16:05:00+00:00", True),          # a live capture, 25 min old
+        "Genoa vs Torino": ("the-odds-api.com", "2026-12-04T09:00:00+00:00", False),         # live source, stale
+        "Milan vs Parma": ("the-odds-api.com", None, False),                                 # undated: fail closed
+    }
+    for match, (source, priced_at, _) in cases.items():
+        P.journal_lean(match, "2026-12-05", dict(lean, price_source=source, priced_at=priced_at), "serie_a", placed_at=now)
+    bets = _load_journal(P.PICKS_JOURNAL_PATH)["bets"].values()
+    assert {b["match"]: b["extra"]["takeable_price"] for b in bets} == {m: want for m, (_, _, want) in cases.items()}
+    assert all(b["extra"]["price_source"] == cases[b["match"]][0] for b in bets)
 
 
 # ---- grading -------------------------------------------------------------------
@@ -542,7 +605,7 @@ def test_slate_prices_player_rows_too(monkeypatch, tmp_path):
     monkeypatch.setattr(mm, "build_match_markets", lambda *a, **k: {
         "markets": [], "players": [{"group": "Giocatori", "bet_type": "Assist giocatore", "selection": "Sì",
                                     "player": "Federico Dimarco", "probability_pct": 23.0, "tier": "C", "source": "s"}]})
-    monkeypatch.setattr(P, "build_price_book", lambda *a: {
+    monkeypatch.setattr(P, "build_price_book", lambda *a, **k: {
         ("player_assists", "over", 0.5, "federico dimarco"): {"odds": 4.5, "book": "WH", "avg": 4.5, "n_books": 1}})
     out = P.build_picks("serie_a", journal=False)
     (line,) = out["picks"]
@@ -570,7 +633,7 @@ def test_slate_drops_a_match_that_has_kicked_off(monkeypatch, tmp_path):
                                                                         "halves_gate": None, "kickoff_utc": None,
                                                                         "league": "serie_a"})
     monkeypatch.setattr(mm, "build_match_markets", lambda *a, **k: {"markets": [], "players": []})
-    monkeypatch.setattr(P, "build_price_book", lambda *a: {})
+    monkeypatch.setattr(P, "build_price_book", lambda *a, **k: {})
     out = P.build_picks("serie_a", journal=False, now=now)
     assert [p["match"] for p in out["picks"]] == ["Bologna vs Sassuolo"]
 
@@ -814,7 +877,7 @@ def test_t30_journals_every_in_band_angle_not_just_the_headline(monkeypatch, tmp
                      "probability_pct": 23.0, "tier": "C", "source": "s"},                                  # +3.5 exotic
                     {"group": "Giocatori", "bet_type": "Tiri totali del giocatore", "selection": "Over 0.5",
                      "player": "Federico Dimarco", "probability_pct": 80.0, "tier": "A", "source": "s"}]})  # -3.3
-    monkeypatch.setattr(P, "build_price_book", lambda *a: {
+    monkeypatch.setattr(P, "build_price_book", lambda *a, **k: {
         ("h2h", "home", None, None): {"odds": 2.0, "book": "b", "avg": 2.0, "n_books": 10},
         ("totals", "over", 2.5, None): {"odds": 2.0, "book": "b", "avg": 2.0, "n_books": 10},
         ("btts", "yes", None, None): {"odds": 1.95, "book": "b", "avg": 1.95, "n_books": 10},
