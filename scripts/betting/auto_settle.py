@@ -17,11 +17,12 @@ Usage:
     python -m scripts.betting.auto_settle --days 5      # Look back 5 days
     python -m scripts.betting.auto_settle --dry-run     # Show what would settle, don't write
 
-API Cost: 1-2 credits per call (same as results_fetcher)
+API cost: none. Results come from ESPN (results_fetcher), not the Odds API.
 """
 
 import json
 import logging
+import math
 import sys
 from pathlib import Path
 from typing import Dict, List
@@ -41,13 +42,20 @@ BETTING_DIR = DATA_DIR / "betting"
 PNL_HISTORY_FILE = BETTING_DIR / "pnl_history.json"
 DRIFT_ALERTS_FILE = BETTING_DIR / "drift_alerts.json"
 
-# ─── Backtest baselines (from docs/baselines.md) ───
-BASELINE_ROI = 12.7          # 2-season backtest ROI %
-BASELINE_ACCURACY = 53.8     # 2-season backtest accuracy %
-ROI_WARN_THRESHOLD = 5.0     # Warn if rolling ROI drops below this
-ROI_ALERT_THRESHOLD = 0.0    # Alert if rolling ROI drops below this
-MIN_BETS_FOR_ALERT = 20      # Don't alert until enough bets for statistical relevance
-ROLLING_WINDOW = 50          # Rolling window for metrics (last N bets)
+# ─── Drift check ───
+# The record read here is the one of the models actually betting: real bets
+# placed since market_promotion.INCUMBENT_LIVE_FROM. Until 2026-12-05 it was the
+# last 50 settled bets whoever placed them, judged against a typed-in backtest
+# baseline (ROI 12.7%, accuracy 53.8%, "expected ~46%" wins, all from the 1X2
+# models retired in April) and a rule that read a positive price-vs-close as
+# "variance on intact edge". With the incumbents on paper the real journal takes
+# no bet, so that window was the September record of retired models for good:
+# a warning that could never clear, about models that no longer exist.
+# The bar is break-even with a significance test, the gate's own shape
+# (market_promotion.PROMOTION_BAR); the gate, not this check, moves money.
+MIN_BETS_FOR_ALERT = 20      # below this the record says nothing either way
+ROLLING_WINDOW = 50          # the last N settled bets since go-live
+DRIFT_Z_CRITICAL = -2.0      # ROI below break-even and this far outside noise
 
 
 # =============================================================================
@@ -112,19 +120,46 @@ def append_pnl_snapshot(settlement_summary: Dict, stats: Dict) -> Dict:
 # ROLLING METRICS
 # =============================================================================
 
-def compute_rolling_metrics(window: int = ROLLING_WINDOW) -> Dict:
-    """Compute rolling performance over the last N settled bets.
+def _go_live() -> str:
+    from scripts.betting.market_promotion import INCUMBENT_LIVE_FROM
+    return INCUMBENT_LIVE_FROM
 
-    Returns rolling ROI, win rate, avg edge, avg CLV, and streak info.
+
+def _roi_z(recent: List[Dict]) -> float | None:
+    """t-statistic of the per-bet return (profit / stake) against break-even."""
+    returns = [(b.get("profit") or 0) / b["stake"] for b in recent
+               if (b.get("stake") or 0) > 0 and b.get("status") in ("won", "lost")]
+    n = len(returns)
+    if n < 2:
+        return None
+    mean = sum(returns) / n
+    var = sum((r - mean) ** 2 for r in returns) / (n - 1)
+    return mean / math.sqrt(var / n) if var > 0 else None
+
+
+def compute_rolling_metrics(window: int = ROLLING_WINDOW, since: str | None = None) -> Dict:
+    """Rolling performance over the last N settled bets placed since ``since``
+    (default: the go-live of the models actually betting).
+
+    Returns rolling ROI with its z against break-even, win rate, avg edge,
+    price-vs-close CLV, line-movement CLV and streak info.
     """
+    from scripts.utils.match_timing import to_utc
+
+    since = since if since is not None else _go_live()
     try:
         from scripts.betting.bet_journal import get_settled_bets
         settled = get_settled_bets()
     except Exception:
         return {"error": "Could not load settled bets"}
 
+    start = to_utc(since) if since else None
+    if start is not None:
+        # an undated bet cannot be shown to be the current models': it is left out
+        settled = [b for b in settled if (placed := to_utc(b.get("placed_at"))) is not None and placed >= start]
+
     if not settled:
-        return {"n_bets": 0, "message": "No settled bets"}
+        return {"n_bets": 0, "since": since, "message": "No settled bets"}
 
     recent = settled[-window:]
     n = len(recent)
@@ -143,9 +178,13 @@ def compute_rolling_metrics(window: int = ROLLING_WINDOW) -> Dict:
     edges = [b.get("edge_pct", 0) or 0 for b in recent if b.get("edge_pct")]
     avg_edge = (sum(edges) / len(edges)) if edges else 0.0
 
-    # CLV
+    # CLV. clv_pct is OUR best-of-N entry price against one book's close, so it
+    # carries the price-shopping margin (near-always positive, says nothing of
+    # movement); clv_move_pct is the same book at both ends, the line itself.
     clv_vals = [b.get("clv_pct", 0) for b in recent if b.get("clv_pct") is not None]
     avg_clv = (sum(clv_vals) / len(clv_vals)) if clv_vals else None
+    move_vals = [b["clv_move_pct"] for b in recent if b.get("clv_move_pct") is not None]
+    avg_clv_move = (sum(move_vals) / len(move_vals)) if move_vals else None
     positive_clv_pct = (
         sum(1 for c in clv_vals if c > 0) / len(clv_vals) * 100
     ) if clv_vals else None
@@ -190,6 +229,10 @@ def compute_rolling_metrics(window: int = ROLLING_WINDOW) -> Dict:
         "pushes": pushes,
         "avg_edge": round(avg_edge, 2),
         "avg_clv": round(avg_clv, 2) if avg_clv is not None else None,
+        "avg_clv_move": round(avg_clv_move, 2) if avg_clv_move is not None else None,
+        "n_clv_move": len(move_vals),
+        "roi_z": (round(z, 2) if (z := _roi_z(recent)) is not None else None),
+        "since": since,
         "positive_clv_pct": round(positive_clv_pct, 1) if positive_clv_pct is not None else None,
         "streak": f"{streak_len}{streak_type[0].upper()}" if streak_type else "—",
         "by_market": by_market,
@@ -201,111 +244,63 @@ def compute_rolling_metrics(window: int = ROLLING_WINDOW) -> Dict:
 # =============================================================================
 
 def check_performance_drift(rolling: Dict) -> List[Dict]:
-    """Compare rolling metrics against backtest baselines.
+    """Is the record of the models actually betting below break-even?
 
-    Returns list of alert dicts: {level, metric, actual, baseline, message}
+    Returns list of alert dicts: {level, metric, actual, message}
     Levels: INFO, WARNING, CRITICAL
+
+    ROI against break-even with its t-statistic: CRITICAL when it is negative
+    and outside noise (z <= DRIFT_Z_CRITICAL), WARNING when negative inside
+    noise, INFO otherwise. A negative price-vs-close is a WARNING on its own
+    (our best price lost to one book's close: the line moved against us by more
+    than the shopping margin); a positive one is reported and proves nothing.
     """
     alerts = []
     n_bets = rolling.get("n_bets", 0)
+    since = str(rolling.get("since") or "")[:10]
+    scope = f" since go-live ({since})" if since else ""
 
     if n_bets < MIN_BETS_FOR_ALERT:
         alerts.append({
             "level": "INFO",
             "metric": "sample_size",
-            "message": f"Only {n_bets} settled bets — need {MIN_BETS_FOR_ALERT}+ for drift alerts",
+            "message": f"Only {n_bets} settled bets{scope} — need {MIN_BETS_FOR_ALERT}+ for drift alerts",
         })
         return alerts
 
     roi = rolling.get("roi_pct", 0)
-    # CLV is the leading edge indicator; ROI is the noisy lagging one. A negative
-    # rolling ROI WITH still-positive CLV is the signature of variance on intact
-    # edge (you're beating the close, results just haven't converged) — not edge
-    # decay. Only escalate ROI to CRITICAL when CLV confirms the edge is actually
-    # gone (CLV <= 0). Otherwise the alert fires on noise and trains us to ignore
-    # the whole health check. See 2026-05-31 ROI diagnosis.
-    _clv = rolling.get("avg_clv")
-    _clv_confirms_decay = (_clv is not None and _clv <= 0)
-
-    # ROI drift
-    if roi < ROI_ALERT_THRESHOLD and _clv_confirms_decay:
-        alerts.append({
-            "level": "CRITICAL",
-            "metric": "roi",
-            "actual": roi,
-            "baseline": BASELINE_ROI,
-            "threshold": ROI_ALERT_THRESHOLD,
-            "message": f"Rolling ROI {roi:+.1f}% NEGATIVE and rolling CLV {_clv:+.1f}% non-positive — edge likely gone (baseline: {BASELINE_ROI}%)",
-        })
-    elif roi < ROI_ALERT_THRESHOLD:
-        # Negative ROI but CLV still positive → variance, not decay. WARNING, not CRITICAL.
-        alerts.append({
-            "level": "WARNING",
-            "metric": "roi",
-            "actual": roi,
-            "baseline": BASELINE_ROI,
-            "threshold": ROI_ALERT_THRESHOLD,
-            "message": (
-                f"Rolling ROI {roi:+.1f}% negative but rolling CLV "
-                f"{('%+.1f%%' % _clv) if _clv is not None else 'n/a'} still positive — "
-                f"variance on intact edge, monitor (baseline: {BASELINE_ROI}%)"
-            ),
-        })
-    elif roi < ROI_WARN_THRESHOLD:
-        alerts.append({
-            "level": "WARNING",
-            "metric": "roi",
-            "actual": roi,
-            "baseline": BASELINE_ROI,
-            "threshold": ROI_WARN_THRESHOLD,
-            "message": f"Rolling ROI {roi:+.1f}% below warning threshold {ROI_WARN_THRESHOLD}% (baseline: {BASELINE_ROI}%)",
-        })
+    z = rolling.get("roi_z")
+    z_txt = f"z {z:+.2f}" if z is not None else "z n/a"
+    record = f"Rolling ROI {roi:+.1f}% on the last {n_bets} bets{scope} ({z_txt} against break-even)"
+    if roi < 0 and z is not None and z <= DRIFT_Z_CRITICAL:
+        alerts.append({"level": "CRITICAL", "metric": "roi", "actual": roi, "z": z,
+                       "message": f"{record} — below break-even and outside noise"})
+    elif roi < 0:
+        alerts.append({"level": "WARNING", "metric": "roi", "actual": roi, "z": z,
+                       "message": f"{record} — below break-even, inside noise"})
     else:
-        alerts.append({
-            "level": "INFO",
-            "metric": "roi",
-            "actual": roi,
-            "baseline": BASELINE_ROI,
-            "message": f"Rolling ROI {roi:+.1f}% — on track (baseline: {BASELINE_ROI}%)",
-        })
+        alerts.append({"level": "INFO", "metric": "roi", "actual": roi, "z": z, "message": record})
 
-    # Win rate drift
-    win_rate = rolling.get("win_rate", 0)
-    decided = rolling.get("wins", 0) + rolling.get("losses", 0)
-    if decided >= 20:
-        # For 1X2 bets, backtest win rate was ~46% at 5% edge threshold
-        # Below 35% is concerning (more than 2 SD below expected for small samples)
-        if win_rate < 35.0:
-            alerts.append({
-                "level": "WARNING",
-                "metric": "win_rate",
-                "actual": win_rate,
-                "message": f"Win rate {win_rate:.1f}% is low (expected ~46%)",
-            })
-
-    # CLV drift — positive CLV is the #1 indicator of genuine edge
     avg_clv = rolling.get("avg_clv")
     if avg_clv is not None:
-        if avg_clv < -2.0:
-            alerts.append({
-                "level": "CRITICAL",
-                "metric": "clv",
-                "actual": avg_clv,
-                "message": f"Average CLV {avg_clv:+.1f}% — betting into market moves, likely no real edge",
-            })
-        elif avg_clv < 0:
+        move = rolling.get("avg_clv_move")
+        move_txt = (f"; the line itself moved {move:+.2f}pp on {rolling.get('n_clv_move', 0)} same-book bets"
+                    if move is not None else "; no same-book closing prices to read movement from")
+        if avg_clv < 0:
             alerts.append({
                 "level": "WARNING",
                 "metric": "clv",
                 "actual": avg_clv,
-                "message": f"Average CLV {avg_clv:+.1f}% — slightly negative, monitor closely",
+                "message": (f"Entry price {avg_clv:+.1f}% against the close: our best price lost to one "
+                            f"book's closing price{move_txt}"),
             })
         else:
             alerts.append({
                 "level": "INFO",
                 "metric": "clv",
                 "actual": avg_clv,
-                "message": f"Average CLV {avg_clv:+.1f}% — positive (good sign)",
+                "message": (f"Entry price {avg_clv:+.1f}% against the close (includes the price-shopping "
+                            f"margin, not evidence of edge){move_txt}"),
             })
 
     # Losing streak detection
@@ -372,8 +367,10 @@ def print_daily_report(
     # Rolling performance
     n = rolling.get("n_bets", 0)
     if n > 0:
-        print(f"\n  ROLLING PERFORMANCE (last {rolling.get('window', ROLLING_WINDOW)} bets, actual {n}):")
-        print(f"    ROI:      {rolling['roi_pct']:+.1f}%  (baseline: {BASELINE_ROI}%)")
+        print(f"\n  ROLLING PERFORMANCE since go-live {str(rolling.get('since') or '')[:10]} "
+              f"(last {rolling.get('window', ROLLING_WINDOW)} bets, actual {n}):")
+        z = rolling.get("roi_z")
+        print(f"    ROI:      {rolling['roi_pct']:+.1f}%  ({'z %+.2f' % z if z is not None else 'z n/a'} against break-even)")
         print(f"    Win Rate: {rolling['win_rate']:.1f}%")
         push_str = f"-{rolling['pushes']}P" if rolling.get('pushes') else ''
         print(f"    Record:   {rolling['wins']}W-{rolling['losses']}L{push_str}")
@@ -598,68 +595,11 @@ def run(
         except Exception as e:
             log.warning("Prediction tracking failed: %s", e)
 
-    # ── Step 2d: Update rolling corrector with settled predictions ──
-    if completed_results and not dry_run:
-        try:
-            from ml.correction_layer import CorrectionLayer
-            from scripts.betting.bet_journal import get_settled_bets
-
-            layer = CorrectionLayer()
-            layer.load()
-
-            # Feed recently settled bets into rolling corrector
-            settled = get_settled_bets()
-            updated = 0
-            for bet in settled:
-                prob_h = bet.get("model_prob")
-                if prob_h is None:
-                    continue
-                # Reconstruct H/D/A probabilities from model_prob
-                # For 1X2 bets, model_prob is the selected outcome's probability
-                market = (bet.get("market") or "").upper()
-                selection = (bet.get("selection") or "").upper()
-                result_score = bet.get("result_score", "")
-                if not result_score or "-" not in str(result_score):
-                    continue
-
-                # Determine actual result
-                try:
-                    hs, as_ = int(result_score.split("-")[0]), int(result_score.split("-")[1])
-                except (ValueError, IndexError):
-                    continue
-
-                if hs > as_:
-                    actual = "H"
-                elif hs < as_:
-                    actual = "A"
-                else:
-                    actual = "D"
-
-                # We need full H/D/A probabilities but journal only stores model_prob
-                # for the selected outcome. Use a rough reconstruction:
-                # This is imperfect but better than nothing for rolling learning.
-                sharp = bet.get("sharp_implied_prob")
-                if sharp and market in ("H2H", "1X2"):
-                    # Use model_prob as the selected class, distribute rest
-                    p_sel = float(prob_h)
-                    remainder = 1.0 - p_sel
-                    if selection in ("HOME", "1"):
-                        p_H, p_D, p_A = p_sel, remainder * 0.35, remainder * 0.65
-                    elif selection in ("DRAW", "X"):
-                        p_H, p_D, p_A = remainder * 0.55, p_sel, remainder * 0.45
-                    elif selection in ("AWAY", "2"):
-                        p_H, p_D, p_A = remainder * 0.55, remainder * 0.35, p_sel
-                    else:
-                        continue
-
-                    layer.update_rolling(p_H, p_D, p_A, actual, bet.get("date"))
-                    updated += 1
-
-            if updated > 0:
-                layer.save_rolling()
-                log.info("Updated rolling corrector with %d settled predictions", updated)
-        except Exception as e:
-            log.warning("Rolling corrector update failed: %s", e)
+    # (No "Step 2d". Until 2026-12-05 this fed the 1X2 correction layer from the
+    # bet journal, which stores one probability per bet: the other two were made
+    # up (the remainder split 35/65 or 55/45). The layer is off (see the engine),
+    # 1X2 has placed no bet since April, and its real input is the prediction
+    # ledger, read by scheduler.run_settle with all three probabilities.)
 
     # ── Step 3: Rolling metrics ──
     rolling = compute_rolling_metrics()
