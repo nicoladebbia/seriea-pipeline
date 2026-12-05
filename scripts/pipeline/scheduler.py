@@ -1680,6 +1680,16 @@ def run_post_matchday_ingest() -> dict:
             # 2026-08-27). The error path below still notifies.
             log.info("Ingested %d/%d new matches", fetched, new_matches)
 
+        # A rebuilt frame leaves the served fixture rows, and the predictions
+        # made from them, a result behind. Keyed on the files (is the frame
+        # newer than the rows?), so it also catches a frame somebody else
+        # rebuilt; nothing to do costs three stat() calls.
+        try:
+            from scripts.pipeline.run_full_pipeline import predictions_follow_the_frame
+            result["served"] = predictions_follow_the_frame()
+        except Exception as e:  # noqa: BLE001 - the ingest itself succeeded
+            log.warning("Served rows not brought up to the frame: %s", e)
+
         return result
 
     except Exception as e:

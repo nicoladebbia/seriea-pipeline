@@ -1280,6 +1280,47 @@ def upcoming_features_path(league: str) -> Path:
     return DATA_DIR / "features" / f"upcoming_features_{league}.parquet"
 
 
+def upcoming_rows_stale(league: str = "serie_a", max_age_hours: float = 24.0) -> str | None:
+    """Why the served fixture rows of ``league`` must be built again, or None
+    while they stand.
+
+    They are the frame's pipeline run on the unplayed rows, so they are a build
+    behind the moment the frame is rewritten: a result has been ingested, or a
+    source the frame reads was refreshed. Until 2026-12-05 the rule was "the
+    run that calls me rebuilt the frame itself, or the file is a day old", and
+    the frame is nearly always rebuilt by the settlement job (every five
+    minutes, the first to see a final whistle): Saturday's last result reached
+    the frame at 16:44 and the rows every later prediction was served from
+    stayed the 14:32 ones, for up to a day, T-30 runs included.
+    """
+    served = upcoming_features_path(league)
+    if not served.exists():
+        return "no served rows on file"
+    built = served.stat().st_mtime
+    frame = features_path(league=league)
+    if not frame.exists():
+        frame = features_path()
+    if frame.exists() and frame.stat().st_mtime > built:
+        return "the frame has been rebuilt since"
+    age_h = (time.time() - built) / 3600.0
+    if age_h > max_age_hours:
+        return f"built {age_h:.0f}h ago (limit {max_age_hours:.0f}h)"
+    return None
+
+
+def refresh_upcoming_feature_rows(leagues=None, max_age_hours: float = 24.0) -> dict:
+    """Build the served fixture rows again for every league whose rows are
+    stale (``upcoming_rows_stale``). {league: rows written}; {} when all stand."""
+    leagues = list(leagues) if leagues else ["serie_a"]
+    reasons = {league: upcoming_rows_stale(league, max_age_hours) for league in leagues}
+    stale = [league for league, why in reasons.items() if why]
+    if not stale:
+        return {}
+    for league in stale:
+        log.info("upcoming features: %s rows are stale (%s): building them again", league, reasons[league])
+    return build_upcoming_feature_rows(leagues=stale)
+
+
 SERVED_ROWS_KEEP_DAYS = 45   # how long a served row is kept after its match date
 
 

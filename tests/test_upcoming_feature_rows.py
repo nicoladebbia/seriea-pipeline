@@ -369,3 +369,153 @@ def test_what_the_pipeline_row_holds_blank_reaches_the_models_blank(monkeypatch,
     assert not [c for c in blanked if c in out.columns]                  # absent: each model fills it as trained
     assert "home_team" not in fb._prebuilt_blanks(home, away, date)      # identity strings are not inputs
     assert out["away_elo"].iloc[0] == float(row["away_elo"])
+
+
+# ---- the served rows follow the frame, whoever rebuilt it -------------------
+
+
+@pytest.fixture
+def files(tmp_path, monkeypatch):
+    """The frame, the served rows and predictions.json in a temp folder, each
+    written `hours_ago` hours ago by ``touch(name, hours_ago)``."""
+    import os
+    import time
+
+    from scripts.pipeline import run_full_pipeline as rfp
+
+    paths = {
+        "frame": tmp_path / "features" / "features_serie_a.parquet",
+        "rows": tmp_path / "features" / "upcoming_features_serie_a.parquet",
+        "predictions": tmp_path / "upcoming" / "predictions.json",
+    }
+    monkeypatch.setattr(fb_mod, "features_path", lambda league=None: paths["frame"])
+    monkeypatch.setattr(fb_mod, "upcoming_features_path", lambda league: paths["rows"])
+    monkeypatch.setattr(rfp, "DATA_DIR", tmp_path)
+
+    def touch(name: str, hours_ago: float) -> None:
+        path = paths[name]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{}")
+        stamp = time.time() - hours_ago * 3600
+        os.utime(path, (stamp, stamp))
+
+    return touch
+
+
+def test_the_served_rows_are_stale_the_moment_the_frame_is_rewritten(files):
+    """The settlement job rebuilt the frame at 16:44 with the day's last result
+    and every prediction until the next day was served from the 14:32 rows: the
+    rule was "the run that asks rebuilt the frame itself, or the rows are a day old"."""
+    assert fb_mod.upcoming_rows_stale("serie_a") == "no served rows on file"
+    files("frame", hours_ago=5)
+    files("rows", hours_ago=3)
+    assert fb_mod.upcoming_rows_stale("serie_a") is None  # built after the frame, today
+    files("frame", hours_ago=1)  # a result was ingested: by this run or any other
+    assert fb_mod.upcoming_rows_stale("serie_a") == "the frame has been rebuilt since"
+    files("frame", hours_ago=40)
+    files("rows", hours_ago=30)
+    assert fb_mod.upcoming_rows_stale("serie_a") == "built 30h ago (limit 24h)"
+    assert fb_mod.upcoming_rows_stale("serie_a", max_age_hours=48) is None
+
+
+def test_only_stale_rows_are_built_again(files, monkeypatch):
+    built = []
+    monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows", lambda leagues=None: built.append(leagues) or {"serie_a": 10})
+    files("frame", hours_ago=5)
+    files("rows", hours_ago=3)
+    assert fb_mod.refresh_upcoming_feature_rows() == {} and built == []
+    files("frame", hours_ago=1)
+    assert fb_mod.refresh_upcoming_feature_rows() == {"serie_a": 10} and built == [["serie_a"]]
+
+
+@pytest.fixture
+def follow(files, monkeypatch):
+    """predictions_follow_the_frame with the three writers stubbed; returns (call, log)."""
+    from scripts.analysis import performance_dashboard
+    from scripts.models import over_under_model
+    from scripts.pipeline import run_full_pipeline as rfp
+    from scripts.prediction import ensemble_prediction_engine
+
+    done: list[str] = []
+
+    def rebuild_rows(leagues=None):
+        done.append("rows")
+        files("rows", hours_ago=0)
+        return {"serie_a": 10}
+
+    def predict(use_ensemble=True):
+        done.append("predictions")
+        files("predictions", hours_ago=0)
+        return {"predictions": [{}] * 10}
+
+    monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows", rebuild_rows)
+    monkeypatch.setattr(performance_dashboard, "archive_predictions", lambda: done.append("archive"))
+    monkeypatch.setattr(ensemble_prediction_engine, "run_ensemble_predictions", predict)
+    monkeypatch.setattr(over_under_model, "refresh_from_predictions", lambda: done.append("goals") or 10)
+    return rfp.predictions_follow_the_frame, done
+
+
+def test_a_rebuilt_frame_is_followed_by_the_rows_and_then_both_prediction_files(files, follow):
+    call, done = follow
+    files("frame", hours_ago=6)
+    files("rows", hours_ago=5)
+    files("predictions", hours_ago=4)
+    assert call() == {"upcoming_features_built": {}, "predictions": 0, "goal_predictions": 0} and done == []
+
+    files("frame", hours_ago=1)  # the settlement job ingested a result
+    out = call()
+    assert done == ["rows", "archive", "predictions", "goals"]  # the old predictions are archived first
+    assert out == {"upcoming_features_built": {"serie_a": 10}, "predictions": 10, "goal_predictions": 10}
+
+    done.clear()
+    assert call()["predictions"] == 0 and done == []  # nothing is behind any more
+
+
+def test_rows_somebody_else_rebuilt_still_get_their_predictions(files, follow):
+    """Keyed on the files: the rows were built by another run and the
+    predictions on file are from before them."""
+    call, done = follow
+    files("frame", hours_ago=6)
+    files("predictions", hours_ago=4)
+    files("rows", hours_ago=1)
+    assert call()["predictions"] == 10 and done == ["archive", "predictions", "goals"]
+
+
+def test_a_prediction_run_that_fails_is_said_and_the_goals_file_is_left_alone(files, follow, monkeypatch, caplog):
+    import logging
+
+    from scripts.prediction import ensemble_prediction_engine
+
+    call, done = follow
+
+    def broken(use_ensemble=True):
+        raise RuntimeError("model file unreadable")
+
+    monkeypatch.setattr(ensemble_prediction_engine, "run_ensemble_predictions", broken)
+    files("frame", hours_ago=6)
+    files("predictions", hours_ago=4)
+    files("rows", hours_ago=1)
+    with caplog.at_level(logging.WARNING):
+        out = call()
+    assert out["error"] == "RuntimeError: model file unreadable" and "goals" not in done
+    assert "predictions not refreshed" in caplog.text
+
+
+def test_the_settlement_ingest_brings_the_served_rows_up_to_the_frame_even_when_it_ingested_nothing(monkeypatch):
+    """Whichever path got to the final whistle first rebuilt the frame; the
+    job that follows asks the files, not its own summary."""
+    from scripts.data import matchday_updater
+    from scripts.pipeline import run_full_pipeline as rfp
+    from scripts.pipeline import scheduler
+
+    calls = []
+    monkeypatch.setattr(matchday_updater, "run_matchday_update", lambda **kw: {"new_matches_detected": 0})
+    monkeypatch.setattr(rfp, "predictions_follow_the_frame", lambda: calls.append(1) or {"predictions": 16})
+    result = scheduler.run_post_matchday_ingest()
+    assert calls == [1] and result["served"] == {"predictions": 16}
+
+    def broken():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rfp, "predictions_follow_the_frame", broken)
+    assert scheduler.run_post_matchday_ingest() == {"new_matches_detected": 0}  # the ingest is still reported

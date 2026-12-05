@@ -315,25 +315,76 @@ def _refresh_upcoming_feature_rows(summary: Dict, leagues: list = None,
     classifiers serve pipeline-built rows instead of the engine's team-cache
     approximation (P1, 2026-08-31 — 8/126 features reproduced exactly).
 
-    Rebuilds when the historical features were just rebuilt or the upcoming
-    file is older than `max_age_hours`. Takes ~10 min per league, so it must
-    never sit on the T-30 pre-kickoff path: that run only reads the file.
+    Rebuilds when the frame is newer than the rows, whoever rebuilt it, or the
+    rows are older than `max_age_hours` (features.build.upcoming_rows_stale).
+    About a minute per league, and never on the T-30 pre-kickoff path: that
+    run only reads the file.
     """
     try:
-        from features.build import build_upcoming_feature_rows, upcoming_features_path
+        from features.build import refresh_upcoming_feature_rows
         leagues = list(leagues or ["serie_a"])
-        stale = bool(summary.get("features_rebuilt")) or any(
-            _is_data_stale(upcoming_features_path(lg), max_age_hours) for lg in leagues
-        )
-        if not stale:
+        written = refresh_upcoming_feature_rows(leagues=leagues, max_age_hours=max_age_hours)
+        if not written:
             return
-        print(f"  Building pipeline feature rows for upcoming fixtures ({', '.join(leagues)})...")
-        written = build_upcoming_feature_rows(leagues=leagues)
-        print(f"  Upcoming feature rows: {written or 'none written'}")
+        print(f"  Pipeline feature rows for upcoming fixtures rebuilt: {written}")
         summary["upcoming_features_built"] = written
     except Exception as e:
         print(f"  Upcoming feature rows warning: {e}")
         log.warning(f"Upcoming feature rows: {e}")
+
+
+def _predictions_behind_served_rows(league: str = "serie_a") -> bool:
+    """Were the predictions on file made before the served fixture rows were
+    last built? Then they are a result (or a source refresh) behind."""
+    try:
+        from features.build import upcoming_features_path
+        rows, predictions = upcoming_features_path(league), DATA_DIR / "upcoming" / "predictions.json"
+        return rows.exists() and predictions.exists() and predictions.stat().st_mtime < rows.stat().st_mtime
+    except OSError:
+        return False
+
+
+def _goal_predictions_follow(context: str) -> int:
+    """goal_predictions.json (the file the O/U gate prices) made again from the
+    predictions just written. The engine writes predictions.json only."""
+    try:
+        from scripts.models.over_under_model import refresh_from_predictions
+        return refresh_from_predictions()
+    except Exception as e:  # noqa: BLE001 - reported; the 1X2 file is already written
+        log.warning("%s: goal predictions not refreshed: %s", context, e)
+        return 0
+
+
+def predictions_follow_the_frame(leagues: list = None) -> Dict:
+    """Bring what a rebuilt frame leaves a build behind up to it: the served
+    fixture rows, then the predictions made from them (1X2 and goals).
+
+    Keyed on the files, never on the caller: the rows are built again when the
+    frame is newer than they are, the predictions when the rows are newer than
+    they are, whoever rebuilt either. The settlement job calls this after every
+    ingest (it is the first to see a final whistle and rebuilds the frame); a
+    call with nothing behind costs three stat() calls. Never on the T-30 path.
+    """
+    out: Dict = {"upcoming_features_built": {}, "predictions": 0, "goal_predictions": 0}
+    _refresh_upcoming_feature_rows(out, leagues)
+    if not _predictions_behind_served_rows():
+        return out
+    try:
+        from scripts.analysis.performance_dashboard import archive_predictions
+        archive_predictions()
+    except Exception as e:  # noqa: BLE001 - the archive is the grader's copy; the refresh still runs
+        log.warning("predictions not archived before the refresh: %s", e)
+    try:
+        from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
+        out["predictions"] = len(run_ensemble_predictions(use_ensemble=True).get("predictions", []))
+    except Exception as e:  # noqa: BLE001 - reported; the next full run makes them
+        log.warning("predictions not refreshed after the fixture rows were rebuilt: %s", e)
+        out["error"] = f"{type(e).__name__}: {e}"
+        return out
+    out["goal_predictions"] = _goal_predictions_follow("after a frame rebuild")
+    log.info("Predictions follow the frame: %d fixture rows, %d predictions, %d goal predictions",
+             sum(out["upcoming_features_built"].values()), out["predictions"], out["goal_predictions"])
+    return out
 
 
 def _is_data_stale(filepath: Path, max_age_hours: float) -> bool:
@@ -784,10 +835,16 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             predictions_stale = _is_data_stale(
                 DATA_DIR / "upcoming" / "predictions.json", max_age_hours=3.0
             )
-            should_regenerate = bool(new_fixtures) or (odds_were_refreshed and predictions_stale)
+            # ... or the served rows have been rebuilt since (a result landed,
+            # here or in the settlement job): the predictions on file are from
+            # before it.
+            rows_moved = _predictions_behind_served_rows()
+            should_regenerate = bool(new_fixtures) or (odds_were_refreshed and predictions_stale) or rows_moved
 
             if should_regenerate:
-                if not new_fixtures:
+                if rows_moved:
+                    print(f"  Fixture rows rebuilt since the last predictions — regenerating")
+                elif not new_fixtures:
                     print(f"  Odds refreshed & predictions >3h old — regenerating with fresh odds")
 
                 # Archive existing predictions first
@@ -803,6 +860,9 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
                 predictions = result.get("predictions", [])
                 print(f"  Generated {len(predictions)} predictions")
                 summary["predictions_updated"] = True
+                # ... and the goals file with them: the O/U gate prices that
+                # one, and it used to wait for the next full run.
+                _goal_predictions_follow("incremental refresh")
 
                 # Track new predictions in summary
                 new_match_keys = set(new_fixtures.keys()) if new_fixtures else set()
