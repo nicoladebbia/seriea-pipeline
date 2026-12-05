@@ -566,7 +566,9 @@ class MLClassifier:
         self.feature_names = None
         self.loaded = False
         self.league = league
-        self._calibrators = None  # Per-class isotonic calibrators
+        # What the trainer measured the model is best served through: a constant
+        # per class on the log-probability, or None = the raw model (ml.calibration).
+        self._class_bias: list[float] | None = None
         # Post-calibration draw boost. CV said boost=0.30 helped (+18pp draw recall,
         # near-zero accuracy cost). PAPER TRADE on 150 latest SA matches said the
         # opposite: boost overshoots draw participation 6.5× (14 → 91 draw bets),
@@ -617,34 +619,27 @@ class MLClassifier:
                 self.model = CatBoostClassifier()
                 self.model.load_model(str(no_odds_path))
                 self.feature_names = list(self.model.feature_names_)
-                if not self.feature_names and no_odds_meta.exists():
-                    with open(no_odds_meta) as f:
-                        meta = json.load(f)
-                        self.feature_names = meta.get("feature_names", [])
-                self.loaded = True
-                # Load isotonic calibrators if available
-                cal_path = MODELS_DIR / "universal" / "lean_calibrators.pkl"
-                if cal_path.exists():
+                meta: dict = {}
+                if no_odds_meta.exists():
                     try:
-                        import pickle
+                        with open(no_odds_meta) as f:
+                            meta = json.load(f)
+                    except (OSError, ValueError) as meta_e:
+                        log.warning(
+                            "1X2 model metadata unreadable (%s): the model is served raw, with no class-bias correction",
+                            meta_e,
+                        )
+                if not self.feature_names:
+                    self.feature_names = meta.get("feature_names", [])
+                self.loaded = True
+                from ml.calibration import served_class_bias
 
-                        with open(cal_path, "rb") as f:
-                            self._calibrators = pickle.load(f)
-                        log.info(
-                            "Loaded no-odds CatBoost (%d features) + calibration — independent ML signal",
-                            len(self.feature_names),
-                        )
-                    except Exception as cal_e:
-                        log.warning("Failed to load calibrators: %s", cal_e)
-                        log.info(
-                            "Loaded no-odds CatBoost (%d features, uncalibrated) — independent ML signal",
-                            len(self.feature_names),
-                        )
-                else:
-                    log.info(
-                        "Loaded no-odds CatBoost (%d features, no calibration) — independent ML signal",
-                        len(self.feature_names),
-                    )
+                self._class_bias = served_class_bias(meta)
+                log.info(
+                    "Loaded no-odds CatBoost (%d features, %s) — independent ML signal",
+                    len(self.feature_names),
+                    f"class bias {self._class_bias}" if self._class_bias else "served raw",
+                )
                 return True
         except Exception as e:
             log.info("No-odds model not available (%s), trying ensemble", e)
@@ -780,14 +775,13 @@ class MLClassifier:
             else:
                 proba = self.model.predict_proba(X)[0]
 
-            # Apply isotonic calibration if available (replaces temperature scaling).
-            # Calibration maps raw CatBoost outputs to true probabilities using
-            # per-class isotonic regression fitted on OOF predictions.
-            if self._calibrators:
-                cal_proba = np.array([self._calibrators[cls].predict([proba[cls]])[0] for cls in range(3)])
-                cal_total = cal_proba.sum()
-                if cal_total > 0:
-                    proba = cal_proba / cal_total
+            # The trainer weights the classes to find draws, so the raw model
+            # over-states them. The correction is the one its walk-forward
+            # measured and shipped (metadata "calibration"); with none, raw.
+            if self._class_bias is not None:
+                from ml.calibration import apply_class_bias
+
+                proba = apply_class_bias(proba, self._class_bias)
 
             # Post-calibration draw boost (architectural fix for draw recall).
             # Class index 1 is Draw (proba[H, D, A]). Multi-seed verified: +18pp
@@ -930,9 +924,9 @@ class MLClassifier:
         """Top-5 SHAP drivers of the last prediction (single-CatBoost only).
 
         Uses CatBoost's native ShapValues on the exact served vector; explains
-        the RAW model's argmax class (pre-isotonic — calibration is per-class
-        monotone, so drivers stay meaningful even when the calibrated pick
-        differs)."""
+        the RAW model's argmax class (before the class-bias correction, which
+        adds one constant per class to every match alike: what moves THIS match
+        is the same either way, even when the served pick differs)."""
         if self.use_ensemble or self.model is None or self._last_X is None:
             return None
         try:

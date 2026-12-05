@@ -208,6 +208,23 @@ def gate_line(gate: dict | None) -> str:
     return str(gate.get("reason") or mode)
 
 
+def served_line(calibration: dict | None) -> str:
+    """One sentence for what the engine serves the 1X2 model through."""
+    if not calibration:
+        return "the raw model (no correction measured on this retrain)"
+    wf = calibration.get("walk_forward") or {}
+    if not wf:
+        return f"the raw model ({calibration.get('reason') or 'no correction measured'})"
+    scored = (f"ll {wf.get('log_loss_served')} vs {wf.get('log_loss_raw')} raw on {wf.get('n')} "
+              f"walk-forward matches (z {wf.get('served_vs_raw_z')})")
+    if calibration.get("ships"):
+        price = wf.get("vs_market") or {}
+        against = (f"; against the price ll {price.get('log_loss_served')} vs {price.get('log_loss_market')} "
+                   f"on {price.get('n')} (z {price.get('served_vs_market_z')})") if price else ""
+        return f"class bias {calibration.get('bias')}: {scored}{against}"
+    return f"the raw model: a class bias was {scored}, short of z {calibration.get('bar_z')}"
+
+
 def journal_edge(journal: dict, prefix: str = "O/U", now: datetime | None = None) -> dict:
     """Realised edge per market from the immutable bet journal."""
     now = now or datetime.now(UTC)
@@ -365,6 +382,7 @@ def render_1x2(meta: dict) -> list[str]:
                  f"   ll {_f(cv.get('all_folds_logloss'))}")
     o.append(f"    Release gate:              {gate_line(meta.get('release_gate'))}")
     o.append(f"    Against the 1X2 price:     {market_line(meta.get('market_benchmark'))}")
+    o.append(f"    Served through:            {served_line(meta.get('calibration'))}")
     held = []
     if metrics.get("accuracy") is not None:
         held.append(f"acc {metrics['accuracy']:.2%}")

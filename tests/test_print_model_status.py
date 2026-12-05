@@ -259,3 +259,24 @@ def test_the_report_reads_the_candidate_folder_beside_the_served_model(monkeypat
     monkeypatch.setattr(pms, "enabled_markets", lambda: ["O/U_Over"])
     assert pms.main() == 0
     assert "Last retrain: HELD 2026-09-06" in capsys.readouterr().out
+
+
+def test_the_1x2_section_says_what_the_model_is_served_through():
+    """The walk-forward numbers above it are the raw model's; the engine may serve another."""
+    from scripts.diagnostics.print_model_status import render_1x2, served_line
+
+    assert served_line(None).startswith("the raw model")
+    assert "nothing to measure" in served_line({"ships": False, "reason": "nothing to measure a correction on"})
+
+    wf = {"n": 1274, "log_loss_raw": 1.0009, "log_loss_served": 0.9797, "served_vs_raw_z": -3.36,
+          "vs_market": {"n": 1270, "log_loss_served": 0.98, "log_loss_market": 0.95, "served_vs_market_z": 5.1}}
+    shipped = served_line({"ships": True, "bias": [0.0, -0.5538, -0.315], "bar_z": 2.5, "walk_forward": wf})
+    assert shipped.startswith("class bias [0.0, -0.5538, -0.315]")
+    assert "0.9797 vs 1.0009 raw on 1274" in shipped and "0.98 vs 0.95" in shipped
+
+    held = served_line({"ships": False, "bias": [0.0, -0.1, 0.0], "bar_z": 2.5,
+                        "walk_forward": {**wf, "served_vs_raw_z": -1.1}})
+    assert held.startswith("the raw model") and "short of z 2.5" in held
+
+    lines = render_1x2({"calibration": {"ships": True, "bias": [0.0, -0.5538, -0.315], "walk_forward": wf}})
+    assert any(line.strip().startswith("Served through:") and "class bias" in line for line in lines)

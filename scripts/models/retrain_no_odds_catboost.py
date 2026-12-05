@@ -20,9 +20,10 @@ Usage:
     --n-seeds N          Repeat training N times with seeds 42, 43, 44, ...,
                          pick the seed with the median CV log-loss. Defends
                          against seed-luck.
-    --fit-calibrator     Fit per-class isotonic calibrator on the last
-                         walk-forward fold (leakage-safe), save to
-                         lean_calibrators.pkl alongside the model.
+    --fit-calibrator     Score the class-bias correction walk-forward
+                         (ml.calibration.class_bias_walk_forward) and stamp
+                         it in the metadata; the engine applies it only
+                         while it beats the raw model.
     --variant-suffix S   Write to catboost_no_odds__{S}.cbm instead of
                          catboost_no_odds.cbm. Lets you ship to a side dir
                          for paper-trade / A-B testing.
@@ -41,9 +42,10 @@ import pandas as pd
 from catboost import CatBoostClassifier
 
 from config.settings import MODELS_DIR, atomic_write_json
+from ml.calibration import class_bias_walk_forward
 from ml.config import LABEL_MAP, ValidationConfig
 from ml.data import TimeSeriesSplitter
-from ml.evaluation import MIN_GATE_TEST_MATCHES, compute_metrics, gate_folds
+from ml.evaluation import compute_metrics, gate_folds
 from ml.training import _strip_meta
 from ml.tuning import _compute_sample_weights
 from storage.paths import features_path
@@ -415,7 +417,7 @@ def walk_forward_validate(
     y_str: pd.Series,  # Original string labels for compute_metrics
     params: dict,
     return_last_fold_model: bool = False,
-    return_last_fold_cal_data: bool = False,
+    return_oof: bool = False,
     incumbent: "dict | None" = None,
     market_proba: "np.ndarray | None" = None,
 ):
@@ -431,15 +433,12 @@ def walk_forward_validate(
     suitable for production inference where we evaluate on currently-future
     matches.
 
-    If `return_last_fold_cal_data=True`, also returns (proba_last, y_last_str)
-    for fitting an isotonic calibrator — taken from the most recent test fold
-    holding at least MIN_GATE_TEST_MATCHES matches, which is NOT necessarily the
-    final fold. Early in a season the final fold is a handful of matches, and
-    per-class isotonic fit on those ships a calibrator whose classes disagree
-    about whether they were calibrated at all (see the note in the fold loop).
-    Returns
-    None for both when no fold is large enough, so the caller skips calibration
-    rather than fitting noise.
+    If `return_oof=True`, also returns every fold's out-of-fold predictions in
+    time order (``{"test", "index", "y", "proba", "market"}``): what the class-bias
+    correction is fitted and scored on (ml.calibration.class_bias_walk_forward).
+
+    Returns the fold table alone, or ``(table, last_fold_model, oof)`` when
+    either flag is set.
     """
     # Opt out of the splitter's min_test_matches guard on purpose. Every OTHER
     # consumer wants the undersized newest-season fold gone, but this trainer
@@ -447,8 +446,8 @@ def walk_forward_validate(
     # exactly what makes the shipped model one trained through the previous
     # season and blind to the season it will predict. Dropping it would quietly
     # cut a full season from production. Undersized folds are excluded where it
-    # actually matters here — at the release gate and the calibration source,
-    # both via ml.evaluation.gate_folds / MIN_GATE_TEST_MATCHES.
+    # actually matters here — at the release gate, via
+    # ml.evaluation.gate_folds / MIN_GATE_TEST_MATCHES.
     config = ValidationConfig(min_test_matches=0)
     splitter = TimeSeriesSplitter(config)
 
@@ -460,9 +459,7 @@ def walk_forward_validate(
 
     fold_rows: list[dict] = []
     last_fold_model = None
-    last_fold_proba = None
-    last_fold_y_str = None
-    last_fold_cal_season = None
+    oof: list[dict] = []
     for fold_idx, (fold_train_seasons, test_seasons) in enumerate(splits):
         train_mask = X["_season"].isin(fold_train_seasons)
         test_mask = X["_season"].isin(test_seasons)
@@ -492,10 +489,15 @@ def walk_forward_validate(
 
         y_proba = model.predict_proba(X_test)
         metrics = compute_metrics(y_test_str, y_proba)  # Use string labels
-        benchmarks = fold_benchmarks(
-            y_train.to_numpy(), y_test.to_numpy(), y_proba,
-            market_proba[test_mask.to_numpy()] if market_proba is not None else None,
-        )
+        fold_market = market_proba[test_mask.to_numpy()] if market_proba is not None else None
+        benchmarks = fold_benchmarks(y_train.to_numpy(), y_test.to_numpy(), y_proba, fold_market)
+        oof.append({
+            "test": ", ".join(test_seasons),
+            "index": X_test_with_meta.index.to_numpy(),  # the frame's own row labels
+            "y": y_test.to_numpy(),
+            "proba": y_proba,
+            "market": fold_market,
+        })
 
         # Incumbent on the SAME fold rows — but only when the fold's test
         # season is strictly after the incumbent's training cutoff. An
@@ -542,70 +544,10 @@ def walk_forward_validate(
         if return_last_fold_model and fold_idx == len(splits) - 1:
             last_fold_model = model
 
-        # Calibration is a different question, and it must NOT follow the same
-        # rule. Early in a season the final fold can be a handful of matches
-        # (ten, on 2026-08-25), and lean_calibrators.pkl ships to live
-        # inference. Fitting per-class isotonic on ten predictions does not
-        # produce a mildly worse calibrator — it produces an INCOHERENT one.
-        # Measured on that real fold: two of the three classes had fewer than
-        # five positives, so fit_isotonic_calibrators fell back to the exact
-        # identity map (2 knots, pure passthrough) while the third was fit on
-        # ten points (4 knots). At inference all three are applied together and
-        # renormalised, so one class gets pulled toward a curve estimated from
-        # ten samples while the other two are left untouched and the mass
-        # redistributes in a direction nobody chose. The `binary.sum() < 5`
-        # guard below does not prevent this; it is what CREATES the asymmetry.
-        # The 2025-2026 fold fits all three properly (27/14/33 knots). Its model
-        # was trained one season shy of the shipped model; trading exact model
-        # identity for ~70x the sample size is the standard arrangement.
-        if return_last_fold_cal_data and len(X_test) >= MIN_GATE_TEST_MATCHES:
-            last_fold_proba = y_proba
-            last_fold_y_str = y_test_str.values
-            last_fold_cal_season = test_seasons[0] if test_seasons else "?"
-
     df = pd.DataFrame(fold_rows)
-    if return_last_fold_cal_data:
-        if last_fold_proba is None:
-            log.error(
-                "No fold reaches %d test matches — cannot fit a calibrator on any "
-                "of them. The calibrator will be skipped rather than fit on noise.",
-                MIN_GATE_TEST_MATCHES,
-            )
-        else:
-            log.info(
-                "Calibration fold: %s (n=%d)", last_fold_cal_season, len(last_fold_proba)
-            )
-    if return_last_fold_model or return_last_fold_cal_data:
-        return df, last_fold_model, last_fold_proba, last_fold_y_str
+    if return_last_fold_model or return_oof:
+        return df, last_fold_model, oof
     return df
-
-
-def fit_isotonic_calibrators(y_str: np.ndarray, y_proba: np.ndarray) -> dict:
-    """Fit per-class IsotonicRegression on held-out fold predictions.
-
-    Format matches what scripts/prediction/ensemble_prediction_engine.py expects
-    for lean_calibrators.pkl: dict[int -> IsotonicRegression].
-
-    The label map is H=0, D=1, A=2 (matches LABEL_MAP / catboost_no_odds classes).
-    """
-    from sklearn.isotonic import IsotonicRegression
-    label_to_idx = {"H": 0, "D": 1, "A": 2}
-    y_int = np.array([label_to_idx.get(str(yy), -1) for yy in y_str])
-    calibrators: dict = {}
-    for cls in range(3):
-        binary = (y_int == cls).astype(float)
-        # If a class is absent from this fold, fit an identity-ish mapping
-        if binary.sum() < 5:
-            log.warning("Class %d has only %d samples on cal fold — using identity calibrator",
-                        cls, int(binary.sum()))
-            iso = IsotonicRegression(out_of_bounds="clip")
-            iso.fit([0.0, 1.0], [0.0, 1.0])
-        else:
-            iso = IsotonicRegression(out_of_bounds="clip")
-            iso.fit(y_proba[:, cls], binary)
-        calibrators[cls] = iso
-    log.info("Fit %d-class isotonic calibrators on %d held-out samples", 3, len(y_str))
-    return calibrators
 
 
 def expand_feature_set_with_new(features: list[str], df: pd.DataFrame) -> list[str]:
@@ -842,21 +784,19 @@ def main(
         result = walk_forward_validate(
             X, y, y_str, params,
             return_last_fold_model=walkforward_final,
-            return_last_fold_cal_data=fit_calibrator,
+            return_oof=fit_calibrator,
             incumbent=incumbent,
             market_proba=market,
         )
         if walkforward_final or fit_calibrator:
-            cv_df_seed, last_model, last_proba, last_y_str = result
+            cv_df_seed, last_model, seed_oof = result
         else:
-            cv_df_seed = result
-            last_model, last_proba, last_y_str = None, None, None
+            cv_df_seed, last_model, seed_oof = result, None, []
         seed_results.append({
             "seed": seed,
             "cv": cv_df_seed,
             "last_model": last_model,
-            "last_proba": last_proba,
-            "last_y_str": last_y_str,
+            "oof": seed_oof,
         })
 
     # Aggregate across seeds (median of last-3 log-loss for the headline)
@@ -937,6 +877,24 @@ def main(
     log.info("✓ Model PASSES the release gate")
     log.info("=" * 70)
 
+    # What the engine serves the model through: measured here on the same
+    # out-of-fold predictions, shipped only while it beats the raw model.
+    calibration = None
+    if fit_calibrator:
+        calibration = class_bias_walk_forward(selected["oof"])
+        wf = calibration.get("walk_forward") or {}
+        if wf:
+            log.info("CLASS BIAS — served ll=%.4f vs raw ll=%.4f on %d walk-forward matches (%+.4f, z %s); bias %s: %s",
+                     wf["log_loss_served"], wf["log_loss_raw"], wf["n"], wf["served_vs_raw"],
+                     wf["served_vs_raw_z"], calibration["bias"], "SHIPS" if calibration["ships"] else "not shipped")
+            vs_market = wf.get("vs_market")
+            if vs_market:
+                log.info("  against the price: served ll=%.4f vs market ll=%.4f on %d priced matches (%+.4f, z %s)",
+                         vs_market["log_loss_served"], vs_market["log_loss_market"], vs_market["n"],
+                         vs_market["served_vs_market"], vs_market["served_vs_market_z"])
+        else:
+            log.info("CLASS BIAS — %s", calibration["reason"])
+
     if dry_run:
         log.info("DRY RUN — not saving model")
         return
@@ -998,24 +956,11 @@ def main(
     log.info(f"Saving model to {model_path}")
     final_model.save_model(str(model_path))
 
-    # Optionally fit + save isotonic calibrators (leakage-safe; last fold large
-    # enough to calibrate on — see walk_forward_validate)
-    if fit_calibrator:
-        cal_proba = selected["last_proba"]
-        cal_y_str = selected["last_y_str"]
-        if cal_proba is None or cal_y_str is None:
-            log.warning("fit_calibrator requested but cal data not captured — skipping")
-        else:
-            log.info("=" * 70)
-            log.info("FITTING ISOTONIC CALIBRATORS (last walk-forward fold >= %d matches)",
-                     MIN_GATE_TEST_MATCHES)
-            log.info("=" * 70)
-            calibrators = fit_isotonic_calibrators(cal_y_str, cal_proba)
-            cal_path = MODELS_DIR / "universal" / f"lean_calibrators{suffix_part}.pkl"
-            import pickle
-            with open(cal_path, "wb") as fh:
-                pickle.dump(calibrators, fh)
-            log.info("Saved calibrators to %s", cal_path)
+    # The isotonic curves this trainer used to write beside the model are not
+    # read by anything: a file left from an earlier retrain goes with them.
+    stale_curves = MODELS_DIR / "universal" / f"lean_calibrators{suffix_part}.pkl"
+    if stale_curves.exists():
+        stale_curves.unlink()
 
     # Update metadata
     metadata_path = MODELS_DIR / "universal" / f"catboost_no_odds{suffix_part}_metadata.json"
@@ -1038,6 +983,8 @@ def main(
         ),
         "release_gate": gate_info,
         "market_benchmark": benchmark,
+        # None = not measured on this retrain: the engine serves the raw model
+        "calibration": calibration,
         "feature_selection": {
             "method": "walk_forward_importance_based" + (
                 " + xi_quality_extension" if include_new_features else ""
@@ -1153,7 +1100,7 @@ if __name__ == "__main__":
     parser.add_argument("--n-seeds", type=int, default=1,
                         help="Train with N seeds 42, 43, ..., pick median by last-3 log-loss")
     parser.add_argument("--fit-calibrator", action="store_true",
-                        help="Fit + save isotonic calibrator on last walk-forward fold")
+                        help="Score the class-bias correction walk-forward and stamp it in the metadata")
     parser.add_argument("--variant-suffix", default="",
                         help="Save to catboost_no_odds__{suffix}.cbm instead of overwriting prod")
     parser.add_argument("--reselect-features", action="store_true",
