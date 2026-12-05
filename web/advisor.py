@@ -164,8 +164,10 @@ def _tool_get_match_prediction(args: dict) -> str:
     for p in predictions:
         p.setdefault("league", "serie_a")
 
-    # Merge predictions from all active leagues (e.g. EPL)
-    for extra_league in ["premier_league"]:
+    # Merge predictions from every other ACTIVE league (none on a Serie A-only system)
+    from config.leagues import ACTIVE_LEAGUES
+
+    for extra_league in [lg for lg in ACTIVE_LEAGUES if lg != "serie_a"]:
         extra_path = UPCOMING_DIR / f"predictions_{extra_league}.json"
         extra_raw = load_json_safe(extra_path)
         if extra_raw:

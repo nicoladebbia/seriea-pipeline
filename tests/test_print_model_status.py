@@ -91,3 +91,21 @@ def test_report_exits_nonzero_only_when_nothing_is_readable(monkeypatch, tmp_pat
     monkeypatch.setattr(pms, "METADATA", tmp_path / "nope.json")
     monkeypatch.setattr(pms, "JOURNAL", tmp_path / "nope2.json")
     assert pms.main() == 1
+
+
+def test_the_market_verdict_is_printed_in_words():
+    """The O/U section says whether the model beats the PRICE, not only the base rate."""
+    from scripts.diagnostics.print_model_status import market_line
+
+    assert "retrain" in market_line(None)
+    assert "no price history" in market_line({"verdict": "no_prices"})
+    assert "(120)" in market_line({"verdict": "insufficient", "n": 120})
+    lost = market_line({"verdict": "no_edge", "n": 1900, "model_log_loss": 0.6978, "market_log_loss": 0.6832,
+                        "model_vs_market": -0.0146, "model_vs_market_z": -4.2, "blend_weight_latest": 0.05,
+                        "blend_vs_market": -0.0011, "blend_vs_market_z": -1.3})
+    assert lost.startswith("NO EDGE OVER THE MARKET") and "-0.0146" in lost and "z -4.20" in lost
+    won = market_line({"verdict": "beats_market", "n": 1900, "model_log_loss": 0.67, "market_log_loss": 0.683,
+                       "model_vs_market": 0.013, "model_vs_market_z": 3.1, "blend_weight_latest": 0.6,
+                       "blend_vs_market": 0.01, "blend_vs_market_z": 2.9})
+    assert won.startswith("BEATS THE MARKET")
+

@@ -249,12 +249,16 @@ def test_the_scheduler_stays_bounded_when_the_file_holds_a_whole_season(tmp_path
 def test_the_weather_fetcher_only_forecasts_inside_the_horizon(tmp_path, monkeypatch):
     """The measured bug: wiring weather to the shared reader asked for 740
     forecasts running into May 2027. Count the real calls, don't grep the source."""
+    import config.settings
     from scripts.prediction import weather_integration
     from scripts.utils import match_timing
 
     now = datetime.now(timezone.utc)
     files = _season_file(tmp_path, now, [1, 5, 30, 200])
     monkeypatch.setattr(match_timing, "_sofascore_fixture_files", lambda: files)
+    # the fetcher resolves DATA_DIR at call time and ends by writing
+    # <DATA_DIR>/upcoming/weather.json: here, not in the live upcoming/ folder
+    monkeypatch.setattr(config.settings, "DATA_DIR", tmp_path / "data")
 
     asked = []
     monkeypatch.setattr(
@@ -264,6 +268,7 @@ def test_the_weather_fetcher_only_forecasts_inside_the_horizon(tmp_path, monkeyp
     )
     weather_integration.fetch_all_match_weather()
     assert len(asked) == 2, f"forecast requests not bounded: {len(asked)}"
+    assert (tmp_path / "data" / "upcoming" / "weather.json").exists()
 
 
 def test_the_scheduler_dedups_rows_that_carry_no_team_names(tmp_path, monkeypatch):
@@ -322,7 +327,7 @@ def _matches_parquet(tmp_path, dates):
 def _model_dir(tmp_path, mtime):
     md = tmp_path / "models" / "universal"
     md.mkdir(parents=True, exist_ok=True)
-    f = md / "catboost_latest.cbm"
+    f = md / "catboost_no_odds.cbm"
     f.write_bytes(b"x")
     import os
 
@@ -336,7 +341,7 @@ def _freshness(tmp_path, monkeypatch, match_dates, model_mtime):
     _matches_parquet(tmp_path, match_dates)
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
     monkeypatch.setattr(hc, "MODELS_DIR", _model_dir(tmp_path, model_mtime))
-    return hc.check_model_freshness()["catboost_latest"]
+    return hc.check_model_freshness()["catboost_no_odds"]
 
 
 def test_an_old_model_with_no_new_results_is_not_stale(tmp_path, monkeypatch):
@@ -381,7 +386,7 @@ def test_an_unmeasurable_model_fails_loud_not_quiet(tmp_path, monkeypatch):
     trained = datetime(2026, 6, 1, tzinfo=timezone.utc)
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)          # no parsed/matches.parquet
     monkeypatch.setattr(hc, "MODELS_DIR", _model_dir(tmp_path, trained.timestamp()))
-    got = hc.check_model_freshness()["catboost_latest"]
+    got = hc.check_model_freshness()["catboost_no_odds"]
     assert got["status"] == "STALE"
     assert "unseen_matches" not in got
 
@@ -403,7 +408,7 @@ def test_a_corrupt_matches_parquet_does_not_crash_the_monitor(tmp_path, monkeypa
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
     monkeypatch.setattr(hc, "MODELS_DIR", _model_dir(tmp_path, trained.timestamp()))
 
-    got = hc.check_model_freshness()["catboost_latest"]
+    got = hc.check_model_freshness()["catboost_no_odds"]
     assert got["status"] == "STALE"
     assert "unseen_matches" not in got
 
@@ -433,7 +438,7 @@ def test_the_training_instant_is_read_as_utc_not_local_time(tmp_path, monkeypatc
         monkeypatch.setattr(
             hc, "MODELS_DIR", _model_dir(tmp_path, trained.timestamp())
         )
-        got = hc.check_model_freshness()["catboost_latest"]
+        got = hc.check_model_freshness()["catboost_no_odds"]
     finally:
         if old_tz is None:
             os.environ.pop("TZ", None)

@@ -60,6 +60,22 @@ def _no_real_network(monkeypatch):
     monkeypatch.setattr(live_espn, "_get_json", _trip)
 
 
+@pytest.fixture(autouse=True)
+def _active_leagues_restored():
+    """The active list is switched IN PLACE in this file (`_activate`) and put
+    back here. Replacing the attribute with a new list looked equivalent and was
+    not: a module imported for the first time inside such a test (web.app) kept
+    the temporary list for the rest of the session, and every later test that
+    switched leagues the shared way (tests.league_fixtures) no longer reached it."""
+    before = list(leagues_cfg.ACTIVE_LEAGUES)
+    yield
+    leagues_cfg.ACTIVE_LEAGUES[:] = before
+
+
+def _activate(*keys: str) -> None:
+    leagues_cfg.ACTIVE_LEAGUES[:] = list(keys)
+
+
 def _use_plan(monkeypatch, allowance: int, profile: str | None = None) -> None:
     """Configure the fetcher for a plan size the way config.settings would."""
     monkeypatch.setattr(of, "MONTHLY_LIMIT", allowance)
@@ -513,8 +529,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(
         clv_capture, "capture_clv", lambda dry_run=False, from_cache=False: closes.append(from_cache) or {"captured": 0}
     )
-    monkeypatch.setattr(leagues_cfg, "ACTIVE_LEAGUES", ["serie_a"])
-    monkeypatch.setattr(sched, "ACTIVE_LEAGUES", ["serie_a"])
+    _activate("serie_a")
     _use_plan(monkeypatch, FREE_PLAN)
 
     sandbox = World(data, clock, api, closes)
@@ -889,7 +904,7 @@ def test_a_betting_gate_that_cannot_be_read_does_not_take_the_tick_down(world, m
     def broken(league):
         raise RuntimeError("deployment state unreadable")
 
-    monkeypatch.setattr(leagues_cfg, "ACTIVE_LEAGUES", ["serie_a", "premier_league"])
+    _activate("serie_a", "premier_league")
     monkeypatch.setattr(betting_unified, "_league_betting_enabled", broken)
     with caplog.at_level("WARNING"):
         assert of.buys_prices_for("serie_a") is True
@@ -1013,8 +1028,8 @@ def _place_bets(world, monkeypatch) -> dict:
     import scripts.betting.bet_journal as bet_journal
 
     world.data.mkdir(parents=True, exist_ok=True)
+    # the lock is derived from the journal's own folder, so it follows the redirect
     monkeypatch.setattr(bet_journal, "JOURNAL_PATH", world.data / "bet_journal.json")
-    monkeypatch.setattr(bet_journal, "_JOURNAL_LOCK_PATH", world.data / "betting" / ".journal.lock")
     ids = {}
     for match, line, taken, sharp in (("Inter vs Udinese", 1.5, 1.33, 1.3), ("Roma vs Atalanta", 2.5, 2.0, 1.95)):
         ids[line] = bet_journal.add_bet(
@@ -1216,8 +1231,7 @@ def test_lean_spends_nothing_on_a_league_no_money_is_bet_on(world, monkeypatch):
     commit has to leave."""
     import scripts.betting.betting_unified as betting_unified
 
-    monkeypatch.setattr(leagues_cfg, "ACTIVE_LEAGUES", ["serie_a", "premier_league"])
-    monkeypatch.setattr(sched, "ACTIVE_LEAGUES", ["serie_a", "premier_league"])
+    _activate("serie_a", "premier_league")
     monkeypatch.setattr(betting_unified, "_league_betting_enabled", lambda league: league == "serie_a")
     kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
     events = {
@@ -1485,7 +1499,7 @@ def test_a_gated_leagues_kickoff_owes_no_fetch_on_lean(world, monkeypatch):
 
     monkeypatch.setattr(monitor, "DATA_DIR", world.data)
     monkeypatch.setattr(monitor, "datetime", world.datetime)
-    monkeypatch.setattr(leagues_cfg, "ACTIVE_LEAGUES", ["serie_a", "premier_league"])
+    _activate("serie_a", "premier_league")
     monkeypatch.setattr(betting_unified, "_league_betting_enabled", lambda league: league == "serie_a")
     events = {
         SERIE_A_KEY: [_event("sa0", SERIE_A_KEY, datetime(2027, 1, 9, 14, 0, tzinfo=UTC), "Inter", "Udinese")],

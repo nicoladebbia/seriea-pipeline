@@ -48,10 +48,27 @@ INPUTS = [
 ]
 
 
+
+
 @pytest.fixture(scope="module")
 def played_rows():
-    cols = list(dict.fromkeys(INPUTS + ROW_LOCAL + ["league", "match_date", "season"]))
-    df = pd.read_parquet("data/features/features.parquet", columns=cols)
+    """The last 30 fully-populated Serie A rows of the frame on disk.
+
+    Only the columns the frame HAS are read: a feature family whose source is
+    gone (the Understat ``us_*`` squad columns, absent from the ESPN rebuild)
+    is not a parity failure, it is a formula with nothing to compare against.
+    The test below still fails if fewer than ten row-local formulas are left.
+    """
+    import pyarrow.parquet as pq
+
+    from config.settings import DATA_DIR
+
+    path = DATA_DIR / "features" / "features.parquet"
+    if not path.exists():
+        pytest.skip("no feature frame on disk: run `python cli.py features` first")
+    present = set(pq.read_schema(path).names)
+    cols = [c for c in dict.fromkeys(INPUTS + ROW_LOCAL + ["league", "match_date", "season"]) if c in present]
+    df = pd.read_parquet(path, columns=cols)
     df = df[df["league"] == "serie_a"].sort_values("match_date")
     # rows where every input AND every target is present -> exact comparison
     df = df.dropna(subset=[c for c in INPUTS + ROW_LOCAL if c in df.columns])
@@ -69,10 +86,12 @@ def builder():
 
 def test_row_local_formulas_match_training_values(played_rows, builder):
     mismatches = []
+    checked = [feat for feat in ROW_LOCAL if feat in played_rows.columns]
+    assert len(checked) >= 10, f"only {len(checked)} row-local formulas left to compare: {checked}"
     for _, row in played_rows.iterrows():
         f = {k: row[k] for k in INPUTS if k in row.index and pd.notna(row[k])}
         out = builder._compute_matchup_derived(f)
-        for feat in ROW_LOCAL:
+        for feat in checked:
             expected = row[feat]
             got = out.get(feat)
             if got is None:

@@ -17,6 +17,16 @@ import pytest
 NOW = datetime(2026, 9, 13, 16, 15, tzinfo=UTC)
 
 
+
+@pytest.fixture(autouse=True)
+def _ladder_pinned_at_the_go_live_these_records_were_written_for(monkeypatch):
+    """The bets below are dated September 2026, after the Serie A go-live of
+    2026-08-27. The go-live moved to 2026-12-05 when every model was retrained
+    on the rebuilt record; the ladder arithmetic these tests pin did not."""
+    import scripts.betting.market_promotion as _mp
+    monkeypatch.setattr(_mp, "INCUMBENT_LIVE_FROM", "2026-08-27T00:00:00+00:00")
+
+
 def _match(minutes_to_kickoff: int, key: str = "Inter vs Milan", date: str = "2026-09-13"):
     return {"match": key, "kickoff_utc": NOW + timedelta(minutes=minutes_to_kickoff), "date": date,
             "home_team": "Inter", "away_team": "Milan", "league": "serie_a"}

@@ -36,6 +36,7 @@ warnings.filterwarnings("ignore")
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from config.settings import MODELS_DIR, atomic_write_json
+from ml.draw_specialist import draw_detector_features
 from ml.evaluation import MIN_GATE_TEST_MATCHES
 from storage.paths import features_path
 
@@ -54,66 +55,24 @@ def _load_features_data() -> Tuple[pd.DataFrame, list]:
     df = pd.read_parquet(fp)
     log.info("Loaded %d rows from %s", len(df), fp)
 
-    # Get ML feature columns (exclude meta, target, odds for no-odds model)
+    # Pre-match columns a served fixture carries: no meta, no target, and none
+    # of the odds-derived or referee inputs (ml.feature_selection.unserved_columns).
+    # Until 2026-12 nothing was excluded here, whatever the old comment said:
+    # the detector trained on 100 price columns, closing prices among them, and
+    # was served zeros for all of them.
     from features.build import get_ml_feature_columns
+    from ml.feature_selection import unserved_columns
     all_features = get_ml_feature_columns(df)
+    unserved = set(unserved_columns(all_features))
+    all_features = [c for c in all_features if c not in unserved]
 
     # Filter to numeric, non-null
     numeric = df[all_features].select_dtypes(include=[np.number]).columns.tolist()
     usable = [c for c in numeric if df[c].notna().mean() > 0.2]
-    log.info("Features: %d total -> %d numeric -> %d usable", len(all_features), len(numeric), len(usable))
+    log.info("Features: %d served -> %d numeric -> %d usable (%d unserved inputs left out)",
+             len(all_features), len(numeric), len(usable), len(unserved))
 
     return df, usable
-
-
-def _inject_draw_features(X: pd.DataFrame) -> pd.DataFrame:
-    """Add synthetic draw-specific features (must match production inference)."""
-    X = X.copy()
-
-    # Elo-based
-    elo = X.get("elo_diff", pd.Series(0, index=X.index)).fillna(0).astype(float)
-    X["abs_elo_diff"] = elo.abs()
-    X["elo_close"] = (elo.abs() < 50).astype(float)
-
-    # Form
-    hf = X.get("home_roll_5_points", pd.Series(0, index=X.index)).fillna(0).astype(float)
-    af = X.get("away_roll_5_points", pd.Series(0, index=X.index)).fillna(0).astype(float)
-    X["form_diff_abs"] = (hf - af).abs()
-
-    hgs = X.get("home_roll_5_goals_scored", pd.Series(1.3, index=X.index)).fillna(1.3).astype(float)
-    ags = X.get("away_roll_5_goals_scored", pd.Series(1.1, index=X.index)).fillna(1.1).astype(float)
-    hgc = X.get("home_roll_5_goals_conceded", pd.Series(1.1, index=X.index)).fillna(1.1).astype(float)
-    agc = X.get("away_roll_5_goals_conceded", pd.Series(1.3, index=X.index)).fillna(1.3).astype(float)
-    X["total_goals_form"] = hgs + ags + hgc + agc
-    X["goals_form_diff"] = hgs - ags
-
-    # Defense/attack
-    hds = X.get("home_defense_strength", pd.Series(1.0, index=X.index)).fillna(1.0).astype(float)
-    ads = X.get("away_defense_strength", pd.Series(1.0, index=X.index)).fillna(1.0).astype(float)
-    X["defense_parity"] = 1.0 / (1.0 + (hds - ads).abs())
-
-    has_ = X.get("home_attack_strength", pd.Series(1.0, index=X.index)).fillna(1.0).astype(float)
-    aas_ = X.get("away_attack_strength", pd.Series(1.0, index=X.index)).fillna(1.0).astype(float)
-    X["attack_weakness"] = (1.0 - pd.concat([has_, aas_], axis=1).max(axis=1)).clip(lower=0)
-
-    # Draw tendency
-    hdt = X.get("home_draw_tendency_10", pd.Series(0.28, index=X.index)).fillna(0.28).astype(float)
-    adt = X.get("away_draw_tendency_10", pd.Series(0.28, index=X.index)).fillna(0.28).astype(float)
-    X["combined_draw_tendency"] = (hdt + adt) / 2.0
-    X["draw_tendency_product"] = hdt * adt
-
-    # Odds-based
-    bh = X.get("odds_B365H", pd.Series(0, index=X.index)).fillna(0).astype(float)
-    ba = X.get("odds_B365A", pd.Series(0, index=X.index)).fillna(0).astype(float)
-    X["odds_spread"] = np.where((bh > 0) & (ba > 0), (bh - ba).abs(), 0)
-
-    bd = X.get("odds_B365D", pd.Series(0, index=X.index)).fillna(0).astype(float)
-    X["market_draw_prob"] = np.where(bd > 0, 1.0 / bd.clip(lower=1.01), 0.28)
-
-    pd_ = X.get("odds_PSD", pd.Series(0, index=X.index)).fillna(0).astype(float)
-    X["pin_draw_prob"] = np.where(pd_ > 0, 1.0 / pd_.clip(lower=1.01), 0.28)
-
-    return X
 
 
 def _pick_final_val_season(season_counts: Dict[str, int],
@@ -175,7 +134,7 @@ def train_and_evaluate(dry_run: bool = False) -> Dict:
         test_m = df["season"] == test_season
 
         # Prepare features with draw-specific additions
-        X_all = _inject_draw_features(df[base_features].fillna(0))
+        X_all = draw_detector_features(df[base_features])
         all_feature_cols = [c for c in X_all.columns if X_all[c].dtype in [np.float64, np.int64, float, int]]
 
         X_tr = X_all.loc[train_m, all_feature_cols]
@@ -298,7 +257,7 @@ def train_and_evaluate(dry_run: bool = False) -> Dict:
         log.info("Final fit: val season %s (%d rows); train seasons %s",
                  val_season, season_counts[val_season], train_seasons_full)
 
-        X_all_full = _inject_draw_features(df[base_features].fillna(0))
+        X_all_full = draw_detector_features(df[base_features])
         all_cols = [c for c in X_all_full.columns if X_all_full[c].dtype in [np.float64, np.int64, float, int]]
 
         X_tr_full = X_all_full.loc[df["season"].isin(train_seasons_full), all_cols]

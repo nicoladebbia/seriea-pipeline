@@ -72,11 +72,13 @@ def fetch_weather():
 @click.option("--season", default=SEASONS[-1], help="Season to scrape")
 def fetch_transfers(season: str):
     """Scrape transfer and market value data from Transfermarkt."""
-    from scraper.transfermarkt import scrape_squad_market_values, scrape_transfers
+    from scraper.transfermarkt import scrape_prior_season_squads, scrape_squad_market_values, scrape_transfers
 
     log.info("Scraping market values for %s", season)
     mv = scrape_squad_market_values(season)
     log.info("Market values: %d players", len(mv))
+    prior = scrape_prior_season_squads(season)
+    log.info("Prior-season squads of clubs new to the league: %d players", len(prior))
 
     log.info("Scraping transfers for %s", season)
     tr = scrape_transfers(season)

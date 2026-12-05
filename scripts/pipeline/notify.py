@@ -1029,7 +1029,6 @@ def _league_badge(match_or_bet: dict = None, match_key: str = "") -> str:
 
 
 
-_LEAGUE_ORDER = ("serie_a", "premier_league")
 _LEAGUE_BADGE_MAP = {
     "serie_a": "\U0001f1ee\U0001f1f9",  # 🇮🇹
     "premier_league": "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",  # 🏴󠁧󠁢󠁥󠁮󠁧󠁿
@@ -1453,15 +1452,17 @@ def notify_market_promotion(transitions: list[dict]) -> dict:
     CLAUDE.md calls the gate "the product" and it pushed nothing until now.
 
     Each transition: {kind, market, reason, n, roi_pct, z}. `kind` is one of
-    "promoted" | "demoted" | "stake_up" | "stake_down".
+    "promoted" | "demoted" | "stake_up" | "stake_down" | "to_real" | "to_paper".
     """
     if not transitions:
         return {}
 
     icons = {"promoted": "\U0001f7e2", "demoted": "\U0001f534",
-             "stake_up": "⬆️", "stake_down": "⬇️"}
+             "stake_up": "⬆️", "stake_down": "⬇️",
+             "to_real": "💶", "to_paper": "📝"}
     words = {"promoted": "PROMOTED to real stakes", "demoted": "DEMOTED to paper",
-             "stake_up": "full stake unlocked", "stake_down": "stake halved"}
+             "stake_up": "full stake unlocked", "stake_down": "stake halved",
+             "to_real": "real stakes on", "to_paper": "back to paper"}
 
     head = ", ".join(f"{t['market']} {words.get(t['kind'], t['kind'])}" for t in transitions[:3])
     msg = f"Market gate moved: {head}"
@@ -1486,7 +1487,7 @@ def notify_market_promotion(transitions: list[dict]) -> dict:
         tg.blank()
     tg.italic("The gate decided this from the settled record. Nobody edited a number.")
 
-    level = "warning" if any(t.get("kind") in ("demoted", "stake_down") for t in transitions) else "success"
+    level = "warning" if any(t.get("kind") in ("demoted", "stake_down", "to_paper") for t in transitions) else "success"
     return notify(msg[:250], title="Market gate moved", level=level,
                   category="alert", priority=PRIORITY_URGENT, tg_html=tg.build())
 
@@ -2102,8 +2103,14 @@ def notify_daily_digest() -> dict:
     except Exception as e:
         log.warning("ledger.get_history_view failed, falling back to file: %s", e)
         history = _load_json(DATA_DIR / "betting" / "history.json", default=[])
-    predictions_sa = _load_json(DATA_DIR / "upcoming" / "predictions.json")
-    predictions_epl = _load_json(DATA_DIR / "upcoming" / "predictions_premier_league.json")
+    # One predictions file per ACTIVE league (Serie A owns the bare name). An
+    # inactive league's leftover file never reaches the digest.
+    from config.leagues import ACTIVE_LEAGUES, active_league_files
+
+    prediction_sources = [
+        (_load_json(DATA_DIR / "upcoming" / fname), league_key)
+        for league_key, fname in zip(ACTIVE_LEAGUES, active_league_files("predictions"))
+    ]
     # Prefer the unified slip (refreshed every morning by the pipeline) over the
     # legacy betting_slip.json which can sit stale for weeks. Normalize the
     # picks list under `recommended_singles` so the rest of the digest works
@@ -2178,10 +2185,7 @@ def notify_daily_digest() -> dict:
     # NOT parsed/matches.parquet — that's PAST-only and lags by days.
     today_matches: list[dict] = []
     seen_keys: set = set()  # dedup across sources
-    for src, league_tag in (
-        (predictions_sa, "serie_a"),
-        (predictions_epl, "premier_league"),
-    ):
+    for src, league_tag in prediction_sources:
         for p in (src.get("predictions", []) if isinstance(src, dict) else []):
             if (p.get("date") or "").startswith(today_str):
                 key = (p.get("home_team", ""), p.get("away_team", ""))
@@ -2266,7 +2270,7 @@ def notify_daily_digest() -> dict:
 
     # ---------- Tomorrow's matches (SA + EPL merged) ----------
     tomorrow_matches: list[dict] = []
-    for src, league_tag in ((predictions_sa, "serie_a"), (predictions_epl, "premier_league")):
+    for src, league_tag in prediction_sources:
         for p in (src.get("predictions", []) if isinstance(src, dict) else []):
             if (p.get("date") or "").startswith(tomorrow_str):
                 tomorrow_matches.append({**p, "league": p.get("league", league_tag)})

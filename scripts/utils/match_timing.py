@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+from config import leagues as league_config
 from config.settings import DATA_DIR, get_current_season
 from config.team_names import normalize_team
 
@@ -234,15 +235,15 @@ def _sofascore_fixture_files() -> List[Tuple[Path, str]]:
     """The current season's fixture file for every active league.
 
     Season is derived, never written down — a hardcoded ``2026_2027`` here is
-    just next August's silent breakage. Both league files are listed because a
-    loader that only opens the Serie A one is this repo's oldest recurring bug.
+    just next August's silent breakage. The list follows
+    ``config.leagues.ACTIVE_LEAGUES`` (read at call time): a league that is not
+    active has no kickoff here, so it opens no live window and no pre-kickoff
+    cycle.
     """
     season = get_current_season().replace("-", "_")
     base = DATA_DIR / "external" / "sofascore"
-    return [
-        (base / f"fixtures_{season}.json", "serie_a"),
-        (base / f"fixtures_{season}_premier_league.json", "premier_league"),
-    ]
+    names = league_config.active_league_files(f"fixtures_{season}")
+    return [(base / name, league) for name, league in zip(names, league_config.ACTIVE_LEAGUES, strict=True)]
 
 
 def _load_sofascore_fixtures(

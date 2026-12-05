@@ -169,15 +169,18 @@
   {{ stat_card("stat-nextmatch", "Next Match") }}
 </div>
 
-<!-- League Filter -->
+<!-- League Filter: drawn from the active leagues; one league = no filter row -->
+{% if active_leagues|length > 1 %}
 <div class="section" style="padding:var(--space-2) 0;">
   <div class="league-filter" id="league-filter">
     <span style="font-size:11px;color:var(--text-tertiary);margin-right:4px;">League:</span>
     <button class="league-filter__btn league-filter__btn--active" data-league="" onclick="setLeagueFilter(this)">All Leagues</button>
-    <button class="league-filter__btn" data-league="serie_a" onclick="setLeagueFilter(this)">Serie A</button>
-    <button class="league-filter__btn" data-league="premier_league" onclick="setLeagueFilter(this)">Premier League</button>
+    {% for lg in active_leagues %}
+    <button class="league-filter__btn" data-league="{{ lg.key }}" onclick="setLeagueFilter(this)">{{ lg.name }}</button>
+    {% endfor %}
   </div>
 </div>
+{% endif %}
 
 <!-- Data Freshness Bar (conditional — shown via JS if stale) -->
 <div id="freshness-bar" class="freshness-bar section hidden">
@@ -671,7 +674,7 @@ function renderDashboard(data) {
       };
       freshEl.innerHTML = `
         <span style="color:#9ca3af">${data.match_count} matches</span>
-        <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dotColor(data.odds_fetched_at)}"></span><span style="color:#9ca3af">Odds:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(data.odds_fetched_at)}</span></span>
+        <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dotColor(data.odds_fetched_at)}"></span><span style="color:#9ca3af">Odds${data.odds_source === 'football-data.co.uk' ? ' (free price file)' : ''}:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(data.odds_fetched_at)}</span></span>
         <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dotColor(data.predictions_generated_at)}"></span><span style="color:#9ca3af">Preds:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(data.predictions_generated_at)}</span></span>
         <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dotColor(data.market_intelligence_at)}"></span><span style="color:#9ca3af">Market:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(data.market_intelligence_at)}</span></span>
       `;
@@ -847,7 +850,8 @@ function renderDashboard(data) {
 // Read league from URL query param on load
 function _getLeagueFromURL() {
   const params = new URLSearchParams(window.location.search);
-  return params.get('league') || '';
+  const lg = params.get('league') || '';
+  return {{ active_leagues | map(attribute='key') | list | tojson }}.includes(lg) ? lg : '';
 }
 
 let _currentLeagueFilter = _getLeagueFromURL();

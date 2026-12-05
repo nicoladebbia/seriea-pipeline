@@ -19,6 +19,7 @@ import pytest
 
 import scripts.betting.bet_journal as bj
 import scripts.betting.betting_unified as bu
+from tests.league_fixtures import epl_active  # noqa: F401
 
 _EPL = "Arsenal vs Chelsea"
 
@@ -29,7 +30,6 @@ def tmp_journals(tmp_path, monkeypatch):
     paper = tmp_path / "paper_journal.json"
     monkeypatch.setattr(bj, "JOURNAL_PATH", real)
     monkeypatch.setattr(bj, "PAPER_JOURNAL_PATH", paper)
-    monkeypatch.setattr(bj, "_JOURNAL_LOCK_PATH", tmp_path / ".journal.lock")
     return real, paper
 
 
@@ -52,6 +52,7 @@ def _write_predictions(upcoming, match, date):
     }))
 
 
+@pytest.mark.usefixtures("epl_active")
 def test_gated_league_candidate_goes_to_paper_journal_only(
         tmp_journals, tmp_path, monkeypatch):
     real, paper = tmp_journals
@@ -62,7 +63,7 @@ def test_gated_league_candidate_goes_to_paper_journal_only(
     monkeypatch.setattr(bu, "UPCOMING", upcoming)
     monkeypatch.setattr(bu, "load_odds_full", lambda: _odds(_EPL))
     monkeypatch.setattr(bu, "load_goal_predictions", lambda: [
-        {"match": _EPL, "date": "2099-01-03", "over_1_5": 0.84}])
+        {"match": _EPL, "date": "2099-01-03", "over_1_5": 0.84, "ou_ml": {"1.5": 0.86}}])
     # premier_league must be gated for this test to mean anything
     # (rejection-test-needs-a-true-positive rule).
     assert not bu._league_betting_enabled("premier_league")
@@ -78,6 +79,28 @@ def test_gated_league_candidate_goes_to_paper_journal_only(
     assert bet["stake"] == bu.PAPER_STAKE
     assert bet["pipeline_status"] == "paper"
     assert bet["status"] == "pending"
+
+
+def test_an_inactive_leagues_leftover_file_is_not_paper_tracked(
+        tmp_journals, tmp_path, monkeypatch):
+    """Gated is not inactive. A gated league is still predicted every day and
+    earns its record on paper; an INACTIVE one is not predicted at all, so the
+    predictions file on disk is whatever the last run before the switch left
+    there. Same inputs as the test above, shipped (Serie A-only) list: the
+    stale candidate must reach neither journal."""
+    real, paper = tmp_journals
+    upcoming = tmp_path / "upcoming"
+    upcoming.mkdir()
+    _write_predictions(upcoming, _EPL, "2099-01-03")
+    monkeypatch.setattr(bu, "UPCOMING", upcoming)
+    monkeypatch.setattr(bu, "load_odds_full", lambda: _odds(_EPL))
+    monkeypatch.setattr(bu, "load_goal_predictions", lambda: [
+        {"match": _EPL, "date": "2099-01-03", "over_1_5": 0.84}])
+    assert bu.active_prediction_files() == [("predictions.json", "serie_a")]
+
+    assert bu.run_paper_track() == 0
+    assert not real.exists()
+    assert not paper.exists() or not json.loads(paper.read_text())["bets"]
 
 
 def test_enabled_league_is_not_paper_tracked(tmp_journals, tmp_path, monkeypatch):

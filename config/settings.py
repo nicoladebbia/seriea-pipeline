@@ -11,8 +11,23 @@ import logging
 import math
 import os
 import re
+import sys
 from datetime import date
 from pathlib import Path
+
+
+def in_test_process() -> bool:
+    """True inside a pytest run: while a test body runs AND while pytest collects.
+
+    PYTEST_CURRENT_TEST exists only while a test runs (a child spawned by a
+    test inherits it); `pytest` in sys.modules also covers the imports pytest
+    makes during collection. A module that opens a log file at import asks
+    this first: until 2026-12-04 importing scheduler / monitor / telegram_bot
+    / logging_config from a test created and held open the real
+    logs/*.log, so anything a test logged through them landed in the live
+    log. No production module imports pytest.
+    """
+    return bool(os.environ.get("PYTEST_CURRENT_TEST")) or "pytest" in sys.modules
 
 
 def _load_dotenv_once() -> None:
@@ -517,7 +532,7 @@ import json as _json
 import tempfile as _tempfile
 
 
-def atomic_write_json(path: Path, data, indent: int = 2, cls=None, encoding: str = "utf-8", **dump_kwargs):
+def atomic_write_json(path: Path, data, indent: int | None = 2, cls=None, encoding: str = "utf-8", **dump_kwargs):
     """Write JSON atomically: write to temp file, then rename.
 
     The ONLY way JSON state files are written in this repo (guard:

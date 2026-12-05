@@ -1,72 +1,271 @@
-"""The 21 launchd jobs are the pipeline's entry points; until 2026-09-06 only 3 of
-them existed in the repo (two under config/launchd, one under deploy/) and the
-installed copies had been found stripped to bare arrays before (CLAUDE.md,
-"All launchd plists look stripped"). Now config/launchd/ is canonical and the
-health monitor reports drift between it and ~/Library/LaunchAgents.
+"""The launchd jobs are the pipeline's entry points; until 2026-09-06 only 3 of
+them existed in the repo and the installed copies had been found stripped to
+bare arrays before (CLAUDE.md, "All launchd plists look stripped").
+
+Since 2026-12 the files under config/launchd/ are TEMPLATES: every one of them
+used to hardcode ``/Users/<user>/Projects/seriea-pipeline`` and a pyenv
+interpreter, so on a new machine all of them pointed at paths that did not
+exist. ``scripts/utils/install_launchd.py`` renders them for the machine it
+runs on, and the health monitor compares each installed copy against that
+render — not against the template file.
+
+These tests hold: the exact SET of jobs (names, not a count — a count passes
+when one job is swapped for another), that no template names a machine, the
+RunAtLoad rule, and the drift check.
 """
+
 import plistlib
 from pathlib import Path
 
+import pytest
+
 from scripts.pipeline.health_check import check_launchd_plists
+from scripts.utils import install_launchd as il
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO_PLISTS = ROOT / "config" / "launchd"
+PREFIX = "com.seriea-pipeline."
+
+#: Every scheduled job, by name. Adding or retiring a job is an edit HERE too.
+EXPECTED_JOBS = {
+    "daily-digest",
+    "evening",
+    "fanta-tracker",
+    "health-monitor",
+    "live-loop",
+    "matchweek-retrain",
+    "morning",
+    "odds-edge-scanner",
+    "odds-line-movement",
+    "pre-kickoff-monitor",
+    "refresh-understat",
+    "settlement",
+    "state-backup",
+    "telegram-bot",
+    "transfer-refresh",
+    "web-dashboard",
+    "weekly-data-refresh",
+    "weekly-monitor",
+}
+SERVICES = {"live-loop", "telegram-bot", "web-dashboard"}
+#: Short-interval pollers that decide from state what is due (installer docstring, rule 2).
+CHEAP_POLLERS = {"health-monitor", "pre-kickoff-monitor", "settlement"}
 
 
-def test_every_vendored_plist_is_valid_xml_with_label_and_program():
-    files = sorted(REPO_PLISTS.glob("com.seriea-pipeline.*.plist"))
-    assert len(files) >= 21, [f.name for f in files]
-    for f in files:
+def _templates() -> dict[str, dict]:
+    return {f.stem[len(PREFIX) :]: plistlib.loads(f.read_bytes()) for f in sorted(REPO_PLISTS.glob(f"{PREFIX}*.plist"))}
+
+
+def test_the_vendored_jobs_are_exactly_the_scheduled_set():
+    assert set(_templates()) == EXPECTED_JOBS
+
+
+def test_the_retired_jobs_have_no_template_and_no_stray_copy():
+    """FBref (EPL) scrape, the EPL Sofascore table watcher and the Sofascore
+    friendlies ingest: their sources are gone for scheduling purposes. A stray
+    copy elsewhere in the tree (scripts/pipeline/ held four until 2026-12) is
+    how a retired job gets hand-installed again."""
+    assert set(il.RETIRED_JOBS) == {"friendlies-refresh", "scrape-epl-current", "sofascore-watcher"}
+    assert not set(il.RETIRED_JOBS) & set(_templates())
+    # Tracked code directories only: .venv, .claude (worktrees) and data are
+    # hidden or generated, and walking them costs seconds for nothing.
+    code_dirs = [
+        d for d in ROOT.iterdir() if d.is_dir() and not d.name.startswith(".") and d.name not in {"data", "logs"}
+    ]
+    strays = [
+        p.relative_to(ROOT).as_posix() for d in code_dirs for p in d.rglob("*.plist") if REPO_PLISTS not in p.parents
+    ]
+    assert strays == []
+
+
+def test_every_template_is_valid_xml_with_label_and_program():
+    for f in sorted(REPO_PLISTS.glob(f"{PREFIX}*.plist")):
         assert f.read_bytes().lstrip().startswith(b"<"), f"{f.name} is stripped, not XML"
         d = plistlib.loads(f.read_bytes())
         assert d["Label"] == f.stem, f.name
-        assert d.get("ProgramArguments"), f.name
+        assert d["ProgramArguments"][0] == il.PLACEHOLDER_PYTHON, f.name
         env = d.get("EnvironmentVariables", {})
         for k, v in env.items():
             assert not any(t in k.upper() for t in ("KEY", "TOKEN", "SECRET", "PASSWORD")), (f.name, k)
             assert not any(t in str(v).upper() for t in ("SK-", "GSK_", "BOT")), (f.name, k)
 
 
-def _write(dirpath, name, body: bytes):
+def test_no_template_names_a_machine():
+    """No absolute home path, no pyenv: the two things that made all 21 jobs
+    unusable the day the repo moved."""
+    for f in sorted(REPO_PLISTS.glob(f"{PREFIX}*.plist")):
+        text = f.read_text()
+        for needle in ("/Users/", "/home/", ".pyenv", "pyenv"):
+            assert needle not in text, f"{f.name} contains {needle!r}"
+        d = plistlib.loads(f.read_bytes())
+        for key in il.RENDERER_OWNED_KEYS:
+            assert key not in d, f"{f.name} sets {key}; the renderer owns it"
+
+
+def test_run_at_load_only_for_services_and_cheap_pollers():
+    """The rule in the installer's docstring, applied to every job. morning and
+    evening had RunAtLoad and ran a duplicate full pipeline on every reload."""
+    jobs = _templates()
+    at_load = {name for name, job in jobs.items() if job.get("RunAtLoad")}
+    assert at_load == SERVICES | CHEAP_POLLERS
+    assert {name for name, job in jobs.items() if job.get("KeepAlive")} == SERVICES
+    for name, job in jobs.items():
+        if "StartCalendarInterval" in job:
+            assert not job.get("RunAtLoad"), f"{name}: a calendar job must not run at load"
+        if name in CHEAP_POLLERS:
+            assert job["StartInterval"] <= 1800 and "StartCalendarInterval" not in job, name
+    for name in ("morning", "evening"):
+        assert "RunAtLoad" not in jobs[name]
+
+
+def test_every_job_has_a_schedule_or_is_a_service():
+    for name, job in _templates().items():
+        assert job.get("KeepAlive") or "StartInterval" in job or "StartCalendarInterval" in job, name
+
+
+def test_refresh_understat_is_serie_a_only_as_shipped(monkeypatch):
+    """The plist passes no --leagues, so the module default decides — and that
+    default is the active list, not a literal naming the Premier League."""
+    from scripts.data import refresh_understat_players as rup
+
+    args = _templates()["refresh-understat"]["ProgramArguments"]
+    assert "--leagues" not in args and not any("premier" in str(a) for a in args)
+
+    asked = []
+    monkeypatch.setattr(rup, "refresh", lambda leagues, *a, **k: asked.append(list(leagues)))
+    monkeypatch.setattr("sys.argv", ["refresh_understat_players", *args[3:]])
+    assert rup.main() == 0
+    assert asked == [["serie_a"]]
+
+
+# ---------------------------------------------------------------------------
+# Drift check: installed copy vs the template RENDERED for this machine
+# ---------------------------------------------------------------------------
+
+
+def _template(dirpath: Path, name: str, script: str = "x.py") -> Path:
     dirpath.mkdir(parents=True, exist_ok=True)
-    (dirpath / name).write_bytes(body)
+    path = dirpath / f"{PREFIX}{name}.plist"
+    path.write_bytes(
+        plistlib.dumps({"Label": f"{PREFIX}{name}", "ProgramArguments": [il.PLACEHOLDER_PYTHON, f"__REPO__/{script}"]})
+    )
+    return path
 
 
-def test_drift_check_names_missing_stripped_and_changed(tmp_path):
-    repo = tmp_path / "repo"
-    inst = tmp_path / "installed"
-    good = plistlib.dumps({"Label": "com.seriea-pipeline.a", "ProgramArguments": ["python3", "x.py"]})
-    _write(repo, "com.seriea-pipeline.a.plist", good)
-    _write(repo, "com.seriea-pipeline.b.plist", good.replace(b"pipeline.a", b"pipeline.b"))
-    _write(repo, "com.seriea-pipeline.c.plist", good.replace(b"pipeline.a", b"pipeline.c"))
-    _write(repo, "com.seriea-pipeline.d.plist", good.replace(b"pipeline.a", b"pipeline.d"))
-    _write(inst, "com.seriea-pipeline.a.plist", good)                                  # identical
-    _write(inst, "com.seriea-pipeline.b.plist", b'["python3", "x.py"]')                  # stripped
-    _write(inst, "com.seriea-pipeline.c.plist", good.replace(b"x.py", b"y.py"))          # changed
+@pytest.fixture
+def machine(tmp_path):
+    return il.Machine(
+        repo=tmp_path / "checkout", python=tmp_path / "checkout" / ".venv" / "bin" / "python", home=tmp_path
+    )
+
+
+def _install(inst: Path, template: Path, machine: il.Machine) -> None:
+    inst.mkdir(parents=True, exist_ok=True)
+    (inst / template.name).write_bytes(il.render(template, machine))
+
+
+def test_drift_check_names_missing_stripped_and_changed(tmp_path, machine):
+    repo, inst = tmp_path / "repo", tmp_path / "installed"
+    a, b, c = (_template(repo, n) for n in "abc")
+    _template(repo, "d")
+    _install(inst, a, machine)  # identical to the render
+    (inst / b.name).write_bytes(b'["python3", "x.py"]')  # stripped
+    (inst / c.name).write_bytes(il.render(c, machine).replace(b"x.py", b"y.py"))  # changed
     # d missing
-    launchctl = "1\t0\tcom.seriea-pipeline.a\n-\t1\tcom.seriea-pipeline.c\n-\t-9\tcom.seriea-pipeline.b\n"
-    out = check_launchd_plists(repo_dir=repo, installed_dir=inst, launchctl_output=launchctl)
+    launchctl = f"1\t0\t{PREFIX}a\n-\t1\t{PREFIX}c\n-\t-9\t{PREFIX}b\n"
+    out = check_launchd_plists(repo_dir=repo, installed_dir=inst, launchctl_output=launchctl, machine=machine)
     assert out["status"] == "WARNING"
-    d = out["detail"]
-    assert "b: stripped" in d and "c: differs from repo" in d and "d: not installed" in d
-    assert "c: last exit 1" in d and "a" not in out.get("problems", [""])[0] if out.get("problems") else True
+    assert out["problems"] == [
+        "b: stripped (not XML)",
+        "c: differs from the rendered template",
+        "d: not installed",
+        "c: last exit 1",
+    ]
+    assert "install_launchd" in out["fix"]
 
 
-def test_drift_check_is_ok_when_everything_matches(tmp_path):
-    repo = tmp_path / "repo"
-    inst = tmp_path / "installed"
-    body = plistlib.dumps({"Label": "com.seriea-pipeline.a", "ProgramArguments": ["python3"]})
-    _write(repo, "com.seriea-pipeline.a.plist", body)
-    _write(inst, "com.seriea-pipeline.a.plist", body)
-    out = check_launchd_plists(repo_dir=repo, installed_dir=inst, launchctl_output="123\t0\tcom.seriea-pipeline.a\n")
+def test_a_template_copied_verbatim_is_drift_not_a_match(tmp_path, machine):
+    """The old check was byte-equality with the repo file. A hand-copied
+    template (placeholders and all) would have passed it and never run."""
+    repo, inst = tmp_path / "repo", tmp_path / "installed"
+    a = _template(repo, "a")
+    inst.mkdir()
+    (inst / a.name).write_bytes(a.read_bytes())
+    out = check_launchd_plists(
+        repo_dir=repo, installed_dir=inst, launchctl_output=f"1\t0\t{PREFIX}a\n", machine=machine
+    )
+    assert out["problems"] == ["a: differs from the rendered template"]
+
+
+def test_a_copy_rendered_for_another_checkout_is_drift(tmp_path, machine):
+    """The exact failure of the move: installed copies still point at the old
+    repo location. Same template, different machine → not a match."""
+    repo, inst = tmp_path / "repo", tmp_path / "installed"
+    a = _template(repo, "a")
+    old = il.Machine(repo=Path("/somewhere/old/seriea-pipeline"), python=Path("/old/.pyenv/bin/python3"), home=tmp_path)
+    _install(inst, a, old)
+    out = check_launchd_plists(
+        repo_dir=repo, installed_dir=inst, launchctl_output=f"1\t0\t{PREFIX}a\n", machine=machine
+    )
+    assert out["problems"] == ["a: differs from the rendered template"]
+
+
+def test_left_to_itself_the_check_judges_against_the_recorded_interpreter(tmp_path, monkeypatch):
+    """The health monitor passes no machine. An install made with --python must
+    not read as 18 drifted jobs on every cycle, and a default-interpreter copy
+    sitting next to that record IS drift (two interpreters, one install)."""
+    import json
+
+    checkout, repo, inst = tmp_path / "checkout", tmp_path / "repo", tmp_path / "installed"
+    other = tmp_path / "other" / "python3"
+    other.parent.mkdir()
+    other.write_text("#!/bin/sh\n")
+    other.chmod(0o755)
+    record = checkout / il.INSTALL_RECORD
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"repo": str(checkout), "python": str(other)}))
+    monkeypatch.setattr(il, "REPO_ROOT", checkout)
+    a, b = _template(repo, "a"), _template(repo, "b")
+    _install(inst, a, il.Machine(repo=checkout, python=other, home=Path.home()))
+    _install(inst, b, il.Machine.here())  # the default .venv interpreter
+    out = check_launchd_plists(
+        repo_dir=repo, installed_dir=inst, launchctl_output=f"1\t0\t{PREFIX}a\n1\t0\t{PREFIX}b\n"
+    )
+    assert out["problems"] == ["b: differs from the rendered template"]
+
+
+def test_drift_check_is_ok_when_everything_matches(tmp_path, machine):
+    repo, inst = tmp_path / "repo", tmp_path / "installed"
+    _install(inst, _template(repo, "a"), machine)
+    out = check_launchd_plists(
+        repo_dir=repo, installed_dir=inst, launchctl_output=f"123\t0\t{PREFIX}a\n", machine=machine
+    )
     assert out["status"] == "OK", out
 
 
-def test_drift_check_fails_closed_when_launchctl_is_unavailable(tmp_path):
-    repo = tmp_path / "repo"
-    inst = tmp_path / "installed"
-    body = plistlib.dumps({"Label": "com.seriea-pipeline.a", "ProgramArguments": ["python3"]})
-    _write(repo, "com.seriea-pipeline.a.plist", body)
-    _write(inst, "com.seriea-pipeline.a.plist", body)
-    out = check_launchd_plists(repo_dir=repo, installed_dir=inst, launchctl_output=None)
+def test_an_installed_job_that_is_not_loaded_is_named(tmp_path, machine):
+    repo, inst = tmp_path / "repo", tmp_path / "installed"
+    _install(inst, _template(repo, "a"), machine)
+    out = check_launchd_plists(
+        repo_dir=repo, installed_dir=inst, launchctl_output="1\t0\tcom.apple.x\n", machine=machine
+    )
+    assert out["problems"] == ["a: installed but not loaded"]
+
+
+def test_a_retired_job_still_installed_is_named(tmp_path, machine):
+    repo, inst = tmp_path / "repo", tmp_path / "installed"
+    _install(inst, _template(repo, "a"), machine)
+    (inst / f"{PREFIX}sofascore-watcher.plist").write_bytes(b"<plist/>")
+    listing = f"1\t0\t{PREFIX}a\n-\t0\t{PREFIX}scrape-epl-current\n"
+    out = check_launchd_plists(repo_dir=repo, installed_dir=inst, launchctl_output=listing, machine=machine)
+    assert out["problems"] == [
+        "scrape-epl-current: retired job still installed or loaded",
+        "sofascore-watcher: retired job still installed or loaded",
+    ]
+
+
+def test_drift_check_fails_closed_when_launchctl_is_unavailable(tmp_path, machine):
+    repo, inst = tmp_path / "repo", tmp_path / "installed"
+    _install(inst, _template(repo, "a"), machine)
+    out = check_launchd_plists(repo_dir=repo, installed_dir=inst, launchctl_output=None, machine=machine)
     assert out["status"] == "WARNING" and "launchctl" in out["detail"]

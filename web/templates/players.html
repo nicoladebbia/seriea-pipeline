@@ -103,11 +103,14 @@
   <div class="text-secondary text-sm">Loading players...</div>
 </div>
 <div id="players-content" class="hidden">
+  {% if active_leagues|length > 1 %}
   <div class="league-tabs" id="league-tabs">
-    <button type="button" class="league-tab" data-lg="serie_a" onclick="setLeague('serie_a',this)">Serie A</button>
-    <button type="button" class="league-tab" data-lg="premier_league" onclick="setLeague('premier_league',this)">Premier League</button>
+    {% for lg in active_leagues %}
+    <button type="button" class="league-tab" data-lg="{{ lg.key }}" onclick="setLeague('{{ lg.key }}',this)">{{ lg.name }}</button>
+    {% endfor %}
     <button type="button" class="league-tab" data-lg="all" onclick="setLeague('all',this)">All</button>
   </div>
+  {% endif %}
   <div class="summary-bar" id="players-summary"></div>
   <div class="player-search-wrap">
     <input type="text" id="player-search-input" class="player-search" placeholder="Search players by name, team, or position..." autocomplete="off">
@@ -129,8 +132,16 @@
 {% block scripts %}
 <script>
 let _playersData = [];
-let _league = 'serie_a';
-try { _league = localStorage.getItem('players_league') || 'serie_a'; } catch (e) {}
+// Active leagues come from the server; a saved choice for a league that is no
+// longer active (or "all" with a single league) falls back to the first one,
+// otherwise the list would filter to nothing with no tab left to undo it.
+const _ACTIVE_LEAGUES = {{ active_leagues | tojson }};
+const _ACTIVE_LEAGUE_KEYS = _ACTIVE_LEAGUES.map(l => l.key);
+let _league = _ACTIVE_LEAGUE_KEYS[0] || 'serie_a';
+try {
+  const saved = localStorage.getItem('players_league');
+  if (_ACTIVE_LEAGUE_KEYS.includes(saved) || (saved === 'all' && _ACTIVE_LEAGUE_KEYS.length > 1)) _league = saved;
+} catch (e) {}
 
 function setLeague(lg, el) {
   _league = lg;
@@ -264,8 +275,7 @@ function renderPlayers() {
   // their own alphabetical sections instead of one interleaved list.
   const list = document.getElementById('teams-list');
   const sections = _league === 'all'
-    ? [['Serie A', teams.filter(t => t.league === 'serie_a')],
-       ['Premier League', teams.filter(t => t.league === 'premier_league')]]
+    ? _ACTIVE_LEAGUES.map(l => [l.name, teams.filter(t => t.league === l.key)])
     : [[null, teams]];
   let idxGlobal = 0;
   list.innerHTML = sections.map(([title, secTeams]) =>

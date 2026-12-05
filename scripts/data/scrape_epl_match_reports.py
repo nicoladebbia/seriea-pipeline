@@ -40,6 +40,7 @@ from bs4 import BeautifulSoup
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
+from config.leagues import is_league_active
 from config.settings import DATA_DIR, RAW_HTML_DIR, get_current_season
 from config.team_names import normalize_team
 from parser.html_utils import (
@@ -50,6 +51,9 @@ from parser.html_utils import (
 from parser.player_stats import parse_player_stats
 
 log = logging.getLogger(__name__)
+
+#: The one league this module scrapes; main() is a no-op while it is inactive.
+LEAGUE = "premier_league"
 
 FBREF_BASE = "https://fbref.com"
 OUTPUT_PATH = DATA_DIR / "parsed" / "player_stats_epl.parquet"
@@ -481,6 +485,10 @@ def main():
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
+
+    if not is_league_active(LEAGUE):
+        log.info("%s is not in ACTIVE_LEAGUES — nothing to scrape.", LEAGUE)
+        return
 
     # `--season current` resolves at run time. Scheduled jobs pass that instead
     # of a literal, so a plist can never pin itself to a finished season — which

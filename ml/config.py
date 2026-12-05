@@ -58,30 +58,6 @@ ODDS_COLUMN_PATTERNS: List[str] = [
     "steam_move_flag",                                          # Steam move (kickoff-time only)
 ]
 
-# Odds-derived features to KEEP even with exclude_odds=True.
-# These are disagreement/meta features — they capture WHERE the market might
-# be wrong rather than echoing market levels. Available at prediction time
-# (ensemble engine computes them from live odds).
-#
-# Why these work: the no-odds CatBoost provides independent signal. Adding
-# raw odds (PSH, B365H, pinnacle_home_prob) makes it redundant with the
-# market predictor (documented in baselines.md, Feb 16 2026). But disagreement
-# features let the model learn NON-LINEAR conditional relationships like
-# "when Elo and market disagree by >5% on away games, Elo is usually wrong" —
-# which linear ensemble blending can't express.
-ODDS_META_KEEP: frozenset = frozenset({
-    "market_elo_disagreement",   # Elo vs market disagreement (100% coverage)
-    "sharp_soft_home_div",       # Pinnacle vs soft book divergence (31% coverage)
-    "sharp_soft_draw_div",       # CatBoost handles NaN natively for these
-    "sharp_soft_away_div",
-    "odds_consistency",          # Bookmaker agreement level (32% coverage)
-    "odds_home_fav",             # Binary home favourite flag (66% coverage)
-    "sharp_soft_x_elo",          # Sharp-soft divergence × Elo interaction
-    # NOTE: line_vel_pin_* and steam_move_flag REMOVED — they are computed from
-    # Pinnacle open-to-close line movement, only available AT kickoff. Using
-    # them in a pre-match model is data leakage. Moved to ODDS_COLUMN_PATTERNS.
-})
-
 # Reproducibility seed used everywhere
 RANDOM_SEED: int = 42
 

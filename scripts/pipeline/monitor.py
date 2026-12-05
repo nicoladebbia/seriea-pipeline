@@ -37,7 +37,7 @@ from typing import Dict
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from config.settings import DATA_DIR, PROJECT_ROOT, atomic_write_json
+from config.settings import DATA_DIR, PROJECT_ROOT, atomic_write_json, in_test_process
 from scripts.pipeline.health_check import run_health_check
 from scripts.utils.json_utils import load_json_safe
 from scripts.utils.match_timing import now_local, now_utc
@@ -53,18 +53,19 @@ MAX_ODDS_FETCH_AGE_HOURS = 24        # Odds fetched at least once per day
 PENDING_BET_STALE_HOURS = 3          # Bets older than 3h should be settled
 
 # ─── Logging ───
-LOG_DIR.mkdir(parents=True, exist_ok=True)
-
 log = logging.getLogger("monitor")
 log.setLevel(logging.INFO)
 log.propagate = False
 
 if not log.handlers:
-    _file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
-    _file_handler.setFormatter(logging.Formatter(
-        "%(asctime)s [%(levelname)s] %(message)s"
-    ))
-    log.addHandler(_file_handler)
+    # No file in a test process: importing the monitor must not open the live log.
+    if not in_test_process():
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        _file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
+        _file_handler.setFormatter(logging.Formatter(
+            "%(asctime)s [%(levelname)s] %(message)s"
+        ))
+        log.addHandler(_file_handler)
 
     _console_handler = logging.StreamHandler()
     _console_handler.setFormatter(logging.Formatter(

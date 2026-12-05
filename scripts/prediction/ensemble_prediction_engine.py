@@ -21,6 +21,7 @@ This engine combines three prediction approaches for maximum accuracy:
 Expected improvement: 50.8% -> 55%+ accuracy
 """
 
+import importlib.util
 import json
 import logging
 import os
@@ -86,11 +87,14 @@ try:
 except ImportError:
     SENTIMENT_AVAILABLE = False
 
-# Import Phase 5: Deep Learning Models
+# Phase 5: Deep Learning Models. OPTIONAL (the `deep` extra = torch) and only DETECTED
+# here: models.deep_learning, and torch with it, is imported by _init_deep() when the
+# method has weight. Its weight is 0 from every production source, and importing torch
+# into each pipeline process for nothing put its bundled libomp next to the one
+# xgboost/lightgbm load (segfault) — and without torch the import took the engine down.
 try:
-    from models.deep_learning import DeepPredictor
-    DEEP_LEARNING_AVAILABLE = True
-except ImportError:
+    DEEP_LEARNING_AVAILABLE = importlib.util.find_spec("torch") is not None
+except (ImportError, ValueError):
     DEEP_LEARNING_AVAILABLE = False
 
 # Import Phase 6: Calibration Pipeline (Draw Detection, Confidence Filtering, Home Calibration)
@@ -468,57 +472,18 @@ class DrawDetector:
             return None
 
         try:
-            # Inject draw-specific synthetic features (match training in push_accuracy.py).
-            # These are computed inline during training but not in features.parquet.
-            features = features.copy()
-            _elo = features["elo_diff"].iloc[0] if "elo_diff" in features.columns else 0
-            _elo = float(_elo) if not pd.isna(_elo) else 0
-            features["abs_elo_diff"] = abs(_elo)
-            features["elo_close"] = float(abs(_elo) < 50)
+            # The detector's own inputs: the trainer's definition, not a copy of it.
+            from ml.draw_specialist import draw_detector_features
+            features = draw_detector_features(features)
 
-            # Form features
-            _hf = float(features.get("home_roll_5_points", pd.Series(0)).iloc[0] or 0)
-            _af = float(features.get("away_roll_5_points", pd.Series(0)).iloc[0] or 0)
-            features["form_diff_abs"] = abs(_hf - _af)
-
-            _hgs = float(features.get("home_roll_5_goals_scored", pd.Series(1.3)).iloc[0] or 1.3)
-            _ags = float(features.get("away_roll_5_goals_scored", pd.Series(1.1)).iloc[0] or 1.1)
-            _hgc = float(features.get("home_roll_5_goals_conceded", pd.Series(1.1)).iloc[0] or 1.1)
-            _agc = float(features.get("away_roll_5_goals_conceded", pd.Series(1.3)).iloc[0] or 1.3)
-            features["total_goals_form"] = _hgs + _ags + _hgc + _agc
-            features["goals_form_diff"] = _hgs - _ags
-
-            # Defense/attack draw indicators
-            _hds = float(features.get("home_defense_strength", pd.Series(1.0)).iloc[0] or 1.0)
-            _ads = float(features.get("away_defense_strength", pd.Series(1.0)).iloc[0] or 1.0)
-            features["defense_parity"] = 1.0 / (1.0 + abs(_hds - _ads))
-            _has = float(features.get("home_attack_strength", pd.Series(1.0)).iloc[0] or 1.0)
-            _aas = float(features.get("away_attack_strength", pd.Series(1.0)).iloc[0] or 1.0)
-            features["attack_weakness"] = max(0, 1.0 - max(_has, _aas))
-
-            # Draw tendency
-            _hdt = float(features.get("home_draw_tendency_10", pd.Series(0.28)).iloc[0] or 0.28)
-            _adt = float(features.get("away_draw_tendency_10", pd.Series(0.28)).iloc[0] or 0.28)
-            features["combined_draw_tendency"] = (_hdt + _adt) / 2.0
-            features["draw_tendency_product"] = _hdt * _adt
-
-            # Odds-based features
-            _bh = float(features.get("odds_B365H", pd.Series(0)).iloc[0] or 0)
-            _ba = float(features.get("odds_B365A", pd.Series(0)).iloc[0] or 0)
-            features["odds_spread"] = abs(_bh - _ba) if _bh > 0 and _ba > 0 else 0
-            _bd = float(features.get("odds_B365D", pd.Series(0)).iloc[0] or 0)
-            features["market_draw_prob"] = 1.0 / max(_bd, 1.01) if _bd > 0 else 0.28
-            _pd = float(features.get("odds_PSD", pd.Series(0)).iloc[0] or 0)
-            features["pin_draw_prob"] = 1.0 / max(_pd, 1.01) if _pd > 0 else 0.28
-
-            available = [f for f in self.feature_names if f in features.columns]
             missing = [f for f in self.feature_names if f not in features.columns]
-
-            X = features[available].copy()
             if missing:
-                missing_df = pd.DataFrame(0.0, index=X.index, columns=missing)
-                X = pd.concat([X, missing_df], axis=1)
-            X = X[self.feature_names]
+                # NaN, never 0.0: a zero is a measurement the row does not hold.
+                log.warning("Draw detector: %d input(s) absent from the served row (%s) — read as missing",
+                            len(missing), ", ".join(missing[:5]))
+                features = pd.concat(
+                    [features, pd.DataFrame(np.nan, index=features.index, columns=missing)], axis=1)
+            X = features[self.feature_names]
 
             raw_prob = self.model.predict_proba(X)[0][1]
 
@@ -1253,10 +1218,10 @@ class PlayerXGPredictor:
 
             # Get lineup-based predictions (with opponent strength adjustment)
             home_pred = self.lineup_predictor.predict_team_xg(
-                home_team, lineup=home_lineup, use_form=True, opponent=away_team
+                home_team, lineup=home_lineup, use_form=True, opponent=away_team, is_home=True
             )
             away_pred = self.lineup_predictor.predict_team_xg(
-                away_team, lineup=away_lineup, use_form=True, opponent=home_team
+                away_team, lineup=away_lineup, use_form=True, opponent=home_team, is_home=False
             )
 
             home_xg = home_pred["predicted_xg"]
@@ -1841,7 +1806,7 @@ class FeatureBuilder:
                 features.get("away_roll_5_goals_conceded", 1.3))
         features.setdefault("rolling_gd_diff", round(h_gd - a_gd, 4))
 
-        # formation_total_advantage: default 0 (neutral)
+        # formation_total_advantage: 0 = the pairing has gone as the league has
         features.setdefault("formation_total_advantage", 0.0)
 
         # defensive_form_diff: home defensive form - away defensive form
@@ -2624,6 +2589,35 @@ class EnsemblePredictor:
             log.debug("Could not load optimized weights: %s", e)
             return None
 
+    def _init_deep(self) -> bool:
+        """Load the deep method if it has weight; True when it joined the ensemble.
+
+        Optional method: it needs torch (the `deep` extra) and trained artifacts under
+        data/models/deep. With weight 0 nothing is imported. Whatever goes wrong, the
+        method is reported unavailable and the other methods carry on.
+        """
+        weight = self.weights.get("deep", 0)
+        if weight <= 0:
+            return False
+        if not DEEP_LEARNING_AVAILABLE:
+            log.warning(
+                "Deep method has weight %.2f but PyTorch is not installed (optional extra: "
+                "uv pip install -e '.[deep]') - method unavailable, the others carry on", weight)
+            return False
+        try:
+            from models.deep_learning import TORCH_AVAILABLE, DeepPredictor
+            self.deep_predictor = DeepPredictor()
+            if self.deep_predictor.load():
+                self.available_methods.append("deep")
+                log.info("Deep learning models loaded")
+                return True
+            # installed but not importable: load() has already logged the real reason
+            if TORCH_AVAILABLE:
+                log.warning("Deep learning models not trained yet")
+        except Exception as e:  # noqa: BLE001 - an optional method never takes the engine down
+            log.warning(f"Deep learning not available: {e}")
+        return False
+
     def initialize(self) -> bool:
         """Initialize all prediction components."""
         success = True
@@ -2673,11 +2667,12 @@ class EnsemblePredictor:
         # Try to load formation database
         if FORMATION_AVAILABLE:
             try:
+                # Built from the match record on every init (under a second):
+                # the saved copy this used to load only had to exist to count,
+                # and it was an empty file.
                 self.formation_db = FormationDatabase()
-                if not self.formation_db.load():
-                    self.formation_db.build_from_data()
-                    self.formation_db.save()
-                log.info(f"Loaded formation database for {len(self.formation_db.profiles)} teams")
+                if not self.formation_db.build_from_data():
+                    self.formation_db = None
             except Exception as e:
                 log.warning(f"Formation database not available: {e}")
                 self.formation_db = None
@@ -2705,16 +2700,7 @@ class EnsemblePredictor:
             self.phase4_features.append("sentiment")
 
         # Phase 5: Deep Learning (skip if weight is 0 — saves memory + init time)
-        if DEEP_LEARNING_AVAILABLE and self.weights.get("deep", 0) > 0:
-            try:
-                self.deep_predictor = DeepPredictor()
-                if self.deep_predictor.load():
-                    self.available_methods.append("deep")
-                    log.info("Deep learning models loaded")
-                else:
-                    log.warning("Deep learning models not trained yet")
-            except Exception as e:
-                log.warning(f"Deep learning not available: {e}")
+        self._init_deep()
 
         # Phase 6: Calibration Pipeline (Draw Detection, Confidence Filtering, Home Calibration)
         if CALIBRATION_AVAILABLE:
@@ -2866,14 +2852,17 @@ class EnsemblePredictor:
                     match_features["xc_home_p4"] = self.xcomp_loader.get_p4(home, match_date)
                     match_features["xc_away_p4"] = self.xcomp_loader.get_p4(away, match_date)
 
-                # Inject formation matchup advantage (imp=0.47, 100% non-zero in training)
+                # Formation columns from the database's current state: the same
+                # numbers the feature pipeline writes on the fixture row (state
+                # after every played match), and the right ones when the row came
+                # from the team cache, where they belong to each side's previous
+                # match and its opponent.
                 if self.formation_db is not None:
                     try:
-                        fm_result = self.formation_db.get_matchup_advantage(home, away)
-                        if fm_result and "total_advantage" in fm_result:
-                            match_features["formation_total_advantage"] = float(fm_result["total_advantage"])
+                        for feat_name, feat_val in self.formation_db.features_for(home, away).items():
+                            match_features[feat_name] = feat_val
                     except Exception as e:
-                        log.debug(f"Failed to inject formation matchup advantage: {e}")
+                        log.debug(f"Failed to inject formation features: {e}")
 
         # 2. XG-BASED PREDICTION
         if "xg" in self.available_methods and match_features is not None:

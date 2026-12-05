@@ -241,6 +241,9 @@ def test_heal_from_espn_fills_incidents_and_team_stats_only_where_sofascore_left
     monkeypatch.setattr(mu, "_load_fixtures", lambda season, league="serie_a": [
         _fx(102, "Genoa", "Como", ts), _fx(101, "Inter", "Napoli", ts + 86400),
         _fx(103, "Roma", "Atalanta", ts + 10 * 86400)])                  # 103: not kicked off yet
+    # The clock is pinned two days after Genoa-Como: on the real one this test
+    # went red on 2026-09-14, the day fixture 103 "kicked off".
+    now = ts + 2 * 86400
     fetched = []
 
     def fake_summary(league, date, home, away):
@@ -257,7 +260,7 @@ def test_heal_from_espn_fills_incidents_and_team_stats_only_where_sofascore_left
         "home_fouls": 8, "home_passing_accuracy_count": 307, "home_passing_accuracy_total": 380,
         "home_passing_accuracy": 80.8})
 
-    out = mu.heal_from_espn(season="2026-2027", league="serie_a")
+    out = mu.heal_from_espn(season="2026-2027", league="serie_a", now=now)
     assert out["candidates"] == 1 and out["incidents_matches"] == 1 and out["incident_rows"] == 3
     assert out["stats_rows"] == 1 and out["unreachable"] == 0
     assert fetched == [("2026-09-04", "Genoa", "Como")]
@@ -279,7 +282,7 @@ def test_heal_from_espn_fills_incidents_and_team_stats_only_where_sofascore_left
     assert i["home_possession"] == 55.0 and pd.isna(i["data_source"]) and pd.isna(i["home_ht_score"])
 
     # idempotent: nothing left to heal, no fetch
-    again = mu.heal_from_espn(season="2026-2027", league="serie_a")
+    again = mu.heal_from_espn(season="2026-2027", league="serie_a", now=now)
     assert again["candidates"] == 0 and len(fetched) == 1
 
     # the day Sofascore answers, its rows replace the ESPN stand-ins
@@ -345,3 +348,64 @@ def test_heal_from_espn_treats_a_kicked_off_fixture_as_played_when_the_cache_nev
     assert (g["home_ht_goals"], g["away_ht_goals"]) == (2.0, 0.0) and g["ht_result"] == "H"
     j = pd.read_parquet(isolated).set_index("home_team").loc["Juventus"]
     assert pd.isna(j["home_possession"]) and pd.isna(j["home_ht_goals"])
+
+
+# ---------------------------------------------------------------------------
+# Serie A is ingested from the ESPN record, never the Sofascore detector
+# ---------------------------------------------------------------------------
+
+def _espn_only(monkeypatch, refresh):
+    """Route the ESPN refresh to `refresh` and make every Sofascore-era step a
+    tripwire: none of them may run for the league the ESPN record owns."""
+    import scripts.data.build_espn_record as ber
+
+    def forbidden(name):
+        def _raise(*a, **k):
+            raise AssertionError(f"{name} ran for the ESPN-record league")
+        return _raise
+
+    monkeypatch.setattr(ber, "refresh", refresh)
+    for name in ("detect_new_matches", "_fallback_ingest_from_results", "backfill_referees", "heal_from_espn"):
+        monkeypatch.setattr(mu, name, forbidden(name))
+    monkeypatch.setattr(mu, "_player_meta_needs_refresh", lambda *a, **k: False)
+
+
+def test_serie_a_is_ingested_from_the_espn_record_and_nothing_else(monkeypatch):
+    calls = []
+
+    def refresh(season=None, **_):
+        calls.append(season)
+        return {"new_matches": 3, "matches_added": 2, "fetch_error": None}
+
+    _espn_only(monkeypatch, refresh)
+    out = mu.run_matchday_update(season="2026-2027", regenerate_standings=False, leagues=["serie_a"])
+
+    assert calls == ["2026-2027"]
+    assert out["new_matches_detected"] == 3 and out["matches_fetched"] == 3
+    assert out["matches_parquet_added"] == 2
+    assert out["espn_record"] == {"new_matches": 3, "matches_added": 2, "fetch_error": None}
+    assert mu._should_rebuild_features(out), "new matches must trigger the feature rebuild"
+
+
+def test_an_unreachable_espn_is_reported_not_raised_and_rebuilds_nothing(monkeypatch):
+    _espn_only(monkeypatch, lambda season=None, **_: {
+        "new_matches": 0, "matches_added": 0, "fetch_error": "EspnUnavailable: timeout"})
+    out = mu.run_matchday_update(season="2026-2027", regenerate_standings=False, leagues=["serie_a"])
+    assert out["espn_record"]["fetch_error"] == "EspnUnavailable: timeout"
+    assert not mu._should_rebuild_features(out)
+
+    def boom(season=None, **_):
+        raise RuntimeError("disk full")
+
+    _espn_only(monkeypatch, boom)
+    out = mu.run_matchday_update(season="2026-2027", regenerate_standings=False, leagues=["serie_a"])
+    assert out["espn_record"] == {"error": "RuntimeError: disk full"}
+
+
+def test_a_dry_run_never_fetches_the_espn_record(monkeypatch):
+    def refresh(season=None, **_):
+        raise AssertionError("a dry run fetched")
+
+    _espn_only(monkeypatch, refresh)
+    out = mu.run_matchday_update(season="2026-2027", dry_run=True, leagues=["serie_a"])
+    assert out["dry_run"] is True and out["new_matches_detected"] == 0

@@ -10,6 +10,8 @@ Or: python -m pytest tests/test_pipeline.py -v
 import sys
 from pathlib import Path
 
+import pytest
+
 # Add project root to path
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -17,6 +19,9 @@ sys.path.insert(0, str(PROJECT_ROOT))
 import json
 import os
 from datetime import datetime
+
+# test_prediction_engine builds the real prediction engine, which writes as it loads
+pytestmark = pytest.mark.usefixtures("engine_artifacts_in_tmp")
 
 
 class Results:

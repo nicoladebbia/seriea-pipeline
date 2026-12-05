@@ -479,7 +479,7 @@ def test_the_sharp_entry_price_is_recorded_without_moving_the_bet():
     from scripts.betting.betting_unified import UnifiedBettingEngine
 
     match = "Inter vs Napoli"
-    preds = [{"match": match, "date": "2026-09-05", "over_1_5": 0.84}]
+    preds = [{"match": match, "date": "2026-09-05", "over_1_5": 0.84, "ou_ml": {"1.5": 0.86}}]
 
     with_books = UnifiedBettingEngine().scan_ou_market(
         preds, _alt_line_odds(match), None)
@@ -498,3 +498,38 @@ def test_the_sharp_entry_price_is_recorded_without_moving_the_bet():
     assert (a.edge_pct, a.sharp_implied_prob, a.best_odds, a.stake_amount) == \
            (b.edge_pct, b.sharp_implied_prob, b.best_odds, b.stake_amount)
     assert a.entry_sharp_odds != a.pinnacle_odds, "the two references differ"
+
+
+def test_a_poisson_only_total_is_never_bet():
+    """No promoted O/U model -> goal_predictions carries the Poisson total alone
+    under the same ``over_X_Y`` key, and until 2026-12-04 both scanners priced
+    it as the served blend: an empty models folder, or a retrain refused by its
+    gate, still produced O/U bets. Differential: the same match, price and
+    probability, with and without the model's leg."""
+    from scripts.betting.betting_unified import UnifiedBettingEngine, has_ou_model_leg
+
+    match = "Inter vs Napoli"
+    blended = {"match": match, "date": "2026-09-05", "over_1_5": 0.84, "ou_ml": {"1.5": 0.86}}
+    poisson_only = {"match": match, "date": "2026-09-05", "over_1_5": 0.84, "ou_ml": {}}
+    assert has_ou_model_leg(blended, 1.5) and not has_ou_model_leg(poisson_only, 1.5)
+    assert not has_ou_model_leg(blended, 2.5), "a leg for one line says nothing about another"
+    assert not has_ou_model_leg({"match": match, "over_1_5": 0.84}, 1.5), "old files have no ou_ml at all"
+
+    with_model = UnifiedBettingEngine()
+    assert len(with_model.scan_ou_market([blended], _alt_line_odds(match), None)) == 1
+    assert with_model.no_model_lines == set()
+
+    without = UnifiedBettingEngine()
+    assert without.scan_ou_market([poisson_only], _alt_line_odds(match), None) == []
+    assert without.no_model_lines == {(match, 1.5)}
+    assert without.near_misses == [], "never priced, so not a near miss either"
+
+    # the alternate-line scanner: same rule, and no bet from DEFAULT xG when the
+    # match has no goal prediction at all
+    alt = {match: {"alternate_totals": {"1.5": {
+        "over": 1.29, "under": 3.50, "best_over": 1.32, "best_under": 3.60, "bookmakers_count": 5}}}}
+    assert len(UnifiedBettingEngine().scan_alt_totals_market([blended], alt, {})) == 1
+    for preds in ([poisson_only], []):
+        eng = UnifiedBettingEngine()
+        assert eng.scan_alt_totals_market(preds, alt, {}) == []
+        assert eng.no_model_lines == {(match, 1.5)}

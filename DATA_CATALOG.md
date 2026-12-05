@@ -3,9 +3,65 @@
 *Generated: 2026-04-21, after full refresh + Sofascore fallback integration*
 *Updated: 2026-04-25 — full EPL match-report backfill (87,326 player-match rows, 9 seasons), lineups.parquet now covers both leagues (266k rows), understat_players refreshed for both leagues*
 
+> ## 2026-12 REBUILD — THIS SECTION OVERRIDES EVERYTHING BELOW IT
+>
+> The pipeline was rebuilt from scratch in December 2026 on ONE source, ESPN, and is Serie A only. The per-source
+> sections below (FBref, Sofascore, Understat, EPL files, fallback matrix) describe the pre-rebuild system and are
+> kept as history: **none of those scrapers is reachable from this machine** (Sofascore 403, FotMob 401, FBref 403,
+> worldfootball 403, Understat maintenance page). Reachable without a key: ESPN, football-data.co.uk, Transfermarkt,
+> Open-Meteo.
+>
+> **Raw archive** (`scraper/espn_archive.py`, one gzip per object, never re-fetched once final):
+>
+> | Path | What | Coverage |
+> |---|---|---|
+> | `data/external/espn/scoreboards/{season}/{yyyymmdd}.json.gz` | every match day's fixtures, scores, status | 2006-07 → |
+> | `data/external/espn/summaries/{season}/{event_id}.json.gz` | boxscore, rosters, key events, commentary, officials, shots | stats 2010-11 →, shot coordinates 2013-14 → |
+> | `data/external/espn/schedules/{season}/{team_id}.json.gz` | each club's calendar across ALL competitions (congestion) | per archived season |
+> | `data/external/espn/athletes/{player_id}.json.gz` | birth date, height, weight, citizenship, position | fetched once per player |
+>
+> **Tables built from it** (`scripts/data/build_espn_record.py`; `--refresh` = daily ingest, `--full` = re-parse all).
+> They keep the pre-rebuild PATHS so no reader changed; every row carries `source="espn"`.
+>
+> | Path | Grain | Notes |
+> |---|---|---|
+> | `data/external/espn/matches.parquet` | one row per ESPN event | the index: ids, kickoff, score, HT, formations, referee, attendance, home/away xG |
+> | `data/external/espn/lineups.parquet` | player × match | starters, bench, shirt, formation place |
+> | `data/external/espn/players.parquet` | player | directory with profile fields (`has_profile`) |
+> | `data/external/sofascore/player_match_stats.parquet` | player × match | minutes, goals, assists, shots, SoT, fouls, cards, saves, `xg`, `xa` (shot model) |
+> | `data/external/sofascore/match_team_stats.parquet` | team × match × period | 14 stats per side + `xg` |
+> | `data/external/sofascore/match_incidents.parquet` | event | goals, cards, substitutions with minute |
+> | `data/external/sofascore/all_shots_with_xg.parquet` | shot | coordinates (0–1 through 2025-26, raw Opta 0–100 from 2026-27, normalised on parse), situation, body part, `xg` |
+> | `data/external/sofascore/shotmap_stats.parquet` | team × match | shot aggregates |
+> | `data/parsed/matches.parquet` | match | GROUND TRUTH. Spine = football-data.co.uk (results + closing odds, 2005-06 →); ESPN fills stats, xG, referee, attendance, formations. `match_id` = `{date}_{home}_{away}` |
+> | `data/parsed/european_matches.json`, `coppa_italia_matches.json` | club match outside the league | from the club schedules |
+> | `data/features/features_serie_a.parquet` | match | ~900 columns; the `es_*` block is built from the tables above (`features/espn_features.py`) |
+> | `data/features/upcoming_features_serie_a.parquet` | upcoming fixture | the same pipeline run on unplayed rows; what the models are served |
+>
+> **xG is our own model** (`data/models/shot_xg/model.json`): ESPN publishes no xG. Fitted on the shot table,
+> leave-one-season-out skill 0.165 vs the base rate; season xG totals reconcile with goals.
+>
+> **Odds:** closing 1X2 / O/U 2.5 history = football-data.co.uk season files (in the spine). Upcoming fixtures =
+> the Odds API free plan (500 credits/month) and, when it returns nothing (no key, quota stop, network),
+> football-data.co.uk `fixtures.csv` (`scripts/data/fd_fixture_odds.py`, keyless, refreshed Tue/Fri: 1X2 from seven
+> books; O/U 2.5 from Bet365, the Betfair Exchange and the site's market average, carried as ONE entry titled
+> `Market average (football-data)`; no Pinnacle, no 1.5 line). `odds_fetcher.fetch_and_save_odds` takes the file
+> only when it is newer than the odds on disk. **No price history exists for the 1.5 line**, which is why that
+> model cannot be scored against the market.
+>
+> **Every odds row says where its price came from and when the source sampled it** (`source`, `priced_at`, on the
+> file and on each match in `odds_full.json`; `fetched_at` is only the download). The fixtures file is priced at
+> its `Last-Modified`, hours to days before kickoff. The engine ages a price by `priced_at`
+> (`betting_unified.price_is_takeable`: a live capture, at most 3h old); anything else is journaled on PAPER with
+> `extra.takeable_price = false` and is not evidence for the promotion gate.
+>
+> **Known gaps after the rebuild:** no Understat / FBref columns (`us_*`, `fb_roll_*` are absent from the frame),
+> no Sofascore ratings, no per-player passes / tackles / duels (ESPN does not publish them), xG only where shot
+> coordinates exist (2013-14 →).
+
 **Purpose:** Canonical AI-readable reference for every data file in the pipeline — what it contains, where it comes from, how it's fetched, what the failure modes are, and which downstream files depend on it.
 
-**Scope:** Serie A focus. EPL data is now backfilled at per-match granularity for 8 of 9 seasons (2017-18 through 2025-26, excluding partial 2019-20 due to FBref pandemic gap).
+**Scope (pre-rebuild text):** Serie A focus. EPL data is now backfilled at per-match granularity for 8 of 9 seasons (2017-18 through 2025-26, excluding partial 2019-20 due to FBref pandemic gap).
 
 ---
 
@@ -5556,8 +5612,10 @@ _Current odds across all markets from all bookmakers._
 - **Size:** 252.9KB  
 - **Modified:** 2026-04-16 20:45  
 - **Type:** dict  
-- **Top-level keys:** 5  
-- **Keys:** `['fetched_at', 'source', 'league', 'markets', 'matches']`  
+- **Top-level keys:** 6  
+- **Keys:** `['fetched_at', 'priced_at', 'source', 'league', 'markets', 'matches']`  
+- **`source`:** `the-odds-api.com` (a live capture) or `football-data.co.uk` (the free fixtures file). **`priced_at`:**
+  when the source sampled the prices; every match row repeats both. Age a price by `priced_at`, never `fetched_at`.
 
 ---
 

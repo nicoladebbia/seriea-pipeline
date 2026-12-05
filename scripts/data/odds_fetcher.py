@@ -151,11 +151,18 @@ from config.team_names import normalize_team as _central_normalize_team
 API_KEY = get_odds_api_key()
 
 
+_KEY_WARNED = False
+
+
 def check_api_key() -> bool:
-    """Check if API key is configured."""
+    """Check if API key is configured. A missing key is said once per process:
+    running without one is a supported state (the free fixtures file prices the
+    slate on paper), not an error to repeat for every market."""
+    global _KEY_WARNED
     if not API_KEY:
-        log.error("ODDS_API_KEY not set!")
-        log.error("Get your API key at: https://the-odds-api.com/")
+        if not _KEY_WARNED:
+            log.warning("ODDS_API_KEY not set: no Odds API calls this run (free key at https://the-odds-api.com/)")
+            _KEY_WARNED = True
         return False
     return True
 
@@ -2080,20 +2087,38 @@ def process_all_markets(raw_data: Dict[str, List[Dict]]) -> Dict[str, Dict]:
 # SAVING DATA
 # =============================================================================
 
+ODDS_API_SOURCE = "the-odds-api.com"
+
+
 def save_odds(odds_data: Dict[str, Dict], league: str = "serie_a",
-              read_at: datetime | None = None) -> Dict[str, Path]:
+              read_at: datetime | None = None, *,
+              source: str = ODDS_API_SOURCE, priced_at: str | None = None) -> Dict[str, Path]:
     """Save odds to multiple JSON files. Non-serie_a leagues use suffixed filenames.
 
     `read_at` is when the prices were read from the API, when that is not now (a
     run answered from the market cache, see _prices_read_at): odds_full's
     `fetched_at` is the age of the prices, not of the file.
-    """
+
+    ``priced_at`` is when the SOURCE sampled these prices (UTC ISO). An API
+    response is priced when it was read (the default); a price file is priced
+    at its own timestamp, and "" says the source did not state one. It is
+    written next to ``fetched_at`` and on every match row together with
+    ``source``, because the betting engine reads a merge of these files and
+    ages each price by it: a price it cannot date, or one older than the window
+    a bet is taken in, is never a real-money price
+    (betting_unified.price_is_takeable)."""
     from scripts.utils.match_timing import filter_prematch_only
 
     # Filter out live and completed matches before saving
     odds_data, num_filtered = filter_prematch_only(odds_data)
     if num_filtered:
         log.info(f"Excluded {num_filtered} live/completed match(es) from odds output")
+
+    priced_at = (read_at or now_utc()).isoformat() if priced_at is None else priced_at
+    for row in odds_data.values():
+        if isinstance(row, dict):
+            row["source"] = source
+            row["priced_at"] = priced_at
 
     output_paths = {}
 
@@ -2188,7 +2213,8 @@ def save_odds(odds_data: Dict[str, Dict], league: str = "serie_a",
     full_path = output_dir / f"odds_full{_suffix}.json"
     atomic_write_json(full_path, {
         "fetched_at": (read_at or now_utc()).isoformat(),
-        "source": "the-odds-api.com",
+        "priced_at": priced_at,
+        "source": source,
         "league": league,
         "markets": list(MARKETS.keys()) + list(EXTRA_MARKETS.keys()),
         "matches": odds_data
@@ -2232,16 +2258,19 @@ def save_odds(odds_data: Dict[str, Dict], league: str = "serie_a",
 # MAIN FUNCTIONS
 # =============================================================================
 
-def _bump_last_odds_fetch() -> None:
+def _bump_last_odds_fetch(priced_at: str | None = None, source: str = ODDS_API_SOURCE) -> None:
     """Update pipeline_state so health-monitor sees a recent fetch.
-    Without this, the staleness check perpetually warns even when fetches succeed."""
+    Without this, the staleness check perpetually warns even when fetches succeed.
+    The freshness it records is the PRICE's (``priced_at``, default now), with
+    the source that priced it: a twice-a-week file is not a fresh fetch."""
     try:
         state_path = DATA_DIR / "pipeline_state.json"
         state: Dict[str, object] = {}
         if state_path.exists():
             with open(state_path) as fh:
                 state = json.load(fh) or {}
-        state["last_odds_fetch"] = now_utc().isoformat()
+        state["last_odds_fetch"] = priced_at or now_utc().isoformat()
+        state["last_odds_source"] = source
         atomic_write_json(state_path, state, indent=2)
     except Exception as e:
         log.debug(f"Failed to update last_odds_fetch state: {e}")
@@ -2435,6 +2464,9 @@ def _lean_dashboard_odds(league: str) -> Dict[str, Dict]:
     if not _league_is_active(league, "odds fetch"):
         return {}
     disk = _disk_odds(league)
+    if not API_KEY:
+        # Nothing can be bought: a standing state, reported by the health check.
+        return _keyless_or_disk(league, disk)
     local_now = now_local()
     if _plan.daily_run_slot(local_now.hour) != "morning":
         log.info("Lean odds: the evening run buys no odds — %d upcoming matches from disk, no request", len(disk))
@@ -2466,9 +2498,9 @@ def _lean_dashboard_odds(league: str) -> Dict[str, Dict]:
     unified, _raw, problem = _lean_bulk(league)
     if problem:
         _set_bulk_day(league, None)
-        log.warning("Lean odds: dashboard call did not land (%s) — serving %d upcoming matches from disk",
-                    problem, len(disk))
-        return disk
+        log.warning("Lean odds: dashboard call did not land (%s) — serving the free fixtures file if it is newer, "
+                    "else %d upcoming matches from disk", problem, len(disk))
+        return _keyless_or_disk(league, disk)
     log.info("Lean odds: dashboard call landed — %d matches", len(unified))
     return unified
 
@@ -2586,9 +2618,12 @@ def fetch_commit_odds(league: str = "serie_a") -> Tuple[Dict[str, Dict], str | N
         another league's match, or run by hand hours early): nothing is bought
         and ({}, None) comes back — no prices, so nothing to commit, and nothing
         went wrong;
-      - no Odds API key on the machine: ({}, None) as well. Nothing can be
+      - no Odds API key on the machine: the free fixtures file when it is
+        newer than the disk, else the disk, with problem None. Nothing can be
         bought, and that is a standing state the health check reports
-        (monitor.check_odds_api_key), not this run failing;
+        (monitor.check_odds_api_key), not this run failing; the engine moves
+        every such price to PAPER (betting_unified.price_is_takeable), so the
+        slate is still priced and nothing is real money;
       - a slot that cannot be ruled out (the calendar and the disk name no
         kickoff and the free listing could not be read): the disk comes back
         with the reason, like any capture that did not land;
@@ -2603,8 +2638,9 @@ def fetch_commit_odds(league: str = "serie_a") -> Tuple[Dict[str, Dict], str | N
     if not _league_is_active(league, "T-30 capture"):
         return disk, f"no prices are bought for {league} on this profile"
     if not API_KEY:
-        log.warning("T-30 capture [%s]: no Odds API key is configured — nothing bought, nothing to commit", league)
-        return {}, None
+        log.warning("T-30 capture [%s]: no Odds API key is configured — nothing bought. Priced from the free "
+                    "fixtures file or the disk: every price is paper (price_is_takeable)", league)
+        return _keyless_or_disk(league, disk), None
     now = now_utc()
     window = _plan.LEAN_COMMIT_SLOT_MINUTES
     found = _slot_from_free_sources(league, window, disk)
@@ -2638,6 +2674,69 @@ def fetch_commit_odds(league: str = "serie_a") -> Tuple[Dict[str, Dict], str | N
     if problem:
         return disk, problem
     return unified, None
+
+
+def _saved_odds_priced_at(league: str) -> datetime | None:
+    """When the prices in the league's odds_full file were sampled; None when
+    there is no readable file or it carries no timestamp."""
+    _suffix = "" if league == "serie_a" else f"_{league}"
+    path = DATA_DIR / "upcoming" / f"odds_full{_suffix}.json"
+    try:
+        with open(path) as fh:
+            saved = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict) or not saved.get("matches"):
+        return None
+    return to_utc(saved.get("priced_at") or saved.get("fetched_at") or "")
+
+
+def keyless_fixture_odds(league: str) -> Tuple[Dict[str, List[Dict]], str, str]:
+    """``(raw events, priced_at, source)`` from the free football-data.co.uk
+    fixtures file, for a run the Odds API gave nothing to (no key, quota stop,
+    network).
+
+    Empty when the file has nothing for the league, when the site did not date
+    it, or when the prices already on disk are newer: a twice-a-week file must
+    never overwrite a capture taken after it."""
+    from scripts.data.fd_fixture_odds import SOURCE, fixture_odds_snapshot
+
+    try:
+        events, priced_at = fixture_odds_snapshot(league)
+    except Exception as e:  # a free convenience source never fails the fetch
+        log.warning("Keyless fixture odds failed: %s", e)
+        return {}, "", SOURCE
+    raw = {market: rows for market, rows in events.items() if rows}
+    if not raw:
+        return {}, "", SOURCE
+    priced = to_utc(priced_at) if priced_at else None
+    if priced is None:
+        log.warning("%s fixtures file carries no date: its prices cannot be aged, not used", SOURCE)
+        return {}, "", SOURCE
+    saved = _saved_odds_priced_at(league)
+    if saved is not None and saved >= priced:
+        log.info("%s fixtures file (%s) is not newer than the odds on disk (%s): kept the disk copy",
+                 SOURCE, priced.isoformat(), saved.isoformat())
+        return {}, "", SOURCE
+    log.warning("KEYLESS ODDS: the Odds API returned nothing; pricing from the %s fixtures file of %s "
+                "(1X2 and O/U 2.5 only, sampled %.0fh ago: paper prices, never a real-money price)",
+                SOURCE, priced.isoformat(), (now_utc() - priced).total_seconds() / 3600)
+    return raw, priced.isoformat(), SOURCE
+
+
+def _keyless_or_disk(league: str, disk: Dict[str, Dict]) -> Dict[str, Dict]:
+    """What a lean run serves when the Odds API cannot answer (no key, or the
+    call did not land): the free fixtures file when it is newer than the odds
+    on disk, saved under its own source and timestamp, else the disk. Its
+    prices are never a real-money price (betting_unified.price_is_takeable);
+    the slate stays priced, on paper."""
+    raw, priced_at, source = keyless_fixture_odds(league)
+    unified = process_all_markets(raw) if raw else {}
+    if not unified:
+        return disk
+    save_odds(unified, league=league, source=source, priced_at=priced_at)
+    _bump_last_odds_fetch(priced_at, source)
+    return _disk_odds(league) or unified
 
 
 def fetch_and_save_odds(markets: List[str] = None, use_cache: bool = True, league: str = "serie_a") -> Dict[str, Dict]:
@@ -2692,6 +2791,14 @@ def fetch_and_save_odds(markets: List[str] = None, use_cache: bool = True, leagu
                 raw_data[market] = data
                 log.info(f"Extra market available: {EXTRA_MARKETS[market]}")
 
+    # No key, quota stop or network: the free fixtures file, when it is newer
+    # than what is on disk. Its prices carry their own (old) timestamp.
+    source, priced_at = ODDS_API_SOURCE, None
+    if not raw_data:
+        raw_data, _keyless_at, _keyless_source = keyless_fixture_odds(league)
+        if raw_data:
+            source, priced_at = _keyless_source, _keyless_at
+
     if not raw_data:
         # Fallback: API returned nothing (quota hard-stopped, network issue, key rotated, etc.)
         # If we have a previously-saved odds_full*.json on disk, return it with a STALE warning
@@ -2699,8 +2806,7 @@ def fetch_and_save_odds(markets: List[str] = None, use_cache: bool = True, leagu
         # this data must NOT auto-commit to the journal — handled upstream via
         # BETTING_DRY_RUN_FROM_MORNING (candidate-mode).
         try:
-            from pathlib import Path
-            output_dir = Path(__file__).resolve().parent.parent.parent / "data" / "upcoming"
+            output_dir = DATA_DIR / "upcoming"  # the folder save_odds writes, not a second spelling of it
             _suffix = "" if league == "serie_a" else f"_{league}"
             cache_path = output_dir / f"odds_full{_suffix}.json"
             if cache_path.exists():
@@ -2748,11 +2854,17 @@ def fetch_and_save_odds(markets: List[str] = None, use_cache: bool = True, leagu
 
     log.info(f"Valid matches: {valid_count}/{len(unified_data)}")
 
-    # Save (league-aware: non-serie_a writes to suffixed files), dated with when
-    # the prices were READ: with use_cache=True that can be most of an hour ago.
-    save_odds(unified_data, league=league, read_at=_prices_read_at(raw_data, league))
+    # Save (league-aware: non-serie_a writes to suffixed files). An API answer
+    # is dated with when its prices were READ (with use_cache=True that can be
+    # most of an hour ago); the free file carries its own, older timestamp.
+    read_at = _prices_read_at(raw_data, league) if source == ODDS_API_SOURCE else None
+    save_odds(unified_data, league=league, read_at=read_at, source=source, priced_at=priced_at)
 
-    _bump_last_odds_fetch()
+    # the freshness the monitor reports is the PRICE's, not the download's
+    _bump_last_odds_fetch(priced_at or (read_at.isoformat() if read_at else None), source)
+
+    if source != ODDS_API_SOURCE:
+        return unified_data  # the per-event markets exist only behind the API
 
     # Fetch extra markets via per-event endpoint (btts, double_chance, team_totals, etc.)
     log.info("Fetching extra markets via per-event endpoint...")

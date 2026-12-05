@@ -358,8 +358,7 @@ class TeamSentimentAnalyzer:
             data_dir = DATA_DIR
 
         self.data_dir = data_dir
-        self.cache_dir = data_dir / "cache" / "sentiment"
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir = data_dir / "cache" / "sentiment"  # read-only here; sentiment_analyzer creates it on write
 
         self.headlines_cache: Dict[str, List[str]] = {}
 

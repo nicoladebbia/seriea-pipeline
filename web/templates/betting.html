@@ -4,11 +4,14 @@
 {% block page_title %}Value Bets{% endblock %}
 
 {% block page_subtitle %}
+{% if active_leagues|length > 1 %}
 <div id="vb-league-tabs" style="display:inline-flex;gap:4px;margin-left:12px;">
   <button class="tab-pill active" onclick="vbLeagueFilter('all',this)" style="font-size:11px;padding:3px 10px;">All</button>
-  <button class="tab-pill" onclick="vbLeagueFilter('serie_a',this)" style="font-size:11px;padding:3px 10px;">Serie A</button>
-  <button class="tab-pill" onclick="vbLeagueFilter('premier_league',this)" style="font-size:11px;padding:3px 10px;">EPL</button>
+  {% for lg in active_leagues %}
+  <button class="tab-pill" onclick="vbLeagueFilter('{{ lg.key }}',this)" style="font-size:11px;padding:3px 10px;">{{ lg.name }}</button>
+  {% endfor %}
 </div>
+{% endif %}
 {% endblock %}
 
 {% block head %}

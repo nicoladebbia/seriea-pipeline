@@ -75,6 +75,24 @@ def _iso_age_days(stamp: str) -> float | None:
     return (datetime.now(UTC) - dt).total_seconds() / 86400
 
 
+def _is_inactive_league(league: object) -> bool:
+    """A registry league that is not in ACTIVE_LEAGUES.
+
+    The checks that group a parquet by its own ``league`` column (feature
+    regressions, mapping coverage, unresulted matches) skip these: the rows of a
+    league nobody runs stop changing the day it is switched off, so whatever was
+    wrong with them then would be reported unchanged on every cycle forever. An
+    inactive league is absent from the report -- not green, not red.
+
+    Anything that is NOT a registry key ("(none)", "_all", a label nobody
+    recognises) is not inactive and keeps being reported: an unknown league in
+    the data is a finding, not noise.
+    """
+    from config.leagues import ACTIVE_LEAGUES, LEAGUE_REGISTRY
+
+    return league in LEAGUE_REGISTRY and league not in ACTIVE_LEAGUES
+
+
 def _freshest_fixture_source() -> Path:
     """The newest file that can actually tell us about upcoming matches.
 
@@ -85,12 +103,14 @@ def _freshest_fixture_source() -> Path:
     the Odds API — were hours old. Being blind to upcoming matches is the
     condition worth alerting on, not one source of them being cold.
     """
+    from config.leagues import active_league_files
+
     season = get_current_season().replace("-", "_")
     sofa = DATA_DIR / "external" / "sofascore"
-    candidates = [
-        DATA_DIR / "upcoming" / "matches.json",
-        sofa / f"fixtures_{season}.json",
-        sofa / f"fixtures_{season}_premier_league.json",
+    # Active leagues only: an inactive league's season file can be the newest
+    # file on disk and would then vouch for fixtures nobody is predicting.
+    candidates = [DATA_DIR / "upcoming" / "matches.json"] + [
+        sofa / fname for fname in active_league_files(f"fixtures_{season}")
     ]
     existing = [c for c in candidates if c.exists()]
     if not existing:
@@ -138,8 +158,8 @@ def check_data_freshness() -> Dict:
     return checks
 
 
-def _labeled_matches_since_model() -> Dict[str, int | None]:
-    """How many matches with a RESULT postdate each model's training run.
+def _labeled_matches_since_model(models: Dict[str, Path]) -> Dict[str, int | None]:
+    """How many matches with a RESULT postdate each monitored model's training run.
 
     Uses the model file's mtime as the training instant — the same signal the
     age check already trusts, and the only one available: six of the seven
@@ -160,15 +180,13 @@ def _labeled_matches_since_model() -> Dict[str, int | None]:
       catalogue; convert with an explicit ``timezone.utc`` and keep BOTH sides
       naive-UTC. Do not make one of them aware without doing the other.
 
-    The count is deliberately league-agnostic: these are the ``universal``
-    models, trained across Serie A and the Premier League together (roughly
-    7,990 / 7,909 rows), so a matchweek of either league is genuinely unseen
-    training data for them.
+    ``models`` is name -> file, the same mapping the caller reports on: the
+    O/U models live in a subfolder, so a scan of one directory misses the
+    models that place bets.
     """
     import pandas as pd  # local, matching this module's lazy-import convention
 
     out: Dict[str, int | None] = {}
-    universal_dir = MODELS_DIR / "universal"
     matches_path = DATA_DIR / "parsed" / "matches.parquet"
     if not matches_path.exists():
         return out
@@ -186,9 +204,7 @@ def _labeled_matches_since_model() -> Dict[str, int | None]:
         # unreadable parquet fails loud instead of passing silently as healthy.
         return out
 
-    for path in universal_dir.glob("*"):
-        if not path.is_file():
-            continue
+    for name, path in models.items():
         try:
             trained_on = pd.Timestamp(
                 datetime.fromtimestamp(path.stat().st_mtime, UTC)
@@ -196,8 +212,25 @@ def _labeled_matches_since_model() -> Dict[str, int | None]:
             ).normalize()
         except OSError:
             continue
-        out[path.stem] = int((played["match_date"] > trained_on).sum())
+        out[name] = int((played["match_date"] > trained_on).sum())
     return out
+
+
+def _active_models() -> Dict[str, Path]:
+    """The models the 2026-12 rebuild trains and serving loads
+    (weekly_retrain._retrain_auxiliary_models). The O/U pair comes first: they
+    are the only models behind a bet. The pre-rebuild list also named
+    catboost_latest / lightgbm_latest / xgboost_latest, which nothing trains or
+    loads any more: three CRITICALs on every cycle."""
+    universal_dir = MODELS_DIR / "universal"
+    return {
+        "ou_1_5": universal_dir / "over_under" / "ou_1_5_catboost_latest.cbm",
+        "ou_2_5": universal_dir / "over_under" / "ou_2_5_catboost_latest.cbm",
+        "catboost_no_odds": universal_dir / "catboost_no_odds.cbm",
+        "xg_home": universal_dir / "xg_home.cbm",
+        "xg_away": universal_dir / "xg_away.cbm",
+        "draw_detector": universal_dir / "draw_detector.cbm",
+    }
 
 
 def check_model_freshness() -> Dict:
@@ -207,21 +240,8 @@ def check_model_freshness() -> Dict:
     Stale artifacts live in data/models/archive/ and are not monitored.
     """
     checks = {}
-
-    universal_dir = MODELS_DIR / "universal"
-
-    # Active production models — these are the only ones that matter
-    active_models = {
-        "catboost_no_odds": universal_dir / "catboost_no_odds.cbm",
-        "catboost_latest": universal_dir / "catboost_latest.cbm",
-        "xg_home": universal_dir / "xg_home.cbm",
-        "xg_away": universal_dir / "xg_away.cbm",
-        "draw_detector": universal_dir / "draw_detector.cbm",
-        "lightgbm_latest": universal_dir / "lightgbm_latest.txt",
-        "xgboost_latest": universal_dir / "xgboost_latest.json",
-    }
-
-    unseen = _labeled_matches_since_model()
+    active_models = _active_models()
+    unseen = _labeled_matches_since_model(active_models)
 
     for name, path in active_models.items():
         age_hours, age_str = _file_age(path)
@@ -526,6 +546,8 @@ def check_data_quality() -> Dict:
                 # per (column, league) pair.
                 windows = []
                 for league in lg.dropna().unique():
+                    if _is_inactive_league(league):
+                        continue
                     in_lg = lg == league
                     prev_i, cur_i = in_lg & prev_mask, in_lg & cur_mask
                     if int(prev_i.sum()) < 20 or int(cur_i.sum()) < 5:
@@ -777,6 +799,8 @@ def check_silent_failures() -> Dict:
             detail = {}
             leagues = mp["league"].unique() if "league" in mp.columns else ["(none)"]
             for lg in leagues:
+                if _is_inactive_league(lg):
+                    continue
                 sub = mp[mp["league"] == lg] if "league" in mp.columns else mp
                 sofa = int(sub["sofascore_id"].notna().sum()) if "sofascore_id" in sub else 0
                 detail[f"{lg}_sofascore_id"] = sofa
@@ -789,7 +813,8 @@ def check_silent_failures() -> Dict:
                     )
             # understat_id is a secondary canary (nothing joins on it yet, but 0 means
             # the builder's understat discovery broke — the 2026-05-31 bug).
-            if "understat_id" in mp.columns and int(mp["understat_id"].notna().sum()) == 0:
+            reported = mp[~mp["league"].map(_is_inactive_league)] if "league" in mp.columns else mp
+            if "understat_id" in reported.columns and int(reported["understat_id"].notna().sum()) == 0:
                 if status == "OK":
                     status = "WARNING"
                 issues.append("understat_id is 0 across all rows — mapping builder understat discovery may be broken")
@@ -836,13 +861,18 @@ def check_silent_failures() -> Dict:
         try:
             import pandas as pd
             m = pd.read_parquet(matches_path)
-            m["match_date"] = pd.to_datetime(m["match_date"], errors="coerce")
-            now = now_utc()
+            # match_date is a naive date (midnight); the clock is aware. Compare
+            # naive-UTC to naive-UTC, and give a match its own day plus the
+            # overnight ingest before calling it unresulted.
+            m["match_date"] = pd.to_datetime(m["match_date"], errors="coerce", utc=True).dt.tz_localize(None)
+            now = pd.Timestamp(now_utc().replace(tzinfo=None)) - pd.Timedelta(hours=36)
             issues = []
             status = "OK"
             detail = {}
             leagues = m["league"].unique() if "league" in m.columns else ["(none)"]
             for lg in leagues:
+                if _is_inactive_league(lg):
+                    continue
                 sub = m[m["league"] == lg] if "league" in m.columns else m
                 past_no_result = sub[
                     (sub["match_date"] < now) & (sub["home_score"].isna())
@@ -1322,54 +1352,77 @@ def check_live_loop(status: dict | None = None, window_open: bool | None = None)
                                                  "launchctl list | grep live-loop)"}
 
 
-def check_launchd_plists(repo_dir: Path | None = None, installed_dir: Path | None = None,
-                         launchctl_output: str | None = "") -> Dict:
-    """Installed launchd jobs vs the vendored copies in config/launchd/.
-
-    The 21 plists are the pipeline's entry points, and until 2026-09-06 only three
-    of them lived in the repo — a stripped or lost installed copy could not be
-    regenerated (CLAUDE.md: "All launchd plists look stripped"). Every repo plist
-    must be installed, be XML (not a bare array), and match the repo byte for byte;
-    and `launchctl list` must not show a last exit other than 0 / running.
-    launchctl_output="" means "run launchctl here"; None means it was unavailable
-    (fail closed: WARNING, never a silent OK).
-    """
+def _launchctl_read(argv):
+    """Run one read-only launchctl query. A launchctl that cannot be run is a
+    failed query (exit 127), which the caller reads as "could not ask"."""
     import subprocess
-    repo_dir = Path(repo_dir) if repo_dir else Path(__file__).resolve().parents[2] / "config" / "launchd"
+
+    try:
+        return subprocess.run(list(argv), capture_output=True, text=True, timeout=10, check=False)  # noqa: S603
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(list(argv), 127, "", f"{type(e).__name__}: {e}")
+
+
+def check_launchd_plists(repo_dir: Path | None = None, installed_dir: Path | None = None,
+                         launchctl_output: str | None = "", machine=None) -> Dict:
+    """Installed launchd jobs vs the templates in config/launchd/, RENDERED for this machine.
+
+    The plists are the pipeline's entry points. The vendored files are templates
+    (``__PYTHON__`` / ``__REPO__``), so "identical to the repo" is no longer a byte
+    comparison with the file in config/launchd/: every template is rendered for
+    this machine by ``scripts.utils.install_launchd`` — the same code that
+    installs it — and the installed copy must equal THAT, be XML (not a bare
+    array: CLAUDE.md, "All launchd plists look stripped"), and be loaded. A
+    retired job that is still installed or loaded is named too, and a job's
+    last exit must be 0 / running.
+
+    Loaded state is read per label from ``gui/<uid>`` (``launchctl print``), the
+    domain the installer loads into — not ``launchctl list``, which answers for
+    the caller's own session and shows none of these jobs over SSH.
+    launchctl_output="" means "ask launchd here"; a string is a listing the
+    caller already has (``pid<TAB>last exit<TAB>label`` per loaded job); None
+    means launchd could not be asked (fail closed: WARNING, never a silent OK).
+    """
+    import os
+
+    from scripts.utils import install_launchd as il
+
+    repo_dir = Path(repo_dir) if repo_dir else il.TEMPLATE_DIR
     installed_dir = Path(installed_dir) if installed_dir else Path.home() / "Library" / "LaunchAgents"
+    # .installed(): the interpreter the last install recorded, so a --python
+    # install is not drift and a hand-edited interpreter is.
+    machine = machine or il.Machine.installed()
     problems: list[str] = []
-    repo_files = sorted(repo_dir.glob("com.seriea-pipeline.*.plist"))
-    if not repo_files:
+    templates = il.template_paths(repo_dir)
+    if not templates:
         return {"status": "WARNING", "detail": f"no vendored plists under {repo_dir}", "problems": []}
-    for f in repo_files:
-        short = f.stem.replace("com.seriea-pipeline.", "")
-        inst = installed_dir / f.name
-        if not inst.exists():
-            problems.append(f"{short}: not installed")
-            continue
-        body = inst.read_bytes()
-        if not body.lstrip().startswith(b"<"):
-            problems.append(f"{short}: stripped (not XML)")
-            continue
-        if body != f.read_bytes():
-            problems.append(f"{short}: differs from repo")
     if launchctl_output == "":
-        try:
-            launchctl_output = subprocess.run(["/bin/launchctl", "list"], capture_output=True, text=True,
-                                              timeout=10).stdout
-        except Exception as e:  # noqa: BLE001 - unavailable launchctl is itself the finding
-            launchctl_output = None
-            problems.append(f"launchctl list failed: {type(e).__name__}")
-    if launchctl_output is None:
-        if not any(p.startswith("launchctl") for p in problems):
-            problems.append("launchctl list unavailable")
+        labels = [t.stem for t in templates] + [il.full_label(n) for n in il.RETIRED_JOBS]
+        listing = il.launchctl_listing(_launchctl_read, os.getuid(), labels)
     else:
-        for line in launchctl_output.splitlines():
-            parts = line.split("\t")
-            if len(parts) < 3 or not parts[2].startswith("com.seriea-pipeline."):
-                continue
-            pid, status, label = parts[0], parts[1], parts[2]
-            short = label.replace("com.seriea-pipeline.", "")
+        listing = il.parse_listing(launchctl_output)
+    for template in templates:
+        short = il.short_name(template.stem)
+        try:
+            st = il.job_status(template, machine, installed_dir, listing)
+        except il.TemplateError as e:
+            problems.append(f"{short}: template unusable ({e})")
+            continue
+        if not st.installed:
+            problems.append(f"{short}: not installed")
+        elif st.stripped:
+            problems.append(f"{short}: stripped (not XML)")
+        elif not st.matches:
+            problems.append(f"{short}: differs from the rendered template")
+        elif st.loaded is False:
+            problems.append(f"{short}: installed but not loaded")
+    for label in il.retired_still_installed(installed_dir, listing):
+        problems.append(f"{il.short_name(label)}: retired job still installed or loaded")
+    if listing is None:
+        problems.append("launchctl could not be asked which jobs are loaded")
+    else:
+        for label, (pid, status) in listing.items():
+            short = il.short_name(label)
             # health-monitor exits 1 to encode WARNING (by design, see its log);
             # -9 / -15 are a running or restarted job.
             if short == "health-monitor" or pid != "-":
@@ -1377,16 +1430,27 @@ def check_launchd_plists(repo_dir: Path | None = None, installed_dir: Path | Non
             if status not in ("0", "-", "-9", "-15"):
                 problems.append(f"{short}: last exit {status}")
     if problems:
-        return {"status": "WARNING", "detail": "; ".join(problems), "problems": problems}
-    return {"status": "OK", "detail": f"{len(repo_files)} plists installed and identical to config/launchd", "problems": []}
+        return {"status": "WARNING", "detail": "; ".join(problems), "problems": problems,
+                "fix": "python scripts/utils/install_launchd.py   (--status to inspect, --dry-run to preview)"}
+    return {"status": "OK", "problems": [],
+            "detail": f"{len(templates)} jobs installed, loaded and identical to the rendered config/launchd templates"}
+
+REFEREE_SOURCE_SILENT_DAYS = 21  # three matchweeks with no referee named anywhere = the source stopped
+
 
 def check_referee_coverage(now: datetime | None = None) -> Dict:
     """Does every Serie A match finished more than STATS_GRACE_HOURS ago carry a
-    referee in matches.parquet? The 1X2 ensemble reads three ref_* features;
-    from 2026-08-23 to 2026-09-05 every row of the season had "" (the Sofascore
-    fixture list names no referee, worldfootball had not published the season)
-    and no check looked. ESPN fills it after the match (matchday_updater
-    backfill_referees). WARNING: a display-model input, not a money input."""
+    referee in matches.parquet? From 2026-08-23 to 2026-09-05 every row of the
+    season had "" (the Sofascore fixture list names no referee, worldfootball
+    had not published the season) and no check looked. ESPN fills it after the
+    match (matchday_updater backfill_referees).
+
+    A gap is a WARNING while the source still names referees: some matches
+    named and others not is an ingest that missed. When the source has named
+    NONE for REFEREE_SOURCE_SILENT_DAYS (ESPN stopped in October 2026) it is a
+    watch, stated in the detail and not alarmed on: no model trains on a ref_*
+    column any more (ml.feature_selection.unserved_columns), and a warning that
+    cannot clear trains its reader to skip the list it sits in."""
     now = now or datetime.now(UTC)
     try:
         played = _serie_a_fixtures_kicked_off(now, STATS_GRACE_HOURS * 3600, 7 * 86400)
@@ -1407,6 +1471,18 @@ def check_referee_coverage(now: datetime | None = None) -> Dict:
              if isinstance(r, str) and r.strip()}
     missing = [f"{h} vs {a} ({d})" for d, h, a in played
                if (d, normalize_team(h or ""), normalize_team(a or "")) not in named]
+    last_named = max((d for d, _h, _a in named), default="")
+    if missing and len(missing) == len(played):
+        try:
+            silent_days = (now.date() - datetime.strptime(last_named, "%Y-%m-%d").date()).days if last_named else None
+        except ValueError:
+            silent_days = None
+        if silent_days is None or silent_days >= REFEREE_SOURCE_SILENT_DAYS:
+            since = f"since {last_named}" if last_named else "for any Serie A match on record"
+            return {"status": "OK", "watch": True, "missing": missing,
+                    "detail": f"watch, not gating: the match record's source has named no Serie A referee {since} "
+                              f"({len(missing)} recent match(es) unnamed). Training excludes ref_* columns; "
+                              "a model still reading one is named by the served-input check."}
     if missing:
         return {"status": "WARNING", "missing": missing,
                 "detail": f"{len(missing)} of {len(played)} finished Serie A match(es) have no referee in "
@@ -1574,6 +1650,100 @@ def check_feature_model_alignment() -> Dict:
     return result
 
 
+SERVED_INPUT_TRAIN_FILL = 0.5   # "filled in training": at least half of the recent played rows
+SERVED_INPUT_SEASONS = 2        # recent played seasons the training fill is read from
+SERVED_CONSTANT_MIN_ROWS = 8    # fewer served fixtures than this cannot show "always the same value"
+SERVED_CONSTANT_RARE = 0.05     # ...and the value must be this rare among the played rows
+
+
+def check_served_inputs(models: Dict[str, Path] | None = None, feature_names=None) -> Dict:
+    """Does any model read an input the served fixture rows never carry?
+
+    The models are served ``upcoming_features_<league>.parquet`` (the feature
+    pipeline run on unplayed matches). An input filled on played rows and
+    empty on every served row is a model reading a value it will not see
+    again: found three times in the 2026-12 rebuild (shot families, the xG
+    regressors reading prices, a draw detector on 100 odds columns fed zeros),
+    each time by hand. Per model: the inputs whose fill is 0 on the served rows
+    and >= SERVED_INPUT_TRAIN_FILL on the newest played seasons, and the inputs
+    the served file lacks while the training frame has them. An input in
+    neither file is computed by the engine at prediction time and is not this
+    check's business. ``feature_names(path) -> list`` reads a model's own list
+    (the .cbm, not a metadata file that can drift from it).
+
+    The same thing in disguise: an input that is one value on every served row
+    while that value is rare among the played rows. ``market_elo_disagreement``
+    was 0.0 on all 19 fixtures (no price: market minus Elo of itself) and never
+    0.0 in training; a filled column passes a fill-rate check.
+    """
+    import pandas as pd
+    import pyarrow.parquet as pq
+
+    served_path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+    train_path = DATA_DIR / "features" / "features_serie_a.parquet"
+    if not served_path.exists() or not train_path.exists():
+        return {"status": "OK", "detail": "no served fixture rows to compare (file not built yet)", "models": {}}
+    if feature_names is None:
+        def feature_names(path: Path) -> list:
+            from catboost import CatBoost
+            model = CatBoost()
+            model.load_model(str(path))
+            return list(model.feature_names_)
+    try:
+        served_cols = set(pq.read_schema(served_path).names)
+        train_cols = set(pq.read_schema(train_path).names)
+        lists = {}
+        for name, path in (models or _active_models()).items():
+            if path.exists():
+                lists[name] = feature_names(path)
+        wanted = sorted({f for names in lists.values() for f in names})
+        served = pd.read_parquet(served_path, columns=[c for c in wanted if c in served_cols])
+        if served.empty:
+            return {"status": "OK", "detail": "no upcoming fixture is being served", "models": {}}
+        train = pd.read_parquet(train_path, columns=["season", "match_date"] + [c for c in wanted if c in train_cols])
+        newest = sorted(train["season"].dropna().unique())[-SERVED_INPUT_SEASONS:]
+        recent = train[train["season"].isin(newest)]
+        train_fill = recent.notna().mean()
+        served_fill = served.notna().mean()
+        frozen = set()
+        if len(served) >= SERVED_CONSTANT_MIN_ROWS:
+            for col in served.columns:
+                values = served[col].dropna().unique()
+                if len(values) != 1 or served[col].isna().any() or col not in recent.columns:
+                    continue
+                played = recent[col].dropna()
+                if not len(played) or float((played == values[0]).mean()) >= SERVED_CONSTANT_RARE:
+                    continue
+                # a league-level input (league_avg_goals) is one value per
+                # matchday by construction: the same on every played row of a date
+                per_day = recent.groupby("match_date")[col].agg(["nunique", "size"])
+                per_day = per_day[per_day["size"] >= 3]
+                if len(per_day) and float((per_day["nunique"] <= 1).mean()) >= 0.9:
+                    continue
+                frozen.add(col)
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"served-input check failed: {type(e).__name__}: {e}", "models": {}}
+    per_model: Dict[str, List[str]] = {}
+    for name, names in lists.items():
+        blank = [
+            f for f in names
+            if f in frozen or (
+                f in train_cols and float(train_fill.get(f, 0.0)) >= SERVED_INPUT_TRAIN_FILL
+                and (f not in served_cols or float(served_fill.get(f, 0.0)) == 0.0))
+        ]
+        if blank:
+            per_model[name] = blank
+    if per_model:
+        parts = [f"{name}: {len(cols)} ({', '.join(cols[:4])}{' ...' if len(cols) > 4 else ''})"
+                 for name, cols in per_model.items()]
+        return {"status": "WARNING", "models": per_model,
+                "detail": "model inputs filled in training and blank (or one fixed value) on every served fixture — "
+                          + "; ".join(parts)
+                          + " — fill them for fixtures or retrain without them (ml.feature_selection.unserved_columns)"}
+    return {"status": "OK", "models": {},
+            "detail": f"every input of {len(lists)} model(s) that is filled in training is carried by the served fixtures"}
+
+
 def check_preseason_coverage() -> Dict:
     """Which clubs will face matchweek 1 with NO pre-season signal.
 
@@ -1617,13 +1787,12 @@ def check_preseason_coverage() -> Dict:
         out["season"] = season
         fpath = (DATA_DIR / "external" / "sofascore"
                  / f"friendlies_{season.replace('-', '_')}.parquet")
-        if not fpath.exists():
-            out["status"] = "WARNING"
-            out["detail"] = f"no friendlies parquet for {season} — nobody has any signal"
-            return out
-
         # Once real league matches exist the stale-table problem is over and the
-        # signal has faded by design (PRESEASON_FADE_MATCHES).
+        # signal has faded by design (PRESEASON_FADE_MATCHES). Asked BEFORE the
+        # file is: in the winter window the season is long under way, and a
+        # missing parquet then is not a finding — "nobody has any signal" about
+        # a signal nobody uses would warn from 15 December to 10 January on any
+        # machine whose friendlies scrape did not run.
         mpath = DATA_DIR / "parsed" / "matches.parquet"
         if mpath.exists():
             m = pd.read_parquet(mpath, columns=["season", "home_score"])
@@ -1631,6 +1800,23 @@ def check_preseason_coverage() -> Dict:
             if len(played) >= 20:
                 out["detail"] = f"{season} under way ({len(played)} played) — signal retired"
                 return out
+
+        if not fpath.exists():
+            from scripts.utils.install_launchd import has_template
+
+            out["status"] = "WARNING"
+            out["detail"] = f"no friendlies parquet for {season} — nobody has any signal"
+            if not has_template("friendlies-refresh"):
+                # Still a WARNING: every club opens the season on a summer-stale
+                # table, which is the worst case of what this check exists to
+                # show. But the job that writes the file is retired, so say that
+                # nothing scheduled will fix it and what does.
+                out["not_scheduled"] = True
+                out["detail"] += (
+                    " (the friendlies-refresh job is retired, so nothing scheduled will write it: "
+                    "run `python -m scraper.sofascore_friendlies` by hand or restore the job)"
+                )
+            return out
 
         fr = pd.read_parquet(fpath, columns=["club", "club_league", "is_our_club"])
         fr = fr[fr["is_our_club"]]
@@ -1695,6 +1881,7 @@ def run_health_check() -> Dict:
         "match_record_completeness": check_match_record_completeness(),
         "log_sizes": check_log_sizes(),
         "feature_model_alignment": check_feature_model_alignment(),
+        "served_inputs": check_served_inputs(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
         "calibration_drift": check_calibration_drift(),
@@ -1792,6 +1979,15 @@ def run_health_check() -> Dict:
     mr = result.get("match_record_completeness", {})
     if mr.get("status") == "WARNING":
         issues.append(("WARNING", f"Match record: {mr.get('detail')}"))
+    # Both were computed and never read: a job that is not installed, or a
+    # dead live loop, left the overall status HEALTHY.
+    jobs = result.get("launchd_plists", {})
+    if jobs.get("status") == "WARNING":
+        fix = f" — fix: {jobs['fix']}" if jobs.get("fix") else ""
+        issues.append(("WARNING", f"Scheduled jobs: {jobs.get('detail')}{fix}"))
+    loop = result.get("live_loop", {})
+    if loop.get("status") in ("WARNING", "CRITICAL"):
+        issues.append((loop["status"], f"Live loop: {loop.get('detail')}"))
 
     disk = result.get("disk_space", {})
     if disk.get("status") == "CRITICAL":
@@ -1816,6 +2012,10 @@ def run_health_check() -> Dict:
             issues.append(("CRITICAL", f"Feature-model mismatch: {iss}"))
         else:
             issues.append(("WARNING", f"Feature-model mismatch: {iss}"))
+
+    si = result.get("served_inputs", {})
+    if si.get("status") == "WARNING":
+        issues.append(("WARNING", f"Served inputs: {si.get('detail')}"))
 
     # Data quality issues
     dq = result.get("data_quality", {})

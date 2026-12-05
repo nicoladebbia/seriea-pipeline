@@ -4,11 +4,14 @@
 {% block page_title %}Analytics{% endblock %}
 
 {% block page_subtitle %}
+{% if active_leagues|length > 1 %}
 <div id="analytics-league-tabs" style="display:inline-flex;gap:4px;margin-left:12px;">
   <button class="tab-pill active" onclick="analyticsLeagueFilter('all',this)" style="font-size:11px;padding:3px 10px;">All</button>
-  <button class="tab-pill" onclick="analyticsLeagueFilter('serie_a',this)" style="font-size:11px;padding:3px 10px;">Serie A</button>
-  <button class="tab-pill" onclick="analyticsLeagueFilter('premier_league',this)" style="font-size:11px;padding:3px 10px;">EPL</button>
+  {% for lg in active_leagues %}
+  <button class="tab-pill" onclick="analyticsLeagueFilter('{{ lg.key }}',this)" style="font-size:11px;padding:3px 10px;">{{ lg.name }}</button>
+  {% endfor %}
 </div>
+{% endif %}
 {% endblock %}
 
 {% block header_actions %}

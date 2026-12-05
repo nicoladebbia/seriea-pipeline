@@ -330,6 +330,25 @@ def test_referee_coverage_flags_a_finished_match_with_no_referee(tmp_path, monke
                   "away_team": ["Como", "Atalanta"], "referee": ["Marco Guida", "Davide Massa"], "league": ["serie_a"] * 2}).to_parquet(gt)
     assert hc.check_referee_coverage(now=datetime(2026, 9, 6, 9, 0, tzinfo=UTC))["status"] == "OK"
 
+    # Both unnamed, and the last referee on record was named a week before: the
+    # source still names them, so this is an ingest that missed. WARNING.
+    def _record(last_named: str):
+        pd.DataFrame({"match_date": pd.to_datetime([last_named, "2026-09-04", "2026-09-05"]),
+                      "home_team": ["Lecce", "Genoa", "Roma"], "away_team": ["Pisa", "Como", "Atalanta"],
+                      "referee": ["Marco Guida", "", None], "league": ["serie_a"] * 3}).to_parquet(gt)
+
+    _record("2026-08-29")
+    out = hc.check_referee_coverage(now=datetime(2026, 9, 6, 9, 0, tzinfo=UTC))
+    assert out["status"] == "WARNING" and len(out["missing"]) == 2
+
+    # The source has named nobody for three matchweeks (ESPN, from October 2026):
+    # a warning that can never clear is a watch, and it says what it is.
+    _record("2026-08-15")
+    out = hc.check_referee_coverage(now=datetime(2026, 9, 6, 9, 0, tzinfo=UTC))
+    assert out["status"] == "OK" and out["watch"] is True and len(out["missing"]) == 2
+    assert out["detail"].startswith("watch, not gating: the match record's source has named no Serie A referee since 2026-08-15")
+    assert (datetime(2026, 9, 6).date() - datetime(2026, 8, 15).date()).days >= hc.REFEREE_SOURCE_SILENT_DAYS
+
 
 def test_match_record_completeness_flags_missing_incidents_and_score_only_rows(tmp_path, monkeypatch):
     """Nine of 21 finished matches had no incident rows and six rows no team

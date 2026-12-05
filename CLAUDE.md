@@ -1,6 +1,22 @@
 # seriea-pipeline — Serie A Betting Intelligence
 
-32-step ML pipeline for Serie A football predictions. 6-method ensemble, XGBoost/LightGBM/CatBoost, Flask dashboard, Odds API integration.
+Serie A only (the EPL was removed in the 2026-12 rebuild). ESPN match record → ~900 features → CatBoost models (O/U 1.5 / 2.5, 1X2, xG) + a 4-leg ensemble → betting engine with a promotion gate → Flask dashboard and Telegram.
+
+## 2026-12 rebuild — read this first
+
+The system was off from 2026-09-30 (paid Odds API plan cancelled) and was rebuilt from scratch in December 2026. Anything below this section that contradicts it describes the old system.
+
+- **Match record = ESPN, nothing else.** Sofascore (403), FotMob (401), FBref (403), worldfootball (403) and Understat (maintenance page) all refuse this machine. `scraper/espn_archive.py` keeps one raw file per match under `data/external/espn/` (scoreboards, summaries, club schedules, athlete profiles; no key); `scripts/data/build_espn_record.py` parses them into the tables everything reads. **The tables keep their old paths** (`data/external/sofascore/*.parquet`, `data/parsed/matches.parquet`) so readers did not change, but every row is `source="espn"` — do not run a Sofascore-era writer over them. Coverage: results from 2005-06 (football-data.co.uk spine), line-ups and stats from 2010-11, shot coordinates from 2013-14. xG is our own shot model (`data/models/shot_xg/`, skill 0.165 vs base rate, leave-one-season-out).
+- **Daily ingest:** `python -m scripts.data.build_espn_record --refresh` (fetch what is new, parse it, fetch new players' profiles). `run_matchday_update` calls the same function for Serie A (`ESPN_RECORD_LEAGUE`); `--full` re-parses every file. A refused ESPN stops the fetch, never the build (`fetch_error` in the summary).
+- **Features:** `python cli.py features` (~40 s, 8k matches × ~900 columns). `features/espn_features.py` holds the ESPN-based block (`es_*`: rolling team xG, squad xG/90, line-up mix). Upcoming fixtures are served from `data/features/upcoming_features_serie_a.parquet` (`features.build.build_upcoming_feature_rows`, the real pipeline run on the unplayed rows) — if a model input is NaN there and filled in training, that is a bug (found and fixed twice on 2026-12-05: shot families, xG models reading odds).
+- **Models were retrained from an empty folder on 2026-12-05** (`weekly_retrain._retrain_auxiliary_models`: 1X2 no-odds, xG home/away without odds inputs, draw detector, O/U 1.5 / 2.5). `python scripts/diagnostics/print_model_status.py` is still the only place to read performance.
+- **The bar is the price, not the base rate.** `train_over_under.market_benchmark` scores each O/U line's out-of-fold probabilities against the de-vigged pre-match market. First result (1,520 matches): O/U 2.5 **loses** to the market (log-loss 0.6917 vs 0.6847, z −1.78; "Over when model ≥ market + 2pp" −3.8% on 809 bets); O/U 1.5 has no price history to be measured against. Blending the model into the market adds +0.0005 (noise). **Do not read "beats naive" as an edge.**
+- **So the incumbents are on PAPER (rung zero, `market_promotion.price_evidence`).** O/U Over 1.5 / 2.5 stake real money only when the trainer's benchmark says `beats_market` or the market's paper record since go-live (2026-12-05, `INCUMBENT_LIVE_FROM`) clears `PROMOTION_BAR`. `evaluate_promotions` writes `real_stakes` / `real_stakes_reason` per incumbent; no evaluated state = paper. The half/full stake ladder described further down applies only above this rung. A flip pushes a Telegram card.
+- **The engine refuses an O/U line with no promoted model behind it** (`has_ou_model_leg`): `over_X_Y` in `goal_predictions.json` is the Poisson total alone when no model is promoted, and it used to be priced as if it were the blend.
+- **Odds without a key, and the price rule.** When the Odds API returns nothing (no key, quota stop, network) `odds_fetcher.fetch_and_save_odds` prices the slate from football-data.co.uk's free `fixtures.csv` (`fd_fixture_odds`: 1X2 from seven books, O/U 2.5 from Bet365, the exchange and the site's market average; no Pinnacle, no 1.5 line; refreshed Tue/Fri), but only when that file is newer than the odds on disk. Every odds row carries `source` and `priced_at` (when the SOURCE sampled the price; the file's `Last-Modified`, never the download time). **A price nobody can take is never money** (`betting_unified.price_is_takeable`: source in `LIVE_PRICE_SOURCES` and at most `PRICE_MAX_AGE_H` = 3h old; undated = no): `stamp_prices` moves such a real candidate to PAPER before the books are selected, the paper entry records `extra.takeable_price`, and `market_promotion.counts_toward_price_evidence` keeps it out of the record that unlocks real stakes (`paper_indicative_since_live` holds those; the reason string says "N more settled on old prices, not counted"). The dashboard's odds clock is the price's age.
+- **Player-xG leg:** `features/player_xg_model.LineupXGPredictor` reads team rates, the default eleven and the home/away split from the match record (it read Understat files that no longer exist and priced Inter at 3.5 xG). Measured on 3,949 team-matches: starters' summed xG/90 = team xG (ratio 1.004), half line-up / half team rate.
+- **Tests may not write the repo's `data/` or `logs/`** (`tests/conftest.py` refuses the write and fails the test). Redirect the path constant to `tmp_path`, or use the `ledger_in_tmp` / `engine_artifacts_in_tmp` fixtures. `REAL_TREE_SCAN=0 pytest` when a backfill or a hand-started job is writing the tree (the stat scan cannot tell its writes from a test's; it stands down by itself once launchd jobs are installed).
+- **Setup:** Python 3.13 in `.venv`; `uv pip install --python .venv/bin/python -e ".[dev]"`; torch is optional; libomp notes in `.claude/MAC_MINI_ENV.md`.
 
 ## Architecture
 - **`cli.py`** — Main CLI entry point for running pipeline steps
@@ -8,7 +24,7 @@
 - **`features/`** — Feature engineering modules
 - **`ml/`** — Model training, ensemble logic, prediction generation
 - **`models/`** — Model definitions and utilities
-- **`scraper/`** — Web scraping (FBRef, Transfermarkt, Sofascore)
+- **`scraper/`** — `espn_archive.py` (the match record), Transfermarkt, weather; the Sofascore / FBref / Understat scrapers are refused from this machine
 - **`parser/`** — Data parsing utilities
 - **`pipeline/`** — Pipeline step orchestration
 - **`scripts/`** — Standalone scripts (scraping, data processing)
@@ -36,11 +52,10 @@ mypy .                        # Type check
 
 ## Key Facts
 - **Model performance:** see `MODEL_STATUS.md` — read live from `data/models/universal/over_under/ou_*_catboost_metadata.json` (the models that place bets) and `catboost_no_odds_metadata.json` (1X2, display only). NEVER quote a hard-coded accuracy here or anywhere else.
-- Per-league model separation (not one model for all leagues)
+- Serie A only since 2026-12; the per-league machinery (deployment_state gate, paper track) is still there for a second league
 - Time-decay weighting, 2017+ training window
 - Betting leaks patched (odds NOT used as input features)
 - Odds backfill via historical API
-- Sofascore scraper for EPL data
 
 ## Model performance — ALWAYS read metadata, never quote markdown
 
