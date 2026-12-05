@@ -256,11 +256,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** imported_by: cli.py, features/build.py, scraper/injuries.py; imports: config/settings.py (DATA_DIR, HEADERS), pandas, requests, BeautifulSoup
 - **Quality signals:** 100+ LOC (partial read), comprehensive league/team ID mappings (SERIE_A_TEAMS_TM, EPL_TEAMS_TM), HTML scraping with BeautifulSoup, per-team and per-player value fetching.
 
-#### 🟢 `scraper/understat_scraper.py` — grade B · keep
-- **Does:** Scrape xG data from Understat for Serie A (2014+) using headless Chrome; falls back to regex extraction if JS fails.
-- **Talks to:** imported_by: scripts/data/scrape_understat_matches.py (`SEASON_MAP` only; no scheduled caller and no dashboard button since 2026-12-05: the site serves a page with no data); imports: config/settings.py, pandas, requests, Selenium (optional)
-- **Quality signals:** 100+ LOC (partial read), UnderstatScraper class with headless Chrome via Selenium, JS extraction + regex fallback, rate limiting (3s), season map builder, league slug mapping.
-
 #### ⚫ `scraper/upcoming.py` — grade B · keep
 - **Does:** Fetch upcoming Serie A fixtures for prediction using football-data.co.uk CSV source.
 - **Talks to:** imported_by: none (scraped_by cli.py internally); imports: config/settings.py, config/team_names.py (normalize_team), scraper/fixtures.py (_make_match_id), storage/paths.py (PARSED_DIR), pandas, requests
@@ -338,21 +333,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imported by: advanced_player.py, advanced_player_sofascore.py, advanced_shots.py, captain_features.py, card_timing.py, fbref_features.py, sofascore_features.py. Provides functions like _safe_div(), norm_team(), build_id_bridge(), merge_side().
 - **Quality signals:** Provides core utilities (safe division, team normalization, merge logic) that are used by 7 feature files. Well-named constants like SOFASCORE_TEAM_MAP. No apparent dead code or redundancy.
 
-#### 🟢 `features/advanced_player.py` — grade B · keep
-- **Does:** Computes advanced team metrics from player-level data: Gini coefficient for squad depth, star form signals, and player contribution distributions.
-- **Talks to:** Imports: features/_utils.py, storage/paths.py. Imported by: features/build.py. Functions: _gini(), _compute_advanced_team_metrics(), _compute_star_form(), add_advanced_player_features().
-- **Quality signals:** Well-documented docstrings; implements Gini coefficient and form metrics. Handles squad depth heterogeneity. Uses shift(1) to prevent leakage. No obvious issues.
-
-#### 🟢 `features/advanced_player_sofascore.py` — grade B · keep
-- **Does:** Advanced player metrics extracted from SofaScore live data (shooting patterns, positioning distribution).
-- **Talks to:** Imports: features/_utils.py. Imported by: features/build.py.
-- **Quality signals:** Augments feature set with SofaScore-specific player data. Dependency on _utils for team normalization suggests shared logic.
-
-#### 🟢 `features/advanced_shots.py` — grade B · keep
-- **Does:** Shot-level xG analysis: shot location distribution, efficiency ratios, conversion consistency across match phases.
-- **Talks to:** Imports: features/_utils.py, storage/paths.py. Imported by: features/build.py.
-- **Quality signals:** Extracts shot distribution and efficiency; handles phase-based splits. Shift(1) prevents data leakage.
-
 #### 🟢 `features/bankroll_manager.py` — grade A · keep
 - **Does:** Betting system Phase 4.1 & 4.2: bankroll tracking with position sizing, drawdown limits, Kelly criterion stake calculation, and bet logging with P&L tracking.
 - **Talks to:** Imports: config/settings.py. Imported by: scripts/analysis/performance_dashboard.py, scripts/prediction/predict_unified.py, scripts/utils/alert_system.py, tests/test_betting_logic.py, tests/test_edge_cases.py. Classes: BankrollManager, BettingTracker. Provides backward-compat functions: calculate_kelly_stake(), calculate_value(), load_history(), get_performance_stats().
@@ -369,14 +349,9 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** Implements divergence analysis between SHARP_BOOKMAKERS (Pinnacle) and SOFT_BOOKMAKERS (market). Vig-free conversion logic. Used in 2 pipeline scripts.
 
 #### 🟢 `features/build.py` — grade A · keep
-- **Does:** Master feature engineering pipeline: orchestrates 43+ feature modules into a cohesive DataFrame, manages caching, handles feature validation and leakage detection.
-- **Talks to:** Imports from 42 feature modules (advanced_player through xi_quality) + config, scraper, storage modules. Imports also: config/leagues.py, config/managers.py, config/settings.py, scraper/odds.py, scraper/referee.py, scraper/transfermarkt.py, storage/paths.py. Imported by: cli.py, ml/data.py, scripts/models/*.py (6 files), scripts/pipeline/*.py (2 files), tests/test_integration.py. Core classes: FeaturePipeline (with 43+ Step* plugin classes), BackfillManagersPlugin, BackfillRefereesPlugin. Functions: build_features(), build_upcoming_features(), get_ml_feature_columns().
+- **Does:** The feature pipeline: 38 steps, each with a source on this machine, run in dependency order and always from scratch (no step cache); validation and column cleanup at the end. 20 sourceless steps and their 19 modules were deleted 2026-12-05 after a cell-for-cell comparison of the frame (DATA_CATALOG.md section 2 has the measured step table).
+- **Talks to:** Imports the feature modules its 38 steps call + config, scraper, storage modules. Imports also: config/leagues.py, config/managers.py, config/settings.py, scraper/odds.py, scraper/transfermarkt.py, storage/paths.py. Imported by: cli.py, ml/data.py, scripts/models/*.py (6 files), scripts/pipeline/*.py (2 files), tests/test_integration.py. Core classes: FeaturePipeline (with 43+ Step* plugin classes), BackfillManagersPlugin, BackfillRefereesPlugin. Functions: build_features(), build_upcoming_features(), get_ml_feature_columns().
 - **Quality signals:** ~2300 LOC, 43 feature modules orchestrated into plugin chain. Sophisticated caching with fingerprinting (_cache_path, _source_fingerprint, _is_cache_valid). Proper leakage prevention with validation checks. Used by 11 importers (live and tests). Clear step ordering: base team log → rolling → home_away → strength → ... → final derived features.
-
-#### 🟢 `features/captain_features.py` — grade B · keep
-- **Does:** Fantasy football captain impact: identifies key captains and their form state, team dependence on star performers.
-- **Talks to:** Imports: features/_utils.py. Imported by: features/build.py.
-- **Quality signals:** Specialized feature for captain-dependent teams; uses shared normalization utilities.
 
 #### 🟢 `features/card_timing.py` — grade B · keep
 - **Does:** Card accumulation and timing patterns: tracks yellow/red card distributions by match phase to detect refereeing trends and tactical aggression.
@@ -418,25 +393,10 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imported by: features/build.py, tests/simulator/test_european_congestion.py.
 - **Quality signals:** Specialized European competition detection; has associated test.
 
-#### 🟢 `features/fbref_features.py` — grade B · keep
-- **Does:** FBref advanced stats integration: possession-adjusted metrics, shot efficiency, defensive actions from FBref-scraped data.
-- **Talks to:** Imports: config/settings.py, config/team_names.py, features/_utils.py. Imported by: features/build.py.
-- **Quality signals:** Uses shared _utils and team_names config; integrates FBref data sources.
-
-#### 🟢 `features/first_half_splits.py` — grade B · keep
-- **Does:** First-half performance analysis: segregates first-half stats (goals, xG, pace) to capture match tempo and early dominance signals.
-- **Talks to:** Imported by: features/build.py, tests/simulator/test_first_half_splits.py.
-- **Quality signals:** Specialized first-half stats; has associated test.
-
 #### 🟢 `features/formation_analysis.py` — grade B · keep
 - **Does:** Formation and system analysis: detects team formations, computes formation stability, and formation matchup compatibility.
 - **Talks to:** Imports: config/settings.py, storage/paths.py. Imported by: features/build.py, scripts/prediction/ensemble_prediction_engine.py.
 - **Quality signals:** Formation-specific analysis; used in 2 contexts.
-
-#### 🟢 `features/gk_quality.py` — grade B · keep
-- **Does:** Goalkeeper quality rating: aggregates GK performance from historical save%, distribution, and positioning metrics.
-- **Talks to:** Imports: storage/paths.py. Imported by: features/build.py.
-- **Quality signals:** Specialized GK evaluation; reads from storage paths.
 
 #### 🟢 `features/goal_features.py` — grade A · keep
 - **Does:** Goal volume prediction features: xG totals, attack-defense mismatch, BTTS probability, Poisson analytical priors, scoring variance, and derby suppression.
@@ -463,11 +423,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imports: config/settings.py, storage/paths.py. Imported by: scripts/models/btts_corners_model.py, scripts/models/cards_model.py.
 - **Quality signals:** Used by 2 specialized models; reads from storage paths.
 
-#### 🟢 `features/lineup_xg.py` — grade B · keep
-- **Does:** Lineup-based team xG prediction: aggregates individual player xG profiles to team-level xG based on actual lineups.
-- **Talks to:** Imports: config/team_names.py. Imported by: features/build.py.
-- **Quality signals:** Specialized lineup-based xG; uses team_names config.
-
 #### 🟢 `features/manager.py` — grade A · keep
 - **Does:** Manager tenure and head-to-head features: tracks manager history, detects new appointments, computes manager vs manager historical win rates.
 - **Talks to:** Imported by: features/build.py. Functions: get_manager_h2h(), add_manager_features(). ~239 LOC.
@@ -483,25 +438,10 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imported by: features/build.py.
 - **Quality signals:** Pattern detection module; actively imported.
 
-#### 🟢 `features/missing_players.py` — grade B · keep
-- **Does:** Missing player impact: identifies unavailable players due to injury/suspension and computes aggregated absence impact.
-- **Talks to:** Imported by: features/build.py, tests/simulator/test_missing_players.py.
-- **Quality signals:** Absence tracking; has associated test.
-
 #### 🟢 `features/odds_features.py` — grade A · keep
 - **Does:** Odds-derived features: sharp-soft divergence, best-available probabilities, market-implied goal totals, line velocity (opening → closing odds movement), steam move flags.
 - **Talks to:** Imported by: features/build.py. Functions: add_odds_derived_features(). ~165 LOC.
 - **Quality signals:** Comprehensive odds feature engineering: 14+ features including sharp-soft divergence (Pinnacle - market), best probabilities (Pinnacle coalescing to market), implied goal total, odds consistency (sharp vs soft agreement), line velocity for 1X2 and O/U markets, steam move flags (>3% implied prob shift). Proper NaN-safety. Well-structured with clear feature categories. No dead code.
-
-#### 🟢 `features/player_depth.py` — grade B · keep
-- **Does:** Squad depth analysis: bench strength, positional cover, rotation patterns from squad composition.
-- **Talks to:** Imports: features/sofascore_features.py. Imported by: features/build.py.
-- **Quality signals:** Depends on sofascore_features for data; actively imported.
-
-#### 🟢 `features/player_impact.py` — grade B · keep
-- **Does:** Individual player impact on team performance: identifies high-impact players and their contribution weighting.
-- **Talks to:** Imports: storage/paths.py. Imported by: features/build.py.
-- **Quality signals:** Player-level impact assessment; reads from storage.
 
 #### 🟢 `features/player_xg_model.py` — grade A · keep
 - **Does:** Player-level xG modeling Phase 2: builds individual player xG/90 profiles, tracks recent form with exponential recency weighting, models key player absence impact.
@@ -512,11 +452,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Prediction calibration for ensemble outputs: applies post-hoc bias correction (home advantage, live adjustment, draw detection), betting strategy recommendations.
 - **Talks to:** Imports: features/draw_detection.py. Imported by: scripts/prediction/ensemble_prediction_engine.py. Classes: PredictionCalibrator, HomeAdvantageCalibrator, LiveBiasCorrector, CalibrationPipeline. Functions: get_calibration_pipeline(), list_strategies(). Constant: BETTING_STRATEGIES.
 - **Quality signals:** Sophisticated calibration pipeline: 4 calibration classes handling different bias sources. Imports draw_detection for draw probability adjustment. CalibrationPipeline orchestrates multiple calibrators. list_strategies() function suggests betting strategy recommendations. Used in ensemble_prediction_engine.
-
-#### 🟢 `features/pressing.py` — grade B · keep
-- **Does:** Pressing intensity metrics: PPDA (passes per defensive action), pressure efficiency, defensive aggression levels.
-- **Talks to:** Imports: config/settings.py. Imported by: features/build.py.
-- **Quality signals:** PPDA-based pressing metrics; uses config.
 
 #### 🟢 `features/referee.py` — grade B · keep
 - **Does:** Referee performance features: card distributions by referee, home bias indicators, VAR decision impact.
@@ -543,55 +478,25 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imported by: features/build.py, tests/simulator/test_shot_level_xg.py.
 - **Quality signals:** Shot-level analysis; has associated test.
 
-#### 🟢 `features/shot_quality.py` — grade B · keep
-- **Does:** Shot quality metrics: conversion efficiency, shot type distribution, finishing consistency.
-- **Talks to:** Imports: storage/paths.py. Imported by: features/build.py.
-- **Quality signals:** Shot quality assessment; reads from storage.
-
 #### 🟢 `features/situational_xg.py` — grade B · keep
 - **Does:** Situational xG analysis: breaks down xG by game state (score margin, phase of match, pressure level).
 - **Talks to:** Imported by: features/build.py, tests/simulator/test_situational_xg.py.
 - **Quality signals:** Situation-based xG decomposition; has associated test.
-
-#### 🟢 `features/sofascore_features.py` — grade B · keep
-- **Does:** SofaScore live data integration: real-time player ratings, match events, possession dynamics, tactical transitions.
-- **Talks to:** Imports: config/settings.py, config/team_names.py, features/_utils.py. Imported by: features/build.py, features/player_depth.py. Functions: add_sofascore_features().
-- **Quality signals:** SofaScore data integration; uses shared _utils and team_names; used in 2 contexts.
-
-#### 🟢 `features/sofascore_indices.py` — grade B · keep
-- **Does:** SofaScore derived indices: composite team strength metrics from live ratings and event data.
-- **Talks to:** Imported by: features/build.py.
-- **Quality signals:** Derived SofaScore metrics; actively imported.
 
 #### 🟢 `features/strength.py` — grade A · keep
 - **Does:** Attack/defense strength ratings (Dixon-Coles Poisson) and Elo ratings: attack_strength = team_avg_goals / league_avg_goals, with ELO_K=20, ELO_HOME_ADV=100, season reversion at 75% old + 25% mean.
 - **Talks to:** Imported by: features/build.py. Functions: add_strength_ratings(), add_elo_ratings(), _compute_elo_for_group(). Constants: ELO_K=20, ELO_HOME_ADV=100, ELO_INITIAL=1500, ELO_REVERT=0.75, ELO_PROMOTED=1400.
 - **Quality signals:** Sophisticated Elo and strength rating: attack_strength (team goals / league goals), defense_strength (team conceded / league conceded), with xG variants. Elo computation with season boundaries (new teams start at ELO_PROMOTED=1400, existing teams revert 25% toward mean). K-value adjusts early in season (K=40 for 0-5 matches, K=30 for 5-15, K=20 after). League-aware when league column present. ~187 LOC with proper edge case handling.
 
-#### 🟢 `features/substitution_features.py` — grade B · keep
-- **Does:** Substitution pattern features: rolling averages of sub count, substitution timing, and first sub minute from ledger tracking.
-- **Talks to:** Imports: config/team_names.py, scripts/utils/ledger.py. Imported by: features/build.py. Functions: _build_team_timeline(), add_substitution_features(). Constants: _LOOKBACK_N=10. ~60+ LOC shown.
-- **Quality signals:** Substitution pattern tracking: avg_subs_per_game, avg_sub_minute, avg_first_sub_minute, sub_games_tracked. Reads from JSON ledger (data/lineup_history/substitutions.json) via scripts/utils/ledger. Proper leakage prevention (only records with date < current match). Lookback window of 10 matches.
-
 #### 🟢 `features/suspensions.py` — grade B · keep
 - **Does:** Player suspensions tracking: identifies banned players and computes aggregated suspension impact.
 - **Talks to:** Imports: storage/paths.py. Imported by: features/build.py.
 - **Quality signals:** Suspension impact tracking; reads from storage.
 
-#### 🟢 `features/team_aggregates.py` — grade B · keep
-- **Does:** Team-level aggregates: cumulative season stats (total goals, wins, points) at each match boundary.
-- **Talks to:** Imports: storage/paths.py. Imported by: features/build.py.
-- **Quality signals:** Cumulative team stats; reads from storage.
-
 #### 🟢 `features/transfer_impact_analysis.py` — grade B · keep
 - **Does:** Transfer window impact: tracks squad turnover, new signing integration time, squad stability metrics.
 - **Talks to:** Imports: config/settings.py. Imported by: features/build.py.
 - **Quality signals:** Transfer-based squad change tracking; uses config.
-
-#### 🟢 `features/understat_features.py` — grade B · keep
-- **Does:** Understat data integration: shot-level analytics, team xG efficiency, defensive actions from Understat scrape.
-- **Talks to:** Imports: config/team_names.py. Imported by: features/build.py, scripts/analysis/data_quality_report.py.
-- **Quality signals:** Understat shot and xG data; used in 2 contexts.
 
 #### 🟢 `features/value_betting.py` — grade A · keep
 - **Does:** Value betting detection: Kelly criterion optimization, EV calculation, value betting pipeline for model outputs.
@@ -607,11 +512,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** xG trend analysis: rolling xG momentum, directional trends (increasing/decreasing efficiency), xG regression detection.
 - **Talks to:** Imports: config/settings.py. Imported by: features/build.py.
 - **Quality signals:** xG trend detection; uses config.
-
-#### 🟢 `features/xi_quality.py` — grade B · keep
-- **Does:** Starting XI quality assessment: lineup strength rating, player quality aggregation by position, tactical balance evaluation.
-- **Talks to:** Imported by: features/build.py.
-- **Quality signals:** XI quality assessment; actively imported.
 
 ### `ml/` — 21 files
 
@@ -1415,7 +1315,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### ⚫ `scripts/analysis/data_quality_report.py` — grade B · keep (CLEANUP_PLAN keep-list, 2026-06-01: valid standalone; reconciled 2026-09-06)
 - **Does:** Comprehensive data quality audit: checks parquet row counts, season coverage, null percentages, team name consistency, xG cross-reference (FBref vs Understat), data freshness, and feature performance monitoring.
-- **Talks to:** imports: config/settings.py (DATA_DIR, SEASONS), config/team_names.py (TEAM_NAME_MAP), features/understat_features.py, scraper/injuries.py; imported_by: none
+- **Talks to:** imports: config/settings.py (DATA_DIR, SEASONS), config/team_names.py (TEAM_NAME_MAP), scraper/injuries.py; imported_by: none
 - **Quality signals:** Thorough audit with 7 check categories (parquet files, season coverage, null %, team names, xG cross-ref, data freshness, features). Builds TEAM_NAME_VARIANTS from TEAM_NAME_MAP. Code snippet shows check_parquet_files and check_season_coverage functions with proper error handling. Fact card: dead_candidate=true, zero importers. Suggests this is a one-off diagnostic run, not integrated into pipeline
 - **Improve:** If data quality monitoring is important, either integrate checks into the pipeline as pre-flight validation or run periodically via scheduler. As-is it's a standalone audit tool that rots. Consider converting to a health_check module if periodic validation is needed
 - **⚠️ Missing connection:** Imports feature/understat_features and scraper/injuries but uses them only for checks, not feedback
@@ -1575,7 +1475,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/utils/ledger.py` — grade A · keep
 - **Does:** Persistent JSON ledger helpers for reading/writing arrays, used by betting and substitution tracking modules to maintain append-only logs.
-- **Talks to:** No imports. Imported by features/substitution_features.py, scripts/betting/fair_odds_tracker.py, scripts/betting/prop_tracker.py.
+- **Talks to:** No imports. Imported by scripts/betting/fair_odds_tracker.py, scripts/betting/prop_tracker.py.
 - **Quality signals:** 37 lines, 2 functions. Type hints (List[dict]), docstrings. Safe fallback on missing/corrupt JSON. Handles directory creation. No dead code. Used by 3 betting/feature modules.
 
 #### 🟢 `scripts/utils/logging_config.py` — grade A · keep
@@ -1595,7 +1495,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/utils/scraper_state.py` — grade A · keep
 - **Does:** Failed download tracking helper for scraper retry logic; stores and loads persistent JSON dict of failed URLs for subsequent retry attempts.
-- **Talks to:** No imports. Imported by scripts/data/scrape_sofascore.py, scripts/data/backfill_match_reports.py, scripts/data/scrape_understat_matches.py.
+- **Talks to:** No imports. Imported by scripts/data/scrape_sofascore.py, scripts/data/backfill_match_reports.py.
 - **Quality signals:** 26 lines, 2 functions. Type hints (dict), docstrings. Safe JSON fallback on corrupt/missing files. Handles directory creation. No dead code. Directly used by 3 data scrapers for fault tolerance.
 
 #### 🔧 `scripts/utils/squad_maintenance.py` — grade B · keep

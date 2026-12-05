@@ -255,7 +255,7 @@ def test_no_fresher_source_replaces_a_value_the_pipeline_row_has(monkeypatch, tm
 
 
 def test_build_upcoming_features_returns_only_the_fixture_rows(monkeypatch):
-    """Exercises the whole function with the 58-step pipeline stubbed out —
+    """Exercises the whole function with the feature pipeline stubbed out —
     the tail that selects fixture rows out of the combined frame once referenced
     a name that no longer existed (caught by ruff after a green suite)."""
     calls = {}

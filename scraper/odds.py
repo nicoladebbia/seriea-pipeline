@@ -300,9 +300,13 @@ def merge_odds_with_matches(matches: pd.DataFrame, odds: pd.DataFrame) -> pd.Dat
         matches["match_date"], errors="coerce"
     ).dt.date.astype(str)
 
-    # Select odds columns that exist
-    available_odds = [c for c in ODDS_COLUMNS if c in odds.columns
-                      and c not in ("Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG", "FTR")]
+    # Select odds columns that exist. sorted(): ODDS_COLUMNS is a set, and its
+    # iteration order changes with every process, so two builds of the same
+    # inputs wrote the same 52 columns in two different orders (found
+    # 2026-12-05 comparing two frames cell for cell). Nothing reads the frame
+    # by position, but the copy-dedup keeps the EARLIER of two equal columns.
+    available_odds = sorted(c for c in ODDS_COLUMNS if c in odds.columns
+                            and c not in ("Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG", "FTR"))
     odds_subset = odds[["home_team_norm", "away_team_norm", "match_date_norm"] + available_odds].copy()
     odds_subset = odds_subset.rename(columns={c: f"odds_{c}" for c in available_odds})
 

@@ -82,12 +82,6 @@ ALLOWED = {
     ("scripts/betting/betting_unified.py", "module-level league list PREDICTION_FILES"): (
         "file -> league registry; both readers iterate active_prediction_files()"
     ),
-    ("features/first_half_splits.py", "module-level league list SOFASCORE_MATCHES_DIRS"): (
-        "walks match JSONs already on disk; fetches nothing"
-    ),
-    ("features/missing_players.py", "module-level league list SOFASCORE_MATCHES_DIRS"): (
-        "walks match JSONs already on disk; fetches nothing"
-    ),
     ("config/leagues.py", "loop over the whole league registry LEAGUE_REGISTRY in <module>"): (
         "builds the league name -> matchweeks lookup table"
     ),

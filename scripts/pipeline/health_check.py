@@ -458,40 +458,16 @@ def check_data_quality() -> Dict:
             df = pd.read_parquet(features_path)
             row_count = len(df)
 
-            # Known-sparse column families: advanced-event rollups only exist
-            # post-2017, so computing NaN rate over full history is misleading.
-            # Exclude from both the avg-NaN and the sparse-col check.
+            # Known-sparse column families: computing a NaN rate over the full
+            # history is misleading for them. Pruned 2026-12-05 to the families
+            # the frame still carries: the FBref / Sofascore rollups listed here
+            # before (adv_roll5, tagg_roll5, gk_roll5, fh, squad rotation, key
+            # players, cards / corners rolls) left with their steps.
             SPARSE_PREFIXES = (
-                "adv_roll5_", "home_adv_roll5_", "away_adv_roll5_",
-                "tagg_roll5_", "home_tagg_roll5_", "away_tagg_roll5_",
-                # Squad-rotation / lineup-availability features: only populated for
-                # matches with confirmed lineup data (recent seasons only). Across
-                # 20 seasons of history they read >90% NaN by design.
-                "home_squad_rotation", "away_squad_rotation",
-                "home_key_players", "away_key_players",
-                "home_top_scorer", "away_top_scorer",
-                "squad_disruption", "suspended_count",
-                # Cards/corners rollups: FBref stopped populating these post-Feb 2026
-                # and pre-2017 data lacks them. Per-league feature build handles it;
-                # the combined parquet is sparse by construction.
-                "home_cards", "away_cards", "home_corners_roll",
-                "away_corners_roll", "home_yellow_cards_roll",
-                "away_yellow_cards_roll",
-                # First-half rollups: only populated for matches with Sofascore
-                # half-by-half stats (recent seasons / specific leagues). >90% NaN
-                # across full history by design.
-                "home_fh_", "away_fh_",
                 # xG-share-by-zone rollups (open-play, penalty, counter, set-piece):
-                # only populated for Sofascore-shotmap matches (post-2017). Sparse
-                # by design across the full historical window.
+                # only populated for matches with shot coordinates (2013-14 on).
                 "home_xg_share_", "away_xg_share_",
                 "home_xg_conceded_share_", "away_xg_conceded_share_",
-                # Goalkeeper rollups: FBref GK tables only exist from 2024-25.
-                # Measured 2026-08-24 on features_serie_a: 100% NaN for every
-                # season through 2023-24, then 12.5% (2024-25) and 0.5%
-                # (2025-26). Sparse across full history by construction, not a
-                # regression — the underlying data did not exist.
-                "home_gk_roll5_", "away_gk_roll5_",
             )
             dense_cols = [c for c in df.columns if not c.startswith(SPARSE_PREFIXES)]
             nan_rate = float(df[dense_cols].isna().mean().mean()) if dense_cols else 0.0
@@ -655,56 +631,6 @@ def check_data_quality() -> Dict:
             }
     except Exception as e:
         checks["feature_id_keying"] = {"status": "ERROR", "error": str(e)}
-
-    # --- Parsed-input keying guard -------------------------------------------
-    # feature_id_keying above is BLIND to this class: feature-table ids come from
-    # matches.parquet so they are always canonical, yet the per-player parsed
-    # inputs can be hash-keyed and silently drop out of the canonical join that
-    # builds those features. That is exactly what happened 2026-07-17 —
-    # player_stats + goalkeeper_stats were 100% FBref-hash-keyed for the current
-    # season, so player_impact / team_aggregates / advanced_player / gk_quality
-    # went null for the whole season with NO loud signal. This guard reads the
-    # inputs directly and classifies by membership in matches.parquet (ground
-    # truth), NEVER by id shape (an FBref hash can be all-digits).
-    try:
-        import pandas as pd
-        matches_path = DATA_DIR / "parsed" / "matches.parquet"
-        if matches_path.exists():
-            mdf = pd.read_parquet(matches_path, columns=["match_id", "season"])
-            cur = str(mdf["season"].dropna().astype(str).max())
-            canon = set(mdf.loc[mdf["season"] == cur, "match_id"].astype(str))
-            per_file = {}
-            issues = []
-            levels = []
-            for fname in ("player_stats.parquet", "goalkeeper_stats.parquet"):
-                fpath = DATA_DIR / "parsed" / fname
-                if not fpath.exists():
-                    continue
-                pdf = pd.read_parquet(fpath, columns=["match_id", "season"])
-                ids = set(pdf.loc[pdf["season"] == cur, "match_id"].astype(str))
-                if not ids:
-                    continue
-                orphans = ids - canon
-                per_file[fname] = {"current_ids": len(ids), "orphan_ids": len(orphans)}
-                if orphans:
-                    # >1 matchweek mis-keyed = the writer regressed to html_path.stem
-                    # (FBref {hash}.html); the whole current season joins to nothing.
-                    lvl = "CRITICAL" if len(orphans) > 10 else "WARNING"
-                    levels.append(lvl)
-                    issues.append(
-                        f"{fname}: {len(orphans)}/{len(ids)} current-season match_id(s) "
-                        f"absent from matches.parquet — hash-keyed input, canonical joins "
-                        f"(player_impact/gk_quality/team_aggregates) silently empty: "
-                        f"{', '.join(sorted(orphans)[:3])}"
-                    )
-            checks["parsed_input_keying"] = {
-                "status": "CRITICAL" if "CRITICAL" in levels else ("WARNING" if levels else "OK"),
-                "current_season": cur,
-                "per_file": per_file,
-                "issues": issues,
-            }
-    except Exception as e:
-        checks["parsed_input_keying"] = {"status": "ERROR", "error": str(e)}
 
     # Check predictions probability sums
     preds_path = DATA_DIR / "upcoming" / "predictions.json"

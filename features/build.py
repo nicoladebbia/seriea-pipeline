@@ -1,19 +1,16 @@
 """Assemble the final ML-ready feature table.
 
-Plugin-based architecture with intermediate caching.
+One FeaturePlugin per step, run in dependency order, always from scratch
+(``_create_pipeline`` is the list). Every step reads a table this machine can
+still fill: the match record (ESPN), the football-data.co.uk odds spine,
+Transfermarkt, the weather archive, the stadium table.
 
-Orchestrates all feature modules (37 steps) via FeaturePlugin subclasses:
-  1-8. Team match log, rolling, home/away, xG trends, strength, rest, momentum, derived
-  9-20. Match-level features: H2H, Elo, player, referee, aggregates, GK, shots,
-        advanced player, advanced shots, Understat, FBref
-  21-26. League position, manager (with H2H), congestion, suspensions, formations, derived
-  27-31. League-draw, venue, weather, odds, market data
-  32. Injury impact features (positional weighting, chemistry disruption)
-  33. PPDA/pressing intensity features (Understat)
-  34. Manager H2H features (computed in step 22)
-  35. January window + transfer impact features
-  36. Interaction features (cross weak x strong signals)
-  37. Contextual features (kickoff time, day of week, season phase, travel-rest)
+A step with no source is not registered. Until 2026-12-05 the build ran 58
+steps, 20 of which read FBref, Understat, worldfootball or Sofascore files
+that no longer exist: they added no column that reached the frame and wrote 23
+warnings into every build log, the same 23 each time. They are deleted with
+their modules (the frame was compared cell for cell before and after). A step
+comes back with its source, measured, never as a placeholder.
 """
 
 from __future__ import annotations
@@ -30,46 +27,19 @@ import pandas as pd
 
 from config.leagues import get_derbies, get_matchweeks
 from config.settings import DATA_DIR, unique_tmp_path
-from features.advanced_player import add_advanced_player_features
-from features.advanced_shots import add_advanced_shot_features
 from features.base import STAT_COLUMNS, build_team_match_log
 from features.congestion import add_congestion_features
 from features.derived import add_derived_features, add_match_level_derived
 from features.enhanced_momentum import add_momentum_features
-from features.gk_quality import add_gk_quality_features
 from features.h2h import add_h2h_features
 from features.home_away import add_home_away_features
 from features.league_position import add_league_position_features
 from features.manager import add_manager_features
-from features.player_impact import add_player_impact_features
 from features.referee import add_referee_features
 from features.rest_days import add_rest_days, pivot_rest_to_match
 from features.rolling import add_rolling_features, add_rolling_variance_features
-from features.shot_quality import add_shot_quality_features
 from features.strength import add_elo_ratings, add_strength_ratings
-from features.team_aggregates import add_team_aggregate_features
 from features.xg_trends import add_xg_trends
-
-try:
-    from features.player_depth import add_player_depth_features
-
-    HAS_PLAYER_DEPTH = True
-except ImportError:
-    HAS_PLAYER_DEPTH = False
-
-try:
-    from features.lineup_xg import add_lineup_xg_features
-
-    HAS_LINEUP_XG = True
-except ImportError:
-    HAS_LINEUP_XG = False
-
-try:
-    from features.xi_quality import add_xi_quality_features
-
-    HAS_XI_QUALITY = True
-except ImportError:
-    HAS_XI_QUALITY = False
 
 try:
     from features.match_patterns import add_match_pattern_features
@@ -84,13 +54,6 @@ try:
     HAS_CREATIVE_FACTORS = True
 except ImportError:
     HAS_CREATIVE_FACTORS = False
-
-try:
-    from features.captain_features import add_captain_features
-
-    HAS_CAPTAIN_FEATURES = True
-except ImportError:
-    HAS_CAPTAIN_FEATURES = False
 
 try:
     from features.card_timing import add_card_timing_features
@@ -114,13 +77,6 @@ except ImportError:
     HAS_FORMATIONS = False
 
 try:
-    from features.pressing import add_ppda_features
-
-    HAS_PRESSING = True
-except ImportError:
-    HAS_PRESSING = False
-
-try:
     from features.transfer_impact_analysis import add_transfer_impact_features
 
     HAS_TRANSFER_IMPACT = True
@@ -133,27 +89,6 @@ try:
     HAS_ODDS_FEATURES = True
 except ImportError:
     HAS_ODDS_FEATURES = False
-from features.fbref_features import add_fbref_features
-from features.understat_features import add_understat_features, add_understat_rolling_features
-
-try:
-    from features.sofascore_features import add_sofascore_features
-
-    HAS_SOFASCORE = True
-except ImportError:
-    HAS_SOFASCORE = False
-try:
-    from features.sofascore_indices import compute_sofascore_indices
-
-    HAS_SOFASCORE_INDICES = True
-except ImportError:
-    HAS_SOFASCORE_INDICES = False
-try:
-    from features.substitution_features import add_substitution_features
-
-    HAS_SUBSTITUTION = True
-except ImportError:
-    HAS_SUBSTITUTION = False
 
 # Phase 0b plugins (simulator prerequisites)
 try:
@@ -168,18 +103,6 @@ try:
     HAS_SITUATIONAL_XG = True
 except ImportError:
     HAS_SITUATIONAL_XG = False
-try:
-    from features.missing_players import add_missing_players_features
-
-    HAS_MISSING_PLAYERS = True
-except ImportError:
-    HAS_MISSING_PLAYERS = False
-try:
-    from features.first_half_splits import add_first_half_splits_features
-
-    HAS_FIRST_HALF_SPLITS = True
-except ImportError:
-    HAS_FIRST_HALF_SPLITS = False
 try:
     from features.espn_features import add_espn_features
 
@@ -348,7 +271,7 @@ class FeaturePipeline:
 
 
 # ────────────────────────────────────────────────────────────────────────────
-#  Plugin Implementations — Steps 1-37
+#  Plugin Implementations
 # ────────────────────────────────────────────────────────────────────────────
 
 
@@ -367,27 +290,12 @@ class BackfillManagersPlugin(FeaturePlugin):
         return state
 
 
-class BackfillRefereesPlugin(FeaturePlugin):
-    """Pre-step: Backfill referee names from scraped worldfootball.net data."""
-
-    name = "backfill_referees"
-    version = "1.0"
-    dependencies = ["backfill_managers"]
-    non_critical = False
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        from scraper.referee import merge_referee_with_matches
-
-        state.matches = merge_referee_with_matches(state.matches)
-        return state
-
-
 class Step01TeamMatchLog(FeaturePlugin):
     """Step 1: Build team match log from matches."""
 
     name = "team_match_log"
     version = "1.0"
-    dependencies = ["backfill_managers", "backfill_referees"]
+    dependencies = ["backfill_managers"]
     non_critical = False
 
     def apply(self, state: FeatureState) -> FeatureState:
@@ -526,28 +434,12 @@ class Step11Elo(FeaturePlugin):
         return state
 
 
-class Step12PlayerImpact(FeaturePlugin):
-    """Step 12: Player impact features."""
-
-    name = "player_impact"
-    version = "1.0"
-    dependencies = ["elo_ratings"]
-    non_critical = False
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        _cols_before = set(state.feature_df.columns)
-        state.feature_df = add_player_impact_features(state.feature_df)
-        _new_cols = set(state.feature_df.columns) - _cols_before
-        log.info("  -> Player impact: added %d columns", len(_new_cols))
-        return state
-
-
 class Step13Referee(FeaturePlugin):
     """Step 13: Referee tendency features."""
 
     name = "referee"
     version = "1.0"
-    dependencies = ["player_impact"]
+    dependencies = ["elo_ratings"]
     data_inputs = [
         "data/external/sofascore/all_shots_with_xg.parquet",
         "data/external/sofascore/all_shots_with_xg_premier_league.parquet",
@@ -560,333 +452,12 @@ class Step13Referee(FeaturePlugin):
         return state
 
 
-class Step14TeamAggregates(FeaturePlugin):
-    """Step 14: Team-level aggregated player stats."""
-
-    name = "team_aggregates"
-    version = "1.0"
-    dependencies = ["referee"]
-    non_critical = False
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        _cols_before = set(state.feature_df.columns)
-        state.feature_df = add_team_aggregate_features(state.feature_df)
-        _new_cols = set(state.feature_df.columns) - _cols_before
-        log.info("  -> Team aggregates: added %d columns", len(_new_cols))
-        return state
-
-
-class Step15GkQuality(FeaturePlugin):
-    """Step 15: GK quality features."""
-
-    name = "gk_quality"
-    version = "1.0"
-    dependencies = ["team_aggregates"]
-    non_critical = False
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        state.feature_df = add_gk_quality_features(state.feature_df)
-        return state
-
-
-class Step16ShotQuality(FeaturePlugin):
-    """Step 16: Shot quality features."""
-
-    name = "shot_quality"
-    version = "1.0"
-    dependencies = ["gk_quality"]
-    non_critical = False
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        state.feature_df = add_shot_quality_features(state.feature_df)
-        return state
-
-
-class Step17AdvancedPlayer(FeaturePlugin):
-    """Step 17: Advanced player-level ratio & dependency features."""
-
-    name = "advanced_player"
-    version = "1.1"  # 2026-04-28: league-aware routing for EPL player_stats
-    dependencies = ["shot_quality"]
-    data_inputs = [
-        "data/parsed/player_stats.parquet",
-        "data/parsed/player_stats_epl.parquet",
-        "data/external/sofascore/player_match_stats.parquet",
-        "data/external/sofascore/player_match_stats_premier_league.parquet",
-    ]
-    non_critical = False
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        _cols_before = set(state.feature_df.columns)
-        state.feature_df = add_advanced_player_features(state.feature_df, league=state.league)
-        _new_cols = set(state.feature_df.columns) - _cols_before
-        log.info("  -> Advanced player: added %d columns", len(_new_cols))
-        return state
-
-
-class Step17bAdvancedPlayerSofascore(FeaturePlugin):
-    """Step 17b: Sofascore-based advanced player features (primarily for EPL).
-
-    Mirrors Step17AdvancedPlayer but uses Sofascore's 80-col schema instead
-    of FBref's 141-col schema. Designed for EPL where FBref serves only
-    summary tables (no rich passing/possession/defense detail). Adds ~25
-    rolling metrics × home/away + differentials = ~75 new features per
-    league. Non-critical: skipped if Sofascore data missing.
-    """
-
-    name = "advanced_player_sofascore"
-    version = "1.0"  # 2026-04-28
-    dependencies = ["advanced_player"]
-    data_inputs = [
-        "data/external/sofascore/player_match_stats.parquet",
-        "data/external/sofascore/player_match_stats_premier_league.parquet",
-    ]
-    non_critical = True
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        try:
-            from features.advanced_player_sofascore import add_advanced_player_sofascore_features
-        except ImportError:
-            log.warning("advanced_player_sofascore module not available; skipping")
-            return state
-        _cols_before = set(state.feature_df.columns)
-        state.feature_df = add_advanced_player_sofascore_features(state.feature_df, league=state.league)
-        _new_cols = set(state.feature_df.columns) - _cols_before
-        log.info("  -> Sofascore advanced player: added %d columns", len(_new_cols))
-        return state
-
-
-class Step18AdvancedShots(FeaturePlugin):
-    """Step 18: Advanced shot creation chain & finishing features."""
-
-    name = "advanced_shots"
-    version = "1.0"
-    dependencies = ["advanced_player"]
-    data_inputs = [
-        "data/external/sofascore/shotmap_stats.parquet",
-        "data/external/sofascore/shotmap_stats_premier_league.parquet",
-    ]
-    non_critical = False
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        state.feature_df = add_advanced_shot_features(state.feature_df)
-        return state
-
-
-class Step19UnderstatXg(FeaturePlugin):
-    """Step 19: Understat xG features (reliable historical xG from 2014+)."""
-
-    name = "understat_xg"
-    version = "1.0"
-    dependencies = ["advanced_shots"]
-    data_inputs = [
-        "data/external/understat/serie_a_matches.parquet",
-        "data/external/understat/serie_a_shots.parquet",
-        "data/external/understat/premier_league_matches.parquet",
-        "data/external/understat/premier_league_shots.parquet",
-    ]
-    non_critical = False
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        df = state.feature_df
-        _xg_cols_before = set(c for c in df.columns if "xg" in c.lower())
-        df = add_understat_features(df)
-        df = add_understat_rolling_features(df)
-        _xg_cols_after = set(c for c in df.columns if "xg" in c.lower())
-        new_xg_cols = _xg_cols_after - _xg_cols_before
-        if new_xg_cols:
-            # sorted() — a set's iteration order varies per run, and different
-            # xG columns have different NaN patterns (measured: 459 rows flipped
-            # each way between two otherwise-identical rebuilds).
-            sample_col = sorted(new_xg_cols)[0]
-            df["has_xg_data"] = df[sample_col].notna().astype(int)
-            log.info("Added has_xg_data flag (%d rows with xG data)", df["has_xg_data"].sum())
-        else:
-            df["has_xg_data"] = 0
-            log.info("Added has_xg_data flag (no Understat xG columns found)")
-        state.feature_df = df
-        return state
-
-
-def _player_table_lacks(*columns: str) -> list[str]:
-    """Columns of ``columns`` the player table on disk does not carry.
-
-    The four steps below were written against Sofascore's 80-column player
-    vocabulary (ratings, passes, duels, carries). The table is now built from
-    ESPN (``scripts/data/build_espn_record.py``), which records 14 stats per
-    player and no rating. Until 2026-12-04 these steps met that table with a
-    KeyError caught as "failed (non-critical)" on every build, a warning that
-    said nothing about why. They now say what is missing and step aside;
-    ``espn_record`` (step 44) is the player/team step for this table. An
-    absent file answers [] so each step keeps its own missing-file message.
-    """
-    path = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
-    if not path.exists():
-        return []
-    try:
-        import pyarrow.parquet as pq
-
-        present = set(pq.read_schema(path).names)
-    except Exception:  # unreadable schema: let the step itself report it
-        return []
-    return [c for c in columns if c not in present]
-
-
-class Step19bSofascore(FeaturePlugin):
-    """Step 19b: Sofascore per-match player features (rolling xG, xA, etc.)."""
-
-    name = "sofascore"
-    version = "1.0"
-    dependencies = ["understat_xg"]
-    data_inputs = [
-        "data/external/sofascore/player_match_stats.parquet",
-        "data/external/sofascore/player_match_stats_premier_league.parquet",
-        "data/external/sofascore/match_team_stats.parquet",
-        "data/external/sofascore/team_stats_premier_league.parquet",
-        "data/external/sofascore/shotmap_stats.parquet",
-        "data/external/sofascore/shotmap_stats_premier_league.parquet",
-    ]
-    non_critical = True
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        if not HAS_SOFASCORE:
-            log.info("Skipping Sofascore features (module not available)")
-            return state
-        _lacks = _player_table_lacks("rating", "accurate_passes")
-        if _lacks:
-            log.info(
-                "Skipping Sofascore features: the player table has no %s (not a Sofascore-sourced table)",
-                ", ".join(_lacks),
-            )
-            return state
-        _cols_before = len(state.feature_df.columns)
-        state.feature_df = add_sofascore_features(state.feature_df)
-        _cols_after = len(state.feature_df.columns)
-        log.info("  Sofascore added %d new columns", _cols_after - _cols_before)
-        return state
-
-
-class Step19b2SofascoreIndices(FeaturePlugin):
-    """Step 19b2: Sofascore domain composite indices (rank-based aggregation)."""
-
-    name = "sofascore_indices"
-    version = "1.0"
-    dependencies = ["sofascore"]
-    data_inputs = [
-        "data/external/sofascore/player_match_stats.parquet",
-        "data/external/sofascore/player_match_stats_premier_league.parquet",
-    ]
-    non_critical = True
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        if not (HAS_SOFASCORE and HAS_SOFASCORE_INDICES):
-            log.info("Skipping Sofascore indices (dependencies not available)")
-            return state
-        _cols_before = len(state.feature_df.columns)
-        state.feature_df = compute_sofascore_indices(state.feature_df)
-        log.info("  Sofascore indices added %d new columns", len(state.feature_df.columns) - _cols_before)
-        return state
-
-
-class Step19cPlayerDepth(FeaturePlugin):
-    """Step 19c: Tier 6 player depth features (variance, dependency, fatigue, chemistry)."""
-
-    name = "player_depth"
-    version = "1.0"
-    dependencies = ["sofascore"]
-    data_inputs = [
-        "data/external/sofascore/player_match_stats.parquet",
-        "data/external/sofascore/player_match_stats_premier_league.parquet",
-    ]
-    non_critical = True
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        if not (HAS_PLAYER_DEPTH and HAS_SOFASCORE):
-            log.info("Skipping player depth features (dependencies not available)")
-            return state
-        _lacks = _player_table_lacks("rating")
-        if _lacks:
-            log.info(
-                "Skipping player depth features: the player table has no %s (not a Sofascore-sourced table)",
-                ", ".join(_lacks),
-            )
-            return state
-        _cols_before = len(state.feature_df.columns)
-        state.feature_df = add_player_depth_features(state.feature_df)
-        log.info("  Player depth added %d new columns", len(state.feature_df.columns) - _cols_before)
-        return state
-
-
-class Step19c2LineupXg(FeaturePlugin):
-    """Step 19c2: Historical lineup xG reconstruction (Sofascore + Understat)."""
-
-    name = "lineup_xg"
-    version = "1.2"  # 2026-09-05: Understat proxy joins the PREVIOUS complete season
-    dependencies = ["player_depth"]
-    data_inputs = [
-        "data/external/sofascore/player_match_stats.parquet",
-        "data/external/sofascore/player_match_stats_premier_league.parquet",
-        "data/external/understat/serie_a_shots.parquet",
-        "data/external/understat/premier_league_shots.parquet",
-    ]
-    non_critical = True
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        if not HAS_LINEUP_XG:
-            log.info("Skipping lineup xG features (module not available)")
-            return state
-        _lacks = _player_table_lacks("rating")
-        if _lacks:
-            log.info(
-                "Skipping lineup xG features: the player table has no %s (not a Sofascore-sourced table)",
-                ", ".join(_lacks),
-            )
-            return state
-        _cols_before = len(state.feature_df.columns)
-        state.feature_df = add_lineup_xg_features(state.feature_df, league=state.league)
-        log.info("  Lineup xG added %d new columns", len(state.feature_df.columns) - _cols_before)
-        return state
-
-
-class Step19c3XiQuality(FeaturePlugin):
-    """Step 19c3: Pre-match starting XI quality (Phase 3a, 2026-04-24).
-
-    Features from announced starters' prior-match history only — no current-match
-    stats. See features/xi_quality.py leakage spec.
-    """
-
-    name = "xi_quality"
-    version = "1.0"
-    dependencies = ["lineup_xg"]
-    data_inputs = [
-        "data/external/sofascore/player_match_stats.parquet",
-        "data/external/sofascore/player_match_stats_premier_league.parquet",
-    ]
-    non_critical = True
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        if not HAS_XI_QUALITY:
-            log.info("Skipping xi_quality features (module not available)")
-            return state
-        _lacks = _player_table_lacks("rating")
-        if _lacks:
-            log.info(
-                "Skipping xi_quality features: the player table has no %s (not a Sofascore-sourced table)",
-                ", ".join(_lacks),
-            )
-            return state
-        _cols_before = len(state.feature_df.columns)
-        state.feature_df = add_xi_quality_features(state.feature_df, league=state.league)
-        log.info("  XI quality added %d new columns", len(state.feature_df.columns) - _cols_before)
-        return state
-
-
 class Step19dMatchPatterns(FeaturePlugin):
     """Step 19d: Tier 7-9 match pattern features (H2H, comeback, late goals, set pieces)."""
 
     name = "match_patterns"
     version = "1.0"
-    dependencies = ["player_depth"]
+    dependencies = ["referee"]
     data_inputs = [
         "data/external/sofascore/all_shots_with_xg.parquet",
         "data/external/sofascore/all_shots_with_xg_premier_league.parquet",
@@ -921,30 +492,12 @@ class Step19eCreativeFactors(FeaturePlugin):
         return state
 
 
-class Step19fCaptain(FeaturePlugin):
-    """Step 19f: Captain features (captain played, consistency, win rate effect)."""
-
-    name = "captain_features"
-    version = "1.0"
-    dependencies = ["creative_factors"]
-    non_critical = True
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        if not HAS_CAPTAIN_FEATURES:
-            log.info("Skipping captain features (module not available)")
-            return state
-        _cols_before = len(state.feature_df.columns)
-        state.feature_df = add_captain_features(state.feature_df)
-        log.info("  Captain features added %d new columns", len(state.feature_df.columns) - _cols_before)
-        return state
-
-
 class Step19gCardTiming(FeaturePlugin):
     """Step 19g: Card/goal timing features (actual minute-level patterns)."""
 
     name = "card_timing"
     version = "1.0"
-    dependencies = ["captain_features"]
+    dependencies = ["creative_factors"]
     data_inputs = [
         "data/external/sofascore/player_match_stats.parquet",
     ]
@@ -960,25 +513,12 @@ class Step19gCardTiming(FeaturePlugin):
         return state
 
 
-class Step20Fbref(FeaturePlugin):
-    """Step 20: FBref team aggregated stats (shooting, passing, defense, etc.)."""
-
-    name = "fbref"
-    version = "1.0"
-    dependencies = ["card_timing"]
-    non_critical = False
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        state.feature_df = add_fbref_features(state.feature_df)
-        return state
-
-
 class Step21LeaguePosition(FeaturePlugin):
     """Step 21: League position & motivation."""
 
     name = "league_position"
     version = "1.0"
-    dependencies = ["fbref"]
+    dependencies = ["card_timing"]
     non_critical = False
 
     def apply(self, state: FeatureState) -> FeatureState:
@@ -1026,7 +566,7 @@ class Step23Congestion(FeaturePlugin):
 
 
 class Step24Suspensions(FeaturePlugin):
-    """Step 24: Suspension features (yellow card accumulation, at-risk players)."""
+    """Step 24: season-to-date yellow cards per club, before each match."""
 
     name = "suspensions"
     version = "1.0"
@@ -1191,41 +731,12 @@ class Step31MarketData(FeaturePlugin):
 # match day when that archive spans enough played matches to be measured.
 
 
-class Step33PPDA(FeaturePlugin):
-    """Step 33: PPDA / pressing features."""
-
-    name = "ppda"
-    version = "1.0"
-    dependencies = ["market_data"]
-    non_critical = True
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        if not HAS_PRESSING:
-            log.info("Skipping PPDA features (module not available)")
-            return state
-        state.feature_df = add_ppda_features(state.feature_df)
-        return state
-
-
-class Step34ManagerH2HNoop(FeaturePlugin):
-    """Step 34: Manager H2H features (already computed in Step 22)."""
-
-    name = "manager_h2h_noop"
-    version = "1.0"
-    dependencies = ["ppda"]
-    non_critical = False
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        log.info("Manager H2H features (computed in Step 22)")
-        return state
-
-
 class Step35TransferImpact(FeaturePlugin):
     """Step 35: January window + transfer impact features."""
 
     name = "transfer_impact"
     version = "1.0"
-    dependencies = ["manager_h2h_noop"]
+    dependencies = ["market_data"]
     non_critical = True
 
     def apply(self, state: FeatureState) -> FeatureState:
@@ -1262,33 +773,8 @@ class Step37Contextual(FeaturePlugin):
         return state
 
 
-class Step38SubstitutionPatterns(FeaturePlugin):
-    """Step 38: Substitution pattern features (avg subs/game, avg sub minute, first sub minute).
-
-    Coverage is 0% for historical rows and will increase as live matchday
-    data accumulates in data/lineup_history/substitutions.json.
-    non_critical=True so a missing ledger never breaks the pipeline.
-    """
-
-    name = "substitution_patterns"
-    version = "1.0"
-    dependencies = ["contextual"]
-    non_critical = True
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        if not HAS_SUBSTITUTION:
-            log.info("Skipping substitution pattern features (module not available)")
-            return state
-        state.feature_df = add_substitution_features(state.feature_df)
-        return state
-
-
 # ────────────────────────────────────────────────────────────────────────────
-#  Phase 0b plugins — simulator prerequisites (steps 39-43)
-#
-#  All are non_critical: missing input data logs a warning, doesn't break the
-#  build. This keeps the historical pipeline healthy while new features
-#  incrementally fill in.
+#  Shot-level xG, European fixtures and the ESPN record block
 # ────────────────────────────────────────────────────────────────────────────
 
 
@@ -1330,50 +816,6 @@ class Step40SituationalXg(FeaturePlugin):
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_situational_xg_features(state.feature_df)
         log.info("  Step 40 (situational_xg) added %d new columns", len(state.feature_df.columns) - _cols_before)
-        return state
-
-
-class Step41MissingPlayers(FeaturePlugin):
-    """Step 41: Match-time missing players from Sofascore raw JSON `missing_players` arrays."""
-
-    name = "missing_players_match_time"
-    version = "1.0"
-    dependencies = []
-    data_inputs = [
-        "data/external/sofascore/player_match_stats.parquet",
-        "data/parsed/match_id_mapping.parquet",
-    ]
-    non_critical = True
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        if not HAS_MISSING_PLAYERS:
-            log.info("Skipping match-time missing players (module not available)")
-            return state
-        _cols_before = len(state.feature_df.columns)
-        state.feature_df = add_missing_players_features(state.feature_df)
-        log.info("  Step 41 (missing_players) added %d new columns", len(state.feature_df.columns) - _cols_before)
-        return state
-
-
-class Step42FirstHalfSplits(FeaturePlugin):
-    """Step 42: First-half / second-half stat splits from Sofascore team_stats periods."""
-
-    name = "first_half_splits"
-    version = "1.0"
-    dependencies = []
-    data_inputs = [
-        "data/external/sofascore/match_team_stats.parquet",
-        "data/parsed/match_id_mapping.parquet",
-    ]
-    non_critical = True
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        if not HAS_FIRST_HALF_SPLITS:
-            log.info("Skipping first-half splits (module not available)")
-            return state
-        _cols_before = len(state.feature_df.columns)
-        state.feature_df = add_first_half_splits_features(state.feature_df)
-        log.info("  Step 42 (first_half_splits) added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
@@ -1427,11 +869,10 @@ def _create_pipeline(league: str | None = None) -> FeaturePipeline:
     """Create the feature pipeline and register all step plugins."""
     pipeline = FeaturePipeline(league=league)
 
-    # Pre-steps
+    # Pre-step
     pipeline.register(BackfillManagersPlugin())
-    pipeline.register(BackfillRefereesPlugin())
 
-    # Steps 1-8: team-level
+    # Team-level
     pipeline.register(Step01TeamMatchLog())
     pipeline.register(Step02RollingStats())
     pipeline.register(Step03HomeAwaySplits())
@@ -1441,38 +882,18 @@ def _create_pipeline(league: str | None = None) -> FeaturePipeline:
     pipeline.register(Step07MomentumStreaks())
     pipeline.register(Step08DerivedTeamFeatures())
 
-    # Step 9: pivot
+    # Pivot to one row per match
     pipeline.register(Step09PivotToMatchLevel())
 
-    # Steps 10-20: match-level core features
+    # Match-level core features
     pipeline.register(Step10H2H())
     pipeline.register(Step11Elo())
-    pipeline.register(Step12PlayerImpact())
     pipeline.register(Step13Referee())
-    pipeline.register(Step14TeamAggregates())
-    pipeline.register(Step15GkQuality())
-    pipeline.register(Step16ShotQuality())
-    pipeline.register(Step17AdvancedPlayer())
-    # NOTE: Step17bAdvancedPlayerSofascore was registered 2026-04-28 but
-    # column-cleanup correctly identified its 87 outputs as duplicates of
-    # existing ss_roll_ features from the `sofascore` plugin (which is already
-    # league-aware and produces 270 rolling features for EPL at 99.6% fill on
-    # recent seasons). The new plugin is redundant. UNREGISTERED.
-    # Module kept at features/advanced_player_sofascore.py as reference.
-    pipeline.register(Step18AdvancedShots())
-    pipeline.register(Step19UnderstatXg())
-    pipeline.register(Step19bSofascore())
-    pipeline.register(Step19b2SofascoreIndices())
-    pipeline.register(Step19cPlayerDepth())
-    pipeline.register(Step19c2LineupXg())
-    pipeline.register(Step19c3XiQuality())
     pipeline.register(Step19dMatchPatterns())
     pipeline.register(Step19eCreativeFactors())
-    pipeline.register(Step19fCaptain())
     pipeline.register(Step19gCardTiming())
-    pipeline.register(Step20Fbref())
 
-    # Steps 21-26: league context + manager + formations + derived
+    # League context, manager, formations, derived
     pipeline.register(Step21LeaguePosition())
     pipeline.register(Step21bLeaguePositionContext())
     pipeline.register(Step22Manager())
@@ -1483,7 +904,7 @@ def _create_pipeline(league: str | None = None) -> FeaturePipeline:
     pipeline.register(Step26bDerby())
     pipeline.register(Step26cGoalFeatures())
 
-    # Steps 27-31: external data
+    # External data
     pipeline.register(Step27LeagueDrawFeatures())
     pipeline.register(Step28Venue())
     pipeline.register(Step29Weather())
@@ -1491,19 +912,14 @@ def _create_pipeline(league: str | None = None) -> FeaturePipeline:
     pipeline.register(Step30bDerivedOdds())
     pipeline.register(Step31MarketData())
 
-    # Steps 32-38: advanced + interaction + contextual + substitution patterns
-    pipeline.register(Step33PPDA())
-    pipeline.register(Step34ManagerH2HNoop())
+    # Transfers, interactions, context
     pipeline.register(Step35TransferImpact())
     pipeline.register(Step36Interactions())
     pipeline.register(Step37Contextual())
-    pipeline.register(Step38SubstitutionPatterns())
 
-    # Steps 39-43: Phase 0b simulator prerequisites (non-critical, fail-safe)
+    # Shot-level xG, European fixtures, the ESPN record block
     pipeline.register(Step39ShotLevelXg())
     pipeline.register(Step40SituationalXg())
-    pipeline.register(Step41MissingPlayers())
-    pipeline.register(Step42FirstHalfSplits())
     pipeline.register(Step43EuropeanCongestion())
     pipeline.register(Step44EspnRecord())
 
@@ -1805,7 +1221,7 @@ def build_upcoming_features(
     historical: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Build feature rows for unplayed fixtures by running them through the
-    full 58-step pipeline alongside historical settled matches.
+    full pipeline alongside historical settled matches.
 
     Plugins compute as-of-match-date rolling/H2H/strength stats from prior
     matches, so feeding NaN-score fixture rows produces legitimate features
@@ -1915,7 +1331,7 @@ def archive_served_rows(feats: pd.DataFrame, league: str, now, played_dates: pd.
 
 
 def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10, now=None) -> dict:
-    """Run the REAL 58-step feature pipeline over the next `horizon_days` of
+    """Run the REAL feature pipeline over the next `horizon_days` of
     fixtures and persist one row per fixture to upcoming_features_{league}.parquet.
 
     This is the serving path for the ML classifiers: the engine's

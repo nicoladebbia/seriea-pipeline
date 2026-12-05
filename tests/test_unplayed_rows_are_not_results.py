@@ -150,3 +150,29 @@ def test_position_momentum_counts_the_matches_played():
     assert not np.isnan(one["home_position_momentum"])
     assert two["home_position_momentum"] == one["home_position_momentum"]
     assert two["away_position_momentum"] == one["away_position_momentum"]
+
+
+def test_season_yellows_count_what_was_shown_before_the_match_and_nothing_for_a_fixture():
+    """``home_total_yellows`` / ``away_total_yellows``: a match's own cards are
+    not in its row, a fixture with no cards yet adds none to the next row, and
+    the count restarts with the season."""
+    from features.suspensions import compute_suspension_features
+
+    rows = [
+        # date, season, home, away, home yellows, away yellows
+        ("2026-05-20", "2025-2026", "Roma", "Lazio", 4, 5),
+        ("2026-09-01", "2026-2027", "Roma", "Lazio", 2, 3),
+        ("2026-09-08", "2026-2027", "Milan", "Roma", 1, 4),
+        ("2026-09-15", "2026-2027", "Roma", "Inter", np.nan, np.nan),   # not played yet
+        ("2026-09-22", "2026-2027", "Lazio", "Roma", np.nan, np.nan),   # the round after
+    ]
+    df = pd.DataFrame(rows, columns=["match_date", "season", "home_team", "away_team",
+                                     "home_yellow_cards", "away_yellow_cards"])
+    out = compute_suspension_features(df.sample(frac=1.0, random_state=3))      # any row order in
+    assert list(out["match_date"]) == [r[0] for r in rows]                       # date order out
+    assert list(out["home_total_yellows"]) == [0, 0, 0, 6, 3]
+    assert list(out["away_total_yellows"]) == [0, 0, 2, 0, 6]
+    assert "_date" not in out.columns and len(out.columns) == len(df.columns) + 2
+    # no card columns in the frame: returned as it came
+    bare = df.drop(columns=["home_yellow_cards", "away_yellow_cards"])
+    assert compute_suspension_features(bare) is bare

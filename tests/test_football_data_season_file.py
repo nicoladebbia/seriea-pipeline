@@ -179,3 +179,23 @@ def test_the_default_season_is_the_one_being_played(season_file, monkeypatch):
     site = _use(monkeypatch, _Site((200, _csv(ROUND_1))))
     assert odds.refresh_season_file()["season"] == SEASON
     assert site.urls == ["https://www.football-data.co.uk/mmz4281/2627/I1.csv"]
+
+
+def test_the_odds_columns_come_out_in_the_same_order_on_every_build():
+    """ODDS_COLUMNS is a set: iterating it put the same columns in a different
+    order in every process, so two builds of the same inputs differed by
+    position (found comparing two frames cell for cell, 2026-12-05). The
+    copy-dedup keeps the earlier of two equal columns, so order is not free."""
+    import pandas as pd
+
+    from scraper.odds import merge_odds_with_matches
+
+    books = ["B365H", "B365D", "B365A", "PSH", "PSD", "PSA", "MaxH", "MaxD", "MaxA", "AvgH", "AvgD", "AvgA",
+             "B365>2.5", "B365<2.5", "Avg>2.5", "Avg<2.5", "AHh"]
+    odds = pd.DataFrame([{"Date": "05/12/2026", "HomeTeam": "Inter", "AwayTeam": "Milan",
+                          **{b: 2.0 + i / 10 for i, b in enumerate(books)}}])
+    matches = pd.DataFrame([{"match_date": "2026-12-05", "home_team": "Inter", "away_team": "Milan"}])
+    out = merge_odds_with_matches(matches, odds)
+    cols = [c for c in out.columns if c.startswith("odds_")]
+    assert len(cols) == len(books) and cols == sorted(cols)
+    assert out.loc[0, "odds_B365H"] == 2.0

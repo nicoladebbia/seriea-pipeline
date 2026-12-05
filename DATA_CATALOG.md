@@ -253,8 +253,8 @@
 | 17 | `data/external/referee/referee_assignments.parquet` | 3,368 | 328/330 | ✅ | `scraper/referee.py` weekly (whoscored) | 6h ago |
 | 18 | `data/parsed/player_stats_epl.parquet` | 87,326 | 309/309 EPL matches | ✅ | `scrape_epl_match_reports.py --season 2025-2026` | 2026-04-25 |
 | 19 | `data/parsed/understat_players.parquet` | 11,669 | 1,086 (SA + EPL) | ✅ | `scripts.data.refresh_understat_players` (manual; no scheduler yet) | 2026-04-24 |
-| 20 | `data/parsed/missing_players.parquet` | **6,776** (SA 3,389 + EPL 3,387) | **380/380** SA, 10/10 SA 2026-27 | ✅ self-refreshing | derived from `data/external/sofascore/matches{,_premier_league}/*/*.json` by `features/missing_players.py` | 2026-08-25 |
-| 21 | `data/parsed/first_half_splits.parquet` | **6,775** (SA 3,388 + EPL 3,387) | 380/380 SA, 10/10 SA 2026-27 | ✅ self-refreshing | derived from `data/external/sofascore/matches{,_premier_league}/*/*.json` by `features/first_half_splits.py` (1ST-period `team_stats`) | 2026-08-25 |
+| 20 | `data/parsed/missing_players.parquet` | not on disk | — | ❌ retired 2026-12-05 (its Sofascore match JSONs are gone; `features/missing_players.py` deleted) | derived from `data/external/sofascore/matches{,_premier_league}/*/*.json` by `features/missing_players.py` | 2026-08-25 |
+| 21 | `data/parsed/first_half_splits.parquet` | not on disk | — | ❌ retired 2026-12-05 (same source; `features/first_half_splits.py` deleted) | derived from `data/external/sofascore/matches{,_premier_league}/*/*.json` by `features/first_half_splits.py` (1ST-period `team_stats`) | 2026-08-25 |
 
 ### 2025-26 feature completeness (what the ML model sees)
 
@@ -352,46 +352,68 @@ never been moved over. It now reuses `match_predictions_to_results()`. Past-pend
 
 ## 2. Features — features_serie_a.parquet
 
-**Role:** The 1,059-column merged table the ML model consumes. Rebuilt by `features/build.py` (38-step plugin pipeline) from matches + all external sources.
+**Role:** The merged table the models consume (8,112 rows x 960 columns on 2026-12-05). Rebuilt from scratch by `features/build.py` (38 steps, ~40 s) from the match record and the external tables below.
 
 **Path:** `data/features/features_serie_a.parquet`
 **Rows:** 7,930 (matches matched 1:1)
 **Columns:** 1,059
 **Date range:** 2005-08-27 → 2026-04-20
 
-### The 38-step feature pipeline
+### The feature pipeline: 38 steps, each with a source on this machine
 
-Steps in `features/build.py::_create_pipeline()`:
+Steps in `features/build.py::_create_pipeline()`, in run order. The last column is how many of the
+step's columns reach the frame (measured 2026-12-05 by wrapping every step of a real build; 8,112 rows
+x 960 columns). A dash is a team-level step: its columns arrive through the pivot.
 
-| Step | Purpose | Input data |
-|------|---------|------------|
-| 01 | Team match log | matches.parquet |
-| 02 | Rolling stats (5/10 game) | team log |
-| 03 | Home/away splits | team log |
-| 04 | xG trends | team log + player_stats |
-| 05 | Strength ratings | matches |
-| 06 | Rest days | matches |
-| 07 | Momentum streaks | team log |
-| 08-09 | Derived team features + pivot | team log |
-| 10 | H2H | matches (leakage-safe via date cutoff) |
-| 11 | Elo ratings | matches (time-ordered update) |
-| 12 | Player impact | player_stats + lineups |
-| 13 | Referee | referee_assignments + matches.referee |
-| 14 | Team aggregates | team log |
-| 15-16 | GK quality + shot quality | goalkeeper_stats + shots |
-| 17-18 | Advanced player / shots | player_stats + shots |
-| 19 | Understat xG | understat/matches_xg |
-| 19b-c | Sofascore, player depth | sofascore/ |
-| 20 | FBref season stats | fbref_stats_* parquets |
-| 21 | League position | matches |
-| 22 | Manager | matches |
-| 23 | Congestion | matches (rest days + fixture density) |
-| 24 | Suspensions | lineups (yellow card accumulation) |
-| 25 | Formations | lineups |
-| 26-27 | Derived match-level | composite |
-| 28-29 | Venue + weather | weather.parquet |
-| 30-31 | Odds + market data | matches.parquet odds cols |
-| 32-38 | Injuries, PPDA, transfer, interactions, contextual | various |
+| # | Step | Reads | Adds | Columns in the frame |
+|---|------|-------|------|----------------------|
+| 1 | `backfill_managers` | `config.managers` + matches | fills `home_manager` / `away_manager` on the match table | — |
+| 2 | `team_match_log` | matches.parquet | one row per team per match (intermediate) | — |
+| 3 | `rolling_stats` | team log | rolling means and variances (5/10 matches) | — |
+| 4 | `home_away_splits` | team log | venue-specific rolling | — |
+| 5 | `xg_trends` | team log | xG trend and over/under-performance | — |
+| 6 | `strength_ratings` | team log | attack / defence strength | — |
+| 7 | `rest_days` | team log | rest days | — |
+| 8 | `momentum_streaks` | team log | streaks, form points, momentum (unplayed rows skipped) | — |
+| 9 | `derived_team_features` | team log | form volatility and other team-level derivations | — |
+| 10 | `pivot_to_match_level` | team log | pivots the team log to one row per match (`home_*` / `away_*`) | 302 |
+| 11 | `h2h` | matches | `h2h_*` | 13 |
+| 12 | `elo_ratings` | matches | `home_elo`, `away_elo`, `elo_diff` | 3 |
+| 13 | `referee` | `matches.referee` (ESPN names it post-match) | `ref_*` | 17 |
+| 14 | `match_patterns` | matches | match-pattern rates | 11 |
+| 15 | `creative_factors` | matches | `is_run_in`, `promoted_vs_established`, matchweek averages | 22 |
+| 16 | `card_timing` | match_incidents.parquet | card-timing rates | 30 |
+| 17 | `league_position` | matches | table position, zone flags, position momentum | 30 |
+| 18 | `league_position_context` | matches | `points_to_cl_zone`, `points_to_relegation` | 2 |
+| 19 | `manager` | matches + `config.managers` | `*_manager_*`, `manager_h2h_*` | 9 |
+| 20 | `congestion` | matches | fixture density | 7 |
+| 21 | `suspensions` | match-level yellow cards | `*_suspended_count`, `*_at_risk_count` | 2 |
+| 22 | `formations` | lineups from the ESPN record | `formation_*` | 14 |
+| 23 | `derived_match_level` | frame | Poisson outputs, Elo/form blends | 33 |
+| 24 | `derby` | `config.leagues` | `is_derby` and derby adjustments | 3 |
+| 25 | `goal_features` | frame | league and rolling goal averages | 18 |
+| 26 | `league_draw` | frame | `league_draw_rate`, draw tendencies, competitiveness | 13 |
+| 27 | `venue` | `features.venue.SERIE_A_STADIUMS` | travel distance, altitude, capacity (blank for a club with no ground on file) | 6 |
+| 28 | `weather` | weather.parquet + weather_forecast.parquet | `weather_*` | 12 |
+| 29 | `odds` | football-data.co.uk season files | `odds_*` (never a model input; benchmark and market features) | 52 |
+| 30 | `derived_odds` | `odds_*` | `market_*_prob`, `pinnacle_*_prob`, overround | 24 |
+| 31 | `market_data` | Transfermarkt market values + odds | squad value, sharp/soft divergence | 24 |
+| 32 | `transfer_impact` | Transfermarkt transfers | post-window squad changes | 9 |
+| 33 | `interactions` | frame | `elo_x_form` and the other cross terms | 14 |
+| 34 | `contextual` | frame | `is_midweek`, kickoff time, season phase | 15 |
+| 35 | `shot_level_xg` | ESPN shot coordinates + our shot model | shot-level xG rollups | 32 |
+| 36 | `situational_xg` | ESPN shots | xG by situation and zone | 32 |
+| 37 | `european_congestion` | ESPN club schedules | European fixtures around the match | 12 |
+| 38 | `espn_record` | the ESPN match record | `es_*`: rolling team xG, squad xG/90, line-up mix | 182 |
+
+**A step with no source is not registered.** Until 2026-12-05 the build ran 58 steps. Twenty of them read
+tables that no longer exist (FBref `player_stats` / `goalkeeper_stats` / `shots`, Understat players and PPDA,
+worldfootball referee assignments, Sofascore's 80-column player vocabulary, captains and per-match JSON, a
+substitution ledger only a dashboard button wrote): none added a column that reached the frame, and together
+they wrote 23 warnings into every build log. They were deleted with their 19 modules after the frame was
+rebuilt without them and compared cell for cell (0 differences). The retired families (`ss_roll_*`, `fb_roll_*`,
+`us_*`, `*_ppda`, `lineup_xg_*`, `xi_*`, `fh_*`, captain, missing-players) are not in the frame; the ESPN
+block (`es_*`, step 38) is the player/team step for the record that exists.
 
 ### Refresh
 - **Daily:** Morning pipeline rebuilds if >24h stale (gate in `run_full_pipeline.py`)
@@ -654,8 +676,8 @@ So a relegated club having **no** pre-season signal is correct — it is not in 
 
 **Single canonical file:** `data/external/understat/matches_xg.parquet` — 3,370 matches, 9 seasons (2017-2026)
 
-### How it's refreshed
-1. `scraper/understat_scraper.py::scrape_understat_xg()` scrapes via selenium (often times out)
+### How it was refreshed (retired: the site serves a maintenance page; `scraper/understat_scraper.py` and `scripts/data/scrape_understat_matches.py` were deleted 2026-12-05, no Understat file is on disk)
+1. `scrape_understat_xg()` scraped via selenium (often timed out)
 2. Falls back to requests+HTML parsing
 3. Writes per-season JSONs: `understat_2017_2018.json` ... `understat_2025_2026.json`
 4. `scripts/data/parse_all_understat.py` merges all JSONs into canonical parquet
@@ -694,7 +716,7 @@ So a relegated club having **no** pre-season signal is correct — it is not in 
   by `refresh_weekly_data` (backup-and-restore on a failed scrape); since 2026-09-05 the
   scraper never writes an EMPTY cache (on 2026-08-31 worldfootball had not published 2026-27
   and both caches were saved with 0 rows, then served as "cached" — the master file was
-  untouched). Fills `matches.parquet.referee` only where NaN (`merge_referee_with_matches`).
+  untouched). Nothing reads these caches since 2026-12-05: the match record names the referee (ESPN, post-match) and the pre-step that merged them was removed with `merge_referee_with_matches`.
 - **Failure modes:**
   - Plan A: worldfootball/whoscored (publishes a season weeks late; rate-limited)
   - Plan B (live since 2026-09-05): **ESPN** `summary.gameInfo.officials` (position "Referee",
@@ -995,33 +1017,11 @@ Also variance versions: `_std` suffix (e.g., `home_roll_5_goals_scored_std`).
 
 Same as rolling above, but limited to matches played at home / away: `home_venue_roll_{N}_{stat}`. Captures home/away advantage specific to each team.
 
-### 11.6 Sofascore rolling (327 cols — the big one)
+### 11.6-11.8 Sofascore rolling, FBref rolling, Understat (retired 2026-12)
 
-Pattern: `home_ss_roll_{stat}`, `away_ss_roll_{stat}`, `ss_diff_ss_roll_{stat}`.
-
-Stats include: `xg`, `xgot`, `xa`, `goals`, `total_shots`, `shots_on_target`, `possession`, `accurate_passes`, `tackles`, `interceptions`, `duels_won`, `aerial_won`, `big_chances_created`, `key_passes`, `ball_recoveries`, `dispossessed`, `errors_to_shot`, `progressive_carries`, `final_third_entries`, `counter_xg_pct`, `set_piece_xg_pct`, `first_half_xg_share`, `corner_xg_share`, `penalty_xg_share`, ~100 more.
-
-**Source:** `features/sofascore_features.py` via `Step19bSofascore`.
-**Normalization:** Some stats are pct (0-1), some are counts. Check `Step19b2SofascoreIndices` for `ss_idx_*` normalized indices.
-**Leakage:** Rolling aggregation uses `.shift(1)` — safe.
-**Gap:** Pre-2022 seasons have 82% NaN for these (Sofascore historical coverage starts 2022-2023).
-
-### 11.7 FBref rolling (99 cols)
-
-Pattern: `home_fb_roll_{stat}`, `away_fb_roll_{stat}`, `fb_diff_{stat}`.
-
-Similar to Sofascore rolling but from FBref match reports: `goals`, `xg`, `npxg`, `xg_assist`, `sca` (shot-creating actions), `gca` (goal-creating), `pass_accuracy`, `progressive_passes`, `touches`, `carries`, `defense_tackles_won`, `misc_ball_recoveries`, `aerial_win_rate`, etc.
-
-**Source:** `features/fbref_features.py` via `Step20Fbref`.
-
-### 11.8 Understat (49 cols)
-
-Pattern: `home_us_team_{stat}`, `away_us_team_{stat}`, `us_xg_diff`, `us_xa_diff`.
-
-Understat-specific xG metrics: `us_team_xg`, `us_team_npxg`, `us_team_xa`, `us_team_xg_chain`, `us_team_xg_buildup`.
-
-**Source:** `features/understat_features.py` via `Step19UnderstatXg`.
-**Independence:** Understat uses a different xG model than Sofascore — having both enables cross-validation.
+`*_ss_roll_*`, `ss_idx_*`, `*_fb_roll_*`, `fb_diff_*` and `*_us_*` are not in the frame. Their sources refuse
+this machine and their steps and modules were deleted on 2026-12-05 (section 2). The per-team and per-player
+block built on the record that exists is `es_*` (`features/espn_features.py`).
 
 ### 11.9 H2H (22 cols)
 
@@ -1147,7 +1147,7 @@ What The Odds API actually offers for Serie A, by endpoint — **memorise this; 
 | `home_at_risk_count` | Players on 4 yellow cards (one more = suspension) |
 | `home_total_yellows` | Team's season yellow-card total |
 
-**Source:** `features/suspensions.py`, `features/lineup_xg.py` via `Step24Suspensions`, `Step19c2LineupXg`.
+**Source:** `features/suspensions.py` via `Step24Suspensions` (the line-up xG step was retired 2026-12-05; `es_*` carries the line-up mix).
 **Gap:** 92% NaN all-time because lineup data is only strong 2024+ and requires FBref or Sofascore scrape.
 
 ### 11.16 Formation (9 cols)
@@ -1348,62 +1348,7 @@ for idx, row in missing.iterrows():
 
 Run the feature pipeline: `python3 -m features.build` (entry point: `build_features()`).
 
-| Plugin | Step class | Writes columns matching pattern |
-|--------|-----------|----------------------------------|
-| pre | `BackfillManagersPlugin` | `home_manager`, `away_manager` (fill if missing) |
-| pre | `BackfillRefereesPlugin` | `referee` (fill if missing) |
-| 01 | `Step01TeamMatchLog` | team_log dataframe (intermediate) |
-| 02 | `Step02RollingStats` | `home_roll_*`, `away_roll_*` (76 cols) |
-| 03 | `Step03HomeAwaySplits` | `home_venue_roll_*`, `away_venue_roll_*` (24 cols) |
-| 04 | `Step04XgTrends` | xG rolling metrics |
-| 05 | `Step05StrengthRatings` | `home_attack_strength`, `home_defense_strength`, `*_xg_*_strength` |
-| 06 | `Step06RestDays` | `home_rest_days`, `away_rest_days` |
-| 07 | `Step07MomentumStreaks` | momentum streak features |
-| 08 | `Step08DerivedTeamFeatures` | team-derived aggregates, form volatility |
-| 09 | `Step09PivotToMatchLevel` | pivots team_log back to match-level |
-| 10 | `Step10H2H` | `h2h_*` (22 cols) |
-| 11 | `Step11Elo` | `home_elo`, `away_elo`, `elo_diff` |
-| 12 | `Step12PlayerImpact` | key player features from player_stats |
-| 13 | `Step13Referee` | `ref_*` (18 cols) |
-| 14 | `Step14TeamAggregates` | season-to-date team summaries |
-| 15 | `Step15GkQuality` | `*_gk_*` columns (goalkeeper quality) |
-| 16 | `Step16ShotQuality` | shot-derived features |
-| 17 | `Step17AdvancedPlayer` | advanced per-player aggregates |
-| 18 | `Step18AdvancedShots` | `*_advshot_*` columns |
-| 19 | `Step19UnderstatXg` | `home_us_team_*`, `away_us_team_*` (49 cols) |
-| 19b | `Step19bSofascore` | `home_ss_roll_*`, `away_ss_roll_*` (327 cols) |
-| 19b2 | `Step19b2SofascoreIndices` | `ss_idx_*` normalized 0-1 indices |
-| 19c | `Step19cPlayerDepth` | squad depth metrics |
-| 19c2 | `Step19c2LineupXg` | `lineup_xg_sum`, `top2_xg_share` |
-| 19d | `Step19dMatchPatterns` | match pattern classifications |
-| 19e | `Step19eCreativeFactors` | `is_run_in`, `promoted_vs_established`, `matchweek_avg_goals` |
-| 19f | `Step19fCaptain` | captain-based features |
-| 19g | `Step19gCardTiming` | card-timing features |
-| 20 | `Step20Fbref` | `home_fb_roll_*`, `away_fb_roll_*`, `fb_diff_*` (99 cols) |
-| 21 | `Step21LeaguePosition` | `home_league_pos`, zone flags |
-| 21b | `Step21bLeaguePositionContext` | `points_to_cl_zone`, `points_to_relegation` |
-| 22 | `Step22Manager` | `*_manager_*`, `manager_h2h_*` |
-| 23 | `Step23Congestion` | congestion features |
-| 24 | `Step24Suspensions` | `home_suspended_count`, `at_risk_count` |
-| 25 | `Step25Formations` | `formation_*` |
-| 26 | `Step26DerivedMatchLevel` | Poisson outputs, `elo_form_blend_diff`, etc. |
-| 26b | `Step26bDerby` | `is_derby` |
-| 26c | `Step26cGoalFeatures` | `league_avg_goals`, `rolling_goals_diff` |
-| 27 | `Step27LeagueDrawFeatures` | `league_draw_rate`, `home_draw_tendency_*`, `matchup_competitiveness` |
-| 28 | `Step28Venue` | `travel_distance_km`, `travel_distance_norm`, `altitude_diff`, `long_travel`, `altitude_advantage`, `home_stadium_capacity` (blank for a club with no ground in `features.venue.SERIE_A_STADIUMS`) |
-| 29 | `Step29Weather` | `weather_*` (11 cols) |
-| 30 | `Step30Odds` | `odds_*`, `overround` |
-| 30b | `Step30bDerivedOdds` | `market_*_prob`, `pinnacle_*_prob` |
-| 31 | `Step31MarketData` | `sharp_soft_*_div`, `line_vel_*` |
-| 32 | (removed 2026-12-05) | The injury step wrote 0 into every played row and today's injury list into every row dated today or later: ten columns real when served and zero when trained. No injury columns until the daily snapshots span enough played matches to be joined as-of the match day and measured. |
-| 33 | `Step33PPDA` | pressing intensity (passes per defensive action) |
-| 34 | `Step34ManagerH2HNoop` | (no-op placeholder for future) |
-| 35 | `Step35TransferImpact` | post-window market-value changes |
-| 36 | `Step36Interactions` | `elo_x_form`, `disruption_x_elo`, `tenure_x_form`, ~13 interaction features |
-| 37 | `Step37Contextual` | `is_midweek`, `is_weekend`, `weather_impact` |
-| 38 | `Step38SubstitutionPatterns` | substitution-pattern features |
-
-**Total:** 38 plugins + 2 pre-steps → produces 1,059 columns in `features_serie_a.parquet`.
+The step table is in section 2 (one table, measured from a real build, so the two cannot drift).
 
 **Cleanup after plugins:**
 1. Drop `Unnamed:` / `level_0_` artifacts from HTML parsing

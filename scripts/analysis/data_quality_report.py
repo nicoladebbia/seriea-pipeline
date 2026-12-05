@@ -225,13 +225,6 @@ def check_team_name_consistency() -> dict:
     from scraper.injuries import SERIE_A_TEAMS_TM
     sources["injuries_scraper"] = sorted(SERIE_A_TEAMS_TM.keys())
 
-    # Check understat name mapping
-    try:
-        from features.understat_features import TEAM_NAME_MAP
-        sources["understat_map_keys"] = sorted(TEAM_NAME_MAP.keys())
-    except ImportError:
-        pass
-
     # Find mismatches
     mismatches = []
     if "fbref" in sources and "understat" in sources:
