@@ -138,3 +138,38 @@ def test_the_1x2_section_says_what_the_model_was_released_against_and_what_the_p
     assert gate_line(None) == "not recorded"
     # metadata written before the benchmark existed says so, it does not go blank
     assert "retrain" in "\n".join(render_1x2({"cv_summary": {}}))
+
+
+# ---------------------------------------------------------------------------
+# the walk-forward line is read against the naive forecast of the same rows
+# ---------------------------------------------------------------------------
+
+def _cv_meta(**cv):
+    m = _ou_meta(2.5)
+    m["base_rate"] = 0.5227
+    m["cv_metrics"] = {"overall_log_loss": 0.698, "overall_brier": 0.2522, "overall_accuracy": 0.5329,
+                       "overall_calibration_gap": 0.1301, **cv}
+    return m
+
+
+def test_the_cv_naive_is_the_trainers_same_row_figure_not_the_whole_sample_one():
+    s = pms.ou_line_status(_cv_meta(overall_naive_log_loss=0.7014, overall_naive_brier=0.2541, vs_naive_z=0.8))
+    assert s["cv"]["naive_log_loss"] == 0.7014 and s["cv"]["naive_brier"] == 0.2541
+    whole_sample, _ = pms.naive_baselines(0.5227)
+    assert whole_sample == 0.6921                       # what used to be printed beside 0.698
+    line = pms.naive_line(s["cv"])
+    assert line.startswith("NOT TOLD APART FROM THE BASE RATE") and "z +0.80" in line and "-0.0034" in line
+
+
+def test_the_base_rate_line_says_which_way_only_past_the_bar():
+    better = pms.ou_line_status(_cv_meta(overall_naive_log_loss=0.7300, vs_naive_z=3.1))
+    worse = pms.ou_line_status(_cv_meta(overall_naive_log_loss=0.6800, vs_naive_z=-2.9))
+    assert pms.naive_line(better["cv"]).startswith("BEATS THE BASE RATE")
+    assert pms.naive_line(worse["cv"]).startswith("WORSE THAN THE BASE RATE")
+
+
+def test_an_old_metadata_file_says_what_it_cannot_tell():
+    old = pms.ou_line_status(_cv_meta())                                   # no same-row naive at all
+    assert "not the same rows" in pms.naive_line(old["cv"])
+    unstamped = pms.ou_line_status(_cv_meta(overall_naive_log_loss=0.7014))  # naive, no z yet
+    assert "significance not recorded" in pms.naive_line(unstamped["cv"])

@@ -210,11 +210,19 @@ def walk_forward_cv_binary(
 
     naive_ll = float(log_loss(all_true, np.array(all_naive), labels=[0, 1])) if len(all_true) else float("nan")
     model_ll = float(log_loss(all_true, all_probs))
+    # the same comparison match by match: a lower mean is a claim, its z says
+    # whether the rows can tell the two apart (2026-12-04: both lines "beat"
+    # the base rate, by 0.0008 at z 0.3 and 0.0035 at z 0.8)
+    _, naive_z = _paired(_row_log_loss(np.array(all_naive), all_true), _row_log_loss(all_probs, all_true))
+    naive_brier = float(brier_score_loss(all_true, np.array(all_naive))) if len(all_true) else float("nan")
     overall = {
         "overall_log_loss": round(model_ll, 4),
         # same rows, always predicting each fold's training base rate
         "overall_naive_log_loss": round(naive_ll, 4),
+        "overall_naive_brier": round(naive_brier, 4),
         "skill_vs_naive": round(1.0 - model_ll / naive_ll, 4) if naive_ll and naive_ll == naive_ll else None,
+        # positive = the model has the lower log-loss
+        "vs_naive_z": round(float(naive_z), 2),
         "overall_brier": round(float(brier_score_loss(all_true, all_probs)), 4),
         "overall_accuracy": round(float(((all_probs >= 0.5).astype(int) == all_true).mean()), 4),
         "overall_calibration_gap": round(float(_calibration_gap(all_true, all_probs)), 4),

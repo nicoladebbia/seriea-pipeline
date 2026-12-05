@@ -42,6 +42,27 @@ def naive_baselines(base_rate: float) -> tuple[float, float]:
     return round(ll, 4), round(b * (1 - b), 4)
 
 
+NAIVE_Z_BAR = 2.5     # market_promotion.PROMOTION_BAR's z: below it the rows cannot tell the two apart
+
+
+def naive_line(cv: dict) -> str:
+    """One sentence: does the walk-forward record separate the model from
+    always saying the base rate? A lower mean alone is not an answer."""
+    ll, naive, z = cv.get("log_loss"), cv.get("naive_log_loss"), cv.get("vs_naive_z")
+    if not isinstance(ll, int | float) or not isinstance(naive, int | float):
+        return "not measured"
+    gap = f"{ll - naive:+.4f}"
+    if not cv.get("naive_is_same_rows"):
+        return f"{gap} against the whole-sample base rate (not the same rows; retrain to measure it)"
+    if not isinstance(z, int | float):
+        return f"{gap} on the same rows, significance not recorded (stamped at the next retrain)"
+    if z >= NAIVE_Z_BAR:
+        return f"BEATS THE BASE RATE — {gap} on the same rows, z {z:+.2f}"
+    if z <= -NAIVE_Z_BAR:
+        return f"WORSE THAN THE BASE RATE — {gap} on the same rows, z {z:+.2f}"
+    return f"NOT TOLD APART FROM THE BASE RATE — {gap} on the same rows, z {z:+.2f} (needs {NAIVE_Z_BAR:+.1f})"
+
+
 def ou_line_status(meta: dict) -> dict:
     """Normalise one O/U metadata file into the numbers the report prints."""
     cv = meta.get("cv_metrics") or {}
@@ -60,9 +81,16 @@ def ou_line_status(meta: dict) -> dict:
         "base_rate": round(base, 4),
         "cv": {
             "log_loss": cv.get("overall_log_loss"),
-            "naive_log_loss": naive_ll,
+            # the trainer's own: each fold's TRAINING base rate on the fold's
+            # rows. The whole-sample base rate was printed here until
+            # 2026-12-04 and read 0.6921 next to a model scored on rows whose
+            # honest naive was 0.7014: "worse than naive" for a model that was
+            # level with it. An old metadata file without it falls back.
+            "naive_log_loss": cv.get("overall_naive_log_loss", naive_ll),
+            "naive_is_same_rows": "overall_naive_log_loss" in cv,
+            "vs_naive_z": cv.get("vs_naive_z"),
             "brier": cv.get("overall_brier"),
-            "naive_brier": naive_brier,
+            "naive_brier": cv.get("overall_naive_brier", naive_brier),
             "calibration_gap": cv.get("overall_calibration_gap"),
             "accuracy": cv.get("overall_accuracy"),
         },
@@ -209,6 +237,7 @@ def render_ou(lines: list[dict], edge: dict | None, markets: list[str] | None) -
         o.append(f"    Walk-forward CV: ll {_f(c['log_loss'])} (naive {_f(c['naive_log_loss'])})"
                  f"  brier {_f(c['brier'])} (naive {_f(c['naive_brier'])})"
                  f"  cal gap {_f(c['calibration_gap'])}{acc}")
+        o.append(f"    vs base rate: {naive_line(c)}")
         o.append(f"    vs market  : {market_line(s.get('market'))}")
         for row in (s.get("market") or {}).get("stake_sweep") or []:
             if row.get("bets", 0) >= 2:
