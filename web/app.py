@@ -3298,6 +3298,26 @@ def _api_matches_features(season: str):
 # API: Dashboard - all match data merged
 # ---------------------------------------------------------------------------
 
+def _kicks_off_around_now(match: dict, within_hours: float = 36.0) -> bool:
+    """Is this fixture the one a live file written today can be about? By its
+    kickoff instant, else by its date; a fixture nobody can date is taken as
+    today's (the overlay then behaves as it always did)."""
+    now = datetime.now(UTC)
+    stamp = match.get("commence_time") or ""
+    try:
+        kickoff = datetime.fromisoformat(str(stamp).replace("Z", "+00:00")) if stamp else None
+    except ValueError:
+        kickoff = None
+    if kickoff is None:
+        try:
+            kickoff = datetime.fromisoformat(str(match.get("date") or "")).replace(hour=12)
+        except ValueError:
+            return True
+    if kickoff.tzinfo is None:
+        kickoff = kickoff.replace(tzinfo=UTC)
+    return abs((kickoff - now).total_seconds()) <= within_hours * 3600
+
+
 @app.route("/api/dashboard")
 def api_dashboard():
     league_filter = _get_league_filter()
@@ -3588,7 +3608,9 @@ def api_dashboard():
             for m in matches:
                 mk = m.get("match", "")
                 live_match = live_data["matches"].get(mk)
-                if live_match and isinstance(live_match, dict):
+                # Today's live file is about today's fixture: the same pairing dated
+                # days from now is another match and keeps its own status.
+                if live_match and isinstance(live_match, dict) and _kicks_off_around_now(m):
                     raw_status = live_match.get("status", "")
                     mapped = _LIVE_STATUS_MAP.get(raw_status)
                     if mapped:
@@ -4017,8 +4039,16 @@ def api_betting():
         home_st = standings.get(home, {})
         away_st = standings.get(away, {})
 
-        hf = formation.get("home_formation", "") or pred.get("predicted_home_formation", "")
-        af = formation.get("away_formation", "") or pred.get("predicted_away_formation", "")
+        # One rule for the shape on every page: the line-up file's (the club's most
+        # used of its last five, hit rate in the gate file). The engine's own is the
+        # shape of the LAST match, which is what the model's feature reads.
+        _shapes = lineup_pred_matches2.get(match_key, {})
+        hf = ((_shapes.get("home_lineup") or {}).get("formation") or {}).get("predicted") or formation.get(
+            "home_formation", ""
+        )
+        af = ((_shapes.get("away_lineup") or {}).get("formation") or {}).get("predicted") or formation.get(
+            "away_formation", ""
+        )
 
         # Gather AI reasoning for this match
         ai_entries = ai_reasoning_by_match.get(match_key, [])
@@ -4067,8 +4097,6 @@ def api_betting():
             # Formations
             "home_formation": hf,
             "away_formation": af,
-            "home_formation_confidence": pred.get("home_formation_confidence", 0),
-            "away_formation_confidence": pred.get("away_formation_confidence", 0),
             "predicted_stats": pred.get("predicted_stats", {}),
 
             # Injuries — use prediction-embedded data, or EPL injury file as fallback

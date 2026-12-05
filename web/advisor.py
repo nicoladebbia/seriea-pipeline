@@ -145,6 +145,25 @@ def _find_match(home: str, away: str, predictions: list) -> dict | None:
 # Tool handlers — inject pre-computed narratives
 # ---------------------------------------------------------------------------
 
+def _predicted_side(lineup: dict) -> dict:
+    """What the model is told of one club's predicted line-up: the shape as a
+    string (the file holds a dict), the eleven with each man's start %, and who
+    is banned or listed injured."""
+    shape = lineup.get("formation") or {}
+    return {
+        "formation": shape.get("predicted") if isinstance(shape, dict) else shape,
+        "lineup": [
+            {"name": p.get("name"), "position": p.get("position_label") or p.get("position"), "start_pct": p.get("start_pct")}
+            for p in lineup.get("predicted_xi", [])
+        ],
+        "unavailable": [
+            {"name": u.get("name"), "reason": u.get("reason"), "detail": u.get("description")}
+            for u in lineup.get("unavailable", [])
+        ],
+        "provisional": bool(lineup.get("provisional")),
+    }
+
+
 def _tool_get_match_prediction(args: dict) -> str:
     home = args.get("home_team", "")
     away = args.get("away_team", "")
@@ -348,21 +367,16 @@ def _tool_get_match_prediction(args: dict) -> str:
             if h_canon in key and a_canon in key:
                 home_data = lu.get("home_lineup", {})
                 away_data = lu.get("away_lineup", {})
-                if isinstance(home_data, dict):
+                if isinstance(home_data, dict) and isinstance(away_data, dict):
                     result["lineups"] = {
                         "source": "predicted",
-                        "home_formation": home_data.get("formation"),
-                        "home_lineup": home_data.get("predicted_xi", []),
-                        "home_unavailable": home_data.get("unavailable", []),
-                        "away_formation": away_data.get("formation") if isinstance(away_data, dict) else None,
-                        "away_lineup": away_data.get("predicted_xi", []) if isinstance(away_data, dict) else away_data,
-                        "away_unavailable": away_data.get("unavailable", []) if isinstance(away_data, dict) else [],
-                    }
-                elif isinstance(home_data, list):
-                    result["lineups"] = {
-                        "source": "predicted",
-                        "home_lineup": home_data[:11],
-                        "away_lineup": away_data[:11] if isinstance(away_data, list) else away_data,
+                        # no passed gate = no start_pct on a man: the eleven is listed, nothing is claimed for it
+                        "start_pct_measured": bool((predicted.get("gate") or {}).get("1", {}).get("passed")),
+                        **{
+                            f"{side}_{key}": value
+                            for side, data in (("home", home_data), ("away", away_data))
+                            for key, value in _predicted_side(data).items()
+                        },
                     }
                 break
 

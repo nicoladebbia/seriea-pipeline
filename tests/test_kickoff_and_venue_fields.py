@@ -13,6 +13,8 @@ import json
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
+
 import scripts.prediction.weather_integration as wi
 from features.venue import SERIE_A_STADIUMS, ground_label
 from scripts.utils.match_timing import _load_sofascore_fixtures, fixture_display_fields, kickoff_hhmm
@@ -136,7 +138,7 @@ def test_serie_a_forecasts_use_the_venue_table():
 
 # --- the dashboard ---------------------------------------------------------------
 
-def test_a_match_with_no_odds_row_keeps_its_kickoff_on_the_dashboard(monkeypatch):
+def test_a_match_with_no_odds_row_keeps_its_kickoff_on_the_dashboard(monkeypatch, tmp_path):
     """No odds row = the dashboard fell back to "<date>T<time>:00Z": the
     prediction's reading time called UTC (five hours late in New York), or
     "…TTBD:00Z". The prediction's own kickoff instant is the fallback."""
@@ -159,9 +161,67 @@ def test_a_match_with_no_odds_row_keeps_its_kickoff_on_the_dashboard(monkeypatch
         return real(path, default=default)
 
     monkeypatch.setattr(appmod, "_load_json", fake)
+    monkeypatch.setattr(appmod, "LIVE_DIR", tmp_path)  # not today's real live file
     monkeypatch.setattr("scripts.betting.fair_odds_tracker.record_predictions", lambda upcoming: None)
     r = appmod.app.test_client().get("/api/dashboard")
     assert r.status_code == 200
     (row,) = [m for m in r.get_json()["matches"] if m["match"] == "Napoli vs Lecce"]
     assert row["commence_time"] == instant
     assert row["venue"] == "Diego Armando Maradona, Naples"
+
+
+def test_todays_live_file_does_not_finish_the_same_pairing_dated_days_from_now(monkeypatch, tmp_path):
+    """The live overlay joined on the match NAME alone. On the evening Napoli v
+    Lecce was played, the test above (the same pairing, two days out) lost its
+    row: today's file said "completed" and the dashboard dropped a fixture that
+    had not kicked off. A live file written today is about today's fixture."""
+    import web.app as appmod
+
+    now = datetime.now(UTC)
+
+    def prediction(match: str, kickoff: datetime) -> dict:
+        home, away = match.split(" vs ")
+        return {"match": match, "home_team": home, "away_team": away, "league": "serie_a",
+                "predicted_outcome": "HOME", "probabilities": {"home": 0.7, "draw": 0.2, "away": 0.1},
+                "confidence": 0.7, "date": kickoff.date().isoformat(),
+                "commence_time": kickoff.isoformat().replace("+00:00", "Z")}
+
+    preds = [prediction("Napoli vs Lecce", now + timedelta(days=2)), prediction("Inter vs Torino", now - timedelta(hours=2))]
+    (tmp_path / f"{now.strftime('%Y-%m-%d')}.json").write_text(
+        json.dumps({"matches": {"Napoli vs Lecce": {"status": "completed"}, "Inter vs Torino": {"status": "completed"}}})
+    )
+    real = appmod._load_json
+
+    def fake(path, default=None):
+        name = getattr(path, "name", str(path))
+        if name == "predictions.json":
+            return {"predictions": preds}
+        if name in ("odds_full.json", "odds_full_premier_league.json", "odds_movement.json", "results.json"):
+            return {"matches": {}}
+        return real(path, default=default)
+
+    monkeypatch.setattr(appmod, "_load_json", fake)
+    monkeypatch.setattr(appmod, "LIVE_DIR", tmp_path)
+    monkeypatch.setattr("scripts.betting.fair_odds_tracker.record_predictions", lambda upcoming: None)
+    r = appmod.app.test_client().get("/api/dashboard")
+    assert r.status_code == 200
+    listed = {m["match"]: m["status"] for m in r.get_json()["matches"]}
+    assert "Napoli vs Lecce" in listed and listed["Napoli vs Lecce"] != "completed"
+    assert "Inter vs Torino" not in listed  # the one that WAS played today is finished
+
+
+@pytest.mark.parametrize(
+    ("match", "around_now"),
+    [
+        ({"commence_time": (datetime.now(UTC) + timedelta(hours=3)).isoformat()}, True),
+        ({"commence_time": (datetime.now(UTC) - timedelta(hours=30)).isoformat().replace("+00:00", "Z")}, True),
+        ({"commence_time": (datetime.now(UTC) + timedelta(days=2)).isoformat()}, False),
+        ({"commence_time": "", "date": (datetime.now(UTC) + timedelta(days=7)).date().isoformat()}, False),
+        ({"commence_time": "TBD", "date": datetime.now(UTC).date().isoformat()}, True),
+        ({}, True),  # nobody can date it: the overlay behaves as it always did
+    ],
+)
+def test_a_fixture_is_todays_by_its_kickoff_else_by_its_date(match, around_now):
+    import web.app as appmod
+
+    assert appmod._kicks_off_around_now(match) is around_now

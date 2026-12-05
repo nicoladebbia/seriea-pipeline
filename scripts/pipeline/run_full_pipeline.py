@@ -1953,19 +1953,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             log.warning(f"Prediction error: {e2}")
 
     # =========================================================================
-    # Step 11b: Formation Predictions
-    # =========================================================================
-    step(11, total_steps, "Predicting Formations (SofaScore)")
-    try:
-        from scripts.prediction.formation_predictor import add_formation_predictions
-        predictions = add_formation_predictions(predictions)
-        formed = sum(1 for p in predictions if p.get("predicted_home_formation"))
-        print(f"  Added formation predictions for {formed} matches")
-    except Exception as e:
-        print(f"  Formation prediction warning: {e}")
-        log.warning(f"Formation prediction error: {e}")
-
-    # =========================================================================
     # Step 11c: Predicted Match Stats
     # =========================================================================
     step(11, total_steps, "Predicting Match Stats (shots, cards, possession)")
