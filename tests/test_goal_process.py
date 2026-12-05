@@ -65,6 +65,29 @@ def test_build_timeline_is_idempotent_and_watermarked(tmp_path, monkeypatch):
     assert rebuilt3 is True
 
 
+def test_a_mapping_that_gains_a_match_rebuilds_the_timeline(tmp_path, monkeypatch):
+    """The incidents were on disk all along; the mapping learned the match later."""
+    import os
+    import time
+
+    inc_p, map_p, out_p = tmp_path / "inc.parquet", tmp_path / "map.parquet", tmp_path / "tl.parquet"
+    _incidents().to_parquet(inc_p)
+    _mapping().iloc[:1].to_parquet(map_p)  # only the first match is known
+    monkeypatch.setattr(gp, "INCIDENTS_PATH", inc_p)
+    monkeypatch.setattr(gp, "MAPPING_PATH", map_p)
+    monkeypatch.setattr(gp, "TIMELINE_PATH", out_p)
+    first, _ = gp.build_goal_timeline()
+    assert set(first.match_id) == {"2024-01-01_A_B"}
+
+    _mapping().to_parquet(map_p)
+    os.utime(map_p, (time.time() + 5, time.time() + 5))
+    second, rebuilt = gp.build_goal_timeline()
+    assert rebuilt is True
+    assert set(second.match_id) == {"2024-01-01_A_B", "2024-01-03_E_F"}
+    _, again = gp.build_goal_timeline()
+    assert again is False
+
+
 # ------------------------------------------------------------- paths/markets --
 def test_real_path_and_market_outcomes():
     tl, _ = gp.timeline_from_frames(_incidents(), _mapping())

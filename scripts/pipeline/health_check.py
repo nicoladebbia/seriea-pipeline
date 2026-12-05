@@ -771,6 +771,52 @@ def check_data_quality() -> Dict:
     return checks
 
 
+def _mapping_coverage(mapping_path: Path, index_path: Path) -> Dict:
+    """Finished matches of the ESPN record that the id mapping does not hold.
+
+    The record's tables are keyed on ESPN's event id, the features on the
+    canonical match id, and ``match_id_mapping.parquet`` is the only join
+    (``sofascore_id`` = the event id). A match missing from it has shots,
+    incidents and half-time stats on disk that every reader inner-joins away,
+    with no error anywhere.
+
+    The check that stood here until 2026-12-05 warned only when NO row had an
+    id. That day the file held ids for 2,281 of the record's 6,209 matches
+    (it predated the archive's extension back to 2010-11) and the check said
+    OK, while 64 shot-quality columns were blank before 2020-21.
+    """
+    if not mapping_path.exists():
+        return {"status": "MISSING", "issues": ["match_id_mapping.parquet missing"]}
+    try:
+        import pandas as pd
+
+        mapping = pd.read_parquet(mapping_path)
+        mapped = set(mapping["sofascore_id"].dropna().astype(str)) if "sofascore_id" in mapping.columns else set()
+        out: Dict = {"status": "OK", "issues": [], "rows": int(len(mapping)), "with_event_id": len(mapped)}
+        if not index_path.exists():
+            if not mapped:
+                out["status"] = "WARNING"
+                out["issues"].append("no row of match_id_mapping.parquet carries an event id: no shot, "
+                                     "incident or half-time stat reaches a feature")
+            return out
+        index = pd.read_parquet(index_path, columns=["event_id", "season"])
+        stranded = index[~index["event_id"].astype(str).isin(mapped)]
+        out["record_matches"] = int(len(index))
+        out["stranded"] = int(len(stranded))
+        if len(stranded):
+            seasons = sorted(stranded["season"].astype(str).unique())
+            span = seasons[0] if len(seasons) == 1 else f"{seasons[0]} to {seasons[-1]}"
+            out["status"] = "WARNING"
+            out["issues"].append(
+                f"{len(stranded)} of {len(index)} matches of the ESPN record ({span}) are not in "
+                "match_id_mapping.parquet: their shots, incidents and half-time stats reach no feature "
+                "(python -m scripts.data.build_espn_record rebuilds it and says why a match has no row)"
+            )
+        return out
+    except Exception as e:  # noqa: BLE001 - a health check reports, it never raises
+        return {"status": "ERROR", "error": str(e), "issues": []}
+
+
 def check_silent_failures() -> Dict:
     """Assert against the silent-failure classes found in the 2026-05-31 data-layer
     diagnostic — failures that left every other health check GREEN while the
@@ -787,38 +833,10 @@ def check_silent_failures() -> Dict:
     """
     checks: Dict = {}
 
-    # --- 1. Cross-source mapping coverage (the load-bearing key is sofascore_id) ---
-    mapping_path = DATA_DIR / "parsed" / "match_id_mapping.parquet"
-    if mapping_path.exists():
-        try:
-            import pandas as pd
-            mp = pd.read_parquet(mapping_path)
-            issues = []
-            status = "OK"
-            detail = {}
-            leagues = mp["league"].unique() if "league" in mp.columns else ["(none)"]
-            for lg in leagues:
-                if _is_inactive_league(lg):
-                    continue
-                sub = mp[mp["league"] == lg] if "league" in mp.columns else mp
-                sofa = int(sub["sofascore_id"].notna().sum()) if "sofascore_id" in sub else 0
-                detail[f"{lg}_sofascore_id"] = sofa
-                # sofascore_id is what the 5 feature builders inner-join on; 0 = stranded.
-                if sofa == 0:
-                    status = "WARNING"
-                    issues.append(
-                        f"{lg}: sofascore_id is 0 — Sofascore-derived features (shot xG, "
-                        f"first-half, missing players) will silently drop on the inner join"
-                    )
-            # There was an understat_id canary here ("0 = the builder's understat
-            # discovery broke"). Understat is not a source since the 2026-12
-            # rebuild (maintenance page, no file written), nothing ever joined on
-            # the column, and the canary warned on every run.
-            checks["mapping_coverage"] = {"status": status, "issues": issues, **detail}
-        except Exception as e:
-            checks["mapping_coverage"] = {"status": "ERROR", "error": str(e), "issues": []}
-    else:
-        checks["mapping_coverage"] = {"status": "MISSING", "issues": ["match_id_mapping.parquet missing"]}
+    # --- 1. Every match of the record reaches the features (the join is sofascore_id) ---
+    checks["mapping_coverage"] = _mapping_coverage(
+        DATA_DIR / "parsed" / "match_id_mapping.parquet", DATA_DIR / "external" / "espn" / "matches.parquet"
+    )
 
     # --- 2. Odds-gate timestamp must PARSE and COMPARE (the swallowed tz bug) ---
     # The tz regression made needs_odds_refresh() raise TypeError internally,

@@ -100,10 +100,14 @@ def timeline_from_frames(incidents: pd.DataFrame, mapping: pd.DataFrame):
 
 
 def build_goal_timeline(force: bool = False):
-    """Returns (timeline, rebuilt). Rebuilds only when the incidents parquet is
+    """Returns (timeline, rebuilt). Rebuilds only when one of its two inputs is
     newer than the watermark stored IN the timeline (source_mtime column) —
-    never compares against the cache's own mtime (CLAUDE.md cache rule)."""
-    src_mtime = os.stat(INCIDENTS_PATH).st_mtime
+    never compares against the cache's own mtime (CLAUDE.md cache rule).
+
+    Both inputs: the incidents AND the id mapping they are joined through. On
+    the incidents alone, a mapping that gained ten seasons left the timeline
+    at the 2,124 matches the older mapping knew (2026-12-05)."""
+    src_mtime = max(os.stat(INCIDENTS_PATH).st_mtime, os.stat(MAPPING_PATH).st_mtime)
     if TIMELINE_PATH.exists() and not force:
         cached = pd.read_parquet(TIMELINE_PATH)
         wm = cached.attrs.get("source_mtime") if hasattr(cached, "attrs") else None

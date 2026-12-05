@@ -242,6 +242,7 @@ def world(tmp_path, monkeypatch) -> World:
     monkeypatch.setattr(br, "PLAYER_DIR_PATH", root / "players.parquet")
     monkeypatch.setattr(br, "EUROPEAN_PATH", tmp_path / "parsed" / "european_matches.json")
     monkeypatch.setattr(br, "COPPA_PATH", tmp_path / "parsed" / "coppa_italia_matches.json")
+    monkeypatch.setattr(br, "MAPPING_PATH", tmp_path / "parsed" / "match_id_mapping.parquet")
     monkeypatch.setattr(br, "ARCHIVE_DIR", unused)
     monkeypatch.setattr(ea, "ARCHIVE_DIR", unused)
     monkeypatch.setattr(sx, "MODEL_PATH", tmp_path / "models" / "shot_xg" / "model.json")
@@ -1256,6 +1257,82 @@ def test_main_builds_from_the_default_archive_and_reports_an_empty_one(world, mo
 # ---------------------------------------------------------------------------
 # the round, the player directory, the cups, the daily refresh
 # ---------------------------------------------------------------------------
+
+
+def _mapping(world) -> pd.DataFrame:
+    return pd.read_parquet(br.MAPPING_PATH)
+
+
+def test_every_match_row_gets_the_event_id_of_its_match(world):
+    report = world.build()
+    mapping = _mapping(world)
+    assert list(mapping.columns) == br.MAPPING_COLUMNS
+    truth = pd.read_parquet(world.matches)
+    assert list(mapping["match_id"]) == list(truth["match_id"])  # one row per match row, same order
+    by_id = dict(zip(mapping["match_id"], mapping["sofascore_id"], strict=True))
+    assert by_id["2024-11-10_Genoa_Fiorentina"] == str(CLONE["event_id"])
+    assert by_id["2025-11-09_Genoa_Fiorentina"] == str(OLD["event_id"])
+    # the 2026-27 match had no row: the build appended it, and the mapping holds it the same run
+    appended = truth[truth["season"] == NEW["season"]]["match_id"].tolist()
+    assert len(appended) == 1 and by_id[appended[0]] == str(NEW["event_id"])
+    # a match of the importer's that the archive does not hold has a row and no event id
+    assert by_id["2025-11-08_Torino_Udinese"] is None
+    assert mapping["sofascore_id"].dropna().map(type).eq(str).all()
+    assert set(mapping["league"]) == {"serie_a"}
+    assert report["id_mapping"] == {"rows": 4, "with_event_id": 3, "finished_without_row": 0}
+    # every table's rows find their canonical match through it
+    for name in ("players", "team_stats", "incidents", "shots", "lineups"):
+        ids = set(world.frames()[name]["match_id"].astype(str))
+        assert ids <= set(mapping["sofascore_id"].dropna()), name
+
+
+def test_the_two_feeds_dating_a_match_a_day_apart_is_still_one_match(world):
+    """football-data.co.uk has Roma v Inter on 2012-02-04, ESPN on the 5th."""
+    truth = pd.read_parquet(world.matches)
+    pos = truth.index[truth["match_id"] == "2025-11-09_Genoa_Fiorentina"][0]
+    truth.at[pos, "match_id"] = "2025-11-08_Genoa_Fiorentina"
+    truth.at[pos, "match_date"] = pd.Timestamp("2025-11-08")
+    truth.to_parquet(world.matches)
+
+    world.build()
+    by_id = dict(zip(_mapping(world)["match_id"], _mapping(world)["sofascore_id"], strict=True))
+    assert by_id["2025-11-08_Genoa_Fiorentina"] == str(OLD["event_id"])
+    assert "2025-11-09_Genoa_Fiorentina" not in by_id  # and no second row under ESPN's date
+
+
+def test_an_unchanged_mapping_is_not_rewritten_and_a_stale_one_is_replaced(world):
+    world.build()
+    stamp = br.MAPPING_PATH.stat().st_mtime_ns
+    good = _mapping(world)
+    world.build()
+    assert br.MAPPING_PATH.stat().st_mtime_ns == stamp
+
+    # the file as the retired weekly script left it: built before the archive reached back,
+    # most matches without an event id, two columns nobody fills any more
+    stale = good.copy()
+    stale.loc[stale["season"] != NEW["season"], "sofascore_id"] = None
+    stale["fbref_hash"] = None
+    stale["understat_id"] = None
+    stale.to_parquet(br.MAPPING_PATH)
+    report = world.build()
+    assert report["parsed_now"] == 0  # nothing new in the archive: the mapping is rebuilt regardless
+    pd.testing.assert_frame_equal(_mapping(world), good)
+
+
+def test_a_finished_match_with_no_row_to_carry_its_event_id_is_counted(world):
+    truth = pd.read_parquet(world.matches)
+    truth = truth[truth["match_id"] != "2024-11-10_Genoa_Fiorentina"]
+    truth.to_parquet(world.matches)
+    calendar = br.load_calendar(world.root)
+    # straight on the function: a build would append the missing row first
+    report = br.write_match_id_mapping(calendar)
+    assert report == {"rows": 2, "with_event_id": 1, "finished_without_row": 2}  # the 2024-25 and 2026-27 matches
+
+
+def test_no_match_table_writes_no_mapping(world, tmp_path):
+    report = br.write_match_id_mapping(br.load_calendar(world.root), matches_path=tmp_path / "absent.parquet")
+    assert report == {"rows": 0, "with_event_id": 0, "finished_without_row": 0}
+    assert not br.MAPPING_PATH.exists()
 
 
 def test_every_row_carries_the_round_the_calendar_gives_its_match(world):

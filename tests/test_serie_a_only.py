@@ -540,17 +540,13 @@ def test_an_inactive_leagues_fixture_file_cannot_vouch_for_fixture_freshness(mon
 
 
 def _silent_failure_inputs(data_dir: Path) -> None:
-    """Serie A healthy; the EPL carrying the two defects a frozen league keeps
-    forever (no Sofascore ids, a past fixture that never got a result)."""
+    """Serie A healthy; the EPL carrying the defect a frozen league keeps
+    forever (a past fixture that never got a result)."""
     parsed = data_dir / "parsed"
     parsed.mkdir(parents=True)
-    pd.DataFrame(
-        {
-            "league": ["serie_a", "serie_a", EPL, EPL],
-            "sofascore_id": [11.0, 12.0, None, None],
-            "understat_id": [None, None, 501.0, 502.0],
-        }
-    ).to_parquet(parsed / "match_id_mapping.parquet")
+    pd.DataFrame({"league": ["serie_a", "serie_a"], "sofascore_id": ["11", "12"]}).to_parquet(
+        parsed / "match_id_mapping.parquet"
+    )
     # Naive dates, like the real matches.parquet: the check used to compare them
     # with an aware "now", raise, and report status ERROR on every real run.
     pd.DataFrame(
@@ -571,14 +567,59 @@ def test_the_silent_failure_checks_skip_an_inactive_leagues_frozen_rows(monkeypa
     checks = hc.check_silent_failures()
     mapping, results = checks["mapping_coverage"], checks["results_staleness"]
     assert results == {"status": "OK", "issues": [], "serie_a_past_unresulted": 0}
-    assert not any(EPL in issue for issue in mapping["issues"]) and "premier_league_sofascore_id" not in mapping
-    # Understat is not a source any more: an empty understat_id column is no finding.
-    assert mapping["status"] == "OK" and mapping["issues"] == []
+    assert mapping == {"status": "OK", "issues": [], "rows": 2, "with_event_id": 2}
 
     with active_leagues(*BOTH):
         checks = hc.check_silent_failures()
-    assert any(issue.startswith(f"{EPL}: sofascore_id is 0") for issue in checks["mapping_coverage"]["issues"])
     assert any(issue.startswith(f"{EPL}: 1 past-dated") for issue in checks["results_staleness"]["issues"])
+
+
+def _record_index(path: Path, events: dict[int, str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"event_id": list(events), "season": list(events.values())}).to_parquet(path)
+
+
+def test_a_match_of_the_record_the_mapping_does_not_hold_is_a_warning_that_names_the_seasons(tmp_path):
+    """2026-12-05: ids for 2,281 of 6,209 matches, ten seasons of shots reaching
+    no feature, and a check that said OK because one row had an id."""
+    from scripts.pipeline import health_check as hc
+
+    mapping, index = tmp_path / "match_id_mapping.parquet", tmp_path / "espn" / "matches.parquet"
+    _record_index(index, {101: "2013-2014", 102: "2019-2020", 201: "2025-2026", 202: "2026-2027"})
+    pd.DataFrame(
+        {"match_id": ["a", "b", "c"], "sofascore_id": ["201", "202", None], "fbref_hash": [None] * 3}
+    ).to_parquet(mapping)
+
+    found = hc._mapping_coverage(mapping, index)
+    assert found["status"] == "WARNING" and found["stranded"] == 2 and found["record_matches"] == 4
+    assert len(found["issues"]) == 1
+    assert found["issues"][0].startswith("2 of 4 matches of the ESPN record (2013-2014 to 2019-2020)")
+    assert "build_espn_record" in found["issues"][0]
+
+    pd.DataFrame({"match_id": list("abcd"), "sofascore_id": ["101", "102", "201", "202"]}).to_parquet(mapping)
+    assert hc._mapping_coverage(mapping, index) == {
+        "status": "OK",
+        "issues": [],
+        "rows": 4,
+        "with_event_id": 4,
+        "record_matches": 4,
+        "stranded": 0,
+    }
+
+
+def test_the_mapping_check_reports_a_missing_file_an_empty_one_and_an_unreadable_one(tmp_path):
+    from scripts.pipeline import health_check as hc
+
+    mapping, index = tmp_path / "match_id_mapping.parquet", tmp_path / "no-record.parquet"
+    assert hc._mapping_coverage(mapping, index)["status"] == "MISSING"
+
+    pd.DataFrame({"match_id": ["a"], "sofascore_id": [None]}).to_parquet(mapping)
+    empty = hc._mapping_coverage(mapping, index)
+    assert empty["status"] == "WARNING" and "no row" in empty["issues"][0]
+
+    mapping.write_text("not a parquet file")
+    broken = hc._mapping_coverage(mapping, index)
+    assert broken["status"] == "ERROR" and broken["issues"] == [] and broken["error"]
 
 
 def test_a_missing_friendlies_file_is_judged_by_whether_the_signal_is_in_use(monkeypatch, tmp_path):

@@ -15,6 +15,7 @@ Reads ``data/external/espn/{scoreboards,summaries}`` (written by
     data/external/espn/lineups.parquet                  the whole matchday squad
     data/external/espn/matches.parquet                  one row per finished match (index)
     data/external/espn/players.parquet                  one row per player: profile + career in the record
+    data/parsed/match_id_mapping.parquet                ESPN event id <-> canonical match id
     data/parsed/european_matches.json                   every club's UEFA matches (fixture congestion)
     data/parsed/coppa_italia_matches.json               every club's Coppa Italia / Supercoppa matches
 
@@ -23,8 +24,8 @@ finished match football-data.co.uk has not published yet).
 
 The ``sofascore`` directory is where every feature loader looks for these
 tables; the rows say ``source: "espn"``. ``match_id`` there is ESPN's event id
-and ``data/parsed/match_id_mapping.parquet`` (rebuilt at the end from the
-calendar files) joins it to the canonical ``{date}_{home}_{away}``.
+and ``data/parsed/match_id_mapping.parquet`` (``write_match_id_mapping``, at
+the end of every build) joins it to the canonical ``{date}_{home}_{away}``.
 
 Incremental by content, not by existence: the index keeps each summary file's
 mtime (``source_mtime``) and a file is parsed again when it is newer than the
@@ -58,6 +59,8 @@ LINEUPS_PATH = ARCHIVE_DIR / "lineups.parquet"
 PLAYER_DIR_PATH = ARCHIVE_DIR / "players.parquet"
 EUROPEAN_PATH = DATA_DIR / "parsed" / "european_matches.json"
 COPPA_PATH = DATA_DIR / "parsed" / "coppa_italia_matches.json"
+MAPPING_PATH = DATA_DIR / "parsed" / "match_id_mapping.parquet"
+MAPPING_COLUMNS = ["match_id", "match_date", "home_team", "away_team", "season", "league", "sofascore_id"]
 # ESPN competition slug -> which congestion file the match belongs to.
 _DOMESTIC_CUPS = ("ita.coppa_italia", "ita.super_cup")
 
@@ -740,6 +743,75 @@ def _espn_cells(row: Any) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# event id <-> canonical match id
+# ---------------------------------------------------------------------------
+
+
+def write_match_id_mapping(
+    calendar: dict[str, list[er.EspnMatch]], matches_path: Path | None = None, out_path: Path | None = None
+) -> dict[str, int]:
+    """One row per ``matches.parquet`` row with the ESPN event id of the same match.
+
+    Every table this module writes is keyed on ESPN's event id; every feature
+    is keyed on the canonical ``{date}_{home}_{away}``. This file is the only
+    join between the two (shot-level xG, first-half splits, the goal timeline
+    all inner-join on it), so a match missing here has shots and incidents on
+    disk that no feature ever reads.
+
+    The event id sits in the column the readers already select,
+    ``sofascore_id``, as text. The join is ``(season, home, away)``, the key
+    ``update_matches`` uses: a pairing is played once a season and the two
+    feeds do not always agree on the day (football-data.co.uk has Roma v Inter
+    on 2012-02-04, ESPN on the 5th).
+
+    Until 2026-12-05 a separate script built this file from the fixture JSONs
+    and only the weekly job ran it. The copy on disk predated the archive's
+    extension back to 2010-11: nothing before 2020-21 was mapped, and 64
+    shot-quality columns (eight of them inputs of each O/U model) were blank
+    for the ten seasons of shots lying next to it.
+
+    Written only when it differs from the file on disk. Returns the row count,
+    how many carry an event id, and how many finished matches of the calendar
+    have no row to carry theirs (``update_matches`` names the reason).
+    """
+    matches_path = matches_path or MATCHES_PATH
+    out_path = out_path or MAPPING_PATH
+    report = {"rows": 0, "with_event_id": 0, "finished_without_row": 0}
+    if not matches_path.exists():
+        return report
+    matches = pd.read_parquet(matches_path, columns=["match_id", "match_date", "home_team", "away_team", "season"])
+    event_ids = {
+        (season, m.home_team, m.away_team): str(m.event_id) for season, entries in calendar.items() for m in entries
+    }
+    keys = list(zip(matches["season"].astype(str), matches["home_team"], matches["away_team"], strict=True))
+    mapping = matches.copy()
+    mapping["match_date"] = pd.to_datetime(mapping["match_date"], errors="coerce")
+    mapping["season"] = mapping["season"].astype(str)
+    mapping["league"] = "serie_a"
+    mapping["sofascore_id"] = pd.Series([event_ids.get(k) for k in keys], index=mapping.index, dtype=object)
+    mapping = mapping[MAPPING_COLUMNS].reset_index(drop=True)
+
+    held = set(keys)
+    report["rows"] = int(len(mapping))
+    report["with_event_id"] = int(mapping["sofascore_id"].notna().sum())
+    report["finished_without_row"] = sum(
+        1
+        for season, entries in calendar.items()
+        for m in entries
+        if m.status == "finished" and (season, m.home_team, m.away_team) not in held
+    )
+    if out_path.exists():
+        try:
+            on_disk = pd.read_parquet(out_path)
+        except (OSError, ValueError):
+            on_disk = None
+        if on_disk is not None and list(on_disk.columns) == MAPPING_COLUMNS and on_disk.equals(mapping):
+            return report
+    atomic_write_parquet(out_path, mapping)
+    return report
+
+
+# ---------------------------------------------------------------------------
 # orchestration
 # ---------------------------------------------------------------------------
 
@@ -833,6 +905,7 @@ def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
     cups = write_cup_matches(root)
     fixtures = write_fixtures(calendar, half_times)
     ground_truth = update_matches(index, shots_ready) if not index.empty else {}
+    id_mapping = write_match_id_mapping(calendar)
 
     report = {
         "seasons": len(calendar),
@@ -844,6 +917,7 @@ def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
         "players_known": int(len(directory)),
         "players_with_profile": int(directory["has_profile"].sum()) if not directory.empty else 0,
         "matches_parquet": ground_truth,
+        "id_mapping": id_mapping,
     }
     log.info("ESPN record: %s", json.dumps(report))
     return report
