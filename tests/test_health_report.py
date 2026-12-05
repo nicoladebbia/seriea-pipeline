@@ -250,3 +250,45 @@ def test_no_archive_is_nothing_to_grade_and_the_table_is_never_opened(tmp_path, 
     table.unlink()
     out = hc.check_predictions_graded(NOON)
     assert out["status"] == "OK" and out["detail"] == "no prediction archived yet"
+
+
+# --- the monitor does not open a switched-off feature to ask how much of it was used ------------
+
+
+def test_api_usage_is_not_looked_at_while_sentiment_is_off(monkeypatch):
+    """Only sentiment spends the web-search limits. With RUN_SENTIMENT unset
+    the monitor imported its module anyway, and the import logged "No web
+    search API key set ... sentiment will use fallback data" on every
+    30-minute cycle, about a feature that cannot run."""
+    import sys
+    import types
+
+    from scripts.pipeline import monitor
+
+    class Tracker:
+        def __init__(self, status: dict):
+            self.status = status
+            self.asked = 0
+
+        def get_status(self) -> dict:
+            self.asked += 1
+            return self.status
+
+    tracker = Tracker({
+        "gemini": {"used": 4400, "limit": 4500, "pct_used": 97.8, "remaining": 100, "period": "monthly"},
+        "groq": {"used": 21, "limit": 25, "pct_used": 84.0, "remaining": 4, "period": "daily"},
+    })
+    stub = types.ModuleType("scripts.prediction.sentiment_analyzer")
+    stub._usage_tracker = tracker  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "scripts.prediction.sentiment_analyzer", stub)
+
+    monkeypatch.delenv("RUN_SENTIMENT", raising=False)
+    assert monitor.check_api_usage() == ({}, []) and tracker.asked == 0
+
+    monkeypatch.setenv("RUN_SENTIMENT", "1")
+    usage, issues = monitor.check_api_usage()
+    assert tracker.asked == 1 and set(usage) == {"gemini", "groq"}
+    assert [level for level, _ in issues] == ["CRITICAL", "WARNING"]
+    assert "gemini monthly limit EXHAUSTED: 4400/4500" in issues[0][1]
+    assert "groq daily usage high: 21/25" in issues[1][1]
+

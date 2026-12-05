@@ -204,6 +204,10 @@ def check_gemini_api_key() -> Dict:
         return {"status": "WARNING", "detail": f"Gemini check failed: {err[:80]}"}
 
 
+def _sentiment_enabled() -> bool:
+    return os.environ.get("RUN_SENTIMENT", "").lower() in ("1", "true", "yes")
+
+
 def check_groq_api_key() -> Dict:
     """Validate the Groq API key with a minimal request.
 
@@ -212,7 +216,7 @@ def check_groq_api_key() -> Dict:
     not page — it was the channel's only CRITICAL on go-live morning, over a
     feature that cannot run. Flipping RUN_SENTIMENT=1 re-arms the probe.
     """
-    if os.environ.get("RUN_SENTIMENT", "").lower() not in ("1", "true", "yes"):
+    if not _sentiment_enabled():
         return {"status": "OK",
                 "detail": "sentiment disabled (RUN_SENTIMENT unset) — key not probed"}
     key = _load_env_key("GROQ_API_KEY")
@@ -579,6 +583,40 @@ def send_macos_notification(title: str, message: str):
 
 # ─── Main monitor ───
 
+def check_api_usage() -> tuple[Dict, list]:
+    """Web-search API usage against its limits, and the issues it raises.
+
+    Only sentiment spends these limits, and sentiment is off unless
+    RUN_SENTIMENT is set (the gate of the Groq key probe). While it is off the
+    tracker is not opened: importing its module with no key logged a WARNING
+    about a feature that cannot run, on every 30-minute cycle.
+    """
+    if not _sentiment_enabled():
+        log.info("  API usage: not checked, sentiment disabled (RUN_SENTIMENT unset)")
+        return {}, []
+    issues: list = []
+    try:
+        from scripts.prediction.sentiment_analyzer import _usage_tracker
+        usage = _usage_tracker.get_status()
+    except Exception as e:
+        log.debug(f"API usage check skipped: {e}")
+        return {}, []
+    for provider, info in usage.items():
+        pct = info.get("pct_used", 0)
+        remaining = info.get("remaining", 0)
+        period = info.get("period", "?")
+        if pct >= 95:
+            issues.append(("CRITICAL",
+                f"[api_usage] {provider} {period} limit EXHAUSTED: "
+                f"{info['used']}/{info['limit']} ({pct}%) — sentiment will use fallback"))
+        elif pct >= 80:
+            issues.append(("WARNING",
+                f"[api_usage] {provider} {period} usage high: "
+                f"{info['used']}/{info['limit']} ({pct}%), {remaining} remaining"))
+        log.info(f"  {provider}: {info['used']}/{info['limit']} {period} ({pct}% used)")
+    return usage, issues
+
+
 def run_monitor() -> Dict:
     """Run all monitoring checks and return unified result."""
     log.info("=" * 50)
@@ -646,27 +684,12 @@ def run_monitor() -> Dict:
         result["issues"].append(("WARNING", f"[groq] {groq_check['detail']}"))
     log.info(f"  Groq: {groq_check['status']} — {groq_check['detail']}")
 
-    # 3b. API usage limits
+    # 3b. API usage limits (sentiment only; not looked at while it is off)
     log.info("Checking API usage limits...")
-    try:
-        from scripts.prediction.sentiment_analyzer import _usage_tracker
-        usage = _usage_tracker.get_status()
+    usage, usage_issues = check_api_usage()
+    if usage:
         result["checks"]["api_usage"] = usage
-        for provider, info in usage.items():
-            pct = info.get("pct_used", 0)
-            remaining = info.get("remaining", 0)
-            period = info.get("period", "?")
-            if pct >= 95:
-                result["issues"].append(("CRITICAL",
-                    f"[api_usage] {provider} {period} limit EXHAUSTED: "
-                    f"{info['used']}/{info['limit']} ({pct}%) — sentiment will use fallback"))
-            elif pct >= 80:
-                result["issues"].append(("WARNING",
-                    f"[api_usage] {provider} {period} usage high: "
-                    f"{info['used']}/{info['limit']} ({pct}%), {remaining} remaining"))
-            log.info(f"  {provider}: {info['used']}/{info['limit']} {period} ({pct}% used)")
-    except Exception as e:
-        log.debug(f"API usage check skipped: {e}")
+    result["issues"].extend(usage_issues)
 
     # 4. Pipeline staleness
     log.info("Checking pipeline staleness...")
