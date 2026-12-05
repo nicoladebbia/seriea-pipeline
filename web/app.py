@@ -8629,100 +8629,43 @@ def api_lineup_accuracy():
 # Match Events / History API
 # ---------------------------------------------------------------------------
 
-_sofascore_match_lookup = None  # cached (date, home, away) -> sofascore_match_id
+_sofascore_match_lookup: tuple[float, dict] | None = None  # (table mtime, lookup)
 
 
 def _get_sofascore_lookup():
-    """Build (date, normalized_home, normalized_away) -> sofascore_match_id lookup.
+    """(date, home, away) -> the record's match id, for every match the record holds.
 
-    Uses two sources:
-    1. player_match_stats.parquet — covers 2022-2023 onwards (precise dates)
-    2. Sofascore fixtures JSON files — covers 2017-2018 onwards (all seasons)
+    The ids are the match record's own (ESPN event ids since the 2026-12
+    rebuild; the tables kept their paths, hence the name). Built from the
+    player table, and rebuilt when that table is rewritten: it was built once
+    per process, so a match ingested after the dashboard started had no detail
+    page until the next restart.
     """
     global _sofascore_match_lookup
-    if _sofascore_match_lookup is not None:
-        return _sofascore_match_lookup
+    path = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
     try:
-        from config.team_names import normalize_team
-        from datetime import datetime
-        lookup = {}
-
-        # Source 1: fixtures JSON files (covers all seasons 2017+)
-        fixtures_dir = DATA_DIR / "external" / "sofascore"
-        for fx_file in sorted(fixtures_dir.glob("fixtures_*.json")):
-            try:
-                with open(fx_file) as f:
-                    fixtures = json.load(f)
-                for fix in fixtures:
-                    fid = fix.get("id")
-                    ts = fix.get("startTimestamp", 0)
-                    if not fid or not ts:
-                        continue
-                    d = datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
-                    h = normalize_team(fix.get("homeTeam", {}).get("name", ""))
-                    a = normalize_team(fix.get("awayTeam", {}).get("name", ""))
-                    if h and a:
-                        lookup[(d, h, a)] = int(fid)
-            except Exception:
-                continue
-
-        # Source 2: player_match_stats.parquet — both leagues (overwrites fixture
-        # estimates with precise dates). Must include EPL parquet too, otherwise
-        # _get_sofascore_lookup misses EPL match IDs and downstream features
-        # (match-events, match-detail) silently 404 for EPL queries.
-        try:
-            import pandas as pd
-            for fname in ("player_match_stats.parquet",
-                          "player_match_stats_premier_league.parquet"):
-                p = DATA_DIR / "external" / "sofascore" / fname
-                if not p.exists():
-                    continue
-                pms = pd.read_parquet(
-                    p, columns=["match_id", "date", "home_team", "away_team"]
-                ).drop_duplicates(subset="match_id")
-                for _, row in pms.iterrows():
-                    d = str(row["date"])[:10]
-                    h = normalize_team(str(row["home_team"]))
-                    a = normalize_team(str(row["away_team"]))
-                    lookup[(d, h, a)] = int(row["match_id"])
-        except Exception:
-            pass
-
-        _sofascore_match_lookup = lookup
-        log.info(f"Sofascore lookup: {len(lookup)} matches indexed")
-        return lookup
-    except Exception as e:
-        log.warning(f"Failed to build Sofascore lookup: {e}")
+        mtime = path.stat().st_mtime
+    except OSError:
         return {}
-
-
-def _load_subbed_off_map(ss_match_id: int) -> dict:
-    """Build {(is_home, minute) -> [player_name]} from match JSON starters' minutesPlayed.
-
-    Used to resolve the 'player out' in substitutions, since match_incidents
-    only stores the player coming IN.
-    """
-    result = {}  # (is_home, minute) -> [player_names]
+    if _sofascore_match_lookup is not None and _sofascore_match_lookup[0] == mtime:
+        return _sofascore_match_lookup[1]
     try:
-        matches_dir = DATA_DIR / "external" / "sofascore" / "matches"
-        for season_dir in sorted(matches_dir.glob("*"), reverse=True):
-            match_file = season_dir / f"{ss_match_id}.json"
-            if match_file.exists():
-                with open(match_file) as f:
-                    mdata = json.load(f)
-                for side, is_home in [("home", True), ("away", False)]:
-                    lineup = mdata.get(f"{side}_lineup", {})
-                    for p in lineup.get("starters", []):
-                        player = p.get("player", {})
-                        stats = p.get("statistics", {})
-                        mins = stats.get("minutesPlayed", 90)
-                        if mins < 88:  # Was subbed off
-                            key = (is_home, mins)
-                            result.setdefault(key, []).append(player.get("name", ""))
-                break
-    except Exception:
-        pass
-    return result
+        import pandas as pd
+        from config.team_names import normalize_team
+
+        rows = pd.read_parquet(
+            path, columns=["match_id", "date", "home_team", "away_team"]
+        ).drop_duplicates(subset="match_id")
+        lookup = {
+            (str(day)[:10], normalize_team(str(home)), normalize_team(str(away))): int(match_id)
+            for match_id, day, home, away in zip(rows["match_id"], rows["date"], rows["home_team"], rows["away_team"])
+        }
+    except Exception as e:
+        log.warning("Failed to build the match id lookup: %s", e)
+        return {}
+    _sofascore_match_lookup = (mtime, lookup)
+    log.info("Match id lookup: %d matches indexed", len(lookup))
+    return lookup
 
 
 # ── Venue lookup (home stadiums for SA + EPL) ──────────────────────────
@@ -9040,313 +8983,308 @@ def _venue_for_home(league: str, home_team: str) -> str:
     return _HOME_VENUES.get(home_team, "")
 
 
+_RECORD_TABLES = {
+    "player_stats": ("sofascore", "player_match_stats.parquet"),
+    "team_stats": ("sofascore", "match_team_stats.parquet"),
+    "incidents": ("sofascore", "match_incidents.parquet"),
+    "shots": ("sofascore", "all_shots_with_xg.parquet"),
+    "lineups": ("espn", "lineups.parquet"),
+}
+
+
+def _record_rows(table: str, match_id: int):
+    """One match's rows of a match-record table (DATA_CATALOG: "Tables built
+    from it"). An empty frame when the table or the match is not there.
+
+    The shots table types its match id as a string and the others as an int
+    (build_espn_record.TABLES); the column's own dtype decides, so a table
+    retyped tomorrow is still read."""
+    import pandas as pd
+
+    folder, name = _RECORD_TABLES[table]
+    frame = _read_parquet_cached(DATA_DIR / "external" / folder / name)
+    if frame.empty or "match_id" not in frame.columns:
+        return pd.DataFrame()
+    key = str(match_id) if frame["match_id"].dtype == object else int(match_id)
+    return frame[frame["match_id"] == key]
+
+
+def _whole(value) -> int | None:
+    """A count as an int, None when the record does not hold it (never 0)."""
+    import pandas as pd
+
+    return None if value is None or pd.isna(value) else int(round(float(value)))
+
+
+def _decimal(value, digits: int = 2) -> float | None:
+    import pandas as pd
+
+    return None if value is None or pd.isna(value) else round(float(value), digits)
+
+
 def _load_match_team_stats(ss_match_id: int) -> dict:
-    """Load match team stats (possession, shots, xG, fouls, corners, ...).
+    """Both sides' numbers per period, as the record holds them.
 
-    Returns: {
-        "home": {ALL: {...}, "1ST": {...}, "2ND": {...}},
-        "away": {ALL: {...}, "1ST": {...}, "2ND": {...}}
-    }
-
-    Empty dicts for missing periods/teams.
+    Returns {"home": {"ALL": {...}, "1ST": {...}, "2ND": {...}}, "away": {...}};
+    a number the record does not hold for a period is left out.
     """
-    out = {"home": {}, "away": {}}
+    out: dict = {"home": {}, "away": {}}
     try:
-        import pandas as pd
-        # Try SA file first, then EPL file. The match_id is unique across leagues
-        # so only one will have rows for any given ss_match_id.
-        df = None
-        for fname in ("match_team_stats.parquet",
-                      "match_team_stats_premier_league.parquet"):
-            p = DATA_DIR / "external" / "sofascore" / fname
-            if not p.exists():
-                continue
-            cand = _read_parquet_cached(p)
-            cand = cand[cand["match_id"] == ss_match_id]
-            if not cand.empty:
-                df = cand
-                break
-        if df is None or df.empty:
-            return out
-        # Pick interesting columns; ignore rare/missing ones gracefully
-        keys = ("possession", "total_shots", "shots_on_target",
-                "shots_inside_box", "corners", "fouls", "offsides",
-                "xg", "accurate_passes", "total_passes",
-                "total_tackles", "interceptions", "clearances",
-                "duel_won_pct", "big_chances_scored", "big_chances_missed",
-                "gk_saves")
-        for _, row in df.iterrows():
+        rows = _record_rows("team_stats", ss_match_id)
+        skip = {"season", "match_id", "date", "round", "home_team", "away_team", "home_score",
+                "away_score", "period", "team", "opponent", "is_home", "source"}
+        for _, row in rows.iterrows():
             side = "home" if bool(row.get("is_home", False)) else "away"
-            period = str(row.get("period", "ALL"))
-            blk = {}
-            for k in keys:
-                v = row.get(k)
-                if v is None or (isinstance(v, float) and pd.isna(v)):
-                    continue
-                blk[k] = float(v) if isinstance(v, (float, int)) else v
-            if blk:
-                out[side][period] = blk
+            block = {name: float(value) for name, value in row.items()
+                     if name not in skip and _decimal(value) is not None}
+            if block:
+                out[side][str(row.get("period", "ALL"))] = block
     except Exception as e:
         log.warning("team stats load failed for %d: %s", ss_match_id, e)
     return out
 
 
+# The match page's stat rows, in display order: (key, label, column or
+# (made, attempted), kind). Every column is one match_team_stats.parquet holds;
+# a number with no source (big chances, duels, touches in the box) has no row.
+_MATCH_STAT_ROWS: tuple[tuple[str, str, str | tuple[str, str], str], ...] = (
+    ("possession", "Possession", "possession", "pct"),
+    ("xg", "Expected Goals", "xg", "decimal"),
+    ("total_shots", "Total Shots", "total_shots", "count"),
+    ("shots_on_target", "Shots on Target", "shots_on_target", "count"),
+    ("shots_off_target", "Shots off Target", "shots_off_target", "count"),
+    ("blocked_shots", "Blocked Shots", "blocked_shots", "count"),
+    ("corners", "Corners", "corners", "count"),
+    ("offsides", "Offsides", "offsides", "count"),
+    ("gk_saves", "Goalkeeper Saves", "gk_saves", "count"),
+    ("passes", "Passes", "total_passes", "count"),
+    ("accurate_passes", "Accurate Passes", ("accurate_passes", "total_passes"), "of"),
+    ("accurate_crosses", "Accurate Crosses", ("accurate_crosses", "total_crosses"), "of"),
+    ("accurate_long_balls", "Accurate Long Balls", ("accurate_long_balls", "total_long_balls"), "of"),
+    ("tackles", "Tackles", "total_tackles", "count"),
+    ("tackles_won", "Tackles Won", ("tackles_won", "total_tackles"), "of"),
+    ("interceptions", "Interceptions", "interceptions", "count"),
+    ("clearances", "Clearances", "clearances", "count"),
+    ("fouls", "Fouls", "fouls", "count"),
+    ("yellow_cards", "Yellow Cards", "yellow_cards", "count"),
+    ("red_cards", "Red Cards", "red_cards", "count"),
+)
+_BLANK = "–"
+
+
+def _match_stat_rows(match_id: int) -> dict:
+    """The match page's stat table: {"ALL": [row, ...], "1ST": [...], "2ND": [...]}.
+
+    A row is {key, label, home, away, home_display, away_display, home_share,
+    away_share}; the shares (0-100) are the bar widths: the percentage itself
+    for possession and for "made of attempted", each side's part of the two
+    sides' total for a count. A row both sides lack is left out, and so is a
+    period with no row (the record splits shots, corners, fouls, cards and xG
+    by half; possession and passing are whole-match numbers).
+    """
+    blocks = _load_match_team_stats(match_id)
+    periods: dict = {}
+    for period in ("ALL", "1ST", "2ND"):
+        home, away = blocks["home"].get(period, {}), blocks["away"].get(period, {})
+        rows = []
+        for key, label, column, kind in _MATCH_STAT_ROWS:
+            cells = []
+            for block in (home, away):
+                if kind == "of":
+                    made, tried = block.get(column[0]), block.get(column[1])
+                    if made is None or tried is None:
+                        cells.append((None, _BLANK, 0.0))
+                    else:
+                        share = 100.0 * made / tried if tried else 0.0
+                        cells.append((made, f"{int(made)}/{int(tried)} ({share:.0f}%)" if tried else "0/0", share))
+                else:
+                    value = block.get(column)  # type: ignore[arg-type]
+                    if value is None:
+                        cells.append((None, _BLANK, 0.0))
+                    elif kind == "pct":
+                        cells.append((value, f"{value:.0f}%", value))
+                    elif kind == "decimal":
+                        cells.append((value, f"{value:.2f}", value))
+                    else:
+                        cells.append((value, str(int(value)), value))
+            (home_value, home_display, home_share), (away_value, away_display, away_share) = cells
+            if home_value is None and away_value is None:
+                continue
+            if kind in ("count", "decimal"):
+                total = (home_value or 0.0) + (away_value or 0.0)
+                home_share = 100.0 * (home_value or 0.0) / total if total else 0.0
+                away_share = 100.0 * (away_value or 0.0) / total if total else 0.0
+            rows.append({
+                "key": key, "label": label,
+                "home": home_value, "away": away_value,
+                "home_display": home_display, "away_display": away_display,
+                "home_share": round(home_share, 1), "away_share": round(away_share, 1),
+            })
+        if rows:
+            periods[period] = rows
+    return periods
+
+
 def _load_match_events(ss_match_id: int) -> dict:
-    """Events (goals, cards, subs) for a match id, from the incidents table."""
+    """Goals, cards and substitutions of a match, from the record's incidents.
+
+    A goal's ``is_home`` is the side it counted for (an own goal is the
+    beneficiary's: measured on 400 matches with one, 395 add up to the score
+    that way). A substitution's ``player`` is the man going off.
+    """
+    empty: dict = {"goals": [], "cards": [], "substitutions": []}
     try:
         import pandas as pd
-        inc_path = DATA_DIR / "external" / "sofascore" / "match_incidents.parquet"
-        if not inc_path.exists():
-            return {"goals": [], "cards": [], "substitutions": []}
-        df = pd.read_parquet(inc_path)
-        df = df[df["match_id"] == ss_match_id]
+
+        df = _record_rows("incidents", ss_match_id)
         if df.empty:
-            return {"goals": [], "cards": [], "substitutions": []}
+            return empty
 
-        # Pre-load subbed-off map for resolving player_out
-        subbed_off = _load_subbed_off_map(ss_match_id)
-        # Track which subbed-off players have been assigned
-        used_off = set()
+        def text(value) -> str:
+            return "" if value is None or pd.isna(value) else str(value)
 
-        goals = []
-        cards = []
-        subs = []
+        goals, cards, subs = [], [], []
         for _, row in df.iterrows():
-            itype = str(row.get("incident_type", ""))
-            minute = int(row.get("minute", 0))
-            added = int(row.get("added_time", 0)) if pd.notna(row.get("added_time")) else 0
-            is_home = bool(row.get("is_home", False))
+            kind = text(row.get("incident_type"))
+            event = {
+                "minute": _whole(row.get("minute")) or 0,
+                "added_time": _whole(row.get("added_time")) or 0,
+                "is_home": bool(row.get("is_home", False)),
+            }
+            if kind == "goal":
+                goals.append({**event, "player": text(row.get("player_name")),
+                              "type": text(row.get("goal_type")) or "regular",
+                              "assist": text(row.get("assist_player"))})
+            elif kind == "card":
+                cards.append({**event, "player": text(row.get("player_name")),
+                              "card_type": text(row.get("card_type")) or text(row.get("incident_class")) or "yellow"})
+            elif kind == "substitution":
+                subs.append({**event, "player_out": text(row.get("player_name")),
+                             "player_in": text(row.get("player_in_name"))})
 
-            if itype == "goal":
-                goals.append({
-                    "player": str(row.get("player_name", "")),
-                    "minute": minute,
-                    "added_time": added,
-                    "is_home": is_home,
-                    "type": str(row.get("goal_type", "regular")),
-                    "assist": str(row.get("assist_player", "")) if pd.notna(row.get("assist_player")) else "",
-                })
-            elif itype == "card":
-                cards.append({
-                    "player": str(row.get("player_name", "")),
-                    "minute": minute,
-                    "added_time": added,
-                    "is_home": is_home,
-                    "card_type": str(row.get("card_type", row.get("incident_class", "yellow"))),
-                })
-            elif itype == "substitution":
-                player_out = str(row.get("player_name", ""))
-                player_in = str(row.get("player_in_name", ""))
-                # If player_out is empty, resolve from starters' minutes
-                if not player_out:
-                    candidates = subbed_off.get((is_home, minute), [])
-                    for c in candidates:
-                        if c not in used_off:
-                            player_out = c
-                            used_off.add(c)
-                            break
-                subs.append({
-                    "player_out": player_out,
-                    "player_in": player_in,
-                    "minute": minute,
-                    "added_time": added,
-                    "is_home": is_home,
-                })
-        return {
-            "goals": sorted(goals, key=lambda x: x["minute"]),
-            "cards": sorted(cards, key=lambda x: x["minute"]),
-            "substitutions": sorted(subs, key=lambda x: x["minute"]),
-        }
+        def clock(event: dict) -> tuple[int, int]:
+            return event["minute"], event["added_time"]
+
+        return {"goals": sorted(goals, key=clock), "cards": sorted(cards, key=clock),
+                "substitutions": sorted(subs, key=clock)}
     except Exception as e:
         log.warning(f"Error loading match events: {e}")
-        return {"goals": [], "cards": [], "substitutions": []}
+        return empty
 
 
-def _extract_player_stats_from_lineup_json(ss_match_id: int) -> dict:
-    """Extract per-player stats from lineup JSON data (for pre-2022 matches).
-
-    The Sofascore match JSONs store per-player statistics inside
-    home_lineup/away_lineup starters/substitutes objects, even for
-    old seasons that don't have player_match_stats.parquet data.
-    """
-    result = {"home": [], "away": []}
-    # Sofascore camelCase -> our API format
-    stat_map = {
-        "rating": "rating",
-        "minutesPlayed": "minutes",
-        "goals": "goals",
-        "totalShots": "total_shots",
-        "onTargetScoringAttempt": "shots_on_target",
-        "keyPass": "key_passes",
-        "totalPass": "total_passes",
-        "accuratePass": "accurate_passes",
-        "totalTackle": "tackles",
-        "wonTackle": "tackles_won",
-        "interceptionWon": "interceptions",
-        "totalClearance": "clearances",
-        "duelWon": "duels_won",
-        "duelLost": "duels_lost",
-        "aerialWon": "aerial_won",
-        "aerialLost": "aerial_lost",
-        "fouls": "fouls",
-        "wasFouled": "was_fouled",
-        "ballRecovery": "ball_recoveries",
-        "saves": "saves",
-        "bigChanceCreated": "big_chances_created",
-        "bigChanceMissed": "big_chances_missed",
-        "touches": "touches",
-        "totalContest": "dribbles_total",
-        "wonContest": "dribbles_won",
-        "dispossessed": "dispossessed",
-        "totalCross": "total_crosses",
-        "accurateCross": "accurate_crosses",
-        "totalLongBalls": "total_long_balls",
-        "accurateLongBalls": "accurate_long_balls",
-        "outfielderBlock": "blocks",
-        "totalOffside": "offsides",
-    }
-    try:
-        matches_dir = DATA_DIR / "external" / "sofascore" / "matches"
-        for season_dir in sorted(matches_dir.glob("*"), reverse=True):
-            match_file = season_dir / f"{ss_match_id}.json"
-            if match_file.exists():
-                with open(match_file) as f:
-                    mdata = json.load(f)
-                for side, key in [("home", "home_lineup"), ("away", "away_lineup")]:
-                    lineup = mdata.get(key, {})
-                    pos_map_inv = {"G": "G", "D": "D", "M": "M", "F": "F"}
-                    for p_list, is_starter in [(lineup.get("starters", []), True),
-                                                (lineup.get("substitutes", []), False)]:
-                        for p in p_list:
-                            player = p.get("player", {})
-                            stats = p.get("statistics", {})
-                            if not player.get("name"):
-                                continue
-                            entry = {
-                                "name": player.get("name", ""),
-                                "player_id": player.get("id"),
-                                "position": p.get("position", ""),
-                                "shirt_number": player.get("jerseyNumber") or p.get("shirtNumber"),
-                                "is_starter": is_starter,
-                                "minutes": 0,
-                                "rating": None,
-                                "goals": 0,
-                                "assists": 0,
-                                "xg": None,
-                                "xa": None,
-                                "xgot": None,
-                                "total_shots": 0,
-                                "shots_on_target": 0,
-                                "key_passes": 0,
-                                "accurate_passes": 0,
-                                "total_passes": 0,
-                                "tackles": 0,
-                                "interceptions": 0,
-                                "clearances": 0,
-                                "duels_won": 0,
-                                "duels_lost": 0,
-                                "aerial_won": 0,
-                                "aerial_lost": 0,
-                                "fouls": 0,
-                                "was_fouled": 0,
-                                "ball_recoveries": 0,
-                                "saves": 0,
-                                "big_chances_created": 0,
-                                "big_chances_missed": 0,
-                                "touches": 0,
-                                "blocks": 0,
-                            }
-                            for ss_key, our_key in stat_map.items():
-                                val = stats.get(ss_key)
-                                if val is not None:
-                                    if our_key == "rating":
-                                        entry["rating"] = round(float(val), 1)
-                                    elif our_key == "minutes":
-                                        entry["minutes"] = int(val)
-                                    else:
-                                        entry[our_key] = int(val) if isinstance(val, (int, float)) else 0
-                            result[side].append(entry)
-                # Sort: starters first, then by position
-                for side in ["home", "away"]:
-                    pos_order = {"G": 0, "D": 1, "M": 2, "F": 3}
-                    result[side].sort(
-                        key=lambda x: (0 if x["is_starter"] else 1,
-                                       pos_order.get(x.get("position", ""), 9))
-                    )
-                break
-    except Exception as e:
-        log.warning(f"Error extracting player stats from lineup JSON: {e}")
-    return result
+_POSITION_ORDER = {"G": 0, "D": 1, "M": 2, "F": 3}
 
 
 def _load_match_lineup(ss_match_id: int) -> dict:
-    """Load formation + starting XI for a Sofascore match_id."""
-    import glob as _glob
-    result = {"home": {"formation": "", "starters": [], "bench": []},
-              "away": {"formation": "", "starters": [], "bench": []}}
+    """Formation, starting eleven and bench of both sides, from the record's
+    line-up table (espn/lineups.parquet), each man with the minutes the player
+    table gives him (None when it has no row for him: he never came on, or
+    the match predates the player table)."""
+    result: dict = {"home": {"formation": "", "starters": [], "bench": []},
+                    "away": {"formation": "", "starters": [], "bench": []}}
     try:
-        # Try match JSON files. EPL JSONs live in matches_premier_league/ alongside SA's matches/.
-        match_file = None
-        for league_dir_name in ("matches", "matches_premier_league"):
-            matches_dir = DATA_DIR / "external" / "sofascore" / league_dir_name
-            if not matches_dir.exists():
-                continue
-            for season_dir in sorted(matches_dir.glob("*"), reverse=True):
-                cand = season_dir / f"{ss_match_id}.json"
-                if cand.exists():
-                    match_file = cand
-                    break
-            if match_file:
-                break
-        if match_file:
-            with open(match_file) as f:
-                mdata = json.load(f)
-            for side in ["home", "away"]:
-                lineup = mdata.get(f"{side}_lineup", {})
-                result[side]["formation"] = lineup.get("formation", "")
-                for p in lineup.get("starters", []):
-                    player = p.get("player", {})
-                    result[side]["starters"].append({
-                        "name": player.get("name", ""),
-                        "position": p.get("position", ""),
-                        "shirt_number": p.get("shirtNumber", 0),
-                    })
-                for p in lineup.get("substitutes", []):
-                    player = p.get("player", {})
-                    result[side]["bench"].append({
-                        "name": player.get("name", ""),
-                        "position": p.get("position", ""),
-                        "shirt_number": p.get("shirtNumber", 0),
-                    })
+        rows = _record_rows("lineups", ss_match_id)
+        if rows.empty:
+            return result
+        played = _record_rows("player_stats", ss_match_id)
+        minutes = ({str(player_id): _whole(value) for player_id, value in zip(played["player_id"], played["minutes"])}
+                   if not played.empty else {})
+        for side, is_home in (("home", True), ("away", False)):
+            listed = rows[rows["is_home"] == is_home]
+            formation = listed["formation"].dropna()
+            result[side]["formation"] = str(formation.iloc[0]) if len(formation) else ""
+            for _, row in listed.iterrows():
+                position = str(row.get("position") or "")
+                man = {
+                    "name": str(row.get("player_name") or ""),
+                    "player_id": _whole(row.get("player_id")),
+                    "position": position,
+                    "position_detail": str(row.get("position_detail") or ""),
+                    "shirt_number": _whole(row.get("shirt_number")),
+                    "minutes": minutes.get(str(row.get("player_id"))),
+                    "_order": (_POSITION_ORDER.get(position, 9), _whole(row.get("formation_place")) or 99),
+                }
+                result[side]["starters" if row.get("role") == "starter" else "bench"].append(man)
+            for group in ("starters", "bench"):
+                result[side][group].sort(key=lambda man: man["_order"])
+                for man in result[side][group]:
+                    del man["_order"]
     except Exception as e:
         log.warning(f"Error loading lineup for {ss_match_id}: {e}")
+    return result
 
-    # Fallback to player_match_stats if no JSON
-    if not result["home"]["starters"]:
-        try:
-            import pandas as pd
-            pms = pd.read_parquet(
-                DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
-            )
-            match_df = pms[pms["match_id"] == ss_match_id]
-            for side, is_home_val in [("home", True), ("away", False)]:
-                side_df = match_df[match_df["is_home"] == is_home_val]
-                starters = side_df[side_df.get("is_starter", pd.Series([True]*len(side_df))) == True]
-                bench = side_df[side_df.get("is_starter", pd.Series([True]*len(side_df))) == False]
-                for _, row in starters.iterrows():
-                    result[side]["starters"].append({
-                        "name": str(row.get("player_name", "")),
-                        "position": str(row.get("position", "")),
-                        "shirt_number": int(row.get("shirt_number", 0)) if pd.notna(row.get("shirt_number")) else 0,
-                    })
-                for _, row in bench.iterrows():
-                    result[side]["bench"].append({
-                        "name": str(row.get("player_name", "")),
-                        "position": str(row.get("position", "")),
-                        "shirt_number": int(row.get("shirt_number", 0)) if pd.notna(row.get("shirt_number")) else 0,
-                    })
-        except Exception:
-            pass
+
+def _match_shots(match_id: int) -> list:
+    """Every shot of a match with where it was taken from (2013-14 on).
+
+    ``shot_x`` is the distance from the goal line attacked and ``shot_y`` the
+    position across the pitch, both in percent of the pitch; ``xg`` is the
+    record's own shot model's."""
+    import pandas as pd
+
+    shots = []
+    try:
+        rows = _record_rows("shots", match_id)
+        for _, row in rows.iterrows():
+            def text(name: str) -> str | None:
+                value = row.get(name)
+                return None if value is None or pd.isna(value) else str(value)
+
+            minute = row.get("minute")
+            shots.append({
+                "player_name": text("player_name") or "",
+                "player_id": _whole(row.get("player_id")),
+                "is_home": bool(row.get("is_home", False)),
+                "shot_x": _decimal(row.get("shot_x"), 1),
+                "shot_y": _decimal(row.get("shot_y"), 1),
+                "xg": _decimal(row.get("xg"), 3),
+                "body_part": text("body_part"),
+                "situation": text("situation"),
+                "shot_type": text("shot_type"),
+                "zone": text("zone"),
+                "is_goal": bool(_whole(row.get("is_goal")) or 0),
+                "time": _whole(minute if minute is not None and pd.notna(minute) else row.get("time")),
+                "added_time": _whole(row.get("added_time")) or 0,
+            })
+        shots.sort(key=lambda shot: (shot["time"] or 0, shot["added_time"]))
+    except Exception as e:
+        log.warning("Error loading shots for %s: %s", match_id, e)
+    return shots
+
+
+# What the player table counts for each man in a match.
+_MATCH_PLAYER_COUNTS = ("goals", "assists", "total_shots", "shots_on_target", "fouls", "was_fouled",
+                        "offsides", "saves", "yellow_cards", "red_cards", "own_goals")
+
+
+def _match_player_stats(match_id: int) -> dict:
+    """Both sides' players with what the record counts for each: starters
+    first (keeper to forwards), then the men who came on. A count the record
+    does not hold for a man (an outfield player's saves) is None, not 0."""
+    result: dict = {"home": [], "away": []}
+    try:
+        rows = _record_rows("player_stats", match_id)
+        for _, row in rows.iterrows():
+            man = {
+                "name": str(row.get("player_name") or ""),
+                "player_id": _whole(row.get("player_id")),
+                "position": str(row.get("position") or ""),
+                "position_detail": str(row.get("position_detail") or ""),
+                "shirt_number": _whole(row.get("shirt_number")),
+                "is_starter": bool(row.get("is_starter", False)),
+                "minutes": _whole(row.get("minutes")) or 0,
+                "xg": _decimal(row.get("xg")),
+                "xa": _decimal(row.get("xa")),
+            }
+            for name in _MATCH_PLAYER_COUNTS:
+                man[name] = _whole(row.get(name))
+            result["home" if bool(row.get("is_home", False)) else "away"].append(man)
+        for side in ("home", "away"):
+            result[side].sort(key=lambda man: (not man["is_starter"],
+                                               _POSITION_ORDER.get(man["position"], 9) if man["is_starter"] else 0,
+                                               -man["minutes"], man["shirt_number"] or 99))
+    except Exception as e:
+        log.warning(f"Error loading player match stats: {e}")
     return result
 
 
@@ -9496,7 +9434,7 @@ def api_match_detail(date, home_team, away_team):
 
     result = {
         "match": {"date": date, "home_team": home, "away_team": away},
-        "team_stats": {"home": {}, "away": {}},
+        "team_stats": {},
         "player_stats": {"home": [], "away": []},
         "events": {"goals": [], "cards": [], "substitutions": []},
         "lineups": {"home": {}, "away": {}},
@@ -9504,239 +9442,23 @@ def api_match_detail(date, home_team, away_team):
         "pre_match": {},
     }
 
-    # --- Sofascore match_id lookup ---
+    # --- The record's id for this match, then everything the record holds ---
     lookup = _get_sofascore_lookup()
     ss_id = lookup.get((date, home, away))
-    swapped = False
     if not ss_id:
-        # Try reversed home/away (URL might have teams swapped)
+        # the URL may have the sides the other way round
         ss_id = lookup.get((date, away, home))
         if ss_id:
-            swapped = True
             home, away = away, home
             result["match"]["home_team"] = home
             result["match"]["away_team"] = away
 
-    # --- Match JSON (team stats, lineups, shotmap) ---
     if ss_id:
-        matches_dir = DATA_DIR / "external" / "sofascore" / "matches"
-        for season_dir in sorted(matches_dir.glob("*"), reverse=True):
-            match_file = season_dir / f"{ss_id}.json"
-            if match_file.exists():
-                try:
-                    with open(match_file) as f:
-                        mdata = json.load(f)
-
-                    # Team stats
-                    stats_raw = mdata.get("team_stats", {}).get("statistics", [])
-                    for period_block in stats_raw:
-                        if period_block.get("period") != "ALL":
-                            continue
-                        for group in period_block.get("groups", []):
-                            gname = group.get("groupName", "")
-                            for item in group.get("statisticsItems", []):
-                                key = item.get("key", item.get("name", ""))
-                                result["team_stats"]["home"][key] = {
-                                    "value": item.get("homeValue", item.get("home", "")),
-                                    "display": item.get("home", ""),
-                                    "group": gname,
-                                }
-                                result["team_stats"]["away"][key] = {
-                                    "value": item.get("awayValue", item.get("away", "")),
-                                    "display": item.get("away", ""),
-                                    "group": gname,
-                                }
-
-                    # Lineups from JSON
-                    for side in ["home", "away"]:
-                        lineup = mdata.get(f"{side}_lineup", {})
-                        result["lineups"][side] = {
-                            "formation": lineup.get("formation", ""),
-                            "starters": [],
-                            "bench": [],
-                        }
-                        for p in lineup.get("starters", []):
-                            player = p.get("player", {})
-                            stats = p.get("statistics", {})
-                            result["lineups"][side]["starters"].append({
-                                "name": player.get("name", ""),
-                                "short_name": player.get("shortName", ""),
-                                "position": p.get("position", ""),
-                                "shirt_number": player.get("jerseyNumber", ""),
-                                "rating": round(stats.get("rating", 0), 1) if stats.get("rating") else None,
-                                "minutes": stats.get("minutesPlayed", 90),
-                                "player_id": player.get("id"),
-                            })
-                        for p in lineup.get("substitutes", []):
-                            player = p.get("player", {})
-                            stats = p.get("statistics", {})
-                            result["lineups"][side]["bench"].append({
-                                "name": player.get("name", ""),
-                                "short_name": player.get("shortName", ""),
-                                "position": p.get("position", ""),
-                                "shirt_number": player.get("jerseyNumber", ""),
-                                "rating": round(stats.get("rating", 0), 1) if stats.get("rating") else None,
-                                "minutes": stats.get("minutesPlayed", 0),
-                                "player_id": player.get("id"),
-                            })
-
-                    # Shotmap from JSON
-                    shotmap = mdata.get("shotmap", {}).get("shotmap", [])
-                    for s in shotmap:
-                        player = s.get("player", {})
-                        coords = s.get("playerCoordinates") or {}
-                        gmc = s.get("goalMouthCoordinates") or {}
-                        result["shots"].append({
-                            "player_name": player.get("name", ""),
-                            "player_id": player.get("id"),
-                            "is_home": s.get("isHome", False),
-                            "shot_x": coords.get("x") if isinstance(coords, dict) else None,
-                            "shot_y": coords.get("y") if isinstance(coords, dict) else None,
-                            "goal_x": gmc.get("x") if isinstance(gmc, dict) else None,
-                            "goal_y": gmc.get("y") if isinstance(gmc, dict) else None,
-                            "goal_z": gmc.get("z") if isinstance(gmc, dict) else None,
-                            "xg": s.get("xg"),
-                            "xgot": s.get("xgot"),
-                            "body_part": s.get("bodyPart"),
-                            "situation": s.get("situation"),
-                            "shot_type": s.get("shotType"),
-                            "is_goal": s.get("shotType") == "goal",
-                            "time": s.get("time"),
-                            "added_time": s.get("addedTime"),
-                        })
-                except Exception as e:
-                    log.warning(f"Error loading match JSON {ss_id}: {e}")
-                break
-
-        # Events from incidents parquet
+        result["team_stats"] = _match_stat_rows(ss_id)
+        result["lineups"] = _load_match_lineup(ss_id)
+        result["shots"] = _match_shots(ss_id)
+        result["player_stats"] = _match_player_stats(ss_id)
         result["events"] = _load_match_events(ss_id)
-
-    # --- Player match stats (Sofascore) ---
-    if ss_id:
-        try:
-            pms = pd.read_parquet(
-                DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
-            )
-            match_pms = pms[pms["match_id"] == ss_id]
-            for _, row in match_pms.iterrows():
-                side = "home" if row.get("is_home") else "away"
-                p = {
-                    "name": str(row.get("player_name", "")),
-                    "player_id": int(row["player_id"]) if pd.notna(row.get("player_id")) else None,
-                    "position": str(row.get("position", "")),
-                    "shirt_number": int(row["shirt_number"]) if pd.notna(row.get("shirt_number")) else None,
-                    "is_starter": bool(row.get("is_starter", False)),
-                    "minutes": int(row["minutes"]) if pd.notna(row.get("minutes")) else 0,
-                    "rating": round(float(row["rating"]), 1) if pd.notna(row.get("rating")) else None,
-                    "goals": int(row["goals"]) if pd.notna(row.get("goals")) else 0,
-                    "assists": int(row["assists"]) if pd.notna(row.get("assists")) else 0,
-                    "xg": round(float(row["xg"]), 2) if pd.notna(row.get("xg")) else None,
-                    "xa": round(float(row["xa"]), 2) if pd.notna(row.get("xa")) else None,
-                    "xgot": round(float(row["xgot"]), 2) if pd.notna(row.get("xgot")) else None,
-                    "total_shots": int(row["total_shots"]) if pd.notna(row.get("total_shots")) else 0,
-                    "shots_on_target": int(row["shots_on_target"]) if pd.notna(row.get("shots_on_target")) else 0,
-                    "key_passes": int(row["key_passes"]) if pd.notna(row.get("key_passes")) else 0,
-                    "accurate_passes": int(row["accurate_passes"]) if pd.notna(row.get("accurate_passes")) else 0,
-                    "total_passes": int(row["total_passes"]) if pd.notna(row.get("total_passes")) else 0,
-                    "tackles": int(row["tackles"]) if pd.notna(row.get("tackles")) else 0,
-                    "interceptions": int(row["interceptions"]) if pd.notna(row.get("interceptions")) else 0,
-                    "clearances": int(row["clearances"]) if pd.notna(row.get("clearances")) else 0,
-                    "duels_won": int(row["duels_won"]) if pd.notna(row.get("duels_won")) else 0,
-                    "duels_lost": int(row["duels_lost"]) if pd.notna(row.get("duels_lost")) else 0,
-                    "aerial_won": int(row["aerial_won"]) if pd.notna(row.get("aerial_won")) else 0,
-                    "aerial_lost": int(row["aerial_lost"]) if pd.notna(row.get("aerial_lost")) else 0,
-                    "fouls": int(row["fouls"]) if pd.notna(row.get("fouls")) else 0,
-                    "was_fouled": int(row["was_fouled"]) if pd.notna(row.get("was_fouled")) else 0,
-                    "ball_recoveries": int(row["ball_recoveries"]) if pd.notna(row.get("ball_recoveries")) else 0,
-                    "saves": int(row["saves"]) if pd.notna(row.get("saves")) else 0,
-                    "big_chances_created": int(row["big_chances_created"]) if pd.notna(row.get("big_chances_created")) else 0,
-                    "big_chances_missed": int(row["big_chances_missed"]) if pd.notna(row.get("big_chances_missed")) else 0,
-                }
-                result["player_stats"][side].append(p)
-
-            # Sort: starters first (by position), then subs
-            for side in ["home", "away"]:
-                pos_order = {"G": 0, "D": 1, "M": 2, "F": 3}
-                result["player_stats"][side].sort(
-                    key=lambda x: (0 if x["is_starter"] else 1,
-                                   pos_order.get(x.get("position", ""), 9))
-                )
-        except Exception as e:
-            log.warning(f"Error loading player match stats: {e}")
-
-    # --- Fallback: extract player stats from lineup JSON (for pre-2022 matches) ---
-    if not result["player_stats"]["home"] and not result["player_stats"]["away"]:
-        for side, lineup_key in [("home", "home"), ("away", "away")]:
-            lineup = result["lineups"].get(side, {})
-            all_players = lineup.get("starters", []) + lineup.get("bench", [])
-            for p in all_players:
-                if not p.get("name"):
-                    continue
-                # Re-read from JSON lineup (which has statistics embedded)
-                result["player_stats"][side].append(p)
-        # If lineups have stats from JSON, re-extract with proper mapping
-        if result["lineups"]["home"].get("starters"):
-            result["player_stats"] = _extract_player_stats_from_lineup_json(ss_id)
-
-    # --- Fallback: build team stats from player stats ---
-    # Keys must match the renderStats() template in match.html
-    if not result["team_stats"]["home"] and result["player_stats"]["home"]:
-        for side in ["home", "away"]:
-            players = result["player_stats"][side]
-            if not players:
-                continue
-            total_shots = sum(p.get("total_shots", 0) for p in players)
-            shots_on = sum(p.get("shots_on_target", 0) for p in players)
-            shots_off = total_shots - shots_on
-            total_passes = sum(p.get("total_passes", 0) for p in players)
-            acc_passes = sum(p.get("accurate_passes", 0) for p in players)
-            tackles = sum(p.get("tackles", 0) for p in players)
-            clearances = sum(p.get("clearances", 0) for p in players)
-            interceptions = sum(p.get("interceptions", 0) for p in players)
-            fouls = sum(p.get("fouls", 0) for p in players)
-            saves = sum(p.get("saves", 0) for p in players)
-            duels_won = sum(p.get("duels_won", 0) for p in players)
-            duels_lost = sum(p.get("duels_lost", 0) for p in players)
-            aerial_won = sum(p.get("aerial_won", 0) for p in players)
-            aerial_lost = sum(p.get("aerial_lost", 0) for p in players)
-            ball_rec = sum(p.get("ball_recoveries", 0) for p in players)
-            key_passes = sum(p.get("key_passes", 0) for p in players)
-            touches = sum(p.get("touches", 0) for p in players)
-
-            pass_pct = round(acc_passes * 100 / total_passes) if total_passes else 0
-            duels_total = duels_won + duels_lost
-            duels_pct = round(duels_won * 100 / duels_total) if duels_total else 0
-            aerial_total = aerial_won + aerial_lost
-            aerial_pct = round(aerial_won * 100 / aerial_total) if aerial_total else 0
-
-            stats = {}
-            if total_shots:
-                stats["totalShotsOnGoal"] = {"value": total_shots, "display": str(total_shots), "group": "Shots"}
-                stats["shotsOnGoal"] = {"value": shots_on, "display": str(shots_on), "group": "Shots"}
-                if shots_off:
-                    stats["shotsOffGoal"] = {"value": shots_off, "display": str(shots_off), "group": "Shots"}
-            if total_passes:
-                stats["passes"] = {"value": total_passes, "display": str(total_passes), "group": "Passes"}
-                stats["accuratePasses"] = {"value": acc_passes, "display": f"{acc_passes}/{total_passes} ({pass_pct}%)", "group": "Passes"}
-            if tackles:
-                stats["totalTackle"] = {"value": tackles, "display": str(tackles), "group": "Defence"}
-            if clearances:
-                stats["totalClearance"] = {"value": clearances, "display": str(clearances), "group": "Defence"}
-            if interceptions:
-                stats["interceptionWon"] = {"value": interceptions, "display": str(interceptions), "group": "Defence"}
-            if ball_rec:
-                stats["ballRecovery"] = {"value": ball_rec, "display": str(ball_rec), "group": "Defence"}
-            if fouls:
-                stats["fouls"] = {"value": fouls, "display": str(fouls), "group": "Duels"}
-            if duels_total:
-                stats["duelWonPercent"] = {"value": f"{duels_pct}%", "display": f"{duels_pct}%", "group": "Duels"}
-            if aerial_total:
-                stats["aerialDuelsPercentage"] = {"value": f"{aerial_won}/{aerial_total} ({aerial_pct}%)", "display": f"{aerial_won}/{aerial_total} ({aerial_pct}%)", "group": "Duels"}
-            if saves:
-                stats["goalkeeperSaves"] = {"value": saves, "display": str(saves), "group": "Goalkeeping"}
-            if touches:
-                stats["touches"] = {"value": touches, "display": str(touches), "group": "Passes"}
-            result["team_stats"][side] = stats
 
     # --- Match metadata from features.parquet ---
     try:
@@ -9843,32 +9565,18 @@ def api_match_detail(date, home_team, away_team):
     except Exception as e:
         log.warning(f"Error loading pre-match features: {e}")
 
-    # --- Score from Sofascore team stats if not from features ---
+    # --- The score from the record when the frame has no row for the match ---
     if ss_id and "home_score" not in result["match"]:
         try:
-            # Try SA file first, then EPL — match_id is unique across leagues,
-            # so only one parquet has rows for any given ss_id. (Mirrors the
-            # dual-league idiom in _load_match_team_stats; EPL match-detail
-            # pages showed no score before this.)
-            row = None
-            for _fname in ("match_team_stats.parquet",
-                           "match_team_stats_premier_league.parquet"):
-                _p = DATA_DIR / "external" / "sofascore" / _fname
-                if not _p.exists():
-                    continue
-                mts = _read_parquet_cached(_p)
-                cand = mts[(mts["match_id"] == ss_id) & (mts["is_home"] == True)]
-                if not cand.empty:
-                    row = cand
-                    break
-            if row is not None and not row.empty:
-                r = row.iloc[0]
-                result["match"]["home_score"] = int(r["home_score"]) if pd.notna(r.get("home_score")) else None
-                result["match"]["away_score"] = int(r["away_score"]) if pd.notna(r.get("away_score")) else None
-                result["match"]["matchweek"] = int(r["round"]) if pd.notna(r.get("round")) else None
+            sides = _record_rows("team_stats", ss_id)
+            if not sides.empty:
+                r = sides.iloc[0]
+                result["match"]["home_score"] = _whole(r.get("home_score"))
+                result["match"]["away_score"] = _whole(r.get("away_score"))
+                result["match"]["matchweek"] = _whole(r.get("round"))
                 result["match"]["season"] = str(r["season"]) if pd.notna(r.get("season")) else None
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning("Error reading the score of %s from the record: %s", ss_id, e)
 
     return jsonify(result)
 
