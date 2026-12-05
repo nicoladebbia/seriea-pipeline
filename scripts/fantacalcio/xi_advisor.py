@@ -32,7 +32,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -1231,7 +1231,8 @@ def build_scorer_edges() -> dict | None:
     """scorer_odds_raw.json -> scorer_edges.json (pid-keyed, advisor-ready).
 
     All fragile work happens HERE, once per fetch, inspectable in the
-    artifact: market full name -> board pid and -> understat rate, both via
+    artifact: market full name -> board pid and -> the player's own scoring
+    record at the club (the match record, this season and the last), both via
     the same 3-tier folded-name ladder (_avail_lookup) scoped to the event's
     two clubs. Ambiguity fails open — an unmatched price is dropped, never
     guessed."""
@@ -1244,12 +1245,7 @@ def build_scorer_edges() -> dict | None:
     for pl in board["players"]:
         if pl.get("status") != "DEPARTED":
             brows_by_team.setdefault(NT(pl["team"]), []).append(pl)
-    us = pd.read_parquet(ROOT / "data" / "parsed" / "understat_players.parquet",
-                         columns=["league", "season", "team", "player",
-                                  "matches", "goals"])
-    us = us[(us.league == "ITA-Serie A")
-            & (us.season.isin(_us_seasons()))].copy()
-    us["tnorm"] = [NT(t) for t in us.team]
+    us = _scoring_record()
     by_pid: dict = {}
     matches_out = []
     for eid, ev in (raw.get("events") or {}).items():
@@ -1329,20 +1325,61 @@ def build_scorer_edges() -> dict | None:
     return out
 
 
-def _us_seasons() -> list[str]:
-    """Current + previous season tags in understat format, derived from
+def _record_seasons() -> list[str]:
+    """Current + previous season as the match record writes them, derived from
     SEASON ('2026-27' -> ['2025-2026', '2026-2027']) — never a literal."""
     y1 = int("20" + SEASON.split("-")[0][-2:]) if len(SEASON.split("-")[0]) == 2 \
         else int(SEASON.split("-")[0])
     return [f"{y1 - 1}-{y1}", f"{y1}-{y1 + 1}"]
 
 
-def _scorer_by_pid() -> dict[int, dict]:
+def _scoring_record() -> pd.DataFrame:
+    """One row per player per club: matches played and goals scored for that
+    club this season and the last, from the match record (tnorm, player,
+    matches, goals). A man listed in a squad who did not come on has not
+    played a match.
+
+    Until 2026-12-05 this was Understat's season table, a file that has not
+    existed since the rebuild: every build raised FileNotFoundError inside the
+    scheduler's guard and the edges on file stayed the ones of 20 September."""
+    rows = pd.read_parquet(
+        ROOT / "data" / "external" / "sofascore" / "player_match_stats.parquet",
+        columns=["season", "team", "player_name", "minutes", "goals"])
+    rows = rows[rows.season.isin(_record_seasons()) & (rows.minutes.fillna(0) > 0)]
+    out = (rows.assign(tnorm=[NT(t) for t in rows.team])
+           .groupby(["tnorm", "player_name"], as_index=False)
+           .agg(matches=("minutes", "size"), goals=("goals", "sum")))
+    return out.rename(columns={"player_name": "player"})
+
+
+# An edge is the price of ONE match: it stands until that match has been played.
+SCORER_MATCH_H = 3.0
+
+
+def _scorer_by_pid(now: datetime | None = None) -> dict[int, dict]:
+    """The edges of the matches still to be played, by board pid.
+
+    The file is rebuilt when a price is fetched and kept until the next one.
+    Read whole, it put the price of a September match on this week's row (the
+    tilt, the market's goal rate, and the penalty premium dropped) for as long
+    as no newer price arrived: two and a half months without an Odds API key."""
     try:
         d = json.loads(SCORER_EDGES.read_text())
-        return {int(k): v for k, v in (d.get("by_pid") or {}).items()}
     except (OSError, ValueError):
         return {}
+    now = now or datetime.now(UTC)
+    to_play: set[str] = set()
+    for match in d.get("matches") or []:
+        try:
+            kickoff = datetime.fromisoformat(str(match.get("commence")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if kickoff.tzinfo is None:
+            kickoff = kickoff.replace(tzinfo=UTC)
+        if now < kickoff + timedelta(hours=SCORER_MATCH_H):
+            to_play |= {NT(match.get("home") or ""), NT(match.get("away") or "")}
+    return {int(k): v for k, v in (d.get("by_pid") or {}).items()
+            if NT(v.get("team") or "") in to_play}
 
 
 def _scorer_age_h() -> float | None:

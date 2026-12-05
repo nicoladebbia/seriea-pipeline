@@ -1470,7 +1470,7 @@ def test_pois_cdf_and_team_lambda_solver():
 
 def test_scorer_edges_zero_sum_and_name_ladder(tmp_path, monkeypatch):
     """Full chain on a synthetic raw file: market full names -> board
-    surnames + understat nicknames via the folded ladder; shares zero-sum
+    surnames + the match record's names via the folded ladder; shares zero-sum
     per club; the hot-market newcomer gets the positive edge."""
     import json
     import math
@@ -1479,7 +1479,7 @@ def test_scorer_edges_zero_sum_and_name_ladder(tmp_path, monkeypatch):
 
     import scripts.fantacalcio.xi_advisor as xa
     (tmp_path / "data" / "upcoming").mkdir(parents=True)
-    (tmp_path / "data" / "parsed").mkdir(parents=True)
+    (tmp_path / "data" / "external" / "sofascore").mkdir(parents=True)
     (tmp_path / "data" / "fantacalcio").mkdir(parents=True)
     lam_h, lam_a = 1.2, 1.2
     p_under = xa._pois_cdf(2, lam_h + lam_a)
@@ -1511,18 +1511,24 @@ def test_scorer_edges_zero_sum_and_name_ladder(tmp_path, monkeypatch):
          "status": "DEPARTED"}]}
     (tmp_path / "data" / "fantacalcio" / "auction_board.json").write_text(
         json.dumps(board))
-    pd.DataFrame([
-        {"league": "ITA-Serie A", "season": "2025-2026", "team": "Genoa",
-         "player": "Tasos Vecchio", "matches": 38, "goals": 19},
-        {"league": "ITA-Serie A", "season": "2026-2027", "team": "Genoa",
-         "player": "Tasos Vecchio", "matches": 2, "goals": 1},
-        {"league": "ITA-Serie A", "season": "2026-2027", "team": "Genoa",
-         "player": "Nico Nuovo", "matches": 2, "goals": 0},
-        {"league": "ITA-Serie A", "season": "2025-2026", "team": "Genoa",
-         "player": "Luca Gregario", "matches": 38, "goals": 2},
-        {"league": "ITA-Serie A", "season": "2025-2026", "team": "Como",
-         "player": "Carlos Ospite", "matches": 30, "goals": 9},
-    ]).to_parquet(tmp_path / "data" / "parsed" / "understat_players.parquet")
+    # the match record: one row per player per match he was in the squad for
+    played = [
+        ("2025-2026", "Genoa", "Tasos Vecchio", 38, 19),
+        ("2026-2027", "Genoa", "Tasos Vecchio", 2, 1),
+        ("2026-2027", "Genoa", "Nico Nuovo", 2, 0),
+        ("2025-2026", "Genoa", "Luca Gregario", 38, 2),
+        ("2025-2026", "Como", "Carlos Ospite", 30, 9),
+        ("2023-2024", "Genoa", "Nico Nuovo", 30, 30),       # three seasons back: not his record now
+        ("2025-2026", "Lecce", "Luca Gregario", 10, 10),    # another club's goals are not Genoa's
+    ]
+    record = [
+        {"season": season, "team": team, "player_name": player, "minutes": 90.0, "goals": float(i < goals)}
+        for season, team, player, matches, goals in played for i in range(matches)
+    ]
+    # on the bench all match: in the table, and not a match played
+    record += [{"season": "2026-2027", "team": "Genoa", "player_name": "Nico Nuovo", "minutes": m, "goals": 0.0}
+               for m in (0.0, None)]
+    pd.DataFrame(record).to_parquet(tmp_path / "data" / "external" / "sofascore" / "player_match_stats.parquet")
     monkeypatch.setattr(xa, "ROOT", tmp_path)
     monkeypatch.setattr(xa, "SCORER_RAW",
                         tmp_path / "data" / "fantacalcio" / "raw.json")
@@ -1541,9 +1547,42 @@ def test_scorer_edges_zero_sum_and_name_ladder(tmp_path, monkeypatch):
     assert by[1]["edge"] < -0.05
     assert abs(by[2]["edge"]) < abs(by[1]["edge"])
     assert by[1]["n_app"] == 40                       # nickname matched, pooled
+    assert by[2]["n_app"] == 2 and by[3]["n_app"] == 38  # this club, these two seasons, minutes played
     # Como's single priced player IS the whole share -> edge exactly 0
     assert by[4]["edge"] == 0.0
     assert 5 not in by                                # departed never priced
+
+
+def test_a_scorer_edge_is_of_one_match_and_gone_once_it_is_played(tmp_path, monkeypatch):
+    """The edges file is kept until the next price is fetched. Read whole, the
+    price of a match of 4 September was on the row of every player it named
+    until a newer one arrived: three months later, with no Odds API key, it
+    still tilted the advice and took the penalty premium off."""
+    import json
+    from datetime import UTC, datetime
+
+    import scripts.fantacalcio.xi_advisor as xa
+
+    monkeypatch.setattr(xa, "SCORER_EDGES", tmp_path / "edges.json")
+    assert xa._scorer_by_pid() == {}                  # no file
+    xa.SCORER_EDGES.write_text(json.dumps({
+        "built_at": "2026-12-05T17:00:00+00:00",
+        "matches": [
+            {"home": "Genoa", "away": "Como", "commence": "2026-09-04T18:45:00Z"},
+            {"home": "AC Milan", "away": "Parma", "commence": "2026-12-05T19:45:00Z"},
+            {"home": "Lecce", "away": "Pisa", "commence": "not a date"},
+        ],
+        "by_pid": {
+            "1": {"nome": "Vecchio", "team": "Genoa", "edge": -0.09, "lam_mkt": 0.2, "lam_own": 0.3},
+            "2": {"nome": "Leao", "team": "Milan", "edge": 0.05, "lam_mkt": 0.4, "lam_own": 0.35},
+            "3": {"nome": "Krstovic", "team": "Lecce", "edge": 0.02, "lam_mkt": 0.3, "lam_own": 0.3},
+        },
+    }))
+    before = datetime(2026, 12, 5, 19, 0, tzinfo=UTC)
+    assert set(xa._scorer_by_pid(now=before)) == {2}       # tonight's match only, the club spelled either way
+    assert xa._scorer_by_pid(now=before)[2]["edge"] == 0.05
+    assert set(xa._scorer_by_pid(now=datetime(2026, 12, 5, 22, 30, tzinfo=UTC))) == {2}   # still being played
+    assert xa._scorer_by_pid(now=datetime(2026, 12, 5, 22, 46, tzinfo=UTC)) == {}        # played
 
 
 def test_apply_scorer_tilt_replaces_rig_bonus():
