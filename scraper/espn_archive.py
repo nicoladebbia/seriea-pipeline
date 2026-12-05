@@ -53,7 +53,7 @@ from typing import Any
 
 import requests
 
-from config.settings import DATA_DIR, get_current_season
+from config.settings import DATA_DIR, get_current_season, unique_tmp_path
 
 log = logging.getLogger(__name__)
 
@@ -136,10 +136,14 @@ def read_gz(path: Path) -> dict[str, Any]:
 def write_gz(path: Path, payload: dict[str, Any]) -> None:
     """Atomic gzip-JSON write: a crash never leaves a half file that parses as 'cached'."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with gzip.open(tmp, "wt", encoding="utf-8") as fh:
-        json.dump(payload, fh, separators=(",", ":"))
-    os.replace(tmp, path)
+    tmp = unique_tmp_path(path)
+    try:
+        with gzip.open(tmp, "wt", encoding="utf-8") as fh:
+            json.dump(payload, fh, separators=(",", ":"))
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 class EspnClient:

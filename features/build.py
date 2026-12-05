@@ -29,7 +29,7 @@ import numpy as np
 import pandas as pd
 
 from config.leagues import get_derbies, get_matchweeks
-from config.settings import DATA_DIR
+from config.settings import DATA_DIR, unique_tmp_path
 from features.advanced_player import add_advanced_player_features
 from features.advanced_shots import add_advanced_shot_features
 from features.base import STAT_COLUMNS, build_team_match_log
@@ -1641,9 +1641,13 @@ def _atomic_to_parquet(df: pd.DataFrame, path: Path) -> None:
     deserves it, since every model in the project trains off it.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".parquet.tmp")
-    df.to_parquet(tmp, index=False)
-    tmp.replace(path)
+    tmp = unique_tmp_path(path)
+    try:
+        df.to_parquet(tmp, index=False)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def build_features(season: str | None = None) -> pd.DataFrame:
@@ -1903,9 +1907,7 @@ def archive_served_rows(feats: pd.DataFrame, league: str, now, played_dates: pd.
             rows = pd.concat([held[~held["match_id"].isin(set(rows["match_id"]))], rows], ignore_index=True)
         oldest = pd.Timestamp(now).tz_localize(None) - pd.Timedelta(SERVED_ROWS_KEEP_DAYS, unit="D")
         rows = rows[pd.to_datetime(rows["match_date"]) >= oldest].reset_index(drop=True)
-        tmp = path.with_name(path.name + ".tmp")
-        rows.to_parquet(tmp, index=False)
-        tmp.replace(path)
+        _atomic_to_parquet(rows, path)
         return len(rows)
     except Exception:
         log.exception("upcoming features: could not archive the served %s rows", league)
@@ -1965,9 +1967,7 @@ def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10, now=None) 
         feats["built_at"] = now.isoformat()
         out = upcoming_features_path(league)
         out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_name(out.name + ".tmp")
-        feats.to_parquet(tmp, index=False)
-        tmp.replace(out)
+        _atomic_to_parquet(feats, out)
         written[league] = len(feats)
         played = historical.loc[historical["home_score"].notna(), "match_date"]
         held = archive_served_rows(feats, league, now, played_dates=played)

@@ -27,7 +27,7 @@ from typing import Any
 import pandas as pd
 import requests
 
-from config.settings import DATA_DIR, DEFAULT_LEAGUE, LEAGUES, get_current_season
+from config.settings import DATA_DIR, DEFAULT_LEAGUE, LEAGUES, get_current_season, unique_tmp_path
 
 log = logging.getLogger(__name__)
 
@@ -214,7 +214,7 @@ def refresh_season_file(
         report["status"] = "unchanged"
         return report
     ODDS_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = cache_path.with_suffix(".csv.tmp")
+    tmp = unique_tmp_path(cache_path)
     try:
         tmp.write_text(resp.text)
         tmp.replace(cache_path)

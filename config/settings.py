@@ -561,8 +561,27 @@ def atomic_write_json(path: Path, data, indent: int | None = 2, cls=None, encodi
         raise
 
 
+def unique_tmp_path(path: Path) -> Path:
+    """A temp name beside ``path`` that no other writer shares.
+
+    A fixed ``<name>.tmp`` is atomic against a crash and not against a second
+    writer: two launchd jobs rebuilt the ESPN record in the same second on
+    2026-12-05 (the weekly data job and the settlement ingest), one renamed the
+    shared temp file into place and the other's rename found nothing
+    (``No such file or directory: 'players.parquet.tmp'``). The same interleave
+    can rename a file the other process is still writing. Same directory, so
+    the rename stays on one filesystem; dot-prefixed, so no ``*.parquet`` glob
+    reads a leftover from a killed run.
+    """
+    import os as _os
+    import uuid as _uuid
+
+    path = Path(path)
+    return path.with_name(f".{path.name}.{_os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp")
+
+
 def atomic_write_parquet(path: Path, df, **kwargs):
-    """Write parquet atomically: write to temp file, then rename."""
+    """Write parquet atomically: write to a temp file of its own, then rename."""
     import pandas as _pd
 
     # Safety net: normalize match_date to datetime before every write
@@ -573,10 +592,10 @@ def atomic_write_parquet(path: Path, df, **kwargs):
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".parquet.tmp")
+    tmp = unique_tmp_path(path)
     try:
         df.to_parquet(tmp, **kwargs)
-        tmp.rename(path)
+        tmp.replace(path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise

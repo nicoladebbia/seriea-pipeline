@@ -270,9 +270,14 @@ def test_the_archive_keeps_the_last_row_each_fixture_was_served_as(monkeypatch, 
 def test_a_failed_archive_never_fails_the_build(monkeypatch, tmp_path):
     from features import build as fb
 
-    monkeypatch.setattr(fb, "upcoming_features_path", lambda league: tmp_path / "missing_dir" / "u.parquet")
+    def full_disk(df, path):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(fb, "upcoming_features_path", lambda league: tmp_path / "u.parquet")
+    monkeypatch.setattr(fb, "_atomic_to_parquet", full_disk)
     rows = _served(["a"], ["2026-12-05"], "2026-12-05T08:00:00+00:00", elo_diff=[1.0])
     assert fb.archive_served_rows(rows, "serie_a", pd.Timestamp("2026-12-05T08:00:00Z")) == 0
+    assert not fb.served_rows_path("serie_a").exists()
 
 
 def test_the_archive_records_how_many_results_each_row_was_built_on(monkeypatch, tmp_path):

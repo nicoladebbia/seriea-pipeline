@@ -37,9 +37,11 @@ the parquet" would keep the first draft forever.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -923,7 +925,35 @@ def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
     return report
 
 
+@contextlib.contextmanager
+def refresh_lock(root: Path | None = None) -> Iterator[None]:
+    """One refresh of the record at a time, across processes.
+
+    Three scheduled jobs call ``refresh`` (the morning and evening run, the
+    weekly data job, the settlement ingest after every final whistle) and
+    launchd starts them independently: on 2026-12-05 two of them fetched,
+    parsed and wrote the same tables in the same second. The second caller
+    waits here, then finds nothing new to fetch and nothing new to parse.
+    """
+    import fcntl
+
+    lock_path = (root or ARCHIVE_DIR) / ".refresh.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "w") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def refresh(season: str | None = None, root: Path | None = None, client: Any = None) -> dict[str, Any]:
+    """The daily ingest, one run at a time (``refresh_lock``)."""
+    with refresh_lock(root):
+        return _refresh(season, root, client)
+
+
+def _refresh(season: str | None, root: Path | None, client: Any) -> dict[str, Any]:
     """The daily ingest: fetch what ESPN published since the last run, rebuild.
 
     One call brings the current season up to date end to end: scoreboards and
