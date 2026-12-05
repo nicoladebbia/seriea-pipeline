@@ -1747,6 +1747,23 @@ def _maybe_proof_of_edge() -> None:
         log.debug("Proof-of-edge check failed: %s", e)
 
 
+def _post_settlement_risk_check() -> dict:
+    """Run the risk gates and push a card when they pause betting. Never raises."""
+    try:
+        from scripts.betting.risk_controls import check_risk_gates
+        gates = check_risk_gates()
+    except Exception as e:  # noqa: BLE001 - settlement already happened; say so and go on
+        log.error("Post-settlement risk check failed: %s", e)
+        return {}
+    if not gates.get("allow_betting", True):
+        log.warning("RISK GATE: %s", gates.get("reason"))
+        send_notification(
+            f"Post-settlement risk check: {gates.get('reason')}",
+            title="RISK CONTROL: Betting Paused"
+        )
+    return gates
+
+
 def run_settle() -> bool:
     """Run post-match auto-settlement: fetch results, settle bets, track P&L.
 
@@ -1835,25 +1852,12 @@ def run_settle() -> bool:
             # ledger.rebuild_caches() inside the settle flow (auto_settle ->
             # update_bankroll_json). No out-of-band sync here — one writer.
 
-        # Run post-settlement reconciliation
+        # Risk controls after a settlement: a drawdown or a losing streak that
+        # pauses betting is announced when it happens. Until 2026-12-05 this sat
+        # behind a "live vs backtest" report whose run() returned None, so the
+        # line after it raised and the gates were never checked from here.
         if settled > 0:
-            try:
-                from scripts.analysis.live_reconciliation import run as run_reconciliation
-                recon = run_reconciliation()
-                live_roi = recon.get("market_comparison", {})
-                log.info("Post-settlement reconciliation complete")
-
-                # Run risk controls check after settlement
-                from scripts.betting.risk_controls import check_risk_gates
-                gates = check_risk_gates()
-                if not gates["allow_betting"]:
-                    send_notification(
-                        f"Post-settlement risk check: {gates['reason']}",
-                        title="RISK CONTROL: Betting Paused"
-                    )
-                    log.warning("RISK GATE: %s", gates["reason"])
-            except Exception as e:
-                log.warning("Post-settlement analysis failed: %s", e)
+            _post_settlement_risk_check()
 
         log.info("Settlement complete: %d bets settled", settled)
 
