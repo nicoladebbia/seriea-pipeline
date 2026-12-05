@@ -1,19 +1,31 @@
-"""Cross-source reconciliation of live match scores.
+"""Reconciliation of a live match's score against its own goal events.
 
-Compares the Odds API score (authoritative, always primary) against goals counted
-from Sofascore live events, and records the outcome on each match under
-``reconciliation``. Called by ``scripts/data/live_monitor.py`` once per polling
-cycle; the return value is only logged, never gated on.
+Compares the score on the board (the last scored snapshot; always the one
+used) against the goals counted from the match's live events, and records the
+outcome on each match under ``reconciliation``. Called by
+``scripts/data/live_monitor.py`` once per polling cycle; the return value is
+only logged, never gated on.
 
-Rebuilt 2026-07-16 against the 123 stored output blocks in ``data/live/*.json``
-(see AUGUST_RUNBOOK.md §3b). Replay-verified: ``tests/test_live_reconciliation.py``
-regenerates every stored block exactly.
+**The block names the feeds that really delivered the two numbers**
+(2026-12-05). The snapshot carries ``score_source`` and the match
+``live_source``; the block used to call them "odds_api" and "sofascore"
+whoever they were. On the keyless profile both are ESPN (its scoreboard and
+its match summary): every match of the first live day read "odds_api and
+sofascore agree, consensus" over one provider checked against itself.
+``independent`` says whether two different providers were compared, and
+"consensus" is said only then. A snapshot or a match from before those fields
+existed is the Odds API and Sofascore, which is what they were.
 
-Two deliberate deviations from the recovered spec, both evidence-backed:
+History: rebuilt 2026-07-16 against 123 output blocks of the original (lost)
+module stored in ``data/live/*.json`` and replay-verified against all of them
+(AUGUST_RUNBOOK.md 3b). Those files went with the 2026-12 rebuild, so the
+replay cannot be run again; the rules it pinned are kept in
+``tests/test_live_reconciliation.py`` as plain cases. Two deliberate deviations
+from the recovered spec, both evidence-backed at the time:
 
-* The Odds API score is read from the **last scored snapshot**, not from
-  ``_last_home_score``/``_last_away_score`` as the spec claimed. Those keys are
-  absent from 45 of the 123 persisted blocks; the snapshot reproduces all 123.
+* The board score is read from the **last scored snapshot**, not from
+  ``_last_home_score``/``_last_away_score`` as the spec claimed. Those keys were
+  absent from 45 of the 123 persisted blocks; the snapshot reproduced all 123.
 * ``timing_mismatch`` is **not implemented**. Its trigger is unrecovered: two
   hypothesis families were swept against the oracle and both refuted (see
   ``_TIMING_MISMATCH_NOT_IMPLEMENTED``). It is ``info`` severity and does not
@@ -28,11 +40,17 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-# Odds API statuses that imply an upper bound on the match clock. A Sofascore
-# event past the bound means the Odds API status feed is lagging.
+# Statuses that imply an upper bound on the match clock. An event past the
+# bound means the status feed is lagging.
 # Derived from a single oracle case (first_half + events at 90'); no stored block
-# exercises any other status, so only these two are checked.
+# exercised any other status, so only these two are checked.
 _STATUS_MAX_MINUTE = {"first_half": 45, "half_time": 45}
+
+# What a snapshot / a match from before the source fields existed was fed by.
+_LEGACY_SCORE_SOURCE = "odds_api"
+_LEGACY_EVENTS_SOURCE = "sofascore"
+_SOURCE_LABELS = {"odds_api": "Odds API", "sofascore": "Sofascore", "espn": "ESPN",
+                  "football_data": "Football-Data", "fotmob": "FotMob"}
 
 # Why timing_mismatch is absent, so nobody re-runs the search:
 #   Truth flags 5 of 104 Sofascore goals in dual-source matches.
@@ -46,16 +64,27 @@ _STATUS_MAX_MINUTE = {"first_half": 45, "half_time": 45}
 _TIMING_MISMATCH_NOT_IMPLEMENTED = True
 
 
-def _odds_api_score(match: dict[str, Any]) -> list[int] | None:
-    """Latest Odds API score, read from the most recent snapshot carrying one."""
+def _provider(source: Any, default: str) -> str:
+    """The provider behind a source tag: "espn_fast" and "espn" are both ESPN."""
+    name = str(source or default)
+    return "espn" if name.startswith("espn") else name
+
+
+def _label(provider: str) -> str:
+    return _SOURCE_LABELS.get(provider, provider)
+
+
+def _board(match: dict[str, Any]) -> tuple[list[int], str] | None:
+    """The score on the board and the provider it came from: the most recent
+    snapshot carrying a score."""
     for snap in reversed(match.get("snapshots") or []):
         score = snap.get("score")
         if score:
-            return [int(score[0]), int(score[1])]
+            return [int(score[0]), int(score[1])], _provider(snap.get("score_source"), _LEGACY_SCORE_SOURCE)
     return None
 
 
-def _odds_api_status(match: dict[str, Any]) -> str | None:
+def _board_status(match: dict[str, Any]) -> str | None:
     for snap in reversed(match.get("snapshots") or []):
         if snap.get("status"):
             return str(snap["status"])
@@ -66,8 +95,8 @@ def _goal_events(match: dict[str, Any]) -> list[dict[str, Any]]:
     return [e for e in (match.get("live_events") or []) if e.get("type") == "goal"]
 
 
-def _sofascore_score(match: dict[str, Any]) -> list[int]:
-    """Goals counted from Sofascore live events, grouped by the side credited.
+def _events_score(match: dict[str, Any]) -> list[int]:
+    """Goals counted from the live events, grouped by the side credited.
 
     ``is_home`` marks the *scorer's* side, so an own goal credits the opponent.
     """
@@ -89,45 +118,62 @@ def _latest_event_minute(match: dict[str, Any]) -> int:
 
 def reconcile_match(match: dict[str, Any]) -> dict[str, Any] | None:
     """Build the reconciliation block for one match, or None if unreconcilable."""
-    odds_score = _odds_api_score(match)
-    if odds_score is None:
+    board = _board(match)
+    if board is None:
         return None
+    board_score, board_source = board
 
-    sources = ["odds_api"]
-    all_scores: dict[str, list[int]] = {"odds_api": odds_score}
+    sources = [board_source]
+    all_scores: dict[str, list[int]] = {board_source: board_score}
     discrepancies: list[dict[str, Any]] = []
 
-    # Sofascore joins the comparison only once it has actually delivered events —
-    # a bare sofascore_id is not enough (2 oracle blocks have the id and no events).
+    # The events join the comparison only once a feed has actually delivered
+    # some: a bare sofascore_id is not enough (2 oracle blocks had the id and no
+    # events).
     if match.get("live_events"):
-        sources.append("sofascore")
-        ss_score = _sofascore_score(match)
-        all_scores["sofascore"] = ss_score
+        events_source = _provider(match.get("live_source"), _LEGACY_EVENTS_SOURCE)
+        same_provider = events_source == board_source
+        events_score = _events_score(match)
+        if same_provider:
+            # One provider's scoreboard against its own event list: a check
+            # that the two fit, not a second opinion.
+            all_scores = {f"{board_source}_scoreboard": board_score, f"{events_source}_events": events_score}
+        else:
+            sources.append(events_source)
+            all_scores[events_source] = events_score
 
-        if ss_score != odds_score:
+        if events_score != board_score:
+            if same_provider:
+                message = (
+                    f"{_label(events_source)} lists goals for {events_score[0]}-{events_score[1]} "
+                    f"under its own score of {board_score[0]}-{board_score[1]}: using the score"
+                )
+            else:
+                message = (
+                    f"All sources disagree: {events_source} reports {events_score[0]}-{events_score[1]}, "
+                    f"using {board_source} {board_score[0]}-{board_score[1]} as primary"
+                )
             discrepancies.append({
                 "type": "score_mismatch",
                 "severity": "critical",
-                "source": "sofascore",
-                "reported": ss_score,
-                "expected": odds_score,
-                "message": (
-                    f"All sources disagree: sofascore reports {ss_score[0]}-{ss_score[1]}, "
-                    f"using odds_api {odds_score[0]}-{odds_score[1]} as primary"
-                ),
+                "source": events_source,
+                "reported": events_score,
+                "expected": board_score,
+                "message": message,
             })
 
-        status = _odds_api_status(match)
+        status = _board_status(match)
         max_minute = _STATUS_MAX_MINUTE.get(status or "")
         latest_minute = _latest_event_minute(match)
         if max_minute is not None and latest_minute > max_minute:
             discrepancies.append({
                 "type": "status_mismatch",
                 "severity": "info",
-                "odds_api_status": status,
+                "status": status,
+                "status_source": board_source,
                 "latest_event_minute": latest_minute,
                 "message": (
-                    f"Odds API says '{status}' but Sofascore has events at "
+                    f"{_label(board_source)} says '{status}' but {_label(events_source)} has events at "
                     f"{latest_minute}' — status may be lagging"
                 ),
             })
@@ -135,17 +181,20 @@ def reconcile_match(match: dict[str, Any]) -> dict[str, Any] | None:
     scores_agree = not any(d["type"] == "score_mismatch" for d in discrepancies)
     severities = {d["severity"] for d in discrepancies}
     severity = "critical" if "critical" in severities else "info" if severities else "ok"
+    independent = len(sources) > 1
 
     return {
         "scores_agree": scores_agree,
         "sources_checked": sources,
+        # True only when two different providers were compared.
+        "independent": independent,
         "discrepancies": discrepancies,
         "score_used": {
-            "home": odds_score[0],
-            "away": odds_score[1],
-            # Odds API is primary on any disagreement; "consensus" only when
-            # more than one source was checked and they agreed.
-            "source": "consensus" if len(sources) > 1 and scores_agree else "odds_api",
+            "home": board_score[0],
+            "away": board_score[1],
+            # The board's provider is primary on any disagreement; "consensus"
+            # only when a second provider was checked and agreed.
+            "source": "consensus" if independent and scores_agree else board_source,
         },
         "all_scores": all_scores,
         "severity": severity,

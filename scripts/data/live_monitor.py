@@ -1676,7 +1676,7 @@ def poll_once() -> Dict:
         if reconciliation_discrepancies > 0:
             log.warning("Reconciliation: %d discrepancy(ies) found", reconciliation_discrepancies)
         else:
-            log.info("Reconciliation: all sources agree")
+            log.info("Reconciliation: every score fits its goal events")
     except Exception as e:
         log.warning("Reconciliation check failed (non-blocking): %s", e)
 
@@ -1824,7 +1824,7 @@ def poll_once() -> Dict:
                 for d in discs:
                     print(f"      - {d.get('message', d.get('type', '?'))}")
     elif live_count > 0 or completed_count > 0:
-        print(f"\n  RECONCILIATION: all sources agree")
+        print("\n  RECONCILIATION: every score fits its goal events")
 
     print(f"\n  Data saved to: {_matchday_path(today)}")
     print(f"{'='*70}\n")
