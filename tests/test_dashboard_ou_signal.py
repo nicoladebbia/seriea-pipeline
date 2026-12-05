@@ -114,6 +114,9 @@ def test_endpoint_survives_null_lists_in_slip_and_candidates(monkeypatch):
         return real(path, default=default)
 
     monkeypatch.setattr(appmod, "_load_json", fake)
+    # the endpoint records what it serves in the fair-odds ledger; with odds on
+    # disk that is a write to the real data/betting from a GET in a test
+    monkeypatch.setattr("scripts.betting.fair_odds_tracker.record_predictions", lambda upcoming: None)
     r = appmod.app.test_client().get("/api/dashboard")
     assert r.status_code == 200
     d = r.get_json()
@@ -132,3 +135,12 @@ def test_factor_veto_is_its_own_status_not_a_near_miss():
     assert s["bet"]["status"] == "vetoed"
     assert s["bet"]["reason"] == "veto_factor:away_fav_ref"
     assert s["bet"]["edge_pct"] == 7.5
+
+
+def test_importing_the_web_app_in_a_test_starts_no_background_writer():
+    """Both loops write the real tree (settlement, the market-analysis chain);
+    the intel loop acts on its first tick whenever odds_full.json is on disk."""
+    import web.app as appmod
+
+    assert appmod._in_test_process() is True
+    assert appmod._auto_settle_thread is None and appmod._intel_maint_thread is None

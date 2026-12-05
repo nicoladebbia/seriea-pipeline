@@ -587,14 +587,19 @@ def _ou_meta(models_dir, line_str, verdict):
     (models_dir / f"ou_{line_str}_catboost_metadata.json").write_text(json.dumps(body))
 
 
+_TAKEABLE = {"price_source": "the-odds-api.com", "price_age_h": 0.1, "takeable_price": True}
+_FIXTURE_FILE = {"price_source": "football-data.co.uk", "price_age_h": 46.0, "takeable_price": False}
+
+
 def _engine_paper(n_won, n_lost, market="O/U 1.5", selection="Over 1.5", odds=1.41,
-                  placed="2026-12-13T17:00:00+00:00", league="serie_a"):
+                  placed="2026-12-13T17:00:00+00:00", league="serie_a", extra=_TAKEABLE):
     rows = []
     for i in range(n_won + n_lost):
         won = i < n_won
         rows.append({"market": market, "selection": selection, "status": "won" if won else "lost",
                      "stake": 10.0, "odds": odds, "profit": round(10 * (odds - 1), 2) if won else -10.0,
-                     "placed_at": placed, "league": league, "pipeline_status": "paper"})
+                     "placed_at": placed, "league": league, "pipeline_status": "paper",
+                     "extra": dict(extra) if extra is not None else None})
     return rows
 
 
@@ -648,9 +653,20 @@ def test_the_gate_writes_real_stakes_per_incumbent_and_announces_only_the_flip(t
     st = run(noise)
     assert st["incumbents"]["ou_over_1_5"]["paper_since_live"]["n"] == 0 and cards == []
 
-    st = run(noise + _engine_paper(58, 2))
+    # a winning record on prices nobody could take (the free fixtures file,
+    # sampled days before kickoff), or on prices that were never dated, is a
+    # record to look at: it unlocks nothing
+    old_prices = _engine_paper(58, 2, extra=_FIXTURE_FILE) + _engine_paper(58, 2, extra=None)
+    st = run(noise + old_prices)
+    row = st["incumbents"]["ou_over_1_5"]
+    assert row["real_stakes"] is False and row["paper_since_live"]["n"] == 0
+    assert row["paper_indicative_since_live"]["n"] == 120
+    assert row["real_stakes_reason"].endswith("120 more settled on old prices, not counted") and cards == []
+
+    st = run(noise + old_prices + _engine_paper(58, 2))
     row = st["incumbents"]["ou_over_1_5"]
     assert row["real_stakes"] is True and row["paper_since_live"]["n"] == 60
+    assert row["paper_indicative_since_live"]["n"] == 120 and "old prices" not in row["real_stakes_reason"]
     assert MP.real_stakes_allowed("O/U 1.5", "Over 1.5", st)[0] is True
     assert MP.real_stakes_allowed("O/U 2.5", "Over 2.5", st)[0] is False, "the other line earned nothing"
     assert [t["kind"] for t in cards[-1]] == ["to_real"] and cards[-1][0]["market"] == "ou_over_1_5"
@@ -705,6 +721,7 @@ def test_the_engine_selects_an_unearned_incumbent_on_paper_and_no_real_path_sees
 
     # the T-30 of this bet's own match: the kickoff is half an hour away
     paper.kickoff = _kickoff_in(minutes=30)
+    paper.priced_at, paper.price_source = _kickoff_in(minutes=-5), "the-odds-api.com"
     (tmp_path / "odds_full.json").write_text(json.dumps({"matches": {paper.match: {"commence_time": paper.kickoff}}}))
 
     slip = engine.generate_bet_slip([paper])
@@ -721,6 +738,8 @@ def test_the_engine_selects_an_unearned_incumbent_on_paper_and_no_real_path_sees
     assert real == [], "an unearned market reached the real journal"
     assert len(on_paper) == 1 and on_paper[0]["stake"] == BU.PAPER_STAKE
     assert on_paper[0]["pipeline_status"] == "paper" and on_paper[0]["league"] == "serie_a"
+    assert on_paper[0]["extra"]["takeable_price"] is True and on_paper[0]["extra"]["price_age_h"] < 0.2
+    assert MP.counts_toward_price_evidence(on_paper[0])
 
 
 def test_once_the_price_is_beaten_the_same_bet_is_real_money_again(tmp_path):
@@ -855,3 +874,58 @@ def test_a_promoted_pick_market_never_mirrors_the_engines_own_line(tmp_path):
         assert MP.incumbent_for_pick(other) is None
     assert MP.journal_promoted(dict(entry, selection="Under 2.5"), "pick-2", bankroll=1000.0)
     assert [b["selection"] for b in BJ.get_pending_bets()] == ["Under 2.5"]
+
+
+def _odds_row(*, kickoff_min=30, priced_min_ago: float | None = 5, source="the-odds-api.com"):
+    row = {"commence_time": _kickoff_in(minutes=kickoff_min), "source": source}
+    if priced_min_ago is not None:
+        row["priced_at"] = _kickoff_in(minutes=-priced_min_ago)
+    return row
+
+
+def test_a_price_nobody_can_take_any_more_is_never_real_money(tmp_path):
+    """With no Odds API capture the engine prices the free fixtures file
+    (sampled twice a week) or the last copy on disk. The fetcher warned "do not
+    commit bets at these prices" and nothing between it and the real journal
+    asked how old the price was."""
+    BU, engine = _paper_engine(tmp_path, verdicts=(("2_5", "beats_market"), ("1_5", "no_prices")))
+    matches = ("Udinese vs Lazio", "Roma vs Milan", "Como vs Pisa", "Torino vs Genoa")
+    fresh, fixture_file, undated, unknown_match = (_ou_bet(engine, match=m) for m in matches)
+    assert all(b.paper is False for b in (fresh, fixture_file, undated, unknown_match))
+    odds_full = {
+        fresh.match: _odds_row(),
+        fixture_file.match: _odds_row(priced_min_ago=46 * 60, source="football-data.co.uk"),
+        undated.match: _odds_row(priced_min_ago=None),
+    }
+    bets = [fresh, fixture_file, undated, unknown_match]
+    assert engine.stamp_prices(bets, odds_full) == 3
+
+    assert fresh.paper is False and fresh.price_source == "the-odds-api.com" and fresh.kickoff
+    assert fixture_file.paper is True
+    assert fixture_file.paper_reason == "paper: the price (football-data.co.uk) was sampled 46h ago, nobody can take it now"
+    assert undated.paper is True and undated.paper_reason.endswith("carries no timestamp, it cannot be aged")
+    assert unknown_match.paper is True, "a bet whose odds row is gone is not money either"
+
+    real, paper = engine.select_books(bets)
+    slip = engine.generate_bet_slip(real + paper)
+    assert slip.bets == [fresh] and sorted(b.match for b in slip.paper_bets) == sorted(matches[1:])
+    assert slip.total_stake == fresh.stake_amount
+
+    # the boundary is the window the bet is taken in
+    now, api = BU.now_utc(), "the-odds-api.com"
+    assert BU.price_is_takeable(_kickoff_in(minutes=-(BU.PRICE_MAX_AGE_H * 60 - 1)), now, api)[0] is True
+    assert BU.price_is_takeable(_kickoff_in(minutes=-(BU.PRICE_MAX_AGE_H * 60 + 1)), now, api)[0] is False
+    assert BU.PRICE_MAX_AGE_H == BU.PAPER_JOURNAL_WINDOW_H
+    # a published sample is not a quote, however recent; neither is a row that names no source
+    assert BU.price_is_takeable(_kickoff_in(minutes=-5), now, "football-data.co.uk") == (
+        False, "paper: the price (football-data.co.uk) is a published sample, not a quote a bet can be taken at")
+    assert BU.price_is_takeable(_kickoff_in(minutes=-5), now)[0] is False
+    from scripts.data.odds_fetcher import ODDS_API_SOURCE
+    assert BU.LIVE_PRICE_SOURCES == {ODDS_API_SOURCE}
+
+    # journaled on paper, the entry says what its price was and the gate does not count it
+    assert BU.journal_paper_bets([fixture_file]) == 1
+    entry = BJ.get_pending_bets(journal_path=BJ.PAPER_JOURNAL_PATH)[0]
+    assert entry["extra"]["price_source"] == "football-data.co.uk" and entry["extra"]["takeable_price"] is False
+    assert 45.9 < entry["extra"]["price_age_h"] < 46.1
+    assert not MP.counts_toward_price_evidence(entry)

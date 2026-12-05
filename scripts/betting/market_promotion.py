@@ -433,6 +433,19 @@ def benchmark_verdict(key: str, models_dir: Path | None = None) -> str | None:
     return str(verdict) if verdict else None
 
 
+def counts_toward_price_evidence(entry: dict) -> bool:
+    """Was this paper bet taken at a price a bet could really be taken at?
+
+    The engine stamps every paper entry with what its price was
+    (``extra.takeable_price``, betting_unified.price_is_takeable). With no Odds
+    API capture the slate is priced from the free football-data fixtures file,
+    sampled days before kickoff: a softer price than the one on offer at T-30,
+    so a record built on it overstates the return and would unlock real stakes
+    on a price nobody could have taken. Those entries are kept and settled,
+    and they are not evidence. No stamp = not evidence: fail closed."""
+    return (entry.get("extra") or {}).get("takeable_price") is True
+
+
 def price_evidence(key: str, paper_since: dict | None, models_dir: Path | None = None) -> tuple[bool, str]:
     """(real stakes allowed?, why) for an incumbent: rung zero of the ladder.
     Fail closed: no model, no verdict, or a verdict short of ``beats_market``
@@ -530,9 +543,18 @@ def evaluate_promotions(paper_settled: list[dict] | None = None, real_settled: l
         own = [dict(b, market=key) for b in engine_paper
                if b.get("market") == row["market"] and str(b.get("selection") or "").startswith(row["side"])
                and (b.get("league") or "serie_a") == "serie_a"]
-        row["paper_since_live"] = market_record(own, since=row["live_from"]).get(key) or dict(_EMPTY_REC)
+        # Only bets taken at a price that could be taken are evidence; the rest
+        # (the free fixtures file, an undated price) are a record to look at.
+        evidence = [b for b in own if counts_toward_price_evidence(b)]
+        indicative = [b for b in own if not counts_toward_price_evidence(b)]
+        row["paper_since_live"] = market_record(evidence, since=row["live_from"]).get(key) or dict(_EMPTY_REC)
+        row["paper_indicative_since_live"] = (
+            market_record(indicative, since=row["live_from"]).get(key) or dict(_EMPTY_REC))
         row["benchmark_verdict"] = benchmark_verdict(key, models_dir)
         row["real_stakes"], row["real_stakes_reason"] = price_evidence(key, row["paper_since_live"], models_dir)
+        if not row["real_stakes"] and row["paper_indicative_since_live"]["n"]:
+            row["real_stakes_reason"] += (
+                f"; {row['paper_indicative_since_live']['n']} more settled on old prices, not counted")
         if prev_real.get(key) is not None and prev_real[key] != row["real_stakes"]:
             log.warning("Incumbent %s moves to %s: %s", key,
                         "REAL stakes" if row["real_stakes"] else "PAPER", row["real_stakes_reason"])

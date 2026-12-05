@@ -14,9 +14,18 @@ It is the odds source that costs nothing: no key, no credits. What it is NOT:
   ``last_update`` so staleness is visible downstream; never present these as
   closing prices.
 - not the 1.5 line. Only over/under 2.5 is listed.
-- not the market "Max" / "Avg" columns as bookmakers: they are statistics over
-  books this file does not name, so they are left out rather than passed off
-  as a book that can be bet at.
+- not the "Max" column: a maximum over books this file does not name is an
+  extreme, not a line, and nobody can be shown where to take it.
+- the "Avg" column is carried as ONE entry titled ``MARKET_AVERAGE``, never as
+  a bookmaker name. It is the site's mean over every book it samples (far more
+  than the two it names for totals: Bet365 and the exchange), which makes it
+  the best statement of the market's probability in the file. It can never be
+  the best price (a mean is never above its own maximum), so no selection is
+  ever attributed to it.
+
+Nothing priced from this file is a bet that can be taken: the engine journals
+it on paper and the promotion gate does not count it
+(betting_unified.price_is_takeable, market_promotion.counts_toward_price_evidence).
 
 The return value of :func:`fetch_fixture_odds` is ``{"h2h": [...], "totals":
 [...]}`` with events shaped like ``/v4/sports/{key}/odds`` responses, so
@@ -75,6 +84,9 @@ BOOKMAKERS: dict[str, str] = {
 }
 # Totals columns spell Pinnacle "P", not "PS".
 _TOTALS_PREFIX = {"PS": "P"}
+# The site's mean over all the books it samples: a consensus, not a bookmaker.
+MARKET_AVERAGE = "Market average (football-data)"
+_ALL_PRICES: dict[str, str] = {**BOOKMAKERS, "Avg": MARKET_AVERAGE}
 
 _SPORT_KEYS = {"serie_a": "soccer_italy_serie_a"}
 
@@ -132,8 +144,8 @@ def events_from_csv(
             "source": SOURCE,
         }
         h2h_books, totals_books = [], []
-        for prefix, title in BOOKMAKERS.items():
-            key = title.lower().replace(" ", "_")
+        for prefix, title in _ALL_PRICES.items():
+            key = "market_average" if title == MARKET_AVERAGE else title.lower().replace(" ", "_")
             h, d, a = (_price(row.get(f"{prefix}{side}")) for side in ("H", "D", "A"))
             if h and d and a:
                 outcomes = [
@@ -214,16 +226,23 @@ def download(now: datetime | None = None, cache_path: Path | None = None) -> dic
     return None
 
 
-def fetch_fixture_odds(
+def fixture_odds_snapshot(
     league: str = "serie_a", now: datetime | None = None, cache_path: Path | None = None
-) -> dict[str, list[dict[str, Any]]]:
-    """Raw h2h and totals events for the league's coming matches; empty lists when there is no file."""
+) -> tuple[dict[str, list[dict[str, Any]]], str]:
+    """``(events, priced_at)`` for the league's coming matches.
+
+    ``priced_at`` is the file's ``Last-Modified`` (UTC ISO): the moment the
+    site sampled these prices, which is what a reader must age them by. It is
+    ``""`` when the site sent none. Never the download time: a file fetched a
+    minute ago can hold prices two days old.
+    """
     now = now or datetime.now(UTC)
+    empty: dict[str, list[dict[str, Any]]] = {"h2h": [], "totals": []}
     if league not in LEAGUES:
-        return {"h2h": [], "totals": []}
+        return empty, ""
     payload = download(now, cache_path)
     if payload is None:
-        return {"h2h": [], "totals": []}
+        return empty, ""
     modified = None
     if payload.get("last_modified"):
         try:
@@ -238,7 +257,14 @@ def fetch_fixture_odds(
         len(events["totals"]),
         payload.get("last_modified") or "unknown date",
     )
-    return events
+    return events, (modified.astimezone(UTC).isoformat() if modified else "")
+
+
+def fetch_fixture_odds(
+    league: str = "serie_a", now: datetime | None = None, cache_path: Path | None = None
+) -> dict[str, list[dict[str, Any]]]:
+    """Raw h2h and totals events for the league's coming matches; empty lists when there is no file."""
+    return fixture_odds_snapshot(league, now, cache_path)[0]
 
 
 def main() -> int:

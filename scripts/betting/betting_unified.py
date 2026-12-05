@@ -483,6 +483,8 @@ class ValueBet:
     paper: bool = False          # rung zero (market_promotion.price_evidence): journaled on paper, never real
     paper_reason: str = ""       # what the market still has to show before it stakes real money
     kickoff: str = ""            # the priced event's commence_time (UTC ISO); "" when the odds carry none
+    price_source: str = ""       # who quoted the price (odds row `source`)
+    priced_at: str = ""          # when the source sampled it (odds row `priced_at`); "" = cannot be aged
 
 
 @dataclass
@@ -790,6 +792,40 @@ def _in_paper_window(kickoff: str, now: datetime) -> bool:
     return ko is not None and timedelta(0) <= ko - now <= timedelta(hours=PAPER_JOURNAL_WINDOW_H)
 
 
+# A bet is taken inside PAPER_JOURNAL_WINDOW_H of its kickoff, so the price it is
+# taken at must have been sampled inside the same window. Every healthy path is
+# minutes old (an API capture at the run that prices it). What this refuses is a
+# price nobody can take any more: the free fixtures file (sampled twice a week),
+# the on-disk copy served when the API returns nothing, a row with no timestamp.
+PRICE_MAX_AGE_H = PAPER_JOURNAL_WINDOW_H
+# Sources whose rows are quotes captured from the books' live feeds
+# (= odds_fetcher.ODDS_API_SOURCE). Anything else is a published sample: the
+# fixtures file names two totals books and a market average, and its exchange
+# price is before commission. Good enough to look at, never to stake on.
+LIVE_PRICE_SOURCES = frozenset({"the-odds-api.com"})
+
+
+def price_age_hours(priced_at: str, now: datetime) -> float | None:
+    """Hours since the source sampled the price; None when it cannot be dated."""
+    at = to_utc(priced_at) if priced_at else None
+    return None if at is None else (now - at).total_seconds() / 3600
+
+
+def price_is_takeable(priced_at: str, now: datetime, source: str = "") -> tuple[bool, str]:
+    """(is this a price a bet can be taken at now?, why not). Fail closed: an
+    undated price is not, and neither is one from a source that is not a live
+    capture, however recent."""
+    age = price_age_hours(priced_at, now)
+    who = f" ({source})" if source else ""
+    if age is None:
+        return False, f"paper: the price{who} carries no timestamp, it cannot be aged"
+    if age > PRICE_MAX_AGE_H:
+        return False, f"paper: the price{who} was sampled {age:.0f}h ago, nobody can take it now"
+    if source not in LIVE_PRICE_SOURCES:
+        return False, f"paper: the price{who} is a published sample, not a quote a bet can be taken at"
+    return True, ""
+
+
 def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
                        kickoffs: Dict[str, str] | None = None, now: datetime | None = None) -> int:
     """Flat-stake PAPER entries for selections the engine made on a market
@@ -825,6 +861,7 @@ def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
 
     n = 0
     for bet in due:
+        price_age = price_age_hours(bet.priced_at, now)
         entry = {
             "match": bet.match, "date": bet.date, "market": bet.market, "selection": bet.selection,
             "model_prob": bet.model_prob, "sharp_implied_prob": bet.sharp_implied_prob,
@@ -835,6 +872,14 @@ def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
             "stake": PAPER_STAKE, "confidence": bet.confidence_tier,
             "league": getattr(bet, "league", "serie_a") or "serie_a",
             "pipeline_status": "paper",
+            # what the price was, so the gate can tell a record built on prices
+            # a bet could be taken at from one built on a days-old file
+            # (market_promotion.counts_toward_price_evidence)
+            "extra": {
+                "price_source": bet.price_source, "priced_at": bet.priced_at,
+                "price_age_h": None if price_age is None else round(price_age, 2),
+                "takeable_price": price_is_takeable(bet.priced_at, now, bet.price_source)[0],
+            },
         }
         if placed_at:
             entry["placed_at"] = placed_at
@@ -2675,6 +2720,34 @@ class UnifiedBettingEngine:
 
         return selected
 
+    def stamp_prices(self, bets: List[ValueBet], odds_full: Dict, now: datetime | None = None) -> int:
+        """Put each bet's kickoff, price source and price time on it, and move a
+        real candidate whose price cannot be taken any more to PAPER. Returns
+        how many were moved.
+
+        The engine prices whatever odds_full holds. When the Odds API returns
+        nothing that is the free fixtures file (sampled twice a week) or the
+        last capture on disk, and until 2026-12 nothing between that file and
+        the real journal asked how old the price was: the fetcher's own warning
+        said "do not commit bets at these prices" and the T-30 run committed."""
+        now = now or now_utc()
+        moved = 0
+        for bet in bets:
+            row = odds_full.get(bet.match)
+            row = row if isinstance(row, dict) else {}
+            bet.kickoff = str(row.get("commence_time") or "")
+            bet.price_source = str(row.get("source") or "")
+            bet.priced_at = str(row.get("priced_at") or "")
+            if bet.paper:
+                continue
+            ok, why = price_is_takeable(bet.priced_at, now, bet.price_source)
+            if not ok:
+                bet.paper, bet.paper_reason = True, why
+                moved += 1
+        if moved:
+            log.warning("  %d real candidate(s) moved to PAPER: their price is not one a bet can be taken at", moved)
+        return moved
+
     def select_books(self, all_bets: List[ValueBet]) -> Tuple[List[ValueBet], List[ValueBet]]:
         """(real selections, paper selections): two books under the same rules.
 
@@ -3272,8 +3345,7 @@ class UnifiedBettingEngine:
         # the priced event's kickoff, for the paper journal's own-match window
         self.kickoffs = {m: str(row.get("commence_time") or "") for m, row in odds_full.items()
                          if isinstance(row, dict)}
-        for bet in all_bets:
-            bet.kickoff = self.kickoffs.get(bet.match, "")
+        self.stamp_prices(all_bets + parlay_extra, odds_full)
 
         # -- Portfolio optimization --
         log.info("\nOptimizing portfolio...")

@@ -674,7 +674,7 @@ function renderDashboard(data) {
       };
       freshEl.innerHTML = `
         <span style="color:#9ca3af">${data.match_count} matches</span>
-        <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dotColor(data.odds_fetched_at)}"></span><span style="color:#9ca3af">Odds:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(data.odds_fetched_at)}</span></span>
+        <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dotColor(data.odds_fetched_at)}"></span><span style="color:#9ca3af">Odds${data.odds_source === 'football-data.co.uk' ? ' (free price file)' : ''}:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(data.odds_fetched_at)}</span></span>
         <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dotColor(data.predictions_generated_at)}"></span><span style="color:#9ca3af">Preds:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(data.predictions_generated_at)}</span></span>
         <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dotColor(data.market_intelligence_at)}"></span><span style="color:#9ca3af">Market:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(data.market_intelligence_at)}</span></span>
       `;

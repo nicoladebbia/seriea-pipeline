@@ -24,6 +24,7 @@ ALLOWED_JSON_DUMP_SITES = {
     "scripts/prediction/predict_unified.py": "print(json.dumps()) to stdout, not a file",
     "scripts/prediction/component_ledger.py": "print(json.dumps()) to stdout, not a file",
     "scripts/data/odds_fetcher.py": "L1024 writes gzip-compressed JSON via gzip.open(path, 'wt'); atomic_write_json has no gzip support",
+    "scraper/espn_archive.py": "write_gz is its own atomic gzip writer (tmp file + os.replace); atomic_write_json has no gzip support",
 }
 
 

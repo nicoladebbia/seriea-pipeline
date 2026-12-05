@@ -3810,9 +3810,13 @@ def api_dashboard():
     ]
 
     # Freshness timestamps (match betting page style)
-    odds_fetched_at = ""
+    # The age every clock on the page shows is the PRICE's (`priced_at`), not
+    # the download's: the free fixtures file is fetched now and priced days ago.
+    odds_fetched_at, odds_source = "", ""
     if isinstance(odds_full, dict):
-        odds_fetched_at = odds_full.get("fetched_at", odds_full.get("generated_at", ""))
+        odds_fetched_at = (odds_full.get("priced_at")
+                           or odds_full.get("fetched_at", odds_full.get("generated_at", "")))
+        odds_source = odds_full.get("source", "")
     extended_raw = _load_json(UPCOMING_DIR / "extended_markets.json")
     market_intel_at = (market_intel.get("generated_at", "") or market_intel.get("analyzed_at", "")) if isinstance(market_intel, dict) else ""
 
@@ -3832,6 +3836,7 @@ def api_dashboard():
         "alerts": alerts,
         "steam_moves": steam_moves,
         "odds_fetched_at": odds_fetched_at,
+        "odds_source": odds_source,
         "slip_generated_at": slip_generated_at,
         "candidates_generated_at": candidates_generated_at,
         "predictions_generated_at": (predictions_raw.get("generated_at", "") if isinstance(predictions_raw, dict) else "") or _mtime_iso(UPCOMING_DIR / "predictions.json"),
@@ -4038,7 +4043,8 @@ def api_betting():
     risk_state = _load_json(BETTING_DIR / "risk_state.json")
     player_prop_vb = _load_json(UPCOMING_DIR / "player_prop_value_bets.json")
     ultimate_slip = _load_json(UPCOMING_DIR / "unified_bet_slip.json")  # rejected_bets consumer
-    odds_fetched_at = odds_full.get("fetched_at", "") if isinstance(odds_full, dict) else ""
+    odds_fetched_at = ((odds_full.get("priced_at") or odds_full.get("fetched_at", ""))
+                       if isinstance(odds_full, dict) else "")  # the price's age, as on the dashboard
 
     # ---- Normalize into match-keyed dicts ----
     lineup_pred_matches2 = lineup_preds_raw2.get("matches", {}) if isinstance(lineup_preds_raw2, dict) else {}
@@ -7849,8 +7855,18 @@ def api_alerts_check():
     })
 
 
-# Start auto-settle on app startup (outside of debug reloader)
-if os.environ.get("WERKZEUG_RUN_MAIN") == "true" or not app.debug:
+def _in_test_process() -> bool:
+    """True inside pytest. Importing this module used to start both background
+    writers in the TEST process, on the real tree: the market-intel loop acts
+    on its first tick, so the day data/upcoming/odds_full.json existed every
+    suite that imported web.app rewrote market_intelligence.json, the bookmaker
+    analysis and an odds snapshot (the conftest tripwire refused them and
+    failed whichever test happened to be running)."""
+    return "pytest" in sys.modules or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
+# Start auto-settle on app startup (outside of debug reloader, never under pytest)
+if (os.environ.get("WERKZEUG_RUN_MAIN") == "true" or not app.debug) and not _in_test_process():
     start_auto_settle()
     start_intel_maintenance()
 
