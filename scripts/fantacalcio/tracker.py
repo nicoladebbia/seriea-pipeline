@@ -280,10 +280,16 @@ def build(season: str = SEASON, refresh: bool = False) -> dict:
     }
 
 
-# Serie A discipline ladder: a one-match ban lands at the 5th, 10th and 15th
-# yellow; a red is an automatic ban (length set by the giudice sportivo — we
-# assume 1 match, the modal outcome). Counted from OUR voti parquets, so it is
-# the LEAGUE ladder only (Coppa Italia runs its own, which we cannot see).
+# Serie A discipline ladder: a one-match ban lands at the cautions the
+# rulebook names (5th, 10th, 14th, 17th, 19th, then every one: the line-up
+# predictor's ``YELLOW_BAN_COUNTS``, held against the match record there). This
+# file said "5th, 10th and 15th" until 2026-12-05: a man on 13 was not flagged
+# and the ban after his 14th was announced a caution late. A red is an
+# automatic ban (length set by the giudice sportivo — we assume 1 match, the
+# modal outcome). Counted from OUR voti parquets, so it is the LEAGUE ladder
+# only (Coppa Italia runs its own, which we cannot see). A sending-off for two
+# cautions is one -1.0 in the voti, so its cautions are not counted, as the
+# rule has it.
 # One-tap target for the push buttons. No deep link can PRE-FILL a
 # formation (probed 2026-09-02: the schiera page is session-gated,
 # no public API) — this just lands you on the league, one tap from
@@ -292,16 +298,15 @@ LEAGUE_URL = "https://leghe.fantacalcio.it/us-fantacalcio-serie-a"
 _SCHIERA_BTN = {"inline_keyboard":
                 [[{"text": "Schiera su Leghe \u2192", "url": LEAGUE_URL}]]}
 
-BAN_STEPS = frozenset({5, 10, 15})
-
-
 def _discipline_from_frames(frames: list) -> dict[int, dict]:
     """[(round, df with pid/cards)] -> pid: {yellows, diffidato, banned_next, why}.
 
     banned_next is true only when the trigger fell in the LATEST played round —
     once the following round is played the flag self-clears, so a served ban
-    never haunts later advice.
+    never haunts later advice. diffidato: his next caution carries a ban.
     """
+    from scripts.prediction.lineup_predictor import cautions_to_ban, is_ban_count
+
     yellows: dict[int, int] = {}
     trigger: dict[int, str] = {}
     last_rnd = max((r for r, _ in frames), default=0)
@@ -313,13 +318,13 @@ def _discipline_from_frames(frames: list) -> dict[int, dict]:
             c = float(row.cards or 0.0)
             if c == -0.5:
                 yellows[pid] = yellows.get(pid, 0) + 1
-                if rnd == last_rnd and yellows[pid] in BAN_STEPS:
+                if rnd == last_rnd and bool(is_ban_count(yellows[pid])):
                     trigger[pid] = f"squalificato ({yellows[pid]}° giallo)"
             elif c <= -1.0 and rnd == last_rnd:
                 trigger[pid] = "squalificato (espulsione)"
     out = {}
     for pid, y in yellows.items():
-        out[pid] = {"yellows": y, "diffidato": (y % 5) == 4,
+        out[pid] = {"yellows": y, "diffidato": cautions_to_ban(y) == 1,
                     "banned_next": pid in trigger, "why": trigger.get(pid)}
     for pid, why in trigger.items():
         out.setdefault(pid, {"yellows": 0, "diffidato": False,

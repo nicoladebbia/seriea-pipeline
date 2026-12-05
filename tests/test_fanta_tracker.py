@@ -804,6 +804,19 @@ def test_fifth_yellow_in_latest_round_bans_next():
     assert d4[7]["diffidato"] and not d4[7]["banned_next"]
 
 
+def test_the_ban_ladder_is_the_rulebooks_not_every_fifth_caution():
+    """5, 10, 14, 17, 19, then every caution (the line-up predictor's ladder,
+    measured on the match record). "Every fifth" announced no ban after a 14th
+    caution, announced one after a 15th that carries none, and did not flag a
+    man on 13 as one caution from a ban."""
+    def after(n):
+        return _discipline_from_frames([(r, _cards_df([(7, -0.5, True)])) for r in range(1, n + 1)])[7]
+
+    assert [n for n in range(1, 23) if after(n)["banned_next"]] == [5, 10, 14, 17, 19, 20, 21, 22]
+    assert [n for n in range(1, 23) if after(n)["diffidato"]] == [4, 9, 13, 16, 18, 19, 20, 21, 22]
+    assert "14°" in after(14)["why"] and after(15)["why"] is None
+
+
 def test_red_in_latest_round_bans_even_first_appearance():
     d = _discipline_from_frames([(1, _cards_df([(9, -1.0, True)]))])
     assert d[9]["banned_next"] and "espulsione" in d[9]["why"]
