@@ -965,7 +965,7 @@ def test_matches_parquet_is_filled_where_it_was_empty_and_only_there(world):
     report = world.build()["matches_parquet"]
     assert report["new_rows"] == 1 and report["filled_cells"] > 40
     truth = pd.read_parquet(world.matches)
-    assert list(truth.columns) == list(original.columns)
+    assert list(truth.columns) == [*original.columns, "result"]  # the one column the writer derives itself
     by_id = truth.set_index("match_id")
     index = world.frames()["index"].set_index("event_id")
     home, away = _box(_fixture_summary(OLD), "home"), _box(_fixture_summary(OLD), "away")
@@ -1004,10 +1004,12 @@ def test_matches_parquet_is_filled_where_it_was_empty_and_only_there(world):
     assert clone["home_xg"] == index.loc[CLONE["event_id"], "home_xg"]
     assert clone["away_xg"] == index.loc[CLONE["event_id"], "away_xg"]
 
-    # a match ESPN has nothing on is the same row it was
+    # a match ESPN has nothing on is the same row it was, plus who won it
     pd.testing.assert_series_equal(
-        by_id.loc["2025-11-08_Torino_Udinese"], original.set_index("match_id").loc["2025-11-08_Torino_Udinese"]
+        by_id.loc["2025-11-08_Torino_Udinese"].drop("result"),
+        original.set_index("match_id").loc["2025-11-08_Torino_Udinese"],
     )
+    assert by_id.loc["2025-11-08_Torino_Udinese", "result"] in ("H", "D", "A")
     # columns nobody fills are still empty everywhere
     assert truth[_NEVER_FILLED].isna().all().all()
 
@@ -1036,7 +1038,8 @@ def test_a_finished_match_the_importer_has_not_published_is_appended_once(world)
     assert row["home_red_cards"] == 1.0 and row["away_red_cards"] == 0.0
     assert row["home_possession"] == 42.1 and row["away_possession"] == 57.9
     assert row["home_xg"] == world.frames()["index"].set_index("event_id").loc[NEW["event_id"], "home_xg"] > 0
-    assert truth.dtypes.equals(_ground_truth([]).dtypes)  # one appended row does not retype the table
+    # one appended row does not retype the table (result is the writer's own column)
+    assert truth.drop(columns="result").dtypes.equals(_ground_truth([]).dtypes)
 
     # run again, re-parse it, rebuild in full: it is still one row
     world.build()
@@ -1048,6 +1051,45 @@ def test_a_finished_match_the_importer_has_not_published_is_appended_once(world)
     assert (again["data_source"] == "espn").sum() == 1
     # the fixture still to be played never becomes a row
     assert not again["home_team"].eq("Lazio").any()
+
+
+def test_every_played_row_says_who_won_and_the_grader_reads_the_table(world, monkeypatch, tmp_path):
+    """The rebuilt table had no ``result`` column. The prediction grader asked
+    for it by name, its read failed, and Track Record, Analytics and the
+    learning loop graded nothing while saying "no archived prediction joined a
+    result" (found 2026-12-05). It is derived on every write (the component
+    ledger and the shadow-log settlement read it), and the grader is run here
+    on the table exactly as the builder writes it."""
+    world.build()
+    table = pd.read_parquet(world.matches)
+    played = table["home_score"].notna() & table["away_score"].notna()
+    assert played.any() and table.loc[played, "result"].isin(["H", "D", "A"]).all()
+    assert table.loc[~played, "result"].isna().all()
+    for row in table[played].itertuples():
+        expected = "H" if row.home_score > row.away_score else "A" if row.home_score < row.away_score else "D"
+        assert row.result == expected, (row.home_team, row.away_team, row.home_score, row.away_score)
+
+    # the grader, on the table as the builder writes it
+    import json
+
+    from scripts.analysis import feedback_analyzer as fa
+
+    first = table[played].iloc[0]
+    archive = tmp_path / "predictions_archive.json"
+    archive.write_text(json.dumps({"one": {
+        "match": f"{first.home_team} vs {first.away_team}", "home_team": first.home_team,
+        "away_team": first.away_team, "date": str(first.match_date)[:10], "predicted_outcome": "HOME",
+        "probabilities": {"home": 0.5, "draw": 0.3, "away": 0.2}}}))
+    monkeypatch.setattr(fa, "ARCHIVE_PATH", archive)
+    monkeypatch.setattr(fa, "MATCHES_PATH", world.matches)
+    graded = fa.match_predictions_to_results(league=None)
+    assert len(graded) == 1
+    assert graded[0]["actual_outcome"] == {"H": "HOME", "D": "DRAW", "A": "AWAY"}[first.result]
+
+
+def test_an_unplayed_match_has_no_result_not_a_draw():
+    frame = pd.DataFrame({"home_score": [2, 1, 0, None, 3.0, "1"], "away_score": [1, 1, 4, None, None, "0"]})
+    assert [None if pd.isna(v) else v for v in br.match_results(frame)] == ["H", "D", "A", None, None, "H"]
 
 
 def test_text_is_never_written_into_a_numeric_column(world):
@@ -1184,7 +1226,7 @@ def test_the_zeros_of_a_boxscore_espn_did_not_fill_in_are_taken_back_out_of_the_
     report = world.build()["matches_parquet"]
     assert report["cleared_cells"] == 10
     after = pd.read_parquet(world.matches)
-    assert after.dtypes.equals(truth.dtypes) and len(after) == len(truth) + 1
+    assert after.drop(columns="result").dtypes.equals(truth.dtypes) and len(after) == len(truth) + 1
     rows = after.set_index("match_id")
     clone = rows.loc["2024-11-10_Genoa_Fiorentina"]
     assert all(pd.isna(clone[f"away_{stem}"]) for stem in stems)

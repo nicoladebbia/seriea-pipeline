@@ -343,6 +343,27 @@ and the 141 rows backfilled through it. Spelling is `H`/`A`/`D`, never `HOME`/`D
 Locked by `tests/test_matches_result_column.py`, which asserts on the live parquet that no
 row has scores without a result.
 
+**The same hole a second time, 2026-12-05.** The table was rebuilt from the ESPN record and
+the new writer (`build_espn_record.update_matches`) had no `result` column at all (75
+columns). The grader's read failed on the missing column and came back as "no archived
+prediction joined a result"; Track Record, Analytics, the learning loop, the component
+ledger and the shadow-log settlement graded nothing. The live-file tests above did not
+fail: they read the column inside `try/except (OSError, ValueError): pytest.skip`, and a
+missing column is an `ArrowInvalid`, a ValueError, so "the column is gone" was filed as
+"the file is not available". Now `build_espn_record.match_results` writes the column for
+every row on every write (8,112 rows: H 3,597 / A 2,382 / D 2,133; it is the table's 76th
+column), the tests skip on an absent file only, and one test holds the table writer and
+the row writers to the same derivation. The grader itself stopped reading `result`
+(`feedback_analyzer.read_grading_table`, columns `GRADER_COLUMNS`: the grade is the score)
+and raises `GradingUnavailable` on a table it cannot use, so "could not read the table" is
+never again reported as "nothing played yet"; `health_check.check_predictions_graded` is
+CRITICAL on that and names an archived prediction still ungraded 36h after its match day.
+The readers that do use the column: `component_ledger.settle`, `settle_shadow_log`,
+`comprehensive_markets`. First match graded the same afternoon: Monza 2-0
+Como (component ledger settled 17:58 UTC, Track Record n=1). The feature frame is the same
+961 columns with the same values; 903 of them changed POSITION (`result` arrives with the
+match table now, column 58, where it used to be derived last).
+
 **Related reader bug, same day:** `/api/system`'s Pipeline History graded the prediction
 archive against `data/upcoming/results.json` — a fetch SNAPSHOT holding 8 entries against an
 archive of 216 — so 190 past matches rendered as "Pending", some from February.

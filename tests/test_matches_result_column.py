@@ -16,14 +16,37 @@ premier_league 2025-26 (71) and 2026-27 (30), serie_a 2025-26 (30) and 2026-27
 2026-09-06. The whole of EPL 2026-27 was ungradable.
 
 `result` is "H"/"A"/"D" here (11,877 existing rows, no other spelling).
+
+2026-12-05, the same hole a second time: the table was rebuilt from the ESPN
+record (`build_espn_record.update_matches`) and the new writer had no `result`
+column at all. The two live-file tests below did not fail: they read the
+column inside `try/except (OSError, ValueError): pytest.skip`, and a missing
+column is an `ArrowInvalid`, which is a ValueError. "The column is gone" was
+filed as "the file is not available". They skip on an absent file only now.
 """
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
+from scripts.data.build_espn_record import match_results
 from scripts.data.matchday_updater import _result_from_scores
+
+LIVE_MATCHES = Path("data/parsed/matches.parquet")
+
+
+def _live_matches() -> pd.DataFrame:
+    """The live table, or a skip when there is none. A table that is there and
+    cannot be read, or has lost a column, is a failure, not a skip."""
+    if not LIVE_MATCHES.exists():
+        pytest.skip("matches.parquet not available")
+    frame = pd.read_parquet(LIVE_MATCHES)
+    missing = {"home_score", "away_score", "result"} - set(frame.columns)
+    assert not missing, f"matches.parquet has no {sorted(missing)} column: nothing can be graded"
+    return frame
 
 
 class TestResultFromScores:
@@ -42,13 +65,29 @@ class TestResultFromScores:
         assert _result_from_scores(hs, aw) is None
 
 
+def test_the_table_writer_and_the_row_writer_derive_the_same_result():
+    """Two writers, one spelling: the ESPN record derives the whole column at
+    once (`match_results`), the row writers one match at a time."""
+    scores = [(3, 0), (0, 1), (2, 2), (0, 0), (3.0, 0.0), (None, None), (1, None),
+              (None, 1), (float("nan"), 1), (1, float("nan"))]
+    frame = pd.DataFrame(scores, columns=["home_score", "away_score"])
+    column = match_results(frame)
+    assert [None if pd.isna(v) else v for v in column] == [_result_from_scores(h, a) for h, a in scores]
+    assert column.tolist()[:5] == ["H", "A", "D", "D", "H"]
+
+
+def test_a_table_that_lost_the_column_fails_instead_of_skipping(tmp_path, monkeypatch):
+    """The 2026-12 shape: the file is there, `result` is not."""
+    path = tmp_path / "matches.parquet"
+    pd.DataFrame({"home_score": [1.0], "away_score": [0.0]}).to_parquet(path, index=False)
+    monkeypatch.setattr("tests.test_matches_result_column.LIVE_MATCHES", path)
+    with pytest.raises(AssertionError, match="result"):
+        _live_matches()
+
+
 def test_the_spelling_matches_what_is_already_on_disk():
     """Guard against introducing a second convention ("HOME"/"1"/...)."""
-    path = "data/parsed/matches.parquet"
-    try:
-        m = pd.read_parquet(path, columns=["result"])
-    except (OSError, ValueError):
-        pytest.skip("matches.parquet not available")
+    m = _live_matches()
     spellings = set(m["result"].dropna().unique())
     assert spellings <= {"H", "A", "D"}, f"unexpected result spellings: {spellings}"
     assert {_result_from_scores(1, 0), _result_from_scores(0, 1),
@@ -57,11 +96,7 @@ def test_the_spelling_matches_what_is_already_on_disk():
 
 def test_no_finished_match_is_left_without_a_result():
     """The regression itself: scores present, result absent."""
-    path = "data/parsed/matches.parquet"
-    try:
-        m = pd.read_parquet(path, columns=["home_score", "away_score", "result"])
-    except (OSError, ValueError):
-        pytest.skip("matches.parquet not available")
+    m = _live_matches()
     orphan = m[m.home_score.notna() & m.away_score.notna() & m.result.isna()]
     assert orphan.empty, (
         f"{len(orphan)} finished matches have scores but no result — every "

@@ -624,8 +624,30 @@ def update_matches(index: pd.DataFrame, shots_ready: bool, path: Path | None = N
             path.name,
             sorted(unknown),
         )
+    matches["result"] = match_results(matches)
     atomic_write_parquet(path, matches)
     return report
+
+
+def match_results(matches: pd.DataFrame) -> pd.Series:
+    """ "H" / "D" / "A" from each row's final score; None where there is no
+    score (an unplayed match is not a draw).
+
+    The column is part of the table's contract: the prediction grader
+    (``feedback_analyzer.match_predictions_to_results``: Track Record,
+    Analytics, the learning loop), the component ledger and the shadow-log
+    settlement all read it. The rebuilt record had no such column, so from
+    2026-12 every one of them graded nothing and said nothing: the grader's
+    read failed on the missing column and came back as "no archived prediction
+    joined a result". It is derived here, for every row, on every write."""
+    home = pd.to_numeric(matches["home_score"], errors="coerce")
+    away = pd.to_numeric(matches["away_score"], errors="coerce")
+    result = pd.Series(None, index=matches.index, dtype="object")
+    played = home.notna() & away.notna()
+    result[played & (home > away)] = "H"
+    result[played & (home == away)] = "D"
+    result[played & (home < away)] = "A"
+    return result
 
 
 def _fill(frame: pd.DataFrame, pos: Any, col: str, value: Any, overwrite: bool = False) -> int:

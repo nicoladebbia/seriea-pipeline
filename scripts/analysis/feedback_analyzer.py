@@ -45,6 +45,46 @@ class _NumpySafeEncoder(json.JSONEncoder):
         return super().default(obj)
 
 
+# What the grader reads from the match table. The grade is the SCORE: a row
+# is played when it has both, and who won is read off them. `result` is not
+# in this list on purpose (see read_grading_table).
+GRADER_COLUMNS = ("match_date", "home_team", "away_team", "home_score", "away_score", "league")
+
+
+class GradingUnavailable(RuntimeError):
+    """The match table cannot be graded against: absent, unreadable, or
+    without a column the grader reads. Not the same thing as "nothing has
+    been played yet", and never reported as that."""
+
+
+def read_grading_table():
+    """The played rows of the match table, or GradingUnavailable saying why not.
+
+    Twice a table the grader could not use was reported as an empty record.
+    2026-09-07: 141 played rows had a score and no ``result``; the grader
+    filtered on ``result.notna()`` and dropped them. 2026-12-05: the table
+    rebuilt from the ESPN record had no ``result`` column at all; the read
+    failed inside ``except Exception: return []`` and Track Record, Analytics
+    and the learning loop all said "no archived prediction joined a result"
+    over a table of 8,112 played matches. So the grader no longer reads
+    ``result`` (it never used the value, only the filter) and a table it
+    cannot read is an exception its callers name, not an empty list."""
+    import pandas as pd
+    import pyarrow.parquet as pq
+
+    if not MATCHES_PATH.exists():
+        raise GradingUnavailable(f"{MATCHES_PATH.name} is missing")
+    try:
+        have = set(pq.read_schema(MATCHES_PATH).names)
+    except Exception as e:  # noqa: BLE001 - any unreadable file is the same answer
+        raise GradingUnavailable(f"{MATCHES_PATH.name} cannot be read: {e}") from e
+    missing = [c for c in GRADER_COLUMNS if c not in have]
+    if missing:
+        raise GradingUnavailable(f"{MATCHES_PATH.name} has no {', '.join(missing)} column")
+    m = pd.read_parquet(MATCHES_PATH, columns=list(GRADER_COLUMNS))
+    return m[m["home_score"].notna() & m["away_score"].notna()]
+
+
 def match_predictions_to_results(league: str | None = "serie_a"):
     """Join archive entries with settled results from matches.parquet.
 
@@ -66,22 +106,19 @@ def match_predictions_to_results(league: str | None = "serie_a"):
     pair even within ±30 days. Each row is tagged with its league;
     `league` filters (default serie_a, the production earner) — pass None
     for all leagues.
+
+    Returns [] when nothing is archived or nothing archived has been played.
+    Raises GradingUnavailable when the match table cannot be graded against.
     """
     archive = load_json_safe(ARCHIVE_PATH)
     if not archive or not isinstance(archive, dict):
         return []
-    try:
-        import pandas as pd
-        from datetime import timedelta
-        from config.team_names import normalize_team
-        m = pd.read_parquet(MATCHES_PATH,
-                            columns=["match_date", "home_team", "away_team",
-                                     "home_score", "away_score", "result",
-                                     "league"])
-    except Exception as e:
-        log.warning("Could not read matches.parquet for settlement: %s", e)
-        return []
-    m = m[m["result"].notna() & m["home_score"].notna()]
+    from datetime import timedelta
+
+    import pandas as pd
+
+    from config.team_names import normalize_team
+    m = read_grading_table()
 
     def _nt(name):
         return normalize_team(name or "") or (name or "")
@@ -125,6 +162,7 @@ def match_predictions_to_results(league: str | None = "serie_a"):
             actual = "DRAW"
 
         matched.append({
+            "archive_key": _key,
             "match": pred.get("match", f"{h} vs {a}"),
             "league": row.league,
             "predicted_outcome": pred.get("predicted_outcome", ""),

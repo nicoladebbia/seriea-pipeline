@@ -314,3 +314,58 @@ def test_an_archive_with_no_probabilities_returns_empty_not_a_500(tmp_path, monk
     rec = W._build_track_record()  # so the skip happens inside the builder
     assert rec["leagues"] == [] and rec["n_matches"] == 0
     assert rec["default_league"] == ""
+
+
+# --- A table the grader cannot use is not "nothing played yet" ---------------
+#
+# Twice the Track Record said "no archived prediction joined a result" over a
+# table full of played matches: 141 rows with a score and no `result`
+# (2026-09-07), then a rebuilt table with no `result` column at all
+# (2026-12-05). The grade is the score; the grader reads nothing else.
+
+
+def test_a_played_match_is_graded_whatever_the_result_column_says(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch, [_row(i) for i in range(3)])
+    table = pd.read_parquet(fa.MATCHES_PATH)
+    assert len(fa.match_predictions_to_results(league=None)) == 3
+
+    table.assign(result=None).to_parquet(fa.MATCHES_PATH, index=False)  # the September shape
+    assert table.assign(result=None)["result"].notna().sum() == 0       # TRUE POSITIVE: the old filter kept none
+    assert len(fa.match_predictions_to_results(league=None)) == 3
+
+    table.drop(columns=["result"]).to_parquet(fa.MATCHES_PATH, index=False)  # the December shape
+    assert len(fa.match_predictions_to_results(league=None)) == 3
+    assert W._build_track_record()["n_matches"] == 3
+
+
+def test_a_table_the_grader_cannot_read_is_named_not_reported_as_an_empty_record(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch, [_row(i) for i in range(3)])
+    table = pd.read_parquet(fa.MATCHES_PATH)
+
+    table.drop(columns=["league"]).to_parquet(fa.MATCHES_PATH, index=False)
+    with pytest.raises(fa.GradingUnavailable, match="no league column"):
+        fa.match_predictions_to_results(league=None)
+    record = W._build_track_record()
+    assert record["n_matches"] == 0 and "no league column" in record["source"]
+    assert "no archived prediction joined a result" not in record["source"]
+
+    fa.MATCHES_PATH.unlink()
+    with pytest.raises(fa.GradingUnavailable, match="missing"):
+        fa.match_predictions_to_results(league=None)
+
+    fa.MATCHES_PATH.write_bytes(b"not a parquet file")
+    with pytest.raises(fa.GradingUnavailable, match="cannot be read"):
+        fa.match_predictions_to_results(league=None)
+
+
+def test_nothing_archived_or_nothing_played_is_still_an_empty_record(tmp_path, monkeypatch):
+    _seed(tmp_path, monkeypatch, [_row(i) for i in range(3)])
+    table = pd.read_parquet(fa.MATCHES_PATH)
+    table.assign(home_score=None, away_score=None).to_parquet(fa.MATCHES_PATH, index=False)
+    assert fa.match_predictions_to_results(league=None) == []
+    assert W._build_track_record()["source"] == "no archived prediction joined a result"
+
+    fa.ARCHIVE_PATH.write_text("{}")
+    fa.MATCHES_PATH.unlink()  # no archive: the table is never opened
+    assert fa.match_predictions_to_results(league=None) == []
+
