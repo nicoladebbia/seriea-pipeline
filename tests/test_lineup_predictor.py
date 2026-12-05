@@ -401,7 +401,7 @@ def test_a_banned_man_is_not_in_the_eleven_and_is_named_with_the_match_that_bann
             "position": "F",
             "reason": "Suspension",
             "description": "Red card v Genoa",
-            "type": "missing",
+            "type": "suspended",
             "expected_return": None,
             "source": "match record",
         }

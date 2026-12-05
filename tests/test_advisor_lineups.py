@@ -74,7 +74,7 @@ def _lineups(upcoming, gate_passed: bool, start_pct: float | None) -> dict:
             "position": "F",
             "reason": "Suspension",
             "description": "Yellow card no. 5 v Genoa",
-            "type": "missing",
+            "type": "suspended",
             "expected_return": None,
             "source": "match record",
         }

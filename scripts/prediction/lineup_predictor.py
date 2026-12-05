@@ -972,7 +972,7 @@ def predict_club(
                 "position": lines.get(pid),
                 "reason": "Suspension",
                 "description": f"{why} v {hist.matches['opponent'].iat[last]}",
-                "type": "missing",
+                "type": "suspended",  # the pages colour a ban apart from an injury ("missing")
                 "expected_return": None,
                 "source": "match record",
             }
