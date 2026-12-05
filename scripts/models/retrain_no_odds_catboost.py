@@ -233,6 +233,49 @@ def evaluate_gate(last3: pd.DataFrame, thresholds: Dict[str, float]) -> "tuple[l
     return rejections, info
 
 
+# Share of a fold's training rows (the newest ones) held back to choose the
+# number of trees, and the patience of that search.
+STOPPING_TAIL = 0.15
+STOPPING_ROUNDS = 100
+MIN_TREES = 50
+
+
+def fit_with_tail_stopping(X_train: pd.DataFrame, y_train: pd.Series, sample_weights, params: dict):
+    """Fit on a fold's training rows with the tree count chosen on their newest tail.
+
+    Until 2026-12-04 every fold ran the full ``iterations`` (1000 trees at
+    depth 6 on two to three thousand matches) with nothing to stop it. The
+    result ranked matches as well as a 1X2 model can (accuracy 0.53, the known
+    ceiling) and was overconfident about it: walk-forward log-loss 1.021 on the
+    rebuilt frame, above the 1.00 release bar and above what a three-way base
+    rate scores. The cure is not more features, it is fewer trees: the first
+    85% of the rows (they are in date order) fit, the newest 15% say where to
+    stop, then ONE refit on all the rows at that tree count, so no training
+    match is spent on the search.
+
+    Returns (model, trees).
+    """
+    n = len(X_train)
+    cut = int(n * (1.0 - STOPPING_TAIL))
+    weights = np.asarray(sample_weights, dtype=float) if sample_weights is not None else None
+    if cut < 200 or n - cut < 50:
+        model = CatBoostClassifier(**params)
+        model.fit(X_train, y_train, sample_weight=weights, verbose=False)
+        return model, int(model.tree_count_)
+    probe = CatBoostClassifier(**{**params, "early_stopping_rounds": STOPPING_ROUNDS})
+    probe.fit(
+        X_train.iloc[:cut], y_train.iloc[:cut],
+        sample_weight=weights[:cut] if weights is not None else None,
+        eval_set=(X_train.iloc[cut:], y_train.iloc[cut:]),
+        verbose=False,
+    )
+    best = probe.get_best_iteration()
+    trees = max(MIN_TREES, int(best) + 1 if best is not None else int(probe.tree_count_))
+    model = CatBoostClassifier(**{**params, "iterations": trees})
+    model.fit(X_train, y_train, sample_weight=weights, verbose=False)
+    return model, trees
+
+
 def walk_forward_validate(
     X: pd.DataFrame,
     y: pd.Series,
@@ -302,18 +345,12 @@ def walk_forward_validate(
         y_test = y_test.reset_index(drop=True)
         y_test_str = y_test_str.reset_index(drop=True)
 
-        model = CatBoostClassifier(**params)
         # Per-row season column for time-decay weights. Before 2026-09-01 this
         # rebind SHADOWED the fold's train_seasons tuple, so the fold row's
         # "train" field was a join over every row's season string.
         train_season_col = X_train_with_meta["_season"] if "_season" in X_train_with_meta.columns else None
         sample_weights = _compute_sample_weights(y_train, seasons=train_season_col)
-
-        model.fit(
-            X_train, y_train,
-            sample_weight=sample_weights,
-            verbose=False,
-        )
+        model, n_trees = fit_with_tail_stopping(X_train, y_train, sample_weights, params)
 
         y_proba = model.predict_proba(X_test)
         metrics = compute_metrics(y_test_str, y_proba)  # Use string labels
@@ -345,15 +382,16 @@ def walk_forward_validate(
             "test": ", ".join(test_seasons),
             "n_train": len(X_train),
             "n_test": len(X_test),
+            "trees": n_trees,
             **metrics,
             **inc_cols,
         })
 
         log.info(
-            "Fold %d  test=%s  acc=%.3f  logloss=%.4f  brier=%.4f  f1_D=%.3f",
+            "Fold %d  test=%s  acc=%.3f  logloss=%.4f  brier=%.4f  f1_D=%.3f  trees=%d",
             fold_idx, test_seasons[0] if test_seasons else "?",
             metrics["accuracy"], metrics["log_loss"],
-            metrics["brier_score"], metrics["f1_D"],
+            metrics["brier_score"], metrics["f1_D"], n_trees,
         )
 
         # The shipped model is the LAST fold's — trained on every season but the
