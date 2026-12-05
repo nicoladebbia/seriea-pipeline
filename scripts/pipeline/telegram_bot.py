@@ -345,7 +345,12 @@ class ConversationManager:
             if _LEAGUE_PREFS_FILE.exists():
                 with open(_LEAGUE_PREFS_FILE) as f:
                     data = json.load(f)
-                self._league_filter = data.get("league_filter")
+                saved = data.get("league_filter")
+                # A filter saved while another league was active would empty
+                # /today and /bets for good: /league can no longer name it.
+                from config.leagues import ACTIVE_LEAGUES
+
+                self._league_filter = saved if saved in ACTIVE_LEAGUES else None
         except Exception as e:
             log.debug("Failed to load league pref: %s", e)
 
@@ -538,7 +543,7 @@ _COMMANDS: list[dict] = [
      "group": _GROUP_BETTING, "in_menu": False},
     {"command": "fill", "menu": "", "help": "conferma una giocata (/fill 2 1.95)",
      "group": _GROUP_BETTING, "in_menu": False},
-    {"command": "league", "menu": "", "help": "filtro per lega (EPL, Serie A)",
+    {"command": "league", "menu": "", "help": "filtro per lega (solo con più leghe attive)",
      "group": _GROUP_BETTING, "in_menu": False},
     {"command": "summary", "menu": "", "help": "riepilogo settimanale a bottoni",
      "group": _GROUP_BETTING, "in_menu": False},
@@ -1140,7 +1145,10 @@ def _handle_start() -> str:
     tg.raw("  /bankroll \u2014 balance, ROI, streak")
     tg.raw("  /today \u2014 today's matches")
     tg.raw("  /live \u2014 live scores + your bets")
-    tg.raw("  /league \u2014 filter by league")
+    from config.leagues import ACTIVE_LEAGUES
+
+    if len(ACTIVE_LEAGUES) > 1:  # one league = nothing to filter
+        tg.raw("  /league \u2014 filter by league")
     tg.raw("  /digest \u2014 daily summary")
     tg.raw("  /help \u2014 all commands")
     tg.blank()
@@ -2349,10 +2357,18 @@ def _handle_league(args: str, conversation: ConversationManager) -> str:
         resolved = _ALIASES.get(arg)
         if not resolved:
             return (f"Unknown league '<b>{_html_escape(arg)}</b>'. "
-                    f"Try: epl, serie_a, la_liga, bundesliga, ligue_1")
+                    f"Try: {', '.join(ACTIVE_KEYS)}, all")
         cfg = LEAGUE_REGISTRY.get(resolved)
         if not cfg:
             return f"League config not found for '{arg}'."
+        if resolved not in ACTIVE_KEYS:
+            # Filtering to a league nobody runs empties /bets and /today with
+            # nothing on the card saying why.
+            active_names = ", ".join(
+                LEAGUE_REGISTRY[k].name for k in ACTIVE_KEYS if k in LEAGUE_REGISTRY
+            )
+            return (f"<b>{_html_escape(cfg.name)}</b> is not active right now. "
+                    f"Active: {_html_escape(active_names)}.")
         conversation.set_league_filter(resolved)
         return (f"\U0001f3c6 League filter set to <b>{_html_escape(cfg.name)}</b>.\n"
                 f"Commands like /bets, /today will show {_html_escape(cfg.name)} only.\n"
@@ -2410,8 +2426,10 @@ def _handle_league(args: str, conversation: ConversationManager) -> str:
 
     tg.blank()
     tg.raw("<b>Set filter:</b>")
-    tg.raw("  /league epl \u2014 Premier League only")
-    tg.raw("  /league serie_a \u2014 Serie A only")
+    for key in ACTIVE_KEYS:  # only what can actually be filtered to
+        cfg = LEAGUE_REGISTRY.get(key)
+        if cfg:
+            tg.raw(f"  /league {key} \u2014 {_html_escape(cfg.name)} only")
     tg.raw("  /league all \u2014 show all leagues")
 
     return tg.build()

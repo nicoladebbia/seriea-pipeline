@@ -21,6 +21,7 @@ from typing import Any
 
 import pandas as pd
 
+from config.leagues import ACTIVE_LEAGUES
 from config.settings import DATA_DIR, get_current_season
 
 log = logging.getLogger(__name__)
@@ -201,8 +202,9 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--season", help="Season to refresh, e.g. 2025-2026, or 'current' to resolve the calendar season at run time")
-    ap.add_argument("--leagues", default="serie_a,premier_league",
-                    help="Comma-separated, any of: " + ",".join(sorted(LEAGUES)))
+    ap.add_argument("--leagues", default=",".join(lg for lg in ACTIVE_LEAGUES if lg in LEAGUES),
+                    help="Comma-separated, any of: " + ",".join(sorted(LEAGUES))
+                         + " (default: config.leagues.ACTIVE_LEAGUES)")
     ap.add_argument("--all-seasons", action="store_true",
                     help="Refresh every season already stored for each league")
     ap.add_argument("--dry-run", action="store_true", help="Fetch and report; write nothing")

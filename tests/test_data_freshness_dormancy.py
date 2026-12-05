@@ -12,6 +12,9 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
+from tests.league_fixtures import epl_active  # noqa: F401
 from web.app import _club_leagues_dormant
 
 HORIZON = 14
@@ -42,6 +45,7 @@ def _patch(monkeypatch, within_horizon, season=None):
     monkeypatch.setattr(mt, "_load_sofascore_fixtures", fake)
 
 
+@pytest.mark.usefixtures("epl_active")
 def test_a_league_with_fixtures_this_week_is_not_dormant(monkeypatch):
     """MW2 is four days out — neither league is off-season."""
     _patch(monkeypatch, [_fixture("serie_a", 4), _fixture("premier_league", 4)])
@@ -50,6 +54,7 @@ def test_a_league_with_fixtures_this_week_is_not_dormant(monkeypatch):
     }
 
 
+@pytest.mark.usefixtures("epl_active")
 def test_one_league_can_be_dormant_while_the_other_plays(monkeypatch):
     """Serie A and the EPL do not share a calendar; the flag is per-league."""
     _patch(monkeypatch, [_fixture("premier_league", 3)])
@@ -58,6 +63,23 @@ def test_one_league_can_be_dormant_while_the_other_plays(monkeypatch):
     }
 
 
+def test_an_inactive_league_is_absent_from_the_flags(monkeypatch):
+    """As shipped the system is Serie A only. The flags feed ``all_dormant`` and
+    the per-league ``offseason_dormant`` field, so a key for a league nobody runs
+    is a league the banner can go red (or stay green) about. Absent, not False:
+    the EPL fixtures in the calendar must not even produce a key."""
+    _patch(monkeypatch, [_fixture("serie_a", 4), _fixture("premier_league", 4)])
+    assert _club_leagues_dormant(HORIZON) == {"serie_a": False}
+
+    _patch(monkeypatch, [_fixture("premier_league", 3)], season=[_fixture("serie_a", 60)])
+    assert _club_leagues_dormant(HORIZON) == {"serie_a": True}
+
+    # ...and the unreadable-source branch follows the same list.
+    _patch(monkeypatch, [], season=[])
+    assert _club_leagues_dormant(HORIZON) == {"serie_a": False}
+
+
+@pytest.mark.usefixtures("epl_active")
 def test_a_genuine_off_season_still_reads_dormant(monkeypatch):
     """The flag must keep doing its real job — June has no club fixtures.
 
@@ -71,6 +93,7 @@ def test_a_genuine_off_season_still_reads_dormant(monkeypatch):
     }
 
 
+@pytest.mark.usefixtures("epl_active")
 def test_an_unreadable_fixture_source_is_not_reported_as_off_season(monkeypatch):
     """Silence from a broken source must not suppress the alert it should raise.
 
@@ -98,8 +121,6 @@ def test_the_results_store_is_not_the_fixture_source():
 
     path = DATA_DIR / "parsed" / "matches.parquet"
     if not path.exists():
-        import pytest
-
         pytest.skip("matches.parquet not on disk")
     m = pd.read_parquet(path, columns=["match_date", "home_score"])
     dates = pd.to_datetime(m["match_date"], errors="coerce")
@@ -107,6 +128,6 @@ def test_the_results_store_is_not_the_fixture_source():
     assert m["home_score"].isna().sum() == 0
 
     # ...and the live flag is nevertheless False, because it reads elsewhere.
-    assert _club_leagues_dormant(HORIZON) == {
-        "serie_a": False, "premier_league": False
-    }
+    from config.leagues import ACTIVE_LEAGUES
+
+    assert _club_leagues_dormant(HORIZON) == {lg: False for lg in ACTIVE_LEAGUES}

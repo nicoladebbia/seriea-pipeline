@@ -34,6 +34,7 @@ from pathlib import Path
 # ---------------------------------------------------------------------------
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
+from config.leagues import is_league_active
 from scripts.models.train_league import dry_run, train_league_model
 
 logging.basicConfig(
@@ -71,6 +72,10 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if not is_league_active(LEAGUE):
+        log.info("%s is not in ACTIVE_LEAGUES — nothing to train.", LEAGUE)
+        return None
 
     if args.dry_run:
         results = dry_run(LEAGUE)

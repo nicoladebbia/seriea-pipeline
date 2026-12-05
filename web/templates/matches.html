@@ -3,11 +3,14 @@
 {% block page_title %}Results{% endblock %}
 
 {% block page_subtitle %}
+{% if active_leagues|length > 1 %}
 <div id="matches-league-tabs" style="display:inline-flex;gap:4px;margin-left:12px;">
   <button class="matches-filter__btn active" onclick="matchesLeagueFilter('all',this)" style="font-size:11px;padding:3px 10px;">All Leagues</button>
-  <button class="matches-filter__btn" onclick="matchesLeagueFilter('serie_a',this)" style="font-size:11px;padding:3px 10px;">Serie A</button>
-  <button class="matches-filter__btn" onclick="matchesLeagueFilter('premier_league',this)" style="font-size:11px;padding:3px 10px;">EPL</button>
+  {% for lg in active_leagues %}
+  <button class="matches-filter__btn" onclick="matchesLeagueFilter('{{ lg.key }}',this)" style="font-size:11px;padding:3px 10px;">{{ lg.name }}</button>
+  {% endfor %}
 </div>
+{% endif %}
 {% endblock %}
 
 {% block head %}

@@ -120,7 +120,44 @@ LEAGUE_REGISTRY: dict[str, LeagueConfig] = {
 # Leagues currently active for predictions + betting.
 # To add a new league: register it in LEAGUE_REGISTRY above, then add its key here.
 # All pipeline steps, web routes, and data loaders iterate over this list.
-ACTIVE_LEAGUES: list[str] = ["serie_a", "premier_league"]
+#
+# Serie A ONLY since the 2026-12 revival ("fully focus on only the Serie A model
+# for now"). The Premier League stays in LEAGUE_REGISTRY and its code stays in the
+# tree, but an inactive league is not scheduled, fetched, scraped, trained, served
+# or health-checked. Nothing else names a league as work to do
+# (tests/test_serie_a_only.py holds that), so bringing it back is:
+#   1. its key in this list;
+#   2. the two launchd jobs that exist only for it -- sofascore-watcher (live table)
+#      and scrape-epl-current (FBref match reports) -- restored under
+#      config/launchd/ from git history and dropped from RETIRED_JOBS in
+#      scripts/utils/install_launchd.py, then a reinstall. Without them the league
+#      is predicted from data nothing refreshes; the freshness endpoint does not
+#      demand the watcher's heartbeat while the job has no template.
+ACTIVE_LEAGUES: list[str] = ["serie_a"]
+
+
+def is_league_active(league_key: str) -> bool:
+    """Is *league_key* in ACTIVE_LEAGUES right now?
+
+    Read at call time, so a module that guards a single-league job with it
+    (the EPL-only scrapers, the EPL supplementary generator) follows the list
+    without importing a copy of it.
+    """
+    return league_key in ACTIVE_LEAGUES
+
+
+def active_league_files(stem: str, suffix: str = ".json") -> list[str]:
+    """Per-league filenames for *stem* across the ACTIVE leagues.
+
+    Serie A owns the bare name (``predictions.json``); every other league is a
+    ``_<league>`` sibling (``predictions_premier_league.json``). A checker that
+    iterates this list reports nothing about an inactive league, where a
+    literal two-file list reports its leftovers as stale forever.
+    """
+    return [
+        f"{stem}{suffix}" if league == "serie_a" else f"{stem}_{league}{suffix}"
+        for league in ACTIVE_LEAGUES
+    ]
 
 
 # ---------------------------------------------------------------------------

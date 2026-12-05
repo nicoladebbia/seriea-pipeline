@@ -44,7 +44,7 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 # Import from central config — single source of truth for active leagues
-from config.leagues import ACTIVE_LEAGUES
+from config.leagues import ACTIVE_LEAGUES, active_league_files
 
 # League key aliases for flexible query params
 _LEAGUE_ALIASES: dict[str, str] = {
@@ -223,6 +223,18 @@ app = Flask(__name__, template_folder="templates", static_folder="static")
 # a page you cannot see.
 app.config["TEMPLATES_AUTO_RELOAD"] = True
 app.jinja_env.auto_reload = True
+
+
+@app.context_processor
+def _inject_active_leagues() -> dict:
+    """Give every template the ACTIVE leagues (key / name / country / timezone).
+
+    The league switchers on eight pages were typed out by hand as "All | Serie A
+    | EPL". They are now drawn from this list and only when it holds more than
+    one league, so a Serie A-only system shows no dead switcher and a league
+    added to ``ACTIVE_LEAGUES`` appears on every page without a template edit.
+    """
+    return {"active_leagues": _active_leagues_info()}
 
 # Gzip compression for all responses
 try:
@@ -636,7 +648,14 @@ def _get_standings(league: str) -> dict:
 
     HTML is preferred whenever it returns more `played` than the parquet —
     that's the signal the parquet hasn't ingested the latest matchweek.
+
+    An INACTIVE league gets an empty table and no work at all: this function
+    live-scrapes Sofascore HTML per request, and ``/api/standings/<league>``
+    passes the URL segment straight in — so without this gate a bookmarked
+    ``?league=premier_league`` keeps scraping a league nobody is running.
     """
+    if league not in ACTIVE_LEAGUES:
+        return {"standings": {}, "season": "", "current_matchweek": 0, "league": league}
     parquet_payload = _compute_standings(league)
     parquet_max_played = 0
     if parquet_payload.get("standings"):
@@ -2545,7 +2564,7 @@ def _club_leagues_dormant(horizon_days: int = 14) -> dict[str, bool]:
     It was masking a live one — Serie A sat at ``html_ok: False`` while the
     endpoint reported healthy.
     """
-    flags = {"serie_a": False, "premier_league": False}
+    flags = {lg: False for lg in ACTIVE_LEAGUES}
     try:
         from scripts.utils.match_timing import _load_sofascore_fixtures
 
@@ -2565,7 +2584,7 @@ def _club_leagues_dormant(horizon_days: int = 14) -> dict[str, bool]:
         for lg in flags:
             flags[lg] = lg not in seen
     except Exception:
-        return {"serie_a": False, "premier_league": False}
+        return {lg: False for lg in ACTIVE_LEAGUES}
     return flags
 
 
@@ -2607,7 +2626,7 @@ def _league_ingest_lag(grace_hours: float = 24.0) -> dict[str, dict]:
     except Exception:
         fixture_files = {}
 
-    for lg in ("serie_a", "premier_league"):
+    for lg in ACTIVE_LEAGUES:
         entry = {"expected_played": None, "ingested_played": None, "missing": None}
         out[lg] = entry
 
@@ -2716,19 +2735,23 @@ def api_data_freshness():
     """Sofascore refresh freshness — used by the global staleness banner.
 
     Reads data/external/sofascore/.last_refresh.json and compares to wall clock.
+    Every per-league field covers ``ACTIVE_LEAGUES`` only: an inactive league is
+    absent from the report, not green and not red.
     Returns:
         {
           "ok": bool,                 # green/red flag
-          "stale_hours": float,       # how long since last successful refresh
+          "stale_hours": float|null,  # how long since last successful refresh
           "last_refresh": iso str,
           "last_success": iso str | null,
           "any_failure": bool,
+          "watcher_expected": bool,   # is the heartbeat job scheduled at all?
           "leagues": {...}            # passthrough of heartbeat
         }
     """
     from datetime import datetime, timezone
     import json
     from config.settings import DATA_DIR
+    from scripts.data.sofascore_watcher import heartbeat_expected
 
     hb_path = DATA_DIR / "external" / "sofascore" / ".last_refresh.json"
     out: dict = {
@@ -2740,36 +2763,47 @@ def api_data_freshness():
         "leagues": {},
         "message": "",
     }
-    if not hb_path.exists():
-        out["message"] = "No refresh has ever run. Cron may not be installed."
-        return jsonify(out)
+    # The heartbeat is written by the sofascore-watcher job, and that job only
+    # owns the tables of the leagues it watches (never Serie A's). With none of
+    # them active -- or with the job retired, as it is now -- nothing writes it,
+    # so a missing heartbeat is the CORRECT state: requiring it pinned
+    # "No refresh has ever run" -- ok: False, a red banner on every page -- on a
+    # Serie A-only system forever. The per-league checks below (served table vs
+    # fixture calendar) carry the verdict alone.
+    out["watcher_expected"] = heartbeat_expected()
+    if out["watcher_expected"]:
+        if not hb_path.exists():
+            out["message"] = "No refresh has ever run. Cron may not be installed."
+            return jsonify(out)
 
-    try:
-        with open(hb_path) as f:
-            hb = json.load(f)
-    except Exception as e:
-        out["message"] = f"Heartbeat unreadable: {e}"
-        return jsonify(out)
-
-    out["last_refresh"] = hb.get("completed_at") or hb.get("started_at")
-    out["any_failure"] = bool(hb.get("any_failure"))
-    out["leagues"] = hb.get("leagues", {})
-
-    # Compute stale_hours from heartbeat completed_at
-    last = out["last_refresh"]
-    if last:
         try:
-            t = datetime.fromisoformat(last.replace("Z", "+00:00"))
-            delta = datetime.now(UTC) - t
-            out["stale_hours"] = round(delta.total_seconds() / 3600, 1)
-        except Exception:
-            pass
+            with open(hb_path) as f:
+                hb = json.load(f)
+        except Exception as e:
+            out["message"] = f"Heartbeat unreadable: {e}"
+            return jsonify(out)
+
+        out["last_refresh"] = hb.get("completed_at") or hb.get("started_at")
+        out["any_failure"] = bool(hb.get("any_failure"))
+        out["leagues"] = {
+            lg: v for lg, v in (hb.get("leagues") or {}).items() if lg in ACTIVE_LEAGUES
+        }
+
+        # Compute stale_hours from heartbeat completed_at
+        last = out["last_refresh"]
+        if last:
+            try:
+                t = datetime.fromisoformat(last.replace("Z", "+00:00"))
+                delta = datetime.now(UTC) - t
+                out["stale_hours"] = round(delta.total_seconds() / 3600, 1)
+            except Exception:
+                pass
+    else:
+        out["stale_hours"] = None
+        out["any_failure"] = False
 
     # Also scan each fixtures file mtime — that's the real "data age" signal
-    fixtures_paths = {
-        lg: _league_fixtures_path(lg)
-        for lg in ("serie_a", "premier_league")
-    }
+    fixtures_paths = {lg: _league_fixtures_path(lg) for lg in ACTIVE_LEAGUES}
     file_age = {}
     max_file_hours = 0
     for league, p in fixtures_paths.items():
@@ -2785,19 +2819,20 @@ def api_data_freshness():
     out["worst_fixture_age_hours"] = max_file_hours
 
     # Per-league probe: live HTML scrape + parquet age
+    sofascore_dir = DATA_DIR / "external" / "sofascore"
     parquet_paths = {
-        "serie_a": DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet",
-        "premier_league": DATA_DIR / "external" / "sofascore" / "player_match_stats_premier_league.parquet",
+        lg: sofascore_dir / fname
+        for lg, fname in zip(ACTIVE_LEAGUES, active_league_files("player_match_stats", ".parquet"))
     }
     league_health: dict = {}
     any_html_ok = False
     any_hard_fail = False
     schema_break_seen = False
     dormant = _club_leagues_dormant()
-    all_dormant = all(dormant.get(lg) for lg in ("serie_a", "premier_league"))
+    all_dormant = all(dormant.get(lg) for lg in ACTIVE_LEAGUES)
     ingest_lag = _league_ingest_lag()
 
-    for lg in ("serie_a", "premier_league"):
+    for lg in ACTIVE_LEAGUES:
         # Trigger scrape (cached) to refresh health entry
         html_payload = _live_standings_via_html(lg)
         h = _html_health_now(lg)
@@ -2876,8 +2911,11 @@ def api_data_freshness():
         # separate path (scripts/worldcup) and is unaffected.
         out["severity"] = "offseason_dormant"
         out["ok"] = True
+        _names = " & ".join(
+            LEAGUE_REGISTRY[lg].name if lg in LEAGUE_REGISTRY else lg for lg in ACTIVE_LEAGUES
+        )
         out["message"] = (
-            "Off-season — Serie A & EPL dormant (no fixtures within 14d); "
+            f"Off-season — {_names} dormant (no fixtures within 14d); "
             "club data intentionally stale until the season resumes. Live "
             "match data (e.g. World Cup) is served separately and unaffected."
         )
@@ -2990,7 +3028,7 @@ def api_predictions_context():
         "Wolverhampton Wanderers": "Wolves", "West Ham United": "West Ham",
         "Tottenham Hotspur": "Tottenham", "Leeds United": "Leeds",
     }
-    epl_payload = _get_standings("premier_league")
+    epl_payload = _get_standings("premier_league") if "premier_league" in ACTIVE_LEAGUES else {}
     epl_dict = epl_payload.get("standings", {})
     if isinstance(epl_dict, dict):
         standings_by_team.update(epl_dict)
@@ -8195,7 +8233,7 @@ def api_team(team_name):
     # ── 1. Standings & position ──
     # Live derivation from Sofascore parquet (single source of truth).
     standings_entries = []
-    for league_tag in ("serie_a", "premier_league"):
+    for league_tag in ACTIVE_LEAGUES:
         payload = _get_standings(league_tag)
         inner = payload.get("standings", {})
         items = list(inner.values()) if isinstance(inner, dict) else (inner if isinstance(inner, list) else [])

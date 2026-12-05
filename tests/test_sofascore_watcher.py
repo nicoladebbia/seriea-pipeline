@@ -19,6 +19,13 @@ from pathlib import Path
 import pytest
 
 from scripts.data import sofascore_watcher as w
+from tests.league_fixtures import epl_active  # noqa: F401
+
+# The watcher owns the Premier League table and nothing else, and the Premier
+# League is not an active league as shipped (the job is retired; what it does
+# then is pinned in tests/test_serie_a_only.py). Everything below is the write
+# policy of a watcher that HAS a league to watch.
+pytestmark = pytest.mark.usefixtures("epl_active")
 
 FIXTURES = Path(__file__).parent / "fixtures" / "sofascore"
 ORACLE = json.loads((FIXTURES / "watcher_standings_premier_league_2026_06_01.json").read_text())
@@ -328,7 +335,8 @@ def test_the_watcher_never_writes_the_serie_a_file(scraped, tmp_data):
     """standings_generator.py owns standings.json — it has the real form and
     real splits this scraper cannot produce. Writing it here would degrade it.
     """
-    assert "serie_a" not in w.WATCHED_LEAGUES
+    assert "serie_a" not in w.WATCHABLE_LEAGUES
+    assert w.watched_leagues() == ("premier_league",)
     scraped(_payload())
     w.run_tick()
     assert not (tmp_data / "upcoming" / "standings.json").exists()

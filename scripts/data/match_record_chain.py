@@ -50,6 +50,7 @@ from typing import Any
 
 import pandas as pd
 
+from config.leagues import ACTIVE_LEAGUES
 from config.settings import DATA_DIR, atomic_write_json, atomic_write_parquet, get_current_season
 from config.team_names import normalize_team
 
@@ -474,11 +475,12 @@ def _write_status(summary: dict[str, Any]) -> None:
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--league", default=None, help="serie_a | premier_league (default: both)")
+    ap.add_argument("--league", default=None,
+                    help="one league key (default: every league in config.leagues.ACTIVE_LEAGUES)")
     ap.add_argument("--season", default=None)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
-    leagues = [a.league] if a.league else ["serie_a", "premier_league"]
+    leagues = [a.league] if a.league else list(ACTIVE_LEAGUES)
     rc = 0
     for lg in leagues:
         s = heal_missing(season=a.season, league=lg, dry_run=a.dry_run)

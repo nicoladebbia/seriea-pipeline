@@ -75,6 +75,24 @@ def _iso_age_days(stamp: str) -> float | None:
     return (datetime.now(UTC) - dt).total_seconds() / 86400
 
 
+def _is_inactive_league(league: object) -> bool:
+    """A registry league that is not in ACTIVE_LEAGUES.
+
+    The checks that group a parquet by its own ``league`` column (feature
+    regressions, mapping coverage, unresulted matches) skip these: the rows of a
+    league nobody runs stop changing the day it is switched off, so whatever was
+    wrong with them then would be reported unchanged on every cycle forever. An
+    inactive league is absent from the report -- not green, not red.
+
+    Anything that is NOT a registry key ("(none)", "_all", a label nobody
+    recognises) is not inactive and keeps being reported: an unknown league in
+    the data is a finding, not noise.
+    """
+    from config.leagues import ACTIVE_LEAGUES, LEAGUE_REGISTRY
+
+    return league in LEAGUE_REGISTRY and league not in ACTIVE_LEAGUES
+
+
 def _freshest_fixture_source() -> Path:
     """The newest file that can actually tell us about upcoming matches.
 
@@ -85,12 +103,14 @@ def _freshest_fixture_source() -> Path:
     the Odds API — were hours old. Being blind to upcoming matches is the
     condition worth alerting on, not one source of them being cold.
     """
+    from config.leagues import active_league_files
+
     season = get_current_season().replace("-", "_")
     sofa = DATA_DIR / "external" / "sofascore"
-    candidates = [
-        DATA_DIR / "upcoming" / "matches.json",
-        sofa / f"fixtures_{season}.json",
-        sofa / f"fixtures_{season}_premier_league.json",
+    # Active leagues only: an inactive league's season file can be the newest
+    # file on disk and would then vouch for fixtures nobody is predicting.
+    candidates = [DATA_DIR / "upcoming" / "matches.json"] + [
+        sofa / fname for fname in active_league_files(f"fixtures_{season}")
     ]
     existing = [c for c in candidates if c.exists()]
     if not existing:
@@ -526,6 +546,8 @@ def check_data_quality() -> Dict:
                 # per (column, league) pair.
                 windows = []
                 for league in lg.dropna().unique():
+                    if _is_inactive_league(league):
+                        continue
                     in_lg = lg == league
                     prev_i, cur_i = in_lg & prev_mask, in_lg & cur_mask
                     if int(prev_i.sum()) < 20 or int(cur_i.sum()) < 5:
@@ -777,6 +799,8 @@ def check_silent_failures() -> Dict:
             detail = {}
             leagues = mp["league"].unique() if "league" in mp.columns else ["(none)"]
             for lg in leagues:
+                if _is_inactive_league(lg):
+                    continue
                 sub = mp[mp["league"] == lg] if "league" in mp.columns else mp
                 sofa = int(sub["sofascore_id"].notna().sum()) if "sofascore_id" in sub else 0
                 detail[f"{lg}_sofascore_id"] = sofa
@@ -789,7 +813,8 @@ def check_silent_failures() -> Dict:
                     )
             # understat_id is a secondary canary (nothing joins on it yet, but 0 means
             # the builder's understat discovery broke — the 2026-05-31 bug).
-            if "understat_id" in mp.columns and int(mp["understat_id"].notna().sum()) == 0:
+            reported = mp[~mp["league"].map(_is_inactive_league)] if "league" in mp.columns else mp
+            if "understat_id" in reported.columns and int(reported["understat_id"].notna().sum()) == 0:
                 if status == "OK":
                     status = "WARNING"
                 issues.append("understat_id is 0 across all rows — mapping builder understat discovery may be broken")
@@ -843,6 +868,8 @@ def check_silent_failures() -> Dict:
             detail = {}
             leagues = m["league"].unique() if "league" in m.columns else ["(none)"]
             for lg in leagues:
+                if _is_inactive_league(lg):
+                    continue
                 sub = m[m["league"] == lg] if "league" in m.columns else m
                 past_no_result = sub[
                     (sub["match_date"] < now) & (sub["home_score"].isna())
@@ -1322,54 +1349,77 @@ def check_live_loop(status: dict | None = None, window_open: bool | None = None)
                                                  "launchctl list | grep live-loop)"}
 
 
-def check_launchd_plists(repo_dir: Path | None = None, installed_dir: Path | None = None,
-                         launchctl_output: str | None = "") -> Dict:
-    """Installed launchd jobs vs the vendored copies in config/launchd/.
-
-    The 21 plists are the pipeline's entry points, and until 2026-09-06 only three
-    of them lived in the repo — a stripped or lost installed copy could not be
-    regenerated (CLAUDE.md: "All launchd plists look stripped"). Every repo plist
-    must be installed, be XML (not a bare array), and match the repo byte for byte;
-    and `launchctl list` must not show a last exit other than 0 / running.
-    launchctl_output="" means "run launchctl here"; None means it was unavailable
-    (fail closed: WARNING, never a silent OK).
-    """
+def _launchctl_read(argv):
+    """Run one read-only launchctl query. A launchctl that cannot be run is a
+    failed query (exit 127), which the caller reads as "could not ask"."""
     import subprocess
-    repo_dir = Path(repo_dir) if repo_dir else Path(__file__).resolve().parents[2] / "config" / "launchd"
+
+    try:
+        return subprocess.run(list(argv), capture_output=True, text=True, timeout=10, check=False)  # noqa: S603
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(list(argv), 127, "", f"{type(e).__name__}: {e}")
+
+
+def check_launchd_plists(repo_dir: Path | None = None, installed_dir: Path | None = None,
+                         launchctl_output: str | None = "", machine=None) -> Dict:
+    """Installed launchd jobs vs the templates in config/launchd/, RENDERED for this machine.
+
+    The plists are the pipeline's entry points. The vendored files are templates
+    (``__PYTHON__`` / ``__REPO__``), so "identical to the repo" is no longer a byte
+    comparison with the file in config/launchd/: every template is rendered for
+    this machine by ``scripts.utils.install_launchd`` — the same code that
+    installs it — and the installed copy must equal THAT, be XML (not a bare
+    array: CLAUDE.md, "All launchd plists look stripped"), and be loaded. A
+    retired job that is still installed or loaded is named too, and a job's
+    last exit must be 0 / running.
+
+    Loaded state is read per label from ``gui/<uid>`` (``launchctl print``), the
+    domain the installer loads into — not ``launchctl list``, which answers for
+    the caller's own session and shows none of these jobs over SSH.
+    launchctl_output="" means "ask launchd here"; a string is a listing the
+    caller already has (``pid<TAB>last exit<TAB>label`` per loaded job); None
+    means launchd could not be asked (fail closed: WARNING, never a silent OK).
+    """
+    import os
+
+    from scripts.utils import install_launchd as il
+
+    repo_dir = Path(repo_dir) if repo_dir else il.TEMPLATE_DIR
     installed_dir = Path(installed_dir) if installed_dir else Path.home() / "Library" / "LaunchAgents"
+    # .installed(): the interpreter the last install recorded, so a --python
+    # install is not drift and a hand-edited interpreter is.
+    machine = machine or il.Machine.installed()
     problems: list[str] = []
-    repo_files = sorted(repo_dir.glob("com.seriea-pipeline.*.plist"))
-    if not repo_files:
+    templates = il.template_paths(repo_dir)
+    if not templates:
         return {"status": "WARNING", "detail": f"no vendored plists under {repo_dir}", "problems": []}
-    for f in repo_files:
-        short = f.stem.replace("com.seriea-pipeline.", "")
-        inst = installed_dir / f.name
-        if not inst.exists():
-            problems.append(f"{short}: not installed")
-            continue
-        body = inst.read_bytes()
-        if not body.lstrip().startswith(b"<"):
-            problems.append(f"{short}: stripped (not XML)")
-            continue
-        if body != f.read_bytes():
-            problems.append(f"{short}: differs from repo")
     if launchctl_output == "":
-        try:
-            launchctl_output = subprocess.run(["/bin/launchctl", "list"], capture_output=True, text=True,
-                                              timeout=10).stdout
-        except Exception as e:  # noqa: BLE001 - unavailable launchctl is itself the finding
-            launchctl_output = None
-            problems.append(f"launchctl list failed: {type(e).__name__}")
-    if launchctl_output is None:
-        if not any(p.startswith("launchctl") for p in problems):
-            problems.append("launchctl list unavailable")
+        labels = [t.stem for t in templates] + [il.full_label(n) for n in il.RETIRED_JOBS]
+        listing = il.launchctl_listing(_launchctl_read, os.getuid(), labels)
     else:
-        for line in launchctl_output.splitlines():
-            parts = line.split("\t")
-            if len(parts) < 3 or not parts[2].startswith("com.seriea-pipeline."):
-                continue
-            pid, status, label = parts[0], parts[1], parts[2]
-            short = label.replace("com.seriea-pipeline.", "")
+        listing = il.parse_listing(launchctl_output)
+    for template in templates:
+        short = il.short_name(template.stem)
+        try:
+            st = il.job_status(template, machine, installed_dir, listing)
+        except il.TemplateError as e:
+            problems.append(f"{short}: template unusable ({e})")
+            continue
+        if not st.installed:
+            problems.append(f"{short}: not installed")
+        elif st.stripped:
+            problems.append(f"{short}: stripped (not XML)")
+        elif not st.matches:
+            problems.append(f"{short}: differs from the rendered template")
+        elif st.loaded is False:
+            problems.append(f"{short}: installed but not loaded")
+    for label in il.retired_still_installed(installed_dir, listing):
+        problems.append(f"{il.short_name(label)}: retired job still installed or loaded")
+    if listing is None:
+        problems.append("launchctl could not be asked which jobs are loaded")
+    else:
+        for label, (pid, status) in listing.items():
+            short = il.short_name(label)
             # health-monitor exits 1 to encode WARNING (by design, see its log);
             # -9 / -15 are a running or restarted job.
             if short == "health-monitor" or pid != "-":
@@ -1377,8 +1427,10 @@ def check_launchd_plists(repo_dir: Path | None = None, installed_dir: Path | Non
             if status not in ("0", "-", "-9", "-15"):
                 problems.append(f"{short}: last exit {status}")
     if problems:
-        return {"status": "WARNING", "detail": "; ".join(problems), "problems": problems}
-    return {"status": "OK", "detail": f"{len(repo_files)} plists installed and identical to config/launchd", "problems": []}
+        return {"status": "WARNING", "detail": "; ".join(problems), "problems": problems,
+                "fix": "python scripts/utils/install_launchd.py   (--status to inspect, --dry-run to preview)"}
+    return {"status": "OK", "problems": [],
+            "detail": f"{len(templates)} jobs installed, loaded and identical to the rendered config/launchd templates"}
 
 def check_referee_coverage(now: datetime | None = None) -> Dict:
     """Does every Serie A match finished more than STATS_GRACE_HOURS ago carry a
@@ -1617,13 +1669,12 @@ def check_preseason_coverage() -> Dict:
         out["season"] = season
         fpath = (DATA_DIR / "external" / "sofascore"
                  / f"friendlies_{season.replace('-', '_')}.parquet")
-        if not fpath.exists():
-            out["status"] = "WARNING"
-            out["detail"] = f"no friendlies parquet for {season} — nobody has any signal"
-            return out
-
         # Once real league matches exist the stale-table problem is over and the
-        # signal has faded by design (PRESEASON_FADE_MATCHES).
+        # signal has faded by design (PRESEASON_FADE_MATCHES). Asked BEFORE the
+        # file is: in the winter window the season is long under way, and a
+        # missing parquet then is not a finding — "nobody has any signal" about
+        # a signal nobody uses would warn from 15 December to 10 January on any
+        # machine whose friendlies scrape did not run.
         mpath = DATA_DIR / "parsed" / "matches.parquet"
         if mpath.exists():
             m = pd.read_parquet(mpath, columns=["season", "home_score"])
@@ -1631,6 +1682,23 @@ def check_preseason_coverage() -> Dict:
             if len(played) >= 20:
                 out["detail"] = f"{season} under way ({len(played)} played) — signal retired"
                 return out
+
+        if not fpath.exists():
+            from scripts.utils.install_launchd import has_template
+
+            out["status"] = "WARNING"
+            out["detail"] = f"no friendlies parquet for {season} — nobody has any signal"
+            if not has_template("friendlies-refresh"):
+                # Still a WARNING: every club opens the season on a summer-stale
+                # table, which is the worst case of what this check exists to
+                # show. But the job that writes the file is retired, so say that
+                # nothing scheduled will fix it and what does.
+                out["not_scheduled"] = True
+                out["detail"] += (
+                    " (the friendlies-refresh job is retired, so nothing scheduled will write it: "
+                    "run `python -m scraper.sofascore_friendlies` by hand or restore the job)"
+                )
+            return out
 
         fr = pd.read_parquet(fpath, columns=["club", "club_league", "is_our_club"])
         fr = fr[fr["is_our_club"]]

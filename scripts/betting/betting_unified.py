@@ -539,6 +539,19 @@ PREDICTION_FILES = [
 ]
 
 
+def active_prediction_files() -> list[tuple[str, str]]:
+    """PREDICTION_FILES for the leagues in ACTIVE_LEAGUES.
+
+    Both readers below iterate this, not the registry above: an inactive
+    league's leftover predictions file is neither priced nor paper-journaled
+    (a gated league still earns its bar on paper; an inactive one has no
+    predictions being written, so its file can only be stale).
+    """
+    from config.leagues import ACTIVE_LEAGUES
+
+    return [(fname, league) for fname, league in PREDICTION_FILES if league in ACTIVE_LEAGUES]
+
+
 def load_predictions() -> List[Dict]:
     """Load ensemble predictions from all validated league files.
 
@@ -547,7 +560,7 @@ def load_predictions() -> List[Dict]:
     """
     all_preds = []
     found_any = False
-    for fname, league_key in PREDICTION_FILES:
+    for fname, league_key in active_prediction_files():
         p = UPCOMING / fname
         if not p.exists():
             continue
@@ -710,7 +723,7 @@ def run_paper_track() -> int:
 
     n_journaled = 0
     today_str = now_local().strftime("%Y-%m-%d")
-    for fname, league_key in PREDICTION_FILES:
+    for fname, league_key in active_prediction_files():
         if _league_betting_enabled(league_key):
             continue  # real path covers it
         p = UPCOMING / fname

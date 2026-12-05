@@ -169,15 +169,18 @@
   {{ stat_card("stat-nextmatch", "Next Match") }}
 </div>
 
-<!-- League Filter -->
+<!-- League Filter: drawn from the active leagues; one league = no filter row -->
+{% if active_leagues|length > 1 %}
 <div class="section" style="padding:var(--space-2) 0;">
   <div class="league-filter" id="league-filter">
     <span style="font-size:11px;color:var(--text-tertiary);margin-right:4px;">League:</span>
     <button class="league-filter__btn league-filter__btn--active" data-league="" onclick="setLeagueFilter(this)">All Leagues</button>
-    <button class="league-filter__btn" data-league="serie_a" onclick="setLeagueFilter(this)">Serie A</button>
-    <button class="league-filter__btn" data-league="premier_league" onclick="setLeagueFilter(this)">Premier League</button>
+    {% for lg in active_leagues %}
+    <button class="league-filter__btn" data-league="{{ lg.key }}" onclick="setLeagueFilter(this)">{{ lg.name }}</button>
+    {% endfor %}
   </div>
 </div>
+{% endif %}
 
 <!-- Data Freshness Bar (conditional — shown via JS if stale) -->
 <div id="freshness-bar" class="freshness-bar section hidden">
@@ -847,7 +850,8 @@ function renderDashboard(data) {
 // Read league from URL query param on load
 function _getLeagueFromURL() {
   const params = new URLSearchParams(window.location.search);
-  return params.get('league') || '';
+  const lg = params.get('league') || '';
+  return {{ active_leagues | map(attribute='key') | list | tojson }}.includes(lg) ? lg : '';
 }
 
 let _currentLeagueFilter = _getLeagueFromURL();

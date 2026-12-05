@@ -1,9 +1,15 @@
 """Refresh the Premier League table from Sofascore's HTML tournament page.
 
-Invoked by ``com.seriea-pipeline.sofascore-watcher.plist`` as
-``python3 -m scripts.data.sofascore_watcher`` every 600s. ``KeepAlive`` is
+Was invoked by ``com.seriea-pipeline.sofascore-watcher.plist`` as
+``python3 -m scripts.data.sofascore_watcher`` every 600s; ``KeepAlive`` was
 false, so this is **one tick per invocation** — it scrapes, writes, and exits.
 Nothing here loops or sleeps.
+
+NOT SCHEDULED since 2026-12: the system runs Serie A only and this job owns the
+Premier League table and nothing else, so its plist is retired
+(``scripts/utils/install_launchd.py`` ``RETIRED_JOBS``). The module stays for the
+day the league returns; run by hand while ``premier_league`` is not in
+``config.leagues.ACTIVE_LEAGUES`` it logs one line and exits 0 (``main``).
 
 Why this module was rebuilt from its own output
 -----------------------------------------------
@@ -98,13 +104,42 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from config.leagues import ACTIVE_LEAGUES
 from config.settings import DATA_DIR, atomic_write_json
 from scraper.sofascore_standings import live_standings_via_html
 
 log = logging.getLogger(__name__)
 
-#: Serie A is deliberately absent — standings_generator.py owns standings.json.
-WATCHED_LEAGUES = ("premier_league",)
+#: Leagues whose table this job is ABLE to own. Serie A is deliberately absent —
+#: standings_generator.py owns standings.json.
+WATCHABLE_LEAGUES = ("premier_league",)
+
+
+def watched_leagues() -> tuple[str, ...]:
+    """The watchable leagues that are ACTIVE — what a tick actually scrapes.
+
+    Empty on a Serie A-only system: the job has no table to own, so ``main``
+    says so and exits 0 without a scrape, a tick or a heartbeat (a heartbeat
+    for zero leagues would read to ``/api/data-freshness`` as a refresh that
+    ran and covered nothing).
+    """
+    return tuple(lg for lg in WATCHABLE_LEAGUES if lg in ACTIVE_LEAGUES)
+
+
+def heartbeat_expected() -> bool:
+    """Should ``.last_refresh.json`` exist on a healthy system?
+
+    Only when a watched league is active AND this job is one the repo
+    schedules (a template under ``config/launchd/``). The job is retired
+    today; re-activating the Premier League in ``ACTIVE_LEAGUES`` without
+    restoring the template must not pin ``/api/data-freshness`` to
+    "No refresh has ever run" — a red banner on every page that nothing
+    scheduled could ever clear. The per-league checks there (served table
+    against the fixture calendar) still cover the league.
+    """
+    from scripts.utils.install_launchd import has_template
+
+    return bool(watched_leagues()) and has_template("sofascore-watcher")
 
 STANDINGS_DIR = DATA_DIR / "upcoming"
 SOFASCORE_DIR = DATA_DIR / "external" / "sofascore"
@@ -221,7 +256,7 @@ def run_tick() -> dict[str, Any]:
     started = _utcnow()
     tick = next_tick()
 
-    results = {league: refresh_standings(league) for league in WATCHED_LEAGUES}
+    results = {league: refresh_standings(league) for league in watched_leagues()}
     counts = {league: n for league, (_, n) in results.items()}
 
     # The off-season is a legitimate result, not a failure — the same call the
@@ -248,6 +283,10 @@ def run_tick() -> dict[str, Any]:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(message)s")
+    if not watched_leagues():
+        log.info("No watched league is in ACTIVE_LEAGUES %s (watchable: %s) — nothing to scrape.",
+                 list(ACTIVE_LEAGUES), list(WATCHABLE_LEAGUES))
+        return 0
     hb = run_tick()
     # Exit 0 even on a scrape failure: a 403 is Sofascore's mood, not a broken
     # job, and launchd would otherwise mark the whole watcher failed every time
