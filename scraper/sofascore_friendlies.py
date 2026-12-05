@@ -28,7 +28,7 @@ it keeps its own tournament id and writes its own parquet.
 
 Usage
 -----
-    python3 -m scraper.sofascore_friendlies --leagues serie_a,premier_league
+    python3 -m scraper.sofascore_friendlies --leagues serie_a   # default: ACTIVE_LEAGUES
     python3 -m scraper.sofascore_friendlies --dry-run
 """
 
@@ -48,7 +48,7 @@ import pandas as pd
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_PROJECT_ROOT))
 
-from config.leagues import LEAGUE_REGISTRY
+from config.leagues import ACTIVE_LEAGUES, LEAGUE_REGISTRY
 from config.settings import atomic_write_json, get_current_season
 from scraper.sofascore_events import _BASE_URL, _get_json, _jitter_delay
 from scraper.sofascore_lineups import _normalize_sofascore_team
@@ -623,11 +623,16 @@ def load_club_roster(max_age_hours: float = 48.0) -> dict[str, list[str]]:
 
 
 def scrape_friendlies(
-    leagues: Iterable[str] = ("serie_a", "premier_league"),
+    leagues: Iterable[str] | None = None,
     dry_run: bool = False,
     pages: int = 1,
 ) -> pd.DataFrame:
-    """Fetch every recent club friendly for our tracked clubs and store it."""
+    """Fetch every recent club friendly for our tracked clubs and store it.
+
+    ``leagues`` defaults to ``config.leagues.ACTIVE_LEAGUES`` — an inactive
+    league's clubs are not looked up and not scraped.
+    """
+    leagues = list(ACTIVE_LEAGUES) if leagues is None else list(leagues)
     our_teams = fetch_club_ids(leagues)
     if not our_teams:
         log.error("no club ids resolved -- aborting")
@@ -725,8 +730,8 @@ def _in_friendly_window(today: date) -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--leagues", default="serie_a,premier_league",
-                    help="comma-separated league keys")
+    ap.add_argument("--leagues", default=",".join(ACTIVE_LEAGUES),
+                    help="comma-separated league keys (default: config.leagues.ACTIVE_LEAGUES)")
     ap.add_argument("--dry-run", action="store_true",
                     help="fetch and report without writing the parquet")
     ap.add_argument("--pages", type=int, default=1,

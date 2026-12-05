@@ -26,12 +26,16 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+from config.leagues import is_league_active
 from config.settings import DATA_DIR, UPCOMING_DIR, atomic_write_json
 from scripts.utils.json_utils import load_json_safe
 from scripts.utils.match_timing import now_utc
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
+
+#: The one league this module serves; every entry point is a no-op while it is inactive.
+LEAGUE = "premier_league"
 
 
 # =============================================================================
@@ -149,7 +153,16 @@ def _merge_matches(existing_data: dict, new_matches: dict, timestamp_key: str = 
 
 
 def get_epl_predictions() -> List[dict]:
-    """Load EPL predictions."""
+    """Load EPL predictions — none while the league is inactive.
+
+    Every generator below starts from this list, and so does the EPL re-merge
+    in ``run_full_pipeline`` (``if get_epl_predictions():``). Returning nothing
+    for an inactive league is therefore the one gate that keeps a leftover
+    ``predictions_premier_league.json`` from pulling weather, referee, injury
+    and sentiment fetches for a league nobody is running.
+    """
+    if not is_league_active(LEAGUE):
+        return []
     data = load_json_safe(UPCOMING_DIR / "predictions_premier_league.json")
     return data.get("predictions", [])
 
@@ -1170,6 +1183,9 @@ def generate_epl_injuries() -> dict:
 
 def generate_all_epl_supplementary(dry_run: bool = False):
     """Generate all EPL supplementary data and merge into existing files."""
+    if not is_league_active(LEAGUE):
+        log.info("%s is not in ACTIVE_LEAGUES — no supplementary data to generate.", LEAGUE)
+        return
     print("=" * 60)
     print("  EPL SUPPLEMENTARY DATA GENERATOR")
     print("=" * 60)

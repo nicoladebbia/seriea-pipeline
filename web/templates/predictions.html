@@ -5,11 +5,15 @@
 {% block page_title %}Predictions{% endblock %}
 
 {% block page_subtitle %}
+{# One active league = no switcher: "All" and the only league are the same list. #}
+{% if active_leagues|length > 1 %}
 <div id="pred-league-tabs" style="display:inline-flex;gap:4px;margin-left:12px;">
   <button class="pred-toggle__btn active" onclick="predLeagueFilter('all',this)" style="font-size:11px;padding:3px 10px;border-radius:4px;border:1px solid var(--border-default);background:var(--accent);color:white;cursor:pointer;">All</button>
-  <button class="pred-toggle__btn" onclick="predLeagueFilter('serie_a',this)" style="font-size:11px;padding:3px 10px;border-radius:4px;border:1px solid var(--border-default);background:var(--bg-tertiary);color:var(--text-tertiary);cursor:pointer;">Serie A</button>
-  <button class="pred-toggle__btn" onclick="predLeagueFilter('premier_league',this)" style="font-size:11px;padding:3px 10px;border-radius:4px;border:1px solid var(--border-default);background:var(--bg-tertiary);color:var(--text-tertiary);cursor:pointer;">EPL</button>
+  {% for lg in active_leagues %}
+  <button class="pred-toggle__btn" onclick="predLeagueFilter('{{ lg.key }}',this)" style="font-size:11px;padding:3px 10px;border-radius:4px;border:1px solid var(--border-default);background:var(--bg-tertiary);color:var(--text-tertiary);cursor:pointer;">{{ lg.name }}</button>
+  {% endfor %}
 </div>
+{% endif %}
 {% endblock %}
 
 {% block head %}

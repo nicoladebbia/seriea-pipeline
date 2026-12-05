@@ -35,12 +35,11 @@ _BASE = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = _BASE / "data"
 UPCOMING_DIR = DATA_DIR / "upcoming"
 
-# Maximum age in hours before data is considered stale
+# Maximum age in hours before data is considered stale. The per-league files
+# (predictions*, odds_full*) are added for the ACTIVE leagues by
+# `_freshness_limits()`; an inactive league's leftovers are not checked at all.
+PER_LEAGUE_FRESHNESS = {"predictions": 24, "odds_full": 12}
 FRESHNESS_LIMITS = {
-    "predictions.json": 24,
-    "predictions_premier_league.json": 24,
-    "odds_full.json": 12,
-    "odds_full_premier_league.json": 12,
     "odds_movement.json": 12,
     "current_form.json": 48,
     "standings.json": 48,
@@ -107,6 +106,24 @@ def _extract_match_keys(data: Any) -> set[str]:
     return keys
 
 
+def _league_files(stem: str) -> list[str]:
+    """`<stem>.json` for Serie A plus a `_<league>` sibling per other ACTIVE league."""
+    from config.leagues import active_league_files
+
+    return active_league_files(stem)
+
+
+def _freshness_limits() -> dict[str, int]:
+    """FRESHNESS_LIMITS plus the per-league files of the ACTIVE leagues."""
+    limits = {
+        fname: hours
+        for stem, hours in PER_LEAGUE_FRESHNESS.items()
+        for fname in _league_files(stem)
+    }
+    limits.update(FRESHNESS_LIMITS)
+    return limits
+
+
 def _classify_league(match_keys: set[str]) -> dict[str, set[str]]:
     """Classify match keys into leagues using team name registry."""
     try:
@@ -116,9 +133,10 @@ def _classify_league(match_keys: set[str]) -> dict[str, set[str]]:
     except ImportError:
         return {"unknown": match_keys}
 
-    from config.leagues import ACTIVE_LEAGUES
-    result: dict[str, set[str]] = {lg: set() for lg in ACTIVE_LEAGUES}
-    result["unknown"] = set()
+    # Every league the registry below can recognise, active or not: naming an
+    # inactive league IS the finding ("odds_full.json is premier_league"), and
+    # keying this on ACTIVE_LEAGUES alone raised KeyError on its first EPL key.
+    result: dict[str, set[str]] = {"serie_a": set(), "premier_league": set(), "unknown": set()}
     for mk in match_keys:
         parts = mk.split(" vs ")
         if len(parts) != 2:
@@ -173,7 +191,7 @@ def _check_league_consistency(issues: dict[str, list]) -> None:
 
 def _check_probability_integrity(issues: dict[str, list]) -> None:
     """Check all predictions have valid probabilities."""
-    for fname in ["predictions.json", "predictions_premier_league.json"]:
+    for fname in _league_files("predictions"):
         data = load_json_safe(UPCOMING_DIR / fname)
         if not data:
             continue
@@ -199,7 +217,7 @@ def _check_probability_integrity(issues: dict[str, list]) -> None:
 
 def _check_odds_sanity(issues: dict[str, list]) -> None:
     """Check odds are in valid range."""
-    for fname in ["odds_full.json", "odds_full_premier_league.json"]:
+    for fname in _league_files("odds_full"):
         data = load_json_safe(UPCOMING_DIR / fname)
         matches = data.get("matches", {}) if isinstance(data, dict) else {}
         if not isinstance(matches, dict):
@@ -221,7 +239,7 @@ def _check_odds_sanity(issues: dict[str, list]) -> None:
 def _check_staleness(issues: dict[str, list]) -> None:
     """Check critical files are not too old."""
     now = now_utc()
-    for fname, max_age_h in FRESHNESS_LIMITS.items():
+    for fname, max_age_h in _freshness_limits().items():
         fpath = UPCOMING_DIR / fname
         if not fpath.exists():
             if fname in ("predictions.json", "odds_full.json"):
@@ -237,7 +255,7 @@ def _check_staleness(issues: dict[str, list]) -> None:
 
 def _check_field_completeness(issues: dict[str, list]) -> None:
     """Check predictions have all required fields."""
-    for fname in ["predictions.json", "predictions_premier_league.json"]:
+    for fname in _league_files("predictions"):
         data = load_json_safe(UPCOMING_DIR / fname)
         if not data:
             continue
@@ -260,10 +278,7 @@ def _check_cross_coverage(issues: dict[str, list]) -> None:
     up as a permanent (and misread) "missing 18/32" warning. Each prediction
     file is checked against ITS league's odds file.
     """
-    league_pairs = [
-        ("predictions.json", "odds_full.json"),
-        ("predictions_premier_league.json", "odds_full_premier_league.json"),
-    ]
+    league_pairs = list(zip(_league_files("predictions"), _league_files("odds_full")))
     supplementary = {
         "weather.json": "info",
         "current_form.json": "warning",
@@ -294,7 +309,7 @@ def _check_cross_coverage(issues: dict[str, list]) -> None:
 
 def _check_odds_league_tag(issues: dict[str, list]) -> None:
     """Ensure odds files have explicit league tags to prevent future mix-ups."""
-    for fname in ["odds_full.json", "odds_full_premier_league.json"]:
+    for fname in _league_files("odds_full"):
         data = load_json_safe(UPCOMING_DIR / fname)
         if isinstance(data, dict) and data.get("matches"):
             league = data.get("league", "")

@@ -17,7 +17,7 @@ Outputs:
 Usage:
   python -m scripts.models.train_walkforward --league serie_a --market over_2_5
   python -m scripts.models.train_walkforward --league premier_league --market 1x2
-  python -m scripts.models.train_walkforward --all   # every league × market
+  python -m scripts.models.train_walkforward --all   # every ACTIVE league × market
 """
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ from sklearn.metrics import brier_score_loss, log_loss
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from config.leagues import ACTIVE_LEAGUES  # noqa: E402
 from config.settings import atomic_write_json  # noqa: E402
 from ml.feature_selection import exclude_odds  # noqa: E402
 
@@ -689,7 +690,7 @@ def main() -> int:
 
     if args.all:
         combos: Iterable[tuple[str, str]] = [
-            (lg, mk) for lg in LEAGUE_TO_FEATURES for mk in MARKETS
+            (lg, mk) for lg in ACTIVE_LEAGUES if lg in LEAGUE_TO_FEATURES for mk in MARKETS
         ]
     elif args.league and args.market:
         combos = [(args.league, args.market)]

@@ -1,7 +1,10 @@
 {% extends "base.html" %}
 
-{% set league_param = request.args.get('league', 'serie_a') %}
-{% set league_name = 'Premier League' if league_param == 'premier_league' else 'Serie A' %}
+{# Only an ACTIVE league can be asked for; anything else falls back to the first one. #}
+{% set active_keys = active_leagues | map(attribute='key') | list %}
+{% set league_param = request.args.get('league', '') %}
+{% if league_param not in active_keys %}{% set league_param = active_keys[0] if active_keys else 'serie_a' %}{% endif %}
+{% set league_name = (active_leagues | selectattr('key', 'equalto', league_param) | map(attribute='name') | first) or 'Serie A' %}
 {% block title %}{{ league_name }} Standings — SerieAI{% endblock %}
 {% block page_title %}{{ league_name }} Standings{% endblock %}
 
@@ -161,11 +164,15 @@
 <!-- League Switcher + Matchweek Banner -->
 <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:var(--space-4);flex-wrap:wrap;">
   <div style="display:flex;align-items:center;gap:10px;">
+    {# One active league = nothing to switch to; the empty box keeps the banner on the right. #}
+    {% if active_leagues|length > 1 %}
     <label for="league-select" style="font-size:11px;text-transform:uppercase;letter-spacing:1.2px;color:var(--text-tertiary);font-weight:600;">League</label>
     <select id="league-select" onchange="window.location.href='/standings?league='+this.value" style="padding:7px 28px 7px 14px;border-radius:99px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.10);color:#fff;font-size:13px;font-weight:600;cursor:pointer;">
-      <option value="serie_a" {% if league_param == 'serie_a' %}selected{% endif %}>Serie A</option>
-      <option value="premier_league" {% if league_param == 'premier_league' %}selected{% endif %}>Premier League</option>
+      {% for lg in active_leagues %}
+      <option value="{{ lg.key }}" {% if league_param == lg.key %}selected{% endif %}>{{ lg.name }}</option>
+      {% endfor %}
     </select>
+    {% endif %}
   </div>
   <div id="matchweek-banner" style="display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:99px;background:linear-gradient(135deg,rgba(167,139,250,0.18),rgba(96,165,250,0.10));border:1px solid rgba(167,139,250,0.30);font-size:12px;font-weight:600;color:#c4a8ff;">
     <span style="width:6px;height:6px;border-radius:50%;background:#a78bfa;box-shadow:0 0 6px #a78bfa;"></span>
@@ -314,8 +321,9 @@ let _teamsData = [];
 let _currentSort = 'position';
 let _currentView = 'table';
 let _compareSlots = [null, null]; // [team_a, team_b]
-const _leagueParam = new URLSearchParams(window.location.search).get('league') || 'serie_a';
-const _leagueName = _leagueParam === 'premier_league' ? 'Premier League' : 'Serie A';
+// Resolved server-side against the active leagues (see the top of this template).
+const _leagueParam = {{ league_param | tojson }};
+const _leagueName = {{ league_name | tojson }};
 
 // --- Team abbreviations & colors ---
 const TEAM_ABBR = {

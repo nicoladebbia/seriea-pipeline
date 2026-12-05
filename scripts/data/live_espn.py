@@ -578,10 +578,13 @@ def parse_boxscore(boxscore: dict[str, Any]) -> dict[str, dict[str, Any]]:
 def fetch_live_data_for_match(home: str, away: str, date: str | None = None) -> dict[str, Any] | None:
     """Events + team stats for one fixture, or None when ESPN has no such match.
 
-    The league is not needed: every configured league's scoreboard (cached 60s)
-    is searched by normalised team names.
+    The league is not needed: every ACTIVE league's scoreboard (cached 60s)
+    is searched by normalised team names. An inactive league's board is not
+    fetched: a miss on Serie A used to cost a Premier League request too.
     """
-    for slug in LEAGUE_SLUGS.values():
+    from config.leagues import ACTIVE_LEAGUES
+
+    for slug in [LEAGUE_SLUGS[lg] for lg in ACTIVE_LEAGUES if lg in LEAGUE_SLUGS]:
         board = _scoreboard(slug, date)
         if not board:
             continue

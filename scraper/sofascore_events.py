@@ -149,16 +149,19 @@ def _parse_captains(data: dict, match_id: int) -> list[dict]:
 
 
 def get_match_ids() -> list[int]:
-    """Get all match IDs from existing Sofascore data across all leagues.
+    """Get all match IDs from existing Sofascore data across the ACTIVE leagues.
 
-    Pulls from BOTH player_match_stats.parquet (Serie A) and
-    player_match_stats_premier_league.parquet (EPL) so incidents/captains/etc.
-    cover the full multi-league scope. Pre-EPL versions of this function only
-    looked at the SA parquet, leaving 309 EPL matches unscraped.
+    One player_match_stats parquet per active league (Serie A owns the bare
+    name, every other league a ``_<league>`` sibling), so incidents/captains/etc.
+    cover every league that is live. Pre-EPL versions of this function only
+    looked at the SA parquet, leaving 309 EPL matches unscraped; an INACTIVE
+    league is left out on purpose — this list is what the scraper then fetches,
+    so a leftover EPL parquet must not turn into 3,000 Sofascore requests.
     """
+    from config.leagues import active_league_files
+
     ids = set()
-    for fname in ("player_match_stats.parquet",
-                  "player_match_stats_premier_league.parquet"):
+    for fname in active_league_files("player_match_stats", ".parquet"):
         p = _SOFASCORE_DIR / fname
         if p.exists():
             try:
