@@ -114,6 +114,14 @@ def get_sofascore_match_ids(odds_data: Optional[Dict] = None) -> Dict[str, int]:
         # Build lookup: (home_norm, away_norm) → sofascore_id
         fixture_map = {}
         for fx in fixtures:
+            # Since the 2026-12 rebuild the calendar under this path is written
+            # from ESPN and its `id` is ESPN's event id. Asked of Sofascore it
+            # names another match or none (on 2026-12-05 the chain requested
+            # /event/401875023/lineups, an ESPN id): had Sofascore answered,
+            # a stranger's XI would have been filed as this match's confirmed
+            # sheet. Only a row Sofascore wrote carries a Sofascore id.
+            if fx.get("source") == "espn":
+                continue
             h = _normalize_sofascore_team(fx.get("homeTeam", {}).get("name", ""))
             a = _normalize_sofascore_team(fx.get("awayTeam", {}).get("name", ""))
             fid = fx.get("id")

@@ -53,6 +53,7 @@ WWW_BASE = "https://www.sofascore.com"
 COOLDOWN_DIR = DATA_DIR / "monitoring"
 COOLDOWN_FILES = {"api": "sofascore_cooldown.json", "www": "sofascore_cooldown_www.json"}
 COOLDOWN_MINUTES = 60
+COOLDOWN_MAX_MINUTES = 24 * 60   # the ceiling of the doubling: one question a day
 DENIED_STATUSES = (401, 403, 429)
 TRANSIENT_STATUSES = (500, 502, 503, 504)
 DENIED_MARKERS = ("403", "forbidden", "challenge", "429", "too many requests")
@@ -94,15 +95,32 @@ def cooldown_remaining(tier: str = "api", now: float | None = None) -> float:
     return max(0.0, until - now)
 
 
+def _strikes(tier: str) -> int:
+    """Denials in a row on this tier: the count the last (expired) parking left behind."""
+    try:
+        return int(json.loads(cooldown_path(tier).read_text()).get("strikes") or 1)
+    except (OSError, ValueError, TypeError):
+        return 0
+
+
 def set_cooldown(reason: str, *, tier: str = "api", minutes: int = COOLDOWN_MINUTES) -> None:
-    """Park the tier. Idempotent: a denial while already parked extends nothing."""
+    """Park the tier. Idempotent: a denial while already parked extends nothing.
+
+    Each denial in a row doubles the parking, up to COOLDOWN_MAX_MINUTES: a
+    tier that is refused again the minute its parking ends was being asked 24
+    times a day for as long as the refusal stood (this machine: since the
+    rebuild, every hour). The count lives in the file an expired parking leaves
+    behind and is cleared by the first answer (see get_json).
+    """
     if cooldown_remaining(tier) > 0:
         return
+    strikes = _strikes(tier) + 1
+    minutes = min(minutes * 2 ** (strikes - 1), max(minutes, COOLDOWN_MAX_MINUTES))
     now = datetime.now(UTC)
     payload = {"tier": tier, "set_at": now.isoformat(), "until_ts": now.timestamp() + minutes * 60,
-               "minutes": minutes, "reason": reason[:200]}
+               "minutes": minutes, "strikes": strikes, "reason": reason[:200]}
     atomic_write_json(cooldown_path(tier), payload, indent=None)
-    log.warning("Sofascore %s tier parked for %d min: %s", tier, minutes, reason[:120])
+    log.warning("Sofascore %s tier parked for %d min (denial %d in a row): %s", tier, minutes, strikes, reason[:120])
 
 
 def clear_cooldown(tier: str = "api") -> None:
@@ -212,7 +230,9 @@ def get_json(url: str, *, session: Any = None, timeout: int = 20, attempts: int 
             _consecutive_failures = 0
             _LAST_STATUS = None
             try:
-                return resp.json()
+                payload = resp.json()
+                clear_cooldown(tier)  # an answer ends the run of denials: the next one starts at the base parking
+                return payload
             except Exception as exc:  # noqa: BLE001 - a challenge page can come back as 200 HTML
                 _LAST_STATUS = 200
                 log.warning("Sofascore 200 with non-JSON body for %s: %s", url, str(exc)[:80])

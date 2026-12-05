@@ -126,3 +126,23 @@ def test_footballdata_deadline_bounds_the_loop(monkeypatch):
     # t=13 > 10 -> deadline log fires (must not NameError) -> break.
     assert len(seen) == 2
     assert result == {}  # partial dict returned, no exception propagated
+
+
+def test_an_espn_event_id_is_never_asked_of_sofascore(tmp_path, monkeypatch):
+    """The calendar under data/external/sofascore/ is written from ESPN since
+    the 2026-12 rebuild and its ids are ESPN's. On 2026-12-05 the chain asked
+    Sofascore for /event/401875023/lineups: an answer would have been another
+    match's XI, filed as this one's confirmed sheet."""
+    import json
+
+    monkeypatch.setattr(ss_lineups, "SOFASCORE_DIR", tmp_path)
+    monkeypatch.setattr(ss_lineups, "_get_json", lambda url: None)        # the fallback finds nothing
+    monkeypatch.setattr(ss_lineups, "_jitter_delay", lambda: None)
+    rows = [
+        {"id": 401875023, "homeTeam": {"name": "Frosinone"}, "awayTeam": {"name": "Inter"}, "source": "espn"},
+        {"id": 13981567, "homeTeam": {"name": "Roma"}, "awayTeam": {"name": "Cremonese"}},   # a Sofascore row
+    ]
+    (tmp_path / "fixtures_2026_2027.json").write_text(json.dumps(rows))
+    odds = {"Frosinone vs Inter": {"home_team": "Frosinone", "away_team": "Inter"},
+            "Roma vs Cremonese": {"home_team": "Roma", "away_team": "Cremonese"}}
+    assert ss_lineups.get_sofascore_match_ids(odds) == {"Roma vs Cremonese": 13981567}
