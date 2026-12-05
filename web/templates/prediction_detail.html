@@ -887,6 +887,7 @@ function renderValueBets(m, slipBets) {
     const band = ob.min_edge != null ? ` (band ${ob.min_edge}–${ob.max_edge ?? '?'})` : '';
     const why = {
       near_miss: `Priced and rejected by the gate: ${sanitizeHTML(ob.selection || '')} at ${edge}${band}, reason <code>${sanitizeHTML(ob.reason || '')}</code>.`,
+      no_edge: `Priced by the gate, no edge: on ${sanitizeHTML(ob.selection || '')} the model is at or below the market price (${edge}${band}).`,
       vetoed: `Priced at ${edge}${band}, then blocked by the factor veto <code>${sanitizeHTML((ob.reason || '').replace('veto_factor:', ''))}</code>. That veto's evidence is 1X2 (n=8, −33% ROI); on O/U it is untested (n=2).`,
       selected: `Journaled bet: ${sanitizeHTML(ob.selection || '')} at ${edge} @ ${ob.best_odds ?? '?'}${ob.stake_amount ? ' · €' + Number(ob.stake_amount).toFixed(2) : ''}.`,
       candidate: `Would bet ${sanitizeHTML(ob.selection || '')} at ${edge}; commits at T-30 against fresh odds.`,

@@ -125,6 +125,35 @@ def test_endpoint_survives_null_lists_in_slip_and_candidates(monkeypatch):
                ("none", "gated", "no_odds", "no_model") for m in d["matches"])
 
 
+def test_a_rejection_at_a_negative_edge_is_not_called_near():
+    """The slip files every post-edge rejection under near_misses; on 2026-12-05
+    all nine rows read "NEAR O2.5" with edges down to -20.9% against a 4.5% bar."""
+    nm = {"match": "Frosinone vs Inter", "market": "O/U 2.5", "selection": "Over 2.5",
+          "edge_pct": -20.9, "min_edge": 4.5, "max_edge": 12.0, "gap_pp": 25.4,
+          "reason": "below_min_edge", "best_odds": 1.3}
+    s = _ou_signal("Frosinone vs Inter", "serie_a", GP, TOTALS, None, nm, True)
+    assert s["bet"]["status"] == "no_edge"
+    assert s["bet"]["edge_pct"] == -20.9 and s["bet"]["min_edge"] == 4.5, "the gate's own numbers stay on the pill"
+
+    level = dict(nm, edge_pct=0.0)
+    assert _ou_signal("Frosinone vs Inter", "serie_a", GP, TOTALS, None, level, True)["bet"]["status"] == "no_edge"
+    short = dict(nm, edge_pct=0.4, gap_pp=4.1)
+    assert _ou_signal("Frosinone vs Inter", "serie_a", GP, TOTALS, None, short, True)["bet"]["status"] == "near_miss"
+
+
+def test_the_template_knows_every_status_the_endpoint_can_send():
+    from pathlib import Path
+
+    import web.app as wa
+
+    page = (Path(wa.__file__).parent / "templates" / "dashboard.html").read_text()
+    for status in ("selected", "candidate", "near_miss", "no_edge", "vetoed", "gated", "no_odds", "no_model"):
+        assert f"case '{status}':" in page, status
+        assert f"{status}:" in page.split("const _BET_TIER = {")[1].split("}")[0], status
+    detail = (Path(wa.__file__).parent / "templates" / "prediction_detail.html").read_text()
+    assert "no_edge:" in detail and "near_miss:" in detail
+
+
 def test_factor_veto_is_its_own_status_not_a_near_miss():
     """The engine records the cold_home / away_fav_ref veto as a near-miss row
     with reason veto_factor:*; the pill must not call that NEAR."""

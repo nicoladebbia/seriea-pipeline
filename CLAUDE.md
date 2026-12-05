@@ -98,7 +98,7 @@ Nothing on the row drove a bet.
 
 | # | Column | What it is | Source |
 |---|---|---|---|
-| 1 | **Bet** | The gate's verdict: `selected` > `candidate` > `near_miss` > `none` / `gated` / `no_odds` / `no_model` | `unified_bet_slip.json` (selected_bets, near_misses) + `betting_candidates.json` — **read, never recomputed** |
+| 1 | **Bet** | The gate's verdict: `selected` > `candidate` > `near_miss` > `none` / `no_edge` / `gated` / `no_odds` / `no_model` | `unified_bet_slip.json` (selected_bets, near_misses) + `betting_candidates.json` — **read, never recomputed** |
 | 2 | **KO** | Kickoff. Timing IS the edge (>24h-early bets −5%, <24h +63%). Also disambiguates a blank pill: hours out = not scanned yet, minutes out = rejected | odds `commence_time` |
 | 3 | **O/U Over** | `O2.5 63% vs 47% +15.3` — model Over prob at the bettable line vs de-vigged market (Pinnacle, else consensus, ≥3 books), raw gap | `goal_predictions.json` + totals; `web/app.py::_ou_signal` |
 | 4 | **STEAM / XI badges** | Conditional, zero cost when absent | market intelligence / lineup source |
@@ -113,6 +113,7 @@ Nothing on the row drove a bet.
   and label it a verdict — shrinkage, per-line bands and situational adjustments live in
   `betting_unified.py`; a recomputation drifts silently. The O/U column's raw gap is the
   INPUT and is labelled as such; the pill is the DECISION.
+- **NEAR means a positive edge under the bar (2026-12-05).** The slip files every post-edge rejection under `near_misses` so that "0 bets" can be audited, and the pill called all of them NEAR: nine rows of nine read "NEAR O2.5" with edges down to −20.9% against a 4.5% bar. A rejection at an edge of zero or less is `no_edge` ("NO EDGE O2.5 −20.9%", quiet row, same tier as no signal; footer "N priced, no edge"). The sign is the gate's own `edge_pct`; nothing is recomputed.
 - **A blank pill is not "no edge".** The slip is a T-30 artifact by design (candidate mode
   does not write it), so a match >30 min out legitimately has no verdict. Label it
   "no signal in the latest scan", never "rejected". The footer shows scan age for this

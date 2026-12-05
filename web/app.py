@@ -868,7 +868,13 @@ def _ou_signal(match_key: str, league: str, goal_pred, totals,
       selected   journaled bet (unified_bet_slip.json, written at T-30 / manual run)
       candidate  would-bet from the latest morning/evening dry-run (betting_candidates.json);
                  commits at T-30 against fresh odds — this IS the live design
-      near_miss  priced by the gate and rejected post-edge (slip near_misses)
+      near_miss  priced by the gate at a POSITIVE edge and rejected (slip near_misses)
+      no_edge    priced by the gate at an edge of zero or less: the model is at or
+                 below the price. The slip files every post-edge rejection under
+                 near_misses so that "0 bets" can be audited, and the pill called
+                 all of them NEAR: "NEAR O2.5 -20.9% <4.5" on a match where the
+                 model sat 21 points under the market (2026-12-05, 9 rows of 9).
+                 The sign is the gate's own number; nothing is recomputed.
       vetoed     priced, then blocked by the cold_home / away_fav_ref factor veto
                  (a near_miss whose reason starts with "veto_factor")
       none       no signal in either file (a T-30 scan may still price it)
@@ -898,6 +904,8 @@ def _ou_signal(match_key: str, league: str, goal_pred, totals,
         status = "selected" if slip_selected else "candidate" if candidate else "near_miss"
         if status == "near_miss" and str(entry.get("reason", "")).startswith("veto_factor"):
             status = "vetoed"  # priced, in or near band, blocked by a 1X2-era factor veto
+        elif status == "near_miss" and isinstance(entry.get("edge_pct"), int | float) and entry["edge_pct"] <= 0:
+            status = "no_edge"
         bet = {
             "status": status,
             "selection": entry.get("selection", ""),
