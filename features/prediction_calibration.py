@@ -4,7 +4,7 @@
 Implements:
 - Confidence filtering (reject low-quality predictions)
 - Betting strategy profiles (selectable weight configurations)
-- HOME advantage calibration
+- The draw detector's adjustment (no other shift: see CalibrationPipeline)
 """
 
 import json
@@ -179,219 +179,6 @@ class PredictionCalibrator:
 
 
 # =============================================================================
-# HOME ADVANTAGE CALIBRATION (Phase 2.4)
-# =============================================================================
-
-class HomeAdvantageCalibrator:
-    """Calibrates home advantage to reduce prediction bias.
-
-    Problem: 72% of predictions are HOME but only 49% accuracy.
-    Solution: Reduce home advantage inflation in factor model.
-    """
-
-    # Historical Serie A home win rates by era
-    HOME_WIN_RATES = {
-        "2005-2015": 0.48,  # Higher home advantage era
-        "2015-2020": 0.44,  # Declining home advantage
-        "2020-2024": 0.42,  # Post-COVID lower home advantage
-        "2024-now": 0.43,   # Current estimate
-    }
-
-    # Calibration factors to reduce over-prediction of home wins
-    CALIBRATION_FACTORS = {
-        "home_elo_bonus_reduction": 0.15,   # Reduce home elo bonus by 15%
-        "home_prob_scaling": 0.92,          # Scale down home probability
-        "away_prob_scaling": 1.08,          # Scale up away probability
-        "draw_prob_boost": 1.05,            # Slight draw boost
-    }
-
-    def __init__(self, era: str = "2024-now"):
-        self.era = era
-        self.target_home_rate = self.HOME_WIN_RATES.get(era, 0.43)
-
-    def calibrate_probabilities(
-        self,
-        probs: Dict[str, float],
-        home_elo: float = 1500,
-        away_elo: float = 1500,
-    ) -> Dict[str, float]:
-        """Apply calibration to reduce home bias.
-
-        Args:
-            probs: Original probabilities {prob_H, prob_D, prob_A}
-            home_elo: Home team Elo rating
-            away_elo: Away team Elo rating
-
-        Returns:
-            Calibrated probabilities
-        """
-        prob_H = probs.get("prob_H", 0.45)
-        prob_D = probs.get("prob_D", 0.27)
-        prob_A = probs.get("prob_A", 0.28)
-
-        # Only calibrate if home is predicted with high probability
-        # and teams are not massively different in strength
-        elo_diff = home_elo - away_elo
-
-        if prob_H > 0.50 and elo_diff < 200:
-            # Apply calibration
-            factors = self.CALIBRATION_FACTORS
-
-            prob_H *= factors["home_prob_scaling"]
-            prob_A *= factors["away_prob_scaling"]
-            prob_D *= factors["draw_prob_boost"]
-
-        # Normalize
-        total = prob_H + prob_D + prob_A
-        return {
-            "prob_H": prob_H / total,
-            "prob_D": prob_D / total,
-            "prob_A": prob_A / total,
-        }
-
-    def get_home_threshold(self, elo_diff: float) -> float:
-        """Get dynamic threshold for predicting HOME based on Elo difference.
-
-        Higher Elo difference = lower threshold needed to predict HOME.
-        This prevents predicting HOME for close matches just due to home bias.
-        """
-        if elo_diff > 150:
-            return 0.45  # Clear favorite, standard threshold
-        elif elo_diff > 100:
-            return 0.48  # Moderate favorite
-        elif elo_diff > 50:
-            return 0.52  # Slight favorite - need higher confidence
-        elif elo_diff > 0:
-            return 0.55  # Evenly matched - need clear signal
-        else:
-            return 0.58  # Away team favored - very high threshold for HOME
-
-
-# =============================================================================
-# LIVE BIAS CORRECTION (from fair_odds_tracker ledger)
-# =============================================================================
-
-class LiveBiasCorrector:
-    """Correct systematic probability biases using settled prediction data.
-
-    Reads the fair_odds_ledger.json (populated by fair_odds_tracker.py) and
-    computes per-outcome bias adjustments. For example, if the model predicts
-    home wins at 48% average but the actual home win rate is 43%, it learns
-    a -5pp correction.
-
-    WHY this works: ML models often have systematic biases that are stable
-    over time (e.g., overestimating home advantage, underestimating draws).
-    By measuring predicted vs actual rates on settled predictions, we can
-    apply a multiplicative correction that improves calibration without
-    changing the model itself.
-
-    Activates only after MIN_SAMPLES settled predictions to avoid noise.
-    """
-
-    MIN_SAMPLES = 30  # minimum settled predictions before corrections activate
-    MAX_ADJUSTMENT = 0.06  # cap per-outcome adjustment at ±6pp
-    LEDGER_PATH = Path(__file__).parent.parent / "data" / "betting" / "fair_odds_ledger.json"
-
-    def __init__(self):
-        self._corrections = None  # cached: {"home": +0.02, "draw": -0.01, "away": -0.01}
-        self._sample_count = 0
-        self._loaded = False
-
-    def _load_corrections(self):
-        """Compute bias corrections from settled predictions."""
-        if self._loaded:
-            return
-        self._loaded = True
-
-        if not self.LEDGER_PATH.exists():
-            return
-
-        try:
-            with open(self.LEDGER_PATH) as f:
-                ledger = json.load(f)
-        except (json.JSONDecodeError, IOError):
-            return
-
-        settled = [r for r in ledger if r.get("settled")]
-        self._sample_count = len(settled)
-
-        if len(settled) < self.MIN_SAMPLES:
-            return
-
-        # Compute average predicted probability vs actual outcome rate
-        # for each outcome (HOME, DRAW, AWAY)
-        predicted_avg = {"home": 0, "draw": 0, "away": 0}
-        actual_count = {"home": 0, "draw": 0, "away": 0}
-
-        for r in settled:
-            predicted_avg["home"] += r.get("prob_home", 0)
-            predicted_avg["draw"] += r.get("prob_draw", 0)
-            predicted_avg["away"] += r.get("prob_away", 0)
-            actual = r.get("actual_outcome", "")
-            if actual == "HOME":
-                actual_count["home"] += 1
-            elif actual == "DRAW":
-                actual_count["draw"] += 1
-            elif actual == "AWAY":
-                actual_count["away"] += 1
-
-        n = len(settled)
-        corrections = {}
-        for outcome in ("home", "draw", "away"):
-            pred_rate = predicted_avg[outcome] / n
-            actual_rate = actual_count[outcome] / n
-            # Correction = actual - predicted (positive means model underestimates)
-            raw_correction = actual_rate - pred_rate
-            # Clamp to avoid large swings
-            corrections[outcome] = max(-self.MAX_ADJUSTMENT,
-                                       min(self.MAX_ADJUSTMENT, raw_correction))
-
-        self._corrections = corrections
-        log.info("Live bias corrections (n=%d): H=%+.3f D=%+.3f A=%+.3f",
-                 n, corrections["home"], corrections["draw"], corrections["away"])
-
-    def correct(self, probs: Dict[str, float]) -> Dict[str, float]:
-        """Apply bias corrections to raw probabilities.
-
-        Args:
-            probs: {"prob_H": 0.45, "prob_D": 0.28, "prob_A": 0.27}
-
-        Returns:
-            Corrected probabilities (renormalized to sum to 1).
-        """
-        self._load_corrections()
-
-        if not self._corrections:
-            return probs
-
-        corrected = {
-            "prob_H": probs["prob_H"] + self._corrections["home"],
-            "prob_D": probs["prob_D"] + self._corrections["draw"],
-            "prob_A": probs["prob_A"] + self._corrections["away"],
-        }
-
-        # Clamp to [0.01, 0.98] then renormalize
-        for k in corrected:
-            corrected[k] = max(0.01, corrected[k])
-        total = sum(corrected.values())
-        for k in corrected:
-            corrected[k] = round(corrected[k] / total, 4)
-
-        return corrected
-
-    @property
-    def active(self) -> bool:
-        """Whether corrections are active (enough data)."""
-        self._load_corrections()
-        return self._corrections is not None
-
-    @property
-    def sample_count(self) -> int:
-        self._load_corrections()
-        return self._sample_count
-
-
-# =============================================================================
 # UNIFIED CALIBRATION PIPELINE
 # =============================================================================
 
@@ -400,8 +187,6 @@ class CalibrationPipeline:
 
     def __init__(self, strategy: str = "default"):
         self.predictor_calibrator = PredictionCalibrator(strategy)
-        self.home_calibrator = HomeAdvantageCalibrator()
-        self.live_bias = LiveBiasCorrector()
 
         # Lazy import draw detector to avoid circular imports
         self._draw_detector = None
@@ -426,25 +211,20 @@ class CalibrationPipeline:
         """Apply full calibration pipeline to a prediction.
 
         Pipeline:
-        1. Home advantage calibration
-        2. Draw detection adjustment
-        3. Confidence classification
+        1. Draw detection adjustment (the draw detector, a model with its own gate)
+        2. Confidence classification
         """
-        # Get Elo values from features if available
-        home_elo = features.get("home_elo", 1500) if features else 1500
-        away_elo = features.get("away_elo", 1500) if features else 1500
-
-        # Step 1: Home advantage calibration — DISABLED
-        # The HomeAdvantageCalibrator was compensating for the factor predictor's
-        # old home bias (BASE_RATES anchor). Now that factors anchor on market
-        # probabilities, this calibration over-corrects (hurts 5/21, helps 0/21).
+        # No bias correction here. Until 2026-12-05 two sat in this place: a
+        # table of typed home/away scaling factors (already off), and a "live
+        # bias" read from the dashboard's fair-odds ledger that took 5 points off
+        # every home win: 126 settled rows, 60 of them Premier League, the whole
+        # home bias from May (-17pp on 40 rows; Serie A rows -0.7pp), fitted on
+        # the models replaced that day. Walk-forward on its own ledger it made
+        # the log-loss worse (+0.0054, z +0.2). A bias is the trainer's to fix,
+        # in the model and through its gate.
         calibrated = raw_probs.copy()
 
-        # Step 2: Live bias correction (from fair_odds_tracker settled data)
-        if self.live_bias.active:
-            calibrated = self.live_bias.correct(calibrated)
-
-        # Step 3: Draw detection adjustment
+        # Draw detection adjustment
         draw_analysis = None
         if self.draw_detector:
             calibrated, draw_analysis = self.draw_detector.adjust_ensemble_probs(
@@ -506,8 +286,6 @@ class CalibrationPipeline:
             },
             "confidence": max_prob,
             "calibration_applied": True,
-            "live_bias_active": self.live_bias.active,
-            "live_bias_samples": self.live_bias.sample_count,
         }
 
         # Add classification

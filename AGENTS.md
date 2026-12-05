@@ -59,8 +59,8 @@ Layout:
   `data/predictions/prediction_ledger.jsonl` (§6).
 - `scripts/betting/` — `betting_unified.py` (real-money engine), `picks.py` (per-match
   line + paper journal), `inplay.py` (paper in-play engine), `market_promotion.py`
-  (paper→real gate), `bet_journal.py` (the ledger), `fair_odds_tracker.py`
-  (`record_predictions`), `player_predictions.py`, `betfair_*` (exchange odds, read-only)
+  (paper→real gate), `bet_journal.py` (the ledger), `player_predictions.py`,
+  `betfair_*` (exchange odds, read-only)
 - `scripts/data/` — `odds_fetcher.py`, `odds_tracker.py`, `matchday_updater.py`,
   `live_espn.py`, `results_fetcher.py`
 - `scripts/pipeline/` — `run_full_pipeline.py` (the driver), `scheduler.py` (match-clock
@@ -361,7 +361,7 @@ football-data.org free tier carries no lineup field; API-Football free plan refu
 | Current odds | `data/upcoming/odds_full.json`, `odds_extra_markets.json`, `pick_markets_raw.json` | merged both leagues; overwritten |
 | Predictions (current) | `data/upcoming/predictions*.json`, `goal_predictions.json`, `picks.json` | goal_predictions has NO league field; overwritten |
 | 1X2 prediction ledger | `data/predictions/prediction_ledger.jsonl` | append-only, one row per live ensemble call: home, away, match_date, prob_H/D/A, predicted, confidence, timestamp (naive local); ~4% of rows have empty match_date |
-| Fair-odds ledger | `data/betting/fair_odds_ledger.json` | one row per fixture keyed (match, date): model probs, market h2h at prediction time, actual outcome once settled |
+| Fair-odds ledger (retired 2026-12-05) | `data/betting/fair_odds_ledger.json` | no writer and no reader: it fed a 5-point home-win correction that was never measured; predictions are graded from the archive by `feedback_analyzer` |
 | Real journal | `data/betting/bet_journal.json` | §3 schema |
 | Paper journals | `data/betting/paper_journal.json` (gated leagues), `picks_journal.json`, `inplay_journal.json` | same schema + `extra` |
 | CLV history | `data/betting/clv_history.json` | per settled bet: bet_odds, closing_odds, clv, market, placed_at |

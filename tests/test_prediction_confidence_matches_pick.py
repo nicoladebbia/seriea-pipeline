@@ -33,20 +33,9 @@ class _DrawCandidateDetector:
         return probs, {"is_draw_candidate": self._is_candidate, "draw_score": 1.0}
 
 
-class _NoLiveBias:
-    """`active` is a read-only property, so isolate by swapping the object."""
-
-    active = False
-    sample_count = 0
-
-    def correct(self, probs):
-        return probs
-
-
 def _calibrator(detector):
     c = CalibrationPipeline("default")
     c._draw_detector = detector  # draw_detector is a lazy property
-    c.live_bias = _NoLiveBias()  # isolate from the settled-bet bias ledger
     return c
 
 
@@ -128,3 +117,22 @@ def test_nothing_moves_the_1x2_after_calibration():
     pipeline = (ROOT / "scripts" / "pipeline" / "run_full_pipeline.py").read_text()
     for name in ("apply_all_intelligence", "intelligence_adjustments", "player_analysis.json"):
         assert name not in pipeline, f"run_full_pipeline.py names {name} again"
+
+
+def test_calibration_hands_back_the_probabilities_it_was_given_when_no_draw_model_speaks():
+    """The calibration step itself held a shift until 2026-12-05: a "live bias"
+    read from the dashboard's fair-odds ledger took 5 points off every home win
+    (126 settled rows, 60 of them Premier League, all of it May's; fitted on
+    the models replaced that day; worse than no correction walk-forward on its
+    own ledger). With no draw detector, what goes in comes out, whatever ledger
+    is on disk (the real one still is); its writer is deleted with it."""
+    assert importlib.util.find_spec("scripts.betting.fair_odds_tracker") is None
+    import features.prediction_calibration as calibration
+
+    assert not hasattr(calibration, "LiveBiasCorrector") and not hasattr(calibration, "HomeAdvantageCalibrator")
+    pipeline = calibration.CalibrationPipeline("default")
+    pipeline._draw_detector = False  # the lazy property keeps a falsy value: no detector
+    served = {"prob_H": 0.52, "prob_D": 0.26, "prob_A": 0.22}
+    out = pipeline.calibrate_prediction("Inter", "Lecce", dict(served), {"home_elo": 1700, "away_elo": 1450})
+    assert out["probabilities"] == {"home": 0.52, "draw": 0.26, "away": 0.22}
+    assert out["predicted_outcome"] == "HOME" and "live_bias_active" not in out

@@ -3649,13 +3649,6 @@ def api_dashboard():
     extended_raw = _load_json(UPCOMING_DIR / "extended_markets.json")
     market_intel_at = (market_intel.get("generated_at", "") or market_intel.get("analyzed_at", "")) if isinstance(market_intel, dict) else ""
 
-    # Record fair odds predictions (fire-and-forget, don't block response)
-    try:
-        from scripts.betting.fair_odds_tracker import record_predictions
-        record_predictions(upcoming)
-    except Exception:
-        pass  # Non-critical — don't block dashboard
-
     return jsonify({
         "generated_at": predictions_raw.get("generated_at", ""),
         "model_version": predictions_raw.get("model_version", ""),
@@ -7001,14 +6994,6 @@ def api_settle():
             except Exception as e:
                 log.warning(f"Substitution extraction failed: {e}")
 
-            # Settle fair odds predictions
-            try:
-                from scripts.betting.fair_odds_tracker import settle_predictions
-                fo_result = settle_predictions()
-                if fo_result.get("settled", 0) > 0:
-                    log.info("Settled %d fair odds records", fo_result["settled"])
-            except Exception as e:
-                log.warning(f"Fair odds settlement failed: {e}")
 
             # Mark bets as settled (advisor can pick this up immediately)
             _settle_result = {
@@ -7105,18 +7090,6 @@ def api_props_performance():
         "recent_entries": recent,
         "total_entries": len(ledger),
     })
-
-
-@app.route("/api/fair-odds/summary")
-def api_fair_odds_summary():
-    """Fair odds historical tracking summary — model accuracy over time."""
-    try:
-        from scripts.betting.fair_odds_tracker import get_summary
-        summary = get_summary()
-        return jsonify(summary)
-    except Exception as e:
-        log.warning(f"Fair odds summary failed: {e}")
-        return jsonify({"error": str(e)}), 500
 
 
 @app.route("/api/props/kelly-pnl")
@@ -7382,15 +7355,6 @@ def _auto_settle_loop():
                                  prop_summary["total_settled"])
                 except Exception as e:
                     log.warning("Auto-settle prop settlement failed: %s", e)
-
-                # Also settle fair odds tracker
-                try:
-                    from scripts.betting.fair_odds_tracker import settle_predictions
-                    fo_result = settle_predictions()
-                    if fo_result.get("settled", 0) > 0:
-                        log.info("Auto-settle: settled %d fair odds records", fo_result["settled"])
-                except Exception as e:
-                    log.warning("Auto-settle fair odds settlement failed: %s", e)
 
                 # Post-settle matchday update removed — module scripts.pipeline.matchday_update
                 # does not exist. Settlement proceeds without post-settle data ingest.

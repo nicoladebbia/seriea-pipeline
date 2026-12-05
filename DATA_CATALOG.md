@@ -5524,6 +5524,13 @@ Fields (11):
 
 ## 9. BETS — P&L history
 
+### `data/betting/fair_odds_ledger.json`, `fair_odds_summary.json` (retired 2026-12-05, no writer, no reader)
+
+One row per fixture of the served 1X2 (142 rows, 126 settled, 60 of them Premier League), written by a GET on
+`/api/dashboard` and settled by the web process. Its one consumer was a 5-point home-win correction applied after the
+model (`LiveBiasCorrector`), deleted with `scripts/betting/fair_odds_tracker.py`. Do not fit anything on this file:
+it mixes two leagues and the models replaced on 2026-12-05.
+
 ### `data/betting/prediction_tracker.json` (retired 2026-12-05, no reader)
 
 110 rows (March to December 2026) of the 1X2 pick scored against `results.json` by the settlement job's old step 2c.

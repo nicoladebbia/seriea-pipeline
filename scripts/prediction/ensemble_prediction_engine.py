@@ -2930,15 +2930,6 @@ class EnsemblePredictor:
                         self.correction_layer.static.is_fitted,
                         len(self.correction_layer.rolling.buckets),
                     )
-                    # Disable LiveBiasCorrector when correction layer is active
-                    # to avoid double correction. Setting _loaded=True prevents re-load,
-                    # _corrections=None makes active→False and correct()→passthrough.
-                    if self.calibration_pipeline and hasattr(self.calibration_pipeline, "live_bias"):
-                        lbc = self.calibration_pipeline.live_bias
-                        lbc._loaded = True
-                        lbc._corrections = None
-                        lbc._sample_count = 0
-                        log.info("LiveBiasCorrector disabled (superseded by correction layer)")
                 else:
                     self.correction_layer = None
                     log.info("Correction layer not trained yet — passthrough mode")

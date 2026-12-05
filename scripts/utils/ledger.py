@@ -1,6 +1,6 @@
 """Shared JSON ledger load/save helpers.
 
-Used by substitution_features, fair_odds_tracker, prop_tracker, and
+Used by substitution_features, prop_tracker and
 substitution_tracker to read/write persistent JSON ledger files.
 """
 

@@ -523,7 +523,6 @@ async function loadMarketRecord() {
     </div>`;
   el.style.display = '';
 }
-let fairOddsSummary = null;
 let rejectedBets = [];
 let riskState = {};
 let bttsPredictions = [];
@@ -2332,7 +2331,6 @@ async function loadBetting() {
     fetch('/api/props/performance').then(r => r.json()).then(d => { propPerformance = d.performance || null; }).catch(() => {});
     fetch('/api/props/kelly-pnl').then(r => r.json()).then(d => { if (!d.error) kellyPnl = d; }).catch(() => {});
     loadMarketRecord();
-    fetch('/api/fair-odds/summary').then(r => r.json()).then(d => { if (!d.error) fairOddsSummary = d; }).catch(() => {});
     riskState = data.risk_state || {};
     bttsPredictions = data.btts_predictions || [];
     cornersPredictions = data.corners_predictions || [];

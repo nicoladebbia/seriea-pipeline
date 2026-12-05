@@ -162,7 +162,6 @@ def test_a_match_with_no_odds_row_keeps_its_kickoff_on_the_dashboard(monkeypatch
 
     monkeypatch.setattr(appmod, "_load_json", fake)
     monkeypatch.setattr(appmod, "LIVE_DIR", tmp_path)  # not today's real live file
-    monkeypatch.setattr("scripts.betting.fair_odds_tracker.record_predictions", lambda upcoming: None)
     r = appmod.app.test_client().get("/api/dashboard")
     assert r.status_code == 200
     (row,) = [m for m in r.get_json()["matches"] if m["match"] == "Napoli vs Lecce"]
@@ -202,7 +201,6 @@ def test_todays_live_file_does_not_finish_the_same_pairing_dated_days_from_now(m
 
     monkeypatch.setattr(appmod, "_load_json", fake)
     monkeypatch.setattr(appmod, "LIVE_DIR", tmp_path)
-    monkeypatch.setattr("scripts.betting.fair_odds_tracker.record_predictions", lambda upcoming: None)
     r = appmod.app.test_client().get("/api/dashboard")
     assert r.status_code == 200
     listed = {m["match"]: m["status"] for m in r.get_json()["matches"]}

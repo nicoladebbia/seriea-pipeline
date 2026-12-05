@@ -114,9 +114,6 @@ def test_endpoint_survives_null_lists_in_slip_and_candidates(monkeypatch):
         return real(path, default=default)
 
     monkeypatch.setattr(appmod, "_load_json", fake)
-    # the endpoint records what it serves in the fair-odds ledger; with odds on
-    # disk that is a write to the real data/betting from a GET in a test
-    monkeypatch.setattr("scripts.betting.fair_odds_tracker.record_predictions", lambda upcoming: None)
     r = appmod.app.test_client().get("/api/dashboard")
     assert r.status_code == 200
     d = r.get_json()

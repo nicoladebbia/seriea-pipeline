@@ -196,7 +196,6 @@ ignore = [
 "scripts/betting/bet_journal.py" = ["S607"]
 "scripts/betting/betting_unified.py" = ["S311"]
 "scripts/betting/extended_markets.py" = ["E731"]
-"scripts/betting/fair_odds_tracker.py" = ["UP024"]
 "scripts/data/odds_fetcher.py" = ["W293"]
 "scripts/data/odds_tracker.py" = ["UP034"]
 "scripts/diagnostics/epl_rich_features_test.py" = ["S607"]
@@ -393,7 +392,6 @@ module = [
     "scripts.betting.clv_tracker",
     "scripts.betting.entry_timer",
     "scripts.betting.extended_markets",
-    "scripts.betting.fair_odds_tracker",
     "scripts.betting.inplay",
     "scripts.betting.italian_market_standards",
     "scripts.betting.ledger",
