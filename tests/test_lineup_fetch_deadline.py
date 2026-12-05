@@ -1,93 +1,53 @@
-"""Lineup fetch must self-bound: deadline + blocked-endpoint breaker.
+"""A lineup fetch bounds itself: a deadline, and partial results returned.
 
-Measured 2026-08-30 08:00: Sofascore 403-blocked the lineups endpoint and every
-miss burned the full ~42s retry ladder (2+5+10+20s), so 5 matches = 3.5 min.
-The scheduler's 180s subprocess kill then discarded even the lineups that WERE
-confirmed. The fetch loop now (a) aborts after 2 consecutive 403-exhausted
-fetches and (b) stops at a wall-clock deadline, returning partial results.
+Measured 2026-08-30 08:00: a refused source burned its whole retry ladder on
+every match (5 matches = 3.5 min), and the scheduler's 180s subprocess kill
+then discarded even the sheets that WERE confirmed. Every source's loop stops
+at a wall-clock deadline and returns what it has. (The Sofascore loop this was
+first written for is gone with that source, 2026-12-05.)
 """
 
-import pytest
-
-import scraper.sofascore_events as ss_events
-import scraper.sofascore_lineups as ss_lineups
-from scraper.sofascore_lineups import fetch_all_lineups
-
-_ODDS = {
-    f"Team{i}A vs Team{i}B": {
-        "home_team": f"Team{i}A", "away_team": f"Team{i}B",
-        "commence_time": "2026-08-30T12:00:00Z",
-    }
-    for i in range(5)
-}
-_IDS = {mk: 1000 + i for i, mk in enumerate(_ODDS)}
+from datetime import UTC, datetime, timedelta
 
 
-@pytest.fixture
-def _wired(monkeypatch):
-    """Common wiring: 5 imminent matches, resolved IDs, no real sleeps."""
-    monkeypatch.setattr(ss_lineups, "get_sofascore_match_ids", lambda odds: dict(_IDS))
-    monkeypatch.setattr(ss_lineups, "_jitter_delay", lambda *a, **k: None)
+def test_espn_deadline_returns_the_sheets_it_already_has(monkeypatch):
+    import scraper.espn_lineups as es
     import scripts.utils.match_timing as mt
-    monkeypatch.setattr(mt, "classify_match_window", lambda ct: "imminent")
-    calls = []
-    return calls
 
+    monkeypatch.setattr(mt, "classify_match_window", lambda ct, now=None: "imminent")
+    pairs = [("Roma", "Atalanta"), ("Milan", "Parma"), ("Inter", "Torino")]
+    odds = {f"{h} vs {a}": {"commence_time": "2026-12-05T19:45:00Z"} for h, a in pairs}
 
-def test_breaker_stops_after_two_consecutive_403_exhaustions(_wired, monkeypatch):
-    calls = _wired
+    def side(team: str, where: str) -> dict:
+        return {"homeAway": where, "team": {"displayName": team}}
 
-    def blocked_fetch(match_id):
-        calls.append(match_id)
-        ss_events._LAST_FAILURE_STATUS = 403  # what _get_json leaves behind
-        return None
+    board = {"events": [{"id": str(i), "competitions": [{"competitors": [side(h, "home"), side(a, "away")]}]}
+                        for i, (h, a) in enumerate(pairs)]}
 
-    monkeypatch.setattr(ss_lineups, "fetch_lineup", blocked_fetch)
-    result = fetch_all_lineups(dict(_ODDS))
-    assert result == {}
-    # 2 blocked fetches trip the breaker; the other 3 matches are never tried
-    assert len(calls) == 2
+    def roster(team: str) -> dict:
+        return {"team": {"displayName": team}, "formation": "4-3-3",
+                "roster": [{"starter": True, "athlete": {"displayName": f"{team} {n}"}} for n in range(11)]}
 
+    clock = {"now": datetime(2026, 12, 5, 19, 0, tzinfo=UTC)}
 
-def test_not_yet_published_404_does_not_trip_the_breaker(_wired, monkeypatch):
-    calls = _wired
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):  # noqa: ARG003 - datetime.now's signature
+            return clock["now"]
 
-    def unpublished_fetch(match_id):
-        calls.append(match_id)
-        ss_events._LAST_FAILURE_STATUS = None  # clean 404 / not-confirmed
-        return None
+    def get(url, params, timeout=15.0):  # noqa: ARG001
+        if url.endswith("/scoreboard"):
+            return board
+        clock["now"] += timedelta(seconds=100)  # each summary "costs" 100s
+        h, a = pairs[int(params["event"])]
+        return {"rosters": [roster(h), roster(a)]}
 
-    monkeypatch.setattr(ss_lineups, "fetch_lineup", unpublished_fetch)
-    result = fetch_all_lineups(dict(_ODDS))
-    assert result == {}
-    assert len(calls) == 5  # every match still probed
-
-
-def test_deadline_returns_partial_results(_wired, monkeypatch):
-    calls = _wired
-    clock = {"t": 0.0}
-
-    def fake_now():
-        return clock["t"]
-
-    def slow_confirmed_fetch(match_id):
-        calls.append(match_id)
-        clock["t"] += 100.0  # each fetch "costs" 100s
-        ss_events._LAST_FAILURE_STATUS = None
-        return {
-            "home_lineup": ["a"] * 11, "away_lineup": ["b"] * 11,
-            "home_bench": [], "away_bench": [],
-            "home_formation": "4-3-3", "away_formation": "4-4-2",
-            "lineup_source": "confirmed", "source_api": "sofascore",
-            "match_id_sofascore": match_id,
-        }
-
-    monkeypatch.setattr(ss_lineups, "_now", fake_now)
-    monkeypatch.setattr(ss_lineups, "fetch_lineup", slow_confirmed_fetch)
-    result = fetch_all_lineups(dict(_ODDS), deadline_sec=150.0)
-    # t=0 ok (->100), t=100 ok (->200), t=200 > 150 -> stop with 2 partials
-    assert len(calls) == 2
-    assert len(result) == 2  # partial results RETURNED, not discarded
+    monkeypatch.setattr(es, "datetime", Clock)
+    monkeypatch.setattr(es, "_get", get)
+    out = es.fetch_lineups_espn(odds, deadline_sec=150.0)
+    # t=0 ok (->100), t=100 ok (->200), t=200 > 150 -> stop with two sheets
+    assert sorted(out) == ["Milan vs Parma", "Roma vs Atalanta"]
+    assert out["Roma vs Atalanta"]["home_lineup"][0] == "Roma 0"
 
 
 def test_footballdata_deadline_bounds_the_loop(monkeypatch):
@@ -126,23 +86,3 @@ def test_footballdata_deadline_bounds_the_loop(monkeypatch):
     # t=13 > 10 -> deadline log fires (must not NameError) -> break.
     assert len(seen) == 2
     assert result == {}  # partial dict returned, no exception propagated
-
-
-def test_an_espn_event_id_is_never_asked_of_sofascore(tmp_path, monkeypatch):
-    """The calendar under data/external/sofascore/ is written from ESPN since
-    the 2026-12 rebuild and its ids are ESPN's. On 2026-12-05 the chain asked
-    Sofascore for /event/401875023/lineups: an answer would have been another
-    match's XI, filed as this one's confirmed sheet."""
-    import json
-
-    monkeypatch.setattr(ss_lineups, "SOFASCORE_DIR", tmp_path)
-    monkeypatch.setattr(ss_lineups, "_get_json", lambda url: None)        # the fallback finds nothing
-    monkeypatch.setattr(ss_lineups, "_jitter_delay", lambda: None)
-    rows = [
-        {"id": 401875023, "homeTeam": {"name": "Frosinone"}, "awayTeam": {"name": "Inter"}, "source": "espn"},
-        {"id": 13981567, "homeTeam": {"name": "Roma"}, "awayTeam": {"name": "Cremonese"}},   # a Sofascore row
-    ]
-    (tmp_path / "fixtures_2026_2027.json").write_text(json.dumps(rows))
-    odds = {"Frosinone vs Inter": {"home_team": "Frosinone", "away_team": "Inter"},
-            "Roma vs Cremonese": {"home_team": "Roma", "away_team": "Cremonese"}}
-    assert ss_lineups.get_sofascore_match_ids(odds) == {"Roma vs Cremonese": 13981567}

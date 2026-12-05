@@ -62,7 +62,7 @@ Layout:
   (paper→real gate), `bet_journal.py` (the ledger), `fair_odds_tracker.py`
   (`record_predictions`), `player_predictions.py`, `betfair_*` (exchange odds, read-only)
 - `scripts/data/` — `odds_fetcher.py`, `odds_tracker.py`, `matchday_updater.py`,
-  `live_espn.py`, `live_sofascore.py`, `results_fetcher.py`
+  `live_espn.py`, `results_fetcher.py`
 - `scripts/pipeline/` — `run_full_pipeline.py` (the driver), `scheduler.py` (match-clock
   stages + settlement), `health_check.py`, `telegram_bot.py`
 - `web/app.py` — Flask app (~11k lines, two background threads; never import it to
@@ -214,7 +214,7 @@ total from a regression on the base rate, rescaled to the O/U model's P(over 2.5
 file at request time. Never serves full-time 1X2 or Over 2.5 (`NOT_SERVED`). Red-card
 multipliers in `profile.json` are measured from incidents, refit with `--measure-red`.
 
-**Lineups**: Sofascore API → ESPN (`scraper/espn_lineups.py`) → predicted XI.
+**Lineups**: ESPN (`scraper/espn_lineups.py`) → predicted XI.
 `lineup_chain_status.json` records each source's outcome per run. Rows carry
 `lineup: confirmed|predicted|recent`; a man of a predicted squad is priced as a mixture of start
 and 20-minute sub at the line-up predictor's own start probability, which is on file only while
@@ -313,8 +313,8 @@ Detection: `python3 -c "from curl_cffi import requests as r; x=r.get('https://ww
 Rapid retries give `CurlError (7)` connection refusals: throttling, not a ban; back off
 ~20 s. Page tiers: tournament hub pages are ISR-rendered fresh; daily-schedule pages are
 stale prerenders; match pages carry `incidents` in `__NEXT_DATA__` (measured 2026-09-05)
-but no statistics and no lineups. `live_sofascore` trips a 10-minute breaker after a
-cycle where every endpoint 403'd. Sentinels: the Serie A standings page must contain
+but no statistics and no lineups. No scheduled path asks Sofascore since 2026-12-05 (the
+live loop and the team-sheet chain read ESPN; every match id on file is ESPN's). Sentinels: the Serie A standings page must contain
 `Inter`, the EPL page `Arsenal`.
 
 **ESPN** (`site.api.espn.com`, key-free). The DEFAULT python-requests user agent gets 200; a

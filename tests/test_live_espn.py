@@ -409,3 +409,81 @@ def test_post_match_summary_caches_only_finished_matches(monkeypatch):
     assert live_espn.post_match_summary("serie_a", "2026-09-04", "Genoa", "Como") is not None
     assert len(calls) == 2                                               # in-play never cached, post cached
     live_espn._POST_SUMMARIES.clear()
+
+
+# ---------------------------------------------------------------------------
+# The monitor's slow cycle: one call for every match on the pitch
+# ---------------------------------------------------------------------------
+
+
+def _payload(home, away, date=None):
+    return {"espn_id": "1", "events": [{"type": "goal"}], "statistics": {"shots": {"home": 3, "away": 1}},
+            "player_stats": {}, "fetched": {"events": True, "statistics": True, "player_stats": False},
+            "source": "espn", "fetched_at": "y"}
+
+
+def test_no_match_keys_makes_no_request(monkeypatch):
+    import scripts.data.live_espn as mod
+
+    def boom(*a, **k):  # pragma: no cover - must not run
+        raise AssertionError("asked ESPN with no match on the pitch")
+
+    monkeypatch.setattr(mod, "fetch_live_data_for_match", boom)
+    assert mod.fetch_live_data_for_matches([]) == {} and mod.LAST_ERRORS == {}
+
+
+def test_a_match_espn_does_not_answer_for_is_omitted_with_a_reason_not_blanked(monkeypatch):
+    """The monitor overwrites live events only for keys present in the result:
+    an omission keeps the match's last good data, and the reason is on file."""
+    import scripts.data.live_espn as mod
+
+    monkeypatch.setattr(mod, "fetch_live_data_for_match",
+                        lambda home, away, date=None: _payload(home, away) if home == "Roma" else None)
+    monkeypatch.setattr(mod, "_backoff_until", 0.0)
+    out = mod.fetch_live_data_for_matches(["Milan vs Como", "Roma vs Lazio", "not a match key"])
+    assert list(out) == ["Roma vs Lazio"] and out["Roma vs Lazio"]["source"] == "espn"
+    assert mod.LAST_ERRORS == {"Milan vs Como": "ESPN: no such match today",
+                               "not a match key": "not a 'Home vs Away' key"}
+
+    # while the client is paused after a refusal, the reason says so
+    monkeypatch.setattr(mod, "_backoff_until", mod.time.monotonic() + 60)
+    mod.fetch_live_data_for_matches(["Milan vs Como"])
+    assert mod.LAST_ERRORS == {"Milan vs Como": "ESPN paused after a refusal"}
+
+
+def test_one_bad_match_does_not_sink_the_cycle(monkeypatch):
+    import scripts.data.live_espn as mod
+
+    def flaky(home, away, date=None):
+        if home == "Milan":
+            raise RuntimeError("boom")
+        return _payload(home, away)
+
+    monkeypatch.setattr(mod, "fetch_live_data_for_match", flaky)
+    out = mod.fetch_live_data_for_matches(["Milan vs Como", "Roma vs Lazio"])
+    assert list(out) == ["Roma vs Lazio"]
+    assert mod.LAST_ERRORS == {"Milan vs Como": "ESPN error: boom"}
+
+
+def test_no_live_path_imports_the_sofascore_client():
+    """The live loop asked ``api.sofascore.com/event/<ESPN id>/incidents`` on
+    every live window until 2026-12-05 (every id on file is ESPN's since the
+    rebuild): a 403 from this machine, and another match's events had it
+    answered."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    for rel in ("scripts/data/live_monitor.py", "scripts/data/live_espn.py", "scripts/data/live_reconciliation.py"):
+        tree = ast.parse((root / rel).read_text())
+        named = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                named |= {alias.name for alias in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                named |= {node.module or ""} | {f"{node.module}.{alias.name}" for alias in node.names}
+        # the calendar's path helper is named after the folder it reads, not the site
+        clients = [name for name in named if name.startswith("scraper.sofascore") or "live_sofascore" in name]
+        assert not clients, rel
+    assert not (root / "scripts" / "data" / "live_sofascore.py").exists()
+

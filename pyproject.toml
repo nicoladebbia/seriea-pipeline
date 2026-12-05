@@ -364,7 +364,6 @@ module = [
     "scraper.lineup_fetcher",
     "scraper.referee",
     "scraper.sofascore_client",
-    "scraper.sofascore_lineups",
     "scraper.transfermarkt",
     "scraper.upcoming",
     "scraper.weather",

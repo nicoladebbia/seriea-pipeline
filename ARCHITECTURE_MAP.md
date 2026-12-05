@@ -68,9 +68,10 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 ### `scripts/data/` — PARTIAL (seeded 2026-08-01, not a full sweep)
 
 #### 🟢 `scripts/data/live_espn.py` — grade A · keep
-- **Does:** Second source for LIVE match events + team stats from ESPN's unauthenticated `site.api.espn.com` (scoreboard per league, cached 60s, then `summary?event=`). Output is byte-shaped like `live_sofascore` (`events` newest-first, `statistics` `{key: {home, away}}`, `fetched` flags, `source: "espn"`) so nothing downstream branches. Never produces `player_stats`. Exists because on 2026-09-05 every Sofascore API endpoint answered `403 challenge` mid-match while the /live card sat empty.
-- **Talks to:** imports `config.team_names.normalize_team` (name join across the Odds API / pipeline / ESPN name spaces), `curl_cffi`. imported_by: `scripts/data/live_sofascore.py` (`_espn_fallback`, per match, after Sofascore answered nothing or while its 10-min 403 breaker is tripped).
-- **To change which stats the /live card can show from the fallback, the file is this one (`_STAT_KEYS`).** To change WHEN the fallback is used, it is `live_sofascore.fetch_live_data_for_matches`.
+- **Does:** THE live source: match events, team stats, per-player counts, score and clock from ESPN's unauthenticated `site.api.espn.com` (scoreboard per league, cached 60s, then `summary?event=`). `fetch_live_data_for_match` is one fixture; `fetch_live_data_for_matches` is the monitor's slow cycle (a match ESPN did not answer for is omitted, `LAST_ERRORS` says why). A refusal pauses every ESPN call for 60s. Also the post-match reads the record and the graders use (referee, half-time score, incidents).
+- **Talks to:** imports `config.team_names.normalize_team`, `curl_cffi`. imported_by: `scripts/data/live_monitor.py` (`poll_once`, `refresh_live_fast`, `backfill_completed_players`), `scripts/data/espn_record.py`, `scripts/data/results_fetcher.py`, `scripts/data/matchday_updater.py`, `scripts/data/match_record_chain.py`, `scripts/betting/picks.py`, `scraper/sofascore_events.py`.
+- **History:** built 2026-09-05 as the fallback when every Sofascore endpoint answered `403 challenge` mid-match. Sole source since 2026-12-05: `scripts/data/live_sofascore.py` asked Sofascore with ESPN's match id (every id on file is ESPN's since the rebuild) and is deleted.
+- **To change which stats the /live card can show, the file is this one (`_STAT_KEYS`).**
 - **Quality signals:** parsers tested against saved real specimens in `tests/fixtures/espn/` (13 tests, `tests/test_live_espn.py`); network isolated behind `_get_json` / `_scoreboard`.
 - ⚠️ **Own-goal side and red-card slugs are unverified** (no specimen yet) — see the module docstring.
 
@@ -234,17 +235,12 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** 80+ LOC (partial read), worldfootball.net scraper with season ID mappings, regex-based referee/team parsing, multi-league support (WF_LEAGUE_SLUGS, WF_COMP_CODES).
 
 
-🟢 `scraper/sofascore_client.py` — grade A · keep (added 2026-09-06). The ONE Sofascore HTTP client: `get_json(url)` with per-tier (`api` / `www`) file-backed cooldowns, no retry on a denial, backoff on 5xx/transport, `last_failure_status()`. Imported by scraper/sofascore_events.py (thin `_get_json` wrapper that mirrors `_LAST_FAILURE_STATUS`), scripts/data/live_sofascore.py, scripts/data/matchday_updater.py, scraper/sofascore_standings.py, scripts/fantacalcio/xi_advisor.py. To change how a Sofascore denial is handled, the file is this one. Tests: tests/test_sofascore_client.py.
+🟢 `scraper/sofascore_client.py` — grade A · keep (added 2026-09-06). The ONE Sofascore HTTP client: `get_json(url)` with per-tier (`api` / `www`) file-backed cooldowns, no retry on a denial, backoff on 5xx/transport, `last_failure_status()`. Imported by scraper/sofascore_events.py (thin `_get_json` wrapper that mirrors `_LAST_FAILURE_STATUS`), scripts/data/matchday_updater.py, scripts/fantacalcio/xi_advisor.py. Nothing on a scheduled Serie A path calls it since 2026-12-05. To change how a Sofascore denial is handled, the file is this one. Tests: tests/test_sofascore_client.py.
 
 #### 🟢 `scraper/sofascore_events.py` — grade A · keep
 - **Does:** Scrape match incidents (goals, cards, subs, captain data) from Sofascore API with persistent session, connection reuse, and exponential backoff.
-- **Talks to:** imported_by: scraper/sofascore_lineups.py; imports: pandas, curl_cffi (optional), requests (fallback)
+- **Talks to:** imported_by: scripts/data/matchday_updater.py; imports: pandas, curl_cffi (optional), requests (fallback)
 - **Quality signals:** 572 LOC, session reuse with impersonation rotation, 8+ consecutive failure detection with 3-min pause + reset, exponential backoff (up to 60s), checkpoint saves every 100 matches, retry logic. Comprehensive incident parsing (_parse_incidents, _parse_captains) with dataclass-like row dicts.
-
-#### 🟢 `scraper/sofascore_lineups.py` — grade B · keep
-- **Does:** Fetch confirmed starting XIs from Sofascore API ~60 minutes before kickoff using existing curl_cffi + Cloudflare bypass infrastructure.
-- **Talks to:** imported_by: scraper/lineup_fetcher.py; imports: config/settings.py (DATA_DIR, UPCOMING_DIR), config/team_names.py (normalize_team), config/leagues.py (get_league_config, LEAGUE_REGISTRY), scraper/sofascore_events.py (_get_json, _jitter_delay, _BASE_URL)
-- **Quality signals:** 100+ LOC (partial read), _normalize_sofascore_team() with explicit mapping, get_sofascore_match_ids() builds match key → sofascore_id lookup, reuses sofascore_events infra for API calls.
 
 #### 🟢 `scraper/squad_fetcher.py` — grade B · keep
 - **Does:** Live squad roster fetcher from API-Football (primary) and Football-Data.org (fallback) with 7-day cache TTL.
@@ -1468,7 +1464,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/utils/match_timing.py` — grade A · keep
 - **Does:** Match timing classification and filtering that categorizes matches into windows (far/approaching/imminent/live/completed) based on kickoff time and filters out live/completed matches from pre-match processing.
-- **Talks to:** No imports. Imported by scraper/footballdata_lineups.py, scraper/lineup_fetcher.py, scraper/sofascore_lineups.py, scripts/pipeline/run_full_pipeline.py.
+- **Talks to:** No imports. Imported by scraper/footballdata_lineups.py, scraper/lineup_fetcher.py, scraper/espn_lineups.py, scripts/pipeline/run_full_pipeline.py.
 - **Quality signals:** 111 lines, 3 functions. Type hints (Optional[datetime], Tuple[Dict, int]). Good docstrings with threshold documentation. Handles ISO 8601 parsing safely with fallback. Uses timezone-aware datetime. No dead code or edge case gaps.
 
 #### 🟢 `scripts/utils/parsing.py` — grade A · keep

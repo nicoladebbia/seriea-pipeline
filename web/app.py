@@ -5256,12 +5256,12 @@ def api_live_match(match_slug):
             "odds": s.get("avg_odds", {}),
         } for s in snapshots],
 
-        # Sofascore live data
+        # Events and stats off the live feed, and which feed and when
         "events": target.get("live_events", []),
         "statistics": target.get("live_stats", {}),
         "player_stats": target.get("live_player_stats", {}),
-        "sofascore_id": target.get("sofascore_id"),
-        "sofascore_fetched_at": target.get("sofascore_fetched_at", ""),
+        "live_source": target.get("live_source"),
+        "live_fetched_at": target.get("live_fast_at") or target.get("live_fetched_at") or "",
 
         # Bet tracking for this match
         "bet_tracking": [

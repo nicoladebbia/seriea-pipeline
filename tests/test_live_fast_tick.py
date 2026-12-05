@@ -1,4 +1,4 @@
-"""The fast live tick: ESPN every few seconds, Odds API untouched, sources never flicker."""
+"""The fast live tick: ESPN every few seconds, Odds API untouched."""
 
 from datetime import datetime, timedelta, timezone
 
@@ -13,13 +13,6 @@ def _espn(score=(1, 0), clock="41'", at=None):
             "fetched_at": (at or datetime.now(timezone.utc)).isoformat()}
 
 
-def _sofa():
-    return {"sofascore_id": 7, "events": [{"type": "goal", "minute": 40, "is_home": True, "player": "X (sofa)"}],
-            "statistics": {"shots": {"home": 6, "away": 1}}, "player_stats": {"home": [{"name": "X"}]},
-            "fetched": {"events": True, "statistics": True, "player_stats": True},
-            "source": "sofascore", "fetched_at": "s"}
-
-
 def test_fast_tick_writes_score_clock_stats_and_stamps(monkeypatch):
     monkeypatch.setattr(lm, "_send_live_event_notifications", lambda *a, **k: None)
     entry = {"home_team": "AS Roma", "away_team": "Atalanta BC", "status": "first_half", "live_events": []}
@@ -29,25 +22,33 @@ def test_fast_tick_writes_score_clock_stats_and_stamps(monkeypatch):
     assert entry["live_fast_at"] and "live_player_stats" not in entry  # ESPN never blanks player stats
 
 
-def test_slow_sofascore_cycle_does_not_overwrite_fresh_fast_data_but_adds_player_stats(monkeypatch):
+def test_the_slow_cycle_reads_the_same_feed_and_stamps_its_own_read(monkeypatch):
+    """Both cycles read ESPN since 2026-12-05 (the slow one asked Sofascore
+    first, with ESPN's match id). A slow read replaces what the fast tick wrote
+    like any later read of the same feed, and no Sofascore field is written."""
     monkeypatch.setattr(lm, "_send_live_event_notifications", lambda *a, **k: None)
     entry = {"status": "first_half"}
     lm._apply_live_data("m", entry, _espn(), fast=True)
-    lm._apply_live_data("m", entry, _sofa())
-    assert entry["live_events"][0]["player"] == "X"           # ESPN's, kept
-    assert entry["live_stats"]["shots"]["home"] == 5          # ESPN's, kept
-    assert entry["live_player_stats"] == {"home": [{"name": "X"}]}  # Sofascore's, added
-    assert entry["sofascore_id"] == 7
-    assert entry["live_source"] == "espn"
+    later = _espn(score=(2, 0), clock="55'")
+    later["events"] = later["events"] + [{"type": "goal", "minute": 54, "is_home": True, "player": "Y"}]
+    later["player_stats"] = {"home": [{"name": "X"}], "away": []}
+    later["fetched"]["player_stats"] = True
+    lm._apply_live_data("m", entry, later)
+    assert [e["player"] for e in entry["live_events"]] == ["X", "Y"]
+    assert entry["live_player_stats"] == {"home": [{"name": "X"}], "away": []}
+    assert entry["live_source"] == "espn" and entry["live_player_source"] == "espn"
+    assert entry["live_fetched_at"] == later["fetched_at"]
+    assert not [key for key in entry if "sofascore" in key]
 
 
-def test_stale_fast_data_yields_to_sofascore(monkeypatch):
+def test_a_feed_that_did_not_answer_for_a_field_leaves_the_last_good(monkeypatch):
     monkeypatch.setattr(lm, "_send_live_event_notifications", lambda *a, **k: None)
     entry = {"status": "first_half"}
-    lm._apply_live_data("m", entry, _espn(at=datetime.now(timezone.utc) - timedelta(seconds=lm.FAST_FRESH_S + 5)), fast=True)
-    lm._apply_live_data("m", entry, _sofa())
-    assert entry["live_events"][0]["player"] == "X (sofa)"
-    assert entry["live_source"] == "sofascore"
+    lm._apply_live_data("m", entry, _espn(), fast=True)
+    refused = _espn()
+    refused.update(events=[], statistics={}, fetched={"events": False, "statistics": False, "player_stats": False})
+    lm._apply_live_data("m", entry, refused)
+    assert entry["live_events"][0]["player"] == "X" and entry["live_stats"]["shots"]["home"] == 5
 
 
 def test_refresh_live_fast_touches_only_matches_on_the_pitch(monkeypatch):
@@ -166,7 +167,7 @@ def test_goal_ping_mode_reads_state_and_defaults_to_serie_a(monkeypatch):
     assert lm._goal_ping_mode() == "serie_a"
 
 
-def test_fast_espn_roster_fills_player_stats_when_sofascore_is_absent(monkeypatch):
+def test_fast_espn_roster_fills_player_stats(monkeypatch):
     monkeypatch.setattr(lm, "_send_live_event_notifications", lambda *a, **k: None)
     entry = {"status": "first_half"}
     data = _espn()
@@ -174,19 +175,6 @@ def test_fast_espn_roster_fills_player_stats_when_sofascore_is_absent(monkeypatc
     data["fetched"]["player_stats"] = True
     lm._apply_live_data("m", entry, data, fast=True)
     assert entry["live_player_stats"]["home"][0]["shots"] == 2 and entry["live_player_source"] == "espn"
-
-
-def test_fresh_sofascore_player_stats_are_not_replaced_by_the_fast_roster(monkeypatch):
-    monkeypatch.setattr(lm, "_send_live_event_notifications", lambda *a, **k: None)
-    entry = {"status": "first_half"}
-    sofa = _sofa()
-    sofa["fetched_at"] = datetime.now(timezone.utc).isoformat()
-    lm._apply_live_data("m", entry, sofa)
-    data = _espn()
-    data["player_stats"] = {"home": [{"name": "A", "shots": 2}], "away": []}
-    data["fetched"]["player_stats"] = True
-    lm._apply_live_data("m", entry, data, fast=True)
-    assert entry["live_player_stats"] == {"home": [{"name": "X"}]} and entry["live_player_source"] == "sofascore"
 
 
 def test_snapshot_takes_the_espn_clock_and_score_while_fresh():

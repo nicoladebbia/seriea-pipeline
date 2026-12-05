@@ -1665,7 +1665,6 @@ def test_a_lean_live_poll_reads_espn_and_buys_nothing(monkeypatch):
     import scripts.data.live_espn as live_espn
     import scripts.data.live_monitor as live_monitor
     import scripts.data.live_reconciliation as reconciliation
-    import scripts.data.live_sofascore as live_sofascore
     import scripts.pipeline.notify as notify
 
     board = json.loads((ROOT / "tests" / "fixtures" / "espn" / "scoreboard_ita1_2026-09-05.json").read_text())
@@ -1690,7 +1689,7 @@ def test_a_lean_live_poll_reads_espn_and_buys_nothing(monkeypatch):
     monkeypatch.setattr(live_monitor, "_load_active_bets", lambda: [])
     monkeypatch.setattr(live_monitor, "_get_bet_context", lambda *a, **k: {"has_bets": False, "bets": []})
     monkeypatch.setattr(live_monitor, "_goal_ping_mode", lambda: "bets")
-    monkeypatch.setattr(live_sofascore, "fetch_live_data_for_matches", lambda keys: {})
+    monkeypatch.setattr(live_espn, "fetch_live_data_for_matches", lambda keys: {})
     monkeypatch.setattr(reconciliation, "reconcile_all_matches", lambda matchday: 0)
     monkeypatch.setattr(notify, "notify_full_time", lambda **kw: {})
 

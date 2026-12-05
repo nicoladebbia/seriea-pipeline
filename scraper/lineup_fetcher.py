@@ -4,9 +4,13 @@
 Fetches real confirmed starting XIs ~60-90 minutes before kickoff.
 
 Sources (tried in order):
-  1. Sofascore (primary — free, no key, uses existing infra)
-  2. football-data.org (backup — free key from football-data.org/client/register)
+  1. ESPN (free, no key: the one source that carries the sheet from this machine)
+  2. football-data.org (needs FOOTBALLDATA_KEY; the free tier has no lineup field)
   3. API-Football (legacy — free tier only covers 2022-2024)
+
+Sofascore was the first link until 2026-12-05. It refuses this machine, and
+since the rebuild every match id on file is ESPN's: the request it made on
+every run was for another match's sheet.
 
 Environment variables:
   FOOTBALLDATA_KEY  — football-data.org API key (optional, backup)
@@ -92,14 +96,6 @@ def lineup_chain_reason(chain: Dict[str, dict]) -> str:
     Telegram next to 'formazioni non disponibili', so the reader knows whether
     to wait (a transient) or act (a missing key, a dead plan)."""
     parts = []
-    ss = chain.get("sofascore") or {}
-    st = ss.get("last_failure_status")
-    if ss.get("error"):
-        parts.append(f"Sofascore: errore ({ss['error'][:60]})")
-    elif st:
-        parts.append(f"Sofascore: HTTP {st}" + (" (challenge/ban)" if st == 403 else ""))
-    elif not ss.get("n"):
-        parts.append("Sofascore: nessuna formazione pubblicata")
     es = chain.get("espn") or {}
     if es.get("error"):
         parts.append(f"ESPN: errore ({es['error'][:60]})")
@@ -452,10 +448,9 @@ def fetch_and_save_lineups(odds_data: Dict = None,
     """Main entry point: fetch lineups via multi-source cascade and save.
 
     Cascade order:
-      1. Sofascore (primary — free, no key, uses curl_cffi infra)
-      2. ESPN (free, no key — the backup that actually carries XIs; 2026-09-05)
-      3. football-data.org (needs FOOTBALLDATA_KEY; the FREE tier has NO lineup field)
-      4. API-Football (legacy — needs APIFOOTBALL_KEY, free plan only 2022-2024)
+      1. ESPN (free, no key)
+      2. football-data.org (needs FOOTBALLDATA_KEY; the FREE tier has NO lineup field)
+      3. API-Football (legacy — needs APIFOOTBALL_KEY, free plan only 2022-2024)
 
     Args:
         odds_data: Odds data dict (matches with commence_time).
@@ -496,38 +491,20 @@ def fetch_and_save_lineups(odds_data: Dict = None,
     _t0 = _time.monotonic()
     # Why each source did or did not deliver — written to LINEUP_CHAIN_FILE every
     # run so the scheduler (which runs this in a subprocess and captures its
-    # output) can say WHY a match has no team sheet. On 2026-09-05 all three
-    # sources were dead (Sofascore 403 challenge, no FOOTBALLDATA_KEY, API-Football
-    # free plan without the season) and the only trace was "Lineup NOT confirmed".
-    chain: Dict[str, dict] = {"sofascore": {}, "espn": {}, "football_data": {}, "api_football": {}}
+    # output) can say WHY a match has no team sheet. On 2026-09-05 every source
+    # was dead (Sofascore 403 challenge, no FOOTBALLDATA_KEY, API-Football free
+    # plan without the season) and the only trace was "Lineup NOT confirmed".
+    chain: Dict[str, dict] = {"espn": {}, "football_data": {}, "api_football": {}}
 
     def _remaining() -> float:
         return max(0.0, deadline_sec - (_time.monotonic() - _t0)) if deadline_sec else 0.0
 
-    # ── Source 1: Sofascore (primary) ──────────────────────────────────
-    try:
-        from scraper.sofascore_lineups import fetch_all_lineups as ss_fetch
-        # Leave ~30s of the budget for the fallback sources
-        ss_budget = max(30.0, deadline_sec - 30.0) if deadline_sec else 0.0
-        ss_result = ss_fetch(odds_data, deadline_sec=ss_budget)
-        if ss_result:
-            confirmed.update(ss_result)
-            log.info("Sofascore: %d confirmed lineups", len(ss_result))
-        try:
-            from scraper import sofascore_events as _ss_events
-            chain["sofascore"] = {"n": len(ss_result or {}),
-                                  "last_failure_status": getattr(_ss_events, "_LAST_FAILURE_STATUS", None)}
-        except Exception:  # noqa: BLE001 - diagnostics only
-            chain["sofascore"] = {"n": len(ss_result or {})}
-    except Exception as e:
-        log.warning("Sofascore lineup fetch failed: %s", e)
-        chain["sofascore"] = {"n": 0, "error": str(e)[:200]}
-
-    # ── Source 2: ESPN (key-free, the only backup that actually carries XIs) ──
+    # ── Source 1: ESPN (key-free, the one source that carries the sheet) ──
     try:
         from scraper.espn_lineups import fetch_lineups_espn
-        remaining_for_espn = {k: v for k, v in odds_data.items() if k not in confirmed}
-        es_result = fetch_lineups_espn(remaining_for_espn, deadline_sec=_remaining()) if remaining_for_espn else {}
+        # Leave ~30s of the budget for the sources behind it
+        espn_budget = max(30.0, deadline_sec - 30.0) if deadline_sec else 0.0
+        es_result = fetch_lineups_espn(odds_data, deadline_sec=espn_budget)
         chain["espn"] = {"n": len(es_result or {})}
         if es_result:
             confirmed.update(es_result)
@@ -536,19 +513,35 @@ def fetch_and_save_lineups(odds_data: Dict = None,
         log.warning("ESPN lineup fetch failed: %s", e)
         chain["espn"] = {"n": 0, "error": str(e)[:200]}
 
-    # ── Source 3: football-data.org (backup for missed matches) ───────
+    # ── Source 2: football-data.org (backup for missed matches) ───────
+    # Asked only for a match inside the lineup window that has no sheet yet:
+    # until 2026-12-05 it was asked on every run, whatever the first source
+    # had delivered (an empty dict means "every match" to that fetcher).
+    from scripts.utils.match_timing import classify_match_window
+
+    def _still_missing() -> Dict:
+        return {
+            k: v for k, v in odds_data.items()
+            if k not in confirmed
+            and (v or {}).get("commence_time")
+            and classify_match_window(v["commence_time"]) in ("imminent", "approaching")
+        }
+
     try:
+        chain["football_data"] = {"key_set": bool(os.environ.get("FOOTBALLDATA_KEY"))}
+        missing = _still_missing()
+        if not missing:
+            raise LookupError("no match in the lineup window without a sheet")
         if deadline_sec and _remaining() < 10:
             raise TimeoutError(f"budget spent ({deadline_sec:.0f}s) — skipping backup source")
         from scraper.footballdata_lineups import fetch_lineups_footballdata as fd_fetch
-        chain["football_data"] = {"key_set": bool(os.environ.get("FOOTBALLDATA_KEY"))}
-        fd_result = fd_fetch(odds_data, deadline_sec=_remaining())
+        fd_result = fd_fetch(missing, deadline_sec=_remaining())
         chain["football_data"]["n"] = len(fd_result or {})
         from scraper import footballdata_lineups as _fd_mod
         if getattr(_fd_mod, "NO_LINEUP_FIELD_SEEN", False):
             chain["football_data"]["no_lineup_field"] = True
         if fd_result:
-            # Only add matches not already confirmed by Sofascore
+            # Only add matches the source before it did not confirm
             added = 0
             for match_key, lineup in fd_result.items():
                 if match_key not in confirmed:
@@ -556,11 +549,13 @@ def fetch_and_save_lineups(odds_data: Dict = None,
                     added += 1
             if added:
                 log.info("football-data.org: added %d lineups (backup)", added)
+    except LookupError as e:
+        chain["football_data"]["skipped"] = str(e)
     except Exception as e:
         log.warning("football-data.org lineup fetch failed: %s", e)
         chain["football_data"]["error"] = str(e)[:200]
 
-    # ── Source 4: API-Football (legacy fallback) ──────────────────────
+    # ── Source 3: API-Football (legacy fallback) ──────────────────────
     # Only try if we still have missing matches, budget remains and the key exists
     fetcher = LineupFetcher()
     chain["api_football"] = {"key_set": fetcher.available}

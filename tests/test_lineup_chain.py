@@ -9,20 +9,25 @@ contained a player who was not in the squad.
 
 import json
 import logging
+from pathlib import Path
 
 import scraper.lineup_fetcher as lf
 
 
+def _in_the_window(monkeypatch):
+    """The chain asks a backup source only for a match inside the lineup window."""
+    import scripts.utils.match_timing as mt
+
+    monkeypatch.setattr(mt, "classify_match_window", lambda ct, now=None: "imminent")
+
+
 def test_chain_status_names_every_dead_source(tmp_path, monkeypatch, caplog):
+    import scraper.espn_lineups as es
     import scraper.footballdata_lineups as fd
-    import scraper.sofascore_events as ss_events
-    import scraper.sofascore_lineups as ss
 
     monkeypatch.setattr(lf, "LINEUP_CHAIN_FILE", tmp_path / "lineup_chain_status.json")
     monkeypatch.setattr(lf, "DATA_DIR", tmp_path)
-    import scraper.espn_lineups as es
-    monkeypatch.setattr(ss, "fetch_all_lineups", lambda *a, **k: {})
-    monkeypatch.setattr(ss_events, "_LAST_FAILURE_STATUS", 403)
+    _in_the_window(monkeypatch)
     monkeypatch.setattr(es, "fetch_lineups_espn", lambda *a, **k: {})
     monkeypatch.setattr(fd, "fetch_lineups_footballdata", lambda *a, **k: {})
     monkeypatch.delenv("FOOTBALLDATA_KEY", raising=False)
@@ -35,7 +40,8 @@ def test_chain_status_names_every_dead_source(tmp_path, monkeypatch, caplog):
     assert out == {}
     rep = json.loads((tmp_path / "lineup_chain_status.json").read_text())
     assert rep["confirmed"] == [] and rep["n_matches"] == 1
-    assert "Sofascore: HTTP 403" in rep["reason"]
+    assert set(rep["sources"]) == {"espn", "football_data", "api_football"}
+    assert "Sofascore" not in rep["reason"]
     assert "ESPN: XI non ancora pubblicata" in rep["reason"]
     assert "FOOTBALLDATA_KEY non impostata" in rep["reason"]
     assert "APIFOOTBALL_KEY non impostata" in rep["reason"]
@@ -44,51 +50,96 @@ def test_chain_status_names_every_dead_source(tmp_path, monkeypatch, caplog):
 
 
 def test_chain_status_is_clean_when_a_source_delivers(tmp_path, monkeypatch):
-    import scraper.sofascore_lineups as ss
+    import scraper.espn_lineups as es
 
     monkeypatch.setattr(lf, "LINEUP_CHAIN_FILE", tmp_path / "lineup_chain_status.json")
     monkeypatch.setattr(lf, "DATA_DIR", tmp_path)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: None)
+    monkeypatch.delenv("APIFOOTBALL_KEY", raising=False)
     sheet = {"home_team": "Roma", "away_team": "Atalanta", "home_lineup": ["a"] * 11, "away_lineup": ["b"] * 11,
-             "source_api": "sofascore"}
-    monkeypatch.setattr(ss, "fetch_all_lineups", lambda *a, **k: {"Roma vs Atalanta": sheet})
+             "source_api": "espn"}
+    monkeypatch.setattr(es, "fetch_lineups_espn", lambda *a, **k: {"Roma vs Atalanta": sheet})
     out = lf.fetch_and_save_lineups({"Roma vs Atalanta": {"commence_time": "2026-09-05T18:45:00Z"}},
                                     deadline_sec=0)
     assert set(out) == {"Roma vs Atalanta"}
     rep = json.loads((tmp_path / "lineup_chain_status.json").read_text())
     assert rep["reason"] is None and rep["confirmed"] == ["Roma vs Atalanta"]
-    assert rep["sources"]["sofascore"]["n"] == 1
+    assert rep["sources"]["espn"]["n"] == 1
     saved = json.loads((tmp_path / "upcoming" / "confirmed_lineups.json").read_text())
     assert "Roma vs Atalanta" in saved["matches"]
 
 
 def test_reason_reads_the_plan_error_when_the_key_exists():
-    chain = {"sofascore": {"n": 0, "last_failure_status": 403}, "espn": {"n": 0},
+    chain = {"espn": {"n": 0},
              "football_data": {"key_set": True, "n": 0, "no_lineup_field": True},
              "api_football": {"key_set": True, "n": 0,
                               "error": "{'plan': 'Free plans do not have access to this season'}"}}
     r = lf.lineup_chain_reason(chain)
+    assert r.startswith("ESPN: XI non ancora pubblicata")
     assert "football-data.org: piano free senza formazioni" in r
     assert "Free plans do not have access" in r
 
 
-def test_espn_source_takes_the_second_slot_and_wins_over_football_data(tmp_path, monkeypatch):
+def test_the_chain_opens_no_module_that_asks_sofascore():
+    """Sofascore was the first link until 2026-12-05. Every match id on file is
+    ESPN's since the rebuild, so the request it made was for another match's
+    sheet (``/event/401875023/lineups``, an ESPN id), and the refusal parked
+    the shared client for an hour on every run."""
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(lf))
+    imported = {
+        (node.module or "") if isinstance(node, ast.ImportFrom) else alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import | ast.ImportFrom)
+        for alias in node.names
+    } | {
+        f"{node.module}.{alias.name}"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module
+        for alias in node.names
+    }
+    assert not [name for name in imported if name.startswith("scraper.sofascore")]
+    assert not (Path(lf.__file__).parent / "sofascore_lineups.py").exists()
+
+
+def test_espn_is_asked_first_and_a_backup_only_for_what_is_still_missing(tmp_path, monkeypatch):
     import scraper.espn_lineups as es
     import scraper.footballdata_lineups as fd
-    import scraper.sofascore_lineups as ss
 
     monkeypatch.setattr(lf, "LINEUP_CHAIN_FILE", tmp_path / "lineup_chain_status.json")
     monkeypatch.setattr(lf, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(ss, "fetch_all_lineups", lambda *a, **k: {})
+    _in_the_window(monkeypatch)
     sheet = {"home_team": "Roma", "away_team": "Atalanta", "home_lineup": ["a"] * 11, "away_lineup": ["b"] * 11,
              "home_bench": [], "away_bench": [], "source_api": "espn", "lineup_source": "confirmed"}
-    monkeypatch.setattr(es, "fetch_lineups_espn", lambda *a, **k: {"Roma vs Atalanta": sheet})
-    monkeypatch.setattr(fd, "fetch_lineups_footballdata", lambda *a, **k: (_ for _ in ()).throw(AssertionError("fd called")))
+    asked: list[tuple[str, list[str]]] = []
+
+    def espn(odds, **_k):
+        asked.append(("espn", sorted(odds)))
+        return {"Roma vs Atalanta": sheet}
+
+    def football_data(odds, **_k):
+        asked.append(("football_data", sorted(odds)))
+        return {}
+
+    monkeypatch.setattr(es, "fetch_lineups_espn", espn)
+    monkeypatch.setattr(fd, "fetch_lineups_footballdata", football_data)
     monkeypatch.delenv("APIFOOTBALL_KEY", raising=False)
     monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: None)
-    out = lf.fetch_and_save_lineups({"Roma vs Atalanta": {"commence_time": "2026-09-05T18:45:00Z"}}, deadline_sec=0)
+
+    one = {"Roma vs Atalanta": {"commence_time": "2026-09-05T18:45:00Z"}}
+    out = lf.fetch_and_save_lineups(one, deadline_sec=0)
     assert out["Roma vs Atalanta"]["source_api"] == "espn"
+    assert asked == [("espn", ["Roma vs Atalanta"])]          # everything confirmed: the backup is not asked
     rep = json.loads((tmp_path / "lineup_chain_status.json").read_text())
     assert rep["sources"]["espn"]["n"] == 1 and rep["reason"] is None
+    assert "skipped" in rep["sources"]["football_data"]
+
+    asked.clear()
+    two = {**one, "Milan vs Parma": {"commence_time": "2026-09-05T18:45:00Z"}}
+    lf.fetch_and_save_lineups(two, deadline_sec=0)
+    assert asked == [("espn", ["Milan vs Parma", "Roma vs Atalanta"]), ("football_data", ["Milan vs Parma"])]
 
 
 def test_espn_parser_on_the_roma_atalanta_specimen(monkeypatch):
@@ -226,11 +277,9 @@ def _sheet(home: str, away: str) -> dict:
 
 def test_a_later_run_keeps_the_sheet_of_the_match_that_kicked_off_before(tmp_path, monkeypatch):
     import scraper.espn_lineups as es
-    import scraper.sofascore_lineups as ss
 
     monkeypatch.setattr(lf, "LINEUP_CHAIN_FILE", tmp_path / "lineup_chain_status.json")
     monkeypatch.setattr(lf, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(ss, "fetch_all_lineups", lambda *a, **k: {})
     monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: None)
     odds = {"Frosinone vs Inter": {"commence_time": "2026-12-05T17:00:00Z"},
             "Napoli vs Lecce": {"commence_time": "2026-12-05T19:45:00Z"}}

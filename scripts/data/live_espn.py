@@ -11,7 +11,7 @@ target, blocked shots, corners, fouls, saves, tackles, clearances and cards —
 every stat the /live card renders — plus goals, cards and substitutions as
 ``keyEvents``.
 
-Output is in the SAME shape ``scripts.data.live_sofascore`` produces
+Output is in the shape the monitor's ``_apply_live_data`` reads (the one the Sofascore feed had)
 (``events`` newest-first, ``statistics`` keyed ``{"home": v, "away": v}``), so
 ``live_monitor`` and the /live template need no branching. ``player_stats``
 comes from the summary ``rosters`` (shots, on target, goals, assists, fouls
@@ -759,3 +759,43 @@ def fetch_live_data_for_match(home: str, away: str, date: str | None = None) -> 
             "fetched_at": datetime.now(UTC).isoformat(),
         }
     return None
+
+
+# match key -> why this cycle produced nothing (read by live_monitor for the card)
+LAST_ERRORS: dict[str, str] = {}
+
+
+def fetch_live_data_for_matches(match_keys: list[str]) -> dict[str, dict[str, Any]]:
+    """Live data keyed by "Home vs Away", for the monitor's slow cycle.
+
+    A match is in the result only when ESPN answered for it this cycle: the
+    monitor overwrites a match's events and stats only for keys present here,
+    so an omission keeps its last good data instead of blanking it, and
+    ``LAST_ERRORS`` says why.
+
+    Until 2026-12-05 this cycle asked Sofascore first and ESPN second. Since
+    the rebuild every match id on file is ESPN's, so the first request was
+    ``api.sofascore.com/event/<ESPN id>/incidents``: another match or none had
+    Sofascore answered, and from this machine a 403 that parked the client for
+    an hour on every live window.
+    """
+    LAST_ERRORS.clear()
+    out: dict[str, dict[str, Any]] = {}
+    for match_key in match_keys:
+        parts = match_key.split(" vs ", 1)
+        if len(parts) != 2:
+            LAST_ERRORS[match_key] = "not a 'Home vs Away' key"
+            continue
+        try:
+            data = fetch_live_data_for_match(parts[0].strip(), parts[1].strip())
+        except Exception as exc:  # noqa: BLE001 - one bad match must not sink the cycle
+            log.warning("ESPN live fetch failed for %s: %s", match_key, exc)
+            LAST_ERRORS[match_key] = f"ESPN error: {str(exc)[:60]}"
+            continue
+        if data is None:
+            why = "ESPN paused after a refusal" if time.monotonic() < _backoff_until else "ESPN: no such match today"
+            LAST_ERRORS[match_key] = why
+            log.warning("No live data for %s this cycle (%s): keeping the last good", match_key, why)
+            continue
+        out[match_key] = data
+    return out

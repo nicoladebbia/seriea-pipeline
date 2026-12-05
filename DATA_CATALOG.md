@@ -5913,10 +5913,11 @@ These dirs contain many files (often one per match, day, or experiment). Summari
   paper journal `data/betting/inplay_journal.json`, verdict `data/models/inplay/backtest.json`
   — read it, never quote it), and `live_fetch_error` (present only when NO source answered; the
   previous cycle's events/stats are kept, never blanked). Writer:
-  `scripts/data/live_monitor.poll_once` via `live_sofascore.fetch_live_data_for_matches`
-  (Sofascore first, `live_espn` fallback, 10-min 403 breaker). A field is overwritten only
-  when its source answered that cycle (`fetched` flags), so a 403 on `/statistics` cannot
-  blank good stats. Reader: `/api/live` (pass-through), `/live` card, `prop_tracker`,
+  `scripts/data/live_monitor.poll_once` via `live_espn.fetch_live_data_for_matches`
+  (ESPN only since 2026-12-05: the Sofascore leg asked with ESPN's match id and is deleted;
+  the fast tick reads the same feed). A field is overwritten only when the feed answered
+  for it that cycle (`fetched` flags), so a refused request cannot blank good stats;
+  `live_source` / `live_fetched_at` say which feed and when. Reader: `/api/live` (pass-through), `/live` card, `prop_tracker`,
   `substitution_tracker`, `live_reconciliation`.
 
 ---

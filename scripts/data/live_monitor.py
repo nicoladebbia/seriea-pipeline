@@ -805,7 +805,7 @@ def live_pings_allowed(mode: str, match_key: str, match_data: Dict | None,
 
 def _send_live_event_notifications(match_key: str, match_data: Dict,
                                     old_events: List, new_events: List):
-    """Compare old vs new Sofascore events and send coaching-style notifications."""
+    """Compare old vs new feed events and send coaching-style notifications."""
     try:
         from scripts.pipeline.notify import (PRIORITY_URGENT, notify,
                                              notify_goal)
@@ -951,46 +951,18 @@ def _send_live_event_notifications(match_key: str, match_data: Dict,
 # ─── Core Poll Logic ──────────────────────────────────────────────────────────
 
 LIVE_STATUSES = ("first_half", "half_time", "second_half")
-# How long an ESPN fast-loop write counts as "fresh": while it is, the slow
-# Sofascore cycle leaves events/stats alone (no source flicker every minute)
-# and only contributes what ESPN cannot — per-player stats.
-FAST_FRESH_S = 60
-
-
-def _stamp_age_s(stamp: str | None) -> float:
-    if not stamp:
-        return float("inf")
-    try:
-        return (datetime.now(UTC) - datetime.fromisoformat(stamp)).total_seconds()
-    except (TypeError, ValueError):
-        return float("inf")
-
-
-def _fast_is_fresh(entry: Dict, now: datetime | None = None) -> bool:
-    stamp = entry.get("live_fast_at")
-    if not stamp:
-        return False
-    try:
-        age = ((now or datetime.now(UTC)) - datetime.fromisoformat(stamp)).total_seconds()
-    except (TypeError, ValueError):
-        return False
-    return 0 <= age < FAST_FRESH_S
 
 
 def _apply_live_data(mk: str, entry: Dict, live_data: Dict, fast: bool = False) -> None:
-    """Merge one source's payload into a matchday entry and fire event pings.
+    """Merge one feed payload into a matchday entry and fire event pings.
 
-    A field is overwritten only when its source ANSWERED this cycle (legacy
-    payloads without flags count as answered): a 403 on one endpoint must not
-    blank last good data. On the slow cycle, a Sofascore payload does not
-    overwrite events/stats that the fast ESPN loop refreshed within
-    FAST_FRESH_S — it only adds player stats.
+    A field is overwritten only when the feed ANSWERED for it this cycle (a
+    payload without flags counts as answered): a refused request must not
+    blank last good data. Both the fast tick and the slow cycle read ESPN
+    (``live_espn``); the Sofascore leg and its precedence rules are gone.
     """
     flags = dict(live_data.get("fetched") or {"events": True, "statistics": True, "player_stats": True})
-    source = live_data.get("source", "sofascore")
-    if not fast and source != "espn" and _fast_is_fresh(entry):
-        flags["events"] = False
-        flags["statistics"] = False
+    source = live_data.get("source", "espn")
     old_events = entry.get("live_events", [])
     new_events = live_data.get("events", []) if flags.get("events") else old_events
     if flags.get("events"):
@@ -998,16 +970,8 @@ def _apply_live_data(mk: str, entry: Dict, live_data: Dict, fast: bool = False) 
     if flags.get("statistics"):
         entry["live_stats"] = live_data.get("statistics", {})
     if flags.get("player_stats"):
-        # Sofascore's per-player stats are richer (minutes, passes, tackles,
-        # rating); while a Sofascore read is recent the fast ESPN roster does
-        # not replace it. When Sofascore is blocked, ESPN's roster is the data.
-        sofa_fresh = (entry.get("live_player_source") == "sofascore"
-                      and _stamp_age_s(entry.get("sofascore_fetched_at")) < 180)
-        if not (fast and source == "espn" and sofa_fresh):
-            entry["live_player_stats"] = live_data.get("player_stats", {})
-            entry["live_player_source"] = source
-    if live_data.get("sofascore_id"):
-        entry["sofascore_id"] = live_data["sofascore_id"]
+        entry["live_player_stats"] = live_data.get("player_stats", {})
+        entry["live_player_source"] = source
     if fast:
         entry["live_fast_at"] = live_data.get("fetched_at", "")
         if live_data.get("score") is not None:
@@ -1026,7 +990,7 @@ def _apply_live_data(mk: str, entry: Dict, live_data: Dict, fast: bool = False) 
         elif live_data.get("clock") == "HT" and entry.get("status") in ("first_half", "second_half"):
             entry["status"] = "half_time"
     elif flags.get("events") or flags.get("statistics"):
-        entry["sofascore_fetched_at"] = live_data.get("fetched_at", "")
+        entry["live_fetched_at"] = live_data.get("fetched_at", "")
         entry["live_source"] = source
     entry.pop("live_fetch_error", None)
 
@@ -1039,8 +1003,8 @@ PLAYER_BACKFILL_TRIES = 3
 
 def backfill_completed_players(matchday: Dict) -> int:
     """One ESPN roster read for every completed match that has no per-player
-    stats (a match that finished before the fast tick could read it, or with
-    Sofascore blocked all evening). Writes player stats ONLY — never events,
+    stats (a match that finished before the fast tick could read it). Writes
+    player stats ONLY — never events,
     so no goal ping can re-fire for a finished match. Returns entries filled.
     """
     from scripts.data import live_espn
@@ -1117,8 +1081,7 @@ def _status_after_poll(prev_status: str, polled_status: str) -> str:
 def refresh_live_fast() -> Dict:
     """The fast live tick: ESPN events + stats + score for every match on the pitch.
 
-    Costs no Odds API credits and never touches Sofascore (a 5s loop there is
-    how the June ban was earned). Runs on the auto-poll thread between two
+    Costs no Odds API credits. Runs on the auto-poll thread between two
     Odds API polls, so it never races poll_once on the matchday file.
     """
     from scripts.data import live_espn
@@ -1150,10 +1113,10 @@ def refresh_live_fast() -> Dict:
 
 
 def poll_once() -> Dict:
-    """Execute one poll cycle: fetch scores + odds + Sofascore events/stats.
+    """Execute one poll cycle: fetch scores + odds + ESPN events/stats.
 
     Full profile: 2 Odds API calls per league with a match in play
-    (LIVE_SCORES_COST + LIVE_ODDS_COST credits) + 2 Sofascore calls per live match.
+    (LIVE_SCORES_COST + LIVE_ODDS_COST credits) + one ESPN summary per live match.
     Lean profile: no Odds API call and no key needed — scores from ESPN, no
     in-play prices; the summary carries `live_prices: False` and the reason.
     Returns summary dict.
@@ -1384,7 +1347,7 @@ def poll_once() -> Dict:
     live_count = 0
     completed_count = 0
     summary_lines = []
-    live_match_keys = []  # track which matches are live for Sofascore fetch
+    live_match_keys = []  # the matches on the pitch, for the events/stats fetch
 
     for event in scores_data:
         home = event.get("home_team", "")
@@ -1510,11 +1473,11 @@ def poll_once() -> Dict:
                 log.warning("in-play pricing failed for %s: %s", mk, exc)
 
         # ── Score-change goal alert (Odds-API-only fallback) ──
-        # When Sofascore is blocked we don't know who scored, but we DO know
-        # the score changed (Odds API /scores/ endpoint gives home_score and
-        # away_score). Send a basic "Pisa score!" notification with team name
-        # only — the rich Sofascore-based notification adds player+minute and
-        # supersedes this when Sofascore comes back.
+        # With no events from the feed we don't know who scored, but we DO know
+        # the score changed (the scores source gives home_score and away_score).
+        # Send a basic "Pisa score!" notification with the team name only; the
+        # event-based notification adds player and minute and owns the ping
+        # whenever the feed has events.
         if status in ("first_half", "second_half", "extra_time", "live"):
             prev_h = match_entry.get("_last_home_score")
             prev_a = match_entry.get("_last_away_score")
@@ -1525,7 +1488,7 @@ def poll_once() -> Dict:
                 if home_score > prev_h or away_score > prev_a:
                     scoring_team = home if home_score > prev_h else away
                     # Bet-games only (2026-08-31): fires ONLY when a journal
-                    # bet rides on this match, and ONLY while Sofascore events
+                    # bet rides on this match, and ONLY while the feed's events
                     # are absent (the rich path owns the ping otherwise).
                     bet_ctx = _get_bet_context(mk, home_score, away_score, minute)
                     if (bet_ctx and bet_ctx.get("has_bets")
@@ -1558,7 +1521,7 @@ def poll_once() -> Dict:
                         except Exception as e:
                             log.debug("Score-change goal alert failed: %s", e)
                     else:
-                        log.info("Goal on %s (%d-%d) — no bets or Sofascore owns it, alert suppressed",
+                        log.info("Goal on %s (%d-%d) — no bets or the event feed owns it, alert suppressed",
                                  mk, home_score, away_score)
         # Update score baseline for next tick
         match_entry["_last_home_score"] = home_score
@@ -1625,22 +1588,21 @@ def poll_once() -> Dict:
             f"  [{status_icon} {min_str:>4}] {mk}: {home_score}-{away_score}  {odds_str}{totals_str}{spreads_str}{shift_str}"
         )
 
-    # ── Sofascore: Fetch rich live data (events, stats) for live matches ──
+    # ── Events, team stats and player stats of the matches on the pitch (ESPN) ──
     if live_match_keys:
         try:
-            from scripts.data.live_sofascore import LAST_ERRORS, fetch_live_data_for_matches
-            ss_data = fetch_live_data_for_matches(live_match_keys)
-            for mk, live_data in ss_data.items():
+            from scripts.data import live_espn
+            feed_data = live_espn.fetch_live_data_for_matches(live_match_keys)
+            for mk, live_data in feed_data.items():
                 if mk in matchday["matches"]:
                     _apply_live_data(mk, matchday["matches"][mk], live_data)
-            for mk, why in LAST_ERRORS.items():
+            for mk, why in live_espn.LAST_ERRORS.items():
                 if mk in matchday["matches"]:
                     matchday["matches"][mk]["live_fetch_error"] = why
-            if ss_data:
-                sources = sorted({d.get("source", "sofascore") for d in ss_data.values()})
-                log.info("Live data for %d/%d match(es) via %s", len(ss_data), len(live_match_keys), "+".join(sources))
+            if feed_data:
+                log.info("Live data for %d/%d match(es) via ESPN", len(feed_data), len(live_match_keys))
         except Exception as e:
-            log.warning("Sofascore live data fetch failed: %s", e)
+            log.warning("Live data fetch failed: %s", e)
 
     # ── Full-time notifications for completed matches ──
     for mk, mdata in matchday.get("matches", {}).items():

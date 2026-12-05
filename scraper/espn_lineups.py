@@ -1,11 +1,12 @@
-"""ESPN confirmed lineups for club leagues (backup lineup source, no key).
+"""ESPN confirmed lineups for club leagues (the first lineup source, no key).
 
-Second link in the lineup chain (scraper/lineup_fetcher.py): Sofascore first,
-then ESPN, then football-data.org, then API-Football. Built 2026-09-05 when the
-first link answered 403 "challenge" on every endpoint from this network and the
+First link in the lineup chain (scraper/lineup_fetcher.py), ahead of
+football-data.org and API-Football. Built 2026-09-05 as the backup when
+Sofascore answered 403 "challenge" on every endpoint from this network and the
 two paid-tier backups turned out structurally dead (football-data.org's free
 tier carries no lineup field at all; API-Football's free plan refuses the
-season). The same ESPN JSON already backs the World Cup page
+season); first since 2026-12-05, when the Sofascore link was removed. The same
+ESPN JSON already backs the World Cup page
 (scripts/worldcup/sofascore_fetch._espn_lineups): `summary?event=<id>` carries
 `rosters[*].roster[*]` with `starter` flags, `formation`, and the bench, and
 ESPN fills it only once the official XI drops (~1h pre-kickoff, verified
