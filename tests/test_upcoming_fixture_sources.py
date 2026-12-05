@@ -327,7 +327,7 @@ def _matches_parquet(tmp_path, dates):
 def _model_dir(tmp_path, mtime):
     md = tmp_path / "models" / "universal"
     md.mkdir(parents=True, exist_ok=True)
-    f = md / "catboost_latest.cbm"
+    f = md / "catboost_no_odds.cbm"
     f.write_bytes(b"x")
     import os
 
@@ -341,7 +341,7 @@ def _freshness(tmp_path, monkeypatch, match_dates, model_mtime):
     _matches_parquet(tmp_path, match_dates)
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
     monkeypatch.setattr(hc, "MODELS_DIR", _model_dir(tmp_path, model_mtime))
-    return hc.check_model_freshness()["catboost_latest"]
+    return hc.check_model_freshness()["catboost_no_odds"]
 
 
 def test_an_old_model_with_no_new_results_is_not_stale(tmp_path, monkeypatch):
@@ -386,7 +386,7 @@ def test_an_unmeasurable_model_fails_loud_not_quiet(tmp_path, monkeypatch):
     trained = datetime(2026, 6, 1, tzinfo=timezone.utc)
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)          # no parsed/matches.parquet
     monkeypatch.setattr(hc, "MODELS_DIR", _model_dir(tmp_path, trained.timestamp()))
-    got = hc.check_model_freshness()["catboost_latest"]
+    got = hc.check_model_freshness()["catboost_no_odds"]
     assert got["status"] == "STALE"
     assert "unseen_matches" not in got
 
@@ -408,7 +408,7 @@ def test_a_corrupt_matches_parquet_does_not_crash_the_monitor(tmp_path, monkeypa
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
     monkeypatch.setattr(hc, "MODELS_DIR", _model_dir(tmp_path, trained.timestamp()))
 
-    got = hc.check_model_freshness()["catboost_latest"]
+    got = hc.check_model_freshness()["catboost_no_odds"]
     assert got["status"] == "STALE"
     assert "unseen_matches" not in got
 
@@ -438,7 +438,7 @@ def test_the_training_instant_is_read_as_utc_not_local_time(tmp_path, monkeypatc
         monkeypatch.setattr(
             hc, "MODELS_DIR", _model_dir(tmp_path, trained.timestamp())
         )
-        got = hc.check_model_freshness()["catboost_latest"]
+        got = hc.check_model_freshness()["catboost_no_odds"]
     finally:
         if old_tz is None:
             os.environ.pop("TZ", None)

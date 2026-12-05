@@ -158,8 +158,8 @@ def check_data_freshness() -> Dict:
     return checks
 
 
-def _labeled_matches_since_model() -> Dict[str, int | None]:
-    """How many matches with a RESULT postdate each model's training run.
+def _labeled_matches_since_model(models: Dict[str, Path]) -> Dict[str, int | None]:
+    """How many matches with a RESULT postdate each monitored model's training run.
 
     Uses the model file's mtime as the training instant — the same signal the
     age check already trusts, and the only one available: six of the seven
@@ -180,15 +180,13 @@ def _labeled_matches_since_model() -> Dict[str, int | None]:
       catalogue; convert with an explicit ``timezone.utc`` and keep BOTH sides
       naive-UTC. Do not make one of them aware without doing the other.
 
-    The count is deliberately league-agnostic: these are the ``universal``
-    models, trained across Serie A and the Premier League together (roughly
-    7,990 / 7,909 rows), so a matchweek of either league is genuinely unseen
-    training data for them.
+    ``models`` is name -> file, the same mapping the caller reports on: the
+    O/U models live in a subfolder, so a scan of one directory misses the
+    models that place bets.
     """
     import pandas as pd  # local, matching this module's lazy-import convention
 
     out: Dict[str, int | None] = {}
-    universal_dir = MODELS_DIR / "universal"
     matches_path = DATA_DIR / "parsed" / "matches.parquet"
     if not matches_path.exists():
         return out
@@ -206,9 +204,7 @@ def _labeled_matches_since_model() -> Dict[str, int | None]:
         # unreadable parquet fails loud instead of passing silently as healthy.
         return out
 
-    for path in universal_dir.glob("*"):
-        if not path.is_file():
-            continue
+    for name, path in models.items():
         try:
             trained_on = pd.Timestamp(
                 datetime.fromtimestamp(path.stat().st_mtime, UTC)
@@ -216,8 +212,25 @@ def _labeled_matches_since_model() -> Dict[str, int | None]:
             ).normalize()
         except OSError:
             continue
-        out[path.stem] = int((played["match_date"] > trained_on).sum())
+        out[name] = int((played["match_date"] > trained_on).sum())
     return out
+
+
+def _active_models() -> Dict[str, Path]:
+    """The models the 2026-12 rebuild trains and serving loads
+    (weekly_retrain._retrain_auxiliary_models). The O/U pair comes first: they
+    are the only models behind a bet. The pre-rebuild list also named
+    catboost_latest / lightgbm_latest / xgboost_latest, which nothing trains or
+    loads any more: three CRITICALs on every cycle."""
+    universal_dir = MODELS_DIR / "universal"
+    return {
+        "ou_1_5": universal_dir / "over_under" / "ou_1_5_catboost_latest.cbm",
+        "ou_2_5": universal_dir / "over_under" / "ou_2_5_catboost_latest.cbm",
+        "catboost_no_odds": universal_dir / "catboost_no_odds.cbm",
+        "xg_home": universal_dir / "xg_home.cbm",
+        "xg_away": universal_dir / "xg_away.cbm",
+        "draw_detector": universal_dir / "draw_detector.cbm",
+    }
 
 
 def check_model_freshness() -> Dict:
@@ -227,21 +240,8 @@ def check_model_freshness() -> Dict:
     Stale artifacts live in data/models/archive/ and are not monitored.
     """
     checks = {}
-
-    universal_dir = MODELS_DIR / "universal"
-
-    # Active production models — these are the only ones that matter
-    active_models = {
-        "catboost_no_odds": universal_dir / "catboost_no_odds.cbm",
-        "catboost_latest": universal_dir / "catboost_latest.cbm",
-        "xg_home": universal_dir / "xg_home.cbm",
-        "xg_away": universal_dir / "xg_away.cbm",
-        "draw_detector": universal_dir / "draw_detector.cbm",
-        "lightgbm_latest": universal_dir / "lightgbm_latest.txt",
-        "xgboost_latest": universal_dir / "xgboost_latest.json",
-    }
-
-    unseen = _labeled_matches_since_model()
+    active_models = _active_models()
+    unseen = _labeled_matches_since_model(active_models)
 
     for name, path in active_models.items():
         age_hours, age_str = _file_age(path)
@@ -861,8 +861,11 @@ def check_silent_failures() -> Dict:
         try:
             import pandas as pd
             m = pd.read_parquet(matches_path)
-            m["match_date"] = pd.to_datetime(m["match_date"], errors="coerce")
-            now = now_utc()
+            # match_date is a naive date (midnight); the clock is aware. Compare
+            # naive-UTC to naive-UTC, and give a match its own day plus the
+            # overnight ingest before calling it unresulted.
+            m["match_date"] = pd.to_datetime(m["match_date"], errors="coerce", utc=True).dt.tz_localize(None)
+            now = pd.Timestamp(now_utc().replace(tzinfo=None)) - pd.Timedelta(hours=36)
             issues = []
             status = "OK"
             detail = {}
@@ -1626,6 +1629,100 @@ def check_feature_model_alignment() -> Dict:
     return result
 
 
+SERVED_INPUT_TRAIN_FILL = 0.5   # "filled in training": at least half of the recent played rows
+SERVED_INPUT_SEASONS = 2        # recent played seasons the training fill is read from
+SERVED_CONSTANT_MIN_ROWS = 8    # fewer served fixtures than this cannot show "always the same value"
+SERVED_CONSTANT_RARE = 0.05     # ...and the value must be this rare among the played rows
+
+
+def check_served_inputs(models: Dict[str, Path] | None = None, feature_names=None) -> Dict:
+    """Does any model read an input the served fixture rows never carry?
+
+    The models are served ``upcoming_features_<league>.parquet`` (the feature
+    pipeline run on unplayed matches). An input filled on played rows and
+    empty on every served row is a model reading a value it will not see
+    again: found three times in the 2026-12 rebuild (shot families, the xG
+    regressors reading prices, a draw detector on 100 odds columns fed zeros),
+    each time by hand. Per model: the inputs whose fill is 0 on the served rows
+    and >= SERVED_INPUT_TRAIN_FILL on the newest played seasons, and the inputs
+    the served file lacks while the training frame has them. An input in
+    neither file is computed by the engine at prediction time and is not this
+    check's business. ``feature_names(path) -> list`` reads a model's own list
+    (the .cbm, not a metadata file that can drift from it).
+
+    The same thing in disguise: an input that is one value on every served row
+    while that value is rare among the played rows. ``market_elo_disagreement``
+    was 0.0 on all 19 fixtures (no price: market minus Elo of itself) and never
+    0.0 in training; a filled column passes a fill-rate check.
+    """
+    import pandas as pd
+    import pyarrow.parquet as pq
+
+    served_path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+    train_path = DATA_DIR / "features" / "features_serie_a.parquet"
+    if not served_path.exists() or not train_path.exists():
+        return {"status": "OK", "detail": "no served fixture rows to compare (file not built yet)", "models": {}}
+    if feature_names is None:
+        def feature_names(path: Path) -> list:
+            from catboost import CatBoost
+            model = CatBoost()
+            model.load_model(str(path))
+            return list(model.feature_names_)
+    try:
+        served_cols = set(pq.read_schema(served_path).names)
+        train_cols = set(pq.read_schema(train_path).names)
+        lists = {}
+        for name, path in (models or _active_models()).items():
+            if path.exists():
+                lists[name] = feature_names(path)
+        wanted = sorted({f for names in lists.values() for f in names})
+        served = pd.read_parquet(served_path, columns=[c for c in wanted if c in served_cols])
+        if served.empty:
+            return {"status": "OK", "detail": "no upcoming fixture is being served", "models": {}}
+        train = pd.read_parquet(train_path, columns=["season", "match_date"] + [c for c in wanted if c in train_cols])
+        newest = sorted(train["season"].dropna().unique())[-SERVED_INPUT_SEASONS:]
+        recent = train[train["season"].isin(newest)]
+        train_fill = recent.notna().mean()
+        served_fill = served.notna().mean()
+        frozen = set()
+        if len(served) >= SERVED_CONSTANT_MIN_ROWS:
+            for col in served.columns:
+                values = served[col].dropna().unique()
+                if len(values) != 1 or served[col].isna().any() or col not in recent.columns:
+                    continue
+                played = recent[col].dropna()
+                if not len(played) or float((played == values[0]).mean()) >= SERVED_CONSTANT_RARE:
+                    continue
+                # a league-level input (league_avg_goals) is one value per
+                # matchday by construction: the same on every played row of a date
+                per_day = recent.groupby("match_date")[col].agg(["nunique", "size"])
+                per_day = per_day[per_day["size"] >= 3]
+                if len(per_day) and float((per_day["nunique"] <= 1).mean()) >= 0.9:
+                    continue
+                frozen.add(col)
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"served-input check failed: {type(e).__name__}: {e}", "models": {}}
+    per_model: Dict[str, List[str]] = {}
+    for name, names in lists.items():
+        blank = [
+            f for f in names
+            if f in frozen or (
+                f in train_cols and float(train_fill.get(f, 0.0)) >= SERVED_INPUT_TRAIN_FILL
+                and (f not in served_cols or float(served_fill.get(f, 0.0)) == 0.0))
+        ]
+        if blank:
+            per_model[name] = blank
+    if per_model:
+        parts = [f"{name}: {len(cols)} ({', '.join(cols[:4])}{' ...' if len(cols) > 4 else ''})"
+                 for name, cols in per_model.items()]
+        return {"status": "WARNING", "models": per_model,
+                "detail": "model inputs filled in training and blank (or one fixed value) on every served fixture — "
+                          + "; ".join(parts)
+                          + " — fill them for fixtures or retrain without them (ml.feature_selection.unserved_columns)"}
+    return {"status": "OK", "models": {},
+            "detail": f"every input of {len(lists)} model(s) that is filled in training is carried by the served fixtures"}
+
+
 def check_preseason_coverage() -> Dict:
     """Which clubs will face matchweek 1 with NO pre-season signal.
 
@@ -1763,6 +1860,7 @@ def run_health_check() -> Dict:
         "match_record_completeness": check_match_record_completeness(),
         "log_sizes": check_log_sizes(),
         "feature_model_alignment": check_feature_model_alignment(),
+        "served_inputs": check_served_inputs(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
         "calibration_drift": check_calibration_drift(),
@@ -1860,6 +1958,15 @@ def run_health_check() -> Dict:
     mr = result.get("match_record_completeness", {})
     if mr.get("status") == "WARNING":
         issues.append(("WARNING", f"Match record: {mr.get('detail')}"))
+    # Both were computed and never read: a job that is not installed, or a
+    # dead live loop, left the overall status HEALTHY.
+    jobs = result.get("launchd_plists", {})
+    if jobs.get("status") == "WARNING":
+        fix = f" — fix: {jobs['fix']}" if jobs.get("fix") else ""
+        issues.append(("WARNING", f"Scheduled jobs: {jobs.get('detail')}{fix}"))
+    loop = result.get("live_loop", {})
+    if loop.get("status") in ("WARNING", "CRITICAL"):
+        issues.append((loop["status"], f"Live loop: {loop.get('detail')}"))
 
     disk = result.get("disk_space", {})
     if disk.get("status") == "CRITICAL":
@@ -1884,6 +1991,10 @@ def run_health_check() -> Dict:
             issues.append(("CRITICAL", f"Feature-model mismatch: {iss}"))
         else:
             issues.append(("WARNING", f"Feature-model mismatch: {iss}"))
+
+    si = result.get("served_inputs", {})
+    if si.get("status") == "WARNING":
+        issues.append(("WARNING", f"Served inputs: {si.get('detail')}"))
 
     # Data quality issues
     dq = result.get("data_quality", {})

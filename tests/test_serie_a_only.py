@@ -551,14 +551,12 @@ def _silent_failure_inputs(data_dir: Path) -> None:
             "understat_id": [None, None, 501.0, 502.0],
         }
     ).to_parquet(parsed / "match_id_mapping.parquet")
-    # tz-aware on purpose: the check compares match_date with an aware "now", and
-    # on the naive column the real matches.parquet carries it raises and reports
-    # status ERROR (a separate, pre-existing defect: the check has never run on
-    # real data). The league skip is pinned here for the day that is fixed.
+    # Naive dates, like the real matches.parquet: the check used to compare them
+    # with an aware "now", raise, and report status ERROR on every real run.
     pd.DataFrame(
         {
             "league": ["serie_a", EPL],
-            "match_date": pd.to_datetime(["2026-08-23", "2026-03-22"], utc=True),
+            "match_date": pd.to_datetime(["2026-08-23", "2026-03-22"]),
             "home_score": [2.0, None],
         }
     ).to_parquet(parsed / "matches.parquet")
@@ -797,3 +795,59 @@ def test_the_start_card_offers_the_league_filter_only_when_there_is_a_choice():
     assert "/league" not in tb._handle_start()
     with active_leagues(*BOTH):
         assert "/league" in tb._handle_start()
+
+
+def test_a_match_dated_today_is_not_an_unresulted_past_match(monkeypatch, tmp_path):
+    """match_date is midnight of the match day: a 20:45 kickoff was "past" from
+    00:00 on. The row gets its day and the overnight ingest (36h)."""
+    from scripts.pipeline import health_check as hc
+
+    parsed = tmp_path / "parsed"
+    parsed.mkdir(parents=True)
+    today = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+    pd.DataFrame(
+        {
+            "league": ["serie_a", "serie_a", "serie_a"],
+            "match_date": [today, today - pd.Timedelta(days=1), today - pd.Timedelta(days=3)],
+            "home_score": [None, None, None],
+        }
+    ).to_parquet(parsed / "matches.parquet")
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+
+    results = hc.check_silent_failures()["results_staleness"]
+    assert results["status"] == "WARNING" and results["serie_a_past_unresulted"] == 1
+
+
+def test_a_job_that_is_not_installed_and_a_dead_live_loop_reach_the_issue_list(monkeypatch):
+    """Both checks were computed and never read: the overall status stayed
+    HEALTHY with no job installed and no live loop."""
+    from scripts.pipeline import health_check as hc
+
+    quiet = {"status": "OK"}
+    for name in (
+        "check_data_freshness", "check_data_quality", "check_silent_failures", "check_model_freshness",
+        "check_feature_model_alignment",
+    ):
+        monkeypatch.setattr(hc, name, lambda: {})
+    for name in (
+        "check_disk_space", "check_lineup_sources", "check_player_stats_coverage", "check_picks_journal_activity",
+        "check_referee_coverage", "check_match_record_completeness", "check_log_sizes",
+        "check_model_metadata_consistency", "check_calibration_drift", "check_preseason_coverage",
+        "check_served_inputs",
+    ):
+        monkeypatch.setattr(hc, name, lambda: dict(quiet))
+    monkeypatch.setattr(hc, "check_betting_health", lambda: {"status": "OK", "details": {}})
+    monkeypatch.setattr(hc, "check_system_integrity", lambda: {"imports_ok": True})
+    monkeypatch.setattr(hc, "check_launchd_plists", lambda: dict(quiet))
+    monkeypatch.setattr(hc, "check_live_loop", lambda: dict(quiet))
+    assert hc.run_health_check()["overall_status"] == "HEALTHY"
+
+    monkeypatch.setattr(
+        hc, "check_launchd_plists",
+        lambda: {"status": "WARNING", "detail": "morning: not installed", "fix": "python scripts/utils/install_launchd.py"},
+    )
+    monkeypatch.setattr(hc, "check_live_loop", lambda: {"status": "CRITICAL", "detail": "heartbeat 900s old"})
+    result = hc.run_health_check()
+    assert result["overall_status"] == "CRITICAL"
+    assert ("WARNING", "Scheduled jobs: morning: not installed — fix: python scripts/utils/install_launchd.py") in result["issues"]
+    assert ("CRITICAL", "Live loop: heartbeat 900s old") in result["issues"]
