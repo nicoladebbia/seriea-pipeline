@@ -93,6 +93,9 @@ _BOX_TO_MATCHES = {
     "accuratePasses": "passing_accuracy_count",
     "totalPasses": "passing_accuracy_total",
 }
+# matches.parquet's kickoff_time is football-data.co.uk's ``Time`` column, which
+# is UK time on every imported row; a row appended here is stamped the same way.
+IMPORTER_TZ = "Europe/London"
 # Boxscore stats kept on the index, by side.
 _INDEX_STATS = {
     "possessionPct": "possession",
@@ -282,6 +285,13 @@ def _merge(path: Path, new_rows: list[dict[str, Any]], replaced: set[int], id_ty
     return frame
 
 
+def _usual_group(positions: pd.Series) -> Any:
+    """The group started in most often, oldest start first; a tie goes to the most recent start."""
+    counts = positions.value_counts()
+    tied = set(counts.index[counts == counts.iloc[0]])
+    return next(group for group in reversed(positions.tolist()) if group in tied)
+
+
 def fill_positions(players: pd.DataFrame, lineups: pd.DataFrame) -> None:
     """A substitute is listed as "SUB": give him the group he starts in elsewhere.
 
@@ -291,7 +301,7 @@ def fill_positions(players: pd.DataFrame, lineups: pd.DataFrame) -> None:
     starts = lineups[(lineups["role"] == "starter") & lineups["position"].notna()]
     if starts.empty:
         return
-    usual = starts.sort_values("date").groupby("player_id")["position"].agg(lambda s: s.value_counts().index[0])
+    usual = starts.sort_values("date", kind="stable").groupby("player_id")["position"].agg(_usual_group)
     for frame in (players, lineups):
         if frame.empty or "position" not in frame:
             continue
@@ -518,7 +528,9 @@ def player_directory(players: pd.DataFrame, lineups: pd.DataFrame, root: Path | 
             if col in played:
                 # min_count=1: a player with no xG on record at all stays NaN, never 0
                 career[col] = pd.to_numeric(played[col], errors="coerce").groupby(played["player_id"]).sum(min_count=1)
-        usual = played.dropna(subset=["position"]).groupby("player_id")["position"].agg(lambda s: s.value_counts().index[0])
+        usual = (
+            played.dropna(subset=["position"]).groupby("player_id")["position"].agg(lambda s: s.value_counts().index[0])
+        )
         out = out.join(career, how="left").join(usual.rename("position"), how="left")
     profiles = pd.DataFrame([{"player_id": int(pid), **_profile(int(pid), root)} for pid in out.index])
     out = out.reset_index().merge(profiles, on="player_id", how="left")
@@ -534,6 +546,12 @@ def player_directory(players: pd.DataFrame, lineups: pd.DataFrame, root: Path | 
 
 def update_matches(index: pd.DataFrame, shots_ready: bool, path: Path | None = None) -> dict[str, Any]:
     """Fill ``matches.parquet`` from the index: NaN cells only, new rows for unpublished matches.
+
+    A row this module appended itself (``data_source`` "espn") has no other
+    owner, so it follows the index: every cell ESPN supplies is set to what the
+    index says now, and a corrected summary corrects the row like it corrects
+    the tables. A cell the index has nothing for is left as it is. Both kinds
+    of write are counted in ``filled_cells``.
 
     A match with no row is appended only when both club names are canonical
     (a value of ``TEAM_NAME_MAP``). An unknown spelling is not a new match, it
@@ -563,16 +581,17 @@ def update_matches(index: pd.DataFrame, shots_ready: bool, path: Path | None = N
                 continue
             new_rows.append(_new_match_row(row, matches.columns))
             continue
+        if "data_source" in matches.columns and matches.at[pos, "data_source"] == er.SOURCE:
+            for col, value in _espn_cells(row).items():
+                report["filled_cells"] += _fill(matches, pos, col, value, overwrite=True)
+            continue
         for side in ("home", "away"):
             for stem in _BOX_TO_MATCHES.values():
                 col = f"{side}_{stem}"
                 src = {"passing_accuracy_count": "accurate_passes", "passing_accuracy_total": "passes"}.get(stem, stem)
                 report["filled_cells"] += _fill(matches, pos, col, getattr(row, f"{side}_{src}", None))
-            total, good = getattr(row, f"{side}_passes", None), getattr(row, f"{side}_accurate_passes", None)
-            if total and good is not None and not pd.isna(total) and not pd.isna(good):
-                report["filled_cells"] += _fill(
-                    matches, pos, f"{side}_passing_accuracy", round(100.0 * float(good) / float(total), 1)
-                )
+            accuracy = _share(getattr(row, f"{side}_accurate_passes", None), getattr(row, f"{side}_passes", None))
+            report["filled_cells"] += _fill(matches, pos, f"{side}_passing_accuracy", accuracy)
             report["filled_cells"] += _fill(matches, pos, f"{side}_formation", getattr(row, f"{side}_formation"))
             if shots_ready:
                 report["filled_cells"] += _fill(matches, pos, f"{side}_xg", getattr(row, f"{side}_xg", None))
@@ -587,58 +606,80 @@ def update_matches(index: pd.DataFrame, shots_ready: bool, path: Path | None = N
         log.error(
             "%d ESPN match(es) NOT added to %s: club name(s) %s are not canonical. Add the spelling to "
             "config/team_names.py and rebuild with --full.",
-            report["unmatched"], path.name, sorted(unknown),
+            report["unmatched"],
+            path.name,
+            sorted(unknown),
         )
     atomic_write_parquet(path, matches)
     return report
 
 
-def _fill(frame: pd.DataFrame, pos: Any, col: str, value: Any) -> int:
+def _fill(frame: pd.DataFrame, pos: Any, col: str, value: Any, overwrite: bool = False) -> int:
+    """Write ``value`` into an empty cell; with ``overwrite``, into any cell that holds something else.
+
+    1 when the cell was written. Nothing is ever written from an empty value:
+    a cell is filled or corrected, never erased.
+    """
     if col not in frame.columns or value is None or (isinstance(value, float) and pd.isna(value)):
         return 0
     current = frame.at[pos, col]
     if current is not None and not (isinstance(current, float) and pd.isna(current)) and current != "":
-        return 0
+        if not overwrite or current == value:
+            return 0
     if frame[col].dtype != object and isinstance(value, str):
         return 0
     frame.at[pos, col] = value
     return 1
 
 
+def _share(part: Any, whole: Any) -> float | None:
+    """``part`` as a percentage of ``whole``, one decimal; None when either is missing or the whole is 0."""
+    if not whole or part is None or pd.isna(whole) or pd.isna(part):
+        return None
+    return round(100.0 * float(part) / float(whole), 1)
+
+
 def _new_match_row(row: Any, columns: pd.Index) -> dict[str, Any]:
     """A finished match football-data.co.uk has not published yet, in the importer's schema."""
+    out: dict[str, Any] = {c: None for c in columns}
+    out.update(_espn_cells(row))
+    return {k: v for k, v in out.items() if k in columns}
+
+
+def _espn_cells(row: Any) -> dict[str, Any]:
+    """Every matches.parquet cell an index row supplies, under the importer's column names."""
     from scraper.historical import TEAM_VENUES
 
-    out: dict[str, Any] = {c: None for c in columns}
-    out.update(
-        {
-            "match_id": f"{row.date}_{row.home_team}_{row.away_team}",
-            "season": row.season,
-            "league": "serie_a",
-            "league_name": "Serie A",
-            "match_date": pd.Timestamp(row.date),
-            "kickoff_time": pd.Timestamp(row.kickoff_utc).tz_convert(er.ROME).strftime("%H:%M"),
-            "matchweek": row.matchweek,
-            "home_team": row.home_team,
-            "away_team": row.away_team,
-            "home_score": row.home_score,
-            "away_score": row.away_score,
-            "venue": TEAM_VENUES.get(row.home_team) or row.venue,
-            "attendance": row.attendance,
-            "referee": row.referee,
-            "home_formation": row.home_formation,
-            "away_formation": row.away_formation,
-            "home_ht_score": row.home_ht_score,
-            "away_ht_score": row.away_ht_score,
-            "data_source": er.SOURCE,
-        }
-    )
+    out: dict[str, Any] = {
+        "match_id": f"{row.date}_{row.home_team}_{row.away_team}",
+        "season": row.season,
+        "league": "serie_a",
+        "league_name": "Serie A",
+        "match_date": pd.Timestamp(row.date),
+        "kickoff_time": pd.Timestamp(row.kickoff_utc).tz_convert(IMPORTER_TZ).strftime("%H:%M"),
+        "matchweek": row.matchweek,
+        "home_team": row.home_team,
+        "away_team": row.away_team,
+        "home_score": row.home_score,
+        "away_score": row.away_score,
+        "venue": TEAM_VENUES.get(row.home_team) or row.venue,
+        "attendance": row.attendance,
+        "referee": row.referee,
+        "home_formation": row.home_formation,
+        "away_formation": row.away_formation,
+        "home_ht_score": row.home_ht_score,
+        "away_ht_score": row.away_ht_score,
+        "data_source": er.SOURCE,
+    }
     for side in ("home", "away"):
         shots, on_target = getattr(row, f"{side}_shots"), getattr(row, f"{side}_shots_on_target")
         out[f"{side}_shots_on_target_total"] = shots
         out[f"{side}_shots_on_target_count"] = on_target
-        if shots and on_target is not None and not pd.isna(shots) and not pd.isna(on_target):
-            out[f"{side}_shots_on_target"] = round(100.0 * float(on_target) / float(shots), 1)
+        out[f"{side}_shots_on_target"] = _share(on_target, shots)
+        passes, accurate = getattr(row, f"{side}_passes", None), getattr(row, f"{side}_accurate_passes", None)
+        out[f"{side}_passing_accuracy_total"] = passes
+        out[f"{side}_passing_accuracy_count"] = accurate
+        out[f"{side}_passing_accuracy"] = _share(accurate, passes)
         for stem in (
             "fouls",
             "corners",
@@ -655,7 +696,7 @@ def _new_match_row(row: Any, columns: pd.Index) -> dict[str, Any]:
         ):
             out[f"{side}_{stem}"] = getattr(row, f"{side}_{stem}", None)
         out[f"{side}_xg"] = getattr(row, f"{side}_xg", None)
-    return {k: v for k, v in out.items() if k in columns}
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -672,20 +713,30 @@ def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
     for matches in calendar.values():
         weeks.update(matchweeks(matches))
 
-    index = pd.read_parquet(INDEX_PATH) if INDEX_PATH.exists() and not full else None
+    index = pd.read_parquet(INDEX_PATH) if INDEX_PATH.exists() else None
     pending = pending_events(calendar, index, full, root)
     rows, index_rows = parse_events(pending, weeks)
-    replaced = {m.event_id for m, _, _ in pending}
+    # Only what was actually parsed is replaced. A summary that could not be
+    # read is skipped by ``parse_events``: its rows from an earlier reading stay
+    # in the tables and in the index until a readable file replaces them.
+    replaced = {int(row["event_id"]) for row in index_rows}
 
     frames = {name: _merge(path, rows[name], replaced, id_type) for name, (path, id_type) in TABLES.items()}
     new_index = pd.DataFrame(index_rows)
+    kept = None
     if index is not None and not index.empty:
-        index = index[~index["event_id"].isin(replaced)]
-        index = pd.concat([index, new_index], ignore_index=True) if not new_index.empty else index
+        if full:
+            # a full build starts the index over, except for a match it could not read this time
+            unread = {m.event_id for m, _, _ in pending} - replaced
+            kept = index[index["event_id"].isin(unread)] if unread else None
+        else:
+            kept = index[~index["event_id"].isin(replaced)]
+    if kept is not None:
+        index = pd.concat([kept, new_index], ignore_index=True) if not new_index.empty else kept
     else:
         index = new_index
 
-    if pending:
+    if replaced:
         # The summary does not say which round a match belongs to; the calendar
         # does. Stamped on every row of every table that has the column, on
         # every run: a postponement renumbers the rounds after it. Until
@@ -698,7 +749,10 @@ def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
         frames["shots"] = apply_xg(frames["shots"], frames["team_stats"], frames["players"])
         shots_ready = bool(frames["shots"]["xg"].notna().any()) if not frames["shots"].empty else False
         if shots_ready and not index.empty:
-            all_rows = frames["team_stats"][frames["team_stats"]["period"] == "ALL"]
+            team_stats = frames["team_stats"]
+            # ESPN's own rows only, like ``_merge`` and ``apply_xg``: another feed's row under the same id
+            # would make the lookup return two values
+            all_rows = team_stats[(team_stats["period"] == "ALL") & (team_stats["source"].astype(object) == er.SOURCE)]
             xg = all_rows.set_index([all_rows["match_id"].astype(int), all_rows["is_home"].astype(bool)])["xg"]
             index["home_xg"] = [xg.get((int(e), True)) for e in index["event_id"]]
             index["away_xg"] = [xg.get((int(e), False)) for e in index["event_id"]]
@@ -731,7 +785,7 @@ def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
         "seasons": len(calendar),
         "fixtures": fixtures,
         "finished": sum(1 for ms in calendar.values() for m in ms if m.status == "finished"),
-        "parsed_now": len(pending),
+        "parsed_now": len(replaced),
         "rows": {name: int(len(frame)) for name, frame in frames.items()},
         "cup_matches": cups,
         "players_known": int(len(directory)),
