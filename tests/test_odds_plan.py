@@ -1014,6 +1014,7 @@ def _place_bets(world, monkeypatch) -> dict:
 
     world.data.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(bet_journal, "JOURNAL_PATH", world.data / "bet_journal.json")
+    monkeypatch.setattr(bet_journal, "_JOURNAL_LOCK_PATH", world.data / "betting" / ".journal.lock")
     ids = {}
     for match, line, taken, sharp in (("Inter vs Udinese", 1.5, 1.33, 1.3), ("Roma vs Atalanta", 2.5, 2.0, 1.95)):
         ids[line] = bet_journal.add_bet(
