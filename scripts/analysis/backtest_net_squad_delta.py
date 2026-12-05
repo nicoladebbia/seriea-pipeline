@@ -108,7 +108,7 @@ def _last3(cv_df: pd.DataFrame) -> dict:
 
 
 def main() -> int:
-    feature_names = load_current_feature_set()
+    feature_names, _ = load_current_feature_set()
     # the locked set may already list net_squad_delta_diff — strip it so the
     # baseline arm is truly without it, then add it only to the treatment arm.
     baseline_feats = [f for f in feature_names if f != "net_squad_delta_diff"]

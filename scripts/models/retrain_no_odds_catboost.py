@@ -52,18 +52,59 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 
-def load_current_feature_set() -> list[str]:
-    """Load the exact 35-feature set from current deployment metadata."""
+# Size of a feature set selected from scratch (see bootstrap_feature_set).
+BOOTSTRAP_TOP_K = 60
+
+
+def bootstrap_feature_set(top_k: int = BOOTSTRAP_TOP_K) -> list[str]:
+    """Select a no-odds 1X2 feature set from the frame on disk.
+
+    Used when there is no deployed list to reuse: an empty models folder (the
+    2026-12 rebuild), or a frame the old list no longer describes. It is the
+    same route the O/U trainer takes, so nothing here is a second definition
+    of "safe": ``DataLoader`` admits only ``get_ml_feature_columns`` (no
+    post-match stats, no identity columns), ``exclude_odds`` removes the raw
+    prices, importance is measured walk-forward on training folds and the
+    survivors are pruned for correlation.
+
+    ``train_unified --mode fast`` was the only other way to create the first
+    model, and it takes every numeric column, post-match columns included.
+    Availability flags (``_has_*``) are computed by the loader and are not
+    columns of the parquet this script reads, so they are left out.
+    """
+    from ml.data import DataLoader
+    from ml.feature_selection import correlation_pruning, exclude_odds, importance_based_selection
+
+    loader = DataLoader(str(features_path()))
+    X, y, names = loader.get_universal_dataset()
+    X_no_odds, candidates = exclude_odds(X, names)
+    candidates = [c for c in candidates if not c.startswith("_")]
+    selected, importance = importance_based_selection(X_no_odds, y, candidates, top_k=top_k)
+    selected = [c for c in selected if not c.startswith("_")]
+    selected = correlation_pruning(X_no_odds, selected, importance)
+    log.info("Bootstrapped %d features from %d candidates (top_k=%d)", len(selected), len(candidates), top_k)
+    return selected
+
+
+def load_current_feature_set(reselect: bool = False) -> tuple[list[str], str]:
+    """The feature list to train on, and where it came from.
+
+    ``("deployed")``: the list in the deployed model's metadata, reused so a
+    retrain is the same model on newer data. ``("bootstrap")``: selected from
+    the frame, when no metadata exists or ``reselect`` asks for it.
+    """
     metadata_path = MODELS_DIR / "universal" / "catboost_no_odds_metadata.json"
-    if not metadata_path.exists():
-        raise FileNotFoundError(f"Metadata not found: {metadata_path}")
+    if reselect or not metadata_path.exists():
+        log.info("No deployed feature list to reuse (%s): selecting one from the frame",
+                 "reselect requested" if reselect else f"{metadata_path.name} not found")
+        return bootstrap_feature_set(), "bootstrap"
 
     with open(metadata_path) as f:
         metadata = json.load(f)
 
     features = metadata["feature_names"]
     log.info(f"Loaded {len(features)} features from metadata")
-    return features
+    return features, "deployed"
 
 
 
@@ -449,6 +490,7 @@ def main(
     n_seeds: int = 1,
     fit_calibrator: bool = False,
     variant_suffix: str = "",
+    reselect_features: bool = False,
 ):
     """Main retrain workflow."""
     log.info("=" * 70)
@@ -459,7 +501,7 @@ def main(
     log.info("=" * 70)
 
     # Load feature set from metadata
-    feature_names = load_current_feature_set()
+    feature_names, feature_source = load_current_feature_set(reselect=reselect_features)
 
     # Load rejection thresholds
     thresholds = load_rejection_thresholds()
@@ -801,7 +843,11 @@ def main(
             "method": "walk_forward_importance_based" + (
                 " + xi_quality_extension" if include_new_features else ""
             ),
-            "note": "Features locked from previous deployment" + (
+            "source": feature_source,
+            "note": (
+                "Selected from the frame on disk (no deployed list, or --reselect-features)"
+                if feature_source == "bootstrap" else "Features locked from previous deployment"
+            ) + (
                 " + extended with xi_quality cols (Phase 5)" if include_new_features else ""
             ),
         },
@@ -912,6 +958,9 @@ if __name__ == "__main__":
                         help="Fit + save isotonic calibrator on last walk-forward fold")
     parser.add_argument("--variant-suffix", default="",
                         help="Save to catboost_no_odds__{suffix}.cbm instead of overwriting prod")
+    parser.add_argument("--reselect-features", action="store_true",
+                        help="Select the feature list from the frame instead of reusing the deployed one "
+                             "(automatic when no deployed metadata exists)")
     args = parser.parse_args()
 
     main(dry_run=args.dry_run,
@@ -919,4 +968,5 @@ if __name__ == "__main__":
          include_new_features=args.include_new_features,
          n_seeds=args.n_seeds,
          fit_calibrator=args.fit_calibrator,
-         variant_suffix=args.variant_suffix)
+         variant_suffix=args.variant_suffix,
+         reselect_features=args.reselect_features)
