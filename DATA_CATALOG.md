@@ -37,6 +37,7 @@
 > | `data/parsed/european_matches.json`, `coppa_italia_matches.json` | club match outside the league | from the club schedules |
 > | `data/features/features_serie_a.parquet` | match | ~900 columns; the `es_*` block is built from the tables above (`features/espn_features.py`) |
 > | `data/features/upcoming_features_serie_a.parquet` | upcoming fixture | the same pipeline run on unplayed rows; what the models are served |
+> | `data/features/served_rows_serie_a.parquet` | fixture, last row served | the newest row each fixture was served as, kept 45 days past its match (`features.build.archive_served_rows`); once the match is played `health_check.check_served_vs_trained` puts it next to the training row |
 >
 > **xG is our own model** (`data/models/shot_xg/model.json`): ESPN publishes no xG. Fitted on the shot table,
 > leave-one-season-out skill 0.165 vs the base rate; season xG totals reconcile with goals.
@@ -54,6 +55,10 @@
 > its `Last-Modified`, hours to days before kickoff. The engine ages a price by `priced_at`
 > (`betting_unified.price_is_takeable`: a live capture, at most 3h old); anything else is journaled on PAPER with
 > `extra.takeable_price = false` and is not evidence for the promotion gate.
+>
+> **Columns removed on 2026-12-04 because a fixture cannot know them:** `capacity_ratio` (the match's own attendance over capacity; 0.0 on every
+> fixture, and both O/U models read it). The league table (`*_league_pos`, `*_league_points`, zones, points gaps, position momentum) now counts
+> only matches dated before the match's own day; it used to include results of the same day.
 >
 > **Known gaps after the rebuild:** no Understat / FBref columns (`us_*`, `fb_roll_*` are absent from the frame),
 > no Sofascore ratings, no per-player passes / tackles / duels (ESPN does not publish them), xG only where shot
@@ -1426,7 +1431,10 @@ Run the feature pipeline: `python3 -m features.build` (entry point: `build_featu
 1. Drop `Unnamed:` / `level_0_` artifacts from HTML parsing
 2. Drop constant (zero-variance) columns
 3. Drop columns with >95% null
-4. Drop exact-duplicate columns (|r| ≥ 0.999)
+4. Drop numeric columns that copy an earlier column value for value, blanks included (`features.build.identical_columns`).
+   Until 2026-12-04 this was "|r| ≥ 0.999 on a random 2,000-row sample", which made the column set depend on the day's rows:
+   the same code dropped 37 columns at 18:47 and 42 at 21:34, and the training frame held `odds_AvgH` while the fixture rows held `odds_PSH`.
+   Rescaled and near-identical columns now stay (960 columns on 2026-12-04, 8 copies dropped); the trainers choose among inputs.
 5. Sanitize column names (XGBoost rejects `<`, `>`, `[`, `]` → replaced with `_lt_`, `_gt_`, etc.)
 
 ---
