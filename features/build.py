@@ -1184,7 +1184,7 @@ class Step31MarketData(FeaturePlugin):
     non_critical = False
 
     def apply(self, state: FeatureState) -> FeatureState:
-        state.feature_df = _add_market_data(state.feature_df, state.season)
+        state.feature_df = _add_market_data(state.feature_df)
         return state
 
 
@@ -2017,66 +2017,6 @@ def get_ml_feature_columns(df: pd.DataFrame) -> list[str]:
         "nothing_to_play_for",
         "safe_from_relegation",
         "out_of_europe",
-        # Signing INTEGRATION curve — measured worthless 2026-08-01.
-        # `features/transfer_impact_analysis.INTEGRATION_CURVES` is 32 hand-picked
-        # constants (8 positions x 4 stages) feeding `compute_integration_curve`,
-        # which exists ONLY to produce these two columns. Two independent
-        # measurements say they earn nothing:
-        #
-        #  (1) Output has no resolution. Across 7,980 matches the column takes
-        #      THREE distinct values (1.00 / 0.30 / 0.65) and 93.3% of rows sit
-        #      at 1.00 — the position-specificity never surfaces, because almost
-        #      every row is at the fully-integrated plateau.
-        #  (2) Every model that has ranked it, ranks it last — rank 62/68 at
-        #      0.0-0.1% importance in the CatBoost, LightGBM and XGBoost models
-        #      under data/models/serie_a/ (0.101 / 2.0 / exactly 0.000): three
-        #      algorithms, three different importance metrics, same verdict.
-        #
-        # ⚠️ Scope of (2): those three are NOT deployed. `data/models/serie_a/`
-        # is written by ml.persistence but never read — `_league_model_dir()`
-        # returns MODELS_DIR *root* for Serie A, and `_load_league_model` only
-        # runs for league != "serie_a". They are still valid evidence about the
-        # FEATURE (independently trained on the same data and target), just not
-        # about live impact. The directory name is misleading; do not read it as
-        # "the Serie A production models".
-        #
-        # Where it genuinely IS live: the draw detector (697 features, blend
-        # enabled at alpha=0.32) carries it; `catboost_no_odds` — the primary
-        # Serie A model — does not.
-        #
-        # Measured directly off draw_detector.cbm (its metadata records no
-        # importances, so this came from the model object). THE STRONGEST
-        # COUNTER-EVIDENCE, recorded rather than buried:
-        #     home_signing_integration  rank  98/697  0.24%
-        #     away_signing_integration  rank 684/697  0.00%
-        # So it is NOT literally zero in the live model, and excluding it does
-        # cost that model one rank-98 feature at the next retrain.
-        #
-        # Why the exclusion still stands: the home/away split is the tell. The
-        # SAME one-side-alive/mirror-exactly-zero pattern holds for
-        # squad_disruption (away 0.21% / home 0.00%) and jan_arrivals (away
-        # 0.08% / home 0.00%). A feature carrying real signal about squad
-        # integration should not matter for the home team and be exactly nil for
-        # the away team. That is the signature of arbitrary selection among
-        # noisy, correlated columns — and 294 of the 697 features sit at exactly
-        # zero, so the model is heavily regularised and the 0.2% tail is thin.
-        # The draw detector is also dominated by market features (top five are
-        # all odds/market_draw_prob, 3.4-5.0% each) and its whole blend is worth
-        # avg_ll_improvement=0.00278, so 0.24% of that is not a real loss.
-        # This is a judgement call on top of (1) and (2), not a slam dunk.
-        #
-        # Contrast its sibling `squad_disruption`, which is NOT excluded: same
-        # module, same window logic, but ranks 10/68, 24/68 and 19/68 in those
-        # same three models. The transfer module is not the problem; this curve is.
-        #
-        # Withheld from training only. The columns are still COMPUTED (identical
-        # treatment to net_squad_delta below), so already-trained models that
-        # carry them in `feature_names` keep loading and predicting — prediction
-        # selects by model metadata, never by this function. Delete
-        # INTEGRATION_CURVES and compute_integration_curve once no live model
-        # references the columns, i.e. after the next full retrain.
-        "home_signing_integration",
-        "away_signing_integration",
         # Zero-importance features (confirmed 0.0 in feature importance analysis)
         "home_xg_attack_strength",
         "away_xg_attack_strength",
@@ -2924,88 +2864,16 @@ def _add_odds(feature_df: pd.DataFrame, season: str | None) -> pd.DataFrame:
     return feature_df
 
 
-def _add_market_data(feature_df: pd.DataFrame, season: str | None) -> pd.DataFrame:
-    """Merge cached Transfermarkt data if available.
-
-    IMPORTANT: Market values and transfers are season-specific. We only apply
-    them to matches from the corresponding season to prevent cross-season leakage.
-
-    Supports multi-league: looks for league-prefixed files (e.g.
-    premier_league_market_values_2024_2025.parquet) and falls back to
-    unprefixed files for Serie A (backward compatible).
-    """
+def _add_market_data(feature_df: pd.DataFrame) -> pd.DataFrame:
+    """Squad values and transfer activity from the cached Transfermarkt files,
+    each as of the match (features/transfer_impact_analysis: a season is priced
+    from values known before it, never from its own end-of-season file)."""
     from config.settings import DATA_DIR
 
-    tm_dir = DATA_DIR / "external" / "transfermarkt"
-    if not tm_dir.exists():
+    if not (DATA_DIR / "external" / "transfermarkt").exists():
         log.info("No Transfermarkt data found (run 'fetch-transfers' first); skipping")
         return feature_df
 
-    from scraper.transfermarkt import compute_squad_value_features, compute_transfer_features
+    from features.transfer_impact_analysis import add_squad_value_features, add_transfer_activity_features
 
-    # Determine league prefix for file lookup
-    league_key = ""
-    if "league" in feature_df.columns:
-        leagues = feature_df["league"].dropna().unique()
-        if len(leagues) == 1:
-            league_key = str(leagues[0])
-
-    # Serie A uses no prefix (backward compatible), others use league key prefix
-    file_prefix = "" if league_key in ("serie_a", "") else f"{league_key}_"
-
-    # Apply market data per-season to avoid cross-season contamination
-    seasons_to_check = _seasons_to_enrich(feature_df, season)
-    for s in seasons_to_check:
-        mv_path = tm_dir / f"{file_prefix}market_values_{s.replace('-', '_')}.parquet"
-        tr_path = tm_dir / f"{file_prefix}transfers_{s.replace('-', '_')}.parquet"
-
-        season_mask = feature_df["season"] == s
-        if not season_mask.any():
-            continue
-
-        season_rows = feature_df[season_mask].copy()
-        other_rows = feature_df[~season_mask]
-
-        # Drop any market/transfer columns from prior iterations to avoid merge conflicts
-        mv_cols = [
-            c
-            for c in season_rows.columns
-            if any(
-                c.endswith(s)
-                for s in (
-                    "_squad_total_value",
-                    "_avg_player_value",
-                    "_median_player_value",
-                    "_max_player_value",
-                    "_squad_size",
-                    "_transfer_spend",
-                    "_transfer_income",
-                    "_transfers_in",
-                    "_transfers_out",
-                    "_net_spend",
-                )
-            )
-            or c == "squad_value_ratio"
-        ]
-        if mv_cols:
-            season_rows = season_rows.drop(columns=mv_cols, errors="ignore")
-
-        if mv_path.exists():
-            mv = pd.read_parquet(mv_path)
-            season_rows = compute_squad_value_features(season_rows, mv)
-        else:
-            log.info("No market value data for %s (looked for %s)", s, mv_path.name)
-
-        if tr_path.exists():
-            tr = pd.read_parquet(tr_path)
-            season_rows = compute_transfer_features(season_rows, tr)
-        else:
-            log.info("No transfer data for %s (looked for %s)", s, tr_path.name)
-
-        # Reassemble: put enriched season rows back
-        feature_df = pd.concat([other_rows, season_rows], ignore_index=True)
-        feature_df["_sort_date"] = pd.to_datetime(feature_df["match_date"], errors="coerce")
-        feature_df = feature_df.sort_values("_sort_date").reset_index(drop=True)
-        feature_df.drop(columns=["_sort_date"], inplace=True)
-
-    return feature_df
+    return add_transfer_activity_features(add_squad_value_features(feature_df))

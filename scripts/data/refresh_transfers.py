@@ -99,6 +99,7 @@ def main() -> int:
 
     from scraper.transfermarkt import (
         current_league_teams,
+        scrape_prior_season_squads,
         scrape_rumors,
         scrape_squad_market_values,
         scrape_transfers,
@@ -120,6 +121,15 @@ def main() -> int:
         _log(f"market values: {len(mv)} rows")
     except Exception as e:  # noqa: BLE001 — fail-soft
         _log(f"market values FAILED: {type(e).__name__}: {e}")
+
+    # 2b. Last season's squads of the clubs new to the league: the squad-value
+    #     features price a season from values known BEFORE it, and a promoted
+    #     club's are not in last season's league file. A no-op once fetched.
+    try:
+        prior = scrape_prior_season_squads(season=args.season, league=args.league)
+        _log(f"prior-season squads of promoted clubs: {len(prior)} rows")
+    except Exception as e:  # noqa: BLE001 — fail-soft
+        _log(f"prior-season squads FAILED: {type(e).__name__}: {e}")
 
     if not in_window:
         # Squad + change detection only. Everything below this point is

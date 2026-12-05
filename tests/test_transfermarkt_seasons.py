@@ -266,3 +266,46 @@ def test_a_join_date_after_the_season_ended_is_blanked_on_past_pages():
     players = [{"joined_date": "2019-07-04"}, {"joined_date": "2008-07-01"}, {"joined_date": None}]
     tm._drop_future_joined(players, "2011-2012")
     assert [p["joined_date"] for p in players] == [None, "2008-07-01", None]
+
+
+# ── the season before, for the clubs new to the league ───────────────────
+
+
+def _league_file(env, season, clubs):
+    pd.DataFrame([{"team": c, "player_name": f"{c} P", "market_value_eur": 1.0} for c in clubs]).to_parquet(
+        env["tmp"] / f"market_values_{season}.parquet", index=False
+    )
+
+
+def test_only_the_clubs_missing_from_last_seasons_file_are_fetched_for_the_season_before(env):
+    """A promoted club's pre-season squad value needs its squad page from the
+    season it spent in the division below; everyone else is already on disk."""
+    _league_file(env, "2010_2011", ["Inter", "Milan"])
+    _league_file(env, "2011_2012", ["Inter", "Milan", "Roma"])
+    out = tm.scrape_prior_season_squads("2011-2012")
+    assert [u for u in env["urls"] if "/kader/" in u] == [f"{tm.TM_BASE}/roma/kader/verein/12/saison_id/2010/plus/1"]
+    assert list(out["team"]) == ["Roma"]
+    assert pd.read_parquet(tm.prior_season_squads_path("2011-2012"))["team"].tolist() == ["Roma"]
+
+    env["urls"].clear()
+    tm.scrape_prior_season_squads("2011-2012")
+    assert env["urls"] == [], "a finished season's page never changes: fetched once"
+
+
+def test_the_first_season_on_disk_fetches_every_club_and_resumes_after_a_block(env):
+    _league_file(env, "2011_2012", ["Inter", "Milan", "Roma"])
+    env["script"]["/roma/"] = _Resp(status=429)
+    with pytest.raises(tm.TransfermarktBlocked):
+        tm.scrape_prior_season_squads("2011-2012")
+    assert sorted(pd.read_parquet(tm.prior_season_squads_path("2011-2012"))["team"]) == ["Inter", "Milan"]
+
+    env["script"].clear()
+    env["urls"].clear()
+    out = tm.scrape_prior_season_squads("2011-2012")
+    assert [u.split("/")[3] for u in env["urls"]] == ["roma"], "the two clubs kept are not fetched again"
+    assert sorted(out["team"]) == ["Inter", "Milan", "Roma"]
+
+
+def test_a_season_with_no_squad_file_fetches_nothing(env):
+    assert tm.scrape_prior_season_squads("2011-2012").empty
+    assert env["urls"] == []

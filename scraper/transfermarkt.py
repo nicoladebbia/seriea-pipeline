@@ -200,10 +200,7 @@ def _get_league_teams(league: str) -> dict[str, tuple[str, int]]:
     """Return the team dict for a league key. Defaults to Serie A."""
     teams = LEAGUE_TEAMS_TM.get(league)
     if teams is None:
-        raise ValueError(
-            f"No Transfermarkt team mapping for league '{league}'. "
-            f"Available: {sorted(LEAGUE_TEAMS_TM)}"
-        )
+        raise ValueError(f"No Transfermarkt team mapping for league '{league}'. Available: {sorted(LEAGUE_TEAMS_TM)}")
     return teams
 
 
@@ -229,8 +226,11 @@ def competition_clubs(season: str, league: str = "serie_a") -> dict[int, tuple[s
     # (sidebars) are not members, so anchor on its rows and fall back to every
     # season-stamped club link only if the table is absent.
     table = soup.select_one("table.items")
-    anchors = (table.select("td.hauptlink a[href*='/startseite/verein/']") if table is not None
-               else soup.select("a[href*='/startseite/verein/']"))
+    anchors = (
+        table.select("td.hauptlink a[href*='/startseite/verein/']")
+        if table is not None
+        else soup.select("a[href*='/startseite/verein/']")
+    )
     for a in anchors:
         m = re.match(rf"^/([^/]+)/startseite/verein/(\d+)/saison_id/{tm_season}", a.get("href", ""))
         if m:
@@ -249,14 +249,12 @@ def current_league_teams(season: str, league: str = "serie_a") -> set[str] | Non
     try:
         clubs = competition_clubs(season, league)
     except (requests.RequestException, TransfermarktBlocked) as e:
-        log.warning("Could not fetch %s %s competition page (%s) — using full map",
-                    league, season, e)
+        log.warning("Could not fetch %s %s competition page (%s) — using full map", league, season, e)
         return None
     if not clubs:
         log.warning("No club IDs parsed from %s competition page — using full map", league)
         return None
-    names = {name for name, (_slug, cid) in _get_league_teams(league).items()
-             if cid in clubs}
+    names = {name for name, (_slug, cid) in _get_league_teams(league).items() if cid in clubs}
     return names or None
 
 
@@ -291,8 +289,7 @@ def _prune_to_league(df: pd.DataFrame, league_teams: dict, only_teams: set | Non
     keep = set(league_teams.keys())
     dropped = set(df["team"].unique()) - keep
     if dropped:
-        log.info("Pruning %d club(s) no longer in the league: %s",
-                 len(dropped), ", ".join(sorted(dropped)))
+        log.info("Pruning %d club(s) no longer in the league: %s", len(dropped), ", ".join(sorted(dropped)))
     return df[df["team"].isin(keep)].reset_index(drop=True)
 
 
@@ -365,8 +362,7 @@ def scrape_squad_market_values(
         # re-scrape every completed season on the next day's resume.
         fresh_enough = age_h < SQUAD_CACHE_MAX_AGE_HOURS or not _is_current_or_future(season)
         if not missing and fresh_enough:
-            log.info("Loading cached market values from %s (%d teams, %.0fh old)",
-                     cache_path, len(cached_teams), age_h)
+            log.info("Loading cached market values from %s (%d teams, %.0fh old)", cache_path, len(cached_teams), age_h)
             pruned = _prune_to_league(cached_df, league_teams, only_teams)
             if len(pruned) != len(cached_df):
                 # Persist it. Every consumer of this data — /api/rosters most
@@ -379,8 +375,12 @@ def scrape_squad_market_values(
             # this returned here unconditionally, so a squad file froze the day
             # it was first completed: it never re-scraped, through a whole
             # transfer window, and /rosters served whatever roster existed then.
-            log.info("Cache complete but %.0fh old (> %dh) — re-scraping all %d clubs",
-                     age_h, SQUAD_CACHE_MAX_AGE_HOURS, len(league_teams))
+            log.info(
+                "Cache complete but %.0fh old (> %dh) — re-scraping all %d clubs",
+                age_h,
+                SQUAD_CACHE_MAX_AGE_HOURS,
+                len(league_teams),
+            )
         else:
             # Only scrape the missing teams
             log.info("Cache exists but missing %d teams: %s — scraping those", len(missing), missing)
@@ -409,8 +409,7 @@ def scrape_squad_market_values(
         players = _parse_squad_page(html, team_name)
         if not players:
             raise TransfermarktBlocked(
-                f"{team_name} {season}: squad page parsed to 0 players "
-                f"(challenge page or layout change) — {url}"
+                f"{team_name} {season}: squad page parsed to 0 players (challenge page or layout change) — {url}"
             )
         if not _is_current_or_future(season):
             _drop_future_joined(players, season)
@@ -429,6 +428,68 @@ def scrape_squad_market_values(
         _write_cache(cache_path, df)
     log.info("Saved %d player market values to %s", len(df), cache_path)
     return df
+
+
+def prior_season_squads_path(season: str, league: str = "serie_a"):
+    return TM_DIR / f"{_league_cache_prefix(league)}prior_season_squads_{season.replace('-', '_')}.parquet"
+
+
+def scrape_prior_season_squads(season: str, league: str = "serie_a") -> pd.DataFrame:
+    """The squad pages of the season BEFORE ``season`` for the clubs whose
+    previous season is not on disk: the promoted clubs (they were in Serie B, so
+    last season's league file does not hold them) and every club of the first
+    season on disk.
+
+    A past squad page shows each player's value at the END of that season,
+    which is the value known when the next one starts. The squad-value
+    features price a season's matches from it (the season's own file carries
+    values from its end, i.e. the season's outcome). Without this file a
+    promoted club's pre-season value is known for under half its squad.
+
+    One request per club, checkpointed per club, resumable; a finished season
+    never changes, so a complete file is never fetched again.
+    """
+    prefix = _league_cache_prefix(league)
+    start = int(season.split("-")[0])
+    this_path = TM_DIR / f"{prefix}market_values_{season.replace('-', '_')}.parquet"
+    out_path = prior_season_squads_path(season, league)
+    if not this_path.exists():
+        log.info("No squad file for %s yet: no prior-season squads to fetch", season)
+        return pd.DataFrame()
+    clubs = set(pd.read_parquet(this_path, columns=["team"])["team"].dropna().unique())
+    prev_path = TM_DIR / f"{prefix}market_values_{start - 1}_{start}.parquet"
+    if prev_path.exists():
+        clubs -= set(pd.read_parquet(prev_path, columns=["team"])["team"].dropna().unique())
+    df = pd.read_parquet(out_path) if out_path.exists() else None
+    done = set(df["team"].unique()) if df is not None and "team" in df.columns else set()
+    league_teams = _get_league_teams(league)
+    todo = sorted(c for c in clubs - done if c in league_teams)
+    for unknown in sorted(clubs - done - set(league_teams)):
+        log.warning("No Transfermarkt id for %s: its %d-%d squad is not fetched", unknown, start - 1, start)
+    if not todo:
+        return df if df is not None else pd.DataFrame()
+
+    prev_season = f"{start - 1}-{start}"
+    log.info("Fetching %s squads of %d club(s) new to %s: %s", prev_season, len(todo), season, ", ".join(todo))
+    for team_name in todo:
+        slug, verein_id = league_teams[team_name]
+        url = f"{TM_BASE}/{slug}/kader/verein/{verein_id}/saison_id/{start - 1}/plus/1"
+        try:
+            html = _get_page(url)
+        except requests.RequestException as e:
+            log.warning("Failed to fetch %s %s: %s", team_name, prev_season, e)
+            time.sleep(5)
+            continue
+        players = _parse_squad_page(html, team_name)
+        if not players:
+            raise TransfermarktBlocked(
+                f"{team_name} {prev_season}: squad page parsed to 0 players (challenge page or layout change) — {url}"
+            )
+        _drop_future_joined(players, prev_season)
+        df = _replace_club_rows(df, players, team_name)
+        _write_cache(out_path, df)
+        time.sleep(4)  # Respectful delay
+    return df if df is not None else pd.DataFrame()
 
 
 def _parse_squad_page(html: str, team_name: str) -> list[dict]:
@@ -507,9 +568,7 @@ def _parse_squad_page(html: str, team_name: str) -> list[dict]:
         # Market value (last cell typically)
         mv_cell = row.select_one("td.rechts.hauptlink")
         if mv_cell:
-            player_data["market_value_eur"] = _parse_market_value(
-                mv_cell.get_text(strip=True)
-            )
+            player_data["market_value_eur"] = _parse_market_value(mv_cell.get_text(strip=True))
 
         # Nationality
         flag_imgs = row.select("td.zentriert img.flaggenrahmen")
@@ -614,8 +673,7 @@ def scrape_transfers(
         complete = True
         for win_label, ws in windows:
             url = (
-                f"{TM_BASE}/{slug}/transfers/verein/{verein_id}/saison_id/{tm_season}"
-                f"/pos//detailpos/0/w_s/{ws}/plus/1"
+                f"{TM_BASE}/{slug}/transfers/verein/{verein_id}/saison_id/{tm_season}/pos//detailpos/0/w_s/{ws}/plus/1"
             )
             # TransfermarktBlocked propagates: the clubs finished before this one
             # are already on disk, and this club's half-fetched windows are
@@ -758,9 +816,7 @@ def _parse_rumors_page(html: str, team_name: str) -> list[dict]:
             continue
         # TM renders a spacer/detail sub-row per player that also carries a
         # hauptlink; it has no age cell. Skip it to avoid duplicate all-NaN rows.
-        has_age = any(
-            re.match(r"^\d{1,2}$", td.get_text(strip=True)) for td in tr.find_all("td")
-        )
+        has_age = any(re.match(r"^\d{1,2}$", td.get_text(strip=True)) for td in tr.find_all("td"))
         if not has_age:
             continue
         rumor: dict = {"team": team_name, "player_name": player}
@@ -961,92 +1017,3 @@ def _parse_market_value(text: str) -> Optional[float]:
         return float(text.replace(",", ""))
     except ValueError:
         return None
-
-
-def compute_squad_value_features(
-    matches: pd.DataFrame, market_values: pd.DataFrame
-) -> pd.DataFrame:
-    """Add squad market value features to the match table.
-
-    Columns added:
-      home_squad_value, away_squad_value, squad_value_ratio,
-      home_avg_player_value, away_avg_player_value
-    """
-    if market_values.empty:
-        return matches
-
-    # Aggregate per team
-    team_values = (
-        market_values.groupby("team")["market_value_eur"]
-        .agg(["sum", "mean", "median", "max", "count"])
-        .rename(columns={
-            "sum": "squad_total_value",
-            "mean": "avg_player_value",
-            "median": "median_player_value",
-            "max": "max_player_value",
-            "count": "squad_size",
-        })
-        .reset_index()
-    )
-
-    df = matches.copy()
-    for prefix, team_col in [("home", "home_team"), ("away", "away_team")]:
-        tv = team_values.copy()
-        tv = tv.rename(columns={
-            c: f"{prefix}_{c}" for c in tv.columns if c != "team"
-        })
-        tv = tv.rename(columns={"team": team_col})
-        df = df.merge(tv, on=team_col, how="left")
-
-    # Ratio
-    if "home_squad_total_value" in df.columns and "away_squad_total_value" in df.columns:
-        h = pd.to_numeric(df["home_squad_total_value"], errors="coerce")
-        a = pd.to_numeric(df["away_squad_total_value"], errors="coerce")
-        df["squad_value_ratio"] = h / a.replace(0, float("nan"))
-
-    return df
-
-
-def compute_transfer_features(
-    matches: pd.DataFrame, transfers: pd.DataFrame
-) -> pd.DataFrame:
-    """Add transfer activity features to the match table.
-
-    Columns added:
-      home_transfer_spend, away_transfer_spend,
-      home_transfer_income, away_transfer_income,
-      home_net_spend, away_net_spend,
-      home_new_signings, away_new_signings
-    """
-    if transfers.empty:
-        return matches
-
-    df = matches.copy()
-
-    for prefix, team_col in [("home", "home_team"), ("away", "away_team")]:
-        for direction, label in [("in", "spend"), ("out", "income")]:
-            t = transfers[transfers["transfer_type"] == direction].copy()
-            team_spend = (
-                t.groupby("team")["fee_eur"]
-                .agg(["sum", "count"])
-                .rename(columns={"sum": f"transfer_{label}", "count": f"transfers_{direction}"})
-                .reset_index()
-                .rename(columns={"team": team_col})
-            )
-            col_map = {
-                c: f"{prefix}_{c}" for c in team_spend.columns if c != team_col
-            }
-            team_spend = team_spend.rename(columns=col_map)
-            df = df.merge(team_spend, on=team_col, how="left")
-
-    # Net spend
-    for prefix in ("home", "away"):
-        spend_col = f"{prefix}_transfer_spend"
-        income_col = f"{prefix}_transfer_income"
-        if spend_col in df.columns and income_col in df.columns:
-            df[f"{prefix}_net_spend"] = (
-                pd.to_numeric(df[spend_col], errors="coerce").fillna(0)
-                - pd.to_numeric(df[income_col], errors="coerce").fillna(0)
-            )
-
-    return df
