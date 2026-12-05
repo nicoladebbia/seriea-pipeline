@@ -1537,6 +1537,7 @@ def _handle_player_lookup(query: str) -> str:
     from scripts.pipeline.notify import TgMsg, _html_escape
 
     try:
+        from config.settings import get_current_season
         from scripts.analysis.player_history import build_player_history, get_player_profile
         history = build_player_history()
 
@@ -1547,23 +1548,22 @@ def _handle_player_lookup(query: str) -> str:
         matches = [(name, teams) for name, teams in history.items()
                    if query_lower in name.lower()]
 
-        # Also search in market values for single-team players
+        # A squad player with no match in the record yet: the two newest
+        # squad pages on disk (the seasons are the folder's, not a list here).
         if not matches:
-            from pathlib import Path as _P
-
             import pandas as pd
-            for season in ["2025_2026", "2024_2025"]:
-                mv_path = _P("data/external/transfermarkt") / f"market_values_{season}.parquet"
-                if mv_path.exists():
-                    mv = pd.read_parquet(mv_path)
-                    found = mv[mv["player_name"].str.lower().str.contains(query_lower, na=False)]
-                    for _, row in found.iterrows():
-                        pname = row["player_name"]
-                        if not any(m[0] == pname for m in matches):
-                            matches.append((pname, [{"team": row["team"], "seasons": [season.replace("_","-")],
-                                                     "total_matches": 0, "first_season": "", "last_season": ""}]))
-                    if matches:
-                        break
+
+            from scripts.analysis.player_history import transfermarkt_files
+            for season, mv_path in transfermarkt_files("market_values")[:2]:
+                mv = pd.read_parquet(mv_path)
+                found = mv[mv["player_name"].str.lower().str.contains(query_lower, na=False, regex=False)]
+                for _, row in found.iterrows():
+                    pname = row["player_name"]
+                    if not any(m[0] == pname for m in matches):
+                        matches.append((pname, [{"team": row["team"], "seasons": [season],
+                                                 "total_matches": 0, "first_season": season, "last_season": season}]))
+                if matches:
+                    break
 
         if not matches:
             return f"No player found matching \"{query}\". Try a last name like <code>/player Belotti</code>"
@@ -1615,10 +1615,13 @@ def _handle_player_lookup(query: str) -> str:
                     flag = FLAG_MAP.get(nat, "\U0001f30d")
                     info_parts.append(f"{flag} {nat}")
                 if mv:
+                    # a value from a squad page of seasons ago is dated: it is not today's
+                    mv_season = profile.get("market_value_season")
+                    dated = f" ({mv_season})" if mv_season and mv_season != get_current_season() else ""
                     if mv >= 1_000_000:
-                        info_parts.append(f"Value: \u20ac{mv/1_000_000:.1f}M")
+                        info_parts.append(f"Value: \u20ac{mv/1_000_000:.1f}M{dated}")
                     else:
-                        info_parts.append(f"Value: \u20ac{mv/1_000:.0f}K")
+                        info_parts.append(f"Value: \u20ac{mv/1_000:.0f}K{dated}")
                 if fee:
                     if fee >= 1_000_000:
                         info_parts.append(f"Fee: \u20ac{fee/1_000_000:.1f}M")
@@ -1629,11 +1632,13 @@ def _handle_player_lookup(query: str) -> str:
             tg.blank()
             tg.raw("   <b>Career:</b>")
 
-            for i, t in enumerate(reversed(teams)):
+            # ``teams`` is most recent first: the marker is his latest club's.
+            # (It was put on the first of the REVERSED list: his oldest club.)
+            for i, t in enumerate(teams):
                 if i == 0:
-                    marker = "\u25b6\ufe0f"  # Current team
+                    marker = "\u25b6\ufe0f"  # Latest club
                 else:
-                    marker = "\u25aa\ufe0f"  # Past team
+                    marker = "\u25aa\ufe0f"  # Earlier club
                 seasons = ", ".join(t["seasons"][-3:])
                 if len(t["seasons"]) > 3:
                     seasons = f"{t['seasons'][0]}...{t['seasons'][-1]}"

@@ -9657,47 +9657,7 @@ def _squad_market_values(season: str) -> dict[str, dict[str, float]]:
     return values
 
 
-def _squad_listing_for(player: str, listed: list[str], teammates: list[str]) -> str | None:
-    """The name a club's squad page lists ``player`` under, None when it does
-    not name him unambiguously.
-
-    The price matcher's rules first (picks._match_player: exact, token subset,
-    surname + initial). Then, inside ONE club's squad only, the spellings the
-    two sources really differ by (measured on 2026-27: eight regulars had no
-    value): a run-together surname ("Del Prato" / "Delprato"), a short listing
-    ("Kialonda Gaspar" / "Gaspar"), a nickname ("Enrique Perez" / "Kike
-    Pérez", "Tasos" / "Anastasios"): the surname alone, when exactly one
-    listed player and exactly one squad member carry it."""
-    import re
-
-    from scripts.betting.picks import _match_player, _tokens
-
-    found = _match_player(player, listed)
-    if found is not None:
-        return found
-
-    def letters(name: str) -> tuple[str, ...]:
-        return tuple(t for t in (re.sub(r"[^a-z]", "", token) for token in _tokens(name)) if t)
-
-    mine = letters(player)
-    if not mine:
-        return None
-    theirs = {name: letters(name) for name in listed}
-    hits = [name for name, tokens in theirs.items() if "".join(tokens) == "".join(mine)]
-    if len(hits) == 1:  # the same letters, spaced differently
-        return hits[0]
-    # The listing is a shorter form of the name: one listing fits this player
-    # and this player is the only squad member it fits ("Martinez" beside
-    # Lautaro and Josep Martinez names neither).
-    hits = [name for name, tokens in theirs.items() if tokens and set(tokens) <= set(mine)]
-    if len(hits) == 1:
-        fits = [mate for mate in teammates if set(theirs[hits[0]]) <= set(letters(mate))]
-        if len(fits) <= 1:
-            return hits[0]
-    surname = mine[-1]
-    hits = [name for name, tokens in theirs.items() if tokens and tokens[-1] == surname]
-    carriers = [name for name in teammates if (letters(name) or ("",))[-1] == surname]
-    return hits[0] if len(hits) == 1 and len(carriers) == 1 else None
+from scripts.analysis.player_history import squad_listing_for as _squad_listing_for  # noqa: E402
 
 
 @app.route("/api/players")
@@ -9841,311 +9801,219 @@ def api_players():
     return jsonify({"teams": teams_data})
 
 
-def _pms_match_entry(row) -> dict:
-    """One player-match-stats row -> the match-log payload shape.
+# The counts the record holds for every player-match (player_match_stats). A
+# match rating, key passes, tackles, duels, touches, passes and dribbles have had
+# no source since the 2026-12 rebuild: they are in no payload and on no page.
+_PLAYER_COUNTS = ("goals", "assists", "total_shots", "shots_on_target", "fouls",
+                  "was_fouled", "offsides", "yellow_cards", "red_cards")
+_KEEPER_COUNTS = ("saves", "goals_conceded")
+_PER_90 = (("goals", "goals"), ("xg", "xg"), ("xa", "xa"), ("shots", "total_shots"),
+           ("shots_on_target", "shots_on_target"))
+_KEEPER_PER_90 = (("saves", "saves"), ("goals_conceded", "goals_conceded"))
+_POSITION_WORDS = {"G": "Goalkeeper", "D": "Defender", "M": "Midfielder", "F": "Forward"}
 
-    conceded = the opponent's final score — for GK/defender reading of a
-    match ("what did the defense let in"), not minutes-adjusted.
-    """
-    import pandas as pd
-    is_home = bool(row.get("is_home", False))
-    hs = int(row["home_score"]) if pd.notna(row.get("home_score")) else None
-    as_ = int(row["away_score"]) if pd.notna(row.get("away_score")) else None
-    conceded = (as_ if is_home else hs) if hs is not None and as_ is not None \
-        else None
-    def _i(k):
-        return int(row[k]) if pd.notna(row.get(k)) else 0
-    return {
+
+def _pms_match_entry(row) -> dict:
+    """One row of the record's player table as a match-log line. A count the
+    record does not hold for him that day is None, never 0."""
+    entry = {
         "date": str(row.get("date", ""))[:10],
         "season": str(row.get("season", "")),
         "team": str(row.get("team", "")),
         "opponent": str(row.get("opponent", "")),
-        "is_home": is_home,
+        "is_home": bool(row.get("is_home", False)),
         "is_starter": bool(row.get("is_starter", False)),
-        "minutes": _i("minutes"),
-        "rating": round(float(row["rating"]), 1)
-                  if pd.notna(row.get("rating")) else None,
-        "goals": _i("goals"), "assists": _i("assists"),
-        "xg": round(float(row["xg"]), 2) if pd.notna(row.get("xg")) else None,
-        "xa": round(float(row["xa"]), 2) if pd.notna(row.get("xa")) else None,
-        "total_shots": _i("total_shots"), "key_passes": _i("key_passes"),
-        "tackles": _i("tackles"), "interceptions": _i("interceptions"),
-        "accurate_passes": _i("accurate_passes"),
-        "total_passes": _i("total_passes"),
-        "saves": _i("saves") if "saves" in row.index else 0,
-        "conceded": conceded,
+        "minutes": _whole(row.get("minutes")),
+        "xg": _decimal(row.get("xg")),
+        "xa": _decimal(row.get("xa")),
         "home_team": str(row.get("home_team", "")),
         "away_team": str(row.get("away_team", "")),
-        "home_score": hs, "away_score": as_,
+        "home_score": _whole(row.get("home_score")),
+        "away_score": _whole(row.get("away_score")),
     }
+    for column in _PLAYER_COUNTS + _KEEPER_COUNTS:
+        entry[column] = _whole(row.get(column))
+    return entry
+
+
+def _player_totals(rows, keeper: bool) -> dict:
+    """One man's match rows added up: appearances, minutes, every count the
+    record holds and what they come to per ninety minutes.
+
+    A stat the record holds no value of for him is None. A per-90 rate divides
+    by the minutes of the matches that CARRY the stat (shot locations, and so
+    xG, start in 2012-13: a career that began in 2010 has matches without one)
+    and needs ninety of them."""
+    import pandas as pd
+
+    minutes = pd.to_numeric(rows["minutes"], errors="coerce").fillna(0)
+    totals: dict = {
+        "matches": int(rows["match_id"].nunique()),
+        "starts": int(rows["is_starter"].fillna(False).astype(bool).sum()),
+        "minutes": int(minutes.sum()),
+    }
+    for column in _PLAYER_COUNTS + (_KEEPER_COUNTS if keeper else ()):
+        totals[column] = _season_sum(rows, column, digits=None)
+    for column in ("xg", "xa"):
+        totals[column] = _season_sum(rows, column, digits=2)
+    for name, column in _PER_90 + (_KEEPER_PER_90 if keeper else ()):
+        values = pd.to_numeric(rows[column], errors="coerce") if column in rows.columns else minutes * float("nan")
+        played = float(minutes[values.notna()].sum())
+        totals[f"{name}_per_90"] = round(float(values.sum()) * 90 / played, 2) if played >= 90 else None
+    totals["xg_matches"] = int(rows["xg"].notna().sum()) if "xg" in rows.columns else 0
+    if keeper:
+        conceded = pd.to_numeric(rows["goals_conceded"], errors="coerce") if "goals_conceded" in rows.columns else minutes * float("nan")
+        totals["clean_sheets"] = int(((conceded == 0) & (minutes >= 60)).sum()) if conceded.notna().any() else None
+    return totals
 
 
 @app.route("/api/player/<team_name>/<player_name>")
 def api_player_detail(team_name, player_name):
-    """Detailed player stats: profile, season stats, match log.
+    """One player: profile, season totals, match log, career, market value.
 
-    Accepts full Sofascore names (primary) and falls back to fuzzy matching
-    for abbreviated squad names.
+    Every number is the match record's (player_match_stats: one row per
+    player-match) or a dated Transfermarkt page's. The player is his id in the
+    record, found by club and name; his season, log and career then follow him
+    across clubs. ``record`` in the payload says which of "ok", "no_player" (the
+    record holds no match of his at this club) and "unreadable" happened: an
+    empty page does not say that by itself.
+
+    ``?season=YYYY-YYYY[&club=X]`` swaps the log for that season's full one (the
+    career drill-down).
     """
     import pandas as pd
     from urllib.parse import unquote
+
     from config.team_names import normalize_team
-    from scraper.lineup_fetcher import normalize_player_name
+    from scripts.analysis import player_history
+    from scripts.betting.picks import _match_player
 
-    team = normalize_team(unquote(team_name))
+    team = normalize_team(unquote(team_name)) or unquote(team_name)
     pname = unquote(player_name)
-    pnorm = normalize_player_name(pname)
-
-    result = {
+    season_now = get_current_season()
+    result: dict = {
         "player": {"name": pname, "team": team},
+        "current_season": season_now,
+        "record": "unreadable",
         "season_stats": {},
         "match_log": [],
         "career": {},
+        "career_history": [],
+        "career_gaps": [],
         "market_value_history": [],
     }
+    profile = result["player"]
 
-    # --- Load Sofascore data (primary source) — both leagues ---
-    player_rows = pd.DataFrame()
-    try:
-        frames = []
-        for fname in ("player_match_stats.parquet",
-                      "player_match_stats_premier_league.parquet"):
-            p = DATA_DIR / "external" / "sofascore" / fname
-            if p.exists():
-                frames.append(pd.read_parquet(p))
-        if not frames:
-            raise FileNotFoundError("no player_match_stats parquets")
-        pms = pd.concat(frames, ignore_index=True)
-        team_pms = pms[pms["team"].apply(lambda t: normalize_team(str(t)) == team)]
+    # --- The match record: who he is, and everything he did on a pitch ---
+    record = _read_parquet_cached(DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet")
+    mine = pd.DataFrame()
+    if not record.empty and {"team", "player_name", "player_id", "season", "date"} <= set(record.columns):
+        result["record"] = "no_player"
+        at_club = record[record["team"] == team]
+        listed = _match_player(pname, list(dict.fromkeys(at_club["player_name"].astype(str))))
+        if listed is not None:
+            his = at_club[at_club["player_name"].astype(str) == listed].sort_values("date")
+            mine = record[record["player_id"] == his["player_id"].iloc[-1]].sort_values("date", ascending=False)
+            pname = profile["name"] = listed
+            result["record"] = "ok"
 
-        # Try exact normalized match first
-        player_rows = team_pms[team_pms["player_name"].apply(
-            lambda n: normalize_player_name(str(n)) == pnorm
-        )]
+    # {season: {club: the record's squad}} for every season and club he played
+    # in: what a Transfermarkt squad page is checked against.
+    squads: dict[str, dict[str, list[str]]] = {season_now: {team: []}}
+    keeper = False
+    if not mine.empty:
+        seasons = mine["season"].astype(str)
+        positions = mine["position"].dropna().astype(str) if "position" in mine.columns else pd.Series(dtype=str)
+        code = positions.mode().iloc[0].upper() if len(positions) else ""
+        keeper = code.startswith("G")
+        profile["is_gk"] = keeper
+        if code[:1] in _POSITION_WORDS:
+            profile["position"] = _POSITION_WORDS[code[:1]]
+        number = _whole(mine.iloc[0].get("shirt_number"))
+        if number:
+            profile["number"] = number
 
-        # If no match, try surname-based fuzzy (handles abbreviated names from old links)
-        if player_rows.empty:
-            parts = pnorm.split()
-            if len(parts) >= 2:
-                surname = " ".join(parts[1:])
-                initial = parts[0][:1]
-                for ss_name in team_pms["player_name"].unique():
-                    ss_norm = normalize_player_name(str(ss_name))
-                    ss_parts = ss_norm.split()
-                    if len(ss_parts) >= 2:
-                        ss_surname = " ".join(ss_parts[1:])
-                        if ss_surname == surname and ss_parts[0][:1] == initial:
-                            player_rows = team_pms[team_pms["player_name"] == ss_name]
-                            # Update display name to full Sofascore name
-                            result["player"]["name"] = str(ss_name)
-                            pname = str(ss_name)
-                            pnorm = normalize_player_name(pname)
-                            break
-
-        if not player_rows.empty:
-            player_rows = player_rows.sort_values("date", ascending=False)
-            latest = player_rows.iloc[0]
-
-            # Profile from Sofascore
-            if pd.notna(latest.get("shirt_number")):
-                result["player"]["number"] = int(latest["shirt_number"])
-            if pd.notna(latest.get("position")):
-                result["player"]["position"] = str(latest["position"])
-
-            # Season stats (current season)
-            current = player_rows[
-                player_rows["season"].astype(str).str.startswith(get_current_season())
-            ] if "season" in player_rows.columns else player_rows.head(30)
-            if not current.empty:
-                result["season_stats"] = {
-                    "matches": len(current),
-                    "starts": int(current["is_starter"].sum()) if "is_starter" in current else 0,
-                    "minutes": int(current["minutes"].sum()) if "minutes" in current else 0,
-                    "goals": int(current["goals"].sum()) if "goals" in current else 0,
-                    "assists": int(current["assists"].sum()) if "assists" in current else 0,
-                    "xg": round(float(current["xg"].sum()), 2) if "xg" in current and current["xg"].notna().any() else None,
-                    "xa": round(float(current["xa"].sum()), 2) if "xa" in current and current["xa"].notna().any() else None,
-                    "avg_rating": round(float(current["rating"].dropna().mean()), 2) if "rating" in current and current["rating"].notna().any() else None,
-                    "total_shots": int(current["total_shots"].sum()) if "total_shots" in current else 0,
-                    "shots_on_target": int(current["shots_on_target"].sum()) if "shots_on_target" in current else 0,
-                    "key_passes": int(current["key_passes"].sum()) if "key_passes" in current else 0,
-                    "big_chances_created": int(current["big_chances_created"].sum()) if "big_chances_created" in current else 0,
-                    "tackles": int(current["tackles"].sum()) if "tackles" in current else 0,
-                    "interceptions": int(current["interceptions"].sum()) if "interceptions" in current else 0,
-                    "ball_recoveries": int(current["ball_recoveries"].sum()) if "ball_recoveries" in current else 0,
-                    "duels_won": int(current["duels_won"].sum()) if "duels_won" in current else 0,
-                    "duels_lost": int(current["duels_lost"].sum()) if "duels_lost" in current else 0,
-                    "fouls": int(current["fouls"].sum()) if "fouls" in current else 0,
-                    "was_fouled": int(current["was_fouled"].sum()) if "was_fouled" in current else 0,
-                    "accurate_passes": int(current["accurate_passes"].sum()) if "accurate_passes" in current else 0,
-                    "total_passes": int(current["total_passes"].sum()) if "total_passes" in current else 0,
-                    "saves": int(current["saves"].sum()) if "saves" in current else 0,
-                    "big_chances_missed": int(current["big_chances_missed"].sum()) if "big_chances_missed" in current else 0,
-                    "dribbles_won": int(current["contest_won"].sum()) if "contest_won" in current else 0,
-                    "dribbles_total": int(current["contest_total"].sum()) if "contest_total" in current else 0,
-                    "progressive_carries": int(current["progressive_carries"].sum()) if "progressive_carries" in current else 0,
-                    "aerial_won": int(current["aerial_won"].sum()) if "aerial_won" in current else 0,
-                    "aerial_lost": int(current["aerial_lost"].sum()) if "aerial_lost" in current else 0,
-                    "touches": int(current["touches"].sum()) if "touches" in current else 0,
-                    "clearances": int(current["clearances"].sum()) if "clearances" in current else 0,
-                    "blocks": int(current["blocks"].sum()) if "blocks" in current else 0,
-                    "offsides": int(current["offsides"].sum()) if "offsides" in current else 0,
-                }
-
-            # Match log (last 40 matches)
-            for _, row in player_rows.head(40).iterrows():
-                result["match_log"].append(_pms_match_entry(row))
-    except Exception as e:
-        log.warning(f"Error loading player Sofascore stats: {e}")
-
-    # --- Enrich profile from player_metadata.json (age, nationality, height, market value) ---
-    player_metadata = _load_json(DATA_DIR / "features" / "player_metadata.json", {})
-    if not player_rows.empty and "player_id" in player_rows.columns:
-        pid = str(int(player_rows["player_id"].iloc[0]))
-        pm = player_metadata.get(pid, {})
-        if pm:
-            if not result["player"].get("age"):
-                result["player"]["age"] = _player_age(pm)
-            if not result["player"].get("nationality") and pm.get("nationality"):
-                result["player"]["nationality"] = pm["nationality"]
-            if pm.get("height"):
-                result["player"]["height"] = pm["height"]
-            if pm.get("market_value"):
-                result["player"]["market_value"] = pm["market_value"]
-                # Stamped, because proposedMarketValueRaw is the value Sofascore
-                # served when that match JSON was last fetched — not the value as
-                # of that kickoff. Display-only; never a training feature.
-                result["player"]["market_value_as_of"] = pm.get("market_value_as_of")
-
-    # --- Career xG profile ---
-    xg_profiles = _load_json(DATA_DIR / "features" / "player_xg_profiles.json", {})
-    profile = xg_profiles.get(f"{pname}|{team}", {})
-    if profile:
+        last_season = seasons.max()
+        result["season_stats"] = {"season": last_season, **_player_totals(mine[seasons == last_season], keeper)}
+        result["match_log"] = [_pms_match_entry(row) for _, row in mine.head(40).iterrows()]
         result["career"] = {
-            "total_matches": profile.get("matches_played", 0),
-            "total_minutes": profile.get("total_minutes", 0),
-            "total_xg": round(profile.get("total_xg", 0), 2),
-            "total_xa": round(profile.get("total_xa", 0), 2),
-            "total_goals": profile.get("total_goals", 0),
-            "total_assists": profile.get("total_assists", 0),
-            "xg_per_90": round(profile.get("xg_per_90", 0), 3),
-            "xa_per_90": round(profile.get("xa_per_90", 0), 3),
-            "recent_form_xg": round(profile.get("recent_form_xg", 0), 3),
-            "recent_form_xa": round(profile.get("recent_form_xa", 0), 3),
-            "position": profile.get("position"),
+            **_player_totals(mine, keeper),
+            "first_season": seasons.min(),
+            "last_season": last_season,
+            "recent": _player_totals(mine.head(10), keeper),
         }
 
-    # --- Full career history (all teams played for) ---
-    try:
-        from scripts.analysis.player_history import build_player_history, get_player_profile
-        history = build_player_history()
-        profile = get_player_profile(pname, history)
-        if profile:
-            result["career_history"] = profile.get("career", [])
-            result["career_gaps"] = profile.get("career_gaps", [])
-            if profile.get("nationality") and not result["player"].get("nationality"):
-                result["player"]["nationality"] = profile["nationality"]
-            if profile.get("market_value_eur"):
-                result["player"]["market_value_eur"] = profile["market_value_eur"]
-            if profile.get("transfer_fee_eur"):
-                result["player"]["transfer_fee_eur"] = profile["transfer_fee_eur"]
-        else:
-            # Try fuzzy match by last name
-            query = pname.split()[-1].lower() if pname else ""
-            for name, teams in history.items():
-                if query in name.lower():
-                    prof = get_player_profile(name, history)
-                    if prof:
-                        result["career_history"] = prof.get("career", [])
-                        if prof.get("nationality") and not result["player"].get("nationality"):
-                            result["player"]["nationality"] = prof["nationality"]
-                        if prof.get("market_value_eur"):
-                            result["player"]["market_value_eur"] = prof["market_value_eur"]
-                        break
-    except Exception as e:
-        log.debug("Career history lookup failed: %s", e)
+        clubs = player_history.career_from_rows(mine)
+        if clubs:
+            # The page is reached through any club he played for; the header
+            # names the one he is at (Josep Martinez opened from Genoa's page
+            # stood under Genoa beside Inter's value and Inter's fee).
+            profile["team"] = clubs[0]["team"]
+        for club in clubs:
+            there = mine[mine["team"] == club["team"]]
+            club["by_season"] = [
+                {"season": season, **_player_totals(there[there["season"].astype(str) == season], keeper)}
+                for season in sorted(club["seasons"], reverse=True)
+            ]
+        result["career_history"] = clubs
+        result["career_gaps"] = player_history.detect_career_gaps(clubs, sorted(set(record["season"].astype(str))))
 
-    # --- Per-season club breakdown (career drill-down) + season match log ---
-    try:
-        if not player_rows.empty and "player_id" in player_rows.columns:
-            pid_i = int(player_rows["player_id"].iloc[0])
-            full = pms[pms["player_id"] == pid_i].copy()
-            full["_team"] = full["team"].apply(lambda t: normalize_team(str(t)))
-            gk = False
-            if "position" in full.columns and len(full):
-                mode = full["position"].dropna().astype(str)
-                gk = bool(len(mode)) and mode.mode().iloc[0].upper().startswith("G")
-            result["player"]["is_gk"] = gk
-            per_club: dict[str, list] = {}
-            for (season, club), g in full.groupby(
-                    [full["season"].astype(str), "_team"]):
-                rated = g["rating"].dropna()
-                row = {"season": season,
-                       "matches": int(len(g)),
-                       "minutes": int(g["minutes"].fillna(0).sum()),
-                       "avg_rating": round(float(rated.mean()), 2)
-                                     if len(rated) else None,
-                       "goals": int(g["goals"].fillna(0).sum()),
-                       "assists": int(g["assists"].fillna(0).sum())}
-                if gk and "saves" in g.columns:
-                    conc = g.apply(
-                        lambda r: (r["away_score"] if r.get("is_home")
-                                   else r["home_score"]), axis=1)
-                    conc = pd.to_numeric(conc, errors="coerce")
-                    row["saves"] = int(g["saves"].fillna(0).sum())
-                    row["conceded"] = int(conc.fillna(0).sum())
-                    row["clean_sheets"] = int(
-                        ((conc == 0) & (g["minutes"].fillna(0) >= 60)).sum())
-                per_club.setdefault(club, []).append(row)
-            for rows_ in per_club.values():
-                rows_.sort(key=lambda r: r["season"], reverse=True)
-            for c in result.get("career_history", []):
-                c["by_season"] = per_club.get(
-                    normalize_team(str(c.get("team", ""))), [])
-            # ?season=YYYY-YYYY[&club=X]: replace the log with that season's
-            # FULL log across clubs — the career drill-down fetch.
-            q_season = flask_request.args.get("season", "").strip()
-            if q_season:
-                sel = full[full["season"].astype(str) == q_season]
-                q_club = flask_request.args.get("club", "").strip()
-                if q_club:
-                    sel = sel[sel["_team"] == normalize_team(q_club)]
-                sel = sel.sort_values("date", ascending=False)
-                result["match_log"] = [_pms_match_entry(r)
-                                       for _, r in sel.iterrows()]
-    except Exception as e:
-        log.debug("per-season career breakdown failed: %s", e)
+        squads = {}
+        his_clubs = record[record["team"].isin([club["team"] for club in clubs])]
+        for (season, club_name), names in his_clubs.groupby([his_clubs["season"].astype(str), "team"])["player_name"]:
+            if any(season in club["seasons"] for club in clubs if club["team"] == club_name):
+                squads.setdefault(season, {})[club_name] = list(dict.fromkeys(names.astype(str)))
 
-    # --- Market value history (across all teams, all seasons) ---
+        q_season = flask_request.args.get("season", "").strip()
+        if q_season:
+            chosen = mine[seasons == q_season]
+            q_club = flask_request.args.get("club", "").strip()
+            if q_club:
+                chosen = chosen[chosen["team"] == (normalize_team(q_club) or q_club)]
+            result["match_log"] = [_pms_match_entry(row) for _, row in chosen.iterrows()]
+
+        # Age, nationality and height: the ESPN player directory, by his id.
+        directory = _load_json(DATA_DIR / "features" / "player_metadata.json", {})
+        about = directory.get(str(int(mine["player_id"].iloc[0])), {})
+        if about:
+            profile["age"] = _player_age(about)
+            if about.get("nationality"):
+                profile["nationality"] = about["nationality"]
+            if about.get("height"):
+                profile["height"] = about["height"]
+
+    # --- Transfermarkt's dated pages: value by season, contract, arrival ---
     try:
-        mv_dir = DATA_DIR / "external" / "transfermarkt"
-        if mv_dir.exists():
-            for mv_file in sorted(mv_dir.glob("market_values_*.parquet")):
-                if "backup" in mv_file.stem:
-                    continue
-                season = mv_file.stem.replace("market_values_", "").replace("_", "-")
-                mvdf = pd.read_parquet(mv_file)
-                # Search across ALL teams (not just current) for this player
-                pmv = mvdf[mvdf["player_name"].apply(
-                    lambda n: normalize_player_name(str(n)) == pnorm
-                )]
-                if pmv.empty:
-                    # Fuzzy by surname
-                    surname = pnorm.split()[-1] if pnorm else ""
-                    pmv = mvdf[mvdf["player_name"].apply(
-                        lambda n: surname in normalize_player_name(str(n))
-                    )]
-                if not pmv.empty:
-                    row = pmv.iloc[0]
-                    val = row.get("market_value_eur")
-                    if pd.notna(val):
-                        result["market_value_history"].append({
-                            "season": season,
-                            "value": int(val),
-                            "team": str(row.get("team", "")),
-                        })
-    except Exception:
-        pass
+        folder = DATA_DIR / "external" / "transfermarkt"
+        pages = player_history.squad_page_rows(pname, squads, folder)
+        listing = player_history.transfermarkt_profile(pages)
+        result["market_value_history"] = player_history.market_value_history(pages)
+        if listing:
+            if listing.get("market_value_eur"):
+                profile["market_value_eur"] = listing["market_value_eur"]
+                profile["market_value_season"] = listing["season"]
+            if listing.get("nationality") and not profile.get("nationality"):
+                profile["nationality"] = listing["nationality"]
+            if listing.get("position") and not keeper:
+                profile["position"] = listing["position"]
+            # A contract on a page of seasons ago is history, not his contract.
+            if listing["season"] == season_now:
+                for field in ("contract_until", "joined_date"):
+                    if listing.get(field):
+                        profile[field] = listing[field]
+        latest = result["career_history"][0] if result["career_history"] else None
+        club_now = latest["team"] if latest else team
+        arrival = player_history.arrival_at(
+            pname,
+            club_now,
+            folder,
+            through=latest["last_season"] if latest else None,
+            nationality=listing.get("nationality") if listing else None,
+        )
+        if arrival:
+            profile["arrival"] = {**arrival, "club": club_now}
+    except Exception as e:  # noqa: BLE001 - the page renders without the Transfermarkt block
+        log.warning("player %s: Transfermarkt pages unreadable: %s", pname, e)
 
     return jsonify(result)
 

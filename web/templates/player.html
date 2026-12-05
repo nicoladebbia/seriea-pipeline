@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ player }} — SerieAI{% endblock %}
 {% block page_title %}{{ player }}{% endblock %}
-{% block page_subtitle %}<span class="text-sm text-tertiary ml-2">{{ team }}</span>{% endblock %}
+{% block page_subtitle %}<span id="player-club" class="text-sm text-tertiary ml-2">{{ team }}</span>{% endblock %}
 
 {% block head %}
 <style>
@@ -18,6 +18,8 @@
   .stat-card { background: var(--bg-secondary); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 10px; text-align: center; }
   .stat-card__value { font-size: 20px; font-weight: 800; font-family: var(--font-mono); color: var(--text-primary); }
   .stat-card__label { font-size: 9px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-tertiary); margin-top: 2px; }
+  .stat-card__sub { font-size: 10px; color: var(--text-tertiary); font-family: var(--font-mono); margin-top: 3px; }
+  .season-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-tertiary); margin-bottom: 8px; }
 
   /* Section */
   .section { background: var(--bg-secondary); border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); padding: 16px; margin-bottom: 16px; }
@@ -30,19 +32,33 @@
   .match-log tr:hover { background: var(--bg-tertiary); }
   .match-log__result { font-weight: 700; font-family: var(--font-mono); }
   .match-link { color: var(--text-tertiary); transition: color 0.15s; }
+  /* The per-season table of a club: text on the left, numbers under their headers */
+  .match-log--seasons > thead > tr > th, .match-log--seasons > tbody > tr.cs-row > td { text-align: right; }
+  .match-log--seasons > thead > tr > th:first-child, .match-log--seasons > tbody > tr.cs-row > td:first-child { text-align: left; }
   .match-link:hover { color: var(--accent); }
 
-  /* Rating badge */
-  .rating-lg { display: inline-block; padding: 2px 6px; border-radius: 4px; font-weight: 700; font-family: var(--font-mono); font-size: 11px; }
-  .rating-lg--high { background: rgba(74,222,128,0.15); color: var(--green); }
-  .rating-lg--mid { background: rgba(251,191,36,0.15); color: var(--amber); }
-  .rating-lg--low { background: rgba(248,113,113,0.15); color: var(--red); }
+  /* A measured zero is quiet; a stat nobody measured is an empty cell */
+  .zero { color: var(--text-tertiary); opacity: 0.55; }
+  .booking { display: inline-block; width: 7px; height: 10px; border-radius: 1.5px; margin: 0 1px; vertical-align: middle; }
+  .booking--yellow { background: var(--amber); }
+  .booking--red { background: var(--red); }
 
-  /* Form chart */
-  .form-chart { display: flex; align-items: flex-end; gap: 3px; height: 80px; }
-  .form-bar { flex: 1; min-width: 14px; max-width: 24px; border-radius: 3px 3px 0 0; position: relative; transition: height 0.3s ease; cursor: pointer; }
-  .form-bar__label { position: absolute; bottom: -16px; left: 50%; transform: translateX(-50%); font-size: 8px; color: var(--text-tertiary); white-space: nowrap; }
-  .form-bar__value { position: absolute; top: -14px; left: 50%; transform: translateX(-50%); font-size: 9px; font-weight: 600; font-family: var(--font-mono); }
+  /* Form chart: one column per match, oldest on the left */
+  .form-chart { display: flex; align-items: flex-end; gap: 4px; height: 132px; padding-top: 4px; }
+  .form-col { flex: 1; min-width: 16px; max-width: 44px; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; }
+  .form-bar { width: 100%; border-radius: 3px 3px 0 0; background: var(--accent); opacity: 0.85; transition: height 0.3s ease; }
+  .form-bar--good { background: var(--green); }
+  .form-bar--bench { opacity: 0.4; }
+  .form-bar--blank { background: var(--bg-tertiary); }
+  .form-bar__value { font-size: 9px; font-weight: 600; font-family: var(--font-mono); color: var(--text-secondary); margin-bottom: 2px; }
+  .form-bar__goals { min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--green); color: var(--bg-primary); font-size: 9px; font-weight: 800; font-family: var(--font-mono); line-height: 14px; text-align: center; margin-bottom: 2px; }
+  .form-bar__label { font-size: 8px; color: var(--text-tertiary); white-space: nowrap; margin-top: 3px; text-transform: uppercase; }
+  .form-legend { font-size: 10px; color: var(--text-tertiary); margin-top: 10px; }
+  .form-summary { font-size: 12px; color: var(--text-secondary); margin-top: 6px; }
+  .form-summary b { color: var(--text-primary); font-family: var(--font-mono); }
+
+  /* Says why the page is empty, when it is */
+  .notice { background: var(--bg-secondary); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 12px 14px; font-size: 12px; color: var(--text-secondary); margin-bottom: 16px; }
 
   /* Market value — redesigned */
   .mv-section { position: relative; }
@@ -101,6 +117,9 @@
 
   /* ── Responsive ────────────────────────────────────────────── */
   @media (max-width: 768px) {
+    /* A wide table scrolls inside its card; it never widens the page */
+    .main-content { min-width: 0; }
+
     /* Profile header: stack vertically */
     .profile-header { flex-direction: column; align-items: flex-start; gap: 12px; padding: 14px 0; }
     .profile-name { font-size: 18px; }
@@ -149,25 +168,107 @@
 
 {% block scripts %}
 <script>
-const PLAYER_TEAM = "{{ team }}";
-const PLAYER_NAME = "{{ player }}";
+const PLAYER_TEAM = {{ team|tojson }};
+const PLAYER_NAME = {{ player|tojson }};
 
 async function loadPlayer() {
   try {
     const data = await apiFetch(`/api/player/${encodeURIComponent(PLAYER_TEAM)}/${encodeURIComponent(PLAYER_NAME)}`);
     document.getElementById('player-loading').classList.add('hidden');
     document.getElementById('player-content').classList.remove('hidden');
+    // the link came from any club he played for; the bar names the one he is at
+    const club = document.getElementById('player-club');
+    if (club && data.player && data.player.team) club.textContent = data.player.team;
     renderPlayer(data);
   } catch (err) {
-    document.getElementById('player-loading').innerHTML = `<div class="text-red text-sm">Failed to load player: ${err.message}</div>`;
+    document.getElementById('player-loading').innerHTML = `<div class="text-red text-sm">Failed to load player: ${esc(err.message)}</div>`;
   }
 }
 
-function ratingCls(r) {
-  if (!r) return '';
-  if (r >= 7.0) return 'rating-lg--high';
-  if (r >= 6.0) return 'rating-lg--mid';
-  return 'rating-lg--low';
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+
+// "2026-2027" -> "2026-27"
+function shortSeason(s) { return s ? s.slice(0, 4) + '-' + s.slice(-2) : ''; }
+
+// "2018-07-04" -> "Jul 2018"
+function monthYear(iso) {
+  const d = new Date(String(iso).slice(0, 10) + 'T00:00:00Z');
+  return isNaN(d) ? '' : d.toLocaleDateString('en-GB', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+}
+
+// Every number on this page is one the match record holds for the player (or a
+// dated Transfermarkt page). null = the record holds no value: the card, cell
+// or bar is left out. 0 = measured, and nothing happened.
+function fixed(v, digits) { return v == null ? null : v.toFixed(digits); }
+function per90(v) { return v == null ? '' : `${v.toFixed(2)} per 90`; }
+
+function statCard(value, label, sub) {
+  if (value == null) return '';
+  return `<div class="stat-card"><div class="stat-card__value">${value}</div><div class="stat-card__label">${label}</div>${sub ? `<div class="stat-card__sub">${sub}</div>` : ''}</div>`;
+}
+
+function cell(v, digits) {
+  if (v == null) return '';
+  if (v === 0) return '<span class="zero">0</span>';
+  return digits == null ? v : v.toFixed(digits);
+}
+
+function profileLine(p, currentSeason) {
+  const parts = [];
+  if (p.position) parts.push(esc(p.position));
+  if (p.number) parts.push(`#${p.number}`);
+  if (p.age) parts.push(`Age ${p.age}`);
+  if (p.nationality) parts.push(esc(p.nationality));
+  if (p.height) parts.push(`${p.height} cm`);
+  if (p.market_value_eur) {
+    const dated = p.market_value_season && p.market_value_season !== currentSeason ? ` (${shortSeason(p.market_value_season)})` : '';
+    parts.push(`Value ${fmtValue(p.market_value_eur)}${dated}`);
+  }
+  if (p.contract_until) parts.push(`Contract to ${monthYear(p.contract_until)}`);
+  return parts.map(t => `<span>${t}</span>`).join('');
+}
+
+// "At Inter since Jul 2018, from Racing Club for €25.0M"
+function arrivalLine(p) {
+  const a = p.arrival;
+  if (!a && !p.joined_date) return '';
+  const club = esc((a && a.club) || p.team);
+  let line = p.joined_date ? `At ${club} since ${monthYear(p.joined_date)}` : `Joined ${club} in ${shortSeason(a.season)}`;
+  if (a) {
+    if (a.from_club) line += `, ${a.is_loan ? 'on loan from' : 'from'} ${esc(a.from_club)}`;
+    if (a.fee_eur) line += a.is_loan ? ` (${fmtValue(a.fee_eur)} loan fee)` : ` for ${fmtValue(a.fee_eur)}`;
+    else if (a.free) line += ' on a free transfer';
+  }
+  return `<div class="profile-meta" style="margin-top:6px;">${line}</div>`;
+}
+
+function seasonCards(ss, gk, currentSeason) {
+  if (!ss || ss.matches == null) return '';
+  const title = ss.season === currentSeason
+    ? `${shortSeason(ss.season)} season`
+    : `${shortSeason(ss.season)} · his last season in the record`;
+  const starts = `${ss.starts} ${ss.starts === 1 ? 'start' : 'starts'}`;
+  const reds = ss.red_cards ? `${ss.red_cards} red` : '';
+  const cards = gk ? [
+    statCard(ss.matches, 'Matches', starts),
+    statCard(ss.minutes, 'Minutes'),
+    statCard(ss.saves, 'Saves', per90(ss.saves_per_90)),
+    statCard(ss.goals_conceded, 'Conceded', per90(ss.goals_conceded_per_90)),
+    statCard(ss.clean_sheets, 'Clean sheets'),
+    statCard(ss.yellow_cards, 'Yellow cards', reds),
+  ] : [
+    statCard(ss.matches, 'Matches', starts),
+    statCard(ss.minutes, 'Minutes'),
+    statCard(ss.goals, 'Goals', per90(ss.goals_per_90)),
+    statCard(fixed(ss.xg, 1), 'xG', per90(ss.xg_per_90)),
+    statCard(ss.assists, 'Assists'),
+    statCard(fixed(ss.xa, 1), 'xA', per90(ss.xa_per_90)),
+    statCard(ss.total_shots, 'Shots', ss.shots_on_target != null ? `${ss.shots_on_target} on target` : ''),
+    statCard(ss.yellow_cards, 'Yellow cards', reds),
+  ];
+  return `<div class="season-title">${title}</div><div class="stats-grid">${cards.join('')}</div>`;
 }
 
 function renderPlayer(data) {
@@ -178,91 +279,44 @@ function renderPlayer(data) {
   const mvh = data.market_value_history || [];
   const careerHistory = data.career_history || [];
   const careerGaps = data.career_gaps || [];
+  const gk = !!p.is_gk;
 
   const initials = (p.name || '??').split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase();
 
-  // Profile header
-  let metaParts = [];
-  if (p.position) metaParts.push(`<span>${p.position}</span>`);
-  if (p.number) metaParts.push(`<span>#${p.number}</span>`);
-  if (p.age) metaParts.push(`<span>Age ${p.age}</span>`);
-  if (p.nationality) metaParts.push(`<span>${p.nationality}</span>`);
-  if (p.height) metaParts.push(`<span>${p.height} cm</span>`);
-  // Market value — try new field first, then legacy
-  const mvVal = p.market_value_eur || p.market_value;
-  if (mvVal) {
-    const fmtMv = mvVal >= 1000000 ? '€' + (mvVal / 1000000).toFixed(1) + 'M' : '€' + (mvVal / 1000).toFixed(0) + 'K';
-    metaParts.push(`<span>Value: ${fmtMv}</span>`);
-  } else if (mvh.length) {
-    const latest = mvh[mvh.length - 1];
-    const fmtMv = latest.value >= 1000000 ? '€' + (latest.value / 1000000).toFixed(1) + 'M' : '€' + (latest.value / 1000).toFixed(0) + 'K';
-    metaParts.push(`<span>Value: ${fmtMv}</span>`);
-  }
-
   let html = `<div class="profile-header">
-    <div class="profile-avatar">${initials}</div>
+    <div class="profile-avatar">${esc(initials)}</div>
     <div class="profile-info">
-      <div class="profile-name">${p.name}</div>
+      <div class="profile-name">${esc(p.name)}</div>
       <div class="profile-meta">
-        <span><a href="/team/${encodeURIComponent(p.team)}" style="color:var(--accent);">${p.team}</a></span>
-        ${metaParts.join('')}
+        <span><a href="/team/${encodeURIComponent(p.team)}" style="color:var(--accent);">${esc(p.team)}</a></span>
+        ${profileLine(p, data.current_season)}
       </div>
+      ${arrivalLine(p)}
     </div>
   </div>`;
 
-  // Season stats cards
-  if (Object.keys(ss).length) {
-    const passAcc = ss.total_passes > 0 ? Math.round(ss.accurate_passes / ss.total_passes * 100) : null;
-    html += `<div class="stats-grid">
-      <div class="stat-card"><div class="stat-card__value">${ss.matches || 0}</div><div class="stat-card__label">Matches</div></div>
-      <div class="stat-card"><div class="stat-card__value">${ss.starts || 0}</div><div class="stat-card__label">Starts</div></div>
-      <div class="stat-card"><div class="stat-card__value">${ss.minutes || 0}</div><div class="stat-card__label">Minutes</div></div>
-      <div class="stat-card"><div class="stat-card__value">${ss.goals || 0}</div><div class="stat-card__label">Goals</div></div>
-      <div class="stat-card"><div class="stat-card__value">${ss.assists || 0}</div><div class="stat-card__label">Assists</div></div>
-      ${ss.xg != null ? `<div class="stat-card"><div class="stat-card__value">${ss.xg.toFixed(1)}</div><div class="stat-card__label">xG</div></div>` : ''}
-      ${ss.xa != null ? `<div class="stat-card"><div class="stat-card__value">${ss.xa.toFixed(1)}</div><div class="stat-card__label">xA</div></div>` : ''}
-      ${ss.avg_rating != null ? `<div class="stat-card"><div class="stat-card__value" style="color:${ss.avg_rating >= 7 ? 'var(--green)' : ss.avg_rating >= 6.5 ? 'var(--amber)' : 'var(--text-primary)'}">${ss.avg_rating}</div><div class="stat-card__label">Avg Rating</div></div>` : ''}
-      ${ss.total_shots ? `<div class="stat-card"><div class="stat-card__value">${ss.total_shots}</div><div class="stat-card__label">Shots</div></div>` : ''}
-      ${ss.key_passes ? `<div class="stat-card"><div class="stat-card__value">${ss.key_passes}</div><div class="stat-card__label">Key Passes</div></div>` : ''}
-      ${passAcc ? `<div class="stat-card"><div class="stat-card__value">${passAcc}%</div><div class="stat-card__label">Pass Acc.</div></div>` : ''}
-      ${ss.tackles ? `<div class="stat-card"><div class="stat-card__value">${ss.tackles}</div><div class="stat-card__label">Tackles</div></div>` : ''}
-      ${ss.interceptions ? `<div class="stat-card"><div class="stat-card__value">${ss.interceptions}</div><div class="stat-card__label">Interceptions</div></div>` : ''}
-      ${ss.ball_recoveries ? `<div class="stat-card"><div class="stat-card__value">${ss.ball_recoveries}</div><div class="stat-card__label">Recoveries</div></div>` : ''}
-      ${ss.dribbles_total ? `<div class="stat-card"><div class="stat-card__value">${ss.dribbles_won}/${ss.dribbles_total}</div><div class="stat-card__label">Dribbles W/T</div></div>` : ''}
-      ${ss.progressive_carries ? `<div class="stat-card"><div class="stat-card__value">${ss.progressive_carries}</div><div class="stat-card__label">Prog. Carries</div></div>` : ''}
-      ${ss.aerial_won || ss.aerial_lost ? `<div class="stat-card"><div class="stat-card__value">${ss.aerial_won}/${ss.aerial_won + ss.aerial_lost}</div><div class="stat-card__label">Aerials W/T</div></div>` : ''}
-      ${ss.clearances ? `<div class="stat-card"><div class="stat-card__value">${ss.clearances}</div><div class="stat-card__label">Clearances</div></div>` : ''}
-      ${ss.blocks ? `<div class="stat-card"><div class="stat-card__value">${ss.blocks}</div><div class="stat-card__label">Blocks</div></div>` : ''}
-      ${ss.big_chances_created ? `<div class="stat-card"><div class="stat-card__value">${ss.big_chances_created}</div><div class="stat-card__label">Big Chances C.</div></div>` : ''}
-      ${ss.big_chances_missed ? `<div class="stat-card"><div class="stat-card__value">${ss.big_chances_missed}</div><div class="stat-card__label">Big Chances M.</div></div>` : ''}
-      ${ss.fouls ? `<div class="stat-card"><div class="stat-card__value">${ss.fouls}</div><div class="stat-card__label">Fouls</div></div>` : ''}
-      ${ss.was_fouled ? `<div class="stat-card"><div class="stat-card__value">${ss.was_fouled}</div><div class="stat-card__label">Fouled</div></div>` : ''}
-      ${ss.offsides ? `<div class="stat-card"><div class="stat-card__value">${ss.offsides}</div><div class="stat-card__label">Offsides</div></div>` : ''}
-      ${ss.touches ? `<div class="stat-card"><div class="stat-card__value">${ss.touches}</div><div class="stat-card__label">Touches</div></div>` : ''}
-      ${ss.saves ? `<div class="stat-card"><div class="stat-card__value">${ss.saves}</div><div class="stat-card__label">Saves</div></div>` : ''}
-    </div>`;
+  // Why the page is empty, when it is: the two cases look the same otherwise.
+  if (data.record === 'unreadable') {
+    html += `<div class="notice">The match record could not be read, so there are no numbers to show for ${esc(p.name)} right now.</div>`;
+  } else if (data.record === 'no_player') {
+    html += `<div class="notice">The match record holds no Serie A match for ${esc(p.name)} at ${esc(p.team)}.</div>`;
   }
 
-  // Tabs
-  html += `<div class="player-tabs">
-    <button class="player-tab active" onclick="switchPlayerTab('form')">Form</button>
-    <button class="player-tab" onclick="switchPlayerTab('matches')">Match Log</button>
-    <button class="player-tab" onclick="switchPlayerTab('career')">Career</button>
-    ${mvh.length ? '<button class="player-tab" onclick="switchPlayerTab(\'value\')">Market Value</button>' : ''}
-  </div>`;
+  html += seasonCards(ss, gk, data.current_season);
 
-  // Form tab (rating chart for last matches)
-  html += `<div id="ptab-form" class="player-tab-content active">${renderFormChart(ml)}</div>`;
-
-  // Match log tab
-  html += `<div id="ptab-matches" class="player-tab-content">${renderMatchLog(ml, p)}</div>`;
-
-  // Career tab
-  html += `<div id="ptab-career" class="player-tab-content">${renderCareer(career, careerHistory, careerGaps, p)}</div>`;
-
-  // Market value tab
-  if (mvh.length) {
-    html += `<div id="ptab-value" class="player-tab-content">${renderMarketValue(mvh)}</div>`;
+  if (ml.length || careerHistory.length || mvh.length) {
+    html += `<div class="player-tabs">
+      <button class="player-tab active" onclick="switchPlayerTab('form')">Form</button>
+      <button class="player-tab" onclick="switchPlayerTab('matches')">Match Log</button>
+      <button class="player-tab" onclick="switchPlayerTab('career')">Career</button>
+      ${mvh.length ? '<button class="player-tab" onclick="switchPlayerTab(\'value\')">Market Value</button>' : ''}
+    </div>`;
+    html += `<div id="ptab-form" class="player-tab-content active">${renderFormChart(ml, gk, career.recent)}</div>`;
+    html += `<div id="ptab-matches" class="player-tab-content">${renderMatchLog(ml, p)}</div>`;
+    html += `<div id="ptab-career" class="player-tab-content">${renderCareer(career, careerHistory, careerGaps, p)}</div>`;
+    if (mvh.length) {
+      html += `<div id="ptab-value" class="player-tab-content">${renderMarketValue(mvh)}</div>`;
+    }
   }
 
   document.getElementById('player-content').innerHTML = html;
@@ -284,26 +338,49 @@ function switchPlayerTab(tab) {
   }
 }
 
-function renderFormChart(ml) {
-  const recent = ml.slice(0, 15).reverse();
-  if (!recent.length) return '<div class="text-sm text-tertiary text-center py-8">No match data for form chart.</div>';
+// The last 15 matches, oldest on the left. An outfield player's bar is his xG
+// that match, green when he scored (the dot is how many); a keeper's is his
+// saves, green on a clean sheet. A match with no value has a grey stub.
+function renderFormChart(ml, gk, recent) {
+  const last = ml.slice(0, 15).reverse();
+  if (!last.length) return '<div class="text-sm text-tertiary text-center py-8">No match in the record to draw.</div>';
 
-  const maxR = 10;
-  let bars = recent.map(m => {
-    const r = m.rating || 0;
-    const h = Math.max(4, (r / maxR) * 80);
-    const color = r >= 7.5 ? 'var(--green)' : r >= 7.0 ? 'rgba(74,222,128,0.6)' : r >= 6.5 ? 'var(--amber)' : r >= 6.0 ? 'rgba(251,191,36,0.5)' : r > 0 ? 'var(--red)' : 'var(--bg-tertiary)';
-    const opp = m.opponent || '';
-    const goals = m.goals ? `⚽${m.goals}` : '';
-    return `<div class="form-bar" style="height:${h}px;background:${color};" title="${opp}: ${r || 'N/A'} ${goals}">
-      <div class="form-bar__value" style="color:${color};">${r ? r.toFixed(1) : ''}</div>
-      <div class="form-bar__label">${opp.slice(0, 3)}</div>
+  const key = gk ? 'saves' : 'xg';
+  const top = Math.max(...last.map(m => m[key] || 0), gk ? 1 : 0.1);
+  const bars = last.map(m => {
+    const v = m[key];
+    const height = v == null ? 3 : Math.max(3, Math.round(v / top * 78));
+    const good = gk ? m.goals_conceded === 0 : (m.goals || 0) > 0;
+    const cls = ['form-bar', v == null ? 'form-bar--blank' : good ? 'form-bar--good' : '', m.is_starter ? '' : 'form-bar--bench'].join(' ');
+    const shown = v == null ? '' : gk ? v : v.toFixed(1);
+    const dot = !gk && m.goals ? `<div class="form-bar__goals">${m.goals}</div>` : '';
+    const tip = gk
+      ? `${m.date} ${m.is_home ? 'v' : 'at'} ${m.opponent}: ${v ?? '?'} saves, ${m.goals_conceded ?? '?'} conceded`
+      : `${m.date} ${m.is_home ? 'v' : 'at'} ${m.opponent}: ${v == null ? 'no' : v.toFixed(2)} xG, ${m.goals ?? '?'} goals, ${m.total_shots ?? '?'} shots, ${m.minutes ?? '?'} min`;
+    return `<div class="form-col" title="${esc(tip)}">
+      ${dot}<div class="form-bar__value">${shown}</div>
+      <div class="${cls}" style="height:${height}px;"></div>
+      <div class="form-bar__label">${esc((m.opponent || '').slice(0, 3))}</div>
     </div>`;
   }).join('');
 
+  let summary = '';
+  if (recent && recent.matches) {
+    const bits = gk
+      ? [[recent.saves, 'saves', 'save'], [recent.goals_conceded, 'conceded'], [recent.clean_sheets, 'clean sheets', 'clean sheet']]
+      : [[recent.goals, 'goals', 'goal'], [fixed(recent.xg, 1), 'xG'], [recent.total_shots, 'shots', 'shot'], [recent.shots_on_target, 'on target'], [recent.assists, 'assists', 'assist']];
+    const said = bits.filter(([v]) => v != null).map(([v, many, one]) => `<b>${v}</b> ${v === 1 && one ? one : many}`).join(' · ');
+    summary = `<div class="form-summary">Last ${recent.matches} ${recent.matches === 1 ? 'match' : 'matches'} (${recent.minutes} min): ${said}</div>`;
+  }
+  const legend = gk
+    ? 'Bar: saves that match. Green: clean sheet. Faded: came off the bench.'
+    : 'Bar: xG that match. Green with a number: he scored that many. Faded: came off the bench.';
+
   return `<div class="section">
-    <div class="section__title">Rating Form (Last ${recent.length} Matches)</div>
-    <div class="form-chart" style="padding-bottom:20px;padding-top:16px;">${bars}</div>
+    <div class="section__title">${gk ? 'Saves' : 'xG'} per match, last ${last.length}</div>
+    <div class="form-chart">${bars}</div>
+    ${summary}
+    <div class="form-legend">${legend}</div>
   </div>`;
 }
 
@@ -318,6 +395,11 @@ function resultCell(m) {
   return `${m.home_score}-${m.away_score} <span style="color:${col};font-weight:800;">${letter}</span>`;
 }
 
+function bookings(m) {
+  return '<span class="booking booking--yellow"></span>'.repeat(Math.min(m.yellow_cards || 0, 2))
+    + (m.red_cards ? '<span class="booking booking--red"></span>' : '');
+}
+
 function matchLogRow(m, p, gk) {
   const isHome = m.is_home;
   const opp = m.opponent || '?';
@@ -328,47 +410,46 @@ function matchLogRow(m, p, gk) {
   const awayT = isHome ? opp : team;
   const matchDate = m.date || '';
   const matchLink = `/match/${matchDate}/${encodeURIComponent(homeT)}/${encodeURIComponent(awayT)}`;
-  const rc = ratingCls(m.rating);
-  const cs = gk && m.conceded === 0 && m.minutes >= 60;
 
   const core = `<td class="text-tertiary font-mono">${matchDate.slice(5)}</td>
       <td style="color:${venueCol};font-weight:700;text-align:center;">${venue}</td>
-      <td><a href="/team/${encodeURIComponent(opp)}" class="match-link">${opp}</a></td>
+      <td><a href="/team/${encodeURIComponent(opp)}" class="match-link">${esc(opp)}</a></td>
       <td class="text-center match-log__result"><a href="${matchLink}" class="match-link">${resultCell(m)}</a></td>
       <td class="text-center">${m.is_starter ? '●' : '<span class="text-tertiary">○</span>'}</td>
-      <td class="text-center text-tertiary font-mono">${m.minutes}'</td>
-      <td class="text-center">${m.rating ? `<span class="rating-lg ${rc}">${m.rating}</span>` : '-'}</td>`;
+      <td class="text-center text-tertiary font-mono">${m.minutes == null ? '' : m.minutes + "'"}</td>`;
   if (gk) {
+    const clean = m.goals_conceded === 0 && m.minutes >= 60;
     return `<tr>${core}
-      <td class="text-center">${m.saves || 0}</td>
-      <td class="text-center" style="color:${m.conceded ? 'var(--red)' : 'var(--green)'}">${m.conceded ?? '-'}</td>
-      <td class="text-center">${cs ? '<span style="color:var(--green)">✓</span>' : ''}</td>
-      <td class="text-center text-tertiary">${m.total_passes ? Math.round(100 * (m.accurate_passes || 0) / m.total_passes) + '%' : ''}</td>
+      <td class="text-center">${cell(m.saves)}</td>
+      <td class="text-center" style="color:${m.goals_conceded ? 'var(--red)' : 'var(--green)'}">${m.goals_conceded ?? ''}</td>
+      <td class="text-center">${clean ? '<span style="color:var(--green)">✓</span>' : ''}</td>
+      <td class="text-center">${bookings(m)}</td>
     </tr>`;
   }
   return `<tr>${core}
-      <td class="text-center">${m.goals || ''}</td>
-      <td class="text-center">${m.assists || ''}</td>
-      <td class="text-center text-tertiary">${m.xg != null ? m.xg.toFixed(2) : ''}</td>
-      <td class="text-center text-tertiary">${m.total_shots || ''}</td>
-      <td class="text-center text-tertiary">${m.key_passes || ''}</td>
-      <td class="text-center text-tertiary">${m.tackles || ''}</td>
+      <td class="text-center">${cell(m.goals)}</td>
+      <td class="text-center">${cell(m.assists)}</td>
+      <td class="text-center">${cell(m.xg, 2)}</td>
+      <td class="text-center">${cell(m.xa, 2)}</td>
+      <td class="text-center">${cell(m.total_shots)}</td>
+      <td class="text-center">${cell(m.shots_on_target)}</td>
+      <td class="text-center">${bookings(m)}</td>
     </tr>`;
 }
 
 function matchLogHead(gk) {
-  const core = '<th>Date</th><th>V</th><th>Opponent</th><th>Result</th><th>XI</th><th>Min</th><th>Rtg</th>';
+  const core = '<th>Date</th><th>V</th><th>Opponent</th><th>Result</th><th>XI</th><th>Min</th>';
   return gk
-    ? core + '<th>Saves</th><th>Conc</th><th>CS</th><th>Pass%</th>'
-    : core + '<th>G</th><th>A</th><th>xG</th><th>Sh</th><th>KP</th><th>Tkl</th>';
+    ? core + '<th>Saves</th><th>Conc</th><th>CS</th><th>Cards</th>'
+    : core + '<th>G</th><th>A</th><th>xG</th><th>xA</th><th>Sh</th><th>SoT</th><th>Cards</th>';
 }
 
 function renderMatchLog(ml, p) {
-  if (!ml.length) return '<div class="text-sm text-tertiary text-center py-8">No match log available.</div>';
+  if (!ml.length) return '<div class="text-sm text-tertiary text-center py-8">No match in the record.</div>';
   const gk = !!p.is_gk;
   const rows = ml.map(m => matchLogRow(m, p, gk)).join('');
   return `<div class="section" style="overflow-x:auto;">
-    <div class="section__title">Match Log (${ml.length} matches)</div>
+    <div class="section__title">Match Log (last ${ml.length})</div>
     <table class="match-log">
       <thead><tr>${matchLogHead(gk)}</tr></thead>
       <tbody>${rows}</tbody>
@@ -376,55 +457,58 @@ function renderMatchLog(ml, p) {
   </div>`;
 }
 
-let _careerSeasons = {};   // click-target id -> by_season rows
-
 function toggleCareerClub(cid) {
   const el = document.getElementById(cid);
   if (el) el.hidden = !el.hidden;
 }
 
-async function toggleSeasonLog(rowId, season, club) {
-  const el = document.getElementById(rowId);
+async function toggleSeasonLog(row) {
+  const el = document.getElementById(row.dataset.log);
   if (!el) return;
   if (!el.hidden) { el.hidden = true; return; }
   el.hidden = false;
-  const cell = el.querySelector('td');
-  if (cell.dataset.loaded) return;
-  cell.innerHTML = '<span class="text-tertiary text-sm">Loading matches…</span>';
+  const box = el.querySelector('td');
+  if (box.dataset.loaded) return;
+  box.innerHTML = '<span class="text-tertiary text-sm">Loading matches…</span>';
   try {
-    const d = await apiFetch(`/api/player/${encodeURIComponent(PLAYER_TEAM)}/${encodeURIComponent(PLAYER_NAME)}?season=${encodeURIComponent(season)}&club=${encodeURIComponent(club)}`);
+    const d = await apiFetch(`/api/player/${encodeURIComponent(PLAYER_TEAM)}/${encodeURIComponent(PLAYER_NAME)}?season=${encodeURIComponent(row.dataset.season)}&club=${encodeURIComponent(row.dataset.club)}`);
     const ml = d.match_log || [];
     const gk = !!(d.player || {}).is_gk;
-    cell.innerHTML = ml.length
+    box.innerHTML = ml.length
       ? `<div style="overflow-x:auto;"><table class="match-log">
            <thead><tr>${matchLogHead(gk)}</tr></thead>
            <tbody>${ml.map(m => matchLogRow(m, d.player || {}, gk)).join('')}</tbody>
          </table></div>`
-      : '<span class="text-tertiary text-sm">No matches recorded.</span>';
-    cell.dataset.loaded = '1';
+      : '<span class="text-tertiary text-sm">No match in the record.</span>';
+    box.dataset.loaded = '1';
   } catch (e) {
-    cell.innerHTML = `<span class="text-red text-sm">Failed: ${e.message}</span>`;
+    box.innerHTML = `<span class="text-red text-sm">Failed: ${esc(e.message)}</span>`;
   }
 }
 
 function seasonRows(t, ci, gk) {
   const bys = t.by_season || [];
-  if (!bys.length) return '<div class="text-tertiary text-sm" style="padding:8px 12px;">No per-season data in tracked leagues.</div>';
+  if (!bys.length) return '<div class="text-tertiary text-sm" style="padding:8px 12px;">No season in the record.</div>';
   const cols = gk
-    ? '<th>Season</th><th>Apps</th><th>Min</th><th>Rtg</th><th>Saves</th><th>Conc</th><th>CS</th>'
-    : '<th>Season</th><th>Apps</th><th>Min</th><th>Rtg</th><th>G</th><th>A</th>';
+    ? '<th>Season</th><th>Apps</th><th>Min</th><th>Saves</th><th>Conc</th><th>CS</th>'
+    : '<th>Season</th><th>Apps</th><th>Min</th><th>G</th><th>A</th><th>xG</th>';
   const rows = bys.map((r, si) => {
     const logId = `cs-log-${ci}-${si}`;
-    const main = gk
-      ? `<td>${r.matches}</td><td>${r.minutes.toLocaleString()}</td><td>${r.avg_rating ?? '-'}</td><td>${r.saves ?? '-'}</td><td>${r.conceded ?? '-'}</td><td>${r.clean_sheets ?? '-'}</td>`
-      : `<td>${r.matches}</td><td>${r.minutes.toLocaleString()}</td><td>${r.avg_rating ?? '-'}</td><td>${r.goals}</td><td>${r.assists}</td>`;
-    return `<tr class="cs-row" style="cursor:pointer;" title="clicca: partite della stagione"
-        onclick="toggleSeasonLog('${logId}', '${r.season}', '${t.team.replace(/'/g, "\\'")}')">
-        <td class="font-mono">${r.season}</td>${main}</tr>
-      <tr id="${logId}" hidden><td colspan="7" style="padding:6px 10px;background:var(--bg-primary);"></td></tr>`;
+    const numbers = gk
+      ? `<td>${cell(r.saves)}</td><td>${cell(r.goals_conceded)}</td><td>${cell(r.clean_sheets)}</td>`
+      : `<td>${cell(r.goals)}</td><td>${cell(r.assists)}</td><td>${cell(r.xg, 1)}</td>`;
+    return `<tr class="cs-row" style="cursor:pointer;" title="Show this season's matches"
+        data-log="${logId}" data-season="${esc(r.season)}" data-club="${esc(t.team)}" onclick="toggleSeasonLog(this)">
+        <td class="font-mono">${shortSeason(r.season)}</td><td>${r.matches}</td><td>${r.minutes.toLocaleString()}</td>${numbers}</tr>
+      <tr id="${logId}" hidden><td colspan="6" style="padding:6px 10px;background:var(--bg-primary);"></td></tr>`;
   }).join('');
-  return `<table class="match-log" style="margin:4px 0 8px;">
+  return `<table class="match-log match-log--seasons" style="margin:4px 0 8px;">
     <thead><tr>${cols}</tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function careerItem(label, value) {
+  if (value == null) return '';
+  return `<div class="career-item"><div class="career-item__label">${label}</div><div class="career-item__value">${value}</div></div>`;
 }
 
 function renderCareer(career, careerHistory, careerGaps, p) {
@@ -433,109 +517,88 @@ function renderCareer(career, careerHistory, careerGaps, p) {
   careerGaps = careerGaps || [];
   const gk = !!(p && p.is_gk);
 
-  // Build a chronological timeline: teams + gaps interleaved
+  // The clubs (most recent first, as the API sends them) with the seasons away
+  // from Serie A slotted in by date.
   if (careerHistory.length > 0) {
+    const timeline = [];
+    careerHistory.forEach((t, i) => timeline.push({ type: 'team', data: t, at: t.last_season || '', order: i }));
+    careerGaps.forEach(g => timeline.push({ type: 'gap', data: g, at: g.last_season || '', order: 999 }));
+    timeline.sort((a, b) => b.at.localeCompare(a.at) || a.order - b.order);
+
     html += `<div class="section">
       <div class="section__title">Career Path</div>
       <div class="team-history">`;
-
-    // Build timeline entries sorted by first season (chronological, oldest first)
-    const timeline = [];
-
-    // Add team entries
-    [...careerHistory].reverse().forEach(t => {
-      const firstSeason = t.seasons && t.seasons.length ? t.seasons[0] : '';
-      timeline.push({ type: 'team', data: t, sort: firstSeason });
-    });
-
-    // Add gap entries
-    careerGaps.forEach(g => {
-      timeline.push({ type: 'gap', data: g, sort: g.first_season || '' });
-    });
-
-    // Sort chronologically
-    timeline.sort((a, b) => a.sort.localeCompare(b.sort));
-
-    // Render (reverse for most recent first)
-    timeline.reverse().forEach((entry, i) => {
+    timeline.forEach((entry, i) => {
       if (entry.type === 'team') {
         const t = entry.data;
-        const isCurrent = i === 0;
-        const cls = isCurrent ? 'team-entry team-entry--current' : 'team-entry';
-        const icon = isCurrent ? '⚽' : '•';
-        const seasons = t.seasons && t.seasons.length > 3
-          ? t.seasons[0] + ' → ' + t.seasons[t.seasons.length - 1]
-          : (t.seasons || []).join(', ');
-        const matchCount = t.total_matches > 0 ? t.total_matches + ' apps' : '';
+        const latest = entry.order === 0;
+        const seasons = t.seasons && t.seasons.length > 1
+          ? shortSeason(t.seasons[0]) + ' → ' + shortSeason(t.seasons[t.seasons.length - 1])
+          : shortSeason((t.seasons || [])[0]);
         const cid = 'career-club-' + i;
-        html += `<div class="${cls}" style="cursor:pointer;" title="clicca: dettaglio per stagione" onclick="toggleCareerClub('${cid}')">
-          <div class="team-entry__icon">${icon}</div>
+        html += `<div class="team-entry${latest ? ' team-entry--current' : ''}" style="cursor:pointer;" title="Show each season" onclick="toggleCareerClub('${cid}')">
+          <div class="team-entry__icon">${latest ? '●' : '•'}</div>
           <div class="team-entry__info">
-            <div class="team-entry__name">${t.team} <span class="text-tertiary" style="font-size:10px;">▾</span></div>
+            <div class="team-entry__name">${esc(t.team)} <span class="text-tertiary" style="font-size:10px;">▾</span></div>
             <div class="team-entry__meta">${seasons}</div>
           </div>
-          ${matchCount ? `<div class="team-entry__matches">${matchCount}</div>` : ''}
+          <div class="team-entry__matches">${t.total_matches} apps</div>
         </div>
         <div id="${cid}" hidden style="margin:0 0 6px 26px;">${seasonRows(t, i, gk)}</div>`;
-      } else if (entry.type === 'gap') {
+      } else {
         const g = entry.data;
-        const seasonRange = g.n_seasons === 1
-          ? g.first_season
-          : g.first_season + ' → ' + g.last_season;
+        const range = g.n_seasons === 1 ? shortSeason(g.first_season) : shortSeason(g.first_season) + ' → ' + shortSeason(g.last_season);
         html += `<div class="team-entry team-entry--gap">
-          <div class="team-entry__icon">✈️</div>
+          <div class="team-entry__icon">↗</div>
           <div class="team-entry__info">
-            <div class="team-entry__name">Abroad</div>
-            <div class="team-entry__meta">${seasonRange} · Not in tracked leagues</div>
+            <div class="team-entry__name">Away from Serie A</div>
+            <div class="team-entry__meta">${range} · no match in the record</div>
           </div>
-          <div class="team-entry__matches">${g.n_seasons} ${g.n_seasons === 1 ? 'yr' : 'yrs'}</div>
+          <div class="team-entry__matches">${g.n_seasons} ${g.n_seasons === 1 ? 'season' : 'seasons'}</div>
         </div>`;
       }
     });
-
     html += `</div></div>`;
   }
 
-  // Career stats — GK gets keeper numbers (summed from the per-season
-  // breakdown, all clubs); outfielders keep the xG blocks.
-  if (career && Object.keys(career).length > 0) {
-    let cells;
-    if (gk) {
-      const bys = careerHistory.flatMap(t => t.by_season || []);
-      const saves = bys.reduce((a, r) => a + (r.saves || 0), 0);
-      const conc = bys.reduce((a, r) => a + (r.conceded || 0), 0);
-      const cs = bys.reduce((a, r) => a + (r.clean_sheets || 0), 0);
-      const mins = career.total_minutes || 0;
-      cells = `
-        <div class="career-item"><div class="career-item__label">Matches</div><div class="career-item__value">${career.total_matches || 0}</div></div>
-        <div class="career-item"><div class="career-item__label">Minutes</div><div class="career-item__value">${mins.toLocaleString()}</div></div>
-        <div class="career-item"><div class="career-item__label">Saves</div><div class="career-item__value">${saves.toLocaleString()}</div></div>
-        <div class="career-item"><div class="career-item__label">Conceded</div><div class="career-item__value">${conc.toLocaleString()}</div></div>
-        <div class="career-item"><div class="career-item__label">Clean Sheets</div><div class="career-item__value">${cs}</div></div>
-        <div class="career-item"><div class="career-item__label">Conc/90</div><div class="career-item__value">${mins ? (conc / (mins / 90)).toFixed(2) : '-'}</div></div>
-        <div class="career-item"><div class="career-item__label">Saves/90</div><div class="career-item__value">${mins ? (saves / (mins / 90)).toFixed(2) : '-'}</div></div>
-        <div class="career-item"><div class="career-item__label">Position</div><div class="career-item__value">GK</div></div>`;
-    } else {
-      cells = `
-        <div class="career-item"><div class="career-item__label">Matches</div><div class="career-item__value">${career.total_matches || 0}</div></div>
-        <div class="career-item"><div class="career-item__label">Minutes</div><div class="career-item__value">${(career.total_minutes || 0).toLocaleString()}</div></div>
-        <div class="career-item"><div class="career-item__label">Goals</div><div class="career-item__value">${career.total_goals || 0}</div></div>
-        <div class="career-item"><div class="career-item__label">Assists</div><div class="career-item__value">${career.total_assists || 0}</div></div>
-        <div class="career-item"><div class="career-item__label">Total xG</div><div class="career-item__value">${(career.total_xg || 0).toFixed(1)}</div></div>
-        <div class="career-item"><div class="career-item__label">Total xA</div><div class="career-item__value">${(career.total_xa || 0).toFixed(1)}</div></div>
-        <div class="career-item"><div class="career-item__label">xG/90</div><div class="career-item__value">${(career.xg_per_90 || 0).toFixed(2)}</div></div>
-        <div class="career-item"><div class="career-item__label">xA/90</div><div class="career-item__value">${(career.xa_per_90 || 0).toFixed(2)}</div></div>
-        ${career.position ? `<div class="career-item"><div class="career-item__label">Position</div><div class="career-item__value">${career.position}</div></div>` : ''}
-        ${career.recent_form_xg ? `<div class="career-item"><div class="career-item__label">Recent xG/90</div><div class="career-item__value">${career.recent_form_xg.toFixed(2)}</div></div>` : ''}`;
-    }
+  // Career totals: every Serie A match the record holds for him, all clubs.
+  if (career && career.matches) {
+    const cells = gk ? [
+      careerItem('Matches', career.matches),
+      careerItem('Minutes', career.minutes.toLocaleString()),
+      careerItem('Saves', career.saves == null ? null : career.saves.toLocaleString()),
+      careerItem('Conceded', career.goals_conceded == null ? null : career.goals_conceded.toLocaleString()),
+      careerItem('Clean Sheets', career.clean_sheets),
+      careerItem('Saves / 90', fixed(career.saves_per_90, 2)),
+      careerItem('Conceded / 90', fixed(career.goals_conceded_per_90, 2)),
+    ] : [
+      careerItem('Matches', career.matches),
+      careerItem('Minutes', career.minutes.toLocaleString()),
+      careerItem('Goals', career.goals),
+      careerItem('Assists', career.assists),
+      careerItem('xG', fixed(career.xg, 1)),
+      careerItem('xA', fixed(career.xa, 1)),
+      careerItem('Goals / 90', fixed(career.goals_per_90, 2)),
+      careerItem('xG / 90', fixed(career.xg_per_90, 2)),
+      careerItem('xA / 90', fixed(career.xa_per_90, 2)),
+      careerItem('Shots / 90', fixed(career.shots_per_90, 2)),
+    ];
+    const span = career.first_season === career.last_season
+      ? shortSeason(career.first_season)
+      : `${shortSeason(career.first_season)} to ${shortSeason(career.last_season)}`;
+    // Shot locations, and so xG, start in 2012-13: an older career has fewer.
+    const partial = !gk && career.xg_matches < career.matches
+      ? `<div class="form-legend">xG and xA cover ${career.xg_matches} of his ${career.matches} matches${career.first_season < '2012-2013' ? ': the record has shot locations from 2012-13' : ''}.</div>`
+      : '';
     html += `<div class="section">
-      <div class="section__title">Career Statistics</div>
-      <div class="career-grid">${cells}</div>
+      <div class="section__title">Serie A career, ${span}</div>
+      <div class="career-grid">${cells.join('')}</div>
+      ${partial}
     </div>`;
   }
 
   if (!html) {
-    return '<div class="text-sm text-tertiary text-center py-8">No career data available.</div>';
+    return '<div class="text-sm text-tertiary text-center py-8">No Serie A match in the record.</div>';
   }
   return html;
 }
