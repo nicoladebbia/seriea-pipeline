@@ -604,126 +604,6 @@ def predict_player_markets(
     }
 
 
-_START_CALIBRATION_PATH = DATA_DIR / "models" / "player_floors" / "start_calibration.json"
-_START_CAL_CACHE: dict = {"mtime": None, "knots": None}
-
-
-def start_calibration() -> list[tuple[float, float]] | None:
-    """Isotonic knots [(start_pct/100, P(actually started))] fitted by
-    measure_start_calibration(); None when the table has not been built."""
-    try:
-        mtime = _START_CALIBRATION_PATH.stat().st_mtime
-    except OSError:
-        return None
-    if _START_CAL_CACHE["mtime"] != mtime:
-        try:
-            doc = json.loads(_START_CALIBRATION_PATH.read_text())
-            _START_CAL_CACHE["knots"] = [(float(x), float(y)) for x, y in doc["knots"]]
-        except (OSError, ValueError, KeyError, TypeError):
-            _START_CAL_CACHE["knots"] = None
-        _START_CAL_CACHE["mtime"] = mtime
-    return _START_CAL_CACHE["knots"]
-
-
-def calibrated_start_prob(start_pct: float, knots: list[tuple[float, float]] | None = None) -> float:
-    """P(starts) for the predictor's start% — linear interpolation on the
-    isotonic knots, clipped at the ends; the raw start%/100 when no table exists.
-    Measured 2026-09-05 on 3,802 archived predictions (Feb–Sep 2026): the
-    predictor is overconfident in EVERY bucket (XI mean 0.92 -> started 0.74,
-    'likely' 0.75 -> 0.51, 'certain' 0.997 -> 0.82); isotonic cut Brier
-    0.213 -> 0.170 (base rate 0.249)."""
-    x = max(0.0, min(1.0, float(start_pct) / 100.0))
-    knots = knots if knots is not None else start_calibration()
-    if not knots:
-        return x
-    if x <= knots[0][0]:
-        return knots[0][1]
-    for (x0, y0), (x1, y1) in zip(knots, knots[1:]):
-        if x <= x1:
-            return y0 if x1 == x0 else y0 + (y1 - y0) * (x - x0) / (x1 - x0)
-    return knots[-1][1]
-
-
-def measure_start_calibration(archive_dir: Path | None = None, pms=None, *, min_rows: int = 500,
-                              write: bool = True) -> dict:
-    """Refit path for calibrated_start_prob: join every archived lineup prediction
-    (data/lineup_history/predictions_*.json, the daily 08:00 snapshot) to the next
-    played fixture between the same clubs (≤10 days later) and compare start% with
-    whether the player actually started (pms is_starter; absent from the stats =
-    did not start). Names are accent-folded; a name the club never fielded in pms
-    is dropped as a join miss (0.8% live). Fits isotonic regression, writes the
-    knots + diagnostics. Run: python3 -m scripts.betting.player_predictions calibrate-start"""
-    import glob as _glob
-    import unicodedata
-
-    import numpy as np
-    import pandas as pd
-
-    def fold(n):
-        return "".join(c for c in unicodedata.normalize("NFKD", str(n)) if not unicodedata.combining(c)).lower().strip()
-
-    archive_dir = archive_dir or (DATA_DIR / "lineup_history")
-    if pms is None:
-        pms = pd.read_parquet(_PMS_PATH, columns=["date", "team", "opponent", "is_home", "player_name", "is_starter"])
-    pms = pms.copy()
-    pms["date"] = pd.to_datetime(pms["date"]).dt.strftime("%Y-%m-%d")
-    pms["key"] = pms["player_name"].map(fold)
-    fixt = pms[pms["is_home"] == True].groupby(["team", "opponent"])["date"].apply(sorted).to_dict()  # noqa: E712
-    actual = {(r.date, r.team, r.key): bool(r.is_starter) for r in pms.itertuples()}
-    known = pms.groupby("team")["key"].apply(set).to_dict()
-    rows: dict = {}
-    files = sorted(_glob.glob(str(archive_dir / "predictions_*.json")))
-    for f in files:
-        stamp = Path(f).name[len("predictions_"):][:15]
-        gen = f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}"
-        try:
-            doc = json.loads(Path(f).read_text())
-        except (OSError, ValueError):
-            continue
-        for m in (doc.get("matches") or {}).values():
-            h, a = m.get("home_team"), m.get("away_team")
-            dates = [x for x in fixt.get((h, a), []) if x >= gen and (pd.Timestamp(x) - pd.Timestamp(gen)).days <= 10]
-            if not dates:
-                continue
-            date = dates[0]
-            for side, team in (("home_lineup", h), ("away_lineup", a)):
-                for grp in ("predicted_xi", "bench"):
-                    for p in (m.get(side) or {}).get(grp) or []:
-                        sp = p.get("start_pct")
-                        key = fold(p.get("name", ""))
-                        if sp is None or key not in known.get(team, set()):
-                            continue
-                        rows[(date, team, key)] = (float(sp) / 100.0, float(actual.get((date, team, key), False)))
-    n = len(rows)
-    out: dict = {"n": n, "n_archives": len(files), "min_rows": min_rows}
-    if n < min_rows:
-        out["knots"] = None
-        out["reason"] = f"only {n} joined rows (< {min_rows})"
-        return out
-    x = np.array([v[0] for v in rows.values()])
-    y = np.array([v[1] for v in rows.values()])
-    from sklearn.isotonic import IsotonicRegression
-    iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip").fit(x, y)
-    grid = np.round(np.linspace(0.0, 1.0, 41), 3)
-    knots = [(float(g), round(float(iso.predict([g])[0]), 4)) for g in grid]
-    out.update({
-        "fitted_at": datetime.now(UTC).isoformat(),
-        "dates": [min(k[0] for k in rows), max(k[0] for k in rows)],
-        "brier_raw": round(float(((x - y) ** 2).mean()), 4),
-        "brier_calibrated": round(float(((iso.predict(x) - y) ** 2).mean()), 4),
-        "brier_base": round(float(((y.mean() - y) ** 2).mean()), 4),
-        "buckets": [{"lo": lo, "hi": hi, "n": int(((x > lo) & (x <= hi)).sum()),
-                     "pred": round(float(x[(x > lo) & (x <= hi)].mean()), 3) if ((x > lo) & (x <= hi)).any() else None,
-                     "obs": round(float(y[(x > lo) & (x <= hi)].mean()), 3) if ((x > lo) & (x <= hi)).any() else None}
-                    for lo, hi in ((-0.01, 0.1), (0.1, 0.3), (0.3, 0.5), (0.5, 0.7), (0.7, 0.85), (0.85, 0.95), (0.95, 1.0))],
-        "knots": knots,
-    })
-    if write:
-        _START_CALIBRATION_PATH.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(_START_CALIBRATION_PATH, out, indent=1)
-    return out
-
-
 def _mix_start_sub(start: dict, sub: dict, s: float) -> dict:
     """s × start-branch + (1 − s) × sub-branch on every probability and expected
     count, incl. the per-half split; labels/source/calibration stay from the
@@ -792,27 +672,34 @@ def predict_match_players(
                 team=team, opponent=opponent, position=pl.get("position"), is_home=is_home,
                 pms=pms, base_rates=base_rates, calib=calib, as_of=as_of,
             )
-            pred = predict_player_markets(is_starter=pl.get("is_starter", True), **common)
+            in_eleven = bool(pl.get("is_starter", True))
+            pred = predict_player_markets(is_starter=in_eleven, **common)
             s_start = pl.get("start_pct")
-            if (pred and pred.get("markets") and pl.get("lineup") == "predicted" and pl.get("is_starter", True)
-                    and isinstance(s_start, int | float)):
-                # A PREDICTED starter is priced as the mixture
+            if pred and pred.get("markets") and pl.get("lineup") == "predicted" and isinstance(s_start, int | float):
+                # A man of a PREDICTED squad is priced as the mixture
                 #   P(starts) × P(market | starts) + (1 − P(starts)) × P(market | off the bench)
-                # with P(starts) = the predictor's start% passed through the MEASURED
-                # isotonic calibration (a 'certain' 99.7% actually starts 82% of the
-                # time, a 'likely' 72% starts 43%). Until 2026-09-05 a predicted starter
-                # was priced at his full minutes. Law of total probability; the
-                # calibration is measured, not assumed (measure_start_calibration).
-                s_cal = calibrated_start_prob(s_start)
-                if s_cal < 1.0:
-                    sub = predict_player_markets(is_starter=False, **common)
-                    if sub and sub.get("markets"):
-                        pred = _mix_start_sub(pred, sub, s_cal)
+                # (law of total probability), in the predicted eleven or behind
+                # it: a man at 48% on the bench and one at 52% in the eleven are
+                # nearly the same bet. P(starts) is the line-up predictor's own
+                # number, measured walk-forward on the record
+                # (scripts/prediction/lineup_predictor.validate: what it calls 90%
+                # starts 91%); it writes none when its gate has not passed, and
+                # the man is then priced by where he is listed, like the last
+                # eleven. The old predictor's start% went through an isotonic map
+                # fitted on an archive of its own predictions (a 'certain' 99.7%
+                # started 82% of the time), and its bench was priced as
+                # substitutes whatever it said of them; both are gone.
+                s_start = max(0.0, min(1.0, float(s_start) / 100.0))
+                if 0.0 < s_start < 1.0:
+                    other = predict_player_markets(is_starter=not in_eleven, **common)
+                    if other and other.get("markets"):
+                        starts, comes_on = (pred, other) if in_eleven else (other, pred)
+                        pred = _mix_start_sub(starts, comes_on, s_start)
             if pred and pred.get("markets"):
                 pred["lineup"] = pl.get("lineup")
                 pred["xi_status"] = pl.get("xi_status")
                 pred["start_pct"] = pl.get("start_pct")
-                pred["start_prob"] = pred.get("start_mix")   # calibrated P(starts) when mixed
+                pred["start_prob"] = pred.get("start_mix")   # the P(starts) the price was mixed at
                 out.append(pred)
         # contribution %: this player's expected 90' count over the side's total,
         # per stat column (shots, fouls, …). Only players with a rate count;
@@ -1077,7 +964,8 @@ def lineup_entries(side_lineup: dict) -> list:
     out = []
     for grp, starter in (("predicted_xi", True), ("bench", False)):
         for p in side_lineup.get(grp, []) or []:
-            start_pct = float(p.get("start_pct") or (100.0 if starter else 0.0))
+            # None when the predictor's gate has not passed: listed, nothing claimed
+            start_pct = float(p["start_pct"]) if isinstance(p.get("start_pct"), int | float) else None
             out.append({
                 "player_name": p.get("name") or p.get("player_name", ""),
                 "player_id": p.get("player_id"),
@@ -1169,8 +1057,10 @@ def match_player_floors(match_key: str, home: str, away: str, league: str = "ser
         home_xi = confirmed_entries(confirmed.get("home_lineup"), confirmed.get("home_bench"), pms)
         away_xi = confirmed_entries(confirmed.get("away_lineup"), confirmed.get("away_bench"), pms)
     elif lp:
-        home_xi = lineup_entries(lp.get("home_lineup", {}))
-        away_xi = lineup_entries(lp.get("away_lineup", {}))
+        # a club the predictor says nothing for yet (two unplayed matches before
+        # this one, or no match in the record) is priced on its last eleven
+        home_xi = lineup_entries(lp.get("home_lineup") or {}) or recent_xi(pms, home)
+        away_xi = lineup_entries(lp.get("away_lineup") or {}) or recent_xi(pms, away)
     else:
         home_xi = recent_xi(pms, home)
         away_xi = recent_xi(pms, away)
@@ -1196,11 +1086,6 @@ if __name__ == "__main__":
                 print(f"  {v['label']:26s} n={v['n']:6d} base={v['base_rate']:.3f} brier={v['brier']:.4f} raw={v['brier_raw']:.4f} "
                       f"position={v['brier_position']:.4f} skill={v['skill_vs_position']:+.4f} z={v['z_vs_position']} "
                       f"{'PASS' if v['passed'] else '-'}")
-    elif mode == "calibrate-start":
-        res = measure_start_calibration()
-        print(json.dumps({k: v for k, v in res.items() if k != "knots"}, indent=1))
-        if res.get("knots"):
-            print("knots:", {x: y for x, y in res["knots"][::5]})
     elif mode == "validate-halves":
         res = validate_halves(league)
         print(json.dumps({"half_shares": res["half_shares"], "gate": res["gate"]}, indent=1))

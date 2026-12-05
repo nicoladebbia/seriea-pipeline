@@ -685,9 +685,9 @@ def test_player_rows_come_from_the_official_sheet_when_it_exists(monkeypatch, tm
 
 
 def test_uncertain_starter_is_priced_as_a_start_sub_mixture(monkeypatch):
-    """A predicted-XI starter at 72% is priced 0.72 × P(starts) + 0.28 × P(sub,
-    20'), not at full minutes; a certain starter, a confirmed starter and a
-    bench entry are untouched."""
+    """A man of a predicted squad is priced P(starts) × starter + the rest ×
+    substitute (20'): a starter at 72% and a bench man at 30% alike. A starter
+    at 100%, a bench man at 0% and a confirmed sheet are priced as listed."""
     import pandas as pd
 
     import scripts.betting.player_predictions as pp
@@ -702,7 +702,6 @@ def test_uncertain_starter_is_priced_as_a_start_sub_mixture(monkeypatch):
         return {"player_name": player_name, "proj_minutes": 80.0 if is_starter else pp.SUB_MINUTES,
                 "markets": {k: dict(one, split=dict(one["split"])) for k in pp.TARGETS}}
     monkeypatch.setattr(pp, "predict_player_markets", fake_predict)
-    monkeypatch.setattr(pp, "start_calibration", lambda: [(0.0, 0.0), (1.0, 1.0)])   # identity: arithmetic only
     monkeypatch.setattr(pp, "_get_floor_calibration", lambda pms: None)
     pms = pd.DataFrame({"player_name": [], "player_id": [], "position": [], "date": []})
     away = [
@@ -713,7 +712,11 @@ def test_uncertain_starter_is_priced_as_a_start_sub_mixture(monkeypatch):
         {"player_name": "Ademola Lookman", "player_id": 3, "position": "F", "is_starter": True,
          "lineup": "confirmed", "xi_status": "confirmed", "start_pct": 100.0},
         {"player_name": "Nicolò Zaniolo", "player_id": 4, "position": "F", "is_starter": False,
-         "lineup": "predicted", "xi_status": None, "start_pct": 30.0},
+         "lineup": "predicted", "xi_status": "rotation", "start_pct": 30.0},
+        {"player_name": "Marco Sportiello", "player_id": 5, "position": "G", "is_starter": False,
+         "lineup": "predicted", "xi_status": "rotation", "start_pct": 0.0},
+        {"player_name": "Marten de Roon", "player_id": 6, "position": "M", "is_starter": False,
+         "lineup": "confirmed", "xi_status": "confirmed", "start_pct": 0.0},
     ]
     out = pp.predict_match_players("Roma", "Atalanta", [], away, pms=pms, base_rates={})
     by = {p["player_name"]: p for p in out["away_players"]}
@@ -723,11 +726,19 @@ def test_uncertain_starter_is_priced_as_a_start_sub_mixture(monkeypatch):
     assert m["split"]["1h"] == round(0.72 * 0.3 + 0.28 * 0.1, 4) and m["split"]["timing"] == "measured"
     assert by["Mario Pašalić"]["start_mix"] == 0.72 and by["Mario Pašalić"]["proj_minutes"] == round(0.72 * 80 + 0.28 * 20, 1)
     assert by["Mario Pašalić"]["lineup"] == "predicted" and by["Mario Pašalić"]["start_pct"] == 72.0
-    for name in ("Éderson", "Ademola Lookman", "Nicolò Zaniolo"):
-        assert "start_mix" not in by[name]          # identity map: a 100% starter is not mixed
-    assert by["Éderson"]["markets"]["shots_o15"]["prob"] == 0.6 and by["Nicolò Zaniolo"]["markets"]["shots_o15"]["prob"] == 0.2
-    # exactly one extra (sub-branch) call, for the uncertain starter only
-    assert [c for c in calls if c[1] is False] == [("Mario Pašalić", False), ("Nicolò Zaniolo", False)]
+    # the bench man who starts three times in ten: the same rule, from the other side
+    z = by["Nicolò Zaniolo"]
+    assert z["markets"]["shots_o15"]["prob"] == round(0.3 * 0.6 + 0.7 * 0.2, 4) == 0.32
+    assert z["start_mix"] == 0.3 and z["proj_minutes"] == round(0.3 * 80 + 0.7 * 20, 1)
+    for name in ("Éderson", "Ademola Lookman", "Marco Sportiello", "Marten de Roon"):
+        assert "start_mix" not in by[name]          # 100%, 0% and a confirmed sheet: priced as listed
+    assert by["Éderson"]["markets"]["shots_o15"]["prob"] == 0.6
+    assert by["Marco Sportiello"]["markets"]["shots_o15"]["prob"] == 0.2
+    assert by["Marten de Roon"]["markets"]["shots_o15"]["prob"] == 0.2
+    # one extra call for each man who was mixed, in the branch he is not listed in
+    assert [c for c in calls if c[0] == "Mario Pašalić"] == [("Mario Pašalić", True), ("Mario Pašalić", False)]
+    assert [c for c in calls if c[0] == "Nicolò Zaniolo"] == [("Nicolò Zaniolo", False), ("Nicolò Zaniolo", True)]
+    assert len(calls) == 8
 
 
 def test_player_who_never_entered_is_void_not_pending(tmp_path, monkeypatch):
@@ -777,19 +788,11 @@ def test_player_who_never_entered_is_void_not_pending(tmp_path, monkeypatch):
     assert by["Gianluca Scamacca Over 0.5"]["status"] == "won"
 
 
-def test_calibrated_start_prob_interpolates_and_clips():
-    import scripts.betting.player_predictions as pp
-    knots = [(0.0, 0.10), (0.5, 0.30), (0.72, 0.43), (1.0, 0.83)]
-    assert pp.calibrated_start_prob(72.0, knots) == 0.43
-    assert round(pp.calibrated_start_prob(61.0, knots), 4) == round(0.30 + 0.13 * (0.11 / 0.22), 4)
-    assert pp.calibrated_start_prob(100.0, knots) == 0.83 and pp.calibrated_start_prob(150.0, knots) == 0.83
-    assert pp.calibrated_start_prob(0.0, knots) == 0.10
-    assert pp.calibrated_start_prob(72.0, []) == 0.72 and pp.calibrated_start_prob(72.0, None) in (0.72,) or True
-
-
-def test_every_predicted_starter_is_mixed_through_the_measured_calibration(monkeypatch):
-    """A 'certain' 100% starter really starts ~83% of the time (measured): he is
-    mixed too. The card shows the calibrated probability the price used."""
+def test_a_predicted_starter_is_mixed_at_the_predictors_own_start_probability(monkeypatch):
+    """The line-up predictor's start% is measured on the record (what it calls
+    90% starts 91%), so the price is mixed at that number. The predictor it
+    replaced was overconfident in every bucket and went through an isotonic map
+    fitted on an archive of its own predictions; that map is gone with it."""
     import pandas as pd
 
     import scripts.betting.player_predictions as pp
@@ -798,52 +801,32 @@ def test_every_predicted_starter_is_mixed_through_the_measured_calibration(monke
         p = 0.6 if is_starter else 0.2
         one = {"label": "x", "prob": p, "odds_implied": 1.67, "source": "player", "calibrated": False,
                "expected": 2.0 if is_starter else 0.5, "split": None}
-        return {"player_name": player_name, "proj_minutes": 80.0 if is_starter else pp.SUB_MINUTES,
-                "markets": {k: dict(one) for k in pp.TARGETS}}
+        return {"player_name": player_name, "role": pp.STARTER if is_starter else pp.SUB,
+                "proj_minutes": 80.0 if is_starter else pp.SUB_MINUTES, "markets": {k: dict(one) for k in pp.TARGETS}}
     monkeypatch.setattr(pp, "predict_player_markets", fake_predict)
-    monkeypatch.setattr(pp, "start_calibration", lambda: [(0.0, 0.1), (0.72, 0.43), (1.0, 0.83)])
     monkeypatch.setattr(pp, "_get_floor_calibration", lambda pms: None)
     away = [{"player_name": "Mario Pašalić", "player_id": 1, "position": "M", "is_starter": True,
              "lineup": "predicted", "xi_status": "likely", "start_pct": 72.0},
+            # the predictor's gate has not passed: the eleven is listed with no probability
             {"player_name": "Éderson", "player_id": 2, "position": "M", "is_starter": True,
-             "lineup": "predicted", "xi_status": "certain", "start_pct": 100.0}]
+             "lineup": "predicted", "xi_status": None, "start_pct": None}]
     out = pp.predict_match_players("Roma", "Atalanta", [], away, pms=pd.DataFrame(), base_rates={})
     by = {p["player_name"]: p for p in out["away_players"]}
-    assert by["Mario Pašalić"]["start_prob"] == 0.43
-    assert by["Mario Pašalić"]["markets"]["shots_o15"]["prob"] == round(0.43 * 0.6 + 0.57 * 0.2, 4)
-    assert by["Éderson"]["start_prob"] == 0.83 and by["Éderson"]["markets"]["shots_o15"]["prob"] == round(0.83 * 0.6 + 0.17 * 0.2, 4)
+    assert by["Mario Pašalić"]["start_prob"] == 0.72 and by["Mario Pašalić"]["role"] == pp.MIXED
+    assert by["Mario Pašalić"]["markets"]["shots_o15"]["prob"] == round(0.72 * 0.6 + 0.28 * 0.2, 4)
+    # nothing claimed for him: priced as a starter, like the last eleven
+    assert by["Éderson"]["start_prob"] is None and by["Éderson"]["role"] == pp.STARTER
+    assert by["Éderson"]["markets"]["shots_o15"]["prob"] == 0.6
 
 
-def test_measure_start_calibration_joins_archives_to_the_next_fixture(tmp_path, monkeypatch):
-    """Refit path: archive (no dates, home/away only) -> next played fixture between
-    the clubs -> start% vs is_starter; unknown names dropped; too few rows -> no table."""
-    import json
-
-    import pandas as pd
-
+def test_a_predicted_side_lists_no_probability_the_predictor_did_not_write():
     import scripts.betting.player_predictions as pp
-    monkeypatch.setattr(pp, "_START_CALIBRATION_PATH", tmp_path / "start_calibration.json")
-    arch = tmp_path / "lineup_history"
-    arch.mkdir()
-
-    def xi(names_pct):
-        return {"predicted_xi": [{"name": n, "start_pct": s} for n, s in names_pct], "bench": []}
-    doc = {"matches": {"Roma vs Atalanta": {"home_team": "Roma", "away_team": "Atalanta",
-                                            "home_lineup": xi([("Paulo Dybala", 95.0), ("Ghost Player", 90.0)]),
-                                            "away_lineup": xi([("Mario Pasalic", 72.0), ("Éderson", 95.0)])}}}
-    (arch / "predictions_20260905_080000.json").write_text(json.dumps(doc))
-    (arch / "predictions_20260820_080000.json").write_text(json.dumps(doc))   # >10 days before: ignored
-    pms = pd.DataFrame({
-        "date": ["2026-09-05"] * 3, "team": ["Roma", "Atalanta", "Atalanta"], "opponent": ["Atalanta", "Roma", "Roma"],
-        "is_home": [True, False, False], "player_name": ["Paulo Dybala", "Éderson", "Mario Pašalić"],
-        "is_starter": [True, True, False]})
-    res = pp.measure_start_calibration(arch, pms, min_rows=3)
-    assert res["n"] == 3 and res["knots"] and (tmp_path / "start_calibration.json").exists()
-    assert res["brier_calibrated"] <= res["brier_raw"]
-    table = json.loads((tmp_path / "start_calibration.json").read_text())
-    assert table["knots"][-1][0] == 1.0 and 0.0 <= table["knots"][-1][1] <= 1.0
-    thin = pp.measure_start_calibration(arch, pms, min_rows=50, write=False)
-    assert thin["knots"] is None and "3 joined rows" in thin["reason"]
+    side = {"predicted_xi": [{"name": "A", "player_id": 1, "position": "F", "status": "likely", "start_pct": 81.5},
+                             {"name": "B", "player_id": 2, "position": "D", "status": None, "start_pct": None}],
+            "bench": [{"name": "C", "player_id": 3, "position": "M", "status": "rotation", "start_pct": 22.0}]}
+    rows = pp.lineup_entries(side)
+    assert [(r["player_name"], r["is_starter"], r["start_pct"]) for r in rows] == [("A", True, 81.5), ("B", True, None), ("C", False, 22.0)]
+    assert {r["lineup"] for r in rows} == {"predicted"}
 
 
 def test_t30_journals_every_in_band_angle_not_just_the_headline(monkeypatch, tmp_path):
