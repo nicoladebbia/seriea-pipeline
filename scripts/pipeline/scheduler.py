@@ -603,6 +603,18 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
                  stage["name"], ", ".join(sorted(named)))
         return True
 
+    # No key is a supported state, not a capture that failed. Nothing can be
+    # asked, the slate is priced on paper from the free fixtures file, and the
+    # health monitor carries the one standing line about it. Until 2026-12-05
+    # the closing stage wrote "the closing capture did NOT land" at ERROR for
+    # every kickoff of a keyless day: an alarm for the state the day is in.
+    from scripts.data import odds_fetcher as _odds
+    if not _odds.API_KEY:
+        log.info("odds stage %s: no request — there is no Odds API key; %s stay(s) on paper prices%s",
+                 stage["name"], ", ".join(str(m.get("match")) for m in matches),
+                 " and get no closing price" if stage.get("critical") else "")
+        return True
+
     # Adaptive budget pacing: drop low-priority stages if monthly spend is ahead of schedule.
     # Critical stages (T-5m closing line) bypass via critical=True.
     priority = int(stage.get("priority", 5))

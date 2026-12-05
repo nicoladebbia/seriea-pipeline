@@ -1166,6 +1166,29 @@ def test_a_closing_capture_that_does_not_land_writes_no_close(world, monkeypatch
     assert all(bj.closing_book(bet) is None for bet in bets().values())
 
 
+def test_with_no_key_the_closing_stage_asks_nothing_and_raises_no_alarm(world, monkeypatch, caplog):
+    """A keyless day is a supported state. The stage used to ask, get nothing,
+    and write "the closing capture did NOT land" at ERROR for every kickoff."""
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    bj, bets, _slot, matches = _committed(world, monkeypatch, kickoff)
+    before = {line: (bet["closing_odds"], bet["closing_source"]) for line, bet in bets().items()}
+    world.clock.now = kickoff - timedelta(minutes=8)
+    monkeypatch.setattr(of, "API_KEY", "")
+
+    def _no_request(*args, **kwargs):
+        raise AssertionError("a request was made with no key")
+
+    monkeypatch.setattr(of, "fetch_tagged_snapshot", _no_request)
+    with caplog.at_level("INFO"):
+        assert sched._dispatch_odds_stage(STAGES["odds_T5m"], matches) is True
+    assert not [r for r in caplog.records if r.levelname in ("ERROR", "WARNING")], caplog.text
+    assert any("there is no Odds API key" in r.getMessage() and "Inter vs Udinese" in r.getMessage()
+               and "no closing price" in r.getMessage() for r in caplog.records)
+    # nothing was written as a close, and no entry price became evidence
+    assert {line: (bet["closing_odds"], bet["closing_source"]) for line, bet in bets().items()} == before
+    assert all(bj.closing_book(bet) is None for bet in bets().values())
+
+
 def test_a_closing_capture_that_misses_one_line_closes_the_rest(world, monkeypatch):
     kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
     bj, bets, slot, matches = _committed(world, monkeypatch, kickoff)
