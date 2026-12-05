@@ -1258,6 +1258,13 @@ def _player_meta_needs_refresh(path: Path, matches_fetched: int | None) -> bool:
     return age_days > PLAYER_META_MAX_AGE_DAYS
 
 
+# Serie A's match record is built from ESPN since 2026-12 (scraper/espn_archive
+# + scripts/data/build_espn_record): Sofascore, FotMob, FBref and worldfootball
+# all refuse this machine, ESPN needs no key and carries line-ups, team and
+# player stats and shot coordinates back to 2013-14.
+ESPN_RECORD_LEAGUE = "serie_a"
+
+
 def _should_rebuild_features(summary: dict) -> bool:
     """Rebuild features only when this run actually changed the data on disk.
 
@@ -1316,6 +1323,33 @@ def run_matchday_update(
 
     for league in leagues:
         league_name = get_league_config(league).name
+
+        if league == ESPN_RECORD_LEAGUE:
+            # The ESPN record owns Serie A (see ESPN_RECORD_LEAGUE): one call
+            # fetches what was published since the last run and parses it. The
+            # Sofascore detector, its results.json fallback and the ESPN / FotMob
+            # "heal" passes below exist to patch a Sofascore-shaped table and
+            # must not run over these, which carry ``source="espn"`` on every row.
+            log.info("=" * 60)
+            log.info("MATCHDAY UPDATER — %s %s (ESPN record)", league_name, season)
+            log.info("=" * 60)
+            if dry_run:
+                log.info("[%s] dry run: the ESPN record is not fetched", league)
+                continue
+            try:
+                from scripts.data.build_espn_record import refresh as refresh_espn_record
+                espn = refresh_espn_record(season=season)
+            except Exception as e:  # noqa: BLE001 - reported, the downstream steps still run
+                log.error("[%s] ESPN record refresh failed: %s", league, e)
+                summary["espn_record"] = {"error": f"{type(e).__name__}: {e}"}
+                continue
+            summary["espn_record"] = {k: espn.get(k) for k in ("new_matches", "matches_added", "fetch_error")}
+            summary["new_matches_detected"] += espn["new_matches"]
+            summary["matches_fetched"] += espn["new_matches"]
+            summary["matches_parquet_added"] = summary.get("matches_parquet_added", 0) + espn["matches_added"]
+            if espn.get("fetch_error"):
+                log.warning("[%s] ESPN could not be read this run: %s", league, espn["fetch_error"])
+            continue
 
         # Step 1: Detect new matches
         log.info("=" * 60)
