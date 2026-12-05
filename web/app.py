@@ -1714,8 +1714,8 @@ def _attach_player_floors(proj_by_match: dict) -> None:
         actual_by_name, played_on = _actual_xi(proj.get("home_team", ""), proj.get("away_team", ""), proj.get("date"))
         is_past = bool(actual_by_name)
         if lp and not is_past:
-            home_xi = _lineup_entries(lp.get("home_lineup", {}))
-            away_xi = _lineup_entries(lp.get("away_lineup", {}))
+            home_xi = _lineup_entries(lp.get("home_lineup") or {}) or _recent_xi(pms, proj.get("home_team", ""))
+            away_xi = _lineup_entries(lp.get("away_lineup") or {}) or _recent_xi(pms, proj.get("away_team", ""))
         elif is_past:
             # the eleven that started it, off the record's own rows
             def _started(team):
@@ -8488,7 +8488,10 @@ def api_team(team_name):
                     team_lineup = tdata
                     break
     if team_lineup:
-        data["lineup_prediction"] = team_lineup
+        # what the start % is worth: the predictor's own walk-forward gate for
+        # a club's next match, as it stood when the file was written
+        gate = (lineup_preds.get("gate") or {}).get("1") if isinstance(lineup_preds, dict) else None
+        data["lineup_prediction"] = {**team_lineup, "measured": gate if isinstance(gate, dict) else None}
 
     if not data.get("league"):
         try:
@@ -8614,25 +8617,29 @@ def api_lineup_assessment():
 
 @app.route("/api/lineup-accuracy")
 def api_lineup_accuracy():
-    """Get historical lineup prediction accuracy from past evaluations.
+    """How good the predicted line-ups are, from the predictor's own
+    walk-forward backtest (``data/models/lineup/backtest.json``, re-taken by
+    the weekly job): per horizon, how many of the eleven predicted starters
+    started against "the last eleven start again", the Brier skill and its z,
+    whether the gate passed, and what a stated start % turned out to be.
+    ``record`` says which of "ok" and "no_backtest" happened."""
+    from scripts.prediction import lineup_predictor
 
-    Reads data/lineup_history/evaluation.json which is populated by
-    running: python3 -m scripts.prediction.lineup_predictor --evaluate
-    """
-    eval_path = DATA_DIR / "lineup_history" / "evaluation.json"
-    data = _load_json(eval_path, {})
-    if not data:
-        return jsonify({
-            "message": "No evaluation data yet. Run: python3 -m scripts.prediction.lineup_predictor --evaluate",
-            "overall_avg": 0,
-            "total_evaluations": 0,
-        })
+    data = _load_json(lineup_predictor.BACKTEST_PATH, {})
+    horizons = data.get("horizons") if isinstance(data, dict) else None
+    if not isinstance(horizons, dict) or not horizons:
+        return jsonify({"record": "no_backtest", "horizons": {}, "gate": {}})
+    keep = (
+        "n", "club_matches", "test_seasons", "eleven_right", "last_eleven_right", "brier", "brier_last_eleven",
+        "skill_vs_last_eleven", "z_vs_last_eleven", "buckets",
+    )
     return jsonify({
-        "overall_avg": data.get("overall_avg_overlap", 0),
-        "total_evaluations": data.get("total_evaluations", 0),
-        "team_averages": data.get("team_averages", {}),
-        "last_evaluated": data.get("last_evaluated", ""),
-        "recent_results": data.get("results", [])[-20:],  # last 20
+        "record": "ok",
+        "generated_at": data.get("generated_at"),
+        "horizons": {h: {k: block.get(k) for k in keep} for h, block in horizons.items() if isinstance(block, dict)},
+        "gate": data.get("gate") or {},
+        "formation": data.get("formation") or {},
+        "bans": data.get("bans") or {},
     })
 
 

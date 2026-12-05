@@ -1726,8 +1726,15 @@ function renderTabSquads(m, mk) {
   const alp = lp.away_lineup || {};
   const hf = (hlp.formation || {}).predicted || m.home_formation || '';
   const af = (alp.formation || {}).predicted || m.away_formation || '';
-  const hfConf = (hlp.formation || {}).confidence || m.home_formation_confidence || 0;
-  const afConf = (alp.formation || {}).confidence || m.away_formation_confidence || 0;
+  // "8 of its last 10": how often the club lined up in that shape. A count, not a probability.
+  const shapeUse = (tl) => {
+    const fm = (tl || {}).formation || {};
+    const n = fm.based_on_matches || 0;
+    return n && fm.confidence != null ? `${Math.round(fm.confidence * n)} of last ${n}` : '';
+  };
+  const startPct = (v) => (v == null ? '' : `${Number(v).toFixed(0)}%`);
+  const hfConf = shapeUse(hlp);
+  const afConf = shapeUse(alp);
 
   if (hf || af) {
     const homeXI = (hlp.predicted_xi || []);
@@ -1738,7 +1745,7 @@ function renderTabSquads(m, mk) {
         <div style="text-align:center;margin-bottom:var(--space-2);">
           <span style="font-size:12px;font-weight:700;color:white;">${team}</span>
           <span style="font-size:10px;color:#a3e635;margin-left:var(--space-2);">${formation}</span>
-          ${conf ? `<span style="font-size:10px;color:rgba(163,230,53,0.6);margin-left:4px;">(${(conf*100).toFixed(0)}% conf)</span>` : ''}
+          ${conf ? `<span style="font-size:10px;color:rgba(163,230,53,0.6);margin-left:4px;">(${conf})</span>` : ''}
         </div>
         ${renderFormationDiagram(formation, xi)}
       </div>`;
@@ -1747,7 +1754,7 @@ function renderTabSquads(m, mk) {
   }
 
   if (hlp.predicted_xi || alp.predicted_xi) {
-    const statusColors = { certain: 'var(--green)', likely: 'var(--accent)', rotation: 'var(--amber)', unlikely: 'var(--text-tertiary)', 'fill-in': '#c084fc' };
+    const statusColors = { certain: 'var(--green)', likely: 'var(--accent)', rotation: 'var(--amber)' };
     function renderXI(team, tl) {
       if (!tl || !tl.predicted_xi) return '';
       const xi = tl.predicted_xi || [];
@@ -1757,11 +1764,11 @@ function renderTabSquads(m, mk) {
         const col = statusColors[p.status] || 'var(--text-secondary)';
         return `<div class="vb-flex-between" style="padding:2px 0;border-bottom:1px solid var(--border-subtle);">
           <div class="vb-flex" style="gap:4px;">
-            <span class="vb-mono" style="font-size:9px;color:var(--text-tertiary);width:32px;">${p.position_label}</span>
+            <span class="vb-mono" style="font-size:9px;color:var(--text-tertiary);width:32px;">${p.position_label || ''}</span>
             <span style="font-size:10px;color:var(--text-tertiary);width:24px;">${p.shirt_number ? '#' + p.shirt_number : ''}</span>
             <span style="font-size:12px;color:${col};">${p.name}</span>
           </div>
-          <span style="font-size:9px;color:var(--text-tertiary);">${p.start_pct}%</span>
+          <span style="font-size:9px;color:var(--text-tertiary);">${startPct(p.start_pct)}</span>
         </div>`;
       }).join('');
       function cleanDesc(raw) {
@@ -1788,7 +1795,7 @@ function renderTabSquads(m, mk) {
         ${suspRisk.map(s => `<div style="font-size:10px;color:var(--amber);">\u26A0 ${s.name} <span style="color:var(--text-tertiary);">(${s.yellows} yellows \u2014 1 more = ban)</span></div>`).join('')}
       </div>` : '';
       return `<div>
-        <div style="font-size:10px;color:var(--text-tertiary);margin-bottom:4px;">${team} \u2014 Predicted XI</div>
+        <div style="font-size:10px;color:var(--text-tertiary);margin-bottom:4px;">${team} \u2014 Predicted XI${tl.provisional ? ' <span style="color:var(--amber);">(provisional: one match to play first)</span>' : ''}</div>
         ${rows}${unavailHtml}${suspHtml}
       </div>`;
     }
@@ -1886,7 +1893,8 @@ function renderTabSquads(m, mk) {
       if (parts.length > 1) return propsLookup['_sur_' + parts[parts.length - 1] + '_' + team] || null;
       return null;
     }
-    const scorerPositions = new Set(['FWD', 'ST', 'CF', 'RW', 'LW', 'AM', 'SS']);
+    const scorerPositions = new Set(['F', 'FWD', 'ST', 'LS', 'RS', 'CF', 'RW', 'LW', 'CAM', 'LAM', 'RAM', 'SS']);
+    const byXg = (a, b) => (b.xg_per90 ?? -1) - (a.xg_per90 ?? -1);
     const sides = [[m.home_team, hlp], [m.away_team, alp]];
     const hasScorerData = sides.some(([t, tl]) => (tl.predicted_xi || []).length > 0);
     if (hasScorerData || propsPlayers.length) {
@@ -1894,10 +1902,10 @@ function renderTabSquads(m, mk) {
       <div class="vb-grid-2">`;
       for (const [team, tl] of sides) {
         const xi = tl.predicted_xi || [];
-        let scorers = xi.filter(p => scorerPositions.has(p.position_label) || scorerPositions.has(p.position)).sort((a, b) => (b.avg_rating || 0) - (a.avg_rating || 0));
-        if (!scorers.length) scorers = xi.filter(p => p.position_label !== 'GK').sort((a, b) => (b.avg_rating || 0) - (a.avg_rating || 0)).slice(0, 3);
+        let scorers = xi.filter(p => scorerPositions.has(p.position_label) || scorerPositions.has(p.position)).sort(byXg);
+        if (!scorers.length) scorers = xi.filter(p => p.position_label !== 'GK').sort(byXg).slice(0, 3);
         html += `<div><div style="font-size:10px;color:var(--text-tertiary);margin-bottom:4px;">${team}</div>
-        <table class="vb-table"><thead><tr><th style="text-align:left;">Player</th><th>Rating</th><th>Start%</th><th>Status</th></tr></thead><tbody>`;
+        <table class="vb-table"><thead><tr><th style="text-align:left;">Player</th><th>xG / 90</th><th>Start%</th><th>Status</th></tr></thead><tbody>`;
         for (const p of scorers.slice(0, 5)) {
           const props = getPropsForPlayer(p.name, team);
           const statusCol = { certain: 'var(--green)', likely: 'var(--accent)', rotation: 'var(--amber)' }[p.status] || 'var(--text-tertiary)';
@@ -1905,12 +1913,12 @@ function renderTabSquads(m, mk) {
             html += `<tr><td style="font-size:12px;color:var(--text-secondary);">${p.name}</td>
               <td class="vb-mono" style="text-align:center;color:var(--emerald);">${(props.xg_per_90||0).toFixed(2)} xG</td>
               <td class="vb-mono" style="text-align:center;color:${(props.anytime_goal_prob||0)>0.3?'var(--green)':'var(--text-secondary)'};">${((props.anytime_goal_prob||0)*100).toFixed(0)}%</td>
-              <td style="text-align:center;font-size:12px;color:${statusCol};">${p.status}</td></tr>`;
+              <td style="text-align:center;font-size:12px;color:${statusCol};">${p.status || ''}</td></tr>`;
           } else {
             html += `<tr><td style="font-size:12px;color:var(--text-secondary);">${p.name}</td>
-              <td class="vb-mono" style="text-align:center;color:var(--text-tertiary);">${(p.avg_rating||0).toFixed(1)}</td>
-              <td class="vb-mono" style="text-align:center;color:var(--text-tertiary);">${(p.start_pct||0).toFixed(0)}%</td>
-              <td style="text-align:center;font-size:12px;color:${statusCol};">${p.status}</td></tr>`;
+              <td class="vb-mono" style="text-align:center;color:var(--text-tertiary);">${p.xg_per90 == null ? '\u2014' : p.xg_per90.toFixed(2)}</td>
+              <td class="vb-mono" style="text-align:center;color:var(--text-tertiary);">${startPct(p.start_pct)}</td>
+              <td style="text-align:center;font-size:12px;color:${statusCol};">${p.status || ''}</td></tr>`;
           }
         }
         html += `</tbody></table></div>`;

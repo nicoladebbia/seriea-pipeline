@@ -164,3 +164,58 @@ def test_the_match_page_reads_form_columns_the_frame_holds():
     held = set(pq.read_schema(frame).names)
     missing = [f"{side}_{column}" for column in read for side in ("home", "away") if f"{side}_{column}" not in held]
     assert not missing, f"the match page reads columns the frame does not hold: {missing}"
+
+
+# --- the predicted line-up on the page ---------------------------------------------
+
+
+def test_the_predicted_eleven_comes_with_what_its_start_probability_is_worth(club, tmp_path):
+    """The page prints a start % beside each man. What that number has been
+    worth (the predictor's own walk-forward gate, written into the file with
+    the eleven) travels with it; a club the file does not hold has no card."""
+    import json
+
+    gate = {"passed": True, "skill": 0.39, "z": 47.8, "eleven_right": 8.6, "last_eleven_right": 8.2,
+            "club_matches": 2544}
+    lineup = {"team": "Inter", "formation": {"predicted": "3-5-2", "confidence": 0.8, "based_on_matches": 10},
+              "predicted_xi": [{"name": "Marcus Thuram", "position_label": "RS", "start_pct": 85.5}]}
+    (tmp_path / "upcoming" / "lineup_predictions.json").write_text(
+        json.dumps({"gate": {"1": gate, "2": {"passed": False}}, "teams": {"Inter": lineup}})
+    )
+    W._json_cache.clear()
+    with W.app.test_client() as client:
+        said = client.get("/api/team/Inter").get_json()["lineup_prediction"]
+        assert said["measured"] == gate and said["predicted_xi"] == lineup["predicted_xi"]
+        assert "lineup_prediction" not in client.get("/api/team/Atalanta").get_json()
+
+    # a file written before the gate was: the eleven is shown, nothing is claimed for its numbers
+    (tmp_path / "upcoming" / "lineup_predictions.json").write_text(json.dumps({"teams": {"Inter": lineup}}))
+    W._json_cache.clear()  # the page reads a file at most once a minute
+    with W.app.test_client() as client:
+        assert client.get("/api/team/Inter").get_json()["lineup_prediction"]["measured"] is None
+
+
+def test_lineup_accuracy_is_the_backtest_file_or_says_there_is_none(tmp_path, monkeypatch):
+    import json
+
+    from scripts.prediction import lineup_predictor
+
+    monkeypatch.setattr(lineup_predictor, "BACKTEST_PATH", tmp_path / "backtest.json")
+    W._json_cache.clear()
+    with W.app.test_client() as client:
+        assert client.get("/api/lineup-accuracy").get_json() == {"record": "no_backtest", "horizons": {}, "gate": {}}
+        (tmp_path / "backtest.json").write_text(
+            json.dumps(
+                {
+                    "generated_at": "2026-12-05T20:00:00+00:00",
+                    "horizons": {"1": {"n": 84595, "club_matches": 2544, "eleven_right": 8.6,
+                                       "last_eleven_right": 8.225, "brier": 0.0988, "base_rate": 0.31}},
+                    "gate": {"1": {"passed": True, "skill": 0.39, "z": 47.8}},
+                    "formation": {"n": 7057, "hit_rate": 0.64},
+                }
+            )
+        )
+        said = client.get("/api/lineup-accuracy").get_json()
+    assert said["record"] == "ok" and said["gate"]["1"]["passed"] is True
+    assert said["horizons"]["1"]["eleven_right"] == 8.6 and said["horizons"]["1"]["last_eleven_right"] == 8.225
+    assert "base_rate" not in said["horizons"]["1"] and said["formation"]["hit_rate"] == 0.64

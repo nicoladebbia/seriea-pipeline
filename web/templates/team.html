@@ -1710,8 +1710,7 @@ function renderSquadLeaders(squad) {
   section.style.display = '';
 
   const totalXg = squad.total_xg || 0;
-  const rating = squad.rating || 0;
-  summary.textContent = `${players.length} players · rating ${rating ? rating.toFixed(1) : '-'} · total xG ${totalXg.toFixed(1)}`;
+  summary.textContent = `${players.length} players · total xG ${totalXg.toFixed(1)}`;
 
   const topScorers = squad.top_scorers || [];
   const mostPlayed = squad.most_played || players.slice(0, 5);
@@ -1782,16 +1781,41 @@ function statusColor(status) {
     case 'certain': return { bg: 'rgba(74,222,128,0.9)', text: '#000', ring: 'rgba(74,222,128,0.3)' };
     case 'likely': return { bg: 'rgba(96,165,250,0.9)', text: '#000', ring: 'rgba(96,165,250,0.3)' };
     case 'rotation': return { bg: 'rgba(251,191,36,0.9)', text: '#000', ring: 'rgba(251,191,36,0.3)' };
-    case 'fill-in': return { bg: 'rgba(168,85,247,0.9)', text: '#fff', ring: 'rgba(168,85,247,0.3)' };
     default: return { bg: 'rgba(113,113,122,0.9)', text: '#fff', ring: 'rgba(113,113,122,0.3)' };
   }
 }
 
+// The same three bands as the dot (statusColor): a start % has one colour scale.
 function pctColor(pct) {
-  if (pct >= 80) return '#4ade80';
-  if (pct >= 60) return '#60a5fa';
-  if (pct >= 40) return '#fbbf24';
-  return '#f87171';
+  if (pct == null) return 'rgba(255,255,255,0.45)';
+  if (pct >= 90) return '#4ade80';
+  if (pct >= 70) return '#60a5fa';
+  return '#fbbf24';
+}
+
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+}
+
+// A start % is on the page only when the predictor wrote one (its backtest passed).
+function startPctText(pct) {
+  return pct == null ? '' : `${pct.toFixed(0)}%`;
+}
+
+// "8 of its last 10": how often the club lined up in the predicted shape. A count, not a probability.
+function formationUse(fm) {
+  const n = (fm && fm.based_on_matches) || 0;
+  if (!n || fm.confidence == null) return '';
+  return `${Math.round(fm.confidence * n)} of its last ${n}`;
+}
+
+// What the start % is worth, from the predictor's own walk-forward backtest.
+function lineupMeasuredText(lp) {
+  const g = lp && lp.measured;
+  if (!g) return '';
+  if (!g.passed) return 'No start % shown: the predictor has not passed its backtest.';
+  if (g.eleven_right == null || g.last_eleven_right == null) return '';
+  return `Backtest on ${g.club_matches || '?'} past matches: ${g.eleven_right.toFixed(1)} of the 11 predicted starters started (repeating the last eleven: ${g.last_eleven_right.toFixed(1)}).`;
 }
 
 function renderPitchFormation(lp, compact) {
@@ -1800,30 +1824,34 @@ function renderPitchFormation(lp, compact) {
   const xi = lp.predicted_xi || [];
   const unavail = lp.unavailable || [];
   const suspRisk = lp.suspension_risk || [];
-  const confPct = ((fm.confidence || 0) * 100).toFixed(0);
+  const confPct = formationUse(fm);
   const pitchH = compact ? 420 : 560;
   const pitchW = compact ? 320 : 400;
   const fontSize = compact ? 9 : 10;
   const dotR = compact ? 16 : 20;
 
-  // Build player markers
+  // Build player markers. Men who share a place on the pitch (an eleven with
+  // no places on file is drawn by line) are spread across it, not stacked.
+  const sharing = {};
+  xi.forEach(p => { const k = p.position_label || ''; (sharing[k] = sharing[k] || []).push(p); });
   const playersSVG = xi.map(p => {
     const pos = getPlayerCoords(p.position_label);
-    const cx = (pos.x / 100) * pitchW;
+    const group = sharing[p.position_label || ''];
+    const xPct = group.length > 1 ? (100 * (group.indexOf(p) + 1)) / (group.length + 1) : pos.x;
+    const cx = (xPct / 100) * pitchW;
     const cy = (pos.y / 100) * pitchH;
     const sc = statusColor(p.status);
     const pctC = pctColor(p.start_pct);
-    const lastName = p.name.split(' ').pop();
-    const contested = p.contested ? `<title>${p.name} — Rival: ${p.rival || '?'}, Margin: ${p.margin || '?'}</title>` : `<title>${p.name}</title>`;
+    const name = p.name || '';
+    const lastName = escapeHtml(name.split(' ').pop());
 
-    return `<g class="pitch-player" style="cursor:pointer;">
-      ${contested}
+    return `<g class="pitch-player">
+      <title>${escapeHtml(name)}</title>
       <circle cx="${cx}" cy="${cy}" r="${dotR + 4}" fill="${sc.ring}" />
       <circle cx="${cx}" cy="${cy}" r="${dotR}" fill="${sc.bg}" stroke="rgba(255,255,255,0.2)" stroke-width="1"/>
       <text x="${cx}" y="${cy + 1}" text-anchor="middle" dominant-baseline="central" fill="${sc.text}" font-size="${compact ? 8 : 9}" font-weight="700" font-family="var(--font-mono)">${p.shirt_number || ''}</text>
       <text x="${cx}" y="${cy + dotR + 11}" text-anchor="middle" fill="#fff" font-size="${fontSize}" font-weight="600" style="text-shadow:0 1px 3px rgba(0,0,0,0.8);">${lastName}</text>
-      <text x="${cx}" y="${cy + dotR + 22}" text-anchor="middle" fill="${pctC}" font-size="${fontSize - 1}" font-weight="700" font-family="var(--font-mono)">${p.start_pct.toFixed(0)}%</text>
-      ${p.contested ? `<circle cx="${cx + dotR - 2}" cy="${cy - dotR + 2}" r="4" fill="#fbbf24" stroke="#000" stroke-width="0.5"/>` : ''}
+      <text x="${cx}" y="${cy + dotR + 22}" text-anchor="middle" fill="${pctC}" font-size="${fontSize - 1}" font-weight="700" font-family="var(--font-mono)">${startPctText(p.start_pct)}</text>
     </g>`;
   }).join('');
 
@@ -1864,7 +1892,7 @@ function renderPitchFormation(lp, compact) {
       <div class="flex flex-wrap gap-2">
         ${unavail.map(u => {
           const typeCol = u.type === 'suspended' ? 'color:#c084fc;border-color:rgba(168,85,247,0.3);background:rgba(168,85,247,0.08);' : u.type === 'doubtful' ? 'color:var(--amber);border-color:rgba(251,191,36,0.3);background:rgba(251,191,36,0.08);' : 'color:var(--red);border-color:rgba(248,113,113,0.3);background:rgba(248,113,113,0.08);';
-          return `<span class="alert-tag" style="${typeCol}">${u.name} — ${u.description || u.reason}</span>`;
+          return `<span class="alert-tag" style="${typeCol}">${escapeHtml(u.name || '')} — ${escapeHtml(u.description || u.reason || '')}</span>`;
         }).join('')}
       </div>
     </div>`;
@@ -1878,14 +1906,14 @@ function renderPitchFormation(lp, compact) {
     </div>`;
   }
 
-  // Legend
-  const legend = `<div class="pitch-legend">
-    <span class="flex items-center gap-2"><span class="pitch-legend__dot" style="background:rgba(74,222,128,0.9);"></span> Certain</span>
-    <span class="flex items-center gap-2"><span class="pitch-legend__dot" style="background:rgba(96,165,250,0.9);"></span> Likely</span>
-    <span class="flex items-center gap-2"><span class="pitch-legend__dot" style="background:rgba(251,191,36,0.9);"></span> Rotation</span>
-    <span class="flex items-center gap-2"><span class="pitch-legend__dot" style="background:rgba(168,85,247,0.9);"></span> Fill-in</span>
-    <span class="flex items-center gap-2"><span class="pitch-legend__dot" style="width:6px;height:6px;background:#fbbf24;border:1px solid #000;"></span> Contested</span>
-  </div>`;
+  // Legend: the bands are the start % itself, nothing else
+  const measured = lineupMeasuredText(lp);
+  const legend = xi.some(p => p.start_pct != null) ? `<div class="pitch-legend">
+    <span class="flex items-center gap-2"><span class="pitch-legend__dot" style="background:rgba(74,222,128,0.9);"></span> Starts 90%+</span>
+    <span class="flex items-center gap-2"><span class="pitch-legend__dot" style="background:rgba(96,165,250,0.9);"></span> 70 to 90%</span>
+    <span class="flex items-center gap-2"><span class="pitch-legend__dot" style="background:rgba(251,191,36,0.9);"></span> Under 70%</span>
+  </div>${measured ? `<div class="text-xxs text-muted" style="text-align:center;margin-top:6px;">${measured}</div>` : ''}`
+    : (measured ? `<div class="text-xxs text-muted" style="text-align:center;margin-top:6px;">${measured}</div>` : '');
 
   return { pitch, alertsHtml, legend, fm, confPct };
 }
@@ -1910,7 +1938,7 @@ function renderOverviewLineup(lp) {
         <span class="glass-card__title">Predicted Formation</span>
         <div style="display:flex;align-items:center;gap:10px;">
           <span style="font-size:22px;font-weight:800;background:linear-gradient(135deg,#c4a8ff,#7eb6ff);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;font-family:var(--font-mono, monospace);letter-spacing:0.5px;">${fm.predicted || '?'}</span>
-          <span style="font-size:10px;color:rgba(255,255,255,0.5);text-transform:uppercase;letter-spacing:1px;font-weight:600;">${r.confPct}% conf</span>
+          <span style="font-size:10px;color:rgba(255,255,255,0.5);letter-spacing:0.5px;font-weight:600;">${r.confPct}</span>
         </div>
       </div>
       <div class="glass-card__body">
@@ -2829,7 +2857,7 @@ function renderLineupPrediction(lp) {
   const suspRisk = lp.suspension_risk || [];
   const changes = lp.changes || [];
   const yellows = lp.yellow_cards || {};
-  const confPct = ((fm.confidence || 0) * 100).toFixed(0);
+  const usedText = formationUse(fm);
 
   // Use the pitch visualization
   const r = renderPitchFormation(lp, false);
@@ -2853,9 +2881,9 @@ function renderLineupPrediction(lp) {
         ${bench.map(p => {
           const pctC = pctColor(p.start_pct);
           return `<span class="alert-tag" style="color:var(--text-secondary);border-color:var(--border-default);background:var(--bg-tertiary);display:inline-flex;align-items:center;gap:4px;">
-            <span style="color:var(--text-tertiary);font-family:var(--font-mono);font-size:10px;">${p.position_label}</span>
-            <span>${p.name}</span>
-            <span style="color:${pctC};font-family:var(--font-mono);">${p.start_pct.toFixed(0)}%</span>
+            <span style="color:var(--text-tertiary);font-family:var(--font-mono);font-size:10px;">${p.position_label || ''}</span>
+            <span>${escapeHtml(p.name || '')}</span>
+            <span style="color:${pctC};font-family:var(--font-mono);">${startPctText(p.start_pct)}</span>
           </span>`;
         }).join('')}
       </div>
@@ -2901,10 +2929,9 @@ function renderLineupPrediction(lp) {
     changesHtml = `<div class="alert-row">
       <div class="alert-label text-purple">Expected Changes</div>
       ${changes.map(c => `<div class="flex items-center gap-2 text-xs" style="padding:2px 0;">
-        <span class="text-red" style="text-decoration:line-through;">${c.out}</span>
-        <span class="text-muted">&rarr;</span>
-        <span class="text-green">${c.in}</span>
-        <span class="text-xxs text-muted">(${c.reason})</span>
+        <span class="text-red" style="text-decoration:line-through;">${escapeHtml(c.out || '')}</span>
+        ${c.in ? `<span class="text-muted">&rarr;</span><span class="text-green">${escapeHtml(c.in)}</span>` : ''}
+        <span class="text-xxs text-muted">(${escapeHtml(c.reason || '')})</span>
       </div>`).join('')}
     </div>`;
   }
@@ -2919,7 +2946,7 @@ function renderLineupPrediction(lp) {
           <div style="font-size:30px;font-weight:800;background:linear-gradient(135deg,#c4a8ff,#7eb6ff);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;font-family:var(--font-mono, monospace);letter-spacing:0.5px;">${fm.predicted || '?'}</div>
           <div>
             <div style="font-size:11px;color:rgba(255,255,255,0.55);text-transform:uppercase;letter-spacing:1.2px;font-weight:600;">Predicted Formation</div>
-            <div style="font-size:11px;color:rgba(255,255,255,0.45);margin-top:2px;">${confPct}% confidence · ${fm.based_on_matches || '?'} matches analyzed</div>
+            <div style="font-size:11px;color:rgba(255,255,255,0.45);margin-top:2px;">${usedText ? `Used in ${usedText} matches` : ''}${lp.record_through ? `${usedText ? ' · ' : ''}match record through ${lp.record_through}` : ''}</div>
           </div>
         </div>
 

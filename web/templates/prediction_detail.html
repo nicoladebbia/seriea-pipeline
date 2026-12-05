@@ -1276,11 +1276,15 @@ function renderLineups(m) {
       const tl = lp[side+'_lineup'];
       if (!tl?.formation) { html += `<div class="text-small text-tertiary">${team}: No data</div>`; continue; }
       const fm = tl.formation||{}, xi = tl.predicted_xi||[];
+      // how often the club lined up in that shape lately: a count, not a probability
+      const n = fm.based_on_matches||0;
+      const used = n && fm.confidence != null ? `${Math.round(fm.confidence*n)} of last ${n}` : '';
       html += `<div>
-        <div class="lineup-col__header"><span class="${col}">${team}</span> <span class="text-tertiary text-mono">${fm.predicted||'?'}</span> <span class="text-tertiary text-small">${((fm.confidence||0)*100).toFixed(0)}%</span></div>
+        <div class="lineup-col__header"><span class="${col}">${team}</span> <span class="text-tertiary text-mono">${fm.predicted||'?'}</span> <span class="text-tertiary text-small">${used}</span>${tl.provisional ? ' <span class="badge badge--amber">provisional</span>' : ''}</div>
         <div class="lineup-col__player">${xi.map(p => {
-          const trendCol = p.form_trend==='hot'?'text-green':p.form_trend==='cold'?'text-red':'text-secondary';
-          return `<div class="${trendCol}">${p.position_label||''} ${p.name}</div>`;
+          // the start % is on the page only when the predictor wrote one (its backtest passed)
+          const pct = p.start_pct == null ? '' : ` <span class="text-tertiary text-mono">${Number(p.start_pct).toFixed(0)}%</span>`;
+          return `<div class="text-secondary">${p.position_label||''} ${p.name}${pct}</div>`;
         }).join('')}</div>
       </div>`;
     }
