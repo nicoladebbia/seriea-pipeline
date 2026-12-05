@@ -811,6 +811,14 @@ def detect_market_anomaly(match: Dict) -> Dict:
     Flags matches where the odds pattern is unusual for a standard Serie A
     league match (e.g., Coppa Italia second legs, or corrupted data).
 
+    A lopsided match is not one. Two rules said so until 2026-12-05 ("longest
+    price over shortest above 10" at severity 2, "one outcome above 80%"):
+    measured on 8,102 Serie A matches with a Bet365 price the first is 335 of
+    them (4.1%, every big favourite at home to a promoted side) and the second
+    138, against 7 with the draw above 55% and none with the overround out of
+    range. Every prediction run of such a week logged "ANOMALY: Milan vs
+    Parma".
+
     Returns dict with 'is_anomalous', 'reasons', 'severity'.
     """
     reasons = []
@@ -846,19 +854,6 @@ def detect_market_anomaly(match: Dict) -> Dict:
     elif overround < 1:
         reasons.append(f"Overround {overround:.1f}% is abnormally low")
         severity = max(severity, 1)
-
-    # 3. Any single outcome with implied prob > 80% is unusual for Serie A
-    if max(home_imp, draw_imp, away_imp) > 0.80:
-        reasons.append(f"Single outcome has {max(home_imp, draw_imp, away_imp):.0%} implied prob")
-        severity = max(severity, 1)
-
-    # 4. All three outcomes very close to 33% but one is drastically different
-    #    in the raw odds (e.g., 1.27 draw but 7+ home/away) = anomalous structure
-    min_odds = min(home_odds, draw_odds, away_odds)
-    max_odds = max(home_odds, draw_odds, away_odds)
-    if max_odds / min_odds > 10:
-        reasons.append(f"Odds ratio {max_odds/min_odds:.1f}x between outcomes — extreme disparity")
-        severity = max(severity, 2)
 
     return {
         "is_anomalous": len(reasons) > 0,

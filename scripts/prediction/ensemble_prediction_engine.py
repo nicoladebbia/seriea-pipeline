@@ -548,97 +548,6 @@ class DrawDetector:
 
 
 # =============================================================================
-# META-LEARNER COMBINER (replaces fixed-weight blending)
-# =============================================================================
-
-
-class MetaLearnerCombiner:
-    """Logistic regression meta-learner trained on sub-predictor outputs.
-
-    Walk-forward validated (1749 matches, folds 3-5 test):
-    - LL=0.9595 vs fixed-weight LL=0.9719 (-0.0123)
-    - Acc=54.6% vs fixed-weight 53.5% (+1.1pp)
-    - Learns optimal per-match blending from 9 predictor probability features.
-    """
-
-    def __init__(self):
-        self.model = None
-        self.scaler = None
-        self.feature_names = None
-        self.loaded = False
-
-    def load(self) -> bool:
-        """Load trained meta-learner + scaler."""
-        try:
-            import pickle
-
-            path = MODELS_DIR / "universal" / "meta_learner.pkl"
-            if not path.exists():
-                return False
-
-            with open(path, "rb") as f:
-                data = pickle.load(f)
-
-            self.model = data["model"]
-            self.scaler = data["scaler"]
-            self.feature_names = data.get("feature_names", [])
-            self.loaded = True
-            log.info("Loaded meta-learner combiner (%d features)", len(self.feature_names))
-            return True
-
-        except Exception as e:
-            log.debug("Failed to load meta-learner: %s", e)
-            return False
-
-    def combine(self, ml_probs: Dict, market_probs: Dict, xg_probs: Dict) -> Optional[Dict]:
-        """Combine sub-predictor outputs using learned meta-learner.
-
-        Args:
-            ml_probs: {"prob_H": float, "prob_D": float, "prob_A": float}
-            market_probs: same
-            xg_probs: same
-
-        Returns:
-            Combined {"prob_H": float, "prob_D": float, "prob_A": float} or None
-        """
-        if not self.loaded:
-            return None
-
-        try:
-            import numpy as np
-
-            # Build feature vector: [ml_H, ml_D, ml_A, mkt_H, mkt_D, mkt_A, xg_H, xg_D, xg_A]
-            X = np.array(
-                [
-                    [
-                        ml_probs["prob_H"],
-                        ml_probs["prob_D"],
-                        ml_probs["prob_A"],
-                        market_probs["prob_H"],
-                        market_probs["prob_D"],
-                        market_probs["prob_A"],
-                        xg_probs["prob_H"],
-                        xg_probs["prob_D"],
-                        xg_probs["prob_A"],
-                    ]
-                ]
-            )
-
-            X_scaled = self.scaler.transform(X)
-            probs = self.model.predict_proba(X_scaled)[0]
-
-            return {
-                "prob_H": float(probs[0]),
-                "prob_D": float(probs[1]),
-                "prob_A": float(probs[2]),
-            }
-
-        except Exception as e:
-            log.debug("Meta-learner prediction failed: %s", e)
-            return None
-
-
-# =============================================================================
 # ML CLASSIFIER
 # =============================================================================
 
@@ -2575,7 +2484,6 @@ class EnsemblePredictor:
         self.xg_predictor = XGPredictor()
         self.ml_classifier = MLClassifier(league=league)
         self.draw_detector = DrawDetector()
-        self.meta_learner = MetaLearnerCombiner()
         self.player_xg_predictor = PlayerXGPredictor()
         self.feature_builder = FeatureBuilder(league=league)
         self.formation_db = None
@@ -2728,13 +2636,6 @@ class EnsemblePredictor:
 
         # Try to load draw detector (blends with ensemble draw probability)
         self.draw_detector.load_model()
-
-        # Try to load meta-learner combiner (replaces fixed-weight blending)
-        _meta_ok = self.meta_learner.load()
-        if _meta_ok:
-            log.info("Meta-learner loaded successfully — will use learned blending weights")
-        else:
-            log.warning("Meta-learner not loaded — falling back to fixed-weight blending")
 
         # Try to load player xG predictor
         if self.player_xg_predictor.load():
@@ -4183,79 +4084,11 @@ class EnsemblePredictor:
         get their weight reduced automatically. When confirmed lineups are
         available, player_xg gets a weight boost (0.05 → 0.12).
 
-        When MetaLearnerCombiner is loaded and ML/Market/xG are all available,
-        uses learned meta-learner for the core blend (LL -0.0123 improvement),
-        then mixes in factor/player_xg with a small secondary weight.
+        The weights are the only blend. A "meta-learner" path stood before
+        this one until 2026-12-05: a pickle no trainer in the tree writes
+        (and with the market among its inputs), tried and warned about at
+        every start of the engine.
         """
-        # --- META-LEARNER PATH (preferred when all 3 core predictors available) ---
-        # Ablation-validated: v1+meta(C=0.5)+db=1.06+pT=1.00 → LL=0.9675
-        # Beats fixed-weight (0.9694) by -0.0019 and market (0.9714) by -0.0039
-        if self.meta_learner.loaded and "ml" in predictions and "market" in predictions and "xg" in predictions:
-            meta_result = self.meta_learner.combine(predictions["ml"], predictions["market"], predictions["xg"])
-            if meta_result is not None:
-                prob_H = meta_result["prob_H"]
-                prob_D = meta_result["prob_D"]
-                prob_A = meta_result["prob_A"]
-
-                # Mix in factor/player_xg signal (10% secondary weight).
-                # Previously these were entirely ignored, losing referee, derby,
-                # weather, and player availability insights.
-                secondary_weight = 0.0
-                sec_H, sec_D, sec_A = 0.0, 0.0, 0.0
-
-                def _probs_valid(d):
-                    """Check all prob values are finite floats (not None/NaN)."""
-                    return all(
-                        isinstance(d.get(k), (int, float)) and not np.isnan(d[k])
-                        for k in ("prob_H", "prob_D", "prob_A")
-                    )
-
-                if "factor" in predictions and _probs_valid(predictions["factor"]):
-                    f = predictions["factor"]
-                    sec_H += 0.75 * f["prob_H"]
-                    sec_D += 0.75 * f["prob_D"]
-                    sec_A += 0.75 * f["prob_A"]
-                    secondary_weight += 0.75
-                if "player_xg" in predictions and _probs_valid(predictions["player_xg"]):
-                    p = predictions["player_xg"]
-                    sec_H += 0.25 * p["prob_H"]
-                    sec_D += 0.25 * p["prob_D"]
-                    sec_A += 0.25 * p["prob_A"]
-                    secondary_weight += 0.25
-
-                if secondary_weight > 0:
-                    sec_H /= secondary_weight
-                    sec_D /= secondary_weight
-                    sec_A /= secondary_weight
-                    # Blend: 90% meta-learner + 10% secondary signals
-                    mix = 0.10
-                    prob_H = (1 - mix) * prob_H + mix * sec_H
-                    prob_D = (1 - mix) * prob_D + mix * sec_D
-                    prob_A = (1 - mix) * prob_A + mix * sec_A
-
-                # Draw boost REMOVED — let calibration handle draw rates
-
-                # Safety clip
-                prob_H = max(0.001, min(0.999, prob_H))
-                prob_D = max(0.001, min(0.999, prob_D))
-                prob_A = max(0.001, min(0.999, prob_A))
-                total = prob_H + prob_D + prob_A
-                prob_H, prob_D, prob_A = prob_H / total, prob_D / total, prob_A / total
-
-                # Capture betting probabilities AFTER draw boost + clip (same
-                # rationale as fixed-weight path — calibrated probs are best).
-                raw_H, raw_D, raw_A = prob_H, prob_D, prob_A
-
-                return {
-                    "prob_H": prob_H,
-                    "prob_D": prob_D,
-                    "prob_A": prob_A,
-                    "raw_prob_H": raw_H,
-                    "raw_prob_D": raw_D,
-                    "raw_prob_A": raw_A,
-                }
-
-        # --- FIXED-WEIGHT PATH (fallback) ---
         weights = self._get_effective_weights(predictions)
 
         # Boost player_xg weight when using confirmed lineups (re-normalize to 1.0)

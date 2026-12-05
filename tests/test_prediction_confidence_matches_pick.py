@@ -119,6 +119,33 @@ def test_nothing_moves_the_1x2_after_calibration():
         assert name not in pipeline, f"run_full_pipeline.py names {name} again"
 
 
+def test_the_engine_tries_no_blend_that_nothing_trains():
+    """Every start of the engine tried to load `meta_learner.pkl` and warned
+    that it was not there: no trainer in the tree writes it, and the blend it
+    would have replaced the weights with took the market as an input."""
+    engine = (ROOT / "scripts" / "prediction" / "ensemble_prediction_engine.py").read_text()
+    assert "meta_learner" not in engine and "MetaLearner" not in engine
+
+
+def test_a_big_favourite_is_not_a_market_anomaly():
+    """"ANOMALY: Milan vs Parma: Odds ratio 10.4x" at every prediction run of
+    the week: on twenty seasons of Bet365 prices that rule is 4.1% of all
+    matches. What is left names a price list that cannot be a league match's."""
+    from scripts.data.odds_fetcher import detect_market_anomaly
+
+    lopsided = detect_market_anomaly({"h2h": {"home": 1.25, "draw": 6.5, "away": 13.0}})
+    assert lopsided["is_anomalous"] is False and lopsided["severity"] == 0 and lopsided["reasons"] == []
+    assert detect_market_anomaly({"h2h": {"home": 1.12, "draw": 9.0, "away": 21.0}})["is_anomalous"] is False
+    draw_first = detect_market_anomaly({"h2h": {"home": 7.0, "draw": 1.5, "away": 7.5}})
+    assert draw_first["is_anomalous"] and draw_first["severity"] == 2 and "Draw is heavy favorite" in draw_first["reasons"][0]
+    thin = detect_market_anomaly({"h2h": {"home": 2.9, "draw": 3.4, "away": 2.9}})   # 98.4%: no book prices that
+    assert thin["is_anomalous"] and "abnormally low" in thin["reasons"][0]
+    fat = detect_market_anomaly({"h2h": {"home": 1.9, "draw": 2.6, "away": 3.0}})    # 124%
+    assert fat["is_anomalous"] and "abnormally high" in fat["reasons"][0]
+    assert detect_market_anomaly({"h2h": {"home": 2.1, "draw": 3.3, "away": 3.6}})["is_anomalous"] is False
+    assert detect_market_anomaly({"h2h": {"home": 2.1}}) == {"is_anomalous": False, "reasons": [], "severity": 0}
+
+
 def test_calibration_hands_back_the_probabilities_it_was_given_when_no_draw_model_speaks():
     """The calibration step itself held a shift until 2026-12-05: a "live bias"
     read from the dashboard's fair-odds ledger took 5 points off every home win
