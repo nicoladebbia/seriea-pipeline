@@ -1513,6 +1513,41 @@ def test_cup_and_european_matches_are_listed_once_with_the_date_in_italy(world, 
     assert json.loads(br.CALENDARS_PATH.read_text()) == {"seasons": {season: {"Inter": listed}}}
 
 
+def test_the_matches_a_club_has_played_are_every_competition_and_no_friendly(world):
+    season = "2025-2026"
+    listed = "2025-12-04T08:00:00+00:00"
+    events = [
+        _cup_event(503, "2025-11-02T14:00Z", "Internazionale", "Genoa", "ita.1"),
+        _cup_event(501, "2025-10-21T22:30Z", "Internazionale", "Real Madrid", "uefa.champions"),
+        _cup_event(502, "2025-12-03T20:00Z", "Internazionale", "AC Milan", "ita.coppa_italia"),
+        _cup_event(504, "2025-07-20T17:00Z", "Internazionale", "Monaco", "club.friendly"),
+        _cup_event(505, "2026-02-18T20:00Z", "Internazionale", "Arsenal", "uefa.champions", completed=False),
+    ]
+    events[1]["league"]["shortName"] = "UEFA Champions League"
+    ea.write_gz(
+        ea.schedule_path(season, "110", world.root),
+        {"team": {"id": "110", "displayName": "Internazionale"}, "events": events, "_archive": {"fetched_at": listed}},
+    )
+    # another season's calendar of the same club is not this season's matches
+    ea.write_gz(
+        ea.schedule_path("2024-2025", "110", world.root),
+        {"team": {"id": "110", "displayName": "Internazionale"},
+         "events": [_cup_event(401, "2025-05-25T18:45Z", "Como", "Internazionale", "ita.1")]},
+    )
+
+    played = br.club_matches_played(season, world.root)
+    assert set(played) == {"Inter"}
+    assert played["Inter"]["listed"] == listed
+    stamp = lambda when: pd.Timestamp(when).timestamp()  # noqa: E731
+    assert played["Inter"]["matches"] == [  # oldest first; the friendly and the unplayed tie are not in it
+        {"ts": stamp("2025-10-21T22:30Z"), "competition": "UEFA Champions League"},
+        {"ts": stamp("2025-11-02T14:00Z"), "competition": "ita.1"},
+        {"ts": stamp("2025-12-03T20:00Z"), "competition": "ita.coppa_italia"},
+    ]
+    assert br.club_matches_played("2019-2020", world.root) == {}
+
+
+
 def test_a_calendar_with_no_team_of_its_own_is_named_by_the_side_that_carries_its_id(world):
     """ESPN's payload names the club; a file without that block is still the
     calendar of the side whose id is the file's."""

@@ -185,6 +185,29 @@ def test_the_dashboard_never_fetches_from_sofascore():
     assert "sofascore_client" not in source and "curl_cffi" not in source
 
 
+def test_only_the_unused_second_league_path_can_ask_sofascore():
+    """Sofascore refuses this machine, and every request parks the shared
+    client for an hour. Three callers were found one at a time after the
+    rebuild (the dashboard, the live loop and the team-sheet chain, the
+    fantacalcio rest flag), each because its 403 turned up in a log. The
+    client's importers are the two modules of the non-Serie-A ingest path,
+    which no scheduled job reaches; a new one fails here first."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    askers = set()
+    for folder in ("config", "features", "ml", "models", "parser", "pipeline", "scraper", "scripts", "storage", "web"):
+        for file in (root / folder).rglob("*.py"):
+            text = file.read_text()
+            if "sofascore_client" in text or "sofascore.com/api" in text:
+                askers.add(file.relative_to(root).as_posix())
+    assert askers == {
+        "scraper/sofascore_client.py",
+        "scraper/sofascore_events.py",
+        "scripts/data/matchday_updater.py",
+    }
+
+
 def test_the_table_is_the_match_records_and_nothing_is_preferred_over_it(monkeypatch):
     import web.app as wa
 

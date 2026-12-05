@@ -671,7 +671,7 @@ def test_rival_roster_uses_priors_and_skips_unknown_ids():
 
 import scripts.fantacalcio.team_pulse as tp  # noqa: E402
 from scripts.fantacalcio.import_rosters import parse_calendar_xlsx  # noqa: E402
-from scripts.fantacalcio.xi_advisor import _congestion_from_events  # noqa: E402
+import scripts.fantacalcio.xi_advisor as xa  # noqa: E402
 
 CAL_TEAMS = {"Alpha FC", "Beta United", "Gamma Club", "Delta Town"}
 
@@ -712,22 +712,69 @@ def test_calendar_parser_reads_both_halves_and_survives_scores(tmp_path):
     assert all(f["girone"] == "A" for f in r1["fixtures"])
 
 
-def test_congestion_picks_latest_finished_before_kickoff():
+def test_rest_is_counted_from_the_last_match_played_before_the_kickoff():
     now = 1_800_000_000
-    evs = [
-        {"startTimestamp": now - 9 * 86400, "status": {"type": "finished"},
-         "tournament": {"name": "Serie A"}},
-        {"startTimestamp": now - 3 * 86400, "status": {"type": "finished"},
-         "tournament": {"name": "Coppa Italia"}},
-        {"startTimestamp": now + 86400, "status": {"type": "notstarted"},
-         "tournament": {"name": "Serie A"}},
+    played = [
+        {"ts": now - 9 * 86400, "competition": "Serie A"},
+        {"ts": now - 3 * 86400, "competition": "Coppa Italia"},
+        {"ts": now + 86400, "competition": "Serie A"},     # after the fixture: not rest before it
     ]
-    c = _congestion_from_events(evs, next_ts=now)
-    assert c["last_comp"] == "Coppa Italia"
+    c = xa._rest_before(played, next_ts=now)
+    assert c["last_comp"] == "Coppa Italia" and c["last_ts"] == now - 3 * 86400
     assert c["rest_d"] == pytest.approx(3.0) and c["congested"] is True
-    c2 = _congestion_from_events(evs[:1], next_ts=now)
-    assert c2["congested"] is False
-    assert _congestion_from_events([evs[2]], next_ts=now) is None
+    assert xa._rest_before(played[:1], next_ts=now)["congested"] is False
+    assert xa._rest_before([played[2]], next_ts=now) is None
+
+
+def test_club_rest_is_read_from_the_calendars_on_file_and_asks_nobody(monkeypatch, caplog):
+    """The rest context came from one Sofascore request per club. It is the
+    match record's club calendars now; a calendar not listed lately says
+    nothing (a cup match played since would not be in it)."""
+    import scripts.data.build_espn_record as br
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+    kickoff = (now + timedelta(days=1)).timestamp()
+    fresh = (now - timedelta(hours=20)).isoformat()
+    asked = []
+
+    def calendars(season, root=None):
+        asked.append(season)
+        return {
+            "Inter": {"listed": fresh, "matches": [
+                {"ts": kickoff - 8 * 86400, "competition": "Serie A"},
+                {"ts": kickoff - 3 * 86400, "competition": "UEFA Champions League"}]},
+            "Milan": {"listed": fresh, "matches": [{"ts": kickoff - 7 * 86400, "competition": "Serie A"}]},
+            "Roma": {"listed": (now - timedelta(hours=72)).isoformat(),
+                     "matches": [{"ts": kickoff - 7 * 86400, "competition": "Serie A"}]},
+            "Lazio": {"listed": None, "matches": [{"ts": kickoff - 7 * 86400, "competition": "Serie A"}]},
+            "Como": {"listed": fresh, "matches": []},
+        }
+
+    monkeypatch.setattr(br, "club_matches_played", calendars)
+    fixtures = {club: {"opp": "x", "home": 1, "ts": kickoff}
+                for club in ("Inter", "Milan", "Roma", "Lazio", "Como", "Pisa")}
+    fixtures["Genoa"] = {"opp": "x", "home": 0, "ts": None}
+
+    with caplog.at_level("WARNING"):
+        out = xa._club_congestion(fixtures, now=now)
+
+    assert len(asked) == 1
+    assert set(out) == {"Inter", "Milan"}       # no calendar, an old one, an undated one, no match yet: nothing said
+    assert out["Inter"] == {"last_ts": kickoff - 3 * 86400, "last_comp": "UEFA Champions League",
+                            "rest_d": 3.0, "congested": True}
+    assert out["Milan"]["rest_d"] == 7.0 and out["Milan"]["congested"] is False
+    assert "Lazio, Roma" in caplog.text and "48h" in caplog.text
+
+    # a record that cannot be read costs the advice its context, not the advice
+    def unreadable(season, root=None):
+        raise OSError("archive gone")
+
+    monkeypatch.setattr(br, "club_matches_played", unreadable)
+    assert xa._club_congestion(fixtures, now=now) == {}
+    # and the module that used to be asked is not imported by this path at all
+    import inspect
+    assert "sofascore" not in inspect.getsource(xa._club_congestion).replace("Sofascore for every", "")
 
 
 def test_lexicon_signs():
@@ -2733,7 +2780,6 @@ def test_post_lock_snapshot_freezes_instead_of_overwriting(tmp_path, monkeypatch
 # still to play (which dropped Douvikas as "no fixture this round").
 from pathlib import Path as _Path  # noqa: E402
 
-import scripts.fantacalcio.xi_advisor as xa  # noqa: E402
 
 
 def _frozen_r3_entry(lock=1_000_000.0):

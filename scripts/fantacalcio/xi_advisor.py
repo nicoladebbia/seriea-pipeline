@@ -30,6 +30,7 @@ the fielded XI earns, not the ceiling after substitutions.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -65,6 +66,8 @@ from scripts.fantacalcio.tracker import (
     _modifier,
     discipline_status,
 )
+
+log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[2]
 BOARD = ROOT / "data" / "fantacalcio" / "auction_board.json"
@@ -946,89 +949,71 @@ def build_advice(fresh: bool = False,
             **adv}
 
 
-CONGESTION_CACHE = ROOT / "data" / "fantacalcio" / "club_congestion.json"
-CONGESTION_TTL_H = 12.0
 SHORT_REST_D = 4.0
+# A club calendar lists a match once it is played and is listed again once a
+# day (scraper.espn_archive.SCHEDULE_TTL_H). Past two listings a match played
+# since may be missing from it, and "seven days of rest" would be a guess.
+CALENDAR_MAX_AGE_H = 48.0
 
 
-def _congestion_from_events(events: list[dict], next_ts: float) -> dict | None:
-    """Latest finished match before next_ts -> rest context. Pure, testable."""
-    past = [e for e in events
-            if (e.get("status") or {}).get("type") == "finished"
-            and (e.get("startTimestamp") or 0) < next_ts]
+def _rest_before(matches: list[dict], next_ts: float) -> dict | None:
+    """The last match played before next_ts -> rest context. Pure, testable.
+    ``matches``: [{"ts": kickoff epoch, "competition": name}]."""
+    past = [m for m in matches if (m.get("ts") or 0) < next_ts]
     if not past:
         return None
-    last = max(past, key=lambda e: e["startTimestamp"])
-    rest_d = round((next_ts - last["startTimestamp"]) / 86400.0, 1)
-    return {"last_ts": last["startTimestamp"],
-            "last_comp": (last.get("tournament") or {}).get("name"),
+    last = max(past, key=lambda m: m["ts"])
+    rest_d = round((next_ts - last["ts"]) / 86400.0, 1)
+    return {"last_ts": last["ts"], "last_comp": last.get("competition"),
             "rest_d": rest_d, "congested": rest_d <= SHORT_REST_D}
 
 
-def _club_congestion(fixtures: dict) -> dict:
+def _club_congestion(fixtures: dict, now: datetime | None = None) -> dict:
     """Serie A club -> rest context before ITS next fixture, ALL competitions.
 
-    Sofascore team/events/last sees Coppa Italia and Europe, which the Serie A
-    parquets cannot (probed live 2026-09-02: Sassuolo's Wednesday Coppa win is
-    there). Measured on 2025-26 the fantavoto cost of short rest is -0.06 +-
-    0.08 — statistically ZERO — so this is CONTEXT ONLY, never a coefficient:
-    the real channel is rotation, and probabili already prices that. Cached
-    12h, stale-on-failure, 3-strike breaker (ban discipline)."""
-    cached = None
-    try:
-        cached = json.loads(CONGESTION_CACHE.read_text())
-    except (OSError, ValueError):
-        pass
-    if cached:
-        try:
-            age_h = (datetime.now(UTC) - datetime.fromisoformat(
-                cached["fetched_at"])).total_seconds() / 3600
-            if age_h < CONGESTION_TTL_H:
-                return cached.get("clubs", {})
-        except (KeyError, ValueError):
-            pass
-    # team name -> sofascore id from the fixtures file we already parse
-    try:
-        raw = json.loads(_fixtures_path().read_text())
-    except (OSError, ValueError, StopIteration):
-        return (cached or {}).get("clubs", {})
-    ids: dict[str, int] = {}
-    for x in raw:
-        for side in ("homeTeam", "awayTeam"):
-            t = x.get(side) or {}
-            name = NT(t.get("name", "")) or ""
-            if name and t.get("id"):
-                ids[name] = int(t["id"])
-    clubs: dict[str, dict] = {}
-    failures = 0
-    try:
-        import time
+    Read from the ESPN club calendars the match record keeps on file
+    (scripts.data.build_espn_record.club_matches_played): the league, Coppa
+    Italia and Europe, which the Serie A tables alone cannot see. No request
+    is made here. Until 2026-12-05 this asked Sofascore for every club's last
+    events on each call past a 12h cache: twenty refused requests, a parked
+    client and a cache last written on 28 September.
 
-        from scraper import sofascore_client as _sofa
-        for name, fx in fixtures.items():
-            tid, next_ts = ids.get(name), fx.get("ts")
-            if not tid or not next_ts:
-                continue
-            if failures >= 3:      # breaker: do not grind a banned endpoint
-                break
-            try:
-                payload = _sofa.get_json(f"{_sofa.API_BASE}/team/{tid}/events/last/0", timeout=15)
-                if payload is None:
-                    failures += 1
-                    continue
-                info = _congestion_from_events(payload.get("events", []), next_ts)
-                if info:
-                    clubs[name] = info
-                failures = 0
-                time.sleep(0.4)
-            except Exception:
-                failures += 1
-    except ImportError:
-        pass
-    if clubs:
-        atomic_write_json(CONGESTION_CACHE, {"fetched_at": datetime.now(UTC).isoformat(), "clubs": clubs}, indent=1, ensure_ascii=False)
-        return clubs
-    return (cached or {}).get("clubs", {})
+    A club whose calendar is not on file, or was listed more than
+    CALENDAR_MAX_AGE_H ago, has no entry: a cup match played since would not
+    be in it. Measured on 2025-26 the fantavoto cost of short rest is -0.06 +-
+    0.08, statistically ZERO, so this is CONTEXT ONLY, never a coefficient:
+    the real channel is rotation, and probabili already prices that."""
+    try:
+        from config.settings import get_current_season
+        from scripts.data.build_espn_record import club_matches_played
+        calendars = club_matches_played(get_current_season())
+    except Exception as exc:  # noqa: BLE001 - context only; the advice is built without it
+        log.warning("club rest context not read: %s: %s", type(exc).__name__, exc)
+        return {}
+    now = now or datetime.now(UTC)
+    clubs: dict[str, dict] = {}
+    old: list[str] = []
+    for name, fx in fixtures.items():
+        calendar, next_ts = calendars.get(name), fx.get("ts")
+        if not calendar or not next_ts:
+            continue
+        try:
+            listed = datetime.fromisoformat(str(calendar.get("listed")))
+        except ValueError:
+            old.append(name)
+            continue
+        if listed.tzinfo is None:
+            listed = listed.replace(tzinfo=UTC)
+        if (now - listed).total_seconds() / 3600 > CALENDAR_MAX_AGE_H:
+            old.append(name)
+            continue
+        info = _rest_before(calendar["matches"], next_ts)
+        if info:
+            clubs[name] = info
+    if old:
+        log.warning("club rest context left out for %d club(s) whose calendar was not listed in the last %.0fh: %s",
+                    len(old), CALENDAR_MAX_AGE_H, ", ".join(sorted(old)))
+    return clubs
 
 
 def _deaccent(t: str) -> str:

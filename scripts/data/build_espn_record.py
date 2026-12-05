@@ -70,6 +70,7 @@ MAPPING_COLUMNS = ["match_id", "match_date", "home_team", "away_team", "season",
 # Club World Cup (Inter played two matches of it in December 2010).
 _DOMESTIC_CUPS = ("ita.coppa_italia", "ita.super_cup")
 _INTERNATIONAL = ("uefa.", "fifa.")
+_LEAGUE = "ita.1"
 
 INCH_CM = 2.54
 POUND_KG = 0.45359237
@@ -405,12 +406,13 @@ def shotmap_stats(shots: pd.DataFrame, calendar: dict[str, list[er.EspnMatch]]) 
 # ---------------------------------------------------------------------------
 
 
-def _club_calendars(root: Path | None = None) -> Iterator[tuple[str, str, dict[str, Any]]]:
-    """(season, ESPN team id, payload) of every archived club calendar that can be read."""
+def _club_calendars(root: Path | None = None, season: str | None = None) -> Iterator[tuple[str, str, dict[str, Any]]]:
+    """(season, ESPN team id, payload) of every archived club calendar that can
+    be read; of one season when ``season`` is given."""
     base = (root or ARCHIVE_DIR) / "schedules"
     if not base.exists():
         return
-    for file in sorted(base.glob("*/*.json.gz")):
+    for file in sorted(base.glob(f"{season or '*'}/*.json.gz")):
         try:
             payload = read_gz(file)
         except (OSError, ValueError) as exc:
@@ -452,6 +454,50 @@ def calendar_coverage(root: Path | None = None) -> dict[str, dict[str, str | Non
             continue
         fetched = (payload.get("_archive") or {}).get("fetched_at")
         out.setdefault(season, {})[club] = str(fetched) if fetched else None
+    return out
+
+
+def club_matches_played(season: str, root: Path | None = None) -> dict[str, dict[str, Any]]:
+    """{club: {"listed": when its calendar was fetched, "matches": [{"ts", "competition"}, ...]}}:
+    the competitive matches each club has played in ``season``, every
+    competition, oldest first.
+
+    The calendar lists a match once it is played, so this is the truth as of
+    ``listed`` and no later: a caller that asks "when did this club last play"
+    must look at how old the listing is. The league, the domestic cups and the
+    international competitions count, the same matches the frame's congestion
+    columns count; a pre-season tour or a one-off trophy does not.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for _season, team_id, payload in _club_calendars(root, season):
+        club = _calendar_club(team_id, payload)
+        if club is None:
+            continue
+        matches: list[dict[str, Any]] = []
+        for event in payload.get("events") or []:
+            league = event.get("league") or {}
+            slug = str(league.get("slug") or "")
+            comp = (event.get("competitions") or [{}])[0]
+            status = ((comp.get("status") or {}).get("type")) or {}
+            competitive = slug == _LEAGUE or slug in _DOMESTIC_CUPS or slug.startswith(_INTERNATIONAL)
+            if not competitive or not status.get("completed"):
+                continue
+            try:
+                kickoff = pd.Timestamp(str(event.get("date")))
+                kickoff = kickoff.tz_localize("UTC") if kickoff.tzinfo is None else kickoff.tz_convert("UTC")
+            except (ValueError, TypeError):
+                continue
+            if pd.isna(kickoff):
+                continue
+            matches.append({
+                "ts": kickoff.timestamp(),
+                "competition": str(league.get("shortName") or league.get("name") or slug),
+            })
+        fetched = (payload.get("_archive") or {}).get("fetched_at")
+        out[club] = {
+            "listed": str(fetched) if fetched else None,
+            "matches": sorted(matches, key=lambda m: m["ts"]),
+        }
     return out
 
 
