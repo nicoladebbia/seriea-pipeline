@@ -1561,6 +1561,65 @@ def test_a_gated_leagues_kickoff_owes_no_fetch_on_lean(world, monkeypatch):
     assert monitor.check_odds_fetch_staleness()["status"] == "WARNING"
 
 
+
+def test_without_a_key_the_free_file_is_held_to_its_own_cadence(world, monkeypatch):
+    """No key: the prices are football-data.co.uk's and `last_odds_fetch` is
+    when the SITE sampled them. "Once a day" warned from Saturday to Monday
+    about a file refreshed on Tuesdays and Fridays, and nothing could clear it."""
+    import scripts.pipeline.monitor as monitor
+    from scripts.data.fd_fixture_odds import SOURCE
+
+    monkeypatch.setattr(monitor, "DATA_DIR", world.data)
+    monkeypatch.setattr(monitor, "datetime", world.datetime)
+    world.data.mkdir(parents=True, exist_ok=True)
+    sampled = datetime(2027, 1, 8, 14, 39, tzinfo=UTC)          # Friday afternoon
+    state = world.data / "pipeline_state.json"
+    state.write_text(json.dumps({"last_odds_fetch": sampled.isoformat(), "last_odds_source": SOURCE}))
+
+    key = {"value": ""}
+    monkeypatch.setattr(monitor, "_load_env_key", lambda name: key["value"] if name == "ODDS_API_KEY" else "")
+
+    def status_at(day: int, hour: int) -> dict:
+        world.clock.now = datetime(2027, 1, day, hour, 0, tzinfo=UTC)
+        return monitor.check_odds_fetch_staleness()
+
+    sunday = status_at(10, 18)                                    # 51h old: between two refreshes
+    assert sunday["status"] == "OK" and "paper only" in sunday["detail"] and sunday["age_hours"] > 48
+    assert status_at(12, 20)["status"] == "OK"                    # Tuesday evening, the new file is due
+    late = status_at(13, 12)                                      # Wednesday: the Tuesday file never came
+    assert late["status"] == "WARNING" and str(monitor.FREE_FILE_MAX_AGE_HOURS) in late["detail"]
+
+    # a key that is set and a slate still priced from the free file = the API is failing
+    key["value"] = "k" * 32
+    assert status_at(10, 18)["status"] == "WARNING"
+    # and prices bought from the API are held to the daily rule whatever the key says now
+    key["value"] = ""
+    state.write_text(json.dumps({"last_odds_fetch": sampled.isoformat(), "last_odds_source": of.ODDS_API_SOURCE}))
+    monkeypatch.setattr(of, "ODDS_PROFILE", "full")
+    assert status_at(10, 18)["status"] == "WARNING"
+
+
+def test_no_key_is_a_warning_that_states_its_consequence_and_a_refused_key_is_critical(monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    import scripts.pipeline.monitor as monitor
+
+    monkeypatch.setattr(monitor, "_load_env_key", lambda name: "")
+    no_key = monitor.check_odds_api_key()
+    assert no_key["status"] == "WARNING" and no_key["keyless"] is True
+    assert "PAPER" in no_key["detail"] and "no market can earn real stakes" in no_key["detail"]
+    # an optional key that is not set is not an issue at all
+    assert monitor.check_gemini_api_key()["status"] == "OK"
+
+    def refused(req, timeout=10):
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)   # type: ignore[arg-type]
+
+    monkeypatch.setattr(monitor, "_load_env_key", lambda name: "k" * 32)
+    monkeypatch.setattr(urllib.request, "urlopen", refused)
+    assert monitor.check_odds_api_key() == {"status": "CRITICAL", "detail": "Odds API key INVALID (401)"}
+
+
 def test_the_live_monitor_follows_the_active_leagues_only():
     import scripts.data.live_monitor as live_monitor
 

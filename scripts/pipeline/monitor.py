@@ -50,6 +50,9 @@ STATUS_FILE = DATA_DIR / "monitoring" / "health_status.json"
 # ─── Thresholds ───
 MAX_PIPELINE_RUN_AGE_HOURS = 36      # Pipeline should run at least daily
 MAX_ODDS_FETCH_AGE_HOURS = 24        # Odds fetched at least once per day
+# football-data.co.uk refreshes fixtures.csv on Tuesdays and Fridays: the longest
+# gap between two files is Friday to Tuesday, four days, plus half a day of slack.
+FREE_FILE_MAX_AGE_HOURS = 4 * 24 + 12
 PENDING_BET_STALE_HOURS = 3          # Bets older than 3h should be settled
 
 # ─── Logging ───
@@ -114,7 +117,14 @@ def check_odds_api_key() -> Dict:
 
     key = _load_env_key("ODDS_API_KEY")
     if not key:
-        return {"status": "CRITICAL", "detail": "ODDS_API_KEY not set"}
+        # A WARNING with its consequence, not CRITICAL: running without a key is
+        # a mode the system is built for (odds_fetcher prices the slate from the
+        # free football-data.co.uk file), and a permanent CRITICAL hides the next
+        # real one. A key that is SET and refused stays CRITICAL below.
+        return {"status": "WARNING", "keyless": True,
+                "detail": ("ODDS_API_KEY not set: prices come from football-data.co.uk's free file "
+                           "(refreshed Tue/Fri, no 1.5 line), which nobody can bet at, so every bet is "
+                           "PAPER and no market can earn real stakes until a key is in .env")}
 
     url = f"https://api.the-odds-api.com/v4/sports/?apiKey={key}"
     try:
@@ -157,7 +167,8 @@ def check_gemini_api_key() -> Dict:
     """Validate the Google Gemini API key with a minimal request."""
     key = _load_env_key("GOOGLE_GEMINI_KEY")
     if not key:
-        return {"status": "WARNING", "detail": "GOOGLE_GEMINI_KEY not set (optional)"}
+        # optional and unset is a state, not something to act on every 30 minutes
+        return {"status": "OK", "detail": "GOOGLE_GEMINI_KEY not set (optional: AI match reasoning is off)"}
 
     try:
         from google import genai
@@ -321,6 +332,23 @@ def check_odds_fetch_staleness() -> Dict:
 
     if age < 0:
         return {"status": "WARNING", "detail": "No odds fetch recorded", "last_fetch": None}
+
+    # Without a key the prices are the free file's and `last_odds_fetch` is the
+    # moment the SITE sampled them: held to the site's cadence, not to "once a
+    # day" (a warning every Saturday-to-Monday that nothing here can clear).
+    # With a key set, the free file as last source means the API is failing,
+    # and the daily threshold below says so.
+    from scripts.data.fd_fixture_odds import SOURCE as _FREE_FILE
+    if state.get("last_odds_source") == _FREE_FILE and not _load_env_key("ODDS_API_KEY"):
+        stale = age > FREE_FILE_MAX_AGE_HOURS
+        return {
+            "status": "WARNING" if stale else "OK",
+            "detail": (f"No Odds API key: prices are {_FREE_FILE}'s free file, sampled {age:.1f}h ago "
+                       + (f"(older than its Tue/Fri refresh allows: threshold {FREE_FILE_MAX_AGE_HOURS}h)"
+                          if stale else "(the site refreshes it Tue/Fri; paper only)")),
+            "last_fetch": last_fetch,
+            "age_hours": round(age, 1),
+        }
 
     if age > MAX_ODDS_FETCH_AGE_HOURS:
         not_due = _lean_odds_not_due()
@@ -781,6 +809,8 @@ def print_monitor_result(result: Dict):
     print("=" * 60)
 
     for name, check in result["checks"].items():
+        if "status" not in check:
+            continue  # a raw table (api_usage: one row per provider), not a check: its issues are listed below
         check_status = check.get("status", "?")
         detail = check.get("detail", "")
         check_icon = {"OK": "[OK]", "HEALTHY": "[OK]", "WARNING": "[!!]", "CRITICAL": "[XX]"}.get(

@@ -3081,6 +3081,38 @@ def _release_lock():
         pass
 
 
+CREDENTIALS_RECHECK_S = 60
+
+
+def wait_for_credentials(recheck_s: float = CREDENTIALS_RECHECK_S) -> tuple[str, str] | None:
+    """(token, chat id) once both are in the environment or .env; None when the
+    bot is stopped first.
+
+    The bot is a KeepAlive launchd job. Until 2026-12-05 a missing token was
+    ``sys.exit(1)``: launchd restarted it every minute for as long as .env
+    lacked the line (1,440 ERROR lines a day and a job the health check names
+    as failing). It waits instead, says once what is missing, and starts by
+    itself the minute the two lines are there: no reinstall, no kickstart.
+    """
+    said = False
+    while _running:
+        token, chat_id = _get_env("TELEGRAM_BOT_TOKEN"), _get_env("TELEGRAM_CHAT_ID")
+        if token and chat_id:
+            return token, chat_id
+        if not said:
+            missing = [name for name, value in (("TELEGRAM_BOT_TOKEN", token), ("TELEGRAM_CHAT_ID", chat_id))
+                       if not value]
+            log.warning("%s not set in .env: the bot is idle and looks again every %ds",
+                        " and ".join(missing), int(recheck_s))
+            said = True
+        waited = 0.0
+        while _running and waited < recheck_s:      # in short steps: a stop must not wait a minute
+            step = min(1.0, recheck_s - waited)
+            time.sleep(step)
+            waited += step
+    return None
+
+
 def run_bot():
     """Main bot loop — long-polls Telegram for messages."""
     global _running
@@ -3093,25 +3125,23 @@ def run_bot():
     signal.signal(signal.SIGINT, _signal_handler)
     signal.signal(signal.SIGTERM, _signal_handler)
 
-    token = _get_env("TELEGRAM_BOT_TOKEN")
-    chat_id = _get_env("TELEGRAM_CHAT_ID")
+    credentials = wait_for_credentials()
+    if credentials is None:          # stopped while waiting
+        _release_lock()
+        return
+    token, chat_id = credentials
     api_key = _get_env("ANTHROPIC_API_KEY")
-
-    if not token:
-        log.error("TELEGRAM_BOT_TOKEN not set in .env")
-        sys.exit(1)
-    if not chat_id:
-        log.error("TELEGRAM_CHAT_ID not set in .env")
-        sys.exit(1)
-    if not api_key:
-        log.error("ANTHROPIC_API_KEY not set in .env")
-        sys.exit(1)
 
     log.info("SerieAI Telegram bot starting...")
     log.info("Authorized chat ID: %s", chat_id)
 
-    # Set ANTHROPIC_API_KEY in environment for the anthropic SDK
-    os.environ["ANTHROPIC_API_KEY"] = api_key
+    if api_key:
+        # Set ANTHROPIC_API_KEY in environment for the anthropic SDK
+        os.environ["ANTHROPIC_API_KEY"] = api_key
+    else:
+        # The commands read local files and need no model; only free-text
+        # questions do, and _call_claude answers those with "not configured".
+        log.warning("ANTHROPIC_API_KEY not set: commands work, free-text questions do not")
 
     # Register slash commands with Telegram (appears in / menu)
     _register_commands(token)

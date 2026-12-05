@@ -145,3 +145,53 @@ def test_help_lists_no_command_the_router_cannot_dispatch():
     advertised = {m.group(1) for m in re.finditer(r"(?:^|[\s(])/([a-z0-9_]+)", rendered)}
     unknown = advertised - ALL_COMMAND_NAMES
     assert not unknown, f"/help advertises commands with no handler: {sorted(unknown)}"
+
+
+# --- starting without credentials ---------------------------------------------
+
+def test_the_bot_waits_for_its_token_instead_of_exiting(monkeypatch, caplog):
+    """KeepAlive + sys.exit(1) on a missing token was a restart every minute for
+    as long as .env lacked the line. The bot idles, says once what is missing,
+    and starts by itself when the lines appear."""
+    import logging
+
+    import scripts.pipeline.telegram_bot as bot
+
+    env: dict[str, str] = {}
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 5:                      # the user adds the two lines while the bot waits
+            env.update({"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "42"})
+
+    monkeypatch.setattr(bot, "_get_env", lambda name: env.get(name, ""))
+    monkeypatch.setattr(bot.time, "sleep", fake_sleep)
+    monkeypatch.setattr(bot, "_running", True)
+    with caplog.at_level(logging.WARNING, logger=bot.log.name):
+        assert bot.wait_for_credentials(recheck_s=2) == ("123:abc", "42")
+    said = [r.getMessage() for r in caplog.records if "not set in .env" in r.getMessage()]
+    assert said == ["TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID not set in .env: the bot is idle and looks again every 2s"]
+    assert len(sleeps) >= 5 and max(sleeps) <= 1.0     # short steps, so a stop is honoured within a second
+
+
+def test_a_stop_while_waiting_ends_the_wait(monkeypatch):
+    import scripts.pipeline.telegram_bot as bot
+
+    monkeypatch.setattr(bot, "_get_env", lambda name: "")
+    monkeypatch.setattr(bot, "_running", True)
+    monkeypatch.setattr(bot.time, "sleep", lambda seconds: setattr(bot, "_running", False))
+    assert bot.wait_for_credentials(recheck_s=60) is None
+
+
+def test_only_the_chat_id_missing_is_named_alone(monkeypatch, caplog):
+    import logging
+
+    import scripts.pipeline.telegram_bot as bot
+
+    monkeypatch.setattr(bot, "_get_env", lambda name: "123:abc" if name == "TELEGRAM_BOT_TOKEN" else "")
+    monkeypatch.setattr(bot, "_running", True)
+    monkeypatch.setattr(bot.time, "sleep", lambda seconds: setattr(bot, "_running", False))
+    with caplog.at_level(logging.WARNING, logger=bot.log.name):
+        assert bot.wait_for_credentials() is None
+    assert any(r.getMessage().startswith("TELEGRAM_CHAT_ID not set in .env") for r in caplog.records)
