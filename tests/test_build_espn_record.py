@@ -242,6 +242,7 @@ def world(tmp_path, monkeypatch) -> World:
     monkeypatch.setattr(br, "PLAYER_DIR_PATH", root / "players.parquet")
     monkeypatch.setattr(br, "EUROPEAN_PATH", tmp_path / "parsed" / "european_matches.json")
     monkeypatch.setattr(br, "COPPA_PATH", tmp_path / "parsed" / "coppa_italia_matches.json")
+    monkeypatch.setattr(br, "CALENDARS_PATH", tmp_path / "parsed" / "club_calendars.json")
     monkeypatch.setattr(br, "MAPPING_PATH", tmp_path / "parsed" / "match_id_mapping.parquet")
     monkeypatch.setattr(br, "ARCHIVE_DIR", unused)
     monkeypatch.setattr(ea, "ARCHIVE_DIR", unused)
@@ -1464,7 +1465,11 @@ def test_cup_and_european_matches_are_listed_once_with_the_date_in_italy(world, 
         _cup_event(504, "2025-07-20T17:00Z", "Internazionale", "Monaco", "club.friendly"),
         _cup_event(505, "2026-02-18T20:00Z", "Internazionale", "Arsenal", "uefa.champions", completed=False),
     ]
-    ea.write_gz(ea.schedule_path(season, "110", world.root), {"events": inter})
+    listed = "2025-12-04T08:00:00+00:00"
+    ea.write_gz(
+        ea.schedule_path(season, "110", world.root),
+        {"team": {"id": "110", "displayName": "Internazionale"}, "events": inter, "_archive": {"fetched_at": listed}},
+    )
     ea.write_gz(ea.schedule_path(season, "103", world.root), {"events": [derby, super_cup]})  # the tie, again
     unreadable = ea.schedule_path(season, "999", world.root)
     unreadable.write_bytes(b"not gzip")
@@ -1491,6 +1496,11 @@ def test_cup_and_european_matches_are_listed_once_with_the_date_in_italy(world, 
     assert br.write_cup_matches(world.root) == {"european": 1, "coppa": 2}
     assert json.loads(br.EUROPEAN_PATH.read_text()) == rows["european"]
     assert json.loads(br.COPPA_PATH.read_text()) == rows["coppa"]
+    # ... and which club's calendar they were read from: a club with no cup row
+    # either played none or has no calendar on file, and only this list says which.
+    # Milan's file names no club (its matches carry other ids): not counted as on file.
+    assert br.calendar_coverage(world.root) == {season: {"Inter": listed}}
+    assert json.loads(br.CALENDARS_PATH.read_text()) == {"seasons": {season: {"Inter": listed}}}
     # the build writes them too, and reports the counts
     assert world.build()["cup_matches"] == {"european": 1, "coppa": 2}
 
@@ -1500,6 +1510,16 @@ def test_cup_and_european_matches_are_listed_once_with_the_date_in_italy(world, 
     assert br.write_cup_matches(empty) == {"european": 0, "coppa": 0}
     assert json.loads(br.EUROPEAN_PATH.read_text()) == rows["european"]
     assert json.loads(br.COPPA_PATH.read_text()) == rows["coppa"]
+    assert json.loads(br.CALENDARS_PATH.read_text()) == {"seasons": {season: {"Inter": listed}}}
+
+
+def test_a_calendar_with_no_team_of_its_own_is_named_by_the_side_that_carries_its_id(world):
+    """ESPN's payload names the club; a file without that block is still the
+    calendar of the side whose id is the file's."""
+    event = _cup_event(601, "2025-10-21T19:00Z", "Internazionale", "Real Madrid", "uefa.champions")
+    event["competitions"][0]["competitors"][0]["team"]["id"] = "110"
+    ea.write_gz(ea.schedule_path("2025-2026", "110", world.root), {"events": [event]})
+    assert br.calendar_coverage(world.root) == {"2025-2026": {"Inter": None}}
 
 
 def test_a_match_under_a_club_name_nobody_knows_is_not_added_to_the_ground_truth(world):

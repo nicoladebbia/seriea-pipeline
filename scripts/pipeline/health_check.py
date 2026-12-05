@@ -1954,6 +1954,78 @@ def check_stadiums_on_file() -> Dict:
     return {"status": "OK", "clubs": [], "detail": "every club with a fixture coming has its ground on file"}
 
 
+CLUB_CALENDAR_MAX_AGE_DAYS = 3  # the matchday ingest lists the season's calendars again once a day
+
+
+def check_club_calendars() -> Dict:
+    """Is every club's all-competition calendar on file: listed lately for the
+    clubs with a fixture coming, and present for every season the models train on?
+
+    The cup columns (European and Coppa Italia matches in the last 7 / 14 days,
+    total congestion including cups) are counted from ESPN's club calendars.
+    Until 2026-12-05 only the current season's had ever been fetched, so every
+    earlier row said "no cup match": real when served, zero when trained, in
+    the 1X2 model, the draw detector and O/U 1.5. A club whose calendar is not
+    on file is blank now; this says when that is happening, and when a calendar
+    has stopped being listed (a cup match played since is then not counted).
+    """
+    served_path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+    if not served_path.exists():
+        return {"status": "OK", "detail": "no fixture rows built yet", "clubs": []}
+    try:
+        import pandas as pd
+
+        from config.settings import get_current_season
+        from features.european_congestion import load_calendars
+        from ml.config import ValidationConfig
+        from scripts.utils.match_timing import to_utc
+
+        calendars = load_calendars(DATA_DIR / "parsed" / "club_calendars.json")
+        served = pd.read_parquet(served_path, columns=["home_team", "away_team"])
+        coming = sorted({str(club) for side in ("home_team", "away_team") for club in served[side].dropna()})
+        season = get_current_season()
+        listed = calendars.get(season, {})
+        absent = [club for club in coming if club not in listed]
+        old = []
+        for club in coming:
+            if club in listed:
+                when = to_utc(listed[club])
+                if when is None or (now_utc() - when).total_seconds() > CLUB_CALENDAR_MAX_AGE_DAYS * 86400:
+                    old.append(club)
+        first = ValidationConfig().min_train_season
+        played = pd.read_parquet(DATA_DIR / "parsed" / "matches.parquet", columns=["season", "home_team", "away_team"])
+        played = played[played["season"].astype(str) >= first]
+        gaps: dict[str, int] = {}
+        for past, rows in played.groupby(played["season"].astype(str)):
+            if past == season:
+                continue  # the clubs with a fixture coming are named above
+            clubs = set(rows["home_team"]) | set(rows["away_team"])
+            missing = len(clubs - set(calendars.get(str(past), {})))
+            if missing:
+                gaps[str(past)] = missing
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"club calendar check failed: {type(e).__name__}: {e}", "clubs": []}
+    problems = []
+    if not calendars:
+        problems.append("no list of club calendars on file: the cup congestion columns are not built "
+                        "(python -m scripts.data.build_espn_record --refresh writes it)")
+    else:
+        if absent:
+            problems.append(f"no {season} calendar on file for {', '.join(absent)}: their cup columns are blank")
+        if old:
+            problems.append(f"the calendar of {', '.join(old)} was last listed more than {CLUB_CALENDAR_MAX_AGE_DAYS} "
+                            "days ago: a cup match played since is not counted")
+        if gaps:
+            problems.append("no calendar for " + ", ".join(f"{n} club(s) of {s}" for s, n in sorted(gaps.items()))
+                            + f": the cup columns are blank there in training (python -m scraper.espn_archive "
+                              f"--schedules --from {min(gaps)})")
+    if problems:
+        return {"status": "WARNING", "clubs": absent + old, "seasons": gaps, "detail": "; ".join(problems)}
+    return {"status": "OK", "clubs": [], "seasons": {},
+            "detail": f"every club's calendar is on file from {first} on, and listed in the last "
+                      f"{CLUB_CALENDAR_MAX_AGE_DAYS} days for the {len(coming)} clubs with a fixture coming"}
+
+
 MANAGER_HISTORY_MAX_AGE_DAYS = 3  # the transfer-refresh job confirms it twice a day
 
 
@@ -2253,6 +2325,7 @@ def run_health_check() -> Dict:
         "engine_row_parity": check_engine_row_parity(),
         "stadiums_on_file": check_stadiums_on_file(),
         "managers_on_file": check_managers_on_file(),
+        "club_calendars": check_club_calendars(),
         "predictions_graded": check_predictions_graded(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
@@ -2393,6 +2466,10 @@ def run_health_check() -> Dict:
     crew = result.get("managers_on_file", {})
     if crew.get("status") == "WARNING":
         issues.append(("WARNING", f"Managers: {crew.get('detail')}"))
+
+    calendars = result.get("club_calendars", {})
+    if calendars.get("status") == "WARNING":
+        issues.append(("WARNING", f"Club calendars: {calendars.get('detail')}"))
 
     # Data quality issues, and the silent-failure classes the 2026-05-31
     # diagnostic found (things that left every other check GREEN while the

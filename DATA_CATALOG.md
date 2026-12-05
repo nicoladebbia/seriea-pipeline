@@ -34,7 +34,8 @@
 > | `data/external/sofascore/all_shots_with_xg.parquet` | shot | coordinates (0–1 through 2025-26, raw Opta 0–100 from 2026-27, normalised on parse), situation, body part, `xg` |
 > | `data/external/sofascore/shotmap_stats.parquet` | team × match | shot aggregates |
 > | `data/parsed/matches.parquet` | match | GROUND TRUTH. Spine = football-data.co.uk (results + closing odds, 2005-06 →); ESPN fills stats, xG, referee, attendance, formations. `match_id` = `{date}_{home}_{away}` |
-> | `data/parsed/european_matches.json`, `coppa_italia_matches.json` | club match outside the league | from the club schedules |
+> | `data/parsed/european_matches.json`, `coppa_italia_matches.json` | club match outside the league | every UEFA match (1,104) and every Coppa Italia / Supercoppa match (619) of a Serie A club, 2010-11 →, from ESPN's all-competition club calendars (`data/external/espn/schedules/{season}/{team_id}.json.gz`; `build_espn_record.write_cup_matches`). The FotMob cup scraper that used to write them is deleted |
+> | `data/parsed/club_calendars.json` | club × season | which club's calendar is on file and when it was last listed (`build_espn_record.calendar_coverage`). A club-season not in it has BLANK cup columns in the frame, never 0: no row in the cup files then means "not archived", not "played no cup match". `health_check.check_club_calendars` WARNs on a club with a fixture and no calendar, one not listed for days, or a training season without |
 > | `data/features/features_serie_a.parquet` | match | ~900 columns; the `es_*` block is built from the tables above (`features/espn_features.py`) |
 > | `data/features/upcoming_features_serie_a.parquet` | upcoming fixture | the same pipeline run on unplayed rows; what the models are served |
 > | `data/features/served_rows_serie_a.parquet` | fixture, last row served | the newest row each fixture was served as, kept 45 days past its match (`features.build.archive_served_rows`); once the match is played `health_check.check_served_vs_trained` puts it next to the training row |
@@ -437,7 +438,7 @@ x 960 columns). A dash is a team-level step: its columns arrive through the pivo
 | 34 | `contextual` | frame | `is_midweek`, kickoff time, season phase | 15 |
 | 35 | `shot_level_xg` | ESPN shot coordinates + our shot model | shot-level xG rollups | 32 |
 | 36 | `situational_xg` | ESPN shots | xG by situation and zone | 32 |
-| 37 | `european_congestion` | ESPN club schedules | European fixtures around the match | 12 |
+| 37 | `european_congestion` | ESPN club calendars (all competitions) | per side: UEFA and Coppa matches in the last 7 / 14 days, `days_since_european`, league + cup congestion over 7 / 14 days. Blank for a club-season with no calendar on file (76.6% filled; 2005-06 to 2009-10 have none). Windows are `[date - N, date)` | 14 |
 | 38 | `espn_record` | the ESPN match record | `es_*`: rolling team xG, squad xG/90, line-up mix | 182 |
 
 **A step with no source is not registered.** Until 2026-12-05 the build ran 58 steps. Twenty of them read

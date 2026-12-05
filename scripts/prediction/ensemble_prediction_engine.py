@@ -548,99 +548,6 @@ class DrawDetector:
 
 
 # =============================================================================
-# EXTRA-COMPETITION CONGESTION (Coppa Italia + UCL + UEL)
-# =============================================================================
-
-
-class XCompLoader:
-    """Load Coppa Italia + European competition timelines for congestion features.
-
-    Walk-forward validated (5 seasons, 1900 matches, 36 configs):
-    - Best: xc_home_p4 + xc_away_p4 with l2=5 → LL=0.9694 (-0.0025 vs base)
-    - Binary signal: did team play an extra-comp match in last 4 days?
-    - Sources: Coppa Italia (1016 matches), UCL+UEL (5114 matches)
-    """
-
-    # FotMob → our team name mapping (only mismatches)
-    _NAME_MAP = {
-        "Chievo Verona": "Chievo",
-        "Hellas Verona": "Verona",
-        "Union Brescia": "Brescia",
-        "Alma Juventus Fano": "_skip_",
-        "FC Empoli": "Empoli",
-        "Parma Calcio 1913": "Parma",
-        "Como 1907": "Como",
-        "Spezia Calcio": "Spezia",
-        "SPAL 2013": "SPAL",
-        "AC Milan": "Milan",
-        "FC Internazionale": "Inter",
-        "Internazionale": "Inter",
-        "Inter Milan": "Inter",
-        "AS Roma": "Roma",
-        "SS Lazio": "Lazio",
-        "SSC Napoli": "Napoli",
-    }
-
-    def __init__(self):
-        self.timeline = {}  # team -> sorted list of pd.Timestamp
-        self.loaded = False
-
-    def load(self) -> bool:
-        """Load cup + European match timelines from scraped JSON files."""
-        try:
-            parsed_dir = DATA_DIR / "parsed"
-            sources = [
-                (parsed_dir / "coppa_italia_matches.json", "Coppa Italia"),
-                (parsed_dir / "european_matches.json", None),
-            ]
-
-            total = 0
-            for path, comp_default in sources:
-                if not path.exists():
-                    continue
-                with open(path) as f:
-                    matches = json.load(f)
-                for m in matches:
-                    if not m.get("date") or not m.get("finished"):
-                        continue
-                    if m.get("home_score") is None:
-                        continue
-                    date = pd.Timestamp(m["date"])
-                    home = self._NAME_MAP.get(m["home_team"], m["home_team"])
-                    away = self._NAME_MAP.get(m["away_team"], m["away_team"])
-                    if home == "_skip_" or away == "_skip_":
-                        continue
-                    for team in (home, away):
-                        if team not in self.timeline:
-                            self.timeline[team] = []
-                        self.timeline[team].append(date)
-                    total += 1
-
-            for team in self.timeline:
-                self.timeline[team].sort()
-
-            if total > 0:
-                self.loaded = True
-                log.info("Loaded xcomp timeline: %d matches, %d teams", total, len(self.timeline))
-            return self.loaded
-
-        except Exception as e:
-            log.debug("Failed to load xcomp timeline: %s", e)
-            return False
-
-    def get_p4(self, team: str, match_date) -> int:
-        """Return 1 if team played an extra-comp match in the last 4 days, else 0."""
-        if not self.loaded:
-            return 0
-        tl = self.timeline.get(team)
-        if not tl:
-            return 0
-        if not isinstance(match_date, pd.Timestamp):
-            match_date = pd.Timestamp(match_date)
-        return int(any((match_date - d).days <= 4 and d < match_date for d in tl))
-
-
-# =============================================================================
 # META-LEARNER COMBINER (replaces fixed-weight blending)
 # =============================================================================
 
@@ -2669,7 +2576,6 @@ class EnsemblePredictor:
         self.ml_classifier = MLClassifier(league=league)
         self.draw_detector = DrawDetector()
         self.meta_learner = MetaLearnerCombiner()
-        self.xcomp_loader = XCompLoader()
         self.player_xg_predictor = PlayerXGPredictor()
         self.feature_builder = FeatureBuilder(league=league)
         self.formation_db = None
@@ -2829,9 +2735,6 @@ class EnsemblePredictor:
             log.info("Meta-learner loaded successfully — will use learned blending weights")
         else:
             log.warning("Meta-learner not loaded — falling back to fixed-weight blending")
-
-        # Try to load extra-competition congestion timeline (Coppa Italia + UCL + UEL)
-        self.xcomp_loader.load()
 
         # Try to load player xG predictor
         if self.player_xg_predictor.load():
@@ -3021,13 +2924,6 @@ class EnsemblePredictor:
                             log.debug(f"Failed to compute referee stats: {e}")
                     except Exception as e:
                         log.debug(f"Failed to load referee assignments: {e}")
-
-                # Inject extra-competition congestion features (xc_home_p4, xc_away_p4)
-                # Walk-forward validated: LL -0.0025 vs baseline (5 seasons, 36 configs)
-                if self.xcomp_loader.loaded:
-                    match_date = match.get("date") or pd.Timestamp.now()
-                    match_features["xc_home_p4"] = self.xcomp_loader.get_p4(home, match_date)
-                    match_features["xc_away_p4"] = self.xcomp_loader.get_p4(away, match_date)
 
                 # Formation columns from the database's current state: the same
                 # numbers the feature pipeline writes on the fixture row (state

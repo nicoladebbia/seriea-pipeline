@@ -191,7 +191,6 @@ ignore = [
 "ml/correction_layer.py" = ["UP024"]
 "ml/statistical_validation.py" = ["S607"]
 "scraper/cloudflare_solver.py" = ["UP031"]
-"scraper/xcomp_scraper.py" = ["W293"]
 "scripts/betting/auto_settle.py" = ["UP031"]
 "scripts/betting/bet_journal.py" = ["S607"]
 "scripts/betting/betting_unified.py" = ["S311"]
@@ -367,7 +366,6 @@ module = [
     "scraper.upcoming",
     "scraper.weather",
     "scraper.wiki_transfers",
-    "scraper.xcomp_scraper",
     # scripts: 121 modules, 1493 errors
     "scripts.analysis.backtest_multimarket",
     "scripts.analysis.backtest_unified",

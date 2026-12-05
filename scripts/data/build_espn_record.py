@@ -18,6 +18,7 @@ Reads ``data/external/espn/{scoreboards,summaries}`` (written by
     data/parsed/match_id_mapping.parquet                ESPN event id <-> canonical match id
     data/parsed/european_matches.json                   every club's UEFA matches (fixture congestion)
     data/parsed/coppa_italia_matches.json               every club's Coppa Italia / Supercoppa matches
+    data/parsed/club_calendars.json                     which club's calendar is on file per season, and when listed
 
 and fills ``data/parsed/matches.parquet`` (NaN cells only, plus a row for any
 finished match football-data.co.uk has not published yet).
@@ -61,10 +62,14 @@ LINEUPS_PATH = ARCHIVE_DIR / "lineups.parquet"
 PLAYER_DIR_PATH = ARCHIVE_DIR / "players.parquet"
 EUROPEAN_PATH = DATA_DIR / "parsed" / "european_matches.json"
 COPPA_PATH = DATA_DIR / "parsed" / "coppa_italia_matches.json"
+CALENDARS_PATH = DATA_DIR / "parsed" / "club_calendars.json"
 MAPPING_PATH = DATA_DIR / "parsed" / "match_id_mapping.parquet"
 MAPPING_COLUMNS = ["match_id", "match_date", "home_team", "away_team", "season", "league", "sofascore_id"]
-# ESPN competition slug -> which congestion file the match belongs to.
+# ESPN competition slug -> which congestion file the match belongs to. The
+# "european" file is every international club competition: UEFA's, and FIFA's
+# Club World Cup (Inter played two matches of it in December 2010).
 _DOMESTIC_CUPS = ("ita.coppa_italia", "ita.super_cup")
+_INTERNATIONAL = ("uefa.", "fifa.")
 
 INCH_CM = 2.54
 POUND_KG = 0.45359237
@@ -400,6 +405,56 @@ def shotmap_stats(shots: pd.DataFrame, calendar: dict[str, list[er.EspnMatch]]) 
 # ---------------------------------------------------------------------------
 
 
+def _club_calendars(root: Path | None = None) -> Iterator[tuple[str, str, dict[str, Any]]]:
+    """(season, ESPN team id, payload) of every archived club calendar that can be read."""
+    base = (root or ARCHIVE_DIR) / "schedules"
+    if not base.exists():
+        return
+    for file in sorted(base.glob("*/*.json.gz")):
+        try:
+            payload = read_gz(file)
+        except (OSError, ValueError) as exc:
+            log.warning("unreadable schedule %s: %s", file.name, exc)
+            continue
+        yield file.parent.name, file.name.split(".")[0], payload
+
+
+def _calendar_club(team_id: str, payload: dict[str, Any]) -> str | None:
+    """The club a calendar file is of: the payload's own team, else the side of
+    one of its matches that carries the file's team id."""
+    from config.team_names import normalize_team
+
+    name = (payload.get("team") or {}).get("displayName")
+    if not name:
+        for event in payload.get("events") or []:
+            for side in ((event.get("competitions") or [{}])[0].get("competitors")) or []:
+                team = side.get("team") or {}
+                if str(team.get("id") or "") == team_id and team.get("displayName"):
+                    name = team["displayName"]
+                    break
+            if name:
+                break
+    return normalize_team(str(name)) if name else None
+
+
+def calendar_coverage(root: Path | None = None) -> dict[str, dict[str, str | None]]:
+    """{season: {club: when its calendar was listed}} for every calendar on file.
+
+    The cup files alone cannot say this: a club with no row there either
+    played no cup match or has no calendar archived, and the congestion
+    columns must be blank for the second and 0 for the first.
+    """
+    out: dict[str, dict[str, str | None]] = {}
+    for season, team_id, payload in _club_calendars(root):
+        club = _calendar_club(team_id, payload)
+        if club is None:
+            log.warning("club calendar %s/%s names no club: not counted as on file", season, team_id)
+            continue
+        fetched = (payload.get("_archive") or {}).get("fetched_at")
+        out.setdefault(season, {})[club] = str(fetched) if fetched else None
+    return out
+
+
 def cup_matches(root: Path | None = None) -> dict[str, list[dict[str, Any]]]:
     """{"european": [...], "coppa": [...]} from the archived club calendars.
 
@@ -411,20 +466,12 @@ def cup_matches(root: Path | None = None) -> dict[str, list[dict[str, Any]]]:
     """
     from config.team_names import normalize_team
 
-    base = (root or ARCHIVE_DIR) / "schedules"
     seen: dict[str, dict[str, Any]] = {}
     kinds: dict[str, str] = {}
-    if not base.exists():
-        return {"european": [], "coppa": []}
-    for file in sorted(base.glob("*/*.json.gz")):
-        try:
-            payload = read_gz(file)
-        except (OSError, ValueError) as exc:
-            log.warning("unreadable schedule %s: %s", file.name, exc)
-            continue
+    for _season, _team_id, payload in _club_calendars(root):
         for event in payload.get("events") or []:
             slug = str((event.get("league") or {}).get("slug") or "")
-            kind = "european" if slug.startswith("uefa.") else "coppa" if slug in _DOMESTIC_CUPS else None
+            kind = "european" if slug.startswith(_INTERNATIONAL) else "coppa" if slug in _DOMESTIC_CUPS else None
             event_id = str(event.get("id") or "")
             if kind is None or not event_id or event_id in seen:
                 continue
@@ -456,12 +503,16 @@ def cup_matches(root: Path | None = None) -> dict[str, list[dict[str, Any]]]:
 
 
 def write_cup_matches(root: Path | None = None) -> dict[str, int]:
-    """Write the two congestion files; an empty archive leaves existing files alone."""
+    """Write the two congestion files and the list of calendars they were read
+    from; an empty archive leaves existing files alone."""
     rows = cup_matches(root)
     if rows["european"]:
         atomic_write_json(EUROPEAN_PATH, rows["european"], indent=None)
     if rows["coppa"]:
         atomic_write_json(COPPA_PATH, rows["coppa"], indent=None)
+    coverage = calendar_coverage(root)
+    if coverage:
+        atomic_write_json(CALENDARS_PATH, {"seasons": coverage}, indent=None)
     return {kind: len(items) for kind, items in rows.items()}
 
 

@@ -1,21 +1,34 @@
-"""Phase 0b.5 — European + Coppa Italia congestion enrichment.
+"""Fixture congestion outside the league: UEFA matches, Coppa Italia, Supercoppa.
 
-Current `home_congestion_3`/`_5` features count domestic league matches only.
-A team in UCL quarters plays ~8 extra matches Feb-April — those matches are
-in data/parsed/european_matches.json + coppa_italia_matches.json, currently
-unused. That bias peaks in exactly the Feb-April window when the simulator
-deploys.
+``home_congestion_3`` / ``_5`` count league matches only. A club in Europe
+plays six to fifteen more matches a season, most of them three days before a
+league match.
 
-This plugin produces per-team-per-match features:
-  home/away_european_matches_last_7d
-  home/away_european_matches_last_14d
-  home/away_coppa_matches_last_7d
-  home/away_days_since_european
-  home/away_total_congestion_7_including_cups    (league + cups + Europe)
-  home/away_total_congestion_14_including_cups
+Inputs, all written by ``scripts.data.build_espn_record`` from the ESPN club
+calendars (``data/external/espn/schedules/{season}/{team_id}.json.gz``):
 
-All computations use strict < match_date filter — no leakage.
+    data/parsed/european_matches.json        every UEFA match of a Serie A club
+    data/parsed/coppa_italia_matches.json    every Coppa Italia / Supercoppa match
+    data/parsed/club_calendars.json          which club's calendar is on file, per season
+
+Columns, per side:
+
+    {side}_european_matches_last_7d / _14d
+    {side}_coppa_matches_last_7d / _14d
+    {side}_days_since_european
+    {side}_total_congestion_7_including_cups / _14_including_cups    league + cups + Europe
+
+**A club whose calendar for the row's season is not on file has all seven
+blank.** No row in the cup files then means "not archived", not "played no cup
+match". Until 2026-12-05 only the current season's calendars had ever been
+fetched and every earlier row said 0: Inter's league match three days after a
+Champions League night in 2023 read as a free week, while the same situation
+this season read as two matches in seven days. Real when served, zero when
+trained, in three models.
+
+Windows are ``[date - N days, date)``: the match's own day is never counted.
 """
+
 from __future__ import annotations
 
 import json
@@ -30,131 +43,146 @@ log = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EUROPEAN_PATH = PROJECT_ROOT / "data" / "parsed" / "european_matches.json"
 COPPA_PATH = PROJECT_ROOT / "data" / "parsed" / "coppa_italia_matches.json"
-MATCHES_PATH = PROJECT_ROOT / "data" / "parsed" / "matches.parquet"
+CALENDARS_PATH = PROJECT_ROOT / "data" / "parsed" / "club_calendars.json"
+
+WINDOWS = (7, 14)
+# In this order: the frame's copy-dedup keeps the earlier of two equal columns.
+COLUMNS = (
+    "european_matches_last_7d",
+    "european_matches_last_14d",
+    "coppa_matches_last_7d",
+    "coppa_matches_last_14d",
+    "days_since_european",
+    "total_congestion_7_including_cups",
+    "total_congestion_14_including_cups",
+)
+
+
+def load_calendars(path: Path | None = None) -> dict[str, dict[str, str | None]]:
+    """{season: {club: when its calendar was listed}}. Empty when the list is
+    absent or unreadable: nothing is known to be on file."""
+    path = path or CALENDARS_PATH
+    try:
+        seasons = json.loads(path.read_text()).get("seasons") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {str(season): dict(clubs or {}) for season, clubs in seasons.items()}
+
+
+def load_calendar_coverage(path: Path | None = None) -> set[tuple[str, str]]:
+    """(season, club) for every club calendar on file."""
+    return {(season, str(club)) for season, clubs in load_calendars(path).items() for club in clubs}
 
 
 def _load_extra_matches() -> pd.DataFrame:
-    """Union of European + Coppa Italia matches as a long-form team-match frame."""
+    """The cup files as one row per club per match: team, match_date, source."""
     records = []
     for path, source in [(EUROPEAN_PATH, "european"), (COPPA_PATH, "coppa")]:
-        if not path.exists():
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
             continue
-        with open(path) as f:
-            data = json.load(f)
         if not isinstance(data, list):
             continue
         for row in data:
-            if not isinstance(row, dict):
-                continue
-            date = row.get("date")
-            if not date:
+            if not isinstance(row, dict) or not row.get("date"):
                 continue
             for side in ("home_team", "away_team"):
-                team = row.get(side)
-                if not team:
-                    continue
-                records.append({
-                    "team": team,
-                    "match_date": pd.to_datetime(date, errors="coerce"),
-                    "source": source,
-                })
+                if row.get(side):
+                    records.append({"team": row[side], "match_date": row["date"], "source": source})
     if not records:
-        # no file, or files with no usable row: an empty frame has no
-        # "match_date" column and dropna(subset=...) raised KeyError
         return pd.DataFrame(columns=["team", "match_date", "source"])
-    df = pd.DataFrame(records).dropna(subset=["match_date"])
-    return df
+    df = pd.DataFrame(records)
+    df["match_date"] = pd.to_datetime(df["match_date"], errors="coerce")
+    return df.dropna(subset=["match_date"])
 
 
-def _count_recent(
-    team: str,
-    cutoff_date: pd.Timestamp,
-    window_days: int,
-    extras_by_team: dict[str, pd.DataFrame],
-    source_filter: str | None = None,
-) -> int:
-    if team not in extras_by_team:
-        return 0
-    sub = extras_by_team[team]
-    if source_filter:
-        sub = sub[sub["source"] == source_filter]
-    after = cutoff_date - pd.Timedelta(days=window_days)
-    mask = (sub["match_date"] >= after) & (sub["match_date"] < cutoff_date)
-    return int(mask.sum())
+def _day_numbers(dates: pd.Series) -> np.ndarray:
+    """Dates as whole days since the epoch. Only meaningful where the date is not NaT."""
+    return pd.to_datetime(dates).to_numpy().astype("datetime64[D]").astype("int64")
 
 
-def _days_since_last(
-    team: str,
-    cutoff_date: pd.Timestamp,
-    extras_by_team: dict[str, pd.DataFrame],
-    source_filter: str = "european",
-) -> float:
-    if team not in extras_by_team:
-        return np.nan
-    sub = extras_by_team[team]
-    sub = sub[sub["source"] == source_filter]
-    sub = sub[sub["match_date"] < cutoff_date]
-    if len(sub) == 0:
-        return np.nan
-    last = sub["match_date"].max()
-    return float((cutoff_date - last).days)
+def _in_window(sorted_days: np.ndarray, at: np.ndarray, window: int) -> np.ndarray:
+    """How many of ``sorted_days`` fall in [at - window, at), for every ``at``."""
+    return np.searchsorted(sorted_days, at, "left") - np.searchsorted(sorted_days, at - window, "left")
 
 
 def add_european_congestion_features(feature_df: pd.DataFrame) -> pd.DataFrame:
+    required = {"home_team", "away_team", "match_date", "season"}
+    if not required.issubset(feature_df.columns):
+        log.warning("Cup congestion: the frame has no %s: no cup columns", sorted(required - set(feature_df.columns)))
+        return feature_df
+    covered = load_calendar_coverage()
+    if not covered:
+        log.warning(
+            "Cup congestion: no club calendar on file (%s; scripts.data.build_espn_record writes it): no cup columns",
+            CALENDARS_PATH.name,
+        )
+        return feature_df
+
+    none = np.empty(0, dtype="int64")
+    cup_days: dict[str, dict[str, np.ndarray]] = {"european": {}, "coppa": {}}
     extras = _load_extra_matches()
-    if len(extras) == 0:
-        log.warning("European congestion: no extra-match data, skipping")
-        return feature_df
+    for (team, source), group in extras.groupby(["team", "source"]):
+        cup_days[str(source)][str(team)] = np.sort(_day_numbers(group["match_date"]))
 
-    req = {"match_id", "home_team", "away_team", "match_date"}
-    if not req.issubset(feature_df.columns):
-        log.warning("European congestion: feature_df missing %s", req - set(feature_df.columns))
-        return feature_df
+    dates = pd.to_datetime(feature_df["match_date"], errors="coerce")
+    dated = dates.notna().to_numpy()
+    day = _day_numbers(dates)
+    seasons = feature_df["season"].astype(str).to_numpy()
+    n = len(feature_df)
 
-    extras_by_team: dict[str, pd.DataFrame] = {
-        t: g.sort_values("match_date") for t, g in extras.groupby("team")
-    }
+    # The league matches themselves, from the frame: every dated row of a club,
+    # at home or away, an unplayed fixture included (it will have been played).
+    league_days: dict[str, np.ndarray] = {}
+    for side in ("home", "away"):
+        for team, rows in feature_df.groupby(f"{side}_team", sort=False).indices.items():
+            rows = rows[dated[rows]]
+            league_days[str(team)] = np.union1d(league_days.get(str(team), none), day[rows])
 
-    # Precompute existing domestic league congestion from feature_df itself
-    # (each team's match dates within the same feature table).
-    league_dates_by_team: dict[str, list[pd.Timestamp]] = {}
-    for _, row in feature_df[["home_team", "match_date"]].dropna().drop_duplicates().iterrows():
-        league_dates_by_team.setdefault(row["home_team"], []).append(row["match_date"])
-    for _, row in feature_df[["away_team", "match_date"]].dropna().drop_duplicates().iterrows():
-        league_dates_by_team.setdefault(row["away_team"], []).append(row["match_date"])
-    league_dates_by_team = {
-        t: sorted(pd.to_datetime(dates)) for t, dates in league_dates_by_team.items()
-    }
-
-    def _league_count(team: str, cutoff: pd.Timestamp, window_days: int) -> int:
-        if team not in league_dates_by_team:
-            return 0
-        after = cutoff - pd.Timedelta(days=window_days)
-        return int(sum(1 for d in league_dates_by_team[team] if after <= d < cutoff))
-
-    new_cols = {}
-    for idx, row in feature_df[["match_id", "home_team", "away_team", "match_date"]].iterrows():
-        mdate = pd.to_datetime(row["match_date"])
-        for prefix, team in [("home", row["home_team"]), ("away", row["away_team"])]:
-            if not isinstance(team, str):
+    blank_rows = 0
+    for side in ("home", "away"):
+        out = {name: np.full(n, np.nan) for name in COLUMNS}
+        for team, rows in feature_df.groupby(f"{side}_team", sort=False).indices.items():
+            team = str(team)
+            rows = rows[dated[rows]]
+            on_file = np.fromiter(((seasons[i], team) in covered for i in rows), dtype=bool, count=len(rows))
+            blank_rows += int((~on_file).sum())
+            rows = rows[on_file]
+            if not len(rows):
                 continue
-            eur_7 = _count_recent(team, mdate, 7, extras_by_team, "european")
-            eur_14 = _count_recent(team, mdate, 14, extras_by_team, "european")
-            coppa_7 = _count_recent(team, mdate, 7, extras_by_team, "coppa")
-            coppa_14 = _count_recent(team, mdate, 14, extras_by_team, "coppa")
-            days_eur = _days_since_last(team, mdate, extras_by_team, "european")
-            league_7 = _league_count(team, mdate, 7)
-            league_14 = _league_count(team, mdate, 14)
-            new_cols.setdefault(f"{prefix}_european_matches_last_7d", {})[idx] = eur_7
-            new_cols.setdefault(f"{prefix}_european_matches_last_14d", {})[idx] = eur_14
-            new_cols.setdefault(f"{prefix}_coppa_matches_last_7d", {})[idx] = coppa_7
-            new_cols.setdefault(f"{prefix}_coppa_matches_last_14d", {})[idx] = coppa_14
-            new_cols.setdefault(f"{prefix}_days_since_european", {})[idx] = days_eur
-            new_cols.setdefault(f"{prefix}_total_congestion_7_including_cups", {})[idx] = league_7 + eur_7 + coppa_7
-            new_cols.setdefault(f"{prefix}_total_congestion_14_including_cups", {})[idx] = league_14 + eur_14 + coppa_14
+            at = day[rows]
+            european, coppa = cup_days["european"].get(team, none), cup_days["coppa"].get(team, none)
+            for window in WINDOWS:
+                in_europe, in_cup = _in_window(european, at, window), _in_window(coppa, at, window)
+                out[f"european_matches_last_{window}d"][rows] = in_europe
+                out[f"coppa_matches_last_{window}d"][rows] = in_cup
+                out[f"total_congestion_{window}_including_cups"][rows] = (
+                    _in_window(league_days.get(team, none), at, window) + in_europe + in_cup
+                )
+            before = np.searchsorted(european, at, "left")
+            played = before > 0
+            since = np.full(len(rows), np.nan)
+            since[played] = at[played] - european[before[played] - 1]
+            out["days_since_european"][rows] = since
+        for name in COLUMNS:
+            feature_df[f"{side}_{name}"] = out[name]
 
-    before = len(feature_df.columns)
-    for col, vals in new_cols.items():
-        feature_df[col] = pd.Series(vals)
-    log.info("European congestion: added %d columns", len(feature_df.columns) - before)
+    newest = max(seasons) if n else None
+    if newest is not None:
+        playing = {
+            str(team)
+            for side in ("home_team", "away_team")
+            for team in feature_df.loc[seasons == newest, side].dropna()
+        }
+        missing = sorted(club for club in playing if (newest, club) not in covered)
+        if missing:
+            log.warning(
+                "Cup congestion: no %s calendar on file for %s: their cup columns are blank",
+                newest, ", ".join(missing),
+            )  # fmt: skip
+    log.info(
+        "Cup congestion: %d columns from %d cup matches; blank on %d of %d club-rows (no calendar on file)",
+        2 * len(COLUMNS), len(extras) // 2, blank_rows, 2 * n,
+    )  # fmt: skip
     return feature_df
