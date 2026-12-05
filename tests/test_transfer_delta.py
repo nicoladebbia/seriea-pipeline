@@ -228,3 +228,23 @@ def test_jan_disruption_drops_phantom_loan_out() -> None:
     ])
     r = compute_january_window_features("TestFC", tf)
     assert r["squad_disruption"] == pytest.approx(0.0)
+
+
+def test_importance_reads_minutes_from_a_record_that_carries_no_rating(tmp_path):
+    """The ESPN record has minutes and no rating. Asking for the missing column
+    failed the read for every season, and a departure was then weighted by fee alone."""
+    import pandas as pd
+
+    from features.transfer_impact_analysis import _player_importance_lookup
+
+    rows = {"season": ["2025-2026"] * 3 + ["2024-2025"], "player_name": ["Lautaro Martínez", "Lautaro Martínez", "Luka Jović", "Old Boy"],
+            "minutes": [90, 90, 45, 90]}
+    path = tmp_path / "player_match_stats.parquet"
+    pd.DataFrame(rows).to_parquet(path)
+    assert _player_importance_lookup("2025-2026", path) == {"lautaro martinez": 1.0, "luka jovic": 0.25}
+
+    # a file that does carry ratings keeps the blend it always had
+    pd.DataFrame({**rows, "rating": [7.0, 8.0, 6.0, 7.0]}).to_parquet(path)
+    blended = _player_importance_lookup("2025-2026", path)
+    assert blended["lautaro martinez"] == 0.6 * 1.0 + 0.4 * 0.75 and blended["luka jovic"] == 0.6 * 0.25
+    assert _player_importance_lookup("2019-2020", path) == {}

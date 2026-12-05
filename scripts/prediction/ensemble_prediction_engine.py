@@ -1806,7 +1806,7 @@ class FeatureBuilder:
                 features.get("away_roll_5_goals_conceded", 1.3))
         features.setdefault("rolling_gd_diff", round(h_gd - a_gd, 4))
 
-        # formation_total_advantage: default 0 (neutral)
+        # formation_total_advantage: 0 = the pairing has gone as the league has
         features.setdefault("formation_total_advantage", 0.0)
 
         # defensive_form_diff: home defensive form - away defensive form
@@ -2667,11 +2667,12 @@ class EnsemblePredictor:
         # Try to load formation database
         if FORMATION_AVAILABLE:
             try:
+                # Built from the match record on every init (under a second):
+                # the saved copy this used to load only had to exist to count,
+                # and it was an empty file.
                 self.formation_db = FormationDatabase()
-                if not self.formation_db.load():
-                    self.formation_db.build_from_data()
-                    self.formation_db.save()
-                log.info(f"Loaded formation database for {len(self.formation_db.profiles)} teams")
+                if not self.formation_db.build_from_data():
+                    self.formation_db = None
             except Exception as e:
                 log.warning(f"Formation database not available: {e}")
                 self.formation_db = None
@@ -2851,14 +2852,17 @@ class EnsemblePredictor:
                     match_features["xc_home_p4"] = self.xcomp_loader.get_p4(home, match_date)
                     match_features["xc_away_p4"] = self.xcomp_loader.get_p4(away, match_date)
 
-                # Inject formation matchup advantage (imp=0.47, 100% non-zero in training)
+                # Formation columns from the database's current state: the same
+                # numbers the feature pipeline writes on the fixture row (state
+                # after every played match), and the right ones when the row came
+                # from the team cache, where they belong to each side's previous
+                # match and its opponent.
                 if self.formation_db is not None:
                     try:
-                        fm_result = self.formation_db.get_matchup_advantage(home, away)
-                        if fm_result and "total_advantage" in fm_result:
-                            match_features["formation_total_advantage"] = float(fm_result["total_advantage"])
+                        for feat_name, feat_val in self.formation_db.features_for(home, away).items():
+                            match_features[feat_name] = feat_val
                     except Exception as e:
-                        log.debug(f"Failed to inject formation matchup advantage: {e}")
+                        log.debug(f"Failed to inject formation features: {e}")
 
         # 2. XG-BASED PREDICTION
         if "xg" in self.available_methods and match_features is not None:

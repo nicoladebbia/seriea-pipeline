@@ -489,9 +489,14 @@ def _player_importance_lookup(
     if not path.exists():
         return {}
     try:
-        df = pd.read_parquet(
-            path, columns=["season", "player_name", "minutes", "rating"]
-        )
+        # The ESPN record (2026-12) carries minutes and no rating: ask for the
+        # rating only where the file has one. Until then the missing column
+        # failed the whole read on every season and importance was silently {}.
+        import pyarrow.parquet as pq
+
+        has_rating = "rating" in pq.read_schema(path).names
+        columns = ["season", "player_name", "minutes"] + (["rating"] if has_rating else [])
+        df = pd.read_parquet(path, columns=columns)
     except Exception as e:  # noqa: BLE001 — importance is optional; degrade to value-only
         log.warning("player importance parquet unreadable (%s)", e)
         return {}
@@ -499,18 +504,20 @@ def _player_importance_lookup(
     if df.empty:
         return {}
     df["minutes"] = pd.to_numeric(df["minutes"], errors="coerce").fillna(0)
-    df["rating"] = pd.to_numeric(df["rating"], errors="coerce")
-    agg = df.groupby("player_name").agg(
-        total_minutes=("minutes", "sum"), avg_rating=("rating", "mean")
-    )
+    agg = df.groupby("player_name").agg(total_minutes=("minutes", "sum"))
     if agg.empty:
         return {}
     # minutes_share: relative to the busiest player in the league that season
     max_min = agg["total_minutes"].max() or 1.0
     minutes_share = (agg["total_minutes"] / max_min).clip(0, 1)
-    # rating normalized to [0,1] over the observed 6.0–8.0 band (SA typical)
-    rating_norm = ((agg["avg_rating"] - 6.0) / 2.0).clip(0, 1).fillna(0.3)
-    importance = (0.6 * minutes_share + 0.4 * rating_norm)
+    if not has_rating:
+        importance = minutes_share  # how much he played is all the record says
+    else:
+        df["rating"] = pd.to_numeric(df["rating"], errors="coerce")
+        avg_rating = df.groupby("player_name")["rating"].mean()
+        # rating normalized to [0,1] over the observed 6.0–8.0 band (SA typical)
+        rating_norm = ((avg_rating - 6.0) / 2.0).clip(0, 1).fillna(0.3)
+        importance = 0.6 * minutes_share + 0.4 * rating_norm
     return {
         _normalize_name(name): float(v)
         for name, v in importance.items()

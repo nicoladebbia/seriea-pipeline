@@ -1978,7 +1978,8 @@ def get_ml_feature_columns(df: pd.DataFrame) -> list[str]:
         "away_captain",
         "home_formation",
         "away_formation",
-        "formation_confidence",
+        "home_expected_formation",
+        "away_expected_formation",
         "home_score",
         "away_score",
         "home_xg",
@@ -2286,7 +2287,11 @@ def _validate_features(df: pd.DataFrame) -> pd.DataFrame:
     """
     violations = {}
 
-    # Signed column patterns — these are differences/interactions that legitimately go negative
+    # Signed column patterns — these are differences/interactions that legitimately go negative.
+    # "minus" / "balance" / "_vs_" were missing until 2026-12: goals-minus-xG (cumulative
+    # and the ESPN 15-match one), the adjusted xG balance and goal_total_vs_xg have "xg"
+    # in the name, so the raw-xG rule below clipped their whole negative half to zero
+    # (2,000-3,900 rows each): an under-performing side read as exactly on its xG.
     _SIGNED_PATTERNS = (
         "diff",
         "trend",
@@ -2298,6 +2303,9 @@ def _validate_features(df: pd.DataFrame) -> pd.DataFrame:
         "momentum",
         "boost",
         "_x_",
+        "minus",
+        "balance",
+        "_vs_",
     )
 
     def _is_signed(col: str) -> bool:

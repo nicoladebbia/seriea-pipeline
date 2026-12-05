@@ -1,658 +1,369 @@
-#!/usr/bin/env python3
-"""Formation Analysis System - Phase 3 Implementation
+"""Formation features, as of each match.
 
-Analyzes team formations and creates matchup-based predictions.
+What a formation column may say about a match is what was known before it
+kicked off: the shape each side lined up in last time out, how settled that
+shape is, and how the pairing of the two shapes has gone so far. The source is
+the match record itself (``matches.parquet`` ``home_formation`` /
+``away_formation``, ESPN, 99-100% filled from 2010-11).
 
-Key features:
-1. Formation detection and classification
-2. Formation matchup matrix (historical win rates)
-3. Tactical flexibility index
-4. Formation change detection
-5. Style-based matchup advantages
+Until 2026-12 this module read ``data/parsed/lineups.parquet``, a file the
+rebuilt system does not write. The database came out empty, was saved as
+``{}``, and the saved file then counted as "loaded" on every later run: every
+team's formation was the default ``4-2-3-1``, every feature column was one
+constant (dropped by the frame's zero-variance pass), and the real per-match
+formation was overwritten on the way. Had the file been there, the features
+would have leaked: each row got the team's profile over ALL matches and a
+pairing win rate that included the row's own result.
 
-Formation categories:
-- Back 3: 3-4-3, 3-5-2, 3-4-1-2, 3-5-1-1, 3-1-4-2
-- Back 4: 4-2-3-1, 4-3-3, 4-4-2, 4-4-1-1, 4-5-1, 4-1-4-1
-- Back 5: 5-3-2, 5-4-1
+So there is one walk, in kickoff order, and no cache:
 
-Style categories:
-- Attacking: 3-4-3, 4-3-3, 4-2-3-1
-- Balanced: 3-5-2, 4-4-2, 4-2-3-1
-- Defensive: 5-3-2, 5-4-1, 4-5-1
+- a row's features come from the state BEFORE its date;
+- a played row then updates that state with the formations actually used and
+  the result;
+- an unplayed row (a fixture) is read the same way and updates nothing, which
+  makes the served row the training row by construction.
+
+Only facts about a shape are used (its defender and forward counts are in the
+string). The hand-labelled style / width table this module carried had no entry
+for ``3-4-2-1``, the fourth most used shape in the record, and filed it as a
+back four.
 """
 
-import json
+from __future__ import annotations
+
 import logging
-from collections import defaultdict
+import math
+from collections import Counter, deque
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
-import sys
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
 from storage.paths import parsed_path
-from config.settings import DATA_DIR, atomic_write_json
 
 log = logging.getLogger(__name__)
 
+# A team's shape history: one season of league matches.
+HISTORY_MATCHES = 38
+# Flexibility (an entropy) and "changed recently" need a few matches to mean anything.
+MIN_HISTORY_FOR_FLEXIBILITY = 5
+RECENT_MATCHES = 3
+# A pairing's home-win and draw rates are shrunk toward the league rate so far
+# with the weight of this many matches: most pairings have met a handful of
+# times, and a raw 2-from-2 is not a 100% home win rate.
+PRIOR_MATCHES = 20
 
-# =============================================================================
-# FORMATION CLASSIFICATION
-# =============================================================================
-
-FORMATION_CATEGORIES = {
-    # Back 3 formations
-    "3-4-3": {"defenders": 3, "style": "attacking", "width": "wide"},
-    "3-5-2": {"defenders": 3, "style": "balanced", "width": "narrow"},
-    "3-4-1-2": {"defenders": 3, "style": "attacking", "width": "narrow"},
-    "3-5-1-1": {"defenders": 3, "style": "defensive", "width": "narrow"},
-    "3-1-4-2": {"defenders": 3, "style": "attacking", "width": "wide"},
-
-    # Back 4 formations
-    "4-2-3-1": {"defenders": 4, "style": "balanced", "width": "wide"},
-    "4-3-3": {"defenders": 4, "style": "attacking", "width": "wide"},
-    "4-4-2": {"defenders": 4, "style": "balanced", "width": "wide"},
-    "4-4-1-1": {"defenders": 4, "style": "defensive", "width": "narrow"},
-    "4-5-1": {"defenders": 4, "style": "defensive", "width": "narrow"},
-    "4-1-4-1": {"defenders": 4, "style": "balanced", "width": "wide"},
-    "4-2-2-2": {"defenders": 4, "style": "attacking", "width": "narrow"},
-    "4-3-2-1": {"defenders": 4, "style": "attacking", "width": "narrow"},
-    "4-3-1-2": {"defenders": 4, "style": "attacking", "width": "narrow"},
-    "4-1-3-2": {"defenders": 4, "style": "attacking", "width": "narrow"},
-
-    # Back 5 formations
-    "5-3-2": {"defenders": 5, "style": "defensive", "width": "narrow"},
-    "5-4-1": {"defenders": 5, "style": "defensive", "width": "narrow"},
-}
-
-# Default for unknown formations
-DEFAULT_FORMATION = {"defenders": 4, "style": "balanced", "width": "wide"}
+FEATURE_COLUMNS = (
+    "home_formation_defenders",
+    "away_formation_defenders",
+    "home_formation_forwards",
+    "away_formation_forwards",
+    "home_formation_flexibility",
+    "away_formation_flexibility",
+    "home_formation_changed_recently",
+    "away_formation_changed_recently",
+    "formation_matchup_n",
+    "formation_matchup_home_rate",
+    "formation_matchup_draw_rate",
+    "formation_total_advantage",
+)
 
 
-def classify_formation(formation: str) -> Dict:
-    """Get formation characteristics."""
-    return FORMATION_CATEGORIES.get(formation, DEFAULT_FORMATION)
+def clean_formation(value: Any) -> str | None:
+    """A formation string such as ``3-4-2-1``, or None for anything else."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    parts = text.split("-")
+    if len(parts) < 3 or not all(p.isdigit() for p in parts):
+        return None
+    return text
 
 
-def get_formation_style(formation: str) -> str:
-    """Get formation style (attacking/balanced/defensive)."""
-    return classify_formation(formation).get("style", "balanced")
+def formation_lines(formation: str | None) -> tuple[float, float]:
+    """(defenders, forwards) read off the string; NaN when there is no shape."""
+    shape = clean_formation(formation)
+    if shape is None:
+        return math.nan, math.nan
+    parts = shape.split("-")
+    return float(parts[0]), float(parts[-1])
 
-
-def get_defender_count(formation: str) -> int:
-    """Get number of defenders in formation."""
-    return classify_formation(formation).get("defenders", 4)
-
-
-# =============================================================================
-# FORMATION MATCHUP MATRIX
-# =============================================================================
-
-class FormationMatchupMatrix:
-    """Builds and queries historical formation matchup data."""
-
-    def __init__(self):
-        self.matchups: Dict[str, Dict[str, Dict]] = {}  # home_form -> away_form -> stats
-        self.style_matchups: Dict[str, Dict[str, Dict]] = {}  # home_style -> away_style -> stats
-        self.loaded = False
-
-    def build_from_matches(self, matches_path: Path = None, lineups_path: Path = None) -> bool:
-        """Build matchup matrix from historical data."""
-        if matches_path is None:
-            matches_path = parsed_path("matches")
-        if lineups_path is None:
-            lineups_path = parsed_path("lineups")
-
-        if not matches_path.exists() or not lineups_path.exists():
-            log.warning("Matches or lineups data not found")
-            return False
-
-        matches = pd.read_parquet(matches_path)
-        lineups = pd.read_parquet(lineups_path)
-
-        # Get formation per team per match
-        formations = lineups.groupby(["match_id", "team"])["formation"].first().reset_index()
-
-        log.info(f"Building matchup matrix from {len(formations)} team-match formations")
-
-        # Merge with match results
-        for _, match in matches.iterrows():
-            match_id = match.get("match_id")
-            home_team = match.get("home_team")
-            away_team = match.get("away_team")
-            home_score = match.get("home_score")
-            away_score = match.get("away_score")
-
-            if pd.isna(home_score) or pd.isna(away_score):
-                continue
-
-            # Get formations
-            home_form = formations[
-                (formations["match_id"] == match_id) & (formations["team"] == home_team)
-            ]["formation"].values
-            away_form = formations[
-                (formations["match_id"] == match_id) & (formations["team"] == away_team)
-            ]["formation"].values
-
-            if len(home_form) == 0 or len(away_form) == 0:
-                continue
-
-            home_form = home_form[0]
-            away_form = away_form[0]
-
-            # Determine result
-            if home_score > away_score:
-                result = "H"
-            elif home_score < away_score:
-                result = "A"
-            else:
-                result = "D"
-
-            # Update formation matchup stats
-            self._update_matchup(home_form, away_form, result)
-
-            # Update style matchup stats
-            home_style = get_formation_style(home_form)
-            away_style = get_formation_style(away_form)
-            self._update_style_matchup(home_style, away_style, result)
-
-        self.loaded = True
-        log.info(f"Built matchup matrix with {len(self.matchups)} formation pairs")
-        return True
-
-    def _update_matchup(self, home_form: str, away_form: str, result: str):
-        """Update formation matchup statistics."""
-        if home_form not in self.matchups:
-            self.matchups[home_form] = {}
-        if away_form not in self.matchups[home_form]:
-            self.matchups[home_form][away_form] = {
-                "matches": 0, "home_wins": 0, "draws": 0, "away_wins": 0
-            }
-
-        self.matchups[home_form][away_form]["matches"] += 1
-        if result == "H":
-            self.matchups[home_form][away_form]["home_wins"] += 1
-        elif result == "D":
-            self.matchups[home_form][away_form]["draws"] += 1
-        else:
-            self.matchups[home_form][away_form]["away_wins"] += 1
-
-    def _update_style_matchup(self, home_style: str, away_style: str, result: str):
-        """Update style matchup statistics."""
-        if home_style not in self.style_matchups:
-            self.style_matchups[home_style] = {}
-        if away_style not in self.style_matchups[home_style]:
-            self.style_matchups[home_style][away_style] = {
-                "matches": 0, "home_wins": 0, "draws": 0, "away_wins": 0
-            }
-
-        self.style_matchups[home_style][away_style]["matches"] += 1
-        if result == "H":
-            self.style_matchups[home_style][away_style]["home_wins"] += 1
-        elif result == "D":
-            self.style_matchups[home_style][away_style]["draws"] += 1
-        else:
-            self.style_matchups[home_style][away_style]["away_wins"] += 1
-
-    def get_matchup_stats(self, home_form: str, away_form: str) -> Dict:
-        """Get historical stats for a formation matchup."""
-        if home_form in self.matchups and away_form in self.matchups[home_form]:
-            stats = self.matchups[home_form][away_form]
-            n = stats["matches"]
-            if n >= 5:  # Minimum sample size
-                return {
-                    "matches": n,
-                    "home_win_rate": stats["home_wins"] / n,
-                    "draw_rate": stats["draws"] / n,
-                    "away_win_rate": stats["away_wins"] / n,
-                    "confidence": "high" if n >= 20 else "medium",
-                }
-
-        # Fall back to style matchup
-        return self.get_style_matchup_stats(
-            get_formation_style(home_form),
-            get_formation_style(away_form)
-        )
-
-    def get_style_matchup_stats(self, home_style: str, away_style: str) -> Dict:
-        """Get historical stats for a style matchup."""
-        if home_style in self.style_matchups and away_style in self.style_matchups[home_style]:
-            stats = self.style_matchups[home_style][away_style]
-            n = stats["matches"]
-            if n >= 10:
-                return {
-                    "matches": n,
-                    "home_win_rate": stats["home_wins"] / n,
-                    "draw_rate": stats["draws"] / n,
-                    "away_win_rate": stats["away_wins"] / n,
-                    "confidence": "medium",
-                }
-
-        # Default rates
-        return {
-            "matches": 0,
-            "home_win_rate": 0.45,
-            "draw_rate": 0.27,
-            "away_win_rate": 0.28,
-            "confidence": "low",
-        }
-
-    def save(self, path: Path = None):
-        """Save matchup matrix to JSON."""
-        if path is None:
-            path = DATA_DIR / "features" / "formation_matchups.json"
-
-        data = {
-            "formations": self.matchups,
-            "styles": self.style_matchups,
-        }
-
-        atomic_write_json(path, data, indent=2)  # makes the parent directory itself
-        log.info(f"Saved formation matchups to {path}")
-
-    def load(self, path: Path = None) -> bool:
-        """Load matchup matrix from JSON."""
-        if path is None:
-            path = DATA_DIR / "features" / "formation_matchups.json"
-
-        if not path.exists():
-            return False
-
-        with open(path) as f:
-            data = json.load(f)
-
-        self.matchups = data.get("formations", {})
-        self.style_matchups = data.get("styles", {})
-        self.loaded = True
-        log.info(f"Loaded formation matchups")
-        return True
-
-
-# =============================================================================
-# TEAM FORMATION PROFILE
-# =============================================================================
 
 class TeamFormationProfile:
-    """Tracks a team's formation history and preferences."""
+    """The shapes one team used in its last ``HISTORY_MATCHES`` matches."""
 
-    def __init__(self, team: str):
+    def __init__(self, team: str) -> None:
         self.team = team
-        self.formation_history: List[Dict] = []  # [{match_id, formation, result}]
-        self.formation_counts: Dict[str, int] = defaultdict(int)
+        self.history: deque[str] = deque(maxlen=HISTORY_MATCHES)
+
+    def add(self, formation: str) -> None:
+        self.history.append(formation)
 
     @property
-    def preferred_formation(self) -> str:
-        """Get team's most used formation."""
-        if not self.formation_counts:
-            return "4-2-3-1"
-        return max(self.formation_counts, key=self.formation_counts.get)
+    def formation_counts(self) -> dict[str, int]:
+        return dict(Counter(self.history))
+
+    @property
+    def recent_formation(self) -> str | None:
+        """The shape used last time out: what the team is expected to line up in."""
+        return self.history[-1] if self.history else None
+
+    @property
+    def preferred_formation(self) -> str | None:
+        return Counter(self.history).most_common(1)[0][0] if self.history else None
 
     @property
     def formation_flexibility(self) -> float:
-        """Formation flexibility index (0 = always same, 1 = always different).
-
-        Calculated as entropy of formation distribution normalized by max entropy.
-        """
-        if not self.formation_counts:
-            return 0.5
-
-        total = sum(self.formation_counts.values())
-        if total < 5:
-            return 0.5
-
-        probs = [c / total for c in self.formation_counts.values()]
-        entropy = -sum(p * np.log2(p) for p in probs if p > 0)
-        max_entropy = np.log2(len(self.formation_counts)) if len(self.formation_counts) > 1 else 1
-
-        return entropy / max_entropy if max_entropy > 0 else 0
+        """0 = always the same shape, 1 = every shape used equally often
+        (normalised entropy); NaN below ``MIN_HISTORY_FOR_FLEXIBILITY``."""
+        n = len(self.history)
+        if n < MIN_HISTORY_FOR_FLEXIBILITY:
+            return math.nan
+        counts = Counter(self.history).values()
+        if len(counts) < 2:
+            return 0.0
+        entropy = -sum((c / n) * math.log2(c / n) for c in counts)
+        return entropy / math.log2(len(counts))
 
     @property
-    def recent_formation(self) -> str:
-        """Get formation from most recent match."""
-        if not self.formation_history:
-            return self.preferred_formation
-        return self.formation_history[-1].get("formation", self.preferred_formation)
+    def formation_changed_recently(self) -> float:
+        """1.0 when the last ``RECENT_MATCHES`` were not all the same shape; NaN
+        with fewer matches than that."""
+        if len(self.history) < RECENT_MATCHES:
+            return math.nan
+        return float(len(set(list(self.history)[-RECENT_MATCHES:])) > 1)
 
-    @property
-    def formation_changed_recently(self) -> bool:
-        """Check if formation changed in last 3 matches."""
-        if len(self.formation_history) < 3:
-            return False
-
-        recent = [h["formation"] for h in self.formation_history[-3:]]
-        return len(set(recent)) > 1
-
-    def add_match(self, match_id: str, formation: str, result: str = None):
-        """Add a match to the team's history."""
-        self.formation_history.append({
-            "match_id": match_id,
-            "formation": formation,
-            "result": result,
-        })
-        self.formation_counts[formation] += 1
-
-        # Keep only last 38 matches
-        if len(self.formation_history) > 38:
-            old = self.formation_history.pop(0)
-            self.formation_counts[old["formation"]] -= 1
-            if self.formation_counts[old["formation"]] <= 0:
-                del self.formation_counts[old["formation"]]
-
-    def get_formation_results(self, formation: str) -> Dict:
-        """Get results when playing a specific formation."""
-        matches = [h for h in self.formation_history if h["formation"] == formation]
-        if not matches:
-            return {"matches": 0, "wins": 0, "draws": 0, "losses": 0}
-
-        wins = sum(1 for m in matches if m.get("result") == "W")
-        draws = sum(1 for m in matches if m.get("result") == "D")
-        losses = sum(1 for m in matches if m.get("result") == "L")
-
-        return {
-            "matches": len(matches),
-            "wins": wins,
-            "draws": draws,
-            "losses": losses,
-            "win_rate": wins / len(matches) if matches else 0,
-        }
-
-    def to_dict(self) -> Dict:
-        """Convert to dictionary."""
+    def to_dict(self) -> dict[str, Any]:
+        flexibility = self.formation_flexibility
         return {
             "team": self.team,
             "preferred_formation": self.preferred_formation,
             "recent_formation": self.recent_formation,
-            "flexibility": round(self.formation_flexibility, 3),
-            "formation_changed_recently": self.formation_changed_recently,
-            "formation_counts": dict(self.formation_counts),
+            "flexibility": None if math.isnan(flexibility) else round(flexibility, 3),
+            "formation_changed_recently": self.formation_changed_recently == 1.0,
+            "formation_counts": self.formation_counts,
         }
 
 
-# =============================================================================
-# FORMATION DATABASE
-# =============================================================================
+class FormationMatchupMatrix:
+    """How each (home shape, away shape) pairing has gone so far."""
+
+    def __init__(self) -> None:
+        self.matchups: dict[tuple[str, str], list[int]] = {}  # (home, away) -> [matches, home wins, draws]
+        self.total = [0, 0, 0]
+
+    def add(self, home_form: str, away_form: str, home_score: float, away_score: float) -> None:
+        cell = self.matchups.setdefault((home_form, away_form), [0, 0, 0])
+        for counts in (cell, self.total):
+            counts[0] += 1
+            counts[1] += int(home_score > away_score)
+            counts[2] += int(home_score == away_score)
+
+    def base_rates(self) -> tuple[float, float]:
+        """(home-win rate, draw rate) over every match seen so far; NaN before the first."""
+        n, wins, draws = self.total
+        return (wins / n, draws / n) if n else (math.nan, math.nan)
+
+    def get_matchup_stats(self, home_form: str | None, away_form: str | None) -> dict[str, Any]:
+        """Shrunk rates for a pairing. With no pairing history they ARE the base
+        rates; with no shape for a side, or before the first match, they are NaN."""
+        base_home, base_draw = self.base_rates()
+        if home_form is None or away_form is None or math.isnan(base_home):
+            return {"matches": 0, "home_win_rate": math.nan, "draw_rate": math.nan, "advantage": math.nan}
+        n, wins, draws = self.matchups.get((home_form, away_form), (0, 0, 0))
+        home_rate = (wins + PRIOR_MATCHES * base_home) / (n + PRIOR_MATCHES)
+        draw_rate = (draws + PRIOR_MATCHES * base_draw) / (n + PRIOR_MATCHES)
+        return {"matches": n, "home_win_rate": home_rate, "draw_rate": draw_rate, "advantage": home_rate - base_home}
+
 
 class FormationDatabase:
-    """Database of team formation profiles."""
+    """Every team's shape history and the pairing matrix, at one moment in time."""
 
-    def __init__(self):
-        self.profiles: Dict[str, TeamFormationProfile] = {}
+    def __init__(self) -> None:
+        self.profiles: dict[str, TeamFormationProfile] = {}
         self.matchup_matrix = FormationMatchupMatrix()
         self.loaded = False
 
     def get_profile(self, team: str) -> TeamFormationProfile:
-        """Get or create a team profile."""
         if team not in self.profiles:
             self.profiles[team] = TeamFormationProfile(team)
         return self.profiles[team]
 
-    def build_from_data(self) -> bool:
-        """Build database from lineup and match data."""
-        lineups_path = parsed_path("lineups")
-        matches_path = parsed_path("matches")
+    def features_for(self, home_team: str, away_team: str) -> dict[str, float]:
+        """The ``FEATURE_COLUMNS`` of a match between these sides, from the current state."""
+        home, away = self.get_profile(home_team), self.get_profile(away_team)
+        home_form, away_form = home.recent_formation, away.recent_formation
+        home_def, home_fwd = formation_lines(home_form)
+        away_def, away_fwd = formation_lines(away_form)
+        stats = self.matchup_matrix.get_matchup_stats(home_form, away_form)
+        known = home_form is not None and away_form is not None
+        return {
+            "home_formation_defenders": home_def,
+            "away_formation_defenders": away_def,
+            "home_formation_forwards": home_fwd,
+            "away_formation_forwards": away_fwd,
+            "home_formation_flexibility": home.formation_flexibility,
+            "away_formation_flexibility": away.formation_flexibility,
+            "home_formation_changed_recently": home.formation_changed_recently,
+            "away_formation_changed_recently": away.formation_changed_recently,
+            "formation_matchup_n": float(stats["matches"]) if known else math.nan,
+            "formation_matchup_home_rate": stats["home_win_rate"],
+            "formation_matchup_draw_rate": stats["draw_rate"],
+            "formation_total_advantage": stats["advantage"],
+        }
 
-        if not lineups_path.exists():
-            log.warning("Lineups data not found")
-            return False
+    def observe(
+        self, home_team: str, away_team: str, home_form: Any, away_form: Any, home_score: Any, away_score: Any
+    ) -> None:
+        """A played match: each side's shape joins its history, the pairing its matrix."""
+        home_shape, away_shape = clean_formation(home_form), clean_formation(away_form)
+        if home_shape:
+            self.get_profile(home_team).add(home_shape)
+        if away_shape:
+            self.get_profile(away_team).add(away_shape)
+        if home_shape and away_shape and pd.notna(home_score) and pd.notna(away_score):
+            self.matchup_matrix.add(home_shape, away_shape, float(home_score), float(away_score))
 
-        lineups = pd.read_parquet(lineups_path)
-        formations = lineups.groupby(["match_id", "team"])["formation"].first().reset_index()
-
-        # Load matches for results
-        matches = pd.read_parquet(matches_path) if matches_path.exists() else pd.DataFrame()
-
-        log.info(f"Building formation database from {len(formations)} entries")
-
-        for _, row in formations.iterrows():
-            match_id = row["match_id"]
-            team = row["team"]
-            formation = row["formation"]
-
-            # Get result for this team in this match
-            result = None
-            if not matches.empty:
-                match_row = matches[matches["match_id"] == match_id]
-                if not match_row.empty:
-                    match_row = match_row.iloc[0]
-                    home = match_row.get("home_team")
-                    away = match_row.get("away_team")
-                    home_score = match_row.get("home_score")
-                    away_score = match_row.get("away_score")
-
-                    if pd.notna(home_score) and pd.notna(away_score):
-                        if team == home:
-                            result = "W" if home_score > away_score else ("D" if home_score == away_score else "L")
-                        elif team == away:
-                            result = "W" if away_score > home_score else ("D" if away_score == home_score else "L")
-
-            profile = self.get_profile(team)
-            profile.add_match(match_id, formation, result)
-
-        # Build matchup matrix
-        self.matchup_matrix.build_from_matches()
-
+    def build_from_data(self, matches: pd.DataFrame | None = None) -> bool:
+        """The state after every played match in the record. Always rebuilt from
+        the record: a saved copy that only has to exist to count as loaded is how
+        this database stayed empty."""
+        if matches is None:
+            path: Path = parsed_path("matches")
+            if not path.exists():
+                log.warning("Formation database: %s not found", path)
+                return False
+            matches = pd.read_parquet(path)
+        walk_formations(matches, self)
         self.loaded = True
-        log.info(f"Built formation database for {len(self.profiles)} teams")
+        log.info(
+            "Built formation database for %d teams, %d pairings", len(self.profiles), len(self.matchup_matrix.matchups)
+        )
         return True
 
-    def predict_formations(self, home_team: str, away_team: str) -> Dict:
-        """Predict likely formations for an upcoming match."""
-        home_profile = self.get_profile(home_team)
-        away_profile = self.get_profile(away_team)
+    def predict_formations(self, home_team: str, away_team: str) -> dict[str, Any]:
+        home, away = self.get_profile(home_team), self.get_profile(away_team)
+        return {
+            "home_formation": home.recent_formation,
+            "away_formation": away.recent_formation,
+            "home_preferred": home.preferred_formation,
+            "away_preferred": away.preferred_formation,
+            "home_flexibility": home.formation_flexibility,
+            "away_flexibility": away.formation_flexibility,
+        }
+
+    def get_matchup_advantage(self, home_team: str, away_team: str) -> dict[str, Any]:
+        """The pairing of the two sides' expected shapes, for the prediction card.
+        ``confidence`` is how often the pairing has been seen: high from 20
+        matches, medium from 5, else low."""
+        shapes = self.predict_formations(home_team, away_team)
+        stats = self.matchup_matrix.get_matchup_stats(shapes["home_formation"], shapes["away_formation"])
+        n = stats["matches"]
+
+        def _rounded(value: float) -> float | None:
+            return None if math.isnan(value) else round(value, 3)
 
         return {
-            "home_formation": home_profile.recent_formation,
-            "away_formation": away_profile.recent_formation,
-            "home_preferred": home_profile.preferred_formation,
-            "away_preferred": away_profile.preferred_formation,
-            "home_flexibility": home_profile.formation_flexibility,
-            "away_flexibility": away_profile.formation_flexibility,
+            "home_formation": shapes["home_formation"],
+            "away_formation": shapes["away_formation"],
+            "matches": n,
+            "matchup_home_win_rate": _rounded(stats["home_win_rate"]),
+            "matchup_draw_rate": _rounded(stats["draw_rate"]),
+            "total_advantage": _rounded(stats["advantage"]),
+            "confidence": "high" if n >= 20 else "medium" if n >= 5 else "low",
         }
 
-    def get_matchup_advantage(self, home_team: str, away_team: str) -> Dict:
-        """Get formation-based matchup advantage."""
-        formations = self.predict_formations(home_team, away_team)
-        home_form = formations["home_formation"]
-        away_form = formations["away_formation"]
 
-        # Get matchup stats
-        matchup_stats = self.matchup_matrix.get_matchup_stats(home_form, away_form)
-
-        # Calculate advantage
-        base_home_rate = 0.45
-        home_advantage = matchup_stats["home_win_rate"] - base_home_rate
-
-        # Style-based factors
-        home_style = get_formation_style(home_form)
-        away_style = get_formation_style(away_form)
-
-        # Attacking vs defensive advantage
-        style_advantage = 0
-        if home_style == "attacking" and away_style == "defensive":
-            style_advantage = 0.03  # Attacking can break down defensive
-        elif home_style == "defensive" and away_style == "attacking":
-            style_advantage = -0.02  # Counter-attack opportunity for away
-
-        # Width mismatch
-        home_width = classify_formation(home_form).get("width", "wide")
-        away_width = classify_formation(away_form).get("width", "wide")
-        width_advantage = 0
-        if home_width == "wide" and away_width == "narrow":
-            width_advantage = 0.02  # Wide team can exploit narrow defense
-
-        total_advantage = home_advantage + style_advantage + width_advantage
-
-        return {
-            "home_formation": home_form,
-            "away_formation": away_form,
-            "matchup_home_win_rate": matchup_stats["home_win_rate"],
-            "matchup_draw_rate": matchup_stats["draw_rate"],
-            "matchup_away_win_rate": matchup_stats["away_win_rate"],
-            "formation_advantage": round(home_advantage, 3),
-            "style_advantage": round(style_advantage, 3),
-            "width_advantage": round(width_advantage, 3),
-            "total_advantage": round(total_advantage, 3),
-            "confidence": matchup_stats["confidence"],
-        }
-
-    def save(self, path: Path = None):
-        """Save database to JSON."""
-        if path is None:
-            path = DATA_DIR / "features" / "formation_database.json"
-
-        data = {
-            team: profile.to_dict()
-            for team, profile in self.profiles.items()
-        }
-
-        atomic_write_json(path, data, indent=2)  # makes the parent directory itself
-        # Also save matchup matrix
-        self.matchup_matrix.save()
-
-        log.info(f"Saved formation database to {path}")
-
-    def load(self, path: Path = None) -> bool:
-        """Load database from JSON."""
-        if path is None:
-            path = DATA_DIR / "features" / "formation_database.json"
-
-        if not path.exists():
-            return False
-
-        with open(path) as f:
-            data = json.load(f)
-
-        for team, profile_data in data.items():
-            profile = self.get_profile(team)
-            profile.formation_counts = defaultdict(int, profile_data.get("formation_counts", {}))
-
-        self.matchup_matrix.load()
-        self.loaded = True
-        log.info(f"Loaded formation database for {len(self.profiles)} teams")
-        return True
+def _date_column(frame: pd.DataFrame) -> str:
+    return "match_date" if "match_date" in frame.columns else "date"
 
 
-# =============================================================================
-# FORMATION FEATURES FOR MATCHES
-# =============================================================================
+def walk_formations(matches: pd.DataFrame, db: FormationDatabase | None = None) -> pd.DataFrame:
+    """One pass over ``matches`` in kickoff order.
 
-def add_formation_features(matches: pd.DataFrame, formation_db: FormationDatabase = None) -> pd.DataFrame:
-    """Add formation-based features to match DataFrame.
-
-    Features added:
-    - home_formation, away_formation (predicted)
-    - home_formation_flexibility, away_formation_flexibility
-    - formation_matchup_home_rate, formation_matchup_draw_rate
-    - formation_total_advantage
-    - style_mismatch (attacking vs defensive)
+    Returns a frame indexed like ``matches`` with ``FEATURE_COLUMNS`` plus
+    ``expected_home_formation`` / ``expected_away_formation``, each row read
+    from the state before its DATE (so no match informs another played the same
+    day); ``db`` ends as the state after the last played match.
     """
-    if formation_db is None:
-        formation_db = FormationDatabase()
-        if not formation_db.load():
-            formation_db.build_from_data()
-            formation_db.save()
+    db = db if db is not None else FormationDatabase()
+    columns = [*FEATURE_COLUMNS, "expected_home_formation", "expected_away_formation"]
+    out = pd.DataFrame(index=matches.index, columns=columns, dtype=object)
+    for col in FEATURE_COLUMNS:
+        out[col] = np.nan
+    if matches.empty:
+        return out
+    dates = pd.to_datetime(matches[_date_column(matches)], errors="coerce").dt.normalize()
+    has = {c: c in matches.columns for c in ("home_formation", "away_formation", "home_score", "away_score")}
+    records: dict[Any, dict[str, Any]] = {}
+    order = dates.sort_values(kind="stable").index
+    # only the columns the walk reads: the feature frame is 900+ wide, and turning
+    # each day's block into dicts cost 12s there against 2s on the match record
+    needed = ["home_team", "away_team", *(c for c, present in has.items() if present)]
+    frame = matches.loc[order, [c for c in needed if c in matches.columns]]
+    for _day, block in frame.groupby(dates.loc[order], sort=True, dropna=False):
+        rows = block.to_dict("index")
+        for idx, row in rows.items():
+            home, away = row.get("home_team"), row.get("away_team")
+            if not isinstance(home, str) or not isinstance(away, str):
+                continue
+            features: dict[str, Any] = dict(db.features_for(home, away))
+            features["expected_home_formation"] = db.get_profile(home).recent_formation
+            features["expected_away_formation"] = db.get_profile(away).recent_formation
+            records[idx] = features
+        for row in rows.values():
+            home, away = row.get("home_team"), row.get("away_team")
+            if not isinstance(home, str) or not isinstance(away, str):
+                continue
+            db.observe(
+                home,
+                away,
+                row.get("home_formation") if has["home_formation"] else None,
+                row.get("away_formation") if has["away_formation"] else None,
+                row.get("home_score") if has["home_score"] else None,
+                row.get("away_score") if has["away_score"] else None,
+            )
+    if records:
+        filled = pd.DataFrame.from_dict(records, orient="index")
+        for col in columns:
+            out.loc[filled.index, col] = filled[col]
+    for col in FEATURE_COLUMNS:
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+    return out
 
+
+def add_formation_features(matches: pd.DataFrame) -> pd.DataFrame:
+    """Add ``FEATURE_COLUMNS`` to the feature frame, as of each match.
+
+    ``home_formation`` / ``away_formation`` are left as the record has them:
+    the shape actually used, blank on a fixture. The shape each side is
+    expected in (its last one) goes to ``home_expected_formation`` /
+    ``away_expected_formation``. Writing it into the actual columns made a
+    second pass over the same frame count a guess as a match played.
+    """
     df = matches.copy()
-
-    # Initialize columns
-    df["home_formation"] = ""
-    df["away_formation"] = ""
-    df["home_formation_flexibility"] = 0.5
-    df["away_formation_flexibility"] = 0.5
-    df["formation_matchup_home_rate"] = 0.45
-    df["formation_matchup_draw_rate"] = 0.27
-    df["formation_total_advantage"] = 0.0
-    df["formation_confidence"] = "low"
-    df["formation_style_mismatch"] = 0
-    df["formation_width_mismatch"] = 0
-
-    for idx, row in df.iterrows():
-        home = row.get("home_team")
-        away = row.get("away_team")
-
-        if not home or not away:
-            continue
-
-        # Get formations
-        formations = formation_db.predict_formations(home, away)
-        df.at[idx, "home_formation"] = formations["home_formation"]
-        df.at[idx, "away_formation"] = formations["away_formation"]
-        df.at[idx, "home_formation_flexibility"] = formations["home_flexibility"]
-        df.at[idx, "away_formation_flexibility"] = formations["away_flexibility"]
-
-        # Get matchup advantage
-        advantage = formation_db.get_matchup_advantage(home, away)
-        df.at[idx, "formation_matchup_home_rate"] = advantage["matchup_home_win_rate"]
-        df.at[idx, "formation_matchup_draw_rate"] = advantage["matchup_draw_rate"]
-        df.at[idx, "formation_total_advantage"] = advantage["total_advantage"]
-        df.at[idx, "formation_confidence"] = advantage["confidence"]
-
-        # Style mismatch: 1 if attacking vs defensive (or vice versa)
-        home_style = get_formation_style(formations["home_formation"])
-        away_style = get_formation_style(formations["away_formation"])
-        style_pair = {home_style, away_style}
-        if "attacking" in style_pair and "defensive" in style_pair:
-            df.at[idx, "formation_style_mismatch"] = 1
-
-        # Width mismatch: 1 if wide vs narrow
-        home_cls = classify_formation(formations["home_formation"])
-        away_cls = classify_formation(formations["away_formation"])
-        width_pair = {home_cls.get("width", "wide"), away_cls.get("width", "wide")}
-        if "wide" in width_pair and "narrow" in width_pair:
-            df.at[idx, "formation_width_mismatch"] = 1
-
-    log.info(f"Added formation features to {len(df)} matches")
+    walked = walk_formations(df)
+    for col in FEATURE_COLUMNS:
+        df[col] = walked[col].astype(float)
+    for side in ("home", "away"):
+        df[f"{side}_expected_formation"] = walked[f"expected_{side}_formation"]
+    log.info(
+        "Added formation features to %d matches (%d with both shapes known beforehand)",
+        len(df),
+        int(df["formation_matchup_n"].notna().sum()),
+    )
     return df
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-
-    print("=" * 70)
-    print("FORMATION ANALYSIS SYSTEM - Phase 3")
-    print("=" * 70)
-
-    # Build database
-    db = FormationDatabase()
-    db.build_from_data()
-    db.save()
-
-    # Show team profiles
-    print("\n=== Team Formation Profiles ===")
-    for team in sorted(db.profiles.keys()):
-        profile = db.profiles[team]
-        print(f"{team:20} Preferred: {profile.preferred_formation:10} "
-              f"Flexibility: {profile.formation_flexibility:.2f} "
-              f"Changed: {profile.formation_changed_recently}")
-
-    # Show matchup matrix samples
-    print("\n=== Formation Matchup Samples ===")
-    matchups = db.matchup_matrix.matchups
-    for home_form in list(matchups.keys())[:5]:
-        for away_form in list(matchups[home_form].keys())[:3]:
-            stats = matchups[home_form][away_form]
-            if stats["matches"] >= 5:
-                print(f"{home_form} vs {away_form}: "
-                      f"H={stats['home_wins']/stats['matches']:.1%} "
-                      f"D={stats['draws']/stats['matches']:.1%} "
-                      f"A={stats['away_wins']/stats['matches']:.1%} "
-                      f"(n={stats['matches']})")
-
-    # Test predictions
-    print("\n=== Matchup Predictions ===")
-    test_matches = [
-        ("Inter", "Milan"),
-        ("Juventus", "Napoli"),
-        ("Roma", "Lazio"),
-        ("Atalanta", "Fiorentina"),
-    ]
-
-    for home, away in test_matches:
-        advantage = db.get_matchup_advantage(home, away)
-        print(f"\n{home} ({advantage['home_formation']}) vs {away} ({advantage['away_formation']})")
-        print(f"  Matchup rates: H={advantage['matchup_home_win_rate']:.1%} "
-              f"D={advantage['matchup_draw_rate']:.1%} A={advantage['matchup_away_win_rate']:.1%}")
-        print(f"  Total advantage: {advantage['total_advantage']:+.3f} ({advantage['confidence']})")
+    database = FormationDatabase()
+    database.build_from_data()
+    for name in sorted(database.profiles):
+        profile = database.profiles[name].to_dict()
+        if profile["recent_formation"]:
+            print(
+                f"{name:20} last {profile['recent_formation']:10} preferred {profile['preferred_formation']:10} "
+                f"flexibility {profile['flexibility']}"
+            )

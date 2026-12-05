@@ -214,3 +214,21 @@ def test_an_input_that_is_one_rare_value_on_every_served_row_is_named_too(monkey
         {"market_elo_disagreement": [0.0] * 2, "is_derby": [0.0] * 2, "league_avg_goals": [2.7] * 2, "elo_diff": [1.0, 2.0]}
     ).to_parquet(features / "upcoming_features_serie_a.parquet")
     assert hc.check_served_inputs({"1x2": tmp_path / "m.cbm"}, feature_names=lambda path: names)["status"] == "OK"
+
+
+def test_a_signed_xg_column_is_not_clipped_as_an_impossible_value():
+    """goals minus xG is negative for a side scoring below its chances. The
+    validator's raw-xG rule (>= 0) matched on "xg" in the name and zeroed the
+    negative half of eleven such columns on every build."""
+    import pandas as pd
+
+    from features.build import _validate_features
+
+    signed = ["home_goals_minus_xg_cumulative", "away_goals_conceded_minus_xga_cumulative", "home_adj_xg_balance_5",
+              "goal_total_vs_xg", "home_es_goals_minus_xg_15", "away_es_conceded_minus_xga_15", "xg_diff"]
+    frame = pd.DataFrame({name: [-1.5, 0.0, 2.25] for name in signed})
+    frame["home_roll_5_xg_for"] = [-0.01, 0.9, 1.4]            # a raw xG average: a negative IS impossible
+    out = _validate_features(frame.copy())
+    for name in signed:
+        assert list(out[name]) == [-1.5, 0.0, 2.25], name
+    assert list(out["home_roll_5_xg_for"]) == [0.0, 0.9, 1.4]

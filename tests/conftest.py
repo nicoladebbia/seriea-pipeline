@@ -515,8 +515,8 @@ def ledger_in_tmp(tmp_path, monkeypatch):
 @pytest.fixture
 def engine_artifacts_in_tmp(tmp_path, monkeypatch):
     """A test that builds the prediction engine (or calls run_predictions) asks
-    for this. The engine writes as it loads: the player-xG profiles and the
-    formation database are rebuilt and SAVED on every init, each prediction is
+    for this. The engine writes as it loads: the player-xG profiles are
+    rebuilt and SAVED on every init, each prediction is
     appended to the prediction ledger, and a run with fixtures on disk goes on
     to write current_form.json, weather.json and predictions.json. Every JSON
     the modules below write under data/ lands at the same relative path under
@@ -537,7 +537,7 @@ def engine_artifacts_in_tmp(tmp_path, monkeypatch):
             path = out / path.relative_to(real)
         return _settings.atomic_write_json(path, *args, **kwargs)
 
-    for name in ("features.formation_analysis", "features.player_xg_model",
+    for name in ("features.player_xg_model",
                  "scripts.prediction.ensemble_prediction_engine", "scripts.prediction.predict_unified",
                  "scripts.prediction.current_form_calculator", "scripts.prediction.weather_integration",
                  "scripts.prediction.referee_integration"):
