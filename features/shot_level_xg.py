@@ -114,6 +114,30 @@ def _map_to_canonical(match_team_shots: pd.DataFrame, mapping: pd.DataFrame, mat
     return joined
 
 
+def fixture_team_rows(feature_df: pd.DataFrame, covered: set[str]) -> pd.DataFrame:
+    """Two stat-less team rows (home, away) for every UNPLAYED match in the
+    frame that the shot data does not cover.
+
+    The rolling values below are computed on team-match rows built FROM the
+    shots, so a fixture, which has none, had no row and came back NaN after
+    the left merge: 64 columns that are filled for every played match of the
+    season were empty on exactly the rows that get served (measured 2026-12-05
+    on the upcoming frame: 5 of the 1X2 model's 39 inputs, 9 of O/U 2.5's 47).
+    A placeholder row with NaN stats sits last in its team's history, and
+    ``shift(1).rolling(N, min_periods=1)`` gives it the team's last N played
+    matches. Played matches with no shot data are left alone: their NaN says
+    the source has nothing, which is true.
+    """
+    cols = ["match_id", "home_team", "away_team", "match_date", "season", "league"]
+    if "home_score" not in feature_df.columns:
+        return pd.DataFrame(columns=[*cols, "is_home", "team", "opponent"])
+    todo = feature_df.loc[feature_df["home_score"].isna(), cols].drop_duplicates(subset=["match_id"])
+    todo = todo[~todo["match_id"].astype(str).isin(covered)]
+    home = todo.assign(is_home=True, team=todo["home_team"], opponent=todo["away_team"])
+    away = todo.assign(is_home=False, team=todo["away_team"], opponent=todo["home_team"])
+    return pd.concat([home, away], ignore_index=True)
+
+
 def _rolling_per_team(team_match_rows: pd.DataFrame, windows: tuple[int, ...] = (5, 10)) -> pd.DataFrame:
     """Compute shift(1).rolling(N) per team over time.
 
@@ -195,6 +219,11 @@ def add_shot_level_features(feature_df: pd.DataFrame) -> pd.DataFrame:
     if len(with_match) == 0:
         log.warning("Shot-level: no matches matched between shotmap and feature_df")
         return feature_df
+
+    fixtures = fixture_team_rows(feature_df, set(with_match["match_id"].astype(str)))
+    if len(fixtures):
+        with_match = pd.concat([with_match, fixtures.drop(columns=["opponent"])], ignore_index=True)
+        log.info("Shot-level: %d unplayed team rows take their team's last matches", len(fixtures))
 
     rolled = _rolling_per_team(with_match)
     pivoted = _pivot_home_away(rolled)

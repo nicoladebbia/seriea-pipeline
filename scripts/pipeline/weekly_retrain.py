@@ -498,8 +498,14 @@ def retrain_xg_models(dry_run: bool = False) -> dict:
     log.info("Retraining xG models (xg_home + xg_away)...")
 
     try:
+        # --exclude-odds: the regressors fed the bookmaker's 1X2 prices until
+        # 2026-12-05 (odds_B365H/D/A among their 137 inputs). An upcoming fixture
+        # has no price in the feature row until the odds are fetched, so the leg
+        # answered ~1.1 v ~1.3 for every match (Inter at home to Torino: 28% to
+        # win); and with the price it only restated the market leg. Walk-forward
+        # accuracy without them is unchanged (54.5%).
         cmd = [sys.executable, str(PROJECT_ROOT / "scripts" / "models" / "train_unified.py"),
-               "--mode", "xg_only"]
+               "--mode", "xg_only", "--exclude-odds"]
         if dry_run:
             cmd.append("--dry-run")
 
