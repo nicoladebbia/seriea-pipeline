@@ -686,6 +686,14 @@ def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
         index = new_index
 
     if pending:
+        # The summary does not say which round a match belongs to; the calendar
+        # does. Stamped on every row of every table that has the column, on
+        # every run: a postponement renumbers the rounds after it. Until
+        # 2026-12-04 the column was all None and the dashboard's standings
+        # died on int(NaN) taking the current matchweek from it.
+        for frame in frames.values():
+            if not frame.empty and "round" in frame.columns and "match_id" in frame.columns:
+                frame["round"] = pd.to_numeric(frame["match_id"], errors="coerce").map(weeks).astype("Int64")
         fill_positions(frames["players"], frames["lineups"])
         frames["shots"] = apply_xg(frames["shots"], frames["team_stats"], frames["players"])
         shots_ready = bool(frames["shots"]["xg"].notna().any()) if not frames["shots"].empty else False
