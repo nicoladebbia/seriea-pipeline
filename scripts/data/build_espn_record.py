@@ -1030,7 +1030,9 @@ def main() -> int:
     if args.refresh:
         out = refresh()
         return 0 if out["record"].get("seasons") and not out["fetch_error"] else 1
-    report = build(full=args.full)
+    # A build by hand waits for a scheduled refresh too: both write the same tables.
+    with refresh_lock():
+        report = build(full=args.full)
     return 0 if report.get("seasons") else 1
 
 

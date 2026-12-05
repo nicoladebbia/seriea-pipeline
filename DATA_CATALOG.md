@@ -26,9 +26,9 @@
 > | Path | Grain | Notes |
 > |---|---|---|
 > | `data/external/espn/matches.parquet` | one row per ESPN event | the index: ids, kickoff, score, HT, formations, referee, attendance, home/away xG |
-> | `data/external/espn/lineups.parquet` | player × match | starters, bench, shirt, formation place |
+> | `data/external/espn/lineups.parquet` | player × match | starters, bench, shirt, formation place. One row per athlete per match (273,497 rows, 0 duplicates). `role` is the feed's flag except in a side listed with more than eleven starters (`espn_record.roster_entries`, see below) |
 > | `data/external/espn/players.parquet` | player | directory with profile fields (`has_profile`) |
-> | `data/external/sofascore/player_match_stats.parquet` | player × match | minutes, goals, assists, shots, SoT, fouls, cards, saves, `xg`, `xa` (shot model) |
+> | `data/external/sofascore/player_match_stats.parquet` | player × match | minutes, goals, assists, shots, SoT, fouls, cards, saves, `xg`, `xa` (shot model). One row per athlete who played (181,254 rows, 0 duplicates) |
 > | `data/external/sofascore/match_team_stats.parquet` | team × match × period | 14 stats per side + `xg` |
 > | `data/external/sofascore/match_incidents.parquet` | event | goals, cards, substitutions with minute |
 > | `data/external/sofascore/all_shots_with_xg.parquet` | shot | coordinates (0–1 through 2025-26, raw Opta 0–100 from 2026-27, normalised on parse), situation, body part, `xg` |
@@ -38,6 +38,19 @@
 > | `data/features/features_serie_a.parquet` | match | ~900 columns; the `es_*` block is built from the tables above (`features/espn_features.py`) |
 > | `data/features/upcoming_features_serie_a.parquet` | upcoming fixture | the same pipeline run on unplayed rows; what the models are served |
 > | `data/features/served_rows_serie_a.parquet` | fixture, last row served | the newest row each fixture was served as, kept 45 days past its match (`features.build.archive_served_rows`); once the match is played `health_check.check_served_vs_trained` puts it next to the training row |
+>
+> **Who started (`espn_record.roster_entries`, 2026-12-05).** ESPN's roster contradicts itself in two ways, both settled from the same
+> summary. (1) The same athlete is listed twice, 788 times (a man of the eleven also on the bench list in 2010-11 / 2011-12;
+> 20 keepers of 2018-19 twice word for word): he is one row now, and a season no longer counts him twice (Handanovic 2018-19:
+> 39 appearances in 38 matches). (2) A side is listed with more than eleven starters, 329 times, up to 16, nearly all in
+> 2010-11 / 2011-12: the men a substitution brought on (flagged `subbedIn`, named coming on in the key events) are substitutes,
+> and the men with no appearance in their own stats whom nobody replaced did not start (267 and 269 men). 12,412 of 12,424
+> sides now have eleven starters; 5 are listed with ten and 7 keep twelve (six of 2016-17: twelve different men who all
+> played). **A side listed with eleven is left as the feed has it**: in a match stopped and finished another day the first
+> eleven go off and are named coming back on (Fiorentina v Inter, December 2024), and they started. The rebuild changed
+> 38 of the frame's 960 columns, all in the line-up block (`*_es_sq_*`, `*_es_sub_goal_inv_15`, `*_net_squad_delta`); of
+> the live models O/U 1.5 reads one of them (`home_es_sq_age`, 39 cells from 2017-18 on, median change 0.08 years) and the
+> draw detector all of them; 1X2 and O/U 2.5 read none.
 >
 > **xG is our own model** (`data/models/shot_xg/model.json`): ESPN publishes no xG. Fitted on the shot table,
 > leave-one-season-out skill 0.165 vs the base rate; season xG totals reconcile with goals.

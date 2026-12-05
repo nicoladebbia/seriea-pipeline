@@ -810,8 +810,109 @@ def _stat_map(entry: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+ELEVEN = 11
+
+
+def _listed(entry: dict[str, Any]) -> tuple[int | None, str]:
+    athlete = entry.get("athlete") or {}
+    return _int(athlete.get("id")), athlete.get("displayName") or athlete.get("fullName") or ""
+
+
+def _slot(entry: dict[str, Any]) -> str | None:
+    return ((entry.get("position") or {}).get("abbreviation")) or None
+
+
+def roster_entries(
+    roster: list[dict[str, Any]], came_on: dict[str, int], went_off: dict[str, int]
+) -> list[tuple[dict[str, Any], bool]]:
+    """One (entry, started) per athlete of a side's roster, in the feed's order.
+
+    The roster contradicts itself in two ways, each settled by another part of
+    the same summary (measured on the whole archive, 12,424 sides, 2026-12-05):
+
+    - the same athlete is listed twice, 788 times: in 2010-11 and 2011-12 a man
+      of the eleven is on the bench list too, and 20 keepers of 2018-19 are
+      there twice word for word. He is one man; every table had two rows of
+      him, and a season's minutes, saves and appearances counted both
+      (Handanovic 2018-19: 39 appearances in 38 matches).
+    - a side is listed with more than eleven starters, 329 times (up to 16),
+      nearly all in those two seasons. Two kinds of men are in the list who
+      did not start, and the summary names both:
+
+      * the men a substitution brought on: flagged ``subbedIn``, and the key
+        events have them coming on;
+      * the men who did not play: no appearance in their own stats and nobody
+        replaced them (the man the club had sold in January, the second keeper,
+        a second man in one place of the formation). When there are more of
+        these than the side is over by, the ones in a place of the formation
+        that another starter holds too are the ones dropped (4 sides: Matri
+        played ninety minutes for Cagliari with an appearance count of 0).
+
+      That leaves eleven on 322 of the 329. The other seven keep twelve
+      (six of 2016-17 are twelve different men who all played).
+
+    **A side listed with eleven is left as the feed has it.** A starter can be
+    flagged ``subbedIn`` and be named coming on: a match stopped and finished
+    another day has its first eleven go off and come back on (Fiorentina v
+    Inter, December 2024). Read as substitutes, both sides of that match had
+    nine starters. And the evidence never takes a side under eleven: an idle
+    man is dropped only into a place the men brought on left over, and more
+    men named coming on than the side is over by leaves the flags as they are.
+    """
+    listings: dict[int, list[dict[str, Any]]] = {}
+    for entry in roster:
+        athlete_id, name = _listed(entry)
+        if not name or athlete_id is None:
+            continue
+        listings.setdefault(athlete_id, []).append(entry)
+
+    eleven = {
+        i: next(e for e in es if e.get("starter")) for i, es in listings.items() if any(e.get("starter") for e in es)
+    }
+    over = len(eleven) - ELEVEN
+    benched: set[int] = set()
+    if over > 0:
+        brought_on: set[int] = set()
+        idle: set[int] = set()
+        for i, entry in eleven.items():
+            key = fold(_listed(entry)[1])
+            replaced = key in went_off or any(e.get("subbedOut") for e in listings[i])
+            if entry.get("subbedIn") and key in came_on and not (key in went_off and went_off[key] < came_on[key]):
+                brought_on.add(i)
+            elif not replaced and not any(_stat_map(e).get("appearances") for e in listings[i]):
+                idle.add(i)
+        # The men brought on come first: their evidence is an event. The idle
+        # men fill only the places still over, and when the summary cannot say
+        # which of them (more left than places, even among those sharing a
+        # place) none is dropped: the men brought on still are.
+        places = over - len(brought_on)
+        if places <= 0:
+            idle = set()
+        elif len(idle) > places:
+            held = Counter(_slot(e) for e in eleven.values())
+            idle = {i for i in idle if held[_slot(eleven[i])] > 1}
+            if len(idle) > places:
+                idle = set()
+        benched = brought_on | idle
+        if len(eleven) - len(benched) < ELEVEN:
+            # more men named coming on than the side is over by
+            benched = set()
+
+    out: list[tuple[dict[str, Any], bool]] = []
+    for i, entries in listings.items():
+        started = i in eleven and i not in benched
+        if started:
+            out.append((eleven[i], True))
+        else:
+            # His bench listing when he has one: it is the one that says SUB.
+            out.append((next((e for e in entries if not e.get("starter")), entries[0]), False))
+    return out
+
+
 def squad_rows(summary: dict[str, Any], match: EspnMatch) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """(player_match_stats rows for everyone who played, lineup rows for the whole squad)."""
+    """(player_match_stats rows for everyone who played, lineup rows for the whole squad).
+
+    One row per athlete in each: see ``roster_entries``."""
     came_on, went_off, sent_off = _event_minutes(summary)
     players: list[dict[str, Any]] = []
     lineups: list[dict[str, Any]] = []
@@ -823,13 +924,10 @@ def squad_rows(summary: dict[str, Any], match: EspnMatch) -> tuple[list[dict[str
         team = match.home_team if is_home else match.away_team
         opponent = match.away_team if is_home else match.home_team
         formation = team_block.get("formation") or None
-        for entry in team_block.get("roster") or []:
+        for entry, starter in roster_entries(team_block.get("roster") or [], came_on, went_off):
             athlete = entry.get("athlete") or {}
             name = athlete.get("displayName") or athlete.get("fullName") or ""
             athlete_id = _int(athlete.get("id"))
-            if not name or athlete_id is None:
-                continue
-            starter = bool(entry.get("starter"))
             subbed_in = bool(entry.get("subbedIn"))
             detail = ((entry.get("position") or {}).get("abbreviation")) or None
             shirt = _int(entry.get("jersey"))

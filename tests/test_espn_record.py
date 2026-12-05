@@ -539,6 +539,178 @@ def test_a_substitute_with_no_substitution_event_has_unknown_minutes_not_zero(sp
     assert changed == {"Albert Gudmundsson"}
 
 
+# --- a roster that contradicts itself ---------------------------------------
+#
+# The shapes below are the feed's own (Roma v Bari 2010, Cagliari v Lazio 2010,
+# Fiorentina v Inter 2024), cut down to the fields the rule reads.
+
+
+def _man(
+    athlete_id: int,
+    name: str,
+    slot: str,
+    *,
+    starter: bool = True,
+    subbed_in: bool = False,
+    subbed_out: bool = False,
+    appearances: float | None = 1.0,
+) -> dict:
+    stats = [] if appearances is None else [{"name": "appearances", "value": appearances}]
+    return {
+        "athlete": {"id": str(athlete_id), "displayName": name},
+        "starter": starter,
+        "subbedIn": subbed_in,
+        "subbedOut": subbed_out,
+        "position": {"abbreviation": slot},
+        "stats": stats,
+    }
+
+
+_SLOTS = ("G", "CD-L", "CD-R", "LB", "RB", "DM", "LM", "RM", "AM", "CF-L", "CF-R")
+
+
+def _eleven() -> list[dict]:
+    return [_man(i, f"Starter {slot}", slot) for i, slot in enumerate(_SLOTS, start=1)]
+
+
+def _started(entries: list[tuple[dict, bool]]) -> list[str]:
+    return [e["athlete"]["displayName"] for e, started in entries if started]
+
+
+def test_an_athlete_listed_twice_is_one_man():
+    roster = [*_eleven(), _man(1, "Starter G", "SUB", starter=False), _man(50, "Bench", "SUB", starter=False)]
+    got = er.roster_entries(roster, {}, {})
+    assert [e["athlete"]["id"] for e, _ in got] == [str(i) for i in range(1, 12)] + ["50"]
+    assert len(_started(got)) == 11
+    # the listing kept for a starter is the eleven's, with his place in the formation
+    assert got[0][0]["position"]["abbreviation"] == "G" and got[0][1] is True
+
+
+def test_a_starter_a_substitution_brought_on_is_a_substitute_when_the_side_is_over_eleven():
+    late = _man(20, "Late Man", "CF-R", subbed_in=True)
+    roster = [*_eleven(), late, _man(20, "Late Man", "SUB", starter=False, subbed_in=True)]
+    got = er.roster_entries(roster, {"late man": 81}, {"starter cf-r": 81})
+    assert len(_started(got)) == 11 and "Late Man" not in _started(got)
+    entry = next(e for e, _ in got if e["athlete"]["id"] == "20")
+    # a man on the bench is read from his bench listing
+    assert entry["position"]["abbreviation"] == "SUB" and entry["subbedIn"] is True
+
+
+def test_a_listed_starter_who_did_not_play_is_dropped_and_one_who_was_replaced_is_not():
+    # thirteen listed: a second keeper with no stats at all, a twelfth man who
+    # played, and a striker whose appearance count is 0 although a substitution
+    # took him off (Matri, sold in January, at Cagliari v Chievo). The keeper
+    # goes; a man somebody replaced was on the pitch, whatever his count says.
+    roster = _eleven()
+    roster[9] = _man(10, "Starter CF-L", "CF-L", appearances=0.0, subbed_out=True)
+    roster.insert(1, _man(30, "Second Keeper", "G", appearances=None))
+    roster.append(_man(40, "Twelfth Man", "CM"))
+    for went_off in ({"starter cf-l": 78}, {}):  # the event, or the flag alone
+        started = _started(er.roster_entries(roster, {}, went_off))
+        assert "Second Keeper" not in started and "Starter CF-L" in started
+        assert len(started) == 12
+    roster[9]["subbedOut"] = False
+    assert "Starter CF-L" in _started(er.roster_entries(roster, {}, {"starter cf-l": 78}))
+
+
+def test_with_more_idle_men_than_places_over_the_ones_sharing_a_place_are_dropped():
+    # thirteen listed, three with no appearance: two share a place with a man
+    # who played, the third holds his place alone and played ninety minutes
+    roster = _eleven()
+    roster[9] = _man(10, "Lone Striker", "CF-L", appearances=0.0)
+    roster += [
+        _man(31, "Second Left Back", "LB", appearances=0.0),
+        _man(32, "Second Right Back", "RB", appearances=None),
+    ]
+    got = er.roster_entries(roster, {}, {})
+    started = _started(got)
+    assert len(started) == 11 and "Lone Striker" in started
+    assert "Second Left Back" not in started and "Second Right Back" not in started
+
+
+def test_a_side_listed_with_eleven_is_left_as_the_feed_has_it():
+    # a match stopped and finished another day: two of the eleven went off at
+    # 16' and are named coming back on (Fiorentina v Inter, 2024-12-01)
+    roster = _eleven()
+    roster[7] = _man(8, "Starter RM", "RM", subbed_in=True, subbed_out=True)
+    roster[8] = _man(9, "Starter AM", "AM", subbed_in=True, subbed_out=True)
+    came_on = {"starter rm": 90, "starter am": 88}
+    went_off = {"starter rm": 16, "starter am": 16}
+    assert len(_started(er.roster_entries(roster, came_on, went_off))) == 11
+    # and with no earlier exit on file either: eleven listed is eleven
+    assert len(_started(er.roster_entries(roster, came_on, {}))) == 11
+
+
+def test_a_man_who_went_off_before_he_came_on_started_even_in_a_side_over_eleven():
+    roster = _eleven()
+    roster[7] = _man(8, "Starter RM", "RM", subbed_in=True, subbed_out=True)
+    roster.append(_man(33, "Phantom", "RM", appearances=None))
+    got = er.roster_entries(roster, {"starter rm": 73}, {"starter rm": 17})
+    assert len(_started(got)) == 11 and "Starter RM" in _started(got) and "Phantom" not in _started(got)
+
+
+def test_twelve_different_men_who_all_played_stay_twelve():
+    # six sides of 2016-17: nothing in the summary says which one did not start
+    roster = [*_eleven(), _man(40, "Twelfth Man", "CM")]
+    assert len(_started(er.roster_entries(roster, {}, {}))) == 12
+
+
+def test_evidence_that_would_leave_fewer_than_eleven_is_not_believed():
+    # twelve listed, two of them named coming on: one too many for the count
+    roster = [*_eleven(), _man(40, "Twelfth Man", "CM", subbed_in=True)]
+    roster[10] = _man(11, "Starter CF-R", "CF-R", subbed_in=True)
+    got = er.roster_entries(roster, {"twelfth man": 60, "starter cf-r": 70}, {})
+    assert len(_started(got)) == 12
+
+
+def test_an_idle_man_is_not_dropped_into_a_place_the_men_brought_on_already_account_for():
+    # twelve listed: one came on at 81'. A real starter has no appearance on
+    # file and shares his place in the formation with another. One place over,
+    # one man brought on: the idle man stays, and the substitute does not
+    # become a starter again because the count went under eleven.
+    roster = _eleven()
+    roster[1] = _man(2, "Starter CD-L", "CD-L", appearances=None)
+    roster[2] = _man(3, "Other CD-L", "CD-L")
+    roster.append(_man(20, "Late Man", "CF-R", subbed_in=True))
+    started = _started(er.roster_entries(roster, {"late man": 81}, {"starter cf-r": 81}))
+    assert len(started) == 11 and "Late Man" not in started and "Starter CD-L" in started
+
+
+def test_idle_men_the_summary_cannot_choose_between_are_all_kept():
+    # thirteen listed, one brought on: one place left over and two men with no
+    # appearance who both share the left back's place. Nothing says which of
+    # them: neither is dropped, and the man brought on still is.
+    roster = _eleven()
+    roster[4] = _man(5, "Third Left Back", "LB", appearances=None)
+    roster += [
+        _man(20, "Late Man", "CF-R", subbed_in=True),
+        _man(31, "Second Left Back", "LB", appearances=0.0),
+    ]
+    started = _started(er.roster_entries(roster, {"late man": 60}, {}))
+    assert "Late Man" not in started
+    assert {"Second Left Back", "Third Left Back"} <= set(started) and len(started) == 12
+
+
+def test_squad_rows_has_one_row_a_man_and_eleven_starters_for_an_over_full_side(specimens):
+    summary, match, parsed = specimens["old"]
+    broken = copy.deepcopy(summary)
+    block = next(b for b in broken["rosters"] if b.get("homeAway") == "home")
+    first = block["roster"][0]
+    bench = next(e for e in block["roster"] if not e.get("starter") and not e.get("subbedIn"))
+    # the feed's two faults at once: a starter listed again on the bench, and
+    # an unused substitute flagged as a twelfth starter with no stats
+    block["roster"].append({**copy.deepcopy(first), "starter": False, "position": {"abbreviation": "SUB"}})
+    bench["starter"] = True
+    bench["stats"] = []
+    players, lineups = er.squad_rows(broken, match)
+    home = [row for row in lineups if row["is_home"]]
+    assert len({row["player_id"] for row in home}) == len(home)
+    assert sum(1 for row in home if row["role"] == "starter") == 11
+    assert {(p["player_id"], p["minutes"]) for p in players} == {
+        (p["player_id"], p["minutes"]) for p in parsed["players"]
+    }
+
+
 @BOTH
 def test_a_stat_espn_does_not_carry_is_none_never_zero(specimens, key):
     players = specimens[key][2]["players"]
