@@ -572,14 +572,12 @@ def test_the_silent_failure_checks_skip_an_inactive_leagues_frozen_rows(monkeypa
     mapping, results = checks["mapping_coverage"], checks["results_staleness"]
     assert results == {"status": "OK", "issues": [], "serie_a_past_unresulted": 0}
     assert not any(EPL in issue for issue in mapping["issues"]) and "premier_league_sofascore_id" not in mapping
-    # The understat canary reads the rows being reported: the EPL's ids must not
-    # vouch for a Serie A column that is entirely empty.
-    assert mapping["status"] == "WARNING" and any("understat_id is 0" in issue for issue in mapping["issues"])
+    # Understat is not a source any more: an empty understat_id column is no finding.
+    assert mapping["status"] == "OK" and mapping["issues"] == []
 
     with active_leagues(*BOTH):
         checks = hc.check_silent_failures()
     assert any(issue.startswith(f"{EPL}: sofascore_id is 0") for issue in checks["mapping_coverage"]["issues"])
-    assert not any("understat_id is 0" in issue for issue in checks["mapping_coverage"]["issues"])
     assert any(issue.startswith(f"{EPL}: 1 past-dated") for issue in checks["results_staleness"]["issues"])
 
 
@@ -800,11 +798,13 @@ def test_the_start_card_offers_the_league_filter_only_when_there_is_a_choice():
 def test_a_match_dated_today_is_not_an_unresulted_past_match(monkeypatch, tmp_path):
     """match_date is midnight of the match day: a 20:45 kickoff was "past" from
     00:00 on. The row gets its day and the overnight ingest (36h)."""
+    from datetime import UTC, datetime
+
     from scripts.pipeline import health_check as hc
 
     parsed = tmp_path / "parsed"
     parsed.mkdir(parents=True)
-    today = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+    today = pd.Timestamp("2026-12-05")
     pd.DataFrame(
         {
             "league": ["serie_a", "serie_a", "serie_a"],
@@ -814,8 +814,19 @@ def test_a_match_dated_today_is_not_an_unresulted_past_match(monkeypatch, tmp_pa
     ).to_parquet(parsed / "matches.parquet")
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
 
+    # The clock is fixed: on the real one this test passed before noon UTC and
+    # failed after it (yesterday's match turns 36h old at 12:00).
+    monkeypatch.setattr(hc, "now_utc", lambda: datetime(2026, 12, 5, 10, 0, tzinfo=UTC))
     results = hc.check_silent_failures()["results_staleness"]
     assert results["status"] == "WARNING" and results["serie_a_past_unresulted"] == 1
+
+    monkeypatch.setattr(hc, "now_utc", lambda: datetime(2026, 12, 5, 13, 0, tzinfo=UTC))
+    assert hc.check_silent_failures()["results_staleness"]["serie_a_past_unresulted"] == 2
+
+    monkeypatch.setattr(hc, "now_utc", lambda: datetime(2026, 12, 6, 11, 59, tzinfo=UTC))
+    assert hc.check_silent_failures()["results_staleness"]["serie_a_past_unresulted"] == 2
+    monkeypatch.setattr(hc, "now_utc", lambda: datetime(2026, 12, 6, 12, 1, tzinfo=UTC))
+    assert hc.check_silent_failures()["results_staleness"]["serie_a_past_unresulted"] == 3
 
 
 def test_a_job_that_is_not_installed_and_a_dead_live_loop_reach_the_issue_list(monkeypatch):

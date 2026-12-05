@@ -777,7 +777,6 @@ def check_silent_failures() -> Dict:
     pipeline rotted. Each assertion here corresponds to a real failure observed:
 
       - mapping sofascore_id 0 per league   -> EPL features silently dropped
-      - understat_id 0 (secondary canary)   -> builder read wrong columns
       - odds-gate timestamp unparseable      -> tz bug, swallowed, wake-storm burn
       - past-dated matches with null result  -> results pipeline silently stalled
       - predictions not varying across slate  -> model fell back to constants
@@ -811,13 +810,10 @@ def check_silent_failures() -> Dict:
                         f"{lg}: sofascore_id is 0 — Sofascore-derived features (shot xG, "
                         f"first-half, missing players) will silently drop on the inner join"
                     )
-            # understat_id is a secondary canary (nothing joins on it yet, but 0 means
-            # the builder's understat discovery broke — the 2026-05-31 bug).
-            reported = mp[~mp["league"].map(_is_inactive_league)] if "league" in mp.columns else mp
-            if "understat_id" in reported.columns and int(reported["understat_id"].notna().sum()) == 0:
-                if status == "OK":
-                    status = "WARNING"
-                issues.append("understat_id is 0 across all rows — mapping builder understat discovery may be broken")
+            # There was an understat_id canary here ("0 = the builder's understat
+            # discovery broke"). Understat is not a source since the 2026-12
+            # rebuild (maintenance page, no file written), nothing ever joined on
+            # the column, and the canary warned on every run.
             checks["mapping_coverage"] = {"status": status, "issues": issues, **detail}
         except Exception as e:
             checks["mapping_coverage"] = {"status": "ERROR", "error": str(e), "issues": []}
@@ -1492,12 +1488,12 @@ def check_referee_coverage(now: datetime | None = None) -> Dict:
 
 
 def check_player_stats_coverage(now: datetime | None = None) -> Dict:
-    """Did the Sofascore player stats land for every Serie A match that finished
-    more than STATS_GRACE_HOURS ago? Player-prop paper picks grade from
-    player_match_stats.parquet; when the Sofascore API is challenged (2026-09-05)
-    the ingestion fails silently and the record that gates real stakes never
-    accrues. Fixture kickoffs come from the cached fixture file (known weeks
-    ahead), so this check does not itself depend on Sofascore being up."""
+    """Did the player stats land for every Serie A match that finished more
+    than STATS_GRACE_HOURS ago? Player-prop paper picks grade from
+    player_match_stats.parquet; when the ingest fails silently the record that
+    gates real stakes never accrues. Fixture kickoffs come from the cached
+    fixture file (known weeks ahead), so this check does not itself depend on
+    the source being up."""
     now = now or datetime.now(UTC)
     try:
         played = _serie_a_fixtures_kicked_off(now, STATS_GRACE_HOURS * 3600, 7 * 86400)
@@ -1515,23 +1511,35 @@ def check_player_stats_coverage(now: datetime | None = None) -> Dict:
     except Exception as e:  # noqa: BLE001
         return {"status": "CRITICAL", "detail": f"player_match_stats unreadable: {e}"}
     # Per MATCH, not per date (until 2026-09-06 one ingested match on a three-match
-    # day made the other two look covered). A stand-in row (fotmob / espn, from
-    # match_record_chain) grades props, so it counts — and is named.
-    src_by_match = df.groupby(df["match_id"].astype(str))["source"].agg(
-        lambda s: "sofascore" if s.isna().any() or (s.astype(object) == "sofascore").any() else str(s.iloc[0]))
+    # day made the other two look covered). A stand-in row (from
+    # match_record_chain) grades props, so it counts — and is named. The record
+    # itself is ESPN since the 2026-12 rebuild (espn_record.SOURCE): until
+    # 2026-12-05 every match of the week was named here as a stand-in "replaced
+    # when Sofascore answers", a WARNING that could never clear.
+    from scripts.data.espn_record import SOURCE as RECORD_SOURCE
+
+    record_sources = {"sofascore", RECORD_SOURCE}
+
+    def _match_source(s) -> str:
+        named = set(s.dropna().astype(str))
+        if s.isna().any() or "sofascore" in named:
+            return "sofascore"
+        return RECORD_SOURCE if RECORD_SOURCE in named else str(s.iloc[0])
+
+    src_by_match = df.groupby(df["match_id"].astype(str))["source"].agg(_match_source)
     played_ids = _serie_a_fixtures_kicked_off(now, STATS_GRACE_HOURS * 3600, 7 * 86400, with_id=True)
     missing = [f"{d} {h} v {a}" for d, h, a, mid in played_ids if str(mid) not in src_by_match.index]
     stand_ins = [f"{d} {h} v {a} ({src_by_match[str(mid)]})" for d, h, a, mid in played_ids
-                 if str(mid) in src_by_match.index and src_by_match[str(mid)] != "sofascore"]
+                 if str(mid) in src_by_match.index and src_by_match[str(mid)] not in record_sources]
     if missing:
         return {"status": "CRITICAL", "missing": missing, "stand_ins": stand_ins,
                 "detail": f"{len(missing)} finished Serie A match(es) with no player stats on disk ({'; '.join(missing)}) — "
-                          "player-prop picks cannot be graded; Sofascore ingestion is failing and the record chain "
-                          "found no other source (see data/monitoring/ingest_chain_status.json)"}
+                          "player-prop picks cannot be graded; the match record did not take them "
+                          "(python -m scripts.data.build_espn_record --refresh prints why)"}
     if stand_ins:
         return {"status": "WARNING", "stand_ins": stand_ins,
                 "detail": f"player stats present for every finished Serie A match; {len(stand_ins)} from a stand-in "
-                          f"source, replaced when Sofascore answers: {'; '.join(stand_ins)}"}
+                          f"source, replaced when the match record lands: {'; '.join(stand_ins)}"}
     return {"status": "OK", "detail": f"player stats cover every Serie A match finished >{STATS_GRACE_HOURS:.0f}h ago"}
 
 

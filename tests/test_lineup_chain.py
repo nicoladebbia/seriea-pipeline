@@ -257,6 +257,12 @@ def test_player_stats_coverage_flags_a_finished_match_with_no_stats(tmp_path, mo
     pd.DataFrame({"match_id": [1, 2, 3], "date": ["2026-09-04", "2026-09-05", "2026-09-05"],
                   "source": [None, "sofascore", "sofascore"]}).to_parquet(pms)
     assert hc.check_player_stats_coverage(now=datetime(2026, 9, 6, 9, 0, tzinfo=UTC))["status"] == "OK"
+    # the match record itself (ESPN since the 2026-12 rebuild) is not a stand-in:
+    # every match of the week used to be named here, on every run
+    pd.DataFrame({"match_id": [1, 2, 3], "date": ["2026-09-04", "2026-09-05", "2026-09-05"],
+                  "source": ["espn", "espn", "espn"]}).to_parquet(pms)
+    out = hc.check_player_stats_coverage(now=datetime(2026, 9, 6, 9, 0, tzinfo=UTC))
+    assert out["status"] == "OK" and "stand_ins" not in out
 
 
 def test_picks_journal_activity_warns_when_a_kickoff_passed_with_nothing_journaled(tmp_path, monkeypatch):
