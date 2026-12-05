@@ -4797,6 +4797,25 @@ def api_analytics_export():
 # API: System Health - pipeline status, prediction tracking, feature drift
 # ---------------------------------------------------------------------------
 
+MATCH_RECORD_FRESH_HOURS = 36  # the ingest runs with the morning and evening pipelines
+
+
+def _match_record_last_look() -> dict | None:
+    """When the ESPN ingest last ran, read off the season calendar it rewrites every run."""
+    from config.settings import season_file_suffix
+
+    calendar = DATA_DIR / "external" / "sofascore" / f"fixtures_{season_file_suffix(get_current_season())}.json"
+    if not calendar.exists():
+        return None
+    mtime = datetime.fromtimestamp(calendar.stat().st_mtime, tz=UTC)
+    age_h = (now_utc() - mtime).total_seconds() / 3600
+    return {
+        "last_updated": mtime.isoformat(),
+        "age_hours": round(age_h, 1),
+        "fresh": age_h <= MATCH_RECORD_FRESH_HOURS,
+    }
+
+
 def _live_data_freshness(cached: dict) -> dict:
     """Override cached data_freshness with live file stats.
 
@@ -4807,45 +4826,19 @@ def _live_data_freshness(cached: dict) -> dict:
     """
     result = dict(cached)
 
-    # Understat PPDA — check parsed parquet (most reliable) then JSON files
-    try:
-        us_parquet = DATA_DIR / "parsed" / "understat_players.parquet"
-        us_dir = DATA_DIR / "external" / "understat"
-        # Use the newest of: parsed parquet OR JSON files
-        candidates = []
-        if us_parquet.exists():
-            candidates.append(us_parquet.stat().st_mtime)
-        json_files = sorted(us_dir.glob("understat_*.json")) if us_dir.exists() else []
-        if json_files:
-            candidates.append(max(f.stat().st_mtime for f in json_files))
-        if candidates:
-            newest = max(candidates)
-            mtime = datetime.fromtimestamp(newest, tz=UTC)
-            age_h = (now_utc() - mtime).total_seconds() / 3600
-            result["understat_ppda"] = {
-                "seasons": len(json_files) if json_files else 0,
-                "last_updated": mtime.isoformat(),
-                "age_hours": round(age_h, 1),
-                "fresh": age_h <= 168,  # 7 days
-            }
-    except Exception:
-        pass
+    # Understat is not a source since the 2026-12 rebuild: a row cached before
+    # it would read "stale" for ever.
+    result.pop("understat_ppda", None)
+    result.pop("sofascore", None)
 
-    # SofaScore — check newest file across all parquets
+    # The match record (ESPN). Its tables are rewritten only when a match is
+    # new, so their mtime says when football was last played, not when anybody
+    # last looked. The season's calendar file is rewritten by every ingest run:
+    # its age is the age of the last look.
     try:
-        ss_dir = DATA_DIR / "external" / "sofascore"
-        if ss_dir.exists():
-            ss_files = [f for f in ss_dir.glob("*.parquet") if f.is_file()]
-            if ss_files:
-                newest = max(f.stat().st_mtime for f in ss_files)
-                mtime = datetime.fromtimestamp(newest, tz=UTC)
-                age_h = (now_utc() - mtime).total_seconds() / 3600
-                result["sofascore"] = {
-                    **(result.get("sofascore") or {}),
-                    "last_updated": mtime.isoformat(),
-                    "age_hours": round(age_h, 1),
-                    "fresh": age_h <= 72,  # 3 days
-                }
+        record = _match_record_last_look()
+        if record:
+            result["match_record"] = record
     except Exception:
         pass
 
@@ -6346,148 +6339,71 @@ def api_refresh_extra_markets():
 
 
 # ---------------------------------------------------------------------------
-# API: SofaScore scrape
+# API: match record (ESPN) refresh
 # ---------------------------------------------------------------------------
+# Until 2026-12-05 this was "Scrape SofaScore": a button that started
+# scripts.data.scrape_sofascore, a writer for tables that are the ESPN record's
+# since the rebuild (and a source that refuses this machine), next to a
+# "Scrape PPDA" button for Understat, which serves no data.
 
-_sofascore_running = False
-_sofascore_status = {"message": "", "started_at": ""}
+_match_record_running = False
+_match_record_status = {"message": "", "started_at": ""}
 
-@app.route("/api/sofascore/scrape", methods=["POST"])
-def api_sofascore_scrape():
-    """Start SofaScore scrape in a subprocess (needs its own event loop for Playwright)."""
-    global _sofascore_running, _sofascore_status
-    if _sofascore_running:
-        return jsonify({"ok": False, "message": "SofaScore scrape already running"})
+
+@app.route("/api/match-record/refresh", methods=["POST"])
+def api_match_record_refresh():
+    """Run the ESPN ingest (fetch what is new, parse it) in a subprocess."""
+    global _match_record_running, _match_record_status
+    if _match_record_running:
+        return jsonify({"ok": False, "message": "Match record refresh already running"})
+    # set before the thread starts: a second click must not start a second ingest
+    _match_record_running = True
+    _match_record_status = {"message": "Running...", "started_at": now_utc().isoformat()}
 
     def _run():
-        global _sofascore_running, _sofascore_status
-        _sofascore_running = True
-        _sofascore_status = {"message": "Running...", "started_at": now_utc().isoformat()}
+        global _match_record_running
         try:
             import subprocess
             result = subprocess.run(
-                ["python3", "-m", "scripts.data.scrape_sofascore", "--season", get_current_season()],
+                [sys.executable, "-m", "scripts.data.build_espn_record", "--refresh"],
                 capture_output=True, text=True, timeout=900,
                 cwd=str(Path(__file__).parent.parent),
             )
             if result.returncode == 0:
-                _sofascore_status["message"] = "Complete"
+                _match_record_status["message"] = "Complete"
             else:
-                _sofascore_status["message"] = f"Error: {result.stderr[-200:]}" if result.stderr else "Unknown error"
+                # exit 1 is also "ESPN could not be read": the last log line says which
+                tail = (result.stderr or "").strip().splitlines()
+                _match_record_status["message"] = f"Error: {tail[-1][-200:]}" if tail else "Unknown error"
         except subprocess.TimeoutExpired:
-            _sofascore_status["message"] = "Timeout (15 min)"
+            _match_record_status["message"] = "Timeout (15 min)"
         except Exception as e:
-            _sofascore_status["message"] = f"Failed: {e}"
+            _match_record_status["message"] = f"Failed: {e}"
         finally:
-            _sofascore_running = False
+            _match_record_running = False
 
     threading.Thread(target=_run, daemon=True).start()
-    return jsonify({"ok": True, "message": "SofaScore scrape started"})
+    return jsonify({"ok": True, "message": "Match record refresh started"})
 
 
-@app.route("/api/sofascore/status")
-def api_sofascore_status():
-    """Get SofaScore scrape status and data stats."""
-    parquet_path = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
-    stats = {}
-    if parquet_path.exists():
-        mtime = datetime.fromtimestamp(parquet_path.stat().st_mtime, tz=UTC)
-        age_h = (now_utc() - mtime).total_seconds() / 3600
-        stats = {
-            "exists": True,
-            "last_modified": mtime.isoformat(),
-            "age_hours": round(age_h, 1),
-            "size_mb": round(parquet_path.stat().st_size / 1048576, 1),
-        }
+@app.route("/api/match-record/status")
+def api_match_record_status():
+    """The refresh's state and what the record holds."""
+    index_path = DATA_DIR / "external" / "espn" / "matches.parquet"
+    stats: dict = {"exists": index_path.exists()}
+    if stats["exists"]:
         try:
             import pandas as pd
-            df = pd.read_parquet(parquet_path)
-            stats["total_records"] = len(df)
-            stats["total_matches"] = df["match_id"].nunique() if "match_id" in df.columns else 0
-            stats["seasons"] = sorted(df["season"].unique().tolist()) if "season" in df.columns else []
+            index = pd.read_parquet(index_path, columns=["event_id", "season", "date"])
+            stats["total_matches"] = int(len(index))
+            stats["seasons"] = sorted(index["season"].astype(str).unique().tolist())
+            stats["latest_match"] = str(index["date"].max()) if len(index) else None
         except Exception as e:
-            log.warning(f"Failed to read Sofascore parquet stats: {e}")
-    else:
-        stats = {"exists": False}
-
+            log.warning(f"Failed to read the match record index: {e}")
+    stats.update(_match_record_last_look() or {})
     return jsonify({
-        "running": _sofascore_running,
-        "status": _sofascore_status,
-        "data": stats,
-    })
-
-
-# ---------------------------------------------------------------------------
-# API: Understat PPDA scrape
-# ---------------------------------------------------------------------------
-
-_understat_running = False
-_understat_status = {"message": "", "started_at": ""}
-
-
-@app.route("/api/understat/scrape", methods=["POST"])
-def api_understat_scrape():
-    """Start Understat PPDA scrape in background."""
-    global _understat_running, _understat_status
-    if _understat_running:
-        return jsonify({"ok": False, "message": "Understat scrape already running"})
-
-    def _run():
-        global _understat_running, _understat_status
-        _understat_running = True
-        _understat_status = {"message": "Running...", "started_at": now_utc().isoformat()}
-        try:
-            import subprocess
-            result = subprocess.run(
-                ["python3", "-c",
-                 "from scraper.understat_scraper import scrape_understat_xg; "
-                 "from config.settings import DATA_DIR; "
-                 "scrape_understat_xg(seasons=['2025-2026'], "
-                 "output_path=DATA_DIR / 'external' / 'understat' / 'matches_xg.parquet')"],
-                capture_output=True, text=True, timeout=300,
-                cwd=str(Path(__file__).parent.parent),
-            )
-            if result.returncode == 0:
-                _understat_status["message"] = "Complete"
-                log.info("Understat scrape complete: %s", result.stdout[-200:] if result.stdout else "ok")
-            else:
-                err = result.stderr[-300:] if result.stderr else "Unknown error"
-                _understat_status["message"] = f"Error: {err}"
-                log.warning("Understat scrape failed: %s", err)
-        except subprocess.TimeoutExpired:
-            _understat_status["message"] = "Timeout (5 min)"
-        except Exception as e:
-            _understat_status["message"] = f"Failed: {e}"
-        finally:
-            _understat_running = False
-
-    threading.Thread(target=_run, daemon=True).start()
-    return jsonify({"ok": True, "message": "Understat PPDA scrape started"})
-
-
-@app.route("/api/understat/status")
-def api_understat_status():
-    """Get Understat scrape status."""
-    understat_dir = DATA_DIR / "external" / "understat"
-    stats = {}
-    json_files = sorted(understat_dir.glob("understat_*.json")) if understat_dir.exists() else []
-    if json_files:
-        latest = json_files[-1]
-        mtime = datetime.fromtimestamp(latest.stat().st_mtime, tz=UTC)
-        age_h = (now_utc() - mtime).total_seconds() / 3600
-        stats = {
-            "exists": True,
-            "last_modified": mtime.isoformat(),
-            "age_hours": round(age_h, 1),
-            "seasons": len(json_files),
-            "latest_file": latest.name,
-        }
-    else:
-        stats = {"exists": False}
-
-    return jsonify({
-        "running": _understat_running,
-        "status": _understat_status,
+        "running": _match_record_running,
+        "status": _match_record_status,
         "data": stats,
     })
 

@@ -137,9 +137,21 @@ PLACEHOLDER_PYTHON = "__PYTHON__"
 #:                       /api/data-freshness used to demand (it no longer does
 #:                       while the job has no template: ``has_template``).
 #:   scrape-epl-current  the Premier League FBref match reports.
+#:   refresh-understat   Understat's per-player season xG (understat_players.parquet:
+#:                       the fantacalcio board and two display endpoints read it
+#:                       when it exists). The site answers 200 with a page that
+#:                       holds no data (measured 2026-12-05, data endpoint
+#:                       included), so the job exited 1 every Tuesday. Player xG
+#:                       in the features comes from the ESPN record's own shot
+#:                       model and never depended on it.
 #: To bring one back: restore its template under config/launchd/ from git
 #: history (without the hardcoded paths), delete its name here, reinstall.
-RETIRED_JOBS: tuple[str, ...] = ("friendlies-refresh", "scrape-epl-current", "sofascore-watcher")
+RETIRED_JOBS: tuple[str, ...] = (
+    "friendlies-refresh",
+    "refresh-understat",
+    "scrape-epl-current",
+    "sofascore-watcher",
+)
 
 #: Keys the renderer owns. A template that sets one is refused.
 RENDERER_OWNED_KEYS: tuple[str, ...] = ("WorkingDirectory", "StandardOutPath", "StandardErrorPath")

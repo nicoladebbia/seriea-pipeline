@@ -38,7 +38,6 @@ EXPECTED_JOBS = {
     "odds-edge-scanner",
     "odds-line-movement",
     "pre-kickoff-monitor",
-    "refresh-understat",
     "settlement",
     "state-backup",
     "telegram-bot",
@@ -61,11 +60,17 @@ def test_the_vendored_jobs_are_exactly_the_scheduled_set():
 
 
 def test_the_retired_jobs_have_no_template_and_no_stray_copy():
-    """FBref (EPL) scrape, the EPL Sofascore table watcher and the Sofascore
-    friendlies ingest: their sources are gone for scheduling purposes. A stray
-    copy elsewhere in the tree (scripts/pipeline/ held four until 2026-12) is
-    how a retired job gets hand-installed again."""
-    assert set(il.RETIRED_JOBS) == {"friendlies-refresh", "scrape-epl-current", "sofascore-watcher"}
+    """FBref (EPL) scrape, the EPL Sofascore table watcher, the Sofascore
+    friendlies ingest and the Understat player refresh: their sources are gone
+    for scheduling purposes. A stray copy elsewhere in the tree
+    (scripts/pipeline/ held four until 2026-12) is how a retired job gets
+    hand-installed again."""
+    assert set(il.RETIRED_JOBS) == {
+        "friendlies-refresh",
+        "refresh-understat",
+        "scrape-epl-current",
+        "sofascore-watcher",
+    }
     assert not set(il.RETIRED_JOBS) & set(_templates())
     # Tracked code directories only: .venv, .claude (worktrees) and data are
     # hidden or generated, and walking them costs seconds for nothing.
@@ -123,19 +128,18 @@ def test_every_job_has_a_schedule_or_is_a_service():
         assert job.get("KeepAlive") or "StartInterval" in job or "StartCalendarInterval" in job, name
 
 
-def test_refresh_understat_is_serie_a_only_as_shipped(monkeypatch):
-    """The plist passes no --leagues, so the module default decides — and that
-    default is the active list, not a literal naming the Premier League."""
-    from scripts.data import refresh_understat_players as rup
-
-    args = _templates()["refresh-understat"]["ProgramArguments"]
-    assert "--leagues" not in args and not any("premier" in str(a) for a in args)
-
-    asked = []
-    monkeypatch.setattr(rup, "refresh", lambda leagues, *a, **k: asked.append(list(leagues)))
-    monkeypatch.setattr("sys.argv", ["refresh_understat_players", *args[3:]])
-    assert rup.main() == 0
-    assert asked == [["serie_a"]]
+def test_every_module_a_job_runs_exists_in_the_repo():
+    """A template whose module was deleted loads fine and fails at every run.
+    ``-m pkg.mod`` and ``__REPO__/path.py`` are the two ways a job names its code."""
+    for name, job in _templates().items():
+        args = [str(a) for a in job["ProgramArguments"]]
+        if "-m" in args:
+            module = args[args.index("-m") + 1]
+            assert (ROOT / (module.replace(".", "/") + ".py")).exists(), f"{name}: no module {module}"
+        scripts = [a for a in args if a.startswith(il.PLACEHOLDER_REPO) and a.endswith(".py")]
+        for script in scripts:
+            assert (ROOT / script[len(il.PLACEHOLDER_REPO) + 1 :]).exists(), f"{name}: no file {script}"
+        assert "-m" in args or scripts, f"{name}: runs neither a module nor a script of the repo"
 
 
 # ---------------------------------------------------------------------------

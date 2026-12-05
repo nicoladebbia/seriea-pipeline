@@ -344,8 +344,8 @@ def _kickoff_date(fixture: dict) -> str:
     UTC, not local. Sofascore's ``startTimestamp`` is a UTC epoch and this date
     becomes part of the row's IDENTITY — matches.parquet is keyed by
     ``{date}_{home}_{away}``, and the stats parquets join back on it. Every
-    other consumer already pins UTC (build_match_id_mapping.py,
-    matchday_updater.py, worldcup/sofascore_fetch.py); a bare
+    other consumer already pins UTC (matchday_updater.py,
+    worldcup/sofascore_fetch.py); a bare
     ``fromtimestamp()`` is naive-LOCAL, so the calendar date these rows got
     depended on the machine's timezone. Measured 2026-08-24: zero off-by-one
     rows against canonical, because the offsets used so far never crossed a

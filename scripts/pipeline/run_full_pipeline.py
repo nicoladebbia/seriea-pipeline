@@ -1869,69 +1869,21 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Injury data warning: {e}")
             log.warning(f"Injury data error: {e}")
 
-        # Auto-refresh Sofascore if >3 days stale (runs as subprocess — takes 10-20 min)
-        try:
-            _ss_dir = DATA_DIR / "external" / "sofascore"
-            _ss_files = list(_ss_dir.glob("*.parquet")) if _ss_dir.exists() else []
-            _ss_age = max(((now_utc().timestamp() - f.stat().st_mtime) / 3600 for f in _ss_files), default=999)
-            if _ss_age > 72:  # >3 days
-                print(f"  Sofascore data stale ({_ss_age:.0f}h) — starting background refresh...")
-                import subprocess as _sp
-                _sp.Popen(
-                    # Scrape target → calendar season, derived not hardcoded.
-                    [sys.executable, "-m", "scripts.data.scrape_sofascore",
-                     "--season", get_current_season()],
-                    cwd=str(PROJECT_ROOT),
-                    stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
-                )
-                print(f"  Sofascore refresh started in background")
-        except Exception as e:
-            print(f"  Sofascore refresh skipped: {e}")
+        # No scrape is started from here. Until 2026-12-05 this step launched
+        # scripts.data.scrape_sofascore whenever the tables under
+        # data/external/sofascore/ were three days old (every international
+        # break) and fetched Understat on every run its file was missing. Both
+        # sources refuse this machine; the tables are the ESPN record's, kept
+        # current by the matchday ingest (build_espn_record.refresh), and a
+        # Sofascore scrape that answered would have written its rows over them.
 
-        # Auto-refresh Understat if >5 days stale
-        try:
-            _us_path = DATA_DIR / "parsed" / "understat_players.parquet"
-            _us_age = (now_utc().timestamp() - _us_path.stat().st_mtime) / 3600 if _us_path.exists() else 999
-            if _us_age > 120:  # >5 days
-                print(f"  Understat data stale ({_us_age:.0f}h) — refreshing...")
-                from scraper.understat_scraper import scrape_understat_xg
-                _us_df = scrape_understat_xg()
-                if _us_df is not None and len(_us_df) > 0:
-                    # Drop columns that can't serialize to Parquet (empty struct types)
-                    for _col in _us_df.columns:
-                        try:
-                            _us_df[[_col]].to_parquet("/dev/null")
-                        except Exception:
-                            _us_df = _us_df.drop(columns=[_col])
-                    _us_df.to_parquet(str(_us_path), index=False)
-                    print(f"  Understat refreshed ({len(_us_df)} rows)")
-                else:
-                    print(f"  Understat scraper returned no data")
-        except Exception as e:
-            print(f"  Understat refresh skipped: {e}")
-
-    # =========================================================================
-    # Step 10a: Fetch Weather Data for Upcoming Matches
-    # =========================================================================
-    try:
-        import pandas as _pd
-
-        from scraper.weather import fetch_weather_for_matches
-        _fixtures_path = DATA_DIR / "upcoming" / "fixtures.json"
-        if _fixtures_path.exists():
-            import json as _json
-            with open(_fixtures_path) as _f:
-                _fix = _json.load(_f)
-            if _fix:
-                _match_df = _pd.DataFrame(_fix) if isinstance(_fix, list) else _pd.DataFrame()
-                if not _match_df.empty:
-                    _weather = fetch_weather_for_matches(_match_df)
-                    if _weather is not None and not _weather.empty:
-                        _weather.to_json(DATA_DIR / "upcoming" / "weather.json", orient="records", indent=2)
-                        print(f"  Weather: fetched for {len(_weather)} matches")
-    except Exception as e:
-        print(f"  Weather data warning: {e}")
-        log.warning(f"Weather fetch error: {e}")
+    # No weather step here. Until 2026-12-05 "Step 10a" read
+    # data/upcoming/fixtures.json (a file nothing writes) and, had it existed,
+    # would have written the whole TRAINING weather cache over
+    # data/upcoming/weather.json as a list of records. That file is the
+    # forecast per fixture ({"fetched_at", "matches": {"Home vs Away": ...}}),
+    # written by weather_integration.fetch_all_match_weather when the
+    # predictions are made.
 
     # =========================================================================
     # Step 10b: Refresh Referee Assignments

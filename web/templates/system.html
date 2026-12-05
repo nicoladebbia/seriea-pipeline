@@ -1022,8 +1022,7 @@ const DATA_REFRESH_MAP = {
   injuries:        { url: '/api/refresh',          method: 'POST', label: 'Fetch Injuries', staleH: 72, warnH: 48 },
   lineups:         { url: '/api/refresh',          method: 'POST', label: 'Fetch Lineups', staleH: 24, warnH: 12 },
   standings:       { url: '/api/refresh/smart',    method: 'POST', label: 'Refresh Standings', staleH: 24, warnH: 12 },
-  understat_ppda:  { url: '/api/understat/scrape',  method: 'POST', label: 'Scrape PPDA', staleH: 168, warnH: 72 },
-  sofascore:       { url: '/api/sofascore/scrape',  method: 'POST', label: 'Scrape SofaScore', staleH: 48, warnH: 24 },
+  match_record:    { url: '/api/match-record/refresh', method: 'POST', label: 'Refresh match record', staleH: 36, warnH: 24 },
   live:            { url: '/api/live/trigger',     method: 'POST', label: 'Poll Live', staleH: 1, warnH: 0.5 },
   player_stats:    { url: '/api/refresh',          method: 'POST', label: 'Refresh Players', staleH: 48, warnH: 24 },
 };

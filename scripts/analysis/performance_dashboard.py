@@ -348,21 +348,6 @@ def check_data_freshness() -> dict:
         else:
             checks["injuries"] = {"fresh": False, "error": "no_data"}
 
-    # Understat PPDA
-    understat_dir = DATA_DIR / "external" / "understat"
-    json_files = sorted(understat_dir.glob("understat_*.json"))
-    if json_files:
-        latest = json_files[-1]
-        mtime = datetime.fromtimestamp(latest.stat().st_mtime, tz=UTC)
-        checks["understat_ppda"] = {
-            "seasons": len(json_files),
-            "latest_file": latest.name,
-            "last_updated": mtime.isoformat(),
-            "fresh": (now_utc() - mtime).days <= 7,
-        }
-    else:
-        checks["understat_ppda"] = {"fresh": False, "error": "no_data"}
-
     # Features
     if FEATURES_PATH.exists():
         mtime = datetime.fromtimestamp(FEATURES_PATH.stat().st_mtime, tz=UTC)
@@ -801,8 +786,6 @@ def print_dashboard(dashboard: dict):
         print(f"  {source:20s}: {status}")
         if source == "injuries":
             print(f"    {info.get('count', 0)} injuries, {info.get('teams', 0)} teams")
-        elif source == "understat_ppda":
-            print(f"    {info.get('seasons', 0)} seasons loaded")
 
     # Feature drift
     fd = dashboard.get("feature_drift", {})
