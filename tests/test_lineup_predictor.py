@@ -273,9 +273,14 @@ def test_a_ban_is_the_fifth_yellow_of_the_season_or_a_red_in_the_last_match():
     assert after_six.loc[3, "yel_ban"] == 0  # his sixth: the count is past the ban
     assert after_six.loc[4, "yel_ban"] == 1  # and this is the other man's fifth
 
-    # a count that ends with the season: the first match of the next one carries no ban
-    new_season = hist.rows(5, season="2027-2028", rest_days=80.0).set_index("player_id")
-    assert new_season.loc[3, "yel_ban"] == 0 and new_season["long_gap"].eq(1).all()
+    # the ban earned in a season's last match is served in the next season's first
+    # (35 such starters since 2017-18: none started the opener) ...
+    opener = hist.rows(5, season="2027-2028", rest_days=80.0).set_index("player_id")
+    assert opener.loc[3, "yel_ban"] == 1 and opener["long_gap"].eq(1).all()
+    assert hist.rows(6, season="2027-2028", rest_days=80.0).set_index("player_id").loc[5, "red_last"] == 1
+    # ... but a club back after a season elsewhere served it there
+    back = hist.rows(6, season="2028-2029", rest_days=400.0).set_index("player_id")
+    assert back.loc[4, "yel_ban"] == 0 and back.loc[5, "red_last"] == 0
 
     # the match after next: the ban is served in the match between, so it is not an input at all
     assert not {"yel_ban", "red_last", "red_before"} & set(lp.FEATURES[lp.AFTER])
@@ -301,6 +306,42 @@ def test_the_bans_of_a_season_fall_at_the_fifth_tenth_fourteenth_caution_not_eve
         return bool(hist.rows(n, season="2026-2027", rest_days=7.0).set_index("player_id").loc[3, "yel_ban"])
 
     assert [n for n in range(1, 17) if banned_after(n)] == [5, 10, 14]
+
+
+def test_the_count_starts_again_with_the_season_and_follows_the_man_to_another_club():
+    """The count was the club's: a man who moved in January started again at
+    zero. Measured since 2017-18: 33 bans fell on a count the club tally had at
+    2-4 (none of those men started the next match) and 10 "bans" on a real count
+    of 6-8 (9 of them started)."""
+    rec = Record()
+    autumn = days("2026-08-22", 3)
+    winter = days("2027-01-16", 3)
+    for day in autumn:
+        rec.play(day, "Torino", ELEVEN, BENCH, yellow={3})  # three cautions at his first club
+        rec.play(day, "Inter", list(range(101, 112)), [])
+    for day in winter:
+        rec.play(day, "Inter", [101, 102, 3, *range(104, 112)], [], yellow={3} if day != winter[2] else set())
+    inter = lp.club_histories(rec.frame())["Inter"]
+
+    at = {n: inter.rows(n, season="2026-2027", rest_days=7.0).set_index("player_id") for n in (4, 5, 6)}
+    assert at[4].loc[3, "yel_ban"] == 0  # his fourth of the season, the first at Inter
+    assert at[5].loc[3, "yel_ban"] == 1  # the fifth: banned, on a club tally of two
+    assert at[6].loc[3, "yel_ban"] == 0  # no card in the last match
+    lineup = lp.predict_club(inter, ByHabit(), fixture_day=pd.Timestamp("2027-02-06"), rest_days=7.0)
+    assert next(p for p in lineup["predicted_xi"] if p["player_id"] == 3)["season_yellows"] == 5
+    assert lineup["yellow_cards"]["3"]["yellows"] == 5 and lineup["yellow_cards"]["3"]["next_ban_at"] == 10
+
+    # next season he starts from nothing
+    rec.play("2027-08-21", "Inter", [101, 102, 3, *range(104, 112)], [], yellow={3})
+    again = lp.club_histories(rec.frame())["Inter"]
+    assert again.season_yellows[-1, again.column[3]] == 1
+
+
+def test_a_name_the_two_feeds_spell_differently_is_one_name():
+    assert lp._fold("Kenan Yıldız") == lp._fold("Kenan Yildiz") == "kenan yildiz"
+    assert lp._fold("Morten Hjulmand") == "morten hjulmand" and lp._fold("Jens Stryger Larsen") == "jens stryger larsen"
+    assert lp._fold("Rasmus Højlund") == "rasmus hojlund" and lp._fold("Piotr Zieliński") == "piotr zielinski"
+    assert lp._fold("Łukasz Skorupski") == "lukasz skorupski"
 
 
 def test_the_cautions_of_a_sending_off_for_two_yellows_do_not_count_toward_the_ban():

@@ -5142,7 +5142,9 @@ last_eleven_right, club_matches, test_seasons}`; passed = skill >= 0.02, z >= 2.
 sent off, or cautioned for the N-th time in a season (cautions that COUNT: not the two of a sending-off for a second
 yellow), the share who started the next match, for every count with five cases or more, plus `ban_counts`, the ladder
 the predictor uses (5, 10, 14, 17, 19, then every caution: the rulebook's, and the record agrees at 5, 10 and 14; a
-17th has no case yet, so it is a rule, not a measurement). `formation`: the hit rate of "most used in the last five".
+17th has no case yet, so it is a rule, not a measurement). The count is the man's across clubs within the season.
+`bans.into_next_season` = `{n, started_next}`: men banned in a season's last round, and the share who started the next
+season's opener (the ban is carried there). `formation`: the hit rate of "most used in the last five".
 
 **Readers:** `lineup_predictor.read_gate` (no passed gate = no start probability in the line-up file),
 `health_check.check_lineup_predictions`, `/api/lineup-accuracy`. **Read the numbers here, never from a doc.**

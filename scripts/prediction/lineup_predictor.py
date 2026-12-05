@@ -191,9 +191,22 @@ class LineupRecordUnusable(ValueError):
     """The match record cannot be read as matchday squads; the message says why."""
 
 
+# Letters with no accent to strip: NFKD leaves them whole, and the two feeds
+# spell them differently (Transfermarkt "Yıldız", ESPN "Yildiz").
+_PLAIN = str.maketrans({"ı": "i", "İ": "I", "ø": "o", "Ø": "O", "ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ß": "ss", "æ": "ae", "Æ": "AE", "œ": "oe"})  # fmt: skip
+
+
 def _fold(name: Any) -> str:
-    text = unicodedata.normalize("NFKD", str(name or ""))
+    text = unicodedata.normalize("NFKD", str(name or "").translate(_PLAIN))
     return " ".join("".join(c for c in text if not unicodedata.combining(c)).lower().replace(".", " ").split())
+
+
+def _follows(season: str, earlier: str) -> bool:
+    """Is ``season`` the one straight after ``earlier``?"""
+    try:
+        return int(str(season)[:4]) == int(str(earlier)[:4]) + 1
+    except ValueError:
+        return False
 
 
 def _each(frame: pd.DataFrame) -> Iterator[Any]:
@@ -291,6 +304,13 @@ def squads_frame(squads: pd.DataFrame, stats: pd.DataFrame, listed: pd.DataFrame
     for col in _STAT_COLS:
         # a blank ``second_yellow`` (a match with no key events) leaves the caution counted
         squads[col] = pd.to_numeric(squads[col], errors="coerce").fillna(0.0)
+    # A caution that counts toward the ban, and the man's running count of them in
+    # the season, that match included. The count is HIS, not the club's: a man who
+    # changes club in January keeps it (29 bans since 2017-18 fell on a count a
+    # club-by-club tally had lower, and none of those men started the next match).
+    squads["caution"] = np.where(squads["second_yellow"] > 0, 0.0, squads["yellow_cards"])
+    in_order = squads.sort_values(["date", "match_id"], kind="stable")
+    squads["season_cautions"] = in_order.groupby(["season", "player_id"])["caution"].cumsum()
     sides = squads.drop_duplicates(["match_id", "team"])[["match_id", "team"]]
     pairs = sides.merge(sides, on="match_id", suffixes=("", "_other"))
     pairs = pairs[pairs["team"] != pairs["team_other"]].rename(columns={"team_other": "opponent"})
@@ -313,7 +333,7 @@ class ClubHistory:
     xg: np.ndarray
     red: np.ndarray
     yellow: np.ndarray  # a caution that counts toward the ban (not one of a sending-off's two)
-    season_yellows: np.ndarray  # running count of those within the season, that match included
+    season_yellows: np.ndarray  # the man's running count of those in the season (any club), that match included
     line_before: np.ndarray  # (n + 1) x men: his line as last listed BEFORE that match (his profile's until a sheet gives one)
     slot: np.ndarray  # where he started (ESPN's place), "" when he did not
 
@@ -344,12 +364,13 @@ class ClubHistory:
             out[r, c] = values
             return out
 
-        yellow = grid(np.where(rows["second_yellow"].to_numpy() > 0, 0.0, rows["yellow_cards"].to_numpy()))
-        season_yellows = np.zeros((n, m))
+        yellow = grid(rows["caution"].to_numpy())
+        season_yellows = grid(rows["season_cautions"].to_numpy())
         seasons = matches["season"].to_numpy()
         for season in pd.unique(seasons):
+            # a match he was not named for carries the count he had (it never falls within a season)
             idx = np.flatnonzero(seasons == season)
-            season_yellows[idx] = np.cumsum(yellow[idx], axis=0)
+            season_yellows[idx] = np.maximum.accumulate(season_yellows[idx], axis=0)
         line = grid(rows["position"].map(_LINE_CODE).fillna(0).to_numpy(int), dtype=int)
         line_before = np.zeros((n + 1, m), dtype=int)
         for i in range(n):
@@ -397,7 +418,12 @@ class ClubHistory:
         w = weights[:, None]
         last = hist_end - 1
         seasons = self.matches["season"].to_numpy()
-        same_season = seasons[last] == season
+        # A ban is served in the club's next match, and the one earned in the last
+        # round is served in the next season's first (34 cautions and 18 red cards
+        # since 2017-18, none started the opener: `into_next_season` in the gate
+        # file; the first version dropped the caution's ban at the season's end and
+        # kept the red card's). A club back after a season elsewhere served it there.
+        carries = float(seasons[last] == season or _follows(season, seasons[last]))
         line = self.line_before[hist_end, cand]
         out = pd.DataFrame(
             {
@@ -421,11 +447,9 @@ class ClubHistory:
                 "line_d": (line == 2).astype(float),
                 "line_m": (line == 3).astype(float),
                 "line_f": (line == 4).astype(float),
-                "red_last": self.red[last, cand],
+                "red_last": self.red[last, cand] * carries,
                 "red_before": self.red[last - 1, cand] if last >= 1 else 0.0,
-                "yel_ban": (
-                    (self.yellow[last, cand] > 0) & is_ban_count(self.season_yellows[last, cand]) & same_season
-                ).astype(float),
+                "yel_ban": ((self.yellow[last, cand] > 0) & is_ban_count(self.season_yellows[last, cand])) * carries,
             }
         )
         if labels_at is not None:
@@ -597,18 +621,29 @@ def _measured_bans(histories: dict[str, ClubHistory], train_from: str) -> dict:
     is absent here, not confirmed."""
     red: list[float] = []
     by_count: dict[int, list[float]] = {}
+    carried: list[float] = []  # banned in a season's last round: did he start the next season's first match?
     for hist in histories.values():
         seasons = hist.matches["season"].to_numpy()
         for i in range(len(seasons) - 1):
-            if seasons[i] < train_from or seasons[i + 1] != seasons[i]:
+            if seasons[i] < train_from:
                 continue
             starters = hist.started[i] > 0
+            booked = starters & (hist.yellow[i] > 0) & (hist.red[i] == 0)
+            if seasons[i + 1] != seasons[i]:
+                if _follows(seasons[i + 1], seasons[i]):
+                    banned = starters & (hist.red[i] > 0) | booked & is_ban_count(hist.season_yellows[i])
+                    carried.extend(hist.started[i + 1, np.flatnonzero(banned)].tolist())
+                continue
             for j in np.flatnonzero(starters & (hist.red[i] > 0)):
                 red.append(hist.started[i + 1, j])
-            for j in np.flatnonzero(starters & (hist.yellow[i] > 0) & (hist.red[i] == 0)):
+            for j in np.flatnonzero(booked):
                 by_count.setdefault(int(hist.season_yellows[i, j]), []).append(hist.started[i + 1, j])
     return {
         "red_card": {"n": len(red), "started_next": round(float(np.mean(red)), 3) if red else None},
+        "into_next_season": {
+            "n": len(carried),
+            "started_next": round(float(np.mean(carried)), 3) if carried else None,
+        },
         "yellow_count": {
             str(k): {"n": len(v), "started_next": round(float(np.mean(v)), 3)}
             for k, v in sorted(by_count.items())
@@ -869,6 +904,11 @@ def predict_club(
     last = n - 1
     col = hist.column
     in_season = hist.matches["season"].to_numpy() == season
+
+    def cautions(j: int) -> int:
+        """His count this season as of the club's last match (0 before its first)."""
+        return int(hist.season_yellows[last, j]) if in_season[last] else 0
+
     lines = {int(r.player_id): _CODE_LINE.get(int(hist.line_before[n, col[r.player_id]])) for r in _each(rows)}
     banned = {
         int(r.player_id): (
@@ -904,7 +944,7 @@ def predict_club(
             "starts_last_5": int(hist.started[max(0, n - 5) :, j].sum()),
             "season_minutes": int(minutes),
             "season_goals": int(hist.goals[in_season, j].sum()),
-            "season_yellows": int(hist.yellow[in_season, j].sum()),
+            "season_yellows": cautions(j),
             "xg_per90": round(float(hist.xg[in_season, j].sum()) * 90 / minutes, 2) if minutes >= 270 else None,
         }
 
@@ -944,7 +984,7 @@ def predict_club(
     season_cards = {}
     for r in _each(rows):
         j = col[r.player_id]
-        yellows, reds = int(hist.yellow[in_season, j].sum()), int(hist.red[in_season, j].sum())
+        yellows, reds = cautions(j), int(hist.red[in_season, j].sum())
         if yellows >= 3 or reds:
             to_ban = cautions_to_ban(yellows)
             season_cards[str(int(r.player_id))] = {
@@ -1036,7 +1076,8 @@ def is_stale(
         return True
     if now_utc().timestamp() - written > max_age_hours * 3600:
         return True
-    for source in sources if sources is not None else (LINEUPS_PATH, PLAYER_STATS_PATH, FIXTURES_PATH):
+    # the gate file too: a start % must not outlive a gate that stopped passing
+    for source in sources if sources is not None else (LINEUPS_PATH, PLAYER_STATS_PATH, FIXTURES_PATH, BACKTEST_PATH):
         try:
             if source.stat().st_mtime > written:
                 return True
