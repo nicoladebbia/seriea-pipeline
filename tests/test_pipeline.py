@@ -87,7 +87,7 @@ def test_the_page_list_is_every_page_the_app_serves():
         for rule in app.url_map.iter_rules()
         if "GET" in rule.methods
         and not rule.arguments
-        and not rule.rule.startswith(("/api/", "/static"))
+        and not rule.rule.startswith(("/api/", "/static", "/favicon.ico"))  # the icon is a file, not a page
         and rule.rule not in aliases
     }
     assert served == set(DASHBOARD_PAGES)

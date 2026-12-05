@@ -80,3 +80,13 @@ def test_the_pages_inline_scripts_parse(page, tmp_path):
             f"{page}: inline script {number + 1} of {len(blocks)} does not parse, so none of it runs:\n"
             + check.stderr.replace(str(path), f"<script {number + 1}>")[:1200]
         )
+
+
+def test_every_page_links_an_icon_that_exists():
+    """A browser asks for /favicon.ico on every page load; there was none, and
+    the log took 73 404s a day."""
+    with W.app.test_client() as client:
+        icon = client.get("/favicon.ico")
+        linked = re.search(r'<link rel="icon"[^>]*href="([^"]+)"', client.get("/").get_data(as_text=True))
+        assert icon.status_code == 200 and icon.mimetype == "image/svg+xml"
+        assert linked is not None and client.get(linked[1]).status_code == 200

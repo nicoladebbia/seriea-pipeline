@@ -1021,6 +1021,12 @@ def dashboard():
     return render_template("dashboard.html", active_page="dashboard")
 
 
+@app.route("/favicon.ico")
+def favicon():
+    """A browser asks for this path whatever the page links (73 404s in a day's log)."""
+    return app.send_static_file("favicon.svg")
+
+
 @app.route("/betting")
 def betting():
     return render_template("betting.html", active_page="betting")
