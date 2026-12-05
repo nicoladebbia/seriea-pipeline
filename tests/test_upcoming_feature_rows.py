@@ -322,3 +322,50 @@ def test_adding_rows_never_takes_a_column_away():
         combined = pd.concat([played, extra], ignore_index=True)
         kept = set(combined.columns) - set(fb_mod.identical_columns(combined))
         assert kept_on_played <= kept
+
+
+# ── a pipeline row's values cannot be replaced, and its blanks stay blank ──
+
+
+def test_an_assignment_to_a_pipeline_value_does_nothing():
+    row = eng._PipelineRow({"odds_fallback": 2.1, "home_elo": 1.0}, {"home_elo": 1712.0, "elo_diff": -262.9})
+
+    row["home_elo"] = 1700.0
+    row.update({"elo_diff": -251.0, "h2h_matches_played": 10.0})
+    row.update(elo_diff=0.0)
+    assert row.setdefault("home_elo", 1500.0) == 1712.0
+    row["league_pos_diff"] = 4
+
+    assert row == {"odds_fallback": 2.1, "home_elo": 1712.0, "elo_diff": -262.9,
+                   "h2h_matches_played": 10.0, "league_pos_diff": 4}
+    # so a formula that fills a key the row lacks reads the pipeline's inputs, not a replaced one
+    assert row.get("home_elo") - 1500.0 == 212.0
+
+
+@pytest.mark.skipif(not _FEATURES_PARQUET.exists(), reason="features parquet not present")
+def test_what_the_pipeline_row_holds_blank_reaches_the_models_blank(monkeypatch, tmp_path):
+    """A blank in the pipeline row is "not known for this match", and it is what the
+    models were trained on for such a match. The engine used to put a number there:
+    the form file's points, the latest played match's value, a neutral default."""
+    fb = eng.FeatureBuilder(league="serie_a")
+    monkeypatch.setattr(fb_mod, "upcoming_features_path", lambda league: tmp_path / "none.parquet")
+    assert fb.load_historical()
+    played = pd.read_parquet(_FEATURES_PARQUET)
+    played = played[played["season"] == played["season"].max()].dropna(subset=["home_elo", "away_elo"])
+    row = played.iloc[-1].copy()
+    blanked = ["home_form_points_5", "h2h_matches_played", "home_rest_days", "home_stadium_capacity"]
+    assert set(blanked) <= set(row.index)
+    row[blanked] = np.nan
+    home, away, date = row["home_team"], row["away_team"], pd.Timestamp(row["match_date"])
+    fb._prebuilt = {(home, away, str(date.date())): row}
+    fb._prebuilt_numeric = frozenset(c for c in played.columns if played[c].dtype.kind in "fiub")
+    form = {"matchups": {f"{home} vs {away}": {"home_form": {"total_points": 15}, "away_form": {"total_points": 0}}}}
+    monkeypatch.setattr(fb, "_get_h2h_features", lambda *a, **k: {"h2h_matches_played": 99.0})
+
+    out = fb.build_match_features(home, away, form_data=form, match_date=date)
+
+    assert fb.last_feature_source == "pipeline"
+    assert set(blanked) <= fb._prebuilt_blanks(home, away, date)
+    assert not [c for c in blanked if c in out.columns]                  # absent: each model fills it as trained
+    assert "home_team" not in fb._prebuilt_blanks(home, away, date)      # identity strings are not inputs
+    assert out["away_elo"].iloc[0] == float(row["away_elo"])

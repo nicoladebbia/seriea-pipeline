@@ -228,6 +228,41 @@ FALLBACK_WEIGHTS = {
 }
 
 
+def trained_blank_fills(feature_names, impute=None) -> Dict[str, float]:
+    """What each of a model's inputs is served as when the row holds it blank.
+
+    ``ml.data.blank_fill_values`` on the training frame: the number the model's
+    own trainer wrote into a blank. Empty when the frame cannot be read (the
+    caller then keeps blanks blank and says so in the log).
+    """
+    try:
+        import pyarrow.parquet as pq
+
+        from ml.data import blank_fill_values
+
+        path = DATA_DIR / "features" / "features.parquet"
+        if not path.exists():
+            return {}
+        present = set(pq.read_schema(path).names)
+        cols = [c for c in dict.fromkeys(feature_names) if c in present]
+        frame = pd.read_parquet(path, columns=cols + (["season"] if "season" in present else []))
+        return blank_fill_values(frame, cols, impute=impute)
+    except Exception as e:  # noqa: BLE001 - a model without fills still predicts; it must say so
+        log.warning("Could not read the trained blank fills: %s", e)
+        return {}
+
+
+def fill_blanks_as_trained(features: pd.DataFrame, feature_names, fills: Dict[str, float]) -> pd.DataFrame:
+    """The model's inputs in training order, each blank filled the way its trainer filled one.
+
+    A blank is an input the row lacks or holds as NaN: the two are the same
+    thing to a model. An input with no fill stays NaN (the trainer left it
+    blank too: a price) and CatBoost reads it natively.
+    """
+    X = features.reindex(columns=list(feature_names)).apply(pd.to_numeric, errors="coerce").astype("float64")
+    return X.fillna(value={c: v for c, v in fills.items() if c in X.columns})
+
+
 # =============================================================================
 # XG MODEL - Poisson-based predictions
 # =============================================================================
@@ -322,60 +357,19 @@ class XGPredictor:
             return None
 
     def _prepare_features(self, features: pd.DataFrame) -> pd.DataFrame:
-        """Prepare features for xG model - MUST match exact training order."""
-        # Build feature dict first to avoid DataFrame fragmentation
-        feature_dict = {}
+        """The regressors' inputs in training order, blanks filled as ``train_unified`` filled them.
 
-        for col in self.feature_names:
-            if col in features.columns:
-                feature_dict[col] = features[col].values[0] if len(features) == 1 else features[col].values
-            else:
-                # Provide sensible defaults for missing features
-                if "elo" in col:
-                    feature_dict[col] = 1500.0
-                elif "strength" in col:
-                    feature_dict[col] = 1.0
-                elif "form_points" in col:
-                    feature_dict[col] = 5.0
-                elif "roll_" in col and "goals" in col:
-                    feature_dict[col] = 1.5
-                elif "roll_" in col and "clean_sheet" in col:
-                    feature_dict[col] = 0.3
-                elif "roll_" in col and ("win_rate" in col or "rate" in col):
-                    feature_dict[col] = 0.4
-                elif "roll_" in col:
-                    feature_dict[col] = 0.0
-                elif "h2h_" in col:
-                    feature_dict[col] = 1 / 3 if "rate" in col else (3 if "matches" in col else 1)
-                elif "in_relegation" in col or "in_title" in col:
-                    feature_dict[col] = 0
-                elif "stadium_capacity" in col:
-                    feature_dict[col] = 30000
-                elif "travel_distance" in col:
-                    feature_dict[col] = 300
-                elif "altitude_diff" in col or "diff" in col:
-                    feature_dict[col] = 0.0
-                elif "rest" in col:
-                    feature_dict[col] = 7 if "days" in col else 0
-                elif "competitiveness" in col:
-                    feature_dict[col] = 0.5
-                elif "streak" in col or "run" in col:
-                    feature_dict[col] = 0
-                elif "congestion" in col:
-                    feature_dict[col] = 0.0
-                elif "league_" in col:
-                    feature_dict[col] = 10 if "pos" in col else 0
-                elif "us_" in col:
-                    feature_dict[col] = 1.0 if "xg" in col else 0.0
-                else:
-                    feature_dict[col] = 0.0
+        Until 2026-12-04 an input the row lacked took a "sensible default"
+        (form points 5.0, stadium capacity 30,000, rest days 7, league position
+        10) where the trainer had written 0.0 into the same blank: Frosinone,
+        with no stadium on file, was trained at capacity 0 and served at 30,000.
+        """
+        if not hasattr(self, "_blank_fills"):
+            from ml.data import impute_by_name
 
-        # Create DataFrame in one go (avoids fragmentation)
-        # CRITICAL: CatBoost validates column order against training feature names.
-        # We must return columns in EXACTLY self.feature_names order.
-        X = pd.DataFrame([feature_dict])
-        X = X[self.feature_names]  # Force exact column order
-        return X.fillna(0)
+            self._blank_fills = trained_blank_fills(self.feature_names, impute=impute_by_name)
+        X = fill_blanks_as_trained(features, self.feature_names, self._blank_fills)
+        return X.fillna(0)  # the trainer's own last step
 
     def _poisson_win_prob(self, home_xg: float, away_xg: float, max_goals: int = 10) -> Dict[str, float]:
         """Calculate win probabilities from expected goals using calibrated Poisson.
@@ -477,29 +471,29 @@ class DrawDetector:
             log.debug("Failed to load draw detector: %s", e)
             return False
 
+    def _prepare_features(self, features: pd.DataFrame) -> pd.DataFrame:
+        """The detector's inputs in training order: the trainer's definition, not a copy of it."""
+        from ml.draw_specialist import draw_detector_features
+
+        features = draw_detector_features(features)
+        missing = [f for f in self.feature_names if f not in features.columns]
+        if missing:
+            # NaN, never 0.0: a zero is a measurement the row does not hold.
+            log.warning(
+                "Draw detector: %d input(s) absent from the served row (%s) — read as missing",
+                len(missing),
+                ", ".join(missing[:5]),
+            )
+            features = pd.concat([features, pd.DataFrame(np.nan, index=features.index, columns=missing)], axis=1)
+        return features[self.feature_names]
+
     def predict_draw_prob(self, features: pd.DataFrame) -> float:
         """Predict calibrated draw probability."""
         if not self.loaded:
             return None
 
         try:
-            # The detector's own inputs: the trainer's definition, not a copy of it.
-            from ml.draw_specialist import draw_detector_features
-
-            features = draw_detector_features(features)
-
-            missing = [f for f in self.feature_names if f not in features.columns]
-            if missing:
-                # NaN, never 0.0: a zero is a measurement the row does not hold.
-                log.warning(
-                    "Draw detector: %d input(s) absent from the served row (%s) — read as missing",
-                    len(missing),
-                    ", ".join(missing[:5]),
-                )
-                features = pd.concat([features, pd.DataFrame(np.nan, index=features.index, columns=missing)], axis=1)
-            X = features[self.feature_names]
-
-            raw_prob = self.model.predict_proba(X)[0][1]
+            raw_prob = self.model.predict_proba(self._prepare_features(features))[0][1]
 
             if self.calibrator is not None:
                 cal_prob = float(self.calibrator.predict([raw_prob])[0])
@@ -938,46 +932,6 @@ class MLClassifier:
             log.error("Failed to load %s ML classifier: %s", self.league, e)
             return False
 
-    def _get_training_means(self) -> dict:
-        """Get training-set feature means for neutral imputation.
-
-        Uses features.parquet (the same data used for training) to compute
-        column means. Cached after first call.
-        """
-        if hasattr(self, "_train_means_cache"):
-            return self._train_means_cache
-
-        self._train_means_cache = {}
-        try:
-            features_path = Path(__file__).parent.parent.parent / "data" / "features" / "features.parquet"
-            if features_path.exists() and self.feature_names:
-                import pandas as _pd
-                import pyarrow.parquet as _pq
-
-                # Get available columns from parquet schema (no data read)
-                schema = _pq.read_schema(features_path)
-                available_cols = set(schema.names)
-                cols_to_read = [c for c in self.feature_names if c in available_cols]
-                if "season" in available_cols:
-                    cols_to_read.append("season")
-                cols_to_read = list(set(cols_to_read))
-                df = _pd.read_parquet(features_path, columns=cols_to_read)
-                # Exclude current season to avoid test leakage
-                if "season" in df.columns:
-                    seasons = sorted(df["season"].dropna().unique())
-                    if len(seasons) > 1:
-                        df = df[df["season"] != seasons[-1]]
-                for col in self.feature_names:
-                    if col in df.columns:
-                        val = df[col].median()  # median is more robust than mean
-                        if _pd.notna(val):
-                            self._train_means_cache[col] = float(val)
-                log.info("ML classifier: loaded %d training medians for imputation", len(self._train_means_cache))
-        except Exception as e:
-            log.warning("Failed to load training means: %s", e)
-
-        return self._train_means_cache
-
     def predict(self, features: pd.DataFrame) -> Dict[str, float]:
         """Predict win probabilities."""
         if not self.loaded:
@@ -1051,51 +1005,23 @@ class MLClassifier:
         features["_has_shot_data"] = int(bool(shot_cols) and not features[shot_cols].isna().all(axis=1).all())
         features["_has_odds"] = int(bool(odds_cols) and not features[odds_cols].isna().all(axis=1).all())
 
-        available = [f for f in self.feature_names if f in features.columns]
-        missing = [f for f in self.feature_names if f not in features.columns]
-
-        if missing:
-            log.warning(
-                "ML classifier: %d/%d features missing, filling with defaults: %s",
-                len(missing),
-                len(self.feature_names),
-                missing[:10] if len(missing) <= 10 else f"{missing[:5]}... ({len(missing)} total)",
-            )
-
-        X = features[available].copy()
-
-        # Fill missing with appropriate defaults — use training means, not 0.0.
-        # 0.0 is an extreme outlier for features like attack_strength (mean ~1.0),
-        # roll_5_goals_scored (mean ~1.3), etc. Using training means is neutral.
-        train_means = self._get_training_means()
-        for col in missing:
-            if "h2h_" in col:
-                if "rate" in col:
-                    X[col] = 1 / 3  # Uninformative prior
-                else:
-                    X[col] = 0
-            elif "elo" in col:
-                X[col] = 1500
-            else:
-                X[col] = train_means.get(col, 0.0)
-
-        # Count NaN-filled features in available columns (already in df but NaN)
-        nan_count = X.isna().sum().sum()
-        if nan_count > 0:
-            nan_cols = X.columns[X.isna().any()].tolist()
+        # A blank (an input the row lacks, or holds as NaN) is served as the
+        # number the trainer wrote into one. Until 2026-12-04 it was the
+        # frame's median, whatever the trainer had done: a rolling stat with no
+        # history was 0.0 in training and the league median here.
+        if not hasattr(self, "_blank_fills"):
+            self._blank_fills = trained_blank_fills(self.feature_names)
+        blank = [f for f in self.feature_names if f not in features.columns or features[f].isna().any()]
+        if blank:
             log.info(
-                "ML classifier: %d NaN values in %d columns, filling with %d training means",
-                nan_count,
-                len(nan_cols),
-                len(train_means),
+                "ML classifier: %d/%d inputs blank on the row, filled as trained: %s",
+                len(blank),
+                len(self.feature_names),
+                blank[:10] if len(blank) <= 10 else f"{blank[:5]}... ({len(blank)} total)",
             )
-
-        X = X[self.feature_names]
-        # Fill remaining NaN with training means (not 0.0)
-        for col in X.columns:
-            if X[col].isna().any():
-                X[col] = X[col].fillna(train_means.get(col, 0.0))
-        return X
+        X = fill_blanks_as_trained(features, self.feature_names, self._blank_fills)
+        # an input the frame does not hold either (an engine-made flag): nothing was trained on its blank
+        return X.fillna(0.0)
 
     def _get_train_quantiles(self) -> dict:
         """Per-feature [q0.005, q0.995] training bands, persisted next to the
@@ -1355,6 +1281,35 @@ class PlayerXGPredictor:
 # =============================================================================
 
 
+class _PipelineRow(dict):
+    """A fixture's feature row in which the pipeline's values cannot be replaced.
+
+    The pipeline-built row is the row the models were trained on. The rest of
+    ``build_match_features`` was written for the team cache and assigns freely:
+    its own Elo (current_form.json, a second implementation), its own
+    head-to-head, its own five-match form. Measured 2026-12-04 on the 19 served
+    fixtures, that put elo_diff -251.0 where the frame says -262.9 on 19 of 19,
+    ten meetings where the frame counts seven on 15, another form on 7. Putting
+    the pipeline's values back at the end was not enough: every formula in
+    between had already read the replaced ones to fill the keys the row lacks.
+    So an assignment to a key the pipeline row holds does nothing, and a key it
+    does not hold can still be added.
+    """
+
+    def __init__(self, underneath: Dict, pipeline: Dict):
+        super().__init__(underneath)
+        super().update(pipeline)
+        self._pipeline = frozenset(pipeline)
+
+    def __setitem__(self, key, value):
+        if key not in self._pipeline:
+            super().__setitem__(key, value)
+
+    def update(self, other=(), **kwargs):
+        for key, value in dict(other, **kwargs).items():
+            self[key] = value
+
+
 class FeatureBuilder:
     """Build features for upcoming matches from historical data."""
 
@@ -1412,6 +1367,7 @@ class FeatureBuilder:
                 log.info("No pre-built upcoming feature rows at %s — cache fallback", path.name)
                 return
             rows = pd.read_parquet(path)
+            self._prebuilt_numeric = frozenset(c for c in rows.columns if rows[c].dtype.kind in "fiub")
             for _, r in rows.iterrows():
                 key = (str(r["home_team"]), str(r["away_team"]), str(pd.Timestamp(r["match_date"]).date()))
                 self._prebuilt[key] = r
@@ -1466,6 +1422,30 @@ class FeatureBuilder:
                 continue  # identity strings, NaN -> engine fillers / model imputation
             out[k] = float(v)
         return out
+
+    def _prebuilt_blanks(self, home_team: str, away_team: str, match_date) -> set:
+        """The inputs the pipeline row holds blank for this fixture.
+
+        A blank there is "not known for this match" (no earlier meeting, a club
+        with no stadium on file, a manager not yet identified), and it is what
+        the models were trained on for such a match. The engine may not put a
+        number of its own in its place: the latest played match's value, a
+        neutral default.
+        """
+        if not getattr(self, "_prebuilt", None) or match_date is None:
+            return set()
+        try:
+            key = (str(home_team), str(away_team), str(pd.Timestamp(match_date).date()))
+        except (ValueError, TypeError):
+            return set()
+        row = self._prebuilt.get(key)
+        if row is None:
+            return set()
+        numeric = getattr(self, "_prebuilt_numeric", frozenset())
+        return {
+            k for k, v in row.items()
+            if k in numeric and k not in self._PREBUILT_SKIP and k not in self._EXCLUDE_FROM_CACHE and pd.isna(v)
+        }
 
     def _load_standings(self) -> dict:
         """Load fresh standings for the current league (cached per instance)."""
@@ -1630,7 +1610,7 @@ class FeatureBuilder:
         prebuilt = self._prebuilt_row(home_team, away_team, match_date)
         self.last_feature_source = "pipeline" if prebuilt is not None else "cache"
         if prebuilt is not None:
-            features.update(prebuilt)
+            features = _PipelineRow(features, prebuilt)
             home_cache, away_cache = {}, {}
         else:
             home_cache = self.team_features.get(f"{home_team}_home", {})
@@ -2027,17 +2007,15 @@ class FeatureBuilder:
         else:
             features.update(_inter)
 
-        # The pipeline's row is the row the models were trained on. Everything
-        # above may fill what it lacks; nothing above may replace a value it
-        # has. Measured 2026-12-04 on the 19 served fixtures: this function
-        # handed the models its own Elo (current_form.json, a second
-        # implementation: elo_diff -262.9 became -251.0) on 19 of 19, its own
-        # head-to-head (ten meetings where the frame counts seven) on 15 and
-        # its own five-match form on 7, in place of the pipeline's values.
+        # A pipeline row's values were never replaceable above (_PipelineRow).
+        # What it holds BLANK stays blank too: whatever was computed in its
+        # place is dropped, and each model reads the absence the way its
+        # trainer filled a blank.
         if prebuilt is not None:
-            features.update(prebuilt)
+            for _k in self._prebuilt_blanks(home_team, away_team, match_date):
+                features.pop(_k, None)
 
-        return pd.DataFrame([features])
+        return pd.DataFrame([dict(features)])
 
     def _league_context(self) -> Dict:
         """League/matchweek expanding-average context from played history.
@@ -2541,6 +2519,7 @@ class OverUnderPredictor:
     def __init__(self):
         self.models: Dict[float, Any] = {}  # line -> CatBoostClassifier
         self.feature_names: Dict[float, list] = {}  # line -> feature list
+        self._blank_fills: Dict[float, Dict[str, float]] = {}  # line -> what a blank input is served as
         self.loaded = False
 
     def load_models(self) -> bool:
@@ -2584,27 +2563,29 @@ class OverUnderPredictor:
             log.warning("CatBoost not installed — O/U ML predictor unavailable")
             return False
 
+    def _prepare_features(self, features: pd.DataFrame, line: float) -> pd.DataFrame:
+        """The line's inputs in training order, blanks filled the way its trainer filled them.
+
+        A blank is served as ``DataLoader``'s own fill (0.0 for a rolling stat,
+        a season's median for a squad value); it used to be 0.0 when the row
+        lacked the input and the bare NaN when it held it blank.
+        """
+        feat_names = self.feature_names[line]
+        if line not in self._blank_fills:
+            self._blank_fills[line] = trained_blank_fills(feat_names)
+        X = fill_blanks_as_trained(features, feat_names, self._blank_fills[line])
+        unknown = [f for f in feat_names if f not in features.columns and f not in self._blank_fills[line]]
+        if unknown:
+            X[unknown] = X[unknown].fillna(0.0)  # an input neither the row nor the frame holds
+        return X
+
     def predict(self, features: pd.DataFrame, line: float = 2.5) -> Optional[float]:
         """Return P(over line) or None if model unavailable."""
         if not self.loaded or line not in self.models:
             return None
 
         try:
-            model = self.models[line]
-            feat_names = self.feature_names[line]
-
-            available = [f for f in feat_names if f in features.columns]
-            missing = [f for f in feat_names if f not in features.columns]
-
-            X = features[available].copy()
-            if missing:
-                missing_df = pd.DataFrame(0.0, index=X.index, columns=missing)
-                X = pd.concat([X, missing_df], axis=1)
-
-            # Ensure column order matches training
-            X = X[feat_names]
-
-            proba = model.predict_proba(X)
+            proba = self.models[line].predict_proba(self._prepare_features(features, line))
             return float(proba[0][1])  # P(over)
 
         except Exception as e:

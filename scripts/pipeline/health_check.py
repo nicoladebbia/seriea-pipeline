@@ -1763,20 +1763,43 @@ def check_served_vs_trained(models: Dict[str, Path] | None = None, feature_names
     serves, and an engine replacing the frame's Elo and head-to-head with its
     own. A fill-rate check sees none of them: every one was a filled column.
 
-    Only rows served on the match's own day are compared (an older row lacks
-    results the frame legitimately has; those are counted as ``stale_rows``).
+    Only rows built on the same results are compared: a row served before an
+    earlier result had landed (a build the evening before, an ingest ESPN
+    refused) legitimately lacks it, and would name the league table as skew.
+    ``known_results`` on the served row is the number of played matches dated
+    before the match's day when the row was built; the frame gives the same
+    count now. Rows that knew fewer are counted as ``served_early``, rows
+    archived before the count existed as ``uncounted``; neither is compared.
     Inputs that differ on SERVED_TRAINED_SHARE of at least
     SERVED_TRAINED_MIN_MATCHES matches are named per model.
+
+    Fixture rows being served with no archive beside them, or an archive older
+    than the served file, is a WARNING: the comparison is not being fed.
     """
     import numpy as np
     import pandas as pd
     import pyarrow.parquet as pq
 
     served_path = DATA_DIR / "features" / "served_rows_serie_a.parquet"
+    upcoming_path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
     train_path = DATA_DIR / "features" / "features_serie_a.parquet"
-    if not served_path.exists() or not train_path.exists():
-        return {"status": "OK", "detail": "no served rows kept yet (the next daily build starts the record)",
+    if not train_path.exists() or not (served_path.exists() or upcoming_path.exists()):
+        return {"status": "OK", "detail": "no fixture rows built yet, nothing served to compare",
                 "models": {}, "matches": 0}
+    try:
+        last_served = pd.to_datetime(
+            pd.read_parquet(upcoming_path, columns=["built_at"])["built_at"], utc=True).max() if upcoming_path.exists() else None
+        last_kept = pd.to_datetime(
+            pd.read_parquet(served_path, columns=["built_at"])["built_at"], utc=True).max() if served_path.exists() else None
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"served-vs-trained check failed: {type(e).__name__}: {e}",
+                "models": {}, "matches": 0}
+    if last_served is not None and (last_kept is None or last_kept < last_served):
+        return {"status": "WARNING", "models": {}, "matches": 0,
+                "detail": "fixture rows are being served but not kept for comparison "
+                          f"(served {last_served:%Y-%m-%d %H:%M}Z, kept "
+                          f"{'never' if last_kept is None else format(last_kept, '%Y-%m-%d %H:%M') + 'Z'}) — "
+                          "features.build.archive_served_rows is failing; see the build log"}
     if feature_names is None:
         def feature_names(path: Path) -> list:
             from catboost import CatBoost
@@ -1790,19 +1813,25 @@ def check_served_vs_trained(models: Dict[str, Path] | None = None, feature_names
         served_cols = set(pq.read_schema(served_path).names)
         train_cols = set(pq.read_schema(train_path).names)
         shared = [c for c in wanted if c in served_cols and c in train_cols]
-        served = pd.read_parquet(served_path, columns=["match_id", "match_date", "built_at", *shared])
-        train = pd.read_parquet(train_path, columns=["match_id", "home_score", *shared])
+        from features.build import results_known_before
+
+        counted = "known_results" in served_cols
+        served = pd.read_parquet(
+            served_path, columns=["match_id", "match_date", *(["known_results"] if counted else []), *shared])
+        train = pd.read_parquet(train_path, columns=["match_id", "match_date", "home_score", *shared])
         train = train[train["home_score"].notna()].drop_duplicates("match_id").set_index("match_id")
         served = served[served["match_id"].isin(train.index)].drop_duplicates("match_id", keep="last")
-        built = pd.to_datetime(served["built_at"], errors="coerce", utc=True).dt.tz_localize(None).dt.normalize()
-        fresh = built >= pd.to_datetime(served["match_date"], errors="coerce").dt.normalize()
-        stale_rows = int((~fresh).sum())
-        served = served[fresh].set_index("match_id")
+        knew = pd.to_numeric(served["known_results"], errors="coerce") if counted else pd.Series(np.nan, index=served.index)
+        knows = results_known_before(served["match_date"], train["match_date"])
+        same = (knew == knows).to_numpy()
+        uncounted, served_early = int(knew.isna().sum()), int((knew.notna() & ~same).sum())
+        served = served[same].set_index("match_id")
         n = len(served)
+        left_out = f"{served_early} served before an earlier result had landed, {uncounted} kept before results were counted"
         if n < SERVED_TRAINED_MIN_MATCHES:
-            return {"status": "OK", "models": {}, "matches": n, "stale_rows": stale_rows,
-                    "detail": f"{n} played match(es) with a same-day served row, {SERVED_TRAINED_MIN_MATCHES} needed "
-                              f"({stale_rows} served before their match day, not compared)"}
+            return {"status": "OK", "models": {}, "matches": n, "served_early": served_early, "uncounted": uncounted,
+                    "detail": f"{n} played match(es) served on the results they are trained on, "
+                              f"{SERVED_TRAINED_MIN_MATCHES} needed ({left_out}; not compared)"}
         trained = train.reindex(served.index)
         differs: Dict[str, int] = {}
         for col in shared:
@@ -1820,14 +1849,148 @@ def check_served_vs_trained(models: Dict[str, Path] | None = None, feature_names
     if per_model:
         parts = [f"{name}: {len(cols)} ({', '.join(f'{c} {differs[c]}/{n}' for c in cols[:4])}"
                  f"{' ...' if len(cols) > 4 else ''})" for name, cols in per_model.items()]
-        return {"status": "WARNING", "models": per_model, "matches": n, "stale_rows": stale_rows,
-                "differs": differs,
+        return {"status": "WARNING", "models": per_model, "matches": n, "served_early": served_early,
+                "uncounted": uncounted, "differs": differs,
                 "detail": f"model inputs served as one value and trained on another, on {n} played matches — "
                           + "; ".join(parts)
                           + " — the input reads something the fixture row cannot know, or the two rows are built differently"}
-    return {"status": "OK", "models": {}, "matches": n, "stale_rows": stale_rows,
+    return {"status": "OK", "models": {}, "matches": n, "served_early": served_early, "uncounted": uncounted,
             "detail": f"{n} played matches were served the rows they are trained on ({len(shared)} inputs of "
-                      f"{len(lists)} model(s); {stale_rows} served before their match day, not compared)"}
+                      f"{len(lists)} model(s); {left_out}; not compared)"}
+
+
+def _measure_engine_row_parity() -> Dict:
+    """Every served fixture through the real predictors, next to the trainers' own rows.
+
+    Engine side: ``FeatureBuilder.build_match_features`` and each predictor's
+    ``_prepare_features`` (the matrix its model is actually fed). Trainer side:
+    the pipeline rows appended to the training frame and run through the
+    function that built each model's training matrix. Writes nothing.
+    """
+    import numpy as np
+    import pandas as pd
+
+    from features.build import get_ml_feature_columns
+    from ml import data as mld
+    from ml.draw_specialist import draw_detector_features
+    from scripts.prediction import ensemble_prediction_engine as eng
+    from scripts.utils.json_utils import load_json_safe
+
+    served = pd.read_parquet(DATA_DIR / "features" / "upcoming_features_serie_a.parquet")
+    n = len(served)
+    if not n:
+        return {"fixtures": 0, "models": {}}
+    frame = pd.read_parquet(DATA_DIR / "features" / "features_serie_a.parquet")
+    both = pd.concat([frame, served.drop(columns=["built_at"], errors="ignore")], ignore_index=True)
+
+    builder = eng.FeatureBuilder(league="serie_a")
+    if not builder.load_historical():
+        raise RuntimeError("the engine could not load the feature frame")
+    form = load_json_safe(DATA_DIR / "upcoming" / "current_form.json") or None
+    rows = []
+    for fixture in served.itertuples():
+        row = builder.build_match_features(fixture.home_team, fixture.away_team, form_data=form,
+                                           match_date=fixture.match_date)
+        if row is None or builder.last_feature_source != "pipeline":
+            raise RuntimeError(f"{fixture.home_team} v {fixture.away_team} was not served from its pipeline row")
+        rows.append(row)
+
+    fed: Dict[str, Tuple[list, list]] = {}       # model -> (its inputs, the matrix it is fed per fixture)
+    over_under = eng.OverUnderPredictor()
+    over_under.load_models()
+    for line in sorted(over_under.models):
+        names = list(over_under.feature_names[line])
+        fed[f"ou_{str(line).replace('.', '_')}"] = (names, [over_under._prepare_features(r, line) for r in rows])
+    classifier = eng.MLClassifier()
+    if classifier.load_model():
+        fed["catboost_no_odds"] = (list(classifier.feature_names), [classifier._prepare_features(r) for r in rows])
+    xg = eng.XGPredictor()
+    if xg.load_models():
+        fed["xg"] = (list(xg.feature_names), [xg._prepare_features(r) for r in rows])
+    draw = eng.DrawDetector()
+    if draw.load_model():
+        fed["draw_detector"] = (list(draw.feature_names), [draw._prepare_features(r) for r in rows])
+
+    def tail(df: "pd.DataFrame", names: list) -> "pd.DataFrame":
+        return df.tail(n).reset_index(drop=True).reindex(columns=names)
+
+    loader_inputs = [c for name in fed if name.startswith(("ou_", "catboost")) for c in fed[name][0]]
+    mld._add_availability_flags(both, get_ml_feature_columns(both))
+    by_loader = mld._smart_impute(both, [c for c in dict.fromkeys(loader_inputs) if c in both.columns])
+    trained: Dict[str, "pd.DataFrame"] = {}
+    for name, (names, _) in fed.items():
+        if name == "xg":
+            present = [c for c in names if c in both.columns]
+            trained[name] = tail(mld.impute_by_name(both, present), names).fillna(0)
+        elif name == "draw_detector":
+            trained[name] = tail(draw_detector_features(both.tail(n)), names)
+        else:
+            trained[name] = tail(by_loader, names)
+
+    models: Dict[str, Dict] = {}
+    for name, (names, matrices) in fed.items():
+        engine_side = np.vstack([m[names].to_numpy(dtype=float) for m in matrices])
+        trainer_side = trained[name].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+        same = (np.isnan(engine_side) & np.isnan(trainer_side)) | np.isclose(engine_side, trainer_side,
+                                                                              rtol=1e-6, atol=1e-9)
+        off = (~same).sum(axis=0)
+        models[name] = {"inputs": len(names), "differ": {c: int(k) for c, k in zip(names, off) if k}}
+    return {"fixtures": n, "models": models}
+
+
+def check_engine_row_parity(measure=None) -> Dict:
+    """Is each model fed, on every served fixture, the inputs its own trainer would build?
+
+    ``check_served_vs_trained`` compares the pipeline's fixture row with the
+    training row once the match is played. This is the other half: what the
+    engine does to that row on the way to the models. Three of the four skews
+    found by hand on 2026-12-04 lived there: the engine putting its own Elo,
+    head-to-head and form over the pipeline's; a blank served as the frame's
+    median, as 0.0 or as 30,000 where the trainer had written something else.
+
+    The measurement runs every fixture through the real predictors (about half
+    a minute), so it is taken once per build: its result is kept in
+    data/monitoring/engine_row_parity.json under the signature of the served
+    file, the frame, the form file, the models and the code, and re-taken when
+    any of them changes. A measurement that fails is a WARNING and is not kept.
+    """
+    import hashlib
+
+    from config.settings import atomic_write_json
+    from scripts.utils.json_utils import load_json_safe
+
+    served = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+    frame = DATA_DIR / "features" / "features_serie_a.parquet"
+    if not served.exists() or not frame.exists():
+        return {"status": "OK", "detail": "no fixture rows built yet", "models": {}, "fixtures": 0}
+    root = Path(__file__).resolve().parents[2]
+    watched = [served, frame, DATA_DIR / "upcoming" / "current_form.json", *_active_models().values(),
+               root / "scripts" / "prediction" / "ensemble_prediction_engine.py", root / "ml" / "data.py",
+               root / "ml" / "draw_specialist.py"]
+    stamps = [f"{path}:{path.stat().st_mtime_ns}:{path.stat().st_size}" if path.exists() else f"{path}:absent"
+              for path in watched]
+    key = hashlib.md5("|".join(stamps).encode()).hexdigest()
+    state_path = DATA_DIR / "monitoring" / "engine_row_parity.json"
+    state = load_json_safe(state_path) or {}
+    if state.get("key") != key:
+        try:
+            measured = (measure or _measure_engine_row_parity)()
+        except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+            return {"status": "WARNING", "detail": f"engine-row check failed: {type(e).__name__}: {e}",
+                    "models": {}, "fixtures": 0}
+        state = {"key": key, "measured_at": now_utc().isoformat(timespec="seconds"), **measured}
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(state_path, state)
+    n = int(state.get("fixtures") or 0)
+    differ = {name: m["differ"] for name, m in (state.get("models") or {}).items() if m.get("differ")}
+    if differ:
+        parts = [f"{name}: {len(cols)} ({', '.join(f'{c} {k}/{n}' for c, k in list(cols.items())[:4])}"
+                 f"{' ...' if len(cols) > 4 else ''})" for name, cols in differ.items()]
+        return {"status": "WARNING", "models": differ, "fixtures": n,
+                "detail": f"models fed something other than their trainer's row, on {n} served fixtures — "
+                          + "; ".join(parts) + " — the engine replaced a pipeline value or filled a blank its own way"}
+    return {"status": "OK", "models": {}, "fixtures": n,
+            "detail": f"{len(state.get('models') or {})} model(s) are fed their trainers' rows on {n} served fixtures"}
 
 
 def check_preseason_coverage() -> Dict:
@@ -1969,6 +2132,7 @@ def run_health_check() -> Dict:
         "feature_model_alignment": check_feature_model_alignment(),
         "served_inputs": check_served_inputs(),
         "served_vs_trained": check_served_vs_trained(),
+        "engine_row_parity": check_engine_row_parity(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
         "calibration_drift": check_calibration_drift(),
@@ -2107,6 +2271,10 @@ def run_health_check() -> Dict:
     st = result.get("served_vs_trained", {})
     if st.get("status") == "WARNING":
         issues.append(("WARNING", f"Served vs trained: {st.get('detail')}"))
+
+    parity = result.get("engine_row_parity", {})
+    if parity.get("status") == "WARNING":
+        issues.append(("WARNING", f"Engine row: {parity.get('detail')}"))
 
     # Data quality issues
     dq = result.get("data_quality", {})

@@ -45,6 +45,7 @@ from config.settings import DATA_DIR, MODELS_DIR, atomic_write_json
 from features.build import get_ml_feature_columns
 from ml.config import LABEL_MAP, ODDS_COLUMN_PATTERNS
 from ml.data import _is_odds_feature
+from ml.data import impute_by_name as smart_impute  # one definition: serving fills a blank the same way
 from ml.feature_selection import correlation_pruning, identify_odds_columns, unserved_columns
 from ml.poisson import poisson_win_prob
 
@@ -300,24 +301,6 @@ def evaluate_high_confidence(y_true: List[int], y_pred: List[int],
     y_pred_hc = [y for y, m in zip(y_pred, high_conf_mask) if m]
 
     return accuracy_score(y_true_hc, y_pred_hc)
-
-
-def smart_impute(df: pd.DataFrame, features: List[str]) -> pd.DataFrame:
-    """Impute NaN values with sensible defaults based on feature name."""
-    df = df.copy()
-    for col in features:
-        if df[col].isna().any():
-            if "elo" in col:
-                df[col] = df[col].ffill().fillna(1500.0)
-            elif "h2h_" in col and "rate" in col:
-                df[col] = df[col].fillna(1 / 3)
-            elif "h2h_" in col:
-                df[col] = df[col].fillna(0)
-            elif "_roll_" in col or "streak" in col or "momentum" in col:
-                df[col] = df[col].fillna(0.0)
-            else:
-                df[col] = df[col].fillna(0.0)
-    return df
 
 
 # ===================================================================

@@ -1884,16 +1884,33 @@ def served_rows_path(league: str) -> Path:
     return upcoming_features_path(league).with_name(f"served_rows_{league}.parquet")
 
 
-def archive_served_rows(feats: pd.DataFrame, league: str, now) -> int:
+def results_known_before(match_dates: pd.Series, played_dates: pd.Series) -> np.ndarray:
+    """Per match: how many played matches are dated before its own day.
+
+    That number is what a row "knew" when it was built: the league table, the
+    form and every rolling input of a match count the results dated before its
+    day. Two rows of one match are comparable only when it is the same for both.
+    """
+    played = np.sort(pd.to_datetime(played_dates).dropna().dt.normalize().to_numpy())
+    days = pd.to_datetime(match_dates).dt.normalize().to_numpy()
+    return np.searchsorted(played, days, side="left")
+
+
+def archive_served_rows(feats: pd.DataFrame, league: str, now, played_dates: pd.Series | None = None) -> int:
     """Keep the newest served row of every fixture; returns how many are held.
 
     A fixture is rebuilt every day until it kicks off, so the row that stays is
     the one the models last saw before the match. A row whose match date is
-    more than SERVED_ROWS_KEEP_DAYS old is dropped. Never fails the build.
+    more than SERVED_ROWS_KEEP_DAYS old is dropped. ``known_results`` records
+    how many results the row was built on (``results_known_before``), so the
+    comparison with the training row can tell a row served before a result had
+    landed from an input that differs. Never fails the build.
     """
     try:
         path = served_rows_path(league)
         rows = feats.copy()
+        if played_dates is not None:
+            rows["known_results"] = results_known_before(rows["match_date"], played_dates)
         if path.exists():
             held = pd.read_parquet(path)
             rows = pd.concat([held[~held["match_id"].isin(set(rows["match_id"]))], rows], ignore_index=True)
@@ -1950,7 +1967,8 @@ def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10, now=None) 
         except Exception:
             log.exception("upcoming features: %s forecast weather failed", league)
         try:
-            feats = build_upcoming_features(fx, league=league)
+            historical = _load_historical_matches(league)
+            feats = build_upcoming_features(fx, league=league, historical=historical)
         except Exception:
             log.exception("upcoming features: %s build failed", league)
             continue
@@ -1964,7 +1982,8 @@ def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10, now=None) 
         feats.to_parquet(tmp, index=False)
         tmp.replace(out)
         written[league] = len(feats)
-        held = archive_served_rows(feats, league, now)
+        played = historical.loc[historical["home_score"].notna(), "match_date"]
+        held = archive_served_rows(feats, league, now, played_dates=played)
         log.info("upcoming features: wrote %d %s rows -> %s (%d served rows held for comparison)",
                  len(feats), league, out.name, held)
     return written

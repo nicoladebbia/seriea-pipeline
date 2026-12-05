@@ -275,20 +275,44 @@ def test_a_failed_archive_never_fails_the_build(monkeypatch, tmp_path):
     assert fb.archive_served_rows(rows, "serie_a", pd.Timestamp("2026-12-05T08:00:00Z")) == 0
 
 
-def _served_and_trained(tmp_path, capacity_served, capacity_trained, built="2026-11-21T08:00:00+00:00", n=6):
+def test_the_archive_records_how_many_results_each_row_was_built_on(monkeypatch, tmp_path):
+    from features import build as fb
+
+    monkeypatch.setattr(fb, "upcoming_features_path", lambda league: tmp_path / f"upcoming_features_{league}.parquet")
+    played = pd.Series(pd.to_datetime(["2026-11-29", "2026-11-30", "2026-12-04", "2026-12-05", None]))
+    rows = _served(["a", "b", "c"], ["2026-12-05", "2026-12-06", "2026-11-29"], "2026-12-05T08:00:00+00:00", elo_diff=[1.0, 2.0, 3.0])
+
+    assert list(fb.results_known_before(rows["match_date"], played)) == [3, 4, 0]   # the match's own day is not known
+    fb.archive_served_rows(rows, "serie_a", pd.Timestamp("2026-12-05T08:00:00Z"), played_dates=played)
+    held = pd.read_parquet(fb.served_rows_path("serie_a")).set_index("match_id")
+    assert held["known_results"].to_dict() == {"a": 3, "b": 4, "c": 0}
+
+
+EARLIER = 4          # played matches dated before the compared matchday in _served_and_trained
+
+
+def _served_and_trained(tmp_path, capacity_served, capacity_trained, knew=EARLIER, n=6):
+    """n matches of 2026-11-21, served and since played; EARLIER results dated before them."""
     features = tmp_path / "features"
     features.mkdir(parents=True, exist_ok=True)
     ids = [f"2026-11-21_H{i}_A{i}" for i in range(n)]
-    _served(
-        ids, ["2026-11-21"] * n, built,
+    served = _served(
+        ids, ["2026-11-21"] * n, "2026-11-21T08:00:00+00:00",
         elo_diff=np.arange(n, dtype=float), capacity_ratio=capacity_served,
         weather_rain_sum=[0.0] * n, home_league_pos=[np.nan] + [3.0] * (n - 1),
-    ).to_parquet(features / "served_rows_serie_a.parquet")
+    )
+    if knew is not None:
+        served["known_results"] = knew
+    served.to_parquet(features / "served_rows_serie_a.parquet")
+    before = [f"2026-11-14_P{i}_Q{i}" for i in range(EARLIER)]
     pd.DataFrame({
-        "match_id": [*ids, "2026-11-28_X_Y"], "home_score": [1.0] * n + [np.nan],
-        "elo_diff": [*np.arange(n, dtype=float), 9.0], "capacity_ratio": [*capacity_trained, 0.0],
-        "weather_rain_sum": [4.2] * (n + 1),                   # the measured day, not the forecast
-        "home_league_pos": [np.nan] + [3.0] * n,
+        "match_id": [*before, *ids, "2026-11-28_X_Y"],
+        "match_date": pd.to_datetime(["2026-11-14"] * EARLIER + ["2026-11-21"] * n + ["2026-11-28"]),
+        "home_score": [2.0] * EARLIER + [1.0] * n + [np.nan],
+        "elo_diff": [0.0] * EARLIER + [*np.arange(n, dtype=float), 9.0],
+        "capacity_ratio": [0.5] * EARLIER + [*capacity_trained, 0.0],
+        "weather_rain_sum": [4.2] * (EARLIER + n + 1),                   # the measured day, not the forecast
+        "home_league_pos": [5.0] * EARLIER + [np.nan] + [3.0] * n,
     }).to_parquet(features / "features_serie_a.parquet")
 
 
@@ -335,17 +359,55 @@ def test_rows_that_agree_pass_and_too_few_matches_say_so(monkeypatch, tmp_path):
     assert few["status"] == "OK" and few["matches"] == 3 and "5 needed" in few["detail"]
 
 
-def test_a_row_served_before_the_match_day_is_counted_not_compared(monkeypatch, tmp_path):
-    """Yesterday's row lacks results the frame rightly has: a late build, not a leaking input."""
+def test_a_row_built_before_an_earlier_result_landed_is_counted_not_compared(monkeypatch, tmp_path):
+    """Built the evening before, or on a day ESPN refused the ingest: the row lacks a
+    result the frame rightly has. That is a late build, not a leaking input, and no
+    calendar can tell (a build at 21:56 in New York is already match day in Rome)."""
     from scripts.pipeline import health_check as hc
 
-    _served_and_trained(tmp_path, [0.0] * 6, [0.8] * 6, built="2026-11-19T08:00:00+00:00")
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
     (tmp_path / "ou.cbm").write_bytes(b"x")
+    models, names = {"ou_2_5": tmp_path / "ou.cbm"}, (lambda path: ["capacity_ratio"])
 
-    result = hc.check_served_vs_trained({"ou_2_5": tmp_path / "ou.cbm"}, feature_names=lambda path: ["capacity_ratio"])
+    _served_and_trained(tmp_path, [0.0] * 6, [0.8] * 6, knew=EARLIER - 1)
+    early = hc.check_served_vs_trained(models, feature_names=names)
+    assert early["status"] == "OK" and early["matches"] == 0 and early["served_early"] == 6
+    assert "6 served before an earlier result had landed" in early["detail"]
 
-    assert result["status"] == "OK" and result["matches"] == 0 and result["stale_rows"] == 6
+    # rows kept before the count existed say nothing about what they knew
+    _served_and_trained(tmp_path, [0.0] * 6, [0.8] * 6, knew=None)
+    old = hc.check_served_vs_trained(models, feature_names=names)
+    assert old["status"] == "OK" and old["matches"] == 0 and old["uncounted"] == 6
+
+    # the same rows, built on the results the frame has: now the difference is a finding
+    _served_and_trained(tmp_path, [0.0] * 6, [0.8] * 6)
+    assert hc.check_served_vs_trained(models, feature_names=names)["status"] == "WARNING"
+
+
+def test_fixtures_served_but_not_kept_is_a_warning(monkeypatch, tmp_path):
+    """archive_served_rows never fails the build; a comparison nobody feeds must not read as a pass."""
+    from scripts.pipeline import health_check as hc
+
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    (tmp_path / "ou.cbm").write_bytes(b"x")
+    models, names = {"ou_2_5": tmp_path / "ou.cbm"}, (lambda path: ["capacity_ratio"])
+    same = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+    _served_and_trained(tmp_path, same, same)
+    served = tmp_path / "features" / "upcoming_features_serie_a.parquet"
+
+    # the served file is from the build the archive last saw: fed
+    _served(["x"], ["2026-11-28"], "2026-11-21T08:00:00+00:00", elo_diff=[1.0]).to_parquet(served)
+    assert hc.check_served_vs_trained(models, feature_names=names)["status"] == "OK"
+
+    # a newer build was served and the archive did not move
+    _served(["x"], ["2026-11-28"], "2026-11-22T08:00:00+00:00", elo_diff=[1.0]).to_parquet(served)
+    stale = hc.check_served_vs_trained(models, feature_names=names)
+    assert stale["status"] == "WARNING" and "not kept" in stale["detail"] and "2026-11-21" in stale["detail"]
+
+    # no archive at all beside a served file
+    (tmp_path / "features" / "served_rows_serie_a.parquet").unlink()
+    never = hc.check_served_vs_trained(models, feature_names=names)
+    assert never["status"] == "WARNING" and "kept never" in never["detail"]
 
 
 def test_a_check_that_cannot_run_does_not_pass(monkeypatch, tmp_path):
@@ -360,3 +422,182 @@ def test_a_check_that_cannot_run_does_not_pass(monkeypatch, tmp_path):
 
     failed = hc.check_served_vs_trained({"ou_2_5": tmp_path / "ou.cbm"}, feature_names=broken)
     assert failed["status"] == "WARNING" and "unreadable" in failed["detail"]
+
+
+# ---------------------------------------------------------------------------
+# a blank input is served as the number its trainer made of one
+# ---------------------------------------------------------------------------
+
+
+def _blank_frame():
+    """Two seasons; which inputs are ever blank is the point."""
+    return pd.DataFrame({
+        "season": ["2024-2025"] * 4 + ["2025-2026"] * 4,
+        "home_roll_5_goals_scored": [1.0, 2.0, np.nan, 1.5, 0.5, np.nan, 2.5, 3.0],   # rolling, blank at season start
+        "h2h_home_win_rate": [0.5, np.nan, 0.6, 0.2, np.nan, 0.4, 0.9, 0.1],          # no earlier meeting
+        "home_squad_value": [100.0, 200.0, 300.0, np.nan, 500.0, 700.0, 900.0, np.nan],   # a season's median
+        "home_stadium_capacity": [30000.0, 40000.0, np.nan, 50000.0, 60000.0, 20000.0, np.nan, 25000.0],
+        "elo_diff": [-200.0, -50.0, 0.0, 40.0, 60.0, 100.0, 150.0, 300.0],            # never blank
+        "odds_B365H": [2.0, np.nan, 1.8, 2.2, np.nan, 3.0, 1.5, 2.5],                 # a price: left blank
+        "home_team": list("abcdefgh"),
+    })
+
+
+def test_a_blank_takes_the_value_the_loaders_imputer_wrote_into_one():
+    from ml.data import blank_fill_values
+
+    fills = blank_fill_values(_blank_frame(), ["home_roll_5_goals_scored", "h2h_home_win_rate", "home_squad_value",
+                                               "home_stadium_capacity", "elo_diff", "odds_B365H", "home_team", "nowhere"])
+
+    assert fills["home_roll_5_goals_scored"] == 0.0                      # not the 1.75 median serving used
+    assert fills["h2h_home_win_rate"] == pytest.approx(1 / 3)
+    assert fills["home_squad_value"] == 700.0                            # the newest season's median, not all-time 300
+    assert fills["home_stadium_capacity"] == 0.0                         # what a club with no stadium on file was trained at
+    assert fills["elo_diff"] == 50.0                                     # never blank in training: the median says least
+    assert "odds_B365H" not in fills                                     # the imputer leaves a price blank; so does serving
+    assert "home_team" not in fills and "nowhere" not in fills
+
+
+def test_the_xg_regressors_rule_is_their_own_trainers():
+    from ml.data import blank_fill_values, impute_by_name
+
+    frame = _blank_frame().assign(home_elo=[1500.0, np.nan, 1600.0, 1700.0, 1550.0, 1650.0, 1750.0, 1450.0])
+    fills = blank_fill_values(frame, ["home_squad_value", "h2h_home_win_rate", "home_stadium_capacity", "home_elo"],
+                              impute=impute_by_name)
+
+    assert fills["home_squad_value"] == 0.0                              # train_unified knows no season medians
+    assert fills["h2h_home_win_rate"] == pytest.approx(1 / 3)
+    assert fills["home_stadium_capacity"] == 0.0                         # was served as 30,000
+    assert fills["home_elo"] == 1450.0                                   # the trainer forward-fills an Elo
+
+
+def test_an_input_the_row_lacks_and_one_it_holds_blank_are_filled_alike():
+    from scripts.prediction.ensemble_prediction_engine import fill_blanks_as_trained
+
+    names = ["elo_diff", "home_roll_5_goals_scored", "home_squad_value", "odds_B365H"]
+    fills = {"elo_diff": 50.0, "home_roll_5_goals_scored": 0.0, "home_squad_value": 700.0}
+    lacks = pd.DataFrame([{"elo_diff": -120.0, "extra": 1.0}])
+    blank = pd.DataFrame([{"odds_B365H": np.nan, "home_squad_value": np.nan, "home_roll_5_goals_scored": np.nan,
+                           "elo_diff": -120.0}])
+
+    for row in (lacks, blank):
+        X = fill_blanks_as_trained(row, names, fills)
+        assert list(X.columns) == names                                  # training order, whatever the row's
+        assert X.iloc[0, :3].tolist() == [-120.0, 0.0, 700.0]
+        assert np.isnan(X.iloc[0, 3])                                    # no trained fill: stays blank
+
+
+class _Capture:
+    """A model that remembers the matrix it was asked about."""
+
+    def predict_proba(self, X):
+        self.X = X
+        return np.array([[0.4, 0.6]])
+
+
+def test_each_predictor_serves_a_blank_as_its_trainer_filled_it():
+    from scripts.prediction import ensemble_prediction_engine as eng
+
+    row = pd.DataFrame([{"elo_diff": 80.0, "home_stadium_capacity": np.nan}])
+
+    ou = eng.OverUnderPredictor()
+    ou.models[2.5], ou.loaded = _Capture(), True
+    ou.feature_names[2.5] = ["elo_diff", "home_stadium_capacity", "home_squad_value", "engine_made_flag"]
+    ou._blank_fills[2.5] = {"elo_diff": 50.0, "home_stadium_capacity": 0.0, "home_squad_value": 700.0}
+    assert ou.predict(row, 2.5) == 0.6
+    # the row's blank, an input it lacks, and one neither the row nor the frame holds
+    assert ou.models[2.5].X.iloc[0].tolist() == [80.0, 0.0, 700.0, 0.0]
+
+    xg = eng.XGPredictor.__new__(eng.XGPredictor)
+    xg.feature_names = ["home_stadium_capacity", "elo_diff", "home_form_points_5", "nowhere"]
+    xg._blank_fills = {"home_stadium_capacity": 0.0, "home_form_points_5": 7.0}
+    # 30,000 and 5.0 were the "sensible defaults"; the trainer wrote 0.0 into the first blank
+    assert xg._prepare_features(row).iloc[0].tolist() == [0.0, 80.0, 7.0, 0.0]
+
+    clf = eng.MLClassifier.__new__(eng.MLClassifier)
+    clf.feature_names = ["elo_diff", "home_stadium_capacity", "home_roll_5_goals_scored", "_has_odds"]
+    clf._blank_fills = {"home_stadium_capacity": 0.0, "home_roll_5_goals_scored": 0.0}
+    X = clf._prepare_features(row)
+    assert list(X.columns) == clf.feature_names
+    assert X.iloc[0].tolist() == [80.0, 0.0, 0.0, 0.0]                   # the rolling blank is 0.0, not a league median
+
+
+# ---------------------------------------------------------------------------
+# what the engine does to the row on the way to the models
+# ---------------------------------------------------------------------------
+
+
+def _parity_files(tmp_path):
+    features = tmp_path / "features"
+    features.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"home_team": ["Inter"], "away_team": ["Milan"]}).to_parquet(features / "upcoming_features_serie_a.parquet")
+    pd.DataFrame({"home_team": ["Inter"], "away_team": ["Roma"]}).to_parquet(features / "features_serie_a.parquet")
+    return features / "upcoming_features_serie_a.parquet"
+
+
+def test_the_engine_row_is_measured_once_per_build_and_again_when_anything_moves(monkeypatch, tmp_path):
+    from scripts.pipeline import health_check as hc
+
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(hc, "_active_models", lambda: {"ou_2_5": tmp_path / "ou.cbm"})
+    calls = []
+
+    def measure():
+        calls.append(1)
+        return {"fixtures": 19, "models": {"ou_2_5": {"inputs": 45, "differ": {}}, "xg": {"inputs": 124, "differ": {}}}}
+
+    assert hc.check_engine_row_parity(measure)["status"] == "OK" and calls == []      # nothing served yet
+    served = _parity_files(tmp_path)
+
+    first = hc.check_engine_row_parity(measure)
+    assert first["status"] == "OK" and first["fixtures"] == 19 and "2 model(s)" in first["detail"]
+    assert hc.check_engine_row_parity(measure)["status"] == "OK" and len(calls) == 1  # kept, not re-taken every 30 min
+    assert (tmp_path / "monitoring" / "engine_row_parity.json").exists()
+
+    pd.DataFrame({"home_team": ["Inter", "Napoli"], "away_team": ["Milan", "Lecce"]}).to_parquet(served)   # a new build
+    hc.check_engine_row_parity(measure)
+    (tmp_path / "ou.cbm").write_bytes(b"retrained")                                  # a new model
+    hc.check_engine_row_parity(measure)
+    assert len(calls) == 3
+
+
+def test_a_model_fed_something_else_is_named_and_a_failed_measurement_is_not_a_pass(monkeypatch, tmp_path):
+    from scripts.pipeline import health_check as hc
+
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(hc, "_active_models", lambda: {})
+    _parity_files(tmp_path)
+
+    def broken():
+        raise RuntimeError("Inter v Milan was not served from its pipeline row")
+
+    failed = hc.check_engine_row_parity(broken)
+    assert failed["status"] == "WARNING" and "not served from its pipeline row" in failed["detail"]
+    assert not (tmp_path / "monitoring" / "engine_row_parity.json").exists()         # so the next cycle measures again
+
+    skewed = hc.check_engine_row_parity(lambda: {"fixtures": 19, "models": {
+        "catboost_no_odds": {"inputs": 30, "differ": {"elo_diff": 19, "h2h_home_win_rate": 12}},
+        "ou_2_5": {"inputs": 45, "differ": {}},
+    }})
+    assert skewed["status"] == "WARNING" and skewed["models"] == {"catboost_no_odds": {"elo_diff": 19, "h2h_home_win_rate": 12}}
+    assert "elo_diff 19/19" in skewed["detail"] and "ou_2_5" not in skewed["detail"]
+
+
+def test_on_the_files_on_disk_every_model_is_fed_its_trainers_row():
+    """The real engine, the real models, the fixtures being served today. Switching either
+    fix off makes this fail: an overwritable pipeline row moves elo_diff on every fixture,
+    the old blank defaults move home_stadium_capacity and the manager flags."""
+    from config.settings import DATA_DIR, MODELS_DIR
+
+    needed = [DATA_DIR / "features" / "upcoming_features_serie_a.parquet", DATA_DIR / "features" / "features_serie_a.parquet",
+              MODELS_DIR / "universal" / "over_under" / "ou_2_5_catboost_latest.cbm"]
+    if not all(path.exists() for path in needed):
+        pytest.skip("no served fixtures or models on disk")
+    from scripts.pipeline import health_check as hc
+
+    measured = hc._measure_engine_row_parity()
+
+    if not measured["fixtures"]:
+        pytest.skip("no fixture is being served")
+    assert {"ou_2_5", "xg", "draw_detector"} <= set(measured["models"])
+    assert {name: m["differ"] for name, m in measured["models"].items() if m["differ"]} == {}

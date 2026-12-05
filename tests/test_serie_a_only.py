@@ -833,7 +833,7 @@ def test_a_job_that_is_not_installed_and_a_dead_live_loop_reach_the_issue_list(m
         "check_disk_space", "check_lineup_sources", "check_player_stats_coverage", "check_picks_journal_activity",
         "check_referee_coverage", "check_match_record_completeness", "check_log_sizes",
         "check_model_metadata_consistency", "check_calibration_drift", "check_preseason_coverage",
-        "check_served_inputs", "check_served_vs_trained",
+        "check_served_inputs", "check_served_vs_trained", "check_engine_row_parity",
     ):
         monkeypatch.setattr(hc, name, lambda: dict(quiet))
     monkeypatch.setattr(hc, "check_betting_health", lambda: {"status": "OK", "details": {}})
