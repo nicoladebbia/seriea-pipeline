@@ -34,6 +34,7 @@ import pytest
 import requests as real_requests
 
 import config.leagues as leagues_cfg
+import scripts.data.fd_fixture_odds as fd_fixture_odds
 import scripts.data.odds_fetcher as of
 import scripts.pipeline.scheduler as sched
 import scripts.utils.match_timing as mt
@@ -521,6 +522,9 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(of, "SCORER_ODDS_FILE", data / "fantacalcio" / "scorer_odds_raw.json")
     monkeypatch.setattr(sched, "PRE_KICKOFF_STATE_FILE", data / "pipeline" / "pre_kickoff_state.json")
     monkeypatch.setattr(of, "API_KEY", "test-key")
+    # No free fixtures file in this world unless a test puts one there: the real
+    # one is cached under the repo's data/ and would price the sandbox with it.
+    monkeypatch.setattr(fd_fixture_odds, "download", lambda now=None, cache_path=None: None)
     monkeypatch.setattr(of, "requests", api)
     monkeypatch.setattr(of.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(odds_tracker, "save_snapshot", lambda odds=None: None)
@@ -882,9 +886,10 @@ def test_a_slot_that_cannot_be_ruled_out_is_a_problem(world):
     assert world.api.used == settings.lean_capture_cost(1)
 
 
-def test_a_machine_with_no_key_has_nothing_to_commit_and_nothing_failed(world, monkeypatch, caplog):
+def test_a_machine_with_no_key_buys_nothing_and_nothing_failed(world, monkeypatch, caplog):
     """No key is a standing state the health check reports, not a capture that
-    failed: a failure card per kickoff slot would repeat it eight times a round."""
+    failed: a failure card per kickoff slot would repeat it eight times a round.
+    With no free fixtures file either there is nothing to price."""
     kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
     _one_slot(world, kickoff)
     world.clock.now = kickoff - timedelta(minutes=38)
@@ -893,6 +898,43 @@ def test_a_machine_with_no_key_has_nothing_to_commit_and_nothing_failed(world, m
         assert of.fetch_commit_odds() == ({}, None)
     assert world.api.calls == []
     assert any("no Odds API key is configured" in r.getMessage() for r in caplog.records)
+
+
+def test_with_no_key_the_slate_is_priced_from_the_free_file_and_every_price_is_paper(world, monkeypatch):
+    """The lean T-30 and the dashboard call used to return nothing with no key,
+    so the engine priced no match and the paper record stopped. The free
+    fixtures file prices the slate; its source and its own (old) timestamp ride
+    on every row, and price_is_takeable keeps all of it out of the real journal."""
+    import scripts.betting.betting_unified as betting_unified
+
+    kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
+    _one_slot(world, kickoff)
+    world.clock.now = kickoff - timedelta(minutes=38)
+    sampled = world.clock.now - timedelta(hours=20)
+    uk = kickoff.astimezone(fd_fixture_odds.UK)
+    csv = (
+        "Div,Date,Time,HomeTeam,AwayTeam,B365H,B365D,B365A,BWH,BWD,BWA,B365>2.5,B365<2.5,BFE>2.5,BFE<2.5\n"
+        f"I1,{uk:%d/%m/%Y},{uk:%H:%M},Inter,Udinese,1.40,4.75,8.00,1.42,4.60,7.75,1.70,2.15,1.74,2.20\n"
+    )
+    monkeypatch.setattr(
+        fd_fixture_odds, "download",
+        lambda now=None, cache_path=None: {"text": csv, "fetched_at": world.clock.now.isoformat(),
+                                           "last_modified": sampled.isoformat()},
+    )
+    monkeypatch.setattr(of, "API_KEY", "")
+    monkeypatch.setattr(fd_fixture_odds, "datetime", world.datetime)  # the file is read on the world's clock too
+
+    odds, problem = of.fetch_commit_odds()
+    assert problem is None and world.api.calls == []
+    row = odds["Inter vs Udinese"]
+    assert row["source"] == fd_fixture_odds.SOURCE and datetime.fromisoformat(row["priced_at"]) == sampled
+    assert betting_unified.price_is_takeable(row["priced_at"], world.clock.now, row["source"])[0] is False
+
+    # the dashboard call is the same answer, and a second run does not re-read an unchanged file as new
+    assert set(of.fetch_and_save_odds()) == {"Inter vs Udinese"}
+    saved = json.loads((world.data / "upcoming" / "odds_full.json").read_text())
+    assert saved["source"] == fd_fixture_odds.SOURCE and datetime.fromisoformat(saved["priced_at"]) == sampled
+    assert world.api.calls == []
 
 
 def test_a_betting_gate_that_cannot_be_read_does_not_take_the_tick_down(world, monkeypatch, caplog):
