@@ -1,0 +1,75 @@
+"""Every page's inline script parses.
+
+A SyntaxError anywhere in a ``<script>`` block stops the WHOLE block: nothing
+it defines exists, no fetch is made, and the page sits on its loading state
+with no failed request for anybody to notice. The team page was in that state
+from 2026-05-01 to 2026-12-05 (a second ``const st`` in one function, added
+by a commit that touched 40 files): seven months of every /team/<name> page
+rendering nothing below its header.
+
+Each page is rendered through the app, so the script checked is the one a
+browser receives (Jinja already applied), and the pages are read from the
+app's own route table: a page added tomorrow is checked without being listed.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+
+import pytest
+
+import web.app as W
+
+NODE = shutil.which("node")
+
+# A value for each URL parameter a page takes.
+SAMPLE_ARGS = {
+    "team_name": "Inter", "player_name": "Lautaro Martínez", "match_slug": "napoli-vs-lecce",
+    "date": "2026-12-05", "home_team": "Monza", "away_team": "Como",
+}
+SCRIPT = re.compile(r"<script(?P<attrs>[^>]*)>(?P<body>.*?)</script>", re.S | re.I)
+NOT_JAVASCRIPT = re.compile(r"""type\s*=\s*["'](?!text/javascript|module)[^"']+["']""", re.I)
+
+
+def _pages() -> list[str]:
+    pages = []
+    for rule in W.app.url_map.iter_rules():
+        if "GET" not in rule.methods or rule.rule.startswith(("/api/", "/static/")):
+            continue
+        if not set(rule.arguments) <= set(SAMPLE_ARGS):
+            continue
+        pages.append(rule.rule if not rule.arguments else W.app.url_map.bind("localhost").build(
+            rule.endpoint, {name: SAMPLE_ARGS[name] for name in rule.arguments}))
+    return sorted(set(pages))
+
+
+PAGES = _pages()
+
+
+def test_the_route_table_yields_the_pages():
+    assert len(PAGES) >= 15, PAGES
+    assert "/" in PAGES and any(page.startswith("/team/") for page in PAGES), PAGES
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: no JavaScript parser to ask")
+@pytest.mark.parametrize("page", PAGES)
+def test_the_pages_inline_scripts_parse(page, tmp_path):
+    with W.app.test_client() as client:
+        response = client.get(page, follow_redirects=True)
+    if response.mimetype != "text/html":
+        pytest.skip(f"{page} is not an HTML page ({response.mimetype})")
+    assert response.status_code == 200, f"{page} answered {response.status_code}"
+    html = response.get_data(as_text=True)
+    blocks = [m for m in SCRIPT.finditer(html)
+              if m["body"].strip() and "src=" not in m["attrs"] and not NOT_JAVASCRIPT.search(m["attrs"])]
+    for number, block in enumerate(blocks):
+        module = "module" in block["attrs"]
+        path = tmp_path / f"block_{number}.{'mjs' if module else 'js'}"
+        path.write_text(block["body"])
+        check = subprocess.run([NODE, "--check", str(path)], capture_output=True, text=True, timeout=60)
+        assert check.returncode == 0, (
+            f"{page}: inline script {number + 1} of {len(blocks)} does not parse, so none of it runs:\n"
+            + check.stderr.replace(str(path), f"<script {number + 1}>")[:1200]
+        )

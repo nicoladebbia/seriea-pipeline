@@ -37,7 +37,6 @@
   .player-row__name a:hover { color: var(--accent); }
   .player-row__stat { font-size: 10px; color: var(--text-tertiary); font-family: var(--font-mono); text-align: right; width: 36px; flex-shrink: 0; }
   .player-row__stat--highlight { color: var(--text-secondary); font-weight: 600; }
-  .player-row__rating { font-size: 10px; font-family: var(--font-mono); font-weight: 600; text-align: right; width: 38px; flex-shrink: 0; }
   .player-row__value { font-size: 9px; color: var(--text-tertiary); text-align: right; width: 48px; flex-shrink: 0; }
 
   /* Stats header */
@@ -81,11 +80,8 @@
 
   /* Hide less-critical cols on mobile */
   @media (max-width: 640px) {
-    .col-sca90, .col-passpct, .col-value { display: none !important; }
+    .col-xa, .col-value { display: none !important; }
   }
-
-  /* Rating trend arrow */
-  .rating-trend { font-size: 9px; margin-left: 1px; }
 
   /* Summary bar */
   .summary-bar { display: flex; gap: 16px; margin-bottom: 16px; flex-wrap: wrap; }
@@ -198,17 +194,11 @@ function posGroup(pos) {
   return '';
 }
 
-function ratingTrend(player, allPlayers) {
-  if (!player.rating || !player.matches || player.matches < 5) return '';
-  // Compare player rating to positional average for players with 5+ matches
-  const pg = posGroup(player.position);
-  const peers = allPlayers.filter(p => posGroup(p.position) === pg && p.rating && p.matches >= 5);
-  if (!peers.length) return '';
-  const posAvg = peers.reduce((s, p) => s + p.rating, 0) / peers.length;
-  const diff = player.rating - posAvg;
-  if (Math.abs(diff) < 0.15) return '';
-  if (diff > 0) return '<span class="rating-trend" style="color:var(--green)">&#8593;</span>';
-  return '<span class="rating-trend" style="color:var(--red)">&#8595;</span>';
+// Share of a player's shots that were on target; null under five shots
+// (two shots, one on target, is not "50%").
+function sotPct(p) {
+  if (p.shots == null || p.shots_on_target == null || p.shots < 5) return null;
+  return 100 * p.shots_on_target / p.shots;
 }
 
 let _activePos = 'all';
@@ -261,14 +251,14 @@ function renderPlayers() {
   const totalTeams = teams.length;
   const topScorer = allPlayers.sort((a, b) => (b.goals || 0) - (a.goals || 0))[0];
   const topAssist = [...allPlayers].sort((a, b) => (b.assists || 0) - (a.assists || 0))[0];
-  const topRated = [...allPlayers].filter(p => p.rating && p.matches >= 5).sort((a, b) => (b.rating || 0) - (a.rating || 0))[0];
+  const topXg = [...allPlayers].filter(p => p.xg != null).sort((a, b) => b.xg - a.xg)[0];
 
   document.getElementById('players-summary').innerHTML = `
     <div class="summary-stat"><div class="summary-stat__label">Teams</div><div class="summary-stat__value">${totalTeams}</div></div>
     <div class="summary-stat"><div class="summary-stat__label">Players</div><div class="summary-stat__value">${totalPlayers}</div></div>
     ${topScorer ? `<div class="summary-stat"><div class="summary-stat__label">Top Scorer</div><div class="summary-stat__value" style="font-size:13px;">${topScorer.name} (${topScorer.goals})</div></div>` : ''}
     ${topAssist ? `<div class="summary-stat"><div class="summary-stat__label">Top Assists</div><div class="summary-stat__value" style="font-size:13px;">${topAssist.name} (${topAssist.assists})</div></div>` : ''}
-    ${topRated ? `<div class="summary-stat"><div class="summary-stat__label">Best Rated</div><div class="summary-stat__value" style="font-size:13px;">${topRated.name} (${topRated.rating.toFixed(2)})</div></div>` : ''}
+    ${topXg ? `<div class="summary-stat"><div class="summary-stat__label">Most xG</div><div class="summary-stat__value" style="font-size:13px;">${topXg.name} (${topXg.xg.toFixed(1)})</div></div>` : ''}
   `;
 
   // Team cards (single column list); under "All" the two leagues get
@@ -285,8 +275,7 @@ function renderPlayers() {
     const tid = 'team-players-' + idx;
     const teamGoals = t.players.reduce((s, p) => s + (p.goals || 0), 0);
     const teamMV = t.players.reduce((s, p) => s + (p.market_value || 0), 0);
-    const ratings = t.players.filter(p => p.rating && p.matches >= 1).map(p => p.rating);
-    const avgRtg = ratings.length ? (ratings.reduce((a, b) => a + b, 0) / ratings.length) : 0;
+    const teamXg = t.players.reduce((s, p) => s + (p.xg || 0), 0);
 
     return `<div class="team-card" id="card-${idx}">
       <div class="team-card__header" onclick="toggleTeamCard(${idx})">
@@ -296,7 +285,7 @@ function renderPlayers() {
         <div class="team-card__meta">
           <div class="team-card__meta-item"><div class="team-card__meta-val">${t.player_count}</div><div class="team-card__meta-label">Players</div></div>
           <div class="team-card__meta-item"><div class="team-card__meta-val">${teamGoals}</div><div class="team-card__meta-label">Goals</div></div>
-          <div class="team-card__meta-item"><div class="team-card__meta-val">${avgRtg ? avgRtg.toFixed(2) : '-'}</div><div class="team-card__meta-label">Avg Rtg</div></div>
+          <div class="team-card__meta-item"><div class="team-card__meta-val">${teamXg ? teamXg.toFixed(1) : '-'}</div><div class="team-card__meta-label">xG</div></div>
           <div class="team-card__meta-item"><div class="team-card__meta-val">${teamMV >= 1e6 ? (teamMV / 1e6).toFixed(0) + 'M' : '-'}</div><div class="team-card__meta-label">Squad Val</div></div>
         </div>
         <svg id="chevron-${idx}" class="team-card__chevron" width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
@@ -311,12 +300,11 @@ function renderPlayers() {
           <span style="width:36px;text-align:right;">Starts</span>
           <span style="width:36px;text-align:right;">Min</span>
           <span style="width:36px;text-align:right;">G/A</span>
-          <span style="width:30px;text-align:right;">Rtg</span>
-          <span style="width:32px;text-align:right;">Sh</span>
-          <span style="width:32px;text-align:right;">SoT%</span>
-          <span class="col-sca90" style="width:36px;text-align:right;">SCA90</span>
-          <span class="col-passpct" style="width:36px;text-align:right;">Pass%</span>
-          <span class="col-value" style="width:48px;text-align:right;">Value</span>
+          <span style="width:32px;text-align:right;" title="Shots this season">Sh</span>
+          <span style="width:32px;text-align:right;" title="Share of shots on target">SoT%</span>
+          <span style="width:36px;text-align:right;" title="Expected goals this season (our shot model)">xG</span>
+          <span class="col-xa" style="width:36px;text-align:right;" title="Expected assists this season">xA</span>
+          <span class="col-value" style="width:48px;text-align:right;" title="Transfermarkt market value">Value</span>
         </div>
         ${t.players.map(p => `<div class="player-row" data-name="${(p.name || '').toLowerCase()}" data-team="${t.team.toLowerCase()}" data-pos="${(p.position || '').toLowerCase()}" data-minutes="${p.minutes || 0}" data-posgroup="${posGroup(p.position)}">
           <div class="player-row__pos ${posClass(p.position)}">${p.position || '?'}</div>
@@ -327,11 +315,10 @@ function renderPlayers() {
           <div class="player-row__stat">${p.starts || 0}</div>
           <div class="player-row__stat">${p.minutes ? (p.minutes >= 1000 ? (p.minutes / 1000).toFixed(1) + 'k' : p.minutes) : '0'}</div>
           <div class="player-row__stat player-row__stat--highlight">${(p.goals || 0)}/${(p.assists || 0)}</div>
-          <div class="player-row__rating" style="color:${p.rating >= 7.0 ? 'var(--green)' : p.rating >= 6.0 ? 'var(--amber)' : p.rating ? 'var(--red)' : 'var(--text-tertiary)'}">${p.rating ? p.rating.toFixed(1) : '-'}${ratingTrend(p, allPlayers)}</div>
-          <div class="player-row__stat" style="width:32px;color:var(--text-tertiary)">${p.fbref?.shots || '-'}</div>
-          <div class="player-row__stat" style="width:32px;color:${(p.fbref?.shot_accuracy||0)>=40?'var(--green)':'var(--text-tertiary)'}">${p.fbref?.shot_accuracy != null ? p.fbref.shot_accuracy.toFixed(0)+'%' : '-'}</div>
-          <div class="player-row__stat col-sca90" style="width:36px;color:${(p.fbref?.sca_per_90||0)>=2?'var(--accent)':'var(--text-tertiary)'}">${p.fbref?.sca_per_90 != null ? p.fbref.sca_per_90.toFixed(1) : '-'}</div>
-          <div class="player-row__stat col-passpct" style="width:36px;color:${(p.fbref?.pass_pct||0)>=80?'var(--green)':'var(--text-tertiary)'}">${p.fbref?.pass_pct != null ? p.fbref.pass_pct.toFixed(0)+'%' : '-'}</div>
+          <div class="player-row__stat" style="width:32px;">${p.shots != null ? p.shots : '-'}</div>
+          <div class="player-row__stat" style="width:32px;color:${sotPct(p) >= 40 ? 'var(--green)' : 'var(--text-tertiary)'}">${sotPct(p) != null ? sotPct(p).toFixed(0) + '%' : '-'}</div>
+          <div class="player-row__stat${p.xg >= 1 ? ' player-row__stat--highlight' : ''}">${p.xg != null ? p.xg.toFixed(1) : '-'}</div>
+          <div class="player-row__stat col-xa">${p.xa != null ? p.xa.toFixed(1) : '-'}</div>
           <div class="player-row__value col-value">${fmtValue(p.market_value)}</div>
         </div>`).join('')}
       </div>

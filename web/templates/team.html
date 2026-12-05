@@ -937,12 +937,12 @@
           <div id="stat-sot" class="glass-stat__value">—</div>
         </div>
         <div class="glass-stat">
-          <div class="glass-stat__label">Big Chances</div>
-          <div id="stat-bc" class="glass-stat__value glass-stat__value--green">—</div>
+          <div class="glass-stat__label">Goals / G</div>
+          <div id="stat-goals" class="glass-stat__value glass-stat__value--green">—</div>
         </div>
         <div class="glass-stat">
-          <div class="glass-stat__label">Key Passes</div>
-          <div id="stat-kp" class="glass-stat__value">—</div>
+          <div class="glass-stat__label">Corners / G</div>
+          <div id="stat-corners" class="glass-stat__value">—</div>
         </div>
       </div>
 
@@ -1090,7 +1090,7 @@
                   <th style="text-align:center;">xG</th>
                   <th style="text-align:center;">xGA</th>
                   <th style="text-align:center;">Poss</th>
-                  <th style="text-align:center;">Rating</th>
+                  <th style="text-align:center;" title="Shots (on target)">Shots</th>
                   <th style="text-align:center;">Formation</th>
                 </tr>
               </thead>
@@ -1187,8 +1187,8 @@
           <div id="stat-loss-pct" class="glass-stat__value glass-stat__value--red">—</div>
         </div>
         <div class="glass-stat">
-          <div class="glass-stat__label">Avg Rating</div>
-          <div id="stat-avg-rating" class="glass-stat__value glass-stat__value--accent">—</div>
+          <div class="glass-stat__label">Fouls / G</div>
+          <div id="stat-fouls" class="glass-stat__value">—</div>
         </div>
         <div class="glass-stat">
           <div class="glass-stat__label">Tackles / G</div>
@@ -1318,8 +1318,8 @@ function renderOverview(data) {
   if (stats.avg_xg != null) document.getElementById('stat-xg').textContent = stats.avg_xg.toFixed(2);
   if (stats.avg_shots != null) document.getElementById('stat-shots').textContent = stats.avg_shots.toFixed(1);
   if (stats.avg_shots_on_target != null) document.getElementById('stat-sot').textContent = stats.avg_shots_on_target.toFixed(1);
-  if (stats.avg_big_chances != null) document.getElementById('stat-bc').textContent = stats.avg_big_chances.toFixed(1);
-  if (stats.avg_key_passes != null) document.getElementById('stat-kp').textContent = stats.avg_key_passes.toFixed(1);
+  if (stats.avg_goals_scored != null) document.getElementById('stat-goals').textContent = stats.avg_goals_scored.toFixed(1);
+  if (stats.avg_corners != null) document.getElementById('stat-corners').textContent = stats.avg_corners.toFixed(1);
   // Defense metrics
   if (stats.avg_xg_against != null) document.getElementById('stat-xga').textContent = stats.avg_xg_against.toFixed(2);
   if (stats.clean_sheet_pct != null) document.getElementById('stat-cs').textContent = stats.clean_sheet_pct + '%';
@@ -1722,7 +1722,7 @@ function renderSquadLeaders(squad) {
     return `<div style="background:var(--bg-secondary);border-radius:8px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;">
       <div style="min-width:0;flex:1;">
         <div style="font-size:13px;font-weight:600;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${p.name}</div>
-        <div style="font-size:11px;color:var(--text-tertiary);">${p.position || '?'} · rating ${(p.rating || 0).toFixed(1)} · ${sub}</div>
+        <div style="font-size:11px;color:var(--text-tertiary);">${p.position || '?'} · xG ${(p.xg || 0).toFixed(1)} · ${sub}</div>
       </div>
       <div style="text-align:right;font-family:var(--font-mono);font-weight:700;font-size:13px;color:${type === 'scorer' ? '#10b981' : '#a78bfa'};">${stat}</div>
     </div>`;
@@ -2213,9 +2213,8 @@ function renderHistoryFiltered(venueType) {
     const venueColor = venue === 'H' ? '#34d399' : '#a78bfa';
     const xgColor = m.xg != null ? '#34d399' : 'rgba(255,255,255,0.4)';
     const xgaColor = m.xg_against != null ? '#f87171' : 'rgba(255,255,255,0.4)';
-    const ratingColor = m.rating != null && m.rating >= 7 ? '#34d399'
-                      : m.rating != null && m.rating < 6.5 ? '#f87171'
-                      : 'rgba(255,255,255,0.55)';
+    const shotsStr = m.shots != null
+      ? `${Math.round(m.shots)}${m.shots_on_target != null ? ` (${Math.round(m.shots_on_target)})` : ''}` : '-';
     return `<tr style="cursor:pointer;${isPartial ? 'border-left:2px solid rgba(167,139,250,0.45);' : ''}" onclick="toggleMatchDetail('${rowId}', '${dateStr}', '${encodeURIComponent(home)}', '${encodeURIComponent(away)}')">
       <td style="text-align:center;"><span id="arrow-${rowId}" style="font-size:10px;color:rgba(255,255,255,0.4);">&#9654;</span></td>
       <td style="text-align:center;font-size:10px;color:rgba(255,255,255,0.42);">${m.matchweek || '—'}</td>
@@ -2227,7 +2226,7 @@ function renderHistoryFiltered(venueType) {
       <td style="text-align:center;font-size:11.5px;color:${xgColor};">${fmtF(m.xg)}</td>
       <td style="text-align:center;font-size:11.5px;color:${xgaColor};">${fmtF(m.xg_against)}</td>
       <td style="text-align:center;font-size:11.5px;color:rgba(255,255,255,0.6);">${fmtPct(m.possession)}</td>
-      <td style="text-align:center;font-size:11.5px;color:${ratingColor};${m.rating != null && m.rating >= 7 ? 'font-weight:700;' : ''}">${fmtF(m.rating, 1)}</td>
+      <td style="text-align:center;font-size:11.5px;color:rgba(255,255,255,0.6);">${shotsStr}</td>
       <td style="text-align:center;font-size:11px;color:rgba(255,255,255,0.55);font-family:var(--font-mono, monospace);">${m.formation || '—'}</td>
     </tr>
     <tr id="detail-${rowId}" class="hidden">
@@ -2412,8 +2411,7 @@ function renderMatchContext(ctx, homeTeam, awayTeam) {
          <span style="color:${accent || '#fff'};">${value}</span>
        </span>` : '';
 
-  // Stoppage time / extra time
-  const st = ctx.stoppage_time || {};
+  // Stoppage time / extra time (`st` is declared at the top of the function)
   const stParts = [];
   if (st.first_half != null) stParts.push(`1H +${st.first_half}'`);
   if (st.second_half != null) stParts.push(`2H +${st.second_half}'`);
@@ -2510,8 +2508,8 @@ function renderStats(stats) {
   if (stats.loss_pct != null) document.getElementById('stat-loss-pct').textContent = stats.loss_pct + '%';
   if (stats.current_elo != null) document.getElementById('stat-elo-current').textContent = Math.round(stats.current_elo);
 
-  if (stats.avg_rating != null) document.getElementById('stat-avg-rating').textContent = stats.avg_rating.toFixed(1);
-  if (stats.avg_tackles_won != null) document.getElementById('stat-tackles').textContent = stats.avg_tackles_won.toFixed(1);
+  if (stats.avg_fouls != null) document.getElementById('stat-fouls').textContent = stats.avg_fouls.toFixed(1);
+  if (stats.avg_tackles != null) document.getElementById('stat-tackles').textContent = stats.avg_tackles.toFixed(1);
   if (stats.avg_interceptions != null) document.getElementById('stat-intercepts').textContent = stats.avg_interceptions.toFixed(1);
 
   const trendEl = document.getElementById('stat-elo-trend');

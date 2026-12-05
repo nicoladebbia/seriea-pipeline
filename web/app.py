@@ -726,14 +726,30 @@ _EPL_TEAM_NAME_MAP = {
 }
 
 
-def _load_team_squad_roster(team: str, current_season: str = "2025-2026", limit: int = 18) -> list:
+def _column_mean(rows, column: str) -> float | None:
+    """The mean of a column of the player's match rows; None when the table
+    has no such column or no value in it for him."""
+    import pandas as pd
+
+    if column not in rows.columns:
+        return None
+    values = pd.to_numeric(rows[column], errors="coerce").dropna()
+    return float(values.mean()) if len(values) else None
+
+
+def _load_team_squad_roster(team: str, current_season: str | None = None, limit: int = 18) -> list:
     """Aggregate per-player season stats for a team. Returns top N by minutes.
 
-    Reads the league-appropriate Sofascore parquet (SA or EPL). Computes per
-    player: minutes total, matches, goals, assists, xg, xa, average rating,
-    shots/match, key_passes/match, position. Used by /api/team/<name> to
-    populate squad.players.
+    Reads the match record's player table. Computes per player: minutes total,
+    matches, goals, assists, xg, xa, shots/match, position (and the average
+    rating and key passes/match where the table carries them: the ESPN record
+    carries neither). Used by /api/team/<name> to populate squad.players.
+
+    Until 2026-12-05 the season was the literal "2025-2026" (last season's
+    squad on every team page) and the rating column was read unguarded: the
+    KeyError was caught below, logged, and the squad came back empty.
     """
+    current_season = current_season or get_current_season()
     cache_key = (team, current_season, limit)
     now = _time.time()
     if cache_key in _SQUAD_CACHE:
@@ -785,9 +801,9 @@ def _load_team_squad_roster(team: str, current_season: str = "2025-2026", limit:
             assists = int(g["assists"].sum() or 0)
             xg_total = float(g["xg"].sum() or 0)
             xa_total = float(g["xa"].sum() or 0)
-            avg_rating = float(g["rating"].mean() or 0)
-            shots_per_match = float(g["total_shots"].mean() or 0)
-            kp_per_match = float(g["key_passes"].mean() or 0)
+            avg_rating = _column_mean(g, "rating")
+            shots_per_match = _column_mean(g, "total_shots")
+            kp_per_match = _column_mean(g, "key_passes")
             # Position: take the most common
             try:
                 pos = g["position"].mode().iloc[0] if not g["position"].mode().empty else ""
@@ -803,9 +819,9 @@ def _load_team_squad_roster(team: str, current_season: str = "2025-2026", limit:
                 "assists": assists,
                 "xg": round(xg_total, 2),
                 "xa": round(xa_total, 2),
-                "rating": round(avg_rating, 2),
-                "shots_per_match": round(shots_per_match, 1),
-                "key_passes_per_match": round(kp_per_match, 1),
+                "rating": None if avg_rating is None else round(avg_rating, 2),
+                "shots_per_match": None if shots_per_match is None else round(shots_per_match, 1),
+                "key_passes_per_match": None if kp_per_match is None else round(kp_per_match, 1),
                 "goals_per_90": round(goals / (mins / 90), 2) if mins > 0 else 0,
                 "assists_per_90": round(assists / (mins / 90), 2) if mins > 0 else 0,
             })
@@ -8085,35 +8101,23 @@ def api_team(team_name):
                         # Elo
                         entry["elo"] = _val(row, f"{p}_elo")
 
-                        # xG: prefer SofaScore rolling (100% coverage), fallback to venue_roll
-                        xg = _val(row, f"{p}_ss_roll_xg")
-                        if xg is None:
-                            xg = _val(row, f"{p}_venue_roll_5_xg_for")
-                        entry["xg"] = xg
-
-                        xga = _val(row, f"{op}_ss_roll_xg")
-                        if xga is None:
-                            xga = _val(row, f"{p}_venue_roll_5_xg_against")
-                        entry["xg_against"] = xga
-
-                        # Rich stats from SofaScore
-                        entry["shots"] = _val(row, f"{p}_ss_roll_total_shots")
-                        entry["shots_on_target"] = _val(row, f"{p}_ss_roll_shots_on_target")
-                        entry["big_chances"] = _val(row, f"{p}_ss_roll_big_chances_created")
-                        entry["key_passes"] = _val(row, f"{p}_ss_roll_key_passes")
-                        entry["possession"] = _val(row, f"{p}_ss_roll_territory_ratio")
-                        if entry["possession"] is not None:
-                            entry["possession"] = round(entry["possession"] * 100, 1)
-                        entry["pass_accuracy"] = _val(row, f"{p}_ss_roll_pass_accuracy")
-                        if entry["pass_accuracy"] is not None:
-                            entry["pass_accuracy"] = round(entry["pass_accuracy"] * 100, 1)
-                        entry["tackles_won"] = _val(row, f"{p}_ss_roll_tackles_won")
-                        entry["interceptions"] = _val(row, f"{p}_ss_roll_interceptions")
-                        entry["gk_saves"] = _val(row, f"{p}_ss_roll_gk_saves")
-                        entry["gk_rating"] = _val(row, f"{p}_ss_roll_gk_rating")
-                        entry["rating"] = _val(row, f"{p}_ss_roll_rating")
-                        entry["ppda"] = _val(row, f"{p}_ppda")
-                        entry["fouls"] = _val(row, f"{p}_ss_roll_fouls")
+                        # The match's own numbers, from the match record (the
+                        # frame carries them as raw columns). Until 2026-12-05
+                        # this row read `*_ss_roll_*`: rolling pre-match
+                        # averages of a Sofascore table that no longer exists,
+                        # so every stat below was blank and "xG" was a five-game
+                        # venue average drawn against one match's goals.
+                        entry["xg"] = _val(row, f"{p}_xg")
+                        entry["xg_against"] = _val(row, f"{op}_xg")
+                        entry["shots"] = _val(row, f"{p}_shots_on_target_total")
+                        entry["shots_on_target"] = _val(row, f"{p}_shots_on_target_count")
+                        entry["possession"] = _val(row, f"{p}_possession")
+                        entry["pass_accuracy"] = _val(row, f"{p}_passing_accuracy")
+                        entry["corners"] = _val(row, f"{p}_corners")
+                        entry["tackles"] = _val(row, f"{p}_tackles")
+                        entry["interceptions"] = _val(row, f"{p}_interceptions")
+                        entry["gk_saves"] = _val(row, f"{p}_saves")
+                        entry["fouls"] = _val(row, f"{p}_fouls")
 
                         # Matchweek
                         mw = row.get("matchweek")
@@ -8162,11 +8166,9 @@ def api_team(team_name):
                             "result": result,
                             "elo": None, "xg": None, "xg_against": None,
                             "shots": None, "shots_on_target": None,
-                            "big_chances": None, "key_passes": None,
                             "possession": None, "pass_accuracy": None,
-                            "tackles_won": None, "interceptions": None,
-                            "gk_saves": None, "gk_rating": None,
-                            "rating": None, "ppda": None, "fouls": None,
+                            "corners": None, "tackles": None, "interceptions": None,
+                            "gk_saves": None, "fouls": None,
                             "matchweek": None,
                             "partial": True,  # Flag: no detailed stats yet
                         }
@@ -8205,11 +8207,10 @@ def api_team(team_name):
                         stats["avg_shots_on_target"] = _avg("shots_on_target")
                         stats["avg_possession"] = _avg("possession")
                         stats["avg_pass_accuracy"] = _avg("pass_accuracy")
-                        stats["avg_big_chances"] = _avg("big_chances")
-                        stats["avg_key_passes"] = _avg("key_passes")
-                        stats["avg_tackles_won"] = _avg("tackles_won")
+                        stats["avg_corners"] = _avg("corners")
+                        stats["avg_tackles"] = _avg("tackles")
                         stats["avg_interceptions"] = _avg("interceptions")
-                        stats["avg_rating"] = _avg("rating")
+                        stats["avg_fouls"] = _avg("fouls")
 
                         goals_scored = [m["goals_scored"] for m in history if m.get("goals_scored") is not None]
                         goals_conceded = [m["goals_conceded"] for m in history if m.get("goals_conceded") is not None]
@@ -9914,12 +9915,91 @@ def player_page(team_name, player_name):
                            team=unquote(team_name), player=unquote(player_name))
 
 
+def _season_sum(rows, column: str, digits: int | None):
+    """The season total of one counted column of the player's match rows; None
+    when the record does not carry the column or holds no value for him (a
+    stat nobody measured is blank, never 0)."""
+    import pandas as pd
+
+    if column not in rows.columns:
+        return None
+    values = pd.to_numeric(rows[column], errors="coerce").dropna()
+    if values.empty:
+        return None
+    total = float(values.sum())
+    return int(round(total)) if digits is None else round(total, digits)
+
+
+def _squad_market_values(season: str) -> dict[str, dict[str, float]]:
+    """{club: {player name as Transfermarkt lists him: value in EUR}} for the
+    season's squad pages; {} when the file is absent or unreadable."""
+    import pandas as pd
+
+    from config.team_names import normalize_team
+
+    path = DATA_DIR / "external" / "transfermarkt" / f"market_values_{season.replace('-', '_')}.parquet"
+    if not path.exists():
+        return {}
+    try:
+        squads = pd.read_parquet(path, columns=["team", "player_name", "market_value_eur"])
+    except Exception as e:  # noqa: BLE001 - the page renders without values
+        log.warning("players: squad values unreadable: %s", e)
+        return {}
+    squads = squads[squads["market_value_eur"].notna() & (squads["market_value_eur"] > 0)]
+    values: dict[str, dict[str, float]] = {}
+    for row in squads.itertuples():
+        club = normalize_team(str(row.team)) or str(row.team)
+        values.setdefault(club, {})[str(row.player_name)] = float(row.market_value_eur)
+    return values
+
+
+def _squad_listing_for(player: str, listed: list[str], teammates: list[str]) -> str | None:
+    """The name a club's squad page lists ``player`` under, None when it does
+    not name him unambiguously.
+
+    The price matcher's rules first (picks._match_player: exact, token subset,
+    surname + initial). Then, inside ONE club's squad only, the spellings the
+    two sources really differ by (measured on 2026-27: eight regulars had no
+    value): a run-together surname ("Del Prato" / "Delprato"), a short listing
+    ("Kialonda Gaspar" / "Gaspar"), a nickname ("Enrique Perez" / "Kike
+    Pérez", "Tasos" / "Anastasios"): the surname alone, when exactly one
+    listed player and exactly one squad member carry it."""
+    import re
+
+    from scripts.betting.picks import _match_player, _tokens
+
+    found = _match_player(player, listed)
+    if found is not None:
+        return found
+
+    def letters(name: str) -> tuple[str, ...]:
+        return tuple(t for t in (re.sub(r"[^a-z]", "", token) for token in _tokens(name)) if t)
+
+    mine = letters(player)
+    if not mine:
+        return None
+    theirs = {name: letters(name) for name in listed}
+    for rule in (
+        lambda t: "".join(t) == "".join(mine),      # the same letters, spaced differently
+        lambda t: bool(t) and set(t) <= set(mine),  # the listing is a shorter form of the name
+    ):
+        hits = [name for name, tokens in theirs.items() if rule(tokens)]
+        if len(hits) == 1:
+            return hits[0]
+    surname = mine[-1]
+    hits = [name for name, tokens in theirs.items() if tokens and tokens[-1] == surname]
+    carriers = [name for name in teammates if (letters(name) or ("",))[-1] == surname]
+    return hits[0] if len(hits) == 1 and len(carriers) == 1 else None
+
+
 @app.route("/api/players")
 def api_players():
     """List all players grouped by team with basic stats.
 
-    Uses Sofascore player_match_stats as PRIMARY source (full names, real stats),
-    enriched with Transfermarkt market values and xG profiles.
+    Every number is from the match record (player_match_stats: appearances,
+    minutes, goals, assists, shots, xG, xA), plus the Transfermarkt squad value
+    and the xG profile. No match rating and no FBref columns: neither source
+    exists since the 2026-12 rebuild, and the page showed six columns of dashes.
     """
     import pandas as pd
     from config.team_names import normalize_team
@@ -9952,45 +10032,8 @@ def api_players():
     # --- xG profiles ---
     xg_profiles = _load_json(DATA_DIR / "features" / "player_xg_profiles.json", {})
 
-    # --- FBref stats (shooting, passing, GCA) ---
-    fbref_shooting = {}
-    fbref_passing = {}
-    fbref_gca = {}
-    try:
-        for stat_type, target_dict, col_map in [
-            ("fbref_stats_shooting", fbref_shooting, {
-                "Standard_Sh": "shots", "Standard_SoT": "shots_on_target",
-                "Standard_SoT%": "shot_accuracy", "Standard_G/Sh": "goals_per_shot",
-                "Unnamed: 7_level_0_90s": "nineties",
-            }),
-            ("fbref_stats_passing", fbref_passing, {
-                "Total_Cmp": "passes_completed", "Total_Att": "passes_attempted",
-                "Total_Cmp%": "pass_pct",
-            }),
-            ("fbref_stats_gca", fbref_gca, {
-                "SCA_SCA": "sca", "SCA_SCA90": "sca_per_90",
-                "GCA_GCA": "gca", "GCA_GCA90": "gca_per_90",
-            }),
-        ]:
-            df = pd.read_parquet(DATA_DIR / "parsed" / f"{stat_type}.parquet")
-            if "season" in df.columns:
-                df = df[df["season"].astype(str).str.startswith(get_current_season())]
-            for _, row in df.iterrows():
-                pname = str(row.get("Unnamed: 1_level_0_Player", ""))
-                squad = str(row.get("Unnamed: 4_level_0_Squad", ""))
-                key = f"{pname}|{normalize_team(squad)}"
-                entry = {}
-                for src_col, dst_col in col_map.items():
-                    val = row.get(src_col)
-                    if pd.notna(val):
-                        try:
-                            entry[dst_col] = round(float(val), 2)
-                        except (ValueError, TypeError):
-                            pass
-                if entry:
-                    target_dict[key] = entry
-    except Exception:
-        pass  # FBref data is optional enrichment
+    # --- Market values (Transfermarkt squad pages, this season) ---
+    squad_values = _squad_market_values(get_current_season())
 
     # --- Aggregate per player per team from Sofascore ---
     for team_name in sorted(pms["_team"].unique()):
@@ -10013,7 +10056,10 @@ def api_players():
                 "goals": int(player_rows["goals"].sum()) if "goals" in player_rows else 0,
                 "assists": int(player_rows["assists"].sum()) if "assists" in player_rows else 0,
                 "minutes": int(player_rows["minutes"].sum()) if "minutes" in player_rows else 0,
-                "rating": None,
+                "shots": _season_sum(player_rows, "total_shots", digits=None),
+                "shots_on_target": _season_sum(player_rows, "shots_on_target", digits=None),
+                "xg": _season_sum(player_rows, "xg", digits=2),
+                "xa": _season_sum(player_rows, "xa", digits=2),
                 "xg_per_90": None,
                 "xa_per_90": None,
             }
@@ -10029,12 +10075,6 @@ def api_players():
                 sn = player_rows["shirt_number"].mode()
                 if len(sn) and pd.notna(sn.iloc[0]):
                     entry["number"] = int(sn.iloc[0])
-
-            # Average rating
-            if "rating" in player_rows.columns:
-                valid_r = player_rows["rating"].dropna()
-                if len(valid_r):
-                    entry["rating"] = round(float(valid_r.mean()), 2)
 
             # --- Enrich from player_metadata (age, nationality, height, market value) ---
             # player_id from Sofascore → lookup in player_metadata.json
@@ -10059,15 +10099,17 @@ def api_players():
                 entry["xg_per_90"] = round(profile.get("xg_per_90", 0), 3) if profile.get("xg_per_90") else None
                 entry["xa_per_90"] = round(profile.get("xa_per_90", 0), 3) if profile.get("xa_per_90") else None
 
-            # --- FBref enrichment (shooting, passing, GCA) ---
-            fbref_key = f"{player_name}|{team_name}"
-            fb_sh = fbref_shooting.get(fbref_key, {})
-            fb_pa = fbref_passing.get(fbref_key, {})
-            fb_gc = fbref_gca.get(fbref_key, {})
-            if fb_sh or fb_pa or fb_gc:
-                entry["fbref"] = {**fb_sh, **fb_pa, **fb_gc}
-
             enriched.append(entry)
+
+        # Market value: the club's Transfermarkt squad, joined by name. A
+        # player the squad page does not name unambiguously gets none.
+        club_values = squad_values.get(team_name, {})
+        if club_values:
+            teammates = [entry["name"] for entry in enriched]
+            for entry in enriched:
+                listed = _squad_listing_for(entry["name"], list(club_values), teammates)
+                if listed is not None:
+                    entry["market_value"] = club_values[listed]
 
         # Alphabetical within the team (user request 2026-09-02); the
         # minutes/apps columns still carry the usage signal.
