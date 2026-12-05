@@ -1435,13 +1435,22 @@ def check_launchd_plists(repo_dir: Path | None = None, installed_dir: Path | Non
     return {"status": "OK", "problems": [],
             "detail": f"{len(templates)} jobs installed, loaded and identical to the rendered config/launchd templates"}
 
+REFEREE_SOURCE_SILENT_DAYS = 21  # three matchweeks with no referee named anywhere = the source stopped
+
+
 def check_referee_coverage(now: datetime | None = None) -> Dict:
     """Does every Serie A match finished more than STATS_GRACE_HOURS ago carry a
-    referee in matches.parquet? The 1X2 ensemble reads three ref_* features;
-    from 2026-08-23 to 2026-09-05 every row of the season had "" (the Sofascore
-    fixture list names no referee, worldfootball had not published the season)
-    and no check looked. ESPN fills it after the match (matchday_updater
-    backfill_referees). WARNING: a display-model input, not a money input."""
+    referee in matches.parquet? From 2026-08-23 to 2026-09-05 every row of the
+    season had "" (the Sofascore fixture list names no referee, worldfootball
+    had not published the season) and no check looked. ESPN fills it after the
+    match (matchday_updater backfill_referees).
+
+    A gap is a WARNING while the source still names referees: some matches
+    named and others not is an ingest that missed. When the source has named
+    NONE for REFEREE_SOURCE_SILENT_DAYS (ESPN stopped in October 2026) it is a
+    watch, stated in the detail and not alarmed on: no model trains on a ref_*
+    column any more (ml.feature_selection.unserved_columns), and a warning that
+    cannot clear trains its reader to skip the list it sits in."""
     now = now or datetime.now(UTC)
     try:
         played = _serie_a_fixtures_kicked_off(now, STATS_GRACE_HOURS * 3600, 7 * 86400)
@@ -1462,6 +1471,18 @@ def check_referee_coverage(now: datetime | None = None) -> Dict:
              if isinstance(r, str) and r.strip()}
     missing = [f"{h} vs {a} ({d})" for d, h, a in played
                if (d, normalize_team(h or ""), normalize_team(a or "")) not in named]
+    last_named = max((d for d, _h, _a in named), default="")
+    if missing and len(missing) == len(played):
+        try:
+            silent_days = (now.date() - datetime.strptime(last_named, "%Y-%m-%d").date()).days if last_named else None
+        except ValueError:
+            silent_days = None
+        if silent_days is None or silent_days >= REFEREE_SOURCE_SILENT_DAYS:
+            since = f"since {last_named}" if last_named else "for any Serie A match on record"
+            return {"status": "OK", "watch": True, "missing": missing,
+                    "detail": f"watch, not gating: the match record's source has named no Serie A referee {since} "
+                              f"({len(missing)} recent match(es) unnamed). Training excludes ref_* columns; "
+                              "a model still reading one is named by the served-input check."}
     if missing:
         return {"status": "WARNING", "missing": missing,
                 "detail": f"{len(missing)} of {len(played)} finished Serie A match(es) have no referee in "
