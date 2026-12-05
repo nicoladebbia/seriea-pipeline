@@ -1,5 +1,7 @@
 # AUGUST 2026 REACTIVATION RUNBOOK
 
+> **Historical (as of 2026-12).** This is the August 2026 season-start runbook for the system as it was then: Sofascore / FBref / Understat ingests, 21 launchd jobs, the Premier League alongside Serie A. The December 2026 rebuild replaced the match record with ESPN, retired four jobs and removed the EPL. For the system as it runs now read the "2026-12 rebuild" section of `CLAUDE.md`; to bring it up, `python -m scripts.utils.install_launchd` installs the 17 jobs in `config/launchd/`. Nothing below is maintained.
+
 Single source for bringing the betting pipeline back for Serie A 2026-27.
 Written 2026-06-11. Execute top-to-bottom; each step has a verification.
 The traps are real — read the ⚠️ notes before acting.

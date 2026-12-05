@@ -10,9 +10,11 @@
 - **Quality:** A=147 · B=144 · C=6 · D=5 · F=19.
 
 ## Entry points — what actually runs the system
-21 launchd jobs (all loaded and firing — the season is running; re-count with
-`ls ~/Library/LaunchAgents/com.seriea-pipeline.*.plist | wc -l`, never trust this number) + the
-Flask web app + cli.py. This is the entire command/subscription surface.
+17 launchd jobs, vendored as templates in `config/launchd/` and installed by
+`scripts/utils/install_launchd.py` (re-count with `ls config/launchd/*.plist | wc -l`, never trust this
+number) + the Flask web app + cli.py. This is the entire command/subscription surface. Retired, with
+the reason beside each name: `install_launchd.RETIRED_JOBS` (the EPL FBref scrape, the EPL Sofascore
+table watcher, the Sofascore friendlies ingest, the Understat player refresh).
 
 | Trigger (launchd plist) | Invokes | Module |
 |---|---|---|
@@ -25,9 +27,6 @@ Flask web app + cli.py. This is the entire command/subscription surface.
 | health-monitor | `monitor --quiet` | `scripts/pipeline/monitor.py` |
 | matchweek-retrain | `weekly_retrain` | `scripts/pipeline/weekly_retrain.py` |
 | weekly-data-refresh | `refresh_weekly_data` | `scripts/pipeline/refresh_weekly_data.py` |
-| scrape-epl-current | `scrape_epl_match_reports` | `scripts/data/scrape_epl_match_reports.py` |
-| sofascore-watcher | `sofascore_watcher` | `scripts/data/sofascore_watcher.py` |
-| friendlies-refresh | `scraper.sofascore_friendlies` | `scraper/sofascore_friendlies.py` |
 | telegram-bot | `telegram_bot` | `scripts/pipeline/telegram_bot.py` |
 | web-dashboard | `app.py` | `web/app.py` |
 | live-loop | `live_monitor.py --loop` | `scripts/data/live_monitor.py` (added 2026-09-06: arming + Odds API polls + ESPN fast tick, out of the web process) |
@@ -246,13 +245,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Fetch confirmed starting XIs from Sofascore API ~60 minutes before kickoff using existing curl_cffi + Cloudflare bypass infrastructure.
 - **Talks to:** imported_by: scraper/lineup_fetcher.py; imports: config/settings.py (DATA_DIR, UPCOMING_DIR), config/team_names.py (normalize_team), config/leagues.py (get_league_config, LEAGUE_REGISTRY), scraper/sofascore_events.py (_get_json, _jitter_delay, _BASE_URL)
 - **Quality signals:** 100+ LOC (partial read), _normalize_sofascore_team() with explicit mapping, get_sofascore_match_ids() builds match key → sofascore_id lookup, reuses sofascore_events infra for API calls.
-
-#### 🟢 `scraper/sofascore_standings.py` — grade A · keep *(added 2026-07-16)*
-- **Does:** Scrape a league table off Sofascore's ISR-fresh **HTML** tournament page (`__NEXT_DATA__` blob) — the canonical fallback when the API 403s. Owns the retry/backoff, the sentinel schema-break check, the negative cache and the failure breaker.
-- **Talks to:** imports: config/settings.py (get_current_season); imported_by: web/app.py (aliased to the original private `_live_standings_via_html` names — every call site unchanged), scripts/data/sofascore_watcher.py
-- **Why it exists:** extracted verbatim out of `web/app.py:335-524` so the watcher could share it — **importing `web.app` costs 134ms and starts TWO daemon threads** (`_auto_settle_loop` and the odds auto-poll the project CLAUDE.md documents as a credit burn). This module: 9ms, zero threads, no Flask. Proven a pure move — all 190 lines reproduce byte-for-byte under a 9-name rename map.
-- **Two known gaps, pinned by tests, deliberately not fixed (a move is not a behaviour change):** season is stamped from `get_current_season()` (boundary Aug 1), **not read off the page** — they disagree until Aug 1; and the sentinel checks one team, so it cannot catch a partial table (the 14-of-20 oracle is how).
-- **Quality signals:** 190 LOC, 16 tests against a committed real specimen (`tests/fixtures/sofascore/tournament_standings_serie_a.json`). No network in tests.
 
 #### 🟢 `scraper/squad_fetcher.py` — grade B · keep
 - **Does:** Live squad roster fetcher from API-Football (primary) and Football-Data.org (fallback) with 7-day cache TTL.

@@ -30,17 +30,17 @@ Each of these is handled explicitly in code, not hand-waved.
 ## Architecture
 
 ```
-scrapers (FBref, Football-Data, Understat, Sofascore, Open-Meteo, Transfermarkt)
-        │   public HTML/CSV/JSON, with HTML-fallback breakers for banned APIs
+sources (ESPN public JSON, football-data.co.uk, Open-Meteo, Transfermarkt)
+        │   one raw file per match kept on disk; the tables are re-parsed from it
         ▼
-parser/                  raw HTML/JSON ──► canonical Parquet, cross-source match_id mapping
+scripts/data/build_espn_record   raw JSON ──► canonical Parquet (results, line-ups, stats, shots; own shot-xG model)
         ▼
-features/  (~37 FeaturePlugin steps, ABC registry)  ──►  features_<league>.parquet  (~1,059 cols)
+features/  (FeaturePlugin steps, ABC registry)  ──►  features.parquet  (~900 columns, 8k matches)
         │   form · xG trends · Elo · H2H · referee · weather · squad value · market microstructure
         ▼
 ml/
   data.py           leakage-aware load: domain-imputation fit on TRAIN rows only, season-split CV
-  feature_selection recency-weighted walk-forward importance  ──► 126 features (odds excluded)
+  feature_selection recency-weighted walk-forward importance (odds excluded)
   ensemble.py       XGBoost + LightGBM + CatBoost ─► scipy-optimized blend ─► single calibrator
   calibration.py    isotonic vs temperature, auto-pick by ECE
   correction_layer  static (logistic on OOF) + rolling (EMA) bias correction
@@ -49,7 +49,7 @@ scripts/prediction · scripts/betting · web/  (Flask dashboard)   ── value-
         ▼
 ```
 
-**Data flow is one-directional and idempotent per stage:** each layer writes Parquet keyed by a deterministic `match_id`, so any stage can be recomputed without re-scraping. Coverage: 5 league configs, 21 seasons (2005-06 → 2025-26), per-league models (deliberately *not* one model across leagues — Serie A and the Premier League have different home-advantage and draw structure).
+**Data flow is one-directional and idempotent per stage:** each layer writes Parquet keyed by a deterministic `match_id`, so any stage can be recomputed without re-fetching. Coverage: Serie A results from 2005-06, line-ups and match stats from 2010-11, shot coordinates from 2013-14.
 
 ---
 
@@ -80,9 +80,9 @@ The bug this avoids (documented in `ml/ensemble.py`): isotonic regression applie
 
 - **Auto-selected calibration** (`ml/calibration.py`). Isotonic regression and single-parameter temperature scaling are both fit, and whichever yields lower ECE on a **chronological** held-out split wins — with a `MIN_CALIBRATION_SAMPLES = 200` guard that falls back to identity rather than calibrate on noise.
 
-- **HTML-fallback scraping with circuit breakers.** When Sofascore's API returns Cloudflare 403s, the scraper parses the `__NEXT_DATA__` JSON embedded in the public HTML, with measured per-page-tier freshness rules (hub pages are fresh ISR renders; match pages are data-free shells) and sentinel checks (`Inter` must appear in Serie A standings, `Arsenal` in the EPL) that trip a breaker on schema drift instead of silently writing garbage.
+- **One source per fact, kept raw.** The match record is ESPN's public JSON, archived one file per match (`scraper/espn_archive.py`) and parsed into the tables everything reads (`scripts/data/build_espn_record.py`). A source that refuses this machine is not scheduled: a job's exit code is decided only by steps that can succeed. Every row carries its `source`, a missing value is blank rather than 0, and a served fixture row is diffed against the row the model is later trained on (`health_check.check_served_vs_trained`).
 
-- **Plugin feature pipeline.** `features/build.py` orchestrates ~37 feature-engineering steps as `FeaturePlugin` (ABC) subclasses over a shared `FeatureState`, producing a ~1,059-column table. The provenance of every column → step is documented in `DATA_CATALOG.md`.
+- **Plugin feature pipeline.** `features/build.py` orchestrates the feature-engineering steps as `FeaturePlugin` (ABC) subclasses over a shared `FeatureState`. Upcoming fixtures go through the same pipeline as played matches, so the row a model is served is the row it was trained on. Column provenance is in `DATA_CATALOG.md`.
 
 ---
 
@@ -94,9 +94,9 @@ The bug this avoids (documented in `ml/ensemble.py`): isotonic regression applie
 | Data | pandas, pyarrow (Parquet), numpy, scipy |
 | ML | scikit-learn, xgboost, lightgbm, catboost, optuna |
 | Calibration / opt | isotonic + temperature scaling, `scipy.optimize` (Nelder-Mead, softmax-parameterized) |
-| Scraping | requests, beautifulsoup4, lxml; optional selenium/botasaurus |
+| Sources | requests, curl_cffi; ESPN public JSON, football-data.co.uk CSV, Open-Meteo, Transfermarkt |
 | Serving | Flask dashboard; Click CLI |
-| Tests | pytest — **850+ test functions across 46 files** |
+| Tests | pytest — 2,500+ tests across ~150 files; a test may not write the repo's `data/` or `logs/` |
 
 ---
 
@@ -132,7 +132,7 @@ ruff check . && mypy .
 
 ## Status
 
-Active personal project, run live on a schedule (21 launchd jobs + the Flask dashboard). **Honest about its ceiling:** the production model sits below the ~53–55% market SOTA on walk-forward 1X2 accuracy — exactly where an honest, odds-excluded model should be — and the repo is wired to flag any number that claims otherwise. The 1X2 "who-wins" markets are the only ones treated as bet-grade; goal-quantity and corners/cards markets were backtested, found to add no skill over the base rate, and **removed from every consumer** rather than left in to inflate the feature list.
+Active personal project, Serie A only, run live on a schedule (17 launchd jobs + the Flask dashboard and a Telegram bot). **Honest about its ceiling, and about the price.** A model's bar here is the de-vigged pre-match market, not the base rate: the trainer scores every model's out-of-fold probabilities against the price of the day and the status print says the result in words. Markets bet real stakes only after their settled record clears a fixed promotion bar (≥ 50 settled, ROI > 0, z ≥ 2.5); until then every pick is paper. The O/U Over 1.5 / 2.5 classifiers are the only models wired to the betting engine; the 1X2 ensemble feeds the dashboard and places no bet. Corners/cards and other markets that showed no skill over the base rate were **removed from every consumer** rather than left in to inflate the feature list. Read the current verdicts with `python3 scripts/diagnostics/print_model_status.py`.
 
 Two further sources of truth, both generated mechanically (not hand-written narrative):
 - [`ARCHITECTURE_MAP.md`](ARCHITECTURE_MAP.md) — per-file map (purpose, imports, liveness, quality grade) for the whole codebase.
