@@ -42,6 +42,9 @@ BANKROLL_FILE = DATA_DIR / "betting" / "bankroll.json"
 RESULTS_FILE = DATA_DIR / "upcoming" / "results.json"
 # Finals ESPN has delivered, and when each day may be asked again.
 ESPN_RESULTS_FILE = DATA_DIR / "cache" / "espn_results.json"
+# Every final since 2005-06 (scripts.data.build_espn_record): where a pending
+# entry older than the ESPN window finds its result.
+MATCH_RECORD_FILE = DATA_DIR / "parsed" / "matches.parquet"
 
 # Team name normalization — use the canonical mapping from config/team_names.py
 from config.team_names import normalize_team
@@ -60,9 +63,14 @@ from config.team_names import normalize_team
 #     range — at most ESPN_MAX_DAYS_PER_CALL per call, ESPN_REQUEST_GAP_S apart.
 #   * A day whose match is still in play is asked again on a doubling interval,
 #     starting from the settlement job's own five-minute tick.
-#   * Reach is `days_from` days back, the same reach /scores had. The grader
-#     matches a result to a bet by "Home vs Away" alone, so a result from further
-#     back could settle this season's bet on last season's fixture.
+#   * ESPN is asked `days_from` days back, the reach /scores had. A pending
+#     entry older than that takes its final from the match record on disk
+#     (_finals_from_record), no request. Until 2026-12-05 it took none: a bet
+#     still pending after three days stayed pending for good, and the system's
+#     ten weeks off left 39 of them.
+#   * A final settles a bet only when their days agree
+#     (bet_journal.result_is_for_bet): results are keyed "Home vs Away", and
+#     the same pairing is played again every season.
 # ---------------------------------------------------------------------------
 # A match is over 105 minutes after kickoff at the earliest: 90' + the 15-minute
 # interval. The match clock's settlement_check stage opens at the same mark.
@@ -129,6 +137,58 @@ def _journal_matches_awaiting_result() -> List[Dict]:
     return out
 
 
+def _finals_from_record(awaiting: List[Dict]) -> List[Dict]:
+    """Finals of these journaled matches from the match record, in the shape
+    fetch_scores returns, each carrying its ``day``.
+
+    The record is keyed by day and pairing, so each entry gets the final of its
+    own date (a day either side is accepted: a journal written in another
+    timezone can date an evening kickoff a day off). A match the record does
+    not hold as played is simply absent.
+    """
+    if not awaiting:
+        return []
+    try:
+        import pandas as pd
+
+        record = pd.read_parquet(MATCH_RECORD_FILE, columns=[
+            "match_date", "kickoff_time", "home_team", "away_team", "home_score", "away_score", "league"])
+    except (OSError, ValueError, KeyError, ImportError) as e:
+        log.warning("match record not readable for the results check: %s", e)
+        return []
+    record = record[record["home_score"].notna() & record["away_score"].notna()]
+    by_key: Dict[tuple, Dict] = {}
+    for row in record.to_dict("records"):
+        day = pd.Timestamp(row["match_date"]).strftime("%Y-%m-%d")
+        by_key[(row["league"], day, f"{row['home_team']} vs {row['away_team']}")] = {**row, "day": day}
+
+    out: List[Dict] = []
+    for m in awaiting:
+        try:
+            base = datetime.fromisoformat(m["day"])
+        except ValueError:
+            continue
+        for shift in (0, 1, -1):
+            day = (base + timedelta(days=shift)).strftime("%Y-%m-%d")
+            row = by_key.get((m["league"], day, m["match"]))
+            if row is not None:
+                break
+        else:
+            continue
+        kickoff = str(row.get("kickoff_time") or "")
+        out.append({
+            "id": f"record:{row['day']}:{m['match']}",
+            "completed": True,
+            "home_team": row["home_team"],
+            "away_team": row["away_team"],
+            "scores": [{"name": row["home_team"], "score": str(int(row["home_score"]))},
+                       {"name": row["away_team"], "score": str(int(row["away_score"]))}],
+            "commence_time": f"{row['day']}T{kickoff}:00Z" if len(kickoff) == 5 else "",
+            "day": row["day"],
+        })
+    return out
+
+
 def _kickoffs_by_match(days: set, now: datetime) -> Dict[tuple, datetime]:
     """(day, "Home vs Away") -> kickoff from the fixture calendar, for the days
     asked. A match the calendar does not know is simply absent."""
@@ -167,16 +227,18 @@ def _should_be_over(day: str, match: str, kickoffs: Dict[tuple, datetime], now: 
 
 
 def fetch_scores(days_from: int = 3) -> List[Dict]:
-    """Completed match scores for the last `days_from` days, in the shape The
-    Odds API /scores returned (parse_scores reads it unchanged), from ESPN.
+    """Completed match scores, in the shape The Odds API /scores returned
+    (parse_scores reads it unchanged): from ESPN for the last `days_from` days,
+    from the match record for a journaled match older than that.
 
     Returns every final delivered for those days — this call's and earlier
     ones', so a pick that settles later (player stats land 14h+ after the
     whistle) still finds its result. Makes no request when no journaled match
-    is past its final whistle and still without one.
+    is past its final whistle and still without one, and never one for a day
+    outside the window.
 
     Args:
-        days_from: how many days back a result may come from.
+        days_from: how many days back ESPN is asked.
     """
     from config.leagues import ACTIVE_LEAGUES
     from scripts.data import live_espn
@@ -190,9 +252,10 @@ def fetch_scores(days_from: int = 3) -> List[Dict]:
         return {f"{ev.get('home_team')} vs {ev.get('away_team')}"
                 for ev in (days.get(f"{league}|{day}") or {}).get("events", [])}
 
-    awaiting = [m for m in _journal_matches_awaiting_result()
-                if m["league"] in ACTIVE_LEAGUES and m["league"] in live_espn.LEAGUE_SLUGS
-                and m["day"] >= earliest]
+    journaled = [m for m in _journal_matches_awaiting_result()
+                 if m["league"] in ACTIVE_LEAGUES and m["league"] in live_espn.LEAGUE_SLUGS]
+    awaiting = [m for m in journaled if m["day"] >= earliest]
+    older = [m for m in journaled if m["day"] < earliest]
     kickoffs = _kickoffs_by_match({m["day"] for m in awaiting}, now)
     needed: Dict[tuple, set] = {}
     for m in awaiting:
@@ -251,6 +314,11 @@ def fetch_scores(days_from: int = 3) -> List[Dict]:
         league, day = key.rsplit("|", 1)
         if day >= earliest and league in ACTIVE_LEAGUES:
             out.extend(entry.get("events", []))
+    if older:
+        from_record = _finals_from_record(older)
+        log.info("Results: %d journaled match(es) older than %s, %d with a final in the match record",
+                 len(older), earliest, len(from_record))
+        out.extend(from_record)
     if not asked:
         log.debug("Results: no journaled match awaiting a final — no request (%d final(s) on file)", len(out))
     return out
@@ -307,6 +375,7 @@ def parse_scores(raw_scores: List[Dict]) -> Dict[str, Dict]:
             "total_goals": home_score + away_score,
             "btts": home_score > 0 and away_score > 0,
             "commence_time": event.get("commence_time", ""),
+            "day": event.get("day") or str(event.get("commence_time") or "")[:10],
             "completed": True,
         }
 
@@ -520,7 +589,7 @@ def _settle_bets_locked(results: Dict[str, Dict]) -> Dict:
     journal_bets = []
     use_journal = False
     try:
-        from scripts.betting.bet_journal import get_pending_bets
+        from scripts.betting.bet_journal import get_pending_bets, result_is_for_bet
         from scripts.betting.bet_journal import settle_bet as journal_settle
         journal_bets = get_pending_bets()
         if journal_bets:
@@ -595,25 +664,21 @@ def _settle_bets_locked(results: Dict[str, Dict]) -> Dict:
     push_count = 0
     total_profit = 0.0
 
-    # Track already-settled bets to avoid double settlement.
-    # Key includes selection to avoid collapsing different bets on same match+market
-    # (e.g., Over 2.5 and Under 2.5 on the same match).
-    # Normalize: uppercase selection, h2h → 1X2 to prevent case/market dupes.
-    def _norm_market(m):
-        return "1X2" if m.upper() in ("H2H", "1X2", "MONEYLINE") else m
-
-    settled_matches = {
-        h.get("match", "") + "_" + _norm_market(h.get("market", "h2h")) + "_" + h.get("selection", "").upper()
-        for h in history if h.get("status") in ("won", "lost", "push")
-    }
+    # A journal entry the history already holds as settled is not settled twice.
+    # By the entry's own id, which starts with its date. Until 2026-12-05 the key
+    # was match + market + selection: a pairing is played again every season and
+    # the bet is always Over on the same line, so last season's settled bet
+    # skipped this season's for good. Lazio vs Milan Over 1.5 of 2026-09-12
+    # (2-2, a winner) sat pending for twelve weeks behind the one of 2026-03-15.
+    settled_ids = {h.get("id") for h in history
+                   if h.get("id") and h.get("status") in ("won", "lost", "push")}
 
     for bet in bets:
         match_key = bet.get("match", "")
         market = bet.get("market", "h2h")
         selection = bet.get("selection", "")
-        bet_id = f"{match_key}_{_norm_market(market)}_{selection.upper()}"
 
-        if bet_id in settled_matches:
+        if bet.get("_bet_id") in settled_ids:
             continue
 
         result = results.get(match_key)
@@ -635,6 +700,10 @@ def _settle_bets_locked(results: Dict[str, Dict]) -> Dict:
                     result = rv
                     log.info("Fuzzy match: %s → %s", match_key, rk)
                     break
+        if result and not result_is_for_bet(result, bet.get("date")):
+            log.debug("Result for %s is of %s, the bet is dated %s — not its match",
+                      match_key, result.get("day"), bet.get("date"))
+            result = None
         if not result:
             # Log warning for past matches not found in results
             bet_date = bet.get("date", "")
@@ -923,22 +992,6 @@ def fetch_and_settle() -> Dict:
     log.info("=" * 60)
     log.info("AUTO-RESULTS FETCHER")
     log.info("=" * 60)
-
-    # Warn about orphaned bets: results reach 3 days back and no further (the
-    # grader matches on team names alone, so an older result is never fetched).
-    try:
-        from scripts.betting.bet_journal import get_pending_bets
-        pending = get_pending_bets(include_superseded=False)
-        cutoff = (now_local() - timedelta(days=3)).strftime("%Y-%m-%d")
-        orphaned = [b for b in pending
-                    if b.get("date", "9999") < cutoff]
-        if orphaned:
-            matches = [f"{b['match']} ({b['date']})" for b in orphaned[:5]]
-            log.warning("Found %d orphaned bets older than 3 days (outside the results window): %s",
-                       len(orphaned), ", ".join(matches))
-            log.warning("These bets need manual settlement or a cached results lookup")
-    except Exception:
-        pass
 
     raw_scores = fetch_scores(days_from=3)
     if not raw_scores:

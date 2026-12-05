@@ -1026,7 +1026,7 @@ def settle_picks(results: dict[str, dict] | None = None) -> dict:
     completed dict); first-half markets need the goal timeline to hold the
     match; player props need the player's row in player_match_stats. Anything
     else stays pending and is counted once."""
-    from scripts.betting.bet_journal import get_pending_bets, settle_bet
+    from scripts.betting.bet_journal import get_pending_bets, result_is_for_bet, settle_bet
     pending = get_pending_bets(journal_path=PICKS_JOURNAL_PATH)
     summary = {"settled": 0, "won": 0, "push": 0, "voided": 0, "pending": len(pending),
                "ungradable": 0}
@@ -1041,6 +1041,8 @@ def settle_picks(results: dict[str, dict] | None = None) -> dict:
         match = bet.get("match", "")
         home, _, away = match.partition(" vs ")
         res = results.get(match)
+        if res is not None and not result_is_for_bet(res, bet.get("date")):
+            res = None  # the same pairing on another day
         canon = f"{bet.get('date')}_{home}_{away}"
         h1 = h1_scores.get(canon) if canon in tl_ids else None
         if canon in tl_ids and h1 is None:

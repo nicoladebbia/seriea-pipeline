@@ -28,3 +28,77 @@ def test_unreachable_superseded_bets_are_skipped_but_pending_ones_still_warn(mon
     assert any("Verona vs Milan" in w for w in warned)
     assert not any("Cagliari vs Napoli" in w for w in warned)
     assert any("Skipping 1 superseded" in r.getMessage() for r in caplog.records)
+
+
+def _settle(monkeypatch, pending, history, results):
+    import scripts.betting.bet_journal as bj
+
+    settled = []
+    monkeypatch.setattr(bj, "get_pending_bets", lambda *a, **k: pending)
+    monkeypatch.setattr(bj, "settle_bet", lambda bet_id, **kw: settled.append((bet_id, kw["status"], kw["profit"])))
+    monkeypatch.setattr(rf, "_load_history", lambda: history)
+    monkeypatch.setattr(rf, "_save_history", lambda h: None)
+    monkeypatch.setattr(rf, "_rebuild_bankroll_from_history", lambda: None)
+    monkeypatch.setattr(rf, "_load_bankroll", lambda: {"current_balance": 1000.0, "peak_balance": 1000.0, "lowest_balance": 1000.0})
+    return rf._settle_bets_locked(results), settled
+
+
+_LAZIO_MILAN_2_2 = {"Lazio vs Milan": {"match": "Lazio vs Milan", "home_team": "Lazio", "away_team": "Milan",
+                                       "home_score": 2, "away_score": 2, "result": "DRAW", "total_goals": 4,
+                                       "btts": True, "commence_time": "2026-09-12T18:45:00Z", "day": "2026-09-12",
+                                       "completed": True}}
+
+
+def _over_1_5(day: str, status: str = "pending") -> dict:
+    return {"bet_id": f"{day}_Lazio_vs_Milan_OU_1.5_OVER_1.5", "match": "Lazio vs Milan", "date": day,
+            "market": "O/U 1.5", "selection": "Over 1.5", "odds": 1.42, "stake": 14.21, "status": status}
+
+
+def test_last_seasons_settled_bet_does_not_keep_this_seasons_pending(monkeypatch, ledger_in_tmp):
+    """The "already settled" key was match + market + selection. Lazio vs Milan
+    Over 1.5 of 2026-09-12 finished 2-2 and sat pending for twelve weeks behind
+    the same bet of 2026-03-15."""
+    history = [{"id": "2026-03-15_Lazio_vs_Milan_OU_1.5_OVER_1.5", "match": "Lazio vs Milan", "date": "2026-03-15",
+                "market": "O/U 1.5", "selection": "Over 1.5", "status": "lost"}]
+
+    out, settled = _settle(monkeypatch, [_over_1_5("2026-09-12")], history, _LAZIO_MILAN_2_2)
+
+    assert out["settled"] == 1 and out["won"] == 1
+    assert settled == [("2026-09-12_Lazio_vs_Milan_OU_1.5_OVER_1.5", "won", 5.97)]
+
+
+def test_an_entry_the_history_already_holds_is_not_settled_twice(monkeypatch, ledger_in_tmp):
+    history = [{"id": "2026-09-12_Lazio_vs_Milan_OU_1.5_OVER_1.5", "match": "Lazio vs Milan", "date": "2026-09-12",
+                "market": "O/U 1.5", "selection": "Over 1.5", "status": "won"}]
+    out, settled = _settle(monkeypatch, [_over_1_5("2026-09-12")], history, _LAZIO_MILAN_2_2)
+    assert out["settled"] == 0 and settled == []
+
+
+def test_a_final_of_another_day_settles_nothing(monkeypatch, ledger_in_tmp):
+    """Results are keyed "Home vs Away": next season's bet on the pairing must not take this one's score."""
+    out, settled = _settle(monkeypatch, [_over_1_5("2027-03-07")], [], _LAZIO_MILAN_2_2)
+    assert out["settled"] == 0 and settled == []
+
+
+def test_the_paper_and_pick_graders_hold_a_final_to_the_bets_day(monkeypatch, tmp_path):
+    import json
+
+    import scripts.betting.bet_journal as bj
+    import scripts.betting.picks as picks
+
+    def journal(path, day):
+        row = {**_over_1_5(day), "stake": 10.0, "league": "serie_a"}
+        path.write_text(json.dumps({"metadata": {}, "bets": {row["bet_id"]: row}}))
+
+    monkeypatch.setattr(bj, "PAPER_JOURNAL_PATH", tmp_path / "paper.json")
+    monkeypatch.setattr(picks, "PICKS_JOURNAL_PATH", tmp_path / "picks.json")
+    monkeypatch.setattr(picks, "_first_half_scores", lambda: {})
+    monkeypatch.setattr(picks, "_timeline_match_ids", lambda: set())
+
+    journal(bj.PAPER_JOURNAL_PATH, "2027-03-07")
+    journal(picks.PICKS_JOURNAL_PATH, "2027-03-07")
+    assert bj.settle_paper_bets(_LAZIO_MILAN_2_2)["settled"] == 0
+    assert picks.settle_picks(_LAZIO_MILAN_2_2)["settled"] == 0
+
+    journal(bj.PAPER_JOURNAL_PATH, "2026-09-12")
+    assert bj.settle_paper_bets(_LAZIO_MILAN_2_2)["settled"] == 1

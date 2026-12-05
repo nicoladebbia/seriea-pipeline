@@ -76,6 +76,7 @@ def espn(monkeypatch, tmp_path):
     monkeypatch.setattr(live_espn, "_scoreboard", feed.scoreboard)
     monkeypatch.setattr(live_espn, "_get_json", lambda url: pytest.fail(f"real ESPN request: {url}"))
     monkeypatch.setattr(rf, "ESPN_RESULTS_FILE", tmp_path / "cache" / "espn_results.json")
+    monkeypatch.setattr(rf, "MATCH_RECORD_FILE", tmp_path / "parsed" / "matches.parquet")  # none unless a test writes one
     monkeypatch.setattr(rf, "now_utc", lambda: clock["now"])
     monkeypatch.setattr(rf.time, "sleep", naps.append)
     monkeypatch.setattr(bet_journal, "JOURNAL_PATH", journals.paths["real"])
@@ -125,6 +126,7 @@ def test_a_finished_day_parses_into_the_results_the_grader_takes(espn):
         "total_goals": 1,
         "btts": False,
         "commence_time": "2026-11-29T11:30:00Z",  # the Odds API's own time format
+        "day": "2026-11-29",                      # what a bet's date is held to
         "completed": True,
     }
     assert results["Sassuolo vs Napoli"]["result"] == "DRAW" and results["Sassuolo vs Napoli"]["total_goals"] == 0
@@ -246,19 +248,70 @@ def test_a_league_that_is_not_active_is_never_asked(espn):
     assert rf.fetch_scores() == [] and espn.requests == []
 
 
-def test_results_reach_days_from_back_and_no_further(espn):
-    """The grader matches a result to a bet by "Home vs Away" alone, so an old
-    final could settle this season's bet on last season's fixture."""
+def _record(espn, *rows: tuple[str, str, str, float | None, float | None]) -> None:
+    """The match record on disk: (day, home, away, home_score, away_score)."""
+    import pandas as pd
+
+    rf.MATCH_RECORD_FILE.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([
+        {"match_date": pd.Timestamp(day), "kickoff_time": "18:45", "home_team": home, "away_team": away,
+         "home_score": hs, "away_score": as_, "league": "serie_a"}
+        for day, home, away, hs, as_ in rows
+    ]).to_parquet(rf.MATCH_RECORD_FILE)
+
+
+def test_espn_is_asked_days_from_back_and_no_further(espn):
     espn.boards["20261129"] = _board("2026-11-29")
     espn.journals.write("real", {"match": "Como vs Juventus", "date": "2026-11-29", "league": "serie_a"})
     espn.clock["now"] = datetime(2026, 12, 2, 23, 0, tzinfo=UTC)  # three days on: still inside
     assert rf.fetch_scores(days_from=3) and len(espn.requests) == 1
 
     espn.clock["now"] = datetime(2026, 12, 3, 0, 30, tzinfo=UTC)  # the day has left the window
-    assert rf.fetch_scores(days_from=3) == [], "a final from outside the window was served"
+    assert rf.fetch_scores(days_from=3) == [], "ESPN's final from outside the window was served"
     espn.journals.write("real", {"match": "Udinese vs Fiorentina", "date": "2026-11-29", "league": "serie_a"})
     rf.ESPN_RESULTS_FILE.unlink()
     assert rf.fetch_scores(days_from=3) == [] and len(espn.requests) == 1, "an orphaned bet re-opened the poll"
+
+
+def test_a_bet_still_pending_after_the_window_takes_its_final_from_the_match_record(espn):
+    """The system was off from 2026-09-30 to 2026-12: 39 journal entries came
+    back older than three days and nothing could ever settle them."""
+    espn.journals.write("real", {"match": "Lazio vs Milan", "date": "2026-09-12", "league": "serie_a"})
+    espn.journals.write("picks", {"match": "Parma vs Genoa", "date": "2026-09-20", "league": "serie_a"},
+                        {"match": "Atlantide vs Inter", "date": "2026-09-20", "league": "serie_a"})
+    _record(espn, ("2026-03-15", "Lazio", "Milan", 1.0, 0.0),            # last season's meeting
+            ("2026-09-12", "Lazio", "Milan", 2.0, 2.0),
+            ("2026-09-20", "Parma", "Genoa", 2.0, 1.0),
+            ("2026-12-06", "Atlantide", "Inter", None, None))            # not played
+
+    raw = rf.fetch_scores(days_from=3)
+
+    assert espn.requests == [], "an old day is read from disk, never asked of ESPN"
+    assert set(raw[0]) >= ODDS_API_SCORES_KEYS
+    results = rf.parse_scores(raw)
+    assert set(results) == {"Lazio vs Milan", "Parma vs Genoa"}
+    lazio = results["Lazio vs Milan"]
+    assert (lazio["home_score"], lazio["away_score"], lazio["total_goals"]) == (2, 2, 4)
+    assert lazio["day"] == "2026-09-12" and lazio["commence_time"] == "2026-09-12T18:45:00Z"
+
+
+def test_the_record_gives_a_bet_the_final_of_its_own_day_or_none(espn):
+    espn.journals.write("real", {"match": "Lazio vs Milan", "date": "2026-09-12", "league": "serie_a"})
+    _record(espn, ("2026-03-15", "Lazio", "Milan", 1.0, 0.0))            # only last season's is on file
+    assert rf.fetch_scores(days_from=3) == []
+
+    _record(espn, ("2026-03-15", "Lazio", "Milan", 1.0, 0.0), ("2026-09-13", "Lazio", "Milan", 0.0, 3.0))
+    (final,) = rf.fetch_scores(days_from=3)                              # journaled a day off: same match
+    assert final["day"] == "2026-09-13" and final["scores"][1] == {"name": "Milan", "score": "3"}
+
+
+def test_a_final_belongs_to_a_bet_only_on_its_own_day():
+    final = {"day": "2026-03-15", "commence_time": "2026-03-15T19:45:00Z"}
+    assert bet_journal.result_is_for_bet(final, "2026-03-15")
+    assert bet_journal.result_is_for_bet(final, "2026-03-14")            # dated in another timezone
+    assert not bet_journal.result_is_for_bet(final, "2026-09-12")        # the same pairing, next season
+    assert bet_journal.result_is_for_bet({"commence_time": "2026-03-15T19:45:00Z"}, "2026-03-16")
+    assert bet_journal.result_is_for_bet({}, "2026-09-12") and bet_journal.result_is_for_bet(final, None)
 
 
 def test_days_are_asked_a_second_apart_and_four_a_call_at_most(espn):

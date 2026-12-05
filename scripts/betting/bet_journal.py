@@ -28,7 +28,7 @@ import inspect
 import json
 import logging
 import shutil
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
 from typing import Dict, List
@@ -603,6 +603,23 @@ def get_settled_bets(journal_path: Path | None = None) -> List[Dict]:
     return sorted(settled, key=lambda b: b.get("settled_at") or "")
 
 
+def result_is_for_bet(result: Dict, bet_date) -> bool:
+    """Does this final belong to a bet dated ``bet_date``?
+
+    Results are keyed "Home vs Away", and that pairing is played again every
+    season: the day has to agree too. One day of slack, because a journal
+    written in another timezone can date an evening kickoff a day off. A result
+    or a bet with no readable day on it is taken as matching (shapes written
+    before 2026-12-05 carry none).
+    """
+    day = str(result.get("day") or result.get("commence_time") or "")[:10]
+    try:
+        gap = abs((datetime.fromisoformat(day) - datetime.fromisoformat(str(bet_date or "")[:10])).days)
+    except ValueError:
+        return True
+    return gap <= 1
+
+
 def settle_paper_bets(results: Dict[str, Dict]) -> Dict:
     """Grade pending PAPER bets against fetched results and settle them in
     the paper journal. Flat-stake P&L; bankroll/history caches untouched.
@@ -625,7 +642,7 @@ def settle_paper_bets(results: Dict[str, Dict]) -> Dict:
                         or rk.replace(" - ", " vs ") == match):
                     res = rv
                     break
-        if res is None:
+        if res is None or not result_is_for_bet(res, bet.get("date")):
             continue
 
         status = (res.get("status") or "").lower()
