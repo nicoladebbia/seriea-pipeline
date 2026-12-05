@@ -10,8 +10,23 @@ Depends on: stdlib only (base layer — nothing in this repo may be imported her
 import logging
 import os
 import re
+import sys
 from datetime import date
 from pathlib import Path
+
+
+def in_test_process() -> bool:
+    """True inside a pytest run: while a test body runs AND while pytest collects.
+
+    PYTEST_CURRENT_TEST exists only while a test runs (a child spawned by a
+    test inherits it); `pytest` in sys.modules also covers the imports pytest
+    makes during collection. A module that opens a log file at import asks
+    this first: until 2026-12-04 importing scheduler / monitor / telegram_bot
+    / logging_config from a test created and held open the real
+    logs/*.log, so anything a test logged through them landed in the live
+    log. No production module imports pytest.
+    """
+    return bool(os.environ.get("PYTEST_CURRENT_TEST")) or "pytest" in sys.modules
 
 
 def _load_dotenv_once() -> None:

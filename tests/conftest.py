@@ -1,7 +1,10 @@
 """Shared fixtures for the Serie A pipeline test suite."""
 
+import errno
 import os
+import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -27,6 +30,345 @@ def pytest_configure(config):
     """Register custom markers."""
     config.addinivalue_line("markers", "integration: integration tests (may touch disk/data)")
     config.addinivalue_line("markers", "slow: tests that take >30 seconds")
+
+
+# ---------------------------------------------------------------------------
+# Tripwire: the repo's real data/ and logs/ are read-only for tests
+# ---------------------------------------------------------------------------
+# Measured 2026-12-04: one `pytest tests/` wrote 19 real files from 59 tests,
+# among them the live bankroll.json, history.json, risk_state.json
+# (reduce_stakes true -> false), both ledger locks and scheduler_state.json.
+# Each of those tests believed it had redirected everything. Per-test
+# discipline does not hold, so the guard is in the process, like notify's:
+#
+#   1. An audit hook sees every Python-level write of THIS process (open for
+#      writing, rename/replace, remove, truncate, utime, link, rmtree). Once
+#      collection is over, one aimed at the real data/ or logs/ raises
+#      PermissionError before it happens, and the test that tried fails by
+#      name even when the code under test swallowed the error, with the call
+#      chain that asked for it (an atomic write shows up as a temp file name).
+#      Exact, free, and it covers ALL of data/ and logs/.
+#   2. A stat-only scan of the state files catches what no hook can see: a
+#      subprocess, or a native writer (catboost / lightgbm save_model, duckdb,
+#      pyarrow called directly). It cannot tell a test's write from another
+#      process's, so it runs only on a tree no launchd job is installed for,
+#      and it paces itself to SCAN_BUDGET_S per test however big the tree gets.
+#
+# Directories are not tracked, only files.
+
+# What the stat scan covers: (directory under the repo root, depth). None
+# walks the whole subtree, 0 takes the directory's own files, 1 adds one level
+# of sub-directories. Not all of data/: the per-match raw dumps under
+# data/external/<source>/<dir>/ are tens of thousands of files and hold no
+# state. This only bounds the scan; the audit hook has no such limit.
+STATE_SCOPE: tuple[tuple[str, int | None], ...] = (
+    ("data", 0),  # pipeline_state.json and its siblings
+    ("data/betting", None),
+    ("data/monitoring", None),
+    ("data/upcoming", None),
+    ("data/predictions", None),
+    ("data/fantacalcio", None),
+    ("data/models", None),
+    ("data/features", 0),
+    ("data/parsed", 0),
+    ("data/external", 1),
+    ("data/bankroll", 0),  # state.json, the legacy snapshot the ledger still rewrites
+    ("data/pipeline", 0),  # t30_ticket_state.json
+    ("data/feedback", 0),  # lessons, factor adjustments, optimised weights
+    ("data/calibration", 0),
+    ("logs", None),
+)
+SCAN_BUDGET_S = 0.0025  # average stat-scan time per test: ~5 s on 2,000 tests
+
+
+def _canonical(path) -> str:
+    """One spelling per file: symlinks resolved, case folded. ~/Projects/<repo>
+    is a symlink to ~/dev/<repo> on the machine this runs on, the launchd
+    templates name the former, and APFS does not tell Dev from dev."""
+    return os.path.realpath(path).casefold()
+
+
+# an absolute path inside a plist: XML, or one stripped to a JSON array
+_ABSOLUTE_PATH = re.compile(rb"/[^\s<>\"',:\[\]\x00-\x1f\x7f-\xff]+")
+
+
+def state_snapshot(root) -> dict[str, tuple[int, int]]:
+    """{path: (mtime_ns, size)} of every state file under `root`. Stat only."""
+    snap: dict[str, tuple[int, int]] = {}
+    stack = [(os.path.join(root, rel), depth) for rel, depth in STATE_SCOPE]
+    while stack:
+        base, depth = stack.pop()
+        try:
+            entries = os.scandir(base)
+        except OSError:  # not there on a fresh checkout
+            continue
+        with entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        if depth is None:
+                            stack.append((entry.path, None))
+                        elif depth > 0:
+                            stack.append((entry.path, depth - 1))
+                    else:
+                        st = entry.stat(follow_symlinks=False)
+                        snap[entry.path] = (st.st_mtime_ns, st.st_size)
+                except OSError:  # gone between the listing and the stat
+                    continue
+    return snap
+
+
+def state_diff(before: dict, after: dict) -> dict[str, str]:
+    """{path: "created" | "modified" | "deleted"} between two snapshots."""
+    if before == after:
+        return {}
+    changes = {path: "deleted" for path in before.keys() - after.keys()}
+    for path, signature in after.items():
+        old = before.get(path)
+        if old is None:
+            changes[path] = "created"
+        elif old != signature:
+            changes[path] = "modified"
+    return changes
+
+
+def launchd_jobs_share(root, agents_dir=None) -> bool:
+    """True when a launchd job installed on this machine runs out of `root`.
+
+    Those jobs write the same state files all day (the live loop's heartbeat
+    every 15 s), so on that tree a file that changed during a test proves
+    nothing about the test. A worktree or a fresh clone is never named in a
+    plist, so the scan stays on there. Every absolute path in a plist is
+    resolved before it is compared: a job installed through a symlinked or
+    differently-cased spelling of the repo runs out of the same folder.
+
+    Not detected: a process started by hand (web/app.py, cli.py). Its writes
+    fail whichever test closes the scan, marked "on disk only"."""
+    agents = Path(agents_dir) if agents_dir else Path.home() / "Library" / "LaunchAgents"
+    home = _canonical(root)
+    for plist in agents.glob("com.seriea-pipeline.*.plist"):
+        try:
+            raw = plist.read_bytes()
+        except OSError:
+            continue
+        for found in set(_ABSOLUTE_PATH.findall(raw)):
+            path = _canonical(os.fsdecode(found))
+            if path == home or path.startswith(home + os.sep):
+                return True
+    return False
+
+
+class RealTreeGuard:
+    """Who wrote under `root`/data or `root`/logs since the last check()."""
+
+    def __init__(self, root, *, scan: bool = True, scan_budget_s: float = SCAN_BUDGET_S,
+                 clock=time.perf_counter):
+        self.root = os.path.abspath(root)
+        # data/ and logs/ as the code spells them (root/data): the cheap test...
+        self._dirs = {os.path.join(self.root, name): name for name in ("data", "logs")}
+        self._prefixes = tuple(d + os.sep for d in self._dirs)
+        # ...and as the filesystem resolves them, for every other spelling.
+        self._real_dirs = {_canonical(d): d for d in self._dirs}
+        self.armed = False  # True: a write raises instead of happening
+        self._blocked: dict[str, str] = {}  # refused while armed -> who asked
+        self._seen: dict[str, tuple[bool, str]] = {}  # let through while not armed -> (existed before?, who asked)
+        self.scan = scan
+        self.scan_budget_s = scan_budget_s
+        self._clock = clock
+        self._snap = state_snapshot(self.root) if scan else {}
+        self._debt = 0.0  # scan seconds not yet paid for by tests
+        self._window: list[str] = []  # tests run since the last scan
+        self._told: set[str] = set()  # paths the hook already reported: the scan must not repeat them
+
+    def on_write(self, path: str) -> None:
+        """Called by the audit hook BEFORE the write, with an absolute path."""
+        if path not in self._dirs and not path.startswith(self._prefixes):
+            # Not under data/ or logs/ as spelled. It can still be the same
+            # file: the repo reached through a symlink (~/Projects/<repo>),
+            # data/ itself living on another volume, a link into the tree, or
+            # another letter case. Resolve it before letting it through.
+            path = self._respelled(path)
+            if path is None:
+                return
+        if self.armed:
+            self._blocked.setdefault(path, _repo_callers())
+            raise PermissionError(
+                errno.EACCES, "tests may not write the repo's real data/ or logs/ (tests/conftest.py)", path)
+        if path not in self._seen:
+            self._seen[path] = (os.path.lexists(path), _repo_callers())
+
+    def _respelled(self, path: str) -> str | None:
+        """`path` as root/data/... when it resolves into the tree, else None."""
+        try:
+            resolved = os.path.realpath(path)
+        except (OSError, ValueError):  # not a path the OS will open either
+            return None
+        folded = resolved.casefold()
+        for base, spelled in self._real_dirs.items():
+            if folded == base or folded.startswith(base + os.sep):
+                kept_case = resolved if len(resolved) == len(folded) else folded
+                return spelled + kept_case[len(base):]
+        return None
+
+    def _rel(self, path: str) -> str:
+        for base, name in self._dirs.items():
+            if path == base or path.startswith(base + os.sep):
+                return name + path[len(base):]
+        return os.path.relpath(path, self.root)
+
+    def check(self, nodeid: str | None = None, *, last: bool = False) -> list[str]:
+        """Report lines for everything that touched the real tree since the
+        previous check; empty when clean. `nodeid` is the test that just ran
+        (None before a test); `last` forces the scan that closes the session."""
+        blocked, self._blocked = self._blocked, {}
+        seen, self._seen = self._seen, {}
+        lines = [f"blocked   {self._rel(path)}  <- {who}" for path, who in blocked.items()]
+        for path, (existed, who) in seen.items():
+            exists = os.path.lexists(path)
+            if existed or exists:  # neither: a temp file that came and went
+                verb = "modified" if existed and exists else "created" if exists else "deleted"
+                lines.append(f"{verb:<9} {self._rel(path)}  <- {who}")
+        if self.scan:
+            self._told.update(blocked, seen)
+            if nodeid is not None:
+                lines += self._scan_lines(nodeid, last)
+        return lines
+
+    def _scan_lines(self, nodeid: str, last: bool) -> list[str]:
+        self._window.append(nodeid)
+        self._debt = max(0.0, self._debt - self.scan_budget_s)
+        if self._debt > 0 and not last:
+            return []  # this scan costs more than one test's budget: it covers several
+        started = self._clock()
+        now = state_snapshot(self.root)
+        self._debt += self._clock() - started
+        changes = {p: verb for p, verb in state_diff(self._snap, now).items() if p not in self._told}
+        window, self._window, self._told, self._snap = self._window, [], set(), now
+        if not changes:
+            return []
+        lines = [f"{verb:<9} {self._rel(path)}  [on disk only: a subprocess, a native writer, or another process]"
+                 for path, verb in sorted(changes.items())]
+        if len(window) > 1:
+            lines.append(f"the scan covers {len(window)} tests on a tree this size; it was one of: " + ", ".join(window))
+        return lines
+
+
+def _repo_callers(limit: int = 4) -> str:
+    """The repo code that asked for a write, innermost first: 'func (file:line) <- ...'."""
+    chain: list[str] = []
+    frame = sys._getframe(1)  # this file's own frames are filtered out below
+    while frame is not None and len(chain) < limit:
+        filename = frame.f_code.co_filename
+        if filename.startswith(_CODE_PREFIX) and filename != __file__ and "site-packages" not in filename:
+            chain.append(f"{frame.f_code.co_name} ({filename[len(_CODE_PREFIX):]}:{frame.f_lineno})")
+        frame = frame.f_back
+    return " <- ".join(chain) or "code outside the repo"
+
+
+_CODE_PREFIX = str(PROJECT_ROOT) + os.sep
+_GUARDS: list[RealTreeGuard] = []
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+# audit event -> (indexes of the paths it writes, replaces or removes; indexes of its dir_fd arguments)
+_FS_WRITES: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {
+    "os.rename": ((0, 1), (2, 3)),  # os.replace and Path.rename too: the source leaves, the target is replaced
+    "os.remove": ((0,), (1,)),  # os.unlink, Path.unlink
+    "os.truncate": ((0,), ()),
+    "os.utime": ((0,), (3,)),
+    "os.link": ((1,), (3,)),
+    "os.symlink": ((1,), (2,)),
+    "shutil.rmtree": ((0,), (1,)),
+}
+
+
+def _audit(event: str, args: tuple) -> None:
+    """sys.addaudithook callback: hand every file write of this process to the
+    guards. Runs for EVERY audit event, so the first line is the way out.
+
+    One blind spot: the "open" event does not carry dir_fd, so
+    os.open(relative, ..., dir_fd=fd) is read against the working directory.
+    Nothing in this repo opens files that way."""
+    if event != "open" and event not in _FS_WRITES:
+        return
+    try:
+        if event == "open":  # (path, mode, flags); mode is None for os.open
+            mode, flags = args[1], args[2]
+            if isinstance(mode, str):
+                if mode == "r" or not set(mode) & {"w", "a", "x", "+"}:
+                    return
+            elif not (isinstance(flags, int) and flags & _WRITE_FLAGS):
+                return
+            raw = (args[0],)
+        else:
+            path_idx, fd_idx = _FS_WRITES[event]
+            if any(args[i] not in (-1, None) for i in fd_idx if i < len(args)):
+                return  # relative to an open directory, not to the cwd: not resolvable here
+            raw = tuple(args[i] for i in path_idx)
+        paths = [os.path.abspath(os.fsdecode(p)) for p in raw if not isinstance(p, int)]
+    except (TypeError, ValueError, OSError, IndexError):
+        return  # an audit hook that raises aborts the call it is watching
+    for guard in _GUARDS:
+        for path in paths:
+            guard.on_write(path)
+
+
+# REAL_TREE_SCAN=0 stands the stat scan down by hand, for a run made while a
+# backfill or a hand-started job is writing the tree (the scan cannot tell their
+# writes from a test's and fails whichever test closes the window). The audit
+# hook, which sees only this process, stays on either way.
+_TREE_GUARD = RealTreeGuard(
+    PROJECT_ROOT,
+    scan=os.environ.get("REAL_TREE_SCAN", "1") != "0" and not launchd_jobs_share(PROJECT_ROOT),
+)
+_GUARDS.append(_TREE_GUARD)
+sys.addaudithook(_audit)
+
+_REAL_TREE_RULE = (
+    "Tests may not write the repo's real data/ or logs/ (a 'blocked' write was refused, the others happened). "
+    "Send it to tmp_path: monkeypatch the path constant the module resolves, or pass its path argument."
+)
+
+
+def pytest_collection_finish(session):
+    """Imports are over: from here on a write to the real tree is refused."""
+    _TREE_GUARD.armed = True
+
+
+def real_tree_tripwire(guard: RealTreeGuard, request):
+    """What the autouse fixture below runs, around one test."""
+    early = guard.check()
+    if early:
+        pytest.fail("\n  ".join([
+            "Something reached for the real tree before this test's body ran: an import at collection time, a "
+            "module/session-scoped fixture, or the previous test's teardown. " + _REAL_TREE_RULE, *early]),
+            pytrace=False)
+    yield
+    late = guard.check(request.node.nodeid, last=request.node is request.session.items[-1])
+    if late:
+        pytest.fail("\n  ".join(["This test reached for the real tree. " + _REAL_TREE_RULE, *late]), pytrace=False)
+
+
+def real_tree_session_end(guard: RealTreeGuard, session) -> list[str]:
+    """After the last teardown: the scan window still open (the last test may
+    have been skipped) and whatever session-scoped teardown wrote. No test is
+    left to fail, so the run goes red: exit status 1, and one error report of
+    its own so the ERRORS section and the count on the last line both show it
+    (a section printed here would sit above a green "N passed")."""
+    lines = guard.check("<after the last test>", last=True)
+    if lines:
+        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+        if reporter is not None:
+            reporter.stats.setdefault("error", []).append(pytest.TestReport(
+                nodeid="tests/conftest.py::real data/ or logs/ touched outside any test",
+                location=("tests/conftest.py", None, "the test session"), keywords={},
+                outcome="failed", when="teardown",
+                longrepr="\n  ".join(["After the last test, or in a scan no test closed. " + _REAL_TREE_RULE, *lines])))
+        if session.exitstatus in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED):
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    return lines
+
+
+def pytest_sessionfinish(session, exitstatus):
+    real_tree_session_end(_TREE_GUARD, session)
 
 
 # ---------------------------------------------------------------------------
@@ -146,6 +488,71 @@ def sample_odds():
             ],
         },
     }
+
+
+@pytest.fixture(autouse=True)
+def _real_tree_untouched(request):
+    """Fails the test that writes the repo's real data/ or logs/, naming the files."""
+    yield from real_tree_tripwire(_TREE_GUARD, request)
+
+
+@pytest.fixture
+def ledger_in_tmp(tmp_path, monkeypatch):
+    """The whole ledger in tmp_path: its journal and the caches rebuilt from it.
+
+    ledger.rebuild_caches() runs at the end of EVERY settlement path and reads
+    the ledger module's own JOURNAL_PATH, so redirecting bet_journal alone left
+    it rebuilding the real bankroll.json / history.json. Same file name as the
+    journal redirects use, so both modules agree on one journal, as in production.
+    """
+    from scripts.betting import ledger as _ledger
+    for name, fname in (("JOURNAL_PATH", "bet_journal.json"), ("BANKROLL_PATH", "bankroll.json"),
+                        ("HISTORY_PATH", "history.json"), ("STATE_JSON_PATH", "bankroll_state.json")):
+        monkeypatch.setattr(_ledger, name, tmp_path / fname)
+    return tmp_path
+
+
+@pytest.fixture
+def engine_artifacts_in_tmp(tmp_path, monkeypatch):
+    """A test that builds the prediction engine (or calls run_predictions) asks
+    for this. The engine writes as it loads: the player-xG profiles and the
+    formation database are rebuilt and SAVED on every init, each prediction is
+    appended to the prediction ledger, and a run with fixtures on disk goes on
+    to write current_form.json, weather.json and predictions.json. Every JSON
+    the modules below write under data/ lands at the same relative path under
+    tmp_path instead. Only the writes move: the engine still reads whatever
+    real data is on disk. (A writer this list misses is refused by the
+    tripwire and named in the failure; add its module here.)"""
+    import importlib
+
+    from config import settings as _settings
+    from ml import correction_layer as _cl
+
+    out = tmp_path / "engine_data"
+    real = Path(_settings.DATA_DIR)
+
+    def _write_under_tmp(path, *args, **kwargs):
+        path = Path(path)
+        if path.is_relative_to(real):
+            path = out / path.relative_to(real)
+        return _settings.atomic_write_json(path, *args, **kwargs)
+
+    for name in ("features.formation_analysis", "features.player_xg_model",
+                 "scripts.prediction.ensemble_prediction_engine", "scripts.prediction.predict_unified",
+                 "scripts.prediction.current_form_calculator", "scripts.prediction.weather_integration",
+                 "scripts.prediction.referee_integration"):
+        monkeypatch.setattr(importlib.import_module(name), "atomic_write_json", _write_under_tmp)
+    monkeypatch.setattr(_cl, "PREDICTION_LEDGER_PATH", out / "predictions" / "prediction_ledger.jsonl")
+    return out
+
+
+@pytest.fixture(autouse=True)
+def _risk_state_isolated(tmp_path, monkeypatch):
+    """risk_state.json is rewritten by every check_risk_gates() call, and a
+    plain read reaches one (ledger.get_metrics -> alerts -> the gates). The
+    live file flipped from reduce_stakes=true to false after a suite run."""
+    from scripts.betting import risk_controls as _rc
+    monkeypatch.setattr(_rc, "RISK_STATE_PATH", tmp_path / "risk_state.json")
 
 
 @pytest.fixture(autouse=True)

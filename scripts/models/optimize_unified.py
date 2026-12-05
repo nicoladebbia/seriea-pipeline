@@ -66,7 +66,6 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 MARKET_MODELS_DIR = MODELS_DIR / "markets"
-MARKET_MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 LABEL_MAP = {"H": 0, "D": 1, "A": 2}
 LABEL_NAMES = {0: "H", 1: "D", 2: "A"}

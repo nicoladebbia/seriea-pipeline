@@ -25,7 +25,7 @@ from scripts.utils.match_timing import now_local, now_utc, timedelta
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from config.settings import DATA_DIR, PROJECT_ROOT, atomic_write_json
+from config.settings import DATA_DIR, PROJECT_ROOT, atomic_write_json, in_test_process
 
 # Try to import APScheduler (optional)
 try:
@@ -98,19 +98,22 @@ LOG_BACKUP_COUNT = 3          # Keep 3 rotated backups (.1, .2, .3)
 
 # Logging setup
 LOG_FILE = PROJECT_ROOT / "logs" / "scheduler.log"
-LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 
 from logging.handlers import RotatingFileHandler
+
+# The file handler opens scheduler.log the moment it is built, whether or not
+# basicConfig goes on to install it — so a test process builds none.
+_log_handlers: list[logging.Handler] = [logging.StreamHandler()]
+if not in_test_process():
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _log_handlers.insert(0, RotatingFileHandler(
+        LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT
+    ))
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        RotatingFileHandler(
-            LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT
-        ),
-        logging.StreamHandler()
-    ]
+    handlers=_log_handlers,
 )
 log = logging.getLogger(__name__)
 

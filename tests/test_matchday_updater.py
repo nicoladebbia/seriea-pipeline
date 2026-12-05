@@ -240,9 +240,10 @@ def test_heal_from_espn_fills_incidents_and_team_stats_only_where_sofascore_left
     ts = int(datetime(2026, 9, 4, 18, 45, tzinfo=timezone.utc).timestamp())
     monkeypatch.setattr(mu, "_load_fixtures", lambda season, league="serie_a": [
         _fx(102, "Genoa", "Como", ts), _fx(101, "Inter", "Napoli", ts + 86400),
-        # 103 has not kicked off: its time is relative to NOW, because a fixed
-        # date ten days after the others became "played" once the calendar passed it
-        _fx(103, "Roma", "Atalanta", int(datetime.now(timezone.utc).timestamp()) + 10 * 86400)])
+        _fx(103, "Roma", "Atalanta", ts + 10 * 86400)])                  # 103: not kicked off yet
+    # The clock is pinned two days after Genoa-Como: on the real one this test
+    # went red on 2026-09-14, the day fixture 103 "kicked off".
+    now = ts + 2 * 86400
     fetched = []
 
     def fake_summary(league, date, home, away):
@@ -259,7 +260,7 @@ def test_heal_from_espn_fills_incidents_and_team_stats_only_where_sofascore_left
         "home_fouls": 8, "home_passing_accuracy_count": 307, "home_passing_accuracy_total": 380,
         "home_passing_accuracy": 80.8})
 
-    out = mu.heal_from_espn(season="2026-2027", league="serie_a")
+    out = mu.heal_from_espn(season="2026-2027", league="serie_a", now=now)
     assert out["candidates"] == 1 and out["incidents_matches"] == 1 and out["incident_rows"] == 3
     assert out["stats_rows"] == 1 and out["unreachable"] == 0
     assert fetched == [("2026-09-04", "Genoa", "Como")]
@@ -281,7 +282,7 @@ def test_heal_from_espn_fills_incidents_and_team_stats_only_where_sofascore_left
     assert i["home_possession"] == 55.0 and pd.isna(i["data_source"]) and pd.isna(i["home_ht_score"])
 
     # idempotent: nothing left to heal, no fetch
-    again = mu.heal_from_espn(season="2026-2027", league="serie_a")
+    again = mu.heal_from_espn(season="2026-2027", league="serie_a", now=now)
     assert again["candidates"] == 0 and len(fetched) == 1
 
     # the day Sofascore answers, its rows replace the ESPN stand-ins

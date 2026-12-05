@@ -48,7 +48,6 @@ INPUTS = [
 ]
 
 
-FEATURES_PATH = "data/features/features.parquet"
 
 
 @pytest.fixture(scope="module")
@@ -60,15 +59,16 @@ def played_rows():
     is not a parity failure, it is a formula with nothing to compare against.
     The test below still fails if fewer than ten row-local formulas are left.
     """
-    import os
-
     import pyarrow.parquet as pq
 
-    if not os.path.exists(FEATURES_PATH):
+    from config.settings import DATA_DIR
+
+    path = DATA_DIR / "features" / "features.parquet"
+    if not path.exists():
         pytest.skip("no feature frame on disk: run `python cli.py features` first")
-    present = set(pq.read_schema(FEATURES_PATH).names)
+    present = set(pq.read_schema(path).names)
     cols = [c for c in dict.fromkeys(INPUTS + ROW_LOCAL + ["league", "match_date", "season"]) if c in present]
-    df = pd.read_parquet(FEATURES_PATH, columns=cols)
+    df = pd.read_parquet(path, columns=cols)
     df = df[df["league"] == "serie_a"].sort_values("match_date")
     # rows where every input AND every target is present -> exact comparison
     df = df.dropna(subset=[c for c in INPUTS + ROW_LOCAL if c in df.columns])

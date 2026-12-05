@@ -369,7 +369,7 @@ def _save_incidents(new_rows: list[dict], existing_ids: set) -> pd.DataFrame | N
     else:
         combined = new_df
 
-    _SOFASCORE_DIR.mkdir(parents=True, exist_ok=True)
+    _INCIDENTS_PATH.parent.mkdir(parents=True, exist_ok=True)
     combined.to_parquet(_INCIDENTS_PATH, index=False)
     log.info("Saved %d incidents to %s", len(combined), _INCIDENTS_PATH)
     return combined

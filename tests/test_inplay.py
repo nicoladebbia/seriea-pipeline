@@ -8,9 +8,36 @@ from scripts.betting import inplay
 from scripts.models import goal_process as gp
 
 
+def _test_profile() -> dict:
+    """The profile every test here prices with: default_profile() plus the
+    red-card multipliers as measured on Serie A 2017-26 (n=606: the ten-man
+    side scores at x0.62, its opponent at x1.53).
+
+    NOT gp.load_profile(): that reads data/models/goal_process/profile.json,
+    which is refitted after every timeline refresh. A test pricing with it
+    asserts against a moving model, and the red-card test simply failed on a
+    machine where the file had never been fitted."""
+    p = gp.default_profile()
+    p["red_mult"] = {"short": 0.62, "opp": 1.53, "n_matches": 606}
+    return p
+
+
 @pytest.fixture(scope="module")
 def prof():
-    return gp.load_profile()
+    return _test_profile()
+
+
+@pytest.fixture(autouse=True)
+def _no_fitted_files(tmp_path, monkeypatch):
+    """The engine reads two fitted files on its own when a caller passes none:
+    the profile (gp.load_profile() inside backtest / baseline_for_entry) and
+    the in-play backtest (shrink weight, baseline window). Both point at this
+    test's temp dir, so no test here prices off whatever the last refit left
+    under data/models/."""
+    path = tmp_path / "goal_process_profile.json"
+    path.write_text(json.dumps(_test_profile()))
+    monkeypatch.setattr(gp, "PROFILE_PATH", path)
+    monkeypatch.setattr(inplay, "BACKTEST_PATH", tmp_path / "no_inplay_backtest.json")
 
 
 # ------------------------------------------------------------- simulator
@@ -263,7 +290,7 @@ def test_backtest_runs_on_a_stored_matchday_and_writes_the_verdict(tmp_path, mon
 # ------------------------------------------------------------- red cards, baselines
 
 def test_a_red_card_moves_the_fair_price_against_the_ten_man_side(prof):
-    assert (prof.get("red_mult") or {}).get("short"), "profile.json has no red_mult: run goal_process --measure-red"
+    assert (prof.get("red_mult") or {}).get("short"), "the test profile lost its red_mult"
     level = gp.market_probs(gp.simulate_from_state(1.4, 1.1, 60, (1, 1), prof, n=6000, seed=3))
     home_red = gp.market_probs(gp.simulate_from_state(1.4, 1.1, 60, (1, 1), prof, n=6000, seed=3, red=(1, 0)))
     assert home_red["home_win"] < level["home_win"] - 0.05 and home_red["away_win"] > level["away_win"] + 0.05

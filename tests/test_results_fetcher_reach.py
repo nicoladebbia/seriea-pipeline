@@ -7,7 +7,10 @@ import logging
 import scripts.data.results_fetcher as rf
 
 
-def test_unreachable_superseded_bets_are_skipped_but_pending_ones_still_warn(monkeypatch, caplog):
+def test_unreachable_superseded_bets_are_skipped_but_pending_ones_still_warn(monkeypatch, caplog, ledger_in_tmp):
+    # ledger_in_tmp: the settler always ends in ledger.rebuild_caches(). The
+    # two rf stubs below cover only its FALLBACK writers, so this test used to
+    # rebuild the real bankroll.json / history.json from the real journal.
     import scripts.betting.bet_journal as bj
     old_sup = {"bet_id": "2026-03-20_X", "match": "Cagliari vs Napoli", "date": "2026-03-20", "market": "1X2",
                "selection": "1", "odds": 2.0, "stake": 0.0, "status": "superseded"}

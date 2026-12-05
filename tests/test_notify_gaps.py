@@ -390,16 +390,23 @@ _TG_TAGS = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del",
 _NASTY = 'Roma <b>& "Milan" <not-a-tag> 5>3 & <i'
 
 
-def _telegram_payloads(monkeypatch, transports, build, tmp_path=None) -> list[str]:
+def _telegram_payloads(monkeypatch, transports, build, tmp_path) -> list[str]:
     """The exact `text` the bot would POST, with delivery made impossible.
 
     Goes through the REAL `_notify_telegram` — conftest's tripwire yields the
     originals precisely so a test of the transport itself can ask for them —
     with `urllib.request.urlopen` replaced, so the bytes are the production
     bytes and not one of them leaves the process.
+
+    Delivery fails on purpose, and notify() reacts to that on disk: a critical
+    card no channel took is appended to logs/emergency_alerts.log, and the
+    scheduler cards persist their job state. Both go to tmp_path — the live
+    scheduler_state.json carried a job named `_NASTY` after one suite run.
     """
     import urllib.request
 
+    monkeypatch.setattr(N, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(N, "_SCHEDULER_STATE_PATH", tmp_path / "scheduler_state.json")
     real_telegram, _ = transports
     seen: list[dict] = []
 

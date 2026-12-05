@@ -38,7 +38,6 @@ from scraper.transfermarkt import TM_HEADERS
 log = logging.getLogger(__name__)
 
 INJURIES_DIR = DATA_DIR / "external" / "injuries"
-INJURIES_DIR.mkdir(parents=True, exist_ok=True)
 
 # Transfermarkt base URL
 TM_BASE = "https://www.transfermarkt.com"
@@ -470,6 +469,7 @@ def scrape_all_injuries(delay: float = 2.5, league: str = "serie_a") -> pd.DataF
     # Save to cache (league-specific filename for non-Serie A)
     suffix = f"_{league}" if league != "serie_a" else ""
     cache_path = INJURIES_DIR / f"injuries{suffix}_{date.today().isoformat()}.parquet"
+    cache_path.parent.mkdir(parents=True, exist_ok=True)  # here, not at import
     df.to_parquet(cache_path, index=False)
     log.info(f"Saved {len(df)} injuries to {cache_path}")
 

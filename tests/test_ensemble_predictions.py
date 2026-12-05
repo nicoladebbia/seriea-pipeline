@@ -14,6 +14,8 @@ Run with: python tests/test_ensemble_predictions.py
 import sys
 from pathlib import Path
 
+import pytest
+
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -21,6 +23,9 @@ import json
 import numpy as np
 import pandas as pd
 from datetime import datetime
+
+# every EnsemblePredictor built here writes as it loads, and each predict() appends to the ledger
+pytestmark = pytest.mark.usefixtures("engine_artifacts_in_tmp")
 
 
 class Results:

@@ -109,8 +109,7 @@ class APIUsageTracker:
     """
 
     def __init__(self, usage_file: Path = API_USAGE_FILE):
-        self._file = usage_file
-        self._file.parent.mkdir(parents=True, exist_ok=True)
+        self._file = usage_file  # its folder is made by the first _save (atomic_write_json), not at import
         self._usage = self._load()
 
     def _load(self) -> dict:
