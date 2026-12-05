@@ -16,6 +16,10 @@ plus the one table nothing else writes:
                      stands (``player_predictions.validate`` and
                      ``validate_halves``): the two files the match page reads a
                      player row's tier from. Nothing else writes them
+  6. lineup_gate     the line-up predictor scored again, walk-forward
+                     (``lineup_predictor.validate``): the gate file that decides
+                     whether a start probability is written. Nothing else
+                     writes it
 
 No Odds API call. Each step is independent: one failing does not stop the
 others, and the exit code is 1 when any of them failed.
@@ -139,6 +143,27 @@ def step_player_floors() -> StepResult:
     )
 
 
+def step_lineup_gate() -> StepResult:
+    """Walk-forward score of the line-up predictor at both horizons. The gate
+    it writes decides whether a start probability goes into the line-up file;
+    a gate that fails is a measurement, not a failed step."""
+    from scripts.prediction import lineup_predictor
+
+    result = lineup_predictor.validate()
+    said = []
+    for horizon, gate in result["gate"].items():
+        block = result["horizons"].get(horizon, {})
+        if not block.get("n"):
+            continue
+        said.append(
+            f"horizon {horizon}: {block['eleven_right']} of 11 right against {block['last_eleven_right']} for the "
+            f"last eleven, skill {gate['skill']}, z {gate['z']}, {'passed' if gate['passed'] else 'NOT passed'}"
+        )
+    if not said:
+        return StepResult(False, "no season of the record could be scored")
+    return StepResult(True, "; ".join(said))
+
+
 #: In order. A new step must be one that can succeed from this machine (module docstring).
 STEPS: tuple[tuple[str, Callable[[], StepResult]], ...] = (
     ("espn_record", step_espn_record),
@@ -146,6 +171,7 @@ STEPS: tuple[tuple[str, Callable[[], StepResult]], ...] = (
     ("weather", step_weather),
     ("id_mapping", step_id_mapping),
     ("player_floors", step_player_floors),
+    ("lineup_gate", step_lineup_gate),
 )
 
 

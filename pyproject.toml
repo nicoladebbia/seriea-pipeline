@@ -211,7 +211,6 @@ ignore = [
 "scripts/pipeline/scheduler.py" = ["S607"]
 "scripts/pipeline/telegram_bot.py" = ["F601", "S310"]   # "get_match_context" keyed twice
 "scripts/prediction/comparative_markets.py" = ["F811"]
-"scripts/prediction/player_positions.py" = ["UP024"]
 "scripts/utils/error_handling.py" = ["UP047"]
 "scripts/utils/ledger.py" = ["UP024"]
 "tests/test_fetch_upcoming_matches.py" = ["S105"]
@@ -365,7 +364,6 @@ module = [
     "scraper.lineup_fetcher",
     "scraper.referee",
     "scraper.sofascore_client",
-    "scraper.sofascore_friendlies",
     "scraper.sofascore_lineups",
     "scraper.transfermarkt",
     "scraper.upcoming",
@@ -374,7 +372,6 @@ module = [
     "scraper.xcomp_scraper",
     # scripts: 121 modules, 1493 errors
     "scripts.analysis.backtest_multimarket",
-    "scripts.analysis.backtest_preseason_signal",
     "scripts.analysis.backtest_unified",
     "scripts.analysis.calibration_analysis",
     "scripts.analysis.clv_analysis",
@@ -479,9 +476,7 @@ module = [
     "scripts.prediction.generate_epl_supplementary",
     "scripts.prediction.generate_unified_report",
     "scripts.prediction.h2h_generator",
-    "scripts.prediction.lineup_predictor",
     "scripts.prediction.match_stats_predictor",
-    "scripts.prediction.player_positions",
     "scripts.prediction.predict_league",
     "scripts.prediction.predict_unified",
     "scripts.prediction.sentiment_analyzer",
@@ -491,7 +486,6 @@ module = [
     "scripts.utils.error_handling",
     "scripts.utils.logging_config",
     # tests: 4 modules, 8 errors
-    "tests.test_lineup_preseason",
     "tests.test_live_loop",
     "tests.test_live_ping_gate",
     "tests.test_transfer_multisource",

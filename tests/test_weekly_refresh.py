@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 
 import pandas as pd
@@ -29,8 +30,15 @@ OK = StepResult(True, "fine")
 # ---------------------------------------------------------------------------
 
 
-def test_the_job_is_exactly_these_four_steps_in_this_order():
-    assert [name for name, _ in rwd.STEPS] == ["espn_record", "football_data", "weather", "id_mapping", "player_floors"]
+def test_the_job_is_exactly_these_steps_in_this_order():
+    assert [name for name, _ in rwd.STEPS] == [
+        "espn_record",
+        "football_data",
+        "weather",
+        "id_mapping",
+        "player_floors",
+        "lineup_gate",
+    ]
 
 
 def test_no_step_reaches_for_a_source_that_refuses_this_machine():
@@ -81,7 +89,7 @@ def _steps(monkeypatch, **outcomes) -> list[str]:
 
 
 @pytest.fixture
-def card(tmp_path, monkeypatch) -> list[dict]:
+def card(tmp_path, monkeypatch) -> Iterator[list[dict]]:
     import scripts.pipeline.notify as notify
 
     sent: list[dict] = []
@@ -381,8 +389,17 @@ def _floors(monkeypatch, *, starter_gate: dict, sub_gate: dict, halves_gate: dic
     from scripts.betting import player_predictions as floors
 
     calls: list[str] = []
-    monkeypatch.setattr(floors, "load_player_data", lambda *a, **k: calls.append("load") or "frame")
-    monkeypatch.setattr(floors, "build_player_features", lambda frame: calls.append("features") or "feat")
+
+    def load_player_data(*_a, **_k):
+        calls.append("load")
+        return "frame"
+
+    def build_player_features(_frame):
+        calls.append("features")
+        return "feat"
+
+    monkeypatch.setattr(floors, "load_player_data", load_player_data)
+    monkeypatch.setattr(floors, "build_player_features", build_player_features)
 
     def validate(pms=None, **kw):
         calls.append(f"validate:{pms}")

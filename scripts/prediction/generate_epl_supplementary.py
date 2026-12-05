@@ -965,19 +965,10 @@ def enrich_epl_standings_with_position() -> dict:
 def generate_epl_lineup_predictions() -> dict:
     """Return the EPL subset of the shared lineup predictions.
 
-    This used to be a second, independent XI producer: most-used starters over
-    the last ten rounds, mapped onto the ensemble's `formation_analysis`.  It
-    had none of `lineup_predictor`'s scoring -- no recency decay, no shrinkage
-    toward a prior, no manager inertia from the last XI, and no pre-season
-    friendlies, which is the only signal a promoted club has at matchweek 1.
-
-    `generate_lineup_predictions` now reads both league prediction files and
-    writes the whole file itself, so this delegates rather than duplicating.
-    Two consequences worth naming: formations are now predicted from each
-    club's own history and friendlies instead of taken from the ensemble, a
-    silent change for the seventeen clubs that were resolving fine; and EPL
-    lineups now refresh on the incremental pipeline too, where they were
-    previously only rebuilt on a full run.
+    ``generate_lineup_predictions`` writes the whole file from the match
+    record, which holds Serie A only since the 2026-12 rebuild: an EPL fixture
+    has no eleven there, so this returns nothing until that league has a
+    record of its own. It never builds a second, independent eleven.
     """
     from scripts.prediction.lineup_predictor import generate_lineup_predictions
 

@@ -130,9 +130,9 @@ PLACEHOLDER_PYTHON = "__PYTHON__"
 #: exist only for the Premier League, which is not an active league.
 #:
 #: What each retirement costs, so that nobody has to rediscover it:
-#:   friendlies-refresh  the pre-season friendly signal for matchweek-1 XIs
-#:                       (Serie A too); health_check.check_preseason_coverage
-#:                       reports it as not scheduled instead of warning.
+#:   friendlies-refresh  the pre-season friendly signal of the old line-up
+#:                       predictor. Its scraper is deleted with that predictor
+#:                       (2026-12-05): the new one reads the match record only.
 #:   sofascore-watcher   the Premier League live table and the heartbeat
 #:                       /api/data-freshness used to demand (it no longer does
 #:                       while the job has no template: ``has_template``).

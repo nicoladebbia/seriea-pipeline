@@ -27,7 +27,7 @@ from scripts.analysis import feedback_analyzer as fa
 from scripts.pipeline import health_check as hc
 
 # What "nothing to report" looks like for a check whose shape is not {"status": ...}.
-QUIET = {
+QUIET: dict[str, dict] = {
     "data_freshness": {},
     "model_freshness": {},
     "data_quality": {},
@@ -38,7 +38,7 @@ QUIET = {
 }
 
 # ...and what a problem looks like for it. Everything else is the plain shape.
-LOUD = {
+LOUD: dict[str, dict] = {
     "data_freshness": {"features": {"status": "STALE", "age": "9d ago"}},
     "model_freshness": {"ou_2_5": {"status": "STALE", "age": "40d ago"}},
     "data_quality": {"prediction_probs": {"status": "WARNING", "bad_probability_sums": 2, "total": 17}},
@@ -68,7 +68,7 @@ def _registered_checks() -> dict[str, str]:
                 and isinstance(value.func, ast.Name)
                 and value.func.id.startswith("check_")
             ):
-                found[key.value] = value.func.id
+                found[str(key.value)] = value.func.id
     return found
 
 

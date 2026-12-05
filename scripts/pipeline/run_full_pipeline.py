@@ -459,8 +459,31 @@ def _run_market_analysis(odds: dict, summary: dict):
         log.debug(f"EPL market merge: {e}")
 
 
+def _refresh_lineup_predictions(summary: dict) -> None:
+    """Predicted line-ups, when the file is behind the record's squads, the
+    fixture list or the day's injury list (``lineup_predictor.is_stale``). Runs
+    AFTER the prediction step: the fixture list it reads is that step's output,
+    and a round added in this run had no eleven until the next one."""
+    try:
+        from scripts.prediction import lineup_predictor
+
+        if not lineup_predictor.is_stale():
+            print("    Lineup predictions are up to date with the record")
+            return
+        lp = lineup_predictor.generate_lineup_predictions()
+        if lp:
+            print(f"    Lineup predictions: {lp.get('match_count', 0)} matches, {lp.get('team_count', 0)} clubs")
+            summary["lineup_predictions_updated"] = True
+        else:
+            print("    Lineup predictions: no upcoming fixture on file")
+    except Exception as e:
+        print(f"    Lineup predictions warning: {e}")
+        summary.setdefault("errors", []).append(f"Lineup predictions: {e}")
+        log.warning("Lineup predictions failed: %s: %s", type(e).__name__, e)
+
+
 def _run_supplementary_analysis(summary: dict):
-    """Run player analysis, lineup predictions, and sentiment — local computations."""
+    """Run player analysis and sentiment: local computations."""
 
     # Player analysis
     print(f"    Player analysis...")
@@ -473,18 +496,6 @@ def _run_supplementary_analysis(summary: dict):
     except Exception as e:
         print(f"      Player analysis warning: {e}")
         log.debug(f"Incremental player analysis: {e}")
-
-    # Lineup predictions
-    print(f"    Lineup predictions...")
-    try:
-        from scripts.prediction.lineup_predictor import generate_lineup_predictions
-        lp = generate_lineup_predictions()
-        if lp:
-            print(f"      {lp.get('match_count', 0)} matches, {lp.get('team_count', 0)} teams")
-            summary["lineup_predictions_updated"] = True
-    except Exception as e:
-        print(f"      Lineup predictions warning: {e}")
-        log.debug(f"Incremental lineup predictions: {e}")
 
     # Sentiment analysis — DISABLED 2026-05-06 unless RUN_SENTIMENT=1.
     # See cost audit comment at Step 16 ($73/mo Groq compound-beta).
@@ -729,11 +740,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
 
     # ── Step 4: Supplementary analysis (if data stale) ──
     player_path = DATA_DIR / "upcoming" / "player_analysis.json"
-    lineup_path = DATA_DIR / "upcoming" / "lineup_predictions.json"
-    supplementary_stale = (
-        _is_data_stale(player_path, max_age_hours=12.0) or
-        _is_data_stale(lineup_path, max_age_hours=12.0)
-    )
+    supplementary_stale = _is_data_stale(player_path, max_age_hours=12.0)
 
     if supplementary_stale or odds_were_refreshed:
         print(f"\n[4/6] Refreshing supplementary analysis (0 API credits)...")
@@ -860,6 +867,10 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
                     log.warning(f"Incremental {league} prediction error: {e}")
         except ImportError:
             pass
+
+    # ── Step 5c: Predicted line-ups for the fixtures now on file ──
+    print(f"\n[5c/6] Predicted line-ups...")
+    _refresh_lineup_predictions(summary)
 
     # ── Step 6: Update state and generate dashboard ──
     print(f"\n[6/6] Updating state & dashboard...")
@@ -2006,6 +2017,10 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         from config.settings import atomic_write_json as _awj
         _awj(preds_path, wrapper, cls=_get_json_encoder())
         print(f"  Saved enriched predictions ({len(predictions)} matches)")
+
+    # Step 11c-2: predicted line-ups for the fixtures just written (the
+    # incremental path's step 5c; the full run never predicted an eleven)
+    _refresh_lineup_predictions({})
 
     # =========================================================================
     # Step 11d: Multi-League Predictions (non-Serie-A leagues)

@@ -383,28 +383,6 @@ def test_a_leftover_epl_predictions_file_yields_no_predictions(monkeypatch, tmp_
 # ---------------------------------------------------------------------------
 
 
-def test_the_friendlies_scrape_looks_up_active_leagues_only(monkeypatch):
-    from scraper import sofascore_friendlies as sf
-
-    asked: list[list[str]] = []
-    monkeypatch.setattr(sf, "fetch_club_ids", lambda keys: asked.append(list(keys)) or {})
-    assert sf.scrape_friendlies(dry_run=True).empty
-    with active_leagues(*BOTH):
-        sf.scrape_friendlies(dry_run=True)
-    sf.scrape_friendlies([EPL], dry_run=True)  # an explicit request is still honoured
-    assert asked == [["serie_a"], list(BOTH), [EPL]]
-
-
-def test_the_friendlies_cli_default_is_the_active_list(monkeypatch):
-    from scraper import sofascore_friendlies as sf
-
-    asked: list[list[str]] = []
-    monkeypatch.setattr(sf, "scrape_friendlies", lambda keys, **_k: asked.append(list(keys)) or pd.DataFrame())
-    monkeypatch.setattr("sys.argv", ["sofascore_friendlies", "--force"])
-    sf.main()
-    assert asked == [["serie_a"]]
-
-
 def test_the_match_record_chain_heals_active_leagues_only(monkeypatch, capsys):
     from scripts.data import match_record_chain as chain
 
@@ -600,37 +578,6 @@ def test_the_mapping_check_reports_a_missing_file_an_empty_one_and_an_unreadable
     mapping.write_text("not a parquet file")
     broken = hc._mapping_coverage(mapping, index)
     assert broken["status"] == "ERROR" and broken["issues"] == [] and broken["error"]
-
-
-def test_a_missing_friendlies_file_is_judged_by_whether_the_signal_is_in_use(monkeypatch, tmp_path):
-    """friendlies-refresh is retired, so ``friendlies_<season>.parquet`` is no
-    longer written. In the WINTER window the season is under way and the signal
-    is not used: warning "nobody has any signal" there is a false alarm on
-    every 30-minute cycle from 15 December to 10 January. Before matchweek 1 it
-    is a real loss and stays a WARNING — one that says nothing scheduled will
-    fix it, and what does."""
-    from datetime import datetime
-
-    from scripts.pipeline import health_check as hc
-
-    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
-    (tmp_path / "parsed").mkdir()
-    pd.DataFrame({"season": ["2026-2027"] * 140, "home_score": [1.0] * 140}).to_parquet(
-        tmp_path / "parsed" / "matches.parquet", index=False
-    )
-    monkeypatch.setattr(hc, "now_local", lambda: datetime(2026, 12, 20, 12, 0))
-    out = hc.check_preseason_coverage()
-    assert out["status"] == "OK" and "under way" in out["detail"], out
-
-    monkeypatch.setattr(hc, "now_local", lambda: datetime(2027, 6, 10, 12, 0))  # 2027-2028: nothing played yet
-    out = hc.check_preseason_coverage()
-    assert out["status"] == "WARNING" and out["not_scheduled"] is True, out
-    assert "nobody has any signal" in out["detail"] and "retired" in out["detail"]
-    assert "scraper.sofascore_friendlies" in out["detail"]
-
-    monkeypatch.setattr("scripts.utils.install_launchd.has_template", lambda name, *_a: name == "friendlies-refresh")
-    out = hc.check_preseason_coverage()
-    assert out["status"] == "WARNING" and "retired" not in out["detail"] and "not_scheduled" not in out, out
 
 
 def test_an_unknown_league_label_is_still_reported():
@@ -840,7 +787,7 @@ def test_a_job_that_is_not_installed_and_a_dead_live_loop_reach_the_issue_list(m
     for name in (
         "check_disk_space", "check_lineup_sources", "check_player_stats_coverage", "check_picks_journal_activity",
         "check_referee_coverage", "check_match_record_completeness", "check_log_sizes",
-        "check_model_metadata_consistency", "check_calibration_drift", "check_preseason_coverage",
+        "check_model_metadata_consistency", "check_calibration_drift", "check_lineup_predictions",
         "check_served_inputs", "check_served_vs_trained", "check_stadiums_on_file",
         "check_engine_row_parity", "check_predictions_graded",
     ):
