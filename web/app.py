@@ -44,7 +44,7 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 # Import from central config — single source of truth for active leagues
-from config.leagues import ACTIVE_LEAGUES, active_league_files
+from config.leagues import ACTIVE_LEAGUES
 
 # League key aliases for flexible query params
 _LEAGUE_ALIASES: dict[str, str] = {
@@ -428,21 +428,6 @@ def _league_fixtures_path(league: str):
         pass
     return None
 
-# Sofascore HTML standings scraping lives in scraper/sofascore_standings.py so
-# scripts.data.sofascore_watcher can share it: importing web.app starts the
-# auto-settle scheduler thread, which must never run inside a scrape tick.
-# Aliased to the original private names — every call site below is unchanged.
-# noqa I001: isort would split these into five separate `import ... as ...`
-# statements (combine-as-imports is off); the grouped form is the readable one.
-from scraper.sofascore_standings import (  # noqa: E402, I001
-    HTML_FAILURE_TTL as _HTML_FAILURE_TTL,
-    html_health_now as _html_health_now,
-    html_is_broken as _html_is_broken,
-    live_standings_via_html as _live_standings_via_html,
-    sofascore_get_retry as _sofascore_get_retry,
-)
-
-
 def _next_fixture_for_team(league: str, team: str) -> dict | None:
     """Find the next not-yet-played fixture for a team from Sofascore fixtures.
 
@@ -639,80 +624,30 @@ def _compute_standings(league: str) -> dict:
 
 
 def _get_standings(league: str) -> dict:
-    """Public accessor: live standings for a league.
+    """The league table for ``league``, from the match record.
 
-    Order of preference:
-      1. Sofascore HTML scrape (live, current; bypasses the API CF block)
-      2. Parquet-derived (fast but can lag if scraper hasn't run)
-      3. legacy standings.json on disk
+    Until 2026-12-05 this asked Sofascore's tournament page first, on every
+    request, and preferred its table whenever it had as many matches. Sofascore
+    refuses this machine: the scrape came back as a challenge page, got read as
+    "the page layout changed", and ``/api/data-freshness`` turned that into a
+    red "CRITICAL — Sofascore schema break" banner on every page, over a table
+    that was complete. The table is the ESPN match record's and has one source.
 
-    HTML is preferred whenever it returns more `played` than the parquet —
-    that's the signal the parquet hasn't ingested the latest matchweek.
-
-    An INACTIVE league gets an empty table and no work at all: this function
-    live-scrapes Sofascore HTML per request, and ``/api/standings/<league>``
-    passes the URL segment straight in — so without this gate a bookmarked
-    ``?league=premier_league`` keeps scraping a league nobody is running.
+    An INACTIVE league gets an empty table and no work at all:
+    ``/api/standings/<league>`` passes the URL segment straight in.
     """
     if league not in ACTIVE_LEAGUES:
         return {"standings": {}, "season": "", "current_matchweek": 0, "league": league}
-    parquet_payload = _compute_standings(league)
-    parquet_max_played = 0
-    if parquet_payload.get("standings"):
-        parquet_max_played = max(
-            (t.get("played", 0) for t in parquet_payload["standings"].values()),
-            default=0,
-        )
-
-    html_payload = _live_standings_via_html(league)
-    html_max_played = 0
-    if html_payload.get("standings"):
-        html_max_played = max(
-            (t.get("played", 0) for t in html_payload["standings"].values()),
-            default=0,
-        )
-
-    # Prefer HTML when it's at least as fresh
-    if html_payload.get("standings") and html_max_played >= parquet_max_played:
-        # Splice form/home/away splits from parquet (HTML doesn't expose these).
-        # Sofascore HTML uses long names ("Manchester City") while the parquet
-        # often uses Sofascore short names ("Man City"). Normalize before lookup.
-        if parquet_payload.get("standings"):
-            try:
-                from config.team_names import normalize_team
-                pq_by_norm = {
-                    normalize_team(str(k)): v
-                    for k, v in parquet_payload["standings"].items()
-                }
-            except Exception:
-                pq_by_norm = parquet_payload["standings"]
-            for team_name, html_row in html_payload["standings"].items():
-                try:
-                    norm_key = normalize_team(team_name)
-                except Exception:
-                    norm_key = team_name
-                pq_row = pq_by_norm.get(norm_key) or parquet_payload["standings"].get(team_name)
-                if pq_row:
-                    # Form letters: always splice if available, regardless of MW gap
-                    if pq_row.get("form_last5"):
-                        html_row["form_last5"] = pq_row["form_last5"]
-                    # Home/away splits: only splice if MWs match (else stale splits would lie)
-                    if parquet_max_played == html_max_played:
-                        if pq_row.get("home"):
-                            html_row["home"] = pq_row["home"]
-                        if pq_row.get("away"):
-                            html_row["away"] = pq_row["away"]
-        return html_payload
-
-    if parquet_payload.get("standings"):
-        return parquet_payload
+    payload = _compute_standings(league)
+    if payload.get("standings"):
+        return payload
 
     # Last resort: legacy standings.json
     fname = "standings.json" if league == "serie_a" else f"standings_{league}.json"
     raw = _load_json(UPCOMING_DIR / fname, {})
     if isinstance(raw, dict) and raw.get("standings"):
         return raw
-    return parquet_payload
+    return payload
 
 
 
@@ -2713,240 +2648,80 @@ def _behind_summary(league_health: dict) -> str:
     return "; ".join(parts) or "no league detail available"
 
 
-def _first_html_error(league_health: dict) -> str:
-    """The first non-empty scraper error, for the banner's one-line cause."""
-    for h in league_health.values():
-        err = (h.get("html_last_error") or "").strip()
-        if err:
-            return err
-    return ""
+def _match_record_age_hours() -> float | None:
+    """Hours since the daily ingest last looked at the match record.
+
+    The record's tables are rewritten only when a match is new, so their mtime
+    says when football was last played. The build stamps its own run in
+    ``data/external/espn/matches.parquet`` (the fixture index, rewritten by
+    every refresh); None when it has never been written.
+    """
+    index = DATA_DIR / "external" / "espn" / "matches.parquet"
+    try:
+        mtime = datetime.fromtimestamp(index.stat().st_mtime, tz=UTC)
+    except OSError:
+        return None
+    return round((datetime.now(UTC) - mtime).total_seconds() / 3600, 1)
 
 
 @app.route("/api/data-freshness")
 def api_data_freshness():
-    """Sofascore refresh freshness — used by the global staleness banner.
+    """Is the table the dashboard serves behind the fixture calendar?
 
-    Reads data/external/sofascore/.last_refresh.json and compares to wall clock.
-    Every per-league field covers ``ACTIVE_LEAGUES`` only: an inactive league is
-    absent from the report, not green and not red.
-    Returns:
-        {
-          "ok": bool,                 # green/red flag
-          "stale_hours": float|null,  # how long since last successful refresh
-          "last_refresh": iso str,
-          "last_success": iso str | null,
-          "any_failure": bool,
-          "watcher_expected": bool,   # is the heartbeat job scheduled at all?
-          "leagues": {...}            # passthrough of heartbeat
-        }
+    Drives the global staleness banner (``base.html`` shows it when ``ok`` is
+    false). The one question is the reader's: is a match that has been PLAYED
+    missing from what I am shown? Every per-league field covers
+    ``ACTIVE_LEAGUES`` only: an inactive league is absent, not green and not red.
+
+    Until 2026-12-05 the verdict started from "can Sofascore's standings page
+    be scraped", a source this machine is refused by and no longer reads. A
+    challenge page read as a schema break and held the banner red on every page
+    while ``missing`` was 0.
+
+    Returns ``ok``, ``severity`` (``ok`` / ``offseason_dormant`` /
+    ``table_behind``), ``message``, ``leagues_health`` (per league:
+    ``expected_played``, ``ingested_played``, ``missing``, ``offseason_dormant``),
+    ``fixtures_age_hours`` and ``match_record_age_hours``.
     """
-    from datetime import datetime, timezone
-    import json
-    from config.settings import DATA_DIR
-    from scripts.data.sofascore_watcher import heartbeat_expected
+    out: dict = {"ok": False, "severity": "table_behind", "message": ""}
 
-    hb_path = DATA_DIR / "external" / "sofascore" / ".last_refresh.json"
-    out: dict = {
-        "ok": False,
-        "stale_hours": 9999,
-        "last_refresh": None,
-        "last_success": None,
-        "any_failure": True,
-        "leagues": {},
-        "message": "",
-    }
-    # The heartbeat is written by the sofascore-watcher job, and that job only
-    # owns the tables of the leagues it watches (never Serie A's). With none of
-    # them active -- or with the job retired, as it is now -- nothing writes it,
-    # so a missing heartbeat is the CORRECT state: requiring it pinned
-    # "No refresh has ever run" -- ok: False, a red banner on every page -- on a
-    # Serie A-only system forever. The per-league checks below (served table vs
-    # fixture calendar) carry the verdict alone.
-    out["watcher_expected"] = heartbeat_expected()
-    if out["watcher_expected"]:
-        if not hb_path.exists():
-            out["message"] = "No refresh has ever run. Cron may not be installed."
-            return jsonify(out)
-
-        try:
-            with open(hb_path) as f:
-                hb = json.load(f)
-        except Exception as e:
-            out["message"] = f"Heartbeat unreadable: {e}"
-            return jsonify(out)
-
-        out["last_refresh"] = hb.get("completed_at") or hb.get("started_at")
-        out["any_failure"] = bool(hb.get("any_failure"))
-        out["leagues"] = {
-            lg: v for lg, v in (hb.get("leagues") or {}).items() if lg in ACTIVE_LEAGUES
-        }
-
-        # Compute stale_hours from heartbeat completed_at
-        last = out["last_refresh"]
-        if last:
-            try:
-                t = datetime.fromisoformat(last.replace("Z", "+00:00"))
-                delta = datetime.now(UTC) - t
-                out["stale_hours"] = round(delta.total_seconds() / 3600, 1)
-            except Exception:
-                pass
-    else:
-        out["stale_hours"] = None
-        out["any_failure"] = False
-
-    # Also scan each fixtures file mtime — that's the real "data age" signal
-    fixtures_paths = {lg: _league_fixtures_path(lg) for lg in ACTIVE_LEAGUES}
-    file_age = {}
-    max_file_hours = 0
-    for league, p in fixtures_paths.items():
-        if p is not None and p.exists():
-            mtime = datetime.fromtimestamp(p.stat().st_mtime, tz=UTC)
-            age_h = round((datetime.now(UTC) - mtime).total_seconds() / 3600, 1)
-            file_age[league] = age_h
-            max_file_hours = max(max_file_hours, age_h)
+    file_age: dict = {}
+    for league in ACTIVE_LEAGUES:
+        path = _league_fixtures_path(league)
+        if path is not None and path.exists():
+            mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+            file_age[league] = round((datetime.now(UTC) - mtime).total_seconds() / 3600, 1)
         else:
             file_age[league] = None
-            max_file_hours = 9999
     out["fixtures_age_hours"] = file_age
-    out["worst_fixture_age_hours"] = max_file_hours
+    out["match_record_age_hours"] = _match_record_age_hours()
 
-    # Per-league probe: live HTML scrape + parquet age
-    sofascore_dir = DATA_DIR / "external" / "sofascore"
-    parquet_paths = {
-        lg: sofascore_dir / fname
-        for lg, fname in zip(ACTIVE_LEAGUES, active_league_files("player_match_stats", ".parquet"))
-    }
-    league_health: dict = {}
-    any_html_ok = False
-    any_hard_fail = False
-    schema_break_seen = False
     dormant = _club_leagues_dormant()
-    all_dormant = all(dormant.get(lg) for lg in ACTIVE_LEAGUES)
     ingest_lag = _league_ingest_lag()
-
-    for lg in ACTIVE_LEAGUES:
-        # Trigger scrape (cached) to refresh health entry
-        html_payload = _live_standings_via_html(lg)
-        h = _html_health_now(lg)
-        broken = _html_is_broken(lg)
-        html_ok = bool(html_payload.get("standings")) and not broken
-
-        pq_path = parquet_paths.get(lg)
-        pq_age_h = None
-        if pq_path and pq_path.exists():
-            mt = datetime.fromtimestamp(pq_path.stat().st_mtime, tz=UTC)
-            pq_age_h = round((datetime.now(UTC) - mt).total_seconds() / 3600, 1)
-
-        last_success = h.get("last_success_at", 0)
-        last_success_iso = (
-            datetime.fromtimestamp(last_success, tz=UTC).isoformat()
-            if last_success else None
-        )
-
-        league_health[lg] = {
-            "html_ok": html_ok,
-            "html_broken": broken,
-            "html_consecutive_failures": h.get("consecutive_failures", 0),
-            "html_schema_break": h.get("schema_break", False),
-            "html_last_error": h.get("last_error", ""),
-            "html_last_success": last_success_iso,
-            "parquet_age_hours": pq_age_h,
-            "parquet_too_old": (pq_age_h is not None and pq_age_h > 24 * 7),
-            "offseason_dormant": bool(dormant.get(lg)),
-            # Fixture-calendar comparison: the honest "is the served data
-            # behind?" signal, as opposed to "is the live scraper reachable?".
-            **ingest_lag.get(lg, {}),
-        }
-        if html_ok:
-            any_html_ok = True
-        if h.get("schema_break"):
-            schema_break_seen = True
-        # Hard fail: this league has no fresh source at all — but a dormant
-        # (off-season, no fixtures within 14d) league is EXPECTED to be stale,
-        # so it never counts as a hard failure. It re-arms automatically the
-        # moment a fixture appears inside the window.
-        league_hard = (not html_ok) and (
-            league_health[lg]["parquet_too_old"] or pq_age_h is None
-        ) and not dormant.get(lg)
-        if league_hard:
-            any_hard_fail = True
-
+    league_health = {
+        lg: {"offseason_dormant": bool(dormant.get(lg)), **ingest_lag.get(lg, {})}
+        for lg in ACTIVE_LEAGUES
+    }
     out["leagues_health"] = league_health
-    out["live_standings_ok"] = any_html_ok
-    out["schema_break"] = schema_break_seen
 
-    # Decision tree
-    if schema_break_seen:
-        out["severity"] = "schema_break"
-        out["ok"] = False
-        errs = "; ".join(
-            f"{lg}: {league_health[lg].get('html_last_error', '?')}"
-            for lg in league_health
-            if league_health[lg].get("html_schema_break")
-        )
-        out["message"] = (
-            f"Sofascore HTML schema break ({errs}). Check the NEXT_DATA paths in "
-            "live_standings_via_html (scraper/sofascore_standings.py) / "
-            "_scrape_match_html (web/app.py)."
-        )
-    elif any_hard_fail:
-        out["severity"] = "hard_fail"
-        out["ok"] = False
-        out["message"] = (
-            "BOTH live HTML scrape AND cached parquet are stale. User-facing "
-            "data is unreliable. Fix Sofascore access or restore parquet."
-        )
-    elif all_dormant:
-        # No club fixtures within 14d in either league → off-season. Stale
-        # club parquet + a blocked HTML scrape are the CORRECT state here, so
-        # this is informational, not a failure. World Cup data is served by a
-        # separate path (scripts/worldcup) and is unaffected.
-        out["severity"] = "offseason_dormant"
-        out["ok"] = True
-        _names = " & ".join(
+    if all(dormant.get(lg) for lg in ACTIVE_LEAGUES):
+        # No fixture within 14 days: a table that has not moved is correct.
+        names = " & ".join(
             LEAGUE_REGISTRY[lg].name if lg in LEAGUE_REGISTRY else lg for lg in ACTIVE_LEAGUES
         )
-        out["message"] = (
-            f"Off-season — {_names} dormant (no fixtures within 14d); "
-            "club data intentionally stale until the season resumes. Live "
-            "match data (e.g. World Cup) is served separately and unaffected."
-        )
-    elif not any_html_ok and _any_league_behind(league_health):
-        # No HTML *and* the cached table is missing matches that have already
-        # been played. This is the only combination that actually degrades what
-        # the user sees, so it is the only one that gets the red banner.
-        out["severity"] = "degraded_parquet_only"
-        out["ok"] = False
-        out["message"] = (
-            "Live scrape is down and the cached table is behind the fixture "
-            f"calendar: {_behind_summary(league_health)}. "
-            f"Scraper error: {_first_html_error(league_health) or 'unknown'}."
-        )
-    elif not any_html_ok:
-        # The live scraper is blocked, but every match that has kicked off is
-        # already in the table the dashboard serves — so the data is CURRENT
-        # and there is nothing for a reader to act on. Report it, do not alarm
-        # over it. (`ok: True` is what hides the banner; see base.html.)
-        out["severity"] = "html_blocked_data_current"
-        out["ok"] = True
-        out["message"] = (
-            "Live Sofascore scrape blocked "
-            f"({_first_html_error(league_health) or 'unknown'}) — serving "
-            "cached data, which is complete through the latest played "
-            "matchweek. No action needed; switch network to restore live."
-        )
-    elif max_file_hours >= 36:
-        out["severity"] = "fixtures_stale_html_ok"
-        out["ok"] = True  # standings are live, fixtures only used for next-match
-        out["message"] = (
-            f"Fixtures file {max_file_hours:.0f}h stale (Sofascore API blocked); "
-            "standings are live via HTML scrape"
-        )
+        out.update(ok=True, severity="offseason_dormant", message=(
+            f"Off-season — {names} dormant (no fixtures within 14d); "
+            "the table stays as it is until the season resumes."
+        ))
+    elif _any_league_behind(league_health):
+        # Unknown counts as behind (see _any_league_behind): a calendar that
+        # cannot be read is not evidence that nothing is missing.
+        out.update(ok=False, severity="table_behind", message=(
+            f"The table is behind the fixture calendar: {_behind_summary(league_health)}. "
+            "The daily ingest (python -m scripts.data.build_espn_record --refresh) fills it."
+        ))
     else:
-        out["severity"] = "ok"
-        out["ok"] = True
-        out["message"] = "ok"
-
+        out.update(ok=True, severity="ok", message="ok")
     return jsonify(out)
 
 
@@ -9154,30 +8929,47 @@ def _weather_for_match(match_id: int, date: str = "", home: str = "", away: str 
         return {}
 
 
-def _referee_for_match(date: str, home: str, away: str) -> str:
-    """Resolve referee name from matches.parquet (or upcoming/referees.json)."""
-    import pandas as pd
+def _match_record_row(date: str, home: str, away: str):
+    """The match record's row for (date, home, away), or None."""
     from config.settings import PROJECT_ROOT
     from config.team_names import normalize_team
 
     try:
         mp = _read_parquet_cached(PROJECT_ROOT / "data" / "parsed" / "matches.parquet")
-        if mp is not None and len(mp):
-            # match_date is datetime; cast to str for compare
-            d = str(date)[:10]
-            home_n = normalize_team(home)
-            away_n = normalize_team(away)
-            rows = mp[
-                (mp["match_date"].astype(str).str[:10] == d) &
-                (mp["home_team"].apply(lambda t: normalize_team(str(t))) == home_n) &
-                (mp["away_team"].apply(lambda t: normalize_team(str(t))) == away_n)
-            ]
-            if len(rows):
-                ref = str(rows.iloc[0].get("referee", "")).strip()
-                if ref and ref.lower() != "nan":
-                    return ref
+        if mp is None or not len(mp):
+            return None
+        # match_date is datetime; cast to str for compare
+        d = str(date)[:10]
+        home_n = normalize_team(home)
+        away_n = normalize_team(away)
+        rows = mp[
+            (mp["match_date"].astype(str).str[:10] == d) &
+            (mp["home_team"].apply(lambda t: normalize_team(str(t))) == home_n) &
+            (mp["away_team"].apply(lambda t: normalize_team(str(t))) == away_n)
+        ]
+        return rows.iloc[0] if len(rows) else None
     except Exception:
-        pass
+        return None
+
+
+def _attendance_for_match(date: str, home: str, away: str) -> int | None:
+    """The crowd as the match record has it; None when it was not reported."""
+    import pandas as pd
+
+    row = _match_record_row(date, home, away)
+    if row is None:
+        return None
+    crowd = pd.to_numeric(row.get("attendance"), errors="coerce")
+    return int(crowd) if pd.notna(crowd) and crowd > 0 else None
+
+
+def _referee_for_match(date: str, home: str, away: str) -> str:
+    """Resolve referee name from matches.parquet (or upcoming/referees.json)."""
+    row = _match_record_row(date, home, away)
+    if row is not None:
+        ref = str(row.get("referee", "") or "").strip()
+        if ref and ref.lower() not in ("nan", "none"):
+            return ref
 
     # Fallback: upcoming/referees.json (for scheduled matches)
     refs = _load_json(UPCOMING_DIR / "referees.json", {})
@@ -9193,26 +8985,17 @@ def _referee_for_match(date: str, home: str, away: str) -> str:
 def _build_match_context(match_id: int | None, date: str, home: str, away: str, league: str) -> dict:
     """Assemble the match-context block: referee, venue, weather, table positions, h2h.
 
-    Live HTML scrape augments parquet/static lookups when those are missing
-    or stale (e.g. recent matchweeks not yet ingested by FBref).
+    Everything is read from the match record. Until 2026-12-05 a known
+    ``match_id`` also fetched Sofascore's page for that event for stoppage
+    time and attendance, and since the rebuild that id is ESPN's: Sofascore
+    was asked, per page view, about another site's event number. Attendance is
+    the record's own column; added time is not in the record and stays empty.
     """
     referee = _referee_for_match(date, home, away)
     venue = _venue_for_home(league, home)
     stoppage_time: dict = {}
     had_extra_time = False
-    attendance = None
-    # Augment from live match-page HTML when match_id is known. Always pull
-    # stoppage_time / extra_time / attendance — those don't exist in any
-    # local source. Only fetch HTML once (it's cached).
-    if match_id:
-        html_data = _scrape_match_html(match_id)
-        if not referee:
-            referee = html_data.get("referee", "")
-        if not venue:
-            venue = html_data.get("venue", venue)
-        stoppage_time = html_data.get("stoppage_time", {}) or {}
-        had_extra_time = bool(html_data.get("had_extra_time"))
-        attendance = html_data.get("attendance")
+    attendance = _attendance_for_match(date, home, away)
     ctx: dict = {
         "referee": referee,
         "venue": venue,
@@ -9249,165 +9032,6 @@ def _build_match_context(match_id: int | None, date: str, home: str, away: str, 
 def _venue_for_home(league: str, home_team: str) -> str:
     """Wrapper around _venue_for that respects league when names collide."""
     return _HOME_VENUES.get(home_team, "")
-
-
-# ── Live Sofascore match-page HTML scraper ──────────────────────────────
-# Cloudflare blocks api.sofascore.com but allows www.sofascore.com HTML.
-# We use the embedded NEXT_DATA blob to recover incidents/venue/referee
-# for matches that are missing from the parquet OR that have empty
-# substitution OFF fields.
-_match_html_cache: dict[int, tuple[float, dict]] = {}
-_MATCH_HTML_TTL = 600  # 10min — match pages are heavy
-
-
-def _scrape_match_html(ss_match_id: int) -> dict:
-    """Fetch a Sofascore match page and parse its NEXT_DATA blob.
-
-    Returns:
-        {
-          "incidents": [...],   # raw list with 'incidentType', 'playerOut', etc.
-          "venue": str,         # "San Siro/Giuseppe Meazza, Milan"
-          "referee": str,       # "Simone Sozza"
-          "manager_home": str,
-          "manager_away": str,
-        }
-    Returns {} on failure (CF block, parse error, etc.).
-    """
-    import time as _t
-    now = _t.time()
-    if ss_match_id in _match_html_cache:
-        cached_at, payload = _match_html_cache[ss_match_id]
-        ttl = _MATCH_HTML_TTL if payload else _HTML_FAILURE_TTL
-        if (now - cached_at) < ttl:
-            import copy
-            return copy.deepcopy(payload)
-
-    try:
-        from curl_cffi import requests as cffi  # type: ignore
-        s = cffi.Session(impersonate="chrome120")
-        s.headers.update({
-            "Referer": "https://www.google.com/",
-            "Accept": "text/html",
-            "Accept-Language": "en-US,en;q=0.9",
-        })
-        # /event/{id} redirects to the canonical /football/match/{slug}/{token}
-        r, terr = _sofascore_get_retry(s, f"https://www.sofascore.com/event/{ss_match_id}", timeout=10)
-        if r is None:
-            log.warning("match HTML %d: %s", ss_match_id, terr)
-            _match_html_cache[ss_match_id] = (now, {})
-            return {}
-        if r.status_code != 200:
-            log.warning("match HTML %d: HTTP %d", ss_match_id, r.status_code)
-            _match_html_cache[ss_match_id] = (now, {})
-            return {}
-
-        import re as _re
-        m = _re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text, _re.DOTALL)
-        if not m:
-            _match_html_cache[ss_match_id] = (now, {})
-            return {}
-        data = json.loads(m.group(1))
-        pp = data.get("props", {}).get("pageProps", {})
-        # 2026-06: Sofascore hoisted initialProps.* directly onto pageProps — support both
-        ip = pp.get("initialProps") or pp
-        if not ip:
-            _match_html_cache[ss_match_id] = (now, {})
-            return {}
-        ev = ip.get("event", {}) or {}
-        venue_obj = ev.get("venue", {}) or {}
-        venue_name = venue_obj.get("name", "") or venue_obj.get("stadium", {}).get("name", "")
-        venue_city = (venue_obj.get("city", {}) or {}).get("name", "")
-        venue_str = f"{venue_name}, {venue_city}".strip(", ").strip() if venue_name or venue_city else ""
-
-        ref_obj = ev.get("referee", {}) or {}
-        ref_name = ref_obj.get("name", "")
-
-        home_mgr = ((ev.get("homeTeam") or {}).get("manager") or {}).get("name", "") if isinstance((ev.get("homeTeam") or {}).get("manager"), dict) else ""
-        away_mgr = ((ev.get("awayTeam") or {}).get("manager") or {}).get("name", "") if isinstance((ev.get("awayTeam") or {}).get("manager"), dict) else ""
-
-        # Stoppage / extra time per period.
-        # Sofascore exposes injuryTime1..4 on event.time:
-        #   injuryTime1 = added minutes at end of 1st half
-        #   injuryTime2 = added minutes at end of 2nd half
-        #   injuryTime3 = added minutes at end of 1st extra-time half
-        #   injuryTime4 = added minutes at end of 2nd extra-time half
-        # All optional. None means "didn't happen / not applicable".
-        et = ev.get("time", {}) or {}
-        def _injury(key):
-            v = et.get(key)
-            try:
-                v = int(v)
-                return v if v > 0 else None
-            except (TypeError, ValueError):
-                return None
-        stoppage_time = {
-            "first_half": _injury("injuryTime1"),
-            "second_half": _injury("injuryTime2"),
-            "extra_time_first_half": _injury("injuryTime3"),
-            "extra_time_second_half": _injury("injuryTime4"),
-        }
-        had_extra_time = stoppage_time["extra_time_first_half"] is not None or \
-                         stoppage_time["extra_time_second_half"] is not None
-
-        # Attendance, if reported
-        attendance = ev.get("attendance")
-
-        payload = {
-            "incidents": ip.get("incidents", []) or [],
-            "venue": venue_str,
-            "referee": ref_name,
-            "manager_home": home_mgr,
-            "manager_away": away_mgr,
-            "stoppage_time": stoppage_time,
-            "had_extra_time": had_extra_time,
-            "attendance": attendance,
-        }
-        _match_html_cache[ss_match_id] = (now, payload)
-        return payload
-    except Exception as e:
-        log.warning("match HTML %d failed: %s", ss_match_id, e)
-        _match_html_cache[ss_match_id] = (now, {})
-        return {}
-
-
-def _events_from_html_incidents(incidents: list) -> dict:
-    """Convert Sofascore raw incidents (from HTML) to our normalized shape."""
-    goals = []
-    cards = []
-    subs = []
-    for inc in incidents:
-        if not isinstance(inc, dict):
-            continue
-        itype = inc.get("incidentType", "")
-        minute = int(inc.get("time", 0) or 0)
-        added = int(inc.get("addedTime", 0) or 0)
-        is_home = bool(inc.get("isHome", False))
-        if itype == "goal":
-            player = (inc.get("player") or {}).get("name", "")
-            assist = (inc.get("assist1") or {}).get("name", "")
-            goals.append({
-                "player": player, "minute": minute, "added_time": added,
-                "is_home": is_home, "type": inc.get("incidentClass", "regular"),
-                "assist": assist,
-            })
-        elif itype == "card":
-            player = (inc.get("player") or {}).get("name", "")
-            cards.append({
-                "player": player, "minute": minute, "added_time": added,
-                "is_home": is_home, "card_type": inc.get("incidentClass", "yellow"),
-            })
-        elif itype == "substitution":
-            player_out = (inc.get("playerOut") or {}).get("name", "")
-            player_in = (inc.get("playerIn") or {}).get("name", "")
-            subs.append({
-                "player_out": player_out, "player_in": player_in,
-                "minute": minute, "added_time": added, "is_home": is_home,
-            })
-    return {
-        "goals": sorted(goals, key=lambda x: x["minute"]),
-        "cards": sorted(cards, key=lambda x: x["minute"]),
-        "substitutions": sorted(subs, key=lambda x: x["minute"]),
-    }
 
 
 def _load_match_team_stats(ss_match_id: int) -> dict:
@@ -9462,39 +9086,14 @@ def _load_match_team_stats(ss_match_id: int) -> dict:
 
 
 def _load_match_events(ss_match_id: int) -> dict:
-    """Load events (goals, cards, subs) for a Sofascore match_id.
-
-    Strategy:
-      1. Try parquet first (fast).
-      2. If parquet missing OR substitution OFF fields all empty (known scraper
-         bug), augment by scraping the live match-page HTML.
-    """
+    """Events (goals, cards, subs) for a match id, from the incidents table."""
     try:
         import pandas as pd
         inc_path = DATA_DIR / "external" / "sofascore" / "match_incidents.parquet"
-        df = None
-        if inc_path.exists():
-            df = pd.read_parquet(inc_path)
-            df = df[df["match_id"] == ss_match_id]
-
-        # Decide: do we need to fall back to HTML?
-        # — parquet has no rows for this match
-        # — OR all substitutions in parquet have empty player_name (the OFF bug)
-        needs_html = (df is None or df.empty)
-        if not needs_html:
-            sub_rows = df[df["incident_type"] == "substitution"]
-            if len(sub_rows) and (sub_rows["player_name"].fillna("").str.strip() == "").all():
-                needs_html = True
-
-        if needs_html:
-            html_data = _scrape_match_html(ss_match_id)
-            incidents = html_data.get("incidents") or []
-            if incidents:
-                return _events_from_html_incidents(incidents)
-            if df is None or df.empty:
-                return {"goals": [], "cards": [], "substitutions": []}
-
-        # Parquet path (existing logic below)
+        if not inc_path.exists():
+            return {"goals": [], "cards": [], "substitutions": []}
+        df = pd.read_parquet(inc_path)
+        df = df[df["match_id"] == ss_match_id]
         if df.empty:
             return {"goals": [], "cards": [], "substitutions": []}
 

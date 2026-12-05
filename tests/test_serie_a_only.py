@@ -82,9 +82,6 @@ ALLOWED = {
     ("scripts/betting/betting_unified.py", "module-level league list PREDICTION_FILES"): (
         "file -> league registry; both readers iterate active_prediction_files()"
     ),
-    ("scripts/data/sofascore_watcher.py", "module-level league list WATCHABLE_LEAGUES"): (
-        "what the job CAN own; a tick iterates watched_leagues()"
-    ),
     ("features/first_half_splits.py", "module-level league list SOFASCORE_MATCHES_DIRS"): (
         "walks match JSONs already on disk; fetches nothing"
     ),
@@ -287,20 +284,13 @@ def test_no_module_names_another_league_as_work_to_do():
 
 def test_the_allowlisted_registries_are_only_read_through_the_active_filter():
     from scripts.betting import betting_unified as bu
-    from scripts.data import sofascore_watcher as w
 
     assert bu.active_prediction_files() == [("predictions.json", "serie_a")]
-    assert w.watched_leagues() == ()
     with active_leagues(*BOTH):
         assert bu.active_prediction_files() == list(bu.PREDICTION_FILES)
-        assert w.watched_leagues() == (EPL,)
-    # ...and nothing else in the tree reads the raw registries.
-    for name, owner in (
-        ("PREDICTION_FILES", "scripts/betting/betting_unified.py"),
-        ("WATCHABLE_LEAGUES", "scripts/data/sofascore_watcher.py"),
-    ):
-        users = [p.relative_to(ROOT).as_posix() for p in _code_files() if name in p.read_text()]
-        assert users == [owner], (name, users)
+    # ...and nothing else in the tree reads the raw registry.
+    users = [p.relative_to(ROOT).as_posix() for p in _code_files() if "PREDICTION_FILES" in p.read_text()]
+    assert users == ["scripts/betting/betting_unified.py"], users
 
 
 # ---------------------------------------------------------------------------
@@ -314,12 +304,11 @@ class _Worked(BaseException):
 
 
 def _epl_only_entry_points():
-    from scripts.data import scrape_epl_match_reports, sofascore_watcher
+    from scripts.data import scrape_epl_match_reports
     from scripts.models import train_epl
     from scripts.prediction import generate_epl_supplementary
 
     return {
-        "sofascore_watcher": (sofascore_watcher, sofascore_watcher.main, [], ["run_tick"]),
         "train_epl": (train_epl, train_epl.main, ["train_epl"], ["train_league_model", "dry_run"]),
         "scrape_epl_match_reports": (
             scrape_epl_match_reports,
@@ -342,7 +331,7 @@ def _epl_only_entry_points():
 
 
 @pytest.mark.parametrize(
-    "name", ["sofascore_watcher", "train_epl", "scrape_epl_match_reports", "generate_epl_supplementary"]
+    "name", ["train_epl", "scrape_epl_match_reports", "generate_epl_supplementary"]
 )
 def test_an_epl_only_job_is_a_no_op_while_the_league_is_inactive(name, monkeypatch, tmp_path, caplog):
     module, entry, argv, work = _epl_only_entry_points()[name]
@@ -365,9 +354,6 @@ def test_an_epl_only_job_is_a_no_op_while_the_league_is_inactive(name, monkeypat
     )
     if hasattr(module, "UPCOMING_DIR"):
         monkeypatch.setattr(module, "UPCOMING_DIR", tmp_path)
-    for attr in ("HEARTBEAT_PATH", "TICK_PATH"):  # the watcher must not leave a heartbeat either
-        if hasattr(module, attr):
-            monkeypatch.setattr(module, attr, tmp_path / attr.lower())
 
     caplog.set_level(logging.INFO)
     assert entry() in (None, 0), "a retired job must exit 0, not page anyone"
@@ -668,50 +654,27 @@ def test_an_unknown_league_label_is_still_reported():
 
 @pytest.fixture
 def web(monkeypatch, tmp_path):
-    """web.app with the live Sofascore scrape replaced by a recorder and the
-    heartbeat directory empty (no watcher has ever run on this machine)."""
+    """web.app with the table builder replaced by a recorder: the leagues a
+    request did work for."""
     import web.app as wa
 
-    scraped: list[str] = []
-    monkeypatch.setattr(wa, "_live_standings_via_html", lambda league: scraped.append(league) or {})
+    built: list[str] = []
+    monkeypatch.setattr(wa, "_compute_standings", lambda league: built.append(league) or {})
     monkeypatch.setattr("config.settings.DATA_DIR", tmp_path)
-    return wa, scraped
+    return wa, built
 
 
-def test_data_freshness_reports_the_active_league_and_needs_no_watcher_heartbeat(web):
-    """The watcher that writes the heartbeat owns only the EPL table and is
-    retired. Requiring its heartbeat pinned ``ok: False`` / "No refresh has ever
-    run" — a red banner on every page — on a Serie A-only system forever."""
-    wa, scraped = web
+def test_data_freshness_reports_the_active_league_only(web):
+    wa, built = web
     body = wa.app.test_client().get("/api/data-freshness").get_json()
-    assert body["watcher_expected"] is False
-    assert "No refresh has ever run" not in body["message"]
-    assert body["any_failure"] is False and body["stale_hours"] is None
     assert list(body["leagues_health"]) == ["serie_a"]
     assert list(body["fixtures_age_hours"]) == ["serie_a"]
     assert EPL not in json.dumps(body), "an inactive league is absent from the report"
-    assert set(scraped) == {"serie_a"}, "and nothing is scraped for it"
+    assert set(built) <= {"serie_a"}, "and no table is built for it"
 
-
-def test_data_freshness_requires_the_heartbeat_only_when_the_watcher_is_scheduled(web, monkeypatch):
-    """Re-activating the Premier League is an edit to ``ACTIVE_LEAGUES``; the
-    job that writes the heartbeat is retired and comes back separately. In
-    between, demanding the heartbeat is a red banner nothing scheduled can
-    clear — the league is still judged by its own table-vs-calendar check."""
-    wa, scraped = web
     with active_leagues(*BOTH):
         body = wa.app.test_client().get("/api/data-freshness").get_json()
-    assert body["watcher_expected"] is False and "No refresh has ever run" not in body["message"]
-    assert set(body["leagues_health"]) == set(BOTH) and set(scraped) == set(BOTH)
-
-    # The job restored (a template under config/launchd/): now a missing heartbeat IS the finding.
-    monkeypatch.setattr("scripts.utils.install_launchd.has_template", lambda name, *_a: name == "sofascore-watcher")
-    with active_leagues(*BOTH):
-        body = wa.app.test_client().get("/api/data-freshness").get_json()
-    assert body["watcher_expected"] is True
-    assert body["ok"] is False and "No refresh has ever run" in body["message"]
-    # ...and with the job scheduled but no watched league active, it is still not expected.
-    assert wa.app.test_client().get("/api/data-freshness").get_json()["watcher_expected"] is False
+    assert set(body["leagues_health"]) == set(BOTH)
 
 
 def test_the_off_season_message_names_the_active_leagues_only(web, monkeypatch):
@@ -724,17 +687,16 @@ def test_the_off_season_message_names_the_active_leagues_only(web, monkeypatch):
     assert "EPL" not in body["message"] and "Premier" not in body["message"]
 
 
-def test_an_inactive_leagues_standings_are_empty_and_cost_no_scrape(web, monkeypatch):
-    """``/api/standings/<league>`` passes the URL segment straight to a
-    function that live-scrapes Sofascore: a bookmark must not keep scraping."""
-    wa, scraped = web
-    monkeypatch.setattr(wa, "_compute_standings", lambda league: scraped.append(f"parquet:{league}") or {})
+def test_an_inactive_leagues_standings_are_empty_and_cost_no_work(web):
+    """``/api/standings/<league>`` passes the URL segment straight in: a
+    bookmark must not keep building a table for a league nobody runs."""
+    wa, built = web
     body = wa.app.test_client().get(f"/api/standings/{EPL}").get_json()
     assert body == {"league": EPL, "season": "", "current_matchweek": 0, "standings": []}
-    assert scraped == []
+    assert built == []
     with active_leagues(*BOTH):
         wa.app.test_client().get(f"/api/standings/{EPL}")
-    assert scraped == [f"parquet:{EPL}", EPL]
+    assert built == [EPL]
 
 
 # ---------------------------------------------------------------------------

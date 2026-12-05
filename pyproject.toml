@@ -382,7 +382,6 @@ module = [
     "scraper.sofascore_client",
     "scraper.sofascore_friendlies",
     "scraper.sofascore_lineups",
-    "scraper.sofascore_standings",
     "scraper.transfermarkt",
     "scraper.understat_scraper",
     "scraper.upcoming",

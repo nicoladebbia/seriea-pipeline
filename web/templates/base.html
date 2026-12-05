@@ -229,12 +229,10 @@
   </div>
   <script>
     (function() {
-      // Severity → colour gradient + title
+      // Severity → colour gradient + title. The endpoint has one failing
+      // verdict: a played match is missing from the table being served.
       const SEVERITY_STYLES = {
-        schema_break:          {bg: 'linear-gradient(90deg,#7c2d12,#b91c1c)', title: 'CRITICAL — Sofascore schema break'},
-        hard_fail:             {bg: 'linear-gradient(90deg,#7f1d1d,#991b1b)', title: 'CRITICAL — both live and cached data stale'},
-        degraded_parquet_only: {bg: 'linear-gradient(90deg,#78350f,#9a3412)', title: 'Degraded — live scrape failing'},
-        fixtures_stale_html_ok:{bg: 'linear-gradient(90deg,#1e3a8a,#1e40af)', title: 'Note — fixtures stale, standings live'},
+        table_behind: {bg: 'linear-gradient(90deg,#78350f,#9a3412)', title: 'Table behind the calendar'},
       };
 
       function check() {
@@ -246,8 +244,7 @@
             const t = document.getElementById('staleness-title');
             if (!b || !m || !t) return;
             if (d && d.ok === false) {
-              const sev = d.severity || 'hard_fail';
-              const style = SEVERITY_STYLES[sev] || SEVERITY_STYLES.hard_fail;
+              const style = SEVERITY_STYLES[d.severity] || SEVERITY_STYLES.table_behind;
               b.style.background = style.bg;
               t.textContent = style.title;
               m.textContent = d.message || 'Data refresh has been failing.';

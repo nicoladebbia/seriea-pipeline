@@ -127,7 +127,68 @@ def test_the_results_store_is_not_the_fixture_source():
     assert (dates > datetime.now()).sum() == 0, "premise changed: re-check the rule"
     assert m["home_score"].isna().sum() == 0
 
-    # ...and the live flag is nevertheless False, because it reads elsewhere.
-    from config.leagues import ACTIVE_LEAGUES
 
-    assert _club_leagues_dormant(HORIZON) == {lg: False for lg in ACTIVE_LEAGUES}
+# ---------------------------------------------------------------------------
+# The verdict: is a PLAYED match missing from the table being served?
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def freshness(monkeypatch):
+    """The endpoint with the calendar-vs-table comparison stubbed per test."""
+    import web.app as wa
+
+    monkeypatch.setattr(wa, "_club_leagues_dormant", lambda *a, **k: {"serie_a": False})
+
+    def ask(expected, ingested):
+        missing = None if expected is None or ingested is None else max(0, expected - ingested)
+        lag = {"serie_a": {"expected_played": expected, "ingested_played": ingested, "missing": missing}}
+        monkeypatch.setattr(wa, "_league_ingest_lag", lambda *a, **k: lag)
+        return wa.app.test_client().get("/api/data-freshness").get_json()
+
+    return ask
+
+
+def test_a_complete_table_is_ok_whatever_any_other_site_would_answer(freshness):
+    """2026-12-05: the table was complete (131 of 130 expected) and every page
+    carried a red "CRITICAL — Sofascore schema break" banner, because the
+    verdict began with a scrape of a site that refuses this machine."""
+    body = freshness(130, 131)
+    assert body["ok"] is True and body["severity"] == "ok"
+    assert "html_ok" not in body["leagues_health"]["serie_a"]
+    assert "sofascore" not in str(body).lower()
+
+
+def test_a_played_match_missing_from_the_table_is_the_one_red_banner(freshness):
+    body = freshness(130, 127)
+    assert body["ok"] is False and body["severity"] == "table_behind"
+    assert "3 played matches not ingested (127/130)" in body["message"]
+
+
+def test_a_calendar_that_cannot_be_read_is_not_a_clean_bill(freshness):
+    """Unknown fails closed: silence from an unreadable source proves nothing."""
+    body = freshness(None, None)
+    assert body["ok"] is False and body["severity"] == "table_behind"
+    assert "coverage unknown" in body["message"]
+
+
+def test_the_dashboard_never_fetches_from_sofascore():
+    """The app asked Sofascore for the league table on every standings
+    request and for the match page on every match view, with ESPN's event id.
+    Its tables come from the match record; nothing in it opens that site."""
+    from pathlib import Path
+
+    import web.app as wa
+
+    source = Path(wa.__file__).read_text()
+    assert "sofascore.com" not in source
+    assert "sofascore_client" not in source and "curl_cffi" not in source
+
+
+def test_the_table_is_the_match_records_and_nothing_is_preferred_over_it(monkeypatch):
+    import web.app as wa
+
+    table = {"standings": {"Inter": {"played": 14, "points": 33}}, "season": "2026-2027",
+             "current_matchweek": 14, "league": "serie_a"}
+    monkeypatch.setattr(wa, "_compute_standings", lambda league: table)
+    assert wa._get_standings("serie_a") is table
