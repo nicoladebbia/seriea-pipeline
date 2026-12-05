@@ -1257,10 +1257,10 @@ class PlayerXGPredictor:
 
             # Get lineup-based predictions (with opponent strength adjustment)
             home_pred = self.lineup_predictor.predict_team_xg(
-                home_team, lineup=home_lineup, use_form=True, opponent=away_team
+                home_team, lineup=home_lineup, use_form=True, opponent=away_team, is_home=True
             )
             away_pred = self.lineup_predictor.predict_team_xg(
-                away_team, lineup=away_lineup, use_form=True, opponent=home_team
+                away_team, lineup=away_lineup, use_form=True, opponent=home_team, is_home=False
             )
 
             home_xg = home_pred["predicted_xg"]
