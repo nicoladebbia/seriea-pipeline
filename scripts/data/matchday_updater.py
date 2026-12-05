@@ -908,7 +908,7 @@ def _fixture_row_index(gt: pd.DataFrame, league: str, match_date: str, home: str
 
 
 def heal_from_espn(season: str | None = None, league: str = "serie_a",
-                   dry_run: bool = False) -> dict:
+                   dry_run: bool = False, now: float | None = None) -> dict:
     """Fill what the Sofascore ingest left empty, from ESPN's post-match summary.
 
     Two gaps, one cause: with the Sofascore API tier challenged (2026-09-05),
@@ -931,7 +931,9 @@ def heal_from_espn(season: str | None = None, league: str = "serie_a",
         "espn". Only NaN cells are written. xG is not on ESPN and stays NaN.
     Idempotent: a healed match is not a candidate on the next call. A match
     ESPN cannot serve (not ``post``, not found) is counted and retried next run.
-    Never raises past the caller's try.
+    Never raises past the caller's try. ``now`` (epoch seconds) is the clock
+    that decides which fixtures have kicked off; the real one unless a test
+    pins it.
     """
     from scraper.sofascore_events import _save_incidents, incident_rows_from_espn, sofascore_covered_ids
     from scripts.data.live_espn import half_time_from_summary
@@ -940,7 +942,7 @@ def heal_from_espn(season: str | None = None, league: str = "serie_a",
         season = get_current_season()
     summary = {"league": league, "season": season, "candidates": 0, "incidents_matches": 0,
                "incident_rows": 0, "stats_rows": 0, "unreachable": 0}
-    now_ts = datetime.now(UTC).timestamp()
+    now_ts = datetime.now(UTC).timestamp() if now is None else now
     # A fixture counts as played when the cached list says "finished" OR when it
     # kicked off more than three hours ago: under a Sofascore API challenge the
     # fixture cache cannot refresh, so the status never flips and the three

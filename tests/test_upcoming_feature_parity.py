@@ -50,8 +50,13 @@ INPUTS = [
 
 @pytest.fixture(scope="module")
 def played_rows():
+    from config.settings import DATA_DIR
+
+    path = DATA_DIR / "features" / "features.parquet"
+    if not path.exists():
+        pytest.skip("features.parquet not found -- data not built yet")
     cols = list(dict.fromkeys(INPUTS + ROW_LOCAL + ["league", "match_date", "season"]))
-    df = pd.read_parquet("data/features/features.parquet", columns=cols)
+    df = pd.read_parquet(path, columns=cols)
     df = df[df["league"] == "serie_a"].sort_values("match_date")
     # rows where every input AND every target is present -> exact comparison
     df = df.dropna(subset=[c for c in INPUTS + ROW_LOCAL if c in df.columns])
