@@ -220,7 +220,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scraper/injuries.py` — grade A · keep
 - **Does:** Scrape current injury data from Transfermarkt and ESPN for Serie A players using concurrent fetching with per-domain rate limiting.
-- **Talks to:** imported_by: features/injury_impact.py, scripts/analysis/data_quality_report.py, scripts/pipeline/run_full_pipeline.py, scripts/prediction/ensemble_prediction_engine.py, scripts/prediction/generate_epl_supplementary.py, scripts/prediction/predict_unified.py; imports: config/settings.py (DATA_DIR), scraper/transfermarkt.py (TM_HEADERS)
+- **Talks to:** imported_by: scripts/analysis/data_quality_report.py, scripts/pipeline/run_full_pipeline.py, scripts/prediction/ensemble_prediction_engine.py, scripts/prediction/generate_epl_supplementary.py, scripts/prediction/predict_unified.py; imports: config/settings.py (DATA_DIR), scraper/transfermarkt.py (TM_HEADERS)
 - **Quality signals:** 100+ LOC, concurrent ThreadPoolExecutor for parallel team scraping (30-60s for 20 teams vs 4-20min sequential), @dataclass for InjuryRecord, comprehensive Transfermarkt team ID mappings (SERIE_A_TEAMS_TM, EPL_TEAMS_TM), ESPN fallback, proper regex parsing of injury text.
 
 #### 🟢 `scraper/lineup_fetcher.py` — grade A · keep
@@ -470,11 +470,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Home/away split stats: separates performance into home and away contexts with rolling averages for both venues.
 - **Talks to:** Imports: config/settings.py. Imported by: features/build.py.
 - **Quality signals:** Venue-specific rolling stats; uses config.
-
-#### 🟢 `features/injury_impact.py` — grade A · keep
-- **Does:** Injury impact modeling with position-aware weighting: position-specific disruption weights (GK 0.85, FB 0.50), player importance from xG/xA, partnership breakdowns, returning player penalties.
-- **Talks to:** Imports: config/leagues.py, config/settings.py, scraper/injuries.py. Imported by: features/build.py, scripts/prediction/ensemble_prediction_engine.py, scripts/prediction/predict_unified.py. Functions: _load_player_profiles(), _get_team_profiles(), _infer_position(), get_player_importance(), add_injury_impact(). Constants: POSITION_WEIGHTS, PARTNERSHIP_UNITS.
-- **Quality signals:** Sophisticated injury modeling: POSITION_WEIGHTS dict with 14 positions (GK 0.85 down to FW 0.55), PARTNERSHIP_UNITS for co-injury penalties, player profile caching via JSON. Reads from scraper/injuries.py. Used in 3 importers. ~80+ LOC of documented logic for player importance calculation.
 
 #### 🟢 `features/league_position.py` — grade A · keep
 - **Does:** League standing and motivation features: computes current standings (position, points, GD) at each match with no leakage, plus motivation indicators (relegation zone, CL zone, title race).
@@ -1158,7 +1153,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/prediction/ensemble_prediction_engine.py` — grade A · keep
 - **Does:** Combines three prediction methods (factor-based 40%, xG-based 40%, ML classifier 20%) to generate ensemble predictions with calibration pipeline.
-- **Talks to:** imports: config/leagues.py, config/settings.py, 8 feature modules (draw_detection, enhanced_momentum, enhanced_weather, formation_analysis, injury_impact, market_intelligence, player_xg_model, prediction_calibration, sentiment_analysis, venue), ml/correction_layer.py, ml/ensemble.py, models/deep_learning.py, scraper/injuries.py, scripts/prediction/current_form_calculator.py, predict_unified.py, referee_integration.py, weather_integration.py. Imported by: 9 modules including calibration_analysis.py, ml_market_predictions.py, model_challenger.py, weight_optimizer.py, run_full_pipeline.py, weekly_retrain.py, predict_league.py, predict_unified.py, test_ensemble_predictions.py
+- **Talks to:** imports: config/leagues.py, config/settings.py, feature modules (draw_detection, enhanced_momentum, formation_analysis, market_intelligence, player_xg_model, prediction_calibration, sentiment_analysis, venue), ml/correction_layer.py, ml/ensemble.py, models/deep_learning.py, scraper/injuries.py, scripts/prediction/current_form_calculator.py, predict_unified.py, referee_integration.py, weather_integration.py. Imported by: 9 modules including calibration_analysis.py, ml_market_predictions.py, model_challenger.py, weight_optimizer.py, run_full_pipeline.py, weekly_retrain.py, predict_league.py, predict_unified.py, test_ensemble_predictions.py
 - **Quality signals:** 100+ lines with 10 major classes: DrawDetector, XGPredictor, XCompLoader, MetaLearnerCombiner, MLClassifier, PlayerXGPredictor, FeatureBuilder, OverUnderPredictor, EnsemblePredictor, _NumpySafeEncoder. Type hints throughout. Graceful degradation with try-except blocks for optional features (FORMATION_AVAILABLE, DEEP_LEARNING_AVAILABLE, CALIBRATION_AVAILABLE). Ensemble weights tuned and configurable. This is the core ensemble engine.
 
 #### 🟢 `scripts/prediction/formation_predictor.py` — grade B · keep
@@ -1221,7 +1216,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/prediction/predict_unified.py` — grade A · keep
 - **Does:** Single entry point for all Serie A prediction modes (ensemble, factor, xG, ML, market) with betting strategy support and bankroll management.
-- **Talks to:** imports: config/settings.py, features/bankroll_manager.py, features/injury_impact.py, features/value_betting.py, scraper/injuries.py, scripts/prediction/current_form_calculator.py, ensemble_prediction_engine.py, referee_integration.py, weather_integration.py. Imported by: scripts/pipeline/run_full_pipeline.py, scripts/prediction/ensemble_prediction_engine.py, tests/test_automation.py, tests/test_integration.py, tests/test_pipeline.py
+- **Talks to:** imports: config/settings.py, features/bankroll_manager.py, features/value_betting.py, scraper/injuries.py, scripts/prediction/current_form_calculator.py, ensemble_prediction_engine.py, referee_integration.py, weather_integration.py. Imported by: scripts/pipeline/run_full_pipeline.py, scripts/prediction/ensemble_prediction_engine.py, tests/test_automation.py, tests/test_integration.py, tests/test_pipeline.py
 - **Quality signals:** 100+ lines with PredictionConfig dataclass, _NumpySafeEncoder JSON handler, and 12+ public functions. Supports 5 prediction modes (ensemble, factor, xg, ml, market) and 5 betting strategies. Handles single match filtering (--match), matchday filtering (--matchday), output formats (text/json), feature toggles (weather, referee, formation, injuries, value betting, bankroll). Type hints throughout. Comprehensive CLI argument parsing. Test coverage via test_automation.py, test_integration.py, test_pipeline.py.
 
 #### 🟢 `scripts/prediction/referee_integration.py` — grade A · keep
@@ -1467,11 +1462,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** imports: config/settings.py, ml/config.py (LABEL_MAP), scripts/models/train_unified.py (time_series_split); imported_by: none
 - **Quality signals:** Implements time-series split validation, trains binary classifiers (CatBoostClassifier) for multiple markets (result, home_clean_sheet, away_clean_sheet, home_scores, away_scores, btts, over_2_5, over_1_5). Has BASE_FEATURES list with ~25 features. Code snippet shows train_binary_model and BASE_FEATURES. Fact card: dead_candidate=true, zero importers. Exploratory analysis of high-confidence strategy
 - **Verdict reason:** Dead candidate with zero importers. Exploratory work on high-confidence strategy that was not integrated. Insight (focus on high-confidence predictions) is valuable but should be codified into betting rules or confidence-based filtering in the main pipeline, not left as standalone analysis
-
-#### 🟢 `scripts/analysis/live_reconciliation.py` — grade A · keep
-- **Does:** Compares actual live betting results against backtest expectations to detect training-serving skew, calibration drift, and systematic biases in model probabilities.
-- **Talks to:** imported_by: scripts/pipeline/scheduler.py; imports: config/settings.py (DATA_DIR)
-- **Quality signals:** Comprehensive reconciliation: load_live_bets from betting/bet_journal.json, analyze_calibration (bins by probability and checks win rates), analyze_edge_performance, analyze_market_comparison, analyze_clv. Computes Brier score and calibration gaps. Functions return detailed dicts with calibration bins. Used by scheduler for ongoing monitoring. Clean separation of concerns
 
 #### 🟢 `scripts/analysis/performance_dashboard.py` — grade A · keep
 - **Does:** Generates automated performance tracking dashboard: archives predictions, verifies accuracy by confidence level, tracks betting P&L/ROI, detects feature drift, monitors xG correlation and model calibration.
