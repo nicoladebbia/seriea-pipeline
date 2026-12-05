@@ -917,7 +917,7 @@ one. On complete data this fold stops being the anchor.
 | 1X2 Home now evaluated (was silently dropped) | odds_edge_monitor.py selection loop | live; routed to watchlist (1X2 disabled), not actionable |
 | De-vig fixes (no phantom edges) | odds_edge_monitor.py 1X2 fallback + O/U pair + live | live; fallback de-vigs best-line triplet, O/U skips when no real under price, live path de-vigs + ±50% clamp; `no_sharp_ref` flag added |
 | LIVE_MONITORING gate (default OFF) | odds_edge_monitor.scan_live_value + run_full_pipeline | live; in-play polling off until `LIVE_MONITORING=1`. **August: leave OFF unless betting live.** |
-| O/U Over 2.5 validation logging | prediction_tracker.score_predictions | live; logs `model_over_2_5` (Poisson from xG, NOT the bogus `over_25` boolean flag), `home/away_xg`, `total_goals`, `over_2_5_hit` |
+| O/U Over 2.5 validation logging | prediction_tracker.score_predictions | **deleted 2026-12-05** (its O/U columns were null and nothing read the file; the trainer's market benchmark and `component_ledger` grade the O/U legs). Was: live; logs `model_over_2_5` (Poisson from xG, NOT the bogus `over_25` boolean flag), `home/away_xg`, `total_goals`, `over_2_5_hit` |
 
 ### CRITICAL August check — validate O/U Over before trusting it
 The scanner's ONLY enabled market (O/U Over) has NEVER been validated on real

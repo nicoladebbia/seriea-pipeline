@@ -563,37 +563,11 @@ def run(
         except Exception as e:
             log.warning("Parlay tracker settlement failed: %s", e)
 
-    # ── Step 2c: Score predictions against results ──
-    if completed_results and not dry_run:
-        try:
-            from scripts.betting.prediction_tracker import (
-                compute_draw_edge_pnl,
-                compute_metrics,
-                load_predictions,
-                load_tracker,
-                save_tracker,
-                score_predictions,
-            )
-            predictions = load_predictions()
-            scored = score_predictions(predictions, completed_results)
-            if scored:
-                metrics = compute_metrics(scored)
-                draw_pnl = compute_draw_edge_pnl(scored, completed_results)
-                tracker = load_tracker()
-                existing_keys = {(s["home_team"], s["away_team"], s["match_date"])
-                                 for s in tracker["scored"]}
-                new_scored = [s for s in scored
-                              if (s["home_team"], s["away_team"], s["match_date"]) not in existing_keys]
-                tracker["scored"].extend(new_scored)
-                tracker["last_scored_at"] = now_utc().isoformat()
-                save_tracker(tracker)
-                log.info("Prediction tracker: scored %d predictions (%d new), accuracy %.1f%%",
-                         len(scored), len(new_scored), metrics["accuracy"] * 100)
-                if draw_pnl["total_bets"] > 0:
-                    log.info("Draw edge: %d bets, %d won, ROI %+.1f%%",
-                             draw_pnl["total_bets"], draw_pnl["won"], draw_pnl["roi"])
-        except Exception as e:
-            log.warning("Prediction tracking failed: %s", e)
+    # (No "Step 2c". Until 2026-12-05 a second prediction grader ran here
+    # (prediction_tracker): it saw only the finals of days with a journaled bet,
+    # wrote data/betting/prediction_tracker.json, which nothing read, and logged
+    # "accuracy 0.0%" on two matches every 15 minutes. The grader is
+    # feedback_analyzer, on the whole match table.)
 
     # (No "Step 2d". Until 2026-12-05 this fed the 1X2 correction layer from the
     # bet journal, which stores one probability per bet: the other two were made

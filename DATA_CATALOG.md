@@ -5524,6 +5524,13 @@ Fields (11):
 
 ## 9. BETS — P&L history
 
+### `data/betting/prediction_tracker.json` (retired 2026-12-05, no reader)
+
+110 rows (March to December 2026) of the 1X2 pick scored against `results.json` by the settlement job's old step 2c.
+Its writer, `scripts/betting/prediction_tracker.py`, is deleted: it saw only the finals of days with a journaled bet,
+its O/U columns were null, and nothing read the file. Predictions are graded by `feedback_analyzer` against the whole
+match table (Track Record, Analytics, the learning loop). Do not read this file for accuracy.
+
 ### `data/betting/pnl_history.json`
 
 _Daily/weekly P&L summary._

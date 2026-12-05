@@ -441,21 +441,26 @@ def test_fetch_and_settle_hands_espn_finals_to_the_unchanged_grader(espn, monkey
 def test_an_answer_with_nothing_in_it_never_replaces_the_results_on_file(espn, monkeypatch):
     """The Odds API returned every recent score, asked or not. ESPN is asked
     only about days with an unsettled journaled match, so "nothing" is the
-    common answer — and the prediction tracker used to save it over results.json."""
-    import scripts.betting.prediction_tracker as tracker
-
-    on_file = {"Inter vs Udinese": {"home_score": 2, "away_score": 0, "completed": True}}
+    common answer, and it is not saved over results.json."""
     saved = []
-    monkeypatch.setattr(tracker, "load_results", lambda: on_file)
     monkeypatch.setattr(rf, "save_results", saved.append)
+    monkeypatch.setattr(rf, "settle_bets", lambda results: {"settled": 0})
 
-    assert tracker.fetch_fresh_results() == on_file  # nothing journaled: nothing asked
+    assert rf.fetch_and_settle()["settled"] == 0  # nothing journaled: nothing asked
     assert saved == [] and espn.requests == []
 
-    espn.boards["20261129"] = _board("2026-11-29")  # a journaled match with a final: that answer IS saved
-    espn.journals.write("real", {"match": "Roma vs Monza", "date": "2026-11-29", "league": "serie_a"})
-    fresh = tracker.fetch_fresh_results()
-    assert fresh["Roma vs Monza"]["total_goals"] == 4 and saved == [fresh]
+
+def test_predictions_have_one_grader():
+    """A second one ran inside the settlement job until 2026-12-05
+    (prediction_tracker): it saw only the finals of days with a journaled bet
+    and wrote a file nothing read. feedback_analyzer grades every archived
+    prediction against the whole match table."""
+    root = Path(rf.__file__).resolve().parents[2]
+    assert not (root / "scripts" / "betting" / "prediction_tracker.py").exists()
+    import scripts.betting.auto_settle as auto_settle
+
+    assert "import prediction_tracker" not in Path(auto_settle.__file__).read_text()
+    assert "from scripts.betting.prediction_tracker" not in Path(auto_settle.__file__).read_text()
 
 
 def test_the_results_fetcher_no_longer_knows_the_odds_api():

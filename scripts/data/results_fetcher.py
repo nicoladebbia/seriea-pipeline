@@ -594,7 +594,9 @@ def _settle_bets_locked(results: Dict[str, Dict]) -> Dict:
         journal_bets = get_pending_bets()
         if journal_bets:
             use_journal = True
-            log.info("Loaded %d pending bets from journal", len(journal_bets))
+            n_superseded = sum(1 for jb in journal_bets if jb.get("status") == "superseded")
+            log.info("Journal: %d pending bet(s), %d superseded (replaced by a later slip, no stake)",
+                     len(journal_bets) - n_superseded, n_superseded)
     except Exception as e:
         log.debug("Journal not available: %s", e)
 
@@ -1000,7 +1002,9 @@ def fetch_and_settle() -> Dict:
 
     raw_scores = fetch_scores(days_from=3)
     if not raw_scores:
-        log.warning("No scores data received")
+        # the usual answer: ESPN is asked only for a day with a journaled match
+        # past its whistle, so "nothing" means nothing was awaited
+        log.info("No final on file for the last 3 days: no journaled match awaited one")
         return {"settled": 0, "message": "No scores available"}
 
     # Parse results
