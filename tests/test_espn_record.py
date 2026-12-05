@@ -1054,6 +1054,54 @@ def test_a_free_kick_play_that_is_not_an_attempt_is_not_a_shot(specimens):
     assert shots == parsed["shots"]
 
 
+_HEADER = "Attempt missed. Albert Gudmundsson (Fiorentina) header from the left side of the box is just a bit too high."
+
+
+def _hung(minute: str = "63'", player: str = "Albert Gudmundsson") -> dict:
+    """A shot's play on a line about something else, as 2012-13 Juventus-Parma (352086, 18') has it."""
+    return _play("Hand ball by Aaron Martin (Genoa).", "Shot Off Target", "Fiorentina", player, minute, 0.9, 0.4)
+
+
+@pytest.mark.parametrize("line_first", [False, True])
+def test_a_shot_whose_play_hangs_on_another_line_is_one_shot_not_two(specimens, line_first):
+    """In 2012-13 and 2013-14 ESPN hung many plays on a neighbouring line: the shot's play sits on a line about
+    something else and the line that describes the shot has no play. Reading the wording of the bare lines
+    counted those shots twice: 222 of the 473 worded lines of 2012-13 and 143 of the 355 of 2013-14 (sides
+    above ESPN's own boxscore 46 -> 106 and 33 -> 80), none from 2014-15 on."""
+    summary, match, parsed = specimens["old"]
+    pair = [_line(_HEADER, "63'"), _hung()] if line_first else [_hung(), _line(_HEADER, "63'")]
+    paired = {**summary, "commentary": [*summary["commentary"], *pair]}
+    shots = er.shot_rows(paired, match)
+    assert len(shots) == len(parsed["shots"]) + 1
+    kept = shots[-1]
+    # the play is the shot: it has the man's id, the outcome and the position
+    assert (kept["player_id"], kept["is_home"], kept["shot_type"]) == (224044, False, "miss")
+    assert kept["shot_x"] is not None and (kept["minute"], kept["period"]) == (63, 2)
+    before, after = er.period_counts(summary, match), er.period_counts(paired, match)
+    assert before is not None and after is not None
+    assert after[(2, False)]["total_shots"] == before[(2, False)]["total_shots"] + 1
+
+
+def test_only_the_line_of_the_same_man_and_minute_goes_with_a_hung_play(specimens):
+    summary, match, parsed = specimens["old"]
+    base = len(parsed["shots"])
+
+    def count(*extra: dict) -> int:
+        return len(er.shot_rows({**summary, "commentary": [*summary["commentary"], *extra]}, match))
+
+    blocked = "Attempt blocked. Albert Gudmundsson (Fiorentina) right footed shot from outside the box is blocked."
+    # one hung play takes one line with it: a second attempt by the same man in that minute is a second shot
+    assert count(_hung(), _line(_HEADER, "63'"), _line(blocked, "63'")) == base + 2
+    # another minute, another man: each line is its own shot
+    assert count(_hung(), _line(_HEADER, "64'")) == base + 2
+    assert count(_hung(player="Edin Dzeko"), _line(_HEADER, "63'")) == base + 2
+    # a play on its own line is not hung: the man shooting twice in a minute is two shots, and ESPN's own
+    # boxscore counts both (up to 17 such pairs a season from 2018-19 on)
+    own = _play(_HEADER, "Shot Off Target", "Fiorentina", "Albert Gudmundsson", "63'", 0.9, 0.4)
+    assert count(own, _line(blocked, "63'")) == base + 2
+    assert count(own, _line(_HEADER, "63'")) == base + 2
+
+
 def test_a_penalty_against_the_post_is_a_missed_penalty(specimens):
     """'Penalty - Hit Woodwork' was not a shot type, so a penalty against the post was neither a shot nor a
     penalty. 24 of 767 penalties in the archive: the stored penalty rate was 0.806 where 600 / 767 = 0.782."""

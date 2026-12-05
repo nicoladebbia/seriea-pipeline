@@ -35,6 +35,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
@@ -477,6 +478,39 @@ def _shot(entry: dict[str, Any], match: EspnMatch, read_wording: bool) -> _Shot 
     return _Shot(play, play_type, text, outcome, is_home, attempt)
 
 
+def _shots(commentary: list[dict[str, Any]], match: EspnMatch) -> list[_Shot | None]:
+    """The shot each commentary line describes, line by line (None for a line that describes none).
+
+    In 2012-13 and 2013-14 ESPN hung many plays on a neighbouring line: the
+    shot's play sits on a line about something else ("Hand ball by ...") and
+    the line that does describe the shot has no play. Read both ways that is
+    one shot counted twice: 222 of the 473 lines read by their wording in
+    2012-13, 143 of 355 in 2013-14, none from 2014-15 on. So a typed shot on
+    a line that does not name its shooter takes with it the worded line of
+    the same side, minute and man.
+    """
+    read_wording = _has_typed_plays(commentary)
+    shots = [_shot(entry, match, read_wording) for entry in commentary]
+    off_line: Counter[tuple[bool, int | None, int, str]] = Counter()
+    for entry, shot in zip(commentary, shots, strict=True):
+        if shot is None or shot.attempt is not None:
+            continue
+        people = _participants(shot.play, {})
+        shooter = fold(people[0][1]) if people else ""
+        if shooter and shooter not in fold(shot.text):
+            off_line[(shot.is_home, *_clock(shot.play, entry), shooter)] += 1
+    if not off_line:
+        return shots
+    for i, (entry, shot) in enumerate(zip(commentary, shots, strict=True)):
+        if shot is None or shot.attempt is None:
+            continue
+        key = (shot.is_home, *_clock(shot.play, entry), fold(shot.attempt.group(2)))
+        if off_line[key] > 0:
+            off_line[key] -= 1
+            shots[i] = None
+    return shots
+
+
 def _people_in_wording(attempt: re.Match[str], text: str, ids: dict[str, int]) -> list[tuple[int | None, str]]:
     """Shooter and assister of a line with no play behind it, from the line itself.
 
@@ -497,9 +531,7 @@ def shot_rows(summary: dict[str, Any], match: EspnMatch) -> list[dict[str, Any]]
     rows: list[dict[str, Any]] = []
     ids = athlete_ids(summary)
     commentary = summary.get("commentary") or []
-    read_wording = _has_typed_plays(commentary)
-    for entry in commentary:
-        shot = _shot(entry, match, read_wording)
+    for entry, shot in zip(commentary, _shots(commentary, match), strict=True):
         if shot is None:
             continue
         play, play_type, text, outcome, is_home = shot.play, shot.play_type, shot.text, shot.outcome, shot.is_home
@@ -588,13 +620,11 @@ def period_counts(summary: dict[str, Any], match: EspnMatch) -> dict[tuple[int, 
     """
     counts = {(p, side): _empty_period() for p in (1, 2) for side in (True, False)}
     commentary = summary.get("commentary") or []
-    read_wording = _has_typed_plays(commentary)
     typed = 0
-    for entry in commentary:
+    # the same reading of the lines as the shot table's: a half counts the shots that table holds
+    for entry, shot in zip(commentary, _shots(commentary, match), strict=True):
         play = entry.get("play") or {}
         play_type = (play.get("type") or {}).get("text") or ""
-        # the same reading of a line as the shot table's: a half counts the shots that table holds
-        shot = _shot(entry, match, read_wording)
         if not play_type and shot is None:
             continue
         minute, _ = _clock(play, entry)
