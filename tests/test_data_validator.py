@@ -76,3 +76,85 @@ def test_a_prediction_with_no_date_is_expected_to_be_priced(slate):
     issues = slate(WEEKEND + [("Inter vs Torino", "")], WEEKEND)
     assert issues["warning"] == ["odds_full.json: no price for Inter vs Torino "
                                  "(1/6 predictions.json matches the source should list)"]
+
+
+# --- How old the odds file may be ---------------------------------------------
+#
+# The free fixtures file changes twice a week; between two of them the keyless
+# refresh leaves the odds file alone, rightly. Aged by the clock that was
+# "odds_full.json: 14.3h old (limit 12h)", CRITICAL, on every run from the
+# second morning on (2026-12-05, twice before noon).
+
+
+@pytest.fixture
+def odds_age(monkeypatch, tmp_path):
+    """Write an odds file with a source and a sample time, age the file on disk,
+    say when the free site was last asked and what it had published; get the
+    validator's lines about it."""
+    import os
+    from datetime import timedelta
+
+    import scripts.data.fd_fixture_odds as fd
+
+    monkeypatch.setattr(dv, "UPCOMING_DIR", tmp_path)
+    monkeypatch.setattr(dv, "now_utc", lambda: NOW)
+    cache = tmp_path / "fd_fixtures.json"
+    monkeypatch.setattr(fd, "CACHE_PATH", cache)
+
+    def write(source, sampled_h_ago, file_age_h, asked_h_ago=None, published_h_ago=None):
+        doc: dict = {"league": "serie_a", "matches": {}}
+        if source:
+            doc["source"] = source
+        if sampled_h_ago is not None:
+            doc["priced_at"] = (NOW - timedelta(hours=sampled_h_ago)).isoformat()
+        path = tmp_path / "odds_full.json"
+        path.write_text(json.dumps(doc))
+        then = (NOW - timedelta(hours=file_age_h)).timestamp()
+        os.utime(path, (then, then))
+        (tmp_path / "predictions.json").write_text("{}")
+        os.utime(tmp_path / "predictions.json", (NOW.timestamp(), NOW.timestamp()))
+        cache.unlink(missing_ok=True)
+        if asked_h_ago is not None:
+            published = None if published_h_ago is None else (NOW - timedelta(hours=published_h_ago)).isoformat()
+            cache.write_text(json.dumps({
+                "text": "", "fetched_at": (NOW - timedelta(hours=asked_h_ago)).isoformat(), "last_modified": published,
+            }))
+        issues: dict[str, list] = {"critical": [], "warning": [], "info": []}
+        dv._check_staleness(issues)
+        return {level: [line for line in lines if line.startswith("odds_full.json")] for level, lines in issues.items()}
+
+    return write
+
+
+def test_a_free_file_price_is_as_fresh_as_its_source_can_make_it(odds_age):
+    """Friday's file, read on Sunday morning, the site asked three hours ago:
+    the newest prices in existence. Not a critical, not a warning."""
+    said = odds_age("football-data.co.uk", sampled_h_ago=43, file_age_h=40, asked_h_ago=3, published_h_ago=43)
+    assert said["critical"] == [] and said["warning"] == []
+    assert said["info"] == ["odds_full.json: prices sampled 43h ago by football-data.co.uk, the newest it has "
+                            "published (asked 3.0h ago); paper prices"]
+
+
+def test_the_same_file_from_the_paid_feed_is_still_critical_at_that_age(odds_age):
+    """TRUE POSITIVE for the rule above: only the source differs."""
+    said = odds_age("the-odds-api.com", sampled_h_ago=43, file_age_h=40, asked_h_ago=3, published_h_ago=43)
+    assert said["critical"] == ["odds_full.json: 40.0h old (limit 12h)"]
+    # and so is a file that does not say where its prices came from, or when
+    assert odds_age(None, sampled_h_ago=43, file_age_h=40, asked_h_ago=3)["critical"]
+    assert odds_age("football-data.co.uk", sampled_h_ago=None, file_age_h=40, asked_h_ago=3)["critical"]
+
+
+def test_a_free_site_nobody_has_asked_lately_is_a_warning(odds_age):
+    said = odds_age("football-data.co.uk", sampled_h_ago=43, file_age_h=40, asked_h_ago=13, published_h_ago=43)
+    assert said["critical"] == []
+    assert said["warning"] == ["odds_full.json: football-data.co.uk was last asked for prices 13.0h ago (limit 12h); "
+                               "the ones on disk were sampled 43h ago"]
+    never = odds_age("football-data.co.uk", sampled_h_ago=43, file_age_h=40)
+    assert never["warning"] == ["odds_full.json: prices sampled 43h ago by football-data.co.uk, and there is no "
+                                "record that the site has been asked for a newer file"]
+
+
+def test_newer_prices_published_than_the_ones_on_disk_is_a_warning(odds_age):
+    said = odds_age("football-data.co.uk", sampled_h_ago=96, file_age_h=90, asked_h_ago=2, published_h_ago=4)
+    assert said["warning"] == ["odds_full.json: football-data.co.uk published prices at 2026-12-04 14:00 UTC and "
+                               "the ones on disk are from 2026-11-30 18:00 UTC"]

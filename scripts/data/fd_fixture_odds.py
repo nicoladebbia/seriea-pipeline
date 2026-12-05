@@ -195,6 +195,16 @@ def _load_cache(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def source_state(cache_path: Path | None = None) -> dict[str, str | None] | None:
+    """When the site was last asked (``asked_at``) and the date it gave its file
+    (``last_modified``); None when it has never answered. A twice-a-week file
+    cannot be aged by the odds it priced: what goes stale is the asking."""
+    cached = _load_cache(cache_path or CACHE_PATH)
+    if cached is None:
+        return None
+    return {"asked_at": cached["fetched_at"], "last_modified": cached.get("last_modified")}
+
+
 def download(now: datetime | None = None, cache_path: Path | None = None) -> dict[str, Any] | None:
     """``{"text", "fetched_at", "last_modified"}`` from the site, else from a recent cache.
 

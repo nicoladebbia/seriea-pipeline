@@ -236,6 +236,45 @@ def _check_odds_sanity(issues: dict[str, list]) -> None:
                         issues["warning"].append(f"{fname}: {mk} odds.{label} = {val} (>100, suspicious)")
 
 
+def _keyless_odds_age(fname: str, now: datetime, max_age_h: int) -> tuple[str, str] | None:
+    """``(level, line)`` for an odds file priced from the free fixtures file;
+    None for any other file, which is aged by the clock.
+
+    A price is as fresh as its source can make it. football-data.co.uk
+    publishes its fixtures file twice a week; between two of them the odds file
+    cannot change, and the keyless refresh rightly leaves it alone. Aged by the
+    clock it was "odds_full.json: 14.3h old (limit 12h)", CRITICAL, on every
+    run from the second morning on (2026-12-05, twice before noon), over prices
+    that were the newest in existence and that nobody can bet at anyway. What
+    can go stale is the ASKING: the site not asked for ``max_age_h`` hours, or a
+    newer file published than the one the odds on disk came from."""
+    from scripts.data.fd_fixture_odds import SOURCE, source_state
+    from scripts.utils.match_timing import to_utc
+
+    data = load_json_safe(UPCOMING_DIR / fname)
+    if not isinstance(data, dict) or data.get("source") != SOURCE:
+        return None
+    priced = to_utc(data.get("priced_at")) if data.get("priced_at") else None
+    if priced is None:
+        return None  # undated prices are aged by the clock: unknown fails closed
+    sampled_h = (now - priced).total_seconds() / 3600
+    state = source_state()
+    asked = to_utc(state["asked_at"]) if state else None
+    if asked is None:
+        return "warning", (f"{fname}: prices sampled {sampled_h:.0f}h ago by {SOURCE}, and there is no record that "
+                           f"the site has been asked for a newer file")
+    asked_h = (now - asked).total_seconds() / 3600
+    if asked_h > max_age_h:
+        return "warning", (f"{fname}: {SOURCE} was last asked for prices {asked_h:.1f}h ago (limit {max_age_h}h); "
+                           f"the ones on disk were sampled {sampled_h:.0f}h ago")
+    published = to_utc(state["last_modified"]) if state and state.get("last_modified") else None
+    if published is not None and published > priced:
+        return "warning", (f"{fname}: {SOURCE} published prices at {published:%Y-%m-%d %H:%M} UTC and the ones on "
+                           f"disk are from {priced:%Y-%m-%d %H:%M} UTC")
+    return "info", (f"{fname}: prices sampled {sampled_h:.0f}h ago by {SOURCE}, the newest it has published "
+                    f"(asked {asked_h:.1f}h ago); paper prices")
+
+
 def _check_staleness(issues: dict[str, list]) -> None:
     """Check critical files are not too old."""
     now = now_utc()
@@ -245,6 +284,12 @@ def _check_staleness(issues: dict[str, list]) -> None:
             if fname in ("predictions.json", "odds_full.json"):
                 issues["critical"].append(f"{fname}: FILE MISSING")
             continue
+
+        if fname.startswith("odds_full"):
+            keyless = _keyless_odds_age(fname, now, max_age_h)
+            if keyless is not None:
+                issues[keyless[0]].append(keyless[1])
+                continue
 
         mtime = datetime.fromtimestamp(fpath.stat().st_mtime, tz=UTC)
         age_h = (now - mtime).total_seconds() / 3600
