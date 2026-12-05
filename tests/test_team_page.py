@@ -52,6 +52,10 @@ def club(monkeypatch, tmp_path):
                      "goals": goals, "assists": 0, "xg": 0.6, "xa": 0.1, "total_shots": 4})
     pd.DataFrame(rows).to_parquet(record / "player_match_stats.parquet", index=False)
     monkeypatch.setattr(W, "DATA_DIR", tmp_path)
+    # the page also reads the slate's files (player analysis, predictions):
+    # an empty folder, or the numbers asserted here depend on today's slate
+    (tmp_path / "upcoming").mkdir()
+    monkeypatch.setattr(W, "UPCOMING_DIR", tmp_path / "upcoming")
     monkeypatch.setattr(W, "get_current_season", lambda: "2026-2027")
     monkeypatch.setattr(W, "_SQUAD_CACHE", {})
     return tmp_path
@@ -97,3 +101,66 @@ def test_every_tile_on_the_page_has_a_number_behind_it():
                         ("stat-corners", "avg_corners"), ("stat-poss", "avg_possession"), ("stat-pass", "avg_pass_accuracy"),
                         ("stat-fouls", "avg_fouls"), ("stat-tackles", "avg_tackles")):
         assert f'id="{tile}"' in page and f"stats.{field}" in page, tile
+
+
+def test_a_player_nobody_measured_has_no_xg_rather_than_zero(club):
+    path = club / "external" / "sofascore" / "player_match_stats.parquet"
+    rows = pd.read_parquet(path)
+    rows[["xg", "xa"]] = float("nan")
+    rows.to_parquet(path, index=False)
+    (thuram,) = W._load_team_squad_roster("Inter")
+    assert thuram["xg"] is None and thuram["xa"] is None
+    with W.app.test_client() as client:
+        squad = client.get("/api/team/Inter").get_json()["squad"]
+    assert squad["total_xg"] == 0   # the total of nothing measured still renders
+
+
+# --- the other three readers of the dead rolling columns -------------------------
+
+def test_the_teams_table_averages_each_matchs_own_xg(club, monkeypatch):
+    """`/api/teams/overview` read `*_ss_roll_xg` (no longer built): xG, xGA and
+    the xG-difference sort were a dash on all twenty clubs."""
+    monkeypatch.setattr(W, "_get_standings", lambda league: {
+        "current_matchweek": 13,
+        "standings": [{"team": "Inter", "position": 1, "played": 2, "gf": 8, "ga": 4, "points": 4},
+                      {"team": "Lecce", "position": 2, "played": 0, "gf": 0, "ga": 0, "points": 0}],
+    })
+    monkeypatch.setattr(W, "_load_json", lambda *a, **k: [])
+    monkeypatch.setattr(W, "_get_commence_times", lambda: {})
+    with W.app.test_client() as client:
+        teams = {t["team"]: t for t in client.get("/api/teams/overview").get_json()["teams"]}
+    inter = teams["Inter"]["stats"]
+    # home 2.43 for / 0.82 against, away 2.95 for / 2.77 against
+    assert (inter["avg_xg"], inter["avg_xga"], inter["xg_diff"]) == (2.69, 1.79, 0.9)
+    # a club with no played match in the frame is blank, not 0.00
+    lecce = teams["Lecce"]["stats"]
+    assert (lecce["avg_xg"], lecce["avg_xga"], lecce["xg_diff"]) == (None, None, None)
+
+
+def test_a_head_to_head_meeting_carries_its_own_xg(club):
+    with W.app.test_client() as client:
+        data = client.get("/api/teams/compare?a=Inter&b=Atalanta").get_json()
+    (meeting,) = data["h2h"]
+    assert (meeting["home"], meeting["score"], meeting["home_xg"], meeting["away_xg"]) == ("Atalanta", "4-4", 2.77, 2.95)
+
+
+def test_the_match_page_reads_form_columns_the_frame_holds():
+    from pathlib import Path
+
+    import pyarrow.parquet as pq
+
+    page = (Path(W.__file__).parent / "templates" / "match.html").read_text()
+    source = Path(W.__file__).read_text()
+    assert "ss_roll_" not in page, "the match page still reads a Sofascore rolling column"
+    assert "Sofascore L5" not in page
+    read = ("roll_5_xg_for", "roll_5_xg_against", "es_shots_5", "roll_5_possession", "roll_5_passing_accuracy")
+    for column in read:
+        for side in ("home", "away"):
+            assert f"'{side}_{column}'" in page, f"{side}_{column} is not on the page"
+            assert f'"{side}_{column}"' in source, f"the endpoint does not ask the frame for {side}_{column}"
+    frame = W.DATA_DIR / "features" / "features.parquet"
+    if not frame.exists():
+        pytest.skip("no feature frame on this machine")
+    held = set(pq.read_schema(frame).names)
+    missing = [f"{side}_{column}" for column in read for side in ("home", "away") if f"{side}_{column}" not in held]
+    assert not missing, f"the match page reads columns the frame does not hold: {missing}"

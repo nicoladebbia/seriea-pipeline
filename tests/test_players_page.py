@@ -51,6 +51,11 @@ def test_a_surname_two_men_carry_names_nobody():
     assert W._squad_listing_for("Pepo Martinez", INTER, ["Pepo Martinez"]) is None
     # one on the squad page, two in the record's squad
     assert W._squad_listing_for("Rafa Thuram", ["Marcus Thuram"], ["Rafa Thuram", "Kiki Thuram"]) is None
+    # a one-word listing two squad members could be: the short-form rule asks the squad too
+    two_martinez = ["Lautaro Martinez", "Josep Martinez"]
+    assert W._squad_listing_for("Lautaro Martinez", ["Martinez"], two_martinez) is None
+    assert W._squad_listing_for("Josep Martinez", ["Martinez"], two_martinez) is None
+    assert W._squad_listing_for("Lautaro Martinez", ["Martinez"], ["Lautaro Martinez", "Marcus Thuram"]) == "Martinez"
     # not on the squad page at all
     assert W._squad_listing_for("Joao Victor", ["João Mário", "Moise Kean"], ["Joao Victor"]) is None
     assert W._squad_listing_for("", INTER, INTER) is None

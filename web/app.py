@@ -799,8 +799,11 @@ def _load_team_squad_roster(team: str, current_season: str | None = None, limit:
             n_matches = int(len(g))
             goals = int(g["goals"].sum() or 0)
             assists = int(g["assists"].sum() or 0)
-            xg_total = float(g["xg"].sum() or 0)
-            xa_total = float(g["xa"].sum() or 0)
+            # No measured match is blank, not 0.00 (min_count: an all-NaN sum is NaN)
+            xg_sum = g["xg"].sum(min_count=1)
+            xa_sum = g["xa"].sum(min_count=1)
+            xg_total = float(xg_sum) if pd.notna(xg_sum) else None
+            xa_total = float(xa_sum) if pd.notna(xa_sum) else None
             avg_rating = _column_mean(g, "rating")
             shots_per_match = _column_mean(g, "total_shots")
             kp_per_match = _column_mean(g, "key_passes")
@@ -817,8 +820,8 @@ def _load_team_squad_roster(team: str, current_season: str | None = None, limit:
                 "matches": n_matches,
                 "goals": goals,
                 "assists": assists,
-                "xg": round(xg_total, 2),
-                "xa": round(xa_total, 2),
+                "xg": None if xg_total is None else round(xg_total, 2),
+                "xa": None if xa_total is None else round(xa_total, 2),
                 "rating": None if avg_rating is None else round(avg_rating, 2),
                 "shots_per_match": None if shots_per_match is None else round(shots_per_match, 1),
                 "key_passes_per_match": None if kp_per_match is None else round(kp_per_match, 1),
@@ -7740,7 +7743,7 @@ def api_teams_overview():
             desired_cols = [
                 "home_team", "away_team", "season", "match_date",
                 "home_score", "away_score", "home_elo", "away_elo",
-                "home_ss_roll_xg", "away_ss_roll_xg",
+                "home_xg", "away_xg",
             ]
             import pyarrow.parquet as pq
             schema_cols = [f.name for f in pq.read_schema(fp)]
@@ -7753,7 +7756,7 @@ def api_teams_overview():
                 df = df[df["season"] == current_season]
 
             has_elo = "home_elo" in df.columns
-            has_xg = "home_ss_roll_xg" in df.columns
+            has_xg = {"home_xg", "away_xg"} <= set(df.columns)
 
             for team in standings_map:
                 home_mask = df["home_team"].str.lower() == team.lower()
@@ -7772,25 +7775,18 @@ def api_teams_overview():
                     if parts:
                         elo = max(parts, key=lambda x: str(x[0]))[1]
 
-                # xG: season average of Sofascore rolling xG across all matches
-                avg_xg = avg_xga = 0.0
+                # xG: this season's average of each match's own xG (the shot
+                # model's, on the record). It read `*_ss_roll_xg`, a rolling
+                # column the build stopped producing, and every club showed "-".
+                # No measured match is blank, never 0.00.
+                avg_xg = avg_xga = None
                 if has_xg:
-                    xg_for_vals = []
-                    xg_against_vals = []
-                    for _, row in home_matches.iterrows():
-                        v = row.get("home_ss_roll_xg")
-                        if pd.notna(v): xg_for_vals.append(float(v))
-                        v = row.get("away_ss_roll_xg")
-                        if pd.notna(v): xg_against_vals.append(float(v))
-                    for _, row in away_matches.iterrows():
-                        v = row.get("away_ss_roll_xg")
-                        if pd.notna(v): xg_for_vals.append(float(v))
-                        v = row.get("home_ss_roll_xg")
-                        if pd.notna(v): xg_against_vals.append(float(v))
-                    if xg_for_vals:
-                        avg_xg = sum(xg_for_vals) / len(xg_for_vals)
-                    if xg_against_vals:
-                        avg_xga = sum(xg_against_vals) / len(xg_against_vals)
+                    xg_for = pd.concat([home_matches["home_xg"], away_matches["away_xg"]]).dropna()
+                    xg_against = pd.concat([home_matches["away_xg"], away_matches["home_xg"]]).dropna()
+                    if len(xg_for):
+                        avg_xg = float(xg_for.mean())
+                    if len(xg_against):
+                        avg_xga = float(xg_against.mean())
 
                 # Home/away records from standings.json (single source of truth)
                 s_entry = standings_map.get(team, {})
@@ -7816,9 +7812,10 @@ def api_teams_overview():
                 xpts = round(played * (pyth_pct * 0.75 * 3 + 0.25), 1)
 
                 team_stats[team] = {
-                    "avg_xg": round(avg_xg, 2),
-                    "avg_xga": round(avg_xga, 2),
-                    "xg_diff": round(avg_xg - avg_xga, 2),
+                    "avg_xg": round(avg_xg, 2) if avg_xg is not None else None,
+                    "avg_xga": round(avg_xga, 2) if avg_xga is not None else None,
+                    "xg_diff": (round(avg_xg - avg_xga, 2)
+                                if avg_xg is not None and avg_xga is not None else None),
                     "elo": round(elo, 0) if elo else None,
                     "home": home_rec,
                     "away": away_rec,
@@ -7901,8 +7898,8 @@ def api_teams_compare():
             schema_cols = [f.name for f in pq.read_schema(fp)]
             h2h_cols = ["home_team", "away_team", "match_date", "season",
                         "home_score", "away_score"]
-            # Try Sofascore rolling xG for H2H context
-            for xc in ["home_ss_roll_xg", "away_ss_roll_xg"]:
+            # Each meeting's own xG (the record's shot model; from 2013-14)
+            for xc in ["home_xg", "away_xg"]:
                 if xc in schema_cols:
                     h2h_cols.append(xc)
             df = pd.read_parquet(fp, columns=h2h_cols)
@@ -7919,8 +7916,8 @@ def api_teams_compare():
                     "home": row["home_team"],
                     "away": row["away_team"],
                     "score": f"{int(row['home_score'])}-{int(row['away_score'])}" if pd.notna(row.get("home_score")) else None,
-                    "home_xg": round(float(row["home_ss_roll_xg"]), 2) if pd.notna(row.get("home_ss_roll_xg")) else None,
-                    "away_xg": round(float(row["away_ss_roll_xg"]), 2) if pd.notna(row.get("away_ss_roll_xg")) else None,
+                    "home_xg": round(float(row["home_xg"]), 2) if pd.notna(row.get("home_xg")) else None,
+                    "away_xg": round(float(row["away_xg"]), 2) if pd.notna(row.get("away_xg")) else None,
                 })
 
             # Summary
@@ -8389,7 +8386,7 @@ def api_team(team_name):
             _roster, key=lambda p: p.get("minutes", 0), reverse=True
         )[:5]
         if not data["squad"].get("total_xg"):
-            data["squad"]["total_xg"] = round(sum(p.get("xg", 0) for p in _roster), 1)
+            data["squad"]["total_xg"] = round(sum(p.get("xg") or 0 for p in _roster), 1)
 
     # ── 5. Upcoming prediction (all leagues) ──
     archive = _load_json(UPCOMING_DIR / "predictions_archive.json", {})
@@ -9782,14 +9779,13 @@ def api_match_detail(date, home_team, away_team):
                     "home_clean_sheet_streak", "away_clean_sheet_streak",
                     # Goal difference
                     "home_gd_roll_5", "away_gd_roll_5",
-                    # xG form
-                    "home_ss_roll_xg", "away_ss_roll_xg",
-                    "home_ss_roll_goals", "away_ss_roll_goals",
-                    "home_ss_roll_rating", "away_ss_roll_rating",
-                    "home_ss_roll_total_shots", "away_ss_roll_total_shots",
-                    "home_ss_roll_shots_on_target", "away_ss_roll_shots_on_target",
-                    "home_ss_roll_pass_accuracy", "away_ss_roll_pass_accuracy",
-                    "home_ss_roll_territory_ratio", "away_ss_roll_territory_ratio",
+                    # xG form coming into the match (the frame's own last-5
+                    # columns; the `*_ss_roll_*` family is no longer built)
+                    "home_roll_5_xg_for", "away_roll_5_xg_for",
+                    "home_roll_5_xg_against", "away_roll_5_xg_against",
+                    "home_es_shots_5", "away_es_shots_5",
+                    "home_roll_5_possession", "away_roll_5_possession",
+                    "home_roll_5_passing_accuracy", "away_roll_5_passing_accuracy",
                     "home_xg_overperformance_roll_5", "away_xg_overperformance_roll_5",
                     # Venue-specific form
                     "home_venue_roll_5_goals_scored", "away_venue_roll_5_goals_scored",
@@ -9979,12 +9975,16 @@ def _squad_listing_for(player: str, listed: list[str], teammates: list[str]) -> 
     if not mine:
         return None
     theirs = {name: letters(name) for name in listed}
-    for rule in (
-        lambda t: "".join(t) == "".join(mine),      # the same letters, spaced differently
-        lambda t: bool(t) and set(t) <= set(mine),  # the listing is a shorter form of the name
-    ):
-        hits = [name for name, tokens in theirs.items() if rule(tokens)]
-        if len(hits) == 1:
+    hits = [name for name, tokens in theirs.items() if "".join(tokens) == "".join(mine)]
+    if len(hits) == 1:  # the same letters, spaced differently
+        return hits[0]
+    # The listing is a shorter form of the name: one listing fits this player
+    # and this player is the only squad member it fits ("Martinez" beside
+    # Lautaro and Josep Martinez names neither).
+    hits = [name for name, tokens in theirs.items() if tokens and set(tokens) <= set(mine)]
+    if len(hits) == 1:
+        fits = [mate for mate in teammates if set(theirs[hits[0]]) <= set(letters(mate))]
+        if len(fits) <= 1:
             return hits[0]
     surname = mine[-1]
     hits = [name for name, tokens in theirs.items() if tokens and tokens[-1] == surname]

@@ -597,16 +597,15 @@ function renderContext(pre, m) {
 
   // === SECTION: xG & Advanced Form ===
   let adv = '';
-  adv += cmpRow('Avg xG (L5)', pf('home_ss_roll_xg',2), pf('away_ss_roll_xg',2), {higherBetter: true});
-  adv += cmpRow('Avg Goals (L5)', pf('home_ss_roll_goals',2), pf('away_ss_roll_goals',2), {higherBetter: true});
+  adv += cmpRow('xG (L5)', pf('home_roll_5_xg_for',2), pf('away_roll_5_xg_for',2), {higherBetter: true});
+  adv += cmpRow('xG against (L5)', pf('home_roll_5_xg_against',2), pf('away_roll_5_xg_against',2));
   adv += cmpRow('xG Overperformance', pf('home_xg_overperformance_roll_5',2), pf('away_xg_overperformance_roll_5',2));
-  adv += cmpRow('Avg Rating (L5)', pf('home_ss_roll_rating',2), pf('away_ss_roll_rating',2), {higherBetter: true});
-  adv += cmpRow('Avg Shots (L5)', pf('home_ss_roll_total_shots',1), pf('away_ss_roll_total_shots',1), {higherBetter: true});
-  adv += cmpRow('Pass Accuracy (L5)', p('home_ss_roll_pass_accuracy') != null ? (p('home_ss_roll_pass_accuracy')*100).toFixed(0)+'%' : null, p('away_ss_roll_pass_accuracy') != null ? (p('away_ss_roll_pass_accuracy')*100).toFixed(0)+'%' : null, {higherBetter: true});
-  adv += cmpRow('Territory (L5)', p('home_ss_roll_territory_ratio') != null ? (p('home_ss_roll_territory_ratio')*100).toFixed(0)+'%' : null, p('away_ss_roll_territory_ratio') != null ? (p('away_ss_roll_territory_ratio')*100).toFixed(0)+'%' : null, {higherBetter: true});
+  adv += cmpRow('Shots (L5)', pf('home_es_shots_5',1), pf('away_es_shots_5',1), {higherBetter: true});
+  adv += cmpRow('Possession (L5)', p('home_roll_5_possession') != null ? p('home_roll_5_possession').toFixed(0)+'%' : null, p('away_roll_5_possession') != null ? p('away_roll_5_possession').toFixed(0)+'%' : null, {higherBetter: true});
+  adv += cmpRow('Pass Accuracy (L5)', p('home_roll_5_passing_accuracy') != null ? p('home_roll_5_passing_accuracy').toFixed(0)+'%' : null, p('away_roll_5_passing_accuracy') != null ? p('away_roll_5_passing_accuracy').toFixed(0)+'%' : null, {higherBetter: true});
 
   if (adv) {
-    html += `<div class="match-section"><div class="match-section__title">Advanced Form (Sofascore L5)</div>
+    html += `<div class="match-section"><div class="match-section__title">Advanced Form (Last 5)</div>
       <div class="cmp-header"><span class="cmp-val cmp-val--home">${m.home_team}</span><span class="cmp-label"></span><span class="cmp-val cmp-val--away">${m.away_team}</span></div>
       ${adv}</div>`;
   }

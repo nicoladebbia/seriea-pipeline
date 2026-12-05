@@ -48,6 +48,11 @@ def _pages() -> list[str]:
 PAGES = _pages()
 
 
+def _inline_scripts(html: str) -> list[re.Match[str]]:
+    return [m for m in SCRIPT.finditer(html)
+            if m["body"].strip() and "src=" not in m["attrs"] and not NOT_JAVASCRIPT.search(m["attrs"])]
+
+
 def test_the_route_table_yields_the_pages():
     assert len(PAGES) >= 15, PAGES
     assert "/" in PAGES and any(page.startswith("/team/") for page in PAGES), PAGES
@@ -61,9 +66,11 @@ def test_the_pages_inline_scripts_parse(page, tmp_path):
     if response.mimetype != "text/html":
         pytest.skip(f"{page} is not an HTML page ({response.mimetype})")
     assert response.status_code == 200, f"{page} answered {response.status_code}"
-    html = response.get_data(as_text=True)
-    blocks = [m for m in SCRIPT.finditer(html)
-              if m["body"].strip() and "src=" not in m["attrs"] and not NOT_JAVASCRIPT.search(m["attrs"])]
+    blocks = _inline_scripts(response.get_data(as_text=True))
+    if page in ("/", "/team/Inter"):
+        # the extraction itself is under test: a pattern that stops matching
+        # would pass every page on zero blocks
+        assert blocks, f"{page} yielded no inline script to check"
     for number, block in enumerate(blocks):
         module = "module" in block["attrs"]
         path = tmp_path / f"block_{number}.{'mjs' if module else 'js'}"
