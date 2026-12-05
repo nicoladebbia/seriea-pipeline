@@ -318,21 +318,22 @@ class PlayerXGDatabase:
 
 
     def build_from_sofascore(self, sofascore_path: Path = None) -> bool:
-        """Build/enrich profiles from SofaScore per-match player stats.
+        """Build the profiles from the match record's player rows.
 
-        SofaScore has much better xG coverage for recent seasons (2022+)
-        and provides position data (G/D/M/F), xG, xA, shots, rating.
-        This enriches the FBref-based profiles with more recent/complete data.
+        The table keeps its Sofascore-era path and this method its name, but
+        every row is ESPN's since the 2026-12 rebuild (``source="espn"``):
+        position group, minutes, goals, assists, shots, and xG / xA from our
+        own shot model. No rating and no key passes: the record holds none.
         """
         if sofascore_path is None:
             sofascore_path = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
 
         if not sofascore_path.exists():
-            log.warning("SofaScore data not found: %s", sofascore_path)
+            log.warning("Match record player table not found: %s", sofascore_path)
             return False
 
         df = pd.read_parquet(sofascore_path)
-        log.info("Enriching player profiles from %d SofaScore records", len(df))
+        log.info("Building player profiles from %d player rows of the match record", len(df))
 
         # Convert numeric columns
         for col in ["minutes", "goals", "assists", "xg", "xa", "total_shots",
@@ -380,7 +381,7 @@ class PlayerXGDatabase:
                 })
                 added += 1
 
-        log.info("Added %d SofaScore match records to player profiles "
+        log.info("Added %d player rows of the match record to player profiles "
                  "(%d total profiles, %d teams)",
                  added, len(self.profiles), len(self.team_profiles))
         self.loaded = True

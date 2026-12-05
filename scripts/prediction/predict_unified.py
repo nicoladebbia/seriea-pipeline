@@ -261,7 +261,7 @@ def load_upcoming_matches() -> List[Dict]:
         if candidates:
             log.info("Upcoming: %d/%d usable from %s", kept, len(candidates), source)
 
-    _absorb(_load_sofascore_fixtures(now), "sofascore fixtures")
+    _absorb(_load_sofascore_fixtures(now), "the season calendar (ESPN)")
 
     manual_path = DATA_DIR / "upcoming" / "manual_matches.json"
     if manual_path.exists():
