@@ -308,6 +308,26 @@ def test_heal_from_espn_counts_a_match_espn_cannot_serve_and_retries_it_next_run
     assert not inc_path.exists() and pd.isna(pd.read_parquet(isolated)["home_possession"]).all()
 
 
+def test_the_heal_reads_a_boxscore_espn_did_not_fill_in_as_absent_not_as_zeros():
+    """ESPN serves a boxscore whose every stat is 0 for a match it kept no stats of (96
+    archived matches, one side only of three more). Read raw, the heal wrote possession 0
+    and passes 0 into the cells it found empty: the zeros the ESPN record no longer writes."""
+    from pathlib import Path
+
+    from scraper.espn_archive import read_gz
+    summary = read_gz(Path(__file__).parent / "fixtures" / "espn" / "archive_summary_2025-2026_736891.json.gz")
+    real = mu._espn_stat_values(summary)
+    assert real["home_possession"] == 41.3 and real["away_possession"] == 58.7
+    assert real["home_offsides"] == 0  # a real zero of a boxscore that is on record stays a value
+
+    away = next(t for t in summary["boxscore"]["teams"] if t["homeAway"] == "away")
+    for stat in away["statistics"]:
+        stat["displayValue"] = "0"
+    healed = mu._espn_stat_values(summary)
+    assert [col for col in healed if col.startswith("away_")] == []
+    assert healed == {col: value for col, value in real.items() if col.startswith("home_")}
+
+
 def test_heal_from_espn_treats_a_kicked_off_fixture_as_played_when_the_cache_never_flipped(isolated, tmp_path, monkeypatch):
     """2026-09-05: three Serie A matches sat score-only for a day. The fixture cache
     could not refresh under the Sofascore challenge, so their status stayed

@@ -287,17 +287,11 @@ def test_a_shot_without_coordinates_is_placed_at_its_zones_median():
     assert not np.allclose(matrix[0], matrix[4])  # the zone decided where he stood
 
 
-_DESIGN_WRITES_THROUGH = (
-    "shot_xg.py:96-103 design: `shots['shot_x'].to_numpy(dtype='float64', na_value=np.nan)` returns a VIEW of a "
-    "float column (verified: np.shares_memory is True on pandas 2.3.3), and lines 102-103 then write the zone "
-    "median into it. Both callers happen to pass a boolean-indexed copy, so the shot table on disk is not "
-    "touched today; a caller passing its own frame gets every 'no position' turned into a measured-looking "
-    "one. Fix: copy the two arrays (`np.array(..., dtype='float64')`) before filling them."
-)
-
-
-@pytest.mark.xfail(strict=True, reason=_DESIGN_WRITES_THROUGH)
 def test_pricing_an_unlocated_shot_does_not_write_a_position_into_the_callers_table():
+    """`shots['shot_x'].to_numpy(dtype='float64', na_value=np.nan)` returns a VIEW of a float column (verified:
+    np.shares_memory is True on pandas 2.3.3), and design wrote the zone median into it. Both callers happened
+    to pass a boolean-indexed copy, so the shot table on disk was not touched; a caller passing its own frame
+    got every 'no position' turned into a measured-looking one."""
     frame = pd.DataFrame(
         [
             _row(shot_x=np.nan, shot_y=np.nan, zone="the left side of the box"),
@@ -311,16 +305,10 @@ def test_pricing_an_unlocated_shot_does_not_write_a_position_into_the_callers_ta
     pd.testing.assert_frame_equal(frame, before)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=ValueError,
-    reason=(
-        "same lines, the other face: with copy-on-write on (the pandas 3 default) that view is read-only and "
-        "the fill raises 'assignment destination is read-only', so score() fails for any table holding one "
-        "shot without coordinates (about 3% of the archive). Same one-line fix."
-    ),
-)
 def test_unlocated_shots_are_priced_under_copy_on_write(model):
+    """The other face of the same lines: with copy-on-write on (the pandas 3 default) that view is read-only and
+    the fill raised 'assignment destination is read-only', so score() failed for any table holding one shot
+    without coordinates (about 3% of the archive)."""
     with pd.option_context("mode.copy_on_write", True):
         frame = pd.DataFrame(
             [
@@ -625,6 +613,44 @@ def test_a_newly_completed_season_refits_once(shots, tmp_path, counted_fit):
 
     sx.assign(rolled, path)
     assert len(counted_fit) == 2  # and then it is stable again
+
+
+def test_training_seasons_whose_shots_changed_refit_once(shots, tmp_path, counted_fit):
+    """A re-parse that reads shots the parser used to skip (2,261 free kicks that did not score, 2026-12)
+    leaves the list of completed seasons as it was, so the stored model was kept: it priced the new rows with
+    the coefficient it had learned from the free kicks that were on record, 0.27 xG a shot where 1 in 10
+    goes in. The model is refitted when the shots of its training seasons are not the ones it was fitted on."""
+    path = tmp_path / "model.json"
+    sx.assign(shots, path)
+    fitted_on = json.loads(path.read_text())
+    assert counted_fit == [COMPLETE]
+    assert {k: fitted_on["metrics"][k] for k in ("shots", "goals", "penalties")} == sx.trained_on(shots, COMPLETE)
+
+    # the same matches, read again: 300 more free kicks in every completed season, none of them a goal
+    found = [make_season(s, seed=700 + i, n_open=300, n_penalties=0) for i, s in enumerate(COMPLETE)]
+    extra = pd.concat(found, ignore_index=True).assign(is_goal=0, situation="free-kick")
+    reparsed = pd.concat([shots, extra], ignore_index=True)
+    assert sx.completed_seasons(reparsed) == COMPLETE and set(extra["match_id"]) <= set(shots["match_id"])
+    priced = sx.assign(reparsed, path)
+    assert counted_fit == [COMPLETE, COMPLETE]
+    stored = json.loads(path.read_text())
+    assert stored["metrics"]["shots"] == fitted_on["metrics"]["shots"] + 1200
+    assert stored["metrics"]["goals"] == fitted_on["metrics"]["goals"]
+    # the new rows are priced by a model that has seen them, not by the one that never had
+    new_rows = priced.iloc[len(shots) :]
+    assert new_rows.notna().all()
+    assert new_rows.mean() < 0.5 * sx.score(extra, fitted_on).mean()
+
+    sx.assign(reparsed, path)
+    assert len(counted_fit) == 2  # and then it is stable again
+    # one goal of a training season read differently is a different training set too
+    flipped = reparsed.copy()
+    row = flipped.index[(flipped["season"] == COMPLETE[0]) & (flipped["is_penalty"] == 0) & (flipped["is_goal"] == 0)][
+        0
+    ]
+    flipped.loc[row, "is_goal"] = 1
+    sx.assign(flipped, path)
+    assert len(counted_fit) == 3 and json.loads(path.read_text())["metrics"]["goals"] == stored["metrics"]["goals"] + 1
 
 
 def test_a_stored_model_from_another_feature_list_or_a_broken_file_is_refitted(shots, tmp_path, counted_fit):

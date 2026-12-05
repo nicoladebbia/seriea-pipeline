@@ -34,6 +34,7 @@ and the T-30 build produce the same row.
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 from typing import Any, cast
 
@@ -77,6 +78,12 @@ RATING_CARRY = (0.6, 0.8, 1.0)
 RATING_DEFAULT = (0.05, 0.8)
 RATING_MIN_MATCHES = 5
 RATING_FLOOR_XG = 0.2
+# Matches behind the league's running mean xG before anything is expected of anybody.
+RATING_MIN_LEAGUE_MATCHES = 50
+# A row that joins no ESPN event cannot be kept out of its own squad block by
+# identity, only by date, and the two feeds can date one match a day apart: its
+# window ends this long before its date. No club plays on consecutive days.
+_NO_EVENT_MARGIN = np.timedelta64(1, "D")
 
 # Stats rolled over BOTH windows, for the side and against it.
 _CORE = ("xg", "npxg", "shots", "sot", "clear", "box_shots", "xg_per_shot")
@@ -151,7 +158,19 @@ def _shot_aggregates(shots: pd.DataFrame) -> pd.DataFrame:
         "xg_2h",
     ]
     # min_count=1: a side whose shots carry no xG at all stays NaN, never 0.
-    out = s.groupby(["event_id", "is_home"])[cols].sum(min_count=1).reset_index()
+    out = s.groupby(["event_id", "is_home"])[cols].sum(min_count=1)
+    # A side with no row in a match whose shots are priced did not shoot: that
+    # is an xG of 0 (what ``apply_xg`` writes on its team-stat row, under the
+    # same condition), not an unknown one. Left blank it drops out of every
+    # rolling mean, and the side's worst attacking day never counts against it.
+    # In a match with no priced shot nothing is known of either side's xG.
+    events = pd.Index(s.loc[s["xg"].notna(), "event_id"].unique())
+    both = pd.MultiIndex.from_product([events, [True, False]], names=["event_id", "is_home"])
+    silent = both.difference(cast(pd.MultiIndex, out.index))
+    if len(silent):
+        out = pd.concat([out, pd.DataFrame(0.0, index=silent, columns=cols)])
+    out = out.reset_index()
+    out["is_home"] = out["is_home"].astype(bool)
     return out
 
 
@@ -309,6 +328,14 @@ def _season_order(matches: pd.DataFrame) -> list[str]:
     return sorted(str(s) for s in matches["season"].dropna().unique())
 
 
+def _match_days(order: np.ndarray, dates: np.ndarray | None) -> list[np.ndarray]:
+    """``order`` cut into runs of rows that share a date; every row on its own when no dates are given."""
+    if dates is None or len(order) < 2:
+        return [order[i : i + 1] for i in range(len(order))]
+    ordered = dates[order]
+    return np.split(order, np.flatnonzero(ordered[1:] != ordered[:-1]) + 1)
+
+
 def run_ratings(
     order: np.ndarray,
     season: np.ndarray,
@@ -317,8 +344,17 @@ def run_ratings(
     xg_home: np.ndarray,
     xg_away: np.ndarray,
     k_by_season: dict[str, tuple[float, float]],
+    dates: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
-    """One sequential pass. Returns each row's PRE-match ratings and expectations."""
+    """One sequential pass. Returns each row's PRE-match ratings and expectations.
+
+    The pass moves one DATE at a time (``dates``, one per row, sorted by
+    ``order``): every row of a date is written from the state the date started
+    with, and only then do that date's matches move the league mean and the
+    ratings. A row therefore never reads another match of its own day, and the
+    order of the rows inside a day changes nothing. Without ``dates`` every
+    row is a day of its own.
+    """
     n = len(order)
     cols = ("att_home", "def_home", "att_away", "def_away", "exp_home", "exp_away")
     out = {c: np.full(n, np.nan) for c in cols}
@@ -328,50 +364,62 @@ def run_ratings(
     sum_home = sum_away = 0.0
     count = 0
     current: str | None = None
-    for i in order:
-        s = season[i]
-        k, carry = k_by_season.get(s, RATING_DEFAULT)
-        if s != current:
-            if current is not None:
-                for team in att:
-                    att[team] *= carry
-                    dfn[team] *= carry
-            current = s
-        h, a = home[i], away[i]
-        for team in (h, a):
-            if team not in att:
-                # A newcomer starts where the weakest rated clubs stand, not at
-                # the league average it has not earned.
-                rated = [t for t in att if played.get(t, 0) >= RATING_MIN_MATCHES]
-                if len(rated) >= 10:
-                    worst = sorted(rated, key=lambda t: att[t] - dfn[t])[:3]
-                    att[team] = float(np.mean([att[t] for t in worst]))
-                    dfn[team] = float(np.mean([dfn[t] for t in worst]))
-                else:
-                    att[team] = dfn[team] = 0.0
-        mu_home = sum_home / count if count >= 50 else np.nan
-        mu_away = sum_away / count if count >= 50 else np.nan
-        if count >= 50:
-            e_home = max(RATING_FLOOR_XG, mu_home + att[h] + dfn[a])
-            e_away = max(RATING_FLOOR_XG, mu_away + att[a] + dfn[h])
-            if played.get(h, 0) >= RATING_MIN_MATCHES and played.get(a, 0) >= RATING_MIN_MATCHES:
-                out["att_home"][i], out["def_home"][i] = att[h], dfn[h]
-                out["att_away"][i], out["def_away"][i] = att[a], dfn[a]
-                out["exp_home"][i], out["exp_away"][i] = e_home, e_away
-        x_home, x_away = xg_home[i], xg_away[i]
-        if np.isnan(x_home) or np.isnan(x_away):
-            continue
-        if count >= 50:
-            err_home, err_away = x_home - e_home, x_away - e_away
-            att[h] += k * err_home
-            dfn[a] += k * err_home
-            att[a] += k * err_away
-            dfn[h] += k * err_away
-        sum_home += x_home
-        sum_away += x_away
-        count += 1
-        played[h] = played.get(h, 0) + 1
-        played[a] = played.get(a, 0) + 1
+    for day in _match_days(order, dates):
+        warm = count >= RATING_MIN_LEAGUE_MATCHES
+        expected: dict[int, tuple[float, float]] = {}
+        for i in day:
+            s = season[i]
+            if s != current:
+                carry = k_by_season.get(s, RATING_DEFAULT)[1]
+                if current is not None:
+                    for team in att:
+                        att[team] *= carry
+                        dfn[team] *= carry
+                current = s
+            h, a = home[i], away[i]
+            for team in (h, a):
+                if team not in att:
+                    # A newcomer starts where the weakest rated clubs stand, not at
+                    # the league average it has not earned. Level clubs are taken
+                    # by name, so the pick does not depend on who was seen first.
+                    rated = [t for t in att if played.get(t, 0) >= RATING_MIN_MATCHES]
+                    if len(rated) >= 10:
+                        worst = sorted(rated, key=lambda t: (att[t] - dfn[t], str(t)))[:3]
+                        att[team] = float(np.mean([att[t] for t in worst]))
+                        dfn[team] = float(np.mean([dfn[t] for t in worst]))
+                    else:
+                        att[team] = dfn[team] = 0.0
+            if warm:
+                e_home = max(RATING_FLOOR_XG, sum_home / count + att[h] + dfn[a])
+                e_away = max(RATING_FLOOR_XG, sum_away / count + att[a] + dfn[h])
+                expected[int(i)] = (e_home, e_away)
+                if played.get(h, 0) >= RATING_MIN_MATCHES and played.get(a, 0) >= RATING_MIN_MATCHES:
+                    out["att_home"][i], out["def_home"][i] = att[h], dfn[h]
+                    out["att_away"][i], out["def_away"][i] = att[a], dfn[a]
+                    out["exp_home"][i], out["exp_away"][i] = e_home, e_away
+        day_home: list[float] = []
+        day_away: list[float] = []
+        for i in day:
+            x_home, x_away = xg_home[i], xg_away[i]
+            if np.isnan(x_home) or np.isnan(x_away):
+                continue
+            h, a = home[i], away[i]
+            if warm:
+                k = k_by_season.get(season[i], RATING_DEFAULT)[0]
+                e_home, e_away = expected[int(i)]
+                err_home, err_away = x_home - e_home, x_away - e_away
+                att[h] += k * err_home
+                dfn[a] += k * err_home
+                att[a] += k * err_away
+                dfn[h] += k * err_away
+            day_home.append(float(x_home))
+            day_away.append(float(x_away))
+            played[h] = played.get(h, 0) + 1
+            played[a] = played.get(a, 0) + 1
+        # fsum: the day's total is the same whatever order its matches are listed in
+        sum_home += math.fsum(day_home)
+        sum_away += math.fsum(day_away)
+        count += len(day_home)
     return out
 
 
@@ -383,6 +431,7 @@ def choose_rating_params(
     xg_home: np.ndarray,
     xg_away: np.ndarray,
     seasons: list[str],
+    dates: np.ndarray | None = None,
 ) -> dict[str, tuple[float, float]]:
     """{season: (k, carry)}: for each season the pair with the lowest squared
     error of expected against actual xG over every EARLIER season."""
@@ -390,7 +439,7 @@ def choose_rating_params(
     for k in RATING_K:
         for carry in RATING_CARRY:
             fixed = dict.fromkeys(seasons, (k, carry))
-            res = run_ratings(order, season, home, away, xg_home, xg_away, fixed)
+            res = run_ratings(order, season, home, away, xg_home, xg_away, fixed, dates)
             sq = (res["exp_home"] - xg_home) ** 2 + (res["exp_away"] - xg_away) ** 2
             per: dict[str, tuple[float, int]] = {}
             for s in seasons:
@@ -417,14 +466,14 @@ def rating_features(matches: pd.DataFrame, events: pd.Series, stats: pd.DataFram
     ev = events.to_numpy()
     xg_home = np.array([xg.get((int(e), True), np.nan) if not np.isnan(e) else np.nan for e in ev], dtype="float64")
     xg_away = np.array([xg.get((int(e), False), np.nan) if not np.isnan(e) else np.nan for e in ev], dtype="float64")
-    dates = pd.to_datetime(matches["match_date"], errors="coerce").to_numpy()
+    dates = pd.to_datetime(matches["match_date"], errors="coerce").dt.normalize().to_numpy()
     order = np.argsort(dates, kind="stable")
     season = matches["season"].astype(str).to_numpy()
     home = matches["home_team"].astype(object).to_numpy()
     away = matches["away_team"].astype(object).to_numpy()
     seasons = _season_order(matches)
-    params = choose_rating_params(order, season, home, away, xg_home, xg_away, seasons)
-    res = run_ratings(order, season, home, away, xg_home, xg_away, params)
+    params = choose_rating_params(order, season, home, away, xg_home, xg_away, seasons, dates)
+    res = run_ratings(order, season, home, away, xg_home, xg_away, params, dates)
     used = {s: params[s] for s in seasons[-3:]}
     log.info("ESPN ratings: (k, carry) for the latest seasons %s", used)
     out = pd.DataFrame(
@@ -483,10 +532,11 @@ class _History:
 
     def before(self, date: np.datetime64, own_event: float) -> int:
         """How many appearances come before the target match."""
-        if not np.isnan(own_event):
-            hit = np.flatnonzero(self.events == int(own_event))
-            if hit.size:
-                return int(hit[0])
+        if np.isnan(own_event):
+            return int(np.searchsorted(self.dates, date - _NO_EVENT_MARGIN, side="left"))
+        hit = np.flatnonzero(self.events == int(own_event))
+        if hit.size:
+            return int(hit[0])
         return int(np.searchsorted(self.dates, date, side="left"))
 
     def window(self, end: int, size: int) -> np.ndarray:
@@ -579,8 +629,10 @@ def squad_features(
         if held is None or np.isnat(date):
             continue
         events, dates = held
-        end = int(np.searchsorted(dates, date, side="left"))
-        if not np.isnan(own):
+        if np.isnan(own):
+            end = int(np.searchsorted(dates, date - _NO_EVENT_MARGIN, side="left"))
+        else:
+            end = int(np.searchsorted(dates, date, side="left"))
             hit = np.flatnonzero(events == int(own))
             if hit.size:
                 end = int(hit[0])
@@ -593,7 +645,10 @@ def squad_features(
         for j in recent:
             xi: set[int] = set()
             for pid, mins, starter, is_gk in per_event[(team, int(events[j]))]:
-                minutes[pid] = minutes.get(pid, 0.0) + mins
+                # Minutes ESPN did not record (a substitute with no substitution
+                # event) add nothing: one NaN in the sum blanked the whole squad.
+                if not np.isnan(mins):
+                    minutes[pid] = minutes.get(pid, 0.0) + mins
                 if starter:
                     xi.add(pid)
                     if is_gk:

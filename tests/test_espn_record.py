@@ -13,9 +13,8 @@ Every number pinned here was read off the payloads, not off the parser: the
 final score and half-time score from the header, the shot totals from the
 boxscore, the minutes from the substitution and card events.
 
-Four tests are ``xfail(strict=True)``: each is a real defect measured on the
-whole archive (2,286 matches, 2020-21 to 2026-27) on 2026-12-04, and each
-reason says what was counted.
+The last four tests pin defects measured on the whole archive on 2026-12-04
+and fixed the same day; each docstring says what was counted.
 """
 
 from __future__ import annotations
@@ -47,8 +46,7 @@ SPECIMENS = {
         "score": (2, 2),
         "half_time": (1, 1),
         "own_goals_for": (0, 0),  # own goals CREDITED to (home, away)
-        "box_shots": (10, 7),
-        "typed_shots": (9, 7),  # ESPN left one Genoa shot untyped
+        "box_shots": (10, 7),  # one of Genoa's ten is a line ESPN attached no play to
         "venue": "Stadio Luigi Ferraris",
         "city": "Genova",
         "attendance": 31449,
@@ -70,7 +68,6 @@ SPECIMENS = {
         "half_time": (2, 4),
         "own_goals_for": (1, 0),
         "box_shots": (9, 16),
-        "typed_shots": (9, 16),
         "venue": "Mapei Stadium",
         "city": "Reggio Emilia",
         "attendance": None,  # ESPN wrote 0
@@ -151,17 +148,22 @@ def test_shot_y_runs_across_the_pitch_and_the_old_encoding_is_mirrored():
 def test_coordinates_agree_with_the_zone_the_commentary_names(specimens, key):
     """The scale and the mirror, checked on real shots against ESPN's own words."""
     shots = specimens[key][2]["shots"]
-    lefts = [s for s in shots if s["zone"] and "left" in s["zone"]]
-    rights = [s for s in shots if s["zone"] and "right" in s["zone"]]
-    centre_box = [s for s in shots if s["zone"] == "the centre of the box"]
-    outside = [s for s in shots if s["zone"] == "outside the box"]
+    # every play ESPN attached carries a position; the one line with no play behind it has none to give
+    nowhere = [s for s in shots if s["shot_x"] is None]
+    assert [s["player_name"] for s in nowhere] == (["Patrizio Masini"] if key == "old" else [])
+    assert all(s["shot_y"] is None and s["distance"] is None and s["angle"] is None for s in nowhere)
+    assert all(s["zone"] == "the centre of the box" for s in nowhere)  # the wording still says where he stood
+    located = [s for s in shots if s["shot_x"] is not None]
+    assert len(located) == len(shots) - len(nowhere)
+    lefts = [s for s in located if s["zone"] and "left" in s["zone"]]
+    rights = [s for s in located if s["zone"] and "right" in s["zone"]]
+    centre_box = [s for s in located if s["zone"] == "the centre of the box"]
+    outside = [s for s in located if s["zone"] == "outside the box"]
     assert lefts and rights and len(centre_box) >= 5 and len(outside) >= 3
     assert all(s["shot_y"] > 50.0 for s in lefts)
     assert all(s["shot_y"] < 50.0 for s in rights)
     assert all(s["shot_x"] <= 17.0 for s in centre_box)
     assert all(s["shot_x"] > 17.0 for s in outside)
-    located = [s for s in shots if s["shot_x"] is not None]
-    assert len(located) == len(shots)
     assert all(0.0 < s["shot_x"] < 50.0 and 0.0 < s["shot_y"] < 100.0 for s in located)
 
 
@@ -599,8 +601,9 @@ def test_team_stats_all_row_is_the_boxscore_and_the_halves_are_the_plays(specime
             whole["shots_off_target"] == whole["total_shots"] - whole["shots_on_target"] - whole["blocked_shots"] >= 0
         )
         halves = [r for r in rows if r["period"] != "ALL" and r["is_home"] is is_home]
-        typed = len(_side(parsed["shots"], is_home))
-        assert sum(r["total_shots"] for r in halves) == typed == spec["typed_shots"][idx]
+        in_table = len(_side(parsed["shots"], is_home))
+        # the halves count the shots the shot table holds, and both count what ESPN's boxscore counts
+        assert sum(r["total_shots"] for r in halves) == in_table == spec["box_shots"][idx]
         # a half row carries what the plays can count and nothing it cannot
         assert all("possession" not in r and "total_passes" not in r for r in halves)
     both = [r for r in rows if r["period"] == "ALL"]
@@ -855,7 +858,7 @@ def test_referee_on_the_real_specimens(specimens):
 
 
 # ---------------------------------------------------------------------------
-# defects, measured on the archive (strict xfail: each fails today)
+# defects measured on the archive on 2026-12-04 and fixed the same day
 # ---------------------------------------------------------------------------
 
 
@@ -877,41 +880,57 @@ def _play(text: str, play_type: str, team: str, player: str, minute: str, x: flo
     }
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "espn_record.py:534 team_stat_rows / :244 match_facts: ESPN serves a boxscore whose every stat is 0 for "
-        "93 of 2,286 archived matches (38 of 380 in 2022-23, 36 of 380 in 2023-24) and the parser writes those "
-        "zeros as measurements: possession 0, shots 0, passes 0 in a 4-1 match with 19 shots in the commentary. "
-        "They reach the index (86 rows with possession 0/0 on disk), matches.parquet through update_matches, and "
-        "every es_ rolling mean. A boxscore whose two possessions sum to 0 is 'not recorded', like attendance 0."
-    ),
-)
-def test_an_all_zero_boxscore_is_not_recorded_not_a_match_without_a_shot(specimens):
-    summary, match, parsed = specimens["old"]
+def _zero_the_boxscore(summary: dict, sides: tuple[str, ...] = ("home", "away")) -> dict:
     zeroed = copy.deepcopy(summary)
     for team in zeroed["boxscore"]["teams"]:
-        for stat in team["statistics"]:
-            stat["displayValue"] = "0"
+        if team["homeAway"] in sides:
+            for stat in team["statistics"]:
+                stat["displayValue"] = "0"
+    return zeroed
+
+
+def test_an_all_zero_boxscore_is_not_recorded_not_a_match_without_a_shot(specimens):
+    """ESPN serves a boxscore whose every stat is 0 for 93 of 2,286 archived matches (38 of 380 in 2022-23,
+    36 of 380 in 2023-24). The parser wrote those zeros as measurements: possession 0, shots 0, passes 0 in a
+    4-1 match with 19 shots in the commentary. They reached the index (86 rows with possession 0/0 on disk),
+    matches.parquet through update_matches, and every es_ rolling mean. Such a boxscore is 'not recorded',
+    like an attendance of 0."""
+    summary, match, parsed = specimens["old"]
+    zeroed = _zero_the_boxscore(summary)
     rows = er.team_stat_rows(zeroed, match)
-    # the plays still say 16 shots were taken: this is the same match
-    assert sum(r["total_shots"] for r in rows if r["period"] != "ALL") == 16
+    # the plays still say 17 shots were taken: this is the same match
+    assert sum(r["total_shots"] for r in rows if r["period"] != "ALL") == 17
     claimed = [r for r in rows if r["period"] == "ALL" and (r["total_shots"] == 0 or r["possession"] == 0)]
     assert claimed == []
     box = er.match_facts(zeroed)["boxscore"]
     assert not [side for side in ("home", "away") if box[side].get("possessionPct") == 0]
+    # the two ALL rows are still there for the match's xG to be rolled up onto, with no stat in them
+    whole = [r for r in rows if r["period"] == "ALL"]
+    assert [r["is_home"] for r in whole] == [True, False] and box == {"home": {}, "away": {}}
+    measured = ("possession", "total_shots", "shots_on_target", "shots_off_target", "total_passes", "corners", "fouls")
+    assert all(r[name] is None for r in whole for name in measured)
+    # the real boxscore of the same match is read as before, its true zeros included
+    real = er.match_facts(summary)["boxscore"]
+    assert real["home"]["possessionPct"] == 41.3 and real["home"]["offsides"] == 0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "espn_record.py:402-407 shot_rows: a commentary entry with no typed play is skipped even when its text "
-        "is 'Attempt saved/missed/blocked ...'. 1,475 such shots in the archive. In this match ESPN's boxscore "
-        "and Masini's own roster line (1 shot, 1 on target) both count the shot; the shot table has 9 of Genoa's "
-        "10. Fix: fall back to the text prefix (and the '(Team)' in it) when play.type is empty."
-    ),
-)
+@pytest.mark.parametrize(("blank", "kept"), [("home", "away"), ("away", "home")])
+def test_a_boxscore_zeroed_on_one_side_only_blanks_that_side_alone(specimens, blank, kept):
+    """Three archived matches (644644, 644888, 679124): one side all zeros, the other side's real numbers."""
+    summary, match, parsed = specimens["old"]
+    rows = er.team_stat_rows(_zero_the_boxscore(summary, (blank,)), match)
+    whole = {("home" if r["is_home"] else "away"): r for r in rows if r["period"] == "ALL"}
+    before = {("home" if r["is_home"] else "away"): r for r in parsed["team_stats"] if r["period"] == "ALL"}
+    assert whole[blank]["possession"] is None and whole[blank]["total_shots"] is None
+    assert whole[kept] == before[kept] and whole[kept]["possession"] > 40
+    box = er.match_facts(_zero_the_boxscore(summary, (blank,)))["boxscore"]
+    assert box[blank] == {} and box[kept]["totalShots"] == before[kept]["total_shots"]
+
+
 def test_a_shot_espn_left_untyped_is_still_a_shot(specimens):
+    """A commentary entry with no typed play was skipped even when its text is 'Attempt saved/missed/blocked
+    ...': 1,475 such shots in the archive. In this match ESPN's boxscore and Masini's own roster line (1 shot,
+    1 on target) both count the shot; the shot table had 9 of Genoa's 10."""
     summary, _, parsed = specimens["old"]
     untyped = [
         e["text"] for e in summary["commentary"] if e["text"].startswith("Attempt") and not (e.get("play") or {})
@@ -925,19 +944,69 @@ def test_a_shot_espn_left_untyped_is_still_a_shot(specimens):
     genoa = _side(parsed["shots"], True)
     assert [s for s in genoa if s["player_name"] == "Patrizio Masini"]
     assert len(genoa) == SPECIMENS["old"]["box_shots"][0]
+    # read from the line: who, when and how, and no position because the line has none
+    shot = next(s for s in genoa if s["player_name"] == "Patrizio Masini")
+    assert shot["player_id"] == masini["player_id"] and shot["shot_type"] == "save" and shot["is_goal"] == 0
+    assert (shot["minute"], shot["added_time"], shot["period"], shot["time"]) == (90, 1, 2, 90)
+    assert shot["body_part"] == "right-foot" and shot["situation"] == "regular"
+    assert shot["shot_x"] is None and shot["assist_player_id"] is None and shot["assist_player_name"] is None
+    # and the half it was taken in counts it
+    second_half = next(r for r in parsed["team_stats"] if r["period"] == "2ND" and r["is_home"])
+    without = {**summary, "commentary": [e for e in summary["commentary"] if e["text"] != untyped[0]]}
+    counted = er.period_counts(without, specimens["old"][1])
+    assert counted is not None
+    assert second_half["total_shots"] == counted[(2, True)]["total_shots"] + 1
+    assert second_half["shots_on_target"] == counted[(2, True)]["shots_on_target"] + 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "espn_record.py:63 SHOT_OUTCOME: ESPN types a direct free kick that does not score as 'Free Kick' "
-        "(text 'Attempt saved/missed/blocked ...'), which is not a shot outcome, while 'Goal - Free-kick' is. "
-        "879 such shots are dropped, so the free-kick rows left in the shot table scored 39-61% of the time in "
-        "the 2021-25 training seasons and the xG model prices a 2026-27 free kick at 0.36 (5 of 33 scored). "
-        "Fix: read the outcome from the text prefix for play type 'Free Kick' and set situation 'free-kick'."
-    ),
-)
+def _line(text: str, minute: str) -> dict:
+    """A commentary entry with no play attached, as ESPN leaves some."""
+    return {"time": {"displayValue": minute}, "text": text}
+
+
+def test_an_untyped_line_names_the_man_who_set_the_shot_up_when_the_squad_list_knows_him(specimens):
+    summary, match, parsed = specimens["old"]
+    extra = [
+        _line(
+            "Attempt missed. Albert Gudmundsson (Fiorentina) left footed shot from outside the box misses to the "
+            "left. Assisted by Edin Dzeko with a headed pass following a corner.",
+            "52'",
+        ),
+        _line(
+            "Attempt blocked. Edin Dzeko (Fiorentina) header from very close range is blocked. Assisted by N.", "53'"
+        ),
+        # a club that is not playing, and a line that is no attempt: neither is a shot
+        _line("Attempt saved. Somebody Else (Roma) right footed shot from the centre of the box is saved.", "54'"),
+        _line("Corner, Fiorentina. Conceded by Aaron Martin.", "55'"),
+    ]
+    shots = er.shot_rows({**summary, "commentary": [*summary["commentary"], *extra]}, match)
+    assert len(shots) == len(parsed["shots"]) + 2
+    first, second = shots[-2], shots[-1]
+    assert (first["player_id"], first["is_home"], first["shot_type"]) == (224044, False, "miss")
+    assert (first["assist_player_id"], first["assist_player_name"]) == (102337, "Edin Dzeko")
+    assert first["situation"] == "corner" and first["from_headed_pass"] == 1 and first["period"] == 2
+    assert (second["player_id"], second["shot_type"], second["body_part"]) == (102337, "block", "head")
+    # a name the squad list does not have is not kept: it was cut out of running text
+    assert second["assist_player_id"] is None and second["assist_player_name"] is None
+
+
+def test_a_commentary_with_no_typed_plays_gives_no_shot_rows(specimens):
+    """2010-11 and 2011-12 are text only. Their goals are worded another way ('Goal! Roma 1, Bari 0. ...'), so
+    the attempts alone would be a shot table in which nobody ever scores, and 52 lines of one 2011-12 file
+    belong to FC St. Pauli: nothing is read from such a commentary."""
+    summary, match, parsed = specimens["old"]
+    text_only = {**summary, "commentary": [_line(e["text"], e["time"]["displayValue"]) for e in summary["commentary"]]}
+    assert sum(1 for e in text_only["commentary"] if e["text"].startswith("Attempt ")) >= 9
+    assert er.shot_rows(text_only, match) == []
+    assert er.period_counts(text_only, match) is None
+    assert [r["period"] for r in er.team_stat_rows(text_only, match)] == ["ALL", "ALL"]
+
+
 def test_a_saved_direct_free_kick_is_a_shot(specimens):
+    """ESPN types a direct free kick that does not score as 'Free Kick' (text 'Attempt saved/missed/blocked
+    ...'), which is not a shot outcome, while 'Goal - Free-kick' is. 879 such shots were dropped, so the
+    free-kick rows left in the shot table scored 39-61% of the time in the 2021-25 training seasons and the
+    xG model priced a 2026-27 free kick at 0.36 (5 of 33 scored)."""
     summary, match, parsed = specimens["old"]
     # specimen 2025-26 Roma-Pisa, 42': the same play, moved onto this match's squad
     extra = _play(
@@ -957,18 +1026,85 @@ def test_a_saved_direct_free_kick_is_a_shot(specimens):
     assert added["player_id"] == 224044 and added["is_home"] is False
     assert added["shot_type"] == "save" and added["is_goal"] == 0 and added["situation"] == "free-kick"
     assert (added["shot_x"], added["shot_y"]) == pytest.approx((26.2, 23.5))
+    assert added["is_freekick"] == 1 and added["is_set_piece"] == 1 and added["period"] == 2
+    # the half counts it, on target
+    before, after = er.period_counts(summary, match), er.period_counts(with_free_kick, match)
+    assert before is not None and after is not None
+    assert after[(2, False)]["total_shots"] == before[(2, False)]["total_shots"] + 1
+    assert after[(2, False)]["shots_on_target"] == before[(2, False)]["shots_on_target"] + 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "espn_record.py:63-76 SHOT_OUTCOME / _PENALTY_TYPES: 'Penalty - Hit Woodwork' is not listed, so a "
-        "penalty against the post is neither a shot nor a penalty. 24 of 767 penalties in the archive: the "
-        "stored penalty rate is 0.806 where 600 / 767 = 0.782. Fix: map it to 'post' and add it to "
-        "_PENALTY_TYPES."
-    ),
-)
+def test_a_free_kick_play_that_is_not_an_attempt_is_not_a_shot(specimens):
+    """The same play type is the award of a free kick and an offside (130 such plays from 2014-15 on)."""
+    summary, match, parsed = specimens["old"]
+    award = _play(
+        "Offside, Fiorentina. Edin Dzeko is caught offside.", "Free Kick", "Genoa", "Edin Dzeko", "71'", 0.3, 0.5
+    )
+    # the line says Fiorentina shot, the play attached to it is Genoa's: that play is another event
+    crossed = _play(
+        "Attempt saved. Albert Gudmundsson (Fiorentina) left footed shot from outside the box is saved.",
+        "Free Kick",
+        "Genoa",
+        "Morten Thorsby",
+        "72'",
+        0.4,
+        0.5,
+    )
+    shots = er.shot_rows({**summary, "commentary": [*summary["commentary"], award, crossed]}, match)
+    assert shots == parsed["shots"]
+
+
+_HEADER = "Attempt missed. Albert Gudmundsson (Fiorentina) header from the left side of the box is just a bit too high."
+
+
+def _hung(minute: str = "63'", player: str = "Albert Gudmundsson") -> dict:
+    """A shot's play on a line about something else, as 2012-13 Juventus-Parma (352086, 18') has it."""
+    return _play("Hand ball by Aaron Martin (Genoa).", "Shot Off Target", "Fiorentina", player, minute, 0.9, 0.4)
+
+
+@pytest.mark.parametrize("line_first", [False, True])
+def test_a_shot_whose_play_hangs_on_another_line_is_one_shot_not_two(specimens, line_first):
+    """In 2012-13 and 2013-14 ESPN hung many plays on a neighbouring line: the shot's play sits on a line about
+    something else and the line that describes the shot has no play. Reading the wording of the bare lines
+    counted those shots twice: 222 of the 473 worded lines of 2012-13 and 143 of the 355 of 2013-14 (sides
+    above ESPN's own boxscore 46 -> 106 and 33 -> 80), none from 2014-15 on."""
+    summary, match, parsed = specimens["old"]
+    pair = [_line(_HEADER, "63'"), _hung()] if line_first else [_hung(), _line(_HEADER, "63'")]
+    paired = {**summary, "commentary": [*summary["commentary"], *pair]}
+    shots = er.shot_rows(paired, match)
+    assert len(shots) == len(parsed["shots"]) + 1
+    kept = shots[-1]
+    # the play is the shot: it has the man's id, the outcome and the position
+    assert (kept["player_id"], kept["is_home"], kept["shot_type"]) == (224044, False, "miss")
+    assert kept["shot_x"] is not None and (kept["minute"], kept["period"]) == (63, 2)
+    before, after = er.period_counts(summary, match), er.period_counts(paired, match)
+    assert before is not None and after is not None
+    assert after[(2, False)]["total_shots"] == before[(2, False)]["total_shots"] + 1
+
+
+def test_only_the_line_of_the_same_man_and_minute_goes_with_a_hung_play(specimens):
+    summary, match, parsed = specimens["old"]
+    base = len(parsed["shots"])
+
+    def count(*extra: dict) -> int:
+        return len(er.shot_rows({**summary, "commentary": [*summary["commentary"], *extra]}, match))
+
+    blocked = "Attempt blocked. Albert Gudmundsson (Fiorentina) right footed shot from outside the box is blocked."
+    # one hung play takes one line with it: a second attempt by the same man in that minute is a second shot
+    assert count(_hung(), _line(_HEADER, "63'"), _line(blocked, "63'")) == base + 2
+    # another minute, another man: each line is its own shot
+    assert count(_hung(), _line(_HEADER, "64'")) == base + 2
+    assert count(_hung(player="Edin Dzeko"), _line(_HEADER, "63'")) == base + 2
+    # a play on its own line is not hung: the man shooting twice in a minute is two shots, and ESPN's own
+    # boxscore counts both (up to 17 such pairs a season from 2018-19 on)
+    own = _play(_HEADER, "Shot Off Target", "Fiorentina", "Albert Gudmundsson", "63'", 0.9, 0.4)
+    assert count(own, _line(blocked, "63'")) == base + 2
+    assert count(own, _line(_HEADER, "63'")) == base + 2
+
+
 def test_a_penalty_against_the_post_is_a_missed_penalty(specimens):
+    """'Penalty - Hit Woodwork' was not a shot type, so a penalty against the post was neither a shot nor a
+    penalty. 24 of 767 penalties in the archive: the stored penalty rate was 0.806 where 600 / 767 = 0.782."""
     summary, match, parsed = specimens["old"]
     # specimen 2025-26 Pisa-Milan, 56' (Füllkrug), moved onto this match's squad
     extra = _play(
@@ -987,3 +1123,4 @@ def test_a_penalty_against_the_post_is_a_missed_penalty(specimens):
     assert added["is_penalty"] == 1 and added["is_goal"] == 0 and added["shot_type"] == "post"
     assert (added["shot_x"], added["shot_y"]) == pytest.approx((11.5, 50.0))
     assert sum(s["is_penalty"] for s in shots) == SPECIMENS["old"]["penalties"] + 1
+    assert added["situation"] == "penalty" and added["body_part"] == "right-foot" and added["zone"] is None

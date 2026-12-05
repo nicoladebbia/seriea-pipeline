@@ -46,6 +46,7 @@ import json
 import logging
 import os
 import time
+import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -115,8 +116,20 @@ def athlete_path(player_id: int | str, root: Path | None = None) -> Path:
 
 
 def read_gz(path: Path) -> dict[str, Any]:
-    with gzip.open(path, "rt", encoding="utf-8") as fh:
-        data: dict[str, Any] = json.load(fh)
+    """The payload saved at ``path``.
+
+    A file that cannot be read back raises OSError or ValueError, whatever is
+    wrong with it. A gzip cut short raises EOFError and one with damaged bytes
+    zlib.error, which are neither: both leave here as ``gzip.BadGzipFile`` (an
+    OSError, like a file that is no gzip at all), so the one handler every
+    caller has covers them and a damaged file is fetched or skipped like any
+    other unreadable one instead of stopping the run.
+    """
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            data: dict[str, Any] = json.load(fh)
+    except (EOFError, zlib.error) as exc:
+        raise gzip.BadGzipFile(f"damaged gzip {path}: {exc}") from exc
     return data
 
 
@@ -233,7 +246,13 @@ def _day_needs_fetch(path: Path, day: str, now: datetime) -> bool:
     return True
 
 
-def _summary_needs_fetch(path: Path, kickoff: datetime | None) -> bool:
+def _summary_needs_fetch(path: Path, kickoff: datetime | None, now: datetime | None = None) -> bool:
+    """A saved summary is fetched once more: its copy was taken inside the settle window, and the window is over.
+
+    Both halves are needed. Asking only when the copy was taken re-downloads the
+    match on every run inside the window, each time stamping it inside the
+    window again: a run every two hours fetched it four times.
+    """
     if not path.exists():
         return True
     if kickoff is None:
@@ -243,7 +262,9 @@ def _summary_needs_fetch(path: Path, kickoff: datetime | None) -> bool:
         fetched = datetime.fromisoformat(fetched_raw) if fetched_raw else None
     except (OSError, ValueError):
         return True
-    return fetched is not None and (fetched - kickoff) < timedelta(hours=SETTLE_HOURS)
+    settle = timedelta(hours=SETTLE_HOURS)
+    now = now or datetime.now(UTC)
+    return fetched is not None and (fetched - kickoff) < settle and (now - kickoff) >= settle
 
 
 def archive_season(
@@ -275,7 +296,7 @@ def archive_season(
             stats["matches_finished"] += 1
             event_id = str(event.get("id"))
             target = summary_path(season, event_id, root)
-            if not _summary_needs_fetch(target, _event_kickoff(event)):
+            if not _summary_needs_fetch(target, _event_kickoff(event), now):
                 continue
             summary = client.get(f"{slug}/summary", {"event": event_id})
             if summary is None:

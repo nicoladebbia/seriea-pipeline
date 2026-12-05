@@ -280,7 +280,9 @@ def birth_dates(players: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame({"player_id": ids, "date_of_birth": [f"{born(p):%Y-%m-%d}" for p in ids]})
 
 
-def run(tables: Tables, frame: pd.DataFrame, directory: Path, births: pd.DataFrame | None | str = "all") -> pd.DataFrame:
+def run(
+    tables: Tables, frame: pd.DataFrame, directory: Path, births: pd.DataFrame | None | str = "all"
+) -> pd.DataFrame:
     """Write the tables where the module looks and build the block.
 
     ``births``: the player directory; "all" gives every player a birth date,
@@ -558,23 +560,27 @@ def test_a_row_that_joins_to_no_event_is_still_kept_from_its_own_match_by_the_da
     pd.testing.assert_series_equal(dirty, clean)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "LATENT, 0 rows on disk on 2026-12-04 (all 4,547 joined rows have the same date in both feeds, and the "
-        "144 rows that do not join are 2014-15 matches the archive does not hold). espn_features.py:582-586 and "
-        ":484-490: a match is kept out of its own squad block by its event id when the row joins, and only by "
-        "`player date < row date` when it does not. A row that fails the (season, home, away) join (a club name "
-        "one feed spells differently) AND is dated a day later than ESPN dates the match (a late kickoff across "
-        "midnight) reads its own lineup, minutes and xG: sq_rotation / sq_continuity would then carry the XI "
-        "of the match being predicted. Fix: for a row with no event, end the window at `date - 1 day` (no club "
-        "plays on consecutive days), in both places."
-    ),
-)
 def test_a_row_that_joins_to_no_event_and_is_dated_a_day_late_does_not_read_its_own_lineup(league, tmp_path):
+    """Was latent, 0 rows on disk on 2026-12-04 (all 4,547 joined rows have the same date in both feeds, and
+    the 144 rows that do not join are 2014-15 matches the archive does not hold). A match is kept out of its
+    own squad block by its event id when the row joins, and was kept out only by `player date < row date` when
+    it does not. A row that fails the (season, home, away) join (a club name one feed spells differently) AND
+    is dated a day later than ESPN dates the match (a late kickoff across midnight) read its own lineup,
+    minutes and xG. For a row with no event the window now ends a day before its date: no club plays on
+    consecutive days."""
     row = _pick(league, SEASONS[2], 13)
     clean, dirty = _own_squad_after_sabotage(league, _unjoined(league, row, shift_days=1), row, tmp_path)
     pd.testing.assert_series_equal(dirty, clean)
+
+
+def test_the_day_of_margin_costs_a_row_with_no_event_nothing(league, baseline, tmp_path):
+    """No club plays on consecutive days, so ending the window a day early drops no match: the row that joins
+    no event has the squad block the same row has when it does join."""
+    row = _pick(league, SEASONS[2], 13)
+    unjoined = run(league.tables, _unjoined(league, row, shift_days=0), tmp_path)
+    squad = [c for c in es_columns(baseline) if c.startswith("home_es_sq_")]
+    assert len(squad) == 11 and baseline.loc[row, squad].notna().all()
+    pd.testing.assert_series_equal(unjoined.loc[row, squad], baseline.loc[row, squad])
 
 
 def test_matches_played_the_same_day_keep_their_form_squad_and_club_ratings(league, baseline, tmp_path):
@@ -590,20 +596,14 @@ def test_matches_played_the_same_day_keep_their_form_squad_and_club_ratings(leag
     assert baseline.loc[same_day, steady].notna().mean().mean() > 0.95
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "espn_features.py:352-372 run_ratings: the league's running mean xG (sum_home / count) is updated match "
-        "by match, and matches of one date are taken in frame order (:421, a stable argsort on the date alone). "
-        "So a match's expected xG includes the xG of every match of the SAME day that happens to sit above it "
-        "in the frame, whatever the kickoff times: es_rt_exp_xg_home/away/total/diff use a match not played "
-        "before the row's own (the module's stated contract). The size is (xG - mean) / matches so far: "
-        "0.0026 xG for a 1.5 xG surprise after 584 matches in this league, a sixth of that on a 3,600-match "
-        "record; the 0.018 this test sees comes from the absurd xG the sabotage writes. Fix: update the "
-        "running mean (and the ratings) once per date, after every match of that date has had its row written."
-    ),
-)
 def test_expected_xg_does_not_use_another_match_of_the_same_day(league, baseline, tmp_path):
+    """The league's running mean xG was updated match by match, and matches of one date were taken in frame
+    order. So a match's expected xG included the xG of every match of the SAME day that happened to sit above
+    it in the frame, whatever the kickoff times: es_rt_exp_xg_home/away/total/diff used a match not played
+    before the row's own (the module's stated contract). The size was (xG - mean) / matches so far: 0.0026 xG
+    for a 1.5 xG surprise after 584 matches in this league; the 0.018 this test saw came from the absurd xG
+    the sabotage writes. The mean and the ratings now move once per date, after every match of that date has
+    had its row written."""
     row = _pick(league, SEASONS[2], 13)
     frame = league.frame
     same_day = (frame["match_date"] == frame.loc[row, "match_date"]) & (frame.index != row)
@@ -629,21 +629,14 @@ def test_the_order_of_the_rows_does_not_change_form_or_squad(baseline, reordered
     pd.testing.assert_frame_equal(reordered[columns], baseline[columns])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "same cause as the same-day test (espn_features.py:421 orders by date only, :352-372 update inside the "
-        "day): which match of a date is 'the 50th' and so gets no rating update is decided by the caller's row "
-        "order, and every later rating inherits the difference. Shuffling this league's frame changes the "
-        "rating columns on 904 of 960 rows, by up to 0.066 on a club rating and 0.09 xG on an expectation, and "
-        "which two rows of 2021-10-07 have an expectation at all. The pipeline sorts its frame the same way "
-        "every day, so today the numbers are stable; they are arbitrary, not wrong. Same fix."
-    ),
-)
 def test_the_order_of_the_rows_does_not_change_the_ratings(baseline, reordered):
+    """Same cause as the same-day test: which match of a date was 'the 50th' and so got no rating update was
+    decided by the caller's row order, and every later rating inherited the difference. Shuffling this league's
+    frame changed the rating columns on 904 of 960 rows, by up to 0.066 on a club rating and 0.09 xG on an
+    expectation, and which two rows of 2021-10-07 had an expectation at all."""
     ratings = [c for c in es_columns(baseline) if "es_rt_" in c]
     assert len(ratings) == 8 and baseline[ratings].notna().mean().mean() > 0.8
-    pd.testing.assert_frame_equal(reordered[ratings], baseline[ratings])
+    pd.testing.assert_frame_equal(reordered[ratings], baseline[ratings], check_exact=True)
 
 
 # ---------------------------------------------------------------------------
@@ -771,10 +764,12 @@ def test_a_new_club_has_no_rating_until_it_has_played_five_matches(league, basel
     # and its opponents' rows carry none either while it is unrated: an expectation needs both clubs
     assert baseline.loc[[row for row, _ in rows[:5]], "es_rt_exp_xg_home"].isna().all()
     assert baseline.loc[[row for row, _ in rows[5:]], "es_rt_exp_xg_home"].notna().all()
-    # the record's first fifty matches have no league average to expect anything from
-    assert baseline.loc[:49, "es_rt_exp_xg_home"].isna().all()
+    # the record's first fifty matches have no league average to expect anything from, and neither has the
+    # rest of the date the fiftieth was played on (four matches a date here: 48 before it, 52 after)
+    assert ef.RATING_MIN_LEAGUE_MATCHES == 50
+    assert baseline.loc[:51, "es_rt_exp_xg_home"].isna().all()
     first_season = frame["season"] == SEASONS[0]
-    assert baseline.loc[first_season, "es_rt_exp_xg_home"].notna().sum() == 240 - 50
+    assert baseline.loc[first_season, "es_rt_exp_xg_home"].notna().sum() == 240 - 52
     # stronger clubs are rated higher: the ratings follow the strengths the league was built with
     last_round = frame[(frame["season"] == SEASONS[3]) & (league.meta["round"] == ROUNDS - 1)]
     net = {}
@@ -804,9 +799,10 @@ def _rating_inputs(league: League, tables: Tables | None = None):
     events = league.meta["event_id"].to_numpy()
     xg_home = np.array([xg[(int(e), True)] for e in events], dtype="float64")
     xg_away = np.array([xg[(int(e), False)] for e in events], dtype="float64")
-    order = np.argsort(frame["match_date"].to_numpy(), kind="stable")
+    dates = frame["match_date"].to_numpy()
+    order = np.argsort(dates, kind="stable")
     season = frame["season"].to_numpy().astype(str)
-    return order, season, frame["home_team"].to_numpy(), frame["away_team"].to_numpy(), xg_home, xg_away
+    return order, season, frame["home_team"].to_numpy(), frame["away_team"].to_numpy(), xg_home, xg_away, dates
 
 
 def test_rating_arithmetic_one_step_at_a_time():
@@ -853,6 +849,49 @@ def test_rating_arithmetic_one_step_at_a_time():
     assert all(np.isnan(out[name][54]) for name in out)
 
 
+def test_matches_of_one_date_are_rated_from_the_state_the_date_started_with():
+    clubs = list("ABCDEFGHIJ")
+    home, away, day = [], [], []
+    for rnd in range(10):  # fifty matches, five a date
+        for i in range(5):
+            home.append(clubs[i])
+            away.append(clubs[5 + (i + rnd) % 5])
+            day.append(rnd)
+    xg_home, xg_away = [1.5] * 50, [1.0] * 50
+    # date 10: two matches. Date 11: A again, against the G that B has just played.
+    home += ["A", "B", "A"]
+    away += ["F", "G", "G"]
+    xg_home += [2.5, 0.5, 1.5]
+    xg_away += [0.4, 1.0, 1.0]
+    day += [10, 10, 11]
+    k = 0.1
+    args = (
+        np.array(["s"] * 53),
+        np.array(home, dtype=object),
+        np.array(away, dtype=object),
+        np.array(xg_home),
+        np.array(xg_away),
+        {"s": (k, 0.9)},
+        np.array(day).astype("datetime64[D]"),
+    )
+    out = ef.run_ratings(np.arange(53), *args)
+    # both matches of date 10 are expected to do what the league did BEFORE that date: the second does not
+    # see the 2.5 the first one produced, in the mean or anywhere else
+    assert out["exp_home"][50] == out["exp_home"][51] == 1.5 and out["exp_away"][50] == out["exp_away"][51] == 1.0
+    assert all(out[name][51] == 0.0 for name in ("att_home", "def_home", "att_away", "def_away"))
+    # date 11 sees both: the mean has moved by the two of them, A by its own match and G by B's
+    mu_home = (75 + 2.5 + 0.5) / 52
+    assert out["att_home"][52] == pytest.approx(k * 1.0) and out["def_away"][52] == pytest.approx(k * -1.0)
+    assert out["exp_home"][52] == pytest.approx(mu_home + k * 1.0 + k * -1.0)
+    # the two matches of date 10 the other way round: not one number is different
+    swapped = ef.run_ratings(np.array([*range(50), 51, 50, 52]), *args)
+    assert all(np.array_equal(swapped[name], out[name], equal_nan=True) for name in out)
+    # without dates every row is a day of its own, and the second match of date 10 does see the first
+    one_by_one = ef.run_ratings(np.arange(53), *args[:-1])
+    assert one_by_one["exp_home"][51] == pytest.approx((75 + 2.5) / 51)
+    assert one_by_one["exp_home"][50] == out["exp_home"][50]
+
+
 def test_expected_xg_never_goes_below_the_floor():
     clubs = list("ABCDEFGHIJ")
     home = [clubs[i] for _ in range(12) for i in range(5)]
@@ -870,8 +909,8 @@ def test_expected_xg_never_goes_below_the_floor():
 
 
 def test_the_rating_parameters_of_a_season_come_from_the_seasons_before_it(league):
-    order, season, home, away, xg_home, xg_away = _rating_inputs(league)
-    chosen = ef.choose_rating_params(order, season, home, away, xg_home, xg_away, SEASONS)
+    order, season, home, away, xg_home, xg_away, dates = _rating_inputs(league)
+    chosen = ef.choose_rating_params(order, season, home, away, xg_home, xg_away, SEASONS, dates)
     assert set(chosen) == set(SEASONS)
     grid = {(k, carry) for k in ef.RATING_K for carry in ef.RATING_CARRY}
     assert all(pair in grid for pair in chosen.values())
@@ -882,12 +921,12 @@ def test_the_rating_parameters_of_a_season_come_from_the_seasons_before_it(leagu
         """The grid search done here, on nothing but the seasons named."""
         keep = np.isin(season, seasons_seen)
         rows = np.flatnonzero(keep)
-        sub_order = np.argsort(league.frame["match_date"].to_numpy()[rows], kind="stable")
+        sub_order = np.argsort(dates[rows], kind="stable")
         scores, rated = {}, 0
         for pair in sorted(grid):
             res = ef.run_ratings(
                 sub_order, season[rows], home[rows], away[rows], xg_home[rows], xg_away[rows],
-                dict.fromkeys(seasons_seen, pair),
+                dict.fromkeys(seasons_seen, pair), dates[rows],
             )  # fmt: skip
             sq = (res["exp_home"] - xg_home[rows]) ** 2 + (res["exp_away"] - xg_away[rows]) ** 2
             rated = int((~np.isnan(sq)).sum())
@@ -905,12 +944,12 @@ def test_the_rating_parameters_of_a_season_come_from_the_seasons_before_it(leagu
     rng = np.random.default_rng(3)
     absurd_home[third] = rng.uniform(0.0, 9.0, third.sum())
     absurd_away[third] = rng.uniform(0.0, 9.0, third.sum())
-    again = ef.choose_rating_params(order, season, home, away, absurd_home, absurd_away, SEASONS)
+    again = ef.choose_rating_params(order, season, home, away, absurd_home, absurd_away, SEASONS, dates)
     assert [again[s] for s in SEASONS[:3]] == [chosen[s] for s in SEASONS[:3]]
     # the absurd season is seen by the one after it: with noise for xG the slowest learner wins
     assert again[SEASONS[3]] != chosen[SEASONS[3]] or again[SEASONS[3]][0] == min(ef.RATING_K)
-    clean = ef.run_ratings(order, season, home, away, xg_home, xg_away, chosen)
-    noisy = ef.run_ratings(order, season, home, away, absurd_home, absurd_away, again)
+    clean = ef.run_ratings(order, season, home, away, xg_home, xg_away, chosen, dates)
+    noisy = ef.run_ratings(order, season, home, away, absurd_home, absurd_away, again, dates)
     fourth = season == SEASONS[3]
     assert np.nanmax(np.abs(clean["exp_home"][fourth] - noisy["exp_home"][fourth])) > 0.5
     first_two = np.isin(season, SEASONS[:2])
@@ -918,9 +957,9 @@ def test_the_rating_parameters_of_a_season_come_from_the_seasons_before_it(leagu
 
 
 def test_the_block_uses_the_parameters_chosen_walk_forward(league, baseline):
-    order, season, home, away, xg_home, xg_away = _rating_inputs(league)
-    chosen = ef.choose_rating_params(order, season, home, away, xg_home, xg_away, SEASONS)
-    res = ef.run_ratings(order, season, home, away, xg_home, xg_away, chosen)
+    order, season, home, away, xg_home, xg_away, dates = _rating_inputs(league)
+    chosen = ef.choose_rating_params(order, season, home, away, xg_home, xg_away, SEASONS, dates)
+    res = ef.run_ratings(order, season, home, away, xg_home, xg_away, chosen, dates)
     assert np.allclose(baseline["es_rt_exp_xg_home"].to_numpy(), res["exp_home"], equal_nan=True)
     assert np.allclose(baseline["home_es_rt_att"].to_numpy(), res["att_home"], equal_nan=True)
     assert np.allclose(baseline["away_es_rt_def"].to_numpy(), res["def_away"], equal_nan=True)
@@ -928,7 +967,8 @@ def test_the_block_uses_the_parameters_chosen_walk_forward(league, baseline):
     assert np.allclose(baseline["es_rt_exp_xg_total"], total, equal_nan=True)
     # with every season on one fixed pair the numbers are different: the choice matters
     if len(set(chosen.values())) > 1:
-        fixed = ef.run_ratings(order, season, home, away, xg_home, xg_away, dict.fromkeys(SEASONS, ef.RATING_DEFAULT))
+        default = dict.fromkeys(SEASONS, ef.RATING_DEFAULT)
+        fixed = ef.run_ratings(order, season, home, away, xg_home, xg_away, default, dates)
         assert not np.allclose(fixed["exp_home"], res["exp_home"], equal_nan=True)
     # the expectation is worth having: it tracks the xG that followed better than the league mean does
     late = (season == SEASONS[3]) & ~np.isnan(res["exp_home"])
@@ -1088,27 +1128,37 @@ def test_a_stat_espn_did_not_record_gives_no_ratio_instead_of_a_division_by_zero
     assert 0.6 < other["pass_acc"] < 1.0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "espn_features.py:154 / :203 _shot_aggregates: a side with no row in the shot table gets NaN for xg, "
-        "npxg, clear, box_shots... after the left merge, also when the other side of the same match has shots, "
-        "i.e. when the side simply did not shoot. build_espn_record.apply_xg (:339-342) writes 0.0 for exactly "
-        "that case, so the index says home_xg 0.0 and the form reads 'unknown' and skips the match (5 sides on "
-        "disk on 2026-12-04, 4 of them with a boxscore of 0 shots). A blank is dropped from the rolling mean: "
-        "the side's worst attacking day does not count against it. Fix: fill the shot aggregates with 0 where "
-        "the event has shot rows for either side."
-    ),
-)
 def test_a_side_that_took_no_shot_has_an_xg_of_zero_not_an_unknown_one(league):
+    """A side with no row in the shot table got NaN for xg, npxg, clear, box_shots... after the left merge,
+    also when the other side of the same match has shots, i.e. when the side simply did not shoot.
+    build_espn_record.apply_xg writes 0.0 for exactly that case, so the index said home_xg 0.0 and the form
+    read 'unknown' and skipped the match (5 sides on disk on 2026-12-04, 4 of them with a boxscore of 0 shots).
+    A blank is dropped from the rolling mean: the side's worst attacking day did not count against it."""
     tables = league.tables
     event = int(tables.index["event_id"].iloc[100])
+    unseen = int(tables.index["event_id"].iloc[101])
     shots = tables.shots[~((tables.shots["match_id"] == str(event)) & ~tables.shots["is_home"])]
+    shots = shots[shots["match_id"] != str(unseen)]
     assert (shots["match_id"] == str(event)).sum() >= 7  # the home side still has its shots
     stats = ef.team_match_stats(tables.index, shots, tables.players).set_index(["event_id", "is_home"])
     assert stats.loc[(event, True), "xg"] > 0
     assert stats.loc[(event, False), "xg"] == 0.0
     assert stats.loc[(event, True), "xg_against"] == 0.0
+    # every count of the side that did not shoot is a zero too, and a rate over no shots is no number
+    silent = stats.loc[(event, False)]
+    assert (silent[["npxg", "np_shot", "clear", "box_shots", "setpiece_xg", "header_xg", "xg_1h", "xg_2h"]] == 0).all()
+    assert np.isnan(silent["xg_per_shot"])
+    # a match the shot table does not cover at all is still unknown on both sides, not two zeros
+    assert np.isnan(stats.loc[(unseen, True), "xg"]) and np.isnan(stats.loc[(unseen, False), "xg"])
+    # and so is a match whose shots carry no xG (no model yet): the silent side is not the one known number
+    unpriced = shots.copy()
+    unpriced.loc[unpriced["match_id"] == str(event), "xg"] = np.nan
+    blank = ef.team_match_stats(tables.index, unpriced, tables.players).set_index(["event_id", "is_home"])
+    assert np.isnan(blank.loc[(event, True), "xg"]) and np.isnan(blank.loc[(event, False), "xg"])
+    # and the other matches are what they were
+    whole = ef.team_match_stats(tables.index, tables.shots, tables.players).set_index(["event_id", "is_home"])
+    others = [key for key in stats.index if key[0] not in (event, unseen)]
+    pd.testing.assert_series_equal(stats.loc[others, "xg"], whole.loc[others, "xg"])
 
 
 # ---------------------------------------------------------------------------
@@ -1389,18 +1439,11 @@ def test_the_keeper_s_record_is_goals_prevented_over_his_last_twenty_matches(lea
     assert has == [False] * 5 + [True] * 3
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "espn_features.py:596 / :602-603 squad_features: minutes are summed with `minutes.get(pid, 0.0) + mins`, "
-        "so ONE player whose minutes are unknown (NaN: a substitute ESPN listed with no substitution event, "
-        "10 player rows in 10 matches on disk on 2026-12-04) makes `total` NaN; `total <= 0` is False for NaN, every weight "
-        "becomes NaN and the side's whole squad block (xg90, xa90, shots90, top, coverage, experience) is blank "
-        "for each of its next five matches. Fix: skip a player whose minutes are NaN when summing (he still "
-        "counts in the eleven for rotation)."
-    ),
-)
 def test_one_substitute_with_unknown_minutes_does_not_blank_the_whole_squad(tmp_path):
+    """Minutes were summed with `minutes.get(pid, 0.0) + mins`, so ONE player whose minutes are unknown (NaN: a
+    substitute ESPN listed with no substitution event, 10 player rows in 10 matches on disk on 2026-12-04)
+    made `total` NaN; `total <= 0` is False for NaN, every weight became NaN and the side's whole squad block
+    (xg90, xa90, shots90, top, coverage, experience) was blank for each of its next five matches."""
     unknown = [(99, np.nan, 0.0, 0)]  # came on, ESPN did not say when
     tables, frame = _alfa(_eleven(FIRST), _eleven(SECOND), extra_second=tuple(unknown))
     assert tables.players["minutes"].isna().sum() == 1

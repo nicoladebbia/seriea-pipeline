@@ -8,8 +8,6 @@ still to be played. Every path the builder writes is redirected into
 
 The xG model is a hand-written ``model.json`` (a fit needs 20,000 shots), so
 the shots are priced without a fit and the numbers can be recomputed here.
-
-``xfail(strict=True)`` tests are real defects; each reason names the line.
 """
 
 from __future__ import annotations
@@ -166,6 +164,7 @@ def _write_model(path: Path) -> None:
     coef[sx.FEATURES.index("header")] = MODEL_HEADER
     model = {
         "seasons": [],  # three matches complete no season, so the stored model is current and no fit is tried
+        "metrics": {"shots": 0, "goals": 0, "penalties": 0},  # what a model of no season was fitted on
         "features": list(sx.FEATURES),
         "folds": {},
         "all": {"mean": [0.0] * len(coef), "std": [1.0] * len(coef), "coef": coef, "intercept": MODEL_INTERCEPT},
@@ -574,14 +573,20 @@ def test_every_shot_is_priced_and_the_price_is_rolled_up_per_side_half_and_playe
     world.build()
     frames = world.frames()
     shots, team_stats, players, index = frames["shots"], frames["team_stats"], frames["players"], frames["index"]
-    assert len(shots) == 16 + 25 + 16 and shots["xg"].notna().all()
+    assert len(shots) == 17 + 25 + 17 and shots["xg"].notna().all()
     assert shots["xg"].equals(shots["xg_predicted"])
     penalties = shots[shots["is_penalty"] == 1]
     assert len(penalties) == 6 and (penalties["xg"] == PENALTY_XG).all()
-    open_play = shots[shots["is_penalty"] == 0]
+    open_play = shots[(shots["is_penalty"] == 0) & shots["shot_x"].notna()]
     recomputed = [_model_xg(r.shot_x, r.shot_y, r.is_header) for r in open_play.itertuples()]
     assert open_play["xg"].to_numpy() == pytest.approx(np.round(recomputed, 4), abs=1e-9)
     assert open_play["xg"].nunique() > 30  # a real spread, not one number
+    # a shot read from a line with no play behind it has no position: it is priced from where the model
+    # puts a shot it cannot locate (the fixture model knows one place, 15 / 50)
+    nowhere = shots[shots["shot_x"].isna()]
+    assert list(nowhere["player_name"]) == ["Patrizio Masini"] * 2
+    assert set(nowhere["match_id"].astype(int)) == {OLD["event_id"], CLONE["event_id"]}
+    assert (nowhere["xg"] == round(_model_xg(15.0, 50.0, 0), 4)).all()
 
     for spec in (OLD, NEW, CLONE):
         mid = spec["event_id"]
@@ -614,11 +619,11 @@ def test_every_shot_is_priced_and_the_price_is_rolled_up_per_side_half_and_playe
             assert len(no_shot) >= 5 and (no_shot["xg"] == 0.0).all()
             assert side_players["xa"].notna().all()
 
-    # Masini took one shot (his own stat line says so) that ESPN left out of the typed plays:
-    # his xG is not known, and it is not zero
+    # Masini took one shot (his own stat line says so) that ESPN attached no play to: it is read from
+    # the commentary line, so his xG is that shot's
     for mid in (OLD["event_id"], CLONE["event_id"]):
         masini = _rows_of(players, mid).set_index("player_name").loc["Patrizio Masini"]
-        assert masini["total_shots"] == 1 and pd.isna(masini["xg"])
+        assert masini["total_shots"] == 1 and masini["xg"] == pytest.approx(_model_xg(15.0, 50.0, 0), abs=1e-4)
     # the assist is credited to the man who gave it
     old_shots = _rows_of(shots, OLD["event_id"])
     header = old_shots[(old_shots["player_name"] == "Leo Østigard") & (old_shots["is_goal"] == 1)].iloc[0]
@@ -656,7 +661,7 @@ def test_without_a_model_and_without_enough_shots_to_fit_one_xg_stays_empty(worl
     assert frames["team_stats"]["xg"].isna().all() and frames["players"]["xg"].isna().all()
     assert "home_xg" not in frames["index"] or frames["index"]["home_xg"].isna().all()
     # everything that does not need the model is there all the same
-    assert len(frames["shots"]) == 57 and frames["shots"]["shot_x"].notna().all()
+    assert len(frames["shots"]) == 59 and frames["shots"]["shot_x"].notna().sum() == 57
     truth = pd.read_parquet(world.matches).set_index("match_id")
     assert pd.isna(truth.loc["2025-11-09_Genoa_Fiorentina", "home_xg"])
     assert truth.loc["2025-11-09_Genoa_Fiorentina", "away_xg"] == 9.99
@@ -669,7 +674,7 @@ def test_without_a_model_and_without_enough_shots_to_fit_one_xg_stays_empty(worl
     _rewrite(world.summary(NEW), lambda summary: None)
     assert world.build()["parsed_now"] == 1
     after = world.frames()
-    assert after["shots"]["xg"].notna().all() and len(after["shots"]) == 57
+    assert after["shots"]["xg"].notna().all() and len(after["shots"]) == 59
     assert after["index"]["home_xg"].notna().all()
     assert pd.read_parquet(world.matches).set_index("match_id").loc["2025-11-09_Genoa_Fiorentina", "home_xg"] > 0
 
@@ -756,17 +761,12 @@ def test_a_full_rebuild_parses_everything_and_ends_with_the_same_tables(world):
         pd.testing.assert_frame_equal(left, right, obj=name, check_dtype=False)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "build_espn_record.py:678 `replaced = {m.event_id for m, _, _ in pending}` counts every PENDING match as "
-        "re-parsed, but parse_events (:252-256) skips a summary it cannot read. _merge then removes that match's "
-        "rows from all five tables and :683 drops its index row, with nothing to put back: an unreadable "
-        "re-download deletes the good first reading (and report['parsed_now'] says 1). Fix: have parse_events "
-        "return the ids it parsed and build `replaced` from those."
-    ),
-)
-def test_an_unreadable_re_download_does_not_delete_the_rows_already_on_record(world):
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("left_behind", ["nothing", "half a gzip"])
+def test_an_unreadable_re_download_does_not_delete_the_rows_already_on_record(world, full, left_behind):
+    """`replaced` counted every PENDING match as re-parsed, but parse_events skips a summary it cannot read.
+    _merge then removed that match's rows from all five tables and its index row was dropped, with nothing to
+    put back: an unreadable re-download deleted the good first reading (and report['parsed_now'] said 1)."""
     world.build()
     before = world.frames()
     mid = OLD["event_id"]
@@ -774,12 +774,31 @@ def test_an_unreadable_re_download_does_not_delete_the_rows_already_on_record(wo
 
     path = world.summary(OLD)
     stamp = path.stat().st_mtime_ns + 60_000_000_000
-    path.write_bytes(b"")  # what a failed download leaves behind
+    whole = path.read_bytes()
+    # what a failed download leaves behind; a gzip cut short raises EOFError, which no reader here caught
+    path.write_bytes(b"" if left_behind == "nothing" else whole[: len(whole) // 2])
     os.utime(path, ns=(stamp, stamp))
-    world.build()  # must not raise: the reader logs and skips an unreadable file
+    truth = pd.read_parquet(world.matches)
+    report = br.build(full=full, root=world.root)  # must not raise: the reader logs and skips an unreadable file
+    assert report["parsed_now"] == (2 if full else 0)  # the file that could not be read was not parsed
     after = world.frames()
     for name in world.tables:
         assert len(_rows_of(after[name], mid)) == len(_rows_of(before[name], mid)), name
+    # the index row is the one the first reading wrote, so the match is still due on the next run
+    pd.testing.assert_frame_equal(
+        _plain(_rows_of(after["index"], mid)), _plain(_rows_of(before["index"], mid)), check_like=True
+    )
+    assert len(after["index"]) == len(before["index"]) == 3
+    pd.testing.assert_frame_equal(pd.read_parquet(world.matches), truth)
+
+    # the file is downloaded again, whole: that match alone is parsed and its rows are replaced, not doubled
+    ea.write_gz(path, _fixture_summary(OLD))
+    later = stamp + 60_000_000_000
+    os.utime(path, ns=(later, later))
+    assert world.build()["parsed_now"] == 1
+    healed = world.frames()
+    for name in world.tables:
+        assert len(_rows_of(healed[name], mid)) == len(_rows_of(before[name], mid)), name
 
 
 # ---------------------------------------------------------------------------
@@ -850,17 +869,11 @@ def test_a_foreign_row_that_shares_an_espn_event_id_survives_a_re_parse(world):
     assert (theirs["xg"] == 0.777).all() and set(theirs["team"]) == {"Sassuolo", "Lazio"}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "build_espn_record.py:701-704 indexes the ALL team-stat rows by (match_id, is_home) with no source "
-        "filter, so a non-ESPN row under the same id makes `xg.get(...)` return two values and the index's "
-        "home_xg / away_xg cells hold a Series (the parquet write then fails). _merge (:273) and apply_xg "
-        "(:327) both keep to ESPN rows; this lookup does not. No non-ESPN row is in the tables on disk today "
-        "(checked 2026-12-04), so this is latent. Fix: filter `all_rows` to source == 'espn'."
-    ),
-)
 def test_a_foreign_team_stat_row_under_the_same_id_does_not_reach_the_index(world):
+    """The index took its xG from the ALL team-stat rows by (match_id, is_home) with no source filter, so a
+    non-ESPN row under the same id made the lookup return two values and the index's home_xg / away_xg cells
+    held a Series (the parquet write then failed). _merge and apply_xg both keep to ESPN rows. No non-ESPN row
+    was in the tables on disk on 2026-12-04, so this was latent."""
     mid = OLD["event_id"]
     foreign = _foreign_rows(mid)["team_stats"]
     world.tables["team_stats"].parent.mkdir(parents=True, exist_ok=True)
@@ -915,16 +928,10 @@ def test_a_substitute_gets_the_group_he_starts_in_elsewhere():
     assert only_subs["position"].isna().all() and untouched["position"].isna().all()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "build_espn_record.py:294 fill_positions: the docstring says a tie between two groups is 'broken by "
-        "the most recent' start; `sort_values('date')` followed by `value_counts().index[0]` keeps the group "
-        "seen FIRST, i.e. the oldest. On the lineups on disk 19 of 1,654 players have such a tie and the pick "
-        "differs from the most recent start for 18 of them. Fix: sort by date descending before value_counts."
-    ),
-)
 def test_a_tie_between_two_groups_goes_to_the_one_he_started_in_most_recently():
+    """The docstring said a tie between two groups is 'broken by the most recent' start; sorting by date and
+    taking `value_counts().index[0]` kept the group seen FIRST, i.e. the oldest. On the lineups on disk 19 of
+    1,654 players had such a tie and the pick differed from the most recent start for 18 of them."""
     lineups = pd.DataFrame(
         [
             _lineup(7, "2021-09-01", "starter", "D"),  # a full-back four years ago
@@ -933,11 +940,18 @@ def test_a_tie_between_two_groups_goes_to_the_one_he_started_in_most_recently():
             _lineup(8, "2021-09-01", "starter", "M"),  # the mirror image, so the answer is not alphabetical
             _lineup(8, "2025-09-01", "starter", "D"),
             _lineup(8, "2025-09-08", "sub", None),
+            # three groups, two of them level: the lone start in goal is the most recent and is not the answer
+            _lineup(9, "2025-09-15", "starter", "G"),
+            _lineup(9, "2021-09-01", "starter", "F"),
+            _lineup(9, "2023-09-01", "starter", "M"),
+            _lineup(9, "2024-09-01", "starter", "M"),
+            _lineup(9, "2025-09-01", "starter", "F"),
+            _lineup(9, "2025-09-08", "sub", None),
         ]
     )
-    players = pd.DataFrame([{"player_id": 7, "position": None}, {"player_id": 8, "position": None}])
+    players = pd.DataFrame([{"player_id": pid, "position": None} for pid in (7, 8, 9)])
     br.fill_positions(players, lineups)
-    assert list(players["position"]) == ["M", "D"]
+    assert list(players["position"]) == ["M", "D", "F"]
 
 
 # ---------------------------------------------------------------------------
@@ -1061,20 +1075,20 @@ def test_update_matches_without_an_index_or_without_a_file_does_nothing(world, t
     assert world.matches.read_bytes() == before
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "build_espn_record.py:608-658 _new_match_row leaves passing_accuracy, passing_accuracy_count and "
-        "passing_accuracy_total empty on the row it appends, although the index it is built from has them; the "
-        "NEXT build finds the row and fills those six cells (filled_cells == 6 on a run with parsed_now == 0). "
-        "So a build is not idempotent on matches.parquet and a freshly appended match has no passing data "
-        "until something else triggers a rebuild. Fix: write the three stems in _new_match_row."
-    ),
-)
 def test_a_second_build_changes_nothing_in_matches_parquet(world):
+    """_new_match_row left passing_accuracy, passing_accuracy_count and passing_accuracy_total empty on the row
+    it appended, although the index it is built from has them; the NEXT build found the row and filled those
+    six cells (filled_cells == 6 on a run with parsed_now == 0). So a build was not idempotent on
+    matches.parquet and a freshly appended match had no passing data until something else triggered a rebuild."""
     first = world.build()
     assert first["matches_parquet"]["new_rows"] == 1  # the first run did its work
     before = pd.read_parquet(world.matches)
+    appended = before.set_index("match_id").loc["2026-10-27_Sassuolo_Lazio"]
+    home = _box(_fixture_summary(NEW), "home")
+    assert appended["home_passing_accuracy_total"] == home["totalPasses"] > 100
+    assert appended["home_passing_accuracy_count"] == home["accuratePasses"] > 100
+    assert appended["home_passing_accuracy"] == round(100.0 * home["accuratePasses"] / home["totalPasses"], 1)
+    assert 50 < appended["away_passing_accuracy"] < 100
     second = world.build()
     assert second["parsed_now"] == 0
     after = pd.read_parquet(world.matches)
@@ -1082,17 +1096,11 @@ def test_a_second_build_changes_nothing_in_matches_parquet(world):
     pd.testing.assert_frame_equal(after, before)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "build_espn_record.py:620 _new_match_row stamps kickoff_time in ROME time; every imported row carries "
-        "football-data.co.uk's `Time`, which is UK time (on disk: 0 of 3,133 imported rows equal the Rome "
-        "kickoff, 88.4% equal the UK one, and the single ESPN-appended row reads 20:45 where the importer "
-        "writes 19:45 for that slot). features/build.py:2081 turns the column into kickoff_hour, so an "
-        "appended match sits an hour late. Fix: tz_convert('Europe/London')."
-    ),
-)
 def test_an_appended_row_carries_the_kickoff_in_the_importers_clock(world):
+    """_new_match_row stamped kickoff_time in ROME time; every imported row carries football-data.co.uk's
+    `Time`, which is UK time (on disk: 0 of 3,133 imported rows equal the Rome kickoff, 88.4% equal the UK
+    one, and the single ESPN-appended row read 20:45 where the importer writes 19:45 for that slot).
+    features/build.py turns the column into kickoff_hour, so an appended match sat an hour late."""
     world.build()
     truth = pd.read_parquet(world.matches).set_index("match_id")
     # the importer's own row for the 2025-11-09 15:00 CET kickoff says 14:00 (verified on disk)
@@ -1101,25 +1109,119 @@ def test_an_appended_row_carries_the_kickoff_in_the_importers_clock(world):
     assert truth.loc["2026-10-27_Sassuolo_Lazio", "kickoff_time"] == "17:30"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "build_espn_record.py:566-582 update_matches fills empty cells only, also on the row ESPN itself "
-        "appended (data_source == 'espn'), where no other source owns anything. The module re-parses a "
-        "corrected summary so that 'the first draft' is not kept 'forever'; the five tables and the index "
-        "follow the correction, the ground-truth row built from the draft does not. Fix: when the row's "
-        "data_source is 'espn', rebuild it from the index instead of filling."
-    ),
-)
 def test_a_correction_reaches_the_ground_truth_row_espn_wrote_itself(world):
+    """update_matches filled empty cells only, also on the row ESPN itself appended (data_source == 'espn'),
+    where no other source owns anything. The module re-parses a corrected summary so that 'the first draft' is
+    not kept 'forever'; the five tables and the index followed the correction, the ground-truth row built
+    from the draft did not."""
     world.build()
-    before = pd.read_parquet(world.matches).set_index("match_id").loc["2026-10-27_Sassuolo_Lazio"]
+    whole = pd.read_parquet(world.matches)
+    before = whole.set_index("match_id").loc["2026-10-27_Sassuolo_Lazio"]
     assert before["data_source"] == "espn" and before["home_corners"] == 2.0
     _rewrite(world.summary(NEW), _correct_the_home_side_of_the_new_match)
-    assert world.build()["parsed_now"] == 1
+    report = world.build()
+    assert report["parsed_now"] == 1
     assert world.frames()["index"].set_index("event_id").loc[NEW["event_id"], "home_corners"] == 5  # the tables moved
-    after = pd.read_parquet(world.matches).set_index("match_id").loc["2026-10-27_Sassuolo_Lazio"]
+    table = pd.read_parquet(world.matches)
+    after = table.set_index("match_id").loc["2026-10-27_Sassuolo_Lazio"]
     assert after["home_corners"] == 5.0
+    # one cell was corrected and counted; nothing else in the table moved, and it kept its types
+    assert report["matches_parquet"] == {"filled_cells": 1, "new_rows": 0, "unmatched": 0}
+    same = (table == whole) | (table.isna() & whole.isna())
+    assert int((~same).to_numpy().sum()) == 1 and table.dtypes.equals(whole.dtypes)
+    assert world.build()["matches_parquet"] == {"filled_cells": 0, "new_rows": 0, "unmatched": 0}
+
+
+def test_a_correction_never_erases_a_cell_and_never_touches_a_row_espn_does_not_own(world):
+    world.build()
+    index = world.frames()["index"]
+    truth = pd.read_parquet(world.matches)
+    ours = truth.index[truth["match_id"] == "2026-10-27_Sassuolo_Lazio"][0]
+    truth.at[ours, "referee"] = "Somebody Else Filled This"  # ESPN names no referee for this match
+    truth.to_parquet(world.matches)
+    moved = index.copy()
+    moved["home_possession"] = 1.5  # what a "correction" would say about every match
+    moved["away_formation"] = None  # and a value ESPN no longer has
+    report = br.update_matches(moved, shots_ready=True, path=world.matches)
+    after = pd.read_parquet(world.matches).set_index("match_id")
+    # the row ESPN wrote follows the index where the index has a value, and keeps what it has where it has none
+    assert after.loc["2026-10-27_Sassuolo_Lazio", "home_possession"] == 1.5
+    assert after.loc["2026-10-27_Sassuolo_Lazio", "away_formation"] == "4-3-3"
+    assert after.loc["2026-10-27_Sassuolo_Lazio", "referee"] == "Somebody Else Filled This"
+    # the importer's rows are filled where empty and nowhere else: their possession is not ESPN's to correct
+    assert after.loc["2025-11-09_Genoa_Fiorentina", "home_possession"] == 12.3
+    assert after.loc["2024-11-10_Genoa_Fiorentina", "home_possession"] == 41.3
+    assert report == {"filled_cells": 1, "new_rows": 0, "unmatched": 0}
+
+
+def _leave_the_away_boxscore_unfilled(summary: dict) -> None:
+    away = next(t for t in summary["boxscore"]["teams"] if t["homeAway"] == "away")
+    for stat in away["statistics"]:
+        stat["displayValue"] = "0"
+
+
+def test_the_zeros_of_a_boxscore_espn_did_not_fill_in_are_taken_back_out_of_the_ground_truth(world):
+    """Until 2026-12 a boxscore ESPN served with every stat 0 was read as a measurement and filled into
+    matches.parquet: possession 0, tackles 0, passes 0 on 195 sides of 99 imported rows (96 matches on both
+    sides, 3 on one). The parser now reads such a side as not recorded, but a build that only fills empty
+    cells would have left those zeros in the ground truth, and in every rolling mean, for good."""
+    stems = list(br._BOX_TO_MATCHES.values())
+    assert len(stems) == 10 and "possession" in stems
+    truth = pd.read_parquet(world.matches)
+    by_id = {match_id: pos for pos, match_id in zip(truth.index, truth["match_id"], strict=True)}
+    # what the old reading left behind: the away side of one match, every cell this module fills at 0
+    for stem in stems:
+        truth.at[by_id["2024-11-10_Genoa_Fiorentina"], f"away_{stem}"] = 0.0
+    # zeros that are nobody's mistake: a side ESPN did record, and a match ESPN has nothing on
+    truth.at[by_id["2025-11-09_Genoa_Fiorentina"], "away_possession"] = 0.0
+    truth.at[by_id["2025-11-09_Genoa_Fiorentina"], "away_tackles"] = 0.0
+    truth.at[by_id["2025-11-08_Torino_Udinese"], "home_possession"] = 0.0
+    truth.at[by_id["2025-11-08_Torino_Udinese"], "home_saves"] = 0.0
+    truth.to_parquet(world.matches)
+    _rewrite(world.summary(CLONE), _leave_the_away_boxscore_unfilled)
+
+    report = world.build()["matches_parquet"]
+    assert report["cleared_cells"] == 10
+    after = pd.read_parquet(world.matches)
+    assert after.dtypes.equals(truth.dtypes) and len(after) == len(truth) + 1
+    rows = after.set_index("match_id")
+    clone = rows.loc["2024-11-10_Genoa_Fiorentina"]
+    assert all(pd.isna(clone[f"away_{stem}"]) for stem in stems)
+    assert pd.isna(clone["away_passing_accuracy"])
+    # the side ESPN did record is filled as ever, its real zero included
+    home = _box(_fixture_summary(OLD), "home")
+    assert clone["home_possession"] == home["possessionPct"] == 41.3 and clone["home_offsides"] == 0.0
+    assert clone["home_tackles"] == home["totalTackles"] > 0
+    # and the zeros that were never this boxscore's are where they were
+    assert rows.loc["2025-11-09_Genoa_Fiorentina", "away_possession"] == 0.0
+    assert rows.loc["2025-11-09_Genoa_Fiorentina", "away_tackles"] == 0.0
+    assert rows.loc["2025-11-08_Torino_Udinese", "home_possession"] == 0.0
+    assert rows.loc["2025-11-08_Torino_Udinese", "home_saves"] == 0.0
+
+    # nothing is left to take back, and nothing is filled back in
+    assert world.build()["matches_parquet"] == {"filled_cells": 0, "new_rows": 0, "unmatched": 0}
+    assert world.build(full=True)["matches_parquet"] == {"filled_cells": 0, "new_rows": 0, "unmatched": 0}
+    pd.testing.assert_frame_equal(pd.read_parquet(world.matches), after)
+
+
+def test_a_full_rebuild_starts_over_an_index_it_cannot_read(world):
+    """The full build is the way out of a damaged table. It reads the index to keep the row of a match whose
+    summary it cannot read this time; an index that is itself unreadable must not stop it."""
+    world.build()
+    good = world.frames()["index"]
+    world.tables["index"].write_bytes(b"not a parquet file")
+    with pytest.raises((OSError, ValueError)):
+        world.build()  # the daily build has nothing to compare the archive with: it says so
+    assert world.tables["index"].read_bytes() == b"not a parquet file"
+
+    report = world.build(full=True)
+    assert report["parsed_now"] == 3
+    rebuilt = world.frames()["index"]
+    pd.testing.assert_frame_equal(
+        rebuilt.sort_values("event_id").reset_index(drop=True),
+        good.sort_values("event_id").reset_index(drop=True),
+        check_dtype=False,
+    )
 
 
 def _correct_the_home_side_of_the_new_match(summary: dict) -> None:

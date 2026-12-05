@@ -93,8 +93,11 @@ def zone_table(shots: pd.DataFrame) -> dict[str, list[float]]:
 
 def design(shots: pd.DataFrame, zones: dict[str, list[float]]) -> np.ndarray:
     """The feature matrix, with a shot ESPN did not locate placed at its zone's median."""
-    x = shots["shot_x"].to_numpy(dtype="float64", na_value=np.nan)
-    y = shots["shot_y"].to_numpy(dtype="float64", na_value=np.nan)
+    # Copies: ``to_numpy`` hands back a view of a float column, so the fill below
+    # would write a position into the caller's table (and it is read-only under
+    # copy-on-write, where the fill then raises).
+    x = np.array(shots["shot_x"].to_numpy(dtype="float64", na_value=np.nan), dtype="float64")
+    y = np.array(shots["shot_y"].to_numpy(dtype="float64", na_value=np.nan), dtype="float64")
     missing = np.isnan(x) | np.isnan(y)
     if missing.any():
         zone = shots["zone"].astype(object).to_numpy()
@@ -164,18 +167,32 @@ def completed_seasons(shots: pd.DataFrame) -> list[str]:
     return sorted(out)
 
 
+def _training_rows(shots: pd.DataFrame, seasons: list[str]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(open-play shots, penalties) of the seasons a model is fitted on."""
+    train = shots[shots["season"].isin(seasons)]
+    return train[train["is_penalty"] == 0], train[train["is_penalty"] == 1]
+
+
+def trained_on(shots: pd.DataFrame, seasons: list[str]) -> dict[str, int]:
+    """How much a fit on these seasons reads: the three counts ``metrics`` keeps of the fit."""
+    open_play, penalties = _training_rows(shots, seasons)
+    return {
+        "shots": int(len(open_play)),
+        "goals": int(open_play["is_goal"].sum()),
+        "penalties": int(len(penalties)),
+    }
+
+
 def fit(shots: pd.DataFrame) -> dict[str, Any] | None:
     """The whole artifact from the shot table, or None when there is too little to fit."""
     seasons = completed_seasons(shots)
-    train = shots[shots["season"].isin(seasons)]
-    open_play = train[train["is_penalty"] == 0]
+    open_play, penalties = _training_rows(shots, seasons)
     if len(seasons) < 2 or len(open_play) < MIN_SHOTS:
         return None
     zones = zone_table(open_play)
     matrix = design(open_play, zones)
     target = open_play["is_goal"].to_numpy(dtype="float64")
     season_of = open_play["season"].astype(str).to_numpy()
-    penalties = train[train["is_penalty"] == 1]
 
     folds: dict[str, Any] = {}
     penalty_rate: dict[str, float] = {}
@@ -211,9 +228,7 @@ def fit(shots: pd.DataFrame) -> dict[str, Any] | None:
         "zones": zones,
         "metrics": {
             "validation": "leave-one-season-out",
-            "shots": int(len(target)),
-            "goals": int(target.sum()),
-            "penalties": int(len(penalties)),
+            **trained_on(shots, seasons),
             "log_loss": round(loss, 5),
             "base_rate_log_loss": round(base_loss, 5),
             "skill": round(1.0 - loss / base_loss, 5),
@@ -255,11 +270,27 @@ def score(shots: pd.DataFrame, model: dict[str, Any]) -> pd.Series:
     return out.round(4)
 
 
+def _stale(model: dict[str, Any], shots: pd.DataFrame, seasons: list[str]) -> bool:
+    """True when the stored model was fitted on something other than this table's training rows.
+
+    That is the list of completed seasons, the feature list, and the training
+    seasons' own shots. The last one is a re-parse: a parser that reads shots
+    it used to skip (the free kicks that did not score, 2026-12) leaves the
+    list of seasons as it was, and the stored coefficients would price the
+    new rows with what they learned from the old ones (a free kick at 0.27 xG
+    where 1 in 10 scores).
+    """
+    if model.get("seasons") != seasons or model.get("features") != list(FEATURES):
+        return True
+    counts = trained_on(shots, seasons)
+    return {key: (model.get("metrics") or {}).get(key) for key in counts} != counts
+
+
 def assign(shots: pd.DataFrame, path: Path | None = None) -> pd.Series | None:
-    """xG for these shots, refitting first when the completed seasons have changed."""
+    """xG for these shots, refitting first when what the stored model was fitted on has changed."""
     model = load(path)
     seasons = completed_seasons(shots)
-    if model is None or model.get("seasons") != seasons or model.get("features") != list(FEATURES):
+    if model is None or _stale(model, shots, seasons):
         fitted = fit(shots)
         if fitted is None:
             return score(shots, model) if model is not None else None
