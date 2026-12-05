@@ -499,7 +499,14 @@ def run(
                     if not dry_run:
                         try:
                             from scripts.betting.bet_journal import settle_paper_bets
-                            settle_paper_bets(completed)
+                            paper_summary = settle_paper_bets(completed)
+                            # The paper record is what moves an incumbent from
+                            # paper to real stakes (market_promotion rung zero):
+                            # score the gate when it changed, like the two real
+                            # settlement paths do. Idempotent.
+                            if paper_summary.get("settled"):
+                                from scripts.betting.market_promotion import evaluate_promotions
+                                evaluate_promotions()
                         except Exception as e:
                             log.warning("Paper settle failed: %s", e)
                         # Pick journal: full-time markets now, first-half and

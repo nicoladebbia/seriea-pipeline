@@ -30,6 +30,7 @@ def _isolated_journals(tmp_path, monkeypatch, ledger_in_tmp):
     # which reads the ledger's OWN journal path and rewrote the real
     # bankroll.json / history.json from the real journal on every run.
     monkeypatch.setattr(BJ, "JOURNAL_PATH", tmp_path / "bet_journal.json")
+    monkeypatch.setattr(BJ, "PAPER_JOURNAL_PATH", tmp_path / "paper_journal.json")
     monkeypatch.setattr(P, "PICKS_JOURNAL_PATH", tmp_path / "picks_journal.json")
     monkeypatch.setattr(MP, "STATE_PATH", tmp_path / "market_promotion.json")
     monkeypatch.setattr(P, "GOAL_TIMELINE", tmp_path / "missing.parquet")
@@ -664,3 +665,71 @@ def test_no_evaluated_state_is_paper_and_a_non_incumbent_is_not_this_gates_busin
         False, "paper: incumbent record not evaluated yet")
     assert MP.real_stakes_allowed("O/U 1.5", "Over 1.5", {"incumbents": {"ou_over_1_5": {"stake_scale": 0.5}}})[0] is False
     assert MP.real_stakes_allowed("1X2", "Home", {"incumbents": {}}) == (True, "")
+
+
+def _ou_bet(engine, market="O/U 2.5", selection="Over 2.5"):
+    return engine._make_bet("Udinese vs Lazio", "2026-12-13", market, selection,
+                            0.483, 0.40, 2.45, "Pinnacle", 2.45, 2.40, 5, min_edge_override=7.0)
+
+
+def test_the_engine_selects_an_unearned_incumbent_on_paper_and_no_real_path_sees_it(tmp_path, monkeypatch):
+    """The split happens where a selection becomes money (generate_bet_slip):
+    a paper bet is in slip.paper_bets, never in slip.bets or the slip totals,
+    lands in the PAPER journal at the flat stake, and the real journal stays empty."""
+    import scripts.betting.betting_unified as BU
+
+    monkeypatch.setattr(BU, "UPCOMING", tmp_path)
+    monkeypatch.setattr(BU, "run_paper_track", lambda: 0)
+    monkeypatch.setattr("scripts.betting.picks.build_picks", lambda *a, **k: None)
+    monkeypatch.setattr("scripts.betting.clv_tracker.record_bet_placement", lambda path: 0)
+
+    models = tmp_path / "over_under"
+    _ou_meta(models, "2_5", "no_edge")
+    _ou_meta(models, "1_5", "no_prices")
+    MP.evaluate_promotions([], [], real_all=[], engine_paper=[], models_dir=models)
+
+    engine = BU.UnifiedBettingEngine()
+    paper = _ou_bet(engine)
+    assert paper is not None and paper.paper is True
+    assert paper.paper_reason.startswith("paper: the model does not beat the market price")
+    # anything that is not an incumbent is not this gate's business
+    other = engine._make_bet("Udinese vs Lazio", "2026-12-13", "1X2", "Home",
+                             0.50, 0.44, 2.45, "Pinnacle", 2.45, 2.40, 5, min_edge_override=3.0)
+    assert other is None or other.paper is False
+
+    slip = engine.generate_bet_slip([paper])
+    assert slip.bets == [] and slip.paper_bets == [paper]
+    assert slip.total_stake == 0 and slip.exposure_pct == 0 and slip.n_matches == 0
+
+    path = BU.save_bet_slip(slip, [paper])
+    saved = json.loads(path.read_text())
+    assert saved["selected_bets"] == [] and saved["summary"]["total_stake"] == 0
+    assert [b["selection"] for b in saved["paper_bets"]] == ["Over 2.5"]
+
+    real = BJ.get_pending_bets()
+    on_paper = BJ.get_pending_bets(journal_path=BJ.PAPER_JOURNAL_PATH)
+    assert real == [], "an unearned market reached the real journal"
+    assert len(on_paper) == 1 and on_paper[0]["stake"] == BU.PAPER_STAKE
+    assert on_paper[0]["pipeline_status"] == "paper" and on_paper[0]["league"] == "serie_a"
+
+
+def test_once_the_price_is_beaten_the_same_bet_is_real_money_again(tmp_path):
+    import scripts.betting.betting_unified as BU
+
+    models = tmp_path / "over_under"
+    _ou_meta(models, "2_5", "beats_market")
+    MP.evaluate_promotions([], [], real_all=[], engine_paper=[], models_dir=models)
+    engine = BU.UnifiedBettingEngine()
+    bet = _ou_bet(engine)
+    assert bet.paper is False and bet.paper_reason == ""
+    # the other line earned nothing: still paper, on the same engine and state
+    assert _ou_bet(engine, "O/U 1.5", "Over 1.5") is None or _ou_bet(engine, "O/U 1.5", "Over 1.5").paper is True
+    slip = engine.generate_bet_slip([bet])
+    assert slip.bets == [bet] and slip.paper_bets == [] and slip.total_stake == bet.stake_amount
+
+
+def test_no_promotion_state_on_disk_means_paper_not_real(tmp_path):
+    import scripts.betting.betting_unified as BU
+
+    bet = _ou_bet(BU.UnifiedBettingEngine())            # MP.STATE_PATH points at an empty tmp_path
+    assert bet.paper is True and bet.paper_reason == "paper: incumbent record not evaluated yet"

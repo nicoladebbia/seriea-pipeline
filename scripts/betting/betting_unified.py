@@ -479,6 +479,8 @@ class ValueBet:
     entry_timing: dict = field(default_factory=dict)
     stake_scale: float = 1.0     # incumbent ladder multiplier on Kelly and cap (market_promotion)
     stake_note: str = ""         # why the multiplier is what it is
+    paper: bool = False          # rung zero (market_promotion.price_evidence): journaled on paper, never real
+    paper_reason: str = ""       # what the market still has to show before it stakes real money
 
 
 @dataclass
@@ -491,6 +493,9 @@ class BetSlip:
     n_matches: int = 0
     generated_at: str = ""
     bankroll: float = 1000.0
+    # Selections the engine made on a market that has not earned real stakes
+    # (ValueBet.paper). Never in `bets`, so no real-money path can journal them.
+    paper_bets: List[ValueBet] = field(default_factory=list)
 
 
 @dataclass
@@ -760,6 +765,35 @@ def run_paper_track() -> int:
             log.info("Paper track (%s): journaled %d candidate(s)",
                      league_key, len(bets))
     return n_journaled
+
+
+def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None) -> int:
+    """Flat-stake PAPER entries for selections the engine made on a market
+    that has not earned real stakes. Same journal and shape as the gated-league
+    paper track, so one grader settles both and market_promotion reads one
+    record. Returns how many the journal accepted."""
+    from scripts.betting.bet_journal import PAPER_JOURNAL_PATH
+    from scripts.betting.bet_journal import add_bet as journal_add_bet
+
+    n = 0
+    for bet in bets:
+        entry = {
+            "match": bet.match, "date": bet.date, "market": bet.market, "selection": bet.selection,
+            "model_prob": bet.model_prob, "sharp_implied_prob": bet.sharp_implied_prob,
+            "edge_pct": bet.edge_pct, "odds": bet.best_odds, "bookmaker": bet.best_bookmaker,
+            "avg_odds": bet.avg_odds, "pinnacle_odds": bet.pinnacle_odds,
+            "entry_sharp_odds": getattr(bet, "entry_sharp_odds", None),
+            "entry_sharp_book": getattr(bet, "entry_sharp_book", ""),
+            "stake": PAPER_STAKE, "confidence": bet.confidence_tier,
+            "league": getattr(bet, "league", "serie_a") or "serie_a",
+            "pipeline_status": "paper",
+        }
+        if placed_at:
+            entry["placed_at"] = placed_at
+        bet_id = journal_add_bet(entry, journal_path=PAPER_JOURNAL_PATH)
+        if bet_id and bet_id.startswith(str(bet.date)[:10]):
+            n += 1
+    return n
 
 
 def load_btts_predictions() -> List[Dict]:
@@ -1467,6 +1501,7 @@ class UnifiedBettingEngine:
         # AND cap x PROMOTED_KELLY_SCALE — until 30 settled real bets that do not
         # trip the demotion bar. The evaluated record decides, not a constant.
         _scale, _scale_why = self._incumbent_stake_scale(market, selection)
+        _real, _real_why = self._real_stakes_allowed(market, selection)
         market_kelly *= _scale
         _max_stake = cfg.max_stake_pct * _scale
         kelly_raw = calculate_kelly(model_p, best_o, fraction=1.0)
@@ -1542,7 +1577,28 @@ class UnifiedBettingEngine:
             league=_league,
             match_group=match,
             stake_scale=_scale, stake_note=_scale_why,
+            paper=not _real, paper_reason="" if _real else _real_why,
         )
+
+    def _real_stakes_allowed(self, market: str, selection: str) -> tuple[bool, str]:
+        """market_promotion.real_stakes_allowed on the derived state (the same
+        once-per-instance read as the stake ladder). An incumbent that has not
+        beaten the price is selected, sized and journaled like any other bet,
+        but on PAPER. Unreadable state or module = paper: closed."""
+        try:
+            from scripts.betting.market_promotion import load_state, real_stakes_allowed
+        except ImportError as e:
+            log.warning("market_promotion unavailable, incumbents stay on paper: %s", e)
+            return False, f"paper: market_promotion unavailable: {e}"
+        st = getattr(self, "_promotion_state_cache", None)
+        if st is None:
+            try:
+                st = load_state()
+            except (OSError, ValueError) as e:
+                log.warning("promotion state unreadable, incumbents stay on paper: %s", e)
+                st = {"incumbents": {}}
+            self._promotion_state_cache = st
+        return real_stakes_allowed(market, selection, st)
 
     def _incumbent_stake_scale(self, market: str, selection: str) -> tuple[float, str]:
         """market_promotion.incumbent_stake_scale on the derived state, read
@@ -2820,7 +2876,17 @@ class UnifiedBettingEngine:
     # BET SLIP GENERATION
     # -----------------------------------------------------------------
     def generate_bet_slip(self, selected: List[ValueBet]) -> BetSlip:
-        """Generate final bet slip with all details."""
+        """Generate final bet slip with all details.
+
+        The one place a selection becomes money: a bet flagged ``paper`` (its
+        market has not earned real stakes) goes to ``paper_bets`` and is left
+        out of ``bets`` and of every total, so the journal, the archive, the
+        CLV recorder and the Telegram slip cannot treat it as real."""
+        paper = [b for b in selected if b.paper]
+        selected = [b for b in selected if not b.paper]
+        if paper:
+            log.warning("  %d selection(s) on PAPER, not staked: %s", len(paper),
+                        "; ".join(f"{b.match} {b.selection} ({b.paper_reason})" for b in paper[:3]))
         return BetSlip(
             bets=selected,
             total_stake=round(sum(b.stake_amount for b in selected), 2),
@@ -2829,6 +2895,7 @@ class UnifiedBettingEngine:
             n_matches=len(set(b.match for b in selected)),
             generated_at=now_utc().isoformat(),
             bankroll=self.cfg.bankroll,
+            paper_bets=paper,
         )
 
     # -----------------------------------------------------------------
@@ -3179,13 +3246,12 @@ class UnifiedBettingEngine:
                 if to_remove:
                     selected = [b for b in selected if b not in to_remove]
                     log.info("Removed %d bets flagged AVOID by entry timer", len(to_remove))
-                    # Rebuild slip
-                    slip = BetSlip(
-                        bets=selected,
-                        total_stake=sum(b.stake_amount for b in selected),
-                        expected_profit=sum(b.expected_profit for b in selected),
-                        match_count=len(set(b.match for b in selected)),
-                    )
+                    # Rebuild slip. Until 2026-12-05 this built BetSlip with two
+                    # keywords the dataclass does not have; the TypeError landed in
+                    # the debug-level except below and the AVOID bet stayed on the slip.
+                    slip = self.generate_bet_slip(selected + slip.paper_bets)
+                    slip._accumulators = accumulators  # type: ignore
+                    self.slip = slip
         except Exception as e:
             log.debug("Entry timing enrichment skipped: %s", e)
 
@@ -3703,6 +3769,8 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
             "matches_covered": slip.n_matches,
         },
         "selected_bets": [asdict(b) for b in slip.bets],
+        # selected, but on a market that has not earned real stakes: never journaled as real
+        "paper_bets": [asdict(b) for b in slip.paper_bets],
         "all_value_bets_found": len(all_value),
         "rejected_bets": [asdict(b) for b in all_value if not b.is_selected],
         # closest post-edge rejections — why "0 bets" is 0 bets
@@ -3798,6 +3866,16 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
         log.info("Journal: recorded %d of %d bets", n_recorded, len(slip.bets))
     except Exception as e:
         log.debug("Failed to write to bet journal: %s", e)
+
+    # Rung zero: what the engine selected on a market still on paper goes to
+    # the paper journal on the same T-30 timing; that record is what earns it
+    # real stakes (market_promotion.price_evidence).
+    try:
+        n_own = journal_paper_bets(slip.paper_bets, placed_at=slip.generated_at)
+        if n_own:
+            log.info("Paper journal: %d engine selection(s) recorded", n_own)
+    except Exception as e:
+        log.warning("Paper journal failed: %s", e)
 
     # Paper track: gated leagues journal their candidates on the same
     # commit timing (flat stakes, separate journal, zero real exposure).
