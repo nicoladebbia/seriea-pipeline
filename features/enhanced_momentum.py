@@ -130,10 +130,16 @@ def add_momentum_features(team_log: pd.DataFrame) -> pd.DataFrame:
                 t_fp3.append(sum(recent_pts[-3:]) if len(recent_pts) >= 1 else None)
                 t_fp5.append(sum(recent_pts[-5:]) if len(recent_pts) >= 1 else None)
 
-            # Update running state with this match
+            # Update running state with this match. An unplayed fixture row
+            # (no score yet) is not a result: it used to count as a 0-0 nobody
+            # won, so the row AFTER it (a club's second fixture in the served
+            # frame) read every streak reset, one clean sheet more and one
+            # match of form points fewer.
+            if pd.isna(goals[i]) or pd.isna(conceded[i]):
+                continue
             r = results[i]
-            gs = goals[i] if not pd.isna(goals[i]) else 0
-            gc = conceded[i] if not pd.isna(conceded[i]) else 0
+            gs = goals[i]
+            gc = conceded[i]
             pts = points[i] if not pd.isna(points[i]) else 0
 
             # Win streak

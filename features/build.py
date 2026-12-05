@@ -2681,7 +2681,10 @@ def _add_league_draw_features(feature_df: pd.DataFrame) -> pd.DataFrame:
                 tendency_10[i] = sum(recent_10) / len(recent_10)
                 recent_5 = hist[-5:]  # last 5 matches (more reactive)
                 tendency_5[i] = sum(recent_5) / len(recent_5)
-            draw_maps.setdefault(team, []).append(row["_is_draw"])
+            # an unplayed fixture row has no result to add: its NaN made the
+            # tendency of the club's NEXT row NaN (sum of a list holding it)
+            if not pd.isna(row["_is_draw"]):
+                draw_maps.setdefault(team, []).append(row["_is_draw"])
         df[f"{side}_draw_tendency_10"] = tendency_10
         df[f"{side}_draw_tendency_5"] = tendency_5
 

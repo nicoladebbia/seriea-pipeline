@@ -97,7 +97,10 @@ def add_league_position_features(matches: pd.DataFrame) -> pd.DataFrame:
                     if len(earlier) >= MOMENTUM_MATCHES:
                         # positive = climbing (was 10th, now 7th: 10 - 7 = 3)
                         out[f"{prefix}_position_momentum"][i] = earlier[-MOMENTUM_MATCHES] - pos
-                    earlier.append(pos)
+                    # "the club's last 5 matches" are matches played: an unplayed
+                    # fixture row is not one of them
+                    if not (np.isnan(home_score[i]) or np.isnan(away_score[i])):
+                        earlier.append(pos)
             # only now do the day's results move the table
             for i in today:
                 hs, as_ = home_score[i], away_score[i]
