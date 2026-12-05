@@ -51,7 +51,7 @@ from scipy.stats import poisson
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from config.settings import DATA_DIR, MODELS_DIR, atomic_write_json
-from scripts.utils.match_timing import now_local, now_utc
+from scripts.utils.match_timing import fixture_display_fields, now_local, now_utc
 
 # Import formation analysis
 try:
@@ -4814,9 +4814,7 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
                 continue
 
             # Merge with standard format
-            pred["date"] = match.get("date", "TBD")
-            pred["time"] = match.get("time", "TBD")
-            pred["venue"] = match.get("venue", f"{match['home_team']} Stadium")
+            pred.update(fixture_display_fields(match))
 
             # Get confidence level — primarily probability-based
             # pred["confidence"] is max(prob_H, prob_D, prob_A) from ensemble
@@ -4905,16 +4903,14 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
                 }
 
             pred["over_25"] = bool(pred["expected_goals"] > 2.5)
-
-            # Betting recommendation (with draw edge signal)
-            pred["betting_recommendation"] = _get_betting_recommendation(
-                pred["predicted_outcome"],
-                pred["probabilities"]["home"],
-                pred["probabilities"]["draw"],
-                pred["probabilities"]["away"],
-                pred["confidence_level"],
-                market_implied=pred.get("market_implied", {}),
-            )
+            # No "betting recommendation" on a 1X2 prediction. Until 2026-12-05
+            # every row carried one ("STRONG BET: Home Win" above 60%, "STRONG
+            # DRAW EDGE" when the model's draw sat 5 points over the market's)
+            # from thresholds typed in for the old models. This model loses to
+            # the de-vigged 1X2 price out of fold (print_model_status), so its
+            # distance from the market is its own error, and it places no bet:
+            # a verdict is the betting gate's (unified_bet_slip.json), a pick
+            # is predicted_outcome with its probabilities.
         else:
             # Fall back to factor-only
             pred = generate_prediction(match, factors, form_data)
@@ -4965,53 +4961,6 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
 
     log.info(f"\nSaved {league_display} ensemble predictions to {output_path}")
     return output
-
-
-def _get_betting_recommendation(
-    outcome: str, h_prob: float, d_prob: float, a_prob: float, confidence: str, market_implied: dict | None = None
-) -> str:
-    """Generate betting recommendation based on ensemble prediction.
-
-    Includes draw edge signal: when ML draw probability >= 30% and is at least 2%
-    above the market implied draw probability, the draw bet has historically produced
-    +20.5% ROI over 3 seasons (288 bets, 34.7% win rate at avg odds 3.67).
-    """
-    recs = []
-
-    # Draw edge signal — the strongest backtested signal in this pipeline
-    if market_implied:
-        mkt_draw = market_implied.get("draw", 0)
-        draw_edge = d_prob - mkt_draw
-        if d_prob >= 0.30 and draw_edge >= 0.02:
-            if d_prob >= 0.32 and draw_edge >= 0.05:
-                recs.append(f"STRONG DRAW EDGE: Draw ({d_prob:.0%} vs market {mkt_draw:.0%}, edge {draw_edge:+.0%})")
-            else:
-                recs.append(f"DRAW EDGE: Draw ({d_prob:.0%} vs market {mkt_draw:.0%}, edge {draw_edge:+.0%})")
-
-    # Standard H/A recommendations
-    if confidence in ["VERY HIGH", "HIGH"]:
-        if outcome == "HOME" and h_prob > 0.60:
-            recs.append("STRONG BET: Home Win")
-        elif outcome == "AWAY" and a_prob > 0.50:
-            recs.append("STRONG BET: Away Win")
-        elif outcome == "HOME" and h_prob > 0.50:
-            recs.append("BET: Home Win or Home/Draw Double Chance")
-        elif outcome == "AWAY" and a_prob > 0.45:
-            recs.append("BET: Away Win or Draw/Away Double Chance")
-        else:
-            recs.append("CONSIDER: Double Chance")
-    elif confidence == "MEDIUM-HIGH":
-        if outcome == "HOME":
-            recs.append("LEAN: Home Win or Double Chance")
-        elif outcome == "AWAY":
-            recs.append("LEAN: Away Win or Double Chance")
-        else:
-            recs.append("LEAN: Draw or Under 2.5")
-    else:
-        if not recs:  # Only add SKIP if no draw edge was found
-            recs.append("SKIP: Low confidence, no bet recommended")
-
-    return " | ".join(recs)
 
 
 def print_ensemble_predictions(output: Dict):
@@ -5090,9 +5039,6 @@ def print_ensemble_predictions(output: Dict):
                 f"Diff: {sentiment.get('sentiment_diff', 0):+.3f}"
             )
 
-        # Recommendation
-        rec = pred.get("betting_recommendation", "")
-        print(f"\n  {rec}")
 
     # Summary
     summary = output.get("summary", {})

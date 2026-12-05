@@ -3622,10 +3622,12 @@ def api_dashboard():
                 "draw": om.get("current_draw", 0),
                 "away": om.get("current_away", 0),
             }
-        ct = odds_data.get("commence_time", "")
-        # Fall back to prediction date+time if odds don't have commence_time
-        if not ct and pred.get("date") and pred.get("time"):
-            ct = f"{pred['date']}T{pred['time']}:00Z"
+        # The kickoff instant: the odds row's, else the prediction's own (the
+        # fixture calendar's). Until 2026-12-05 the fallback glued the
+        # prediction's date to its `time` and called it UTC: `time` is wall
+        # time for reading (five hours off in New York) and was "TBD" for
+        # every fixture the calendar supplied.
+        ct = odds_data.get("commence_time", "") or pred.get("commence_time") or ""
 
         # Check if match has been settled (result exists in results.json)
         result_entry = settled_results.get(match_key, {})
@@ -3654,7 +3656,6 @@ def api_dashboard():
             "home_xg": pred.get("home_xg") or 0,
             "away_xg": pred.get("away_xg") or 0,
             "market_edge": pred.get("market_edge") or _compute_market_edge(pred, odds_data),
-            "betting_recommendation": pred.get("betting_recommendation", ""),
             "lineup_source": pred.get("lineup_source", "predicted"),
 
             # Component methods
@@ -4241,7 +4242,6 @@ def api_betting():
             "expected_goals": pred.get("expected_goals", {}),
             "over_25": pred.get("over_25", 0),
             "market_edge": pred.get("market_edge", 0),
-            "betting_recommendation": pred.get("betting_recommendation", ""),
             "lineup_source": pred.get("lineup_source", "predicted"),
 
             # Component methods
@@ -8659,7 +8659,6 @@ def api_team(team_name):
                     "home_xg": pred.get("home_xg"),
                     "away_xg": pred.get("away_xg"),
                     "over_25": pred.get("over_25"),
-                    "betting_recommendation": pred.get("betting_recommendation", ""),
                     "market_edge": pred.get("market_edge"),
                     "market_implied": pred.get("market_implied", {}),
                     "home_factors": pred.get("home_factors", []),

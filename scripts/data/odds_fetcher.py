@@ -147,6 +147,7 @@ USAGE_FILE = DATA_DIR / "api_usage.json"
 # =============================================================================
 from config.api_keys import get_odds_api_key
 from config.team_names import normalize_team as _central_normalize_team
+from features.venue import ground_label
 
 API_KEY = get_odds_api_key()
 
@@ -2936,6 +2937,8 @@ def sync_matches_from_odds(odds_data: Dict[str, Dict]) -> List[Dict]:
         # Merge with existing data (preserve venue, matchweek, etc.)
         if key in existing_matches:
             match = existing_matches[key].copy()
+            if match.get("venue") == f"{home} Stadium":  # the old template, never a ground
+                match["venue"] = ground_label(home) or ""
             if match_date:
                 match["date"] = match_date
             if match_time:
@@ -2949,7 +2952,7 @@ def sync_matches_from_odds(odds_data: Dict[str, Dict]) -> List[Dict]:
                 "date": match_date,
                 "time": match_time,
                 "commence_time": commence,
-                "venue": f"{home} Stadium",
+                "venue": ground_label(home) or "",
                 "matchweek": matchweek,
             }
 

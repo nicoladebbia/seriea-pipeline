@@ -8,7 +8,7 @@ out live/completed matches from odds processing.
 import json
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -69,6 +69,42 @@ def to_utc(value) -> datetime | None:
     return dt.astimezone(UTC)
 
 log = logging.getLogger(__name__)
+
+
+def kickoff_hhmm(commence_time, tz: tzinfo | None = None) -> str | None:
+    """"HH:MM" of a kickoff instant in ``tz`` (default: this machine's zone,
+    the convention of every human-facing string here). None when the instant
+    is missing or unreadable."""
+    ko = to_utc(commence_time)
+    if ko is None:
+        return None
+    return (ko.astimezone(tz) if tz is not None else ko.astimezone()).strftime("%H:%M")
+
+
+def fixture_display_fields(match: dict) -> dict:
+    """``date`` / ``time`` / ``commence_time`` / ``venue`` as a prediction carries them.
+
+    The kickoff INSTANT (``commence_time``, UTC) is the one truth and ``time``
+    is derived from it for reading. Until 2026-12-05 ``time`` was a field of
+    its own with three readers and three meanings: New York wall time where
+    the odds sync wrote it, the stadium's hour where the forecast read it,
+    UTC where the dashboard rebuilt a kickoff from it. And the fixture
+    calendar (the source that leads) wrote none at all, so every prediction
+    said "TBD" beside a known kickoff. The venue is the ground on file
+    (``features.venue``), never "<Club> Stadium".
+    """
+    from features.venue import ground_label
+
+    home = match.get("home_team") or ""
+    commence = match.get("commence_time") or ""
+    given = match.get("venue") or ""
+    return {
+        "date": match.get("date") or "TBD",
+        "time": kickoff_hhmm(commence) or match.get("time") or "TBD",
+        "commence_time": commence,
+        "venue": ground_label(home) or ("" if given == f"{home} Stadium" else given),
+    }
+
 
 # Match window thresholds (hours relative to kickoff)
 WINDOW_FAR = 6.0         # >6h = far
@@ -298,6 +334,7 @@ def _load_sofascore_fixtures(
                 "away_team": normalize_team(away),
                 "commence_time": ko.isoformat().replace("+00:00", "Z"),
                 "date": ko.date().isoformat(),
+                "time": kickoff_hhmm(ko),
                 "league": league,
             })
     return out

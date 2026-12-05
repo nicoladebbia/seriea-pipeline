@@ -392,7 +392,6 @@ def _predict_match(model, match_key: str, match_data: Dict, league: str) -> Opti
             "probability": round(prob_d, 4),
             "market_probability": round(market_d, 4),
         },
-        "betting_recommendation": f"{'Back ' + home_team if predicted == 'H' else 'Back ' + away_team if predicted == 'A' else 'Draw'} ({conf.lower()} confidence)" if abs(edge) > 0.03 else "",
         "model_source": "league_model",
         "generated_at": now_utc().isoformat(),
     }

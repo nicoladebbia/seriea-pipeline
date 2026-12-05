@@ -42,7 +42,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from config.settings import DATA_DIR, KELLY_FRACTION, atomic_write_json
-from scripts.utils.match_timing import now_local, now_utc
+from scripts.utils.match_timing import fixture_display_fields, now_local, now_utc
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
@@ -496,10 +496,7 @@ def factor_predict(
         "match": f"{home} vs {away}",
         "home_team": home,
         "away_team": away,
-        "date": match.get("date", "TBD"),
-        "time": match.get("time", "TBD"),
-        "commence_time": match.get("commence_time", ""),
-        "venue": match.get("venue", f"{home} Stadium"),
+        **fixture_display_fields(match),
         "predicted_outcome": predicted_outcome,
         "probabilities": {
             "home": round(home_prob, 3),
@@ -526,40 +523,7 @@ def factor_predict(
         "over_25": expected_goals > 2.5,
         "expected_cards": round(expected_cards, 1),
         "methods_used": ["factor"],
-        "betting_recommendation": _get_betting_recommendation(
-            predicted_outcome, home_prob, draw_prob, away_prob, confidence
-        ),
     }
-
-
-# =============================================================================
-# BETTING RECOMMENDATION
-# =============================================================================
-
-def _get_betting_recommendation(
-    outcome: str, h_prob: float, d_prob: float, a_prob: float, confidence: str
-) -> str:
-    """Generate betting recommendation based on prediction."""
-    if confidence in ["VERY HIGH", "HIGH"]:
-        if outcome == "HOME" and h_prob > 0.60:
-            return "STRONG BET: Home Win"
-        elif outcome == "AWAY" and a_prob > 0.50:
-            return "STRONG BET: Away Win"
-        elif outcome == "HOME" and h_prob > 0.50:
-            return "BET: Home Win or Home/Draw Double Chance"
-        elif outcome == "AWAY" and a_prob > 0.45:
-            return "BET: Away Win or Draw/Away Double Chance"
-        else:
-            return "CONSIDER: Double Chance"
-    elif confidence == "MEDIUM-HIGH":
-        if outcome == "HOME":
-            return "LEAN: Home Win or Double Chance"
-        elif outcome == "AWAY":
-            return "LEAN: Away Win or Double Chance"
-        else:
-            return "LEAN: Draw or Under 2.5"
-    else:
-        return "SKIP: Low confidence, no bet recommended"
 
 
 # =============================================================================
@@ -916,10 +880,7 @@ class UnifiedPredictor:
         )
 
         # Enrich with standard fields
-        pred["date"] = match.get("date", "TBD")
-        pred["time"] = match.get("time", "TBD")
-        pred["commence_time"] = match.get("commence_time", "")
-        pred["venue"] = match.get("venue", f"{home} Stadium")
+        pred.update(fixture_display_fields(match))
 
         max_prob = pred["confidence"]
         n_factors = factors["n_home_factors"] + factors["n_away_factors"]
@@ -953,13 +914,6 @@ class UnifiedPredictor:
 
         pred["over_25"] = bool(pred.get("expected_goals", 2.67) > 2.5)
 
-        pred["betting_recommendation"] = _get_betting_recommendation(
-            pred["predicted_outcome"],
-            pred["probabilities"]["home"],
-            pred["probabilities"]["draw"],
-            pred["probabilities"]["away"],
-            pred["confidence_level"],
-        )
 
         return pred
 
@@ -996,9 +950,7 @@ class UnifiedPredictor:
             "match": f"{home} vs {away}",
             "home_team": home,
             "away_team": away,
-            "date": match.get("date", "TBD"),
-            "time": match.get("time", "TBD"),
-            "venue": match.get("venue", f"{home} Stadium"),
+            **fixture_display_fields(match),
             "predicted_outcome": predicted,
             "probabilities": {
                 "home": round(home_prob, 3),
@@ -1016,10 +968,6 @@ class UnifiedPredictor:
             "away_factors": factors["away_factors"],
             "neutral_factors": factors["neutral_factors"],
             "n_factors": n_factors,
-            "betting_recommendation": _get_betting_recommendation(
-                predicted, home_prob, draw_prob, away_prob,
-                _compute_confidence_level(max_prob, n_factors),
-            ),
         }
 
     def _predict_ml_only(self, match: Dict, factors: Dict) -> Dict:
@@ -1055,9 +1003,7 @@ class UnifiedPredictor:
             "match": f"{home} vs {away}",
             "home_team": home,
             "away_team": away,
-            "date": match.get("date", "TBD"),
-            "time": match.get("time", "TBD"),
-            "venue": match.get("venue", f"{home} Stadium"),
+            **fixture_display_fields(match),
             "predicted_outcome": predicted,
             "probabilities": {
                 "home": round(home_prob, 3),
@@ -1071,10 +1017,6 @@ class UnifiedPredictor:
             "away_factors": factors["away_factors"],
             "neutral_factors": factors["neutral_factors"],
             "n_factors": n_factors,
-            "betting_recommendation": _get_betting_recommendation(
-                predicted, home_prob, draw_prob, away_prob,
-                _compute_confidence_level(max_prob, n_factors),
-            ),
         }
 
     def _predict_market_only(self, match: Dict, factors: Dict) -> Dict:
@@ -1105,9 +1047,7 @@ class UnifiedPredictor:
             "match": f"{home} vs {away}",
             "home_team": home,
             "away_team": away,
-            "date": match.get("date", "TBD"),
-            "time": match.get("time", "TBD"),
-            "venue": match.get("venue", f"{home} Stadium"),
+            **fixture_display_fields(match),
             "predicted_outcome": predicted,
             "probabilities": {
                 "home": round(home_prob, 3),
@@ -1123,10 +1063,6 @@ class UnifiedPredictor:
             "away_factors": factors["away_factors"],
             "neutral_factors": factors["neutral_factors"],
             "n_factors": n_factors,
-            "betting_recommendation": _get_betting_recommendation(
-                predicted, home_prob, draw_prob, away_prob,
-                _compute_confidence_level(max_prob, n_factors),
-            ),
         }
 
     def _apply_injury_adjustments(self, pred: Dict, home: str, away: str):
@@ -1182,7 +1118,6 @@ class UnifiedPredictor:
             "confidence_level": "LOW",
             "methods_used": [],
             "error": error_msg,
-            "betting_recommendation": "SKIP: Prediction error",
         }
 
     # -----------------------------------------------------------------
@@ -1468,10 +1403,6 @@ def _print_brief(output: Dict, predictions: List[Dict]):
         if pred.get("home_xg") and pred.get("away_xg"):
             print(f"  xG: Home {pred['home_xg']:.2f} - Away {pred['away_xg']:.2f}")
 
-        rec = pred.get("betting_recommendation", "")
-        if rec:
-            print(f"  {rec}")
-
     print(f"\n{len(high_conf)}/{len(predictions)} matches with MEDIUM-HIGH+ confidence")
 
 
@@ -1544,14 +1475,6 @@ def _print_single(pred: Dict, verbose: bool = False):
         print(f"\n  VALUE BET: {value.get('best_bet', '').upper()}")
         print(f"  Edge: {value.get('edge', 0):+.1%}")
 
-    # Recommendation
-    rec = pred.get("betting_recommendation", "")
-    if "STRONG" in rec:
-        print(f"\n  >>> {rec}")
-    elif "BET" in rec or "LEAN" in rec:
-        print(f"\n  >> {rec}")
-    else:
-        print(f"\n  {rec}")
 
 
 # =============================================================================

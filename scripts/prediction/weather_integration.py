@@ -17,46 +17,23 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
+from zoneinfo import ZoneInfo
 
 import requests
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from config.settings import atomic_write_json
-from scripts.utils.match_timing import now_local, now_utc
+from features.venue import SERIE_A_STADIUMS
+from scripts.utils.match_timing import now_local, now_utc, to_utc
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
 
-# Stadium coordinates for all supported leagues
+# Serie A grounds come from the one table kept by hand, features.venue (this
+# module held a second copy until 2026-12-05; Venezia sat 3.5 km and
+# Salernitana 6.2 km from where the feature frame puts them). The clubs below
+# are the Premier League leftovers generate_epl_supplementary still reads.
 STADIUM_COORDS = {
-    # ── Serie A (Italy) ──────────────────────────────────────────────
-    "Inter": {"lat": 45.4781, "lon": 9.1240, "city": "Milan", "tz": "Europe/Rome"},
-    "Milan": {"lat": 45.4781, "lon": 9.1240, "city": "Milan", "tz": "Europe/Rome"},
-    "Juventus": {"lat": 45.1096, "lon": 7.6413, "city": "Turin", "tz": "Europe/Rome"},
-    "Torino": {"lat": 45.0413, "lon": 7.6497, "city": "Turin", "tz": "Europe/Rome"},
-    "Roma": {"lat": 41.9341, "lon": 12.4547, "city": "Rome", "tz": "Europe/Rome"},
-    "Lazio": {"lat": 41.9341, "lon": 12.4547, "city": "Rome", "tz": "Europe/Rome"},
-    "Napoli": {"lat": 40.8280, "lon": 14.1930, "city": "Naples", "tz": "Europe/Rome"},
-    "Fiorentina": {"lat": 43.7806, "lon": 11.2821, "city": "Florence", "tz": "Europe/Rome"},
-    "Atalanta": {"lat": 45.7089, "lon": 9.6808, "city": "Bergamo", "tz": "Europe/Rome"},
-    "Bologna": {"lat": 44.4924, "lon": 11.3096, "city": "Bologna", "tz": "Europe/Rome"},
-    "Genoa": {"lat": 44.4163, "lon": 8.9527, "city": "Genoa", "tz": "Europe/Rome"},
-    "Sampdoria": {"lat": 44.4163, "lon": 8.9527, "city": "Genoa", "tz": "Europe/Rome"},
-    "Verona": {"lat": 45.4353, "lon": 10.9686, "city": "Verona", "tz": "Europe/Rome"},
-    "Udinese": {"lat": 46.0819, "lon": 13.2003, "city": "Udine", "tz": "Europe/Rome"},
-    "Sassuolo": {"lat": 44.7147, "lon": 10.6513, "city": "Reggio Emilia", "tz": "Europe/Rome"},
-    "Empoli": {"lat": 43.7261, "lon": 10.9486, "city": "Empoli", "tz": "Europe/Rome"},
-    "Cagliari": {"lat": 39.2001, "lon": 9.1375, "city": "Cagliari", "tz": "Europe/Rome"},
-    "Lecce": {"lat": 40.3586, "lon": 18.1901, "city": "Lecce", "tz": "Europe/Rome"},
-    "Monza": {"lat": 45.5845, "lon": 9.2767, "city": "Monza", "tz": "Europe/Rome"},
-    "Parma": {"lat": 44.7953, "lon": 10.3381, "city": "Parma", "tz": "Europe/Rome"},
-    "Como": {"lat": 45.8167, "lon": 9.0833, "city": "Como", "tz": "Europe/Rome"},
-    "Venezia": {"lat": 45.4375, "lon": 12.3333, "city": "Venice", "tz": "Europe/Rome"},
-    "Spezia": {"lat": 44.1024, "lon": 9.8200, "city": "La Spezia", "tz": "Europe/Rome"},
-    "Salernitana": {"lat": 40.6806, "lon": 14.7681, "city": "Salerno", "tz": "Europe/Rome"},
-    "Cremonese": {"lat": 45.1403, "lon": 10.0206, "city": "Cremona", "tz": "Europe/Rome"},
-    "Pisa": {"lat": 43.7228, "lon": 10.3966, "city": "Pisa", "tz": "Europe/Rome"},
-    "Frosinone": {"lat": 41.6406, "lon": 13.3403, "city": "Frosinone", "tz": "Europe/Rome"},
     # ── Premier League (England) ─────────────────────────────────────
     "Arsenal": {"lat": 51.5549, "lon": -0.1084, "city": "London", "tz": "Europe/London"},
     "Aston Villa": {"lat": 52.5092, "lon": -1.8847, "city": "Birmingham", "tz": "Europe/London"},
@@ -93,6 +70,32 @@ STADIUM_COORDS = {
 }
 
 
+def stadium_coords(team: str) -> Optional[Dict]:
+    """lat / lon / city / tz of a club's ground: the venue table for Serie A."""
+    ground = SERIE_A_STADIUMS.get(team)
+    if ground:
+        return {"lat": ground["lat"], "lon": ground["lon"], "city": ground["city"], "tz": "Europe/Rome"}
+    return STADIUM_COORDS.get(team)
+
+
+def kickoff_at_the_ground(match: Dict) -> tuple[str, str]:
+    """(date, "HH:MM") of a fixture on the stadium's own clock.
+
+    The forecast is hourly in the stadium's zone, so the hour asked for has to
+    be the stadium's. It was ``match["time"]``: absent on the fixture calendar
+    (every match was forecast for 15:00, an evening kickoff included) and New
+    York wall time on the odds-synced file (18:00 in Frosinone asked as
+    12:00). The kickoff instant decides; date + time are the fallback for a
+    fixture that has none.
+    """
+    ko = to_utc(match.get("commence_time"))
+    if ko is None:
+        return match.get("date", ""), match.get("time") or "15:00"
+    tz = (stadium_coords(match.get("home_team", "")) or {}).get("tz", "Europe/Rome")
+    local = ko.astimezone(ZoneInfo(tz))
+    return local.date().isoformat(), local.strftime("%H:%M")
+
+
 def get_weather_forecast(team: str, date: str, time: str = "15:00") -> Optional[Dict]:
     """Fetch weather forecast for a team's stadium on a given date.
 
@@ -104,7 +107,7 @@ def get_weather_forecast(team: str, date: str, time: str = "15:00") -> Optional[
     Returns:
         Weather data dict or None
     """
-    coords = STADIUM_COORDS.get(team)
+    coords = stadium_coords(team)
     if not coords:
         log.warning(f"No coordinates for team: {team}")
         return None
@@ -282,8 +285,7 @@ def fetch_all_match_weather(matches_file: str = None) -> Dict:
     for match in matches:
         home = match["home_team"]
         away = match["away_team"]
-        date = match.get("date", "")
-        time = match.get("time", "15:00")
+        date, time = kickoff_at_the_ground(match)
 
         key = f"{home} vs {away}"
         weather = get_weather_forecast(home, date, time)

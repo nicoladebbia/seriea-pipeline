@@ -137,6 +137,17 @@ def get_altitude_difference(home_team: str, away_team: str) -> float:
     return home_info["altitude_m"] - away_info["altitude_m"]
 
 
+def ground_label(team: str) -> str | None:
+    """"San Siro, Milan": the home ground as a reader sees it, None for a club
+    the table does not hold (a made-up "<Club> Stadium" was on every upcoming
+    prediction until 2026-12-05)."""
+    ground = ALL_STADIUMS.get(team)
+    if not ground:
+        return None
+    name, city = ground["name"], ground["city"]
+    return name if city in name else f"{name}, {city}"
+
+
 def get_stadium_capacity(team: str) -> int | None:
     """Capacity of the club's ground; None when the ground is not on file."""
     info = ALL_STADIUMS.get(team)

@@ -4959,7 +4959,7 @@ Fields (41):
 | 3 | `away_team` | str | 100.0% | Cagliari |
 | 4 | `away_xg` | float | 100.0% | 0.81 |
 | 5 | `betting_probabilities` | dict | 100.0% | {'home': 0.743, 'draw': 0.146, 'away': 0.111} |
-| 6 | `betting_recommendation` | str | 100.0% | STRONG BET: Home Win |
+| 6 | ~~`betting_recommendation`~~ | — | — | removed 2026-12-05: a typed-in "STRONG BET" label on a 1X2 model that trails the market and places no bet |
 | 7 | `component_predictions` | dict | 100.0% | {'market': {'prob_H': 0.7876, 'prob_D': 0.146 |
 | 8 | `confidence` | float | 100.0% | 0.743 |
 | 9 | `confidence_level` | str | 100.0% | VERY HIGH |
