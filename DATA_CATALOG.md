@@ -42,9 +42,18 @@
 > leave-one-season-out skill 0.165 vs the base rate; season xG totals reconcile with goals.
 >
 > **Odds:** closing 1X2 / O/U 2.5 history = football-data.co.uk season files (in the spine). Upcoming fixtures =
-> football-data.co.uk `fixtures.csv` (`scripts/data/fd_fixture_odds.py`, keyless, refreshed Tue/Fri, 1X2 + O/U 2.5,
-> Bet365 + Betfair Exchange for totals) and the Odds API free plan (500 credits/month). **No price history exists
-> for the 1.5 line**, which is why that model cannot be scored against the market.
+> the Odds API free plan (500 credits/month) and, when it returns nothing (no key, quota stop, network),
+> football-data.co.uk `fixtures.csv` (`scripts/data/fd_fixture_odds.py`, keyless, refreshed Tue/Fri: 1X2 from seven
+> books; O/U 2.5 from Bet365, the Betfair Exchange and the site's market average, carried as ONE entry titled
+> `Market average (football-data)`; no Pinnacle, no 1.5 line). `odds_fetcher.fetch_and_save_odds` takes the file
+> only when it is newer than the odds on disk. **No price history exists for the 1.5 line**, which is why that
+> model cannot be scored against the market.
+>
+> **Every odds row says where its price came from and when the source sampled it** (`source`, `priced_at`, on the
+> file and on each match in `odds_full.json`; `fetched_at` is only the download). The fixtures file is priced at
+> its `Last-Modified`, hours to days before kickoff. The engine ages a price by `priced_at`
+> (`betting_unified.price_is_takeable`: a live capture, at most 3h old); anything else is journaled on PAPER with
+> `extra.takeable_price = false` and is not evidence for the promotion gate.
 >
 > **Known gaps after the rebuild:** no Understat / FBref columns (`us_*`, `fb_roll_*` are absent from the frame),
 > no Sofascore ratings, no per-player passes / tackles / duels (ESPN does not publish them), xG only where shot
@@ -5603,8 +5612,10 @@ _Current odds across all markets from all bookmakers._
 - **Size:** 252.9KB  
 - **Modified:** 2026-04-16 20:45  
 - **Type:** dict  
-- **Top-level keys:** 5  
-- **Keys:** `['fetched_at', 'source', 'league', 'markets', 'matches']`  
+- **Top-level keys:** 6  
+- **Keys:** `['fetched_at', 'priced_at', 'source', 'league', 'markets', 'matches']`  
+- **`source`:** `the-odds-api.com` (a live capture) or `football-data.co.uk` (the free fixtures file). **`priced_at`:**
+  when the source sampled the prices; every match row repeats both. Age a price by `priced_at`, never `fetched_at`.
 
 ---
 
