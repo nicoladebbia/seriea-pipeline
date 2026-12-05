@@ -102,3 +102,22 @@ def test_the_paper_and_pick_graders_hold_a_final_to_the_bets_day(monkeypatch, tm
 
     journal(bj.PAPER_JOURNAL_PATH, "2026-09-12")
     assert bj.settle_paper_bets(_LAZIO_MILAN_2_2)["settled"] == 1
+
+
+def test_a_voided_bet_is_neither_a_loss_nor_a_crash_in_the_roi_summary(monkeypatch):
+    """history.json holds one voided row with profit None. Summing it raised, and the
+    pipeline's results step (settlement print, CLV tracking) died on every run."""
+    history = [
+        {"market": "O/U 1.5", "status": "won", "stake": 10.0, "profit": 4.2},
+        {"market": "O/U 1.5", "status": "lost", "stake": 10.0, "profit": -10.0},
+        {"market": "1X2", "status": "voided", "stake": 5.32, "profit": None},
+        {"market": "O/U 2.5", "status": "push", "stake": 8.0, "profit": 0.0},
+    ]
+    monkeypatch.setattr(rf, "_load_history", lambda: history)
+    monkeypatch.setattr(rf, "_load_bankroll", lambda: {"current_balance": 994.2, "initial_balance": 1000.0})
+
+    out = rf.get_roi_summary()
+
+    assert (out["total_bets"], out["wins"], out["losses"], out["pushes"]) == (3, 1, 1, 1)
+    assert out["total_staked"] == 28.0 and out["total_profit"] == -5.8
+    assert "1X2" not in out["by_market"] and out["by_market"]["O/U 1.5"]["losses"] == 1

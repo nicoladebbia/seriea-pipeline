@@ -939,12 +939,17 @@ def get_roi_summary() -> Dict:
     if not history:
         return {"message": "No bet history yet"}
 
+    # A voided bet has its stake returned and no profit (profit: None on the
+    # row). It is not a bet that was won or lost: until 2026-12-05 it was summed
+    # as None, which raised on the first voided row and took the pipeline's
+    # whole results step with it, and it was counted as a loss per market.
+    history = [h for h in history if h.get("status") in ("won", "lost", "push")]
     total_bets = len(history)
     wins = sum(1 for h in history if h.get("status") == "won")
     losses = sum(1 for h in history if h.get("status") == "lost")
     pushes = sum(1 for h in history if h.get("status") == "push")
-    total_staked = sum(h.get("stake", 0) for h in history)
-    total_profit = sum(h.get("profit", 0) for h in history)
+    total_staked = sum(h.get("stake") or 0 for h in history)
+    total_profit = sum(h.get("profit") or 0 for h in history)
     roi = (total_profit / total_staked * 100) if total_staked > 0 else 0
     # Win rate excludes pushes (they don't count as wins or losses)
     decided = wins + losses
@@ -957,8 +962,8 @@ def get_roi_summary() -> Dict:
         if m not in by_market:
             by_market[m] = {"bets": 0, "wins": 0, "losses": 0, "pushes": 0, "profit": 0, "staked": 0}
         by_market[m]["bets"] += 1
-        by_market[m]["staked"] += h.get("stake", 0)
-        by_market[m]["profit"] += h.get("profit", 0)
+        by_market[m]["staked"] += h.get("stake") or 0
+        by_market[m]["profit"] += h.get("profit") or 0
         if h.get("status") == "won":
             by_market[m]["wins"] += 1
         elif h.get("status") == "push":
