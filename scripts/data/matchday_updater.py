@@ -1300,7 +1300,7 @@ def run_matchday_update(
         settle_bets: If True, run results_fetcher.fetch_and_settle().
         dry_run: If True, only detect new matches without fetching.
         force_refresh: If True, force refresh fixtures cache.
-        leagues: List of league keys to update. Defaults to ["serie_a", "premier_league"].
+        leagues: List of league keys to update. Defaults to config.leagues.ACTIVE_LEAGUES.
 
     Returns:
         Summary dict with counts and timings.
@@ -1593,6 +1593,8 @@ Examples:
     regenerate_standings = not args.no_standings
 
     # Parse leagues
+    from config.leagues import ACTIVE_LEAGUES
+
     leagues = None
     if args.league:
         leagues = [l.strip() for l in args.league.split(",") if l.strip()]
@@ -1600,7 +1602,7 @@ Examples:
     if args.backfill_referees:
         results = [
             backfill_referees(season=args.season, league=lg, dry_run=args.dry_run)
-            for lg in (leagues or ["serie_a", "premier_league"])
+            for lg in (leagues or list(ACTIVE_LEAGUES))
         ]
         print(json.dumps(results, indent=2, default=str))
         return
@@ -1609,7 +1611,7 @@ Examples:
         from scripts.data.match_record_chain import heal_missing
         results = [
             heal_missing(season=args.season, league=lg, dry_run=args.dry_run)
-            for lg in (leagues or ["serie_a", "premier_league"])
+            for lg in (leagues or list(ACTIVE_LEAGUES))
         ]
         print(json.dumps(results, indent=2, default=str))
         return
@@ -1617,7 +1619,7 @@ Examples:
     if args.heal_espn:
         results = [
             heal_from_espn(season=args.season, league=lg, dry_run=args.dry_run)
-            for lg in (leagues or ["serie_a", "premier_league"])
+            for lg in (leagues or list(ACTIVE_LEAGUES))
         ]
         print(json.dumps(results, indent=2, default=str))
         return
@@ -1625,7 +1627,7 @@ Examples:
     if args.backfill:
         results = [
             backfill_matches_parquet(season=args.season, league=lg, dry_run=args.dry_run)
-            for lg in (leagues or ["serie_a", "premier_league"])
+            for lg in (leagues or list(ACTIVE_LEAGUES))
         ]
         print(json.dumps(results, indent=2, default=str))
         return

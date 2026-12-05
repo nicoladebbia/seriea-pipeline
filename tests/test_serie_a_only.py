@@ -109,15 +109,7 @@ ALLOWED = {
 #: change was not allowed to edit. Each value is the fix. The entry fails the
 #: test the day the site is fixed ("no longer matches anything"), which is the
 #: cue to delete it — until then the guard reports nothing ELSE in those files.
-KNOWN_GAPS = {
-    ("scripts/data/matchday_updater.py", "loop over a literal league list in def main"): (
-        'four CLI branches loop over `leagues or ["serie_a", "premier_league"]` -> `leagues or list(ACTIVE_LEAGUES)`'
-    ),
-    ("scripts/utils/match_timing.py", "return of a literal league list in def _sofascore_fixture_files"): (
-        "returns the Premier League fixture file whatever is active (it feeds kickoff times, the live "
-        "window and the pre-kickoff monitor) -> keep the pairs whose league is in ACTIVE_LEAGUES"
-    ),
-}
+KNOWN_GAPS: dict[tuple[str, str], str] = {}
 
 
 def _names_a_league(node: ast.AST) -> bool:
