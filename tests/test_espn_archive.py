@@ -7,8 +7,6 @@ retry pauses are zero and every file lands under ``tmp_path``.
 The fake serves the scoreboard day and the summary of the two archived
 specimens in ``tests/fixtures/espn/`` (see the README there) and counts every
 request by kind, which is what "resumable" is measured against.
-
-Three tests are ``xfail(strict=True)``; each reason names the line and the fix.
 """
 
 from __future__ import annotations
@@ -615,18 +613,11 @@ class _Clock(datetime):
         return cls.current
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "espn_archive.py:236-246 _summary_needs_fetch: the rule only asks whether the SAVED copy was taken "
-        "inside the settle window, so every run inside the window re-downloads every match of the day and "
-        "re-stamps it inside the window again. The module comment says 'fetched once more on a later run'; "
-        "with a run every two hours a match is fetched four times (K+3h, K+5h, K+7h, K+13h), and the count "
-        "grows with how often the job runs. Fix: also require the window to be over now, i.e. "
-        "`fetched - kickoff < SETTLE and now - kickoff >= SETTLE`."
-    ),
-)
 def test_a_match_is_fetched_once_and_then_once_more_however_often_the_job_runs(espn, tmp_path, monkeypatch):
+    """The rule only asked whether the SAVED copy was taken inside the settle window, so every run inside the
+    window re-downloaded every match of the day and stamped it inside the window again: with a run every two
+    hours a match was fetched four times (K+3h, K+5h, K+7h, K+13h), and the count grew with how often the job
+    runs. The window must also be over now."""
     monkeypatch.setattr(ea, "datetime", _Clock)
     fetched_at = []
     for hours in (3, 5, 7, 13, 14, 30):
@@ -636,37 +627,28 @@ def test_a_match_is_fetched_once_and_then_once_more_however_often_the_job_runs(e
         if espn.count("summary", OLD["event_id"]) > before:
             fetched_at.append(hours)
     assert fetched_at[0] == 3  # saved by the first run after the whistle
-    assert fetched_at[-1] == 13  # the last copy is taken after the window: this part holds today
+    assert fetched_at[-1] == 13  # the last copy is taken after the window
     assert len(fetched_at) == 2, fetched_at
 
 
-@pytest.mark.parametrize(
-    "damage",
-    [
-        pytest.param(
-            "truncated",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=EOFError,
-                reason=(
-                    "espn_archive.py:217 / :244 catch (OSError, ValueError); a gzip cut short raises EOFError, "
-                    "which is neither, so one truncated file stops every later run with a traceback instead "
-                    "of being fetched again (same handlers in build_espn_record.py:140 and :254). "
-                    "Fix: catch EOFError and zlib.error too, in read_gz's callers or in read_gz itself."
-                ),
-            ),
-        ),
-        pytest.param(
-            "corrupt",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=zlib.error,
-                reason="same handlers: a gzip with damaged bytes raises zlib.error, also uncaught",
-            ),
-        ),
-    ],
-)
-def test_a_damaged_gzip_is_fetched_again_like_any_other_unreadable_file(tmp_path, damage):
+def test_the_second_fetch_waits_for_the_window_to_be_over(tmp_path):
+    settle = timedelta(hours=ea.SETTLE_HOURS)
+    draft = _summary_file(tmp_path, KICKOFF_OLD + timedelta(hours=3))
+    assert ea._summary_needs_fetch(draft, KICKOFF_OLD, KICKOFF_OLD + timedelta(hours=5)) is False
+    assert ea._summary_needs_fetch(draft, KICKOFF_OLD, KICKOFF_OLD + settle - timedelta(seconds=1)) is False
+    assert ea._summary_needs_fetch(draft, KICKOFF_OLD, KICKOFF_OLD + settle) is True
+    # a file that is not there, or cannot be read, is fetched whatever the hour
+    missing = ea.summary_path(OLD["season"], "nope", tmp_path)
+    assert ea._summary_needs_fetch(missing, KICKOFF_OLD, KICKOFF_OLD + timedelta(hours=1)) is True
+    draft.write_bytes(b"not gzip at all")
+    assert ea._summary_needs_fetch(draft, KICKOFF_OLD, KICKOFF_OLD + timedelta(hours=1)) is True
+
+
+@pytest.mark.parametrize(("damage", "raised"), [("truncated", EOFError), ("corrupt", zlib.error)])
+def test_a_damaged_gzip_is_fetched_again_like_any_other_unreadable_file(tmp_path, damage, raised):
+    """Every caller of read_gz catches (OSError, ValueError). A gzip cut short raises EOFError and one with
+    damaged bytes zlib.error, which are neither, so one such file stopped every later run with a traceback
+    instead of being fetched again (the same handlers are in build_espn_record)."""
     whole = (FIXTURES / f"archive_summary_{OLD['season']}_{OLD['event_id']}.json.gz").read_bytes()
     broken = whole[: len(whole) // 2] if damage == "truncated" else whole[:200] + b"\x00" * 50 + whole[250:]
     summary = ea.summary_path(OLD["season"], OLD["event_id"], tmp_path)
@@ -676,6 +658,10 @@ def test_a_damaged_gzip_is_fetched_again_like_any_other_unreadable_file(tmp_path
         path.write_bytes(broken)
     assert ea._summary_needs_fetch(summary, KICKOFF_OLD) is True
     assert ea._day_needs_fetch(day, OLD["day"], NOW) is True
+    # read_gz reports the damage as the OSError its callers handle, and keeps what gzip said
+    with pytest.raises(OSError, match="damaged gzip") as caught:
+        ea.read_gz(summary)
+    assert isinstance(caught.value, ea.gzip.BadGzipFile) and isinstance(caught.value.__cause__, raised)
 
 
 # ---------------------------------------------------------------------------
@@ -697,7 +683,13 @@ class _Scripted:
         return _Response(answer) if isinstance(answer, int) else _Response(200, copy.deepcopy(answer))
 
 
-SOMMER = {"id": "93197", "dateOfBirth": "1988-12-17T08:00Z", "height": 72.0, "weight": 174.0, "citizenship": "Switzerland"}
+SOMMER = {
+    "id": "93197",
+    "dateOfBirth": "1988-12-17T08:00Z",
+    "height": 72.0,
+    "weight": 174.0,
+    "citizenship": "Switzerland",
+}
 
 
 def test_a_player_profile_is_fetched_once_and_a_player_espn_does_not_know_is_not_asked_for_again(tmp_path):
@@ -706,7 +698,10 @@ def test_a_player_profile_is_fetched_once_and_a_player_espn_does_not_know_is_not
     stats = ea.archive_athletes(client, [93197, 555], root=tmp_path)
     assert stats == {"players": 2, "fetched": 1, "missing": 1}
     # the profile lives on the core API, not on the site API the matches come from
-    assert [url for url, _ in session.urls] == [f"{ea.CORE_URL}/ita.1/athletes/555", f"{ea.CORE_URL}/ita.1/athletes/93197"]
+    assert [url for url, _ in session.urls] == [
+        f"{ea.CORE_URL}/ita.1/athletes/555",
+        f"{ea.CORE_URL}/ita.1/athletes/93197",
+    ]
     assert ea.CORE_URL != ea.BASE_URL
 
     saved = ea.read_gz(ea.athlete_path(93197, tmp_path))
