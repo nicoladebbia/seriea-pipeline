@@ -138,7 +138,11 @@ def walk_forward_cv_binary(
 
     all_probs = []
     all_true = []
+    all_naive = []
     fold_metrics = []
+    # out-of-fold probability per row (NaN where a row was never a test row):
+    # what market_benchmark scores against the prices of the day
+    oof = pd.Series(np.nan, index=X.index, dtype="float64")
 
     for fold_idx, (train_seasons, test_seasons) in enumerate(splits):
         train_mask = X["_season"].isin(train_seasons)
@@ -165,6 +169,11 @@ def walk_forward_cv_binary(
 
         proba = model.predict_proba(X_test)[:, 1]
         preds = (proba >= 0.5).astype(int)
+        oof.loc[X_test.index] = proba
+        # the base rate a forecaster with no model would have used: the TRAINING
+        # seasons' rate, not the test season's own
+        naive_p = float(np.clip(y_train.mean(), 1e-6, 1 - 1e-6))
+        fold_naive_ll = float(log_loss(y_test, np.full(len(y_test), naive_p), labels=[0, 1]))
 
         fold_ll = log_loss(y_test, proba)
         fold_brier = brier_score_loss(y_test, proba)
@@ -180,6 +189,7 @@ def walk_forward_cv_binary(
             "n_test": len(y_test),
             "base_rate": float(y_test.mean()),
             "log_loss": round(fold_ll, 4),
+            "naive_log_loss": round(fold_naive_ll, 4),
             "brier": round(fold_brier, 4),
             "accuracy": round(fold_acc, 4),
             "calibration_gap": round(cal_gap, 4),
@@ -187,6 +197,7 @@ def walk_forward_cv_binary(
 
         all_probs.extend(proba.tolist())
         all_true.extend(y_test.values.tolist())
+        all_naive.extend([naive_p] * len(y_test))
 
         log.info(
             "  Fold %d [%s]: n=%d base=%.2f ll=%.4f brier=%.4f acc=%.3f cal_gap=%.3f",
@@ -197,14 +208,21 @@ def walk_forward_cv_binary(
     all_probs = np.array(all_probs)
     all_true = np.array(all_true)
 
+    naive_ll = float(log_loss(all_true, np.array(all_naive), labels=[0, 1])) if len(all_true) else float("nan")
+    model_ll = float(log_loss(all_true, all_probs))
     overall = {
-        "overall_log_loss": round(float(log_loss(all_true, all_probs)), 4),
+        "overall_log_loss": round(model_ll, 4),
+        # same rows, always predicting each fold's training base rate
+        "overall_naive_log_loss": round(naive_ll, 4),
+        "skill_vs_naive": round(1.0 - model_ll / naive_ll, 4) if naive_ll and naive_ll == naive_ll else None,
         "overall_brier": round(float(brier_score_loss(all_true, all_probs)), 4),
         "overall_accuracy": round(float(((all_probs >= 0.5).astype(int) == all_true).mean()), 4),
         "overall_calibration_gap": round(float(_calibration_gap(all_true, all_probs)), 4),
         "n_total": len(all_true),
         "base_rate": round(float(all_true.mean()), 4),
         "fold_metrics": fold_metrics,
+        # not a metric: the caller pops it before the report is written
+        "_oof": oof,
     }
     return overall
 
@@ -276,6 +294,163 @@ def _calibration_gap(y_true: np.ndarray, y_pred: np.ndarray, n_bins: int = 10) -
         if mask.sum() >= 5:
             gaps.append(abs(y_true[mask].mean() - y_pred[mask].mean()))
     return float(np.mean(gaps)) if gaps else 0.0
+
+
+# =============================================================================
+# MARKET BENCHMARK
+# =============================================================================
+# "Better than the base rate" is not the bar a betting model has to clear: the
+# price on offer is. Measured 2026-12-04 on Serie A 2019-27 (n = 2,788): always
+# predicting the base rate scores log-loss 0.6920 on over 2.5, the de-vigged
+# pre-match market average 0.6803, the closing average 0.6782. A model at 0.690
+# "beats naive" and is still 0.010 worse than the price it bets against, so
+# every "edge" it reports is its own error. This block scores the out-of-fold
+# probabilities against that price and says so in the metadata.
+#
+# Columns of the feature frame, per line: (over, under) for the pre-match market
+# average, the best price on offer and the closing average. football-data.co.uk
+# publishes the 2.5 line only, so no other line can be scored from history.
+MARKET_PRICES: Dict[float, Dict[str, Tuple[str, str]]] = {
+    2.5: {
+        "avg": ("odds_Avg_gt_2.5", "odds_Avg_lt_2.5"),
+        "best": ("odds_Max_gt_2.5", "odds_Max_lt_2.5"),
+        "close": ("odds_AvgC_gt_2.5", "odds_AvgC_lt_2.5"),
+    },
+}
+MARKET_MIN_ROWS = 400            # fewer priced out-of-fold rows than this: no verdict
+MARKET_BLEND_MIN_ROWS = 300      # earlier rows needed before a blend weight is fitted
+MARKET_Z_BAR = 2.0               # paired z the blend needs to be called better than the market
+MARKET_EDGE_PP = (2.0, 3.5, 5.0, 7.0)   # model minus market, percentage points, for the stake sweep
+
+
+def _two_way_prob(over: pd.Series, under: pd.Series) -> pd.Series:
+    """De-vigged P(over) from a two-way price; NaN where either price is unusable."""
+    o = pd.to_numeric(over, errors="coerce")
+    u = pd.to_numeric(under, errors="coerce")
+    ok = (o > 1.0) & (u > 1.0)
+    inv_o, inv_u = 1.0 / o.where(ok), 1.0 / u.where(ok)
+    return inv_o / (inv_o + inv_u)
+
+
+def _row_log_loss(p: np.ndarray, y: np.ndarray) -> np.ndarray:
+    p = np.clip(np.asarray(p, dtype=float), 1e-6, 1 - 1e-6)
+    y = np.asarray(y, dtype=float)
+    return -(y * np.log(p) + (1 - y) * np.log(1 - p))
+
+
+def _paired(a: np.ndarray, b: np.ndarray) -> Tuple[float, float]:
+    """(mean of a - b, its z). Positive = b has the lower loss."""
+    d = np.asarray(a, dtype=float) - np.asarray(b, dtype=float)
+    if len(d) < 2 or float(d.std(ddof=1)) == 0.0:
+        return (float(d.mean()) if len(d) else 0.0), 0.0
+    return float(d.mean()), float(d.mean() / (d.std(ddof=1) / np.sqrt(len(d))))
+
+
+def _logit(p: np.ndarray) -> np.ndarray:
+    p = np.clip(np.asarray(p, dtype=float), 1e-6, 1 - 1e-6)
+    return np.log(p / (1 - p))
+
+
+def blend_with_market(p_model: np.ndarray, p_market: np.ndarray, w: float) -> np.ndarray:
+    """Logit-space blend: w = 0 is the market, w = 1 is the model."""
+    z = (1.0 - w) * _logit(p_market) + w * _logit(p_model)
+    return 1.0 / (1.0 + np.exp(-z))
+
+
+def fit_blend_weight(p_model: np.ndarray, p_market: np.ndarray, y: np.ndarray) -> float:
+    """The w in [0, 1] that minimises the log-loss of blend_with_market on these rows."""
+    grid = np.linspace(0.0, 1.0, 41)
+    losses = [float(_row_log_loss(blend_with_market(p_model, p_market, w), y).mean()) for w in grid]
+    return float(grid[int(np.argmin(losses))])
+
+
+def market_benchmark(
+    prices: pd.DataFrame, oof: pd.Series, y: pd.Series, seasons: pd.Series, line: float,
+) -> Dict:
+    """Score out-of-fold probabilities against the pre-match market for one line.
+
+    ``prices`` carries the frame's price columns on the same index as ``oof``,
+    ``y`` and ``seasons``. Returns a dict that always has ``verdict``:
+
+    - ``no_prices``: the frame has no price history for the line (every line
+      but 2.5).
+    - ``insufficient``: fewer than MARKET_MIN_ROWS priced out-of-fold rows.
+    - ``beats_market``: the model, shrunk toward the market by a weight fitted
+      on EARLIER seasons only, has a lower log-loss than the market alone on the
+      seasons it was applied to, with paired z >= MARKET_Z_BAR.
+    - ``no_edge``: anything else. The model may still beat the base rate; it
+      does not beat the price, so a gap between the two is not value.
+
+    ``stake_sweep`` is the flat-stake record of betting Over whenever the model
+    is at least N points above the market, at the best price on offer, with the
+    mean move of the closing average toward the bet (``close_move_pp``).
+    """
+    cols = MARKET_PRICES.get(float(line))
+    if not cols or any(c not in prices.columns for c in cols["avg"]):
+        return {"line": float(line), "verdict": "no_prices",
+                "note": "the feature frame carries no price history for this line"}
+    p_mkt = _two_way_prob(prices[cols["avg"][0]], prices[cols["avg"][1]])
+    rows = oof.notna() & p_mkt.notna()
+    n = int(rows.sum())
+    out: Dict = {"line": float(line), "n": n, "price": "pre-match market average, de-vigged"}
+    if n < MARKET_MIN_ROWS:
+        out.update(verdict="insufficient", note=f"{n} priced out-of-fold rows, {MARKET_MIN_ROWS} needed")
+        return out
+    pm, pk = oof[rows].to_numpy(dtype=float), p_mkt[rows].to_numpy(dtype=float)
+    yy, ss = y[rows].to_numpy(dtype=float), seasons[rows].astype(str).to_numpy()
+    loss_model, loss_mkt = _row_log_loss(pm, yy), _row_log_loss(pk, yy)
+    delta, z = _paired(loss_mkt, loss_model)
+    out.update(
+        model_log_loss=round(float(loss_model.mean()), 4),
+        market_log_loss=round(float(loss_mkt.mean()), 4),
+        model_vs_market=round(delta, 4),            # positive = model better
+        model_vs_market_z=round(z, 2),
+    )
+
+    # the model shrunk toward the market, weight fitted on earlier seasons only
+    blend_loss, blend_mkt, weights = [], [], {}
+    for season in sorted(set(ss)):
+        before, here = ss < season, ss == season
+        if int(before.sum()) < MARKET_BLEND_MIN_ROWS:
+            continue
+        w = fit_blend_weight(pm[before], pk[before], yy[before])
+        weights[season] = round(w, 3)
+        blend_loss.append(_row_log_loss(blend_with_market(pm[here], pk[here], w), yy[here]))
+        blend_mkt.append(loss_mkt[here])
+    out["blend_weight_latest"] = round(fit_blend_weight(pm, pk, yy), 3)
+    out["blend_weight_by_season"] = weights
+    if blend_loss:
+        bl, bm = np.concatenate(blend_loss), np.concatenate(blend_mkt)
+        b_delta, b_z = _paired(bm, bl)
+        out.update(blend_n=int(len(bl)), blend_log_loss=round(float(bl.mean()), 4),
+                   blend_vs_market=round(b_delta, 4), blend_vs_market_z=round(b_z, 2))
+    else:
+        b_delta, b_z = 0.0, 0.0
+        out.update(blend_n=0, blend_vs_market=None, blend_vs_market_z=None)
+
+    # flat stake on Over whenever the model is N points above the market
+    best_over = pd.to_numeric(prices.get(cols["best"][0]), errors="coerce")[rows].to_numpy(dtype=float) \
+        if cols["best"][0] in prices.columns else np.full(n, np.nan)
+    p_close = _two_way_prob(prices[cols["close"][0]], prices[cols["close"][1]])[rows].to_numpy(dtype=float) \
+        if all(c in prices.columns for c in cols["close"]) else np.full(n, np.nan)
+    sweep = []
+    for pp in MARKET_EDGE_PP:
+        pick = (pm - pk >= pp / 100.0) & (best_over > 1.0)
+        k = int(pick.sum())
+        row: Dict = {"edge_pp": pp, "bets": k}
+        if k >= 2:
+            pnl = np.where(yy[pick] == 1, best_over[pick] - 1.0, -1.0)
+            sd = float(pnl.std(ddof=1))
+            row.update(roi=round(float(pnl.mean()), 4),
+                       z=round(float(pnl.mean() / (sd / np.sqrt(k))), 2) if sd > 0 else 0.0)
+            move = (p_close - pk)[pick]
+            move = move[~np.isnan(move)]
+            if len(move):
+                row["close_move_pp"] = round(float(100.0 * move.mean()), 2)
+        sweep.append(row)
+    out["stake_sweep"] = sweep
+    out["verdict"] = "beats_market" if (b_delta > 0 and b_z >= MARKET_Z_BAR) else "no_edge"
+    return out
 
 
 # =============================================================================
@@ -514,16 +689,37 @@ def train_over_under(
             X_no_odds, y_binary, selected, n_splits=5,
             cb_params=best_params,
         )
+        oof = cv_results.pop("_oof")
 
         # Quality gate checks
-        # Gate: 0.693 = must beat naive baseline (0.6931 at 50% base rate).
-        # Previous gate of 0.69 was 0.3% below naive — unreachable with team features.
-        ll_pass = cv_results["overall_log_loss"] < 0.693
+        # The log-loss bar is the naive forecast ON THE SAME ROWS (each fold's
+        # training base rate). It was the constant 0.693 until 2026-12-04, the
+        # naive score of a 50/50 event: the 1.5 line (base rate 0.76, naive
+        # 0.579) passed it at 0.582 while losing to its own base rate.
+        cv_naive_ll = cv_results["overall_naive_log_loss"]
+        ll_pass = cv_results["overall_log_loss"] < cv_naive_ll
         brier_pass = cv_results["overall_brier"] < naive_brier
         cal_pass = cv_results["overall_calibration_gap"] < 0.03
 
+        # --- Step 5b: the market, where the frame has its prices ---
+        price_cols = [c for pair in MARKET_PRICES.get(float(line), {}).values() for c in pair]
+        prices = loader.df.loc[raw_mask, [c for c in price_cols if c in loader.df.columns]].reset_index(drop=True)
+        benchmark = market_benchmark(prices, oof, y_binary, X_no_odds["_season"], line)
+        if benchmark["verdict"] in ("beats_market", "no_edge"):
+            log.info(
+                "MARKET O/U %.1f (n=%d): model ll %.4f vs market %.4f (%+.4f, z %+.2f); "
+                "blend w=%.2f vs market %s (z %s) -> %s",
+                line, benchmark["n"], benchmark["model_log_loss"], benchmark["market_log_loss"],
+                benchmark["model_vs_market"], benchmark["model_vs_market_z"], benchmark["blend_weight_latest"],
+                benchmark.get("blend_vs_market"), benchmark.get("blend_vs_market_z"),
+                benchmark["verdict"].upper().replace("_", " "),
+            )
+        else:
+            log.info("MARKET O/U %.1f: %s (%s)", line, benchmark["verdict"], benchmark.get("note", ""))
+
         log.info("Quality gates:")
-        log.info("  Log-loss  %.4f < 0.693   %s", cv_results["overall_log_loss"], "PASS" if ll_pass else "FAIL")
+        log.info("  Log-loss  %.4f < %.4f  %s  (naive on the same rows)",
+                 cv_results["overall_log_loss"], cv_naive_ll, "PASS" if ll_pass else "FAIL")
         log.info("  Brier     %.4f < %.4f  %s", cv_results["overall_brier"], naive_brier, "PASS" if brier_pass else "FAIL")
         log.info("  Cal gap   %.4f < 0.03    %s", cv_results["overall_calibration_gap"], "PASS" if cal_pass else "FAIL")
 
@@ -630,6 +826,7 @@ def train_over_under(
                 "calibration_pass": bool(cal_pass),
             },
             "promotion": promotion,
+            "market_benchmark": benchmark,
             "tuned_params": {k: round(v, 4) if isinstance(v, float) else v
                             for k, v in (best_params or {}).items()
                             if k not in ("verbose", "random_seed", "loss_function")},
@@ -653,6 +850,7 @@ def train_over_under(
             "dry_run": dry_run,
             "promotion_reason": reason,
             "holdout": promotion["holdout"],
+            "market_benchmark": benchmark,
             "paths": paths,
         }
 
@@ -670,7 +868,15 @@ def train_over_under(
         print(f"    Brier:       {cv['overall_brier']:.4f}")
         print(f"    Accuracy:    {cv['overall_accuracy']:.4f}")
         print(f"    Cal gap:     {cv['overall_calibration_gap']:.4f}")
+        print(f"    Naive:       {cv['overall_naive_log_loss']:.4f}  (base rate, same rows)")
         print(f"  Quality gates: {'ALL PASS' if info['quality_gates_passed'] else 'SOME FAILED'}")
+        mb = info["market_benchmark"]
+        if mb["verdict"] in ("beats_market", "no_edge"):
+            print(f"  Market:        {mb['verdict'].upper().replace('_', ' ')} — model {mb['model_log_loss']:.4f} vs "
+                  f"market {mb['market_log_loss']:.4f} on {mb['n']} priced matches; "
+                  f"blend weight {mb['blend_weight_latest']:.2f}")
+        else:
+            print(f"  Market:        {mb['verdict']} ({mb.get('note', '')})")
         print(f"  Promotion:     {'PROMOTED' if info['promoted'] else 'REFUSED — latest untouched'}")
         print(f"                 {info['promotion_reason']}")
 

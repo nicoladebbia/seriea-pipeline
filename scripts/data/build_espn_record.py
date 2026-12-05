@@ -45,6 +45,7 @@ from typing import Any
 import pandas as pd
 
 from config.settings import DATA_DIR, atomic_write_json, atomic_write_parquet, season_file_suffix
+from config.team_names import TEAM_NAME_MAP
 from scraper.espn_archive import ARCHIVE_DIR, athlete_path, read_gz, summary_path
 from scripts.data import espn_record as er
 
@@ -531,20 +532,35 @@ def player_directory(players: pd.DataFrame, lineups: pd.DataFrame, root: Path | 
 # ---------------------------------------------------------------------------
 
 
-def update_matches(index: pd.DataFrame, shots_ready: bool, path: Path | None = None) -> dict[str, int]:
-    """Fill ``matches.parquet`` from the index: NaN cells only, new rows for unpublished matches."""
+def update_matches(index: pd.DataFrame, shots_ready: bool, path: Path | None = None) -> dict[str, Any]:
+    """Fill ``matches.parquet`` from the index: NaN cells only, new rows for unpublished matches.
+
+    A match with no row is appended only when both club names are canonical
+    (a value of ``TEAM_NAME_MAP``). An unknown spelling is not a new match, it
+    is a known match under a name the normaliser has never seen: ESPN's "Chievo
+    Verona" added 27 duplicate fixtures next to football-data's "Chievo" rows
+    on 2026-12-04. Such rows are counted in ``unmatched`` and named in
+    ``unknown_teams`` so the spelling gets added to ``config/team_names.py``.
+    """
     path = path or MATCHES_PATH
-    report = {"filled_cells": 0, "new_rows": 0, "unmatched": 0}
+    report: dict[str, Any] = {"filled_cells": 0, "new_rows": 0, "unmatched": 0}
     if index.empty or not path.exists():
         return report
     matches = pd.read_parquet(path)
     key_cols = ["season", "home_team", "away_team"]
     lookup = {tuple(k): i for i, k in zip(matches.index, matches[key_cols].itertuples(index=False), strict=True)}
+    canonical = set(TEAM_NAME_MAP.values())
+    unknown: set[str] = set()
     new_rows: list[dict[str, Any]] = []
     for row in index.itertuples(index=False):
         key = (row.season, row.home_team, row.away_team)
         pos = lookup.get(key)
         if pos is None:
+            strangers = {str(t) for t in (row.home_team, row.away_team) if t not in canonical}
+            if strangers:
+                unknown |= strangers
+                report["unmatched"] += 1
+                continue
             new_rows.append(_new_match_row(row, matches.columns))
             continue
         for side in ("home", "away"):
@@ -566,6 +582,13 @@ def update_matches(index: pd.DataFrame, shots_ready: bool, path: Path | None = N
         matches = pd.concat([matches, pd.DataFrame(new_rows)], ignore_index=True)
         matches = matches.sort_values(["match_date", "match_id"]).reset_index(drop=True)
         report["new_rows"] = len(new_rows)
+    if unknown:
+        report["unknown_teams"] = sorted(unknown)
+        log.error(
+            "%d ESPN match(es) NOT added to %s: club name(s) %s are not canonical. Add the spelling to "
+            "config/team_names.py and rebuild with --full.",
+            report["unmatched"], path.name, sorted(unknown),
+        )
     atomic_write_parquet(path, matches)
     return report
 

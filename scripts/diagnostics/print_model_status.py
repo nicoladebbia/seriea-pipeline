@@ -81,7 +81,27 @@ def ou_line_status(meta: dict) -> dict:
             if promo else None
         ),
         "legacy_gates": meta.get("quality_gates") or {},
+        # the trainer's score against the price of the day (train_over_under.market_benchmark)
+        "market": meta.get("market_benchmark"),
     }
+
+
+def market_line(market: dict | None) -> str:
+    """One sentence for the O/U line's standing against the pre-match market."""
+    if not market:
+        return "not measured (metadata predates the market benchmark: retrain to get it)"
+    verdict = market.get("verdict")
+    if verdict == "no_prices":
+        return "cannot be measured: no price history for this line in the feature frame"
+    if verdict == "insufficient":
+        return f"not enough priced matches ({market.get('n', 0)})"
+    head = "BEATS THE MARKET" if verdict == "beats_market" else "NO EDGE OVER THE MARKET"
+    z = market.get("blend_vs_market_z")
+    blend = (f"; shrunk to the market (w {market.get('blend_weight_latest')}) "
+             f"{market.get('blend_vs_market'):+.4f}, z {z:+.2f}" if isinstance(z, int | float) else "")
+    return (f"{head} — model ll {market.get('model_log_loss')} vs market {market.get('market_log_loss')} "
+            f"on {market.get('n')} priced matches ({market.get('model_vs_market'):+.4f}, "
+            f"z {market.get('model_vs_market_z'):+.2f}){blend}")
 
 
 def journal_edge(journal: dict, prefix: str = "O/U", now: datetime | None = None) -> dict:
@@ -171,6 +191,12 @@ def render_ou(lines: list[dict], edge: dict | None, markets: list[str] | None) -
         o.append(f"    Walk-forward CV: ll {_f(c['log_loss'])} (naive {_f(c['naive_log_loss'])})"
                  f"  brier {_f(c['brier'])} (naive {_f(c['naive_brier'])})"
                  f"  cal gap {_f(c['calibration_gap'])}{acc}")
+        o.append(f"    vs market  : {market_line(s.get('market'))}")
+        for row in (s.get("market") or {}).get("stake_sweep") or []:
+            if row.get("bets", 0) >= 2:
+                move = f", close moved {row['close_move_pp']:+.2f}pp" if "close_move_pp" in row else ""
+                o.append(f"                 Over when model >= market + {row['edge_pp']}pp: "
+                         f"{row['bets']} bets, ROI {row['roi']:+.1%} (z {row['z']:+.2f}){move}")
         p = s["promotion"]
         if p:
             o.append(f"    Promotion  : {'PROMOTED' if p['promoted'] else 'REFUSED'} "

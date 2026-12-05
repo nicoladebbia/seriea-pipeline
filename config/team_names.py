@@ -79,6 +79,7 @@ SERIE_A_NAMES: dict[str, str] = {
     "Chievo": "Chievo",
     "ChievoVerona": "Chievo",
     "AC ChievoVerona": "Chievo",
+    "Chievo Verona": "Chievo",  # ESPN
     # Older Serie A teams (2005-2017)
     "Catania": "Catania",
     "Calcio Catania": "Catania",
