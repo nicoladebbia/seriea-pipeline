@@ -4,46 +4,28 @@
 These tests verify that betting calculations are ACTUALLY CORRECT,
 not just that they execute.
 
-Run with: python tests/test_betting_logic.py
 """
 
 import sys
 from pathlib import Path
 
+import pytest
+
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 import json
-from datetime import datetime
 
 
 class Results:
-    def __init__(self):
-        self.passed = 0
-        self.failed = 0
-        self.errors = []
+    """What a check in this file reports. A failed one fails the test: until
+    2026-12-05 it was printed and counted, and the test passed."""
 
-    def add_pass(self, test_name: str, details: str = ""):
-        self.passed += 1
-        print(f"  [PASS] {test_name}")
-        if details:
-            print(f"         {details}")
+    def add_pass(self, test_name: str, details: str = "") -> None:
+        print(f"  [PASS] {test_name}" + (f": {details}" if details else ""))
 
-    def add_fail(self, test_name: str, error: str):
-        self.failed += 1
-        self.errors.append((test_name, error))
-        print(f"  [FAIL] {test_name}")
-        print(f"         {error}")
-
-    def summary(self):
-        total = self.passed + self.failed
-        print(f"\n{'=' * 70}")
-        print(f"BETTING LOGIC RESULTS: {self.passed}/{total} tests passed")
-        if self.errors:
-            print(f"\nFailed tests:")
-            for name, error in self.errors:
-                print(f"  - {name}: {error}")
-        return self.failed == 0
+    def add_fail(self, test_name: str, error: str = "") -> None:
+        pytest.fail(f"{test_name}: {error}")
 
 
 results = Results()
@@ -235,6 +217,8 @@ def test_bet_recommendations_have_positive_value():
     print("\n=== Testing Bet Recommendations Value ===")
 
     data_dir = PROJECT_ROOT / "data" / "upcoming"
+    if not any((data_dir / name).exists() for name in ("over_under_bets.json", "handicap_bets.json")):
+        pytest.skip("no recommendation file on disk (the pipeline has not run in this checkout)")
 
     # Check over/under bets
     ou_path = data_dir / "over_under_bets.json"
@@ -260,8 +244,6 @@ def test_bet_recommendations_have_positive_value():
         else:
             results.add_fail("O/U recommendations have positive value",
                            f"Negative EV bets: {negative_bets[:3]}")
-    else:
-        results.add_fail("O/U bets file", "over_under_bets.json not found")
 
     # Check handicap bets
     hc_path = data_dir / "handicap_bets.json"
@@ -284,8 +266,6 @@ def test_bet_recommendations_have_positive_value():
         else:
             results.add_fail("Handicap recommendations have positive value",
                            f"Found bets with <= 0 value")
-    else:
-        results.add_fail("Handicap bets file", "handicap_bets.json not found")
 
 
 def test_stake_sizing_is_reasonable():
@@ -428,27 +408,6 @@ def test_scan_evaluates_home_and_respects_config_enabled_flags():
     assert ou_value[0]["enabled"] is True
 
 
-def main():
-    print("=" * 70)
-    print("BETTING LOGIC VALIDATION TESTS")
-    print(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print("=" * 70)
-    print("\nThese tests verify betting calculations are CORRECT.")
-
-    test_kelly_criterion_calculation()
-    test_value_detection()
-    test_italian_market_handicap_conversion()
-    test_italian_market_ou_conversion()
-    test_bet_recommendations_have_positive_value()
-    test_stake_sizing_is_reasonable()
-    test_odds_implied_probability_calculation()
-
-    success = results.summary()
-    return 0 if success else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
 
 
 def _alt_line_odds(match, with_sharp_books=True):

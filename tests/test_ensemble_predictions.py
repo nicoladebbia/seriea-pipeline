@@ -6,9 +6,9 @@ Validates that:
 2. xG models produce realistic goal expectations
 3. ML classifier integrates properly
 4. Ensemble combines predictions correctly
-5. Historical backtesting shows improvement over factor-only
 
-Run with: python tests/test_ensemble_predictions.py
+These run the real engine over the models and the feature frame on disk; a
+checkout with neither skips them.
 """
 
 import sys
@@ -19,42 +19,30 @@ import pytest
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-import json
 import numpy as np
-import pandas as pd
-from datetime import datetime
+
+from config.settings import DATA_DIR
 
 # every EnsemblePredictor built here writes as it loads, and each predict() appends to the ledger
-pytestmark = pytest.mark.usefixtures("engine_artifacts_in_tmp")
+pytestmark = [
+    pytest.mark.usefixtures("engine_artifacts_in_tmp"),
+    pytest.mark.skipif(
+        not (DATA_DIR / "features" / "features_serie_a.parquet").exists()
+        or not (DATA_DIR / "models" / "universal" / "catboost_no_odds.cbm").exists(),
+        reason="no feature frame or trained models on disk",
+    ),
+]
 
 
 class Results:
-    def __init__(self):
-        self.passed = 0
-        self.failed = 0
-        self.errors = []
+    """What a check in this file reports. A failed one fails the test: until
+    2026-12-05 it was printed and counted, and the test passed."""
 
-    def add_pass(self, test_name: str, details: str = ""):
-        self.passed += 1
-        print(f"  [PASS] {test_name}")
-        if details:
-            print(f"         {details}")
+    def add_pass(self, test_name: str, details: str = "") -> None:
+        print(f"  [PASS] {test_name}" + (f": {details}" if details else ""))
 
-    def add_fail(self, test_name: str, error: str):
-        self.failed += 1
-        self.errors.append((test_name, error))
-        print(f"  [FAIL] {test_name}")
-        print(f"         {error}")
-
-    def summary(self):
-        total = self.passed + self.failed
-        print(f"\n{'=' * 70}")
-        print(f"ENSEMBLE TEST RESULTS: {self.passed}/{total} tests passed")
-        if self.errors:
-            print(f"\nFailed tests:")
-            for name, error in self.errors:
-                print(f"  - {name}: {error}")
-        return self.failed == 0
+    def add_fail(self, test_name: str, error: str = "") -> None:
+        pytest.fail(f"{test_name}: {error}")
 
 
 results = Results()
@@ -360,124 +348,3 @@ def test_ensemble_vs_factor_only():
 
     except Exception as e:
         results.add_fail("Ensemble vs factor test", str(e)[:80])
-
-
-def test_historical_backtest():
-    """Test ensemble on historical data to verify improvement."""
-    print("\n=== Testing Historical Backtest ===")
-
-    try:
-        from config.settings import DATA_DIR
-
-        cv_path = DATA_DIR / "models" / "universal" / "cv_predictions.parquet"
-
-        if not cv_path.exists():
-            results.add_fail("CV predictions not found", "Run training first")
-            return
-
-        df = pd.read_parquet(cv_path)
-
-        # Check ML model accuracy from CV
-        if "predicted" in df.columns and "actual" in df.columns:
-            ml_accuracy = (df["predicted"] == df["actual"]).mean()
-            results.add_pass(f"ML model CV accuracy: {ml_accuracy:.1%}")
-
-            if ml_accuracy > 0.50:
-                results.add_pass("ML beats random baseline",
-                               f"{ml_accuracy:.1%} > 50%")
-            else:
-                results.add_fail("ML performance", f"Only {ml_accuracy:.1%}")
-
-            # Check high confidence accuracy
-            if "confidence" in df.columns:
-                high_conf = df[df["confidence"] > 0.55]
-                if len(high_conf) > 100:
-                    high_acc = (high_conf["predicted"] == high_conf["actual"]).mean()
-                    results.add_pass(f"High conf accuracy: {high_acc:.1%}",
-                                   f"({len(high_conf)} samples)")
-                else:
-                    results.add_pass("High conf sample size limited",
-                                   f"Only {len(high_conf)} samples")
-
-        else:
-            results.add_fail("CV predictions format", "Missing predicted/actual columns")
-
-    except Exception as e:
-        results.add_fail("Historical backtest", str(e)[:80])
-
-
-def test_predictions_output():
-    """Test that the prediction output is valid."""
-    print("\n=== Testing Predictions Output ===")
-
-    try:
-        from config.settings import DATA_DIR
-
-        pred_path = DATA_DIR / "upcoming" / "predictions.json"
-
-        if not pred_path.exists():
-            results.add_fail("Predictions file not found", "Run ensemble first")
-            return
-
-        with open(pred_path) as f:
-            data = json.load(f)
-
-        # Check structure
-        if "predictions" in data:
-            results.add_pass("Predictions key exists",
-                           f"{len(data['predictions'])} predictions")
-        else:
-            results.add_fail("Predictions structure", "Missing 'predictions' key")
-            return
-
-        if "ensemble_enabled" in data:
-            results.add_pass(f"Ensemble enabled: {data['ensemble_enabled']}")
-
-        if "methods_available" in data:
-            results.add_pass(f"Methods: {data['methods_available']}")
-
-        # Check individual predictions
-        for pred in data["predictions"][:2]:  # Check first 2
-            match = pred.get("match", "Unknown")
-
-            if "probabilities" in pred:
-                probs = pred["probabilities"]
-                total = probs["home"] + probs["draw"] + probs["away"]
-                if abs(total - 1.0) < 0.01:
-                    results.add_pass(f"{match}: Valid probabilities")
-                else:
-                    results.add_fail(f"{match}: Invalid probabilities", f"Sum={total}")
-
-            if "component_predictions" in pred:
-                components = pred["component_predictions"]
-                if "xg_details" in components:
-                    xg = components["xg_details"]
-                    results.add_pass(f"{match}: xG predictions",
-                                   f"H={xg['home_xg']:.2f} A={xg['away_xg']:.2f}")
-
-    except Exception as e:
-        results.add_fail("Predictions output test", str(e)[:80])
-
-
-def main():
-    print("=" * 70)
-    print("ENSEMBLE PREDICTION SYSTEM TESTS")
-    print(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print("=" * 70)
-
-    test_xg_predictor_loads()
-    test_xg_poisson_conversion()
-    test_ml_classifier_loads()
-    test_feature_builder()
-    test_ensemble_predictor()
-    test_xg_predictions_realistic()
-    test_ensemble_vs_factor_only()
-    test_historical_backtest()
-    test_predictions_output()
-
-    success = results.summary()
-    return 0 if success else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

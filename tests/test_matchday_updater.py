@@ -49,6 +49,8 @@ def isolated(tmp_path, monkeypatch):
     """
     p = tmp_path / "matches.parquet"
     monkeypatch.setattr(mu, "MATCHES_PARQUET", p)
+    # a new row with no referee asks ESPN who it was; the tests of that path put their own answer here
+    monkeypatch.setattr(mu, "_referee_from_espn", lambda *args, **kwargs: None)
     return p
 
 

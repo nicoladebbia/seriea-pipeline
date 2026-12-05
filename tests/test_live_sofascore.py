@@ -257,6 +257,8 @@ def test_unresolvable_matches_are_omitted_not_blanked(monkeypatch):
     """live_monitor overwrites live_events only for keys present in the result,
     so omitting a match preserves its last good data instead of wiping it."""
     monkeypatch.setattr("scripts.data.live_sofascore.get_sofascore_match_ids", lambda t: {})
+    # the second source has nothing either (unstubbed, this asked ESPN's live scoreboard)
+    monkeypatch.setattr("scripts.data.live_sofascore._espn_fallback", lambda mk: None)
     assert fetch_live_data_for_matches(["Milan vs Como"]) == {}
 
 

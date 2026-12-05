@@ -7,46 +7,27 @@ These tests verify the system handles:
 3. API failures with recovery
 4. Extreme values correctly
 
-Run with: python tests/test_edge_cases.py
 """
 
 import sys
 from pathlib import Path
 
+import pytest
+
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-import json
-from datetime import datetime
 
 
 class Results:
-    def __init__(self):
-        self.passed = 0
-        self.failed = 0
-        self.errors = []
+    """What a check in this file reports. A failed one fails the test: until
+    2026-12-05 it was printed and counted, and the test passed."""
 
-    def add_pass(self, test_name: str, details: str = ""):
-        self.passed += 1
-        print(f"  [PASS] {test_name}")
-        if details:
-            print(f"         {details}")
+    def add_pass(self, test_name: str, details: str = "") -> None:
+        print(f"  [PASS] {test_name}" + (f": {details}" if details else ""))
 
-    def add_fail(self, test_name: str, error: str):
-        self.failed += 1
-        self.errors.append((test_name, error))
-        print(f"  [FAIL] {test_name}")
-        print(f"         {error}")
-
-    def summary(self):
-        total = self.passed + self.failed
-        print(f"\n{'=' * 70}")
-        print(f"EDGE CASE RESULTS: {self.passed}/{total} tests passed")
-        if self.errors:
-            print(f"\nFailed tests:")
-            for name, error in self.errors:
-                print(f"  - {name}: {error}")
-        return self.failed == 0
+    def add_fail(self, test_name: str, error: str = "") -> None:
+        pytest.fail(f"{test_name}: {error}")
 
 
 results = Results()
@@ -413,28 +394,3 @@ def test_kelly_edge_cases():
         results.add_fail("Odds 1.0 returns 0 stake", f"Got: {stake}")
 
 
-def main():
-    print("=" * 70)
-    print("EDGE CASE VALIDATION TESTS")
-    print(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print("=" * 70)
-    print("\nThese tests verify error handling and graceful degradation.")
-
-    test_validate_match_data()
-    test_validate_probabilities()
-    test_validate_odds()
-    test_validate_predictions()
-    test_health_check()
-    test_feature_availability()
-    test_safe_load_matches()
-    test_safe_load_predictions()
-    test_extreme_values()
-    test_weather_missing_data()
-    test_kelly_edge_cases()
-
-    success = results.summary()
-    return 0 if success else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

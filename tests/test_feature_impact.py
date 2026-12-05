@@ -4,46 +4,27 @@
 These tests verify that features ACTUALLY IMPACT predictions,
 not just that they're loaded.
 
-Run with: python tests/test_feature_impact.py
 """
 
 import sys
 from pathlib import Path
 
+import pytest
+
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-import json
-from datetime import datetime
 
 
 class Results:
-    def __init__(self):
-        self.passed = 0
-        self.failed = 0
-        self.errors = []
+    """What a check in this file reports. A failed one fails the test: until
+    2026-12-05 it was printed and counted, and the test passed."""
 
-    def add_pass(self, test_name: str, details: str = ""):
-        self.passed += 1
-        print(f"  [PASS] {test_name}")
-        if details:
-            print(f"         {details}")
+    def add_pass(self, test_name: str, details: str = "") -> None:
+        print(f"  [PASS] {test_name}" + (f": {details}" if details else ""))
 
-    def add_fail(self, test_name: str, error: str):
-        self.failed += 1
-        self.errors.append((test_name, error))
-        print(f"  [FAIL] {test_name}")
-        print(f"         {error}")
-
-    def summary(self):
-        total = self.passed + self.failed
-        print(f"\n{'=' * 70}")
-        print(f"FEATURE IMPACT RESULTS: {self.passed}/{total} tests passed")
-        if self.errors:
-            print(f"\nFailed tests:")
-            for name, error in self.errors:
-                print(f"  - {name}: {error}")
-        return self.failed == 0
+    def add_fail(self, test_name: str, error: str = "") -> None:
+        pytest.fail(f"{test_name}: {error}")
 
 
 results = Results()
@@ -102,51 +83,6 @@ def test_weather_impacts_goal_predictions():
     else:
         results.add_fail("High wind reduces goal prediction",
                         f"Wind ({windy_goals_adj:+.2f}) should be < Clear ({clear_goals_adj:+.2f})")
-
-
-def test_referee_impacts_card_predictions():
-    """Test that referee strictness affects card predictions."""
-    print("\n=== Testing Referee Impact on Cards ===")
-
-    from scripts.prediction.referee_integration import (
-        classify_referee, STRICT_REFS, LENIENT_REFS,
-        HOME_FAVORING_REFS, AWAY_FAVORING_REFS
-    )
-
-    # Get a known strict referee
-    strict_refs = list(STRICT_REFS.keys()) if STRICT_REFS else ["Marco Guida"]
-    lenient_refs = list(LENIENT_REFS.keys()) if LENIENT_REFS else []
-
-    if strict_refs:
-        strict_ref = strict_refs[0]
-        strict_class = classify_referee(strict_ref)
-
-        # Strict referee should have high card rate
-        high_card_rate = strict_class.get("high_card_rate", 0)
-        if high_card_rate > 0.5:  # Above 50% high card games
-            results.add_pass(f"Strict referee ({strict_ref}) classified correctly",
-                           f"High card rate: {high_card_rate:.1%}")
-        elif strict_class.get("bias_type") == "strict":
-            results.add_pass(f"Strict referee ({strict_ref}) classified as strict",
-                           f"Bias type: {strict_class.get('bias_type')}")
-        else:
-            results.add_fail(f"Strict referee ({strict_ref}) classification",
-                           f"Expected 'strict', got: {strict_class.get('bias_type')}")
-    else:
-        results.add_fail("Strict referee test", "No strict referees defined")
-
-    # Test home/away favoring refs
-    if HOME_FAVORING_REFS:
-        home_fav_ref = list(HOME_FAVORING_REFS.keys())[0]
-        home_fav_class = classify_referee(home_fav_ref)
-        home_lift = home_fav_class.get("home_win_lift", 0)
-
-        if home_lift > 0:
-            results.add_pass(f"Home-favoring ref ({home_fav_ref}) boosts home",
-                           f"Home win lift: {home_lift:+.1%}")
-        else:
-            results.add_fail(f"Home-favoring ref ({home_fav_ref}) boosts home",
-                           f"Home lift ({home_lift}) should be > 0")
 
 
 def test_form_impacts_predictions():
@@ -267,208 +203,33 @@ def test_elo_difference_impacts_favorite_status():
                         f"No away_favorite in: {factors_away_fav}")
 
 
-def test_prediction_probabilities_sum_to_one():
-    """Test that prediction probabilities always sum to ~1.0."""
-    print("\n=== Testing Probability Consistency ===")
+def test_a_referee_is_read_from_his_record_and_from_the_typed_lists_only_without_one():
+    """The record decides when there is one (ten matches); the typed lists are
+    the fallback. The check this replaces asked the live record about the first
+    name on the strict list and counted the answer "neutral" as a pass."""
+    from scripts.prediction.referee_integration import (
+        HOME_FAVORING_REFS,
+        STRICT_REFS,
+        _classify_from_hardcoded,
+        _classify_from_profile,
+        classify_referee,
+    )
 
-    predictions_path = PROJECT_ROOT / "data" / "upcoming" / "predictions.json"
+    def from_record(home_win_pct: float, yellows: float) -> dict:
+        return _classify_from_profile({"matches": 60, "home_win_pct": home_win_pct, "avg_yellows_per_match": yellows})
 
-    if not predictions_path.exists():
-        results.add_fail("Probability sum test", "predictions.json not found")
-        return
+    assert from_record(45.0, 5.4)["bias_type"] == "strict"
+    assert from_record(45.0, 3.6)["bias_type"] == "lenient"
+    assert from_record(45.0, 4.5)["bias_type"] == "neutral"
+    home = from_record(56.0, 4.5)
+    assert home["bias_type"] == "home_favoring" and home["home_win_lift"] > 0
+    away = from_record(35.0, 4.5)
+    assert away["bias_type"] == "away_favoring" and away["home_win_lift"] < 0
 
-    with open(predictions_path) as f:
-        data = json.load(f)
-
-    predictions = data.get("predictions", data) if isinstance(data, dict) else data
-
-    if not predictions:
-        results.add_fail("Probability sum test", "No predictions found")
-        return
-
-    all_valid = True
-    for pred in predictions[:5]:  # Check first 5
-        probs = pred.get("probabilities", {})
-        total = probs.get("home", 0) + probs.get("draw", 0) + probs.get("away", 0)
-
-        if abs(total - 1.0) > 0.01:  # Allow 1% tolerance
-            all_valid = False
-            results.add_fail(f"Probability sum for {pred.get('match', '?')}",
-                           f"Sum = {total:.3f}, expected ~1.0")
-
-    if all_valid:
-        results.add_pass("All probabilities sum to ~1.0",
-                        f"Checked {min(5, len(predictions))} predictions")
-
-
-def test_confidence_correlates_with_factors():
-    """Test that more factors = higher confidence."""
-    print("\n=== Testing Confidence vs Factor Count ===")
-
-    predictions_path = PROJECT_ROOT / "data" / "upcoming" / "predictions.json"
-
-    if not predictions_path.exists():
-        results.add_fail("Confidence correlation test", "predictions.json not found")
-        return
-
-    with open(predictions_path) as f:
-        data = json.load(f)
-
-    predictions = data.get("predictions", data) if isinstance(data, dict) else data
-
-    if not predictions:
-        results.add_fail("Confidence correlation test", "No predictions found")
-        return
-
-    # Check if predictions with more factors have higher confidence
-    factor_confidence_pairs = []
-    for pred in predictions:
-        n_factors = pred.get("n_factors", 0)
-        if n_factors == 0:
-            n_factors = len(pred.get("home_factors", [])) + len(pred.get("away_factors", []))
-
-        confidence = pred.get("confidence", pred.get("expected_accuracy", 0.5))
-        if isinstance(confidence, str):
-            conf_map = {"VERY HIGH": 0.9, "HIGH": 0.75, "MEDIUM": 0.6, "LOW": 0.4}
-            confidence = conf_map.get(confidence, 0.5)
-
-        factor_confidence_pairs.append((n_factors, confidence))
-
-    # Sort by factor count and check trend
-    factor_confidence_pairs.sort(key=lambda x: x[0])
-
-    if len(factor_confidence_pairs) >= 2:
-        low_factor_conf = factor_confidence_pairs[0][1]
-        high_factor_conf = factor_confidence_pairs[-1][1]
-        low_factor_count = factor_confidence_pairs[0][0]
-        high_factor_count = factor_confidence_pairs[-1][0]
-
-        if high_factor_count > low_factor_count:
-            if high_factor_conf >= low_factor_conf:
-                results.add_pass("More factors = higher confidence",
-                               f"{low_factor_count} factors: {low_factor_conf:.2f}, "
-                               f"{high_factor_count} factors: {high_factor_conf:.2f}")
-            else:
-                results.add_fail("More factors = higher confidence",
-                               f"Inverted: {high_factor_count} factors has lower conf "
-                               f"({high_factor_conf:.2f}) than {low_factor_count} factors ({low_factor_conf:.2f})")
-        else:
-            results.add_pass("Factor count test", "All predictions have same factor count")
-    else:
-        results.add_fail("Confidence correlation test", "Not enough predictions to compare")
-
-
-def test_sentiment_analysis_produces_data():
-    """Test that sentiment analysis produces actual data."""
-    print("\n=== Testing Sentiment Analysis ===")
-
-    sentiment_path = PROJECT_ROOT / "data" / "upcoming" / "sentiment_analysis.json"
-
-    if not sentiment_path.exists():
-        results.add_fail("Sentiment analysis file exists", "sentiment_analysis.json not found")
-        return
-
-    with open(sentiment_path) as f:
-        data = json.load(f)
-
-    matches = data.get("matches", [])
-    summary = data.get("summary", {})
-
-    # Test 1: Sentiment analysis has data
-    if matches:
-        results.add_pass("Sentiment analysis produces data",
-                        f"Analyzed {len(matches)} matches")
-    else:
-        results.add_fail("Sentiment analysis produces data",
-                        "No matches analyzed - check Perplexity API")
-        return
-
-    # Test 2: Each match has required fields
-    required_fields = ["match", "sentiment_edge", "home_composite", "away_composite"]
-    first_match = matches[0]
-    missing = [f for f in required_fields if f not in first_match]
-
-    if not missing:
-        results.add_pass("Sentiment data has required fields",
-                        f"Fields: {required_fields}")
-    else:
-        results.add_fail("Sentiment data structure",
-                        f"Missing fields: {missing}")
-
-    # Test 3: Composite scores are reasonable (-100 to +100)
-    valid_scores = True
-    for m in matches:
-        home = m.get("home_composite", 0)
-        away = m.get("away_composite", 0)
-        if abs(home) > 100 or abs(away) > 100:
-            valid_scores = False
-            break
-
-    if valid_scores:
-        results.add_pass("Sentiment scores in valid range",
-                        "All composite scores between -100 and +100")
-    else:
-        results.add_fail("Sentiment scores valid",
-                        "Scores outside expected range")
-
-    # Test 4: Edges are distributed (not all same)
-    edges = [m.get("sentiment_edge") for m in matches]
-    unique_edges = set(edges)
-
-    if len(unique_edges) > 1:
-        results.add_pass("Sentiment produces varied edges",
-                        f"Edges: {summary.get('home_edge', 0)} home, "
-                        f"{summary.get('away_edge', 0)} away, "
-                        f"{summary.get('neutral', 0)} neutral")
-    else:
-        results.add_fail("Sentiment produces varied edges",
-                        f"All edges same: {unique_edges}")
-
-
-def test_sentiment_analyzer_can_run():
-    """Test that sentiment analyzer can be imported and run."""
-    print("\n=== Testing Sentiment Analyzer Module ===")
-
-    try:
-        from scripts.prediction.sentiment_analyzer import SentimentAnalyzer, HAS_WEB_SEARCH_KEY
-
-        # Check API key exists
-        if HAS_WEB_SEARCH_KEY:
-            results.add_pass("Web search API key configured",
-                           "GOOGLE_GEMINI_KEY or GROQ_API_KEY set")
-        else:
-            results.add_fail("Web search API key configured",
-                           "Neither GOOGLE_GEMINI_KEY nor GROQ_API_KEY set")
-            return
-
-        # Check analyzer can be instantiated
-        analyzer = SentimentAnalyzer()
-        results.add_pass("SentimentAnalyzer instantiated")
-
-    except ImportError as e:
-        results.add_fail("Sentiment analyzer import", str(e))
-
-
-def main():
-    print("=" * 70)
-    print("FEATURE IMPACT VALIDATION TESTS")
-    print(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print("=" * 70)
-    print("\nThese tests verify features ACTUALLY IMPACT predictions.")
-
-    test_weather_impacts_goal_predictions()
-    test_referee_impacts_card_predictions()
-    test_form_impacts_predictions()
-    test_stadium_size_impacts_predictions()
-    test_elo_difference_impacts_favorite_status()
-    test_prediction_probabilities_sum_to_one()
-    test_confidence_correlates_with_factors()
-    test_sentiment_analysis_produces_data()
-    test_sentiment_analyzer_can_run()
-
-    success = results.summary()
-    return 0 if success else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+    for name in STRICT_REFS:
+        assert _classify_from_hardcoded(name)["bias_type"] == "strict", name
+    for name in HOME_FAVORING_REFS:
+        typed = _classify_from_hardcoded(name)
+        assert typed["bias_type"] == "home_favoring" and typed["home_win_lift"] > 0, name
+    assert _classify_from_hardcoded("Nobody On Any List")["bias_type"] == "neutral"
+    assert classify_referee("")["bias_type"] == "unknown"

@@ -7,9 +7,9 @@ import sys
 import time
 from pathlib import Path
 
-import pytest
 import numpy as np
 import pandas as pd
+import pytest
 
 # Ensure project root is importable
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -25,6 +25,7 @@ os.environ.setdefault("NOTIFY_DISABLED", "1")
 # ---------------------------------------------------------------------------
 # Markers registration
 # ---------------------------------------------------------------------------
+
 
 def pytest_configure(config):
     """Register custom markers."""
@@ -161,8 +162,7 @@ def launchd_jobs_share(root, agents_dir=None) -> bool:
 class RealTreeGuard:
     """Who wrote under `root`/data or `root`/logs since the last check()."""
 
-    def __init__(self, root, *, scan: bool = True, scan_budget_s: float = SCAN_BUDGET_S,
-                 clock=time.perf_counter):
+    def __init__(self, root, *, scan: bool = True, scan_budget_s: float = SCAN_BUDGET_S, clock=time.perf_counter):
         self.root = os.path.abspath(root)
         # data/ and logs/ as the code spells them (root/data): the cheap test...
         self._dirs = {os.path.join(self.root, name): name for name in ("data", "logs")}
@@ -193,7 +193,8 @@ class RealTreeGuard:
         if self.armed:
             self._blocked.setdefault(path, _repo_callers())
             raise PermissionError(
-                errno.EACCES, "tests may not write the repo's real data/ or logs/ (tests/conftest.py)", path)
+                errno.EACCES, "tests may not write the repo's real data/ or logs/ (tests/conftest.py)", path
+            )
         if path not in self._seen:
             self._seen[path] = (os.path.lexists(path), _repo_callers())
 
@@ -207,13 +208,13 @@ class RealTreeGuard:
         for base, spelled in self._real_dirs.items():
             if folded == base or folded.startswith(base + os.sep):
                 kept_case = resolved if len(resolved) == len(folded) else folded
-                return spelled + kept_case[len(base):]
+                return spelled + kept_case[len(base) :]
         return None
 
     def _rel(self, path: str) -> str:
         for base, name in self._dirs.items():
             if path == base or path.startswith(base + os.sep):
-                return name + path[len(base):]
+                return name + path[len(base) :]
         return os.path.relpath(path, self.root)
 
     def check(self, nodeid: str | None = None, *, last: bool = False) -> list[str]:
@@ -246,10 +247,14 @@ class RealTreeGuard:
         window, self._window, self._told, self._snap = self._window, [], set(), now
         if not changes:
             return []
-        lines = [f"{verb:<9} {self._rel(path)}  [on disk only: a subprocess, a native writer, or another process]"
-                 for path, verb in sorted(changes.items())]
+        lines = [
+            f"{verb:<9} {self._rel(path)}  [on disk only: a subprocess, a native writer, or another process]"
+            for path, verb in sorted(changes.items())
+        ]
         if len(window) > 1:
-            lines.append(f"the scan covers {len(window)} tests on a tree this size; it was one of: " + ", ".join(window))
+            lines.append(
+                f"the scan covers {len(window)} tests on a tree this size; it was one of: " + ", ".join(window)
+            )
         return lines
 
 
@@ -260,7 +265,7 @@ def _repo_callers(limit: int = 4) -> str:
     while frame is not None and len(chain) < limit:
         filename = frame.f_code.co_filename
         if filename.startswith(_CODE_PREFIX) and filename != __file__ and "site-packages" not in filename:
-            chain.append(f"{frame.f_code.co_name} ({filename[len(_CODE_PREFIX):]}:{frame.f_lineno})")
+            chain.append(f"{frame.f_code.co_name} ({filename[len(_CODE_PREFIX) :]}:{frame.f_lineno})")
         frame = frame.f_back
     return " <- ".join(chain) or "code outside the repo"
 
@@ -337,10 +342,16 @@ def real_tree_tripwire(guard: RealTreeGuard, request):
     """What the autouse fixture below runs, around one test."""
     early = guard.check()
     if early:
-        pytest.fail("\n  ".join([
-            "Something reached for the real tree before this test's body ran: an import at collection time, a "
-            "module/session-scoped fixture, or the previous test's teardown. " + _REAL_TREE_RULE, *early]),
-            pytrace=False)
+        pytest.fail(
+            "\n  ".join(
+                [
+                    "Something reached for the real tree before this test's body ran: an import at collection time, a "
+                    "module/session-scoped fixture, or the previous test's teardown. " + _REAL_TREE_RULE,
+                    *early,
+                ]
+            ),
+            pytrace=False,
+        )
     yield
     late = guard.check(request.node.nodeid, last=request.node is request.session.items[-1])
     if late:
@@ -357,11 +368,18 @@ def real_tree_session_end(guard: RealTreeGuard, session) -> list[str]:
     if lines:
         reporter = session.config.pluginmanager.get_plugin("terminalreporter")
         if reporter is not None:
-            reporter.stats.setdefault("error", []).append(pytest.TestReport(
-                nodeid="tests/conftest.py::real data/ or logs/ touched outside any test",
-                location=("tests/conftest.py", None, "the test session"), keywords={},
-                outcome="failed", when="teardown",
-                longrepr="\n  ".join(["After the last test, or in a scan no test closed. " + _REAL_TREE_RULE, *lines])))
+            reporter.stats.setdefault("error", []).append(
+                pytest.TestReport(
+                    nodeid="tests/conftest.py::real data/ or logs/ touched outside any test",
+                    location=("tests/conftest.py", None, "the test session"),
+                    keywords={},
+                    outcome="failed",
+                    when="teardown",
+                    longrepr="\n  ".join(
+                        ["After the last test, or in a scan no test closed. " + _REAL_TREE_RULE, *lines]
+                    ),
+                )
+            )
         if session.exitstatus in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED):
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
     return lines
@@ -374,6 +392,7 @@ def pytest_sessionfinish(session, exitstatus):
 # ---------------------------------------------------------------------------
 # Sample data fixtures
 # ---------------------------------------------------------------------------
+
 
 @pytest.fixture(scope="session")
 def features_df():
@@ -414,8 +433,7 @@ def sample_matches_df():
     """Create a minimal synthetic matches DataFrame for unit-level tests."""
     np.random.seed(42)
     n = 50
-    teams = ["Inter", "Milan", "Juventus", "Roma", "Napoli",
-             "Lazio", "Atalanta", "Fiorentina", "Torino", "Bologna"]
+    teams = ["Inter", "Milan", "Juventus", "Roma", "Napoli", "Lazio", "Atalanta", "Fiorentina", "Torino", "Bologna"]
     home_teams = np.random.choice(teams, size=n)
     away_teams = np.random.choice(teams, size=n)
     # Ensure no team plays itself
@@ -423,15 +441,17 @@ def sample_matches_df():
         while away_teams[i] == home_teams[i]:
             away_teams[i] = np.random.choice(teams)
 
-    df = pd.DataFrame({
-        "match_id": [f"match_{i}" for i in range(n)],
-        "season": ["2024-2025"] * n,
-        "match_date": pd.date_range("2024-08-18", periods=n, freq="7D"),
-        "home_team": home_teams,
-        "away_team": away_teams,
-        "home_score": np.random.randint(0, 4, size=n),
-        "away_score": np.random.randint(0, 4, size=n),
-    })
+    df = pd.DataFrame(
+        {
+            "match_id": [f"match_{i}" for i in range(n)],
+            "season": ["2024-2025"] * n,
+            "match_date": pd.date_range("2024-08-18", periods=n, freq="7D"),
+            "home_team": home_teams,
+            "away_team": away_teams,
+            "home_score": np.random.randint(0, 4, size=n),
+            "away_score": np.random.randint(0, 4, size=n),
+        }
+    )
     results = []
     for _, row in df.iterrows():
         if row["home_score"] > row["away_score"]:
@@ -475,15 +495,21 @@ def sample_odds():
             "bookmakers": [
                 {
                     "bookmaker": "Pinnacle",
-                    "home": 2.10, "draw": 3.30, "away": 3.80,
+                    "home": 2.10,
+                    "draw": 3.30,
+                    "away": 3.80,
                 },
                 {
                     "bookmaker": "Bet365",
-                    "home": 2.15, "draw": 3.40, "away": 3.90,
+                    "home": 2.15,
+                    "draw": 3.40,
+                    "away": 3.90,
                 },
                 {
                     "bookmaker": "Unibet",
-                    "home": 2.12, "draw": 3.35, "away": 3.85,
+                    "home": 2.12,
+                    "draw": 3.35,
+                    "away": 3.85,
                 },
             ],
         },
@@ -506,8 +532,13 @@ def ledger_in_tmp(tmp_path, monkeypatch):
     journal redirects use, so both modules agree on one journal, as in production.
     """
     from scripts.betting import ledger as _ledger
-    for name, fname in (("JOURNAL_PATH", "bet_journal.json"), ("BANKROLL_PATH", "bankroll.json"),
-                        ("HISTORY_PATH", "history.json"), ("STATE_JSON_PATH", "bankroll_state.json")):
+
+    for name, fname in (
+        ("JOURNAL_PATH", "bet_journal.json"),
+        ("BANKROLL_PATH", "bankroll.json"),
+        ("HISTORY_PATH", "history.json"),
+        ("STATE_JSON_PATH", "bankroll_state.json"),
+    ):
         monkeypatch.setattr(_ledger, name, tmp_path / fname)
     return tmp_path
 
@@ -537,10 +568,14 @@ def engine_artifacts_in_tmp(tmp_path, monkeypatch):
             path = out / path.relative_to(real)
         return _settings.atomic_write_json(path, *args, **kwargs)
 
-    for name in ("features.player_xg_model",
-                 "scripts.prediction.ensemble_prediction_engine", "scripts.prediction.predict_unified",
-                 "scripts.prediction.current_form_calculator", "scripts.prediction.weather_integration",
-                 "scripts.prediction.referee_integration"):
+    for name in (
+        "features.player_xg_model",
+        "scripts.prediction.ensemble_prediction_engine",
+        "scripts.prediction.predict_unified",
+        "scripts.prediction.current_form_calculator",
+        "scripts.prediction.weather_integration",
+        "scripts.prediction.referee_integration",
+    ):
         monkeypatch.setattr(importlib.import_module(name), "atomic_write_json", _write_under_tmp)
     monkeypatch.setattr(_cl, "PREDICTION_LEDGER_PATH", out / "predictions" / "prediction_ledger.jsonl")
     return out
@@ -552,6 +587,7 @@ def _risk_state_isolated(tmp_path, monkeypatch):
     plain read reaches one (ledger.get_metrics -> alerts -> the gates). The
     live file flipped from reduce_stakes=true to false after a suite run."""
     from scripts.betting import risk_controls as _rc
+
     monkeypatch.setattr(_rc, "RISK_STATE_PATH", tmp_path / "risk_state.json")
 
 
@@ -561,6 +597,7 @@ def _promotion_state_isolated(tmp_path, monkeypatch):
     settles picks must never write the real one (2026-07-13 ledger drift was
     exactly this class of leak, on bankroll.json)."""
     from scripts.betting import market_promotion as _mp
+
     monkeypatch.setattr(_mp, "STATE_PATH", tmp_path / "market_promotion.json")
 
 
@@ -569,10 +606,76 @@ def _sofascore_cooldown_isolated(tmp_path, monkeypatch):
     """The shared Sofascore cooldown is a file under data/monitoring; a test
     that exercises a 403 must park a temp dir, never the live ingest."""
     from scraper import sofascore_client as _sc
+
     monkeypatch.setattr(_sc, "COOLDOWN_DIR", tmp_path / "sofascore_cooldown")
     monkeypatch.setattr(_sc, "_LAST_STATUS", None)
     monkeypatch.setattr(_sc, "_sessions", {})
     yield
+
+
+_LOCAL_HOSTS = ("127.", "localhost", "::1", "0.0.0.0")  # noqa: S104 (hosts a test may reach, not an address to bind)
+
+
+def _is_local_host(host) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    return host is None or (isinstance(host, str) and (host == "" or host.startswith(_LOCAL_HOSTS)))
+
+
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch):
+    """No test opens the network: the attempt is refused where it is made and
+    the test fails afterwards, naming the host.
+
+    Both halves are needed. The refusal keeps a suite run from depending on a
+    site being up; the failure is there because the code under test nearly
+    always catches a failed fetch and carries on, so a refusal alone is
+    invisible. Found 2026-12-05: two smoke tests asked Open-Meteo for a
+    forecast per fixture on every run, and passed either way.
+
+    Covers Python sockets (requests, urllib, http.client) and curl_cffi, which
+    has its own transport. A child process a test starts is not covered."""
+    import socket
+
+    attempts: list[str] = []
+    real_connect = socket.socket.connect
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _connect(sock, address):
+        host = address[0] if isinstance(address, tuple) else address
+        if sock.family == socket.AF_UNIX or _is_local_host(host):
+            return real_connect(sock, address)
+        attempts.append(f"connect {address}")
+        raise OSError(errno.ENETUNREACH, f"tests may not open the network (connect to {address})")
+
+    def _getaddrinfo(host, *args, **kwargs):
+        if _is_local_host(host):
+            return real_getaddrinfo(host, *args, **kwargs)
+        attempts.append(f"resolve {host!r}")
+        raise socket.gaierror(socket.EAI_NONAME, f"tests may not open the network (resolve {host!r})")
+
+    monkeypatch.setattr(socket.socket, "connect", _connect)
+    monkeypatch.setattr(socket, "getaddrinfo", _getaddrinfo)
+
+    try:
+        from curl_cffi import requests as _cffi
+    except ImportError:  # the optional transport is not installed
+        _cffi = None
+    if _cffi is not None:
+
+        def _cffi_request(_session, method, url, *args, **kwargs):
+            attempts.append(f"curl_cffi {method} {url}")
+            raise OSError(errno.ENETUNREACH, f"tests may not open the network ({method} {url})")
+
+        monkeypatch.setattr(_cffi.Session, "request", _cffi_request)
+
+    yield attempts
+    if attempts:
+        seen = sorted(set(attempts))
+        pytest.fail(
+            f"the test reached for the network {len(attempts)} time(s): " + "; ".join(seen[:5]) + " (stub the fetch)",
+            pytrace=False,
+        )
 
 
 @pytest.fixture(autouse=True)

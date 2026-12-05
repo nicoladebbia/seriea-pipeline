@@ -746,7 +746,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `web/app.py` — grade A · keep
 - **Does:** Main Flask web application serving a multi-league betting dashboard with live matches, predictions, standings, analytics, team/player details, and automatic pipeline orchestration.
-- **Talks to:** config/leagues.py (LEAGUE_REGISTRY, ACTIVE_LEAGUES); config/settings.py; config/team_names.py; scraper/lineup_fetcher.py; scripts/analysis/player_history.py; scripts/betting/* modules (bet_journal, benchmark_tracker, entry_timer, fair_odds_tracker, odds_edge_monitor, prop_tracker); scripts/pipeline/* (notify, pipeline_state, run_full_pipeline, scheduler); scripts/prediction/lineup_predictor.py; scripts/utils/parsing.py; web/advisor.py. Imported by: tests/test_automation.py, tests/test_pipeline.py.
+- **Talks to:** config/leagues.py (LEAGUE_REGISTRY, ACTIVE_LEAGUES); config/settings.py; config/team_names.py; scraper/lineup_fetcher.py; scripts/analysis/player_history.py; scripts/betting/* modules (bet_journal, benchmark_tracker, entry_timer, fair_odds_tracker, odds_edge_monitor, prop_tracker); scripts/pipeline/* (notify, pipeline_state, run_full_pipeline, scheduler); scripts/prediction/lineup_predictor.py; scripts/utils/parsing.py; web/advisor.py. Imported by:, tests/test_pipeline.py.
 - **Quality signals:** 8968 lines, 46 functions with return type hints, 136 docstrings. Comprehensive multi-league support. Heavy caching (JSON, Parquet, HTML). Thread-safe background tasks. Well-documented helpers and API endpoints. Strict typing throughout.
 
 #### ⚫ `web/predictor.py` — grade B · **delete**
@@ -811,7 +811,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/pipeline/scheduler.py` — grade A · keep
 - **Does:** Automated betting pipeline scheduler with match-day detection, adaptive scheduling, and retry logic. Runs pipeline at fixed times daily + match-day-adaptive times with APScheduler or simple cron.
-- **Talks to:** Imported by: tests/test_automation.py, web/app.py. Imports: 15+ modules including config, scripts/models, scripts/analysis, scripts/betting, storage/paths, scripts/pipeline/{health_check,notify,run_full_pipeline,run_monitoring}. Central orchestrator.
+- **Talks to:** Imported by: tests/test_pipeline.py, web/app.py. Imports: 15+ modules including config, scripts/models, scripts/analysis, scripts/betting, storage/paths, scripts/pipeline/{health_check,notify,run_full_pipeline,run_monitoring}. Central orchestrator.
 - **Quality signals:** ~800 LOC with sophisticated scheduling: SCHEDULE_CONFIG dict (daily + match-day runs), get_upcoming_matches, match-day detection, pre-kickoff state tracking, log rotation, retry logic (MAX_RETRIES), launchd integration (rotate_launchd_logs). run_daemon function supports --once and daemon modes. Well-designed state management (PRE_KICKOFF_STATE_FILE).
 
 #### 🟢 `scripts/pipeline/telegram_bot.py` — grade A · keep
@@ -1094,8 +1094,8 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/prediction/predict_unified.py` — grade A · keep
 - **Does:** Single entry point for all Serie A prediction modes (ensemble, factor, xG, ML, market) with betting strategy support and bankroll management.
-- **Talks to:** imports: config/settings.py, features/bankroll_manager.py, features/value_betting.py, scraper/injuries.py, scripts/prediction/current_form_calculator.py, ensemble_prediction_engine.py, referee_integration.py, weather_integration.py. Imported by: scripts/pipeline/run_full_pipeline.py, scripts/prediction/ensemble_prediction_engine.py, tests/test_automation.py, tests/test_integration.py, tests/test_pipeline.py
-- **Quality signals:** 100+ lines with PredictionConfig dataclass, _NumpySafeEncoder JSON handler, and 12+ public functions. Supports 5 prediction modes (ensemble, factor, xg, ml, market) and 5 betting strategies. Handles single match filtering (--match), matchday filtering (--matchday), output formats (text/json), feature toggles (weather, referee, formation, injuries, value betting, bankroll). Type hints throughout. Comprehensive CLI argument parsing. Test coverage via test_automation.py, test_integration.py, test_pipeline.py.
+- **Talks to:** imports: config/settings.py, features/bankroll_manager.py, features/value_betting.py, scraper/injuries.py, scripts/prediction/current_form_calculator.py, ensemble_prediction_engine.py, referee_integration.py, weather_integration.py. Imported by: scripts/pipeline/run_full_pipeline.py, scripts/prediction/ensemble_prediction_engine.py, tests/test_integration.py, tests/test_pipeline.py
+- **Quality signals:** 100+ lines with PredictionConfig dataclass, _NumpySafeEncoder JSON handler, and 12+ public functions. Supports 5 prediction modes (ensemble, factor, xg, ml, market) and 5 betting strategies. Handles single match filtering (--match), matchday filtering (--matchday), output formats (text/json), feature toggles (weather, referee, formation, injuries, value betting, bankroll). Type hints throughout. Comprehensive CLI argument parsing. Test coverage via, test_integration.py, test_pipeline.py.
 
 #### 🟢 `scripts/prediction/referee_integration.py` — grade A · keep
 - **Does:** Integrates referee assignments with validated referee bias data (home-favoring, away-favoring, strict, lenient) to adjust predictions.
@@ -1464,7 +1464,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🧪 `scripts/utils/error_handling.py` — grade B · edit
 - **Does:** Production error management providing data validators, API retry logic with exponential backoff, graceful degradation fallbacks, feature availability tracking, and system health checks.
-- **Talks to:** Imports config/settings.py (DATA_DIR). Imported by tests/test_automation.py and tests/test_edge_cases.py.
+- **Talks to:** Imports config/settings.py (DATA_DIR). Imported by tests/test_pipeline.py and tests/test_edge_cases.py.
 - **Quality signals:** 559 lines, 25+ functions/classes. Good type hints, docstrings, and error hierarchy (DataValidationError, APIError, FeatureUnavailableError). Implements retry decorator, cache-or-fetch pattern, feature status tracking. Minor: hardcodes VALID_SERIE_A_TEAMS instead of importing from config/team_names.py; FeatureStatus class lacks unit tests.
 - **Verdict reason:** Solid error management library currently isolated to test usage. Should be activated in main pipeline for production robustness. Hardcoded team list should source from config/team_names.py.
 
@@ -1583,40 +1583,30 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** imports features.situational_xg; uses pandas aggregation/groupby patterns
 - **Quality signals:** 97 lines, 3 test functions, validates aggregation sums, share sums to 1, NaN returned when total xG is zero, rolling window logic.
 
-#### 🧪 `tests/test_automation.py` — grade B · keep
-- **Does:** Standalone automation verification tests: scheduler existence, log output, data freshness, health check endpoints, pipeline component importability, and cron setup.
-- **Talks to:** imports config.settings, scripts.pipeline.scheduler, scripts.prediction.predict_unified, scripts.utils.error_handling, web.app; defines Results class for standalone testing
-- **Quality signals:** 351 lines, 10+ test functions, uses custom Results tracker (not pytest), mixed standalone and pytest style, checks scheduler log output, health endpoints, data file freshness, component imports. Runnable as both standalone script (main()) and pytest module.
-
 #### 🧪 `tests/test_bet_journal.py` — grade A · keep
 - **Does:** Tests unified bet journal system: bet ID generation, market normalization, adding/retrieving bets, settlement, CLV tracking, statistics, reporting, and journal I/O.
 - **Talks to:** imports scripts.betting.bet_journal functions; uses pytest fixtures for temp journal isolation
 - **Quality signals:** 407 lines, 11 test classes covering BetIdGeneration, MarketNormalization, AddBet, GetPendingBets, SettleBet, UpdateCLV, GetSettledBets, JournalStats, Report, JournalIO, CLVComputation. Uses proper pytest fixtures (clean_journal, sample_bet, populated_journal), temp paths for isolation.
 
 #### 🧪 `tests/test_betting_logic.py` — grade B · keep
-- **Does:** Standalone deep functional tests for betting calculations: Kelly criterion, value detection, Italian market conversions (handicap, O/U), and stake sizing validation.
-- **Talks to:** imports features.bankroll_manager, scripts.betting.italian_market_standards; defines Results class for standalone testing
-- **Quality signals:** 396 lines, 8+ test functions, uses custom Results tracker (not pytest), validates Kelly formula correctness, value threshold logic, odds-to-implied-prob conversion, Italian market specific conversions, stake ceilings. Runnable as both standalone and pytest.
+- **Does:** Betting arithmetic: Kelly stake and its cap, value detection, Italian line conversions (handicap, O/U), odds to implied probability, the scan's enabled-market flags, the CLV-only sharp entry price, no bet on a Poisson-only total. One check reads the pipeline's own recommendation files and skips on a checkout without them.
+- **Talks to:** imports features.bankroll_manager, scripts.betting.italian_market_standards, scripts.betting.betting_unified
+- **Quality signals:** older checks go through a `Results` helper, newer ones are plain asserts. A failed check fails the test (`Results.add_fail` is `pytest.fail`; until 2026-12-05 it was printed and the test passed).
 
 #### 🧪 `tests/test_edge_cases.py` — grade B · keep
-- **Does:** Standalone edge case tests: match data validation, probability/odds validation, extreme values, missing data handling (weather, form, sentiment), and error handling for API failures.
-- **Talks to:** imports features.bankroll_manager, scripts.prediction.current_form_calculator, scripts.prediction.weather_integration, scripts.utils.error_handling; defines Results class
-- **Quality signals:** 440 lines, 10+ test functions, covers validation (missing teams, invalid teams, same team twice), invalid probabilities/odds, extreme values, missing data gracefully, weather API failures, Kelly edge cases. Uses custom Results tracker. Runnable as both standalone and pytest.
+- **Does:** Input validation and degenerate inputs: match / probability / odds / prediction-list validators, the health and feature-availability helpers, safe loaders, extreme Elo gaps, missing weather, Kelly at p = 0, p = 1 and odds 1.0.
+- **Talks to:** imports features.bankroll_manager, scripts.prediction.current_form_calculator, scripts.prediction.weather_integration, scripts.utils.error_handling
+- **Quality signals:** 11 tests through a `Results` helper. A failed check fails the test (`Results.add_fail` is `pytest.fail`; until 2026-12-05 it was printed and the test passed).
 
 #### 🧪 `tests/test_ensemble_predictions.py` — grade B · keep
-- **Does:** Standalone ensemble prediction system tests: xG predictor loading, Poisson conversion, ML classifier integration, ensemble combination, historical backtesting, and realistic prediction output.
-- **Talks to:** imports config.settings, scripts.prediction.ensemble_prediction_engine; defines Results class
-- **Quality signals:** 478 lines, 9+ test functions, validates xG model loading, Poisson probability conversion, ML classifier import, feature builder, ensemble aggregation, historical backtest improvement over factor-only, prediction format correctness. Uses custom Results tracker. Runnable as standalone and pytest.
+- **Does:** The real prediction engine over the models and feature frame on disk: xG models load and give goals in a believable range, the Poisson conversion, the 1X2 classifier loads, the feature builder builds a row, the ensemble's probabilities sum to 1 and differ from the factor leg alone. Skips on a checkout with no frame or models.
+- **Talks to:** imports config.settings, scripts.prediction.ensemble_prediction_engine; `engine_artifacts_in_tmp` moves the engine's writes
+- **Quality signals:** 7 tests through a `Results` helper. A failed check fails the test (`Results.add_fail` is `pytest.fail`; until 2026-12-05 it was printed and the test passed).
 
 #### 🧪 `tests/test_feature_impact.py` — grade B · keep
-- **Does:** Standalone feature impact tests: weather impact on goals, referee impact on cards, form impact on predictions, stadium size, Elo difference, prediction probability sums, confidence-factor correlation, and sentiment analysis.
-- **Talks to:** imports scripts.prediction.current_form_calculator, scripts.prediction.referee_integration, scripts.prediction.sentiment_analyzer, scripts.prediction.weather_integration; defines Results class
-- **Quality signals:** 474 lines, 10+ test functions, validates weather/referee/form/stadium/Elo feature contributions, probability sum-to-one constraint, confidence-factor correlation, sentiment analyzer output. Uses custom Results tracker. Runnable as standalone and pytest.
-
-#### 🧪 `tests/test_historical_accuracy.py` — grade B · keep
-- **Does:** Standalone historical backtesting validation: overall accuracy, accuracy by confidence level, ROI at different thresholds, home/away/draw accuracy, high-confidence performance, calibration, recent performance, and value betting simulation.
-- **Talks to:** imports (dynamically loaded); loads CV predictions from model training; defines Results class with metrics tracking
-- **Quality signals:** 463 lines, 9+ test functions, metrics tracking with percentage/ROI formatting, compares to random baseline (50% for 1x2), validates calibration (predicted probs vs observed freq), recent performance subset analysis, value betting ROI simulation. Uses custom Results class with metrics aggregation. Runnable as standalone.
+- **Does:** The typed factor layer: rain and wind move the goals adjustment, form / stadium / Elo gap produce their factors, a referee is classified from his record and from the typed lists only without one.
+- **Talks to:** imports scripts.prediction.current_form_calculator, scripts.prediction.referee_integration, scripts.prediction.weather_integration
+- **Quality signals:** 5 tests; four through a `Results` helper, the referee one plain asserts. A failed check fails the test (`Results.add_fail` is `pytest.fail`; until 2026-12-05 it was printed and the test passed).
 
 #### 🧪 `tests/test_integration.py` — grade A · keep
 - **Does:** Comprehensive integration tests: unified module imports, feature pipeline, training, prediction, betting, backtest, end-to-end flow, cross-module consistency, and mathematical correctness of Poisson/xG/Kelly calculations.
@@ -1628,7 +1618,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** imports scripts.betting.extended_markets (BivariatePoissonParams, sampling, calibration), scripts.betting.parlay_generator (adaptive_sim_count, monte carlo bands, leg-to-outcome), scripts.betting.bankroll_simulator (BetOpportunity, RuinSimConfig); uses scipy.stats.poisson
 - **Quality signals:** 556 lines, 14 test classes with 30+ methods. Tests BivariatePoissonParams (lambda_3 computation/clamping, independence components), score matrix generation, Poisson correctness, sampling with multiple seeds, cross-match survival, bankroll ruin simulation with optimal Kelly fraction. Uses pytest.approx for floating-point comparisons, clear test class organization.
 
-#### 🧪 `tests/test_pipeline.py` — grade B · keep
-- **Does:** Standalone basic pipeline tests: module imports, API key hardcoding check, Italian market standards, prediction engine, web routes, and data file existence.
-- **Talks to:** imports config.settings, scripts.betting.italian_market_standards, scripts.prediction.predict_unified, web.app; defines Results class
-- **Quality signals:** 263 lines, 7+ test functions, validates 15+ module imports (config, odds_fetcher, prediction_engine, sentiment_analyzer, player_analyzer, formation_analyzer, model modules, betting_engine, italian_market_standards, weather, referee, live_betting, AI reasoning, web app), checks for hardcoded API keys, validates Italian market conversions, web route setup, parquet file existence. Uses custom Results tracker. Runnable as standalone and pytest.
+#### 🧪 `tests/test_pipeline.py` — grade A · keep
+- **Does:** Smoke depth, end to end: every module the pipeline runs imports, every dashboard page answers 200 (and the page list is exactly what the app serves), `/api/health` states a status, and a real prediction run gives one well-formed line per fixture (probabilities in range and summing to 1, no fixture twice).
+- **Talks to:** imports web.app, scripts.prediction.predict_unified; the forecast request is stubbed, the engine's writes are moved by `engine_artifacts_in_tmp`
+- **Quality signals:** plain asserts, parametrized; rewritten 2026-12-05 from a record-and-print script whose 6 tests could not fail.
