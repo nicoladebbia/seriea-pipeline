@@ -287,17 +287,11 @@ def test_a_shot_without_coordinates_is_placed_at_its_zones_median():
     assert not np.allclose(matrix[0], matrix[4])  # the zone decided where he stood
 
 
-_DESIGN_WRITES_THROUGH = (
-    "shot_xg.py:96-103 design: `shots['shot_x'].to_numpy(dtype='float64', na_value=np.nan)` returns a VIEW of a "
-    "float column (verified: np.shares_memory is True on pandas 2.3.3), and lines 102-103 then write the zone "
-    "median into it. Both callers happen to pass a boolean-indexed copy, so the shot table on disk is not "
-    "touched today; a caller passing its own frame gets every 'no position' turned into a measured-looking "
-    "one. Fix: copy the two arrays (`np.array(..., dtype='float64')`) before filling them."
-)
-
-
-@pytest.mark.xfail(strict=True, reason=_DESIGN_WRITES_THROUGH)
 def test_pricing_an_unlocated_shot_does_not_write_a_position_into_the_callers_table():
+    """`shots['shot_x'].to_numpy(dtype='float64', na_value=np.nan)` returns a VIEW of a float column (verified:
+    np.shares_memory is True on pandas 2.3.3), and design wrote the zone median into it. Both callers happened
+    to pass a boolean-indexed copy, so the shot table on disk was not touched; a caller passing its own frame
+    got every 'no position' turned into a measured-looking one."""
     frame = pd.DataFrame(
         [
             _row(shot_x=np.nan, shot_y=np.nan, zone="the left side of the box"),
@@ -311,16 +305,10 @@ def test_pricing_an_unlocated_shot_does_not_write_a_position_into_the_callers_ta
     pd.testing.assert_frame_equal(frame, before)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=ValueError,
-    reason=(
-        "same lines, the other face: with copy-on-write on (the pandas 3 default) that view is read-only and "
-        "the fill raises 'assignment destination is read-only', so score() fails for any table holding one "
-        "shot without coordinates (about 3% of the archive). Same one-line fix."
-    ),
-)
 def test_unlocated_shots_are_priced_under_copy_on_write(model):
+    """The other face of the same lines: with copy-on-write on (the pandas 3 default) that view is read-only and
+    the fill raised 'assignment destination is read-only', so score() failed for any table holding one shot
+    without coordinates (about 3% of the archive)."""
     with pd.option_context("mode.copy_on_write", True):
         frame = pd.DataFrame(
             [

@@ -93,8 +93,11 @@ def zone_table(shots: pd.DataFrame) -> dict[str, list[float]]:
 
 def design(shots: pd.DataFrame, zones: dict[str, list[float]]) -> np.ndarray:
     """The feature matrix, with a shot ESPN did not locate placed at its zone's median."""
-    x = shots["shot_x"].to_numpy(dtype="float64", na_value=np.nan)
-    y = shots["shot_y"].to_numpy(dtype="float64", na_value=np.nan)
+    # Copies: ``to_numpy`` hands back a view of a float column, so the fill below
+    # would write a position into the caller's table (and it is read-only under
+    # copy-on-write, where the fill then raises).
+    x = np.array(shots["shot_x"].to_numpy(dtype="float64", na_value=np.nan), dtype="float64")
+    y = np.array(shots["shot_y"].to_numpy(dtype="float64", na_value=np.nan), dtype="float64")
     missing = np.isnan(x) | np.isnan(y)
     if missing.any():
         zone = shots["zone"].astype(object).to_numpy()
