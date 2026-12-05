@@ -38,6 +38,7 @@ import math
 import random
 import sys
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -47,7 +48,7 @@ log = logging.getLogger(__name__)
 
 from config.settings import DATA_DIR, KELLY_FRACTION, LEAGUE_KELLY_FRACTIONS, MAX_STAKE_PCT, MODELS_DIR
 from config.settings import UPCOMING_DIR as UPCOMING
-from scripts.utils.match_timing import now_local, now_utc
+from scripts.utils.match_timing import now_local, now_utc, to_utc
 
 
 def _league_betting_enabled(league: str) -> bool:
@@ -481,6 +482,7 @@ class ValueBet:
     stake_note: str = ""         # why the multiplier is what it is
     paper: bool = False          # rung zero (market_promotion.price_evidence): journaled on paper, never real
     paper_reason: str = ""       # what the market still has to show before it stakes real money
+    kickoff: str = ""            # the priced event's commence_time (UTC ISO); "" when the odds carry none
 
 
 @dataclass
@@ -780,16 +782,49 @@ def run_paper_track() -> int:
     return n_journaled
 
 
-def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None) -> int:
+PAPER_JOURNAL_WINDOW_H = 3.0  # = picks.PICK_JOURNAL_WINDOW_H: a paper bet is taken at its own match's T-30
+
+
+def _in_paper_window(kickoff: str, now: datetime) -> bool:
+    ko = to_utc(kickoff) if kickoff else None
+    return ko is not None and timedelta(0) <= ko - now <= timedelta(hours=PAPER_JOURNAL_WINDOW_H)
+
+
+def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
+                       kickoffs: Dict[str, str] | None = None, now: datetime | None = None) -> int:
     """Flat-stake PAPER entries for selections the engine made on a market
     that has not earned real stakes. Same journal and shape as the gated-league
     paper track, so one grader settles both and market_promotion reads one
-    record. Returns how many the journal accepted."""
-    from scripts.betting.bet_journal import PAPER_JOURNAL_PATH
+    record. Returns how many the journal accepted.
+
+    The record written here is what moves a market to real money
+    (market_promotion.price_evidence), so it holds what the engine would have
+    staked at each match's own T-30 and nothing else:
+
+    - a selection is journaled only when its kickoff is inside
+      PAPER_JOURNAL_WINDOW_H. The engine prices the whole slate on every run;
+      until 2026-12 Sunday's selections went in on Friday at Friday's prices
+      (the timing measured at -5% against +63% inside 24h) and stayed, because
+      a journal entry keeps its first ``placed_at``. No known kickoff = not
+      journaled: fail closed.
+    - a pending entry for a match inside the window that this run no longer
+      selects is voided. ``kickoffs`` (match -> commence_time of everything the
+      run priced) says which matches the run had an opinion on; without it
+      nothing is withdrawn.
+    """
+    from config.leagues import ACTIVE_LEAGUES
+    from scripts.betting.bet_journal import PAPER_JOURNAL_PATH, _generate_bet_id, _load_journal, _save_journal
     from scripts.betting.bet_journal import add_bet as journal_add_bet
 
+    now = now or now_utc()
+    due = [b for b in bets if _in_paper_window(b.kickoff, now)]
+    early = len(bets) - len(due)
+    if early:
+        log.info("Paper journal: %d selection(s) outside their %gh kickoff window, not journaled yet",
+                 early, PAPER_JOURNAL_WINDOW_H)
+
     n = 0
-    for bet in bets:
+    for bet in due:
         entry = {
             "match": bet.match, "date": bet.date, "market": bet.market, "selection": bet.selection,
             "model_prob": bet.model_prob, "sharp_implied_prob": bet.sharp_implied_prob,
@@ -806,6 +841,25 @@ def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None) -> 
         bet_id = journal_add_bet(entry, journal_path=PAPER_JOURNAL_PATH)
         if bet_id and bet_id.startswith(str(bet.date)[:10]):
             n += 1
+
+    live = {m for m, ko in (kickoffs or {}).items() if _in_paper_window(ko, now)}
+    if live:
+        keep = {_generate_bet_id(b.date, b.match, b.market, b.selection) for b in due}
+        journal = _load_journal(PAPER_JOURNAL_PATH)
+        dropped = [
+            bet_id for bet_id, row in journal["bets"].items()
+            if isinstance(row, dict) and row.get("status") == "pending" and row.get("match") in live
+            and row.get("pipeline_status") == "paper" and (row.get("league") or "serie_a") in ACTIVE_LEAGUES
+            and bet_id not in keep
+        ]
+        for bet_id in dropped:
+            journal["bets"][bet_id].update(
+                status="voided", profit=0.0, settled_at=now.isoformat(),
+                void_reason="dropped by the engine before kickoff")
+        if dropped:
+            _save_journal(journal, PAPER_JOURNAL_PATH)
+            log.info("Paper journal: %d pending selection(s) withdrawn (no longer selected): %s",
+                     len(dropped), "; ".join(dropped[:4]))
     return n
 
 
@@ -2621,6 +2675,18 @@ class UnifiedBettingEngine:
 
         return selected
 
+    def select_books(self, all_bets: List[ValueBet]) -> Tuple[List[ValueBet], List[ValueBet]]:
+        """(real selections, paper selections): two books under the same rules.
+
+        A paper selection is not money. Optimised together with the real ones
+        it took a match's only slot (max_bets_per_match) and a share of every
+        exposure cap, so the day one O/U line earns real stakes and the other
+        has not, a higher-ranked paper Over 1.5 would have dropped the real
+        Over 2.5 on the same match."""
+        real = self.optimize_portfolio([b for b in all_bets if not b.paper])
+        paper = self.optimize_portfolio([b for b in all_bets if b.paper])
+        return real, paper
+
     # -----------------------------------------------------------------
     # ACCUMULATOR GENERATION
     # -----------------------------------------------------------------
@@ -3203,16 +3269,24 @@ class UnifiedBettingEngine:
             self.best_picks = []
             log.warning("  Best-pick advisory failed (bets unaffected): %s", e)
 
+        # the priced event's kickoff, for the paper journal's own-match window
+        self.kickoffs = {m: str(row.get("commence_time") or "") for m, row in odds_full.items()
+                         if isinstance(row, dict)}
+        for bet in all_bets:
+            bet.kickoff = self.kickoffs.get(bet.match, "")
+
         # -- Portfolio optimization --
         log.info("\nOptimizing portfolio...")
-        selected = self.optimize_portfolio(all_bets)
-        log.info("  Selected: %d bets from %d candidates",
-                 len(selected), len(all_bets))
+        selected_real, selected_paper = self.select_books(all_bets)
+        selected = selected_real + selected_paper
+        log.info("  Selected: %d bets from %d candidates (%d real, %d paper)",
+                 len(selected), len(all_bets), len(selected_real), len(selected_paper))
         self.selected = selected
 
-        # -- Generate accumulators (parlays) --
-        accumulators = self.generate_accumulators(selected,
-                                                   parlay_only_bets=parlay_extra)
+        # -- Generate accumulators (parlays) -- real legs only: a parlay with a
+        # paper leg carried a stake amount onto the slip and the Telegram card.
+        accumulators = self.generate_accumulators(selected_real,
+                                                   parlay_only_bets=[b for b in parlay_extra if not b.paper])
         if accumulators:
             n_safe = sum(1 for a in accumulators if a.category == "safe")
             n_value = len(accumulators) - n_safe
@@ -3262,7 +3336,9 @@ class UnifiedBettingEngine:
                     # Rebuild slip. Until 2026-12-05 this built BetSlip with two
                     # keywords the dataclass does not have; the TypeError landed in
                     # the debug-level except below and the AVOID bet stayed on the slip.
-                    slip = self.generate_bet_slip(selected + slip.paper_bets)
+                    # `selected` still holds the paper selections (the slip splits
+                    # them): adding slip.paper_bets again listed each one twice.
+                    slip = self.generate_bet_slip(selected)
                     slip._accumulators = accumulators  # type: ignore
                     self.slip = slip
         except Exception as e:
@@ -3884,7 +3960,9 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
     # the paper journal on the same T-30 timing; that record is what earns it
     # real stakes (market_promotion.price_evidence).
     try:
-        n_own = journal_paper_bets(slip.paper_bets, placed_at=slip.generated_at)
+        n_own = journal_paper_bets(slip.paper_bets, placed_at=slip.generated_at,
+                                   kickoffs={m: str(row.get("commence_time") or "")
+                                             for m, row in load_odds_full().items() if isinstance(row, dict)})
         if n_own:
             log.info("Paper journal: %d engine selection(s) recorded", n_own)
     except Exception as e:

@@ -667,9 +667,15 @@ def test_no_evaluated_state_is_paper_and_a_non_incumbent_is_not_this_gates_busin
     assert MP.real_stakes_allowed("1X2", "Home", {"incumbents": {}}) == (True, "")
 
 
-def _ou_bet(engine, market="O/U 2.5", selection="Over 2.5"):
-    return engine._make_bet("Udinese vs Lazio", "2026-12-13", market, selection,
-                            0.483, 0.40, 2.45, "Pinnacle", 2.45, 2.40, 5, min_edge_override=7.0)
+def _ou_bet(engine, market="O/U 2.5", selection="Over 2.5", match="Udinese vs Lazio", min_edge=7.0):
+    return engine._make_bet(match, "2026-12-13", market, selection,
+                            0.483, 0.40, 2.45, "Pinnacle", 2.45, 2.40, 5, min_edge_override=min_edge)
+
+
+def _kickoff_in(*, minutes: float) -> str:
+    from datetime import UTC, datetime, timedelta
+
+    return (datetime.now(UTC) + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def test_the_engine_selects_an_unearned_incumbent_on_paper_and_no_real_path_sees_it(tmp_path, monkeypatch):
@@ -696,6 +702,10 @@ def test_the_engine_selects_an_unearned_incumbent_on_paper_and_no_real_path_sees
     other = engine._make_bet("Udinese vs Lazio", "2026-12-13", "1X2", "Home",
                              0.50, 0.44, 2.45, "Pinnacle", 2.45, 2.40, 5, min_edge_override=3.0)
     assert other is None or other.paper is False
+
+    # the T-30 of this bet's own match: the kickoff is half an hour away
+    paper.kickoff = _kickoff_in(minutes=30)
+    (tmp_path / "odds_full.json").write_text(json.dumps({"matches": {paper.match: {"commence_time": paper.kickoff}}}))
 
     slip = engine.generate_bet_slip([paper])
     assert slip.bets == [] and slip.paper_bets == [paper]
@@ -733,3 +743,115 @@ def test_no_promotion_state_on_disk_means_paper_not_real(tmp_path):
 
     bet = _ou_bet(BU.UnifiedBettingEngine())            # MP.STATE_PATH points at an empty tmp_path
     assert bet.paper is True and bet.paper_reason == "paper: incumbent record not evaluated yet"
+
+
+# ---------------------------------------------------------------------------
+# the paper record is the gate to real money: what it may and may not hold
+# (independent review of the rung-zero commits, 2026-12-04)
+# ---------------------------------------------------------------------------
+
+
+def _paper_engine(tmp_path, verdicts=(("2_5", "no_edge"), ("1_5", "no_prices"))):
+    import scripts.betting.betting_unified as BU
+
+    models = tmp_path / "over_under"
+    for line, verdict in verdicts:
+        _ou_meta(models, line, verdict)
+    MP.evaluate_promotions([], [], real_all=[], engine_paper=[], models_dir=models)
+    return BU, BU.UnifiedBettingEngine()
+
+
+def test_a_paper_selection_is_journaled_at_its_own_matchs_t30_not_days_early(tmp_path):
+    """The engine prices the whole slate on every run. Sunday's selection went
+    into the paper journal on Friday, at Friday's price, and kept that
+    ``placed_at``: the record that unlocks real stakes was built on the timing
+    measured at -5% (against +63% inside 24h)."""
+    BU, engine = _paper_engine(tmp_path)
+    tonight, sunday, unknown = (_ou_bet(engine, match=m) for m in ("Udinese vs Lazio", "Roma vs Milan", "Como vs Pisa"))
+    tonight.kickoff = _kickoff_in(minutes=30)
+    sunday.kickoff = _kickoff_in(minutes=48 * 60)
+    assert unknown.kickoff == ""                       # no kickoff known: fail closed
+
+    assert BU.journal_paper_bets([tonight, sunday, unknown]) == 1
+    assert [b["match"] for b in BJ.get_pending_bets(journal_path=BJ.PAPER_JOURNAL_PATH)] == ["Udinese vs Lazio"]
+
+    # a match that has already kicked off is not a bet any more
+    tonight.kickoff = _kickoff_in(minutes=-5)
+    sunday.kickoff = _kickoff_in(minutes=179)
+    assert BU.journal_paper_bets([tonight, sunday]) == 1
+    assert BU.PAPER_JOURNAL_WINDOW_H == __import__("scripts.betting.picks", fromlist=["x"]).PICK_JOURNAL_WINDOW_H
+
+
+def test_a_paper_selection_the_engine_drops_before_kickoff_does_not_count(tmp_path):
+    """Real bets are superseded when a later run no longer selects them; the
+    paper journal had no such pass, so a dropped selection settled and counted
+    toward the bar."""
+    BU, engine = _paper_engine(tmp_path)
+    kept, dropped = _ou_bet(engine, match="Udinese vs Lazio"), _ou_bet(engine, match="Roma vs Milan")
+    later = _ou_bet(engine, match="Como vs Pisa")
+    kickoffs = {kept.match: _kickoff_in(minutes=40), dropped.match: _kickoff_in(minutes=40),
+                later.match: _kickoff_in(minutes=20 * 60)}
+    for bet in (kept, dropped, later):
+        bet.kickoff = kickoffs[bet.match]
+    assert BU.journal_paper_bets([kept, dropped], kickoffs=kickoffs) == 2
+    # a gated league's paper candidate in the same journal is another track's business
+    BJ.add_bet({"match": "Arsenal vs Chelsea", "date": "2026-12-13", "market": "O/U 2.5", "selection": "Over 2.5",
+                "odds": 2.0, "stake": 10.0, "league": "premier_league", "pipeline_status": "paper"},
+               journal_path=BJ.PAPER_JOURNAL_PATH)
+    kickoffs["Arsenal vs Chelsea"] = _kickoff_in(minutes=40)
+
+    # the next cycle (a late team sheet re-fires the T-30): one selection is gone
+    assert BU.journal_paper_bets([kept], kickoffs=kickoffs) == 1
+
+    rows = {b["match"]: b for b in BJ._load_journal(BJ.PAPER_JOURNAL_PATH)["bets"].values()}
+    assert rows["Udinese vs Lazio"]["status"] == "pending"
+    assert rows["Roma vs Milan"]["status"] == "voided"
+    assert rows["Roma vs Milan"]["void_reason"] == "dropped by the engine before kickoff"
+    assert rows["Arsenal vs Chelsea"]["status"] == "pending"
+    # voided is not a result: the market's record does not move
+    settled = BJ.get_settled_bets(journal_path=BJ.PAPER_JOURNAL_PATH)
+    assert MP.market_record([dict(b, market="ou_over_2_5") for b in settled]) == {}
+    # without the run's kickoffs nothing is withdrawn (a caller that priced nothing has no opinion)
+    assert BU.journal_paper_bets([]) == 0
+    assert rows["Udinese vs Lazio"]["status"] == "pending"
+
+
+def test_a_paper_selection_takes_no_slot_from_a_real_one(tmp_path):
+    """One line has earned real stakes, the other has not, both are in band on
+    the same match: one book would keep only the higher-ranked selection."""
+    BU, engine = _paper_engine(tmp_path, verdicts=(("2_5", "beats_market"), ("1_5", "no_prices")))
+    real = _ou_bet(engine, "O/U 2.5", "Over 2.5")
+    # the 1.5 line is shrunk toward the market (line_shrinkage), so the same
+    # raw gap is a +5.0 edge there: priced with that line's own floor
+    paper = _ou_bet(engine, "O/U 1.5", "Over 1.5", min_edge=3.0)
+    assert real.paper is False and paper.paper is True
+    assert engine.cfg.max_bets_per_match == 1
+
+    together = engine.optimize_portfolio([real, paper])
+    assert len(together) == 1                          # the old run(): one of the two is lost
+
+    selected_real, selected_paper = engine.select_books([real, paper])
+    assert selected_real == [real] and selected_paper == [paper]
+    slip = engine.generate_bet_slip(selected_real + selected_paper)
+    assert slip.bets == [real] and slip.paper_bets == [paper]
+    # the AVOID rebuild passes the same list again: no selection is listed twice
+    assert engine.generate_bet_slip(selected_real + selected_paper).paper_bets == [paper]
+
+
+def test_a_promoted_pick_market_never_mirrors_the_engines_own_line(tmp_path):
+    """The pick engine files Over 1.5 / Over 2.5 under ``totals``. Promoted,
+    that market would have put the incumbents into the REAL journal at half
+    Kelly: below rung zero, or twice once the engine stakes them itself."""
+    entry = {"match": "Udinese vs Lazio", "date": "2026-12-13", "market": "totals", "selection": "Over 2.5",
+             "model_prob": 0.62, "odds": 2.05, "stake": 10.0, "edge_pct": 6.0, "pipeline_status": "pick"}
+    assert MP.incumbent_for_pick(entry) == "ou_over_2_5"
+    assert MP.incumbent_for_pick(dict(entry, selection="Over 1.5")) == "ou_over_1_5"
+    assert MP.journal_promoted(entry, "pick-1", bankroll=1000.0) is None
+    assert BJ.get_pending_bets() == []
+
+    # any other totals pick, and any other market, is mirrored as before
+    for other in (dict(entry, selection="Under 2.5"), dict(entry, selection="Over 3.5"),
+                  dict(entry, market="totals_h1", selection="Over 1.5")):
+        assert MP.incumbent_for_pick(other) is None
+    assert MP.journal_promoted(dict(entry, selection="Under 2.5"), "pick-2", bankroll=1000.0)
+    assert [b["selection"] for b in BJ.get_pending_bets()] == ["Under 2.5"]

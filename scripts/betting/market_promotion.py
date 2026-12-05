@@ -628,10 +628,35 @@ def promoted_stake(model_prob: float, odds: float, bankroll: float, *, kelly_fra
     return round(bankroll * pct / 100, 2)
 
 
+def incumbent_for_pick(entry: dict) -> str | None:
+    """The incumbent a paper PICK is the same bet as, if any. The pick engine
+    journals full-time totals under the feed's ``totals`` key with the
+    selection ``Over 2.5``; the engine's own market is ``O/U 2.5`` / ``Over``."""
+    if entry.get("market") != "totals":
+        return None
+    selection = str(entry.get("selection") or "").strip()
+    for key, (market, side) in INCUMBENT_MARKETS.items():
+        if selection == f"{side} {market.removeprefix('O/U ').strip()}":
+            return key
+    return None
+
+
 def journal_promoted(paper_entry: dict, picks_bet_id: str, *, bankroll: float | None = None) -> str | None:
     """Mirror a paper pick into the REAL journal at a Kelly stake. Returns the
-    real bet id, or None when the stake rounds to nothing."""
+    real bet id, or None when the stake rounds to nothing.
+
+    Never for an incumbent's line. The engine owns Over 1.5 / Over 2.5: on
+    paper until the price is beaten (rung zero), staked by the engine itself
+    after that. The pick engine files the same bet under ``totals``, so the day
+    ``totals`` cleared PROMOTION_BAR every Over 1.5 / 2.5 LEAN would have gone
+    into the real journal at half Kelly: below rung zero while the line is on
+    paper, and a second real bet on the same selection once it is not."""
     from scripts.betting.bet_journal import add_bet
+    incumbent = incumbent_for_pick(paper_entry)
+    if incumbent:
+        log.info("Promoted mirror skipped for %s: %s %s is the engine's own market (%s)", picks_bet_id,
+                 paper_entry.get("match"), paper_entry.get("selection"), incumbent)
+        return None
     if bankroll is None:
         from scripts.betting.bankroll_loader import get_effective_bankroll
         bankroll = get_effective_bankroll()
