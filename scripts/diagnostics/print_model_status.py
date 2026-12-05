@@ -64,7 +64,44 @@ def naive_line(cv: dict) -> str:
     return f"NOT TOLD APART FROM THE BASE RATE — {gap} on the same rows, z {z:+.2f} (needs {NAIVE_Z_BAR:+.1f})"
 
 
-def ou_line_status(meta: dict) -> dict:
+def _when(stamp: object) -> datetime | None:
+    """An ISO stamp as an aware UTC time; None when absent or unreadable."""
+    try:
+        t = datetime.fromisoformat(str(stamp))
+    except ValueError:
+        return None
+    return t.replace(tzinfo=UTC) if t.tzinfo is None else t.astimezone(UTC)
+
+
+def held_candidate(meta: dict, candidate: dict | None) -> dict | None:
+    """The retrain the gate turned away AFTER the served model was decided, if any.
+
+    A refused candidate is written beside the served model and the served
+    metadata is left alone, so the served file goes on saying "PROMOTED" with
+    the date of an older retrain. On 2026-12-05 the 10:19 retrain's log said
+    "1.5 held" while this print said "PROMOTED 2026-12-05" (the 22:48 one, in
+    UTC): both true, and the print showed half. A candidate older than the
+    served decision was overtaken by a later promotion and is not shown.
+    """
+    promo = (candidate or {}).get("promotion") or {}
+    # A --dry-run writes to the same folder with promoted: False and a reason
+    # that starts "DRY RUN": a preview somebody asked for, not a refusal.
+    if not promo or promo.get("promoted") or promo.get("dry_run"):
+        return None
+    refused_at = _when(promo.get("decided_at"))
+    served_at = _when((meta.get("promotion") or {}).get("decided_at") or meta.get("trained_at"))
+    if refused_at is None or (served_at is not None and refused_at <= served_at):
+        return None
+    hold = promo.get("holdout") or {}
+    return {
+        "decided_at": str(promo.get("decided_at"))[:10],
+        "reason": promo.get("reason"),
+        "candidate": hold.get("candidate"),
+        "incumbent": hold.get("incumbent"),
+    }
+
+
+def ou_line_status(meta: dict, candidate: dict | None = None) -> dict:
     """Normalise one O/U metadata file into the numbers the report prints."""
     cv = meta.get("cv_metrics") or {}
     ev = meta.get("eval_metrics") or {}
@@ -109,6 +146,7 @@ def ou_line_status(meta: dict) -> dict:
              "decided_at": str(promo.get("decided_at") or "")[:10]}
             if promo else None
         ),
+        "held_candidate": held_candidate(meta, candidate),
         "legacy_gates": meta.get("quality_gates") or {},
         # the trainer's score against the price of the day (train_over_under.market_benchmark)
         "market": meta.get("market_benchmark"),
@@ -278,6 +316,16 @@ def render_ou(lines: list[dict], edge: dict | None, markets: list[str] | None,
         else:
             o.append("    Promotion  : pre-gate metadata — this model was saved UNCONDITIONALLY;"
                      " the next retrain gates it")
+        held = s.get("held_candidate")
+        if held:
+            o.append(f"    Last retrain: HELD {held['decided_at']} — {held['reason']};"
+                     " the model above is still the one served")
+            cand, inc = held.get("candidate") or {}, held.get("incumbent") or {}
+            if cand and inc:
+                o.append(f"                 on the same holdout: retrain ll {_f(cand.get('log_loss'))}"
+                         f"  cal gap {_f(cand.get('calibration_gap'))}"
+                         f"   served ll {_f(inc.get('log_loss'))}"
+                         f"  cal gap {_f(inc.get('calibration_gap'))}")
         o.append("")
     o.append("  Realised edge — settled O/U bets (bet_journal.json)")
     o.append("  " + "-" * 60)
@@ -338,9 +386,12 @@ def _load_json(path: Path) -> dict | None:
 
 
 def main() -> int:
-    ou_metas = [m for m in (_load_json(p) for p in sorted(OU_DIR.glob("ou_*_catboost_metadata.json")))
-                if m] if OU_DIR.exists() else []
-    ou_lines = [ou_line_status(m) for m in ou_metas]
+    ou_lines = []
+    for path in sorted(OU_DIR.glob("ou_*_catboost_metadata.json")) if OU_DIR.exists() else []:
+        meta = _load_json(path)
+        if meta:
+            refused = OU_DIR / "candidate" / path.name.replace("_metadata", "_candidate_metadata")
+            ou_lines.append(ou_line_status(meta, _load_json(refused)))
     journal = _load_json(JOURNAL)
     edge = journal_edge(journal) if journal else None
     meta_1x2 = _load_json(METADATA)

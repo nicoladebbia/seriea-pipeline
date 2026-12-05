@@ -21,6 +21,17 @@ It prints the O/U section first (per line: holdout vs naive, calibration gap, th
 promotion decision, realised CLV/ROI on settled O/U bets from the journal), then the 1X2
 section. Quote from that output.
 
+Three lines of each O/U block answer the questions that matter before any number:
+
+- **Money** — whether the line stakes real money or paper, and why (`data/betting/market_promotion.json`).
+  A line is on paper until the trainer's benchmark says it beats the market price or its settled paper
+  record clears the promotion bar. No evaluated state reads as paper, never as real.
+- **vs market** — the model's out-of-fold log-loss against the de-vigged pre-match price on the same
+  matches (`market_benchmark` in the metadata). "Beats naive" is not an edge; this line is the bar.
+- **Last retrain: HELD** — printed when the most recent retrain was turned away by the gate. The served
+  file keeps saying PROMOTED with the date of the older retrain; the refusal sits in
+  `over_under/candidate/` and this line shows both on the same holdout.
+
 ## O/U metadata fields
 
 | Field | Meaning |

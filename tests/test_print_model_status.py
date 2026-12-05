@@ -206,3 +206,56 @@ def test_no_evaluated_state_reads_as_paper_never_as_real():
 def test_a_line_that_is_not_bet_has_no_money_line():
     s = pms.ou_line_status(_ou_meta(3.5))
     assert "Money" not in "\n".join(pms.render_ou([s], None, ["O/U_Over"], {"incumbents": {}}))
+
+
+def _refused(decided_at="2026-09-06T10:19:08+00:00"):
+    return {"line": 2.5, "promotion": {
+        "promoted": False, "decided_at": decided_at,
+        "reason": "calibration gap worse than incumbent by +0.0478 (tolerance 0.01)",
+        "holdout": {"candidate": {"log_loss": 0.5717, "calibration_gap": 0.0492},
+                    "incumbent": {"log_loss": 0.5717, "calibration_gap": 0.0014}}}}
+
+
+def test_a_retrain_the_gate_turned_away_is_printed_under_the_served_model():
+    """The served file keeps saying PROMOTED with an older date; the refusal sits beside it."""
+    s = pms.ou_line_status(_ou_meta(2.5), _refused())
+    out = "\n".join(pms.render_ou([s], None, ["O/U_Over"]))
+    assert "PROMOTED 2026-09-05" in out
+    assert "Last retrain: HELD 2026-09-06" in out and "calibration gap worse" in out
+    assert "still the one served" in out
+    assert "retrain ll 0.5717  cal gap 0.0492   served ll 0.5717  cal gap 0.0014" in out
+
+
+def test_a_refusal_older_than_the_served_model_is_not_news():
+    """A later retrain was promoted over it: the candidate file is a leftover."""
+    s = pms.ou_line_status(_ou_meta(2.5), _refused("2026-09-01T10:00:00+00:00"))
+    assert s["held_candidate"] is None
+    assert "Last retrain" not in "\n".join(pms.render_ou([s], None, ["O/U_Over"]))
+
+
+def test_no_candidate_file_and_a_promoted_candidate_print_nothing_extra():
+    assert pms.ou_line_status(_ou_meta(2.5))["held_candidate"] is None
+    promoted = _refused()
+    promoted["promotion"]["promoted"] = True
+    assert pms.ou_line_status(_ou_meta(2.5), promoted)["held_candidate"] is None
+
+
+def test_a_dry_run_preview_is_not_printed_as_a_refusal():
+    """train_over_under --dry-run leaves promoted: False in the same folder."""
+    preview = _refused()
+    preview["promotion"].update(dry_run=True, would_promote=True, reason="DRY RUN — would PROMOTE: better")
+    assert pms.ou_line_status(_ou_meta(2.5), preview)["held_candidate"] is None
+
+
+def test_the_report_reads_the_candidate_folder_beside_the_served_model(monkeypatch, tmp_path, capsys):
+    ou = tmp_path / "over_under"
+    (ou / "candidate").mkdir(parents=True)
+    (ou / "ou_2_5_catboost_metadata.json").write_text(json.dumps(_ou_meta(2.5)))
+    (ou / "candidate" / "ou_2_5_catboost_candidate_metadata.json").write_text(json.dumps(_refused()))
+    monkeypatch.setattr(pms, "OU_DIR", ou)
+    monkeypatch.setattr(pms, "METADATA", tmp_path / "missing_1x2.json")
+    monkeypatch.setattr(pms, "JOURNAL", tmp_path / "missing_journal.json")
+    monkeypatch.setattr(pms, "PROMOTION_STATE", tmp_path / "missing_state.json")
+    monkeypatch.setattr(pms, "enabled_markets", lambda: ["O/U_Over"])
+    assert pms.main() == 0
+    assert "Last retrain: HELD 2026-09-06" in capsys.readouterr().out
