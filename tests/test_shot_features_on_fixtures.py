@@ -93,3 +93,40 @@ def test_situational_shares_reach_the_fixture_row_too():
     assert share_cols and fixture[share_cols].notna().all()
     assert fixture["home_xg_share_setpiece_roll_5"] == pytest.approx(0.25)
     assert fixture["away_xg_conceded_share_counter_roll_10"] == pytest.approx(0.25)
+
+
+# ---------------------------------------------------------------------------
+# card / goal timing: the same hole, found 2026-12-04 by the served-input check
+# ---------------------------------------------------------------------------
+
+
+def _incidents(frame):
+    """Alfa scores in minute 10 + i and is booked in minute 30 of every played match."""
+    rows = []
+    for i, m in enumerate(frame[frame["home_score"].notna()].itertuples()):
+        rows.append({"match_id": m.match_id, "is_home": True, "incident_type": "goal", "minute": 10 + i})
+        rows.append({"match_id": m.match_id, "is_home": True, "incident_type": "card", "minute": 30})
+        rows.append({"match_id": m.match_id, "is_home": False, "incident_type": "substitution", "minute": 60})
+    return pd.DataFrame(rows)
+
+
+def test_timing_features_reach_the_fixture_and_a_match_with_no_history_is_blank_not_zero(monkeypatch):
+    from features import card_timing as CT
+
+    frame = _frame()
+    monkeypatch.setattr(CT, "_load_incidents", lambda: _incidents(frame))
+
+    out = CT.add_card_timing_features(frame).set_index("match_id")
+    next_fixture, later_fixture = frame["match_id"][6], frame["match_id"][7]
+
+    # the fixture reads its team's last five played matches (goal minutes 11..15 -> 13)
+    assert out.loc[next_fixture, "home_ct_first_goal_min_r5"] == pytest.approx(13.0)
+    assert out.loc[next_fixture, "home_ct_first_card_min_r5"] == pytest.approx(30.0)
+    assert out.loc[next_fixture, "away_ct_total_goals_conceded_r5"] == pytest.approx(1.0)
+    # the one after it rolls over the same matches (the fixture between them has no stats)
+    assert out.loc[later_fixture, "home_ct_first_goal_min_r5"] == pytest.approx(13.5)
+    # a played match is unchanged by the placeholders: matches 0-4 feed match 5
+    assert out.loc[frame["match_id"][5], "home_ct_first_goal_min_r5"] == pytest.approx(12.0)
+    # ...and a team's first matches have no window: blank, where 0.0 said "booked in minute 0"
+    assert np.isnan(out.loc[frame["match_id"][0], "home_ct_first_card_min_r5"])
+    assert np.isnan(out.loc[frame["match_id"][2], "home_ct_first_goal_min_r5"])

@@ -14,7 +14,6 @@ from config.settings import MODELS_DIR, atomic_write_json
 from ml.config import (
     LABEL_MAP,
     ODDS_COLUMN_PATTERNS,
-    ODDS_META_KEEP,
     FeatureConfig,
     ValidationConfig,
     drop_meta,
@@ -32,32 +31,46 @@ def identify_odds_columns(feature_names: list[str]) -> list[str]:
     ]
 
 
+def unserved_columns(feature_names: list[str]) -> list[str]:
+    """Inputs a served fixture row cannot carry, so no model may train on them.
+
+    The fixture rows the models are served (``upcoming_features_<league>.parquet``)
+    come from the feature pipeline run on unplayed matches. Two families are
+    filled on played rows and empty there, every time:
+
+    - every odds-derived column. The frame's prices are football-data's
+      historical file, closing prices included; a fixture has none. Until
+      2026-12 seven "disagreement" columns (``market_elo_disagreement``,
+      ``sharp_soft_*_div``, ``odds_consistency``, ``odds_home_fav``,
+      ``sharp_soft_x_elo``) were kept on the grounds that the engine computed
+      them from live odds; with the Odds API on a 500-credit plan they were
+      filled on some days and blank on others.
+    - every referee column (``ref_*``). The referee is known after kickoff, and
+      ESPN stopped naming one for Serie A in October 2026 (matchweek 6 on).
+
+    A column filled in training and blank when served is a model reading a
+    value it will never see again: the draw detector trained on 100 such
+    columns (closing prices among them) and was then fed zeros.
+    """
+    odds = set(identify_odds_columns(feature_names))
+    return [f for f in feature_names if f in odds or f.startswith("ref_")]
+
+
 def exclude_odds(
     X: pd.DataFrame, feature_names: list[str],
 ) -> Tuple[pd.DataFrame, list[str]]:
-    """Remove raw odds features but keep disagreement/meta features.
+    """Remove every input a served fixture cannot carry (see ``unserved_columns``).
 
-    Raw odds (PSH, B365H, pinnacle_home_prob) make the ML model redundant
-    with the market predictor. But disagreement features (where Elo disagrees
-    with market, where sharp money disagrees with soft) capture WHERE the
-    market might be wrong — signal that linear ensemble blending can't express.
-
-    Features in ODDS_META_KEEP are preserved. All other odds-derived features
-    are removed.
+    The name is the historical one: it began as the raw-price filter and is
+    what every no-odds trainer calls.
     """
-    odds_cols = identify_odds_columns(feature_names)
-    # Keep disagreement/meta features even though they match odds patterns
-    actually_excluded = [f for f in odds_cols if f not in ODDS_META_KEEP]
-    kept_meta = [f for f in odds_cols if f in ODDS_META_KEEP]
-    keep = [f for f in feature_names if f not in set(actually_excluded)]
+    dropped = set(unserved_columns(feature_names))
+    keep = [f for f in feature_names if f not in dropped]
     # Keep metadata columns (avoid duplicating _has_* already in keep)
     keep_set = set(keep)
     all_keep = keep + [c for c in X.columns if c.startswith("_") and c not in keep_set]
     X_out = X[[c for c in all_keep if c in X.columns]].copy()
-    log.info("Excluded %d raw odds features, kept %d meta features (%s), %d total remaining",
-             len(actually_excluded), len(kept_meta),
-             ", ".join(sorted(kept_meta)) if kept_meta else "none",
-             len(keep))
+    log.info("Excluded %d unserved inputs (odds-derived, referee), %d remaining", len(dropped), len(keep))
     return X_out, keep
 
 

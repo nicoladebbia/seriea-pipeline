@@ -472,57 +472,18 @@ class DrawDetector:
             return None
 
         try:
-            # Inject draw-specific synthetic features (match training in push_accuracy.py).
-            # These are computed inline during training but not in features.parquet.
-            features = features.copy()
-            _elo = features["elo_diff"].iloc[0] if "elo_diff" in features.columns else 0
-            _elo = float(_elo) if not pd.isna(_elo) else 0
-            features["abs_elo_diff"] = abs(_elo)
-            features["elo_close"] = float(abs(_elo) < 50)
+            # The detector's own inputs: the trainer's definition, not a copy of it.
+            from ml.draw_specialist import draw_detector_features
+            features = draw_detector_features(features)
 
-            # Form features
-            _hf = float(features.get("home_roll_5_points", pd.Series(0)).iloc[0] or 0)
-            _af = float(features.get("away_roll_5_points", pd.Series(0)).iloc[0] or 0)
-            features["form_diff_abs"] = abs(_hf - _af)
-
-            _hgs = float(features.get("home_roll_5_goals_scored", pd.Series(1.3)).iloc[0] or 1.3)
-            _ags = float(features.get("away_roll_5_goals_scored", pd.Series(1.1)).iloc[0] or 1.1)
-            _hgc = float(features.get("home_roll_5_goals_conceded", pd.Series(1.1)).iloc[0] or 1.1)
-            _agc = float(features.get("away_roll_5_goals_conceded", pd.Series(1.3)).iloc[0] or 1.3)
-            features["total_goals_form"] = _hgs + _ags + _hgc + _agc
-            features["goals_form_diff"] = _hgs - _ags
-
-            # Defense/attack draw indicators
-            _hds = float(features.get("home_defense_strength", pd.Series(1.0)).iloc[0] or 1.0)
-            _ads = float(features.get("away_defense_strength", pd.Series(1.0)).iloc[0] or 1.0)
-            features["defense_parity"] = 1.0 / (1.0 + abs(_hds - _ads))
-            _has = float(features.get("home_attack_strength", pd.Series(1.0)).iloc[0] or 1.0)
-            _aas = float(features.get("away_attack_strength", pd.Series(1.0)).iloc[0] or 1.0)
-            features["attack_weakness"] = max(0, 1.0 - max(_has, _aas))
-
-            # Draw tendency
-            _hdt = float(features.get("home_draw_tendency_10", pd.Series(0.28)).iloc[0] or 0.28)
-            _adt = float(features.get("away_draw_tendency_10", pd.Series(0.28)).iloc[0] or 0.28)
-            features["combined_draw_tendency"] = (_hdt + _adt) / 2.0
-            features["draw_tendency_product"] = _hdt * _adt
-
-            # Odds-based features
-            _bh = float(features.get("odds_B365H", pd.Series(0)).iloc[0] or 0)
-            _ba = float(features.get("odds_B365A", pd.Series(0)).iloc[0] or 0)
-            features["odds_spread"] = abs(_bh - _ba) if _bh > 0 and _ba > 0 else 0
-            _bd = float(features.get("odds_B365D", pd.Series(0)).iloc[0] or 0)
-            features["market_draw_prob"] = 1.0 / max(_bd, 1.01) if _bd > 0 else 0.28
-            _pd = float(features.get("odds_PSD", pd.Series(0)).iloc[0] or 0)
-            features["pin_draw_prob"] = 1.0 / max(_pd, 1.01) if _pd > 0 else 0.28
-
-            available = [f for f in self.feature_names if f in features.columns]
             missing = [f for f in self.feature_names if f not in features.columns]
-
-            X = features[available].copy()
             if missing:
-                missing_df = pd.DataFrame(0.0, index=X.index, columns=missing)
-                X = pd.concat([X, missing_df], axis=1)
-            X = X[self.feature_names]
+                # NaN, never 0.0: a zero is a measurement the row does not hold.
+                log.warning("Draw detector: %d input(s) absent from the served row (%s) — read as missing",
+                            len(missing), ", ".join(missing[:5]))
+                features = pd.concat(
+                    [features, pd.DataFrame(np.nan, index=features.index, columns=missing)], axis=1)
+            X = features[self.feature_names]
 
             raw_prob = self.model.predict_proba(X)[0][1]
 

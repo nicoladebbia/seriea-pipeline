@@ -45,7 +45,7 @@ from config.settings import DATA_DIR, MODELS_DIR, atomic_write_json
 from features.build import get_ml_feature_columns
 from ml.config import LABEL_MAP, ODDS_COLUMN_PATTERNS
 from ml.data import _is_odds_feature
-from ml.feature_selection import correlation_pruning, identify_odds_columns
+from ml.feature_selection import correlation_pruning, identify_odds_columns, unserved_columns
 from ml.poisson import poisson_win_prob
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -202,7 +202,9 @@ def discover_features(df: pd.DataFrame, exclude_odds: bool = False,
     pre_match = [c for c in numeric_cols if _is_pre_match_feature(c)]
 
     if exclude_odds:
-        pre_match = [c for c in pre_match if not _is_odds_feature(c)]
+        # every input a served fixture cannot carry: odds-derived and referee
+        dropped = set(unserved_columns(pre_match))
+        pre_match = [c for c in pre_match if c not in dropped and not _is_odds_feature(c)]
 
     nan_pcts = df[pre_match].isna().mean()
     usable = [c for c in pre_match if nan_pcts[c] < nan_threshold]
