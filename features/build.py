@@ -23,22 +23,24 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-
-from config.settings import DATA_DIR
 from typing import List, Optional
 
 import numpy as np
 import pandas as pd
 
+from config.leagues import get_derbies, get_matchweeks
+from config.settings import DATA_DIR
+from features.advanced_player import add_advanced_player_features
+from features.advanced_shots import add_advanced_shot_features
 from features.base import STAT_COLUMNS, build_team_match_log
 from features.congestion import add_congestion_features
 from features.derived import add_derived_features, add_match_level_derived
+from features.enhanced_momentum import add_momentum_features
 from features.gk_quality import add_gk_quality_features
 from features.h2h import add_h2h_features
 from features.home_away import add_home_away_features
 from features.league_position import add_league_position_features
 from features.manager import add_manager_features
-from features.enhanced_momentum import add_momentum_features
 from features.player_impact import add_player_impact_features
 from features.referee import add_referee_features
 from features.rest_days import add_rest_days, pivot_rest_to_match
@@ -47,101 +49,115 @@ from features.shot_quality import add_shot_quality_features
 from features.strength import add_elo_ratings, add_strength_ratings
 from features.team_aggregates import add_team_aggregate_features
 from features.xg_trends import add_xg_trends
-from features.advanced_player import add_advanced_player_features
-from features.advanced_shots import add_advanced_shot_features
-from config.leagues import get_derbies, get_matchweeks
 
 try:
     from features.player_depth import add_player_depth_features
+
     HAS_PLAYER_DEPTH = True
 except ImportError:
     HAS_PLAYER_DEPTH = False
 
 try:
     from features.lineup_xg import add_lineup_xg_features
+
     HAS_LINEUP_XG = True
 except ImportError:
     HAS_LINEUP_XG = False
 
 try:
     from features.xi_quality import add_xi_quality_features
+
     HAS_XI_QUALITY = True
 except ImportError:
     HAS_XI_QUALITY = False
 
 try:
     from features.match_patterns import add_match_pattern_features
+
     HAS_MATCH_PATTERNS = True
 except ImportError:
     HAS_MATCH_PATTERNS = False
 
 try:
     from features.creative_factors import add_creative_factors
+
     HAS_CREATIVE_FACTORS = True
 except ImportError:
     HAS_CREATIVE_FACTORS = False
 
 try:
     from features.captain_features import add_captain_features
+
     HAS_CAPTAIN_FEATURES = True
 except ImportError:
     HAS_CAPTAIN_FEATURES = False
 
 try:
     from features.card_timing import add_card_timing_features
+
     HAS_CARD_TIMING = True
 except ImportError:
     HAS_CARD_TIMING = False
 
 try:
     from features.suspensions import compute_suspension_features
+
     HAS_SUSPENSIONS = True
 except ImportError:
     HAS_SUSPENSIONS = False
 
 try:
     from features.formation_analysis import add_formation_features
+
     HAS_FORMATIONS = True
 except ImportError:
     HAS_FORMATIONS = False
 
 try:
     from features.injury_impact import add_injury_features
+
     HAS_INJURY_IMPACT = True
 except ImportError:
     HAS_INJURY_IMPACT = False
 
 try:
     from features.pressing import add_ppda_features
+
     HAS_PRESSING = True
 except ImportError:
     HAS_PRESSING = False
 
 try:
     from features.transfer_impact_analysis import add_transfer_impact_features
+
     HAS_TRANSFER_IMPACT = True
 except ImportError:
     HAS_TRANSFER_IMPACT = False
 
 try:
     from features.odds_features import add_odds_derived_features
+
     HAS_ODDS_FEATURES = True
 except ImportError:
     HAS_ODDS_FEATURES = False
-from features.understat_features import add_understat_features, add_understat_rolling_features
 from features.fbref_features import add_fbref_features
+from features.understat_features import add_understat_features, add_understat_rolling_features
+
 try:
     from features.sofascore_features import add_sofascore_features
+
     HAS_SOFASCORE = True
 except ImportError:
     HAS_SOFASCORE = False
 try:
     from features.sofascore_indices import compute_sofascore_indices
+
     HAS_SOFASCORE_INDICES = True
 except ImportError:
     HAS_SOFASCORE_INDICES = False
 try:
     from features.substitution_features import add_substitution_features
+
     HAS_SUBSTITUTION = True
 except ImportError:
     HAS_SUBSTITUTION = False
@@ -149,37 +165,44 @@ except ImportError:
 # Phase 0b plugins (simulator prerequisites)
 try:
     from features.shot_level_xg import add_shot_level_features
+
     HAS_SHOT_LEVEL_XG = True
 except ImportError:
     HAS_SHOT_LEVEL_XG = False
 try:
     from features.situational_xg import add_situational_xg_features
+
     HAS_SITUATIONAL_XG = True
 except ImportError:
     HAS_SITUATIONAL_XG = False
 try:
     from features.missing_players import add_missing_players_features
+
     HAS_MISSING_PLAYERS = True
 except ImportError:
     HAS_MISSING_PLAYERS = False
 try:
     from features.first_half_splits import add_first_half_splits_features
+
     HAS_FIRST_HALF_SPLITS = True
 except ImportError:
     HAS_FIRST_HALF_SPLITS = False
 try:
     from features.espn_features import add_espn_features
+
     HAS_ESPN_FEATURES = True
 except ImportError:
     HAS_ESPN_FEATURES = False
 try:
     from features.european_congestion import add_european_congestion_features
+
     HAS_EUROPEAN_CONGESTION = True
 except ImportError:
     HAS_EUROPEAN_CONGESTION = False
 
-from storage.paths import features_path, parsed_path
 from datetime import UTC
+
+from storage.paths import features_path, parsed_path
 
 log = logging.getLogger(__name__)
 
@@ -201,6 +224,7 @@ class FeatureState:
     The pipeline transitions from team-level (team_log) to match-level
     (feature_df) at the pivot step (Step 9).
     """
+
     matches: pd.DataFrame
     season: str | None = None
     team_log: pd.DataFrame | None = None
@@ -221,6 +245,7 @@ class FeaturePlugin(ABC):
     Subclasses must set `name`, `version`, and `dependencies`,
     and implement `apply()`.
     """
+
     name: str = ""
     version: str = "1.0"
     dependencies: List[str] = []
@@ -323,8 +348,7 @@ class FeaturePipeline:
                     log.warning("Plugin %s failed (non-critical): %s", plugin.name, e)
             else:
                 state = plugin.apply(state)
-            log.info("Step %d/%d: %-35s %.2fs", i, total, plugin.name,
-                     time.perf_counter() - step_start)
+            log.info("Step %d/%d: %-35s %.2fs", i, total, plugin.name, time.perf_counter() - step_start)
 
         log.info("Feature pipeline complete: %d/%d steps computed", total, total)
         return state
@@ -337,6 +361,7 @@ class FeaturePipeline:
 
 class BackfillManagersPlugin(FeaturePlugin):
     """Pre-step: Backfill manager names from static lookup."""
+
     name = "backfill_managers"
     version = "1.0"
     dependencies = []
@@ -344,12 +369,14 @@ class BackfillManagersPlugin(FeaturePlugin):
 
     def apply(self, state: FeatureState) -> FeatureState:
         from config.managers import backfill_managers
+
         state.matches = backfill_managers(state.matches)
         return state
 
 
 class BackfillRefereesPlugin(FeaturePlugin):
     """Pre-step: Backfill referee names from scraped worldfootball.net data."""
+
     name = "backfill_referees"
     version = "1.0"
     dependencies = ["backfill_managers"]
@@ -357,12 +384,14 @@ class BackfillRefereesPlugin(FeaturePlugin):
 
     def apply(self, state: FeatureState) -> FeatureState:
         from scraper.referee import merge_referee_with_matches
+
         state.matches = merge_referee_with_matches(state.matches)
         return state
 
 
 class Step01TeamMatchLog(FeaturePlugin):
     """Step 1: Build team match log from matches."""
+
     name = "team_match_log"
     version = "1.0"
     dependencies = ["backfill_managers", "backfill_referees"]
@@ -375,6 +404,7 @@ class Step01TeamMatchLog(FeaturePlugin):
 
 class Step02RollingStats(FeaturePlugin):
     """Step 2: Rolling averages."""
+
     name = "rolling_stats"
     version = "1.0"
     dependencies = ["team_match_log"]
@@ -388,6 +418,7 @@ class Step02RollingStats(FeaturePlugin):
 
 class Step03HomeAwaySplits(FeaturePlugin):
     """Step 3: Home/away splits."""
+
     name = "home_away_splits"
     version = "1.0"
     dependencies = ["rolling_stats"]
@@ -400,6 +431,7 @@ class Step03HomeAwaySplits(FeaturePlugin):
 
 class Step04XgTrends(FeaturePlugin):
     """Step 4: xG trends."""
+
     name = "xg_trends"
     version = "1.0"
     dependencies = ["home_away_splits"]
@@ -412,6 +444,7 @@ class Step04XgTrends(FeaturePlugin):
 
 class Step05StrengthRatings(FeaturePlugin):
     """Step 5: Strength ratings."""
+
     name = "strength_ratings"
     version = "1.0"
     dependencies = ["xg_trends"]
@@ -424,6 +457,7 @@ class Step05StrengthRatings(FeaturePlugin):
 
 class Step06RestDays(FeaturePlugin):
     """Step 6: Rest days."""
+
     name = "rest_days"
     version = "1.0"
     dependencies = ["strength_ratings"]
@@ -436,6 +470,7 @@ class Step06RestDays(FeaturePlugin):
 
 class Step07MomentumStreaks(FeaturePlugin):
     """Step 7: Momentum and streaks."""
+
     name = "momentum_streaks"
     version = "1.0"
     dependencies = ["rest_days"]
@@ -448,6 +483,7 @@ class Step07MomentumStreaks(FeaturePlugin):
 
 class Step08DerivedTeamFeatures(FeaturePlugin):
     """Step 8: Derived team-level features (opponent-adjusted, form, GD momentum)."""
+
     name = "derived_team_features"
     version = "1.0"
     dependencies = ["momentum_streaks"]
@@ -460,6 +496,7 @@ class Step08DerivedTeamFeatures(FeaturePlugin):
 
 class Step09PivotToMatchLevel(FeaturePlugin):
     """Step 9: Pivot team log back to match level."""
+
     name = "pivot_to_match_level"
     version = "1.0"
     dependencies = ["derived_team_features"]
@@ -472,6 +509,7 @@ class Step09PivotToMatchLevel(FeaturePlugin):
 
 class Step10H2H(FeaturePlugin):
     """Step 10: Head-to-head features."""
+
     name = "h2h"
     version = "1.0"
     dependencies = ["pivot_to_match_level"]
@@ -484,6 +522,7 @@ class Step10H2H(FeaturePlugin):
 
 class Step11Elo(FeaturePlugin):
     """Step 11: Elo ratings."""
+
     name = "elo_ratings"
     version = "1.0"
     dependencies = ["h2h"]
@@ -496,6 +535,7 @@ class Step11Elo(FeaturePlugin):
 
 class Step12PlayerImpact(FeaturePlugin):
     """Step 12: Player impact features."""
+
     name = "player_impact"
     version = "1.0"
     dependencies = ["elo_ratings"]
@@ -511,6 +551,7 @@ class Step12PlayerImpact(FeaturePlugin):
 
 class Step13Referee(FeaturePlugin):
     """Step 13: Referee tendency features."""
+
     name = "referee"
     version = "1.0"
     dependencies = ["player_impact"]
@@ -528,6 +569,7 @@ class Step13Referee(FeaturePlugin):
 
 class Step14TeamAggregates(FeaturePlugin):
     """Step 14: Team-level aggregated player stats."""
+
     name = "team_aggregates"
     version = "1.0"
     dependencies = ["referee"]
@@ -543,6 +585,7 @@ class Step14TeamAggregates(FeaturePlugin):
 
 class Step15GkQuality(FeaturePlugin):
     """Step 15: GK quality features."""
+
     name = "gk_quality"
     version = "1.0"
     dependencies = ["team_aggregates"]
@@ -555,6 +598,7 @@ class Step15GkQuality(FeaturePlugin):
 
 class Step16ShotQuality(FeaturePlugin):
     """Step 16: Shot quality features."""
+
     name = "shot_quality"
     version = "1.0"
     dependencies = ["gk_quality"]
@@ -567,6 +611,7 @@ class Step16ShotQuality(FeaturePlugin):
 
 class Step17AdvancedPlayer(FeaturePlugin):
     """Step 17: Advanced player-level ratio & dependency features."""
+
     name = "advanced_player"
     version = "1.1"  # 2026-04-28: league-aware routing for EPL player_stats
     dependencies = ["shot_quality"]
@@ -580,9 +625,7 @@ class Step17AdvancedPlayer(FeaturePlugin):
 
     def apply(self, state: FeatureState) -> FeatureState:
         _cols_before = set(state.feature_df.columns)
-        state.feature_df = add_advanced_player_features(
-            state.feature_df, league=state.league
-        )
+        state.feature_df = add_advanced_player_features(state.feature_df, league=state.league)
         _new_cols = set(state.feature_df.columns) - _cols_before
         log.info("  -> Advanced player: added %d columns", len(_new_cols))
         return state
@@ -597,6 +640,7 @@ class Step17bAdvancedPlayerSofascore(FeaturePlugin):
     rolling metrics × home/away + differentials = ~75 new features per
     league. Non-critical: skipped if Sofascore data missing.
     """
+
     name = "advanced_player_sofascore"
     version = "1.0"  # 2026-04-28
     dependencies = ["advanced_player"]
@@ -613,9 +657,7 @@ class Step17bAdvancedPlayerSofascore(FeaturePlugin):
             log.warning("advanced_player_sofascore module not available; skipping")
             return state
         _cols_before = set(state.feature_df.columns)
-        state.feature_df = add_advanced_player_sofascore_features(
-            state.feature_df, league=state.league
-        )
+        state.feature_df = add_advanced_player_sofascore_features(state.feature_df, league=state.league)
         _new_cols = set(state.feature_df.columns) - _cols_before
         log.info("  -> Sofascore advanced player: added %d columns", len(_new_cols))
         return state
@@ -623,6 +665,7 @@ class Step17bAdvancedPlayerSofascore(FeaturePlugin):
 
 class Step18AdvancedShots(FeaturePlugin):
     """Step 18: Advanced shot creation chain & finishing features."""
+
     name = "advanced_shots"
     version = "1.0"
     dependencies = ["advanced_player"]
@@ -639,6 +682,7 @@ class Step18AdvancedShots(FeaturePlugin):
 
 class Step19UnderstatXg(FeaturePlugin):
     """Step 19: Understat xG features (reliable historical xG from 2014+)."""
+
     name = "understat_xg"
     version = "1.0"
     dependencies = ["advanced_shots"]
@@ -663,8 +707,7 @@ class Step19UnderstatXg(FeaturePlugin):
             # each way between two otherwise-identical rebuilds).
             sample_col = sorted(new_xg_cols)[0]
             df["has_xg_data"] = df[sample_col].notna().astype(int)
-            log.info("Added has_xg_data flag (%d rows with xG data)",
-                     df["has_xg_data"].sum())
+            log.info("Added has_xg_data flag (%d rows with xG data)", df["has_xg_data"].sum())
         else:
             df["has_xg_data"] = 0
             log.info("Added has_xg_data flag (no Understat xG columns found)")
@@ -698,6 +741,7 @@ def _player_table_lacks(*columns: str) -> list[str]:
 
 class Step19bSofascore(FeaturePlugin):
     """Step 19b: Sofascore per-match player features (rolling xG, xA, etc.)."""
+
     name = "sofascore"
     version = "1.0"
     dependencies = ["understat_xg"]
@@ -717,8 +761,10 @@ class Step19bSofascore(FeaturePlugin):
             return state
         _lacks = _player_table_lacks("rating", "accurate_passes")
         if _lacks:
-            log.info("Skipping Sofascore features: the player table has no %s (not a Sofascore-sourced table)",
-                     ", ".join(_lacks))
+            log.info(
+                "Skipping Sofascore features: the player table has no %s (not a Sofascore-sourced table)",
+                ", ".join(_lacks),
+            )
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_sofascore_features(state.feature_df)
@@ -729,6 +775,7 @@ class Step19bSofascore(FeaturePlugin):
 
 class Step19b2SofascoreIndices(FeaturePlugin):
     """Step 19b2: Sofascore domain composite indices (rank-based aggregation)."""
+
     name = "sofascore_indices"
     version = "1.0"
     dependencies = ["sofascore"]
@@ -744,13 +791,13 @@ class Step19b2SofascoreIndices(FeaturePlugin):
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = compute_sofascore_indices(state.feature_df)
-        log.info("  Sofascore indices added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        log.info("  Sofascore indices added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
 class Step19cPlayerDepth(FeaturePlugin):
     """Step 19c: Tier 6 player depth features (variance, dependency, fatigue, chemistry)."""
+
     name = "player_depth"
     version = "1.0"
     dependencies = ["sofascore"]
@@ -766,18 +813,20 @@ class Step19cPlayerDepth(FeaturePlugin):
             return state
         _lacks = _player_table_lacks("rating")
         if _lacks:
-            log.info("Skipping player depth features: the player table has no %s (not a Sofascore-sourced table)",
-                     ", ".join(_lacks))
+            log.info(
+                "Skipping player depth features: the player table has no %s (not a Sofascore-sourced table)",
+                ", ".join(_lacks),
+            )
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_player_depth_features(state.feature_df)
-        log.info("  Player depth added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        log.info("  Player depth added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
 class Step19c2LineupXg(FeaturePlugin):
     """Step 19c2: Historical lineup xG reconstruction (Sofascore + Understat)."""
+
     name = "lineup_xg"
     version = "1.2"  # 2026-09-05: Understat proxy joins the PREVIOUS complete season
     dependencies = ["player_depth"]
@@ -795,15 +844,14 @@ class Step19c2LineupXg(FeaturePlugin):
             return state
         _lacks = _player_table_lacks("rating")
         if _lacks:
-            log.info("Skipping lineup xG features: the player table has no %s (not a Sofascore-sourced table)",
-                     ", ".join(_lacks))
+            log.info(
+                "Skipping lineup xG features: the player table has no %s (not a Sofascore-sourced table)",
+                ", ".join(_lacks),
+            )
             return state
         _cols_before = len(state.feature_df.columns)
-        state.feature_df = add_lineup_xg_features(
-            state.feature_df, league=state.league
-        )
-        log.info("  Lineup xG added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        state.feature_df = add_lineup_xg_features(state.feature_df, league=state.league)
+        log.info("  Lineup xG added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
@@ -813,6 +861,7 @@ class Step19c3XiQuality(FeaturePlugin):
     Features from announced starters' prior-match history only — no current-match
     stats. See features/xi_quality.py leakage spec.
     """
+
     name = "xi_quality"
     version = "1.0"
     dependencies = ["lineup_xg"]
@@ -828,20 +877,20 @@ class Step19c3XiQuality(FeaturePlugin):
             return state
         _lacks = _player_table_lacks("rating")
         if _lacks:
-            log.info("Skipping xi_quality features: the player table has no %s (not a Sofascore-sourced table)",
-                     ", ".join(_lacks))
+            log.info(
+                "Skipping xi_quality features: the player table has no %s (not a Sofascore-sourced table)",
+                ", ".join(_lacks),
+            )
             return state
         _cols_before = len(state.feature_df.columns)
-        state.feature_df = add_xi_quality_features(
-            state.feature_df, league=state.league
-        )
-        log.info("  XI quality added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        state.feature_df = add_xi_quality_features(state.feature_df, league=state.league)
+        log.info("  XI quality added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
 class Step19dMatchPatterns(FeaturePlugin):
     """Step 19d: Tier 7-9 match pattern features (H2H, comeback, late goals, set pieces)."""
+
     name = "match_patterns"
     version = "1.0"
     dependencies = ["player_depth"]
@@ -857,13 +906,13 @@ class Step19dMatchPatterns(FeaturePlugin):
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_match_pattern_features(state.feature_df)
-        log.info("  Match patterns added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        log.info("  Match patterns added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
 class Step19eCreativeFactors(FeaturePlugin):
     """Step 19e: Tier 10-11 creative factor features (timing, promoted, motivation, calendar)."""
+
     name = "creative_factors"
     version = "1.0"
     dependencies = ["match_patterns"]
@@ -875,13 +924,13 @@ class Step19eCreativeFactors(FeaturePlugin):
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_creative_factors(state.feature_df)
-        log.info("  Creative factors added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        log.info("  Creative factors added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
 class Step19fCaptain(FeaturePlugin):
     """Step 19f: Captain features (captain played, consistency, win rate effect)."""
+
     name = "captain_features"
     version = "1.0"
     dependencies = ["creative_factors"]
@@ -893,13 +942,13 @@ class Step19fCaptain(FeaturePlugin):
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_captain_features(state.feature_df)
-        log.info("  Captain features added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        log.info("  Captain features added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
 class Step19gCardTiming(FeaturePlugin):
     """Step 19g: Card/goal timing features (actual minute-level patterns)."""
+
     name = "card_timing"
     version = "1.0"
     dependencies = ["captain_features"]
@@ -914,13 +963,13 @@ class Step19gCardTiming(FeaturePlugin):
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_card_timing_features(state.feature_df)
-        log.info("  Card timing features added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        log.info("  Card timing features added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
 class Step20Fbref(FeaturePlugin):
     """Step 20: FBref team aggregated stats (shooting, passing, defense, etc.)."""
+
     name = "fbref"
     version = "1.0"
     dependencies = ["card_timing"]
@@ -933,6 +982,7 @@ class Step20Fbref(FeaturePlugin):
 
 class Step21LeaguePosition(FeaturePlugin):
     """Step 21: League position & motivation."""
+
     name = "league_position"
     version = "1.0"
     dependencies = ["fbref"]
@@ -945,6 +995,7 @@ class Step21LeaguePosition(FeaturePlugin):
 
 class Step21bLeaguePositionContext(FeaturePlugin):
     """Step 21b: League position context (CL zone gap, relegation gap, position zone)."""
+
     name = "league_position_context"
     version = "1.0"
     dependencies = ["league_position"]
@@ -957,6 +1008,7 @@ class Step21bLeaguePositionContext(FeaturePlugin):
 
 class Step22Manager(FeaturePlugin):
     """Step 22: Manager tenure features."""
+
     name = "manager"
     version = "1.0"
     dependencies = ["league_position_context"]
@@ -969,6 +1021,7 @@ class Step22Manager(FeaturePlugin):
 
 class Step23Congestion(FeaturePlugin):
     """Step 23: Fixture congestion features."""
+
     name = "congestion"
     version = "1.0"
     dependencies = ["manager"]
@@ -981,6 +1034,7 @@ class Step23Congestion(FeaturePlugin):
 
 class Step24Suspensions(FeaturePlugin):
     """Step 24: Suspension features (yellow card accumulation, at-risk players)."""
+
     name = "suspensions"
     version = "1.0"
     dependencies = ["congestion"]
@@ -996,6 +1050,7 @@ class Step24Suspensions(FeaturePlugin):
 
 class Step25Formations(FeaturePlugin):
     """Step 25: Formation features (tactical matchup analysis)."""
+
     name = "formations"
     version = "1.0"
     dependencies = ["suspensions"]
@@ -1011,6 +1066,7 @@ class Step25Formations(FeaturePlugin):
 
 class Step26DerivedMatchLevel(FeaturePlugin):
     """Step 26: Derived match-level features (HT patterns, points pace, relative diffs)."""
+
     name = "derived_match_level"
     version = "1.0"
     dependencies = ["formations"]
@@ -1023,6 +1079,7 @@ class Step26DerivedMatchLevel(FeaturePlugin):
 
 class Step26bDerby(FeaturePlugin):
     """Step 26b: Derby/rivalry features."""
+
     name = "derby"
     version = "1.0"
     dependencies = ["derived_match_level"]
@@ -1035,6 +1092,7 @@ class Step26bDerby(FeaturePlugin):
 
 class Step26cGoalFeatures(FeaturePlugin):
     """Step 26c: Goal-specific features for O/U and BTTS prediction."""
+
     name = "goal_features"
     version = "1.0"
     dependencies = ["derby"]
@@ -1042,12 +1100,14 @@ class Step26cGoalFeatures(FeaturePlugin):
 
     def apply(self, state: FeatureState) -> FeatureState:
         from features.goal_features import add_goal_features
+
         state.feature_df = add_goal_features(state.feature_df)
         return state
 
 
 class Step27LeagueDrawFeatures(FeaturePlugin):
     """Step 27: League-aware and draw-specific features."""
+
     name = "league_draw"
     version = "1.0"
     dependencies = ["goal_features"]
@@ -1060,6 +1120,7 @@ class Step27LeagueDrawFeatures(FeaturePlugin):
 
 class Step28Venue(FeaturePlugin):
     """Step 28: Venue features (travel distance, altitude, capacity)."""
+
     name = "venue"
     version = "1.0"
     dependencies = ["league_draw"]
@@ -1072,6 +1133,7 @@ class Step28Venue(FeaturePlugin):
 
 class Step29Weather(FeaturePlugin):
     """Step 29: Weather data (external or estimated)."""
+
     name = "weather"
     version = "1.0"
     dependencies = ["venue"]
@@ -1084,6 +1146,7 @@ class Step29Weather(FeaturePlugin):
 
 class Step30Odds(FeaturePlugin):
     """Step 30: Betting odds (external)."""
+
     name = "odds"
     version = "1.0"
     dependencies = ["weather"]
@@ -1096,6 +1159,7 @@ class Step30Odds(FeaturePlugin):
 
 class Step30bDerivedOdds(FeaturePlugin):
     """Step 30b: Derived odds features (sharp-soft divergence, AH, goal totals)."""
+
     name = "derived_odds"
     version = "1.0"
     dependencies = ["odds"]
@@ -1107,13 +1171,13 @@ class Step30bDerivedOdds(FeaturePlugin):
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_odds_derived_features(state.feature_df)
-        log.info("  -> Derived odds: added %d columns",
-                 len(state.feature_df.columns) - _cols_before)
+        log.info("  -> Derived odds: added %d columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
 class Step31MarketData(FeaturePlugin):
     """Step 31: Squad market values & transfers (external)."""
+
     name = "market_data"
     version = "1.0"
     dependencies = ["derived_odds"]
@@ -1126,6 +1190,7 @@ class Step31MarketData(FeaturePlugin):
 
 class Step32InjuryImpact(FeaturePlugin):
     """Step 32: Injury impact features."""
+
     name = "injury_impact"
     version = "1.0"
     dependencies = ["market_data"]
@@ -1141,6 +1206,7 @@ class Step32InjuryImpact(FeaturePlugin):
 
 class Step33PPDA(FeaturePlugin):
     """Step 33: PPDA / pressing features."""
+
     name = "ppda"
     version = "1.0"
     dependencies = ["injury_impact"]
@@ -1156,6 +1222,7 @@ class Step33PPDA(FeaturePlugin):
 
 class Step34ManagerH2HNoop(FeaturePlugin):
     """Step 34: Manager H2H features (already computed in Step 22)."""
+
     name = "manager_h2h_noop"
     version = "1.0"
     dependencies = ["ppda"]
@@ -1168,6 +1235,7 @@ class Step34ManagerH2HNoop(FeaturePlugin):
 
 class Step35TransferImpact(FeaturePlugin):
     """Step 35: January window + transfer impact features."""
+
     name = "transfer_impact"
     version = "1.0"
     dependencies = ["manager_h2h_noop"]
@@ -1183,6 +1251,7 @@ class Step35TransferImpact(FeaturePlugin):
 
 class Step36Interactions(FeaturePlugin):
     """Step 36: Interaction features -- amplify weak signals via strong ones."""
+
     name = "interactions"
     version = "1.0"
     dependencies = ["transfer_impact"]
@@ -1195,6 +1264,7 @@ class Step36Interactions(FeaturePlugin):
 
 class Step37Contextual(FeaturePlugin):
     """Step 37: Contextual features (kickoff time, day of week, season phase, etc.)."""
+
     name = "contextual"
     version = "1.0"
     dependencies = ["interactions"]
@@ -1212,6 +1282,7 @@ class Step38SubstitutionPatterns(FeaturePlugin):
     data accumulates in data/lineup_history/substitutions.json.
     non_critical=True so a missing ledger never breaks the pipeline.
     """
+
     name = "substitution_patterns"
     version = "1.0"
     dependencies = ["contextual"]
@@ -1241,6 +1312,7 @@ class Step39ShotLevelXg(FeaturePlugin):
     decomposition (counter-attack, set-piece, penalty xG shares), distance
     and big-chance rates.
     """
+
     name = "shot_level_xg"
     version = "1.0"
     dependencies = []
@@ -1252,13 +1324,13 @@ class Step39ShotLevelXg(FeaturePlugin):
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_shot_level_features(state.feature_df)
-        log.info("  Step 39 (shot_level_xg) added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        log.info("  Step 39 (shot_level_xg) added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
 class Step40SituationalXg(FeaturePlugin):
     """Step 40: Situational xG share decomposition (open-play / set-piece / counter / penalty)."""
+
     name = "situational_xg"
     version = "1.0"
     dependencies = ["shot_level_xg"]
@@ -1270,13 +1342,13 @@ class Step40SituationalXg(FeaturePlugin):
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_situational_xg_features(state.feature_df)
-        log.info("  Step 40 (situational_xg) added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        log.info("  Step 40 (situational_xg) added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
 class Step41MissingPlayers(FeaturePlugin):
     """Step 41: Match-time missing players from Sofascore raw JSON `missing_players` arrays."""
+
     name = "missing_players_match_time"
     version = "1.0"
     dependencies = []
@@ -1292,13 +1364,13 @@ class Step41MissingPlayers(FeaturePlugin):
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_missing_players_features(state.feature_df)
-        log.info("  Step 41 (missing_players) added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        log.info("  Step 41 (missing_players) added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
 class Step42FirstHalfSplits(FeaturePlugin):
     """Step 42: First-half / second-half stat splits from Sofascore team_stats periods."""
+
     name = "first_half_splits"
     version = "1.0"
     dependencies = []
@@ -1314,13 +1386,13 @@ class Step42FirstHalfSplits(FeaturePlugin):
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_first_half_splits_features(state.feature_df)
-        log.info("  Step 42 (first_half_splits) added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        log.info("  Step 42 (first_half_splits) added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
 class Step43EuropeanCongestion(FeaturePlugin):
     """Step 43: European + Coppa Italia fixture-congestion enrichment."""
+
     name = "european_congestion"
     version = "1.0"
     dependencies = ["congestion"]
@@ -1332,13 +1404,13 @@ class Step43EuropeanCongestion(FeaturePlugin):
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_european_congestion_features(state.feature_df)
-        log.info("  Step 43 (european_congestion) added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        log.info("  Step 43 (european_congestion) added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
 class Step44EspnRecord(FeaturePlugin):
     """Step 44: form, xG ratings and squad strength from the ESPN match record."""
+
     name = "espn_record"
     version = "1.0"
     dependencies = []
@@ -1355,8 +1427,7 @@ class Step44EspnRecord(FeaturePlugin):
             return state
         _cols_before = len(state.feature_df.columns)
         state.feature_df = add_espn_features(state.feature_df)
-        log.info("  Step 44 (espn_record) added %d new columns",
-                 len(state.feature_df.columns) - _cols_before)
+        log.info("  Step 44 (espn_record) added %d new columns", len(state.feature_df.columns) - _cols_before)
         return state
 
 
@@ -1453,9 +1524,9 @@ def _create_pipeline(league: str | None = None) -> FeaturePipeline:
     return pipeline
 
 
-def _build_features_for_matches(matches: pd.DataFrame,
-                                season: str | None = None,
-                                league: str | None = None) -> pd.DataFrame:
+def _build_features_for_matches(
+    matches: pd.DataFrame, season: str | None = None, league: str | None = None
+) -> pd.DataFrame:
     """Build features for a single league's matches.
 
     This is the core feature-building pipeline extracted from build_features()
@@ -1479,8 +1550,7 @@ def _build_features_for_matches(matches: pd.DataFrame,
     pre_clean = len(feature_df.columns)
 
     # 1. Drop Unnamed / level_0 artifacts from HTML header parsing
-    garbage_cols = [c for c in feature_df.columns
-                    if "Unnamed" in c or "level_0" in c]
+    garbage_cols = [c for c in feature_df.columns if "Unnamed" in c or "level_0" in c]
     if garbage_cols:
         feature_df = feature_df.drop(columns=garbage_cols)
         log.info("Dropped %d Unnamed/level_0 artifact columns:", len(garbage_cols))
@@ -1489,8 +1559,7 @@ def _build_features_for_matches(matches: pd.DataFrame,
 
     # 2. Drop constant (zero-variance) columns — useless for ML
     nunique = feature_df.nunique(dropna=True)
-    constant_cols = [c for c in nunique.index
-                     if nunique[c] <= 1 and c not in {"result", "league"}]
+    constant_cols = [c for c in nunique.index if nunique[c] <= 1 and c not in {"result", "league"}]
     if constant_cols:
         feature_df = feature_df.drop(columns=constant_cols)
         log.info("Dropped %d constant/zero-variance columns:", len(constant_cols))
@@ -1499,8 +1568,7 @@ def _build_features_for_matches(matches: pd.DataFrame,
 
     # 3. Drop columns with >95% null — no signal, just noise
     null_pct = feature_df.isnull().mean()
-    high_null_cols = [c for c in null_pct.index
-                      if null_pct[c] > 0.95 and c in feature_df.columns]
+    high_null_cols = [c for c in null_pct.index if null_pct[c] > 0.95 and c in feature_df.columns]
     if high_null_cols:
         feature_df = feature_df.drop(columns=high_null_cols)
         log.info("Dropped %d columns with >95%% null values:", len(high_null_cols))
@@ -1518,8 +1586,7 @@ def _build_features_for_matches(matches: pd.DataFrame,
     # Fix: require a minimum NON-NaN overlap of MIN_PAIR_OVERLAP rows before
     # we trust the correlation enough to drop a column.
     MIN_PAIR_OVERLAP = 200
-    numeric_cols = [c for c in feature_df.columns
-                    if feature_df[c].dtype in ("float64", "float32", "int64", "int32")]
+    numeric_cols = [c for c in feature_df.columns if feature_df[c].dtype in ("float64", "float32", "int64", "int32")]
     if len(numeric_cols) > 1:
         dup_to_drop = set()
         # Use dropna so the all-pairs correlation is computed on the same
@@ -1547,16 +1614,15 @@ def _build_features_for_matches(matches: pd.DataFrame,
                     # Estimate the pair's non-NaN overlap; if both columns
                     # have many NaNs the actual overlap can be tiny even
                     # when each individually has decent coverage.
-                    pair_overlap = min(
-                        non_null_count.iloc[i], non_null_count.iloc[j]
-                    )
+                    pair_overlap = min(non_null_count.iloc[i], non_null_count.iloc[j])
                     if pair_overlap < MIN_PAIR_OVERLAP:
                         continue
                     dup_to_drop.add(numeric_cols[j])
         if dup_to_drop:
             feature_df = feature_df.drop(columns=list(dup_to_drop))
-            log.info("Dropped %d exact-duplicate columns (|r| >= 0.999, overlap >= %d):",
-                     len(dup_to_drop), MIN_PAIR_OVERLAP)
+            log.info(
+                "Dropped %d exact-duplicate columns (|r| >= 0.999, overlap >= %d):", len(dup_to_drop), MIN_PAIR_OVERLAP
+            )
             for col in sorted(dup_to_drop)[:30]:
                 log.info("  [exact-dup] %s", col)
 
@@ -1575,8 +1641,12 @@ def _build_features_for_matches(matches: pd.DataFrame,
         for old, new in sorted(rename_map.items())[:20]:
             log.info("  %s -> %s", old, new)
 
-    log.info("Column cleanup: %d -> %d columns (dropped %d total)",
-             pre_clean, len(feature_df.columns), pre_clean - len(feature_df.columns))
+    log.info(
+        "Column cleanup: %d -> %d columns (dropped %d total)",
+        pre_clean,
+        len(feature_df.columns),
+        pre_clean - len(feature_df.columns),
+    )
 
     # Add target columns
     feature_df["result"] = feature_df.apply(_match_result, axis=1)
@@ -1638,22 +1708,22 @@ def build_features(season: str | None = None) -> pd.DataFrame:
     # If multi-league data, build features per-league then combine
     leagues = matches["league"].unique()
     if len(leagues) > 1:
-        log.info("Multi-league data detected: %s. Building features per-league.",
-                 list(leagues))
+        log.info("Multi-league data detected: %s. Building features per-league.", list(leagues))
         all_features = []
         for league in leagues:
             league_matches = matches[matches["league"] == league].copy()
-            log.info("--- Building features for %s (%d matches) ---",
-                     league, len(league_matches))
-            features = _build_features_for_matches(
-                league_matches, season, league=league
-            )
+            log.info("--- Building features for %s (%d matches) ---", league, len(league_matches))
+            features = _build_features_for_matches(league_matches, season, league=league)
             if not features.empty:
                 # Save per-league parquet (source of truth for per-league training)
                 league_out = features_path(league=league)
                 _atomic_to_parquet(features, league_out)
-                log.info("Per-league features saved: %s (%d rows x %d cols)",
-                         league_out, len(features), len(features.columns))
+                log.info(
+                    "Per-league features saved: %s (%d rows x %d cols)",
+                    league_out,
+                    len(features),
+                    len(features.columns),
+                )
                 all_features.append(features)
 
         if not all_features:
@@ -1662,9 +1732,7 @@ def build_features(season: str | None = None) -> pd.DataFrame:
         feature_df = pd.concat(all_features, ignore_index=True)
 
         # Sort by date across all leagues
-        feature_df["_sort_date"] = pd.to_datetime(
-            feature_df["match_date"], errors="coerce"
-        )
+        feature_df["_sort_date"] = pd.to_datetime(feature_df["match_date"], errors="coerce")
         feature_df = feature_df.sort_values("_sort_date").reset_index(drop=True)
         feature_df.drop(columns=["_sort_date"], inplace=True)
     else:
@@ -1674,19 +1742,20 @@ def build_features(season: str | None = None) -> pd.DataFrame:
         # check read features_{league}.parquet; before this a single-league
         # build wrote features.parquet only and left them without input.
         only = str(leagues[0])
-        feature_df = _build_features_for_matches(
-            matches, season, league=only
-        )
+        feature_df = _build_features_for_matches(matches, season, league=only)
         if not feature_df.empty:
             league_out = features_path(league=only)
             _atomic_to_parquet(feature_df, league_out)
-            log.info("Per-league features saved: %s (%d rows x %d cols)",
-                     league_out, len(feature_df), len(feature_df.columns))
+            log.info(
+                "Per-league features saved: %s (%d rows x %d cols)",
+                league_out,
+                len(feature_df),
+                len(feature_df.columns),
+            )
 
     # Tag columns: mark which are safe for ML input vs metadata/leakage
     ml_cols = get_ml_feature_columns(feature_df)
-    log.info("ML-safe feature columns: %d / %d total",
-             len(ml_cols), len(feature_df.columns))
+    log.info("ML-safe feature columns: %d / %d total", len(ml_cols), len(feature_df.columns))
 
     # Save
     out_path = features_path()
@@ -1701,34 +1770,26 @@ def build_features(season: str | None = None) -> pd.DataFrame:
     return feature_df
 
 
-
-
-
 def _load_historical_matches(league: str) -> pd.DataFrame:
     """Played matches for one league from matches.parquet, de-duplicated."""
     matches_p = parsed_path("matches")
     if not matches_p.exists():
         raise FileNotFoundError(f"matches.parquet not found at {matches_p}")
     historical = pd.read_parquet(matches_p)
-    historical = historical.drop_duplicates(
-        subset=["home_team", "away_team", "match_date", "season"], keep="first"
-    )
+    historical = historical.drop_duplicates(subset=["home_team", "away_team", "match_date", "season"], keep="first")
     if "league" in historical.columns:
         historical = historical[historical["league"] == league].copy()
     return historical
 
 
-def _fixture_frame(fixtures: pd.DataFrame, historical: pd.DataFrame,
-                   league: str) -> pd.DataFrame:
+def _fixture_frame(fixtures: pd.DataFrame, historical: pd.DataFrame, league: str) -> pd.DataFrame:
     """Shape unplayed fixtures like matches.parquet rows (NaN scores, canonical
     match_id) and return them appended to `historical`, sorted by date."""
     # every matches.parquet column, NaN where a fixture cannot know it yet
     fix = fixtures.reindex(columns=historical.columns).copy()
     fix["league"] = league
     fix["league_name"] = (
-        historical["league_name"].iloc[0]
-        if "league_name" in historical.columns and len(historical)
-        else league
+        historical["league_name"].iloc[0] if "league_name" in historical.columns and len(historical) else league
     )
     fix["home_score"] = np.nan
     fix["away_score"] = np.nan
@@ -1737,21 +1798,21 @@ def _fixture_frame(fixtures: pd.DataFrame, historical: pd.DataFrame,
     # Without it every fixture row carried match_id=NaN and the per-match
     # merges downstream joined NaN to NaN (measured 2026-08-31: a 10-fixture
     # build exploded to 1,008,000 rows at derived_match_level and was OOM-killed).
-    fix["match_id"] = (fix["match_date"].dt.strftime("%Y-%m-%d") + "_"
-                       + fix["home_team"].astype(str) + "_" + fix["away_team"].astype(str))
+    fix["match_id"] = (
+        fix["match_date"].dt.strftime("%Y-%m-%d")
+        + "_"
+        + fix["home_team"].astype(str)
+        + "_"
+        + fix["away_team"].astype(str)
+    )
     if "matchweek" in fix.columns and "matchweek" in historical.columns:
         # derived.py: ppg_pace = league_points / matchweek. An unplayed fixture
         # is the round after the last one played in its season (1 for a new one).
-        season_max_mw = (
-            pd.to_numeric(historical["matchweek"], errors="coerce")
-            .groupby(historical["season"]).max()
-        )
+        season_max_mw = pd.to_numeric(historical["matchweek"], errors="coerce").groupby(historical["season"]).max()
         next_mw = fix["season"].map(season_max_mw).fillna(0) + 1
         fix["matchweek"] = pd.to_numeric(fix["matchweek"], errors="coerce").fillna(next_mw)
 
-    combined = pd.concat([historical, fix], ignore_index=True).sort_values(
-        "match_date"
-    ).reset_index(drop=True)
+    combined = pd.concat([historical, fix], ignore_index=True).sort_values("match_date").reset_index(drop=True)
 
     return combined
 
@@ -1799,18 +1860,11 @@ def build_upcoming_features(
         historical = _load_historical_matches(league)
     combined = _fixture_frame(fixtures, historical, league)
 
-    feats = _build_features_for_matches(
-        combined, season=None, league=league
-    )
+    feats = _build_features_for_matches(combined, season=None, league=league)
 
     feats["match_date"] = pd.to_datetime(feats["match_date"])
-    fix_keys = set(zip(fixtures["home_team"], fixtures["away_team"],
-                       pd.to_datetime(fixtures["match_date"])))
-    upcoming_feats = feats[
-        feats[["home_team", "away_team", "match_date"]]
-        .apply(tuple, axis=1)
-        .isin(fix_keys)
-    ].copy()
+    fix_keys = set(zip(fixtures["home_team"], fixtures["away_team"], pd.to_datetime(fixtures["match_date"])))
+    upcoming_feats = feats[feats[["home_team", "away_team", "match_date"]].apply(tuple, axis=1).isin(fix_keys)].copy()
 
     if upcoming_feats.empty:
         raise ValueError(
@@ -1828,8 +1882,7 @@ def upcoming_features_path(league: str) -> Path:
     return DATA_DIR / "features" / f"upcoming_features_{league}.parquet"
 
 
-def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10,
-                                now=None) -> dict:
+def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10, now=None) -> dict:
     """Run the REAL 58-step feature pipeline over the next `horizon_days` of
     fixtures and persist one row per fixture to upcoming_features_{league}.parquet.
 
@@ -1853,12 +1906,23 @@ def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10,
         if not rows:
             log.info("upcoming features: no %s fixtures in the next %dd", league, horizon_days)
             continue
-        fx = pd.DataFrame({
-            "home_team": [r["home_team"] for r in rows],
-            "away_team": [r["away_team"] for r in rows],
-            "match_date": pd.to_datetime([r["date"] for r in rows]),
-            "season": season,
-        }).drop_duplicates(subset=["home_team", "away_team", "match_date"])
+        fx = pd.DataFrame(
+            {
+                "home_team": [r["home_team"] for r in rows],
+                "away_team": [r["away_team"] for r in rows],
+                "match_date": pd.to_datetime([r["date"] for r in rows]),
+                "season": season,
+            }
+        ).drop_duplicates(subset=["home_team", "away_team", "match_date"])
+        # Fixtures have no archive weather: fetch their forecast BEFORE the build
+        # so _add_weather finds a row for each (the O/U models read
+        # precipitation/rain/temperature_min). Never fails the build: NaN stays NaN.
+        try:
+            from scraper.weather import fetch_forecast_weather_for_fixtures
+
+            fetch_forecast_weather_for_fixtures(fx, now=now)
+        except Exception:
+            log.exception("upcoming features: %s forecast weather failed", league)
         try:
             feats = build_upcoming_features(fx, league=league)
         except Exception:
@@ -1895,30 +1959,63 @@ def get_ml_feature_columns(df: pd.DataFrame) -> list[str]:
       - Target column: result
     """
     EXCLUDE_EXACT = {
-        "match_id", "season", "match_date", "kickoff_time", "matchweek",
-        "home_team", "away_team",
-        "venue", "attendance", "referee", "data_source",
-        "league", "league_name",
-        "home_manager", "away_manager", "home_captain", "away_captain",
-        "home_formation", "away_formation", "formation_confidence",
-        "home_score", "away_score",
-        "home_xg", "away_xg",
-        "home_ht_score", "away_ht_score",
+        "match_id",
+        "season",
+        "match_date",
+        "kickoff_time",
+        "matchweek",
+        "home_team",
+        "away_team",
+        "venue",
+        "attendance",
+        "referee",
+        "data_source",
+        "league",
+        "league_name",
+        "home_manager",
+        "away_manager",
+        "home_captain",
+        "away_captain",
+        "home_formation",
+        "away_formation",
+        "formation_confidence",
+        "home_score",
+        "away_score",
+        "home_xg",
+        "away_xg",
+        "home_ht_score",
+        "away_ht_score",
         "result",
         # Same-match shot totals (leakage)
-        "home_shots_total", "away_shots_total",
+        "home_shots_total",
+        "away_shots_total",
         # Half-time stats (leakage — known after the match)
-        "home_ht_goals", "away_ht_goals", "ht_result",
+        "home_ht_goals",
+        "away_ht_goals",
+        "ht_result",
         # Post-match lineup ratings (leakage — computed from match performance)
-        "home_lineup_rating_mean", "away_lineup_rating_mean",
+        "home_lineup_rating_mean",
+        "away_lineup_rating_mean",
         "lineup_rating_mean_diff",
         # Noise features — near-zero predictive signal, dilute gradient splits
-        "kickoff_hour", "is_night_match", "is_evening_kickoff", "is_primetime",
-        "is_early_kickoff", "is_monday_night",
-        "day_of_week", "is_weekend", "is_midweek",
-        "is_august", "is_december", "is_january", "is_may",
-        "is_late_season", "season_phase",
-        "nothing_to_play_for", "safe_from_relegation", "out_of_europe",
+        "kickoff_hour",
+        "is_night_match",
+        "is_evening_kickoff",
+        "is_primetime",
+        "is_early_kickoff",
+        "is_monday_night",
+        "day_of_week",
+        "is_weekend",
+        "is_midweek",
+        "is_august",
+        "is_december",
+        "is_january",
+        "is_may",
+        "is_late_season",
+        "season_phase",
+        "nothing_to_play_for",
+        "safe_from_relegation",
+        "out_of_europe",
         # Signing INTEGRATION curve — measured worthless 2026-08-01.
         # `features/transfer_impact_analysis.INTEGRATION_CURVES` is 32 hand-picked
         # constants (8 positions x 4 stages) feeding `compute_integration_curve`,
@@ -1977,20 +2074,35 @@ def get_ml_feature_columns(df: pd.DataFrame) -> list[str]:
         # selects by model metadata, never by this function. Delete
         # INTEGRATION_CURVES and compute_integration_curve once no live model
         # references the columns, i.e. after the next full retrain.
-        "home_signing_integration", "away_signing_integration",
+        "home_signing_integration",
+        "away_signing_integration",
         # Zero-importance features (confirmed 0.0 in feature importance analysis)
-        "home_xg_attack_strength", "away_xg_attack_strength",
-        "home_xg_defense_strength", "away_xg_defense_strength",
-        "xg_attack_strength_diff", "xg_defense_strength_diff",
-        "home_short_rest", "away_short_rest",
-        "home_very_short_rest", "away_very_short_rest",
+        "home_xg_attack_strength",
+        "away_xg_attack_strength",
+        "home_xg_defense_strength",
+        "away_xg_defense_strength",
+        "xg_attack_strength_diff",
+        "xg_defense_strength_diff",
+        "home_short_rest",
+        "away_short_rest",
+        "home_very_short_rest",
+        "away_very_short_rest",
         # Features unavailable at prediction time (100% NaN for upcoming matches)
         # Referee features: assigned close to kickoff, not available when predictions run
-        "ref_avg_reds", "ref_big_match_cards", "ref_last_match_reds",
-        "ref_regression_signal", "ref_strictness_trend", "ref_vs_away_team_bias",
-        "ref_avg_yellows", "ref_home_bias", "ref_home_cards_bias",
-        "ref_vs_home_team_bias", "ref_avg_total_goals", "ref_avg_xg",
-        "ref_xg_vs_league", "ref_matches",
+        "ref_avg_reds",
+        "ref_big_match_cards",
+        "ref_last_match_reds",
+        "ref_regression_signal",
+        "ref_strictness_trend",
+        "ref_vs_away_team_bias",
+        "ref_avg_yellows",
+        "ref_home_bias",
+        "ref_home_cards_bias",
+        "ref_vs_home_team_bias",
+        "ref_avg_total_goals",
+        "ref_avg_xg",
+        "ref_xg_vs_league",
+        "ref_matches",
         # Weather: not reliably available at prediction time
         "weather_relative_humidity_2m_mean",
         # Transfer net-squad-delta (2026-27 build): GATED OUT of live ML until a
@@ -2007,15 +2119,12 @@ def get_ml_feature_columns(df: pd.DataFrame) -> list[str]:
         # to re-enable ONCE the backtest passes (project cardinal rule: a feature
         # is production after a held-out backtest beats base rate, not before).
         "net_squad_delta_diff",
-        "home_net_squad_delta", "away_net_squad_delta",
+        "home_net_squad_delta",
+        "away_net_squad_delta",
     }
 
     # Raw match-day stat columns that leak current-match info
-    EXCLUDE_PREFIXED_STATS = {
-        f"{side}_{stat}"
-        for side in ("home", "away")
-        for stat in STAT_COLUMNS
-    }
+    EXCLUDE_PREFIXED_STATS = {f"{side}_{stat}" for side in ("home", "away") for stat in STAT_COLUMNS}
     # Also exclude the _count/_total variants
     EXCLUDE_PREFIXED_STATS.update(
         f"{side}_{stat}_{suffix}"
@@ -2035,11 +2144,9 @@ def get_ml_feature_columns(df: pd.DataFrame) -> list[str]:
     _merge_artifacts = {c for c in df.columns if c.endswith("_x") or c.endswith("_y")}
 
     ml_cols = [
-        c for c in df.columns
-        if c not in exclude
-        and c not in _merge_artifacts
-        and "Unnamed" not in c
-        and "level_0" not in c
+        c
+        for c in df.columns
+        if c not in exclude and c not in _merge_artifacts and "Unnamed" not in c and "level_0" not in c
     ]
 
     # If Sofascore domain indices exist, exclude raw ss_roll_ features from ML.
@@ -2049,13 +2156,14 @@ def get_ml_feature_columns(df: pd.DataFrame) -> list[str]:
     if ss_idx_cols:
         _raw_ss_prefixes = ("home_ss_roll_", "away_ss_roll_", "ss_diff_ss_roll_")
         _raw_ss_extra = {
-            "ss_coverage", "ss_xg_coverage", "top2_xg_share",
-            "home_top2_xg_share", "away_top2_xg_share", "ss_diff_top2_xg_share",
+            "ss_coverage",
+            "ss_xg_coverage",
+            "top2_xg_share",
+            "home_top2_xg_share",
+            "away_top2_xg_share",
+            "ss_diff_top2_xg_share",
         }
-        ml_cols = [
-            c for c in ml_cols
-            if not c.startswith(_raw_ss_prefixes) and c not in _raw_ss_extra
-        ]
+        ml_cols = [c for c in ml_cols if not c.startswith(_raw_ss_prefixes) and c not in _raw_ss_extra]
 
     return ml_cols
 
@@ -2102,17 +2210,18 @@ def _add_contextual_features(df: pd.DataFrame) -> pd.DataFrame:
         _league = df["league"].iloc[0] if "league" in df.columns else None
         _max_mw = get_matchweeks(_league)
         # Dynamic thresholds scaled to the league's matchweek count
-        _early = round(_max_mw * 0.13)    # ~5 for 38-mw leagues
-        _mid_lo = round(_max_mw * 0.39)   # ~15
-        _mid_hi = round(_max_mw * 0.66)   # ~25
-        _late = round(_max_mw * 0.87)     # ~33
-        _run_in = round(_max_mw * 0.79)   # ~30
+        _early = round(_max_mw * 0.13)  # ~5 for 38-mw leagues
+        _mid_lo = round(_max_mw * 0.39)  # ~15
+        _mid_hi = round(_max_mw * 0.66)  # ~25
+        _late = round(_max_mw * 0.87)  # ~33
+        _run_in = round(_max_mw * 0.79)  # ~30
         df["is_early_season"] = (mw <= _early).astype(int)
         df["is_mid_season"] = ((mw >= _mid_lo) & (mw <= _mid_hi)).astype(int)
         df["is_late_season"] = (mw >= _late).astype(int)
         df["is_run_in"] = (mw >= _run_in).astype(int)
         df["season_phase"] = pd.cut(
-            mw, bins=[0, _early, _mid_lo, _mid_hi, _late, _max_mw],
+            mw,
+            bins=[0, _early, _mid_lo, _mid_hi, _late, _max_mw],
             labels=[1, 2, 3, 4, 5],
         ).astype(float)
         added += 5
@@ -2138,9 +2247,7 @@ def _add_contextual_features(df: pd.DataFrame) -> pd.DataFrame:
         for prefix in ["home", "away"]:
             rest_col = f"{prefix}_rest_days"
             if rest_col in df.columns:
-                df[f"{prefix}_travel_fatigue"] = (
-                    df["travel_distance_km"] / df[rest_col].clip(lower=1)
-                ).fillna(0)
+                df[f"{prefix}_travel_fatigue"] = (df["travel_distance_km"] / df[rest_col].clip(lower=1)).fillna(0)
                 added += 1
 
     # 7. Derby xG adjustment (derbies tend to be lower-scoring: 1.8 vs 2.6 avg total goals)
@@ -2160,9 +2267,7 @@ def _add_contextual_features(df: pd.DataFrame) -> pd.DataFrame:
             if pos_col in df.columns:
                 pos = pd.to_numeric(df[pos_col], errors="coerce").fillna(10)
                 # Mid-table (8-14), late season (>28), not fighting for anything
-                df[f"{prefix}_nothing_to_play_for"] = (
-                    (pos >= 8) & (pos <= 14) & (mw >= 28)
-                ).astype(int)
+                df[f"{prefix}_nothing_to_play_for"] = ((pos >= 8) & (pos <= 14) & (mw >= 28)).astype(int)
                 added += 1
 
     log.info("Added %d contextual timing/situation features", added)
@@ -2182,18 +2287,29 @@ def _validate_features(df: pd.DataFrame) -> pd.DataFrame:
     violations = {}
 
     # Signed column patterns — these are differences/interactions that legitimately go negative
-    _SIGNED_PATTERNS = ("diff", "trend", "overperformance", "mismatch", "signal",
-                        "advantage", "disruption", "momentum", "boost", "_x_")
+    _SIGNED_PATTERNS = (
+        "diff",
+        "trend",
+        "overperformance",
+        "mismatch",
+        "signal",
+        "advantage",
+        "disruption",
+        "momentum",
+        "boost",
+        "_x_",
+    )
 
     def _is_signed(col: str) -> bool:
         cl = col.lower()
         return any(p in cl for p in _SIGNED_PATTERNS)
 
     # xG columns: must be >= 0 (only raw/rolling xG, not diffs or derived)
-    xg_cols = [c for c in df.columns
-               if "xg" in c.lower()
-               and df[c].dtype in ("float64", "float32", "int64")
-               and not _is_signed(c)]
+    xg_cols = [
+        c
+        for c in df.columns
+        if "xg" in c.lower() and df[c].dtype in ("float64", "float32", "int64") and not _is_signed(c)
+    ]
     for col in xg_cols:
         neg_count = (df[col] < 0).sum()
         if neg_count > 0:
@@ -2201,10 +2317,13 @@ def _validate_features(df: pd.DataFrame) -> pd.DataFrame:
             df[col] = df[col].clip(lower=0)
 
     # Probability columns: must be in [0, 1]
-    prob_cols = [c for c in df.columns
-                 if ("_rate" in c or "probability" in c or "win_rate" in c or "_prob" in c)
-                 and df[c].dtype in ("float64", "float32")
-                 and not _is_signed(c)]
+    prob_cols = [
+        c
+        for c in df.columns
+        if ("_rate" in c or "probability" in c or "win_rate" in c or "_prob" in c)
+        and df[c].dtype in ("float64", "float32")
+        and not _is_signed(c)
+    ]
     for col in prob_cols:
         out_of_range = ((df[col] < 0) | (df[col] > 1)).sum()
         if out_of_range > 0:
@@ -2212,9 +2331,9 @@ def _validate_features(df: pd.DataFrame) -> pd.DataFrame:
             df[col] = df[col].clip(lower=0, upper=1)
 
     # Elo columns: only absolute ratings (home_elo, away_elo), NOT diffs or interactions
-    elo_abs_cols = [c for c in df.columns
-                    if c in ("home_elo", "away_elo")
-                    and df[c].dtype in ("float64", "float32", "int64")]
+    elo_abs_cols = [
+        c for c in df.columns if c in ("home_elo", "away_elo") and df[c].dtype in ("float64", "float32", "int64")
+    ]
     for col in elo_abs_cols:
         out_of_range = ((df[col] < 800) | (df[col] > 2200)).sum()
         if out_of_range > 0:
@@ -2222,7 +2341,9 @@ def _validate_features(df: pd.DataFrame) -> pd.DataFrame:
             df[col] = df[col].clip(lower=800, upper=2200)
 
     # Rolling averages: must be >= 0
-    roll_cols = [c for c in df.columns if c.startswith(("home_roll_", "away_roll_")) and df[c].dtype in ("float64", "float32")]
+    roll_cols = [
+        c for c in df.columns if c.startswith(("home_roll_", "away_roll_")) and df[c].dtype in ("float64", "float32")
+    ]
     for col in roll_cols:
         neg_count = (df[col] < 0).sum()
         if neg_count > 0:
@@ -2307,10 +2428,10 @@ def _add_league_position_context(df: pd.DataFrame) -> pd.DataFrame:
 
         # Position zone classification
         zone = pd.Series(4, index=df.index)  # default: midtable
-        zone = zone.where(pos.isna() | (pos > 2), 1)     # title race: pos 1-2
-        zone = zone.where(pos.isna() | ~((pos > 2) & (pos <= 4)), 2)   # CL zone: 3-4
-        zone = zone.where(pos.isna() | ~((pos > 4) & (pos <= 6)), 3)   # EL zone: 5-6
-        zone = zone.where(pos.isna() | (pos < 18), 5)     # relegation: 18-20
+        zone = zone.where(pos.isna() | (pos > 2), 1)  # title race: pos 1-2
+        zone = zone.where(pos.isna() | ~((pos > 2) & (pos <= 4)), 2)  # CL zone: 3-4
+        zone = zone.where(pos.isna() | ~((pos > 4) & (pos <= 6)), 3)  # EL zone: 5-6
+        zone = zone.where(pos.isna() | (pos < 18), 5)  # relegation: 18-20
         df[f"{prefix}_position_zone"] = zone.where(pos.notna())
 
     # Points gaps: compute actual point difference to 4th and 18th place
@@ -2339,10 +2460,18 @@ def _add_league_position_context(df: pd.DataFrame) -> pd.DataFrame:
             df[f"{prefix}_points_to_cl_zone"] = (pts - pts_at_4).round(1)
             df[f"{prefix}_points_to_relegation"] = (pts - pts_at_18).round(1)
 
-    added = sum(1 for c in ["home_position_zone", "away_position_zone",
-                             "home_points_to_cl_zone", "away_points_to_cl_zone",
-                             "home_points_to_relegation", "away_points_to_relegation"]
-                if c in df.columns)
+    added = sum(
+        1
+        for c in [
+            "home_position_zone",
+            "away_position_zone",
+            "home_points_to_cl_zone",
+            "away_points_to_cl_zone",
+            "home_points_to_relegation",
+            "away_points_to_relegation",
+        ]
+        if c in df.columns
+    )
     log.info("Added %d league position context features", added)
     return df
 
@@ -2351,9 +2480,22 @@ def _pivot_to_match_level(matches: pd.DataFrame, team_log: pd.DataFrame) -> pd.D
     """Pivot team-level features back to match-level with home_*/away_* prefixes."""
     # Identify feature columns (everything added beyond the base columns)
     base_cols = {
-        "match_id", "match_date", "season", "matchweek", "team", "opponent",
-        "is_home", "goals_scored", "goals_conceded", "result", "points",
-        "clean_sheet", "xg_for", "xg_against", "formation", "league",
+        "match_id",
+        "match_date",
+        "season",
+        "matchweek",
+        "team",
+        "opponent",
+        "is_home",
+        "goals_scored",
+        "goals_conceded",
+        "result",
+        "points",
+        "clean_sheet",
+        "xg_for",
+        "xg_against",
+        "formation",
+        "league",
     }
     # Exclude raw team stats that are already in matches as home_*/away_*
     base_cols.update(STAT_COLUMNS)
@@ -2388,7 +2530,9 @@ def _add_interaction_features(df: pd.DataFrame) -> pd.DataFrame:
 
     # 1. Elo x form: strong team in good form vs weak team in bad form
     if "elo_diff" in df.columns and "home_roll_5_points" in df.columns:
-        form_diff = df["home_roll_5_points"].fillna(0) - df.get("away_roll_5_points", pd.Series(0, index=df.index)).fillna(0)
+        form_diff = df["home_roll_5_points"].fillna(0) - df.get(
+            "away_roll_5_points", pd.Series(0, index=df.index)
+        ).fillna(0)
         df["elo_x_form"] = (df["elo_diff"].fillna(0) * form_diff / 10).round(3)
         added += 1
 
@@ -2401,9 +2545,9 @@ def _add_interaction_features(df: pd.DataFrame) -> pd.DataFrame:
 
     # 3. League position differential
     if "home_league_pos" in df.columns and "away_league_pos" in df.columns:
-        df["league_pos_diff"] = (
-            df["away_league_pos"].fillna(10) - df["home_league_pos"].fillna(10)
-        ).round(0)  # positive = home is higher in table
+        df["league_pos_diff"] = (df["away_league_pos"].fillna(10) - df["home_league_pos"].fillna(10)).round(
+            0
+        )  # positive = home is higher in table
         added += 1
 
     # 4. Rest days advantage
@@ -2419,8 +2563,9 @@ def _add_interaction_features(df: pd.DataFrame) -> pd.DataFrame:
     # 5. xG overperformance: goals vs xG indicates luck (regression candidate)
     if "home_roll_5_goals_scored" in df.columns and "home_roll_5_xg_for" in df.columns:
         home_ovp = df["home_roll_5_goals_scored"].fillna(0) - df["home_roll_5_xg_for"].fillna(0)
-        away_ovp = df.get("away_roll_5_goals_scored", pd.Series(0, index=df.index)).fillna(0) - \
-                   df.get("away_roll_5_xg_for", pd.Series(0, index=df.index)).fillna(0)
+        away_ovp = df.get("away_roll_5_goals_scored", pd.Series(0, index=df.index)).fillna(0) - df.get(
+            "away_roll_5_xg_for", pd.Series(0, index=df.index)
+        ).fillna(0)
         df["xg_overperformance_diff"] = (home_ovp - away_ovp).round(3)
         added += 1
 
@@ -2436,51 +2581,40 @@ def _add_interaction_features(df: pd.DataFrame) -> pd.DataFrame:
     # 7. Elo × xG signal: quality gap amplified by recent scoring efficiency
     #    elo_diff (10.03 importance) × us_xg_diff (1.59 importance)
     if "elo_diff" in df.columns and "us_xg_diff" in df.columns:
-        df["elo_xg_signal"] = (
-            (df["elo_diff"].fillna(0) / 100) * df["us_xg_diff"].fillna(0)
-        ).round(3)
+        df["elo_xg_signal"] = ((df["elo_diff"].fillna(0) / 100) * df["us_xg_diff"].fillna(0)).round(3)
         added += 1
 
     # 8. Attack strength × form alignment: talent aligned with current form
     #    attack_strength_diff (1.64) × form_points differential
     if "attack_strength_diff" in df.columns and "home_form_points_5" in df.columns:
-        form_diff = (
-            df["home_form_points_5"].fillna(0) -
-            df.get("away_form_points_5", pd.Series(0, index=df.index)).fillna(0)
-        )
-        df["attack_form_alignment"] = (
-            df["attack_strength_diff"].fillna(0) * form_diff / 10
-        ).round(3)
+        form_diff = df["home_form_points_5"].fillna(0) - df.get(
+            "away_form_points_5", pd.Series(0, index=df.index)
+        ).fillna(0)
+        df["attack_form_alignment"] = (df["attack_strength_diff"].fillna(0) * form_diff / 10).round(3)
         added += 1
 
     # 9. H2H × competitiveness: history matters more in close games
     #    h2h_home_win_rate (0.84) × matchup_competitiveness (3.50)
     if "h2h_home_win_rate" in df.columns and "matchup_competitiveness" in df.columns:
         df["h2h_competitiveness_signal"] = (
-            (df["h2h_home_win_rate"].fillna(0.5) - 0.5) *
-            df["matchup_competitiveness"].fillna(0)
+            (df["h2h_home_win_rate"].fillna(0.5) - 0.5) * df["matchup_competitiveness"].fillna(0)
         ).round(3)
         added += 1
 
     # 10. Form × Elo signal: form momentum weighted by quality gap
     #     form_points_5 (0.63) × elo_diff (10.03)
     if "home_form_points_5" in df.columns and "elo_diff" in df.columns:
-        form_diff = (
-            df["home_form_points_5"].fillna(0) -
-            df.get("away_form_points_5", pd.Series(0, index=df.index)).fillna(0)
-        )
-        df["form_elo_signal"] = (
-            form_diff * df["elo_diff"].fillna(0) / 100
-        ).round(3)
+        form_diff = df["home_form_points_5"].fillna(0) - df.get(
+            "away_form_points_5", pd.Series(0, index=df.index)
+        ).fillna(0)
+        df["form_elo_signal"] = (form_diff * df["elo_diff"].fillna(0) / 100).round(3)
         added += 1
 
     # --- Odds-model interaction features (kept) ---
 
     # 11. Sharp-soft divergence x Elo
     if "sharp_soft_home_div" in df.columns and "elo_diff" in df.columns:
-        df["sharp_soft_x_elo"] = (
-            df["sharp_soft_home_div"].fillna(0) * df["elo_diff"].fillna(0)
-        ).round(4)
+        df["sharp_soft_x_elo"] = (df["sharp_soft_home_div"].fillna(0) * df["elo_diff"].fillna(0)).round(4)
         added += 1
 
     # 12. Market prob vs Elo-expected prob: disagreement signal
@@ -2492,17 +2626,17 @@ def _add_interaction_features(df: pd.DataFrame) -> pd.DataFrame:
 
     # 13. Market implied goals vs rolling xG
     if "market_goal_total" in df.columns and "home_roll_5_xg_for" in df.columns:
-        rolling_xg_total = (
-            df["home_roll_5_xg_for"].fillna(0) + df.get("away_roll_5_xg_for", pd.Series(0, index=df.index)).fillna(0)
-        )
+        rolling_xg_total = df["home_roll_5_xg_for"].fillna(0) + df.get(
+            "away_roll_5_xg_for", pd.Series(0, index=df.index)
+        ).fillna(0)
         df["goal_total_vs_xg"] = (df["market_goal_total"].fillna(0) - rolling_xg_total).round(3)
         added += 1
 
     # 14. Asian handicap line x form differential
     if "ah_line_normalized" in df.columns and "home_roll_5_points" in df.columns:
-        form_diff = (
-            df["home_roll_5_points"].fillna(0) - df.get("away_roll_5_points", pd.Series(0, index=df.index)).fillna(0)
-        )
+        form_diff = df["home_roll_5_points"].fillna(0) - df.get(
+            "away_roll_5_points", pd.Series(0, index=df.index)
+        ).fillna(0)
         df["ah_x_form"] = (df["ah_line_normalized"].fillna(0) * form_diff / 10).round(4)
         added += 1
 
@@ -2568,14 +2702,12 @@ def _add_league_draw_features(feature_df: pd.DataFrame) -> pd.DataFrame:
     # same-day peers (and, under any non-date sort, future rows) leaked in.
     # Strictly-before-date matches how an upcoming fixture row computes these.
     from features.strength import asof_mean_before_date
+
     league_col = "league" if "league" in df.columns else None
     _group = [league_col] if league_col else []
-    df["league_home_win_rate"] = asof_mean_before_date(
-        df, _group, "_is_home_win", date_col="_sort_date")
-    df["league_draw_rate"] = asof_mean_before_date(
-        df, _group, "_is_draw", date_col="_sort_date")
-    df["league_avg_goals"] = asof_mean_before_date(
-        df, _group, "_total_goals", date_col="_sort_date")
+    df["league_home_win_rate"] = asof_mean_before_date(df, _group, "_is_home_win", date_col="_sort_date")
+    df["league_draw_rate"] = asof_mean_before_date(df, _group, "_is_draw", date_col="_sort_date")
+    df["league_avg_goals"] = asof_mean_before_date(df, _group, "_total_goals", date_col="_sort_date")
 
     # --- Per-team draw tendency (rolling 10 and 5 matches) ---
     for side in ("home", "away"):
@@ -2616,15 +2748,11 @@ def _add_league_draw_features(feature_df: pd.DataFrame) -> pd.DataFrame:
 
     # both_defenses_strong: higher = both teams concede few goals -> stalemate
     if "home_defense_strength" in df.columns and "away_defense_strength" in df.columns:
-        df["both_defenses_strong"] = np.minimum(
-            df["home_defense_strength"], df["away_defense_strength"]
-        )
+        df["both_defenses_strong"] = np.minimum(df["home_defense_strength"], df["away_defense_strength"])
 
     # both_attacks_weak: higher = neither team has a potent attack -> few goals -> draw
     if "home_attack_strength" in df.columns and "away_attack_strength" in df.columns:
-        df["both_attacks_weak"] = (
-            1.0 - np.maximum(df["home_attack_strength"], df["away_attack_strength"])
-        ).clip(0, 1)
+        df["both_attacks_weak"] = (1.0 - np.maximum(df["home_attack_strength"], df["away_attack_strength"])).clip(0, 1)
 
     # combined_draw_tendency: average of both teams' recent draw frequency
     if "home_draw_tendency_10" in df.columns and "away_draw_tendency_10" in df.columns:
@@ -2634,9 +2762,7 @@ def _add_league_draw_features(feature_df: pd.DataFrame) -> pd.DataFrame:
 
     # defense_similarity: how comparable are the two defenses (1 = identical, <1 = different)
     if "home_defense_strength" in df.columns and "away_defense_strength" in df.columns:
-        df["defense_similarity"] = 1.0 / (
-            1.0 + (df["home_defense_strength"] - df["away_defense_strength"]).abs()
-        )
+        df["defense_similarity"] = 1.0 / (1.0 + (df["home_defense_strength"] - df["away_defense_strength"]).abs())
 
     # low_scoring_signal: average goals conceded recently (lower = draw-conducive)
     gc_home = df.get("home_roll_5_goals_conceded")
@@ -2649,15 +2775,22 @@ def _add_league_draw_features(feature_df: pd.DataFrame) -> pd.DataFrame:
         df["low_scoring_signal"] = (gc_home.fillna(1.5) + gc_away.fillna(1.5)) / 2.0
 
     # Cleanup temp columns
-    df.drop(columns=["_sort_date", "_is_home_win", "_is_draw", "_total_goals"],
-            inplace=True, errors="ignore")
+    df.drop(columns=["_sort_date", "_is_home_win", "_is_draw", "_total_goals"], inplace=True, errors="ignore")
 
     draw_feature_cols = [
-        "league_home_win_rate", "league_draw_rate", "league_avg_goals",
-        "home_draw_tendency_10", "away_draw_tendency_10", "matchup_competitiveness",
-        "home_draw_tendency_5", "away_draw_tendency_5",
-        "both_defenses_strong", "both_attacks_weak", "combined_draw_tendency",
-        "defense_similarity", "low_scoring_signal",
+        "league_home_win_rate",
+        "league_draw_rate",
+        "league_avg_goals",
+        "home_draw_tendency_10",
+        "away_draw_tendency_10",
+        "matchup_competitiveness",
+        "home_draw_tendency_5",
+        "away_draw_tendency_5",
+        "both_defenses_strong",
+        "both_attacks_weak",
+        "combined_draw_tendency",
+        "defense_similarity",
+        "low_scoring_signal",
     ]
     n_new = sum(1 for c in draw_feature_cols if c in df.columns)
     log.info("Added %d league-aware/draw features", n_new)
@@ -2678,12 +2811,19 @@ def _add_weather(feature_df: pd.DataFrame) -> pd.DataFrame:
     if weather_path.exists():
         log.info("Loading cached weather data")
         weather = pd.read_parquet(weather_path)
+        # Unplayed fixtures have no archive row: add their FORECAST row (written
+        # by the daily build_upcoming_feature_rows) so the O/U models' weather
+        # inputs are not NaN at serving time. A played match keeps its archive row.
+        from scraper.weather import merge_forecast_rows
+
+        weather = merge_forecast_rows(weather, weather_path.with_name("weather_forecast.parquet"))
         feature_df = feature_df.merge(weather, on="match_id", how="left")
         return feature_df
 
     # Fall back to estimated weather from our weather module
     try:
         from features.enhanced_weather import add_weather_features
+
         log.info("Using estimated weather from date/location")
         return add_weather_features(feature_df)
     except ImportError:
@@ -2695,6 +2835,7 @@ def _add_venue_features(feature_df: pd.DataFrame) -> pd.DataFrame:
     """Add venue-related features (travel distance, altitude, capacity)."""
     try:
         from features.venue import add_venue_features
+
         return add_venue_features(feature_df)
     except ImportError:
         log.warning("Venue module not available; skipping venue features")
@@ -2725,8 +2866,8 @@ def _add_odds(feature_df: pd.DataFrame, season: str | None) -> pd.DataFrame:
 
     Handles multi-league data by downloading odds for the appropriate league.
     """
-    from scraper.odds import compute_implied_probabilities, download_all_odds, merge_odds_with_matches
     from config.settings import DATA_DIR, LEAGUES
+    from scraper.odds import compute_implied_probabilities, download_all_odds, merge_odds_with_matches
 
     odds_dir = DATA_DIR / "external" / "odds"
 
@@ -2753,20 +2894,20 @@ def _add_odds(feature_df: pd.DataFrame, season: str | None) -> pd.DataFrame:
     # Clean up merge artifacts: when matches.parquet already has odds columns
     # and merge_odds_with_matches adds overlapping ones, pandas creates _x/_y
     # suffixes. Keep _x (from matches.parquet, higher coverage) and drop _y.
-    x_cols = [c for c in feature_df.columns if c.endswith('_x')]
-    y_cols = [c for c in feature_df.columns if c.endswith('_y')]
+    x_cols = [c for c in feature_df.columns if c.endswith("_x")]
+    y_cols = [c for c in feature_df.columns if c.endswith("_y")]
     rename_map = {}
     drop_cols = []
     for xc in x_cols:
         base = xc[:-2]  # strip _x
-        yc = base + '_y'
+        yc = base + "_y"
         if yc in feature_df.columns:
             # Merge: fill _x NaN from _y, then keep as clean name
             feature_df[xc] = feature_df[xc].fillna(feature_df[yc])
             drop_cols.append(yc)
         rename_map[xc] = base
     if drop_cols:
-        feature_df = feature_df.drop(columns=drop_cols, errors='ignore')
+        feature_df = feature_df.drop(columns=drop_cols, errors="ignore")
     if rename_map:
         feature_df = feature_df.rename(columns=rename_map)
         log.info("Cleaned %d odds merge artifacts (_x/_y -> clean names)", len(rename_map))
@@ -2786,6 +2927,7 @@ def _add_market_data(feature_df: pd.DataFrame, season: str | None) -> pd.DataFra
     unprefixed files for Serie A (backward compatible).
     """
     from config.settings import DATA_DIR
+
     tm_dir = DATA_DIR / "external" / "transfermarkt"
     if not tm_dir.exists():
         log.info("No Transfermarkt data found (run 'fetch-transfers' first); skipping")
@@ -2817,14 +2959,26 @@ def _add_market_data(feature_df: pd.DataFrame, season: str | None) -> pd.DataFra
         other_rows = feature_df[~season_mask]
 
         # Drop any market/transfer columns from prior iterations to avoid merge conflicts
-        mv_cols = [c for c in season_rows.columns if any(
-            c.endswith(s) for s in (
-                "_squad_total_value", "_avg_player_value", "_median_player_value",
-                "_max_player_value", "_squad_size", "_transfer_spend",
-                "_transfer_income", "_transfers_in", "_transfers_out",
-                "_net_spend",
+        mv_cols = [
+            c
+            for c in season_rows.columns
+            if any(
+                c.endswith(s)
+                for s in (
+                    "_squad_total_value",
+                    "_avg_player_value",
+                    "_median_player_value",
+                    "_max_player_value",
+                    "_squad_size",
+                    "_transfer_spend",
+                    "_transfer_income",
+                    "_transfers_in",
+                    "_transfers_out",
+                    "_net_spend",
+                )
             )
-        ) or c == "squad_value_ratio"]
+            or c == "squad_value_ratio"
+        ]
         if mv_cols:
             season_rows = season_rows.drop(columns=mv_cols, errors="ignore")
 
