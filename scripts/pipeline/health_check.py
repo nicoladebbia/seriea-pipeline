@@ -1993,6 +1993,33 @@ def check_engine_row_parity(measure=None) -> Dict:
             "detail": f"{len(state.get('models') or {})} model(s) are fed their trainers' rows on {n} served fixtures"}
 
 
+def check_stadiums_on_file() -> Dict:
+    """Does every club with a fixture coming have a ground in the stadium table?
+
+    ``features.venue`` builds travel distance, altitude difference and stadium
+    capacity from a table kept by hand. A club it does not hold gets blanks
+    (and got 0.0 km until 2026-12-04: 23 clubs, 35% of all Serie A rows read
+    "the away side did not travel"). The table needs a line the day a club is
+    promoted; this names the club instead of waiting for someone to notice.
+    """
+    served_path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+    if not served_path.exists():
+        return {"status": "OK", "detail": "no fixture rows built yet", "clubs": []}
+    try:
+        import pandas as pd
+
+        from features.venue import clubs_without_a_stadium
+
+        clubs = clubs_without_a_stadium(pd.read_parquet(served_path, columns=["home_team", "away_team"]))
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"stadium check failed: {type(e).__name__}: {e}", "clubs": []}
+    if clubs:
+        return {"status": "WARNING", "clubs": clubs,
+                "detail": f"no stadium on file for {', '.join(clubs)}: travel distance, altitude and capacity are "
+                          "blank on their fixtures (add the ground to features.venue.SERIE_A_STADIUMS)"}
+    return {"status": "OK", "clubs": [], "detail": "every club with a fixture coming has its ground on file"}
+
+
 def check_preseason_coverage() -> Dict:
     """Which clubs will face matchweek 1 with NO pre-season signal.
 
@@ -2133,6 +2160,7 @@ def run_health_check() -> Dict:
         "served_inputs": check_served_inputs(),
         "served_vs_trained": check_served_vs_trained(),
         "engine_row_parity": check_engine_row_parity(),
+        "stadiums_on_file": check_stadiums_on_file(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
         "calibration_drift": check_calibration_drift(),
@@ -2275,6 +2303,10 @@ def run_health_check() -> Dict:
     parity = result.get("engine_row_parity", {})
     if parity.get("status") == "WARNING":
         issues.append(("WARNING", f"Engine row: {parity.get('detail')}"))
+
+    grounds = result.get("stadiums_on_file", {})
+    if grounds.get("status") == "WARNING":
+        issues.append(("WARNING", f"Stadiums: {grounds.get('detail')}"))
 
     # Data quality issues
     dq = result.get("data_quality", {})

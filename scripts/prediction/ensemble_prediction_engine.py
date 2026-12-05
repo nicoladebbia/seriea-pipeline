@@ -82,13 +82,6 @@ except ImportError:
     MARKET_INTELLIGENCE_AVAILABLE = False
 
 try:
-    from features.enhanced_weather import get_enhanced_weather_features
-
-    ENHANCED_WEATHER_AVAILABLE = True
-except ImportError:
-    ENHANCED_WEATHER_AVAILABLE = False
-
-try:
     from features.sentiment_analysis import get_match_sentiment_features
 
     SENTIMENT_AVAILABLE = True
@@ -2852,8 +2845,6 @@ class EnsemblePredictor:
         # Track other Phase 4 feature availability
         if ENHANCED_MOMENTUM_AVAILABLE:
             self.phase4_features.append("enhanced_momentum")
-        if ENHANCED_WEATHER_AVAILABLE:
-            self.phase4_features.append("enhanced_weather")
         if SENTIMENT_AVAILABLE:
             self.phase4_features.append("sentiment")
 

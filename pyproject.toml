@@ -321,7 +321,6 @@ module = [
     "features.derived",
     "features.draw_detection",
     "features.enhanced_momentum",
-    "features.enhanced_weather",
     "features.european_congestion",
     "features.fbref_features",
     "features.formation_analysis",

@@ -2235,7 +2235,8 @@ def _add_contextual_features(df: pd.DataFrame) -> pd.DataFrame:
         for prefix in ["home", "away"]:
             rest_col = f"{prefix}_rest_days"
             if rest_col in df.columns:
-                df[f"{prefix}_travel_fatigue"] = (df["travel_distance_km"] / df[rest_col].clip(lower=1)).fillna(0)
+                # blank when the distance or the rest is unknown: 0 would say "did not travel"
+                df[f"{prefix}_travel_fatigue"] = df["travel_distance_km"] / df[rest_col].clip(lower=1)
                 added += 1
 
     # 7. Derby xG adjustment (derbies tend to be lower-scoring: 1.8 vs 2.6 avg total goals)
@@ -2753,8 +2754,11 @@ def _add_league_draw_features(feature_df: pd.DataFrame) -> pd.DataFrame:
 def _add_weather(feature_df: pd.DataFrame) -> pd.DataFrame:
     """Add weather features to match data.
 
-    First tries to load actual weather data from cached file.
-    Falls back to estimated weather based on date/location.
+    Measured weather for played matches, the forecast for fixtures. With no
+    archive on disk the frame gets no weather columns and the build says so:
+    until 2026-12-04 it fell back to typical weather by month and city (an
+    unknown club was given Rome's), written into a different set of columns
+    from the ones the models read.
     """
     from config.settings import DATA_DIR
 
@@ -2772,15 +2776,9 @@ def _add_weather(feature_df: pd.DataFrame) -> pd.DataFrame:
         feature_df = feature_df.merge(weather, on="match_id", how="left")
         return feature_df
 
-    # Fall back to estimated weather from our weather module
-    try:
-        from features.enhanced_weather import add_weather_features
-
-        log.info("Using estimated weather from date/location")
-        return add_weather_features(feature_df)
-    except ImportError:
-        log.warning("Weather module not available; skipping weather features")
-        return feature_df
+    log.warning("No weather archive at %s: this frame has no weather columns "
+                "(scraper.weather.fetch_weather_for_matches rebuilds it)", weather_path)
+    return feature_df
 
 
 def _add_venue_features(feature_df: pd.DataFrame) -> pd.DataFrame:
