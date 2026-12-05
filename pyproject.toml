@@ -326,7 +326,6 @@ module = [
     "features.formation_analysis",
     "features.goal_features",
     "features.h2h",
-    "features.injury_impact",
     "features.league_position",
     "features.lineup_stats",
     "features.lineup_xg",

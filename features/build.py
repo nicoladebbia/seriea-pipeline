@@ -114,13 +114,6 @@ except ImportError:
     HAS_FORMATIONS = False
 
 try:
-    from features.injury_impact import add_injury_features
-
-    HAS_INJURY_IMPACT = True
-except ImportError:
-    HAS_INJURY_IMPACT = False
-
-try:
     from features.pressing import add_ppda_features
 
     HAS_PRESSING = True
@@ -1188,20 +1181,14 @@ class Step31MarketData(FeaturePlugin):
         return state
 
 
-class Step32InjuryImpact(FeaturePlugin):
-    """Step 32: Injury impact features."""
-
-    name = "injury_impact"
-    version = "1.0"
-    dependencies = ["market_data"]
-    non_critical = True
-
-    def apply(self, state: FeatureState) -> FeatureState:
-        if not HAS_INJURY_IMPACT:
-            log.info("Skipping injury impact features (module not available)")
-            return state
-        state.feature_df = add_injury_features(state.feature_df)
-        return state
+# There is no injury step. It wrote 0 into every played row ("applying today's
+# injuries to past matches is look-ahead") and today's Transfermarkt list into
+# every row dated today or later: ten columns no model could learn from, real
+# on the served row and zero on the row the same match is later trained on, and
+# a column set that changed with the day (all-zero copies of one another are
+# dropped; one match-day row with a count in it keeps five of them). The daily
+# snapshots are kept (data/external/injuries/); the columns come back as-of the
+# match day when that archive spans enough played matches to be measured.
 
 
 class Step33PPDA(FeaturePlugin):
@@ -1209,7 +1196,7 @@ class Step33PPDA(FeaturePlugin):
 
     name = "ppda"
     version = "1.0"
-    dependencies = ["injury_impact"]
+    dependencies = ["market_data"]
     non_critical = True
 
     def apply(self, state: FeatureState) -> FeatureState:
@@ -1505,7 +1492,6 @@ def _create_pipeline(league: str | None = None) -> FeaturePipeline:
     pipeline.register(Step31MarketData())
 
     # Steps 32-38: advanced + interaction + contextual + substitution patterns
-    pipeline.register(Step32InjuryImpact())
     pipeline.register(Step33PPDA())
     pipeline.register(Step34ManagerH2HNoop())
     pipeline.register(Step35TransferImpact())

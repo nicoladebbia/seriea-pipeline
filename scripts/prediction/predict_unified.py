@@ -300,7 +300,7 @@ def load_confirmed_lineups() -> Optional[Dict]:
 
 
 def load_injury_map() -> Dict[str, list]:
-    """Load injury data for xG adjustments."""
+    """Who is out, per club (shown on the match page; adjusts nothing)."""
     injury_map: Dict[str, list] = {}
     try:
         from scraper.injuries import get_current_injuries
@@ -1130,42 +1130,18 @@ class UnifiedPredictor:
         }
 
     def _apply_injury_adjustments(self, pred: Dict, home: str, away: str):
-        """Apply injury-based xG adjustments to a prediction."""
+        """List who is out on the prediction. It moves no number: the shift it
+        used to apply to the xG was typed in, never measured."""
         if not self._injury_map:
             return
 
         home_injured = self._injury_map.get(home, [])
         away_injured = self._injury_map.get(away, [])
-        if not home_injured and not away_injured:
-            return
-
-        try:
-            from features.injury_impact import compute_injury_xg_adjustment
-            if home_injured:
-                h_adj = compute_injury_xg_adjustment(home, away, home_injured)
-                pred["home_xg"] = round(
-                    pred.get("home_xg", 1.3) + h_adj["team_xg_adj"], 2
-                )
-                pred["away_xg"] = round(
-                    pred.get("away_xg", 1.3) + h_adj["opponent_xg_adj"], 2
-                )
-            if away_injured:
-                a_adj = compute_injury_xg_adjustment(away, home, away_injured)
-                pred["away_xg"] = round(
-                    pred.get("away_xg", 1.3) + a_adj["team_xg_adj"], 2
-                )
-                pred["home_xg"] = round(
-                    pred.get("home_xg", 1.3) + a_adj["opponent_xg_adj"], 2
-                )
-            pred["home_xg"] = max(0.1, pred.get("home_xg", 1.3))
-            pred["away_xg"] = max(0.1, pred.get("away_xg", 1.3))
-            pred["expected_goals"] = round(pred["home_xg"] + pred["away_xg"], 2)
+        if home_injured or away_injured:
             pred["injury_adjustments"] = {
                 "home_injured": home_injured,
                 "away_injured": away_injured,
             }
-        except Exception as e:
-            log.debug(f"Injury xG adjustment failed: {e}")
 
     def _analyze_value(self, pred: Dict, odds: Dict) -> Dict:
         """Run value betting analysis on a prediction."""

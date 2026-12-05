@@ -67,12 +67,14 @@ SERIE_A_TEAMS_TM: dict[str, tuple[str, int]] = {
     "Cremonese": ("us-cremonese", 3898),
     "Empoli": ("fc-empoli", 749),
     "Fiorentina": ("acf-fiorentina", 430),
+    "Frosinone": ("frosinone-calcio", 8970),
     "Genoa": ("genoa-cfc", 252),
     "Inter": ("inter-milan", 46),
     "Juventus": ("juventus-fc", 506),
     "Lazio": ("ss-lazio", 398),
     "Lecce": ("us-lecce", 1005),
     "Milan": ("ac-milan", 5),
+    "Monza": ("ac-monza", 2919),
     "Napoli": ("ssc-napoli", 6195),
     "Parma": ("parma-calcio-1913", 130),
     "Pisa": ("ac-pisa-1909", 1029),
@@ -80,6 +82,7 @@ SERIE_A_TEAMS_TM: dict[str, tuple[str, int]] = {
     "Sassuolo": ("us-sassuolo-calcio", 6574),
     "Torino": ("torino-fc", 416),
     "Udinese": ("udinese-calcio", 410),
+    "Venezia": ("venezia-fc", 607),
     "Verona": ("hellas-verona", 276),
 }
 
@@ -381,6 +384,43 @@ def scrape_team_injuries_espn(team: str) -> list[PlayerInjury]:
         return []
 
 
+def clubs_this_season(league: str = "serie_a") -> set[str]:
+    """Clubs with a match on record this season; empty when it cannot be told
+    (no table, a season not started)."""
+    try:
+        from config.settings import get_current_season
+
+        matches = pd.read_parquet(
+            DATA_DIR / "parsed" / "matches.parquet", columns=["season", "league", "home_team", "away_team"]
+        )
+        mine = matches[(matches["season"] == get_current_season()) & (matches["league"] == league)]
+        return set(mine["home_team"].dropna().astype(str)) | set(mine["away_team"].dropna().astype(str))
+    except Exception:  # noqa: BLE001 - an unreadable table means "cannot tell", never a failed scrape
+        return set()
+
+
+def teams_to_scrape(league: str = "serie_a") -> list[str]:
+    """The clubs playing this season that have a Transfermarkt id on file.
+
+    The id table is kept by hand and outlives a season: in 2026-27 it still
+    listed four relegated clubs (scraped for nobody) and lacked Frosinone, Monza
+    and Venezia (never scraped, so their absentees were never listed). A club
+    in the league with no id is named in a WARNING; with no season on record
+    the whole table is scraped, as before.
+    """
+    table = LEAGUE_TEAMS_TM.get(league, SERIE_A_TEAMS_TM)
+    playing = clubs_this_season(league)
+    if not playing:
+        return list(table)
+    unknown = sorted(playing - set(table))
+    if unknown:
+        log.warning(
+            "Injuries: no Transfermarkt id on file for %s - not scraped (add the club to the id table in scraper/injuries.py)",
+            ", ".join(unknown),
+        )
+    return [team for team in table if team in playing]
+
+
 def scrape_all_injuries(delay: float = 2.5, league: str = "serie_a") -> pd.DataFrame:
     """Scrape injury data for all teams in a given league.
 
@@ -396,7 +436,7 @@ def scrape_all_injuries(delay: float = 2.5, league: str = "serie_a") -> pd.DataF
         DataFrame with all current injuries
     """
     tm_mapping = LEAGUE_TEAMS_TM.get(league, SERIE_A_TEAMS_TM)
-    current_teams = list(tm_mapping.keys())
+    current_teams = teams_to_scrape(league)
 
     # Override rate limiter interval if caller passed a custom delay
     _tm_limiter._min_interval = max(delay, 2.0)

@@ -821,9 +821,9 @@ unreliable = df[df.days_dark > 3]   # scraper blind here — trust neither verdi
 - **`com.seriea-pipeline.transfer-refresh` plist** (`config/launchd/`, daily 06:00, `RunAtLoad: false`) runs `scripts/data/refresh_transfers.py` → scrapes confirmed + market values + rumors. Window-gated (summer 06-01→09-05, winter 01-01→02-05); exits instantly off-window. NOT auto-loaded — load with `launchctl load ~/Library/LaunchAgents/...` when wanted.
 
 ### `data/external/injuries/injuries_YYYY-MM-DD.parquet`
-- **Weekly snapshots** (usually Friday)
-- ~63 players per snapshot
-- Used as match-day context (key player out, squad thinness)
+- **One snapshot per day the pipeline runs** (Transfermarkt, ESPN fallback); ~60 players each
+- Read for the list of absentees on the match page (`injury_adjustments` on a prediction: who is out, it moves no number)
+- **Not a feature source (2026-12-05).** The archive on disk starts 2026-12-04; `features/injury_impact.py` and its pipeline step are deleted (see step 32 in the provenance table). The club list in `scraper/injuries.py` is a season literal: check it against the fixture list at every promotion.
 
 ---
 
@@ -1424,7 +1424,7 @@ Run the feature pipeline: `python3 -m features.build` (entry point: `build_featu
 | 30 | `Step30Odds` | `odds_*`, `overround` |
 | 30b | `Step30bDerivedOdds` | `market_*_prob`, `pinnacle_*_prob` |
 | 31 | `Step31MarketData` | `sharp_soft_*_div`, `line_vel_*` |
-| 32 | `Step32InjuryImpact` | injury-impact composite |
+| 32 | (removed 2026-12-05) | The injury step wrote 0 into every played row and today's injury list into every row dated today or later: ten columns real when served and zero when trained. No injury columns until the daily snapshots span enough played matches to be joined as-of the match day and measured. |
 | 33 | `Step33PPDA` | pressing intensity (passes per defensive action) |
 | 34 | `Step34ManagerH2HNoop` | (no-op placeholder for future) |
 | 35 | `Step35TransferImpact` | post-window market-value changes |

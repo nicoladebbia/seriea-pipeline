@@ -4767,7 +4767,7 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
     except Exception as e:
         log.debug(f"No confirmed lineups available: {e}")
 
-    # Load injury data for xG adjustments
+    # Who is out, per club (shown on the match page; adjusts nothing)
     injury_map: Dict[str, list] = {}
     try:
         from scraper.injuries import get_current_injuries
@@ -4889,33 +4889,20 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
                 pred["away_xg"] = round(max(0.3, min(4.0, _total * (1.0 - _ratio))), 2)
                 pred["expected_goals"] = round(pred["home_xg"] + pred["away_xg"], 2)
 
-            # Apply injury-based xG adjustments
+            # Who is out, for the match page. It moves no number: the line-up
+            # leg already prices the eleven expected to start, and the shift
+            # that used to be applied here on top of it (a key attacker out =
+            # minus half his xG/90, a goalkeeper out = +0.15 to the opponent,
+            # two defenders out = +0.10) was typed in, never measured.
             home_team = match["home_team"]
             away_team = match["away_team"]
             home_injured = injury_map.get(home_team, [])
             away_injured = injury_map.get(away_team, [])
             if home_injured or away_injured:
-                try:
-                    from features.injury_impact import compute_injury_xg_adjustment
-
-                    if home_injured:
-                        h_adj = compute_injury_xg_adjustment(home_team, away_team, home_injured)
-                        pred["home_xg"] = round(pred.get("home_xg", 1.3) + h_adj["team_xg_adj"], 2)
-                        pred["away_xg"] = round(pred.get("away_xg", 1.3) + h_adj["opponent_xg_adj"], 2)
-                    if away_injured:
-                        a_adj = compute_injury_xg_adjustment(away_team, home_team, away_injured)
-                        pred["away_xg"] = round(pred.get("away_xg", 1.3) + a_adj["team_xg_adj"], 2)
-                        pred["home_xg"] = round(pred.get("home_xg", 1.3) + a_adj["opponent_xg_adj"], 2)
-                    # Ensure non-negative
-                    pred["home_xg"] = max(0.1, pred.get("home_xg", 1.3))
-                    pred["away_xg"] = max(0.1, pred.get("away_xg", 1.3))
-                    pred["expected_goals"] = round(pred["home_xg"] + pred["away_xg"], 2)
-                    pred["injury_adjustments"] = {
-                        "home_injured": home_injured,
-                        "away_injured": away_injured,
-                    }
-                except Exception as e:
-                    log.debug(f"Injury xG adjustment failed: {e}")
+                pred["injury_adjustments"] = {
+                    "home_injured": home_injured,
+                    "away_injured": away_injured,
+                }
 
             pred["over_25"] = bool(pred["expected_goals"] > 2.5)
 
