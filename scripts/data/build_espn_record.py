@@ -742,11 +742,61 @@ def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
     return report
 
 
+def refresh(season: str | None = None, root: Path | None = None, client: Any = None) -> dict[str, Any]:
+    """The daily ingest: fetch what ESPN published since the last run, rebuild.
+
+    One call brings the current season up to date end to end: scoreboards and
+    the summaries of newly finished matches, every club's all-competition
+    calendar, the tables (only the new matches are parsed), and the profile of
+    any player seen for the first time. It is what ``run_matchday_update``
+    runs for Serie A.
+
+    A refused or unreachable ESPN stops the FETCH, never the build: whatever
+    is already on disk is parsed, and ``fetch_error`` names what went wrong so
+    the caller can tell "nothing new" from "could not look".
+    """
+    from config.settings import get_current_season
+    from scraper import espn_archive as ea
+
+    season = season or get_current_season()
+    client = client or ea.EspnClient()
+    out: dict[str, Any] = {"source": "espn", "season": season, "fetch_error": None}
+    try:
+        out["archive"] = ea.archive_season(client, season, root=root)
+        out["schedules"] = ea.archive_schedules(client, [season], root=root)
+    except (ea.EspnRefused, ea.EspnUnavailable) as exc:
+        out["fetch_error"] = f"{type(exc).__name__}: {exc}"
+        log.warning("ESPN fetch stopped (%s): building from what is on disk", out["fetch_error"])
+
+    report = build(root=root)
+    out["new_matches"] = int(report.get("parsed_now", 0) or 0)
+    out["matches_added"] = int((report.get("matches_parquet") or {}).get("new_rows", 0) or 0)
+    if out["fetch_error"] is None:
+        try:
+            out["athletes"] = ea.archive_athletes(client, ea._roster_player_ids(root), root=root)
+        except (ea.EspnRefused, ea.EspnUnavailable) as exc:
+            out["fetch_error"] = f"{type(exc).__name__}: {exc}"
+            log.warning("ESPN athlete profiles stopped (%s)", out["fetch_error"])
+        else:
+            if out["athletes"]["fetched"]:
+                # a new player's birth date and height reach the directory now,
+                # not on the next run (nothing is pending: this is a re-read)
+                report = build(root=root)
+    out["record"] = report
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--full", action="store_true", help="re-parse every summary file")
+    parser.add_argument(
+        "--refresh", action="store_true", help="fetch the current season from ESPN first (the daily ingest)"
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    if args.refresh:
+        out = refresh()
+        return 0 if out["record"].get("seasons") and not out["fetch_error"] else 1
     report = build(full=args.full)
     return 0 if report.get("seasons") else 1
 
