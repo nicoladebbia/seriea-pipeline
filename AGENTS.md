@@ -216,9 +216,9 @@ multipliers in `profile.json` are measured from incidents, refit with `--measure
 
 **Lineups**: Sofascore API → ESPN (`scraper/espn_lineups.py`) → predicted XI.
 `lineup_chain_status.json` records each source's outcome per run. Rows carry
-`lineup: confirmed|predicted|recent`; a predicted starter is priced as a mixture of start
-and 20-minute sub via isotonic knots in `data/models/player_floors/start_calibration.json`
-(fitted from `data/lineup_history/`, refit with `player_predictions calibrate-start`).
+`lineup: confirmed|predicted|recent`; a man of a predicted squad is priced as a mixture of start
+and 20-minute sub at the line-up predictor's own start probability, which is on file only while
+its walk-forward gate passes (`data/models/lineup/backtest.json`, re-taken by the weekly job).
 
 **Odds API** (`scripts/data/odds_fetcher.py`): `CACHE_DURATION_MINUTES 60`, gated on
 `use_cache` not `critical`; T-5 closing passes `use_cache=False`. Budget pacing tiers:
@@ -442,7 +442,7 @@ Withheld because it carries conclusions: `CLAUDE.md` (project; also a stray copy
 `data/models/**/draw_specialist_report.md`, the git history (commit subjects are
 arguments), the maintainer's memory directory (per-path, not in the repo), and under
 `data/`: every `*_metadata.json`, `backtest.json`, `rare_events.json`,
-`halves_backtest.json`, `start_calibration.json`, `walkforward/**/summary.json`,
+`halves_backtest.json`, `walkforward/**/summary.json`,
 `market_promotion.json`, `data/betting/*report*.json`, `*summary*.json`, `*stats.json`,
 `pnl_history.json`, `data/upcoming/backtest_results.json`, `data/monitoring/`, and the
 directories of stored analyses and LLM narratives: `data/ai_reasoning_cache/`,
@@ -472,7 +472,7 @@ tar -czf ../seriea-cold-pack.tgz \
   --exclude=proof_of_edge_state.json --exclude=match_reasoning.json --exclude=sentiment_analysis.json \
   --exclude=bookmaker_analysis.json --exclude=player_analysis.json \
   --exclude='*_metadata.json' --exclude='backtest.json' --exclude='backtest_results.json' \
-  --exclude='rare_events.json' --exclude='halves_backtest.json' --exclude='start_calibration.json' \
+  --exclude='rare_events.json' --exclude='halves_backtest.json' \
   --exclude='summary.json' --exclude='market_promotion.json' --exclude='*report*.json' \
   --exclude='*summary*.json' --exclude='*stats.json' --exclude='pnl_history.json' \
   --exclude='*_report.md' --exclude='*_REPORT.md' \

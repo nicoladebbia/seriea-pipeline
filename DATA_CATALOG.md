@@ -612,97 +612,14 @@ Columns: `match_id` (canonical `{date}_{home}_{away}`, via `match_id_mapping.par
 - **Plan C:** Last saved parquet (stale but valid)
 - 3-level caching → very robust
 
-### `data/external/sofascore/friendlies_{season}.parquet` (PRE-SEASON — availability signal, NOT performance)
+### `data/external/sofascore/friendlies_{season}.parquet` (retired 2026-12-05, not on disk)
 
-Written by `scraper/sofascore_friendlies.py` from Sofascore **unique-tournament 853 ("Club Friendly Games")**. One row per named player per friendly, **both sides**.
-
-| Season file | Rows | Matches | Tracked clubs |
-|---|---:|---:|---:|
-| `friendlies_2026_2027.parquet` | 4,500 | 98 | 38 |
-| `friendlies_2025_2026.parquet` | 7,461 | 165 | 40 |
-| `friendlies_2024_2025.parquet` | 7,705 | 172 | 40 |
-| `friendlies_2023_2024.parquet` | 6,799 | 153 | 39 |
-| `friendlies_2022_2023.parquet` | 8,471 | 191 | 38 |
-| `friendlies_2021_2022.parquet` | 3,778 | 90 | 34 |
-| `friendlies_2020_2021.parquet` | 1,624 | 41 | 21 |
-| `friendlies_2019_2020.parquet` | 638 | 17 | 9 |
-
-Backfilled 2026-08-02 with `--pages 12 --force`: **40,976 rows / 927 matches / 3,575 tracked-club players**. The `--pages 4` backfill of the day before reached only 2024-25 and left 2023-24 as a 3-match fragment, which is why the constants could be tuned on just **two** informative seasons. Pagination in fact reaches **2020-21** (probed on Juventus: 4 pages → Jul 2024, 8 → Jul 2022, 12 → Sep 2020), and the old friendlies still carry real lineups — 941 of 1,214 events parsed, ~22% having no lineup payload at all.
-
-**Usable backtest seasons, by club coverage** (out of 20 per league):
-
-| season | SA clubs | EPL clubs | lineup (`is_starter`) | participation (`minutes`, `was_used`, rating) |
-|---|---|---|---|---|
-| 2023-24 … 2026-27 | 19–20 | 18–20 | ✅ | ✅ **the only re-validation set** |
-| 2022-23 | 18 | 20 | ✅ | ❌ all-zero |
-| 2021-22 | 17 | 17 | ✅ | ❌ all-zero |
-| 2020-21 | 13 | 8 | partial | ❌ all-zero |
-| 2019-20 | 6 | 3 | fragment | ❌ all-zero |
-
-**Sofascore keeps the LINEUP forever but drops the STATISTICS after ~3 years, and the boundary is wall-clock, so it MOVES.** Measured 2026-08-02 the cliff is at **2023-07-05**: every quarter before it has *exactly* 0.0 rows with `was_used`, every quarter after holds a steady ~0.25. Pre-cliff rows carry the named XI and `is_starter` (11.00 per club, clean) but `minutes_played` is identically 0 and `was_used` identically False for all 14,511 of them.
-
-This is why the deep seasons do **not** give five re-validation seasons, only four (2023-24 … 2026-27, still 2× the two the constants were tuned on). The `(16, −30, fade 3.0)` window was solved around an invariant about *named-but-unused substitutes* — and pre-cliff every player looks unused, so pooling those seasons would introduce a season-correlated measurement difference in the exact variable under test. They remain valid for anything keyed on `is_starter` alone.
-
-**Consequence for the writer, and it is a data-loss one:** `_save` merges on `(sofascore_event_id, player_id)`, and blind `keep="last"` against a source that degrades over time would let a future `--pages 12` run overwrite the real minutes with zeros — for exactly the seasons we can never re-acquire them for, since the parquet is now the only surviving copy. `_drop_duplicates_without_downgrading()` prefers whichever row still carries participation data and falls back to arrival order only on a tie, so "a corrected re-scrape updates in place" still holds and a same-day re-run that fills in stats still upgrades. Pinned by mutation-killed tests in `tests/test_sofascore_friendlies.py`.
-
-Two properties to hold in mind before backtesting on the deep seasons. The club set is the **current** one, so a club has friendly rows for seasons in which it was in a different division (Cremonese 2021-22) and simply has no league rows to grade against — the join drops them, it does not corrupt them. And the shipped `(SHRINK_PRIOR_STRENGTH=16, PRESEASON_ABSENT_PENALTY=-30, PRESEASON_FADE_MATCHES=3.0)` window was solved on the **old, two-season** corpus; re-tuning against this larger one is a cross-condition comparison unless the eval set is held fixed.
-
-**Columns:** `sofascore_event_id`, `match_date`, `season`, `club`, `club_id`, `opponent`, `is_home`, `is_our_club`, `club_league`, `formation`, `player`, `player_id`, `shirt_number`, `position`, `is_starter`, `minutes_played`, `was_used`, `rating_low_trust`, plus opponent provenance: `opponent_id`, `opponent_country`, `opponent_league`, `opponent_league_id`, `opponent_country_priority`, `opponent_is_national`, `opponent_is_youth`, `opponent_tier`.
-
-**Opponent provenance — who did we actually play?** A friendly result is unreadable without the opposition's level: "Juventus 2-0 Nice" and "Torino 3-0 ACD Pinzolo" are identical in the payload. Each distinct opponent is resolved once via `/team/{id}` → `primaryUniqueTournament`, cached in `data/external/sofascore/friendly_opponent_profiles.json`. The **raw opponent name is always kept verbatim**; these columns only add context beside it, so a wrong bucket can be re-derived from the stored facts. `opponent_tier` ∈ `top5_league` / `other_professional` / `youth_or_reserve` / `national_team` / `lower_or_unknown`.
-
-2026 pre-season distribution (90 matches): `other_professional` 72, `top5_league` 15, `youth_or_reserve` 2, `lower_or_unknown` 1. Note `other_professional` spans a wide range (Championship → League Two → Scottish Premiership), so use `opponent_league` / `opponent_country_priority` rather than the tier alone when strength matters.
-
-**The profile cache is SEASON-STAMPED and self-invalidates (fixed 2026-08-02).** `friendly_opponent_profiles.json` is keyed by team id and never re-fetched within a season, so an opponent promoted or relegated after its first resolution would keep its old `opponent_league` / `opponent_tier` forever. This used to carry a "**delete the JSON on season rollover**" instruction here — a manual step nobody performs, which is why it was a latent bug rather than a documented safeguard. The file now stores a `__season__` key and `_load_opp_cache()` discards the whole cache when that stamp is not the current season, so re-resolution is automatic. An **unstamped** file is treated as current, not stale — the file on disk when the stamp was introduced had just been fully rebuilt by the Aug 1 backfill (verified: all six 26/27-promoted clubs already carried their NEW league, e.g. Frosinone → Serie A rather than Serie B), so discarding it would have re-fetched 261 correct profiles for nothing. Nothing is lost by re-deriving in any case: the parquet keeps the raw `opponent` name verbatim.
-
-**Consumed by:** `scripts/prediction/lineup_predictor.load_preseason_signal()` → `get_starter_frequency(..., preseason=...)`. Three effects, all inert without friendly data: an informed Bayesian prior (itself shrunk by friendly count), injection of players with **zero** league rows, and a downgrade for last-season regulars absent from ≥3 club friendlies. Also supplies the **formation** for promoted clubs, which have no league history to infer one from.
-
-**The signal expires in-season.** It is scaled by a fade that keys on whether the league table has caught up to the friendlies' own season, then decays over `PRESEASON_FADE_MATCHES` (3.0) league matches and is fully retired by MW3. This is not optional: un-faded, at 8 matchweeks it injected 32 players at 80% who had not played a league minute all season. Fading on match *count* alone would be wrong — during pre-season the 10-match window is full of *last* season's matches. Measured 2026-08-01 across 17 Serie A clubs: **194 players** who featured in a friendly had no rows in last season's league table and could not be predicted at all; **72 players** with ≥5/10 starts last season appeared in no friendly. This affects the **displayed** XI and the advisor's grounding only — `lineup_predictions.json` is not consumed by the match-outcome models.
-
-**What it is FOR — read this before using it.** Friendly *performance* is close to noise: no stakes, wildly uneven opposition (a Serie A side vs a fourth-tier local club), rolling 11-man half-time substitutions, trialists in the XI, and squads deliberately short of match fitness. What it measures reliably is **availability and trust**: who is fit enough to be named, which signing is *not* getting minutes, who has been dropped, what shape is being trialled, and whose minutes are ramping toward matchday 1. That is a legitimate prior for MW1 XI prediction. The Sofascore rating is carried as **`rating_low_trust`** — the column name is deliberate, so no downstream join treats a July friendly rating as comparable to a league rating.
-
-**Unused substitutes are kept with `minutes_played = 0`** (`was_used = False`). "Named but did not play" is the signal; dropping those rows would leave only the players who featured.
-
-**Isolation — important.** Friendlies are **never** written to `lineups.parquet`, `player_match_stats.parquet` or any league table; a friendly row there would silently contaminate the training set. The module keeps its own tournament id and does **not** touch `scraper.sofascore_lineups._SUPPORTED_TOURNAMENT_IDS` (the league ingest gate). Verified: zero `sofascore_event_id` overlap with the league tables.
-
-**Naming:** `club` is the **canonical** repo name for tracked clubs (`Milan`, not `AC Milan`); untracked friendly opponents keep their raw Sofascore name. Both sides are tagged `is_our_club` when two tracked clubs meet (e.g. Sassuolo v Parma) — 4 such fixtures in 2026 pre-season.
-
-**Refresh:** automated — `com.seriea-pipeline.friendlies-refresh` plist, **daily 06:30** (template in `scripts/pipeline/`, installed to `~/Library/LaunchAgents/`, logs to `logs/launchd-friendlies-refresh{,-err}.log`). Appears in the dashboard's `/api/scheduler/status` active/inactive list like every other job. Deliberately *not* 05:00–05:30: the Monday `weekly-data-refresh` job runs at 05:00 and this scrape takes ~5 minutes. Writes are atomic (tmp + replace) so an overlapping reader can never see a torn parquet.
-
-The script **self-gates on `FRIENDLY_WINDOWS`** (1 Jun–5 Sep, 15 Dec–10 Jan) and exits 0 immediately outside them, so it is cheap to leave loaded year-round rather than remembering to unload it in September. Manual run: `python3 -m scraper.sofascore_friendlies --leagues serie_a,premier_league` (`--dry-run` to fetch without writing, `--force` to override the window, `--pages 2` to reach the *previous* pre-season). Re-running is idempotent — rows merge on `(sofascore_event_id, player_id)`, last write wins, so a corrected re-scrape updates in place.
-
-**Coverage limit:** the default single page of match history covers the whole *current* pre-season (measured: Milan page 0 spans 2025-12-04 → 2026-07-25) but not earlier ones. Use `--pages 4` to reach back three pre-seasons; page depth runs out during 2023-24.
-
-**✅ The signal IS backtested (2026-08-01).** `scripts/analysis/backtest_preseason_signal.py` replays past matchweeks with the signal on and off, against a `naive` raw-start-count floor. Result over 578 fixtures, both leagues:
-
-| Matchweek | n | naive | model, no signal | model + signal | delta |
-|---|---:|---:|---:|---:|---:|
-| **1** | 120 | 48.8% | 47.6% | **55.6%** | **+8.0pp** |
-| 2 | 104 | 83.5% | 83.5% | 83.5% | +0.0pp |
-| 3 | 116 | 78.2% | 81.2% | 81.1% | −0.1pp |
-| 4 | 120 | 73.2% | 77.9% | 77.6% | −0.2pp |
-| 5 | 118 | 72.8% | 76.9% | 76.7% | −0.2pp |
-
-**The signal is real, and it is a matchweek-1 effect.** Paired t=4.80 at MW1, and of the 40 fixtures it moved, **39 improved and 1 worsened**. It is inert at MW2 and mildly *negative* at MW3–5 (3 better vs 10 worse combined) — so `PRESEASON_FADE_MATCHES` was cut 5 -> **3.0** (2026-08-02) to stop keeping it alive through matchweeks where it only costs accuracy. Note `_fade` is only computed when the table and the friendlies share a season, which is never true at MW1, so **the fade constant does not affect the matchweek the signal actually works on**.
-
-**Coverage is monitored, because the gap is otherwise invisible.** `scripts/pipeline/health_check.check_preseason_coverage()` compares the live club list (`fetch_club_ids`, same normalisation as the writer) against the clubs actually present in the parquet, and raises a **WARNING** naming every club with no friendly rows. Nothing is broken when it fires — Sofascore may not list a club's friendlies, or they may have been played and cancelled (measured 2026-08-02: **Brentford** has none listed, **Brighton**'s only friendly was `status: canceled` with zero players, correctly refused by the writer). What the line buys is that those clubs' fallback to a summer-stale table on opening day is *stated* rather than silently costing ~11pp of MW1 XI accuracy. The roster it compares against is **read from a file, never fetched**: `data/external/sofascore/friendly_club_roster.json`, written by the daily scrape (`_save_club_roster`, skipped on `--dry-run`) and read by `load_club_roster()`. The health monitor runs every 30 minutes, so a live `fetch_club_ids` from there would be ~190 Sofascore requests a day for three months — against a source this repo is periodically banned from — to re-fetch a list that changes once a year. The sidecar is **season-stamped and fetch-timestamped**, and `load_club_roster()` returns `{}` (never a partial answer) when it is missing, malformed, stamped to another season, or older than 48 h; the caller must read `{}` as *not computable*, never as *no clubs*. Three traps are guarded and all are pinned by mutation-killed tests in `tests/test_preseason_coverage.py` and `tests/test_sofascore_friendlies.py`: the check resolves its season via `sofascore_friendlies.current_friendly_season()`, **not** `config.settings.get_current_season()` (the calendar helper rolls 1 Aug while the window opens 1 Jun, so through June and July it names the season that just ENDED and would open the wrong parquet); it reports `UNKNOWN` rather than `OK` when a league's list comes back with <18 clubs, because `fetch_club_ids` logs-and-continues on a 403 and an empty `expected` set would otherwise read as perfect coverage exactly when we are blocked; and only `is_our_club` rows count, so a club is never marked covered by having been *played against*. Outside `FRIENDLY_WINDOWS` and once the new season has ≥20 played matches the check is a no-op.
-
-**Promoted clubs are the extreme case:** with no prior league table the model returns literally nothing, so the friendlies are the only evidence that exists.
-
-**Looks like a bug, is not: the friendly club list will not match the live player-stats table.** Between May and the first matchweek, `player_match_stats` holds LAST season's clubs while the friendly scrape resolves the NEW season's, live from `/unique-tournament/{tid}/seasons` → `seasons[0]` (verified 2026-08-01 to be the 26/27 id for both leagues). The difference is promotion/relegation, and it should be exactly **3-up-3-down per league**:
-
-| | out of the friendly list (relegated) | into it (promoted) |
-|---|---|---|
-| Serie A 2026-27 | Cremonese, Pisa, Verona | Frosinone, Monza, Venezia |
-| Premier League 2026-27 | Burnley, West Ham, Wolves | Coventry City, Hull, Ipswich |
-
-So a relegated club having **no** pre-season signal is correct — it is not in the league. A promoted club having one is the whole point, since it has no top-flight history at all. **Check the 3-up-3-down shape before concluding the club list is stale**; a mismatch that is *not* 3-and-3 is the real bug signal. A current-league club with zero rows usually just has not played a tracked friendly yet (Brentford and Brighton on 2026-08-01) and fills in as pre-season runs.
-
-**Season attribution — and the leak it hides.** `_season_for` files **everything from June onward** under the season that *starts* that August, not the ordinary Aug-1 boundary in `config.settings.get_current_season()`. That is right for pre-season friendlies, which is what the column is for.
-
-⚠️ **But the season label is therefore NOT a time bound.** A friendly played in **March 2025** is stamped `2024-2025` — the same label as the genuine July-2024 pre-season. Anything replaying a historical matchweek that filters by `season` alone will be handed matches from *months in its own future*. Two such friendlies exist in the 2024-08→2026-08 backfill.
-
-**Rule for any consumer that reasons about a past point in time:** pass `load_preseason_signal(team, season=..., before=<cutoff>)`. `before` drops friendlies played on/after the cutoff; the backtest passes the club's first league fixture of that season, which is also what "pre-season" literally means. Production leaves `before=None` — there is no future to leak from *today*. Filtering by season alone is safe **only** for the current, in-progress pre-season.
+The pre-season friendly table of the old line-up predictor (Sofascore unique-tournament 853). Sofascore refuses this
+machine, the `friendlies-refresh` job was retired in the 2026-12 rebuild, and its only reader was deleted with
+`scraper/sofascore_friendlies.py`, `scripts/analysis/backtest_preseason_signal.py` and
+`health_check.check_preseason_coverage` on 2026-12-05. The line-up predictor reads the match record only
+(`data/upcoming/lineup_predictions.json` below): a promoted club has no eleven until its first match is in the record,
+and `health_check.check_lineup_predictions` names it.
 
 ---
 
@@ -5209,22 +5126,27 @@ as a match without shots.
 `touches` are not columns of the ESPN player table (they are of the TEAM table, per match). The ten floor markets counted
 from the first four were deleted on 2026-12-05.
 
-### `data/models/player_floors/start_calibration.json`
+### `data/models/lineup/backtest.json` (the gate of the predicted line-ups)
 
-**Not on disk since the 2026-12 rebuild** (the models folder was emptied and `data/lineup_history/` holds no archive yet: a
-refit needs 500 joined rows). Until it exists a predicted starter is mixed at the predictor's raw start%.
+**Writer:** `scripts/prediction/lineup_predictor.validate` (the weekly job's `lineup_gate` step, or
+`python -m scripts.prediction.lineup_predictor --validate`, ~35 s). Walk-forward: for each of the last four seasons the
+start model is fitted on the seasons before it (from 2017-18) and scored on every club-match of that season, against
+"the eleven that started last time start again".
 
+`{generated_at, train_from, window, decay, horizons: {"1", "2"}, gate: {"1", "2"}, bans, formation}`. A horizon block:
+`n` (squad rows), `club_matches`, `test_seasons`, `brier`, `brier_last_eleven`, `brier_base`, `skill_vs_last_eleven`,
+`z_vs_last_eleven` (the club-match is the unit: one squad's men compete for the same eleven places), `eleven_right` /
+`last_eleven_right` (of the eleven predicted, how many started), `sum_of_probabilities` (about 11), `buckets` (what a
+stated start % turned out to be), `by_season`, `first_weeks_of_a_season`. `gate[h]` = `{passed, skill, z, eleven_right,
+last_eleven_right, club_matches, test_seasons}`; passed = skill >= 0.02, z >= 2.5, 200 club-matches. `bans`: of the men
+sent off, or booked for the N-th time in a season, the share who started the next match (the ban features rest on it:
+5 and 10 are bans, 4 and 6 are not). `formation`: the hit rate of "most used in the last five".
 
-**Writer:** `python3 -m scripts.betting.player_predictions calibrate-start`
-(`measure_start_calibration`): joins every `data/lineup_history/predictions_*.json` (the
-lineup predictor's daily archive, no dates inside — matched to the next played fixture between
-the two clubs within 10 days) to `player_match_stats.parquet` `is_starter` (absent = did not
-start; names accent-folded; a name the club never fielded is a join miss, 0.8%). Fits isotonic
-regression start%/100 → P(started). `{n, n_archives, fitted_at, dates, brier_raw,
-brier_calibrated, brier_base, buckets[{lo,hi,n,pred,obs}], knots[[x,y]×41]}`.
-**Reader:** `player_predictions.calibrated_start_prob` (mtime-cached) — every predicted-XI
-starter's price is the start/bench mixture at this probability. First fit 2026-09-05:
-n=3,807, Brier 0.213 → 0.170 (base 0.249); the predictor is overconfident in every bucket.
+**Readers:** `lineup_predictor.read_gate` (no passed gate = no start probability in the line-up file),
+`health_check.check_lineup_predictions`, `/api/lineup-accuracy`. **Read the numbers here, never from a doc.**
+
+`data/models/player_floors/start_calibration.json` is gone (2026-12-05): it mapped the OLD predictor's overconfident
+start % to what happened, fitted on an archive of its own predictions. The new start % is measured directly.
 
 ### `data/upcoming/confirmed_lineups.json` and `lineup_chain_status.json`
 
@@ -5258,14 +5180,39 @@ player props were priced off a predicted XI containing a benched player.
 
 ### `data/upcoming/lineup_predictions.json`
 
-_Predicted starting XI per match._
+_The eleven most likely to start each club's next match, from the match record alone._
 
-- **Format:** JSON  
-- **Size:** 979.5KB  
-- **Modified:** 2026-04-21 16:18  
-- **Type:** dict  
-- **Top-level keys:** 5  
-- **Keys:** `['generated_at', 'match_count', 'team_count', 'matches', 'teams']`  
+**Writer:** `scripts/prediction/lineup_predictor.generate_lineup_predictions` (step 5c of every morning / evening run,
+when `lineup_predictor.is_stale`: file absent, over 12 h old, or older than the record's squads or the fixture list;
+~11 s, the model is fitted at run time and there is no model file). Not written between 2026-12-01 and 2026-12-05: the
+predictor it replaced read one Sofascore JSON per match.
+
+**Inputs:** `data/external/espn/lineups.parquet` (matchday squads: who started, where, in which shape),
+`player_match_stats.parquet` (minutes, cards), `data/external/espn/players.parquet` (`listed_position`, for a man no
+sheet gives a line), the newest `data/external/injuries/injuries_*.parquet` when at most 2 days old, and the fixture
+list in `predictions.json`.
+
+`{generated_at, source: "match record", gate: {"1", "2"}, match_count, team_count, matches, teams}`.
+`matches["Home vs Away"]` = `{match, home_team, away_team, date, home_lineup, away_lineup}`; `teams[club]` = the club's
+line-up for its NEXT match only. A line-up: `team`, `formation` (`predicted`, `confidence` = share of the last ten in
+that shape, `based_on_matches`, `alternatives`, `last_used`, `history`), `predicted_xi` and `bench` (each man: `name`,
+`player_id`, `position` G/D/M/F, `position_label` = the pitch place the page draws, `shirt_number`, `start_pct`,
+`status` certain >= 90 / likely >= 70 / rotation, `started_last`, `starts_last_5`, `season_minutes`, `season_goals`,
+`season_yellows`, `xg_per90`), `unavailable` (a ban from the record, or the injury list's entry with its `source`),
+`changes`, `suspension_risk`, `yellow_cards`, `horizon`, `provisional`, `record_through`.
+
+- **`start_pct` and `status` are null when the horizon's gate has not passed**: the eleven is listed and nothing is
+  claimed for it; the prop engine then prices it as it prices the last eleven.
+- **`horizon` 2 / `provisional: true`**: the club has an unplayed match before this one; history stops at the last
+  played match and no ban is applied. A third unplayed fixture is `{}`.
+- A fixture the record already holds keeps the entry it had before kickoff; one nobody predicted is left out.
+- `position_label` is a display place (nobody scores it); the eleven itself fills the club's shape, one keeper in goal.
+
+**Readers:** `web/app.py` (team page pitch with `measured` = the file's gate, match detail, `/betting` squads tab,
+`/api/lineup-prediction/<team>`, `/api/lineup-assessment` against the official sheet), `web/advisor.py`,
+`scripts/betting/player_predictions.match_player_floors` (official sheet first, then this file: every man priced
+P(starts) x starter + the rest x substitute; a club with no entry falls back to its last eleven),
+`scripts/prediction/generate_unified_report.py`, `health_check.check_lineup_predictions`.
 
 ---
 
@@ -5767,12 +5714,9 @@ These dirs contain many files (often one per match, day, or experiment). Summari
 
 ### `data/lineup_history/`
 
-- **Description:** Per-match lineup history dumps  
-- **File count:** 57  
-- **Total size:** 61.1MB  
-- **Extensions:** {'.json': 57}  
-- **Newest file:** `data/lineup_history/predictions_20260421_161857.json` (979.5KB, 2026-04-21)  
-- **Schema:** dict with 5 keys: `['generated_at', 'match_count', 'team_count', 'matches', 'teams']`
+- **Description:** one copy of `lineup_predictions.json` per day (`predictions_YYYYMMDD.json`, the day's last run),
+  so what was said before each match stays on file after it. Starts 2026-12-05; the Sofascore-era archive is gone.
+- `substitutions.json` (`scripts/data/substitution_tracker.py`) lives in the same folder.
 
 ---
 
