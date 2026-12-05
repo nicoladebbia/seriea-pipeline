@@ -215,10 +215,10 @@
         </div>
         <div>
           <div class="pipe-action__title">Odds Snapshot</div>
-          <div class="pipe-action__cost">~12 credits</div>
+          <div class="pipe-action__cost" data-cost="snapshot">--</div>
         </div>
       </div>
-      <div class="pipe-action__desc">Fetch latest odds from all bookmakers. Detects steam moves.</div>
+      <div class="pipe-action__desc">Snapshot the odds already on disk and detect steam moves. No request.</div>
     </button>
 
     <!-- Full Pipeline -->
@@ -230,7 +230,7 @@
         </div>
         <div>
           <div class="pipe-action__title">Full Pipeline</div>
-          <div class="pipe-action__cost">~20 credits</div>
+          <div class="pipe-action__cost" data-cost="pipeline">--</div>
         </div>
       </div>
       <div class="pipe-action__desc">Complete 32-step run: odds, features, predictions, market intel.</div>
@@ -245,7 +245,7 @@
         </div>
         <div>
           <div class="pipe-action__title">Extra Markets</div>
-          <div class="pipe-action__cost">~504 credits</div>
+          <div class="pipe-action__cost" data-cost="extra_markets">--</div>
         </div>
       </div>
       <div class="pipe-action__desc">BTTS, DNB, O/U, alt lines for all upcoming matches.</div>
@@ -260,7 +260,7 @@
         </div>
         <div>
           <div class="pipe-action__title">Poll Live</div>
-          <div class="pipe-action__cost">~2 credits</div>
+          <div class="pipe-action__cost" data-cost="live_poll">--</div>
         </div>
       </div>
       <div class="pipe-action__desc">Check live scores, update in-play predictions.</div>
@@ -275,7 +275,7 @@
         </div>
         <div>
           <div class="pipe-action__title">Settle Bets</div>
-          <div class="pipe-action__cost">~2 credits</div>
+          <div class="pipe-action__cost" data-cost="settle">--</div>
         </div>
       </div>
       <div class="pipe-action__desc">Check results and settle pending bets in bankroll.</div>
@@ -290,10 +290,10 @@
         </div>
         <div>
           <div class="pipe-action__title">Smart Refresh</div>
-          <div class="pipe-action__cost">~4 credits</div>
+          <div class="pipe-action__cost" data-cost="smart_refresh">--</div>
         </div>
       </div>
-      <div class="pipe-action__desc">Only refresh stale data sources. Saves credits.</div>
+      <div class="pipe-action__desc">Only refresh stale data sources. Buys odds only on the full plan.</div>
     </button>
   </div>
 
@@ -740,6 +740,13 @@ async function runAction(url, elId, label) {
     const res = await fetch(url, { method: 'POST' });
     const data = await res.json();
 
+    // A route that declines to spend says why; show it instead of polling a job that never started.
+    if (data.refused) {
+      finishProgress(label, false, data.message || 'Refused');
+      finishAction(card);
+      return;
+    }
+
     if (url.includes('/refresh/snapshot')) { pollSnapshotStatus(card, label); return; }
     if (url.includes('/refresh/extra-markets')) { pollExtraMarketsStatus(card, label); return; }
     if (url.includes('/api/refresh') && !url.includes('extra') && !url.includes('snapshot') && !url.includes('smart')) {
@@ -966,24 +973,41 @@ async function loadNextMatch() {
 
 
 // ── CREDITS ──────────────────────────────────────────────
+// The configured Odds API plan and what each action bills on it, from
+// /api/credits. Nothing on this page carries a plan size or a cost of its own.
+let ODDS_PLAN = null;
+
+function costLabel(n) {
+  return n > 0 ? `up to ${n} credits` : 'no credits';
+}
+
 async function loadCredits() {
   try {
     const data = await fetch('/api/credits').then(r => r.json());
-    const monthly = data.monthly || data.monthly_used || 0;
-    const limit = data.monthly_limit || 100000;
-    const remaining = limit - monthly;
-    const pct = limit > 0 ? ((monthly / limit) * 100) : 0;
+    if (data.error || !data.monthly_limit) return;
+    ODDS_PLAN = data;
+    const limit = data.monthly_limit;
+    // The API's own counter is the truth once a response has carried it this
+    // month; until then, what this machine tracked.
+    const remaining = (data.api_remaining ?? (limit - (data.monthly || 0)));
+    const used = Math.max(0, limit - remaining);
+    const pct = (used / limit) * 100;
+    const color = data.status === 'hard_stop' || pct > 90 ? 'var(--red)'
+      : data.status === 'soft_stop' || pct > 70 ? 'var(--amber)' : 'var(--accent)';
 
     document.getElementById('ps-credits').textContent = fmtNum(remaining);
-    document.getElementById('ps-credits-bar').style.width = Math.min(pct, 100) + '%';
-    document.getElementById('ps-credits-bar').style.background =
-      pct > 90 ? 'var(--red)' : pct > 70 ? 'var(--amber)' : 'var(--accent)';
-
     const subEl = document.getElementById('ps-credits-sub');
-    subEl.innerHTML = `<span style="font-size:10px;color:var(--text-tertiary);">${pct.toFixed(0)}% of ${(limit/1000).toFixed(0)}K used</span>
+    subEl.innerHTML = `<span style="font-size:10px;color:var(--text-tertiary);">${fmtNum(used)} of ${fmtNum(limit)} used &middot; ${data.profile} plan</span>
       <div class="pipe-progress" style="width:100px;margin-top:4px;">
-        <div id="ps-credits-bar" class="pipe-progress__fill" style="width:${Math.min(pct,100)}%;background:${pct > 90 ? 'var(--red)' : pct > 70 ? 'var(--amber)' : 'var(--accent)'};"></div>
+        <div id="ps-credits-bar" class="pipe-progress__fill" style="width:${Math.min(pct,100)}%;background:${color};"></div>
       </div>`;
+
+    const costs = data.action_costs || {};
+    document.querySelectorAll('[data-cost]').forEach(el => {
+      const n = costs[el.dataset.cost];
+      if (n !== undefined) el.textContent = costLabel(n);
+    });
+    estimateCredits();
   } catch { /* silent */ }
 }
 
@@ -1386,18 +1410,19 @@ function applyPreset(name) {
 }
 
 function estimateCredits() {
-  const snapInt = parseInt(document.getElementById('cfg-snapshot-interval').value) || 15;
-  const resInt = parseInt(document.getElementById('cfg-results-interval').value) || 30;
+  const el = document.getElementById('sched-estimate');
+  if (!el) return;
+  if (!ODDS_PLAN) { el.textContent = 'Est. --'; return; }
+  const costs = ODDS_PLAN.action_costs || {};
+  const limit = ODDS_PLAN.monthly_limit;
   const extraN = document.getElementById('cfg-extra-times').value.split(',').filter(s => s.trim()).length;
   const pipeN = document.getElementById('cfg-pipeline-times').value.split(',').filter(s => s.trim()).length;
-  const snapsPerDay = Math.floor(1440 / snapInt);
-  const resPerDay = Math.floor(1440 / resInt);
-  const daily = (snapsPerDay * 12) + (resPerDay * 2) + (extraN * 504) + (pipeN * 20);
+  // Snapshots re-read the saved odds and results come from ESPN: neither bills.
+  const daily = (extraN * (costs.extra_markets || 0)) + (pipeN * (costs.pipeline || 0));
   const monthly = daily * 30;
-  const pct = ((monthly / 100000) * 100).toFixed(0);
-  const el = document.getElementById('sched-estimate');
-  el.style.color = monthly > 95000 ? 'var(--red)' : monthly > 70000 ? 'var(--amber)' : 'var(--green)';
-  el.textContent = `Est. ~${daily.toLocaleString()} cr/day | ~${(monthly/1000).toFixed(0)}K cr/month (${pct}% of 100K)`;
+  const pct = (monthly / limit) * 100;
+  el.style.color = pct > 95 ? 'var(--red)' : pct > 70 ? 'var(--amber)' : 'var(--green)';
+  el.textContent = `Est. up to ${daily.toLocaleString()} cr/day | ${monthly.toLocaleString()} cr/month (${pct.toFixed(0)}% of ${limit.toLocaleString()}, ${ODDS_PLAN.profile} plan)`;
 }
 
 async function toggleScheduler() {

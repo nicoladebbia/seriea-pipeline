@@ -1381,19 +1381,11 @@ def api_quota():
     """
     try:
         from scripts.data.odds_fetcher import get_usage_summary
-        s = get_usage_summary()
-        # Derive a simple status for the UI card
-        remaining = s.get("api_remaining")
-        if remaining is None:
-            status = "unknown"
-        elif remaining < 500:
-            status = "hard_stop"
-        elif remaining < 2000:
-            status = "soft_stop"
-        else:
-            status = "ok"
-        s["status"] = status
-        return jsonify(s)
+        # status / soft_stop / hard_stop / monthly_limit / profile all come from
+        # the fetcher, which derives them from the ONE plan setting
+        # (config.settings.ODDS_API_MONTHLY_CREDITS). The thresholds used to be
+        # re-typed here and stopped matching the plan the day it changed.
+        return jsonify(get_usage_summary())
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -5830,12 +5822,18 @@ def _live_status_fields() -> dict:
         "live_loop_alive": bool(st.get("alive")),
         "live_loop_heartbeat_age_s": st.get("heartbeat_age_s"),
         "live_loop_pid": st.get("pid"),
+        "live_prices": bool(st.get("live_prices", True)),
+        "live_prices_note": st.get("live_prices_note") or "",
     }
 
 
 @app.route("/api/live/trigger", methods=["POST"])
 def api_live_trigger():
-    """One live poll on demand (2 API calls); asks the loop to keep going if matches are live."""
+    """One live poll on demand; asks the loop to keep going if matches are live.
+
+    Full Odds API profile: 2 Odds API calls per league in play (5 credits).
+    Lean: ESPN scores, no credits, and the result says `live_prices: false`.
+    """
     try:
         from scripts.data.live_monitor import poll_once
         result = poll_once()
@@ -6174,9 +6172,17 @@ def api_refresh():
     if _pipeline_running:
         return jsonify({"ok": False, "message": "Pipeline already running", "progress": _pipeline_progress})
 
+    from scripts.data.odds_fetcher import action_cost_estimates, is_lean
+    message = "Pipeline started"
+    if is_lean():
+        # Not a refusal: the run is worth having without new prices, and its one
+        # possible odds request is the day's single dashboard call, shared with
+        # the morning job — it cannot add to the month's spend.
+        message += (f" (lean Odds API profile: odds come from disk, except the day's one morning call — "
+                    f"{action_cost_estimates()['pipeline']} credits — if it was not made yet)")
     t = threading.Thread(target=_run_pipeline_background, daemon=True)
     t.start()
-    return jsonify({"ok": True, "message": "Pipeline started", "progress": _pipeline_progress})
+    return jsonify({"ok": True, "message": message, "progress": _pipeline_progress})
 
 
 @app.route("/api/refresh/status")
@@ -6265,6 +6271,16 @@ def api_refresh_extra_markets():
     global _extra_markets_running
     if _extra_markets_running:
         return jsonify({"ok": False, "message": "Extra markets already running"})
+    from scripts.data.odds_fetcher import MONTHLY_LIMIT, PER_EVENT_MARKETS, REGIONS, is_lean
+    if is_lean():
+        per_match = len(PER_EVENT_MARKETS) * len(REGIONS.split(","))
+        return jsonify({
+            "ok": False,
+            "refused": "lean_profile",
+            "message": (f"Extra markets are off on the lean Odds API profile ({MONTHLY_LIMIT} credits a month): "
+                        f"the sweep bills {per_match} credits per match. No request was made. The O/U lines "
+                        "the engine bets are bought by the T-30 and closing captures."),
+        })
 
     def _run():
         global _extra_markets_running
@@ -6440,7 +6456,7 @@ def api_understat_status():
 def api_credits():
     """Get API credit usage summary."""
     try:
-        from scripts.data.odds_fetcher import get_usage_summary, _load_usage
+        from scripts.data.odds_fetcher import _load_usage, action_cost_estimates, get_usage_summary
         summary = get_usage_summary()
         usage = _load_usage()
 
@@ -6452,10 +6468,16 @@ def api_credits():
             "today": summary["daily_used"],
             "daily_limit": summary["daily_limit"],
             "monthly": summary["monthly_used"],
-            "monthly_limit": 100000,
+            "monthly_limit": summary["monthly_limit"],   # the configured plan
+            "profile": summary["profile"],
+            "soft_stop": summary["soft_stop"],
+            "hard_stop": summary["hard_stop"],
+            "status": summary["status"],
             "api_remaining": summary.get("api_remaining"),
             "last_call": summary.get("last_call"),
             "daily_breakdown": daily,
+            # What each button on /system can bill on this profile.
+            "action_costs": action_cost_estimates(),
         })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -7020,7 +7042,9 @@ def api_refresh_smart():
 
     Fetches new results, refreshes odds if stale (>4h), runs market analysis
     chain (bookmaker, cross-market, intelligence), refreshes player/lineup data
-    if stale, and predicts unseen fixtures. ~4 API credits + local analysis.
+    if stale, and predicts unseen fixtures. Results are free (ESPN); the odds
+    refresh bills only on the full Odds API profile — on lean it serves the
+    odds on disk and the result carries `odds_note` saying so.
     """
     global _smart_refresh_running, _smart_refresh_result
     if _smart_refresh_running:
@@ -7134,7 +7158,8 @@ def api_settle():
     """Fetch latest results and settle completed bets.
 
     Lightweight alternative to smart-refresh: only fetches scores and settles
-    bets, doesn't re-run predictions or refresh odds. Costs 2 API credits.
+    bets, doesn't re-run predictions or refresh odds. Costs no API credits
+    (results come from ESPN, asked only when a journaled match is due).
     Designed to be auto-triggered by the frontend when a match completes.
     """
     global _settle_running, _settle_result
@@ -7513,8 +7538,8 @@ def api_open_bets():
 # ---------------------------------------------------------------------------
 # Runs every 5 minutes while the Flask app is running.  Checks if there are
 # unsettled bets whose match dates have passed, and if so fetches results
-# from the Odds API and settles them.  Costs 2 API credits per check
-# (only when there are bets to settle).
+# from ESPN and settles them.  Costs no API credits; ESPN is asked only when a
+# journaled match is past its final whistle and still without a result.
 # ---------------------------------------------------------------------------
 
 _auto_settle_thread = None

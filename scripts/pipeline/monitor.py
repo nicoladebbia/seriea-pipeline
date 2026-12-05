@@ -125,15 +125,19 @@ def check_odds_api_key() -> Dict:
                     remaining_int = int(remaining)
                 except (TypeError, ValueError):
                     remaining_int = None
+                from config.settings import ODDS_API_MONTHLY_CREDITS, ODDS_API_SOFT_STOP
                 if remaining_int is not None and remaining_int <= 0:
                     status = "CRITICAL"
-                    detail = f"Odds API quota EXHAUSTED ({remaining} requests remaining)"
-                elif remaining_int is not None and remaining_int < 50:
+                    detail = (f"Odds API quota EXHAUSTED ({remaining} of "
+                              f"{ODDS_API_MONTHLY_CREDITS} credits remaining)")
+                elif remaining_int is not None and remaining_int < ODDS_API_SOFT_STOP:
                     status = "WARNING"
-                    detail = f"Odds API quota low ({remaining} requests remaining)"
+                    detail = (f"Odds API quota low ({remaining} of {ODDS_API_MONTHLY_CREDITS} credits "
+                              f"remaining, soft stop {ODDS_API_SOFT_STOP}: only the T-30 and closing "
+                              f"captures still run)")
                 else:
                     status = "OK"
-                    detail = f"Key valid, {remaining} requests remaining"
+                    detail = f"Key valid, {remaining} of {ODDS_API_MONTHLY_CREDITS} credits remaining"
                 return {
                     "status": status,
                     "detail": detail,

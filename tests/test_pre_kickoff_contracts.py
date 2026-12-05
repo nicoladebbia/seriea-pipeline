@@ -31,10 +31,11 @@ def t30(monkeypatch, tmp_path):
     upcoming.mkdir()
     monkeypatch.setattr(rfp, "DATA_DIR", tmp_path)
     calls = {"engine": 0, "failures": [], "tickets": 0, "windows": {k: "imminent" for k in ODDS},
-             "step4_writes": True, "step4_raises": None}
+             "step4_writes": True, "step4_raises": None, "odds_problem": None}
 
     import scripts.data.odds_fetcher as odds_fetcher
-    monkeypatch.setattr(odds_fetcher, "fetch_and_save_odds", lambda use_cache=True: dict(ODDS))
+    # Step 1 is the commit-price fetch: (odds, why there are no fresh prices | None)
+    monkeypatch.setattr(odds_fetcher, "fetch_commit_odds", lambda: (dict(ODDS), calls["odds_problem"]))
     monkeypatch.setattr(odds_fetcher, "fetch_pick_markets", lambda hours_ahead=6.5: {"events": {}})
     import scripts.utils.match_timing as match_timing
     # classify is called with commence_time; map it back through the odds entries
@@ -146,6 +147,36 @@ def test_no_serie_a_match_in_play_means_no_contract(t30):
     t30["step4_writes"] = False
     _write(t30["upcoming"] / "predictions.json", [])
     _age(t30["upcoming"] / "predictions.json", 600)
+    rfp.run_pre_kickoff(1000.0)
+    assert t30["engine"] == 1 and t30["failures"] == []
+
+
+def test_no_fresh_commit_prices_aborts_before_the_engine(t30):
+    """The slot capture is the only fresh price the lean profile buys before a
+    commit. When it did not land, the odds on disk are the morning call at
+    best, with no O/U 1.5 line for this slot: a bet journaled on them records
+    a price nobody could take."""
+    t30["odds_problem"] = "HARD STOP: 9 credits remaining"
+    rfp.run_pre_kickoff(1000.0)
+    assert t30["engine"] == 0 and t30["tickets"] == 0
+    (stage, reason), = t30["failures"]
+    assert stage == "aborted before Step 5"
+    assert reason == "no fresh commit prices (HARD STOP: 9 credits remaining)"
+
+
+def test_a_serie_a_match_merely_approaching_is_held_to_the_same_price_contract(t30):
+    t30["windows"][SA] = "approaching"
+    t30["odds_problem"] = "the Odds API answered 401"
+    rfp.run_pre_kickoff(1000.0)
+    assert t30["engine"] == 0
+    (_, reason), = t30["failures"]
+    assert reason.startswith("no fresh commit prices (the Odds API answered 401)")
+
+
+def test_missing_commit_prices_with_no_serie_a_match_near_is_not_a_failure(t30):
+    # Nothing Step 5 could commit for Serie A: the price problem flips no decision.
+    t30["windows"][SA] = "distant"
+    t30["odds_problem"] = "no Serie A kickoff inside the commit window"
     rfp.run_pre_kickoff(1000.0)
     assert t30["engine"] == 1 and t30["failures"] == []
 

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""AUTO-RESULTS FETCHER - Automated Result Tracking via Odds API /scores
+"""AUTO-RESULTS FETCHER - Automated Result Tracking
 
-Fetches completed match scores from The Odds API, auto-settles pending bets,
-and tracks P&L in bankroll.json. Critical for measuring ROI.
+Fetches completed match scores from ESPN's public scoreboard (free: until
+2026-12 this was The Odds API /scores, 2 credits per call on a job that runs
+every five minutes), auto-settles pending bets, and tracks P&L in
+bankroll.json. Critical for measuring ROI.
 
-API Cost: 1 credit per call (uses daysFrom=3 to catch recent results)
+API Cost: 0 credits. ESPN is asked only for a day that has a journaled match
+past its final whistle and not yet delivered (see fetch_scores).
 
 Usage:
     python scripts/results_fetcher.py              # Fetch & settle
@@ -15,13 +18,14 @@ Usage:
 import json
 import logging
 import sys
-from datetime import timedelta
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from config.settings import DATA_DIR, atomic_write_json
-from scripts.utils.match_timing import now_local, now_utc
+from scripts.utils.match_timing import now_local, now_utc, to_utc
 
 try:
     from dotenv import load_dotenv
@@ -29,83 +33,227 @@ try:
 except ImportError:
     pass
 
-try:
-    import requests
-    HAS_REQUESTS = True
-except ImportError:
-    HAS_REQUESTS = False
-
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
-
-API_BASE_URL = "https://api.the-odds-api.com/v4"
-SERIE_A_KEY = "soccer_italy_serie_a"
 
 # File paths
 HISTORY_FILE = DATA_DIR / "betting" / "history.json"
 BANKROLL_FILE = DATA_DIR / "betting" / "bankroll.json"
 RESULTS_FILE = DATA_DIR / "upcoming" / "results.json"
+# Finals ESPN has delivered, and when each day may be asked again.
+ESPN_RESULTS_FILE = DATA_DIR / "cache" / "espn_results.json"
 
 # Team name normalization — use the canonical mapping from config/team_names.py
-from config.api_keys import get_odds_api_key
 from config.team_names import normalize_team
+
+# ---------------------------------------------------------------------------
+# Results come from ESPN, never from The Odds API (2026-12-04).
+#
+# Being a polite client of a free feed is the design constraint:
+#   * A day is asked only when a journaled match of that day is past its final
+#     whistle and its final has not been delivered. Nothing to settle -> no
+#     request at all.
+#   * `superseded` is not an unsettled bet. Twelve stale superseded rows kept the
+#     five-minute settlement job "has pending" for months; they never trigger a
+#     request here.
+#   * One request per (league, day) — the scoreboard endpoint refuses a date
+#     range — at most ESPN_MAX_DAYS_PER_CALL per call, ESPN_REQUEST_GAP_S apart.
+#   * A day whose match is still in play is asked again on a doubling interval,
+#     starting from the settlement job's own five-minute tick.
+#   * Reach is `days_from` days back, the same reach /scores had. The grader
+#     matches a result to a bet by "Home vs Away" alone, so a result from further
+#     back could settle this season's bet on last season's fixture.
+# ---------------------------------------------------------------------------
+# A match is over 105 minutes after kickoff at the earliest: 90' + the 15-minute
+# interval. The match clock's settlement_check stage opens at the same mark.
+FINAL_WHISTLE_MIN = 105
+ESPN_RETRY_BASE_MIN = 5          # the settlement job's launchd tick
+ESPN_RETRY_CAP_MIN = 24 * 60
+ESPN_MAX_DAYS_PER_CALL = 4       # days_from (3) back plus today
+ESPN_REQUEST_GAP_S = 1.0
+ESPN_KEEP_DAYS = 14              # how long a delivered day stays in the store
+
+
+def _load_espn_store() -> Dict:
+    try:
+        data = json.loads(ESPN_RESULTS_FILE.read_text())
+    except (OSError, ValueError):
+        return {"days": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("days"), dict):
+        return {"days": {}}
+    return data
+
+
+def _save_espn_store(store: Dict) -> None:
+    ESPN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(ESPN_RESULTS_FILE, store, indent=1)
+
+
+def _journal_matches_awaiting_result() -> List[Dict]:
+    """Every match with a PENDING entry in the real, paper or picks journal:
+    [{league, day, match}], one row per match. `superseded` rows are left out by
+    get_pending_bets(include_superseded=False); a journal that cannot be read is
+    skipped with a warning (it then has nothing to settle either)."""
+    from config.leagues import infer_league
+    from scripts.betting.bet_journal import PAPER_JOURNAL_PATH, get_pending_bets
+
+    journals: List = [None, PAPER_JOURNAL_PATH]
+    try:
+        from scripts.betting.picks import PICKS_JOURNAL_PATH
+        journals.append(PICKS_JOURNAL_PATH)
+    except ImportError as e:
+        log.warning("picks journal not readable for the results check: %s", e)
+
+    seen = set()
+    out: List[Dict] = []
+    for path in journals:
+        try:
+            pending = get_pending_bets(include_superseded=False, journal_path=path)
+        except (OSError, ValueError, KeyError) as e:
+            log.warning("journal %s not readable for the results check: %s", path or "(real)", e)
+            continue
+        for bet in pending:
+            if bet.get("status") != "pending":
+                continue
+            day = str(bet.get("date") or "")[:10]
+            match = bet.get("match") or ""
+            if len(day) != 10 or " vs " not in match:
+                continue
+            home, away = (normalize_team(side.strip()) for side in match.split(" vs ", 1))
+            league = bet.get("league") or infer_league(home, away)
+            key = (league, day, f"{home} vs {away}")
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"league": league, "day": day, "match": key[2]})
+    return out
+
+
+def _kickoffs_by_match(days: set, now: datetime) -> Dict[tuple, datetime]:
+    """(day, "Home vs Away") -> kickoff from the fixture calendar, for the days
+    asked. A match the calendar does not know is simply absent."""
+    if not days:
+        return {}
+    try:
+        from scripts.utils.match_timing import _load_sofascore_fixtures
+        start = datetime.fromisoformat(min(days)).replace(tzinfo=now.tzinfo) - timedelta(days=1)
+        fixtures = _load_sofascore_fixtures(start, horizon_days=(now - start).days + 2)
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        log.warning("fixture calendar not readable for the results check: %s", e)
+        return {}
+    out: Dict[tuple, datetime] = {}
+    for fixture in fixtures:
+        kickoff = to_utc(fixture.get("commence_time"))
+        if kickoff is None:
+            continue
+        key = f"{fixture.get('home_team')} vs {fixture.get('away_team')}"
+        out[(kickoff.strftime("%Y-%m-%d"), key)] = kickoff
+    return out
+
+
+def _should_be_over(day: str, match: str, kickoffs: Dict[tuple, datetime], now: datetime) -> bool:
+    """True once the match must have finished: its calendar kickoff plus
+    FINAL_WHISTLE_MIN. A match the calendar does not know is taken as over at
+    the end of its day (UTC): no Serie A kickoff is later than 19:45 UTC, so by
+    midnight every match of the day is past the whistle."""
+    kickoff = kickoffs.get((day, match))
+    if kickoff is not None:
+        return now >= kickoff + timedelta(minutes=FINAL_WHISTLE_MIN)
+    try:
+        end_of_day = datetime.fromisoformat(day).replace(tzinfo=now.tzinfo) + timedelta(days=1)
+    except ValueError:
+        return False
+    return now >= end_of_day
 
 
 def fetch_scores(days_from: int = 3) -> List[Dict]:
-    """Fetch completed match scores from Odds API.
+    """Completed match scores for the last `days_from` days, in the shape The
+    Odds API /scores returned (parse_scores reads it unchanged), from ESPN.
+
+    Returns every final delivered for those days — this call's and earlier
+    ones', so a pick that settles later (player stats land 14h+ after the
+    whistle) still finds its result. Makes no request when no journaled match
+    is past its final whistle and still without one.
 
     Args:
-        days_from: Number of days back to check (1 credit, 2 if daysFrom used)
-
-    Returns:
-        List of completed match results.
+        days_from: how many days back a result may come from.
     """
-    if not HAS_REQUESTS:
-        log.error("requests library not available")
-        return []
+    from config.leagues import ACTIVE_LEAGUES
+    from scripts.data import live_espn
 
-    api_key = get_odds_api_key()
-    if not api_key:
-        log.error("ODDS_API_KEY not set")
-        return []
+    now = now_utc()
+    earliest = (now - timedelta(days=days_from)).strftime("%Y-%m-%d")
+    store = _load_espn_store()
+    days = store["days"]
 
-    url = f"{API_BASE_URL}/sports/{SERIE_A_KEY}/scores/"
-    params = {
-        "apiKey": api_key,
-        "daysFrom": days_from,
-    }
+    def delivered(league: str, day: str) -> set:
+        return {f"{ev.get('home_team')} vs {ev.get('away_team')}"
+                for ev in (days.get(f"{league}|{day}") or {}).get("events", [])}
 
-    try:
-        log.info(f"Fetching scores (last {days_from} days)...")
-        response = requests.get(url, params=params, timeout=30)
-        response.raise_for_status()
+    awaiting = [m for m in _journal_matches_awaiting_result()
+                if m["league"] in ACTIVE_LEAGUES and m["league"] in live_espn.LEAGUE_SLUGS
+                and m["day"] >= earliest]
+    kickoffs = _kickoffs_by_match({m["day"] for m in awaiting}, now)
+    needed: Dict[tuple, set] = {}
+    for m in awaiting:
+        if m["match"] in delivered(m["league"], m["day"]):
+            continue
+        if _should_be_over(m["day"], m["match"], kickoffs, now):
+            needed.setdefault((m["league"], m["day"]), set()).add(m["match"])
 
-        data = response.json()
-        remaining = int(response.headers.get("x-requests-remaining", 0))
-        log.info(f"Fetched {len(data)} events | Credits remaining: {remaining}")
+    asked = 0
+    changed = False
+    for (league, day), matches in sorted(needed.items()):
+        entry = days.setdefault(f"{league}|{day}", {"events": [], "waiting": {}})
+        waiting = entry.setdefault("waiting", {})
+        retry_at = to_utc(entry.get("next_at"))
+        if all(m in waiting for m in matches) and retry_at is not None and now < retry_at:
+            continue  # asked recently and nothing new is due on this day
+        if asked >= ESPN_MAX_DAYS_PER_CALL:
+            log.info("Results: %s %s left for the next run (%d days asked this call)", league, day, asked)
+            continue
+        if asked:
+            time.sleep(ESPN_REQUEST_GAP_S)
+        asked += 1
+        changed = True
+        events = live_espn.scores_events(league, day)
+        finals = [ev for ev in (events or []) if ev.get("completed")]
+        have = {f"{ev['home_team']} vs {ev['away_team']}" for ev in finals}
+        if events is not None:
+            entry["events"] = finals
+        for match in matches:
+            if match not in have:
+                waiting[match] = int(waiting.get(match, 0)) + 1
+        for match in list(waiting):
+            if match in have:
+                del waiting[match]
+        still = [waiting[m] for m in matches if m in waiting]
+        if still:
+            wait_min = min(ESPN_RETRY_BASE_MIN * 2 ** (min(still) - 1), ESPN_RETRY_CAP_MIN)
+            entry["next_at"] = (now + timedelta(minutes=wait_min)).isoformat()
+            log.info("Results: %s %s — %d of %d awaited final(s) not on ESPN yet (%s); next ask in %d min",
+                     league, day, len(still), len(matches),
+                     "no answer" if events is None else f"{len(finals)} final(s) that day", wait_min)
+        else:
+            entry.pop("next_at", None)
+            log.info("Results: %s %s — %d final(s) from ESPN", league, day, len(finals))
+        entry["asked_at"] = now.isoformat()
 
-        # Track API usage. results_fetcher uses /scores endpoint; The Odds API bills
-        # scores at 1 credit (or 2 with days_from=historical scores). No region multiplier.
-        try:
-            from scripts.data.odds_fetcher import track_api_call
-            est = 2 if days_from else 1
-            remaining_int = int(remaining) if remaining not in (None, "?") else None
-            track_api_call(
-                credits_remaining=remaining_int,
-                estimated_cost=est,
-                endpoint=f"scores_{'historical' if days_from else 'live'}",
-            )
-        except ImportError:
-            pass
+    oldest_kept = (now - timedelta(days=max(ESPN_KEEP_DAYS, days_from))).strftime("%Y-%m-%d")
+    for key in [k for k in days if k.rsplit("|", 1)[-1] < oldest_kept]:
+        del days[key]
+        changed = True
+    if changed:
+        _save_espn_store(store)
 
-        return data
-
-    except requests.exceptions.HTTPError as e:
-        log.error(f"HTTP error fetching scores: {e}")
-        return []
-    except Exception as e:
-        log.error(f"Failed to fetch scores: {e}")
-        return []
+    out: List[Dict] = []
+    for key, entry in sorted(days.items()):
+        league, day = key.rsplit("|", 1)
+        if day >= earliest and league in ACTIVE_LEAGUES:
+            out.extend(entry.get("events", []))
+    if not asked:
+        log.debug("Results: no journaled match awaiting a final — no request (%d final(s) on file)", len(out))
+    return out
 
 
 def parse_scores(raw_scores: List[Dict]) -> Dict[str, Dict]:
@@ -776,7 +924,8 @@ def fetch_and_settle() -> Dict:
     log.info("AUTO-RESULTS FETCHER")
     log.info("=" * 60)
 
-    # Warn about orphaned bets that the API can't reach (daysFrom max is 3)
+    # Warn about orphaned bets: results reach 3 days back and no further (the
+    # grader matches on team names alone, so an older result is never fetched).
     try:
         from scripts.betting.bet_journal import get_pending_bets
         pending = get_pending_bets(include_superseded=False)
@@ -785,7 +934,7 @@ def fetch_and_settle() -> Dict:
                     if b.get("date", "9999") < cutoff]
         if orphaned:
             matches = [f"{b['match']} ({b['date']})" for b in orphaned[:5]]
-            log.warning("Found %d orphaned bets older than 3 days (API can't reach): %s",
+            log.warning("Found %d orphaned bets older than 3 days (outside the results window): %s",
                        len(orphaned), ", ".join(matches))
             log.warning("These bets need manual settlement or a cached results lookup")
     except Exception:

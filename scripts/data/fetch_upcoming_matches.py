@@ -127,7 +127,10 @@ def _fetch_league_events(league: str) -> tuple[list[dict[str, Any]], bool]:
     """
     sport_key = _resolve_sport_key(league)
 
-    ok, msg = check_rate_limit()
+    # The listing is free, so only an empty allowance stops it (critical tier):
+    # as a routine call it was refused below the soft stop, and the fixture
+    # list then went stale for the rest of the month over a request that costs 0.
+    ok, msg = check_rate_limit(critical=True)
     if not ok:
         log.error("Rate limit: %s", msg)
         return [], False

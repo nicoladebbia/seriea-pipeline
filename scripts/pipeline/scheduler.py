@@ -25,7 +25,7 @@ from scripts.utils.match_timing import now_local, now_utc, timedelta
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from config.settings import DATA_DIR, PROJECT_ROOT, atomic_write_json
+from config.settings import DAILY_RUN_HOURS, DATA_DIR, PROJECT_ROOT, atomic_write_json, daily_run_slot
 
 # Try to import APScheduler (optional)
 try:
@@ -54,8 +54,8 @@ SOFA_FIXTURE_HORIZON_DAYS = 14
 SCHEDULE_CONFIG = {
     # Daily runs (regardless of match day)
     "daily_runs": [
-        {"hour": 8, "minute": 0, "description": "Morning data refresh"},
-        {"hour": 20, "minute": 0, "description": "Evening odds update"},
+        {"hour": DAILY_RUN_HOURS["morning"], "minute": 0, "description": "Morning data refresh"},
+        {"hour": DAILY_RUN_HOURS["evening"], "minute": 0, "description": "Evening odds update"},
     ],
 
     # Additional runs on match days (when matches are scheduled)
@@ -262,6 +262,14 @@ def _to_italy_date(utc_dt: datetime) -> str:
     return italy_dt.strftime("%Y-%m-%d")
 
 
+def _league_runs(league: str | None) -> bool:
+    """True for a kickoff the match clock may act on: a league in
+    config.leagues.ACTIVE_LEAGUES, or a row that carries no league tag (the
+    manual_matches / results rows, which are Serie A by construction)."""
+    from config.leagues import ACTIVE_LEAGUES as _active
+    return not league or league in _active
+
+
 def get_kickoff_times() -> List[Dict]:
     """Get actual kickoff times from data files.
 
@@ -314,6 +322,11 @@ def get_kickoff_times() -> List[Dict]:
         ):
             ko = _entry_kickoff(entry)
             if ko is None or ko > hi:
+                continue
+            if not _league_runs(entry.get("league")):
+                # The fixture files exist for every league ever scraped. A kickoff
+                # of a league that is not active must not reach the match clock:
+                # every stage it fired was dispatched, and billed, as Serie A.
                 continue
             home, away = entry["home_team"], entry["away_team"]
             sk = _seen_key(home, away)
@@ -461,9 +474,12 @@ def _save_pre_kickoff_state(state: Dict):
 LINEUP_ALERT_MIN = 25   # sheets drop ~T-60..T-50; only a match still without one at
                         # T-25 (after two retries) is worth a Telegram line
 MATCH_CLOCK_STAGES = [
-    # --- Odds snapshots: bulk per league, cheap (1 credit per market, eu region) ---
+    # --- Odds snapshots: bulk per league, 3 credits each (h2h + totals + spreads, one
+    # region), plus the per-event extras sweep (6 credits a match) where
+    # include_extra_markets is set ---
     # `priority` field gates dispatch through `check_budget_pacing` so spend self-balances
     # to MONTHLY_LIMIT regardless of how many leagues are active. Lower number = higher priority.
+    # Which of these run is decided by the Odds API profile: active_match_clock_stages().
     {"name": "odds_T72h", "minutes_before": 72*60, "window": (70*60, 74*60),
      "description": "Opening-line bulk snapshot",
      "kind": "odds", "include_extra_markets": False, "critical": False, "priority": 5},
@@ -530,6 +546,28 @@ MATCH_CLOCK_STAGES = [
 MATCH_CLOCK_LOOKAHEAD_HOURS = 80
 
 
+def _lean_profile() -> bool:
+    from scripts.data.odds_fetcher import is_lean
+    return is_lean()
+
+
+def active_match_clock_stages() -> List[Dict]:
+    """The stages the match clock runs on the configured Odds API profile.
+
+    full: every stage in MATCH_CLOCK_STAGES.
+    lean: a stage that spends credits survives only when it is critical. That is
+    a rule, not a list of names: the opening / T-24h / T-6h / T-3h snapshots and
+    the player-prop stage drop out, the closing capture stays, and a spending
+    stage added later is off on lean until someone marks it critical. The stages
+    that spend nothing (lineups, the T-30 run, settlement, fill checks) always
+    run; the T-30 run buys its own prices through odds_fetcher.fetch_commit_odds.
+    """
+    if not _lean_profile():
+        return list(MATCH_CLOCK_STAGES)
+    return [s for s in MATCH_CLOCK_STAGES
+            if s.get("kind") not in ("odds", "player_props") or s.get("critical")]
+
+
 def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
     """Fire an odds-snapshot stage for one or more matches. Returns True on success."""
     if not matches:
@@ -569,6 +607,18 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
             log.warning("odds stage %s: fetch failed for %s — %s",
                         stage["name"], league, e)
             ok_all = False
+    if is_critical:
+        # The closing capture is bought to be the close of the bets on this slot.
+        # Until 2026-12 nothing read it into the journal with its book: the only
+        # tagged close a bet ever got was the T-30 run's own snapshot, i.e. its
+        # entry price, and the movement the stake ladder gates on was zero.
+        try:
+            from scripts.betting.clv_capture import capture_clv
+            clv = capture_clv(from_cache=True)
+            log.info("odds stage %s: closing prices written to %d pending bet(s)",
+                     stage["name"], clv.get("captured", 0))
+        except Exception as e:  # noqa: BLE001 - CLV bookkeeping must not fail the stage
+            log.warning("odds stage %s: closing-line capture failed — %s", stage["name"], e)
     if stage.get("include_extra_markets") and "serie_a" in leagues_to_fetch:
         # Pick markets ride the T-6h / T-3h extra-market stages (same pacing
         # priority); the fetcher's own 45-min gate dedups repeats.
@@ -649,23 +699,27 @@ def _dispatch_player_props_stage(stage: Dict, matches: List[Dict]) -> bool:
 def run_line_movement(leagues: list = None) -> bool:
     """Hourly line-movement snapshot during match-day windows.
 
-    Cheap bulk h2h+totals snapshot for each active league — but ONLY if any
-    match is within a 72h look-ahead window. Otherwise exits at 0 credits.
+    Bulk h2h+totals+spreads snapshot (3 credits) for each active league — but
+    ONLY if any match is within a 72h look-ahead window. Otherwise exits at 0 credits.
 
     Output: timestamped snapshot file via odds_tracker; feeds the line_vel_*
     feature family. Use to compute intra-day line velocity outside of the
     match-clock T-X stages.
 
-    Launchd cadence: every 60 min.
+    Launchd cadence: every 60 min. Off on the lean Odds API profile: the job
+    stays installed and exits here with one INFO line and no request.
     """
     if leagues is None:
         leagues = ACTIVE_LEAGUES
 
     try:
-        from scripts.data.odds_fetcher import fetch_tagged_snapshot
+        from scripts.data.odds_fetcher import fetch_tagged_snapshot, lean_blocks
     except Exception as e:
         log.error("line_movement: odds_fetcher unavailable — %s", e)
         return False
+
+    if lean_blocks("line-movement snapshot"):
+        return True
 
     now = _utc_now()
     kickoffs = get_kickoff_times()
@@ -675,8 +729,14 @@ def run_line_movement(leagues: list = None) -> bool:
     for k in kickoffs:
         if 0 <= (k["kickoff_utc"] - now).total_seconds() <= horizon.total_seconds():
             lg = k.get("league")
-            # Fallback: if league wasn't tagged (manual_matches.json entries), assume SA
-            relevant_leagues.add(lg if lg in leagues else "serie_a")
+            if not lg:
+                # Untagged row (manual_matches.json entries): Serie A by construction.
+                relevant_leagues.add("serie_a")
+            elif lg in leagues:
+                relevant_leagues.add(lg)
+            # A kickoff tagged with any other league is ignored. It used to be
+            # relabelled "serie_a" here, so a Premier League fixture inside 72h
+            # bought a Serie A snapshot every hour.
 
     relevant_leagues &= set(leagues)
     if not relevant_leagues:
@@ -707,7 +767,9 @@ def run_refresh(bankroll: float = 0, leagues: list = None) -> bool:
     run_incremental() which only fetches fresh data when stale (>4h for odds,
     >6h for market data) and only predicts unseen fixtures.
 
-    API cost: 2-4 credits per run (~20 credits/day for 7 runs).
+    API cost: nothing while the odds are under 4h old; a refresh is the full
+    multi-market fetch (3 bulk credits + the extras sweep). On the lean Odds API
+    profile it spends nothing: odds are served from disk.
     Duration: 30-90 seconds typical.
     """
     log.info("=" * 60)
@@ -844,8 +906,11 @@ def _stages_due(horizon_matches: list[dict], processed: dict, now: datetime,
     markers that stop them firing twice. Pure in `now`: the money path's
     T-30 decision, testable at any frozen clock (tests/test_money_path_clock.py).
     Returns (stage_name -> matches to dispatch, updated processed markers)."""
-    # actions_needed maps stage_name → list of match dicts (full objects, for dispatch)
+    # actions_needed maps stage_name → list of match dicts (full objects, for dispatch).
+    # Every stage name is a key (the dispatchers index it); only the stages of the
+    # configured profile can fire, and a stage that is off is never marked done.
     actions_needed: dict[str, list[dict]] = {s["name"]: [] for s in MATCH_CLOCK_STAGES}
+    stages = active_match_clock_stages()
 
     for match in horizon_matches:
         match_key = match["match"]
@@ -860,7 +925,7 @@ def _stages_due(horizon_matches: list[dict], processed: dict, now: datetime,
             match_state = {"date": match_date, "stages": {}}
         stages_done = match_state.get("stages", {})
 
-        for stage in MATCH_CLOCK_STAGES:
+        for stage in stages:
             stage_name = stage["name"]
 
             # Check if already done — but allow retry for stages that support it
@@ -890,6 +955,44 @@ def _stages_due(horizon_matches: list[dict], processed: dict, now: datetime,
         match_state["stages"] = stages_done
         processed[match_key] = match_state
     return actions_needed, processed
+
+
+def _horizon_matches(kickoffs: list[dict], now: datetime) -> list[dict]:
+    """The kickoffs the match clock looks at: any match kicking off within
+    LOOKAHEAD hours AND any match that kicked off up to 3h ago (so
+    settlement_check still fires)."""
+    lookahead = timedelta(hours=MATCH_CLOCK_LOOKAHEAD_HOURS)
+    settlement_tail = timedelta(hours=3)
+    return [
+        k for k in kickoffs
+        if (now - settlement_tail) <= k["kickoff_utc"] <= (now + lookahead)
+    ]
+
+
+def _dispatch_spending_stages(actions_needed: dict[str, list[dict]], processed: dict, state: dict) -> None:
+    """Dispatch the kind=odds and kind=player_props stages that are due — every
+    stage of the match clock that can spend Odds API credits, except the T-30
+    run (a child process that buys its prices itself)."""
+    for stage in MATCH_CLOCK_STAGES:
+        kind = stage.get("kind")
+        matches = actions_needed.get(str(stage["name"]), [])
+        if not matches:
+            continue
+        if kind == "odds":
+            ok = _dispatch_odds_stage(stage, matches)
+        elif kind == "player_props":
+            ok = _dispatch_player_props_stage(stage, matches)
+        else:
+            continue  # in-code stages handle themselves
+        if not ok and stage.get("retry_if_empty"):
+            # Mark for retry on next tick
+            for m in matches:
+                pkey = m["match"]
+                ps = processed.get(pkey, {}).setdefault("stages", {})
+                if stage["name"] in ps:
+                    ps[stage["name"]]["needs_retry"] = True
+            state["processed"] = processed
+            _save_pre_kickoff_state(state)
 
 
 def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
@@ -951,14 +1054,7 @@ def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
     except Exception as e:
         log.warning("awake hold failed: %s", e)
 
-    # Widened horizon: include any match kicking off within LOOKAHEAD hours AND
-    # any match that kicked off up to 3h ago (so settlement_check still fires).
-    lookahead = timedelta(hours=MATCH_CLOCK_LOOKAHEAD_HOURS)
-    settlement_tail = timedelta(hours=3)
-    horizon_matches = [
-        k for k in kickoffs
-        if (now - settlement_tail) <= k["kickoff_utc"] <= (now + lookahead)
-    ]
+    horizon_matches = _horizon_matches(kickoffs, now)
 
     if not horizon_matches:
         log.info("Match clock: no matches in +%dh / -3h window (Italy date: %s)",
@@ -983,27 +1079,7 @@ def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
     # Execute actions
     success = True
 
-    # --- Dispatch kind=odds and kind=player_props stages via the new dispatchers ---
-    for stage in MATCH_CLOCK_STAGES:
-        kind = stage.get("kind")
-        matches = actions_needed.get(stage["name"], [])
-        if not matches:
-            continue
-        if kind == "odds":
-            ok = _dispatch_odds_stage(stage, matches)
-        elif kind == "player_props":
-            ok = _dispatch_player_props_stage(stage, matches)
-        else:
-            continue  # in-code stages below handle themselves
-        if not ok and stage.get("retry_if_empty"):
-            # Mark for retry on next tick
-            for m in matches:
-                pkey = m["match"]
-                ps = processed.get(pkey, {}).setdefault("stages", {})
-                if stage["name"] in ps:
-                    ps[stage["name"]]["needs_retry"] = True
-            state["processed"] = processed
-            _save_pre_kickoff_state(state)
+    _dispatch_spending_stages(actions_needed, processed, state)
 
     # The legacy stage dispatchers below key off the dict's "match" string — rebuild
     # a flat-key view so we don't have to rewrite the three downstream blocks.
@@ -1224,7 +1300,7 @@ def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
             match_key = match["match"]
             mins = (match["kickoff_utc"] - now).total_seconds() / 60
             ms = processed.get(match_key, {}).get("stages", {})
-            remaining = [s["name"] for s in MATCH_CLOCK_STAGES if s["name"] not in ms]
+            remaining = [s["name"] for s in active_match_clock_stages() if s["name"] not in ms]
             if remaining and mins > -180:
                 pending.append(f"  {match_key}: {mins:+.0f}min — pending: {', '.join(remaining)}")
         if pending:
@@ -2080,14 +2156,9 @@ def run_once(bankroll: float = 0, quick: bool = False, leagues: list = None):
     except Exception as e:
         log.debug("component ledger run skipped: %s", e)
 
-    # Infer which schedule this is (morning vs evening) from wall-clock hour
-    hour = now_local().hour
-    if 5 <= hour < 14:
-        sched_name = "morning"
-    elif 17 <= hour < 23:
-        sched_name = "evening"
-    else:
-        sched_name = "morning" if hour < 5 else "evening"
+    # Infer which schedule this is (morning vs evening) from wall-clock hour —
+    # the same boundary the lean odds profile uses to tell the two runs apart.
+    sched_name = daily_run_slot(now_local().hour)
 
     try:
         from scripts.pipeline.notify import notify_scheduler_run

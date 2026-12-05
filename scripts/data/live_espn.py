@@ -186,6 +186,94 @@ def find_event(home: str, away: str, scoreboard: dict[str, Any]) -> dict[str, An
     return None
 
 
+def _odds_api_time(espn_date: Any) -> str:
+    """ESPN's "2026-11-29T11:30Z" as the Odds API writes it ("...T11:30:00Z")."""
+    try:
+        kickoff = datetime.fromisoformat(str(espn_date).replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if kickoff.tzinfo is None:
+        kickoff = kickoff.replace(tzinfo=UTC)
+    return kickoff.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _monitor_status(state: str, status: dict[str, Any]) -> str | None:
+    """live_monitor's status word for an ESPN event, None for one that is over
+    without having been played to the end."""
+    stype = status.get("type") or {}
+    if state == "pre":
+        return "pre_match"
+    if state == "post":
+        return "completed" if stype.get("completed") else None
+    if state != "in":
+        return None
+    if stype.get("name") == "STATUS_HALFTIME" or "HT" in (stype.get("detail"), stype.get("shortDetail")):
+        return "half_time"
+    try:
+        period = int(status.get("period") or 1)
+    except (TypeError, ValueError):
+        period = 1
+    return "second_half" if period >= 2 else "first_half"
+
+
+def scores_events(league: str, day: str) -> list[dict[str, Any]] | None:
+    """One day's scoreboard for a league in The Odds API ``/scores`` event shape
+    (``completed``, ``home_team``, ``away_team``, ``scores: [{name, score}]``,
+    ``commence_time``), so the settlement grader (results_fetcher.parse_scores)
+    and the live monitor read ESPN without a second code path.
+
+    ``day`` is YYYY-MM-DD or YYYYMMDD. ONE request per (league, day), cached
+    60s: the date-RANGE form of this endpoint answered HTTP 400 when probed on
+    2026-12-04, so a range is never asked. Returns None when the league has no
+    ESPN slug or ESPN did not answer — None, not [], so the caller can tell
+    "no answer" from "no match that day".
+
+    Specimens: tests/fixtures/espn/scoreboard_ita1_2026-11-29.json (four
+    finished matches) and scoreboard_ita1_2026-09-05.json (two finished, one in
+    play). Names are canonical (normalize_team: "AS Roma" -> "Roma",
+    "Internazionale" -> "Inter"). ``completed`` is ESPN's own
+    ``status.type.completed`` on a ``post`` event. A ``post`` event that is NOT
+    completed (postponed / abandoned — no specimen of either on disk yet) comes
+    back with ``completed`` False and ``_espn_status`` None: never a result and
+    never a live match. A match that has not kicked off carries ``scores: None``,
+    as the Odds API does.
+    """
+    slug = LEAGUE_SLUGS.get(league)
+    if not slug:
+        return None
+    board = _scoreboard(slug, str(day).replace("-", ""))
+    if board is None:
+        return None
+    out: list[dict[str, Any]] = []
+    for event in board.get("events") or []:
+        comp = (event.get("competitions") or [{}])[0]
+        home, away = _sides(comp.get("competitors") or [])
+        home_name = normalize_team((home.get("team") or {}).get("displayName") or "")
+        away_name = normalize_team((away.get("team") or {}).get("displayName") or "")
+        if not home_name or not away_name:
+            continue
+        score, _clock, state = _score_and_clock(comp)
+        status = comp.get("status") or {}
+        clock = _CLOCK_RE.search(str(status.get("displayClock") or ""))
+        scores = None
+        if score is not None and state in ("in", "post"):
+            scores = [{"name": home_name, "score": str(score[0])},
+                      {"name": away_name, "score": str(score[1])}]
+        out.append({
+            "id": f"espn:{event.get('id', '')}",
+            "commence_time": _odds_api_time(event.get("date")),
+            "completed": state == "post" and bool((status.get("type") or {}).get("completed")),
+            "home_team": home_name,
+            "away_team": away_name,
+            "scores": scores,
+            "_league": league,
+            "_score_source": "espn",
+            "_espn_status": _monitor_status(state, status),
+            "_espn_minute": min(int(clock.group(1)), 90) if clock else None,
+        })
+    return out
+
+
 def referee_from_summary(summary: dict[str, Any] | None) -> str | None:
     """The match referee's full name from a summary payload, else None.
 
@@ -578,10 +666,14 @@ def parse_boxscore(boxscore: dict[str, Any]) -> dict[str, dict[str, Any]]:
 def fetch_live_data_for_match(home: str, away: str, date: str | None = None) -> dict[str, Any] | None:
     """Events + team stats for one fixture, or None when ESPN has no such match.
 
-    The league is not needed: every configured league's scoreboard (cached 60s)
-    is searched by normalised team names.
+    The league is not needed: every ACTIVE league's scoreboard (cached 60s) is
+    searched by normalised team names. A league that is configured here but not
+    in config.leagues.ACTIVE_LEAGUES is never asked.
     """
-    for slug in LEAGUE_SLUGS.values():
+    from config.leagues import ACTIVE_LEAGUES
+    for league, slug in LEAGUE_SLUGS.items():
+        if league not in ACTIVE_LEAGUES:
+            continue
         board = _scoreboard(slug, date)
         if not board:
             continue

@@ -8,6 +8,7 @@ Depends on: stdlib only (base layer — nothing in this repo may be imported her
 """
 
 import logging
+import math
 import os
 import re
 from datetime import date
@@ -343,6 +344,165 @@ LEAGUE_KELLY_FRACTIONS = {
     "premier_league": 0.12,     # one notch tighter (0.8x SA) — pending 50+ EPL settled bets
 }
 PARLAY_KELLY_FRACTION = 0.05  # multi-leg: edge estimation is noisier than on singles
+
+# ---------------------------------------------------------------------------
+# The Odds API plan — ONE definition (2026-12-04). The plan size is the only
+# setting: the stops, the daily guide, the pacing tolerance and the stage
+# profile all derive from ODDS_API_MONTHLY_CREDITS. Until then the paid plan was
+# written into the fetcher, the web app, two templates and a docstring, and the
+# stops were absolute numbers that only made sense on that plan. A plan literal
+# anywhere else fails tests/test_odds_plan.py.
+#
+# Billing, from the-odds-api.com usage guide (read 2026-12-04):
+#   bulk  /sports/{sport}/odds        = markets SPECIFIED x regions
+#                                       (free when no events come back)
+#   event /events/{id}/odds           = unique markets RETURNED x regions
+#   /sports, /sports/{sport}/events   = free
+#   /scores                           = 2 with daysFrom, else 1 (no longer called:
+#                                       results come from ESPN, see results_fetcher)
+# ---------------------------------------------------------------------------
+ODDS_API_FREE_PLAN_CREDITS = 500
+
+
+def _env_int(name: str, default: int) -> int:
+    """An integer setting from the environment; a blank or malformed value falls
+    back to the default with a warning instead of crashing every import."""
+    raw = (os.environ.get(name) or "").strip().replace("_", "").replace(",", "")
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logging.getLogger(__name__).warning("%s=%r is not an integer; using %d", name, raw, default)
+        return default
+    if value <= 0:
+        logging.getLogger(__name__).warning("%s=%r must be positive; using %d", name, raw, default)
+        return default
+    return value
+
+
+ODDS_API_MONTHLY_CREDITS = _env_int("ODDS_API_MONTHLY_CREDITS", ODDS_API_FREE_PLAN_CREDITS)
+
+# One region. Every cost below is (markets x regions); a second region doubles all of it.
+ODDS_API_REGIONS = "eu"
+_ODDS_API_N_REGIONS = len(ODDS_API_REGIONS.split(","))
+
+# The lean money path, per capture: ONE bulk request for h2h + totals (O/U 2.5 is
+# a bulk `totals` line) and `alternate_totals` (the O/U 1.5 line) for the events
+# of the kickoff slot only.
+LEAN_BULK_MARKETS = ("h2h", "totals")
+LEAN_EVENT_MARKET = "alternate_totals"
+SERIE_A_MATCHES_PER_ROUND = 10
+
+
+def lean_capture_cost(n_events: int) -> int:
+    """Credits one lean capture bills: the bulk request plus one event market per event."""
+    return (len(LEAN_BULK_MARKETS) + n_events) * _ODDS_API_N_REGIONS
+
+
+# A whole round kicking off together (the last matchday): the dearest single capture.
+ODDS_API_SLOT_CAPTURE_MAX = lean_capture_cost(SERIE_A_MATCHES_PER_ROUND)
+# A round with every match in its own slot, T-30 capture + closing capture each:
+# the dearest money path a round can have.
+ODDS_API_ROUND_MONEY_PATH_MAX = SERIE_A_MATCHES_PER_ROUND * 2 * lean_capture_cost(1)
+
+# Stops are a FRACTION of the plan with an absolute FLOOR. The fractions are the
+# ones the paid plan ran on (hard 0.5%, soft 2%, daily guide 5% of the monthly
+# allowance), so a paid plan gets exactly its old thresholds back. The floors are
+# what the money path itself costs, so a small plan cannot derive a stop that is
+# smaller than the thing it protects:
+#   hard  >= one closing capture of a full slot. A T-30 capture must leave this
+#            much, so the close of the slot it just committed is always payable.
+#   soft  >= one round of money path. Below it only T-30 and closing captures run.
+#   daily >= a morning call plus a whole round's money path on one day.
+# Every call must leave its tier's floor intact (remaining - cost >= floor); a
+# closing capture's floor is zero, so it is the last thing the allowance starves.
+_HARD_STOP_FRACTION = 0.005
+_SOFT_STOP_FRACTION = 0.02
+_DAILY_GUIDE_FRACTION = 0.05
+
+
+def _fraction_with_floor(allowance: int, fraction: float, floor: int) -> int:
+    return max(math.ceil(allowance * fraction), floor)
+
+
+def odds_api_hard_stop(allowance: int) -> int:
+    return _fraction_with_floor(allowance, _HARD_STOP_FRACTION, ODDS_API_SLOT_CAPTURE_MAX)
+
+
+def odds_api_soft_stop(allowance: int) -> int:
+    return _fraction_with_floor(allowance, _SOFT_STOP_FRACTION, ODDS_API_ROUND_MONEY_PATH_MAX)
+
+
+def odds_api_daily_guide(allowance: int) -> int:
+    return _fraction_with_floor(allowance, _DAILY_GUIDE_FRACTION, lean_capture_cost(0) + ODDS_API_ROUND_MONEY_PATH_MAX)
+
+
+ODDS_API_HARD_STOP = odds_api_hard_stop(ODDS_API_MONTHLY_CREDITS)
+ODDS_API_SOFT_STOP = odds_api_soft_stop(ODDS_API_MONTHLY_CREDITS)
+ODDS_API_DAILY_GUIDE = odds_api_daily_guide(ODDS_API_MONTHLY_CREDITS)
+
+# Stage profile. `full` is the whole match-clock schedule (opening / T-24h / T-6h /
+# T-3h snapshots, the extras sweep, pick markets, props, hourly line movement, the
+# edge scanner, in-play odds); `lean` is the money path only. The full schedule was
+# measured at up to 11,000 credits per Serie A matchweek and a month holds up to
+# six rounds (five weekends and a midweek), so a plan must carry that to run it.
+# The published plans are 500 / 20K / 100K / 5M / 15M credits a month: this line
+# puts the first two on lean and the rest on full. ODDS_API_PROFILE=lean|full
+# overrides it (a paid plan can still be run lean; forcing full on a small plan
+# leaves the pacing controller to drop stages).
+FULL_SCHEDULE_CREDITS_PER_ROUND = 11_000
+ROUNDS_PER_MONTH_MAX = 6
+ODDS_API_FULL_PROFILE_MIN_CREDITS = FULL_SCHEDULE_CREDITS_PER_ROUND * ROUNDS_PER_MONTH_MAX
+ODDS_API_PROFILES = ("lean", "full")
+
+
+def odds_api_profile(allowance: int, override: str | None = None) -> str:
+    """The stage profile for a plan size; an explicit override wins when it names one."""
+    choice = (override or "").strip().lower()
+    if choice in ODDS_API_PROFILES:
+        return choice
+    if choice:
+        logging.getLogger(__name__).warning(
+            "ODDS_API_PROFILE=%r is not one of %s; deriving it from the plan size", override, ODDS_API_PROFILES
+        )
+    return "full" if allowance >= ODDS_API_FULL_PROFILE_MIN_CREDITS else "lean"
+
+
+ODDS_API_PROFILE = odds_api_profile(ODDS_API_MONTHLY_CREDITS, os.environ.get("ODDS_API_PROFILE"))
+
+# Lean timing. The pre-kickoff monitor ticks every 15 minutes (launchd
+# StartInterval 900). A capture prices the events kicking off inside the firing
+# stage's window plus one tick of slack: the T-30 stage fires 45..10 minutes out,
+# the closing stage 15..0 minutes out. tests/test_odds_plan.py pins both to the
+# scheduler's own stage windows. Serie A slots are at least two hours apart, so
+# neither window can reach into the next slot.
+MATCH_CLOCK_TICK_MINUTES = 15
+LEAN_COMMIT_SLOT_MINUTES = 45 + MATCH_CLOCK_TICK_MINUTES
+LEAN_CLOSING_SLOT_MINUTES = 15 + MATCH_CLOCK_TICK_MINUTES
+# What one round can cost on lean: its money path plus the dashboard call on each
+# morning a Friday-to-Monday round can touch (the Thursday before included, through
+# the lookahead below). Spend arrives in these lumps, so the pacing controller lets
+# the dashboard call run while the month is at most one round ahead of the calendar.
+LEAN_ROUND_CREDITS_MAX = ODDS_API_ROUND_MONEY_PATH_MAX + 5 * lean_capture_cost(0)
+# The dashboard call runs once a local day and only with a kickoff this close. The
+# runs are 24h apart; the 15:00 CET slot starts 25h after the previous morning run
+# and one hour after its own, so a 24h window would first price it at T-60. Half a
+# cadence on top covers every kickoff of the following day.
+LEAN_DASHBOARD_LOOKAHEAD_HOURS = 24 + 12
+
+# The pipeline runs twice a day (launchd com.seriea-pipeline.morning / .evening,
+# local time; tests/test_odds_plan.py reads the two plists against these hours).
+# A run belongs to the scheduled time it is nearer to, so the boundary is their
+# midpoint. On lean only a MORNING run may buy the day's dashboard call: twelve
+# hours later nothing has moved that the T-30 capture will not reprice anyway.
+DAILY_RUN_HOURS = {"morning": 8, "evening": 20}
+
+
+def daily_run_slot(local_hour: int) -> str:
+    """'morning' or 'evening' for a pipeline run starting at this local hour."""
+    midpoint = (DAILY_RUN_HOURS["morning"] + DAILY_RUN_HOURS["evening"]) // 2
+    return "morning" if local_hour < midpoint else "evening"
 
 # Existing data (from old project)
 OLD_PROJECT_ROOT = PROJECT_ROOT.parent

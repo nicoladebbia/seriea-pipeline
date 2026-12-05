@@ -227,6 +227,9 @@ def _drive_poll(monkeypatch, *, match_key, match_data, has_bets, mode="serie_a")
     monkeypatch.setattr(LM, "save_matchday", lambda d: saved.append(d))
     monkeypatch.setattr(LM, "fetch_live_scores_all_leagues", lambda *a, **k: [])
     monkeypatch.setattr(LM, "fetch_live_odds_all_leagues", lambda *a, **k: [])
+    # The lean Odds API profile reads its scores from ESPN instead: stub that
+    # edge too, so the harness reaches no network on either profile.
+    monkeypatch.setattr(LM, "espn_scores_all_leagues", lambda now: ([], True))
     monkeypatch.setattr(LM, "_fetch_footballdata_scores", lambda *a, **k: {})
     monkeypatch.setattr(LM, "_leagues_with_active_matches", lambda *a, **k: set())
     monkeypatch.setattr(LM, "_load_active_bets", lambda: [])

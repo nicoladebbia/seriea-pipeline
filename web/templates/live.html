@@ -190,7 +190,7 @@
     </div>
     <div class="live-controls__right">
       <button id="lp-poll-btn" onclick="lpTriggerPoll()" class="btn btn--sm" style="background:rgba(74,222,128,0.1);color:var(--green);border:1px solid rgba(74,222,128,0.2);">Poll Now</button>
-      <label class="text-small text-tertiary" for="lp-interval" title="Odds API poll — costs credits (5 per cycle per league)">Odds</label>
+      <label class="text-small text-tertiary" for="lp-interval" title="Score + odds poll. Full Odds API plan: 5 credits per cycle per league in play. Lean plan: ESPN scores, no credits, no in-play prices.">Odds</label>
       <select id="lp-interval" onchange="lpSetInterval(this.value)" class="select" style="width:auto;">
         <option value="30">30s</option>
         <option value="60" selected>1 min</option>
@@ -590,7 +590,8 @@ async function lpLoad() {
       const age = Math.max(0, Math.round(Date.now() / 1000 - data.live_fast_at));
       fastNote = ` | live data ${age}s ago (every ${data.live_fast_interval || 5}s)`;
     }
-    document.getElementById('lp-meta').textContent = `Odds poll #${data.polls || 0} | ${data.api_calls || 0} API calls | Updated ${now}${fastNote}`;
+    const pricesNote = data.live_prices === false ? ` | ${data.live_prices_note || 'no live prices'}` : '';
+    document.getElementById('lp-meta').textContent = `Odds poll #${data.polls || 0} | ${data.api_calls || 0} API calls | Updated ${now}${fastNote}${pricesNote}`;
     _lpHasLive = !!data.has_live;
 
     // Update auto-poll state

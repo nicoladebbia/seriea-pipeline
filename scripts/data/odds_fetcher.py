@@ -7,13 +7,14 @@ Supports multiple markets: 1X2, Over/Under, Point Spreads (Handicaps)
 Features:
 - Multi-market fetching (h2h, totals, spreads)
 - Smart caching to reduce API calls
-- Rate limiting (100K plan = 3,333/day)
+- Rate limiting and budget stops derived from the configured plan
 - Data validation and cleaning
 - Usage monitoring and tracking
 - Error handling with retry logic
 
 API: The Odds API (https://the-odds-api.com/)
-- 100K plan: $59/month, 100,000 requests/month
+- Plan size: config/settings.py ODDS_API_MONTHLY_CREDITS (env override; the free
+  plan by default). Stops, daily guide, pacing and the stage profile derive from it.
 - Covers Serie A and all major leagues
 """
 
@@ -31,6 +32,7 @@ from zoneinfo import ZoneInfo
 from scripts.utils.match_timing import now_local, now_utc, to_utc
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+from config import settings as _plan
 from config.settings import DATA_DIR, atomic_write_json
 
 # Load environment variables from .env file
@@ -55,7 +57,7 @@ log = logging.getLogger(__name__)
 
 API_BASE_URL = "https://api.the-odds-api.com/v4"
 SERIE_A_KEY = "soccer_italy_serie_a"
-REGIONS = "eu"  # EU only — Nicola bets on CISL (Italian books), which mirror EU pricing.
+REGIONS = _plan.ODDS_API_REGIONS  # EU only — Nicola bets on CISL (Italian books), which mirror EU pricing.
 # The Odds API charges credits = (# regions) × (# markets). Keeping regions=1
 # collapses the per-call cost to (# markets). Do NOT expand without a quota plan.
 
@@ -113,16 +115,27 @@ CACHE_DURATION_MINUTES = 60  # Per-event extras (btts, alt_totals, etc.) don't m
 # SAFE for closing lines: fetch_tagged_snapshot() passes use_cache=False, and the
 # cache is gated on use_cache — NOT on critical — so T-5min snapshots never read it.
 
-# Rate limiting — monthly quota is the binding constraint, not daily
-MONTHLY_LIMIT = 100000  # The Odds API 100K plan ($59/mo)
-DAILY_LIMIT = 5000      # Fallback guard; real budget is enforced via remaining-credits tiers
+# Rate limiting — the plan is ONE setting (config/settings.py ODDS_API_MONTHLY_CREDITS);
+# every number below derives from it. Monthly quota is the binding constraint, not daily.
+MONTHLY_LIMIT = _plan.ODDS_API_MONTHLY_CREDITS
+DAILY_LIMIT = _plan.ODDS_API_DAILY_GUIDE  # belt-and-braces guide; never blocks the money path
 CALLS_PER_MINUTE = 10   # Conservative rate limit
 
-# Circuit-breaker thresholds (checked against the API's own x-requests-remaining header)
-# These apply to non-critical fetches; callers can pass critical=True to override the
-# upper tier only. Below HARD_STOP_REMAINING, nothing goes through — full stop.
-SOFT_STOP_REMAINING = 2000   # Block historical + player props + extra-markets refresh
-HARD_STOP_REMAINING = 500    # Block everything except explicit critical=True (T-2h final snapshot)
+# Circuit-breaker floors, checked against the API's own x-requests-remaining header.
+# A call must LEAVE its tier's floor intact (remaining - cost >= floor):
+#   routine (dashboard, sweeps, props)  -> SOFT_STOP_REMAINING
+#   commit  (the T-30 price capture)    -> HARD_STOP_REMAINING
+#   critical (the closing capture)      -> 0: the last thing the allowance starves
+SOFT_STOP_REMAINING = _plan.ODDS_API_SOFT_STOP
+HARD_STOP_REMAINING = _plan.ODDS_API_HARD_STOP
+
+# Stage profile, "lean" or "full": derived from the plan size unless ODDS_API_PROFILE
+# names one. Lean spends only on the money path (one dashboard call a day, the T-30
+# capture and the closing capture per kickoff slot); everything else is off.
+ODDS_PROFILE = _plan.ODDS_API_PROFILE
+LEAN_BULK_MARKETS = _plan.LEAN_BULK_MARKETS
+LEAN_EVENT_MARKET = _plan.LEAN_EVENT_MARKET
+LEAN_STATE_FILE = DATA_DIR / "cache" / "odds_lean_state.json"
 
 # Usage tracking file
 USAGE_FILE = DATA_DIR / "api_usage.json"
@@ -181,8 +194,13 @@ def track_api_call(
     credits_remaining: int | None = None,
     estimated_cost: int = 1,
     endpoint: str = "",
+    billed: int | None = None,
 ) -> int:
     """Track an API call using the API's own header as source of truth.
+
+    `billed` is the `x-requests-last` header ("the usage cost of the last API
+    call"). When the response carries it, it IS the cost: the remaining-credits
+    delta below also counts whatever another process spent in between.
 
     The Odds API bills `(# regions) × (# markets)` per request, so a naive
     `credits_used=1` undercounts by up to ~24×. This function computes the
@@ -206,7 +224,15 @@ def track_api_call(
 
     prev_remaining = usage.get("remaining_credits")
 
-    if credits_remaining is None:
+    if billed is not None:
+        real_cost = billed
+        if billed > estimated_cost:
+            usage["undercount_events"] = usage.get("undercount_events", 0) + 1
+            log.warning(
+                "track_api_call: billed %d but caller estimated %d on %s (undercount events: %d)",
+                billed, estimated_cost, endpoint, usage["undercount_events"],
+            )
+    elif credits_remaining is None:
         # Header wasn't present or wasn't parsed — fall back to estimate.
         real_cost = estimated_cost
         log.warning(
@@ -260,42 +286,75 @@ def track_api_call(
     return real_cost
 
 
-def check_quota_budget(critical: bool = False) -> Tuple[bool, str]:
+def _known_remaining(usage: Dict) -> int | None:
+    """The last `x-requests-remaining` the API reported, or None when it is not
+    known for THIS month. The allowance resets on the first of the month (UTC),
+    so a figure read last month says nothing about this one: a month that ended
+    at the hard stop would otherwise keep every stop tripped until some call
+    happened to get through. The first response of the new month re-learns it.
+    """
+    remaining = usage.get("remaining_credits")
+    if remaining is None:
+        return None
+    last = to_utc(usage.get("last_call"))
+    now = now_utc()
+    if last is not None and (last.year, last.month) != (now.year, now.month):
+        return None
+    return remaining
+
+
+def check_quota_budget(critical: bool = False, commit: bool = False, cost: int = 0) -> Tuple[bool, str]:
     """Circuit breaker against The Odds API monthly quota.
 
     Uses the authoritative `remaining_credits` value from the last API response.
-    Tiers:
-      - remaining >= SOFT_STOP_REMAINING: all calls allowed
-      - HARD_STOP_REMAINING <= remaining < SOFT_STOP_REMAINING: only critical=True allowed
-      - remaining < HARD_STOP_REMAINING: nothing allowed
+    A call is allowed when it leaves its tier's floor intact
+    (`remaining - cost >= floor`):
+      - routine  (default): floor SOFT_STOP_REMAINING — dashboard calls, sweeps, props
+      - commit=True:        floor HARD_STOP_REMAINING — the T-30 price capture. The hard
+                            floor is one closing capture, so a commit can never spend
+                            the close of the slot it just priced.
+      - critical=True:      floor 0 — the closing capture. It runs while the allowance
+                            can pay for it, so it is the last thing ever starved.
       - remaining is None (never called yet this month): allow, we'll learn on first response
 
+    Until 2026-12 the hard stop blocked critical calls too, and the floors were
+    absolute numbers of the paid plan.
+
     Args:
-        critical: True for mandatory calls (e.g. T-2h closing snapshot on a match we've bet).
-                  False for refreshes, extra-markets sweeps, player props, historical backfill.
+        critical: True for the closing-line capture on a slot about to kick off.
+        commit: True for the T-30 capture the bet commit is priced on.
+        cost: credits this call is expected to bill (markets x regions).
 
     Returns:
         (allowed, human-readable reason).
     """
-    usage = _load_usage()
-    remaining = usage.get("remaining_credits")
+    remaining = _known_remaining(_load_usage())
 
     if remaining is None:
         return True, "OK (no prior remaining value; first call of the cycle)"
 
-    if remaining < HARD_STOP_REMAINING:
+    if critical:
+        if remaining >= cost:
+            return True, f"OK ({remaining} credits remaining, closing capture)"
         return False, (
-            f"HARD STOP: {remaining} credits remaining (< {HARD_STOP_REMAINING}). "
-            f"Quota nearly exhausted. All fetches blocked until monthly reset."
+            f"OUT OF CREDITS: {remaining} remaining, this closing call costs {cost}. "
+            f"Nothing can be fetched until the monthly reset."
         )
 
-    if remaining < SOFT_STOP_REMAINING and not critical:
-        return False, (
-            f"SOFT STOP: {remaining} credits remaining (< {SOFT_STOP_REMAINING}). "
-            f"Only critical=True fetches allowed until monthly reset."
-        )
+    floor = HARD_STOP_REMAINING if commit else SOFT_STOP_REMAINING
+    if remaining - cost >= floor:
+        return True, f"OK ({remaining} credits remaining)"
 
-    return True, f"OK ({remaining} credits remaining)"
+    if commit or remaining < HARD_STOP_REMAINING:
+        return False, (
+            f"HARD STOP: {remaining} credits remaining; a call costing {cost} must leave "
+            f"{HARD_STOP_REMAINING} for the closing capture. Only closing captures run "
+            f"until the monthly reset."
+        )
+    return False, (
+        f"SOFT STOP: {remaining} credits remaining; a routine call costing {cost} must leave "
+        f"{SOFT_STOP_REMAINING}. Only the T-30 and closing captures run until the monthly reset."
+    )
 
 
 # Priority hierarchy for pacing-based throttling.
@@ -307,6 +366,7 @@ PRIORITY_PROPS       = 3   # Player props (per-event sweep) — drops at 90% pac
 PRIORITY_T24H        = 4   # T-24h h2h snapshot — drops at 80% pacing
 PRIORITY_T72H        = 5   # T-72h opening line — drops at 70% pacing
 PRIORITY_BACKFILL    = 6   # Historical backfill — drops at 60% pacing
+PRIORITY_DASHBOARD   = 7   # Lean profile's once-a-day bulk call — tolerance: one round's spend
 
 # Drop threshold per priority. Stage is allowed iff (used/budget) <= (time_elapsed/days_in_month) + tolerance,
 # where tolerance is per-priority. Higher tolerance = stage allowed to run further over expected pacing.
@@ -357,8 +417,13 @@ def check_budget_pacing(priority: int = PRIORITY_EXTRAS, critical: bool = False)
     pacing_ratio = month_used / MONTHLY_LIMIT if MONTHLY_LIMIT > 0 else 0.0
     slack = time_ratio - pacing_ratio
 
-    # Tolerance for this priority
-    tol = PRIORITY_TOLERANCE.get(priority, 0.0)
+    # Tolerance for this priority. The lean dashboard call may run while the month
+    # is at most one round's spend ahead of the calendar: lean spend arrives in
+    # matchweek lumps, so "ahead by a round" is the normal state the day after one.
+    if priority == PRIORITY_DASHBOARD:
+        tol = _plan.LEAN_ROUND_CREDITS_MAX / MONTHLY_LIMIT if MONTHLY_LIMIT > 0 else 0.0
+    else:
+        tol = PRIORITY_TOLERANCE.get(priority, 0.0)
 
     if slack >= -tol:
         return True, (
@@ -373,14 +438,15 @@ def check_budget_pacing(priority: int = PRIORITY_EXTRAS, critical: bool = False)
     )
 
 
-def check_rate_limit(critical: bool = False) -> Tuple[bool, str]:
+def check_rate_limit(critical: bool = False, commit: bool = False, cost: int = 0) -> Tuple[bool, str]:
     """Check per-minute rate limit + daily cap + quota circuit breaker.
 
     Daily cap is a belt-and-braces guard; the real enforcement is the monthly
-    quota checked via `check_quota_budget`.
+    quota checked via `check_quota_budget`. It never blocks the money path
+    (commit / critical): those are bounded by the floors alone.
     """
     # 1) Hard quota circuit breaker first — if we're out, no math can save us.
-    ok, msg = check_quota_budget(critical=critical)
+    ok, msg = check_quota_budget(critical=critical, commit=commit, cost=cost)
     if not ok:
         return False, msg
 
@@ -389,7 +455,7 @@ def check_rate_limit(critical: bool = False) -> Tuple[bool, str]:
     daily_used = usage["daily_calls"].get(today, 0)
 
     # 2) Daily guard (only matters if circuit breaker didn't already trip)
-    if daily_used >= DAILY_LIMIT and not critical:
+    if daily_used >= DAILY_LIMIT and not (critical or commit):
         return False, f"Daily limit reached ({daily_used}/{DAILY_LIMIT})"
 
     # 3) Per-minute courtesy throttle
@@ -410,7 +476,7 @@ def get_usage_summary() -> Dict:
     month = now_local().strftime("%Y-%m")
 
     monthly_used = usage["monthly_calls"].get(month, 0)
-    api_remaining = usage.get("remaining_credits")
+    api_remaining = _known_remaining(usage)  # None until this month's first response
 
     # Monthly reset = first day of next month, 00:00 UTC (Odds API convention)
     now = now_utc()
@@ -420,13 +486,26 @@ def get_usage_summary() -> Dict:
         reset = datetime(now.year, now.month + 1, 1, tzinfo=UTC)
     days_to_reset = max(0, (reset - now).days)
 
+    if api_remaining is None:
+        status = "unknown"
+    elif api_remaining < HARD_STOP_REMAINING:
+        status = "hard_stop"
+    elif api_remaining < SOFT_STOP_REMAINING:
+        status = "soft_stop"
+    else:
+        status = "ok"
+
     return {
         "daily_used": usage["daily_calls"].get(today, 0),
         "daily_limit": DAILY_LIMIT,
         "daily_remaining": DAILY_LIMIT - usage["daily_calls"].get(today, 0),
         "monthly_used": monthly_used,
-        "monthly_limit": MONTHLY_LIMIT,
+        "monthly_limit": MONTHLY_LIMIT,  # the configured plan (settings.ODDS_API_MONTHLY_CREDITS)
         "monthly_remaining_tracked": MONTHLY_LIMIT - monthly_used,
+        "profile": ODDS_PROFILE,
+        "soft_stop": SOFT_STOP_REMAINING,
+        "hard_stop": HARD_STOP_REMAINING,
+        "status": status,
         "api_remaining": api_remaining,  # Authoritative if present
         "request_count": usage.get("request_count", 0),
         "undercount_events": usage.get("undercount_events", 0),  # lifetime, debugging only
@@ -444,6 +523,96 @@ def get_usage_summary() -> Dict:
 
 
 # =============================================================================
+# STAGE PROFILE (lean / full) AND HONEST COSTS
+# =============================================================================
+
+def is_lean() -> bool:
+    """True on the lean stage profile. The ONE place every module asks, so a
+    paid plan (or a test) flips a single name: odds_fetcher.ODDS_PROFILE."""
+    return ODDS_PROFILE == "lean"
+
+
+def lean_blocks(what: str) -> bool:
+    """True, with one INFO line, when the lean profile has `what` switched off.
+    A switched-off path returns before ANY request, the free listings included."""
+    if not is_lean():
+        return False
+    log.info("%s: off on the lean Odds API profile (plan: %d credits/month) — no request made",
+             what, MONTHLY_LIMIT)
+    return True
+
+
+def _league_is_active(league: str, what: str) -> bool:
+    """False, with one INFO line, for a league outside config.leagues.ACTIVE_LEAGUES:
+    no request is made for a league the system is not running."""
+    from config.leagues import ACTIVE_LEAGUES
+    if league in ACTIVE_LEAGUES:
+        return True
+    log.info("%s: %s is not in ACTIVE_LEAGUES — no request made", what, league)
+    return False
+
+
+def _bulk_cost(markets_csv: str) -> int:
+    """What the bulk /odds endpoint bills: markets SPECIFIED x regions."""
+    return len([m for m in markets_csv.split(",") if m]) * len(REGIONS.split(","))
+
+
+def _int_header(response, name: str) -> int | None:
+    raw = response.headers.get(name)
+    if not isinstance(raw, (str, int)):
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _track_response(response, estimated_cost: int, endpoint: str) -> Tuple[int, int | None]:
+    """Record one API response from its own headers: `x-requests-last` is the
+    cost the API billed for it, `x-requests-remaining` the allowance left.
+    Returns (credits billed, remaining)."""
+    remaining = _int_header(response, "x-requests-remaining")
+    real_cost = track_api_call(
+        credits_remaining=remaining,
+        estimated_cost=estimated_cost,
+        endpoint=endpoint,
+        billed=_int_header(response, "x-requests-last"),
+    )
+    return real_cost, remaining
+
+
+# /scores bills 2 with daysFrom, else 1 (the live loop asks with daysFrom=1).
+LIVE_SCORES_COST = 2
+
+
+def action_cost_estimates() -> Dict[str, int]:
+    """Credits each on-demand action can bill on the configured profile, built
+    from the market lists the fetchers actually request (markets x regions). The
+    web app prints these next to its buttons; a number typed into a template is
+    how "Odds Snapshot ~12 credits" stayed on a button that makes no request."""
+    n_regions = len(REGIONS.split(","))
+    bulk = len(MARKETS) * n_regions
+    sweep = len(PER_EVENT_MARKETS) * n_regions * _plan.SERIE_A_MATCHES_PER_ROUND
+    if is_lean():
+        return {
+            "snapshot": 0,        # local re-read of the saved odds
+            "settle": 0,          # results come from ESPN
+            "live_poll": 0,       # ESPN scores, no in-play prices on lean
+            "extra_markets": 0,   # refused
+            "smart_refresh": 0,   # serves the odds on disk
+            "pipeline": _bulk_cost(",".join(LEAN_BULK_MARKETS)),  # at most one call a day
+        }
+    return {
+        "snapshot": 0,
+        "settle": 0,
+        "live_poll": LIVE_SCORES_COST + bulk,   # per league with a match in play
+        "extra_markets": sweep,
+        "smart_refresh": bulk + sweep,          # only when the odds are stale
+        "pipeline": bulk + sweep,               # cache permitting
+    }
+
+
+# =============================================================================
 # CACHING SYSTEM
 # =============================================================================
 
@@ -455,7 +624,7 @@ def _get_cache_key(market: str, sport_key: str = SERIE_A_KEY) -> str:
 def _get_cache_path(market: str, sport_key: str = SERIE_A_KEY) -> Path:
     """Get cache file path for a market."""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    return CACHE_DIR / f"odds_{market}_{_get_cache_key(market, sport_key)}.json"
+    return CACHE_DIR / f"odds_{market.replace(',', '+')}_{_get_cache_key(market, sport_key)}.json"
 
 
 def _is_cache_valid(cache_path: Path) -> bool:
@@ -623,19 +792,27 @@ def normalize_team(name: str) -> str:
     return _central_normalize_team(name)
 
 
-def fetch_market_odds(market: str, use_cache: bool = True, league: str = "serie_a") -> List[Dict]:
-    """Fetch odds for a specific market.
+def fetch_market_odds(market: str, use_cache: bool = True, league: str = "serie_a",
+                      critical: bool = False, commit: bool = False) -> List[Dict]:
+    """Fetch bulk odds in ONE request, billed (markets specified) x (regions).
 
     Args:
-        market: One of 'h2h', 'totals', 'spreads'
+        market: 'h2h', 'totals' or 'spreads' — or a comma-separated list
+                ("h2h,totals") to take several markets in a single request.
         use_cache: Whether to use cached data if available
         league: League identifier (default: "serie_a").
                 Valid values: serie_a, premier_league, la_liga, bundesliga, ligue_1
+        critical / commit: the caller's budget tier (see check_quota_budget).
+                Until 2026-12 this function always asked as a routine call, so a
+                critical closing snapshot was refused here at the soft stop.
 
     Returns:
         List of match data with odds
     """
     sport_key = _resolve_sport_key(league)
+
+    if not _league_is_active(league, f"bulk odds [{market}]"):
+        return []
 
     if not check_api_key():
         return []
@@ -651,7 +828,8 @@ def fetch_market_odds(market: str, use_cache: bool = True, league: str = "serie_
             return cached
 
     # Check rate limit
-    ok, msg = check_rate_limit()
+    est_cost = _bulk_cost(market)
+    ok, msg = check_rate_limit(critical=critical, commit=commit, cost=est_cost)
     if not ok:
         log.error(f"Rate limit: {msg}")
         return []
@@ -671,15 +849,8 @@ def fetch_market_odds(market: str, use_cache: bool = True, league: str = "serie_
 
         data = response.json()
 
-        # Track usage — cost is (# regions) × (# markets in this call) = len(REGIONS.split(',')) × 1
-        remaining_hdr = response.headers.get("x-requests-remaining")
-        remaining = int(remaining_hdr) if remaining_hdr is not None else None
-        est_cost = len(REGIONS.split(",")) * 1
-        real_cost = track_api_call(
-            credits_remaining=remaining,
-            estimated_cost=est_cost,
-            endpoint=f"bulk_{market}_{sport_key}",
-        )
+        # Track usage — cost is (# regions) × (# markets in this call)
+        real_cost, remaining = _track_response(response, est_cost, f"bulk_{market}_{sport_key}")
 
         log.info(
             f"Fetched {len(data)} events | Cost: {real_cost} credits | "
@@ -731,6 +902,29 @@ def fetch_all_markets(use_cache: bool = True, league: str = "serie_a") -> Dict[s
     return all_data
 
 
+def _parse_event_markets(data: Dict, home: str, away: str, commence: str) -> Dict:
+    """One per-event response as {home_team, away_team, commence_time,
+    <market key>: [{bookmaker, outcomes: [{name, price, point}]}]} — the raw
+    shape process_extra_markets reads."""
+    match_markets: Dict = {
+        "home_team": home,
+        "away_team": away,
+        "commence_time": commence,
+    }
+    for bm in data.get("bookmakers", []):
+        bookie_name = bm.get("title", "Unknown")
+        for mkt in bm.get("markets", []):
+            mkt_key = mkt.get("key", "")
+            match_markets.setdefault(mkt_key, []).append({
+                "bookmaker": bookie_name,
+                "outcomes": [
+                    {"name": o.get("name", ""), "price": o.get("price", 0), "point": o.get("point")}
+                    for o in mkt.get("outcomes", [])
+                ],
+            })
+    return match_markets
+
+
 def fetch_extra_markets_per_event(use_cache: bool = True, league: str = "serie_a") -> Dict[str, Dict]:
     """Fetch additional markets (btts, double_chance, team_totals, etc.) via
     the per-event endpoint which supports more markets than the bulk /odds endpoint.
@@ -744,6 +938,8 @@ def fetch_extra_markets_per_event(use_cache: bool = True, league: str = "serie_a
     """
     sport_key = _resolve_sport_key(league)
 
+    if lean_blocks("extra-markets sweep") or not _league_is_active(league, "extra-markets sweep"):
+        return {}
     if not check_api_key():
         return {}
     if not HAS_REQUESTS:
@@ -810,49 +1006,16 @@ def fetch_extra_markets_per_event(use_cache: bool = True, league: str = "serie_a
             }, timeout=30)
             resp.raise_for_status()
             data = resp.json()
-            # Per-event endpoint is billed (# regions) × (# markets in request).
-            # markets_csv currently contains len(PER_EVENT_MARKETS) keys.
-            remaining_hdr = resp.headers.get("x-requests-remaining")
-            remaining = int(remaining_hdr) if remaining_hdr is not None else None
+            # Per-event endpoint is billed (# regions) × (# markets RETURNED):
+            # the request names len(PER_EVENT_MARKETS) keys, so that is the ceiling.
             est_cost = len(REGIONS.split(",")) * len(markets_csv.split(","))
-            track_api_call(
-                credits_remaining=remaining,
-                estimated_cost=est_cost,
-                endpoint=f"per_event_{sport_key}",
-            )
+            _, remaining = _track_response(resp, est_cost, f"per_event_{sport_key}")
         except Exception as e:
             log.warning(f"Failed to fetch extra markets for {match_key}: {e}")
             time.sleep(0.3)
             continue
 
-        # Parse all markets from this event
-        match_markets = {
-            "home_team": home,
-            "away_team": away,
-            "commence_time": commence,
-        }
-
-        for bm in data.get("bookmakers", []):
-            bookie_name = bm.get("title", "Unknown")
-            for mkt in bm.get("markets", []):
-                mkt_key = mkt.get("key", "")
-                if mkt_key not in match_markets:
-                    match_markets[mkt_key] = []
-
-                outcomes = []
-                for o in mkt.get("outcomes", []):
-                    outcomes.append({
-                        "name": o.get("name", ""),
-                        "price": o.get("price", 0),
-                        "point": o.get("point"),
-                    })
-
-                match_markets[mkt_key].append({
-                    "bookmaker": bookie_name,
-                    "outcomes": outcomes,
-                })
-
-        all_extra[match_key] = match_markets
+        all_extra[match_key] = _parse_event_markets(data, home, away, commence)
         time.sleep(0.3)  # Rate limit courtesy
 
     log.info(f"Fetched extra markets for {len(all_extra)} events "
@@ -882,6 +1045,8 @@ def fetch_anytime_scorer_odds(hours_ahead: float = 1.25,
     can call this every cycle for free. All timestamps UTC ISO (display
     layers render local time — America/New_York on this machine)."""
     sport_key = _resolve_sport_key(league)
+    if lean_blocks("anytime-scorer props") or not _league_is_active(league, "anytime-scorer props"):
+        return {}
     if not check_api_key() or not HAS_REQUESTS:
         return {}
     store: dict = {"events": {}}
@@ -917,11 +1082,7 @@ def fetch_anytime_scorer_odds(hours_ahead: float = 1.25,
                         "oddsFormat": ODDS_FORMAT}, timeout=30)
             r.raise_for_status()
             data = r.json()
-            remaining_hdr = r.headers.get("x-requests-remaining")
-            track_api_call(credits_remaining=int(remaining_hdr)
-                           if remaining_hdr else None,
-                           estimated_cost=len(REGIONS.split(",")),
-                           endpoint=f"scorer_props_{sport_key}")
+            _track_response(r, len(REGIONS.split(",")), f"scorer_props_{sport_key}")
         except Exception as e:
             log.warning(f"Scorer props fetch failed for {eid}: {e}")
             continue
@@ -1033,6 +1194,8 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
     each window pays. Budget: len(PICK_EVENT_MARKETS) credits per event,
     gated by check_budget_pacing(PRIORITY_EXTRAS) — never critical."""
     sport_key = _resolve_sport_key(league)
+    if lean_blocks("pick markets") or not _league_is_active(league, "pick markets"):
+        return {}
     if not check_api_key() or not HAS_REQUESTS:
         return {}
     store: dict = {"events": {}}
@@ -1075,12 +1238,8 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
                 timeout=30)
             r.raise_for_status()
             data = r.json()
-            remaining_hdr = r.headers.get("x-requests-remaining")
-            track_api_call(credits_remaining=int(remaining_hdr)
-                           if remaining_hdr else None,
-                           estimated_cost=len(PICK_EVENT_MARKETS)
-                           * len(REGIONS.split(",")),
-                           endpoint=f"pick_markets_{sport_key}")
+            _track_response(r, len(PICK_EVENT_MARKETS) * len(REGIONS.split(",")),
+                            f"pick_markets_{sport_key}")
         except Exception as e:
             log.warning(f"Pick markets fetch failed for {eid}: {e}")
             continue
@@ -1319,17 +1478,38 @@ def process_extra_markets(raw_extra: Dict[str, Dict]) -> Dict[str, Dict]:
     return processed
 
 
-def save_extra_markets(extra_data: Dict[str, Dict], league: str = "serie_a") -> Path:
-    """Save processed extra markets to JSON."""
+def save_extra_markets(extra_data: Dict[str, Dict], league: str = "serie_a", merge: bool = False,
+                       markets: List[str] | None = None) -> Path:
+    """Save processed extra markets to JSON.
+
+    merge=True is the lean slot capture: it prices ONE kickoff slot, so the
+    matches already on file that have not kicked off (and are not in this
+    capture) are kept, and everything that has kicked off is dropped. A plain
+    overwrite would delete another slot's lines; keeping a played match's lines
+    would leave a stale price under a fixture name that recurs next season.
+    """
     output_dir = DATA_DIR / "upcoming"
     output_dir.mkdir(parents=True, exist_ok=True)
     _suffix = f"_{league}" if league != "serie_a" else ""
     output_path = output_dir / f"odds_extra_markets{_suffix}.json"
 
+    if merge:
+        try:
+            previous = json.loads(output_path.read_text()).get("matches", {})
+        except (OSError, ValueError, AttributeError):
+            previous = {}
+        now = now_utc()
+        kept = {}
+        for key, row in (previous or {}).items():
+            kickoff = to_utc(row.get("commence_time")) if isinstance(row, dict) else None
+            if key not in extra_data and kickoff is not None and kickoff > now:
+                kept[key] = row
+        extra_data = {**kept, **extra_data}
+
     atomic_write_json(output_path, {
         "fetched_at": now_utc().isoformat(),
         "source": "the-odds-api.com (per-event endpoint)",
-        "markets": list(PER_EVENT_MARKETS.keys()),
+        "markets": list(markets) if markets is not None else list(PER_EVENT_MARKETS.keys()),
         "match_count": len(extra_data),
         "matches": extra_data,
     }, indent=2)
@@ -1859,10 +2039,15 @@ def save_odds(odds_data: Dict[str, Dict], league: str = "serie_a") -> Dict[str, 
                 "spreads": data["spreads"]
             }
 
+    spreads_path = output_dir / f"odds_spreads{_suffix}.json"
     if spreads_odds:
-        spreads_path = output_dir / f"odds_spreads{_suffix}.json"
         atomic_write_json(spreads_path, spreads_odds, indent=2)
         output_paths["spreads"] = spreads_path
+    elif spreads_path.exists():
+        # This fetch carried no spreads (the lean profile never asks for them):
+        # empty the file rather than leave the last full fetch's lines standing
+        # as if they belonged to the matches just saved.
+        atomic_write_json(spreads_path, {}, indent=2)
 
     # Save BTTS odds
     btts_odds = {}
@@ -1942,6 +2127,293 @@ def save_odds(odds_data: Dict[str, Dict], league: str = "serie_a") -> Dict[str, 
 # MAIN FUNCTIONS
 # =============================================================================
 
+def _bump_last_odds_fetch() -> None:
+    """Update pipeline_state so health-monitor sees a recent fetch.
+    Without this, the staleness check perpetually warns even when fetches succeed."""
+    try:
+        state_path = DATA_DIR / "pipeline_state.json"
+        state: Dict[str, object] = {}
+        if state_path.exists():
+            with open(state_path) as fh:
+                state = json.load(fh) or {}
+        state["last_odds_fetch"] = now_utc().isoformat()
+        atomic_write_json(state_path, state, indent=2)
+    except Exception as e:
+        log.debug(f"Failed to update last_odds_fetch state: {e}")
+
+
+# -----------------------------------------------------------------------------
+# LEAN PROFILE — the money path on a small plan
+#
+# Three requests shapes exist on lean, and nothing else reaches the API:
+#   dashboard  fetch_and_save_odds        one bulk h2h+totals call a local day,
+#                                         from the morning run, only with a
+#                                         kickoff inside the lookahead
+#   T-30       fetch_commit_odds          bulk + alternate_totals for the events
+#                                         of the kickoff slot about to commit
+#   closing    fetch_tagged_snapshot(critical=True)
+#                                         the same capture just before kickoff
+# A capture bills len(LEAN_BULK_MARKETS) + one credit per slot event (one region).
+# -----------------------------------------------------------------------------
+
+def _odds_full_path(league: str) -> Path:
+    suffix = "" if league == "serie_a" else f"_{league}"
+    return DATA_DIR / "upcoming" / f"odds_full{suffix}.json"
+
+
+def _disk_odds(league: str = "serie_a") -> Dict[str, Dict]:
+    """The matches of the last saved fetch that have not kicked off. No request."""
+    try:
+        cached = json.loads(_odds_full_path(league).read_text())
+    except (OSError, ValueError):
+        return {}
+    matches = cached.get("matches", {}) if isinstance(cached, dict) else {}
+    now = now_utc()
+    out: Dict[str, Dict] = {}
+    for key, row in (matches or {}).items():
+        kickoff = to_utc(row.get("commence_time")) if isinstance(row, dict) else None
+        if kickoff is not None and kickoff > now:
+            out[key] = row
+    return out
+
+
+def _load_lean_state() -> Dict:
+    try:
+        data = json.loads(LEAN_STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_lean_state(state: Dict) -> None:
+    LEAN_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(LEAN_STATE_FILE, state, indent=2)
+
+
+def _set_bulk_day(league: str, day: str | None) -> None:
+    """The local day of the last bulk fetch (the dashboard call's once-a-day latch)."""
+    state = _load_lean_state()
+    days = state.setdefault("bulk_day", {})
+    if day is None:
+        days.pop(league, None)
+    else:
+        days[league] = day
+    _save_lean_state(state)
+
+
+def _next_kickoff(league: str, disk: Dict[str, Dict]) -> datetime | None:
+    """The league's next kickoff from what costs nothing: the Sofascore fixture
+    calendar and the odds on disk, and only when both are silent the free
+    /events listing."""
+    now = now_utc()
+    kickoffs: List[datetime] = []
+    try:
+        from scripts.utils.match_timing import _load_sofascore_fixtures
+        for fixture in _load_sofascore_fixtures(now):
+            if fixture.get("league") == league:
+                kickoff = to_utc(fixture.get("commence_time"))
+                if kickoff is not None:
+                    kickoffs.append(kickoff)
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        log.warning("Lean odds: fixture calendar unreadable (%s)", e)
+    for row in disk.values():
+        kickoff = to_utc(row.get("commence_time"))
+        if kickoff is not None:
+            kickoffs.append(kickoff)
+    if not kickoffs:
+        for event in list_upcoming_events(league):
+            kickoff = to_utc(event.get("commence_time"))
+            if kickoff is not None:
+                kickoffs.append(kickoff)
+    ahead = [k for k in kickoffs if k > now]
+    return min(ahead) if ahead else None
+
+
+def _lean_bulk(league: str, *, critical: bool = False,
+               commit: bool = False) -> Tuple[Dict[str, Dict], List[Dict], str | None]:
+    """ONE bulk request for LEAN_BULK_MARKETS, processed and saved. Returns
+    (unified odds, raw events, problem); problem is None when it landed."""
+    markets_csv = ",".join(LEAN_BULK_MARKETS)
+    ok, msg = check_quota_budget(critical=critical, commit=commit, cost=_bulk_cost(markets_csv))
+    if not ok:
+        return {}, [], msg
+    raw = fetch_market_odds(markets_csv, use_cache=False, league=league, critical=critical, commit=commit)
+    if not raw:
+        return {}, [], ("the bulk odds request returned nothing (dead key, HTTP error, daily guide "
+                        "or no listed event — see the log line above)")
+    unified = process_all_markets({market: raw for market in LEAN_BULK_MARKETS})
+    if not unified:
+        return {}, raw, "the bulk odds response held no usable match"
+    save_odds(unified, league=league)
+    _bump_last_odds_fetch()
+    _set_bulk_day(league, now_local().strftime("%Y-%m-%d"))
+    return unified, raw, None
+
+
+def _lean_dashboard_odds(league: str) -> Dict[str, Dict]:
+    """fetch_and_save_odds on the lean profile (see its docstring)."""
+    if not _league_is_active(league, "odds fetch"):
+        return {}
+    disk = _disk_odds(league)
+    local_now = now_local()
+    if _plan.daily_run_slot(local_now.hour) != "morning":
+        log.info("Lean odds: the evening run buys no odds — %d upcoming matches from disk, no request", len(disk))
+        return disk
+    today = local_now.strftime("%Y-%m-%d")
+    if (_load_lean_state().get("bulk_day") or {}).get(league) == today:
+        log.info("Lean odds: already fetched today — %d upcoming matches from disk, no request", len(disk))
+        return disk
+
+    kickoff = _next_kickoff(league, disk)
+    hours = _plan.LEAN_DASHBOARD_LOOKAHEAD_HOURS
+    if kickoff is None or kickoff - now_utc() > timedelta(hours=hours):
+        log.info("Lean odds: no %s kickoff within %dh (next: %s) — %d upcoming matches from disk, no request",
+                 league, hours, kickoff.isoformat() if kickoff else "none known", len(disk))
+        return disk
+
+    ok, msg = check_budget_pacing(PRIORITY_DASHBOARD)
+    if not ok:
+        log.warning("Lean odds: dashboard call held back to protect the T-30 and closing captures — %s. "
+                    "Serving %d upcoming matches from disk.", msg, len(disk))
+        return disk
+
+    # Claim the day BEFORE the request: the morning and evening jobs are both
+    # RunAtLoad, so a wake starts two pipelines in the same second.
+    _set_bulk_day(league, today)
+    unified, _raw, problem = _lean_bulk(league)
+    if problem:
+        _set_bulk_day(league, None)
+        log.warning("Lean odds: dashboard call did not land (%s) — serving %d upcoming matches from disk",
+                    problem, len(disk))
+        return disk
+    log.info("Lean odds: dashboard call landed — %d matches", len(unified))
+    return unified
+
+
+def capture_slot(league: str = "serie_a", *, within_minutes: int, purpose: str,
+                 critical: bool = False, commit: bool = False) -> Tuple[Dict[str, Dict], str | None]:
+    """The lean money-path capture. ONE bulk request for h2h + totals (the O/U
+    2.5 line), then `alternate_totals` (the O/U 1.5 line) for the events kicking
+    off within `within_minutes` — the kickoff slot the firing stage is about,
+    and nothing else.
+
+    Returns (unified odds, problem). `problem` is None when the bulk request
+    landed; otherwise it is the reason there is no fresh price.
+    """
+    if not _league_is_active(league, f"{purpose} capture"):
+        return {}, f"{league} is not an active league"
+    if not check_api_key() or not HAS_REQUESTS:
+        return {}, "no Odds API key (or the requests library is missing)"
+
+    unified, raw, problem = _lean_bulk(league, critical=critical, commit=commit)
+    if problem:
+        log.warning("%s capture [%s]: no fresh prices — %s", purpose, league, problem)
+        return {}, problem
+
+    now = now_utc()
+    horizon = now + timedelta(minutes=within_minutes)
+    slot = []
+    for event in raw:
+        kickoff = to_utc(event.get("commence_time"))
+        if kickoff is not None and now < kickoff <= horizon:
+            slot.append(event)
+
+    sport_key = _resolve_sport_key(league)
+    event_cost = len(REGIONS.split(","))  # one market, billed only when a book returns it
+    raw_extra: Dict[str, Dict] = {}
+    for event in slot:
+        home = normalize_team(event.get("home_team", ""))
+        away = normalize_team(event.get("away_team", ""))
+        match_key = f"{home} vs {away}"
+        ok, msg = check_rate_limit(critical=critical, commit=commit, cost=event_cost)
+        if not ok:
+            log.warning("%s capture: %s for %s NOT fetched — %s", purpose, LEAN_EVENT_MARKET, match_key, msg)
+            break
+        try:
+            resp = requests.get(
+                f"{API_BASE_URL}/sports/{sport_key}/events/{event.get('id', '')}/odds",
+                params={"apiKey": API_KEY, "regions": REGIONS,
+                        "markets": LEAN_EVENT_MARKET, "oddsFormat": ODDS_FORMAT},
+                timeout=30,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except requests.exceptions.HTTPError as e:
+            status = getattr(e.response, "status_code", None)
+            log.warning("%s capture: %s for %s failed — HTTP %s", purpose, LEAN_EVENT_MARKET, match_key, status)
+            if status in (401, 429):
+                break  # allowance gone or rate-limited: the next event would get the same answer
+            continue
+        except (requests.exceptions.RequestException, ValueError) as e:
+            log.warning("%s capture: %s for %s failed — %s", purpose, LEAN_EVENT_MARKET, match_key, e)
+            continue
+        _track_response(resp, event_cost, f"slot_{LEAN_EVENT_MARKET}_{sport_key}")
+        raw_extra[match_key] = _parse_event_markets(data, home, away, event.get("commence_time", ""))
+
+    if raw_extra:
+        save_extra_markets(process_extra_markets(raw_extra), league=league, merge=True,
+                           markets=[LEAN_EVENT_MARKET])
+    if not slot:
+        log.warning("%s capture [%s]: the API lists no event kicking off within %d min — bulk prices only",
+                    purpose, league, within_minutes)
+
+    state = _load_lean_state()
+    state.setdefault("capture", {})[league] = {
+        "at": now.isoformat(), "purpose": purpose, "matches": sorted(raw_extra),
+    }
+    _save_lean_state(state)
+
+    try:
+        from scripts.data.odds_tracker import save_snapshot as save_ts_snapshot
+        save_ts_snapshot()
+    except Exception as e:  # noqa: BLE001 - the archive copy must not cost the capture
+        log.warning("%s capture: tracker snapshot not saved: %s", purpose, e)
+
+    log.info("%s capture [%s]: %d matches priced, %s for %d of %d slot event(s)",
+             purpose, league, len(unified), LEAN_EVENT_MARKET, len(raw_extra), len(slot))
+    return unified, None
+
+
+def fetch_commit_odds(league: str = "serie_a") -> Tuple[Dict[str, Dict], str | None]:
+    """The prices the T-30 run commits bets on. Returns (odds, problem).
+
+    full profile: the multi-market fetch exactly as before; problem is None.
+
+    lean profile: the slot capture (bulk h2h+totals, then alternate_totals for
+    the events kicking off inside LEAN_COMMIT_SLOT_MINUTES). A capture younger
+    than the cache window that already priced every event of the slot is reused,
+    so a T-30 re-fired by a late team sheet pays once. When no capture can be
+    made — the hard stop is holding the last credits for the closing line, the
+    key is dead, the API is down — the odds on disk come back WITH the reason:
+    they can be a day old, and a commit must not be priced on them.
+    """
+    if not is_lean():
+        return fetch_and_save_odds(use_cache=True, league=league), None
+
+    disk = _disk_odds(league)
+    now = now_utc()
+    horizon = now + timedelta(minutes=_plan.LEAN_COMMIT_SLOT_MINUTES)
+    due = set()
+    for key, row in disk.items():
+        kickoff = to_utc(row.get("commence_time"))
+        if kickoff is not None and kickoff <= horizon:
+            due.add(key)
+    last = (_load_lean_state().get("capture") or {}).get(league) or {}
+    captured_at = to_utc(last.get("at"))
+    if (due and captured_at is not None
+            and now - captured_at < timedelta(minutes=CACHE_DURATION_MINUTES)
+            and due <= set(last.get("matches") or [])):
+        log.info("T-30 capture [%s]: reusing the %s capture of %s (%d slot event(s) already priced) — no request",
+                 league, last.get("purpose", "?"), last.get("at"), len(due))
+        return disk, None
+
+    unified, problem = capture_slot(league, within_minutes=_plan.LEAN_COMMIT_SLOT_MINUTES,
+                                    purpose="T-30", commit=True)
+    if problem:
+        return disk, problem
+    return unified, None
+
+
 def fetch_and_save_odds(markets: List[str] = None, use_cache: bool = True, league: str = "serie_a") -> Dict[str, Dict]:
     """Main function to fetch and save real odds.
 
@@ -1954,7 +2426,18 @@ def fetch_and_save_odds(markets: List[str] = None, use_cache: bool = True, leagu
 
     Returns:
         Unified match data with all market odds
+
+    On the lean profile this is the DASHBOARD call and nothing else: at most one
+    bulk h2h+totals request per local day, from a morning run only
+    (settings.daily_run_slot), only with a kickoff inside
+    LEAN_DASHBOARD_LOOKAHEAD_HOURS; every other call returns the odds on disk
+    without a request (`markets` and `use_cache` are not consulted). The T-30
+    commit and the closing line have their own entry points: fetch_commit_odds
+    and fetch_tagged_snapshot(critical=True).
     """
+    if is_lean():
+        return _lean_dashboard_odds(league)
+
     log.info("=" * 60)
     log.info("MULTI-MARKET ODDS FETCHER")
     log.info("=" * 60)
@@ -2042,19 +2525,7 @@ def fetch_and_save_odds(markets: List[str] = None, use_cache: bool = True, leagu
     # Save (league-aware: non-serie_a writes to suffixed files)
     save_odds(unified_data, league=league)
 
-    # Update pipeline_state so health-monitor sees a recent fetch.
-    # Without this, the staleness check perpetually warns even when fetches succeed.
-    try:
-        from datetime import datetime as _dt
-        state_path = DATA_DIR / "pipeline_state.json"
-        state = {}
-        if state_path.exists():
-            with open(state_path) as fh:
-                state = json.load(fh) or {}
-        state["last_odds_fetch"] = _dt.now(UTC).isoformat()
-        atomic_write_json(state_path, state, indent=2)
-    except Exception as e:
-        log.debug(f"Failed to update last_odds_fetch state: {e}")
+    _bump_last_odds_fetch()
 
     # Fetch extra markets via per-event endpoint (btts, double_chance, team_totals, etc.)
     log.info("Fetching extra markets via per-event endpoint...")
@@ -2235,8 +2706,9 @@ def show_usage_dashboard():
     print(" API USAGE DASHBOARD")
     print("=" * 60)
 
-    print(f"\n  Plan: 100K ($59/month)")
-    print(f"  Daily Limit: {DAILY_LIMIT} calls")
+    print(f"\n  Plan: {MONTHLY_LIMIT:,} credits/month (profile: {ODDS_PROFILE})")
+    print(f"  Stops: soft below {SOFT_STOP_REMAINING}, hard below {HARD_STOP_REMAINING}")
+    print(f"  Daily guide: {DAILY_LIMIT} credits")
 
     print(f"\n  TODAY:")
     print(f"    Used: {summary['daily_used']}")
@@ -2307,8 +2779,9 @@ def fetch_snapshot(league: str = "serie_a") -> Dict[str, Dict]:
     """Fetch bulk h2h+totals+spreads without cache and save a timestamped snapshot.
 
     This is designed for high-frequency scheduled calls (every 10-15 min).
-    Uses ~4 credits per call (1 per market × 4 regions counted as 1 call each
-    for h2h, totals, spreads).
+    Bills len(MARKETS) credits per call: h2h, totals and spreads are one request
+    each, one market x one region. Off on the lean profile (returns {} without
+    a request).
 
     Args:
         league: League identifier (default: "serie_a").
@@ -2317,11 +2790,14 @@ def fetch_snapshot(league: str = "serie_a") -> Dict[str, Dict]:
     Returns:
         Unified odds data dict.
     """
+    if lean_blocks("odds snapshot"):
+        return {}
+
     log.info("=== SNAPSHOT MODE (no cache) ===")
 
     usage = get_usage_summary()
     log.info(f"API Usage: {usage['daily_used']}/{usage['daily_limit']} today, "
-             f"{usage['monthly_used']}/100000 this month")
+             f"{usage['monthly_used']}/{usage['monthly_limit']} this month")
 
     # Fetch all core markets without cache
     raw_data = {}
@@ -2349,7 +2825,7 @@ def fetch_snapshot(league: str = "serie_a") -> Dict[str, Dict]:
     # Save timestamped snapshot via odds_tracker
     try:
         from scripts.data.odds_tracker import save_snapshot as save_ts_snapshot
-        save_ts_snapshot(odds_data=None)  # reads from saved odds.json
+        save_ts_snapshot()  # reads the odds just saved (save_snapshot has no odds_data= argument)
     except Exception as e:
         log.warning(f"Snapshot: failed to save timestamped snapshot: {e}")
 
@@ -2369,19 +2845,31 @@ def fetch_tagged_snapshot(
         include_extra_markets: if True, also fetches per-event markets (btts,
             double_chance, team_totals, alt_totals, dnb, alt_spreads). Costs
             (# per-event markets) credits × (# events) at eu-only.
-        critical: if True, passes through the soft-stop circuit breaker. Use for
-            T-5min closing snapshots on matches we're about to bet.
+        critical: if True, this is the closing-line capture: it runs while the
+            allowance can pay for it (see check_quota_budget).
         tag: short label stored in usage history + snapshot filename (e.g. "T72h").
 
     Returns:
         Unified odds data dict (same shape as fetch_snapshot).
+
+    On the lean profile only the critical (closing) stage exists: it is the slot
+    capture — bulk h2h+totals plus alternate_totals for the events kicking off
+    inside LEAN_CLOSING_SLOT_MINUTES. Every other tag returns {} without a request.
     """
     from config.leagues import ACTIVE_LEAGUES
     if league not in ACTIVE_LEAGUES:
         log.info("fetch_tagged_snapshot: %s is not in ACTIVE_LEAGUES; skipping", league)
         return {}
 
-    ok, msg = check_quota_budget(critical=critical)
+    if is_lean():
+        if not critical:
+            lean_blocks(f"odds snapshot [{tag or 'ad-hoc'}]")
+            return {}
+        unified, _problem = capture_slot(league, within_minutes=_plan.LEAN_CLOSING_SLOT_MINUTES,
+                                         purpose=f"closing[{tag or 'ad-hoc'}]", critical=True)
+        return unified
+
+    ok, msg = check_quota_budget(critical=critical, cost=len(MARKETS) * len(REGIONS.split(",")))
     if not ok:
         log.warning("fetch_tagged_snapshot[%s/%s]: quota breaker blocked — %s",
                     league, tag or "?", msg)
@@ -2392,7 +2880,7 @@ def fetch_tagged_snapshot(
 
     raw_data: Dict[str, list] = {}
     for market in MARKETS.keys():
-        data = fetch_market_odds(market, use_cache=False, league=league)
+        data = fetch_market_odds(market, use_cache=False, league=league, critical=critical)
         if data:
             raw_data[market] = data
         time.sleep(0.3)

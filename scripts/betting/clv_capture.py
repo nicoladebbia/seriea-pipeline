@@ -18,7 +18,9 @@ quote — the close. Once kickoff has passed the stored price is frozen; a bet
 that was never captured before kickoff still takes a post-match price as a
 last-resort proxy.
 
-API Cost: ~4 credits (same as odds snapshot)
+API Cost: 3 credits on the full Odds API profile (the odds snapshot: h2h,
+totals, spreads); none with --from-cache, and none on the lean profile, where
+the closing capture has already saved the prices this reads from disk.
 
 Usage:
     python -m scripts.betting.clv_capture              # Capture CLV for pending bets
@@ -416,6 +418,10 @@ def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
 
     # Step 2: Fetch current odds
     odds_data = {}
+    if not from_cache:
+        from scripts.data.odds_fetcher import lean_blocks
+        if lean_blocks("CLV snapshot (the closing capture already saved the prices; reading them from disk)"):
+            from_cache = True
     if from_cache:
         odds_data = _load_cached_odds()
         if not odds_data:

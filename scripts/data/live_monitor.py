@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """LIVE MATCH MONITOR — Real-time score + odds tracking during matchday.
 
-Polls the Odds API every 15 minutes (2 API calls per poll):
-  1. /scores — live scores for all Serie A matches
-  2. /odds (h2h,totals,spreads combined in one call) — live odds from all bookmakers
+Full Odds API profile — two API calls per poll, per league with a match in play:
+  1. /scores (daysFrom=1) — live scores                                  2 credits
+  2. /odds (h2h,totals,spreads in one call, one region) — live odds      3 credits
+
+Lean Odds API profile — no Odds API call at all: scores come from ESPN's free
+scoreboard, there are no in-play prices, and the in-play paper engine says so
+(`inplay_note`) instead of pricing. Goal pings ride the ESPN fast tick in both.
 
 Builds a minute-by-minute timeline of how odds shift during live play,
 detects early bet settlement, and archives everything for analysis.
-
-Cost: ~3 credits per poll × ~8 polls per matchday = ~24 credits/matchday.
 
 Usage:
     python scripts/live_monitor.py --once          # Single poll
@@ -33,7 +35,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from config.leagues import infer_league
+from config.leagues import ACTIVE_LEAGUES, infer_league
 from config.settings import DATA_DIR, atomic_write_json
 from config.team_names import normalize_team
 
@@ -55,12 +57,6 @@ API_BASE = "https://api.the-odds-api.com/v4"
 SPORT_KEY = "soccer_italy_serie_a"  # legacy default; prefer SPORT_KEYS_BY_LEAGUE
 POLL_INTERVAL_SECONDS = 15 * 60  # 15 minutes
 
-# Multi-league sport keys (all leagues we actively monitor for live events)
-SPORT_KEYS_BY_LEAGUE = {
-    "serie_a": "soccer_italy_serie_a",
-    "premier_league": "soccer_epl",
-}
-
 LIVE_DIR = DATA_DIR / "live"
 
 # Sharp bookmakers we want to track individually
@@ -69,55 +65,82 @@ SHARP_BOOKS = {"pinnacle", "betfair_ex_eu", "matchbook", "betcris"}
 # ─── API Layer ────────────────────────────────────────────────────────────────
 
 from config.api_keys import get_odds_api_key
+from scripts.data.odds_fetcher import (
+    LIVE_SCORES_COST,
+    MARKETS,
+    ODDS_API_LEAGUE_KEYS,
+    REGIONS,
+    _track_response,
+    is_lean,
+)
+
+def sport_keys_for(leagues: List[str]) -> Dict[str, str]:
+    """league -> Odds API sport key for the leagues given, in their order."""
+    return {league: ODDS_API_LEAGUE_KEYS[league] for league in leagues if league in ODDS_API_LEAGUE_KEYS}
 
 
-def _track_credits(response, endpoint: str = "live_monitor"):
-    """Track API credits from response headers (delta-based, see odds_fetcher.track_api_call)."""
-    try:
-        from scripts.data.odds_fetcher import REGIONS, track_api_call
-        remaining_hdr = response.headers.get("x-requests-remaining")
-        remaining = int(remaining_hdr) if remaining_hdr is not None else None
-        # Estimate: regions × 1 market (live_monitor fetches one market at a time)
-        est = len(REGIONS.split(","))
-        track_api_call(credits_remaining=remaining, estimated_cost=est, endpoint=endpoint)
-    except Exception as e:
-        log.debug(f"Failed to track API credits: {e}")
+# The leagues the live monitor follows: the ACTIVE ones, nothing else. This was a
+# literal pair until 2026-12, so a league taken out of ACTIVE_LEAGUES kept being
+# polled (and billed) here.
+SPORT_KEYS_BY_LEAGUE = sport_keys_for(ACTIVE_LEAGUES)
+
+LEAN_LIVE_NOTE = "no live prices on the lean Odds API profile"
+_LIVE_ODDS_MARKETS = ",".join(MARKETS)
+# What a live poll bills per league with a match in play (markets x regions).
+LIVE_ODDS_COST = len(MARKETS) * len(REGIONS.split(","))
 
 
 def fetch_live_scores(api_key: str, sport_key: str = SPORT_KEY) -> List[Dict]:
     """Call /scores endpoint. Returns list of events with scores.
 
-    Cost: 2 credits (with daysFrom). Per league.
+    Cost: LIVE_SCORES_COST credits (2: the call carries daysFrom). Per league.
     """
     url = f"{API_BASE}/sports/{sport_key}/scores/"
     params = {"apiKey": api_key, "daysFrom": 1}
 
     resp = requests.get(url, params=params, timeout=30)
     resp.raise_for_status()
-    _track_credits(resp, endpoint=f"live_monitor:{sport_key}:scores")
+    _track_response(resp, LIVE_SCORES_COST, f"live_monitor:{sport_key}:scores")
 
     return resp.json()
 
 
 def fetch_live_odds(api_key: str, sport_key: str = SPORT_KEY) -> List[Dict]:
-    """Call /odds endpoint for h2h,totals,spreads markets, eu region.
+    """Call /odds endpoint for h2h,totals,spreads markets, one region.
 
-    Combines all three markets in a single API call for efficiency.
-    Cost: 1 credit. Per league.
+    One request for the three markets; the API bills markets x regions, so
+    LIVE_ODDS_COST credits (3), not 1. Per league.
     """
     url = f"{API_BASE}/sports/{sport_key}/odds/"
     params = {
         "apiKey": api_key,
-        "regions": "eu",
-        "markets": "h2h,totals,spreads",
+        "regions": REGIONS,
+        "markets": _LIVE_ODDS_MARKETS,
         "oddsFormat": "decimal",
     }
 
     resp = requests.get(url, params=params, timeout=30)
     resp.raise_for_status()
-    _track_credits(resp, endpoint=f"live_monitor:{sport_key}:odds")
+    _track_response(resp, LIVE_ODDS_COST, f"live_monitor:{sport_key}:odds")
 
     return resp.json()
+
+
+def espn_scores_all_leagues(now: datetime) -> Tuple[List[Dict], bool]:
+    """Today's scores for the active leagues from ESPN's free scoreboard, in the
+    /scores shape poll_once reads. Returns (events, answered): `answered` is
+    False when ESPN gave no scoreboard at all, so the caller can fall back."""
+    from scripts.data import live_espn
+
+    out: List[Dict] = []
+    answered = False
+    for league in SPORT_KEYS_BY_LEAGUE:
+        events = live_espn.scores_events(league, now.strftime("%Y%m%d"))
+        if events is None:
+            continue
+        answered = True
+        out.extend(events)
+    return out, answered
 
 
 def _leagues_with_active_matches(window_min: int = 180) -> set[str]:
@@ -162,7 +185,7 @@ def fetch_live_scores_all_leagues(api_key: str, leagues: set[str] | None = None)
     leagues that actually have a match in the live window — saves credits when
     one league has no matches today.
 
-    Cost: 2 credits per league called.
+    Cost: LIVE_SCORES_COST credits per league called.
     """
     target = leagues if leagues is not None else _leagues_with_active_matches()
     if not target:
@@ -185,7 +208,7 @@ def fetch_live_scores_all_leagues(api_key: str, leagues: set[str] | None = None)
 
 
 def fetch_live_odds_all_leagues(api_key: str, leagues: set[str] | None = None) -> List[Dict]:
-    """Pull /odds for active leagues only. Cost: 1 credit per league called."""
+    """Pull /odds for active leagues only. Cost: LIVE_ODDS_COST credits per league called."""
     target = leagues if leagues is not None else _leagues_with_active_matches()
     if not target:
         return []
@@ -1129,11 +1152,15 @@ def refresh_live_fast() -> Dict:
 def poll_once() -> Dict:
     """Execute one poll cycle: fetch scores + odds + Sofascore events/stats.
 
-    Makes 2 Odds API calls + 2 Sofascore calls per live match.
+    Full profile: 2 Odds API calls per league with a match in play
+    (LIVE_SCORES_COST + LIVE_ODDS_COST credits) + 2 Sofascore calls per live match.
+    Lean profile: no Odds API call and no key needed — scores from ESPN, no
+    in-play prices; the summary carries `live_prices: False` and the reason.
     Returns summary dict.
     """
+    lean = is_lean()
     api_key = get_odds_api_key()
-    if not api_key:
+    if not api_key and not lean:
         log.error("ODDS_API_KEY not set")
         return {"error": "no_api_key"}
 
@@ -1141,15 +1168,20 @@ def poll_once() -> Dict:
     today = now.strftime("%Y-%m-%d")
     matchday = load_matchday(today)
 
-    # ── API Call 1: Scores (Odds API — primary) for ALL active leagues ──
-    log.info("Fetching live scores (all leagues)...")
+    # ── Scores: the Odds API on the full profile, ESPN's free scoreboard on lean ──
     scores_data = []
     odds_api_scores_failed = False
-    try:
-        scores_data = fetch_live_scores_all_leagues(api_key)
-    except Exception as e:
-        log.warning("Odds API scores fetch failed: %s", e)
-        odds_api_scores_failed = True
+    if lean:
+        log.info("Fetching live scores from ESPN (lean profile: no Odds API call)...")
+        scores_data, answered = espn_scores_all_leagues(now)
+        odds_api_scores_failed = not answered  # lets the Football-Data backup step in
+    else:
+        log.info("Fetching live scores (all leagues)...")
+        try:
+            scores_data = fetch_live_scores_all_leagues(api_key)
+        except Exception as e:
+            log.warning("Odds API scores fetch failed: %s", e)
+            odds_api_scores_failed = True
 
     # ── Backup: Football-Data.org scores ──
     fd_scores = {}
@@ -1179,13 +1211,21 @@ def poll_once() -> Dict:
             })
 
     # ── API Call 2: Odds (h2h + totals + spreads combined) for active leagues only ──
-    active = _leagues_with_active_matches()
-    log.info("Fetching live odds (h2h,totals,spreads — eu); active leagues: %s",
-             sorted(active) or "none")
-    odds_data = fetch_live_odds_all_leagues(api_key, leagues=active)
+    if lean:
+        # In-play prices are not bought on the lean plan: no request, and every
+        # live entry below says why the in-play engine has nothing to price.
+        active: set[str] = set()
+        odds_data: List[Dict] = []
+        matchday["live_prices_note"] = LEAN_LIVE_NOTE
+    else:
+        active = _leagues_with_active_matches()
+        log.info("Fetching live odds (%s — %s); active leagues: %s",
+                 _LIVE_ODDS_MARKETS, REGIONS, sorted(active) or "none")
+        odds_data = fetch_live_odds_all_leagues(api_key, leagues=active)
+        matchday.pop("live_prices_note", None)
 
     matchday["polls"] += 1
-    # 2 calls per league with an active match (scores + odds = 2 calls)
+    # 2 calls per league with an active match (scores + odds = 2 calls); none on lean
     matchday["api_calls"] += 2 * len(active)
 
     # Build odds lookup: match_key → bookmaker odds (h2h + totals + spreads)
@@ -1372,6 +1412,11 @@ def poll_once() -> Dict:
         if score_source == "football_data":
             status = event.get("_fd_status", "first_half")
             minute = event.get("_fd_minute")
+        elif score_source == "espn":
+            # ESPN names the phase itself; an event that is over without a final
+            # (postponed, abandoned) has no status and is not a live match.
+            status = event.get("_espn_status") or "pre_match"
+            minute = event.get("_espn_minute")
         else:
             status = classify_match_status(commence, completed, raw_scores)
             minute = estimate_match_minute(commence)
@@ -1453,6 +1498,8 @@ def poll_once() -> Dict:
         status = _status_after_poll(prev_status, status)
         match_entry["status"] = status
         match_entry["snapshots"].append(snapshot)
+        if lean and status in LIVE_STATUSES:
+            match_entry["inplay_note"] = LEAN_LIVE_NOTE
         if status in LIVE_STATUSES and snapshot.get("avg_odds"):
             # In-play paper engine: fair price for this state, paper pick
             # after a score change. Never money, never sinks the poll.
@@ -1789,6 +1836,8 @@ def poll_once() -> Dict:
         "bet_updates": len(bet_updates),
         "has_live_matches": live_count > 0,
         "reconciliation_discrepancies": reconciliation_discrepancies,
+        "live_prices": not lean,
+        **({"live_prices_note": LEAN_LIVE_NOTE} if lean else {}),
     }
 
 
@@ -2079,7 +2128,8 @@ def live_window_open(now=None, kickoffs=None, stopped_at: float = 0.0) -> bool:
     off less than LIVE_ARM_AFTER_MIN ago AND the loop has not already stopped
     for lack of live matches after that fixture's LIVE_OVER_MIN mark (a stop at
     +100' says the match is over; re-arming would poll the tail of the window
-    for nothing, ~5 credits a minute). The ONE gate for arming the live loop."""
+    for nothing — LIVE_SCORES_COST + LIVE_ODDS_COST credits a poll on the full
+    profile). The ONE gate for arming the live loop."""
     try:
         if kickoffs is None:
             from scripts.pipeline.scheduler import get_kickoff_times
@@ -2131,7 +2181,8 @@ def read_live_loop_status(now: float | None = None) -> dict:
     age = (now - hb) if hb else None
     out = {"active": False, "interval": load_live_poll_interval(), "next_at": 0.0,
            "fast_interval": load_live_fast_interval(), "fast_at": 0.0, "fast_refreshed": 0,
-           "has_live": False, "stopped_at": 0.0, "heartbeat": hb, "pid": None}
+           "has_live": False, "stopped_at": 0.0, "heartbeat": hb, "pid": None,
+           "live_prices": not is_lean(), "live_prices_note": LEAN_LIVE_NOTE if is_lean() else ""}
     out.update({k: v for k, v in data.items() if k in out})
     out["heartbeat_age_s"] = int(age) if age is not None else None
     out["alive"] = bool(age is not None and age < LIVE_LOOP_STALE_SEC)
@@ -2181,8 +2232,9 @@ class LiveLoopState:
 
 def live_loop_step(st: LiveLoopState, now: float, *, poll=None, fast=None, window=None) -> LiveLoopState:
     """One tick of the loop, pure in `now`. Order: web request, self-arming on
-    the kickoff window, the Odds API poll when due, the free ESPN fast tick
-    when due. Collaborators default to the real ones."""
+    the kickoff window, the poll when due (Odds API scores + odds on the full
+    profile, ESPN scores and no prices on lean), the free ESPN fast tick when
+    due. Collaborators default to the real ones."""
     poll = poll or poll_once
     fast = fast or refresh_live_fast
     window = window or live_window_open
@@ -2254,6 +2306,7 @@ def write_live_loop_status(st: LiveLoopState, now: float) -> None:
         "fast_interval": st.fast_interval, "fast_at": st.fast_at if st.active else 0.0,
         "fast_refreshed": st.fast_refreshed, "has_live": st.has_live, "stopped_at": st.stopped_at,
         "polls": st.polls, "heartbeat": now, "pid": os.getpid(),
+        "live_prices": not is_lean(), "live_prices_note": LEAN_LIVE_NOTE if is_lean() else "",
     }, indent=None)
     st.last_heartbeat = now
 
@@ -2287,7 +2340,7 @@ def run_live_loop(*, sleep=time.sleep, clock=time.time, max_ticks: int | None = 
 def main():
     parser = argparse.ArgumentParser(description="Live Match Monitor")
     parser.add_argument("--once", action="store_true",
-                       help="Single poll (2 API calls)")
+                       help="Single poll (2 Odds API calls per live league; none on the lean profile)")
     parser.add_argument("--watch", action="store_true",
                        help="Continuous polling every 15 min")
     parser.add_argument("--status", action="store_true",

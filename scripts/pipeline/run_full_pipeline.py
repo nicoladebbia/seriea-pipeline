@@ -41,7 +41,7 @@ Usage:
     python scripts/run_full_pipeline.py                 # Full run
     python scripts/run_full_pipeline.py --quick         # Skip API calls (use cache)
     python scripts/run_full_pipeline.py --bankroll 2000 # Custom bankroll
-    python scripts/run_full_pipeline.py --snapshot-only # Only fetch + snapshot (Steps 1-6, ~6 credits)
+    python scripts/run_full_pipeline.py --snapshot-only # Only fetch + snapshot (Steps 1-6, one odds fetch)
     python scripts/run_full_pipeline.py --pre-kickoff   # Pre-kickoff mode (~25s, confirmed lineups)
     python scripts/run_full_pipeline.py --live-monitor  # Live monitor loop (every 15 min)
     python scripts/run_full_pipeline.py --live-once     # Single live poll (2 API calls)
@@ -507,8 +507,10 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     """Run an incremental pipeline refresh.
 
     Refreshes everything needed for accurate predictions:
-    1. Fetch results from Odds API /scores — settle newly completed matches
+    1. Fetch results (ESPN, 0 credits) — settle newly completed matches
     2. If odds are stale (>4h), fetch fresh odds + run market analysis chain
+       (full Odds API profile only: on lean an on-demand refresh never buys
+       odds, it serves the ones on disk and says so in the summary)
     3. If market/supplementary data is stale (>6h), refresh that too
     4. Run predictions for new/unseen fixtures
     5. Archive predictions, update pipeline state
@@ -557,8 +559,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     try:
         from scripts.data.results_fetcher import fetch_scores, parse_scores, save_results, settle_bets
 
-        raw_scores = fetch_scores(days_from=3)
-        summary["credits_used"] += 2
+        raw_scores = fetch_scores(days_from=3)  # ESPN: no credits
 
         if raw_scores:
             all_results = parse_scores(raw_scores)
@@ -648,13 +649,27 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     odds = {}
     odds_were_refreshed = False
     print(f"\n[2/6] Checking odds freshness...")
-    if needs_odds_refresh(state, max_age_hours=4.0):
+    from scripts.data.odds_fetcher import get_usage_summary, is_lean
+
+    def _credits_this_month() -> int:
+        return int(get_usage_summary().get("monthly_used") or 0)
+
+    odds_stale = needs_odds_refresh(state, max_age_hours=4.0)
+    if odds_stale and is_lean():
+        # An on-demand refresh never spends on the lean plan: the month's credits
+        # are reserved for the T-30 and closing captures (and one morning call).
+        summary["odds_note"] = ("Lean Odds API profile: a refresh does not buy odds. Prices on disk are "
+                                "served; fresh ones arrive with the morning run, the T-30 capture and "
+                                "the closing capture.")
+        print(f"  {summary['odds_note']}")
+    if odds_stale and not is_lean():
         print(f"  Odds are stale, fetching fresh...")
         try:
             from scripts.data.odds_fetcher import fetch_and_save_odds
 
+            used_before = _credits_this_month()
             odds = fetch_and_save_odds(use_cache=False)
-            summary["credits_used"] += 2
+            summary["credits_used"] += _credits_this_month() - used_before  # what the API billed
             odds_were_refreshed = True
             summary["odds_updated"] = True
             print(f"  Fetched odds for {len(odds)} matches")
@@ -664,7 +679,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             summary["errors"].append(f"Odds: {e}")
             log.warning(f"Incremental odds error: {e}")
     else:
-        print(f"  Odds are fresh, using cached data")
+        print(f"  Using the odds on disk")
         # Load cached odds
         odds_path = DATA_DIR / "upcoming" / "odds_full.json"
         if odds_path.exists():
@@ -684,8 +699,9 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             for league in extra_leagues:
                 display = LEAGUE_DISPLAY_NAMES.get(league, league)
                 try:
+                    used_before = _credits_this_month()
                     league_odds = fetch_league_odds(league, use_cache=False)
-                    summary["credits_used"] += 2
+                    summary["credits_used"] += _credits_this_month() - used_before
                     print(f"  {display}: fetched odds for {len(league_odds)} matches")
                 except Exception as e:
                     print(f"  {display}: odds fetch error: {e}")
@@ -860,7 +876,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
 
     banner("INCREMENTAL REFRESH COMPLETE")
     print(f"\n  Elapsed: {elapsed:.1f}s")
-    print(f"  Credits used: ~{summary['credits_used']} (API) + local analysis")
+    print(f"  Credits used: {summary['credits_used']} (API, as billed) + local analysis")
     print(f"  New results: {len(summary['new_results'])}")
     print(f"  New predictions: {len(summary['new_predictions'])}")
     refreshed = []
@@ -1112,7 +1128,8 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     """Run a focused pre-kickoff pipeline for imminent matches.
 
     Quick 5-step flow (~25 seconds):
-    1. Quick odds refresh (use cache if recent)
+    1. The commit prices (odds_fetcher.fetch_commit_odds: the multi-market
+       fetch on the full Odds API profile, the kickoff-slot capture on lean)
     2. Classify match windows, filter live
     3. Fetch confirmed lineups for imminent matches
     4. Regenerate ensemble predictions (with confirmed lineups)
@@ -1129,10 +1146,13 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     # Step 1: Quick odds refresh
     step(1, total, "Quick Odds Refresh")
     odds = {}
+    odds_problem = None
     try:
-        from scripts.data.odds_fetcher import fetch_and_save_odds
-        odds = fetch_and_save_odds(use_cache=True)
+        from scripts.data.odds_fetcher import fetch_commit_odds
+        odds, odds_problem = fetch_commit_odds()
         print(f"  Loaded odds for {len(odds)} matches")
+        if odds_problem:
+            print(f"  NO FRESH COMMIT PRICES: {odds_problem}")
     except Exception as e:
         print(f"  Odds warning: {e}")
     # Per-event pick markets (first half, HT/FT, player props) for events inside
@@ -1205,6 +1225,12 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     # that cover every imminent Serie A match. A failed Step 4 used to fall
     # through here and bet on yesterday's predictions.json.
     reason = _verify_t30_inputs(start_time, imminent, approaching, odds)
+    if odds_problem and _t30_serie_a_keys(list(imminent) + list(approaching), odds):
+        # Commit-price contract. The slot capture is the ONLY fresh price the lean
+        # profile buys before a commit; when it did not land, what is on disk is
+        # the morning call at best (hours old, no O/U 1.5 line for this slot), and
+        # a bet journaled on it records a price nobody could take.
+        reason = f"no fresh commit prices ({odds_problem})" + (f"; {reason}" if reason else "")
     if step4_error:
         reason = f"Step 4 raised ({step4_error})" + (f"; {reason}" if reason else "")
     if reason:
@@ -2953,13 +2979,13 @@ def main():
     parser.add_argument("--bankroll", type=float, default=0,
                        help="Bankroll amount (default: 0 = auto-load from journal)")
     parser.add_argument("--snapshot-only", action="store_true",
-                       help="Only run Steps 1-6 (fetch + snapshot + squads, ~6 credits)")
+                       help="Only run Steps 1-6 (fetch + snapshot + squads, one odds fetch)")
     parser.add_argument("--pre-kickoff", action="store_true",
                        help="Pre-kickoff mode: fetch lineups + quick predictions (~25s)")
     parser.add_argument("--live-monitor", action="store_true",
                        help="Live match monitor: poll scores + odds every 15 min")
     parser.add_argument("--live-once", action="store_true",
-                       help="Live monitor: single poll (2 API calls)")
+                       help="Live monitor: single poll (2 Odds API calls per live league; none on lean)")
     parser.add_argument("--live-status", action="store_true",
                        help="Show current live monitoring status")
     parser.add_argument("--no-parallel", action="store_true",
@@ -2967,7 +2993,8 @@ def main():
     parser.add_argument("--challenger", action="store_true",
                        help="Run model challenger after pipeline (retrain + validate + swap)")
     parser.add_argument("--incremental", action="store_true",
-                       help="Incremental refresh: only new results, fresh odds if stale, new predictions (~4 credits)")
+                       help="Incremental refresh: only new results, fresh odds if stale "
+                            "(full Odds API profile only), new predictions")
     from config.leagues import ACTIVE_LEAGUES as _AL
     _default_leagues = ",".join(_AL)
     parser.add_argument("--leagues", type=str, default=_default_leagues,
@@ -2989,7 +3016,8 @@ def main():
         leagues = ["serie_a"]
 
     if args.live_monitor or args.live_once:
-        # In-play polling burns ~24 Odds-API credits/matchday and is only worth
+        # In-play polling bills 5 Odds-API credits a poll per league in play on
+        # the full profile (scores 2 + odds 3; nothing on lean) and is only worth
         # it if betting LIVE. Gated off by default (LIVE_MONITORING=1 to enable)
         # so it can't silently resume when the Odds API key is renewed.
         if os.environ.get("LIVE_MONITORING", "0") != "1":

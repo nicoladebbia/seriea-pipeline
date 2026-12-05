@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 def get_odds_api_key() -> str:
-    """The Odds API key ($59/mo, 100K requests)."""
+    """The Odds API key. The plan size is config.settings.ODDS_API_MONTHLY_CREDITS."""
     return os.environ.get("ODDS_API_KEY", "")
 
 def get_telegram_token() -> str:

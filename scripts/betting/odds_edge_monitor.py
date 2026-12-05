@@ -7,8 +7,9 @@ Three capabilities:
   4. Live in-play value: Detects mid-match odds drift creating new edges
 
 Designed to run as a lightweight daemon between full pipeline runs.
-API cost: ~3 credits per poll (fetches h2h, totals, spreads for all Serie A).
-Budget: ~2,000 credits/month at 15-min polling on match days.
+API cost: 3 credits per fresh poll and per league (h2h, totals and spreads at
+one region). Off on the lean Odds API profile: the daemon exits at once and a
+scan reads the odds on disk.
 
 Usage:
     # Single scan (for testing or manual trigger)
@@ -447,7 +448,8 @@ def scan_live_value(predictions: Dict) -> List[Dict]:
     and checks if current live odds create edge vs model prediction.
 
     GATED OFF by default (LIVE_MONITORING env, default "0"). In-play polling
-    costs ~24 Odds-API credits/matchday and is only useful if you actually bet
+    bills 5 Odds-API credits a poll per league in play on the full profile
+    (nothing on lean, where there are no live prices) and is only useful if you actually bet
     LIVE. Nicola does not (pre-match only), so this stays off until explicitly
     enabled with LIVE_MONITORING=1 — prevents it silently resuming when the
     Odds API key is renewed. Pre-match scanning (scan_for_edges) is unaffected.
@@ -654,12 +656,19 @@ def run_scan(fetch_fresh: bool = True, leagues: List[str] = None) -> Dict:
     """Run a single edge scan cycle across all active leagues.
 
     Args:
-        fetch_fresh: If True, fetch fresh odds from API (costs ~3 credits per league).
-                     If False, use cached/existing odds data (free).
+        fetch_fresh: If True, fetch fresh odds from API (3 credits per league:
+                     h2h, totals and spreads at one region). If False, use
+                     cached/existing odds data (free). On the lean Odds API
+                     profile a fresh fetch is never made: the scan reads the
+                     odds on disk.
         leagues: List of leagues to scan. Defaults to ACTIVE_LEAGUES.
     """
     if leagues is None:
         leagues = ACTIVE_LEAGUES
+    if fetch_fresh:
+        from scripts.data.odds_fetcher import lean_blocks
+        if lean_blocks("edge-scan odds snapshot"):
+            fetch_fresh = False
 
     # Load predictions from all active leagues
     predictions = _load_all_predictions(leagues)
@@ -883,7 +892,15 @@ def run_daemon(interval_seconds: int = 900, max_hours: float = 18):
     Args:
         interval_seconds: Seconds between polls (default 15 min)
         max_hours: Max runtime hours (default 18h, avoids overnight waste)
+
+    The daemon exists to poll fresh odds. On the lean Odds API profile that is
+    switched off, so it returns at once: the launchd job stays installed and
+    costs one INFO line a day.
     """
+    from scripts.data.odds_fetcher import lean_blocks
+    if lean_blocks("edge scanner daemon"):
+        return
+
     log.info("Starting edge monitor daemon (interval=%ds, max=%.0fh)",
              interval_seconds, max_hours)
 
@@ -937,6 +954,12 @@ if __name__ == "__main__":
                              "today. Lets launchd fire this daily while polling credits are "
                              "only spent on match days (the /events check itself is free).")
     args = parser.parse_args()
+
+    if args.daemon:
+        from scripts.data.odds_fetcher import is_lean
+        if is_lean():
+            run_daemon(interval_seconds=args.interval, max_hours=args.max_hours)  # logs why and returns
+            sys.exit(0)
 
     if args.if_match_day:
         from scripts.pipeline.scheduler import is_match_day

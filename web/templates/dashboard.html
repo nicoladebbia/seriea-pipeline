@@ -1008,7 +1008,7 @@ async function pollQuota() {
     const resp = await fetch('/api/quota');
     if (!resp.ok) return;  // graceful: hide widget if endpoint errors
     const q = await resp.json();
-    if (q.error || q.api_remaining === undefined || q.api_remaining === null) return;
+    if (q.error || q.api_remaining === undefined || q.api_remaining === null || !q.monthly_limit) return;
 
     const container = document.getElementById('quick-quota');
     const remainingEl = document.getElementById('quota-remaining');
@@ -1019,15 +1019,15 @@ async function pollQuota() {
     container.style.display = 'flex';
 
     const remaining = q.api_remaining;
-    const pct = Math.max(0, Math.min(100, (remaining / (q.monthly_limit || 100000)) * 100));
+    const pct = Math.max(0, Math.min(100, (remaining / q.monthly_limit) * 100));
     let color = 'var(--green)';
     if (q.status === 'hard_stop') color = 'var(--red)';
     else if (q.status === 'soft_stop') color = 'var(--amber)';
     else if (pct < 10) color = 'var(--amber)';
 
-    remainingEl.textContent = `${remaining.toLocaleString()} / ${(q.monthly_limit || 100000).toLocaleString()}`;
+    remainingEl.textContent = `${remaining.toLocaleString()} / ${q.monthly_limit.toLocaleString()}`;
     remainingEl.style.color = color;
-    remainingEl.title = `${pct.toFixed(1)}% remaining. Status: ${q.status || 'unknown'}.`;
+    remainingEl.title = `${pct.toFixed(1)}% remaining of the ${q.profile || ''} plan. Status: ${q.status || 'unknown'}.`;
 
     const days = q.days_to_reset;
     resetEl.textContent = (days !== undefined && days !== null)

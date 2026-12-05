@@ -54,8 +54,9 @@ SERIE_A_KEY = "soccer_italy_serie_a"
 REGIONS = "us,eu"  # Serie A player props live on US books (probed 2026-08-27:
 # fanduel/draftkings/betmgm/betrivers carry shots+SoT; eu-only reached ~1 book,
 # onexbet). Cost = markets x regions = 8 cr per event at the 4-market list --
-# ~tens of credits per matchweek against a 99k quota. The old eu-only note
-# predates the 2026-08 plan renewal.
+# tens of credits per matchweek, so this sweep is off on the lean Odds API
+# profile (odds_fetcher.lean_blocks) and only a plan large enough for the full
+# profile pays for it.
 ODDS_FORMAT = "decimal"
 
 # The bettable intersection, probed live 2026-08-27 (Milan-Venezia, 6 books):
@@ -129,6 +130,10 @@ def fetch_player_prop_odds(use_cache: bool = True, league: str = "serie_a") -> D
     Returns:
         Dict keyed by "Home vs Away" with player prop odds per market.
     """
+    from scripts.data.odds_fetcher import _league_is_active, lean_blocks
+    if lean_blocks("player props") or not _league_is_active(league, "player props"):
+        return {}
+
     api_key = get_odds_api_key()
     if not api_key:
         log.error("No ODDS_API_KEY found. Set it in .env or config/api_keys.json")
