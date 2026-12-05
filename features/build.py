@@ -1280,6 +1280,17 @@ def upcoming_features_path(league: str) -> Path:
     return DATA_DIR / "features" / f"upcoming_features_{league}.parquet"
 
 
+def upcoming_rows_sources(league: str = "serie_a") -> list[Path]:
+    """The files the served fixture rows are a build behind when rewritten:
+    the frame first, then the cup lists."""
+    import features.european_congestion as cups
+
+    frame = features_path(league=league)
+    if not frame.exists():
+        frame = features_path()
+    return [frame, cups.EUROPEAN_PATH, cups.COPPA_PATH]
+
+
 def upcoming_rows_stale(league: str = "serie_a", max_age_hours: float = 24.0) -> str | None:
     """Why the served fixture rows of ``league`` must be built again, or None
     while they stand.
@@ -1297,11 +1308,14 @@ def upcoming_rows_stale(league: str = "serie_a", max_age_hours: float = 24.0) ->
     if not served.exists():
         return "no served rows on file"
     built = served.stat().st_mtime
-    frame = features_path(league=league)
-    if not frame.exists():
-        frame = features_path()
+    frame, *cups = upcoming_rows_sources(league)
     if frame.exists() and frame.stat().st_mtime > built:
         return "the frame has been rebuilt since"
+    # ... or a cup tie has been drawn, moved or played: the cup columns of a
+    # fixture row count the nights before it, and the files are rewritten only
+    # when their matches change (build_espn_record._write_if_changed).
+    if any(cup.exists() and cup.stat().st_mtime > built for cup in cups):
+        return "a cup match has been listed or played since"
     age_h = (time.time() - built) / 3600.0
     if age_h > max_age_hours:
         return f"built {age_h:.0f}h ago (limit {max_age_hours:.0f}h)"

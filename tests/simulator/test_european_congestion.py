@@ -15,8 +15,11 @@ from features import european_congestion as ec
 COLUMNS = [f"{side}_{name}" for side in ("home", "away") for name in ec.COLUMNS]
 
 
-def _cup(date: str, home: str, away: str) -> dict:
-    return {"event_id": f"{date}{home}", "date": date, "home_team": home, "away_team": away}
+def _cup(date: str, home: str, away: str, played: bool = True) -> dict:
+    year, month = int(date[:4]), int(date[5:7])
+    start = year if month >= 7 else year - 1
+    return {"event_id": f"{date}{home}", "date": date, "home_team": home, "away_team": away,
+            "season": f"{start}-{start + 1}", "played": played}
 
 
 @pytest.fixture
@@ -78,7 +81,53 @@ def test_a_club_with_a_calendar_on_file_and_no_cup_match_played_none(files):
     row = ec.add_european_congestion_features(_frame([("2023-2024", "2024-03-10", "Inter", "Empoli")])).iloc[0]
     assert row["away_european_matches_last_14d"] == 0 and row["away_coppa_matches_last_14d"] == 0
     assert row["away_total_congestion_14_including_cups"] == 0
-    assert np.isnan(row["away_days_since_european"])  # never, as far as the record goes
+    assert np.isnan(row["away_days_since_european"])  # no night this season
+
+
+def test_days_since_europe_stays_inside_the_season(files):
+    """It reached back across seasons: 4,840 days for a club last in Europe in
+    2013, growing with the calendar and starting where the archive starts."""
+    files(
+        european=[_cup("2024-05-22", "Atalanta", "Leverkusen"),    # last season's final
+                  _cup("2024-09-19", "Atalanta", "Arsenal"),
+                  _cup("2024-05-09", "Roma", "Leverkusen")],       # Roma: nothing this season
+        calendars={"2024-2025": ["Atalanta", "Roma", "Lecce"], "2023-2024": ["Atalanta", "Roma"]},
+    )  # fmt: skip
+    df = ec.add_european_congestion_features(
+        _frame([
+            ("2023-2024", "2024-05-26", "Atalanta", "Roma"),      # four days after the final, seventeen after Roma's night
+            ("2024-2025", "2024-08-25", "Atalanta", "Lecce"),     # a new season, no night yet: not "95 days"
+            ("2024-2025", "2024-09-22", "Roma", "Atalanta"),      # three days after Arsenal; Roma has none this season
+        ])
+    )  # fmt: skip
+    assert df.iloc[0]["home_days_since_european"] == 4 and df.iloc[0]["away_days_since_european"] == 17
+    assert np.isnan(df.iloc[1]["home_days_since_european"])
+    assert df.iloc[2]["away_days_since_european"] == 3 and np.isnan(df.iloc[2]["home_days_since_european"])
+    # the counts are days, not seasons: nothing else is blank on those rows
+    assert df[[c for c in COLUMNS if "days_since" not in c]].notna().all().all()
+
+
+def test_a_cup_night_still_to_play_counts_on_the_fixture_row_served_before_it(files):
+    """The calendar listed a match once it was played, so the row served on
+    Thursday for Sunday said "no cup match this week" and the row trained on
+    Monday said one: Inter v Torino on 13 December 2026, four days after
+    Dortmund away."""
+    played = [_cup("2026-11-25", "Inter", "Benfica")]
+    coming = _cup("2026-12-09", "Dortmund", "Inter", played=False)
+    frame = _frame([("2026-2027", "2026-12-13", "Inter", "Torino")])
+    files(european=played + [coming], calendars={"2026-2027": ["Inter", "Torino"]})
+    served = ec.add_european_congestion_features(frame.copy()).iloc[0]
+    assert served["home_european_matches_last_7d"] == 1 and served["home_european_matches_last_14d"] == 1
+    assert served["home_days_since_european"] == 4
+    assert served["home_total_congestion_7_including_cups"] == 1
+    # ... which is the row it is trained on once the night has been played
+    files(european=played + [dict(coming, played=True)], calendars={"2026-2027": ["Inter", "Torino"]})
+    trained = ec.add_european_congestion_features(frame.copy()).iloc[0]
+    pd.testing.assert_series_equal(served[COLUMNS], trained[COLUMNS])
+    # without the night on file the two rows differed in four columns
+    files(european=played, calendars={"2026-2027": ["Inter", "Torino"]})
+    before = ec.add_european_congestion_features(frame.copy()).iloc[0]
+    assert before["home_european_matches_last_7d"] == 0 and before["home_days_since_european"] == 18
 
 
 def test_a_season_with_no_calendar_on_file_is_blank_not_a_free_week(files):

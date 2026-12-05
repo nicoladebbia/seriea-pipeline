@@ -15,8 +15,18 @@ Columns, per side:
 
     {side}_european_matches_last_7d / _14d
     {side}_coppa_matches_last_7d / _14d
-    {side}_days_since_european
+    {side}_days_since_european               since the club's last UEFA night OF THE ROW'S SEASON
     {side}_total_congestion_7_including_cups / _14_including_cups    league + cups + Europe
+
+A cup match still to be played is a row of the cup files (``played`` false) and
+counts like a played one: the fixture row served on Thursday for Sunday's
+league match is trained, once played, with Wednesday's Champions League night
+in it, and the frame's own unplayed league fixtures are counted the same way.
+
+``days_since_european`` is blank for a club with no UEFA night earlier in the
+row's season. Its first version reached back across seasons: 4,840 days for a
+club last in Europe in 2013, a number that grew with the calendar and started
+where the archive starts (a clock, not a fixture list).
 
 **A club whose calendar for the row's season is not on file has all seven
 blank.** No row in the cup files then means "not archived", not "played no cup
@@ -75,7 +85,8 @@ def load_calendar_coverage(path: Path | None = None) -> set[tuple[str, str]]:
 
 
 def _load_extra_matches() -> pd.DataFrame:
-    """The cup files as one row per club per match: team, match_date, source."""
+    """The cup files as one row per club per match: team, match_date, source,
+    season (None in a file written before the rows carried one)."""
     records = []
     for path, source in [(EUROPEAN_PATH, "european"), (COPPA_PATH, "coppa")]:
         try:
@@ -89,9 +100,11 @@ def _load_extra_matches() -> pd.DataFrame:
                 continue
             for side in ("home_team", "away_team"):
                 if row.get(side):
-                    records.append({"team": row[side], "match_date": row["date"], "source": source})
+                    records.append({
+                        "team": row[side], "match_date": row["date"], "source": source, "season": row.get("season"),
+                    })  # fmt: skip
     if not records:
-        return pd.DataFrame(columns=["team", "match_date", "source"])
+        return pd.DataFrame(columns=["team", "match_date", "source", "season"])
     df = pd.DataFrame(records)
     df["match_date"] = pd.to_datetime(df["match_date"], errors="coerce")
     return df.dropna(subset=["match_date"])
@@ -125,6 +138,11 @@ def add_european_congestion_features(feature_df: pd.DataFrame) -> pd.DataFrame:
     extras = _load_extra_matches()
     for (team, source), group in extras.groupby(["team", "source"]):
         cup_days[str(source)][str(team)] = np.sort(_day_numbers(group["match_date"]))
+    # a club's UEFA nights season by season, for "days since the last one"
+    nights: dict[tuple[str, str], np.ndarray] = {}
+    in_europe_rows = extras[(extras["source"] == "european") & extras["season"].notna()]
+    for (team, season), group in in_europe_rows.groupby(["team", "season"]):
+        nights[(str(team), str(season))] = np.sort(_day_numbers(group["match_date"]))
 
     dates = pd.to_datetime(feature_df["match_date"], errors="coerce")
     dated = dates.notna().to_numpy()
@@ -160,10 +178,16 @@ def add_european_congestion_features(feature_df: pd.DataFrame) -> pd.DataFrame:
                 out[f"total_congestion_{window}_including_cups"][rows] = (
                     _in_window(league_days.get(team, none), at, window) + in_europe + in_cup
                 )
-            before = np.searchsorted(european, at, "left")
-            played = before > 0
             since = np.full(len(rows), np.nan)
-            since[played] = at[played] - european[before[played] - 1]
+            row_seasons = seasons[rows]
+            for season in np.unique(row_seasons):
+                of_season = nights.get((team, str(season)), none)
+                if not len(of_season):
+                    continue
+                here = np.flatnonzero(row_seasons == season)
+                before = np.searchsorted(of_season, at[here], "left")
+                had_one = before > 0
+                since[here[had_one]] = at[here][had_one] - of_season[before[had_one] - 1]
             out["days_since_european"][rows] = since
         for name in COLUMNS:
             feature_df[f"{side}_{name}"] = out[name]

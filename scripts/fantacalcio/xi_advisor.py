@@ -950,15 +950,16 @@ def build_advice(fresh: bool = False,
 
 
 SHORT_REST_D = 4.0
-# A club calendar lists a match once it is played and is listed again once a
-# day (scraper.espn_archive.SCHEDULE_TTL_H). Past two listings a match played
-# since may be missing from it, and "seven days of rest" would be a guess.
+# A club calendar is listed again once a day (scraper.espn_archive.
+# SCHEDULE_TTL_H). Past two listings a tie drawn or moved since may be missing
+# from it, and "seven days of rest" would be a guess.
 CALENDAR_MAX_AGE_H = 48.0
 
 
 def _rest_before(matches: list[dict], next_ts: float) -> dict | None:
-    """The last match played before next_ts -> rest context. Pure, testable.
-    ``matches``: [{"ts": kickoff epoch, "competition": name}]."""
+    """The last match before next_ts, played or still to play -> rest context.
+    Pure, testable. ``matches``: [{"ts": kickoff epoch, "competition": name}].
+    Wednesday's cup tie is the rest before Saturday's match on Monday too."""
     past = [m for m in matches if (m.get("ts") or 0) < next_ts]
     if not past:
         return None
@@ -972,21 +973,22 @@ def _club_congestion(fixtures: dict, now: datetime | None = None) -> dict:
     """Serie A club -> rest context before ITS next fixture, ALL competitions.
 
     Read from the ESPN club calendars the match record keeps on file
-    (scripts.data.build_espn_record.club_matches_played): the league, Coppa
-    Italia and Europe, which the Serie A tables alone cannot see. No request
+    (scripts.data.build_espn_record.club_matches): the league, Coppa Italia
+    and Europe, played and still to play, which the Serie A tables alone
+    cannot see. No request
     is made here. Until 2026-12-05 this asked Sofascore for every club's last
     events on each call past a 12h cache: twenty refused requests, a parked
     client and a cache last written on 28 September.
 
     A club whose calendar is not on file, or was listed more than
-    CALENDAR_MAX_AGE_H ago, has no entry: a cup match played since would not
-    be in it. Measured on 2025-26 the fantavoto cost of short rest is -0.06 +-
+    CALENDAR_MAX_AGE_H ago, has no entry: a tie drawn since would not be in
+    it. Measured on 2025-26 the fantavoto cost of short rest is -0.06 +-
     0.08, statistically ZERO, so this is CONTEXT ONLY, never a coefficient:
     the real channel is rotation, and probabili already prices that."""
     try:
         from config.settings import get_current_season
-        from scripts.data.build_espn_record import club_matches_played
-        calendars = club_matches_played(get_current_season())
+        from scripts.data.build_espn_record import club_matches
+        calendars = club_matches(get_current_season())
     except Exception as exc:  # noqa: BLE001 - context only; the advice is built without it
         log.warning("club rest context not read: %s: %s", type(exc).__name__, exc)
         return {}

@@ -753,20 +753,40 @@ def test_the_clubs_of_a_season_are_read_from_its_archived_scoreboards(tmp_path):
     assert ea.season_team_ids(OLD["season"], tmp_path) == ids[OLD["season"]]
 
 
+class _Calendars(_Scripted):
+    """A club's calendar is two listings at one URL: the matches played, and
+    with ``fixture=true`` the ones still to play (answers keyed "<team>/fixtures")."""
+
+    def get(self, url: str, params: dict | None = None, timeout: float | None = None) -> _Response:
+        if (params or {}).get("fixture") != "true":
+            return super().get(url, params, timeout)
+        assert timeout == ea.TIMEOUT_S
+        self.urls.append((url, dict(params or {})))
+        answer = self.answers.get(url.rsplit("/", 2)[-2] + "/fixtures", 404)
+        return _Response(answer) if isinstance(answer, int) else _Response(200, copy.deepcopy(answer))
+
+
+def _asked(session: _Calendars) -> list[tuple[str, str, bool]]:
+    return [(url.rsplit("/", 2)[-2], params["season"], params.get("fixture") == "true") for url, params in session.urls]
+
+
 def test_a_finished_season_s_club_calendar_is_fetched_once_and_the_current_one_again_after_a_day(tmp_path, monkeypatch):
     monkeypatch.setattr(ea, "get_current_season", lambda: NEW["season"])
     ids = _archive_boards(tmp_path)
-    calendars = {f"{team}/schedule": {"events": [{"id": f"e{team}"}]} for teams in ids.values() for team in teams}
+    calendars: dict = {f"{team}/schedule": {"events": [{"id": f"e{team}"}]} for teams in ids.values() for team in teams}
+    calendars.update({f"{team}/fixtures": {"events": [{"id": f"f{team}"}]} for team in ids[NEW["season"]]})
     lost = ids[OLD["season"]][0]
     calendars[f"{lost}/schedule"] = 404  # ESPN has no calendar for this club
-    session = _Scripted(calendars)
+    session = _Calendars(calendars)
     client = ea.EspnClient(interval_s=0, session=session)  # type: ignore[arg-type]
 
     first = ea.archive_schedules(client, [OLD["season"], NEW["season"]], root=tmp_path, now=NOW)
     assert first == {"clubs": 4, "fetched": 3, "missing": 1}
-    # one request per club, for the season's starting year, the current season first
-    asked = [(url.rsplit("/", 2)[-2], params["season"]) for url, params in session.urls]
-    assert asked == [(t, "2026") for t in ids[NEW["season"]]] + [(t, "2025") for t in ids[OLD["season"]]]
+    # the current season first, its played matches and then the ones to play;
+    # a finished season has nothing to play and is asked once
+    assert _asked(session) == [
+        ask for t in ids[NEW["season"]] for ask in ((t, "2026", False), (t, "2026", True))
+    ] + [(t, "2025", False) for t in ids[OLD["season"]]]
     assert all(url.startswith(f"{ea.BASE_URL}/all/teams/") for url, _ in session.urls)
     kept = ids[OLD["season"]][1]
     saved = ea.read_gz(ea.schedule_path(OLD["season"], kept, tmp_path))
@@ -784,9 +804,49 @@ def test_a_finished_season_s_club_calendar_is_fetched_once_and_the_current_one_a
     session.urls.clear()
     third = ea.archive_schedules(client, [OLD["season"], NEW["season"]], root=tmp_path, now=NOW + timedelta(hours=25))
     assert third == {"clubs": 4, "fetched": 2, "missing": 1}
-    assert [url.rsplit("/", 2)[-2] for url, _ in session.urls] == [*ids[NEW["season"]], lost]
+    assert [team for team, _, coming in _asked(session) if not coming] == [*ids[NEW["season"]], lost]
     stamp = ea.read_gz(ea.schedule_path(NEW["season"], ids[NEW["season"]][0], tmp_path))["_archive"]["fetched_at"]
     assert stamp == (NOW + timedelta(hours=25)).isoformat()
+
+
+def test_the_current_calendar_holds_the_matches_played_and_the_ones_still_to_play(tmp_path, monkeypatch):
+    """A fixture row is served days before the cup night that precedes it and
+    trained after it. The listing of played matches alone said "no cup match
+    this week" until the night itself."""
+    monkeypatch.setattr(ea, "get_current_season", lambda: NEW["season"])
+    ids = _archive_boards(tmp_path)
+    one, two = ids[NEW["season"]]
+    played = [{"id": "p1", "date": "2026-12-05T17:00Z"}, {"id": "p2", "date": "2026-11-29T14:00Z"}]
+    coming = [{"id": "p1", "date": "2026-12-05T17:00Z"}, {"id": "c1", "date": "2026-12-09T20:00Z"}]  # p1 in both
+    session = _Calendars({
+        f"{one}/schedule": {"team": {"id": one}, "events": played},
+        f"{one}/fixtures": {"events": coming},
+        f"{two}/schedule": {"events": [{"id": "x1"}]},
+        f"{two}/fixtures": 404,  # ESPN lists none for this club
+    })
+    client = ea.EspnClient(interval_s=0, session=session)  # type: ignore[arg-type]
+
+    assert ea.archive_schedules(client, [NEW["season"]], root=tmp_path, now=NOW) == {"clubs": 2, "fetched": 1, "missing": 1}
+    saved = ea.read_gz(ea.schedule_path(NEW["season"], one, tmp_path))
+    assert [event["id"] for event in saved["events"]] == ["p1", "p2", "c1"]  # each match once
+    assert saved["team"] == {"id": one}
+    assert saved["_archive"] == {"fetched_at": NOW.isoformat(), "season": NEW["season"], "team_id": one, "fixtures": True}
+    # half a calendar is not written: it would read as "nothing coming" for a day
+    assert not ea.schedule_path(NEW["season"], two, tmp_path).exists()
+    # ... and the club is asked again at the next run, the complete one is not
+    session.urls.clear()
+    session.answers[f"{two}/fixtures"] = {"events": []}
+    assert ea.archive_schedules(client, [NEW["season"]], root=tmp_path, now=NOW + timedelta(hours=1))["fetched"] == 1
+    assert {team for team, _, _ in _asked(session)} == {two}
+    assert ea.read_gz(ea.schedule_path(NEW["season"], two, tmp_path))["events"] == [{"id": "x1"}]
+
+    # a refusal on the second listing stops the fetch (like any refusal) and leaves the file as it was
+    before = ea.read_gz(ea.schedule_path(NEW["season"], one, tmp_path))
+    session.answers[f"{one}/fixtures"] = 503
+    session.answers[f"{one}/schedule"] = {"events": [{"id": "p9"}]}
+    with pytest.raises(ea.EspnUnavailable):
+        ea.archive_schedules(client, [NEW["season"]], root=tmp_path, now=NOW + timedelta(hours=30))
+    assert ea.read_gz(ea.schedule_path(NEW["season"], one, tmp_path)) == before
 
 
 def test_a_calendar_file_without_a_readable_stamp_is_fetched_again(tmp_path, monkeypatch):
@@ -795,7 +855,10 @@ def test_a_calendar_file_without_a_readable_stamp_is_fetched_again(tmp_path, mon
     assert ea._schedule_needs_fetch(path, NEW["season"], NOW) is True  # no file
     ea.write_gz(path, {"events": []})  # no stamp at all
     assert ea._schedule_needs_fetch(path, NEW["season"], NOW) is True
+    # listed before the matches still to play were asked for: not a day's wait, now
     ea.write_gz(path, {"events": [], "_archive": {"fetched_at": NOW.isoformat()}})
+    assert ea._schedule_needs_fetch(path, NEW["season"], NOW + timedelta(minutes=5)) is True
+    ea.write_gz(path, {"events": [], "_archive": {"fetched_at": NOW.isoformat(), "fixtures": True}})
     assert ea._schedule_needs_fetch(path, NEW["season"], NOW + timedelta(hours=24)) is False  # exactly a day: not yet
     assert ea._schedule_needs_fetch(path, NEW["season"], NOW + timedelta(hours=24, seconds=1)) is True
     # the same file under a finished season is final whatever its age

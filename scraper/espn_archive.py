@@ -389,10 +389,12 @@ def _schedule_needs_fetch(path: Path, season: str, now: datetime) -> bool:
     if season != get_current_season():
         return False
     try:
-        fetched_raw = (read_gz(path).get("_archive") or {}).get("fetched_at")
-        fetched = datetime.fromisoformat(str(fetched_raw))
+        archive = read_gz(path).get("_archive") or {}
+        fetched = datetime.fromisoformat(str(archive.get("fetched_at")))
     except (OSError, ValueError, TypeError):
         return True
+    if not archive.get("fixtures"):
+        return True  # listed before the matches still to play were asked for
     return (now - fetched) > timedelta(hours=SCHEDULE_TTL_H)
 
 
@@ -405,8 +407,16 @@ def archive_schedules(
     110, season 2024: 38 league, 15 Champions League, 4 Coppa Italia, 2 Super
     Cup, 5 friendlies) is the one request that says when a club played outside
     the league, which is what fixture congestion is measured from.
+
+    That request lists the matches PLAYED. The ones still to play are a second
+    listing (``fixture=true``; specimen 2026-12-05, Inter: 24 league, 3
+    Champions League, 1 Coppa Italia, 1 Super Cup) and the current season's
+    file holds both: a fixture row is served days before the cup night that
+    precedes it, and trained after it. Both listings or no file: a calendar
+    with half of them reads as "no cup match coming".
     """
     now = now or datetime.now(UTC)
+    current = get_current_season()
     stats = {"clubs": 0, "fetched": 0, "missing": 0}
     for season in sorted(seasons, reverse=True):
         for team_id in season_team_ids(season, root):
@@ -414,11 +424,23 @@ def archive_schedules(
             target = schedule_path(season, team_id, root)
             if not _schedule_needs_fetch(target, season, now):
                 continue
-            payload = client.get(f"all/teams/{team_id}/schedule", {"season": str(_season_start_year(season))})
+            year = str(_season_start_year(season))
+            payload = client.get(f"all/teams/{team_id}/schedule", {"season": year})
             if payload is None:
                 stats["missing"] += 1
                 continue
-            payload["_archive"] = {"fetched_at": now.isoformat(), "season": season, "team_id": team_id}
+            archive: dict[str, Any] = {"fetched_at": now.isoformat(), "season": season, "team_id": team_id}
+            if season == current:
+                coming = client.get(f"all/teams/{team_id}/schedule", {"season": year, "fixture": "true"})
+                if coming is None:
+                    stats["missing"] += 1
+                    continue
+                listed = {str(event.get("id")) for event in payload.get("events") or []}
+                payload["events"] = list(payload.get("events") or []) + [
+                    event for event in coming.get("events") or [] if str(event.get("id")) not in listed
+                ]
+                archive["fixtures"] = True
+            payload["_archive"] = archive
             write_gz(target, payload)
             stats["fetched"] += 1
     return stats

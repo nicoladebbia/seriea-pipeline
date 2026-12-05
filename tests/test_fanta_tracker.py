@@ -712,12 +712,12 @@ def test_calendar_parser_reads_both_halves_and_survives_scores(tmp_path):
     assert all(f["girone"] == "A" for f in r1["fixtures"])
 
 
-def test_rest_is_counted_from_the_last_match_played_before_the_kickoff():
+def test_rest_is_counted_from_the_last_match_before_the_kickoff_played_or_to_play():
     now = 1_800_000_000
     played = [
-        {"ts": now - 9 * 86400, "competition": "Serie A"},
-        {"ts": now - 3 * 86400, "competition": "Coppa Italia"},
-        {"ts": now + 86400, "competition": "Serie A"},     # after the fixture: not rest before it
+        {"ts": now - 9 * 86400, "competition": "Serie A", "played": True},
+        {"ts": now - 3 * 86400, "competition": "Coppa Italia", "played": False},   # Wednesday's tie, asked on Monday
+        {"ts": now + 86400, "competition": "Serie A", "played": False},     # after the fixture: not rest before it
     ]
     c = xa._rest_before(played, next_ts=now)
     assert c["last_comp"] == "Coppa Italia" and c["last_ts"] == now - 3 * 86400
@@ -751,7 +751,7 @@ def test_club_rest_is_read_from_the_calendars_on_file_and_asks_nobody(monkeypatc
             "Como": {"listed": fresh, "matches": []},
         }
 
-    monkeypatch.setattr(br, "club_matches_played", calendars)
+    monkeypatch.setattr(br, "club_matches", calendars)
     fixtures = {club: {"opp": "x", "home": 1, "ts": kickoff}
                 for club in ("Inter", "Milan", "Roma", "Lazio", "Como", "Pisa")}
     fixtures["Genoa"] = {"opp": "x", "home": 0, "ts": None}
@@ -770,7 +770,7 @@ def test_club_rest_is_read_from_the_calendars_on_file_and_asks_nobody(monkeypatc
     def unreadable(season, root=None):
         raise OSError("archive gone")
 
-    monkeypatch.setattr(br, "club_matches_played", unreadable)
+    monkeypatch.setattr(br, "club_matches", unreadable)
     assert xa._club_congestion(fixtures, now=now) == {}
     # and the module that used to be asked is not imported by this path at all
     import inspect

@@ -355,32 +355,105 @@ def _goal_predictions_follow(context: str) -> int:
         return 0
 
 
+# A rebuild that left its file behind (it raised, or wrote nothing) is tried
+# again after this long, not at every tick of the five-minute job that asks.
+FOLLOW_RETRY_MIN = 30
+
+
+def _follow_state_path() -> Path:
+    return DATA_DIR / "pipeline" / "served_follow_state.json"
+
+
+def _follow_left_behind(step: str, basis: float) -> bool:
+    """Was ``step`` tried on this very input (``basis``: the newest mtime of
+    what it reads) less than FOLLOW_RETRY_MIN ago, and its file left behind?"""
+    try:
+        entry = json.loads(_follow_state_path().read_text()).get(step) or {}
+        tried = datetime.fromisoformat(entry["tried_at"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return entry.get("basis") == basis and (now_utc() - tried) < timedelta(minutes=FOLLOW_RETRY_MIN)
+
+
+def _follow_mark(step: str, basis: float | None, why: str = "") -> None:
+    """Record a try that left its file behind, or (basis None) forget one."""
+    path = _follow_state_path()
+    try:
+        state = json.loads(path.read_text())
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, ValueError):
+        state = {}
+    if basis is None:
+        if step not in state:
+            return
+        state.pop(step)
+    else:
+        state[step] = {"basis": basis, "tried_at": now_utc().isoformat(), "why": why}
+    atomic_write_json(path, state, indent=2)
+
+
+def _newest(paths: list) -> float:
+    return max((p.stat().st_mtime for p in paths if p.exists()), default=0.0)
+
+
 def predictions_follow_the_frame(leagues: list = None) -> Dict:
     """Bring what a rebuilt frame leaves a build behind up to it: the served
     fixture rows, then the predictions made from them (1X2 and goals).
 
     Keyed on the files, never on the caller: the rows are built again when the
-    frame is newer than they are, the predictions when the rows are newer than
-    they are, whoever rebuilt either. The settlement job calls this after every
-    ingest (it is the first to see a final whistle and rebuilds the frame); a
-    call with nothing behind costs three stat() calls. Never on the T-30 path.
+    frame (or a cup list) is newer than they are, the predictions when the rows
+    are newer than they are, whoever rebuilt either. The settlement job calls
+    this after every ingest (it is the first to see a final whistle and
+    rebuilds the frame); a call with nothing behind costs a few stat() calls.
+    Never on the T-30 path.
+
+    A step that leaves its file behind is named in ``error`` and waits
+    FOLLOW_RETRY_MIN before it is tried on the same input again (``waiting``):
+    the job runs every five minutes, and a rows build is a minute of work and a
+    weather forecast per fixture.
     """
+    from features.build import upcoming_features_path, upcoming_rows_sources, upcoming_rows_stale
+
     out: Dict = {"upcoming_features_built": {}, "predictions": 0, "goal_predictions": 0}
-    _refresh_upcoming_feature_rows(out, leagues)
+    why = upcoming_rows_stale()
+    if why:
+        basis = _newest(upcoming_rows_sources())
+        if _follow_left_behind("rows", basis):
+            out["waiting"] = f"fixture rows ({why}): the last rebuild left them behind, tried again in {FOLLOW_RETRY_MIN} min at most"
+        else:
+            _refresh_upcoming_feature_rows(out, leagues)
+            still = upcoming_rows_stale()
+            _follow_mark("rows", basis if still else None, still or "")
+            if still:
+                out["error"] = f"fixture rows still behind after a rebuild: {still}"
+                log.warning("Served rows not brought up to the frame: %s", still)
     if not _predictions_behind_served_rows():
+        return out
+    rows_built = _newest([upcoming_features_path("serie_a")])
+    if _follow_left_behind("predictions", rows_built):
+        out.setdefault("waiting", f"predictions: the last run wrote none, tried again in {FOLLOW_RETRY_MIN} min at most")
         return out
     try:
         from scripts.analysis.performance_dashboard import archive_predictions
         archive_predictions()
     except Exception as e:  # noqa: BLE001 - the archive is the grader's copy; the refresh still runs
         log.warning("predictions not archived before the refresh: %s", e)
+    failure = ""
     try:
         from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
         out["predictions"] = len(run_ensemble_predictions(use_ensemble=True).get("predictions", []))
-    except Exception as e:  # noqa: BLE001 - reported; the next full run makes them
-        log.warning("predictions not refreshed after the fixture rows were rebuilt: %s", e)
-        out["error"] = f"{type(e).__name__}: {e}"
+    except Exception as e:  # noqa: BLE001 - reported; tried again after FOLLOW_RETRY_MIN
+        failure = f"{type(e).__name__}: {e}"
+    if _predictions_behind_served_rows():
+        # raised, or returned without writing: the goals file is made FROM
+        # predictions.json, and refreshing it now would re-stamp the old one.
+        failure = failure or "the prediction run wrote no predictions.json"
+        _follow_mark("predictions", rows_built, failure)
+        log.warning("predictions not refreshed after the fixture rows were rebuilt: %s", failure)
+        out["error"] = failure
         return out
+    _follow_mark("predictions", None)
     out["goal_predictions"] = _goal_predictions_follow("after a frame rebuild")
     log.info("Predictions follow the frame: %d fixture rows, %d predictions, %d goal predictions",
              sum(out["upcoming_features_built"].values()), out["predictions"], out["goal_predictions"])

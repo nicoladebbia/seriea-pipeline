@@ -1445,10 +1445,19 @@ def test_the_player_directory_has_one_row_per_squad_member_and_his_profile_when_
     assert by_id["has_profile"].sum() == 2
 
 
-def _cup_event(event_id: int, when: str, home: str, away: str, slug: str, completed: bool = True) -> dict:
+_CALENDAR_STATES = {
+    "post": {"completed": True, "state": "post", "name": "STATUS_FULL_TIME"},
+    "pre": {"completed": False, "state": "pre", "name": "STATUS_SCHEDULED"},
+    "in": {"completed": False, "state": "in", "name": "STATUS_SECOND_HALF"},
+    "postponed": {"completed": False, "state": "post", "name": "STATUS_POSTPONED"},
+    "tbd": {"completed": False, "state": "pre", "name": "STATUS_CANCELED"},
+}
+
+
+def _cup_event(event_id: int, when: str, home: str, away: str, slug: str, state: str = "post") -> dict:
     event = _event(event_id, when, home, away)
     event["league"] = {"slug": slug}
-    event["competitions"][0]["status"] = {"type": {"completed": completed}}
+    event["competitions"][0]["status"] = {"type": dict(_CALENDAR_STATES[state])}
     return event
 
 
@@ -1463,14 +1472,18 @@ def test_cup_and_european_matches_are_listed_once_with_the_date_in_italy(world, 
         super_cup,
         _cup_event(503, "2025-11-02T14:00Z", "Internazionale", "Genoa", "ita.1"),  # the league is the frame itself
         _cup_event(504, "2025-07-20T17:00Z", "Internazionale", "Monaco", "club.friendly"),
-        _cup_event(505, "2026-02-18T20:00Z", "Internazionale", "Arsenal", "uefa.champions", completed=False),
+        _cup_event(505, "2026-02-18T20:00Z", "Internazionale", "Arsenal", "uefa.champions", state="pre"),
+        _cup_event(507, "2026-01-28T20:00Z", "Internazionale", "Benfica", "uefa.champions", state="postponed"),
+        _cup_event(508, "2026-02-04T20:00Z", "Internazionale", "Lazio", "ita.coppa_italia", state="tbd"),
     ]
     listed = "2025-12-04T08:00:00+00:00"
     ea.write_gz(
         ea.schedule_path(season, "110", world.root),
         {"team": {"id": "110", "displayName": "Internazionale"}, "events": inter, "_archive": {"fetched_at": listed}},
     )
-    ea.write_gz(ea.schedule_path(season, "103", world.root), {"events": [derby, super_cup]})  # the tie, again
+    # the tie again, in the other club's file, listed before it was played: the played copy is the row
+    stale_derby = _cup_event(502, "2025-12-03T20:00Z", "Internazionale", "AC Milan", "ita.coppa_italia", state="pre")
+    ea.write_gz(ea.schedule_path(season, "103", world.root), {"events": [stale_derby, super_cup]})
     unreadable = ea.schedule_path(season, "999", world.root)
     unreadable.write_bytes(b"not gzip")
 
@@ -1483,17 +1496,29 @@ def test_cup_and_european_matches_are_listed_once_with_the_date_in_italy(world, 
             "home_team": "Inter",
             "away_team": "Real Madrid",
             "competition": "uefa.champions",
+            "season": season,
+            "played": True,
             "source": "espn",
-        }
-    ]
-    assert [(r["event_id"], r["date"], r["competition"]) for r in rows["coppa"]] == [
-        ("506", "2025-01-06", "ita.super_cup"),
-        ("502", "2025-12-03", "ita.coppa_italia"),
-    ]  # by date, each tie once
+        },
+        {   # still to play: the fixture row served the week before is trained with this night in it
+            "event_id": "505",
+            "date": "2026-02-18",
+            "home_team": "Inter",
+            "away_team": "Arsenal",
+            "competition": "uefa.champions",
+            "season": season,
+            "played": False,
+            "source": "espn",
+        },
+    ]  # the postponed night is not a match of its day
+    assert [(r["event_id"], r["date"], r["competition"], r["played"]) for r in rows["coppa"]] == [
+        ("506", "2025-01-06", "ita.super_cup", True),
+        ("502", "2025-12-03", "ita.coppa_italia", True),
+    ]  # by date, each tie once, and not the cancelled one
     assert (rows["coppa"][1]["home_team"], rows["coppa"][1]["away_team"]) == ("Inter", "Milan")
 
     assert not br.EUROPEAN_PATH.exists() and not br.COPPA_PATH.exists()
-    assert br.write_cup_matches(world.root) == {"european": 1, "coppa": 2}
+    assert br.write_cup_matches(world.root) == {"european": 2, "coppa": 2}
     assert json.loads(br.EUROPEAN_PATH.read_text()) == rows["european"]
     assert json.loads(br.COPPA_PATH.read_text()) == rows["coppa"]
     # ... and which club's calendar they were read from: a club with no cup row
@@ -1502,7 +1527,27 @@ def test_cup_and_european_matches_are_listed_once_with_the_date_in_italy(world, 
     assert br.calendar_coverage(world.root) == {season: {"Inter": listed}}
     assert json.loads(br.CALENDARS_PATH.read_text()) == {"seasons": {season: {"Inter": listed}}}
     # the build writes them too, and reports the counts
-    assert world.build()["cup_matches"] == {"european": 1, "coppa": 2}
+    assert world.build()["cup_matches"] == {"european": 2, "coppa": 2}
+
+    # The served fixture rows are built again when a cup file is newer than
+    # they are: the same matches written again leave the file as it was ...
+    import os
+
+    long_ago = 1_600_000_000
+    for path in (br.EUROPEAN_PATH, br.COPPA_PATH):
+        os.utime(path, (long_ago, long_ago))
+    br.write_cup_matches(world.root)
+    assert br.EUROPEAN_PATH.stat().st_mtime == long_ago and br.COPPA_PATH.stat().st_mtime == long_ago
+    # ... and a night that has since been played rewrites its file, not the other
+    inter[5] = _cup_event(505, "2026-02-18T20:00Z", "Internazionale", "Arsenal", "uefa.champions")
+    ea.write_gz(
+        ea.schedule_path(season, "110", world.root),
+        {"team": {"id": "110", "displayName": "Internazionale"}, "events": inter, "_archive": {"fetched_at": listed}},
+    )
+    br.write_cup_matches(world.root)
+    assert br.EUROPEAN_PATH.stat().st_mtime > long_ago and br.COPPA_PATH.stat().st_mtime == long_ago
+    rows = br.cup_matches(world.root)
+    assert [r["played"] for r in rows["european"]] == [True, True]
 
     # an archive with no calendars is "nothing fetched yet", not "no cup matches": the files stay
     empty = tmp_path / "an-archive-without-schedules"
@@ -1513,7 +1558,7 @@ def test_cup_and_european_matches_are_listed_once_with_the_date_in_italy(world, 
     assert json.loads(br.CALENDARS_PATH.read_text()) == {"seasons": {season: {"Inter": listed}}}
 
 
-def test_the_matches_a_club_has_played_are_every_competition_and_no_friendly(world):
+def test_a_clubs_matches_are_every_competition_played_and_to_play_and_no_friendly(world):
     season = "2025-2026"
     listed = "2025-12-04T08:00:00+00:00"
     events = [
@@ -1521,7 +1566,8 @@ def test_the_matches_a_club_has_played_are_every_competition_and_no_friendly(wor
         _cup_event(501, "2025-10-21T22:30Z", "Internazionale", "Real Madrid", "uefa.champions"),
         _cup_event(502, "2025-12-03T20:00Z", "Internazionale", "AC Milan", "ita.coppa_italia"),
         _cup_event(504, "2025-07-20T17:00Z", "Internazionale", "Monaco", "club.friendly"),
-        _cup_event(505, "2026-02-18T20:00Z", "Internazionale", "Arsenal", "uefa.champions", completed=False),
+        _cup_event(505, "2026-02-18T20:00Z", "Internazionale", "Arsenal", "uefa.champions", state="pre"),
+        _cup_event(506, "2026-01-11T14:00Z", "Internazionale", "Lecce", "ita.1", state="postponed"),
     ]
     events[1]["league"]["shortName"] = "UEFA Champions League"
     ea.write_gz(
@@ -1535,16 +1581,17 @@ def test_the_matches_a_club_has_played_are_every_competition_and_no_friendly(wor
          "events": [_cup_event(401, "2025-05-25T18:45Z", "Como", "Internazionale", "ita.1")]},
     )
 
-    played = br.club_matches_played(season, world.root)
-    assert set(played) == {"Inter"}
-    assert played["Inter"]["listed"] == listed
+    matches = br.club_matches(season, world.root)
+    assert set(matches) == {"Inter"}
+    assert matches["Inter"]["listed"] == listed
     stamp = lambda when: pd.Timestamp(when).timestamp()  # noqa: E731
-    assert played["Inter"]["matches"] == [  # oldest first; the friendly and the unplayed tie are not in it
-        {"ts": stamp("2025-10-21T22:30Z"), "competition": "UEFA Champions League"},
-        {"ts": stamp("2025-11-02T14:00Z"), "competition": "ita.1"},
-        {"ts": stamp("2025-12-03T20:00Z"), "competition": "ita.coppa_italia"},
+    assert matches["Inter"]["matches"] == [  # oldest first; no friendly, no postponed match
+        {"ts": stamp("2025-10-21T22:30Z"), "competition": "UEFA Champions League", "played": True},
+        {"ts": stamp("2025-11-02T14:00Z"), "competition": "ita.1", "played": True},
+        {"ts": stamp("2025-12-03T20:00Z"), "competition": "ita.coppa_italia", "played": True},
+        {"ts": stamp("2026-02-18T20:00Z"), "competition": "uefa.champions", "played": False},
     ]
-    assert br.club_matches_played("2019-2020", world.root) == {}
+    assert br.club_matches("2019-2020", world.root) == {}
 
 
 

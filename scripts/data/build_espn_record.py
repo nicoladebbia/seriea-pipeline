@@ -457,16 +457,29 @@ def calendar_coverage(root: Path | None = None) -> dict[str, dict[str, str | Non
     return out
 
 
-def club_matches_played(season: str, root: Path | None = None) -> dict[str, dict[str, Any]]:
-    """{club: {"listed": when its calendar was fetched, "matches": [{"ts", "competition"}, ...]}}:
-    the competitive matches each club has played in ``season``, every
-    competition, oldest first.
+def _played(competition: dict[str, Any]) -> bool | None:
+    """True for a match that was played, False for one that is to be played on
+    its listed day (scheduled, or under way), None for neither: a postponed,
+    cancelled or abandoned match is no match of that day."""
+    status = ((competition.get("status") or {}).get("type")) or {}
+    if status.get("completed"):
+        return True
+    state = status.get("state")
+    if state == "in" or (state == "pre" and status.get("name") == "STATUS_SCHEDULED"):
+        return False
+    return None
 
-    The calendar lists a match once it is played, so this is the truth as of
-    ``listed`` and no later: a caller that asks "when did this club last play"
-    must look at how old the listing is. The league, the domestic cups and the
-    international competitions count, the same matches the frame's congestion
-    columns count; a pre-season tour or a one-off trophy does not.
+
+def club_matches(season: str, root: Path | None = None) -> dict[str, dict[str, Any]]:
+    """{club: {"listed": when its calendar was fetched, "matches": [{"ts", "competition", "played"}, ...]}}:
+    each club's competitive matches of ``season``, every competition, played
+    and still to play, oldest first.
+
+    The truth as of ``listed`` and no later (a tie drawn since is not in it): a
+    caller that asks "when does this club play before Saturday" must look at
+    how old the listing is. The league, the domestic cups and the international
+    competitions count, the same matches the frame's congestion columns count;
+    a pre-season tour or a one-off trophy does not.
     """
     out: dict[str, dict[str, Any]] = {}
     for _season, team_id, payload in _club_calendars(root, season):
@@ -477,10 +490,9 @@ def club_matches_played(season: str, root: Path | None = None) -> dict[str, dict
         for event in payload.get("events") or []:
             league = event.get("league") or {}
             slug = str(league.get("slug") or "")
-            comp = (event.get("competitions") or [{}])[0]
-            status = ((comp.get("status") or {}).get("type")) or {}
+            played = _played((event.get("competitions") or [{}])[0])
             competitive = slug == _LEAGUE or slug in _DOMESTIC_CUPS or slug.startswith(_INTERNATIONAL)
-            if not competitive or not status.get("completed"):
+            if not competitive or played is None:
                 continue
             try:
                 kickoff = pd.Timestamp(str(event.get("date")))
@@ -492,6 +504,7 @@ def club_matches_played(season: str, root: Path | None = None) -> dict[str, dict
             matches.append({
                 "ts": kickoff.timestamp(),
                 "competition": str(league.get("shortName") or league.get("name") or slug),
+                "played": played,
             })
         fetched = (payload.get("_archive") or {}).get("fetched_at")
         out[club] = {
@@ -505,25 +518,29 @@ def cup_matches(root: Path | None = None) -> dict[str, list[dict[str, Any]]]:
     """{"european": [...], "coppa": [...]} from the archived club calendars.
 
     One row per match (a tie between two Serie A clubs is listed in both
-    clubs' files and kept once), with canonical team names and the date in
-    Italy. League matches and friendlies are not rows: the league is already
-    the frame the features are built on, and a friendly is not a fixture a
-    squad is rotated for.
+    clubs' files and kept once, the played copy when the two disagree), with
+    canonical team names, the date in Italy, the calendar's season and
+    ``played``. A match still to play is a row: the fixture row served on
+    Thursday for Sunday's league match is trained, once played, with
+    Wednesday's Champions League night in it. A postponed or cancelled tie is
+    not. League matches and friendlies are not rows: the league is already the
+    frame the features are built on, and a friendly is not a fixture a squad
+    is rotated for.
     """
     from config.team_names import normalize_team
 
     seen: dict[str, dict[str, Any]] = {}
     kinds: dict[str, str] = {}
-    for _season, _team_id, payload in _club_calendars(root):
+    for season, _team_id, payload in _club_calendars(root):
         for event in payload.get("events") or []:
             slug = str((event.get("league") or {}).get("slug") or "")
             kind = "european" if slug.startswith(_INTERNATIONAL) else "coppa" if slug in _DOMESTIC_CUPS else None
             event_id = str(event.get("id") or "")
-            if kind is None or not event_id or event_id in seen:
+            if kind is None or not event_id:
                 continue
             comp = (event.get("competitions") or [{}])[0]
-            status = ((comp.get("status") or {}).get("type")) or {}
-            if not status.get("completed"):
+            played = _played(comp)
+            if played is None or (event_id in seen and (seen[event_id]["played"] or not played)):
                 continue
             sides = {c.get("homeAway"): c for c in comp.get("competitors") or []}
             home, away = sides.get("home"), sides.get("away")
@@ -539,6 +556,8 @@ def cup_matches(root: Path | None = None) -> dict[str, list[dict[str, Any]]]:
                 "home_team": normalize_team((home.get("team") or {}).get("displayName") or ""),
                 "away_team": normalize_team((away.get("team") or {}).get("displayName") or ""),
                 "competition": slug,
+                "season": season,
+                "played": played,
                 "source": er.SOURCE,
             }
             kinds[event_id] = kind
@@ -548,14 +567,25 @@ def cup_matches(root: Path | None = None) -> dict[str, list[dict[str, Any]]]:
     return out
 
 
+def _write_if_changed(path: Path, rows: list[dict[str, Any]]) -> None:
+    """The served fixture rows are built again when a cup file is newer than
+    they are, so a file is rewritten only when its matches changed."""
+    try:
+        if json.loads(path.read_text()) == rows:
+            return
+    except (OSError, ValueError):
+        pass
+    atomic_write_json(path, rows, indent=None)
+
+
 def write_cup_matches(root: Path | None = None) -> dict[str, int]:
     """Write the two congestion files and the list of calendars they were read
     from; an empty archive leaves existing files alone."""
     rows = cup_matches(root)
     if rows["european"]:
-        atomic_write_json(EUROPEAN_PATH, rows["european"], indent=None)
+        _write_if_changed(EUROPEAN_PATH, rows["european"])
     if rows["coppa"]:
-        atomic_write_json(COPPA_PATH, rows["coppa"], indent=None)
+        _write_if_changed(COPPA_PATH, rows["coppa"])
     coverage = calendar_coverage(root)
     if coverage:
         atomic_write_json(CALENDARS_PATH, {"seasons": coverage}, indent=None)

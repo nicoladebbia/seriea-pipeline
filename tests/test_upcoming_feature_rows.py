@@ -383,13 +383,19 @@ def files(tmp_path, monkeypatch):
 
     from scripts.pipeline import run_full_pipeline as rfp
 
+    import features.european_congestion as cups
+
     paths = {
         "frame": tmp_path / "features" / "features_serie_a.parquet",
         "rows": tmp_path / "features" / "upcoming_features_serie_a.parquet",
         "predictions": tmp_path / "upcoming" / "predictions.json",
+        "european": tmp_path / "parsed" / "european_matches.json",
+        "coppa": tmp_path / "parsed" / "coppa_italia_matches.json",
     }
     monkeypatch.setattr(fb_mod, "features_path", lambda league=None: paths["frame"])
     monkeypatch.setattr(fb_mod, "upcoming_features_path", lambda league: paths["rows"])
+    monkeypatch.setattr(cups, "EUROPEAN_PATH", paths["european"])
+    monkeypatch.setattr(cups, "COPPA_PATH", paths["coppa"])
     monkeypatch.setattr(rfp, "DATA_DIR", tmp_path)
 
     def touch(name: str, hours_ago: float) -> None:
@@ -416,6 +422,20 @@ def test_the_served_rows_are_stale_the_moment_the_frame_is_rewritten(files):
     files("rows", hours_ago=30)
     assert fb_mod.upcoming_rows_stale("serie_a") == "built 30h ago (limit 24h)"
     assert fb_mod.upcoming_rows_stale("serie_a", max_age_hours=48) is None
+
+
+def test_the_served_rows_are_stale_when_a_cup_tie_is_listed_or_played(files):
+    """A fixture row counts the cup nights before it, and no result of the
+    league has to land for one to be drawn, moved or played."""
+    files("frame", hours_ago=6)
+    files("european", hours_ago=5)
+    files("coppa", hours_ago=5)
+    files("rows", hours_ago=3)
+    assert fb_mod.upcoming_rows_stale("serie_a") is None
+    files("coppa", hours_ago=1)  # the draw for the next round
+    assert fb_mod.upcoming_rows_stale("serie_a") == "a cup match has been listed or played since"
+    files("rows", hours_ago=0)
+    assert fb_mod.upcoming_rows_stale("serie_a") is None
 
 
 def test_only_stale_rows_are_built_again(files, monkeypatch):
@@ -481,14 +501,29 @@ def test_rows_somebody_else_rebuilt_still_get_their_predictions(files, follow):
     assert call()["predictions"] == 10 and done == ["archive", "predictions", "goals"]
 
 
-def test_a_prediction_run_that_fails_is_said_and_the_goals_file_is_left_alone(files, follow, monkeypatch, caplog):
+def _later(monkeypatch, minutes: float) -> None:
+    """Move the pipeline module's clock forward."""
+    from datetime import UTC, datetime, timedelta
+
+    from scripts.pipeline import run_full_pipeline as rfp
+
+    at = datetime.now(UTC) + timedelta(minutes=minutes)
+    monkeypatch.setattr(rfp, "now_utc", lambda: at)
+
+
+def test_a_prediction_run_that_fails_is_said_once_and_waits_before_it_is_tried_again(files, follow, monkeypatch, caplog):
+    """The job that asks runs every five minutes. A run that raised left
+    predictions.json older than the rows, so every tick archived the file and
+    started the whole engine again, for as long as it kept failing."""
     import logging
 
     from scripts.prediction import ensemble_prediction_engine
 
     call, done = follow
+    tries = []
 
     def broken(use_ensemble=True):
+        tries.append(1)
         raise RuntimeError("model file unreadable")
 
     monkeypatch.setattr(ensemble_prediction_engine, "run_ensemble_predictions", broken)
@@ -498,7 +533,71 @@ def test_a_prediction_run_that_fails_is_said_and_the_goals_file_is_left_alone(fi
     with caplog.at_level(logging.WARNING):
         out = call()
     assert out["error"] == "RuntimeError: model file unreadable" and "goals" not in done
-    assert "predictions not refreshed" in caplog.text
+    assert "predictions not refreshed" in caplog.text and tries == [1]
+
+    # five minutes later, the same rows: not tried, and it says so
+    _later(monkeypatch, 5)
+    out = call()
+    assert tries == [1] and "error" not in out and "predictions" in out["waiting"]
+    assert "goals" not in done and done.count("archive") == 1
+    # half an hour later it is
+    _later(monkeypatch, 31)
+    assert call()["error"] == "RuntimeError: model file unreadable" and tries == [1, 1]
+    # ... and at once when the rows it failed on are replaced by new ones
+    _later(monkeypatch, 33)
+    files("rows", hours_ago=0)
+    call()
+    assert tries == [1, 1, 1]
+
+    # a run that works clears the wait: the next rebuild is followed immediately
+    monkeypatch.setattr(ensemble_prediction_engine, "run_ensemble_predictions",
+                        lambda use_ensemble=True: files("predictions", hours_ago=0) or {"predictions": [{}] * 3})
+    _later(monkeypatch, 70)
+    out = call()
+    assert out["predictions"] == 3 and out["goal_predictions"] == 10 and "error" not in out
+
+
+def test_a_prediction_run_that_writes_nothing_does_not_re_stamp_the_goals_file(files, follow, monkeypatch):
+    """The engine returns without writing when it has no fixture to predict.
+    goal_predictions.json is made FROM predictions.json: refreshing it then
+    stamped the old numbers as new, at every tick."""
+    from scripts.prediction import ensemble_prediction_engine
+
+    call, done = follow
+    monkeypatch.setattr(ensemble_prediction_engine, "run_ensemble_predictions", lambda use_ensemble=True: {})
+    files("frame", hours_ago=6)
+    files("predictions", hours_ago=4)
+    files("rows", hours_ago=1)
+    out = call()
+    assert out["error"] == "the prediction run wrote no predictions.json"
+    assert out["goal_predictions"] == 0 and "goals" not in done
+
+
+def test_a_rows_build_that_leaves_the_rows_behind_waits_before_it_is_tried_again(files, follow, monkeypatch):
+    """A build that raises for a league is caught inside the builder and
+    writes nothing: the rows stayed stale and every five-minute tick spent a
+    minute, and a weather forecast per fixture, building them again."""
+    call, done = follow
+    builds = []
+    monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows", lambda leagues=None: builds.append(1) or {})
+    files("rows", hours_ago=5)
+    files("predictions", hours_ago=4)
+    files("frame", hours_ago=1)
+    out = call()
+    assert builds == [1] and out["error"] == "fixture rows still behind after a rebuild: the frame has been rebuilt since"
+    assert out["predictions"] == 0 and done == []      # predictions are not behind the rows on file
+
+    _later(monkeypatch, 5)
+    out = call()
+    assert builds == [1] and "fixture rows" in out["waiting"] and "error" not in out
+    _later(monkeypatch, 31)
+    call()
+    assert builds == [1, 1]
+    # a frame rebuilt again is a new input: tried at once
+    _later(monkeypatch, 33)
+    files("frame", hours_ago=0)
+    call()
+    assert builds == [1, 1, 1]
 
 
 def test_the_settlement_ingest_brings_the_served_rows_up_to_the_frame_even_when_it_ingested_nothing(monkeypatch):
