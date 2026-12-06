@@ -72,13 +72,6 @@ class TestUnifiedImports:
         assert BacktestConfig is not None
         assert BacktestEngine is not None
 
-    def test_optimize_unified_imports(self):
-        """optimize_unified.py imports without error."""
-        from scripts.models.optimize_unified import OptimizeConfig, UnifiedOptimizer
-
-        assert OptimizeConfig is not None
-        assert UnifiedOptimizer is not None
-
     def test_backward_compat_wrappers(self):
         """Backward-compatible wrapper functions exist and are callable."""
         from scripts.betting.betting_unified import generate_betting_slip
@@ -876,7 +869,7 @@ class TestBacktestPipeline:
         assert result is None
 
     def test_poisson_1x2_from_xg(self):
-        """Poisson 1X2 conversion in optimize_unified produces valid arrays."""
+        """The Poisson 1X2 conversion produces valid arrays."""
         from ml.poisson import poisson_1x2
 
         probs = poisson_1x2(1.5, 1.0, min_xg=0.3)
@@ -1059,45 +1052,12 @@ class TestEndToEnd:
 
 
 # ============================================================================
-# 8. OPTIMIZE PIPELINE TESTS
+# 8. POISSON BATCH TESTS
 # ============================================================================
 
 @pytest.mark.integration
-class TestOptimizePipeline:
-    """Tests for the unified optimization framework."""
-
-    def test_optimize_config_defaults(self):
-        """OptimizeConfig has sensible defaults."""
-        from scripts.models.optimize_unified import OptimizeConfig
-
-        cfg = OptimizeConfig()
-        assert cfg.target == "ensemble-weights"
-        assert cfg.n_trials > 0
-        assert cfg.metric in ("log_loss", "accuracy", "rps", "brier")
-        assert cfg.grid_step > 0
-        assert cfg.min_train_seasons >= 3
-        assert len(cfg.test_seasons) >= 1
-
-    def test_optimize_all_targets_valid(self):
-        """All optimization targets are recognizable."""
-        from scripts.models.optimize_unified import OptimizeConfig
-
-        targets = [
-            "ensemble-weights", "model-hyperparams", "betting-params",
-            "features", "all-markets", "all",
-        ]
-        for target in targets:
-            cfg = OptimizeConfig(target=target)
-            assert cfg.target == target
-
-    def test_optimizer_instantiation(self):
-        """UnifiedOptimizer can be instantiated."""
-        from scripts.models.optimize_unified import OptimizeConfig, UnifiedOptimizer
-
-        cfg = OptimizeConfig(target="ensemble-weights")
-        optimizer = UnifiedOptimizer(cfg)
-        assert optimizer.df is None
-        assert optimizer.results == {}
+class TestPoissonBatch:
+    """The vectorised Poisson 1X2 agrees with the scalar one."""
 
     def test_poisson_batch_conversion(self):
         """Batch Poisson conversion produces consistent results."""
