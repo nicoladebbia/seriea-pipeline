@@ -257,6 +257,11 @@ def get_history_view() -> list[dict]:
             "match_kickoff_at": b.get("match_kickoff_at"),
             "confidence": b.get("confidence", "MEDIUM"),
             "value_pct": b.get("edge_pct") or b.get("value_pct") or 0,
+            "league": b.get("league"),
+            # the bet's own closing price (clv_capture); None when none was captured
+            "closing_odds": b.get("closing_odds"),
+            "clv_pct": b.get("clv_pct"),
+            "closing_source": b.get("closing_source"),
         })
     return view
 
@@ -552,6 +557,8 @@ def get_metrics(
         "avg_pct": round(sum(clv_vals) / len(clv_vals), 2) if clv_vals else None,
         "se_pp": clv_se,
         "positive_rate": round(sum(1 for v in clv_vals if v > 0) / len(clv_vals) * 100, 2) if clv_vals else None,
+        "positive_n": sum(1 for v in clv_vals if v > 0),
+        "negative_n": sum(1 for v in clv_vals if v < 0),
         "by_market": {},
     }
     for mk in {str(b.get("market")) for b in clv_rows}:

@@ -87,7 +87,7 @@ These are not improvements — they are documented bugs actively hurting results
 The system optimizes for 1X2 classification accuracy. But money comes from calibrated probabilities in specific market contexts. Accuracy is the wrong metric.
 
 - **Train for calibration, not accuracy**: Custom eval metric = Brier score or ECE instead of log-loss/accuracy. A 50% accurate model with perfect calibration makes more money via Kelly than a 54% accurate model with poor calibration.
-- **Closing Line Value (CLV) as training signal**: Target = `(model_fair_odds / closing_odds) - 1`. `clv_history.json` has per-bet CLV. A model that beats the closing line prints money regardless of accuracy.
+- **Closing Line Value (CLV) as training signal**: Target = `(model_fair_odds / closing_odds) - 1`. Each settled bet in `bet_journal.json` carries its own closing price and CLV (`closing_odds`, `clv_pct`). A model that beats the closing line prints money regardless of accuracy.
 - **Situation-weighted loss**: Weight training samples by situational tag profitability. Derbies, promoted teams, manager changes — these are where ROI lives. `Pool()` sample weights in CatBoost.
 
 ### Tier 2: Unlock Underutilized Market Signals
@@ -96,7 +96,7 @@ The system collects rich market microstructure data but uses it only as multipli
 
 - **Promote odds velocity features to ODDS_META_KEEP**: 14 `line_vel_*` features are excluded despite capturing sharp money direction. Add `line_vel_pin_home/draw/away` and `steam_move_flag` to `ml/config.py:ODDS_META_KEEP`. 15-minute fix, then retrain.
 - **Market microstructure edge modifier**: Replace flat 0.70x-1.15x adjustments with a learned function of (raw_edge, steam_direction, sharp_soft_divergence, odds_consistency, overround, bookmaker_count). A 6% edge with 20 bookmakers and sharps agreeing ≠ 6% edge in a thin market with sharps moving against you.
-- **Bookmaker-specific CLV analysis**: `clv_history.json` records which bookmaker gave best price. Which books systematically offer better CLV per market type? Pure analysis, no model changes.
+- **Bookmaker-specific CLV analysis**: The journal rows record the book each bet was priced at (`bookmaker`) and the sharp book at both ends (`entry_sharp_book`, `closing_source`). Which books systematically offer better CLV per market type? Pure analysis, no model changes.
 
 ### Tier 3: Situation-Specific Models
 

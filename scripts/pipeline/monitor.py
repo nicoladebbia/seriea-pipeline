@@ -10,7 +10,7 @@ Checks:
   2. Odds API key alive? (GET /v4/sports/ — costs 0 requests)
   3. Last successful pipeline run age (from pipeline_state.json)
   4. Last successful odds fetch age (from api_usage.json)
-  5. Pending bets past match time (placed_bets.json entries > 3h old)
+  5. Pending bets past match time (journal entries > 3h past kickoff)
 
 Outputs:
   - data/monitoring/health_status.json  (always written)
@@ -297,8 +297,7 @@ def check_odds_fetch_staleness() -> Dict:
 def check_pending_bets() -> Dict:
     """Check for placed bets whose matches should have finished (>3h past kickoff).
 
-    Uses bet_journal.json (source of truth for bet status) instead of
-    placed_bets.json (which is a CLV tracking log that persists after settlement).
+    Read from bet_journal.json: the one record of a bet and its status.
     """
     # Use journal for actual pending status
     journal = load_json_safe(DATA_DIR / "betting" / "bet_journal.json")

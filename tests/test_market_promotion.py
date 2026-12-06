@@ -765,7 +765,6 @@ def test_the_engine_selects_an_unearned_incumbent_on_paper_and_no_real_path_sees
     monkeypatch.setattr(BU, "UPCOMING", tmp_path)
     monkeypatch.setattr(BU, "run_paper_track", lambda: 0)
     monkeypatch.setattr("scripts.betting.picks.build_picks", lambda *a, **k: None)
-    monkeypatch.setattr("scripts.betting.clv_tracker.record_bet_placement", lambda path: 0)
 
     models = tmp_path / "over_under"
     _ou_meta(models, "2_5", "no_edge")

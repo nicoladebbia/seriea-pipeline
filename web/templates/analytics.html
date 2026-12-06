@@ -238,11 +238,13 @@
     </summary>
     <div class="pipe-section__body">
       <div style="font-size:11px;color:var(--text-tertiary);margin-bottom:var(--space-3);">
-        CLV measures if you got better odds than the closing line. Positive CLV = long-term edge.
+        The price taken against the closing price of the same bet. It includes the gap between the best
+        price on offer and the sharp book at entry, so nearly every bet reads positive: the stake gate
+        reads how the line moved instead (Market record, on the betting page).
       </div>
       <div class="perf-inline-stats">
         <div class="perf-inline-stat">
-          <div class="perf-inline-stat__label">Running CLV</div>
+          <div class="perf-inline-stat__label">Average CLV</div>
           <div class="perf-inline-stat__value" id="clv-running">-</div>
         </div>
         <div class="perf-inline-stat">
@@ -254,6 +256,10 @@
           <div class="perf-inline-stat__value" id="clv-negative" style="color:var(--red);">-</div>
         </div>
       </div>
+      <table class="ds-data-table" style="margin-bottom:var(--space-3);">
+        <thead><tr><th>Market</th><th style="text-align:right;">Closing prices</th><th style="text-align:right;">Average CLV</th></tr></thead>
+        <tbody id="clv-markets"></tbody>
+      </table>
       <div id="clv-bets"></div>
     </div>
   </details>
@@ -277,9 +283,6 @@
     </div>
   </details>
 </div>
-
-<!-- Backtest Baselines -->
-<div id="backtest-section" style="display:none;"></div>
 
 <!-- Bet History -->
 <details id="section-history" class="pipe-section" style="display:none;" open>
@@ -353,15 +356,17 @@ function statCard(label, value, sub, color) {
   </div>`;
 }
 
-function renderSummary(s, clv, bankroll, metrics) {
+function renderSummary(s, bankroll, metrics) {
   const el = document.getElementById('summary');
   const profitColor = s.total_profit >= 0 ? 'var(--green)' : 'var(--red)';
   const roiColor = s.roi >= 0 ? 'var(--green)' : 'var(--red)';
   const record = `${s.wins || 0}W / ${s.losses || 0}L${s.pushes ? ' / ' + s.pushes + 'P' : ''}`;
   const pendingText = s.pending ? `${s.pending} pending` : `${s.total_bets || 0} total`;
-  const clvPct = metrics?.clv?.avg_pct ?? (clv?.running_clv_pct || 0);
-  const clvN = metrics?.clv?.n ?? (clv?.total_bets_tracked || 0);
+  // the journal's own closing prices; no close on file is a dash, not 0.0%
+  const clvPct = metrics?.clv?.avg_pct ?? null;
+  const clvN = metrics?.clv?.n || 0;
   const clvColor = clvPct > 0 ? 'var(--green)' : clvPct < 0 ? 'var(--red)' : 'var(--text-tertiary)';
+  const clvText = clvPct === null ? '-' : (clvPct >= 0 ? '+' : '') + clvPct.toFixed(1) + '%';
   const bal = bankroll?.current_balance || 0;
   const balPnl = bankroll?.net_profit || 0;
   const balColor = balPnl >= 0 ? 'var(--green)' : 'var(--red)';
@@ -370,7 +375,7 @@ function renderSummary(s, clv, bankroll, metrics) {
     statCard('Win Rate', (s.win_rate || 0) + '%', record, s.win_rate >= 50 ? 'var(--green)' : 'var(--amber)') +
     statCard('Total Profit', (s.total_profit >= 0 ? '+' : '-') + '\u20ac' + Math.abs(s.total_profit || 0).toFixed(2), `from \u20ac${(s.total_stake || 0).toFixed(0)} staked`, profitColor) +
     statCard('ROI', (s.roi >= 0 ? '+' : '') + (s.roi || 0) + '%', '', roiColor) +
-    statCard('CLV', (clvPct >= 0 ? '+' : '') + clvPct.toFixed(1) + '%', `${clvN} tracked`, clvColor) +
+    statCard('CLV', clvText, `${clvN} with a closing price`, clvColor) +
     statCard('Bankroll', bal > 0 ? '\u20ac' + bal.toFixed(2) : '-', bal > 0 ? `${balPnl >= 0 ? '+' : ''}\u20ac${balPnl.toFixed(2)}` : '', balColor);
   el.style.display = '';
   renderLedgerTiles(metrics);
@@ -513,45 +518,54 @@ function renderMarketChart(byMarket) {
 }
 
 /* --- CLV Section --- */
-function renderCLV(clv) {
-  if (!clv || !clv.bets) return;
-  const running = clv.running_clv_pct || 0;
-  const color = running > 0 ? 'var(--green)' : running < 0 ? 'var(--red)' : 'var(--text-tertiary)';
+/* Every number is the journal's: ledger.get_metrics().clv for the counts, the
+   timeline rows for the bets, each with its own closing price. A second file
+   (clv_history.json) stood here until 2026-12-05: its closing prices were
+   looked up by club names alone, and the history table joined it the same way. */
+function renderCLV(metrics, timeline) {
+  const clv = (metrics || {}).clv || {};
+  if (!clv.n) return;
+  const avg = clv.avg_pct;
+  const tone = (v) => v > 0 ? 'var(--green)' : v < 0 ? 'var(--red)' : 'var(--text-tertiary)';
+  const pct = (v) => (v >= 0 ? '+' : '') + v.toFixed(1) + '%';
 
-  document.getElementById('clv-running').textContent = (running >= 0 ? '+' : '') + running.toFixed(1) + '%';
-  document.getElementById('clv-running').style.color = color;
-  document.getElementById('clv-positive').textContent = clv.positive_clv_count || 0;
-  document.getElementById('clv-negative').textContent = clv.negative_clv_count || 0;
-
+  document.getElementById('clv-running').textContent = pct(avg) + (clv.se_pp != null ? ` ±${clv.se_pp.toFixed(1)}` : '');
+  document.getElementById('clv-running').style.color = tone(avg);
+  document.getElementById('clv-positive').textContent = clv.positive_n ?? '-';
+  document.getElementById('clv-negative').textContent = clv.negative_n ?? '-';
   const badge = document.getElementById('clv-badge');
-  if (running > 2)      { badge.textContent = 'SHARP';    badge.className = 'perf-badge perf-badge--sharp'; }
-  else if (running > 0) { badge.textContent = 'POSITIVE'; badge.className = 'perf-badge perf-badge--positive'; }
-  else if (running === 0){ badge.textContent = 'NEUTRAL';  badge.className = 'perf-badge perf-badge--neutral'; }
-  else                   { badge.textContent = 'NEGATIVE'; badge.className = 'perf-badge perf-badge--negative'; }
+  badge.textContent = `${clv.n} closing prices`;
+  badge.className = 'perf-badge perf-badge--neutral';
 
-  const betsEl = document.getElementById('clv-bets');
-  // Newest first and capped at 10: the full list is 184 rows, and the ones that
-  // tell you whether the edge is intact right now are the recent ones.
-  const clvRows = (clv.bets || []).slice().reverse();
-  const clvHtml = clvRows.map(b => {
-    const clvPct = b.clv_pct || 0;
-    const clvColor = clvPct > 0 ? 'var(--green)' : clvPct < 0 ? 'var(--red)' : 'var(--text-tertiary)';
-    const badgeClass = b.result === 'won' ? 'perf-badge--won' : b.result === 'lost' ? 'perf-badge--lost' : 'perf-badge--push';
-    const badgeLabel = b.result === 'won' ? 'W' : b.result === 'lost' ? 'L' : 'P';
+  // by market, the most bets first: a market of one bet is one bet
+  const markets = Object.entries(clv.by_market || {}).sort((a, b) => (b[1].n || 0) - (a[1].n || 0) || a[0].localeCompare(b[0]));
+  collapseTo(document.getElementById('clv-markets'), markets.map(([name, g]) => `<tr>
+        <td style="color:var(--text-secondary);">${esc(name)}</td>
+        <td class="mono" style="text-align:right;">${g.n}</td>
+        <td class="mono" style="text-align:right;color:${tone(g.avg_pct)};">${pct(g.avg_pct)}</td>
+      </tr>`), 4, 'markets', 'the 4 with the most bets');
+
+  // Newest first and capped at 10: the ones that tell you whether the price is
+  // still being beaten are the recent ones.
+  const rows = (timeline || []).filter(t => t.clv_pct !== null && t.clv_pct !== undefined).slice().reverse();
+  const clvHtml = rows.map(t => {
+    const badgeClass = t.status === 'won' ? 'perf-badge--won' : t.status === 'lost' ? 'perf-badge--lost' : 'perf-badge--push';
+    const badgeLabel = t.status === 'won' ? 'W' : t.status === 'lost' ? 'L' : 'P';
+    const closing = t.closing_odds ? t.closing_odds.toFixed(2) : '-';
     return `<div class="perf-clv-row">
       <div class="perf-clv-row__left">
         <span class="perf-badge ${badgeClass}">${badgeLabel}</span>
-        <span style="font-size:12px;color:var(--text-primary);">${b.match || '-'}</span>
-        <span style="font-size:10px;color:var(--text-tertiary);">${b.selection || ''}</span>
+        <span style="font-size:12px;color:var(--text-primary);">${esc(t.match || '-')}</span>
+        <span style="font-size:10px;color:var(--text-tertiary);">${esc(t.selection || '')}</span>
       </div>
       <div class="perf-clv-row__right">
-        <span style="color:var(--text-tertiary);">Placed: ${(b.bet_odds || 0).toFixed(2)}</span>
-        <span style="color:var(--text-tertiary);">Closing: ${(b.closing_odds || 0).toFixed(2)}</span>
-        <span style="font-weight:700;font-family:var(--font-mono);color:${clvColor};">${clvPct >= 0 ? '+' : ''}${clvPct.toFixed(1)}%</span>
+        <span style="color:var(--text-tertiary);">Placed: ${(t.odds || 0).toFixed(2)}</span>
+        <span style="color:var(--text-tertiary);">Closing: ${closing}</span>
+        <span style="font-weight:700;font-family:var(--font-mono);color:${tone(t.clv_pct)};">${pct(t.clv_pct)}</span>
       </div>
     </div>`;
   });
-  collapseTo(betsEl, clvHtml, 10, 'CLV rows');
+  collapseTo(document.getElementById('clv-bets'), clvHtml, 10, 'CLV rows');
 
   document.getElementById('section-model-row').style.display = '';
 }
@@ -589,7 +603,7 @@ function renderModelHealth(feedback) {
    the recent numbers that actually say whether the edge is intact. Works on
    DOM nodes rather than HTML strings so it is safe for <tr> children too --
    a nested <tbody> would have been dropped by the parser. */
-function collapseTo(container, rowHtml, n, noun) {
+function collapseTo(container, rowHtml, n, noun, shown) {
   container.innerHTML = rowHtml.join('');
   const total = rowHtml.length;
   if (total <= n) return;
@@ -609,7 +623,7 @@ function collapseTo(container, rowHtml, n, noun) {
   btn.textContent = `Show all ${total} ${noun}`;
   const hint = document.createElement('span');
   hint.className = 'collapse-hint';
-  hint.textContent = `showing ${n} most recent`;
+  hint.textContent = `showing ${shown || `${n} most recent`}`;
 
   let expanded = false;
   btn.addEventListener('click', () => {
@@ -627,13 +641,7 @@ function collapseTo(container, rowHtml, n, noun) {
 }
 
 /* --- History Table --- */
-function renderHistory(timeline, clvBets) {
-  const clvMap = {};
-  (clvBets || []).forEach(b => {
-    const key = (b.match || '') + '_' + (b.selection || '');
-    clvMap[key] = b.clv_pct || 0;
-  });
-
+function renderHistory(timeline) {
   const body = document.getElementById('history-body');
   // Newest first: the timeline arrives oldest-first, so the most recent bet used
   // to be 202 rows down. cumulative_profit stays the running total AS OF that bet.
@@ -644,9 +652,9 @@ function renderHistory(timeline, clvBets) {
     const badgeClass = status === 'won' ? 'perf-badge--won' : status === 'lost' ? 'perf-badge--lost' : status === 'push' ? 'perf-badge--push' : 'perf-badge--neutral';
     const badgeLabel = status.toUpperCase();
 
-    const clvKey = (t.match || '') + '_' + (t.selection || '');
-    const clvPct = clvMap[clvKey];
-    const clvCell = clvPct !== undefined
+    // the row's own closing-line value; a bet with no close on file is a dash
+    const clvPct = t.clv_pct;
+    const clvCell = clvPct !== null && clvPct !== undefined
       ? `<span class="mono" style="color:${clvPct > 0 ? 'var(--green)' : clvPct < 0 ? 'var(--red)' : 'var(--text-tertiary)'};">${clvPct >= 0 ? '+' : ''}${clvPct.toFixed(1)}%</span>`
       : '<span style="color:var(--text-tertiary);">-</span>';
 
@@ -744,61 +752,6 @@ function renderMarketTable(metrics) {
   el.style.display = '';
 }
 
-/* --- Backtest Baselines --- */
-function renderBacktests(backtests) {
-  if (!backtests || !Object.keys(backtests).length) return;
-  const el = document.getElementById('backtest-section');
-  const seasons = Object.entries(backtests).filter(([, v]) => v && Object.keys(v).length);
-  if (!seasons.length) return;
-
-  let html = `<details class="pipe-section" open>
-    <summary><span class="pipe-section__title">Backtest Baselines</span></summary>
-    <div class="pipe-section__body">
-      <div style="font-size:11px;color:var(--text-tertiary);margin-bottom:var(--space-3);">Historical model performance on completed seasons -- use as reference for live performance expectations.</div>
-      <div style="overflow-x:auto;">
-        <table class="ds-data-table">
-          <thead><tr>
-            <th>Market / Model</th>
-            ${seasons.map(([s]) => `<th style="text-align:center;" colspan="2">${s}</th>`).join('')}
-          </tr>
-          <tr>
-            <th></th>
-            ${seasons.map(() => `<th style="text-align:center;font-size:9px;">Acc</th><th style="text-align:center;font-size:9px;">LogLoss</th>`).join('')}
-          </tr></thead>
-          <tbody>`;
-
-  const allKeys = new Set();
-  for (const [, data] of seasons) {
-    for (const key of Object.keys(data)) {
-      if (key !== 'season' && key !== 'matches') allKeys.add(key);
-    }
-  }
-
-  const marketLabels = {
-    '1x2_poisson': '1X2 Poisson', '1x2_classifier': '1X2 Classifier', '1x2_ensemble': '1X2 Ensemble',
-    '1x2_pinnacle': '1X2 Pinnacle', 'over_2_5': 'Over 2.5', 'btts': 'BTTS',
-    'ht_result': 'HT Result', 'cards_over_4_5': 'Cards O4.5', 'corners_over_9_5': 'Corners O9.5'
-  };
-
-  for (const key of allKeys) {
-    html += `<tr>
-      <td style="color:var(--text-secondary);font-weight:500;">${marketLabels[key] || key}</td>`;
-    for (const [, data] of seasons) {
-      const m = data[key] || {};
-      const acc = m.accuracy != null ? (m.accuracy * 100).toFixed(1) : '-';
-      const accColor = m.accuracy >= 0.53 ? 'var(--green)' : m.accuracy >= 0.50 ? 'var(--amber)' : 'var(--text-tertiary)';
-      const ll = m.log_loss != null ? m.log_loss.toFixed(4) : '-';
-      html += `<td class="mono" style="text-align:center;color:${accColor};">${acc}%</td>`;
-      html += `<td class="mono" style="text-align:center;color:var(--text-tertiary);">${ll}</td>`;
-    }
-    html += `</tr>`;
-  }
-
-  html += `</tbody></table></div></div></details>`;
-  el.innerHTML = html;
-  el.style.display = '';
-}
-
 /* --- League Filter --- */
 let _analyticsLeague = 'all';
 function analyticsLeagueFilter(league, btn) {
@@ -822,7 +775,7 @@ async function loadAnalytics() {
 
     const hasHistory = data.timeline && data.timeline.length > 0;
     const hasBankroll = data.bankroll && Object.keys(data.bankroll).length > 0;
-    const hasCLV = data.clv && data.clv.bets && data.clv.bets.length > 0;
+    const hasCLV = ((data.metrics || {}).clv || {}).n > 0;
     const hasFeedback = data.feedback && data.feedback.method_brier_scores;
 
     const currentSettled = data.summary?.settled_bets || 0;
@@ -837,7 +790,7 @@ async function loadAnalytics() {
       return;
     }
 
-    renderSummary(data.summary || {}, data.clv, data.bankroll, data.metrics);
+    renderSummary(data.summary || {}, data.bankroll, data.metrics);
     if (hasBankroll) renderBankroll(data.bankroll);
 
     if (hasHistory) {
@@ -846,20 +799,16 @@ async function loadAnalytics() {
       renderPnLChart(data.timeline);
       if (data.by_confidence && Object.keys(data.by_confidence).length) renderConfChart(data.by_confidence);
       if (data.by_market && Object.keys(data.by_market).length) renderMarketChart(data.by_market);
-      renderHistory(data.timeline, data.clv?.bets);
+      renderHistory(data.timeline);
     }
 
-    if (hasCLV) renderCLV(data.clv);
+    if (hasCLV) renderCLV(data.metrics, data.timeline);
     if (hasFeedback) renderModelHealth(data.feedback);
     if ((hasCLV || hasFeedback) && !hasHistory) {
       document.getElementById('section-model-row').style.display = '';
     }
 
     renderMarketTable(data.metrics);
-
-    if (data.backtests) {
-      renderBacktests(data.backtests);
-    }
 
     if (!hasHistory && !hasCLV && !hasFeedback) {
       document.getElementById('empty').style.display = '';

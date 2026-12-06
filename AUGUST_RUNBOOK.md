@@ -348,7 +348,8 @@ looking for them.
 
 **`odds_tracker` — REBUILT.** Highest value of the five: every caller wraps the
 import in a bare `except`, so its absence is **silent** — no snapshots written,
-and `clv_tracker` (`:217` globs `bookmakers_*.json`, `:296` globs `extra_*.json`)
+and `clv_tracker` (`:217` globs `bookmakers_*.json`, `:296` globs `extra_*.json`;
+deleted 2026-12-05, a bet's close is `clv_capture`'s, read before kickoff)
 loses closing odds. CLV is the only rock-solid edge signal in this repo, so the
 failure mode is "the edge signal quietly dies", not "a job errors".
 
@@ -799,7 +800,7 @@ paper and check).
 - `odds_edge_monitor.py` was deleted on 2026-12-05 (a second pricing engine: see CLAUDE.md).
 - Health monitor: `curl -s localhost:5001/api/data-freshness | python3 -m json.tool`
   → `ok=true`, no CRITICAL.
-- CLV kill-switch needs no activation (in-code), but verify after ~2 weeks:
+- (Deleted 2026-12-05: the kill-switch and `clv_tracker` are gone; a market's money is decided by `market_promotion`.) CLV kill-switch needs no activation (in-code), but verify after ~2 weeks:
   `python3 -c "from scripts.betting.clv_tracker import get_market_clv_gate; print(get_market_clv_gate('O/U 2.5','serie_a'))"`
   — expect a growing n and a sane clv_mean, not a permanently-insufficient 0.
 
@@ -902,7 +903,7 @@ one. On complete data this fold stops being the anchor.
 | Thing | Where | State |
 |---|---|---|
 | 19-market floor engine | scripts/betting/player_predictions.py | live, betting-gated |
-| CLV kill-switch | clv_tracker.get_market_clv_gate + apply_intelligence_filters | live in code |
+| CLV kill-switch | clv_tracker.get_market_clv_gate + apply_intelligence_filters | DELETED 2026-12-05 with `clv_tracker` (date-blind closing prices, never fired; see CLAUDE.md) |
 | T-30 candidate mode | morning/evening plists env var | arms at step 4 reload |
 | Prop auto-settlement | scheduler settlement_check | live at reload |
 | Result-pinned WC sim | scripts/worldcup/ | ~~WC-only~~ DELETED 2026-09-07 (archived to iCloud) |

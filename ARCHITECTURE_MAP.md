@@ -1133,7 +1133,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/betting/bet_journal.py` — grade A · keep
 - **Does:** Canonical bet ledger and single source of truth: records all bets, stores CLV, settles outcomes, and manages model versioning snapshots; exports JSON cache for fast reads.
-- **Talks to:** Imports: config/settings.py; Imported by: auto_settle, benchmark_tracker, betting_unified, clv_capture, clv_tracker, ledger, live_bet_context, parlay_generator, health_check, run_full_pipeline, scheduler, telegram_bot, tests/test_bet_journal, web/{advisor, app}
+- **Talks to:** Imports: config/settings.py; Imported by: auto_settle, benchmark_tracker, betting_unified, clv_capture, ledger, live_bet_context, parlay_generator, health_check, run_full_pipeline, scheduler, telegram_bot, tests/test_bet_journal, web/{advisor, app}
 - **Quality signals:** 1341 LOC; no external imports needed (self-contained); comprehensive atomic I/O with fcntl locking; model versioning via git SHA snapshots; settlement validation to prevent stale commence_time bug (documented in code); used by 15+ importers; production-grade locking
 
 #### 🟢 `scripts/betting/betfair_to_comparison.py` — grade B · keep
@@ -1154,18 +1154,13 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/betting/betting_unified.py` — grade A · keep
 - **Does:** Main unified betting engine: generates bets by blending multiple prediction sources (models, market wisdom), sizes stakes via Kelly fraction, applies bankroll/risk controls, and outputs bet slips.
-- **Talks to:** Imports: config/{leagues, settings}, scripts/betting/{bankroll_loader, bet_journal, clv_tracker, entry_timer, risk_controls}, scripts/pipeline/notify; Imported by: backtest_multimarket, parlay_generator, run_full_pipeline, tests/test_integration
+- **Talks to:** Imports: config/{leagues, settings}, scripts/betting/{bankroll_loader, bet_journal, entry_timer, risk_controls}, scripts/pipeline/notify; Imported by: backtest_multimarket, parlay_generator, run_full_pipeline, tests/test_integration
 - **Quality signals:** ~4,000 LOC; classes BettingConfig (`market_rules`, `band_of`: the one reader of a market's edge band), ValueBet, BetSlip, AccumulatorBet, UnifiedBettingEngine; type-hinted; one enabled market (O/U Over 1.5 / 2.5), a bet judged against its band and the price checks only (the typed situational / day / odds-zone rules were deleted 2026-12-05)
 
 #### 🟢 `scripts/betting/clv_capture.py` — grade B · keep
 - **Does:** Post-placement CLV capture: reads cached odds snapshots after bets are placed, matches bets to closing odds, computes CLV (closing odds vs placement odds), and records to history.
 - **Talks to:** Imports: config/settings.py, scripts/betting/bet_journal.py; Imported by: scripts/pipeline/scheduler.py
 - **Quality signals:** 455 LOC; parses bookmaker snapshots; handles multiple bookmakers (Pinnacle, Betfair, etc.); match fuzzy matching for odd naming; CLI interface with argparse; well-structured capture and append logic
-
-#### 🟢 `scripts/betting/clv_tracker.py` — grade B · keep
-- **Does:** CLV (Closing Line Value) tracking system: aggregates historical CLV per market, computes statistics (mean, std, N), and identifies sharp edges for market-by-market performance analysis.
-- **Talks to:** Imports: config/{leagues, settings}, scripts/betting/bet_journal.py; Imported by: betting_unified.py, run_full_pipeline.py, tests/test_bet_journal
-- **Quality signals:** 758 LOC; comprehensive CLV computation with outlier handling; per-market statistics; used by betting_unified for edge weighting; no major issues but moderate complexity
 
 #### ❓ `scripts/betting/entry_timer.py` — grade B · keep
 - **Does:** Bet entry timing optimizer: analyzes historical odds snapshots to recommend WHEN to place bets (NOW vs WAIT vs AVOID) based on sharp money velocity and divergence patterns.
@@ -1273,7 +1268,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 #### 🟢 `scripts/analysis/clv_analysis.py` — grade A · keep
 - **Does:** Analyzes Closing Line Value (CLV) to determine which bet types beat the closing line, linking CLV data with actual P&L to identify sustained edges vs luck/unluck.
 - **Talks to:** imported_by: scripts/pipeline/scheduler.py; imports: none (uses DATA_DIR/BETTING_DIR constants defined inline)
-- **Quality signals:** Well-designed analysis: load_clv_with_pnl merges clv_history.json with bet_journal.json, analyze_by_market computes per-market CLV + P&L, analyze_trends detects time-based patterns, analyze_by_edge_bucket and analyze_by_selection provide segmented views. Comprehensive output with generate_full_report and print_report. Used by scheduler. Pure function structure, no external dependencies beyond json/logging
+- **Quality signals:** Well-designed analysis: load_clv_with_pnl reads bet_journal.json (each bet carries its own closing price), analyze_by_market computes per-market CLV + P&L, analyze_trends detects time-based patterns, analyze_by_edge_bucket and analyze_by_selection provide segmented views. Comprehensive output with generate_full_report and print_report. Used by scheduler. Pure function structure, no external dependencies beyond json/logging
 
 #### ⚫ `scripts/analysis/data_quality_report.py` — grade B · keep (CLEANUP_PLAN keep-list, 2026-06-01: valid standalone; reconciled 2026-09-06)
 - **Does:** Comprehensive data quality audit: checks parquet row counts, season coverage, null percentages, team name consistency, xG cross-reference (FBref vs Understat), data freshness, and feature performance monitoring.
@@ -1301,12 +1296,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** imports: config/settings.py, ml/config.py (LABEL_MAP), scripts/models/train_unified.py (time_series_split); imported_by: none
 - **Quality signals:** Implements time-series split validation, trains binary classifiers (CatBoostClassifier) for multiple markets (result, home_clean_sheet, away_clean_sheet, home_scores, away_scores, btts, over_2_5, over_1_5). Has BASE_FEATURES list with ~25 features. Code snippet shows train_binary_model and BASE_FEATURES. Fact card: dead_candidate=true, zero importers. Exploratory analysis of high-confidence strategy
 - **Verdict reason:** Dead candidate with zero importers. Exploratory work on high-confidence strategy that was not integrated. Insight (focus on high-confidence predictions) is valuable but should be codified into betting rules or confidence-based filtering in the main pipeline, not left as standalone analysis
-
-#### ⚫ `scripts/analysis/performance_tracker.py` — grade B · keep (CLEANUP_PLAN keep-list, 2026-06-01: valid standalone; reconciled 2026-09-06)
-- **Does:** Analytics and optimization for betting performance: tracks win rate by confidence level, ROI by factor combination, factor performance analysis, backtesting validation, and optimization recommendations.
-- **Talks to:** imports: config/settings.py (DATA_DIR), optional pandas; imported_by: none
-- **Quality signals:** Implements analysis by confidence (analyze_by_confidence), loads bet history and validation data. Builds defaultdict for confidence metrics. Code snippet shows load_bet_history and load_validation_data functions with pandas optional dependency. Fact card: dead_candidate=true, zero importers. The record it would analyse is the ledger's (`scripts/betting/ledger.py`) and the grader's (`feedback_analyzer.py`)
-- **Verdict reason:** Dead candidate with zero importers. The ledger and the grader own these numbers. Duplicate functionality, remove
 
 #### ⚫ `scripts/analysis/player_data_audit.py` — grade B · keep (CLEANUP_PLAN keep-list, 2026-06-01: valid standalone; reconciled 2026-09-06)
 - **Does:** Audits player data coverage across all seasons: reports per-season row counts in player_stats.parquet and understat_players.parquet, raw HTML file counts, registry coverage, and identifies seasons needing scraping.

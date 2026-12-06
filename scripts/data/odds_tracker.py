@@ -11,10 +11,13 @@ from surviving artifacts, NOT from memory of the source:
 What that evidence pins exactly, and what it does not, is documented at each
 constant below. Anything not pinned is marked and flagged in the runbook.
 
-Why this module matters: `clv_tracker` reads `bookmakers_*.json` / `extra_*.json`
-for closing odds. CLV is the only rock-solid edge signal in this repo, and every
-caller here wraps the import in a bare `except`, so a missing module degrades to
-"no snapshots, no CLV" *silently*.
+Who reads the snapshots: `entry_timer` (`bookmakers_*.json`, how a price moved
+before kickoff) and the live monitor (`odds_*.json`, the last pre-kickoff line
+as the in-play baseline). Every caller here wraps the import in a bare `except`,
+so a missing module degrades to "no snapshots" *silently*. A bet's closing price
+is not read from here: `clv_capture` takes it from the odds file before kickoff
+(the settlement-time reader, `clv_tracker`, looked a match up by club names
+alone and was deleted 2026-12-05).
 """
 
 from __future__ import annotations

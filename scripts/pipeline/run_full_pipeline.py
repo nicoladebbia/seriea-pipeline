@@ -27,8 +27,8 @@ this list and the code disagree.
 22    Player prop odds
 23    Betting engine
 24    Bet candidates (morning / evening); the commit is the T-30 run's
-25    Parlays, then CLV tracking
-28    Results, auto-settle and CLV
+25    Parlays
+28    Results and auto-settle (a bet's closing price is the pre-kickoff cycle's)
 29    Feedback analysis (the grader's report)
 
 The T-30 run (`run_pre_kickoff`) has five steps of its own, numbered 1 to 5.
@@ -103,110 +103,17 @@ def _validate_data_gate(name: str, data, min_threshold: int, required: bool = Tr
     return True
 
 
-def _update_placed_bets_log(settlement: dict):
-    """Update the persistent bet log with settlement results."""
-    log_path = DATA_DIR / "betting" / "placed_bets_log.json"
-    if not log_path.exists():
-        return
+def _journal_current_bets(bets: list, generated_at: str):
+    """Mark the journal's pending bets this run no longer selects as superseded
+    and stamp the ones it does as current.
 
-    try:
-        with open(log_path) as f:
-            bet_log = json.load(f)
-    except json.JSONDecodeError as e:
-        log.warning("Corrupt bet log JSON at %s: %s", log_path, e)
-        return
-    except OSError as e:
-        log.warning("Cannot read bet log at %s: %s", log_path, e)
-        return
-
-    # Load history to cross-reference settled bets
-    history_path = DATA_DIR / "betting" / "history.json"
-    settled_keys = set()
-    if history_path.exists():
-        try:
-            with open(history_path) as f:
-                history = json.load(f)
-            hist_list = (history if isinstance(history, list)
-                         else history.get("settled_bets", history.get("bets", [])))
-            for h in hist_list:
-                key = (h.get("match", ""), h.get("market", ""), h.get("selection", ""))
-                settled_keys.add((key, h.get("status", "")))
-        except Exception as e:
-            log.warning(f"Failed to load bet history for settlement: {e}")
-
-    updated = 0
-    for bet in bet_log:
-        if bet.get("status") != "pending":
-            continue
-        key = (bet.get("match", ""), bet.get("market", ""), bet.get("selection", ""))
-        for skey, status in settled_keys:
-            if skey == key and status in ("won", "lost"):
-                bet["status"] = status
-                bet["settled_at"] = now_utc().isoformat()
-                updated += 1
-                break
-
-    if updated > 0:
-        atomic_write_json(log_path, bet_log, indent=2)
-
-
-def _archive_bets(bets: list, generated_at: str):
-    """Archive recommended bets to a persistent log.
-
-    The unified_report.json gets overwritten each pipeline run, so bets
-    must be saved to a durable log for settlement tracking.
-    Appends only new bets (deduped by match+market+selection).
+    The bets themselves are journaled by `save_bet_slip` (with the prices and
+    the sharp entry quote); this is the supersede pass over the same dates.
+    Until 2026-12-05 it also appended every bet to a second log
+    (placed_bets_log.json) that a second settlement pass marked won or lost
+    off the history snapshot: 133 rows, 21 of them "pending" for ever, mixed
+    into the analytics page's counts.
     """
-    archive_path = DATA_DIR / "betting" / "placed_bets_log.json"
-    archive_path.parent.mkdir(parents=True, exist_ok=True)
-
-    existing = []
-    if archive_path.exists():
-        try:
-            with open(archive_path) as f:
-                existing = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            existing = []
-
-    # Index existing bets by key for fast lookup
-    existing_by_key = {}
-    for i, b in enumerate(existing):
-        key = (b.get("match", ""), b.get("market", ""), b.get("selection", ""), b.get("date", ""))
-        existing_by_key[key] = i
-
-    new_count = 0
-    updated_count = 0
-    for bet in bets:
-        key = (bet.get("match", ""), bet.get("market", ""), bet.get("selection", ""), bet.get("date", ""))
-        if key not in existing_by_key:
-            bet_record = {**bet, "recorded_at": generated_at, "status": "pending"}
-            existing.append(bet_record)
-            existing_by_key[key] = len(existing) - 1
-            new_count += 1
-        else:
-            # Update odds/stake if changed (only for pending bets)
-            idx = existing_by_key[key]
-            old = existing[idx]
-            if old.get("status") == "pending":
-                old_odds = old.get("odds", old.get("fair_odds", 0))
-                new_odds = bet.get("odds", bet.get("fair_odds", 0))
-                if old_odds != new_odds:
-                    old["odds"] = new_odds
-                    old["stake"] = bet.get("stake", old.get("stake"))
-                    old["updated_at"] = generated_at
-                    updated_count += 1
-
-    changed = new_count + updated_count
-    if changed > 0:
-        atomic_write_json(archive_path, existing, indent=2)
-        parts = []
-        if new_count:
-            parts.append(f"{new_count} new")
-        if updated_count:
-            parts.append(f"{updated_count} updated")
-        print(f"  Archived {' + '.join(parts)} bets to persistent log ({len(existing)} total)")
-
-    # Also write to unified journal + mark stale bets from previous runs
     try:
         from scripts.betting import ledger as _ledger
         from scripts.betting.bet_journal import _generate_bet_id, _load_journal
@@ -258,9 +165,11 @@ def _archive_bets(bets: list, generated_at: str):
             })
             journal_count += 1
         if journal_count:
-            print(f"  Journal: recorded {journal_count} bets ({stale_count} old marked stale)")
+            print(f"  Journal: {journal_count} bet(s) of this run marked current, "
+                  f"{stale_count} older marked superseded")
     except Exception as e:
-        pass  # Don't break pipeline if journal fails
+        # the run goes on, but a journal that could not be written is said
+        log.error("Journal: the supersede pass failed: %s: %s", type(e).__name__, e, exc_info=True)
 
 
 def banner(text: str):
@@ -1319,7 +1228,7 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     # Snapshot pending bet ids BEFORE the engine runs — the diff after Step 5
     # is exactly the set of bets THIS run committed, and drives the order
     # ticket in Step 5c regardless of which path journaled them
-    # (save_report/save_bet_slip or _archive_bets).
+    # (save_report/save_bet_slip or _journal_current_bets).
     try:
         from scripts.betting.bet_journal import get_pending_bets as _gpb
         _pre_ids = {b.get("bet_id") for b in _gpb(include_superseded=False)}
@@ -1335,7 +1244,7 @@ def run_pre_kickoff(bankroll: float = 1000.0):
         print(f"  Total stake: ${report['summary']['total_stake']:.2f}")
 
         if report.get("bets"):
-            _archive_bets(report["bets"], report.get("generated_at", ""))
+            _journal_current_bets(report["bets"], report.get("generated_at", ""))
     except Exception as e:
         engine_failed = True
         print(f"  Betting engine FAILED: {e}")
@@ -2202,9 +2111,8 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Total stake: ${report['summary']['total_stake']:.2f}")
             print(f"  Potential profit: ${report['summary']['total_potential_profit']:.2f}")
 
-            # Archive bets to persistent log so they survive report overwrites
             if report.get("bets"):
-                _archive_bets(report["bets"], report.get("generated_at", ""))
+                _journal_current_bets(report["bets"], report.get("generated_at", ""))
     except Exception as e:
         print(f"  Advanced engine warning: {e}")
         log.warning(f"Advanced engine error: {e}")
@@ -2234,31 +2142,13 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         log.warning(f"Parlay generator error: {e}")
 
     # =========================================================================
-    # Step 25b: CLV Tracking (Closing Line Value)
+    # Step 28: Fetch Results & Auto-Settle
     # =========================================================================
-    step(25, "CLV Tracking — Recording Placements & Computing CLV")
-    try:
-        from scripts.betting.clv_tracker import get_clv_summary, record_bet_placement, track_clv_from_slip
-        n_recorded = record_bet_placement()
-        if n_recorded:
-            print(f"  Recorded {n_recorded} new bet placements")
-        clv_result = track_clv_from_slip()
-        if clv_result.get("new_tracked", 0) > 0:
-            print(f"  Tracked CLV for {clv_result['new_tracked']} bets")
-        summary = get_clv_summary()
-        if summary["total_tracked"] > 0:
-            print(f"  Running CLV: {summary['running_clv_pct']:+.2f}% "
-                  f"({summary['positive_clv_count']}/{summary['total_tracked']} positive)")
-        else:
-            print(f"  No CLV data yet (will populate after matchday)")
-    except Exception as e:
-        print(f"  CLV tracking warning: {e}")
-        log.warning(f"CLV tracking error: {e}")
-
-    # =========================================================================
-    # Step 28: Fetch Results, Auto-Settle & CLV Tracking
-    # =========================================================================
-    step(28, "Fetching Results, Auto-Settling & CLV Tracking")
+    # A bet's closing price is written once, before kickoff, by clv_capture
+    # (the pre-kickoff cycle). A second writer ran here until 2026-12-05: it
+    # looked every settled bet up in the newest odds snapshot by club names
+    # alone and gave a February bet the price of December's fixture.
+    step(28, "Fetching Results & Auto-Settling")
     try:
         from scripts.data.results_fetcher import fetch_and_settle, get_roi_summary
 
@@ -2268,9 +2158,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
                   f"{settlement['won']}W {settlement['lost']}L")
             print(f"  P&L: {'+'if settlement['profit'] > 0 else ''}${settlement['profit']:.2f}")
             print(f"  Balance: ${settlement['new_balance']:.2f}")
-
-            # Mark settled bets in persistent log too
-            _update_placed_bets_log(settlement)
         else:
             print(f"  No pending bets to settle (matches not yet completed)")
 
@@ -2280,38 +2167,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Lifetime: {roi['total_bets']} bets, "
                   f"ROI: {roi['roi']:+.1f}%, "
                   f"Balance: ${roi['current_balance']:.2f}")
-
-        # Show persistent bet log stats
-        log_path = DATA_DIR / "betting" / "placed_bets_log.json"
-        if log_path.exists():
-            with open(log_path) as f:
-                bet_log = json.load(f)
-            pending = sum(1 for b in bet_log if b.get("status") == "pending")
-            settled = sum(1 for b in bet_log if b.get("status") in ("won", "lost"))
-            if pending > 0 or settled > 0:
-                print(f"  Bet log: {len(bet_log)} total, {pending} pending, {settled} settled")
-
-        # CLV tracking
-        try:
-            from scripts.betting.clv_tracker import get_clv_summary, track_clv_for_settled_bets
-
-            history_path = DATA_DIR / "betting" / "history.json"
-            if history_path.exists():
-                with open(history_path) as f:
-                    history = json.load(f)
-                hist_list = (history if isinstance(history, list)
-                             else history.get("settled_bets", history.get("bets", [])))
-                settled_bets = [
-                    b for b in hist_list
-                    if isinstance(b, dict) and b.get("status") in ("won", "lost")
-                ]
-                if settled_bets:
-                    clv_result = track_clv_for_settled_bets(settled_bets)
-                    if clv_result.get("total_tracked", 0) > 0:
-                        print(f"  CLV: {clv_result['running_clv_pct']:+.2f}% "
-                              f"(positive rate: {clv_result['positive_rate']:.0%})")
-        except Exception as clv_e:
-            log.debug(f"CLV tracking: {clv_e}")
 
     except Exception as e:
         print(f"  Results fetcher warning: {e}")
@@ -2415,7 +2270,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         "data/upcoming/unified_bet_slip.json",
         "data/betting/history.json",
         "data/betting/bankroll.json",
-        "data/betting/clv_history.json",
         "data/upcoming/predictions_archive.json",
         "data/feedback/analysis.json",
     ]
@@ -2429,15 +2283,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  {f} ({size:,} bytes)")
         else:
             print(f"  {f} (not found)")
-
-    print("\n" + "=" * 70)
-    print(" NEXT STEPS")
-    print("=" * 70)
-    print("\n  1. Review the betting recommendations above")
-    print("  2. Compare with bookmaker odds for value")
-    print("  3. Place bets with recommended stakes")
-    print("  4. Track results with: python3 scripts/analysis/performance_tracker.py")
-    print("  5. Run --snapshot-only 3-4x daily for temporal depth")
 
     # Post-pipeline data validation — catch issues before they reach users
     try:

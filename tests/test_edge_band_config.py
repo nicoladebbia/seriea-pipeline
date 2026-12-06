@@ -164,8 +164,6 @@ def test_a_totals_bet_is_not_scaled_by_the_side_the_money_is_on(monkeypatch):
     """Steam and sharp/soft divergence are read off the 1X2 price. A totals
     bet has no side and went through the same branches: any steam move was
     "with" it (x1.15), a sharp lean to either club "disagreed" (x0.70)."""
-    monkeypatch.setattr("scripts.betting.clv_tracker.get_market_clv_gate",
-                        lambda market, league: {"blocked": False, "reason": ""})
     engine = UnifiedBettingEngine()
     bet = _on(engine, SATURDAY)
     before = (bet.stake_pct, bet.stake_amount)

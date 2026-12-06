@@ -159,9 +159,8 @@
 ║  ┌──────────────────────────────────────────────────────────┐                 ║
 ║  │  scripts/betting/betting_unified.py                      │                 ║
 ║  │  picks bets, writes:                                     │                 ║
-║  │    data/betting/history.json (settled)                   │                 ║
-║  │    data/upcoming/bet_history.json (pending)              │                 ║
-║  │    data/bankroll.json                                    │                 ║
+║  │    data/betting/bet_journal.json (THE record of a bet)   │                 ║
+║  │    history.json / bankroll.json: rebuilt from it         │                 ║
 ║  └──────────────────────────────────────────────────────────┘                 ║
 ║                                                                                ║
 ╚════════════════════════════════════════════════════════════════════════════════╝
@@ -5168,69 +5167,25 @@ _**Source of ROI numbers.** All settled bets with profit/loss._
 
 ---
 
-## 9. BETS — pending bet log
+## 9. BETS — the journal is the one record (2026-12-05)
 
-### `data/upcoming/bet_history.json`
+`data/betting/bet_journal.json` holds every real bet with its price, stake, status, profit and its own
+closing price (`closing_odds`, `closing_source`, `clv_pct`, `clv_move_pct`; `entry_sharp_odds` /
+`entry_sharp_book` / `entry_priced_at` for the movement leg). `scripts/betting/clv_capture.py` is the one
+writer of a closing price, before kickoff, and only for the bet's own match (clubs AND day:
+`is_the_bets_fixture`). `history.json` and `bankroll.json` are snapshots `ledger.rebuild_caches()` writes
+from it.
 
-_Pending + unresolved bets._
+Four more files held bets or closing prices until 2026-12-05. None has a writer or a reader now; the last
+copies are under `data/betting/archive/second_bet_stores_removed_20261205/` (and the February originals
+under `data/betting/legacy/`):
 
-- **Format:** JSON  
-- **Size:** 20.2KB  
-- **Modified:** 2026-04-15 20:38  
-- **Type:** list  
-- **Length:** 49  
-
-**Fields (14):**
-
-| # | Field | Type | Filled % | Sample |
-|---|-------|------|----------|--------|
-| 1 | `best_bookmaker` | str | 100.0% | Unibet (NL) |
-| 2 | `best_odds` | float | 100.0% | 3.15 |
-| 3 | `date` | str | 100.0% | 2026-02-22 |
-| 4 | `edge_pct` | float | 100.0% | 18.85 |
-| 5 | `ev_per_unit` | float | 100.0% | 0.2411 |
-| 6 | `id` | str | 100.0% | 2026-02-22_Genoa_vs_Torino_1X2_Draw |
-| 7 | `market` | str | 100.0% | 1X2 |
-| 8 | `match` | str | 100.0% | Genoa vs Torino |
-| 9 | `model_prob` | float | 100.0% | 0.394 |
-| 10 | `placed_at` | str | 100.0% | 2026-02-11T14:59:29.802632 |
-| 11 | `profit` | — | 0.0% | — |
-| 12 | `result` | — | 0.0% | — |
-| 13 | `selection` | str | 100.0% | Draw |
-| 14 | `stake` | float | 100.0% | 28.03 |
-
----
-
-## 9. BETS — CLV tracker
-
-### `data/betting/clv_history.json`
-
-_Closing line value per bet._
-
-- **Format:** JSON  
-- **Size:** 56.4KB  
-- **Modified:** 2026-04-17 12:03  
-- **Type:** dict  
-- **Top-level keys:** 8  
-- **Keys:** `['bets', 'running_clv', 'total_bets_tracked', 'positive_clv_count', 'negative_clv_count', 'updated_at', 'running_clv_pct', 'captures']`  
-
-**Nested `bets` list (175 entries):**
-
-Fields (11):
-
-| # | Field | Type | Filled % | Sample |
-|---|-------|------|----------|--------|
-| 1 | `bet_odds` | float | 100.0% | 3.15 |
-| 2 | `closing_odds` | float | 100.0% | 3.15 |
-| 3 | `clv` | float | 100.0% | 0.0 |
-| 4 | `clv_pct` | float | 100.0% | 0.0 |
-| 5 | `league` | str | 11.4% | serie_a |
-| 6 | `market` | str | 100.0% | 1X2 |
-| 7 | `match` | str | 100.0% | Genoa vs Torino |
-| 8 | `placed_at` | str | 100.0% | 2026-02-11T15:16:51.467280 |
-| 9 | `result` | str | 100.0% | unknown |
-| 10 | `selection` | str | 100.0% | Draw |
-| 11 | `tracked_at` | str | 100.0% | 2026-02-11T15:19:17.136701 |
+| File | What it was | Why it went |
+|---|---|---|
+| `data/betting/placed_bets_log.json` | every bet of every report run, marked won / lost by a second settlement pass | 133 rows, 21 "pending" for ever, counted into the analytics page's totals |
+| `data/betting/placed_bets.json` | placement log for the CLV tracker | last written 2026-09-11; the parlay overlap check still read it |
+| `data/betting/clv_history.json` | per-bet CLV from settlement-time snapshots, plus a capture-event log | closing prices looked up by club names alone (a February bet got December's fixture); fed a kill-switch that never fired |
+| `data/upcoming/bet_history.json` | a hand-run bet list settled by typing W / L | the file had not existed since the rebuild |
 
 ---
 

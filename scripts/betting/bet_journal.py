@@ -18,7 +18,6 @@ Usage:
     python scripts/bet_journal.py settled       # List settled bets
     python scripts/bet_journal.py stats         # P&L summary
     python scripts/bet_journal.py report        # Full weekly report
-    python scripts/bet_journal.py migrate       # One-time migration from legacy
     python scripts/bet_journal.py settle        # Fetch results + auto-settle
 """
 
@@ -27,7 +26,6 @@ import fcntl
 import inspect
 import json
 import logging
-import shutil
 from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
@@ -59,15 +57,6 @@ JOURNAL_PATH = DATA_DIR / "betting" / "bet_journal.json"
 # history.json, risk state and every ROI/drift monitor derive from
 # JOURNAL_PATH only, so paper entries can never contaminate real P&L.
 PAPER_JOURNAL_PATH = DATA_DIR / "betting" / "paper_journal.json"
-
-# Legacy file paths for migration
-LEGACY_FILES = {
-    "placed_bets_log": DATA_DIR / "betting" / "placed_bets_log.json",
-    "placed_bets": DATA_DIR / "betting" / "placed_bets.json",
-    "bet_history": DATA_DIR / "upcoming" / "bet_history.json",
-    "history": DATA_DIR / "betting" / "history.json",
-    "clv_history": DATA_DIR / "betting" / "clv_history.json",
-}
 
 
 # =============================================================================
@@ -520,6 +509,15 @@ def add_bet(bet_data: Dict, journal_path: Path | None = None, *,
                      "league", "odds", "stake"):
             if key in bet_data and bet_data[key] is not None:
                 existing[key] = bet_data[key]
+        # The sharp book's entry price is read off the same snapshot as the
+        # price the bet is re-priced at: the pair is rewritten together, a
+        # blank included (a stale sharp quote beside a fresh price would read
+        # as a line that moved), with the time it was taken. A caller that
+        # does not carry the field leaves the row's own alone.
+        if "entry_sharp_odds" in bet_data:
+            existing["entry_sharp_odds"] = bet_data.get("entry_sharp_odds")
+            existing["entry_sharp_book"] = bet_data.get("entry_sharp_book") or ""
+            existing["entry_priced_at"] = bet_data.get("placed_at") or now_utc().isoformat()
         existing["updated_at"] = now_utc().isoformat()
         log.debug("Updated pending bet %s", bet_id)
     else:
@@ -969,9 +967,10 @@ def update_clv(bet_id: str, closing_odds: float, clv_pct: float = None,
         return False
 
     bet = journal["bets"][bet_id]
-    # `clv_tracker` also writes closing prices, from settlement-time snapshots and
-    # with no book behind them. A tagged price captured before kickoff is strictly
-    # better evidence than an untagged one read after the match, so it stands.
+    # A tagged price captured before kickoff is strictly better evidence than an
+    # untagged one, so it stands. (The untagged writer was `clv_tracker`, which
+    # read settlement-time snapshots by club names alone; deleted 2026-12-05.
+    # `clv_capture` is the one caller left and it always names its source.)
     if bet.get("closing_odds") is not None and bet.get("closing_source") and not closing_source:
         log.debug("Keeping tagged closing price for %s over an untagged rewrite", bet_id)
         return True
@@ -1164,298 +1163,6 @@ def sweep_unverified_fills(bet_ids) -> int:
         _save_journal(journal)
         log.info("Fill sweep: %d bet(s) flagged unverified", flagged)
     return flagged
-
-
-# =============================================================================
-# MIGRATION FROM LEGACY FILES
-# =============================================================================
-
-def migrate_from_legacy() -> Dict:
-    """One-time import from 5 legacy files.
-
-    Reads placed_bets_log.json, placed_bets.json, bet_history.json,
-    history.json, and clv_history.json. Deduplicates by (date, match,
-    market, selection). Merges settlement and CLV data.
-
-    Backs up legacy files to data/betting/legacy/ first.
-    """
-    journal = _load_journal()
-    stats = {"sources_read": 0, "total_imported": 0, "duplicates_merged": 0,
-             "settlements_applied": 0, "clv_applied": 0, "errors": []}
-
-    # Intermediate store: dedup_key -> best record
-    merged: Dict[str, Dict] = {}
-
-    def _dedup_key(date: str, match: str, market: str, selection: str) -> str:
-        return _generate_bet_id(date, match, market, selection)
-
-    def _richness(rec: Dict) -> int:
-        """Count non-None fields — prefer richer records."""
-        return sum(1 for v in rec.values() if v is not None)
-
-    # --- Source 1: placed_bets_log.json (14 records) ---
-    path = LEGACY_FILES["placed_bets_log"]
-    if path.exists():
-        try:
-            with open(path) as f:
-                data = json.load(f)
-            for b in data:
-                key = _dedup_key(b.get("date", ""), b.get("match", ""),
-                                 b.get("market", ""), b.get("selection", ""))
-                rec = {
-                    "match": b.get("match", ""),
-                    "date": b.get("date", ""),
-                    "market": _normalize_market(b.get("market", "")),
-                    "selection": b.get("selection", ""),
-                    "model_prob": b.get("our_probability"),
-                    "edge_pct": b.get("value_pct"),
-                    "odds": b.get("odds"),
-                    "stake": b.get("stake"),
-                    "confidence": b.get("confidence"),
-                    "factors": b.get("factors"),
-                    "placed_at": b.get("recorded_at"),
-                    "status": b.get("status", "pending"),
-                }
-                if key not in merged or _richness(rec) > _richness(merged[key]):
-                    merged[key] = rec
-                else:
-                    stats["duplicates_merged"] += 1
-            stats["sources_read"] += 1
-            log.info("Read %d bets from placed_bets_log.json", len(data))
-        except Exception as e:
-            stats["errors"].append(f"placed_bets_log: {e}")
-
-    # --- Source 2: placed_bets.json (37 records) ---
-    path = LEGACY_FILES["placed_bets"]
-    if path.exists():
-        try:
-            with open(path) as f:
-                data = json.load(f)
-            bets_list = data.get("bets", []) if isinstance(data, dict) else data
-            for b in bets_list:
-                key = _dedup_key(b.get("date", ""), b.get("match", ""),
-                                 b.get("market", ""), b.get("selection", ""))
-                rec = {
-                    "match": b.get("match", ""),
-                    "date": b.get("date", ""),
-                    "market": _normalize_market(b.get("market", "")),
-                    "selection": b.get("selection", ""),
-                    "model_prob": b.get("model_prob"),
-                    "sharp_implied_prob": b.get("sharp_implied_prob"),
-                    "edge_pct": b.get("edge_pct"),
-                    "odds": b.get("best_odds"),
-                    "bookmaker": b.get("best_bookmaker"),
-                    "avg_odds": b.get("avg_odds"),
-                    "pinnacle_odds": b.get("pinnacle_odds"),
-                    "stake": b.get("stake_amount"),
-                    "placed_at": b.get("placed_at"),
-                    "status": "pending",
-                }
-                if key not in merged or _richness(rec) > _richness(merged[key]):
-                    old = merged.get(key)
-                    merged[key] = rec
-                    # Preserve fields from previous source that this one lacks
-                    if old:
-                        stats["duplicates_merged"] += 1
-                        for k in ("confidence", "factors"):
-                            if rec.get(k) is None and old.get(k) is not None:
-                                rec[k] = old[k]
-                else:
-                    # Keep richer existing, but overlay any new fields
-                    existing = merged[key]
-                    for k, v in rec.items():
-                        if v is not None and existing.get(k) is None:
-                            existing[k] = v
-                    stats["duplicates_merged"] += 1
-            stats["sources_read"] += 1
-            log.info("Read %d bets from placed_bets.json", len(bets_list))
-        except Exception as e:
-            stats["errors"].append(f"placed_bets: {e}")
-
-    # --- Source 3: bet_history.json (37 records, in data/upcoming/) ---
-    path = LEGACY_FILES["bet_history"]
-    if path.exists():
-        try:
-            with open(path) as f:
-                data = json.load(f)
-            bets_list = data if isinstance(data, list) else data.get("bets", [])
-            for b in bets_list:
-                key = _dedup_key(b.get("date", ""), b.get("match", ""),
-                                 b.get("market", ""), b.get("selection", ""))
-                rec = {
-                    "match": b.get("match", ""),
-                    "date": b.get("date", ""),
-                    "market": _normalize_market(b.get("market", "")),
-                    "selection": b.get("selection", ""),
-                    "model_prob": b.get("model_prob"),
-                    "edge_pct": b.get("edge_pct"),
-                    "odds": b.get("best_odds"),
-                    "bookmaker": b.get("best_bookmaker"),
-                    "stake": b.get("stake"),
-                    "placed_at": b.get("placed_at"),
-                    "status": "pending",
-                }
-                if key not in merged or _richness(rec) > _richness(merged[key]):
-                    old = merged.get(key)
-                    merged[key] = rec
-                    if old:
-                        stats["duplicates_merged"] += 1
-                        for k in ("confidence", "factors", "avg_odds",
-                                   "pinnacle_odds", "sharp_implied_prob", "bookmaker"):
-                            if rec.get(k) is None and old.get(k) is not None:
-                                rec[k] = old[k]
-                else:
-                    existing = merged[key]
-                    for k, v in rec.items():
-                        if v is not None and existing.get(k) is None:
-                            existing[k] = v
-                    stats["duplicates_merged"] += 1
-            stats["sources_read"] += 1
-            log.info("Read %d bets from bet_history.json", len(bets_list))
-        except Exception as e:
-            stats["errors"].append(f"bet_history: {e}")
-
-    # --- Source 4: history.json (3 settled records) ---
-    path = LEGACY_FILES["history"]
-    if path.exists():
-        try:
-            with open(path) as f:
-                data = json.load(f)
-            for b in data:
-                key = _dedup_key(b.get("date", ""), b.get("match", ""),
-                                 b.get("market", ""), b.get("selection", ""))
-                if key in merged:
-                    rec = merged[key]
-                    rec["status"] = b.get("status", rec.get("status", "pending"))
-                    rec["profit"] = b.get("profit")
-                    rec["result_score"] = b.get("result")
-                    rec["settled_at"] = b.get("settled_at")
-                    if rec.get("odds") is None:
-                        rec["odds"] = b.get("odds")
-                    if rec.get("stake") is None:
-                        rec["stake"] = b.get("stake")
-                    stats["settlements_applied"] += 1
-                else:
-                    # Bet only in history — add it
-                    merged[key] = {
-                        "match": b.get("match", ""),
-                        "date": b.get("date", ""),
-                        "market": _normalize_market(b.get("market", "")),
-                        "selection": b.get("selection", ""),
-                        "odds": b.get("odds"),
-                        "stake": b.get("stake"),
-                        "status": b.get("status", "lost"),
-                        "profit": b.get("profit"),
-                        "result_score": b.get("result"),
-                        "settled_at": b.get("settled_at"),
-                    }
-                    stats["settlements_applied"] += 1
-            stats["sources_read"] += 1
-            log.info("Read %d settlements from history.json", len(data))
-        except Exception as e:
-            stats["errors"].append(f"history: {e}")
-
-    # --- Source 5: clv_history.json (11 records) ---
-    path = LEGACY_FILES["clv_history"]
-    if path.exists():
-        try:
-            with open(path) as f:
-                data = json.load(f)
-            clv_bets = data.get("bets", []) if isinstance(data, dict) else data
-            for b in clv_bets:
-                # CLV records don't have date — match by (match, market, selection)
-                # Try all keys to find matching bet
-                found = False
-                for key, rec in merged.items():
-                    if (rec.get("match") == b.get("match") and
-                            rec.get("selection") == b.get("selection") and
-                            _normalize_market(rec.get("market", "")).upper() ==
-                            _normalize_market(b.get("market", "")).upper()):
-                        rec["closing_odds"] = b.get("closing_odds")
-                        rec["clv_pct"] = b.get("clv_pct")
-                        stats["clv_applied"] += 1
-                        found = True
-                        break
-                if not found:
-                    log.debug("CLV record unmatched: %s %s %s",
-                              b.get("match"), b.get("market"), b.get("selection"))
-            stats["sources_read"] += 1
-            log.info("Applied %d CLV records from clv_history.json",
-                     stats["clv_applied"])
-        except Exception as e:
-            stats["errors"].append(f"clv_history: {e}")
-
-    # Write all merged bets to journal
-    for key, rec in merged.items():
-        bet_id = key
-        # Don't overwrite already-settled journal bets
-        if bet_id in journal["bets"] and \
-                journal["bets"][bet_id].get("status") != "pending":
-            continue
-
-        entry = {
-            "bet_id": bet_id,
-            "match": rec.get("match", ""),
-            "date": rec.get("date", ""),
-            "market": rec.get("market", ""),
-            "selection": rec.get("selection", ""),
-            "model_prob": rec.get("model_prob"),
-            "sharp_implied_prob": rec.get("sharp_implied_prob"),
-            "edge_pct": rec.get("edge_pct"),
-            "odds": rec.get("odds"),
-            "bookmaker": rec.get("bookmaker"),
-            "avg_odds": rec.get("avg_odds"),
-            "pinnacle_odds": rec.get("pinnacle_odds"),
-            "stake": rec.get("stake"),
-            "confidence": rec.get("confidence"),
-            "factors": rec.get("factors"),
-            "status": rec.get("status", "pending"),
-            "result_score": rec.get("result_score"),
-            "profit": rec.get("profit"),
-            "closing_odds": rec.get("closing_odds"),
-            "clv_pct": rec.get("clv_pct"),
-            "placed_at": rec.get("placed_at"),
-            "settled_at": rec.get("settled_at"),
-        }
-        journal["bets"][bet_id] = entry
-
-    stats["total_imported"] = len(journal["bets"])
-
-    # Backup legacy files
-    _backup_legacy_files()
-
-    _save_journal(journal)
-    return stats
-
-
-def _normalize_market(market: str) -> str:
-    """Normalize market names across legacy sources.
-
-    Legacy sources use: 'h2h', '1X2', 'totals', 'O/U 2.5', 'spreads', etc.
-    Normalize to consistent format.
-    """
-    m = market.strip()
-    m_upper = m.upper()
-    if m_upper in ("H2H", "1X2", "MONEYLINE"):
-        return "1X2"
-    if m_upper in ("TOTALS", "OU", "OVER/UNDER") or m_upper.startswith("O/U"):
-        return m if m_upper.startswith("O/U") else "O/U 2.5"
-    if m_upper in ("SPREADS", "HANDICAP", "AH"):
-        return "spreads"
-    return m
-
-
-def _backup_legacy_files():
-    """Copy legacy files to data/betting/legacy/ for safety."""
-    backup_dir = DATA_DIR / "betting" / "legacy"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-
-    for name, path in LEGACY_FILES.items():
-        if path.exists():
-            dest = backup_dir / path.name
-            if not dest.exists():
-                shutil.copy2(path, dest)
-                log.info("Backed up %s to %s", path.name, dest)
 
 
 # =============================================================================
@@ -1657,8 +1364,7 @@ def main():
 
     parser = argparse.ArgumentParser(description="Bet Journal")
     parser.add_argument("command", nargs="?", default="stats",
-                        choices=["pending", "settled", "stats", "report",
-                                 "migrate", "settle"],
+                        choices=["pending", "settled", "stats", "report", "settle"],
                         help="Command to run")
     parser.add_argument("--days", type=int, default=7,
                         help="Days for report period (default: 7)")
@@ -1691,26 +1397,6 @@ def main():
 
     elif args.command == "report":
         print(generate_report(days=args.days))
-
-    elif args.command == "migrate":
-        print("\nMigrating from legacy files...")
-        result = migrate_from_legacy()
-        print(f"\nMigration complete:")
-        print(f"  Sources read:       {result['sources_read']}")
-        print(f"  Total imported:     {result['total_imported']}")
-        print(f"  Duplicates merged:  {result['duplicates_merged']}")
-        print(f"  Settlements applied: {result['settlements_applied']}")
-        print(f"  CLV records applied: {result['clv_applied']}")
-        if result["errors"]:
-            print(f"  Errors: {result['errors']}")
-        print(f"\nJournal saved to: {JOURNAL_PATH}")
-
-        # Show quick stats
-        stats = get_journal_stats()
-        print(f"\nPost-migration stats:")
-        print(f"  Total bets: {stats['total_bets']} "
-              f"({stats['pending']} pending, {stats['settled']} settled)")
-        print(f"  P&L: ${stats['total_profit']:+,.2f} | ROI: {stats['roi_pct']:+.2f}%")
 
     elif args.command == "settle":
         print("\nFetching results and settling bets...")

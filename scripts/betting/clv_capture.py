@@ -18,6 +18,10 @@ quote — the close. Once kickoff has passed the stored price is frozen; a bet
 that was never captured before kickoff still takes a post-match price as a
 last-resort proxy.
 
+This is the ONE writer of a bet's closing price. A price is a bet's close only
+when it is for the bet's own match: the clubs AND the day (`is_the_bets_fixture`).
+The clubs alone are a fixture that comes round every season.
+
 API Cost: 3 credits on the full Odds API profile (the odds snapshot: h2h,
 totals, spreads); none with --from-cache, and none on the lean profile, where
 the closing capture has already saved the prices this reads from disk.
@@ -36,7 +40,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from config.settings import DATA_DIR, atomic_write_json
+from config.settings import DATA_DIR
 from scripts.utils.match_timing import now_utc, to_utc
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -207,6 +211,34 @@ def _match_entry(bet: Dict, odds_data: Dict) -> Dict | None:
         if len(parts) == 2:
             entry = odds_data.get(f"{parts[1]} vs {parts[0]}")
     return entry or None
+
+
+# The journal dates a match by its calendar day, the feed by a UTC instant: a
+# 20:45 kickoff in Rome and its UTC stamp are the same day, a late kickoff on
+# another continent's clock is the next one. One day either way; the same two
+# clubs at the same ground meet again a year later, not a day later.
+FIXTURE_DAY_TOLERANCE = 1
+
+
+def is_the_bets_fixture(bet: Dict, entry: Dict) -> bool:
+    """True only when this odds entry is provably the match the bet is on.
+
+    The odds files are keyed "Home vs Away" and so was every lookup: on
+    2026-12-05 a bet on Genoa v Torino of 22 February was given the price of
+    Genoa v Torino of 6 December as its close, and rewritten at every cycle
+    since the fixture was "still ahead". An entry that does not say when it
+    kicks off, or a bet with no match day, cannot be shown to be the same
+    match (fail closed: no close is better than another match's).
+    """
+    kickoff = to_utc((entry or {}).get("commence_time"))
+    day = str(bet.get("date") or "")[:10]
+    if kickoff is None or not day:
+        return False
+    try:
+        bet_day = datetime.strptime(day, "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    return abs((kickoff.date() - bet_day).days) <= FIXTURE_DAY_TOLERANCE
 
 
 def _is_pre_kickoff(entry: Dict) -> bool:
@@ -453,7 +485,8 @@ def _snapshot_note(bet: Dict, entry: Dict, source: str) -> str | None:
     market = _SOURCE_MARKET.get(source.split(".", 1)[0])
     from_extras = market is not None and market in (entry.get(EXTRAS_MARKETS) or ())
     read_at = to_utc(entry.get(ALT_SNAPSHOT_AT) if from_extras else entry.get(SNAPSHOT_AT))
-    placed_at = to_utc(bet.get("placed_at"))
+    # a bet re-priced after it was journaled has its entry at the re-pricing
+    placed_at = to_utc(bet.get("entry_priced_at") or bet.get("placed_at"))
     if read_at is None or placed_at is None:
         return UNDATED_SNAPSHOT_NOTE
     return ENTRY_SNAPSHOT_NOTE if read_at <= placed_at else None
@@ -502,12 +535,20 @@ def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
     captured = 0
     skipped = 0
     no_match = 0
+    other_fixture = 0
     entry_snapshot = 0
     undated = 0
 
     for bet in pending:
         bet_id = bet.get("bet_id", "?")
         bet_odds = bet.get("odds", 0)
+
+        entry = _match_entry(bet, odds_data)
+        if entry is not None and not is_the_bets_fixture(bet, entry):
+            # the same two clubs on another day (last season's bet, still
+            # listed as superseded), or an entry nobody can date
+            other_fixture += 1
+            continue
 
         result = _match_bet_to_odds(bet, odds_data)
         if result is None:
@@ -525,13 +566,17 @@ def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
         # the T-30 bets the design wants. So: overwrite while kickoff is still
         # ahead, and freeze the stored price once it has passed.
         if bet.get("closing_odds") is not None and not _is_pre_kickoff(
-            _match_entry(bet, odds_data) or {}
+            entry or {}
         ):
             skipped += 1
             continue
 
         closing_odds, source = result
-        note = _snapshot_note(bet, _match_entry(bet, odds_data) or {}, source)
+        if not closing_odds or closing_odds <= 1.0:
+            # not a price: there is no CLV to derive, and 0.0 would be a measurement
+            no_match += 1
+            continue
+        note = _snapshot_note(bet, entry or {}, source)
         if note:
             # The T-30 run reads its own capture back: this price is the bet's
             # ENTRY. It is stored, so the row freezes at kickoff like any other
@@ -545,7 +590,7 @@ def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
                 entry_snapshot += 1
             else:
                 undated += 1
-        clv_pct = round(((bet_odds / closing_odds) - 1.0) * 100, 2) if closing_odds > 1.0 else 0.0
+        clv_pct = round(((bet_odds / closing_odds) - 1.0) * 100, 2)
 
         if dry_run:
             log.info("DRY RUN: %s | %s %s | bet=%.2f close=%.2f CLV=%+.1f%% [%s]",
@@ -559,14 +604,11 @@ def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
 
         captured += 1
 
-    # Save CLV history
-    if captured > 0 and not dry_run:
-        _append_clv_history(captured, pending)
-
     summary = {
         "captured": captured,
         "skipped": skipped,
         "no_match": no_match,
+        "other_fixture": other_fixture,  # priced, but for another meeting of the same clubs
         "entry_snapshot": entry_snapshot,  # of `captured`: entry prices, not closes
         "undated": undated,  # of `captured`: prices that cannot say when they were read
         "total_pending": len(pending),
@@ -575,36 +617,10 @@ def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
     }
 
     log.info("CLV capture: %d captured (%d of them the bet's own entry snapshot, awaiting the closing "
-             "capture; %d undated), %d frozen (kickoff passed), %d no match",
-             captured, entry_snapshot, undated, skipped, no_match)
+             "capture; %d undated), %d frozen (kickoff passed), %d no match, %d priced for another "
+             "meeting of the same clubs",
+             captured, entry_snapshot, undated, skipped, no_match, other_fixture)
     return summary
-
-
-def _append_clv_history(n_captured: int, bets: List[Dict]):
-    """Append CLV capture event to history for tracking over time."""
-    history_path = DATA_DIR / "betting" / "clv_history.json"
-
-    history = {"captures": [], "bets": []}
-    if history_path.exists():
-        try:
-            with open(history_path) as f:
-                existing = json.load(f)
-            if isinstance(existing, dict):
-                history = existing
-                if "captures" not in history:
-                    history["captures"] = []
-            elif isinstance(existing, list):
-                history["captures"] = existing
-        except Exception:
-            pass
-
-    history["captures"].append({
-        "timestamp": now_utc().isoformat(),
-        "captured": n_captured,
-        "bets_count": len(bets),
-    })
-
-    atomic_write_json(history_path, history, indent=2)
 
 
 # =============================================================================

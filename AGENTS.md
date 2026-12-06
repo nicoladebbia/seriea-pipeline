@@ -366,7 +366,7 @@ football-data.org free tier carries no lineup field; API-Football free plan refu
 | Fair-odds ledger (retired 2026-12-05) | `data/betting/fair_odds_ledger.json` | no writer and no reader: it fed a 5-point home-win correction that was never measured; predictions are graded from the archive by `feedback_analyzer` |
 | Real journal | `data/betting/bet_journal.json` | §3 schema |
 | Paper journals | `data/betting/paper_journal.json` (gated leagues), `picks_journal.json`, `inplay_journal.json` | same schema + `extra` |
-| CLV history | `data/betting/clv_history.json` | per settled bet: bet_odds, closing_odds, clv, market, placed_at |
+| Closing prices | on each journal row (`closing_odds`, `closing_source`, `clv_pct`, `clv_move_pct`) | written before kickoff by `clv_capture`, for the bet's own match only; `clv_history.json` and the settlement-time `clv_tracker` are retired (2026-12-05) |
 | Lineup archive | `data/lineup_history/predictions_*.json` | every predicted-XI run |
 | Models | `data/models/universal/*.cbm`, `over_under/*.cbm`, `walkforward/`, `goal_process/profile.json` | metadata/backtest JSONs withheld |
 | Fixture calendar | `data/external/sofascore/fixtures_<season>*.json` | list of Sofascore event dicts: `startTimestamp` (epoch UTC), `homeTeam.name`, `status.type` |

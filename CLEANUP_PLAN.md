@@ -35,7 +35,6 @@ Zero importers, but valid standalone backfills/diagnostics/scrapers. Project rul
 - `scripts/analysis/data_quality_report.py`
 - `scripts/analysis/feature_importance_analysis.py`
 - `scripts/analysis/high_confidence_analyzer.py`
-- `scripts/analysis/performance_tracker.py`
 - `scripts/analysis/player_data_audit.py`
 - `scripts/analysis/train_draw_specialist.py`
 - `scripts/analysis/validate_player_backfill.py`

@@ -347,6 +347,111 @@ def test_the_analytics_market_table_is_the_ledgers_record_and_adds_up_to_its_tot
     assert "5 settled / \u20ac55 staked" in run.stdout
 
 
+def _journal_of(tmp_path, monkeypatch, bets: list[dict]):
+    """A journal of these rows as the ledger and the page's endpoint read it."""
+    import web.app as app_module
+    from scripts.betting import ledger
+
+    rows = {}
+    for i, bet in enumerate(bets):
+        bet_id = f"{bet['date']}_{bet['match'].replace(' ', '_')}_{i}"
+        rows[bet_id] = {"bet_id": bet_id, "league": "serie_a", "settled_at": f"{bet['date']}T22:00:00+00:00",
+                        "closing_odds": None, "clv_pct": None, **bet}
+    path = tmp_path / "bet_journal.json"
+    path.write_text(json.dumps({"metadata": {"initial_bankroll": 1000.0}, "bets": rows}))
+    monkeypatch.setattr(ledger, "JOURNAL_PATH", path)
+    monkeypatch.setitem(app_module._LEDGER_METRICS_CACHE, "payload", None)
+    return path
+
+
+_ANALYTICS_BETS = [
+    {"match": "Genoa vs Torino", "date": "2026-02-22", "market": "O/U 1.5", "selection": "Over 1.5", "odds": 1.40,
+     "stake": 10.0, "status": "won", "profit": 4.0, "closing_odds": 1.36, "clv_pct": 2.94},
+    {"match": "Inter vs Milan", "date": "2026-03-08", "market": "O/U 2.5", "selection": "Over 2.5", "odds": 2.00,
+     "stake": 10.0, "status": "lost", "profit": -10.0, "closing_odds": 2.10, "clv_pct": -4.76},
+    # the same fixture and selection a season on, with no close of its own
+    {"match": "Genoa vs Torino", "date": "2026-12-06", "market": "O/U 1.5", "selection": "Over 1.5", "odds": 1.45,
+     "stake": 10.0, "status": "won", "profit": 4.5},
+    {"match": "Roma vs <b>Lazio</b>", "date": "2026-12-07", "market": "O/U 2.5", "selection": "Over 2.5", "odds": 1.90,
+     "stake": 10.0, "status": "voided", "profit": 0.0},
+    {"match": "Napoli vs Lecce", "date": "2026-12-13", "market": "O/U 1.5", "selection": "Over 1.5", "odds": 1.30,
+     "stake": 12.5, "status": "pending", "profit": None, "settled_at": None},
+]
+
+
+def test_the_analytics_endpoint_counts_what_the_journal_holds_and_nothing_else(tmp_path, monkeypatch):
+    """Its rows were the journal's settled bets plus a second bet log (133 rows,
+    21 "pending" for ever, counted into "total" and "pending"), and its CLV a
+    third file. Every count is the ledger's and every row carries its own close."""
+    import web.app as app_module
+
+    _journal_of(tmp_path, monkeypatch, _ANALYTICS_BETS)
+    monkeypatch.setattr(app_module, "BETTING_DIR", tmp_path)
+    # the second stores, were anybody still to read them
+    (tmp_path / "placed_bets_log.json").write_text(json.dumps(
+        [{"match": "Old vs Log", "date": "2026-04-01", "selection": "Home", "status": "pending", "stake": 99.0}]))
+    (tmp_path / "clv_history.json").write_text(json.dumps(
+        {"bets": [{"match": "Genoa vs Torino", "selection": "Over 1.5", "clv_pct": 64.47}], "running_clv_pct": 64.47}))
+
+    with W.app.test_client() as client:
+        data = client.get("/api/analytics").get_json()
+        csv_text = client.get("/api/analytics/export").get_data(as_text=True)
+
+    assert "clv" not in data and "all_bets" not in data and "backtests" not in data
+    summary = data["summary"]
+    assert (summary["settled_bets"], summary["pending"], summary["total_bets"]) == (4, 1, 5)
+    assert summary["pending_stake"] == 12.5
+    # a void is in the record and in no breakdown; the pending bet is in neither
+    assert [(t["date"], t["status"]) for t in data["timeline"]] == [
+        ("2026-02-22", "won"), ("2026-03-08", "lost"), ("2026-12-06", "won")]
+    assert [t["cumulative_profit"] for t in data["timeline"]] == [4.0, -6.0, -1.5]
+    # this season's bet has no close: it does not take last season's
+    assert [(t["closing_odds"], t["clv_pct"]) for t in data["timeline"]] == [(1.36, 2.94), (2.10, -4.76), (None, None)]
+    assert data["by_market"]["O/U 1.5"] == {"bets": 2, "wins": 2, "losses": 0, "pushes": 0, "stake": 20.0, "profit": 8.5}
+    clv = data["metrics"]["clv"]
+    assert (clv["n"], clv["positive_n"], clv["negative_n"]) == (2, 1, 1)
+    assert "Old vs Log" not in csv_text and csv_text.count("\n") == 5  # header + the four settled rows
+    assert "2026-12-06,Genoa vs Torino,O/U 1.5,Over 1.5,1.45,10.0,4.5,won,,," in csv_text
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
+def test_the_analytics_clv_card_and_history_draw_each_bets_own_close(tmp_path, monkeypatch):
+    """The history table joined CLV on "match_selection": a bet took the value
+    of any other bet on the same clubs. Run in node on the endpoint's payload."""
+    _journal_of(tmp_path, monkeypatch, _ANALYTICS_BETS)
+    with W.app.test_client() as client:
+        data = client.get("/api/analytics").get_json()
+        html = client.get("/analytics").get_data(as_text=True)
+    script = "\n".join(block["body"] for block in _inline_scripts(html))
+    assert "renderBacktests" not in script and "data.clv" not in script and "clvMap" not in script
+    program = "\n".join([
+        "const els = {};",
+        "const document = { getElementById: (id) => (els[id] = els[id] || { innerHTML: '', textContent: '', style: {}, className: '' }) };",
+        # the page's list helper: all rows, no "show more" button
+        "function collapseTo(container, rowHtml) { container.innerHTML = rowHtml.join(''); }",
+        _function_source(script, "esc"),
+        _function_source(script, "renderCLV"),
+        _function_source(script, "renderHistory"),
+        f"const data = {json.dumps(data)};",
+        "renderCLV(data.metrics, data.timeline); renderHistory(data.timeline);",
+        "process.stdout.write(JSON.stringify(Object.fromEntries(Object.entries(els).map(([k, v]) => [k, v.innerHTML || v.textContent]))));",
+    ])
+    path = tmp_path / "clv_card.js"
+    path.write_text(program)
+    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    drawn = json.loads(run.stdout)
+
+    assert drawn["clv-badge"] == "2 closing prices"
+    assert drawn["clv-running"].startswith("-0.9%") and (drawn["clv-positive"], drawn["clv-negative"]) == (1, 1)
+    text = lambda html: [re.sub(r"<[^>]+>", "", c).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", html, re.S)]  # noqa: E731
+    assert text(drawn["clv-markets"]) == ["O/U 1.5", "1", "+2.9%", "O/U 2.5", "1", "-4.8%"]
+    # the card lists the two bets with a close, newest first; the third has none
+    assert re.findall(r"Closing: ([\d.\-]+)", drawn["clv-bets"]) == ["2.10", "1.36"]
+    history = [text(row) for row in re.findall(r"<tr>(.*?)</tr>", drawn["history-body"], re.S)]
+    assert [(row[0], row[7]) for row in history] == [("2026-12-06", "-"), ("2026-03-08", "-4.8%"), ("2026-02-22", "+2.9%")]
+
+
 def _system_payload(tmp_path, monkeypatch, *, gate=None, monitor=None, state=None):
     """/api/system with the three files it reports on redirected to tmp_path."""
     from scripts.pipeline import pipeline_state

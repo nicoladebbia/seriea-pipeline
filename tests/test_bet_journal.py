@@ -11,7 +11,6 @@ from scripts.betting.bet_journal import (
     JOURNAL_PATH,
     _generate_bet_id,
     _load_journal,
-    _normalize_market,
     _save_journal,
     add_bet,
     get_journal_stats,
@@ -100,26 +99,6 @@ class TestBetIdGeneration:
         id1 = _generate_bet_id("2026-02-15", "Inter vs Milan", "1X2", "draw")
         id2 = _generate_bet_id("2026-02-15", "Inter vs Milan", "1X2", "DRAW")
         assert id1 == id2
-
-
-# =============================================================================
-# UNIT TESTS: market normalization
-# =============================================================================
-
-class TestMarketNormalization:
-    def test_h2h_to_1x2(self):
-        assert _normalize_market("h2h") == "1X2"
-        assert _normalize_market("1X2") == "1X2"
-
-    def test_totals_to_ou(self):
-        assert _normalize_market("totals") == "O/U 2.5"
-
-    def test_ou_preserved(self):
-        assert _normalize_market("O/U 2.5") == "O/U 2.5"
-
-    def test_spreads(self):
-        assert _normalize_market("spreads") == "spreads"
-        assert _normalize_market("handicap") == "spreads"
 
 
 # =============================================================================
@@ -379,42 +358,6 @@ class TestJournalIO:
         assert journal["bets"] == {}
 
 
-# =============================================================================
-# CLV COMPUTATION TESTS
-# =============================================================================
-
-class TestCLVComputation:
-    def test_compute_clv_positive(self):
-        """Bet at 3.50, closes at 3.30 → positive CLV (we beat the market)."""
-        from scripts.betting.clv_tracker import compute_clv
-        clv = compute_clv(3.50, 3.30)
-        assert clv > 0
-        assert abs(clv - 0.0606) < 0.001
-
-    def test_compute_clv_negative(self):
-        """Bet at 3.50, closes at 3.70 → negative CLV (market moved against us)."""
-        from scripts.betting.clv_tracker import compute_clv
-        clv = compute_clv(3.50, 3.70)
-        assert clv < 0
-
-    def test_compute_clv_dc_positive(self):
-        """DC bet at 1.39, closes at 1.29 → positive CLV."""
-        from scripts.betting.clv_tracker import compute_clv
-        clv = compute_clv(1.39, 1.29)
-        assert clv > 0
-        assert abs(clv - 0.0775) < 0.001
-
-    def test_compute_clv_zero(self):
-        from scripts.betting.clv_tracker import compute_clv
-        clv = compute_clv(3.0, 3.0)
-        assert clv == 0.0
-
-    def test_compute_clv_invalid_odds(self):
-        from scripts.betting.clv_tracker import compute_clv
-        assert compute_clv(0.5, 3.0) == 0.0
-        assert compute_clv(3.0, 0.5) == 0.0
-
-
 def test_last_seasons_settled_bet_never_blocks_this_seasons(tmp_path):
     """Serie A fixtures repeat every season. Until 2026-09-05 the
     match+selection duplicate guard was date-blind: the settled March
@@ -535,19 +478,21 @@ class TestCLVIsNotTheEntryEdge:
         from scripts.betting import clv_capture
         from scripts.utils.match_timing import now_utc
 
+        kickoff = now_utc() + timedelta(hours=when)
         add_bet({
-            "match": "Inter vs Milan", "date": "2026-02-15", "market": "O/U 1.5",
+            # the bet is on THIS kickoff: a close is matched on the clubs and the day
+            "match": "Inter vs Milan", "date": kickoff.date().isoformat(), "market": "O/U 1.5",
             "selection": "Over 1.5", "model_prob": 0.74, "sharp_implied_prob": 0.7246,
             "edge_pct": 1.5, "odds": 1.41, "bookmaker": "Bet365", "avg_odds": 1.40,
             "pinnacle_odds": 1.38, "entry_sharp_odds": 1.38,
             "entry_sharp_book": "Pinnacle", "stake": 10.0, "confidence": "MEDIUM",
-            "factors": [], "placed_at": "2026-02-14T10:00:00",
+            "factors": [], "placed_at": (kickoff - timedelta(days=1)).isoformat(),
         })
         bet_id = next(iter(_load_journal()["bets"]))
         # the price the T-30 cycle read off the very snapshot the bet was priced on
         update_clv(bet_id, closing_odds=1.38, clv_pct=2.17,
                    closing_source="totals.1.5.over (9 bm) [Pinnacle]")
-        ko = (now_utc() + timedelta(hours=when)).isoformat().replace("+00:00", "Z")
+        ko = kickoff.isoformat().replace("+00:00", "Z")
         odds = {"Inter vs Milan": {
             "commence_time": ko,
             "totals": [{"line": 1.5, "all_bookmakers": [
@@ -556,7 +501,6 @@ class TestCLVIsNotTheEntryEdge:
             ]}],
         }}
         monkeypatch.setattr(clv_capture, "_load_cached_odds", lambda: odds)
-        monkeypatch.setattr(clv_capture, "_append_clv_history", lambda *a, **k: None)
         return bet_id
 
     def test_the_close_is_the_LAST_pre_kickoff_price_not_the_first(
@@ -585,6 +529,86 @@ class TestCLVIsNotTheEntryEdge:
         bet = _load_journal()["bets"][bet_id]
         assert summary["captured"] == 0 and summary["skipped"] == 1
         assert bet["closing_odds"] == 1.38, "in-play/stale quote is not a closing line"
+
+    def test_another_meeting_of_the_same_clubs_is_not_this_bets_close(
+        self, clean_journal, monkeypatch
+    ):
+        """The odds files are keyed "Home vs Away". On 2026-12-05 the journal's
+        Genoa v Torino bet of 22 February (superseded, so still "pending" to the
+        capture) carried the price of Genoa v Torino of 6 December as its close,
+        rewritten at every cycle because that kickoff was still ahead."""
+        from datetime import timedelta
+        from scripts.betting import clv_capture
+        from scripts.betting.clv_capture import capture_clv, is_the_bets_fixture
+        from scripts.utils.match_timing import now_utc
+
+        kickoff = now_utc() + timedelta(hours=2)
+        last_season = (kickoff - timedelta(days=287)).date().isoformat()
+        for day in (last_season, kickoff.date().isoformat()):
+            add_bet({"match": "Genoa vs Torino", "date": day, "market": "1X2", "selection": "Draw",
+                     "model_prob": 0.33, "edge_pct": 2.0, "odds": 3.15, "stake": 10.0,
+                     "placed_at": f"{day}T08:00:00+00:00"})
+        old_id, new_id = sorted(_load_journal()["bets"])
+        update_clv(old_id, closing_odds=3.008, clv_pct=-2.59)
+
+        odds = {"Genoa vs Torino": {
+            "commence_time": kickoff.isoformat().replace("+00:00", "Z"),
+            "h2h": {"all_bookmakers": [{"bookmaker": "Pinnacle", "home": 2.4, "draw": 3.105, "away": 3.2}]},
+        }}
+        monkeypatch.setattr(clv_capture, "_load_cached_odds", lambda: odds)
+        summary = capture_clv(from_cache=True)
+
+        bets = _load_journal()["bets"]
+        assert summary["captured"] == 1 and summary["other_fixture"] == 1
+        assert (bets[old_id]["closing_odds"], bets[old_id]["clv_pct"]) == (3.008, -2.59), "last season's row is left alone"
+        assert bets[new_id]["closing_odds"] == 3.105 and bets[new_id]["closing_source"].endswith("[Pinnacle]")
+
+        # the day either side is the same match (a UTC stamp against a calendar day)
+        entry = odds["Genoa vs Torino"]
+        for off, same in ((-1, True), (0, True), (1, True), (2, False), (-7, False)):
+            day = (kickoff + timedelta(days=off)).date().isoformat()
+            assert is_the_bets_fixture({"date": day}, entry) is same, off
+        # nobody can date it: not shown to be the bet's match
+        assert is_the_bets_fixture({"date": kickoff.date().isoformat()}, {"h2h": {}}) is False
+        assert is_the_bets_fixture({"date": ""}, entry) is False
+        assert is_the_bets_fixture({"date": "soon"}, entry) is False
+
+    def test_a_repriced_bet_takes_the_sharp_entry_price_of_its_new_price(self, clean_journal):
+        """The movement leg is the sharp book's close against the same book's
+        price when the bet was priced. A bet re-priced at T-30 on a fresh sheet
+        keeps its id: the sharp entry moves with the price, a blank included,
+        and a caller that does not carry the field leaves it alone."""
+        row = {"match": "Inter vs Milan", "date": "2026-12-13", "market": "O/U 1.5",
+               "selection": "Over 1.5", "model_prob": 0.74, "edge_pct": 5.5, "odds": 1.41,
+               "stake": 10.0, "entry_sharp_odds": 1.38, "entry_sharp_book": "Pinnacle",
+               "placed_at": "2026-12-13T16:30:00+00:00"}
+        bet_id = add_bet(dict(row))
+        assert _load_journal()["bets"][bet_id].get("entry_priced_at") is None
+
+        add_bet({**row, "odds": 1.44, "entry_sharp_odds": 1.40, "placed_at": "2026-12-13T17:15:00+00:00"})
+        bet = _load_journal()["bets"][bet_id]
+        assert (bet["odds"], bet["entry_sharp_odds"], bet["entry_sharp_book"]) == (1.44, 1.40, "Pinnacle")
+        assert bet["entry_priced_at"] == "2026-12-13T17:15:00+00:00"
+        assert bet["placed_at"] == "2026-12-13T16:30:00+00:00"
+
+        # the report path re-adds the bet without the field: nothing is wiped
+        add_bet({k: v for k, v in row.items() if not k.startswith("entry_sharp")})
+        assert _load_journal()["bets"][bet_id]["entry_sharp_odds"] == 1.40
+
+        # re-priced on a snapshot with no sharp book: the old quote does not stay
+        add_bet({**row, "odds": 1.45, "entry_sharp_odds": None, "entry_sharp_book": ""})
+        bet = _load_journal()["bets"][bet_id]
+        assert (bet["entry_sharp_odds"], bet["entry_sharp_book"]) == (None, "")
+
+    def test_a_price_read_before_the_repricing_is_the_entry_not_a_close(self):
+        from scripts.betting import clv_capture as clv
+
+        entry = {clv.SNAPSHOT_AT: "2026-12-13T17:10:00+00:00"}
+        source = "totals.2.5.over (3 bm) [Pinnacle]"
+        placed = {"placed_at": "2026-12-13T16:30:00+00:00"}
+        assert clv._snapshot_note(placed, entry, source) is None, "read after the bet was placed"
+        repriced = {**placed, "entry_priced_at": "2026-12-13T17:15:00+00:00"}
+        assert clv._snapshot_note(repriced, entry, source) == clv.ENTRY_SNAPSHOT_NOTE
 
     def test_an_unknown_kickoff_is_treated_as_past(self, clean_journal, monkeypatch):
         from scripts.betting.clv_capture import _is_pre_kickoff
@@ -670,10 +694,10 @@ class TestCLVIsNotTheEntryEdge:
                    closing_source="totals.1.5.over (9 bm) [Pinnacle]")
         assert _load_journal()["bets"][bet_id]["clv_move_pct"] is not None
 
-        # clv_tracker rewrites closing prices from settlement-time snapshots with no
-        # book behind them. A price read after the match must not displace the tagged
-        # one read before kickoff — that would wipe the movement leg on exactly the
-        # settled population the stake ladder scores.
+        # A price with no book behind it must not displace the tagged one read
+        # before kickoff: that would wipe the movement leg on exactly the settled
+        # population the stake ladder scores. (The writer that did this, the
+        # settlement-time clv_tracker, is deleted; the rule stays in update_clv.)
         update_clv(bet_id, closing_odds=1.36)
         bet = _load_journal()["bets"][bet_id]
         assert bet["closing_odds"] == 1.34
@@ -704,3 +728,114 @@ class TestCLVIsNotTheEntryEdge:
         got = _match_bet_to_odds({"match": "Inter vs Milan", "market": "O/U 1.5",
                                   "selection": "Over 1.5"}, odds)
         assert got[0] == 1.38 and got[1].endswith("[Pinnacle]")
+
+
+# =============================================================================
+# ONE RECORD OF A BET (2026-12-05)
+# =============================================================================
+
+def _engine_bet(entry_sharp=(None, "")):
+    """An Over 2.5 the engine's own builder accepts (inside the line's band)."""
+    from scripts.betting.betting_unified import UnifiedBettingEngine
+
+    bet = UnifiedBettingEngine()._make_bet(
+        "Inter vs Milan", "2026-12-13", "O/U 2.5", "Over 2.5", 0.483, 0.40,
+        2.45, "Bet365", 2.45, 2.40, 5, min_edge_override=7.0, entry_sharp=entry_sharp,
+    )
+    assert bet is not None
+    return bet
+
+
+def test_the_slips_journal_row_carries_the_sharp_entry_price(tmp_path, monkeypatch, clean_journal):
+    """The stake ladder's movement leg is the sharp book's close against the
+    same book's price at entry. `save_bet_slip` (the T-30 write) dropped the
+    entry price on the way to the journal: the two real bets placed after the
+    field shipped have a tagged close and no movement number."""
+    import scripts.betting.betting_unified as BU
+
+    monkeypatch.setattr(BU, "UPCOMING", tmp_path)
+    monkeypatch.setattr(BU, "run_paper_track", lambda: 0)
+    monkeypatch.setattr(BU, "journal_paper_bets", lambda *a, **k: 0)
+    monkeypatch.setattr("scripts.betting.picks.build_picks", lambda *a, **k: None)
+
+    bet = _engine_bet(entry_sharp=(2.12, "Pinnacle"))
+    slip = BU.BetSlip(generated_at="2026-12-13T19:15:00+00:00", bankroll=1000.0, bets=[bet])
+    assert BU.save_bet_slip(slip, [bet]) == tmp_path / "unified_bet_slip.json"
+
+    (row,) = _load_journal()["bets"].values()
+    assert (row["entry_sharp_odds"], row["entry_sharp_book"]) == (2.12, "Pinnacle")
+    # and so the same book's close gives the movement the ladder reads
+    update_clv(row["bet_id"], closing_odds=2.04, closing_source="totals.2.5.over (9 bm) [Pinnacle]")
+    assert _load_journal()["bets"][row["bet_id"]]["clv_move_pct"] == round((1 / 2.04 - 1 / 2.12) * 100, 2)
+
+    # a bet with no named sharp book at entry has no movement number, whatever the close
+    assert _engine_bet().entry_sharp_odds is None
+
+
+def test_a_journal_that_cannot_be_written_is_said(tmp_path, monkeypatch, clean_journal, caplog):
+    """The slip was saved, the journal write raised, and the only trace was a
+    debug line: the run's bets were on no record and nothing said so."""
+    import logging
+
+    import scripts.betting.betting_unified as BU
+
+    monkeypatch.setattr(BU, "UPCOMING", tmp_path)
+    monkeypatch.setattr(BU, "run_paper_track", lambda: 0)
+    monkeypatch.setattr(BU, "journal_paper_bets", lambda *a, **k: 0)
+    monkeypatch.setattr("scripts.betting.picks.build_picks", lambda *a, **k: None)
+    pushed = []
+    monkeypatch.setattr("scripts.pipeline.notify.notify_journal_rejected", lambda blocked, n: pushed.append((blocked, n)))
+
+    def refuse(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("scripts.betting.bet_journal.add_bet", refuse)
+    bet = _engine_bet()
+    slip = BU.BetSlip(generated_at="2026-12-13T19:15:00+00:00", bankroll=1000.0, bets=[bet])
+    with caplog.at_level(logging.ERROR, logger=BU.log.name):
+        BU.save_bet_slip(slip, [bet])
+    assert any("on no record" in r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR)
+    assert pushed == [(["the journal write failed: OSError: disk full"], 1)]
+
+
+def test_a_parlay_is_checked_against_the_journals_open_singles(clean_journal):
+    """The overlap check read a placement log last written in September, so
+    it found no open single on any day after."""
+    from scripts.betting.parlay_generator import _load_todays_singles, _normalize_match
+    from scripts.utils.match_timing import now_local
+
+    today = now_local().strftime("%Y-%m-%d")
+    row = {"market": "O/U 2.5", "selection": "Over 2.5", "model_prob": 0.56, "edge_pct": 8.0,
+           "odds": 2.2, "stake": 10.0}
+    add_bet({**row, "match": "Inter vs Milan", "date": today})
+    add_bet({**row, "match": "Roma vs Lazio", "date": "2026-02-15"})
+    settled = add_bet({**row, "match": "Napoli vs Lecce", "date": today})
+    settle_bet(settled, "won", "3-1")
+    assert _load_todays_singles() == {(_normalize_match("Inter vs Milan"), "o/u 2.5", "OVER 2.5")}
+
+
+def test_no_second_record_of_a_bet_is_written_or_read():
+    """The journal is the record. Four more files held bets or their closing
+    prices, each with its own writer and its own lookup by club names:
+    placed_bets_log.json (the analytics page counted its 21 never-settled rows),
+    placed_bets.json and clv_history.json (a settlement-time CLV tracker that
+    gave a February bet the price of December's fixture, and a "kill-switch"
+    reading it that never fired), bet_history.json (settled by typing W / L)."""
+    import re
+
+    root = Path(__file__).resolve().parent.parent
+    assert not (root / "scripts" / "betting" / "clv_tracker.py").exists()
+    named = re.compile(r"placed_bets_log|placed_bets\.json|clv_history\.json|bet_history\.json|clv_tracker\b")
+    offenders = []
+    for folder in ("scripts", "web", "features", "ml", "config", "scraper"):
+        for path in (root / folder).rglob("*.py"):
+            code = "\n".join(line.split("#", 1)[0] for line in path.read_text().splitlines())
+            # prose may say what stood here; code may not open it
+            code = re.sub(r'"""(?:.|\n)*?"""', "", code)
+            if named.search(code):
+                offenders.append(str(path.relative_to(root)))
+    assert offenders == []
+
+    engine = (root / "scripts" / "betting" / "betting_unified.py").read_text()
+    for gone in ("get_market_clv_gate", "def record_bets", "def update_results", "load_bet_history"):
+        assert gone not in engine, gone

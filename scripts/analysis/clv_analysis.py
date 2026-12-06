@@ -40,7 +40,7 @@ BETTING_DIR = DATA_DIR / "betting"
 def load_clv_with_pnl() -> List[Dict]:
     """Load settled bets that have both CLV and P&L data.
 
-    Merges clv_history.json with bet_journal.json to get the full picture:
+    Read from bet_journal.json alone, where each bet carries its own closing price:
     CLV (did we beat the closing line?) + P&L (did we actually profit?).
     """
     # Load journal (has P&L per bet)

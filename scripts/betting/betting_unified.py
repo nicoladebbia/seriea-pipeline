@@ -1843,32 +1843,21 @@ class UnifiedBettingEngine:
                                    bookmaker_analysis: Dict) -> List[ValueBet]:
         """Apply market intelligence to adjust bet confidence and filter bad bets.
 
-        Three signals:
-        1. CLV KILL-SWITCH: a market whose rolling 50-bet CLV is negative has
-           stopped beating the close — no new bets until the window recovers
-        2. STEAM MOVES: If sharp money moves against our bet -> penalize heavily
-        3. SHARP/SOFT DIVERGENCE: If sharps agree with us -> boost; disagree -> penalize
+        Two signals, for a bet with a side:
+        1. STEAM MOVES: If sharp money moves against our bet -> penalize heavily
+        2. SHARP/SOFT DIVERGENCE: If sharps agree with us -> boost; disagree -> penalize
 
-        (Steam/divergence preserved from ultimate_betting_system; CLV gate 2026-06-11)
+        A "CLV kill-switch" stood first until 2026-12-05 (no bets on a market
+        whose last 50 closing-line values averaged below zero). It read a
+        second store (clv_history.json) whose closing prices were looked up by
+        club names alone, on a number that is the entry spread restated (0 of
+        50 below zero on O/U 1.5, 2 of 46 on O/U 2.5: it never fired), and a
+        market it blocked could place no bet to move its own window. The
+        record that decides a market's money is market_promotion's.
         """
-        from scripts.betting.clv_tracker import get_market_clv_gate
-
         filtered = []
-        clv_gates: Dict[tuple, Dict] = {}  # (market, league) -> gate, one read per run
 
         for bet in all_bets:
-            gate_key = (bet.market, bet.league)
-            if gate_key not in clv_gates:
-                try:
-                    clv_gates[gate_key] = get_market_clv_gate(bet.market, bet.league)
-                except Exception as e:  # gate must never break bet generation
-                    clv_gates[gate_key] = {"blocked": False, "reason": f"gate error: {e}"}
-            gate = clv_gates[gate_key]
-            if gate.get("blocked"):
-                print(f"  CLV KILL-SWITCH: skipping {bet.market} {bet.selection} "
-                      f"({bet.match}) — {gate['reason']}")
-                continue
-
             match = bet.match
             penalty = 1.0
             intel_notes = []
@@ -2812,216 +2801,32 @@ class UnifiedBettingEngine:
 
 
 # =============================================================================
-# 6. BET HISTORY TRACKER
+# 6. OUTPUT / DISPLAY
 # =============================================================================
-def load_bet_history() -> List[Dict]:
-    """Load bet history from file."""
-    path = UPCOMING / "bet_history.json"
-    if path.exists():
-        with open(path) as f:
-            return json.load(f)
-    return []
+def track_record_line() -> str:
+    """The journal's settled record in one line, or "" with nothing settled.
 
+    A second ledger stood here until 2026-12-05 (data/upcoming/bet_history.json,
+    written by a hand run, settled by typing W / L at a prompt): its record was
+    not the journal's, and the file had not existed since the rebuild.
+    """
+    from scripts.betting import ledger
 
-def save_bet_history(history: List[Dict]):
-    """Save bet history."""
-    from config.settings import atomic_write_json
-    path = UPCOMING / "bet_history.json"
-    atomic_write_json(path, history)
-
-
-def record_bets(slip: BetSlip) -> int:
-    """Record current bet slip to history for tracking."""
-    history = load_bet_history()
-    count = 0
-    existing_ids = {h["id"] for h in history}
-    for bet in slip.bets:
-        entry = {
-            "id": f"{bet.date}_{bet.match}_{bet.market}_{bet.selection.upper()}".replace(" ", "_"),
-            "date": bet.date,
-            "match": bet.match,
-            "market": bet.market,
-            "selection": bet.selection,
-            "model_prob": bet.model_prob,
-            "edge_pct": bet.edge_pct,
-            "best_odds": bet.best_odds,
-            "best_bookmaker": bet.best_bookmaker,
-            "stake": bet.stake_amount,
-            "ev_per_unit": bet.ev_per_unit,
-            "placed_at": slip.generated_at,
-            "result": None,
-            "profit": None,
-        }
-        if entry["id"] not in existing_ids:
-            history.append(entry)
-            count += 1
-    save_bet_history(history)
-
-    # Also write to unified journal
     try:
-        from scripts.betting.bet_journal import add_bet as journal_add_bet
-        for bet in slip.bets:
-            journal_add_bet({
-                "match": bet.match,
-                "date": bet.date,
-                "market": bet.market,
-                "selection": bet.selection,
-                "model_prob": bet.model_prob,
-                "sharp_implied_prob": bet.sharp_implied_prob,
-                "edge_pct": bet.edge_pct,
-                "odds": bet.best_odds,
-                "bookmaker": bet.best_bookmaker,
-                "avg_odds": bet.avg_odds,
-                "pinnacle_odds": bet.pinnacle_odds,
-                "entry_sharp_odds": getattr(bet, "entry_sharp_odds", None),
-                "entry_sharp_book": getattr(bet, "entry_sharp_book", ""),
-                "stake": bet.stake_amount,
-                "confidence": bet.confidence_tier,
-                "placed_at": slip.generated_at,
-                "league": getattr(bet, 'league', 'serie_a'),
-            })
+        metrics = ledger.get_metrics()
     except Exception as e:
-        log.debug("Failed to write to bet journal: %s", e)
-
-    return count
-
-
-def get_track_record(history: List[Dict]) -> Dict:
-    """Compute cumulative track record from history."""
-    settled = [h for h in history if h.get("result") is not None]
-    if not settled:
-        return {"n_settled": 0, "n_pending": len(history)}
-    wins = sum(1 for h in settled if h["result"] == "WIN")
-    losses = sum(1 for h in settled if h["result"] == "LOSS")
-    total_staked = sum(h.get("stake", 0) for h in settled)
-    total_profit = sum(h.get("profit", 0) for h in settled
-                       if h.get("profit") is not None)
-    return {
-        "n_settled": len(settled),
-        "n_pending": len(history) - len(settled),
-        "wins": wins,
-        "losses": losses,
-        "win_rate": round(wins / max(len(settled), 1), 3),
-        "total_staked": round(total_staked, 2),
-        "total_profit": round(total_profit, 2),
-        "roi": round(total_profit / max(total_staked, 1) * 100, 2),
-    }
+        return f"TRACK RECORD: not readable ({type(e).__name__}: {e})"
+    record = metrics.get("record") or {}
+    roi = metrics.get("roi") or {}
+    if not record.get("settled_n"):
+        return ""
+    line = (f"TRACK RECORD: {record.get('won', 0)}W/{record.get('lost', 0)}L of "
+            f"{record['settled_n']} settled | ROI: {roi.get('all_time_pct', 0.0):+.1f}% | "
+            f"P/L: {roi.get('all_time_profit', 0.0):+.2f}")
+    pending = (metrics.get("bankroll") or {}).get("pending_n", 0)
+    return f"{line} | {pending} pending" if pending else line
 
 
-def _check_drawdown(history: List[Dict]):
-    """Check for excessive drawdown and warn user."""
-    settled = [h for h in history if h.get("result") is not None]
-    if len(settled) < 5:
-        return
-
-    running = 0
-    peak = 0
-    max_dd = 0
-    for h in settled:
-        running += h.get("profit", 0)
-        peak = max(peak, running)
-        dd = peak - running
-        max_dd = max(max_dd, dd)
-
-    total_staked = sum(h.get("stake", 0) for h in settled)
-    dd_pct = max_dd / max(total_staked / len(settled) * 10, 1) * 100
-
-    if max_dd > 0:
-        print(f"\n  Drawdown Analysis:")
-        print(f"    Current P/L: {running:+.1f}")
-        print(f"    Peak P/L:    {peak:+.1f}")
-        print(f"    Max Drawdown: {max_dd:.1f}")
-
-    if dd_pct > 30:
-        print(f"    WARNING: Significant drawdown detected ({dd_pct:.0f}%).")
-        print(f"    Consider reducing stakes by 50% until recovery.")
-
-    streak = 0
-    max_streak = 0
-    for h in settled:
-        if h.get("result") == "LOSS":
-            streak += 1
-            max_streak = max(max_streak, streak)
-        else:
-            streak = 0
-    if max_streak >= 5:
-        print(f"    Losing streak: {max_streak} consecutive losses detected.")
-        print(f"    This is within normal variance for value betting. Stay disciplined.")
-
-
-# =============================================================================
-# 7. RESULTS UPDATER
-# =============================================================================
-def update_results():
-    """Interactive CLI to mark bet results after match day."""
-    history = load_bet_history()
-    pending = [h for h in history if h.get("result") is None]
-
-    if not pending:
-        print("No pending bets to update.")
-        return
-
-    print(f"\n{'=' * 70}")
-    print(f"  BET RESULTS UPDATER -- {len(pending)} pending bets")
-    print(f"{'=' * 70}")
-
-    updated = 0
-    for i, bet in enumerate(pending):
-        print(f"\n  [{i+1}/{len(pending)}] {bet['match']} | "
-              f"{bet['market']} -> {bet['selection']}")
-        print(f"         Odds: {bet['best_odds']:.2f} | Stake: {bet['stake']:.2f}")
-
-        while True:
-            r = input("         Result (W=win, L=loss, P=push, S=skip): ").strip().upper()
-            if r in ("W", "L", "P", "S"):
-                break
-            print("         Invalid. Enter W, L, P, or S")
-
-        if r == "S":
-            continue
-        elif r == "W":
-            bet["result"] = "WIN"
-            bet["profit"] = round(bet["stake"] * (bet["best_odds"] - 1), 2)
-            updated += 1
-        elif r == "L":
-            bet["result"] = "LOSS"
-            bet["profit"] = -bet["stake"]
-            updated += 1
-        elif r == "P":
-            bet["result"] = "PUSH"
-            bet["profit"] = 0
-            updated += 1
-
-    if updated > 0:
-        save_bet_history(history)
-        print(f"\n  Updated {updated} bets. Recalculating track record...")
-        record = get_track_record(history)
-        if record.get("n_settled", 0) > 0:
-            print(f"  Record: {record['wins']}W / {record['losses']}L "
-                  f"({record['win_rate']:.0%}) | ROI: {record['roi']:+.1f}% | "
-                  f"P/L: {record['total_profit']:+.1f}")
-
-        # CLV tracking integration
-        try:
-            from scripts.betting.clv_tracker import get_clv_summary, track_clv_for_settled_bets
-            settled = [h for h in history if h.get("result") in ("WIN", "LOSS")]
-            if settled:
-                clv_result = track_clv_for_settled_bets(settled)
-                if clv_result.get("new_tracked", 0) > 0:
-                    print(f"\n  CLV computed for {clv_result['new_tracked']} new bets")
-                summary = get_clv_summary()
-                if summary["total_tracked"] > 0:
-                    print(f"     Running CLV: {summary['running_clv_pct']:+.2f}% "
-                          f"({summary['positive_clv_count']}/{summary['total_tracked']} positive)")
-        except Exception as e:
-            log.warning(f"Failed to compute CLV for settled bets: {e}")
-
-    _check_drawdown(history)
-
-
-# =============================================================================
-# 8. OUTPUT / DISPLAY
-# =============================================================================
 def print_bet_slip(engine: UnifiedBettingEngine, slip: BetSlip,
                    all_value_bets: List[ValueBet]):
     """Print beautiful, actionable bet slip to console."""
@@ -3032,15 +2837,9 @@ def print_bet_slip(engine: UnifiedBettingEngine, slip: BetSlip,
     print(f"  Bankroll:  {slip.bankroll:.0f}")
     print(f"  Value bets scanned: {len(all_value_bets)} | Selected: {len(slip.bets)}")
 
-    # Track record
-    history = load_bet_history()
-    record = get_track_record(history)
-    if record.get("n_settled", 0) > 0:
-        print(f"\n  TRACK RECORD: {record['wins']}W/{record['losses']}L "
-              f"({record['win_rate']:.0%} win rate) | "
-              f"ROI: {record['roi']:+.1f}% | P/L: {record['total_profit']:+.1f}")
-    if record.get("n_pending", 0) > 0:
-        print(f"     {record['n_pending']} pending bets awaiting results")
+    line = track_record_line()
+    if line:
+        print(f"\n  {line}")
 
     print("=" * 95)
 
@@ -3170,7 +2969,7 @@ def print_monte_carlo(mc: Dict):
 
 
 # =============================================================================
-# 9. JSON OUTPUT / SAVE
+# 7. JSON OUTPUT / SAVE
 # =============================================================================
 def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
                   accumulators: List[AccumulatorBet] = None,
@@ -3230,16 +3029,8 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
     atomic_write_json(path, output)
     log.info("Saved bet slip to %s", path)
 
-    # Auto-record placement odds for CLV tracking
-    try:
-        from scripts.betting.clv_tracker import record_bet_placement
-        n_recorded = record_bet_placement(path)
-        if n_recorded:
-            log.info("CLV: recorded %d bet placements", n_recorded)
-    except Exception as e:
-        log.debug(f"Failed to record bet placement for CLV tracking: {e}")
-
-    # Also write to unified journal
+    # The journal is the one record of a bet. A second placement log
+    # (placed_bets.json, for a CLV tracker deleted 2026-12-05) was written here.
     try:
         from scripts.betting.bet_journal import add_bet as journal_add_bet
         n_recorded = 0
@@ -3257,6 +3048,12 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
                 "bookmaker": bet.best_bookmaker,
                 "avg_odds": bet.avg_odds,
                 "pinnacle_odds": bet.pinnacle_odds,
+                # The named sharp book's own price at entry: the stake ladder's
+                # movement leg is this against the same book's close. Until
+                # 2026-12-05 only a hand run passed it on; every bet this
+                # function journaled had none, so no movement was ever on file.
+                "entry_sharp_odds": bet.entry_sharp_odds,
+                "entry_sharp_book": bet.entry_sharp_book,
                 "stake": bet.stake_amount,
                 "confidence": bet.confidence_tier,
                 "placed_at": slip.generated_at,
@@ -3283,7 +3080,17 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
                 log.error("Journal-rejection alert could not be sent: %s", notify_err)
         log.info("Journal: recorded %d of %d bets", n_recorded, len(slip.bets))
     except Exception as e:
-        log.debug("Failed to write to bet journal: %s", e)
+        # The slip is on file and the journal is not: the bets of this run are
+        # on no record. This was a debug line.
+        log.error("Journal: the write FAILED, %d selected bet(s) are on no record: %s: %s",
+                  len(slip.bets), type(e).__name__, e, exc_info=True)
+        if slip.bets:
+            try:
+                from scripts.pipeline.notify import notify_journal_rejected
+                notify_journal_rejected(
+                    [f"the journal write failed: {type(e).__name__}: {e}"], len(slip.bets))
+            except Exception as notify_err:
+                log.error("Journal-failure alert could not be sent: %s", notify_err)
 
     # Rung zero: what the engine selected on a market still on paper goes to
     # the paper journal on the same T-30 timing; that record is what earns it
@@ -3440,7 +3247,7 @@ def generate_betting_slip(include_parlays: bool = True) -> Dict:
 
 
 # =============================================================================
-# 10. CLI ENTRY POINT
+# 8. CLI ENTRY POINT
 # =============================================================================
 def main():
     """Main entry point with full CLI interface."""
@@ -3455,8 +3262,7 @@ Examples:
   python scripts/betting_unified.py --bankroll 500     # Custom bankroll
   python scripts/betting_unified.py --min-edge 4.0     # Higher threshold
   python scripts/betting_unified.py --kelly 0.15       # More conservative
-  python scripts/betting_unified.py --update-results   # Mark bet results
-  python scripts/betting_unified.py --track-record     # Show P/L history
+  python scripts/betting_unified.py --track-record     # The journal's settled record
   python scripts/betting_unified.py --json             # JSON output only
   python scripts/betting_unified.py --dry-run          # No file writes
         """)
@@ -3481,31 +3287,16 @@ Examples:
                         help="Output JSON only (no pretty print)")
     parser.add_argument("--dry-run", action="store_true",
                         help="No file writes")
-    parser.add_argument("--update-results", action="store_true",
-                        help="Enter results update mode (mark bets WIN/LOSS)")
     parser.add_argument("--track-record", action="store_true",
-                        help="Show cumulative track record")
+                        help="Show the journal's settled record")
     parser.add_argument("--no-monte-carlo", action="store_true",
                         help="Skip Monte Carlo simulation")
 
     args = parser.parse_args()
 
     # -- Dispatch special modes --
-    if args.update_results:
-        update_results()
-        return 0
-
     if args.track_record:
-        history = load_bet_history()
-        record = get_track_record(history)
-        if record.get("n_settled", 0) > 0:
-            print(f"\nTrack Record: {record['wins']}W/{record['losses']}L "
-                  f"({record['win_rate']:.0%}) | ROI: {record['roi']:+.1f}% | "
-                  f"P/L: {record['total_profit']:+.1f} | "
-                  f"Staked: {record['total_staked']:.0f}")
-        else:
-            print(f"\nNo settled bets yet. {record.get('n_pending', 0)} pending.")
-        _check_drawdown(history)
+        print(f"\n{track_record_line() or 'No settled bets in the journal.'}")
         return 0
 
     # -- Build config from args (auto-load bankroll if not specified) --
@@ -3592,24 +3383,6 @@ Examples:
     if not cfg.dry_run:
         save_bet_slip(slip, all_bets, engine.accumulators,
                       near_misses=engine.top_near_misses(40))
-        n_recorded = record_bets(slip)
-        log.info("Recorded %d bets to history tracker", n_recorded)
-
-        # CLV tracking
-        try:
-            from scripts.betting.clv_tracker import get_clv_summary, record_bet_placement
-            from scripts.data.odds_tracker import save_snapshot
-            save_snapshot()
-            n_clv = record_bet_placement()
-            if n_clv:
-                log.info("Recorded %d bet placements for CLV tracking", n_clv)
-            summary = get_clv_summary()
-            if summary["total_tracked"] > 0:
-                print(f"\n  CLV TRACKING ({summary['total_tracked']} previous bets)")
-                print(f"     Running CLV: {summary['running_clv_pct']:+.2f}%")
-                print(f"     Positive CLV rate: {summary['positive_rate']:.1%}")
-        except Exception as e:
-            log.debug(f"Failed to display CLV tracking summary: {e}")
 
     return 0
 

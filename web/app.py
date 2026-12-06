@@ -4263,14 +4263,20 @@ def api_sidebar_stats():
 
 @app.route("/api/analytics")
 def api_analytics():
-    history_raw = get_history_view()
-    placed_log_raw = _load_json(BETTING_DIR / "placed_bets_log.json", default=[])
+    """The betting record, read from the journal alone.
 
-    # --- Bankroll + stats from ledger.get_metrics() (journal = source of truth) ---
+    Every count is `ledger.get_metrics()`; the rows are its history view, each
+    with its own closing price. Until 2026-12-05 the rows were that view plus
+    a second bet log (placed_bets_log.json: 133 rows, 21 of them "pending" for
+    ever, counted into "total" and "pending" here), and CLV came from a third
+    file (clv_history.json) joined on club names and selection, so a bet took
+    the closing-line value of last season's bet on the same fixture.
+    """
     league_filter = _get_league_filter()
     metrics = _get_ledger_metrics() or {}
     stats = _get_betting_stats(league_filter=league_filter)
     _mb = metrics.get("bankroll", {})
+    _clv = metrics.get("clv") or {}
     bankroll = {
         "current_balance": _mb.get("current", 0.0),
         "initial_balance": _mb.get("initial", 0.0),
@@ -4284,9 +4290,9 @@ def api_analytics():
         "win_rate": stats["win_rate"],
         "roi": stats["roi"],
         "roi_se_pp": stats.get("roi_se_pp", 0.0),
-        "clv_pct": (metrics.get("clv") or {}).get("avg_pct"),
-        "clv_se_pp": (metrics.get("clv") or {}).get("se_pp"),
-        "clv_n": (metrics.get("clv") or {}).get("n", 0),
+        "clv_pct": _clv.get("avg_pct"),
+        "clv_se_pp": _clv.get("se_pp"),
+        "clv_n": _clv.get("n", 0),
         "total_stake": stats["total_stake"],
         "total_profit": stats["total_profit"],
         "pending_bets": _mb.get("pending_n", 0),
@@ -4294,146 +4300,66 @@ def api_analytics():
         "updated_at": metrics.get("meta", {}).get("computed_at", ""),
     }
 
-    # --- Parse history.json for bet-level details ---
-    settled_bets = []
-    pending_bets = []
-
-    if isinstance(history_raw, dict):
-        settled_bets = history_raw.get("settled_bets", [])
-        pending_bets = history_raw.get("pending_bets", [])
-    elif isinstance(history_raw, list):
-        settled_bets = history_raw
-
-    # Normalize settled bets: outcome field (uppercase) -> status field
-    for bet in settled_bets:
-        outcome = bet.get("outcome", bet.get("status", "")).upper()
-        bet["status"] = outcome.lower()  # won, lost, push
-        bet["profit"] = bet.get("profit_loss", bet.get("profit", 0))
-
-    # Parse placed_bets_log
-    if isinstance(placed_log_raw, dict):
-        placed_log_raw = placed_log_raw.get("bets", placed_log_raw.get("log", []))
-    placed_log = placed_log_raw if isinstance(placed_log_raw, list) else []
-
-    # Combine settled + pending + placed_log (deduped)
-    all_bets = []
-    seen = set()
-    for bet in settled_bets:
-        key = f"{bet.get('match', '')}_{bet.get('selection', '')}_{bet.get('date', '')}"
-        if key not in seen:
-            seen.add(key)
-            all_bets.append(bet)
-    for bet in pending_bets:
-        key = f"{bet.get('match', '')}_{bet.get('selection', '')}_{bet.get('date', '')}"
-        if key not in seen:
-            seen.add(key)
-            bet["status"] = "pending"
-            all_bets.append(bet)
-    for bet in placed_log:
-        key = f"{bet.get('match', '')}_{bet.get('selection', '')}_{bet.get('date', '')}"
-        if key not in seen:
-            seen.add(key)
-            all_bets.append(bet)
-
-    # Sort by date
-    all_bets.sort(key=lambda b: b.get("date", b.get("settled_at", "")))
-
-    league_filter = _get_league_filter()
+    settled = [dict(b) for b in get_history_view()]
     if league_filter:
-        all_bets = [b for b in all_bets if _match_belongs_to_league(b, league_filter)]
+        settled = [b for b in settled if _match_belongs_to_league(b, league_filter)]
+    # in match-day order: the running total is the P&L as of that bet
+    settled.sort(key=lambda b: (str(b.get("date") or ""), str(b.get("settled_at") or "")))
 
-    # Use shared stats; compute local vars for breakdowns
-    settled_only = [b for b in all_bets if b.get("status") in ("won", "lost", "push")]
-    wins = stats["wins"]
-    losses = stats["losses"]
-    pushes = stats["pushes"]
-    pending_count = sum(1 for b in all_bets if b.get("status") == "pending")
-    total_stake = stats["total_stake"]
-    total_profit = stats["total_profit"]
+    # a void is in the record's count at zero profit and in no breakdown below
+    decided = [b for b in settled if b.get("status") in ("won", "lost", "push")]
 
-    # By confidence
-    by_confidence = defaultdict(lambda: {"bets": 0, "wins": 0, "losses": 0, "pushes": 0, "stake": 0, "profit": 0})
-    for bet in settled_only:
-        conf = bet.get("confidence", bet.get("confidence_level", "UNKNOWN"))
-        if conf is None:
-            conf = "UNKNOWN"
-        if isinstance(conf, (int, float)):
-            if conf >= 0.58: conf = "VERY HIGH"
-            elif conf >= 0.48: conf = "HIGH"
-            elif conf >= 0.40: conf = "MEDIUM-HIGH"
-            elif conf >= 0.33: conf = "MEDIUM"
-            else: conf = "LOW"
-        by_confidence[conf]["bets"] += 1
-        by_confidence[conf]["stake"] += bet.get("stake", 0)
-        by_confidence[conf]["profit"] += bet.get("profit", 0)
-        if bet.get("status") == "won":
-            by_confidence[conf]["wins"] += 1
-        elif bet.get("status") == "lost":
-            by_confidence[conf]["losses"] += 1
-        else:
-            by_confidence[conf]["pushes"] += 1
+    def _tally(key_of):
+        out = defaultdict(lambda: {"bets": 0, "wins": 0, "losses": 0, "pushes": 0, "stake": 0, "profit": 0})
+        for bet in decided:
+            row = out[key_of(bet)]
+            row["bets"] += 1
+            row["stake"] += bet.get("stake") or 0
+            row["profit"] += bet.get("profit") or 0
+            row[{"won": "wins", "lost": "losses"}.get(bet["status"], "pushes")] += 1
+        return dict(out)
 
-    # By market
-    by_market = defaultdict(lambda: {"bets": 0, "wins": 0, "losses": 0, "pushes": 0, "stake": 0, "profit": 0})
-    for bet in settled_only:
-        market = bet.get("market", "unknown")
-        by_market[market]["bets"] += 1
-        by_market[market]["stake"] += bet.get("stake", 0)
-        by_market[market]["profit"] += bet.get("profit", 0)
-        if bet.get("status") == "won":
-            by_market[market]["wins"] += 1
-        elif bet.get("status") == "lost":
-            by_market[market]["losses"] += 1
-        else:
-            by_market[market]["pushes"] += 1
-
-    # Cumulative P&L timeline (only settled bets that move P&L)
-    cumulative = 0
+    cumulative = 0.0
     timeline = []
-    for bet in settled_only:
-        profit = bet.get("profit", 0)
+    for bet in decided:
+        profit = bet.get("profit") or 0
         cumulative += profit
         timeline.append({
-            "date": bet.get("date", bet.get("settled_at", "")),
-            "match": bet.get("match", ""),
-            "selection": bet.get("selection", ""),
-            "odds": bet.get("odds", 0),
-            "stake": bet.get("stake", 0),
+            "date": bet.get("date") or bet.get("settled_at") or "",
+            "match": bet.get("match") or "",
+            "market": bet.get("market") or "",
+            "selection": bet.get("selection") or "",
+            "odds": bet.get("odds") or 0,
+            "stake": bet.get("stake") or 0,
             "profit": round(profit, 2),
-            "status": bet.get("status", ""),
-            "notes": bet.get("notes", ""),
+            "status": bet.get("status") or "",
+            # the bet's own close, from its journal row; None when none was captured
+            "closing_odds": bet.get("closing_odds"),
+            "clv_pct": bet.get("clv_pct"),
             "cumulative_profit": round(cumulative, 2),
         })
 
+    pending_n = _mb.get("pending_n", 0)
     return jsonify({
         "bankroll": bankroll,
         "summary": {
-            "total_bets": len(all_bets),
+            "total_bets": stats["settled_bets"] + pending_n,
             "settled_bets": stats["settled_bets"],
-            "wins": wins,
-            "losses": losses,
-            "pushes": pushes,
-            "pending": pending_count,
+            "wins": stats["wins"],
+            "losses": stats["losses"],
+            "pushes": stats["pushes"],
+            "pending": pending_n,
             "win_rate": stats["win_rate"],
-            "total_stake": total_stake,
-            "total_profit": total_profit,
+            "total_stake": stats["total_stake"],
+            "total_profit": stats["total_profit"],
             "roi": stats["roi"],
-            "pending_stake": round(sum(b.get("stake", 0) for b in all_bets if b.get("status") == "pending"), 2),
+            "pending_stake": _mb.get("pending_stakes", 0),
         },
-        "by_confidence": dict(by_confidence),
-        "by_market": dict(by_market),
+        "by_confidence": _tally(lambda b: b.get("confidence") or "UNKNOWN"),
+        "by_market": _tally(lambda b: b.get("market") or "unknown"),
         "timeline": timeline,
-        "all_bets": all_bets,
-        # Extra analytics data
         "metrics": metrics,
-        # clv_history.json retires in Phase 3; per-bet CLV lives in metrics["clv"]
-        "clv": _load_json(BETTING_DIR / "clv_history.json", default={}),
         "feedback": _load_json(FEEDBACK_DIR / "analysis.json", default={}),
-        # Backtest baselines (per-season)
-        "backtests": {
-            "2023-2024": _load_json(DATA_DIR / "models" / "markets" / "backtest_2023-2024.json", default={}),
-            "2024-2025": _load_json(DATA_DIR / "models" / "markets" / "backtest_2024-2025.json", default={}),
-        },
     })
 
 
@@ -4443,30 +4369,17 @@ def api_analytics():
 
 @app.route("/api/analytics/export")
 def api_analytics_export():
-    """Export bet history as CSV."""
+    """The journal's settled bets as CSV (the rows /api/analytics shows)."""
     import csv, io
-    history_raw = get_history_view()
-    placed_log = _load_json(BETTING_DIR / "placed_bets_log.json", default=[])
-    if isinstance(placed_log, dict):
-        placed_log = placed_log.get("bets", placed_log.get("log", []))
 
-    settled = []
-    if isinstance(history_raw, dict):
-        settled = history_raw.get("settled_bets", [])
-    elif isinstance(history_raw, list):
-        settled = history_raw
-
-    all_bets = settled + (placed_log if isinstance(placed_log, list) else [])
-    all_bets.sort(key=lambda b: b.get("date", ""))
-
+    rows = sorted(get_history_view(), key=lambda b: (str(b.get("date") or ""), str(b.get("settled_at") or "")))
     output = io.StringIO()
-    fields = ["date", "match", "market", "selection", "odds", "stake",
-              "profit_loss", "status", "outcome", "confidence", "value_pct", "notes"]
+    fields = ["date", "match", "market", "selection", "odds", "stake", "profit", "status",
+              "closing_odds", "clv_pct", "confidence", "value_pct", "settled_at"]
     writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
     writer.writeheader()
-    for bet in all_bets:
-        row = {k: bet.get(k, "") for k in fields}
-        writer.writerow(row)
+    for bet in rows:
+        writer.writerow({k: ("" if bet.get(k) is None else bet.get(k)) for k in fields})
 
     from flask import Response
     return Response(

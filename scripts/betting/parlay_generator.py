@@ -2405,11 +2405,15 @@ def categorize_parlays(combos):
 # ---------------------------------------------------------------------------
 
 def _load_todays_singles() -> set:
-    """Load today's placed singles as (match, market, selection) tuples."""
-    placed = load_json_safe(BETTING_DIR / "placed_bets.json")
-    bets = placed.get("bets", [])
-    if isinstance(bets, dict):
-        bets = list(bets.values())
+    """The journal's open singles from today on, as (match, market, selection).
+
+    Read from placed_bets.json until 2026-12-05: a placement log for a CLV
+    tracker, last written on 11 September, so no parlay was ever marked down
+    for sharing a match with an open single after that day.
+    """
+    from scripts.betting.bet_journal import get_pending_bets
+
+    bets = get_pending_bets(include_superseded=False)
 
     today = now_local().strftime("%Y-%m-%d")
     tuples = set()
