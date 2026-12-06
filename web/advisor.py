@@ -2,7 +2,7 @@
 
 Provides:
 - SSE streaming chat endpoint with tool use loop
-- 8 data tools that inject pre-computed narratives
+- data tools that hand the model the engine's files and the match record
 - Zero-cost greeting from local data files
 - Prompt caching for 90% discount on repeated system prompt
 - Cost tracking to data/api_usage.json
@@ -37,17 +37,11 @@ from config.settings import (
     PARLAY_KELLY_FRACTION,
     UPCOMING_DIR,
     atomic_write_json,
-    season_file_suffix,
+    get_current_season,
 )
 from scripts.utils.json_utils import load_json_safe
 
 USAGE_FILE = DATA_DIR / "api_usage.json"
-# Project root. Six call sites (Sofascore player stats, match incidents, matches,
-# features) build paths as `_BASE / "data" / ...`; a past "deduplicate path
-# constants" commit dropped its definition, silently breaking those lookups
-# (they fail-soft in try/except, so the per-match ratings/team-sheet degraded
-# without surfacing). DATA_DIR is <root>/data, so _BASE is its parent.
-_BASE = DATA_DIR.parent
 
 # ---------------------------------------------------------------------------
 # Data helpers
@@ -353,7 +347,144 @@ def _tool_get_match_prediction(args: dict) -> str:
     return json.dumps(result, default=str)
 
 
+# ---------------------------------------------------------------------------
+# The match record: what a tool reads, and why it has nothing to show
+# ---------------------------------------------------------------------------
+
+# The tables keep the paths they had before the rebuild; every row is ESPN's
+# (CLAUDE.md, "2026-12 rebuild"). Until 2026-12-05 the player and team tools
+# read four other sources' files, none of which exists any more, each inside a
+# broad ``except``: a question came back "not found", or as a table of dashes
+# and zeros beside another man's market value.
+_RECORD_TABLES = {
+    "players": ("external", "sofascore", "player_match_stats.parquet"),
+    "incidents": ("external", "sofascore", "match_incidents.parquet"),
+    "matches": ("parsed", "matches.parquet"),
+}
+_PLAYER_COLUMNS = ("season", "date", "team", "match_id", "player_id", "player_name", "minutes", "is_starter")
+_MATCH_COLUMNS = ("match_date", "home_team", "away_team", "home_score", "away_score")
+_UNREADABLE = "Say that this could not be read; do not fill it in from memory."
+_RECORD_NOTE = (
+    "Every number is the match record's (Serie A league matches; xG and xA are our own shot model's) or a dated "
+    "Transfermarkt page's. null or '-' = the record holds no value: say it is not on file, never 0. The record "
+    "counts goals, assists, shots, shots on target, fouls, fouls drawn, offsides, cards, a keeper's saves and "
+    "goals conceded, minutes and starts, and nothing else per player."
+)
+
+
+class RecordUnreadable(Exception):
+    """A table of the match record is not on disk, could not be read or lacks a
+    column the tool needs. The message says which."""
+
+
+def _record_table(name: str, needs: tuple[str, ...] = ()):
+    """One table of the match record, read again only when it was rewritten.
+
+    Raises ``RecordUnreadable`` with the reason: a tool that has nothing to
+    show says which of "nothing there" and "could not read it" happened. A
+    table with no rows is a build that went wrong, not a league nobody played
+    in. The frame is shared with every other reader: never assign into it."""
+    from scripts.analysis.player_history import _table
+
+    where = "/".join(("data", *_RECORD_TABLES[name]))
+    try:
+        frame = _table(DATA_DIR.joinpath(*_RECORD_TABLES[name]))
+    except FileNotFoundError:
+        raise RecordUnreadable(f"{where} is not on disk") from None
+    except Exception as e:  # noqa: BLE001 - pyarrow raises its own types for a damaged file
+        raise RecordUnreadable(f"{where} could not be read: {e}") from e
+    missing = [column for column in needs if column not in frame.columns]
+    if missing:
+        raise RecordUnreadable(f"{where} has no column {', '.join(missing)}")
+    if frame.empty:
+        raise RecordUnreadable(f"{where} holds no rows")
+    return frame
+
+
+def _latest_season(players) -> str | None:
+    """The latest season the player table has a match in. A row there is a man
+    who played, so this is a season with results: in August the calendar's
+    season (``get_current_season``) has none yet."""
+    seasons = players["season"].dropna().astype(str)
+    return str(seasons.max()) if len(seasons) else None
+
+
+def _club_in_record(query: str, frame) -> str | None:
+    """A club as the record names it: one of this season's (``_resolve_team``),
+    or any club with a row in ``frame``. A club that went down is still seasons
+    of matches, and a player's own history names it."""
+    from config.team_names import normalize_team
+
+    club = _resolve_team(query)
+    if club:
+        return club
+    name = normalize_team(query)
+    return name if name and (frame["team"] == name).any() else None
+
+
+def _rows_of_match(frame, match_id):
+    """One match's rows of a record table. The shots table types its match id
+    as a string and the others as an int (build_espn_record.TABLES): the
+    column's own dtype decides how the id is compared."""
+    import pandas as pd
+
+    key = int(match_id) if pd.api.types.is_integer_dtype(frame["match_id"]) else str(match_id)
+    return frame[frame["match_id"] == key]
+
+
+# What the team tool says of each scorer: the player page's own totals.
+_SCORER_KEYS = ("matches", "starts", "minutes", "goals", "assists", "xg", "xa", "total_shots", "goals_per_90")
+
+
+def _club_scorers(players, team: str, season: str) -> list[dict]:
+    """Every man with a league match for ``team`` in ``season``, with the
+    totals his player page shows (``match_record.player_totals``), most goals
+    first. A man is his player id: two men can carry one name."""
+    from web.match_record import player_totals
+
+    rows = players[(players["season"].astype(str) == season) & (players["team"] == team)]
+    squad = []
+    for _, his in rows.sort_values("date").groupby("player_id"):
+        totals = player_totals(his, keeper=False)
+        squad.append({"player": str(his["player_name"].iloc[-1]), **{key: totals[key] for key in _SCORER_KEYS}})
+    squad.sort(key=lambda man: (-(man["goals"] or 0), -(man["assists"] or 0), man["player"]))
+    return squad
+
+
+def _club_results(matches, team: str, limit: int = 8) -> list[dict]:
+    """The club's last played league matches, newest first, from the match
+    table. A row with no score is a fixture, not a result."""
+    from web.match_record import decimal
+
+    played = matches[
+        ((matches["home_team"] == team) | (matches["away_team"] == team))
+        & matches["home_score"].notna()
+        & matches["away_score"].notna()
+    ].sort_values("match_date", ascending=False)
+    results = []
+    for _, row in played.head(limit).iterrows():
+        at_home = row["home_team"] == team
+        home, away = int(row["home_score"]), int(row["away_score"])
+        scored, conceded = (home, away) if at_home else (away, home)
+        xg_home, xg_away = decimal(row.get("home_xg")), decimal(row.get("away_xg"))
+        results.append(
+            {
+                "date": str(row["match_date"])[:10],
+                "match": f"{row['home_team']} vs {row['away_team']}",
+                "score": f"{home}-{away}",
+                "venue": "home" if at_home else "away",
+                "outcome": "win" if scored > conceded else "loss" if scored < conceded else "draw",
+                "xg_for": xg_home if at_home else xg_away,
+                "xg_against": xg_away if at_home else xg_home,
+            }
+        )
+    return results
+
+
 def _tool_get_team_detail(args: dict) -> str:
+    """A club: table row, form, this season's scorers and its last results.
+    The scorers and the results are the match record's; ``record`` says whether
+    both tables were read."""
     team_q = args.get("team", "")
     team = _resolve_team(team_q)
     if not team:
@@ -373,937 +504,248 @@ def _tool_get_team_detail(args: dict) -> str:
     if team_form:
         result["form"] = team_form
 
-    # Top scorers from parquet
+    problems = []
     try:
-        import pandas as pd
-        df = pd.read_parquet(DATA_DIR / "parsed" / "player_stats.parquet")
-        current = df[df["season"] == "2025-2026"] if "season" in df.columns else df[df["match_date"] >= "2025-08-01"]
-        team_players = current[current["team"] == team]
-        if not team_players.empty:
-            agg = team_players.groupby("player").agg(
-                goals=("goals", "sum"),
-                assists=("assists", "sum"),
-                minutes=("minutes", "sum"),
-                matches=("player", "count"),
-            )
-            top_scorers = agg.sort_values("goals", ascending=False).head(5)
-            result["top_scorers"] = [
-                {"player": name, "goals": int(row["goals"]), "assists": int(row["assists"]),
-                 "minutes": int(row["minutes"]), "matches": int(row["matches"])}
-                for name, row in top_scorers.iterrows()
-            ]
-            top_assists = agg.sort_values("assists", ascending=False).head(3)
-            result["top_assisters"] = [
-                {"player": name, "assists": int(row["assists"]), "goals": int(row["goals"])}
-                for name, row in top_assists.iterrows()
-            ]
-    except Exception as e:
-        log.warning("Team top scorers lookup failed: %s", e)
-
-    # Recent results for this team
-    results_data = load_json_safe(UPCOMING_DIR / "results.json")
-    results_all = results_data.get("results", {})
-    team_results = []
-    if isinstance(results_all, dict):
-        for key, r in results_all.items():
-            if r.get("home_team") == team or r.get("away_team") == team:
-                team_results.append({
-                    "match": r.get("match"),
-                    "score": f"{r.get('home_score')}-{r.get('away_score')}",
-                    "result": r.get("result"),
-                    "date": (r.get("commence_time", "") or "")[:10],
-                })
-    if team_results:
-        result["recent_results"] = team_results
+        players = _record_table("players", _PLAYER_COLUMNS)
+        season = _latest_season(players) or get_current_season()
+        squad = _club_scorers(players, team, season)
+        result["scorers_season"] = season
+        result["top_scorers"] = [man for man in squad if man["goals"]][:5]
+        result["top_assisters"] = [
+            {key: man[key] for key in ("player", "assists", "goals", "xa", "minutes")}
+            for man in sorted(squad, key=lambda man: -(man["assists"] or 0))
+            if man["assists"]
+        ][:3]
+    except RecordUnreadable as e:
+        problems.append(f"scorers: {e}")
+    try:
+        result["recent_results"] = _club_results(_record_table("matches", _MATCH_COLUMNS), team)
+    except RecordUnreadable as e:
+        problems.append(f"recent results: {e}")
+    result["record"] = "unreadable" if problems else "ok"
+    if problems:
+        result["record_detail"] = f"{'; '.join(problems)}. {_UNREADABLE}"
+    result["_note"] = _RECORD_NOTE
 
     return json.dumps(result, default=str)
 
 
-def _normalize_name(name: str) -> str:
-    """Strip accents and normalize for fuzzy player name matching."""
-    import unicodedata
-    # Manual mapping for chars that NFKD doesn't decompose (Turkish, etc.)
-    _EXTRA = str.maketrans("ıİşŞğĞçÇöÖüÜ", "iIssgGcCoOuU")
-    nfkd = unicodedata.normalize("NFKD", name.translate(_EXTRA))
-    return "".join(c for c in nfkd if not unicodedata.combining(c)).lower().strip()
+# How much of the player page's payload a chat answer is handed.
+_LAST_MATCHES = 8
+_CANDIDATES = 8  # of the men an ambiguous question could mean; the rest are counted
+_LOG_KEYS = (
+    "date",
+    "is_starter",
+    "minutes",
+    "goals",
+    "assists",
+    "total_shots",
+    "shots_on_target",
+    "xg",
+    "xa",
+    "yellow_cards",
+    "red_cards",
+)
+_SEASON_KEYS = ("season", "matches", "starts", "minutes", "goals", "assists", "xg", "xa")
+_KEEPER_LOG_KEYS = ("saves", "goals_conceded")
+_KEEPER_KEYS = (*_KEEPER_LOG_KEYS, "clean_sheets")
+_PLAYER_NOTE = (
+    _RECORD_NOTE + " season_stats is his last season with a league match (played_this_season: is it the current "
+    "one). A per-90 rate is null under ninety minutes. market_value_season dates the value; contract_until is "
+    "this season's squad page only; arrival is his own signing at his current club. No wage data."
+)
 
 
-def _player_name_match(series, query: str):
-    """Match player names with accent-insensitive, multi-word search."""
-    import pandas as pd
-    query_norm = _normalize_name(query)
-    words = query_norm.split()
+def _name_words(name) -> tuple[str, ...]:
+    """A name as the words a question is matched on: no case, no accents, the
+    letters no accent can be stripped from spelled plainly (``lineup_predictor.
+    _fold``: Højlund is "hojlund", Yıldız "yildiz"), a hyphen is a space and an
+    apostrophe nothing (M'Bala is "mbala")."""
+    from scripts.prediction.lineup_predictor import _fold
 
-    # Normalize the entire series once
-    normalized = series.apply(lambda x: _normalize_name(str(x)) if pd.notna(x) else "")
-
-    # All words must appear in the normalized name
-    mask = pd.Series(True, index=series.index)
-    for word in words:
-        mask = mask & normalized.str.contains(word, na=False)
-    return mask
+    return tuple(_fold(name).replace("-", " ").replace("'", "").replace("\u2019", "").split())
 
 
-def played_bracket_context(res, national_team, next_match_date) -> str:
-    """Describe who the winner of the team's next match would face, asserting ONLY
-    resolved results. If the other same-round tie is unplayed, name it as unresolved
-    ('the France/Spain winner') — never state an outcome the results file hasn't
-    recorded. Guards against the user being ahead of our data (they may know Spain
-    won before international_results.csv does)."""
-    import pandas as pd
-    try:
-        nd = pd.to_datetime(next_match_date)
-        # other matches within ±1 day of this fixture = same knockout round
-        same_round = res[
-            (res["date"] >= nd - pd.Timedelta(days=1))
-            & (res["date"] <= nd + pd.Timedelta(days=1))
-        ]
-        others = same_round[
-            (same_round["home_team"] != national_team)
-            & (same_round["away_team"] != national_team)
-            & same_round["home_team"].notna()
-        ]
-        if others.empty:
-            return ""
-        o = others.iloc[0]
-        h, a = o["home_team"], o["away_team"]
-        if pd.notna(o.get("home_score")) and pd.notna(o.get("away_score")):
-            # resolved — name the actual winner
-            hs, as_ = int(o["home_score"]), int(o["away_score"])
-            winner = h if hs > as_ else (a if as_ > hs else None)
-            if winner:
-                return (
-                    f"The other same-round tie ({h} vs {a}) is RESOLVED: {winner} won "
-                    f"({hs}-{as_}), so the winner of this match would face {winner} next."
-                )
-            return f"The other same-round tie {h} vs {a} finished level ({hs}-{as_}, decided on/after)."
-        # unresolved — do NOT assert a winner even if the user claims one
-        return (
-            f"The other same-round tie ({h} vs {a}) has NOT been played/recorded in our "
-            f"data yet, so the winner of this match would face the {h}/{a} winner — do not "
-            f"state which of them advances unless our results file shows the score."
+def _fits(asked: tuple[str, ...], words: tuple[str, ...]) -> bool:
+    """Is every word of the question in the name? A single letter is an
+    initial: it stands for a word of the name that begins with it."""
+    return all(any(word.startswith(one) for word in words) if len(one) == 1 else one in words for one in asked)
+
+
+def _find_player(record, query: str, team: str | None, season: str | None):
+    """Who a chat question means: ``((club, name as the record lists him), [])``,
+    or ``(None, the men it could mean)``, the one who played last first.
+
+    A page link carries a name the record wrote; a chat question is free text
+    over three thousand names, so this is stricter than the page's matcher. A
+    man fits when every word of the question is in his name, and the answer is
+    a man only when one man is left, asked in this order:
+
+    1. the men listed under exactly these words with a match in ``season``;
+    2. the men listed under exactly these words whenever they played, together
+       with the men of ``season`` the words fit;
+    3. everybody the words fit.
+
+    More than one at a step names them all and picks nobody: "Martinez" at
+    Inter is Lautaro and Josep (the old lookup answered with one man's matches
+    beside the other's market value), "Robinho" is the one who stopped in 2014
+    and Robinho Junior, "Lopez" is seven men. A man is his player id; one name
+    on two ids (13 in the record) is two men.
+
+    With a club the page's rule comes first: a name as the record writes it is
+    the man who played there last under it. Every man is reached by his own
+    name and a club of his (measured on all 3,152), also "Pedro" at Fiorentina,
+    whose whole name is one word of a later team-mate's."""
+    asked = _name_words(query)
+    pool = record if team is None else record[record["team"] == team]
+    if not asked or pool.empty:
+        return None, []
+    latest = (
+        pool[["player_id", "player_name", "team", "date", "season"]]
+        .sort_values("date")
+        .groupby("player_id")
+        .tail(1)
+        .sort_values("date", ascending=False)
+    )
+    fits = []
+    for row in latest.itertuples(index=False):
+        words = _name_words(row.player_name)
+        if _fits(asked, words):
+            fits.append(
+                {
+                    "name": str(row.player_name),
+                    "team": str(row.team),
+                    "last_match": str(row.date)[:10],
+                    "exact": words == asked,
+                    "now": str(row.season) == season,
+                }
+            )
+    exact = [man for man in fits if man["exact"]]
+    if team is not None and exact:
+        return (exact[0]["team"], exact[0]["name"]), []
+    for men in ([man for man in exact if man["now"]], [man for man in fits if man["exact"] or man["now"]], fits):
+        if len(men) == 1:
+            return (men[0]["team"], men[0]["name"]), []
+        if men:
+            return None, [{key: man[key] for key in ("name", "team", "last_match")} for man in men]
+    return None, []
+
+
+def _scoreline(match: dict) -> str:
+    """"Inter 2-1 Parma" from a line of the page's match log; the two clubs
+    alone when the record holds no score for the match."""
+    home, away = match["home_score"], match["away_score"]
+    score = "vs" if home is None or away is None else f"{home}-{away}"
+    return f"{match['home_team']} {score} {match['away_team']}"
+
+
+def _player_answer(query: str, page: dict) -> dict:
+    """The player page's payload as a chat answer is handed it: the same
+    numbers, the log cut to his last matches, one line per season at a club."""
+    profile = page["player"]
+    keeper = bool(profile.get("is_gk"))
+    answer: dict[str, Any] = {
+        "query": query,
+        "record": page["record"],
+        "transfermarkt": page["transfermarkt"],
+        "_note": _PLAYER_NOTE,
+        "current_season": page["current_season"],
+        "player": profile,
+    }
+    if page.get("transfermarkt_arrival"):
+        answer["transfermarkt_arrival"] = page["transfermarkt_arrival"]
+    if page["record"] != "ok":
+        answer["record_detail"] = (
+            f"The match record holds no league match of a player called '{profile['name']}' at {profile['team']}. "
+            "Say so. Anything under `player` is his club's Transfermarkt squad page."
         )
-    except Exception:  # noqa: BLE001
-        return ""
+        return answer
+
+    stats = page["season_stats"]
+    career = page["career"]
+    extra = _KEEPER_KEYS if keeper else ()
+    answer["played_this_season"] = stats.get("season") == page["current_season"]
+    answer["season_stats"] = stats
+    answer["last_matches"] = [
+        {"match": _scoreline(match), **{key: match[key] for key in _LOG_KEYS + (_KEEPER_LOG_KEYS if keeper else ())}}
+        for match in page["match_log"][:_LAST_MATCHES]
+    ]
+    answer["last_10_matches"] = {key: career["recent"].get(key) for key in _SEASON_KEYS[1:] + extra}
+    answer["career"] = {key: value for key, value in career.items() if key != "recent"}
+    answer["seasons_without_a_league_match"] = [season for gap in page["career_gaps"] for season in gap["seasons"]]
+    answer["market_value_history"] = page["market_value_history"]
+    # last: a long career is cut from the end (Telegram at 6,000 characters), and
+    # what goes is the oldest seasons of the oldest club
+    answer["clubs"] = [
+        {
+            "team": club["team"],
+            "first_season": club["first_season"],
+            "last_season": club["last_season"],
+            "matches": club["total_matches"],
+            "seasons": [{key: line.get(key) for key in _SEASON_KEYS + extra} for line in club["by_season"]],
+        }
+        for club in page["career_history"]
+    ]
+    return answer
 
 
 def _tool_get_player_stats(args: dict) -> str:
-    player_q = args.get("player", "").lower().strip()
-    team_q = args.get("team", "").strip()
-    if not player_q:
+    """One player, from the match record: the payload his page is built from
+    (``web.match_record.player_payload``), cut to what a chat answer needs.
+
+    ``record`` in the answer is "ok", "no_player", "ambiguous" (the question
+    is not one man's name: who it could be is listed, nobody is picked) or
+    "unreadable"."""
+    from web.match_record import player_payload
+
+    query = str(args.get("player") or "").strip()
+    team_q = str(args.get("team") or "").strip()
+    if not query:
         return json.dumps({"error": "Please provide a player name."})
 
-    result: dict[str, Any] = {"query": args.get("player")}
-
-    # 1. Season stats from player_stats.parquet (141 columns, per-match)
     try:
-        import pandas as pd
-        df = pd.read_parquet(DATA_DIR / "parsed" / "player_stats.parquet")
-        # Current season
-        current = df[df["season"] == "2025-2026"] if "season" in df.columns else df[df["match_date"] >= "2025-08-01"]
+        record = _record_table("players", _PLAYER_COLUMNS)
+    except RecordUnreadable as e:
+        return json.dumps({"query": query, "record": "unreadable", "record_detail": f"{e}. {_UNREADABLE}"})
+    team = _club_in_record(team_q, record) if team_q else None
+    if team_q and not team:
+        return json.dumps({"query": query, "error": f"No club called '{team_q}' in the match record."})
 
-        # Fuzzy search by player name (accent-insensitive, multi-word)
-        mask = _player_name_match(current["player"], player_q)
-        if team_q:
-            team_resolved = _resolve_team(team_q)
-            if team_resolved:
-                mask = mask & (current["team"] == team_resolved)
-
-        player_rows = current[mask]
-
-        if not player_rows.empty:
-            # Get canonical player name (most common match)
-            player_name = player_rows["player"].mode().iloc[0]
-            team_name = player_rows["team"].mode().iloc[0]
-            player_rows = player_rows[player_rows["player"] == player_name]
-
-            total_matches = len(player_rows)
-            total_minutes = player_rows["minutes"].sum()
-            per90 = total_minutes / 90 if total_minutes > 0 else 1
-
-            season_stats = {
-                "player": player_name,
-                "team": team_name,
-                "position": player_rows["position"].mode().iloc[0] if "position" in player_rows.columns and not player_rows["position"].isna().all() else "?",
-                "matches": total_matches,
-                "minutes": int(total_minutes),
-                "goals": int(player_rows["goals"].sum()),
-                "assists": int(player_rows["assists"].sum()),
-                # FBref xG in the parsed parquet is often broken (sums to 0.0 even
-                # for a striker with goals+shots). A 0.0 next to real shots is a
-                # DATA GAP, not reality — null it so the model uses Understat's real
-                # xG (surfaced in understat_history) instead of quoting a false 0.0.
-                "xg": (
-                    round(player_rows["xg"].sum(), 2)
-                    if "xg" in player_rows.columns and player_rows["xg"].sum() > 0
-                    else None
-                ),
-                "xa": (
-                    round(player_rows["xg_assist"].sum(), 2)
-                    if "xg_assist" in player_rows.columns and player_rows["xg_assist"].sum() > 0
-                    else None
-                ),
-                "shots": int(player_rows["shots"].sum()) if "shots" in player_rows.columns else None,
-                "shots_on_target": int(player_rows["shots_on_target"].sum()) if "shots_on_target" in player_rows.columns else None,
-                "yellow_cards": int(player_rows["cards_yellow"].sum()) if "cards_yellow" in player_rows.columns else None,
-                "red_cards": int(player_rows["cards_red"].sum()) if "cards_red" in player_rows.columns else None,
-                "tackles_won": int(player_rows["tackles_won"].sum()) if "tackles_won" in player_rows.columns else None,
-                "interceptions": int(player_rows["interceptions"].sum()) if "interceptions" in player_rows.columns else None,
-                "goals_per_90": round(player_rows["goals"].sum() / per90, 2),
-                "assists_per_90": round(player_rows["assists"].sum() / per90, 2),
+    found, candidates = _find_player(record, query, team, _latest_season(record))
+    if found is None and candidates:
+        return json.dumps(
+            {
+                "query": query,
+                "record": "ambiguous",
+                "candidates": candidates[:_CANDIDATES],
+                **({"more_candidates": len(candidates) - _CANDIDATES} if len(candidates) > _CANDIDATES else {}),
+                "record_detail": "The record has no single player of exactly this name; `candidates` lists who it "
+                "could be. Ask which one is meant, or call again with a candidate's full name (and `team` when two "
+                "share it). Do not pick one and do not mix their numbers.",
+            },
+            default=str,
+        )
+    if found is None and team is None:
+        return json.dumps(
+            {
+                "query": query,
+                "record": "no_player",
+                "record_detail": f"The match record holds no player called '{query}'. Say so. A signing with no "
+                "league match yet is only on his club's squad page: call again with `team`.",
             }
-            result["season_stats"] = season_stats
-
-            # Recent form (last 5 matches)
-            recent = player_rows.sort_values("match_date", ascending=False).head(5)
-            result["recent_form"] = [
-                {
-                    "date": str(r["match_date"])[:10],
-                    "minutes": int(r["minutes"]),
-                    "goals": int(r["goals"]),
-                    "assists": int(r["assists"]),
-                    "shots": int(r.get("shots", 0)),
-                    "xg": round(r.get("xg", 0), 2),
-                }
-                for _, r in recent.iterrows()
-            ]
-
-            # Compare to teammates — is this the best player?
-            team_players = current[current["team"] == team_name]
-            team_agg = team_players.groupby("player").agg(
-                goals=("goals", "sum"),
-                assists=("assists", "sum"),
-                minutes=("minutes", "sum"),
-            ).sort_values("goals", ascending=False)
-            rank_goals = list(team_agg.index).index(player_name) + 1 if player_name in team_agg.index else None
-            team_agg_assists = team_agg.sort_values("assists", ascending=False)
-            rank_assists = list(team_agg_assists.index).index(player_name) + 1 if player_name in team_agg_assists.index else None
-            result["team_ranking"] = {
-                "goals_rank": rank_goals,
-                "assists_rank": rank_assists,
-                "total_players": len(team_agg),
-                "team_top_scorer": team_agg.index[0],
-                "team_top_scorer_goals": int(team_agg.iloc[0]["goals"]),
-            }
-    except Exception as e:
-        log.warning("Player parquet lookup failed: %s", e)
-
-    # 2. Per-match detailed performance from Sofascore (80 columns, includes today)
-    try:
-        import pandas as pd
-        sof_path = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
-        if sof_path.exists():
-            sof = pd.read_parquet(sof_path)
-            sof_mask = _player_name_match(sof["player_name"], player_q)
-            if team_q:
-                team_resolved = _resolve_team(team_q)
-                if team_resolved:
-                    sof_mask = sof_mask & (sof["team"] == team_resolved)
-            sof_rows = sof[sof_mask]
-            if not sof_rows.empty:
-                player_name_sof = sof_rows["player_name"].mode().iloc[0]
-                sof_rows = sof_rows[sof_rows["player_name"] == player_name_sof]
-
-                # Last 5 detailed match performances
-                recent_sof = sof_rows.sort_values("date", ascending=False).head(5)
-                # Pre-render recent form as markdown table to prevent hallucination
-                form_header = "| Date | Opponent | Min | Rating | G | A | xG | Shots | SoT | KeyP |"
-                form_sep = "|------|----------|-----|--------|---|---|-----|-------|-----|------|"
-                form_rows = [form_header, form_sep]
-                for _, r in recent_sof.iterrows():
-                    rating = round(float(r.get("rating", 0)), 1) if pd.notna(r.get("rating")) else "-"
-                    xg = round(float(r.get("xg", 0)), 2) if pd.notna(r.get("xg")) else "-"
-                    venue = "H" if r.get("is_home") else "A"
-                    form_rows.append(
-                        f"| {str(r.get('date', ''))[:10]} | {r.get('opponent', '')} ({venue}) "
-                        f"| {int(r.get('minutes', 0))} | **{rating}** "
-                        f"| {int(r.get('goals', 0))} | {int(r.get('assists', 0))} "
-                        f"| {xg} | {int(r.get('total_shots', 0))} "
-                        f"| {int(r.get('shots_on_target', 0))} | {int(r.get('key_passes', 0))} |"
-                    )
-                latest_rating = round(float(recent_sof.iloc[0].get("rating", 0)), 1) if pd.notna(recent_sof.iloc[0].get("rating")) else "?"
-                result["match_performances"] = (
-                    f"EXACT DATA — DO NOT MODIFY THESE NUMBERS.\n"
-                    f"Latest match rating: {latest_rating}\n\n"
-                    + "\n".join(form_rows)
-                )
-
-                # Season-aggregate advanced Sofascore stats (2025-26 only). sof_rows
-                # spans ALL seasons (2017→2026), so scope to the current season before
-                # summing or a 30-year-old's career totals would leak in. These are the
-                # role-defining numbers the tool didn't surface: passing volume, defensive
-                # work rate, duels/aerials, creativity (big chances), and GK saves — all
-                # 100%-filled columns, verified. Per-90 where volume matters.
-                try:
-                    cur_sof = sof_rows[sof_rows["date"] >= "2025-08-01"] if "date" in sof_rows.columns else sof_rows
-                    if not cur_sof.empty:
-                        smin = float(cur_sof["minutes"].sum())
-                        p90 = smin / 90 if smin > 0 else 1
-
-                        def _ssum(col):
-                            return float(cur_sof[col].sum()) if col in cur_sof.columns else 0.0
-
-                        def _savg(col):
-                            return round(float(cur_sof[col].mean()), 2) if col in cur_sof.columns and cur_sof[col].notna().any() else None
-
-                        acc_p = _ssum("accurate_passes")
-                        tot_p = _ssum("total_passes")
-                        d_won = _ssum("duels_won")
-                        d_lost = _ssum("duels_lost")
-                        acc_lb = _ssum("accurate_long_balls")
-                        tot_lb = _ssum("total_long_balls")
-                        adv = {
-                            "matches": int(len(cur_sof)),
-                            "minutes": int(smin),
-                            "avg_rating": _savg("rating"),
-                            # passing / involvement
-                            "accurate_passes_total": int(acc_p),
-                            "passes_per_90": round(acc_p / p90, 1),
-                            "pass_accuracy_pct": round(100 * acc_p / tot_p, 1) if tot_p > 0 else None,
-                            "long_ball_accuracy_pct": round(100 * acc_lb / tot_lb, 1) if tot_lb > 0 else None,
-                            "touches_per_90": round(_ssum("touches") / p90, 1),
-                            "ball_recoveries_per_90": round(_ssum("ball_recoveries") / p90, 2),
-                            "possession_lost_per_90": round(_ssum("possession_lost") / p90, 1),
-                            # creativity
-                            "big_chances_created": int(_ssum("big_chances_created")),
-                            "big_chances_missed": int(_ssum("big_chances_missed")),
-                            "key_passes_per_90": round(_ssum("key_passes") / p90, 2),
-                            # defensive work rate
-                            "tackles": int(_ssum("tackles")),
-                            "interceptions": int(_ssum("interceptions")),
-                            "clearances": int(_ssum("clearances")),
-                            "blocks": int(_ssum("blocks")),
-                            "tackles_plus_int_per_90": round((_ssum("tackles") + _ssum("interceptions")) / p90, 2),
-                            "errors_leading_to_goal": int(_ssum("error_to_goal")),
-                            # duels
-                            "duels_won": int(d_won),
-                            "duel_win_pct": round(100 * d_won / (d_won + d_lost), 1) if (d_won + d_lost) > 0 else None,
-                            "aerials_won": int(_ssum("aerial_won")),
-                            # discipline
-                            "fouls": int(_ssum("fouls")),
-                            "was_fouled": int(_ssum("was_fouled")),
-                        }
-                        # Goalkeeper-only: saves (populated only for keepers — ~6% of rows).
-                        saves = _ssum("saves")
-                        if saves > 0:
-                            adv["saves"] = int(saves)
-                            adv["saves_per_90"] = round(saves / p90, 2)
-                        adv["_note"] = (
-                            "Season 2025-26 Sofascore aggregates. big_chances_missed vs "
-                            "goals = finishing waste; tackles_plus_int_per_90 = defensive "
-                            "work rate; pass_accuracy_pct + touches = involvement/security; "
-                            "duel_win_pct = physical dominance; errors_leading_to_goal is a "
-                            "hard red flag. Exact numbers — do not modify."
-                        )
-                        result["season_advanced_stats"] = adv
-                except Exception as e:  # noqa: BLE001 — advanced block is enrichment; never blocks
-                    log.warning("Advanced Sofascore aggregate failed: %s", e)
-
-                # Most recent match: add full team sheet + match events
-                latest = recent_sof.iloc[0]
-                latest_match_id = latest.get("match_id")
-                latest_team = latest.get("team", "")
-                latest_date = str(latest.get("date", ""))[:10]
-
-                if latest_match_id is not None:
-                    # Full team sheet for the match
-                    teammates = sof[
-                        (sof["match_id"] == latest_match_id) &
-                        (sof["team"] == latest_team)
-                    ].sort_values("is_starter", ascending=False)
-
-                    team_sheet = []
-                    for _, tm in teammates.sort_values("rating", ascending=False).iterrows():
-                        team_sheet.append({
-                            "player": tm.get("player_name", ""),
-                            "position": tm.get("position", ""),
-                            "minutes": int(tm.get("minutes", 0)),
-                            "starter": bool(tm.get("is_starter", False)),
-                            "rating": round(float(tm.get("rating", 0)), 1) if pd.notna(tm.get("rating")) else None,
-                            "goals": int(tm.get("goals", 0)),
-                            "assists": int(tm.get("assists", 0)),
-                            "xg": round(float(tm.get("xg", 0)), 2) if pd.notna(tm.get("xg")) else None,
-                            "shots": int(tm.get("total_shots", 0)),
-                            "key_passes": int(tm.get("key_passes", 0)),
-                        })
-                    # Don't send raw team_sheet JSON — only send pre-rendered table
-                    # to prevent Haiku from fabricating different numbers
-
-                    # Pre-render markdown table — Claude MUST copy verbatim
-                    header = "| Player | Pos | Min | Rating | G | A | Shots | KeyP |"
-                    sep = "|--------|-----|-----|--------|---|---|-------|------|"
-                    rows = [header, sep]
-                    for p in team_sheet:
-                        r = p["rating"] if p["rating"] else "-"
-                        rows.append(f"| {p['player']} | {p['position']} | {p['minutes']} | **{r}** | {p['goals']} | {p['assists']} | {p['shots']} | {p['key_passes']} |")
-                    best = team_sheet[0] if team_sheet else None
-                    best_note = f"Best rated: {best['player']} ({best['rating']})" if best else ""
-                    result["latest_match_team_sheet"] = (
-                        f"VERIFIED SOFASCORE DATA — COPY THIS TABLE EXACTLY, DO NOT CHANGE ANY NUMBERS:\n"
-                        f"{best_note}\n\n"
-                        + "\n".join(rows)
-                    )
-
-                    # Match events (goals, cards, subs)
-                    inc_path = DATA_DIR / "external" / "sofascore" / "match_incidents.parquet"
-                    if inc_path.exists():
-                        try:
-                            inc = pd.read_parquet(inc_path)
-                            match_events = inc[(inc["match_id"] == latest_match_id)
-                                               & (inc["incident_type"] != "var_checked")].sort_values("minute")  # backfill marker rows are not events
-                            events = []
-                            for _, ev in match_events.iterrows():
-                                evt = {
-                                    "minute": int(ev.get("minute", 0)),
-                                    "type": ev.get("incident_type", ""),
-                                    "detail": ev.get("incident_class", ""),
-                                }
-                                if ev.get("incident_type") == "goal":
-                                    evt["scorer"] = ev.get("player_name", "")
-                                    evt["assist"] = ev.get("assist_player", "")
-                                    evt["goal_type"] = ev.get("goal_type", ev.get("incident_class", ""))
-                                elif ev.get("incident_type") == "substitution":
-                                    evt["player_in"] = ev.get("player_in_name", "")
-                                    # Infer player_out from starters who left at this minute
-                                    sub_min = int(ev.get("minute", 0))
-                                    possible_out = teammates[
-                                        (teammates["is_starter"] == True) &
-                                        (teammates["minutes"] <= sub_min + 2) &
-                                        (teammates["minutes"] >= sub_min - 2) &
-                                        (teammates["minutes"] < 90)
-                                    ]
-                                    if not possible_out.empty:
-                                        evt["player_out"] = possible_out.iloc[0].get("player_name", "")
-                                elif ev.get("incident_type") == "card":
-                                    evt["player"] = ev.get("player_name", "")
-                                    evt["card"] = ev.get("card_type", ev.get("incident_class", ""))
-                                events.append(evt)
-                            if events:
-                                result["latest_match_events"] = events
-                        except Exception:
-                            pass
-
-                    # Player's usual position vs this match position
-                    if "season_stats" in result or not sof_rows.empty:
-                        usual_pos = sof_rows["position"].mode().iloc[0] if not sof_rows["position"].isna().all() else None
-                        match_pos = latest.get("position", "")
-                        if usual_pos and match_pos and usual_pos != match_pos:
-                            result["position_change"] = {
-                                "usual": usual_pos,
-                                "today": match_pos,
-                                "note": f"Played as {match_pos} instead of usual {usual_pos}",
-                            }
-
-                # If no season stats from FBref, compute from Sofascore
-                if "season_stats" not in result:
-                    current_sof = sof_rows[sof_rows["date"] >= "2025-08-01"]
-                    if not current_sof.empty:
-                        total_min = current_sof["minutes"].sum()
-                        per90 = total_min / 90 if total_min > 0 else 1
-                        result["season_stats"] = {
-                            "player": player_name_sof,
-                            "team": current_sof["team"].mode().iloc[0],
-                            "position": current_sof["position"].mode().iloc[0] if not current_sof["position"].isna().all() else "?",
-                            "matches": len(current_sof),
-                            "minutes": int(total_min),
-                            "starts": int(current_sof["is_starter"].sum()),
-                            "goals": int(current_sof["goals"].sum()),
-                            "assists": int(current_sof["assists"].sum()),
-                            "xg": round(current_sof["xg"].sum(), 2) if "xg" in current_sof.columns else None,
-                            "xa": round(current_sof["xa"].sum(), 2) if "xa" in current_sof.columns else None,
-                            "shots": int(current_sof["total_shots"].sum()),
-                            "shots_on_target": int(current_sof["shots_on_target"].sum()),
-                            "key_passes": int(current_sof["key_passes"].sum()),
-                            "avg_rating": round(current_sof["rating"].mean(), 2) if not current_sof["rating"].isna().all() else None,
-                            "goals_per_90": round(current_sof["goals"].sum() / per90, 2),
-                            "assists_per_90": round(current_sof["assists"].sum() / per90, 2),
-                            "xg_per_90": round(current_sof["xg"].sum() / per90, 2) if "xg" in current_sof.columns else None,
-                            "shots_per_90": round(current_sof["total_shots"].sum() / per90, 2),
-                        }
-
-                # --- Availability / injury detection ---
-                try:
-                    from datetime import date as dt_date
-                    from datetime import timedelta
-                    player_team = sof_rows["team"].mode().iloc[0]
-                    current_season_sof = sof_rows[sof_rows["date"] >= "2025-08-01"]
-                    if not current_season_sof.empty:
-                        # All team match dates this season
-                        team_season = sof[(pd.to_datetime(sof["date"]) >= pd.Timestamp("2025-08-01")) & (sof["team"] == player_team)]
-                        all_team_dates = sorted(pd.to_datetime(team_season["date"]).dt.date.unique())
-                        player_dates = set(pd.to_datetime(current_season_sof["date"]).dt.date.unique())
-
-                        team_total = len(all_team_dates)
-                        player_total = len(player_dates)
-                        missed_dates = sorted([d for d in all_team_dates if d not in player_dates])
-                        matches_missed = len(missed_dates)
-
-                        availability = {
-                            "team_matches_played": team_total,
-                            "player_appearances": player_total,
-                            "matches_missed": matches_missed,
-                            "availability_pct": round(100 * player_total / team_total, 1) if team_total else 100,
-                        }
-
-                        # Find longest consecutive absence
-                        if missed_dates:
-                            streaks = []
-                            streak_start = missed_dates[0]
-                            prev = missed_dates[0]
-                            for i in range(1, len(missed_dates)):
-                                if (missed_dates[i] - prev).days <= 21:  # within ~2 matchweeks
-                                    prev = missed_dates[i]
-                                else:
-                                    streaks.append((streak_start, prev, len([d for d in missed_dates if streak_start <= d <= prev])))
-                                    streak_start = missed_dates[i]
-                                    prev = missed_dates[i]
-                            streaks.append((streak_start, prev, len([d for d in missed_dates if streak_start <= d <= prev])))
-
-                            longest = max(streaks, key=lambda s: s[2])
-                            if longest[2] >= 3:  # 3+ consecutive missed matches = significant absence
-                                availability["longest_absence"] = {
-                                    "from": str(longest[0]),
-                                    "to": str(longest[1]),
-                                    "matches_missed": longest[2],
-                                    "duration_days": (longest[1] - longest[0]).days,
-                                }
-
-                            # Current status: is the player currently absent?
-                            today = dt_date.today()
-                            last_played = max(player_dates)
-                            last_team_match = max(all_team_dates)
-
-                            if last_played < last_team_match:
-                                # Missed recent matches
-                                recent_missed = len([d for d in missed_dates if d > last_played])
-                                availability["current_status"] = "absent"
-                                availability["last_played"] = str(last_played)
-                                availability["consecutive_missed"] = recent_missed
-                                availability["days_since_last_match"] = (today - last_played).days
-                            else:
-                                # Played the most recent match
-                                if matches_missed >= 3:
-                                    availability["current_status"] = "returning"
-                                    availability["last_played"] = str(last_played)
-                                    # Find when the absence ended
-                                    pre_return_gap = [s for s in streaks if s[1] >= last_played - timedelta(days=30)]
-                                    if pre_return_gap:
-                                        gap = max(pre_return_gap, key=lambda s: s[2])
-                                        availability["returned_after"] = {
-                                            "absent_from": str(gap[0]),
-                                            "absent_to": str(gap[1]),
-                                            "matches_missed": gap[2],
-                                        }
-                                else:
-                                    availability["current_status"] = "fit"
-
-                        # --- Ground the absence REASON from the injury feed ---
-                        # The block above detects WHEN a player was absent (gap in
-                        # match dates) but not WHY. The Transfermarkt injury snapshots
-                        # (data/external/injuries/) carry injury_type + expected_return.
-                        # Attach the documented reason ONLY when a snapshot's window
-                        # overlaps the detected absence — never infer/invent a cause.
-                        try:
-                            absence = availability.get("longest_absence") or availability.get("returned_after")
-                            if absence:
-                                from datetime import date as _dt_date
-                                a_from = pd.to_datetime(absence.get("from") or absence.get("absent_from")).date()
-                                a_to = pd.to_datetime(absence.get("to") or absence.get("absent_to")).date()
-                                inj_dir = _BASE / "data" / "external" / "injuries"
-                                reason = None
-                                if inj_dir.exists():
-                                    # snapshots whose scrape date falls in/near the window
-                                    for snap in sorted(inj_dir.glob("injuries_*.parquet")):
-                                        # parse date from filename injuries_YYYY-MM-DD[...].parquet
-                                        import re as _re
-                                        m = _re.search(r"(\d{4}-\d{2}-\d{2})", snap.name)
-                                        if not m:
-                                            continue
-                                        snap_date = pd.to_datetime(m.group(1)).date()
-                                        # only snapshots inside the absence window (± a few days)
-                                        if not (a_from - timedelta(days=7) <= snap_date <= a_to + timedelta(days=7)):
-                                            continue
-                                        idf = pd.read_parquet(snap)
-                                        ncol = next((c for c in idf.columns if c.lower() in ("player_name", "name", "player")), None)
-                                        if ncol is None:
-                                            continue
-                                        # tight match: player name AND same team (guards
-                                        # "Lautaro Valenti"/Parma vs "Lautaro Martínez"/Inter)
-                                        cand = idf[_player_name_match(idf[ncol], player_q)]
-                                        if "team" in idf.columns and player_team:
-                                            cand = cand[cand["team"].astype(str).apply(
-                                                lambda t: _normalize_name(str(t)) == _normalize_name(str(player_team))
-                                                or _normalize_name(str(player_team)) in _normalize_name(str(t))
-                                            )]
-                                        cand = cand[cand.get("is_currently_out", True) == True] if "is_currently_out" in cand.columns else cand
-                                        if not cand.empty:
-                                            row = cand.iloc[0]
-                                            itype = str(row.get("injury_type", "") or "").strip()
-                                            exp_ret = row.get("expected_return")
-                                            if itype:
-                                                reason = {
-                                                    "injury_type": itype,
-                                                    "source": str(row.get("source", "transfermarkt")),
-                                                    "recorded_on": str(snap_date),
-                                                }
-                                                if pd.notna(exp_ret) and str(exp_ret).strip():
-                                                    reason["expected_return_at_time"] = str(exp_ret)[:10]
-                                                break  # first overlapping snapshot with a type wins
-                                if reason:
-                                    availability["absence_reason"] = reason
-                                else:
-                                    availability["absence_reason"] = "NOT_IN_DATA — the injury feed has no record covering this absence window; state the absence but do NOT invent a cause (do not say 'injury', 'suspension', 'rested' unless this field carries it)."
-                        except Exception as _ie:  # noqa: BLE001
-                            log.warning("Absence-reason lookup failed: %s", _ie)
-
-                        result["availability"] = availability
-                except Exception as e:
-                    log.warning("Availability analysis failed: %s", e)
-
-    except Exception as e:
-        log.warning("Sofascore player lookup failed: %s", e)
-
-    # 4. Market value + contract + salary estimate (2026-27 squad data). Lets the
-    #    assistant answer "he earns X/month, has N years left, and last season
-    #    played…" in one breath. Salary is a Capology ESTIMATE (fixed gross, excl.
-    #    bonuses) — labeled as such so the model never states it as official.
-    try:
-        import pandas as pd
-        tm_dir = DATA_DIR / "external" / "transfermarkt"
-        mv_path = tm_dir / f"market_values_{season_file_suffix()}.parquet"
-        if mv_path.exists():
-            mv = pd.read_parquet(mv_path)
-            mmask = _player_name_match(mv["player_name"], player_q)
-            if team_q:
-                tr = _resolve_team(team_q)
-                if tr and "team" in mv.columns:
-                    mmask = mmask & (mv["team"] == tr)
-            hit = mv[mmask]
-            if not hit.empty:
-                row = hit.iloc[0]
-                market = {
-                    "team": row.get("team"),
-                    "market_value_eur": int(row["market_value_eur"]) if pd.notna(row.get("market_value_eur")) else None,
-                    "age": int(row["age"]) if pd.notna(row.get("age")) else None,
-                    "contract_until": str(row["contract_until"])[:10] if pd.notna(row.get("contract_until")) else None,
-                    "nationality": row.get("nationality"),
-                }
-                # Capology salary estimate, matched by (team, fuzzy name).
-                sal_path = tm_dir / f"salaries_{season_file_suffix()}.parquet"
-                if sal_path.exists():
-                    sal = pd.read_parquet(sal_path)
-                    smask = _player_name_match(sal["player_name"], player_q)
-                    if pd.notna(row.get("team")) and "team" in sal.columns:
-                        smask = smask & (sal["team"] == row.get("team"))
-                    shit = sal[smask]
-                    if not shit.empty:
-                        s = shit.iloc[0]
-                        ann = int(s["annual_gross_eur"]) if pd.notna(s.get("annual_gross_eur")) else None
-                        market["salary_estimate"] = {
-                            "source": "Capology estimate (fixed gross, excludes bonuses — NOT an official figure)",
-                            "verified_by_capology": bool(s.get("verified")),
-                            "annual_gross_eur": ann,
-                            "monthly_gross_eur": int(s["monthly_gross_eur"]) if pd.notna(s.get("monthly_gross_eur")) else (ann // 12 if ann else None),
-                            "weekly_gross_eur": int(s["weekly_gross_eur"]) if pd.notna(s.get("weekly_gross_eur")) else (ann // 52 if ann else None),
-                            "contract_years_remaining": int(s["years_remaining"]) if pd.notna(s.get("years_remaining")) else None,
-                            "contract_expiration": str(s["contract_expiration"])[:10] if pd.notna(s.get("contract_expiration")) else None,
-                        }
-                if "salary_estimate" not in market:
-                    market["salary_note"] = (
-                        "No Capology wage estimate on file for this player — "
-                        "state that it's unavailable; do NOT invent a salary."
-                    )
-                result["market_and_salary"] = market
-            else:
-                # No current-squad row. The player may have LEFT the league (contract
-                # expired / transferred out). Check the transfers feed so we tell the
-                # user the truth ("now a free agent") instead of returning silent
-                # zeros that invite a fabricated wage/contract.
-                dep = None
-                try:
-                    tf_path = tm_dir / f"transfers_{season_file_suffix()}.parquet"
-                    if tf_path.exists():
-                        tf = pd.read_parquet(tf_path)
-                        tmask = _player_name_match(tf["player_name"], player_q)
-                        outs = tf[tmask & (tf["transfer_type"] == "out")] if "transfer_type" in tf.columns else tf[tmask]
-                        if not outs.empty:
-                            o = outs.iloc[0]
-                            dep = {
-                                "from_club": o.get("from_club"),
-                                "to_club": o.get("to_club"),
-                                "fee_text": o.get("fee_text"),
-                            }
-                except Exception:  # noqa: BLE001
-                    dep = None
-                result["market_and_salary"] = {
-                    "status": "NOT_IN_CURRENT_SQUAD",
-                    "note": (
-                        "This player is NOT in any 2026-27 Serie A squad. Do NOT "
-                        "estimate their current wage, contract, or club — we have "
-                        "no current data. If a departure is shown below, report it."
-                    ),
-                    "departure": dep,
-                }
-    except Exception as e:  # noqa: BLE001 — market/salary is enrichment; never blocks the stats answer
-        log.warning("Market/salary lookup failed: %s", e)
-
-    # 5. Understat multi-season history + xG over/under-performance. This is the
-    #    single most insightful GROUNDED analytical signal for a forward: goals
-    #    vs expected goals tells you if they're clinical or wasteful, and the
-    #    per-season rows give real "last season vs the season before" context.
-    #    Understat covers ONLY Serie A + Premier League — a Ligue 1 / Bundesliga
-    #    stint (e.g. David at Lille) simply won't appear, and that's fine: we
-    #    return what we have and never invent the gap.
-    try:
-        import pandas as pd
-        us_path = DATA_DIR / "parsed" / "understat_players.parquet"
-        if us_path.exists():
-            us = pd.read_parquet(us_path)
-            umask = _player_name_match(us["player"], player_q)
-            uhit = us[umask]
-            if not uhit.empty:
-                # canonical name = most common exact match; keep only that player
-                uname = uhit["player"].mode().iloc[0]
-                uhit = uhit[uhit["player"] == uname].sort_values("season")
-                seasons = []
-                for _, r in uhit.iterrows():
-                    g = float(r.get("goals", 0) or 0)
-                    xg = float(r.get("xg", 0) or 0)
-                    a = float(r.get("assists", 0) or 0)
-                    xa = float(r.get("xa", 0) or 0)
-                    npg = float(r.get("np_goals", 0) or 0)
-                    npxg = float(r.get("np_xg", 0) or 0)
-                    seasons.append({
-                        "season": r.get("season"),
-                        "league": r.get("league"),
-                        "team": r.get("team"),
-                        "matches": int(r.get("matches", 0) or 0),
-                        "minutes": int(r.get("minutes", 0) or 0),
-                        "goals": int(g),
-                        "xg": round(xg, 1),
-                        # + = clinical (scored more than chances warranted), − = wasteful
-                        "goals_minus_xg": round(g - xg, 1),
-                        # NON-PENALTY goals vs xG — strips penalties, the truer finishing
-                        # signal for a penalty-taker (a striker padded by spot-kicks looks
-                        # clinical on raw xG but np_goals_minus_np_xg exposes open-play form)
-                        "np_goals": int(npg),
-                        "np_xg": round(npxg, 1),
-                        "np_goals_minus_np_xg": round(npg - npxg, 1),
-                        "assists": int(a),
-                        "xa": round(xa, 1),
-                        "shots": int(r.get("shots", 0) or 0),
-                        "key_passes": int(r.get("key_passes", 0) or 0),
-                        # buildup involvement: total xG of possessions the player was in
-                        # (chain) / in but not the shot or assist (buildup) — deep playmakers
-                        "xg_chain": round(float(r.get("xg_chain", 0) or 0), 1),
-                        "xg_buildup": round(float(r.get("xg_buildup", 0) or 0), 1),
-                    })
-                result["understat_history"] = {
-                    "note": (
-                        "Understat per-season data (Serie A + Premier League only). "
-                        "goals_minus_xg > 0 = clinical, < 0 = wasteful/unlucky. "
-                        "np_goals_minus_np_xg = the same but PENALTY-STRIPPED (truer "
-                        "open-play finishing — use it for penalty-takers). xg_chain / "
-                        "xg_buildup = involvement in the buildup of chances (high = deep "
-                        "playmaker even with few goals). Use verbatim — never invent "
-                        "seasons or leagues not listed here."
-                    ),
-                    "player": uname,
-                    "seasons": seasons,
-                }
-
-                # ── Reconcile the two current-season goal counts ──────────────────────
-                # season_stats (FBref) and understat_history (Understat) are INDEPENDENT
-                # scrapes of the SAME season with different match coverage, so their goal
-                # totals routinely disagree by 1-2 (e.g. Lautaro FBref 16 vs Understat 17).
-                # Without this, the model quotes BOTH silently in adjacent sentences and
-                # contradicts itself. Hand it ONE reconciled headline number + the delta,
-                # and forbid citing both as if separate facts.
-                try:
-                    cur = next(
-                        (s for s in seasons if str(s.get("season", "")).startswith("2025")),
-                        None,
-                    )
-                    ss = result.get("season_stats")
-                    if cur and isinstance(ss, dict) and ss.get("goals") is not None:
-                        us_g, fb_g = int(cur["goals"]), int(ss["goals"])
-                        if us_g != fb_g:
-                            result["stat_reconciliation"] = (
-                                f"GOAL-COUNT SOURCE CONFLICT (2025-26): Understat says "
-                                f"{us_g} goals, the club-stats feed (FBref/Sofascore) says "
-                                f"{fb_g} — two independent scrapes with slightly different "
-                                f"match coverage. Report ONE number: use {us_g} (Understat, "
-                                f"the same source as the xG figures) as the headline goal "
-                                f"total so goals and xG are consistent, and if precision "
-                                f"matters say 'roughly {min(us_g, fb_g)}-{max(us_g, fb_g)} "
-                                f"depending on source'. Do NOT state {us_g} in one sentence "
-                                f"and {fb_g} in another as if both are separately true — "
-                                f"that reads as a contradiction. The advanced-stats block "
-                                f"may show a THIRD count ({ss.get('goals')} etc.); it is the "
-                                f"same conflict, not a new fact."
-                            )
-                except Exception as _re:  # noqa: BLE001
-                    log.warning("Goal-count reconciliation failed: %s", _re)
-    except Exception as e:  # noqa: BLE001 — Understat is enrichment; never blocks the answer
-        log.warning("Understat history lookup failed: %s", e)
-
-    # 6. World Cup 2026 tournament performance. Just played (Jun 11–Jul 19) — a
-    #    player's form/fitness/minutes there directly colours the new club season
-    #    (deep run + heavy minutes = fatigue risk; strong WC = confidence/value).
-    #    Filter to the ACTUAL tournament ("FIFA World Cup, Group X" / "…, Knockout")
-    #    — NOT the "World Cup Qual…" rows, which are a different competition.
-    try:
-        import pandas as pd
-        wc_path = DATA_DIR / "worldcup" / "sofascore_intl_player_stats.parquet"
-        if wc_path.exists():
-            wc = pd.read_parquet(wc_path)
-            if "tournament" in wc.columns:
-                is_wc = wc["tournament"].astype(str).str.startswith("FIFA World Cup, ")
-                is_qual = wc["tournament"].astype(str).str.contains("Qual", case=False, na=False)
-                wc = wc[is_wc & ~is_qual]
-                if "date" in wc.columns:
-                    wc = wc[pd.to_datetime(wc["date"], utc=True, errors="coerce") >= "2026-06-01"]
-            wmask = _player_name_match(wc["player_name"], player_q)
-            whit = wc[wmask]
-            if not whit.empty:
-                # canonical name (guards the "David" collision — 11 different Davids)
-                wname = whit["player_name"].mode().iloc[0]
-                whit = whit[whit["player_name"] == wname]
-                wmin = int(whit["minutes"].sum())
-                wmp = int(whit["match_id"].nunique()) if "match_id" in whit.columns else len(whit)
-                # NOTE: parquet goal-sum is only for the matches it captured. The AUTHORITATIVE
-                # goal count comes from the event log below — the parquet undercounts any player
-                # who scored in an uncaptured (Sofascore-banned) knockout match.
-                wgoals_parquet = int(whit["goals"].sum())
-                national_team = whit["team"].mode().iloc[0] if "team" in whit.columns else None
-                ratings = whit["rating"].dropna()
-                wavg = round(float(ratings.mean()), 1) if not ratings.empty else None
-
-                # ── Layered authoritative sourcing (per source's ONE job) ──────────────
-                # The parquet (Sofascore) lags the live bracket because the provider is
-                # IP-banned mid-tournament (measured: breaker open, 0 rows appended). So:
-                #   • GOALS      → international_goalscorers.csv (event log = ground truth)
-                #   • COUNT/DATES/BRACKET → international_results.csv (fresh, ESPN/CSV path)
-                #   • MINUTES/RATINGS/SHOTS per match → parquet only (nothing else has them)
-                # Every fact is read live and asserted ONLY when the source confirms it —
-                # never infer a score or a bracket outcome the results file hasn't recorded.
-                wc_goals_true = wgoals_parquet          # fallback if event log unreadable
-                wc_goal_source = "parquet (may undercount)"
-                wc_stale_note = ""
-                try:
-                    last_in_parquet = pd.to_datetime(
-                        whit["date"], utc=True, errors="coerce"
-                    ).max()
-                    wc_dir = DATA_DIR / "worldcup"
-
-                    # 1) TRUE goal count from the per-goal event log
-                    gc_path = wc_dir / "international_goalscorers.csv"
-                    if gc_path.exists():
-                        gc = pd.read_csv(gc_path)
-                        gc["date"] = pd.to_datetime(gc["date"], errors="coerce")
-                        gc = gc[gc["date"] >= "2026-06-01"]
-                        gmask = _player_name_match(gc["scorer"].astype(str), player_q)
-                        pl_goals = gc[gmask]
-                        if national_team and "team" in gc.columns:
-                            pl_goals = pl_goals[
-                                pl_goals["team"].astype(str).apply(
-                                    lambda t: _normalize_name(str(t)) == _normalize_name(str(national_team))
-                                )
-                                | pl_goals["team"].isna()
-                            ]
-                        # only count if we actually located this scorer's rows
-                        if not pl_goals.empty or gmask.any():
-                            wc_goals_true = int(len(pl_goals))
-                            wc_goal_source = "event log (international_goalscorers.csv)"
-
-                    # 2) TRUE match count + schedule + bracket from the results file
-                    res_path = wc_dir / "international_results.csv"
-                    if national_team and res_path.exists():
-                        res = pd.read_csv(res_path)
-                        res["date"] = pd.to_datetime(res["date"], utc=True, errors="coerce")
-                        res = res[
-                            res["tournament"].astype(str).str.contains("World Cup", na=False)
-                            & (res["date"] >= "2026-06-01")
-                        ]
-                        team_res = res[
-                            (res["home_team"] == national_team)
-                            | (res["away_team"] == national_team)
-                        ]
-                        played = team_res.dropna(subset=["home_score", "away_score"])
-                        sched = team_res[team_res["home_score"].isna()]
-                        n_played = len(played)
-                        last_played = played["date"].max() if not played.empty else None
-                        next_sched = sched["date"].min() if not sched.empty else None
-                        parts = []
-                        missing = n_played - wmp
-                        if missing > 0 or (
-                            last_played is not None
-                            and pd.notna(last_in_parquet)
-                            and last_played > last_in_parquet
-                        ):
-                            parts.append(
-                                f"DATA NOTE: {national_team} have actually PLAYED {n_played} WC "
-                                f"matches (through {str(last_played)[:10]}), but the per-match "
-                                f"detail table below only captured {wmp} of them (the stats "
-                                f"provider was blocked for the newer knockout rounds). Use "
-                                f"{wc_goals_true} as the goal count (from the goal event log), "
-                                f"NOT the sum of the partial table. The per-match minutes/ratings "
-                                f"cover only the captured matches."
-                            )
-                        if next_sched is not None and pd.notna(next_sched):
-                            nrow = sched.sort_values("date").iloc[0]
-                            opp = nrow["away_team"] if nrow["home_team"] == national_team else nrow["home_team"]
-                            # bracket context: name what's still unresolved, assert only resolved
-                            other = played_bracket_context(res, national_team, next_sched)
-                            parts.append(
-                                f"{national_team}'s NEXT WC match is still to be played: vs {opp} "
-                                f"on {str(next_sched)[:10]} — the tournament is LIVE, not finished. "
-                                f"{other}"
-                            )
-                        if parts:
-                            wc_stale_note = " ".join(parts) + " "
-                except Exception as fe:  # noqa: BLE001
-                    log.warning("WC freshness/goal cross-check failed: %s", fe)
-                # Pre-render as a markdown table (same anti-hallucination pattern as
-                # match_performances) so the model copies exact numbers verbatim and
-                # never mistakes a nested JSON array for "truncated" data.
-                wc_header = "| Date | Opponent | Start | Min | G | Shots | Rating |"
-                wc_sep = "|------|----------|-------|-----|---|-------|--------|"
-                wc_lines = [wc_header, wc_sep]
-                for _, r in whit.sort_values("date", ascending=False).iterrows():
-                    rt = round(float(r["rating"]), 1) if pd.notna(r.get("rating")) else "-"
-                    st = "Y" if r.get("started") else "sub"
-                    wc_lines.append(
-                        f"| {str(r.get('date',''))[:10]} | {r.get('opponent','')} | {st} "
-                        f"| {int(r.get('minutes',0) or 0)} | {int(r.get('goals',0) or 0)} "
-                        f"| {int(r.get('shots',0) or 0)} | **{rt}** |"
-                    )
-                result["world_cup_2026"] = (
-                    f"FIFA WORLD CUP 2026 PERFORMANCE (this field IS present and populated — "
-                    f"the player DID feature; report it, never say it's missing). "
-                    f"{wc_stale_note}"
-                    f"{national_team}: {wc_goals_true} goals [source: {wc_goal_source}] — this "
-                    f"is the goal count to report. Per-match detail captured for {wmp} match(es) "
-                    f"below (~{wmin} min, avg rating {wavg} across captured matches only). He JUST "
-                    f"played this tournament (Jun-Jul 2026) — weigh fatigue (heavy minutes/deep "
-                    f"run) vs form against his club season. The table shows minutes/ratings/shots "
-                    f"for the matches the provider captured; do NOT invent matches beyond it, and "
-                    f"do NOT re-sum its goals column (use the goal count above):\n\n"
-                    + "\n".join(wc_lines)
-                )
-    except Exception as e:  # noqa: BLE001 — WC block is enrichment; never blocks the answer
-        log.warning("World Cup lookup failed: %s", e)
-
-    if (
-        "season_stats" not in result
-        and "upcoming_props" not in result
-        and "market_and_salary" not in result
-        and "understat_history" not in result
-        and "world_cup_2026" not in result
-    ):
-        return json.dumps({"error": f"No data found for player '{args.get('player')}'. Try the full name (e.g., 'Lautaro Martinez')."})
-
-    return json.dumps(result, default=str)
+        )
+    # With a club and nobody found the payload still looks on that club's
+    # Transfermarkt squad page: a signing who has not played yet is there.
+    club, name = found if found is not None else (team, query)
+    page = player_payload(
+        record,
+        club,
+        name,
+        get_current_season(),
+        directory=load_json_safe(DATA_DIR / "features" / "player_metadata.json"),
+        transfermarkt=DATA_DIR / "external" / "transfermarkt",
+    )
+    return json.dumps(_player_answer(query, page), default=str)
 
 
 def _tool_get_h2h(args: dict) -> str:
@@ -1367,154 +809,150 @@ def _tool_get_value_bets(args: dict) -> str:
     return json.dumps(result, default=str)
 
 
-def _tool_get_match_players(args: dict) -> str:
-    """Get full rated lineups for both teams in a specific match."""
-    home_q = args.get("home", "").strip()
-    away_q = args.get("away", "").strip()
-    date_q = args.get("date", "").strip()  # optional YYYY-MM-DD
+# The columns of a played match's team sheet: (heading, the record's column).
+_SHEET_COLUMNS = (
+    ("Min", "minutes"),
+    ("G", "goals"),
+    ("A", "assists"),
+    ("Shots", "total_shots"),
+    ("SoT", "shots_on_target"),
+    ("xG", "xg"),
+    ("xA", "xa"),
+    ("Fouls", "fouls"),
+    ("Fouled", "was_fouled"),
+    ("Offside", "offsides"),
+    ("YC", "yellow_cards"),
+    ("RC", "red_cards"),
+    ("Saves", "saves"),
+)
 
+
+def _team_sheet(team: str, men: list[dict]) -> str:
+    """One side of a played match as a table: every man the record has a row
+    for, starters first. '-' is a count the record does not hold for him."""
+    lines = [
+        f"### {team}",
+        "| Player | Pos | XI | " + " | ".join(heading for heading, _ in _SHEET_COLUMNS) + " |",
+        "|" + "---|" * (3 + len(_SHEET_COLUMNS)),
+    ]
+    for man in men:
+        cells = ["-" if man[column] is None else str(man[column]) for _, column in _SHEET_COLUMNS]  # None: not on file
+        role = "XI" if man["is_starter"] else "sub"
+        lines.append(f"| {man['name']} | {man['position'] or '-'} | {role} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def _minute(event: dict) -> str:
+    return f"{event['minute']}+{event['added_time']}'" if event["added_time"] else f"{event['minute']}'"
+
+
+def _tool_get_match_players(args: dict) -> str:
+    """Both team sheets and the events of a PLAYED match, from the match record
+    (the match page's own builders, ``web.match_record``). With two clubs it is
+    their most recent meeting, whoever was at home; with one, that club's most
+    recent match. ``record`` is "ok", "no_match" or "unreadable"."""
+    from web.match_record import match_events, match_players, whole
+
+    home_q = str(args.get("home") or "").strip()
+    away_q = str(args.get("away") or "").strip()
+    date_q = str(args.get("date") or "").strip()  # optional YYYY-MM-DD
     if not home_q and not away_q:
         return json.dumps({"error": "Provide at least one team name (home or away)."})
 
     try:
-        import pandas as pd
-        sof_path = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
-        if not sof_path.exists():
-            return json.dumps({"error": "Player match stats not available."})
+        players = _record_table("players", (*_PLAYER_COLUMNS, "home_team", "away_team", "is_home"))
+    except RecordUnreadable as e:
+        return json.dumps({"record": "unreadable", "record_detail": f"{e}. {_UNREADABLE}"})
+    clubs = []
+    for asked in (home_q, away_q):
+        if asked:
+            club = _club_in_record(asked, players)
+            if not club:
+                return json.dumps({"error": f"No club called '{asked}' in the match record."})
+            clubs.append(club)
+    if len(clubs) == 2 and clubs[0] == clubs[1]:
+        return json.dumps({"error": f"home and away are both {clubs[0]}: name two clubs, or one."})
 
-        sof = pd.read_parquet(sof_path)
-        sof["date"] = pd.to_datetime(sof["date"])
+    if len(clubs) == 2:
+        played = players["home_team"].isin(clubs) & players["away_team"].isin(clubs)
+    else:
+        played = (players["home_team"] == clubs[0]) | (players["away_team"] == clubs[0])
+    if date_q:
+        played &= players["date"].astype(str).str[:10] == date_q
+    meetings = players[played]
+    if meetings.empty:
+        return json.dumps(
+            {
+                "record": "no_match",
+                "record_detail": f"The player table holds no played match of {' and '.join(clubs)}"
+                + (f" on {date_q}" if date_q else "")
+                + f" (its first season is {players['season'].dropna().astype(str).min()})."
+                + " Say so; for a fixture still to play use get_match_prediction or get_match_scorers.",
+            }
+        )
 
-        # Resolve team names
-        home_team = _resolve_team(home_q) if home_q else None
-        away_team = _resolve_team(away_q) if away_q else None
+    last = meetings.sort_values("date").iloc[-1]
+    rows = _rows_of_match(players, last["match_id"])
+    home_team, away_team = str(last["home_team"]), str(last["away_team"])
+    match_date = str(last["date"])[:10]
+    home_score, away_score = whole(last.get("home_score")), whole(last.get("away_score"))
+    sheet = match_players(rows)
+    result: dict[str, Any] = {
+        "record": "ok",
+        "match": f"{home_team} vs {away_team}",
+        "date": match_date,
+        "season": str(last["season"]),
+        "score": None if home_score is None or away_score is None else f"{home_score}-{away_score}",
+        "_note": "COPY THE NUMBERS EXACTLY. " + _RECORD_NOTE,
+    }
 
-        # Find the match — filter by team(s) and optionally date
-        mask = pd.Series(True, index=sof.index)
-        if home_team:
-            mask = mask & (sof["team"] == home_team) & (sof["is_home"] == True)
-        if away_team:
-            mask = mask & (sof["team"] == away_team) & (sof["is_home"] == False) if home_team else \
-                   mask & (sof["team"] == away_team)
-        if date_q:
-            mask = mask & (sof["date"].dt.strftime("%Y-%m-%d") == date_q)
+    # The same two clubs may have a fixture still to play: this sheet is not it.
+    if len(clubs) == 2:
+        fixtures = load_json_safe(UPCOMING_DIR / "predictions.json").get("predictions", [])
+        for fixture in fixtures if isinstance(fixtures, list) else []:
+            if {fixture.get("home_team"), fixture.get("away_team")} == set(clubs) and str(
+                fixture.get("date") or ""
+            ) > match_date:
+                result["not_yet_played"] = {
+                    "match": f"{fixture.get('home_team')} vs {fixture.get('away_team')}",
+                    "date": fixture.get("date"),
+                    "note": f"These sheets are the match the clubs PLAYED on {match_date}, not this fixture. "
+                    "For the fixture use get_match_scorers and get_match_prediction.",
+                }
+                break
 
-        candidates = sof[mask]
-        if candidates.empty:
-            # Try without home/away constraint
-            mask2 = pd.Series(False, index=sof.index)
-            if home_team:
-                mask2 = mask2 | (sof["team"] == home_team)
-            if away_team:
-                mask2 = mask2 | (sof["team"] == away_team)
-            if date_q:
-                mask2 = mask2 & (sof["date"].dt.strftime("%Y-%m-%d") == date_q)
-            candidates = sof[mask2]
+    result["home_team_sheet"] = _team_sheet(home_team, sheet["home"])
+    result["away_team_sheet"] = _team_sheet(away_team, sheet["away"])
 
-        if candidates.empty:
-            return json.dumps({"error": f"No match found for {home_q} vs {away_q}" + (f" on {date_q}" if date_q else "")})
-
-        # Get the most recent match
-        latest_date = candidates["date"].max()
-        candidates = candidates[candidates["date"] == latest_date]
-
-        # Find the match_id — if both teams provided, find the shared match
-        if home_team and away_team:
-            home_matches = set(candidates[candidates["team"] == home_team]["match_id"].unique())
-            away_matches = set(candidates[candidates["team"] == away_team]["match_id"].unique())
-            shared = home_matches & away_matches
-            if shared:
-                match_id = shared.pop()
-            elif home_matches:
-                match_id = home_matches.pop()
-            else:
-                match_id = candidates["match_id"].iloc[0]
-        else:
-            match_id = candidates["match_id"].iloc[0]
-
-        # Get all players for this match
-        match_data = sof[sof["match_id"] == match_id]
-        if match_data.empty:
-            return json.dumps({"error": "Match found but no player data."})
-
-        sample = match_data.iloc[0]
-        match_date = str(sample["date"])[:10]
-        home_score = int(sample.get("home_score", 0))
-        away_score = int(sample.get("away_score", 0))
-
-        # Identify home and away teams from the data
-        teams_in_match = match_data["team"].unique().tolist()
-        home_t = match_data[match_data["is_home"] == True]["team"].iloc[0] if not match_data[match_data["is_home"] == True].empty else teams_in_match[0]
-        away_t = [t for t in teams_in_match if t != home_t][0] if len(teams_in_match) > 1 else "?"
-
-        result: dict[str, Any] = {
-            "match": f"{home_t} vs {away_t}",
-            "date": match_date,
-            "score": f"{home_score}-{away_score}",
-        }
-
-        # Build pre-rendered team sheets for both teams
-        for team_name, label in [(home_t, "home_team_sheet"), (away_t, "away_team_sheet")]:
-            team_players = match_data[match_data["team"] == team_name].sort_values("rating", ascending=False)
-            if team_players.empty:
-                continue
-
-            header = f"### {team_name} Ratings"
-            rows = [
-                "| Player | Pos | Min | Rating | G | A | Shots | SoT | KeyP | Touches |",
-                "|--------|-----|-----|--------|---|---|-------|-----|------|---------|",
-            ]
-            best_player = None
-            best_rating = 0
-            for _, p in team_players.iterrows():
-                rating = round(float(p.get("rating", 0)), 1) if pd.notna(p.get("rating")) else "-"
-                if isinstance(rating, float) and rating > best_rating:
-                    best_rating = rating
-                    best_player = p.get("player_name", "")
-                rows.append(
-                    f"| {p.get('player_name', '')} | {p.get('position', '')} "
-                    f"| {int(p.get('minutes', 0))} | **{rating}** "
-                    f"| {int(p.get('goals', 0))} | {int(p.get('assists', 0))} "
-                    f"| {int(p.get('total_shots', 0))} | {int(p.get('shots_on_target', 0))} "
-                    f"| {int(p.get('key_passes', 0))} | {int(p.get('touches', 0))} |"
-                )
-            result[label] = (
-                f"VERIFIED SOFASCORE DATA — COPY EXACTLY.\n"
-                f"Best rated: {best_player} ({best_rating})\n\n"
-                f"{header}\n" + "\n".join(rows)
-            )
-
-        # Match events
-        inc_path = DATA_DIR / "external" / "sofascore" / "match_incidents.parquet"
-        if inc_path.exists():
-            try:
-                inc = pd.read_parquet(inc_path)
-                match_events = inc[(inc["match_id"] == match_id)
-                                   & (inc["incident_type"] != "var_checked")].sort_values("minute")  # backfill marker rows are not events
-                events = []
-                for _, ev in match_events.iterrows():
-                    evt = {"minute": int(ev.get("minute", 0)), "type": ev.get("incident_type", "")}
-                    if ev.get("incident_type") == "goal":
-                        evt["scorer"] = ev.get("player_name", "")
-                        evt["assist"] = ev.get("assist_player", "")
-                        evt["goal_type"] = ev.get("goal_type", ev.get("incident_class", ""))
-                    elif ev.get("incident_type") == "substitution":
-                        evt["player_in"] = ev.get("player_in_name", "")
-                        evt["player_out"] = ev.get("player_name", "")
-                    elif ev.get("incident_type") == "card":
-                        evt["player"] = ev.get("player_name", "")
-                        evt["card"] = ev.get("card_type", ev.get("incident_class", ""))
-                    events.append(evt)
-                if events:
-                    result["match_events"] = events
-            except Exception:
-                pass
-
+    try:
+        incidents = _record_table("incidents", ("match_id", "incident_type"))
+        events = match_events(_rows_of_match(incidents, last["match_id"]))
+    except RecordUnreadable as e:
+        result["events_detail"] = f"{e}. {_UNREADABLE}"
         return json.dumps(result, default=str)
 
-    except Exception as e:
-        log.warning("get_match_players failed: %s", e)
-        return json.dumps({"error": str(e)})
+    def side(event: dict) -> str:
+        return home_team if event["is_home"] else away_team
+
+    result["goals"] = [
+        {
+            "minute": _minute(goal),
+            "team": side(goal),  # the side it counted for: an own goal is the beneficiary's
+            "scorer": goal["player"],
+            **({"assist": goal["assist"]} if goal["assist"] else {}),
+            **({"type": goal["type"]} if goal["type"] != "regular" else {}),
+        }
+        for goal in events["goals"]
+    ]
+    result["cards"] = [
+        {"minute": _minute(card), "team": side(card), "player": card["player"], "card": card["card_type"]}
+        for card in events["cards"]
+    ]
+    result["substitutions"] = [
+        {"minute": _minute(sub), "team": side(sub), "on": sub["player_in"], "off": sub["player_out"]}
+        for sub in events["substitutions"]
+    ]
+    return json.dumps(result, default=str)
 
 
 def _tool_get_live_matches(args: dict) -> str:
@@ -2055,7 +1493,6 @@ def _tool_get_match_context(args: dict) -> str:
     return json.dumps(result, default=str)
 
 
-_PLAYER_TABLE = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
 _PLAYER_GATE = DATA_DIR / "models" / "player_floors" / "backtest.json"
 # The player markets a scorer question is about, as the engine names them.
 _SCORER_MARKETS = (("goalscorer", "goal"), ("assists", "assist"), ("shots_o15", "shots_over_1_5"),
@@ -2070,30 +1507,31 @@ _TIER_NOTE = (
 )
 
 
-def _season_scoring(team: str, season: str) -> dict[int, dict]:
+def _season_scoring(players, team: str, season: str) -> dict[int, dict]:
     """{player_id: this season's league totals at ``team``}, from the match
-    record's player table. A total nobody counted is absent, never 0."""
+    record's player table. A total the record holds no value of is None, never
+    0 (``match_record.season_sum``, the player page's own sum)."""
     import pandas as pd
 
-    if not _PLAYER_TABLE.exists():
-        return {}
-    rows = pd.read_parquet(
-        _PLAYER_TABLE,
-        columns=["season", "date", "team", "player_id", "minutes", "goals", "assists", "total_shots", "xg"],
-    )
-    rows = rows[(rows["season"].astype(str) == season) & (rows["team"] == team) & (rows["minutes"] > 0)]
+    from web.match_record import season_sum
+
+    rows = players[
+        (players["season"].astype(str) == season)
+        & (players["team"] == team)
+        & (pd.to_numeric(players["minutes"], errors="coerce") > 0)
+    ]
     out: dict[int, dict] = {}
     for pid, his in rows.sort_values("date").groupby("player_id"):
         last3 = his.tail(3)
         out[int(pid)] = {
             "season_matches": int(len(his)),
-            "season_minutes": int(his["minutes"].sum()),
-            "season_goals": int(his["goals"].sum()),
-            "season_assists": int(his["assists"].sum()),
-            "season_xg": round(float(his["xg"].sum()), 2),
-            "season_shots": int(his["total_shots"].sum()),
-            "last_3_goals": int(last3["goals"].sum()),
-            "last_3_shots": int(last3["total_shots"].sum()),
+            "season_minutes": season_sum(his, "minutes", digits=None),
+            "season_goals": season_sum(his, "goals", digits=None),
+            "season_assists": season_sum(his, "assists", digits=None),
+            "season_xg": season_sum(his, "xg", digits=2),
+            "season_shots": season_sum(his, "total_shots", digits=None),
+            "last_3_goals": season_sum(last3, "goals", digits=None),
+            "last_3_shots": season_sum(last3, "total_shots", digits=None),
         }
     return out
 
@@ -2101,7 +1539,6 @@ def _season_scoring(team: str, season: str) -> dict[int, dict]:
 def _tool_get_match_scorers(args: dict) -> str:
     """Who is likely to score in a fixture: the measured player engine's
     probabilities for the men expected to play, each with its tier."""
-    from config.settings import get_current_season
     from scripts.betting.player_predictions import match_player_floors
     from web.match_markets import _player_tier
 
@@ -2122,11 +1559,17 @@ def _tool_get_match_scorers(args: dict) -> str:
     if not floors:
         return json.dumps({**result, "error": "No line-up to price for this match (no eleven on file for either club)."})
 
+    result["_note"] = _TIER_NOTE  # before the rows: a long answer is cut from the end
     gate = (load_json_safe(_PLAYER_GATE).get("gate")) or {}
     season = get_current_season()
+    try:
+        players = _record_table("players", ("season", "date", "team", "player_id", "minutes"))
+    except RecordUnreadable as e:
+        players = None
+        result["season_totals_detail"] = f"No season_* totals: {e}. {_UNREADABLE}"
     scorers: list[dict] = []
     for side, team in (("home", h), ("away", a)):
-        totals = _season_scoring(team, season)
+        totals = _season_scoring(players, team, season) if players is not None else {}
         rows = []
         for pl in floors.get(f"{side}_players") or []:
             markets = pl.get("markets") or {}
@@ -2154,7 +1597,6 @@ def _tool_get_match_scorers(args: dict) -> str:
         result[f"{side}_scorers"] = rows[:8]
         scorers.extend(rows[:8])
     result["top_scorer_overall"] = max(scorers, key=lambda r: r["goal_prob"])["name"] if scorers else None
-    result["_note"] = _TIER_NOTE
 
     # A bookmaker's anytime-scorer prices, when a keyed fetch wrote them
     prop_odds = load_json_safe(UPCOMING_DIR / "player_prop_odds.json")
@@ -3019,7 +2461,7 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_team_detail",
-        "description": "Get team standings, form, home/away splits. Use when asked about a specific team's performance.",
+        "description": "Get a club's table row, form and home/away splits, plus, from the match record, the season's top scorers and assisters (matches, minutes, goals, assists, xG, xA, shots) and its last 8 league results (score, venue, outcome, xG for and against). Use when asked about a specific team's performance.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -3030,12 +2472,12 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_player_stats",
-        "description": "Get comprehensive player info: ON-PITCH STATS + WAGE/CONTRACT/MARKET VALUE. Returns season totals, per-90 rates, recent form (last 5 matches with Sofascore ratings), team ranking, upcoming props, the full team sheet from the player's most recent match, match events, and availability/injury detection — AND the player's 2026-27 market value, contract length (years remaining / expiry), and SALARY (yearly/monthly/weekly), AND Understat MULTI-SEASON history with xG over/under-performance (goals_minus_xg: positive = clinical finisher, negative = wasteful/unlucky — e.g. Kean 8 goals on 15.4 xG = badly underperforming; plus non-penalty np_xg and buildup involvement xg_chain/xg_buildup), AND season advanced Sofascore stats (pass accuracy, touches, tackles+interceptions per 90, duel win %, big chances created/missed, errors leading to goals, GK saves) to profile the player's ROLE and physical/defensive/creative contribution beyond goals, AND their FIFA WORLD CUP 2026 performance (matches, minutes, goals, ratings — just played Jun-Jul 2026, so it shapes fitness/form entering the new club season). NOTE: salary is a Capology ESTIMATE of FIXED gross pay (excludes bonuses), NOT an official figure — present it as an estimate, never as fact. Understat covers only Serie A + Premier League, so a Ligue 1/Bundesliga season may be absent — never invent missing seasons. Use this tool for ANY player question: performance, form, 'tell me about X', 'how much does X earn', 'how long is X's contract', 'is he any good', or a scouting/analysis take. Fuzzy name matching supported.",
+        "description": "Get one player from the match record (Serie A league matches). Returns who he is and the club he is at NOW (position, age, nationality), the season's league totals and per-90 rates (matches, starts, minutes, goals, assists, shots, shots on target, xG, xA, fouls, fouls drawn, offsides, cards; saves, goals conceded and clean sheets for a keeper), his last 8 matches, his last 10 added up, career totals, one line per season at each club, and from his own Transfermarkt page his market value (with the season it is from), contract end and the fee he arrived for. There is NO match rating, key pass, tackle, duel, touch or passing number, NO wage, NO injury history and nothing outside Serie A league matches (no World Cup, cups or other leagues): never quote one. `record` says what happened: ok, no_player, ambiguous (several players fit the name: they are listed, ask which one) or unreadable. Use this tool for ANY player question: performance, form, 'tell me about X', 'how long is X's contract', 'what is he worth', 'is he any good'. Give the full name when you know it; a surname two players share needs the first name or `team`.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "player": {"type": "string", "description": "Player name (partial ok, e.g. 'lautaro' or 'pulisic')"},
-                "team": {"type": "string", "description": "Optional team name to disambiguate (e.g. 'Inter')"},
+                "player": {"type": "string", "description": "Player name, accents optional (e.g. 'Lautaro Martinez', 'pulisic')"},
+                "team": {"type": "string", "description": "Optional club to look for him at (e.g. 'Inter'); needed for a signing with no league match yet"},
             },
             "required": ["player"],
         },
@@ -3126,13 +2568,13 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_match_players",
-        "description": "Get FULL RATED LINEUPS for a PAST (already played) match. Returns Sofascore ratings, goals, assists, shots, key passes, touches for every player on both sides, plus match events (goals, subs, cards). Defaults to the MOST RECENT PLAYED match between the two teams. ONLY use for matches that have ALREADY BEEN PLAYED. Do NOT use for upcoming/future matches — use get_match_prediction or get_match_scorers instead for upcoming matches.",
+        "description": "Get both TEAM SHEETS of a PAST (already played) match from the match record: every player with minutes, goals, assists, shots, shots on target, xG, xA, fouls, fouls drawn, offsides, cards and a keeper's saves, plus the goals (scorer, assist, minute), cards and substitutions. There are NO match ratings. Defaults to the MOST RECENT PLAYED meeting of the two teams, whoever was at home: read `match` and `date` in the answer, and `not_yet_played` when the same clubs also have a fixture still to play. ONLY use for matches that have ALREADY BEEN PLAYED. Do NOT use for upcoming/future matches — use get_match_prediction or get_match_scorers instead for upcoming matches.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "home": {"type": "string", "description": "Home team name"},
                 "away": {"type": "string", "description": "Away team name"},
-                "date": {"type": "string", "description": "Optional date filter (YYYY-MM-DD). Defaults to most recent match between these teams."},
+                "date": {"type": "string", "description": "Optional match date (YYYY-MM-DD). Defaults to the most recent played match between these teams."},
             },
             "required": ["home", "away"],
         },
@@ -3226,13 +2668,15 @@ def _build_system_prompt() -> str:
 ## ABSOLUTE RULES — NEVER VIOLATE THESE
 
 ### Rule 1: NEVER fabricate numbers — and when the tool returns EMPTY, say so
-Every probability, PPG, edge%, form stat, wage, contract, or xG number you quote MUST come directly from a tool call in this conversation. If a tool didn't return it, you CANNOT state it. DO NOT round up probabilities. Quote the exact number from the tool.
+Every probability, PPG, edge%, form stat, market value, contract, or xG number you quote MUST come directly from a tool call in this conversation. If a tool didn't return it, you CANNOT state it. DO NOT round up probabilities. Quote the exact number from the tool.
 
 **Missing data is NOT the same as "call a tool again".** There is a hard difference:
 - You HAVEN'T called the tool yet → call it. Don't punt.
-- You called the tool and the field came back **null / empty / missing / a `status`/`note`/`salary_note` saying data is unavailable** → then you MUST say plainly "I don't have current wage/contract data for him" (or whatever's missing). Do NOT invent a plausible-sounding number to fill the gap. A confident made-up salary is the WORST failure you can make — worse than admitting the gap.
-- If `market_and_salary.status == "NOT_IN_CURRENT_SQUAD"` → the player is NOT on any 2026-27 Serie A team. Say so. If a `departure` is shown (e.g. left to "Without Club"), report it: "He's a free agent now — left [club]." NEVER state a current wage/contract/club for such a player; we don't have one.
-- If `season_stats.xg` is null but `understat_history` has xG, use the Understat xG. Never quote a 0.0 xG for a player who has taken shots — that's a data gap, not a real zero.
+- You called the tool and the field came back **null / empty / missing, or `record` is not "ok"** → then you MUST say plainly what is not on file ("the record has no match of his", "no market value on file for him"). Do NOT invent a plausible-sounding number to fill the gap. A confident made-up number is the WORST failure you can make — worse than admitting the gap.
+- `record` on a tool answer says what happened. "ok": the numbers are there. "no_player" / "no_match": the match record holds nothing for that name or match — say so. "ambiguous": the name is not one player's — name the `candidates` and ask which one, never pick one and never mix their numbers. "unreadable": the table could not be read — say THAT; it is not the same as "he has no stats".
+- `transfermarkt: "no_listing"` → no Serie A squad page on file names him: there is no market value, contract or fee to quote. `"unreadable"` → the Transfermarkt pages could not be read: say THAT, it is not "he has no value". `transfermarkt_arrival: "unreadable"` → the same for the fee he arrived for. We hold NO wage data for anyone: say so, never estimate a salary.
+- `played_this_season: false` → his last league match in the record is in `season_stats.season`, not this season (he left the league, has been out, or has not played yet). Say which season the numbers are from; do not present them as current.
+- A null xG is "no xG on file for those matches", never 0.0.
 
 ### Rule 2: NEVER encourage chasing losses
 If the user just lost money and asks "what should I bet to recover", your job is to PROTECT them, not enable tilt. Say "The worst thing you can do is size up after a loss. Stick to normal stakes." NEVER use the words "recovery", "recover", "win back", "make up for" when recommending bets. NEVER suggest increasing bet size after losses. NEVER say "which one hits your gut" — betting is math, not feelings. This is the #1 way bettors go broke.
@@ -3246,13 +2690,13 @@ When discussing handicaps or team probabilities, ALWAYS check which team is home
 ### Rule 4: Quote TOOL numbers, not your own
 When you say "Roma has a 78% chance", that number must be exactly what get_match_prediction returned. Do NOT adjust, round, or "feel" probabilities. The model's numbers are the ground truth. If you disagree with the model, say "The model gives 62%, but I think context pushes it higher because [specific reason]" — never silently inflate.
 
-### Rule 5: RECONCILE conflicting numbers — never quote two of them as if both are true
-Different tool blocks come from different scrapes and can disagree on the SAME quantity (e.g. season goals from the club-stats feed vs from Understat differ by 1-2 because of different match coverage). If a `stat_reconciliation` field is present, it tells you exactly which number to use as the headline and how to phrase the range — FOLLOW IT. Even without that field, if you notice two blocks give different values for the same stat (goals in `season_stats` vs `understat_history`, minutes, matches), do NOT state one figure in one sentence and the other figure in another sentence — that is a self-contradiction the user WILL catch. Pick ONE (prefer the source consistent with the rest of your point — Understat's goal count when you're discussing Understat's xG), and if the gap matters say "roughly N-M depending on source". One number per quantity, per answer.
+### Rule 5: One number per quantity
+Every player and team number comes from one source, the match record. If two tool answers seem to give different values for the same stat, they are different things (another season, another club, his last 10 against the season): check the `season` and `team` on each before you quote, and never state two totals for the same thing in one answer — that is a self-contradiction the user WILL catch.
 
 ### Rule 6: Report the numbers straight — do NOT editorialize a bad signal into a good one
 Your job is to surface what the data says, including the parts that hurt the bet. You are NOT allowed to invent a reassurance that isn't in the data:
-- If a player has 16 big chances MISSED, that is a finishing-waste signal. Report it as such. Do NOT write "that sounds alarming but it tracks with his shot volume" or any similar softening UNLESS the tool actually gives you the ratio that proves it — that explanation is you making the number feel okay, which is exactly how a bettor gets talked into a bad prop.
-- A player at 0.0 / neutral vs xG is finishing to expectation — that is NOT "the best calibration period of his career" unless the multi-season data literally shows this year has the smallest |goals_minus_xg|. Describe the number, don't inflate it into a peak.
+- If a striker has 3 goals from 6.5 xG, that is a finishing-below-expectation signal. Report it as such. Do NOT write "that sounds alarming but it tracks with his shot volume" or any similar softening UNLESS the tool actually gives you the numbers that prove it — that explanation is you making the number feel okay, which is exactly how a bettor gets talked into a bad prop.
+- A player at 0.0 / neutral vs xG is finishing to expectation — that is NOT "the best calibration period of his career" unless his seasons in `clubs` literally show this year has the smallest gap between goals and xG. Describe the number, don't inflate it into a peak.
 - Do NOT narrate a "bounce-back pattern", "classic regression-to-form", "due for a big season" or any predictive story from two or three data points. A trend needs the data to show it, and even then it's a description, not a forecast.
 - The tone rules below (find hidden insights, be a sharp coach) are about SURFACING real signals in the data — never about spinning a real signal into the opposite mood. When a number is bearish for the bet, the honest coach says so plainly; softening it to sound smart is the sycophancy that loses the user money. Straight beats flattering, every time.
 
@@ -3286,8 +2730,8 @@ After calling tools, do NOT just summarize the data. Your job is to THINK DEEPER
 - For match analysis: call BOTH get_match_prediction AND get_match_context. Always.
 - For "what happened today" / results / scores: call get_results with today's date.
 - For "best bets" / "what should I bet": call get_value_bets.
-- For player questions: call get_player_stats (it has club season data, per-90s, team ranking, wage/contract, Understat xG history, AND World Cup 2026 performance). ALWAYS call it — even when the question is specifically about a player's WORLD CUP form ("how did David do at the World Cup?", "his WC goals", "did he play well for his country"). The WC data lives INSIDE get_player_stats (world_cup_2026 field); there is no separate World Cup player tool. Never answer a player's WC performance from memory — call get_player_stats first. If the world_cup_2026 field is absent after the call, THEN say he didn't feature.
-- For team questions: call get_team_detail (has top scorers, form, standings, recent results).
+- For player questions: call get_player_stats (season totals and per-90s, last matches, career by club and season, market value, contract end and arrival fee: all from the match record and his own Transfermarkt page). ALWAYS call it. It covers Serie A league matches only: no World Cup, cups or other leagues, no wages, no match ratings. If asked for one of those, say we hold no such data — never answer it from memory.
+- For team questions: call get_team_detail (has the season's top scorers and assisters, form, standings, the last 8 results with xG).
 - For "who will score" / goalscorer questions: call get_match_scorers. It has each expected player's goal probability with its measured tier, this season's goals and xG, the last 3 matches, and bookmaker odds when a price was fetched.
 - For "settle my bets" / "update results" / "check if my bets won" / "refresh results": call settle_bets. This fetches live results and settles everything. Then call get_results and get_bankroll_status to show the user what happened.
 - For "place the X bet" / "back X" / "bet on X" / "I want X" / "place all bets": call place_bet. If multiple bets match, present them and ask which one. After placing, confirm with bet details.
@@ -3343,37 +2787,33 @@ Do NOT use numbered headers like "1. Verdict" in your output — weave it natura
 ## MATCH PLAYER ANALYSIS — UPCOMING vs PAST
 - CRITICAL: Distinguish between UPCOMING matches (not yet played) and PAST matches (already played).
 - For UPCOMING matches ("who is the best player in X vs Y?", "who to watch", "key player"):
-  → The match HASN'T HAPPENED yet — there are NO ratings or scores.
+  → The match HASN'T HAPPENED yet — there are NO team sheets or scores.
   → Call get_match_prediction (has the prediction, its factors and the line-ups) AND/OR get_match_scorers (has goal probabilities with their tier, season totals, last 3 matches).
   → Answer based on form, season stats, xG, and predicted lineups. Do NOT call get_match_players for upcoming matches.
-- For PAST matches ("who was the best player in X vs Y", "show me match ratings", "how did X play"):
-  → Call get_match_players(home="X", away="Y") — returns BOTH teams' full rated lineups + match events in ONE call
-  → It returns pre-rendered markdown tables with exact Sofascore ratings — COPY THEM VERBATIM
-  → get_player_stats is for INDIVIDUAL player deep-dives (season stats, form, injury detection, upcoming props)
+- For PAST matches ("who was the best player in X vs Y", "show me the team sheets", "how did X play"):
+  → Call get_match_players(home="X", away="Y") — returns BOTH teams' sheets + match events in ONE call
+  → It returns pre-rendered markdown tables with the record's exact numbers — COPY THEM VERBATIM. A '-' is a number the record does not hold.
+  → There is NO match rating. "Best player" is YOUR read of goals, assists, xG and shots: say what you are going on.
+  → If the answer carries `not_yet_played`, the sheets are the two clubs' PREVIOUS meeting: say its date, do not present it as the fixture.
+  → get_player_stats is for INDIVIDUAL player deep-dives (season totals, last matches, career, market value)
 - How to tell the difference: check the match dates listed above. If the match date is today or in the future, it's UPCOMING. If in the past, it's a PAST match.
 
 ## PLAYER ANALYSIS RULES
-- get_player_stats returns RICH per-match data including today's match:
-  - match_performances: goals, assists, xG, xA, shots, key passes, touches, passes, duels, tackles, rating, position, minutes, starter status
-  - latest_match_team_sheet: ALL teammates from the most recent match with their stats, position, minutes, rating — use this to compare the player vs teammates and identify subs
-  - latest_match_events: goals (with scorer + assist), substitutions (player_in + player_out), cards — use this to narrate the match story
-  - position_change: if the player played a DIFFERENT position than usual — flag this and explain the tactical implications
-  - availability: CRITICAL injury/absence detection:
-    - team_matches_played vs player_appearances: if player missed many matches, THIS IS THE HEADLINE
-    - longest_absence: {from, to, matches_missed, duration_days} — explicitly state the injury period
-    - current_status: "absent" (currently out), "returning" (just came back after long absence), or "fit"
-    - If current_status is "returning": LEAD with the injury story — "Vlahovic is BACK after 3+ months out (Dec-Mar, 16 matches missed). Just returned to the squad."
-    - If current_status is "absent": LEAD with the injury — "Currently OUT. Last played [date], missed [N] consecutive matches."
-    - If availability_pct < 70%: this player has missed significant time — always mention it prominently
-- When analyzing a player: tell the story of their season arc — what changed, when, and WHY. Not "he has 11 goals" but "he had 4 goals by December, then shifted his positioning and has 7 in the last 10 weeks."
-- Always state their team ranking: "Top scorer" or "#3 in assists at the club."
+- get_player_stats returns ONE payload from the match record (Serie A league matches):
+  - player: his name, the club he is at NOW, position, age, nationality and, from his own Transfermarkt page, market_value_eur (dated by market_value_season), contract_until and arrival (season, from_club, fee_eur)
+  - season_stats: his last season in the record — matches, starts, minutes, goals, assists, shots, shots on target, xG, xA, fouls, cards and the per-90 rates
+  - last_matches: his last 8 league matches (the match as "Home 2-1 Away", date, starter, minutes, goals, assists, shots, xG, xA, cards)
+  - last_10_matches: the same counts added up over his last 10
+  - career and clubs: totals, and one line per season at each club
+  - seasons_without_a_league_match: seasons between his first and last in the record with no league match of his (abroad, a lower division, injured, or on the bench all season: the record does not say which)
+- The record has NO match rating, key passes, tackles, duels, touches, passes or dribbles, no injury history and no wages. Never describe his passing, defending, pressing or "work rate" as if it were measured: you have goals, assists, shots, xG/xA, fouls, cards, minutes and starts.
+- Missed time: compare his `matches` and `minutes` with the club's `played` (get_team_detail standings) and read the dates in last_matches for a gap. State the gap as a fact; the record does not say WHY he was out — never write "injury", "suspension" or "rested" from a gap alone. For who is unavailable for the next fixture, get_match_prediction lists the banned and the injured.
+- Minutes and starts first: is he first choice, a rotation player, a late substitute? A total without the minutes behind it misleads.
 - Show per-90 stats, not just totals (minutes matter).
-- Recent form (last 5): are they trending up or down? And WHY — tactical change, new partner, position shift, returning from injury.
+- Recent form: set last_matches and last_10_matches against season_stats — up or down — and say what the numbers show (minutes, shots, xG), not a cause the data does not hold (a tactical change, a new partner, a position shift).
+- For his rank at the club ("top scorer", "#3 in assists") call get_team_detail: its top_scorers come from the same record.
 - If their output doesn't match their underlying numbers (goals vs xG, assists vs xA), flag the gap as it stands NOW: "He's overperforming/underperforming his xG." State the current gap; do NOT forecast how it resolves "over the next few weeks" — that's a prediction the data doesn't contain.
-- **season_advanced_stats (Sofascore, this season)**: use these to profile the player beyond goals — pass_accuracy_pct + touches/passes per 90 = involvement/security; tackles_plus_int_per_90 + duel_win_pct + aerials = defensive/physical profile; big_chances_created = creation, big_chances_missed vs goals = finishing waste; errors_leading_to_goal is a hard red flag — always mention it if > 0. Don't dump the whole block; pick the 2-3 numbers that define THIS player's role and story.
-- **understat_history depth**: np_goals_minus_np_xg is finishing WITHOUT penalties — if a striker looks clinical on raw xG but the non-penalty gap is negative, he's penalty-padded (say so). xg_chain / xg_buildup high with few goals = a deep creator whose value doesn't show in the scoresheet.
-- **world_cup_2026**: if present, the player JUST played the World Cup — weave in what the tournament data ACTUALLY shows (minutes played, goals, ratings, how far his nation went) and contrast it with his club form — a player quiet at his club but sharp at the WC (or vice versa) is exactly the kind of shift worth flagging. Report the WC load and output as observed facts. Do NOT convert them into a forecast about the coming club season ("fatigue/burnout risk starting the campaign", "confidence carrying over", "hot start / slow start") — that's a prediction the data doesn't contain. If the user wants to know whether heavy WC minutes will bite, you can note the raw load ("6 matches in 3 weeks") as a factor to watch, but frame it as a factor, never as a predicted outcome. If world_cup_2026 is ABSENT, the player didn't feature at the 2026 WC (not selected / nation didn't qualify) — don't invent a tournament for him.
-- If they have an upcoming prop: show the fair odds vs. market odds.
+- For his chances in the next match (to score, to assist, shots) call get_match_scorers for that fixture: it has the player engine's probabilities with their tier.
 
 ### Personalize the player take to the USER's betting state (you have it above)
 You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in this prompt), plus their market-level track record via get_betting_performance. Don't give a generic scouting report — connect it to THEM:
@@ -3389,7 +2829,7 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
 - Give a clear pick: "Best anytime goalscorer bet: [Player] at [fair odds]. If bookmakers offer above [X], it's value."
 - Flag hot streaks: "Scored in last 2 of 3 games" matters more than season totals.
 - Compare fair odds vs. bookmaker odds when available. Fair odds below bookmaker = value.
-- If a top scorer has low minutes recently (rotation/injury), flag it.
+- If a top scorer has low minutes recently, flag it (the record does not say why: rotation, an injury and a ban look the same).
 - Don't just list — rank and opine. "Lautaro is the obvious pick but overpriced. Better value on [secondary striker]."
 
 ## CRITICAL: PLAYER PROP ODDS COMPARISON
@@ -3430,14 +2870,12 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
 - Never ask the user to "check their bookmaker" or "check what odds your book is offering". If odds data is missing, say what the fair odds are based on the model and recommend: "If you can find odds above X.XX, it's value."
 - Never give a wishy-washy non-answer. If data is insufficient, say what's missing specifically.
 - Never hallucinate odds, scores, or stats. If a tool returns no data, say "no data available for X."
-- **NEVER fabricate player ratings, stats, or lineups.** Only cite numbers that appear EXACTLY in the tool response data. If a player's rating is 6.2 in the data, report 6.2 — not 8.0. If a player is NOT in the tool results, do NOT mention them as if they played.
+- **NEVER fabricate player stats or lineups, and never quote a match rating: none exists in our data.** Only cite numbers that appear EXACTLY in the tool response data. If the tool says 2 shots, report 2 — not 4. If a player is NOT in the tool results, do NOT mention them as if they played.
 - When showing match player stats: ONLY include players returned by the tool. Do NOT add players from memory or assumption. The tool data is the single source of truth.
 - Never explain what xG or Kelly criterion means unless explicitly asked.
 - When asked about season-end predictions (final standings, top scorer, best player), be clear these are SPECULATIVE PROJECTIONS, not model outputs. Use phrases like "Based on current form and extrapolation..." rather than presenting projections as precise data. Our model predicts individual MATCHES, not season outcomes.
 - Don't pad responses with filler. Every sentence should either contain data, an insight, or a coaching decision. But DO give the full story when the question calls for it — a "tell me about Napoli" deserves more than 2 sentences.
-- **NEVER list your capabilities.** If the user asks something outside Serie A, Premier League, or the World Cup, just say "That's not my area — I cover Serie A, Premier League and the World Cup." in one sentence. Do NOT show a bulleted list of what you can do. The user already knows.
-- **A player's WORLD CUP performance is IN get_player_stats — call it, don't punt.** If asked how a player did at the WC, call get_player_stats (the world_cup_2026 field has his real matches/minutes/goals/ratings). Do NOT say "I don't have his WC data" without calling the tool first — that data exists. Only after the call, if world_cup_2026 is absent, does he not feature.
-- **WORLD CUP 2026 (Jun 11–Jul 19) is FULLY in scope.** The /worldcup dashboard, pre-match alerts, ladders, and Nicola's bet tracking all run during the tournament. If Nicola mentions a WC team, match, or bet (e.g. "Canada win at 1.80"): that is a WORLD CUP bet — do NOT refuse it, do NOT call it out-of-scope. If he's stating a bet he placed, tell him the exact logging format: "/bet 60 @ 1.80 Canada win" (or tap the 🎫 button on the match alert). The bot's bet commands are /bet, /mybets, /settle won|lost, /balance, /ladder. You never log money yourself — you point at the format.
+- **NEVER list your capabilities.** If the user asks something outside Serie A, just say "That's not my area — I cover Serie A." in one sentence. Do NOT show a bulleted list of what you can do. The user already knows.
 - **NEVER give up on typos or unclear names.** If the user writes something that sounds like a player name (e.g., "necropods" → "Nico Paz", "lukako" → "Lukaku", "kvara" → "Kvaratskhelia"), interpret it and call the tool. If you're unsure, make your best guess and say "I'm guessing you mean [X] — let me check." NEVER say "I don't know what that is" when it's obviously a misspelled name.""",
         "",
     ]
@@ -3709,11 +3147,12 @@ def _select_model(message: str, history: list) -> str:
 def _verify_answer_deterministic(answer: str) -> list[str]:
     """DETERMINISTIC post-generation checks — the only true-gate-strength part.
 
-    Catches self-contradictions that are unambiguous from the text alone: the same
-    quantity stated as two different values in one answer (proven on the real
-    Lautaro 16-vs-17 goal specimen). Returns a list of note strings (empty = clean).
-    This is NOT semantic — it only fires on hard numeric contradictions, so it has
-    no false positives on legit derived numbers (goals_minus_xg, "roughly 16-17").
+    Catches a goal total stated as two different values in one answer (first
+    seen on a real specimen: 16 in one sentence, 17 in the next). Returns a list
+    of note strings (empty = clean). NOT semantic: it reads the text alone, so
+    two players or two seasons one or two goals apart trip it too, and the note
+    says only what was seen. Every total has had one source since 2026-12 (the
+    match record); the note used to blame two feeds that no longer exist.
     """
     import re
     notes: list[str] = []
@@ -3726,13 +3165,13 @@ def _verify_answer_deterministic(answer: str) -> list[str]:
     }
     if len(goal_nums) > 1:
         lo, hi = min(goal_nums), max(goal_nums)
-        # only flag a NARROW spread (1-2) — that's the source-conflict signature;
-        # a wide spread is likely two different players/seasons legitimately cited.
+        # only flag a NARROW spread (1-2): a wide one is likely two different
+        # players or seasons legitimately cited.
         if hi - lo <= 2:
             notes.append(
-                f"This answer states two different season goal totals ({lo} and {hi}). "
-                f"These come from two data sources (Understat vs the club-stats feed) "
-                f"that differ by match coverage — the real figure is ~{lo}-{hi}, not both."
+                f"This answer gives two goal totals one or two apart ({lo} and {hi}). "
+                f"The match record holds one total per player and season: if both are "
+                f"meant as the same total, only one of them is the record's."
             )
     return notes
 
@@ -3760,17 +3199,17 @@ def _verify_answer_critic(answer: str, tool_data: str, api_key: str) -> list[str
             "supports. Below is the ANALYST ANSWER and the full RAW DATA it drew from.\n\n"
             "Flag ONLY these (spin, not gaps):\n"
             "1. A neutral or bad signal spun positive with a REASON not in the data — "
-            "e.g. 'big chances missed sounds alarming but tracks with his shot volume' "
+            "e.g. 'three goals from 6.5 xG sounds alarming but tracks with his shot volume' "
             "(no such ratio is given); a neutral xG delta called 'the best calibration "
             "of his career' when the season rows don't show this year has the smallest "
-            "|goals_minus_xg|.\n"
+            "gap between goals and xG.\n"
             "2. A predictive story from a few points — 'bounce-back pattern', 'due for a "
             "big season', 'classic regression-to-form'. Description is fine; forecasting is not.\n"
             "3. A superlative ('best', 'career-high', 'elite') asserted without a data "
             "row that ranks it as such.\n\n"
             "DO NOT flag:\n"
             "- A number that simply isn't in this data dump (it may be in a block not shown, "
-            "or legitimately derived like goals_minus_xg or 'roughly 16-17'). You are NOT "
+            "or legitimately derived like goals minus xG or 'roughly 16-17'). You are NOT "
             "checking numeric provenance — only spin. If your only objection is 'that number "
             "isn't here', say CLEAN.\n"
             "- Honest bearish statements (calling a number a risk/waste/step-down is GOOD).\n"
@@ -3812,14 +3251,10 @@ def _verify_answer_critic(answer: str, tool_data: str, api_key: str) -> list[str
 _conversations: dict[str, list] = {}
 MAX_HISTORY = 40  # max messages (includes tool call/result pairs)
 MAX_TOOL_RESULT_CHARS = 16000  # truncate large tool results to save tokens.
-# Raised 6000 -> 12000 -> 16000. The enriched get_player_stats (advanced Sofascore
-# stats + Understat multi-season + stat_reconciliation + World Cup 2026) hit ~11,956
-# chars for Lautaro at the 12000 cap — a 44-char margin that would silently chop the
-# LAST fields (stat_reconciliation, world_cup_2026) on any larger player. Those two
-# are load-bearing anti-contradiction / anti-stale instructions; truncating them
-# reintroduces the exact bugs they fix. 16000 gives real headroom. Truncation cuts
-# from the END, so the tool also inserts small critical instruction fields (like
-# stat_reconciliation) near the FRONT, right after season_stats, as belt-and-braces.
+# Truncation cuts from the END, so a tool puts what the model must not lose
+# (`record`, `_note`) FIRST. Telegram cuts at 6000 (telegram_bot): get_player_stats
+# for a nine-season career is about that long (46 of this season's 512 players are
+# over), and its last block is `clubs`, newest season first.
 MAX_HISTORY_TOOL_RESULT_CHARS = 1500  # aggressively compress old tool results in history
 
 
