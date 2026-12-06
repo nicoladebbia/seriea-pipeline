@@ -2069,4 +2069,6 @@ def test_a_job_with_no_key_logs_no_warning_of_its_own(monkeypatch, caplog):
     with caplog.at_level("INFO"):
         assert of.check_api_key() is False and of.check_api_key() is False
     said = [r for r in caplog.records if "ODDS_API_KEY not set" in r.getMessage()]
-    assert len(said) == 1 and said[0].levelname == "INFO"
+    # the level's number: a colouring formatter an earlier test installed
+    # rewrites `levelname` on the shared record ("\x1b[32mINFO\x1b[0m")
+    assert len(said) == 1 and said[0].levelno == logging.INFO

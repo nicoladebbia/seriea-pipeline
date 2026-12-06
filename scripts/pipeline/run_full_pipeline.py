@@ -1225,7 +1225,6 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     5. Regenerate betting recommendations
     """
     start_time = time.time()
-    total = 5
 
     banner("PRE-KICKOFF PIPELINE - 5 STEPS")
     print(f"\n  Start Time: {now_local().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -1233,7 +1232,7 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     print(f"  Bankroll: ${bankroll:.2f}")
 
     # Step 1: Quick odds refresh
-    step(1, total, "Quick Odds Refresh")
+    step(1, "Quick Odds Refresh")
     odds = {}
     odds_problem = None
     try:
@@ -1256,7 +1255,7 @@ def run_pre_kickoff(bankroll: float = 1000.0):
         print(f"  Pick markets warning: {e}")
 
     # Step 2: Classify match windows
-    step(2, total, "Classifying Match Windows")
+    step(2, "Classifying Match Windows")
     imminent = []
     approaching = []
     try:
@@ -1290,7 +1289,7 @@ def run_pre_kickoff(bankroll: float = 1000.0):
         print(f"  Window classification warning: {e}")
 
     # Step 3: Fetch confirmed lineups
-    step(3, total, "Fetching Confirmed Lineups")
+    step(3, "Fetching Confirmed Lineups")
     confirmed = {}
     try:
         from scraper.lineup_fetcher import fetch_and_save_lineups
@@ -1305,7 +1304,7 @@ def run_pre_kickoff(bankroll: float = 1000.0):
         print(f"  Lineup fetch: {e}")
 
     # Step 4: Regenerate predictions
-    step(4, total, "Regenerating Ensemble Predictions")
+    step(4, "Regenerating Ensemble Predictions")
     predictions = []
     step4_error = None
     try:
@@ -1340,7 +1339,7 @@ def run_pre_kickoff(bankroll: float = 1000.0):
         return None
 
     # Step 5: Regenerate betting recommendations
-    step(5, total, "Regenerating Betting Recommendations")
+    step(5, "Regenerating Betting Recommendations")
     # Snapshot pending bet ids BEFORE the engine runs — the diff after Step 5
     # is exactly the set of bets THIS run committed, and drives the order
     # ticket in Step 5c regardless of which path journaled them
