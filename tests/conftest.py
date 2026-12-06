@@ -600,6 +600,17 @@ def _promotion_state_isolated(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _served_replay_isolated(tmp_path, monkeypatch):
+    """The trainers leave out the columns data/monitoring/served_replay.json
+    names (ml.feature_selection.unserved_columns), and the health check writes
+    that file: a test that selects columns must not depend on what the live
+    replay last found, and a test of the check must not write the live file."""
+    from ml import feature_selection as _fs
+
+    monkeypatch.setattr(_fs, "SERVED_REPLAY_PATH", tmp_path / "monitoring" / "served_replay.json")
+
+
+@pytest.fixture(autouse=True)
 def _sofascore_cooldown_isolated(tmp_path, monkeypatch):
     """The shared Sofascore cooldown is a file under data/monitoring; a test
     that exercises a 403 must park a temp dir, never the live ingest."""

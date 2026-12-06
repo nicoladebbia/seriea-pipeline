@@ -54,11 +54,63 @@ def test_fixture_frame_shapes_fixtures_like_played_rows():
     assert fx["match_id"] == "2026-09-04_Genoa_Como"
     assert np.isnan(fx["home_score"]) and np.isnan(fx["away_score"])
     assert fx["league"] == "serie_a" and fx["league_name"] == "Serie A"
-    # ppg_pace = league_points / matchweek — the fixture is the NEXT round
-    assert fx["matchweek"] == 3
+    # ppg_pace = league_points / matchweek: the home side's first league match
+    assert fx["matchweek"] == 1
     # every historical column exists on the fixture row (NaN where unknown)
     assert pd.isna(fx["referee"])
     assert list(combined["match_date"]) == sorted(combined["match_date"])
+
+
+def test_a_fixture_of_a_round_already_begun_is_not_the_round_after():
+    """A played row's matchweek is the home side's n-th league match of the
+    season. A fixture's was "the last matchweek played in the season, plus
+    one": right until the round's first match is played, one too many for
+    every other fixture of the round from then on (Monza v Como, the day after
+    the round's opener: served at 15, 10 points / 15; trained at 14)."""
+    historical = _historical()  # Inter, Torino, Milan, Lecce have each played once
+    played_friday = pd.DataFrame({
+        "match_id": ["2026-09-04_Inter_Milan"], "home_team": ["Inter"], "away_team": ["Milan"],
+        "match_date": pd.to_datetime(["2026-09-04"]), "season": ["2026-2027"], "matchweek": [2],
+        "home_score": [1.0], "away_score": [0.0], "league": ["serie_a"], "league_name": ["Serie A"], "referee": ["Guida"],
+    })
+    historical = pd.concat([historical, played_friday], ignore_index=True)
+    fixtures = pd.DataFrame({
+        "home_team": ["Torino", "Lecce"], "away_team": ["Lecce", "Inter"],
+        "match_date": pd.to_datetime(["2026-09-05", "2026-09-12"]), "season": ["2026-2027"] * 2,
+    })
+    combined = _fixture_frame(fixtures, historical, "serie_a").set_index("match_id")
+    assert combined.loc["2026-09-05_Torino_Lecce", "matchweek"] == 2   # Torino's second; the season's max is already 2
+    assert combined.loc["2026-09-12_Lecce_Inter", "matchweek"] == 3    # Lecce's third: its fixture of the 5th counts
+
+
+def test_a_fixture_keeps_the_matchweek_its_calendar_gives():
+    """The calendar's count is the record's own (the same function numbers
+    both); the count from the rows is for a fixture that comes without one."""
+    fixtures = pd.DataFrame({
+        "home_team": ["Genoa", "Como"], "away_team": ["Como", "Genoa"],
+        "match_date": pd.to_datetime(["2026-09-04", "2026-09-11"]), "season": ["2026-2027"] * 2,
+        "matchweek": [3, None],
+    })
+    combined = _fixture_frame(fixtures, _historical(), "serie_a").set_index("match_id")
+    assert combined.loc["2026-09-04_Genoa_Como", "matchweek"] == 3
+    assert combined.loc["2026-09-11_Como_Genoa", "matchweek"] == 2
+
+
+def test_the_calendar_loader_hands_a_fixture_its_matchweek(tmp_path):
+    import json
+    from datetime import UTC, datetime
+
+    from scripts.utils import match_timing
+
+    kickoff = datetime(2026, 12, 6, 19, 45, tzinfo=UTC).timestamp()
+    calendar = tmp_path / "fixtures_2026_2027.json"
+    calendar.write_text(json.dumps([
+        {"startTimestamp": kickoff, "homeTeam": {"name": "Milan"}, "awayTeam": {"name": "Parma"}, "roundInfo": {"round": 14}},
+        {"startTimestamp": kickoff, "homeTeam": {"name": "Roma"}, "awayTeam": {"name": "Genoa"}, "roundInfo": {"round": None}},
+        {"startTimestamp": kickoff, "homeTeam": {"name": "Lazio"}, "awayTeam": {"name": "Pisa"}},
+    ]))
+    out = match_timing._load_sofascore_fixtures(datetime(2026, 12, 6, 12, tzinfo=UTC), files=[(calendar, "serie_a")])
+    assert [f["matchweek"] for f in out] == [14, None, None]
 
 
 def test_fixture_frame_new_season_starts_at_matchweek_one():
@@ -371,10 +423,17 @@ def files(tmp_path, monkeypatch):
     monkeypatch.setattr(cups, "COPPA_PATH", paths["coppa"])
     monkeypatch.setattr(rfp, "DATA_DIR", tmp_path)
 
-    def touch(name: str, hours_ago: float) -> None:
+    def touch(name: str, hours_ago: float, built_by: str | None = "today") -> None:
         path = paths[name]
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{}")
+        if name == "rows":
+            # the one file whose CONTENT the rule reads: the code that built it
+            rows = pd.DataFrame({"match_id": ["2026-12-13_Inter_Torino", "2026-12-13_Lazio_Roma"]})
+            if built_by is not None:
+                rows["built_by"] = fb_mod.feature_code_signature() if built_by == "today" else built_by
+            rows.to_parquet(path, index=False)
+        else:
+            path.write_text("{}")
         stamp = time.time() - hours_ago * 3600
         os.utime(path, (stamp, stamp))
 
@@ -395,6 +454,61 @@ def test_the_served_rows_are_stale_the_moment_the_frame_is_rewritten(files):
     files("rows", hours_ago=30)
     assert fb_mod.upcoming_rows_stale("serie_a") == "built 30h ago (limit 24h)"
     assert fb_mod.upcoming_rows_stale("serie_a", max_age_hours=48) is None
+
+
+def test_rows_built_by_earlier_feature_code_are_stale(files, tmp_path, caplog):
+    """The feature modules are a source like the frame. The matchweek fix of
+    2026-12-06 was on disk at noon and every fixture was still served the rows
+    of the code before it: nothing but a result or the clock asked for a rebuild."""
+    files("frame", hours_ago=5)
+    files("rows", hours_ago=3)
+    assert fb_mod.upcoming_rows_stale("serie_a") is None
+    files("rows", hours_ago=3, built_by="0123456789ab")  # a feature module was edited since
+    assert fb_mod.upcoming_rows_stale("serie_a") == "built by earlier feature code"
+    files("rows", hours_ago=3, built_by=None)  # written before rows were signed
+    assert fb_mod.upcoming_rows_stale("serie_a") == "built by earlier feature code"
+    # a file nobody can read is not vouched for either, and the log says which file
+    rows = tmp_path / "features" / "upcoming_features_serie_a.parquet"
+    rows.write_text("{}")
+    with caplog.at_level("WARNING"):
+        assert fb_mod.upcoming_rows_stale("serie_a") == "built by earlier feature code"
+    assert "upcoming_features_serie_a.parquet cannot be read for its code signature" in caplog.text
+
+
+def test_a_build_signs_its_rows_and_hands_the_calendars_matchweek_on(monkeypatch, tmp_path):
+    """So the rule above stands down after ONE rebuild (unsigned rows would be
+    asked for again at every five-minute tick), and the fixture is built on the
+    matchweek its calendar gives, not on one counted here."""
+    import scraper.weather as weather
+
+    from scripts.utils import match_timing
+
+    out = tmp_path / "features" / "upcoming_features_serie_a.parquet"
+    monkeypatch.setattr(fb_mod, "upcoming_features_path", lambda league: out)
+    monkeypatch.setattr(fb_mod, "features_path", lambda league=None: tmp_path / "features" / "features_serie_a.parquet")
+    monkeypatch.setattr(match_timing, "_load_sofascore_fixtures", lambda now, horizon_days=10: [
+        {"home_team": "Milan", "away_team": "Parma", "date": "2026-12-06", "league": "serie_a", "matchweek": 14},
+        {"home_team": "Udinese", "away_team": "Frosinone", "date": "2026-12-11", "league": "serie_a", "matchweek": 15},
+    ])
+    monkeypatch.setattr(weather, "fetch_forecast_weather_for_fixtures", lambda fx, now=None: None)
+    played = pd.DataFrame({"home_team": ["Inter"], "away_team": ["Roma"], "match_date": pd.to_datetime(["2026-12-05"]),
+                           "season": ["2026-2027"], "home_score": [1.0], "away_score": [0.0], "matchweek": [14]})
+    monkeypatch.setattr(fb_mod, "_load_historical_matches", lambda league: played)
+    asked = []
+
+    def pipeline(fixtures, league="serie_a", historical=None):
+        asked.append(fixtures.copy())
+        return pd.DataFrame({"match_id": ["2026-12-06_Milan_Parma", "2026-12-11_Udinese_Frosinone"],
+                             "match_date": fixtures["match_date"].to_numpy(), "home_elo": [1600.0, 1500.0]})
+
+    monkeypatch.setattr(fb_mod, "build_upcoming_features", pipeline)
+    monkeypatch.setattr(fb_mod, "archive_served_rows", lambda *a, **k: 0)
+    assert fb_mod.build_upcoming_feature_rows() == {"serie_a": 2}
+    assert asked[0]["matchweek"].tolist() == [14, 15]
+    rows = pd.read_parquet(out)
+    assert set(rows["built_by"]) == {fb_mod.feature_code_signature()}
+    assert fb_mod._rows_built_by(out) == fb_mod.feature_code_signature()
+    assert fb_mod.upcoming_rows_stale("serie_a") is None
 
 
 def test_the_served_rows_are_stale_when_a_cup_tie_is_listed_or_played(files):

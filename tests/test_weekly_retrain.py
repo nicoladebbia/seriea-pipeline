@@ -80,11 +80,15 @@ def _fake_status(mw=3, season="2026-2027"):
 _FOLLOWED = {"upcoming_features_built": {"serie_a": 13}, "predictions": 13, "goal_predictions": 13}
 
 
-def _run_auto(monkeypatch, *, dry_run=False, models=None, rebuild_ok=True, served=None):
+_REPLAYED = {"status": "OK", "detail": "10 match(es) built again as fixtures", "differs": {}}
+
+
+def _run_auto(monkeypatch, *, dry_run=False, models=None, rebuild_ok=True, served=None, replay=None):
     """auto_retrain with every side effect stubbed. Returns (result, call log, saved state).
 
     ``models``: per trainer, the dict it returns (default: a held candidate).
     ``served``: what the shared prediction follow answers (default: it made them again).
+    ``replay``: what the replay of the last played day answers (default: nothing differs).
     """
     from scripts.pipeline import notify as notify_mod
     from scripts.pipeline import weekly_retrain as wr
@@ -99,6 +103,7 @@ def _run_auto(monkeypatch, *, dry_run=False, models=None, rebuild_ok=True, serve
     monkeypatch.setattr(wr, "_notify", lambda *a, **k: None)
     monkeypatch.setattr(wr, "rebuild_features", lambda: (calls.append(("rebuild", None)), rebuild_ok)[1])
     monkeypatch.setattr(wr, "_archive_current_models", lambda *a, **k: calls.append(("archive", None)))
+    monkeypatch.setattr(wr, "_replay_the_frame", lambda: (calls.append(("replay", None)), dict(replay or _REPLAYED))[1])
     # auto_retrain imports these inside its body: a stub of wr._notify does not
     # cover them (eleven real matchweek cards per suite run, 2026-09-06).
     monkeypatch.setattr(notify_mod, "notify_matchweek_summary", lambda **k: {})
@@ -125,7 +130,49 @@ _CRASHED = {"promoted": False, "error": "KeyError: 'match_id'"}
 
 def test_the_retrain_is_the_frame_then_a_copy_then_the_three_served_models(monkeypatch):
     _, calls, _ = _run_auto(monkeypatch)
-    assert calls == [("rebuild", None), ("archive", None), ("no_odds", False), ("xg", False), ("over_under", False)]
+    assert calls == [("rebuild", None), ("replay", None), ("archive", None),
+                     ("no_odds", False), ("xg", False), ("over_under", False)]
+
+
+def test_the_frame_just_rebuilt_is_replayed_before_any_trainer_selects_a_column(monkeypatch):
+    """The trainers leave out what the replay names (unserved_columns reads its
+    file), so it is taken on the frame they fit, not on whichever the health
+    monitor last saw. What it left out is on the retrain's record."""
+    named = {"status": "WARNING", "detail": "2 of 866 columns are built differently",
+             "differs": {"home_ppg_pace": 5, "away_ppg_pace": 5}}
+    result, calls, _ = _run_auto(monkeypatch, replay=named, dry_run=True)
+    names = [c[0] for c in calls]
+    assert names.index("rebuild") < names.index("replay") < names.index("no_odds")
+    assert result["served_replay"]["left_out"] == ["away_ppg_pace", "home_ppg_pace"]
+    assert result["served_replay"]["status"] == "WARNING"
+
+
+def test_a_replay_that_cannot_run_is_said_and_the_retrain_goes_on(monkeypatch, caplog):
+    from scripts.pipeline import health_check as hc
+    from scripts.pipeline import weekly_retrain as wr
+
+    def broken():
+        raise RuntimeError("frame unreadable")
+
+    monkeypatch.setattr(hc, "check_served_replay", broken)
+    with caplog.at_level("ERROR"):
+        replay = wr._replay_the_frame()
+    assert replay["status"] == "WARNING" and "RuntimeError: frame unreadable" in replay["detail"]
+    assert replay["differs"] == {} and "served replay could not run" in caplog.text
+
+
+def test_the_summary_line_is_each_models_own_verdict(monkeypatch, caplog):
+    """It counted model groups: "3 released, 0 failed" on the morning the
+    O/U 1.5 candidate was held (one of the group's two lines was promoted)."""
+    from scripts.pipeline import weekly_retrain as wr
+
+    monkeypatch.setattr(wr, "retrain_no_odds", lambda dry_run=False: {"promoted": True})
+    monkeypatch.setattr(wr, "retrain_xg_models", lambda dry_run=False: {"promoted": False, "held": True})
+    monkeypatch.setattr(wr, "_retrain_ou_classifiers",
+                        lambda dry_run=False: {"promoted": True, "lines": {"1.5": "held", "2.5": "promoted"}})
+    with caplog.at_level("INFO"):
+        wr.retrain_models()
+    assert "Served models: 1X2 released; xG held; O/U 1.5 held, 2.5 promoted" in caplog.text
 
 
 def test_no_unserved_blend_is_trained_on_the_scheduled_path():

@@ -15,6 +15,8 @@ comes back with its source, measured, never as a placeholder.
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import logging
 import time
 from abc import ABC, abstractmethod
@@ -1180,6 +1182,22 @@ def _load_historical_matches(league: str) -> pd.DataFrame:
     return historical
 
 
+def _nth_match_of_home_side(fix: pd.DataFrame, historical: pd.DataFrame) -> pd.Series:
+    """Per fixture: which league match of its season this is for the home side,
+    counting the season's played matches and the fixtures before it."""
+    seasons = set(fix["season"])
+    count: dict = {}
+    for season, home, away in historical.loc[historical["season"].isin(seasons), ["season", "home_team", "away_team"]].itertuples(index=False):
+        count[(season, home)] = count.get((season, home), 0) + 1
+        count[(season, away)] = count.get((season, away), 0) + 1
+    nth: dict = {}
+    for row in fix.sort_values("match_date").itertuples():
+        for side in (row.home_team, row.away_team):
+            count[(row.season, side)] = count.get((row.season, side), 0) + 1
+        nth[row.Index] = count[(row.season, row.home_team)]
+    return pd.Series(nth, dtype=float).reindex(fix.index)
+
+
 def _fixture_frame(fixtures: pd.DataFrame, historical: pd.DataFrame, league: str) -> pd.DataFrame:
     """Shape unplayed fixtures like matches.parquet rows (NaN scores, canonical
     match_id) and return them appended to `historical`, sorted by date."""
@@ -1204,11 +1222,16 @@ def _fixture_frame(fixtures: pd.DataFrame, historical: pd.DataFrame, league: str
         + fix["away_team"].astype(str)
     )
     if "matchweek" in fix.columns and "matchweek" in historical.columns:
-        # derived.py: ppg_pace = league_points / matchweek. An unplayed fixture
-        # is the round after the last one played in its season (1 for a new one).
-        season_max_mw = pd.to_numeric(historical["matchweek"], errors="coerce").groupby(historical["season"]).max()
-        next_mw = fix["season"].map(season_max_mw).fillna(0) + 1
-        fix["matchweek"] = pd.to_numeric(fix["matchweek"], errors="coerce").fillna(next_mw)
+        # derived.py: ppg_pace = league_points / matchweek, and a played row's
+        # matchweek is the home side's n-th league match of the season
+        # (build_espn_record.matchweeks). A fixture carries the calendar's own
+        # count; one that comes without is counted here by the same rule.
+        # Until 2026-12-06 it was "the round after the last one played in the
+        # season": one too many for every fixture of a round already begun
+        # (Monza v Como, the day after the round's first match: served as
+        # matchweek 15, 10 points / 15; trained as 14, 10 / 14), in the points
+        # pace both O/U 2.5 and the xG regressors read.
+        fix["matchweek"] = pd.to_numeric(fix["matchweek"], errors="coerce").fillna(_nth_match_of_home_side(fix, historical))
 
     combined = pd.concat([historical, fix], ignore_index=True).sort_values("match_date").reset_index(drop=True)
 
@@ -1319,7 +1342,29 @@ def upcoming_rows_stale(league: str = "serie_a", max_age_hours: float = 24.0) ->
     age_h = (time.time() - built) / 3600.0
     if age_h > max_age_hours:
         return f"built {age_h:.0f}h ago (limit {max_age_hours:.0f}h)"
+    # ... or the code that builds a row has changed. The feature modules are a
+    # source like the frame: on 2026-12-06 the matchweek fix was on disk at
+    # noon and every fixture was still served the rows of the code before it,
+    # until a result or the clock asked for a rebuild.
+    if _rows_built_by(served) != feature_code_signature():
+        return "built by earlier feature code"
     return None
+
+
+def _rows_built_by(served: Path) -> str | None:
+    """The code signature stamped on a file of fixture rows (``built_by``);
+    None for a file written before rows were signed, or one that cannot be read."""
+    import pyarrow.parquet as pq
+
+    try:
+        if "built_by" not in pq.read_schema(served).names:
+            return None
+        signed = pq.read_table(served, columns=["built_by"]).column("built_by").to_pylist()
+    except (OSError, ValueError) as e:
+        log.warning("upcoming features: %s cannot be read for its code signature (%s)", served.name, e)
+        return None
+    kinds = set(signed)
+    return kinds.pop() if len(kinds) == 1 else None
 
 
 def refresh_upcoming_feature_rows(leagues=None, max_age_hours: float = 24.0) -> dict:
@@ -1344,6 +1389,33 @@ def served_rows_path(league: str) -> Path:
     on (health_check.check_served_vs_trained). It lives beside the served file,
     so whatever redirects that file redirects this one."""
     return upcoming_features_path(league).with_name(f"served_rows_{league}.parquet")
+
+
+# Bumped by hand when something OUTSIDE features/ changes what a fixture row
+# holds (a source table backfilled, the calendar's fields): the served rows
+# kept before it were built on other inputs and are not compared.
+SERVED_ROWS_EPOCH = "2026-12-06 a fixture's matchweek comes from the calendar"
+
+
+@functools.lru_cache(maxsize=1)
+def feature_code_signature() -> str:
+    """Which code built a row: a short hash of every module of features/ (and
+    SERVED_ROWS_EPOCH), taken once per process.
+
+    A kept served row is compared with its training row to find an input that
+    means one thing when served and another when trained
+    (health_check.check_served_vs_trained). The training row is always today's
+    code; a served row built by earlier code differs wherever that code was
+    since fixed, and kept naming the fixed input for the 45 days the row is
+    held: nobody could tell a fix that worked from one that did not. Rows are
+    compared only when built by the code that builds them now.
+    """
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha1(SERVED_ROWS_EPOCH.encode(), usedforsecurity=False)
+    for path in sorted(root.rglob("*.py")):
+        digest.update(path.relative_to(root).as_posix().encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:12]
 
 
 def results_known_before(match_dates: pd.Series, played_dates: pd.Series) -> np.ndarray:
@@ -1415,6 +1487,7 @@ def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10, now=None) 
                 "away_team": [r["away_team"] for r in rows],
                 "match_date": pd.to_datetime([r["date"] for r in rows]),
                 "season": season,
+                "matchweek": [r.get("matchweek") for r in rows],
             }
         ).drop_duplicates(subset=["home_team", "away_team", "match_date"])
         # Fixtures have no archive weather: fetch their forecast BEFORE the build
@@ -1436,6 +1509,7 @@ def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10, now=None) 
             log.warning("upcoming features: %s build returned 0 rows for %d fixtures", league, len(fx))
             continue
         feats["built_at"] = now.isoformat()
+        feats["built_by"] = feature_code_signature()
         out = upcoming_features_path(league)
         out.parent.mkdir(parents=True, exist_ok=True)
         _atomic_to_parquet(feats, out)
@@ -1632,7 +1706,9 @@ def _add_contextual_features(df: pd.DataFrame) -> pd.DataFrame:
 
     # 1. Kickoff time features
     if "kickoff_time" in df.columns:
-        df["kickoff_hour"] = pd.to_datetime(df["kickoff_time"], errors="coerce").dt.hour.fillna(15)
+        # "HH:MM", or "" where the record has no time (before 2019-20). Parsed
+        # with its format: left to guess, pandas warned on every build.
+        df["kickoff_hour"] = pd.to_datetime(df["kickoff_time"], format="%H:%M", errors="coerce").dt.hour.fillna(15)
     else:
         df["kickoff_hour"] = 15  # default afternoon
 

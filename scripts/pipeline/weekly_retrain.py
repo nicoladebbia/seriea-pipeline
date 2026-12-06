@@ -3,7 +3,9 @@
 
 Runs Tuesday 04:00 (launchd ``matchweek-retrain``) and does nothing until a
 matchweek has completed since the last retrain. Then: rebuild the feature
-frame, keep a copy of the models on file, and retrain
+frame, build a played day again as fixtures on it (a column a fixture is
+served differently is no trainer's candidate input: ``_replay_the_frame``),
+keep a copy of the models on file, and retrain
 
   1X2   catboost_no_odds    scripts.models.retrain_no_odds_catboost
   xG    xg_home / xg_away   scripts.models.train_xg
@@ -447,6 +449,29 @@ def rebuild_features() -> bool:
         return False
 
 
+def _replay_the_frame() -> dict:
+    """Replay the last played day as fixtures on the frame just rebuilt, so
+    that no trainer selects a column a fixture is served differently.
+
+    ``health_check.check_served_replay`` keeps what it finds in the file
+    ``ml.feature_selection.unserved_columns`` reads; taken here the trainers
+    read a replay of the frame they are about to fit. The retrain of
+    2026-12-06 ran before any such replay existed and selected the points pace
+    for O/U 2.5 and both xG regressors while every fixture of a round already
+    begun was served it a matchweek out. A replay that cannot run is logged
+    and holds nothing back: the trainers' own gates still stand.
+    """
+    try:
+        from scripts.pipeline.health_check import check_served_replay
+
+        replay = check_served_replay()
+    except Exception as e:  # noqa: BLE001 - reported; the retrain goes on to its gates
+        log.error("The served replay could not run: %s", e, exc_info=True)
+        return {"status": "WARNING", "detail": f"could not run: {type(e).__name__}: {e}", "differs": {}}
+    (log.warning if replay.get("status") == "WARNING" else log.info)("Served replay: %s", replay.get("detail"))
+    return replay
+
+
 # ---------------------------------------------------------------------------
 # Rollback
 # ---------------------------------------------------------------------------
@@ -509,11 +534,9 @@ def retrain_models(dry_run: bool = False) -> dict:
         "xg": retrain_xg_models(dry_run=dry_run),
         "over_under": _retrain_ou_classifiers(dry_run=dry_run),
     }
-    log.info(
-        "Served models: %d released, %d failed",
-        sum(1 for r in models.values() if r.get("promoted")),
-        sum(1 for r in models.values() if r.get("error")),
-    )
+    # Each model's own verdict: the count this replaced said "3 released" on
+    # the morning O/U 1.5 was held (a model group with one line promoted).
+    log.info("Served models: %s", verdict_line({"models": models}))
     return models
 
 
@@ -571,6 +594,9 @@ def run_retrain(dry_run: bool = False) -> dict:
         _notify("The feature rebuild failed: no model was retrained.", "Retrain FAILED")
         _append_metrics_history(result)
         return result
+    replay = _replay_the_frame()
+    result["served_replay"] = {"status": replay.get("status"), "detail": replay.get("detail"),
+                               "left_out": sorted(replay.get("differs") or {})}
     if not dry_run:
         archive_path = _archive_current_models()
         result["archive_path"] = str(archive_path) if archive_path else None

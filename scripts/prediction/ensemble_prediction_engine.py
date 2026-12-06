@@ -871,6 +871,7 @@ class FeatureBuilder:
             "away_score",
             "result",
             "built_at",
+            "built_by",
             "sofascore_id",
             "fbref_id",
             "understat_id",

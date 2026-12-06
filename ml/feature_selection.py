@@ -10,7 +10,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 import pandas as pd
 
-from config.settings import MODELS_DIR, atomic_write_json
+from config.settings import DATA_DIR, MODELS_DIR, atomic_write_json
 from ml.config import (
     LABEL_MAP,
     ODDS_COLUMN_PATTERNS,
@@ -29,6 +29,25 @@ def identify_odds_columns(feature_names: list[str]) -> list[str]:
         f for f in feature_names
         if any(f.startswith(p) or f.endswith(p.rstrip("_")) for p in ODDS_COLUMN_PATTERNS)
     ]
+
+
+# What the last replay of a played day found (health_check.check_served_replay).
+SERVED_REPLAY_PATH = DATA_DIR / "monitoring" / "served_replay.json"
+
+
+def replay_named_columns() -> list[str]:
+    """Columns the fixture pipeline builds differently from the training frame,
+    as the last replay of a played day measured it; [] with no replay on file
+    by the feature code of today (an earlier build's findings are not today's)."""
+    try:
+        state = json.loads(SERVED_REPLAY_PATH.read_text())
+    except (OSError, ValueError):
+        return []
+    from features.build import feature_code_signature
+
+    if not isinstance(state, dict) or state.get("built_by") != feature_code_signature():
+        return []
+    return sorted(state.get("differs") or {})
 
 
 def unserved_columns(feature_names: list[str]) -> list[str]:
@@ -51,9 +70,16 @@ def unserved_columns(feature_names: list[str]) -> list[str]:
     A column filled in training and blank when served is a model reading a
     value it will never see again: the draw detector trained on 100 such
     columns (closing prices among them) and was then fed zeros.
+
+    And a third family nobody can type in advance: whatever the last replay of
+    a played day found served as one value and trained on another
+    (``replay_named_columns``). The retrain of 2026-12-06 selected the points
+    pace for O/U 2.5 and both xG regressors while every fixture of a round
+    already begun was being served it a matchweek out.
     """
     odds = set(identify_odds_columns(feature_names))
-    return [f for f in feature_names if f in odds or f.startswith("ref_")]
+    replayed = set(replay_named_columns())
+    return [f for f in feature_names if f in odds or f.startswith("ref_") or f in replayed]
 
 
 def exclude_odds(

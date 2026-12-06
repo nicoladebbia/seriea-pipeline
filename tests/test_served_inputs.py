@@ -9,6 +9,8 @@ columns (closing prices among them) and was fed 0.0 for every one.
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -271,8 +273,11 @@ def test_the_archive_records_how_many_results_each_row_was_built_on(monkeypatch,
 EARLIER = 4  # played matches dated before the compared matchday in _served_and_trained
 
 
-def _served_and_trained(tmp_path, capacity_served, capacity_trained, knew=EARLIER, n=6):
-    """n matches of 2026-11-21, served and since played; EARLIER results dated before them."""
+def _served_and_trained(tmp_path, capacity_served, capacity_trained, knew=EARLIER, n=6, built_by="today"):
+    """n matches of 2026-11-21, served and since played; EARLIER results dated before them.
+
+    ``built_by``: the feature-code signature on the kept rows ("today" = the
+    code's own, None = rows kept before rows were signed)."""
     features = tmp_path / "features"
     features.mkdir(parents=True, exist_ok=True)
     ids = [f"2026-11-21_H{i}_A{i}" for i in range(n)]
@@ -287,6 +292,10 @@ def _served_and_trained(tmp_path, capacity_served, capacity_trained, knew=EARLIE
     )
     if knew is not None:
         served["known_results"] = knew
+    if built_by is not None:
+        import features.build as fb
+
+        served["built_by"] = fb.feature_code_signature() if built_by == "today" else built_by
     served.to_parquet(features / "served_rows_serie_a.parquet")
     before = [f"2026-11-14_P{i}_Q{i}" for i in range(EARLIER)]
     pd.DataFrame(
@@ -368,6 +377,45 @@ def test_a_row_built_before_an_earlier_result_landed_is_counted_not_compared(mon
     # the same rows, built on the results the frame has: now the difference is a finding
     _served_and_trained(tmp_path, [0.0] * 6, [0.8] * 6)
     assert hc.check_served_vs_trained(models, feature_names=names)["status"] == "WARNING"
+
+
+def test_a_row_built_by_earlier_feature_code_is_counted_not_compared(monkeypatch, tmp_path):
+    """The training row is always today's code. Five rows served with a
+    matchweek one too high went on naming the points pace after the fix, for
+    the 45 days a served row is kept: nobody could tell whether it had worked.
+    Rows are compared only when built by the code that builds them now."""
+    import features.build as fb
+    from scripts.pipeline import health_check as hc
+
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    (tmp_path / "ou.cbm").write_bytes(b"x")
+    models, names = {"ou_2_5": tmp_path / "ou.cbm"}, (lambda path: ["capacity_ratio"])
+
+    _served_and_trained(tmp_path, [0.0] * 6, [0.8] * 6, built_by="0123456789ab")
+    earlier = hc.check_served_vs_trained(models, feature_names=names)
+    assert earlier["status"] == "OK" and earlier["matches"] == 0 and earlier["earlier_code"] == 6
+    assert "6 built by earlier feature code" in earlier["detail"]
+
+    # rows kept before rows were signed: nobody knows which code built them
+    _served_and_trained(tmp_path, [0.0] * 6, [0.8] * 6, built_by=None)
+    unsigned = hc.check_served_vs_trained(models, feature_names=names)
+    assert unsigned["status"] == "OK" and unsigned["earlier_code"] == 6
+
+    # built by today's code and still different: the finding stands
+    _served_and_trained(tmp_path, [0.0] * 6, [0.8] * 6)
+    found = hc.check_served_vs_trained(models, feature_names=names)
+    assert found["status"] == "WARNING" and found["earlier_code"] == 0
+
+    # the signature is the code's: it moves when a feature module does, or the epoch is bumped
+    assert len(fb.feature_code_signature()) == 12
+    fb.feature_code_signature.cache_clear()
+    before = fb.feature_code_signature()
+    monkeypatch.setattr(fb, "SERVED_ROWS_EPOCH", "another day")
+    fb.feature_code_signature.cache_clear()
+    assert fb.feature_code_signature() != before
+    monkeypatch.undo()
+    fb.feature_code_signature.cache_clear()
+    assert fb.feature_code_signature() == before
 
 
 def test_fixtures_served_but_not_kept_is_a_warning(monkeypatch, tmp_path):
@@ -535,6 +583,145 @@ def test_each_predictor_serves_a_blank_as_its_trainer_filled_it():
 # ---------------------------------------------------------------------------
 # what the engine does to the row on the way to the models
 # ---------------------------------------------------------------------------
+
+
+def _replay_world(monkeypatch, tmp_path, day="2026-12-06"):
+    """A frame on file and a last played day; returns (hc, frame path)."""
+    from scripts.pipeline import health_check as hc
+
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(hc, "_day_to_replay", lambda: day)
+    frame = tmp_path / "features" / "features_serie_a.parquet"
+    frame.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"match_id": ["a"], "home_score": [1.0]}).to_parquet(frame)
+    return hc, frame
+
+
+def test_the_day_replayed_is_the_busiest_recent_one_and_the_earlier_of_a_tie(monkeypatch, tmp_path):
+    """Not the last: a round's later day is where "the round after the last one
+    played" is wrong, and only a day with results after it can show a training
+    value that reads a later result."""
+    from scripts.pipeline import health_check as hc
+
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    assert hc._day_to_replay() is None  # no match table
+
+    def table(days: dict[str, int], unplayed: str | None = None) -> None:
+        dates = [d for d, n in days.items() for _ in range(n)]
+        scores = [1.0] * len(dates)
+        if unplayed:
+            dates, scores = [*dates, unplayed, unplayed, unplayed, unplayed, unplayed], [*scores, *[np.nan] * 5]
+        (tmp_path / "parsed").mkdir(exist_ok=True)
+        pd.DataFrame({"match_date": pd.to_datetime(dates), "home_score": scores}).to_parquet(
+            tmp_path / "parsed" / "matches.parquet")
+
+    table({"2026-11-22": 6, "2026-11-28": 3, "2026-11-29": 4, "2026-11-30": 2, "2026-12-05": 3, "2026-12-06": 2})
+    assert hc._day_to_replay() == "2026-11-29"  # 22 November had more and is outside the window
+    table({"2026-11-29": 4, "2026-12-05": 4, "2026-12-06": 2}, unplayed="2026-12-07")
+    assert hc._day_to_replay() == "2026-11-29"  # a tie: the one with more results after it; fixtures are not a day
+    table({"2026-12-06": 2})
+    assert hc._day_to_replay() == "2026-12-06"
+    pd.DataFrame({"match_date": pd.to_datetime(["2026-12-07"]), "home_score": [np.nan]}).to_parquet(
+        tmp_path / "parsed" / "matches.parquet")
+    assert hc._day_to_replay() is None  # nothing played yet
+
+
+def test_a_played_day_is_replayed_once_and_again_when_the_day_the_code_or_the_frame_moves(monkeypatch, tmp_path):
+    from features import build as fb
+    from ml import feature_selection as fs
+
+    hc, frame = _replay_world(monkeypatch, tmp_path)
+    days = []
+
+    def measure(day):
+        days.append(day)
+        return {"day": day, "matches": 5, "columns": 866, "differs": {}}
+
+    first = hc.check_served_replay(measure)
+    assert first["status"] == "OK" and first["matches"] == 5 and "all 866 model-eligible columns" in first["detail"]
+    assert hc.check_served_replay(measure)["status"] == "OK" and days == ["2026-12-06"]  # kept: 45 s, not every 30 min
+    assert json.loads(fs.SERVED_REPLAY_PATH.read_text())["built_by"] == fb.feature_code_signature()
+
+    monkeypatch.setattr(hc, "_day_to_replay", lambda: "2026-12-07")  # a new played day
+    hc.check_served_replay(measure)
+    assert days == ["2026-12-06", "2026-12-07"]
+
+    # the frame built again: fixture rows of today's code beside a frame of the
+    # code before differ wherever the code was fixed, until this happens
+    pd.DataFrame({"match_id": ["a", "b"], "home_score": [1.0, 2.0]}).to_parquet(frame)
+    hc.check_served_replay(measure)
+    assert len(days) == 3
+
+    monkeypatch.setattr(fb, "feature_code_signature", lambda: "0123456789ab")  # a feature module edited
+    hc.check_served_replay(measure)
+    assert len(days) == 4
+
+
+def test_a_column_built_differently_is_named_with_the_model_that_reads_it(monkeypatch, tmp_path):
+    hc, _ = _replay_world(monkeypatch, tmp_path)
+    monkeypatch.setattr(hc, "_active_models", lambda: {"ou_2_5": tmp_path / "ou.cbm", "xg_home": tmp_path / "xg.cbm"})
+    (tmp_path / "ou.cbm").write_bytes(b"model")
+    (tmp_path / "xg.cbm").write_bytes(b"model")
+    reads = {"ou.cbm": ["home_ppg_pace", "elo_diff"], "xg.cbm": ["elo_diff"]}
+    found = hc.check_served_replay(
+        lambda day: {"day": day, "matches": 5, "columns": 866,
+                     "differs": {"home_ppg_pace": 5, "away_ppg_pace": 5, "home_relegation_gap": 2}},
+        feature_names=lambda path: reads[path.name],
+    )
+    assert found["status"] == "WARNING" and found["models"] == {"ou_2_5": ["home_ppg_pace"]}
+    assert "3 of 866 model-eligible columns" in found["detail"] and "5 match(es) of 2026-12-06" in found["detail"]
+    assert "away_ppg_pace 5/5, home_ppg_pace 5/5, home_relegation_gap 2/5" in found["detail"]
+    assert "read by ou_2_5 (home_ppg_pace)" in found["detail"]
+
+    # nobody reads one: still said, because the next retrain may select it
+    monkeypatch.setattr(hc, "_active_models", lambda: {})
+    quiet = hc.check_served_replay(lambda day: {})  # kept: not measured again
+    assert quiet["status"] == "WARNING" and "no model on file reads one" in quiet["detail"]
+
+
+def test_a_replay_that_failed_or_found_no_match_keeps_nothing(monkeypatch, tmp_path):
+    """A failure is not a pass, and neither is kept: the next cycle asks again."""
+    from ml import feature_selection as fs
+
+    hc, _ = _replay_world(monkeypatch, tmp_path)
+
+    def broken(day):
+        raise RuntimeError("no rows survived the pipeline")
+
+    failed = hc.check_served_replay(broken)
+    assert failed["status"] == "WARNING" and "RuntimeError: no rows survived the pipeline" in failed["detail"]
+    assert not fs.SERVED_REPLAY_PATH.exists()
+
+    # the match table holds the day and the frame does not yet (a build behind)
+    behind = hc.check_served_replay(lambda day: {"day": day, "matches": 0, "columns": 0, "differs": {}})
+    assert behind["status"] == "OK" and "does not hold the matches of 2026-12-06 yet" in behind["detail"]
+    assert not fs.SERVED_REPLAY_PATH.exists()
+
+    monkeypatch.setattr(hc, "_day_to_replay", lambda: None)
+    assert hc.check_served_replay(broken)["status"] == "OK"  # nothing played yet: nothing to replay
+
+
+def test_no_trainer_selects_a_column_the_replay_named_while_the_code_is_the_same(monkeypatch):
+    """The retrain of 2026-12-06 selected the points pace for O/U 2.5 and both
+    xG regressors while a fixture was served it a matchweek out. And a finding
+    of earlier feature code is not today's: the fix would stay locked out."""
+    from features import build as fb
+    from ml import feature_selection as fs
+
+    names = [*SERVED, "home_ppg_pace", "away_ppg_pace"]
+    assert unserved_columns(names) == []  # no replay on file
+    fs.SERVED_REPLAY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fs.SERVED_REPLAY_PATH.write_text(json.dumps(
+        {"built_by": fb.feature_code_signature(), "differs": {"home_ppg_pace": 5, "away_ppg_pace": 5}}))
+    assert fs.replay_named_columns() == ["away_ppg_pace", "home_ppg_pace"]
+    assert unserved_columns(names) == ["home_ppg_pace", "away_ppg_pace"]
+    frame = pd.DataFrame(np.ones((3, len(names))), columns=names)
+    assert exclude_odds(frame, names)[1] == SERVED
+
+    fs.SERVED_REPLAY_PATH.write_text(json.dumps({"built_by": "0123456789ab", "differs": {"home_ppg_pace": 5}}))
+    assert fs.replay_named_columns() == [] and unserved_columns(names) == []
+    fs.SERVED_REPLAY_PATH.write_text("not json")
+    assert fs.replay_named_columns() == []
 
 
 def _parity_files(tmp_path):

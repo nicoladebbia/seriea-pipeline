@@ -329,6 +329,11 @@ def _load_sofascore_fixtures(
                 away = r["awayTeam"]["name"]
             except (KeyError, TypeError):
                 continue
+            # The record's own count (build_espn_record.matchweeks: the home
+            # side's n-th league match of the season), None when the calendar
+            # does not say. A fixture row is built on it (points pace = points
+            # / matchweek) and trained on the same number once played.
+            matchweek = (r.get("roundInfo") or {}).get("round")
             out.append({
                 "home_team": normalize_team(home),
                 "away_team": normalize_team(away),
@@ -336,6 +341,7 @@ def _load_sofascore_fixtures(
                 "date": ko.date().isoformat(),
                 "time": kickoff_hhmm(ko),
                 "league": league,
+                "matchweek": matchweek if isinstance(matchweek, int) and matchweek > 0 else None,
             })
     return out
 
