@@ -4905,179 +4905,37 @@ Fields (41):
 
 ### `data/upcoming/goal_predictions.json`
 
-_Per-match expected goals and O/U 0.5, 1.5, 2.5, 3.5, 4.5._
+_One row per upcoming fixture: the O/U models' probabilities and the goal ladder read from them. The file `betting_unified.scan_ou_market` prices._
 
-- **Format:** JSON  
-- **Size:** 17.4KB  
-- **Modified:** 2026-04-16 20:52  
-- **Type:** dict  
-- **Top-level keys:** 3  
-- **Keys:** `['generated_at', 'model', 'predictions']`  
+- **Format:** JSON, `{generated_at, model: "ou_models_poisson_ladder", predictions: [...]}`
+- **Writer:** `scripts/models/over_under_model.py` (`refresh_from_predictions` / pipeline step 19 /
+  `run_full_pipeline.predictions_follow_the_frame` / `weekly_retrain` after a promotion: one code path).
 
-**Nested `predictions` list (40 entries):**
+| Field | Type | What it is |
+|-------|------|------------|
+| `match`, `date`, `league` | str | The fixture; `league` is stamped per row (the betting gate drops a row of another league). |
+| `over_1_5`, `over_2_5` | float or None | **The trained O/U classifiers' probabilities** (`component_predictions.over_under_ml` on the prediction row), through the ledger-deployed weight when there is one (`ou_blend_weight`, 1.0 by default). The numbers that are bet. |
+| `expected_total_goals` | float or None | The Poisson mean that gives the served Over 2.5 (Over 1.5 when that is the only promoted model). |
+| `over_0_5`, `over_3_5`, `over_4_5` | float or None | That Poisson's. No model of their own: display, never a bet. |
+| `expected_home_goals`, `expected_away_goals` | float or None | The total split in the ratio of the xG models' two numbers. With no promoted O/U model: the xG models' own numbers, and no total. |
+| `total_from_line` | "2.5" / "1.5" / None | Which modelled line the total and the unmodelled lines were read from. None = no promoted O/U model = no ladder. |
+| `ou_ml` | dict | `{"1.5": p, "2.5": p}`: the classifier's leg per line. **The engine refuses a line with no entry here** (`has_ou_model_leg`). |
+| `ou_poisson` | dict | The Poisson of the xG models' own total per modelled line: the second leg, kept so `component_ledger` grades it. |
+| `ou_blend_weight` | dict | The classifier's share of the served number per line (1.0 unless `data/models/ou_blend_weights.json` deploys another on a paired z). |
 
-Fields (12):
+**Measured 2026-12-05** on the O/U models' 1,520 walk-forward matches (log-loss against the rate of the
+seasons before): the ladder read from the 2.5 model 0.5599 on Over 3.5 (rate 0.5665, z -2.3), 0.3466 on
+Over 4.5 (0.3532, z -2.7), 0.2658 on Over 0.5 (0.2671, z -0.8). Until that day the row carried a total
+built from a team-strength table and stacked typed modifiers (`factors`, `confidence`, four `*_strength`
+fields), which lost to the rate on every line; those fields are gone.
 
-| # | Field | Type | Filled % | Sample |
-|---|-------|------|----------|--------|
-| 1 | `confidence` | str | 100.0% | HIGH |
-| 2 | `date` | str | 100.0% | 2026-04-17 |
-| 3 | `expected_away_goals` | float | 100.0% | 0.7158499999999999 |
-| 4 | `expected_home_goals` | float | 100.0% | 2.49525 |
-| 5 | `expected_total_goals` | float | 100.0% | 3.21 |
-| 6 | `factors` | list | 95.0% | ['big_stadium', 'big_home_favorite', 'home_fa |
-| 7 | `match` | str | 100.0% | Inter vs Cagliari |
-| 8 | `over_0_5` | float | 100.0% | 0.96 |
-| 9 | `over_1_5` | float | 100.0% | 0.785 |
-| 10 | `over_2_5` | float | 100.0% | 0.682 |
-| 11 | `over_3_5` | float | 100.0% | 0.33 |
-| 12 | `over_4_5` | float | 100.0% | 0.221 |
-| 13 | `ou_ml` | dict | SA rows only | `{"2.5": 0.6721, "1.5": 0.8178, "3.5": 0.3382}` — the O/U CatBoost leg per line |
-| 14 | `ou_poisson` | dict | SA rows only | `{"2.5": 0.537, ...}` — the Poisson leg per line (pre-blend) |
-| 15 | `ou_blend_weight` | dict | SA rows only | `{"2.5": 0.65, ...}` — the ML share that produced `over_X_Y` |
-
-**Writers (2026-09-05):** pipeline Step 19 (`run_full_pipeline`) on every run, AND
-`weekly_retrain._refresh_goal_predictions` right after a retrain promotes anything — both go
-through `over_under_model.refresh_from_predictions` / `ml_probs_from_predictions`, one code
-path. Before this the engine's post-retrain refresh rewrote only `predictions.json`, so a newly
-promoted O/U classifier reached the file the scanner prices only at the next morning pipeline.
-
-**How `over_1_5` / `over_2_5` / `over_3_5` are made (2026-09-04 audit trail):** when the ensemble
-engine's `component_predictions.over_under_ml` is present for the match, `over_under_model`
-blends `w_ml × ML + (1 − w_ml) × Poisson` and writes the blend INTO `over_X_Y` — these are the
-probabilities `betting_unified.scan_ou_market` prices (the only enabled markets). Fields 13–15
-record the legs so `component_ledger` can grade each one; `w_ml` defaults to 1.0
-(`DEFAULT_ML_BLEND_WEIGHT`, was 0.65 until 2026-12-04) unless `data/models/ou_blend_weights.json` (gated refit) overrides
-the line. Rows without an ML leg (EPL, ML unavailable) are pure Poisson and carry empty dicts.
-
----
-
-## 8. PREDICTIONS — BTTS
-
-### `data/upcoming/btts_predictions.json`
-
-_Per-match BTTS Yes/No._
-
-- **Format:** JSON  
-- **Size:** 4.1KB  
-- **Modified:** 2026-04-16 20:52  
-- **Type:** list  
-- **Length:** 20  
-
-**Fields (7):**
-
-| # | Field | Type | Filled % | Sample |
-|---|-------|------|----------|--------|
-| 1 | `btts_no` | float | 100.0% | 0.5236 |
-| 2 | `btts_yes` | float | 100.0% | 0.4764 |
-| 3 | `date` | str | 100.0% | 2026-04-17 |
-| 4 | `expected_away_goals` | float | 100.0% | 1.71 |
-| 5 | `expected_home_goals` | float | 100.0% | 0.872 |
-| 6 | `match` | str | 100.0% | Sassuolo vs Como |
-| 7 | `source` | str | 100.0% | CatBoost ML |
-
----
-
-## 8. PREDICTIONS — cards
-
-### `data/upcoming/cards_predictions.json`
-
-_Per-match expected cards + O/U._
-
-- **Format:** JSON  
-- **Size:** 5.1KB  
-- **Modified:** 2026-04-16 20:52  
-- **Type:** list  
-- **Length:** 20  
-
-**Fields (9):**
-
-| # | Field | Type | Filled % | Sample |
-|---|-------|------|----------|--------|
-| 1 | `date` | str | 100.0% | 2026-04-17 |
-| 2 | `expected_away_cards` | float | 100.0% | 1.81 |
-| 3 | `expected_cards` | float | 100.0% | 3.93 |
-| 4 | `expected_home_cards` | float | 100.0% | 2.12 |
-| 5 | `match` | str | 100.0% | Sassuolo vs Como |
-| 6 | `over_3_5` | float | 100.0% | 0.5529 |
-| 7 | `over_4_5` | float | 100.0% | 0.3152 |
-| 8 | `over_5_5` | float | 100.0% | 0.2042 |
-| 9 | `source` | str | 100.0% | CatBoost ML |
-
----
-
-## 8. PREDICTIONS — corners
-
-### `data/upcoming/corners_predictions.json`
-
-_Per-match expected corners + O/U._
-
-- **Format:** JSON  
-- **Size:** 5.2KB  
-- **Modified:** 2026-04-16 20:52  
-- **Type:** list  
-- **Length:** 20  
-
-**Fields (9):**
-
-| # | Field | Type | Filled % | Sample |
-|---|-------|------|----------|--------|
-| 1 | `date` | str | 100.0% | 2026-04-17 |
-| 2 | `expected_away_corners` | float | 100.0% | 5.0 |
-| 3 | `expected_corners` | float | 100.0% | 10.0 |
-| 4 | `expected_home_corners` | float | 100.0% | 5.0 |
-| 5 | `match` | str | 100.0% | Sassuolo vs Como |
-| 6 | `over_10_5` | float | 100.0% | 0.2622 |
-| 7 | `over_8_5` | float | 100.0% | 0.5079 |
-| 8 | `over_9_5` | float | 100.0% | 0.3767 |
-| 9 | `source` | str | 100.0% | CatBoost ML |
-
----
-
-## 8. PREDICTIONS — margin/handicap
-
-### `data/upcoming/margin_predictions.json`
-
-_Per-match expected margin + handicap probabilities._
-
-- **Format:** JSON  
-- **Size:** 36.6KB  
-- **Modified:** 2026-04-16 20:52  
-- **Type:** dict  
-- **Top-level keys:** 3  
-- **Keys:** `['generated_at', 'model', 'predictions']`  
-
-**Nested `predictions` list (40 entries):**
-
-Fields (10):
-
-| # | Field | Type | Filled % | Sample |
-|---|-------|------|----------|--------|
-| 1 | `away_rating` | float | 100.0% | 0.78 |
-| 2 | `confidence` | str | 100.0% | HIGH |
-| 3 | `date` | str | 100.0% | 2026-04-17 |
-| 4 | `expected_margin` | float | 100.0% | 1.8009999999999997 |
-| 5 | `factors` | list | 95.0% | ['big_stadium', 'big_home_favorite', 'home_fa |
-| 6 | `handicap_probs` | dict | 100.0% | {'-2.5': {'home': 0.355, 'away': 0.645}, '-2. |
-| 7 | `home_rating` | float | 100.0% | 1.4 |
-| 8 | `margin_std_dev` | float | 100.0% | 1.88 |
-| 9 | `match` | str | 100.0% | Inter vs Cagliari |
-| 10 | `rating_diff` | float | 100.0% | 0.62 |
-
----
-
-## 8. PREDICTIONS — ML ensemble (per-match)
-
-### `data/upcoming/ml_predictions.json`
-
-_Detailed per-match ML breakdown by component._
-
-- **Format:** JSON  
-- **Size:** 273.3KB  
-- **Modified:** 2026-04-16 20:52  
-- **Type:** dict  
-- **Top-level keys:** 20  
-- **Keys:** `['Sassuolo vs Como', 'Inter vs Cagliari', 'Udinese vs Parma', 'Napoli vs Lazio', 'Roma vs Atalanta', 'Cremonese vs Torino', 'Verona vs Milan', 'Pisa vs Genoa', 'Juventus vs Bologna', 'Lecce vs Fiorentina', 'Napoli vs Cremonese', 'Parma vs Pisa', 'Bologna vs Roma', 'Verona vs Lecce', 'Fiorentina vs Sassuolo', 'Genoa vs Como', 'Torino vs Inter', 'Milan vs Juventus', 'Cagliari vs Atalanta', 'Lazio vs Udinese']`  
+**Deleted with it (2026-12-05), with their writers:** `btts_predictions.json`, `cards_predictions.json`,
+`corners_predictions.json`, `margin_predictions.json` (typed side models), `over_under_bets.json`,
+`btts_corners_bets.json`, `cards_bets.json`, `handicap_bets.json` (each model's own list of "recommended"
+bets, shown on the betting page beside the engine's verdict), `unified_report.json` (a merge of the above
+that nothing read), `match_reasoning.json` / `scorers_predictions.json` (no writer since May). The last
+copies are under `data/upcoming/archive/side_models_removed_20261205/`. Both teams to score is a row of
+`extended_markets.json` (the xG models' score matrix; z +0.01 against the base rate, display only).
 
 ---
 
@@ -5217,7 +5075,7 @@ that shape, `based_on_matches`, `alternatives`, `last_used`, `history`), `predic
 `/api/lineup-prediction/<team>`, `/api/lineup-assessment` against the official sheet), `web/advisor.py`,
 `scripts/betting/player_predictions.match_player_floors` (official sheet first, then this file: every man priced
 P(starts) x starter + the rest x substitute; a club with no entry falls back to its last eleven),
-`scripts/prediction/generate_unified_report.py`, `health_check.check_lineup_predictions`.
+`health_check.check_lineup_predictions`.
 
 ---
 
@@ -5255,165 +5113,6 @@ Fields (15):
 | 13 | `position` | str | 100.0% | D |
 | 14 | `team` | str | 100.0% | Torino |
 | 15 | `tier` | str | 100.0% | C |
-
----
-
-## 8. PREDICTIONS — O/U bet recommendations
-
-### `data/upcoming/over_under_bets.json`
-
-_'recommended' vs 'consider' O/U bets._
-
-- **Format:** JSON  
-- **Size:** 11.1KB  
-- **Modified:** 2026-04-16 20:53  
-- **Type:** dict  
-- **Top-level keys:** 5  
-- **Keys:** `['generated_at', 'summary', 'recommended', 'consider', 'italian_market_standards']`  
-
-**Nested `recommended` list (5 entries):**
-
-Fields (11):
-
-| # | Field | Type | Filled % | Sample |
-|---|-------|------|----------|--------|
-| 1 | `bet` | str | 100.0% | OVER 2.5 |
-| 2 | `date` | str | 100.0% | 2026-04-18 |
-| 3 | `expected_goals` | float | 100.0% | 2.72 |
-| 4 | `factors` | list | 100.0% | ['big_stadium', 'hot_home', 'away_fav_ref'] |
-| 5 | `implied_probability` | float | 100.0% | 0.503 |
-| 6 | `italian_format` | bool | 100.0% | True |
-| 7 | `match` | str | 100.0% | Roma vs Atalanta |
-| 8 | `odds` | float | 100.0% | 1.99 |
-| 9 | `our_probability` | float | 100.0% | 0.607 |
-| 10 | `stake_pct` | float | 100.0% | 2.0 |
-| 11 | `value_pct` | float | 100.0% | 10.4 |
-
----
-
-## 8. PREDICTIONS — BTTS + corners recs
-
-### `data/upcoming/btts_corners_bets.json`
-
-_Recommended BTTS and corners bets._
-
-- **Format:** JSON  
-- **Size:** 38.8KB  
-- **Modified:** 2026-04-16 20:52  
-- **Type:** dict  
-- **Top-level keys:** 4  
-- **Keys:** `['generated_at', 'summary', 'recommended', 'consider']`  
-
-**Nested `recommended` list (125 entries):**
-
-Fields (7):
-
-| # | Field | Type | Filled % | Sample |
-|---|-------|------|----------|--------|
-| 1 | `bet` | str | 100.0% | NO |
-| 2 | `date` | str | 100.0% | 2026-04-17 |
-| 3 | `factors` | list | 93.6% | ['big_stadium', 'big_home_favorite', 'home_fa |
-| 4 | `fair_odds` | float | 100.0% | 1.63 |
-| 5 | `market` | str | 100.0% | btts |
-| 6 | `match` | str | 100.0% | Inter vs Cagliari |
-| 7 | `our_probability` | float | 100.0% | 0.613 |
-
----
-
-## 8. PREDICTIONS — cards recs
-
-### `data/upcoming/cards_bets.json`
-
-_Recommended cards bets._
-
-- **Format:** JSON  
-- **Size:** 8.8KB  
-- **Modified:** 2026-04-16 20:52  
-- **Type:** dict  
-- **Top-level keys:** 5  
-- **Keys:** `['generated_at', 'note', 'summary', 'recommended', 'consider']`  
-
-**Nested `recommended` list (28 entries):**
-
-Fields (7):
-
-| # | Field | Type | Filled % | Sample |
-|---|-------|------|----------|--------|
-| 1 | `bet` | str | 100.0% | UNDER 5.5 |
-| 2 | `date` | str | 100.0% | 2026-04-17 |
-| 3 | `expected_cards` | float | 100.0% | 3.95 |
-| 4 | `factors` | list | 17.9% | ['strict_ref', 'strict_ref'] |
-| 5 | `fair_odds` | float | 100.0% | 1.26 |
-| 6 | `match` | str | 100.0% | Inter vs Cagliari |
-| 7 | `our_probability` | float | 100.0% | 0.793 |
-
----
-
-## 8. PREDICTIONS — handicap recs
-
-### `data/upcoming/handicap_bets.json`
-
-_Asian handicap recommendations._
-
-- **Format:** JSON  
-- **Size:** 28.9KB  
-- **Modified:** 2026-04-16 20:53  
-- **Type:** dict  
-- **Top-level keys:** 5  
-- **Keys:** `['generated_at', 'summary', 'recommended', 'consider', 'italian_market_standards']`  
-
-**Nested `recommended` list (34 entries):**
-
-Fields (13):
-
-| # | Field | Type | Filled % | Sample |
-|---|-------|------|----------|--------|
-| 1 | `bet` | str | 100.0% | AWAY +1 |
-| 2 | `converted_to_italian` | bool | 100.0% | False |
-| 3 | `date` | str | 100.0% | 2026-04-19 |
-| 4 | `expected_margin` | float | 100.0% | 0.5860000000000001 |
-| 5 | `factors` | list | 94.1% | ['big_stadium', 'home_favorite', 'hot_home',  |
-| 6 | `implied_probability` | float | 100.0% | 0.478 |
-| 7 | `italian_format` | bool | 100.0% | True |
-| 8 | `match` | str | 100.0% | Juventus vs Bologna |
-| 9 | `odds` | float | 100.0% | 2.09 |
-| 10 | `original_line` | float | 55.9% | -1.5 |
-| 11 | `our_probability` | float | 100.0% | 0.5778 |
-| 12 | `stake_pct` | float | 100.0% | 2.0 |
-| 13 | `value_pct` | float | 100.0% | 9.9 |
-
----
-
-## 8. PREDICTIONS — unified strategy output
-
-### `data/upcoming/predictions_unified.json`
-
-_Top-level strategy recommendation per match._
-
-- **Format:** JSON  
-- **Size:** 16.0KB  
-- **Modified:** 2026-02-05 17:58  
-- **Type:** dict  
-- **Top-level keys:** 4  
-- **Keys:** `['generated_at', 'strategy', 'predictions', 'bankroll_status']`  
-
-**Nested `predictions` list (8 entries):**
-
-Fields (11):
-
-| # | Field | Type | Filled % | Sample |
-|---|-------|------|----------|--------|
-| 1 | `bankroll_status` | dict | 100.0% | {'current': 1000.0, 'drawdown': 0.0, 'can_bet |
-| 2 | `betting_recommendation` | dict | 100.0% | {'bet': 'draw', 'stake': 46.33, 'odds': 4.96, |
-| 3 | `date` | str | 100.0% | 2026-02-09 |
-| 4 | ~~`draw_analysis`~~ | — | — | removed 2026-12-05 with the draw adjustments |
-| 5 | `match` | str | 100.0% | Atalanta vs Cremonese |
-| 6 | `prediction` | dict | 100.0% | {'outcome': 'DRAW', 'probabilities': {'home': |
-| 7 | `strategy` | str | 100.0% | selective |
-| 8 | `time` | str | 100.0% | 18:00 |
-| 9 | `timestamp` | str | 100.0% | 2026-02-05T17:58:15.981039 |
-| 10 | `value_analysis` | dict | 100.0% | {'has_value': True, 'best_bet': 'draw', 'edge |
-| 11 | `venue` | str | 100.0% | Gewiss Stadium |
 
 ---
 

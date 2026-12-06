@@ -28,8 +28,6 @@ Zero importers, but valid standalone backfills/diagnostics/scrapers. Project rul
 - `scraper/fbref_auto_scraper.py`
 - `scraper/fbref_fast.py`
 - `scraper/upcoming.py`
-- `scripts/models/generate_match_reasoning.py`
-- `scripts/models/predict_walkforward_markets.py`
 - `scripts/models/train_draw_specialist_production.py`
 - `scripts/models/validate_league_deployment.py`
 - `scripts/analysis/backtest_multimarket.py`

@@ -107,40 +107,28 @@ seriea features
 seriea ml optimize --trials 50
 ```
 
-## Adding a New Betting Model
+## Adding a New Betting Market
 
-### 1. Create the model script
+A market is bet when a trained model stands behind it and that model has been measured. Until
+2026-12-05 the tree held four "models" that were typed tables (handicap, cards, BTTS, corners),
+each writing its own list of recommended bets; none had beaten the base rate and all are deleted.
+The pattern to follow is the O/U one:
 
-Add a file in `scripts/`, e.g. `scripts/my_market_model.py`. Follow the pattern of existing models (`over_under_model.py`, `cards_model.py`):
+1. **Train it walk-forward** (`scripts/models/train_over_under.py` is the template): out-of-fold
+   probabilities on the seasons the model never saw, scored against the base rate of the seasons
+   before and, where a price history exists, against the de-vigged market (`market_benchmark`).
+   The metadata the trainer writes is the only place a performance number is read from.
+2. **Serve it on the row it was trained on.** The model's inputs come from the feature frame's
+   served rows (`features.build.build_upcoming_feature_rows`); add its predictor to
+   `health_check._measure_engine_row_parity`.
+3. **Price it in the engine** (`scripts/betting/betting_unified.py`): a market rule with its edge
+   band (`BettingConfig.market_rules`, read through `band_of`) and one scanner. The slip is the
+   only list of bets; a page shows the engine's verdict and never computes one.
+4. **It starts on paper.** `scripts/betting/market_promotion.py` decides when a market's settled
+   record has earned real stakes (`PROMOTION_BAR`); nobody edits that state by hand.
 
-```python
-def run_my_market(predictions, odds_data, output_path):
-    """Generate my market predictions.
-
-    Args:
-        predictions: List of dicts from predictions.json
-        odds_data: Dict from odds.json
-        output_path: Path to write results JSON
-    """
-    results = []
-    for pred in predictions:
-        # Blend 70% ensemble xG / 30% own Poisson estimate
-        ...
-        results.append({...})
-
-    with open(output_path, "w") as f:
-        json.dump(results, f, indent=2, cls=_NumpySafeEncoder)
-```
-
-### 2. Register in the pipeline runner
-
-Add a new step in `scripts/run_full_pipeline.py`:
-
-```python
-log.info("Step XX: My market model")
-from scripts.my_market_model import run_my_market
-run_my_market(predictions, odds_data, output_path)
-```
+A number with no model behind it (a base rate, a Poisson row derived from another model) can be
+shown on a page with its tier (`web/match_markets.py`), and is never a bet.
 
 ## Adding a New ML Model Type
 

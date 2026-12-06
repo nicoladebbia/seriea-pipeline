@@ -42,12 +42,12 @@ FBref HTML ──> Parser ──> Parquet Tables ──> Feature Build (36 steps
                         │
     ┌───────────────────┼───────────────────┐
     ▼                   ▼                   ▼
- Market Data        Ensemble           Betting Models
+ Market Data        Ensemble           Goal rows
  ───────────     ──────────────       ──────────────
  odds_fetcher    served 1X2:          over_under_model
- odds_tracker    gated model alone;   handicap_model
- bookmaker_      xG, line-up xG and   cards_model
-   analysis      price graded beside  btts_corners_model
+ odds_tracker    gated model alone;   (the O/U models'
+ bookmaker_      xG, line-up xG and    numbers + one
+   analysis      price graded beside   Poisson ladder)
  market_intel    it                   extended_markets
     │                   │                   │
     └───────────────────┼───────────────────┘
@@ -163,7 +163,7 @@ The scripts directory is organized into 7 thematic sub-directories:
 | `prediction/` | 13 | Ensemble engine, unified predictor, form/weather/referee calculators |
 | `betting/` | 10 | Bet journal, CLV tracking, Italian market standards, parlays |
 | `data/` | 15 | Odds/results fetching, the ESPN match record, the live monitor |
-| `models/` | 20 | Model training, tuning, optimization, specialized models (O/U, handicap) |
+| `models/` | 16 | Model training, tuning, optimization, the O/U trainer and the goal rows |
 | `analysis/` | 15 | Backtesting, calibration diagnostics, performance tracking |
 | `pipeline/` | 7 | `run_full_pipeline` orchestrator, scheduler, monitoring |
 | `utils/` | 5 | Error handling, logging config, alerts, match timing |
