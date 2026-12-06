@@ -34,6 +34,11 @@ from config.team_names import normalize_team as _canonical_normalize
 LINEUP_CHAIN_FILE = DATA_DIR / "upcoming" / "lineup_chain_status.json"
 # A team sheet belongs to one match: half a day after it was confirmed it is history.
 SHEET_KEEP_HOURS = 12.0
+# A sheet is DUE when kickoff is this close: sources publish ~T-60..T-50 and the
+# stage retries every 15 min, so T-45 was a false alarm on every match.
+SHEET_DUE_MIN = 25.0
+# ... and stays due while the match is played.
+SHEET_DUE_AFTER_KICKOFF_H = 3.0
 
 
 def _stamp(value: object) -> Optional[datetime]:
@@ -89,6 +94,29 @@ def merge_sheets(new: Dict[str, dict], on_file: Dict[str, dict], now: datetime) 
             sheet["confirmed_at"] = first_seen or now.isoformat()
         merged[match_key] = sheet
     return merged
+
+
+def sheets_due(matches: Dict, have, now: Optional[datetime] = None) -> List[str]:
+    """The matches whose team sheet should be on file by now and is not.
+
+    A fetch run with no sheet is the normal state of every run but the last
+    before a kickoff: the evening run asked for nine fixtures of a round whose
+    first match was nine hours away and logged a WARNING naming three sources
+    that had done nothing wrong. Only a match inside SHEET_DUE_MIN of kickoff
+    (or being played) with no sheet is something to say out loud. A match with
+    no readable kickoff time cannot be called due."""
+    now = now or datetime.now(UTC)
+    due = []
+    for mk, info in (matches or {}).items():
+        if mk in have:
+            continue
+        kickoff = _stamp((info or {}).get("commence_time"))
+        if kickoff is None:
+            continue
+        to_kickoff = (kickoff - now).total_seconds()
+        if -SHEET_DUE_AFTER_KICKOFF_H * 3600 <= to_kickoff <= SHEET_DUE_MIN * 60:
+            due.append(mk)
+    return sorted(due)
 
 
 def lineup_chain_reason(chain: Dict[str, dict]) -> str:
@@ -601,9 +629,13 @@ def fetch_and_save_lineups(odds_data: Dict = None,
         atomic_write_json(LINEUP_CHAIN_FILE, report, indent=2, ensure_ascii=False)
     except OSError as e:
         log.warning("Could not write %s: %s", LINEUP_CHAIN_FILE, e)
-    if not confirmed:
-        log.warning("No lineup source produced a team sheet for %d match(es) — %s",
-                    len(odds_data), report["reason"])
+    due = sheets_due(odds_data, confirmed)
+    if due:
+        log.warning("No lineup source produced a team sheet for %s — %s",
+                    ", ".join(due), report["reason"] or lineup_chain_reason(chain))
+    elif not confirmed:
+        log.info("No team sheet yet for %d match(es): none is inside %.0f min of kickoff",
+                 len(odds_data), SHEET_DUE_MIN)
 
     # ── Save merged results ───────────────────────────────────────────
     if confirmed:

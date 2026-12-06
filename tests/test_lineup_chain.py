@@ -9,6 +9,7 @@ contained a player who was not in the squad.
 
 import json
 import logging
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import scraper.lineup_fetcher as lf
@@ -34,9 +35,9 @@ def test_chain_status_names_every_dead_source(tmp_path, monkeypatch, caplog):
     monkeypatch.delenv("APIFOOTBALL_KEY", raising=False)
     monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: None)  # the real .env must not leak keys in
 
+    kickoff = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
     with caplog.at_level(logging.WARNING):
-        out = lf.fetch_and_save_lineups({"Roma vs Atalanta": {"commence_time": "2026-09-05T18:45:00Z"}},
-                                        deadline_sec=0)
+        out = lf.fetch_and_save_lineups({"Roma vs Atalanta": {"commence_time": kickoff}}, deadline_sec=0)
     assert out == {}
     rep = json.loads((tmp_path / "lineup_chain_status.json").read_text())
     assert rep["confirmed"] == [] and rep["n_matches"] == 1
@@ -45,8 +46,47 @@ def test_chain_status_names_every_dead_source(tmp_path, monkeypatch, caplog):
     assert "ESPN: XI non ancora pubblicata" in rep["reason"]
     assert "FOOTBALLDATA_KEY non impostata" in rep["reason"]
     assert "APIFOOTBALL_KEY non impostata" in rep["reason"]
-    assert any("No lineup source produced a team sheet" in r.message for r in caplog.records)
+    assert any("No lineup source produced a team sheet for Roma vs Atalanta" in r.getMessage()
+               for r in caplog.records)
     assert not (tmp_path / "upcoming" / "confirmed_lineups.json").exists()
+
+
+def test_a_run_hours_before_kickoff_has_nothing_to_warn_about(tmp_path, monkeypatch, caplog):
+    """The evening run of 2026-12-05 asked for nine fixtures of a round nine hours
+    away and logged a WARNING naming three sources that had done nothing wrong: a
+    sheet is published about an hour before kickoff. The run still writes its
+    chain report; it warns only for a match whose sheet is due."""
+    import scraper.espn_lineups as es
+
+    monkeypatch.setattr(lf, "LINEUP_CHAIN_FILE", tmp_path / "lineup_chain_status.json")
+    monkeypatch.setattr(lf, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(es, "fetch_lineups_espn", lambda *a, **k: {})
+    monkeypatch.delenv("FOOTBALLDATA_KEY", raising=False)
+    monkeypatch.delenv("APIFOOTBALL_KEY", raising=False)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: None)
+
+    now = datetime.now(UTC)
+    slate = {
+        "Genoa vs Torino": {"commence_time": (now + timedelta(hours=9)).isoformat()},
+        "Inter vs Como": {"commence_time": (now + timedelta(minutes=50)).isoformat()},
+    }
+    with caplog.at_level(logging.INFO):
+        assert lf.fetch_and_save_lineups(slate, deadline_sec=0) == {}
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING], [r.getMessage() for r in caplog.records]
+    assert any("No team sheet yet for 2 match(es)" in r.getMessage() for r in caplog.records)
+    assert json.loads((tmp_path / "lineup_chain_status.json").read_text())["n_matches"] == 2
+
+
+def test_a_sheet_is_due_from_25_minutes_before_kickoff_until_the_match_is_over():
+    now = datetime(2026, 12, 6, 11, 0, tzinfo=UTC)
+
+    def at(minutes):
+        return {"commence_time": (now + timedelta(minutes=minutes)).isoformat()}
+
+    slate = {"far": at(300), "an hour out": at(60), "due": at(20), "being played": at(-90),
+             "over": at(-200), "has its sheet": at(10), "no time": {}, "unreadable": {"commence_time": "soon"}}
+    assert lf.sheets_due(slate, {"has its sheet"}, now) == ["being played", "due"]
+    assert lf.sheets_due({}, set(), now) == []
 
 
 def test_chain_status_is_clean_when_a_source_delivers(tmp_path, monkeypatch):

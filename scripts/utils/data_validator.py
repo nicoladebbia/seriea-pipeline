@@ -156,7 +156,12 @@ def _classify_league(match_keys: set[str]) -> dict[str, set[str]]:
 # ---------------------------------------------------------------------------
 
 def _check_league_consistency(issues: dict[str, list]) -> None:
-    """Check that odds_full.json matches the same league as predictions.json."""
+    """Check that odds_full.json matches the same league as predictions.json.
+
+    Only the league: how many of the predicted matches the odds file prices is
+    `_check_cross_coverage`'s question, held to what the source lists. A second
+    count here ("Only 6/16 prediction matches found") was a WARNING on every
+    keyless run, over the round the free file does not price."""
     preds = load_json_safe(UPCOMING_DIR / "predictions.json")
     odds = load_json_safe(UPCOMING_DIR / "odds_full.json")
 
@@ -182,10 +187,6 @@ def _check_league_consistency(issues: dict[str, list]) -> None:
                 f"predictions.json and odds_full.json have 0 overlapping match keys "
                 f"despite both being {pred_main}. Check team name normalization."
             )
-    elif len(overlap) < len(pred_keys) * 0.5:
-        issues["warning"].append(
-            f"Only {len(overlap)}/{len(pred_keys)} prediction matches found in odds_full.json."
-        )
 
 
 def _check_probability_integrity(issues: dict[str, list]) -> None:

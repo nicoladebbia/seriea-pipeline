@@ -156,7 +156,9 @@ def save_snapshot(odds: dict[str, dict[str, float]] | None = None) -> str | None
         payload = _read_json(src, {}) or {}
         matches = payload.get("matches")
         if not matches:
-            log.warning("save_snapshot: %s has no matches; skipping %s_%s.json", src.name, label, stamp)
+            # nothing fetched is nothing to keep: the per-book and extra-market
+            # files are empty on every run that bought no such price
+            log.info("save_snapshot: %s has no matches; no %s_%s.json", src.name, label, stamp)
             continue
         atomic_write_json(SNAPSHOTS_DIR / f"{label}_{stamp}.json", {"timestamp": iso, "matches": matches}, indent=2)
         log.info("Saved %s snapshot: %s_%s.json", "bookmaker" if label == "bookmakers" else label, label, stamp)

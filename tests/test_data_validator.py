@@ -46,6 +46,22 @@ def test_a_round_the_source_has_not_priced_yet_is_not_a_missing_price(slate):
                               "the last day the source prices"]
 
 
+def test_one_check_counts_the_prices_and_it_is_the_one_that_knows_the_source(slate, tmp_path):
+    """The league check kept a count of its own ("Only 6/16 prediction matches
+    found in odds_full.json"): a WARNING on every keyless run, over the round
+    the free file does not list. It says which league a file is, nothing else."""
+    slate(WEEKEND[:2] + NEXT_ROUND + [("Roma vs Genoa", "2026-12-13")], WEEKEND[:2])
+    issues: dict[str, list] = {"critical": [], "warning": [], "info": []}
+    dv._check_league_consistency(issues)
+    assert issues == {"critical": [], "warning": [], "info": []}
+
+    # what it is for: an odds file of another league under the Serie A name
+    matches = {"Arsenal vs Chelsea": {"commence_time": "2026-12-05T14:00:00Z"}}
+    (tmp_path / "odds_full.json").write_text(json.dumps({"matches": matches}))
+    dv._check_league_consistency(issues)
+    assert len(issues["critical"]) == 1 and "LEAGUE MISMATCH" in issues["critical"][0]
+
+
 def test_a_match_inside_the_priced_days_with_no_price_is_named(slate):
     issues = slate(WEEKEND + NEXT_ROUND, [m for m in WEEKEND if m[0] != "Milan vs Parma"])
     assert issues["critical"] == []

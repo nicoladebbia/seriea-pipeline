@@ -1029,9 +1029,8 @@ def check_calibration_drift() -> Dict:
 
 
 LINEUP_PROBE_HOURS = 30.0      # a matchday is "near" when a Serie A kickoff is inside this
-LINEUP_DUE_MIN = 25.0          # a sheet is DUE when kickoff is this close: sources publish
-                               # ~T-60..T-50 and the stage retries every 15 min, so T-45 was
-                               # a false alarm on every match
+# a sheet is DUE when kickoff is this close: one definition, the fetcher's own
+from scraper.lineup_fetcher import SHEET_DUE_MIN as LINEUP_DUE_MIN  # noqa: E402
 
 
 def _upcoming_serie_a_kickoffs(now: datetime) -> List[Tuple[str, datetime]]:
