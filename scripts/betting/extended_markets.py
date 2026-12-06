@@ -16,12 +16,9 @@ import json
 import logging
 import math
 import sys
-from dataclasses import dataclass
 
 log = logging.getLogger(__name__)
 from pathlib import Path
-
-import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from config.settings import DATA_DIR, atomic_write_json
@@ -40,267 +37,20 @@ def poisson_cdf(k: int, lam: float) -> float:
     return sum(poisson_pmf(i, lam) for i in range(k + 1))
 
 
-def score_matrix(home_xg: float, away_xg: float, max_goals: int = 7,
-                  rho: float = 0.0) -> dict:
-    """Build probability matrix for (home_goals, away_goals).
+def score_matrix(home_xg: float, away_xg: float, max_goals: int = 7) -> dict:
+    """Probability of every (home goals, away goals) up to ``max_goals``.
 
-    When rho > 0, uses bivariate Poisson internally for correlated scores.
-    Backward compatible: rho=0 gives the original independent Poisson.
+    Two independent Poissons, and nothing else. A correlated variant (a
+    shared-goal term "rho" defaulting to 0.10, and a factor that inflated the
+    draws) stood beside it until 2026-12-06: one argument away from every row
+    made here, never scored, with no caller but the parlay generator's Monte
+    Carlo, deleted the day before.
     """
-    if rho > 0:
-        params = BivariatePoissonParams(
-            lambda_home=home_xg, lambda_away=away_xg, rho=rho
-        )
-        mat = bivariate_score_matrix(params, max_goals=max_goals)
-        m = {}
-        for h in range(max_goals + 1):
-            for a in range(max_goals + 1):
-                m[(h, a)] = float(mat[h, a])
-        return m
     m = {}
     for h in range(max_goals + 1):
         for a in range(max_goals + 1):
             m[(h, a)] = poisson_pmf(h, home_xg) * poisson_pmf(a, away_xg)
     return m
-
-
-# ---------------------------------------------------------------------------
-# Bivariate Poisson (Karlis-Ntzoufras decomposition)
-# ---------------------------------------------------------------------------
-
-@dataclass
-class BivariatePoissonParams:
-    """Parameters for bivariate Poisson model.
-
-    Uses the Karlis-Ntzoufras decomposition:
-        X = X_ind + Z,  Y = Y_ind + Z
-    where X_ind ~ Poisson(lambda_home - lambda_3),
-          Y_ind ~ Poisson(lambda_away - lambda_3),
-          Z     ~ Poisson(lambda_3),
-          lambda_3 = rho * sqrt(lambda_home * lambda_away).
-
-    rho controls the positive correlation between home and away goals.
-    Typical Serie A value: 0.05-0.15 (goals are slightly positively correlated
-    because game state influences both teams — open games produce more goals
-    for both sides, defensive games suppress both).
-    """
-    lambda_home: float
-    lambda_away: float
-    rho: float = 0.10
-
-    @property
-    def lambda_3(self) -> float:
-        """Shared Poisson component (covariance driver)."""
-        raw = self.rho * math.sqrt(max(self.lambda_home, 0.01)
-                                   * max(self.lambda_away, 0.01))
-        # Clamp: lambda_3 can't exceed either marginal rate
-        return max(0.0, min(raw, self.lambda_home - 0.01,
-                            self.lambda_away - 0.01))
-
-    @property
-    def lambda_home_ind(self) -> float:
-        return max(0.01, self.lambda_home - self.lambda_3)
-
-    @property
-    def lambda_away_ind(self) -> float:
-        return max(0.01, self.lambda_away - self.lambda_3)
-
-
-def bivariate_score_matrix(
-    params: BivariatePoissonParams,
-    max_goals: int = 7,
-    draw_calibration: float | None = None,
-) -> np.ndarray:
-    """Exact NxN probability matrix via bivariate Poisson PMF.
-
-    The bivariate Poisson PMF for (x, y) is:
-        P(X=x, Y=y) = exp(-(l1+l2+l3)) * (l1^x / x!) * (l2^y / y!)
-                       * sum_{k=0}^{min(x,y)} C(x,k)*C(y,k)*k! * (l3/(l1*l2))^k
-
-    where l1 = lambda_home_ind, l2 = lambda_away_ind, l3 = lambda_3.
-
-    draw_calibration: if set, inflate diagonal by this factor (e.g. 1.05)
-                      and renormalize. None means no adjustment.
-    """
-    n = max_goals + 1
-    l1 = params.lambda_home_ind
-    l2 = params.lambda_away_ind
-    l3 = params.lambda_3
-
-    matrix = np.zeros((n, n))
-
-    # Pre-compute Poisson PMFs for independent components
-    pmf_home = np.array([poisson_pmf(k, l1) for k in range(n)])
-    pmf_away = np.array([poisson_pmf(k, l2) for k in range(n)])
-
-    for x in range(n):
-        for y in range(n):
-            s = 0.0
-            for k in range(min(x, y) + 1):
-                if l3 == 0 and k > 0:
-                    break
-                # C(x,k) * C(y,k) * k! * (l3 / (l1 * l2))^k
-                binom_x = math.comb(x, k)
-                binom_y = math.comb(y, k)
-                if l1 > 0 and l2 > 0:
-                    ratio = (l3 / (l1 * l2)) ** k
-                elif k == 0:
-                    ratio = 1.0
-                else:
-                    ratio = 0.0
-                s += binom_x * binom_y * math.factorial(k) * ratio
-            matrix[x, y] = pmf_home[x] * pmf_away[y] * s
-
-    # Apply draw calibration if requested
-    if draw_calibration is not None and draw_calibration != 1.0:
-        for i in range(n):
-            matrix[i, i] *= draw_calibration
-
-    # Renormalize (small numerical drift from clamping / draw calibration)
-    total = matrix.sum()
-    if total > 0:
-        matrix /= total
-
-    return matrix
-
-
-def sample_scores(
-    params: BivariatePoissonParams,
-    n_samples: int = 10000,
-    rng: np.random.Generator | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized MC sampling via Karlis-Ntzoufras decomposition.
-
-    Returns (home_goals[n_samples], away_goals[n_samples]).
-    """
-    if rng is None:
-        rng = np.random.default_rng()
-
-    z = rng.poisson(params.lambda_3, size=n_samples)
-    x_ind = rng.poisson(params.lambda_home_ind, size=n_samples)
-    y_ind = rng.poisson(params.lambda_away_ind, size=n_samples)
-
-    return x_ind + z, y_ind + z
-
-
-def derive_market_outcomes(
-    home_goals: np.ndarray,
-    away_goals: np.ndarray,
-) -> dict[str, np.ndarray]:
-    """Derive boolean arrays for all markets from score samples.
-
-    Returns dict mapping outcome keys to boolean arrays of length n_samples.
-    """
-    total = home_goals + away_goals
-    margin = home_goals - away_goals  # positive = home wins
-
-    return {
-        # H2H
-        "h2h_home": margin > 0,
-        "h2h_draw": margin == 0,
-        "h2h_away": margin < 0,
-        # BTTS
-        "btts_yes": (home_goals > 0) & (away_goals > 0),
-        "btts_no": (home_goals == 0) | (away_goals == 0),
-        # Totals
-        "totals_over_1.5": total > 1.5,
-        "totals_under_1.5": total < 1.5,
-        "totals_over_2.5": total > 2.5,
-        "totals_under_2.5": total < 2.5,
-        "totals_over_3.5": total > 3.5,
-        "totals_under_3.5": total < 3.5,
-        "totals_over_0.5": total > 0.5,
-        "totals_under_0.5": total < 0.5,
-        # Team totals (home)
-        "team_totals_home_over_0.5": home_goals > 0.5,
-        "team_totals_home_under_0.5": home_goals < 0.5,
-        "team_totals_home_over_1.5": home_goals > 1.5,
-        "team_totals_home_under_1.5": home_goals < 1.5,
-        "team_totals_home_over_2.5": home_goals > 2.5,
-        "team_totals_home_under_2.5": home_goals < 2.5,
-        # Team totals (away)
-        "team_totals_away_over_0.5": away_goals > 0.5,
-        "team_totals_away_under_0.5": away_goals < 0.5,
-        "team_totals_away_over_1.5": away_goals > 1.5,
-        "team_totals_away_under_1.5": away_goals < 1.5,
-        "team_totals_away_over_2.5": away_goals > 2.5,
-        "team_totals_away_under_2.5": away_goals < 2.5,
-        # Double chance
-        "double_chance_1x": margin >= 0,
-        "double_chance_x2": margin <= 0,
-        "double_chance_12": margin != 0,
-        # Spreads (common lines)
-        "spreads_home_-0.5": margin > 0.5,
-        "spreads_home_-1": margin > 1,
-        "spreads_home_-1.5": margin > 1.5,
-        "spreads_home_-2.5": margin > 2.5,
-        "spreads_home_+0.5": margin > -0.5,
-        "spreads_home_+1": margin > -1,
-        "spreads_home_+1.5": margin > -1.5,
-        "spreads_away_-0.5": margin < -0.5,
-        "spreads_away_-1": margin < -1,
-        "spreads_away_-1.5": margin < -1.5,
-        # Multi-goal ranges
-        "multi_goal_0-1": total <= 1,
-        "multi_goal_0-2": total <= 2,
-        "multi_goal_1-3": (total >= 1) & (total <= 3),
-        "multi_goal_2-3": (total >= 2) & (total <= 3),
-        "multi_goal_2-4": (total >= 2) & (total <= 4),
-        "multi_goal_3+": total >= 3,
-        "multi_goal_4+": total >= 4,
-    }
-
-
-def calibrate_rho(features_path: Path | None = None) -> float:
-    """Fit rho from historical home/away goal covariance in features.parquet.
-
-    rho = Cov(home_goals, away_goals) / sqrt(Var(home) * Var(away))
-    Clamped to [0, 0.25] — negative correlation is rare and likely noise.
-    """
-    import pandas as pd
-
-    if features_path is None:
-        features_path = DATA_DIR / "features" / "features.parquet"
-    if not features_path.exists():
-        return 0.10  # sensible default
-
-    df = pd.read_parquet(features_path)
-
-    # Look for goal columns
-    home_col = None
-    away_col = None
-    for c in ["home_goals", "home_score", "FTHG"]:
-        if c in df.columns:
-            home_col = c
-            break
-    for c in ["away_goals", "away_score", "FTAG"]:
-        if c in df.columns:
-            away_col = c
-            break
-
-    if home_col is None or away_col is None:
-        return 0.10
-
-    hg = df[home_col].dropna()
-    ag = df[away_col].dropna()
-
-    # Align indexes
-    common = hg.index.intersection(ag.index)
-    hg = hg.loc[common].values.astype(float)
-    ag = ag.loc[common].values.astype(float)
-
-    if len(hg) < 100:
-        return 0.10
-
-    cov = np.cov(hg, ag)[0, 1]
-    var_h = np.var(hg)
-    var_a = np.var(ag)
-
-    if var_h <= 0 or var_a <= 0:
-        return 0.10
-
-    rho = cov / math.sqrt(var_h * var_a)
-    return float(np.clip(rho, 0.0, 0.25))
 
 
 def compute_double_chance(probs: dict) -> dict:

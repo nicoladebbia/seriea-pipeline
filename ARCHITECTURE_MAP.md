@@ -167,7 +167,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 #### 🟢 `scripts/data/odds_tracker.py` — grade B · keep
 - **Does:** Timestamped odds snapshots and line-movement analysis. `save_snapshot` copies the current `odds_full.json` 1X2 prices, `odds_bookmakers.json` and `odds_extra_markets.json` into `data/odds_snapshots/` as `odds_<ts>.json`, `bookmakers_<ts>.json` and `extra_<ts>.json` (local-naive timestamps, on purpose). `analyze_movements` compares current prices with the oldest snapshot holding each match inside a 48h window and writes `data/upcoming/odds_movement.json` (line move above 0.10, steam move above 0.15 in decimal odds); `run_single_snapshot` does both.
 - **Talks to:** imports `config/settings.py` (`atomic_write_json`), `scripts/utils/match_timing.py` (`now_local`). imported_by: `scripts/data/odds_fetcher.py` (`save_snapshot` after every capture), `scripts/betting/betting_unified.py` (`save_snapshot` at the T-30 CLV step), `scripts/pipeline/run_full_pipeline.py` (`analyze_movements`, `save_snapshot`), `web/app.py` (`run_single_snapshot` from the snapshot route and the web scheduler loop).
-- **Liveness / State:** Live through the pre-kickoff and full runs and the dashboard; `python -m scripts.data.odds_tracker` runs one snapshot by hand. It only copies what is already on disk: with no Odds API key the snapshots hold the free file's prices, which change twice a week, so successive snapshots are mostly identical. State: `data/odds_snapshots/` (append-only; `scripts/betting/clv_tracker.py` reads the `bookmakers_*` and `extra_*` files as closing prices), `data/upcoming/odds_movement.json` (read by `features/market_intelligence.py`, `scripts/betting/betting_unified.py` and several other readers).
+- **Liveness / State:** Live through the pre-kickoff and full runs and the dashboard; `python -m scripts.data.odds_tracker` runs one snapshot by hand. It only copies what is already on disk: with no Odds API key the snapshots hold the free file's prices, which change twice a week, so successive snapshots are mostly identical. State: `data/odds_snapshots/` (append-only; nothing reads them as closing prices since `clv_tracker` was deleted on 2026-12-05: `clv_capture` reads the odds file itself, before kickoff), `data/upcoming/odds_movement.json` (read by `features/market_intelligence.py`, `scripts/betting/betting_unified.py` and several other readers).
 - **To change how a move is classified:** edit `MOVEMENT_WINDOW_HOURS`, `LINE_MOVE_THRESHOLD`, `STEAM_MOVE_THRESHOLD` here. The module was rebuilt in 2026-07 from old logs and only the window was pinned exactly; the two thresholds are round values inside a feasible range (see the module comment).
 - **Quality signals:** `tests/test_odds_plan.py` only patches `save_snapshot` out; no test exercises `analyze_movements` or the snapshot files. Atomic writes. `_simple_odds_from_full` still also reads `odds_full_premier_league.json`, which nothing writes in the Serie A-only system (harmless leftover).
 
@@ -1114,11 +1114,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imports: config/settings.py, scripts/betting/__init__.py, scripts/pipeline/notify.py; Imported by: auto_settle.py, betting_unified.py, risk_controls.py, run_full_pipeline.py, scheduler.py
 - **Quality signals:** ~50 LOC; single-purpose pure functions; clear interface (load_bankroll_config, compute_current_bankroll, get_effective_bankroll); well-documented; no type stubs but straightforward logic
 
-#### 🔧 `scripts/betting/bankroll_simulator.py` — grade B · keep
-- **Does:** Monte Carlo ruin simulator that tests thousands of season paths across Kelly fractions to find optimal stake sizing while constraining bankruptcy risk.
-- **Talks to:** Imports: config/settings.py; Imported by: tests/test_monte_carlo.py
-- **Quality signals:** 402 LOC; type-hinted dataclasses (RuinSimConfig, BetOpportunity); uses numpy/pandas for simulation; intentionally invoked only by test suite for monte carlo validation; not part of live betting loop
-
 #### 🟢 `scripts/betting/benchmark_tracker.py` — grade B · keep
 - **Does:** Computes benchmark statistics on betting performance (ROI, win rate, streaks, CLV analysis) from settled bets and generates reports.
 - **Talks to:** Imports: config/settings.py, scripts/betting/bet_journal.py; Imported by: scripts/pipeline/telegram_bot.py, web/app.py
@@ -1162,8 +1157,8 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/betting/extended_markets.py` — grade A · keep
 - **Does:** Extended market generation: derives 24+ non-standard markets (double chance, team totals, HTFT, win-to-nil, corners, etc.) from 1x2 and goal predictions using Poisson/bivariate copula models.
-- **Talks to:** Imports: config/{leagues, settings}; Imported by: run_full_pipeline.py, tests/test_monte_carlo
-- **Quality signals:** 963 LOC; extensive market generation logic; Poisson+copula joint distributions; 24+ market types; type-hinted; comprehensive market coverage (corners, cards, penalties, handicaps, exact scores); the bivariate sampling helpers (`sample_scores`, `derive_market_outcomes`, `calibrate_rho`) have had no caller but their tests since the parlay generator was deleted (2026-12-05)
+- **Talks to:** Imports: config/{leagues, settings}; Imported by: run_full_pipeline.py, web/app.py (`_build_score_range_projection`), scripts/prediction/market_calibration.py
+- **Quality signals:** 685 LOC; extensive market generation logic; Poisson+copula joint distributions; 24+ market types; type-hinted; comprehensive market coverage (corners, cards, penalties, handicaps, exact scores); `score_matrix` is two independent Poissons and nothing else: the correlated variant (`BivariatePoissonParams`, `bivariate_score_matrix` with a draw-inflation factor, `sample_scores`, `derive_market_outcomes`, `calibrate_rho`) had no caller but its tests since the parlay generator was deleted and went on 2026-12-06
 
 #### 🔧 `scripts/betting/ledger.py` — grade B · keep
 - **Does:** Financial ledger with atomic caches: provides read API for balance/ROI/settlement stats derived from bet_journal, and rebuild logic to regenerate bankroll.json and history.json caches.
@@ -1649,11 +1644,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Comprehensive integration tests: unified module imports, feature pipeline, training, prediction, betting, backtest, end-to-end flow, cross-module consistency, and mathematical correctness of Poisson/xG/Kelly calculations.
 - **Talks to:** imports config.settings, features.build, ml.config, ml.poisson, scripts.analysis.backtest_unified, scripts.betting.betting_unified, scripts.prediction.predict_unified, storage.paths; defines 10+ TestClass objects
 - **Quality signals:** 1484 lines (largest test file), 10 test class suites (TestUnifiedImports, TestFeaturePipeline, TestTrainingPipeline, TestPredictionPipeline, TestBettingPipeline, TestBacktestPipeline, TestEndToEnd, TestOptimizePipeline, TestCrossModuleConsistency, TestMathematicalCorrectness). Uses pytest-style assertions, tests module imports, feature build, training pipeline integrity, prediction format, betting logic, backtest harness, end-to-end flow from features to bets.
-
-#### 🧪 `tests/test_monte_carlo.py` — grade A · keep
-- **Does:** Tests the bivariate Poisson (lambda_3, independence components, clamping), score matrix generation, sampling with seed control, market outcome derivation, and the ruin simulation with optimal fraction finding. The parlay generator's Monte Carlo cases went with it (2026-12-05).
-- **Talks to:** imports scripts.betting.extended_markets (BivariatePoissonParams, sampling, calibration), scripts.betting.bankroll_simulator (BetOpportunity, RuinSimConfig); uses scipy.stats.poisson
-- **Quality signals:** 337 lines, 9 test classes. Tests BivariatePoissonParams (lambda_3 computation/clamping, independence components), score matrix generation, Poisson correctness, sampling with multiple seeds, bankroll ruin simulation with optimal Kelly fraction. Uses pytest.approx for floating-point comparisons, clear test class organization.
 
 #### 🧪 `tests/test_pipeline.py` — grade A · keep
 - **Does:** Smoke depth, end to end: every module the pipeline runs imports, every dashboard page answers 200 (and the page list is exactly what the app serves), `/api/health` states a status, and a real prediction run gives one well-formed line per fixture (probabilities in range and summing to 1, no fixture twice).
