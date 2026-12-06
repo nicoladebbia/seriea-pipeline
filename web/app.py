@@ -4080,7 +4080,6 @@ def api_betting():
         "pending_stakes": _mb.get("pending_stakes", 0),
         "drawdown": round(_mb.get("drawdown_pct", 0.0) / 100, 4),
         "current_streak": metrics.get("streak", {}).get("streak_decisive", 0),
-        "risk_level": risk_state.get("risk_level", "LOW") if isinstance(risk_state, dict) else "LOW",
         "can_bet": risk_state.get("allow_betting", True) if isinstance(risk_state, dict) else True,
         "updated_at": metrics.get("meta", {}).get("computed_at", ""),
     }
@@ -4526,17 +4525,17 @@ def _match_record_last_look() -> dict | None:
 
 
 def _live_data_freshness(cached: dict) -> dict:
-    """Override cached data_freshness with live file stats.
+    """How old each source's file is, read from the file at request time.
 
-    The performance_dashboard.json is only regenerated during full pipeline runs.
-    Between runs, the cached freshness values go stale even if the underlying
-    data was refreshed (e.g., Understat scrape via dashboard button).
-    Read actual file mtimes for sources that can be refreshed independently.
+    `cached` is the quality report's block (season coverage of the frame); the
+    four sources below are always read live. There was a second, cached copy
+    of these ages in performance_dashboard.json, rewritten only by a full run
+    (deleted 2026-12-05: see api_system).
     """
     result = dict(cached)
 
-    # Understat is not a source since the 2026-12 rebuild: a row cached before
-    # it would read "stale" for ever.
+    # Not sources since the 2026-12 rebuild: a row cached before it would read
+    # "stale" for ever.
     result.pop("understat_ppda", None)
     result.pop("sofascore", None)
 
@@ -4583,17 +4582,13 @@ def _live_data_freshness(cached: dict) -> dict:
     except Exception:
         pass
 
-    # Odds — check odds_full.json mtime
+    # Odds: the validator's rule (a file priced from the free source is aged
+    # by when the source was last asked, not by the clock)
     try:
-        odds_path = UPCOMING_DIR / "odds_full.json"
-        if odds_path.exists():
-            mtime = datetime.fromtimestamp(odds_path.stat().st_mtime, tz=UTC)
-            age_h = (now_utc() - mtime).total_seconds() / 3600
-            result["odds"] = {
-                **(result.get("odds") or {}),
-                "last_updated": mtime.isoformat(),
-                "fresh": age_h <= 4,
-            }
+        from scripts.utils.data_validator import odds_file_age
+        odds_age = odds_file_age()
+        if odds_age is not None:
+            result["odds"] = {**(result.get("odds") or {}), **odds_age}
     except Exception:
         pass
 
@@ -4602,8 +4597,25 @@ def _live_data_freshness(cached: dict) -> dict:
 
 @app.route("/api/system")
 def api_system():
-    dashboard = _load_json(DATA_DIR / "performance_dashboard.json")
+    """The system page's payload. Every count has one source: the bankroll and
+    the bet record are the ledger's (journal-derived), the prediction grades
+    are feedback_analyzer's, the file ages are read from the files, and "last
+    run" is pipeline_state.json's own stamp.
+
+    Until 2026-12-05 a `performance_dashboard.json` fed four of these keys from
+    a second set of readers (history.json for the bets, the eight-row
+    results.json for the grades, a PPDA-variance "feature drift"). Its writer
+    had raised on every run since the rebuild (a settled bet with no profit
+    on file, added as a number), so the file did not exist and the page said
+    "No runs yet" an hour after a run.
+    """
     quality = _load_json(DATA_DIR / "quality_report.json")
+    try:
+        from scripts.pipeline.pipeline_state import load_state
+        run_state = load_state()
+    except Exception as e:  # noqa: BLE001 - the page renders without the stamp and says so
+        log.warning("Could not read pipeline_state.json: %s", e)
+        run_state = {}
     archive = _load_json(UPCOMING_DIR / "predictions_archive.json")
     history_raw = get_history_view()
 
@@ -4668,10 +4680,38 @@ def api_system():
         "win_rate": stats["win_rate"],
         "roi": stats["roi"],  # percentage, consistent with other endpoints
         "total_stake": stats["total_stake"],
-        "can_bet": True,
-        "risk_level": "LOW",
         "updated_at": metrics.get("meta", {}).get("computed_at", ""),
     }
+    # The risk gate's own verdict (risk_controls writes it at every engine
+    # run). This block said `can_bet: True, risk_level: "LOW"` as constants
+    # while the gate had the stakes halved for drawdown. None = no verdict on
+    # file, which the page says; it is never read as "no restriction".
+    gate = _load_json(BETTING_DIR / "risk_state.json", None)
+    risk_gate = None
+    if isinstance(gate, dict) and "allow_betting" in gate:
+        risk_gate = {
+            "allow_betting": bool(gate.get("allow_betting")),
+            "reduce_stakes": bool(gate.get("reduce_stakes")),
+            "stake_multiplier": gate.get("stake_multiplier"),
+            "reason": gate.get("reason") or "",
+        }
+    # The monitor's own report (every 30 min): its verdict, its issue lines
+    # and what it found about the Odds API key. The page drew two green "API
+    # key" dots from nothing.
+    monitor_raw = _load_json(DATA_DIR / "monitoring" / "health_status.json", None)
+    monitor = None
+    if isinstance(monitor_raw, dict) and "overall_status" in monitor_raw:  # an absent file reads as {}
+        key_check = (monitor_raw.get("checks") or {}).get("odds_api_key")
+        monitor = {
+            "timestamp": monitor_raw.get("timestamp"),
+            "overall_status": monitor_raw.get("overall_status"),
+            "issues": [
+                {"level": str(i[0]), "text": str(i[1])} if isinstance(i, (list, tuple)) and len(i) == 2
+                else {"level": "", "text": str(i)}
+                for i in (monitor_raw.get("issues") or [])
+            ],
+            "odds_api_key": key_check if isinstance(key_check, dict) else None,
+        }
 
     # Feedback loop data
     fb_analysis = _load_json(FEEDBACK_DIR / "analysis.json")
@@ -4699,14 +4739,13 @@ def api_system():
     deployment = deployments
 
     return jsonify({
-        "generated_at": dashboard.get("generated_at", ""),
-        "prediction_accuracy": dashboard.get("prediction_accuracy", {}),
-        "betting_performance": dashboard.get("betting_performance", {}),
+        "last_run": run_state.get("last_run") or None,
+        "last_run_status": run_state.get("last_run_status") or None,
         "bankroll_health": bankroll_health,
+        "risk_gate": risk_gate,
+        "monitor": monitor,
         "metrics": metrics,
-        "data_freshness": _live_data_freshness(dashboard.get("data_freshness", quality.get("data_freshness", {}))),
-        "feature_drift": dashboard.get("feature_drift", {}),
-        "confidence_calibration": dashboard.get("confidence_calibration", {}),
+        "data_freshness": _live_data_freshness(quality.get("data_freshness", {})),
         "season_coverage": quality.get("season_coverage", {}),
         "null_rates": quality.get("null_rates", {}),
         "prediction_archive": archive_list,
@@ -5921,7 +5960,7 @@ def api_refresh_status():
                     (14, UPCOMING_DIR / "extended_markets.json", "Extended markets..."),
                     (18, UPCOMING_DIR / "goal_predictions.json", "Goal rows..."),
                     (22, UPCOMING_DIR / "unified_bet_slip.json", "Betting engine..."),
-                    (27, DATA_DIR / "performance_dashboard.json", "Dashboard..."),
+                    (27, DATA_DIR / "feedback" / "analysis.json", "Grading the record..."),
                 ]
                 for step_num, fpath, msg in reversed(check_files):
                     if fpath.exists():
@@ -6575,53 +6614,46 @@ def api_scheduler_status():
     except Exception as e:
         log.warning("Failed to check launchd jobs: %s", e)
 
-    # ── Upcoming match windows (T-60, T-30, T+120) ──
+    # ── The match clock: the kickoffs the scheduler itself acts on ──
+    # scheduler.get_kickoff_times is the list, MATCH_CLOCK_STAGES the offsets.
+    # This block read its own fixture file with a naive kickoff against an
+    # aware clock: the comparison raised inside `except: continue` for every
+    # row and the card said "No upcoming matches in the next 7 days" the
+    # evening before six of them. Its columns were typed too (T-60 for a
+    # lineup stage that runs at T-55).
     match_windows = []
+    clock_error = ""
+    stage_labels: dict[str, str] = {}
     try:
-        manual_path = DATA_DIR / "upcoming" / "manual_matches.json"
-        preds_path = DATA_DIR / "upcoming" / "predictions.json"
-        matches_list = []
+        from scripts.pipeline import scheduler as _sched
 
-        if manual_path.exists():
-            with open(manual_path) as f:
-                manual = json.load(f)
-            matches_list = manual.get("matches", [])
-        elif preds_path.exists():
-            with open(preds_path) as f:
-                preds = json.load(f)
-            matches_list = preds.get("predictions", [])
-
-        for m in matches_list:
-            match_date = m.get("date", "")
-            match_time = m.get("time", "")
-            if not match_date or not match_time:
+        stage_min = {s["name"]: s["minutes_before"] for s in _sched.MATCH_CLOCK_STAGES
+                     if s["name"] in ("lineup_fetch", "prediction_update", "settlement_check")}
+        stage_labels = {name: (f"T-{m}" if m >= 0 else f"T+{-m}") for name, m in stage_min.items()}
+        now_u = now_utc()
+        for k in _sched.get_kickoff_times(ask_events=False):
+            ko = k["kickoff_utc"]
+            if ko < now_u - timedelta(hours=3) or ko > now_u + timedelta(days=7):
                 continue
-            # Only show next 7 days
-            try:
-                from datetime import timedelta
-                kickoff = datetime.strptime(f"{match_date} {match_time}", "%Y-%m-%d %H:%M")
-                if kickoff < now - timedelta(hours=3) or kickoff > now + timedelta(days=7):
-                    continue
-                t60 = kickoff - timedelta(minutes=60)
-                t30 = kickoff - timedelta(minutes=30)
-                t120 = kickoff + timedelta(minutes=120)
-
-                match_windows.append({
-                    "match": f"{m.get('home_team', '?')} vs {m.get('away_team', '?')}",
-                    "date": match_date,
-                    "kickoff": match_time,
-                    "t60_lineups": t60.strftime("%H:%M"),
-                    "t30_predict": t30.strftime("%H:%M"),
-                    "t120_settle": t120.strftime("%H:%M"),
-                    "status": "live" if now >= kickoff and now < t120 else
-                              "upcoming" if now < kickoff else "settling",
-                })
-            except Exception:
-                continue
-
-        match_windows.sort(key=lambda x: (x["date"], x["kickoff"]))
-    except Exception as e:
-        log.debug("Failed to build match windows: %s", e)
+            local = ko.astimezone()
+            at = {name: (local - timedelta(minutes=m)).strftime("%H:%M") for name, m in stage_min.items()}
+            settle_min = stage_min.get("settlement_check")
+            settled_from = None if settle_min is None else ko - timedelta(minutes=settle_min)
+            match_windows.append({
+                "match": k.get("match") or f"{k.get('home_team', '?')} vs {k.get('away_team', '?')}",
+                "date": local.strftime("%Y-%m-%d"),
+                "kickoff": local.strftime("%H:%M"),
+                "kickoff_utc": ko.isoformat(),
+                "lineups_at": at.get("lineup_fetch"),
+                "predict_at": at.get("prediction_update"),
+                "settle_at": at.get("settlement_check"),
+                "status": ("upcoming" if now_u < ko
+                           else "live" if settled_from is None or now_u < settled_from
+                           else "settling"),
+            })
+    except Exception as e:  # noqa: BLE001 - the card says the clock could not be read; never "no matches"
+        log.warning("Could not read the match clock: %s", e)
+        clock_error = f"{type(e).__name__}: {e}"
 
     return jsonify({
         "active": _scheduler_active,
@@ -6630,6 +6662,8 @@ def api_scheduler_status():
         "launchd_jobs": launchd_jobs,
         "automations": _automation_registry(),
         "match_windows": match_windows[:20],
+        "match_clock_error": clock_error,
+        "match_clock_stages": stage_labels,
         "log": _scheduler_log[-20:],
         "pipeline_running": _pipeline_running,
         "snapshot_running": _snapshot_running,

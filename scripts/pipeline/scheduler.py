@@ -280,7 +280,7 @@ def _league_runs(league: str | None) -> bool:
     return not league or league in _active
 
 
-def get_kickoff_times() -> List[Dict]:
+def get_kickoff_times(ask_events: bool = True) -> List[Dict]:
     """Get actual kickoff times from data files.
 
     Reads commence_time from manual_matches.json and odds API cache.
@@ -288,6 +288,9 @@ def get_kickoff_times() -> List[Dict]:
 
     All times are UTC-aware. The 'date' field is the Italy date (CET/CEST)
     for grouping purposes. Time comparisons must use kickoff_utc vs _utc_now().
+
+    ``ask_events=False`` reads the files only: a page that shows the match
+    clock must not make the scheduler's request on every load.
     """
     results = []
     seen = set()
@@ -397,7 +400,7 @@ def get_kickoff_times() -> List[Dict]:
     # scheduler tick; failures are non-fatal.
     try:
         from scripts.data.odds_fetcher import discover_kickoffs_via_events
-        for ev in discover_kickoffs_via_events():
+        for ev in (discover_kickoffs_via_events() if ask_events else []):
             key = ev.get("match", "")
             sk = _seen_key(ev.get("home_team", ""), ev.get("away_team", ""), key)
             if sk in seen:

@@ -274,6 +274,27 @@ def _keyless_odds_age(fname: str, now: datetime, max_age_h: int) -> tuple[str, s
                     f"(asked {asked_h:.1f}h ago); paper prices")
 
 
+def odds_file_age(fname: str = "odds_full.json", now: datetime | None = None) -> dict | None:
+    """How the odds file's age reads, by the rule ``_check_staleness`` applies;
+    None when there is no file. ``{"fresh", "note", "last_updated"}``.
+
+    One rule for the validator and the pages: the system page aged the file by
+    a 4h clock of its own and said "1 source stale" on every keyless day,
+    beside a validator that had stopped saying so (see _keyless_odds_age)."""
+    now = now or now_utc()
+    fpath = UPCOMING_DIR / fname
+    if not fpath.exists():
+        return None
+    limit = _freshness_limits().get(fname, 12)
+    mtime = datetime.fromtimestamp(fpath.stat().st_mtime, tz=UTC)
+    keyless = _keyless_odds_age(fname, now, limit)
+    if keyless is not None:
+        return {"fresh": keyless[0] == "info", "note": keyless[1], "last_updated": mtime.isoformat()}
+    age_h = (now - mtime).total_seconds() / 3600
+    return {"fresh": age_h <= limit, "note": f"{fname}: {age_h:.1f}h old (limit {limit}h)",
+            "last_updated": mtime.isoformat()}
+
+
 def _check_staleness(issues: dict[str, list]) -> None:
     """Check critical files are not too old."""
     now = now_utc()

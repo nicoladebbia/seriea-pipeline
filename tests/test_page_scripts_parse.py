@@ -155,3 +155,204 @@ def test_the_betting_pages_market_table_renders_what_the_engine_holds(tmp_path):
     assert ">PAPER<" in rows["O/U Over 1.5"] and ">REAL<" in rows["O/U Over 2.5"]
     assert "&lt;b&gt;no price history&lt;/b&gt;" in rows["O/U Over 1.5"] and "<b>" not in rows["O/U Over 1.5"]
     assert ">OFF<" in rows["DC"] and "pts" not in rows["DC"] and "PAPER" not in rows["DC"]
+
+
+def _system_payload(tmp_path, monkeypatch, *, gate=None, monitor=None, state=None):
+    """/api/system with the three files it reports on redirected to tmp_path."""
+    import json
+
+    from scripts.pipeline import pipeline_state
+
+    betting, monitoring = tmp_path / "betting", tmp_path / "monitoring"
+    betting.mkdir()
+    monitoring.mkdir()
+    if gate is not None:
+        (betting / "risk_state.json").write_text(json.dumps(gate))
+    if monitor is not None:
+        (monitoring / "health_status.json").write_text(json.dumps(monitor))
+    state_file = tmp_path / "pipeline_state.json"
+    if state is not None:
+        state_file.write_text(json.dumps(state))
+    monkeypatch.setattr(W, "BETTING_DIR", betting)
+    monkeypatch.setattr(W, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(pipeline_state, "STATE_FILE", state_file)
+    with W.app.test_client() as client:
+        return client.get("/api/system").get_json()
+
+
+GATE_HALVED = {"allow_betting": True, "reduce_stakes": True, "stake_multiplier": 0.5,
+               "reason": "Drawdown 18.7% approaching limit 25.0%. Stakes reduced by 50%."}
+MONITOR_KEYLESS = {
+    "timestamp": "2026-12-06T02:21:48+00:00", "overall_status": "WARNING",
+    "issues": [["WARNING", "[odds_api] ODDS_API_KEY not set <no key>"]],
+    "checks": {"odds_api_key": {"status": "WARNING", "keyless": True, "detail": "ODDS_API_KEY not set"}},
+}
+
+
+def test_the_system_page_serves_the_gates_verdict_the_monitors_report_and_the_last_run(tmp_path, monkeypatch):
+    """The payload said `can_bet: True, risk_level: "LOW"` as constants, took
+    "last run" from a file whose writer had raised on every run since the
+    rebuild, and the page drew two green API-key dots from nothing."""
+    body = _system_payload(tmp_path, monkeypatch, gate=GATE_HALVED, monitor=MONITOR_KEYLESS,
+                           state={"last_run": "2026-12-06T01:00:34+00:00", "last_run_status": "success"})
+    assert body["risk_gate"] == GATE_HALVED
+    assert body["last_run"] == "2026-12-06T01:00:34+00:00" and body["last_run_status"] == "success"
+    assert body["monitor"]["odds_api_key"]["keyless"] is True
+    assert body["monitor"]["issues"] == [{"level": "WARNING", "text": "[odds_api] ODDS_API_KEY not set <no key>"}]
+    assert "can_bet" not in body["bankroll_health"] and "risk_level" not in body["bankroll_health"]
+    for second_copy in ("generated_at", "betting_performance", "prediction_accuracy", "feature_drift",
+                        "confidence_calibration"):
+        assert second_copy not in body, second_copy
+
+
+def test_the_system_page_says_when_no_verdict_is_on_file(tmp_path, monkeypatch):
+    """No gate file is "no verdict", never "no restriction"; no run is no run."""
+    body = _system_payload(tmp_path, monkeypatch)
+    assert body["risk_gate"] is None and body["monitor"] is None and body["last_run"] is None
+
+
+def test_no_second_dashboard_file_is_written_or_read():
+    import importlib.util
+    import inspect
+
+    from scripts.pipeline import run_full_pipeline
+
+    assert importlib.util.find_spec("scripts.analysis.performance_dashboard") is None
+    assert "performance_dashboard" not in inspect.getsource(run_full_pipeline)
+    assert "_load_json(DATA_DIR / \"performance_dashboard.json\")" not in inspect.getsource(W)
+
+
+@pytest.mark.parametrize(("gate", "monitor", "said", "not_said"), [
+    (GATE_HALVED, MONITOR_KEYLESS,
+     ["stakes at 50%", "Drawdown 18.7% approaching limit", "every bet is paper", "&lt;no key&gt;", ">2 issues<"],
+     ["LOW", "Football-Data", "<no key>", "All systems healthy"]),
+    ({"allow_betting": False, "reduce_stakes": False, "stake_multiplier": 0, "reason": "Drawdown 26% over the limit"},
+     {**MONITOR_KEYLESS, "issues": [], "checks": {"odds_api_key": {"status": "OK", "detail": "Key valid, 480 of 500"}}},
+     ["betting paused", "Betting paused: Drawdown 26% over the limit", "Key valid, 480 of 500", "dot--green"],
+     ["stakes at", "every bet is paper"]),
+    (None, None, ["no risk verdict on file", "No monitor report on file", "not checked yet"], ["no restriction"]),
+])
+def test_the_system_pages_health_card_draws_what_the_gate_and_the_monitor_said(tmp_path, gate, monitor, said, not_said):
+    """The card is run in node on the payload: `node --check` does not see a
+    call to a helper the page never defined."""
+    import json
+
+    with W.app.test_client() as client:
+        html = client.get("/system").get_data(as_text=True)
+    script = "\n".join(block["body"] for block in _inline_scripts(html))
+    served_monitor = None if monitor is None else {
+        "timestamp": monitor["timestamp"], "overall_status": monitor["overall_status"],
+        "issues": [{"level": level, "text": text} for level, text in monitor["issues"]],
+        "odds_api_key": monitor["checks"]["odds_api_key"],
+    }
+    payload = {"data_freshness": {}, "bankroll_health": {"current_bankroll": 1019.19, "drawdown": 0.187},
+               "risk_gate": gate, "monitor": served_monitor}
+    program = "\n".join([
+        "const body = { innerHTML: '' };",
+        "const badge = { textContent: '', style: {} };",
+        # the page escapes through the DOM (textContent -> innerHTML): the same thing, spelled out
+        "const element = () => ({ set textContent(v) { this.innerHTML = String(v).replace(/&/g, '&amp;')"
+        ".replace(/</g, '&lt;').replace(/>/g, '&gt;'); } });",
+        "const document = { getElementById: (id) => id === 'hm-badge' ? badge : body, createElement: element };",
+        _function_source(script, "relTime"),
+        _function_source(script, "escHtml"),
+        _function_source(script, "gateLabel"),
+        _function_source(script, "renderHealthMonitor"),
+        f"renderHealthMonitor({json.dumps(payload)});",
+        "process.stdout.write('>' + badge.textContent + '<' + body.innerHTML);",
+    ])
+    path = tmp_path / "health_card.js"
+    path.write_text(program)
+    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    for text in said:
+        assert text in run.stdout, text
+    for text in not_said:
+        assert text not in run.stdout, text
+
+
+def test_the_match_clock_card_lists_the_kickoffs_the_scheduler_acts_on(monkeypatch):
+    """The card read a fixture file of its own and compared a naive kickoff
+    with an aware clock: every row raised inside `except: continue` and the
+    page said "No upcoming matches in the next 7 days" the evening before six
+    of them. The times are the scheduler's stage table, not typed columns."""
+    from datetime import timedelta
+
+    from scripts.pipeline import scheduler
+    from scripts.utils.match_timing import now_utc
+
+    now = now_utc().replace(second=0, microsecond=0)
+    soon, under_way, long_over, far = (now + timedelta(hours=8), now - timedelta(minutes=30),
+                                        now - timedelta(hours=5), now + timedelta(days=9))
+    asked = []
+
+    def kickoffs(ask_events=True):
+        asked.append(ask_events)
+        return [{"match": name, "home_team": name.split(" vs ")[0], "away_team": name.split(" vs ")[1],
+                 "kickoff_utc": ko} for name, ko in (("Genoa vs Torino", soon), ("Lazio vs Atalanta", under_way),
+                                                     ("Napoli vs Lecce", long_over), ("Inter vs Torino", far))]
+
+    monkeypatch.setattr(scheduler, "get_kickoff_times", kickoffs)
+    with W.app.test_client() as client:
+        body = client.get("/api/scheduler/status").get_json()
+    assert asked == [False], "a page load makes no request for fixtures"
+    assert body["match_clock_error"] == ""
+    rows = {r["match"]: r for r in body["match_windows"]}
+    assert set(rows) == {"Genoa vs Torino", "Lazio vs Atalanta"}
+    assert rows["Genoa vs Torino"]["status"] == "upcoming" and rows["Lazio vs Atalanta"]["status"] == "live"
+    stage = {s["name"]: s["minutes_before"] for s in scheduler.MATCH_CLOCK_STAGES}
+    local = soon.astimezone()
+    assert rows["Genoa vs Torino"]["kickoff"] == local.strftime("%H:%M")
+    assert rows["Genoa vs Torino"]["lineups_at"] == (local - timedelta(minutes=stage["lineup_fetch"])).strftime("%H:%M")
+    assert rows["Genoa vs Torino"]["predict_at"] == (local - timedelta(minutes=stage["prediction_update"])).strftime("%H:%M")
+    assert body["match_clock_stages"] == {"lineup_fetch": f"T-{stage['lineup_fetch']}",
+                                          "prediction_update": f"T-{stage['prediction_update']}",
+                                          "settlement_check": f"T+{-stage['settlement_check']}"}
+
+
+def test_a_match_clock_that_cannot_be_read_is_not_an_empty_week(monkeypatch):
+    from scripts.pipeline import scheduler
+
+    def broken(ask_events=True):
+        raise OSError("fixtures file unreadable")
+
+    monkeypatch.setattr(scheduler, "get_kickoff_times", broken)
+    with W.app.test_client() as client:
+        body = client.get("/api/scheduler/status").get_json()
+    assert body["match_windows"] == [] and "fixtures file unreadable" in body["match_clock_error"]
+
+
+def test_the_odds_age_on_the_system_page_is_the_validators_rule(tmp_path, monkeypatch):
+    """A file priced from the free source is aged by when the source was last
+    asked. The page had a 4h clock of its own: "1 source stale" every keyless day."""
+    import json
+    import os
+    from datetime import UTC, datetime, timedelta
+
+    from scripts.data import fd_fixture_odds
+    from scripts.utils import data_validator as dv
+
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(dv, "UPCOMING_DIR", tmp_path)
+    odds = tmp_path / "odds_full.json"
+    sampled = now - timedelta(hours=30)
+    odds.write_text(json.dumps({"source": fd_fixture_odds.SOURCE, "priced_at": sampled.isoformat(), "matches": {}}))
+    old = (now - timedelta(hours=30)).timestamp()
+    os.utime(odds, (old, old))
+
+    monkeypatch.setattr(fd_fixture_odds, "source_state",
+                        lambda cache_path=None: {"asked_at": (now - timedelta(hours=1)).isoformat(),
+                                                 "last_modified": sampled.isoformat()})
+    verdict = dv.odds_file_age(now=now)
+    assert verdict["fresh"] is True and "newest it has published" in verdict["note"]
+
+    monkeypatch.setattr(fd_fixture_odds, "source_state",
+                        lambda cache_path=None: {"asked_at": (now - timedelta(hours=40)).isoformat(),
+                                                 "last_modified": sampled.isoformat()})
+    assert dv.odds_file_age(now=now)["fresh"] is False          # nobody asked: that is what goes stale
+
+    odds.write_text(json.dumps({"source": "the-odds-api.com", "priced_at": sampled.isoformat(), "matches": {}}))
+    os.utime(odds, (old, old))
+    assert dv.odds_file_age(now=now)["fresh"] is False          # a paid feed is aged by the clock
+    odds.unlink()
+    assert dv.odds_file_age(now=now) is None

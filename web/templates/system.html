@@ -233,7 +233,7 @@
           <div class="pipe-action__cost" data-cost="pipeline">--</div>
         </div>
       </div>
-      <div class="pipe-action__desc">Complete 32-step run: odds, features, predictions, market intel.</div>
+      <div class="pipe-action__desc">The whole run: odds, features, predictions, the bet slip, grading.</div>
     </button>
 
     <!-- Extra Markets -->
@@ -673,10 +673,17 @@ function dotClass(ageHours) {
   return 'dot--red';
 }
 
-function riskLevel(drawdown) {
-  if (drawdown == null || drawdown < 0.10) return { level: 'LOW', color: 'var(--green)' };
-  if (drawdown < 0.15) return { level: 'MEDIUM', color: 'var(--amber)' };
-  return { level: 'HIGH', color: 'var(--red)' };
+// The risk gate's own verdict (data.risk_gate, written by the engine). The page
+// used to grade the drawdown itself on two typed thresholds (10% / 15%) and
+// said "LOW risk" while the gate had the stakes halved.
+function gateLabel(gate) {
+  if (!gate) return { text: 'no risk verdict on file', color: 'var(--text-tertiary)' };
+  if (!gate.allow_betting) return { text: 'betting paused', color: 'var(--red)' };
+  if (gate.reduce_stakes) {
+    const pct = Math.round((gate.stake_multiplier == null ? 1 : gate.stake_multiplier) * 100);
+    return { text: 'stakes at ' + pct + '%', color: 'var(--amber)' };
+  }
+  return { text: 'no restriction', color: 'var(--green)' };
 }
 
 // ── localStorage persistence for scheduler ──────────────
@@ -893,7 +900,6 @@ async function runSettle(triggerEl) {
 function renderStatusBar(data) {
   const freshness = data.data_freshness || {};
   const bh = data.bankroll_health || {};
-  const bp = data.betting_performance || {};
 
   // Pipeline Status
   const staleCount = Object.values(freshness).filter(v => {
@@ -918,7 +924,7 @@ function renderStatusBar(data) {
   }
 
   // Last Run
-  const genAt = data.generated_at;
+  const genAt = data.last_run;
   const lrEl = document.getElementById('ps-lastrun');
   const lrSubEl = document.getElementById('ps-lastrun-sub');
   if (genAt) {
@@ -936,15 +942,14 @@ function renderStatusBar(data) {
   const brSubEl = document.getElementById('ps-bankroll-sub');
   if (bankroll) {
     brEl.textContent = eurFmt(bankroll);
-    const dd = bh.drawdown || 0;
-    const risk = riskLevel(dd);
-    brSubEl.innerHTML = `<span style="color:${risk.color};font-size:10px;">${risk.level} risk</span> <a href="/" style="color:var(--accent);font-size:10px;margin-left:4px;">Dashboard &rarr;</a>`;
+    const gate = gateLabel(data.risk_gate);
+    brSubEl.innerHTML = `<span style="color:${gate.color};font-size:10px;">${gate.text}</span> <a href="/" style="color:var(--accent);font-size:10px;margin-left:4px;">Dashboard &rarr;</a>`;
   }
 
   // Settled
-  const wins = bh.wins || bp.wins || 0;
-  const losses = bh.losses || bp.losses || 0;
-  const pushes = bh.pushes || bp.pushes || 0;
+  const wins = bh.wins || 0;
+  const losses = bh.losses || 0;
+  const pushes = bh.pushes || 0;
   document.getElementById('ps-settled').textContent = `${wins}W / ${losses}L`;
   document.getElementById('ps-settled-sub').textContent = pushes ? `${pushes} pushes` : `${wins + losses} total`;
 
@@ -1014,17 +1019,20 @@ async function loadCredits() {
 
 // ── DATA HEALTH ──────────────────────────────────────────
 // Map data source keys to their refresh endpoints and descriptions
+// What the Refresh button of a stale source does. WHEN a source is stale is the
+// server's verdict (data_freshness[*].fresh): this map held a second set of limits
+// (odds red after 4h) that overrode it.
 const DATA_REFRESH_MAP = {
-  odds:            { url: '/api/refresh/snapshot', method: 'POST', label: 'Fetch Odds', staleH: 4, warnH: 2 },
-  predictions:     { url: '/api/refresh/smart',    method: 'POST', label: 'Refresh Predictions', staleH: 24, warnH: 12 },
-  features:        { url: '/api/refresh/smart',    method: 'POST', label: 'Rebuild Features', staleH: 48, warnH: 24 },
-  results:         { url: '/api/settle',           method: 'POST', label: 'Fetch Results', staleH: 12, warnH: 6 },
-  injuries:        { url: '/api/refresh',          method: 'POST', label: 'Fetch Injuries', staleH: 72, warnH: 48 },
-  lineups:         { url: '/api/refresh',          method: 'POST', label: 'Fetch Lineups', staleH: 24, warnH: 12 },
-  standings:       { url: '/api/refresh/smart',    method: 'POST', label: 'Refresh Standings', staleH: 24, warnH: 12 },
-  match_record:    { url: '/api/match-record/refresh', method: 'POST', label: 'Refresh match record', staleH: 36, warnH: 24 },
-  live:            { url: '/api/live/trigger',     method: 'POST', label: 'Poll Live', staleH: 1, warnH: 0.5 },
-  player_stats:    { url: '/api/refresh',          method: 'POST', label: 'Refresh Players', staleH: 48, warnH: 24 },
+  odds:            { url: '/api/refresh/snapshot', method: 'POST', label: 'Fetch Odds' },
+  predictions:     { url: '/api/refresh/smart',    method: 'POST', label: 'Refresh Predictions' },
+  features:        { url: '/api/refresh/smart',    method: 'POST', label: 'Rebuild Features' },
+  results:         { url: '/api/settle',           method: 'POST', label: 'Fetch Results' },
+  injuries:        { url: '/api/refresh',          method: 'POST', label: 'Fetch Injuries' },
+  lineups:         { url: '/api/refresh',          method: 'POST', label: 'Fetch Lineups' },
+  standings:       { url: '/api/refresh/smart',    method: 'POST', label: 'Refresh Standings' },
+  match_record:    { url: '/api/match-record/refresh', method: 'POST', label: 'Refresh match record' },
+  live:            { url: '/api/live/trigger',     method: 'POST', label: 'Poll Live' },
+  player_stats:    { url: '/api/refresh',          method: 'POST', label: 'Refresh Players' },
 };
 
 async function refreshDataSource(key, btnEl) {
@@ -1071,7 +1079,7 @@ function renderDataHealth(freshness) {
       items.push({
         key, name: key.replace(/_/g, ' '), fresh: val.fresh !== false, age,
         detail: val.last_updated || val.last_rebuilt || val.date || '',
-        extra: val.count || val.rows || ''
+        extra: val.count || val.rows || '', note: val.note || ''
       });
     } else if (typeof val === 'string' && val) {
       const age = (Date.now() - new Date(val).getTime()) / 3600000;
@@ -1090,27 +1098,10 @@ function renderDataHealth(freshness) {
     <tbody>${items.map(item => {
       const ageStr = item.age != null ? (item.age < 1 ? '<1h' : item.age < 24 ? Math.floor(item.age) + 'h' : Math.floor(item.age / 24) + 'd') : '--';
       const cfg = DATA_REFRESH_MAP[item.key] || {};
-      const staleH = cfg.staleH || 24;
-      const warnH = cfg.warnH || 12;
+      const dc = item.fresh ? 'dot--green' : 'dot--red';
 
-      // Status dot: green=fresh, amber=aging, red=stale
-      let dc = 'dot--green';
-      if (item.age != null && item.age >= staleH) dc = 'dot--red';
-      else if (item.age != null && item.age >= warnH) dc = 'dot--amber';
-      else if (!item.fresh) dc = 'dot--red';
-
-      // Show refresh button when aging (amber) or stale (red)
       let actionHtml = '';
-      if (cfg.url && item.age != null && item.age >= warnH) {
-        const btnColor = item.age >= staleH ? 'var(--red)' : 'var(--amber)';
-        const btnBg = item.age >= staleH ? 'rgba(248,113,113,0.1)' : 'rgba(251,191,36,0.1)';
-        const btnBorder = item.age >= staleH ? 'rgba(248,113,113,0.3)' : 'rgba(251,191,36,0.3)';
-        actionHtml = `<button onclick="refreshDataSource('${item.key}', this)" style="
-          font-size:10px; font-weight:600; padding:2px 10px; border-radius:4px; cursor:pointer;
-          background:${btnBg}; color:${btnColor}; border:1px solid ${btnBorder};
-          transition:all 0.15s; white-space:nowrap;
-        ">${cfg.label || 'Refresh'}</button>`;
-      } else if (cfg.url && !item.fresh) {
+      if (cfg.url && !item.fresh) {
         actionHtml = `<button onclick="refreshDataSource('${item.key}', this)" style="
           font-size:10px; font-weight:600; padding:2px 10px; border-radius:4px; cursor:pointer;
           background:rgba(248,113,113,0.1); color:var(--red); border:1px solid rgba(248,113,113,0.3);
@@ -1119,7 +1110,7 @@ function renderDataHealth(freshness) {
       }
 
       return `<tr>
-        <td style="text-transform:capitalize;color:var(--text-primary);">${item.name}${item.extra ? ' <span style="color:var(--text-tertiary);font-size:10px;">('+item.extra+')</span>' : ''}</td>
+        <td style="color:var(--text-primary);"><span style="text-transform:capitalize;">${item.name}</span>${item.extra ? ' <span style="color:var(--text-tertiary);font-size:10px;">('+item.extra+')</span>' : ''}${item.note ? '<div style="color:var(--text-tertiary);font-size:10px;margin-top:2px;">' + escHtml(item.note) + '</div>' : ''}</td>
         <td class="mono" style="color:var(--text-secondary);">${item.detail ? relTime(item.detail) : '--'}</td>
         <td class="mono" style="color:${dc === 'dot--red' ? 'var(--red)' : dc === 'dot--amber' ? 'var(--amber)' : 'var(--text-secondary)'}; font-weight:${dc !== 'dot--green' ? '600' : '400'};">${ageStr}</td>
         <td style="text-align:center;"><span class="dot ${dc}"></span></td>
@@ -1185,64 +1176,68 @@ function renderHealthMonitor(data) {
 
   const freshness = data.data_freshness || {};
   const bh = data.bankroll_health || {};
-  const drift = data.feature_drift || {};
+  const gate = data.risk_gate;
+  const mon = data.monitor;
 
-  // Determine overall health
   const staleKeys = Object.entries(freshness).filter(([, v]) => {
     if (typeof v === 'object' && v !== null) return v.fresh === false;
     if (typeof v === 'string') return ((Date.now() - new Date(v).getTime()) / 3600000) > 12;
     return false;
   }).map(([k]) => k.replace(/_/g, ' '));
 
+  // What the monitor itself reported, then what this page can see from the
+  // files: nothing here is a verdict of the page's own.
   const issues = [];
-  if (staleKeys.length) issues.push(`Stale data: ${staleKeys.join(', ')}`);
-  if (drift.unhealthy > 0) issues.push(`${drift.unhealthy} features drifted`);
-  if (bh.drawdown > 0.15) issues.push('High bankroll drawdown');
-  if (bh.can_bet === false) issues.push('Betting disabled (risk gates)');
+  if (!mon) issues.push({ text: 'No monitor report on file', critical: false });
+  else mon.issues.forEach(i => issues.push({ text: i.text, critical: i.level === 'CRITICAL' }));
+  if (staleKeys.length) issues.push({ text: `Stale data: ${staleKeys.join(', ')}`, critical: false });
+  if (gate && !gate.allow_betting) issues.push({ text: 'Betting paused: ' + (gate.reason || 'risk gate'), critical: true });
+  else if (gate && gate.reduce_stakes) issues.push({ text: gate.reason || 'Stakes reduced by the risk gate', critical: false });
 
-  badge.textContent = issues.length ? issues.length + ' issues' : 'OK';
-  badge.style.background = issues.length ? 'var(--amber-muted)' : 'var(--green-muted)';
-  badge.style.color = issues.length ? 'var(--amber)' : 'var(--green)';
+  const anyCritical = issues.some(i => i.critical);
+  badge.textContent = issues.length ? issues.length + (issues.length === 1 ? ' issue' : ' issues') : 'OK';
+  badge.style.background = anyCritical ? 'var(--red-muted)' : issues.length ? 'var(--amber-muted)' : 'var(--green-muted)';
+  badge.style.color = anyCritical ? 'var(--red)' : issues.length ? 'var(--amber)' : 'var(--green)';
 
-  let html = '<div style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-3);">';
+  let html = '<div style="display:grid;grid-template-columns:1fr 2fr;gap:var(--space-3);">';
 
-  // API Keys status
+  // The Odds API key, as the monitor found it
+  const key = mon && mon.odds_api_key;
+  const keyDot = !key ? 'dot--gray' : key.status === 'OK' ? 'dot--green' : key.status === 'CRITICAL' ? 'dot--red' : 'dot--amber';
+  const keyText = !key ? 'not checked yet'
+    : key.keyless ? 'No key: prices from the free file, every bet is paper'
+    : (key.detail || key.status || '');
   html += `<div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-    <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">API Keys</div>
-    <div style="display:flex;flex-direction:column;gap:4px;">
-      <div style="display:flex;align-items:center;gap:6px;font-size:11px;">
-        <span class="dot ${Object.keys(freshness).length > 0 ? 'dot--green' : 'dot--gray'}"></span>
-        <span style="color:var(--text-secondary);">Odds API</span>
-      </div>
-      <div style="display:flex;align-items:center;gap:6px;font-size:11px;">
-        <span class="dot dot--green"></span>
-        <span style="color:var(--text-secondary);">Football-Data</span>
-      </div>
+    <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Odds API key</div>
+    <div style="display:flex;align-items:flex-start;gap:6px;font-size:11px;">
+      <span class="dot ${keyDot}" style="margin-top:4px;flex-shrink:0;"></span>
+      <span style="color:var(--text-secondary);">${escHtml(keyText)}</span>
     </div>
+    <div style="font-size:10px;color:var(--text-tertiary);margin-top:var(--space-2);">${mon && mon.timestamp ? 'monitor ran ' + relTime(mon.timestamp) : 'no monitor run on file'}</div>
   </div>`;
 
   // Alerts
   html += `<div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
     <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Alerts</div>
     ${issues.length
-      ? issues.map(i => `<div style="font-size:11px;color:var(--amber);display:flex;align-items:center;gap:4px;margin-bottom:2px;"><span class="dot dot--amber"></span>${i}</div>`).join('')
-      : '<div style="font-size:11px;color:var(--green);display:flex;align-items:center;gap:4px;"><span class="dot dot--green"></span>All systems healthy</div>'
+      ? issues.map(i => `<div style="font-size:11px;color:${i.critical ? 'var(--red)' : 'var(--amber)'};display:flex;align-items:flex-start;gap:6px;margin-bottom:4px;"><span class="dot ${i.critical ? 'dot--red' : 'dot--amber'}" style="margin-top:4px;flex-shrink:0;"></span><span>${escHtml(i.text)}</span></div>`).join('')
+      : '<div style="font-size:11px;color:var(--green);display:flex;align-items:center;gap:4px;"><span class="dot dot--green"></span>Nothing reported</div>'
     }
   </div>`;
 
   html += '</div>';
 
-  // Bankroll risk
+  // Bankroll: the drawdown (ledger) and what the risk gate did about it
   if (bh.current_bankroll) {
     const dd = bh.drawdown || 0;
-    const risk = riskLevel(dd);
+    const g = gateLabel(gate);
     html += `<div style="margin-top:var(--space-3);background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-      <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Bankroll Risk</div>
-      <div style="display:flex;align-items:center;gap:var(--space-4);">
-        <div style="font-size:11px;color:var(--text-secondary);">Drawdown: <span class="mono" style="color:${risk.color};font-weight:600;">${(dd*100).toFixed(1)}%</span></div>
-        <div style="font-size:11px;color:var(--text-secondary);">Risk: <span style="color:${risk.color};font-weight:600;">${risk.level}</span></div>
-        <div style="font-size:11px;color:var(--text-secondary);">Can Bet: <span style="color:${bh.can_bet ? 'var(--green)' : 'var(--red)'};">${bh.can_bet ? 'Yes' : 'No'}</span></div>
+      <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Bankroll risk</div>
+      <div style="display:flex;align-items:center;gap:var(--space-4);flex-wrap:wrap;">
+        <div style="font-size:11px;color:var(--text-secondary);">Drawdown: <span class="mono" style="font-weight:600;color:var(--text-primary);">${(dd*100).toFixed(1)}%</span></div>
+        <div style="font-size:11px;color:var(--text-secondary);">Risk gate: <span style="color:${g.color};font-weight:600;">${g.text}</span></div>
       </div>
+      ${gate && gate.reason ? `<div style="font-size:11px;color:var(--text-tertiary);margin-top:var(--space-2);">${escHtml(gate.reason)}</div>` : ''}
     </div>`;
   }
 
@@ -1533,33 +1528,38 @@ async function loadSchedulerStatus() {
       autoEl.innerHTML = '<div style="font-size:10px;color:var(--text-tertiary);">No in-process automation state found</div>';
     }
 
-    // ── Match day windows ──
+    // ── The match clock: the kickoffs the scheduler acts on, at its own offsets ──
     const mwEl = document.getElementById('sched-match-windows');
     const windows = data.match_windows || [];
-    if (windows.length) {
+    const stages = data.match_clock_stages || {};
+    if (data.match_clock_error) {
+      mwEl.innerHTML = `<div style="font-size:10px;color:var(--red);">The match clock could not be read: ${escHtml(data.match_clock_error)}</div>`;
+    } else if (windows.length) {
+      const cell = (v) => v == null ? '' : v;
       const rows = windows.slice(0, 10).map(w => {
         const statusColor = w.status === 'live' ? 'var(--green)' : w.status === 'settling' ? 'var(--amber)' : 'var(--text-tertiary)';
         const statusLabel = w.status === 'live' ? 'LIVE' : w.status === 'settling' ? 'SETTLING' : w.kickoff;
         return `<tr style="font-size:11px;">
-          <td style="padding:3px 6px;color:var(--text-secondary);white-space:nowrap;">${w.date}</td>
-          <td style="padding:3px 6px;color:var(--text-primary);font-weight:500;">${w.match}</td>
+          <td style="padding:3px 6px;color:var(--text-secondary);white-space:nowrap;">${escHtml(w.date)}</td>
+          <td style="padding:3px 6px;color:var(--text-primary);font-weight:500;">${escHtml(w.match)}</td>
           <td style="padding:3px 6px;font-family:var(--font-mono);color:${statusColor};font-weight:600;font-size:10px;">${statusLabel}</td>
-          <td style="padding:3px 6px;font-family:var(--font-mono);color:var(--text-tertiary);font-size:10px;" title="Lineups fetch">T-60 ${w.t60_lineups}</td>
-          <td style="padding:3px 6px;font-family:var(--font-mono);color:var(--accent);font-size:10px;" title="Re-predict">T-30 ${w.t30_predict}</td>
-          <td style="padding:3px 6px;font-family:var(--font-mono);color:var(--amber);font-size:10px;" title="Settlement">T+120 ${w.t120_settle}</td>
+          <td style="padding:3px 6px;font-family:var(--font-mono);color:var(--text-tertiary);font-size:10px;">${cell(w.lineups_at)}</td>
+          <td style="padding:3px 6px;font-family:var(--font-mono);color:var(--accent);font-size:10px;">${cell(w.predict_at)}</td>
+          <td style="padding:3px 6px;font-family:var(--font-mono);color:var(--amber);font-size:10px;">${cell(w.settle_at)}</td>
         </tr>`;
       });
+      const head = (label, stage) => `${label}${stages[stage] ? ' · ' + stages[stage] : ''}`;
       mwEl.innerHTML = `<div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;">
         <thead><tr style="font-size:9px;text-transform:uppercase;color:var(--text-tertiary);letter-spacing:0.5px;">
           <th style="padding:3px 6px;text-align:left;">Date</th>
           <th style="padding:3px 6px;text-align:left;">Match</th>
-          <th style="padding:3px 6px;text-align:left;">Status</th>
-          <th style="padding:3px 6px;text-align:left;">Lineups</th>
-          <th style="padding:3px 6px;text-align:left;">Predict</th>
-          <th style="padding:3px 6px;text-align:left;">Settle</th>
+          <th style="padding:3px 6px;text-align:left;">Kickoff</th>
+          <th style="padding:3px 6px;text-align:left;">${head('Lineups', 'lineup_fetch')}</th>
+          <th style="padding:3px 6px;text-align:left;">${head('Bets', 'prediction_update')}</th>
+          <th style="padding:3px 6px;text-align:left;">${head('Settle', 'settlement_check')}</th>
         </tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
     } else {
-      mwEl.innerHTML = '<div style="font-size:10px;color:var(--text-tertiary);">No upcoming matches in the next 7 days</div>';
+      mwEl.innerHTML = '<div style="font-size:10px;color:var(--text-tertiary);">No kickoff in the next 7 days</div>';
     }
 
     // ── Log (last 5) ──
