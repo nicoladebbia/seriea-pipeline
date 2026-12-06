@@ -1251,6 +1251,84 @@ def check_live_loop(status: dict | None = None, window_open: bool | None = None)
                                                  "launchctl list | grep live-loop)"}
 
 
+SERVICE_SILENT_MAX_S = 15 * 60     # a service says which code it runs about once a minute
+SERVICE_BEHIND_MAX_H = 3.0         # longer than a matchday's live window: it never found an idle minute
+SERVICE_UNCOMMITTED_MAX_H = 24.0   # a change left uncommitted this long is not work in hand, it was forgotten
+
+
+def check_services_run_the_code_on_disk(now: float | None = None) -> Dict:
+    """The processes launchd keeps alive (dashboard, live loop, Telegram bot)
+    run the code they were started with; a scheduled job reads it at every run.
+
+    Each says about once a minute which of its modules changed on disk since
+    it began (``scripts.utils.service_code``) and ends itself, to be started
+    again, at the first minute with nothing in hand. So "behind" is normally a
+    state of a minute. This names the cases where it is not: a service behind
+    for SERVICE_BEHIND_MAX_H, one started by hand (nobody restarts it), one
+    that stays up because the code on disk does not import (a new process
+    could not start on it) or because a restart cured nothing, one waiting for
+    a change to be committed for SERVICE_UNCOMMITTED_MAX_H (work in hand is
+    not restarted onto; a change nobody committed for a day was forgotten),
+    and one that has stopped saying anything (not running, stuck, or started
+    before it could say). Until 2026-12-06 nothing looked: the live loop asked Sofascore
+    for a day after the fix that stopped it was on disk.
+    """
+    import time as _time
+
+    from scripts.utils import service_code
+
+    now = _time.time() if now is None else now
+    problems, waiting = [], []
+    for name, what in service_code.SERVICES.items():
+        restart = f"launchctl kickstart -k gui/$(id -u)/{service_code.JOB_PREFIX}{name}"
+        state = service_code.read_state(name)
+        if state is None:
+            problems.append(f"{what} has never said which code it runs (not running, or started before it could say: {restart})")
+            continue
+        try:
+            silent = now - float(state.get("checked_at") or 0.0)
+            since = float(state.get("behind_since") or now)
+        except (TypeError, ValueError):
+            problems.append(f"{what}: what it last said about its code cannot be read")
+            continue
+        if silent > SERVICE_SILENT_MAX_S:
+            problems.append(f"{what} last said which code it runs {silent / 60:.0f} min ago "
+                            f"(pid {state.get('pid')}): not running, or stuck")
+            continue
+        behind = [str(f) for f in (state.get("behind") or [])]
+        if not behind:
+            continue
+        files = service_code.named(behind)
+        hours = max(0.0, now - since) / 3600
+        if not state.get("restarts_by_itself"):
+            problems.append(f"{what} (pid {state.get('pid')}) runs code older than the disk ({files}) "
+                            "and was started by hand: restart it")
+        elif isinstance(state.get("import_error"), dict):
+            problems.append(f"{what} (pid {state.get('pid')}) runs code older than the disk ({files}) and stays up on "
+                            f"it: the code on disk does not import ({state['import_error'].get('error')}). "
+                            "It tries again when the files change")
+        elif state.get("not_cured"):
+            problems.append(f"{what} (pid {state.get('pid')}) ended itself for {files} and is behind the same files "
+                            "after the restart: it does not end again. Is the file there, and the Mac's clock right?")
+        elif state.get("uncommitted"):
+            pending = service_code.named([str(f) for f in state["uncommitted"]])
+            if hours > SERVICE_UNCOMMITTED_MAX_H:
+                problems.append(f"{what} (pid {state.get('pid')}) has run code older than the disk for {hours:.0f}h: "
+                                f"{pending} holds a change that is not committed. It restarts by itself once it is "
+                                f"(or: {restart})")
+            else:
+                waiting.append(f"{what} is behind the disk and restarts once {pending} is committed")
+        elif hours > SERVICE_BEHIND_MAX_H:
+            problems.append(f"{what} (pid {state.get('pid')}) has run code older than the disk for {hours:.1f}h "
+                            f"({files}) and found no idle minute to restart in: {restart}")
+        else:
+            waiting.append(f"{what} is behind the disk ({files}) and restarts at its first idle minute")
+    if problems:
+        return {"status": "WARNING", "detail": "; ".join(problems), "waiting": waiting}
+    return {"status": "OK", "waiting": waiting,
+            "detail": "; ".join(waiting) or f"{len(service_code.SERVICES)} services run the code on disk"}
+
+
 def _launchctl_read(argv):
     """Run one read-only launchctl query. A launchctl that cannot be run is a
     failed query (exit 127), which the caller reads as "could not ask"."""
@@ -2695,6 +2773,7 @@ def run_health_check() -> Dict:
         "referee_coverage": check_referee_coverage(),
         "launchd_plists": check_launchd_plists(),
         "live_loop": check_live_loop(),
+        "services_code": check_services_run_the_code_on_disk(),
         "match_record_completeness": check_match_record_completeness(),
         "log_sizes": check_log_sizes(),
         "feature_model_alignment": check_feature_model_alignment(),
@@ -2799,6 +2878,9 @@ def run_health_check() -> Dict:
     loop = result.get("live_loop", {})
     if loop.get("status") in ("WARNING", "CRITICAL"):
         issues.append((loop["status"], f"Live loop: {loop.get('detail')}"))
+    services = result.get("services_code", {})
+    if services.get("status") == "WARNING":
+        issues.append(("WARNING", f"Always-on processes: {services.get('detail')}"))
 
     disk = result.get("disk_space", {})
     if disk.get("status") == "CRITICAL":

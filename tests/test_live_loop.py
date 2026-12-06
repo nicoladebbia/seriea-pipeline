@@ -170,3 +170,223 @@ def test_health_check_reads_the_heartbeat_and_escalates_inside_the_window():
     assert crit["status"] == "CRITICAL" and "900s old" in crit["detail"]
     never = check_live_loop({"alive": False, "heartbeat_age_s": None}, window_open=True)
     assert never["status"] == "CRITICAL" and "never" in never["detail"]
+
+
+# ---------------------------------------------------------------------------
+# The loop runs the code on disk (2026-12-06)
+# ---------------------------------------------------------------------------
+# A KeepAlive process runs the code it was started with. With a module of its
+# own changed on disk and no match in hand the loop returns, the process ends
+# and launchd starts it on the code on disk.
+
+def _end(behind):
+    return lm.service_code.END
+
+
+def _ticks(n: int):
+    clock = iter(float(1000 + i) for i in range(n + 1))
+    return lambda: next(clock)
+
+
+def test_an_idle_loop_whose_code_changed_ends_to_be_started_again(state, status_file, monkeypatch, caplog):
+    import logging
+
+    poll = _Poll()
+    monkeypatch.setattr(lm, "poll_once", poll)
+    monkeypatch.setattr(lm, "live_window_open", _win(False))
+    slept = []
+    with caplog.at_level(logging.INFO, logger=lm.log.name):
+        st = lm.run_live_loop(sleep=slept.append, clock=_ticks(50), max_ticks=50,
+                              code_behind=lambda: ["scripts/data/live_espn.py"], restarts=lambda: True, ending=_end)
+    assert slept == [], "it returned at the first look, before a second tick"
+    assert not st.active and poll.calls == 0
+    assert json.loads(status_file.read_text())["heartbeat"] == 1000.0, "the last heartbeat is written before it goes"
+    assert any("ending to be started again on the code on disk (changed since it started: scripts/data/live_espn.py)"
+               in r.getMessage() for r in caplog.records)
+
+
+def test_a_loop_with_a_match_in_hand_goes_on_and_ends_when_it_is_idle(state, status_file, monkeypatch, caplog):
+    import logging
+
+    # live for the first poll, then nothing: four empty polls stop the loop
+    poll = _Poll({"has_live_matches": True}, *[{"has_live_matches": False}] * lm.EMPTY_POLLS_TO_STOP)
+    monkeypatch.setattr(lm, "poll_once", poll)
+    monkeypatch.setattr(lm, "refresh_live_fast", _Poll())
+    monkeypatch.setattr(lm, "live_window_open", _win(True))
+    monkeypatch.setattr(lm, "load_live_poll_interval", lambda *a: 1)
+    monkeypatch.setattr(lm.service_code, "CHECK_EVERY_S", 1)
+    seen_active = []
+
+    def behind():
+        return ["scripts/data/live_monitor.py"]
+
+    slept = []
+    with caplog.at_level(logging.INFO, logger=lm.log.name):
+        st = lm.run_live_loop(sleep=lambda s: (slept.append(s), seen_active.append(True)),
+                              clock=_ticks(200), max_ticks=200, code_behind=behind, restarts=lambda: True, ending=_end)
+    assert poll.calls == 1 + lm.EMPTY_POLLS_TO_STOP, "it polled the match to its end before going"
+    assert not st.active and st.stopped_at > 0
+    assert 1 <= len(slept) < 200, "and returned as soon as it was idle, not at max_ticks"
+    said = [r.getMessage() for r in caplog.records if "older than the disk" in r.getMessage()]
+    assert said == ["Live loop runs code older than the disk (scripts/data/live_monitor.py): "
+                    "it ends at the first minute with no match in hand"], "said once, not once a minute"
+
+
+def test_a_loop_started_by_hand_is_never_ended_for_new_code(state, status_file, monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setattr(lm, "poll_once", _Poll())
+    monkeypatch.setattr(lm, "live_window_open", _win(False))
+    monkeypatch.setattr(lm.service_code, "CHECK_EVERY_S", 1)
+    slept = []
+    with caplog.at_level(logging.WARNING, logger=lm.log.name):
+        lm.run_live_loop(sleep=slept.append, clock=_ticks(5), max_ticks=5,
+                         code_behind=lambda: ["scripts/data/live_espn.py"], restarts=lambda: False)
+    assert len(slept) == 5
+    said = [r.getMessage() for r in caplog.records if "older than the disk" in r.getMessage()]
+    assert len(said) == 1 and said[0].endswith("not started by launchd, restart it by hand")
+
+
+def test_a_look_at_the_code_that_fails_never_stops_the_loop(state, status_file, monkeypatch):
+    monkeypatch.setattr(lm, "poll_once", _Poll())
+    monkeypatch.setattr(lm, "live_window_open", _win(False))
+
+    def broken():
+        raise OSError("process table not readable")
+
+    slept = []
+    lm.run_live_loop(sleep=slept.append, clock=_ticks(3), max_ticks=3, code_behind=broken, restarts=lambda: True, ending=_end)
+    assert len(slept) == 3
+
+
+def test_the_code_is_looked_at_once_a_minute_and_not_every_tick(state, status_file, monkeypatch):
+    monkeypatch.setattr(lm, "poll_once", _Poll())
+    monkeypatch.setattr(lm, "live_window_open", _win(False))
+    looks = []
+    lm.run_live_loop(sleep=lambda s: None, clock=_ticks(130), max_ticks=130,
+                     code_behind=lambda: looks.append(1) or [], restarts=lambda: True, ending=_end)
+    assert len(looks) == 3, "at 0s, 60s and 120s"
+
+
+def test_a_loop_started_again_remembers_the_match_it_saw_finish(state, status_file, monkeypatch):
+    """The stop time lived in the process: a loop started again in the tail of
+    a kickoff window armed for a match it had seen finish and polled four more
+    times for nothing."""
+    import time as _time
+
+    stopped = _time.time() - 600
+    status_file.write_text(json.dumps({"stopped_at": stopped, "heartbeat": stopped}))
+    window = _win(False)
+    monkeypatch.setattr(lm, "poll_once", _Poll())
+    monkeypatch.setattr(lm, "live_window_open", window)
+    st = lm.run_live_loop(sleep=lambda s: None, clock=_ticks(2), max_ticks=1, code_behind=lambda: [], restarts=lambda: True, ending=_end)
+    assert st.stopped_at == stopped
+    assert window.seen == [stopped], "the arming gate is asked with the stop time of the process before"
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]", '{"stopped_at": "x"}', '{"stopped_at": 99999999999}', "{}"])
+def test_a_stop_time_that_cannot_be_believed_is_none(status_file, content):
+    status_file.write_text(content)
+    assert lm._last_stop_on_file() == 0.0
+
+
+def test_no_status_file_is_no_stop_time(status_file):
+    assert lm._last_stop_on_file() == 0.0
+
+
+@pytest.mark.parametrize("verdict, said", [
+    ("not_cured", ["Live loop runs code older than the disk (scripts/ghost.py): a restart did not cure it: it stays up"]),
+    ("broken", ["Live loop runs code older than the disk (scripts/ghost.py): the code on disk does not import "
+                "(no reason on file): it stays up on the code it loaded"]),
+    ("settling", []),
+])
+def test_a_loop_told_to_stay_up_stays_up_and_says_why_once(state, status_file, monkeypatch, caplog, verdict, said):
+    """Files still being written, code on disk that does not import, a restart
+    that cured nothing: ending would start it once a minute for ever, or on
+    nothing at all."""
+    import logging
+
+    monkeypatch.setattr(lm, "poll_once", _Poll())
+    monkeypatch.setattr(lm, "live_window_open", _win(False))
+    monkeypatch.setattr(lm.service_code, "CHECK_EVERY_S", 1)
+    slept = []
+    with caplog.at_level(logging.WARNING, logger=lm.log.name):
+        lm.run_live_loop(sleep=slept.append, clock=_ticks(5), max_ticks=5,
+                         code_behind=lambda: ["scripts/ghost.py"], restarts=lambda: True, ending=lambda behind: verdict)
+    assert len(slept) == 5
+    assert [r.getMessage() for r in caplog.records if "older than the disk" in r.getMessage()] == said
+
+
+def test_a_question_of_ending_that_fails_never_stops_the_loop(state, status_file, monkeypatch):
+    monkeypatch.setattr(lm, "poll_once", _Poll())
+    monkeypatch.setattr(lm, "live_window_open", _win(False))
+
+    def broken(behind):
+        raise OSError("no interpreter")
+
+    slept = []
+    lm.run_live_loop(sleep=slept.append, clock=_ticks(3), max_ticks=3,
+                     code_behind=lambda: ["scripts/ghost.py"], restarts=lambda: True, ending=broken)
+    assert len(slept) == 3
+
+
+# A request from /live is consumed once, by its timestamp, and the timestamp
+# lived in the process: every start took the last "start" on file as new.
+
+def _clock_from(start: float, n: int):
+    clock = iter(start + i for i in range(n + 1))
+    return lambda: next(clock)
+
+
+def _request(state, action: str, at: float) -> None:
+    from datetime import UTC, datetime
+
+    state[lm.LIVE_LOOP_REQUEST_KEY] = {"action": action, "at": datetime.fromtimestamp(at, UTC).isoformat()}
+
+
+def test_a_loop_started_again_does_not_take_last_months_start_request_as_new(state, status_file, monkeypatch):
+    start = 1_800_000_000.0
+    _request(state, "start", start - 30 * 86400)
+    poll = _Poll()
+    monkeypatch.setattr(lm, "poll_once", poll)
+    monkeypatch.setattr(lm, "live_window_open", _win(False))
+    st = lm.run_live_loop(sleep=lambda s: None, clock=_clock_from(start, 6), max_ticks=5,
+                          code_behind=lambda: [], restarts=lambda: True, ending=_end)
+    assert not st.active and poll.calls == 0, "it armed and polled for a request the process before it had taken"
+
+
+def test_a_request_pressed_while_the_loop_was_between_two_processes_is_still_taken(state, status_file, monkeypatch):
+    start = 1_800_000_000.0
+    _request(state, "start", start - 20)
+    poll = _Poll()
+    monkeypatch.setattr(lm, "poll_once", poll)
+    monkeypatch.setattr(lm, "refresh_live_fast", _Poll())
+    monkeypatch.setattr(lm, "live_window_open", _win(False))
+    st = lm.run_live_loop(sleep=lambda s: None, clock=_clock_from(start, 3), max_ticks=2,
+                          code_behind=lambda: [], restarts=lambda: True, ending=_end)
+    assert st.active and poll.calls == 1
+
+
+def test_a_request_pressed_after_the_loop_started_is_taken(state, status_file, monkeypatch):
+    start = 1_800_000_000.0
+    _request(state, "start", start - 30 * 86400)
+    poll = _Poll()
+    monkeypatch.setattr(lm, "poll_once", poll)
+    monkeypatch.setattr(lm, "refresh_live_fast", _Poll())
+    monkeypatch.setattr(lm, "live_window_open", _win(False))
+    pressed = []
+
+    def sleep(_s):
+        if not pressed:
+            pressed.append(1)
+            _request(state, "start", start + 1)
+
+    st = lm.run_live_loop(sleep=sleep, clock=_clock_from(start, 4), max_ticks=3,
+                          code_behind=lambda: [], restarts=lambda: True, ending=_end)
+    assert st.active and poll.calls == 1
+
+
+@pytest.mark.parametrize("at", ["yesterday", ""])
+def test_a_request_nobody_can_date_is_not_a_new_one(state, at):
+    state[lm.LIVE_LOOP_REQUEST_KEY] = {"action": "start", "at": at}
+    assert lm._request_of_the_last_process(1_800_000_000.0) == at

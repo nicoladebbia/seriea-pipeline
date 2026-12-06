@@ -36,6 +36,7 @@ PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from config.settings import atomic_write_json, in_test_process
+from scripts.utils import service_code
 from scripts.utils.match_timing import now_local, timedelta
 
 LOG_DIR = PROJECT_ROOT / "logs"
@@ -2881,6 +2882,89 @@ def _release_lock():
         pass
 
 
+# ---------------------------------------------------------------------------
+# The bot runs the code on disk
+# ---------------------------------------------------------------------------
+# A KeepAlive process runs the code it was started with. Between two polls,
+# with no message in hand, the bot asks which of its modules changed on disk
+# since it began (service_code.report) and, when launchd is there to start it
+# again, ends. The conversation is on disk already; the place in Telegram's
+# queue is handed to the next process, so a message sent while the bot is
+# down for those seconds is answered and none is answered twice. A bot that
+# starts with no handover (a crash, a reboot, a first start) skips the queue
+# as it always did: a command that took an action is never run a second time.
+
+_RESTART_OFFSET_FILE = PROJECT_ROOT / "data" / ".telegram_restart_offset.json"
+RESTART_HANDOVER_S = 300   # a handover older than this is a bot that was down, not restarting
+
+_code_checked_at = 0.0
+_said_behind = ""
+
+
+def _ends_for_new_code(now: float | None = None) -> bool:
+    """True when the bot should end so that launchd starts it on the code on
+    disk. Asked between polls; looks at most once every CHECK_EVERY_S. It stays
+    up when ``service_code.ending`` says so: files still being written or not
+    committed, code on disk that does not import, a restart that cured nothing."""
+    global _code_checked_at, _said_behind
+    now = time.time() if now is None else now
+    if now - _code_checked_at < service_code.CHECK_EVERY_S:
+        return False
+    _code_checked_at = now
+    try:
+        behind = service_code.report("telegram-bot", now=now)
+        if not behind:
+            _said_behind = ""
+            return False
+        state = service_code.ending("telegram-bot", behind, now=now) if service_code.restarts_by_itself() \
+            else "by_hand"
+    except Exception as e:  # noqa: BLE001 - a check of the code never stops the bot
+        log.warning("Could not check the bot's code against the disk: %s", e)
+        return False
+    if state == service_code.END:
+        log.info("Bot ending to be started again on the code on disk (changed since it started: %s)",
+                 service_code.named(behind))
+        return True
+    level = service_code.said_how(state)
+    if state != _said_behind and level is not None:
+        # one line per state that lasts, not one a minute
+        log.log(level, "The bot runs code older than the disk (%s): %s", service_code.named(behind),
+                "it was not started by launchd, restart it by hand" if state == "by_hand"
+                else service_code.why_it_stays("telegram-bot", state))
+    _said_behind = state
+    return False
+
+
+def _hand_over_offset(offset: int, now: float | None = None) -> None:
+    """Leave the next process this one's place in Telegram's queue."""
+    try:
+        atomic_write_json(_RESTART_OFFSET_FILE, {"offset": int(offset), "at": time.time() if now is None else now},
+                          indent=None)
+    except OSError as e:
+        log.warning("Queue position not handed over (%s): messages sent during the restart are skipped", e)
+
+
+def _handed_over_offset(now: float | None = None) -> int | None:
+    """The offset the previous process left, once: the file is removed when it
+    is read. None with no file, a file that cannot be read, or one older than
+    RESTART_HANDOVER_S."""
+    now = time.time() if now is None else now
+    try:
+        data = json.loads(_RESTART_OFFSET_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            _RESTART_OFFSET_FILE.unlink()
+        except OSError:
+            pass
+    try:
+        offset, at = int(data["offset"]), float(data["at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return offset if offset >= 0 and 0 <= now - at <= RESTART_HANDOVER_S else None
+
+
 CREDENTIALS_RECHECK_S = 60
 
 
@@ -2899,6 +2983,8 @@ def wait_for_credentials(recheck_s: float = CREDENTIALS_RECHECK_S) -> tuple[str,
         token, chat_id = _get_env("TELEGRAM_BOT_TOKEN"), _get_env("TELEGRAM_CHAT_ID")
         if token and chat_id:
             return token, chat_id
+        if _ends_for_new_code():        # idle is still a process on old code
+            return None
         if not said:
             missing = [name for name, value in (("TELEGRAM_BOT_TOKEN", token), ("TELEGRAM_CHAT_ID", chat_id))
                        if not value]
@@ -2952,12 +3038,19 @@ def run_bot():
     # Track the last update_id to avoid processing old messages
     offset = 0
 
-    # On startup, get current update_id to skip any queued messages
-    log.info("Clearing old messages...")
-    result = _tg_request(token, "getUpdates", {"timeout": 0, "limit": 1, "offset": -1})
-    if result and len(result) > 0:
-        offset = result[-1]["update_id"] + 1
-        log.info("Starting from update_id %d", offset)
+    handed = _handed_over_offset()
+    if handed is not None:
+        # A bot that ended a moment ago to be started on new code left its
+        # place: everything before it was handled, nothing after it was.
+        offset = handed
+        log.info("Resuming from update_id %d, handed over by the process before this one", offset)
+    else:
+        # On startup, get current update_id to skip any queued messages
+        log.info("Clearing old messages...")
+        result = _tg_request(token, "getUpdates", {"timeout": 0, "limit": 1, "offset": -1})
+        if result and len(result) > 0:
+            offset = result[-1]["update_id"] + 1
+            log.info("Starting from update_id %d", offset)
 
     log.info("Bot is running. Listening for messages...")
 
@@ -2966,6 +3059,8 @@ def run_bot():
     max_backoff = 60
 
     while _running:
+        if _ends_for_new_code():
+            break
         try:
             updates = _tg_request(token, "getUpdates", {
                 "offset": offset,
@@ -3139,6 +3234,9 @@ def run_bot():
             time.sleep(backoff)
             backoff = min(backoff * 2, max_backoff)
 
+    # However the loop ended (new code, a stop signal): every update before
+    # `offset` was handled, none after it was.
+    _hand_over_offset(offset)
     _release_lock()
     log.info("Bot stopped.")
 

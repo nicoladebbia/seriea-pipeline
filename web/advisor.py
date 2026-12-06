@@ -39,6 +39,7 @@ from config.settings import (
     atomic_write_json,
     get_current_season,
 )
+from scripts.utils import service_code
 from scripts.utils.json_utils import load_json_safe
 
 USAGE_FILE = DATA_DIR / "api_usage.json"
@@ -3873,7 +3874,7 @@ def chat():
             yield f"data: {json.dumps({'type': 'error', 'content': str(e)})}\n\n"
 
     return Response(
-        generate(),
+        service_code.holding(generate()),   # in hand until the answer is sent: the dashboard does not restart under it
         mimetype="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

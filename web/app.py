@@ -23,13 +23,14 @@ try:
 except ImportError:
     pass
 
-from flask import Flask, render_template, jsonify, request as flask_request
+from flask import Flask, g as flask_g, render_template, jsonify, request as flask_request
 from scripts.betting.ledger import get_history_view
 from config.settings import (
     DATA_DIR, get_current_season, UPCOMING_DIR, BETTING_DIR, LIVE_DIR, atomic_write_json,
 )
 from config.leagues import LEAGUE_REGISTRY
 from config.team_names import strip_accents
+from scripts.utils import service_code
 from scripts.utils.parsing import extract_line
 from scripts.betting import ledger as betting_ledger
 
@@ -5608,6 +5609,11 @@ def api_refresh():
         # the morning job — it cannot add to the month's spend.
         message += (f" (lean Odds API profile: odds come from disk, except the day's one morning call — "
                     f"{action_cost_estimates()['pipeline']} credits — if it was not made yet)")
+    # set before the thread starts, like every job flag below: a second click
+    # must not start a second run, and the process must not end for new code
+    # (code_watch_step) in the moment between this answer and the thread's
+    # first line
+    _pipeline_running = True
     t = threading.Thread(target=_run_pipeline_background, daemon=True)
     t.start()
     return jsonify({"ok": True, "message": message, "progress": _pipeline_progress})
@@ -5678,6 +5684,7 @@ def api_refresh_snapshot():
         finally:
             _snapshot_running = False
 
+    _snapshot_running = True
     threading.Thread(target=_run, daemon=True).start()
     return jsonify({"ok": True, "message": "Snapshot started"})
 
@@ -5725,6 +5732,7 @@ def api_refresh_extra_markets():
         finally:
             _extra_markets_running = False
 
+    _extra_markets_running = True
     threading.Thread(target=_run, daemon=True).start()
     return jsonify({"ok": True, "message": "Extra markets fetch started"})
 
@@ -6248,6 +6256,7 @@ def api_refresh_smart():
         finally:
             _smart_refresh_running = False
 
+    _smart_refresh_running = True
     threading.Thread(target=_run, daemon=True).start()
     return jsonify({"ok": True, "message": "Smart refresh started"})
 
@@ -6400,6 +6409,7 @@ def api_settle():
         finally:
             _settle_running = False
 
+    _settle_running = True
     threading.Thread(target=_run_settle, daemon=True).start()
     return jsonify({"ok": True, "message": "Settlement started"})
 
@@ -6681,7 +6691,8 @@ def _intel_maintenance_loop():
                         odds = raw.get("matches", raw) if isinstance(raw, dict) else {}
                         if odds:
                             from scripts.pipeline.run_full_pipeline import _run_market_analysis
-                            _run_market_analysis(odds, {})
+                            with service_code.in_hand():   # its files are not cut by a restart for new code
+                                _run_market_analysis(odds, {})
                             log.info(
                                 "Market-intel maintenance: chain recomputed for %d matches "
                                 "(odds were %.0f min newer than intel)",
@@ -9199,10 +9210,123 @@ def _warm_caches():
         log.debug("cache warm-up failed: %s", e)
 
 
+# ---------------------------------------------------------------------------
+# The dashboard runs the code on disk
+# ---------------------------------------------------------------------------
+# launchd keeps this process alive for days on the code it loaded at start. A
+# fix on disk did not reach a page until somebody restarted the dashboard, and
+# nothing said so. Once a minute a thread asks which of the loaded modules
+# changed on disk (scripts.utils.service_code) and, with nothing in hand, ends
+# the process: launchd (KeepAlive) starts it on the code on disk, and an open
+# page misses one poll. "In hand" is whatever a restart would cut: a request,
+# a chat answer still being streamed, a job on one of this process's threads
+# (launchd kills the children of a job that ends, a pipeline run among them).
+
+
+@app.before_request
+def _request_in_hand():
+    if not service_code.begin_unless_closing():
+        # the process found nothing in hand and is ending for new code: the
+        # next one answers in a moment (launchd starts it at once)
+        response = jsonify({"ok": False, "message": "The dashboard is restarting on new code. Try again."})
+        response.status_code = 503
+        response.headers["Retry-After"] = "5"
+        return response
+    flask_g.in_hand = True
+    return None
+
+
+@app.teardown_request
+def _request_done(_exc=None):
+    if flask_g.pop("in_hand", False):
+        service_code.end()
+
+
+def _job_in_hand() -> str:
+    """The job on one of this process's threads that a restart would cut, or ''."""
+    for running, what in (
+        (_pipeline_running, "a pipeline run"),
+        (_smart_refresh_running, "a refresh"),
+        (_settle_running, "a settlement"),
+        (_snapshot_running, "an odds snapshot"),
+        (_extra_markets_running, "an extra-markets fetch"),
+        (_match_record_running, "a match-record refresh"),
+    ):
+        if running:
+            return what
+    return ""
+
+
+def _in_hand_now() -> str:
+    """What this process is doing that a restart would cut, or ''."""
+    return _job_in_hand() or ("a request or an answer being sent" if service_code.anything_in_hand() else "")
+
+
+def code_watch_step(said: dict, *, behind=None, restarts=None, end=None, ending=None, close=None) -> str:
+    """One look at the code on disk: 'current', 'by_hand' (behind, and nobody
+    restarts this process), 'busy' (behind, with work in hand: asked again in
+    a minute), what ``service_code.ending`` answers when the process should
+    stay up ('settling', 'uncommitted', 'broken', 'not_cured') or 'ended'. ``said`` keeps what
+    has been logged, so a state that lasts is one line and not one a minute."""
+    behind = service_code.report("web-dashboard") if behind is None else behind
+    if not behind:
+        said.clear()
+        return "current"
+    restarts = service_code.restarts_by_itself() if restarts is None else restarts
+    if not restarts:
+        if said.get("state") != "by_hand":
+            said["state"] = "by_hand"
+            log.warning("The dashboard runs code older than the disk (%s) and was not started by launchd: "
+                        "restart it by hand", service_code.named(behind))
+        return "by_hand"
+    busy = _in_hand_now()
+    if busy:
+        if said.get("state") != "busy":
+            said["state"] = "busy"
+            log.info("The dashboard runs code older than the disk (%s); it ends when %s is done",
+                     service_code.named(behind), busy)
+        return "busy"
+    verdict = (ending or (lambda files: service_code.ending("web-dashboard", files)))(behind)
+    if verdict != service_code.END:
+        level = service_code.said_how(verdict)
+        if said.get("state") != verdict and level is not None:
+            log.log(level, "The dashboard runs code older than the disk (%s): %s", service_code.named(behind),
+                    service_code.why_it_stays("web-dashboard", verdict))
+        said["state"] = verdict
+        return verdict
+    # the look and the door in one step: a request that arrives after this is
+    # refused (503) instead of being cut; one that got in first keeps the
+    # process up for another minute
+    if _job_in_hand() or not (close or service_code.close_if_idle)():
+        said["state"] = "busy"
+        return "busy"
+    log.info("Dashboard ending to be started again on the code on disk (changed since it started: %s)",
+             service_code.named(behind))
+    (end or _end_the_process)()
+    return "ended"
+
+
+def _end_the_process() -> None:
+    logging.shutdown()
+    os._exit(0)   # the server thread cannot be stopped from here; nothing is in hand
+
+
+def _code_watch_loop() -> None:
+    import time as _time
+    said: dict = {}
+    while True:
+        _time.sleep(service_code.CHECK_EVERY_S)
+        try:
+            code_watch_step(said)
+        except Exception as e:  # noqa: BLE001 - a check of the code never stops the dashboard
+            log.warning("Could not check the dashboard's code against the disk: %s", e)
+
+
 def main():
     port = int(os.environ.get("PORT", 5001))
     log.info(f"Starting server on http://localhost:{port}")
     threading.Thread(target=_warm_caches, daemon=True).start()
+    threading.Thread(target=_code_watch_loop, daemon=True).start()
     app.run(host="0.0.0.0", port=port, debug=False)
 
 

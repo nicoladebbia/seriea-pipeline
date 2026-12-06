@@ -38,6 +38,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from config.leagues import ACTIVE_LEAGUES, infer_league
 from config.settings import DATA_DIR, atomic_write_json
 from config.team_names import normalize_team
+from scripts.utils import service_code
 
 try:
     import requests
@@ -2131,6 +2132,29 @@ def _read_request() -> dict | None:
         return None
 
 
+REQUEST_FRESH_S = 120
+
+
+def _request_of_the_last_process(now: float) -> str:
+    """The timestamp of the request on file when the process starts, unless it
+    was made in the last REQUEST_FRESH_S (pressed while the loop was between
+    two processes: still to be taken).
+
+    A request is consumed once, by its timestamp, and the timestamp lived in
+    memory: every start of the process took the last "start" pressed on /live
+    as new (a month old, the match long over), armed and polled
+    EMPTY_POLLS_TO_STOP times. Rare while the loop ran for days; it ends itself
+    for new code now."""
+    at = str((_read_request() or {}).get("at") or "")
+    if not at:
+        return ""
+    try:
+        age = now - datetime.fromisoformat(at).timestamp()
+    except ValueError:
+        return at       # a request nobody can date is not a new one
+    return "" if 0 <= age < REQUEST_FRESH_S else at
+
+
 def read_live_loop_status(now: float | None = None) -> dict:
     """What the web app and the health check see. `alive` is a heartbeat
     inside LIVE_LOOP_STALE_SEC; a missing file is a loop that never ran."""
@@ -2273,15 +2297,45 @@ def write_live_loop_status(st: LiveLoopState, now: float) -> None:
     st.last_heartbeat = now
 
 
-def run_live_loop(*, sleep=time.sleep, clock=time.time, max_ticks: int | None = None) -> LiveLoopState:
+def _last_stop_on_file() -> float:
+    """When the loop last stopped because its matches were over, from the
+    status file. The loop carried it in memory only: a process started again
+    in the tail of a kickoff window (launchd after a crash, or the loop ending
+    itself for new code) armed for a match it had already seen finish and
+    polled four more times for nothing."""
+    try:
+        stopped = float(json.loads(LIVE_LOOP_STATUS_FILE.read_text()).get("stopped_at") or 0.0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0
+    return stopped if 0.0 < stopped <= time.time() else 0.0
+
+
+def run_live_loop(*, sleep=time.sleep, clock=time.time, max_ticks: int | None = None,
+                  code_behind=None, restarts=None, ending=None) -> LiveLoopState:
     """The process entry: tick every second, write the status file on every
-    state change and every LIVE_LOOP_HEARTBEAT_SEC."""
+    state change and every LIVE_LOOP_HEARTBEAT_SEC.
+
+    The process runs the code it was started with, for days. Once a minute it
+    asks which of its modules changed on disk since (``service_code.report``);
+    with any, and no match in hand, it returns: the process ends and launchd
+    (KeepAlive) starts it on the code on disk. While it is polling it goes on,
+    and ends at the first idle minute. It stays up when ``service_code.ending``
+    says so (files still being written or not committed, code that does not
+    import, a restart that cured nothing). Started by hand it only says so."""
+    code_behind = code_behind or (lambda: service_code.report("live-loop"))
+    restarts = restarts or service_code.restarts_by_itself
+    ending = ending or (lambda behind: service_code.ending("live-loop", behind))
     st = LiveLoopState()
+    st.stopped_at = _last_stop_on_file()
     log.info("Live loop process started (pid %d, poll %ss, fast %ss)", os.getpid(), st.interval, st.fast_interval)
     ticks = 0
     prev = None
+    next_code_check = 0.0
+    said = ""
     while max_ticks is None or ticks < max_ticks:
         now = clock()
+        if ticks == 0:
+            st.last_request_at = _request_of_the_last_process(now)
         try:
             live_loop_step(st, now)
         except Exception as e:  # noqa: BLE001 - the loop must outlive any one tick
@@ -2293,10 +2347,39 @@ def run_live_loop(*, sleep=time.sleep, clock=time.time, max_ticks: int | None = 
             except Exception as e:  # noqa: BLE001
                 log.warning("live loop status not written: %s", e)
             prev = snap
+        if now >= next_code_check:
+            next_code_check = now + service_code.CHECK_EVERY_S
+            try:
+                behind = code_behind()
+            except Exception as e:  # noqa: BLE001 - a check of the code never stops the loop
+                log.warning("live loop could not check its code against the disk: %s", e)
+                behind = []
+            state = ""
+            if behind and not restarts():
+                state = "by_hand"
+            elif behind and st.active:
+                state = "busy"
+            elif behind:
+                try:
+                    state = ending(behind)
+                except Exception as e:  # noqa: BLE001 - nor does the question of ending
+                    log.warning("live loop could not decide whether to end for new code: %s", e)
+                    state = "busy"
+                if state == service_code.END:
+                    log.info("Live loop ending to be started again on the code on disk (changed since it "
+                             "started: %s)", service_code.named(behind))
+                    return st
+            level = service_code.said_how(state) if state else None
+            if state != said and level is not None:
+                # one line per state that lasts, not one a minute
+                log.log(level, "Live loop runs code older than the disk (%s): %s", service_code.named(behind), {
+                    "by_hand": "not started by launchd, restart it by hand",
+                    "busy": "it ends at the first minute with no match in hand",
+                }.get(state) or service_code.why_it_stays("live-loop", state))
+            said = state
         ticks += 1
         sleep(1)
     return st
-
 
 
 def main():

@@ -758,3 +758,32 @@ def _no_real_notifications(monkeypatch):
     monkeypatch.setattr(_n, "_notify_telegram", _trip)
     monkeypatch.setattr(_n, "_notify_macos", _trip)
     yield originals  # a test of the transports themselves requests this fixture
+
+
+@pytest.fixture(autouse=True)
+def _service_code_state_isolated(tmp_path, monkeypatch):
+    """What a long-running process says about its code is a file under
+    data/monitoring; a test that drives a service's loop writes it in tmp.
+
+    The door a dashboard shuts before it ends is a module flag: a test that
+    drives the ending with a stub in place of the exit would leave it shut and
+    every later request in the run answered 503. And "does the code on disk
+    import" starts an interpreter that imports everything the test process has
+    loaded: a test that means to ask it says so (``imports=``)."""
+    from scripts.utils import service_code as _svc
+
+    monkeypatch.setattr(_svc, "STATE_DIR", tmp_path / "service_code")
+    monkeypatch.setattr(_svc, "_closing", False)
+    monkeypatch.setattr(_svc, "_in_hand", 0)
+
+    def _no_interpreter(*_a, **_k):
+        raise AssertionError("a test started the import check of the whole process: pass imports= to ending()")
+
+    import types as _types
+
+    real = _types.SimpleNamespace(import_error=_svc.import_error, uncommitted=_svc.uncommitted)
+    monkeypatch.setattr(_svc, "import_error", _no_interpreter)
+    # nor is git asked about the repository the tests run in: its answer is
+    # whatever somebody has not committed today
+    monkeypatch.setattr(_svc, "uncommitted", lambda files, root=None: [])
+    yield real    # a test of the two checks themselves asks for this fixture
