@@ -14,6 +14,7 @@ app's own route table: a page added tomorrow is checked without being listed.
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -96,27 +97,140 @@ def test_every_page_links_an_icon_that_exists():
 # A script that parses can still call a function nobody defined
 # ---------------------------------------------------------------------------
 
-def _function_source(script: str, name: str) -> str:
-    """The text of one top-level ``function name(...) { ... }`` of a page script."""
-    start = script.index(f"function {name}(")
-    depth, i = 0, script.index("{", start)
-    in_string: str | None = None
+# What may stand before a `/` that opens a regular expression (after anything
+# else it divides). Enough for the pages' own scripts; node checks the result.
+_BEFORE_A_REGEX = set("(,=:[!&|?{};+-*%<>~^")
+_WORDS_BEFORE_A_REGEX = ("return", "typeof", "case", "throw", "delete", "void", "in", "of")
+_CLOSERS = {"{": "}", "(": ")", "[": "]"}
+
+
+def _after_string(script: str, i: int) -> int:
+    """`i` is at a quote: the index after the quote that closes it."""
+    quote, i = script[i], i + 1
+    while script[i] != quote:
+        i += 2 if script[i] == "\\" else 1
+    return i + 1
+
+
+def _after_template(script: str, i: int) -> int:
+    """`i` is at a backtick: the index after the backtick that closes it,
+    with every ``${ ... }`` inside read as code."""
+    i += 1
+    while script[i] != "`":
+        if script[i] == "\\":
+            i += 2
+        elif script.startswith("${", i):
+            i = _closing(script, i + 1) + 1
+        else:
+            i += 1
+    return i + 1
+
+
+def _after_regex(script: str, i: int) -> int:
+    """`i` is at the `/` that opens a regular expression: the index after it."""
+    i += 1
+    in_class = False
+    while in_class or script[i] != "/":
+        if script[i] == "\\":
+            i += 1
+        elif script[i] == "[":
+            in_class = True
+        elif script[i] == "]":
+            in_class = False
+        i += 1
+    return i + 1
+
+
+def _closing(script: str, i: int) -> int:
+    """`i` is at a `{`, `(` or `[`: the index of the bracket that closes it.
+
+    The first version of this counted braces and knew two kinds of quote: an
+    apostrophe in a comment or in a template literal ("the monitor's report")
+    opened a string that ran to the next apostrophe anywhere in the page, and
+    whether the function came out whole depended on how many apostrophes the
+    rest of the script happened to hold. Comments, template literals and
+    regular expressions are skipped as what they are.
+    """
+    opener, closer = script[i], _CLOSERS[script[i]]
+    depth, last = 0, ""
     while True:
         ch = script[i]
-        if in_string:
-            if ch == "\\":
-                i += 1
-            elif ch == in_string:
-                in_string = None
+        if script.startswith("//", i):
+            i = script.index("\n", i)
+        elif script.startswith("/*", i):
+            i = script.index("*/", i) + 2
         elif ch in "'\"":
-            in_string = ch
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return script[start:i + 1]
-        i += 1
+            i, last = _after_string(script, i), ch
+        elif ch == "`":
+            i, last = _after_template(script, i), ch
+        elif ch == "/" and (not last or last in _BEFORE_A_REGEX or script[:i].rstrip().endswith(_WORDS_BEFORE_A_REGEX)):
+            i, last = _after_regex(script, i), "/"
+        else:
+            if ch == opener:
+                depth += 1
+            elif ch == closer:
+                depth -= 1
+                if depth == 0:
+                    return i
+            if not ch.isspace():
+                last = ch
+            i += 1
+
+
+def _function_source(script: str, name: str) -> str:
+    """The text of one ``function name(...) { ... }`` of a page script."""
+    start = script.index(f"function {name}(")
+    parameters_end = _closing(script, script.index("(", start))
+    return script[start:_closing(script, script.index("{", parameters_end)) + 1]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: no JavaScript parser to ask")
+@pytest.mark.parametrize("page", ["/", "/betting", "/system", "/analytics", "/team/Inter"])
+def test_a_function_is_cut_out_of_a_page_whole(page, tmp_path):
+    """The tests below run single functions of a page in node. Every function a
+    page declares is cut out here and must parse by itself: a cut that stops
+    early does not, and one that runs on holds a second declaration."""
+    with W.app.test_client() as client:
+        html = client.get(page, follow_redirects=True).get_data(as_text=True)
+    script = "\n".join(block["body"] for block in _inline_scripts(html))
+    names = sorted(set(re.findall(r"^(?:async )?function (\w+)\(", script, re.M)))
+    assert len(names) >= 5, f"{page}: {names}"
+    cut = {}
+    for name in names:
+        source = _function_source(script, name)
+        cut[name] = ("async " if script[: script.index(source)].rstrip().endswith("async") else "") + source
+        # a cut that ran on into the next function would still compile
+        assert len(re.findall(r"^(?:async )?function \w+\(", source, re.M)) == 1, f"{page}: {name} runs on"
+    # one node process for the page: each function compiled by itself
+    (tmp_path / "functions.json").write_text(json.dumps(cut))
+    (tmp_path / "compile.js").write_text(
+        "const vm = require('vm');\n"
+        "const cut = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));\n"
+        "const broken = [];\n"
+        "for (const [name, source] of Object.entries(cut)) {\n"
+        "  try { new vm.Script(source); } catch (e) { broken.push(name + ': ' + e.message); }\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify(broken));\n"
+    )
+    run = subprocess.run([NODE, str(tmp_path / "compile.js"), str(tmp_path / "functions.json")],
+                         capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    assert json.loads(run.stdout) == [], f"{page}: not cut out whole"
+
+
+def test_the_cutter_reads_comments_templates_and_regular_expressions_as_what_they_are():
+    script = (
+        "function first(a = {}, b = ')') {\n"
+        "  // the monitor's report: one apostrophe, and a brace }\n"
+        "  /* another { one */\n"
+        "  const text = `it's ${a.map((x) => `{${x}}`).join('}')} here`;\n"
+        "  return text.replace(/[&<>\"'}]/g, (c) => ({ '&': '&amp;' }[c])) / 2;\n"
+        "}\n"
+        "function second() { return '}'; }\n"
+    )
+    first = _function_source(script, "first")
+    assert first.startswith("function first(") and first.endswith("/ 2;\n}")
+    assert _function_source(script, "second") == "function second() { return '}'; }"
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
@@ -125,8 +239,6 @@ def test_the_betting_pages_market_table_renders_what_the_engine_holds(tmp_path):
     `escapeHtml` the page never defined, so the first load would have thrown
     and drawn nothing. The renderer is run here, on the payload the app
     builds, with a line of text only an escape keeps out of the markup."""
-    import json
-
     rules = W._market_rules_view(state={"incumbents": {
         "ou_over_1_5": {"real_stakes": False, "real_stakes_reason": "paper: <b>no price history</b>"},
         "ou_over_2_5": {"real_stakes": True, "real_stakes_reason": "beats the market out of fold"}}})
@@ -157,10 +269,65 @@ def test_the_betting_pages_market_table_renders_what_the_engine_holds(tmp_path):
     assert ">OFF<" in rows["DC"] and "pts" not in rows["DC"] and "PAPER" not in rows["DC"]
 
 
+@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
+def test_the_analytics_market_table_is_the_ledgers_record_and_adds_up_to_its_total(tmp_path):
+    """The table read a report file a post-run job wrote from a snapshot of the
+    journal, won and lost bets only: "188 settled / EUR 2296 staked" under tiles
+    that said 191 and EUR 2359. It is the ledger's own grouping now, run here in
+    node on a journal with a push, a void and a market name only an escape
+    keeps out of the markup."""
+    from scripts.betting import ledger
+
+    bets = [
+        {"market": "O/U 1.5", "status": "won", "stake": 10.0, "profit": 4.0},
+        {"market": "O/U 1.5", "status": "lost", "stake": 10.0, "profit": -10.0},
+        {"market": "O/U 1.5", "status": "push", "stake": 10.0, "profit": 0.0},
+        {"market": "O/U 2.5", "status": "won", "stake": 20.0, "profit": 21.0},
+        {"market": "<i>1X2</i>", "status": "voided", "stake": 5.0, "profit": 0.0},
+    ]
+    groups = ledger._group(bets, "market")
+    staked = sum(b["stake"] for b in bets)
+    profit = sum(b["profit"] for b in bets)
+    metrics = {
+        "roi": {"by_market": groups, "all_time_n": len(bets), "all_time_staked": staked,
+                "all_time_profit": profit, "all_time_pct": round(profit / staked * 100, 2)},
+        "record": {"won": 2, "lost": 1, "push": 1, "voided": 1, "win_rate_decisive": 66.67},
+    }
+    with W.app.test_client() as client:
+        html = client.get("/analytics").get_data(as_text=True)
+    script = "\n".join(block["body"] for block in _inline_scripts(html))
+    assert "roi_report" not in script and "renderROIReport" not in script
+    program = "\n".join([
+        "const el = { innerHTML: '', style: {} };",
+        "const document = { getElementById: () => el };",
+        _function_source(script, "esc"),
+        _function_source(script, "renderMarketTable"),
+        f"renderMarketTable({json.dumps(metrics)});",
+        "process.stdout.write(el.innerHTML);",
+    ])
+    path = tmp_path / "market_table.js"
+    path.write_text(program)
+    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    rows = [[re.sub(r"<[^>]+>", "", cell).strip() for cell in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)]
+            for row in re.findall(r"<tr[^>]*>(.*?)</tr>", run.stdout, re.S)]
+    rows = [row for row in rows if row]
+    by_name = {row[0]: row[1:] for row in rows}
+    # the market with the most bets first, the total last
+    assert [row[0] for row in rows] == ["O/U 1.5", "&lt;i&gt;1X2&lt;/i&gt;", "O/U 2.5", "TOTAL"]
+    assert "<i>1X2</i>" not in run.stdout
+    assert by_name["O/U 1.5"] == ["3", "1", "1", "1", "50%", "\u20ac30", "-\u20ac6.00", "-20.0%"]
+    assert by_name["O/U 2.5"] == ["1", "1", "0", "", "100%", "\u20ac20", "+\u20ac21.00", "+105.0%"]
+    # a voided bet is a bet with no win rate, not a lost one
+    assert by_name["&lt;i&gt;1X2&lt;/i&gt;"] == ["1", "0", "0", "1", "", "\u20ac5", "+\u20ac0.00", "+0.0%"]
+    assert by_name["TOTAL"] == ["5", "2", "1", "2", "67%", "\u20ac55", "+\u20ac15.00", "+27.3%"]
+    # the rows add up to the total the tiles show
+    assert sum(int(by_name[name][0]) for name in by_name if name != "TOTAL") == int(by_name["TOTAL"][0])
+    assert "5 settled / \u20ac55 staked" in run.stdout
+
+
 def _system_payload(tmp_path, monkeypatch, *, gate=None, monitor=None, state=None):
     """/api/system with the three files it reports on redirected to tmp_path."""
-    import json
-
     from scripts.pipeline import pipeline_state
 
     betting, monitoring = tmp_path / "betting", tmp_path / "monitoring"
@@ -252,8 +419,6 @@ def test_no_second_dashboard_file_is_written_or_read():
 def test_the_system_pages_health_card_draws_what_the_gate_and_the_monitor_said(tmp_path, gate, monitor, said, not_said):
     """The card is run in node on the payload: `node --check` does not see a
     call to a helper the page never defined."""
-    import json
-
     with W.app.test_client() as client:
         html = client.get("/system").get_data(as_text=True)
     script = "\n".join(block["body"] for block in _inline_scripts(html))
@@ -347,7 +512,6 @@ def test_a_match_clock_that_cannot_be_read_is_not_an_empty_week(monkeypatch):
 def test_the_odds_age_on_the_system_page_is_the_validators_rule(tmp_path, monkeypatch):
     """A file priced from the free source is aged by when the source was last
     asked. The page had a 4h clock of its own: "1 source stale" every keyless day."""
-    import json
     import os
     from datetime import UTC, datetime, timedelta
 

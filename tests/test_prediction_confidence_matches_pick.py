@@ -99,6 +99,63 @@ def test_no_running_correction_waits_behind_a_switch():
         assert "correction_layer" not in source and "CorrectionLayer" not in source, path
 
 
+def test_no_lesson_waits_in_shadow():
+    """A "lessons" system stood beside the correction layer: after every run a
+    writer turned the settled predictions and the betting record into typed
+    corrections (a team's xG moved by its mean error, a confidence band's top
+    probability shifted by half its miss, every 1X2 probability pulled toward
+    one third because the 1X2 BETS had lost money), and the engine applied
+    them "in shadow": never served since April, computed at every run, two
+    fields on every prediction row and a rewrite of lessons.json to count the
+    applications. The two on file on 2026-12-05 were the market kind, from 23
+    and 5 bets, with 19 of 20 applications used and none graded. Nothing could
+    promote one, and a correction laid over the served number is the design
+    the correction layer was measured on (worse at every setting) and the
+    rules above already refuse: a signal goes into the model's frame and
+    through its gate. Deleted with what fed it and what it fed."""
+    for module in ("scripts.pipeline.lesson_writer", "scripts.pipeline.learning_loop"):
+        assert importlib.util.find_spec(module) is None, module
+    engine = (ROOT / "scripts" / "prediction" / "ensemble_prediction_engine.py").read_text()
+    for name in ("_apply_lessons", "_load_lessons", "lessons_applied", "lessons_shadow", "lessons.json"):
+        assert name not in engine, f"the engine names {name} again"
+
+    from scripts.analysis.feedback_analyzer import ARCHIVED_FIELDS
+
+    assert not [field for field in ARCHIVED_FIELDS if "lesson" in field]
+    pipeline = (ROOT / "scripts" / "pipeline" / "run_full_pipeline.py").read_text()
+    assert "learning_loop" not in pipeline and "lesson" not in pipeline
+
+
+def test_no_stake_multiplier_is_typed_from_three_bets_and_no_report_recounts_the_journal():
+    """The same job wrote three more files after every run. A stake multiplier
+    per market from as few as three bets (BTTS x0.5 on 5, O/U 3.5 x0.5 on 4):
+    its reader in the betting engine was a function nobody called. A "drift
+    report": a two-sample test of the last two seasons against the twenty
+    before on every numeric column, 624 of 942 "drifted" at every run and red
+    on the system page above 50. And a second count of the journal for the
+    analytics page (won and lost only: 188 settled beside the ledger's 191)."""
+    betting = (ROOT / "scripts" / "betting" / "betting_unified.py").read_text()
+    assert "market_adjustments" not in betting and "market_multipliers" not in betting
+    app = (ROOT / "web" / "app.py").read_text()
+    for name in ("market_adjustments", "drift_report", "prediction_audit", "roi_report", "lessons.json"):
+        assert name not in app, f"web/app.py reads {name} again"
+    for page in ("system.html", "analytics.html"):
+        template = (ROOT / "web" / "templates" / page).read_text()
+        assert "drift_report" not in template and "roi_report" not in template, page
+
+
+def test_one_path_releases_a_model():
+    """`run_full_pipeline.py --challenger` retrained the xG and 1X2 models and
+    copied them over the served ones when a "high-confidence accuracy" beat
+    the one in `extended_model_metadata.json` by half a point. No trainer has
+    written that file since the rebuild, so the incumbent's number was 0 and
+    any candidate won by its whole accuracy: a release with no gate, one flag
+    away. The weekly retrain's gates are the only way a model is replaced."""
+    assert importlib.util.find_spec("scripts.models.model_challenger") is None
+    pipeline = (ROOT / "scripts" / "pipeline" / "run_full_pipeline.py").read_text()
+    assert "challenger" not in pipeline
+
+
 def test_the_engine_tries_no_blend_that_nothing_trains():
     """Every start of the engine tried to load `meta_learner.pkl` and warned
     that it was not there: no trainer in the tree writes it, and the blend it

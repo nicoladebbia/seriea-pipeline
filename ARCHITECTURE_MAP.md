@@ -873,16 +873,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **To add a check:** write `check_<name>() -> {"status": ..., "detail": ...}`, register it in the dict at the top of `run_health_check`, and add its line to the issue wiring below that dict. `tests/test_health_report.py` reads the registered checks from the source and fails for any whose WARNING / ERROR / UNKNOWN leaves the report HEALTHY (three checks were registered and never read; sub-checks go through `_sub_check_issues`). `check_predictions_graded` asks whether an archived prediction whose match should have been played has a grade (CRITICAL when the grader cannot use the match table). Predictions against prices is NOT asked here: `scripts/utils/data_validator._check_cross_coverage` owns it.
 - **Quality signals:** Well-structured with 13+ validation functions, clear exit codes (0/1/2), supports --json CLI output, designed for CI integration. Has docstring and helpful file-age formatting. Thresholds are configurable constants (MAX_FEATURES_AGE_DAYS, etc). No external API calls—fast by design.
 
-#### 🟢 `scripts/pipeline/learning_loop.py` — grade B · keep
-- **Does:** Post-matchday parallel analysis orchestrator: runs 3 concurrent agents (Prediction Auditor, Drift Detector, ROI Analyzer) that audit predictions, detect feature drift, and compute betting ROI.
-- **Talks to:** Imported by: run_full_pipeline.py. Imports: config/settings.py, scripts/analysis/feedback_analyzer.py, scripts/pipeline/lesson_writer.py. Writes to data/feedback/ (JSON feedback files).
-- **Quality signals:** Uses ThreadPoolExecutor for parallel analysis; handles numpy serialization with custom JSONEncoder. Has _NumpySafeEncoder class, logging, file-based agent communication pattern. ~100+ LOC with 4 public functions. Lacks type hints in function signatures.
-
-#### 🟢 `scripts/pipeline/lesson_writer.py` — grade B · keep
-- **Does:** Converts post-match analysis feedback (from learning_loop.py) into persistent lesson records: xG bias corrections, confidence recalibration, market penalties with auto-expiry and effectiveness tracking.
-- **Talks to:** Imported by: learning_loop.py. Imports: config/settings.py. Reads/writes data/feedback/lessons.json.
-- **Quality signals:** Well-scoped with 8 functions defining lesson generation and effectiveness tracking. Clear safety constants (MAX_XG_ADJUST, MAX_CONFIDENCE_SHIFT, DEFAULT_EXPIRY). Has basic logging. ~250 LOC. Lacks type hints. Good separation of concerns with _load_lessons, _save_lessons helpers.
-
 #### 🟢 `scripts/pipeline/monitor.py` — grade A · keep
 - **Does:** Automated health monitor runs every 30 min via launchd: extends health_check with API key validation, pipeline staleness, pending bet detection, and writes status to disk + macOS notifications.
 - **Talks to:** Not imported by others (runs as daemon); imports: config/settings.py, scripts/pipeline/health_check.py (run_health_check), scripts/utils/json_utils.py. Calls health_check and validates API keys (Odds, Gemini, Groq, Perplexity).
@@ -944,11 +934,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **To change which markets the simulator serves, edit `MARKET_LABELS` / `NOT_SERVED` here.** The tier gate is `SKILL_GATE` / `N_GATE`, also read by `scripts/betting/inplay.py`.
 - **Quality signals:** `tests/test_goal_process.py`, `tests/test_inplay.py`. The module docstring is out of date: it describes Sofascore incidents (the parquet now holds ESPN rows) and says there is no red-card effect, which the profile has since gained. Serie A only: another league gets no rows.
 
-#### 🟢 `scripts/models/model_challenger.py` — grade B · keep
-- **Does:** Periodically retrains and validates candidate models against production via walk-forward CV, performing atomic swap with backup only if challenger beats current metrics by >= 0.5pp on multiple gates.
-- **Talks to:** Imported by: run_full_pipeline.py (live). Imports: config.settings, scripts.prediction.ensemble_prediction_engine, scripts.models.train_unified.
-- **Quality signals:** 100 lines shown (file truncated). Implements model validation gates (xG-Poisson HC accuracy +0.5pp, classifier HC accuracy +0.5pp, no NaN checks), atomic swap with backup, smoke test integration, challenger_log.json tracking (last 50 entries). Missing: complete implementation not shown.
-
 #### 🔧 `scripts/models/optimize_unified.py` — grade B · keep
 - **Does:** Consolidated optimization harness for ensemble weights, model hyperparameters (Optuna), betting parameters, features, and all-markets models with options for quick/full runs.
 - **Talks to:** Imported by: tests/test_integration.py (one_shot_script). Imports: config.settings, ml.poisson, ml modules.
@@ -1000,7 +985,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/models/train_unified.py` — grade A · keep
 - **Does:** Unified training framework supporting 7 modes (hybrid, classifier_only, xg_only, fast, with_odds, deep, optimized) with dynamic feature discovery, walk-forward CV, and Optuna hyperparameter tuning.
-- **Talks to:** Imported by: model_challenger (live), tests/test_integration.py. Imports: config.settings, features.build, ml.config, ml.data, ml.feature_selection, ml.poisson, models.deep_learning.
+- **Talks to:** Run by `weekly_retrain` and the scheduler as a subprocess (xG regressors); imported by tests/test_integration.py. Imports: config.settings, features.build, ml.config, ml.data, ml.feature_selection, ml.poisson, models.deep_learning.
 - **Quality signals:** 100 lines shown (file much larger). TrainConfig dataclass with 30+ parameters, supports 7 distinct training modes, integration with deep learning models, CatBoost-specific tuning parameters (iterations 1500-2000, learning rates 0.02-0.03, L2 regularization), feature selection with NaN thresholding, correlation pruning. Used by model_challenger for validation logic.
 
 #### 🔧 `scripts/models/train_walkforward.py` — grade A · keep

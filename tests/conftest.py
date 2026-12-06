@@ -75,7 +75,7 @@ STATE_SCOPE: tuple[tuple[str, int | None], ...] = (
     ("data/external", 1),
     ("data/bankroll", 0),  # state.json, the legacy snapshot the ledger still rewrites
     ("data/pipeline", 0),  # t30_ticket_state.json
-    ("data/feedback", 0),  # lessons, factor adjustments, optimised weights
+    ("data/feedback", 0),  # analysis.json, the grader's report
     ("data/calibration", 0),
     ("logs", None),
 )

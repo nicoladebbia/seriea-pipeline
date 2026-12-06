@@ -1264,7 +1264,6 @@ function renderModelFeedback(data) {
   // deployment_state is now a dict of per-league states: {serie_a: {...}, premier_league: {...}}
   const dsRaw = data.deployment_state || {};
   const fl = data.feedback_loop || {};
-  const drift = data.drift_report || {};
 
   // Support both old format (single object) and new format (per-league dict)
   const leagues = dsRaw.metrics ? {'universal': dsRaw} : dsRaw;
@@ -1323,7 +1322,6 @@ function renderModelFeedback(data) {
   const m = ds.metrics || {};
   const ec = ds.ensemble_config || {};
 
-  // Continue with existing feedback/drift rendering below using first league's data
   html += `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:var(--space-3);margin-bottom:var(--space-4);margin-top:var(--space-4);">
     <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
       <div style="font-size:10px;color:var(--text-tertiary);text-transform:uppercase;">Version</div>
@@ -1361,19 +1359,6 @@ function renderModelFeedback(data) {
           <div style="font-size:10px;color:var(--text-tertiary);">Reliability</div>
           <div style="font-size:13px;font-weight:600;color:var(--text-primary);margin-top:4px;">${ov.reliability || '--'}</div>
         </div>
-      </div>
-    </div>`;
-  }
-
-  // Feature drift summary
-  if (drift.feature_drift) {
-    const drifted = Object.values(drift.feature_drift).filter(f => f.drifted).length;
-    const total = drift.total_features_checked || Object.keys(drift.feature_drift).length;
-    html += `<div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-      <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Feature Drift</div>
-      <div style="font-size:11px;color:var(--text-secondary);">
-        <span style="font-family:var(--font-mono);font-weight:600;color:${drifted > 50 ? 'var(--red)' : drifted > 20 ? 'var(--amber)' : 'var(--green)'};">${drifted}</span>
-        / ${total} features drifted
       </div>
     </div>`;
   }

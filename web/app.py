@@ -4429,8 +4429,6 @@ def api_analytics():
         # clv_history.json retires in Phase 3; per-bet CLV lives in metrics["clv"]
         "clv": _load_json(BETTING_DIR / "clv_history.json", default={}),
         "feedback": _load_json(FEEDBACK_DIR / "analysis.json", default={}),
-        # Per-market ROI breakdown
-        "roi_report": _load_json(FEEDBACK_DIR / "roi_report.json", default={}),
         # Backtest baselines (per-season)
         "backtests": {
             "2023-2024": _load_json(DATA_DIR / "models" / "markets" / "backtest_2023-2024.json", default={}),
@@ -4479,7 +4477,7 @@ def api_analytics_export():
 
 
 # ---------------------------------------------------------------------------
-# API: System Health - pipeline status, prediction tracking, feature drift
+# API: System Health - pipeline status, prediction tracking
 # ---------------------------------------------------------------------------
 
 MATCH_RECORD_FRESH_HOURS = 36  # the ingest runs with the morning and evening pipelines
@@ -4724,11 +4722,6 @@ def api_system():
         feedback_loop["xg_accuracy"] = fb_analysis.get("xg_accuracy", {})
         feedback_loop["factor_count_accuracy"] = fb_analysis.get("factor_count_accuracy", {})
 
-    # Extra feedback data
-    drift_report = _load_json(FEEDBACK_DIR / "drift_report.json", {})
-    prediction_audit = _load_json(FEEDBACK_DIR / "prediction_audit.json", {})
-    lessons = _load_json(FEEDBACK_DIR / "lessons.json", {})
-    market_adj = _load_json(FEEDBACK_DIR / "market_adjustments.json", {})
     # Load per-league deployment states (created by validate_league_deployment.py)
     deployments = {}
     for _lk in ACTIVE_LEAGUES:
@@ -4755,10 +4748,6 @@ def api_system():
         "prediction_archive": archive_list,
         "settled_bets": settled_bets,
         "feedback_loop": feedback_loop,
-        "drift_report": drift_report,
-        "prediction_audit": prediction_audit,
-        "lessons": lessons.get("lessons", []) if isinstance(lessons, dict) else [],
-        "market_adjustments": market_adj,
         "deployment_state": deployment,
         "active_leagues": _active_leagues_info(),
     })

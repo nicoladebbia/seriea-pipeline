@@ -4901,7 +4901,7 @@ Fields (41):
 
 ### `data/upcoming/predictions_archive.json`
 
-_**The forecast each match was served with at kickoff.** What Track Record, Analytics, the learning loop and the calibration check grade._
+_**The forecast each match was served with at kickoff.** What Track Record, Analytics and the calibration check grade._
 
 - **Writer:** `scripts/analysis/feedback_analyzer.archive_predictions`, called by the prediction engine right after it writes `predictions.json` (`ensemble_prediction_engine._archive_for_the_grader`): the one place every writer goes through (full run, incremental refresh, `predictions_follow_the_frame`, the T-30 run, the weekly retrain's refresh).
 - **Key:** `"{match}_{date}"`. One row per match: a fixture whose date moved keeps one row (the grader joins within three days, two rows would be graded twice).
@@ -5248,7 +5248,7 @@ it mixes two leagues and the models replaced on 2026-12-05.
 110 rows (March to December 2026) of the 1X2 pick scored against `results.json` by the settlement job's old step 2c.
 Its writer, `scripts/betting/prediction_tracker.py`, is deleted: it saw only the finals of days with a journaled bet,
 its O/U columns were null, and nothing read the file. Predictions are graded by `feedback_analyzer` against the whole
-match table (Track Record, Analytics, the learning loop). Do not read this file for accuracy.
+match table (Track Record, Analytics). Do not read this file for accuracy.
 
 ### `data/betting/pnl_history.json`
 
@@ -5646,12 +5646,8 @@ These dirs contain many files (often one per match, day, or experiment). Summari
 
 ### `data/feedback/`
 
-- **Description:** Feedback loop outputs (drift, calibration curves)  
-- **File count:** 9  
-- **Total size:** 55.6KB  
-- **Extensions:** {'.json': 9}  
-- **Newest file:** `data/feedback/lessons.json` (3.2KB, 2026-04-16)  
-- **Schema:** dict with 2 keys: `['lessons', 'metadata']`
+- **Description:** `analysis.json`, the grader's report (`feedback_analyzer.run_feedback_analysis`: every archived prediction against its result).  
+- **Removed 2026-12-05:** `lessons.json`, `market_adjustments.json`, `prediction_audit.json`, `drift_report.json`, `roi_report.json` (the "learning loop": typed corrections nobody served, stake multipliers nobody read, a drift test that flagged two columns in three, a second count of the journal). The last copies are under `data/feedback/archive/learning_loop_removed_20261205/`.
 
 ---
 

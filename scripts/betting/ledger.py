@@ -951,7 +951,7 @@ def verify_invariants() -> dict:
             )
 
     # Legacy snapshot bankroll/state.json — not a ledger cache, but still read by
-    # web/app.py, web/advisor.py, parlay_generator, learning_loop (2026-08-28 it
+    # web/app.py, web/advisor.py, parlay_generator (2026-08-28 it
     # said 1015.35 / 1278.06 against journal 1024.17 / 1253.62 and nobody noticed).
     if STATE_JSON_PATH.exists():
         try:

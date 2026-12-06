@@ -29,8 +29,7 @@ this list and the code disagree.
 24    Bet candidates (morning / evening); the commit is the T-30 run's
 25    Parlays, then CLV tracking
 28    Results, auto-settle and CLV
-29    Feedback analysis, then the learning loop
-31    Model challenger
+29    Feedback analysis (the grader's report)
 
 The T-30 run (`run_pre_kickoff`) has five steps of its own, numbered 1 to 5.
 
@@ -1641,7 +1640,7 @@ def _run_parallel_data_collection(quick: bool = False):
 _pipeline_lock_fd = None
 
 def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: bool = False,
-                 no_parallel: bool = False, run_challenger: bool = False,
+                 no_parallel: bool = False,
                  leagues: list = None):
     """Run the complete betting pipeline."""
     global _pipeline_lock_fd
@@ -2382,42 +2381,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         log.warning(f"Feedback analysis error: {e}")
 
     # =========================================================================
-    # Step 29b: Learning Loop (Parallel Analysis Agents)
-    # =========================================================================
-    step(29, "Learning Loop (Prediction Audit + Drift + ROI)")
-    try:
-        from scripts.pipeline.learning_loop import run_learning_loop
-        ll_result = run_learning_loop()
-        agents_ok = sum(1 for v in ll_result.values() if v.get("status") == "ok")
-        print(f"  Learning loop: {agents_ok}/3 agents completed successfully")
-        for agent, data in ll_result.items():
-            if data.get("status") == "ok":
-                print(f"    {agent}: {data.get('summary', 'done')}")
-            else:
-                print(f"    {agent}: {data.get('error', 'failed')}")
-    except Exception as e:
-        print(f"  Learning loop warning: {e}")
-        log.warning(f"Learning loop error: {e}")
-
-    # =========================================================================
-    # Step 31 (optional): Model Challenger
-    # =========================================================================
-    if run_challenger:
-        step(31, "Model Challenger (Retrain + Validate + Swap)")
-        try:
-            from scripts.models.model_challenger import run_model_challenger
-            ch_result = run_model_challenger()
-            decision = ch_result.get("decision", "unknown")
-            print(f"  Challenger decision: {decision}")
-            if decision == "swap":
-                print(f"  New model metrics: {ch_result.get('new_metrics', {})}")
-            elif decision == "keep":
-                print(f"  Current model still better. Reason: {ch_result.get('reason', '')}")
-        except Exception as e:
-            print(f"  Model challenger warning: {e}")
-            log.warning(f"Model challenger error: {e}")
-
-    # =========================================================================
     # Final Summary
     # =========================================================================
     elapsed = time.time() - start_time
@@ -2592,8 +2555,6 @@ def main():
                        help="Show current live monitoring status")
     parser.add_argument("--no-parallel", action="store_true",
                        help="Disable parallel data collection (debug mode)")
-    parser.add_argument("--challenger", action="store_true",
-                       help="Run model challenger after pipeline (retrain + validate + swap)")
     parser.add_argument("--incremental", action="store_true",
                        help="Incremental refresh: only new results, fresh odds if stale "
                             "(full Odds API profile only), new predictions")
@@ -2643,7 +2604,6 @@ def main():
             quick=args.quick, bankroll=args.bankroll,
             snapshot_only=args.snapshot_only,
             no_parallel=args.no_parallel,
-            run_challenger=args.challenger,
             leagues=leagues,
         )
 

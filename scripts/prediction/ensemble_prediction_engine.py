@@ -2196,10 +2196,6 @@ class EnsemblePredictor:
         self.feature_builder = FeatureBuilder(league=league)
         self.formation_db = None
 
-        # Lessons system (loaded lazily via _load_lessons)
-        self._lessons_data = None
-        self._lessons_dirty = False
-
         # Phase 4: Market Intelligence
         self.market_intel = None
 
@@ -2482,52 +2478,6 @@ class EnsemblePredictor:
         # the typed score -0.0019 (z -1.8, on thresholds chosen on half of those
         # seasons). A signal goes into the model's frame and through its gate.
 
-        # Lessons (shadow only, see below) are scored on the served numbers.
-        xg_details = component_probs.get("xg_details", {})
-        lesson_home_xg = xg_details.get("home_xg", 1.3)
-        lesson_away_xg = xg_details.get("away_xg", 1.1)
-
-        # Determine preliminary prediction for confidence_shift matching
-        if (
-            ensemble_probs["prob_H"] >= ensemble_probs["prob_D"]
-            and ensemble_probs["prob_H"] >= ensemble_probs["prob_A"]
-        ):
-            pre_predicted = "HOME"
-        elif ensemble_probs["prob_A"] >= ensemble_probs["prob_D"]:
-            pre_predicted = "AWAY"
-        else:
-            pre_predicted = "DRAW"
-
-        # Lessons run in SHADOW mode (2026-09-05; live-apply disabled since
-        # 2026-04-14, fa2c0ea). The adjusted probabilities are computed and
-        # RECORDED next to their base but never served — settlement grades
-        # shadow-vs-base per match (lesson_writer.update_lesson_effectiveness),
-        # building the evidence a live re-enable would need. Serving stays
-        # byte-identical to the no-lessons path.
-        lessons_applied = []
-        lessons_shadow = None
-        if self._lessons_data:
-            try:
-                _shadow_base = {k: ensemble_probs[k] for k in ("prob_H", "prob_D", "prob_A")}
-                _shadow_probs, lessons_applied = self._apply_lessons(
-                    dict(_shadow_base),
-                    home,
-                    away,
-                    pre_predicted,
-                    lesson_home_xg,
-                    lesson_away_xg,
-                    match_key=f"{match.get('date', '')}_{home}_{away}",
-                )
-                if lessons_applied:
-                    lessons_shadow = {
-                        "base": {k: round(float(v), 4) for k, v in _shadow_base.items()},
-                        "adjusted": {k: round(float(_shadow_probs[k]), 4) for k in ("prob_H", "prob_D", "prob_A")},
-                        "ids": lessons_applied,
-                    }
-            except Exception as e:
-                log.debug(f"Lesson shadow failed: {e}")
-                lessons_applied = []
-
         # Build features dict for calibration (reuse match_features if available)
         features_dict = {}
         if match_features is not None:
@@ -2594,12 +2544,6 @@ class EnsemblePredictor:
             result["ml_reasons"] = ml_explain
         if ml_drift:
             result["ml_drift"] = ml_drift
-
-        # Add lessons applied (shadow-only — see the shadow block above)
-        if lessons_applied:
-            result["lessons_applied"] = lessons_applied
-        if lessons_shadow:
-            result["lessons_shadow"] = lessons_shadow
 
         if include_components:
             result["component_predictions"] = component_probs
@@ -3353,196 +3297,6 @@ class EnsemblePredictor:
             "raw_prob_A": prob_A,
         }
 
-    def _load_lessons(self):
-        """Load lessons once at prediction batch start. Call before predict loop."""
-        self._lessons_data = None
-        self._lessons_dirty = False
-        lessons_path = DATA_DIR / "feedback" / "lessons.json"
-        if not lessons_path.exists():
-            return
-        try:
-            with open(lessons_path) as f:
-                self._lessons_data = json.load(f)
-        except Exception as e:
-            log.warning(f"Failed to load lessons data: {e}")
-            self._lessons_data = None
-
-    def _flush_lessons(self):
-        """Write accumulated applied_count changes once at batch end."""
-        if not self._lessons_dirty or not self._lessons_data:
-            return
-        lessons_path = DATA_DIR / "feedback" / "lessons.json"
-        try:
-            atomic_write_json(lessons_path, self._lessons_data, indent=2)
-        except Exception as e:
-            log.error(f"Failed to flush lessons data: {e}")
-        self._lessons_dirty = False
-
-    def _apply_lessons(
-        self,
-        probs: Dict,
-        home: str,
-        away: str,
-        predicted: str,
-        home_xg: float = 1.3,
-        away_xg: float = 1.1,
-        match_key: str = "",
-    ) -> tuple:
-        """Apply persistent lessons to adjust probabilities.
-
-        Uses Poisson model for xG bias corrections (not magic linear numbers).
-        confidence_shift modifies the dominant outcome's probability.
-        market_penalty reduces market-side probability weight.
-
-        Returns (adjusted_probs, list_of_applied_lesson_ids).
-        """
-        if not self._lessons_data:
-            return probs, []
-
-        applied_ids = []
-        adj_home_xg = home_xg
-        adj_away_xg = away_xg
-        prob_H = probs["prob_H"]
-        prob_D = probs["prob_D"]
-        prob_A = probs["prob_A"]
-
-        for lesson in self._lessons_data.get("lessons", []):
-            if not lesson.get("active", True):
-                continue
-            if lesson.get("applied_count", 0) >= lesson.get("expires_after_n", 20):
-                continue
-
-            scope = lesson.get("scope", {})
-            correction = lesson.get("correction", {})
-            ltype = lesson.get("type", "")
-            confidence = lesson.get("confidence", 0.5)
-
-            matched_lesson = False
-
-            if ltype == "xg_bias":
-                team = scope.get("team", "")
-                venue = scope.get("venue")  # None = both, "home"/"away" = specific
-                if team == home and venue in (None, "home"):
-                    adj = correction.get("team_xg_adjust", 0) * confidence
-                    adj_home_xg += adj
-                    matched_lesson = True
-                elif team == away and venue in (None, "away"):
-                    adj = correction.get("team_xg_adjust", 0) * confidence
-                    adj_away_xg += adj
-                    matched_lesson = True
-
-            elif ltype == "confidence_shift":
-                level = scope.get("confidence_level", "")
-                # Determine current confidence level from max prob
-                max_p = max(prob_H, prob_D, prob_A)
-                current_level = "LOW"
-                if max_p >= 0.58:
-                    current_level = "VERY HIGH"
-                elif max_p >= 0.48:
-                    current_level = "HIGH"
-                elif max_p >= 0.40:
-                    current_level = "MEDIUM-HIGH"
-                elif max_p >= 0.33:
-                    current_level = "MEDIUM"
-
-                if level == current_level:
-                    shift = correction.get("confidence_adjust", 0) * confidence
-                    # Shift sign follows (hit_rate - expected)/2 from the
-                    # writer: positive = band UNDERSTATES its hit rate, boost
-                    # the dominant prob; negative = band overclaims, shrink.
-                    if predicted == "HOME":
-                        prob_H += shift
-                    elif predicted == "AWAY":
-                        prob_A += shift
-                    else:
-                        prob_D += shift
-                    matched_lesson = True
-
-            elif ltype == "market_penalty":
-                # Reduce confidence of market-aligned predictions for this market type
-                # Applied as a dampening toward uniform (33/33/33)
-                penalty = correction.get("confidence_reduce", 0) * confidence
-                if penalty > 0:
-                    uniform = 1.0 / 3.0
-                    prob_H = prob_H * (1 - penalty) + uniform * penalty
-                    prob_D = prob_D * (1 - penalty) + uniform * penalty
-                    prob_A = prob_A * (1 - penalty) + uniform * penalty
-                    matched_lesson = True
-
-            elif ltype == "method_boost":
-                method = scope.get("method", "")
-                matched_lesson = bool(method)
-
-            if matched_lesson:
-                applied_ids.append(lesson["id"])
-                # applied_count counts DISTINCT MATCHES. The pipeline
-                # re-predicts the same fixtures 2-3x/day; counting raw calls
-                # burned a "20 match" expiry in about a week of regenerations.
-                seen = lesson.setdefault("applied_matches", [])
-                if not match_key or match_key not in seen:
-                    if match_key:
-                        seen.append(match_key)
-                        del seen[:-80]
-                    lesson["applied_count"] = lesson.get("applied_count", 0) + 1
-                    self._lessons_dirty = True
-
-        # If xG was adjusted, recompute probabilities through Poisson
-        if adj_home_xg != home_xg or adj_away_xg != away_xg:
-            adj_home_xg = max(0.2, adj_home_xg)
-            adj_away_xg = max(0.2, adj_away_xg)
-            poisson_probs = self._poisson_win_prob(adj_home_xg, adj_away_xg)
-            # Blend: 70% Poisson-corrected, 30% original (don't fully override ensemble)
-            blend = 0.7
-            prob_H = prob_H * (1 - blend) + poisson_probs["H"] * blend
-            prob_D = prob_D * (1 - blend) + poisson_probs["D"] * blend
-            prob_A = prob_A * (1 - blend) + poisson_probs["A"] * blend
-
-        # Normalize
-        if applied_ids:
-            prob_H = max(0.05, prob_H)
-            prob_D = max(0.05, prob_D)
-            prob_A = max(0.05, prob_A)
-            total = prob_H + prob_D + prob_A
-            probs = {
-                "prob_H": prob_H / total,
-                "prob_D": prob_D / total,
-                "prob_A": prob_A / total,
-                # Preserve raw_prob_* through lessons — betting uses these
-                "raw_prob_H": probs.get("raw_prob_H", prob_H / total),
-                "raw_prob_D": probs.get("raw_prob_D", prob_D / total),
-                "raw_prob_A": probs.get("raw_prob_A", prob_A / total),
-            }
-
-        return probs, applied_ids
-
-    @staticmethod
-    def _poisson_win_prob(home_xg: float, away_xg: float, max_goals: int = 10) -> Dict:
-        """Poisson win probability from xG (lightweight version for lesson corrections).
-
-        Applies the same draw inflation as XGPredictor._poisson_win_prob (1.55, 0.20)
-        to keep lesson-corrected probabilities consistent with the main pipeline.
-        """
-        home_xg = max(0.2, min(4.5, home_xg))
-        away_xg = max(0.2, min(4.5, away_xg))
-        h_pmf = [poisson.pmf(g, home_xg) for g in range(max_goals)]
-        a_pmf = [poisson.pmf(g, away_xg) for g in range(max_goals)]
-        pH = pD = pA = 0.0
-        for hg in range(max_goals):
-            for ag in range(max_goals):
-                p = h_pmf[hg] * a_pmf[ag]
-                if hg > ag:
-                    pH += p
-                elif hg == ag:
-                    pD += p
-                else:
-                    pA += p
-        # Draw inflation: same calibrated params as XGPredictor (1.55, 0.20)
-        xg_gap = abs(home_xg - away_xg)
-        draw_inflate = max(0.90, min(1.55, 1.55 - 0.20 * xg_gap))
-        pD *= draw_inflate
-        t = pH + pD + pA
-        return {"H": pH / t, "D": pD / t, "A": pA / t}
-
 
 # =============================================================================
 # MAIN PREDICTION PIPELINE
@@ -3726,9 +3480,6 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
     log.info("\n[5/5] Generating ensemble predictions...")
     predictions = []
 
-    # Load lessons once for the entire batch (fix: no per-match file I/O)
-    ensemble._load_lessons()
-
     for match in matches:
         match_name = match.get("match", f"{match.get('home_team', '?')} vs {match.get('away_team', '?')}")
 
@@ -3847,9 +3598,6 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
         # is predicted_outcome with its probabilities.
 
         predictions.append(pred)
-
-    # Flush accumulated lesson applied_count changes (one write, not per-match)
-    ensemble._flush_lessons()
 
     # Sort by confidence
     confidence_order = {"VERY HIGH": 0, "HIGH": 1, "MEDIUM-HIGH": 2, "MEDIUM": 3, "LOW": 4}

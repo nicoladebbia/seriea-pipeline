@@ -88,11 +88,6 @@
   }
   @media (max-width:1024px) { .perf-grid-2 { grid-template-columns:1fr; } }
 
-  /* Three-column grid (2 + side) */
-  .perf-grid-2-1 {
-    display:grid; grid-template-columns:2fr 1fr; gap:var(--space-4);
-  }
-  @media (max-width:1024px) { .perf-grid-2-1 { grid-template-columns:1fr; } }
 
   /* Inline stat rows inside sections */
   .perf-inline-stats {
@@ -157,22 +152,6 @@
   .perf-metric-row__value {
     width:50px; text-align:right; font-size:10px; color:var(--text-tertiary);
     font-family:var(--font-mono);
-  }
-  .perf-kv-row {
-    display:flex; align-items:center; justify-content:space-between;
-    font-size:11px; padding:4px 0;
-  }
-
-  /* Streaks grid */
-  .perf-streaks-grid {
-    display:grid; grid-template-columns:repeat(2,1fr); gap:var(--space-3);
-  }
-  .perf-streak-card {
-    background:var(--bg-primary); border-radius:var(--radius-sm); padding:var(--space-3);
-  }
-  .perf-streak-card__label { font-size:10px; color:var(--text-tertiary); }
-  .perf-streak-card__value {
-    font-size:18px; font-weight:700; font-family:var(--font-mono); margin-top:2px;
   }
 
   /* Empty state */
@@ -359,6 +338,11 @@ function destroyCharts() {
     chart.destroy();
   }
   chartInstances = {};
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 function statCard(label, value, sub, color) {
@@ -684,122 +668,79 @@ function renderHistory(timeline, clvBets) {
 }
 
 /* --- ROI Report --- */
-function renderROIReport(roi) {
-  if (!roi || !roi.by_market || !Object.keys(roi.by_market).length) return;
+/* The journal's settled bets by market: the same rows the tiles at the top
+   add up (ledger.get_metrics -> roi.by_market). A second count read from a
+   report file stood here until 2026-12-05 (188 settled beside the header's
+   191: it left out pushes and voids), with a "Kelly Quality" tile that could
+   only say Clean and a CLV count that disagreed with the CLV card below. */
+function renderMarketTable(metrics) {
+  const roi = (metrics || {}).roi || {};
+  const record = (metrics || {}).record || {};
+  const rows = Object.entries(roi.by_market || {});
   const el = document.getElementById('roi-section');
+  if (!rows.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
 
-  const markets = Object.entries(roi.by_market).sort((a, b) => (b[1].roi_pct || 0) - (a[1].roi_pct || 0));
-  const streaks = roi.streaks || {};
-  const kelly = roi.kelly_effectiveness || {};
-  const clvA = roi.clv_analysis || {};
+  // the markets with the most bets first: a row of one bet says nothing
+  rows.sort((a, b) => (b[1].n || 0) - (a[1].n || 0) || a[0].localeCompare(b[0]));
+  const eur = (v) => `${v >= 0 ? '+' : '-'}€${Math.abs(v).toFixed(2)}`;
+  const tone = (v) => v > 0 ? 'var(--green)' : v < 0 ? 'var(--red)' : 'var(--text-tertiary)';
+  const winRate = (g) => {
+    const decided = (g.won || 0) + (g.lost || 0);
+    return decided ? `${Math.round((g.won || 0) / decided * 100)}%` : '';
+  };
+  const other = (g) => (g.push || 0) + (g.voided || 0);
 
-  el.innerHTML = `<div class="perf-grid-2-1" style="margin-bottom:var(--space-4);">
-    <!-- Market ROI Table -->
-    <details class="pipe-section" open>
-      <summary>
-        <div style="display:flex;align-items:center;gap:var(--space-2);">
-          <span class="pipe-section__title">ROI by Market</span>
-          <span style="font-size:10px;color:var(--text-tertiary);">${roi.total_settled || 0} settled / \u20ac${(roi.total_staked || 0).toFixed(0)} staked</span>
-        </div>
-      </summary>
-      <div class="pipe-section__body">
-        <div style="overflow-x:auto;">
-          <table class="ds-data-table">
-            <thead>
-              <tr>
-                <th>Market</th>
-                <th style="text-align:right;">Bets</th>
-                <th style="text-align:right;">Won</th>
-                <th style="text-align:right;">Win Rate</th>
-                <th style="text-align:right;">Staked</th>
-                <th style="text-align:right;">Profit</th>
-                <th style="text-align:right;">ROI</th>
-                <th>Performance</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${markets.map(([name, m]) => {
-                const roiPct = m.roi_pct || 0;
-                const roiColor = roiPct > 0 ? 'var(--green)' : roiPct < 0 ? 'var(--red)' : 'var(--text-tertiary)';
-                const profitColor = (m.profit || 0) >= 0 ? 'var(--green)' : 'var(--red)';
-                const wrColor = (m.win_rate || 0) >= 0.5 ? 'var(--green)' : (m.win_rate || 0) >= 0.35 ? 'var(--amber)' : 'var(--red)';
-                const barWidth = Math.min(Math.abs(roiPct), 250);
-                const barColor = roiPct >= 0 ? 'var(--green)' : 'var(--red)';
-                return `<tr>
-                  <td style="color:var(--text-primary);font-weight:500;">${name}</td>
-                  <td class="mono" style="text-align:right;color:var(--text-tertiary);">${m.bets || 0}</td>
-                  <td class="mono" style="text-align:right;color:var(--text-tertiary);">${m.won || 0}</td>
-                  <td class="mono" style="text-align:right;color:${wrColor};">${((m.win_rate || 0) * 100).toFixed(0)}%</td>
-                  <td class="mono" style="text-align:right;color:var(--text-tertiary);">\u20ac${(m.staked || 0).toFixed(0)}</td>
-                  <td class="mono" style="text-align:right;color:${profitColor};">${(m.profit || 0) >= 0 ? '+' : ''}\u20ac${(m.profit || 0).toFixed(2)}</td>
-                  <td class="mono" style="text-align:right;color:${roiColor};font-weight:700;">${roiPct >= 0 ? '+' : ''}${roiPct.toFixed(1)}%</td>
-                  <td><div style="width:80px;height:8px;background:var(--bg-tertiary);border-radius:4px;overflow:hidden;"><div style="height:100%;border-radius:4px;background:${barColor};width:${barWidth / 2.5}%;"></div></div></td>
-                </tr>`;
-              }).join('')}
-              <tr style="border-top:2px solid var(--border-default);font-weight:700;">
-                <td style="color:var(--text-primary);">TOTAL</td>
-                <td class="mono" style="text-align:right;color:var(--text-primary);">${roi.total_settled || 0}</td>
-                <td class="mono" style="text-align:right;"></td>
-                <td class="mono" style="text-align:right;"></td>
-                <td class="mono" style="text-align:right;color:var(--text-primary);">\u20ac${(roi.total_staked || 0).toFixed(0)}</td>
-                <td class="mono" style="text-align:right;color:${(roi.total_profit || 0) >= 0 ? 'var(--green)' : 'var(--red)'};">${(roi.total_profit || 0) >= 0 ? '+' : ''}\u20ac${(roi.total_profit || 0).toFixed(2)}</td>
-                <td class="mono" style="text-align:right;color:${(roi.overall_roi_pct || 0) >= 0 ? 'var(--green)' : 'var(--red)'};font-weight:700;">${(roi.overall_roi_pct || 0) >= 0 ? '+' : ''}${(roi.overall_roi_pct || 0).toFixed(1)}%</td>
-                <td></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+  el.innerHTML = `<details class="pipe-section" open style="margin-bottom:var(--space-4);">
+    <summary>
+      <div style="display:flex;align-items:center;gap:var(--space-2);">
+        <span class="pipe-section__title">Record by Market</span>
+        <span style="font-size:10px;color:var(--text-tertiary);">${roi.all_time_n || 0} settled / €${(roi.all_time_staked || 0).toFixed(0)} staked</span>
       </div>
-    </details>
-
-    <!-- Side panel: Streaks + CLV -->
-    <div>
-      <!-- Streaks -->
-      <details class="pipe-section" open>
-        <summary><span class="pipe-section__title">Streaks</span></summary>
-        <div class="pipe-section__body">
-          <div class="perf-streaks-grid">
-            <div class="perf-streak-card">
-              <div class="perf-streak-card__label">Current</div>
-              <div class="perf-streak-card__value" style="color:${streaks.current_type === 'win' ? 'var(--green)' : 'var(--red)'};">${streaks.current || 0} ${streaks.current_type || ''}</div>
-            </div>
-            <div class="perf-streak-card">
-              <div class="perf-streak-card__label">Max Win</div>
-              <div class="perf-streak-card__value" style="color:var(--green);">${streaks.max_win || 0}</div>
-            </div>
-            <div class="perf-streak-card">
-              <div class="perf-streak-card__label">Max Loss</div>
-              <div class="perf-streak-card__value" style="color:var(--red);">${streaks.max_loss || 0}</div>
-            </div>
-            <div class="perf-streak-card">
-              <div class="perf-streak-card__label">Kelly Quality</div>
-              <div class="perf-streak-card__value" style="color:var(--text-primary);">${kelly.oversized || kelly.undersized ? (kelly.oversized || 0) + ' over' : 'Clean'}</div>
-            </div>
-          </div>
-        </div>
-      </details>
-
-      <!-- CLV Summary -->
-      ${clvA.positive_clv_bets ? `<details class="pipe-section" open>
-        <summary><span class="pipe-section__title">CLV Breakdown</span></summary>
-        <div class="pipe-section__body">
-          <div class="perf-kv-row">
-            <span style="color:var(--text-tertiary);">+CLV Bets</span>
-            <span class="mono" style="color:var(--green);font-weight:500;">${clvA.positive_clv_bets || 0}</span>
-          </div>
-          <div class="perf-kv-row">
-            <span style="color:var(--text-tertiary);">-CLV Bets</span>
-            <span class="mono" style="color:var(--red);font-weight:500;">${clvA.negative_clv_bets || 0}</span>
-          </div>
-          <div style="display:flex;height:10px;background:var(--bg-tertiary);border-radius:5px;overflow:hidden;margin-top:var(--space-2);">
-            <div style="background:var(--green);height:100%;width:${((clvA.positive_clv_bets || 0) / ((clvA.positive_clv_bets || 0) + (clvA.negative_clv_bets || 1)) * 100).toFixed(0)}%;"></div>
-            <div style="background:var(--red);height:100%;flex:1;"></div>
-          </div>
-          <div style="font-size:10px;color:var(--text-tertiary);text-align:center;margin-top:var(--space-2);">${((clvA.positive_clv_bets || 0) / ((clvA.positive_clv_bets || 0) + (clvA.negative_clv_bets || 1)) * 100).toFixed(0)}% positive CLV rate</div>
-        </div>
-      </details>` : ''}
+    </summary>
+    <div class="pipe-section__body">
+      <div style="overflow-x:auto;">
+        <table class="ds-data-table" id="market-table">
+          <thead>
+            <tr>
+              <th>Market</th>
+              <th style="text-align:right;">Bets</th>
+              <th style="text-align:right;">Won</th>
+              <th style="text-align:right;">Lost</th>
+              <th style="text-align:right;" title="Pushes and voided bets: stake returned">Push / void</th>
+              <th style="text-align:right;" title="Won out of won + lost">Win rate</th>
+              <th style="text-align:right;">Staked</th>
+              <th style="text-align:right;">Profit</th>
+              <th style="text-align:right;">ROI</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map(([name, g]) => `<tr>
+              <td style="color:var(--text-primary);font-weight:500;">${esc(name)}</td>
+              <td class="mono" style="text-align:right;color:var(--text-secondary);">${g.n || 0}</td>
+              <td class="mono" style="text-align:right;color:var(--text-tertiary);">${g.won || 0}</td>
+              <td class="mono" style="text-align:right;color:var(--text-tertiary);">${g.lost || 0}</td>
+              <td class="mono" style="text-align:right;color:var(--text-tertiary);">${other(g) || ''}</td>
+              <td class="mono" style="text-align:right;color:var(--text-secondary);">${winRate(g)}</td>
+              <td class="mono" style="text-align:right;color:var(--text-tertiary);">€${(g.staked || 0).toFixed(0)}</td>
+              <td class="mono" style="text-align:right;color:${tone(g.profit || 0)};">${eur(g.profit || 0)}</td>
+              <td class="mono" style="text-align:right;color:${tone(g.roi_pct || 0)};font-weight:700;">${(g.roi_pct || 0) >= 0 ? '+' : ''}${(g.roi_pct || 0).toFixed(1)}%</td>
+            </tr>`).join('')}
+            <tr style="border-top:2px solid var(--border-default);font-weight:700;">
+              <td style="color:var(--text-primary);">TOTAL</td>
+              <td class="mono" style="text-align:right;color:var(--text-primary);">${roi.all_time_n || 0}</td>
+              <td class="mono" style="text-align:right;color:var(--text-primary);">${record.won || 0}</td>
+              <td class="mono" style="text-align:right;color:var(--text-primary);">${record.lost || 0}</td>
+              <td class="mono" style="text-align:right;color:var(--text-primary);">${(record.push || 0) + (record.voided || 0) || ''}</td>
+              <td class="mono" style="text-align:right;color:var(--text-primary);">${record.win_rate_decisive != null ? Math.round(record.win_rate_decisive) + '%' : ''}</td>
+              <td class="mono" style="text-align:right;color:var(--text-primary);">€${(roi.all_time_staked || 0).toFixed(0)}</td>
+              <td class="mono" style="text-align:right;color:${tone(roi.all_time_profit || 0)};">${eur(roi.all_time_profit || 0)}</td>
+              <td class="mono" style="text-align:right;color:${tone(roi.all_time_pct || 0)};">${(roi.all_time_pct || 0) >= 0 ? '+' : ''}${(roi.all_time_pct || 0).toFixed(1)}%</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
-  </div>`;
+  </details>`;
   el.style.display = '';
 }
 
@@ -914,9 +855,7 @@ async function loadAnalytics() {
       document.getElementById('section-model-row').style.display = '';
     }
 
-    if (data.roi_report && data.roi_report.by_market) {
-      renderROIReport(data.roi_report);
-    }
+    renderMarketTable(data.metrics);
 
     if (data.backtests) {
       renderBacktests(data.backtests);

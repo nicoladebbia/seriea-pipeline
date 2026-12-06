@@ -898,21 +898,6 @@ def load_bookmaker_analysis() -> Dict:
     return data.get("matches", {})
 
 
-def load_market_adjustments() -> Dict:
-    """Load per-market stake multipliers from ROI feedback loop.
-    (From advanced_betting_engine)
-    """
-    adj_path = DATA_DIR / "feedback" / "market_adjustments.json"
-    if not adj_path.exists():
-        return {}
-    try:
-        with open(adj_path) as f:
-            data = json.load(f)
-        return data.get("market_multipliers", {})
-    except Exception:
-        return {}
-
-
 # =============================================================================
 # 4. EDGE LAYER -- True probability calculation + edge detection
 # =============================================================================

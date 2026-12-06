@@ -126,7 +126,7 @@ def test_the_scan_covers_the_state_files_and_skips_the_raw_dumps(repo):
         "data/external/sofascore/match_incidents.parquet",
         "data/bankroll/state.json",
         "data/pipeline/t30_ticket_state.json",
-        "data/feedback/lessons.json",
+        "data/feedback/analysis.json",
         "data/calibration/beta_k.json",
         "logs/pipeline.log",
     ]

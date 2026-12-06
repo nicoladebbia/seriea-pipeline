@@ -62,8 +62,6 @@ ARCHIVED_FIELDS: dict = {
     "component_predictions": {}, "methods_used": [], "weights_applied": {},
     "home_factors": [], "away_factors": [], "neutral_factors": [], "n_factors": 0,
     "lineup_source": "",
-    # without these the settle-time effectiveness update of a lesson never fired
-    "lessons_applied": [], "lessons_shadow": None,
 }
 # A Serie A pair meets once at each ground in a season: an archived row for
 # the same pair within this many days of a fixture still to play is that
@@ -356,8 +354,6 @@ def match_predictions_to_results(league: str | None = "serie_a"):
             "n_factors": pred.get("n_factors", 0),
             "lineup_source": pred.get("lineup_source", ""),
             "date": pred.get("date", ""),
-            "lessons_applied": pred.get("lessons_applied", []),
-            "lessons_shadow": pred.get("lessons_shadow"),
         })
 
     return matched

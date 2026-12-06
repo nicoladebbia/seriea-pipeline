@@ -231,7 +231,6 @@ def _engine(*, model=MODEL, xg=XG, price=PRICE, source="pipeline", weights=None)
     ep.ou_predictor = _NoOverUnder()
     ep.formation_db = None
     ep.market_intel = None
-    ep._lessons_data = None
     ep._inject_odds_into_features = lambda features, home, away, match_date=None: features
     return ep
 
