@@ -977,7 +977,9 @@ def test_matches_parquet_is_filled_where_it_was_empty_and_only_there(world):
     assert row["away_crosses"] == 99.0 != away["totalCrosses"]
     assert row["home_passing_accuracy_total"] == 1.0 != home["totalPasses"]
     assert row["attendance"] == 1.0 and row["referee"] == "Sentinel Referee"
-    assert row["away_formation"] == "9-9-9" and row["away_xg"] == 9.99
+    assert row["away_formation"] == "9-9-9"
+    # xG is the one cell with a single owner on every row: the shot model's number for the shots on record
+    assert row["away_xg"] == index.loc[OLD["event_id"], "away_xg"] != 9.99
     assert row["data_source"] == "football-data.co.uk" and row["kickoff_time"] == "14:00"
     # the empty cells next to them were filled from ESPN
     assert row["away_possession"] == away["possessionPct"] == 58.7
@@ -1174,6 +1176,38 @@ def test_a_correction_reaches_the_ground_truth_row_espn_wrote_itself(world):
     same = (table == whole) | (table.isna() & whole.isna())
     assert int((~same).to_numpy().sum()) == 1 and table.dtypes.equals(whole.dtypes)
     assert world.build()["matches_parquet"] == {"filled_cells": 0, "new_rows": 0, "unmatched": 0}
+
+
+def test_the_match_tables_xg_is_the_records_on_every_row_also_after_a_refit(world):
+    """xG is nobody's but the shot model's, and the model is fitted again whenever the shots of its training
+    seasons change (and once a season, when a new one joins them): every shot, every side and the index take
+    the new number. The match table filled its empty cells once and kept them, so on 2026-12-06 its xG was an
+    earlier fit's on 5,442 of the 5,454 rows that have one (mean 1.40 a home side where the record says 1.47),
+    and the present fit's on the eight matches played since: the rolling xG the models read was one model's
+    for training and, a match at a time, another's when served."""
+    world.build()
+    index = world.frames()["index"]
+    refit = index.copy()
+    refit["home_xg"] = (refit["home_xg"] + 0.25).round(4)   # what a new fit says of every match
+    refit["away_xg"] = None                                 # and a side it has nothing for
+    was = pd.read_parquet(world.matches).set_index("match_id")
+    report = br.update_matches(refit, shots_ready=True, path=world.matches)
+    after = pd.read_parquet(world.matches).set_index("match_id")
+    by_event = refit.set_index("event_id")
+    imported, appended = "2025-11-09_Genoa_Fiorentina", "2026-10-27_Sassuolo_Lazio"
+    assert was.loc[imported, "data_source"] == "football-data.co.uk" and was.loc[appended, "data_source"] == "espn"
+    assert after.loc[imported, "home_xg"] == by_event.loc[OLD["event_id"], "home_xg"] != was.loc[imported, "home_xg"]
+    assert after.loc[appended, "home_xg"] == by_event.loc[NEW["event_id"], "home_xg"]
+    # a number is corrected, never erased
+    assert after.loc[imported, "away_xg"] == was.loc[imported, "away_xg"] > 0
+    # and nothing but the xG of the matches the index holds moved
+    moved = ~((after == was.loc[after.index]) | (after.isna() & was.loc[after.index].isna()))
+    assert set(moved.columns[moved.any()]) == {"home_xg"} and report["filled_cells"] == int(moved.to_numpy().sum()) == 3
+    # an index with no xG in it (no shot model on file) takes nothing back out
+    blank = refit.copy()
+    blank["home_xg"] = None
+    assert br.update_matches(blank, shots_ready=False, path=world.matches)["filled_cells"] == 0
+    pd.testing.assert_frame_equal(pd.read_parquet(world.matches).set_index("match_id"), after)
 
 
 def test_a_correction_never_erases_a_cell_and_never_touches_a_row_espn_does_not_own(world):
@@ -1683,6 +1717,8 @@ def test_the_daily_refresh_fetches_then_builds_then_profiles_the_players_it_saw(
     squad = sorted(int(p) for p in pd.read_parquet(world.tables["lineups"])["player_id"].unique())
     assert recorder.calls[2] == ("athletes", "the client", tuple(squad), world.root) and len(squad) > 60
     assert out["new_matches"] == 3 and out["matches_added"] == 1 and out["record"]["parsed_now"] == 3
+    # the cells written into rows that were already there: what the frame is behind by, new match or not
+    assert out["cells_changed"] == out["record"]["matches_parquet"]["filled_cells"] > 40
     assert len(builds) == 1  # no new profile: nothing to re-read
 
 

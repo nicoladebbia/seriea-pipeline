@@ -32,6 +32,15 @@ def test_real_ingest_still_rebuilds():
     assert _should_rebuild_features({"matches_parquet_added": 3}) is True
 
 
+def test_a_table_corrected_with_no_new_match_rebuilds_too():
+    """The frame is built from the match table. On 2026-12-06 the table's xG was
+    put right on 5,442 rows with nothing new played: the frame kept the old
+    numbers until the next result."""
+    assert _should_rebuild_features({"matches_parquet_added": 0, "matches_fetched": 0, "matches_parquet_changed": 4}) is True
+    assert _should_rebuild_features({"matches_parquet_changed": 0}) is False
+    assert _should_rebuild_features({"matches_parquet_changed": None}) is False
+
+
 def test_pre_kickoff_timeout_floor():
     """120s killed the commit twice on 2026-08-28. The measured flow is
     ~5-9 min (extras loop + ensemble re-predict). Anyone lowering this back

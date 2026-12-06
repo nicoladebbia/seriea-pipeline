@@ -1429,7 +1429,7 @@ def served_rows_path(league: str) -> Path:
 # Bumped by hand when something OUTSIDE features/ changes what a fixture row
 # holds (a source table backfilled, the calendar's fields): the served rows
 # kept before it were built on other inputs and are not compared.
-SERVED_ROWS_EPOCH = "2026-12-06 a fixture's matchweek comes from the calendar"
+SERVED_ROWS_EPOCH = "2026-12-06 the match table's xG is the record's on every row"
 
 
 def feature_code_on_disk() -> str:

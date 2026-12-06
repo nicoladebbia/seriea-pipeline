@@ -1269,16 +1269,21 @@ ESPN_RECORD_LEAGUE = "serie_a"
 def _should_rebuild_features(summary: dict) -> bool:
     """Rebuild features only when this run actually changed the data on disk.
 
-    build_features() is a ~23-minute full rebuild, not the
-    "~30s" the old log line claimed. The settlement tick calls this every
-    5 minutes on matchdays, so an unconditional rebuild saturated the box
-    all afternoon on 2026-08-28 and starved the T-30 pre-kickoff run into
-    its subprocess timeout. Zero rows ingested == features provably
-    unchanged == rebuild is pure waste.
+    The settlement tick calls this every 5 minutes, so an unconditional
+    rebuild saturated the box all afternoon on 2026-08-28 and starved the
+    T-30 pre-kickoff run into its subprocess timeout. Nothing ingested and
+    nothing changed == features provably unchanged == rebuild is pure waste.
+
+    A cell changed in a row already on file counts too
+    (``matches_parquet_changed``): the frame is built from the match table,
+    and a table corrected with no new match (the xG of a shot model fitted
+    again, 10,880 cells on 2026-12-06) left the frame on the old numbers
+    until the next result came in.
     """
     added = summary.get("matches_parquet_added", 0) or 0
     fetched = summary.get("matches_fetched", 0) or 0
-    return (added + fetched) > 0
+    changed = summary.get("matches_parquet_changed", 0) or 0
+    return (added + fetched + changed) > 0
 
 
 def run_matchday_update(
@@ -1354,10 +1359,15 @@ def run_matchday_update(
                 log.error("[%s] ESPN record refresh failed: %s", league, e)
                 summary["espn_record"] = {"error": f"{type(e).__name__}: {e}"}
                 continue
-            summary["espn_record"] = {k: espn.get(k) for k in ("new_matches", "matches_added", "fetch_error")}
+            summary["espn_record"] = {
+                k: espn.get(k) for k in ("new_matches", "matches_added", "cells_changed", "fetch_error")
+            }
             summary["new_matches_detected"] += espn["new_matches"]
             summary["matches_fetched"] += espn["new_matches"]
             summary["matches_parquet_added"] = summary.get("matches_parquet_added", 0) + espn["matches_added"]
+            summary["matches_parquet_changed"] = summary.get("matches_parquet_changed", 0) + int(
+                espn.get("cells_changed") or 0
+            )
             if espn.get("fetch_error"):
                 log.warning("[%s] ESPN could not be read this run: %s", league, espn["fetch_error"])
             continue

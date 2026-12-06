@@ -414,7 +414,7 @@ def test_serie_a_is_ingested_from_the_espn_record_and_nothing_else(monkeypatch):
 
     def refresh(season=None, **_):
         calls.append(season)
-        return {"new_matches": 3, "matches_added": 2, "fetch_error": None}
+        return {"new_matches": 3, "matches_added": 2, "cells_changed": 0, "fetch_error": None}
 
     season_file = _espn_only(monkeypatch, refresh)
     out = mu.run_matchday_update(season="2026-2027", regenerate_standings=False, leagues=["serie_a"])
@@ -422,7 +422,7 @@ def test_serie_a_is_ingested_from_the_espn_record_and_nothing_else(monkeypatch):
     assert calls == ["2026-2027"]
     assert out["new_matches_detected"] == 3 and out["matches_fetched"] == 3
     assert out["matches_parquet_added"] == 2
-    assert out["espn_record"] == {"new_matches": 3, "matches_added": 2, "fetch_error": None}
+    assert out["espn_record"] == {"new_matches": 3, "matches_added": 2, "cells_changed": 0, "fetch_error": None}
     assert mu._should_rebuild_features(out), "new matches must trigger the feature rebuild"
     # the season's football-data.co.uk file (closing prices) is asked for in the same pass
     assert season_file == [("2026-2027", "serie_a")]
@@ -447,6 +447,20 @@ def test_an_unreachable_espn_is_reported_not_raised_and_rebuilds_nothing(monkeyp
     out = mu.run_matchday_update(season="2026-2027", regenerate_standings=False, leagues=["serie_a"])
     assert out["espn_record"]["fetch_error"] == "EspnUnavailable: timeout"
     assert not mu._should_rebuild_features(out)
+
+
+def test_a_match_table_corrected_with_no_new_match_still_rebuilds_the_frame(monkeypatch):
+    """What the record's refresh changed in rows already on file reaches the
+    rebuild rule: the frame is built from the table, new match or not."""
+    _espn_only(monkeypatch, lambda season=None, **_: {
+        "new_matches": 0, "matches_added": 0, "cells_changed": 10880, "fetch_error": None})
+    out = mu.run_matchday_update(season="2026-2027", regenerate_standings=False, leagues=["serie_a"])
+    assert out["new_matches_detected"] == 0 and out["matches_parquet_changed"] == 10880
+    assert mu._should_rebuild_features(out)
+    # a refresh that says nothing of it (an older stub, a failed fetch) changed nothing
+    _espn_only(monkeypatch, lambda season=None, **_: {"new_matches": 0, "matches_added": 0, "fetch_error": None})
+    out = mu.run_matchday_update(season="2026-2027", regenerate_standings=False, leagues=["serie_a"])
+    assert out["matches_parquet_changed"] == 0 and not mu._should_rebuild_features(out)
 
     def boom(season=None, **_):
         raise RuntimeError("disk full")

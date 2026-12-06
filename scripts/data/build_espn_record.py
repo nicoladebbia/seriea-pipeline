@@ -689,6 +689,18 @@ def update_matches(index: pd.DataFrame, shots_ready: bool, path: Path | None = N
     boxscore ESPN served and did not fill in (``_clear_unrecorded``, counted
     in ``cleared_cells`` when there were any).
 
+    xG follows the index on EVERY row. It has one owner whatever wrote the
+    row: the shot model's number for the shots on record, and that model is
+    fitted again whenever the shots of its training seasons change and when a
+    season joins them (``shot_xg.assign``); the shots, the team table and the
+    index all take the new number at the next build. Filled once and kept, the
+    table's xG was an earlier fit's on 5,442 of the 5,454 rows that have one
+    (2026-12-06: mean 1.40 a home side where the record says 1.47, mean
+    difference 0.13 a side) and the present fit's on the eight matches
+    appended since, so the rolling xG the models read (``features/base.py``)
+    was one model's when trained and, a match at a time, another's when
+    served. A side the index has no xG for keeps what it has.
+
     A match with no row is appended only when both club names are canonical
     (a value of ``TEAM_NAME_MAP``). An unknown spelling is not a new match, it
     is a known match under a name the normaliser has never seen: ESPN's "Chievo
@@ -732,7 +744,9 @@ def update_matches(index: pd.DataFrame, shots_ready: bool, path: Path | None = N
             report["filled_cells"] += _fill(matches, pos, f"{side}_passing_accuracy", accuracy)
             report["filled_cells"] += _fill(matches, pos, f"{side}_formation", getattr(row, f"{side}_formation"))
             if shots_ready:
-                report["filled_cells"] += _fill(matches, pos, f"{side}_xg", getattr(row, f"{side}_xg", None))
+                report["filled_cells"] += _fill(
+                    matches, pos, f"{side}_xg", getattr(row, f"{side}_xg", None), overwrite=True
+                )
         report["filled_cells"] += _fill(matches, pos, "attendance", row.attendance)
         report["filled_cells"] += _fill(matches, pos, "referee", row.referee)
     if new_rows:
@@ -1130,7 +1144,11 @@ def _refresh(season: str | None, root: Path | None, client: Any) -> dict[str, An
 
     report = build(root=root)
     out["new_matches"] = int(report.get("parsed_now", 0) or 0)
-    out["matches_added"] = int((report.get("matches_parquet") or {}).get("new_rows", 0) or 0)
+    table = report.get("matches_parquet") or {}
+    out["matches_added"] = int(table.get("new_rows", 0) or 0)
+    # cells of the match table written or emptied in rows that were already there (a correction, the xG of
+    # a shot model fitted again): the frame is built from the table and is behind it, new match or not
+    out["cells_changed"] = int(table.get("filled_cells", 0) or 0) + int(table.get("cleared_cells", 0) or 0)
     if out["fetch_error"] is None:
         try:
             out["athletes"] = ea.archive_athletes(client, ea._roster_player_ids(root), root=root)
