@@ -1388,27 +1388,40 @@ def notify_order_ticket(bets: list[dict]) -> dict:
     )
 
 
-def notify_no_action(matches: list[str]) -> dict:
-    """T-30 ran for these imminent matches and journaled nothing — say so.
+def notify_no_action(matches: list[str], on_paper: dict[str, list[str]] | None = None) -> dict:
+    """T-30 ran for these imminent matches and journaled no real bet: say so,
+    and say which of "nothing cleared the bar" and "selected, on paper" it was.
 
     Silence is indistinguishable from a dead chain; this one line is the
-    difference between trust and doubt at 20:15 on a match night.
+    difference between trust and doubt at 20:15 on a match night. ``on_paper``
+    is the engine's paper selections per match, each with its reason (the
+    market has not beaten the price, a price nobody can take, the risk gates):
+    until 2026-12-06 a match with a paper selection read "nothing cleared the
+    bar", which is what a paused book would have said as well.
     """
     if not matches:
         return {}
+    on_paper = {m: lines for m, lines in (on_paper or {}).items() if m in matches and lines}
     listed = ", ".join(matches[:4]) + (f" +{len(matches) - 4}" if len(matches) > 4 else "")
-    msg = f"T-30 ran for {listed}: no edge cleared the bar. No bets."
+    if on_paper:
+        n_paper = sum(len(lines) for lines in on_paper.values())
+        msg = f"T-30 ran for {listed}: no real bets, {n_paper} selection(s) on paper."
+    else:
+        msg = f"T-30 ran for {listed}: no edge cleared the bar. No bets."
 
     tg = TgMsg()
     tg.blank()          # header comes from _notify_telegram; see notify_market_promotion
-    tg.line("The chain ran. Nothing cleared the bar.")
+    tg.line("The chain ran. No real money on these." if on_paper else "The chain ran. Nothing cleared the bar.")
     tg.blank()
     for m in matches[:6]:
         tg.raw(f"  · {_html_escape(m)}")
+        for line in on_paper.get(m, [])[:3]:
+            tg.raw(f"      {_html_escape(line)}")
     if len(matches) > 6:
         tg.italic(f"  +{len(matches) - 6} more")
     tg.blank()
-    tg.italic("A quiet slate is a decision, not a failure.")
+    tg.italic("A paper selection is graded like a bet and stakes nothing." if on_paper
+              else "A quiet slate is a decision, not a failure.")
 
     return notify(msg, title="T-30: no bets", level="info", category="betting",
                   priority=PRIORITY_NORMAL, tg_html=tg.build())

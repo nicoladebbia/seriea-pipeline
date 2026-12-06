@@ -329,17 +329,27 @@ def _group(rows: list[dict], key: str) -> dict:
 
 
 def _risk_gate_alerts(metrics: dict) -> list[dict]:
-    """Risk gates as alerts. Lazy import: risk_controls -> bankroll_loader -> ledger."""
+    """Risk gates as alerts: a pause, and each market family the gates have
+    stopped (its real stakes are off while "betting allowed" stays true).
+    Lazy import: risk_controls -> bankroll_loader -> ledger.
+
+    Read as the engine reads them (``read_gates``): gates that cannot be read
+    are a pause there, and until 2026-12-06 a WARNING "unavailable" here."""
     try:
-        from scripts.betting.risk_controls import check_risk_gates
-        gates = check_risk_gates(bankroll=metrics["bankroll"]["current"])
+        from scripts.betting.risk_controls import read_gates, stopped_families
+        gates = read_gates()
+        stopped = stopped_families(gates)
     except (ImportError, OSError, ValueError, KeyError, TypeError) as e:
         # never let an alert source take the payload down
         return [{"level": "WARNING", "source": "risk", "message": f"risk gates unavailable: {e}"}]
-    if gates.get("allow_betting", True):
-        return []
-    return [{"level": "CRITICAL", "source": "risk",
-             "message": f"BETTING PAUSED — {gates.get('reason') or 'risk gate tripped'}"}]
+    alerts = []
+    if not gates.get("allow_betting", True):
+        alerts.append({"level": "CRITICAL", "source": "risk",
+                       "message": f"BETTING PAUSED — {gates.get('reason') or 'risk gate tripped'}"})
+    alerts += [{"level": "CRITICAL", "source": "risk",
+                "message": f"REAL STAKES OFF on {record}: its selections go on paper"}
+               for _family, record in sorted(stopped.items())]
+    return alerts
 
 
 def _health_alerts() -> list[dict]:

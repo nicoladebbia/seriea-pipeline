@@ -4378,11 +4378,16 @@ def api_system():
     gate, risk_gate_problem = _verdict_file(BETTING_DIR / "risk_state.json", "allow_betting")
     risk_gate = None
     if gate is not None:
+        from scripts.betting.risk_controls import stopped_families
+
         risk_gate = {
             "allow_betting": bool(gate.get("allow_betting")),
             "reduce_stakes": bool(gate.get("reduce_stakes")),
             "stake_multiplier": gate.get("stake_multiplier"),
             "reason": gate.get("reason") or "",
+            # a market family whose real stakes are off while betting is
+            # "allowed": its record, as the gate wrote it
+            "stopped": sorted(stopped_families(gate).values()),
         }
     # The monitor's own report (every 30 min): its verdict, its issue lines
     # and what it found about the Odds API key. The page drew two green "API

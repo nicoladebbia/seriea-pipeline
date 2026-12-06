@@ -1,31 +1,39 @@
-# Bankroll Management Configuration
-# Single source of truth for all staking parameters.
-# Balance is computed from bet_journal.json — NOT stored here.
+# Bankroll: the starting balance and the risk limits.
+#
+# The balance is computed from bet_journal.json, never stored here.
+# Kelly, the stake cap and the exposure caps are NOT here: config/settings.py
+# (KELLY_FRACTION, MAX_STAKE_PCT) and BettingConfig hold them. Until 2026-12-06
+# this file also carried kelly_fraction 0.10 and five stake / exposure limits
+# under "single source of truth for all staking parameters"; nothing read them
+# (the Kelly in use was 0.15).
+#
+# Read by scripts/betting/risk_controls.py and applied by every writer of real
+# money where a stake is made (risk_controls.money_verdict). A change here is
+# picked up at the next read, by the dashboard and the Telegram bot too: no
+# restart. A file that cannot be read (a syntax error) closes the gates: real
+# stakes off until it is fixed.
 
 # Starting capital
 initial_balance: 1000.0
 
-# Fractional Kelly sizing
-kelly_fraction: 0.10        # 10% Kelly (conservative)
+# Drawdown from the peak (% of the peak bankroll)
+max_drawdown_pct: 25.0 # real stakes off (selections go on paper)
+warning_drawdown_pct: 15.0 # stakes x stress_stake_multiplier
 
-# Stake limits (% of bankroll)
-min_stake_pct: 0.5
-max_stake_pct: 2.5           # Pro standard: 2-3%
-max_match_exposure_pct: 8.0
-max_daily_exposure_pct: 35.0
-max_portfolio_exposure_pct: 50.0
-
-# Drawdown thresholds
-max_drawdown_pct: 25.0       # Pause betting
-warning_drawdown_pct: 15.0   # Reduce stakes
-
-# Consecutive loss controls
-max_consecutive_losses: 8
+# Bets in a row without a win (a push or a void counts)
+max_consecutive_losses: 8 # real stakes off
 warning_consecutive_losses: 5
-recovery_wins_to_reset: 2    # Wins needed to clear stress mode
+recovery_wins_to_reset: 2 # shown in the gate's message only
 
 # Bankroll floor
-min_bankroll_pct: 50.0       # Hard stop below 50% of initial
+min_bankroll_pct: 50.0 # real stakes off below 50% of the initial balance
 
-# Stress mode
+# Stake multiplier while a limit above is at its warning level
 stress_stake_multiplier: 0.5
+
+# A market family's own stop ("O/U 1.5" and "O/U 2.5" are one family): real
+# stakes off on that family alone, its selections go on paper, nobody else's
+# stake is cut. Read from the family's whole real record, so it lifts only
+# through bets already open or a change here.
+market_kill_min_bets: 10 # settled real bets before a family can be stopped
+market_kill_roi_threshold: -20.0 # stopped below this ROI (%)

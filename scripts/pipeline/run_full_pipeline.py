@@ -997,13 +997,28 @@ def _min_acceptable_odds(bet: dict) -> float | None:
         return None
 
 
-def _send_t30_ticket(pre_ids: set, imminent: list, odds_map: dict, confirmed: dict) -> None:
+def _paper_lines(paper: list | None) -> dict[str, list[str]]:
+    """The engine's paper selections per match, one line each with the reason
+    the selection is not real money (for the no-action notice)."""
+    lines: dict[str, list[str]] = {}
+    for bet in paper or []:
+        match = getattr(bet, "match", "")
+        if not match:
+            continue
+        reason = getattr(bet, "paper_reason", "") or "on paper"
+        lines.setdefault(match, []).append(f"{getattr(bet, 'selection', '?')} @ {getattr(bet, 'best_odds', 0):.2f}: {reason}")
+    return lines
+
+
+def _send_t30_ticket(pre_ids: set, imminent: list, odds_map: dict, confirmed: dict, paper: list | None = None) -> None:
     """Step 5c: the ORDER TICKET — or the no-action notice — at commit time.
 
     A ticket fires when Step 5 journaled new bets (diff vs pre_ids), covering
     every match in the window in one message. The no-action notice fires once
     per match per day when an imminent match produced no bets — silence being
-    indistinguishable from a dead chain. Never raises into the pipeline.
+    indistinguishable from a dead chain. ``paper`` is the slip's paper
+    selections: the notice names them with their reason. Never raises into
+    the pipeline.
     """
     try:
         from scripts.betting.bet_journal import get_pending_bets
@@ -1034,7 +1049,7 @@ def _send_t30_ticket(pre_ids: set, imminent: list, odds_map: dict, confirmed: di
                  if m not in pending_matches and m not in state_matches]
         if quiet:
             from scripts.pipeline.notify import notify_no_action
-            notify_no_action(quiet)
+            notify_no_action(quiet, on_paper=_paper_lines(paper))
             print(f"  No-action notice sent for {len(quiet)} match(es)")
             _t30_mark(quiet)
     except Exception as e:
@@ -1283,7 +1298,8 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     # and carried no book / floor price / payout. An engine failure sends the
     # failure card above instead: a "no action" notice would claim a choice.
     if not engine_failed:
-        _send_t30_ticket(_pre_ids, imminent, odds, confirmed)
+        _slip = (report or {}).get("_slip")
+        _send_t30_ticket(_pre_ids, imminent, odds, confirmed, paper=getattr(_slip, "paper_bets", None))
 
     elapsed = time.time() - start_time
     banner(f"PRE-KICKOFF COMPLETE ({elapsed:.1f}s)")

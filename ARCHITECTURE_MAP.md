@@ -1084,7 +1084,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** 674 LOC; type-hinted functions; comprehensive settlement logic with multi-source odds handling; no tests but heavily used in scheduler; validates commence_time staleness to prevent prior-season bug
 
 #### 🟢 `scripts/betting/bankroll_loader.py` — grade A · keep
-- **Does:** Loads initial bankroll from config and computes current balance by aggregating settled bets from the journal.
+- **Does:** `load_bankroll_config`: `config/bankroll.yaml` (the starting balance and the risk limits) over a hardcoded copy; `strict=True` raises on a file that is on disk and cannot be read (the risk gates read it that way and close on it). `compute_current_bankroll` / `get_effective_bankroll`: the balance, from `ledger.get_metrics()`.
 - **Talks to:** Imports: config/settings.py, scripts/betting/__init__.py, scripts/pipeline/notify.py; Imported by: auto_settle.py, betting_unified.py, risk_controls.py, run_full_pipeline.py, scheduler.py
 - **Quality signals:** ~50 LOC; single-purpose pure functions; clear interface (load_bankroll_config, compute_current_bankroll, get_effective_bankroll); well-documented; no type stubs but straightforward logic
 
@@ -1162,9 +1162,9 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** 632 LOC; outcome evaluation logic; per-player calibration statistics; hypothetical Kelly PnL analysis; used by web app for prop performance reporting
 
 #### 🟢 `scripts/betting/risk_controls.py` — grade B · keep
-- **Does:** Risk gates system: checks bankroll drawdown limits, consecutive loss streaks, bankroll floor breaches, and market health conditions to gate new bets.
-- **Talks to:** Imports: config/settings.py, scripts/betting/bankroll_loader.py; Imported by: betting_unified.py, scheduler.py
-- **Quality signals:** 452 LOC; RiskConfig dataclass with YAML defaults; four gate functions (drawdown, consecutive losses, floor, market health); produces risk_state.json; integrated into betting_unified for pre-bet gating
+- **Does:** The risk gates over the real journal's settled record (limits in `config/bankroll.yaml`): drawdown from the peak, a run of bets without a win, the bankroll floor, a per-family market stop. The limits are read when a `RiskConfig` is made (`_limits`, again whenever the file changes: a long-running process sees a changed limit). `check_risk_gates` is the verdict (and writes `data/betting/risk_state.json` for the pages), `read_gates` the same with closed gates when the record or the limits file cannot be read (also written to the file), `stopped_families(gates)` the families whose real stakes are off, `money_verdict(gates, market)` the one place the verdict becomes (real or paper, stake multiplier, why).
+- **Talks to:** Imports: config/settings.py, scripts/betting/bankroll_loader.py, scripts/betting/ledger.py (the settled record, `get_initial_bankroll`); `money_verdict` is called by the three writers of real money: betting_unified.py (`_risk_gates` / `_risk_verdict` in `_make_bet`, the cut by `apply_risk_cut` after `select_books`), market_promotion.py (`journal_promoted`), web/advisor.py (`_stake_under_the_gates` for place / place_all, `_tool_build_parlay`, a stake raised through `_tool_manage_bets`). Announcements: scheduler.py (`_post_settlement_risk_check`: a card when a pause begins, the stake level changes, a family is stopped or comes back), ledger.py (`_risk_gate_alerts`), web/app.py (`/api/system` `risk_gate.stopped`)
+- **Quality signals:** to change what a pause or a cut does to a bet, the file is this one (`money_verdict`) and `betting_unified._make_bet`; the morning run asks the gates nothing since 2026-12-06. A new writer of the real journal must ask `money_verdict` (`tests/test_risk_gates_reach_the_stake.py::test_every_writer_of_real_money_asks_the_gates_and_nobody_else_sizes_on_them` lists the writers). Tests: that file, `tests/test_post_settlement_risk_check.py`, `tests/test_risk_gate_base_bankroll.py`
 
 #### 🔧 `scripts/betting/verify_invariants.py` — grade A · keep
 - **Does:** Invariant verification CLI: checks ledger↔bankroll↔history agreement, detects cache drift, validates bet status values, and reports violations with repair instructions.

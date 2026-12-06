@@ -526,6 +526,9 @@ def _build_health_state_change(monkeypatch, tmp_path):
 
 _CARD_BUILDERS = [
     ("no_action", lambda mp, tp: N.notify_no_action([_NASTY, "Roma vs Lecce"])),
+    ("no_action_on_paper", lambda mp, tp: N.notify_no_action(
+        [_NASTY, "Roma vs Lecce"],
+        on_paper={_NASTY: ["Over 2.5 @ 2.45: risk pause: risk gates unreadable (<class 'OSError'> & co)"]})),
     ("journal_rejected", lambda mp, tp: N.notify_journal_rejected([f"{_NASTY} OVER 1.5 -> old"], 3)),
     ("market_promotion", lambda mp, tp: N.notify_market_promotion([
         {"kind": "promoted", "market": _NASTY, "reason": "bar cleared",

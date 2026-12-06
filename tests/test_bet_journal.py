@@ -357,6 +357,30 @@ class TestJournalIO:
         journal = _load_journal()
         assert journal["bets"] == {}
 
+    @pytest.mark.parametrize("damaged", ['{"bets": {"a": {"status": "won", "profit": 12.5},}}', "[1, 2]", ""])
+    def test_a_journal_that_cannot_be_read_is_never_written_over(self, clean_journal, damaged):
+        """A reader of a damaged journal gets "no bets". The next add_bet got
+        the same, added its one and saved: the file (every settled bet in it,
+        the whole bankroll history) replaced by a journal of one row. A comma
+        left out in a hand edit was enough."""
+        from scripts.betting.bet_journal import add_bet, get_pending_bets
+
+        clean_journal.parent.mkdir(parents=True, exist_ok=True)
+        clean_journal.write_text(damaged)
+        assert get_pending_bets() == [], "a reader is still answered"
+        with pytest.raises(ValueError, match="could not be read .* it is not written over"):
+            add_bet({"match": "Roma vs Milan", "date": "2026-12-13", "market": "O/U 2.5", "selection": "Over 2.5",
+                     "odds": 2.1, "stake": 10.0, "edge_pct": 8.0})
+        with pytest.raises(ValueError, match="not written over"):
+            _save_journal(_load_journal())
+        assert clean_journal.read_text() == damaged, "the damaged file is as it was, for a person to mend"
+
+        # no file at all is a first bet, as before
+        clean_journal.unlink()
+        assert add_bet({"match": "Roma vs Milan", "date": "2026-12-13", "market": "O/U 2.5", "selection": "Over 2.5",
+                        "odds": 2.1, "stake": 10.0, "edge_pct": 8.0})
+        assert len(get_pending_bets()) == 1
+
 
 def test_last_seasons_settled_bet_never_blocks_this_seasons(tmp_path):
     """Serie A fixtures repeat every season. Until 2026-09-05 the

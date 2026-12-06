@@ -593,6 +593,9 @@ function gateLabel(gate, problem) {
   if (!gate && problem) return { text: 'risk verdict unreadable', color: 'var(--amber)' };
   if (!gate) return { text: 'no risk verdict on file', color: 'var(--text-tertiary)' };
   if (!gate.allow_betting) return { text: 'betting paused', color: 'var(--red)' };
+  // a stopped family first: its real stakes are off, whatever the level is
+  const stopped = gate.stopped || [];
+  if (stopped.length) return { text: 'real stakes off: ' + stopped.join(', '), color: 'var(--red)' };
   if (gate.reduce_stakes) {
     const pct = Math.round((gate.stake_multiplier == null ? 1 : gate.stake_multiplier) * 100);
     return { text: 'stakes at ' + pct + '%', color: 'var(--amber)' };
@@ -1104,6 +1107,7 @@ function renderHealthMonitor(data) {
   if (staleKeys.length) issues.push({ text: `Stale data: ${staleKeys.join(', ')}`, critical: false });
   if (gate && !gate.allow_betting) issues.push({ text: 'Betting paused: ' + (gate.reason || 'risk gate'), critical: true });
   else if (gate && gate.reduce_stakes) issues.push({ text: gate.reason || 'Stakes reduced by the risk gate', critical: false });
+  if (gate && gate.allow_betting) (gate.stopped || []).forEach(rec => issues.push({ text: 'Real stakes off on ' + rec + ': its selections go on paper', critical: true }));
 
   const anyCritical = issues.some(i => i.critical);
   badge.textContent = issues.length ? issues.length + (issues.length === 1 ? ' issue' : ' issues') : 'OK';

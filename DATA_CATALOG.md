@@ -5216,6 +5216,14 @@ writer of a closing price, before kickoff, and only for the bet's own match (clu
 `is_the_bets_fixture`). `history.json` and `bankroll.json` are snapshots `ledger.rebuild_caches()` writes
 from it.
 
+`risk_scale` (2026-12-06) is the risk gates' cut inside the row's stake when the bet was ticketed (1.0 =
+full, 0.5 = a drawdown or losing-run warning; None on rows written before that day and on a stake a person
+typed in the chat). It is written once: a pending row keeps that level when the gates change between two
+runs of its match's window (`betting_unified.journal_real_bets`, `bet_journal.ticketed_risk_scale`).
+`data/betting/risk_state.json` is the gates' last verdict (`risk_controls.check_risk_gates`, rewritten by
+every read; `unreadable: true` with closed gates when the journal could not be read), the file /betting and
+/system show; `checks.market_health.killed` names a market family whose real stakes are off.
+
 Four more files held bets or closing prices until 2026-12-05. None has a writer or a reader now; the last
 copies are under `data/betting/archive/second_bet_stores_removed_20261205/` (and the February originals
 under `data/betting/legacy/`):
@@ -5866,7 +5874,7 @@ three-defender shapes on total points *including* the modifier.
 | `data/upcoming/pick_markets_raw.json` | `odds_fetcher.fetch_pick_markets` (T-6h/T-3h stages + pre-kickoff, 45-min gate/event) | `{fetched_at, league, events{<odds_api_event_id>: {home, away, home_raw, away_raw, commence, fetched_at, bookmakers[{title, markets[{key, outcomes[{name, description, point, price}]}]}]}}}` | RAW outcome naming kept verbatim (team names in `h2h_h1`, `Juventus/Draw` in HT/FT, `Juventus:1\|AC Milan:0` in correct score, full player names in `description`). 10 markets, 10 credits/event (was 16; corners/cards alt totals, first/last scorer and card props dropped 2026-09-05, nothing read them; `btts_h1` + `double_chance_h1` now priced by the simulator rows `Goal 1° tempo` / `Doppia chance 1° tempo`). |
 | `data/betting/picks_journal.json` | `picks.journal_lean` (T-30 only, kickoff ≤ 3h; headline + best exotic + every in-band angle, dedup per market+date) | bet_journal schema + `extra{bet_type, player, team, source, tier, side, line, lineup, start_pct}`; `market` = Odds API key, `selection` embeds the player; `sharp_implied_prob` is null (1/odds of the placed price made every CLV a fake 0.0 until 2026-09-05); `closing_odds` set by the grader from the feed's last price | Flat €10 paper. Settled by `picks.settle_picks` from auto_settle; `picks.picks_record()` = per-market ROI/CLV bar. Never touches bankroll/history. |
 | `data/betting/market_promotion.json` | `market_promotion.evaluate_promotions` (after every `settle_picks`; idempotent) | `{updated_at, bar, demotion_bar, markets{<market key>: {status: paper\|promoted, since, record_from, paper{n, won, roi_pct, z, profit, mean_clv_pct, n_clv}, real{...}\|null, distance, reason, snapshot, promoted_at, demoted_at}}}` | Which paper markets have earned REAL stakes (≥50 settled, ROI>0, z≥1, CLV>0 when ≥20 closing prices). A promoted market's LEAN is mirrored into `bet_journal.json` (`pipeline_status: pick:promoted`, `extra.picks_ref`, Kelly×0.5 cap 1.5%) and settled with its paper entry. Rendered by `/record` and the Monday digest. **Never hand-edit** — the gate is the product. |
-| `data/pipeline/risk_check_state.json` | `scheduler._after_a_new_settlement` (the settlement job, every tick) | `{settled_at, checked_at}` | the newest real-journal `settled_at` the loss-streak card and the risk gates have been run on: they run once per settlement, whoever settled it. Delete it and they run once more on the next tick. |
+| `data/pipeline/risk_check_state.json` | `scheduler._after_a_new_settlement` (the settlement job, every tick) | `{settled_at, checked_at, verdict}` | the newest real-journal `settled_at` the loss-streak card and the risk gates have been run on: they run once per settlement, whoever settled it. `verdict` (`allow_betting`, `reduce_stakes`, `stake_multiplier`, `stopped` = family -> its record) is the gates' answer at that check: the next check pushes a card only for what changed (a pause that begins, another stake level, a market family stopped or back). Delete it and they run once more on the next tick. |
 
 
 ### Reliability state files (added 2026-09-06)

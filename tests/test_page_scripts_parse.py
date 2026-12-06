@@ -313,6 +313,49 @@ def test_the_betting_pages_market_table_renders_what_the_engine_holds(tmp_path):
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
+def test_the_betting_page_says_when_a_market_family_has_no_real_stakes(tmp_path, monkeypatch):
+    """A family's own stop leaves `allow_betting` true, and the page said
+    "Risk: OK" over the one family that bets going to paper. The banner is run
+    in node on the verdict the gates themselves write for such a record."""
+    from scripts.betting import risk_controls as rc
+
+    lost = [{"status": "lost", "profit": -10.0, "market": "O/U 2.5", "stake": 10.0}] * 10
+    won = [{"status": "won", "profit": 100.0, "market": "DC", "stake": 10.0}] * 2
+    monkeypatch.setattr("scripts.betting.ledger.get_initial_bankroll", lambda: 1000.0)
+    monkeypatch.setattr(rc, "_load_settled_bets", lambda: lost + won)
+    stopped = rc.check_risk_gates()
+    assert stopped["allow_betting"] is True and rc.stopped_families(stopped)
+    monkeypatch.setattr(rc, "_load_settled_bets", lambda: [])
+    open_gates = rc.check_risk_gates()
+
+    with W.app.test_client() as client:
+        html = client.get("/betting").get_data(as_text=True)
+    script = "\n".join(block["body"] for block in _inline_scripts(html))
+    program = "\n".join([
+        "const drawn = [];",
+        "const element = () => ({ id: '', style: {}, innerHTML: '', textContent: '',"
+        " after(next) { drawn.push(next); }, remove() { drawn.splice(drawn.indexOf(this), 1); } });",
+        "const bar = element();",
+        "const document = { createElement: element,"
+        " getElementById: (id) => id === 'freshness-bar' ? bar : (drawn.find(e => e.id === id) || null) };",
+        _function_source(script, "renderRiskState"),
+        f"renderRiskState({json.dumps(stopped)});",
+        "const first = drawn.map(e => e.id + '|' + e.textContent + e.innerHTML).join('\\n');",
+        # the page loads its data again after a settlement: one banner, the latest
+        f"renderRiskState({json.dumps(open_gates)});",
+        "process.stdout.write(first + '\\n----\\n' + drawn.map(e => e.id + '|' + e.textContent + e.innerHTML).join('\\n'));",
+    ])
+    path = tmp_path / "risk_banner.js"
+    path.write_text(program)
+    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    first, second = run.stdout.split("\n----\n")
+    assert "risk-stopped|Real stakes off on O/U (10 bets, -100.0% ROI): its selections go on paper." in first
+    assert first.count("risk-banner|") == 1
+    assert "risk-stopped" not in second and second.count("risk-banner|") == 1 and "Risk: OK" in second
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
 def test_the_analytics_market_table_is_the_ledgers_record_and_adds_up_to_its_total(tmp_path):
     """The table read a report file a post-run job wrote from a snapshot of the
     journal, won and lost bets only: "188 settled / EUR 2296 staked" under tiles
@@ -548,7 +591,7 @@ def test_the_system_page_serves_the_gates_verdict_the_monitors_report_and_the_la
     rebuild, and the page drew two green API-key dots from nothing."""
     body = _system_payload(tmp_path, monkeypatch, gate=GATE_HALVED, monitor=MONITOR_KEYLESS,
                            state={"last_run": "2026-12-06T01:00:34+00:00", "last_run_status": "success"})
-    assert body["risk_gate"] == GATE_HALVED
+    assert body["risk_gate"] == {**GATE_HALVED, "stopped": []}
     assert body["last_run"] == "2026-12-06T01:00:34+00:00" and body["last_run_status"] == "success"
     assert body["monitor"]["odds_api_key"]["keyless"] is True
     assert body["monitor"]["issues"] == [{"level": "WARNING", "text": "[odds_api] ODDS_API_KEY not set <no key>"}]
@@ -556,6 +599,15 @@ def test_the_system_page_serves_the_gates_verdict_the_monitors_report_and_the_la
     for second_copy in ("generated_at", "betting_performance", "prediction_accuracy", "feature_drift",
                         "confidence_calibration"):
         assert second_copy not in body, second_copy
+
+
+def test_the_system_page_names_a_market_family_the_gates_have_stopped(tmp_path, monkeypatch):
+    """A family's own stop leaves `allow_betting` true: the payload said
+    nothing, and O/U is the one family that bets."""
+    gate = {"allow_betting": True, "reduce_stakes": False, "stake_multiplier": 1.0, "reason": "All checks passed",
+            "checks": {"market_health": {"killed": {"O/U": "O/U (12 bets, -23.4% ROI)"}}}}
+    body = _system_payload(tmp_path, monkeypatch, gate=gate)
+    assert body["risk_gate"]["stopped"] == ["O/U (12 bets, -23.4% ROI)"]
 
 
 def test_the_system_page_says_when_no_verdict_is_on_file(tmp_path, monkeypatch):
@@ -596,6 +648,13 @@ def test_no_second_dashboard_file_is_written_or_read():
      {**MONITOR_KEYLESS, "issues": [], "checks": {"odds_api_key": {"status": "OK", "detail": "Key valid, 480 of 500"}}},
      ["betting paused", "Betting paused: Drawdown 26% over the limit", "Key valid, 480 of 500", "dot--green"],
      ["stakes at", "every bet is paper"]),
+    # a stopped family: betting is "allowed" and the one family that bets has no real stakes
+    ({"allow_betting": True, "reduce_stakes": False, "stake_multiplier": 1.0, "reason": "All checks passed",
+      "stopped": ["O/U (12 bets, -23.4% ROI)"]},
+     {**MONITOR_KEYLESS, "issues": [], "checks": {"odds_api_key": {"status": "OK", "detail": "Key valid, 480 of 500"}}},
+     ["real stakes off: O/U (12 bets, -23.4% ROI)",
+      "Real stakes off on O/U (12 bets, -23.4% ROI): its selections go on paper"],
+     ["no restriction", "All systems healthy"]),
     (None, None, ["no risk verdict on file", "No monitor report on file", "not checked yet"], ["no restriction"]),
     ("unreadable", "unreadable",
      ["risk verdict unreadable", "The risk gate verdict could not be read: risk_state.json is not valid JSON",

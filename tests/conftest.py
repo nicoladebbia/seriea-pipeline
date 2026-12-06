@@ -541,6 +541,15 @@ def ledger_in_tmp(tmp_path, monkeypatch):
     ):
         monkeypatch.setattr(_ledger, name, tmp_path / fname)
 
+    # the risk gates read the same journal, through the PRODUCTION reader (the
+    # autouse fixture below hands them an empty record so no test reads the
+    # live one; a copy of the reader's body stood here, so no test ran the
+    # reader itself and putting its old ``except Exception: return []`` back
+    # kept every test green)
+    from scripts.betting import risk_controls as _rc
+
+    monkeypatch.setattr(_rc, "_load_settled_bets", _production_settled_reader())
+
     def _forget_cached_metrics() -> None:
         # web.app keeps ledger.get_metrics() for 15 s: a page asked under this
         # fixture left the tmp ledger's numbers for the next test file to read
@@ -598,6 +607,41 @@ def _risk_state_isolated(tmp_path, monkeypatch):
     from scripts.betting import risk_controls as _rc
 
     monkeypatch.setattr(_rc, "RISK_STATE_PATH", tmp_path / "risk_state.json")
+
+
+_PRODUCTION_READERS: dict = {}
+
+
+def _production_settled_reader():
+    """risk_controls._load_settled_bets as the module defines it, kept from
+    before the first test patched it."""
+    from scripts.betting import risk_controls as _rc
+
+    return _PRODUCTION_READERS.setdefault("settled", _rc._load_settled_bets)
+
+
+@pytest.fixture(autouse=True)
+def _risk_gates_read_no_live_record(monkeypatch):
+    """The betting engine sizes every bet through the risk gates, and the
+    gates read the real journal's settled record: without this a test of a
+    stake halves on the day the live bankroll is 15% off its peak. A test of
+    the gates hands them its own record (``_load_settled_bets``); a test with
+    ``ledger_in_tmp`` reads the journal it wrote there, as in production."""
+    from scripts.betting import risk_controls as _rc
+
+    _production_settled_reader()
+    monkeypatch.setattr(_rc, "_load_settled_bets", lambda: [])
+
+
+@pytest.fixture(autouse=True)
+def _risk_limits_are_not_the_live_files(tmp_path, monkeypatch):
+    """The risk limits are a person's to change (config/bankroll.yaml: raising
+    one is how a pause is lifted) and the gates read the file at every call.
+    A test of a stake reads the hardcoded copy of them instead: no file at the
+    path the loader looks at. A test of the file hands the loader its own."""
+    from scripts.betting import bankroll_loader as _bl
+
+    monkeypatch.setattr(_bl, "_CONFIG_PATH", tmp_path / "no_bankroll.yaml")
 
 
 @pytest.fixture(autouse=True)

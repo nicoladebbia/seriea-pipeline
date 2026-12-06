@@ -1395,7 +1395,7 @@ def refresh_odds_api_fixture_list(max_age_h: float = 24.0) -> int | None:
 
 
 def run_pipeline(bankroll: float = 0, quick: bool = False, leagues: list = None) -> bool:
-    """Execute the betting pipeline with health check + risk controls gates.
+    """Execute the full pipeline after a health check (which stops nothing).
 
     Args:
         bankroll: Bankroll amount (0 = auto-load from journal).
@@ -1444,12 +1444,14 @@ def run_pipeline(bankroll: float = 0, quick: bool = False, leagues: list = None)
             _last_alert = _alert_cache_path.read_text().strip() if _alert_cache_path.exists() else ""
             if _alert_key != _last_alert:
                 send_notification(
-                    "\n".join(critical_msgs) + "\n\nPipeline will run predictions but skip betting.",
+                    # the sentence that stood here ("...but skip betting") was not
+                    # true: nothing reads this status before a bet. The engine's
+                    # own checks (price, model, risk gates) judge each bet.
+                    "\n".join(critical_msgs) + "\n\nThe run goes on; this report stops no bet by itself.",
                     title="HEALTH WARNING: Issues Detected"
                 )
                 _alert_cache_path.write_text(_alert_key)
             # Don't abort — still run predictions and odds updates.
-            # The risk gate below will handle betting pause separately.
         elif status == "WARNING":
             warning_msgs = [msg for lvl, msg in issues if lvl == "WARNING"]
             log.warning("HEALTH CHECK WARNING: %s", "; ".join(warning_msgs))
@@ -1458,24 +1460,12 @@ def run_pipeline(bankroll: float = 0, quick: bool = False, leagues: list = None)
     except Exception as e:
         log.warning("Health check failed: %s — proceeding anyway", e)
 
-    # Risk controls gate — check before running
-    try:
-        from scripts.betting.risk_controls import check_risk_gates
-        gates = check_risk_gates(bankroll=bankroll)
-        if not gates["allow_betting"]:
-            log.warning("RISK GATE BLOCKED: %s", gates["reason"])
-            send_notification(
-                f"Betting paused: {gates['reason']}",
-                title="RISK CONTROL: Betting Paused"
-            )
-            return True  # Not a pipeline failure, just a risk pause
-        if gates["reduce_stakes"]:
-            log.warning("RISK: Stakes reduced to %.0f%%", gates["stake_multiplier"] * 100)
-            # Adjust bankroll to reduce stakes
-            bankroll = bankroll * gates["stake_multiplier"]
-            log.info("Effective bankroll reduced to %.0f for this run", bankroll)
-    except Exception as e:
-        log.warning("Risk controls check failed: %s — proceeding with caution", e)
+    # No risk gate here. The betting engine reads the gates where a stake is
+    # made (risk_controls.money_verdict): this run places no bet, and until
+    # 2026-12-06 the gate stood here alone. A pause returned before the
+    # pipeline ran (no data, no predictions) while the T-30 run went on
+    # journaling real bets, and the "reduced" bankroll it passed down was
+    # overwritten by the engine with the live one.
 
     cmd = [
         sys.executable,
@@ -1795,19 +1785,88 @@ def _maybe_proof_of_edge() -> None:
         log.debug("Proof-of-edge check failed: %s", e)
 
 
-def _post_settlement_risk_check() -> dict:
-    """Run the risk gates and push a card when they pause betting. Never raises."""
+def _stake_level(gates: dict | None) -> float:
+    """The share of a full stake the gates leave to real money: 0 on a pause."""
+    if not gates:
+        return 1.0
+    if not gates.get("allow_betting", True):
+        return 0.0
+    multiplier = gates.get("stake_multiplier")
+    return float(multiplier) if gates.get("reduce_stakes") and multiplier is not None else 1.0
+
+
+def _stopped(verdict: dict | None) -> dict[str, str]:
+    """Family -> its record for each market family a verdict stops: the gates'
+    own answer, or the copy the marker keeps of it (``stopped``)."""
+    if not verdict:
+        return {}
+    kept = verdict.get("stopped")
+    if isinstance(kept, dict):
+        return {str(family): str(record) for family, record in kept.items()}
+    from scripts.betting.risk_controls import stopped_families
+
+    return stopped_families(verdict)
+
+
+def _risk_verdict_to_keep(gates: dict) -> dict:
+    """What the marker keeps of a verdict: everything the next check compares."""
+    return {"allow_betting": bool(gates.get("allow_betting", True)), "reduce_stakes": bool(gates.get("reduce_stakes")),
+            "stake_multiplier": gates.get("stake_multiplier"), "stopped": _stopped(gates)}
+
+
+def _post_settlement_risk_check(previous: dict | None = None) -> dict:
+    """Run the risk gates and push a card for what CHANGED since the last
+    check (``previous``: the verdict kept in the marker): real stakes paused,
+    a new stake level, a market family stopped or back. Never raises.
+
+    The engine applies the verdict (risk_controls.money_verdict); this is the
+    announcement. A cut or its end halves or doubles the money on the next
+    slip, the same reason the promotion gate announces its flips. A state
+    that stands sends nothing: bets already open go on settling during a
+    pause, and each of them used to send the pause card again.
+
+    The gates are read as the engine reads them (``read_gates``): a journal
+    that cannot be read is a pause there, so it is announced as one here.
+    """
     try:
-        from scripts.betting.risk_controls import check_risk_gates
-        gates = check_risk_gates()
+        from scripts.betting.risk_controls import read_gates
+        gates = read_gates()
     except Exception as e:  # noqa: BLE001 - settlement already happened; say so and go on
         log.error("Post-settlement risk check failed: %s", e)
         return {}
-    if not gates.get("allow_betting", True):
+    level, was = _stake_level(gates), _stake_level(previous)
+    if level == 0.0:
         log.warning("RISK GATE: %s", gates.get("reason"))
+        if was != 0.0:
+            send_notification(
+                f"Post-settlement risk check: {gates.get('reason')}\n\n"
+                "Real stakes are off; selections go on paper. The pause is read from the real journal: "
+                "it lifts when bets already open bring the record back, or a limit in config/bankroll.yaml is changed.",
+                title="RISK CONTROL: Betting Paused"
+            )
+    elif level != was:
+        log.warning("RISK GATE: stake level x%g (was x%g): %s", level, was, gates.get("reason"))
         send_notification(
-            f"Post-settlement risk check: {gates.get('reason')}",
-            title="RISK CONTROL: Betting Paused"
+            f"Stakes are at x{level:g} of the usual size (were x{was:g}): {gates.get('reason')}",
+            title="RISK CONTROL: Stakes back to full" if level >= 1.0 else f"RISK CONTROL: Stakes x{level:g}"
+        )
+    # A stopped family is a verdict of its own: the stake level above does not
+    # move with it, so until 2026-12-06 O/U (the one family that bets) could
+    # lose its real stakes with no card, no alert and "betting allowed" on the page.
+    stopped, were_stopped = _stopped(gates), _stopped(previous)
+    for family in sorted(set(stopped) - set(were_stopped)):
+        log.warning("RISK GATE: real stakes off on %s", stopped[family])
+        send_notification(
+            f"Real stakes are off on {stopped[family]}: its selections go on paper, no other market is cut. "
+            "The stop is read from the family's whole real record: it lifts when bets already open bring "
+            "the record back, or its limit in config/bankroll.yaml is changed.",
+            title=f"RISK CONTROL: {family} stopped"
+        )
+    for family in sorted(set(were_stopped) - set(stopped)):
+        log.warning("RISK GATE: %s is back on real stakes", family)
+        send_notification(
+            f"{family} is back on real stakes (it was stopped: {were_stopped[family]}).",
+            title=f"RISK CONTROL: {family} back on"
         )
     return gates
 
@@ -1835,11 +1894,17 @@ def _settlement_awaiting_risk_check() -> str:
     except Exception as e:  # noqa: BLE001 - a settlement tick must not die on the read
         log.warning("risk check: the journal's newest settlement could not be read: %s", e)
         return ""
-    try:
-        seen = str(json.loads(_RISK_CHECK_MARKER.read_text()).get("settled_at") or "")
-    except (OSError, ValueError, AttributeError):
-        seen = ""
+    seen = str(_risk_check_marker().get("settled_at") or "")
     return newest if newest and newest > seen else ""
+
+
+def _risk_check_marker() -> dict:
+    """What the last risk check left: the settlement it saw and its verdict."""
+    try:
+        marker = json.loads(_RISK_CHECK_MARKER.read_text())
+    except (OSError, ValueError):
+        return {}
+    return marker if isinstance(marker, dict) else {}
 
 
 def _after_a_new_settlement() -> bool:
@@ -1867,10 +1932,15 @@ def _after_a_new_settlement() -> bool:
                                recent_bets=stats.get("recent_losses", []))
     except Exception as e:  # noqa: BLE001
         log.debug("Post-settlement notification extras failed: %s", e)
-    _post_settlement_risk_check()
+    previous = _risk_check_marker().get("verdict")
+    gates = _post_settlement_risk_check(previous if isinstance(previous, dict) else None)
+    # a check that could not run keeps the last verdict: the next one still
+    # compares with what was last announced
+    verdict = _risk_verdict_to_keep(gates) if gates else previous
     try:
         _RISK_CHECK_MARKER.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(_RISK_CHECK_MARKER, {"settled_at": newest, "checked_at": now_utc().isoformat()})
+        atomic_write_json(_RISK_CHECK_MARKER, {"settled_at": newest, "checked_at": now_utc().isoformat(),
+                                               "verdict": verdict})
     except OSError as e:
         log.warning("risk check marker not written (%s): the gates are checked again next tick", e)
     return True

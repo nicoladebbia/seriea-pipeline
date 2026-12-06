@@ -55,8 +55,8 @@ dependencies = [
     # Not only the dashboard: scripts/pipeline/telegram_bot.py (a launchd job) imports
     # web.advisor at module level, and web/advisor.py imports flask at module level.
     "flask>=3.1",
-    # config/bankroll.yaml: without PyYAML scripts/betting/bankroll_loader.py silently falls
-    # back to hardcoded defaults that lack the three exposure caps.
+    # config/bankroll.yaml (the risk limits): without PyYAML scripts/betting/bankroll_loader.py
+    # falls back to its hardcoded copy of them.
     "pyyaml>=6.0",
 ]
 

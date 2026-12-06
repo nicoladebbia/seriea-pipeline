@@ -395,10 +395,13 @@ class ValueBet:
 
     # Entry timing (populated by EntryTimingAnalyzer)
     entry_timing: dict = field(default_factory=dict)
-    stake_scale: float = 1.0     # incumbent ladder multiplier on Kelly and cap (market_promotion)
-    stake_note: str = ""         # why the multiplier is what it is
-    paper: bool = False          # rung zero (market_promotion.price_evidence): journaled on paper, never real
-    paper_reason: str = ""       # what the market still has to show before it stakes real money
+    stake_scale: float = 1.0     # share of the full stake: the incumbent ladder (market_promotion) x the risk gates' cut
+    stake_note: str = ""         # why the multiplier is what it is (each of the two that is under 1)
+    risk_scale: float = 1.0      # the risk gates' cut alone (risk_controls.money_verdict), applied by apply_risk_cut
+    risk_note: str = ""          # the gates' reason, "" when they are open
+    risk_cut_applied: bool = False  # the stake already carries risk_scale (apply_risk_cut runs once per bet)
+    paper: bool = False          # journaled on paper, never real: rung zero (price_evidence) or the risk gates
+    paper_reason: str = ""       # what stands between this selection and real money
     kickoff: str = ""            # the priced event's commence_time (UTC ISO); "" when the odds carry none
     price_source: str = ""       # who quoted the price (odds row `source`)
     priced_at: str = ""          # when the source sampled it (odds row `priced_at`); "" = cannot be aged
@@ -717,11 +720,53 @@ def _same_match_day(bet_date, kickoff: str) -> bool:
     return ko is not None and abs((ko.date() - day).days) <= 1
 
 
+def held_tickets(paper_candidates: List["ValueBet"]) -> List[dict]:
+    """The engine's own PENDING rows in the real journal for selections this
+    run can only make on paper (a market that lost real stakes, the family's
+    stop, a pause): the tickets journal_real_bets leaves standing.
+
+    Each is real money on its match. The book of real selections is built
+    around them (select_books): the run after Over 1.5 was ticketed and its
+    line went back to paper would otherwise take Over 2.5 as well, two real
+    tickets on a match the rules give one."""
+    if not paper_candidates:
+        return []
+    from scripts.betting.bet_journal import _generate_bet_id, _load_journal
+
+    on_file = _load_journal().get("bets", {})
+    rows = []
+    for bet in paper_candidates:
+        row = on_file.get(_generate_bet_id(bet.date, bet.match, bet.market, bet.selection))
+        if isinstance(row, dict) and row.get("status") == "pending" and row.get("pipeline_status") == "current":
+            rows.append(row)
+    return rows
+
+
 def journal_real_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
-                      kickoffs: Dict[str, str] | None = None, now: datetime | None = None) -> Dict:
+                      kickoffs: Dict[str, str] | None = None, now: datetime | None = None,
+                      held: List["ValueBet"] | None = None) -> Dict:
     """THE writer of an engine bet in the real journal. Returns ``recorded``
-    (how many the journal accepted), ``blocked`` (offered and refused, one line
-    each), ``waiting`` (selected, not yet inside their window) and ``withdrawn``.
+    (how many the journal accepted from THIS run), ``theirs`` (already on the
+    journal as somebody else's entry, left as placed), ``blocked`` (offered
+    and refused, one line each), ``waiting`` (selected, not yet inside their
+    window), ``withdrawn`` and ``held``.
+
+    A bet on the journal was ticketed, and somebody may have placed it. What
+    decides NEW money does not reach back for it:
+
+    - ``held`` is this run's PAPER candidates (a risk pause, the market's own
+      stop, a market that lost real stakes, a price too old to take). A
+      pending row for one of them stays: the engine still selects it, it only
+      may not stake it now. Without this the first run after a pause withdrew
+      the bet ticketed an hour before, and a superseded bet is never settled.
+    - a pending row keeps the risk cut it was ticketed at (``risk_scale`` on
+      the row): a cut that began or ended between two runs of one match's
+      window does not halve or double a stake already on a ticket. Price and
+      bankroll go on refreshing the row as before.
+    - a pending row of the same bet that somebody else wrote (a person placed
+      it through the chat, at their own price and stake) is theirs: the engine
+      neither withdraws it nor writes its own numbers over it. It did the
+      second at its next cycle, fifteen minutes after the person placed it.
 
     The two rules of the paper record below, which the money path did not have:
 
@@ -756,9 +801,34 @@ def journal_real_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
         log.info("Journal: %d selection(s) outside their %gh kickoff window, not journaled by this run",
                  len(waiting) - len(undated), JOURNAL_WINDOW_H)
 
+    on_file = _load_journal().get("bets", {})
+
+    def _ticketed(bet_id: str) -> dict | None:
+        row = on_file.get(bet_id)
+        ok = isinstance(row, dict) and row.get("status") == "pending" and row.get("pipeline_status") == "current"
+        return row if ok else None
+
     recorded = 0
+    not_ours = 0
     blocked: list[str] = []
     for bet in due:
+        stake = bet.stake_amount
+        own_id = _generate_bet_id(bet.date, bet.match, bet.market, bet.selection)
+        theirs = on_file.get(own_id)
+        if isinstance(theirs, dict) and theirs.get("status") == "pending" and theirs.get("pipeline_status") != "current":
+            log.info("Journal: %s %s is on the journal as somebody else's entry (%s), left as placed",
+                     bet.match, bet.selection, theirs.get("pipeline_status") or "no writer named")
+            # not "recorded": that count is what the store accepted from this
+            # run, and this run wrote nothing
+            not_ours += 1
+            continue
+        row = _ticketed(own_id)
+        if row is not None and bet.risk_scale > 0:
+            ticketed_at = 1.0 if row.get("risk_scale") is None else float(row["risk_scale"])
+            if ticketed_at != bet.risk_scale:
+                stake = round(bet.stake_amount * ticketed_at / bet.risk_scale, 2)
+                log.info("Journal: %s %s keeps the stake level it was ticketed at (x%g, the gates say x%g now)",
+                         bet.match, bet.selection, ticketed_at, bet.risk_scale)
         entry = {
             "match": bet.match, "date": bet.date, "market": bet.market, "selection": bet.selection,
             "model_prob": bet.model_prob, "sharp_implied_prob": bet.sharp_implied_prob,
@@ -769,9 +839,12 @@ def journal_real_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
             # 2026-12-05 only a hand run passed it on; every bet the T-30 run
             # journaled had none, so no movement was ever on file.
             "entry_sharp_odds": bet.entry_sharp_odds, "entry_sharp_book": bet.entry_sharp_book,
-            "stake": bet.stake_amount, "confidence": bet.confidence_tier,
+            "stake": stake, "confidence": bet.confidence_tier,
             "league": getattr(bet, "league", "serie_a") or "serie_a",
             "pipeline_status": "current",
+            # the risk gates' cut in the stake (kept by the row from its first
+            # write: add_bet does not refresh it)
+            "risk_scale": bet.risk_scale,
         }
         if placed_at:
             entry["placed_at"] = placed_at
@@ -786,9 +859,14 @@ def journal_real_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
             blocked.append(f"{bet.match} {bet.selection} -> {bet_id or 'rejected'}")
 
     withdrawn = 0
+    on_paper = {_generate_bet_id(b.date, b.match, b.market, b.selection): b for b in (held or [])}
+    kept = [bet_id for bet_id in on_paper if _ticketed(bet_id) is not None]
+    if kept:
+        log.warning("Journal: %d bet(s) already on the journal stand although this run would not stake them: %s",
+                    len(kept), "; ".join(f"{bet_id} ({on_paper[bet_id].paper_reason})" for bet_id in kept[:4]))
     priced_now = {m: ko for m, ko in (kickoffs or {}).items() if _in_journal_window(ko, now)}
     if priced_now:
-        keep = {_generate_bet_id(b.date, b.match, b.market, b.selection) for b in due}
+        keep = {_generate_bet_id(b.date, b.match, b.market, b.selection) for b in due} | set(on_paper)
         gone = [
             (bet_id, None) for bet_id, row in _load_journal().get("bets", {}).items()
             if isinstance(row, dict) and row.get("status") == "pending"
@@ -799,7 +877,8 @@ def journal_real_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
         if withdrawn:
             log.info("Journal: %d pending bet(s) withdrawn (no longer selected before kickoff): %s",
                      withdrawn, "; ".join(bet_id for bet_id, _ in gone[:4]))
-    return {"recorded": recorded, "blocked": blocked, "waiting": len(waiting), "withdrawn": withdrawn}
+    return {"recorded": recorded, "theirs": not_ours, "blocked": blocked, "waiting": len(waiting),
+            "withdrawn": withdrawn, "held": len(kept)}
 
 
 def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
@@ -825,7 +904,13 @@ def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
       nothing is withdrawn.
     """
     from config.leagues import ACTIVE_LEAGUES
-    from scripts.betting.bet_journal import PAPER_JOURNAL_PATH, _generate_bet_id, _load_journal, _save_journal
+    from scripts.betting.bet_journal import (
+        PAPER_JOURNAL_PATH,
+        _generate_bet_id,
+        _load_journal,
+        _save_journal,
+        journal_lock,
+    )
     from scripts.betting.bet_journal import add_bet as journal_add_bet
 
     now = now or now_utc()
@@ -855,6 +940,9 @@ def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
                 "price_source": bet.price_source, "priced_at": bet.priced_at,
                 "price_age_h": None if price_age is None else round(price_age, 2),
                 "takeable_price": price_is_takeable(bet.priced_at, now, bet.price_source)[0],
+                # why it is not real money: an unearned market, a price nobody
+                # can take, or the risk gates (a paused book is told apart)
+                "paper_reason": bet.paper_reason,
             },
         }
         if placed_at:
@@ -866,19 +954,24 @@ def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
     live = {m for m, ko in (kickoffs or {}).items() if _in_journal_window(ko, now)}
     if live:
         keep = {_generate_bet_id(b.date, b.match, b.market, b.selection) for b in due}
-        journal = _load_journal(PAPER_JOURNAL_PATH)
-        dropped = [
-            bet_id for bet_id, row in journal["bets"].items()
-            if isinstance(row, dict) and row.get("status") == "pending" and row.get("match") in live
-            and row.get("pipeline_status") == "paper" and (row.get("league") or "serie_a") in ACTIVE_LEAGUES
-            and bet_id not in keep
-        ]
-        for bet_id in dropped:
-            journal["bets"][bet_id].update(
-                status="voided", profit=0.0, settled_at=now.isoformat(),
-                void_reason="dropped by the engine before kickoff")
+        # read, change and write under the journal's lock: the settlement job
+        # settles this file every five minutes, and a copy read before its
+        # write and saved after it puts a settled row back to pending
+        with journal_lock(PAPER_JOURNAL_PATH):
+            journal = _load_journal(PAPER_JOURNAL_PATH)
+            dropped = [
+                bet_id for bet_id, row in journal["bets"].items()
+                if isinstance(row, dict) and row.get("status") == "pending" and row.get("match") in live
+                and row.get("pipeline_status") == "paper" and (row.get("league") or "serie_a") in ACTIVE_LEAGUES
+                and bet_id not in keep
+            ]
+            for bet_id in dropped:
+                journal["bets"][bet_id].update(
+                    status="voided", profit=0.0, settled_at=now.isoformat(),
+                    void_reason="dropped by the engine before kickoff")
+            if dropped:
+                _save_journal(journal, PAPER_JOURNAL_PATH)
         if dropped:
-            _save_journal(journal, PAPER_JOURNAL_PATH)
             log.info("Paper journal: %d pending selection(s) withdrawn (no longer selected): %s",
                      len(dropped), "; ".join(dropped[:4]))
     return n
@@ -1320,6 +1413,14 @@ class UnifiedBettingEngine:
         # trip the demotion bar. The evaluated record decides, not a constant.
         _scale, _scale_why = self._incumbent_stake_scale(market, selection)
         _real, _real_why = self._real_stakes_allowed(market, selection)
+        # The risk gates (drawdown, a run without a win, the floor, this
+        # market's own stop), read here because here is where a bet becomes
+        # real money or paper. Their CUT is not applied here: the stake below
+        # is the uncut one, which every later threshold and exposure cap is
+        # asked of, and apply_risk_cut multiplies it once the books are
+        # selected. A cut changes the size of a bet and never which bets
+        # there are.
+        _risk_real, _risk_mult, _risk_why = self._risk_verdict(market)
         market_kelly *= _scale
         _max_stake = cfg.max_stake_pct * _scale
         kelly_raw = calculate_kelly(model_p, best_o, fraction=1.0)
@@ -1373,8 +1474,60 @@ class UnifiedBettingEngine:
             league=_league,
             match_group=match,
             stake_scale=_scale, stake_note=_scale_why,
-            paper=not _real, paper_reason="" if _real else _real_why,
+            risk_scale=_risk_mult, risk_note=_risk_why,
+            paper=not (_real and _risk_real),
+            paper_reason="; ".join(why for why in ("" if _real else _real_why, "" if _risk_real else _risk_why) if why),
         )
+
+    def apply_risk_cut(self, bets: List[ValueBet]) -> int:
+        """Multiply each bet's stake by the risk gates' cut, once. Returns how
+        many were cut.
+
+        Called after the books are selected. In ``_make_bet`` (the first
+        version) the cut stake was what the later rules were asked of: a bet
+        penalised by the intelligence filters is dropped under 0.3% of the
+        bankroll, and the exposure caps count stake, so half stakes kept a
+        different slate from full ones."""
+        cut = 0
+        for bet in bets:
+            if bet.risk_cut_applied:
+                continue
+            bet.risk_cut_applied = True
+            if bet.risk_note:
+                bet.stake_note = "; ".join(why for why in (bet.stake_note, bet.risk_note) if why)
+            if bet.risk_scale == 1.0:
+                continue
+            bet.stake_pct = round(bet.stake_pct * bet.risk_scale, 2)
+            bet.stake_amount = round(bet.stake_amount * bet.risk_scale, 2)
+            bet.expected_profit = round(bet.expected_profit * bet.risk_scale, 2)
+            bet.stake_scale = round(bet.stake_scale * bet.risk_scale, 4)
+            cut += 1
+        return cut
+
+    def _risk_gates(self) -> Dict:
+        """The risk gates as the real journal stands, read once per engine
+        instance (and written to risk_state.json for the pages by that read).
+        Gates that cannot be read come back closed (risk_controls.read_gates)."""
+        gates = getattr(self, "_risk_gates_cache", None)
+        if gates is None:
+            from scripts.betting.risk_controls import read_gates
+
+            gates = read_gates()
+            self._risk_gates_cache = gates
+            if not gates.get("allow_betting", False):
+                log.warning("RISK: real stakes are OFF, selections go to paper: %s", gates.get("reason"))
+            elif gates.get("reduce_stakes"):
+                log.info("RISK: stakes x%s: %s", gates.get("stake_multiplier"), gates.get("reason"))
+            for stopped in (((gates.get("checks") or {}).get("market_health") or {}).get("killed") or {}).values():
+                log.warning("RISK: real stakes are OFF on %s, its selections go to paper", stopped)
+        return gates
+
+    def _risk_verdict(self, market: str) -> tuple[bool, float, str]:
+        """(real money allowed, stake multiplier, why) for a bet on ``market``:
+        risk_controls.money_verdict on this run's gates."""
+        from scripts.betting.risk_controls import money_verdict
+
+        return money_verdict(self._risk_gates(), market)
 
     def _real_stakes_allowed(self, market: str, selection: str) -> tuple[bool, str]:
         """market_promotion.real_stakes_allowed on the derived state (the same
@@ -1863,7 +2016,10 @@ class UnifiedBettingEngine:
         """
         try:
             import json
-            journal_path = DATA_DIR / "betting" / "bet_journal.json"
+
+            from scripts.betting import bet_journal as _bj
+
+            journal_path = _bj.JOURNAL_PATH   # the journal's own path: one definition
             if not journal_path.exists():
                 return 0.0
             with open(journal_path) as f:
@@ -1884,12 +2040,14 @@ class UnifiedBettingEngine:
         except Exception:
             return 0.0
 
-    def optimize_portfolio(self, all_bets: List[ValueBet]) -> List[ValueBet]:
+    def optimize_portfolio(self, all_bets: List[ValueBet], held: List[dict] | None = None) -> List[ValueBet]:
         """Two-pass portfolio construction for maximum diversification.
 
         Bets are taken in order of expected profit until a cap binds: one a
         match, the per-match / daily / portfolio exposure, half the slip per
-        market group, three bets on one club.
+        market group, three bets on one club. ``held`` is the journal rows of
+        tickets this run leaves standing (held_tickets): each has its match's
+        slot and its share of the exposure before any candidate is taken.
         """
         cfg = self.cfg
         if not all_bets:
@@ -1929,7 +2087,10 @@ class UnifiedBettingEngine:
         # contradictions across multiple pipeline runs.
         try:
             import json as _json
-            _jpath = DATA_DIR / "betting" / "bet_journal.json"
+
+            from scripts.betting import bet_journal as _bj
+
+            _jpath = _bj.JOURNAL_PATH
             if _jpath.exists():
                 with open(_jpath) as _jf:
                     _jdata = _json.load(_jf)
@@ -1946,6 +2107,18 @@ class UnifiedBettingEngine:
                         draw_family_count += 1
         except Exception:
             pass  # Non-critical — worst case we allow a dupe
+
+        for row in held or []:
+            m = str(row.get("match") or "")
+            match_count[m] = match_count.get(m, 0) + 1
+            match_selections.setdefault(m, set()).add(
+                (str(row.get("market") or ""), (str(row.get("selection") or "").split() or [""])[0]))
+            # its stake: only for a match among the candidates (any other
+            # pending row is in existing_exposure_pct already)
+            if cfg.bankroll > 0 and m in current_matches:
+                pct = float(row.get("stake") or 0) / cfg.bankroll * 100
+                match_exposure[m] = match_exposure.get(m, 0) + pct
+                total_exposure += pct
 
         def _is_draw_family(bet) -> bool:
             """Check if bet is draw-sensitive (profits from or is hedged by draw)."""
@@ -2081,8 +2254,13 @@ class UnifiedBettingEngine:
         exposure cap, so the day one O/U line earns real stakes and the other
         has not, a higher-ranked paper Over 1.5 would have dropped the real
         Over 2.5 on the same match."""
-        real = self.optimize_portfolio([b for b in all_bets if not b.paper])
-        paper = self.optimize_portfolio([b for b in all_bets if b.paper])
+        on_paper = [b for b in all_bets if b.paper]
+        standing = held_tickets(on_paper)
+        if standing:
+            log.info("  %d ticket(s) already on the journal for selections that are paper now keep their match's slot: %s",
+                     len(standing), "; ".join(f"{r.get('match')} {r.get('selection')}" for r in standing[:4]))
+        real = self.optimize_portfolio([b for b in all_bets if not b.paper], held=standing)
+        paper = self.optimize_portfolio(on_paper)
         return real, paper
 
     # -----------------------------------------------------------------
@@ -2186,6 +2364,10 @@ class UnifiedBettingEngine:
         log.info("Bankroll: %.0f | Kelly: %.0f%% | Min Edge: %.0f%%",
                  cfg.bankroll, cfg.kelly_fraction * 100, cfg.min_edge_pct)
         log.info("=" * 70)
+        # Read at the head of every run, slate or no slate: the pages show
+        # this run's verdict (risk_state.json), and the log says the stake
+        # level also on a day nothing is sized.
+        self._risk_gates()
 
         # -- Load ALL data sources --
         log.info("\nLoading live data...")
@@ -2288,18 +2470,11 @@ class UnifiedBettingEngine:
         # -- Scan markets for value (respecting per-market enable/disable) --
         mr = cfg.market_rules
 
-        # Auto-kill losing markets from risk controls
-        try:
-            from scripts.betting.risk_controls import RiskConfig, _load_settled_bets, check_market_health
-            _health = check_market_health(_load_settled_bets(), RiskConfig())
-            for _killed in _health.get("kill_markets", []):
-                _mkt = _killed.split("(")[0].strip()
-                for _rule_key in list(mr.keys()):
-                    if _mkt.lower() in _rule_key.lower():
-                        mr[_rule_key]["enabled"] = False
-                        log.warning("Auto-kill: %s disabled (%s)", _rule_key, _killed)
-        except Exception:
-            pass
+        # A market family the risk gates have stopped is still priced: its
+        # selections go to paper with the reason (_risk_verdict). Until
+        # 2026-12-06 a second read of the journal stood here and switched the
+        # family's rules off inside an ``except Exception: pass``: nothing
+        # priced, no near miss, no paper record, and nothing said why.
         self.near_misses = []
         self.no_model_lines = set()
         log.info("\nScanning markets for value (market rules applied)...")
@@ -2404,6 +2579,10 @@ class UnifiedBettingEngine:
         log.info("  Selected: %d bets from %d candidates (%d real, %d paper)",
                  len(selected), len(all_bets), len(selected_real), len(selected_paper))
         self.selected = selected
+
+        # The risk gates' cut, on every candidate (the slip's totals, the
+        # candidates file and the pages show the stake that would be placed).
+        self.apply_risk_cut(all_bets)
 
         # -- Generate bet slip --
         slip = self.generate_bet_slip(selected)
@@ -2654,9 +2833,10 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
     try:
         kickoffs = {m: str(row.get("commence_time") or "")
                     for m, row in load_odds_full().items() if isinstance(row, dict)}
-        outcome = journal_real_bets(slip.bets, placed_at=slip.generated_at, kickoffs=kickoffs)
+        outcome = journal_real_bets(slip.bets, placed_at=slip.generated_at, kickoffs=kickoffs,
+                                    held=[b for b in all_value if b.paper])
         blocked = outcome["blocked"]
-        offered = outcome["recorded"] + len(blocked)
+        offered = outcome["recorded"] + outcome["theirs"] + len(blocked)
         if blocked:
             log.warning("Journal: %d of %d bets NOT recorded: %s", len(blocked), offered, "; ".join(blocked))
             # A rejected bet is money the engine decided to place and the store
@@ -2668,8 +2848,9 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
                 notify_journal_rejected(blocked, offered)
             except Exception as notify_err:
                 log.error("Journal-rejection alert could not be sent: %s", notify_err)
-        log.info("Journal: recorded %d of %d bet(s) due now (%d selected for a later kickoff, %d withdrawn)",
-                 outcome["recorded"], offered, outcome["waiting"], outcome["withdrawn"])
+        log.info("Journal: recorded %d of %d bet(s) due now (%d already placed by somebody else, "
+                 "%d selected for a later kickoff, %d withdrawn)",
+                 outcome["recorded"], offered, outcome["theirs"], outcome["waiting"], outcome["withdrawn"])
     except Exception as e:
         # The slip is on file and the journal is not: the bets of this run are
         # on no record. This was a debug line.

@@ -1,27 +1,43 @@
 #!/usr/bin/env python3
-"""Risk Controls — Pre-betting gates that protect the bankroll.
+"""Risk controls: what the real journal's record lets the next bet be.
 
-Checks run BEFORE generating new bets. If any check fails, betting is
-paused with a clear reason and notification.
+Four checks over the settled real bets (limits in config/bankroll.yaml):
+  1. drawdown from the peak: stakes cut at the warning level, real stakes
+     off at the limit
+  2. a run of bets without a win: the same two levels
+  3. bankroll floor: real stakes off below it
+  4. a market family whose real record is bad enough: real stakes off for it
 
-Controls:
-  1. Max drawdown limit — pause if bankroll drops >X% from peak
-  2. Consecutive loss breaker — pause after N straight losses
-  3. Market kill switch — disable market if live ROI diverges from backtest
-  4. Bankroll floor — hard stop below minimum bankroll
+They are applied where a stake is made, through ONE function
+(``money_verdict``), by every writer of real money: the betting engine
+(``betting_unified._make_bet``), the promoted-pick mirror
+(``market_promotion.journal_promoted``) and the chat's placements
+(``web.advisor``). Real stakes off means the engine's selection goes to PAPER
+with the reason on it and the other two write nothing; a cut multiplies the
+stake once the slate is chosen (``betting_unified.apply_risk_cut``) and never
+changes which bets are selected. A bet already on the journal keeps the level
+it was ticketed at (``risk_scale`` on the row).
+
+Until 2026-12-06 the verdict was applied by the morning run alone, which
+places no bet: it scaled a ``--bankroll`` the engine then overwrote with the
+live one (the log said "Stakes reduced to 50%", the page said 25% of full,
+the stake was the full one), and on a pause it returned before running the
+pipeline at all while the T-30 run went on journaling real bets.
+
+A pause is read from the real journal, and a paused journal stops moving: it
+lifts when a limit in config/bankroll.yaml is changed, not by itself. The
+same holds for a market family's own stop, which reads the family's whole
+real record (no window).
 
 Usage:
-    from scripts.betting.risk_controls import check_risk_gates
+    from scripts.betting.risk_controls import read_gates, money_verdict
 
-    gates = check_risk_gates(bankroll=1000.0)
-    if not gates["allow_betting"]:
-        print(f"BETTING PAUSED: {gates['reason']}")
+    real, multiplier, why = money_verdict(read_gates(), "O/U 2.5")
 """
 
-import json
 import logging
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List
 
@@ -41,42 +57,78 @@ RISK_STATE_PATH = DATA_DIR / "betting" / "risk_state.json"
 # CONFIGURATION
 # =============================================================================
 
-def _load_risk_defaults() -> dict:
-    """Load defaults from config/bankroll.yaml if available."""
-    try:
-        from scripts.betting.bankroll_loader import load_bankroll_config
-        return load_bankroll_config()
-    except Exception:
-        return {}
+_LIMITS: dict = {"stamp": None, "values": None}
 
-_YAML_DEFAULTS = _load_risk_defaults()
+
+def _limits() -> dict:
+    """The limits as config/bankroll.yaml holds them NOW.
+
+    They were read once, when this module was imported. The docs and the pause
+    card say a pause "lifts when a limit in config/bankroll.yaml is changed":
+    true of the T-30 run (a new process every time), not of the dashboard or
+    the Telegram bot, which went on refusing a placement on the old limit and
+    rewrote risk_state.json with the old verdict at every page load, under an
+    engine staking on the new one. Read again whenever the file changes. A
+    file on disk that cannot be read raises (ValueError / ImportError / OSError):
+    read_gates closes the gates on it.
+    """
+    from scripts.betting import bankroll_loader
+
+    path = bankroll_loader._CONFIG_PATH
+    try:
+        st = path.stat()
+        stamp: tuple | None = (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = (str(path), None, None)
+    if _LIMITS["values"] is None or _LIMITS["stamp"] != stamp:
+        values = bankroll_loader.load_bankroll_config(strict=True)
+        _LIMITS.update(stamp=stamp, values=values)
+    return _LIMITS["values"]
+
+
+def _limit(key: str):
+    """default_factory for a RiskConfig field: the yaml's value at the moment
+    the config is made."""
+    return lambda: _limits()[key]
+
+
+def _stress_multiplier() -> float:
+    """The size of a cut for a verdict that names none. Never raises (it is
+    asked while the gates are being closed on limits that cannot be read):
+    the hardcoded copy's value then."""
+    try:
+        return float(_limits()["stress_stake_multiplier"])
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        from scripts.betting.bankroll_loader import _DEFAULTS
+
+        return float(_DEFAULTS["stress_stake_multiplier"])
 
 
 @dataclass
 class RiskConfig:
-    """Risk control thresholds. Conservative defaults for early-stage system."""
+    """The risk limits, read from config/bankroll.yaml when the config is made
+    (``RiskConfig()``), each one overridable by name."""
 
-    # Drawdown limits (% of starting bankroll)
-    max_drawdown_pct: float = _YAML_DEFAULTS.get("max_drawdown_pct", 25.0)
-    warning_drawdown_pct: float = _YAML_DEFAULTS.get("warning_drawdown_pct", 15.0)
+    # Drawdown limits (% off the peak)
+    max_drawdown_pct: float = field(default_factory=_limit("max_drawdown_pct"))
+    warning_drawdown_pct: float = field(default_factory=_limit("warning_drawdown_pct"))
 
     # Consecutive losses
-    max_consecutive_losses: int = _YAML_DEFAULTS.get("max_consecutive_losses", 8)
-    warning_consecutive_losses: int = _YAML_DEFAULTS.get("warning_consecutive_losses", 5)
-    recovery_wins_to_reset: int = _YAML_DEFAULTS.get("recovery_wins_to_reset", 2)
+    max_consecutive_losses: int = field(default_factory=_limit("max_consecutive_losses"))
+    warning_consecutive_losses: int = field(default_factory=_limit("warning_consecutive_losses"))
+    recovery_wins_to_reset: int = field(default_factory=_limit("recovery_wins_to_reset"))
 
     # Bankroll floor
-    min_bankroll_pct: float = _YAML_DEFAULTS.get("min_bankroll_pct", 50.0)
-    starting_bankroll: float = _YAML_DEFAULTS.get("initial_balance", 1000.0)
+    min_bankroll_pct: float = field(default_factory=_limit("min_bankroll_pct"))
+    starting_bankroll: float = field(default_factory=_limit("initial_balance"))
 
-    # Market kill switches (live ROI thresholds to disable a market)
-    # If live ROI is worse than threshold with >= min_bets, disable the market
-    market_kill_min_bets: int = 10       # Need 10+ bets before killing a market (was 15)
-    market_kill_roi_threshold: float = -20.0  # Kill if live ROI < -20% (was -30%)
+    # A market family's own stop: real stakes off on a family whose real
+    # record is below the ROI threshold on at least min_bets settled bets
+    market_kill_min_bets: int = field(default_factory=_limit("market_kill_min_bets"))
+    market_kill_roi_threshold: float = field(default_factory=_limit("market_kill_roi_threshold"))
 
-    # Stake reduction under stress: 0.80 multiplier during loss streaks.
-    # Aggressive reduction hurts ROI by undersizing during recovery.
-    stress_stake_multiplier: float = _YAML_DEFAULTS.get("stress_stake_multiplier", 0.80)
+    # Stake multiplier while any check is at WARNING or BLOCKED
+    stress_stake_multiplier: float = field(default_factory=_limit("stress_stake_multiplier"))
 
 
 # =============================================================================
@@ -84,22 +136,16 @@ class RiskConfig:
 # =============================================================================
 
 def _load_settled_bets() -> List[Dict]:
-    """Load settled bets from journal, ordered by settlement date."""
-    journal_path = DATA_DIR / "betting" / "bet_journal.json"
-    if not journal_path.exists():
-        return []
-    try:
-        with open(journal_path) as f:
-            journal = json.load(f)
-        bets = journal.get("bets", {})
-        settled = [
-            b for b in bets.values()
-            if isinstance(b, dict) and b.get("status") in ("won", "lost", "push", "voided", "void")
-        ]
-        return sorted(settled, key=lambda b: b.get("settled_at") or b.get("date") or "")
-    except Exception as e:
-        log.warning("Failed to load journal: %s", e)
-        return []
+    """The real journal's settled bets, oldest first: the ledger's own list.
+
+    A second reader stood here (its own path, its own sort, an ``except
+    Exception`` that answered [] for a journal it could not read: no bets, no
+    drawdown, every gate open). No journal yet is an empty list; a journal that
+    cannot be read raises (OSError / ValueError) and the caller closes the gates.
+    """
+    from scripts.betting import ledger
+
+    return ledger._settled_chronological()
 
 
 def check_drawdown(settled: List[Dict], cfg: RiskConfig) -> Dict:
@@ -248,34 +294,33 @@ def check_bankroll_floor(settled: List[Dict], cfg: RiskConfig) -> Dict:
     return result
 
 
-def check_market_health(settled: List[Dict], cfg: RiskConfig) -> Dict:
-    """Check per-market live performance and flag failing markets."""
-    by_market = {}
-    for bet in settled:
-        mkt = bet.get("market", "?")
-        # Normalize market names
-        if "O/U" in mkt or "totals" in mkt:
-            mkt_key = "O/U"
-        elif mkt in ("1X2", "h2h"):
-            mkt_key = "1X2"
-        elif mkt == "DC":
-            mkt_key = "DC"
-        elif mkt == "DNB":
-            mkt_key = "DNB"
-        elif mkt == "BTTS":
-            mkt_key = "BTTS"
-        elif "AH" in mkt or "spread" in mkt.lower():
-            mkt_key = "AH"
-        else:
-            mkt_key = mkt
+def market_family(market: str) -> str:
+    """The family a market's record is kept under ("O/U 1.5" and "O/U 2.5"
+    are one record). One definition for the journal's rows and for a
+    candidate bet, or the stop of a family would not find its own bets."""
+    mkt = str(market or "?")
+    if "O/U" in mkt or "totals" in mkt:
+        return "O/U"
+    if mkt in ("1X2", "h2h"):
+        return "1X2"
+    if "AH" in mkt or "spread" in mkt.lower():
+        return "AH"
+    return mkt
 
+
+def check_market_health(settled: List[Dict], cfg: RiskConfig) -> Dict:
+    """Per-family real record; a family at ``market_kill_roi_threshold`` on at
+    least ``market_kill_min_bets`` settled bets is stopped (``killed``)."""
+    by_market: Dict[str, Dict] = {}
+    for bet in settled:
+        mkt_key = market_family(bet.get("market", "?"))
         if mkt_key not in by_market:
             by_market[mkt_key] = {"bets": 0, "profit": 0, "staked": 0}
         by_market[mkt_key]["bets"] += 1
         by_market[mkt_key]["profit"] += bet.get("profit", 0) or 0
         by_market[mkt_key]["staked"] += bet.get("stake", 0) or 0
 
-    kill_markets = []
+    killed: Dict[str, str] = {}
     warn_markets = []
 
     for mkt, stats in by_market.items():
@@ -285,22 +330,21 @@ def check_market_health(settled: List[Dict], cfg: RiskConfig) -> Dict:
         stats["roi"] = round(roi, 1)
 
         if roi < cfg.market_kill_roi_threshold:
-            kill_markets.append(f"{mkt} ({stats['bets']} bets, {roi:+.1f}% ROI)")
+            killed[mkt] = f"{mkt} ({stats['bets']} bets, {roi:+.1f}% ROI)"
         elif roi < -15:
             warn_markets.append(f"{mkt} ({stats['bets']} bets, {roi:+.1f}% ROI)")
 
     result = {
         "markets": {k: v for k, v in by_market.items()},
-        "kill_markets": kill_markets,
+        "killed": killed,
+        "kill_markets": list(killed.values()),
         "warn_markets": warn_markets,
     }
 
-    if kill_markets:
-        result["status"] = "WARNING"
-        result["message"] = f"Kill switch: {', '.join(kill_markets)}"
-    else:
-        result["status"] = "ok"
-        result["message"] = "All markets within tolerance"
+    # A stopped family is its own verdict (money_verdict reads ``killed``);
+    # it does not cut the stake of the other markets.
+    result["status"] = "ok"
+    result["message"] = f"Stopped: {', '.join(killed.values())}" if killed else "All markets within tolerance"
 
     return result
 
@@ -379,6 +423,8 @@ def check_risk_gates(
         "allow_betting": allow,
         "reduce_stakes": multiplier < 1.0,
         "stake_multiplier": multiplier,
+        # what a PAPER selection is sized at while real stakes are off
+        "stress_multiplier": cfg.stress_stake_multiplier,
         "reason": reason,
         "checks": checks,
         "timestamp": now_utc().isoformat(),
@@ -389,6 +435,58 @@ def check_risk_gates(
     _save_risk_state(result)
 
     return result
+
+
+def read_gates() -> Dict:
+    """The gates as the journal stands, or closed gates when they cannot be
+    taken. Never raises: the caller is the code that sizes a bet, and "could
+    not read the record" must not read as "nothing wrong with it"."""
+    try:
+        return check_risk_gates()
+    except (ImportError, OSError, ValueError, KeyError, TypeError) as e:
+        log.error("Risk gates could not be read, real stakes are off: %s: %s", type(e).__name__, e)
+        closed = {
+            "allow_betting": False,
+            "reduce_stakes": True,
+            "stake_multiplier": 0.0,
+            "stress_multiplier": _stress_multiplier(),
+            "reason": f"risk gates unreadable ({type(e).__name__}: {e})",
+            "checks": {},
+            "unreadable": True,
+            "timestamp": now_utc().isoformat(),
+        }
+        # the pages read the file: without this they went on showing the last
+        # good verdict ("allowed") while every selection was going to paper
+        _save_risk_state(closed)
+        return closed
+
+
+def stopped_families(gates: Dict) -> Dict[str, str]:
+    """Family -> its record ("O/U (12 bets, -23.4% ROI)") for every market
+    family the gates have stopped. One reader of where the verdict keeps it:
+    the stake, the settlement card, the ledger's alert and the pages."""
+    killed = ((gates.get("checks") or {}).get("market_health") or {}).get("killed")
+    return dict(killed) if isinstance(killed, dict) else {}
+
+
+def money_verdict(gates: Dict, market: str) -> tuple[bool, float, str]:
+    """(real money allowed, stake multiplier, why) for a bet on ``market``.
+
+    The one place the gates become a stake. Real stakes off (a pause, or the
+    market's own family stopped) leaves the selection to be made on PAPER at
+    the stress multiplier; a warning cuts the stake and nothing else.
+    """
+    stress = float(gates.get("stress_multiplier") or _stress_multiplier())
+    if not gates.get("allow_betting", False):
+        return False, stress, f"risk pause: {gates.get('reason') or 'no reason given'}"
+    killed = stopped_families(gates)
+    multiplier = float(gates.get("stake_multiplier") or 1.0) if gates.get("reduce_stakes") else 1.0
+    family = market_family(market)
+    if family in killed:
+        return False, multiplier, f"risk stop on this market: {killed[family]}"
+    if multiplier < 1.0:
+        return True, multiplier, f"stake x{multiplier:g}: {gates.get('reason') or 'risk warning'}"
+    return True, 1.0, ""
 
 
 def _save_risk_state(state: Dict):

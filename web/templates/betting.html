@@ -2129,6 +2129,8 @@ async function loadBetting() {
 // RISK STATE BANNER
 // ============================================================
 function renderRiskState(rs) {
+  // the page loads its data again after a settlement: one banner, the latest
+  ['risk-banner', 'risk-stopped'].forEach(id => { const old = document.getElementById(id); if (old) old.remove(); });
   if (!rs || !Object.keys(rs).length) return;
   const el = document.createElement('div');
   el.id = 'risk-banner';
@@ -2166,6 +2168,17 @@ function renderRiskState(rs) {
   }
   const target = document.getElementById('freshness-bar');
   if (target) target.after(el);
+  // A stopped market family: betting is "allowed" and this family's real
+  // stakes are off (its selections go on paper). Not shown under a pause,
+  // which already says everything is off.
+  const stopped = Object.values(((rs.checks || {}).market_health || {}).killed || {});
+  if (rs.allow_betting && stopped.length) {
+    const st = document.createElement('div');
+    st.id = 'risk-stopped';
+    st.style.cssText = 'background:var(--red-muted);border:1px solid rgba(248,113,113,0.3);border-radius:var(--radius-lg);padding:var(--space-3);margin-bottom:var(--space-4);font-size:12px;color:var(--red);';
+    st.textContent = 'Real stakes off on ' + stopped.join(', ') + ': its selections go on paper.';
+    el.after(st);
+  }
 }
 
 // ============================================================

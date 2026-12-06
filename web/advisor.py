@@ -47,6 +47,7 @@ USAGE_FILE = DATA_DIR / "api_usage.json"
 # Data helpers
 # ---------------------------------------------------------------------------
 
+
 def _get_bankroll() -> dict:
     """Bankroll view from ledger.get_metrics() — the one computation.
 
@@ -55,6 +56,7 @@ def _get_bankroll() -> dict:
     """
     try:
         from scripts.betting.ledger import get_metrics
+
         m = get_metrics(include_alerts=False)
     except (ImportError, OSError, ValueError, KeyError, TypeError):
         return {}
@@ -104,19 +106,43 @@ def _resolve_team(query: str) -> str | None:
     # Common nicknames
     nicknames = {
         # Serie A
-        "juve": "Juventus", "inter": "Inter", "milan": "Milan",
-        "roma": "Roma", "lazio": "Lazio", "napoli": "Napoli",
-        "viola": "Fiorentina", "toro": "Torino", "samp": "Sampdoria",
-        "ata": "Atalanta", "dea": "Atalanta", "grifone": "Genoa",
+        "juve": "Juventus",
+        "inter": "Inter",
+        "milan": "Milan",
+        "roma": "Roma",
+        "lazio": "Lazio",
+        "napoli": "Napoli",
+        "viola": "Fiorentina",
+        "toro": "Torino",
+        "samp": "Sampdoria",
+        "ata": "Atalanta",
+        "dea": "Atalanta",
+        "grifone": "Genoa",
         # EPL
-        "city": "Man City", "united": "Man United", "spurs": "Tottenham",
-        "toffees": "Everton", "gunners": "Arsenal", "reds": "Liverpool",
-        "blues": "Chelsea", "hammers": "West Ham", "magpies": "Newcastle",
-        "saints": "Southampton", "foxes": "Leicester", "bees": "Brentford",
-        "seagulls": "Brighton", "cherries": "Bournemouth", "eagles": "Crystal Palace",
-        "forest": "Nott'ham Forest", "cottagers": "Fulham", "villa": "Aston Villa",
-        "lfc": "Liverpool", "mufc": "Man United", "mcfc": "Man City",
-        "cfc": "Chelsea", "afc": "Arsenal", "thfc": "Tottenham",
+        "city": "Man City",
+        "united": "Man United",
+        "spurs": "Tottenham",
+        "toffees": "Everton",
+        "gunners": "Arsenal",
+        "reds": "Liverpool",
+        "blues": "Chelsea",
+        "hammers": "West Ham",
+        "magpies": "Newcastle",
+        "saints": "Southampton",
+        "foxes": "Leicester",
+        "bees": "Brentford",
+        "seagulls": "Brighton",
+        "cherries": "Bournemouth",
+        "eagles": "Crystal Palace",
+        "forest": "Nott'ham Forest",
+        "cottagers": "Fulham",
+        "villa": "Aston Villa",
+        "lfc": "Liverpool",
+        "mufc": "Man United",
+        "mcfc": "Man City",
+        "cfc": "Chelsea",
+        "afc": "Arsenal",
+        "thfc": "Tottenham",
     }
     if q in nicknames and nicknames[q] in all_teams:
         return nicknames[q]
@@ -139,6 +165,7 @@ def _find_match(home: str, away: str, predictions: list) -> dict | None:
 # Tool handlers — inject pre-computed narratives
 # ---------------------------------------------------------------------------
 
+
 def _predicted_side(lineup: dict) -> dict:
     """What the model is told of one club's predicted line-up: the shape as a
     string (the file holds a dict), the eleven with each man's start %, and who
@@ -147,7 +174,11 @@ def _predicted_side(lineup: dict) -> dict:
     return {
         "formation": shape.get("predicted") if isinstance(shape, dict) else shape,
         "lineup": [
-            {"name": p.get("name"), "position": p.get("position_label") or p.get("position"), "start_pct": p.get("start_pct")}
+            {
+                "name": p.get("name"),
+                "position": p.get("position_label") or p.get("position"),
+                "start_pct": p.get("start_pct"),
+            }
             for p in lineup.get("predicted_xi", [])
         ],
         "unavailable": [
@@ -198,11 +229,13 @@ def _tool_get_match_prediction(args: dict) -> str:
     if not match:
         # List available matches to help Claude self-correct
         available = [p.get("match", "") for p in predictions[:10]]
-        return json.dumps({
-            "error": f"No prediction found for {home} vs {away}.",
-            "available_matches": available,
-            "hint": "Try using the exact match name from the available list. Format is 'Home vs Away'."
-        })
+        return json.dumps(
+            {
+                "error": f"No prediction found for {home} vs {away}.",
+                "available_matches": available,
+                "hint": "Try using the exact match name from the available list. Format is 'Home vs Away'.",
+            }
+        )
 
     # The served 1X2, the number on the page. Until 2026-12-05 this tool
     # quoted the unweighted mean of every leg (the price and a typed factor
@@ -251,14 +284,19 @@ def _tool_get_match_prediction(args: dict) -> str:
     h_canon = _resolve_team(home)
     a_canon = _resolve_team(away)
     match_bets = [
-        b for b in slip.get("selected_bets", [])
+        b
+        for b in slip.get("selected_bets", [])
         if h_canon and a_canon and h_canon in b.get("match", "") and a_canon in b.get("match", "")
     ]
     if match_bets:
         result["value_bets"] = [
-            {"market": b["market"], "selection": b["selection"],
-             "odds": b.get("best_odds"), "edge_pct": b.get("edge_pct"),
-             "bookmaker": b.get("best_bookmaker")}
+            {
+                "market": b["market"],
+                "selection": b["selection"],
+                "odds": b.get("best_odds"),
+                "edge_pct": b.get("edge_pct"),
+                "bookmaker": b.get("best_bookmaker"),
+            }
             for b in match_bets
         ]
 
@@ -266,7 +304,11 @@ def _tool_get_match_prediction(args: dict) -> str:
     goals = load_json_safe(UPCOMING_DIR / "goal_predictions.json")
     match_str = f"{h_canon} vs {a_canon}"
     if isinstance(goals, dict):
-        for key, m in (goals.get("predictions", {}).items() if isinstance(goals.get("predictions"), dict) else enumerate(goals.get("predictions", []))):
+        for key, m in (
+            goals.get("predictions", {}).items()
+            if isinstance(goals.get("predictions"), dict)
+            else enumerate(goals.get("predictions", []))
+        ):
             m_data = m if isinstance(m, dict) else {}
             if m_data.get("home_team") == h_canon or match_str in str(m_data.get("match", "")):
                 result["goal_predictions"] = {
@@ -287,8 +329,11 @@ def _tool_get_match_prediction(args: dict) -> str:
     ext_row = (ext.get("matches") or {}).get(match_str) if isinstance(ext, dict) else None
     bt = (ext_row or {}).get("btts") or {}
     if (bt.get("yes") or {}).get("prob") is not None:
-        result["btts"] = {"btts_yes": bt["yes"]["prob"], "btts_no": (bt.get("no") or {}).get("prob"),
-                          "note": "base-rate grade: not an edge"}
+        result["btts"] = {
+            "btts_yes": bt["yes"]["prob"],
+            "btts_no": (bt.get("no") or {}).get("prob"),
+            "note": "base-rate grade: not an edge",
+        }
 
     # Inject lineups (confirmed or predicted)
     confirmed = load_json_safe(UPCOMING_DIR / "confirmed_lineups.json")
@@ -632,7 +677,7 @@ def _find_player(record, query: str, team: str | None, season: str | None):
 
 
 def _scoreline(match: dict) -> str:
-    """"Inter 2-1 Parma" from a line of the page's match log; the two clubs
+    """ "Inter 2-1 Parma" from a line of the page's match log; the two clubs
     alone when the record holds no score for the match."""
     home, away = match["home_score"], match["away_score"]
     score = "vs" if home is None or away is None else f"{home}-{away}"
@@ -963,6 +1008,7 @@ def _tool_get_live_matches(args: dict) -> str:
     if not matchday or not matchday.get("matches"):
         # Try yesterday (late matches may still be in yesterday's file)
         from datetime import timedelta
+
         yesterday = (now_local() - timedelta(days=1)).strftime("%Y-%m-%d")
         matchday = load_json_safe(LIVE_DIR / f"{yesterday}.json")
         if not matchday or not matchday.get("matches"):
@@ -977,7 +1023,8 @@ def _tool_get_live_matches(args: dict) -> str:
             "home_team": m.get("home_team"),
             "away_team": m.get("away_team"),
             "status": status,
-            "score": m.get("final_score") or (m.get("snapshots", [{}])[-1].get("score") if m.get("snapshots") else None),
+            "score": m.get("final_score")
+            or (m.get("snapshots", [{}])[-1].get("score") if m.get("snapshots") else None),
         }
         # Add current minute estimate from latest snapshot
         if m.get("snapshots"):
@@ -1006,13 +1053,19 @@ def _tool_get_live_matches(args: dict) -> str:
         match_bets = [b for b in bet_tracking if key in b.get("match", "")]
         if match_bets:
             match_info["bets"] = [
-                {"market": b.get("market"), "selection": b.get("selection"),
-                 "odds": b.get("placed_odds"), "status": b.get("status")}
+                {
+                    "market": b.get("market"),
+                    "selection": b.get("selection"),
+                    "odds": b.get("placed_odds"),
+                    "status": b.get("status"),
+                }
                 for b in match_bets
             ]
         result.append(match_info)
 
-    return json.dumps({"date": matchday.get("date", today), "matches": result, "polls": matchday.get("polls", 0)}, default=str)
+    return json.dumps(
+        {"date": matchday.get("date", today), "matches": result, "polls": matchday.get("polls", 0)}, default=str
+    )
 
 
 def _tool_get_results(args: dict) -> str:
@@ -1031,27 +1084,28 @@ def _tool_get_results(args: dict) -> str:
 
     # Filter by date if provided
     if date_filter:
-        results_list = [
-            r for r in results_list
-            if date_filter in (r.get("commence_time", "") or r.get("date", ""))
-        ]
+        results_list = [r for r in results_list if date_filter in (r.get("commence_time", "") or r.get("date", ""))]
 
     formatted = []
     for r in results_list:
-        formatted.append({
-            "match": r.get("match", f"{r.get('home_team', '?')} vs {r.get('away_team', '?')}"),
-            "home_team": r.get("home_team"),
-            "away_team": r.get("away_team"),
-            "score": f"{r.get('home_score', '?')}-{r.get('away_score', '?')}",
-            "result": r.get("result"),
-            "date": (r.get("commence_time", "") or r.get("date", ""))[:10],
-            "total_goals": r.get("total_goals"),
-            "btts": r.get("btts"),
-        })
+        formatted.append(
+            {
+                "match": r.get("match", f"{r.get('home_team', '?')} vs {r.get('away_team', '?')}"),
+                "home_team": r.get("home_team"),
+                "away_team": r.get("away_team"),
+                "score": f"{r.get('home_score', '?')}-{r.get('away_score', '?')}",
+                "result": r.get("result"),
+                "date": (r.get("commence_time", "") or r.get("date", ""))[:10],
+                "total_goals": r.get("total_goals"),
+                "btts": r.get("btts"),
+            }
+        )
 
     # Settled bets for those matches
     history = get_history_view()
-    settled = history.get("settled_bets", []) if isinstance(history, dict) else history if isinstance(history, list) else []
+    settled = (
+        history.get("settled_bets", []) if isinstance(history, dict) else history if isinstance(history, list) else []
+    )
 
     # Filter settled bets to matching dates
     match_names = {r.get("match", "") for r in formatted}
@@ -1060,27 +1114,33 @@ def _tool_get_results(args: dict) -> str:
         bet_match = b.get("match", "")
         bet_date = (b.get("date", "") or b.get("settled_at", ""))[:10]
         if (date_filter and date_filter in bet_date) or bet_match in match_names:
-            relevant_bets.append({
-                "match": bet_match,
-                "market": b.get("market"),
-                "selection": b.get("selection"),
-                "odds": b.get("odds"),
-                "stake": b.get("stake"),
-                "status": b.get("status"),
-                "profit": b.get("profit", b.get("profit_loss", 0)),
-            })
+            relevant_bets.append(
+                {
+                    "match": bet_match,
+                    "market": b.get("market"),
+                    "selection": b.get("selection"),
+                    "odds": b.get("odds"),
+                    "stake": b.get("stake"),
+                    "status": b.get("status"),
+                    "profit": b.get("profit", b.get("profit_loss", 0)),
+                }
+            )
 
-    return json.dumps({
-        "fetched_at": results_data.get("fetched_at"),
-        "total_results": len(formatted),
-        "results": formatted,
-        "settled_bets": relevant_bets[-20:],  # last 20 relevant
-    }, default=str)
+    return json.dumps(
+        {
+            "fetched_at": results_data.get("fetched_at"),
+            "total_results": len(formatted),
+            "results": formatted,
+            "settled_bets": relevant_bets[-20:],  # last 20 relevant
+        },
+        default=str,
+    )
 
 
 def _tool_get_bankroll_status(args: dict) -> str:
     try:
         from scripts.betting.ledger import get_metrics
+
         m = get_metrics()
     except (ImportError, OSError, ValueError, KeyError, TypeError) as e:
         return json.dumps({"error": f"ledger unavailable: {e}"})
@@ -1191,6 +1251,7 @@ def _tool_get_betting_performance(args: dict) -> str:
         if isinstance(ts, str) and ts:
             try:
                 from datetime import datetime as _dt
+
                 dt = _dt.fromisoformat(ts.replace("Z", "+00:00"))
                 return dt.timestamp() >= cutoff
             except (ValueError, TypeError):
@@ -1264,9 +1325,11 @@ def _tool_get_betting_performance(args: dict) -> str:
     }
 
     # --- edge_calibration ---
-    edge_buckets: dict[str, dict] = {"3-6%": {"wins": 0, "losses": 0, "profit": 0.0, "count": 0},
-                                      "6-10%": {"wins": 0, "losses": 0, "profit": 0.0, "count": 0},
-                                      "10%+": {"wins": 0, "losses": 0, "profit": 0.0, "count": 0}}
+    edge_buckets: dict[str, dict] = {
+        "3-6%": {"wins": 0, "losses": 0, "profit": 0.0, "count": 0},
+        "6-10%": {"wins": 0, "losses": 0, "profit": 0.0, "count": 0},
+        "10%+": {"wins": 0, "losses": 0, "profit": 0.0, "count": 0},
+    }
     for b in filtered:
         key = f"{b.get('match', '')}|{b.get('market', '')}|{b.get('selection', '')}"
         jb = journal_lookup.get(key, {})
@@ -1495,8 +1558,12 @@ def _tool_get_match_context(args: dict) -> str:
 
 _PLAYER_GATE = DATA_DIR / "models" / "player_floors" / "backtest.json"
 # The player markets a scorer question is about, as the engine names them.
-_SCORER_MARKETS = (("goalscorer", "goal"), ("assists", "assist"), ("shots_o15", "shots_over_1_5"),
-                   ("sot_o05", "shot_on_target"))
+_SCORER_MARKETS = (
+    ("goalscorer", "goal"),
+    ("assists", "assist"),
+    ("shots_o15", "shots_over_1_5"),
+    ("sot_o05", "shot_on_target"),
+)
 _TIER_NOTE = (
     "Every probability is the player engine's (scripts/betting/player_predictions), given the line-up named in "
     "`lineup` (confirmed = the official sheet, predicted = the line-up model, recent = the last eleven). "
@@ -1557,7 +1624,9 @@ def _tool_get_match_scorers(args: dict) -> str:
         log.warning("Match scorers: the player engine could not price %s vs %s: %s", h, a, e)
         return json.dumps({**result, "error": f"The player engine could not price this match: {e}"})
     if not floors:
-        return json.dumps({**result, "error": "No line-up to price for this match (no eleven on file for either club)."})
+        return json.dumps(
+            {**result, "error": "No line-up to price for this match (no eleven on file for either club)."}
+        )
 
     result["_note"] = _TIER_NOTE  # before the rows: a long answer is cut from the end
     gate = (load_json_safe(_PLAYER_GATE).get("gate")) or {}
@@ -1608,9 +1677,39 @@ def _tool_get_match_scorers(args: dict) -> str:
     return json.dumps(result, default=str)
 
 
+def _stake_under_the_gates(slip_bet: dict, gates: dict) -> tuple[float | None, float, str]:
+    """(stake, risk cut, why) for a slip selection journaled NOW; a stake of
+    None is "no real money", with the reason.
+
+    The chat is a writer of real money like the engine, and the slip it reads
+    was sized under the gates of the run that wrote it. A settlement since
+    then can have paused the book, stopped this market or begun a cut: until
+    2026-12-06 "place all" journaled the pre-pause selection at its pre-pause
+    stake. The gates are asked as they stand (risk_controls.money_verdict) and
+    the slip's stake is brought to their level. A bet already on the journal
+    keeps the level it was ticketed at (bet_journal.ticketed_risk_scale)."""
+    from scripts.betting.bet_journal import ticketed_risk_scale
+    from scripts.betting.risk_controls import money_verdict
+
+    real, cut, why = money_verdict(gates, str(slip_bet.get("market") or ""))
+    if not real:
+        return None, cut, why
+    ticketed_at = ticketed_risk_scale(
+        slip_bet.get("date", ""), slip_bet.get("match", ""), slip_bet.get("market", ""), slip_bet.get("selection", "")
+    )
+    if ticketed_at is not None:
+        cut = ticketed_at
+    stake = float(slip_bet.get("stake_amount") or 0)
+    sized_at = 1.0 if slip_bet.get("risk_scale") is None else float(slip_bet["risk_scale"])
+    if sized_at > 0 and sized_at != cut:
+        stake = round(stake * cut / sized_at, 2)
+    return stake, cut, why
+
+
 def _tool_place_bet(args: dict) -> str:
     """Place a bet: find it in the unified bet slip and record to bet journal."""
     from scripts.betting.bet_journal import add_bet, get_pending_bets
+    from scripts.betting.risk_controls import read_gates
 
     action = args.get("action", "place").lower()
     match_query = args.get("match", "").strip()
@@ -1628,7 +1727,14 @@ def _tool_place_bet(args: dict) -> str:
 
         placed = []
         skipped = []
+        gates = read_gates()
         for b in bets:
+            stake, risk_cut, risk_why = _stake_under_the_gates(b, gates)
+            if stake is None:
+                skipped.append(
+                    {"match": b.get("match"), "market": b.get("market"), "reason": f"Real stakes are off: {risk_why}"}
+                )
+                continue
             bet_data = {
                 "match": b.get("match", ""),
                 "date": b.get("date", ""),
@@ -1641,33 +1747,42 @@ def _tool_place_bet(args: dict) -> str:
                 "bookmaker": b.get("best_bookmaker"),
                 "avg_odds": b.get("avg_odds"),
                 "pinnacle_odds": b.get("pinnacle_odds"),
-                "stake": b.get("stake_amount"),
+                "stake": stake,
+                "risk_scale": risk_cut,
                 "confidence": b.get("confidence_tier"),
                 "placed_at": now_utc().isoformat(),
                 "pipeline_status": "advisor_placed",
             }
             bet_id = add_bet(bet_data)
             if bet_id:
-                placed.append({
-                    "bet_id": bet_id,
-                    "match": b.get("match"),
-                    "market": b.get("market"),
-                    "selection": b.get("selection"),
-                    "odds": b.get("best_odds"),
-                    "stake": b.get("stake_amount"),
-                    "edge_pct": b.get("edge_pct"),
-                })
+                placed.append(
+                    {
+                        "bet_id": bet_id,
+                        "match": b.get("match"),
+                        "market": b.get("market"),
+                        "selection": b.get("selection"),
+                        "odds": b.get("best_odds"),
+                        "stake": stake,
+                        "edge_pct": b.get("edge_pct"),
+                    }
+                )
             else:
-                skipped.append({"match": b.get("match"), "market": b.get("market"),
-                                "reason": "Edge cap exceeded or invalid"})
+                skipped.append(
+                    {"match": b.get("match"), "market": b.get("market"), "reason": "Edge cap exceeded or invalid"}
+                )
 
-        return json.dumps({
-            "action": "place_all",
-            "placed": placed,
-            "skipped": skipped,
-            "total_placed": len(placed),
-            "total_skipped": len(skipped),
-        }, default=str)
+        return json.dumps(
+            {
+                "action": "place_all",
+                "placed": placed,
+                "skipped": skipped,
+                "total_placed": len(placed),
+                "total_skipped": len(skipped),
+                # the gates' reason when stakes are cut (the stakes above carry it)
+                "stake_level_note": _stake_level_note(gates),
+            },
+            default=str,
+        )
 
     # --- Single bet placement ---
     if not match_query:
@@ -1692,12 +1807,14 @@ def _tool_place_bet(args: dict) -> str:
 
     if not candidates:
         # No match in bet slip — maybe user wants a custom bet
-        return json.dumps({
-            "error": f"No recommended bet found matching '{match_query}'. "
-                     "Available bets are in the current value bet slip. "
-                     "Call get_value_bets to see what's available, or ask the user for specific match, market, odds, and stake to place a custom bet.",
-            "suggestion": "call get_value_bets first",
-        })
+        return json.dumps(
+            {
+                "error": f"No recommended bet found matching '{match_query}'. "
+                "Available bets are in the current value bet slip. "
+                "Call get_value_bets to see what's available, or ask the user for specific match, market, odds, and stake to place a custom bet.",
+                "suggestion": "call get_value_bets first",
+            }
+        )
 
     # Filter by market if specified
     if market_query:
@@ -1719,24 +1836,40 @@ def _tool_place_bet(args: dict) -> str:
 
     # If still multiple, return all for Claude to present
     if len(candidates) > 1 and not market_query:
-        return json.dumps({
-            "status": "multiple_matches",
-            "message": f"Found {len(candidates)} bets for '{match_query}'. Specify the market (e.g., 'O/U 1.5', 'DC', '1X2') to narrow down.",
-            "available": [
-                {
-                    "match": b.get("match"),
-                    "market": b.get("market"),
-                    "selection": b.get("selection"),
-                    "odds": b.get("best_odds"),
-                    "edge_pct": b.get("edge_pct"),
-                    "stake": b.get("stake_amount"),
-                }
-                for b in candidates
-            ],
-        }, default=str)
+        return json.dumps(
+            {
+                "status": "multiple_matches",
+                "message": f"Found {len(candidates)} bets for '{match_query}'. Specify the market (e.g., 'O/U 1.5', 'DC', '1X2') to narrow down.",
+                "available": [
+                    {
+                        "match": b.get("match"),
+                        "market": b.get("market"),
+                        "selection": b.get("selection"),
+                        "odds": b.get("best_odds"),
+                        "edge_pct": b.get("edge_pct"),
+                        "stake": b.get("stake_amount"),
+                    }
+                    for b in candidates
+                ],
+            },
+            default=str,
+        )
 
     # Place the bet (first match or only match)
     b = candidates[0]
+    gates = read_gates()
+    stake, risk_cut, risk_why = _stake_under_the_gates(b, gates)
+    if stake is None:
+        # also at a stake the person typed: a pause is not a size
+        return json.dumps(
+            {
+                "error": f"Real stakes are off: {risk_why}. Nothing was placed.",
+                "match": b.get("match"),
+                "market": b.get("market"),
+                "selection": b.get("selection"),
+            },
+            default=str,
+        )
     bet_data = {
         "match": b.get("match", ""),
         "date": b.get("date", ""),
@@ -1749,7 +1882,10 @@ def _tool_place_bet(args: dict) -> str:
         "bookmaker": b.get("best_bookmaker"),
         "avg_odds": b.get("avg_odds"),
         "pinnacle_odds": b.get("pinnacle_odds"),
-        "stake": custom_stake or b.get("stake_amount"),
+        # the person's own number stands (no cut is inside it); the engine's
+        # is brought to the stake level the gates hold now
+        "stake": custom_stake or stake,
+        "risk_scale": None if custom_stake else risk_cut,
         "confidence": b.get("confidence_tier"),
         "placed_at": now_utc().isoformat(),
         "pipeline_status": "advisor_placed",
@@ -1758,25 +1894,44 @@ def _tool_place_bet(args: dict) -> str:
     if not bet_id:
         return json.dumps({"error": "Bet rejected — edge cap exceeded or invalid data."})
 
-    return json.dumps({
-        "action": "placed",
-        "bet_id": bet_id,
-        "match": b.get("match"),
-        "date": b.get("date"),
-        "market": b.get("market"),
-        "selection": b.get("selection"),
-        "odds": bet_data["odds"],
-        "stake": bet_data["stake"],
-        "edge_pct": b.get("edge_pct"),
-        "bookmaker": b.get("best_bookmaker"),
-        "confidence": b.get("confidence_tier"),
-        "model_prob": b.get("model_prob"),
-    }, default=str)
+    return json.dumps(
+        {
+            "action": "placed",
+            "bet_id": bet_id,
+            "match": b.get("match"),
+            "date": b.get("date"),
+            "market": b.get("market"),
+            "selection": b.get("selection"),
+            "odds": bet_data["odds"],
+            "stake": bet_data["stake"],
+            "edge_pct": b.get("edge_pct"),
+            "bookmaker": b.get("best_bookmaker"),
+            "confidence": b.get("confidence_tier"),
+            "model_prob": b.get("model_prob"),
+            "engine_stake": stake,
+            "stake_level_note": _stake_level_note(gates),
+        },
+        default=str,
+    )
+
+
+def _stake_level_note(gates: dict) -> str:
+    """The gates' own words when they cut every stake ("" at full stakes)."""
+    if gates.get("allow_betting") and gates.get("reduce_stakes"):
+        return f"stakes x{float(gates.get('stake_multiplier') or 0):g}: {gates.get('reason') or 'risk warning'}"
+    return ""
 
 
 def _tool_manage_bets(args: dict) -> str:
     """List, cancel, or update pending bets in the journal."""
-    from scripts.betting.bet_journal import _load_journal, _save_journal, get_journal_stats, get_pending_bets
+    from scripts.betting.bet_journal import (
+        _load_journal,
+        _save_journal,
+        get_journal_stats,
+        get_pending_bets,
+        journal_lock,
+    )
+    from scripts.betting.risk_controls import money_verdict, read_gates
 
     action = args.get("action", "list").lower()
 
@@ -1784,33 +1939,36 @@ def _tool_manage_bets(args: dict) -> str:
     if action == "list":
         pending = get_pending_bets()
         stats = get_journal_stats()
-        return json.dumps({
-            "action": "list",
-            "pending_bets": [
-                {
-                    "bet_id": b.get("bet_id"),
-                    "match": b.get("match"),
-                    "date": b.get("date"),
-                    "market": b.get("market"),
-                    "selection": b.get("selection"),
-                    "odds": b.get("odds"),
-                    "stake": b.get("stake"),
-                    "edge_pct": b.get("edge_pct"),
-                    "confidence": b.get("confidence"),
-                    "placed_at": b.get("placed_at"),
-                    "status": b.get("status"),
-                }
-                for b in pending
-            ],
-            "total_pending": len(pending),
-            "journal_stats": {
-                "total_bets": stats.get("total_bets"),
-                "pending": stats.get("pending"),
-                "settled": stats.get("settled"),
-                "total_profit": stats.get("total_profit"),
-                "roi_pct": stats.get("roi_pct"),
+        return json.dumps(
+            {
+                "action": "list",
+                "pending_bets": [
+                    {
+                        "bet_id": b.get("bet_id"),
+                        "match": b.get("match"),
+                        "date": b.get("date"),
+                        "market": b.get("market"),
+                        "selection": b.get("selection"),
+                        "odds": b.get("odds"),
+                        "stake": b.get("stake"),
+                        "edge_pct": b.get("edge_pct"),
+                        "confidence": b.get("confidence"),
+                        "placed_at": b.get("placed_at"),
+                        "status": b.get("status"),
+                    }
+                    for b in pending
+                ],
+                "total_pending": len(pending),
+                "journal_stats": {
+                    "total_bets": stats.get("total_bets"),
+                    "pending": stats.get("pending"),
+                    "settled": stats.get("settled"),
+                    "total_profit": stats.get("total_profit"),
+                    "roi_pct": stats.get("roi_pct"),
+                },
             },
-        }, default=str)
+            default=str,
+        )
 
     # --- Cancel a pending bet ---
     if action == "cancel":
@@ -1821,49 +1979,60 @@ def _tool_manage_bets(args: dict) -> str:
         if not match_query and not bet_id_query:
             return json.dumps({"error": "Specify which bet to cancel (match name or bet_id)."})
 
-        journal = _load_journal()
-        cancelled = []
+        # read, change and write under the journal's lock: the settlement job
+        # writes this file every five minutes, and a copy read before its write
+        # and saved after it puts a settled bet back to pending
+        with journal_lock():
+            journal = _load_journal()
+            cancelled = []
 
-        for bid, bet in journal["bets"].items():
-            if bet.get("status") not in ("pending", "superseded"):
-                continue
+            for bid, bet in journal["bets"].items():
+                if bet.get("status") not in ("pending", "superseded"):
+                    continue
 
-            # Match by bet_id
-            if bet_id_query and bet_id_query in bid:
-                bet["status"] = "void"
-                bet["settled_at"] = now_utc().isoformat()
-                bet["profit"] = 0
-                cancelled.append({"bet_id": bid, "match": bet.get("match"),
-                                   "market": bet.get("market")})
-                continue
+                # Match by bet_id
+                if bet_id_query and bet_id_query in bid:
+                    bet["status"] = "void"
+                    bet["settled_at"] = now_utc().isoformat()
+                    bet["profit"] = 0
+                    cancelled.append({"bet_id": bid, "match": bet.get("match"), "market": bet.get("market")})
+                    continue
 
-            # Match by team name + optional market
-            match_name = (bet.get("match", "") or "").lower()
-            resolved = _resolve_team(match_query)
-            team_match = (resolved and resolved.lower() in match_name) or match_query in match_name
+                # Match by team name + optional market
+                match_name = (bet.get("match", "") or "").lower()
+                resolved = _resolve_team(match_query)
+                team_match = (resolved and resolved.lower() in match_name) or match_query in match_name
 
-            if team_match:
-                if market_query:
-                    bm = (bet.get("market", "") or "").lower().replace("/", "").replace(" ", "")
-                    mq = market_query.replace("/", "").replace(" ", "")
-                    if mq not in bm and bm not in mq:
-                        continue
-                bet["status"] = "void"
-                bet["settled_at"] = now_utc().isoformat()
-                bet["profit"] = 0
-                cancelled.append({"bet_id": bid, "match": bet.get("match"),
-                                   "market": bet.get("market"),
-                                   "selection": bet.get("selection")})
+                if team_match:
+                    if market_query:
+                        bm = (bet.get("market", "") or "").lower().replace("/", "").replace(" ", "")
+                        mq = market_query.replace("/", "").replace(" ", "")
+                        if mq not in bm and bm not in mq:
+                            continue
+                    bet["status"] = "void"
+                    bet["settled_at"] = now_utc().isoformat()
+                    bet["profit"] = 0
+                    cancelled.append(
+                        {
+                            "bet_id": bid,
+                            "match": bet.get("match"),
+                            "market": bet.get("market"),
+                            "selection": bet.get("selection"),
+                        }
+                    )
 
-        if cancelled:
-            _save_journal(journal)
+            if cancelled:
+                _save_journal(journal)
 
-        return json.dumps({
-            "action": "cancel",
-            "cancelled": cancelled,
-            "total_cancelled": len(cancelled),
-            "message": f"Cancelled {len(cancelled)} bet(s)." if cancelled else "No matching pending bets found.",
-        }, default=str)
+        return json.dumps(
+            {
+                "action": "cancel",
+                "cancelled": cancelled,
+                "total_cancelled": len(cancelled),
+                "message": f"Cancelled {len(cancelled)} bet(s)." if cancelled else "No matching pending bets found.",
+            },
+            default=str,
+        )
 
     # --- Update stake/odds on a pending bet ---
     if action == "update":
@@ -1876,38 +2045,77 @@ def _tool_manage_bets(args: dict) -> str:
         if not new_odds and not new_stake:
             return json.dumps({"error": "Specify what to update: odds and/or stake."})
 
-        journal = _load_journal()
-        updated = []
+        # A stake RAISED on a bet already on the journal is new real money, so
+        # the gates are asked as they stand, like every other writer of it: a
+        # pause or the market's own stop refuses the raise (placing small and
+        # then "update the stake" was a way round both). A lower stake, or
+        # another price, is always taken. Read before the lock is held.
+        gates = read_gates() if new_stake is not None else {}
+        refused = []
+        with journal_lock():
+            journal = _load_journal()
+            updated = []
 
-        for bid, bet in journal["bets"].items():
-            if bet.get("status") not in ("pending", "superseded"):
-                continue
+            for bid, bet in journal["bets"].items():
+                if bet.get("status") not in ("pending", "superseded"):
+                    continue
 
-            match_name = (bet.get("match", "") or "").lower()
-            resolved = _resolve_team(match_query)
-            if not ((resolved and resolved.lower() in match_name) or match_query in match_name):
-                continue
+                match_name = (bet.get("match", "") or "").lower()
+                resolved = _resolve_team(match_query)
+                if not ((resolved and resolved.lower() in match_name) or match_query in match_name):
+                    continue
 
-            if new_odds is not None:
-                bet["odds"] = float(new_odds)
-            if new_stake is not None:
-                bet["stake"] = float(new_stake)
-            bet["updated_at"] = now_utc().isoformat()
-            updated.append({
-                "bet_id": bid, "match": bet.get("match"),
-                "market": bet.get("market"), "selection": bet.get("selection"),
-                "odds": bet.get("odds"), "stake": bet.get("stake"),
-            })
+                if new_stake is not None and float(new_stake) > float(bet.get("stake") or 0):
+                    asked = [str(bet.get("market") or "")] + [
+                        str(leg.get("market") or "") for leg in (bet.get("legs") or []) if isinstance(leg, dict)
+                    ]
+                    off = next((why for real, _cut, why in (money_verdict(gates, m) for m in asked) if not real), "")
+                    if off:
+                        refused.append(
+                            {
+                                "bet_id": bid,
+                                "match": bet.get("match"),
+                                "market": bet.get("market"),
+                                "stake": bet.get("stake"),
+                                "reason": f"Real stakes are off: {off}",
+                            }
+                        )
+                        continue
 
-        if updated:
-            _save_journal(journal)
+                if new_odds is not None:
+                    bet["odds"] = float(new_odds)
+                if new_stake is not None:
+                    bet["stake"] = float(new_stake)
+                bet["updated_at"] = now_utc().isoformat()
+                updated.append(
+                    {
+                        "bet_id": bid,
+                        "match": bet.get("match"),
+                        "market": bet.get("market"),
+                        "selection": bet.get("selection"),
+                        "odds": bet.get("odds"),
+                        "stake": bet.get("stake"),
+                    }
+                )
 
-        return json.dumps({
-            "action": "update",
-            "updated": updated,
-            "total_updated": len(updated),
-            "message": f"Updated {len(updated)} bet(s)." if updated else "No matching pending bets found.",
-        }, default=str)
+            if updated:
+                _save_journal(journal)
+
+        message = f"Updated {len(updated)} bet(s)." if updated else "No matching pending bets found."
+        if refused:
+            message = (f"Updated {len(updated)} bet(s); " if updated else "") + (
+                f"{len(refused)} stake raise(s) refused: {refused[0]['reason']}"
+            )
+        return json.dumps(
+            {
+                "action": "update",
+                "updated": updated,
+                "refused": refused,
+                "total_updated": len(updated),
+                "message": message,
+            },
+            default=str,
+        )
 
     return json.dumps({"error": f"Unknown action '{action}'. Use: place, place_all, list, cancel, update."})
 
@@ -1915,6 +2123,7 @@ def _tool_manage_bets(args: dict) -> str:
 def _tool_settle_bets(args: dict) -> str:
     """Trigger bet settlement: fetch results, settle bets, update bankroll."""
     import requests as _requests
+
     try:
         # Use the existing /api/settle endpoint (runs in background thread)
         resp = _requests.post("http://127.0.0.1:5001/api/settle", timeout=5)
@@ -1925,6 +2134,7 @@ def _tool_settle_bets(args: dict) -> str:
 
             # Poll for completion (max 60 seconds)
             import time as _time
+
             for _ in range(30):
                 _time.sleep(2)
                 try:
@@ -2056,13 +2266,11 @@ def _tool_query_history(args: dict) -> str:
     # Normalize: compute team's goals scored/conceded regardless of home/away
     is_home = df["home_team"] == team
     goals_scored = pd.Series(
-        [r["home_score"] if h else r["away_score"] for _, r, h in
-         zip(range(len(df)), df.to_dict("records"), is_home)],
+        [r["home_score"] if h else r["away_score"] for _, r, h in zip(range(len(df)), df.to_dict("records"), is_home)],
         dtype=float,
     )
     goals_conceded = pd.Series(
-        [r["away_score"] if h else r["home_score"] for _, r, h in
-         zip(range(len(df)), df.to_dict("records"), is_home)],
+        [r["away_score"] if h else r["home_score"] for _, r, h in zip(range(len(df)), df.to_dict("records"), is_home)],
         dtype=float,
     )
     total_goals = goals_scored + goals_conceded
@@ -2121,23 +2329,23 @@ def _tool_query_history(args: dict) -> str:
         ht_df = df.dropna(subset=["home_ht_score", "away_ht_score"])
         if len(ht_df) > 0:
             ht_scored = pd.Series(
-                [r["home_ht_score"] if h else r["away_ht_score"] for _, r, h in
-                 zip(range(len(ht_df)), ht_df.to_dict("records"),
-                     ht_df["home_team"] == team)],
+                [
+                    r["home_ht_score"] if h else r["away_ht_score"]
+                    for _, r, h in zip(range(len(ht_df)), ht_df.to_dict("records"), ht_df["home_team"] == team)
+                ],
                 dtype=float,
             )
             ht_conceded = pd.Series(
-                [r["away_ht_score"] if h else r["home_ht_score"] for _, r, h in
-                 zip(range(len(ht_df)), ht_df.to_dict("records"),
-                     ht_df["home_team"] == team)],
+                [
+                    r["away_ht_score"] if h else r["home_ht_score"]
+                    for _, r, h in zip(range(len(ht_df)), ht_df.to_dict("records"), ht_df["home_team"] == team)
+                ],
                 dtype=float,
             )
             ht_total = ht_scored + ht_conceded
             result["scoring_patterns"]["avg_ht_goals"] = round(ht_total.mean(), 2)
-            result["scoring_patterns"]["ht_over_0.5_rate"] = round(
-                (ht_total > 0.5).sum() / len(ht_df) * 100, 1)
-            result["scoring_patterns"]["ht_over_1.5_rate"] = round(
-                (ht_total > 1.5).sum() / len(ht_df) * 100, 1)
+            result["scoring_patterns"]["ht_over_0.5_rate"] = round((ht_total > 0.5).sum() / len(ht_df) * 100, 1)
+            result["scoring_patterns"]["ht_over_1.5_rate"] = round((ht_total > 1.5).sum() / len(ht_df) * 100, 1)
 
     # Match stats if available
     stat_cols = {
@@ -2151,8 +2359,7 @@ def _tool_query_history(args: dict) -> str:
     for stat_name, (home_col, away_col) in stat_cols.items():
         if home_col in df.columns and away_col in df.columns:
             vals = pd.Series(
-                [r[home_col] if h else r[away_col] for _, r, h in
-                 zip(range(len(df)), df.to_dict("records"), is_home)],
+                [r[home_col] if h else r[away_col] for _, r, h in zip(range(len(df)), df.to_dict("records"), is_home)],
                 dtype=float,
             ).dropna()
             if len(vals) > 0:
@@ -2169,13 +2376,15 @@ def _tool_query_history(args: dict) -> str:
         gc = row["away_score"] if is_h else row["home_score"]
         opp = row["away_team"] if is_h else row["home_team"]
         res = "W" if gs > gc else ("D" if gs == gc else "L")
-        result["recent_matches"].append({
-            "date": str(row.get("match_date", ""))[:10],
-            "opponent": opp,
-            "venue": "H" if is_h else "A",
-            "score": f"{int(gs)}-{int(gc)}",
-            "result": res,
-        })
+        result["recent_matches"].append(
+            {
+                "date": str(row.get("match_date", ""))[:10],
+                "opponent": opp,
+                "venue": "H" if is_h else "A",
+                "score": f"{int(gs)}-{int(gc)}",
+                "result": res,
+            }
+        )
 
     # Specific market deep dive if requested
     if market:
@@ -2196,8 +2405,10 @@ def _tool_query_history(args: dict) -> str:
             # Corner lines
             if "home_corners" in df.columns and "away_corners" in df.columns:
                 team_corners = pd.Series(
-                    [r["home_corners"] if h else r["away_corners"] for _, r, h in
-                     zip(range(len(df)), df.to_dict("records"), is_home)],
+                    [
+                        r["home_corners"] if h else r["away_corners"]
+                        for _, r, h in zip(range(len(df)), df.to_dict("records"), is_home)
+                    ],
                     dtype=float,
                 ).dropna()
                 if len(team_corners) > 0:
@@ -2212,7 +2423,7 @@ def _tool_query_history(args: dict) -> str:
 
 def _tool_build_parlay(args: dict) -> str:
     """Build a parlay (accumulator) from value bet selections."""
-    from scripts.betting.bet_journal import _load_journal, _save_journal
+    from scripts.betting.bet_journal import _load_journal, _save_journal, journal_lock
 
     matches_input = args.get("matches", [])
     auto_best = args.get("auto_best", 0)
@@ -2242,16 +2453,23 @@ def _tool_build_parlay(args: dict) -> str:
     else:
         # --- Manual selection: match user-provided matches to slip ---
         if not matches_input:
-            return json.dumps({
-                "error": "Specify matches for the parlay. Either provide a list of team names, "
-                         "or use auto_best=N to auto-pick the top N bets by edge.",
-                "available_bets": [
-                    {"match": b.get("match"), "market": b.get("market"),
-                     "selection": b.get("selection"), "odds": b.get("best_odds"),
-                     "edge_pct": b.get("edge_pct")}
-                    for b in all_bets
-                ],
-            }, default=str)
+            return json.dumps(
+                {
+                    "error": "Specify matches for the parlay. Either provide a list of team names, "
+                    "or use auto_best=N to auto-pick the top N bets by edge.",
+                    "available_bets": [
+                        {
+                            "match": b.get("match"),
+                            "market": b.get("market"),
+                            "selection": b.get("selection"),
+                            "odds": b.get("best_odds"),
+                            "edge_pct": b.get("edge_pct"),
+                        }
+                        for b in all_bets
+                    ],
+                },
+                default=str,
+            )
 
         selected = []
         not_found = []
@@ -2270,16 +2488,18 @@ def _tool_build_parlay(args: dict) -> str:
                 not_found.append(query)
 
         if not_found:
-            return json.dumps({
-                "error": f"Could not find bets for: {', '.join(not_found)}",
-                "found": len(selected),
-                "not_found": not_found,
-                "available_bets": [
-                    {"match": b.get("match"), "market": b.get("market"),
-                     "selection": b.get("selection")}
-                    for b in all_bets
-                ],
-            }, default=str)
+            return json.dumps(
+                {
+                    "error": f"Could not find bets for: {', '.join(not_found)}",
+                    "found": len(selected),
+                    "not_found": not_found,
+                    "available_bets": [
+                        {"match": b.get("match"), "market": b.get("market"), "selection": b.get("selection")}
+                        for b in all_bets
+                    ],
+                },
+                default=str,
+            )
 
     if len(selected) < 2:
         return json.dumps({"error": "A parlay needs at least 2 legs. Only found 1 matching bet."})
@@ -2303,17 +2523,19 @@ def _tool_build_parlay(args: dict) -> str:
         combined_odds *= odds
         combined_prob *= prob
 
-        legs.append({
-            "match": match_name,
-            "date": b.get("date"),
-            "market": b.get("market"),
-            "selection": b.get("selection"),
-            "odds": odds,
-            "model_prob": prob,
-            "edge_pct": b.get("edge_pct"),
-            "bookmaker": b.get("best_bookmaker"),
-            "confidence": b.get("confidence_tier"),
-        })
+        legs.append(
+            {
+                "match": match_name,
+                "date": b.get("date"),
+                "market": b.get("market"),
+                "selection": b.get("selection"),
+                "odds": odds,
+                "model_prob": prob,
+                "edge_pct": b.get("edge_pct"),
+                "bookmaker": b.get("best_bookmaker"),
+                "confidence": b.get("confidence_tier"),
+            }
+        )
 
     combined_odds = round(combined_odds, 2)
     combined_prob = round(combined_prob, 4)
@@ -2334,6 +2556,19 @@ def _tool_build_parlay(args: dict) -> str:
     # Cap stake at 2% bankroll for parlays
     max_stake = round(balance * 0.02, 2)
     suggested_stake = min(kelly_stake, max_stake) if kelly_stake > 0 else 0
+
+    # The risk gates as they stand (risk_controls.money_verdict), for the
+    # multiple and for every leg's own market: the slip the legs come from was
+    # written by an earlier run, and until 2026-12-06 a paused book took a
+    # parlay at its full stake. A pause or a stopped leg places nothing, at
+    # any stake; a cut multiplies the stake this tool sizes.
+    from scripts.betting.risk_controls import money_verdict, read_gates
+
+    gates = read_gates()
+    verdicts = [money_verdict(gates, "PARLAY")] + [money_verdict(gates, str(leg.get("market") or "")) for leg in legs]
+    stakes_off = next((why for real, _cut, why in verdicts if not real), "")
+    risk_cut = verdicts[0][1]
+    suggested_stake = 0 if stakes_off else round(suggested_stake * risk_cut, 2)
     actual_stake = custom_stake if custom_stake else suggested_stake
 
     potential_return = round(actual_stake * combined_odds, 2)
@@ -2355,9 +2590,14 @@ def _tool_build_parlay(args: dict) -> str:
             "potential_return": potential_return,
             "potential_profit": potential_profit,
             "bankroll": balance,
+            "real_stakes": not stakes_off,
         },
         "warnings": [],
     }
+    if stakes_off:
+        result["warnings"].append(f"REAL STAKES ARE OFF ({stakes_off}). This parlay cannot be placed.")
+    elif _stake_level_note(gates):
+        result["warnings"].append(f"The suggested stake carries the current stake level ({_stake_level_note(gates)}).")
 
     if has_correlation:
         result["warnings"].append(
@@ -2366,8 +2606,7 @@ def _tool_build_parlay(args: dict) -> str:
         )
     if combined_prob < 0.10:
         result["warnings"].append(
-            f"Low combined probability ({combined_prob:.1%}). "
-            "Parlays with many legs are high-variance lottery tickets."
+            f"Low combined probability ({combined_prob:.1%}). Parlays with many legs are high-variance lottery tickets."
         )
     if ev < 0:
         result["warnings"].append(
@@ -2375,13 +2614,15 @@ def _tool_build_parlay(args: dict) -> str:
         )
 
     # --- Place the parlay in the journal if requested ---
-    if place and actual_stake > 0:
-        journal = _load_journal()
-        leg_ids = [f"{l['date']}_{l['match']}_{l['market']}_{l['selection']}"
-                   .replace(" ", "_") for l in legs]
-        parlay_id = "PARLAY_" + "_".join(sorted(set(
-            l["match"].split(" vs ")[0].replace(" ", "") for l in legs
-        ))) + f"_{legs[0]['date']}"
+    if place and stakes_off:
+        result["placed"] = False
+        result["note"] = f"NOT placed. Real stakes are off: {stakes_off}."
+    elif place and actual_stake > 0:
+        parlay_id = (
+            "PARLAY_"
+            + "_".join(sorted(set(l["match"].split(" vs ")[0].replace(" ", "") for l in legs)))
+            + f"_{legs[0]['date']}"
+        )
 
         entry = {
             "bet_id": parlay_id,
@@ -2397,6 +2638,8 @@ def _tool_build_parlay(args: dict) -> str:
             "avg_odds": None,
             "pinnacle_odds": None,
             "stake": actual_stake,
+            # the gates' cut inside the stake; none inside one a person typed
+            "risk_scale": None if custom_stake else risk_cut,
             "confidence": "PARLAY",
             "factors": [f"{l['match']}: {l['selection']} @{l['odds']}" for l in legs],
             "status": "pending",
@@ -2409,10 +2652,21 @@ def _tool_build_parlay(args: dict) -> str:
             "pipeline_status": "advisor_parlay",
             "legs": legs,
         }
-        journal["bets"][parlay_id] = entry
-        _save_journal(journal)
-        result["placed"] = True
-        result["parlay_id"] = parlay_id
+        # under the journal's lock, like every writer of it; and a row of this
+        # id that is already settled is a result, never written over
+        with journal_lock():
+            journal = _load_journal()
+            on_file = journal["bets"].get(parlay_id)
+            settled = isinstance(on_file, dict) and on_file.get("status") not in (None, "pending", "superseded")
+            if not settled:
+                journal["bets"][parlay_id] = entry
+                _save_journal(journal)
+        if settled:
+            result["placed"] = False
+            result["note"] = f"NOT placed. This parlay is already on the journal as {on_file.get('status')}."
+        else:
+            result["placed"] = True
+            result["parlay_id"] = parlay_id
     else:
         result["placed"] = False
         result["note"] = "Parlay calculated but NOT placed. Say 'place it' or set place=true to record it."
@@ -2476,8 +2730,14 @@ TOOL_DEFINITIONS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "player": {"type": "string", "description": "Player name, accents optional (e.g. 'Lautaro Martinez', 'pulisic')"},
-                "team": {"type": "string", "description": "Optional club to look for him at (e.g. 'Inter'); needed for a signing with no league match yet"},
+                "player": {
+                    "type": "string",
+                    "description": "Player name, accents optional (e.g. 'Lautaro Martinez', 'pulisic')",
+                },
+                "team": {
+                    "type": "string",
+                    "description": "Optional club to look for him at (e.g. 'Inter'); needed for a signing with no league match yet",
+                },
             },
             "required": ["player"],
         },
@@ -2550,7 +2810,10 @@ TOOL_DEFINITIONS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "date": {"type": "string", "description": "Optional date filter in YYYY-MM-DD format (e.g. '2026-03-15')"},
+                "date": {
+                    "type": "string",
+                    "description": "Optional date filter in YYYY-MM-DD format (e.g. '2026-03-15')",
+                },
             },
         },
     },
@@ -2574,7 +2837,10 @@ TOOL_DEFINITIONS = [
             "properties": {
                 "home": {"type": "string", "description": "Home team name"},
                 "away": {"type": "string", "description": "Away team name"},
-                "date": {"type": "string", "description": "Optional match date (YYYY-MM-DD). Defaults to the most recent played match between these teams."},
+                "date": {
+                    "type": "string",
+                    "description": "Optional match date (YYYY-MM-DD). Defaults to the most recent played match between these teams.",
+                },
             },
             "required": ["home", "away"],
         },
@@ -2594,11 +2860,27 @@ TOOL_DEFINITIONS = [
             "type": "object",
             "properties": {
                 "match": {"type": "string", "description": "Team name or match (e.g., 'Juve', 'Napoli vs Roma')"},
-                "market": {"type": "string", "description": "Optional market filter: '1X2', 'O/U 2.5', 'O/U 1.5', 'DC', 'BTTS'"},
-                "selection": {"type": "string", "description": "Optional selection filter: 'Over', 'Under', 'Home', 'Draw'"},
-                "odds": {"type": "number", "description": "Optional custom odds (overrides slip odds if user got better price)"},
-                "stake": {"type": "number", "description": "Optional custom stake in $ (overrides Kelly-calculated stake)"},
-                "action": {"type": "string", "enum": ["place", "place_all"], "description": "'place' for single bet (default), 'place_all' to place every bet in the slip"},
+                "market": {
+                    "type": "string",
+                    "description": "Optional market filter: '1X2', 'O/U 2.5', 'O/U 1.5', 'DC', 'BTTS'",
+                },
+                "selection": {
+                    "type": "string",
+                    "description": "Optional selection filter: 'Over', 'Under', 'Home', 'Draw'",
+                },
+                "odds": {
+                    "type": "number",
+                    "description": "Optional custom odds (overrides slip odds if user got better price)",
+                },
+                "stake": {
+                    "type": "number",
+                    "description": "Optional custom stake in $ (overrides Kelly-calculated stake)",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["place", "place_all"],
+                    "description": "'place' for single bet (default), 'place_all' to place every bet in the slip",
+                },
             },
         },
     },
@@ -2608,7 +2890,11 @@ TOOL_DEFINITIONS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "cancel", "update"], "description": "'list' to show pending bets, 'cancel' to void a bet, 'update' to change odds/stake"},
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "cancel", "update"],
+                    "description": "'list' to show pending bets, 'cancel' to void a bet, 'update' to change odds/stake (a higher stake is refused, with the reason, while real stakes are off)",
+                },
                 "match": {"type": "string", "description": "Team name to identify the bet (for cancel/update)"},
                 "market": {"type": "string", "description": "Optional market filter for cancel (e.g., 'O/U 1.5')"},
                 "bet_id": {"type": "string", "description": "Optional exact bet_id to cancel"},
@@ -2633,7 +2919,10 @@ TOOL_DEFINITIONS = [
                     "description": "Auto-select the top N bets by edge (1 per match to avoid correlation). Use instead of 'matches' for auto-selection.",
                 },
                 "stake": {"type": "number", "description": "Custom stake in $ (overrides Kelly calculation)"},
-                "place": {"type": "boolean", "description": "If true, record the parlay in the bet journal. Default false (just calculate)."},
+                "place": {
+                    "type": "boolean",
+                    "description": "If true, record the parlay in the bet journal. Default false (just calculate).",
+                },
             },
         },
     },
@@ -2644,12 +2933,23 @@ TOOL_DEFINITIONS = [
             "type": "object",
             "properties": {
                 "team": {"type": "string", "description": "Team to analyze (required)"},
-                "venue": {"type": "string", "enum": ["home", "away", "all"], "description": "Filter by venue. Default: all"},
+                "venue": {
+                    "type": "string",
+                    "enum": ["home", "away", "all"],
+                    "description": "Filter by venue. Default: all",
+                },
                 "opponent": {"type": "string", "description": "Optional opponent filter for head-to-head history"},
                 "seasons": {"type": "integer", "description": "Number of recent seasons to include. Default: 3"},
-                "situation": {"type": "string", "enum": ["derby", "midweek", "short_rest", "long_rest"], "description": "Situational filter"},
+                "situation": {
+                    "type": "string",
+                    "enum": ["derby", "midweek", "short_rest", "long_rest"],
+                    "description": "Situational filter",
+                },
                 "referee": {"type": "string", "description": "Filter by referee name (partial match)"},
-                "market": {"type": "string", "description": "Focus on a specific market: 'goals', 'btts', 'corners' for detailed breakdown"},
+                "market": {
+                    "type": "string",
+                    "description": "Focus on a specific market: 'goals', 'btts', 'corners' for detailed breakdown",
+                },
             },
             "required": ["team"],
         },
@@ -2660,6 +2960,7 @@ TOOL_DEFINITIONS = [
 # ---------------------------------------------------------------------------
 # System prompt builder
 # ---------------------------------------------------------------------------
+
 
 def _build_system_prompt() -> str:
     parts = [
@@ -2752,6 +3053,7 @@ After calling tools, do NOT just summarize the data. Your job is to THINK DEEPER
 - If user provides custom odds (e.g., "I got 1.55 on Bet365"), pass those as the odds parameter.
 - If user provides custom stake (e.g., "put $20 on it"), pass that as the stake parameter.
 - After placing, remind the user to actually place the bet at their sportsbook — we're tracking it, not placing it on a real platform.
+- place_bet, build_parlay and a stake RAISED with manage_bets (action=update) ask the risk gates at that moment (drawdown, losing run, bankroll floor, a market's own stop). When the answer says "Real stakes are off" (an `error`, a `skipped` or `refused` reason, `real_stakes: false`, or `placed: false` with that note), NOTHING was placed or raised: tell the user the reason exactly as given and stop. Do not retry with a custom stake, do not suggest another route. When the answer carries `stake_level_note`, the stake you were given already includes that cut: say so in one line.
 
 ## PARLAY RULES
 - Parlays are HIGH VARIANCE. Always warn the user about the true win probability.
@@ -2912,7 +3214,9 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
                 elif ppg <= 0.8:
                     cold.append(f"{team} ({ppg:.1f} PPG)")
             if hot:
-                parts.append(f"**Hot teams (last {form_data.get('teams', {}).get(list(teams_form.keys())[0], {}).get('last_n', 5)} matches):** {', '.join(hot)}")
+                parts.append(
+                    f"**Hot teams (last {form_data.get('teams', {}).get(list(teams_form.keys())[0], {}).get('last_n', 5)} matches):** {', '.join(hot)}"
+                )
             if cold:
                 parts.append(f"**Cold teams:** {', '.join(cold)}")
             parts.append("")
@@ -2969,6 +3273,7 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
 # Greeting builder (zero API cost)
 # ---------------------------------------------------------------------------
 
+
 def _build_greeting() -> dict:
     """Build coaching-style greeting from local data — no Claude API call.
 
@@ -2978,11 +3283,10 @@ def _build_greeting() -> dict:
 
     # Check if matches settled today
     history = get_history_view()
-    settled_bets = history.get("settled_bets", []) if isinstance(history, dict) else history if isinstance(history, list) else []
-    today_settled = [
-        b for b in settled_bets
-        if today in (b.get("settled_at", "") or b.get("date", ""))
-    ]
+    settled_bets = (
+        history.get("settled_bets", []) if isinstance(history, dict) else history if isinstance(history, list) else []
+    )
+    today_settled = [b for b in settled_bets if today in (b.get("settled_at", "") or b.get("date", ""))]
 
     # Check today's results
     results_data = load_json_safe(UPCOMING_DIR / "results.json")
@@ -3010,13 +3314,10 @@ def _build_greeting() -> dict:
         losses = sum(1 for b in today_settled if b.get("status", "").lower() in ("lost", "loss"))
         profit = sum(b.get("profit", b.get("profit_loss", 0)) for b in today_settled)
         if profit > 0:
-            greeting_parts.append(
-                f"Good day today — **{wins}W-{losses}L, +${profit:.2f}**. "
-            )
+            greeting_parts.append(f"Good day today — **{wins}W-{losses}L, +${profit:.2f}**. ")
         elif profit < 0:
             greeting_parts.append(
-                f"Tough one today — **{wins}W-{losses}L, ${profit:.2f}**. "
-                "Don't chase it. Let's look at what's next."
+                f"Tough one today — **{wins}W-{losses}L, ${profit:.2f}**. Don't chase it. Let's look at what's next."
             )
         else:
             greeting_parts.append(f"Break-even today — **{wins}W-{losses}L**. ")
@@ -3056,17 +3357,15 @@ def _build_greeting() -> dict:
                 f"You're {drawdown:.0f}% off your peak of €{peak:,.2f} — stay disciplined, smaller stakes until momentum turns."
             )
         elif roi > 5:
-            greeting_parts.append(
-                f"\n\nBankroll: **€{current:,.2f}** (growth: {roi:+.1f}%). You're in good shape."
-            )
+            greeting_parts.append(f"\n\nBankroll: **€{current:,.2f}** (growth: {roi:+.1f}%). You're in good shape.")
         else:
-            greeting_parts.append(
-                f"\n\nBankroll: **€{current:,.2f}** (growth: {roi:+.1f}%)."
-            )
+            greeting_parts.append(f"\n\nBankroll: **€{current:,.2f}** (growth: {roi:+.1f}%).")
 
     # Pending bets reminder
     pending = load_json_safe(BETTING_DIR / "pending_bets.json")
-    pending_list = pending.get("pending_bets", []) if isinstance(pending, dict) else pending if isinstance(pending, list) else []
+    pending_list = (
+        pending.get("pending_bets", []) if isinstance(pending, dict) else pending if isinstance(pending, list) else []
+    )
     if pending_list:
         greeting_parts.append(
             f"\n\nYou have **{len(pending_list)} pending bet{'s' if len(pending_list) != 1 else ''}** waiting on results."
@@ -3092,29 +3391,68 @@ _CRITIC_MODEL = _MODEL_SONNET
 # Keywords/patterns that need Sonnet's deeper reasoning
 _SONNET_PATTERNS = {
     # Match analysis requiring multi-tool reasoning
-    "analyz", "breakdown", "break down", "deep dive", "full analysis",
+    "analyz",
+    "breakdown",
+    "break down",
+    "deep dive",
+    "full analysis",
     # Betting strategy requiring judgment
-    "should i bet", "worth betting", "place all", "parlay", "accumulator",
-    "strategy", "allocat", "bankroll review",
+    "should i bet",
+    "worth betting",
+    "place all",
+    "parlay",
+    "accumulator",
+    "strategy",
+    "allocat",
+    "bankroll review",
     # Comparative / predictive reasoning
-    "compare", "who will win", "who is better", "best player",
-    "end of season", "who finishes", "predict the", "projection",
+    "compare",
+    "who will win",
+    "who is better",
+    "best player",
+    "end of season",
+    "who finishes",
+    "predict the",
+    "projection",
     # Complex player analysis
-    "injury impact", "form analysis", "why is",
+    "injury impact",
+    "form analysis",
+    "why is",
     # Multi-match reasoning
-    "all matches", "this weekend", "best bets today",
+    "all matches",
+    "this weekend",
+    "best bets today",
 }
 
 # Simple queries Haiku handles fine
 _HAIKU_PATTERNS = {
-    "who plays", "today's match", "what time", "kickoff",
-    "score", "result", "standings", "table",
-    "bankroll", "balance", "roi",
-    "odds", "what are the odds",
-    "place it", "place the bet", "yes", "no",
-    "settle", "pending bets", "my bets",
-    "live", "cancel",
-    "hello", "hi", "hey", "thanks", "thank you",
+    "who plays",
+    "today's match",
+    "what time",
+    "kickoff",
+    "score",
+    "result",
+    "standings",
+    "table",
+    "bankroll",
+    "balance",
+    "roi",
+    "odds",
+    "what are the odds",
+    "place it",
+    "place the bet",
+    "yes",
+    "no",
+    "settle",
+    "pending bets",
+    "my bets",
+    "live",
+    "cancel",
+    "hello",
+    "hi",
+    "hey",
+    "thanks",
+    "thank you",
 }
 
 
@@ -3155,14 +3493,11 @@ def _verify_answer_deterministic(answer: str) -> list[str]:
     match record); the note used to blame two feeds that no longer exist.
     """
     import re
+
     notes: list[str] = []
     # Same-season goal count stated as two different integers → contradiction.
     # Match "N goal"/"N goals" but NOT "N+ goal" (a target like "20+ goal campaign").
-    goal_nums = {
-        int(n)
-        for n, plus in re.findall(r'\b(\d{1,2})(\+?)\s+goals?\b', answer)
-        if not plus and int(n) < 60
-    }
+    goal_nums = {int(n) for n, plus in re.findall(r"\b(\d{1,2})(\+?)\s+goals?\b", answer) if not plus and int(n) < 60}
     if len(goal_nums) > 1:
         lo, hi = min(goal_nums), max(goal_nums)
         # only flag a NARROW spread (1-2): a wide one is likely two different
@@ -3192,6 +3527,7 @@ def _verify_answer_critic(answer: str, tool_data: str, api_key: str) -> list[str
         return []  # too short to contain a developed narrative
     try:
         import anthropic
+
         client = anthropic.Anthropic(api_key=api_key)
         critic_prompt = (
             "You are checking a betting analyst's answer for NARRATIVE SPIN — real "
@@ -3237,11 +3573,7 @@ def _verify_answer_critic(answer: str, tool_data: str, api_key: str) -> list[str
         if not out or out.upper().startswith("CLEAN") or "CLEAN" == out.upper():
             return []
         # split into bullet lines, strip markers
-        lines = [
-            ln.lstrip("-•* ").strip()
-            for ln in out.splitlines()
-            if ln.strip() and "CLEAN" not in ln.upper()
-        ]
+        lines = [ln.lstrip("-•* ").strip() for ln in out.splitlines() if ln.strip() and "CLEAN" not in ln.upper()]
         return [ln for ln in lines if len(ln) > 10][:3]
     except Exception as e:  # noqa: BLE001 — critic is best-effort; never breaks the answer
         log.warning("Answer critic failed: %s", e)
@@ -3263,7 +3595,7 @@ def _truncate_tool_result(result_str: str, max_chars: int = MAX_TOOL_RESULT_CHAR
     if len(result_str) <= max_chars:
         return result_str
     # Keep the first portion + a truncation note
-    return result_str[:max_chars] + '\n... [truncated — data too large, key info above]'
+    return result_str[:max_chars] + "\n... [truncated — data too large, key info above]"
 
 
 def _compress_history(history: list) -> list:
@@ -3307,8 +3639,8 @@ def _compress_history(history: list) -> list:
 # A request billed as the wrong tier is why the old Sonnet-only math over-charged
 # every Haiku request ~3-5x. Keyed by the exact model IDs above.
 _PRICING = {
-    _MODEL_SONNET: (3.0, 15.0, 0.30, 3.75),   # Sonnet 4.6
-    _MODEL_HAIKU: (1.0, 5.0, 0.10, 1.25),     # Haiku 4.5
+    _MODEL_SONNET: (3.0, 15.0, 0.30, 3.75),  # Sonnet 4.6
+    _MODEL_HAIKU: (1.0, 5.0, 0.10, 1.25),  # Haiku 4.5
 }
 # Unknown model → assume the more expensive tier so cost is never silently understated.
 _PRICING_DEFAULT = _PRICING[_MODEL_SONNET]
@@ -3324,14 +3656,17 @@ def _track_usage(usage: dict, model: str = _MODEL_SONNET):
         data = load_json_safe(USAGE_FILE, default={"daily": {}, "total": {}})
         today = now_local().strftime("%Y-%m-%d")
 
-        day = data.setdefault("daily", {}).setdefault(today, {
-            "requests": 0,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_tokens": 0,
-            "cache_creation_tokens": 0,
-            "estimated_cost": 0.0,
-        })
+        day = data.setdefault("daily", {}).setdefault(
+            today,
+            {
+                "requests": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_creation_tokens": 0,
+                "estimated_cost": 0.0,
+            },
+        )
         day["requests"] += 1
         day["input_tokens"] += usage.get("input_tokens", 0)
         day["output_tokens"] += usage.get("output_tokens", 0)
@@ -3356,6 +3691,7 @@ def _track_usage(usage: dict, model: str = _MODEL_SONNET):
 # ---------------------------------------------------------------------------
 # SSE Chat endpoint
 # ---------------------------------------------------------------------------
+
 
 @advisor_bp.route("/api/chat", methods=["POST"])
 def chat():
@@ -3383,6 +3719,7 @@ def chat():
     def generate():
         try:
             import anthropic
+
             client = anthropic.Anthropic(api_key=api_key)
 
             system_prompt = _build_system_prompt()
@@ -3402,11 +3739,13 @@ def chat():
                 with client.messages.stream(
                     model=model,
                     max_tokens=max_out,
-                    system=[{
-                        "type": "text",
-                        "text": system_prompt,
-                        "cache_control": {"type": "ephemeral"},
-                    }],
+                    system=[
+                        {
+                            "type": "text",
+                            "text": system_prompt,
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ],
                     tools=TOOL_DEFINITIONS,
                     messages=messages,
                 ) as stream:
@@ -3436,9 +3775,7 @@ def chat():
                         elif event.type == "content_block_stop":
                             if current_tool_use is not None:
                                 try:
-                                    current_tool_use["input"] = json.loads(
-                                        current_tool_use["input_json"]
-                                    )
+                                    current_tool_use["input"] = json.loads(current_tool_use["input_json"])
                                 except json.JSONDecodeError:
                                     current_tool_use["input"] = {}
                                 tool_uses.append(current_tool_use)
@@ -3468,9 +3805,7 @@ def chat():
                     try:
                         notes = _verify_answer_deterministic(full_text)
                         if all_tool_data and len(full_text) >= 200:
-                            notes += _verify_answer_critic(
-                                full_text, "\n\n".join(all_tool_data), api_key
-                            )
+                            notes += _verify_answer_critic(full_text, "\n\n".join(all_tool_data), api_key)
                         # de-dup while preserving order
                         seen: set[str] = set()
                         notes = [n for n in notes if not (n in seen or seen.add(n))]
@@ -3487,12 +3822,14 @@ def chat():
                 if full_text:
                     assistant_content.append({"type": "text", "text": full_text})
                 for tu in tool_uses:
-                    assistant_content.append({
-                        "type": "tool_use",
-                        "id": tu["id"],
-                        "name": tu["name"],
-                        "input": tu["input"],
-                    })
+                    assistant_content.append(
+                        {
+                            "type": "tool_use",
+                            "id": tu["id"],
+                            "name": tu["name"],
+                            "input": tu["input"],
+                        }
+                    )
                 messages.append({"role": "assistant", "content": assistant_content})
                 # Persist tool call to history so follow-up messages have context
                 history.append({"role": "assistant", "content": assistant_content})
@@ -3510,11 +3847,13 @@ def chat():
                     else:
                         result_str = json.dumps({"error": f"Unknown tool: {tu['name']}"})
 
-                    tool_results.append({
-                        "type": "tool_result",
-                        "tool_use_id": tu["id"],
-                        "content": result_str,
-                    })
+                    tool_results.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": tu["id"],
+                            "content": result_str,
+                        }
+                    )
                     all_tool_data.append(result_str)
 
                     # Signal tool use to frontend
@@ -3548,6 +3887,7 @@ def chat():
 # Greeting endpoint (zero API cost)
 # ---------------------------------------------------------------------------
 
+
 @advisor_bp.route("/api/chat/greeting")
 def greeting():
     return jsonify(_build_greeting())
@@ -3556,6 +3896,7 @@ def greeting():
 # ---------------------------------------------------------------------------
 # History endpoint
 # ---------------------------------------------------------------------------
+
 
 @advisor_bp.route("/api/chat/history")
 def chat_history():
@@ -3566,6 +3907,7 @@ def chat_history():
 # ---------------------------------------------------------------------------
 # Clear conversation
 # ---------------------------------------------------------------------------
+
 
 @advisor_bp.route("/api/chat/clear", methods=["POST"])
 def clear_chat():
@@ -3578,6 +3920,7 @@ def clear_chat():
 # ---------------------------------------------------------------------------
 # Page route
 # ---------------------------------------------------------------------------
+
 
 @advisor_bp.route("/advisor")
 def advisor_page():

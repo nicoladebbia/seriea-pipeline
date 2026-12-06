@@ -719,14 +719,32 @@ def journal_promoted(paper_entry: dict, picks_bet_id: str, *, bankroll: float | 
         log.info("Promoted mirror skipped for %s: %s %s is the engine's own market (%s)", picks_bet_id,
                  paper_entry.get("match"), paper_entry.get("selection"), incumbent)
         return None
+    # The risk gates, as for the engine's own bets (risk_controls.money_verdict):
+    # this is the second writer of real money, and until 2026-12-06 a paused
+    # book would still have taken every promoted pick at its full stake.
+    from scripts.betting.bet_journal import ticketed_risk_scale
+    from scripts.betting.risk_controls import money_verdict, read_gates
+
+    real, risk_scale, risk_why = money_verdict(read_gates(), str(paper_entry.get("market") or ""))
+    if not real:
+        log.warning("Promoted mirror skipped for %s: %s %s: %s", picks_bet_id, paper_entry.get("match"),
+                    paper_entry.get("selection"), risk_why)
+        return None
+    # a mirror already on the journal keeps the cut it was taken at
+    ticketed_at = ticketed_risk_scale(paper_entry.get("date", ""), paper_entry.get("match", ""),
+                                      paper_entry.get("market", ""), paper_entry.get("selection", ""))
+    if ticketed_at is not None:
+        risk_scale = ticketed_at
     if bankroll is None:
         from scripts.betting.bankroll_loader import get_effective_bankroll
         bankroll = get_effective_bankroll()
     stake = promoted_stake(float(paper_entry.get("model_prob") or 0), float(paper_entry.get("odds") or 0), bankroll)
+    stake = round(stake * risk_scale, 2)
     if stake <= 0:
         return None
     entry = {k: v for k, v in paper_entry.items() if k not in ("stake", "pipeline_status", "extra")}
     entry["stake"] = stake
+    entry["risk_scale"] = risk_scale
     entry["pipeline_status"] = PIPELINE_STATUS
     entry["extra"] = {**(paper_entry.get("extra") or {}), "picks_ref": picks_bet_id, "paper_stake": paper_entry.get("stake")}
     bet_id = add_bet(entry)
