@@ -2080,7 +2080,7 @@ def _handle_formazioni() -> str:
 _IT_DAYS = ("lun", "mar", "mer", "gio", "ven", "sab", "dom")
 _TIER_MARK = {"A": " ✓", "C": " ~"}   # B (label, not measured) gets no mark
 _ENGINE_REASON_IT = {"veto_factor": "veto fattori", "below_min_edge": "edge sotto banda",
-                     "above_max_edge": "edge sopra banda", "odds_dead_zone": "quota in zona morta"}
+                     "above_max_edge": "edge sopra banda"}
 
 
 def _human_bet(pk: dict, home: str, away: str) -> str:

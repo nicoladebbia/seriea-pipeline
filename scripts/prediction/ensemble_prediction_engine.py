@@ -2683,21 +2683,6 @@ class EnsemblePredictor:
             except Exception as e:
                 log.debug(f"Failed to add formation analysis for {home} vs {away}: {e}")
 
-        # Situational context for downstream betting adjustments
-        # (rest days, international break, congestion from features.parquet)
-        if match_features is not None and len(match_features) > 0:
-            mf = match_features.iloc[0]
-            result["situational_context"] = {
-                "home_rest_days": float(mf.get("home_rest_days", 7)) if pd.notna(mf.get("home_rest_days")) else None,
-                "away_rest_days": float(mf.get("away_rest_days", 7)) if pd.notna(mf.get("away_rest_days")) else None,
-                "rest_advantage": float(mf.get("rest_advantage", 0)) if pd.notna(mf.get("rest_advantage")) else None,
-                "home_post_intl_break": bool(mf.get("home_post_intl_break", 0)),
-                "away_post_intl_break": bool(mf.get("away_post_intl_break", 0)),
-                "congestion_asymmetry": float(mf.get("congestion_asymmetry", 0))
-                if pd.notna(mf.get("congestion_asymmetry"))
-                else None,
-            }
-
         # Phase 4: Add market intelligence
         if self.market_intel and "market_intel" in self.phase4_features:
             try:

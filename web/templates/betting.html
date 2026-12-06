@@ -605,6 +605,11 @@ function probBar(ourProb, impliedProb, label) {
 
 function esc(s) { return CSS.escape(s); }
 
+// Text from the server into an HTML template (esc above is for CSS selectors).
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+}
+
 // ============================================================
 // FRESHNESS & REFRESH
 // ============================================================
@@ -2444,7 +2449,7 @@ function renderMarketRules(rules) {
     <summary>
       <div class="vb-flex" style="gap:var(--space-2);">
         <span class="vb-section__title" style="color:var(--text-tertiary);">Market Rules</span>
-        <span style="font-size:10px;color:var(--text-tertiary);">\u2014 Active/disabled markets with edge thresholds</span>
+        <span style="font-size:10px;color:var(--text-tertiary);">\u2014 what the engine can bet, the edge it asks for, and whose money it is</span>
       </div>
     </summary>
     <div class="vb-section__body">
@@ -2453,16 +2458,24 @@ function renderMarketRules(rules) {
           <thead><tr>
             <th style="text-align:left;">Market</th>
             <th style="text-align:center;">Status</th>
-            <th style="text-align:right;">Min Edge</th>
-            <th style="text-align:left;">Backtest ROI</th>
+            <th style="text-align:right;">Edge band</th>
+            <th style="text-align:left;">Stakes</th>
           </tr></thead>
           <tbody>
-            ${Object.entries(rules).map(([mkt, r]) => `<tr>
-              <td style="color:var(--text-secondary);font-weight:500;">${mkt}</td>
+            ${Object.entries(rules).sort((a, b) => (b[1].enabled ? 1 : 0) - (a[1].enabled ? 1 : 0)).map(([mkt, r]) => {
+              const band = r.enabled && r.min_edge != null
+                ? `${r.min_edge}\u2013${r.max_edge} pts` + (r.shrinkage != null && r.shrinkage < 1 ? ` <span style="color:var(--text-tertiary);font-size:10px;">model \u00d7${r.shrinkage}</span>` : '')
+                : '';
+              const money = !r.enabled ? '' : r.money === 'real'
+                ? '<span class="vb-badge vb-badge--won">REAL</span>'
+                : r.money === 'paper' ? '<span class="vb-badge">PAPER</span>' : '';
+              return `<tr>
+              <td style="color:var(--text-secondary);font-weight:500;">${escapeHtml(mkt)}</td>
               <td style="text-align:center;">${r.enabled ? '<span class="vb-badge vb-badge--won">ON</span>' : '<span class="vb-badge vb-badge--lost">OFF</span>'}</td>
-              <td class="vb-mono" style="text-align:right;color:var(--text-tertiary);">${r.min_edge}%</td>
-              <td style="color:var(--text-tertiary);font-size:10px;">${r.backtest_roi || '-'}</td>
-            </tr>`).join('')}
+              <td class="vb-mono" style="text-align:right;color:var(--text-tertiary);">${band}</td>
+              <td style="color:var(--text-tertiary);font-size:10px;">${money} ${escapeHtml((r.evidence || '').replace(/^paper: /, ''))}</td>
+            </tr>`;
+            }).join('')}
           </tbody>
         </table>
       </div>

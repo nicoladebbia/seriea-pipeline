@@ -277,7 +277,7 @@ function renderOUCell(ou, m) {
   const raw = ou.raw_edge_pct;
   const rawCls = raw == null ? 'text-tertiary' : raw >= 5 ? 'text-green' : raw <= -5 ? 'text-red' : 'text-tertiary';
   const rawTxt = raw == null ? '' : `<span class="ou-cell__raw ${rawCls}">${raw > 0 ? '+' : ''}${Math.round(raw)}</span>`;
-  const title = `Over ${ou.line}: model ${_pct(ou.model_over)} vs market ${_pct(ou.market_over)} (Pinnacle de-vigged, else consensus). Raw gap, before shrinkage/situational gates.` + (ou.expected_total_goals ? ` xTotal ${ou.expected_total_goals.toFixed(2)}` : '');
+  const title = `Over ${ou.line}: model ${_pct(ou.model_over)} vs market ${_pct(ou.market_over)} (Pinnacle de-vigged, else consensus). Raw gap, before shrinkage and the per-line band.` + (ou.expected_total_goals ? ` xTotal ${ou.expected_total_goals.toFixed(2)}` : '');
   return `<td class="ou-cell${stale ? ' ou-cell--stale' : ''}" title="${title}${staleNote}"><span class="ou-cell__line">O${ou.line}</span><span class="ou-cell__model text-primary">${_pct(ou.model_over)}</span><span class="ou-cell__vs">vs</span><span class="ou-cell__mkt">${_pct(ou.market_over)}</span>${rawTxt}</td>`;
 }
 

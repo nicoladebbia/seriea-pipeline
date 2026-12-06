@@ -90,3 +90,68 @@ def test_every_page_links_an_icon_that_exists():
         linked = re.search(r'<link rel="icon"[^>]*href="([^"]+)"', client.get("/").get_data(as_text=True))
         assert icon.status_code == 200 and icon.mimetype == "image/svg+xml"
         assert linked is not None and client.get(linked[1]).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# A script that parses can still call a function nobody defined
+# ---------------------------------------------------------------------------
+
+def _function_source(script: str, name: str) -> str:
+    """The text of one top-level ``function name(...) { ... }`` of a page script."""
+    start = script.index(f"function {name}(")
+    depth, i = 0, script.index("{", start)
+    in_string: str | None = None
+    while True:
+        ch = script[i]
+        if in_string:
+            if ch == "\\":
+                i += 1
+            elif ch == in_string:
+                in_string = None
+        elif ch in "'\"":
+            in_string = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return script[start:i + 1]
+        i += 1
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
+def test_the_betting_pages_market_table_renders_what_the_engine_holds(tmp_path):
+    """`node --check` passed the first version of this table: it called an
+    `escapeHtml` the page never defined, so the first load would have thrown
+    and drawn nothing. The renderer is run here, on the payload the app
+    builds, with a line of text only an escape keeps out of the markup."""
+    import json
+
+    rules = W._market_rules_view(state={"incumbents": {
+        "ou_over_1_5": {"real_stakes": False, "real_stakes_reason": "paper: <b>no price history</b>"},
+        "ou_over_2_5": {"real_stakes": True, "real_stakes_reason": "beats the market out of fold"}}})
+    with W.app.test_client() as client:
+        html = client.get("/betting").get_data(as_text=True)
+    script = "\n".join(block["body"] for block in _inline_scripts(html))
+    program = "\n".join([
+        "let drawn = '';",
+        "const section = { insertAdjacentHTML: (where, markup) => { drawn = markup; } };",
+        "const container = { parentNode: { querySelectorAll: () => [section] }, insertAdjacentHTML: section.insertAdjacentHTML };",
+        "const document = { getElementById: () => container };",
+        _function_source(script, "escapeHtml"),
+        _function_source(script, "renderMarketRules"),
+        f"renderMarketRules({json.dumps(rules)});",
+        "process.stdout.write(drawn);",
+    ])
+    path = tmp_path / "market_rules.js"
+    path.write_text(program)
+    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    drawn = run.stdout
+    rows = dict(re.findall(r"<tr>\s*<td[^>]*>([^<]+)</td>(.*?)</tr>", drawn, re.S))
+    assert set(rules) == set(rows), "one row per market the engine knows"
+    assert "5–7 pts" in rows["O/U Over 1.5"] and "model ×0.6" in rows["O/U Over 1.5"]
+    assert "7–10 pts" in rows["O/U Over 2.5"] and "model ×" not in rows["O/U Over 2.5"]
+    assert ">PAPER<" in rows["O/U Over 1.5"] and ">REAL<" in rows["O/U Over 2.5"]
+    assert "&lt;b&gt;no price history&lt;/b&gt;" in rows["O/U Over 1.5"] and "<b>" not in rows["O/U Over 1.5"]
+    assert ">OFF<" in rows["DC"] and "pts" not in rows["DC"] and "PAPER" not in rows["DC"]

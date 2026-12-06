@@ -154,9 +154,13 @@ class BettingConfig:
     # 0.15 so the 1.5 line is not sized on a different fraction.
     kelly_fraction: float = KELLY_FRACTION
 
-    # -- Edge thresholds (revised Apr 2026 — deep journal analysis, 153 bets) --
-    # 3-5% edge = +113% ROI (70% WR). 5-7% = +2%. 7-10% = -1%. 10%+ = -13%.
-    # Sweet spot is 3-7%. Anything above 7% is model overconfidence.
+    # -- Edge thresholds --
+    # Set in April 2026 from journal buckets of 153 bets on the models of the
+    # day ("3-5% edge = +113% ROI"). On the O/U 2.5 model's 1,520 walk-forward
+    # matches at the best price on offer (2026-12-05) no bucket is told apart
+    # from zero: 3-5 points -3.6% (198 bets), 5-7 -0.7% (163), 7-10 -10.5%
+    # (221), 10+ +9.5% (198). The bands stay as the owner's settings; they are
+    # not evidence of an edge, and nothing else is keyed on a bucket any more.
     # AUTHORITATIVE FOR LIVE BETTING — the 10% (SA) / 7% (EPL) values in
     # config/betting_rules.json are for the walkforward flow not yet in
     # production.
@@ -165,15 +169,6 @@ class BettingConfig:
     max_edge_draw_pct: float = 6.0   # Tightened from 7.0
     strong_edge_pct: float = 4.5     # "Strong" value threshold
     elite_edge_pct: float = 6.0      # "Elite" value threshold
-
-    # -- Confidence-stratified edge thresholds --
-    # When model is confident (prob > 55%), it's more reliable → lower edge needed.
-    # When model is uncertain (prob < 40%), require higher edge for safety.
-    confidence_edge_tiers: Dict = field(default_factory=lambda: {
-        "high":   {"min_prob": 0.55, "min_edge_adj": -1.5},  # Lower edge threshold by 1.5pp
-        "medium": {"min_prob": 0.40, "min_edge_adj":  0.0},  # Default thresholds
-        "low":    {"min_prob": 0.00, "min_edge_adj": +2.0},  # Raise edge threshold by 2pp
-    })
 
     # -- Stake limits (% of bankroll) --
     min_stake_pct: float = 0.5       # Don't place bets smaller than this
@@ -239,73 +234,63 @@ class BettingConfig:
     # -- Dry run mode (no file writes) --
     dry_run: bool = False
 
-    # -- Per-market rules (multi-market backtest-calibrated, 760 matches 2023-2025) --
-    # Each market can be enabled/disabled and has its own edge thresholds.
+    # -- Per-market rules --
+    # Which markets may place a bet and the band of edge each is held to.
+    # These are SETTINGS, not evidence. The figures that used to stand here
+    # ("O/U Over +25% ROI", "DC +39.1% live on 7 bets") were journal buckets
+    # of 2 to 46 bets on models since replaced. Measured 2026-12-05 on the O/U
+    # models' own walk-forward (1,520 matches), by edge bucket: 3-5 points
+    # -3.6% (198 bets), 5-7 -0.7% (163), 7-10 -10.5% (221), 10+ +9.5% (198),
+    # none told apart from zero. What decides whether a bet is real money is
+    # market_promotion.price_evidence, not a number in this table.
     #
-    # Multi-market backtest evidence (Feb 17 2026):
-    #   1X2 Draw:   +16-24% ROI at 4-8% edge. CROWN JEWEL. Consistent both seasons.
-    #   1X2 Away:   +3% ROI at 5% edge. Marginal, negative CLV. Monitor.
-    #   1X2 Home:   +9-20% ROI at 5-8% edge, but <35 bets. Small sample.
-    #   O/U Over:   +25% ROI at 5% edge with blended_40 lineup xG! +12.5% lineup-only.
-    #               Team-level xG alone is breakeven (-0.5%). Lineup data is critical.
-    #   O/U Under:  -1% to -14% ROI at ALL thresholds and ALL xG sources → DISABLED
-    #   Phase 8 live-bet audit (42 bets, Feb 19 2026) — override backtest with LIVE evidence:
-    #   AH:         +103.5% ROI live (8 bets, 75% WR) — but 8 bets is noise. Backtest: -20% to -37% ROI → DISABLED
-    #   DC:         +39.1% ROI live (7 bets, 85.7% WR) — KEEP
-    #   O/U:        +39.1% ROI live (10 bets, 70% WR) — KEEP
-    #   1X2:        +34.3% ROI live but 38.5% WR — max_edge now 8% (was 12%)
-    #   DNB:        -37.3% ROI live (0% WR, 0 of 2 won) — DISABLE
-    #   BTTS:       -7.6% ROI live (no edge visible) — DISABLE
+    # edge_shrinkage: the model is blended toward the de-vigged price before
+    # the edge is taken (1.0 = the model's own number, 0.6 = 60% model).
+    # line_min_edge / line_max_edge / line_shrinkage: the same, for one line.
+    # BettingConfig.band_of is the one reader of all of them.
     market_rules: Dict = field(default_factory=lambda: {
-        # edge_shrinkage: 1.0 = trust model fully, 0.6 = blend 60% model + 40% market.
-        # Prevents overconfident edge claims. O/U has proven calibration (14% ROI).
-        # Other markets showed 9.9% claimed → 1.8% actual (overconfident). Use 0.6 if re-enabled.
         "1X2":        {"enabled": False, "min_edge_pct": 6.0,  "max_edge_pct": 8.0, "edge_shrinkage": 0.6},
         "1X2_Away":   {"enabled": False, "min_edge_pct": 7.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
         "1X2_Draw":   {"enabled": False, "min_edge_pct": 5.0,  "max_edge_pct": 8.0, "edge_shrinkage": 0.6},
-        "O/U_Over":   {"enabled": True,  "min_edge_pct": 5.0,  "max_edge_pct": 7.0,    # O/U 1.5: +10.1% ROI (74% WR, 46 bets), realized CLV +2.5%.
-                       "allowed_lines": [1.5, 2.5], "kelly_fraction": KELLY_FRACTION,             # 2026-06-01: PER-LINE shrinkage. 1.5 model claims ~8% edge but
-                       "line_shrinkage": {1.5: 0.6},                                     # CLV says ~2.5% (3x over-claim) → shrink 1.5 to size Kelly on the
-                       "line_min_edge": {2.5: 7.0},                                     # deflated edge. 2.5 UNSHRUNK (best CLV +4.8%, gated at >=7.0).
-                       "line_max_edge": {2.5: 10.0}},                                   # 2026-09-01: line 2.5 band was [7,7] = EMPTY (market max 7 met the
-                                                                                        # line min 7; +8.3% edge died above_max_edge). Journal: 7-10% edge
-                                                                                        # = +12.8% ROI / CLV +4.9 (n=16); >=10% = -26.9% (n=17) → cap 10.
+        "O/U_Over":   {"enabled": True,  "min_edge_pct": 5.0,  "max_edge_pct": 7.0,
+                       "allowed_lines": [1.5, 2.5], "kelly_fraction": KELLY_FRACTION,
+                       "line_shrinkage": {1.5: 0.6},
+                       "line_min_edge": {2.5: 7.0},
+                       # the market-wide max of 7 met the 2.5 line's min of 7:
+                       # an empty band until 2026-09-01
+                       "line_max_edge": {2.5: 10.0}},
         "O/U_Under":  {"enabled": False, "min_edge_pct": 6.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
         "AH":         {"enabled": False, "min_edge_pct": 4.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
         "DC":         {"enabled": False, "min_edge_pct": 4.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
         "DNB":        {"enabled": False, "min_edge_pct": 5.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
         "BTTS":       {"enabled": False, "min_edge_pct": 5.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
-        "Alt_OU":     {"enabled": True,  "min_edge_pct": 5.0,  "max_edge_pct": 7.0,
-                       "allowed_lines": [1.5, 2.5],                                     # No shrinkage — same proven O/U model
-                       "line_min_edge": {2.5: 7.0},                                    # O/U 2.5: higher threshold
-                       "line_max_edge": {2.5: 10.0}},                                  # same [7,10] window as O/U_Over 2.5 (band was [7,7] = empty)
         "Alt_AH":     {"enabled": False, "min_edge_pct": 4.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
         "Corners":    {"enabled": False, "min_edge_pct": 5.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
         "Cards":      {"enabled": False, "min_edge_pct": 5.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
     })
 
-    # -- Situational edge adjustments (multi-market backtest-derived, 760 matches) --
-    # Value = percentage-point adjustment to min_edge threshold.
-    # Negative = lower threshold (easier to trigger) for backtest-profitable situations.
-    # Positive = raise threshold (harder to trigger) for backtest-unprofitable situations.
-    # Key format: "tag__market_cat__selection" (tag from _get_situational_tags)
-    situational_edge_adjustments: Dict = field(default_factory=lambda: {
-        # --- Profitable situations: lower the threshold ---
-        "derby__1X2__Draw":              -2.0,   # Derby draws: +96% ROI (7 bets)
-        "promoted_away__1X2__Draw":      -1.5,   # Promoted away draws: +28% ROI (64 bets)
-        "mgr_change__1X2__Draw":         -1.5,   # Manager-change draws: +87-134% ROI
-        "rest_advantage__1X2__Draw":     -1.0,   # Rest advantage draws: +42% ROI (33 bets)
-        "post_intl__O/U_Over__Over":     -1.0,   # Post-intl break overs: +39% ROI (28 bets)
-        "rest_disadvantage__O/U_Over__Over": -1.0,  # Rest disadv overs: +37% ROI (42 bets)
-        "promoted_home__O/U_Over__Over": -1.0,   # Promoted home overs: +22-31% ROI (49 bets)
-        # --- Unprofitable situations: raise the threshold ---
-        "derby__O/U_Over__Over":         +3.0,   # Derby overs: -56% ROI → effectively block
-        "midweek__O/U_Over__Over":       +2.0,   # Midweek overs: -25% ROI
-        # --- EPL-specific (conservative defaults until backtested) ---
-        "big_6_matchup__1X2__Draw":      -1.0,   # Big 6 matchups tend to be tighter
-        "big_6_matchup__O/U_Over__Over": +1.0,   # Big 6 matches: often cagey, fewer goals
-        "london_derby__1X2__Draw":       -1.5,   # London derbies: higher draw tendency
-    })
+    def band_of(self, market_cat: str, market: str,
+                min_edge_override: float | None = None,
+                max_edge_override: float | None = None) -> tuple[float, float, float]:
+        """(min edge, max edge, shrinkage) a bet of this category on this
+        market string is held to. The bet builder and the /betting page's
+        market table both read it: the page used to print a band typed in
+        February beside an engine that held bets to another one.
+
+        The overrides are what a scan passes for its line (line_min_edge /
+        line_max_edge of ITS category); the line is parsed from the market
+        string ("O/U 2.5" -> 2.5)."""
+        rules = self.market_rules.get(market_cat, {})
+        try:
+            line: float | None = float(str(market).split()[-1])
+        except (ValueError, IndexError):
+            line = None
+        lo = min_edge_override if min_edge_override is not None else rules.get("min_edge_pct", self.min_edge_pct)
+        hi = max_edge_override
+        if hi is None:
+            hi = (rules.get("line_max_edge") or {}).get(line, rules.get("max_edge_pct", self.max_edge_pct))
+        shrink = (rules.get("line_shrinkage") or {}).get(line, rules.get("edge_shrinkage", 1.0))
+        return float(lo), float(hi), float(shrink)
 
     @classmethod
     def for_league(cls, league: str = "serie_a") -> "BettingConfig":
@@ -335,10 +320,6 @@ class BettingConfig:
         # production, calibrated). EPL: 0.04 (one notch tighter pending data).
         # TODO: re-evaluate EPL Kelly when 50+ EPL bets have settled.
         cfg.kelly_fraction = _load_league_kelly_fraction(league_lower, default=cfg.kelly_fraction)
-
-        # Situational adjustments: only apply for Serie A (calibrated data)
-        if league_lower != "serie_a":
-            cfg.situational_edge_adjustments = {}
 
         return cfg
 
@@ -1290,161 +1271,24 @@ class UnifiedBettingEngine:
             return "Cards"
         return "1X2"  # fallback
 
-    # -----------------------------------------------------------------
-    # Situational tagging (Phase 3 — backtest-derived edge adjustments)
-    # -----------------------------------------------------------------
-    # ⚠️ The ONLY hand-maintained duplicate of config.leagues.PROMOTED_TEAMS.
-    # features/creative_factors.py imports the real one; this file forked it and
-    # added spelling variants. That fork is why this goes stale every August. It
-    # should read config.leagues and normalise names, but that is a betting-path
-    # refactor and does not belong in a season-rollover commit. Until then:
-    # update BOTH together.
-    # 2026-2027 measured 2026-08-02 against the live Sofascore club lists, with
-    # spelling variants included because this file joins on raw names.
-    _PROMOTED_TEAMS = {
-        "2023-2024": {"Cagliari", "Frosinone", "Genoa"},
-        "2024-2025": {"Como", "Parma", "Venezia"},
-        "2025-2026": {"Sassuolo", "Pisa", "Cremonese"},
-        "2026-2027": {"Frosinone", "Monza", "Venezia"},
-    }
-    _EPL_PROMOTED_TEAMS = {
-        "2023-2024": {"Burnley", "Sheffield United", "Luton Town"},
-        "2024-2025": {"Leicester City", "Ipswich Town", "Southampton"},
-        "2025-2026": {"Leeds", "Leeds United", "Burnley", "Sunderland"},
-        "2026-2027": {"Coventry City", "Coventry", "Hull", "Hull City",
-                      "Ipswich", "Ipswich Town"},
-    }
-    _EPL_BIG_6 = {
-        "Arsenal", "Chelsea", "Liverpool", "Man City", "Manchester City",
-        "Man United", "Manchester United", "Tottenham", "Tottenham Hotspur",
-    }
-    _LONDON_CLUBS = {
-        "Arsenal", "Chelsea", "Tottenham", "Tottenham Hotspur",
-        "West Ham", "West Ham United", "Crystal Palace",
-        "Fulham", "Brentford",
-    }
-
-    def _get_situational_tags(self, pred: Dict) -> List[str]:
-        """Compute situational tags from prediction data.
-
-        Tags mirror the backtest_multimarket.py tag_match() categories.
-        Used to apply per-situation edge adjustments in _make_bet().
-
-        Tags produced:
-          derby, midweek, promoted_home, promoted_away,
-          rest_advantage, rest_disadvantage, post_intl
-        """
-        tags = []
-        match_date = pred.get("date", "")
-        home = pred.get("home_team", pred.get("match", "").split(" vs ")[0])
-        away = pred.get("away_team", pred.get("match", "").split(" vs ")[-1])
-
-        # Derby — from neutral_factors (set by identify_all_factors)
-        neutral = pred.get("neutral_factors", [])
-        if "derby" in neutral:
-            tags.append("derby")
-
-        # Midweek — Tue/Wed/Thu (dayofweek 1,2,3)
-        if match_date:
-            try:
-                from datetime import datetime as dt
-                d = dt.strptime(match_date[:10], "%Y-%m-%d")
-                if d.weekday() in (1, 2, 3):
-                    tags.append("midweek")
-            except (ValueError, TypeError):
-                pass
-
-        # Promoted team (current season — both leagues)
-        season = self._current_season(match_date)
-        promoted = self._PROMOTED_TEAMS.get(season, set()) | self._EPL_PROMOTED_TEAMS.get(season, set())
-        if home in promoted:
-            tags.append("promoted_home")
-        if away in promoted:
-            tags.append("promoted_away")
-
-        # EPL Big 6 matchup
-        if home in self._EPL_BIG_6 and away in self._EPL_BIG_6:
-            tags.append("big_6_matchup")
-
-        # London derby
-        if home in self._LONDON_CLUBS and away in self._LONDON_CLUBS:
-            tags.append("london_derby")
-
-        # Rest advantage / disadvantage — from situational_context
-        # (injected by ensemble_prediction_engine from features.parquet)
-        ctx = pred.get("situational_context", {})
-        rest_adv = ctx.get("rest_advantage")
-        if rest_adv is not None and abs(rest_adv) >= 2:
-            tags.append("rest_advantage" if rest_adv > 0 else "rest_disadvantage")
-
-        # Post-international break — either team returning from break
-        if ctx.get("home_post_intl_break") or ctx.get("away_post_intl_break"):
-            tags.append("post_intl")
-
-        # Manager change — check factors for 'mgr_change' hint
-        home_factors = pred.get("home_factors", [])
-        away_factors = pred.get("away_factors", [])
-        if any("mgr_change" in f for f in home_factors + away_factors + neutral):
-            tags.append("mgr_change")
-
-        return tags
-
-    @staticmethod
-    def _current_season(date_str: str) -> str:
-        """Derive season string from match date (e.g., '2025-2026')."""
-        try:
-            from datetime import datetime as dt
-            d = dt.strptime(date_str[:10], "%Y-%m-%d")
-            year = d.year
-            # Serie A season: Aug-May. Jan-May belongs to previous year's season.
-            if d.month <= 7:
-                return f"{year - 1}-{year}"
-            return f"{year}-{year + 1}"
-        except (ValueError, TypeError):
-            return "2025-2026"
-
-    def _apply_situational_adjustment(self, min_edge: float, market_cat: str,
-                                       selection: str, tags: List[str]) -> float:
-        """Adjust min_edge threshold based on situational tags.
-
-        Returns the adjusted min_edge (lower = easier to trigger, higher = harder).
-        """
-        adj_map = self.cfg.situational_edge_adjustments
-        total_adj = 0.0
-        applied = []
-
-        # Normalize selection: "Over 2.5" → "Over", "Under 3.5" → "Under", etc.
-        sel_norm = selection.split()[0] if selection else selection
-
-        for tag in tags:
-            key = f"{tag}__{market_cat}__{sel_norm}"
-            if key in adj_map:
-                total_adj += adj_map[key]
-                applied.append((key, adj_map[key]))
-
-        if applied:
-            # Floor: never reduce below 50% of the configured market min_edge.
-            # This prevents tag stacking from completely bypassing market-specific
-            # thresholds (e.g., draw at 10% shouldn't drop below 5%).
-            floor = max(1.0, min_edge * 0.5)
-            new_edge = max(floor, min_edge + total_adj)
-            log.debug("Situational adj: %s → min_edge %.1f%% → %.1f%% (floor=%.1f%%, adjustments: %s)",
-                      tags, min_edge, new_edge, floor, applied)
-            return new_edge
-        return min_edge
-
     def _make_bet(self, match, date, market, selection, model_p, sharp_p,
                   best_o, best_bk, avg_o, pin_o, count, confidence=0,
                   max_edge_override=None, min_edge_override=None,
                   pred=None, entry_sharp=(None, "")) -> ValueBet | None:
         """Shared bet construction with mandatory +EV gate.
         Returns None if the bet is not +EV at best available odds.
-        Uses per-market edge thresholds from BettingConfig.market_rules,
-        adjusted by situational context when pred is provided.
+        Uses per-market edge thresholds from BettingConfig.market_rules. The
+        bar is the same for every match: a table that moved it by situation
+        (derby +3, midweek +2, promoted home / short rest / after an
+        international break -1) stood here until 2026-12-05, typed from
+        backtest buckets of 28 to 49 bets on models since replaced. On the O/U
+        models' own 1,520 walk-forward matches no entry held: in the three
+        situations that lowered the bar Over landed LESS often than the model
+        said, on both lines. ``pred`` carries the factor labels the 1X2 veto
+        reads.
         """
         cfg = self.cfg
 
-        # Per-market edge thresholds (multi-market backtest-calibrated)
         market_cat = self._get_market_category(market, selection)
         rules = cfg.market_rules.get(market_cat, {})
 
@@ -1452,32 +1296,13 @@ class UnifiedBettingEngine:
         if not rules.get("enabled", True):
             return None
 
-        min_edge = min_edge_override if min_edge_override is not None else rules.get("min_edge_pct", cfg.min_edge_pct)
-        max_edge = rules.get("max_edge_pct", cfg.max_edge_pct)
-
-        # Per-line max_edge override (mirrors line_min_edge / line_shrinkage).
-        # Without it a line_min_edge raise can meet the market-wide cap and
-        # produce an EMPTY band: O/U 2.5 sat at [7.0, 7.0] and every candidate
-        # was rejected (a +8.3% edge died as above_max_edge on 2026-09-01).
-        # Journal evidence for the 2.5 window: edge 7-10% = +12.8% ROI / CLV
-        # +4.9 (n=16); edge >=10% = -26.9% ROI (n=17) -> cap belongs at 10.
-        if max_edge_override is None:
-            line_max_edge = rules.get("line_max_edge")
-            if line_max_edge:
-                try:
-                    _line = float(str(market).split()[-1])
-                    if _line in line_max_edge:
-                        max_edge_override = line_max_edge[_line]
-                except (ValueError, IndexError):
-                    pass
-
-        # Apply situational adjustments (Phase 3 backtest-derived)
-        if pred is not None:
-            tags = self._get_situational_tags(pred)
-            if tags:
-                min_edge = self._apply_situational_adjustment(
-                    min_edge, market_cat, selection, tags
-                )
+        # The band and the shrinkage are the config's (band_of): the market's,
+        # or the line's where the line has its own. Without a per-line max a
+        # raised line minimum can meet the market-wide cap and leave an EMPTY
+        # band: O/U 2.5 sat at [7.0, 7.0] and every candidate was rejected (a
+        # +8.3% edge died as above_max_edge on 2026-09-01).
+        min_edge, max_edge, shrinkage = cfg.band_of(
+            market_cat, market, min_edge_override, max_edge_override)
 
         # Veto factors that are statistically losing — on 1X2/DC/DNB (journal:
         # n=8, -33% ROI). Scoped to those result markets since 2026-09-05
@@ -1499,21 +1324,8 @@ class UnifiedBettingEngine:
                 or model_p <= 0 or model_p >= 1 or sharp_p <= 0):
             return None
 
-        # Edge shrinkage: blend model toward market to combat overconfidence.
-        # Per-market shrinkage factor (1.0 = trust model fully, 0.5 = blend 50/50).
-        # Other markets were overconfident (9.9% claimed → 1.8% actual).
-        # Per-line override (line_shrinkage) wins over the market-level value:
-        # e.g. O/U 1.5 over-claims edge ~3x (8% claimed vs +2.5% realized CLV) so
-        # it is shrunk, while O/U 2.5 (best CLV) stays unshrunk. The line is parsed
-        # from the market string ("O/U 1.5" → 1.5).
-        shrinkage = rules.get("edge_shrinkage", 1.0)
-        line_shrinkage = rules.get("line_shrinkage")
-        if line_shrinkage:
-            try:
-                _line = float(str(market).split()[-1])
-                shrinkage = line_shrinkage.get(_line, shrinkage)
-            except (ValueError, IndexError):
-                pass
+        # Edge shrinkage: the model is blended toward the de-vigged price
+        # before the edge is taken (1.0 = the model's own number).
         effective_model_p = shrinkage * model_p + (1 - shrinkage) * sharp_p
 
         raw_edge = effective_model_p - sharp_p
@@ -1525,11 +1337,10 @@ class UnifiedBettingEngine:
 
         def _miss(reason: str) -> None:
             """Record a post-edge rejection (closes over the CURRENT min/max_edge)."""
-            _max = max_edge_override if max_edge_override is not None else max_edge
             if edge_pct < min_edge:
                 gap = min_edge - edge_pct
-            elif edge_pct > _max:
-                gap = edge_pct - _max
+            elif edge_pct > max_edge:
+                gap = edge_pct - max_edge
             else:
                 gap = 0.0
             self.near_misses.append({
@@ -1537,38 +1348,37 @@ class UnifiedBettingEngine:
                 "model_prob": round(float(model_p), 4), "sharp_prob": round(float(sharp_p), 4),
                 "effective_model_prob": round(float(effective_model_p), 4),
                 "edge_pct": round(edge_pct, 2), "min_edge": round(min_edge, 2),
-                "max_edge": round(_max, 2), "gap_pp": round(gap, 2),
+                "max_edge": round(max_edge, 2), "gap_pp": round(gap, 2),
                 "best_odds": float(best_o), "pinnacle_odds": float(pin_o) if pin_o else None,
                 "reason": reason,
             })
             return None
 
-        # Hard cap removed — now handled by per-market max_edge (7.0%) at line below.
-        # Previously: edges >8% hit 37.7% WR. Now capped at 7% via market_rules.
-
         if _veto_hits:
             return _miss("veto_factor:" + ",".join(sorted(_veto_hits)))
 
-        # Odds-range gating: 1.5-2.0 is a dead zone (live: 15 bets, 40% WR, -EUR121).
-        if 1.5 <= best_o < 2.0:
-            return _miss("odds_dead_zone_1.5_2.0")  # -44% ROI live. No edge overcomes it.
-
-        # Confidence-stratified edge: adjust min_edge based on model probability
-        # High confidence (prob > 55%) = more reliable = lower edge needed
-        # Low confidence (prob < 40%) = uncertain = higher edge needed
-        for tier_name in ("high", "medium", "low"):
-            tier = cfg.confidence_edge_tiers.get(tier_name, {})
-            if model_p >= tier.get("min_prob", 0):
-                adj = tier.get("min_edge_adj", 0)
-                min_edge = max(2.0, min_edge + adj)  # Floor at 2% even with adjustment
-                break
+        # From here the bar is the market's (and the line's) own band and the
+        # price checks, nothing else. Deleted 2026-12-05, each typed from a
+        # journal bucket of 15 to 21 bets and none holding on the O/U 2.5
+        # walk-forward (1,520 matches) or on every priced match since 2019-20
+        # (2,788), Over 2.5 at the best price:
+        #   * "odds 1.50-2.00 is a dead zone" (refused outright): the zone is
+        #     +3.1% over 1,532 matches, the "golden" 2.00-2.50 is -5.2% over 1,025;
+        #   * no bet on a Monday or a Friday (refused with no near-miss, so the
+        #     page said "no signal"): Monday +8.0% (263), Friday +3.3% (181);
+        #   * a bar that moved with the model's own probability (-1.5 points at
+        #     55% or more: every Over 1.5 ever priced; +2 under 40%);
+        #   * a stake of x1.2 at an edge of 3-5 points and x0.85 above 5;
+        #   * a lower bar at odds 2.00-2.50 and on "away" selections, applied
+        #     after the bar had been checked (it did nothing), the second to
+        #     any selection with a "2" in it: Over 2.5.
+        # None of the differences is significant either way: that is the
+        # reason to have no rule, not to have the opposite one.
 
         if edge_pct < min_edge:
             return _miss("below_min_edge")
-        # Market-specific edge cap (backtest-calibrated)
-        effective_max = max_edge_override if max_edge_override is not None else max_edge
-        if edge_pct > effective_max:
-            return _miss("above_max_edge")  # Live-proven: edges above cap are model overconfidence
+        if edge_pct > max_edge:
+            return _miss("above_max_edge")
         if raw_edge < 0.02:
             return _miss("raw_edge_below_2pct")  # Minimum 2% absolute edge
         if best_o < cfg.min_odds or best_o > cfg.max_odds:
@@ -1580,19 +1390,6 @@ class UnifiedBettingEngine:
         # Reject if best odds >5% above Pinnacle (at/below = +15% ROI, above = -1.4%)
         if best_o > pin_o * 1.05:
             return _miss("best_odds_above_pinnacle_5pct")
-
-        # Golden zone: 2.0-2.5 odds = +38.2% ROI (best range). Lower edge threshold.
-        if 2.0 <= best_o <= 2.5:
-            min_edge = max(2.0, min_edge - 0.5)
-
-        # Away preference: away bets = +13.1% ROI vs home -0.5%. Lower threshold.
-        sel_upper = selection.upper().strip() if isinstance(selection, str) else ""
-        if any(kw in sel_upper for kw in ("AWAY", "2", "X2")):
-            min_edge = max(2.0, min_edge - 0.5)
-
-        # Re-check min_edge after adjustments
-        if edge_pct < min_edge:
-            return _miss("below_min_edge")
 
         ev = calculate_ev(model_p, best_o)
         if ev <= 0:
@@ -1627,16 +1424,6 @@ class UnifiedBettingEngine:
             if stake_pct < 0.20:
                 return _miss("kelly_below_0.2pct")  # edge too thin (lowered from 0.30)
 
-            # Edge-quality multiplier: data shows 3-5% edges = +113% ROI,
-            # 5-7% = +2% ROI. Boost proven range, reduce marginal.
-            if 3.0 <= edge_pct <= 5.0:
-                stake_pct *= 1.2   # 20% boost for sweet spot edges
-            elif edge_pct > 5.0:
-                stake_pct *= 0.85  # 15% reduction for marginal edges
-
-            # Re-apply cap after multiplier
-            stake_pct = min(stake_pct, _max_stake)
-
         # NO artificial floor — if Kelly says 0.25%, stake 0.25%.
         # The old 0.5% floor was oversizing thin edges by 67%+.
 
@@ -1654,18 +1441,6 @@ class UnifiedBettingEngine:
             except Exception:
                 _draw_mult = cfg.draw_stake_multiplier
             stake_pct *= _draw_mult
-
-        # Day-of-week gate: block Monday (-40.75% ROI, 21 bets) and Friday (-9.16% ROI, 18 bets)
-        try:
-            from datetime import datetime as _dt
-            _match_dt = _dt.strptime(date[:10], "%Y-%m-%d")
-            _dow = _match_dt.weekday()
-            if _dow == 0:  # Monday: -40.75% ROI, 33% WR → full block
-                return None
-            if _dow == 4:  # Friday: -9.16% ROI despite 61% WR (bad odds profile) → full block
-                return None
-        except (ValueError, TypeError):
-            log.warning("Day-of-week check failed for date=%s — allowing bet", date)
 
         tier = ("ELITE" if edge_pct >= cfg.elite_edge_pct else
                 "STRONG" if edge_pct >= cfg.strong_edge_pct else "STANDARD")
@@ -2119,96 +1894,6 @@ class UnifiedBettingEngine:
                     bets.append(bet)
         return bets
 
-    def scan_alt_totals_market(self, goal_preds: List[Dict],
-                               extra_odds: Dict,
-                               extended: Dict) -> List[ValueBet]:
-        """Scan alternate O/U totals using REAL bookmaker odds from extra_odds."""
-        bets = []
-        gp_by_match = {gp["match"]: gp for gp in goal_preds}
-
-        for match_key, extra in extra_odds.items():
-            alt_totals = extra.get("alternate_totals", {})
-            if not alt_totals:
-                continue
-
-            gp = gp_by_match.get(match_key, {})
-            ext = extended.get(match_key, {})
-            ext_ou = ext.get("over_under", {})
-            home_xg = gp.get("expected_home_goals", 1.3)
-            away_xg = gp.get("expected_away_goals", 1.1)
-            total_xg = home_xg + away_xg
-            date = gp.get("date", "")
-
-            for line_str, line_data in alt_totals.items():
-                try:
-                    line = float(line_str)
-                except (ValueError, TypeError):
-                    continue
-                # Skip non-standard lines
-                if line != int(line) + 0.5 and line != int(line):
-                    continue
-
-                best_over = line_data.get("best_over", 0)
-                best_under = line_data.get("best_under", 0)
-                avg_over = line_data.get("over", 0)
-                avg_under = line_data.get("under", 0)
-                n_books = line_data.get("bookmakers_count", 0)
-
-                if not all([best_over > 1, best_under > 1, avg_over > 1, avg_under > 1]):
-                    continue
-
-                if not has_ou_model_leg(gp, line):
-                    # no goal prediction for the match, or a Poisson-only total:
-                    # never bet (this scanner also used to fall back to a
-                    # Poisson on DEFAULT xG when the match had no prediction)
-                    self.no_model_lines.add((match_key, line))
-                    continue
-
-                # Get model probability
-                over_key = f"over_{line_str}"
-                model_over = 0
-                if ext_ou and over_key in ext_ou:
-                    model_over = ext_ou[over_key].get("prob", 0)
-                if model_over <= 0:
-                    gp_key = f"over_{line_str.replace('.', '_')}"
-                    model_over = gp.get(gp_key, 0)
-                if model_over <= 0:
-                    try:
-                        from scipy.stats import poisson
-                        model_over = 1 - sum(
-                            poisson.pmf(k, total_xg) for k in range(int(line) + 1))
-                    except ImportError:
-                        continue
-
-                model_under = 1 - model_over
-                true_probs = remove_overround([avg_over, avg_under])
-
-                alt_ou_rules = self.cfg.market_rules.get("Alt_OU", {})
-                for side_idx, (sel_name, model_p, best_o) in enumerate([
-                    (f"Over {line_str}", model_over, best_over),
-                    (f"Under {line_str}", model_under, best_under),
-                ]):
-                    # Respect allowed_lines for Alt_OU (same as main O/U)
-                    a_lines = alt_ou_rules.get("allowed_lines")
-                    if a_lines is not None and line not in a_lines:
-                        continue
-                    avg_o = [avg_over, avg_under][side_idx]
-                    lme = alt_ou_rules.get("line_min_edge", {})
-                    line_edge = lme.get(line) if lme else None
-                    # Pass the max too: the market string resolves to O/U_Over
-                    # inside _make_bet, so Alt_OU's own line_max_edge would
-                    # otherwise never be consulted (dead config).
-                    lxe = alt_ou_rules.get("line_max_edge", {})
-                    line_max = lxe.get(line) if lxe else None
-                    bet = self._make_bet(
-                        match_key, date, f"O/U {line_str}", sel_name, model_p,
-                        true_probs[side_idx], best_o, "Alt totals book",
-                        avg_o, avg_o, n_books, min_edge_override=line_edge,
-                        max_edge_override=line_max)
-                    if bet:
-                        bets.append(bet)
-        return bets
-
     def scan_alt_spreads_market(self, predictions: List[Dict],
                                 extra_odds: Dict,
                                 margin_preds: List[Dict]) -> List[ValueBet]:
@@ -2329,7 +2014,7 @@ class UnifiedBettingEngine:
                 return "away"
             else:
                 return "home"
-        elif "ah" in bet.market.lower():
+        elif "ah" in bet.market.lower() or bet.market.upper().startswith("DNB"):
             return "home" if "home" in sel else "away"
         return "neutral"
 
@@ -2367,9 +2052,16 @@ class UnifiedBettingEngine:
             match = bet.match
             penalty = 1.0
             intel_notes = []
+            # Steam and sharp/soft divergence are read off the 1X2 price and
+            # say which SIDE the money is on. A totals bet has no side
+            # ("neutral"), and until 2026-12-05 it went through the same
+            # branches: any steam move on the match was "with" it (stake
+            # x1.15), a neutral sharp book "agreed" (x1.10) and a sharp lean
+            # to either club "disagreed" (x0.70).
+            has_side = self._bet_to_side(bet) != "neutral"
 
             # -- STEAM MOVE CHECK --
-            movement = odds_movement.get(match, {})
+            movement = odds_movement.get(match, {}) if has_side else {}
             if movement:
                 is_steam = movement.get("is_steam_move", False)
                 is_line_move = movement.get("is_line_move", False)
@@ -2400,7 +2092,7 @@ class UnifiedBettingEngine:
                         intel_notes.append("STEAM_WITH")
 
             # -- SHARP/SOFT DIVERGENCE CHECK --
-            ba = bookmaker_analysis.get(match, {})
+            ba = bookmaker_analysis.get(match, {}) if has_side else {}
             if ba and ba.get("has_sharp_data"):
                 divergence = ba.get("divergence", 0)
                 sharp_dir = ba.get("sharp_direction", "neutral")
@@ -2448,62 +2140,6 @@ class UnifiedBettingEngine:
             filtered.append(bet)
 
         return filtered
-
-    # -----------------------------------------------------------------
-    # COMPOSITE CONFIDENCE SCORE
-    # -----------------------------------------------------------------
-    @staticmethod
-    def compute_confidence_score(bet: ValueBet) -> float:
-        """Compute a 0-100 composite score based on what ACTUALLY predicts profit.
-
-        Rebuilt from journal analysis (153 bets). Old weights (confidence=25%)
-        had zero predictive value. New weights reflect empirical profit drivers.
-
-        Components:
-          Edge sweet spot (0-30):  3-5% edges score highest (inverted above 5%)
-          Odds zone quality (0-25): 2.0-2.5 = max, 1.25-1.5 = good, rest = low
-          Market liquidity (0-20):  more bookmakers = more reliable odds
-          Kelly signal (0-15):      raw Kelly fraction strength
-          Pinnacle gap (0-10):      best_odds vs pinnacle — lower gap = sharper line
-        """
-        # Edge sweet spot: 3-5% = best bucket (+113% ROI). Above 5% = marginal.
-        edge = bet.raw_edge * 100  # Convert to pct
-        if 3.0 <= edge <= 5.0:
-            edge_pts = 30  # Maximum — sweet spot
-        elif edge < 3.0:
-            edge_pts = edge * 10  # 0-30 linear
-        else:
-            # 5-7%: declining quality. 5% = 25pts, 7% = 15pts.
-            edge_pts = max(10, 30 - (edge - 5.0) * 7.5)
-
-        # Odds zone quality: 2.0-2.5 = +38.2% ROI (best), 1.25-1.5 = +4.3%
-        odds = bet.best_odds
-        if 2.0 <= odds <= 2.5:
-            odds_zone_pts = 25  # Golden zone
-        elif 2.5 < odds <= 3.0:
-            odds_zone_pts = 18  # Good
-        elif 1.25 <= odds < 1.5:
-            odds_zone_pts = 15  # Decent but low value
-        elif 3.0 < odds <= 4.0:
-            odds_zone_pts = 12  # Higher risk
-        else:
-            odds_zone_pts = 5   # Outside proven ranges
-
-        # Liquidity: more bookmakers = more efficient market = more reliable edge
-        liq_pts = min(20, bet.odds_count * 0.7)
-
-        # Kelly signal: higher raw Kelly = stronger perceived edge
-        kelly_pts = min(15, bet.kelly_raw * 100)
-
-        # Pinnacle gap: LOWER is better (we want to be AT or BELOW Pinnacle)
-        if bet.pinnacle_odds > 1 and bet.best_odds > 1:
-            gap = (bet.best_odds - bet.pinnacle_odds) / bet.pinnacle_odds
-            # gap < 0 = we're below Pinnacle (good). gap > 0 = above (risky).
-            pin_pts = max(0, min(10, 10 - gap * 200))
-        else:
-            pin_pts = 0
-
-        return round(edge_pts + odds_zone_pts + liq_pts + kelly_pts + pin_pts, 1)
 
     # -----------------------------------------------------------------
     # PORTFOLIO OPTIMIZATION (two-pass diversity + selection)
@@ -2562,18 +2198,23 @@ class UnifiedBettingEngine:
     def optimize_portfolio(self, all_bets: List[ValueBet]) -> List[ValueBet]:
         """Two-pass portfolio construction for maximum diversification.
 
-        PASS 1 -- Guaranteed slots: pick the single best bet from each market type
-        PASS 2 -- Fill remaining slots by composite score, with hard cap 50%
-
-        (Preserved from ultimate_betting_system.optimize_portfolio)
+        Bets are taken in order of expected profit until a cap binds: one a
+        match, the per-match / daily / portfolio exposure, half the slip per
+        market group, three bets on one club.
         """
         cfg = self.cfg
         if not all_bets:
             return []
 
-        # Score all bets
+        # The order bets are taken in when a cap binds (one a match, the
+        # exposure caps): the engine's own expected profit, stake x EV, the
+        # quantity the stake is sized on. Until 2026-12-05 it was a 0-100
+        # "confidence score" typed from the same journal buckets as the gates
+        # deleted from _make_bet (30 points for an edge of 3-5, 25 for odds of
+        # 2.00-2.50: the "sweet spot" and "golden zone" the priced record does
+        # not show).
         for bet in all_bets:
-            bet._score = self.compute_confidence_score(bet)  # type: ignore
+            bet._score = (bet.expected_profit, bet.edge_pct)  # type: ignore
 
         # Pre-seed exposure with existing pending journal bets to prevent
         # total portfolio over-exposure across multiple pipeline runs.
@@ -2685,9 +2326,6 @@ class UnifiedBettingEngine:
         for key in market_groups:
             market_groups[key].sort(key=lambda b: b._score, reverse=True)  # type: ignore
 
-        # QUALITY-FIRST SELECTION (replaced 2-pass diversity system)
-        # With most markets disabled (only O/U 1.5 + DC active), diversity
-        # is less important than quality. Take the best bets by score.
         max_per_market = max(3, int(cfg.max_total_bets * 0.50))
         all_sorted = sorted(all_bets, key=lambda b: b._score, reverse=True)  # type: ignore
 
@@ -2778,12 +2416,12 @@ class UnifiedBettingEngine:
            Combined odds are modest (2-5x) but hit rate is high (~40-55%).
         4. Value parlays: pick legs with highest edge per unit, 2-3 legs max.
 
-        Eligible markets for parlay legs:
-        - DC (proven: +39% ROI in backtest)
-        - O/U Over (strong for low lines like Over 0.5, Over 1.5)
-        - BTTS Yes (parlay-only: disabled for singles but viable as high-prob legs)
-        - AH (best single-market ROI: +103%)
-        - Alt_OU Over (Over 0.5, Over 1.5 for high-xG teams)
+        Eligible markets for parlay legs (a leg is still a bet the scans
+        produced, so a market that is off for singles gives none unless it is
+        listed in acca_parlay_only_markets):
+        - DC, AH
+        - O/U Over (alternate lines included)
+        - BTTS Yes (parlay-only)
         - 1X2 (only heavy favorites with model_prob >= 65%)
         """
         cfg = self.cfg
@@ -2947,7 +2585,7 @@ class UnifiedBettingEngine:
     def _is_parlay_eligible(bet: ValueBet) -> bool:
         """Check if a bet qualifies as a parlay leg.
 
-        Eligible: DC, O/U Over, BTTS Yes, AH, Alt O/U Over, 1X2 favorites.
+        Eligible: DC, O/U Over, BTTS Yes, AH, 1X2 favorites.
         Not eligible: O/U Under (low prob), BTTS No (defeats purpose),
                       DNB (redundant with 1X2), Under lines (low-variance legs).
         """
@@ -3208,7 +2846,7 @@ class UnifiedBettingEngine:
         log.info("\nScanning markets for value (market rules applied)...")
         all_bets = []
 
-        # Build prediction lookup for situational tagging in scanners
+        # Predictions by match: the league gate of the O/U scan, the factor labels of the veto
         pred_by_match = {p["match"]: p for p in predictions}
 
         # Run 1X2 scanner if ANY 1X2 variant (Home, Away, Draw) is enabled
@@ -3238,7 +2876,7 @@ class UnifiedBettingEngine:
                      "" if ou_over_on else " DISABLED")
             log.info("  O/U Undr: %d value bets%s",
                      n_under,
-                     "" if ou_under_on else " DISABLED (backtest: -1%% to -14%% ROI)")
+                     "" if ou_under_on else " DISABLED")
             all_bets.extend(bets_ou)
         else:
             log.info("  O/U:      DISABLED (both Over and Under)")
@@ -3249,7 +2887,7 @@ class UnifiedBettingEngine:
             log.info("  AH:       %d value bets", len(bets_ah))
             all_bets.extend(bets_ah)
         else:
-            log.info("  AH:       DISABLED (backtest: -27%% ROI at all thresholds)")
+            log.info("  AH:       DISABLED")
 
         if mr.get("DC", {}).get("enabled", True):
             bets_dc = self.scan_dc_market(predictions, extended, odds_full,
@@ -3275,11 +2913,10 @@ class UnifiedBettingEngine:
             else:
                 log.info("  BTTS:     DISABLED")
 
-        # Alt O/U: DISABLED — alternate totals are now merged into odds_full
-        # before scan_ou_market (see "Merge alternate totals" block above).
-        # Running scan_alt_totals_market would duplicate those bets AND bypass
-        # the 3-bookmaker minimum check. scan_ou_market handles all lines now.
-        log.info("  Alt O/U:  merged into O/U scanner (no separate scan)")
+        # Alternate totals lines (where the 1.5 line lives) are merged into
+        # odds_full before scan_ou_market: one scan, one rule (O/U_Over). A
+        # second scanner and an "Alt_OU" rule of its own stood here unused
+        # until 2026-12-05; the status print listed it as a second market.
 
         if mr.get("DNB", {}).get("enabled", True):
             bets_dnb = self.scan_dnb_market(predictions, extra_odds)
@@ -3294,7 +2931,7 @@ class UnifiedBettingEngine:
             log.info("  Alt AH:   %d value bets", len(bets_alt_ah))
             all_bets.extend(bets_alt_ah)
         else:
-            log.info("  Alt AH:   DISABLED (backtest: AH model miscalibrated)")
+            log.info("  Alt AH:   DISABLED")
 
         if mr.get("Cards", {}).get("enabled", True):
             bets_cards = self.scan_cards_market(cards_preds)
@@ -3803,7 +3440,6 @@ def print_bet_slip(engine: UnifiedBettingEngine, slip: BetSlip,
 
         for bet in sorted(bets_on_day, key=lambda b: b.ev_per_unit, reverse=True):
             num += 1
-            score = engine.compute_confidence_score(bet)
             potential = bet.stake_amount * (bet.best_odds - 1)
 
             tier_icon = {"ELITE": "[E]", "STRONG": "[S]", "STANDARD": "[.]"}.get(
@@ -3820,7 +3456,6 @@ def print_bet_slip(engine: UnifiedBettingEngine, slip: BetSlip,
                   f"  |  Kelly: {bet.kelly_adj:.2%}")
             print(f"     EV: {bet.ev_per_unit:+.2%}/unit  |  "
                   f"Win: +{potential:.0f}  |  Lose: -{bet.stake_amount:.0f}")
-            print(f"     Confidence: {score:.0f}/100 [{bet.confidence_tier}]")
 
             intel = getattr(bet, '_intel_notes', [])
             penalty = getattr(bet, '_intel_penalty', 1.0)
@@ -3877,8 +3512,6 @@ def print_bet_slip(engine: UnifiedBettingEngine, slip: BetSlip,
     mix_str = ", ".join(f"{k}: {v}" for k, v in sorted(mkt_mix.items()))
     print(f"  Markets: {mix_str}")
 
-    avg_score = sum(engine.compute_confidence_score(b) for b in slip.bets) / n
-    print(f"  Avg Confidence: {avg_score:.0f}/100")
     print(f"  Avg Odds: {sum(b.best_odds for b in slip.bets) / n:.2f}")
 
     print(f"\n  {'=' * 91}")

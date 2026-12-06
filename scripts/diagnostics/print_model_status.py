@@ -4,7 +4,7 @@
 Two models, in order of importance:
 
 1. O/U classifiers — data/models/universal/over_under/ou_*_catboost_metadata.json.
-   These price the ONLY enabled betting markets (O/U Over, Alt O/U). PRIMARY.
+   These price the ONLY enabled betting market (O/U Over 1.5 / 2.5). PRIMARY.
 2. 1X2 CatBoost — data/models/universal/catboost_no_odds_metadata.json.
    Feeds the dashboard, Telegram and the fantacalcio card. Bets nothing. SECONDARY.
 

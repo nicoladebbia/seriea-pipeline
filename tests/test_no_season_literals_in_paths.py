@@ -45,14 +45,15 @@ def test_no_season_literal_in_a_path_outside_the_allowlist():
     )
 
 
-def test_season_keyed_tables_on_the_betting_path_cover_the_current_season():
-    """The promoted-teams tables are hand-maintained per season; when the key for
-    the season being played is missing the engine silently treats every promoted
-    side as established. Fail loudly instead, in the week it happens."""
+def test_the_betting_path_keeps_no_table_by_season():
+    """It kept two, by hand: the promoted clubs of each league per season, for
+    a table that moved the edge bar by situation (deleted 2026-12-05: no entry
+    held on the walk-forward). A season missing from them was silent; a season
+    key coming back fails here."""
+    import re
+
     import scripts.betting.betting_unified as bu
     src = Path(bu.__file__).read_text()
-    season = get_current_season()
-    for name in ("_PROMOTED_TEAMS", "_EPL_PROMOTED_TEAMS"):
-        block = src[src.index(f"{name} = {{"):]
-        block = block[:block.index("\n    }\n")]
-        assert f'"{season}"' in block, f"{name} has no entry for the current season {season}"
+    assert "_PROMOTED_TEAMS" not in src
+    keyed = [m.group(0) for m in re.finditer(r'"20\d\d-20\d\d"\s*:', src)]
+    assert keyed == [], f"betting_unified.py keys a table on a season again: {keyed}"

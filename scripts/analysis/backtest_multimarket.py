@@ -590,48 +590,6 @@ class MultiMarketBacktest:
 
     # --- Production simulation ---
 
-    # Situational adjustments (mirrors betting_unified.py BettingConfig)
-    _PROD_SITUATIONAL = {
-        "derby__1X2__Draw":          -2.0,
-        "promoted_away__1X2__Draw":  -1.5,
-        "mgr_change__1X2__Draw":     -1.5,
-        "derby__O/U__Over":          +3.0,
-        "midweek__O/U__Over":        +2.0,
-        "midweek__O/U__Under":       +2.0,
-    }
-
-    # Promoted teams per season (mirrors betting_unified.py)
-    _PROMOTED = {
-        "2023-2024": {"Cagliari", "Frosinone", "Genoa"},
-        "2024-2025": {"Como", "Parma", "Venezia"},
-        "2025-2026": {"Sassuolo", "Pisa", "Cremonese"},
-    }
-
-    def _prod_situational_tags(self, row: pd.Series) -> List[str]:
-        """Compute situational tags for a match row (mirrors betting engine)."""
-        tags = tag_match(row)  # reuse existing tag_match()
-        # Add promoted tags if not already present
-        season = row.get("season", "")
-        promoted = self._PROMOTED.get(season, set())
-        home = row.get("home_team", "")
-        away = row.get("away_team", "")
-        if home in promoted and "promoted_home" not in tags:
-            tags.append("promoted_home")
-        if away in promoted and "promoted_away" not in tags:
-            tags.append("promoted_away")
-        return tags
-
-    def _prod_adjust_threshold(self, base_edge: float, market_cat: str,
-                                selection: str, tags: List[str]) -> float:
-        """Apply situational adjustment to edge threshold."""
-        total_adj = 0.0
-        sel_norm = selection.split("_")[-1] if "_" in selection else selection
-        for tag in tags:
-            key = f"{tag}__{market_cat}__{sel_norm}"
-            if key in self._PROD_SITUATIONAL:
-                total_adj += self._PROD_SITUATIONAL[key]
-        return max(1.0, base_edge + total_adj)
-
     def run_production(
         self,
         staking: str = "proportional",
@@ -714,7 +672,7 @@ class MultiMarketBacktest:
             if home_goals is None or away_goals is None:
                 continue
 
-            tags = self._prod_situational_tags(row)
+            tags = tag_match(row)
             meta = {
                 "match_id": row["match_id"],
                 "season": row["season"],
@@ -748,8 +706,7 @@ class MultiMarketBacktest:
                     if not enabled:
                         continue
                     edge = model_p - sharp_p
-                    adj_min = self._prod_adjust_threshold(
-                        min_edge_base * 100, "1X2", sel, tags) / 100
+                    adj_min = min_edge_base
                     adj_max = MAX_EDGE
 
                     if adj_min <= edge <= adj_max:
@@ -802,8 +759,7 @@ class MultiMarketBacktest:
                     model_over = model_probs["over"]
                     edge = model_over - sharp_probs_ou[0]
 
-                    adj_min = self._prod_adjust_threshold(
-                        OU_MIN_EDGE * 100, "O/U", "Over", tags) / 100
+                    adj_min = OU_MIN_EDGE
                     adj_max = MAX_EDGE
 
                     if adj_min <= edge <= adj_max:
@@ -885,7 +841,6 @@ class MultiMarketBacktest:
                 "home_min_edge": HOME_MIN_EDGE if enable_1x2_home else None,
                 "away_min_edge": AWAY_MIN_EDGE if enable_1x2_away else None,
                 "max_edge": MAX_EDGE,
-                "situational_adjustments": self._PROD_SITUATIONAL,
                 "run_date": now_utc().isoformat(),
             },
             "by_market": by_market,
@@ -1331,7 +1286,6 @@ def print_production_report(results: Dict):
     rules.append(f"O/U ≥{meta['ou_min_edge']*100:.0f}%")
     rules.append(f"Max {meta['max_edge']*100:.0f}%")
     print(f"Rules: {', '.join(rules)}")
-    print(f"Situational adjustments: {len(meta['situational_adjustments'])} rules active")
 
     # Staking info
     if staking:

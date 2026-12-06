@@ -78,12 +78,12 @@ def test_report_puts_ou_before_1x2_and_survives_a_missing_1x2_file(monkeypatch, 
     monkeypatch.setattr(pms, "OU_DIR", ou)
     monkeypatch.setattr(pms, "METADATA", tmp_path / "missing_1x2.json")
     monkeypatch.setattr(pms, "JOURNAL", tmp_path / "missing_journal.json")
-    monkeypatch.setattr(pms, "enabled_markets", lambda: ["Alt_OU", "O/U_Over"])
+    monkeypatch.setattr(pms, "enabled_markets", lambda: ["DC", "O/U_Over"])
     assert pms.main() == 0
     out = capsys.readouterr().out
     assert out.index("PRIMARY") < out.index("SECONDARY") if "SECONDARY" in out else True
     assert "PRIMARY" in out and "PROMOTED" in out and "1X2 section skipped" in out
-    assert "Alt_OU, O/U_Over" in out
+    assert "DC, O/U_Over" in out
 
 
 def test_report_exits_nonzero_only_when_nothing_is_readable(monkeypatch, tmp_path):

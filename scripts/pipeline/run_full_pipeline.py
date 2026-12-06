@@ -1079,38 +1079,35 @@ def _t30_mark(matches, bets: dict | None = None) -> None:
 
 
 def _min_acceptable_odds(bet: dict) -> float | None:
-    """Odds at which this bet's edge falls to its market's selection bar —
-    below it, the bet the engine committed is no longer value and should not
-    be placed. Inverts the engine's own formula (edge = model_prob*odds - 1)
-    using the journaled model_prob and the market_rules bar (line-aware,
-    e.g. O/U 2.5 gates at 7.0 while the class base is 5.0). Uses the BASE
-    bar, not the confidence-adjusted one — slightly conservative for HIGH
-    bets, which is the safe direction for a manual fill.
+    """The lowest price worth filling this bet at by hand: where its expected
+    value at the journaled model probability (model_prob * odds - 1) falls to
+    the market's minimum edge (BettingConfig.band_of, line-aware: O/U 2.5 asks
+    7.0, 1.5 asks 5.0).
+
+    This is stricter than the engine, on purpose: the engine takes a price
+    with any positive expected value once the edge against the de-vigged
+    market is in band, and a price that has moved since the ticket was sent
+    is the one thing the reader of the ticket can see and the engine could not.
     """
-    import re as _re
     try:
         p = float(bet.get("model_prob") or 0)
         if p <= 0:
             return None
         from scripts.betting.betting_unified import BettingConfig
-        rules = BettingConfig.for_league(str(bet.get("league") or "serie_a")).market_rules
+        cfg = BettingConfig.for_league(str(bet.get("league") or "serie_a"))
         market = str(bet.get("market") or "")
         sel = str(bet.get("selection") or "").upper()
         mu = market.upper()
-        if mu.startswith(("O/U", "ALT", "OVER", "UNDER")):
-            cls = "O/U_Under" if "UNDER" in sel else "O/U_Over"
-        elif mu.startswith("1X2"):
+        if mu.startswith("1X2"):
             cls = "1X2_Draw" if "DRAW" in sel else ("1X2_Away" if "AWAY" in sel else "1X2")
         else:
-            cls = "O/U_Over"
-        mc = rules.get(cls, {})
-        eff = float(mc.get("min_edge_pct", 5.0))
-        m = _re.search(r"(\d+(?:\.\d+)?)", market)
-        if m:
-            line = float(m.group(1))
-            lm = mc.get("line_min_edge") or {}
-            if line in lm:
-                eff = float(lm[line])
+            cls = "O/U_Under" if "UNDER" in sel else "O/U_Over"
+        rule = cfg.market_rules.get(cls, {})
+        try:
+            line: float | None = float(market.split()[-1])
+        except (ValueError, IndexError):
+            line = None
+        eff, _, _ = cfg.band_of(cls, market, (rule.get("line_min_edge") or {}).get(line))
         return round((1.0 + eff / 100.0) / p, 2)
     except Exception as e:
         log.debug("min-odds floor unavailable: %s", e)

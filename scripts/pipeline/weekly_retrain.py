@@ -349,8 +349,8 @@ def _append_metrics_history(entry: dict):
 def _retrain_ou_classifiers(dry_run: bool = False) -> dict:
     """Retrain the O/U binary classifiers for the active lines (1.5, 2.5).
 
-    These are the models behind the ONLY enabled betting markets (O/U Over,
-    Alt O/U) and they are self-gated: the trainer scores each candidate against
+    These are the models behind the ONLY enabled betting market (O/U Over,
+    lines 1.5 and 2.5) and they are self-gated: the trainer scores each candidate against
     the incumbent on a shared holdout, sends a refused candidate to
     over_under/candidate/ and never overwrites _latest on a loss. So this runs
     with the other auxiliary models, NOT inside the ensemble's promote branch —

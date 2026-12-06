@@ -18,16 +18,17 @@ def _bet(engine, model_p, sharp_p, best_o=2.10, pin_o=2.05, **kw):
 
 def test_below_min_edge_is_recorded_with_gap():
     eng = UnifiedBettingEngine()
-    # O/U 2.5 is unshrunk; caller passes line_min_edge 7.0 as the override.
-    # model_p 0.60 is the "high" confidence tier -> min_edge 7.0 - 1.5 = 5.5,
+    # O/U 2.5 is unshrunk; caller passes line_min_edge 7.0 as the override,
     # and _make_bet resolves line_max_edge[2.5] = 10.0 itself — the record
-    # must show the band the bet was ACTUALLY judged against.
+    # must show the band the bet was ACTUALLY judged against. (Until
+    # 2026-12-05 a model probability of 55% or more took 1.5 points off the
+    # bar: this one was judged against 5.5.)
     assert _bet(eng, 0.60, 0.58, min_edge_override=7.0) is None
     (m,) = eng.near_misses
     assert m["reason"] == "below_min_edge"
     assert m["edge_pct"] == 2.0
-    assert m["min_edge"] == 5.5 and m["max_edge"] == 10.0
-    assert m["gap_pp"] == 3.5
+    assert m["min_edge"] == 7.0 and m["max_edge"] == 10.0
+    assert m["gap_pp"] == 5.0
     assert m["match"] == "Inter vs Napoli" and m["market"] == "O/U 2.5"
 
 
@@ -40,18 +41,20 @@ def test_above_max_edge_is_recorded():
     assert m["edge_pct"] == 12.0 and m["gap_pp"] == 2.0
 
 
-def test_dead_zone_odds_recorded_with_zero_gap_when_edge_inside_band():
+def test_a_price_between_1_50_and_2_00_is_judged_like_any_other():
+    """It was refused outright ("dead zone": 15 journal bets, -EUR121). Over
+    2.5 at the best price on every priced match since 2019-20: +3.1% in that
+    zone (1,532 matches), -5.2% at 2.00-2.50 (1,025)."""
     eng = UnifiedBettingEngine()
-    # edge 6.8 inside [5, 7] but odds 1.80 sit in the 1.5-2.0 dead zone
-    assert _bet(eng, 0.648, 0.58, best_o=1.80, pin_o=1.78) is None
-    (m,) = eng.near_misses
-    assert m["reason"] == "odds_dead_zone_1.5_2.0"
-    assert m["gap_pp"] == 0.0
+    # edge 6.8 inside the band, odds 1.80
+    bet = _bet(eng, 0.648, 0.58, best_o=1.80, pin_o=1.78)
+    assert bet is not None, eng.near_misses
+    assert eng.near_misses == []
 
 
 def test_accepted_bet_records_nothing():
     eng = UnifiedBettingEngine()
-    bet = _bet(eng, 0.648, 0.58)  # edge 6.8 in band, odds 2.10 (golden zone)
+    bet = _bet(eng, 0.648, 0.58)  # edge 6.8 in band, odds 2.10
     assert bet is not None, eng.near_misses
     assert eng.near_misses == []
 
@@ -65,7 +68,7 @@ def test_disabled_market_is_not_a_near_miss():
 
 def test_top_near_misses_orders_by_gap_then_edge():
     eng = UnifiedBettingEngine()
-    # model_p 0.50 = "medium" tier (no adjustment) -> band [7, 10]
+    # band [7, 10]
     _bet(eng, 0.50, 0.48, min_edge_override=7.0)   # edge 2  -> gap 5.0
     _bet(eng, 0.50, 0.44, min_edge_override=7.0)   # edge 6  -> gap 1.0  <- closest
     _bet(eng, 0.70, 0.58, min_edge_override=7.0)   # edge 12 -> gap 2.0
@@ -93,7 +96,7 @@ def test_factor_veto_no_longer_touches_totals():
 def test_veto_scope_is_the_result_markets():
     from scripts.betting.betting_unified import _veto_applies
     assert _veto_applies("1X2") and _veto_applies("1X2_Away") and _veto_applies("DC") and _veto_applies("DNB")
-    assert not _veto_applies("O/U_Over") and not _veto_applies("O/U_Under") and not _veto_applies("Alt_OU")
+    assert not _veto_applies("O/U_Over") and not _veto_applies("O/U_Under")
     assert not _veto_applies("")
 
 

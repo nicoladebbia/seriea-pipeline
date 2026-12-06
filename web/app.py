@@ -897,7 +897,7 @@ def _ou_signal(match_key: str, league: str, goal_pred, totals,
       vetoed     priced, then blocked by the cold_home / away_fav_ref factor veto
                  (a near_miss whose reason starts with "veto_factor")
       none       no signal in either file (a T-30 scan may still price it)
-    The model/market comparison is raw (no shrinkage, no situational adjustment):
+    The model/market comparison is raw (no shrinkage, no per-line band):
     it is the INPUT, the verdict is the DECISION.
     """
     goal_pred = goal_pred or {}
@@ -4274,17 +4274,8 @@ def api_betting():
         "best_bets": best_bets,
         # Placed bets from journal
         "placed_bets": _get_placed_bets(),
-        # Market rules (multi-market backtest-calibrated, Feb 17 2026)
-        "market_rules": {
-            "1X2":       {"enabled": False, "min_edge": 4.0, "backtest_roi": "DISABLED: 5W/13L -17.6% ROI live"},
-            "O/U_Over":  {"enabled": True,  "min_edge": 6.0, "backtest_roi": "+25% (blended lineup xG)"},
-            "O/U_Under": {"enabled": False, "min_edge": 6.0, "backtest_roi": "-1% to -14%"},
-            "AH":        {"enabled": False, "min_edge": 8.0, "backtest_roi": "-20% to -42%"},
-            "DC":        {"enabled": True,  "min_edge": 5.0, "backtest_roi": "Unvalidated (no closing odds)"},
-            "DNB":       {"enabled": False, "min_edge": 5.0, "backtest_roi": "-37.3% ROI live (0 of 2 won)"},
-            "BTTS":      {"enabled": False, "min_edge": 5.0, "backtest_roi": "-7.6% ROI live (no edge visible)"},
-            "Alt_OU":    {"enabled": True,  "min_edge": 6.0, "backtest_roi": "Active (alternate lines)"},
-        },
+        # Markets: the engine's own config and the promotion state's verdict
+        "market_rules": _market_rules_view(),
         # Risk management state
         "risk_state": risk_state if isinstance(risk_state, dict) else {},
         # Player prop value bets
@@ -4295,6 +4286,52 @@ def api_betting():
         "league_filter": league_filter,
         "active_leagues": _active_leagues_info(),
     })
+
+
+def _market_rules_view(state: dict | None = None) -> dict:
+    """The /betting page's market table, read from the engine's config and,
+    for a line that can place a bet, from the promotion state: whose money it
+    is and why.
+
+    Until 2026-12-05 this was a table typed here in February. It said Double
+    Chance was ON (off since June), gave O/U Over a minimum edge of 6.0 (the
+    engine's is 5.0, 7.0 on the 2.5 line) and quoted "+25% (blended lineup
+    xG)" as its backtest, for a line that loses to its price out of fold.
+
+    A totals line is shown as the bet builder holds it: BettingConfig.band_of
+    on the market string the scan builds, with the scan's own per-line
+    overrides."""
+    from scripts.betting.betting_unified import BettingConfig
+    from scripts.betting.market_promotion import load_state, real_stakes_allowed
+
+    cfg = BettingConfig()
+    rules = cfg.market_rules
+    if state is None:
+        state = load_state()
+    out: dict = {}
+    for cat, rule in rules.items():
+        label = cat.replace("O/U_", "O/U ").replace("_", " ")
+        if not rule.get("enabled"):
+            out[label] = {"enabled": False}
+            continue
+        lines = rule.get("allowed_lines")
+        if not lines:
+            lo, hi, shrink = cfg.band_of(cat, cat)
+            out[label] = {"enabled": True, "min_edge": lo, "max_edge": hi, "shrinkage": shrink}
+            continue
+        side = "Under" if "Under" in cat else "Over"
+        built_as = f"O/U_{side}"          # what _get_market_category makes of "O/U <line>"
+        for line in lines:
+            lo, hi, shrink = cfg.band_of(
+                built_as, f"O/U {line}",
+                (rule.get("line_min_edge") or {}).get(line),
+                (rule.get("line_max_edge") or {}).get(line))
+            real, why = real_stakes_allowed(f"O/U {line}", f"{side} {line}", state)
+            out[f"{label} {line}"] = {
+                "enabled": True, "min_edge": lo, "max_edge": hi, "shrinkage": shrink,
+                "money": "real" if real else "paper", "evidence": why,
+            }
+    return out
 
 
 def _get_placed_bets():
@@ -7113,7 +7150,8 @@ def _ou_line_band(market: str, selection: str) -> dict:
     not a bare edge number."""
     try:
         from scripts.betting.betting_unified import BettingConfig
-        rules = BettingConfig().market_rules
+        cfg = BettingConfig()
+        rules = cfg.market_rules
     except (ImportError, ValueError, TypeError) as e:
         log.debug("market rules unavailable for open-bets: %s", e)
         return {}
@@ -7130,9 +7168,7 @@ def _ou_line_band(market: str, selection: str) -> dict:
         line = float(str(market).split()[-1])
     except (ValueError, IndexError):
         pass
-    lo = (rule.get("line_min_edge") or {}).get(line, rule.get("min_edge_pct"))
-    hi = (rule.get("line_max_edge") or {}).get(line, rule.get("max_edge_pct"))
-    shrink = (rule.get("line_shrinkage") or {}).get(line, rule.get("edge_shrinkage", 1.0))
+    lo, hi, shrink = cfg.band_of(cat or "", str(market), (rule.get("line_min_edge") or {}).get(line))
     return {"category": cat, "line": line, "min_edge_pct": lo, "max_edge_pct": hi,
             "shrinkage": shrink, "kelly_fraction": rule.get("kelly_fraction")}
 

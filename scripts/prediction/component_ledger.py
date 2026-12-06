@@ -21,8 +21,8 @@ leg earns a share of it. The same shape as the fantacalcio pred_ledger:
   weight changes, full provenance. The price is graded beside the legs and is
   never a candidate: it is the bar, not an ingredient.
 
-The O/U leg — the model that actually places bets (O/U Over / Alt O/U are the
-only enabled markets) — rides the same rows: snapshot() attaches the ML, Poisson
+The O/U leg — the model that actually places bets (O/U Over is the only
+enabled market) — rides the same rows: snapshot() attaches the ML, Poisson
 and served (blended) P(over) per bet line from goal_predictions.json, settle()
 grades each leg against the real goal total, and refit_ou_blend() fits the
 per-line ML share of the blend (default 1.0: the served number is the trained

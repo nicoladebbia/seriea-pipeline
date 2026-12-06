@@ -6,7 +6,7 @@ There are two models to ask about, and they are not equally important.
 
 | | Files | Bets money? | Written by |
 |---|---|---|---|
-| **O/U classifiers (PRIMARY)** | `data/models/universal/over_under/ou_1_5_catboost_metadata.json`, `ou_2_5_catboost_metadata.json` | **Yes** — O/U Over + Alt O/U are the only enabled markets | `scripts/models/train_over_under.py` (weekly via `weekly_retrain` as an auxiliary model — self-gated vs the incumbent, runs whether or not the 1X2 ensemble is promoted — or via the scheduler) |
+| **O/U classifiers (PRIMARY)** | `data/models/universal/over_under/ou_1_5_catboost_metadata.json`, `ou_2_5_catboost_metadata.json` | **Yes** — O/U Over (lines 1.5 / 2.5) is the only enabled market, on paper until its price evidence passes | `scripts/models/train_over_under.py` (weekly via `weekly_retrain` as an auxiliary model — self-gated vs the incumbent, runs whether or not the 1X2 ensemble is promoted — or via the scheduler) |
 | 1X2 CatBoost (secondary) | `data/models/universal/catboost_no_odds_metadata.json` | No — feeds dashboard, Telegram, fantacalcio | `scripts/models/retrain_no_odds_catboost.py` |
 
 Neither file is ever edited by hand. Markdown numbers go stale within hours of a retrain — JSON metadata does not.
