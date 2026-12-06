@@ -29,7 +29,7 @@ prices; a Flask dashboard and a Telegram bot render the outputs; launchd runs ev
 There is NO bookmaker execution integration anywhere in the code: a "real" bet is a
 journal row at the sized stake; placing it is a human act.
 
-- Python ≥ 3.11 (`pyproject.toml`; launchd runs 3.13). pandas, pyarrow, numpy, scipy,
+- Python ≥ 3.12 (`pyproject.toml`; launchd runs 3.13). pandas, pyarrow, numpy, scipy,
   scikit-learn, xgboost, lightgbm, catboost, optuna, flask, requests, curl_cffi, duckdb.
 - Env var NAMES (`.env.example`, values never in the repo): `ODDS_API_KEY`,
   `ANTHROPIC_API_KEY`, `APIFOOTBALL_KEY`,

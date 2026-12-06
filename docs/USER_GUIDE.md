@@ -4,7 +4,7 @@
 
 ### Requirements
 
-- Python 3.11+
+- Python 3.12+ (3.13 is what runs)
 - macOS or Linux (tested on Apple M2, 16GB RAM)
 - ~2GB disk space for historical data
 

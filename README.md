@@ -87,7 +87,7 @@ The bug this avoids (documented in `ml/ensemble.py`): isotonic regression applie
 
 | Layer | Tools |
 |---|---|
-| Language | Python 3.11+ (strict `mypy`, `ruff` with bandit/bugbear rules) |
+| Language | Python 3.12+, 3.13 in use (strict `mypy`, `ruff` with bandit/bugbear rules) |
 | Data | pandas, pyarrow (Parquet), numpy, scipy |
 | ML | scikit-learn, xgboost, lightgbm, catboost, optuna |
 | Calibration / opt | isotonic + temperature scaling, `scipy.optimize` (Nelder-Mead, softmax-parameterized) |
