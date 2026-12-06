@@ -296,6 +296,26 @@ def load_incumbent() -> "dict | None":
         return None
 
 
+def _vs_base_rate(measured: pd.DataFrame) -> "tuple[dict | None, float, float]":
+    """The candidate against the training prior on the folds that carry one:
+    (the record, skill, pooled paired z), the last two unrounded for the gate
+    (z positive = the model is the better forecast). (None, 0, 0) with no
+    such fold."""
+    if measured.empty:
+        return None, 0.0, 0.0
+    w = measured["n_test"].astype(float)
+    cand_ll = float((measured["log_loss"] * w).sum() / w.sum())
+    naive_ll = float((measured["naive_log_loss"] * w).sum() / w.sum())
+    skill = 1.0 - cand_ll / naive_ll
+    _, z = _pooled(float(w.sum()), float(measured["vs_naive_sum"].sum()),
+                   float(measured["vs_naive_sumsq"].sum()))
+    record = {"n_folds": int(len(measured)), "n_matches": int(w.sum()),
+              "log_loss": round(cand_ll, 4), "naive_log_loss": round(naive_ll, 4),
+              "skill": round(skill, 4), "z": round(z, 2),
+              "min_skill": BASELINE_MIN_SKILL, "min_z": BASELINE_MIN_Z}
+    return record, skill, z
+
+
 def evaluate_gate(last3: pd.DataFrame) -> "tuple[list, dict]":
     """Promotion decision on the gate folds.
 
@@ -343,38 +363,40 @@ def evaluate_gate(last3: pd.DataFrame) -> "tuple[list, dict]":
                 f"{inc_ll:.4f} (+{cand_ll - inc_ll:.4f} > tol {REL_GATE_TOLERANCE}) "
                 f"on {len(comparable)} shared-OOS fold(s), n={int(w.sum())}")
     elif not measured.empty:
-        w = measured["n_test"].astype(float)
-        cand_ll = float((measured["log_loss"] * w).sum() / w.sum())
-        naive_ll = float((measured["naive_log_loss"] * w).sum() / w.sum())
-        skill = 1.0 - cand_ll / naive_ll
-        _, z = _pooled(float(w.sum()), float(measured["vs_naive_sum"].sum()),
-                       float(measured["vs_naive_sumsq"].sum()))
+        base, skill, z = _vs_base_rate(measured)
+        assert base is not None
+        cand_ll, naive_ll, n = base["log_loss"], base["naive_log_loss"], base["n_matches"]
         info = {
             "mode": "baseline",
             "reason": "incumbent unavailable or no shared-OOS fold",
-            "n_folds": int(len(measured)),
-            "n_matches": int(w.sum()),
-            "candidate_log_loss": round(cand_ll, 4),
-            "naive_log_loss": round(naive_ll, 4),
-            "skill_vs_naive": round(skill, 4),
-            "vs_naive_z": round(z, 2),
+            "n_folds": base["n_folds"],
+            "n_matches": n,
+            "candidate_log_loss": cand_ll,
+            "naive_log_loss": naive_ll,
+            "skill_vs_naive": base["skill"],
+            "vs_naive_z": base["z"],
             "min_skill": BASELINE_MIN_SKILL,
             "min_z": BASELINE_MIN_Z,
         }
         if skill < BASELINE_MIN_SKILL:
             rejections.append(
                 f"Skill over the base rate {skill:.4f} < {BASELINE_MIN_SKILL} "
-                f"(log-loss {cand_ll:.4f} vs {naive_ll:.4f} on the same {int(w.sum())} matches)")
+                f"(log-loss {cand_ll:.4f} vs {naive_ll:.4f} on the same {n} matches)")
         if z < BASELINE_MIN_Z:
             rejections.append(
                 f"Not distinguishable from the base rate: paired z {z:.2f} < {BASELINE_MIN_Z} "
-                f"on {int(w.sum())} matches")
+                f"on {n} matches")
     else:
         info = {"mode": "unmeasured",
                 "reason": "no incumbent and no base rate measured on the gate folds"}
         rejections.append(
             "Nothing to measure the candidate against: the gate folds carry "
             "neither incumbent nor base-rate numbers")
+    # Whatever decided the release, the record says where the candidate stands
+    # against the base rate on the same folds: the pages read a 1X2 row's tier
+    # from it (web.match_markets), and a model released on "not worse than the
+    # one on file" would otherwise carry no such number at all.
+    info["vs_base_rate"] = _vs_base_rate(measured)[0]
     # Catastrophic floors apply in EVERY mode — never promote near-random
     # output because whatever it was compared with is worse.
     if last3_ll > CATASTROPHIC_LL:

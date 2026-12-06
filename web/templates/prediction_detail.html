@@ -1514,11 +1514,15 @@ function renderMarkets(d) {
       pl.top = pl.rows.filter(r => r.tier === 'A' || r.odds != null).slice(0, 4);
       return pl;
     }).filter(pl => pl.top.length).sort((a, b) => (a.team > b.team ? 1 : a.team < b.team ? -1 : b.top[0].probability_pct - a.top[0].probability_pct));
-    html += `<div class="text-label" style="margin-top:var(--space-4);margin-bottom:4px">Giocatori${_tierBadge('A')} <span class="text-tertiary" style="font-weight:400;font-size:10px">floor lines from the player engine; marcatore / assist are tier C and shown only with a price; @ odds (edge) from the per-event feed</span></div>`;
+    // The heading says A only when every line under it is: a priced row whose
+    // backtest did not pass (a substitute's market, a predicted starter's blend)
+    // used to sit unmarked under a typed "A".
+    const allA = list.every(pl => pl.top.every(r => r.tier === 'A'));
+    html += `<div class="text-label" style="margin-top:var(--space-4);margin-bottom:4px">Giocatori${allA ? _tierBadge('A') : ''} <span class="text-tertiary" style="font-weight:400;font-size:10px">floor lines from the player engine: tier A by its backtest, a line that is not says so, and those are shown only with a price; @ odds (edge) from the per-event feed</span></div>`;
     html += '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:2px 16px;font-size:12px">';
     for (const pl of list) {
       html += `<div style="display:flex;gap:8px;line-height:1.6"><span style="min-width:150px"><b>${sanitizeHTML(pl.player)}</b> <span class="text-tertiary" style="font-size:10px">${sanitizeHTML(pl.position || '')} · ${sanitizeHTML(pl.team || '')} · ${pl.mins != null ? Math.round(pl.mins) + "'" : ''}</span></span>
-        <span class="text-secondary">${pl.top.map(r => `${sanitizeHTML(r.bet_type)} ${sanitizeHTML(r.selection)} <span class="text-mono">${_priceChip(r)}${Number(r.probability_pct).toFixed(0)}%</span>${r.tier === 'C' ? _tierBadge('C') : ''}${_splitChip(r)}`).join(' · ')}</span></div>`;
+        <span class="text-secondary">${pl.top.map(r => `${sanitizeHTML(r.bet_type)} ${sanitizeHTML(r.selection)} <span class="text-mono">${_priceChip(r)}${Number(r.probability_pct).toFixed(0)}%</span>${r.tier !== 'A' ? _tierBadge(r.tier) : ''}${_splitChip(r)}`).join(' · ')}</span></div>`;
     }
     html += '</div>';
   }

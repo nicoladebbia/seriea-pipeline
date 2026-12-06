@@ -141,6 +141,29 @@ def test_an_incumbent_on_the_rows_outranks_the_base_rate():
     assert any("worse than incumbent" in r for r in rejections)
 
 
+def test_the_record_says_where_the_model_stands_against_the_base_rate_in_every_mode():
+    """A model released on "not worse than the one on file" carried no number
+    against the base rate at all, and the pages called every 1X2 row tier A
+    ("skill above base rate on held-out data") by a constant. The record holds
+    the comparison whenever the gate folds carry a prior, whoever decided."""
+    relative = _measured((1.000, 1.090, 400, 0.45), (0.990, 1.088, 380, 0.45))
+    relative["inc_log_loss"], relative["inc_accuracy"] = 1.001, 0.51
+    rejections, info = evaluate_gate(relative)
+    assert info["mode"] == "relative" and rejections == []
+    base = info["vs_base_rate"]
+    assert base["n_matches"] == 780 and base["naive_log_loss"] > base["log_loss"]
+    assert base["skill"] > BASELINE_MIN_SKILL and base["z"] > BASELINE_MIN_Z
+    assert (base["min_skill"], base["min_z"]) == (BASELINE_MIN_SKILL, BASELINE_MIN_Z)
+
+    _, info = evaluate_gate(_measured((1.0086, 1.0898, 380, 0.459), (0.9821, 1.0907, 380, 0.459)))
+    assert info["mode"] == "baseline"
+    assert (info["vs_base_rate"]["skill"], info["vs_base_rate"]["z"]) == (info["skill_vs_naive"], info["vs_naive_z"])
+
+    # folds with no prior on them: nothing is claimed
+    _, info = evaluate_gate(_last3((1.00, 0.52, 0.20, 380, 1.01, 0.51)))
+    assert info["mode"] == "relative" and info["vs_base_rate"] is None
+
+
 # ---------------------------------------------------------------------------
 # baseline mode: nothing to compare with but the prior
 # ---------------------------------------------------------------------------

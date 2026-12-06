@@ -38,12 +38,55 @@ def _rows(out, bet_type):
     return [r for r in out["markets"] if r["bet_type"] == bet_type]
 
 
-def test_1x2_is_tier_a_from_the_ensemble_and_keeps_italian_names():
-    out = _build()
-    r = _rows(out, "1x2 finale")
+_GATE = {"mode": "relative", "vs_base_rate": {"skill": 0.0827, "z": 6.36, "min_skill": 0.02, "min_z": 2.5}}
+
+
+def test_1x2_keeps_italian_names_and_its_tier_is_read_from_the_release_gate():
+    """Every 1x2 row was tier A ("skill above base rate on held-out data") by a
+    constant: with no model on file, with the xG models' Poisson standing in,
+    with a model whose record held no number against the base rate."""
+    model = dict(PRED, one_x_two_source="model")
+    r = _rows(_build(pred=model, one_x_two_gate=_GATE), "1x2 finale")
     assert [x["selection"] for x in r] == ["1", "X", "2"]
-    assert all(x["tier"] == "A" and x["source"] == "ensemble" for x in r)
+    assert all(x["tier"] == "A" and x["source"] == "1x2_model" and x["skill"] == 0.0827 for x in r)
     assert r[1]["probability_pct"] == 34.8
+
+    # the same numbers with nothing measured behind them
+    for kwargs in (
+        {"pred": model},                                                       # no release record on file
+        {"pred": model, "one_x_two_gate": {"mode": "relative"}},               # a record with no base-rate number
+        {"pred": model, "one_x_two_gate": {"mode": "relative", "vs_base_rate": None}},
+        {"pred": model, "one_x_two_gate": {"vs_base_rate": {"skill": 0.012, "z": 1.1, "min_skill": 0.02, "min_z": 2.5}}},
+        {"pred": model, "one_x_two_gate": {"vs_base_rate": {"skill": 0.05, "z": 2.0, "min_skill": 0.02, "min_z": 2.5}}},
+        {"pred": model, "one_x_two_gate": {"vs_base_rate": {"skill": "n/a"}}},
+    ):
+        r = _rows(_build(**kwargs), "1x2 finale")
+        assert [x["probability_pct"] for x in r] == [34.9, 34.8, 30.3]
+        assert all(x["tier"] == "B" and x["source"] == "1x2_model" for x in r), kwargs
+
+    # the xG models' Poisson standing in, or a row that does not say whose number it is: never the model's tier
+    for pred in (dict(PRED, one_x_two_source="stand_in"), PRED):
+        r = _rows(_build(pred=pred, one_x_two_gate=_GATE), "1x2 finale")
+        assert all(x["tier"] == "B" and x["source"] == "stand_in" and x["skill"] is None for x in r)
+
+
+def test_a_release_record_written_in_baseline_mode_before_the_key_existed_is_read():
+    """The record on file on 2026-12-06 (the first model of the rebuild, no
+    incumbent): the base-rate numbers are the gate's own top-level fields."""
+    gate = {"mode": "baseline", "skill_vs_naive": 0.0827, "vs_naive_z": 6.36, "min_skill": 0.02, "min_z": 2.5}
+    r = _rows(_build(pred=dict(PRED, one_x_two_source="model"), one_x_two_gate=gate), "1x2 finale")
+    assert all(x["tier"] == "A" and x["skill"] == 0.0827 for x in r)
+    gate["vs_naive_z"] = 1.9
+    r = _rows(_build(pred=dict(PRED, one_x_two_source="model"), one_x_two_gate=gate), "1x2 finale")
+    assert all(x["tier"] == "B" for x in r)
+
+
+def test_no_tier_a_is_written_as_a_constant():
+    """A row is tier A only while a file a walk-forward wrote says so: with no
+    gate handed in, nothing the builder makes is A."""
+    out = _build(pred=dict(PRED, one_x_two_source="model"))
+    assert [r for r in out["markets"] + out["players"] if r["tier"] == "A"] == []
+    assert out["counts"]["A"] == 0
 
 
 def test_over_under_uses_the_ou_blend_and_flags_the_bet_lines():

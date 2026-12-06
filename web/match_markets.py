@@ -4,10 +4,14 @@ Assembly only: nothing here computes a probability. Each row is read from an
 artifact an existing engine wrote, and carries the engine that wrote it and
 the skill tier that engine earned on held-out data:
 
-  A  skill above base rate demonstrated (1X2 ensemble; player floor lines)
-  B  priceable, expect about base rate (Poisson-derived goal/card markets,
-     the O/U blend on lines other than the bet ones)
+  A  skill above base rate demonstrated on held-out data, read from the file
+     the engine's own walk-forward wrote (the 1X2 model's release gate, the
+     goal-timing simulator's gate, the player floors' backtest)
+  B  priceable, expect about base rate (Poisson-derived goal markets, the
+     O/U rows, anything whose gate did not pass or is not on file)
   C  base rate only (red card, penalty, anytime scorer)
+
+No tier A is written as a constant: a row is A only while a file says so.
 
 Markets the design (.plans/every-market-design.md) assigns to engines that do
 not exist yet are listed under `not_built`, never served as numbers. Anything
@@ -99,6 +103,33 @@ def _reasoning(pred: dict, goal_pred: dict) -> list[str]:
     return out
 
 
+def _one_x_two_tier(pred: dict, release_gate: dict | None) -> tuple[str, float | None, str]:
+    """(tier, measured skill, source) of the 1x2 finale rows.
+
+    Tier A needs both halves of the claim: the number on the row is the gated
+    model's (``one_x_two_source`` "model"; the xG models' Poisson standing in
+    for a model that is not on file has no gate of its own), and that model's
+    release record says it beat the base rate on its gate folds (``vs_base_rate``,
+    or the same fields of a record written in baseline mode before that key
+    existed). Until 2026-12-06 every 1x2 row was tier A by a constant, a
+    stand-in's included.
+    """
+    source = "1x2_model" if pred.get("one_x_two_source") == "model" else "stand_in"
+    gate = release_gate or {}
+    base = gate.get("vs_base_rate")
+    if not isinstance(base, dict) and gate.get("mode") == "baseline":
+        base = {"skill": gate.get("skill_vs_naive"), "z": gate.get("vs_naive_z"),
+                "min_skill": gate.get("min_skill"), "min_z": gate.get("min_z")}
+    if source != "1x2_model" or not isinstance(base, dict):
+        return TIER_B, None, source
+    try:
+        skill, z = float(base["skill"]), float(base["z"])
+        passed = skill >= float(base["min_skill"]) and z >= float(base["min_z"])
+    except (KeyError, TypeError, ValueError):
+        return TIER_B, None, source
+    return (TIER_A if passed else TIER_B), skill, source
+
+
 def _player_tier(key: str, market: dict, role: str | None, floors_gate: dict | None) -> tuple[str, float | None]:
     """(tier, measured skill) of one player row, from the floor engine's own
     walk-forward backtest (data/models/player_floors/backtest.json, written by
@@ -149,7 +180,8 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
                         ext: dict | None, engine_bet: dict | None,
                         players: dict | None, kickoff_utc: str | None = None,
                         league: str | None = None, sim: list[dict[str, Any]] | None = None,
-                        halves_gate: dict | None = None, floors_gate: dict | None = None) -> dict[str, Any]:
+                        halves_gate: dict | None = None, floors_gate: dict | None = None,
+                        one_x_two_gate: dict | None = None) -> dict[str, Any]:
     """Assemble the per-match market list. Every input is an already-loaded dict
     (or None when the artifact has no row for this match). `sim` is the
     goal-process simulator's row list (scripts/models/goal_process.served_rows):
@@ -167,11 +199,12 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
         if r:
             rows.append(r)
 
-    # ---- Principali: 1x2 finale (ensemble, tier A) ----------------------------
+    # ---- Principali: 1x2 finale (the served 1X2; tier from its release gate) ---
     probs = pred.get("probabilities") or {}
     if probs:
+        tier, skill, source = _one_x_two_tier(pred, one_x_two_gate)
         for sel, key in (("1", "home"), ("X", "draw"), ("2", "away")):
-            add(_row("Principali", "1x2 finale", sel, probs.get(key), TIER_A, "ensemble"))
+            add(_row("Principali", "1x2 finale", sel, probs.get(key), tier, source, skill=skill))
     else:
         missing.append("predictions.json row")
 
@@ -351,6 +384,9 @@ def assemble_market_inputs(match_key: str, *, pred: dict, load_json, league: str
     floors_dir = Path(DATA_DIR) / "models" / "player_floors"
     halves_gate = (load_json(floors_dir / "halves_backtest.json", {}) or {}).get("gate") or {}
     floors_gate = (load_json(floors_dir / "backtest.json", {}) or {}).get("gate") or {}
+    # the 1X2 model's release record (retrain_no_odds_catboost.evaluate_gate)
+    one_x_two_gate = (load_json(Path(DATA_DIR) / "models" / "universal" / "catboost_no_odds_metadata.json", {})
+                      or {}).get("release_gate") or {}
     return {"pred": pred, "goal_pred": goal, "ext": ext, "players": players, "sim": sim_rows,
-            "halves_gate": halves_gate, "floors_gate": floors_gate,
+            "halves_gate": halves_gate, "floors_gate": floors_gate, "one_x_two_gate": one_x_two_gate,
             "kickoff_utc": odds.get("commence_time"), "league": league}
