@@ -47,7 +47,7 @@ Layout:
   2026-09-06 — every build is a fresh ~23-min run; `build_upcoming_features()` runs
   fixture rows through it)
 - `ml/` — training config (`ml/config.py`: `time_decay_per_season = 0.90`, fold
-  recency weighting), correction layer, walk-forward helpers
+  recency weighting), walk-forward helpers
 - `scripts/models/` — `train_walkforward.py` (1X2), `train_over_under.py` (O/U:
   `TimeSeriesSplitter` season folds, XGBoost-importance feature selection, CatBoost
   early stop 150 rounds, isotonic calibration, artifacts in
@@ -57,8 +57,7 @@ Layout:
   = `{"ml": 1.0, ...}` since 2026-12-05; the typed blend, the factor lifts and the price
   inside it are gone). The xG, line-up xG and price legs are computed beside it and
   graded; a leg gets a share only from `data/models/ensemble_weights.json`, written by the
-  component ledger's gated refit (paired z >= 2.5), the price never. Appends every live prediction to
-  `data/predictions/prediction_ledger.jsonl` (§6).
+  component ledger's gated refit (paired z >= 2.5), the price never.
 - `scripts/betting/` — `betting_unified.py` (real-money engine), `picks.py` (per-match
   line + paper journal), `inplay.py` (paper in-play engine), `market_promotion.py`
   (paper→real gate), `bet_journal.py` (the ledger), `player_predictions.py`,
@@ -123,9 +122,8 @@ code each run, so an edit to the betting modules takes effect at the next cycle.
 **Settlement** (`scheduler.py settle`, `StartInterval 300`): fetch scores → settle the real
 journal → settle the gated-league paper journal → `settle_picks` (paper picks; then
 `evaluate_promotions`) → in-play settle + backtest rerun → P&L snapshot → bankroll from
-journal → parlays → 1X2 prediction scoring → correction-layer rolling update → rolling
-metrics → drift check. Note the order: the promotion gate is re-evaluated on EVERY
-settlement run.
+journal → parlays → rolling metrics → drift check. Note the order: the promotion gate is
+re-evaluated on EVERY settlement run.
 
 Logs: `logs/pipeline.log`, `logs/launchd-<job>-err.log`. Tests also log to
 `pipeline.log` when run from the repo, so a burst of identical lines within one second
@@ -138,18 +136,21 @@ Check: `for p in ~/Library/LaunchAgents/com.seriea-pipeline.*.plist; do head -c 
 ## 3. Current configuration state (what IS, as of 2026-09-06)
 
 **Real-money engine** (`scripts/betting/betting_unified.py`, `BettingConfig`):
-- Enabled markets: `O/U_Over` and `Alt_OU`, `allowed_lines [1.5, 2.5]`. Everything else
+- Enabled market: `O/U_Over`, `allowed_lines [1.5, 2.5]` (the 1.5 line arrives in the
+  alternate-totals feed and is merged into the same scan). Everything else
   in `market_rules` is `enabled: False` (1X2 and variants, O/U_Under, AH, DC, DNB, BTTS,
   Corners, Cards).
 - Edge band `O/U_Over`: `min_edge_pct 5.0`, `max_edge_pct 7.0`; line 2.5 overrides to
   `[7.0, 10.0]`; line 1.5 `line_shrinkage 0.6` (model 60% / market 40% before the edge
-  is computed), line 2.5 unshrunk. `Alt_OU` same bands, no shrinkage.
-- Selection rules applied in order: situational veto (`_veto_applies`, 1X2/DC/DNB only);
-  odds dead zone, best price in [1.5, 2.0) rejected; `confidence_edge_tiers` adjust the
-  minimum edge by model probability (floor 2%); reject below min edge, above max edge,
-  raw edge < 2%; `min_odds 1.10`, `max_odds 500`; a Pinnacle price is REQUIRED and the
-  best price must be ≤ Pinnacle × 1.05; best price in [2.0, 2.5] lowers the minimum edge
-  by 0.5. Situational adjustments keyed `tag__market__selection` shift the threshold.
+  is computed), line 2.5 unshrunk. `BettingConfig.band_of` is the one reader of the band
+  (bet builder, /betting market table, open-bets card, T-30 ticket floor).
+- Selection rules applied in order: the factor veto (`_veto_applies`, 1X2/DC/DNB only);
+  reject below min edge, above max edge, raw edge < 2%; `min_odds 1.25`, `max_odds 4.0`;
+  a Pinnacle price is REQUIRED and the best price must be ≤ Pinnacle × 1.05; EV > 0.
+  Nothing else moves the bar or the stake: the situational table, the 1.5-2.0 "dead
+  zone", the Monday / Friday refusal, the confidence tiers and the edge-bucket stake
+  multiplier were deleted 2026-12-05 (measured, CLAUDE.md 2026-12 section). When a cap
+  binds, bets are taken in order of expected profit.
 - Stake: `kelly_fraction 0.15`, `max_stake_pct 2.5`, bankroll from the journal
   (start 1000.0). Three places must agree or `_make_bet` silently rescales:
   `BettingConfig.kelly_fraction`, `_LEAGUE_KELLY_DEFAULTS["serie_a"]`,
@@ -281,7 +282,7 @@ Telegram rendered. Bot commands: `/today /picks /record /bets /bankroll /live /p
   from a per-team cache (one match stale, wrong opponent). Now `build_upcoming_features`
   runs fixtures through the pipeline daily into `data/features/upcoming_features_{league}.
   parquet` and `_load_prebuilt` serves that row; any fallback to the cache is stamped
-  `last_feature_source` and scales the ML weight by `ML_CACHE_FALLBACK_SCALE`. The parity
+  `last_feature_source` and named by `health_check.check_served_1x2`. The parity
   test is the exact-match rate per feature between the served row and the training row
   for the same match, after the match is played. A set of standings-derived training
   features still carry same-matchweek values.
@@ -290,8 +291,7 @@ Telegram rendered. Bot commands: `/today /picks /record /bets /bankroll /live /p
   a 1-tree draw detector. That detector was deleted 2026-12-05 (it added nothing to the
   served 1X2, z +0.2 on 1,274 walk-forward matches); the rule stays for every trainer.
 - **Timestamps**: stored timestamps are meant to be UTC-aware ISO strings and readers
-  compare against `datetime.now(timezone.utc)`. Exceptions exist: `prediction_ledger.jsonl`
-  timestamps are naive local time. A naive/aware subtraction is caught and returned as −1
+  compare against `datetime.now(timezone.utc)`. A naive/aware subtraction is caught and returned as −1
   in at least one age helper.
 - **Freshness state**: `data/pipeline_state.json` fields like `last_odds_fetch` drive the
   monitors; a writer that saves a file without bumping its state field looks stale forever.
@@ -363,7 +363,7 @@ football-data.org free tier carries no lineup field; API-Football free plan refu
 | Pick-market snapshots | `data/odds_snapshots/pick_markets_<ts>.json.gz` | per-event props/1H/HT-FT/CS prices, per fetch cycle, from 2026-09-06 |
 | Current odds | `data/upcoming/odds_full.json`, `odds_extra_markets.json`, `pick_markets_raw.json` | merged both leagues; overwritten |
 | Predictions (current) | `data/upcoming/predictions*.json`, `goal_predictions.json`, `picks.json` | goal_predictions has NO league field; overwritten |
-| 1X2 prediction ledger | `data/predictions/prediction_ledger.jsonl` | append-only, one row per live ensemble call: home, away, match_date, prob_H/D/A, predicted, confidence, timestamp (naive local); ~4% of rows have empty match_date |
+| 1X2 prediction ledger (retired 2026-12-05) | `data/predictions/prediction_ledger.jsonl` | no writer and no reader, not on disk; the per-leg record is `data/predictions/component_ledger.json` |
 | Fair-odds ledger (retired 2026-12-05) | `data/betting/fair_odds_ledger.json` | no writer and no reader: it fed a 5-point home-win correction that was never measured; predictions are graded from the archive by `feedback_analyzer` |
 | Real journal | `data/betting/bet_journal.json` | §3 schema |
 | Paper journals | `data/betting/paper_journal.json` (gated leagues), `picks_journal.json`, `inplay_journal.json` | same schema + `extra` |
@@ -387,8 +387,7 @@ rows placed 2026-02-06 → 2026-05-11, statuses won 101 / lost 82 / superseded 1
 voided 1; by market O/U 2.5 49, O/U 1.5 49, DC 45, 1X2 29, BTTS 5, O/U 3.5 5, others ≤ 3;
 `match_kickoff_at`, `placed_at`, `closing_odds` present, so hours-to-kickoff is
 derivable per bet. Zero real rows placed since 2026-08-27. `paper_journal.json`: 1 row.
-`picks_journal.json` / `inplay_journal.json`: not yet on disk. Prediction ledger: 23,197
-rows from 2026-03-03.
+`picks_journal.json` / `inplay_journal.json`: not yet on disk.
 
 **6c. Grading semantics.** VAR incidents: `incident_class` is the ON-FIELD decision under
 review and `confirmed=False` means it was overturned (goalAwarded+False = goal
@@ -429,9 +428,8 @@ regenerate by running the check).
    promotes at the first crossing. Run `--null-sim` and decide whether the bar, the
    evaluation cadence and the demotion bar are adequate controls, and what real-money
    exposure a zero-edge market gets before demotion.
-5. Does the O/U selection path (Pinnacle reference, shrinkage, per-line band, dead zone,
-   confidence tiers) select the bets its own settled record supports, when the record is
-   re-derived by you?
+5. Does the O/U selection path (Pinnacle reference, shrinkage, per-line band) select the
+   bets its own settled record supports, when the record is re-derived by you?
 6. Is the in-play fair price compared to the in-play market on equal information, and
    would the comparison survive a different baseline choice?
 7. Pick three feature modules, edit one value, rebuild, and confirm the parquet changed.

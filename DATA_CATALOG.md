@@ -333,7 +333,7 @@
 
 1. **Daily (morning/evening pipelines):** `matchday_updater.py` fetches new match results from Sofascore API, appends rows
 2. **Odds backfill:** `backfill_historical_odds.py` pulls football-data.co.uk CSV (weekly drop, sometimes stale)
-3. **Historical parse:** `parser/match_page.py` reads FBref match reports for pre-existing data
+3. **Historical parse:** `parser/match_page.py` (FBref match reports) is deleted; the history is the football-data.co.uk spine plus the ESPN record
 
 ### Failure modes + fallbacks
 - **Primary:** Sofascore API daily → if it fails, falls back to...
@@ -462,7 +462,7 @@ block (`es_*`, step 38) is the player/team step for the record that exists.
 
 ## 3. FBref parsed (5 files)
 
-All 5 parsed from HTML match reports in `data/raw/html/{season}/{fbref_hash}.html`. **Refresher:** `scripts/pipeline/refresh_weekly_data.py` weekly Monday 04:00.
+All 5 parsed from HTML match reports in `data/raw/html/{season}/{fbref_hash}.html`. **Retired 2026-12-05:** the writers (`scripts/data/parse_all_*.py`, `parser/match_page.py`) were deleted with the weekly FBref schedule and none of these files is in `data/parsed/` any more; kept as history.
 
 ### `data/parsed/player_stats.parquet`
 - **Per-player per-match stats** (141 cols: goals, assists, shots, SOT, cards, fouls, tackles, etc.)
@@ -1007,7 +1007,7 @@ block built on the record that exists is `es_*` (`features/espn_features.py`).
 | `line_vel_*` | Line movement velocity (from snapshots; 0 for historical) |
 | `overround` | Total implied probability sum — 1.0; measures book margin |
 
-**Source:** `features/odds.py` + `features/market.py` via `Step30Odds`, `Step30bDerivedOdds`, `Step31MarketData`.
+**Source:** `features/build.py` (`_add_odds`, `_add_market_data`) + `features/odds_features.py` via `Step30Odds`, `Step30bDerivedOdds`, `Step31MarketData`.
 **Gap:** `odds_PS_close_*` and `odds_AH_line` are ~65% and ~28% filled all-time (only recent seasons).
 
 #### Odds API market availability (probed 2026-06-01 against historical SA events)
@@ -1238,7 +1238,7 @@ needed:
 > aggregate to (season, team) instead of joining per match — `fb_roll_*`, `lineup_*`,
 > suspensions — were unaffected, which is exactly why the gap looked like "sparse
 > historical data" rather than a bug. Re-keyed by
-> `scripts/data/rekey_legacy_hash_ids.py` (idempotent, safe to re-run).
+> `scripts/data/rekey_legacy_hash_ids.py` (deleted 2026-12-05 with the FBref parse chain).
 
 ```python
 players = pd.read_parquet('data/parsed/player_stats.parquet')
@@ -4866,9 +4866,9 @@ Fields (41):
 | 7 | `component_predictions` | dict | 100.0% | {'market': {'prob_H': 0.7876, 'prob_D': 0.146 |
 | 8 | `confidence` | float | 100.0% | 0.743 |
 | 9 | `confidence_level` | str | 100.0% | VERY HIGH |
-| 10 | `correction_deltas` | dict | 100.0% | {'delta_H': 0.0, 'delta_D': 0.0, 'delta_A': 0 |
+| 10 | ~~`correction_deltas`~~ | — | — | removed 2026-12-05 with the correction layer |
 | 11 | `date` | str | 100.0% | 2026-04-17 |
-| 12 | `draw_analysis` | dict | 100.0% | {'draw_score': 0.0, 'is_draw_candidate': Fals |
+| 12 | ~~`draw_analysis`~~ | — | — | removed 2026-12-05 with the draw adjustments |
 | 13 | `expected_goals` | float | 100.0% | 2.77 |
 | 14 | `formation_analysis` | dict | 100.0% | {'home_formation': '3-5-2', 'away_formation': |
 | 15 | `home_factors` | list | 70.0% | ['big_stadium', 'big_home_favorite', 'home_fa |
@@ -4893,7 +4893,7 @@ Fields (41):
 | 34 | `referee` | str | 100.0% | Daniele Doveri |
 | 35 | `referee_bias` | str | 100.0% | away_favoring |
 | 36 | `sentiment_analysis` | dict | 100.0% | {'home_motivation': 0.5, 'away_motivation': 0 |
-| 37 | `situational_context` | dict | 100.0% | {'home_rest_days': 5.0, 'away_rest_days': 6.0 |
+| 37 | ~~`situational_context`~~ | dict | removed 2026-12-05 | fed a table that moved the edge bar by situation; deleted with it |
 | 38 | `strategy` | str | 100.0% | default |
 | 39 | `time` | str | 100.0% | 14:45 |
 | 40 | `venue` | str | 100.0% | Inter Stadium |
@@ -4946,8 +4946,8 @@ promoted O/U classifier reached the file the scanner prices only at the next mor
 engine's `component_predictions.over_under_ml` is present for the match, `over_under_model`
 blends `w_ml × ML + (1 − w_ml) × Poisson` and writes the blend INTO `over_X_Y` — these are the
 probabilities `betting_unified.scan_ou_market` prices (the only enabled markets). Fields 13–15
-record the legs so `component_ledger` can grade each one; `w_ml` defaults to 0.65
-(`DEFAULT_ML_BLEND_WEIGHT`) unless `data/models/ou_blend_weights.json` (gated refit) overrides
+record the legs so `component_ledger` can grade each one; `w_ml` defaults to 1.0
+(`DEFAULT_ML_BLEND_WEIGHT`, was 0.65 until 2026-12-04) unless `data/models/ou_blend_weights.json` (gated refit) overrides
 the line. Rows without an ML leg (EPL, ML unavailable) are pure Poisson and carry empty dicts.
 
 ---
@@ -5406,7 +5406,7 @@ Fields (11):
 | 1 | `bankroll_status` | dict | 100.0% | {'current': 1000.0, 'drawdown': 0.0, 'can_bet |
 | 2 | `betting_recommendation` | dict | 100.0% | {'bet': 'draw', 'stake': 46.33, 'odds': 4.96, |
 | 3 | `date` | str | 100.0% | 2026-02-09 |
-| 4 | `draw_analysis` | dict | 100.0% | {'draw_score': 0.701, 'is_draw_candidate': 'T |
+| 4 | ~~`draw_analysis`~~ | — | — | removed 2026-12-05 with the draw adjustments |
 | 5 | `match` | str | 100.0% | Atalanta vs Cremonese |
 | 6 | `prediction` | dict | 100.0% | {'outcome': 'DRAW', 'probabilities': {'home': |
 | 7 | `strategy` | str | 100.0% | selective |
@@ -5658,16 +5658,9 @@ _Latest retraining stats._
 
 ## 11. MODEL METADATA — SA calibration
 
-### `data/models/serie_a/rolling_calibration.json`
+### `data/models/serie_a/rolling_calibration.json` (retired 2026-12-05, not on disk)
 
-_Rolling calibration for SA model._
-
-- **Format:** JSON  
-- **Size:** 89.0B  
-- **Modified:** 2026-04-13 13:16  
-- **Type:** dict  
-- **Top-level keys:** 3  
-- **Keys:** `['buckets', 'processed_count', 'updated_at']`  
+The rolling bucket state of `ml/correction_layer.py`, deleted with the correction layer. Nothing reads or writes it.
 
 ---
 
@@ -5895,7 +5888,7 @@ These dirs contain many files (often one per match, day, or experiment). Summari
 |---|---|---|
 | `component_ledger.json` | `scripts/prediction/component_ledger.py` (3 fail-soft scheduler hooks: pre-kickoff snapshot, settle sweep, post-pipeline sweep) | **The ensemble's calibration flywheel** (2026-09-04). Per SA match: each leg's 1X2 probs (`ml/xg/player_xg` = `MIX`, the legs a refit may give a share; `market` graded beside them, never a candidate; rows frozen before 2026-12-05 also hold a `factor` leg nothing reads) + the served betting probs + `weights_applied` + `ml_reasons` (SHAP top-5) + `ml_drift`, upserted freely until THAT match's kickoff then frozen — ex-ante by construction, post-hoc rows refused. `settle()` grades vs `matches.parquet` (multiclass Brier / log-loss / pick-correct per component). `rot_alarm()` (recent-20 vs trailing-100 Brier, Δ>0.04) and `drift_alarm()` (≥15 serving features outside training bands) are change-gated notifies. `refit_weights()` needs ≥100 settled rows holding every `MIX` leg, shrinks 0.5 toward the weights in use, deploys `data/models/ensemble_weights.json` ONLY on a paired z ≥ `REFIT_Z` (2.5) over a time-ordered holdout — which the engine loads at init (`_load_ledger_weights`; no file = the model alone, `ENSEMBLE_WEIGHTS`). The legacy loop (`weight_optimizer` → `data/feedback/optimized_weights.json`, `factor_adjustments.json`) was deleted on 2026-12-05 with the typed blend it tuned; nothing reads those files. **O/U leg (2026-09-04, the model that places bets):** each row also carries `ou: {"1.5"|"2.5": {ml, poisson, served, w}}` from `goal_predictions.json` (only lines where the ML leg fired), `total_goals` after settlement, and `ou_grades: {line: {ml|poisson|served: {brier, log_loss, correct}}}` — binary grades vs the real goal total. `summary()["ou"]` rolls them up; `refit_ou_blend()` (≥60 rows per line, 1-D grid, shrink 0.5, same holdout gate) deploys `data/models/ou_blend_weights.json`. |
 | `data/models/ensemble_weights.json` | `component_ledger.refit_weights` (gate-pass only) | Deployed ensemble weight override with provenance (`n_settled`, holdout LLs, `fitted_at`). Engine validates keys/sum/range and fail-softs to constants. Does not exist until the first gate pass. |
-| `data/models/ou_blend_weights.json` | `component_ledger.refit_ou_blend` (gate-pass only) | `{"weights": {"2.5": w_ml, "1.5": w_ml}, "fitted_at", "lines": {per-line fit report}, "provenance"}` — the ML share of the served O/U probability per bet line. `over_under_model.load_blend_weights` validates [0, 1] per line and fail-softs to `DEFAULT_ML_BLEND_WEIGHT` = 0.65. Lines not refit keep their deployed value. Does not exist until the first gate pass. |
+| `data/models/ou_blend_weights.json` | `component_ledger.refit_ou_blend` (gate-pass only) | `{"weights": {"2.5": w_ml, "1.5": w_ml}, "fitted_at", "lines": {per-line fit report}, "provenance"}` — the ML share of the served O/U probability per bet line. `over_under_model.load_blend_weights` validates [0, 1] per line and fail-softs to `DEFAULT_ML_BLEND_WEIGHT` = 1.0. Lines not refit keep their deployed value. Does not exist until the first gate pass. |
 | `data/models/universal/feature_quantiles.json` | `MLClassifier._get_train_quantiles` | Per-feature training [q0.005, q0.995] bands for the serving-drift tripwire; keyed on `features.parquet` `source_mtime` (rebuilds when the source moves, never trusts its own mtime). |
 
 ---

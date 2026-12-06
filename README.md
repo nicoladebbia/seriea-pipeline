@@ -43,7 +43,6 @@ ml/
   feature_selection recency-weighted walk-forward importance (odds excluded)
   ensemble.py       XGBoost + LightGBM + CatBoost ─► scipy-optimized blend ─► single calibrator
   calibration.py    isotonic vs temperature, auto-pick by ECE
-  correction_layer  static (logistic on OOF) + rolling (EMA) bias correction
         ▼
 scripts/prediction · scripts/betting · web/  (Flask dashboard)   ── value-bet / Kelly signals
         ▼
@@ -76,7 +75,7 @@ The bug this avoids (documented in `ml/ensemble.py`): isotonic regression applie
 
 - **Domain-aware, leakage-aware imputation** (`ml/data.py:_smart_impute`). NaNs are filled by *feature category*, not a global mean: H2H gets uninformative priors (`1/3` win rate, `0` counts), Elo forward-fills within team then falls back to the 1500 league mean, rolling stats get `0.0` (season start = no history), referee/market features get per-season medians. Critically, **all medians are computed on the training rows only** via a `fit_mask` — imputing with test-set statistics is itself a leak, and this is the line most pipelines get wrong.
 
-- **Two-stage bias correction** (`ml/correction_layer.py`). A `StaticCorrector` (logistic regression on 6,500+ OOF predictions + match context) learns *persistent* biases like "underconfident above 60%"; a `RollingCorrector` (EMA of recent errors bucketed by predicted-class × confidence band) adapts week-to-week after settlement. The static layer is trained on the *pre-calibration* OOF probabilities to avoid double-calibrating.
+- **Class bias, measured walk-forward** (`ml/calibration.py`). The 1X2 model is served through one constant on the draw's and the away win's log-probability, fitted on earlier folds only. The trainer re-measures it at every retrain, and the engine serves the raw model when the correction does not clear its gate.
 
 - **Auto-selected calibration** (`ml/calibration.py`). Isotonic regression and single-parameter temperature scaling are both fit, and whichever yields lower ECE on a **chronological** held-out split wins — with a `MIN_CALIBRATION_SAMPLES = 200` guard that falls back to identity rather than calibrate on noise.
 

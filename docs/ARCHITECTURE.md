@@ -45,13 +45,11 @@ FBref HTML ──> Parser ──> Parquet Tables ──> Feature Build (36 steps
     ▼                   ▼                   ▼
  Market Data        Ensemble           Betting Models
  ───────────     ──────────────       ──────────────
- odds_fetcher    6-method blend:      over_under_model
- odds_tracker    - factor (0.035)     handicap_model
- bookmaker_      - xG (0.124)         cards_model
-   analysis      - ML (0.605)         btts_corners_model
- market_intel    - player_xg (0.032)  extended_markets
-                 - deep (0.00)
-                 - market (0.205)
+ odds_fetcher    served 1X2:          over_under_model
+ odds_tracker    gated model alone;   handicap_model
+ bookmaker_      xG, line-up xG and   cards_model
+   analysis      price graded beside  btts_corners_model
+ market_intel    it                   extended_markets
     │                   │                   │
     └───────────────────┼───────────────────┘
                         ▼
@@ -72,7 +70,6 @@ FBref HTML ──> Parser ──> Parquet Tables ──> Feature Build (36 steps
 | Module | Source | Data |
 |--------|--------|------|
 | `fixtures.py` | FBref | Season fixture lists |
-| `match_reports.py` | FBref | Match report HTML pages |
 | `odds.py` | football-data.co.uk | Historical betting odds |
 | `weather.py` | Open-Meteo API | Temperature, precipitation, wind |
 | `referee.py` | worldfootball.net | Referee assignments |
@@ -82,34 +79,13 @@ FBref HTML ──> Parser ──> Parquet Tables ──> Feature Build (36 steps
 
 All scrapers write raw data to `data/raw/` or directly to JSON in `data/upcoming/`. Rate limiting is configured globally in `config/settings.py` (12s delay for backfill, 6s normal).
 
-### Parsing (`parser/`)
+### Parsing
 
-`match_page.py` converts raw FBref HTML into structured Parquet tables:
-- `matches.parquet` - Match metadata (date, teams, score, venue)
-- `player_stats.parquet` - Per-player performance stats
-- `goalkeeper_stats.parquet` - GK-specific metrics
-- `shots.parquet` - Shot-level data (xG per shot)
-- `lineups.parquet` - Starting XI and substitutions
-- `events.parquet` - Goals, cards, substitutions with timestamps
+`scripts/data/build_espn_record.py` parses the archived ESPN JSON (`scraper/espn_archive.py`) into the match, line-up, player-stat, team-stat, incident and shot tables; `DATA_CATALOG.md` lists them and their paths. `parser/match_page.py`, which parsed FBref HTML, is deleted.
 
 ### Feature Engineering (`features/build.py`)
 
-The 36-step pipeline is orchestrated by `build_features()`:
-
-**Steps 1-8: Team-Level Features**
-- Match log construction, rolling averages (3/5/10 game windows), home/away splits, xG trend analysis, team strength ratings, rest days, momentum scoring, derived ratios
-
-**Steps 9-20: Match-Level Features**
-- H2H records, Elo ratings, player impact scores, referee tendencies, team aggregates, GK quality (PSxG), shot quality metrics, advanced player ratios, Understat xG, FBref advanced stats
-
-**Steps 21-26: Contextual Features**
-- League position, manager tenure/changes (with H2H), fixture congestion, suspension risk, formation analysis, match-level derived features
-
-**Steps 27-31: External Data**
-- League draw tendency, venue capacity effects, weather impact, historical betting odds, market intelligence signals
-
-**Steps 32-36: Advanced Features**
-- Injury impact (positional weighting), PPDA/pressing intensity, manager head-to-head, transfer window impact, interaction features (16 cross-signal terms)
+The feature pipeline is orchestrated by `build_features()`; `DATA_CATALOG.md` section 2 lists its steps and the columns each writes.
 
 **Column Cleanup**: Drops constant/all-NaN columns, validates dtype consistency. Output: `features.parquet` (7,829 rows x 863 columns, 449 ML-safe).
 
@@ -187,23 +163,15 @@ The scripts directory is organized into 7 thematic sub-directories:
 |---------------|-------|---------|
 | `prediction/` | 13 | Ensemble engine, unified predictor, form/weather/referee calculators |
 | `betting/` | 10 | Bet journal, CLV tracking, Italian market standards, parlays |
-| `data/` | 15 | Odds/results fetching, FBref/Sofascore/Understat scrapers |
+| `data/` | 15 | Odds/results fetching, the ESPN match record, the live monitor |
 | `models/` | 20 | Model training, tuning, optimization, specialized models (O/U, handicap) |
 | `analysis/` | 15 | Backtesting, calibration diagnostics, performance tracking |
 | `pipeline/` | 7 | `run_full_pipeline` orchestrator, scheduler, monitoring |
 | `utils/` | 5 | Error handling, logging config, alerts, match timing |
-| `legacy/` | 46 | Deprecated/superseded scripts (kept for reference) |
 
 ### Ensemble Prediction Engine (`scripts/prediction/ensemble_prediction_engine.py`)
 
-The production prediction engine (~1,700 lines) combines 6 methods:
-
-1. **Factor-Based** (0.035): 21-season validated factors (form, venue size, Elo gap, referee bias)
-2. **xG Poisson** (0.124): Predicts home/away xG, converts via Poisson distribution
-3. **ML Classifier** (0.605): CatBoost gradient boosting on feature table — dominant signal
-4. **Player xG** (0.032): Per-player expected goals aggregation
-5. **Deep Learning** (0.00): Disabled — LSTM/Transformer loaded but zero-weighted
-6. **Market-Based** (0.205): Sharp bookmaker consensus (Pinnacle, Betfair Exchange, Matchbook)
+The production prediction engine serves the 1X2 from one model: the gated no-odds CatBoost (`catboost_no_odds.cbm`, weight 1.0 in `ENSEMBLE_WEIGHTS`), through the class bias its walk-forward measured. Three more legs are computed beside it and graded by `scripts/prediction/component_ledger.py`: the xG Poisson, the line-up xG and the de-vigged market price. A leg gets a share only from that ledger's refit (`MIX_LEGS`, paired z >= 2.5); the price never does.
 
 Nothing moves the probabilities after calibration. Until 2026-12-05
 `scripts/prediction/intelligence_integrator.py` shifted the 1X2 by up to 15 points on sentiment, a typed "squad

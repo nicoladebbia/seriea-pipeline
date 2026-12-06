@@ -8,7 +8,7 @@
 - **321 code files** audited (~173K LOC). DATA excluded (4.4 GB, see DATA_CATALOG.md).
 - **Liveness:** 203 live (reachable from a launchd/cli entry point) · 35 one-shot scripts (kept by rule) · 31 tests · 51 flagged dead → **12 confirmed garbage** (see CLEANUP_PLAN.md).
 - **Quality:** A=147 · B=144 · C=6 · D=5 · F=19.
-- **Recount 2026-12-05:** 294 code entries and 19 test entries below; every section heading's file count is recomputed from its entries. The liveness and quality tallies above are from the June audit and were not recounted. Entries written in December carry their own liveness emoji and grade. Where an entry says `candidate for deletion`, nothing was deleted: it is a finding, not an action.
+- **Recount 2026-12-05:** 284 code entries and 19 test entries below; every section heading's file count is recomputed from its entries. The liveness and quality tallies above are from the June audit and were not recounted. Entries written in December carry their own liveness emoji and grade. Where an entry says `candidate for deletion`, nothing was deleted: it is a finding, not an action.
 
 ## Entry points — what actually runs the system
 17 launchd jobs, vendored as templates in `config/launchd/` and installed by
@@ -299,7 +299,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 
 
-### `scraper/` — 24 files
+### `scraper/` — 22 files
 
 #### ⚫ `scraper/__init__.py` — grade F · **delete**
 - **Does:** Empty module initialization file.
@@ -478,7 +478,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** 49 LOC with clear type hints. Handles missing table gracefully. Normalizes team names for cross-team identification (line 45). Adds context columns (match_id, is_home_team_shot). Clean lambda expression for normalization.
 
 
-### `features/` — 39 files
+### `features/` — 36 files
 
 #### 🟢 `features/__init__.py` — grade A · keep
 - **Does:** Empty package marker for the features module.
@@ -663,7 +663,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imports: config/settings.py. Imported by: features/build.py.
 - **Quality signals:** xG trend detection; uses config.
 
-### `ml/` — 17 files
+### `ml/` — 16 files
 
 #### 🟢 `ml/__init__.py` — grade A · keep
 - **Does:** Empty module initializer (no content, single blank line)
@@ -679,11 +679,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Centralized configuration constants and dataclass definitions for the entire ML pipeline: label mappings, hyperparameters, feature selection thresholds, and model type definitions
 - **Talks to:** Imported by: cli.py, ml/calibration.py, ml/data.py, ml/ensemble.py, ml/evaluation.py, ml/feature_selection.py, ml/models.py, ml/persistence.py, ml/training.py, ml/tuning.py, scripts/analysis/backtest_net_squad_delta.py, scripts/analysis/high_confidence_analyzer.py, scripts/models/optimize_unified.py, scripts/models/retrain_no_odds_catboost.py, scripts/models/train_league.py, scripts/models/train_no_odds.py, scripts/models/train_over_under.py, scripts/models/train_unified.py. No imports of other ml/ modules — purely definitional.
 - **Quality signals:** Well-organized: LABEL_MAP, RESULT_COL, MODEL_TYPES as module-level constants; ModelConfig/ValidationConfig/etc. as @dataclass with detailed docstrings. drop_meta() utility function. ODDS_COLUMN_PATTERNS list with 16 odds feature categories. Comprehensive comments explaining rationale (e.g., ODDS_META_KEEP section). Type hints on all dataclass fields. ~180 lines, no dead code.
-
-#### 🟢 `ml/correction_layer.py` — grade A · keep
-- **Does:** Post-ensemble probability calibration via two mechanisms: StaticCorrector (logistic regression on OOF predictions with context features) and RollingCorrector (EMA of prediction errors bucketed by confidence band). Unified CorrectionLayer orchestrates both.
-- **Talks to:** IMPORTED BY ml/training.py, scripts/betting/auto_settle.py, scripts/pipeline/scheduler.py, scripts/prediction/ensemble_prediction_engine.py. IMPORTS config/settings.py. Core classes: StaticCorrector, RollingCorrector, CorrectionLayer. Ledger functions: append_to_ledger(), read_ledger().
-- **Quality signals:** Sophisticated dual-mechanism design: StaticCorrector uses sklearn.linear_model.LogisticRegression with inner CV for C selection; RollingCorrector tracks EMA per bucket (predicted_class × confidence_band); CorrectionLayer unifies both with save/load/correct APIs. Extensive docstrings; proper handling of leakage (walk-forward CV), edge cases (missing context, NaN), and graceful fallbacks (passthrough if model fails). ~775 lines with detailed comments on design rationale.
 
 #### 🟢 `ml/data.py` — grade A · keep
 - **Does:** Data loading and time-series splitting: DataLoader class encapsulates parquet reading with smart imputation (feature-type-specific strategies), TimeSeriesSplitter provides walk-forward splits with optional purge for lookahead bias
@@ -732,8 +727,8 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `ml/training.py` — grade A · keep
 - **Does:** Main training orchestration: train_universal() and train_rich() train models on different feature sets; walk_forward_validate() runs cross-validation; train_optimized() applies hyperparameter tuning; _strip_meta() removes metadata columns for feeding to models
-- **Talks to:** IMPORTED BY cli.py, scripts/models/retrain_no_odds_catboost.py, scripts/models/train_league.py, scripts/models/train_no_odds.py, scripts/models/train_unified.py, scripts/pipeline/weekly_retrain.py. IMPORTS ml/config.py, ml/correction_layer.py, ml/data.py, ml/ensemble.py, ml/evaluation.py, ml/feature_selection.py, ml/models.py, ml/persistence.py, ml/tuning.py, config/settings.py, storage/paths.py. Functions: _strip_meta(), walk_forward_validate(), train_universal(), train_rich(), train_optimized().
-- **Quality signals:** High-level orchestration of entire training pipeline: train_universal()/train_rich() call walk_forward_validate(), ensemble.build_fold_models(), calibration.fit_calibrator(), correction_layer.train_static(), persistence.save_model(). walk_forward_validate() uses DataLoader.TimeSeriesSplitter for proper time-series CV. _strip_meta() removes season/_match_date/_league before feeding to models. Extensive logging. ~300 lines.
+- **Talks to:** IMPORTED BY cli.py, scripts/models/retrain_no_odds_catboost.py, scripts/models/train_league.py, scripts/models/train_no_odds.py, scripts/models/train_unified.py, scripts/pipeline/weekly_retrain.py. IMPORTS ml/config.py, ml/data.py, ml/ensemble.py, ml/evaluation.py, ml/feature_selection.py, ml/models.py, ml/persistence.py, ml/tuning.py, config/settings.py, storage/paths.py. Functions: _strip_meta(), walk_forward_validate(), train_universal(), train_rich(), train_optimized().
+- **Quality signals:** High-level orchestration of entire training pipeline: train_universal()/train_rich() call walk_forward_validate(), ensemble.build_fold_models(), calibration.fit_calibrator(), persistence.save_model(). walk_forward_validate() uses DataLoader.TimeSeriesSplitter for proper time-series CV. _strip_meta() removes season/_match_date/_league before feeding to models. Extensive logging. ~300 lines.
 
 #### 🟢 `ml/tuning.py` — grade A · keep
 - **Does:** Hyperparameter tuning via Optuna: tune_model() runs Bayesian optimization with walk-forward validation; _xgb_search_space(), _lgb_search_space(), _cb_search_space() define search spaces per library; _fit_with_early_stopping() wraps model training with early stopping; _walk_forward_score() computes validation log-loss
@@ -935,7 +930,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/pipeline/scheduler.py` — grade A · keep
 - **Does:** Automated betting pipeline scheduler with match-day detection, adaptive scheduling, and retry logic. Runs pipeline at fixed times daily + match-day-adaptive times with APScheduler or simple cron.
-- **Talks to:** Imported by: scripts/betting/odds_edge_monitor.py, scripts/data/live_monitor.py (and tests); run by launchd as `scheduler.py <stage>`. Imports: config/leagues.py (ACTIVE_LEAGUES), config/settings.py (DAILY_RUN_HOURS, DATA_DIR, PROJECT_ROOT, atomic_write_json, ...), config/team_names.py (normalize_team), ml/correction_layer.py (CorrectionLayer, read_ledger), scripts/analysis/clv_analysis.py (analyze_trends), scripts/betting/auto_settle.py (run), scripts/betting/bankroll_loader.py (get_effective_bankroll), scripts/betting/bet_journal.py (get_journal_stats, get_pending_bets, sweep_unverified_fills), scripts/betting/clv_capture.py (capture_clv), scripts/betting/player_prop_odds.py (fetch_player_prop_odds), scripts/betting/prop_tracker.py (settle_props), scripts/betting/risk_controls.py (check_risk_gates), scripts/data/fetch_upcoming_matches.py (get_upcoming_matches, save_upcoming_matches), scripts/data/matchday_updater.py (run_matchday_update), scripts/data/odds_fetcher.py (buys_prices_for, check_budget_pacing, discover_kickoffs_via_events, fetch_pick_markets, ...), scripts/fantacalcio/lineup_check.py (run_official_lineup_check, run_scorer_props_check, run_screenshot_reminder), scripts/models/train_over_under.py (train_over_under), scripts/pipeline/health_check.py (print_health_check, run_health_check), scripts/pipeline/notify.py (notify, notify_clv_degradation, notify_day_wrap, notify_fill_nudge, ...), scripts/pipeline/run_full_pipeline.py (_t30_state, run_incremental), scripts/prediction/component_ledger.py, scripts/utils/match_timing.py (_entry_kickoff, _load_sofascore_fixtures, now_local, now_utc, ...), storage/paths.py (features_path). Central orchestrator.
+- **Talks to:** Imported by: scripts/betting/odds_edge_monitor.py, scripts/data/live_monitor.py (and tests); run by launchd as `scheduler.py <stage>`. Imports: config/leagues.py (ACTIVE_LEAGUES), config/settings.py (DAILY_RUN_HOURS, DATA_DIR, PROJECT_ROOT, atomic_write_json, ...), config/team_names.py (normalize_team), scripts/analysis/clv_analysis.py (analyze_trends), scripts/betting/auto_settle.py (run), scripts/betting/bankroll_loader.py (get_effective_bankroll), scripts/betting/bet_journal.py (get_journal_stats, get_pending_bets, sweep_unverified_fills), scripts/betting/clv_capture.py (capture_clv), scripts/betting/player_prop_odds.py (fetch_player_prop_odds), scripts/betting/prop_tracker.py (settle_props), scripts/betting/risk_controls.py (check_risk_gates), scripts/data/fetch_upcoming_matches.py (get_upcoming_matches, save_upcoming_matches), scripts/data/matchday_updater.py (run_matchday_update), scripts/data/odds_fetcher.py (buys_prices_for, check_budget_pacing, discover_kickoffs_via_events, fetch_pick_markets, ...), scripts/fantacalcio/lineup_check.py (run_official_lineup_check, run_scorer_props_check, run_screenshot_reminder), scripts/models/train_over_under.py (train_over_under), scripts/pipeline/health_check.py (print_health_check, run_health_check), scripts/pipeline/notify.py (notify, notify_clv_degradation, notify_day_wrap, notify_fill_nudge, ...), scripts/pipeline/run_full_pipeline.py (_t30_state, run_incremental), scripts/prediction/component_ledger.py, scripts/utils/match_timing.py (_entry_kickoff, _load_sofascore_fixtures, now_local, now_utc, ...), storage/paths.py (features_path). Central orchestrator.
 - **Quality signals:** ~800 LOC with sophisticated scheduling: SCHEDULE_CONFIG dict (daily + match-day runs), get_upcoming_matches, match-day detection, pre-kickoff state tracking, log rotation, retry logic (MAX_RETRIES), launchd integration (rotate_launchd_logs). run_daemon function supports --once and daemon modes. Well-designed state management (PRE_KICKOFF_STATE_FILE).
 
 #### 🟢 `scripts/pipeline/telegram_bot.py` — grade A · keep
@@ -948,7 +943,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imported by: cli.py. Imports: config/leagues.py, config/settings.py, features/build.py, ml/{data,ensemble,training}.py, scripts/models/train_over_under.py, scripts/pipeline/notify.py, storage/paths.py. Entry point for model lifecycle management.
 - **Quality signals:** ~400 LOC with sophisticated retraining workflow: matchweek detection (MATCHES_PER_MATCHWEEK=10), quick (~15-20 min) vs full (~2-3 hours) modes, walk-forward CV validation, model archiving, performance comparison, dry-run support, metrics history tracking (METRICS_HISTORY JSONL), safety checks. Good documentation of modes and safety.
 
-### `scripts/models/` — 24 files
+### `scripts/models/` — 22 files
 
 #### 🟢 `scripts/models/__init__.py` — grade A · keep
 - **Does:** Module initialization that provides a shared load_predictions() helper to load match predictions from JSON files in data/upcoming.
@@ -1006,7 +1001,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 #### 🟢 `scripts/models/over_under_model.py` — grade A · keep
 - **Does:** Predicts goal totals using team attack/defense strength modifiers and Poisson distribution, with optional blending from ML over/under classifier and lineup xG adjustments.
 - **Talks to:** Imported by: run_full_pipeline.py (live). Imports: config.settings, ml.poisson, scripts.models (load_predictions).
-- **Quality signals:** 845 lines, 2 dataclasses, 23 team strength entries with attack/defense mods, blending logic for ML O/U classifier (65% ML, 35% Poisson), lineup-aware xG blending (40% confirmed, 15% predicted), factor-based adjustments for 16 different contexts, handles non-standard goal lines via interpolation, generates goal_predictions.json and over_under_bets.json.
+- **Quality signals:** 845 lines, 2 dataclasses, 23 team strength entries with attack/defense mods, blending logic for ML O/U classifier (`DEFAULT_ML_BLEND_WEIGHT` = 1.0 since 2026-12-04: the served probability is the model's, the Poisson leg is kept and graded), lineup-aware xG blending (40% confirmed, 15% predicted), factor-based adjustments for 16 different contexts, handles non-standard goal lines via interpolation, generates goal_predictions.json and over_under_bets.json.
 
 #### ⚫ `scripts/models/predict_walkforward_markets.py` — grade F · **delete**
 - **Does:** Walk-forward market predictions.
@@ -1093,7 +1088,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** no tests. The matches table has no `home_shots_total` column, so `shot_markets` serves shots on target only and the total-shots market and its base rate drop out silently (a missing column is skipped). `ref_card_avg` and `team_card_rate` duplicate the generic `ref_stat_avg` and `team_stat_rate`. The mode per stat comes from the 2026-06-03 backtest in the config; the module itself says the shot markets are display only.
 
 #### 🟢 `scripts/prediction/component_ledger.py` — grade A · keep
-- **Does:** Per-component prediction ledger. `snapshot` upserts the per-component 1X2 probabilities (ml, market, xg, player_xg, factor) from `predictions.json` and the O/U 1.5 / 2.5 legs (ML, Poisson, served) from `goal_predictions.json` until each kickoff, then freezes the row; `settle` grades them against `matches.parquet`; `rot_alarm` / `drift_alarm` notify; `refit_weights` and `refit_ou_blend` write `data/models/ensemble_weights.json` and `ou_blend_weights.json` only when a refit beats the weights in use on a time-ordered holdout by a paired z of `REFIT_Z`. `run()` does all of it.
+- **Does:** Per-component prediction ledger. `snapshot` upserts the per-component 1X2 probabilities (ml, market, xg, player_xg) from `predictions.json` and the O/U 1.5 / 2.5 legs (ML, Poisson, served) from `goal_predictions.json` until each kickoff, then freezes the row; `settle` grades them against `matches.parquet`; `rot_alarm` / `drift_alarm` notify; `refit_weights` and `refit_ou_blend` write `data/models/ensemble_weights.json` and `ou_blend_weights.json` only when a refit beats the weights in use on a time-ordered holdout by a paired z of `REFIT_Z`. `run()` does all of it.
 - **Talks to:** imports `config/settings.py` (`atomic_write_json`), `config/team_names.py` (`normalize_team`), `scripts/pipeline/notify.py` (`notify`, lazy), `scripts/utils/match_timing.py` (`_sofascore_fixture_files`, for kickoff times). imported_by: `scripts/pipeline/scheduler.py` (`snapshot` in `run_pre_kickoff_monitor`, `run` in `run_settle` and `run_once`). The override files are read by `scripts/prediction/ensemble_prediction_engine.py` and `scripts/models/over_under_model.py`.
 - **Liveness / State:** live via the pre-kickoff-monitor, settlement and morning / evening jobs (all `scheduler.py`), each call fail-soft. `python -m scripts.prediction.component_ledger` prints `run()` and `summary()`. State: `data/predictions/component_ledger.json` (atomic write) and the two override files.
 - **To change which components are graded, edit `CORE` and `OU_LINES` here.** When a refit deploys is `REFIT_N` / `REFIT_Z`; the ML share default is held equal to `DEFAULT_ML_BLEND_WEIGHT` in `scripts/models/over_under_model.py` by a test.
@@ -1111,7 +1106,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/prediction/ensemble_prediction_engine.py` — grade A · keep
 - **Does:** One row per upcoming fixture. The served 1X2 is the no-odds CatBoost the release gate scores, through the class bias its walk-forward measured (`ENSEMBLE_WEIGHTS` = the model alone since 2026-12-05; `one_x_two_source` says `model` or `stand_in`; the 1X2 model is `catboost_no_odds.cbm` or nothing, never an older ungated file; `pick_of` is the pick). The xG models' Poisson, the line-up xG leg, the de-vigged price and the O/U models' P(over) are computed beside it (`component_predictions`) and graded by `component_ledger.py`; a leg gets a share only from that ledger's refit (`data/models/ensemble_weights.json`), the price never. To change what is served: `EnsemblePredictor._mix_weights` (the shares) and `_combine_predictions`.
-- **Talks to:** imports: config/leagues.py, config/settings.py, features (build, enhanced_momentum, formation_analysis, market_intelligence, player_xg_model, sentiment_analysis, venue), ml (calibration, correction_layer, data, ensemble), scraper/injuries.py, scripts/data/odds_fetcher.py, scripts/prediction/current_form_calculator.py, predict_unified.py (`load_upcoming_matches`, `identify_all_factors`: labels), referee_integration.py, weather_integration.py, scripts/utils/match_timing.py. Imported by: run_full_pipeline.py, weekly_retrain.py, predict_league.py, health_check.py, component_ledger.py, betting_unified.py, features/build.py, ml/correction_layer.py, model_challenger.py, ml_market_predictions.py, comprehensive_markets.py, calibration_analysis.py, backtest_unified.py
+- **Talks to:** imports: config/leagues.py, config/settings.py, features (build, enhanced_momentum, formation_analysis, market_intelligence, player_xg_model, sentiment_analysis, venue), ml (calibration, data, ensemble), scraper/injuries.py, scripts/data/odds_fetcher.py, scripts/prediction/current_form_calculator.py, predict_unified.py (`load_upcoming_matches`, `identify_all_factors`: labels), referee_integration.py, weather_integration.py, scripts/utils/match_timing.py. Imported by: run_full_pipeline.py, weekly_retrain.py, predict_league.py, health_check.py, component_ledger.py, betting_unified.py, features/build.py, model_challenger.py, ml_market_predictions.py, comprehensive_markets.py, calibration_analysis.py, backtest_unified.py
 - **Quality signals:** 4,400 lines; classes XGPredictor, MLClassifier, PlayerXGPredictor, _PipelineRow, FeatureBuilder, OverUnderPredictor, EnsemblePredictor. Tests: test_served_1x2.py (what is served), test_ensemble_predictions.py, test_upcoming_feature_rows.py, test_served_inputs.py, test_class_bias.py.
 
 #### 🟢 `scripts/prediction/generate_epl_supplementary.py` — grade B · keep
@@ -1193,7 +1188,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** imports: config/settings.py. Imported by: scripts/prediction/ensemble_prediction_engine.py, scripts/prediction/generate_epl_supplementary.py, tests/test_edge_cases.py, tests/test_feature_impact.py
 - **Quality signals:** 100+ lines with STADIUM_COORDS hardcoded for 50+ teams (Serie A + EPL). 4 public functions: get_weather_forecast, classify_weather, get_weather_impact, fetch_all_match_weather. Open-Meteo API call with fallback to historical patterns. Weather impact quantified (rain +0.20 goals, wind -0.22 goals, rain +3.2% home win, cold +5% cards). Type hints present. Missing: validation of Open-Meteo API reliability, caching strategy.
 
-### `scripts/betting/` — 28 files
+### `scripts/betting/` — 27 files
 
 #### 🟢 `scripts/betting/__init__.py` — grade A · keep
 - **Does:** Package marker with module docstring documenting betting systems, staking, market analysis, and bet journals.
@@ -1232,7 +1227,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** `tests/test_betfair_to_comparison.py` (event split, runner classification, incomplete markets, duplicate keys). Atomic write; a market it cannot read is skipped with a warning, never written half. The team-name join against real Betfair strings is its stated risk (the docstring says unverified until `--probe` passes); the feed has run live since, but no `comparison_odds.json` is on disk to show the join held.
 
 #### 🟢 `scripts/betting/market_promotion.py` — grade A · keep (added 2026-09-05)
-- **What:** the gate by which a PAPER market (player props, first-half angles, exact score…) earns REAL stakes: `evaluate_promotions()` rewrites `data/betting/market_promotion.json` after every `settle_picks` (bar: ≥50 settled, ROI>0, z≥1, CLV>0 when ≥20 closing prices; demotion at 30 real bets < −10%); `journal_promoted()` mirrors a promoted LEAN into the real `bet_journal` (Kelly×0.5, cap 1.5%, `pipeline_status: pick:promoted`, `extra.picks_ref`); `settle_linked()` settles it with the paper entry; `record_card()` renders `/record` and the Monday digest section.
+- **What:** the gate by which a PAPER market (player props, first-half angles, exact score…) earns REAL stakes: `evaluate_promotions()` rewrites `data/betting/market_promotion.json` after every `settle_picks` (bar: ≥50 settled, ROI>0, z≥2.5, CLV>0 when ≥20 closing prices; demotion at 30 real bets < −10%); `journal_promoted()` mirrors a promoted LEAN into the real `bet_journal` (Kelly×0.5, cap 1.5%, `pipeline_status: pick:promoted`, `extra.picks_ref`); `settle_linked()` settles it with the paper entry; `record_card()` renders `/record` and the Monday digest section.
 - **Talks to:** Imports: bet_journal.py, betting_unified.py (Kelly), bankroll_loader.py, picks.py (journal path); Imported by: picks.py (`_mirror_if_promoted`, `settle_picks`), telegram_bot.py (`/record`), notify.py (digest). `results_fetcher.settle_bets` skips `picks_ref` entries so its full-time grader never sees a prop.
 - **To change the bar:** `PROMOTION_BAR` / `DEMOTION_BAR` here, nowhere else. Never hand-edit the state file.
 
@@ -1244,7 +1239,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 #### 🟢 `scripts/betting/betting_unified.py` — grade A · keep
 - **Does:** Main unified betting engine: generates bets by blending multiple prediction sources (models, market wisdom), sizes stakes via Kelly fraction, applies bankroll/risk controls, and outputs bet slips.
 - **Talks to:** Imports: config/{leagues, settings}, scripts/betting/{bankroll_loader, bet_journal, clv_tracker, entry_timer, risk_controls}, scripts/pipeline/notify; Imported by: backtest_multimarket, odds_edge_monitor, parlay_generator, run_full_pipeline, tests/test_integration
-- **Quality signals:** 3553 LOC; comprehensive classes (BettingConfig, ValueBet, BetSlip, AccumulatorBet, UnifiedBettingEngine); type-hinted throughout; extensive value calculation logic; Kelly sizing; confidence-based filtering; integrates both draw-based and multi-market strategies
+- **Quality signals:** ~4,000 LOC; classes BettingConfig (`market_rules`, `band_of`: the one reader of a market's edge band), ValueBet, BetSlip, AccumulatorBet, UnifiedBettingEngine; type-hinted; one enabled market (O/U Over 1.5 / 2.5), a bet judged against its band and the price checks only (the typed situational / day / odds-zone rules were deleted 2026-12-05)
 
 #### 🟢 `scripts/betting/clv_capture.py` — grade B · keep
 - **Does:** Post-placement CLV capture: reads cached odds snapshots after bets are placed, matches bets to closing odds, computes CLV (closing odds vs placement odds), and records to history.
@@ -1500,7 +1495,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imports: ml/walkforward_core (WalkForwardConfig, run_walkforward), ml/feature_selection (exclude_odds), scripts/models/train_walkforward (LEAKY_COLUMNS, META_COLUMNS). Reads features_serie_a; compares against data/models/walkforward/run_summary_5season_seed43.json.
 - **Quality signals:** 124 LOC, focused validation script. Type hints present. Clear helpers: build_1x2_target, select_features. Single-fold fast validation (2024-2025 only). Hardcoded baseline path and acceptance threshold (0.5pp). Proper logging. Exit codes: 0=pass, 1=error.
 
-### `scripts/utils/` — 13 files
+### `scripts/utils/` — 12 files
 
 #### ⚫ `scripts/utils/__init__.py` — grade A · keep
 - **Does:** Empty package marker for the scripts.utils module.
