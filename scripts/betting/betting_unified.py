@@ -8,7 +8,6 @@ Merges ALL betting engines into a single, authoritative script:
   - ultimate_betting_system.py  (sharp odds, Kelly, intelligence, Monte Carlo)
   - deep_betting_engine.py      (Poisson score matrix + isotonic calibration)
   - live_betting.py             (in-play probability adjustments)
-  - bankroll_manager.py         (bankroll tracking + flat/Kelly staking)
 
 Architecture:
   1. DATA LAYER      — Load predictions, goal rows, odds (40+ bookmakers)
@@ -311,32 +310,6 @@ class BettingConfig:
                     log.error("Bankroll-failure alert could not be sent: %s", notify_err)
                 raise RuntimeError(f"Cannot load bankroll: {e}") from e
         return cfg
-
-
-# -- Stake allocation by value tier (from advanced_betting_engine) --
-STAKE_ALLOCATION = {
-    "strong":   0.03,   # 3% of bankroll
-    "moderate": 0.02,   # 2%
-    "minimum":  0.01,   # 1%
-}
-
-# -- Flat stakes by confidence (from bankroll_manager) --
-FLAT_STAKES = {
-    "VERY_HIGH":   0.03,
-    "HIGH":        0.02,
-    "MEDIUM_HIGH": 0.015,
-    "MEDIUM":      0.01,
-    "LOW":         0.005,
-}
-
-# -- Confidence ranking (from betting_engine) --
-CONFIDENCE_RANK = {
-    "VERY_HIGH": 5, "VERY HIGH": 5,
-    "HIGH": 4,
-    "MEDIUM_HIGH": 3, "MEDIUM-HIGH": 3, "MEDIUM HIGH": 3,
-    "MEDIUM": 2,
-    "LOW": 1,
-}
 
 
 # =============================================================================

@@ -254,7 +254,7 @@ def test_the_scanner_sees_each_kind_of_work_literal_and_ignores_lookups():
 def test_no_module_names_another_league_as_work_to_do():
     assert OTHER_LEAGUES >= {EPL}
     files = _code_files()
-    assert len(files) > 200, "the scan is not looking at the code base"
+    assert len(files) > 150, "the scan is not looking at the code base"
     found = {}
     for path in files:
         rel = path.relative_to(ROOT).as_posix()
@@ -292,18 +292,11 @@ class _Worked(BaseException):
 
 
 def _epl_only_entry_points():
-    from scripts.data import scrape_epl_match_reports
     from scripts.models import train_epl
     from scripts.prediction import generate_epl_supplementary
 
     return {
         "train_epl": (train_epl, train_epl.main, ["train_epl"], ["train_league_model", "dry_run"]),
-        "scrape_epl_match_reports": (
-            scrape_epl_match_reports,
-            scrape_epl_match_reports.main,
-            ["scrape_epl_match_reports", "--season", "current"],
-            ["extract_match_urls", "download_match_reports", "parse_all_epl_seasons"],
-        ),
         "generate_epl_supplementary": (
             generate_epl_supplementary,
             generate_epl_supplementary.generate_all_epl_supplementary,
@@ -317,9 +310,7 @@ def _epl_only_entry_points():
     }
 
 
-@pytest.mark.parametrize(
-    "name", ["train_epl", "scrape_epl_match_reports", "generate_epl_supplementary"]
-)
+@pytest.mark.parametrize("name", ["train_epl", "generate_epl_supplementary"])
 def test_an_epl_only_job_is_a_no_op_while_the_league_is_inactive(name, monkeypatch, tmp_path, caplog):
     module, entry, argv, work = _epl_only_entry_points()[name]
     reached: list[str] = []
@@ -409,23 +400,6 @@ def test_the_espn_live_lookup_searches_active_scoreboards_only(monkeypatch):
     with active_leagues(*BOTH):
         le.fetch_live_data_for_match("Roma", "Lazio")
     assert boards[1:] == [le.LEAGUE_SLUGS["serie_a"], le.LEAGUE_SLUGS[EPL]]
-
-
-def test_the_walk_forward_trainer_trains_active_leagues_only_under_all(monkeypatch, tmp_path, capsys):
-    """``--all`` meant every league the trainer has a feature file for."""
-    from scripts.models import train_walkforward as tw
-
-    trained: list[str] = []
-    monkeypatch.setattr(tw, "walkforward_train_market", lambda lg, _mk, *_a, **_k: trained.append(lg) or {})
-    monkeypatch.setattr(tw, "OUTPUT_ROOT", tmp_path)
-    monkeypatch.setattr("sys.argv", ["train_walkforward", "--all"])
-    assert tw.main() == 0
-    assert set(trained) == {"serie_a"} and len(trained) == len(tw.MARKETS)
-    trained.clear()
-    with active_leagues(*BOTH):
-        assert tw.main() == 0
-    assert set(trained) == set(BOTH)
-    capsys.readouterr()
 
 
 def test_the_incident_scraper_does_not_queue_a_leftover_epl_parquet(monkeypatch, tmp_path):

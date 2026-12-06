@@ -8,7 +8,7 @@
 - **321 code files** audited (~173K LOC). DATA excluded (4.4 GB, see DATA_CATALOG.md).
 - **Liveness:** 203 live (reachable from a launchd/cli entry point) · 35 one-shot scripts (kept by rule) · 31 tests · 51 flagged dead → **12 confirmed garbage** (see CLEANUP_PLAN.md).
 - **Quality:** A=147 · B=144 · C=6 · D=5 · F=19.
-- **Recount 2026-12-05:** 262 code entries and 19 test entries below; every section heading's file count is recomputed from its entries. The liveness and quality tallies above are from the June audit and were not recounted. Entries written in December carry their own liveness emoji and grade. Where an entry says `candidate for deletion`, nothing was deleted: it is a finding, not an action.
+- **Recount 2026-12-06:** 183 code entries and 13 test entries below; every section heading's file count is recomputed from its entries, and every non-test module on disk has one. The liveness and quality tallies above are from the June audit and were not recounted. On 2026-12-06 the entries of 59 files were removed with the files: the FBref parsers and scrapers (`parser/`, six `scraper/` modules), the old blend's backtests and analysis scripts, the shadow simulator (`models/`), a second bankroll manager nothing imported (see CLEANUP_PLAN.md section 8). Entries written in December carry their date.
 
 ## Entry points — what actually runs the system
 16 launchd jobs, vendored as templates in `config/launchd/` and installed by
@@ -63,7 +63,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 >
 > **Coverage completed 2026-12-05.** The `scripts/data/` section below now has an entry for every tracked file of the directory, and so do the other sections: a script checks that every heading names a file that exists, that every tracked non-test `.py` file has a heading, and that no **Talks to** line names a path that does not exist. The rule stands for anything added later: absent from the map means *unknown*, so the entry goes in the commit that adds the file. `scraper/fotmob.py`, which the seeding had filed under `scripts/data/`, now sits in the `scraper/` section.
 
-### `scripts/data/` — 23 files
+### `scripts/data/` — 20 files
 
 #### 🟢 `scripts/data/backfill_historical_odds.py` — grade B · keep
 - **Does:** Fills 12 closing-price and Asian-handicap `odds_*` columns of `data/parsed/matches.parquet` (Pinnacle and Bet365 closing 1X2, Bet365 closing over/under 2.5, Bet365 AH, AH line and closing line) from football-data.co.uk's free season CSV, for one league since a date. It unions the cached CSV (`scraper.odds.download_odds`, files under `data/external/odds/`) with a fresh download, joins on normalised (home, away, date) and only ever fills NaN cells, never overwrites. `--dry-run` reports without writing.
@@ -72,14 +72,8 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **To change which columns are backfilled:** edit `CLOSING_AH_MAP` here. The opening and consensus odds columns are mapped by `scripts/import_seriea_odds.py`, not by this file.
 - **Quality signals:** no test covers it. It writes the ground-truth table with a plain `DataFrame.to_parquet` after a full read: not atomic, no `unique_tmp_path`, and not under the ESPN record's `refresh_lock`, so a concurrent `build_espn_record` write can be lost or read half-written. The fill-NaN-only rule is what makes repeat runs harmless. The docstring's line number for the call site in the full-run script is out of date.
 
-#### 🔧 `scripts/data/backfill_transfer_windows.py` — grade B · keep
-- **Does:** One-shot re-scrape of historical Serie A transfers with the summer/winter window tag (`window="both"`) for the literal season list `BACKTEST_SEASONS` (2017-18 to 2026-27), so the leak-free net-squad-delta filter can drop January moves. Per season it moves `transfers_<season>.parquet` aside to `.parquet.bak`, calls `scrape_transfers`, and restores the backup if the scrape raises or returns a thin result (assumed IP ban; the run stops with exit 1). Run: `python -m scripts.data.backfill_transfer_windows`.
-- **Talks to:** imports `scraper/transfermarkt.py` (`TM_DIR`, `current_league_teams`, `scrape_transfers`). imported_by: nothing. No plist, no string reference.
-- **Liveness / State:** hand-run tool. A repo-wide grep (excluding `.venv` and `data/`) finds it only in the `pyproject.toml` mypy override list and in DATA_CATALOG.md, which records the run of 2026-07-14. Source is Transfermarkt, which still answers from this machine. Every `transfers_*.parquet` on disk is dated 2026-12-04. Its only state is the temporary `.bak` copy while a season is being re-scraped.
-- **Quality signals:** no tests. The move-aside and restore guard protects a good historical file from a failed or banned scrape, but a crash between the rename and the scrape leaves the original under the `.bak` name. `scrape_transfers` now defaults to `window="both"`, so new seasons are tagged without this script; it only matters for a file written before the tag existed. The repo's one-shot rule would delete it, but DATA_CATALOG.md still cites it as how the window tags were made.
-
 #### 🟢 `scripts/data/build_espn_record.py` — grade A · keep
-- **Does:** Builds every match table the pipeline reads from the raw ESPN archive. `build(full=False)` parses only summaries newer than the index row they produced (`source_mtime`), merges the rows per table (`TABLES`: players, team stats, incidents, shots, lineups), stamps the round from the calendar, fills `xg` on the shots with the shot model (`apply_xg`) and rolls it up per side, half and player, then writes the season calendars (`data/external/sofascore/fixtures_{season}.json`), the Sofascore-path tables (`player_match_stats`, `match_team_stats`, `match_incidents`, `all_shots_with_xg`, `shotmap_stats`, all `source="espn"`), `data/external/espn/{lineups,matches,players}.parquet`, `data/parsed/{european_matches,coppa_italia_matches,club_calendars}.json` (`write_cup_matches`: UEFA and Coppa Italia / Supercoppa matches from every club's all-competition calendar, played and still to play, rewritten only on change, and which club-season has one on file; `club_matches(season)` is the same calendars as each club's matches, league included, for the fantacalcio rest flag) and `data/parsed/match_id_mapping.parquet`. `update_matches` fills NaN cells of `data/parsed/matches.parquet` and appends a row for a finished match football-data.co.uk has not published (refusing an unknown club spelling); `match_results` writes the `result` column on every write. `refresh()` is the daily ingest: fetch scoreboards, summaries, club schedules and new athlete profiles, then build; a refused ESPN stops the fetch (`fetch_error`), never the build.
+- **Does:** Builds every match table the pipeline reads from the raw ESPN archive. `build(full=False)` parses only summaries newer than the index row they produced (`source_mtime`), merges the rows per table (`TABLES`: players, team stats, incidents, shots, lineups), stamps the round from the calendar, fills `xg` on the shots with the shot model (`apply_xg`) and rolls it up per side, half and player, then writes the season calendars (`data/external/sofascore/fixtures_{season}.json`), the Sofascore-path tables (`player_match_stats`, `match_team_stats`, `match_incidents`, `all_shots_with_xg`, `shotmap_stats`, all `source="espn"`), `data/external/espn/{lineups,matches,players}.parquet`, `data/parsed/{european_matches,coppa_italia_matches,club_calendars}.json` (`write_cup_matches`: UEFA and Coppa Italia / Supercoppa matches from every club's all-competition calendar, played and still to play, rewritten only on change, and which club-season has one on file; `club_matches(season)` is the same calendars as each club's matches, league included, for the fantacalcio rest flag) and `data/parsed/match_id_mapping.parquet`. `update_matches` fills NaN cells of `data/parsed/matches.parquet`, writes the index's xG into every row (the shot model's number, which moves when the model is fitted again) and appends a row for a finished match not on file (refusing an unknown club spelling); `refresh()` reports the cells it changed in rows already there (`cells_changed`) so that the frame is rebuilt for a correction as for a new match; `match_results` writes the `result` column on every write. `refresh()` is the daily ingest: fetch scoreboards, summaries, club schedules and new athlete profiles, then build; a refused ESPN stops the fetch (`fetch_error`), never the build.
 - **Talks to:** imports `config.settings` (`DATA_DIR`, `atomic_write_json`, `atomic_write_parquet`, `season_file_suffix`, `get_current_season`), `config.team_names` (`TEAM_NAME_MAP`, `normalize_team`), `scraper/espn_archive.py` (`ARCHIVE_DIR`, `read_gz`, `summary_path`, `athlete_path`, and `EspnClient` / `archive_*` inside `refresh`), `scripts/data/espn_record.py` (the pure parsers, as `er`), and lazily `scripts/models/shot_xg.py` (`assign`), `scraper/fotmob.py` (`shotmap_stats_rows`) and `scraper/historical.py` (`TEAM_VENUES`). imported_by: `scripts/data/matchday_updater.py` (`refresh`, in `run_matchday_update` for Serie A), `scripts/pipeline/refresh_weekly_data.py` (`step_espn_record`), `scripts/fantacalcio/xi_advisor.py` (`club_matches`). invoked by: `python -m scripts.data.build_espn_record [--refresh | --full]`, and a subprocess from `web/app.py` (`POST /api/match-record/refresh`).
 - **Liveness / State:** Live: the settlement job (`scheduler.py settle` > `run_post_matchday_ingest` > `run_matchday_update`), the morning and evening pipeline runs (`run_full_pipeline` calls `run_matchday_update`) and `weekly-data-refresh` all call `refresh`. `refresh_lock` (flock on `data/external/espn/.refresh.lock`) lets one refresh run at a time across processes; a hand-run `build` takes it too. Every write goes through `atomic_write_parquet` / `atomic_write_json`, which use a per-process temp file (`unique_tmp_path`). The index `data/external/espn/matches.parquet` is the incremental watermark.
 - **To change:** which `matches.parquet` columns ESPN fills, edit `_BOX_TO_MATCHES` and `_espn_cells`; which table a parsed row lands in or how its id is typed, edit `TABLES` (the shots table types `match_id` as a string, the others as an int). How one summary becomes rows is `scripts/data/espn_record.py`; which ESPN endpoints are fetched is `scraper/espn_archive.py`.
@@ -185,13 +179,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** content-owned key (`source_url` deliberately excluded — it carries a forum `post_id` that would reset lifetimes), atomic tmp+replace writes, injectable clock + `tm_dir` for tests, 19 tests in `tests/test_rumor_history.py` all exercising state *transitions* rather than steady state.
 - ⚠️ **Consumers must call `annotate_status()`, not compare `last_seen` directly** — a stale `last_seen` means either "dropped" or "scraper was blind", and only `last_covered_at` separates them.
 
-#### ⚫ `scripts/data/scrape_epl_match_reports.py` — grade D · candidate for deletion
-- **Does:** Premier League only, FBref era. Reads the EPL `fixtures.html` files an old FBref scraper left under `data/raw/html/{season}_epl/`, extracts match-report URLs (`extract_match_urls`), downloads each report with botasaurus (`download_match_reports`), parses them into per-player rows with the Serie A HTML parser (`parse_epl_match_html`, `parse_all_epl_seasons`) and saves `data/parsed/player_stats_epl.parquet`. Flags: `--season` (or `current`), `--parse-only`, `--dry-run`, `--headless`. `main()` returns at once while `premier_league` is not in `ACTIVE_LEAGUES`, which has been true since the 2026-12 rebuild.
-- **Talks to:** imports `config.leagues` (`is_league_active`), `config.settings` (`DATA_DIR`, `RAW_HTML_DIR`, `get_current_season`), `config.team_names` (`normalize_team`), `parser/html_utils.py` (`_uncomment_tables`, `extract_match_date`, `extract_team_info_from_html`, `get_soup`), `parser/player_stats.py` (`parse_player_stats`), bs4; botasaurus inside the download function. imported_by: none.
-- **Liveness / State:** Not reached by anything. No importer, no string reference, no plist: the launchd job that ran it (`scrape-epl-current`) is in `RETIRED_JOBS` of `scripts/utils/install_launchd.py` and has no template under `config/launchd/`. FBref refuses this machine, and the output `data/parsed/player_stats_epl.parquet` is not on disk. `DATA_CATALOG.md` still names this file as that parquet's writer.
-- **Verdict reason:** candidate for deletion: EPL removed from the pipeline, its source (FBref) refuses this machine, its launchd job is retired and nothing imports it; only `tests/test_serie_a_only.py` (which pins the no-op while the league is inactive) would need its entry dropped with it, plus its line in the mypy `ignore_errors` module list in `pyproject.toml`.
-- **Quality signals:** covered only by that no-op test in `tests/test_serie_a_only.py`. The `--season current` handling and the inactive-league guard are sound; the rest is untestable without FBref.
-
 #### 🟢 `scripts/data/scrape_sofascore.py` — grade C · keep
 - **Does:** The Sofascore-era match scraper, DEAD for Serie A. It drives the Playwright-based `sofascore_wrapper` library (an optional `scraping` extra, not installed in `.venv`) to list a season's fixtures (`get_season_fixtures`, `refresh_fixtures_cache`), fetch lineups, team stats and shotmap per match into `data/external/sofascore/matches/{season}/{id}.json` (`scrape_match_stats`), turn them into `player_match_stats`, `match_team_stats` and `shotmap_stats` rows (`extract_player_rows`, `extract_team_stats_rows`, `extract_shotmap_rows`) and merge them into those parquets (`scrape_season`, `async_main`). CLI flags: `--league`, `--season`, `--limit`, `--discover-seasons`. `LEAGUE_SEASON_MAPS` holds Sofascore season ids (Serie A and Premier League). Sofascore refuses this machine, and those three parquets are now the ESPN record's tables.
 - **Talks to:** imports `config.leagues` (`LEAGUE_REGISTRY`, `get_league_config`), `config.settings` (`DATA_DIR`, `atomic_write_json`), `config.team_names` (`normalize_team`), `scripts/utils/scraper_state.py` (`load_failed`, `save_failed`); `sofascore_wrapper` inside functions. It does not use `scraper/sofascore_client.py`, so it bypasses the shared cooldown. imported_by: `scripts/data/matchday_updater.py` (module level: `LEAGUE_SEASON_MAPS`, `RATE_LIMIT`, `OUTPUT_DIR`, the three `extract_*` parsers, `scrape_match_stats`), `scripts/data/match_record_chain.py` (`_kickoff_date`, in `fixture_context`).
@@ -224,7 +211,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imports (inside each command): storage/paths.py, scraper/odds.py, scraper/weather.py, scraper/transfermarkt.py, scraper/historical.py, features/build.py, scripts/data/build_espn_record.py, scripts/pipeline/weekly_retrain.py. No importers (entry point).
 - **Quality signals:** `tests/test_cli_commands.py` lists the commands, runs each `--help`, and fails if a removed module or the `--season` option of `features` comes back.
 
-### `config/` — 8 files
+### `config/` — 6 files
 
 #### ⚫ `config/__init__.py` — grade A · keep
 - **Does:** Empty module marker file for Python package recognition.
@@ -258,26 +245,23 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 ### `storage/` — 2 files
 
-#### ⚫ `storage/__init__.py` — grade F · **delete**
-- **Does:** Empty module initialization file.
+#### ⚫ `storage/__init__.py` — grade A · keep
+- **Does:** Empty package marker for `storage/`.
 - **Talks to:** None.
-- **Quality signals:** Single newline. No code, no docstring, no exports. 1 LOC.
-- **Verdict reason:** True garbage with zero value. No code executed, no imports exported. Not a package marker in use (storage.paths, storage.raw, storage.structured are all direct imports). Safe to delete.
+- **Verdict reason:** Kept, like `config/__init__.py`: the package is found without it (`namespaces = true`), but a marker costs nothing and a kill-list should not name it.
 
 #### 🟢 `storage/paths.py` — grade A · keep
-- **Does:** Centralized path factory functions for all data artifacts (raw HTML, fixtures, parsed Parquet, ML features, registry). Ensures directory creation on demand.
-- **Talks to:** Imports from: config/settings.py (DATA_DIR, FEATURES_DIR, MODELS_DIR, PARSED_DIR, RAW_FIXTURES_DIR, RAW_HTML_DIR, REGISTRY_PATH). Imported by: cli.py, features/base.py, features/build.py, features/formation_analysis.py, features/player_xg_model.py, features/referee.py, ml/ensemble.py, ml/walk_forward.py, scraper/fixtures.py, scraper/historical.py, scraper/upcoming.py, scripts/analysis/backtest_multimarket.py, scripts/analysis/backtest_net_squad_delta.py, scripts/analysis/backtest_unified.py, scripts/analysis/player_data_audit.py, scripts/analysis/validate_player_backfill.py, scripts/data/build_player_metadata.py, scripts/models/retrain_no_odds_catboost.py, scripts/models/train_league.py, scripts/models/train_over_under.py.
-- **Quality signals:** Type-hinted function signatures (return Path, str|None league param). Clear docstrings for all public functions. DRY: centralized logic for mkdir operations prevents scattered mkdir calls. 59 LOC, no dead code or unused imports. Critical infrastructure: used by 45+ files. Predictable naming convention (html_*_path, fixtures_*_path, parsed_path, features_path, registry_path).
+- **Does:** Three path helpers: `ensure_dirs()` (creates `data/parsed`, `data/features`, `data/models`), `parsed_path(table)` and `features_path(league)` (`features.parquet` with no league, `features_<league>.parquet` with one). The raw-HTML, fixtures-CSV and registry helpers went on 2026-12-06 with the FBref path that used them.
+- **Talks to:** Imports from: config/settings.py (DATA_DIR, FEATURES_DIR, MODELS_DIR, PARSED_DIR). Imported by: cli.py, features/base.py, features/build.py, features/formation_analysis.py, features/player_xg_model.py, features/referee.py, ml/ensemble.py, scraper/historical.py, scripts/data/build_player_metadata.py, scripts/models/retrain_no_odds_catboost.py, scripts/models/train_league.py, scripts/models/train_over_under.py.
+- **To change X:** where a parsed table or the feature frame lives → here (and `config/settings.py` for the folders).
 
 
+### `scraper/` — 15 files
 
-### `scraper/` — 22 files
-
-#### ⚫ `scraper/__init__.py` — grade F · **delete**
-- **Does:** Empty module initialization file.
-- **Talks to:** No imports or exports.
-- **Quality signals:** Empty file (1 line), serves no purpose.
-- **Verdict reason:** Scraper is a package that works fine without explicit __init__.py; modern Python 3.3+ treats directories as namespace packages.
+#### ⚫ `scraper/__init__.py` — grade A · keep
+- **Does:** Empty package marker for `scraper/`.
+- **Talks to:** None.
+- **Verdict reason:** Kept, like `config/__init__.py`.
 
 #### 🟢 `scraper/capology_salaries.py` — grade B · keep
 - **Does:** Scrapes Capology's per-club Serie A salary pages and writes `data/external/transfermarkt/salaries_<season>.parquet`: estimated fixed annual gross salary per player, display only, never a model feature. The rows come from the JS array in the static HTML (the visible table is empty), each field from the same object. Each club is checked against Capology's own stated annual-fixed total and a mismatching club is refused. Public: `scrape_club_salaries`, `scrape_all_salaries`, `save_salaries(season, only_teams)`; `CLUB_SLUGS` is a 2026-27 club literal. CLI: `python -m scraper.capology_salaries [--season] [--team]`.
@@ -285,38 +269,12 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Liveness / State:** live through `refresh_transfers` (launchd `transfer-refresh`), but dormant while the window is closed, and no salaries parquet is on disk as of 2026-12-05. Source is Capology, not Transfermarkt; CLAUDE.md does not list it among the sources this machine is refused, and with no file on disk it is not confirmed that it still answers. Paced at 4 s per club with backoff on 429. Read at request time by `web/app.py` (`/api/rosters`, which shows no salary when the file is absent) and `web/advisor.py`.
 - **Quality signals:** `tests/test_capology_salaries.py` runs against a saved specimen (`tests/fixtures/capology_juventus_specimen.html`): checksum, name and salary pairing, sane band, slug map. An empty scrape never overwrites the previous parquet. The parquet is written with a plain `to_parquet`, not atomically, and `season` only names the output file (the slug map is always the 2026-27 clubs).
 
-#### 🟢 `scraper/client.py` — grade A · keep
-- **Does:** Rate-limited HTTP client with Cloudflare bypass via curl_cffi Chrome TLS impersonation and exponential backoff retries.
-- **Talks to:** imported_by: scraper/fixtures.py; imports: config/settings.py (REQUEST_DELAY_SECONDS, MAX_RETRIES, BACKOFF_FACTOR, HEADERS, REQUEST_TIMEOUT, MAX_BACKOFF)
-- **Quality signals:** Well-structured with docstrings, type hints, clean separation of concerns (cffi vs requests fallback). FBrefClient class with _HttpError exception, _wait() rate limiter, exponential backoff logic. Handles transient 429/50x errors gracefully. ~140 LOC.
-
-#### ⚫ `scraper/cloudflare_solver.py` — grade B · keep
-- **Does:** Solve Cloudflare interactive challenges via undetected-chromedriver or Selenium to extract cf_clearance cookies for reuse in plain requests.
-- **Talks to:** imported_by: none; imports: none (minimal dependencies)
-- **Quality signals:** 210 LOC, well-documented, proper Selenium/undetected-chromedriver abstractions, _harden_isolation() prevents DevTools leaks to Arc, _wait_for_challenge() polls for Cloudflare resolution. However, is not imported by any live module.
-
 #### 🟢 `scraper/espn_archive.py` — grade A · keep
 - **Does:** Downloads and keeps the raw ESPN record, one gzip JSON per object, under `data/external/espn/`: `scoreboards/{season}/{yyyymmdd}.json.gz`, `summaries/{season}/{event_id}.json.gz`, `schedules/{season}/{team_id}.json.gz` (a club's calendar in every competition), `athletes/{player_id}.json.gz` (profile; a missing player gets a marker so he is not asked for again). It does no parsing. `EspnClient` is one polite session (0.75 s between requests, 5xx and timeouts retried with growing pauses then `EspnUnavailable`, a 403 or 429 raises `EspnRefused` at once, no retry). `archive_season`, `archive` (newest season first), `archive_schedules`, `archive_athletes`, `season_calendar`; a summary fetched within `SETTLE_HOURS` of kickoff is fetched again once, a cached future day or schedule is re-listed after 24 h. Only league `serie_a` (`ita.1`) is mapped in `LEAGUE_SLUGS`.
 - **Talks to:** imports `config.settings` (`DATA_DIR`, `get_current_season`, `unique_tmp_path`) and `requests`. imported_by: `scripts/data/build_espn_record.py` (`ARCHIVE_DIR`, `read_gz`, `summary_path`, `athlete_path`, and the client and `archive_*` functions in `refresh`). invoked by: `python -m scraper.espn_archive [--season | --from | --athletes | --schedules | --interval]`.
 - **Liveness / State:** Live: `build_espn_record.refresh` calls it from the settlement job, the morning/evening runs and `weekly-data-refresh`. Keeps only the raw files (written by `write_gz`: temp file named with `unique_tmp_path`, then `os.replace`); `read_gz` turns a truncated or damaged gzip into `gzip.BadGzipFile` so callers skip or re-fetch it. Run by hand it exits with code 2 on a refusal and 1 when ESPN is unavailable.
 - **To change:** which ESPN endpoints are archived, the pacing, or when a file is fetched again (`SETTLE_HOURS`, `FUTURE_DAY_TTL_H`, `SCHEDULE_TTL_H`, `_summary_needs_fetch`), edit this file.
 - **Quality signals:** `tests/test_espn_archive.py`, `tests/test_espn_refresh.py`, `tests/test_concurrent_writers.py`, `tests/test_atomic_json_writes.py`, `tests/test_build_espn_record.py`, `tests/test_espn_record.py`, `tests/test_matchday_updater.py`, `tests/test_player_floors.py`. Atomic per-process temp writes; deliberately dumb download so a parser bug never costs a re-download.
-
-#### ⚫ `scraper/fbref_auto_scraper.py` — grade B · keep
-- **Does:** Fully automated FBref scraper using persistent botasaurus browser session with Cloudflare bypass, rate limiting, and per-league support (Serie A, EPL).
-- **Talks to:** imported_by: none; imports: botasaurus.browser (optional), logs to stderr
-- **Quality signals:** 300 LOC, standalone CLI with argparse, proper League/Season configuration, rate-limit tuning per league (4s Serie A, 8s EPL), comprehensive HTML validation. Sits alongside fbref_fast.py as a fallback option but is not imported (fbref_selenium.py deleted 2026-09-04).
-
-#### ⚫ `scraper/fbref_fast.py` — grade B · keep
-- **Does:** Fast FBref scraper with botasaurus browser reuse, parsing full match reports (team stats, player stats, shots) for bulk seasonal data.
-- **Talks to:** imported_by: none; imports: config/settings.py (DATA_DIR, REQUEST_DELAY_SECONDS), config/team_names.py (normalize_team), botasaurus.browser (optional)
-- **Quality signals:** 609 LOC, large FBrefFastScraper class with comprehensive table parsing, match report scraping, fixtures/player stats methods. 403/429 detection with exponential backoff. Well-structured but not called by live modules.
-
-
-#### 🟢 `scraper/fixtures.py` — grade A · keep
-- **Does:** Scrape Serie A fixture/results page from FBref with date parsing, team normalization, xG extraction, and CSV output for the season.
-- **Talks to:** imported_by: scraper/upcoming.py alone (the `cli.py scrape-fixtures` command was deleted 2026-12-06; FBref refuses this machine); imports: config/settings.py (FBREF_BASE_URL, SERIE_A_COMP_ID), config/team_names.py (normalize_team), parser/html_utils.py (_uncomment_tables), scraper/client.py (FBrefClient), storage/paths.py (fixtures_csv_path)
-- **Quality signals:** 100+ LOC (partial read), well-documented, handles multiple leagues (FBREF_COMP_IDS mapping), type hints, helper parsers (_safe_int, _safe_float, _parse_date), proper error logging.
 
 #### 🟢 `scraper/espn_lineups.py` — grade A · keep
 - **Does:** Confirmed XIs + bench + formation from ESPN's key-free JSON (`scoreboard?dates=` → `summary?event=`, `rosters[*].roster[*].starter`) for imminent/approaching matches; second link of the lineup chain since 2026-09-05, the only backup that actually carries XIs. Default python-requests agent (a browser UA gets 403 from this network).
@@ -335,7 +293,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scraper/injuries.py` — grade A · keep
 - **Does:** The day's injury list from Transfermarkt (one page per club of this season, ESPN only for a club Transfermarkt gave nothing for), one snapshot a day under `data/external/injuries/injuries_YYYY-MM-DD.parquet`. `get_current_injuries(auto_scrape=True)` takes today's when it is not on file (the first pipeline run of the day; a list that cannot be taken is asked for again after `SCRAPE_RETRY_HOURS`); with `auto_scrape=False` it only reads. Read by the line-up predictor (`listed_out`, at most 2 days old) and the prediction's list of absentees. To change which clubs are asked, edit `SERIE_A_TEAMS_TM` / `teams_to_scrape`.
-- **Talks to:** imported_by: scripts/analysis/data_quality_report.py, scripts/pipeline/run_full_pipeline.py, scripts/prediction/ensemble_prediction_engine.py, scripts/prediction/generate_epl_supplementary.py; imports: config/settings.py (DATA_DIR), scraper/transfermarkt.py (TM_HEADERS)
+- **Talks to:** imported_by: scripts/pipeline/run_full_pipeline.py, scripts/prediction/ensemble_prediction_engine.py, scripts/prediction/generate_epl_supplementary.py; imports: config/settings.py (DATA_DIR), scraper/transfermarkt.py (TM_HEADERS)
 - **Quality signals:** 100+ LOC, concurrent ThreadPoolExecutor for parallel team scraping (30-60s for 20 teams vs 4-20min sequential), @dataclass for InjuryRecord, comprehensive Transfermarkt team ID mappings (SERIE_A_TEAMS_TM, EPL_TEAMS_TM), ESPN fallback, proper regex parsing of injury text.
 
 #### 🟢 `scraper/lineup_fetcher.py` — grade A · keep
@@ -367,11 +325,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** imported_by: cli.py, features/build.py, scraper/injuries.py; imports: config/settings.py (DATA_DIR, HEADERS), pandas, requests, BeautifulSoup
 - **Quality signals:** 100+ LOC (partial read), comprehensive league/team ID mappings (SERIE_A_TEAMS_TM, EPL_TEAMS_TM), HTML scraping with BeautifulSoup, per-team and per-player value fetching.
 
-#### ⚫ `scraper/upcoming.py` — grade B · keep
-- **Does:** Fetch upcoming Serie A fixtures for prediction using football-data.co.uk CSV source.
-- **Talks to:** imported_by: none (no command reaches it); imports: config/settings.py, config/team_names.py (normalize_team), scraper/fixtures.py (_make_match_id), storage/paths.py (PARSED_DIR), pandas, requests
-- **Quality signals:** 80+ LOC (partial read), UpcomingMatch dataclass, fetch_fixtures_from_football_data() function, filters to unplayed matches.
-
 #### 🟢 `scraper/weather.py` — grade A · keep
 - **Does:** Fetch historical weather data from Open-Meteo API (free, no key) for match venues using city coords; supports Serie A and EPL.
 - **Talks to:** imported_by: cli.py, scripts/pipeline/refresh_weekly_data.py; imports: config/settings.py (DATA_DIR), pandas, requests
@@ -390,59 +343,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** 11 tests on trimmed live specimens (`tests/fixtures/fotmob_*.json`, Fiorentina–Torino and Man City–Coventry 2026-09-05; `tests/test_fotmob.py`).
 - ⚠️ Unofficial site API, terms forbid scraping, a signed `x-mas` header was required for a while in 2024 — a rung of the chain, never the spine.
 
-### `parser/` — 8 files
-
-> **2026-09-04:** `match_page.py`, `scorebox.py`, `team_stats.py` and the `storage/raw.py` / `storage/structured.py` spine they fed were deleted (only `cli.py parse`/`run-all` reached them; registry frozen Feb-2026; transport Turnstile-blocked). The remaining leaf parsers are consumed by `scripts/data/parse_all_*.py` (weekly-data-refresh) and `scripts/data/scrape_epl_match_reports.py`, not by anything in `parser/` itself. `monitoring/` and `scripts/pipeline/run_monitoring.py` were deleted the same day: its retrainer trained nothing and its validator scored random predictions.
->
-> **2026-12-05:** the `scripts/data/parse_all_*.py` parsers named above were deleted with the weekly FBref schedule (every FBref source refuses this machine). The leaf parsers `events`, `goalkeeper_stats`, `lineups` and `shots` now have no importer at all; `html_utils` is imported by `scraper/fixtures.py`, the three remaining parsers and `scripts/data/scrape_epl_match_reports.py`.
-
-#### ⚫ `parser/__init__.py` — grade A · keep
-- **Does:** Package initialization file (empty).
-- **Talks to:** Not imported anywhere; does not import anything.
-- **Quality signals:** Empty file, valid Python package marker. No code to evaluate.
-
-#### ⚫ `parser/events.py` — grade A · keep
-- **Does:** Extracts match events (goals, cards, substitutions, penalties, own goals) from FBref scorebox HTML.
-- **Talks to:** Imported by: none. Imports: config/team_names.py (normalize_team), models/schemas.py (MatchEvent).
-- **Quality signals:** 154 LOC with full type hints and docstrings. Robust minute parsing with regex fallback for unicode variants (', ', 0027, 2032). Handles multiple event types (goal, penalty, own_goal, yellow_card, red_card, substitution) with icon class inspection. Utility function _minute_sort_key for ordering. No dead branches.
-
-#### ⚫ `parser/goalkeeper_stats.py` — grade A · keep
-- **Does:** Extracts goalkeeper statistics per team from FBref keeper_stats_{team_hash} table.
-- **Talks to:** Imported by: none. Imports: parser/html_utils.py (find_table, table_to_dataframe).
-- **Quality signals:** 50 LOC with clear type hints. Single focused function that filters empty rows, inserts context columns (match_id, team, is_home), and returns records. Handles missing tables gracefully with debug logging.
-
-#### ⚫ `parser/html_parser.py` — grade D · **delete**
-- **Does:** Legacy HTML parsing functions for FBref fixtures, player stats, and match reports using pd.read_html and BeautifulSoup.
-- **Talks to:** Not imported anywhere (imported_by: []). Imports: argparse, logging, re, pathlib, pandas, bs4.
-- **Quality signals:** 406 LOC with type hints and docstrings, but: (1) not imported by any active code; (2) Pyright reports multiple unresolved import errors (pandas, bs4) and attribute access issues on NavigableString (lines 136, 195, 202, 226); (3) duplicates functionality already present in match_page.py, events.py, lineups.py, etc.; (4) has an __main__ CLI entry point (lines 383-405) suggesting standalone operation, but not reachable from cli.py.
-- **Verdict reason:** Replaced by modular parsers in match_page.py and specialty modules. Zero importers. Type errors indicate it's not maintained. The __main__ entry suggests it was a one-shot backfill tool; no evidence of ongoing use.
-
-#### 🟢 `parser/html_utils.py` — grade A · keep
-- **Does:** Shared BeautifulSoup utility functions for extracting data from FBref HTML tables using data-stat attributes and safe type conversion.
-- **Talks to:** Imported by: parser/goalkeeper_stats.py, parser/player_stats.py, parser/shots.py, scraper/fixtures.py, scripts/data/scrape_epl_match_reports.py. Imports: none.
-- **Quality signals:** Well-documented functions with type hints. 136 LOC of clear, reusable extraction logic. Handles edge cases (csk sort keys, multi-row headers, empty tables). Properly separates concerns (get_soup, find_table, table_to_dataframe as layered abstractions).
-
-#### ⚫ `parser/lineups.py` — grade B · edit
-- **Does:** Extracts team lineups (formation, starters, bench) from FBref div.lineup elements.
-- **Talks to:** Imported by: none. Imports: config/team_names.py (normalize_team), models/schemas.py (LineupInfo).
-- **Quality signals:** 148 LOC with type hints. Complex formation regex (lines 43-45), player extraction fallbacks for <tr>, <li>, and <a> tags, bench detection with multiple language support (Substitutes, panchina). One minor issue: normalize_team is imported but never used in the module.
-- **Verdict reason:** Working, but nothing imports it since 2026-12-05 (the FBref parse step was deleted); remove the unused import of normalize_team from config/team_names.py if it is kept.
-
-
-#### ⚫ `parser/player_stats.py` — grade B · edit
-- **Does:** Extracts and merges all 6 per-player stat tables (summary, passing, passing_types, defense, possession, misc) per team from FBref.
-- **Talks to:** Imported by: scripts/data/scrape_epl_match_reports.py. Imports: parser/html_utils.py (find_table, table_to_dataframe).
-- **Quality signals:** 101 LOC with type hints, clear TABLE_TYPES constant (lines 24-31). Handles missing summary table gracefully (line 69 warning). Column prefixing for non-summary tables (lines 72-78) avoids clashes. Left merge preserves summary structure. Pyright warns about unresolved pandas import (environment issue, not code issue). One minor: line 73 redundant replace (table_type already replaced in prefix).
-- **Verdict reason:** Parser with solid merging logic, but its only importer is the retired EPL report scraper (`scripts/data/scrape_epl_match_reports.py`, itself reached by nothing). Minor: remove redundant .replace('_types', '_types') on line 73; just use table_type directly in prefix.
-
-
-#### ⚫ `parser/shots.py` — grade A · keep
-- **Does:** Extracts shot data (player, xG, outcome, body part, distance) from FBref shots_all table.
-- **Talks to:** Imported by: none. Imports: config/team_names.py (normalize_team), parser/html_utils.py (find_table, table_to_dataframe).
-- **Quality signals:** 49 LOC with clear type hints. Handles missing table gracefully. Normalizes team names for cross-team identification (line 45). Adds context columns (match_id, is_home_team_shot). Clean lambda expression for normalization.
-
-
-### `features/` — 34 files
+### `features/` — 33 files
 
 #### 🟢 `features/__init__.py` — grade A · keep
 - **Does:** Empty package marker for the features module.
@@ -453,11 +354,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Shared utilities for feature modules: team name normalization, safe division, match ID bridging, and team merging logic.
 - **Talks to:** Imported by: features/card_timing.py, features/match_patterns.py, features/referee.py, features/shot_level_xg.py, features/situational_xg.py. Provides functions like _safe_div(), norm_team(), build_id_bridge(), merge_side().
 - **Quality signals:** Provides core utilities (safe division, team normalization, merge logic) that are used by 7 feature files. Well-named constants like SOFASCORE_TEAM_MAP. No apparent dead code or redundancy.
-
-#### 🟢 `features/bankroll_manager.py` — grade A · keep
-- **Does:** Betting system Phase 4.1 & 4.2: bankroll tracking with position sizing, drawdown limits, Kelly criterion stake calculation, and bet logging with P&L tracking.
-- **Talks to:** Imports: config/settings.py. Imported by: scripts/utils/alert_system.py, tests/test_betting_logic.py, tests/test_edge_cases.py. Classes: BankrollManager, BettingTracker. Provides backward-compat functions: calculate_kelly_stake(), calculate_value(), load_history(), get_performance_stats().
-- **Quality signals:** Comprehensive implementation: 2 main classes (BankrollManager, BettingTracker) with detailed docstrings, proper state management (JSON persistence), risk controls (drawdown limits, daily loss caps), Kelly fraction alignment (0.10) across tests. ~580 LOC with clear separation of concerns. Used by 5 importers (live and tests).
 
 #### 🟢 `features/base.py` — grade B · keep
 - **Does:** Baseline team match log construction from match-level data: pivots matches into team perspective with basic stats (goals, possession, shots).
@@ -564,7 +460,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `features/player_xg_model.py` — grade A · keep
 - **Does:** Player-level xG modeling Phase 2: builds individual player xG/90 profiles, tracks recent form with exponential recency weighting, models key player absence impact.
-- **Talks to:** Imports: config/settings.py, config/team_names.py, scraper/lineup_fetcher.py, storage/paths.py. Imported by: scraper/lineup_fetcher.py, scripts/analysis/backtest_multimarket.py, scripts/prediction/ensemble_prediction_engine.py. Classes: PlayerXGProfile (~115 lines with properties xg_per_90, xa_per_90, xg_xa_per_90, recent_form_xg). Functions: _load_player_profiles(), _get_team_profiles(), _infer_position(), get_player_importance(). ~100+ LOC.
+- **Talks to:** Imports: config/settings.py, config/team_names.py, scraper/lineup_fetcher.py, storage/paths.py. Imported by: scraper/lineup_fetcher.py, scripts/prediction/ensemble_prediction_engine.py. Classes: PlayerXGProfile (~115 lines with properties xg_per_90, xa_per_90, xg_xa_per_90, recent_form_xg). Functions: _load_player_profiles(), _get_team_profiles(), _infer_position(), get_player_importance(). ~100+ LOC.
 - **Quality signals:** Sophisticated player modeling: PlayerXGProfile class with 11+ tracked attributes (player_name, team, position, matches_played, total_xg, total_xa, total_goals, total_assists, recent_matches). xG/90 and xA/90 properties with minute-based normalization. recent_form_xg with exponential decay weights (most recent=weight 5, then 4,3,2,1). Proper handling of edge cases (< 90 min = return career avg; < 3 recent = revert to xg_per_90). Used in 3 importers (lineup_fetcher, backtest, ensemble).
 
 #### 🟢 `features/referee.py` — grade B · keep
@@ -617,7 +513,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imports: config/settings.py. Imported by: features/build.py.
 - **Quality signals:** xG trend detection; uses config.
 
-### `ml/` — 16 files
+### `ml/` — 13 files
 
 #### 🟢 `ml/__init__.py` — grade A · keep
 - **Does:** Empty module initializer (no content, single blank line)
@@ -631,7 +527,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `ml/config.py` — grade A · keep
 - **Does:** Centralized configuration constants and dataclass definitions for the entire ML pipeline: label mappings, hyperparameters, feature selection thresholds, and model type definitions
-- **Talks to:** Imported by: ml/calibration.py, ml/data.py, ml/ensemble.py, ml/evaluation.py, ml/feature_selection.py, ml/models.py, ml/persistence.py, ml/training.py, ml/tuning.py, scripts/analysis/backtest_net_squad_delta.py, scripts/analysis/high_confidence_analyzer.py, scripts/models/retrain_no_odds_catboost.py, scripts/models/train_league.py, scripts/models/train_over_under.py, scripts/pipeline/health_check.py. No imports of other ml/ modules — purely definitional.
+- **Talks to:** Imported by: ml/calibration.py, ml/data.py, ml/ensemble.py, ml/evaluation.py, ml/feature_selection.py, ml/models.py, ml/persistence.py, ml/training.py, ml/tuning.py, scripts/models/retrain_no_odds_catboost.py, scripts/models/train_league.py, scripts/models/train_over_under.py, scripts/pipeline/health_check.py. No imports of other ml/ modules — purely definitional.
 - **Quality signals:** Well-organized: LABEL_MAP, RESULT_COL, MODEL_TYPES as module-level constants; ModelConfig/ValidationConfig/etc. as @dataclass with detailed docstrings. drop_meta() utility function. ODDS_COLUMN_PATTERNS list with 16 odds feature categories. Comprehensive comments explaining rationale (e.g., ODDS_META_KEEP section). Type hints on all dataclass fields. ~180 lines, no dead code.
 
 #### 🟢 `ml/data.py` — grade A · keep
@@ -641,12 +537,12 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `ml/ensemble.py` — grade A · keep
 - **Does:** Ensemble model orchestration: WeightedAverageEnsemble combines fold models with learned blend weights; build_fold_models() trains component models (xgboost/lightgbm/catboost) per fold; evaluate_ensemble_cv() runs cross-validation with ensemble; _optimize_blend_weights() uses scipy.optimize for weight tuning
-- **Talks to:** IMPORTED BY ml/training.py, scripts/analysis/backtest_multimarket.py, scripts/analysis/backtest_unified.py, scripts/models/train_league.py, scripts/pipeline/weekly_retrain.py, scripts/prediction/ensemble_prediction_engine.py. IMPORTS ml/calibration.py, ml/config.py, ml/data.py, ml/evaluation.py, ml/tuning.py, config/settings.py, storage/paths.py. Classes: WeightedAverageEnsemble. Functions: _normalize_probs(), _optimize_blend_weights(), evaluate_ensemble_cv(), build_fold_models(), load_fold_model().
+- **Talks to:** IMPORTED BY ml/training.py, scripts/models/train_league.py, scripts/pipeline/weekly_retrain.py, scripts/prediction/ensemble_prediction_engine.py. IMPORTS ml/calibration.py, ml/config.py, ml/data.py, ml/evaluation.py, ml/tuning.py, config/settings.py, storage/paths.py. Classes: WeightedAverageEnsemble. Functions: _normalize_probs(), _optimize_blend_weights(), evaluate_ensemble_cv(), build_fold_models(), load_fold_model().
 - **Quality signals:** Sophisticated blend-weight optimization via scipy.optimize with constraints (weights sum to 1, bounds [0, 1]). WeightedAverageEnsemble supports soft voting and prediction. evaluate_ensemble_cv() uses walk-forward with proper metric computation (log_loss, ECE, Brier). build_fold_models() persists each fold model independently. Well-documented with extensive logging. ~450 lines.
 
 #### 🟢 `ml/evaluation.py` — grade A · keep
 - **Does:** Evaluation metrics computation: ranked_probability_score(), expected_calibration_error(), kelly_profit_simulation(); calibration_curve_data() builds binned calibration curves; compute_metrics_with_ci() wraps all metrics with confidence intervals and baseline comparison
-- **Talks to:** IMPORTED BY ml/calibration.py, ml/ensemble.py, ml/training.py, ml/walk_forward.py, scripts/analysis/backtest_unified.py, scripts/models/retrain_no_odds_catboost.py, scripts/models/train_league.py, scripts/models/train_xg.py. IMPORTS ml/config.py. Functions: ranked_probability_score(), expected_calibration_error(), kelly_profit_simulation(), calibration_curve_data(), compute_metrics_with_ci(), compute_baseline_metrics(), compute_metrics(), _multiclass_brier(), print_report().
+- **Talks to:** IMPORTED BY ml/calibration.py, ml/ensemble.py, ml/training.py, scripts/models/retrain_no_odds_catboost.py, scripts/models/train_league.py, scripts/models/train_xg.py. IMPORTS ml/config.py. Functions: ranked_probability_score(), expected_calibration_error(), kelly_profit_simulation(), calibration_curve_data(), compute_metrics_with_ci(), compute_baseline_metrics(), compute_metrics(), _multiclass_brier(), print_report().
 - **Quality signals:** Comprehensive metrics suite: RPS (proper scoring rule), ECE (probability calibration), Brier (squared error), log_loss, accuracy, F1 per class. kelly_profit_simulation() computes expected growth via Kelly criterion. calibration_curve_data() bins predictions into 10 bins for confidence-accuracy plot. All functions well-documented with detailed docstrings. ~350 lines.
 
 #### 🟢 `ml/feature_selection.py` — grade A · keep
@@ -666,12 +562,12 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `ml/poisson.py` — grade A · keep
 - **Does:** Shared Poisson math utilities for match outcome prediction: poisson_1x2() converts xG to 1X2 probabilities via Poisson PMF enumeration; poisson_1x2_vec() batch version; market_implied_probs() extracts implied probabilities from Pinnacle odds; calculate_over_probability() computes P(goals > threshold); poisson_win_prob() wrapper returning dict with H/D/A keys
-- **Talks to:** IMPORTED BY 17 files (scripts/analysis/backtest_unified.py, scripts/models (11 model scripts), tests/test_integration.py). IMPORTS scipy.stats.poisson, numpy. Pure utility functions — no ml/ imports. Functions: poisson_probability(), poisson_cumulative(), poisson_1x2(), poisson_1x2_vec(), market_implied_probs(), calculate_over_probability(), poisson_win_prob().
+- **Talks to:** IMPORTED BY the engine, the trainers under scripts/models and tests/test_integration.py. IMPORTS scipy.stats.poisson, numpy. Pure utility functions — no ml/ imports. Functions: poisson_probability(), poisson_cumulative(), poisson_1x2(), poisson_1x2_vec(), market_implied_probs(), calculate_over_probability(), poisson_win_prob().
 - **Quality signals:** Focused utility module with 7 functions covering Poisson calculations. Each function well-documented with examples; type hints throughout. poisson_1x2() handles edge cases (clamps xG, fallback to [0.4, 0.3, 0.3] if total=0). market_implied_probs() normalizes Pinnacle odds and handles missing values. ~140 lines, no unused functions.
 
 #### 🟢 `ml/statistical_validation.py` — grade A · keep
 - **Does:** Rigorous statistical validation of prediction claims: binomial_ci() computes exact Clopper-Pearson confidence intervals; binomial_test() tests vs base rate with significance; lift_with_significance() combines both; benjamini_hochberg() applies FDR correction for multiple comparisons; subgroup_analysis() breaks down accuracy by subgroup with proper statistics
-- **Talks to:** IMPORTED BY ml/walk_forward.py, scripts/analysis/feedback_analyzer.py. IMPORTS scipy.stats (beta, binomtest). Functions: binomial_ci(), accuracy_with_ci(), binomial_test(), lift_with_significance(), benjamini_hochberg(), validate_multiple_claims(), subgroup_analysis(), get_reproducibility_metadata(), format_accuracy_claim(). Constants: MIN_SAMPLES_REPORT/RELIABLE/ROBUST, BASE_RATE_* per outcome.
+- **Talks to:** IMPORTED BY scripts/analysis/feedback_analyzer.py. IMPORTS scipy.stats (beta, binomtest). Functions: binomial_ci(), accuracy_with_ci(), binomial_test(), lift_with_significance(), benjamini_hochberg(), validate_multiple_claims(), subgroup_analysis(), get_reproducibility_metadata(), format_accuracy_claim(). Constants: MIN_SAMPLES_REPORT/RELIABLE/ROBUST, BASE_RATE_* per outcome.
 - **Quality signals:** Sophisticated statistical toolkit: binomial_ci() uses beta quantiles (exact, not Normal approximation); binomial_test() proper two-sided test; BH FDR correction prevents false discovery; subgroup_analysis() enforces min_samples threshold (30 default) for reliability. format_accuracy_claim() outputs confidence intervals in readable format. get_reproducibility_metadata() logs git hash + package versions. ~400 lines, no dead functions.
 
 #### 🟢 `ml/training.py` — grade A · keep
@@ -683,120 +579,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Hyperparameter tuning via Optuna: tune_model() runs Bayesian optimization with walk-forward validation; _xgb_search_space(), _lgb_search_space(), _cb_search_space() define search spaces per library; _fit_with_early_stopping() wraps model training with early stopping; _walk_forward_score() computes validation log-loss
 - **Talks to:** Imported by: ml/calibration.py, ml/ensemble.py, ml/feature_selection.py, ml/training.py, scripts/models/retrain_no_odds_catboost.py, scripts/models/train_league.py. Imports: ml/config.py (CLASS_INDICES, LABEL_MAP, ModelConfig, N_CLASSES, RANDOM_SEED, TuningConfig, ValidationConfig, drop_meta), ml/data.py (TimeSeriesSplitter). Functions: _compute_sample_weights(), _suggest_from_space(), _coupled_n_estimators(), _xgb_search_space(), _lgb_search_space(), _cb_search_space(), _build_model(), _fit_with_early_stopping(), _walk_forward_score(), tune_model(). Constant: SEARCH_SPACES.
 - **Quality signals:** Sophisticated Optuna-based tuning: _xgb_search_space() defines ~10 xgboost hyperparameters (learning_rate, max_depth, subsample, etc.); similar for lightgbm/catboost. _coupled_n_estimators() scales n_estimators with learning_rate (slower LR = more trees). _compute_sample_weights() applies time decay for recent matches. tune_model() runs walk-forward CV for robust validation. ~350 lines.
-
-#### 🟢 `ml/walk_forward.py` — grade A · keep
-- **Does:** Walk-forward backtesting framework: walk_forward_split() partitions data into sequential train/test folds with optional purge for lookahead bias; evaluate_walk_forward() runs full WF evaluation; WalkForwardFold/WalkForwardResult dataclasses structure results; print_walk_forward_summary() formats output
-- **Talks to:** IMPORTED BY scripts/analysis/backtest_unified.py. IMPORTS ml/evaluation.py, ml/statistical_validation.py, storage/paths.py. Classes: WalkForwardFold, WalkForwardResult. Functions: walk_forward_split(), walk_forward_matchweek_split(), evaluate_walk_forward(), print_walk_forward_summary(). Constant: DEFAULT_PURGE_MATCHWEEKS.
-- **Quality signals:** Well-structured backtesting framework: walk_forward_split() creates sequential folds with optional purge (remove recent matches from training to prevent lookahead); walk_forward_matchweek_split() variant using matchweek boundaries. evaluate_walk_forward() runs full evaluation pipeline with per-fold metrics. WalkForwardResult aggregates metrics across folds. ~250 lines.
-
-### `models/` — 20 files
-
-#### ⚫ `models/__init__.py` — grade F · **delete**
-- **Does:** Empty package initializer file.
-- **Talks to:** No imports or exports.
-- **Quality signals:** Empty file (1 line), serves no purpose — package is not imported anywhere.
-- **Verdict reason:** Empty __init__.py files with no exports are typically removed in modern Python packaging. Clients import from submodules directly (models.deep_learning, models.schemas, models.simulator.*).
-
-#### 🟢 `models/deep_learning.py` — grade C · edit
-- **Does:** Phase 5 neural network models: LSTM form predictor, Transformer attention model, Squad interaction model (GNN-inspired), DeepEnsemble meta-learner, MatchSequenceDataset, DeepModelTrainer, DeepPredictor. Conditional on torch availability.
-- **Talks to:** imported by: scripts/analysis/calibration_analysis.py, scripts/models/train_xg.py, scripts/prediction/ensemble_prediction_engine.py. imports: config/settings.py.
-- **Quality signals:** 1021 LOC, three neural network classes + trainer + predictor. Uses __future__ annotations, proper type hints (Dict, List, Optional, Tuple). 15+ errors from Pyright: missing torch/numpy imports (env issue), conditional nn/torch/F reference errors due to try-except TORCH_AVAILABLE guard (defensive but creates static analysis noise). One type error: MatchSequenceDataset.__init__ line 380 assigns None to List[str] parameter. DeepModelTrainer.__init__ line 526-527 assigns None to Path/str parameters. Core logic appears sound but type safety degraded by TORCH_AVAILABLE guard and optional parameter defaults.
-- **Verdict reason:** Add type guards or use TYPE_CHECKING to suppress false Pyright errors from conditional torch imports. Fix type errors: pass non-None values to Path/str parameters in DeepModelTrainer.__init__ and MatchSequenceDataset.__init__. Consider __all__ export list.
-
-#### 🟢 `models/schemas.py` — grade A · keep
-- **Does:** Dataclass definitions for HTML-parsed match data: MatchMetadata, TeamStats, LineupInfo, MatchEvent, MatchData. Used by parser layer to hand off structured data.
-- **Talks to:** imported by: parser/events.py, parser/lineups.py. No internal imports.
-- **Quality signals:** Well-documented dataclasses (docstrings on each), uses __future__ annotations, from __future__ import, proper type hints (Optional, list[dict]). ~75 LOC, concise schema definition. No dead code or import errors. Stable and reusable across parser/storage.
-
-#### ⚫ `models/simulator/__init__.py` — grade D · **delete**
-- **Does:** Package initializer documenting the unified match simulator plan (references unified-simulator-plan-v3.md).
-- **Talks to:** No imports or exports.
-- **Quality signals:** 5 LOC docstring only. Documents intent but is not imported anywhere.
-- **Verdict reason:** Empty package initializer. Documentation should live in a README or the referenced plan file, not in __init__.py.
-
-#### ⚫ `models/simulator/backtests/__init__.py` — grade D · **delete**
-- **Does:** Package initializer describing backtest harness interface: walk-forward by season, resolve odds, apply stake policies, emit per-market/threshold/source/policy reports with bootstrap CIs.
-- **Talks to:** No imports or exports.
-- **Quality signals:** 17 LOC docstring only. Helpful documentation of the backtest architecture but not imported anywhere.
-- **Verdict reason:** Empty package initializer. The documented interface is defined in harness.py, not here. Move docstring to harness.py module docstring or a README.
-
-#### 🧪 `models/simulator/backtests/harness.py` — grade B · keep
-- **Does:** BacktestHarness orchestrates historical P&L backtests: walk-forwards by season, applies predictor, resolves odds via fallback chain, applies stake policies, returns BacktestReport with per-market/threshold/source ROI stats and bootstrap CIs.
-- **Talks to:** imported by: tests/simulator/test_backtest_harness.py. imports: (none detected in fact card, but reads .report and .roi_bootstrap). Defines: BinaryMarket, MulticlassMarket, Predictor protocol, BacktestHarness class with run() method.
-- **Quality signals:** 422 LOC, well-structured. Uses __future__ annotations, type hints (pd.DataFrame, np.ndarray). Two Pyright errors: missing numpy/pandas imports (env issue, not code quality). Docstrings on major methods. Orchestrates BinaryMarket, MulticlassMarket, odds resolution, stake policies. Test-only usage suggests live functionality is tested but not yet called from scripts/.
-
-#### 🧪 `models/simulator/backtests/odds_fallback.py` — grade A · keep
-- **Does:** Odds resolution fallback chain: tries Pinnacle closing -> market avg -> B365 -> opening. Tags each bet with source label for per-source ROI slicing to detect selection bias. Raises NoOddsAvailable if all sources missing.
-- **Talks to:** imported by: tests/simulator/test_backtest_harness.py. Defines: NoOddsAvailable exception, BinaryOdds, MulticlassOdds dataclasses, resolve_odds_binary(), resolve_odds_multiclass(), deoverround_binary(), deoverround_multiclass().
-- **Quality signals:** 94 LOC, well-documented (clear fallback strategy in docstring). Frozen dataclasses, proper type hints. Clean separation of concerns: BinaryOdds vs MulticlassOdds, source labeling. No import errors. Test coverage present.
-
-#### 🧪 `models/simulator/backtests/report.py` — grade A · keep
-- **Does:** BacktestReport and BacktestRunMetadata dataclasses: canonical nested JSON-serializable schema for all backtest runs. Structure: report.markets[market][threshold][stake_policy][odds_source] -> ROIStats. Methods: to_json_dict(), write(path), summary_rows().
-- **Talks to:** imported by: models/simulator/backtests/harness.py (in BacktestHarness.run()). imports: roi_bootstrap.ROIStats. Defines: BacktestRunMetadata, BacktestReport.
-- **Quality signals:** 84 LOC. Well-documented nested schema. Proper type hints (dict[str, dict[...]]). Dataclasses with @dataclass decorator. Methods have type hints. No import errors. Stable, JSON-serializable design allows comparison across predictors/models.
-
-#### 🧪 `models/simulator/backtests/roi_bootstrap.py` — grade B · keep
-- **Does:** ROIStats class and compute_roi_stats() function: calculates ROI, Sharpe ratio, max drawdown, bootstrap confidence intervals, and longest losing streak from a sequence of bet records.
-- **Talks to:** imported by: models/simulator/backtests/report.py (ROIStats field type), tests/simulator/test_backtest_harness.py. Defines: ROIStats class, compute_roi_stats() function.
-- **Quality signals:** 111 LOC. Proper type hints. Computes multiple risk metrics (Sharpe, max DD, losing streak). Bootstrap CI logic appears robust. Test coverage present. No import errors detected.
-
-#### 🧪 `models/simulator/backtests/stake_policies.py` — grade B · keep
-- **Does:** Betting stake policy models: BetInput, StakePolicy protocol, FlatStake, KellyStake, NoStake implementations. Defines stake allocation for different risk strategies.
-- **Talks to:** imported by: tests/simulator/test_backtest_harness.py. Defines: BetInput, StakePolicy, FlatStake, KellyStake, NoStake, DEFAULT_POLICIES constant.
-- **Quality signals:** 86 LOC. Well-structured policy pattern. Type hints present. Dataclass-based. No import errors.
-
-#### ⚫ `models/simulator/base_rates/__init__.py` — grade D · **delete**
-- **Does:** Package initializer documenting rate estimator interface: fit() and predict() methods consumed by engine/simulator.py.
-- **Talks to:** No imports or exports.
-- **Quality signals:** 12 LOC docstring only. Documents estimator protocol but not imported anywhere.
-- **Verdict reason:** Empty package initializer. Documentation belongs in README or estimator class docstrings, not here.
-
-#### 🟢 `models/simulator/base_rates/card_rates.py` — grade B · keep
-- **Does:** CardRateEstimator: fits Poisson regression model on features_serie_a.parquet to predict per-team yellow/red card rates. Used by simulator to populate card event counts.
-- **Talks to:** imported by: scripts/prediction/simulate_upcoming.py, tests/simulator/test_phase2_rates.py. Defines: CardRateEstimator class, DEFAULT_CARD_FEATURES, REF_STRICTNESS_SCALE constants.
-- **Quality signals:** 120 LOC. Proper type hints. Logging present. No import errors. Implements fit() and predict() estimator interface.
-
-#### 🟢 `models/simulator/base_rates/corner_rates.py` — grade B · keep
-- **Does:** CornerRateEstimator: fits Poisson regression model on features_serie_a.parquet to predict per-team corner rates. Used by simulator to populate corner event counts.
-- **Talks to:** imported by: scripts/prediction/simulate_upcoming.py, tests/simulator/test_phase2_rates.py. Defines: CornerRateEstimator class, DEFAULT_CORNER_FEATURES.
-- **Quality signals:** 96 LOC. Type hints present. Logging. Implements fit() and predict() estimator interface. No import errors.
-
-#### 🟢 `models/simulator/base_rates/lineup_allocator.py` — grade B · keep
-- **Does:** Allocates simulated shots to individual players based on historical lineup and role profiles. Functions: allocate_team_shots_to_players(), resolve_lineup_from_history(), _top11_from_profiles(). Reads from LINEUPS_PATH parquet file.
-- **Talks to:** imported by: scripts/prediction/simulate_upcoming.py, tests/simulator/test_phase5_player_props.py. imports: models/simulator/base_rates/player_profiles.py. Defines: allocate_team_shots_to_players(), resolve_lineup_from_history(), _top11_from_profiles().
-- **Quality signals:** 126 LOC. Type hints present. Imports player_profiles module. Logging. Reads PROJECT_ROOT/LINEUPS_PATH. No import errors.
-
-#### 🟢 `models/simulator/base_rates/player_profiles.py` — grade B · keep
-- **Does:** PlayerProfile and PlayerProfileStore classes: loads player match stats from parquet, maintains positional priors (for imputation), handles per-player statistics (shots, tackles, passes, etc). Functions: load_player_match_stats(), _positional_prior().
-- **Talks to:** imported by: models/simulator/base_rates/lineup_allocator.py, scripts/prediction/simulate_upcoming.py, tests/simulator/test_phase5_player_props.py. Defines: PlayerProfile, PlayerProfileStore, load_player_match_stats(), _positional_prior(), POSITIONAL_PRIORS constant.
-- **Quality signals:** 212 LOC. Type hints present. Two classes for storing player stats and profiles. Logging. Reads PLAYER_STATS_PATH. No import errors.
-
-#### 🟢 `models/simulator/base_rates/shot_generator.py` — grade B · keep
-- **Does:** ShotRateEstimator: fits Poisson regression on features_serie_a.parquet to predict per-team shot and shot-on-target rates.
-- **Talks to:** imported by: scripts/prediction/simulate_upcoming.py, tests/simulator/test_phase2_rates.py. Defines: ShotRateEstimator class, DEFAULT_SHOT_FEATURES.
-- **Quality signals:** 98 LOC. Type hints. Implements fit() and predict() estimator interface. No import errors.
-
-#### ⚫ `models/simulator/engine/__init__.py` — grade D · **delete**
-- **Does:** Package initializer documenting the simulator core engine (Phase 1): MatchSimulation data structure and simulate_match() public entry point, with Dixon-Coles τ correction in dixon_coles.py.
-- **Talks to:** No imports or exports.
-- **Quality signals:** 6 LOC docstring only. Not imported anywhere.
-- **Verdict reason:** Empty package initializer. Documentation should be in simulator.py module docstring.
-
-#### 🟢 `models/simulator/engine/dixon_coles.py` — grade B · keep
-- **Does:** Dixon-Coles goal model implementation: dc_correction(), dc_joint_pmf(), sample_dc_goals(), fit_tau_mle(). Implements τ parameter correction for Poisson goal sampling to account for low-scoring match bias.
-- **Talks to:** imported by: scripts/prediction/simulate_upcoming.py, tests/simulator/test_simulator_engine.py. Defines: dc_correction(), dc_joint_pmf(), sample_dc_goals(), fit_tau_mle().
-- **Quality signals:** 175 LOC. Type hints. Well-documented functions with docstrings. Implements statistical correction model. No import errors.
-
-#### 🟢 `models/simulator/engine/simulator.py` — grade A · keep
-- **Does:** MatchSimulation core data structure and simulate_match() entry point. Simulates one match: samples home/away goals via Poisson/Dixon-Coles, generates shots/cards/corners/own goals from rate estimates, returns structured MatchSimulation with play-by-play events.
-- **Talks to:** imported by: models/simulator/markets.py, scripts/prediction/simulate_upcoming.py, tests/simulator/test_phase2_rates.py, test_phase5_player_props.py, test_simulator_engine.py. Defines: MatchSimulation class, _match_seed(), simulate_match().
-- **Quality signals:** 359 LOC. Well-structured MatchSimulation dataclass. Type hints throughout. Proper docstrings. Core entry point simulate_match() is reused across tests and scripts. No import errors.
-
-#### 🟢 `models/simulator/markets.py` — grade B · keep
-- **Does:** Market probability aggregation: all_player_market_probs(), all_phase2_market_probs(), all_goal_market_probs(). Converts MatchSimulation output into market-ready probability estimates (H/D/A, over/under goals, player props).
-- **Talks to:** imported by: scripts/prediction/simulate_upcoming.py, tests/simulator/test_phase2_rates.py, test_phase5_player_props.py. imports: models/simulator/engine/simulator.py. Defines: all_player_market_probs(), all_phase2_market_probs(), all_goal_market_probs().
-- **Quality signals:** 93 LOC. Type hints. Imports simulator.MatchSimulation. Clean separation of simulation output from market pricing. No import errors.
-
 
 ### `web/` — 5 files
 
@@ -885,7 +667,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imported by: cli.py. Imports: config/settings.py, features/build.py, ml/feature_selection.py, scripts/models/{train_xg,train_over_under,goal_process}.py, scripts/pipeline/{health_check,notify,run_full_pipeline}.py, scripts/utils/match_timing.py; runs `scripts/models/retrain_no_odds_catboost.py` as a subprocess.
 - **Quality signals:** `tests/test_weekly_retrain.py` (order of the steps, verdicts, the copies and rollback, the gates that follow a release). Flags: `--check`, `--force`, `--dry-run`, `--rollback [VERSION]`, `--history`.
 
-### `scripts/models/` — 15 files
+### `scripts/models/` — 10 files
 
 #### 🟢 `scripts/models/__init__.py` — grade A · keep
 - **Does:** Module initialization that provides a shared load_predictions() helper to load match predictions from JSON files in data/upcoming.
@@ -934,13 +716,8 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/models/train_xg.py` — grade A · keep
 - **Does:** Trains the two xG regressors (`xg_home.cbm` / `xg_away.cbm`) walk-forward and releases them only through `evaluate_gate`: Poisson-deviance skill >= 0.02 and paired z >= 2.5 over the training seasons' average on the same matches, not measurably worse than the regressors on file (their out-of-fold predictions, `xg_oof.parquet`), and a final fit with trees and predictions that vary. Writes `xg_metadata.json` (the gate, the inputs, the measured goal shift and whether it ships). `--dry-run` writes nothing. Until 2026-12-05 this was `train_unified.py` (seven modes, six of them writing model files with no gate).
-- **Talks to:** Called in-process by `weekly_retrain.retrain_xg_models`; `python -m scripts.models.train_xg [--dry-run]` by hand. Read by `ensemble_prediction_engine.XGPredictor` (the model files and the metadata's goal shift). Imports: config.settings, features.build, ml.calibration (goal shift, deviance), ml.data (impute_by_name), ml.evaluation, ml.feature_selection, ml.poisson. `scripts/analysis/high_confidence_analyzer.py` imports its `time_series_split`.
+- **Talks to:** Called in-process by `weekly_retrain.retrain_xg_models`; `python -m scripts.models.train_xg [--dry-run]` by hand. Read by `ensemble_prediction_engine.XGPredictor` (the model files and the metadata's goal shift). Imports: config.settings, features.build, ml.calibration (goal shift, deviance), ml.data (impute_by_name), ml.evaluation, ml.feature_selection, ml.poisson.
 - **To change:** the gate's floors are `GATE_MIN_SKILL` / `GATE_MIN_Z` / `INCUMBENT_WORSE_Z`; a new input must be served before kickoff (`unserved_columns`, `POST_MATCH_EXACT`). Tests: `tests/test_train_xg.py`.
-
-#### 🔧 `scripts/models/train_walkforward.py` — grade A · keep
-- **Does:** Core walk-forward training for diagnostic models, ensuring NO information from eval season leaks into training data; used by 7 diagnostic/ablation scripts.
-- **Talks to:** Imported by nothing since 2026-12-06 (the April diagnostics that read its fold models are deleted); run by hand. Imports: ml.feature_selection.
-- **Quality signals:** 80 lines shown. Strict time-series separation: models trained on seasons < eval_season only, excludes raw odds (independence from market), per-(league, market, eval_season) artifacts, honest evaluation (never mixed with training data). Used heavily by diagnostic suites.
 
 #### ⚫ `scripts/models/validate_league_deployment.py` — grade F · **delete**
 - **Does:** Validate deployed models across leagues.
@@ -948,7 +725,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** Zero importers, dead_candidate, minimal imports.
 - **Verdict reason:** Abandoned validation stub.
 
-### `scripts/prediction/` — 19 files
+### `scripts/prediction/` — 12 files
 
 #### ⚫ `scripts/prediction/__init__.py` — grade A · keep
 - **Does:** Module docstring documenting the prediction engines package.
@@ -969,11 +746,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **To change which components are graded, edit `CORE` and `OU_LINES` here.** When a refit deploys is `REFIT_N` / `REFIT_Z`; the ML share default is held equal to `DEFAULT_ML_BLEND_WEIGHT` in `scripts/models/over_under_model.py` by a test.
 - **Quality signals:** `tests/test_component_ledger.py`, `tests/test_post_settlement_risk_check.py`, `tests/test_atomic_json_writes.py`. `refit_weights` counts only settled rows that hold every `CORE` component, including `market`, so a row snapshotted with no market price never counts toward `REFIT_N`.
 
-#### 🔧 `scripts/prediction/compute_shadow_roi.py` — grade B · keep
-- **Does:** Joins shadow predictions, manual odds, and settled outcomes to compute per-market ROI with bootstrap CI.
-- **Talks to:** imports: models/simulator/backtests/roi_bootstrap.py. No recorded importers; one-shot diagnostic script.
-- **Quality signals:** 100+ lines of focused logic for bet settlement: _total_goals, _resolve_1x2, _settle_binary, _settle_multiclass functions. Handles binary/multiclass markets with Brier scoring. Edge-threshold parameterization. Type hints present. README docstring with usage examples. Missing: test coverage for complex market logic.
-
 #### 🟢 `scripts/prediction/current_form_calculator.py` — grade B · keep
 - **Does:** Calculates real-time team form metrics (W/D/L, pts, goals, form_status) from recent matches, fed by 5 other modules.
 - **Talks to:** imports: config/settings.py, config/team_names.py. Imported by: ensemble_prediction_engine.py, generate_epl_supplementary.py, tests/test_edge_cases.py, tests/test_feature_impact.py
@@ -981,7 +753,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/prediction/ensemble_prediction_engine.py` — grade A · keep
 - **Does:** One row per upcoming fixture. The served 1X2 is the no-odds CatBoost the release gate scores, through the class bias its walk-forward measured (`ENSEMBLE_WEIGHTS` = the model alone since 2026-12-05; `one_x_two_source` says `model` or `stand_in`; the 1X2 model is `catboost_no_odds.cbm` or nothing, never an older ungated file; `pick_of` is the pick). The xG models' Poisson, the line-up xG leg, the de-vigged price and the O/U models' P(over) are computed beside it (`component_predictions`) and graded by `component_ledger.py`; a leg gets a share only from that ledger's refit (`data/models/ensemble_weights.json`), the price never. To change what is served: `EnsemblePredictor._mix_weights` (the shares) and `_combine_predictions`. A row's `home_xg` / `away_xg` / `expected_goals` are the xG models' two numbers or absent (`served_expected_goals`): until 2026-12-06 a row the regressors gave nothing for was filled from the 1X2 probabilities by a typed formula.
-- **Talks to:** imports: config/leagues.py, config/settings.py, features (build, enhanced_momentum, formation_analysis, market_intelligence, player_xg_model, venue), ml (calibration, data, ensemble), scraper/injuries.py, scripts/data/odds_fetcher.py, scripts/prediction/current_form_calculator.py, predict_unified.py (`load_upcoming_matches`, `identify_all_factors`: labels), referee_integration.py, weather_integration.py, scripts/utils/match_timing.py. Imported by: run_full_pipeline.py, weekly_retrain.py, predict_league.py, health_check.py, component_ledger.py, betting_unified.py, features/build.py, model_challenger.py, comprehensive_markets.py, calibration_analysis.py, backtest_unified.py
+- **Talks to:** imports: config/leagues.py, config/settings.py, features (build, enhanced_momentum, formation_analysis, market_intelligence, player_xg_model, venue), ml (calibration, data, ensemble), scraper/injuries.py, scripts/data/odds_fetcher.py, scripts/prediction/current_form_calculator.py, predict_unified.py (`load_upcoming_matches`, `identify_all_factors`: labels), weather_integration.py, scripts/utils/match_timing.py. Imported by: run_full_pipeline.py, weekly_retrain.py, predict_league.py, health_check.py, component_ledger.py, betting_unified.py, features/build.py
 - **Quality signals:** 4,400 lines; classes XGPredictor, MLClassifier, PlayerXGPredictor, _PipelineRow, FeatureBuilder, OverUnderPredictor, EnsemblePredictor. Tests: test_served_1x2.py (what is served), test_ensemble_predictions.py, test_upcoming_feature_rows.py, test_served_inputs.py, test_class_bias.py.
 
 #### 🟢 `scripts/prediction/generate_epl_supplementary.py` — grade B · keep
@@ -1001,11 +773,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **To change X:** what the model reads → `ClubHistory.rows` + `FEATURES` (then re-run `--validate`; the weekly job does). The gate → `SKILL_GATE` / `Z_GATE` / `MIN_GATE_MATCHES`. When the file is rewritten → `is_stale`. Who is left out → `listed_out` (injury list) and the ban features (`YELLOW_BAN_COUNTS` / `is_ban_count`: the cautions that carry a ban, counted without the two of a second-yellow sending-off). The pitch place a man is drawn at → `_SLOT_LABEL` / `_label` (display only).
 - ⚠️ A club's SECOND unplayed fixture has its own model (`AFTER`: no ban inputs) and is `provisional`; a third says nothing. A new input must be served exactly as trained: `tests/test_lineup_predictor.py::test_a_fixture_is_served_on_the_row_it_is_trained_on_once_played`.
 
-#### 🔧 `scripts/prediction/make_manual_odds_template.py` — grade A · keep
-- **Does:** Generates blank JSON template for user to manually enter bookmaker odds for shadow predictions (Track 2 workflow).
-- **Talks to:** No imports or importers recorded; one-shot standalone utility.
-- **Quality signals:** 215 lines of focused UI/data generation. Reads simulator_shadow_log.json, writes template with blank odds fields + predicted probs for reference. MARKETS_TO_REQUEST constant: 70+ market labels (1X2, O/U, BTTS, cards, corners, AH, shots, SOT). Functions: build_template_for_fixture, run, main. Preserve-existing flag to keep already-filled odds. Clear usage instructions embedded. All necessary type hints.
-
 #### 🟢 `scripts/prediction/predict_league.py` — grade B · keep
 - **Does:** Multi-league prediction router that runs ensemble predictions parameterized by league (Serie A, Premier League, etc.).
 - **Talks to:** imports: config/settings.py (DATA_DIR, MODELS_DIR, LEAGUES, DEFAULT_LEAGUE). Imported by: scripts/pipeline/run_full_pipeline.py
@@ -1015,16 +782,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Upcoming fixtures (`load_upcoming_matches`, over the fixture-source helpers of scripts/utils/match_timing.py) and the situation LABELS of a match (`identify_all_factors`: big stadium, hot home, ...). A label moves no number: the typed lift tables, `factor_predict`, `UnifiedPredictor` and the CLI were deleted on 2026-12-05.
 - **Talks to:** imports: config/settings.py, scripts/utils/match_timing.py. Imported by: scripts/prediction/ensemble_prediction_engine.py, scripts/pipeline/health_check.py, tests/test_served_1x2.py, tests/test_upcoming_fixture_sources.py, tests/test_integration.py, tests/test_pipeline.py
 - **Quality signals:** 145 lines. `tests/test_served_1x2.py::test_nothing_typed_is_left_to_serve_a_1x2` fails if a typed table comes back.
-
-#### 🧪 `scripts/prediction/settle_shadow_log.py` — grade B · keep
-- **Does:** Settles shadow predictions against actual match outcomes; computes Brier scores, accuracy, log-loss per market; appends to growing ledger.
-- **Talks to:** No recorded importers; imported by: tests/simulator/test_shadow_pipeline.py
-- **Quality signals:** 336 lines of comprehensive settlement logic. Functions: _load_actuals_for_fixtures, _settle_binary, _settle_multiclass, settle_fixture, run, main. Loads matches.parquet + Sofascore + events to construct actuals. Scores 1X2, double chance, O/U, BTTS, AH, corners/cards/shots, top scorers. Per-market aggregation with Brier/accuracy/log-loss. Type hints throughout. Used by test_shadow_pipeline.py; not imported by production.
-
-#### 🔧 `scripts/prediction/simulate_upcoming.py` — grade B · keep
-- **Does:** Runs full simulator (Poisson/Dixon-Coles + Phase 2 corners/cards/shots + Phase 5 player profiles) on upcoming fixtures; outputs shadow predictions to simulator_shadow_log.json.
-- **Talks to:** imports: models/simulator/base_rates/card_rates.py, corner_rates.py, lineup_allocator.py, player_profiles.py, shot_generator.py, models/simulator/engine/dixon_coles.py, simulator.py, models/simulator/markets.py. No recorded importers; one-shot runner.
-- **Quality signals:** 80+ lines with 3 key functions: _fit_all_models, _predict_lambdas, _find_feature_row, run, main. Imports 6 simulator modules for complete match simulation. Loads features.parquet, fits Poisson/Dixon-Coles per league, runs N_TRIALS simulations per fixture. Deterministic per (match_key, seed) for shadow integrity. Missing: input validation, error handling for missing features.
 
 #### 🟢 `scripts/prediction/standings_generator.py` — grade A · keep
 - **Does:** Generates current Serie A standings from matches.parquet; computes position, points, W/D/L, GF/GA/GD, and last-5 form string.
@@ -1036,7 +793,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** imports: config/settings.py. Imported by: scripts/prediction/ensemble_prediction_engine.py, scripts/prediction/generate_epl_supplementary.py, tests/test_edge_cases.py, tests/test_feature_impact.py
 - **Quality signals:** 100+ lines with STADIUM_COORDS hardcoded for 50+ teams (Serie A + EPL). 4 public functions: get_weather_forecast, classify_weather, get_weather_impact, fetch_all_match_weather. Open-Meteo API call with fallback to historical patterns. Weather impact quantified (rain +0.20 goals, wind -0.22 goals, rain +3.2% home win, cold +5% cards). Type hints present. Missing: validation of Open-Meteo API reliability, caching strategy.
 
-### `scripts/betting/` — 22 files
+### `scripts/betting/` — 19 files
 
 #### 🟢 `scripts/betting/__init__.py` — grade A · keep
 - **Does:** Package marker with module docstring documenting betting systems, staking, market analysis, and bet journals.
@@ -1136,77 +893,24 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imports: scripts/betting/__init__.py (via ledger); Imported by: none
 - **Quality signals:** 50 LOC; clean CLI interface with --quiet/--json flags; runs ledger.verify_invariants() and formats output; intentionally not imported (run as: python -m scripts.betting.verify_invariants); production utility for ledger repair
 
-### `scripts/analysis/` — 15 files
+### `scripts/analysis/` — 5 files
 
 #### 🟢 `scripts/analysis/__init__.py` — grade A · keep
 - **Does:** Module marker with module-level documentation string for analysis package.
 - **Talks to:** none
 - **Quality signals:** Simple init file with docstring; zero complexity; serves as documentation for package purpose (backtesting, diagnostics, performance reporting, data audits)
 
-#### ⚫ `scripts/analysis/backtest_multimarket.py` — grade B · keep (CLEANUP_PLAN keep-list, 2026-06-01: valid standalone; reconciled 2026-09-06)
-- **Does:** Backtests 3 betting markets (1X2, O/U 2.5, Asian Handicap) against Pinnacle sharp odds with lineup-adjusted xG comparison.
-- **Talks to:** imports: config/settings.py (DATA_DIR, KELLY_FRACTION, atomic_write_json), features/player_xg_model.py (LineupXGPredictor, PlayerXGDatabase), ml/ensemble.py (build_fold_models), scripts/analysis/backtest_unified.py (enable_walk_forward_backtest, predict_ensemble), scripts/betting/betting_unified.py (calculate_kelly, remove_overround), scripts/utils/match_timing.py (now_utc), storage/paths.py (features_path); imported_by: none (hand-run)
-- **Quality signals:** Well-structured with edge threshold sweeps, Poisson matrix calculations, situational context tagging. Imports player_xg_model but code snippet shows no usage of it. Has CLI entry point (argparse). Fact card says dead_candidate=true, no importers. Based on code it appears to be an older backtest variant (suggests lineup-adjusted xG comparison) superseded by backtest_unified.py
-- **Improve:** If genuinely unused, remove it. If it provides a specific multi-market capability not in backtest_unified, refactor it as a callable mode within backtest_unified rather than a standalone script
-- **⚠️ Missing connection:** Imports features/player_xg_model.py without using it; likely superseded by backtest_unified.py which consolidates all backtest modes
-- **Verdict reason:** Dead candidate with zero importers (fact card contradiction on imported_by; the fact card is source of truth). Appears superseded by backtest_unified.py. Remove to reduce maintenance burden
-
-#### 🔧 `scripts/analysis/backtest_net_squad_delta.py` — grade B · keep
-- **Does:** A/B walk-forward backtest of whether `net_squad_delta_diff` helps the 1X2 CatBoost model. It runs the production `walk_forward_validate` twice on the same folds, params and seeds, once on the locked feature list without the column and once with it, computing the delta fresh with `compute_net_squad_delta` for 2020-21 to 2025-26 (zeros for earlier seasons). Prints last-three-fold accuracy, log-loss, Brier and draw F1, and writes `data/models/universal/net_squad_delta_backtest.json` with a PASS/FAIL verdict. Reads the features frame through `storage.paths.features_path`. Run: `python -m scripts.analysis.backtest_net_squad_delta`.
-- **Talks to:** imports `config/settings.py` (`MODELS_DIR`, `atomic_write_json`), `features/transfer_impact_analysis.py` (`compute_net_squad_delta`), `ml/config.py` (`LABEL_MAP`, `ValidationConfig`), `scripts/models/retrain_no_odds_catboost.py` (`load_current_feature_set`, `walk_forward_validate`), `storage/paths.py` (`features_path`). imported_by: nothing. No plist, no string reference.
-- **Liveness / State:** hand-run tool; nothing scheduled or imported reaches it (repo-wide grep finds only its own docstring and DATA_CATALOG.md). It is the harness for the gate in `features/build.py`, where `net_squad_delta_diff` and its two side columns are still excluded from the ML feature list. No result file is on disk. Local data only, no network (its inputs are the Transfermarkt transfer and market-value parquets).
-- **Quality signals:** no tests. The verdict is the sign of the log-loss change over the last three folds, with no paired test, so it is not the 1X2 release gate (`evaluate_gate` in `scripts/models/retrain_no_odds_catboost.py`) and a PASS here would not by itself clear that gate. `DELTA_SEASONS` is a literal list.
-
-#### 🟢 `scripts/analysis/backtest_unified.py` — grade A · keep
-- **Does:** Unified backtesting framework consolidating all backtesting capabilities: walk-forward ensemble accuracy, full betting P&L simulation, real-odds value betting, ML cross-validation, with modes for accuracy/betting/value/ml-walkforward/all.
-- **Talks to:** imports: config/settings.py (DATA_DIR, KELLY_FRACTION, MODELS_DIR, atomic_write_json), ml/ensemble.py (WeightedAverageEnsemble, load_fold_model), ml/evaluation.py (_multiclass_brier, expected_calibration_error, ranked_probability_score), ml/poisson.py (poisson_win_prob), ml/walk_forward.py (walk_forward_split), scripts/utils/match_timing.py (now_utc), storage/paths.py (features_path); imported_by: scripts/analysis/backtest_multimarket.py and tests
-- **Quality signals:** Large, well-structured consolidation of multiple backtest modes. Lazy-loads ML classifier, walk-forward fold models, and isotonic calibrator. Implements multiple backtest modes (accuracy, betting, value, ml-walkforward, all) with clear command-line interface. Data leakage prevention (USE_ISOTONIC_CALIBRATION=False by default). Walk-forward mode support. Used by optimize scripts and integration tests. ~150 lines read shows solid architecture with proper abstraction
-
-#### ⚫ `scripts/analysis/calibration_analysis.py` — grade B · keep (CLEANUP_PLAN keep-list, 2026-06-01: valid standalone; reconciled 2026-09-06)
-- **Does:** Analyzes and fixes model calibration using temperature scaling and Platt scaling across XG, ML, player XG, and deep learning predictors.
-- **Talks to:** imports: config/settings.py, models/deep_learning.py, scripts/prediction/ensemble_prediction_engine.py (EnsemblePredictor, XGPredictor, MLClassifier, PlayerXGPredictor); imported_by: none
-- **Quality signals:** Implements CalibrationAnalyzer class with load_data, get_model_predictions, temperature scaling, Platt scaling. Has --fix option for applying fixes. Imports multiple predictor classes. Fact card: dead_candidate=true, zero importers. Code snippet shows it loads predictors but the test set code is incomplete (line 100 cuts off). Suggests this is exploratory Phase 1.2 work that was not integrated into production
-- **Improve:** Either integrate calibration fixes into the ensemble pipeline automatically or delete. If calibration remains important, codify the fixes directly into ensemble/walk_forward rather than leaving as standalone analysis
-- **⚠️ Missing connection:** Imports ensemble_prediction_engine but no downstream integration; likely abandoned calibration experiment from Phase 1
-- **Verdict reason:** Dead candidate with zero importers. Exploratory Phase 1 work that was not integrated. Likely superseded by production calibration in backtest_unified. Remove
-
 #### 🟢 `scripts/analysis/clv_analysis.py` — grade A · keep
 - **Does:** Analyzes Closing Line Value (CLV) to determine which bet types beat the closing line, linking CLV data with actual P&L to identify sustained edges vs luck/unluck.
 - **Talks to:** imported_by: scripts/pipeline/scheduler.py; imports: none (uses DATA_DIR/BETTING_DIR constants defined inline)
 - **Quality signals:** Well-designed analysis: load_clv_with_pnl reads bet_journal.json (each bet carries its own closing price), analyze_by_market computes per-market CLV + P&L, analyze_trends detects time-based patterns, analyze_by_edge_bucket and analyze_by_selection provide segmented views. Comprehensive output with generate_full_report and print_report. Used by scheduler. Pure function structure, no external dependencies beyond json/logging
 
-#### ⚫ `scripts/analysis/data_quality_report.py` — grade B · keep (CLEANUP_PLAN keep-list, 2026-06-01: valid standalone; reconciled 2026-09-06)
-- **Does:** Comprehensive data quality audit: checks parquet row counts, season coverage, null percentages, team name consistency, xG cross-reference (FBref vs Understat), data freshness, and feature performance monitoring.
-- **Talks to:** imports: config/settings.py (DATA_DIR, SEASONS), config/team_names.py (TEAM_NAME_MAP), scraper/injuries.py; imported_by: none
-- **Quality signals:** Thorough audit with 7 check categories (parquet files, season coverage, null %, team names, xG cross-ref, data freshness, features). Builds TEAM_NAME_VARIANTS from TEAM_NAME_MAP. Code snippet shows check_parquet_files and check_season_coverage functions with proper error handling. Fact card: dead_candidate=true, zero importers. Suggests this is a one-off diagnostic run, not integrated into pipeline
-- **Improve:** If data quality monitoring is important, either integrate checks into the pipeline as pre-flight validation or run periodically via scheduler. As-is it's a standalone audit tool that rots. Consider converting to a health_check module if periodic validation is needed
-- **⚠️ Missing connection:** Imports feature/understat_features and scraper/injuries but uses them only for checks, not feedback
-- **Verdict reason:** Dead candidate with zero importers. One-off diagnostic tool that doesn't integrate into pipeline. If data quality checks are needed, codify them into pipeline health checks or converter. Remove to reduce clutter
-
-#### ⚫ `scripts/analysis/feature_importance_analysis.py` — grade B · keep (CLEANUP_PLAN keep-list, 2026-06-01: valid standalone; reconciled 2026-09-06)
-- **Does:** Analyzes feature importance using SHAP and CatBoost, identifying noisy features and ranking feature contributions to predictions.
-- **Talks to:** imports: config/settings.py (DATA_DIR, MODELS_DIR); imports optional: shap, catboost; imported_by: none
-- **Quality signals:** Implements FeatureImportanceAnalyzer with load_data and load_model. Optional SHAP/CatBoost imports with fallback warnings. Loads features.parquet and universal/classifier_extended.cbm. Code snippet shows initialization and basic loading logic. Fact card: dead_candidate=true, zero importers. Phase 1.3 exploration, not integrated
-- **Verdict reason:** Dead candidate with zero importers. Exploratory Phase 1.3 work. Feature importance insights are valuable but should be codified into feature selection/engineering rather than left as a standalone analysis tool. Remove
-
 #### 🟢 `scripts/analysis/feedback_analyzer.py` — grade B · keep
 - **Does:** The prediction archive and its grader. `archive_predictions()` (called by the prediction engine right after it writes `predictions.json`) keeps, per match, the forecast it was served with at kickoff: a row is replaced by every forecast made before the kickoff, by the file's own `generated_at`, and by none made after (first-write-wins until 2026-12-05, which graded the forecast of up to two weeks before); a fixture whose date moved keeps one row. `match_predictions_to_results(league="serie_a")` joins every entry of `data/upcoming/predictions_archive.json` to the played rows of `data/parsed/matches.parquet` on date plus normalised team names, with a plus or minus three day fallback for moved kickoffs, and grades HOME/DRAW/AWAY from the score. `read_grading_table` reads only the date, team, score and league columns (never `result`) and raises `GradingUnavailable` when the table is missing, unreadable or lacks one of them, so "cannot grade" is never reported as "nothing played". Also `brier_score`, `compute_overall_metrics`, `compute_method_brier_scores`, `compute_factor_effectiveness`, `compute_xg_accuracy`, `compute_factor_count_accuracy`, and `run_feedback_analysis`, which writes `data/feedback/analysis.json`.
-- **Talks to:** imports `config/settings.py` (`DATA_DIR`, `atomic_write_json`), `config/team_names.py` (`normalize_team`), `ml/statistical_validation.py` (accuracy and significance helpers, imported lazily), `scripts/utils/json_utils.py` (`load_json_safe`), `scripts/utils/match_timing.py` (`now_utc`). imported_by: `web/app.py` (`_build_track_record`, `api_track_record`, `api_system`), `scripts/pipeline/health_check.py` (`check_predictions_graded`), `scripts/pipeline/learning_loop.py` (`_run_prediction_audit`), `scripts/pipeline/run_full_pipeline.py` (step 29, `run_feedback_analysis`).
+- **Talks to:** imports `config/settings.py` (`DATA_DIR`, `atomic_write_json`), `config/team_names.py` (`normalize_team`), `ml/statistical_validation.py` (accuracy and significance helpers, imported lazily), `scripts/utils/json_utils.py` (`load_json_safe`), `scripts/utils/match_timing.py` (`now_utc`). imported_by: `web/app.py` (`_build_track_record`, `api_track_record`, `api_system`), `scripts/pipeline/health_check.py` (`check_predictions_graded`), `scripts/pipeline/run_full_pipeline.py` (step 29, `run_feedback_analysis`).
 - **Liveness / State:** live (web/app.py, the full pipeline and the health check import it). It reads only our own archive and the ESPN-built match table, so no dead source is involved. Its only write is `data/feedback/analysis.json` (atomic). No lock and no cache of its own.
 - **To change how a prediction finds its result or what the match table must contain:** edit `match_predictions_to_results` or `GRADER_COLUMNS` in this file.
 - **Quality signals:** `tests/test_track_record_grader.py`, `tests/test_feedback_loop.py`, `tests/test_matches_result_column.py`, `tests/test_health_report.py`, `tests/test_build_espn_record.py`. Only `health_check` catches `GradingUnavailable` by name; `web/app.py` and `run_full_pipeline` handle it inside a broad `except Exception` and print the message. Debt: the module docstring names the wrong module path (`scripts.feedback_analyzer`), and it calls `logging.basicConfig` and edits `sys.path` at import time, even when `web/app.py` imports it.
-
-#### ⚫ `scripts/analysis/high_confidence_analyzer.py` — grade B · keep (CLEANUP_PLAN keep-list, 2026-06-01: valid standalone; reconciled 2026-09-06)
-- **Does:** Analyzes high-confidence predictions strategy: evaluates accuracy ONLY on high-confidence (>65%/70%/75%) predictions to model professional betting approach of quality over quantity.
-- **Talks to:** imports: config/settings.py, ml/config.py (LABEL_MAP), scripts/models/train_xg.py (time_series_split); imported_by: none
-- **Quality signals:** Implements time-series split validation, trains binary classifiers (CatBoostClassifier) for multiple markets (result, home_clean_sheet, away_clean_sheet, home_scores, away_scores, btts, over_2_5, over_1_5). Has BASE_FEATURES list with ~25 features. Code snippet shows train_binary_model and BASE_FEATURES. Fact card: dead_candidate=true, zero importers. Exploratory analysis of high-confidence strategy
-- **Verdict reason:** Dead candidate with zero importers. Exploratory work on high-confidence strategy that was not integrated. Insight (focus on high-confidence predictions) is valuable but should be codified into betting rules or confidence-based filtering in the main pipeline, not left as standalone analysis
-
-#### ⚫ `scripts/analysis/player_data_audit.py` — grade B · keep (CLEANUP_PLAN keep-list, 2026-06-01: valid standalone; reconciled 2026-09-06)
-- **Does:** Audits player data coverage across all seasons: reports per-season row counts in player_stats.parquet and understat_players.parquet, raw HTML file counts, registry coverage, and identifies seasons needing scraping.
-- **Talks to:** imports: config/settings.py (DATA_DIR, RAW_HTML_DIR, SEASONS), storage/paths.py (parsed_path); imported_by: none
-- **Quality signals:** Implements audit_player_stats_parquet and audit_understat_players functions checking row counts, unique players, season coverage. Defines PLAYER_STATS_SEASONS constraint (seasons >= 2017). Code snippet shows proper data validation with .nunique() counts and missing column handling. Fact card: dead_candidate=true, zero importers. One-shot diagnostic, not integrated
-- **Verdict reason:** Dead candidate with zero importers. One-time diagnostic audit. Insights about data coverage should be integrated into data pipeline health checks if ongoing validation is needed. Remove
 
 #### 🟢 `scripts/analysis/player_history.py` — grade A · keep
 - **Does:** Player careers from the match record (a man is his `player_id`: fourteen names are carried by two or three players) and what Transfermarkt's dated squad / transfer pages say about him (value by season, contract, arrival fee). Feeds the player page, the Telegram `/player` card and the "facing his former club" context.
@@ -1218,12 +922,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** imports `config/settings.py` (`atomic_write_json`, `season_file_suffix`), `features/transfer_impact_analysis.py` (`_normalize_name`), `scraper/transfermarkt.py` (`SERIE_A_TEAMS_TM`, `TM_BASE`, `TM_DIR`, `TM_HEADERS`, `current_league_teams`); third party `requests`. imported_by: nothing. No plist, no string reference.
 - **Liveness / State:** hand-run tool. A repo-wide grep (excluding `.venv` and `data/`) finds only the `pyproject.toml` mypy override list and DATA_CATALOG.md, which records a run on 2026-07-14. `data/analysis/` does not exist on this machine, so there is no output on disk. Source is Transfermarkt, which still answers from here.
 - **Quality signals:** no tests. By its own docstring it checks that our scrape mirrors Transfermarkt, not that Transfermarkt is right, and a window that is open makes both pages moving targets. Pitfall: `PREV_SEASON_ID` and `CURR_SEASON_ID` and the season passed to `current_league_teams` are literals for 2026-27 (only the transfers file name is derived), and the output path depends on the working directory.
-
-#### ⚫ `scripts/analysis/validate_player_backfill.py` — grade B · keep (CLEANUP_PLAN keep-list, 2026-06-01: valid standalone; reconciled 2026-09-06)
-- **Does:** Validates backfilled player_stats.parquet data quality: checks record counts (~12,000+/season), season coverage (2017-2025), key player presence, no duplicates, stat sanity (minutes <=95, xG >=0), 20 teams/season, cross-reference with matches.parquet.
-- **Talks to:** imports: storage/paths.py (parsed_path); imported_by: none
-- **Quality signals:** Implements 7 validation checks: check_record_counts (warns <10k rows), check_season_coverage (expects 2017-2025 + 2025-2026), check_key_players (spot-check known stars per era with STAR_PLAYERS dict), plus stat sanity and team coverage. Code snippet shows check_record_counts and check_season_coverage with per-season analysis. Fact card: dead_candidate=true, zero importers. One-time backfill validation
-- **Verdict reason:** Dead candidate with zero importers. One-time validation of a historical backfill (player_stats.parquet 2017-2025). Unlikely to be reused unless data is re-backfilled. Remove
 
 ### `scripts/diagnostics/` — 2 files
 
@@ -1237,28 +935,17 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Reads: data/models/universal/catboost_no_odds_metadata.json. No imports. Simple standalone utility.
 - **Quality signals:** 86 LOC, minimal and focused. No dependencies. Clear documentation of metrics. Graceful error handling (metadata missing). Enforces contract that metadata is source of truth vs. markdown docs.
 
-### `scripts/utils/` — 12 files
+### `scripts/utils/` — 11 files
 
 #### ⚫ `scripts/utils/__init__.py` — grade A · keep
 - **Does:** Empty package marker for the scripts.utils module.
 - **Talks to:** No imports or exports.
 - **Quality signals:** File is intentionally empty (one line docstring); no code to grade. This is standard Python package initialization.
 
-#### 🔧 `scripts/utils/alert_system.py` — grade B · keep
-- **Does:** Sends email/console/file alerts for high-value betting opportunities and weekly performance summaries via SMTP.
-- **Talks to:** Imports config/settings.py (DATA_DIR), features/bankroll_manager.py (get_performance_stats, load_history). No importers recorded.
-- **Quality signals:** 436 lines, 12 functions, good docstrings and type hints. Proper email/SMTP logic, deduplication tracking, HTML formatting. No syntax errors visible. Minor: hardcoded SMTP defaults; min_value/confidence thresholds could be config-driven. No unit tests.
-
 #### 🟢 `scripts/utils/data_validator.py` — grade A · keep
 - **Does:** Post-pipeline data integrity checker that validates predictions, odds, probability sums, field completeness, staleness, cross-file coverage, and league consistency across JSON outputs.
 - **Talks to:** Imports config/leagues.py, config/team_names.py, scripts/utils/json_utils.py. Imported by scripts/pipeline/run_full_pipeline.py.
 - **Quality signals:** 331 lines, 10+ functions with clear separation of concerns (_check_* patterns). Strong docstrings on public API (validate_pipeline_output). Type hints throughout (dict[str, list], set[str]). Handles multiple JSON schemas robustly; uses safe loader. No dead code or duplicates visible.
-
-#### 🧪 `scripts/utils/error_handling.py` — grade B · edit
-- **Does:** Production error management providing data validators, API retry logic with exponential backoff, graceful degradation fallbacks, feature availability tracking, and system health checks.
-- **Talks to:** Imports config/settings.py (DATA_DIR). Imported by tests/test_pipeline.py and tests/test_edge_cases.py.
-- **Quality signals:** 559 lines, 25+ functions/classes. Good type hints, docstrings, and error hierarchy (DataValidationError, APIError, FeatureUnavailableError). Implements retry decorator, cache-or-fetch pattern, feature status tracking. Minor: hardcodes VALID_SERIE_A_TEAMS instead of importing from config/team_names.py; FeatureStatus class lacks unit tests.
-- **Verdict reason:** Solid error management library currently isolated to test usage. Should be activated in main pipeline for production robustness. Hardcoded team list should source from config/team_names.py.
 
 #### 🟢 `scripts/utils/install_launchd.py` — grade A · keep
 - **Does:** Installs the pipeline's launchd jobs on this machine. The files `config/launchd/com.seriea-pipeline.<job>.plist` are templates (`__PYTHON__`, `__REPO__`, job-specific keys only); `render` fills them and adds what every job shares (environment, `WorkingDirectory`, `logs/launchd-<job>.log`), as sorted XML. `install` lints with `plutil`, boots the old job out, writes `~/Library/LaunchAgents/<label>.plist` atomically, bootstraps `gui/$UID` and checks it loaded; jobs in `RETIRED_JOBS` are booted out and removed.
@@ -1437,7 +1124,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** Well-documented module docstring and function docstrings. Comprehensive CSV→parquet merge logic with old-to-new column mapping (lines 50-61), robust CSV reading with error handling (lines 74-78), team name normalization (lines 98-99), date parsing with mixed format support (lines 102-105), and deduplication logic (lines 186-188). Type hints absent (no from __future__ import annotations used, though line 7 does import it—inconsistently applied). Global mutable state (TOTAL_SA_ROWS, lines 128, 231) exposed for caller convenience, which is acceptable for a pipeline utility. Some code repetition in the date normalization (line 103-105 vs 162-164) but minor. Logging is clear and informative throughout.
 
 
-### `tests/` — 19 files
+### `tests/` — 13 files
 
 #### 🧪 `tests/__init__.py` — grade A · keep
 - **Does:** Empty package marker for the tests module.
@@ -1454,40 +1141,15 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** none
 - **Quality signals:** Package marker; no code to evaluate. Correctly empty.
 
-#### 🧪 `tests/simulator/test_backtest_harness.py` — grade A · keep
-- **Does:** Tests Phase 3b backtest harness: determinism, odds fallback logic, walk-forward integrity, bootstrap CI convergence, and edge threshold monotonicity using synthetic deterministic predictors.
-- **Talks to:** imports models.simulator.backtests.harness, models.simulator.backtests.odds_fallback, models.simulator.backtests.roi_bootstrap, models.simulator.backtests.stake_policies; defines _OmniscientBinaryPredictor, _RandomBinaryPredictor test helpers
-- **Quality signals:** 312 lines, 15 distinct test functions with clear names, uses pytest-style assertions, includes helper predictor classes for synthetic testing, covers edge cases (determinism, fallback logic, walk-forward leakage, CI convergence), well-documented module docstring explaining scope.
-
 #### 🧪 `tests/simulator/test_european_congestion.py` — grade A · keep
 - **Does:** Tests the cup-congestion columns on files written into `tmp_path`: a cup match counts in the days before a league match and never on its own day, a club with a calendar and no cup match reads 0, a season with no calendar on file reads blank, no calendar list means no cup columns, a club of the newest season with no calendar is named in a WARNING, an unplayed fixture counts as a league match of the week; plus `check_club_calendars` (missing, old, training season without) and one test of the archive on this machine (skips when absent).
 - **Talks to:** imports `features.european_congestion`, `scripts.pipeline.health_check`.
 - **Quality signals:** 8 tests, exact-value asserts, no network, no write to the real tree.
 
-#### 🧪 `tests/simulator/test_phase2_rates.py` — grade A · keep
-- **Does:** Tests Phase 2 event-rate estimators (corners, cards, shots): fitting, prediction, ref scaling, and market probability generation (O/U corners, correct score, etc.).
-- **Talks to:** imports models.simulator.base_rates.card_rates, models.simulator.base_rates.corner_rates, models.simulator.base_rates.shot_generator, models.simulator.engine.simulator, models.simulator.markets; defines _fake_train helper
-- **Quality signals:** 252 lines, 17 test functions, tests estimator fit/predict behavior, ref scaling amplification, fallback behavior, Poisson reasonableness, binomial shot-to-shot-on-target conversion, market probability validity (sums to 1 where populated).
-
-#### 🧪 `tests/simulator/test_phase5_player_props.py` — grade A · keep
-- **Does:** Tests Phase 5 player-level propositions: positional priors, player profile fitting, position-aware allocation, and player market probability generation (anytime scorer, top scorers, player shots over).
-- **Talks to:** imports models.simulator.base_rates.lineup_allocator, models.simulator.base_rates.player_profiles, models.simulator.engine.simulator, models.simulator.markets; defines _fake_player_match_stats helper
-- **Quality signals:** 240 lines, 16 test functions, tests positional prior distributions, profile fitting with as_of_date constraints, allocation sum-to-team-rate invariant, lineup handling (empty, zero rate), player market key correctness.
-
-#### 🧪 `tests/simulator/test_shadow_pipeline.py` — grade A · keep
-- **Does:** Tests settle_shadow_log.py: binary/multiclass outcome settlement, extreme probability handling, Brier score on missed predictions, and fixture settlement with optional data.
-- **Talks to:** imports scripts.prediction.settle_shadow_log
-- **Quality signals:** 156 lines, 8 test functions, covers settlement logic (correct/wrong predictions), extreme probabilities (0.0, 1.0), Brier score computation, optional field handling.
-
 #### 🧪 `tests/simulator/test_shot_level_xg.py` — grade A · keep
 - **Does:** Tests Phase 0b.1 shot-level xG aggregation: per-match team aggregation with rate calculations (big chance, close, counter, penalty, set piece) and rolling team statistics with no-leakage and team-boundary isolation.
 - **Talks to:** imports features.shot_level_xg._aggregate_per_match_team, features.shot_level_xg._rolling_per_team; uses pandas test data
 - **Quality signals:** 94 lines, 3 focused test functions, validates aggregation sums (shot counts, xG totals, rate calculations), verifies rolling mean excludes current match (shift(1)), ensures team boundary isolation (cross-team values don't bleed), floating-point assertions tight (1e-9).
-
-#### 🧪 `tests/simulator/test_simulator_engine.py` — grade A · keep
-- **Does:** Tests Dixon-Coles Poisson model: tau correction (zero identity, positive boost), joint PMF normalization, sampling behavior with seed control, market probability consistency (1x2, O/U, BTTS, clean sheet, exact score, handicap, double chance), and tau fitting on synthetic data.
-- **Talks to:** imports models.simulator.engine.dixon_coles, models.simulator.engine.simulator; uses numpy random/scipy distributions
-- **Quality signals:** 187 lines, 19 test functions, validates statistical properties (PDF sums to 1, probabilities sum to 1, expected values match lambda), tests seed determinism and match_id salting, verifies market complementarities (1x2 sums, O/U complement, clean sheet = P(0 goals)), tests tau recovery on synthetic data.
 
 #### 🧪 `tests/simulator/test_situational_xg.py` — grade A · keep
 - **Does:** Tests Phase 0b.2 situational xG shares: per-situation xG aggregation and rolling share computation with NaN handling for zero-xG windows.

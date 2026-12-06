@@ -68,24 +68,16 @@ dependencies = [
 # Dashboard extras (web/app.py). flask itself is core (see above); flask-compress is
 # guarded: without it the dashboard serves uncompressed responses.
 web = ["flask-compress>=1.26"]
-# The "deep" ensemble method (models/deep_learning.py). Its ensemble weight is 0 and the
-# engine imports torch only when a weight > 0 is configured, so this is NOT part of any
-# default install (tests/test_optional_torch.py pins both halves). torch bundles its own
-# libomp.dylib, which segfaults next to the Homebrew one xgboost / lightgbm load when both
-# end up in one process — install it only to train the deep model.
-deep = ["torch>=2.15"]
 # The LLM SDK, imported inside the function that needs it: Telegram free text + web
 # advisor (anthropic). Not in the reference venv, so it carries no tested lower bound.
 ai = ["anthropic"]
-# Browser-driven scrapers, each imported inside the function that needs it: Understat
-# (selenium), FBref (botasaurus), Sofascore ingest (sofascore-wrapper, pulls playwright).
-# Not in the reference venv: the bounds are the previous declaration, untested here.
-scraping = ["selenium>=4.15", "botasaurus>=4.0", "sofascore-wrapper>=1.1"]
+# The second league's dormant Sofascore ingest (sofascore-wrapper, pulls playwright),
+# imported inside the functions that need it. Not in the reference venv: the bound is the
+# previous declaration, untested here.
+scraping = ["sofascore-wrapper>=1.1"]
 # `scripts/pipeline/scheduler.py` daemon mode only (launchd uses the one-shot modes).
 # The code uses the 3.x API (BlockingScheduler / CronTrigger).
 daemon = ["apscheduler>=3.10,<4"]
-# scripts/analysis/feature_importance_analysis.py (one-shot, guarded).
-analysis = ["shap"]
 dev = [
     "seriea-pipeline[web]",     # the dashboard as it runs in production (14 test files import web.app)
     "pytest>=9.2",
@@ -112,7 +104,7 @@ py-modules = ["cli"]
 [tool.setuptools.packages.find]
 where = ["."]
 include = [
-    "config*", "features*", "ml*", "models*", "parser*",
+    "config*", "features*", "ml*",
     "scraper*", "scripts*", "storage*", "web*",
 ]
 # scripts/data has no __init__.py (a PEP 420 namespace package) and must still be found.
@@ -200,7 +192,6 @@ ignore = [
 # --- deferred, per file: the rule stays enforced everywhere else ---
 "features/creative_factors.py" = ["UP034"]
 "ml/statistical_validation.py" = ["S607"]
-"scraper/cloudflare_solver.py" = ["UP031"]
 "scripts/betting/auto_settle.py" = ["UP031"]
 "scripts/betting/bet_journal.py" = ["S607"]
 "scripts/betting/betting_unified.py" = ["S311"]
@@ -214,7 +205,6 @@ ignore = [
 "scripts/pipeline/scheduler.py" = ["S607"]
 "scripts/pipeline/telegram_bot.py" = ["F601", "S310"]   # "get_match_context" keyed twice
 "scripts/prediction/comparative_markets.py" = ["F811"]
-"scripts/utils/error_handling.py" = ["UP047"]
 "scripts/utils/ledger.py" = ["UP024"]
 "tests/test_fetch_upcoming_matches.py" = ["S105"]
 "tests/test_secret_redaction.py" = ["S105"]
@@ -246,13 +236,10 @@ disable_error_code = ["annotation-unchecked"]
 module = ["sklearn.*", "catboost.*", "pyarrow.*"]
 ignore_missing_imports = true
 
-# Optional extras (deep / ai / scraping / daemon / analysis). Never followed, installed
-# or not, so `mypy .` gives the same answer on a dev machine and on a production one.
+# Optional extras (daemon). Never followed, installed or not, so `mypy .` gives the same
+# answer on a dev machine and on a production one.
 [[tool.mypy.overrides]]
-module = [
-    "torch.*", "selenium.*", "botasaurus.*", "undetected_chromedriver.*",
-    "apscheduler.*", "shap.*",
-]
+module = ["apscheduler.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
 
@@ -268,14 +255,6 @@ module = [
     "features.situational_xg",
     "features.xg_trends",
     "ml.poisson",
-    "models.schemas",
-    "models.simulator.backtests.odds_fallback",
-    "models.simulator.backtests.report",
-    "models.simulator.backtests.roi_bootstrap",
-    "models.simulator.backtests.stake_policies",
-    "models.simulator.base_rates.corner_rates",
-    "models.simulator.base_rates.lineup_allocator",
-    "models.simulator.base_rates.shot_generator",
     "scraper.odds",
     "scripts.betting.verify_invariants",
     "scripts.fantacalcio.scorer_check",
@@ -306,7 +285,6 @@ module = [
     # config: 1 modules, 1 errors
     "config.managers",
     # features: 41 modules, 340 errors
-    "features.bankroll_manager",
     "features.base",
     "features.bookmaker_analysis",
     "features.build",
@@ -337,40 +315,19 @@ module = [
     "ml.persistence",
     "ml.training",
     "ml.tuning",
-    # models: 5 modules, 39 errors
-    "models.deep_learning",
-    "models.simulator.backtests.harness",
-    "models.simulator.base_rates.card_rates",
-    "models.simulator.base_rates.player_profiles",
-    "models.simulator.markets",
-    # parser: 4 modules, 34 errors
-    "parser.events",
-    "parser.html_parser",
-    "parser.html_utils",
-    "parser.lineups",
     # scraper: 18 modules, 91 errors
     "scraper.espn_lineups",
-    "scraper.fbref_fast",
-    "scraper.fixtures",
     "scraper.footballdata_lineups",
     "scraper.historical",
     "scraper.injuries",
     "scraper.lineup_fetcher",
     "scraper.sofascore_client",
     "scraper.transfermarkt",
-    "scraper.upcoming",
     "scraper.weather",
     "scraper.wiki_transfers",
     # scripts: 121 modules, 1493 errors
-    "scripts.analysis.backtest_multimarket",
-    "scripts.analysis.backtest_unified",
-    "scripts.analysis.calibration_analysis",
     "scripts.analysis.clv_analysis",
-    "scripts.analysis.data_quality_report",
-    "scripts.analysis.feature_importance_analysis",
     "scripts.analysis.feedback_analyzer",
-    "scripts.analysis.high_confidence_analyzer",
-    "scripts.analysis.player_data_audit",
     "scripts.analysis.player_history",
     "scripts.analysis.roster_reconciliation",
     "scripts.betting.auto_settle",
@@ -390,7 +347,6 @@ module = [
     "scripts.betting.player_prop_odds",
     "scripts.betting.prop_tracker",
     "scripts.betting.risk_controls",
-    "scripts.data.backfill_transfer_windows",
     "scripts.data.build_player_metadata",
     "scripts.data.live_espn",
     "scripts.data.live_monitor",
@@ -399,7 +355,6 @@ module = [
     "scripts.data.odds_fetcher",
     "scripts.data.refresh_transfers",
     "scripts.data.results_fetcher",
-    "scripts.data.scrape_epl_match_reports",
     "scripts.data.scrape_sofascore",
     "scripts.data.substitution_tracker",
     "scripts.data.transfer_change_detector",
@@ -419,7 +374,6 @@ module = [
     "scripts.models.retrain_no_odds_catboost",
     "scripts.models.train_league",
     "scripts.models.train_over_under",
-    "scripts.models.train_walkforward",
     "scripts.pipeline.health_check",
     "scripts.pipeline.monitor",
     "scripts.pipeline.notify",
@@ -436,10 +390,7 @@ module = [
     "scripts.prediction.generate_epl_supplementary",
     "scripts.prediction.h2h_generator",
     "scripts.prediction.predict_league",
-    "scripts.prediction.settle_shadow_log",
     "scripts.prediction.weather_integration",
-    "scripts.utils.alert_system",
-    "scripts.utils.error_handling",
     "scripts.utils.logging_config",
     # tests: 4 modules, 8 errors
     "tests.test_live_loop",

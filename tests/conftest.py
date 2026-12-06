@@ -6,6 +6,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from types import FrameType
 
 import numpy as np
 import pandas as pd
@@ -73,7 +74,6 @@ STATE_SCOPE: tuple[tuple[str, int | None], ...] = (
     ("data/features", 0),
     ("data/parsed", 0),
     ("data/external", 1),
-    ("data/bankroll", 0),  # state.json, the legacy snapshot the ledger still rewrites
     ("data/pipeline", 0),  # t30_ticket_state.json
     ("data/feedback", 0),  # analysis.json, the grader's report
     ("data/calibration", 0),
@@ -187,9 +187,10 @@ class RealTreeGuard:
             # file: the repo reached through a symlink (~/Projects/<repo>),
             # data/ itself living on another volume, a link into the tree, or
             # another letter case. Resolve it before letting it through.
-            path = self._respelled(path)
-            if path is None:
+            respelled = self._respelled(path)
+            if respelled is None:
                 return
+            path = respelled
         if self.armed:
             self._blocked.setdefault(path, _repo_callers())
             raise PermissionError(
@@ -261,7 +262,7 @@ class RealTreeGuard:
 def _repo_callers(limit: int = 4) -> str:
     """The repo code that asked for a write, innermost first: 'func (file:line) <- ...'."""
     chain: list[str] = []
-    frame = sys._getframe(1)  # this file's own frames are filtered out below
+    frame: FrameType | None = sys._getframe(1)  # this file's own frames are filtered out below
     while frame is not None and len(chain) < limit:
         filename = frame.f_code.co_filename
         if filename.startswith(_CODE_PREFIX) and filename != __file__ and "site-packages" not in filename:
@@ -537,7 +538,6 @@ def ledger_in_tmp(tmp_path, monkeypatch):
         ("JOURNAL_PATH", "bet_journal.json"),
         ("BANKROLL_PATH", "bankroll.json"),
         ("HISTORY_PATH", "history.json"),
-        ("STATE_JSON_PATH", "bankroll_state.json"),
     ):
         monkeypatch.setattr(_ledger, name, tmp_path / fname)
 

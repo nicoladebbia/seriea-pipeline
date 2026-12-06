@@ -24,8 +24,6 @@ PIPELINE_MODULES = [
     "scripts.prediction.weather_integration",
     "scripts.prediction.current_form_calculator",
     "scripts.pipeline.scheduler",
-    "scripts.utils.error_handling",
-    "features.bankroll_manager",
     "web.app",
 ]
 

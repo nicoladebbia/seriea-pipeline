@@ -329,16 +329,12 @@ ROLLING_WINDOW = 5  # Default single rolling window for feature engineering
 # Paths (relative to project root)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
-RAW_HTML_DIR = DATA_DIR / "raw" / "html"
-RAW_FIXTURES_DIR = DATA_DIR / "raw" / "fixtures"
 PARSED_DIR = DATA_DIR / "parsed"
 FEATURES_DIR = DATA_DIR / "features"
 MODELS_DIR = DATA_DIR / "models"
 UPCOMING_DIR = DATA_DIR / "upcoming"
 BETTING_DIR = DATA_DIR / "betting"
-BANKROLL_DIR = DATA_DIR / "bankroll"
 LIVE_DIR = DATA_DIR / "live"
-REGISTRY_PATH = DATA_DIR / "registry.json"
 
 # ---------------------------------------------------------------------------
 # Staking — ONE definition (2026-09-06). Until then twelve files each carried

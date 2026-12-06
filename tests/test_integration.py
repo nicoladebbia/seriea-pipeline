@@ -65,13 +65,6 @@ class TestUnifiedImports:
         assert ValueBet is not None
         assert BetSlip is not None
 
-    def test_backtest_unified_imports(self):
-        """backtest_unified.py imports without error."""
-        from scripts.analysis.backtest_unified import BacktestConfig, BacktestEngine
-
-        assert BacktestConfig is not None
-        assert BacktestEngine is not None
-
     def test_the_full_run_prices_the_slate_once(self):
         """One engine run per full run. A "step 23" ran the whole engine first, on
         the default bankroll, to print a count (every engine warning twice in the
@@ -700,88 +693,18 @@ class TestBettingPipeline:
         assert engine2.cfg.bankroll == 500
         assert engine2.cfg.kelly_fraction == 0.10
 
-    def test_confidence_rank_mapping(self):
-        """Confidence rank mapping covers all expected tiers."""
-        from scripts.betting.betting_unified import CONFIDENCE_RANK
-
-        assert CONFIDENCE_RANK["VERY_HIGH"] == 5
-        assert CONFIDENCE_RANK["HIGH"] == 4
-        assert CONFIDENCE_RANK["MEDIUM"] == 2
-        assert CONFIDENCE_RANK["LOW"] == 1
-
-    def test_stake_allocation_reasonable(self):
-        """Stake allocation percentages are within safe bounds."""
-        from scripts.betting.betting_unified import STAKE_ALLOCATION
-
-        for tier, pct in STAKE_ALLOCATION.items():
-            assert 0.0 < pct <= 0.05, (
-                f"Stake allocation for {tier}={pct} exceeds 5% cap"
-            )
-
 
 # ============================================================================
-# 6. BACKTEST PIPELINE TESTS
+# 6. SCORING RULES
 # ============================================================================
 
 @pytest.mark.integration
-class TestBacktestPipeline:
-    """Tests for the unified backtesting framework."""
-
-    def test_backtest_config_defaults(self):
-        """BacktestConfig has sensible defaults."""
-        from scripts.analysis.backtest_unified import BacktestConfig
-
-        cfg = BacktestConfig()
-        assert cfg.mode == "accuracy"
-        assert cfg.bankroll > 0
-        assert 0.0 < cfg.kelly_fraction <= 1.0
-        assert cfg.min_edge > 0
-        assert cfg.min_train_seasons >= 3
-        assert len(cfg.seasons) >= 1
-        assert len(cfg.metrics) >= 3
-
-    def test_backtest_all_modes_valid(self):
-        """All backtest modes can be specified in config."""
-        from scripts.analysis.backtest_unified import BacktestConfig
-
-        modes = ["accuracy", "betting", "value", "ml-walkforward", "all"]
-        for mode in modes:
-            cfg = BacktestConfig(mode=mode)
-            assert cfg.mode == mode
-
-    def test_backtest_engine_instantiation(self):
-        """BacktestEngine can be instantiated with default config."""
-        from scripts.analysis.backtest_unified import BacktestConfig, BacktestEngine
-
-        cfg = BacktestConfig()
-        engine = BacktestEngine(cfg)
-        assert engine.df is None
-        assert engine.results == {}
-
-    def test_backtest_loads_data(self):
-        """Backtest engine loads features.parquet correctly."""
-        from scripts.analysis.backtest_unified import BacktestConfig, BacktestEngine
-
-        cfg = BacktestConfig()
-        engine = BacktestEngine(cfg)
-        loaded = engine.load_data()
-
-        if not loaded:
-            pytest.skip("features.parquet not available for backtest data load test")
-
-        assert engine.df is not None
-        assert len(engine.df) > 0
-        assert "result" in engine.df.columns
-        assert "match_date" in engine.df.columns
-        assert "season" in engine.df.columns
-
-        # Result column should only contain valid values
-        valid = {"H", "D", "A"}
-        assert set(engine.df["result"].unique()).issubset(valid)
+class TestScoringRules:
+    """The scoring rules every gate reads (ml/evaluation.py) and the Poisson 1X2."""
 
     def test_ranked_probability_score(self):
         """Ranked probability score is computed correctly for known inputs."""
-        from scripts.analysis.backtest_unified import ranked_probability_score
+        from ml.evaluation import ranked_probability_score
 
         # Perfect prediction: H predicted as [1, 0, 0], actual = H (0)
         y_true = np.array([0])
@@ -801,7 +724,7 @@ class TestBacktestPipeline:
 
     def test_multiclass_brier_score(self):
         """Multiclass Brier score is computed correctly."""
-        from scripts.analysis.backtest_unified import _multiclass_brier
+        from ml.evaluation import _multiclass_brier
 
         # Perfect predictions
         y_true = np.array([0, 1, 2])
@@ -821,60 +744,6 @@ class TestBacktestPipeline:
         ])
         brier_bad = _multiclass_brier(y_true, y_proba_bad)
         assert brier_bad > brier, "Bad predictions should have higher Brier score"
-
-    def test_predict_factor_based(self):
-        """Factor-based backtest prediction produces valid probabilities."""
-        from scripts.analysis.backtest_unified import predict_factor_based
-
-        row = pd.Series({
-            "elo_diff": 100.0,
-            "home_attack_strength": 1.3,
-            "home_defense_strength": 0.8,
-            "away_attack_strength": 1.0,
-            "away_defense_strength": 1.1,
-            "h2h_home_win_rate": 0.55,
-        })
-
-        result = predict_factor_based(row)
-        assert "prob_H" in result
-        assert "prob_D" in result
-        assert "prob_A" in result
-
-        total = result["prob_H"] + result["prob_D"] + result["prob_A"]
-        assert abs(total - 1.0) < 0.01, f"Factor probs sum to {total}"
-
-        for key in ["prob_H", "prob_D", "prob_A"]:
-            assert 0 <= result[key] <= 1
-
-    def test_predict_xg_poisson(self):
-        """xG Poisson backtest prediction works with valid features."""
-        from scripts.analysis.backtest_unified import predict_xg_poisson
-
-        row = pd.Series({
-            "home_xg_attack_strength": 1.5,
-            "home_xg_defense_strength": 0.8,
-            "away_xg_attack_strength": 1.0,
-            "away_xg_defense_strength": 1.2,
-        })
-
-        result = predict_xg_poisson(row)
-        if result is not None:
-            total = result["prob_H"] + result["prob_D"] + result["prob_A"]
-            assert abs(total - 1.0) < 0.01
-
-    def test_predict_xg_poisson_missing_data(self):
-        """xG Poisson returns None when features are missing."""
-        from scripts.analysis.backtest_unified import predict_xg_poisson
-
-        row = pd.Series({
-            "home_xg_attack_strength": np.nan,
-            "home_xg_defense_strength": 0.8,
-            "away_xg_attack_strength": 1.0,
-            "away_xg_defense_strength": 1.2,
-        })
-
-        result = predict_xg_poisson(row)
-        assert result is None
 
     def test_poisson_1x2_from_xg(self):
         """The Poisson 1X2 conversion produces valid arrays."""
@@ -962,25 +831,6 @@ class TestEndToEnd:
             f"Away win rate {counts.get('A', 0):.1%} outside [15%, 45%]"
         )
 
-    def test_feature_to_prediction_pipeline(self, features_df):
-        """Features can be passed through prediction logic without errors."""
-        from scripts.analysis.backtest_unified import predict_factor_based
-
-        # Run factor predictions on each row
-        results = []
-        for _, row in features_df.head(20).iterrows():
-            pred = predict_factor_based(row)
-            results.append(pred)
-
-        assert len(results) == 20
-
-        # All should produce valid probabilities
-        for pred in results:
-            total = pred["prob_H"] + pred["prob_D"] + pred["prob_A"]
-            assert abs(total - 1.0) < 0.02
-            for key in ["prob_H", "prob_D", "prob_A"]:
-                assert 0 <= pred[key] <= 1
-
     def test_prediction_to_betting_pipeline(self):
         """Predictions can flow into betting value calculations."""
         from scripts.betting.betting_unified import (
@@ -1019,10 +869,7 @@ class TestEndToEnd:
 
     def test_full_metrics_pipeline(self):
         """Full metrics calculation pipeline works on synthetic data."""
-        from scripts.analysis.backtest_unified import (
-            ranked_probability_score,
-            _multiclass_brier,
-        )
+        from ml.evaluation import _multiclass_brier, ranked_probability_score
 
         np.random.seed(42)
         n = 100
@@ -1095,24 +942,6 @@ class TestPoissonBatch:
 @pytest.mark.integration
 class TestCrossModuleConsistency:
     """Tests ensuring consistency between related modules."""
-
-    def test_label_map_consistency(self):
-        """LABEL_MAP is consistent between train and backtest modules."""
-        from scripts.analysis.backtest_unified import LABEL_MAP as BT_MAP
-        from ml.config import LABEL_MAP as ML_MAP
-
-        assert BT_MAP == ML_MAP, (
-            f"LABEL_MAP mismatch: backtest={BT_MAP}, ml.config={ML_MAP}"
-        )
-
-    def test_base_rates_sum_to_one(self):
-        """The backtest's base rates are a valid distribution."""
-        from scripts.analysis.backtest_unified import BASE_RATES as BT_RATES
-
-        bt_total = BT_RATES["H"] + BT_RATES["D"] + BT_RATES["A"]
-        assert abs(bt_total - 1.0) < 0.01, (
-            f"backtest_unified BASE_RATES sum to {bt_total}"
-        )
 
     def test_kelly_fraction_consistent(self):
         """Kelly fraction defaults match between prediction and betting configs."""
@@ -1217,7 +1046,7 @@ class TestMathematicalCorrectness:
 
     def test_rps_is_ordinal_aware(self):
         """RPS penalizes distance more than pure Brier score for ordinal data."""
-        from scripts.analysis.backtest_unified import ranked_probability_score, _multiclass_brier
+        from ml.evaluation import _multiclass_brier, ranked_probability_score
 
         y_true = np.array([0])  # actual = Home (0)
 

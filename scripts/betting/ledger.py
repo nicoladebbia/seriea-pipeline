@@ -52,9 +52,6 @@ JOURNAL_PATH = DATA_DIR / "betting" / "bet_journal.json"
 BANKROLL_PATH = DATA_DIR / "betting" / "bankroll.json"
 HISTORY_PATH = DATA_DIR / "betting" / "history.json"
 _LEDGER_LOCK_NAME = ".ledger.lock"
-# Legacy snapshot written by features/bankroll_manager.py — NOT a ledger cache,
-# but readers still open it, so verify_invariants() checks it until retired.
-STATE_JSON_PATH = DATA_DIR / "bankroll" / "state.json"
 # External alert sources consumed by get_metrics()
 HEALTH_STATUS_PATH = DATA_DIR / "monitoring" / "health_status.json"
 CANDIDATES_PATH = DATA_DIR / "upcoming" / "betting_candidates.json"
@@ -685,19 +682,6 @@ def rebuild_caches() -> dict:
         }
         _atomic_write(BANKROLL_PATH, bankroll)
 
-        # state.json: legacy snapshot some readers still hold (Phase 3 retires
-        # it). Refreshed here so the ledger is its ONLY writer.
-        if STATE_JSON_PATH.exists():
-            try:
-                st = json.loads(STATE_JSON_PATH.read_text())
-            except (OSError, ValueError):
-                st = {}
-            st["current_bankroll"] = current
-            st["peak_bankroll"] = round(peak, 2)
-            st["initial_bankroll"] = round(initial, 2)
-            st["last_updated"] = now_utc().isoformat()
-            _atomic_write(STATE_JSON_PATH, st)
-
         history = get_history_view()
         _atomic_write(HISTORY_PATH, history)
 
@@ -970,21 +954,6 @@ def verify_invariants() -> dict:
                 f"history.json has {len(dups)} duplicate logical keys "
                 f"(superseded bets leaking into history?)"
             )
-
-    # Legacy snapshot bankroll/state.json — not a ledger cache, but still read by
-    # web/app.py and web/advisor.py (2026-08-28 it
-    # said 1015.35 / 1278.06 against journal 1024.17 / 1253.62 and nobody noticed).
-    if STATE_JSON_PATH.exists():
-        try:
-            st = json.loads(STATE_JSON_PATH.read_text())
-        except (OSError, ValueError) as e:
-            violations.append(f"bankroll/state.json unreadable: {e}")
-            st = {}
-        for key, truth in (("current_bankroll", journal_current), ("peak_bankroll", journal_peak)):
-            if key in st and round(float(st.get(key) or 0), 2) != truth:
-                violations.append(
-                    f"bankroll/state.json {key} ({st.get(key)}) != journal-derived ({truth})"
-                )
 
     # initial_bankroll must be recorded, not defaulted
     if (j.get("metadata", {}) or {}).get("initial_bankroll") is None:

@@ -33,12 +33,6 @@ def test_the_production_engine_reads_the_one_definition():
     assert inspect.signature(bu._load_league_kelly_fraction).parameters["default"].default == KELLY_FRACTION
 
 
-def test_every_module_that_claimed_to_be_synced_actually_is():
-    from scripts.analysis.backtest_unified import BacktestConfig
-
-    assert BacktestConfig().kelly_fraction == KELLY_FRACTION
-
-
 def test_the_advisors_parlay_tool_stakes_at_the_one_fraction():
     """The chat advisor's build_parlay (a person combining bets of the engine's
     own slip) is the one place a multiple is sized."""

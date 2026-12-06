@@ -33,7 +33,7 @@
 > | `data/external/sofascore/match_incidents.parquet` | event | goals, cards, substitutions with minute. `card_type` / `incident_class`: `yellow`, `red` (straight, 883) or `yellowRed` (a second yellow, 566; every one was `red` before 2026-12-05) |
 > | `data/external/sofascore/all_shots_with_xg.parquet` | shot | coordinates (0–1 through 2025-26, raw Opta 0–100 from 2026-27, normalised on parse), situation, body part, `xg` |
 > | `data/external/sofascore/shotmap_stats.parquet` | team × match | shot aggregates |
-> | `data/parsed/matches.parquet` | match | GROUND TRUTH. Spine = football-data.co.uk (results + closing odds, 2005-06 →); ESPN fills stats, xG, referee, attendance, formations. `match_id` = `{date}_{home}_{away}` |
+> | `data/parsed/matches.parquet` | match | GROUND TRUTH. Spine = football-data.co.uk (results, 2005-06 →); ESPN fills stats, referee, attendance, formations and appends every match since the import; xG is the shot model's and follows the ESPN index on every row (section 1). `match_id` = `{date}_{home}_{away}` |
 > | `data/parsed/european_matches.json`, `coppa_italia_matches.json` | club match outside the league | every UEFA match (1,124) and every Coppa Italia / Supercoppa match (627) of a Serie A club, 2010-11 →, from ESPN's all-competition club calendars (`data/external/espn/schedules/{season}/{team_id}.json.gz`; `build_espn_record.write_cup_matches`). `played` false = still to play on its listed day (the current season's file holds the played listing and the `fixture=true` one); a postponed or cancelled tie is not a row. `season` is the calendar's. Rewritten only when the matches change (the served fixture rows are stale when one is newer than they are). The FotMob cup scraper that used to write them is deleted |
 > | `data/parsed/club_calendars.json` | club × season | which club's calendar is on file and when it was last listed (`build_espn_record.calendar_coverage`). A club-season not in it has BLANK cup columns in the frame, never 0: no row in the cup files then means "not archived", not "played no cup match". `health_check.check_club_calendars` WARNs on a club with a fixture and no calendar, one not listed for days, or a training season without |
 > | `data/features/features_serie_a.parquet` | match | ~900 columns; the `es_*` block is built from the tables above (`features/espn_features.py`) |
@@ -267,7 +267,7 @@
 | 15 | `data/external/understat/matches_xg.parquet` | 3,370 | 330/330 | ✅ | `scrape_understat_xg()` + `parse_all_understat` | 5h ago |
 | 16 | `data/external/weather.parquet` | 11,433 | 330/330 | ✅ | `scraper/weather.py` weekly (Open-Meteo) | 4h ago |
 | 17 | `data/external/referee/referee_assignments.parquet` | — | — | ❌ gone | not on disk since the 2026-12 rebuild; its scraper (`scraper/referee.py`, worldfootball) was deleted 2026-12-06. The referee of a played match is the match record's `referee` column (ESPN, post-match) | — |
-| 18 | `data/parsed/player_stats_epl.parquet` | 87,326 | 309/309 EPL matches | ✅ | `scrape_epl_match_reports.py --season 2025-2026` | 2026-04-25 |
+| 18 | `data/parsed/player_stats_epl.parquet` | 87,326 | 309/309 EPL matches | ❌ no writer | its FBref scraper (`scrape_epl_match_reports.py`) was deleted 2026-12-06 with the FBref parsers: FBref refuses this machine and the league is not active | 2026-04-25 |
 | 19 | `data/parsed/understat_players.parquet` | 11,669 | 1,086 (SA + EPL) | ✅ | `scripts.data.refresh_understat_players` (manual; no scheduler yet) | 2026-04-24 |
 | 20 | `data/parsed/missing_players.parquet` | not on disk | — | ❌ retired 2026-12-05 (its Sofascore match JSONs are gone; `features/missing_players.py` deleted) | derived from `data/external/sofascore/matches{,_premier_league}/*/*.json` by `features/missing_players.py` | 2026-08-25 |
 | 21 | `data/parsed/first_half_splits.parquet` | not on disk | — | ❌ retired 2026-12-05 (same source; `features/first_half_splits.py` deleted) | derived from `data/external/sofascore/matches{,_premier_league}/*/*.json` by `features/first_half_splits.py` (1ST-period `team_stats`) | 2026-08-25 |
@@ -300,49 +300,57 @@
 
 ## 1. Ground truth — matches.parquet
 
-**Role:** The foundation table. Every match ever played, with basic stats and odds. Every other file joins back to this via `match_id`.
+**Role:** The foundation table. One row per Serie A match played, with the result and the team counts. The feature
+frame is built from it (`features/base.py`), the prediction grader reads it, the dashboard's standings are computed
+from it.
 
 **Path:** `data/parsed/matches.parquet`
-**Rows:** 15,839 (7,930 Serie A, 7,909 Premier League)
-**Columns:** 109
-**Date range:** 2005-08-13 → 2026-04-20
-**Seasons:** 21
+**Rows × columns (2026-12-06):** 8,118 × 76, Serie A only, 22 seasons, 2005-08-27 → today.
+**Rows by writer (`data_source`):** `football-data.co.uk` 8,110 (the import of 2026-12), `espn` 8 (every match
+finished since: appended by the ESPN build, and the row follows the ESPN index from then on; the importer is run by
+hand and never adds a pairing already on file).
 
-### Critical columns
+### Who owns which cell
 
-| Column | Description | Fill rate (SA) | Source |
-|--------|-------------|----------------|--------|
-| `match_id` | Primary key (`YYYY-MM-DD_Home_Away`) | 100% | derived |
-| `home_team`, `away_team` | Team names (normalized) | 100% | FBref + Sofascore |
-| `match_date` | Match date | 100% | FBref + Sofascore |
-| `home_score`, `away_score` | Final score | 100% | FBref + Sofascore |
-| `result` | H/D/A | 100% — **141 NaN backfilled 2026-09-07**, see note below | derived |
-| `season` | e.g. '2025-2026' | 100% | derived |
-| `league` | 'serie_a' | 100% | derived |
-| `home_shots_total`, `away_shots_total` | Basic match stats | 100% (70 backfilled today) | FBref CSV + Sofascore |
-| `home_corners`, `away_corners` | | 100% (70 backfilled) | same |
-| `home_yellow_cards`, `away_yellow_cards` | | 100% (6 backfilled) | same |
-| `home_red_cards`, `away_red_cards` | | 100% (6 backfilled) | same |
-| `referee` | Ref name | 52% all-time, 100% 2025-26 | whoscored + FBref scorebox |
-| `odds_B365H/D/A` | Bet365 1X2 | 99% | football-data.co.uk CSV |
-| `odds_AvgH/D/A` | Bookmaker average | 99% | football-data.co.uk |
-| `odds_PSH/D/A` | Pinnacle opening | 65% (2011+ only) | football-data.co.uk |
-| `odds_PS_close_H/D/A` | Pinnacle closing | 65% | Odds API historical backfill |
-| `odds_AH_line` | Asian handicap line | 28% | limited |
-| `matchweek` | Matchweek number | 99% | FBref |
+| Cells | Owner | Rule |
+|---|---|---|
+| `match_id` (`{date}_{home}_{away}`), `season`, `match_date`, `home_team`, `away_team`, `home_score`, `away_score`, `home_ht_score`, `away_ht_score`, shots / shots on target, fouls, corners, yellow and red cards | football-data.co.uk (`scraper/historical.py`) on the rows it imported | never written by ESPN there, empty or not (`tests/test_build_espn_record.py`); on a row ESPN appended they are ESPN's |
+| possession, passes and passing accuracy, saves, crosses, tackles, interceptions, clearances, offsides, long balls, formations, attendance, referee | ESPN (`build_espn_record.update_matches`) | filled where empty (from 2010-11); on a row ESPN appended itself, corrected whenever the summary is |
+| `home_xg`, `away_xg` | our shot model on ESPN's shots (`scripts/models/shot_xg.py`), 2012-13 → | **follows the ESPN index on every row, at every build** (see below) |
+| `result` (H / D / A) | derived from the score on every write (`match_results`) | None for a row with no score |
 
-### How it's fetched
+Fill (all seasons): result 100%, half-time score 100%, fouls / corners 99.9%, possession 75%, formation 76%,
+xG 67% (100% from 2012-13), attendance 67%, referee 30% (ESPN names one for 2010-11, 2016-17 in part, 2022-23 to
+September 2026 and none since: `health_check.check_referee_coverage` holds it as a watch). The closing prices are
+NOT in this table: they are joined into the frame from the football-data season files (`features/build._add_odds`).
 
-1. **Daily (morning/evening pipelines):** `matchday_updater.py` fetches new match results from Sofascore API, appends rows
-2. **Odds backfill:** `backfill_historical_odds.py` pulls football-data.co.uk CSV (weekly drop, sometimes stale)
-3. **Historical parse:** `parser/match_page.py` (FBref match reports) is deleted; the history is the football-data.co.uk spine plus the ESPN record
+### xG is the record's, on every row (2026-12-06)
 
-### Failure modes + fallbacks
-- **Primary:** Sofascore API daily → if it fails, falls back to...
-- **Plan B:** football-data.org API (basic home/away/score) → if fails...
-- **Plan C:** FBref fixtures scraper
-- 3-level failover → very robust
+The shot model is fitted again whenever the shots of its training seasons change and when a season joins them
+(`shot_xg.assign`); the shots table, `match_team_stats.xg` and the index's `home_xg` / `away_xg` take the new number
+at the next build. Until 2026-12-06 this table filled its empty xG cells once and kept them: 5,442 of the 5,454
+rows with an xG held an earlier fit's (mean 1.40 a home side where the record says 1.47; the rolling columns built
+from it stood about 0.45 sd low in the seasons since 2022-23), the eight rows appended since the present one's.
+Found by building the table from an empty folder (`cli.py import-historical`, then the ESPN merge) and comparing it
+with the live one: identical in every other column. `update_matches` now writes the index's xG into every row; the
+table as it stood is `data/parsed/matches.parquet.pre-xg-follow-20261206`. The frame is rebuilt when the refresh
+reports cells changed in rows already on file (`cells_changed`), not only for a new match.
 
+### How it's written
+
+1. **From nothing:** `python cli.py import-historical` (football-data.co.uk season files; never adds a pairing
+   already on file; holds the record's `refresh_lock`).
+2. **Every ingest** (`build_espn_record.refresh`, called by the settlement job every five minutes, the
+   morning / evening run and the weekly job): `update_matches` fills and corrects as in the table above and appends
+   a finished match the importer does not have, refusing a club name that is not canonical.
+3. **The season file** (`scraper/odds.refresh_season_file`, at most once in `SEASON_FILE_MAX_AGE_H`) brings the
+   closing prices the frame scores every model against.
+
+### When a source fails
+
+A refused ESPN stops the fetch, never the build (`fetch_error` in the refresh summary), and a match is not in
+the table until ESPN has been read. There is no second source of a result on this machine: Sofascore, FotMob, FBref and worldfootball all refuse it. The text below this section that names
+them describes the system before the 2026-12 rebuild.
 ---
 
 **⚠ `result` was NULL on 141 finished matches until 2026-09-07 — presence is not completeness.**
@@ -374,8 +382,8 @@ the row writers to the same derivation. The grader itself stopped reading `resul
 and raises `GradingUnavailable` on a table it cannot use, so "could not read the table" is
 never again reported as "nothing played yet"; `health_check.check_predictions_graded` is
 CRITICAL on that and names an archived prediction still ungraded 36h after its match day.
-The readers that do use the column: `component_ledger.settle`, `settle_shadow_log`,
-`comprehensive_markets`. First match graded the same afternoon: Monza 2-0
+The reader that still uses the column is `component_ledger.settle` (`settle_shadow_log` and
+`comprehensive_markets`, the other two, are deleted). First match graded the same afternoon: Monza 2-0
 Como (component ledger settled 17:58 UTC, Track Record n=1). The feature frame is the same
 961 columns with the same values; 903 of them changed POSITION (`result` arrives with the
 match table now, column 58, where it used to be derived last).
@@ -486,7 +494,7 @@ All 5 parsed from HTML match reports in `data/raw/html/{season}/{fbref_hash}.htm
 ### `data/parsed/player_stats_epl.parquet`
 - **EPL per-match player stats** (30 cols: shirtnumber, position, minutes, goals, assists, shots, cards, fouls, tackles, etc.)
 - **87,326 rows across 9 seasons** — analogous schema to Serie A `player_stats.parquet`, distinct file because the merge logic and team aliases differ
-- **Writer:** `scripts/data/scrape_epl_match_reports.py [--season YYYY-YYYY]` (downloads FBref match HTMLs to `data/raw/html/{season}_epl/`, then parses)
+- **Writer:** none since 2026-12-06 (`scripts/data/scrape_epl_match_reports.py` downloaded FBref match HTMLs to `data/raw/html/{season}_epl/` and parsed them; deleted with `parser/`)
 - **Per-season coverage:** 2017-18=380, 2018-19=380, 2019-20=68 (FBref pandemic gap, not fixable), 2020-21=380, 2021-22=380, 2022-23=380, 2023-24=380, 2024-25=380, 2025-26=309 (current)
 - **Type safety:** Numeric columns (goals, assists, minutes, shots, cards, etc.) coerced to int/float on write — older runs stored them as strings; on-disk file is now properly typed
 - **Append safety:** scraper merges by season instead of overwriting, so `--season X` runs do NOT wipe other seasons (fixed 2026-04-24)
@@ -696,7 +704,7 @@ and `health_check.check_lineup_predictions` names it.
 - **✅ Fee-vs-market-value bug FIXED in the 26/27 file 2026-07-14 (the 9 HISTORICAL transfer files 2017-2025 still carry the buggy fee=MV — re-scrape needed if ever used for fee sums).** On the `/plus/1` layout a row shows BOTH a market value and a fee as `td.rechts`; the old `select_one("td.rechts")` grabbed the FIRST (market value) and stored it as the fee — e.g. Højlund's €44m fee was recorded as his €60m market value. Now the LAST `td.rechts` is the fee and the first is captured separately as `market_value_at_transfer`. **Blast radius: `jan_spend` (sums fees) was corrupted; `net_squad_delta` was essentially UNAFFECTED** — it weights by the separate `market_values_*` file, and `_transfer_materiality` classes any €-fee as `("paid", 1.0)` regardless of magnitude, so a wrong fee number didn't change its weight or class. Neither is in the deployed model, so live-prediction impact was zero regardless. Locked by `tests/test_transfer_multisource.py`.
 - **Richer detail added 2026-07-14 (dashboard + data-quality):** `position`, `nationality`, `from_club`/`to_club` (the club selector was scoped too tightly — `td.zentriert a` found 0 on `/plus/1`; now row-level `a[href*='/verein/']`, preferring the crest img alt for the full club name), `market_value_at_transfer`. All 100% filled on the 26/27 file.
 - **Consumed by:** `features/transfer_impact_analysis.compute_net_squad_delta()` → `home/away_net_squad_delta` + `net_squad_delta_diff` (Step 35). Player weight blends TM market value with last-season minutes/rating from `sofascore/player_match_stats.parquet`.
-- **⚠ NOT a live model feature yet — GATED OUT of `get_ml_feature_columns`** (`features/build.py`) pending a leak-free held-out backtest with skill > 0 (project cardinal rule). Both pre-conditions for the backtest are now MET: (1) the winter-window LEAK IS FIXED — `compute_net_squad_delta` excludes `window=="winter"` rows (transfer files are now window-tagged for all 10 seasons 2017-2027 via `backfill_transfer_windows.py`, 2026-07-14), so winter signings no longer leak onto August matches; (2) `market_values_2026_2027.parquet` now exists, so live-signing talent weight is real, not the 0.15 floor. Backtest harness: `scripts/analysis/backtest_net_squad_delta.py` → `net_squad_delta_backtest.json`. Until it passes skill > 0, the columns drive ONLY the `/transfers` dashboard.
+- **⚠ NOT a live model feature yet — GATED OUT of `get_ml_feature_columns`** (`features/build.py`) pending a leak-free held-out backtest with skill > 0 (project cardinal rule). Both pre-conditions for the backtest are now MET: (1) the winter-window LEAK IS FIXED — `compute_net_squad_delta` excludes `window=="winter"` rows (transfer files are window-tagged for all 10 seasons 2017-2027; the one-shot that tagged the older files, `backfill_transfer_windows.py`, ran on 2026-07-14 and was deleted on 2026-12-06; `scrape_transfers` tags new seasons itself), so winter signings no longer leak onto August matches; (2) `market_values_2026_2027.parquet` now exists, so live-signing talent weight is real, not the 0.15 floor. The one-shot A/B harness for it (`scripts/analysis/backtest_net_squad_delta.py`) was deleted on 2026-12-06: it compared two arms of a locked 126-input 1X2 list that no longer exists. The three columns are still withheld from `get_ml_feature_columns` (`features/build.py`) and drive only the `/transfers` dashboard; offering them to the trainers means removing their names there and letting each trainer's selection and gate decide.
 - **NOTE — the `jan_*` / `squad_disruption` / `signing_integration` transfer features are NOT in the deployed 126-feature model** (verified against `catboost_no_odds_metadata.json:feature_names` 2026-07-14; only `us_squad_depth` from Understat is). The window-filter + loan-dedup fixes correct the feature VALUES (for the dashboard and the backtest input); they do not change that model.
 
   ⚠️ **(History: `draw_detector` was deleted 2026-12-05.) Corrected 2026-08-01 — "never affected live 1X2 predictions" was too strong.** It holds for `catboost_no_odds`, but that is not the only live model. **`draw_detector`** (697 features, `blend_enabled=true`, `blend_alpha=0.32`, blended into the ensemble at `ensemble_prediction_engine.py:2481`) carries all six `home/away_{jan_arrivals,squad_disruption,signing_integration}`, and **`catboost_upcoming_v2`** carries `away_jan_arrivals`. So transfer features DO reach live output, via the draw blend. The CV-ceiling claim is unaffected — that is measured on `catboost_no_odds`.

@@ -54,8 +54,8 @@ Layout:
   from XGBoost importance on that fold's training seasons, CatBoost early stop 150
   rounds, artifacts and out-of-fold predictions in `data/models/universal/over_under/`);
   `goal_process.py` (minute-resolved simulator). `scripts/pipeline/weekly_retrain.py`
-  runs the three. `train_walkforward.py` and `train_league.py` are older trainers that
-  write nothing a Serie A prediction reads
+  runs the three. `train_league.py` is the dormant second-league trainer: it writes
+  nothing a Serie A prediction reads
 - `scripts/prediction/ensemble_prediction_engine.py` — the prediction engine. The served
   1X2 is the no-odds CatBoost alone, through its measured class bias (`ENSEMBLE_WEIGHTS`
   = `{"ml": 1.0, ...}` since 2026-12-05; the typed blend, the factor lifts and the price
@@ -100,7 +100,6 @@ python3 -m scripts.betting.inplay --backtest          # rewrites data/models/inp
 python3 -m scripts.models.goal_process --backtest     # rewrites data/models/goal_process/backtest.json
 python3 -m scripts.betting.market_promotion           # gate state from the journals, no write
 python3 -m scripts.betting.market_promotion --null-sim   # the bar's behaviour on a zero-edge market (§3)
-python3 scripts/analysis/backtest_unified.py --mode {accuracy,betting,value,ml-walkforward,all} --season 2024-2025
 ```
 
 Entry points are 16 launchd jobs, vendored as templates in `config/launchd/` and installed
@@ -442,7 +441,7 @@ regenerate by running the check).
 Withheld because it carries conclusions: `CLAUDE.md` (project; also a stray copy under
 `data/upcoming/`), `README.md` (its opening paragraph asserts the result),
 `MODEL_STATUS.md`, `CLEANUP_PLAN.md`, `AUGUST_RUNBOOK.md`, `.plans/`, `docs/*.md`,
-`.aider*`, `.claude/`, `.codesight/`, `logs/`, `scripts/analysis/FEATURE_AUDIT_REPORT.md`,
+`.aider*`, `.claude/`, `.codesight/`, `logs/`,
 `data/models/**/draw_specialist_report.md`, the git history (commit subjects are
 arguments), the maintainer's memory directory (per-path, not in the repo), and under
 `data/`: every `*_metadata.json`, `backtest.json`, `rare_events.json`,

@@ -21,23 +21,23 @@ All verified `py_refs=0 plist_refs=0`. These are abandoned experiments, not one-
 
 **Total: 12 files.** The `scripts/models/` cluster (10 of them) all hang off the abandoned `comprehensive_markets.py` island — the corners/cards/BTTS work ripped out 2026-05-06.
 
-## 2. Keep-list — one-shot scripts (do NOT delete)
-Zero importers, but valid standalone backfills/diagnostics/scrapers. Project rule keeps these; git preserves re-derivation.
+## 2. Keep-list — hand-run tools (do NOT delete)
+Nothing scheduled, the command line or the dashboard reaches these; each still runs on the rebuilt system and is
+started by a person. Re-derive the list with an import walk from the launchd jobs, `cli.py` and `web/app.py`: a
+module it does not reach and this list does not name is a candidate for deletion.
 
-- `scraper/cloudflare_solver.py`
-- `scraper/fbref_auto_scraper.py`
-- `scraper/fbref_fast.py`
-- `scraper/upcoming.py`
-- `scripts/models/validate_league_deployment.py`
-- `scripts/analysis/backtest_multimarket.py`
-- `scripts/analysis/calibration_analysis.py`
-- `scripts/analysis/data_quality_report.py`
-- `scripts/analysis/feature_importance_analysis.py`
-- `scripts/analysis/high_confidence_analyzer.py`
-- `scripts/analysis/player_data_audit.py`
-- `scripts/analysis/validate_player_backfill.py`
-- `scripts/diagnostics/subset_alpha_search.py`
-- `parser/html_parser.py`
+- `scripts/diagnostics/print_model_status.py` (the one place to read model performance)
+- `scripts/betting/verify_invariants.py` (journal against its caches; exit 1 on drift)
+- `scripts/analysis/roster_reconciliation.py` (our transfer list against Transfermarkt's squads)
+- `scripts/models/validate_league_deployment.py`, `scripts/models/train_league.py`, `scripts/models/train_epl.py`,
+  `ml/persistence.py` (the dormant second-league path; `tests/test_serie_a_only.py` holds it to a no-op)
+- `scripts/fantacalcio/{build_auction_board,build_auction_page,backtest,voti,scorer_check}.py` (the auction tools,
+  seasonal; **they still read Understat's player table, which no longer exists: they need a new source before the
+  next auction, and were left for that decision**)
+
+The June list named fourteen files. Twelve are deleted (2026-12-06, section 8): the four FBref scrapers and the
+FBref parser, six analysis scripts of the old blend, the FBref backfill validator; `subset_alpha_search.py` went
+earlier.
 
 ## 3. Architecture gaps — should-be-connected-but-isn't
 Validated all 7 narrator-flagged files against .plans/repo-audit/import_graph.json plus precise import-grep cross-checks. Core finding: ZERO of the 7 are genuine "missing wires" — the narrators' should-be-connected premise is wrong for this file class. They split into three real actions. (1) DEDUPE: subset_alpha_fresh.py and subset_alpha_fresh_epl.py differ by exactly 6 lines (all league-param swaps) — collapse to one league-parametrized file. The narrator's separate "subset_alpha_search is an exact duplicate" claim is FALSE; search.py has genuinely different model-selection logic and stays. (2) DELETE dead twins where a live replacement already exists: formation_analyzer.py (live = features/formation_analysis.py; scripts/prediction/formation_predictor.py was deleted 2026-12-05); plus three orphans the narrators MISSED — ml/ou_model.py (live = scripts/models/over_under_model.py), ml/meta_learner.py (was the inline MetaLearnerCombiner in ensemble_prediction_engine.py, deleted 2026-12-05), and ml/prediction.py + ml/comparison.py (zero importers, no successor). Wiring any of these in would be wrong — they're superseded. (3) FALSE ALARMS, working as designed: backtest_multimarket.py (narrator's "imports player_xg_model without using it" is false — it instantiates LineupXGPredictor at lines 469-476; and it imports backtest_unified rather than being superseded by it), backtest_player_props.py, calibration_analysis.py, data_quality_report.py — all are __main__ diagnostics/backtests; imported_by=[] is the intended architecture, and the live data-quality wire already exists via health_check.py. Ranked dedupe + dead-twin deletes above false alarms. Key caveat: import_graph.json's imported_by is accurate for module imports but cannot see reimplementations (meta_learner) — I verified the four dead modules with direct grep, not graph alone.
@@ -122,4 +122,6 @@ The match record moved to ESPN and everything that could only read a source this
 
 **2026-12-06, the command line and what it reached.** `cli.py` still offered the pre-rebuild system: `scrape-fixtures` (FBref), `fetch-referees` (worldfootball), `features --season` (which wrote one season over the whole frame) and seven `ml` commands for the three-model blend (`train`, `train-rich`, `optimize`, `evaluate`, `importance`, `backtest`, `ablation`). Deleted with what only they reached: `scraper/referee.py`, `ml/training.py`'s three trainers (`_strip_meta` and `walk_forward_validate` stay), `ml/draw_specialist.py` and its two scripts (they read the half-time score and the closing price as inputs), `scripts/prediction/referee_integration.py` (typed lists of "home-favouring" referees for a referee nobody names before a match), the factor veto in the betting engine, and six guides under `docs/` that described the old system (the README, `AGENTS.md`, `DATA_CATALOG.md` and this file's sibling map are the references).
 
-**Still flagged, not deleted:** `scripts/data/substitution_tracker.py` is called by the dashboard's settle button and writes a ledger nothing reads; `scripts/analysis/*` and `scripts/fantacalcio/*` still try `understat_players.parquet` and step aside when it is missing.
+**2026-12-06, what nothing reaches.** An import walk from the launchd jobs, `cli.py` and `web/app.py` (real imports and module names in string literals; a name in a comment is not a reference) left 58 modules unreached. Deleted, with their tests: (1) **the FBref path**, refused from this machine and replaced by the ESPN record: `parser/` (seven parsers), `models/schemas.py`, `scraper/{client,cloudflare_solver,fbref_auto_scraper,fbref_fast,fixtures,upcoming}.py`, `scripts/data/scrape_epl_match_reports.py`, `scripts/analysis/{player_data_audit,validate_player_backfill}.py`; (2) **the old blend's backtests**: `scripts/analysis/{backtest_unified,backtest_multimarket,calibration_analysis,feature_importance_analysis,high_confidence_analyzer,data_quality_report}.py`, `ml/walk_forward.py`, `scripts/models/train_walkforward.py`, `models/deep_learning.py` (they scored typed weights, a typed factor table, the price inside the blend and fold models of a three-model blend nothing serves; the served models are scored by their own trainers' walk-forward and gate); (3) **the shadow simulator**: `models/simulator/` and `scripts/prediction/{simulate_upcoming,make_manual_odds_template,settle_shadow_log,compute_shadow_roi}.py` (no shadow log on disk; its corner and card rates were the ones measured at skill <= 0, its player profiles were replaced by `player_predictions`, its timing markets by `goal_process`); (4) two finished one-shots (`backtest_net_squad_delta.py`, `backfill_transfer_windows.py`); (5) `scripts/utils/{alert_system,error_handling}.py` (an e-mail alerter and a validation layer nothing called; the second was kept alive by its own tests); (6) `features/bankroll_manager.py`: a second bankroll manager with its own Kelly fraction (0.10 beside the engine's 0.15), its own bet log and its own state file, imported by tests alone, and with it the ledger's `bankroll/state.json` snapshot (no file on disk, no reader left) and three stake tables in the betting engine nothing read (`STAKE_ALLOCATION`, `FLAT_STAKES`, `CONFIDENCE_RANK`). The `models/` and `parser/` packages are gone; `pyproject.toml` lost 35 entries for modules no longer on disk and the `deep` / `analysis` extras. Twenty-two dated notes of April 2026 under `docs/`, the February changelog and source survey and `scripts/analysis/FEATURE_AUDIT_REPORT.md` are deleted too: each quoted results of models and sources that no longer exist.
+
+**Still flagged, not deleted:** `scripts/data/substitution_tracker.py` is called by the dashboard's settle button and writes a ledger nothing reads; the fantacalcio auction tools still try `understat_players.parquet` (section 2); the engine's team-cache row (`FeatureBuilder`, served with a WARNING when a fixture has no pipeline row) still computes columns of sources that are gone (`*_us_*`).

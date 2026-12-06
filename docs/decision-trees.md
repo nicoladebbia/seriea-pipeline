@@ -5,11 +5,11 @@ Read this before modifying code in the pipeline.
 ## "Should I modify this code?"
 ```
 Is it in scripts/prediction/ensemble_prediction_engine.py?
-  → YES: High risk. Backup first. Run backtest BEFORE and AFTER. Reject if LL regresses > 0.002.
+  → YES: High risk. What is served is scored by the trainers' gates (`print_model_status.py`) and checked row for row by `health_check.check_engine_row_parity`: run both before and after.
   → NO: Is it in features/*.py?
     → YES: Verify shift(1) for leakage. Rebuild features.parquet. Check coverage > 80%.
     → NO: Is it in scripts/betting/betting_unified.py?
-      → YES: Verify the per-market edge bands (`BettingConfig.market_rules`). Run scripts/analysis/backtest_multimarket.py.
+      → YES: Verify the per-market edge bands (`BettingConfig.band_of`) and run `python3 -m scripts.betting.betting_unified --dry-run`. A rule on which bets are taken is measured on every priced match first.
       → NO: Standard change. Run pytest after.
 ```
 
