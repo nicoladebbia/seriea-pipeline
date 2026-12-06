@@ -23,7 +23,12 @@ requires-python = ">=3.12"
 # major.minor that passes the suite today (2026-12-04); nothing older has been tried.
 dependencies = [
     # numerics / storage
-    "numpy>=2.5",
+    # Capped at the minor that passes today. Under numpy 2.5 every pandas 2.3
+    # `Timestamp +/- Timedelta` already warns "the 'generic' unit for NumPy
+    # timedelta is deprecated, and will raise an error in the future" (3,800 times
+    # in one suite run, measured 2026-12-06): a numpy that raises there stops every
+    # job on the next reinstall. Lift the cap together with the pandas that fixes it.
+    "numpy>=2.5,<2.6",
     # pandas 3 breaks tests/test_transfer_multisource.py::test_merge_flags_and_skips_loan_return_date
     # (a missing transfer_date comes back as nan; scraper/wiki_transfers.py and the test
     # expect None). Lift the cap only together with that fix.
