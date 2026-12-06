@@ -344,9 +344,10 @@ REGISTRY_PATH = DATA_DIR / "registry.json"
 # Staking — ONE definition (2026-09-06). Until then twelve files each carried
 # their own kelly literal: production was 0.15 while five modules said 0.10
 # "synced with production" and the parlay code disagreed with itself (0.05 in
-# the generator, 0.10 in the advisor). Every module that sizes a bet, backtests
-# a stake or reports the fraction imports these; a lowercase `kelly_fraction =
-# 0.xx` literal anywhere else fails tests/test_staking_config.py.
+# a generator deleted on 2026-12-05, 0.10 in the advisor). Every module that
+# sizes a bet, backtests a stake or reports the fraction imports these; a
+# lowercase `kelly_fraction = 0.xx` literal anywhere else fails
+# tests/test_staking_config.py.
 # Nicola's 2026-09-05 decision: Kelly 0.15, cap 2.5% on singles — the ceiling
 # the incumbent ladder in market_promotion.py unlocks, not today's stake.
 # ---------------------------------------------------------------------------
@@ -358,7 +359,9 @@ LEAGUE_KELLY_FRACTIONS = {
                                 # CLV +2.4; 2.5: CLV +4.8) — worst drawdown so far -5.4%.
     "premier_league": 0.12,     # one notch tighter (0.8x SA) — pending 50+ EPL settled bets
 }
-PARLAY_KELLY_FRACTION = 0.05  # multi-leg: edge estimation is noisier than on singles
+# The chat advisor's build_parlay tool (a person combining bets of the engine's
+# own slip) is the one reader: edge estimation is noisier on a multiple.
+PARLAY_KELLY_FRACTION = 0.05
 
 # ---------------------------------------------------------------------------
 # The Odds API plan — ONE definition (2026-12-04). The plan size is the only

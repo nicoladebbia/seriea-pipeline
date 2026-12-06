@@ -3,7 +3,7 @@
 UNIFIED BETTING ENGINE v1.0 — Consolidated Professional-Grade System
 
 Merges ALL betting engines into a single, authoritative script:
-  - betting_engine.py           (basic 1X2 singles + parlays)
+  - betting_engine.py           (basic 1X2 singles)
   - advanced_betting_engine.py  (multi-market normalization + portfolio)
   - ultimate_betting_system.py  (sharp odds, Kelly, intelligence, Monte Carlo)
   - deep_betting_engine.py      (Poisson score matrix + isotonic calibration)
@@ -17,9 +17,8 @@ Architecture:
   4. STAKE LAYER     — Fractional Kelly (1/4) with caps and variance reduction
   5. INTELLIGENCE    — Steam moves, sharp/soft divergence, odds movement
   6. PORTFOLIO       — Correlation handling, max exposure, two-pass diversification
-  7. ACCUMULATORS    — Cross-match parlays from independent DC value bets
-  8. MONTE CARLO     — Variance simulation with blended probabilities
-  9. OUTPUT          — Professional bet slips with full transparency
+  7. MONTE CARLO     — Variance simulation with blended probabilities
+  8. OUTPUT          — Professional bet slips with full transparency
 
 Usage:
     python scripts/betting_unified.py                          # Full run
@@ -192,22 +191,6 @@ class BettingConfig:
 
     # -- Sharp bookmaker for true probability benchmark --
     sharp_bookmaker: str = "Pinnacle"
-
-    # -- Accumulator / Parlay settings --
-    # Phase 8 parlay expansion (Feb 19 2026):
-    # Two tiers: Safe parlays (high-prob legs, 70%+ each) and Value parlays (edge-based).
-    # Why this works: a parlay of N independent +EV legs is itself +EV.
-    # Over 0.5 goals for a team with xG=2.0 has ~85% probability — combining 3-4 such legs
-    # gives ~50% combined prob at 2.5-4x combined odds. That's a real edge.
-    acca_max_legs: int = 5           # Max legs in any parlay (was 3)
-    acca_min_legs: int = 2
-    acca_min_qualifying: int = 3     # Minimum qualifying legs to generate any parlay
-    acca_min_leg_edge_pct: float = 2.0   # Min edge per leg for value parlays (was 2.5)
-    acca_max_per_day: int = 3        # Max parlays per matchday (was 1)
-
-    # Safe parlay settings: combine highest-probability legs from different matches
-    acca_safe_min_prob: float = 0.70   # Minimum model prob for safe parlay legs
-    acca_safe_max_legs: int = 4        # Max legs in safe parlay
 
     # -- Monte Carlo simulation --
     monte_carlo_sims: int = 10000
@@ -450,34 +433,6 @@ class BetSlip:
     # Selections the engine made on a market that has not earned real stakes
     # (ValueBet.paper). Never in `bets`, so no real-money path can journal them.
     paper_bets: List[ValueBet] = field(default_factory=list)
-
-
-@dataclass
-class AccumulatorBet:
-    """A multi-leg accumulator (parlay) combining independent value bets.
-    (Preserved from ultimate_betting_system.AccumulatorBet)
-    """
-    legs: List[ValueBet]
-    combined_odds: float
-    combined_prob: float
-    stake_amount: float
-    expected_profit: float
-    ev_per_unit: float
-    n_legs: int
-    date: str = ""
-    category: str = "value"  # "safe" (high-prob legs) or "value" (edge-based)
-
-    @property
-    def potential_profit(self) -> float:
-        return round(self.stake_amount * (self.combined_odds - 1), 2)
-
-    @property
-    def matches(self) -> str:
-        return " + ".join(b.match for b in self.legs)
-
-    @property
-    def selections(self) -> str:
-        return " + ".join(f"{b.market} {b.selection}" for b in self.legs)
 
 
 # =============================================================================
@@ -1162,7 +1117,7 @@ def _veto_applies(market_cat: str) -> bool:
 
 class UnifiedBettingEngine:
     """Unified betting engine consolidating all market scanners, portfolio
-    optimization, accumulator generation, intelligence filters, and output.
+    optimization, intelligence filters, and output.
 
     Primary logic preserved from ultimate_betting_system.py (the most
     sophisticated), with unique features merged from the other engines.
@@ -1172,7 +1127,6 @@ class UnifiedBettingEngine:
         self.cfg = cfg or BettingConfig()
         self.all_bets: List[ValueBet] = []
         self.selected: List[ValueBet] = []
-        self.accumulators: List[AccumulatorBet] = []
         self.slip: BetSlip | None = None
         # Rejections recorded AFTER an edge was computed — makes "0 bets" auditable.
         self.near_misses: List[Dict] = []
@@ -2304,206 +2258,6 @@ class UnifiedBettingEngine:
         return real, paper
 
     # -----------------------------------------------------------------
-    # ACCUMULATOR GENERATION
-    # -----------------------------------------------------------------
-    def generate_accumulators(self, selected_singles: List[ValueBet]) -> List[AccumulatorBet]:
-        """Generate parlays in two tiers: Safe (high-prob) and Value (edge-based).
-
-        Why parlays work when done right:
-        A parlay of N independent +EV legs is itself +EV. The combined EV equals
-        the product of individual EVs, minus margin compounding. The key constraints:
-        1. Each leg must individually be +EV (model_prob × best_odds > 1)
-        2. Legs MUST be from different matches (independence assumption)
-        3. Safe parlays: pick legs with model_prob > 70%.
-        4. Value parlays: pick legs with highest edge per unit, 2-3 legs max.
-
-        Eligible markets for parlay legs (a leg is a bet the scans selected,
-        so a market that is off gives none):
-        - DC, AH
-        - O/U Over (alternate lines included)
-        - 1X2 (only heavy favorites with model_prob >= 65%)
-        """
-        cfg = self.cfg
-        if not selected_singles:
-            return []
-
-        all_available = list(selected_singles)
-
-        accumulators: List[AccumulatorBet] = []
-
-        # --- TIER 1: SAFE PARLAYS ---
-        # High-probability legs from any eligible market, 3-4 legs from different matches.
-        # Combined odds 2.5-4.0x with 40-55% combined prob → real edge.
-        safe_legs = [b for b in all_available
-                     if b.model_prob >= cfg.acca_safe_min_prob
-                     and self._is_parlay_eligible(b)
-                     and b.model_prob * b.best_odds > 1.0]  # Must be individually +EV
-
-        # One best leg per match (highest probability)
-        safe_by_match: Dict[str, ValueBet] = {}
-        for b in sorted(safe_legs, key=lambda x: x.model_prob, reverse=True):
-            if b.match not in safe_by_match:
-                safe_by_match[b.match] = b
-
-        safe_independent = sorted(safe_by_match.values(),
-                                  key=lambda b: b.model_prob, reverse=True)
-
-        safe_used_matches = set()
-        if len(safe_independent) >= 3:
-            # Build safe parlay: top N highest-probability legs from different matches
-            n_safe = min(cfg.acca_safe_max_legs, len(safe_independent))
-            safe_parlay_legs = safe_independent[:n_safe]
-
-            combo_odds = 1.0
-            combo_prob = 1.0
-            for leg in safe_parlay_legs:
-                combo_odds *= leg.best_odds
-                combo_prob *= leg.model_prob
-
-            ev = combo_prob * (combo_odds - 1) - (1 - combo_prob)
-            if ev > 0:
-                # Stake: moderate (1-2% bankroll) since these are high-probability
-                stake = round(cfg.bankroll * 0.015, 2)  # 1.5% of bankroll
-                stake = max(stake, cfg.bankroll * cfg.min_stake_pct / 100)
-                stake = min(stake, cfg.bankroll * cfg.max_stake_pct / 100 * 0.4)
-
-                acc = AccumulatorBet(
-                    legs=safe_parlay_legs,
-                    combined_odds=round(combo_odds, 2),
-                    combined_prob=round(combo_prob, 4),
-                    stake_amount=stake,
-                    expected_profit=round(stake * ev, 2),
-                    ev_per_unit=round(ev, 4),
-                    n_legs=n_safe,
-                    date=safe_parlay_legs[0].date,
-                    category="safe",
-                )
-                accumulators.append(acc)
-                safe_used_matches = {b.match for b in safe_parlay_legs}
-                log.info("  Safe parlay: %d legs @ %.2f combined odds (%.1f%% prob, EV=%.3f)",
-                         n_safe, combo_odds, combo_prob * 100, ev)
-
-        # --- TIER 2: VALUE PARLAYS ---
-        # Edge-based selection from portfolio singles (expanded from DC-only to all eligible)
-        value_legs = [b for b in selected_singles
-                      if b.edge_pct >= cfg.acca_min_leg_edge_pct
-                      and self._is_parlay_eligible(b)
-                      and b.model_prob * b.best_odds > 1.0]
-
-        # One best leg per match (highest EV)
-        value_by_match: Dict[str, ValueBet] = {}
-        for b in value_legs:
-            if b.match not in value_by_match:
-                value_by_match[b.match] = b
-            elif b.ev_per_unit > value_by_match[b.match].ev_per_unit:
-                value_by_match[b.match] = b
-
-        # Exclude matches already used in safe parlay
-        value_independent = sorted(
-            [b for b in value_by_match.values() if b.match not in safe_used_matches],
-            key=lambda b: b.ev_per_unit, reverse=True)
-
-        if len(value_independent) < cfg.acca_min_qualifying:
-            return accumulators
-
-        value_used = set()
-        # Generate doubles from top EV pairs
-        for i in range(len(value_independent)):
-            if len(accumulators) >= cfg.acca_max_per_day:
-                break
-            for j in range(i + 1, len(value_independent)):
-                if len(accumulators) >= cfg.acca_max_per_day:
-                    break
-                b1, b2 = value_independent[i], value_independent[j]
-                if b1.match in value_used or b2.match in value_used:
-                    continue
-
-                legs = [b1, b2]
-                combo_odds = b1.best_odds * b2.best_odds
-                combo_prob = b1.model_prob * b2.model_prob
-                ev = combo_prob * (combo_odds - 1) - (1 - combo_prob)
-                if ev <= 0.03:
-                    continue
-
-                stake = round(min(b1.stake_amount, b2.stake_amount) * 0.5, 2)
-                stake = max(stake, cfg.bankroll * cfg.min_stake_pct / 100)
-                stake = min(stake, cfg.bankroll * cfg.max_stake_pct / 100 * 0.5)
-
-                acc = AccumulatorBet(
-                    legs=legs,
-                    combined_odds=round(combo_odds, 2),
-                    combined_prob=round(combo_prob, 4),
-                    stake_amount=stake,
-                    expected_profit=round(stake * ev, 2),
-                    ev_per_unit=round(ev, 4),
-                    n_legs=2,
-                    date=b1.date or b2.date,
-                    category="value",
-                )
-                accumulators.append(acc)
-                value_used.add(b1.match)
-                value_used.add(b2.match)
-
-        # Try one triple if enough independent bets remain
-        if len(value_independent) >= 6 and len(accumulators) < cfg.acca_max_per_day:
-            remaining = [b for b in value_independent if b.match not in value_used]
-            if len(remaining) >= 3:
-                legs = remaining[:3]
-                combo_odds = 1.0
-                combo_prob = 1.0
-                for leg in legs:
-                    combo_odds *= leg.best_odds
-                    combo_prob *= leg.model_prob
-                combo_odds = round(combo_odds, 2)
-
-                ev = combo_prob * (combo_odds - 1) - (1 - combo_prob)
-                if ev > 0:
-                    stake = round(min(lg.stake_amount for lg in legs) * 0.3, 2)
-                    stake = max(stake, cfg.bankroll * cfg.min_stake_pct / 100)
-
-                    acc = AccumulatorBet(
-                        legs=legs,
-                        combined_odds=combo_odds,
-                        combined_prob=round(combo_prob, 4),
-                        stake_amount=stake,
-                        expected_profit=round(stake * ev, 2),
-                        ev_per_unit=round(ev, 4),
-                        n_legs=3,
-                        date=legs[0].date,
-                        category="value",
-                    )
-                    accumulators.append(acc)
-
-        return accumulators
-
-    @staticmethod
-    def _is_parlay_eligible(bet: ValueBet) -> bool:
-        """Check if a bet qualifies as a parlay leg.
-
-        Eligible: DC, O/U Over, AH, 1X2 favorites.
-        Not eligible: O/U Under, DNB (redundant with 1X2).
-        """
-        market = bet.market
-        sel = bet.selection
-
-        # DC: proven parlay performer (85.7% WR, +39% ROI in backtest)
-        if market == "DC":
-            return True
-        # O/U Over: great parlay leg especially at low lines (Over 0.5, Over 1.5)
-        if market.startswith("O/U") and "Over" in sel:
-            return True
-        # AH: best single-market ROI (+103% in backtest)
-        if market.startswith("AH"):
-            return True
-        # Alt AH
-        if market.startswith("Alt_AH") or "AH" in market:
-            return True
-        # 1X2: only heavy favorites for parlays (adds modest odds safely)
-        if market == "1X2" and bet.model_prob >= 0.65:
-            return True
-        return False
-
-    # -----------------------------------------------------------------
     # MONTE CARLO SIMULATION
     # -----------------------------------------------------------------
     def monte_carlo_simulation(self, slip: BetSlip) -> Dict | None:
@@ -2833,22 +2587,8 @@ class UnifiedBettingEngine:
                  len(selected), len(all_bets), len(selected_real), len(selected_paper))
         self.selected = selected
 
-        # -- Generate accumulators (parlays) -- real legs only: a parlay with a
-        # paper leg carried a stake amount onto the slip and the Telegram card.
-        accumulators = self.generate_accumulators(selected_real)
-        if accumulators:
-            n_safe = sum(1 for a in accumulators if a.category == "safe")
-            n_value = len(accumulators) - n_safe
-            log.info("  Parlays: %d generated (%d safe, %d value)", len(accumulators), n_safe, n_value)
-            for acc in accumulators:
-                log.info("    [%s] %d-fold @ %.2f (%.1f%% prob): %s",
-                         acc.category.upper(), acc.n_legs, acc.combined_odds,
-                         acc.combined_prob * 100, acc.selections)
-        self.accumulators = accumulators
-
         # -- Generate bet slip --
         slip = self.generate_bet_slip(selected)
-        slip._accumulators = accumulators  # type: ignore
         self.slip = slip
 
         # -- Entry timing: AVOID = hard block, WAIT = keep but flag --
@@ -2888,7 +2628,6 @@ class UnifiedBettingEngine:
                     # `selected` still holds the paper selections (the slip splits
                     # them): adding slip.paper_bets again listed each one twice.
                     slip = self.generate_bet_slip(selected)
-                    slip._accumulators = accumulators  # type: ignore
                     self.slip = slip
         except Exception as e:
             log.debug("Entry timing enrichment skipped: %s", e)
@@ -2995,26 +2734,6 @@ def print_bet_slip(engine: UnifiedBettingEngine, slip: BetSlip,
                 conf = timing.get("confidence", 0)
                 print(f"     Timing: {emoji} {action} ({conf:.0%}) — {timing.get('reason', '')[:80]}")
 
-    # Accumulators
-    accumulators = getattr(slip, '_accumulators', [])
-    if accumulators:
-        print(f"\n  {'=' * 93}")
-        print(f"  |  ACCUMULATORS -- {len(accumulators)} parlay(s)")
-        print(f"  {'=' * 93}")
-
-        for idx, acc in enumerate(accumulators, 1):
-            leg_type = {2: "DOUBLE", 3: "TREBLE"}.get(acc.n_legs, f"{acc.n_legs}-FOLD")
-            print(f"\n  ACCA #{idx}: {leg_type} @ {acc.combined_odds:.2f}")
-            for li, leg in enumerate(acc.legs, 1):
-                print(f"     Leg {li}: {leg.match} -> {leg.market} "
-                      f"{leg.selection} @ {leg.best_odds:.2f}")
-            print(f"     {'=' * 63}")
-            print(f"     Combined prob: {acc.combined_prob:.1%}"
-                  f"  |  EV: {acc.ev_per_unit:+.2%}/unit")
-            print(f"     Stake: {acc.stake_amount:.2f}"
-                  f"  |  Win: +{acc.potential_profit:.0f}"
-                  f"  |  Lose: -{acc.stake_amount:.0f}")
-
     # Portfolio Summary
     n = len(slip.bets)
     print(f"\n{'=' * 95}")
@@ -3068,7 +2787,6 @@ def print_monte_carlo(mc: Dict):
 # 7. JSON OUTPUT / SAVE
 # =============================================================================
 def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
-                  accumulators: List[AccumulatorBet] = None,
                   dry_run: bool = False,
                   near_misses: List[Dict] = None) -> Path | None:
     """Save bet slip to JSON for tracking."""
@@ -3092,21 +2810,6 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
         # closest post-edge rejections — why "0 bets" is 0 bets
         "near_misses": list(near_misses or []),
     }
-
-    if accumulators:
-        output["accumulators"] = []
-        for acc in accumulators:
-            output["accumulators"].append({
-                "n_legs": acc.n_legs,
-                "combined_odds": acc.combined_odds,
-                "combined_prob": acc.combined_prob,
-                "stake_amount": acc.stake_amount,
-                "expected_profit": acc.expected_profit,
-                "ev_per_unit": acc.ev_per_unit,
-                "potential_profit": acc.potential_profit,
-                "category": acc.category,
-                "legs": [asdict(leg) for leg in acc.legs],
-            })
 
     if dry_run:
         log.info("DRY RUN: would save bet slip to %s",
@@ -3202,7 +2905,7 @@ def generate_unified_report(bankroll: float = None) -> Dict:
     """Backward-compatible wrapper matching advanced_betting_engine.generate_unified_report().
 
     Creates a UnifiedBettingEngine, runs the full scan, and returns a report
-    dict with 'summary', 'bets', and 'accumulators' keys.
+    dict with 'summary' and 'bets' keys.
 
     If bankroll is None or 0, auto-loads from bet journal (journal-derived balance).
     """
@@ -3224,14 +2927,6 @@ def generate_unified_report(bankroll: float = None) -> Dict:
             "stake_amount": b.stake_amount,
             "confidence": b.confidence_tier,
         })
-    accs_data = []
-    for a in engine.accumulators:
-        accs_data.append({
-            "legs": [{"match": l.match, "market": l.market, "selection": l.selection,
-                       "odds": l.best_odds} for l in a.legs],
-            "combined_odds": a.combined_odds,
-            "stake": a.stake_amount,
-        })
     total_stake = sum(b.get("stake_amount", 0) for b in bets_data)
     total_potential = sum(
         b.get("stake_amount", 0) * (b.get("best_odds", 1) - 1)
@@ -3241,13 +2936,11 @@ def generate_unified_report(bankroll: float = None) -> Dict:
         "summary": {
             "total_bets": len(bets_data),
             "recommended_bets": len(bets_data),
-            "total_accumulators": len(accs_data),
             "bankroll": cfg.bankroll,
             "total_stake": round(total_stake, 2),
             "total_potential_profit": round(total_potential, 2),
         },
         "bets": bets_data,
-        "accumulators": accs_data,
         "_slip": slip,
         "_engine": engine,
     }
@@ -3265,53 +2958,6 @@ def save_report(report: Dict):
         # February and was still read as "current bets" by a dozen consumers
         # (removed 2026-08-31). Never resurrect it.
         log.warning("save_report called without a slip — nothing written")
-
-
-def generate_betting_slip(include_parlays: bool = True) -> Dict:
-    """Backward-compatible wrapper matching betting_engine.generate_betting_slip()."""
-    cfg = BettingConfig()
-    engine = UnifiedBettingEngine(cfg)
-    slip, all_bets = engine.run()
-    if not slip or not slip.bets:
-        return {}
-    bets_data = []
-    for b in slip.bets:
-        bets_data.append({
-            "match": b.match,
-            "date": b.date,
-            "market": b.market,
-            "selection": b.selection,
-            "model_prob": b.model_prob,
-            "best_odds": b.best_odds,
-            "best_bookmaker": b.best_bookmaker,
-            "edge_pct": b.edge_pct,
-            "ev_per_unit": b.ev_per_unit,
-            "stake_amount": b.stake_amount,
-            "confidence": b.confidence_tier,
-        })
-    total_stake = sum(b.stake_amount for b in slip.bets)
-    result = {
-        "summary": {
-            "recommended_bets": len(bets_data),
-            "total_bets": len(bets_data),
-            "total_stake": round(total_stake, 2),
-        },
-        "bets": bets_data,
-        "total_bets": len(bets_data),
-        "total_stake": round(total_stake, 2),
-    }
-    if include_parlays and engine.accumulators:
-        result["parlays"] = [{
-            "legs": [{"match": l.match, "selection": l.selection,
-                       "market": l.market, "model_prob": round(l.model_prob, 3),
-                       "odds": l.best_odds} for l in a.legs],
-            "combined_odds": a.combined_odds,
-            "combined_prob": round(a.combined_prob, 4),
-            "stake": a.stake_amount,
-            "category": a.category,
-            "ev_per_unit": a.ev_per_unit,
-        } for a in engine.accumulators]
-    return result
 
 
 # =============================================================================
@@ -3414,18 +3060,6 @@ Examples:
                 "matches_covered": slip.n_matches,
             },
             "bets": [asdict(b) for b in slip.bets],
-            "accumulators": [
-                {
-                    "n_legs": acc.n_legs,
-                    "combined_odds": acc.combined_odds,
-                    "combined_prob": round(acc.combined_prob, 4),
-                    "stake_amount": acc.stake_amount,
-                    "ev_per_unit": acc.ev_per_unit,
-                    "category": acc.category,
-                    "legs": [asdict(leg) for leg in acc.legs],
-                }
-                for acc in engine.accumulators
-            ],
         }
         if mc_results:
             output["monte_carlo"] = mc_results
@@ -3449,8 +3083,7 @@ Examples:
 
     # -- Save --
     if not cfg.dry_run:
-        save_bet_slip(slip, all_bets, engine.accumulators,
-                      near_misses=engine.top_near_misses(40))
+        save_bet_slip(slip, all_bets, near_misses=engine.top_near_misses(40))
 
     return 0
 

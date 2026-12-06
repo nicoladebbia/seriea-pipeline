@@ -540,7 +540,18 @@ def ledger_in_tmp(tmp_path, monkeypatch):
         ("STATE_JSON_PATH", "bankroll_state.json"),
     ):
         monkeypatch.setattr(_ledger, name, tmp_path / fname)
-    return tmp_path
+
+    def _forget_cached_metrics() -> None:
+        # web.app keeps ledger.get_metrics() for 15 s: a page asked under this
+        # fixture left the tmp ledger's numbers for the next test file to read
+        # (/api/betting said 1000.0 beside the live journal's balance).
+        web = sys.modules.get("web.app")
+        if web is not None:
+            web._LEDGER_METRICS_CACHE.update(at=0.0, payload=None)
+
+    _forget_cached_metrics()
+    yield tmp_path
+    _forget_cached_metrics()
 
 
 @pytest.fixture

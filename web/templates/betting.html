@@ -343,10 +343,10 @@
   <!-- Section 2: Placed Bets (collapsible) -->
   <div id="my-bets-section" style="display:none;margin-bottom:var(--space-6);"></div>
 
-  <!-- Section 3: Parlays (collapsible) -->
-  <div id="parlays" style="display:none;margin-top:var(--space-8);"></div>
+  <!-- Anchor: "Filtered Out" and "Market Rules" are inserted after this element -->
+  <div id="slate-end" style="display:none;"></div>
 
-  <!-- Section 4: Real-money gate — which market bets real money, at what stake, and why.
+  <!-- Section 3: Real-money gate — which market bets real money, at what stake, and why.
        Same state as Telegram /record (data/betting/market_promotion.json). Last on purpose:
        it is reference, not today's slate. -->
   <div id="market-record" class="vb-inner-card" style="display:none;margin-top:var(--space-8);"></div>
@@ -372,7 +372,6 @@ function leagueBadge(m) { return LEAGUE_BADGE_MAP[m.league || 'serie_a'] || ''; 
 
 let allMatches = {};
 let bestBets = [];
-let parlayData = {};
 let expandedMatch = null;
 let activeTab = {};
 let refreshPollInterval = null;
@@ -1942,101 +1941,6 @@ function renderTabBets(m) {
 }
 
 // ============================================================
-// PARLAYS
-// ============================================================
-let parlayTab = 'banker_combos';
-const PARLAY_CATEGORIES = [
-  ['banker_combos', 'Banker Combos', 'emerald'],
-  ['safe_doubles', 'Safe Doubles', 'green'],
-  ['value_trebles', 'Value Trebles', 'blue'],
-  ['same_game', 'Same-Game', 'purple'],
-  ['sharp_specials', 'Sharp Specials', 'cyan'],
-  ['long_shots', 'Long Shots', 'amber'],
-];
-
-function qualityColor(q) { return q >= 70 ? 'var(--green)' : q >= 50 ? 'var(--amber)' : 'var(--red)'; }
-
-function renderParlays(data) {
-  const el = document.getElementById('parlays');
-  const cats = data.categories || {};
-  const total = data.total_parlays || 0;
-  if (total === 0) return;
-
-  let bestParlay = null;
-  for (const [key, items] of Object.entries(cats)) {
-    for (const p of items) {
-      if (!bestParlay || (p.combined_odds||0) > (bestParlay.combined_odds||0)) bestParlay = p;
-    }
-  }
-  const bestHit = bestParlay ? ((bestParlay.hit_probability||{}).median || (bestParlay.hit_probability||{}).naive || 0) : 0;
-
-  let tabsHtml = '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:var(--space-4);">';
-  for (const [key, label] of PARLAY_CATEGORIES) {
-    const count = (cats[key] || []).length;
-    const active = parlayTab === key;
-    tabsHtml += `<button onclick="parlayTab='${key}';renderParlays(window._parlayData)" class="tab-pill ${active?'active':''}">${label} (${count})</button>`;
-  }
-  tabsHtml += '</div>';
-
-  const items = cats[parlayTab] || [];
-  let cardsHtml = '';
-  for (const p of items) {
-    const pq = p.parlay_quality || 0;
-    const hp = p.hit_probability || {};
-    cardsHtml += `<div class="vb-section" style="margin-bottom:var(--space-3);">
-      <div style="padding:var(--space-4);">
-        <div class="vb-flex-between" style="margin-bottom:var(--space-3);">
-          <div class="vb-flex" style="gap:var(--space-2);">
-            <span class="vb-badge" style="background:var(--bg-tertiary);color:var(--text-secondary);">${p.n_legs}-Leg</span>
-            <span class="vb-badge" style="background:${qualityColor(pq)}15;color:${qualityColor(pq)};">Q${Math.round(pq)}</span>
-          </div>
-          <div class="vb-flex" style="gap:var(--space-3);">
-            <span class="vb-mono" style="font-size:22px;font-weight:700;color:var(--text-primary);">${p.combined_odds.toFixed(2)}</span>
-            <span class="vb-badge vb-badge--value">${(p.value_pct||0).toFixed(1)}% value</span>
-          </div>
-        </div>
-        ${p.combined_prob ? `<div style="font-size:10px;color:var(--emerald);margin-bottom:var(--space-2);">Combined probability: ${(p.combined_prob*100).toFixed(1)}%</div>` : ''}
-        <div class="vb-space-y" style="margin-bottom:var(--space-3);">`;
-    for (const leg of p.legs) {
-      const legProb = (leg.probability||0) * 100;
-      const legCol = legProb >= 70 ? 'var(--green)' : legProb >= 50 ? 'var(--amber)' : 'var(--red)';
-      const legBorder = legProb >= 70 ? 'var(--green)' : legProb >= 50 ? 'var(--amber)' : 'var(--red)';
-      cardsHtml += `<div class="vb-inner-card vb-flex-between" style="border-left:2px solid ${legBorder};font-size:12px;">
-        <div class="vb-flex" style="gap:var(--space-2);">
-          <span style="color:var(--text-tertiary);">${MARKET_LABELS[leg.market]||leg.market}</span>
-          <span style="color:var(--text-primary);">${leg.match}</span>
-          <span style="color:var(--text-secondary);">${leg.selection}</span>
-        </div>
-        <div class="vb-flex" style="gap:var(--space-3);">
-          <span class="vb-mono" style="color:${legCol};font-weight:500;">${legProb.toFixed(0)}%</span>
-          <span class="vb-mono" style="color:var(--text-primary);">${leg.odds.toFixed(2)}</span>
-        </div>
-      </div>`;
-    }
-    cardsHtml += `</div>
-        <div class="vb-flex-between" style="font-size:12px;border-top:1px solid var(--border-subtle);padding-top:var(--space-2);">
-          <span style="color:var(--text-tertiary);">Hit: <span class="vb-mono" style="color:var(--emerald);">${((hp.median||hp.naive||0)*100).toFixed(1)}%</span></span>
-          <span style="color:var(--text-tertiary);">Stake <span class="vb-mono" style="color:var(--text-primary);font-weight:500;">\u20ac${(p.stake||0).toFixed(2)}</span> &rarr; Profit <span class="vb-mono" style="color:var(--green);font-weight:500;">\u20ac${(p.potential_profit||0).toFixed(2)}</span></span>
-        </div>
-      </div>
-    </div>`;
-  }
-
-  if (!items.length) cardsHtml = `<div style="text-align:center;color:var(--text-tertiary);font-size:13px;padding:var(--space-6) 0;">No parlays in this category</div>`;
-
-  el.innerHTML = `<div id="parlays-anchor" style="border-top:1px solid var(--border-subtle);padding-top:var(--space-6);">
-    <div class="vb-flex-between" style="margin-bottom:var(--space-4);">
-      <div class="vb-flex" style="gap:var(--space-2);">
-        <span style="font-size:16px;font-weight:700;color:var(--text-primary);">Parlays</span>
-        <span style="font-size:12px;color:var(--text-tertiary);">${total} combinations${bestParlay ? ` \u00b7 Best: ${bestParlay.n_legs}-Leg @${bestParlay.combined_odds.toFixed(2)} (${(bestHit*100).toFixed(0)}% hit)` : ''}</span>
-      </div>
-    </div>
-    ${tabsHtml}${cardsHtml}
-  </div>`;
-  el.style.display = '';
-}
-
-// ============================================================
 // LIVE HELPERS
 // ============================================================
 function renderMiniTimeline(mk) {
@@ -2076,7 +1980,7 @@ function toggleView(view) {
   const btnAll = document.getElementById('btn-all-bets');
   const btnMine = document.getElementById('btn-my-bets');
   const mySection = document.getElementById('my-bets-section');
-  const allSections = ['stats-bar', 'best-bets', 'matches-grid', 'parlays'];
+  const allSections = ['stats-bar', 'best-bets', 'matches-grid'];
 
   if (view === 'mine') {
     btnMine.className = 'btn btn--accent btn--sm';
@@ -2172,7 +2076,6 @@ async function loadBetting() {
 
     allMatches = data.matches || {};
     bestBets = data.best_bets || [];
-    parlayData = data.parlays || {};
     placedBets = data.placed_bets || [];
     playerPropVBets = data.player_prop_value_bets || [];
     rejectedBets = data.rejected_bets || [];
@@ -2188,9 +2091,8 @@ async function loadBetting() {
     sortedMatchKeys = [..._allSortedMatchKeys];
 
     const hasMatches = sortedMatchKeys.length > 0;
-    const hasParlays = parlayData && parlayData.total_parlays > 0;
 
-    if (!hasMatches && !hasParlays) {
+    if (!hasMatches) {
       document.getElementById('empty').style.display = '';
       return;
     }
@@ -2215,7 +2117,6 @@ async function loadBetting() {
     renderStatsBar(data.bankroll, data.summary || {});
     if (bestBets.length) renderBestBets(bestBets);
     if (hasMatches) renderMatchesGrid();
-    if (hasParlays) { window._parlayData = parlayData; renderParlays(parlayData); }
     if (rejectedBets.length) renderRejectedBets(rejectedBets);
     if (Object.keys(marketRules).length) renderMarketRules(marketRules);
 
@@ -2272,7 +2173,7 @@ function renderRiskState(rs) {
 // ============================================================
 function renderRejectedBets(bets) {
   if (!bets || !bets.length) return;
-  const container = document.getElementById('parlays');
+  const container = document.getElementById('slate-end');
   if (!container) return;
 
   const byMatch = {};
@@ -2317,7 +2218,7 @@ function renderRejectedBets(bets) {
 // ============================================================
 function renderMarketRules(rules) {
   if (!rules || !Object.keys(rules).length) return;
-  const container = document.getElementById('parlays');
+  const container = document.getElementById('slate-end');
   if (!container) return;
 
   let html = `<details class="vb-section" style="margin-top:var(--space-4);">

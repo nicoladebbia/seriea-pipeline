@@ -161,7 +161,7 @@ The scripts directory is organized into 7 thematic sub-directories:
 | Sub-directory | Count | Purpose |
 |---------------|-------|---------|
 | `prediction/` | 13 | Ensemble engine, unified predictor, form/weather/referee calculators |
-| `betting/` | 10 | Bet journal, CLV tracking, Italian market standards, parlays |
+| `betting/` | 22 | Bet journal, the betting engine, closing-price capture, the pick engine |
 | `data/` | 15 | Odds/results fetching, the ESPN match record, the live monitor |
 | `models/` | 16 | Model training, tuning, optimization, the O/U trainer and the goal rows |
 | `analysis/` | 15 | Backtesting, calibration diagnostics, performance tracking |

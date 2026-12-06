@@ -383,8 +383,6 @@ module = [
     "scripts.betting.ledger",
     "scripts.betting.live_bet_context",
     "scripts.betting.market_promotion",
-    "scripts.betting.parlay_generator",
-    "scripts.betting.parlay_tracker",
     "scripts.betting.picks",
     "scripts.betting.player_predictions",
     "scripts.betting.player_prop_odds",

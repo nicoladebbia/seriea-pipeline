@@ -3803,7 +3803,6 @@ def api_betting():
         unified["bets"] = unified["selected_bets"]
     predictions_raw = _load_json(UPCOMING_DIR / "predictions.json")
     odds_full = _load_all_leagues_json("odds_full.json", "matches")
-    parlay_raw = _load_json(BETTING_DIR / "parlay_report.json")
     standings_raw = _load_all_leagues_json("standings.json", "standings")
     h2h_raw = _load_all_leagues_json("h2h_upcoming.json", "h2h")
     extended_raw = _load_json(UPCOMING_DIR / "extended_markets.json")
@@ -4134,7 +4133,6 @@ def api_betting():
         "bets": main_bets,
         "match_context": match_context,
         "extended_markets": ext_matches,
-        "parlays": parlay_raw if isinstance(parlay_raw, dict) else {},
         "pipeline_running": _pipeline_running,
         # NEW: match-centric unified data
         "matches": matches,

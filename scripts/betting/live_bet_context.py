@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Live Bet Context — answers 'what bets/parlays does the user have on this match?'
+"""Live Bet Context — answers 'what bets does the user have on this match?'
 
-Central module that ties pending bets + parlays to live match events,
+Central module that ties the journal's bets to live match events,
 generating human-readable commentary for each market type.
 
 Handles the REAL journal shapes (verified 2026-08-31 against bet_journal.json):
@@ -35,13 +35,12 @@ log = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = _PROJECT_ROOT / "data"
-PARLAY_REPORT_PATH = DATA_DIR / "betting" / "parlay_report.json"
 
 
 def get_match_bet_context(match_key: str, home_score: int = 0,
                           away_score: int = 0, minute: int = None,
                           player_stats: dict = None) -> dict:
-    """Build full bet context for a match: pending bets, parlay legs, commentary.
+    """Build full bet context for a match: the journal's bets and their commentary.
 
     Args:
         match_key: "Home vs Away" format
@@ -53,10 +52,9 @@ def get_match_bet_context(match_key: str, home_score: int = 0,
 
     Returns:
         Dict with match, has_bets, total_stake, and per-bet details including
-        parlay involvement and human-readable commentary.
+        human-readable commentary.
     """
     pending = _load_pending_bets()
-    parlay_map = _load_parlay_map()
 
     match_bets = _find_match_bets(match_key, pending)
 
@@ -90,8 +88,6 @@ def get_match_bet_context(match_key: str, home_score: int = 0,
         else:
             is_winning = _check_winning(market, selection, home_score, away_score)
 
-        parlay_legs = _match_bet_to_parlays(bet, parlay_map, match_key)
-
         bets_out.append({
             "market": market,
             "selection": selection,
@@ -100,7 +96,6 @@ def get_match_bet_context(match_key: str, home_score: int = 0,
             "confidence": confidence,
             "commentary": commentary,
             "is_winning": is_winning,
-            "parlay_legs": parlay_legs,
         })
 
     return {
@@ -151,40 +146,6 @@ def _load_match_bets_including_settled(match_key: str) -> List[Dict]:
         return []
 
 
-def _load_parlay_map() -> Dict[str, List[dict]]:
-    """Build reverse index: normalized match key -> list of parlay leg info."""
-    if not PARLAY_REPORT_PATH.exists():
-        return {}
-    try:
-        with open(PARLAY_REPORT_PATH) as f:
-            report = json.load(f)
-    except Exception as e:
-        log.warning("Failed to load parlay report: %s", e)
-        return {}
-
-    result: Dict[str, List[dict]] = {}
-    categories = report.get("categories", {})
-    for cat_name, parlays in categories.items():
-        for parlay in parlays:
-            parlay_id = parlay.get("id", "???")
-            legs = parlay.get("legs", [])
-            combined_odds = parlay.get("combined_odds", 0)
-            for i, leg in enumerate(legs):
-                leg_match = leg.get("match", "")
-                norm_key = _fuzzy_match_key(leg_match)
-                entry = {
-                    "parlay_id": parlay_id,
-                    "category": cat_name,
-                    "leg_index": i,
-                    "total_legs": len(legs),
-                    "combined_odds": combined_odds,
-                    "leg_market": leg.get("market", ""),
-                    "leg_selection": leg.get("selection", ""),
-                }
-                result.setdefault(norm_key, []).append(entry)
-    return result
-
-
 def _find_match_bets(match_key: str, pending: List[Dict]) -> List[Dict]:
     """Find all pending bets for a given match using fuzzy name matching."""
     norm_target = _fuzzy_match_key(match_key)
@@ -193,32 +154,6 @@ def _find_match_bets(match_key: str, pending: List[Dict]) -> List[Dict]:
         bet_match = bet.get("match", "")
         if _fuzzy_match_key(bet_match) == norm_target:
             matched.append(bet)
-    return matched
-
-
-def _match_bet_to_parlays(bet: dict, parlay_map: dict,
-                          match_key: str) -> List[dict]:
-    """Find parlay legs that include this bet (by match + market + selection)."""
-    norm_key = _fuzzy_match_key(match_key)
-    candidates = parlay_map.get(norm_key, [])
-    if not candidates:
-        return []
-
-    bet_market = _normalize_market(bet.get("market", ""))
-    bet_selection = bet.get("selection", "").lower().strip()
-
-    matched = []
-    for leg in candidates:
-        leg_market = _normalize_market(leg.get("leg_market", ""))
-        leg_selection = leg.get("leg_selection", "").lower().strip()
-        if leg_market == bet_market and leg_selection == bet_selection:
-            matched.append({
-                "parlay_id": leg["parlay_id"],
-                "category": leg["category"],
-                "leg_index": leg["leg_index"],
-                "total_legs": leg["total_legs"],
-                "combined_odds": leg["combined_odds"],
-            })
     return matched
 
 

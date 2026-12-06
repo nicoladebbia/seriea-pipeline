@@ -37,7 +37,7 @@ NOT_JAVASCRIPT = re.compile(r"""type\s*=\s*["'](?!text/javascript|module)[^"']+[
 def _pages() -> list[str]:
     pages = []
     for rule in W.app.url_map.iter_rules():
-        if "GET" not in rule.methods or rule.rule.startswith(("/api/", "/static/")):
+        if "GET" not in (rule.methods or ()) or rule.rule.startswith(("/api/", "/static/")):
             continue
         if not set(rule.arguments) <= set(SAMPLE_ARGS):
             continue
@@ -254,6 +254,26 @@ def test_the_cutter_reads_comments_templates_and_regular_expressions_as_what_the
         _function_source("function open() { // never closed", "open")
 
 
+def _element_ids(html: str) -> set[str]:
+    """The ids of the elements the served markup holds (scripts left out)."""
+    return set(re.findall(r"""\bid\s*=\s*["']([^"'{}$]+)["']""", SCRIPT.sub("", html)))
+
+
+def test_the_betting_pages_inserted_sections_hang_after_an_element_the_page_has():
+    """"Filtered Out" and "Market Rules" are not in the markup: each is inserted
+    after an element its renderer looks up, and returns without a word when the
+    lookup finds nothing. Both hung after the parlay section until it was
+    deleted on 2026-12-05."""
+    with W.app.test_client() as client:
+        html = client.get("/betting").get_data(as_text=True)
+    ids = _element_ids(html)
+    script = "\n".join(block["body"] for block in _inline_scripts(html))
+    for name in ("renderRejectedBets", "renderMarketRules"):
+        asked = set(re.findall(r"getElementById\(\s*['\"]([^'\"]+)['\"]\s*\)", _function_source(script, name)))
+        assert asked, f"{name} looks up no element: where does its section go?"
+        assert asked <= ids, f"{name} asks for {sorted(asked - ids)}, which the page does not have"
+
+
 @pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
 def test_the_betting_pages_market_table_renders_what_the_engine_holds(tmp_path):
     """`node --check` passed the first version of this table: it called an
@@ -270,7 +290,9 @@ def test_the_betting_pages_market_table_renders_what_the_engine_holds(tmp_path):
         "let drawn = '';",
         "const section = { insertAdjacentHTML: (where, markup) => { drawn = markup; } };",
         "const container = { parentNode: { querySelectorAll: () => [section] }, insertAdjacentHTML: section.insertAdjacentHTML };",
-        "const document = { getElementById: () => container };",
+        # the page's own elements and no others: a lookup of one it lacks draws nothing
+        f"const pageIds = new Set({json.dumps(sorted(_element_ids(html)))});",
+        "const document = { getElementById: (id) => pageIds.has(id) ? container : null };",
         _function_source(script, "escapeHtml"),
         _function_source(script, "renderMarketRules"),
         f"renderMarketRules({json.dumps(rules)});",

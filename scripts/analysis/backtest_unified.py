@@ -843,7 +843,7 @@ class BacktestEngine:
         """Compute accuracy, log loss, Brier score, and calibration.
 
         When store_records=True, also collects per-prediction records with
-        (predicted_prob, actual_outcome, confidence_level) for Beta K calibration.
+        (predicted_prob, actual_outcome, confidence_level) for the saved report.
         """
         n = len(predictions)
         if n == 0:
@@ -922,7 +922,7 @@ class BacktestEngine:
             buckets[bucket]["predicted"].append(max_prob)
             buckets[bucket]["actual"].append(1.0 if predicted == actual else 0.0)
 
-            # Collect per-prediction record for Beta K calibration
+            # Collect the per-prediction record
             if store_records:
                 prediction_records.append({
                     "predicted_prob": round(max_prob, 4),
@@ -1118,10 +1118,8 @@ class BacktestEngine:
             overall["rps"] = round(ranked_probability_score(y_int, y_proba), 4)
             overall["ece"] = round(expected_calibration_error(y_int, y_proba), 4)
 
-        # Temperature scaling: fit T as diagnostic info.
-        # prediction_records keep RAW probabilities so calibrate_beta_k()
-        # computes K values that match production (which uses raw probs).
-        # T is saved separately for future production integration.
+        # Temperature scaling: fit T as diagnostic info. prediction_records
+        # keep the RAW probabilities; T is saved separately.
         if all_predictions:
             T = _fit_temperature(all_predictions, all_actuals)
             overall["temperature"] = round(T, 4)
@@ -1967,18 +1965,6 @@ Examples:
         help="Save results to JSON file",
     )
     parser.add_argument(
-        "--calibrate",
-        action="store_true",
-        help="Run Beta K calibration after backtest completes",
-    )
-    parser.add_argument(
-        "--calibrate-only",
-        type=str,
-        default=None,
-        metavar="PATH",
-        help="Run Beta K calibration on existing backtest JSON (skip backtest)",
-    )
-    parser.add_argument(
         "--no-store-predictions",
         action="store_true",
         help="Disable per-prediction record storage (saves memory/disk)",
@@ -2008,12 +1994,6 @@ Examples:
 
 def main():
     config, args = parse_args()
-
-    # --calibrate-only: run calibration on existing backtest, skip backtest
-    if args.calibrate_only:
-        from scripts.betting.parlay_generator import calibrate_beta_k
-        calibrate_beta_k(args.calibrate_only)
-        return
 
     log.info("Unified Backtest Framework")
     log.info("Mode: %s", config.mode)
@@ -2052,12 +2032,6 @@ def main():
     Path(save_path).parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(save_path, cleaned, indent=2, default=str)
     log.info("Results saved to %s", save_path)
-
-    # --calibrate: run Beta K calibration on the just-saved results
-    if args.calibrate:
-        from scripts.betting.parlay_generator import calibrate_beta_k
-        log.info("Running Beta K calibration on %s", save_path)
-        calibrate_beta_k(save_path)
 
 
 if __name__ == "__main__":

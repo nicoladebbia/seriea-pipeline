@@ -5199,6 +5199,19 @@ One row per fixture of the served 1X2 (142 rows, 126 settled, 60 of them Premier
 model (`LiveBiasCorrector`), deleted with `scripts/betting/fair_odds_tracker.py`. Do not fit anything on this file:
 it mixes two leagues and the models replaced on 2026-12-05.
 
+### `data/betting/parlay_report.json`, `parlay_history.jsonl`, `parlay_stats.json`, `.parlay_input_hash.json` (retired 2026-12-05, no writer, no reader)
+
+The output of the parlay generator (`scripts/betting/parlay_generator.py`, deleted with its tracker): the multiples it
+listed at the last run with a Monte Carlo "hit probability" and a Kelly stake, the hash of its input files, the
+tracker's log (873 listed top picks from 2026-03-20 to 2026-12-06) and the tracker's summary ("37 settled, ROI -2.9%":
+836 rows were "pending" for ever, because a leg on a spread or draw-no-bet was never graded and a parlay the settling
+run did not finish was never looked at again). Graded on `data/parsed/matches.parquet`, the 103 listed parlays whose
+every leg is a played Serie A match said 48.2% and won 36.9% (ROI +4.2%, z +0.26). The last copies are under
+`data/betting/archive/parlay_generator_removed_20261205/`. Do not read `parlay_stats.json` for a record. A multiple a
+person builds through the chat advisor is a row of `bet_journal.json` (market `PARLAY`). `data/calibration/beta_k.json`
+(the generator's "Beta K" confidence table, written by `backtest_unified --calibrate`) was never on disk; the flag is
+gone with it.
+
 ### `data/betting/prediction_tracker.json` (retired 2026-12-05, no reader)
 
 110 rows (March to December 2026) of the 1X2 pick scored against `results.json` by the settlement job's old step 2c.

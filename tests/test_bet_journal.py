@@ -814,26 +814,6 @@ def test_a_journal_that_cannot_be_written_is_said(tmp_path, monkeypatch, clean_j
     assert pushed == [(["the journal write failed: OSError: disk full"], 1)]
 
 
-def test_a_parlay_is_checked_against_the_journals_open_singles(clean_journal):
-    """The overlap check read a placement log last written in September, so
-    it found no open single on any day after."""
-    from scripts.betting.parlay_generator import _load_todays_singles, _normalize_match
-    from scripts.utils.match_timing import now_local
-
-    today = now_local().strftime("%Y-%m-%d")
-    row = {"market": "O/U 2.5", "selection": "Over 2.5", "model_prob": 0.56, "edge_pct": 8.0,
-           "odds": 2.2, "stake": 10.0}
-    add_bet({**row, "match": "Inter vs Milan", "date": today})
-    add_bet({**row, "match": "Roma vs Lazio", "date": "2026-02-15"})
-    settled = add_bet({**row, "match": "Napoli vs Lecce", "date": today})
-    settle_bet(settled, "won", "3-1")
-    assert _load_todays_singles() == {(_normalize_match("Inter vs Milan"), "o/u 2.5", "OVER 2.5")}
-
-
-# -----------------------------------------------------------------------------
-# A real bet is taken at its own match's T-30 and stands once the match starts
-# -----------------------------------------------------------------------------
-
 def _now():
     from datetime import UTC
 

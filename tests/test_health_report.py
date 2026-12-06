@@ -276,8 +276,7 @@ def test_no_sentiment_waits_behind_a_switch():
     assert not hasattr(monitor, "check_api_usage")
 
     for rel in ("scripts/pipeline/run_full_pipeline.py", "scripts/pipeline/monitor.py",
-                "scripts/betting/parlay_generator.py", "scripts/prediction/ensemble_prediction_engine.py",
-                "web/app.py", "web/advisor.py"):
+                "scripts/prediction/ensemble_prediction_engine.py", "web/app.py", "web/advisor.py"):
         src = (root / rel).read_text()
         assert "RUN_SENTIMENT" not in src.replace("behind RUN_SENTIMENT for seven months", ""), rel
         assert "sentiment_analysis.json" not in src, rel
@@ -287,3 +286,120 @@ def test_no_sentiment_waits_behind_a_switch():
     for page in ("prediction_detail.html", "betting.html"):
         assert "sentiment" not in (root / "web" / "templates" / page).read_text().lower(), page
 
+
+# --- no parlay generator: one engine prices a match ----------------------------------------------
+
+
+def _slip_bet(match: str, odds: float, prob: float, edge: float) -> dict:
+    """A selected bet as `save_bet_slip` writes it: the engine's own row."""
+    from dataclasses import asdict
+
+    from scripts.betting.betting_unified import ValueBet
+
+    sharp = round(prob / (1 + edge / 100), 4)
+    return asdict(ValueBet(
+        match=match, date="2026-12-13", market="O/U 2.5", selection="Over 2.5", model_prob=prob,
+        sharp_implied_prob=sharp, edge_pct=edge, raw_edge=round(prob - sharp, 4), best_odds=odds,
+        best_bookmaker="Pinnacle", avg_odds=odds, pinnacle_odds=odds, odds_count=5, stake_amount=10.0,
+        confidence_tier="STRONG", is_selected=True))
+
+
+def _a_parlay_report() -> dict:
+    """The file the generator left on disk, as it wrote it: listed picks with a
+    hit probability and a stake."""
+    pick = {"id": "P1", "n_legs": 2, "combined_odds": 3.6, "stake": 12.5, "hit_probability": {"median": 0.48},
+            "legs": [{"match": "Inter vs Torino", "market": "totals", "selection": "OVER 2.5", "odds": 1.9},
+                     {"match": "Genoa vs Parma", "market": "h2h", "selection": "DRAW", "odds": 3.2}]}
+    return {"total_parlays": 1, "categories": {"safe_doubles": [pick]},
+            "top_picks": [{"category": "safe_doubles", "parlay": pick}]}
+
+
+def test_no_parlay_generator_scans_the_slate(tmp_path, monkeypatch, ledger_in_tmp):
+    """A second scan of the slate with rules of its own (2,895 lines and a
+    316-line tracker): the slip's bets plus "value legs" it priced itself,
+    ranked by a typed leg score, with a Monte Carlo "hit probability" and a
+    Kelly stake in EUR on /betting and Telegram /parlays. Graded on the match
+    record, the 103 listed parlays whose every leg is a played Serie A match
+    said 48.2% and won 36.9% (ROI +4.2%, z +0.26); three legs said 54.1% and
+    won 24.4%, four said 58.4% and won 0 of 6, "draw specials" said 63.5% and
+    won 1 of 16. Its tracker reported "37 settled": 836 of 873 rows were
+    pending for ever."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    for gone in ("parlay_generator.py", "parlay_tracker.py"):
+        assert not (root / "scripts" / "betting" / gone).exists(), gone
+
+    named = re.compile(r"parlay_generator|parlay_tracker|parlay_report\.json|parlay_history|parlay_stats")
+    offenders = []
+    for folder in ("scripts", "web", "features", "ml", "config", "scraper"):
+        for path in (root / folder).rglob("*.py"):
+            code = "\n".join(line.split("#", 1)[0] for line in path.read_text().splitlines())
+            # prose may say what stood here; code may not open it
+            code = re.sub(r'"""(?:.|\n)*?"""', "", code)
+            if named.search(code):
+                offenders.append(str(path.relative_to(root)))
+    assert offenders == []
+    assert "parlay" not in (root / "web" / "templates" / "betting.html").read_text().lower()
+
+    # the betting page's payload: no parlay block, whatever is still on disk
+    import web.app as W
+
+    upcoming, betting = tmp_path / "upcoming", tmp_path / "betting"
+    upcoming.mkdir()
+    betting.mkdir()
+    (betting / "parlay_report.json").write_text(json.dumps(_a_parlay_report()))
+    (upcoming / "unified_bet_slip.json").write_text(json.dumps(
+        {"generated_at": "2026-12-12T18:00:00+00:00", "selected_bets": [_slip_bet("Inter vs Torino", 1.9, 0.6, 7.5)]}))
+    monkeypatch.setattr(W, "UPCOMING_DIR", upcoming)
+    monkeypatch.setattr(W, "BETTING_DIR", betting)
+    with W.app.test_client() as client:
+        payload = client.get("/api/betting").get_json()
+    assert "parlays" not in payload
+    assert {"bets", "matches", "market_rules"} <= set(payload)
+    assert "hit_probability" not in json.dumps(payload)
+
+    # Telegram: no command, no button, no handler
+    from scripts.pipeline import telegram_bot as tb
+
+    assert "parlays" not in tb.ALL_COMMAND_NAMES
+    assert "/parlays" not in tb._REPLY_BUTTON_MAP.values()
+    assert not hasattr(tb, "_handle_parlays")
+    assert "/parlays" not in tb._handle_start() and "/parlays" not in tb._TELEGRAM_SYSTEM_ADDON
+
+    # a goal or full-time card names a bet, not a listed parlay it was a leg of
+    from scripts.betting import live_bet_context as lbc
+
+    assert not hasattr(lbc, "PARLAY_REPORT_PATH") and not hasattr(lbc, "_load_parlay_map")
+
+
+def test_the_advisor_combines_only_bets_of_the_engines_own_slip(tmp_path, monkeypatch, ledger_in_tmp):
+    """What stays: a person asks the chat to combine bets, and the tool does the
+    arithmetic on the slip's selected bets. With nothing selected it has nothing
+    to combine, whatever a generator once listed."""
+    from web import advisor
+
+    monkeypatch.setattr(advisor, "UPCOMING_DIR", tmp_path)
+    (tmp_path / "parlay_report.json").write_text(json.dumps(_a_parlay_report()))
+    (tmp_path / "unified_bet_slip.json").write_text(json.dumps({"selected_bets": []}))
+    assert "No value bets in the current bet slip" in json.loads(advisor._tool_build_parlay({"auto_best": 2}))["error"]
+
+    (tmp_path / "unified_bet_slip.json").write_text(json.dumps({"selected_bets": [
+        _slip_bet("Inter vs Torino", 1.9, 0.6, 7.5), _slip_bet("Genoa vs Parma", 2.1, 0.55, 5.5),
+        _slip_bet("Genoa vs Parma", 1.4, 0.8, 5.2)]}))
+    built = json.loads(advisor._tool_build_parlay({"auto_best": 2}))
+    parlay = built["parlay"]
+    assert [leg["match"] for leg in parlay["legs"]] == ["Inter vs Torino", "Genoa vs Parma"]   # one leg a match
+    assert parlay["combined_odds"] == pytest.approx(1.9 * 2.1, abs=0.01)
+    assert parlay["combined_probability"] == pytest.approx(0.6 * 0.55, abs=1e-4)
+    assert built["placed"] is False
+
+    # its stake: Kelly on the product at the one fraction, under the 2% cap
+    from config.settings import PARLAY_KELLY_FRACTION
+
+    odds, prob = parlay["combined_odds"], parlay["combined_probability"]
+    kelly = ((odds - 1) * prob - (1 - prob)) / (odds - 1)
+    assert parlay["kelly_adjusted"] == pytest.approx(kelly * PARLAY_KELLY_FRACTION, abs=1e-4)
+    assert parlay["suggested_stake"] == pytest.approx(kelly * PARLAY_KELLY_FRACTION * parlay["bankroll"], abs=0.01)
+    assert 0 < parlay["suggested_stake"] <= round(parlay["bankroll"] * 0.02, 2)

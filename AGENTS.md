@@ -122,7 +122,7 @@ code each run, so an edit to the betting modules takes effect at the next cycle.
 **Settlement** (`scheduler.py settle`, `StartInterval 300`): fetch scores → settle the real
 journal → settle the gated-league paper journal → `settle_picks` (paper picks; then
 `evaluate_promotions`) → in-play settle + backtest rerun → P&L snapshot → bankroll from
-journal → parlays → rolling metrics → drift check. Note the order: the promotion gate is
+journal → rolling metrics → drift check. Note the order: the promotion gate is
 re-evaluated on EVERY settlement run.
 
 Logs: `logs/pipeline.log`, `logs/launchd-<job>-err.log`. Tests also log to
@@ -232,7 +232,7 @@ result is archived to `data/odds_snapshots/pick_markets_<ts>.json.gz` (since 202
 
 **Other**: Telegram dedups by issue signature with numbers collapsed; quiet hours 23:00–07:00 drop
 routine messages. `data/notification_history.jsonl` logs the macOS fallback text, not what
-Telegram rendered. Bot commands: `/today /picks /record /bets /bankroll /live /parlays
+Telegram rendered. Bot commands: `/today /picks /record /bets /bankroll /live
 /xi /formazioni /sfide /help`.
 
 ## 4. Identity keys and things that fail silently

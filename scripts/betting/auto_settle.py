@@ -447,7 +447,6 @@ def run(
     """
     settlement_summary = None
     pnl_snapshot = None
-    completed_results = {}  # Shared across steps for parlay settlement
 
     # ── Step 1: Settle ──
     if not report_only:
@@ -460,7 +459,6 @@ def run(
             if raw_scores:
                 results = parse_scores(raw_scores)
                 completed = {k: v for k, v in results.items() if v.get("completed")}
-                completed_results = completed
                 log.info("Found %d completed matches", len(completed))
 
                 if completed:
@@ -553,15 +551,11 @@ def run(
         log.warning("P&L tracking failed: %s", e)
         stats = {}
 
-    # ── Step 2b: Settle parlays ──
-    if completed_results and not dry_run:
-        try:
-            from scripts.betting.parlay_tracker import settle_parlays
-            n_parlay_settled = settle_parlays(completed_results)
-            if n_parlay_settled > 0:
-                log.info("Settled %d parlay(s) in tracker", n_parlay_settled)
-        except Exception as e:
-            log.warning("Parlay tracker settlement failed: %s", e)
+    # (No "Step 2b". Until 2026-12-05 a parlay tracker settled the generator's
+    # listed picks here, in a file of its own: 836 of its 873 rows were
+    # "pending" for ever (a leg on a spread or draw-no-bet was never graded,
+    # and a parlay the settling run did not finish was never looked at again).
+    # Deleted with the generator; it never read the journal.)
 
     # (No "Step 2c". Until 2026-12-05 a second prediction grader ran here
     # (prediction_tracker): it saw only the finals of days with a journaled bet,

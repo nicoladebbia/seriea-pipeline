@@ -8,7 +8,7 @@
 - **321 code files** audited (~173K LOC). DATA excluded (4.4 GB, see DATA_CATALOG.md).
 - **Liveness:** 203 live (reachable from a launchd/cli entry point) · 35 one-shot scripts (kept by rule) · 31 tests · 51 flagged dead → **12 confirmed garbage** (see CLEANUP_PLAN.md).
 - **Quality:** A=147 · B=144 · C=6 · D=5 · F=19.
-- **Recount 2026-12-05:** 282 code entries and 19 test entries below; every section heading's file count is recomputed from its entries. The liveness and quality tallies above are from the June audit and were not recounted. Entries written in December carry their own liveness emoji and grade. Where an entry says `candidate for deletion`, nothing was deleted: it is a finding, not an action.
+- **Recount 2026-12-05:** 262 code entries and 19 test entries below; every section heading's file count is recomputed from its entries. The liveness and quality tallies above are from the June audit and were not recounted. Entries written in December carry their own liveness emoji and grade. Where an entry says `candidate for deletion`, nothing was deleted: it is a finding, not an action.
 
 ## Entry points — what actually runs the system
 16 launchd jobs, vendored as templates in `config/launchd/` and installed by
@@ -836,7 +836,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** 93 LOC. Type hints. Imports simulator.MatchSimulation. Clean separation of simulation output from market pricing. No import errors.
 
 
-### `web/` — 4 files
+### `web/` — 5 files
 
 #### ⚫ `web/__init__.py` — grade A · keep
 - **Does:** Package marker for the web module with minimal content.
@@ -868,7 +868,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **To change a market's label or group, the file is this one (`_PLAYER_MARKET_IT` for player markets; a test keeps it equal to the floor engine's `TARGETS`).** A player row's tier is `_player_tier`, read from `backtest.json` at request time.
 - **Quality signals:** `tests/test_match_markets.py`, `tests/test_picks.py`, `tests/test_player_floors.py`. The 1X2 ensemble row is tier A by a constant in this file, not read from a gate file like the player and simulator tiers.
 
-### `scripts/pipeline/` — 12 files
+### `scripts/pipeline/` — 10 files
 
 #### ⚫ `scripts/pipeline/__init__.py` — grade C · keep
 - **Does:** Package marker with module documentation defining the pipeline orchestration, scheduling, state management, and monitoring scope.
@@ -903,7 +903,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** `STEPS` tuple is the whole schedule; `tests/test_weekly_refresh.py` holds the list, the exit code per failing step (differential), the card, and that no step imports a refused source.
 
 #### 🟢 `scripts/pipeline/run_full_pipeline.py` — grade A · keep
-- **Does:** The scheduled betting pipeline (its steps are listed in the module's own header, checked by `tests/test_pipeline.py`): orchestrates odds fetching, squad/lineup updates, ensemble predictions, model ensembles (over/under, handicap, cards, BTTS), betting engine, parlay generation, and result settlement.
+- **Does:** The scheduled betting pipeline (its steps are listed in the module's own header, checked by `tests/test_pipeline.py`): orchestrates odds fetching, squad/lineup updates, ensemble predictions, model ensembles (over/under, handicap, cards, BTTS), betting engine, and result settlement.
 - **Talks to:** Imported by: scheduler.py, web/app.py. Imports: ~40 modules across config, scraper, features, scripts/models, scripts/analysis, scripts/prediction, scripts/betting. Core hub importing nearly all pipeline components.
 - **Quality signals:** ~1500 LOC orchestrating massive pipeline. Has nested functions (_run_parallel_data_collection with 5 parallel groups), step timing tracking, file locking, incremental mode (--quick, --bankroll, --snapshot-only, --pre-kickoff, --live-*), CLI argument parsing. Well-documented 32-step process. Good error handling patterns.
 
@@ -914,7 +914,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** ~800 LOC with sophisticated scheduling: SCHEDULE_CONFIG dict (daily + match-day runs), get_upcoming_matches, match-day detection, pre-kickoff state tracking, log rotation, retry logic (MAX_RETRIES), launchd integration (rotate_launchd_logs). run_daemon function supports --once and daemon modes. Well-designed state management (PRE_KICKOFF_STATE_FILE).
 
 #### 🟢 `scripts/pipeline/telegram_bot.py` — grade A · keep
-- **Does:** Two-way Telegram chat bot: uses Claude API with tool-use to provide interactive betting coach with commands (/bets, /bankroll, /live, /parlays, /help) and photo-based player analysis.
+- **Does:** Two-way Telegram chat bot: uses Claude API with tool-use to provide interactive betting coach with commands (/bets, /picks, /bankroll, /live, /help) and photo-based player analysis.
 - **Talks to:** Not imported by modules (runs as daemon); imports: config/leagues.py, config/settings.py, scripts/analysis/player_history.py, scripts/betting/{benchmark_tracker,bet_journal}.py, scripts/pipeline/notify.py, scripts/utils/json_utils.py, web/advisor.py. Standalone Telegram interface.
 - **Quality signals:** Large, feature-rich module (~1000 LOC) with: rate limiting (_RateLimiter), conversation persistence (ConversationManager), typing indicators (_TypingKeepAlive), photo analysis, Claude API integration with tool-use, command routing (_handle_*), keyboard/inline buttons, HTML markdown conversion. Comprehensive error handling and signal handling.
 
@@ -923,7 +923,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imported by: cli.py. Imports: config/leagues.py, config/settings.py, features/build.py, ml/{data,ensemble,training}.py, scripts/models/train_over_under.py, scripts/pipeline/notify.py, storage/paths.py. Entry point for model lifecycle management.
 - **Quality signals:** ~400 LOC with sophisticated retraining workflow: matchweek detection (MATCHES_PER_MATCHWEEK=10), quick (~15-20 min) vs full (~2-3 hours) modes, walk-forward CV validation, model archiving, performance comparison, dry-run support, metrics history tracking (METRICS_HISTORY JSONL), safety checks. Good documentation of modes and safety.
 
-### `scripts/models/` — 16 files
+### `scripts/models/` — 15 files
 
 #### 🟢 `scripts/models/__init__.py` — grade A · keep
 - **Does:** Module initialization that provides a shared load_predictions() helper to load match predictions from JSON files in data/upcoming.
@@ -992,7 +992,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** Zero importers, dead_candidate, minimal imports.
 - **Verdict reason:** Abandoned validation stub.
 
-### `scripts/prediction/` — 21 files
+### `scripts/prediction/` — 19 files
 
 #### ⚫ `scripts/prediction/__init__.py` — grade A · keep
 - **Does:** Module docstring documenting the prediction engines package.
@@ -1097,7 +1097,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** imports: config/settings.py. Imported by: scripts/prediction/ensemble_prediction_engine.py, scripts/prediction/generate_epl_supplementary.py, tests/test_edge_cases.py, tests/test_feature_impact.py
 - **Quality signals:** 100+ lines with STADIUM_COORDS hardcoded for 50+ teams (Serie A + EPL). 4 public functions: get_weather_forecast, classify_weather, get_weather_impact, fetch_all_match_weather. Open-Meteo API call with fallback to historical patterns. Weather impact quantified (rain +0.20 goals, wind -0.22 goals, rain +3.2% home win, cold +5% cards). Type hints present. Missing: validation of Open-Meteo API reliability, caching strategy.
 
-### `scripts/betting/` — 26 files
+### `scripts/betting/` — 22 files
 
 #### 🟢 `scripts/betting/__init__.py` — grade A · keep
 - **Does:** Package marker with module docstring documenting betting systems, staking, market analysis, and bet journals.
@@ -1106,7 +1106,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/betting/auto_settle.py` — grade B · keep
 - **Does:** Automatic settlement orchestrator that parses odds from external APIs, matches to pending bets, computes CLV, and settles bets with profit/loss calculation.
-- **Talks to:** Imports: config/settings.py (DATA_DIR, atomic_write_json), scripts/betting/bankroll_loader.py (compute_current_bankroll, update_bankroll_json), scripts/betting/bet_journal.py (get_journal_stats, get_pending_bets, get_settled_bets, settle_paper_bets), scripts/betting/inplay.py (backtest), scripts/betting/market_promotion.py (INCUMBENT_LIVE_FROM, evaluate_promotions), scripts/betting/parlay_tracker.py (settle_parlays), scripts/betting/picks.py (settle_picks), scripts/data/results_fetcher.py (fetch_scores, parse_scores, save_results, settle_bets), scripts/utils/match_timing.py (now_local, now_utc, to_utc); Imported by: scripts/pipeline/scheduler.py.
+- **Talks to:** Imports: config/settings.py (DATA_DIR, atomic_write_json), scripts/betting/bankroll_loader.py (compute_current_bankroll, update_bankroll_json), scripts/betting/bet_journal.py (get_journal_stats, get_pending_bets, get_settled_bets, settle_paper_bets), scripts/betting/inplay.py (backtest), scripts/betting/market_promotion.py (INCUMBENT_LIVE_FROM, evaluate_promotions), scripts/betting/picks.py (settle_picks), scripts/data/results_fetcher.py (fetch_scores, parse_scores, save_results, settle_bets), scripts/utils/match_timing.py (now_local, now_utc, to_utc); Imported by: scripts/pipeline/scheduler.py.
 - **Quality signals:** 674 LOC; type-hinted functions; comprehensive settlement logic with multi-source odds handling; no tests but heavily used in scheduler; validates commence_time staleness to prevent prior-season bug
 
 #### 🟢 `scripts/betting/bankroll_loader.py` — grade A · keep
@@ -1126,7 +1126,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/betting/bet_journal.py` — grade A · keep
 - **Does:** Canonical bet ledger and single source of truth: records all bets, stores CLV, settles outcomes, and manages model versioning snapshots; exports JSON cache for fast reads.
-- **Talks to:** Imports: config/settings.py; Imported by: auto_settle, benchmark_tracker, betting_unified, clv_capture, ledger, live_bet_context, parlay_generator, health_check, run_full_pipeline, scheduler, telegram_bot, tests/test_bet_journal, web/{advisor, app}
+- **Talks to:** Imports: config/settings.py; Imported by: auto_settle, benchmark_tracker, betting_unified, clv_capture, ledger, live_bet_context, health_check, run_full_pipeline, scheduler, telegram_bot, tests/test_bet_journal, web/{advisor, app}
 - **Quality signals:** 1341 LOC; no external imports needed (self-contained); comprehensive atomic I/O with fcntl locking; model versioning via git SHA snapshots; settlement validation to prevent stale commence_time bug (documented in code); used by 15+ importers; production-grade locking
 
 #### 🟢 `scripts/betting/betfair_to_comparison.py` — grade B · keep
@@ -1147,8 +1147,8 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/betting/betting_unified.py` — grade A · keep
 - **Does:** Main unified betting engine: generates bets by blending multiple prediction sources (models, market wisdom), sizes stakes via Kelly fraction, applies bankroll/risk controls, and outputs bet slips.
-- **Talks to:** Imports: config/{leagues, settings}, scripts/betting/{bankroll_loader, bet_journal, entry_timer, risk_controls}, scripts/pipeline/notify; Imported by: backtest_multimarket, parlay_generator, run_full_pipeline, tests/test_integration
-- **Quality signals:** ~4,000 LOC; classes BettingConfig (`market_rules`, `band_of`: the one reader of a market's edge band), ValueBet, BetSlip, AccumulatorBet, UnifiedBettingEngine; type-hinted; one enabled market (O/U Over 1.5 / 2.5), a bet judged against its band and the price checks only (the typed situational / day / odds-zone rules were deleted 2026-12-05)
+- **Talks to:** Imports: config/{leagues, settings}, scripts/betting/{bankroll_loader, bet_journal, entry_timer, risk_controls}, scripts/pipeline/notify; Imported by: backtest_multimarket, run_full_pipeline, tests/test_integration
+- **Quality signals:** ~4,000 LOC; classes BettingConfig (`market_rules`, `band_of`: the one reader of a market's edge band), ValueBet, BetSlip, UnifiedBettingEngine; type-hinted; one enabled market (O/U Over 1.5 / 2.5), a bet judged against its band and the price checks only (the typed situational / day / odds-zone rules were deleted 2026-12-05)
 
 #### 🟢 `scripts/betting/clv_capture.py` — grade B · keep
 - **Does:** Post-placement CLV capture: reads cached odds snapshots after bets are placed, matches bets to closing odds, computes CLV (closing odds vs placement odds), and records to history.
@@ -1162,8 +1162,8 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/betting/extended_markets.py` — grade A · keep
 - **Does:** Extended market generation: derives 24+ non-standard markets (double chance, team totals, HTFT, win-to-nil, corners, etc.) from 1x2 and goal predictions using Poisson/bivariate copula models.
-- **Talks to:** Imports: config/{leagues, settings}; Imported by: parlay_generator.py, run_full_pipeline.py, tests/test_monte_carlo
-- **Quality signals:** 963 LOC; extensive market generation logic; Poisson+copula joint distributions; 24+ market types; type-hinted; comprehensive market coverage (corners, cards, penalties, handicaps, exact scores); used by parlay generator for expanded combinatorics
+- **Talks to:** Imports: config/{leagues, settings}; Imported by: run_full_pipeline.py, tests/test_monte_carlo
+- **Quality signals:** 963 LOC; extensive market generation logic; Poisson+copula joint distributions; 24+ market types; type-hinted; comprehensive market coverage (corners, cards, penalties, handicaps, exact scores); the bivariate sampling helpers (`sample_scores`, `derive_market_outcomes`, `calibrate_rho`) have had no caller but their tests since the parlay generator was deleted (2026-12-05)
 
 #### 🔧 `scripts/betting/ledger.py` — grade B · keep
 - **Does:** Financial ledger with atomic caches: provides read API for balance/ROI/settlement stats derived from bet_journal, and rebuild logic to regenerate bankroll.json and history.json caches.
@@ -1171,25 +1171,15 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** 598 LOC; comprehensive invariant verification (ledger ↔ bankroll ↔ history); atomic write patterns; settles via bet_journal; detect duplicate keys and stale commence_time bugs; production-grade validation but marked one_shot due to zero importers
 
 #### 🟢 `scripts/betting/live_bet_context.py` — grade B · keep
-- **Does:** Live bet context builder: loads pending bets, parlay map, and match metadata; generates narrative commentary on active bets and their parlay membership.
+- **Does:** Live bet context builder: loads the journal's bets on a match (pending, or settled at full time) and generates narrative commentary on each from the score and minute.
 - **Talks to:** Imports: config/team_names.py, scripts/betting/bet_journal.py, scripts/utils/parsing.py; Imported by: scripts/pipeline/scheduler.py
-- **Quality signals:** 362 LOC; contextual bet commentary generation; parlay map cross-reference; fuzzy match handling; used by scheduler for live updates; moderate complexity, well-structured
+- **Quality signals:** 473 LOC; contextual bet commentary generation; fuzzy match handling; used by scheduler for live updates; moderate complexity, well-structured
 
 #### 🟢 `scripts/betting/odds_comparison.py` — grade B · keep
 - **Does:** Pure, source-agnostic edge engine for the dashboard's odds comparison. `compare_one` scores one model probability against one book price (de-vigged edge, EV, value percent, trust flag and minimum edge per market, odds band, fractional-Kelly stake through `kelly_stake_pct`). `compare_match` maps a `/api/projections` entry to model probabilities for 1X2, BTTS, double chance, multigol, exact score, HT/FT, over/under (derived from the multigol ranges) and the generic markets, and compares each priced outcome. `remove_vig` and `devig_market` de-vig proportionally per complementary group; `best_value_bets` keeps the value ones. No file reads, writes or network.
 - **Talks to:** imports `config/comparative_markets.py` (the `odds_comparison` section), `scripts/betting/betting_unified.py` (`calculate_kelly`, lazily). imported_by: `web/app.py` (`/api/projections`: `compare_match`, `best_value_bets`). The odds it is fed come from `scripts/betting/betfair_to_comparison.py`.
 - **Liveness / State:** live code path, but the odds leg is dormant here. `web/app.py` calls it only when `data/upcoming/comparison_odds.json` holds odds from a real book (`_load_comparison_odds` refuses fabricated names). That file is written by the Betfair bridge in the pre-kickoff pipeline; none is on disk as of 2026-12-05 and the last Betfair snapshot in `data/betting/betfair_odds.json` is from September. Display only: `betting_unified.py` does not import it, so no bet comes from it.
 - **Quality signals:** no tests. De-vig is proportional (the in-play engine moved to the power method on 2026-09-05 because proportional de-vig misreads extreme prices), and the stake suggestion uses its own Kelly settings from the JSON rather than the central ones. The `compare_match` docstring points to a module called `odds_keys`, which does not exist in the repo.
-
-#### 🟢 `scripts/betting/parlay_generator.py` — grade A · keep
-- **Does:** Parlay (accumulator) generator: builds multi-leg combinations from value legs using SGP/copula joint probabilities, Monte Carlo simulation, Kelly sizing, and quality filtering.
-- **Talks to:** Imports: config/settings.py, scripts/betting/{bet_journal, betting_unified, extended_markets, parlay_tracker}, scripts/utils/{json_utils, parsing}; Imported by: backtest_unified.py, run_full_pipeline.py, tests/test_monte_carlo
-- **Quality signals:** 3069 LOC; extensive accumulator logic: SGP models, copula correlations, Monte Carlo simulation, Kelly sizing, quality scoring; comprehensive calibration system (beta_k); market conflict detection; highly sophisticated with strong type hints; load-bearing for parlay betting
-
-#### 🟢 `scripts/betting/parlay_tracker.py` — grade B · keep
-- **Does:** Parlay settlement and statistics: records placed parlays, settles outcomes when legs resolve, and computes per-category parlay performance metrics.
-- **Talks to:** Imports: config/settings.py; Imported by: auto_settle.py, parlay_generator.py
-- **Quality signals:** ~60 LOC; clean settlement API with leg result checking; per-category statistics; simple but essential for parlay tracking
 
 #### 🟢 `scripts/betting/picks.py` — grade B · keep
 - **Does:** The pick engine. `build_picks` writes `data/upcoming/picks.json` with one line per upcoming Serie A match: VALUE (the betting engine's own verdict, read from `unified_bet_slip.json` / `betting_candidates.json`, never recomputed), LEAN (best positive-edge row inside the edge band) or NO_EDGE. It prices the model rows of `web/match_markets.py` against a price book from `odds_full.json`, `odds_extra_markets.json` and `pick_markets_raw.json`, and on the T-30 path (`journal=True`) paper-journals LEAN and in-band angles to `data/betting/picks_journal.json` (`journal_lean`). Also `attach_prices` (live pick line and shortlist for the prediction page), `settle_picks` (grades the paper journal) and `picks_record`.
@@ -1224,7 +1214,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imports: scripts/betting/__init__.py (via ledger); Imported by: none
 - **Quality signals:** 50 LOC; clean CLI interface with --quiet/--json flags; runs ledger.verify_invariants() and formats output; intentionally not imported (run as: python -m scripts.betting.verify_invariants); production utility for ledger repair
 
-### `scripts/analysis/` — 17 files
+### `scripts/analysis/` — 15 files
 
 #### 🟢 `scripts/analysis/__init__.py` — grade A · keep
 - **Does:** Module marker with module-level documentation string for analysis package.
@@ -1247,7 +1237,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/analysis/backtest_unified.py` — grade A · keep
 - **Does:** Unified backtesting framework consolidating all backtesting capabilities: walk-forward ensemble accuracy, full betting P&L simulation, real-odds value betting, ML cross-validation, with modes for accuracy/betting/value/ml-walkforward/all.
-- **Talks to:** imports: config/settings.py (DATA_DIR, KELLY_FRACTION, MODELS_DIR, atomic_write_json), ml/ensemble.py (WeightedAverageEnsemble, load_fold_model), ml/evaluation.py (_multiclass_brier, expected_calibration_error, ranked_probability_score), ml/poisson.py (poisson_win_prob), ml/walk_forward.py (walk_forward_split), scripts/betting/parlay_generator.py (calibrate_beta_k), scripts/utils/match_timing.py (now_utc), storage/paths.py (features_path); imported_by: scripts/analysis/backtest_multimarket.py and tests
+- **Talks to:** imports: config/settings.py (DATA_DIR, KELLY_FRACTION, MODELS_DIR, atomic_write_json), ml/ensemble.py (WeightedAverageEnsemble, load_fold_model), ml/evaluation.py (_multiclass_brier, expected_calibration_error, ranked_probability_score), ml/poisson.py (poisson_win_prob), ml/walk_forward.py (walk_forward_split), scripts/utils/match_timing.py (now_utc), storage/paths.py (features_path); imported_by: scripts/analysis/backtest_multimarket.py and tests
 - **Quality signals:** Large, well-structured consolidation of multiple backtest modes. Lazy-loads ML classifier, walk-forward fold models, and isotonic calibrator. Implements multiple backtest modes (accuracy, betting, value, ml-walkforward, all) with clear command-line interface. Data leakage prevention (USE_ISOTONIC_CALIBRATION=False by default). Walk-forward mode support. Used by optimize scripts and integration tests. ~150 lines read shows solid architecture with proper abstraction
 
 #### ⚫ `scripts/analysis/calibration_analysis.py` — grade B · keep (CLEANUP_PLAN keep-list, 2026-06-01: valid standalone; reconciled 2026-09-06)
@@ -1410,7 +1400,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/utils/json_utils.py` — grade A · keep
 - **Does:** Lightweight JSON I/O utility providing a safe loader that returns empty dict on missing/corrupt files.
-- **Talks to:** No imports. Imported by 9 modules: feedback_analyzer.py, parlay_generator.py, monitor.py, telegram_bot.py, generate_epl_supplementary.py, data_validator.py, web/advisor.py.
+- **Talks to:** No imports. Imported by 8 modules: feedback_analyzer.py, monitor.py, telegram_bot.py, generate_epl_supplementary.py, data_validator.py, web/advisor.py.
 - **Quality signals:** 20 lines, single function load_json_safe(). Excellent design: handles FileNotFoundError, JSONDecodeError, OSError; supports default override via sentinel _MISSING; type hints with Any. Used widely across high-level modules (10 importers). No dead code.
 
 #### 🟢 `scripts/utils/ledger.py` — grade A · keep
@@ -1430,7 +1420,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/utils/parsing.py` — grade A · keep
 - **Does:** Lightweight parsing utilities: extracts numeric lines from market strings (e.g., Over 2.5 becomes 2.5) and generates MD5-hashed cache file paths.
-- **Talks to:** No imports. Imported by scripts/betting/live_bet_context.py, scripts/betting/parlay_generator.py, scripts/betting/prop_tracker.py, web/app.py.
+- **Talks to:** No imports. Imported by scripts/betting/live_bet_context.py, scripts/betting/prop_tracker.py, web/app.py.
 - **Quality signals:** 36 lines, 2 functions. Type hints (Optional[float]), clear docstrings with examples. Regex-based line extraction handles +/- prefixes and decimal points. MD5 cache path is deterministic and safe. No dead code.
 
 #### 🟢 `scripts/utils/scraper_state.py` — grade A · keep
@@ -1661,9 +1651,9 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** 1484 lines (largest test file), 10 test class suites (TestUnifiedImports, TestFeaturePipeline, TestTrainingPipeline, TestPredictionPipeline, TestBettingPipeline, TestBacktestPipeline, TestEndToEnd, TestOptimizePipeline, TestCrossModuleConsistency, TestMathematicalCorrectness). Uses pytest-style assertions, tests module imports, feature build, training pipeline integrity, prediction format, betting logic, backtest harness, end-to-end flow from features to bets.
 
 #### 🧪 `tests/test_monte_carlo.py` — grade A · keep
-- **Does:** Tests Monte Carlo improvements: bivariate Poisson (lambda_3, independence components, clamping), score matrix generation, sampling with seed control, adaptive simulation counts, market outcome derivation, leg-to-outcome key mapping, SGP/cross-match logic, and ruin simulation with optimal fraction finding.
-- **Talks to:** imports scripts.betting.extended_markets (BivariatePoissonParams, sampling, calibration), scripts.betting.parlay_generator (adaptive_sim_count, monte carlo bands, leg-to-outcome), scripts.betting.bankroll_simulator (BetOpportunity, RuinSimConfig); uses scipy.stats.poisson
-- **Quality signals:** 556 lines, 14 test classes with 30+ methods. Tests BivariatePoissonParams (lambda_3 computation/clamping, independence components), score matrix generation, Poisson correctness, sampling with multiple seeds, cross-match survival, bankroll ruin simulation with optimal Kelly fraction. Uses pytest.approx for floating-point comparisons, clear test class organization.
+- **Does:** Tests the bivariate Poisson (lambda_3, independence components, clamping), score matrix generation, sampling with seed control, market outcome derivation, and the ruin simulation with optimal fraction finding. The parlay generator's Monte Carlo cases went with it (2026-12-05).
+- **Talks to:** imports scripts.betting.extended_markets (BivariatePoissonParams, sampling, calibration), scripts.betting.bankroll_simulator (BetOpportunity, RuinSimConfig); uses scipy.stats.poisson
+- **Quality signals:** 337 lines, 9 test classes. Tests BivariatePoissonParams (lambda_3 computation/clamping, independence components), score matrix generation, Poisson correctness, sampling with multiple seeds, bankroll ruin simulation with optimal Kelly fraction. Uses pytest.approx for floating-point comparisons, clear test class organization.
 
 #### 🧪 `tests/test_pipeline.py` — grade A · keep
 - **Does:** Smoke depth, end to end: every module the pipeline runs imports, every dashboard page answers 200 (and the page list is exactly what the app serves), `/api/health` states a status, and a real prediction run gives one well-formed line per fixture (probabilities in range and summing to 1, no fixture twice).

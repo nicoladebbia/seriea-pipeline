@@ -450,7 +450,6 @@ _REPLY_BUTTON_MAP: dict[str, str] = {
     "⚽ Today": "/today",
     "🔴 Live": "/live",
     "🎯 Match": "/match",
-    "🏆 Parlays": "/parlays",
     "📋 Summary": "/summary",
     "📰 Digest": "/digest",
     "⚽ XI": "/xi",
@@ -539,8 +538,6 @@ _COMMANDS: list[dict] = [
     {"command": "digest", "menu": "📰 Riassunto del giorno",
      "help": "riassunto del giorno",
      "group": _GROUP_BETTING, "in_menu": True},
-    {"command": "parlays", "menu": "", "help": "multiple (guardrail: max 3 legs)",
-     "group": _GROUP_BETTING, "in_menu": False},
     {"command": "fill", "menu": "", "help": "conferma una giocata (/fill 2 1.95)",
      "group": _GROUP_BETTING, "in_menu": False},
     {"command": "league", "menu": "", "help": "filtro per lega (solo con più leghe attive)",
@@ -615,7 +612,7 @@ You are responding on Telegram (mobile phone). Adjust accordingly:
 - NO tables — they don't render on Telegram. Use compact key: value lines.
 - NO long disclaimers. The user is experienced. Get to the point.
 - Use line breaks for readability. Dense paragraphs are hard on mobile.
-- Reference slash commands when relevant: "type /parlays to see today's picks"
+- Reference slash commands when relevant: "type /picks to see the best angle for each match"
 - The user already receives notifications about goals, settlements, value bets.
   Don't repeat what they've already seen — add the INSIGHT they didn't get.
 - When recommending a bet, end with a clear verdict in one line.
@@ -1141,7 +1138,6 @@ def _handle_start() -> str:
     tg.blank()
     tg.raw("<b>Commands:</b>")
     tg.raw("  /bets \u2014 value bets in the slip")
-    tg.raw("  /parlays \u2014 top parlay picks")
     tg.raw("  /bankroll \u2014 balance, ROI, streak")
     tg.raw("  /today \u2014 today's matches")
     tg.raw("  /live \u2014 live scores + your bets")
@@ -1427,109 +1423,6 @@ def _handle_live() -> str:
     except Exception as e:
         log.warning("/live failed: %s", e)
         return f"Failed to load live matches: {e}"
-
-
-def _handle_parlays() -> str:
-    """Handle /parlays — today's top parlay picks."""
-    from scripts.pipeline.notify import TgMsg, _html_escape
-
-    # Human-readable category names
-    CAT_NAMES = {
-        "banker_combos": "\U0001f3e6 Safe Combo",
-        "draw_specials": "\U0001f3af Draw Parlay",
-        "safe_doubles": "\U0001f91d Safe Double",
-        "value_trebles": "\U0001f4b0 Value Treble",
-        "sharp_specials": "\U0001f9e0 Sharp Pick",
-        "long_shots": "\U0001f680 Long Shot",
-        "same_game": "\u26bd Same Game",
-    }
-
-    # Human-readable market names
-    MKT_NAMES = {
-        "double_chance": "Double Chance",
-        "btts": "Both Teams Score",
-        "draw_no_bet": "Draw No Bet",
-        "h2h": "Match Result",
-        "totals": "Goals",
-        "spreads": "Handicap",
-    }
-
-    # Translate internal "why" reasons to clear language
-    def _humanize_why(reasons: list) -> str:
-        result = []
-        for r in reasons[:2]:
-            r = r.replace("DC anchor", "Double Chance anchor")
-            r = r.replace("hist WR", "historical win rate")
-            r = r.replace("high-prob legs", "high-probability legs")
-            r = r.replace(">70%", "over 70% each")
-            result.append(r)
-        return " | ".join(result)
-
-    try:
-        from config.settings import DATA_DIR
-        report_path = DATA_DIR / "betting" / "parlay_report.json"
-        if not report_path.exists():
-            return "No parlay report available. Run the pipeline first."
-
-        with open(report_path) as f:
-            report = json.load(f)
-
-        top_picks = report.get("top_picks", [])
-        if not top_picks:
-            return "No top picks selected. Check the dashboard for all parlays."
-
-        tg = TgMsg()
-        tg.raw("\U0001f3af <b>Top Parlay Picks</b>")
-        tg.blank()
-
-        rank_emojis = ["\U0001f947", "\U0001f948", "\U0001f949"]
-        for idx, pick in enumerate(top_picks[:3]):
-            p = pick.get("parlay", {})
-            cat_raw = pick.get("category", "")
-            cat_name = CAT_NAMES.get(cat_raw, cat_raw.replace("_", " ").title())
-            combined = p.get("combined_odds", 0)
-            hp = p.get("hit_probability", {})
-            hit_pct = hp.get("median", hp.get("copula_adjusted", 0))
-            if hit_pct <= 1:
-                hit_pct *= 100
-            stake = p.get("stake", 0)
-            n_legs = p.get("n_legs", len(p.get("legs", [])))
-
-            rank_emoji = rank_emojis[idx] if idx < 3 else ""
-            tg.raw(f"{rank_emoji} <b>{_html_escape(cat_name)}</b>")
-            tg.raw(f"   Combined odds: <b>{combined:.2f}</b>  |  {n_legs} legs")
-            tg.blank()
-
-            for leg in p.get("legs", []):
-                mkt = leg.get("market", "")
-                mkt_name = MKT_NAMES.get(mkt, mkt.replace("_", " ").title())
-                match = leg.get("match", "?")
-                sel = leg.get("selection", "?")
-                odds = leg.get("odds", 0)
-                tg.raw(f"   \u2022 {_html_escape(match)}")
-                tg.raw(f"     {_html_escape(mkt_name)}: <b>{_html_escape(sel)}</b> @{odds:.2f}")
-
-            tg.blank()
-            tg.raw(f"   \U0001f4b5 Stake: <b>\u20ac{stake:.2f}</b>  |  "
-                   f"\U0001f3b2 Hit chance: <b>{hit_pct:.0f}%</b>")
-
-            if stake > 0 and combined > 1:
-                potential_win = stake * combined - stake
-                tg.raw(f"   \U0001f4b0 Win: <b>\u20ac{potential_win:.2f}</b>  |  "
-                       f"Lose: \u20ac{stake:.2f}")
-
-            why = pick.get("why", [])
-            if why:
-                tg.raw(f"   <i>\U0001f4a1 {_html_escape(_humanize_why(why))}</i>")
-            tg.blank()
-            tg.raw("\u2500" * 20)
-            tg.blank()
-
-        tg.italic("Ask me about any pick for deeper analysis.")
-        return tg.build()
-    except Exception as e:
-        log.warning("/parlays failed: %s", e)
-        return f"Failed to load parlays: {e}"
 
 
 def _handle_player_lookup(query: str) -> str:
@@ -3164,9 +3057,6 @@ def run_bot():
                 elif cmd == "/bets":
                     _tg_send_typing(token, chat_id)
                     response_text = _handle_bets()
-                elif cmd == "/parlays":
-                    _tg_send_typing(token, chat_id)
-                    response_text = _handle_parlays()
                 elif cmd == "/bankroll":
                     _tg_send_typing(token, chat_id)
                     response_text = _handle_bankroll()

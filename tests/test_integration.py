@@ -72,11 +72,19 @@ class TestUnifiedImports:
         assert BacktestConfig is not None
         assert BacktestEngine is not None
 
-    def test_backward_compat_wrappers(self):
-        """Backward-compatible wrapper functions exist and are callable."""
-        from scripts.betting.betting_unified import generate_betting_slip
+    def test_the_full_run_prices_the_slate_once(self):
+        """One engine run per full run. A "step 23" ran the whole engine first, on
+        the default bankroll, to print a count (every engine warning twice in the
+        log); it carried the engine's own accumulator generator with it."""
+        import scripts.betting.betting_unified as bu
+        from scripts.pipeline import run_full_pipeline as rfp
 
-        assert callable(generate_betting_slip)
+        assert not hasattr(bu, "generate_betting_slip")
+        assert not hasattr(bu, "AccumulatorBet")
+        assert not hasattr(bu.UnifiedBettingEngine, "generate_accumulators")
+        source = Path(rfp.__file__).read_text()
+        assert "step(23," not in source
+        assert source.count("engine.run()") + source.count("generate_unified_report(bankroll)") == 3
 
     def test_feature_build_imports(self):
         """features/build.py core classes import without error."""

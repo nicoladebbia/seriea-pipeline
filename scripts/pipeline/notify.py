@@ -65,7 +65,7 @@ VALID_CATEGORIES = {"system", "betting", "live", "retrain", "alert"}
 # Controls delivery behavior: sound, batching, quiet hours bypass.
 
 PRIORITY_URGENT = "urgent"    # Goal on active bet, drawdown, critical error
-PRIORITY_NORMAL = "normal"    # Settlements, value bets, parlays, retrain
+PRIORITY_NORMAL = "normal"    # Settlements, value bets, retrain
 PRIORITY_LOW = "low"          # Pipeline status, odds snapshots, system info
 
 # Map (category, level) -> priority. Specific overrides in notification functions.
@@ -128,12 +128,12 @@ class TgMsg:
 
     Usage:
         msg = (TgMsg()
-            .title("Parlays Ready")
-            .line("3 new picks generated")
+            .title("Bet slip")
+            .line("1 bet selected")
             .sep()
-            .card("Pick #1", ["Milan DC X2 @3.15", "Roma Away +1 @2.02"])
-            .kv("Combined", "6.84x")
-            .kv("Hit rate", "30.7%")
+            .card("Inter vs Torino", ["Over 2.5 @2.02", "edge +7.4%"])
+            .kv("Stake", "EUR 10")
+            .kv("Book", "Pinnacle")
             .build())
     """
 
@@ -1805,11 +1805,6 @@ def notify_goal(match_key: str, scorer: str, team: str,
                 if commentary:
                     tg.raw(f"   {_html_escape(commentary)}")
 
-            # Parlay tracking
-            for pl in b.get("parlay_legs", []):
-                tg.raw(f"   \u2514 {_html_escape(pl['parlay_id'])} "
-                       f"leg {pl['leg_index']+1}/{pl['total_legs']}")
-
     elif has_bet:
         tg.blank()
         if "over" in bet_selection.lower():
@@ -1861,14 +1856,13 @@ def notify_goal(match_key: str, scorer: str, team: str,
 def notify_full_time(match_key: str, home_score: int, away_score: int,
                      had_bet: bool = False, bet_won: bool | None = None,
                      bet_profit: float = 0, bet_context: dict = None) -> dict:
-    """Send a rich full-time notification with per-bet P&L and parlay tracking."""
+    """Send a rich full-time notification with per-bet P&L."""
 
     has_bets = (bet_context and bet_context.get("has_bets")) or had_bet
 
     if bet_context and bet_context.get("has_bets"):
         net = 0.0
         any_won = any_lost = False
-        parlay_outcomes = {}
 
         tg = TgMsg()
 
@@ -1881,14 +1875,6 @@ def notify_full_time(match_key: str, home_score: int, away_score: int,
             elif won is False:
                 any_lost = True
                 net -= b["stake"]
-            for pl in b.get("parlay_legs", []):
-                pid = pl["parlay_id"]
-                if pid not in parlay_outcomes:
-                    parlay_outcomes[pid] = {"cat": pl["category"], "won": 0, "lost": 0, "total": pl["total_legs"]}
-                if won is True:
-                    parlay_outcomes[pid]["won"] += 1
-                elif won is False:
-                    parlay_outcomes[pid]["lost"] += 1
 
         if any_won and not any_lost:
             opener = "Full time \u2014 bets won."
@@ -1916,17 +1902,6 @@ def notify_full_time(match_key: str, home_score: int, away_score: int,
 
         tg.blank()
         tg.pnl(net, label="Match P&L")
-
-        # Parlay impact
-        for pid, po in parlay_outcomes.items():
-            if po["lost"] > 0:
-                tg.raw(f"\n\U0001f4a5 <b>{_html_escape(pid)}</b>: leg lost \u2192 <b>parlay busted</b>")
-            elif po["won"] > 0:
-                remaining = po["total"] - po["won"]
-                if remaining == 0:
-                    tg.raw(f"\n\U0001f389 <b>{_html_escape(pid)}</b>: all legs hit \u2192 <b>PARLAY WON!</b>")
-                else:
-                    tg.raw(f"\n\u2705 <b>{_html_escape(pid)}</b>: leg hit \u2192 {remaining} leg{'s' if remaining > 1 else ''} remaining")
 
         mac_msg = f"{opener} {match_key} {home_score}-{away_score} | {'+' if net >= 0 else ''}\u20ac{net:.2f}"
 

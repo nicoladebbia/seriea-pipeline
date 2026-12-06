@@ -127,7 +127,7 @@ def test_the_scan_covers_the_state_files_and_skips_the_raw_dumps(repo):
         "data/bankroll/state.json",
         "data/pipeline/t30_ticket_state.json",
         "data/feedback/analysis.json",
-        "data/calibration/beta_k.json",
+        "data/calibration/temperature.json",
         "logs/pipeline.log",
     ]
     outside = [

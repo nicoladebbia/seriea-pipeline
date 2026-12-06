@@ -177,7 +177,7 @@ def _run_notifications(monkeypatch, has_bets):
     ctx = {"has_bets": has_bets, "total_stake": 5.0 if has_bets else 0.0,
            "bets": ([{"market": "O/U 2.5", "selection": "Over 2.5", "odds": 1.9,
                       "stake": 5.0, "commentary": "needs 2 more goals",
-                      "is_winning": None, "parlay_legs": []}] if has_bets else [])}
+                      "is_winning": None}] if has_bets else [])}
     monkeypatch.setattr(lm, "_get_bet_context", lambda *a, **kw: ctx)
     # these tests describe the "bets" ping mode; the default has been "all"
     # since bee4aae (every tracked match pings) — test_live_fast_tick covers it

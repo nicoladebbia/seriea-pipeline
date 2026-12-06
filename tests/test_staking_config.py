@@ -2,8 +2,9 @@
 
 Before this, twelve files carried their own kelly literal. Production staked at
 0.15 while five modules claimed 0.10 "synced with production", and the parlay
-generator (0.05) disagreed with the advisor's parlay card (0.10). None of it
-errored: a stale literal is a number that looks like a decision.
+generator (0.05, deleted 2026-12-05) disagreed with the advisor's parlay card
+(0.10). None of it errored: a stale literal is a number that looks like a
+decision.
 """
 from __future__ import annotations
 
@@ -38,13 +39,15 @@ def test_every_module_that_claimed_to_be_synced_actually_is():
     assert BacktestConfig().kelly_fraction == KELLY_FRACTION
 
 
-def test_parlays_stake_and_report_the_same_fraction():
-    from scripts.betting import parlay_generator as pg
-    assert pg.KELLY_FRACTION == PARLAY_KELLY_FRACTION
-    src = inspect.getsource(pg)
-    assert "parlay_kelly_fraction = PARLAY_KELLY_FRACTION" in src
+def test_the_advisors_parlay_tool_stakes_at_the_one_fraction():
+    """The chat advisor's build_parlay (a person combining bets of the engine's
+    own slip) is the one place a multiple is sized."""
     import web.advisor as adv
-    assert "kelly_fraction = PARLAY_KELLY_FRACTION" in inspect.getsource(adv)
+
+    assert adv.PARLAY_KELLY_FRACTION == PARLAY_KELLY_FRACTION
+    # the whole statement: the fraction and nothing done to it
+    assert re.search(r"^\s*kelly_fraction = PARLAY_KELLY_FRACTION\s*(?:#.*)?$",
+                     inspect.getsource(adv._tool_build_parlay), re.M)
 
 
 def test_no_kelly_literal_survives_outside_the_definition():

@@ -2324,7 +2324,7 @@ def _tool_build_parlay(args: dict) -> str:
     # Kelly stake for parlay
     b_val = combined_odds - 1
     kelly_raw = (b_val * combined_prob - (1 - combined_prob)) / b_val if b_val > 0 else 0
-    kelly_fraction = PARLAY_KELLY_FRACTION  # config.settings: the generator uses the same
+    kelly_fraction = PARLAY_KELLY_FRACTION  # config.settings: the one definition
     kelly_adj = max(kelly_raw * kelly_fraction, 0)
 
     bankroll = _get_bankroll()

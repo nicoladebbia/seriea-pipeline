@@ -25,9 +25,7 @@ this list and the code disagree.
 14    Extended markets
 19    The goal rows (the O/U models' numbers)
 22    Player prop odds
-23    Betting engine
-24    Bet candidates (morning / evening); the commit is the T-30 run's
-25    Parlays
+24    The betting engine: bet candidates (morning / evening); the commit is the T-30 run's
 28    Results and auto-settle (a bet's closing price is the pre-kickoff cycle's)
 29    Feedback analysis (the grader's report)
 
@@ -2027,21 +2025,8 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         log.warning(f"Player prop odds error: {e}")
 
     # =========================================================================
-    # Step 23: Betting Engine
-    # =========================================================================
-    step(23, "Running Betting Engine")
-    try:
-        from scripts.betting.betting_unified import generate_betting_slip
-
-        slip = generate_betting_slip(include_parlays=False)
-        if slip:
-            print(f"  Generated betting slip with {slip['summary']['recommended_bets']} bets")
-    except Exception as e:
-        print(f"  Betting engine warning: {e}")
-        log.warning(f"Betting engine error: {e}")
-
-    # =========================================================================
-    # Step 24: Advanced Betting Engine
+    # Step 24: The betting engine (ONE run of it: until 2026-12-06 a "step 23"
+    # ran the whole engine first, on the default bankroll, to print a count)
     # When BETTING_DRY_RUN_FROM_MORNING=true, this step generates CANDIDATES
     # only — no journal write, no archive. Bets commit at T-30 via
     # run_pre_kickoff() so they price against fresh odds + confirmed lineups.
@@ -2086,7 +2071,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             cand_path = Path("data/upcoming/betting_candidates.json")
             cand_path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_json(cand_path, candidates_payload, indent=2, default=str)
-            report = None  # downstream parlay/etc steps treat as no-op
+            report = None  # candidates only: the summary below has no report to print
         else:
             report = generate_unified_report(bankroll)
             save_report(report)
@@ -2098,28 +2083,11 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         log.warning(f"Advanced engine error: {e}")
         report = None
 
-    # =========================================================================
-    # Step 25: Parlay Generator
-    # =========================================================================
-    step(25, "Generating Parlay Recommendations")
-    try:
-        from scripts.betting.parlay_generator import generate_parlay_report
-        parlay_report = generate_parlay_report(bankroll=bankroll)
-        regenerated = parlay_report.get("regenerated", True)
-        top_picks = parlay_report.get("top_picks", [])
-        if regenerated:
-            print(f"  Generated {parlay_report['total_parlays']} parlays from {parlay_report['total_legs_available']} value legs")
-            if top_picks:
-                print(f"  Top {len(top_picks)} picks selected")
-        else:
-            print(f"  Cached: {parlay_report['total_parlays']} parlays (inputs unchanged)")
-
-        # No Telegram push for parlays (2026-08-27, user decision): a twice-daily
-        # "N parlay picks ready" nudge worked against the Jun-15 parlay guardrail.
-        # Parlays stay computed and visible via /parlays and the dashboard.
-    except Exception as e:
-        print(f"  Parlay generator warning: {e}")
-        log.warning(f"Parlay generator error: {e}")
+    # Step 25 (a parlay generator: a second scan of the slate with "value legs"
+    # of its own, a typed leg score and a Monte Carlo "hit probability" that
+    # sized a Kelly stake) was deleted on 2026-12-05. Graded on the match
+    # record, its 103 listed parlays said 48.2% and won 36.9%, and the stake
+    # grew with the number of legs, where the probability was most wrong.
 
     # =========================================================================
     # Step 28: Fetch Results & Auto-Settle
