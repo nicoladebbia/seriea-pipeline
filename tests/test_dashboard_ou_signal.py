@@ -186,3 +186,39 @@ def test_the_web_process_runs_no_settlement_loop():
         assert gone not in source, f"web/app.py carries {gone} again"
     rules = {rule.rule for rule in appmod.app.url_map.iter_rules()}
     assert "/api/settle/scheduler" not in rules and "/api/settle" in rules
+
+
+def test_the_web_process_runs_no_schedule_of_its_own():
+    """A second scheduler lived in the dashboard, one click on /system away:
+    the full pipeline at 07:00 and 19:00 inside a process that runs the code it
+    was started with, the per-event markets twice a day (the page's own
+    estimate: ~504 credits a run, on a plan of 500 a month), an odds snapshot
+    every 15 minutes and a settlement every 30 through the Sofascore-era
+    matchday updater, beside the launchd jobs that do each once. launchd is the
+    one schedule; the page reports it and starts nothing."""
+    import web.app as appmod
+
+    source = Path(appmod.__file__).read_text()
+    for gone in ("_scheduler_loop", "_scheduler_thread", "_scheduler_config", "scheduler_config.json",
+                 "full_pipeline_times", "snapshot_interval_min"):
+        assert gone not in source, f"web/app.py carries {gone} again"
+    rules = {rule.rule for rule in appmod.app.url_map.iter_rules()}
+    assert not {"/api/scheduler/toggle", "/api/scheduler/config"} & rules
+    assert "/api/scheduler/status" in rules
+
+    with appmod.app.test_client() as client:
+        body = client.get("/api/scheduler/status").get_json()
+    assert {"launchd_jobs", "automations", "match_windows", "match_clock_error"} <= set(body)
+    assert not {"active", "config", "next_runs", "log"} & set(body)
+
+    page = (Path(appmod.__file__).parent / "templates" / "system.html").read_text()
+    for gone in ("toggleScheduler", "applyPreset", "updateSchedulerConfig", "/api/scheduler/toggle",
+                 "/api/scheduler/config", "sched-toggle", "cfg-pipeline-times"):
+        assert gone not in page, f"the system page carries {gone} again"
+    # every element the status renderer writes into is still on the page
+    script = page[page.index("async function loadSchedulerStatus()"):]
+    script = script[:script.index("// ── LOG VIEWER")]
+    import re
+
+    for element in set(re.findall(r"getElementById\('([^']+)'\)", script)):
+        assert f'id="{element}"' in page, f"loadSchedulerStatus writes into #{element}, which the page no longer has"

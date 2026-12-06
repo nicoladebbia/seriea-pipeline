@@ -105,26 +105,6 @@
   .dot--red { background:var(--red); }
   .dot--gray { background:var(--text-tertiary); }
 
-  /* Scheduler card */
-  .sched-toggle {
-    position:relative; width:44px; height:24px; background:var(--bg-tertiary);
-    border-radius:12px; cursor:pointer; transition:background 0.2s; border:1px solid var(--border-subtle);
-  }
-  .sched-toggle.active { background:var(--green); border-color:var(--green); }
-  .sched-toggle::after {
-    content:''; position:absolute; top:2px; left:2px; width:18px; height:18px;
-    background:white; border-radius:50%; transition:transform 0.2s;
-  }
-  .sched-toggle.active::after { transform:translateX(20px); }
-
-  .sched-preset {
-    flex:1; text-align:center; font-size:11px; font-weight:600;
-    padding:var(--space-2) var(--space-3); border-radius:var(--radius-sm);
-    border:1px solid var(--border-subtle); background:var(--bg-tertiary);
-    color:var(--text-secondary); cursor:pointer; transition:all 0.15s;
-  }
-  .sched-preset:hover { border-color:var(--accent); color:var(--text-primary); }
-  .sched-preset.active { background:var(--accent-muted); border-color:var(--accent); color:var(--accent); }
 
   /* Progress bar */
   .pipe-progress { height:6px; background:var(--bg-tertiary); border-radius:3px; overflow:hidden; }
@@ -311,21 +291,11 @@
 
   <!-- ═══ SECTION 3: SCHEDULING ═══ -->
   <div class="pipe-section" style="margin-bottom:var(--space-4);">
-    <!-- Header: always visible — toggle + status + presets -->
+    <!-- launchd is the one schedule: its jobs, what rides inside them, the match clock -->
     <div style="padding:var(--space-4);">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:var(--space-3);">
-        <div style="display:flex;align-items:center;gap:var(--space-3);">
-          <span class="pipe-section__title">Scheduling</span>
-          <span id="sched-status-text" style="font-size:11px;color:var(--text-tertiary);font-weight:600;">Inactive</span>
-        </div>
-        <div id="sched-toggle" class="sched-toggle" onclick="toggleScheduler()" style="cursor:pointer;" title="Toggle in-app scheduler"></div>
-      </div>
-      <!-- Presets always visible -->
-      <div style="display:flex;gap:var(--space-2);margin-bottom:var(--space-3);">
-        <div class="sched-preset" id="preset-matchday" onclick="applyPreset('matchday')">Matchday</div>
-        <div class="sched-preset" id="preset-standard" onclick="applyPreset('standard')">Standard</div>
-        <div class="sched-preset" id="preset-economy" onclick="applyPreset('economy')">Economy</div>
-        <div id="sched-estimate" style="font-size:10px;color:var(--amber);margin-left:auto;align-self:center;"></div>
+      <div style="display:flex;align-items:center;gap:var(--space-3);margin-bottom:var(--space-3);">
+        <span class="pipe-section__title">Scheduling</span>
+        <span style="font-size:11px;color:var(--text-tertiary);font-weight:600;">launchd jobs</span>
       </div>
       <!-- Launchd jobs always visible (compact) -->
       <div id="sched-launchd-jobs" style="display:grid;gap:4px;font-size:11px;margin-bottom:var(--space-3);"></div>
@@ -334,64 +304,7 @@
       <div id="sched-automations" style="display:grid;gap:4px;font-size:11px;margin-bottom:var(--space-3);"></div>
       <!-- Match day windows always visible -->
       <div id="sched-match-windows" style="margin-bottom:var(--space-3);"></div>
-      <!-- Recent log (last 3) -->
-      <div id="sched-log" style="max-height:80px;overflow-y:auto;"></div>
     </div>
-
-    <!-- Collapsible config details -->
-    <details style="border-top:1px solid var(--border-subtle);">
-      <summary style="padding:var(--space-3) var(--space-4);font-size:11px;color:var(--text-tertiary);cursor:pointer;font-weight:600;letter-spacing:0.3px;">
-        Advanced Configuration
-      </summary>
-      <div style="padding:0 var(--space-4) var(--space-4);">
-        <!-- Config grid -->
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-3);margin-bottom:var(--space-3);">
-          <div>
-            <div style="font-size:10px;color:var(--text-tertiary);margin-bottom:4px;">Snapshot Interval <span style="color:var(--accent);font-family:var(--font-mono);">~12 cr</span></div>
-            <select id="cfg-snapshot-interval" onchange="updateSchedulerConfig()" class="input" style="width:100%;font-size:12px;background:var(--bg-tertiary);border-color:var(--border-subtle);padding:6px 8px;">
-              <option value="5">5 min (aggressive)</option>
-              <option value="10" selected>10 min (recommended)</option>
-              <option value="15">15 min (balanced)</option>
-              <option value="30">30 min (light)</option>
-              <option value="60">60 min (economy)</option>
-            </select>
-          </div>
-          <div>
-            <div style="font-size:10px;color:var(--text-tertiary);margin-bottom:4px;">Results Check <span style="color:var(--accent);font-family:var(--font-mono);">~2 cr</span></div>
-            <select id="cfg-results-interval" onchange="updateSchedulerConfig()" class="input" style="width:100%;font-size:12px;background:var(--bg-tertiary);border-color:var(--border-subtle);padding:6px 8px;">
-              <option value="15">15 min (matchday)</option>
-              <option value="30" selected>30 min (recommended)</option>
-              <option value="60">60 min (off-day)</option>
-            </select>
-          </div>
-          <div>
-            <div style="font-size:10px;color:var(--text-tertiary);margin-bottom:4px;">Extra Markets Times <span style="color:var(--accent);font-family:var(--font-mono);">~504 cr</span></div>
-            <input id="cfg-extra-times" value="08:00, 16:00" onchange="updateSchedulerConfig()" class="input" style="width:100%;font-size:12px;background:var(--bg-tertiary);border-color:var(--border-subtle);padding:6px 8px;" placeholder="08:00, 16:00" />
-          </div>
-          <div>
-            <div style="font-size:10px;color:var(--text-tertiary);margin-bottom:4px;">Pipeline Times <span style="color:var(--accent);font-family:var(--font-mono);">~20 cr</span></div>
-            <input id="cfg-pipeline-times" value="07:00, 19:00" onchange="updateSchedulerConfig()" class="input" style="width:100%;font-size:12px;background:var(--bg-tertiary);border-color:var(--border-subtle);padding:6px 8px;" placeholder="07:00, 19:00" />
-          </div>
-        </div>
-        <!-- Auto-live + live interval -->
-        <div style="display:flex;align-items:center;gap:var(--space-3);margin-bottom:var(--space-3);">
-          <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-secondary);cursor:pointer;">
-            <input type="checkbox" id="cfg-auto-live" checked onchange="updateSchedulerConfig()">
-            Auto-start live on matchday
-          </label>
-          <div style="font-size:10px;color:var(--text-tertiary);">
-            Interval:
-            <select id="cfg-live-interval" onchange="updateSchedulerConfig()" class="input" style="font-size:10px;background:var(--bg-tertiary);border-color:var(--border-subtle);padding:2px 6px;">
-              <option value="1">1 min</option>
-              <option value="2" selected>2 min</option>
-              <option value="5">5 min</option>
-            </select>
-          </div>
-        </div>
-        <!-- Next scheduled runs -->
-        <div id="sched-next-runs" style="font-size:10px;color:var(--text-tertiary);"></div>
-      </div>
-    </details>
   </div>
 
   <!-- ═══ SECTION 4: DATA HEALTH ═══ -->
@@ -687,15 +600,6 @@ function gateLabel(gate, problem) {
   return { text: 'no restriction', color: 'var(--green)' };
 }
 
-// ── localStorage persistence for scheduler ──────────────
-const SCHED_KEY = 'serieai_scheduler_config';
-function saveSchedLocal(cfg) {
-  try { localStorage.setItem(SCHED_KEY, JSON.stringify(cfg)); } catch {}
-}
-function loadSchedLocal() {
-  try { return JSON.parse(localStorage.getItem(SCHED_KEY)); } catch { return null; }
-}
-
 // ── ACTION HANDLERS ──────────────────────────────────────
 // ── Progress Panel helpers ──
 function showProgress(label, step, total, message, stepsDone) {
@@ -981,7 +885,6 @@ async function loadNextMatch() {
 // ── CREDITS ──────────────────────────────────────────────
 // The configured Odds API plan and what each action bills on it, from
 // /api/credits. Nothing on this page carries a plan size or a cost of its own.
-let ODDS_PLAN = null;
 
 function costLabel(n) {
   return n > 0 ? `up to ${n} credits` : 'no credits';
@@ -991,7 +894,6 @@ async function loadCredits() {
   try {
     const data = await fetch('/api/credits').then(r => r.json());
     if (data.error || !data.monthly_limit) return;
-    ODDS_PLAN = data;
     const costs = data.action_costs || {};
     document.querySelectorAll('[data-cost]').forEach(el => {
       const n = costs[el.dataset.cost];
@@ -1002,7 +904,6 @@ async function loadCredits() {
       document.getElementById('ps-credits').textContent = 'No key';
       document.getElementById('ps-credits-sub').innerHTML =
         '<span style="font-size:10px;color:var(--text-tertiary);">no Odds API key &middot; free prices, paper only</span>';
-      estimateCredits();
       return;
     }
     const limit = data.monthly_limit;
@@ -1020,8 +921,6 @@ async function loadCredits() {
       <div class="pipe-progress" style="width:100px;margin-top:4px;">
         <div id="ps-credits-bar" class="pipe-progress__fill" style="width:${Math.min(pct,100)}%;background:${color};"></div>
       </div>`;
-
-    estimateCredits();
   } catch { /* silent */ }
 }
 
@@ -1367,125 +1266,10 @@ function renderModelFeedback(data) {
 }
 
 
-// ── SCHEDULER ──────────────────────────────────────────────
-const PRESETS = {
-  matchday: { snapshot_interval_min:10, results_interval_min:15, extra_markets_times:'08:00, 14:00, 18:00', full_pipeline_times:'07:00, 14:00, 20:00', matchday_live_poll_min:2, auto_live_on_matchday:true },
-  standard: { snapshot_interval_min:15, results_interval_min:30, extra_markets_times:'08:00, 16:00', full_pipeline_times:'07:00, 19:00', matchday_live_poll_min:2, auto_live_on_matchday:true },
-  economy:  { snapshot_interval_min:60, results_interval_min:60, extra_markets_times:'09:00', full_pipeline_times:'08:00', matchday_live_poll_min:5, auto_live_on_matchday:false },
-};
-
-function applyPreset(name) {
-  const p = PRESETS[name];
-  if (!p) return;
-  document.getElementById('cfg-snapshot-interval').value = p.snapshot_interval_min;
-  document.getElementById('cfg-results-interval').value = p.results_interval_min;
-  document.getElementById('cfg-extra-times').value = p.extra_markets_times;
-  document.getElementById('cfg-pipeline-times').value = p.full_pipeline_times;
-  document.getElementById('cfg-live-interval').value = p.matchday_live_poll_min;
-  document.getElementById('cfg-auto-live').checked = p.auto_live_on_matchday;
-  // Highlight active preset
-  document.querySelectorAll('.sched-preset').forEach(el => el.classList.remove('active'));
-  const btn = document.getElementById('preset-' + name);
-  if (btn) btn.classList.add('active');
-  updateSchedulerConfig();
-  estimateCredits();
-}
-
-function estimateCredits() {
-  const el = document.getElementById('sched-estimate');
-  if (!el) return;
-  if (!ODDS_PLAN) { el.textContent = 'Est. --'; return; }
-  if (ODDS_PLAN.key_set === false) {
-    el.style.color = 'var(--text-tertiary)';
-    el.textContent = 'No Odds API key: nothing here is billed';
-    return;
-  }
-  const costs = ODDS_PLAN.action_costs || {};
-  const limit = ODDS_PLAN.monthly_limit;
-  const extraN = document.getElementById('cfg-extra-times').value.split(',').filter(s => s.trim()).length;
-  const pipeN = document.getElementById('cfg-pipeline-times').value.split(',').filter(s => s.trim()).length;
-  // Snapshots re-read the saved odds and results come from ESPN: neither bills.
-  const daily = (extraN * (costs.extra_markets || 0)) + (pipeN * (costs.pipeline || 0));
-  const monthly = daily * 30;
-  const pct = (monthly / limit) * 100;
-  el.style.color = pct > 95 ? 'var(--red)' : pct > 70 ? 'var(--amber)' : 'var(--green)';
-  el.textContent = `Est. up to ${daily.toLocaleString()} cr/day | ${monthly.toLocaleString()} cr/month (${pct.toFixed(0)}% of ${limit.toLocaleString()}, ${ODDS_PLAN.profile} plan)`;
-}
-
-async function toggleScheduler() {
-  try {
-    const res = await fetch('/api/scheduler/toggle', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'toggle' }),
-    });
-    const data = await res.json();
-    updateSchedulerToggle(data.active);
-    loadSchedulerStatus();
-  } catch (e) { console.error('Scheduler toggle:', e); }
-}
-
-function updateSchedulerToggle(active) {
-  const toggle = document.getElementById('sched-toggle');
-  const text = document.getElementById('sched-status-text');
-  if (active) {
-    toggle.classList.add('active');
-    text.textContent = 'Active';
-    text.style.color = 'var(--green)';
-  } else {
-    toggle.classList.remove('active');
-    text.textContent = 'Inactive';
-    text.style.color = 'var(--text-tertiary)';
-  }
-}
-
-async function updateSchedulerConfig() {
-  const config = {
-    snapshot_interval_min: parseInt(document.getElementById('cfg-snapshot-interval').value),
-    results_interval_min: parseInt(document.getElementById('cfg-results-interval').value),
-    extra_markets_times: document.getElementById('cfg-extra-times').value.split(',').map(s => s.trim()),
-    full_pipeline_times: document.getElementById('cfg-pipeline-times').value.split(',').map(s => s.trim()),
-    matchday_live_poll_min: parseInt(document.getElementById('cfg-live-interval').value),
-    auto_live_on_matchday: document.getElementById('cfg-auto-live').checked,
-  };
-  // Save to localStorage
-  saveSchedLocal(config);
-  // POST to server
-  try {
-    await fetch('/api/scheduler/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config),
-    });
-    estimateCredits();
-  } catch (e) { console.error('Scheduler config:', e); }
-}
-
+// ── SCHEDULER (launchd's: this page reports it, it runs nothing) ──
 async function loadSchedulerStatus() {
   try {
     const data = await fetch('/api/scheduler/status').then(r => r.json());
-    updateSchedulerToggle(data.active);
-
-    // Sync config from server (or localStorage fallback)
-    const cfg = data.config || loadSchedLocal() || {};
-    if (cfg.snapshot_interval_min) document.getElementById('cfg-snapshot-interval').value = cfg.snapshot_interval_min;
-    if (cfg.results_interval_min) document.getElementById('cfg-results-interval').value = cfg.results_interval_min;
-    if (cfg.extra_markets_times) document.getElementById('cfg-extra-times').value = Array.isArray(cfg.extra_markets_times) ? cfg.extra_markets_times.join(', ') : cfg.extra_markets_times;
-    if (cfg.full_pipeline_times) document.getElementById('cfg-pipeline-times').value = Array.isArray(cfg.full_pipeline_times) ? cfg.full_pipeline_times.join(', ') : cfg.full_pipeline_times;
-    if (cfg.matchday_live_poll_min) document.getElementById('cfg-live-interval').value = cfg.matchday_live_poll_min;
-    if (cfg.auto_live_on_matchday !== undefined) document.getElementById('cfg-auto-live').checked = cfg.auto_live_on_matchday;
-    estimateCredits();
-
-    // Save to localStorage for persistence
-    saveSchedLocal(cfg);
-
-    // Next runs
-    const nextEl = document.getElementById('sched-next-runs');
-    if (data.next_runs && Object.keys(data.next_runs).length) {
-      nextEl.innerHTML = Object.entries(data.next_runs).map(([k, v]) =>
-        `<span style="display:inline-block;margin-right:12px;font-size:10px;color:var(--text-tertiary);">${k.replace(/_/g,' ')}: <span style="color:var(--text-secondary);font-family:var(--font-mono);">${v || 'N/A'}</span></span>`
-      ).join('');
-    }
 
     // ── Launchd jobs ──
     const jobsEl = document.getElementById('sched-launchd-jobs');
@@ -1562,20 +1346,6 @@ async function loadSchedulerStatus() {
         </tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
     } else {
       mwEl.innerHTML = '<div style="font-size:10px;color:var(--text-tertiary);">No kickoff in the next 7 days</div>';
-    }
-
-    // ── Log (last 5) ──
-    const logEl = document.getElementById('sched-log');
-    const slog = data.log || [];
-    if (slog.length) {
-      logEl.innerHTML = slog.slice(-5).reverse().map(entry => {
-        const ts = (entry.timestamp || entry.time || '').slice(11, 19);
-        return `<div style="font-size:10px;color:var(--text-tertiary);border-bottom:1px solid var(--border-subtle);padding:3px 0;">
-          <span style="color:var(--text-secondary);font-family:var(--font-mono);">${ts}</span> ${entry.action || ''} <span style="color:var(--text-tertiary);">${entry.detail || ''}</span>
-        </div>`;
-      }).join('');
-    } else {
-      logEl.innerHTML = '<div style="font-size:10px;color:var(--text-tertiary);">No scheduler activity yet</div>';
     }
   } catch (e) { console.error('Scheduler status:', e); }
 }
@@ -2196,18 +1966,6 @@ loadSystemData();
 loadCredits();
 loadSchedulerStatus();
 loadNotifications();
-
-// Restore scheduler from localStorage on cold start
-const savedCfg = loadSchedLocal();
-if (savedCfg) {
-  if (savedCfg.snapshot_interval_min) document.getElementById('cfg-snapshot-interval').value = savedCfg.snapshot_interval_min;
-  if (savedCfg.results_interval_min) document.getElementById('cfg-results-interval').value = savedCfg.results_interval_min;
-  if (savedCfg.extra_markets_times) document.getElementById('cfg-extra-times').value = Array.isArray(savedCfg.extra_markets_times) ? savedCfg.extra_markets_times.join(', ') : savedCfg.extra_markets_times;
-  if (savedCfg.full_pipeline_times) document.getElementById('cfg-pipeline-times').value = Array.isArray(savedCfg.full_pipeline_times) ? savedCfg.full_pipeline_times.join(', ') : savedCfg.full_pipeline_times;
-  if (savedCfg.matchday_live_poll_min) document.getElementById('cfg-live-interval').value = savedCfg.matchday_live_poll_min;
-  if (savedCfg.auto_live_on_matchday !== undefined) document.getElementById('cfg-auto-live').checked = savedCfg.auto_live_on_matchday;
-  estimateCredits();
-}
 
 // Clock
 (function() {

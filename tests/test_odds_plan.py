@@ -1758,7 +1758,7 @@ def test_a_machine_with_no_key_has_no_credits_and_no_button_that_bills(world, mo
     assert credits["key_set"] is False
     assert set(credits["action_costs"].values()) == {0} and len(credits["action_costs"]) == 6
     system = (ROOT / "web" / "templates" / "system.html").read_text()
-    assert "data.key_set === false" in system and "ODDS_PLAN.key_set === false" in system
+    assert "data.key_set === false" in system   # the credits card says "No key", not "0 of 500 used"
 
 
 def test_the_pages_carry_no_plan_and_no_credit_cost_of_their_own():

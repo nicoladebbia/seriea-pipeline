@@ -6093,197 +6093,17 @@ def api_credits():
 
 
 # ---------------------------------------------------------------------------
-# Auto-Scheduler
+# The schedule (launchd's) as the system page shows it
 # ---------------------------------------------------------------------------
-
-_scheduler_active = False
-_scheduler_thread = None
-_SCHEDULER_CONFIG_PATH = DATA_DIR / "scheduler_config.json"
-_scheduler_config = {
-    "snapshot_interval_min": 15,
-    "extra_markets_times": ["08:00", "16:00"],
-    "full_pipeline_times": ["07:00", "19:00"],
-    "results_interval_min": 30,
-    "matchday_live_poll_min": 2,
-    "auto_live_on_matchday": True,
-}
-_scheduler_log = []  # last 50 events
-
-
-def _load_scheduler_config():
-    """Load scheduler config from disk (survives app restarts)."""
-    global _scheduler_config
-    if _SCHEDULER_CONFIG_PATH.exists():
-        try:
-            with open(_SCHEDULER_CONFIG_PATH) as f:
-                saved = json.load(f)
-            _scheduler_config.update(saved.get("config", saved))
-            # Restore log
-            for entry in saved.get("log", [])[-30:]:
-                _scheduler_log.append(entry)
-            log.info("Loaded scheduler config from disk")
-        except Exception as e:
-            log.warning("Failed to load scheduler config: %s", e)
-
-
-def _save_scheduler_config():
-    """Persist scheduler config + recent log to disk."""
-    try:
-        _SCHEDULER_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(_SCHEDULER_CONFIG_PATH, {
-            "config": _scheduler_config,
-            "log": _scheduler_log[-30:],
-            "saved_at": now_utc().isoformat(),
-        }, indent=2)
-    except Exception as e:
-        log.warning("Failed to save scheduler config: %s", e)
-
-
-# Load config on startup
-_load_scheduler_config()
-
-
-def _scheduler_add_log(action: str, detail: str = ""):
-    _scheduler_log.append({
-        "timestamp": now_utc().isoformat(),
-        "action": action,
-        "detail": detail,
-    })
-    if len(_scheduler_log) > 50:
-        _scheduler_log.pop(0)
-    _save_scheduler_config()  # persist after every log entry
-
-
-def _scheduler_loop():
-    """Background scheduler: runs actions at configured intervals/times."""
-    global _scheduler_active
-    _scheduler_active = True
-
-    last_snapshot = 0.0
-    last_results = 0.0
-    fired_today = set()  # track which timed actions fired today
-    current_day = ""
-
-    log.info("Scheduler started")
-    _scheduler_add_log("started", "Scheduler thread started")
-
-    while _scheduler_active:
-        try:
-            now = now_local()
-            now_ts = _time.time()
-            today_str = now.strftime("%Y-%m-%d")
-            time_str = now.strftime("%H:%M")
-
-            # Reset fired set at midnight
-            if today_str != current_day:
-                fired_today = set()
-                current_day = today_str
-
-            cfg = _scheduler_config
-
-            # 1. Snapshot at interval
-            snapshot_interval_s = cfg["snapshot_interval_min"] * 60
-            if now_ts - last_snapshot >= snapshot_interval_s:
-                _scheduler_add_log("snapshot", f"Running odds snapshot")
-                try:
-                    from scripts.data.odds_tracker import run_single_snapshot
-                    result = run_single_snapshot()
-                    _scheduler_add_log("snapshot_done", f"{result.get('matches', 0)} matches, {result.get('steam_moves', 0)} steam")
-
-                    # Odds snapshots are routine — log only (builder was a no-op; removed 2026-08-27)
-                except Exception as e:
-                    _scheduler_add_log("snapshot_error", str(e))
-                last_snapshot = now_ts
-
-            # 2. Extra markets at scheduled times
-            for em_time in cfg.get("extra_markets_times", []):
-                action_key = f"extra_{em_time}"
-                if time_str == em_time and action_key not in fired_today:
-                    fired_today.add(action_key)
-                    _scheduler_add_log("extra_markets", f"Fetching extra markets ({em_time})")
-                    try:
-                        from scripts.data.odds_fetcher import fetch_extra_markets_per_event, process_extra_markets, save_extra_markets
-                        raw = fetch_extra_markets_per_event(use_cache=False)
-                        if raw:
-                            processed = process_extra_markets(raw)
-                            save_extra_markets(processed)
-                            _scheduler_add_log("extra_markets_done", f"{len(processed)} matches")
-                    except Exception as e:
-                        _scheduler_add_log("extra_markets_error", str(e))
-
-            # 3. Full pipeline at scheduled times
-            for fp_time in cfg.get("full_pipeline_times", []):
-                action_key = f"pipeline_{fp_time}"
-                if time_str == fp_time and action_key not in fired_today:
-                    fired_today.add(action_key)
-                    if not _pipeline_running:
-                        _scheduler_add_log("pipeline", f"Running full pipeline ({fp_time})")
-                        threading.Thread(target=_run_pipeline_background, daemon=True).start()
-                    else:
-                        _scheduler_add_log("pipeline_skip", "Already running")
-
-            # 4. Results check at interval — also update standings + features
-            results_interval_s = cfg.get("results_interval_min", 30) * 60
-            if now_ts - last_results >= results_interval_s:
-                try:
-                    from scripts.data.results_fetcher import fetch_and_settle
-                    settle_result = fetch_and_settle()
-                    settled_count = settle_result.get("settled", 0) if isinstance(settle_result, dict) else 0
-                    _scheduler_add_log("results", f"Results checked, {settled_count} settled")
-
-                    # If new results were settled, ingest match data and regenerate standings
-                    if settled_count > 0:
-                        try:
-                            from scripts.data.matchday_updater import run_matchday_update
-                            update_result = run_matchday_update(
-                                rebuild_features=True,
-                                regenerate_standings=True,
-                            )
-                            fetched = update_result.get("matches_fetched", 0)
-                            _scheduler_add_log("matchday_update", f"Ingested {fetched} matches, standings rebuilt")
-                        except Exception as e:
-                            _scheduler_add_log("matchday_update_warn", str(e))
-                except Exception as e:
-                    _scheduler_add_log("results_error", str(e))
-                last_results = now_ts
-
-            # 5. Live polling on matchday is the live loop process's job
-            #    (live_monitor.live_window_open, T-5..T+150 per fixture) — the old
-            #    calendar-day start here burnt 4 empty polls at 04:00 and never
-            #    re-armed for the 20:45 match.
-
-        except Exception as e:
-            _scheduler_add_log("error", str(e))
-
-        # Check every 60 seconds
-        for _ in range(12):
-            if not _scheduler_active:
-                break
-            _time.sleep(5)
-
-    _scheduler_active = False
-    _scheduler_add_log("stopped", "Scheduler thread stopped")
-    log.info("Scheduler stopped")
-
-
-@app.route("/api/scheduler/toggle", methods=["POST"])
-def api_scheduler_toggle():
-    """Start or stop the auto-scheduler."""
-    global _scheduler_active, _scheduler_thread
-    data = flask_request.get_json(silent=True) or {}
-    action = data.get("action", "toggle")
-
-    if action == "stop" or (_scheduler_active and action == "toggle"):
-        _scheduler_active = False
-        return jsonify({"ok": True, "active": False})
-
-    if _scheduler_active and _scheduler_thread and _scheduler_thread.is_alive():
-        return jsonify({"ok": True, "active": True, "message": "already running"})
-
-    _scheduler_thread = threading.Thread(target=_scheduler_loop, daemon=True)
-    _scheduler_thread.start()
-    return jsonify({"ok": True, "active": True})
-
+# Until 2026-12-06 a second scheduler lived here: a thread the /system page
+# started with one click ("Scheduling: Inactive", a toggle, three presets). It
+# ran the full pipeline at 07:00 and 19:00 inside this process (which runs the
+# code it was started with), fetched the per-event markets twice a day (the
+# page's own estimate: ~504 credits a run, on a plan of 500 a month), took an
+# odds snapshot every 15 minutes and settled every 30 through the Sofascore-era
+# matchday updater, all beside the launchd jobs that do each of those once. No
+# state file of it was on disk: nobody had switched it on since the rebuild.
+# launchd is the one schedule; /api/scheduler/status reports it.
 
 
 def _automation_registry() -> list:
@@ -6461,28 +6281,7 @@ def _automation_registry() -> list:
 
 @app.route("/api/scheduler/status")
 def api_scheduler_status():
-    """Get scheduler status, config, launchd jobs, upcoming match windows, and log."""
-    now = now_local()
-    time_str = now.strftime("%H:%M")
-    today_str = now.strftime("%Y-%m-%d")
-    cfg = _scheduler_config
-
-    # ── Next scheduled runs (from in-app scheduler) ──
-    next_runs = {}
-    for fp_time in cfg.get("full_pipeline_times", []):
-        if fp_time > time_str:
-            next_runs["full_pipeline"] = f"Today {fp_time}"
-            break
-    if "full_pipeline" not in next_runs and cfg.get("full_pipeline_times"):
-        next_runs["full_pipeline"] = f"Tomorrow {cfg['full_pipeline_times'][0]}"
-
-    for em_time in cfg.get("extra_markets_times", []):
-        if em_time > time_str:
-            next_runs["extra_markets"] = f"Today {em_time}"
-            break
-    if "extra_markets" not in next_runs and cfg.get("extra_markets_times"):
-        next_runs["extra_markets"] = f"Tomorrow {cfg['extra_markets_times'][0]}"
-
+    """The launchd jobs, the automations that ride inside them and the match clock."""
     # ── Real launchd jobs status ──
     launchd_jobs = []
     try:
@@ -6590,43 +6389,15 @@ def api_scheduler_status():
         clock_error = f"{type(e).__name__}: {e}"
 
     return jsonify({
-        "active": _scheduler_active,
-        "config": _scheduler_config,
-        "next_runs": next_runs,
         "launchd_jobs": launchd_jobs,
         "automations": _automation_registry(),
         "match_windows": match_windows[:20],
         "match_clock_error": clock_error,
         "match_clock_stages": stage_labels,
-        "log": _scheduler_log[-20:],
         "pipeline_running": _pipeline_running,
         "snapshot_running": _snapshot_running,
         **_live_status_fields(),
     })
-
-
-@app.route("/api/scheduler/config", methods=["POST"])
-def api_scheduler_config():
-    """Update scheduler configuration."""
-    data = flask_request.get_json(silent=True) or {}
-    cfg = _scheduler_config
-
-    if "snapshot_interval_min" in data:
-        cfg["snapshot_interval_min"] = max(5, min(120, int(data["snapshot_interval_min"])))
-    if "extra_markets_times" in data:
-        cfg["extra_markets_times"] = data["extra_markets_times"]
-    if "full_pipeline_times" in data:
-        cfg["full_pipeline_times"] = data["full_pipeline_times"]
-    if "results_interval_min" in data:
-        cfg["results_interval_min"] = max(10, min(120, int(data["results_interval_min"])))
-    if "matchday_live_poll_min" in data:
-        cfg["matchday_live_poll_min"] = max(1, min(30, int(data["matchday_live_poll_min"])))
-    if "auto_live_on_matchday" in data:
-        cfg["auto_live_on_matchday"] = bool(data["auto_live_on_matchday"])
-
-    _scheduler_add_log("config_update", json.dumps(data))
-    _save_scheduler_config()
-    return jsonify({"ok": True, "config": cfg})
 
 
 # ---------------------------------------------------------------------------
