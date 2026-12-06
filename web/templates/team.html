@@ -841,25 +841,25 @@
         <div class="hero__kpis">
           <div class="kpi">
             <div class="kpi__label">Points</div>
-            <div id="kpi-pts" class="kpi__value kpi__value--accent" data-target="0">0</div>
+            <div id="kpi-pts" class="kpi__value kpi__value--accent">—</div>
             <div id="kpi-pts-meta" class="kpi__delta">—</div>
             <div class="kpi__bar"><div id="kpi-pts-bar" class="kpi__bar-fill"></div></div>
           </div>
           <div class="kpi">
             <div class="kpi__label">Goal Diff</div>
-            <div id="kpi-gd" class="kpi__value" data-target="0">0</div>
+            <div id="kpi-gd" class="kpi__value">—</div>
             <div id="kpi-gd-meta" class="kpi__delta">—</div>
             <div class="kpi__bar"><div id="kpi-gd-bar" class="kpi__bar-fill"></div></div>
           </div>
           <div class="kpi">
             <div class="kpi__label">PPG · Last 5</div>
-            <div id="kpi-ppg" class="kpi__value" data-target="0">0.00</div>
+            <div id="kpi-ppg" class="kpi__value">—</div>
             <div id="kpi-ppg-meta" class="kpi__delta">—</div>
             <div class="kpi__bar"><div id="kpi-ppg-bar" class="kpi__bar-fill"></div></div>
           </div>
           <div class="kpi">
             <div class="kpi__label">xG · Last 10</div>
-            <div id="kpi-xg" class="kpi__value kpi__value--green" data-target="0">0.00</div>
+            <div id="kpi-xg" class="kpi__value kpi__value--green">—</div>
             <div id="kpi-xg-meta" class="kpi__delta">—</div>
             <div class="kpi__bar"><div id="kpi-xg-bar" class="kpi__bar-fill" style="background:linear-gradient(90deg,#34d399,#10b981);"></div></div>
           </div>
@@ -1479,6 +1479,9 @@ function countUp(elId, target, decimals, prefix) {
   const dur = 900;
   const start = performance.now();
   const fmt = (v) => (prefix || '') + (decimals ? v.toFixed(decimals) : Math.round(v).toString());
+  // A tab opened in the background gets no animation frame: the count stood
+  // at its first value (a 0 nobody measured) until the tab was looked at.
+  if (document.hidden) { el.textContent = fmt(t); return; }
   function tick(now) {
     const p = Math.min(1, (now - start) / dur);
     const eased = 1 - Math.pow(1 - p, 3);
