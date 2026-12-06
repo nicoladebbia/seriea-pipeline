@@ -778,7 +778,7 @@ def check_silent_failures() -> Dict:
             # naive-UTC to naive-UTC, and give a match its own day plus the
             # overnight ingest before calling it unresulted.
             m["match_date"] = pd.to_datetime(m["match_date"], errors="coerce", utc=True).dt.tz_localize(None)
-            now = pd.Timestamp(now_utc().replace(tzinfo=None)) - pd.Timedelta(hours=36)
+            now = pd.Timestamp(now_utc().replace(tzinfo=None)) - pd.Timedelta(36, unit="h")
             issues = []
             status = "OK"
             detail = {}

@@ -490,7 +490,7 @@ class LineupXGPredictor:
         df["is_starter"] = pd.to_numeric(df["is_starter"], errors="coerce").fillna(0.0)
         df["team"] = df["team"].map(normalize_team)
         # only clubs seen in the last year: a relegated side has no "recent" eleven
-        cutoff = df["date"].max() - pd.Timedelta(days=365)
+        cutoff = df["date"].max() - pd.Timedelta(365, unit="D")
         for team, rows in df[df["date"] >= cutoff].groupby("team"):
             dates = sorted(rows["date"].unique())[-self.XI_WINDOW:]
             recent = rows[rows["date"].isin(dates)]

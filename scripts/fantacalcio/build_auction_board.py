@@ -410,7 +410,7 @@ def apply_injuries(F: pd.DataFrame) -> pd.DataFrame:
             severe = any(k in str(r.injury_type).lower()
                          for k in ("cruciate", "achilles", "acl"))
             if severe:
-                ret = today + pd.Timedelta(days=180)
+                ret = today + pd.Timedelta(180, unit="D")
                 missed = min(max(float((ret - season_start).days) / 7.4, 0.0), 38.0)
                 F.loc[i, "proj_min"] = float(F.loc[i, "proj_min"]) * (38.0 - missed) / 38.0
                 F.loc[i, "inj_note"] = (f"{r.injury_type} — no return date given; severe "

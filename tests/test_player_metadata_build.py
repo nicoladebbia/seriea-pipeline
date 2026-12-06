@@ -141,7 +141,7 @@ def test_on_the_record_on_disk_the_players_of_the_latest_matches_have_bios():
         pytest.skip("no match record on disk")
     stats = pd.read_parquet(stats_path, columns=["player_id", "date"])
     days = pd.to_datetime(stats["date"], errors="coerce")
-    latest = stats[days >= days.max() - pd.Timedelta(days=30)]
+    latest = stats[days >= days.max() - pd.Timedelta(30, unit="D")]
     ids = {str(int(p)) for p in latest["player_id"].dropna()}
     assert len(ids) > 100
 

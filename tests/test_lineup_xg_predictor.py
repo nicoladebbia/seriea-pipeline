@@ -27,14 +27,14 @@ def _match_record(tmp_path: Path) -> Path:
     for season, start in zip(SEASONS, ("2024-09-01", "2025-09-01", "2026-09-01")):
         old = season == SEASONS[0]
         for i in range(8):
-            day = pd.Timestamp(start) + pd.Timedelta(days=7 * i)
+            day = pd.Timestamp(start) + pd.Timedelta(7 * i, unit="D")
             if i % 2 == 0:
                 rows.append((season, day, "Alfa", "Beta", 9.0 if old else 2.0, 9.0 if old else 1.0))
             else:
                 rows.append((season, day, "Beta", "Alfa", 9.0 if old else 1.2, 9.0 if old else 1.6))
         if old:
             for i in range(8):
-                day = pd.Timestamp(start) + pd.Timedelta(days=7 * i + 3)
+                day = pd.Timestamp(start) + pd.Timedelta(7 * i + 3, unit="D")
                 rows.append((season, day, "Gamma", "Beta", 1.0, 1.0))
     path = tmp_path / "matches.parquet"
     pd.DataFrame(rows, columns=["season", "match_date", "home_team", "away_team", "home_xg", "away_xg"]).to_parquet(
@@ -49,12 +49,12 @@ def _player_stats(tmp_path: Path) -> Path:
     rows = []
     current = [f"Alfa Player {i}" for i in range(11)]
     for i in range(6):
-        day = pd.Timestamp("2026-10-01") + pd.Timedelta(days=7 * i)
+        day = pd.Timestamp("2026-10-01") + pd.Timedelta(7 * i, unit="D")
         for name in current:
             rows.append((day, "Alfa", name, 90, 1, 0.15))
         rows.append((day, "Alfa", "Alfa Sub", 20, 0, 0.05))
     for i in range(30):
-        day = pd.Timestamp("2021-10-01") + pd.Timedelta(days=7 * i)
+        day = pd.Timestamp("2021-10-01") + pd.Timedelta(7 * i, unit="D")
         rows.append((day, "Alfa", "Old Striker", 90, 1, 1.2))
     path = tmp_path / "player_match_stats.parquet"
     pd.DataFrame(rows, columns=["date", "team", "player_name", "minutes", "is_starter", "xg"]).to_parquet(path)

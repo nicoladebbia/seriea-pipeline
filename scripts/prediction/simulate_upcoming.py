@@ -117,7 +117,7 @@ def _lineup_fallback(team: str, profiles: PlayerProfileStore, raw_stats: pd.Data
                 & (df["is_starter"] == True)]  # noqa: E712
     if len(recent) == 0:
         return []
-    window = recent[recent["date"] >= before_date - pd.Timedelta(days=max_lookback_days)]
+    window = recent[recent["date"] >= before_date - pd.Timedelta(max_lookback_days, unit="D")]
     if len(window) == 0:
         window = recent
     by_player = window.groupby("player_id", observed=True)["minutes"].sum()

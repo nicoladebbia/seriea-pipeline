@@ -751,7 +751,7 @@ def test_a_match_dated_today_is_not_an_unresulted_past_match(monkeypatch, tmp_pa
     pd.DataFrame(
         {
             "league": ["serie_a", "serie_a", "serie_a"],
-            "match_date": [today, today - pd.Timedelta(days=1), today - pd.Timedelta(days=3)],
+            "match_date": [today, today - pd.Timedelta(1, unit="D"), today - pd.Timedelta(3, unit="D")],
             "home_score": [None, None, None],
         }
     ).to_parquet(parsed / "matches.parquet")

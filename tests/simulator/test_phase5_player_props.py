@@ -32,7 +32,7 @@ def _fake_player_match_stats(n_players: int = 20, n_matches: int = 15, seed: int
         pos = positions[pid - 1]
         shot_rate = {"F": 2.5, "W": 1.5, "M": 0.8, "D": 0.3, "G": 0.0}[pos]
         for m in range(n_matches):
-            date = pd.Timestamp("2024-01-01") + pd.Timedelta(days=7 * m)
+            date = pd.Timestamp("2024-01-01") + pd.Timedelta(7 * m, unit="D")
             mins = int(rng.integers(60, 95))
             total_shots = rng.poisson(shot_rate)
             sot = rng.binomial(total_shots, 0.35) if total_shots > 0 else 0

@@ -33,7 +33,7 @@ def _record() -> pd.DataFrame:
         order = teams[round_no % 4:] + teams[:round_no % 4]
         for home, away in ((order[0], order[1]), (order[2], order[3])):
             rows.append(_match(day, home, away, shapes[home], shapes[away], int(rng.integers(0, 4)), int(rng.integers(0, 3))))
-        day += pd.Timedelta(days=7)
+        day += pd.Timedelta(7, unit="D")
     return pd.DataFrame(rows)
 
 
