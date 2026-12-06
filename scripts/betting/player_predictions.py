@@ -45,6 +45,7 @@ Output contract (``predict_match_players``):
 import json
 import logging
 import math
+import pickle
 import weakref
 from datetime import UTC, datetime
 from pathlib import Path
@@ -635,6 +636,72 @@ def _mix_start_sub(start: dict, sub: dict, s: float) -> dict:
     return out
 
 
+# A priced match, kept while nothing it was priced from has changed. A page
+# asks for the same fixtures at every load (/api/projections: twelve matches,
+# about a thousand player-role rows, 1.3 s a request before this). The answer
+# is a function of the frame, the base rates, the calibration maps, the
+# league's timing shares, the two line-ups and ``as_of``, and of nothing else:
+# no clock and no file is read on the way. The frame is held by identity (a
+# new frame, which is what a new player table becomes, empties the memo), and
+# so are the three tables: an entry priced from other ones is not handed
+# back. A line-up entry is keyed by every field the pricing reads. What comes
+# back is a fresh copy each time: a caller writes its grades onto the rows.
+_MATCH_MEMO: dict = {"frame": None, "rows": {}}
+_MATCH_MEMO_MAX = 64
+_LINEUP_FIELDS = ("player_id", "position", "lineup", "xi_status", "start_pct")
+
+
+def _memo_value(v):
+    """A line-up field as part of a key: a NaN is never equal to itself and
+    would make every lookup a miss."""
+    if isinstance(v, float) and v != v:
+        return None
+    return v.item() if isinstance(v, np.generic) else v
+
+
+def _match_memo_key(home_team: str, away_team: str, home_lineup: list[dict], away_lineup: list[dict],
+                    as_of) -> tuple | None:
+    def side(lineup):
+        return tuple(
+            (pl.get("player_name") or pl.get("name", ""), bool(pl.get("is_starter", True)),
+             *(_memo_value(pl.get(f)) for f in _LINEUP_FIELDS))
+            for pl in lineup)
+    try:
+        key = (home_team, away_team, side(home_lineup), side(away_lineup),
+               None if as_of is None else pd.Timestamp(as_of))
+        hash(key)
+    except (TypeError, ValueError):
+        return None      # a line-up nobody can key is priced every time
+    return key
+
+
+def _match_memo_rows(pms: pd.DataFrame) -> dict:
+    held = _MATCH_MEMO["frame"]
+    if held is None or held() is not pms:
+        _MATCH_MEMO["rows"] = {}
+        _MATCH_MEMO["frame"] = weakref.ref(pms)
+    return _MATCH_MEMO["rows"]
+
+
+def _match_memo_get(pms: pd.DataFrame, key: tuple | None, priced_from: tuple) -> dict | None:
+    if key is None:
+        return None
+    entry = _match_memo_rows(pms).get(key)
+    if entry is None or any(a is not b for a, b in zip(entry["priced_from"], priced_from, strict=True)):
+        return None
+    return pickle.loads(entry["priced"])  # noqa: S301 - our own bytes, written by this process
+
+
+def _match_memo_put(pms: pd.DataFrame, key: tuple | None, priced_from: tuple, priced: dict) -> None:
+    if key is None:
+        return
+    rows = _match_memo_rows(pms)
+    rows.pop(key, None)
+    while len(rows) >= _MATCH_MEMO_MAX:
+        rows.pop(next(iter(rows)))
+    rows[key] = {"priced_from": priced_from, "priced": pickle.dumps(priced)}
+
+
 def predict_match_players(
     home_team: str,
     away_team: str,
@@ -662,6 +729,11 @@ def predict_match_players(
         if base_rates is None:
             base_rates = compute_position_base_rates(pms)
         calib = _get_floor_calibration(pms)
+    memo_key = _match_memo_key(home_team, away_team, home_lineup, away_lineup, as_of)
+    priced_from = (base_rates, calib, _get_half_shares())
+    kept = _match_memo_get(pms, memo_key, priced_from)
+    if kept is not None:
+        return kept
 
     def _side(lineup, team, opponent, is_home):
         out = []
@@ -714,12 +786,14 @@ def predict_match_players(
                     pl["markets"][k]["contribution_pct"] = share
         return out
 
-    return {
+    priced = {
         "home_team": home_team,
         "away_team": away_team,
         "home_players": _side(home_lineup, home_team, away_team, True),
         "away_players": _side(away_lineup, away_team, home_team, False),
     }
+    _match_memo_put(pms, memo_key, priced_from, priced)
+    return priced
 
 
 # =============================================================================

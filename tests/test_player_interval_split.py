@@ -100,3 +100,94 @@ def test_a_match_the_shot_table_does_not_cover_is_not_a_match_without_shots(tmp_
                              min_test_rows=1)
     # the forward's train rate is his one covered match (he shot in its first half): 1.0, not 0.5
     assert res["per_half"]["shots_o05:1h"]["brier_position"] == 0.0
+
+
+def _priced_inputs():
+    import pandas as pd
+
+    # twelve full matches each: A has three of everything a match, B one
+    pms = pd.DataFrame({
+        "player_id": [1] * 12 + [2] * 12, "player_name": ["A"] * 12 + ["B"] * 12, "team": ["T"] * 24,
+        "opponent": ["U"] * 24, "date": pd.date_range("2025-01-01", periods=12).tolist() * 2,
+        "minutes": [90.0] * 24, "is_starter": [True] * 24, "position": ["F"] * 24,
+        **{c: ([3.0] * 12 + [1.0] * 12) for c in pp._RATE_COLS},
+    })
+    base_rates = {role: {k: {"F": 0.3, "_overall": 0.3} for k in pp.TARGETS} for role in (pp.STARTER, pp.SUB)}
+    lineup = [{"player_name": "A", "player_id": 1, "position": "F", "is_starter": True,
+               "lineup": "predicted", "start_pct": 80.0},
+              {"player_name": "B", "player_id": 2, "position": "F", "is_starter": False,
+               "lineup": "predicted", "start_pct": 30.0},
+              {"player_name": "C", "player_id": 3, "position": float("nan"), "is_starter": True}]
+    return pms, base_rates, lineup
+
+
+def test_a_match_is_priced_again_only_when_something_it_is_priced_from_changed(monkeypatch):
+    """/api/projections priced every fixture's every player at each page load
+    (twelve matches, 1.3 s). A priced match is kept while the frame, the base
+    rates, the calibration maps, the timing shares, the line-ups and ``as_of``
+    are the ones it was priced from; each of them, changed, prices it again.
+    A caller gets a copy of its own: the page writes its grades onto the rows."""
+    import copy
+    import json
+
+    import pandas as pd
+
+    maps: dict = {}
+    monkeypatch.setattr(pp, "_get_floor_calibration", lambda pms: maps)
+    pms, base_rates, lineup = _priced_inputs()
+    calls: list = []
+    real = pp.predict_player_markets
+
+    def counted(*args, **kwargs):
+        calls.append(kwargs.get("player_name"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(pp, "predict_player_markets", counted)
+    # a played match's own tables (the frame's rows before its day), as the engine keeps them
+    before_the_day = (copy.deepcopy(base_rates), {})
+    monkeypatch.setattr(pp, "_engine_as_of", lambda pms, as_of: before_the_day)
+
+    def price(frame=pms, rates=base_rates, sheet=lineup, as_of=None):
+        before = len(calls)
+        out = pp.predict_match_players("T", "U", sheet, [], pms=frame, base_rates=rates, as_of=as_of)
+        return out, len(calls) - before
+
+    def written(priced: dict) -> str:
+        """C's position is a NaN, which is not equal to its own copy."""
+        return json.dumps(priced, sort_keys=True)
+
+    first, n = price()
+    assert n == 5, "A and B in both roles (a predicted man is a mixture), C once"
+    as_priced = written(first)
+    again, n = price()
+    assert n == 0 and written(again) == as_priced and again is not first
+    # the NaN position of C is the same line-up, not a new one at every call
+    assert price(sheet=copy.deepcopy(lineup))[1] == 0
+
+    # what a caller does to its copy stays with the caller
+    first["home_players"][0]["markets"]["shots_o05"]["prob"] = -1.0
+    first["home_players"].clear()
+    third, n = price()
+    assert n == 0 and written(third) == as_priced
+
+    # each thing the price is made from, changed, is a new price
+    moved = copy.deepcopy(lineup)
+    moved[0]["start_pct"] = 55.0
+    assert price(sheet=moved)[1] == 5
+    benched = copy.deepcopy(lineup)
+    benched[2]["is_starter"] = False
+    assert price(sheet=benched)[1] == 5
+    assert price(rates=copy.deepcopy(base_rates))[1] == 5, "other base rates"
+    assert price(as_of=pd.Timestamp("2025-01-08"))[1] == 5, "priced as before a day"
+    assert price(as_of=pd.Timestamp("2025-01-08"))[1] == 0
+    assert price(as_of=pd.Timestamp("2025-01-09"))[1] == 5, "another day"
+    assert price()[1] == 5, "the entry was priced from other base rates since"
+    assert price()[1] == 0
+    maps = {pp.STARTER: {}, pp.SUB: {}}
+    assert price()[1] == 5, "other calibration maps"
+    monkeypatch.setattr(pp, "_HALF_SHARE_CACHE", dict(pp._HALF_SHARE_CACHE))
+    assert price()[1] == 5, "other timing shares"
+    assert price()[1] == 0
+    # a new frame (what a new player table becomes) keeps nothing of the old one
+    assert price(frame=pms.copy())[1] == 5
+    assert price()[1] == 5
