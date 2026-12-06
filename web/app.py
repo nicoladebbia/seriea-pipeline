@@ -318,53 +318,6 @@ def _read_parquet_cached(path, columns=None):
         log.warning("Failed to read parquet %s: %s", path, e)
         return pd.DataFrame()
 
-# Book names that mean "these prices were made up". A comparison_odds.json
-# carrying one of these must never reach a betting page: it presents edges as
-# real money opportunities, and fabricated prices produce fabricated edges that
-# are indistinguishable from genuine ones on screen.
-#
-# This existed as a real hazard, not a hypothetical: an untracked
-# comparison_odds.json holding invented prices (1.95 / 3.5 / 4.2, book="sample")
-# sat in data/upcoming/ feeding the page. It has since been removed by hand, and
-# the standing advice was "remember to delete it before reactivation" — which is
-# the same class of instruction as the hardcoded seasons fixed today. A guard
-# makes the trap impossible to recreate; a reminder does not.
-_FABRICATED_BOOKS = {
-    "sample", "test", "fake", "demo", "example", "mock", "dummy",
-    "placeholder", "synthetic", "manual",
-}
-
-
-def _load_comparison_odds() -> tuple[str, dict]:
-    """Return (book_name, odds_by_match), refusing fabricated or unattributed odds.
-
-    The real writer (scripts/betting/betfair_to_comparison.py) always stamps
-    book="Betfair", so both rejections below are safe: nothing legitimate is
-    anonymous, and nothing legitimate is called "sample".
-    """
-    raw = _load_json(UPCOMING_DIR / "comparison_odds.json", {})
-    if not isinstance(raw, dict):
-        return "", {}
-    book = raw.get("book", "") or ""
-    odds = raw.get("odds", {}) or {}
-    if not odds:
-        return book, {}
-    if book.strip().lower() in _FABRICATED_BOOKS:
-        log.error(
-            "REFUSING comparison_odds.json: book=%r is a fabricated-odds marker. "
-            "Value bets computed from invented prices are indistinguishable from "
-            "real ones on screen. Delete the file or write real odds.", book,
-        )
-        return "", {}
-    if not book.strip():
-        log.error(
-            "REFUSING comparison_odds.json: no `book` field, so the prices have "
-            "no provenance. The Betfair writer always stamps one.",
-        )
-        return "", {}
-    return book, odds
-
-
 def _mtime_iso(path: Path) -> str:
     """File mtime as ISO string, '' if missing — freshness fallback for JSON
     artifacts whose generated_at stamp was lost by an intermediate rewrite."""
@@ -1678,7 +1631,6 @@ def track_record_page():
     return resp
 
 
-_COMPARATIVE_CACHE: dict = {"df": None, "mtime": 0.0, "base_rates": None}
 # Player floor engine helpers live with the engine (scripts/betting/
 # player_predictions.py) since 2026-09-05 so the pick engine can price XIs
 # without importing web.app; the underscore names are kept for the routes.
@@ -1721,6 +1673,11 @@ def _attach_player_floors(proj_by_match: dict) -> None:
     lp_matches = lineups.get("matches", {}) if isinstance(lineups, dict) else {}
 
     from scripts.betting.player_predictions import TARGETS as _FLOOR_TARGETS
+    from web.match_markets import _player_tier
+
+    # What each market is worth in each role: the engine's own walk-forward
+    # file, read here as the match page reads it (no file, no tier above C).
+    floors_gate = (_load_json(DATA_DIR / "models" / "player_floors" / "backtest.json", {}) or {}).get("gate") or {}
     # Only grade HIT/MISS above this confidence — a 17% goal call that doesn't
     # hit is the model being RIGHT, not a miss (advisor). Below threshold we
     # show the neutral outcome (occurred / didn't), never a red ❌.
@@ -1809,8 +1766,8 @@ def _attach_player_floors(proj_by_match: dict) -> None:
                 for k in _FLOOR_DISPLAY_MARKETS:
                     if k not in mk:
                         continue
-                    cell = {"label": mk[k]["label"], "prob": mk[k]["prob"],
-                            "calibrated": mk[k].get("calibrated", False)}
+                    tier, skill = _player_tier(k, mk[k], pl.get("role"), floors_gate)
+                    cell = {"label": mk[k]["label"], "prob": mk[k]["prob"], "tier": tier, "skill": skill}
                     g = _grade(nm, k, mk[k]["prob"]) if is_past else None
                     if g:
                         cell.update(g)
@@ -1824,7 +1781,9 @@ def _attach_player_floors(proj_by_match: dict) -> None:
                     "position": pl["position"],
                     "proj_minutes": pl["proj_minutes"],
                     "prior_matches": pl.get("prior_matches", 0),
+                    "role": pl.get("role"),
                     "headline": {"label": best["label"], "prob": best["prob"],
+                                 "tier": (markets.get(best_key) or {}).get("tier"),
                                  **({"hit": hg["hit"], "actual": hg["actual"]} if hg else {})},
                     "markets": markets,
                 })
@@ -1838,95 +1797,59 @@ def _attach_player_floors(proj_by_match: dict) -> None:
             "away": _trim(result.get("away_players", [])),
             "lineup_source": src,
             "is_past": is_past,
-            "note": (f"Leak-free predictions vs ACTUAL result · {src}. "
-                     "HIT/MISS only on ≥55% calls (a 17% call not hitting is correct, not a miss)."
+            "note": (f"Priced on what the record held before the match · {src}. "
+                     "HIT / MISS only on calls of 55% or more (a 17% call that does not land is not a miss)."
                      if is_past else
-                     f"Each player's own rate over his earlier matches · {src}. Display only."),
+                     f"Each player's own rate over his earlier matches, given his role · {src}. Display only."),
         }
 
 
-def _comparative_matches_df():
-    """Cached read of matches.parquet for comparative markets (re-reads if file changes)."""
-    import pandas as pd
-    path = DATA_DIR / "parsed" / "matches.parquet"
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        return None
-    if _COMPARATIVE_CACHE["df"] is None or _COMPARATIVE_CACHE["mtime"] != mtime:
-        cols = ["match_date", "home_team", "away_team", "referee",
-                "home_score", "away_score",
-                "home_corners", "away_corners", "home_fouls", "away_fouls",
-                "home_yellow_cards", "away_yellow_cards",
-                "home_shots_total", "away_shots_total",
-                "home_shots_on_target_count", "away_shots_on_target_count"]
-        # read only columns that exist (tolerant of schema changes)
-        import pyarrow.parquet as _pq
-        present = set(_pq.ParquetFile(path).schema.names)
-        df = pd.read_parquet(path, columns=[c for c in cols if c in present])
-        _COMPARATIVE_CACHE["df"] = df
-        _COMPARATIVE_CACHE["mtime"] = mtime
-        _COMPARATIVE_CACHE["base_rates"] = None  # derived — recompute on demand
-    return _COMPARATIVE_CACHE["df"]
+_COMPARATIVE_CACHE: dict = {"mtime": 0.0, "matches": None, "states": {}}
 
 
-def _comparative_base_rates(matches_df):
-    """Cached who-makes-more base rates, keyed on the same matches.parquet mtime.
+def _played_matches():
+    """The played matches of the record (scripts.prediction.comparative_markets
+    .load_matches), read once per version of the file. Raises what that reader
+    raises when the table cannot be used."""
+    from scripts.prediction import comparative_markets as cm
 
-    compute_base_rates is a pure function of the frame (dropna + two boolean
-    means per stat) but cost 492 ms measured, which was two thirds of the whole
-    /api/projections response — and it ran on EVERY request while only the frame
-    it consumes was cached. Invalidated in _comparative_matches_df above, so it
-    still "self-updates as data grows" exactly as its docstring promises: when
-    matches.parquet moves, this is dropped with the frame.
+    mtime = cm.MATCHES_PATH.stat().st_mtime
+    if _COMPARATIVE_CACHE["matches"] is None or _COMPARATIVE_CACHE["mtime"] != mtime:
+        _COMPARATIVE_CACHE.update(mtime=mtime, matches=cm.load_matches(), states={})
+    return _COMPARATIVE_CACHE["matches"]
+
+
+def _comparative_rows(home: str, away: str, day) -> list:
+    """Who makes more corners / fouls / shots on target in this match: the
+    rows of scripts.prediction.comparative_markets for the stats whose
+    walk-forward gate passed, priced on the matches dated BEFORE the match's
+    day. [] with no gate file, no passed stat or a record that cannot be read.
+
+    The record "as it stood before day D" is built once per day asked for (a
+    slate is two or three days) and dropped when the match table changes.
     """
-    if _COMPARATIVE_CACHE["base_rates"] is None:
-        from scripts.prediction.comparative_markets import compute_base_rates
-        _COMPARATIVE_CACHE["base_rates"] = compute_base_rates(matches_df)
-    return _COMPARATIVE_CACHE["base_rates"]
+    from scripts.prediction import comparative_markets as cm
 
-
-def _grade_pick(pick: dict, actual: dict) -> bool | None:
-    """Did a pick hit, given the actual result? None if not gradable."""
-    key = pick.get("key", "")
-    sel = (pick.get("pick") or "").lower()
-    res = actual["result"]
-    if key == "1x2_home":
-        return res == "home"
-    if key == "1x2_away":
-        return res == "away"
-    if key == "1x2_draw":
-        return res == "draw"
-    if key == "double_chance":
-        if "1x" in sel or "or draw" in sel:
-            return res in ("home", "draw")
-        if "x2" in sel:
-            return res in ("draw", "away")
-        if "12" in sel:
-            return res in ("home", "away")
-    if key == "ou_2.5":
-        return (actual["total_goals"] > 2.5) if "over" in sel else (actual["total_goals"] < 2.5)
-    if key == "btts":
-        return actual["btts"] if ("goal" in sel or "yes" in sel) else not actual["btts"]
-    if key.startswith("ref_cards"):
-        ln = float(key.split("_o")[-1])
-        return (actual["total_cards"] > ln) if "over" in sel else (actual["total_cards"] < ln)
-    if key.startswith("ref_fouls"):
-        ln = float(key.split("_o")[-1])
-        return (actual["total_fouls"] > ln) if "over" in sel else (actual["total_fouls"] < ln)
-    if key == "corners_more":
-        # graded only if we have corner data on the actual row (handled by caller)
-        return None
-    return None
+    gate = cm.read_gate()
+    if not day or not any((g or {}).get("passed") for g in gate.values()):
+        return []      # a fixture nobody can date has no "before", and nothing unmeasured is shown
+    try:
+        matches = _played_matches()
+        key = str(day)[:10]
+        if key not in _COMPARATIVE_CACHE["states"]:
+            _COMPARATIVE_CACHE["states"][key] = cm.state_before(matches, key)
+        return cm.served_rows(home, away, key, state=_COMPARATIVE_CACHE["states"][key], gate=gate)
+    except (OSError, ValueError, cm.ComparativeRecordUnusable) as e:
+        log.warning("who-makes-more rows not served for %s v %s: %s", home, away, e)
+        return []
 
 
 def _build_score_range_projection(pred: dict) -> dict | None:
-    """Derive the full score-range market family for one match from its xG.
-
-    Everything here rides the existing calibrated goal/xG Poisson model — the
-    only inputs are home_xg / away_xg (already in predictions.json) plus the
-    1X2 probabilities. No new model; we read a model that works. All math lives
-    in scripts.betting.extended_markets (tested), this just wires it per-match.
+    """The score-range markets of one match: the Poisson of the xG models' two
+    numbers (scripts.betting.extended_markets), as computed. Double chance is
+    the served 1X2 restated. No Poisson row has a measured skill over the base
+    rate (both teams to score was scored level with it, the rest not at all);
+    the page says so on each card.
     """
     from scripts.betting import extended_markets as em
 
@@ -1949,19 +1872,7 @@ def _build_score_range_projection(pred: dict) -> dict | None:
         "draw": probs.get("draw", probs.get("D", 0.0)),
         "away": probs.get("away", probs.get("A", 0.0)),
     }
-
-    # BTTS (Goal/No Goal) — Poisson: P(both score) = (1-P(home=0))*(1-P(away=0)).
-    # Independence is the standard approximation; the rho-correlated matrix is
-    # used for score-grid markets above where it matters more.
-    import math as _math
-    btts_yes = (1 - _math.exp(-hxg)) * (1 - _math.exp(-axg))
-    btts_yes = max(0.0, min(1.0, btts_yes))
-    btts = {
-        "yes": {"prob": round(btts_yes, 4),
-                "fair_odds": round(1 / btts_yes, 2) if btts_yes > 0.001 else 99},
-        "no": {"prob": round(1 - btts_yes, 4),
-               "fair_odds": round(1 / (1 - btts_yes), 2) if (1 - btts_yes) > 0.001 else 99},
-    }
+    btts = em.compute_btts(hxg, axg)
 
     return {
         "match": pred.get("match"),
@@ -1992,7 +1903,6 @@ def _build_score_range_projection(pred: dict) -> dict | None:
         "team_odd_even": em.compute_team_odd_even(hxg, axg),
         "ribaltone": em.compute_ribaltone(hxg, axg),
         "combos": em.compute_combos(hxg, axg),
-        "team_win_to_nil": em.compute_team_win_to_nil(hxg, axg),
         "half_goals": em.compute_half_goals_ou(hxg, axg),
     }
 
@@ -2279,12 +2189,26 @@ def _played_result_row(matches, home, away, fixture_date):
 
 @app.route("/api/projections")
 def api_projections():
-    """Score-range projection family for every upcoming match.
+    """Every upcoming match with the numbers the system holds for it. Display
+    only: nothing here is a bet, a recommendation or an edge.
 
-    Display-only insight (NOT betting) — derived from the calibrated goal model.
-    Betting on these markets is gated on the Betfair odds layer + per-market
-    validation (see .plans/prop-projection-product-plan.md). These are honest
-    model probabilities, not edges.
+    - ``probabilities``: the served 1X2, exactly as predictions.json holds it.
+    - the score-range families: the Poisson of the xG models' two numbers
+      (scripts.betting.extended_markets), as computed; no measured skill of
+      their own.
+    - ``goal_process``, ``player_floors``, ``comparative``: rows whose tier is
+      read from each engine's own walk-forward file at request time.
+
+    Until 2026-12-06 four more things were laid over this payload, none of
+    them scored on what the page shows: isotonic maps fitted on the frame's
+    strength-based Poisson and applied to the served 1X2 and to the xG models'
+    Poisson (Milan v Parma read 76 / 19 / 11, summing to 106, beside the
+    served 84 / 9 / 7; on the xG models' 1,656 out-of-fold matches the maps
+    made six of eight markets worse, team totals at z +5.4); a "best bet" and
+    a "best combo" per match ranked by probability minus a typed base rate
+    from a table of June "trust" verdicts; a "missed opportunities" grading of
+    those picks; and a second odds-comparison engine with its own Kelly for a
+    Betfair file no credentials have written since September.
     """
     predictions_raw = _load_json(UPCOMING_DIR / "predictions.json")
     if isinstance(predictions_raw, dict):
@@ -2300,47 +2224,13 @@ def api_projections():
         if proj is not None:
             projections.append(proj)
 
-    # Attach comparative team-stat markets (who makes more corners/fouls/cards).
-    # Opponent-adjusted; fouls has real signal, corners/cards fall back to base rate.
-    try:
-        from scripts.prediction.comparative_markets import (
-            compute_expected_counts, all_comparative_markets,
-            total_cards_over_under, ref_card_avg, team_card_rate,
-            total_fouls_over_under, ref_stat_avg, team_stat_rate)
-        _matches = _comparative_matches_df()   # cached read (see helper)
-        _base_rates = _comparative_base_rates(_matches) if _matches is not None else {}
-        # predictions.json carries the assigned referee per match
-        ref_by_match = {p.get("match"): p.get("referee")
-                        for p in (preds if isinstance(preds, list) else [])}
-        if _matches is not None:
-            for proj in projections:
-                exp = compute_expected_counts(proj.get("home_team"), proj.get("away_team"), _matches)
-                if exp:
-                    proj["comparative"] = all_comparative_markets(exp, base_rates=_base_rates)
-                # referee-aware total-cards O/U (the validated signal market)
-                ref = ref_by_match.get(proj.get("match"))
-                ra = ref_card_avg(ref, _matches) if ref else None
-                hcr = team_card_rate(proj.get("home_team"), _matches)
-                acr = team_card_rate(proj.get("away_team"), _matches)
-                tc = total_cards_over_under(ra, hcr, acr)
-                if tc:
-                    tc["referee"] = ref
-                    proj["total_cards"] = tc
-                # referee-aware total-fouls O/U (second validated signal market)
-                rfa = ref_stat_avg(ref, _matches, "fouls") if ref else None
-                hfr = team_stat_rate(proj.get("home_team"), _matches, "fouls")
-                afr = team_stat_rate(proj.get("away_team"), _matches, "fouls")
-                tf = total_fouls_over_under(rfa, hfr, afr)
-                if tf:
-                    tf["referee"] = ref
-                    proj["total_fouls"] = tf
-                # shot markets (1X2 tiri + U/O shots / shots-on-target) — display
-                from scripts.prediction.comparative_markets import shot_markets
-                sm = shot_markets(proj.get("home_team"), proj.get("away_team"), _matches)
-                if sm:
-                    proj["shots"] = sm
-    except Exception as e:
-        log.warning("comparative markets skipped: %s", e)
+    # Who makes more corners / fouls / shots on target: only the stats whose
+    # walk-forward gate passed (data/models/comparative/backtest.json), each
+    # priced on the matches dated before the fixture's day.
+    for proj in projections:
+        rows = _comparative_rows(proj.get("home_team"), proj.get("away_team"), proj.get("date"))
+        if rows:
+            proj["comparative"] = rows
 
     # Goal-process simulator rows (Vince o quasi, Tempi, Minuti, 5.5/6.5) with
     # tiers read from data/models/goal_process/backtest.json. Where the simulator
@@ -2373,172 +2263,23 @@ def api_projections():
     except Exception as e:
         log.warning("player floors skipped: %s", e)
 
-    # Calibrate the overclaiming markets so the displayed % = real hit rate
-    # (live isotonic maps from 2017+ history; away-win/O-U overclaim otherwise).
+    # The final score of a fixture already played (the header shows it; the
+    # player rows are graded by _attach_player_floors, each against its own
+    # count). The fixture's own match, by date: never the last meeting.
     try:
-        from scripts.prediction.market_calibration import calibrate
-        _mp = str(DATA_DIR / "features" / "features_serie_a.parquet")
+        _played = _played_matches()
         for proj in projections:
-            pr = proj.get("probabilities") or {}
-            for side, key in (("home", "1x2_home"), ("draw", "1x2_draw"), ("away", "1x2_away")):
-                if pr.get(side) is not None:
-                    pr[side] = calibrate(key, pr[side], _mp)
-            b = proj.get("btts") or {}
-            if b.get("yes", {}).get("prob") is not None:
-                cy = calibrate("btts", b["yes"]["prob"], _mp)
-                b["yes"]["prob"] = cy
-                if "no" in b:
-                    b["no"]["prob"] = round(1 - cy, 4)
-            # double chance — backtest showed ECE 0.075 (miscalibrated); calibrate each leg
-            dc = proj.get("double_chance") or {}
-            for leg, key in (("1X", "dc_1x"), ("X2", "dc_x2"), ("12", "dc_12")):
-                cell = dc.get(leg)
-                if isinstance(cell, dict) and cell.get("prob") is not None:
-                    cp = calibrate(key, cell["prob"], _mp)
-                    cell["prob"] = round(cp, 4)
-                    cell["fair_odds"] = round(1.0 / max(cp, 0.01), 2)
-            # team totals over-lines — ECE sweep found 0.066-0.073, held-out validated
-            tt = proj.get("team_totals") or {}
-            for side in ("home", "away"):
-                for line, key in (("over_1.5", f"tt_{side}_o1.5"), ("over_2.5", f"tt_{side}_o2.5")):
-                    cell = (tt.get(side) or {}).get(line)
-                    if isinstance(cell, dict) and cell.get("prob") is not None:
-                        cp = calibrate(key, cell["prob"], _mp)
-                        cell["prob"] = round(cp, 4)
-                        cell["fair_odds"] = round(1.0 / max(cp, 0.01), 2)
-                        # keep under = 1 - over coherent
-                        u = (tt.get(side) or {}).get(line.replace("over", "under"))
-                        if isinstance(u, dict):
-                            u["prob"] = round(1 - cp, 4)
-                            u["fair_odds"] = round(1.0 / max(1 - cp, 0.01), 2)
-            # multigol 2-3 — calibrated (held-out ECE 0.040 -> 0.006)
-            for cell in (proj.get("multi_goal") or []):
-                if isinstance(cell, dict) and cell.get("range") == "2-3" and cell.get("prob") is not None:
-                    cp = calibrate("multigol_2_3", cell["prob"], _mp)
-                    cell["prob"] = round(cp, 4)
-                    cell["fair_odds"] = round(1.0 / max(cp, 0.01), 2)
-            # european handicap — home outcome at +1/+2 was miscalibrated (held-out
-            # 0.075 -> 0.034); calibrate the home leg + keep draw/away renormalized.
-            eh = proj.get("european_handicap") or {}
-            for lk, key in (("home_+1", "eh_home_+1"), ("home_+2", "eh_home_+2")):
-                line = eh.get(lk)
-                if isinstance(line, dict) and (line.get("home") or {}).get("prob") is not None:
-                    cp = calibrate(key, line["home"]["prob"], _mp)
-                    old = line["home"]["prob"]
-                    line["home"]["prob"] = round(cp, 4)
-                    line["home"]["fair_odds"] = round(1.0 / max(cp, 0.01), 2)
-                    # renormalize draw/away to keep the 3 outcomes summing to 1
-                    rem = max(0.0, 1.0 - cp)
-                    dr, aw = line.get("draw") or {}, line.get("away") or {}
-                    base = (dr.get("prob", 0) + aw.get("prob", 0)) or 1.0
-                    for cell in (dr, aw):
-                        if cell.get("prob") is not None:
-                            cell["prob"] = round(rem * cell["prob"] / base, 4)
-                            cell["fair_odds"] = round(1.0 / max(cell["prob"], 0.01), 2)
-            proj["calibrated"] = True
-    except Exception as e:
-        log.warning("calibration skipped: %s", e)
-
-    # Best-bets: per match, the strongest plays from backtest-trusted markets only.
-    try:
-        from scripts.prediction.best_bets import rank_bets
-        for proj in projections:
-            proj["best_bets"] = rank_bets(
-                proj, proj.get("comparative"),
-                proj.get("total_cards"), proj.get("total_fouls"))
-    except Exception as e:
-        log.warning("best-bets skipped: %s", e)
-
-    # Results grading: for COMPLETED matches, attach the actual result and grade
-    # whether the ⭐ best-bet hit. Lets the user see if the predictions came true.
-    try:
-        import pandas as pd
-        _m = _comparative_matches_df()
-        if _m is not None and "home_score" in _m.columns:
-            for proj in projections:
-                row = _played_result_row(
-                    _m, proj.get("home_team"), proj.get("away_team"), proj.get("date")
-                )
-                if row is None:
-                    continue
-                r = row.iloc[0]
-                hs, as_ = int(r["home_score"]), int(r["away_score"])
-                actual = {
-                    "score": f"{hs}-{as_}",
-                    "result": "home" if hs > as_ else ("away" if as_ > hs else "draw"),
-                    "total_goals": hs + as_,
-                    "total_cards": int((r.get("home_yellow_cards") or 0) + (r.get("away_yellow_cards") or 0)),
-                    "total_fouls": int((r.get("home_fouls") or 0) + (r.get("away_fouls") or 0)),
-                    "btts": hs > 0 and as_ > 0,
-                }
-                # add corners to actual for grading the corners-more market
-                actual["home_corners"] = int(r.get("home_corners") or 0)
-                actual["away_corners"] = int(r.get("away_corners") or 0)
-                proj["actual"] = actual
-
-                # grade EVERY ranked candidate (all markets the engine considered)
-                ranked = (proj.get("best_bets") or {}).get("all_ranked", [])
-                graded = []
-                for c in ranked:
-                    hit = _grade_pick(c, actual)
-                    if c.get("key") == "corners_more" and actual.get("home_corners") is not None:
-                        hc, ac = actual["home_corners"], actual["away_corners"]
-                        sel = (c.get("pick") or "")
-                        if "+" in sel and proj.get("home_team", "") in sel:
-                            hit = hc > ac
-                        elif "+" in sel and proj.get("away_team", "") in sel:
-                            hit = ac > hc
-                        elif "pari" in sel.lower():
-                            hit = hc == ac
-                    if hit is None:
-                        continue
-                    graded.append({**c, "hit": bool(hit)})
-
-                # insights: what we recommended vs what actually won
-                rec_hit = [g for g in graded if g["recommended"] and g["hit"]]
-                rec_miss = [g for g in graded if g["recommended"] and not g["hit"]]
-                # MISSED OPPORTUNITY: high-confidence, hit, but NOT recommended (trust gate kept it off)
-                missed_opp = [g for g in graded if not g["recommended"] and g["hit"]
-                              and g["prob"] >= 0.60 and g["lift"] >= 0.08]
-                # GOOD SKIP: not recommended AND correctly didn't hit
-                good_skip = [g for g in graded if not g["recommended"] and not g["hit"]
-                             and g["prob"] >= 0.55]
-                bs = (proj.get("best_bets") or {}).get("best_single")
-                if bs:
-                    proj["best_bets"]["best_single"]["hit"] = _grade_pick(bs, actual)
-                proj["grading"] = {
-                    "n_recommended_hit": len(rec_hit),
-                    "n_recommended_miss": len(rec_miss),
-                    "recommended": [{"market": g["market"], "pick": g["pick"],
-                                     "prob": g["prob"], "hit": g["hit"]} for g in (rec_hit + rec_miss)],
-                    "missed_opportunities": [{"market": g["market"], "pick": g["pick"],
-                                              "prob": g["prob"]} for g in missed_opp[:3]],
-                    "good_skips": [{"market": g["market"], "pick": g["pick"]} for g in good_skip[:3]],
-                }
-    except Exception as e:
-        log.warning("results grading skipped: %s", e)
-
-    # Attach odds-edge comparison when a REAL book's odds are available.
-    # comparison_odds.json is written by the Betfair client; format
-    # {match: {market: {outcome: price}}}. The engine is source-agnostic, which
-    # is exactly why the provenance check has to happen here — see
-    # _load_comparison_odds: fabricated prices produce fabricated edges.
-    book_name, book_odds_by_match = _load_comparison_odds()
-    if book_odds_by_match:
-        from scripts.betting.odds_comparison import compare_match, best_value_bets
-        for proj in projections:
-            mo = book_odds_by_match.get(proj.get("match"))
-            if not mo:
+            row = _played_result_row(_played, proj.get("home_team"), proj.get("away_team"), proj.get("date"))
+            if row is None:
                 continue
-            results = compare_match(proj, mo, book=book_name)
-            proj["odds_book"] = book_name
-            proj["edges"] = [r.to_dict() for r in results]
-            proj["value_bets"] = [r.to_dict() for r in best_value_bets(results)]
+            r = row.iloc[0]
+            proj["actual"] = {"score": f"{int(r['home_score'])}-{int(r['away_score'])}"}
+    except Exception as e:  # noqa: BLE001 - the page renders without the score line
+        log.warning("final scores not attached on /api/projections: %s", e)
 
     return jsonify({
         "generated_at": generated_at,
         "count": len(projections),
-        "odds_source": book_name,
         "projections": projections,
     })
 
@@ -9436,12 +9177,13 @@ def _warm_caches():
     /api/projections is first because it is the worst of them: measured
     2026-09-07 on a quiet machine, cold 37.8s vs warm 1.2s. Every expensive
     thing behind it is a per-process cache filled lazily by whoever arrives
-    first — market_calibration builds its isotonic maps from the 16 MB
-    features parquet (12.9s), the goal-process simulator runs 10k paths per
-    match (3.2s over 11), the player engine loads player_match_stats (1.9s),
-    comparative markets read matches.parquet (0.5s). None of it is per-request
-    work, so nobody should ever have paid it — but after every restart the
-    first visitor did, and the page just sat blank until it finished."""
+    first: the goal-process simulator runs 10k paths per match (3.2s over
+    11), the player engine loads the player table (1.9s), the who-makes-more
+    rows read matches.parquet. (The largest share then, 12.9s, was a set of
+    isotonic maps fitted from the feature frame at the first request; they
+    are deleted, 2026-12-06.) None of it is per-request work, so nobody
+    should ever have paid it, but after every restart the first visitor did,
+    and the page just sat blank until it finished."""
     try:
         with app.test_client() as c:
             for u in ("/api/projections", "/api/team/Bologna", "/api/players",

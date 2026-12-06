@@ -38,6 +38,7 @@ def test_the_job_is_exactly_these_steps_in_this_order():
         "id_mapping",
         "player_floors",
         "lineup_gate",
+        "who_makes_more",
     ]
 
 

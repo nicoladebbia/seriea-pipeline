@@ -434,7 +434,6 @@ module = [
     "scripts.pipeline.scheduler",
     "scripts.pipeline.telegram_bot",
     "scripts.pipeline.weekly_retrain",
-    "scripts.prediction.best_bets",
     "scripts.prediction.comparative_markets",
     "scripts.prediction.component_ledger",
     "scripts.prediction.current_form_calculator",

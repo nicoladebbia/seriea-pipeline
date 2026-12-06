@@ -591,19 +591,6 @@ def compute_ribaltone(home_xg: float, away_xg: float) -> dict:
     }
 
 
-def compute_team_win_to_nil(home_xg: float, away_xg: float) -> dict:
-    """Casa/Ospite vince a 0 — P(team wins AND keeps a clean sheet)."""
-    mat = score_matrix(home_xg, away_xg, max_goals=8)
-    p_home = sum(p for (h, a), p in mat.items() if h > a and a == 0)
-    p_away = sum(p for (h, a), p in mat.items() if a > h and h == 0)
-    return {
-        "home_win_to_nil": {"prob": round(p_home, 4),
-                            "fair_odds": round(1 / p_home, 2) if p_home > 0.001 else 99},
-        "away_win_to_nil": {"prob": round(p_away, 4),
-                            "fair_odds": round(1 / p_away, 2) if p_away > 0.001 else 99},
-    }
-
-
 def compute_half_goals_ou(home_xg: float, away_xg: float) -> dict:
     """Somma goal tempo + U/O per half — total goals O/U for each half.
 

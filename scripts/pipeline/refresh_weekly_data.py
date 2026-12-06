@@ -20,6 +20,10 @@ plus the one table nothing else writes:
                      (``lineup_predictor.validate``): the gate file that decides
                      whether a start probability is written. Nothing else
                      writes it
+  7. who_makes_more  "who makes more corners / fouls / shots on target" scored
+                     again, walk-forward (``comparative_markets.validate``): the
+                     gate file the projections page reads before it shows one
+                     of those rows. Nothing else writes it
 
 No Odds API call. Each step is independent: one failing does not stop the
 others, and the exit code is 1 when any of them failed.
@@ -164,6 +168,25 @@ def step_lineup_gate() -> StepResult:
     return StepResult(True, "; ".join(said))
 
 
+def step_who_makes_more() -> StepResult:
+    """Walk-forward score of the who-makes-more rows. A stat that does not pass
+    is a measurement (its row is not shown), not a failed step."""
+    from scripts.prediction import comparative_markets
+
+    result = comparative_markets.validate()
+    scored = {stat: gate for stat, gate in result["gate"].items() if gate.get("n")}
+    if not scored:
+        return StepResult(False, "no match of the record could be scored")
+    return StepResult(
+        True,
+        "; ".join(
+            f"{stat}: skill {gate['skill']}, z {gate['z']} on {gate['n']} matches, "
+            f"{'shown' if gate['passed'] else 'NOT shown'}"
+            for stat, gate in scored.items()
+        ),
+    )
+
+
 #: In order. A new step must be one that can succeed from this machine (module docstring).
 STEPS: tuple[tuple[str, Callable[[], StepResult]], ...] = (
     ("espn_record", step_espn_record),
@@ -172,6 +195,7 @@ STEPS: tuple[tuple[str, Callable[[], StepResult]], ...] = (
     ("id_mapping", step_id_mapping),
     ("player_floors", step_player_floors),
     ("lineup_gate", step_lineup_gate),
+    ("who_makes_more", step_who_makes_more),
 )
 
 

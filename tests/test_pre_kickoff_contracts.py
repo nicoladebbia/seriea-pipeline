@@ -67,9 +67,6 @@ def t30(monkeypatch, tmp_path):
                         lambda *a, **k: calls.__setitem__("tickets", calls["tickets"] + 1))
     monkeypatch.setattr(rfp, "_notify_t30_failure",
                         lambda stage, reason: calls["failures"].append((stage, reason)))
-    monkeypatch.setattr(rfp, "_nag_vpn_for_betfair", lambda: None)
-    import scripts.data.betfair_feed as betfair_feed
-    monkeypatch.setattr(betfair_feed, "fetch_match_odds", lambda *a, **k: 0)
 
     _write(upcoming / "goal_predictions.json", list(ODDS))  # morning artifact, may be old
     calls["upcoming"] = upcoming

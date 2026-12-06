@@ -804,14 +804,10 @@ After the first 2-3 matchweeks:
 
 ## 6. Scanner + monitors back on (+ Betfair first contact)
 
-- **Betfair feed first contact**: put `app_key` + `session_token` under
-  `"betfair"` in `config/api_keys.json` (login at identitysso.betfair.it),
-  then `python3 -m scripts.data.betfair_feed --probe`. The module was built
-  2026-06-11 against the documented API-NG contract but NEVER live-tested —
-  the probe IS the contract verification. It also prints the real Serie A
-  competition id; if ≠ 81, fix SERIE_A_COMPETITION_ID. Only after the probe
-  passes: schedule `--fetch` snapshots (toward-the-close history per match →
-  the sharpest CLV benchmark we can get).
+- **Betfair feed**: removed 2026-12-06 (`scripts/data/betfair_feed.py`). It ran from 2026-08-27 to
+  2026-09-04, its snapshot file had one reader (a price comparison on /projections, deleted the same
+  day) and no credentials have been on disk since. The last snapshots are under
+  `data/betting/archive/betfair_removed_20261206/`.
 
 - `odds_edge_monitor.py` was deleted on 2026-12-05 (a second pricing engine: see CLAUDE.md).
 - Health monitor: `curl -s localhost:5001/api/data-freshness | python3 -m json.tool`

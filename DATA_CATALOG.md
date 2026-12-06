@@ -830,7 +830,7 @@ unreliable = df[df.days_dark > 3]   # scraper blind here — trust neither verdi
 - **Bottleneck:** Odds API quota — if exhausted, pipeline aborts early
 
 ### Level 2 — Weekly
-**`com.seriea-pipeline.weekly-data-refresh.plist`** (Monday 05:00) runs `scripts/pipeline/refresh_weekly_data.py`: five in-process steps, rewritten 2026-12-05 for the rebuilt sources.
+**`com.seriea-pipeline.weekly-data-refresh.plist`** (Monday 05:00) runs `scripts/pipeline/refresh_weekly_data.py`: seven in-process steps, rewritten 2026-12-05 for the rebuilt sources.
 
 | # | Step | What it runs | Output |
 |---|------|--------------|--------|
@@ -839,6 +839,8 @@ unreliable = df[df.days_dark > 3]   # scraper blind here — trust neither verdi
 | 3 | `weather` | `scraper.weather.fetch_weather_for_matches(played matches)` | `data/external/weather.parquet` (measured weather; this job is its only writer, the archive is ~5 days behind) |
 | 4 | `id_mapping` | `health_check._mapping_coverage` | a check: every match of the record is in the mapping |
 | 5 | `player_floors` | `player_predictions.validate()` + `validate_halves()` on one priors frame (~5 s, no network) | `data/models/player_floors/backtest.json`, `halves_backtest.json` |
+| 6 | `lineup_gate` | `lineup_predictor.validate()` (walk-forward, ~35 s, no network) | `data/models/lineup/backtest.json` |
+| 7 | `who_makes_more` | `comparative_markets.validate()` (walk-forward, ~2 s, no network) | `data/models/comparative/backtest.json` |
 
 Each step is independent; the exit code is 1 when any failed. **A step is added only if it can succeed from this machine.** The schedule this replaced (FBref download and five parsers, a Sofascore scrape, Understat, worldfootball referees, a Sofascore-to-FBref fill) read five sources that all refuse this machine: it could only exit 1, and a Sofascore scrape that answered would have written over the ESPN record. Those scripts are deleted.
 
@@ -4998,6 +5000,23 @@ as a match without shots.
 **What the player table cannot feed.** `accurate_passes`, `tackles`, `duels_won`, `interceptions`, `key_passes`, `rating`,
 `touches` are not columns of the ESPN player table (they are of the TEAM table, per match). The ten floor markets counted
 from the first four were deleted on 2026-12-05.
+
+### `data/models/comparative/backtest.json` (the gate of the who-makes-more rows)
+
+**Writer:** `scripts/prediction/comparative_markets.validate` (the weekly job's `who_makes_more` step, or
+`python -m scripts.prediction.comparative_markets`, ~2 s). Walk-forward over `data/parsed/matches.parquet` from
+2021-22: every match is priced on the matches dated before its day (each side's last ten, the league's level over the
+last 200, the Skellam of the two expected counts mixed into the base rate of all earlier matches at `model_share`) and
+scored against that base rate.
+
+`{generated_at, first_test_season, model_share, window, gate_rule, stats, gate}`. `stats[<stat>]` = `{n, logloss,
+logloss_base_rate, skill (Brier, against the base rate), z (paired, log-loss, the match is the unit), said_home_more,
+home_made_more, raw_skellam: {logloss, z}}` (the match's own number alone, for the record: never served). `gate[<stat>]`
+= `{passed, skill, z, n, reason}`; passed = skill >= 0.02, z >= 2.5, 200 matches. Stats: `shots_on_target_count`,
+`corners`, `fouls`, `yellow_cards` (the column stems of the match table).
+
+**Reader:** `comparative_markets.read_gate` → `served_rows` → `web/app.py::_comparative_rows` (`/api/projections`): a
+stat is on the page only while its gate passes; no file, no row. **Read the numbers here, never from a doc.**
 
 ### `data/models/lineup/backtest.json` (the gate of the predicted line-ups)
 

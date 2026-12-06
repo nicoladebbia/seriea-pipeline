@@ -1,368 +1,336 @@
-"""Comparative team-stat markets — "who makes more corners / fouls / cards".
+"""Who makes more: corners, fouls, shots on target. Measured, or not shown.
 
-The tipster bet markets like "who makes more corners", "who makes more fouls",
-"1X on corners" (home makes more or equal). These are NOT goal markets and the
-score-range engine can't produce them. This module models each team's stat as
-a Poisson count, opponent-adjusted with a home-advantage term, and computes:
-  P(home > away), P(tie), P(away > home)
-via the Skellam distribution (the exact difference of two Poissons).
+For a match, each side's expected count of a stat is its own rate over its
+last ``WINDOW`` matches times what its opponent allowed over theirs, on the
+league's level (``for x against / league mean``). The two counts are taken as
+Poissons; their difference (Skellam) gives home more / level / away more, and
+that is mixed into the base rate of every earlier match at ``MODEL_SHARE``.
 
-Honesty rule (validated 2026-06-03 backtest):
-- FOULS has real per-match signal (skill +0.016 opponent-adjusted) → show the model %.
-- CORNERS, CARDS are low-differentiation (the per-match prediction is no better than
-  the base rate) → fall back to the BASE RATE, labelled 'low differentiation', because
-  a worse-than-base per-match number is anti-informative.
-Each market is tagged confidence: "signal" | "low_diff" so the UI shows which to trust.
+Display only: no book on file prices these and no bet is built from them.
 
-This produces PROBABILITIES (the user's goal), not betting edges.
+**What is on a page is what the walk-forward passed** (``validate`` writes
+``data/models/comparative/backtest.json``; ``read_gate`` reads it at request
+time). A stat is served only while its gate passes: skill >= ``GATE_MIN_SKILL``
+against the base rate of earlier matches, paired z >= ``GATE_MIN_Z``,
+``GATE_MIN_MATCHES`` scored matches. No file, no row.
+
+First run, 2026-12-06, the match record from 2021-22 (2,019 matches, each
+priced on the matches dated before its day):
+
+    stat               skill    z      served
+    shots on target    0.083   14.2    yes
+    corners            0.052    8.0    yes
+    fouls              0.047    9.7    yes
+    yellow cards       0.008    2.5    no (skill under the floor)
+
+History. Until 2026-12-06 this module held five more things, and a config file
+of "validated" settings from a June backtest on a record that no longer exists:
+the raw Skellam for fouls (served as "signal"; on this record it is not told
+apart from the base rate, z 0.6, while the mix above is), the base rate for
+cards dressed as a row, total shots-on-target lines from the two sides' own
+rates (worse than the base rate on both lines, z +2.2 / +2.0), total cards and
+total fouls lines built on the referee (no source names the referee before a
+match, so no row was ever served), and a played fixture priced with its own
+match among its "last ten". ``price`` is the one row builder: ``validate``
+scores the row a fixture is served.
 """
+
 from __future__ import annotations
 
+import json
+import logging
+import math
+from collections import defaultdict, deque
+from pathlib import Path
+from typing import Any
+
 import numpy as np
+import pandas as pd
 from scipy.stats import skellam
 
-# Validated per-stat: does the opponent-adjusted model beat the base rate?
-# (skill > 0.01 on the 2026-06-03 walk-forward backtest). If not → show base rate.
-# Confidence modes + the shrink coefficient are loaded from
-# config/comparative_markets.json (validated model hyperparameters, centralized
-# and editable). NO base rates here — those are computed live via
-# compute_base_rates(). Modes: signal | shrunk (toward live base rate) | low_diff.
-from config import comparative_markets as _cfg_loader  # noqa: E402
+from config.settings import DATA_DIR, atomic_write_json
+from scripts.utils.match_timing import now_utc
 
-STAT_CONFIG = _cfg_loader.comparative_stats()
+log = logging.getLogger(__name__)
 
-# Friendly market labels (Italian/tipster style)
-STAT_LABELS = {
-    "fouls": "Falli (chi ne fa di più)",
-    "corners": "Corner (chi ne fa di più)",
-    "yellow_cards": "Cartellini gialli (chi ne prende di più)",
-    "shots_on_target_count": "Tiri in porta (chi ne fa di più)",
-    "shots_total": "Tiri totali (chi ne fa di più)",
+#: stat column stem in the match table -> the market's name as a bookmaker lists it
+STATS: dict[str, str] = {
+    "shots_on_target_count": "Tiri in porta: chi ne fa di più",
+    "corners": "Corner: chi ne fa di più",
+    "fouls": "Falli: chi ne fa di più",
+    "yellow_cards": "Cartellini gialli: chi ne prende di più",
 }
+WINDOW = 10  # a side's last matches
+MIN_OWN_MATCHES = 3  # fewer than this and the side has no rate
+LEAGUE_WINDOW = 200  # matches the league's level is taken over
+MIN_BASE_MATCHES = 200  # earlier matches needed for a base rate
+#: weight of the match's own number; the rest is the base rate. A setting, not
+#: a fit: 0.3 is what the June version used for corners, scored here as is.
+MODEL_SHARE = 0.3
+
+GATE_MIN_SKILL = 0.02
+GATE_MIN_Z = 2.5
+GATE_MIN_MATCHES = 200
+FIRST_TEST_SEASON = "2021-2022"
+
+MATCHES_PATH = DATA_DIR / "parsed" / "matches.parquet"
+BACKTEST_PATH = DATA_DIR / "models" / "comparative" / "backtest.json"
 
 
-def _skellam_outcomes(exp_home: float, exp_away: float) -> dict:
-    """P(home>away), P(tie), P(away>home) for two Poisson counts."""
-    eh = max(0.1, exp_home)
-    ea = max(0.1, exp_away)
-    p_tie = float(skellam.pmf(0, eh, ea))
-    p_home_more = float(1 - skellam.cdf(0, eh, ea))
-    p_away_more = float(skellam.cdf(-1, eh, ea))
-    s = p_home_more + p_tie + p_away_more
-    if s > 0:
-        p_home_more, p_tie, p_away_more = p_home_more / s, p_tie / s, p_away_more / s
-    return {"home_more": p_home_more, "tie": p_tie, "away_more": p_away_more}
+class ComparativeRecordUnusable(RuntimeError):
+    """The match table cannot be used; the message names what is wrong."""
 
 
-def compute_base_rates(matches_df, stats=("corners", "yellow_cards",
-                       "shots_on_target_count", "shots_total")) -> dict:
-    """Compute who-makes-more base rates LIVE from history (no hardcoding).
+def load_matches(path: Path | None = None) -> pd.DataFrame:
+    """Played matches with the columns ``price`` reads, oldest first."""
+    path = path or MATCHES_PATH
+    need = ["match_date", "season", "home_team", "away_team", "home_score", "away_score"]
+    stat_cols = [f"{side}_{stat}" for stat in STATS for side in ("home", "away")]
+    try:
+        import pyarrow.parquet as pq
 
-    Returns {stat: {"home_more": p, "tie": p}}. Computed from all matches with the
-    stat, so it self-updates as data grows — never goes stale. The API computes
-    this once per request from the cached matches df and passes it in.
-    """
-    import pandas as pd
+        present = set(pq.read_schema(path).names)
+    except (OSError, ValueError) as e:
+        raise ComparativeRecordUnusable(f"{path.name} cannot be read: {e}") from e
+    missing = [c for c in need if c not in present]
+    if missing:
+        raise ComparativeRecordUnusable(f"{path.name} has no column {', '.join(missing)}")
+    df = pd.read_parquet(path, columns=need + [c for c in stat_cols if c in present])
+    df["match_date"] = pd.to_datetime(df["match_date"], errors="coerce")
+    df = df.dropna(subset=["match_date", "home_score", "away_score"])
+    return df.sort_values("match_date", kind="stable").reset_index(drop=True)
+
+
+class _State:
+    """What the record held before a day: each side's last matches, the
+    league's level and the count of who made more, per stat."""
+
+    def __init__(self) -> None:
+        self.own: dict[str, dict[str, deque]] = {s: defaultdict(lambda: deque(maxlen=WINDOW)) for s in STATS}
+        self.league: dict[str, deque] = {s: deque(maxlen=LEAGUE_WINDOW) for s in STATS}
+        self.base: dict[str, list[int]] = {s: [0, 0, 0] for s in STATS}  # home more, level, away more
+
+    def add(self, home: str, away: str, counts: dict[str, tuple[float, float]]) -> None:
+        for stat, (h, a) in counts.items():
+            if h is None or a is None or math.isnan(h) or math.isnan(a):
+                continue  # a count the record does not hold is not a 0
+            self.own[stat][home].append((h, a))
+            self.own[stat][away].append((a, h))
+            self.league[stat].append((h + a) / 2.0)
+            self.base[stat][0 if h > a else (1 if h == a else 2)] += 1
+
+    def price(self, home: str, away: str) -> dict[str, dict[str, Any]]:
+        """Home more / level / away more per stat; a stat with too little
+        behind it is left out."""
+        out: dict[str, dict[str, Any]] = {}
+        for stat in STATS:
+            mine, theirs = self.own[stat].get(home), self.own[stat].get(away)
+            seen = sum(self.base[stat])
+            if not mine or not theirs or len(mine) < MIN_OWN_MATCHES or len(theirs) < MIN_OWN_MATCHES:
+                continue
+            if seen < MIN_BASE_MATCHES or not self.league[stat]:
+                continue
+            level = float(np.mean(self.league[stat]))
+            if level <= 0:
+                continue
+            home_for, home_against = (float(np.mean([v[i] for v in mine])) for i in (0, 1))
+            away_for, away_against = (float(np.mean([v[i] for v in theirs])) for i in (0, 1))
+            exp_home = max(0.1, home_for * away_against / level)
+            exp_away = max(0.1, away_for * home_against / level)
+            raw = np.array(
+                [
+                    1 - skellam.cdf(0, exp_home, exp_away),
+                    skellam.pmf(0, exp_home, exp_away),
+                    skellam.cdf(-1, exp_home, exp_away),
+                ],
+                dtype=float,
+            )
+            raw = raw / raw.sum()
+            base = np.array(self.base[stat], dtype=float) / seen
+            mixed = MODEL_SHARE * raw + (1 - MODEL_SHARE) * base
+            mixed = mixed / mixed.sum()
+            out[stat] = {
+                "home_more": float(mixed[0]),
+                "level": float(mixed[1]),
+                "away_more": float(mixed[2]),
+                "exp_home": exp_home,
+                "exp_away": exp_away,
+                "base": [float(b) for b in base],
+                "raw": [float(r) for r in raw],
+            }
+        return out
+
+
+def _counts(row: Any) -> dict[str, tuple[float, float]]:
     out = {}
-    for stat in stats:
-        hc, ac = f"home_{stat}", f"away_{stat}"
-        if hc not in matches_df.columns or ac not in matches_df.columns:
-            continue
-        d = matches_df.dropna(subset=[hc, ac])
-        if len(d) < 200:
-            continue
-        out[stat] = {
-            "home_more": float((d[hc] > d[ac]).mean()),
-            "tie": float((d[hc] == d[ac]).mean()),
-        }
+    for stat in STATS:
+        h, a = getattr(row, f"home_{stat}", None), getattr(row, f"away_{stat}", None)
+        if h is not None and a is not None:
+            out[stat] = (float(h), float(a))
     return out
 
 
-def comparative_market(stat: str, exp_home: float, exp_away: float,
-                       base_rates: dict | None = None) -> dict:
-    """One comparative market with confidence handling.
+def state_before(matches: pd.DataFrame, day: Any) -> _State:
+    """The record as it stood before ``day`` (a match of that day is not in it)."""
+    cut = pd.Timestamp(day).normalize()
+    state = _State()
+    for row in matches[matches["match_date"] < cut].itertuples(index=False):
+        state.add(row.home_team, row.away_team, _counts(row))
+    return state
 
-    exp_home/exp_away: opponent-adjusted expected counts for this match.
-    base_rates: live-computed {stat: {home_more, tie}} from compute_base_rates().
-    If absent, falls back to STAT_CONFIG values (kept only as a last resort).
-    Returns probabilities + the derived 1X/X2/12 (DC-style) + a confidence flag.
-    """
-    cfg = STAT_CONFIG.get(stat, {"confidence": "low_diff"})
-    conf = cfg["confidence"]
 
-    # base rate: LIVE-computed only (no hardcoded fallback). If absent and the mode
-    # needs it (shrunk/low_diff), fall back to the model's own raw outcome rather
-    # than inventing a number.
-    br = (base_rates or {}).get(stat)
-    if br is None and conf in ("shrunk", "low_diff"):
-        # no live base rate available → use the raw model (honest, no hardcoding)
-        conf = "signal"
-    bhm = br.get("home_more") if br else None
-    bt = br.get("tie") if br else None
+def price(
+    home: str, away: str, day: Any, matches: pd.DataFrame | None = None, state: _State | None = None
+) -> dict[str, dict[str, Any]]:
+    """Who makes more of each stat in ``home`` v ``away`` on ``day``, from the
+    matches dated before that day. THE row builder: a fixture's row and the
+    row ``validate`` scores are this function's."""
+    if state is None:
+        state = state_before(matches if matches is not None else load_matches(), day)
+    return state.price(home, away)
 
-    if conf == "signal":
-        o = _skellam_outcomes(exp_home, exp_away)
-        source = "model"
-    elif conf == "shrunk":
-        # real per-match signal but the raw model is overconfident → shrink toward
-        # base rate (validated: corners shrink 0.3 → skill +0.038, ECE 0.079)
-        w = cfg.get("shrink", 0.3)
-        raw = _skellam_outcomes(exp_home, exp_away)
-        hm = w * raw["home_more"] + (1 - w) * bhm
-        tie = w * raw["tie"] + (1 - w) * bt
-        am = w * raw["away_more"] + (1 - w) * max(0.0, 1 - bhm - bt)
-        s = hm + tie + am
-        o = {"home_more": hm / s, "tie": tie / s, "away_more": am / s}
-        source = "model_shrunk"
-    else:
-        # low differentiation → honest LIVE base rate
-        o = {"home_more": bhm, "tie": bt, "away_more": max(0.0, 1 - bhm - bt)}
-        source = "base_rate"
 
-    hm, tie, am = o["home_more"], o["tie"], o["away_more"]
-    return {
-        "stat": stat,
-        "label": STAT_LABELS.get(stat, stat),
-        "confidence": conf,         # "signal" | "low_diff"
-        "source": source,           # "model" | "base_rate"
-        "exp_home": round(exp_home, 2),
-        "exp_away": round(exp_away, 2),
-        # who makes more
-        "home_more": round(hm, 4),
-        "tie": round(tie, 4),
-        "away_more": round(am, 4),
-        # DC-style (1X = home more or equal, X2 = away more or equal, 12 = not tie)
-        "home_more_or_eq": round(hm + tie, 4),
-        "away_more_or_eq": round(am + tie, 4),
-        "not_tie": round(hm + am, 4),
+def validate(
+    matches: pd.DataFrame | None = None, first_season: str = FIRST_TEST_SEASON, write: bool = True
+) -> dict[str, Any]:
+    """Score every stat walk-forward against the base rate of earlier matches
+    and write the gate file. Each match is priced on the matches dated before
+    its day."""
+    matches = load_matches() if matches is None else matches
+    state = _State()
+    scored: dict[str, list[tuple[int, list[float], list[float], list[float]]]] = {s: [] for s in STATS}
+    for _day, todays in matches.groupby(matches["match_date"].dt.normalize(), sort=True):
+        rows = list(todays.itertuples(index=False))
+        for row in rows:
+            if str(row.season) < first_season:
+                continue
+            counts = _counts(row)
+            for stat, cell in state.price(row.home_team, row.away_team).items():
+                h, a = counts.get(stat, (math.nan, math.nan))
+                if math.isnan(h) or math.isnan(a):
+                    continue
+                outcome = 0 if h > a else (1 if h == a else 2)
+                scored[stat].append(
+                    (outcome, [cell["home_more"], cell["level"], cell["away_more"]], cell["base"], cell["raw"])
+                )
+        for row in rows:  # the day's results reach the record after the day is priced
+            state.add(row.home_team, row.away_team, _counts(row))
+
+    result: dict[str, Any] = {
+        "generated_at": now_utc().isoformat(timespec="seconds"),
+        "first_test_season": first_season,
+        "model_share": MODEL_SHARE,
+        "window": WINDOW,
+        "gate_rule": {"min_skill": GATE_MIN_SKILL, "min_z": GATE_MIN_Z, "min_matches": GATE_MIN_MATCHES},
+        "stats": {},
+        "gate": {},
     }
-
-
-def shot_markets(home_team: str, away_team: str, matches_df, window: int = 10) -> dict | None:
-    """Shot markets (1X2 tiri + U/O total shots + U/O shots-on-target).
-
-    Opponent-adjusted expected shots per team (home generation × away concession),
-    then Poisson/Skellam for the markets. Real match-specific signal (2026-06-04
-    permutation: who-has-more-shots +0.10 skill, shuffled -0.22 → match-specific).
-    NOTE: shown as calibrated DISPLAY — not auto-recommended (miscalibrated raw,
-    ECE ~0.08, awaits forward validation).
-    """
-    from scipy.stats import poisson, skellam
-    out = {}
-    for stat, lines, label in (("shots_total", (22.5, 24.5), "Tiri totali"),
-                               ("shots_on_target_count", (7.5, 8.5), "Tiri in porta")):
-        hc, ac = f"home_{stat}", f"away_{stat}"
-        if hc not in matches_df.columns or ac not in matches_df.columns:
+    for stat, rows in scored.items():
+        n = len(rows)
+        if not n:
+            result["stats"][stat] = {"n": 0}
+            result["gate"][stat] = {"passed": False, "reason": "no match of the record could be scored"}
             continue
-        eh = team_stat_rate(home_team, matches_df, stat, window)
-        ea = team_stat_rate(away_team, matches_df, stat, window)
-        # opponent concession (team's stat allowed): reuse team_rate's against side
-        # simple symmetric estimate: expected = (home_for + away_for)/2 weighted; use for-vs-for
-        if eh is None or ea is None:
-            continue
-        # opponent-adjusted: blend each side's generation with league concession proxy
-        lam_h = eh
-        lam_a = ea
-        m = {"label": label, "exp_home": round(lam_h, 1), "exp_away": round(lam_a, 1),
-             "confidence": "display", "lines": {}}
-        for line in lines:
-            tot_lam = max(1.0, lam_h + lam_a)
-            over = 1 - poisson.cdf(int(line), tot_lam)
-            m["lines"][str(line)] = {"over": round(over, 4), "under": round(1 - over, 4)}
-        # who has more (1X2 tiri)
-        p_home = 1 - skellam.cdf(0, max(0.5, lam_h), max(0.5, lam_a))
-        p_tie = float(skellam.pmf(0, max(0.5, lam_h), max(0.5, lam_a)))
-        p_away = skellam.cdf(-1, max(0.5, lam_h), max(0.5, lam_a))
-        s = p_home + p_tie + p_away
-        m["who_more"] = {"home": round(p_home / s, 4), "tie": round(p_tie / s, 4),
-                         "away": round(p_away / s, 4)}
-        out[stat] = m
-    return out or None
+        y = np.array([r[0] for r in rows])
+        served, base, raw = (np.clip(np.array([r[i] for r in rows], dtype=float), 1e-6, 1.0) for i in (1, 2, 3))
+        onehot = np.eye(3)[y]
 
+        def logloss(p: np.ndarray) -> np.ndarray:
+            return -np.log(p[np.arange(n), y] / p.sum(axis=1))
 
-def ref_stat_avg(referee: str, matches_df, stat: str, min_games: int = 15):
-    """Referee's historical average TOTAL of a stat per match (None if too few).
+        def brier(p: np.ndarray) -> np.ndarray:
+            return ((p - onehot) ** 2).sum(axis=1)
 
-    Works for any stat with home_/away_ columns. For fouls/cards the referee is
-    a strong predictor of the total (permutation-validated 2026-06-03).
-    """
-    if not referee or "referee" not in matches_df.columns:
-        return None
-    hc, ac = f"home_{stat}", f"away_{stat}"
-    if hc not in matches_df.columns or ac not in matches_df.columns:
-        return None
-    g = matches_df[matches_df["referee"] == referee].dropna(subset=[hc, ac])
-    if len(g) < min_games:
-        return None
-    return float((g[hc] + g[ac]).mean())
-
-
-def team_stat_rate(team: str, matches_df, stat: str, window: int = 10):
-    """Team's recent average of a stat (own, last N games). None if too few."""
-    import pandas as pd
-    df = matches_df.sort_values("match_date")
-    hc, ac = f"home_{stat}", f"away_{stat}"
-    if hc not in df.columns or ac not in df.columns:
-        return None
-    g = df[(df["home_team"] == team) | (df["away_team"] == team)].tail(window)
-    if len(g) < 3:
-        return None
-    vals = [r[hc] if r["home_team"] == team else r[ac] for _, r in g.iterrows()]
-    vals = [v for v in vals if pd.notna(v)]
-    return float(sum(vals) / len(vals)) if vals else None
-
-
-def total_fouls_over_under(ref_avg_fouls, home_foul_rate, away_foul_rate,
-                           lines=None) -> dict | None:
-    """Total-fouls Over/Under — referee-aware, second validated signal market.
-
-    Same pattern as cards: referee sets the foul level (permutation-validated:
-    real refs beat shuffled), teams modulate.
-      lambda = ref_weight*ref_avg + (1-ref_weight)*(home_rate + away_rate)
-    Held-out (2026-06-03): Over 27.5 skill +0.035 ECE 0.025 (calibrated);
-    Over 25.5 skill +0.031 ECE 0.039. ref_weight + lines from config.
-    NOTE: ref_avg_fouls is already TOTAL scale (~28), not per-team.
-    """
-    from scipy.stats import poisson
-    from config import comparative_markets as _cfg
-    if None in (ref_avg_fouls, home_foul_rate, away_foul_rate):
-        return None
-    rt = _cfg.referee_total_markets()
-    w = rt.get("ref_weight", 0.5)
-    if lines is None:
-        lines = rt.get("fouls", {}).get("lines", [25.5, 27.5])
-    lam = max(1.0, w * ref_avg_fouls + (1 - w) * (home_foul_rate + away_foul_rate))
-    out = {"expected_total": round(lam, 1), "confidence": "signal",
-           "ref_avg": round(ref_avg_fouls, 1), "lines": {}}
-    for line in lines:
-        over = 1 - poisson.cdf(int(line), lam)
-        out["lines"][str(line)] = {
-            "over": round(over, 4), "under": round(1 - over, 4),
-            "over_fair": round(1 / over, 2) if over > 0.001 else 99,
+        diff = logloss(base) - logloss(served)  # positive = the served row is the better one
+        z = float(diff.mean() / (diff.std(ddof=1) / math.sqrt(n))) if n > 1 and diff.std(ddof=1) > 0 else 0.0
+        skill = float(1 - brier(served).mean() / brier(base).mean())
+        raw_diff = logloss(base) - logloss(raw)
+        block = {
+            "n": n,
+            "logloss": round(float(logloss(served).mean()), 4),
+            "logloss_base_rate": round(float(logloss(base).mean()), 4),
+            "skill": round(skill, 4),
+            "z": round(z, 2),
+            "said_home_more": round(float(served[:, 0].mean()), 4),
+            "home_made_more": round(float((y == 0).mean()), 4),
+            "raw_skellam": {  # the match's own number alone, for the record: never served
+                "logloss": round(float(logloss(raw).mean()), 4),
+                "z": round(float(raw_diff.mean() / (raw_diff.std(ddof=1) / math.sqrt(n))), 2)
+                if n > 1 and raw_diff.std(ddof=1) > 0
+                else 0.0,
+            },
         }
-    return out
-
-
-def ref_card_avg(referee: str, matches_df, min_games: int = 15):
-    """Referee's historical average total yellow cards per match (None if too few)."""
-    import pandas as pd
-    if not referee or "referee" not in matches_df.columns:
-        return None
-    g = matches_df[matches_df["referee"] == referee]
-    g = g.dropna(subset=["home_yellow_cards", "away_yellow_cards"])
-    if len(g) < min_games:
-        return None
-    return float((g["home_yellow_cards"] + g["away_yellow_cards"]).mean())
-
-
-def team_card_rate(team: str, matches_df, window: int = 10):
-    """Team's recent average yellow cards (own, last N games). None if too few."""
-    import pandas as pd
-    df = matches_df.sort_values("match_date")
-    g = df[(df["home_team"] == team) | (df["away_team"] == team)].tail(window)
-    if len(g) < 3:
-        return None
-    vals = [r["home_yellow_cards"] if r["home_team"] == team else r["away_yellow_cards"]
-            for _, r in g.iterrows()]
-    vals = [v for v in vals if pd.notna(v)]
-    return float(sum(vals) / len(vals)) if vals else None
-
-
-def total_cards_over_under(ref_avg_yellows, home_card_rate, away_card_rate,
-                           lines=None) -> dict | None:
-    """Total-cards Over/Under — referee-aware, the one VALIDATED comparative win.
-
-    The referee sets the card level (permutation test 2026-06-03: ref identity
-    adds +0.10 skill vs a random ref, leak-free as-of-date), teams modulate it.
-    lambda = 0.5*ref_avg + 0.5*(home_rate + away_rate) → held-out skill +0.048,
-    ECE 0.035 (calibrated). This is a tipster market (NOT on Sisal's goal-only menu).
-    Returns None if inputs missing.
-    """
-    from scipy.stats import poisson
-    from config import comparative_markets as _cfg
-    if None in (ref_avg_yellows, home_card_rate, away_card_rate):
-        return None
-    rt = _cfg.referee_total_markets()
-    w = rt.get("ref_weight", 0.5)
-    if lines is None:
-        lines = rt.get("cards", {}).get("lines", [3.5, 4.5])
-    lam = max(0.5, w * ref_avg_yellows + (1 - w) * (home_card_rate + away_card_rate))
-    out = {"expected_total": round(lam, 2), "confidence": "signal",
-           "ref_avg": round(ref_avg_yellows, 2), "lines": {}}
-    for line in lines:
-        over = 1 - poisson.cdf(int(line), lam)
-        out["lines"][str(line)] = {
-            "over": round(over, 4), "under": round(1 - over, 4),
-            "over_fair": round(1 / over, 2) if over > 0.001 else 99,
+        missed = [
+            why
+            for ok, why in (
+                (n >= GATE_MIN_MATCHES, f"{n} matches scored, {GATE_MIN_MATCHES} needed"),
+                (skill >= GATE_MIN_SKILL, f"skill {skill:+.3f} under {GATE_MIN_SKILL}"),
+                (z >= GATE_MIN_Z, f"z {z:+.2f} under {GATE_MIN_Z}"),
+            )
+            if not ok
+        ]
+        result["stats"][stat] = block
+        result["gate"][stat] = {
+            "passed": not missed,
+            "skill": block["skill"],
+            "z": block["z"],
+            "n": n,
+            "reason": "; ".join(missed) or "passed",
         }
-    return out
+    if write:
+        BACKTEST_PATH.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(BACKTEST_PATH, result, indent=2)
+    return result
 
 
-def compute_expected_counts(home_team: str, away_team: str, matches_df,
-                            stats=("corners", "fouls", "yellow_cards"),
-                            window: int = 10) -> dict:
-    """Opponent-adjusted expected counts per stat for an upcoming match.
-
-    For each stat: exp_home = league_avg * (home_for/L) * (away_against/L), which
-    blends home's generation rate with away's concession rate (pre-match, no leak).
-    Returns {stat: (exp_home, exp_away)} for stats with enough history, else skipped.
-    """
-    import numpy as np
-    import pandas as pd
-
-    df = matches_df.sort_values("match_date")
-
-    def team_rate(team, stat):
-        games = df[(df["home_team"] == team) | (df["away_team"] == team)].tail(window)
-        if len(games) < 3:
-            return None, None
-        fors, against = [], []
-        for _, r in games.iterrows():
-            if r["home_team"] == team:
-                fors.append(r.get(f"home_{stat}")); against.append(r.get(f"away_{stat}"))
-            else:
-                fors.append(r.get(f"away_{stat}")); against.append(r.get(f"home_{stat}"))
-        fors = [x for x in fors if pd.notna(x)]
-        against = [x for x in against if pd.notna(x)]
-        return (np.mean(fors) if fors else None, np.mean(against) if against else None)
-
-    out = {}
-    for stat in stats:
-        hcol, acol = f"home_{stat}", f"away_{stat}"
-        if hcol not in df.columns or acol not in df.columns:
-            continue
-        L = df[hcol].add(df[acol], fill_value=0).div(2).tail(200).mean()
-        if not L or L <= 0:
-            continue
-        hf, ha = team_rate(home_team, stat)
-        af, aa = team_rate(away_team, stat)
-        if None in (hf, ha, af, aa):
-            continue
-        exp_h = L * (hf / L) * (aa / L)
-        exp_a = L * (af / L) * (ha / L)
-        out[stat] = (float(exp_h), float(exp_a))
-        # NOTE: no first-half comparative — there is no first-half corner/foul/card
-        # data in the repo, so a 1H split would require an invented share constant.
-        # Dropped rather than fabricate a number.
-    return out
+def read_gate(path: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Per stat: the gate ``validate`` last wrote. {} with no file or one that
+    cannot be read: nothing measured, nothing served."""
+    try:
+        gate = json.loads((path or BACKTEST_PATH).read_text()).get("gate")
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return gate if isinstance(gate, dict) else {}
 
 
-def all_comparative_markets(expected: dict, base_rates: dict | None = None) -> list:
-    """All comparative markets for a match.
+def served_rows(
+    home: str,
+    away: str,
+    day: Any,
+    matches: pd.DataFrame | None = None,
+    state: _State | None = None,
+    gate: dict | None = None,
+) -> list[dict[str, Any]]:
+    """The rows a page may show for one match: the stats whose gate passed."""
+    gate = read_gate() if gate is None else gate
+    passed = [s for s in STATS if (gate.get(s) or {}).get("passed")]
+    if not passed:
+        return []
+    cells = price(home, away, day, matches=matches, state=state)
+    return [
+        {
+            "stat": stat,
+            "label": STATS[stat],
+            "home_more": round(cells[stat]["home_more"], 4),
+            "level": round(cells[stat]["level"], 4),
+            "away_more": round(cells[stat]["away_more"], 4),
+            "exp_home": round(cells[stat]["exp_home"], 1),
+            "exp_away": round(cells[stat]["exp_away"], 1),
+            "tier": "A",
+            "skill": gate[stat].get("skill"),
+            "z": gate[stat].get("z"),
+            "n": gate[stat].get("n"),
+        }
+        for stat in passed
+        if stat in cells
+    ]
 
-    expected: {stat: (exp_home, exp_away)} opponent-adjusted expectations.
-    base_rates: live-computed base rates from compute_base_rates() (no hardcoding).
-    Returns a list of comparative_market dicts (full-match). First-half variants
-    can be added by passing half-scaled expectations under e.g. 'corners_1h'.
-    """
-    out = []
-    for stat, (eh, ea) in expected.items():
-        base = stat.replace("_1h", "")
-        if base not in STAT_CONFIG:
-            continue
-        m = comparative_market(base, eh, ea, base_rates=base_rates)
-        if stat.endswith("_1h"):
-            m["period"] = "1h"
-            m["label"] += " (1° tempo)"
-        out.append(m)
-    return out
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    found = validate()
+    for name, verdict in found["gate"].items():
+        print(
+            f"{name:<24} n={verdict.get('n', 0):<5} skill {verdict.get('skill')}  z {verdict.get('z')}  "
+            f"{'served' if verdict['passed'] else 'NOT served: ' + verdict['reason']}"
+        )
