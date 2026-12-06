@@ -759,40 +759,96 @@ def test_the_engine_does_not_write_over_a_bet_a_person_placed(journals, record, 
     assert out["withdrawn"] == 0 and journals.get_pending_bets(include_superseded=False)[0]["stake"] == 20
 
 
-def test_a_ticket_the_run_holds_keeps_its_matchs_one_slot(journals, record, real_money):
-    """Over 1.5 is ticketed as real money; its line then goes back to paper
-    (each line has its own gate). The row stands (journal_real_bets holds it),
-    and the next run took Over 2.5 on the same match as well: two real tickets
-    where the rules give a match one."""
-    from scripts.betting.betting_unified import UnifiedBettingEngine, held_tickets
-
-    record(OPEN)
-    engine = UnifiedBettingEngine()
-    match = "Udinese vs Lazio"
+def _two_lines(engine, match="Udinese vs Lazio"):
+    """The engine's Over 2.5 (real: it has beaten the price) and Over 1.5
+    (paper: no evidence) on one match."""
     over_25 = engine._make_bet(match, "2026-12-13", "O/U 2.5", "Over 2.5", 0.483, 0.40, 2.45, "Pinnacle",
                                2.45, 2.40, 5, min_edge_override=7.0)
     over_15 = engine._make_bet(match, "2026-12-13", "O/U 1.5", "Over 1.5", 0.80, 0.70, 1.45, "Pinnacle",
                                1.45, 1.40, 5, min_edge_override=5.0)
     assert over_25 is not None and over_15 is not None
-    assert (over_25.paper, over_15.paper) == (False, True), "2.5 has beaten the price, 1.5 has no evidence"
+    assert (over_25.paper, over_15.paper) == (False, True)
+    return over_25, over_15
+
+
+def _ticket(journals, market, selection, writer, match="Udinese vs Lazio", date="2026-12-13"):
+    return journals.add_bet({"match": match, "date": date, "market": market, "selection": selection,
+                             "odds": 1.45, "stake": 12.0, "edge_pct": 6.0, "pipeline_status": writer})
+
+
+def test_a_ticket_the_run_holds_keeps_its_matchs_one_slot(journals, record, real_money):
+    """Over 1.5 is ticketed as real money; its line then goes back to paper
+    (each line has its own gate). The row stands (journal_real_bets holds it),
+    and the next run took Over 2.5 on the same match as well: two real tickets
+    where the rules give a match one."""
+    from scripts.betting.betting_unified import UnifiedBettingEngine, standing_tickets
+
+    record(OPEN)
+    engine = UnifiedBettingEngine()
+    over_25, over_15 = _two_lines(engine)
 
     # nothing on the journal: the real line is taken
     real, paper = engine.select_books([over_25, over_15])
-    assert real == [over_25] and paper == [over_15] and held_tickets([over_15]) == []
+    assert real == [over_25] and paper == [over_15] and standing_tickets([over_25, over_15]) == []
 
     # Over 1.5 was ticketed by an earlier run, when its line staked real money
-    journals.add_bet({"match": match, "date": "2026-12-13", "market": "O/U 1.5", "selection": "Over 1.5",
-                      "odds": 1.45, "stake": 12.0, "edge_pct": 6.0, "pipeline_status": "current"})
-    (standing,) = held_tickets([over_15])
-    assert standing["stake"] == 12.0
-    for bet in (over_25, over_15):
-        bet.is_selected = False
+    _ticket(journals, "O/U 1.5", "Over 1.5", "current")
+    (standing,) = standing_tickets([over_25, over_15])
+    assert (standing["selection"], standing["stake"]) == ("Over 1.5", 12.0)
+    over_25.is_selected = over_15.is_selected = False
     real, paper = engine.select_books([over_25, over_15])
     assert real == [], "a second real ticket on a match that has one"
     assert paper == [over_15]
 
-    # a row somebody else wrote, or one already settled, holds nothing
-    assert held_tickets([over_25]) == []
+
+def test_the_engines_own_row_for_a_bet_it_still_makes_or_has_dropped_holds_nothing(journals, record, real_money):
+    """The run refreshes its own row of a selection it still makes with real
+    money and withdraws one it no longer makes: neither takes a slot, or the
+    engine would block its own bet and then withdraw the ticket."""
+    from scripts.betting.betting_unified import UnifiedBettingEngine, standing_tickets
+
+    record(OPEN)
+    engine = UnifiedBettingEngine()
+    over_25, over_15 = _two_lines(engine)
+    _ticket(journals, "O/U 2.5", "Over 2.5", "current")          # still a real candidate: refreshed
+    _ticket(journals, "O/U 3.5", "Over 3.5", "current")          # not a candidate any more: withdrawn
+    _ticket(journals, "O/U 1.5", "Over 1.5", "current", date="2026-05-03")   # the same fixture, another day
+    assert standing_tickets([over_25, over_15]) == []
+    real, _ = engine.select_books([over_25, over_15])
+    assert real == [over_25]
+
+
+def test_a_bet_a_person_placed_by_hand_has_its_matchs_slot(journals, record, real_money):
+    """The engine never withdraws or rewrites a row a person placed. The
+    portfolio still skipped it as "will be replaced by the current run": a
+    person takes Over 2.5 through the chat, a later run no longer selects it
+    and takes Over 1.5, and the match carries two real tickets."""
+    from scripts.betting.betting_unified import UnifiedBettingEngine, standing_tickets
+
+    record(OPEN)
+    engine = UnifiedBettingEngine()
+    over_25, over_15 = _two_lines(engine)
+    over_15.paper = False            # the day the 1.5 line stakes real money too
+    _ticket(journals, "O/U 2.5", "Over 2.5", "advisor_placed")
+    (theirs,) = standing_tickets([over_15])
+    assert theirs["pipeline_status"] == "advisor_placed"
+    real, _ = engine.select_books([over_15])
+    assert real == [], "the engine's bet on a match a person has already bet"
+
+    # another match is nobody's slot but its own
+    elsewhere, _ = _two_lines(engine, match="Roma vs Milan")
+    real, _ = engine.select_books([over_15, elsewhere])
+    assert real == [elsewhere]
+
+    # a promoted pick's mirror and a parlay are other books: they take no slot
+    # (one that did would have the engine withdraw its own ticket a cycle later)
+    journals.settle_bet(next(b["bet_id"] for b in journals.get_pending_bets()), "void")
+    _ticket(journals, "player_shots", "Thauvin Over 1.5", "pick:promoted")
+    _ticket(journals, "PARLAY", "2-leg parlay", "advisor_parlay")
+    assert standing_tickets([over_15]) == []
+    over_15.is_selected = False
+    real, _ = engine.select_books([over_15])
+    assert real == [over_15]
 
 
 def test_a_stake_is_not_raised_through_the_chat_while_real_stakes_are_off(journals, record, real_money, tmp_path,

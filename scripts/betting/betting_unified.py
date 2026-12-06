@@ -720,24 +720,48 @@ def _same_match_day(bet_date, kickoff: str) -> bool:
     return ko is not None and abs((ko.date() - day).days) <= 1
 
 
-def held_tickets(paper_candidates: List["ValueBet"]) -> List[dict]:
-    """The engine's own PENDING rows in the real journal for selections this
-    run can only make on paper (a market that lost real stakes, the family's
-    stop, a pause): the tickets journal_real_bets leaves standing.
+def standing_tickets(candidates: List["ValueBet"]) -> List[dict]:
+    """The PENDING rows of the real journal, on the matches this run prices,
+    that stand whatever the run selects:
 
-    Each is real money on its match. The book of real selections is built
-    around them (select_books): the run after Over 1.5 was ticketed and its
-    line went back to paper would otherwise take Over 2.5 as well, two real
-    tickets on a match the rules give one."""
-    if not paper_candidates:
+    - the engine's own row of a selection that is a PAPER candidate now (a
+      market that lost real stakes, the family's stop, a pause): the ticket
+      journal_real_bets holds instead of withdrawing;
+    - a row a person placed by hand, through the chat or the page: the engine
+      neither withdraws it nor writes its own numbers over it.
+
+    Each is real money on its match, and the book of real selections is built
+    around them (select_books). Without the first, the run after Over 1.5 was
+    ticketed and its line went back to paper took Over 2.5 as well; without
+    the second, a match a person had already bet got the engine's bet on its
+    other line: two real tickets where the rules give a match one, the first
+    outside every exposure cap. ("Will be replaced by the current run" was
+    the reason the portfolio skipped every pending row of a priced match. It
+    is true of the engine's own row for a selection it still makes with real
+    money, and of one it no longer makes at all, which is withdrawn.)
+
+    Not counted: a promoted pick's mirror and a parlay. They are other books
+    (the pick engine's, a person's multiple), written without asking this
+    one, and a slot they took would withdraw the engine's own ticket at its
+    next cycle.
+    """
+    if not candidates:
         return []
     from scripts.betting.bet_journal import _generate_bet_id, _load_journal
 
-    on_file = _load_journal().get("bets", {})
+    priced = {(b.match, str(b.date)[:10]) for b in candidates}
+    on_paper = {_generate_bet_id(b.date, b.match, b.market, b.selection) for b in candidates if b.paper}
     rows = []
-    for bet in paper_candidates:
-        row = on_file.get(_generate_bet_id(bet.date, bet.match, bet.market, bet.selection))
-        if isinstance(row, dict) and row.get("status") == "pending" and row.get("pipeline_status") == "current":
+    for bet_id, row in _load_journal().get("bets", {}).items():
+        if not isinstance(row, dict) or row.get("status") != "pending":
+            continue
+        if (row.get("match"), str(row.get("date") or "")[:10]) not in priced:
+            continue
+        writer = str(row.get("pipeline_status") or "")
+        if writer == "current":
+            if bet_id in on_paper:
+                rows.append(row)
+        elif not writer.startswith("pick:") and row.get("market") != "PARLAY":
             rows.append(row)
     return rows
 
@@ -2046,8 +2070,9 @@ class UnifiedBettingEngine:
         Bets are taken in order of expected profit until a cap binds: one a
         match, the per-match / daily / portfolio exposure, half the slip per
         market group, three bets on one club. ``held`` is the journal rows of
-        tickets this run leaves standing (held_tickets): each has its match's
-        slot and its share of the exposure before any candidate is taken.
+        tickets that stand whatever this run selects (standing_tickets): each
+        has its match's slot and its share of the exposure before any
+        candidate is taken.
         """
         cfg = self.cfg
         if not all_bets:
@@ -2254,13 +2279,14 @@ class UnifiedBettingEngine:
         exposure cap, so the day one O/U line earns real stakes and the other
         has not, a higher-ranked paper Over 1.5 would have dropped the real
         Over 2.5 on the same match."""
-        on_paper = [b for b in all_bets if b.paper]
-        standing = held_tickets(on_paper)
+        standing = standing_tickets(all_bets)
         if standing:
-            log.info("  %d ticket(s) already on the journal for selections that are paper now keep their match's slot: %s",
-                     len(standing), "; ".join(f"{r.get('match')} {r.get('selection')}" for r in standing[:4]))
+            log.info("  %d ticket(s) on the journal stand whatever this run selects and keep their match's slot: %s",
+                     len(standing), "; ".join(
+                         f"{r.get('match')} {r.get('selection')} ({r.get('pipeline_status') or 'placed by hand'})"
+                         for r in standing[:4]))
         real = self.optimize_portfolio([b for b in all_bets if not b.paper], held=standing)
-        paper = self.optimize_portfolio(on_paper)
+        paper = self.optimize_portfolio([b for b in all_bets if b.paper])
         return real, paper
 
     # -----------------------------------------------------------------
