@@ -187,6 +187,26 @@ def transfermarkt_files(kind: str, directory: Path | None = None) -> list[tuple[
     return sorted(found, reverse=True)
 
 
+def unreadable_pages(
+    kind: str, directory: Path | None = None, *, seasons: set[str] | None = None, through: str | None = None
+) -> list[str]:
+    """The dated pages of one kind that are on disk and cannot be read, by file
+    name; only ``seasons``, or the seasons up to ``through``, when given.
+
+    The lookups below skip such a page and log it (one unreadable page costs
+    one season). A caller that found nothing asks here which of "no page names
+    him" and "a page could not be looked at" it is."""
+    unread = []
+    for season, path in transfermarkt_files(kind, directory):
+        if (seasons is not None and season not in seasons) or (through is not None and season > through):
+            continue
+        try:
+            _page(path)
+        except Exception:  # noqa: BLE001 - pyarrow raises its own types for a damaged file
+            unread.append(path.name)
+    return unread
+
+
 def squad_listing_for(player: str, listed: list[str], teammates: list[str]) -> str | None:
     """The name a club's squad page lists ``player`` under, None when it does
     not name him unambiguously.

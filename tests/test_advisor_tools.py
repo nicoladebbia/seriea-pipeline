@@ -12,16 +12,34 @@ fixtures:
   same all-time profiles (Inter: 139 men back to 2014). Both are deleted; the
   tool reads `player_predictions.match_player_floors`, the engine that is
   scored walk-forward, and says each number's tier.
+
+- `get_player_stats` (820 lines, six sections) read four sources' files that
+  have not existed since the rebuild, each inside a broad `except`. For Lautaro
+  Martinez it returned no season goals or assists at all, a "Season 2025-26"
+  block of 38 matches (a date literal that joined two seasons) with tackles 0,
+  touches 0 and big chances 0 marked "Exact numbers", and a table of his
+  matches with a rating of "-". Asked for "Martinez" at Inter it returned
+  Lautaro's matches beside Josep Martinez's market value: its own name match,
+  first row that fits.
+- `get_match_players` answered every question with `{"error": "'rating'"}`: it
+  sorted the team sheet by a column the record does not hold.
+- `get_team_detail` had no scorers (the same dead file) and one "recent
+  result", from the snapshot of the last results fetch.
+
+They read the match record now, through the builders the pages use
+(`web/match_record.py`), and say what happened when there is nothing to show.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
+from tests.test_player_page import UNSOURCED, _row, pages  # noqa: F401 - `pages` is the player page's fixture
 from web import advisor
 
 ROOT = Path(advisor.__file__).resolve().parent.parent
@@ -50,13 +68,24 @@ def _man(pid: int, name: str, team: str, role: str, goal: float, source: str = "
     }
 
 
+def _engine(match_key, home, away, league, date=None):
+    return {
+        "home_players": [
+            _man(2, "Bench Man", "Inter", "mixed", 0.20),
+            _man(1, "First Striker", "Inter", "starter", 0.40),
+            _man(3, "New Signing", "Inter", "starter", 0.10, source="position_base"),
+        ],
+        "away_players": [_man(9, "Away Nine", "Torino", "starter", 0.25)],
+    }
+
+
 @pytest.fixture
 def fixture_on_file(tmp_path, monkeypatch):
     """One fixture, a gate file and a player table in a temp tree."""
     monkeypatch.setattr(advisor, "UPCOMING_DIR", tmp_path)
+    monkeypatch.setattr(advisor, "DATA_DIR", tmp_path)
     monkeypatch.setattr(advisor, "_PLAYER_GATE", tmp_path / "backtest.json")
-    monkeypatch.setattr(advisor, "_PLAYER_TABLE", tmp_path / "player_match_stats.parquet")
-    monkeypatch.setattr("config.settings.get_current_season", lambda: "2026-2027")
+    monkeypatch.setattr(advisor, "get_current_season", lambda: "2026-2027")
     (tmp_path / "predictions.json").write_text(
         json.dumps(
             {
@@ -84,9 +113,12 @@ def fixture_on_file(tmp_path, monkeypatch):
         rows.append(("2026-2027", f"2026-09-{10 + i:02d}", "Inter", 1, 90.0, goals, 0, shots, 0.5))
     rows.append(("2025-2026", "2026-03-01", "Inter", 1, 90.0, 4, 1, 9, 2.0))  # last season: not this season's total
     rows.append(("2026-2027", "2026-09-10", "Inter", 2, 0.0, 0, 0, 0, 0.0))  # on the bench, never came on
+    rows.append(("2026-2027", "2026-09-10", "Torino", 9, 90.0, 1, None, 2, None))  # no assist count, no xG on file
+    table = tmp_path / "external" / "sofascore"
+    table.mkdir(parents=True)
     pd.DataFrame(
         rows, columns=["season", "date", "team", "player_id", "minutes", "goals", "assists", "total_shots", "xg"]
-    ).to_parquet(tmp_path / "player_match_stats.parquet")
+    ).to_parquet(table / "player_match_stats.parquet")
     return tmp_path
 
 
@@ -95,14 +127,7 @@ def test_scorers_are_the_measured_engines_with_their_tier(fixture_on_file, monke
 
     def engine(match_key, home, away, league, date=None):
         asked.update(match=match_key, date=date)
-        return {
-            "home_players": [
-                _man(2, "Bench Man", "Inter", "mixed", 0.20),
-                _man(1, "First Striker", "Inter", "starter", 0.40),
-                _man(3, "New Signing", "Inter", "starter", 0.10, source="position_base"),
-            ],
-            "away_players": [_man(9, "Away Nine", "Torino", "starter", 0.25)],
-        }
+        return _engine(match_key, home, away, league, date)
 
     monkeypatch.setattr("scripts.betting.player_predictions.match_player_floors", engine)
     out = json.loads(advisor._tool_get_match_scorers({"home_team": "Inter", "away_team": "Torino"}))
@@ -124,6 +149,26 @@ def test_scorers_are_the_measured_engines_with_their_tier(fixture_on_file, monke
     assert "season_goals" not in bench and "season_goals" not in new
     assert out["top_scorer_overall"] == "First Striker"
     assert "tier" in out["_note"]
+
+
+def test_a_season_total_the_record_does_not_hold_is_none_not_zero(fixture_on_file, monkeypatch):
+    """The season totals were `int(sum())` over the column: a man whose matches
+    carry no xG had a season xG of 0.0, and no assist count read as 0 assists."""
+    monkeypatch.setattr("scripts.betting.player_predictions.match_player_floors", _engine)
+    out = json.loads(advisor._tool_get_match_scorers({"home_team": "Inter", "away_team": "Torino"}))
+    nine = out["away_scorers"][0]
+    assert (nine["season_matches"], nine["season_goals"], nine["season_shots"]) == (1, 1, 2)
+    assert nine["season_xg"] is None and nine["season_assists"] is None
+
+
+def test_scorers_say_when_the_season_totals_could_not_be_read(fixture_on_file, monkeypatch):
+    monkeypatch.setattr("scripts.betting.player_predictions.match_player_floors", _engine)
+    (fixture_on_file / "external" / "sofascore" / "player_match_stats.parquet").unlink()
+    out = json.loads(advisor._tool_get_match_scorers({"home_team": "Inter", "away_team": "Torino"}))
+    # the engine's numbers still stand; the totals are named as unread, not left out in silence
+    assert out["home_scorers"][0]["goal_prob"] == 0.40
+    assert "season_goals" not in out["home_scorers"][0]
+    assert "player_match_stats.parquet is not on disk" in out["season_totals_detail"]
 
 
 def test_a_match_nobody_can_price_says_so(fixture_on_file, monkeypatch):
@@ -154,3 +199,507 @@ def test_the_betting_page_lists_the_predicted_forwards_and_no_typed_in_goal_chan
     assert "player_props" not in page
     assert "anytime_goal_prob" not in page
     assert "Likely Scorers" in page
+
+
+# --- the player, team and played-match tools read the match record ----------------
+
+
+@pytest.fixture
+def record(pages, tmp_path, monkeypatch):  # noqa: F811 - the imported fixture, asked for by name
+    """The player page's small record (`tests/test_player_page.py::pages`) with
+    the advisor reading the same tree, an away side for one match, that match's
+    incidents and a match table. Returns the dashboard's test client."""
+    monkeypatch.setattr(advisor, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(advisor, "UPCOMING_DIR", tmp_path / "upcoming")
+    monkeypatch.setattr(advisor, "_PLAYER_GATE", tmp_path / "backtest.json")
+    monkeypatch.setattr(advisor, "get_current_season", lambda: "2026-2027")
+    (tmp_path / "upcoming").mkdir()
+
+    table = tmp_path / "external" / "sofascore" / "player_match_stats.parquet"
+    away = _row(
+        "2026-2027",
+        "2026-09-05",
+        2,
+        "Napoli",
+        "Inter",
+        50,
+        "Away Striker",
+        "F",
+        goals=1.0,
+        total_shots=2.0,
+        shots_on_target=1.0,
+        xg=0.76,
+        home_team="Inter",
+        away_team="Napoli",
+        is_home=False,
+    )
+    others = [
+        # came on in that match; the feed has no minutes for him (33 such rows in the record)
+        _row("2026-2027", "2026-09-05", 2, "Inter", "Napoli", 51, "Home Sub", "M", starter=False, minutes=None),
+        _row("2026-2027", "2026-09-12", 20, "Napoli", "Lecce", 60, "Rasmus Højlund", "F", goals=1.0, xg=0.6),
+        # one surname, nobody of this season; the surname's first letter is one man's initial
+        _row("2017-2018", "2018-02-11", 21, "Inter", "Bologna", 61, "Lisandro López", "D"),
+        _row("2017-2018", "2018-03-04", 22, "Udinese", "Roma", 62, "Maxi López", "F", goals=1.0, xg=0.5),
+        # a whole name that is one word of a later player's
+        _row("2012-2013", "2013-04-07", 23, "Milan", "Genoa", 63, "Robinho", "F", goals=1.0, xg=0.3),
+        _row("2026-2027", "2026-09-13", 24, "Genoa", "Como", 64, "Robinho Junior", "F"),
+        # ... and of a later team-mate's, at the same club
+        _row("2019-2020", "2019-11-03", 25, "Fiorentina", "Parma", 65, "Pedro", "F"),
+        _row("2026-2027", "2026-09-13", 26, "Fiorentina", "Monza", 66, "Pedro Gonçalves", "M", goals=1.0, xg=0.2),
+    ]
+    pd.DataFrame([*pd.read_parquet(table).to_dict("records"), away, *others]).to_parquet(table)
+
+    def incident(kind, minute, home, player, **more):
+        row = {
+            "match_id": 2,
+            "incident_type": kind,
+            "incident_class": more.pop("incident_class", None),
+            "minute": minute,
+            "added_time": more.pop("added_time", None),
+            "player_name": player,
+            "is_home": home,
+            "player_in_name": None,
+            "card_type": None,
+            "goal_type": None,
+            "assist_player": None,
+            "source": "espn",
+        }
+        row.update(more)
+        return row
+
+    pd.DataFrame(
+        [
+            incident("goal", 70, True, "Lautaro Martínez", goal_type="regular"),
+            incident("goal", 12, True, "Lautaro Martínez", goal_type="regular", assist_player="Home Winger"),
+            incident("goal", 45, False, "Away Striker", goal_type="penalty", added_time=2),
+            incident("card", 30, True, "Lautaro Martínez", card_type="yellow"),
+            incident("substitution", 60, True, "Home Winger", player_in_name="Home Sub"),
+            {**incident("goal", 5, True, "Somebody Else"), "match_id": 11},  # another match's goal
+        ]
+    ).to_parquet(tmp_path / "external" / "sofascore" / "match_incidents.parquet")
+
+    def match(date, home, away_team, home_score, away_score, home_xg=None, away_xg=None):
+        return {
+            "match_id": f"{date}_{home}_{away_team}",
+            "match_date": pd.Timestamp(date),
+            "season": "2026-2027",
+            "home_team": home,
+            "away_team": away_team,
+            "home_score": home_score,
+            "away_score": away_score,
+            "home_xg": home_xg,
+            "away_xg": away_xg,
+        }
+
+    (tmp_path / "parsed").mkdir()
+    pd.DataFrame(
+        [
+            match("2026-08-23", "Milan", "Inter", 3.0, 1.0, 1.9, 0.8),
+            match("2026-09-05", "Inter", "Napoli", 2.0, 1.0, 2.41, 0.76),
+            match("2026-09-20", "Torino", "Inter", 0.0, 0.0),
+            match("2026-10-10", "Inter", "Parma", 2.0, 1.0, 0.23, 1.1),
+            match("2026-10-17", "Roma", "Lazio", 1.0, 0.0),
+            match("2026-12-13", "Inter", "Torino", None, None),  # still to play: not a result
+        ]
+    ).to_parquet(tmp_path / "parsed" / "matches.parquet")
+    return pages
+
+
+def _stats(args: dict) -> dict:
+    return json.loads(advisor._tool_get_player_stats(args))
+
+
+def _page(client, team: str, name: str) -> dict:
+    return client.get(f"/api/player/{team}/{name}").get_json()
+
+
+def _leaves(value) -> list:
+    """Every value a payload holds, at any depth."""
+    if isinstance(value, dict):
+        return [leaf for inner in value.values() for leaf in _leaves(inner)]
+    if isinstance(value, list):
+        return [leaf for inner in value for leaf in _leaves(inner)]
+    return [value]
+
+
+def test_a_players_numbers_are_his_pages(record):
+    page = _page(record, "Inter", "Lautaro Martínez")
+    out = _stats({"player": "lautaro martinez"})  # no accent, no capitals: a chat question
+
+    assert (out["record"], out["transfermarkt"]) == ("ok", "ok")
+    assert out["player"] == page["player"] and out["player"]["team"] == "Inter"
+    assert out["season_stats"] == page["season_stats"]
+    assert (out["season_stats"]["season"], out["played_this_season"]) == ("2026-2027", True)
+    # the page's own sums: two matches this season, the third is last season's
+    assert (out["season_stats"]["matches"], out["season_stats"]["goals"], out["season_stats"]["minutes"]) == (2, 2, 120)
+    assert out["career"] == {key: value for key, value in page["career"].items() if key != "recent"}
+    assert out["last_10_matches"]["goals"] == page["career"]["recent"]["goals"] == 3
+    assert out["market_value_history"] == page["market_value_history"]
+    # his last matches are the top of the page's log, number for number
+    assert len(out["last_matches"]) == len(page["match_log"]) == 3
+    for mine, his in zip(out["last_matches"], page["match_log"], strict=True):
+        assert {key: value for key, value in mine.items() if key != "match"} == {
+            key: his[key] for key in mine if key != "match"
+        }
+    assert out["last_matches"][0]["match"] == "Inter 2-1 Parma"
+    # one line per season at each club, the page's rows
+    assert [(club["team"], club["matches"]) for club in out["clubs"]] == [("Inter", 3)]
+    by_season = page["career_history"][0]["by_season"]
+    assert [(line["season"], line["goals"], line["xg"]) for line in out["clubs"][0]["seasons"]] == [
+        (line["season"], line["goals"], line["xg"]) for line in by_season
+    ]
+
+
+def test_a_keepers_answer_carries_his_saves(record):
+    page = _page(record, "Inter", "Josep Martínez")
+    out = _stats({"player": "Josep Martinez"})
+    assert out["player"]["is_gk"] is True
+    assert (out["season_stats"]["saves"], out["last_matches"][0]["saves"]) == (3, 3)
+    assert out["career"]["clean_sheets"] == page["career"]["clean_sheets"] == 1
+    assert [club["team"] for club in out["clubs"]] == ["Inter", "Genoa"]
+    # no league match of his in two seasons between Genoa and Inter: the record does not say why
+    assert out["seasons_without_a_league_match"] == ["2024-2025", "2025-2026"]
+
+
+def test_a_transfermarkt_number_is_the_players_own(record):
+    """FAILS ON THE OLD TOOL: it matched the market block on its own, first row
+    whose name fits, and put Josep Martinez's value and fee under Lautaro's
+    matches."""
+    lautaro = _stats({"player": "Lautaro Martinez"})
+    assert lautaro["player"]["market_value_eur"] == 85_000_000
+    arrival = lautaro["player"]["arrival"]
+    assert (arrival["fee_eur"], arrival["from_club"], arrival["season"]) == (25_000_000, "Racing Club", "2018-2019")
+    # nothing of his team-mate's (EUR 14M from Genoa, valued at 10M) is anywhere in the answer
+    said = _leaves(lautaro)
+    assert 14_000_000 not in said and 10_000_000 not in said and "Genoa" not in json.dumps(lautaro)
+
+    josep = _stats({"player": "Josep Martinez"})["player"]
+    assert (josep["market_value_eur"], josep["arrival"]["fee_eur"]) == (10_000_000, 14_000_000)
+
+
+def test_a_surname_two_men_share_names_both_and_answers_with_neither(record):
+    """FAILS ON THE OLD TOOL: "Martinez" at Inter came back as one payload,
+    Lautaro's matches and Josep's market value."""
+    out = _stats({"player": "Martinez", "team": "Inter"})
+    assert out["record"] == "ambiguous"
+    assert {(man["name"], man["team"]) for man in out["candidates"]} == {
+        ("Lautaro Martínez", "Inter"),
+        ("Josep Martínez", "Inter"),
+    }
+    assert "player" not in out and "season_stats" not in out and "market_value_eur" not in json.dumps(out)
+
+
+def test_two_men_with_one_name_are_two_men(record):
+    # by name alone the record cannot say which Danilo: both are named, with their clubs
+    out = _stats({"player": "Danilo"})
+    assert out["record"] == "ambiguous"
+    assert [(man["team"], man["last_match"]) for man in out["candidates"]] == [
+        ("Juventus", "2024-12-14"),
+        ("Udinese", "2011-04-03"),
+    ]
+    # with his club he is one man: his own value from his own season's page, not the
+    # 19-year-old Danilo's on another club's page this season
+    juventus = _stats({"player": "Danilo", "team": "Juventus"})
+    assert (juventus["record"], juventus["player"]["team"]) == ("ok", "Juventus")
+    assert (juventus["player"]["market_value_eur"], juventus["player"]["market_value_season"]) == (
+        3_500_000,
+        "2024-2025",
+    )
+    assert "contract_until" not in juventus["player"]  # a contract on a page of seasons ago is history
+    # his last league match is two seasons back: the answer says so
+    assert (juventus["season_stats"]["season"], juventus["played_this_season"]) == ("2024-2025", False)
+
+
+def test_a_shared_surname_is_never_answered_with_the_man_whose_initial_it_shares(record):
+    """Found by the review of the first version, which asked the page's matcher:
+    its last rule is "same last word, same first letter", and for a question of
+    one word the first letter is the surname's own. "Lopez" came back as
+    Lisandro López out of seven men, "Maggio" as Mattia and "Motta" as Marco."""
+    out = _stats({"player": "Lopez"})
+    assert out["record"] == "ambiguous"
+    assert [(man["name"], man["team"]) for man in out["candidates"]] == [
+        ("Maxi López", "Udinese"),
+        ("Lisandro López", "Inter"),
+    ]
+    # an initial stands for a word of his name that begins with it, and for nothing else
+    assert _stats({"player": "M. Lopez"})["player"]["name"] == "Maxi López"
+    assert _stats({"player": "L. Martinez"})["player"]["name"] == "Lautaro Martínez"
+    assert _stats({"player": "J. Martinez"})["player"]["name"] == "Josep Martínez"
+    assert _stats({"player": "X. Martinez"})["record"] == "no_player"
+
+
+def test_a_letter_no_accent_can_be_stripped_from_is_still_found(record):
+    """The first version answered "The match record holds no player called
+    'Hojlund'. Say so." for a man with a match that week: ø is not an o with an
+    accent, and neither are ı, ł, đ or ß."""
+    for asked in ("Hojlund", "rasmus hojlund", "Rasmus Højlund"):
+        out = _stats({"player": asked})
+        assert (out["record"], out["player"]["name"], out["player"]["team"]) == ("ok", "Rasmus Højlund", "Napoli")
+    assert _stats({"player": "MBala Nzola"})["player"]["name"] == "M'Bala Nzola"  # the apostrophe is not a letter
+
+
+def test_a_whole_name_is_not_hidden_behind_a_longer_one(record):
+    """The first version looked at this season's men first and stopped there:
+    "Robinho" was Robinho Junior and the man listed as Robinho was never offered."""
+    out = _stats({"player": "Robinho"})
+    assert out["record"] == "ambiguous"
+    assert [(man["name"], man["team"]) for man in out["candidates"]] == [
+        ("Robinho Junior", "Genoa"),
+        ("Robinho", "Milan"),
+    ]
+    assert _stats({"player": "Robinho", "team": "Milan"})["season_stats"]["season"] == "2012-2013"
+    assert _stats({"player": "Robinho Junior"})["player"]["team"] == "Genoa"
+    # the same at ONE club: his name as the record writes it, with his club, is him
+    pedro = _stats({"player": "Pedro", "team": "Fiorentina"})
+    assert (pedro["player"]["name"], pedro["season_stats"]["season"], pedro["played_this_season"]) == (
+        "Pedro",
+        "2019-2020",
+        False,
+    )
+    assert _stats({"player": "Pedro Goncalves"})["season_stats"]["season"] == "2026-2027"
+    # one man of this season fits "Goncalves" and nobody is listed under that word alone: it is him
+    assert _stats({"player": "Goncalves"})["player"]["name"] == "Pedro Gonçalves"
+
+
+def test_every_man_of_the_record_is_reached_by_his_own_name_and_club(record, tmp_path):
+    table = pd.read_parquet(tmp_path / "external" / "sofascore" / "player_match_stats.parquet")
+    latest = table.sort_values("date").groupby("player_id").tail(1)
+    assert len(latest) >= 15
+    for row in latest.itertuples():
+        out = _stats({"player": row.player_name, "team": row.team})
+        assert (out["record"], out["player"]["name"], out["player"]["team"]) == ("ok", row.player_name, row.team)
+        assert out["career"]["matches"] == int((table["player_id"] == row.player_id).sum())
+
+
+def test_what_a_long_answer_loses_is_the_oldest_seasons(record):
+    """Telegram cuts a tool answer at 6,000 characters from the end."""
+    keys = list(_stats({"player": "Josep Martinez"}))
+    assert keys[:4] == ["query", "record", "transfermarkt", "_note"]
+    assert keys[-1] == "clubs" and keys.index("market_value_history") < keys.index("clubs")
+
+
+def test_a_transfermarkt_page_that_cannot_be_read_is_said_not_shown_as_no_value(record, tmp_path):
+    pages_dir = tmp_path / "external" / "transfermarkt"
+    for transfers in pages_dir.glob("transfers_*.parquet"):
+        _damage(transfers)
+    out = _stats({"player": "Lautaro Martinez"})
+    # the squad pages were read: his value stands; the fee could not be, and the answer says so
+    assert (out["transfermarkt"], out["player"]["market_value_eur"]) == ("ok", 85_000_000)
+    assert out["transfermarkt_arrival"] == "unreadable" and "arrival" not in out["player"]
+    for squad in pages_dir.glob("market_values_*.parquet"):
+        _damage(squad)
+    out = _stats({"player": "Josep Martinez"})
+    assert (out["record"], out["transfermarkt"]) == ("ok", "unreadable")
+    assert "market_value_eur" not in out["player"] and out["market_value_history"] == []
+    assert out["season_stats"]["saves"] == 3  # the record's numbers are untouched
+
+
+def test_a_club_that_went_down_is_still_in_the_record(record):
+    # Palermo is not one of this season's clubs; the record holds its matches
+    out = _stats({"player": "Miccoli", "team": "Palermo"})
+    assert (out["record"], out["player"]["name"], out["player"]["team"]) == ("ok", "Fabrizio Miccoli", "Palermo")
+    # one of his two matches predates shot locations: the xG is the other's, and its rate too
+    assert (out["career"]["matches"], out["career"]["xg_matches"], out["career"]["xg"]) == (2, 1, 0.4)
+    assert out["last_matches"][-1]["xg"] is None
+    assert out["seasons_without_a_league_match"] == ["2011-2012"]
+    assert "error" in _stats({"player": "Miccoli", "team": "Atlantis"})
+
+
+def test_a_player_the_record_does_not_hold_is_no_player(record):
+    out = _stats({"player": "Zlatan Nobody"})
+    assert out["record"] == "no_player" and "no player called 'Zlatan Nobody'" in out["record_detail"]
+    assert "season_stats" not in out and "player" not in out
+    # asked for at a club: still nobody, and no squad page names him either
+    at_club = _stats({"player": "Zlatan Nobody", "team": "Inter"})
+    assert (at_club["record"], at_club["transfermarkt"]) == ("no_player", "no_listing")
+    assert at_club["player"] == {"name": "Zlatan Nobody", "team": "Inter"}
+    assert "season_stats" not in at_club
+
+
+def _delete(path: Path) -> None:
+    path.unlink()
+
+
+def _damage(path: Path) -> None:
+    path.write_bytes(b"this is not a parquet file")
+
+
+def _empty(path: Path) -> None:
+    pd.read_parquet(path).head(0).to_parquet(path)
+
+
+def _drop_player_id(path: Path) -> None:
+    pd.read_parquet(path).drop(columns=["player_id"]).to_parquet(path)
+
+
+@pytest.mark.parametrize(
+    ("spoil", "reason"),
+    [
+        (_delete, "is not on disk"),
+        (_damage, "could not be read"),
+        (_empty, "holds no rows"),
+        (_drop_player_id, "has no column player_id"),
+    ],
+)
+def test_a_table_that_cannot_be_read_is_unreadable_not_no_player(record, tmp_path, spoil, reason):
+    """FAILS ON THE OLD TOOL: every read sat inside `except Exception`, so a
+    missing file was "no stats for this player"."""
+    spoil(tmp_path / "external" / "sofascore" / "player_match_stats.parquet")
+    for out in (
+        _stats({"player": "Lautaro Martinez"}),
+        json.loads(advisor._tool_get_match_players({"home": "Inter", "away": "Napoli"})),
+    ):
+        assert out["record"] == "unreadable"
+        assert "data/external/sofascore/player_match_stats.parquet" in out["record_detail"]
+        assert reason in out["record_detail"]
+        assert "season_stats" not in out and "home_team_sheet" not in out
+    team = json.loads(advisor._tool_get_team_detail({"team": "Inter"}))
+    assert team["record"] == "unreadable" and "top_scorers" not in team
+    assert f"scorers: data/external/sofascore/player_match_stats.parquet {reason}" in team["record_detail"]
+    # the other table was read: its block is there
+    assert len(team["recent_results"]) == 4
+
+
+def test_the_team_tools_results_and_scorers_are_the_match_records(record, tmp_path):
+    """FAILS ON THE OLD TOOL: recent results were the last results fetch's
+    snapshot (one row on 2026-12-05) and the scorers a file that is gone."""
+    (tmp_path / "upcoming" / "results.json").write_text(
+        json.dumps(
+            {
+                "results": [
+                    {"home_team": "Inter", "away_team": "Roma", "home_score": 9, "away_score": 9, "date": "2026-12-01"}
+                ]
+            }
+        )
+    )
+    out = json.loads(advisor._tool_get_team_detail({"team": "Inter"}))
+    assert out["record"] == "ok" and "record_detail" not in out
+    # the match table's played rows, newest first; the fixture still to play is not one of them
+    assert [(r["date"], r["match"], r["score"], r["venue"], r["outcome"]) for r in out["recent_results"]] == [
+        ("2026-10-10", "Inter vs Parma", "2-1", "home", "win"),
+        ("2026-09-20", "Torino vs Inter", "0-0", "away", "draw"),
+        ("2026-09-05", "Inter vs Napoli", "2-1", "home", "win"),
+        ("2026-08-23", "Milan vs Inter", "3-1", "away", "loss"),
+    ]
+    away_day = out["recent_results"][3]
+    assert (away_day["xg_for"], away_day["xg_against"]) == (0.8, 1.9)
+    # a match with no xG on file has none, not 0.0
+    assert out["recent_results"][1]["xg_for"] is None
+    # this season's scorers at the club, the player page's own totals
+    assert out["scorers_season"] == "2026-2027"
+    page = _page(record, "Inter", "Lautaro Martínez")["season_stats"]
+    assert out["top_scorers"] == [
+        {
+            "player": "Lautaro Martínez",
+            **{key: page[key] for key in ("matches", "starts", "minutes", "goals", "assists", "xg", "xa")},
+            "total_shots": page["total_shots"],
+            "goals_per_90": page["goals_per_90"],
+        }
+    ]
+    assert [(man["player"], man["assists"]) for man in out["top_assisters"]] == [("Lautaro Martínez", 1)]
+
+
+def test_a_played_matchs_team_sheets_and_events_are_the_records(record):
+    """FAILS ON THE OLD TOOL: `{"error": "'rating'"}` for every match."""
+    out = json.loads(advisor._tool_get_match_players({"home": "Napoli", "away": "Inter"}))  # either order
+    assert (out["record"], out["match"], out["date"], out["score"]) == ("ok", "Inter vs Napoli", "2026-09-05", "2-1")
+    home = out["home_team_sheet"].splitlines()
+    assert home[0] == "### Inter"
+    assert (
+        home[1]
+        == "| Player | Pos | XI | Min | G | A | Shots | SoT | xG | xA | Fouls | Fouled | Offside | YC | RC | Saves |"
+    )
+    # keeper first, the record's numbers; '-' where the record counts nothing for him
+    assert home[3] == "| Josep Martínez | G | XI | 90 | 0 | 0 | 0 | 0 | 0.0 | 0.0 | 0 | 0 | 0 | 0 | 0 | 3 |"
+    assert home[4] == "| Lautaro Martínez | F | XI | 90 | 2 | 1 | 6 | 3 | 2.18 | 0.16 | 0 | 0 | 0 | 1 | 0 | - |"
+    # minutes the record does not hold are a dash, not 0 (the page's payload said 0)
+    assert home[5] == "| Home Sub | M | sub | - | 0 | 0 | 0 | 0 | 0.0 | 0.0 | 0 | 0 | 0 | 0 | 0 | - |"
+    assert out["away_team_sheet"].splitlines()[3].startswith("| Away Striker | F | XI | 90 | 1 | 0 | 2 | 1 | 0.76 |")
+    # the match's own incidents, in order, each with the side it counted for
+    assert out["goals"] == [
+        {"minute": "12'", "team": "Inter", "scorer": "Lautaro Martínez", "assist": "Home Winger"},
+        {"minute": "45+2'", "team": "Napoli", "scorer": "Away Striker", "type": "penalty"},
+        {"minute": "70'", "team": "Inter", "scorer": "Lautaro Martínez"},
+    ]
+    assert out["cards"] == [{"minute": "30'", "team": "Inter", "player": "Lautaro Martínez", "card": "yellow"}]
+    assert out["substitutions"] == [{"minute": "60'", "team": "Inter", "on": "Home Sub", "off": "Home Winger"}]
+    assert "not_yet_played" not in out
+
+
+def test_a_fixture_still_to_play_is_not_the_match_on_the_sheet(record, tmp_path):
+    (tmp_path / "upcoming" / "predictions.json").write_text(
+        json.dumps({"predictions": [{"home_team": "Napoli", "away_team": "Inter", "date": "2027-01-17"}]})
+    )
+    out = json.loads(advisor._tool_get_match_players({"home": "Napoli", "away": "Inter"}))
+    # the sheet is the last PLAYED meeting, and the answer says the fixture is another match
+    assert (out["match"], out["date"]) == ("Inter vs Napoli", "2026-09-05")
+    assert (out["not_yet_played"]["match"], out["not_yet_played"]["date"]) == ("Napoli vs Inter", "2027-01-17")
+
+
+def test_a_match_the_record_does_not_hold_is_no_match(record, tmp_path):
+    # in the match table with a score, but no player rows: the tool does not make a sheet up
+    out = json.loads(advisor._tool_get_match_players({"home": "Torino", "away": "Inter"}))
+    assert out["record"] == "no_match" and "home_team_sheet" not in out
+    assert json.loads(advisor._tool_get_match_players({"home": "Inter", "date": "2026-09-06"}))["record"] == "no_match"
+    # one club: its most recent match in the table
+    assert json.loads(advisor._tool_get_match_players({"home": "Inter"}))["date"] == "2026-10-10"
+    assert "error" in json.loads(advisor._tool_get_match_players({"home": "Inter", "away": "inter"}))
+    # the sheets stand when the events cannot be read, and the answer says which is missing
+    (tmp_path / "external" / "sofascore" / "match_incidents.parquet").unlink()
+    out = json.loads(advisor._tool_get_match_players({"home": "Inter", "away": "Napoli"}))
+    assert out["record"] == "ok" and "Lautaro" in out["home_team_sheet"]
+    assert "goals" not in out and "match_incidents.parquet is not on disk" in out["events_detail"]
+
+
+def _names(value) -> list[str]:
+    """Every key of a payload and every heading of a table inside it."""
+    if isinstance(value, dict):
+        return [name for key, inner in value.items() for name in (str(key), *_names(inner))]
+    if isinstance(value, list):
+        return [name for inner in value for name in _names(inner)]
+    if isinstance(value, str) and value.startswith("### "):
+        return [cell.strip() for cell in value.splitlines()[1].strip("|").split("|")]
+    return []
+
+
+def test_no_tool_names_a_stat_the_record_does_not_hold(record, monkeypatch):
+    """FAILS ON THE OLD TOOLS: Rating, KeyP, tackles, touches, duels and big
+    chances were keys and table headings, every one a dash or a 0."""
+    monkeypatch.setattr("scripts.betting.player_predictions.match_player_floors", _engine)
+    payloads = [
+        _stats({"player": "Lautaro Martinez"}),
+        _stats({"player": "Josep Martinez"}),
+        json.loads(advisor._tool_get_team_detail({"team": "Inter"})),
+        json.loads(advisor._tool_get_match_players({"home": "Inter", "away": "Napoli"})),
+        json.loads(advisor._tool_get_match_scorers({"home_team": "Inter", "away_team": "Torino"})),
+    ]
+    unsourced = (*UNSOURCED, "keyp", "tkl", "pass", "salary", "wage", "ppda")
+    for payload in payloads:
+        names = _names(payload)
+        assert len(names) > 10  # the walk found the payload's keys
+        assert [name for name in names if any(word in name.lower() for word in unsourced)] == []
+    assert "Shots" in _names(payloads[3]) and "season_stats" in _names(payloads[0])
+
+
+def test_the_advisor_reads_no_source_that_is_gone():
+    """The tool descriptions and the prompt promised ratings, key passes, wages,
+    a second xG feed and World Cup form; the code read their files."""
+    source = (ROOT / "web" / "advisor.py").read_text().lower()
+    for gone in (
+        r"\bunderstat\b",
+        "fbref",
+        "capology",
+        "worldcup",
+        "world_cup",
+        "intl_player",
+        r"[^_]player_stats\.parquet",
+        "current_squads",
+    ):
+        assert not re.search(gone, source), gone
+    # the record's tables keep their old folder: the only lines that name it
+    assert [line for line in source.splitlines() if "sofascore" in line and '"external", "sofascore"' not in line] == []
+    described = {tool["name"]: tool["description"].lower() for tool in advisor.TOOL_DEFINITIONS}
+    for tool in ("get_player_stats", "get_match_players", "get_team_detail"):
+        assert "match record" in described[tool]
+    for tool in ("get_player_stats", "get_match_players"):
+        assert "no match rating" in described[tool]
