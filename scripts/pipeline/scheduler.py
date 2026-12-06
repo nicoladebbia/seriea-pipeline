@@ -1363,6 +1363,34 @@ def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
 # PIPELINE EXECUTION
 # =============================================================================
 
+def refresh_odds_api_fixture_list(max_age_h: float = 24.0) -> int | None:
+    """Re-list ``data/upcoming/matches.json`` from the Odds API when it is
+    missing or older than ``max_age_h``. Returns how many matches were written,
+    None when nothing was asked (fresh file, or no key) or nothing came back.
+
+    Until 2026-12-05 the daily run asked whatever the state: with no key the
+    request went out with an empty ``apiKey`` (a 401 logged as ERROR twice a
+    day), the file never existed so it was "999h old" at every run, and
+    "Fixtures refreshed" was logged after a refresh that wrote nothing.
+    """
+    import os
+
+    from scripts.data import fetch_upcoming_matches as fum
+    from scripts.data.odds_fetcher import check_api_key
+
+    if fum.OUTPUT_PATH.exists():
+        age_h = (now_utc() - datetime.fromtimestamp(os.path.getmtime(fum.OUTPUT_PATH), tz=UTC)).total_seconds() / 3600
+        if age_h <= max_age_h:
+            return None
+    if not check_api_key():
+        return None
+    matches = fum.get_upcoming_matches()
+    if not matches:
+        return None
+    fum.save_upcoming_matches(matches)
+    return len(matches)
+
+
 def run_pipeline(bankroll: float = 0, quick: bool = False, leagues: list = None) -> bool:
     """Execute the betting pipeline with health check + risk controls gates.
 
@@ -1386,23 +1414,15 @@ def run_pipeline(bankroll: float = 0, quick: bool = False, leagues: list = None)
     log.info("STARTING SCHEDULED PIPELINE RUN (leagues: %s)", ", ".join(leagues))
     log.info("=" * 60)
 
-    # Refresh fixtures if stale (>24h) — pipeline needs fresh fixture list
+    # The Odds API's own fixture list (matches.json), a day old at most. It is
+    # the THIRD source of fixtures (the season calendar leads) and exists only
+    # with a key: without one nothing is asked and nothing is said here.
     try:
-        import os
-        _fixtures_path = DATA_DIR / "upcoming" / "matches.json"
-        _fixtures_age_h = 999
-        if _fixtures_path.exists():
-            _fixtures_age_h = (now_utc() - datetime.fromtimestamp(os.path.getmtime(_fixtures_path), tz=UTC)).total_seconds() / 3600
-        if _fixtures_age_h > 24:
-            log.info("Fixtures are %.0fh old — refreshing...", _fixtures_age_h)
-            from scripts.data.fetch_upcoming_matches import get_upcoming_matches, save_upcoming_matches
-            matches = get_upcoming_matches()
-            if matches:
-                save_upcoming_matches(matches)
-                log.info("Refreshed %d upcoming matches", len(matches))
-            log.info("Fixtures refreshed")
+        refreshed = refresh_odds_api_fixture_list()
+        if refreshed is not None:
+            log.info("Odds API fixture list refreshed: %d upcoming matches", refreshed)
     except Exception as e:
-        log.warning("Fixture refresh failed: %s — continuing with stale data", e)
+        log.warning("Odds API fixture list refresh failed: %s (the season calendar is the fixture list)", e)
 
     # Health check gate — abort on critical system issues
     try:
