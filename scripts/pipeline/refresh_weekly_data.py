@@ -24,6 +24,12 @@ plus the one table nothing else writes:
                      again, walk-forward (``comparative_markets.validate``): the
                      gate file the projections page reads before it shows one
                      of those rows. Nothing else writes it
+  8. goal_timing     the goal-timing simulator's files taken again
+                     (``goal_process.retake``): the profile and the red-card
+                     multipliers on every season of the record, the rare-event
+                     table, and the gate on the row a page is served. The
+                     matchweek retrain takes the gate after a release; nothing
+                     else writes the other three
 
 No Odds API call. Each step is independent: one failing does not stop the
 others, and the exit code is 1 when any of them failed.
@@ -187,6 +193,26 @@ def step_who_makes_more() -> StepResult:
     )
 
 
+def step_goal_timing() -> StepResult:
+    """The simulator's profile, red-card multipliers, rare-event table and
+    gate. A market that does not pass is a measurement; a gate that could not
+    be taken at all (a model in use with no out-of-fold file) is a failed step:
+    every simulator row is then shown unmeasured."""
+    from scripts.models import goal_process
+
+    out = goal_process.retake()
+    gate = out["gate"]
+    if gate.get("unmeasured"):
+        return StepResult(False, f"the gate could not be taken: {gate['unmeasured']}")
+    passed = sum(1 for verdict in gate["gate"].values() if verdict.get("passed"))
+    return StepResult(
+        True,
+        f"profile on {out['profile_matches']} matches, red cards on {out['red_card_matches']}, "
+        f"{out['rare_events']} rare-event rates; {passed} of {len(gate['gate'])} markets pass "
+        f"on {gate['n_matches']} matches",
+    )
+
+
 #: In order. A new step must be one that can succeed from this machine (module docstring).
 STEPS: tuple[tuple[str, Callable[[], StepResult]], ...] = (
     ("espn_record", step_espn_record),
@@ -196,6 +222,7 @@ STEPS: tuple[tuple[str, Callable[[], StepResult]], ...] = (
     ("player_floors", step_player_floors),
     ("lineup_gate", step_lineup_gate),
     ("who_makes_more", step_who_makes_more),
+    ("goal_timing", step_goal_timing),
 )
 
 

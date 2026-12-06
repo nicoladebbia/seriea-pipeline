@@ -9,13 +9,28 @@ primo tempo / finale, and the totals tail (Under/over 5.5, 6.5).
 
 Data contract
   data/parsed/goal_timeline.parquet  one row per goal: canonical match_id,
-      sofascore_id, season, side (home/away = the scoring side as Sofascore
-      records it; own goals INCLUDED on the beneficiary side, verified 99.8%
+      sofascore_id, season, side (home/away = the scoring side as the record
+      holds it; own goals INCLUDED on the beneficiary side, verified 99.8%
       vs final scores on 6,330 matches, 2026-09-05), minute, added_time, bin,
       half, goal_type, source_mtime (incidents parquet mtime → watermark).
   data/models/goal_process/profile.json   fitted hazard + state multipliers
   data/models/goal_process/backtest.json  THE live source of skill numbers;
       never quote a number for this engine from a doc.
+
+The gate scores the row that is served (``backtest``). A match page hands the
+simulator the goal row of ``over_under_model.predict_goals``: the O/U model's
+total split in the ratio of the xG models' two numbers, and the O/U model's
+P(over 2.5) to calibrate on. The backtest builds that same row, with the same
+function, from the OUT-OF-FOLD numbers of the models in use (the xG trainer's
+``xg_oof.parquet``, the O/U trainer's ``ou_*_oof.parquet``) and simulates it on
+a profile fitted on the seasons before. Until 2026-12-06 it simulated the
+feature frame's strength-based Poisson xG, an input no page serves: on the
+same 1,520 matches the served row has about twice the skill (home win 0.139
+against 0.081, paired z -3.8; every lead market z -3.3 to -5.8), and four
+markets that row passes were shown as unmeasured. The gate file names the
+models it was taken on (``inputs``); ``read_gate`` answers nothing for a gate
+of other models, so a release is followed by a new gate (the matchweek retrain
+and the weekly job take it) or by rows with no tier A.
 
 Bins: 0..44 = 1st-half minutes 1..45, 45 = 1st-half stoppage (45+x'),
 46..90 = 2nd-half minutes 46..90, 91 = 2nd-half stoppage (90+x'). Regular
@@ -26,9 +41,10 @@ intensities is solved so the simulated P(total ≥ 3) equals it. One clock: the
 simulator never disagrees with the money model on the line that is bet.
 
 v1 limits (measured or declared, never hidden): league-level hazard (no
-per-team minute profile), no red-card effect, score-state multipliers carry a
-selection bias (leading teams are better teams). The backtest gate decides
-which markets are served as tier A; everything else is tier B.
+per-team minute profile), score-state multipliers carry a selection bias
+(leading teams are better teams). Red cards are modelled only from a state
+(``simulate_from_state``, the profile's measured ``red_mult``). The backtest
+gate decides which markets are served as tier A; everything else is tier B.
 """
 from __future__ import annotations
 
@@ -39,25 +55,35 @@ import os
 import numpy as np
 import pandas as pd
 
-from config.settings import DATA_DIR, atomic_write_json
+from config.settings import DATA_DIR, atomic_write_json, unique_tmp_path
 
 log = logging.getLogger(__name__)
 
 INCIDENTS_PATH = DATA_DIR / "external" / "sofascore" / "match_incidents.parquet"
 MAPPING_PATH = DATA_DIR / "parsed" / "match_id_mapping.parquet"
 TIMELINE_PATH = DATA_DIR / "parsed" / "goal_timeline.parquet"
+FRAME_PATH = DATA_DIR / "features" / "features_serie_a.parquet"
 MODEL_DIR = DATA_DIR / "models" / "goal_process"
 PROFILE_PATH = MODEL_DIR / "profile.json"
 BACKTEST_PATH = MODEL_DIR / "backtest.json"
 RARE_PATH = MODEL_DIR / "rare_events.json"
 SHOTS_PATH = DATA_DIR / "external" / "sofascore" / "all_shots_with_xg.parquet"
+# The models a goal row is built from, where their trainers release them
+# (train_xg.METADATA_FILE, train_over_under.OUTPUT_DIR; a test pins the names).
+XG_DIR = DATA_DIR / "models" / "universal"
+XG_METADATA = XG_DIR / "xg_metadata.json"
+XG_MODELS = ("xg_home.cbm", "xg_away.cbm")
+OU_DIR = XG_DIR / "over_under"
+OU_LINES = (2.5, 1.5)   # the lines a goal row reads its total from (over_under_model.TOTAL_FROM_LINES)
 
 N_BINS = 92
 BIN_1H_STOPPAGE = 45
 BIN_2H_STOPPAGE = 91
 K_BOUNDS = (0.25, 4.0)   # calibration scalar range; outside it the total is not believable
 SKILL_GATE = 0.02      # 1 − Brier/Brier_base, same floor as every other model here
+Z_GATE = 2.5           # paired, the match as the unit, against the earlier seasons' rate
 N_GATE = 200
+MIN_TEST_MATCHES = 20  # a season with fewer out-of-fold rows is not a test season
 
 
 # ============================================================ timeline (data) ==
@@ -118,10 +144,25 @@ def build_goal_timeline(force: bool = False):
     tl, universe = timeline_from_frames(pd.read_parquet(INCIDENTS_PATH), pd.read_parquet(MAPPING_PATH))
     tl["source_mtime"] = src_mtime
     TIMELINE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tl.to_parquet(TIMELINE_PATH, index=False)
     # the universe (incl. goalless matches) travels beside the timeline
     uni = universe if isinstance(universe, pd.DataFrame) else pd.DataFrame({"match_id": universe})
-    uni.to_parquet(TIMELINE_PATH.with_name("goal_timeline_universe.parquet"), index=False)
+    # Both files are written beside their place, then renamed one after the
+    # other, the timeline last: it holds the watermark, so a run that dies
+    # between the two leaves the old watermark and both are built again. They
+    # were two plain to_parquet calls while this ran by hand; it runs from the
+    # weekly job, the retrain and a rollback now, beside a settlement job that
+    # reads the timeline every five minutes (a half-written file, or a new
+    # timeline beside the old universe for as long as the second write took).
+    staged = [(unique_tmp_path(path), path)
+              for path in (TIMELINE_PATH.with_name("goal_timeline_universe.parquet"), TIMELINE_PATH)]
+    try:
+        for (tmp, _), frame in zip(staged, (uni, tl)):
+            frame.to_parquet(tmp, index=False)
+        for tmp, dest in staged:
+            os.replace(tmp, dest)
+    finally:
+        for tmp, _ in staged:
+            tmp.unlink(missing_ok=True)
     return tl, True
 
 
@@ -205,10 +246,10 @@ def measure_red_card_effect(league: str = "serie_a") -> dict:
     0.64/1.71 vs 0.67/1.52. Written into the profile as ``red_mult`` by
     ``--measure-red``; ``simulate_from_state`` applies it per red card."""
     from datetime import datetime, timezone
-    inc = pd.read_parquet(DATA_DIR / "external" / "sofascore" / "match_incidents.parquet")
+    inc = pd.read_parquet(INCIDENTS_PATH)
     tl = pd.read_parquet(TIMELINE_PATH)
     uni = pd.read_parquet(TIMELINE_PATH.with_name("goal_timeline_universe.parquet"))
-    mp = pd.read_parquet(DATA_DIR / "parsed" / "match_id_mapping.parquet")
+    mp = pd.read_parquet(MAPPING_PATH)
     canon = set(uni[uni.league == league].match_id)
     n_all = len(canon)
     ids = set(mp[mp.match_id.isin(canon)].sofascore_id.dropna().astype(int))
@@ -300,6 +341,29 @@ def load_profile() -> dict:
     if PROFILE_PATH.exists():
         return json.loads(PROFILE_PATH.read_text())
     return default_profile()
+
+
+def _frame_xg() -> pd.DataFrame | None:
+    """The frame's strength-based Poisson xG: the regressor of the profile's
+    total (``fit_profile``), nothing else. None with no frame on file."""
+    if not FRAME_PATH.exists():
+        return None
+    return pd.read_parquet(FRAME_PATH, columns=["match_id", "poisson_home_xg", "poisson_away_xg"]).dropna()
+
+
+def write_profile(measure_red: bool = True) -> dict:
+    """Fit the profile on every Serie A season of the timeline and write it.
+    The red-card multipliers are measured again with it, or kept from the file
+    (``measure_red`` False)."""
+    tl, _ = build_goal_timeline()
+    prof = fit_profile(tl, load_universe("serie_a"), xg=_frame_xg())
+    if measure_red:
+        prof["red_mult"] = measure_red_card_effect("serie_a")
+    elif PROFILE_PATH.exists():
+        prof["red_mult"] = (json.loads(PROFILE_PATH.read_text()) or {}).get("red_mult")
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(PROFILE_PATH, prof, indent=1)
+    return prof
 
 
 # =============================================================== simulate ==
@@ -522,26 +586,127 @@ for _a in "HDA":
 NOT_SERVED = {"home_win", "draw", "away_win", "over_2_5"}
 
 
-def _gate() -> dict:
-    return (json.loads(BACKTEST_PATH.read_text()).get("gate") or {}) if BACKTEST_PATH.exists() else {}
+def _mtime(path) -> int:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _stamp(path) -> str | None:
+    """A model's ``trained_at`` from its metadata, None when it cannot be read."""
+    try:
+        return str(json.loads(path.read_text()).get("trained_at") or "") or None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _ou_files(line: float) -> tuple:
+    line_str = str(float(line)).replace(".", "_")
+    return OU_DIR / f"ou_{line_str}_catboost_latest.cbm", OU_DIR / f"ou_{line_str}_catboost_metadata.json"
+
+
+def models_in_use() -> dict:
+    """What a goal row is built from: ``{"xg": stamp | None, "ou": {"2.5":
+    stamp, ...}, "ou_blend": {"2.5": share, ...}}``. The models by their
+    training stamp; in use = the model file and its metadata are both on disk,
+    the engine's own rule for loading one. A model whose metadata carries no
+    stamp is "unstamped": in use, and no out-of-fold file can be shown to be
+    its own.
+
+    ``ou_blend`` is the classifier's share of each served line, read the way
+    ``predict_goals`` reads it (the weights file, else the default). The
+    component ledger may deploy a new share on a scheduled path: the served
+    P(over), the total and the number the simulation is calibrated on all move
+    with it, and a gate taken on another share measured another row."""
+    from scripts.models.over_under_model import DEFAULT_ML_BLEND_WEIGHT, load_blend_weights
+
+    xg = None
+    if all((XG_DIR / name).exists() for name in XG_MODELS) and XG_METADATA.exists():
+        xg = _stamp(XG_METADATA) or "unstamped"
+    ou = {}
+    for line in OU_LINES:
+        model, meta = _ou_files(line)
+        if model.exists() and meta.exists():
+            ou[str(float(line))] = _stamp(meta) or "unstamped"
+    weights = load_blend_weights() if ou else {}
+    return {"xg": xg, "ou": ou,
+            "ou_blend": {line: float(weights.get(line, DEFAULT_ML_BLEND_WEIGHT)) for line in ou}}
+
+
+_GATE_CACHE: dict = {}
+
+
+def gate_state() -> dict:
+    """The gate file and whether it speaks for the row now being served.
+
+    ``status``: "ok" (taken on the models in use), "no_file", "unreadable",
+    "unmeasured" (the last backtest could not build the served row; ``detail``
+    is its reason) or "other_models" (taken on models since replaced). ``gate``
+    is the per-market verdicts only when ok: a tier is a claim about the row
+    on the page, and a gate of other models measured another row."""
+    from scripts.models import over_under_model
+
+    files = [BACKTEST_PATH, XG_METADATA, *(XG_DIR / name for name in XG_MODELS), over_under_model.OU_BLEND_WEIGHTS]
+    for line in OU_LINES:
+        files.extend(_ou_files(line))
+    key = tuple((str(f), _mtime(f)) for f in files)
+    if _GATE_CACHE.get("key") == key:
+        return _GATE_CACHE["state"]
+    state: dict = {"status": "no_file", "detail": "no backtest on file", "gate": {}, "taken_at": None}
+    if BACKTEST_PATH.exists():
+        try:
+            doc = json.loads(BACKTEST_PATH.read_text())
+            gate = doc.get("gate") or {}
+            taken_on = doc.get("inputs")
+        except (OSError, ValueError, AttributeError) as e:
+            state.update(status="unreadable", detail=f"backtest.json could not be read: {type(e).__name__}: {e}")
+        else:
+            state["taken_at"] = doc.get("generated_at")
+            in_use = models_in_use()
+            if doc.get("unmeasured"):
+                state.update(status="unmeasured", detail=str(doc["unmeasured"]))
+            elif taken_on != in_use:
+                state.update(status="other_models",
+                             detail=f"the gate was taken on {taken_on}, the models in use are {in_use}")
+            else:
+                passed = sum(1 for g in gate.values() if g.get("passed"))
+                state.update(status="ok", gate=gate,
+                             detail=f"{passed} of {len(gate)} markets pass on {doc.get('n_matches')} matches")
+    _GATE_CACHE.update(key=key, state=state)
+    return state
+
+
+def read_gate() -> dict:
+    """{market: verdict} of the gate taken on the models in use, else {}."""
+    return gate_state()["gate"]
 
 
 def served_rows(xg_h: float, xg_a: float, p_over_2_5: float | None, n: int = 10000, seed: int = 0,
                 league: str = "serie_a") -> list:
     """Rows for web/match_markets.py: every labelled market with its tier from
-    the live backtest.json (A if the gate passed, else B; no backtest → B).
-    Complement selections (Under x.5, No) are 1 − p and inherit the tier.
-    Serie A only: the profile and the gate were fitted and measured on Serie A,
-    and a tier A on an EPL row would claim a measurement that never happened."""
+    the live backtest.json (A if the gate passed, else B; no gate of the models
+    in use → B and no skill). Complement selections (Under x.5, No) are 1 − p
+    and inherit the tier. Serie A only: the profile and the gate were fitted
+    and measured on Serie A, and a tier A on an EPL row would claim a
+    measurement that never happened.
+
+    The simulation is kept per input and per profile file; the tier is read at
+    every call. Rows used to be kept whole: a long-lived process (the
+    dashboard) went on serving the tiers of the gate it first read."""
     if league != "serie_a" or not xg_h or not xg_a or xg_h <= 0 or xg_a <= 0:
         return []
-    key = (round(float(xg_h), 3), round(float(xg_a), 3), None if p_over_2_5 is None else round(float(p_over_2_5), 4), n, seed)
-    if key in _SERVED_CACHE:
-        return _SERVED_CACHE[key]
-    prof = load_profile()
-    sim = simulate(float(xg_h), float(xg_a), prof, n=n, seed=seed, p_over_2_5=p_over_2_5)
-    probs = market_probs(sim)
-    gate = _gate()
+    key = (round(float(xg_h), 3), round(float(xg_a), 3), None if p_over_2_5 is None else round(float(p_over_2_5), 4),
+           n, seed, _mtime(PROFILE_PATH))
+    if key not in _SERVED_CACHE:
+        sim = simulate(float(xg_h), float(xg_a), load_profile(), n=n, seed=seed, p_over_2_5=p_over_2_5)
+        if len(_SERVED_CACHE) > 256:
+            _SERVED_CACHE.clear()
+        _SERVED_CACHE[key] = {"probs": market_probs(sim), "k": round(sim["calibration_k"], 3),
+                              "saturated": bool(sim["calibration_saturated"])}
+    kept = _SERVED_CACHE[key]
+    probs = kept["probs"]
+    gate = read_gate()
     rows = []
     for mk, (group, bet_type, sel, comp) in MARKET_LABELS.items():
         if mk in NOT_SERVED:
@@ -549,15 +714,11 @@ def served_rows(xg_h: float, xg_a: float, p_over_2_5: float | None, n: int = 100
         g = gate.get(mk) or {}
         tier = "A" if g.get("passed") else "B"
         base = {"group": group, "bet_type": bet_type, "tier": tier, "source": "goal_process",
-                "skill": g.get("skill"), "calibration_k": round(sim["calibration_k"], 3),
-                "calibration_saturated": bool(sim["calibration_saturated"])}
+                "skill": g.get("skill"), "calibration_k": kept["k"], "calibration_saturated": kept["saturated"]}
         rows.append({**base, "key": mk, "selection": sel, "probability_pct": round(probs[mk] * 100, 1)})
         if comp:
             rows.append({**base, "key": mk + "__not", "selection": comp,
                          "probability_pct": round((1 - probs[mk]) * 100, 1)})
-    if len(_SERVED_CACHE) > 256:
-        _SERVED_CACHE.clear()
-    _SERVED_CACHE[key] = rows
     return rows
 
 
@@ -791,75 +952,198 @@ def rare_event_rows(league: str = "serie_a") -> list:
 
 
 # =============================================================== backtest ==
-def backtest(test_seasons=("2023-2024", "2024-2025", "2025-2026"), n: int = 3000, seed: int = 0) -> dict:
-    """Walk-forward by season: profile fitted on seasons BEFORE the test season,
-    intensities = the feature frame's pre-match Poisson xG for that match,
-    outcomes = the real path. Brier vs the training-season base rate."""
-    tl, _ = build_goal_timeline()
-    universe = load_universe("serie_a")
-    fx = pd.read_parquet(DATA_DIR / "features" / "features_serie_a.parquet",
-                         columns=["match_id", "season", "poisson_home_xg", "poisson_away_xg"])
-    fx = fx[fx["match_id"].isin(universe)].dropna()
-    season_of = dict(zip(fx["match_id"], fx["season"]))
-    tl = tl.copy()
-    tl["season"] = tl["match_id"].map(season_of)
-    uni_season = {m: season_of.get(m) for m in universe}
-    per_market: dict = {}
-    for ts in test_seasons:
-        train_seasons = sorted({s for s in fx["season"].unique() if s < ts})
-        train_ids = [m for m, s in uni_season.items() if s in train_seasons]
-        test_rows = fx[fx["season"] == ts]
-        if len(test_rows) < 20 or not train_ids:
-            continue
-        prof = fit_profile(tl, train_ids, seasons=None, xg=fx)
-        base = market_probs(paths_from_timeline(tl, train_ids))
-        real = market_outcomes(paths_from_timeline(tl, test_rows["match_id"].tolist()))
-        preds = {k: [] for k in real}
-        for i, (_mid, xh, xa) in enumerate(zip(test_rows["match_id"], test_rows["poisson_home_xg"], test_rows["poisson_away_xg"])):
-            pr = market_probs(simulate(float(xh), float(xa), prof, n=n, seed=seed + i))
-            for k in preds:
-                preds[k].append(pr[k])
-        for k in real:
-            y = real[k]
-            ph = np.asarray(preds[k])
-            pb = np.full_like(y, base[k])
-            acc = per_market.setdefault(k, {"y": [], "p": [], "pb": []})
-            acc["y"].append(y)
-            acc["p"].append(ph)
-            acc["pb"].append(pb)
-        log.info("backtest season %s: %d matches, profile on %d", ts, len(test_rows), len(train_ids))
-    out = {"generated_at": pd.Timestamp.utcnow().isoformat(), "test_seasons": list(test_seasons),
-           "n_sims": n, "gate": {}, "skill_gate": SKILL_GATE, "n_gate": N_GATE}
-    for k, acc in per_market.items():
-        y = np.concatenate(acc["y"])
-        ph = np.concatenate(acc["p"])
-        pb = np.concatenate(acc["pb"])
-        brier = float(np.mean((ph - y) ** 2))
-        brier_base = float(np.mean((pb - y) ** 2))
-        skill = float(1 - brier / brier_base) if brier_base > 0 else 0.0
-        n_events = int(y.sum())
-        out["gate"][k] = {"n": int(len(y)), "n_events": n_events, "base_rate": float(y.mean()),
-                          "brier": round(brier, 5), "brier_base": round(brier_base, 5),
-                          "skill": round(skill, 4),
-                          "passed": bool(skill >= SKILL_GATE and min(n_events, len(y) - n_events) >= N_GATE)}
+def out_of_fold_goal_rows() -> tuple[pd.DataFrame | None, str]:
+    """What the goal row of each match would have held, from the out-of-fold
+    numbers of the models in use: ``match_id``, ``home`` / ``away`` (expected
+    goals) and ``over_2_5``, exactly the three numbers a page hands to
+    ``served_rows``. Or (None, why it cannot be built).
+
+    The row is built by the functions that build the served one: the engine's
+    clip-and-shift on the regressors' output (``apply_goal_shift`` with the
+    shift that ships, then two decimals, as the prediction row holds it), then
+    ``over_under_model.predict_goals`` with the blend weights on file. A model
+    in use with no out-of-fold file of its own is a row nobody can rebuild:
+    nothing is measured, and the reason is the answer."""
+    from ml.calibration import apply_goal_shift, served_goal_shift
+    from scripts.models import train_over_under, train_xg
+    from scripts.models.over_under_model import load_blend_weights, predict_goals
+
+    in_use = models_in_use()
+    if not in_use["xg"]:
+        return None, "no xG regressors on file: no goal row is served"
+    xg = train_xg.load_incumbent_oof(XG_DIR)
+    if xg is None or xg.empty:
+        return None, ("the xG regressors in use have no out-of-fold predictions of their own on file "
+                      "(released before they were kept, or the file is of another training)")
+    try:
+        shift_home, shift_away = served_goal_shift(json.loads(XG_METADATA.read_text()))
+    except (OSError, ValueError) as e:
+        return None, f"the xG regressors' metadata could not be read: {type(e).__name__}: {e}"
+    frame = pd.DataFrame({
+        "match_id": xg["match_id"].astype(str),
+        "home_xg": np.round(apply_goal_shift(xg["pred_home"], shift_home), 2),
+        "away_xg": np.round(apply_goal_shift(xg["pred_away"], shift_away), 2),
+    })
+    for line in in_use["ou"]:
+        oof = train_over_under.read_oof(float(line), OU_DIR)
+        if oof is None or oof.empty:
+            return None, (f"the O/U {line} model in use has no out-of-fold probabilities of its own on file "
+                          "(released before they were kept, or the file is of another training)")
+        frame = frame.merge(oof[["match_id", "p_over"]].astype({"match_id": str}).rename(columns={"p_over": f"over_{line}"}),
+                            on="match_id", how="inner")
+    weights = load_blend_weights()
+    rows = []
+    # predict_goals names a match whose two O/U models contradict each other: a
+    # line per played match here (5 of 1,520), about rows nobody is served
+    goal_log = logging.getLogger("scripts.models.over_under_model")
+    level = goal_log.level
+    goal_log.setLevel(logging.ERROR)
+    try:
+        for r in frame.to_dict("records"):
+            goal = predict_goals("", "", "", home_xg=r["home_xg"], away_xg=r["away_xg"],
+                                 # four decimals, as the engine hands a line's probability on (predict_all_lines)
+                                 ml_over={float(line): round(float(r[f"over_{line}"]), 4) for line in in_use["ou"]},
+                                 blend_weights=weights)
+            rows.append({"match_id": r["match_id"], "home": goal.expected_home_goals,
+                         "away": goal.expected_away_goals, "over_2_5": goal.over_2_5})
+    finally:
+        goal_log.setLevel(level)
+    return pd.DataFrame(rows, columns=["match_id", "home", "away", "over_2_5"]), ""
+
+
+def _unmeasured(reason: str, n: int) -> dict:
+    out = {"generated_at": pd.Timestamp.now(tz="UTC").isoformat(), "inputs": models_in_use(), "unmeasured": reason,
+           "test_seasons": [], "n_matches": 0, "n_sims": n, "gate": {},
+           "skill_gate": SKILL_GATE, "z_gate": Z_GATE, "n_gate": N_GATE}
+    log.warning("goal-timing gate not measured: %s", reason)
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     atomic_write_json(BACKTEST_PATH, out, indent=2)
     return out
+
+
+def backtest(test_seasons: list | None = None, n: int = 3000, seed: int = 0) -> dict:
+    """Score the served row walk-forward and write the gate file.
+
+    Per test season: the profile is fitted on the seasons BEFORE it, every
+    match's goal row is the one ``out_of_fold_goal_rows`` rebuilt (models that
+    had not seen the match), the simulation is the served one (calibrated on
+    the row's own P(over 2.5) when it has one), and the outcome is the real
+    path. A market passes on Brier skill >= SKILL_GATE over the earlier
+    seasons' rate, a paired z >= Z_GATE with the match as the unit, and N_GATE
+    matches of each outcome. ``inputs`` names the models the rows came from:
+    the gate is theirs and nobody else's (``gate_state``).
+
+    ``test_seasons`` None = every season the out-of-fold rows cover."""
+    rows, why_not = out_of_fold_goal_rows()
+    if rows is None:
+        return _unmeasured(why_not, n)
+    in_use = models_in_use()
+    tl, _ = build_goal_timeline()
+    uni_path = TIMELINE_PATH.with_name("goal_timeline_universe.parquet")
+    uni = pd.read_parquet(uni_path)
+    if "league" in uni.columns:
+        uni = uni[uni["league"] == "serie_a"]
+    if "season" not in uni.columns:
+        return _unmeasured("the goal timeline's match list carries no season: nothing to walk forward over", n)
+    season_of = dict(zip(uni["match_id"].astype(str), uni["season"]))
+    rows = rows.dropna(subset=["home", "away"])
+    rows = rows[rows["match_id"].isin(season_of)].assign(season=lambda d: d["match_id"].map(season_of))
+    frame_xg = _frame_xg()
+    per_market: dict = {}
+    scored_seasons, n_matches = [], 0
+    for ts in sorted(rows["season"].unique()):
+        if test_seasons is not None and ts not in test_seasons:
+            continue
+        test = rows[rows["season"] == ts]
+        train_ids = [m for m, s in season_of.items() if s < ts]
+        if len(test) < MIN_TEST_MATCHES or not train_ids:
+            continue
+        prof = fit_profile(tl, train_ids, seasons=None, xg=frame_xg)
+        base = market_probs(paths_from_timeline(tl, train_ids))
+        real = market_outcomes(paths_from_timeline(tl, test["match_id"].tolist()))
+        preds: dict = {k: [] for k in real}
+        for i, r in enumerate(test.itertuples(index=False)):
+            over = None if pd.isna(r.over_2_5) else float(r.over_2_5)
+            pr = market_probs(simulate(float(r.home), float(r.away), prof, n=n, seed=seed + i, p_over_2_5=over))
+            for k in preds:
+                preds[k].append(pr[k])
+        for k in real:
+            acc = per_market.setdefault(k, {"y": [], "p": [], "pb": []})
+            acc["y"].append(real[k])
+            acc["p"].append(np.asarray(preds[k]))
+            acc["pb"].append(np.full(len(test), base[k]))
+        scored_seasons.append(ts)
+        n_matches += len(test)
+        log.info("backtest season %s: %d matches, profile on %d", ts, len(test), len(train_ids))
+    if not per_market:
+        return _unmeasured("no season has both out-of-fold goal rows and earlier seasons in the timeline", n)
+    out = {"generated_at": pd.Timestamp.now(tz="UTC").isoformat(),
+           "row": "the goal row rebuilt from the out-of-fold numbers of the models in use, simulated as served",
+           "inputs": in_use, "unmeasured": None, "test_seasons": scored_seasons, "n_matches": int(n_matches),
+           "n_sims": n, "gate": {}, "skill_gate": SKILL_GATE, "z_gate": Z_GATE, "n_gate": N_GATE}
+    for k, acc in per_market.items():
+        y = np.concatenate(acc["y"])
+        row_brier = (np.concatenate(acc["p"]) - y) ** 2
+        row_base = (np.concatenate(acc["pb"]) - y) ** 2
+        brier, brier_base = float(row_brier.mean()), float(row_base.mean())
+        skill = float(1 - brier / brier_base) if brier_base > 0 else 0.0
+        diff = row_base - row_brier                      # positive = the simulator is the better forecast
+        spread = float(diff.std(ddof=1)) if len(diff) > 1 else 0.0
+        z = float(diff.mean() / (spread / np.sqrt(len(diff)))) if spread > 0 else 0.0
+        n_events = int(y.sum())
+        out["gate"][k] = {"n": int(len(y)), "n_events": n_events, "base_rate": float(y.mean()),
+                          "brier": round(brier, 5), "brier_base": round(brier_base, 5),
+                          "skill": round(skill, 4), "z": round(z, 2),
+                          "passed": bool(skill >= SKILL_GATE and z >= Z_GATE
+                                         and min(n_events, len(y) - n_events) >= N_GATE)}
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(BACKTEST_PATH, out, indent=2)
+    return out
+
+
+def retake(n: int = 3000) -> dict:
+    """Everything this engine keeps on file, taken again from the record as it
+    stands: the timeline (when its sources moved), the profile with the
+    red-card multipliers, the rare-event table and the gate. The weekly job's
+    step; the matchweek retrain takes the gate alone after a release."""
+    _, rebuilt = build_goal_timeline()
+    prof = write_profile()
+    rare = build_rare_events()
+    gate = backtest(n=n)
+    return {"timeline_rebuilt": bool(rebuilt), "profile_matches": prof.get("n_matches"),
+            "red_card_matches": (prof.get("red_mult") or {}).get("n_matches"),
+            "rare_events": len(rare.get("rates") or {}), "gate": gate}
 
 
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--build-timeline", action="store_true")
-    ap.add_argument("--fit-profile", action="store_true", help="fit on every season and write profile.json")
-    ap.add_argument("--backtest", action="store_true")
+    ap.add_argument("--fit-profile", action="store_true", help="fit on every season and write profile.json (keeps the red-card multipliers on file)")
+    ap.add_argument("--backtest", action="store_true", help="score the served row walk-forward and write the gate file")
     ap.add_argument("--rare-events", action="store_true", help="write rare_events.json (Speciali match base rates)")
     ap.add_argument("--measure-red", action="store_true", help="measure the red-card goal-rate multipliers and write them into profile.json")
+    ap.add_argument("--retake", action="store_true", help="timeline, profile, red cards, rare events and gate, in that order (the weekly job's step)")
     ap.add_argument("--sims", type=int, default=3000)
     ap.add_argument("--simulate", nargs=2, type=float, metavar=("XG_HOME", "XG_AWAY"))
     ap.add_argument("--over25", type=float, default=None)
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    def show_gate(out: dict) -> None:
+        if out.get("unmeasured"):
+            print(f"NOT MEASURED: {out['unmeasured']}")
+            return
+        print(f"{out['n_matches']} matches, seasons {out['test_seasons'][0]} to {out['test_seasons'][-1]}, models {out['inputs']}")
+        for k, g in sorted(out["gate"].items(), key=lambda kv: -kv[1]["skill"]):
+            print(f"{k:24s} n={g['n']:5d} base={g['base_rate']:.3f} brier={g['brier']:.4f} base_brier={g['brier_base']:.4f} "
+                  f"skill={g['skill']:+.4f} z={g['z']:+6.2f} {'PASS' if g['passed'] else '-'}")
+
+    if a.retake:
+        out = retake(n=a.sims)
+        print(json.dumps({k: v for k, v in out.items() if k != "gate"}))
+        show_gate(out["gate"])
+        return
     if a.build_timeline:
         tl, rebuilt = build_goal_timeline(force=True)
         print(f"timeline rows={len(tl)} matches={tl['match_id'].nunique()} universe={len(load_universe())} rebuilt={rebuilt}")
@@ -871,20 +1155,11 @@ def main(argv=None):
         atomic_write_json(PROFILE_PATH, prof, indent=1)
         print(json.dumps(rm))
     if a.fit_profile:
-        tl, _ = build_goal_timeline()
-        fx = pd.read_parquet(DATA_DIR / "features" / "features_serie_a.parquet",
-                             columns=["match_id", "poisson_home_xg", "poisson_away_xg"]).dropna()
-        prof = fit_profile(tl, load_universe("serie_a"), xg=fx)
-        if PROFILE_PATH.exists():  # the red-card measurement is its own step; a refit keeps it
-            prof["red_mult"] = (json.loads(PROFILE_PATH.read_text()) or {}).get("red_mult")
-        MODEL_DIR.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(PROFILE_PATH, prof, indent=1)
+        prof = write_profile(measure_red=False)
         print(json.dumps({"n_matches": prof["n_matches"], "total": prof["total"], "state_mult": prof["state_mult"],
                           "stoppage_mass": [round(prof["hazard"][BIN_1H_STOPPAGE], 4), round(prof["hazard"][BIN_2H_STOPPAGE], 4)]}))
     if a.backtest:
-        out = backtest(n=a.sims)
-        for k, g in sorted(out["gate"].items(), key=lambda kv: -kv[1]["skill"]):
-            print(f"{k:24s} n={g['n']:5d} base={g['base_rate']:.3f} brier={g['brier']:.4f} base_brier={g['brier_base']:.4f} skill={g['skill']:+.4f} {'PASS' if g['passed'] else '-'}")
+        show_gate(backtest(n=a.sims))
     if a.rare_events:
         out = build_rare_events()
         print(json.dumps({"seasons": out["seasons"], **{k: v["rate"] for k, v in out["rates"].items()}}))

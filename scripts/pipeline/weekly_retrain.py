@@ -555,6 +555,9 @@ def rollback(version: str | None = None) -> bool:
         log.warning("Predictions not made again on the restored models yet: %s", served.get("error") or served.get("waiting"))
     else:
         log.info("Predictions made again on the restored models: %d", served.get("predictions", 0))
+    # The simulator's gate is of the models that were on file a moment ago.
+    taken, said = _goal_timing_gate_again()
+    (log.info if taken else log.warning)("Goal-timing gate on the restored models: %s", said)
     _notify(f"Rolled back to {target.name}", "Model Rollback")
     return True
 
@@ -613,6 +616,52 @@ def _refresh_after_retrain(result: dict, dry_run: bool = False) -> list:
     return changed
 
 
+def _take_goal_timing_gate() -> dict:
+    """The goal-timing simulator's gate on the models now in use."""
+    from scripts.models import goal_process
+
+    return goal_process.backtest()
+
+
+def _goal_timing_gate_again() -> tuple[bool, str]:
+    """Take the simulator's gate on the models now on file: (taken, what it
+    said). A gate that cannot be taken is said, never raised: the models stand
+    whatever the simulator's rows are worth."""
+    try:
+        gate = _take_goal_timing_gate()
+    except Exception as e:  # noqa: BLE001 - said in the result and the log; the caller's work stands
+        return False, f"could not be taken: {type(e).__name__}: {e}"
+    if gate.get("unmeasured"):
+        return False, f"not measured: {gate['unmeasured']}"
+    verdicts = gate.get("gate") or {}
+    return True, (f"{sum(1 for v in verdicts.values() if v.get('passed'))} of {len(verdicts)} markets pass "
+                  f"on {gate.get('n_matches')} matches")
+
+
+def _gates_follow_the_release(result: dict, dry_run: bool = False) -> None:
+    """A gate that is OF a released model is taken again.
+
+    The goal-timing simulator's rows are built from the xG regressors and the
+    O/U lines in use, and its gate file names the models it was taken on: after
+    either is released the file measures a row nobody is served, and every
+    simulator row is shown unmeasured (``goal_process.gate_state``) until the
+    gate is taken on the new ones. About two minutes. A gate that cannot be
+    taken is said and is not a failed retrain. ``rollback`` takes it too: a
+    model put back is a release.
+    """
+    if dry_run:
+        return
+    released = [name for name in ("xg", "over_under") if ((result.get("models") or {}).get(name) or {}).get("promoted")]
+    if not released:
+        return
+    taken, said = _goal_timing_gate_again()
+    result["goal_timing_gate"] = said
+    if taken:
+        log.info("Goal-timing gate taken again after the release of %s: %s", ", ".join(released), said)
+    else:
+        log.warning("Goal-timing gate %s", said)
+
+
 def run_retrain(dry_run: bool = False) -> dict:
     """Rebuild the frame, keep a copy of the models, retrain the three, refresh.
 
@@ -655,6 +704,7 @@ def run_retrain(dry_run: bool = False) -> dict:
     if errors:
         result["error"] = "; ".join(f"{name}: {err}" for name, err in errors.items())
     _refresh_after_retrain(result, dry_run=dry_run)
+    _gates_follow_the_release(result, dry_run=dry_run)
     result["training_time_seconds"] = round(time.time() - t0, 1)
     _append_metrics_history({k: v for k, v in result.items() if k != "models"} | {
         "comparison": verdict_line(result),

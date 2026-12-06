@@ -3301,6 +3301,28 @@ def _load_league_matches(league: str) -> List[Dict]:
     return kept
 
 
+def served_expected_goals(component_predictions: Optional[Dict]) -> Dict[str, Optional[float]]:
+    """``home_xg`` / ``away_xg`` / ``expected_goals`` of a prediction row: the xG
+    models' two numbers and their sum, or None for all three.
+
+    Until 2026-12-06 a row the xG models gave nothing for still carried the
+    three fields: the line-up leg's numbers under the regressors' name, or,
+    with no line-up leg either, ``-ln(P(draw)) * 1.95`` split in the ratio of
+    the served 1X2 ("scale factor calibrated so that P(draw) 0.25 yields ~2.7
+    goals"): a typed formula nobody had scored. The goal row's split, the
+    goal-timing simulator, the score-range markets and every page's "xG" read
+    the field by its name. Neither fallback fired on a file on disk that day
+    (all thirteen rows had the regressors' numbers); with no number the fields
+    are None and each of those readers shows nothing.
+    """
+    xg = (component_predictions or {}).get("xg_details") or {}
+    home, away = xg.get("home_xg"), xg.get("away_xg")
+    if home is None or away is None:
+        return {"home_xg": None, "away_xg": None, "expected_goals": None}
+    return {"home_xg": round(float(home), 2), "away_xg": round(float(away), 2),
+            "expected_goals": round(float(home) + float(away), 2)}
+
+
 def run_ensemble_predictions(league: str = "serie_a") -> Dict:
     """Predict every upcoming fixture of a league and write its predictions file.
 
@@ -3458,39 +3480,8 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
             pred["referee"] = ref_info["referee"]
             pred["referee_bias"] = ref_info.get("classification", {}).get("bias_type", "unknown")
 
-        # Expected goals from xG (if available)
-        xg_details = pred.get("component_predictions", {}).get("xg_details", {})
-        player_xg = pred.get("component_predictions", {}).get("player_xg_details", {})
-        if xg_details:
-            pred["expected_goals"] = round(xg_details["home_xg"] + xg_details["away_xg"], 2)
-            pred["home_xg"] = round(xg_details["home_xg"], 2)
-            pred["away_xg"] = round(xg_details["away_xg"], 2)
-        elif (
-            player_xg
-            and player_xg.get("home_lineup_xg")
-            and player_xg.get("away_lineup_xg")
-            and player_xg["home_lineup_xg"] != player_xg["away_lineup_xg"]
-        ):
-            # Only use player xG if values differ (not default fallbacks)
-            pred["home_xg"] = round(float(player_xg["home_lineup_xg"]), 2)
-            pred["away_xg"] = round(float(player_xg["away_lineup_xg"]), 2)
-            pred["expected_goals"] = round(pred["home_xg"] + pred["away_xg"], 2)
-        else:
-            # Derive xG from match probabilities via Poisson inverse
-            # -ln(P(draw)) correlates with total goals; scale factor calibrated
-            # so that average P(draw)≈0.25 yields ~2.7 total goals (league avg)
-            import math as _math
-
-            _probs = pred.get("probabilities", {})
-            _ph = _probs.get("home", 0.4)
-            _pd = max(_probs.get("draw", 0.3), 0.05)
-            _pa = _probs.get("away", 0.3)
-            _total = -_math.log(_pd) * 1.95
-            _total = max(1.5, min(6.0, _total))
-            _ratio = _ph / (_ph + _pa) if (_ph + _pa) > 0 else 0.5
-            pred["home_xg"] = round(max(0.3, min(4.0, _total * _ratio)), 2)
-            pred["away_xg"] = round(max(0.3, min(4.0, _total * (1.0 - _ratio))), 2)
-            pred["expected_goals"] = round(pred["home_xg"] + pred["away_xg"], 2)
+        # Expected goals: the xG models' two numbers, or nothing.
+        pred.update(served_expected_goals(pred.get("component_predictions")))
 
         # Who is out, for the match page. It moves no number: the line-up
         # leg already prices the eleven expected to start, and the shift

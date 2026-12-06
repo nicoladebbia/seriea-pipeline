@@ -836,7 +836,7 @@ function renderMatchesGrid() {
         <!-- Prediction -->
         <div id="centercol-${esc(mk)}" class="card-center" style="text-align:center;flex-shrink:0;width:120px;">
           <div style="font-size:12px;font-weight:700;color:${m.predicted_outcome === 'HOME' ? 'var(--accent)' : m.predicted_outcome === 'AWAY' ? 'var(--red)' : 'var(--amber)'};">${m.predicted_outcome || '?'}</div>
-          <div style="font-size:10px;color:var(--text-tertiary);">xG ${(m.home_xg||0).toFixed(1)} - ${(m.away_xg||0).toFixed(1)}</div>
+          <div style="font-size:10px;color:var(--text-tertiary);">${m.home_xg == null || m.away_xg == null ? '' : `xG ${m.home_xg.toFixed(1)} - ${m.away_xg.toFixed(1)}`}</div>
           <span class="vb-badge" style="background:${CONF_COLORS[m.confidence_level]||'#71717a'}20;color:${CONF_COLORS[m.confidence_level]||'#71717a'};margin-top:2px;">${m.confidence_level || 'N/A'}</span>
         </div>
         <!-- Odds & Value -->
@@ -1017,11 +1017,11 @@ function renderTabOverview(m) {
   html += `<div class="vb-inner-card">
     <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-tertiary);margin-bottom:var(--space-2);">Expected Goals</div>
     <div style="display:flex;align-items:center;justify-content:center;gap:var(--space-4);">
-      <div style="text-align:center;"><div class="vb-mono" style="font-size:22px;font-weight:700;color:var(--accent);">${(m.home_xg||0).toFixed(2)}</div><div style="font-size:10px;color:var(--text-tertiary);">${m.home_team}</div></div>
+      <div style="text-align:center;"><div class="vb-mono" style="font-size:22px;font-weight:700;color:var(--accent);">${xgFmt(m.home_xg)}</div><div style="font-size:10px;color:var(--text-tertiary);">${m.home_team}</div></div>
       <div style="color:var(--text-tertiary);font-size:16px;">-</div>
-      <div style="text-align:center;"><div class="vb-mono" style="font-size:22px;font-weight:700;color:var(--red);">${(m.away_xg||0).toFixed(2)}</div><div style="font-size:10px;color:var(--text-tertiary);">${m.away_team}</div></div>
+      <div style="text-align:center;"><div class="vb-mono" style="font-size:22px;font-weight:700;color:var(--red);">${xgFmt(m.away_xg)}</div><div style="font-size:10px;color:var(--text-tertiary);">${m.away_team}</div></div>
     </div>
-    <div style="text-align:center;font-size:12px;color:var(--text-tertiary);margin-top:4px;">Total: ${((m.home_xg||0)+(m.away_xg||0)).toFixed(2)}</div>
+    <div style="text-align:center;font-size:12px;color:var(--text-tertiary);margin-top:4px;">Total: ${m.home_xg == null || m.away_xg == null ? '-' : xgFmt(m.home_xg + m.away_xg)}</div>
   </div>`;
 
   const gp = m.goal_predictions || {};

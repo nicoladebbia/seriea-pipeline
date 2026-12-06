@@ -776,25 +776,13 @@ def test_a_job_that_is_not_installed_and_a_dead_live_loop_reach_the_issue_list(m
     """Both checks were computed and never read: the overall status stayed
     HEALTHY with no job installed and no live loop."""
     from scripts.pipeline import health_check as hc
+    from tests.test_health_report import _all_quiet
 
-    quiet = {"status": "OK"}
-    for name in (
-        "check_data_freshness", "check_data_quality", "check_silent_failures", "check_model_freshness",
-        "check_feature_model_alignment",
-    ):
-        monkeypatch.setattr(hc, name, lambda: {})
-    for name in (
-        "check_disk_space", "check_lineup_sources", "check_player_stats_coverage", "check_picks_journal_activity",
-        "check_referee_coverage", "check_match_record_completeness", "check_log_sizes",
-        "check_model_metadata_consistency", "check_calibration_drift", "check_lineup_predictions",
-        "check_served_inputs", "check_served_vs_trained", "check_stadiums_on_file",
-        "check_engine_row_parity", "check_predictions_graded", "check_club_calendars",
-    ):
-        monkeypatch.setattr(hc, name, lambda: dict(quiet))
-    monkeypatch.setattr(hc, "check_betting_health", lambda: {"status": "OK", "details": {}})
-    monkeypatch.setattr(hc, "check_system_integrity", lambda: {"imports_ok": True})
-    monkeypatch.setattr(hc, "check_launchd_plists", lambda: dict(quiet))
-    monkeypatch.setattr(hc, "check_live_loop", lambda: dict(quiet))
+    # Every check the report registers, read from its source. The list typed
+    # here stopped at the checks of the day it was written: the ones added
+    # since (the served 1X2, the goal-timing gate, ...) read the repo's own
+    # data/, and "HEALTHY" below was true only while those files said so.
+    _all_quiet(monkeypatch)
     assert hc.run_health_check()["overall_status"] == "HEALTHY"
 
     monkeypatch.setattr(

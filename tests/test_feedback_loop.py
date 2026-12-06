@@ -59,3 +59,37 @@ def test_analyzer_one_day_date_drift_still_joins(monkeypatch, tmp_path):
                  ).to_parquet(tmp_path / "matches.parquet")
     rows = fa.match_predictions_to_results()
     assert len(rows) == 1 and rows[0]["actual_outcome"] == "HOME"
+
+
+def test_a_settled_prediction_with_no_expected_goals_is_graded_and_left_out_of_the_xg_error(monkeypatch, tmp_path):
+    """The engine writes ``home_xg`` / ``away_xg`` as None when the xG models
+    gave nothing for a match. The xG block compared that with 0 and raised, so
+    the first such row to be settled would have stopped the whole report from
+    being written again (the pipeline step catches and prints). The row is
+    made by the engine's own function."""
+    from scripts.prediction.ensemble_prediction_engine import served_expected_goals
+
+    monkeypatch.setattr(fa, "ARCHIVE_PATH", tmp_path / "arch.json")
+    monkeypatch.setattr(fa, "MATCHES_PATH", tmp_path / "matches.parquet")
+    no_xg = served_expected_goals(None)
+    with_xg = served_expected_goals({"xg_details": {"home_xg": 1.84, "away_xg": 0.9}})
+    assert no_xg["home_xg"] is None and with_xg["home_xg"] == 1.84
+    (tmp_path / "arch.json").write_text(json.dumps({
+        "a": {"match": "Roma vs Lazio", "home_team": "Roma", "away_team": "Lazio", "date": "2026-09-05",
+              "predicted_outcome": "HOME", "probabilities": {}, **no_xg},
+        "b": {"match": "Genoa vs Como", "home_team": "Genoa", "away_team": "Como", "date": "2026-09-05",
+              "predicted_outcome": "HOME", "probabilities": {}, **with_xg},
+    }))
+    pd.DataFrame([
+        {"match_date": "2026-09-05", "home_team": "Roma", "away_team": "Lazio",
+         "home_score": 2, "away_score": 0, "result": "H", "league": "serie_a"},
+        {"match_date": "2026-09-05", "home_team": "Genoa", "away_team": "Como",
+         "home_score": 1, "away_score": 1, "result": "D", "league": "serie_a"},
+    ]).to_parquet(tmp_path / "matches.parquet")
+
+    rows = fa.match_predictions_to_results()
+    assert len(rows) == 2
+    assert {r["match"]: r["home_xg"] for r in rows} == {"Roma vs Lazio": None, "Genoa vs Como": 1.84}
+    xg = fa.compute_xg_accuracy(rows)
+    assert xg["n_matches"] == 1 and xg["home_mean_error"] == 0.84 and xg["away_mean_error"] == -0.1
+    assert fa.compute_xg_accuracy([r for r in rows if r["home_xg"] is None]) == {"status": "no_xg_data"}

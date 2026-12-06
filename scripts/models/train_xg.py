@@ -375,20 +375,41 @@ def fit_final(data: dict[str, Any], cfg: XGConfig) -> dict[str, Any]:
 
 
 def load_incumbent_oof(model_dir: Path) -> pd.DataFrame | None:
-    """The out-of-fold predictions kept with the regressors on file, or None
-    (no regressors, or regressors released before the file existed)."""
+    """The out-of-fold predictions OF the regressors on file, or None (no
+    regressors, regressors released before the file existed, or a file of
+    another training).
+
+    The file carries the ``trained_at`` of the release that wrote it and is
+    handed back only when the metadata on file says the same. Until 2026-12-06
+    it carried no stamp and was believed whenever the model files existed: a
+    rollback to a hand-named folder (which removes nothing) put older
+    regressors beside the newer ones' out-of-fold numbers, and both readers
+    took them for the restored models' own: the next release gate compared its
+    candidate with a model not on file, and the goal-timing gate simulated one
+    set of regressors under the stamp of another.
+    """
     path = model_dir / OOF_FILE
     if not path.exists() or not all((model_dir / name).exists() for name in MODEL_FILES.values()):
         return None
     try:
-        frame = pd.read_parquet(path, columns=["match_id", "pred_home", "pred_away"])
-    except (OSError, ValueError, KeyError) as e:
+        frame = pd.read_parquet(path)
+        frame = frame[["match_id", "pred_home", "pred_away", *(["trained_at"] if "trained_at" in frame.columns else [])]]
+        in_use = json.loads((model_dir / METADATA_FILE).read_text()).get("trained_at")
+    except (OSError, ValueError, KeyError, AttributeError) as e:
         log.warning(
             "The out-of-fold predictions on file could not be read (%s): the candidate is not compared with the incumbent",
             e,
         )
         return None
-    return frame.assign(match_id=frame["match_id"].astype(str))
+    stamps = set(frame["trained_at"].dropna().astype(str)) if "trained_at" in frame.columns else set()
+    if not in_use or stamps != {str(in_use)}:
+        log.warning(
+            "The out-of-fold predictions on file are not of the regressors in use (file: %s; regressors: %s): not used",
+            ", ".join(sorted(stamps)) or "no stamp",
+            in_use or "no stamp",
+        )
+        return None
+    return frame[["match_id", "pred_home", "pred_away"]].assign(match_id=frame["match_id"].astype(str))
 
 
 def evaluate_gate(
@@ -486,7 +507,9 @@ def release(final: dict[str, Any], metadata: dict[str, Any], oof: pd.DataFrame, 
             final["models"][side].save_model(str(tmp), format="cbm")
         tmp = unique_tmp_path(model_dir / OOF_FILE)
         staged.append((tmp, model_dir / OOF_FILE))
-        atomic_write_parquet(tmp, oof, index=False)
+        # stamped with the release it belongs to: load_incumbent_oof hands the
+        # file back only beside the metadata that says the same
+        atomic_write_parquet(tmp, oof.assign(trained_at=str(metadata["trained_at"])), index=False)
         tmp = unique_tmp_path(model_dir / METADATA_FILE)
         staged.append((tmp, model_dir / METADATA_FILE))
         atomic_write_json(tmp, metadata, indent=2)

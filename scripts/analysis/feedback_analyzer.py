@@ -50,11 +50,13 @@ class _NumpySafeEncoder(json.JSONEncoder):
 
 # What the archive keeps of a prediction row, with the value written when the
 # row does not carry the key. The readers below treat these as "not recorded"
-# (an xG of 0 is skipped, an empty dict has no pick).
+# (an empty dict has no pick). Expected goals are None when the xG models gave
+# nothing for the match (the engine writes the key either way since
+# 2026-12-06); rows archived before that hold 0 for the same thing.
 ARCHIVED_FIELDS: dict = {
     "match": "", "home_team": "", "away_team": "", "commence_time": None,
     "predicted_outcome": "", "confidence_level": "", "confidence": 0,
-    "home_xg": 0, "away_xg": 0, "probabilities": {},
+    "home_xg": None, "away_xg": None, "probabilities": {},
     # the number the betting layer reads; the same as `probabilities` since
     # 2026-12-05 (nothing is laid over the model), kept for the older rows
     "betting_probabilities": {},
@@ -343,8 +345,8 @@ def match_predictions_to_results(league: str | None = "serie_a"):
             "home_score": home_score,
             "away_score": away_score,
             "total_goals": home_score + away_score,
-            "home_xg": pred.get("home_xg", 0),
-            "away_xg": pred.get("away_xg", 0),
+            "home_xg": pred.get("home_xg"),
+            "away_xg": pred.get("away_xg"),
             "component_predictions": pred.get("component_predictions", {}),
             "methods_used": pred.get("methods_used", []),
             "weights_applied": pred.get("weights_applied", {}),
@@ -572,7 +574,14 @@ def compute_factor_effectiveness(matched: list) -> dict:
 
 
 def compute_xg_accuracy(matched: list) -> dict:
-    """Mean xG prediction error, home/away bias detection."""
+    """Mean xG prediction error, home/away bias detection.
+
+    A match the xG models gave nothing for carries None (0 on rows archived
+    before 2026-12-06) and is left out: the engine writes the key either way,
+    and the first settled row of that kind raised here on ``None > 0``, inside
+    the pipeline step's ``except``: the report on file would have stopped
+    being rewritten, with no error anywhere a person looks.
+    """
     if not matched:
         return {"status": "no_data"}
 
@@ -580,8 +589,8 @@ def compute_xg_accuracy(matched: list) -> dict:
     away_errors = []
 
     for m in matched:
-        pred_home_xg = m.get("home_xg", 0)
-        pred_away_xg = m.get("away_xg", 0)
+        pred_home_xg = m.get("home_xg") or 0
+        pred_away_xg = m.get("away_xg") or 0
         actual_home = m.get("home_score", 0)
         actual_away = m.get("away_score", 0)
 

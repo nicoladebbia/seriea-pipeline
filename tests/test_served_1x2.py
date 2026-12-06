@@ -437,8 +437,11 @@ def _predictions_on_file(monkeypatch, tmp_path, rows):
     return hc
 
 
-def _served(home, away, source="model", row="pipeline"):
-    return {"home_team": home, "away_team": away, "one_x_two_source": source, "feature_source": row}
+def _served(home, away, source="model", row="pipeline", xg=(1.5, 1.1)):
+    served = {"home_team": home, "away_team": away, "one_x_two_source": source, "feature_source": row}
+    if xg is not None:
+        served["home_xg"], served["away_xg"] = xg
+    return served
 
 
 def test_the_health_check_is_quiet_when_every_1x2_is_the_models_on_its_own_row(monkeypatch, tmp_path):
@@ -468,9 +471,42 @@ def test_a_prediction_that_does_not_say_what_served_it_is_not_taken_for_the_mode
     assert verdict["stand_in"] == ["Inter vs Torino"] and verdict["off_the_row"] == ["Inter vs Torino"]
 
 
+def test_the_health_check_names_a_fixture_the_xg_models_gave_nothing_for(monkeypatch, tmp_path):
+    """The goal row's split, the goal-timing rows and the score-range markets
+    are made from the xG models' two numbers. A row without them shows none of
+    those, and until the check read the field nothing said so."""
+    rows = [_served("Inter", "Torino"), _served("Milan", "Parma", xg=None), _served("Roma", "Lecce", xg=(1.4, None))]
+    verdict = _predictions_on_file(monkeypatch, tmp_path, rows).check_served_1x2()
+    assert verdict["status"] == "WARNING" and verdict["no_xg"] == ["Milan vs Parma", "Roma vs Lecce"]
+    assert verdict["stand_in"] == [] and verdict["off_the_row"] == []
+    assert "2 of 3" in verdict["detail"] and "Milan vs Parma" in verdict["detail"]
+
+
 def test_the_health_check_tells_no_file_from_a_file_it_cannot_read(monkeypatch, tmp_path):
     hc = _predictions_on_file(monkeypatch, tmp_path, None)
     assert hc.check_served_1x2()["status"] == "OK"
     (tmp_path / "upcoming" / "predictions.json").write_text("{half a file")
     verdict = hc.check_served_1x2()
     assert verdict["status"] == "WARNING" and "could not be read" in verdict["detail"]
+
+
+def test_a_row_the_xg_models_gave_nothing_for_holds_no_expected_goals():
+    """``home_xg`` on a prediction row is the xG models' number or nothing. With
+    no number from them the row used to carry the line-up leg's under the same
+    name, or else ``-ln(P(draw)) * 1.95`` split by the served 1X2: a typed
+    formula that the goal row's split, the goal-timing simulator and the
+    score-range markets then read as the regressors' output."""
+    import inspect
+
+    from scripts.prediction import ensemble_prediction_engine as engine
+
+    assert engine.served_expected_goals({"xg_details": {"home_xg": 2.1854, "away_xg": 0.7440}}) == {
+        "home_xg": 2.19, "away_xg": 0.74, "expected_goals": 2.93}
+    nothing = {"home_xg": None, "away_xg": None, "expected_goals": None}
+    assert engine.served_expected_goals({"player_xg_details": {"home_lineup_xg": 1.5, "away_lineup_xg": 1.0}}) == nothing
+    assert engine.served_expected_goals({"xg_details": {"home_xg": 1.2}}) == nothing
+    assert engine.served_expected_goals({}) == nothing and engine.served_expected_goals(None) == nothing
+
+    run = inspect.getsource(engine.run_ensemble_predictions)
+    assert "served_expected_goals(" in run
+    assert "1.95" not in run and "home_lineup_xg" not in run and "math.log" not in run

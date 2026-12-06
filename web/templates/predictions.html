@@ -333,7 +333,7 @@ function renderCompactRow(m) {
     </div>
     <div class="pred-row__center">
       <div class="pred-row__outcome" style="color:${outcomeCol}">${m.predicted_outcome || '?'}</div>
-      <div class="pred-row__xg">${xgFmt(m.home_xg)} - ${xgFmt(m.away_xg)}<span class="pred-row__xg-total" title="Total expected goals — the value the &quot;xG Total&quot; sort orders by">${xgFmt((m.home_xg||0)+(m.away_xg||0))} xG</span></div>
+      <div class="pred-row__xg">${xgFmt(m.home_xg)} - ${xgFmt(m.away_xg)}<span class="pred-row__xg-total" title="Total expected goals — the value the &quot;xG Total&quot; sort orders by">${m.home_xg == null || m.away_xg == null ? '-' : xgFmt(m.home_xg + m.away_xg)} xG</span></div>
     </div>
     <div class="pred-row__prob">
       <div class="pred-row__prob-bar">

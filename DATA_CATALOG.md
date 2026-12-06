@@ -601,7 +601,7 @@ All refreshed weekly via `scripts/data/scrape_sofascore.py`. Raw JSON dumps cach
 | `match_incidents.parquet` | 90,041 + VAR rows | 14 | Event timeline: goal, card, substitution, and since 2026-09-05 `varDecision` / `inGamePenalty` (+ `confirmed` column; `var_checked` marker rows mark matches re-fetched with no VAR incident). `incident_class` on a varDecision is the on-field decision, `confirmed=False` = overturned. `is_home` on a goal row is the SIDE CREDITED (own goals included on the beneficiary): agrees with final scores on 99.8% of 6,330 matches (measured 2026-09-05). **`source` column (2026-09-05):** `espn` marks stand-in rows written by `matchday_updater.heal_from_espn` from ESPN's post-match `keyEvents` while the Sofascore API is challenged (goal/card/substitution only, no VAR, `player_id` = `espn:<folded name>`); Sofascore rows have no source and REPLACE the stand-ins when the feed answers (`scrape_incidents` does not count `espn` ids as covered) |
 
 #### Derived: `data/parsed/goal_timeline.parquet` — one row per goal, canonical keys (goal-process simulator input)
-Columns: `match_id` (canonical `{date}_{home}_{away}`, via `match_id_mapping.parquet`), `sofascore_id`, `season`, `league`, `side` (home/away as credited), `minute`, `added_time`, `bin` (0..91: 0-44 = 1H minutes 1-45, 45 = 1H stoppage, 46-90 = 2H minutes, 91 = 2H stoppage), `half`, `goal_type`, `source_mtime` (watermark = incidents parquet mtime; the builder re-derives when the source moves, never compares against its own mtime). Sibling `goal_timeline_universe.parquet` lists every match that has ANY incident row (goalless matches included, 6,767 = 6,770 minus 3 unmapped) so base rates are computed over the right population. Stoppage mass on Serie A: 2.1% of goals in 1H stoppage, 6.3% in 2H stoppage. Consumers: `scripts/models/goal_process.py` (`fit_profile`, `backtest`); the served profile and gate live in `data/models/goal_process/{profile,backtest}.json` and are read at request time by `web/app.py::api_match_markets`. Never quote a skill number for this engine from a doc: read `backtest.json`. Sibling for the player per-half split: `data/models/player_floors/halves_backtest.json` (written by `python3 -m scripts.betting.player_predictions validate-halves`; shots / SoT only). |
+Columns: `match_id` (canonical `{date}_{home}_{away}`, via `match_id_mapping.parquet`), `sofascore_id`, `season`, `league`, `side` (home/away as credited), `minute`, `added_time`, `bin` (0..91: 0-44 = 1H minutes 1-45, 45 = 1H stoppage, 46-90 = 2H minutes, 91 = 2H stoppage), `half`, `goal_type`, `source_mtime` (watermark = incidents parquet mtime; the builder re-derives when the source moves, never compares against its own mtime). Sibling `goal_timeline_universe.parquet` lists every match that has ANY incident row (goalless matches included, 6,767 = 6,770 minus 3 unmapped) so base rates are computed over the right population. Stoppage mass on Serie A: 2.1% of goals in 1H stoppage, 6.3% in 2H stoppage. Consumers: `scripts/models/goal_process.py` (`fit_profile`, `backtest`); the served profile and gate live in `data/models/goal_process/{profile,backtest}.json` and are read at request time by `web/app.py::api_match_markets`. On 2026-12-06 the file held 16,814 goals of 5,757 matches and the sibling 6,215 matches, Serie A 2010-11 to 2026-27 (ESPN rows; the 2026-09 counts above are the two-league Sofascore file this replaced). Never quote a skill number for this engine from a doc: read `backtest.json`. Sibling for the player per-half split: `data/models/player_floors/halves_backtest.json` (written by `python3 -m scripts.betting.player_predictions validate-halves`; shots / SoT only). |
 | `captains.parquet` | 6,650 | 5 | Team captain per match |
 
 ### Current season coverage
@@ -830,7 +830,7 @@ unreliable = df[df.days_dark > 3]   # scraper blind here — trust neither verdi
 - **Bottleneck:** Odds API quota — if exhausted, pipeline aborts early
 
 ### Level 2 — Weekly
-**`com.seriea-pipeline.weekly-data-refresh.plist`** (Monday 05:00) runs `scripts/pipeline/refresh_weekly_data.py`: seven in-process steps, rewritten 2026-12-05 for the rebuilt sources.
+**`com.seriea-pipeline.weekly-data-refresh.plist`** (Monday 05:00) runs `scripts/pipeline/refresh_weekly_data.py`: eight in-process steps, rewritten 2026-12-05 for the rebuilt sources.
 
 | # | Step | What it runs | Output |
 |---|------|--------------|--------|
@@ -841,6 +841,7 @@ unreliable = df[df.days_dark > 3]   # scraper blind here — trust neither verdi
 | 5 | `player_floors` | `player_predictions.validate()` + `validate_halves()` on one priors frame (~5 s, no network) | `data/models/player_floors/backtest.json`, `halves_backtest.json` |
 | 6 | `lineup_gate` | `lineup_predictor.validate()` (walk-forward, ~35 s, no network) | `data/models/lineup/backtest.json` |
 | 7 | `who_makes_more` | `comparative_markets.validate()` (walk-forward, ~2 s, no network) | `data/models/comparative/backtest.json` |
+| 8 | `goal_timing` | `goal_process.retake()` (profile and red-card multipliers on every season of the record, rare-event table, the gate walk-forward on the served row; ~2 min, no network) | `data/models/goal_process/profile.json`, `rare_events.json`, `backtest.json` |
 
 Each step is independent; the exit code is 1 when any failed. **A step is added only if it can succeed from this machine.** The schedule this replaced (FBref download and five parsers, a Sofascore scrape, Understat, worldfootball referees, a Sofascore-to-FBref fill) read five sources that all refuse this machine: it could only exit 1, and a Sofascore scrape that answered would have written over the ESPN record. Those scripts are deleted.
 
@@ -5001,6 +5002,23 @@ as a match without shots.
 `touches` are not columns of the ESPN player table (they are of the TEAM table, per match). The ten floor markets counted
 from the first four were deleted on 2026-12-05.
 
+### `data/models/goal_process/` (the goal-timing simulator's files)
+
+**Writer:** `scripts/models/goal_process.py`: `retake()` writes all of them (the weekly job's `goal_timing`
+step, or `python -m scripts.models.goal_process --retake`); the matchweek retrain and `rollback` write
+`backtest.json` alone after an xG or O/U model changes on file.
+
+| File | What it holds |
+|---|---|
+| `profile.json` | `hazard` (92 minute bins), `state_mult` (per side, per score state), `total`, `fitted_on`, `n_matches` (6,215 on 2026-12-06) and `red_mult` (goals after the first red card over what the league rate expected: `short`, `opp`, `n_matches`, `goals_after`, `measured_on`). Read by `load_profile` at every simulation |
+| `backtest.json` | THE gate. `inputs` (the `trained_at` of the xG regressors and of each O/U line in use, and `ou_blend`, the classifier's share of each served line as `predict_goals` reads it from `ou_blend_weights.json`: the gate is of those inputs and of no others), `test_seasons`, `n_matches`, `n_sims`, `unmeasured` (the reason the served row could not be rebuilt, else null) and `gate`: per market `n`, `n_events`, `base_rate`, `brier`, `brier_base`, `skill`, `z`, `passed` (skill >= 0.02, paired z >= 2.5, 200 matches of each outcome). Read at request time by `goal_process.gate_state`; never quote a skill number from a doc |
+| `rare_events.json` | `rates` (league base rates with their n over the last three seasons: goal in the first minute, goal from the bench, own goal, red card, goal from outside the box, goal from beyond halfway, penalty awarded) and `conditioning` (the walk-forward of a referee / home / away rate on each). Tier C rows of the Speciali group |
+
+**The gate is of the row a page is served.** `out_of_fold_goal_rows` rebuilds each played match's goal row
+from the out-of-fold numbers of the models in use (`universal/xg_oof.parquet`, `universal/over_under/ou_*_oof.parquet`)
+with `over_under_model.predict_goals`. A model in use with no out-of-fold file of its own (none on disk, or one stamped by another training) = `unmeasured`,
+every simulator row tier B, and `health_check.check_goal_timing_gate` WARNs.
+
 ### `data/models/comparative/backtest.json` (the gate of the who-makes-more rows)
 
 **Writer:** `scripts/prediction/comparative_markets.validate` (the weekly job's `who_makes_more` step, or
@@ -5507,7 +5525,7 @@ These dirs contain many files (often one per match, day, or experiment). Summari
 - **File count:** 833  
 - **Total size:** 1.6GB  
 - **Extensions:** {'.json': 494, '.pkl': 38, '.cbm': 177, '.md': 5, '.txt': 104, '.bak': 10, '.parquet': 5}  
-- **Live files (2026-12-05):** `catboost_no_odds.cbm` + `catboost_no_odds_metadata.json` (1X2; its `calibration` block is the class bias the engine serves it through, `ml.calibration.served_class_bias`), `xg_home.cbm` / `xg_away.cbm` with `xg_metadata.json` (their inputs, the walk-forward, the release `gate`, and `calibration`: the goal shift the walk-forward measured and whether it `ships`; read by `ml.calibration.served_goal_shift`) and `xg_oof.parquet` (one row per walk-forward match: `match_id`, `season`, `match_date`, `pred_home` / `pred_away`, `naive_home` / `naive_away`, `home_goals` / `away_goals`, the fold's `n_train` / `n_test` / trees; what the NEXT candidate is compared with), all four written together by `scripts.models.train_xg` and only when its gate passes; `over_under/ou_{1_5,2_5}_catboost_latest.cbm`, `feature_quantiles.json`. `lean_calibrators.pkl` (isotonic curves) is no longer written or read; the draw detector's three files are in `archive/draw_detector_removed_20261205/`.  
+- **Live files (2026-12-05):** `catboost_no_odds.cbm` + `catboost_no_odds_metadata.json` (1X2; its `calibration` block is the class bias the engine serves it through, `ml.calibration.served_class_bias`), `xg_home.cbm` / `xg_away.cbm` with `xg_metadata.json` (their inputs, the walk-forward, the release `gate`, and `calibration`: the goal shift the walk-forward measured and whether it `ships`; read by `ml.calibration.served_goal_shift`) and `xg_oof.parquet` (one row per walk-forward match: `match_id`, `season`, `match_date`, `pred_home` / `pred_away`, `naive_home` / `naive_away`, `home_goals` / `away_goals`, the fold's `n_train` / `n_test` / trees, and since 2026-12-06 `trained_at`, the stamp of the release that wrote it: `train_xg.load_incumbent_oof` hands the file back only beside the metadata that says the same; what the NEXT candidate is compared with, and the goal-timing gate's xG numbers), all four written together by `scripts.models.train_xg` and only when its gate passes; `over_under/ou_{1_5,2_5}_catboost_latest.cbm` with `ou_{1_5,2_5}_catboost_metadata.json` and, since 2026-12-06, `ou_{1_5,2_5}_oof.parquet` (the walk-forward's out-of-fold probabilities of the model on file: `match_id`, `season`, `p_over`, `over`, `trained_at`; 1,520 rows, 2022-23 to 2025-26; written by `train_over_under.persist_model` with the model, read by `train_over_under.read_oof` only when `trained_at` is the metadata's; from the next release on each fold's probabilities come from inputs chosen on that fold's training seasons, `cv_metrics.selection` = `per_fold` in the metadata, while the two files on disk were taken by hand with each model's one list), `feature_quantiles.json`. `lean_calibrators.pkl` (isotonic curves) is no longer written or read; the draw detector's three files are in `archive/draw_detector_removed_20261205/`.  
 
 ---
 

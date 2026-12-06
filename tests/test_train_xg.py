@@ -177,6 +177,36 @@ def test_a_passing_candidate_is_released_with_its_metadata_and_its_out_of_fold_p
     assert again["gate"]["vs_incumbent"]["compared"] is True and again["promoted"] is True
 
 
+def test_the_out_of_fold_file_is_read_only_beside_the_regressors_that_wrote_it(monkeypatch, tmp_path, caplog):
+    """The file is stamped with its release. Regressors put back from a
+    hand-named copy (a rollback that removes nothing) stand beside the newer
+    ones' file: it is not theirs, and the next candidate is not compared with
+    a model that is not on file."""
+    _train(monkeypatch, tmp_path, _frame())
+    meta = json.loads((tmp_path / "xg_metadata.json").read_text())
+    kept = pd.read_parquet(tmp_path / "xg_oof.parquet")
+    assert set(kept["trained_at"]) == {meta["trained_at"]}
+    own = txg.load_incumbent_oof(tmp_path)
+    assert own is not None and list(own.columns) == ["match_id", "pred_home", "pred_away"] and len(own) == len(kept)
+
+    (tmp_path / "xg_metadata.json").write_text(json.dumps(dict(meta, trained_at="2026-11-01T09:00:00+00:00")))
+    with caplog.at_level("WARNING"):
+        assert txg.load_incumbent_oof(tmp_path) is None
+    assert "not of the regressors in use" in caplog.text and meta["trained_at"] in caplog.text
+    held_against = _train(monkeypatch, tmp_path, _frame(), dry_run=True)
+    assert held_against["gate"]["vs_incumbent"]["compared"] is False
+
+    # a file with no stamp (written before 2026-12-06) is nobody's
+    (tmp_path / "xg_metadata.json").write_text(json.dumps(meta))
+    kept.drop(columns="trained_at").to_parquet(tmp_path / "xg_oof.parquet")
+    assert txg.load_incumbent_oof(tmp_path) is None
+    # ... and neither is one beside a metadata that does not say when it was trained
+    kept.to_parquet(tmp_path / "xg_oof.parquet")
+    assert txg.load_incumbent_oof(tmp_path) is not None
+    (tmp_path / "xg_metadata.json").write_text(json.dumps({k: v for k, v in meta.items() if k != "trained_at"}))
+    assert txg.load_incumbent_oof(tmp_path) is None
+
+
 def test_a_held_candidate_changes_nothing_on_disk(monkeypatch, tmp_path):
     for name in ("xg_home.cbm", "xg_away.cbm"):
         (tmp_path / name).write_bytes(b"the regressors in use")
@@ -202,7 +232,7 @@ def test_a_release_that_fails_half_way_leaves_the_old_pair(monkeypatch, tmp_path
 
     monkeypatch.setattr(txg, "atomic_write_json", refuse)
     with pytest.raises(OSError):
-        txg.release(good["final"], {"model": "xg_regressors"}, good["oof"], tmp_path)
+        txg.release(good["final"], {"model": "xg_regressors", "trained_at": "2026-12-06T10:00:00+00:00"}, good["oof"], tmp_path)
     assert (tmp_path / "xg_home.cbm").read_bytes() == b"old" and (tmp_path / "xg_away.cbm").read_bytes() == b"old"
     assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
 
@@ -231,7 +261,7 @@ def test_the_models_are_moved_into_place_before_what_describes_them(monkeypatch,
 
     monkeypatch.setattr(txg.os, "replace", replace)
     with pytest.raises(OSError):
-        txg.release(good["final"], {"model": "xg_regressors"}, good["oof"], tmp_path)
+        txg.release(good["final"], {"model": "xg_regressors", "trained_at": "2026-12-06T10:00:00+00:00"}, good["oof"], tmp_path)
     assert moved[:2] == ["xg_home.cbm", "xg_away.cbm"] and moved[2] in ("xg_oof.parquet", "xg_metadata.json")
     # the pair is the new one, whole; what describes it is still the old set, whole
     assert (tmp_path / "xg_home.cbm").read_bytes() != b"old" and (tmp_path / "xg_away.cbm").read_bytes() != b"old"

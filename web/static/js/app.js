@@ -39,7 +39,8 @@ async function apiFetch(url, options = {}) {
 // --- Number Formatters ---
 function pct(v) { return Math.round((v || 0) * 100); }
 function pctStr(v) { return pct(v) + '%'; }
-function xgFmt(v) { return (v || 0).toFixed(2); }
+// A side with no expected goals on file (the xG models gave none) is a dash, never 0.00.
+function xgFmt(v) { return v == null ? '-' : Number(v).toFixed(2); }
 function oddsFmt(v) { return v ? v.toFixed(2) : '-'; }
 function eurFmt(v) {
   if (v == null) return '-';

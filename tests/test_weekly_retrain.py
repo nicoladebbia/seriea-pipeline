@@ -83,12 +83,17 @@ _FOLLOWED = {"upcoming_features_built": {"serie_a": 13}, "predictions": 13, "goa
 _REPLAYED = {"status": "OK", "detail": "10 match(es) built again as fixtures", "differs": {}}
 
 
-def _run_auto(monkeypatch, *, dry_run=False, models=None, rebuild_ok=True, served=None, replay=None):
+_GATE_TAKEN = {"unmeasured": None, "n_matches": 1520,
+               "gate": {"home_win": {"passed": True}, "goal_0_15": {"passed": False}}}
+
+
+def _run_auto(monkeypatch, *, dry_run=False, models=None, rebuild_ok=True, served=None, replay=None, gate=None):
     """auto_retrain with every side effect stubbed. Returns (result, call log, saved state).
 
     ``models``: per trainer, the dict it returns (default: a held candidate).
     ``served``: what the shared prediction follow answers (default: it made them again).
     ``replay``: what the replay of the last played day answers (default: nothing differs).
+    ``gate``: what the goal-timing backtest answers, or an exception it raises (default: taken).
     """
     from scripts.pipeline import notify as notify_mod
     from scripts.pipeline import weekly_retrain as wr
@@ -120,6 +125,14 @@ def _run_auto(monkeypatch, *, dry_run=False, models=None, rebuild_ok=True, serve
     monkeypatch.setattr(wr, "retrain_xg_models", trainer("xg"))
     monkeypatch.setattr(wr, "_retrain_ou_classifiers", trainer("over_under"))
     monkeypatch.setattr(wr, "_predictions_follow", lambda: (calls.append(("follow", None)), dict(served or _FOLLOWED))[1])
+
+    def take_gate():
+        calls.append(("goal_timing_gate", None))
+        if isinstance(gate, Exception):
+            raise gate
+        return dict(gate or _GATE_TAKEN)
+
+    monkeypatch.setattr(wr, "_take_goal_timing_gate", take_gate)
     result = wr.auto_retrain(dry_run=dry_run)
     result["_cards"], result["_week_cards"] = cards, week_cards
     return result, calls, saved
@@ -306,6 +319,32 @@ def test_a_dry_run_refreshes_nothing(monkeypatch):
     assert ("follow", None) not in calls and "served" not in result
 
 
+def test_the_goal_timing_gate_is_taken_again_after_a_release_of_a_model_it_is_of(monkeypatch):
+    """The simulator's gate names the xG and O/U models it was taken on. After
+    either is released the file on disk measures a row nobody is served."""
+    for released in ("xg", "over_under"):
+        result, calls, _ = _run_auto(monkeypatch, models={released: _RELEASED})
+        names = [c[0] for c in calls]
+        assert names.count("goal_timing_gate") == 1 and names.index("goal_timing_gate") > names.index("follow")
+        assert result["goal_timing_gate"] == "1 of 2 markets pass on 1520 matches"
+
+    # the 1X2 model is no input of a goal row; a held candidate released nothing; a dry run released nothing
+    for kwargs in ({"models": {"no_odds": _RELEASED}}, {}, {"dry_run": True, "models": {"xg": {"promoted": False, "would_promote": True}}}):
+        result, calls, _ = _run_auto(monkeypatch, **kwargs)
+        assert ("goal_timing_gate", None) not in calls and "goal_timing_gate" not in result
+
+
+def test_a_gate_that_cannot_be_taken_is_said_and_the_retrain_stands(monkeypatch):
+    result, _, saved = _run_auto(monkeypatch, models={"over_under": _RELEASED},
+                                 gate={"unmeasured": "the O/U 2.5 model in use has no out-of-fold probabilities", "gate": {}})
+    assert result["goal_timing_gate"].startswith("not measured: the O/U 2.5 model")
+    assert result["completed"] is True and saved["last_retrained_matchweek"] == 3
+
+    result, _, saved = _run_auto(monkeypatch, models={"xg": _RELEASED}, gate=RuntimeError("timeline unreadable"))
+    assert result["goal_timing_gate"] == "could not be taken: RuntimeError: timeline unreadable"
+    assert result["completed"] is True and "error" not in result and saved["last_retrained_matchweek"] == 3
+
+
 def test_the_retrain_card_carries_each_models_verdict(monkeypatch):
     result, _, _ = _run_auto(monkeypatch, models={"xg": _CRASHED})
     (card,) = result["_cards"]
@@ -334,6 +373,7 @@ def _archive_tree(tmp_path, monkeypatch):
     monkeypatch.setattr(wr, "ARCHIVE_DIR", archive)
     monkeypatch.setattr(wr, "_notify", lambda *a, **k: None)
     monkeypatch.setattr(wr, "_predictions_follow", lambda: {"predictions": 13})
+    monkeypatch.setattr(wr, "_take_goal_timing_gate", lambda: {"gate": {}, "n_matches": 0})
     return wr, universal, archive
 
 
@@ -381,6 +421,37 @@ def test_a_model_put_back_is_a_release_and_the_predictions_follow_it(tmp_path, m
 
     assert (universal / "catboost_no_odds.cbm").stat().st_mtime > predictions_made
     assert followed == [1]
+
+
+def test_a_model_put_back_has_the_goal_timing_gate_taken_on_it(tmp_path, monkeypatch, caplog):
+    """The simulator's gate names the models it was taken on. After a rollback
+    it is a gate of the models just replaced: every simulator row is shown
+    unmeasured until somebody takes it again, and a rollback is run by hand."""
+    import logging
+
+    wr, _, _ = _archive_tree(tmp_path, monkeypatch)
+    order = []
+    monkeypatch.setattr(wr, "_predictions_follow", lambda: order.append("follow") or {"predictions": 13})
+    monkeypatch.setattr(wr, "_take_goal_timing_gate",
+                        lambda: order.append("gate") or {"gate": {"home_win": {"passed": True}}, "n_matches": 1520})
+    with caplog.at_level(logging.INFO, logger=wr.log.name):
+        assert wr.rollback() is True
+    assert order == ["follow", "gate"]
+    assert "Goal-timing gate on the restored models: 1 of 1 markets pass on 1520 matches" in caplog.text
+
+    # a gate that cannot be taken is said, and the rollback stands
+    def _refused():
+        raise RuntimeError("timeline unreadable")
+
+    monkeypatch.setattr(wr, "_take_goal_timing_gate", _refused)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=wr.log.name):
+        assert wr.rollback() is True
+    assert "could not be taken: RuntimeError: timeline unreadable" in caplog.text
+    # a copy that does not exist restores nothing and takes nothing
+    order.clear()
+    monkeypatch.setattr(wr, "_take_goal_timing_gate", lambda: order.append("gate") or {})
+    assert wr.rollback("no_such_copy") is False and order == []
 
 
 def test_rollback_leaves_what_the_copy_held_and_keeps_what_it_replaced(tmp_path, monkeypatch):

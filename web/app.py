@@ -3204,8 +3204,8 @@ def api_dashboard():
             "probabilities": pred.get("probabilities", {}),
             "confidence": pred.get("confidence", 0),
             "confidence_level": pred.get("confidence_level", ""),
-            "home_xg": pred.get("home_xg") or 0,
-            "away_xg": pred.get("away_xg") or 0,
+            "home_xg": pred.get("home_xg"),
+            "away_xg": pred.get("away_xg"),
             "market_edge": pred.get("market_edge") or _compute_market_edge(pred, odds_data),
             "lineup_source": pred.get("lineup_source", "predicted"),
 

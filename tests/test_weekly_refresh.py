@@ -39,6 +39,7 @@ def test_the_job_is_exactly_these_steps_in_this_order():
         "player_floors",
         "lineup_gate",
         "who_makes_more",
+        "goal_timing",
     ]
 
 
@@ -439,3 +440,26 @@ def test_player_floors_with_nothing_scored_has_failed(monkeypatch):
     _floors(monkeypatch, starter_gate={}, sub_gate={}, halves_gate={}, seasons=())
     result = rwd.step_player_floors()
     assert not result.ok and "enough rated starters" in result.detail
+
+
+def test_goal_timing_retakes_the_simulators_files_and_fails_when_the_gate_cannot_be_taken(monkeypatch):
+    """A market under the bar is a measurement. A gate that could not be taken
+    (a model in use with no out-of-fold file) leaves every simulator row
+    unmeasured: that is a failed step, with the backtest's own reason."""
+    from scripts.models import goal_process
+
+    def retake(gate):
+        return lambda: {"timeline_rebuilt": False, "profile_matches": 6215, "red_card_matches": 1202,
+                        "rare_events": 7, "gate": gate}
+
+    monkeypatch.setattr(goal_process, "retake", retake({
+        "unmeasured": None, "n_matches": 1520,
+        "gate": {"home_win": {"passed": True}, "ht_home": {"passed": True}, "goal_0_15": {"passed": False}}}))
+    assert rwd.step_goal_timing() == StepResult(
+        True, "profile on 6215 matches, red cards on 1202, 7 rare-event rates; 2 of 3 markets pass on 1520 matches")
+
+    monkeypatch.setattr(goal_process, "retake", retake({
+        "unmeasured": "the O/U 2.5 model in use has no out-of-fold probabilities of its own on file",
+        "n_matches": 0, "gate": {}}))
+    result = rwd.step_goal_timing()
+    assert not result.ok and "could not be taken" in result.detail and "O/U 2.5" in result.detail

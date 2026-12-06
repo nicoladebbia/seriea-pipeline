@@ -2401,12 +2401,12 @@ def check_served_1x2() -> Dict:
     """
     path = DATA_DIR / "upcoming" / "predictions.json"
     if not path.exists():
-        return {"status": "OK", "detail": "no predictions on file", "stand_in": [], "off_the_row": []}
+        return {"status": "OK", "detail": "no predictions on file", "stand_in": [], "off_the_row": [], "no_xg": []}
     try:
         rows = json.loads(path.read_text()).get("predictions") or []
     except (OSError, ValueError, AttributeError) as e:
         return {"status": "WARNING", "detail": f"predictions.json could not be read: {type(e).__name__}: {e}",
-                "stand_in": [], "off_the_row": []}
+                "stand_in": [], "off_the_row": [], "no_xg": []}
 
     def _name(row: dict) -> str:
         return f"{row.get('home_team')} vs {row.get('away_team')}"
@@ -2414,6 +2414,10 @@ def check_served_1x2() -> Dict:
     rows = [r for r in rows if isinstance(r, dict)]
     stand_in = sorted(_name(r) for r in rows if r.get("one_x_two_source") != "model")
     off_the_row = sorted(_name(r) for r in rows if r.get("feature_source") != "pipeline")
+    # The xG models' two numbers: the goal row's split, the goal-timing rows and
+    # the score-range markets are made from them, and a row without them shows
+    # none of those (a typed stand-in filled the fields until 2026-12-06).
+    no_xg = sorted(_name(r) for r in rows if r.get("home_xg") is None or r.get("away_xg") is None)
     problems = []
     if stand_in:
         problems.append(f"{len(stand_in)} of {len(rows)} 1X2 on file are not the gated model's "
@@ -2423,10 +2427,45 @@ def check_served_1x2() -> Dict:
         problems.append(f"{len(off_the_row)} of {len(rows)} fixtures were scored on a row made from each club's last "
                         f"match, not the fixture's own ({', '.join(off_the_row[:4])}"
                         f"{' ...' if len(off_the_row) > 4 else ''}): the served rows do not hold them")
+    if no_xg:
+        problems.append(f"{len(no_xg)} of {len(rows)} fixtures have no expected goals from the xG models "
+                        f"({', '.join(no_xg[:4])}{' ...' if len(no_xg) > 4 else ''}): the regressors are not on file "
+                        "or could not be run, and nothing stands in for them")
     if problems:
-        return {"status": "WARNING", "detail": "; ".join(problems), "stand_in": stand_in, "off_the_row": off_the_row}
-    return {"status": "OK", "stand_in": [], "off_the_row": [],
+        return {"status": "WARNING", "detail": "; ".join(problems), "stand_in": stand_in, "off_the_row": off_the_row,
+                "no_xg": no_xg}
+    return {"status": "OK", "stand_in": [], "off_the_row": [], "no_xg": [],
             "detail": f"all {len(rows)} 1X2 on file are the gated model's, each on its fixture's own row"}
+
+
+def check_goal_timing_gate() -> Dict:
+    """Does the goal-timing simulator's gate speak for the rows being served?
+
+    The simulator's rows (Vince o quasi, first half, first team to score, ...)
+    are tier A where ``data/models/goal_process/backtest.json`` says the served
+    row passed its walk-forward. That file is OF the models the row is built
+    from (the xG regressors, the O/U lines in use): after one of them is
+    released again it measures a row nobody is served, and every simulator row
+    is shown with no tier until the gate is taken again. The matchweek retrain
+    takes it after a release and the weekly job every Monday; a trainer run by
+    hand, or a model released before its out-of-fold file was kept, is what
+    this names.
+    """
+    try:
+        from scripts.models import goal_process as gp
+        state = gp.gate_state()
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"the gate could not be read: {type(e).__name__}: {e}"}
+    if state["status"] == "ok":
+        return {"status": "OK", "detail": f"{state['detail']}, taken {str(state.get('taken_at') or '?')[:10]}"}
+    retake = "take it again: python -m scripts.models.goal_process --backtest"
+    said = {
+        "no_file": "no gate on file: every goal-timing row is shown unmeasured",
+        "unreadable": state["detail"],
+        "unmeasured": f"the served row could not be scored ({state['detail']}): every goal-timing row is shown unmeasured",
+        "other_models": f"{state['detail']}: every goal-timing row is shown unmeasured",
+    }[state["status"]]
+    return {"status": "WARNING", "detail": f"{said}; {retake}", "gate_status": state["status"]}
 
 
 GRADE_GRACE_HOURS = 36  # the match's own day plus the overnight ingest; the archive dates a match, it does not time it
@@ -2668,6 +2707,7 @@ def run_health_check() -> Dict:
         "club_calendars": check_club_calendars(),
         "predictions_graded": check_predictions_graded(),
         "served_1x2": check_served_1x2(),
+        "goal_timing_gate": check_goal_timing_gate(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
         "calibration_drift": check_calibration_drift(),
@@ -2811,6 +2851,10 @@ def run_health_check() -> Dict:
     served_1x2 = result.get("served_1x2", {})
     if served_1x2.get("status") == "WARNING":
         issues.append(("WARNING", f"Served 1X2: {served_1x2.get('detail')}"))
+
+    timing_gate = result.get("goal_timing_gate", {})
+    if timing_gate.get("status") == "WARNING":
+        issues.append(("WARNING", f"Goal-timing gate: {timing_gate.get('detail')}"))
 
     crew = result.get("managers_on_file", {})
     if crew.get("status") == "WARNING":
