@@ -1719,7 +1719,6 @@ def _tool_get_betting_performance(args: dict) -> str:
     history = get_history_view()
     journal = load_json_safe(BETTING_DIR / "bet_journal.json")
     pnl = load_json_safe(BETTING_DIR / "pnl_history.json", default=[])
-    perf_dash = load_json_safe(DATA_DIR / "performance_dashboard.json")
 
     # Settled bets — normalise to a list
     settled: list[dict] = []
@@ -1974,15 +1973,6 @@ def _tool_get_betting_performance(args: dict) -> str:
                 "profit": round(v["profit"], 2),
                 "note": "small sample size",
             }
-
-    # --- accuracy from performance dashboard ---
-    if isinstance(perf_dash, dict):
-        accuracy = {}
-        for key in ("overall_accuracy", "accuracy_by_market", "accuracy_by_confidence", "roi"):
-            if key in perf_dash:
-                accuracy[key] = perf_dash[key]
-        if accuracy:
-            result["dashboard_accuracy"] = accuracy
 
     return json.dumps(result, default=str)
 

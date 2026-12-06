@@ -4899,6 +4899,17 @@ Fields (41):
 | 40 | `venue` | str | 100.0% | Inter Stadium |
 | 41 | `weights_applied` | dict | 100.0% | {'market': 0.2047952047952048, 'ml': 0.604395 |
 
+### `data/upcoming/predictions_archive.json`
+
+_**The forecast each match was served with at kickoff.** What Track Record, Analytics, the learning loop and the calibration check grade._
+
+- **Writer:** `scripts/analysis/feedback_analyzer.archive_predictions`, called before every run that rewrites `predictions.json` (full run, incremental refresh, `predictions_follow_the_frame`).
+- **Key:** `"{match}_{date}"`. One row per match: a fixture whose date moved keeps one row (the grader joins within three days, two rows would be graded twice).
+- **Rule (2026-12-05):** a row is REPLACED by every call while the match is still to play and frozen from its `commence_time` on; a forecast first made after kickoff is never taken. Before that date the first forecast ever archived was kept, so the record graded the number of up to two weeks earlier (predictions look two rounds ahead). `archived_at` is when the stored forecast was written, `first_archived_at` when the match first entered the file.
+- **Fields:** `match`, `home_team`, `away_team`, `date`, `commence_time`, `predicted_outcome`, `confidence`, `confidence_level`, `home_xg`, `away_xg`, `probabilities`, `betting_probabilities`, `one_x_two_source`, `feature_source`, `component_predictions`, `methods_used`, `weights_applied`, the factor labels, `lineup_source`, `lessons_applied`, `lessons_shadow`.
+- **Reader:** `feedback_analyzer.match_predictions_to_results` (the one grader), `health_check.check_calibration_drift`, `health_check.check_predictions_graded`, `web/app.py::api_system`.
+- The same rule as `data/predictions/component_ledger.json` (`component_ledger.snapshot`), which keeps the per-leg numbers.
+
 ---
 
 ## 8. PREDICTIONS — goal markets (O/U any line)

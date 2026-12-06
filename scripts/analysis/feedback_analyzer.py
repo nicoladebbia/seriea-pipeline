@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""FEEDBACK ANALYZER - Post-Settlement Analysis
+"""FEEDBACK ANALYZER - the prediction archive and its grader
 
-Reads predictions_archive.json + matches.parquet, computes per-method Brier scores,
-factor effectiveness and xG accuracy.
+archive_predictions() keeps, per match, the forecast it was served with at
+kickoff (predictions_archive.json). The rest reads that archive against
+matches.parquet: per-method Brier scores, factor effectiveness, xG accuracy.
 
 Outputs: data/feedback/analysis.json
 
@@ -11,7 +12,7 @@ Run standalone: python3 -m scripts.feedback_analyzer
 
 import json
 import logging
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from scripts.utils.match_timing import now_utc
 from pathlib import Path
@@ -26,6 +27,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger(__name__)
 
 ARCHIVE_PATH = DATA_DIR / "upcoming" / "predictions_archive.json"
+PREDICTIONS_PATH = DATA_DIR / "upcoming" / "predictions.json"
 MATCHES_PATH = DATA_DIR / "parsed" / "matches.parquet"
 FEEDBACK_DIR = DATA_DIR / "feedback"
 ANALYSIS_PATH = FEEDBACK_DIR / "analysis.json"
@@ -43,6 +45,125 @@ class _NumpySafeEncoder(json.JSONEncoder):
         except ImportError:
             pass
         return super().default(obj)
+
+
+# What the archive keeps of a prediction row, with the value written when the
+# row does not carry the key. The readers below treat these as "not recorded"
+# (an xG of 0 is skipped, an empty dict has no pick).
+ARCHIVED_FIELDS: dict = {
+    "match": "", "home_team": "", "away_team": "", "commence_time": None,
+    "predicted_outcome": "", "confidence_level": "", "confidence": 0,
+    "home_xg": 0, "away_xg": 0, "probabilities": {},
+    # the number the betting layer reads; the same as `probabilities` since
+    # 2026-12-05 (nothing is laid over the model), kept for the older rows
+    "betting_probabilities": {},
+    "one_x_two_source": None, "feature_source": None,
+    "component_predictions": {}, "methods_used": [], "weights_applied": {},
+    "home_factors": [], "away_factors": [], "neutral_factors": [], "n_factors": 0,
+    "lineup_source": "",
+    # without these the settle-time effectiveness update of a lesson never fired
+    "lessons_applied": [], "lessons_shadow": None,
+}
+# A Serie A pair meets once at each ground in a season: an archived row for
+# the same pair within this many days of a fixture still to play is that
+# fixture under its old date (a kickoff moved after it was archived).
+MOVED_FIXTURE_DAYS = 30
+
+
+def _kickoff_of(pred: dict) -> datetime | None:
+    raw = pred.get("commence_time")
+    if not raw:
+        return None
+    try:
+        ko = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return ko if ko.tzinfo else ko.replace(tzinfo=UTC)
+
+
+def _day(value) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value or "")[:10]).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def archive_predictions(now: datetime | None = None) -> int:
+    """Keep the forecast each match was SERVED WITH AT KICKOFF. Returns rows written.
+
+    Called before every run that rewrites predictions.json. A match's row is
+    replaced by each call while the match is still to be played and frozen
+    from its kickoff on: what the grader reads is the last number anybody
+    could have acted on, and never one made with the match under way.
+
+    Until 2026-12-05 the FIRST forecast ever archived for a match was kept
+    and every later one dropped. Predictions look two rounds ahead, so the
+    Track Record, the calibration check and the learning loop graded the
+    number of up to two weeks before the match, built before the round in
+    between had been played; and on the day the served 1X2 became the gated
+    model alone, all sixteen fixtures on file stayed archived as the typed
+    blend of that morning (Inter v Torino 66% in the archive, 84% served).
+    The component ledger (scripts/prediction/component_ledger.snapshot) has
+    always frozen at kickoff; the two records follow one rule now.
+
+    A row with no kickoff time: one dated before today is never taken, one
+    already on file is left as it is (nothing says whether the match has
+    started), a new one is added. A fixture whose date moved keeps one row.
+    """
+    now = now or now_utc()
+    preds = load_json_safe(PREDICTIONS_PATH, default=[])
+    predictions = preds if isinstance(preds, list) else (preds or {}).get("predictions", [])
+    if not predictions:
+        return 0
+
+    archive = load_json_safe(ARCHIVE_PATH, default={})
+    if not isinstance(archive, dict):
+        archive = {}
+
+    written = 0
+    for pred in predictions:
+        if not isinstance(pred, dict):
+            continue
+        match = pred.get("match", "")
+        match_date = str(pred.get("date") or "")[:10]
+        if not match:
+            continue
+        key = f"{match}_{match_date}" if match_date else match
+        kickoff = _kickoff_of(pred)
+        on_file = archive.get(key)
+        day = _day(match_date)
+        pair = (pred.get("home_team"), pred.get("away_team"))
+        if kickoff is None:
+            if on_file is not None or (day is not None and day.date() < now.date()):
+                continue
+        elif now >= kickoff:
+            continue
+        elif day is not None and all(pair):
+            # Still to play, so any other row of this pair near it is this
+            # fixture under the date it had before it was moved: one match,
+            # one row, or the grader's +-3 day join counts it twice.
+            for other_key, other in list(archive.items()):
+                if other_key == key or not isinstance(other, dict):
+                    continue
+                if (other.get("home_team"), other.get("away_team")) != pair:
+                    continue
+                other_day = _day(other.get("date"))
+                if other_day is not None and abs(other_day - day) <= timedelta(days=MOVED_FIXTURE_DAYS):
+                    on_file = on_file or other
+                    del archive[other_key]
+
+        stamp = now.isoformat()
+        row = {field: pred.get(field, absent) for field, absent in ARCHIVED_FIELDS.items()}
+        row["date"] = match_date
+        row["archived_at"] = stamp
+        row["first_archived_at"] = (on_file or {}).get("first_archived_at") or (on_file or {}).get("archived_at") or stamp
+        archive[key] = row
+        written += 1
+
+    if written:
+        atomic_write_json(ARCHIVE_PATH, archive, indent=2, default=str)
+        log.info("Archived %d predictions still to be played (%d on file)", written, len(archive))
+    return written
 
 
 # What the grader reads from the match table. The grade is the SCORE: a row

@@ -140,16 +140,17 @@ def test_apply_lessons_counts_distinct_matches_and_never_mutates_input():
 
 
 def test_archive_copies_lesson_fields(monkeypatch, tmp_path):
-    import scripts.analysis.performance_dashboard as pdash
+    import scripts.analysis.feedback_analyzer as pdash
     monkeypatch.setattr(pdash, "PREDICTIONS_PATH", tmp_path / "preds.json")
-    monkeypatch.setattr(pdash, "PREDICTIONS_ARCHIVE", tmp_path / "arch.json")
+    monkeypatch.setattr(pdash, "ARCHIVE_PATH", tmp_path / "arch.json")
     shadow = {"base": {"prob_H": 0.4}, "adjusted": {"prob_H": 0.5},
               "ids": ["lesson_001"]}
     (tmp_path / "preds.json").write_text(json.dumps({"predictions": [{
         "match": "Roma vs Lazio", "home_team": "Roma", "away_team": "Lazio",
         "date": "2026-09-10", "predicted_outcome": "HOME",
         "lessons_applied": ["lesson_001"], "lessons_shadow": shadow}]}))
-    assert pdash.archive_predictions() == 1
+    from datetime import UTC, datetime
+    assert pdash.archive_predictions(now=datetime(2026, 9, 9, tzinfo=UTC)) == 1
     row = json.loads((tmp_path / "arch.json").read_text())["Roma vs Lazio_2026-09-10"]
     assert row["lessons_applied"] == ["lesson_001"]
     assert row["lessons_shadow"] == shadow

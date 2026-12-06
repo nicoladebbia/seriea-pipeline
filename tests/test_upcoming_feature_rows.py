@@ -421,7 +421,7 @@ def test_only_stale_rows_are_built_again(files, monkeypatch):
 @pytest.fixture
 def follow(files, monkeypatch):
     """predictions_follow_the_frame with the three writers stubbed; returns (call, log)."""
-    from scripts.analysis import performance_dashboard
+    from scripts.analysis import feedback_analyzer
     from scripts.models import over_under_model
     from scripts.pipeline import run_full_pipeline as rfp
     from scripts.prediction import ensemble_prediction_engine
@@ -439,7 +439,7 @@ def follow(files, monkeypatch):
         return {"predictions": [{}] * 10}
 
     monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows", rebuild_rows)
-    monkeypatch.setattr(performance_dashboard, "archive_predictions", lambda: done.append("archive"))
+    monkeypatch.setattr(feedback_analyzer, "archive_predictions", lambda: done.append("archive"))
     monkeypatch.setattr(ensemble_prediction_engine, "run_ensemble_predictions", predict)
     monkeypatch.setattr(over_under_model, "refresh_from_predictions", lambda: done.append("goals") or 10)
     return rfp.predictions_follow_the_frame, done

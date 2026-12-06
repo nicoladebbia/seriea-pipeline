@@ -429,7 +429,7 @@ def predictions_follow_the_frame(leagues: list = None) -> Dict:
         out.setdefault("waiting", f"predictions: the last run wrote none, tried again in {FOLLOW_RETRY_MIN} min at most")
         return out
     try:
-        from scripts.analysis.performance_dashboard import archive_predictions
+        from scripts.analysis.feedback_analyzer import archive_predictions
         archive_predictions()
     except Exception as e:  # noqa: BLE001 - the archive is the grader's copy; the refresh still runs
         log.warning("predictions not archived before the refresh: %s", e)
@@ -886,7 +886,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
 
                 # Archive existing predictions first
                 try:
-                    from scripts.analysis.performance_dashboard import archive_predictions
+                    from scripts.analysis.feedback_analyzer import archive_predictions
                     archive_predictions()
                 except Exception:
                     pass
@@ -952,17 +952,10 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     print(f"\n[5c/6] Predicted line-ups...")
     _refresh_lineup_predictions(summary)
 
-    # ── Step 6: Update state and generate dashboard ──
-    print(f"\n[6/6] Updating state & dashboard...")
+    # ── Step 6: Update state ──
+    print(f"\n[6/6] Updating state...")
     state = update_timestamp(state, "last_run")
     save_state(state)
-
-    try:
-        from scripts.analysis.performance_dashboard import generate_dashboard
-        generate_dashboard()
-        print(f"  Dashboard regenerated")
-    except Exception as e:
-        print(f"  Dashboard warning: {e}")
 
     elapsed = _time.time() - start_time
     summary["status"] = "completed"
@@ -1684,7 +1677,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
 
     # Archive previous predictions before they get overwritten
     try:
-        from scripts.analysis.performance_dashboard import archive_predictions
+        from scripts.analysis.feedback_analyzer import archive_predictions
         n = archive_predictions()
         if n:
             print(f"  Archived {n} previous predictions for tracking")
@@ -2465,25 +2458,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         log.warning(f"Learning loop error: {e}")
 
     # =========================================================================
-    # Step 30: Performance Dashboard
-    # =========================================================================
-    step(30, total_steps, "Performance Dashboard")
-    try:
-        from scripts.analysis.performance_dashboard import generate_dashboard
-        dashboard = generate_dashboard()
-        pa = dashboard.get("prediction_accuracy", {})
-        bp = dashboard.get("betting_performance", {})
-        print(f"  Verified predictions: {pa.get('total_verified', 0)} "
-              f"(accuracy: {pa.get('accuracy', 0):.1%})")
-        print(f"  Betting P&L: ${bp.get('profit', 0):+.2f} "
-              f"(ROI: {bp.get('roi', 0):+.1%})")
-        fd = dashboard.get("feature_drift", {})
-        print(f"  Feature health: {fd.get('healthy', 0)}/{fd.get('total_checked', 0)}")
-    except Exception as e:
-        print(f"  Dashboard warning: {e}")
-        log.warning(f"Dashboard error: {e}")
-
-    # =========================================================================
     # Step 31 (optional): Model Challenger
     # =========================================================================
     if run_challenger:
@@ -2572,7 +2546,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         "data/betting/clv_history.json",
         "data/upcoming/predictions_archive.json",
         "data/feedback/analysis.json",
-        "data/performance_dashboard.json",
     ]
 
     base_path = Path(__file__).parent.parent.parent

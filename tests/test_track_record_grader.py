@@ -369,3 +369,101 @@ def test_nothing_archived_or_nothing_played_is_still_an_empty_record(tmp_path, m
     fa.MATCHES_PATH.unlink()  # no archive: the table is never opened
     assert fa.match_predictions_to_results(league=None) == []
 
+
+
+# ---------------------------------------------------------------------------
+# The archive holds the forecast a match was served with AT KICKOFF
+# ---------------------------------------------------------------------------
+# Until 2026-12-05 the first forecast ever archived for a match was kept and
+# every later one dropped: predictions look two rounds ahead, so the record
+# graded the number of up to two weeks before the match, and the day the
+# served 1X2 changed, sixteen fixtures stayed archived as the old number.
+
+from datetime import UTC, datetime, timedelta  # noqa: E402
+
+KICKOFF = datetime(2026, 12, 13, 14, 0, tzinfo=UTC)
+
+
+def _serve(tmp_path, monkeypatch, home_prob, *, date="2026-12-13", commence="2026-12-13T14:00:00Z",
+           home="Inter", away="Torino"):
+    """Write a predictions.json of one fixture, as the engine does."""
+    monkeypatch.setattr(fa, "PREDICTIONS_PATH", tmp_path / "predictions.json")
+    monkeypatch.setattr(fa, "ARCHIVE_PATH", tmp_path / "archive.json")
+    row = {
+        "match": f"{home} vs {away}", "home_team": home, "away_team": away, "date": date,
+        "predicted_outcome": "HOME", "confidence": home_prob,
+        "probabilities": {"home": home_prob, "draw": 0.1, "away": round(0.9 - home_prob, 3)},
+        "weights_applied": {"ml": 1.0}, "one_x_two_source": "model",
+    }
+    if commence:
+        row["commence_time"] = commence
+    (tmp_path / "predictions.json").write_text(json.dumps({"predictions": [row]}))
+
+
+def _archived(tmp_path):
+    return json.loads((tmp_path / "archive.json").read_text())
+
+
+def test_the_archive_holds_the_last_forecast_before_kickoff_and_freezes_there(tmp_path, monkeypatch):
+    week_before, eve, after = KICKOFF - timedelta(days=8), KICKOFF - timedelta(hours=1), KICKOFF + timedelta(minutes=5)
+
+    _serve(tmp_path, monkeypatch, 0.66)
+    assert fa.archive_predictions(now=week_before) == 1
+    _serve(tmp_path, monkeypatch, 0.84)                      # the round in between was played
+    assert fa.archive_predictions(now=eve) == 1
+    row = _archived(tmp_path)["Inter vs Torino_2026-12-13"]
+    assert row["probabilities"]["home"] == 0.84              # first-wins kept 0.66 here
+    assert row["archived_at"] == eve.isoformat()
+    assert row["first_archived_at"] == week_before.isoformat()
+
+    _serve(tmp_path, monkeypatch, 0.97)                      # a run with the match under way
+    assert fa.archive_predictions(now=after) == 0
+    assert _archived(tmp_path)["Inter vs Torino_2026-12-13"]["probabilities"]["home"] == 0.84
+
+
+def test_a_forecast_first_made_after_kickoff_is_never_archived(tmp_path, monkeypatch):
+    _serve(tmp_path, monkeypatch, 0.9)
+    assert fa.archive_predictions(now=KICKOFF + timedelta(minutes=1)) == 0
+    assert not (tmp_path / "archive.json").exists()
+
+
+def test_a_fixture_moved_to_another_day_keeps_one_row(tmp_path, monkeypatch):
+    """The grader joins within +-3 days: two rows of one match would be graded twice."""
+    _serve(tmp_path, monkeypatch, 0.6)
+    fa.archive_predictions(now=KICKOFF - timedelta(days=6))
+    _serve(tmp_path, monkeypatch, 0.7, date="2026-12-14", commence="2026-12-14T19:45:00Z")
+    assert fa.archive_predictions(now=KICKOFF - timedelta(days=2)) == 1
+    archive = _archived(tmp_path)
+    assert list(archive) == ["Inter vs Torino_2026-12-14"]
+    assert archive["Inter vs Torino_2026-12-14"]["first_archived_at"] == (KICKOFF - timedelta(days=6)).isoformat()
+    # another pair on the old date is not this fixture and is left alone
+    _serve(tmp_path, monkeypatch, 0.5, home="Milan", away="Parma")
+    fa.archive_predictions(now=KICKOFF - timedelta(days=2))
+    assert sorted(_archived(tmp_path)) == ["Inter vs Torino_2026-12-14", "Milan vs Parma_2026-12-13"]
+
+
+def test_a_row_with_no_kickoff_time_is_taken_once_and_never_after_its_day(tmp_path, monkeypatch):
+    """Nothing says whether such a match has started: the row on file stands."""
+    _serve(tmp_path, monkeypatch, 0.6, commence=None)
+    assert fa.archive_predictions(now=KICKOFF - timedelta(days=3)) == 1
+    _serve(tmp_path, monkeypatch, 0.8, commence=None)
+    assert fa.archive_predictions(now=KICKOFF - timedelta(days=1)) == 0
+    assert _archived(tmp_path)["Inter vs Torino_2026-12-13"]["probabilities"]["home"] == 0.6
+
+    _serve(tmp_path, monkeypatch, 0.8, commence=None, home="Lazio", away="Roma", date="2026-12-10")
+    assert fa.archive_predictions(now=KICKOFF) == 0          # dated before today: post-hoc or nothing
+    assert "Lazio vs Roma_2026-12-10" not in _archived(tmp_path)
+
+
+def test_the_grader_reads_the_row_the_archive_froze(tmp_path, monkeypatch):
+    """End to end: what Track Record grades is the kickoff forecast, not the first."""
+    _serve(tmp_path, monkeypatch, 0.30)                      # early: the pick would be AWAY
+    fa.archive_predictions(now=KICKOFF - timedelta(days=8))
+    _serve(tmp_path, monkeypatch, 0.84)
+    fa.archive_predictions(now=KICKOFF - timedelta(hours=1))
+    mpath = tmp_path / "matches.parquet"
+    pd.DataFrame([{"match_date": "2026-12-13", "home_team": "Inter", "away_team": "Torino",
+                   "home_score": 2, "away_score": 0, "league": "serie_a"}]).to_parquet(mpath)
+    monkeypatch.setattr(fa, "MATCHES_PATH", mpath)
+    (graded,) = fa.match_predictions_to_results()
+    assert graded["probabilities"]["home"] == 0.84 and graded["actual_outcome"] == "HOME"
