@@ -75,20 +75,6 @@ from scripts.utils.logging_config import (
 log = PipelineLogger("pipeline")
 
 
-def _get_json_encoder():
-    """Get numpy-safe JSON encoder."""
-    import numpy as np
-
-    class _Encoder(json.JSONEncoder):
-        def default(self, obj):
-            if isinstance(obj, (np.bool_, np.generic)):
-                return obj.item()
-            if isinstance(obj, np.ndarray):
-                return obj.tolist()
-            return super().default(obj)
-    return _Encoder
-
-
 def _validate_data_gate(name: str, data, min_threshold: int, required: bool = True) -> bool:
     """Check data completeness after a pipeline step.
 
@@ -1928,7 +1914,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         from scripts.prediction.referee_integration import load_referee_assignments
         _refs = load_referee_assignments()
         if _refs:
-            import json as _json
             _ref_path = DATA_DIR / "upcoming" / "referees.json"
             from config.settings import atomic_write_json as _awj
             _awj(_ref_path, _refs)
@@ -1991,31 +1976,14 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # columns ESPN does not have), no page drew its numbers, and nothing had
     # scored them (corners and cards as rolling rates measured skill <= 0).
 
-    # Save the predictions back to predictions.json (preserving wrapper dict)
-    if predictions:
-        preds_path = DATA_DIR / "upcoming" / "predictions.json"
-        preds_path.parent.mkdir(parents=True, exist_ok=True)
-        # Re-read the original wrapper dict to preserve metadata
-        try:
-            with open(preds_path) as f:
-                wrapper = json.load(f)
-            if isinstance(wrapper, dict):
-                wrapper["predictions"] = predictions
-            else:
-                wrapper = {"predictions": predictions}
-        except Exception:
-            wrapper = {"predictions": predictions}
-        # A bare wrapper self-perpetuates (bare in -> bare out), and the dashboard
-        # then shows "Preds: N/A" forever. The predictions in memory are from THIS
-        # run, so stamping now is honest whenever the engine's stamp was lost.
-        wrapper.setdefault("generated_at", now_utc().isoformat())
-        # Preserve league field through enrichment (infer from team names when missing)
-        from config.leagues import infer_league as _infer_league
-        for _p in predictions:
-            _p.setdefault("league", _infer_league(_p.get("home_team"), _p.get("away_team")))
-        from config.settings import atomic_write_json as _awj
-        _awj(preds_path, wrapper, cls=_get_json_encoder())
-        print(f"  Saved enriched predictions ({len(predictions)} matches)")
+    # The engine's file is the file. Until 2026-12-05 a block here read
+    # predictions.json back and wrote it again "preserving the wrapper", for
+    # enrichment steps that are gone. Its `json.load` raised UnboundLocalError
+    # on every full run (an `import json` 200 lines further down made the name
+    # local to this whole function), the `except` beside it built a bare
+    # {"predictions": [...]}, and the header the engine had just written (model
+    # version, what stands behind each 1X2, the weights) was lost each time.
+    # tests/test_names_bound_before_use.py reads the tree for that shape.
 
     # Step 11c-2: predicted line-ups for the fixtures just written (the
     # incremental path's step 5c; the full run never predicted an eleven)
@@ -2210,7 +2178,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  If committed: ${total_stake:.2f} total stake")
 
             # Persist candidates so the T-30 stage can re-evaluate them
-            import json
             candidates_payload = {
                 "generated_at": now_utc().isoformat(),
                 "candidates": [
