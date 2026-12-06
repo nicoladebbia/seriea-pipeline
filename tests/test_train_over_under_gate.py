@@ -121,6 +121,69 @@ def test_promoted_candidate_replaces_latest_and_archives_incumbent(tmp_path, toy
     assert meta["tag"] == "new"
 
 
+def _oof(n=6):
+    return pd.DataFrame({"match_id": [f"2025-01-{i + 1:02d}_A_B" for i in range(n)], "season": ["2024-2025"] * n,
+                         "p_over": [0.4 + 0.02 * i for i in range(n)], "over": [i % 2 for i in range(n)]})
+
+
+def test_the_out_of_fold_probabilities_travel_with_the_model_they_measure(tmp_path, toy):
+    """Released: beside _latest, stamped with that training. The reader hands
+    back the four columns and nothing of another training."""
+    X, y, fit = toy
+    meta = {"line": 2.5, "feature_names": list(X.columns), "trained_at": "T1"}
+    tou.persist_model(tmp_path, "2_5", fit(seed=1), meta, promoted=True, oof=_oof())
+
+    back = tou.read_oof(2.5, tmp_path)
+    assert list(back.columns) == ["match_id", "season", "p_over", "over"]
+    pd.testing.assert_frame_equal(back, _oof())
+    assert tou.read_oof(1.5, tmp_path) is None                       # no such model
+
+    # a candidate the gate refuses: its probabilities go to candidate/, the incumbent's stay
+    tou.persist_model(tmp_path, "2_5", fit(seed=2), {**meta, "trained_at": "T2"}, promoted=False, oof=_oof(4))
+    assert len(tou.read_oof(2.5, tmp_path)) == 6
+    assert len(pd.read_parquet(tmp_path / "candidate" / "ou_2_5_oof.parquet")) == 4
+    assert set(pd.read_parquet(tmp_path / "candidate" / "ou_2_5_oof.parquet")["trained_at"]) == {"T2"}
+
+    # ... and one that is released replaces both
+    tou.persist_model(tmp_path, "2_5", fit(seed=3), {**meta, "trained_at": "T3"}, promoted=True, oof=_oof(5))
+    assert len(tou.read_oof(2.5, tmp_path)) == 5
+
+
+def test_out_of_fold_probabilities_of_another_training_are_not_read(tmp_path, toy):
+    """A model put back by hand, a metadata file rewritten, a release with no
+    walk-forward rows: the file on disk is not about the model in use."""
+    X, y, fit = toy
+    meta = {"line": 2.5, "feature_names": list(X.columns), "trained_at": "T1"}
+    tou.persist_model(tmp_path, "2_5", fit(seed=1), meta, promoted=True, oof=_oof())
+    assert tou.read_oof(2.5, tmp_path) is not None
+
+    meta_path = tmp_path / "ou_2_5_catboost_metadata.json"
+    meta_path.write_text(json.dumps({**meta, "trained_at": "T0"}))
+    assert tou.read_oof(2.5, tmp_path) is None
+    meta_path.write_text(json.dumps({k: v for k, v in meta.items() if k != "trained_at"}))
+    assert tou.read_oof(2.5, tmp_path) is None                       # a model nobody can date
+    meta_path.write_text(json.dumps(meta))
+    assert tou.read_oof(2.5, tmp_path) is not None
+
+    # released with no walk-forward rows: the file of the model before is removed, not left to be refused
+    tou.persist_model(tmp_path, "2_5", fit(seed=2), {**meta, "trained_at": "T2"}, promoted=True, oof=None)
+    assert not tou.oof_path(tmp_path, "2_5").exists() and tou.read_oof(2.5, tmp_path) is None
+
+
+def test_the_out_of_fold_rows_are_the_training_rows_in_order():
+    """A match no fold tested has no row; every other row keeps its own match,
+    season, probability and outcome, whatever index the four series carry."""
+    ids = pd.Series(["m0", "m1", "m2", "m3"], index=[10, 11, 12, 13])     # the loader's index, not 0..n-1
+    seasons = pd.Series(["s1", "s1", "s2", "s2"])
+    oof = pd.Series([np.nan, np.nan, 0.61, 0.37])                         # the first season is only trained on
+    y = pd.Series([1, 0, 1, 0])
+    frame = tou.oof_by_match(ids, seasons, oof, y)
+    assert frame.to_dict("records") == [
+        {"match_id": "m2", "season": "s2", "p_over": 0.61, "over": 1},
+        {"match_id": "m3", "season": "s2", "p_over": 0.37, "over": 0},
+    ]
+
+
 def test_score_incumbent_returns_metrics_on_the_given_holdout(tmp_path, toy):
     X, y, fit = toy
     _write_latest(tmp_path, "2_5", fit(seed=1), list(X.columns))
@@ -145,3 +208,140 @@ def test_a_dry_run_never_promotes_but_says_what_it_would_have_done():
     promoted, reason = tou.dry_run_decision(False, "worse than incumbent")
     assert promoted is False
     assert "would HOLD" in reason
+
+
+# ---------------------------------------------------------------------------
+# The walk-forward: a fold is predicted from inputs its test season had no say in
+# ---------------------------------------------------------------------------
+
+SEASONS = [f"{year}-{year + 1}" for year in range(2017, 2026)]   # nine seasons: four test folds
+PER_SEASON = 200                                                 # the splitter drops a smaller test fold
+
+
+def _season_frame() -> tuple[pd.DataFrame, pd.Series]:
+    """`early` tells the target apart in the seasons to 2021-22 only, `late`
+    from 2022-23 on only; `twin` is a copy of `late` from 2022-23 on and noise
+    before."""
+    rng = np.random.default_rng(3)
+    n = len(SEASONS) * PER_SEASON
+    season = np.repeat(SEASONS, PER_SEASON)
+    y = rng.integers(0, 2, size=n)
+    old = season <= "2021-2022"
+    signal = y + 0.3 * rng.normal(size=n)
+    late = np.where(old, rng.normal(size=n), signal)
+    X = pd.DataFrame({
+        "_season": season,
+        "early": np.where(old, signal, rng.normal(size=n)),
+        "late": late,
+        "twin": np.where(old, rng.normal(size=n), late),
+        "noise": rng.normal(size=n),
+    })
+    return X, pd.Series(y)
+
+
+FEATURES = ["early", "late", "twin", "noise"]
+
+
+def _folds():
+    return [(SEASONS[:5 + k], [SEASONS[5 + k]]) for k in range(4)]
+
+
+def test_an_importance_fit_reads_its_folds_training_seasons_only(monkeypatch):
+    import xgboost
+
+    real = xgboost.XGBClassifier
+    monkeypatch.setattr(xgboost, "XGBClassifier", lambda **kw: real(**{**kw, "n_estimators": 40}))
+    X, y = _season_frame()
+    fits = tou.fold_importances(X, y, FEATURES)
+    assert [seasons for seasons, _ in fits] == [train for train, _ in _folds()]
+    first, last = fits[0][1], fits[-1][1]
+    # trained to 2021-22: `late` is noise there; trained to 2024-25 it is most of the signal
+    assert first["early"] > 0.6 and first["late"] < 0.2
+    assert last["late"] + last["twin"] > last["early"] * 0.5 and last["late"] > first["late"]
+
+
+def test_a_fold_is_predicted_from_inputs_chosen_on_its_own_training_seasons():
+    """One list was used for every fold, chosen on the average over all the
+    importance fits; the last fit trains on the test seasons of the folds
+    before it."""
+    X, _ = _season_frame()
+    old_only = {"early": 0.9, "late": 0.0, "twin": 0.0, "noise": 0.1}
+    new_only = {"early": 0.0, "late": 0.6, "twin": 0.4, "noise": 0.0}
+    fits = [(train, old_only if k == 0 else new_only) for k, (train, _) in enumerate(_folds())]
+
+    one_list, _ = tou.select_from(fits, FEATURES, top_k=1)
+    assert one_list == ["late"]                      # what 2022-23 used to be predicted from
+
+    by_fold = tou.selection_by_fold(X, fits, FEATURES, top_k=1, corr_threshold=0.70)
+    assert list(by_fold) == [(season,) for season in SEASONS[5:]]
+    assert by_fold[("2022-2023",)] == ["early"]      # only the fit trained to 2021-22 has a say
+    assert by_fold[("2023-2024",)] == ["early"]      # two fits: 0.45 against 0.30
+    assert by_fold[("2025-2026",)] == ["late"]       # four fits: 0.225 against 0.45
+
+    # pruning reads the fold's training rows: `twin` copies `late` from 2022-23
+    # on, which the fold tested on 2022-23 cannot know (r 0.04 in its training
+    # seasons, 0.26 in those of the fold tested on 2025-26, 0.30 on the frame)
+    both = tou.selection_by_fold(X, fits, ["late", "twin"], top_k=2, corr_threshold=0.12)
+    assert sorted(both[("2022-2023",)]) == ["late", "twin"]
+    assert both[("2025-2026",)] == ["late"]
+
+    # a fold with no fit on its own training seasons has no list, and says so
+    with pytest.raises(ValueError, match="2022-2023"):
+        tou.selection_by_fold(X, fits[1:], FEATURES, top_k=1)
+
+
+def test_the_walk_forward_fits_each_fold_on_its_own_list(monkeypatch):
+    import catboost
+
+    fitted, scored = [], []
+
+    class Pool:
+        def __init__(self, data, label=None):
+            self.data = data
+
+    class Model:
+        def __init__(self, **params):
+            pass
+
+        def fit(self, train_pool, eval_set=None):
+            fitted.append(list(train_pool.data.columns))
+            assert list(eval_set.data.columns) == fitted[-1]
+
+        def predict_proba(self, frame):
+            scored.append(list(frame.columns))
+            return np.column_stack([np.full(len(frame), 0.5), np.full(len(frame), 0.5)])
+
+    monkeypatch.setattr(catboost, "CatBoostClassifier", Model)
+    monkeypatch.setattr(catboost, "Pool", Pool)
+    X, y = _season_frame()
+    by_fold = {("2022-2023",): ["early"], ("2023-2024",): ["early", "noise"],
+               ("2024-2025",): ["late"], ("2025-2026",): ["late", "twin"]}
+
+    cv = tou.walk_forward_cv_binary(X, y, ["noise"], n_splits=5, selected_by_fold=by_fold)
+    assert fitted == scored == list(by_fold.values())      # the one list is not read
+    assert [f["n_features"] for f in cv["fold_metrics"]] == [1, 2, 1, 2]
+    assert cv["n_total"] == 4 * PER_SEASON and int(cv.pop("_oof").notna().sum()) == 4 * PER_SEASON
+
+    fitted.clear()
+    tou.walk_forward_cv_binary(X, y, ["noise"], n_splits=5)
+    assert fitted == [["noise"]] * 4                       # asked for by leaving the lists out
+
+    # a gap is not a request for the one list
+    del by_fold[("2024-2025",)]
+    with pytest.raises(KeyError):
+        tou.walk_forward_cv_binary(X, y, ["noise"], n_splits=5, selected_by_fold=by_fold)
+
+
+def test_the_trainer_does_not_search_its_parameters_on_the_folds_it_reports():
+    """An Optuna search chose the parameters by the walk-forward's log-loss on
+    the test folds; the trainer then reported that walk-forward to the market
+    benchmark. Off on the scheduled path, one flag away."""
+    import inspect
+
+    assert not hasattr(tou, "optuna_tune_binary")
+    assert "n_tune_trials" not in inspect.signature(tou.train_over_under).parameters
+    assert "cb_params" not in inspect.signature(tou.walk_forward_cv_binary).parameters
+    source = inspect.getsource(tou)
+    assert "import optuna" not in source and "--n-tune-trials" not in source.split('"""', 2)[2]
+    # ... and the walk-forward of a real run is the per-fold one
+    assert "selected_by_fold=by_fold" in inspect.getsource(tou.train_over_under)

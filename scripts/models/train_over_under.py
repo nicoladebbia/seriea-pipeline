@@ -1,14 +1,23 @@
 """Train O/U binary classifiers for goal line markets.
 
-Trains a CatBoost binary classifier on over_2_5 = (home_score + away_score >= 3).
-Uses walk-forward CV, Optuna hyperparameter tuning, binary-specific feature
-selection, and correlation pruning.
+Trains a CatBoost binary classifier on over_2_5 = (home_score + away_score >= 3):
+binary importance selection and correlation pruning, a walk-forward in which
+every fold is predicted from inputs chosen on its own training seasons
+(``selection_by_fold``), a final fit and a promotion gate against the model on
+file.
+
+The parameters are fixed. An Optuna search stood here until 2026-12-06
+(``--n-tune-trials``, off on the scheduled path): it chose its parameters by
+the walk-forward's log-loss on the test folds and the trainer then reported
+that walk-forward, the lowest of thirty tries, to the market benchmark that
+lets a line stake real money. Its docstring gave the reason: "the fixed-param
+model gets log-loss 0.692, just barely failing the 0.69 quality gate. Tuning
+... can close that 0.2% gap."
 
 Usage:
     python -m scripts.models.train_over_under
     python -m scripts.models.train_over_under --lines 1.5 2.5 3.5
     python -m scripts.models.train_over_under --top-k 60
-    python -m scripts.models.train_over_under --n-tune-trials 30
 """
 
 from __future__ import annotations
@@ -25,7 +34,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import brier_score_loss, log_loss
 
-from config.settings import MODELS_DIR, atomic_write_json
+from config.settings import MODELS_DIR, atomic_write_json, unique_tmp_path
 from ml.config import META_COLS, ValidationConfig
 from ml.data import DataLoader, TimeSeriesSplitter
 from ml.feature_selection import correlation_pruning, exclude_odds
@@ -54,31 +63,22 @@ def _build_binary_target(
     return pd.Series((total_goals >= line).astype(int)).reset_index(drop=True)
 
 
-def binary_importance_selection(
+def fold_importances(
     X: pd.DataFrame,
     y: pd.Series,
     feature_names: List[str],
-    top_k: int = 60,
-) -> Tuple[List[str], Dict[str, float]]:
-    """XGBClassifier-based feature importance for binary target.
+) -> List[Tuple[List[str], Dict[str, float]]]:
+    """One importance fit per walk-forward fold, on that fold's TRAINING
+    seasons: ``[(training seasons, {feature: importance})]`` in fold order.
 
-    Can't reuse importance_based_selection() from ml/feature_selection.py because
-    it uses y.map(LABEL_MAP) which maps H/D/A to ints. Binary target is already int.
-
-    Uses walk-forward averaged importance to avoid lookahead bias:
-    train on seasons[:i], compute importances, average across all folds.
+    Binary target, so not ``ml.feature_selection.importance_based_selection``
+    (which maps H/D/A to ints).
     """
     from xgboost import XGBClassifier
 
-    splitter = TimeSeriesSplitter(ValidationConfig())
-    splits = splitter.generate_splits(X["_season"])
-    importance_accum: Dict[str, List[float]] = {f: [] for f in feature_names}
-
-    for train_seasons, _ in splits:
+    fits: List[Tuple[List[str], Dict[str, float]]] = []
+    for train_seasons, _ in TimeSeriesSplitter(ValidationConfig()).generate_splits(X["_season"]):
         train_mask = X["_season"].isin(train_seasons)
-        X_tr = X[train_mask][feature_names]
-        y_tr = y[train_mask]
-
         model = XGBClassifier(
             objective="binary:logistic",
             max_depth=5,
@@ -90,14 +90,54 @@ def binary_importance_selection(
             verbosity=0,
             random_state=42,
         )
-        model.fit(X_tr, y_tr, verbose=False)
-        for feat, score in zip(feature_names, model.feature_importances_):
-            importance_accum[feat].append(score)
+        model.fit(X[train_mask][feature_names], y[train_mask], verbose=False)
+        fits.append((list(train_seasons), {f: float(v) for f, v in zip(feature_names, model.feature_importances_)}))
+    return fits
 
-    avg = {f: float(np.mean(s)) for f, s in importance_accum.items()}
-    selected = sorted(avg, key=lambda f: -avg[f])[:top_k]
-    log.info("Binary importance: selected %d / %d features", len(selected), len(feature_names))
-    return selected, avg
+
+def select_from(
+    fits: List[Tuple[List[str], Dict[str, float]]],
+    feature_names: List[str],
+    top_k: int = 60,
+) -> Tuple[List[str], Dict[str, float]]:
+    """The ``top_k`` inputs by importance averaged over ``fits``, and the averages."""
+    avg = {f: float(np.mean([importance[f] for _, importance in fits])) for f in feature_names}
+    return sorted(avg, key=lambda f: -avg[f])[:top_k], avg
+
+
+def selection_by_fold(
+    X: pd.DataFrame,
+    fits: List[Tuple[List[str], Dict[str, float]]],
+    feature_names: List[str],
+    top_k: int = 60,
+    corr_threshold: float = 0.70,
+) -> Dict[Tuple[str, ...], List[str]]:
+    """{test seasons of a walk-forward fold: the inputs it is predicted from}.
+
+    A fold's list is chosen from the importance fits whose training seasons are
+    all among its own, and pruned on its own training rows: nothing about the
+    test season, or a later one, has a say in what the season is predicted
+    from. Until 2026-12-06 one list was used for every fold, chosen on the
+    average over ALL the fits, and the fit of the last fold trains on the test
+    seasons of the folds before it. Measured that day on the frame, same folds,
+    1,520 matches: O/U 2.5 log-loss 0.6924 with the one list, 0.6953 with a
+    list per fold (+0.0029, paired z 1.0; in 2022-23, where the two lists share
+    14 inputs of 48, 0.6902 against 0.6995); O/U 1.5 0.5855 against 0.5853
+    (z -0.1). Not told apart, and in the direction of a walk-forward that
+    flatters: these are the numbers the market benchmark reads, and that
+    benchmark is what lets a line stake real money (`price_evidence`). The
+    FINAL model's list is still chosen on every fit: it is scored on nothing
+    here.
+    """
+    by_fold: Dict[Tuple[str, ...], List[str]] = {}
+    for train_seasons, test_seasons in TimeSeriesSplitter(ValidationConfig()).generate_splits(X["_season"]):
+        earlier = [fit for fit in fits if set(fit[0]) <= set(train_seasons)]
+        if not earlier:
+            raise ValueError(f"no importance fit on seasons before {list(test_seasons)}: the fold has no input list")
+        top, avg = select_from(earlier, feature_names, top_k)
+        by_fold[tuple(test_seasons)] = correlation_pruning(
+            X[X["_season"].isin(train_seasons)], top, avg, threshold=corr_threshold)
+    return by_fold
 
 
 def walk_forward_cv_binary(
@@ -105,12 +145,15 @@ def walk_forward_cv_binary(
     y: pd.Series,
     selected: List[str],
     n_splits: int = 5,
-    cb_params: Dict = None,
+    selected_by_fold: Optional[Dict[Tuple[str, ...], List[str]]] = None,
 ) -> Dict:
     """Walk-forward CV for binary O/U classifier.
 
     Args:
-        cb_params: Optional CatBoost hyperparameters. If None, uses defaults.
+        selected_by_fold: the inputs of each fold (``selection_by_fold``). With
+            it a fold is fitted on ITS list and ``selected`` is not read; a
+            fold it does not name raises (one list for every fold is asked for
+            by leaving it out, never by a gap).
 
     Returns dict with overall metrics + per-fold breakdown.
     """
@@ -121,7 +164,6 @@ def walk_forward_cv_binary(
     # Take last n_splits folds
     splits = splits[-n_splits:]
 
-    # Default params — can be overridden by Optuna
     default_params = {
         "iterations": 2000,
         "learning_rate": 0.02,
@@ -133,8 +175,6 @@ def walk_forward_cv_binary(
         "verbose": 0,
         "random_seed": 42,
     }
-    if cb_params:
-        default_params.update(cb_params)
 
     all_probs = []
     all_true = []
@@ -147,10 +187,11 @@ def walk_forward_cv_binary(
     for fold_idx, (train_seasons, test_seasons) in enumerate(splits):
         train_mask = X["_season"].isin(train_seasons)
         test_mask = X["_season"].isin(test_seasons)
+        cols = selected if selected_by_fold is None else selected_by_fold[tuple(test_seasons)]
 
-        X_train = X[train_mask][selected]
+        X_train = X[train_mask][cols]
         y_train = y[train_mask]
-        X_test = X[test_mask][selected]
+        X_test = X[test_mask][cols]
         y_test = y[test_mask]
 
         if len(X_test) == 0:
@@ -187,6 +228,7 @@ def walk_forward_cv_binary(
             "fold": fold_idx + 1,
             "test": test_label,
             "n_test": len(y_test),
+            "n_features": len(cols),
             "base_rate": float(y_test.mean()),
             "log_loss": round(fold_ll, 4),
             "naive_log_loss": round(fold_naive_ll, 4),
@@ -233,64 +275,6 @@ def walk_forward_cv_binary(
         "_oof": oof,
     }
     return overall
-
-
-def optuna_tune_binary(
-    X: pd.DataFrame,
-    y: pd.Series,
-    selected: List[str],
-    n_trials: int = 30,
-    n_splits: int = 5,
-) -> Dict:
-    """Optuna hyperparameter optimization for binary O/U classifier.
-
-    Searches over CatBoost hyperparameters using walk-forward CV log-loss
-    as the objective. Returns the best params dict.
-
-    Why Optuna matters here: the fixed-param model gets log-loss 0.692, just
-    barely failing the 0.69 quality gate. Tuning depth, learning rate, and
-    regularization can close that 0.2% gap.
-    """
-    import optuna
-    optuna.logging.set_verbosity(optuna.logging.WARNING)
-
-    def objective(trial: optuna.Trial) -> float:
-        params = {
-            "depth": trial.suggest_int("depth", 4, 8),
-            "learning_rate": trial.suggest_float("learning_rate", 0.005, 0.1, log=True),
-            "l2_leaf_reg": trial.suggest_float("l2_leaf_reg", 0.1, 10.0, log=True),
-            "min_data_in_leaf": trial.suggest_int("min_data_in_leaf", 5, 50, step=5),
-            "bagging_temperature": trial.suggest_float("bagging_temperature", 0.0, 2.0),
-            "random_strength": trial.suggest_float("random_strength", 0.1, 3.0),
-            "iterations": 2500,
-            "loss_function": "Logloss",
-            "early_stopping_rounds": 150,
-            "verbose": 0,
-            "random_seed": 42,
-        }
-        cv = walk_forward_cv_binary(X, y, selected, n_splits=n_splits, cb_params=params)
-        return cv["overall_log_loss"]
-
-    study = optuna.create_study(
-        direction="minimize",
-        sampler=optuna.samplers.TPESampler(seed=42),
-    )
-    study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
-
-    best = study.best_params
-    best.update({
-        "iterations": 2500,
-        "loss_function": "Logloss",
-        "early_stopping_rounds": 150,
-        "verbose": 0,
-        "random_seed": 42,
-    })
-
-    log.info("Optuna best trial: log-loss=%.4f", study.best_value)
-    log.info("Best params: %s", {k: round(v, 4) if isinstance(v, float) else v
-                                  for k, v in study.best_params.items()})
-
-    return best, study.best_value
 
 
 def _calibration_gap(y_true: np.ndarray, y_pred: np.ndarray, n_bins: int = 10) -> float:
@@ -551,14 +535,40 @@ def decide_promotion(
                   f"cal gap {d_cal:+.4f})")
 
 
+def oof_path(out_dir: Path, line_str: str) -> Path:
+    """The released model's out-of-fold probabilities (see ``read_oof``)."""
+    return Path(out_dir) / f"ou_{line_str}_oof.parquet"
+
+
+def oof_by_match(match_ids: pd.Series, seasons: pd.Series, oof: pd.Series, y: pd.Series) -> pd.DataFrame:
+    """The walk-forward probabilities as rows of ``match_id``, ``season``,
+    ``p_over``, ``over``: the four series are the training matrix's rows in
+    order (``_build_binary_target`` relies on the same order), and a match no
+    fold tested has no row."""
+    frame = pd.DataFrame({
+        "match_id": pd.Series(match_ids).reset_index(drop=True).astype(str),
+        "season": pd.Series(seasons).reset_index(drop=True),
+        "p_over": pd.Series(oof).reset_index(drop=True),
+        "over": pd.Series(y).reset_index(drop=True),
+    })
+    return frame.dropna(subset=["p_over"]).reset_index(drop=True)
+
+
 def persist_model(
     out_dir: Path, line_str: str, model, meta: Dict, promoted: bool,
+    oof: Optional[pd.DataFrame] = None,
 ) -> Dict[str, str]:
     """Promoted: archive the incumbent to prev/ (retain 1) and overwrite _latest.
     Refused: write to candidate/ and leave _latest untouched.
 
     Only the top-level ou_*_catboost_metadata.json files are live — the engine
     globs that directory non-recursively — so prev/ and candidate/ are inert.
+
+    ``oof`` (the walk-forward probabilities the gate scored, one row per test
+    match) travels with the model it describes: beside _latest when promoted,
+    into candidate/ when refused. It is stamped with the metadata's
+    ``trained_at`` and written after the pair, so a reader that finds a file
+    of another training (a crash between the writes, a rollback) knows it.
     """
     out_dir = Path(out_dir)
     if promoted:
@@ -571,13 +581,53 @@ def persist_model(
         if latest_meta.exists():
             shutil.copy2(latest_meta, prev_dir / f"ou_{line_str}_catboost_prev_metadata.json")
         _write_pair(model, meta, latest, latest_meta)
+        _write_oof(oof, meta, oof_path(out_dir, line_str))
         return {"model": str(latest), "metadata": str(latest_meta)}
     cand_dir = out_dir / "candidate"
     cand_dir.mkdir(parents=True, exist_ok=True)
     cand = cand_dir / f"ou_{line_str}_catboost_candidate.cbm"
     cand_meta = cand_dir / f"ou_{line_str}_catboost_candidate_metadata.json"
     _write_pair(model, meta, cand, cand_meta)
+    _write_oof(oof, meta, oof_path(cand_dir, line_str))
     return {"model": str(cand), "metadata": str(cand_meta)}
+
+
+def _write_oof(oof: Optional[pd.DataFrame], meta: Dict, path: Path) -> None:
+    """Stamp the rows with the training they belong to and put them in place.
+    With nothing to write, a file left by the model before goes: ``read_oof``
+    would refuse it by its stamp, and the folder holds one model's files."""
+    if oof is None or not len(oof):
+        path.unlink(missing_ok=True)
+        return
+    frame = oof.copy()
+    frame["trained_at"] = str(meta.get("trained_at") or "")
+    tmp = unique_tmp_path(path)
+    frame.to_parquet(tmp, index=False)
+    tmp.replace(path)
+
+
+def read_oof(line: float, out_dir: Optional[Path] = None) -> Optional[pd.DataFrame]:
+    """Out-of-fold P(over ``line``) of the model in use: ``match_id``, ``season``,
+    ``p_over``, ``over``. Each row was predicted by a fit on the seasons before
+    its own. None when there is no file, or the file is of another training
+    than the metadata beside it: a measurement of a model that is not served
+    is not a measurement of the one that is."""
+    out_dir = Path(out_dir) if out_dir is not None else OUTPUT_DIR
+    line_str = str(float(line)).replace(".", "_")
+    path = oof_path(out_dir, line_str)
+    meta_path = out_dir / f"ou_{line_str}_catboost_metadata.json"
+    if not path.exists() or not meta_path.exists():
+        return None
+    try:
+        trained_at = str(json.loads(meta_path.read_text()).get("trained_at") or "")
+        frame = pd.read_parquet(path)
+    except (OSError, ValueError) as e:
+        log.warning("O/U %.1f out-of-fold file not used: %s", line, e)
+        return None
+    if not trained_at or "trained_at" not in frame.columns or set(frame["trained_at"]) != {trained_at}:
+        log.warning("O/U %.1f out-of-fold file is of another training than the model in use: not used", line)
+        return None
+    return frame.drop(columns=["trained_at"])
 
 
 def _write_pair(model, meta: Dict, model_path: Path, meta_path: Path) -> None:
@@ -603,7 +653,6 @@ def train_over_under(
     lines: List[float] = None,
     top_k: int = 60,
     corr_threshold: float = 0.70,
-    n_tune_trials: int = 0,
     dry_run: bool = False,
 ) -> Dict:
     """Train O/U binary classifiers and return report.
@@ -611,16 +660,15 @@ def train_over_under(
     Steps:
     1. Load features, exclude odds columns
     2. Build binary target from home_score + away_score
-    3. Select top_k features by walk-forward binary importance
-    4. Prune correlated features
-    4b. (Optional) Optuna hyperparameter tuning
-    5. Walk-forward CV with CatBoost binary classifier
+    3. One importance fit per walk-forward fold, on its training seasons
+    4. The final model's inputs: top_k over every fit, correlated ones pruned
+    5. Walk-forward CV, each fold on the inputs chosen from the fits of its
+       own training seasons (``selection_by_fold``)
     6. Train final model (time-ordered 85/15, early-stop on the newest 15%)
     7. Promotion gate: candidate vs incumbent on that same holdout tail;
        refused candidates go to candidate/, _latest is never overwritten
 
     Args:
-        n_tune_trials: Number of Optuna trials. 0 = skip tuning, use defaults.
         dry_run: Train and run the gate, but write only to candidate/ — _latest
             is never touched. The report says what the gate WOULD have done.
     """
@@ -668,36 +716,29 @@ def train_over_under(
         naive_ll = -base_rate * np.log(base_rate + 1e-10) - (1 - base_rate) * np.log(1 - base_rate + 1e-10)
         log.info("Naive baselines: brier=%.4f, log_loss=%.4f", naive_brier, naive_ll)
 
-        # --- Step 3: Feature selection ---
-        log.info("Running walk-forward binary importance selection (top_k=%d)...", top_k)
-        selected, importance = binary_importance_selection(
-            X_no_odds, y_binary, feats_no_odds, top_k=top_k,
-        )
-        log.info("Selected %d features by importance", len(selected))
+        # --- Step 3: one importance fit per fold, on its training seasons ---
+        log.info("Running the walk-forward importance fits (top_k=%d)...", top_k)
+        fits = fold_importances(X_no_odds, y_binary, feats_no_odds)
 
-        # --- Step 4: Correlation pruning ---
+        # --- Step 4: the final model's inputs, chosen on every fit ---
+        selected, importance = select_from(fits, feats_no_odds, top_k)
         selected = correlation_pruning(
             X_no_odds, selected, importance, threshold=corr_threshold,
         )
-        log.info("After correlation pruning: %d features", len(selected))
+        log.info("Final model: %d inputs after correlation pruning", len(selected))
 
-        # --- Step 4b (optional): Optuna hyperparameter tuning ---
-        best_params = None
-        if n_tune_trials > 0:
-            log.info("Running Optuna tuning (%d trials)...", n_tune_trials)
-            best_params, best_ll = optuna_tune_binary(
-                X_no_odds, y_binary, selected,
-                n_trials=n_tune_trials, n_splits=5,
-            )
-            log.info("Optuna best log-loss: %.4f", best_ll)
-
-        # --- Step 5: Walk-forward CV (with tuned or default params) ---
-        log.info("Running walk-forward CV%s...", " (tuned params)" if best_params else "")
+        # --- Step 5: Walk-forward CV, each fold on inputs its test season had no say in ---
+        by_fold = selection_by_fold(X_no_odds, fits, feats_no_odds, top_k, corr_threshold)
+        log.info("Running walk-forward CV (inputs per fold: %s)...",
+                 ", ".join(f"{'/'.join(test)} {len(cols)}" for test, cols in by_fold.items()))
         cv_results = walk_forward_cv_binary(
-            X_no_odds, y_binary, selected, n_splits=5,
-            cb_params=best_params,
+            X_no_odds, y_binary, selected, n_splits=5, selected_by_fold=by_fold,
         )
+        cv_results["selection"] = "per_fold"
         oof = cv_results.pop("_oof")
+        # the same probabilities, by match: kept beside the model they measure
+        # (the goal-timing simulator's gate builds each match's goal row from them)
+        oof_frame = oof_by_match(loader.df.loc[raw_mask, "match_id"], X_no_odds["_season"], oof, y_binary)
 
         # Quality gate checks
         # The log-loss bar is the naive forecast ON THE SAME ROWS (each fold's
@@ -743,7 +784,6 @@ def train_over_under(
         X_final_val = X_no_odds.iloc[n_train:][selected]
         y_final_val = y_binary.iloc[n_train:]
 
-        # Use tuned params or defaults for final model
         final_params = {
             "iterations": 2500,
             "learning_rate": 0.02,
@@ -755,8 +795,6 @@ def train_over_under(
             "verbose": 0,
             "random_seed": 42,
         }
-        if best_params:
-            final_params.update(best_params)
 
         final_model = CatBoostClassifier(**final_params)
 
@@ -835,15 +873,11 @@ def train_over_under(
             },
             "promotion": promotion,
             "market_benchmark": benchmark,
-            "tuned_params": {k: round(v, 4) if isinstance(v, float) else v
-                            for k, v in (best_params or {}).items()
-                            if k not in ("verbose", "random_seed", "loss_function")},
-            "n_tune_trials": n_tune_trials,
             "top_20_features": sorted(importance.items(), key=lambda x: -x[1])[:20],
             "trained_at": datetime.now(timezone.utc).isoformat(),
             "n_training_rows": n_total,
         }
-        paths = persist_model(OUTPUT_DIR, line_str, final_model, meta, promoted)
+        paths = persist_model(OUTPUT_DIR, line_str, final_model, meta, promoted, oof=oof_frame)
         log.info("Saved model to %s (metadata %s)", paths["model"], paths["metadata"])
 
         report["lines"][str(line)] = {
@@ -852,7 +886,6 @@ def train_over_under(
             "base_rate": round(base_rate, 4),
             "cv_metrics": cv_results,
             "quality_gates_passed": bool(ll_pass and brier_pass and cal_pass),
-            "tuned": n_tune_trials > 0,
             "promoted": promoted,
             "would_promote": would_promote,
             "dry_run": dry_run,
@@ -911,7 +944,6 @@ if __name__ == "__main__":
     )
     parser.add_argument("--top-k", type=int, default=60, help="Number of features to select")
     parser.add_argument("--corr-threshold", type=float, default=0.70, help="Correlation pruning threshold")
-    parser.add_argument("--n-tune-trials", type=int, default=0, help="Optuna tuning trials (0=skip)")
     parser.add_argument(
         "--dry-run", action="store_true",
         help="Train and gate, but write only to candidate/ — never touch _latest",
@@ -922,6 +954,5 @@ if __name__ == "__main__":
         lines=args.lines,
         top_k=args.top_k,
         corr_threshold=args.corr_threshold,
-        n_tune_trials=args.n_tune_trials,
         dry_run=args.dry_run,
     )

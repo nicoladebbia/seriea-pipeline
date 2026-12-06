@@ -301,8 +301,7 @@ def _retrain_ou_classifiers(dry_run: bool = False) -> dict:
         from scripts.models.train_over_under import train_over_under
         log.info("Retraining O/U classifiers (lines 1.5, 2.5)%s...",
                  " [DRY RUN]" if dry_run else "")
-        report = train_over_under(lines=[1.5, 2.5], top_k=60, n_tune_trials=0,
-                                  dry_run=dry_run)
+        report = train_over_under(lines=[1.5, 2.5], top_k=60, dry_run=dry_run)
         for line, info in report.get("lines", {}).items():
             cv = info.get("cv_metrics", {})
             promoted = bool(info.get("promoted"))

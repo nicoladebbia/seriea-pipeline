@@ -577,7 +577,7 @@ def test_retrain_ou_classifiers_reports_the_trainer_verdict_per_line(monkeypatch
     monkeypatch.setattr(wr, "_append_metrics_history", history.append)
     seen = {}
 
-    def fake_train(lines, top_k, n_tune_trials, dry_run=False):
+    def fake_train(lines, top_k, dry_run=False):
         seen["dry_run"] = dry_run
         return {"timestamp": "t", "lines": {
             "1.5": {"promoted": not dry_run, "would_promote": True, "dry_run": dry_run,
