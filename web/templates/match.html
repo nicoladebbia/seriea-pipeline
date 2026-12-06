@@ -296,7 +296,7 @@ function renderPlayers(ps, m) {
         return `<tr>
           <td><span class="player-pos">${p.position}</span></td>
           <td class="player-cell"><span class="player-shirt">${p.shirt_number ?? ''}</span><a href="/player/${encodeURIComponent(teamName)}/${encodeURIComponent(p.name)}" class="player-name-link">${p.name}</a>${isSub ? '<span class="sub-badge">SUB</span>' : ''}${cards}</td>
-          <td class="text-center text-tertiary">${p.minutes}'</td>
+          <td class="text-center text-tertiary">${p.minutes == null ? '' : p.minutes + "'"}</td>
           <td class="text-center">${n(p.goals)}</td>
           <td class="text-center">${n(p.assists)}</td>
           <td class="text-center text-tertiary">${p.xg ? p.xg.toFixed(2) : ''}</td>
