@@ -106,7 +106,8 @@ def _run_auto(monkeypatch, *, dry_run=False, models=None, rebuild_ok=True, serve
     monkeypatch.setattr(wr, "_replay_the_frame", lambda: (calls.append(("replay", None)), dict(replay or _REPLAYED))[1])
     # auto_retrain imports these inside its body: a stub of wr._notify does not
     # cover them (eleven real matchweek cards per suite run, 2026-09-06).
-    monkeypatch.setattr(notify_mod, "notify_matchweek_summary", lambda **k: {})
+    week_cards = []
+    monkeypatch.setattr(notify_mod, "notify_matchweek_summary", lambda **k: week_cards.append(k) or {})
     monkeypatch.setattr(notify_mod, "notify_retrain", lambda **k: cards.append(k) or {})
 
     def trainer(name):
@@ -120,7 +121,7 @@ def _run_auto(monkeypatch, *, dry_run=False, models=None, rebuild_ok=True, serve
     monkeypatch.setattr(wr, "_retrain_ou_classifiers", trainer("over_under"))
     monkeypatch.setattr(wr, "_predictions_follow", lambda: (calls.append(("follow", None)), dict(served or _FOLLOWED))[1])
     result = wr.auto_retrain(dry_run=dry_run)
-    result["_cards"] = cards
+    result["_cards"], result["_week_cards"] = cards, week_cards
     return result, calls, saved
 
 
@@ -221,6 +222,9 @@ def test_a_dry_run_does_not_stamp_the_retrain_gate(monkeypatch):
     assert ("archive", None) not in calls, "a dry run replaces nothing: no copy to keep"
     assert ("over_under", True) in calls and ("no_odds", True) in calls and ("xg", True) in calls
     assert ("follow", None) not in calls
+    # nor does a preview send the week's bets-and-results card again, to the same chat
+    assert result["_week_cards"] == []
+    assert len(_run_auto(monkeypatch)[0]["_week_cards"]) == 1
 
 
 def test_a_failed_frame_rebuild_trains_nothing_and_records_nothing(monkeypatch):
@@ -356,6 +360,39 @@ def test_a_model_put_back_is_a_release_and_the_predictions_follow_it(tmp_path, m
 
     assert (universal / "catboost_no_odds.cbm").stat().st_mtime > predictions_made
     assert followed == [1]
+
+
+def test_rollback_leaves_what_the_copy_held_and_keeps_what_it_replaced(tmp_path, monkeypatch):
+    """A file released after the copy was made stayed: the out-of-fold
+    predictions of the new regressors beside the old regressors, for the next
+    xG gate to score its candidate against a model no longer on file."""
+    wr, universal, archive = _archive_tree(tmp_path, monkeypatch)
+    kept = archive / "20261201T040000"
+    (kept / "xg_home.cbm").write_text("xg of the copy")
+    (kept / "over_under").mkdir()
+    (kept / "over_under" / "ou_2_5_catboost_latest.cbm").write_text("ou of the copy")
+    (universal / "xg_oof.parquet").write_text("of regressors released after the copy")
+    (universal / "over_under" / "ou_1_5_catboost_latest.cbm").write_text("a line promoted after the copy")
+
+    assert wr.rollback() is True
+
+    assert (universal / "xg_home.cbm").read_text() == "xg of the copy"
+    assert not (universal / "xg_oof.parquet").exists()
+    assert not (universal / "over_under" / "ou_1_5_catboost_latest.cbm").exists()
+    assert (universal / "over_under" / "ou_2_5_catboost_latest.cbm").read_text() == "ou of the copy"
+    # the trainer's own prev/ is not a level the copy is made of
+    assert (universal / "over_under" / "prev" / "ou_2_5_catboost_latest.cbm").read_text() == "older"
+    # what was on file is kept, under a name no retrain prunes or restores by itself
+    [before] = [d for d in archive.iterdir() if d.name.endswith("_before_rollback")]
+    assert (before / "xg_oof.parquet").read_text() == "of regressors released after the copy"
+    assert (before / "catboost_no_odds.cbm").read_text() == "1x2"
+    assert (before / "over_under" / "ou_1_5_catboost_latest.cbm").read_text() == "a line promoted after the copy"
+    assert before not in wr._own_archives()
+
+    # a hand-named folder may hold three files of one model: it removes nothing
+    (universal / "xg_away.cbm").write_text("still here")
+    assert wr.rollback("draw_detector_removed_20261205") is True
+    assert (universal / "xg_away.cbm").read_text() == "still here" and (universal / "xg_home.cbm").exists()
 
 
 def test_rollback_with_no_copy_of_its_own_restores_nothing(tmp_path, monkeypatch):

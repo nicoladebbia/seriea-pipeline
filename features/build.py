@@ -1049,7 +1049,7 @@ def _build_features_for_matches(
     return feature_df
 
 
-def _atomic_to_parquet(df: pd.DataFrame, path: Path) -> None:
+def _atomic_to_parquet(df: pd.DataFrame, path: Path, built_by: str | None = None) -> None:
     """tmp + replace. ``to_parquet`` straight onto the live path is a
     non-atomic overwrite: a crash, a full disk or a SIGTERM mid-write leaves
     the production feature store TRUNCATED, and the next pipeline step reads
@@ -1061,11 +1061,42 @@ def _atomic_to_parquet(df: pd.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = unique_tmp_path(path)
     try:
-        df.to_parquet(tmp, index=False)
+        if built_by:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            # what DataFrame.to_parquet does, plus one key in the file's own metadata
+            table = pa.Table.from_pandas(df, preserve_index=False)
+            table = table.replace_schema_metadata({**(table.schema.metadata or {}), BUILT_BY_KEY: built_by.encode()})
+            pq.write_table(table, tmp, compression="snappy")
+        else:
+            df.to_parquet(tmp, index=False)
         tmp.replace(path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+BUILT_BY_KEY = b"built_by"
+
+
+def frame_built_by(path: Path) -> str | None:
+    """The feature-code signature stamped on a training frame when it was
+    written (``build_features``); None for a frame written before frames were
+    signed, a missing file or one that cannot be read.
+
+    The frame is a derived file and the feature modules are one of its sources.
+    A frame of earlier code beside fixture rows of today's differs wherever the
+    code was changed in between: a replay taken on it named every fixed column
+    as "served differently" under today's signature, and the trainers read that
+    list (``ml.feature_selection.replay_named_columns``)."""
+    import pyarrow.parquet as pq
+
+    try:
+        stamped = (pq.read_schema(path).metadata or {}).get(BUILT_BY_KEY)
+    except (OSError, ValueError):
+        return None
+    return stamped.decode() if stamped else None
 
 
 def build_features(season: str | None = None) -> pd.DataFrame:
@@ -1117,7 +1148,7 @@ def build_features(season: str | None = None) -> pd.DataFrame:
             if not features.empty:
                 # Save per-league parquet (source of truth for per-league training)
                 league_out = features_path(league=league)
-                _atomic_to_parquet(features, league_out)
+                _atomic_to_parquet(features, league_out, built_by=feature_code_signature())
                 log.info(
                     "Per-league features saved: %s (%d rows x %d cols)",
                     league_out,
@@ -1145,7 +1176,7 @@ def build_features(season: str | None = None) -> pd.DataFrame:
         feature_df = _build_features_for_matches(matches, season, league=only)
         if not feature_df.empty:
             league_out = features_path(league=only)
-            _atomic_to_parquet(feature_df, league_out)
+            _atomic_to_parquet(feature_df, league_out, built_by=feature_code_signature())
             log.info(
                 "Per-league features saved: %s (%d rows x %d cols)",
                 league_out,
@@ -1159,7 +1190,7 @@ def build_features(season: str | None = None) -> pd.DataFrame:
 
     # Save
     out_path = features_path()
-    _atomic_to_parquet(feature_df, out_path)
+    _atomic_to_parquet(feature_df, out_path, built_by=feature_code_signature())
     log.info(
         "Feature table saved: %d rows x %d columns at %s",
         len(feature_df),
@@ -1346,7 +1377,11 @@ def upcoming_rows_stale(league: str = "serie_a", max_age_hours: float = 24.0) ->
     # source like the frame: on 2026-12-06 the matchweek fix was on disk at
     # noon and every fixture was still served the rows of the code before it,
     # until a result or the clock asked for a rebuild.
-    if _rows_built_by(served) != feature_code_signature():
+    # Against the code ON DISK, not the code this process loaded: a dashboard
+    # started before an edit would call rows of the new code stale, build them
+    # again with the old code in its memory and stamp them with the old
+    # signature, for the next fresh process to build a third time.
+    if _rows_built_by(served) != feature_code_on_disk():
         return "built by earlier feature code"
     return None
 
@@ -1397,25 +1432,62 @@ def served_rows_path(league: str) -> Path:
 SERVED_ROWS_EPOCH = "2026-12-06 a fixture's matchweek comes from the calendar"
 
 
+def feature_code_on_disk() -> str:
+    """The signature of the feature modules as they are on disk now: a short
+    hash of what each module of features/ DOES (its syntax tree with the
+    docstrings dropped) and of SERVED_ROWS_EPOCH.
+
+    Not the bytes. Until 2026-12-06 it was, so a comment, a docstring or a
+    formatter pass made every kept served row "built by earlier code": on a day
+    with seventeen commits under features/ no played match could be compared
+    with its training row, and the check that found the capacity_ratio leak
+    said OK over nothing.
+    """
+    import ast
+
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha1(SERVED_ROWS_EPOCH.encode(), usedforsecurity=False)
+    documented = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+    for path in sorted(root.rglob("*.py")):
+        digest.update(path.relative_to(root).as_posix().encode())
+        source = path.read_bytes()
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            digest.update(source)   # a module that does not parse is its bytes
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, documented) or not node.body:
+                continue
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                node.body = node.body[1:] or [ast.Pass()]
+        digest.update(ast.dump(tree, include_attributes=False).encode())
+    return digest.hexdigest()[:12]
+
+
 @functools.lru_cache(maxsize=1)
 def feature_code_signature() -> str:
-    """Which code built a row: a short hash of every module of features/ (and
-    SERVED_ROWS_EPOCH), taken once per process.
+    """Which code builds a row in THIS process: ``feature_code_on_disk`` taken
+    once, at the first call. A process started by launchd for one job has just
+    loaded the modules it hashes; a long-lived one (the dashboard) keeps the
+    signature of the code it started with, which is the code it runs.
 
     A kept served row is compared with its training row to find an input that
     means one thing when served and another when trained
-    (health_check.check_served_vs_trained). The training row is always today's
-    code; a served row built by earlier code differs wherever that code was
-    since fixed, and kept naming the fixed input for the 45 days the row is
-    held: nobody could tell a fix that worked from one that did not. Rows are
-    compared only when built by the code that builds them now.
+    (health_check.check_served_vs_trained). A served row built by earlier code
+    differs wherever that code was since fixed, and kept naming the fixed input
+    for the 45 days the row is held: nobody could tell a fix that worked from
+    one that did not. Rows are compared only when built by the code that builds
+    them now.
     """
-    root = Path(__file__).resolve().parent
-    digest = hashlib.sha1(SERVED_ROWS_EPOCH.encode(), usedforsecurity=False)
-    for path in sorted(root.rglob("*.py")):
-        digest.update(path.relative_to(root).as_posix().encode())
-        digest.update(path.read_bytes())
-    return digest.hexdigest()[:12]
+    return feature_code_on_disk()
+
+
+def runs_the_code_on_disk() -> bool:
+    """False in a process that loaded the feature modules before they were
+    last changed: what it builds is the old code's, whatever it is asked."""
+    return feature_code_signature() == feature_code_on_disk()
 
 
 def results_known_before(match_dates: pd.Series, played_dates: pd.Series) -> np.ndarray:
@@ -1473,6 +1545,13 @@ def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10, now=None) 
 
     now = now or datetime.now(UTC)
     leagues = list(leagues) if leagues else ["serie_a"]
+    if not runs_the_code_on_disk():
+        log.warning(
+            "upcoming features: this process loaded the feature code before it was last changed "
+            "(%s loaded, %s on disk): no fixture rows are built here; the next scheduled run builds them, "
+            "and a long-lived process (the dashboard) needs a restart to run the new code",
+            feature_code_signature(), feature_code_on_disk())
+        return {}
     fixtures = _load_sofascore_fixtures(now, horizon_days=horizon_days)
     season = get_current_season()
     written: dict = {}

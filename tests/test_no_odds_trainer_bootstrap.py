@@ -58,3 +58,31 @@ def test_no_deployed_model_means_the_list_is_selected_not_an_error(tmp_path, mon
     (tmp_path / "universal").mkdir()
     (tmp_path / "universal" / "catboost_no_odds_metadata.json").write_text(json.dumps({"feature_names": ["x"]}))
     assert rn.load_current_feature_set(reselect=True) == (["elo_diff"], "bootstrap")
+
+
+def test_a_deployed_input_a_served_fixture_cannot_carry_is_not_fitted_again(tmp_path, monkeypatch):
+    """The weekly retrain reuses the deployed list, and only a selection from
+    the frame asked what a fixture is served: the xG and O/U trainers dropped a
+    column the served replay had named, this one went on fitting it."""
+    import features.build as fb
+    from ml import feature_selection as fs
+
+    monkeypatch.setattr(rn, "MODELS_DIR", tmp_path)
+    (tmp_path / "universal").mkdir()
+    deployed = tmp_path / "universal" / "catboost_no_odds_metadata.json"
+    deployed.write_text(json.dumps({"feature_names": ["elo_diff", "home_ppg_pace"]}))
+    monkeypatch.setattr(rn, "bootstrap_feature_set", lambda: ["elo_diff", "home_form_points_5"])
+    assert rn.load_current_feature_set() == (["elo_diff", "home_ppg_pace"], "deployed")  # no replay on file
+
+    frame = tmp_path / "features_serie_a.parquet"
+    frame.write_bytes(b"the frame the replay was taken on")
+    monkeypatch.setattr(fs, "SERVED_REPLAY_FRAME", frame)
+    fs.SERVED_REPLAY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fs.SERVED_REPLAY_PATH.write_text(json.dumps({
+        "built_by": fb.feature_code_signature(), "frame": fs.frame_identity(frame), "differs": {"home_ppg_pace": 5}}))
+    assert rn.load_current_feature_set() == (["elo_diff", "home_form_points_5"], "bootstrap")
+
+    # a price or a referee column in a list of before the rule: the same
+    fs.SERVED_REPLAY_PATH.unlink()
+    deployed.write_text(json.dumps({"feature_names": ["elo_diff", "ref_avg_yellows"]}))
+    assert rn.load_current_feature_set()[1] == "bootstrap"

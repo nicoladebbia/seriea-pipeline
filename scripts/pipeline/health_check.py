@@ -1658,6 +1658,38 @@ def check_served_inputs(models: Dict[str, Path] | None = None, feature_names=Non
 SERVED_TRAINED_MIN_MATCHES = 5     # fewer played matches with a same-day served row: nothing to say yet
 SERVED_TRAINED_SHARE = 0.2         # an input that differs on at least this share of them is named
 SERVED_TRAINED_FORECAST = ("weather_",)   # served from a forecast, trained on the measured day: differs by design
+SERVED_TRAINED_BLIND_DAYS = 21     # this long with played matches on file and none comparable: said
+
+
+def _served_trained_blind_days(compared: bool) -> float:
+    """Days since ``check_served_vs_trained`` last had enough comparable
+    matches; 0 when it has them now (``compared``), or on the first call.
+
+    Kept in data/monitoring/served_vs_trained.json: ``compared_at``, the last
+    run that compared, or failing that ``blind_since``, the first run that
+    could not. A state that cannot be written counts as today."""
+    from config.settings import atomic_write_json
+    from scripts.utils.json_utils import load_json_safe
+
+    path = DATA_DIR / "monitoring" / "served_vs_trained.json"
+    now = now_utc()
+    state = load_json_safe(path) or {}
+    if compared:
+        state = {"compared_at": now.isoformat(timespec="seconds")}
+    elif not (state.get("compared_at") or state.get("blind_since")):
+        state = {"blind_since": now.isoformat(timespec="seconds")}
+    else:
+        try:
+            since = datetime.fromisoformat(state.get("compared_at") or state["blind_since"])
+        except ValueError:
+            since = now
+        return max(0.0, (now - since).total_seconds() / 86400.0)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(path, state)
+    except OSError:
+        pass
+    return 0.0
 
 
 def check_served_vs_trained(models: Dict[str, Path] | None = None, feature_names=None) -> Dict:
@@ -1682,9 +1714,14 @@ def check_served_vs_trained(models: Dict[str, Path] | None = None, feature_names
     count now. Rows that knew fewer are counted as ``served_early``, rows
     archived before the count existed as ``uncounted``; neither is compared.
     Nor is a row built by earlier feature code (``built_by`` is not today's
-    ``features.build.feature_code_signature``; ``earlier_code``): the training
-    row is always today's code, so such a row differs wherever the code was
-    since fixed and went on naming the fixed input for the 45 days it is kept.
+    ``features.build.feature_code_signature``; ``earlier_code``): such a row
+    differs wherever the code was since fixed and went on naming the fixed
+    input for the 45 days it is kept. The frame is held to the same signature
+    (``frame_built_by``); the signature is of what the code does, not of its
+    bytes, so a comment or a formatter pass leaves every row comparable. What
+    is left: a row is never built again once its match is played, so changes
+    under features/ that come faster than rounds are played leave nothing to
+    compare. SERVED_TRAINED_BLIND_DAYS of that is a WARNING (``blind_days``).
     Inputs that differ on SERVED_TRAINED_SHARE of at least
     SERVED_TRAINED_MIN_MATCHES matches are named per model.
 
@@ -1728,8 +1765,15 @@ def check_served_vs_trained(models: Dict[str, Path] | None = None, feature_names
         served_cols = set(pq.read_schema(served_path).names)
         train_cols = set(pq.read_schema(train_path).names)
         shared = [c for c in wanted if c in served_cols and c in train_cols]
-        from features.build import feature_code_signature, results_known_before
+        from features.build import feature_code_signature, frame_built_by, results_known_before
 
+        frame_code = frame_built_by(train_path)
+        if frame_code != feature_code_signature():
+            # the other side of the comparison: a training row of earlier code
+            # differs from a served row of today's wherever the code changed
+            return {"status": "OK", "models": {}, "matches": 0,
+                    "detail": f"the frame on file was built by {'earlier feature code' if frame_code else 'code nobody signed'}"
+                              ": its rows are compared with the served ones once it is built again"}
         counted, signed = "known_results" in served_cols, "built_by" in served_cols
         served = pd.read_parquet(
             served_path, columns=["match_id", "match_date", *(["known_results"] if counted else []),
@@ -1748,11 +1792,21 @@ def check_served_vs_trained(models: Dict[str, Path] | None = None, feature_names
         n = len(served)
         left_out = (f"{served_early} served before an earlier result had landed, {uncounted} kept before results "
                     f"were counted, {earlier_code} built by earlier feature code")
+        blind_days = _served_trained_blind_days(compared=n >= SERVED_TRAINED_MIN_MATCHES)
         if n < SERVED_TRAINED_MIN_MATCHES:
-            return {"status": "OK", "models": {}, "matches": n, "served_early": served_early, "uncounted": uncounted,
-                    "earlier_code": earlier_code,
-                    "detail": f"{n} played match(es) served on the results they are trained on, "
-                              f"{SERVED_TRAINED_MIN_MATCHES} needed ({left_out}; not compared)"}
+            few = {"models": {}, "matches": n, "served_early": served_early, "uncounted": uncounted,
+                   "earlier_code": earlier_code, "blind_days": blind_days}
+            detail = (f"{n} played match(es) served on the results they are trained on, "
+                      f"{SERVED_TRAINED_MIN_MATCHES} needed ({left_out}; not compared)")
+            if blind_days >= SERVED_TRAINED_BLIND_DAYS and earlier_code >= SERVED_TRAINED_MIN_MATCHES:
+                # every features/ change makes the rows kept before it uncomparable, and a row is
+                # never built again once its match is played: changes that come faster than rounds
+                # are played leave nothing to compare, and "OK, not compared" said so to nobody
+                return {"status": "WARNING", **few,
+                        "detail": f"no played match has been compared with its training row for {blind_days:.0f} days: "
+                                  + detail + " — the feature code has changed faster than rounds are played; the "
+                                  "replay covers inputs built from the results table only"}
+            return {"status": "OK", **few, "detail": detail}
         trained = train.reindex(served.index)
         differs: Dict[str, int] = {}
         for col in shared:
@@ -1912,6 +1966,47 @@ SERVED_REPLAY_NAMED = 6   # how many differing columns the report names in full
 SERVED_REPLAY_WINDOW_DAYS = 8   # the replayed day is the busiest of this many days up to the last played one
 
 
+def columns_built_differently(served, trained, columns: list) -> Dict[str, int]:
+    """{column: rows it differs on} between two frames of the same matches in
+    the same order: the fixture build and the training frame.
+
+    A column the fixture rows do not have at all differs on every row. Two
+    blanks are the same value, a blank beside a number is not; numbers are the
+    same within float noise (rtol 1e-6); a value that is not a number is a
+    blank on its side."""
+    import numpy as np
+    import pandas as pd
+
+    differs: Dict[str, int] = {}
+    for col in columns:
+        if col not in served.columns:
+            differs[col] = len(trained)
+            continue
+        a = pd.to_numeric(served[col], errors="coerce").to_numpy(dtype=float)
+        b = pd.to_numeric(trained[col], errors="coerce").to_numpy(dtype=float)
+        same = (np.isnan(a) & np.isnan(b)) | np.isclose(a, b, rtol=1e-6, atol=1e-9)
+        if not same.all():
+            differs[col] = int((~same).sum())
+    return differs
+
+
+def _calendar_matchweeks(day) -> Dict[Tuple[str, str], int]:
+    """{(home, away): the calendar's matchweek} for the fixtures of ``day``.
+
+    A fixture is served on the calendar's own count
+    (``match_timing._load_sofascore_fixtures``), so a replay must be too: until
+    2026-12-06 it handed the pipeline no matchweek, every replayed fixture took
+    the fallback (the home side's n-th match in the played table), and "no
+    column differs" said nothing about the number production serves. {} when
+    the calendar cannot say (another season's day): the fallback, as served."""
+    from scripts.utils.match_timing import _load_sofascore_fixtures
+
+    start = datetime.combine(day.date(), datetime.min.time(), tzinfo=UTC) - timedelta(hours=6)
+    rows = _load_sofascore_fixtures(start, horizon_days=2)
+    return {(r["home_team"], r["away_team"]): r["matchweek"] for r in rows
+            if r.get("league") == "serie_a" and r.get("matchweek")}
+
+
 def _replay_played_day(day=None) -> Dict:
     """The played matches of one day built again as fixtures, on the results
     dated before that day, next to the rows the frame trains on.
@@ -1922,10 +2017,10 @@ def _replay_played_day(day=None) -> Dict:
     ``differs`` {column: matches it differs on}. A day the frame does not hold
     yet compares nothing (``matches`` 0).
     """
-    import numpy as np
     import pandas as pd
 
     from features.build import _load_historical_matches, build_upcoming_features, get_ml_feature_columns
+    from ml import feature_selection
 
     played = _load_historical_matches("serie_a")
     played = played[played["home_score"].notna()]
@@ -1935,27 +2030,20 @@ def _replay_played_day(day=None) -> Dict:
     out: Dict = {"day": str(day.date()), "matches": 0, "columns": 0, "differs": {}}
     if todays.empty:
         return out
-    frame = pd.read_parquet(DATA_DIR / "features" / "features_serie_a.parquet")
+    frame = pd.read_parquet(feature_selection.SERVED_REPLAY_FRAME)
     trained = frame[frame["home_score"].notna()].drop_duplicates("match_id").set_index("match_id")
     fixtures = todays[["home_team", "away_team", "match_date", "season"]].copy()
+    weeks = _calendar_matchweeks(day)
+    fixtures["matchweek"] = [weeks.get(pair) for pair in zip(fixtures["home_team"], fixtures["away_team"])]
+    out["calendar_matchweeks"] = int(fixtures["matchweek"].notna().sum())
     served = build_upcoming_features(fixtures, league="serie_a", historical=played[days < day])
     served = served.drop_duplicates("match_id").set_index("match_id")
     both = [m for m in served.index if m in trained.index]
     if not both:
         return out
-    served, trained = served.loc[both], trained.loc[both]
-    columns = [c for c in get_ml_feature_columns(frame)
-               if c in served.columns and pd.api.types.is_numeric_dtype(frame[c])]
-    absent = [c for c in get_ml_feature_columns(frame)
-              if c not in served.columns and pd.api.types.is_numeric_dtype(frame[c])]
-    differs: Dict[str, int] = {c: len(both) for c in absent}   # a column the fixture rows do not have at all
-    for col in columns:
-        a = pd.to_numeric(served[col], errors="coerce").to_numpy(dtype=float)
-        b = pd.to_numeric(trained[col], errors="coerce").to_numpy(dtype=float)
-        same = (np.isnan(a) & np.isnan(b)) | np.isclose(a, b, rtol=1e-6, atol=1e-9)
-        if not same.all():
-            differs[col] = int((~same).sum())
-    out.update(matches=len(both), columns=len(columns) + len(absent), differs=differs)
+    columns = [c for c in get_ml_feature_columns(frame) if pd.api.types.is_numeric_dtype(frame[c])]
+    differs = columns_built_differently(served.loc[both], trained.loc[both], columns)
+    out.update(matches=len(both), columns=len(columns), differs=differs)
     return out
 
 
@@ -2004,19 +2092,23 @@ def check_served_replay(measure=None, feature_names=None) -> Dict:
     and both xG regressors.
 
     About 45 seconds, so it is kept in data/monitoring/served_replay.json and
-    taken again when the played day, the feature code or the frame changes
-    (the frame too: fixture rows of today's code beside a frame the code of
-    before built differ wherever the code was fixed, until the frame is built
-    again). The trainers read the same file: a column named here is not a
-    candidate input (``ml.feature_selection.unserved_columns``), and the
-    matchweek retrain takes the replay on the frame it has just rebuilt.
+    taken again when the played day, the feature code or the frame changes.
+    Only on a frame today's code built (``features.build.frame_built_by``):
+    fixture rows of today's code beside a frame of the code before differ
+    wherever the code was changed, and the first version took that replay and
+    filed every fixed column under today's signature. The trainers read the
+    same file: a column named here is not a candidate input
+    (``ml.feature_selection.unserved_columns``, which counts a replay only of
+    the frame on file), and the matchweek retrain takes the replay on the frame
+    it has just rebuilt. Each replayed fixture carries the calendar's matchweek,
+    as a served one does (``calendar_matchweeks`` in the file says how many).
     """
     from config.settings import atomic_write_json
-    from features.build import feature_code_signature
+    from features.build import feature_code_signature, frame_built_by, runs_the_code_on_disk
     from ml import feature_selection
     from scripts.utils.json_utils import load_json_safe
 
-    frame = DATA_DIR / "features" / "features_serie_a.parquet"
+    frame = feature_selection.SERVED_REPLAY_FRAME        # the frame the trainers fit: one definition
     try:
         day = _day_to_replay()
     except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
@@ -2024,7 +2116,21 @@ def check_served_replay(measure=None, feature_names=None) -> Dict:
     if day is None or not frame.exists():
         return {"status": "OK", "detail": "no played match or no frame on file yet", "differs": {}}
     signature = feature_code_signature()
-    key = f"{signature}:{day}:{frame.stat().st_mtime_ns}:{frame.stat().st_size}"
+    if not runs_the_code_on_disk():
+        # a dashboard started before an edit: its replay would be the old code's, kept under the old signature
+        return {"status": "OK", "differs": {}, "matches": 0,
+                "detail": "this process loaded the feature code before it was last changed: nothing replayed here"}
+    built_by = frame_built_by(frame)
+    if built_by != signature:
+        # Fixture rows of today's code beside a frame the code of before built
+        # differ wherever the code was changed: every fixed column would be
+        # named, under today's signature, and the trainers read the list.
+        return {"status": "OK", "differs": {}, "matches": 0,
+                "detail": f"the frame on file was built by {'earlier feature code' if built_by else 'code nobody signed'}"
+                          f" ({built_by or 'no signature'}, today's is {signature}): replayed once it is built again "
+                          "(the daily run does, and every ingest of a result)"}
+    identity = feature_selection.frame_identity(frame)
+    key = f"{signature}:{day}:{identity[0]}:{identity[1]}"
     state_path = feature_selection.SERVED_REPLAY_PATH   # the file the trainers read: one definition
     state = load_json_safe(state_path) or {}
     if state.get("key") != key:
@@ -2036,7 +2142,8 @@ def check_served_replay(measure=None, feature_names=None) -> Dict:
             # the frame is a build behind the match table: asked again next time, nothing kept
             return {"status": "OK", "differs": {}, "matches": 0,
                     "detail": f"the frame does not hold the matches of {day} yet: nothing replayed"}
-        state = {"key": key, "built_by": signature, "measured_at": now_utc().isoformat(timespec="seconds"), **measured}
+        state = {"key": key, "built_by": signature, "frame": identity,
+                 "measured_at": now_utc().isoformat(timespec="seconds"), **measured}
         state_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(state_path, state)
     differs: Dict[str, int] = dict(state.get("differs") or {})

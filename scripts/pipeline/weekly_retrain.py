@@ -28,9 +28,11 @@ Modes:
   (default)   retrain if a matchweek has completed since the last one
   --force     retrain now, whatever the matchweek
   --check     say whether a retrain is due; train nothing
-  --dry-run   rebuild the frame, train and gate; release nothing, record
-              nothing. NOT read-only (the frame is rebuilt) and as slow as a
-              real run.
+  --dry-run   rebuild the frame, train and gate; release nothing and leave
+              the matchweek open. NOT read-only: the frame is rebuilt, the
+              replay of it is kept, the O/U trainer writes its candidate
+              folder and the retrain log gets its lines, marked "dry run".
+              As slow as a real run.
   --rollback [VERSION]   put back the copy kept before the last retrain
   --history   the retrain log
 """
@@ -498,6 +500,14 @@ def rollback(version: str | None = None) -> bool:
 
     dest = MODELS_DIR / "universal"
     log.info("Rolling back to the copy kept in %s", target.name)
+    # What is on file now is kept first, under a name no retrain prunes or
+    # restores by itself: the rollback removes files, and can be undone.
+    replaced = ARCHIVE_DIR / f"{now_local().strftime('%Y%m%dT%H%M%S')}_before_rollback"
+    for folder in (dest, dest / "over_under"):
+        for f in (sorted(folder.iterdir()) if folder.is_dir() else []):
+            if f.is_file():
+                (replaced / f.relative_to(dest)).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, replaced / f.relative_to(dest))
     # shutil.copy, not copy2: a file put back is a release as of now. With its
     # old date kept, the predictions made by the model it replaces look newer
     # than it and nothing makes them again.
@@ -510,6 +520,24 @@ def rollback(version: str | None = None) -> bool:
             for f in item.iterdir():
                 if f.is_file():
                     shutil.copy(f, dest_item / f.name)
+    # ... and a file the copy does not hold was not there when it was made:
+    # it goes. Left in place, the out-of-fold predictions of regressors
+    # released after the copy stood beside the regressors of before it, and
+    # the next xG gate scored its candidate against a model no longer on file.
+    # The same two levels the copy is made of (_archive_current_models), and
+    # only for a copy this job made: a hand-named folder may hold three files
+    # of one deleted model, and says nothing about the rest.
+    removed = []
+    whole = bool(_OWN_ARCHIVE.match(target.name))
+    for folder, kept in ((dest, target), (dest / "over_under", target / "over_under")):
+        if not whole or not kept.is_dir():
+            continue   # a copy with no such folder says nothing about it
+        for f in (sorted(folder.iterdir()) if folder.is_dir() else []):
+            if f.is_file() and not (kept / f.name).exists():
+                f.unlink()
+                removed.append(str(f.relative_to(dest)))
+    if removed:
+        log.info("Removed %d file(s) the copy does not hold (kept in %s): %s", len(removed), replaced.name, ", ".join(removed))
 
     log.info("Rollback complete from %s", target.name)
     served = _predictions_follow()
@@ -689,13 +717,15 @@ def auto_retrain(dry_run: bool = False, force: bool = False) -> dict:
     mw = status["current_matchweek"]
     log.info("Matchweek %d complete: retraining", mw)
 
-    # The matchweek's bets, results and P&L, before the models move.
-    try:
-        from scripts.pipeline.notify import notify_matchweek_summary
-        notify_matchweek_summary(matchweek=mw)
-        log.info("Matchweek %d summary sent", mw)
-    except Exception as e:  # noqa: BLE001 - a card that cannot be sent never stops a retrain
-        log.debug("Matchweek summary failed: %s", e)
+    # The matchweek's bets, results and P&L, before the models move. Not on a
+    # dry run: a preview sent the week's card again, to the same chat.
+    if not dry_run:
+        try:
+            from scripts.pipeline.notify import notify_matchweek_summary
+            notify_matchweek_summary(matchweek=mw)
+            log.info("Matchweek %d summary sent", mw)
+        except Exception as e:  # noqa: BLE001 - a card that cannot be sent never stops a retrain
+            log.debug("Matchweek summary failed: %s", e)
 
     result = run_retrain(dry_run=dry_run)
     result["matchweek"] = mw
@@ -741,8 +771,8 @@ def main():
     parser.add_argument("--force", action="store_true",
                         help="Retrain now, whatever the matchweek")
     parser.add_argument("--dry-run", action="store_true",
-                        help="Train and gate; release nothing, record nothing. "
-                             "Still rebuilds the frame: not read-only.")
+                        help="Train and gate; release nothing, leave the matchweek open. Not read-only: "
+                             "the frame is rebuilt and the retrain log gets lines marked 'dry run'.")
     parser.add_argument("--rollback", nargs="?", const="latest", metavar="VERSION",
                         help="Put back the copy of the models kept before the last retrain")
     parser.add_argument("--history", action="store_true",

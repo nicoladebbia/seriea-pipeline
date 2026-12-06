@@ -108,6 +108,19 @@ def load_current_feature_set(reselect: bool = False) -> tuple[list[str], str]:
         metadata = json.load(f)
 
     features = metadata["feature_names"]
+    # A deployed input a served fixture cannot carry (a price, a referee
+    # column, a column the served replay found built differently for a fixture
+    # than in the frame) is not fitted again. Until 2026-12-06 only a selection
+    # from the frame asked: the xG and O/U trainers select at every retrain and
+    # dropped such a column, this one reused its list and went on fitting it,
+    # with the health check naming it "read by catboost_no_odds" every half hour.
+    from ml.feature_selection import unserved_columns
+
+    unserved = unserved_columns(features)
+    if unserved:
+        log.warning("The deployed list holds %d input(s) a served fixture cannot carry (%s): "
+                    "selecting a list from the frame instead", len(unserved), ", ".join(unserved))
+        return bootstrap_feature_set(), "bootstrap"
     log.info(f"Loaded {len(features)} features from metadata")
     return features, "deployed"
 
@@ -996,7 +1009,8 @@ def main(
             ),
             "source": feature_source,
             "note": (
-                "Selected from the frame on disk (no deployed list, or --reselect-features)"
+                "Selected from the frame on disk (no deployed list, --reselect-features, "
+                "or a deployed input a served fixture cannot carry)"
                 if feature_source == "bootstrap" else "Features locked from previous deployment"
             ) + (
                 " + extended with xi_quality cols (Phase 5)" if include_new_features else ""

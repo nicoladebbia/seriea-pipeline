@@ -273,11 +273,21 @@ def test_the_archive_records_how_many_results_each_row_was_built_on(monkeypatch,
 EARLIER = 4  # played matches dated before the compared matchday in _served_and_trained
 
 
-def _served_and_trained(tmp_path, capacity_served, capacity_trained, knew=EARLIER, n=6, built_by="today"):
+def _signed_frame(frame: pd.DataFrame, path, code="today") -> None:
+    """A training frame on file as ``build_features`` writes it: signed with the
+    feature code that built it ("today" = the code's own, None = unsigned)."""
+    import features.build as fb
+
+    fb._atomic_to_parquet(frame, path, built_by=fb.feature_code_signature() if code == "today" else code)
+
+
+def _served_and_trained(tmp_path, capacity_served, capacity_trained, knew=EARLIER, n=6, built_by="today",
+                        frame_code="today"):
     """n matches of 2026-11-21, served and since played; EARLIER results dated before them.
 
     ``built_by``: the feature-code signature on the kept rows ("today" = the
-    code's own, None = rows kept before rows were signed)."""
+    code's own, None = rows kept before rows were signed). ``frame_code``: the
+    same for the training frame."""
     features = tmp_path / "features"
     features.mkdir(parents=True, exist_ok=True)
     ids = [f"2026-11-21_H{i}_A{i}" for i in range(n)]
@@ -298,7 +308,7 @@ def _served_and_trained(tmp_path, capacity_served, capacity_trained, knew=EARLIE
         served["built_by"] = fb.feature_code_signature() if built_by == "today" else built_by
     served.to_parquet(features / "served_rows_serie_a.parquet")
     before = [f"2026-11-14_P{i}_Q{i}" for i in range(EARLIER)]
-    pd.DataFrame(
+    _signed_frame(pd.DataFrame(
         {
             "match_id": [*before, *ids, "2026-11-28_X_Y"],
             "match_date": pd.to_datetime(["2026-11-14"] * EARLIER + ["2026-11-21"] * n + ["2026-11-28"]),
@@ -308,7 +318,7 @@ def _served_and_trained(tmp_path, capacity_served, capacity_trained, knew=EARLIE
             "weather_rain_sum": [4.2] * (EARLIER + n + 1),  # the measured day, not the forecast
             "home_league_pos": [5.0] * EARLIER + [np.nan] + [3.0] * n,
         }
-    ).to_parquet(features / "features_serie_a.parquet")
+    ), features / "features_serie_a.parquet", code=frame_code)
 
 
 def test_an_input_served_as_one_value_and_trained_on_another_is_named(monkeypatch, tmp_path):
@@ -406,7 +416,14 @@ def test_a_row_built_by_earlier_feature_code_is_counted_not_compared(monkeypatch
     found = hc.check_served_vs_trained(models, feature_names=names)
     assert found["status"] == "WARNING" and found["earlier_code"] == 0
 
-    # the signature is the code's: it moves when a feature module does, or the epoch is bumped
+    # the frame is held to the same signature: a training row of earlier code
+    # differs from a served row of today's wherever the code was changed
+    for code in ("0123456789ab", None):
+        _served_and_trained(tmp_path, [0.0] * 6, [0.8] * 6, frame_code=code)
+        waiting = hc.check_served_vs_trained(models, feature_names=names)
+        assert waiting["status"] == "OK" and waiting["matches"] == 0 and "once it is built again" in waiting["detail"]
+
+    # the signature is the code's: it moves when the epoch is bumped
     assert len(fb.feature_code_signature()) == 12
     fb.feature_code_signature.cache_clear()
     before = fb.feature_code_signature()
@@ -416,6 +433,106 @@ def test_a_row_built_by_earlier_feature_code_is_counted_not_compared(monkeypatch
     monkeypatch.undo()
     fb.feature_code_signature.cache_clear()
     assert fb.feature_code_signature() == before
+
+
+def _features_copy(monkeypatch, tmp_path):
+    """features.build looking at a folder of two small modules; returns (fb, folder)."""
+    import features.build as fb
+
+    code = tmp_path / "features"
+    code.mkdir()
+    (code / "build.py").write_text("x = 1\n")
+    (code / "form.py").write_text('def points(row):\n    """Three for a win."""\n    return 3 * row.wins + row.draws\n')
+    monkeypatch.setattr(fb, "__file__", str(code / "build.py"))
+    fb.feature_code_signature.cache_clear()
+    return fb, code
+
+
+def test_the_signature_is_of_what_the_code_does_not_of_its_bytes(monkeypatch, tmp_path):
+    """It was a hash of the bytes: a comment, a docstring or a formatter pass
+    made every kept row "built by earlier code", and on a day with seventeen
+    commits under features/ no played match could be compared with its
+    training row. The check said OK over nothing."""
+    fb, code = _features_copy(monkeypatch, tmp_path)
+    try:
+        before = fb.feature_code_on_disk()
+        (code / "form.py").write_text(
+            "def points(row):\n    \"\"\"Three points for a win, one for a draw.\"\"\"\n"
+            "    # the league's rule since 1994-95\n    return (3 * row.wins\n            + row.draws)\n")
+        assert fb.feature_code_on_disk() == before  # a docstring, a comment, a line break
+        (code / "form.py").write_text("def points(row):\n    return 2 * row.wins + row.draws\n")
+        assert fb.feature_code_on_disk() != before  # what it computes
+        (code / "form.py").write_text("def points(row:\n")
+        assert len(fb.feature_code_on_disk()) == 12  # a module that does not parse is its bytes, not a crash
+    finally:
+        monkeypatch.undo()
+        fb.feature_code_signature.cache_clear()
+
+
+def test_a_process_that_loaded_earlier_code_builds_no_fixture_rows(monkeypatch, tmp_path, caplog):
+    """The dashboard is a process that lives for weeks. Started before an edit,
+    it called rows of the new code stale, built them again with the old code in
+    its memory and stamped them with the old signature, for the next fresh
+    process to build a third time."""
+    fb, code = _features_copy(monkeypatch, tmp_path)
+    try:
+        loaded = fb.feature_code_signature()        # what this process started with
+        assert fb.runs_the_code_on_disk()
+        (code / "form.py").write_text("def points(row):\n    return 2 * row.wins + row.draws\n")
+        assert fb.feature_code_signature() == loaded and not fb.runs_the_code_on_disk()
+
+        asked = []
+        monkeypatch.setattr("scripts.utils.match_timing._load_sofascore_fixtures", lambda *a, **k: asked.append(1) or [])
+        with caplog.at_level("WARNING"):
+            assert fb.build_upcoming_feature_rows() == {}
+        assert asked == [] and "loaded the feature code before it was last changed" in caplog.text
+
+        # and the rows a fresh process built are not stale to it: the rule reads the disk
+        served = tmp_path / "upcoming_features_serie_a.parquet"
+        pd.DataFrame({"match_id": ["a"], "built_by": [fb.feature_code_on_disk()]}).to_parquet(served)
+        monkeypatch.setattr(fb, "upcoming_features_path", lambda league: served)
+        monkeypatch.setattr(fb, "upcoming_rows_sources", lambda league: [tmp_path / "no_frame", tmp_path / "no_cup"])
+        assert fb.upcoming_rows_stale() is None
+        pd.DataFrame({"match_id": ["a"], "built_by": [loaded]}).to_parquet(served)
+        assert fb.upcoming_rows_stale() == "built by earlier feature code"
+    finally:
+        monkeypatch.undo()
+        fb.feature_code_signature.cache_clear()
+
+
+def test_a_long_stretch_with_nothing_comparable_is_said(monkeypatch, tmp_path):
+    """A row is never built again once its match is played, so every change
+    under features/ makes the rows kept before it uncomparable. One change
+    costs the days to the next round; changes that come faster than rounds are
+    played left the check saying "OK, not compared" for as long as they did."""
+    from datetime import timedelta
+
+    from scripts.pipeline import health_check as hc
+
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    (tmp_path / "ou.cbm").write_bytes(b"x")
+    models, names = {"ou_2_5": tmp_path / "ou.cbm"}, (lambda path: ["capacity_ratio"])
+    start = hc.now_utc()
+    clock = {"now": start}
+    monkeypatch.setattr(hc, "now_utc", lambda: clock["now"])
+
+    _served_and_trained(tmp_path, [0.8] * 6, [0.8] * 6)
+    assert hc.check_served_vs_trained(models, feature_names=names)["status"] == "OK"   # compared today
+
+    _served_and_trained(tmp_path, [0.8] * 6, [0.8] * 6, built_by="0123456789ab")       # the code changed
+    clock["now"] = start + timedelta(days=6)
+    week = hc.check_served_vs_trained(models, feature_names=names)
+    assert week["status"] == "OK" and 5.9 < week["blind_days"] < 6.1                   # the days to the next round
+
+    clock["now"] = start + timedelta(days=hc.SERVED_TRAINED_BLIND_DAYS + 1)
+    blind = hc.check_served_vs_trained(models, feature_names=names)
+    assert blind["status"] == "WARNING" and blind["earlier_code"] == 6
+    assert "no played match has been compared with its training row for 22 days" in blind["detail"]
+
+    _served_and_trained(tmp_path, [0.8] * 6, [0.8] * 6)                                # a round served by today's code
+    assert hc.check_served_vs_trained(models, feature_names=names)["status"] == "OK"
+    _served_and_trained(tmp_path, [0.8] * 6, [0.8] * 6, built_by="0123456789ab")
+    assert hc.check_served_vs_trained(models, feature_names=names)["blind_days"] < 0.001  # the clock starts again
 
 
 def test_fixtures_served_but_not_kept_is_a_warning(monkeypatch, tmp_path):
@@ -589,11 +706,14 @@ def _replay_world(monkeypatch, tmp_path, day="2026-12-06"):
     """A frame on file and a last played day; returns (hc, frame path)."""
     from scripts.pipeline import health_check as hc
 
+    from ml import feature_selection as fs
+
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
     monkeypatch.setattr(hc, "_day_to_replay", lambda: day)
     frame = tmp_path / "features" / "features_serie_a.parquet"
     frame.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame({"match_id": ["a"], "home_score": [1.0]}).to_parquet(frame)
+    monkeypatch.setattr(fs, "SERVED_REPLAY_FRAME", frame)
+    _signed_frame(pd.DataFrame({"match_id": ["a"], "home_score": [1.0]}), frame)
     return hc, frame
 
 
@@ -646,15 +766,33 @@ def test_a_played_day_is_replayed_once_and_again_when_the_day_the_code_or_the_fr
     hc.check_served_replay(measure)
     assert days == ["2026-12-06", "2026-12-07"]
 
-    # the frame built again: fixture rows of today's code beside a frame of the
-    # code before differ wherever the code was fixed, until this happens
-    pd.DataFrame({"match_id": ["a", "b"], "home_score": [1.0, 2.0]}).to_parquet(frame)
+    # the frame built again (a result ingested): replayed on the new one
+    _signed_frame(pd.DataFrame({"match_id": ["a", "b"], "home_score": [1.0, 2.0]}), frame)
     hc.check_served_replay(measure)
     assert len(days) == 3
+    assert json.loads(fs.SERVED_REPLAY_PATH.read_text())["frame"] == fs.frame_identity(frame)
 
-    monkeypatch.setattr(fb, "feature_code_signature", lambda: "0123456789ab")  # a feature module edited
+    # a feature module edited: the frame on file is the earlier code's. Fixture
+    # rows of today's code beside it differ wherever the code was changed; the
+    # first version took that replay and filed every fixed column under
+    # today's signature, for the trainers to leave out
+    monkeypatch.setattr(fb, "feature_code_signature", lambda: "0123456789ab")
+    monkeypatch.setattr(fb, "feature_code_on_disk", lambda: "0123456789ab")
+    waiting = hc.check_served_replay(measure)
+    assert len(days) == 3 and waiting["status"] == "OK" and "replayed once it is built again" in waiting["detail"]
+    assert fs.replay_named_columns() == []
+    _signed_frame(pd.DataFrame({"match_id": ["a", "b"], "home_score": [1.0, 2.0]}), frame)  # built by the new code
     hc.check_served_replay(measure)
     assert len(days) == 4
+
+    # a frame nobody signed (written before frames were): the same wait
+    pd.DataFrame({"match_id": ["a"], "home_score": [1.0]}).to_parquet(frame)
+    assert "code nobody signed" in hc.check_served_replay(measure)["detail"] and len(days) == 4
+
+    # and a process that loaded the code before its last change replays nothing
+    _signed_frame(pd.DataFrame({"match_id": ["a"], "home_score": [1.0]}), frame)
+    monkeypatch.setattr(fb, "feature_code_on_disk", lambda: "ba9876543210")
+    assert "nothing replayed here" in hc.check_served_replay(measure)["detail"] and len(days) == 4
 
 
 def test_a_column_built_differently_is_named_with_the_model_that_reads_it(monkeypatch, tmp_path):
@@ -701,7 +839,7 @@ def test_a_replay_that_failed_or_found_no_match_keeps_nothing(monkeypatch, tmp_p
     assert hc.check_served_replay(broken)["status"] == "OK"  # nothing played yet: nothing to replay
 
 
-def test_no_trainer_selects_a_column_the_replay_named_while_the_code_is_the_same(monkeypatch):
+def test_no_trainer_selects_a_column_the_replay_named_while_the_code_is_the_same(monkeypatch, tmp_path, caplog):
     """The retrain of 2026-12-06 selected the points pace for O/U 2.5 and both
     xG regressors while a fixture was served it a matchweek out. And a finding
     of earlier feature code is not today's: the fix would stay locked out."""
@@ -710,18 +848,110 @@ def test_no_trainer_selects_a_column_the_replay_named_while_the_code_is_the_same
 
     names = [*SERVED, "home_ppg_pace", "away_ppg_pace"]
     assert unserved_columns(names) == []  # no replay on file
+    on_file = tmp_path / "features_serie_a.parquet"
+    on_file.write_bytes(b"the frame the replay was taken on")
+    monkeypatch.setattr(fs, "SERVED_REPLAY_FRAME", on_file)
     fs.SERVED_REPLAY_PATH.parent.mkdir(parents=True, exist_ok=True)
-    fs.SERVED_REPLAY_PATH.write_text(json.dumps(
-        {"built_by": fb.feature_code_signature(), "differs": {"home_ppg_pace": 5, "away_ppg_pace": 5}}))
+    found = {"built_by": fb.feature_code_signature(), "frame": fs.frame_identity(on_file),
+             "differs": {"home_ppg_pace": 5, "away_ppg_pace": 5}}
+    fs.SERVED_REPLAY_PATH.write_text(json.dumps(found))
     assert fs.replay_named_columns() == ["away_ppg_pace", "home_ppg_pace"]
     assert unserved_columns(names) == ["home_ppg_pace", "away_ppg_pace"]
     frame = pd.DataFrame(np.ones((3, len(names))), columns=names)
-    assert exclude_odds(frame, names)[1] == SERVED
+    with caplog.at_level("WARNING"):
+        assert exclude_odds(frame, names)[1] == SERVED
+    assert "away_ppg_pace, home_ppg_pace" in caplog.text  # by name: a retrain on fewer columns says which
 
-    fs.SERVED_REPLAY_PATH.write_text(json.dumps({"built_by": "0123456789ab", "differs": {"home_ppg_pace": 5}}))
+    fs.SERVED_REPLAY_PATH.write_text(json.dumps(found | {"built_by": "0123456789ab"}))
     assert fs.replay_named_columns() == [] and unserved_columns(names) == []
     fs.SERVED_REPLAY_PATH.write_text("not json")
     assert fs.replay_named_columns() == []
+
+    # a finding on another frame is not this frame's: a replay that failed, or
+    # compared nothing, leaves the file of the build before, and the trainers
+    # went on dropping what that one had named
+    fs.SERVED_REPLAY_PATH.write_text(json.dumps(found))
+    on_file.write_bytes(b"the frame built again, one more result in it")
+    assert fs.replay_named_columns() == [] and unserved_columns(names) == []
+    on_file.unlink()
+    assert fs.replay_named_columns() == []
+
+
+def test_the_replays_comparison_names_a_column_for_each_way_two_builds_differ():
+    """The comparison itself had no test: every replay test handed the check a
+    finished measurement."""
+    from scripts.pipeline import health_check as hc
+
+    trained = pd.DataFrame({
+        "same": [1.0, 2.0, 3.0],
+        "both_blank": [1.0, np.nan, 3.0],
+        "float_noise": [0.1 + 0.2, 1e9, 3.0],
+        "one_differs": [1.0, 2.0, 3.0],
+        "blank_when_served": [1.0, 2.0, 3.0],
+        "filled_when_served": [np.nan, 2.0, 3.0],
+        "not_a_number_when_served": [1.0, 2.0, 3.0],
+        "no_such_column_for_a_fixture": [1.0, np.nan, 3.0],
+        "whole_number": [1, 2, 3],
+    }, index=["a", "b", "c"])
+    served = pd.DataFrame({
+        "same": [1.0, 2.0, 3.0],
+        "both_blank": [1.0, np.nan, 3.0],
+        "float_noise": [0.3, 1e9 + 1.0, 3.0],
+        "one_differs": [1.0, 2.5, 3.0],
+        "blank_when_served": [np.nan, np.nan, 3.0],
+        "filled_when_served": [0.0, 2.0, 3.0],
+        "not_a_number_when_served": ["1.0", "two", 3.0],
+        "whole_number": [1.0, 2.0, 4.0],
+    }, index=["a", "b", "c"])
+    assert hc.columns_built_differently(served, trained, list(trained.columns)) == {
+        "one_differs": 1,
+        "blank_when_served": 2,             # a blank beside a number is a difference
+        "filled_when_served": 1,            # and so is 0 beside a blank: 0 is a measurement
+        "not_a_number_when_served": 1,      # "1.0" is 1.0; "two" is a blank on its side
+        "no_such_column_for_a_fixture": 3,  # every row, the blank one too
+        "whole_number": 1,
+    }
+
+
+def test_a_replayed_fixture_carries_the_calendars_matchweek_as_a_served_one_does(monkeypatch, tmp_path):
+    """The replay handed the pipeline no matchweek, so every replayed fixture
+    took the fallback (the home side's n-th match in the played table): "no
+    column differs" said nothing about the number production serves."""
+    import features.build as fb
+
+    hc, frame = _replay_world(monkeypatch, tmp_path)
+    played = pd.DataFrame({
+        "match_id": ["m1", "m2", "m0"], "home_team": ["Inter", "Genoa", "Roma"], "away_team": ["Torino", "Parma", "Lazio"],
+        "match_date": pd.to_datetime(["2026-12-06", "2026-12-06", "2026-11-29"]), "season": "2026-2027",
+        "home_score": [2.0, 1.0, 0.0],
+    })
+    _signed_frame(played.assign(home_ppg_pace=[1.5, 1.0, 2.0]), frame)
+    monkeypatch.setattr(fb, "_load_historical_matches", lambda league: played)
+    monkeypatch.setattr(fb, "get_ml_feature_columns", lambda df: ["home_ppg_pace"])
+    asked = {}
+
+    def calendar(now, horizon_days=None, **kwargs):
+        asked["from"], asked["days"] = now, horizon_days
+        return [{"home_team": "Inter", "away_team": "Torino", "league": "serie_a", "matchweek": 14},
+                {"home_team": "Genoa", "away_team": "Parma", "league": "serie_a", "matchweek": None},
+                {"home_team": "Arsenal", "away_team": "Chelsea", "league": "premier_league", "matchweek": 15}]
+
+    monkeypatch.setattr("scripts.utils.match_timing._load_sofascore_fixtures", calendar)
+    handed = {}
+
+    def build(fixtures, league, historical):
+        handed["fixtures"], handed["known"] = fixtures.copy(), list(historical["match_id"])
+        return fixtures.assign(match_id=["m1", "m2"], home_ppg_pace=[1.5, 0.9])
+
+    monkeypatch.setattr(fb, "build_upcoming_features", build)
+    found = hc._replay_played_day("2026-12-06")
+
+    weeks = dict(zip(handed["fixtures"]["home_team"], handed["fixtures"]["matchweek"]))
+    assert weeks["Inter"] == 14 and pd.isna(weeks["Genoa"])   # the calendar's count; its silence is the fallback's
+    assert handed["known"] == ["m0"]                           # built on the results dated before the day
+    assert asked["from"].isoformat() == "2026-12-05T18:00:00+00:00" and asked["days"] == 2
+    assert found == {"day": "2026-12-06", "matches": 2, "columns": 1, "differs": {"home_ppg_pace": 1},
+                     "calendar_matchweeks": 1}
 
 
 def _parity_files(tmp_path):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -35,10 +36,29 @@ def identify_odds_columns(feature_names: list[str]) -> list[str]:
 SERVED_REPLAY_PATH = DATA_DIR / "monitoring" / "served_replay.json"
 
 
+# The frame the replay is taken on, and the trainers fit.
+SERVED_REPLAY_FRAME = DATA_DIR / "features" / "features_serie_a.parquet"
+
+
+def frame_identity(path: Path) -> list | None:
+    """Which file a frame is: [mtime in ns, size]. None with no file."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return [stat.st_mtime_ns, stat.st_size]
+
+
 def replay_named_columns() -> list[str]:
     """Columns the fixture pipeline builds differently from the training frame,
-    as the last replay of a played day measured it; [] with no replay on file
-    by the feature code of today (an earlier build's findings are not today's)."""
+    as the replay of a played day measured it ON THE FRAME ON FILE, with the
+    feature code of today. [] with no such replay.
+
+    A finding of earlier code is not today's (the fix would stay locked out),
+    and neither is a finding on another frame: a replay that failed or compared
+    nothing leaves the file of the build before, and until 2026-12-06 the
+    trainers went on dropping what that one had named.
+    """
     try:
         state = json.loads(SERVED_REPLAY_PATH.read_text())
     except (OSError, ValueError):
@@ -46,6 +66,8 @@ def replay_named_columns() -> list[str]:
     from features.build import feature_code_signature
 
     if not isinstance(state, dict) or state.get("built_by") != feature_code_signature():
+        return []
+    if state.get("frame") != frame_identity(SERVED_REPLAY_FRAME):
         return []
     return sorted(state.get("differs") or {})
 
@@ -96,7 +118,13 @@ def exclude_odds(
     keep_set = set(keep)
     all_keep = keep + [c for c in X.columns if c.startswith("_") and c not in keep_set]
     X_out = X[[c for c in all_keep if c in X.columns]].copy()
-    log.info("Excluded %d unserved inputs (odds-derived, referee), %d remaining", len(dropped), len(keep))
+    replayed = sorted(dropped & set(replay_named_columns()))
+    log.info("Excluded %d unserved inputs (odds-derived, referee%s), %d remaining",
+             len(dropped), f", {len(replayed)} the served replay named" if replayed else "", len(keep))
+    if replayed:
+        # by name: a retrain on fewer columns than the last one says which
+        log.warning("Not a candidate input, served as one value and trained on another (the served replay): %s",
+                    ", ".join(replayed))
     return X_out, keep
 
 

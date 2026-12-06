@@ -207,6 +207,38 @@ def test_a_release_that_fails_half_way_leaves_the_old_pair(monkeypatch, tmp_path
     assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
 
 
+def test_the_models_are_moved_into_place_before_what_describes_them(monkeypatch, tmp_path, good):
+    """The out-of-fold file and the metadata went into place BEFORE the models:
+    a crash in between left the old regressors beside the new ones' corrections
+    and beside out-of-fold predictions the next gate would have scored its
+    candidate against, of a model that was never released."""
+    for name in ("xg_home.cbm", "xg_away.cbm", "xg_oof.parquet", "xg_metadata.json"):
+        (tmp_path / name).write_bytes(b"old")
+    moved = []
+    real_replace = txg.os.replace
+
+    released = ("xg_home.cbm", "xg_away.cbm", "xg_oof.parquet", "xg_metadata.json")
+
+    def replace(src, dest):
+        if Path(dest).name not in released:
+            return real_replace(src, dest)   # a writer staging its own file beside its place
+        # every file of the release is already written when the first one moves
+        assert len([q for q in tmp_path.iterdir() if q.name not in released]) == 4 - len(moved)
+        moved.append(Path(dest).name)
+        if len(moved) == 3:
+            raise OSError("killed between the models and their metadata")
+        real_replace(src, dest)
+
+    monkeypatch.setattr(txg.os, "replace", replace)
+    with pytest.raises(OSError):
+        txg.release(good["final"], {"model": "xg_regressors"}, good["oof"], tmp_path)
+    assert moved[:2] == ["xg_home.cbm", "xg_away.cbm"] and moved[2] in ("xg_oof.parquet", "xg_metadata.json")
+    # the pair is the new one, whole; what describes it is still the old set, whole
+    assert (tmp_path / "xg_home.cbm").read_bytes() != b"old" and (tmp_path / "xg_away.cbm").read_bytes() != b"old"
+    assert (tmp_path / "xg_oof.parquet").read_bytes() == b"old" and (tmp_path / "xg_metadata.json").read_bytes() == b"old"
+    assert sorted(q.name for q in tmp_path.iterdir()) == ["xg_away.cbm", "xg_home.cbm", "xg_metadata.json", "xg_oof.parquet"]
+
+
 def test_no_feature_frame_is_said_not_swallowed(monkeypatch, tmp_path):
     monkeypatch.setattr(txg, "DATA_DIR", tmp_path)
     with pytest.raises(txg.XGTrainingUnusable, match="no feature frame"):

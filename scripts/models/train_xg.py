@@ -57,7 +57,12 @@ from features.build import get_ml_feature_columns
 from ml.calibration import _paired, apply_goal_shift, goal_shift_walk_forward, poisson_deviance
 from ml.data import _is_odds_feature, impute_by_name
 from ml.evaluation import MIN_GATE_TEST_MATCHES
-from ml.feature_selection import correlation_pruning, importance_based_selection, unserved_columns
+from ml.feature_selection import (
+    correlation_pruning,
+    importance_based_selection,
+    replay_named_columns,
+    unserved_columns,
+)
 from ml.poisson import poisson_1x2_vec
 from scripts.utils.match_timing import now_utc
 
@@ -179,6 +184,10 @@ def discover_features(df: pd.DataFrame, nan_threshold: float = 0.80) -> list[str
     numeric = [c for c in ml_cols if df[c].dtype in ("float64", "float32", "int64", "int32", "int8", "uint8")]
     pre_match = [c for c in numeric if c not in POST_MATCH_EXACT]
     dropped = set(unserved_columns(pre_match))
+    replayed = sorted(dropped & set(replay_named_columns()))
+    if replayed:
+        log.warning("Not a candidate input, served as one value and trained on another (the served replay): %s",
+                    ", ".join(replayed))
     pre_match = [c for c in pre_match if c not in dropped and not _is_odds_feature(c)]
     blank_share = df[pre_match].isna().mean()
     usable = [c for c in pre_match if blank_share[c] < nan_threshold]
@@ -459,18 +468,28 @@ def evaluate_gate(
 
 
 def release(final: dict[str, Any], metadata: dict[str, Any], oof: pd.DataFrame, model_dir: Path) -> None:
-    """Both regressors, their out-of-fold predictions and their metadata. Each
-    file is written beside its place and renamed into it, the two models last
-    and one after the other: a crash before the renames leaves the old pair."""
+    """Both regressors, their out-of-fold predictions and their metadata.
+
+    Every file is written beside its place first; then the four are renamed
+    into place one after the other, the two models first. A crash before the
+    renames leaves the old set. Until 2026-12-06 the out-of-fold file and the
+    metadata were moved into place BEFORE the models: a crash in between left
+    the old regressors beside the new ones' corrections and beside out-of-fold
+    predictions the next gate would have scored its candidate against, of a
+    model that was never released."""
     model_dir.mkdir(parents=True, exist_ok=True)
-    staged = []
+    staged: list[tuple[Path, Path]] = []
     try:
         for side, name in MODEL_FILES.items():
             tmp = unique_tmp_path(model_dir / name)
-            final["models"][side].save_model(str(tmp), format="cbm")
             staged.append((tmp, model_dir / name))
-        atomic_write_parquet(model_dir / OOF_FILE, oof, index=False)
-        atomic_write_json(model_dir / METADATA_FILE, metadata, indent=2)
+            final["models"][side].save_model(str(tmp), format="cbm")
+        tmp = unique_tmp_path(model_dir / OOF_FILE)
+        staged.append((tmp, model_dir / OOF_FILE))
+        atomic_write_parquet(tmp, oof, index=False)
+        tmp = unique_tmp_path(model_dir / METADATA_FILE)
+        staged.append((tmp, model_dir / METADATA_FILE))
+        atomic_write_json(tmp, metadata, indent=2)
         for tmp, dest in staged:
             os.replace(tmp, dest)
     finally:

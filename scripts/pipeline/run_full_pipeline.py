@@ -336,6 +336,27 @@ def predictions_follow_the_frame(leagues: list = None) -> Dict:
     return out
 
 
+def _frame_behind_its_code(frame: Path) -> str:
+    """Why the training frame must be built again for its CODE, or "".
+
+    The feature modules are a source of the frame like any table. A frame of
+    earlier code is what the served replay and the served-vs-trained check
+    refuse to compare (fixture rows of today's code differ from it wherever
+    the code changed), so both wait for this rebuild. Never in a process that
+    itself loaded the code before the change: it would build the old frame."""
+    try:
+        from features.build import feature_code_on_disk, frame_built_by, runs_the_code_on_disk
+
+        if not runs_the_code_on_disk():
+            return ""
+        built_by = frame_built_by(frame)
+        if built_by != feature_code_on_disk():
+            return f"built by {'earlier feature code' if built_by else 'code nobody signed'}"
+    except Exception as e:  # noqa: BLE001 - the clock rule still rebuilds it within a day
+        log.warning("Could not read which code built the frame: %s", e)
+    return ""
+
+
 def _is_data_stale(filepath: Path, max_age_hours: float) -> bool:
     """Check if a file/directory is older than max_age_hours.
 
@@ -728,8 +749,9 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     # stay fresh — was 72h, dropped to 24h after finding that 3-day stale rolling
     # windows were a measurable accuracy tax on upcoming-match predictions.
     features_path = DATA_DIR / "features" / "features.parquet"
-    if _is_data_stale(features_path, max_age_hours=24.0):
-        print(f"  Auto-rebuilding stale features (>24h old)...")
+    why_rebuild = "more than 24h old" if _is_data_stale(features_path, max_age_hours=24.0) else _frame_behind_its_code(features_path)
+    if why_rebuild:
+        print(f"  Auto-rebuilding the features ({why_rebuild})...")
         try:
             from features.build import build_features
             build_features()
