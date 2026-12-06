@@ -287,8 +287,14 @@ import time as _time
 
 _step_times = {}
 
-def step(num: int, total: int, name: str):
-    """Print step indicator with timing of previous step."""
+def step(num: float, name: str):
+    """Print a step's header and log how long the previous one took.
+
+    ``num`` is the step's NAME, not its position: the docs and the log
+    history say "Step 24" for the betting engine, and steps deleted since
+    (3, 15 to 18, 20, 21, 27, 30) left gaps. The header used to read
+    "[19/31]", a count of steps that no run had.
+    """
     # Log duration of previous step
     if _step_times:
         prev_name, prev_start = _step_times.get("_last", ("", 0))
@@ -299,8 +305,8 @@ def step(num: int, total: int, name: str):
             elif elapsed > 5:
                 log.info(f"Step '{prev_name}' took {elapsed:.1f}s")
     _step_times["_last"] = (name, _time.time())
-    print(f"\n[{num}/{total}] {name}...")
-    log.info(f"Starting step {num}/{total}: {name}")
+    print(f"\n[step {num}] {name}...")
+    log.info(f"Starting step {num}: {name}")
 
 
 def _refresh_upcoming_feature_rows(summary: Dict, leagues: list = None,
@@ -1399,7 +1405,7 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     return report
 
 
-def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
+def _run_parallel_data_collection(quick: bool = False):
     """Run Steps 1-10 using parallel thread groups for faster data collection.
 
     Group A (sequential chain): Steps 1->2->4->5->6 (odds chain)
@@ -1424,11 +1430,11 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
         with _print_lock:
             print(*args, **kwargs)
 
-    def ts_step(num, total, name):
-        """Thread-safe step indicator."""
+    def ts_step(num, name):
+        """Thread-safe step indicator (``num`` is the step's name, see ``step``)."""
         with _print_lock:
-            print(f"\n[{num}/{total}] {name}...")
-            log.info(f"Starting step {num}/{total}: {name}")
+            print(f"\n[step {num}] {name}...")
+            log.info(f"Starting step {num}: {name}")
 
     # Synchronization events
     odds_ready = threading.Event()        # Set after Step 1 (odds fetched)
@@ -1438,7 +1444,7 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
     def group_a():
         t0 = time.time()
         # Step 1: Fetch odds
-        ts_step(1, total_steps, "Fetching Multi-Market Odds")
+        ts_step(1, "Fetching Multi-Market Odds")
         try:
             from scripts.data.odds_fetcher import fetch_and_save_odds, get_usage_summary
             shared["odds"] = fetch_and_save_odds(use_cache=True)
@@ -1453,7 +1459,7 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
         odds = shared["odds"]
 
         # Step 2: Sync matches
-        ts_step(2, total_steps, "Syncing Matches from Odds API")
+        ts_step(2, "Syncing Matches from Odds API")
         try:
             from scripts.data.odds_fetcher import sync_matches_from_odds
             if odds:
@@ -1466,7 +1472,7 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
             log.warning(f"Match sync error: {e}")
 
         # Step 4: Validate per-bookmaker data
-        ts_step(4, total_steps, "Saving Per-Bookmaker Data")
+        ts_step(4, "Saving Per-Bookmaker Data")
         try:
             bm_path = DATA_DIR / "upcoming" / "odds_bookmakers.json"
             if bm_path.exists():
@@ -1488,7 +1494,7 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
             log.warning(f"Per-bookmaker data error: {e}")
 
         # Step 5: Bookmaker analysis
-        ts_step(5, total_steps, "Running Bookmaker Analysis (Sharp/Soft)")
+        ts_step(5, "Running Bookmaker Analysis (Sharp/Soft)")
         try:
             from features.bookmaker_analysis import run_bookmaker_analysis
             ba_results = run_bookmaker_analysis()
@@ -1505,7 +1511,7 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
             log.warning(f"Bookmaker analysis error: {e}")
 
         # Step 6: Track odds movement
-        ts_step(6, total_steps, "Tracking Odds Movement")
+        ts_step(6, "Tracking Odds Movement")
         try:
             from scripts.data.odds_tracker import analyze_movements, save_snapshot
             if odds:
@@ -1539,7 +1545,7 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
     def group_b():
         t0 = time.time()
         # Step 9: Fetch lineups
-        ts_step(9, total_steps, "Fetching Confirmed Lineups")
+        ts_step(9, "Fetching Confirmed Lineups")
         try:
             from scraper.lineup_fetcher import fetch_and_save_lineups
             confirmed = fetch_and_save_lineups()
@@ -1554,7 +1560,7 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
             log.debug(f"Lineup fetch: {e}")
 
         # Step 10: Fetch injuries
-        ts_step(10, total_steps, "Fetching Injury Data")
+        ts_step(10, "Fetching Injury Data")
         try:
             from scraper.injuries import get_current_injuries
             # the day's list: taken here when no run has taken it yet today
@@ -1575,7 +1581,7 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
         odds_analysis_ready.wait(timeout=120)
 
         # Step 7: Cross-market analysis
-        ts_step(7, total_steps, "Running Cross-Market Analysis")
+        ts_step(7, "Running Cross-Market Analysis")
         try:
             from features.cross_market_analysis import run_cross_market_analysis
             cm_results = run_cross_market_analysis()
@@ -1594,7 +1600,7 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
             log.warning(f"Cross-market analysis error: {e}")
 
         # Step 8: Market intelligence
-        ts_step(8, total_steps, "Aggregating Market Intelligence")
+        ts_step(8, "Aggregating Market Intelligence")
         try:
             from features.market_intelligence import run_market_intelligence
             shared["market_intel_results"] = run_market_intelligence()
@@ -1667,10 +1673,9 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
 
     start_time = time.time()
 
-    total_steps = 6 if snapshot_only else 31
     mode_label = "Snapshot-only" if snapshot_only else ("Quick (cached)" if quick else "Full (fresh data)")
 
-    banner(f"FULL BETTING PIPELINE - {total_steps} STEPS")
+    banner("FULL BETTING PIPELINE")
     print(f"\n  Start Time: {now_local().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"  Mode: {mode_label}")
     print(f"  Bankroll: ${bankroll:.2f}")
@@ -1695,9 +1700,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     if not no_parallel and not snapshot_only:
         banner("PARALLEL DATA COLLECTION (Steps 1-10)")
         dc_start = time.time()
-        odds, market_intel_results = _run_parallel_data_collection(
-            quick=quick, total_steps=total_steps,
-        )
+        odds, market_intel_results = _run_parallel_data_collection(quick=quick)
         dc_elapsed = time.time() - dc_start
         print(f"\n  Data collection completed in {dc_elapsed:.1f}s (parallel)")
 
@@ -1710,7 +1713,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             return None
     else:
         # Sequential mode (original behavior, also used for snapshot_only)
-        step(1, total_steps, "Fetching Multi-Market Odds")
+        step(1, "Fetching Multi-Market Odds")
         try:
             from scripts.data.odds_fetcher import fetch_and_save_odds, get_usage_summary
 
@@ -1737,7 +1740,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print("  ABORTING: No odds data — cannot generate bet recommendations")
             return None
 
-        step(2, total_steps, "Syncing Matches from Odds API")
+        step(2, "Syncing Matches from Odds API")
         try:
             from scripts.data.odds_fetcher import sync_matches_from_odds
             if odds:
@@ -1754,7 +1757,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         # Odds API historical endpoint runs weekly (Mondays) to keep CSVs fresh,
         # then import_seriea_odds.py merges any new CSV rows into matches.parquet.
         # The merge is idempotent so safe to run daily even when no new CSV data.
-        step(2.5, total_steps, "Refreshing Historical Odds (CSV → matches.parquet)")
+        step(2.5, "Refreshing Historical Odds (CSV → matches.parquet)")
         try:
             import datetime as _dt
             import subprocess as _sp
@@ -1786,7 +1789,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Historical odds refresh warning: {e}")
             log.warning(f"Historical odds refresh error: {e}")
 
-        step(4, total_steps, "Saving Per-Bookmaker Data")
+        step(4, "Saving Per-Bookmaker Data")
         try:
             bm_path = DATA_DIR / "upcoming" / "odds_bookmakers.json"
             if bm_path.exists():
@@ -1807,7 +1810,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Per-bookmaker data warning: {e}")
             log.warning(f"Per-bookmaker data error: {e}")
 
-        step(5, total_steps, "Running Bookmaker Analysis (Sharp/Soft)")
+        step(5, "Running Bookmaker Analysis (Sharp/Soft)")
         try:
             from features.bookmaker_analysis import run_bookmaker_analysis
             ba_results = run_bookmaker_analysis()
@@ -1823,7 +1826,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Bookmaker analysis warning: {e}")
             log.warning(f"Bookmaker analysis error: {e}")
 
-        step(6, total_steps, "Tracking Odds Movement")
+        step(6, "Tracking Odds Movement")
         try:
             from scripts.data.odds_tracker import analyze_movements, save_snapshot
             if odds:
@@ -1858,7 +1861,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Run 3-4x daily (48h before matchday) for temporal depth")
             return None
 
-        step(7, total_steps, "Running Cross-Market Analysis")
+        step(7, "Running Cross-Market Analysis")
         try:
             from features.cross_market_analysis import run_cross_market_analysis
             cm_results = run_cross_market_analysis()
@@ -1876,7 +1879,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Cross-market analysis warning: {e}")
             log.warning(f"Cross-market analysis error: {e}")
 
-        step(8, total_steps, "Aggregating Market Intelligence")
+        step(8, "Aggregating Market Intelligence")
         try:
             from features.market_intelligence import run_market_intelligence
             market_intel_results = run_market_intelligence()
@@ -1894,7 +1897,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Market intelligence warning: {e}")
             log.warning(f"Market intelligence error: {e}")
 
-        step(9, total_steps, "Fetching Confirmed Lineups")
+        step(9, "Fetching Confirmed Lineups")
         try:
             from scraper.lineup_fetcher import fetch_and_save_lineups
             confirmed = fetch_and_save_lineups()
@@ -1908,7 +1911,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Lineup fetch info: {e}")
             log.debug(f"Lineup fetch: {e}")
 
-        step(10, total_steps, "Fetching Injury Data")
+        step(10, "Fetching Injury Data")
         try:
             from scraper.injuries import get_current_injuries
             # the day's list: taken here when no run has taken it yet today
@@ -1983,7 +1986,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 11: Predictions (the 1X2 model, with every leg beside it)
     # =========================================================================
-    step(11, total_steps, "Generating Ensemble Predictions")
+    step(11, "Generating Ensemble Predictions")
     try:
         from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
 
@@ -2043,7 +2046,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     extra_leagues = [l for l in (leagues or []) if l != "serie_a"]
     if extra_leagues:
-        step(11, total_steps, f"Multi-League Predictions ({', '.join(extra_leagues)})")
+        step(11, f"Multi-League Predictions ({', '.join(extra_leagues)})")
         try:
             from scripts.prediction.predict_league import LEAGUE_DISPLAY_NAMES, run_predictions_for_league
             for league in extra_leagues:
@@ -2062,7 +2065,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 12: Generate Current Standings
     # =========================================================================
-    step(12, total_steps, "Generating Current Standings")
+    step(12, "Generating Current Standings")
     try:
         from scripts.prediction.standings_generator import generate_current_standings
         standings = generate_current_standings()
@@ -2074,7 +2077,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 13: Generate H2H for Upcoming Matches
     # =========================================================================
-    step(13, total_steps, "Generating H2H Records")
+    step(13, "Generating H2H Records")
     try:
         from scripts.prediction.h2h_generator import generate_h2h_for_upcoming
         h2h = generate_h2h_for_upcoming()
@@ -2094,7 +2097,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 14: Extended Markets (Double Chance, Team Totals, etc.)
     # =========================================================================
-    step(14, total_steps, "Generating Extended Markets")
+    step(14, "Generating Extended Markets")
     try:
         from scripts.betting.extended_markets import generate_extended_markets
         ext = generate_extended_markets()
@@ -2129,7 +2132,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 19: the goal rows (goal_predictions.json: the file the O/U gate prices)
     # =========================================================================
-    step(19, total_steps, "Writing the goal rows")
+    step(19, "Writing the goal rows")
     try:
         from scripts.models.over_under_model import (
             generate_over_under_predictions,
@@ -2158,7 +2161,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 22d: Player Prop Odds & Value Scanner
     # =========================================================================
-    step(22, total_steps, "Fetching Player Prop Odds & Scanning for Value")
+    step(22, "Fetching Player Prop Odds & Scanning for Value")
     try:
         from scripts.betting.player_prop_odds import (
             fetch_player_prop_odds,
@@ -2186,7 +2189,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 23: Betting Engine
     # =========================================================================
-    step(23, total_steps, "Running Betting Engine")
+    step(23, "Running Betting Engine")
     try:
         from scripts.betting.betting_unified import generate_betting_slip
 
@@ -2207,7 +2210,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     candidate_only = os.environ.get("BETTING_DRY_RUN_FROM_MORNING", "false").lower() in ("1", "true", "yes")
     step_label = "Generating Bet Candidates (T-30 will commit)" if candidate_only else "Running Advanced Multi-Market Engine"
-    step(24, total_steps, step_label)
+    step(24, step_label)
     try:
         from scripts.betting.betting_unified import (
             BettingConfig,
@@ -2263,7 +2266,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 25: Parlay Generator
     # =========================================================================
-    step(25, total_steps, "Generating Parlay Recommendations")
+    step(25, "Generating Parlay Recommendations")
     try:
         from scripts.betting.parlay_generator import generate_parlay_report
         parlay_report = generate_parlay_report(bankroll=bankroll)
@@ -2286,7 +2289,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 25b: CLV Tracking (Closing Line Value)
     # =========================================================================
-    step(25, total_steps, "CLV Tracking — Recording Placements & Computing CLV")
+    step(25, "CLV Tracking — Recording Placements & Computing CLV")
     try:
         from scripts.betting.clv_tracker import get_clv_summary, record_bet_placement, track_clv_from_slip
         n_recorded = record_bet_placement()
@@ -2308,7 +2311,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 26: AI Reasoning for Bets (GPT-4o-mini)
     # =========================================================================
-    step(26, total_steps, "Generating AI Reasoning (GPT-4o-mini)")
+    step(26, "Generating AI Reasoning (GPT-4o-mini)")
     try:
         from scripts.prediction.ai_reasoning import generate_bet_reasoning
 
@@ -2350,7 +2353,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 28: Fetch Results, Auto-Settle & CLV Tracking
     # =========================================================================
-    step(28, total_steps, "Fetching Results, Auto-Settling & CLV Tracking")
+    step(28, "Fetching Results, Auto-Settling & CLV Tracking")
     try:
         from scripts.data.results_fetcher import fetch_and_settle, get_roi_summary
 
@@ -2416,7 +2419,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # proposed new blend weights and multipliers for the typed factor lifts,
     # could never deploy either (advisory since September), and the blend and
     # the lifts it tuned are gone. A leg's share is the component ledger's.
-    step(29, total_steps, "Feedback Analysis")
+    step(29, "Feedback Analysis")
     try:
         from scripts.analysis.feedback_analyzer import run_feedback_analysis
 
@@ -2442,7 +2445,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 29b: Learning Loop (Parallel Analysis Agents)
     # =========================================================================
-    step(29, total_steps, "Learning Loop (Prediction Audit + Drift + ROI)")
+    step(29, "Learning Loop (Prediction Audit + Drift + ROI)")
     try:
         from scripts.pipeline.learning_loop import run_learning_loop
         ll_result = run_learning_loop()
@@ -2461,7 +2464,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # Step 31 (optional): Model Challenger
     # =========================================================================
     if run_challenger:
-        step(31, total_steps, "Model Challenger (Retrain + Validate + Swap)")
+        step(31, "Model Challenger (Retrain + Validate + Swap)")
         try:
             from scripts.models.model_challenger import run_model_challenger
             ch_result = run_model_challenger()
