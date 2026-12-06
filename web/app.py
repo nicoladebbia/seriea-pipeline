@@ -3879,8 +3879,6 @@ def api_betting():
         # NEW: match-centric unified data
         "matches": matches,
         "best_bets": best_bets,
-        # Placed bets from journal
-        "placed_bets": _get_placed_bets(),
         # Markets: the engine's own config and the promotion state's verdict
         "market_rules": _market_rules_view(),
         # Risk management state
@@ -3939,40 +3937,6 @@ def _market_rules_view(state: dict | None = None) -> dict:
                 "money": "real" if real else "paper", "evidence": why,
             }
     return out
-
-
-def _get_placed_bets():
-    """Load placed bets from bet journal (pending = actively placed).
-
-    Excludes cancelled/duplicate bets. Includes pipeline_status tag
-    so the UI can distinguish current vs stale (old pipeline) bets.
-    """
-    journal = _load_json(BETTING_DIR / "bet_journal.json", {})
-    bets_dict = journal.get("bets", {})
-    if not isinstance(bets_dict, dict):
-        return []
-    placed = []
-    for bet_id, bet in bets_dict.items():
-        if not isinstance(bet, dict):
-            continue
-        if bet.get("status") not in ("pending", "settled"):
-            continue
-        placed.append({
-            "bet_id": bet_id,
-            "match": bet.get("match", ""),
-            "market": bet.get("market", ""),
-            "selection": bet.get("selection", ""),
-            "odds": bet.get("odds"),
-            "stake": bet.get("stake"),
-            "status": bet.get("status", "pending"),
-            "date": bet.get("date", ""),
-            "edge_pct": bet.get("edge_pct"),
-            "confidence": bet.get("confidence", ""),
-            "profit": bet.get("profit"),
-            "result_score": bet.get("result_score"),
-            "pipeline_status": bet.get("pipeline_status", "unknown"),
-        })
-    return placed
 
 
 # ---------------------------------------------------------------------------

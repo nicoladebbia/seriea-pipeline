@@ -787,3 +787,23 @@ def test_the_odds_age_on_the_system_page_is_the_validators_rule(tmp_path, monkey
     assert dv.odds_file_age(now=now)["fresh"] is False          # a paid feed is aged by the clock
     odds.unlink()
     assert dv.odds_file_age(now=now) is None
+
+
+def test_the_betting_page_keeps_no_second_list_of_the_open_bets():
+    """/open-bets is the list of what is on: every pending row of the journal
+    with the arithmetic that put it there. The betting page had a "My Bets"
+    tab of its own over the same rows (`placed_bets` in the payload). It split
+    them into "current" and "old pipeline" on a tag no writer has written
+    since the rebuild (`pipeline_status: stale`: 126 rows of the journal, all
+    settled long ago), counted a chat placement or a promoted pick as neither,
+    and graded WON / LOST on a status ("settled") the journal never had."""
+    from pathlib import Path
+
+    page = (Path(W.__file__).parent / "templates" / "betting.html").read_text()
+    for gone in ("renderMyBets", "placedBets", "placed_bets", "toggleView", "my-bets"):
+        assert gone not in page, gone
+    assert "location.href='/open-bets'" in page, "the Open Bets card no longer opens the list"
+    source = Path(W.__file__).read_text()
+    assert '"placed_bets"' not in source and "_get_placed_bets" not in source
+    assert "open_bets" in {rule.endpoint for rule in W.app.url_map.iter_rules()} or any(
+        rule.rule == "/open-bets" for rule in W.app.url_map.iter_rules())

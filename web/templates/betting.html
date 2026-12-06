@@ -334,15 +334,6 @@
   <!-- All Matches Grid -->
   <div id="matches-grid" style="display:none"></div>
 
-  <!-- View Toggle -->
-  <div id="view-toggle" class="vb-flex" style="display:none;gap:var(--space-2);margin-bottom:var(--space-4);">
-    <button id="btn-all-bets" onclick="toggleView('all')" class="btn btn--accent btn--sm">All Matches</button>
-    <button id="btn-my-bets" onclick="toggleView('mine')" class="btn btn--secondary btn--sm">My Bets <span id="my-bets-count" style="color:var(--green);margin-left:4px;"></span></button>
-  </div>
-
-  <!-- Section 2: Placed Bets (collapsible) -->
-  <div id="my-bets-section" style="display:none;margin-bottom:var(--space-6);"></div>
-
   <!-- Anchor: "Filtered Out" and "Market Rules" are inserted after this element -->
   <div id="slate-end" style="display:none;"></div>
 
@@ -377,8 +368,6 @@ let activeTab = {};
 let refreshPollInterval = null;
 let sortedMatchKeys = [];
 let _allSortedMatchKeys = [];
-let placedBets = [];
-let currentView = 'all';
 let _vbLeagueFilter = 'all';
 const _BET_EPL_TEAMS = new Set(['Arsenal','Aston Villa','Bournemouth','Brentford','Brighton','Chelsea','Crystal Palace','Everton','Fulham','Ipswich','Leicester','Liverpool','Man City','Man United','Newcastle',"Nott'ham Forest",'Southampton','Tottenham','West Ham','Wolves','Leeds','Burnley','Luton','Sheffield Utd','Sunderland','Nottingham Forest']);
 function _detectBetLeague(m) {
@@ -1973,97 +1962,6 @@ function getBetTrackingStatus(mk, bet) {
 }
 
 // ============================================================
-// MY BETS VIEW
-// ============================================================
-function toggleView(view) {
-  currentView = view;
-  const btnAll = document.getElementById('btn-all-bets');
-  const btnMine = document.getElementById('btn-my-bets');
-  const mySection = document.getElementById('my-bets-section');
-  const allSections = ['stats-bar', 'best-bets', 'matches-grid'];
-
-  if (view === 'mine') {
-    btnMine.className = 'btn btn--accent btn--sm';
-    btnAll.className = 'btn btn--secondary btn--sm';
-    allSections.forEach(id => { const el = document.getElementById(id); if (el) el.style.display = 'none'; });
-    renderMyBets();
-    mySection.style.display = '';
-  } else {
-    btnAll.className = 'btn btn--accent btn--sm';
-    btnMine.className = 'btn btn--secondary btn--sm';
-    mySection.style.display = 'none';
-    allSections.forEach(id => { const el = document.getElementById(id); if (el) el.style.display = ''; });
-  }
-}
-
-function renderMyBets() {
-  const container = document.getElementById('my-bets-section');
-  if (!placedBets.length) {
-    container.innerHTML = `<div style="text-align:center;padding:48px 0;color:var(--text-tertiary);font-size:13px;">No placed bets found</div>`;
-    return;
-  }
-
-  const byMatch = {};
-  for (const b of placedBets) { const mk = b.match || 'Unknown'; if (!byMatch[mk]) byMatch[mk] = []; byMatch[mk].push(b); }
-
-  let html = '<div class="vb-space-y">';
-  const totalStake = placedBets.reduce((s, b) => s + (b.stake || 0), 0);
-  const pending = placedBets.filter(b => b.status === 'pending');
-  const currentBets = placedBets.filter(b => b.pipeline_status === 'current');
-  const staleBets = placedBets.filter(b => b.pipeline_status === 'stale');
-  const currentStake = currentBets.reduce((s, b) => s + (b.stake || 0), 0);
-  const staleStake = staleBets.reduce((s, b) => s + (b.stake || 0), 0);
-  html += `<div class="vb-section" style="border-left:3px solid var(--green);">
-    <div style="padding:var(--space-4);">
-      <div class="vb-flex-between" style="margin-bottom:var(--space-2);">
-        <span style="font-size:14px;font-weight:700;color:var(--green);">My Active Bets</span>
-        <span style="font-size:12px;color:var(--text-tertiary);">${placedBets.length} bets | ${pending.length} pending</span>
-      </div>
-      <div class="vb-flex" style="gap:var(--space-6);font-size:12px;">
-        <span style="color:var(--text-tertiary);">Total Staked: <span style="color:var(--text-primary);font-weight:600;">\u20AC${totalStake.toFixed(2)}</span></span>
-        <span style="color:var(--green);">${currentBets.length} current (\u20AC${currentStake.toFixed(0)})</span>
-        ${staleBets.length ? `<span style="color:var(--amber);">${staleBets.length} old pipeline (\u20AC${staleStake.toFixed(0)})</span>` : ''}
-      </div>
-    </div>
-  </div>`;
-
-  for (const [mk, bets] of Object.entries(byMatch).sort((a, b) => (a[1][0].date || '').localeCompare(b[1][0].date || ''))) {
-    const m = allMatches[mk] || {};
-    html += `<div class="vb-section">
-      <div style="padding:var(--space-4);">
-        <div class="vb-flex-between" style="margin-bottom:var(--space-3);">
-          <div>
-            <span style="font-size:14px;font-weight:700;color:var(--text-primary);">${mk}</span>
-            <span style="font-size:12px;color:var(--text-tertiary);margin-left:var(--space-2);">${bets[0].date || m.date || ''}</span>
-          </div>
-          ${m.predicted_outcome ? `<span class="vb-badge" style="color:${m.predicted_outcome === 'HOME' ? 'var(--green)' : m.predicted_outcome === 'AWAY' ? 'var(--red)' : 'var(--amber)'};background:${m.predicted_outcome === 'HOME' ? 'var(--green-muted)' : m.predicted_outcome === 'AWAY' ? 'var(--red-muted)' : 'var(--amber-muted)'};">${m.predicted_outcome}</span>` : ''}
-        </div>
-        <div class="vb-space-y">`;
-    for (const b of bets) {
-      const statusColor = b.status === 'settled' ? (b.profit > 0 ? 'var(--green)' : 'var(--red)') : 'var(--amber)';
-      const statusText = b.status === 'settled' ? (b.profit > 0 ? 'WON' : 'LOST') : 'PENDING';
-      const isStale = b.pipeline_status === 'stale';
-      html += `<div class="vb-inner-card vb-flex-between" style="${isStale ? 'border-color:rgba(251,191,36,0.2);' : ''}">
-        <div class="vb-flex" style="gap:var(--space-3);">
-          <span class="vb-badge" style="background:var(--accent-muted);color:var(--accent);">${MARKET_LABELS[b.market] || b.market || '1X2'}</span>
-          <span style="font-size:14px;color:var(--text-primary);font-weight:500;">${b.selection || ''}</span>
-          ${isStale ? '<span style="font-size:9px;color:var(--amber);background:var(--amber-muted);padding:1px 4px;border-radius:3px;">old</span>' : ''}
-        </div>
-        <div class="vb-flex" style="gap:var(--space-4);font-size:12px;">
-          <span style="color:var(--text-tertiary);">\u20AC${(b.stake || 0).toFixed(0)}</span>
-          <span class="vb-mono" style="color:var(--text-primary);font-weight:700;">@${(b.odds || 0).toFixed(2)}</span>
-          ${b.edge_pct ? `<span style="color:var(--green);">${b.edge_pct.toFixed(1)}% edge</span>` : ''}
-          <span style="font-weight:600;color:${statusColor};">${statusText}</span>
-        </div>
-      </div>`;
-    }
-    html += `</div></div></div>`;
-  }
-  html += '</div>';
-  container.innerHTML = html;
-}
-
-// ============================================================
 // LOAD
 // ============================================================
 async function loadBetting() {
@@ -2076,7 +1974,6 @@ async function loadBetting() {
 
     allMatches = data.matches || {};
     bestBets = data.best_bets || [];
-    placedBets = data.placed_bets || [];
     playerPropVBets = data.player_prop_value_bets || [];
     rejectedBets = data.rejected_bets || [];
     window._rejectedBets = data.rejected_bets || [];
@@ -2109,9 +2006,6 @@ async function loadBetting() {
       updateNavClock();
       setInterval(updateNavClock, 1000);
     }
-
-    document.getElementById('view-toggle').style.display = '';
-    if (placedBets.length) document.getElementById('my-bets-count').textContent = `(${placedBets.length})`;
 
     renderRiskState(riskState);
     renderStatsBar(data.bankroll, data.summary || {});
