@@ -4,7 +4,7 @@
 Implements:
 - Confidence filtering (reject low-quality predictions)
 - Betting strategy profiles (selectable weight configurations)
-- The draw detector's adjustment (no other shift: see CalibrationPipeline)
+- The pick and its confidence class (no shift of any kind: see CalibrationPipeline)
 """
 
 import json
@@ -188,19 +188,6 @@ class CalibrationPipeline:
     def __init__(self, strategy: str = "default"):
         self.predictor_calibrator = PredictionCalibrator(strategy)
 
-        # Lazy import draw detector to avoid circular imports
-        self._draw_detector = None
-
-    @property
-    def draw_detector(self):
-        if self._draw_detector is None:
-            try:
-                from features.draw_detection import get_draw_detector
-                self._draw_detector = get_draw_detector()
-            except ImportError:
-                log.warning("Draw detector not available")
-        return self._draw_detector
-
     def calibrate_prediction(
         self,
         home_team: str,
@@ -208,64 +195,47 @@ class CalibrationPipeline:
         raw_probs: Dict[str, float],
         features: Dict = None,
     ) -> Dict:
-        """Apply full calibration pipeline to a prediction.
+        """The pick and its confidence class. The probabilities come back as given.
 
-        Pipeline:
-        1. Draw detection adjustment (the draw detector, a model with its own gate)
-        2. Confidence classification
+        ``home_team`` / ``away_team`` / ``features`` are kept for the callers;
+        nothing here reads them any more.
         """
-        # No bias correction here. Until 2026-12-05 two sat in this place: a
-        # table of typed home/away scaling factors (already off), and a "live
-        # bias" read from the dashboard's fair-odds ledger that took 5 points off
-        # every home win: 126 settled rows, 60 of them Premier League, the whole
-        # home bias from May (-17pp on 40 rows; Serie A rows -0.7pp), fitted on
-        # the models replaced that day. Walk-forward on its own ledger it made
-        # the log-loss worse (+0.0054, z +0.2). A bias is the trainer's to fix,
-        # in the model and through its gate.
-        calibrated = raw_probs.copy()
-
-        # Draw detection adjustment
-        draw_analysis = None
-        if self.draw_detector:
-            calibrated, draw_analysis = self.draw_detector.adjust_ensemble_probs(
-                home_team, away_team, calibrated, features
-            )
-
-        prob_H = calibrated["prob_H"]
-        prob_D = calibrated["prob_D"]
-        prob_A = calibrated["prob_A"]
+        # Nothing is moved here. Until 2026-12-05 three things were:
+        # (1) a table of typed home/away scaling factors (already off);
+        # (2) a "live bias" read from the dashboard's fair-odds ledger that took
+        #     5 points off every home win: 126 settled rows, 60 of them Premier
+        #     League, the whole home bias from May, fitted on models since
+        #     replaced; walk-forward on its own ledger it made the log-loss
+        #     worse (+0.0054, z +0.2);
+        # (3) a typed score of "draw indicators" (derby 0.15, tight Elo 0.15,
+        #     head-to-head draws 0.20 ...) that added up to 15 points to the
+        #     draw when it crossed 0.35 on four indicators. Its thresholds were
+        #     chosen on the two seasons they were then scored on and its team
+        #     draw rates were taken over all history, later matches included.
+        #     Even so, on the 1X2 model's own 1,274 walk-forward matches it was
+        #     -0.0019 log-loss, z -1.8: short of the 2.5 everything else that
+        #     moves a served number must clear.
+        # A bias or a draw signal is the trainer's: in the model's frame and
+        # through its gate.
+        prob_H = raw_probs["prob_H"]
+        prob_D = raw_probs["prob_D"]
+        prob_A = raw_probs["prob_A"]
 
         # Determine prediction by highest probability (no threshold overrides).
         # The old logic had an asymmetric elif chain that systematically
         # suppressed DRAW predictions: AWAY only needed >=, DRAW needed strict >,
         # and HOME needed to beat a dynamic threshold. Now all outcomes compete
-        # equally on pure probability.
+        # equally on pure probability. (A draw-candidate PICK override that
+        # flipped the pick to DRAW within 3pp of the leader was deleted
+        # 2026-09-07: 5 flips in four seasons, 2 right, where the argmax was
+        # also right on 2. Do not add a pick-level rule without a pick-level
+        # measurement.)
         if prob_H >= prob_D and prob_H >= prob_A:
             predicted = "HOME"
         elif prob_A >= prob_D:
             predicted = "AWAY"
         else:
             predicted = "DRAW"
-
-        # The draw-candidate PICK override was deleted 2026-09-07, after being
-        # measured for the first time. It flipped the pick to DRAW whenever the
-        # detector fired and draw sat within 3pp of the leader. No pick-level
-        # measurement ever backed it: the cross-validation cited in
-        # draw_detection.py (avg LL 0.9471->0.9452) scores adjust_ensemble_probs
-        # by LOG-LOSS, which is blind to a pick flip.
-        #
-        # Replay on 1,520 held-out walk-forward rows (data/models/serie_a/
-        # cv_predictions.parquet, 2022-23..2025-26): the detector fires on 56,
-        # but the probability boost in Step 3 ALREADY makes DRAW the argmax on
-        # 51 of them. The override changed the pick on 5 matches in four seasons
-        # and went 2/5, where plain argmax also went 2/5 — net zero, and overall
-        # accuracy identical at 56.513% either way. It also reintroduced exactly
-        # the asymmetry the comment above records removing, and it is what made
-        # archived rows self-contradictory (fixed in c900a7b).
-        #
-        # The VALIDATED half — the prob_D boost in adjust_ensemble_probs — is
-        # untouched and still does all the work. Do not re-add a pick-level
-        # override without a pick-level measurement.
 
         # The confidence IS the picked outcome's probability, never the
         # leader's. With the override gone these are the same number on every
@@ -295,9 +265,6 @@ class CalibrationPipeline:
             "recommendation": classified["recommendation"],
             "suggested_bet_size": classified["suggested_bet_size"],
         })
-
-        if draw_analysis:
-            result["draw_analysis"] = draw_analysis
 
         return result
 
@@ -351,5 +318,3 @@ if __name__ == "__main__":
     print(f"Prediction: {result['predicted_outcome']}")
     print(f"Confidence: {result['confidence']:.1%} ({result['confidence_class']})")
     print(f"Recommendation: {result['recommendation']}")
-    if result.get("draw_analysis"):
-        print(f"Draw score: {result['draw_analysis']['draw_score']:.2f}")

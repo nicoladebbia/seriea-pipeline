@@ -154,22 +154,3 @@ def test_the_fallback_row_does_not_carry_the_previous_managers_tenure():
     ])
     fb._build_team_cache()
     assert fb.team_features["Sassuolo_away"] == {"team": "Sassuolo", "elo": 1480.0}
-
-
-def test_the_draw_blend_costs_weight_on_a_fallback_row():
-    """Every other model leg is halved on a row built from the team cache; the
-    draw detector was blended at full weight on the same approximation."""
-    from scripts.prediction.ensemble_prediction_engine import ML_CACHE_FALLBACK_SCALE, DrawDetector
-
-    detector = DrawDetector.__new__(DrawDetector)
-    detector.BLEND_ALPHA = 0.32
-    detector.predict_draw_prob = lambda features, held_blank=frozenset(): 0.50
-    before = {"prob_H": 0.50, "prob_D": 0.20, "prob_A": 0.30}
-
-    full = detector.blend_draw_prob(before, pd.DataFrame([{}]))
-    half = detector.blend_draw_prob(before, pd.DataFrame([{}]), weight_scale=ML_CACHE_FALLBACK_SCALE)
-    assert full["prob_D"] == pytest.approx(0.20 + 0.32 * 0.30)
-    assert half["prob_D"] == pytest.approx(0.20 + 0.16 * 0.30)
-    for probs in (full, half):
-        assert sum(probs.values()) == pytest.approx(1.0)
-        assert probs["prob_H"] / probs["prob_A"] == pytest.approx(0.50 / 0.30)   # H and A keep their ratio

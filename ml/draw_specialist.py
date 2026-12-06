@@ -122,43 +122,6 @@ def compute_draw_specific_features(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def draw_detector_features(X: pd.DataFrame) -> pd.DataFrame:
-    """The draw detector's own inputs, derived from columns the frame already has.
-
-    One definition for training (``retrain_draw_detector``) and serving
-    (``ensemble_prediction_engine.DrawDetector``): until 2026-12 each had its
-    own copy, the serving copy read a missing value as NaN where the trainer
-    read the default, and both derived three inputs from bookmaker prices that
-    a served fixture does not carry. No price is read here.
-    """
-    X = X.copy()
-
-    def col(name: str, default: float) -> pd.Series:
-        if name not in X.columns:
-            return pd.Series(default, index=X.index, dtype="float64")
-        return pd.to_numeric(X[name], errors="coerce").fillna(default).astype("float64")
-
-    elo = col("elo_diff", 0.0)
-    X["abs_elo_diff"] = elo.abs()
-    X["elo_close"] = (elo.abs() < 50).astype(float)
-
-    X["form_diff_abs"] = (col("home_roll_5_points", 0.0) - col("away_roll_5_points", 0.0)).abs()
-
-    home_scored, away_scored = col("home_roll_5_goals_scored", 1.3), col("away_roll_5_goals_scored", 1.1)
-    home_conceded, away_conceded = col("home_roll_5_goals_conceded", 1.1), col("away_roll_5_goals_conceded", 1.3)
-    X["total_goals_form"] = home_scored + away_scored + home_conceded + away_conceded
-    X["goals_form_diff"] = home_scored - away_scored
-
-    X["defense_parity"] = 1.0 / (1.0 + (col("home_defense_strength", 1.0) - col("away_defense_strength", 1.0)).abs())
-    strongest_attack = pd.concat([col("home_attack_strength", 1.0), col("away_attack_strength", 1.0)], axis=1).max(axis=1)
-    X["attack_weakness"] = (1.0 - strongest_attack).clip(lower=0)
-
-    home_draws, away_draws = col("home_draw_tendency_10", 0.28), col("away_draw_tendency_10", 0.28)
-    X["combined_draw_tendency"] = (home_draws + away_draws) / 2.0
-    X["draw_tendency_product"] = home_draws * away_draws
-    return X
-
-
 class DrawSpecialist:
     """Binary classifier specialized for predicting draws."""
 

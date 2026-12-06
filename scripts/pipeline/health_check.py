@@ -229,7 +229,6 @@ def _active_models() -> Dict[str, Path]:
         "catboost_no_odds": universal_dir / "catboost_no_odds.cbm",
         "xg_home": universal_dir / "xg_home.cbm",
         "xg_away": universal_dir / "xg_away.cbm",
-        "draw_detector": universal_dir / "draw_detector.cbm",
     }
 
 
@@ -1804,7 +1803,6 @@ def _measure_engine_row_parity() -> Dict:
 
     from features.build import get_ml_feature_columns
     from ml import data as mld
-    from ml.draw_specialist import draw_detector_features
     from scripts.prediction import ensemble_prediction_engine as eng
     from scripts.utils.json_utils import load_json_safe
 
@@ -1819,14 +1817,13 @@ def _measure_engine_row_parity() -> Dict:
     if not builder.load_historical():
         raise RuntimeError("the engine could not load the feature frame")
     form = load_json_safe(DATA_DIR / "upcoming" / "current_form.json") or None
-    rows, held_blank = [], []
+    rows = []
     for fixture in served.itertuples():
         row = builder.build_match_features(fixture.home_team, fixture.away_team, form_data=form,
                                            match_date=fixture.match_date)
         if row is None or builder.last_feature_source != "pipeline":
             raise RuntimeError(f"{fixture.home_team} v {fixture.away_team} was not served from its pipeline row")
         rows.append(row)
-        held_blank.append(builder.last_held_blank)
 
     fed: Dict[str, Tuple[list, list]] = {}       # model -> (its inputs, the matrix it is fed per fixture)
     over_under = eng.OverUnderPredictor()
@@ -1840,10 +1837,6 @@ def _measure_engine_row_parity() -> Dict:
     xg = eng.XGPredictor()
     if xg.load_models():
         fed["xg"] = (list(xg.feature_names), [xg._prepare_features(r) for r in rows])
-    draw = eng.DrawDetector()
-    if draw.load_model():
-        fed["draw_detector"] = (list(draw.feature_names),
-                                [draw._prepare_features(r, b) for r, b in zip(rows, held_blank, strict=True)])
 
     def tail(df: "pd.DataFrame", names: list) -> "pd.DataFrame":
         return df.tail(n).reset_index(drop=True).reindex(columns=names)
@@ -1856,8 +1849,6 @@ def _measure_engine_row_parity() -> Dict:
         if name == "xg":
             present = [c for c in names if c in both.columns]
             trained[name] = tail(mld.impute_by_name(both, present), names).fillna(0)
-        elif name == "draw_detector":
-            trained[name] = tail(draw_detector_features(both.tail(n)), names)
         else:
             trained[name] = tail(by_loader, names)
 
@@ -1899,8 +1890,7 @@ def check_engine_row_parity(measure=None) -> Dict:
         return {"status": "OK", "detail": "no fixture rows built yet", "models": {}, "fixtures": 0}
     root = Path(__file__).resolve().parents[2]
     watched = [served, frame, DATA_DIR / "upcoming" / "current_form.json", *_active_models().values(),
-               root / "scripts" / "prediction" / "ensemble_prediction_engine.py", root / "ml" / "data.py",
-               root / "ml" / "draw_specialist.py"]
+               root / "scripts" / "prediction" / "ensemble_prediction_engine.py", root / "ml" / "data.py"]
     stamps = [f"{path}:{path.stat().st_mtime_ns}:{path.stat().st_size}" if path.exists() else f"{path}:absent"
               for path in watched]
     key = hashlib.md5("|".join(stamps).encode()).hexdigest()
@@ -1965,7 +1955,7 @@ def check_club_calendars() -> Dict:
     total congestion including cups) are counted from ESPN's club calendars.
     Until 2026-12-05 only the current season's had ever been fetched, so every
     earlier row said "no cup match": real when served, zero when trained, in
-    the 1X2 model, the draw detector and O/U 1.5. A club whose calendar is not
+    the 1X2 model and O/U 1.5. A club whose calendar is not
     on file is blank now; this says when that is happening, and when a calendar
     has stopped being listed (a cup match played since is then not counted).
     """

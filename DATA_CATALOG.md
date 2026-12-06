@@ -50,8 +50,8 @@
 > played). **A side listed with eleven is left as the feed has it**: in a match stopped and finished another day the first
 > eleven go off and are named coming back on (Fiorentina v Inter, December 2024), and they started. The rebuild changed
 > 38 of the frame's 960 columns, all in the line-up block (`*_es_sq_*`, `*_es_sub_goal_inv_15`, `*_net_squad_delta`); of
-> the live models O/U 1.5 reads one of them (`home_es_sq_age`, 39 cells from 2017-18 on, median change 0.08 years) and the
-> draw detector all of them; 1X2 and O/U 2.5 read none.
+> the live models O/U 1.5 reads one of them (`home_es_sq_age`, 39 cells from 2017-18 on, median change 0.08 years); 1X2
+> and O/U 2.5 read none. (The draw detector, which read all of them, was deleted 2026-12-05.)
 >
 > **xG is our own model** (`data/models/shot_xg/model.json`): ESPN publishes no xG. Fitted on the shot table,
 > leave-one-season-out skill 0.165 vs the base rate; season xG totals reconcile with goals.
@@ -696,7 +696,7 @@ and `health_check.check_lineup_predictions` names it.
 - **⚠ NOT a live model feature yet — GATED OUT of `get_ml_feature_columns`** (`features/build.py`) pending a leak-free held-out backtest with skill > 0 (project cardinal rule). Both pre-conditions for the backtest are now MET: (1) the winter-window LEAK IS FIXED — `compute_net_squad_delta` excludes `window=="winter"` rows (transfer files are now window-tagged for all 10 seasons 2017-2027 via `backfill_transfer_windows.py`, 2026-07-14), so winter signings no longer leak onto August matches; (2) `market_values_2026_2027.parquet` now exists, so live-signing talent weight is real, not the 0.15 floor. Backtest harness: `scripts/analysis/backtest_net_squad_delta.py` → `net_squad_delta_backtest.json`. Until it passes skill > 0, the columns drive ONLY the `/transfers` dashboard.
 - **NOTE — the `jan_*` / `squad_disruption` / `signing_integration` transfer features are NOT in the deployed 126-feature model** (verified against `catboost_no_odds_metadata.json:feature_names` 2026-07-14; only `us_squad_depth` from Understat is). The window-filter + loan-dedup fixes correct the feature VALUES (for the dashboard and the backtest input); they do not change that model.
 
-  ⚠️ **Corrected 2026-08-01 — "never affected live 1X2 predictions" was too strong.** It holds for `catboost_no_odds`, but that is not the only live model. **`draw_detector`** (697 features, `blend_enabled=true`, `blend_alpha=0.32`, blended into the ensemble at `ensemble_prediction_engine.py:2481`) carries all six `home/away_{jan_arrivals,squad_disruption,signing_integration}`, and **`catboost_upcoming_v2`** carries `away_jan_arrivals`. So transfer features DO reach live output, via the draw blend. The CV-ceiling claim is unaffected — that is measured on `catboost_no_odds`.
+  ⚠️ **(History: `draw_detector` was deleted 2026-12-05.) Corrected 2026-08-01 — "never affected live 1X2 predictions" was too strong.** It holds for `catboost_no_odds`, but that is not the only live model. **`draw_detector`** (697 features, `blend_enabled=true`, `blend_alpha=0.32`, blended into the ensemble at `ensemble_prediction_engine.py:2481`) carries all six `home/away_{jan_arrivals,squad_disruption,signing_integration}`, and **`catboost_upcoming_v2`** carries `away_jan_arrivals`. So transfer features DO reach live output, via the draw blend. The CV-ceiling claim is unaffected — that is measured on `catboost_no_odds`.
 
   ⚠️ **`data/models/serie_a/` is NOT the Serie A production model directory.** It is written by `ml.persistence.save_model` and never read: `_league_model_dir()` returns `MODELS_DIR` *root* for Serie A, and `_load_league_model()` only runs for `league != "serie_a"`. Anything measured there describes a trained-but-undeployed model. `premier_league/` **is** read and live.
 
@@ -5811,8 +5811,7 @@ These dirs contain many files (often one per match, day, or experiment). Summari
 - **File count:** 833  
 - **Total size:** 1.6GB  
 - **Extensions:** {'.json': 494, '.pkl': 38, '.cbm': 177, '.md': 5, '.txt': 104, '.bak': 10, '.parquet': 5}  
-- **Newest file:** `data/models/universal/draw_detector_metadata.json` (19.1KB, 2026-04-18)  
-- **Schema:** dict with 8 keys: `['trained_at', 'n_train', 'n_features', 'feature_names', 'blend_alpha', 'ablation_results', 'avg_ll_improvement', 'blend_enabled']`
+- **Live files (2026-12-05):** `catboost_no_odds.cbm` + `catboost_no_odds_metadata.json` (1X2; its `calibration` block is the class bias the engine serves it through, `ml.calibration.served_class_bias`), `xg_home.cbm` / `xg_away.cbm`, `over_under/ou_{1_5,2_5}_catboost_latest.cbm`, `feature_quantiles.json`. `lean_calibrators.pkl` (isotonic curves) is no longer written or read; the draw detector's three files are in `archive/draw_detector_removed_20261205/`.  
 
 ---
 

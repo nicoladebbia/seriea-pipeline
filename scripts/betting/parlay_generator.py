@@ -2308,11 +2308,6 @@ def _draw_quality_boost(leg: dict, predictions_data: dict = None) -> float:
         elif draw_prob >= 0.25:
             bonus += 5
 
-        # Draw analysis from ensemble
-        da = pred.get("draw_analysis", {})
-        if da.get("is_draw_candidate"):
-            bonus += 8
-
         # Evenly matched teams (close Elo)
         comp = pred.get("component_predictions", {})
         # Check if multiple methods agree on draw

@@ -283,9 +283,10 @@ Telegram rendered. Bot commands: `/today /picks /record /bets /bankroll /live /p
   test is the exact-match rate per feature between the served row and the training row
   for the same match, after the match is played. A set of standings-derived training
   features still carry same-matchweek values.
-- **Retrain early-stopping**: the trainer early-stops on a ≥ 200-match season and refuses
-  to save a model with < 20 trees or a flat output, because a 10-match current season once
-  produced a 1-tree draw detector.
+- **Retrain early-stopping**: a trainer early-stops and gates on a ≥ 200-match season
+  (`ml.evaluation.MIN_GATE_TEST_MATCHES`), because a 10-match current season once produced
+  a 1-tree draw detector. That detector was deleted 2026-12-05 (it added nothing to the
+  served 1X2, z +0.2 on 1,274 walk-forward matches); the rule stays for every trainer.
 - **Timestamps**: stored timestamps are meant to be UTC-aware ISO strings and readers
   compare against `datetime.now(timezone.utc)`. Exceptions exist: `prediction_ledger.jsonl`
   timestamps are naive local time. A naive/aware subtraction is caught and returned as −1

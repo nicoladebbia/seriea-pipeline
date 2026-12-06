@@ -96,8 +96,7 @@ def _run_auto(monkeypatch, dry_run, promoted):
         lambda dry_run=False: {"mode": "quick", "promoted": promoted,
                                **({"dry_run": True} if dry_run else {})},
     )
-    for aux in ("retrain_no_odds", "retrain_xg_models", "retrain_draw_detector",
-                "_retrain_ou_classifiers"):
+    for aux in ("retrain_no_odds", "retrain_xg_models", "_retrain_ou_classifiers"):
         monkeypatch.setattr(wr, aux, lambda dry_run=False: {"promoted": False})
     monkeypatch.setattr(wr, "_refresh_predictions", lambda: None)
     monkeypatch.setattr(wr, "_refresh_goal_predictions", lambda: None)
@@ -212,7 +211,6 @@ def _run_auto_with_spies(monkeypatch, *, dry_run=False, ensemble_promoted=False,
 
     monkeypatch.setattr(wr, "retrain_no_odds", _aux("no_odds", no_odds_promoted))
     monkeypatch.setattr(wr, "retrain_xg_models", _aux("xg", False))
-    monkeypatch.setattr(wr, "retrain_draw_detector", _aux("draw_detector", False))
     monkeypatch.setattr(wr, "_retrain_ou_classifiers", _aux("over_under", ou_promoted))
     monkeypatch.setattr(wr, "_refresh_predictions",
                         lambda: (calls.append(("refresh", None)), refresh_ok)[1])
@@ -361,7 +359,7 @@ def _run_forced(monkeypatch, mode, *, dry_run=False, ensemble_promoted=False,
 
     monkeypatch.setattr(wr, "quick_retrain", _ens("quick"))
     monkeypatch.setattr(wr, "full_retrain", _ens("full"))
-    for aux in ("retrain_no_odds", "retrain_xg_models", "retrain_draw_detector"):
+    for aux in ("retrain_no_odds", "retrain_xg_models"):
         monkeypatch.setattr(wr, aux, lambda dry_run=False: {"promoted": False})
     monkeypatch.setattr(
         wr, "_retrain_ou_classifiers",

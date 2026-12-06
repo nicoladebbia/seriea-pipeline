@@ -868,8 +868,7 @@ def build_round_context() -> dict | None:
                     "p_away": bp.get("away"),
                     "xg_home": r.get("home_xg"), "xg_away": r.get("away_xg"),
                     "confidence": r.get("confidence"),
-                    "market": bool((r.get("market_implied") or {}).get("home")),
-                    "draw_score": (r.get("draw_analysis") or {}).get("draw_score")}
+                    "market": bool((r.get("market_implied") or {}).get("home"))}
         out_fx.append({**f, "hub": card,
                        "mine": mine.get(f["home"], []) + mine.get(f["away"], [])})
     payload = {"round": rnd, "generated_at": datetime.now(UTC).isoformat(),

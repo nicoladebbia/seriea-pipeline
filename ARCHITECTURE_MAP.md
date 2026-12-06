@@ -294,7 +294,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `storage/paths.py` — grade A · keep
 - **Does:** Centralized path factory functions for all data artifacts (raw HTML, fixtures, parsed Parquet, ML features, registry). Ensures directory creation on demand.
-- **Talks to:** Imports from: config/settings.py (DATA_DIR, FEATURES_DIR, MODELS_DIR, PARSED_DIR, RAW_FIXTURES_DIR, RAW_HTML_DIR, REGISTRY_PATH). Imported by: cli.py, features/base.py, features/build.py, features/formation_analysis.py, features/lineup_stats.py, features/player_xg_model.py, features/referee.py, ml/ensemble.py, ml/training.py, ml/walk_forward.py, scraper/fixtures.py, scraper/historical.py, scraper/upcoming.py, scripts/analysis/backtest_multimarket.py, scripts/analysis/backtest_net_squad_delta.py, scripts/analysis/backtest_unified.py, scripts/analysis/player_data_audit.py, scripts/analysis/validate_player_backfill.py, scripts/data/build_player_metadata.py, scripts/models/comprehensive_markets.py, scripts/models/retrain_draw_detector.py, scripts/models/retrain_no_odds_catboost.py, scripts/models/train_league.py, scripts/models/train_no_odds.py, scripts/models/train_over_under.py, scripts/pipeline/scheduler.py, scripts/pipeline/weekly_retrain.py.
+- **Talks to:** Imports from: config/settings.py (DATA_DIR, FEATURES_DIR, MODELS_DIR, PARSED_DIR, RAW_FIXTURES_DIR, RAW_HTML_DIR, REGISTRY_PATH). Imported by: cli.py, features/base.py, features/build.py, features/formation_analysis.py, features/lineup_stats.py, features/player_xg_model.py, features/referee.py, ml/ensemble.py, ml/training.py, ml/walk_forward.py, scraper/fixtures.py, scraper/historical.py, scraper/upcoming.py, scripts/analysis/backtest_multimarket.py, scripts/analysis/backtest_net_squad_delta.py, scripts/analysis/backtest_unified.py, scripts/analysis/player_data_audit.py, scripts/analysis/validate_player_backfill.py, scripts/data/build_player_metadata.py, scripts/models/comprehensive_markets.py, scripts/models/retrain_no_odds_catboost.py, scripts/models/train_league.py, scripts/models/train_no_odds.py, scripts/models/train_over_under.py, scripts/pipeline/scheduler.py, scripts/pipeline/weekly_retrain.py.
 - **Quality signals:** Type-hinted function signatures (return Path, str|None league param). Clear docstrings for all public functions. DRY: centralized logic for mkdir operations prevents scattered mkdir calls. 59 LOC, no dead code or unused imports. Critical infrastructure: used by 45+ files. Predictable naming convention (html_*_path, fixtures_*_path, parsed_path, features_path, registry_path).
 
 
@@ -535,11 +535,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imported by: features/build.py. No explicit external imports.
 - **Quality signals:** Post-pivot second-order feature engineering.
 
-#### 🟢 `features/draw_detection.py` — grade B · keep
-- **Does:** Draw outcome detection: models probability of draw using team balance metrics, historical draw rates, and draw indicators.
-- **Talks to:** Imports: config/settings.py. Imported by: features/prediction_calibration.py, scripts/prediction/ensemble_prediction_engine.py. Classes: DrawDetector. Functions: get_draw_detector().
-- **Quality signals:** Specialized draw prediction component; constant DRAW_INDICATORS; used in 2 prediction modules.
-
 #### 🟢 `features/enhanced_momentum.py` — grade B · keep
 - **Does:** Advanced momentum metrics: big win momentum, comeback patterns, late goal trends, pressure response, scoring patterns with time-decay weighting.
 - **Talks to:** Imported by: features/build.py, scripts/prediction/ensemble_prediction_engine.py. Functions: add_momentum_features(), compute_big_win_momentum(), compute_comeback_momentum(), compute_late_goal_trend(), compute_pressure_response(), add_enhanced_momentum_features(), compute_momentum_composite().
@@ -614,9 +609,9 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** Sophisticated player modeling: PlayerXGProfile class with 11+ tracked attributes (player_name, team, position, matches_played, total_xg, total_xa, total_goals, total_assists, recent_matches). xG/90 and xA/90 properties with minute-based normalization. recent_form_xg with exponential decay weights (most recent=weight 5, then 4,3,2,1). Proper handling of edge cases (< 90 min = return career avg; < 3 recent = revert to xg_per_90). Used in 3 importers (lineup_fetcher, backtest, ensemble).
 
 #### 🟢 `features/prediction_calibration.py` — grade A · keep
-- **Does:** The last step of the 1X2 blend: the draw detector's adjustment (a model with its own gate), then the pick (highest probability) and its confidence band, plus the named weight profiles (`BETTING_STRATEGIES`). It applies NO other shift: `LiveBiasCorrector` (5 points off every home win, read from the dashboard's fair-odds ledger) and `HomeAdvantageCalibrator` (typed scaling factors) were deleted 2026-12-05. To change what happens to the blended 1X2 before it is served, edit `CalibrationPipeline.calibrate_prediction`.
-- **Talks to:** Imports: features/draw_detection.py (lazy). Imported by: scripts/prediction/ensemble_prediction_engine.py. Classes: PredictionCalibrator, CalibrationPipeline. Functions: get_calibration_pipeline(), list_strategies(). Constant: BETTING_STRATEGIES.
-- **Quality signals:** `tests/test_prediction_confidence_matches_pick.py` holds the two rules: the confidence is the pick's own probability, and with no draw detector what goes in comes out.
+- **Does:** The last step of the 1X2 blend: the pick (highest probability) and its confidence band, plus the named weight profiles (`BETTING_STRATEGIES`). It moves NO probability: the typed draw-indicator boost (`features/draw_detection.py`) and the binary draw model's blend were deleted 2026-12-05 after being scored on the 1X2 model's walk-forward (z -1.8 / +0.2), and `LiveBiasCorrector` (5 points off every home win, read from the dashboard's fair-odds ledger) and `HomeAdvantageCalibrator` (typed scaling factors) were deleted 2026-12-05. To change what happens to the blended 1X2 before it is served, edit `CalibrationPipeline.calibrate_prediction`.
+- **Talks to:** Imported by: scripts/prediction/ensemble_prediction_engine.py. Classes: PredictionCalibrator, CalibrationPipeline. Functions: get_calibration_pipeline(), list_strategies(). Constant: BETTING_STRATEGIES.
+- **Quality signals:** `tests/test_prediction_confidence_matches_pick.py` holds the two rules: the confidence is the pick's own probability, and what goes in comes out (no draw adjustment, no bias).
 
 #### 🟢 `features/referee.py` — grade B · keep
 - **Does:** Referee performance features: card distributions by referee, home bias indicators, VAR decision impact.
@@ -959,7 +954,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** Large, feature-rich module (~1000 LOC) with: rate limiting (_RateLimiter), conversation persistence (ConversationManager), typing indicators (_TypingKeepAlive), photo analysis, Claude API integration with tool-use, command routing (_handle_*), keyboard/inline buttons, HTML markdown conversion. Comprehensive error handling and signal handling.
 
 #### 🟢 `scripts/pipeline/weekly_retrain.py` — grade A · keep
-- **Does:** Automated model retraining triggered by matchweek completion: auto-detects quick vs full Optuna retrain mode, archives old models, compares performance, and promotes new models on validation. The ensemble decision gates ONLY the ensemble: the auxiliary models (`catboost_no_odds`, xG, draw detector, and the O/U classifiers behind the only enabled betting markets) each carry their own gate and retrain on every run via `_retrain_auxiliary_models`; `_refresh_after_retrain` then re-runs predictions once, after every step, if anything was promoted — predictions.json via the engine, then goal_predictions.json via `over_under_model.refresh_from_predictions` (the file the O/U scanner prices, otherwise written only by pipeline Step 19) (since 2026-09-05 — before that the O/U retrain and the refresh sat inside the ensemble's promote branch).
+- **Does:** Automated model retraining triggered by matchweek completion: auto-detects quick vs full Optuna retrain mode, archives old models, compares performance, and promotes new models on validation. The ensemble decision gates ONLY the ensemble: the auxiliary models (`catboost_no_odds`, xG, and the O/U classifiers behind the only enabled betting markets) each carry their own gate and retrain on every run via `_retrain_auxiliary_models`; `_refresh_after_retrain` then re-runs predictions once, after every step, if anything was promoted — predictions.json via the engine, then goal_predictions.json via `over_under_model.refresh_from_predictions` (the file the O/U scanner prices, otherwise written only by pipeline Step 19) (since 2026-09-05 — before that the O/U retrain and the refresh sat inside the ensemble's promote branch).
 - **Talks to:** Imported by: cli.py. Imports: config/leagues.py, config/settings.py, features/build.py, ml/{data,ensemble,training}.py, scripts/models/train_over_under.py, scripts/pipeline/notify.py, storage/paths.py. Entry point for model lifecycle management.
 - **Quality signals:** ~400 LOC with sophisticated retraining workflow: matchweek detection (MATCHES_PER_MATCHWEEK=10), quick (~15-20 min) vs full (~2-3 hours) modes, walk-forward CV validation, model archiving, performance comparison, dry-run support, metrics history tracking (METRICS_HISTORY JSONL), safety checks. Good documentation of modes and safety.
 
@@ -1028,12 +1023,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imported by: (none). Imports: config.leagues, config.settings, features.build.
 - **Quality signals:** Zero importers, dead_candidate.
 - **Verdict reason:** Abandoned experiment.
-
-#### ⚫ `scripts/models/retrain_draw_detector.py` — grade F · **delete**
-- **Does:** Retrain a dedicated draw/push detector model.
-- **Talks to:** Imported by: (none). Imports: config.settings, features.build, storage.paths.
-- **Quality signals:** Zero importers, dead_candidate.
-- **Verdict reason:** Abandoned retraining script.
 
 #### 🔧 `scripts/models/retrain_no_odds_catboost.py` — grade A · keep
 - **Does:** Retrains the catboost_no_odds model with exact 35-feature set from deployment metadata, validates against rejection gates, supports walk-forward variants, seed-based robustness, and isotonic calibration.
@@ -1137,7 +1126,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/prediction/ensemble_prediction_engine.py` — grade A · keep
 - **Does:** Combines three prediction methods (factor-based 40%, xG-based 40%, ML classifier 20%) to generate ensemble predictions with calibration pipeline.
-- **Talks to:** imports: config/leagues.py, config/settings.py, feature modules (draw_detection, enhanced_momentum, formation_analysis, market_intelligence, player_xg_model, prediction_calibration, sentiment_analysis, venue), ml/correction_layer.py, ml/ensemble.py, models/deep_learning.py, scraper/injuries.py, scripts/prediction/current_form_calculator.py, predict_unified.py, referee_integration.py, weather_integration.py. Imported by: 9 modules including calibration_analysis.py, ml_market_predictions.py, model_challenger.py, weight_optimizer.py, run_full_pipeline.py, weekly_retrain.py, predict_league.py, predict_unified.py, test_ensemble_predictions.py
+- **Talks to:** imports: config/leagues.py, config/settings.py, feature modules (enhanced_momentum, formation_analysis, market_intelligence, player_xg_model, prediction_calibration, sentiment_analysis, venue), ml/correction_layer.py, ml/ensemble.py, models/deep_learning.py, scraper/injuries.py, scripts/prediction/current_form_calculator.py, predict_unified.py, referee_integration.py, weather_integration.py. Imported by: 9 modules including calibration_analysis.py, ml_market_predictions.py, model_challenger.py, weight_optimizer.py, run_full_pipeline.py, weekly_retrain.py, predict_league.py, predict_unified.py, test_ensemble_predictions.py
 - **Quality signals:** 100+ lines with 8 major classes: DrawDetector, XGPredictor, MLClassifier, PlayerXGPredictor, FeatureBuilder, OverUnderPredictor, EnsemblePredictor, _NumpySafeEncoder. Type hints throughout. Graceful degradation with try-except blocks for optional features (FORMATION_AVAILABLE, DEEP_LEARNING_AVAILABLE, CALIBRATION_AVAILABLE). Ensemble weights tuned and configurable. This is the core ensemble engine.
 
 #### 🟢 `scripts/prediction/generate_epl_supplementary.py` — grade B · keep

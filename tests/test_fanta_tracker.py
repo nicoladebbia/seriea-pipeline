@@ -3045,8 +3045,7 @@ def test_round_context_joins_hub_cards_and_my_exposure(monkeypatch, tmp_path):
         {"league": "serie_a", "home_team": "Genoa", "away_team": "Como",
          "betting_probabilities": {"home": 0.12, "draw": 0.30, "away": 0.58},
          "home_xg": 0.9, "away_xg": 1.8, "confidence": 0.58,
-         "market_implied": {"home": 0.17},
-         "draw_analysis": {"draw_score": 0.26}},
+         "market_implied": {"home": 0.17}},
         {"league": "premier_league", "home_team": "Inter",   # foreign league:
          "away_team": "Napoli",                              # must be ignored
          "betting_probabilities": {"home": 0.9, "draw": 0.05, "away": 0.05}},

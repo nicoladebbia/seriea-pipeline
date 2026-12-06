@@ -98,9 +98,8 @@ try:
 except (ImportError, ValueError):
     DEEP_LEARNING_AVAILABLE = False
 
-# Import Phase 6: Calibration Pipeline (Draw Detection, Confidence Filtering, Home Calibration)
+# Import Phase 6: the pick and its confidence class
 try:
-    from features.draw_detection import DrawDetector
     from features.prediction_calibration import (
         BETTING_STRATEGIES,
         CalibrationPipeline,
@@ -403,147 +402,6 @@ class XGPredictor:
             "H": prob_home / total,
             "D": prob_draw / total,
             "A": prob_away / total,
-        }
-
-
-# =============================================================================
-# DRAW DETECTOR (binary draw vs non-draw, isotonic-calibrated)
-# =============================================================================
-
-
-class DrawDetector:
-    """Binary draw detector that blends with the 3-class model's draw probability.
-
-    Walk-forward validated (5 seasons, 1749 matches):
-    - Blend alpha=0.32: LL 0.9834→0.9816 (-0.0017)
-    - Improves draw calibration without hurting H/A predictions.
-    """
-
-    BLEND_ALPHA = 0.32  # Optimal blend weight (walk-forward validated)
-
-    def __init__(self):
-        self.model = None
-        self.calibrator = None
-        self.feature_names = None
-        self.loaded = False
-
-    def load_model(self) -> bool:
-        """Load draw detector model + isotonic calibrator."""
-        try:
-            import pickle
-
-            from catboost import CatBoostClassifier
-
-            model_path = MODELS_DIR / "universal" / "draw_detector.cbm"
-            cal_path = MODELS_DIR / "universal" / "draw_detector_calibrator.pkl"
-            meta_path = MODELS_DIR / "universal" / "draw_detector_metadata.json"
-
-            if not model_path.exists():
-                log.debug("Draw detector not found, skipping")
-                return False
-
-            self.model = CatBoostClassifier()
-            self.model.load_model(str(model_path))
-            self.feature_names = list(self.model.feature_names_)
-
-            if cal_path.exists():
-                with open(cal_path, "rb") as f:
-                    self.calibrator = pickle.load(f)
-
-            # Load blend alpha from metadata if available
-            if meta_path.exists():
-                with open(meta_path) as f:
-                    meta = json.load(f)
-                    self.BLEND_ALPHA = meta.get("blend_alpha", 0.32)
-
-            self.loaded = True
-            log.info("Loaded draw detector (%d features, alpha=%.2f)", len(self.feature_names), self.BLEND_ALPHA)
-            return True
-
-        except Exception as e:
-            log.debug("Failed to load draw detector: %s", e)
-            return False
-
-    def _prepare_features(self, features: pd.DataFrame, held_blank: frozenset = frozenset()) -> pd.DataFrame:
-        """The detector's inputs in training order: the trainer's definition, not a copy of it.
-
-        ``held_blank``: the inputs the pipeline row holds blank for this match
-        (``FeatureBuilder.last_held_blank``)."""
-        from ml.draw_specialist import draw_detector_features
-
-        features = draw_detector_features(features)
-        missing = [f for f in self.feature_names if f not in features.columns]
-        if missing:
-            # NaN, never 0.0: a zero is a measurement the row does not hold.
-            # A blank the pipeline holds for this match is the trained value of
-            # such a match and says nothing; an input the frame does not have
-            # at all is a column that was renamed or dropped under the model.
-            unknown = [f for f in missing if f not in held_blank]
-            if unknown:
-                log.warning(
-                    "Draw detector: %d input(s) absent from the served row (%s) — read as missing",
-                    len(unknown),
-                    ", ".join(unknown[:5]),
-                )
-            features = pd.concat([features, pd.DataFrame(np.nan, index=features.index, columns=missing)], axis=1)
-        return features[self.feature_names]
-
-    def predict_draw_prob(self, features: pd.DataFrame, held_blank: frozenset = frozenset()) -> float:
-        """Predict calibrated draw probability."""
-        if not self.loaded:
-            return None
-
-        try:
-            raw_prob = self.model.predict_proba(self._prepare_features(features, held_blank))[0][1]
-
-            if self.calibrator is not None:
-                cal_prob = float(self.calibrator.predict([raw_prob])[0])
-            else:
-                cal_prob = raw_prob
-
-            return cal_prob
-
-        except Exception as e:
-            log.debug("Draw detector prediction failed: %s", e)
-            return None
-
-    def blend_draw_prob(
-        self,
-        ensemble_probs: Dict,
-        features: pd.DataFrame,
-        held_blank: frozenset = frozenset(),
-        weight_scale: float = 1.0,
-    ) -> Dict:
-        """Blend draw detector output with ensemble probabilities.
-
-        Replaces ensemble draw prob with weighted average of ensemble and
-        detector, then renormalizes H/A proportionally. ``weight_scale`` is the
-        engine's fallback scale (``ML_CACHE_FALLBACK_SCALE`` on a row built from
-        the team cache, 1.0 on a pipeline row): the detector reads the same row
-        as the 1X2 model and was the one leg still blended at full weight on a
-        row that is an approximation.
-        """
-        draw_prob = self.predict_draw_prob(features, held_blank)
-        if draw_prob is None:
-            return ensemble_probs
-
-        alpha = self.BLEND_ALPHA * weight_scale
-        old_d = ensemble_probs["prob_D"]
-        new_d = (1 - alpha) * old_d + alpha * draw_prob
-
-        # Renormalize H and A proportionally
-        old_ha = ensemble_probs["prob_H"] + ensemble_probs["prob_A"]
-        new_ha = max(1.0 - new_d, 0.05)
-
-        if old_ha > 0:
-            ratio_h = ensemble_probs["prob_H"] / old_ha
-        else:
-            ratio_h = 0.5
-
-        return {
-            "prob_H": ratio_h * new_ha,
-            "prob_D": new_d,
-            "prob_A": (1 - ratio_h) * new_ha,
         }
 
 
@@ -1180,7 +1038,6 @@ class FeatureBuilder:
     def _load_prebuilt(self) -> None:
         self._prebuilt = {}
         self.last_feature_source = "cache"
-        self.last_held_blank: frozenset = frozenset()
         try:
             from features.build import upcoming_features_path
 
@@ -1841,13 +1698,8 @@ class FeatureBuilder:
         # What it holds BLANK stays blank too: whatever was computed in its
         # place is dropped, and each model reads the absence the way its
         # trainer filled a blank.
-        # ``last_held_blank`` lets a predictor tell "the pipeline holds this
-        # blank for this match" (two managers who have never met) from "the
-        # frame has no such column".
-        self.last_held_blank = frozenset()
         if prebuilt is not None:
-            self.last_held_blank = frozenset(self._prebuilt_blanks(home_team, away_team, match_date))
-            for _k in self.last_held_blank:
+            for _k in self._prebuilt_blanks(home_team, away_team, match_date):
                 features.pop(_k, None)
 
         return pd.DataFrame([dict(features)])
@@ -2477,7 +2329,6 @@ class EnsemblePredictor:
 
         self.xg_predictor = XGPredictor()
         self.ml_classifier = MLClassifier(league=league)
-        self.draw_detector = DrawDetector()
         self.player_xg_predictor = PlayerXGPredictor()
         self.feature_builder = FeatureBuilder(league=league)
         self.formation_db = None
@@ -2627,9 +2478,6 @@ class EnsemblePredictor:
             self.available_methods.append("ml")
         else:
             log.warning("ML classifier not available - ensemble will use fallback weights")
-
-        # Try to load draw detector (blends with ensemble draw probability)
-        self.draw_detector.load_model()
 
         # Try to load player xG predictor
         if self.player_xg_predictor.load():
@@ -2899,16 +2747,14 @@ class EnsemblePredictor:
         lineup_source = component_probs.get("lineup_source", "predicted")
         ensemble_probs = self._combine_predictions(predictions, lineup_source=lineup_source)
 
-        # 7. DRAW DETECTOR BLEND — RE-ENABLED (Mar 2026)
-        # Fresh ablation (3 seasons, 1050 matches): avg LL improvement +0.0037,
-        # avg accuracy +0.43pp. Consistent LL gain in all 3 test seasons.
-        if self.draw_detector.loaded and match_features is not None:
-            ensemble_probs = self.draw_detector.blend_draw_prob(
-                ensemble_probs,
-                match_features,
-                getattr(self.feature_builder, "last_held_blank", frozenset()),
-                weight_scale=getattr(self, "_ml_weight_scale", 1.0),
-            )
+        # Nothing is laid over the blend. Until 2026-12-05 two draw adjustments
+        # were: a binary draw model mixed in at 0.32 (its trainer wrote a verdict,
+        # blend_enabled, that nothing read) and a typed score of "draw indicators"
+        # that added up to 15 points. Scored on the 1X2 model's own 1,274
+        # walk-forward matches, served as it is served: the model mix +0.0004
+        # log-loss (z +0.2; its draw probability alone lost to the base rate),
+        # the typed score -0.0019 (z -1.8, on thresholds chosen on half of those
+        # seasons). A signal goes into the model's frame and through its gate.
 
         # Formation adjustment DISABLED — formation matchup data has look-ahead bias
         # and the signal is too weak relative to the noise it introduces.
@@ -3027,8 +2873,7 @@ class EnsemblePredictor:
             if feature_df is not None:
                 features_dict = feature_df.iloc[0].to_dict() if len(feature_df) > 0 else {}
 
-        # Phase 6: Apply calibration pipeline (Draw Detection, Home Calibration)
-        draw_analysis = None
+        # Phase 6: the pick and its confidence class (the probabilities come back as given)
         if self.calibration_pipeline:
             calibrated_result = self.calibration_pipeline.calibrate_prediction(
                 home, away, ensemble_probs, features_dict
@@ -3044,7 +2889,6 @@ class EnsemblePredictor:
                 "raw_prob_A": ensemble_probs.get("raw_prob_A", calibrated_result["probabilities"]["away"]),
             }
             max_prob = calibrated_result["confidence"]
-            draw_analysis = calibrated_result.get("draw_analysis")
         else:
             if (
                 ensemble_probs["prob_H"] >= ensemble_probs["prob_D"]
@@ -3159,14 +3003,6 @@ class EnsemblePredictor:
             result["ml_reasons"] = ml_explain
         if ml_drift:
             result["ml_drift"] = ml_drift
-
-        # Add draw analysis if available
-        if draw_analysis:
-            result["draw_analysis"] = {
-                "draw_score": draw_analysis.get("draw_score", 0),
-                "is_draw_candidate": draw_analysis.get("is_draw_candidate", False),
-                "indicators": [i[0] for i in draw_analysis.get("indicators", [])],
-            }
 
         # Add formation adjustment details if applied
         if formation_adjustment:

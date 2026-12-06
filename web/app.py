@@ -3498,8 +3498,6 @@ def api_dashboard():
             "ml_reasons": pred.get("ml_reasons"),
             "ml_drift": pred.get("ml_drift"),
 
-            # Draw analysis
-            "draw_analysis": pred.get("draw_analysis", {}),
             "formation_analysis": pred.get("formation_analysis", {}),
 
             # Form & momentum
@@ -4103,7 +4101,6 @@ def api_betting():
             "home_factors": pred.get("home_factors", []),
             "away_factors": pred.get("away_factors", []),
             "neutral_factors": pred.get("neutral_factors", []),
-            "draw_analysis": pred.get("draw_analysis", {}),
 
             # All bets for this match
             "bets": bets_by_match.get(match_key, []),
@@ -8238,7 +8235,6 @@ def api_team(team_name):
                     "home_form": pred.get("home_form", {}),
                     "away_form": pred.get("away_form", {}),
                     "component_predictions": pred.get("component_predictions", {}),
-                    "draw_analysis": pred.get("draw_analysis", {}),
                     "methods_used": pred.get("methods_used", []),
                     "formation_analysis": pred.get("formation_analysis", {}),
                 }

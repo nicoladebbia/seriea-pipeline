@@ -13,7 +13,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from ml.draw_specialist import draw_detector_features
 from ml.feature_selection import exclude_odds, unserved_columns
 
 PRICES = [
@@ -58,104 +57,6 @@ def test_no_price_and_no_referee_column_survives_the_filter():
     assert list(kept_frame.columns) == [*SERVED, "_has_weather"]
 
 
-def test_the_draw_detector_reads_no_price_and_serving_uses_the_trainers_definition():
-    import inspect
-
-    from scripts.models import retrain_draw_detector as trainer
-    from scripts.prediction import ensemble_prediction_engine as engine
-
-    row = pd.DataFrame(
-        {
-            "elo_diff": [-30.0, np.nan],
-            "home_roll_5_points": [9.0, np.nan],
-            "away_roll_5_points": [6.0, 4.0],
-            "odds_B365H": [1.5, 1.5],
-            "odds_B365D": [4.0, 4.0],
-            "odds_B365A": [6.0, 6.0],
-            "odds_PSD": [4.1, 4.1],
-        }
-    )
-    out = draw_detector_features(row)
-    added = set(out.columns) - set(row.columns)
-    assert added == {
-        "abs_elo_diff",
-        "elo_close",
-        "form_diff_abs",
-        "total_goals_form",
-        "goals_form_diff",
-        "defense_parity",
-        "attack_weakness",
-        "combined_draw_tendency",
-        "draw_tendency_product",
-    }
-    # the same row with other prices gives the same inputs
-    repriced = row.assign(odds_B365H=9.0, odds_B365D=9.0, odds_B365A=1.1, odds_PSD=9.0)
-    pd.testing.assert_frame_equal(out[sorted(added)], draw_detector_features(repriced)[sorted(added)])
-    assert out["abs_elo_diff"].tolist() == [30.0, 0.0] and out["form_diff_abs"].tolist() == [3.0, 4.0]
-
-    # one definition: neither side carries a copy of the formulas
-    for source in (inspect.getsource(trainer), inspect.getsource(engine.DrawDetector)):
-        assert "draw_detector_features" in source
-        assert 'draw_tendency_product"] =' not in source and "odds_" not in source
-
-
-class _RecordingModel:
-    feature_names_ = ["elo_diff", "abs_elo_diff", "es_squad_xg90_home"]
-
-    def __init__(self) -> None:
-        self.seen: pd.DataFrame | None = None
-
-    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
-        self.seen = X
-        return np.array([[0.7, 0.3]])
-
-
-def test_an_input_the_served_row_lacks_reaches_the_draw_model_as_missing_not_as_zero(caplog):
-    from scripts.prediction.ensemble_prediction_engine import DrawDetector
-
-    detector = DrawDetector()
-    detector.model = _RecordingModel()
-    detector.feature_names = list(detector.model.feature_names_)
-    detector.loaded = True
-
-    with caplog.at_level("WARNING"):
-        prob = detector.predict_draw_prob(pd.DataFrame({"elo_diff": [12.0]}))
-
-    assert prob == pytest.approx(0.3)
-    seen = detector.model.seen
-    assert list(seen.columns) == detector.feature_names
-    assert seen["abs_elo_diff"].iloc[0] == 12.0
-    assert np.isnan(seen["es_squad_xg90_home"].iloc[0])  # was 0.0: a measurement the row does not hold
-    assert "es_squad_xg90_home" in caplog.text
-
-
-def test_a_blank_the_pipeline_holds_is_not_reported_as_a_missing_column(caplog):
-    """Two managers who have never met have no head-to-head win rate: the served
-    row holds that input blank, the engine drops it, and the detector reads NaN
-    as it was trained to. That is not "an input absent from the served row"
-    (five WARNINGs on a slate of seventeen, 2026-12-05); a column the frame no
-    longer has still is."""
-    from scripts.prediction.ensemble_prediction_engine import DrawDetector
-
-    detector = DrawDetector()
-    detector.model = _RecordingModel()
-    detector.feature_names = [*detector.model.feature_names_, "manager_h2h_home_winrate"]
-    detector.loaded = True
-    row = pd.DataFrame({"elo_diff": [12.0], "es_squad_xg90_home": [1.4]})
-    held_blank = frozenset({"manager_h2h_home_winrate"})
-
-    with caplog.at_level("WARNING"):
-        detector.predict_draw_prob(row, held_blank)
-    assert np.isnan(detector.model.seen["manager_h2h_home_winrate"].iloc[0])
-    assert "absent from the served row" not in caplog.text
-
-    detector.feature_names.append("a_column_that_was_renamed")
-    with caplog.at_level("WARNING"):
-        detector.predict_draw_prob(row, held_blank)
-    assert "1 input(s) absent" in caplog.text and "a_column_that_was_renamed" in caplog.text
-    assert "manager_h2h_home_winrate" not in caplog.text
-
-
 # ---------------------------------------------------------------------------
 # the health check that finds the next one
 # ---------------------------------------------------------------------------
@@ -192,13 +93,13 @@ def test_the_check_names_the_model_and_the_inputs_it_will_never_be_served(monkey
 
     _frames(tmp_path)
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
-    models = {"ou_2_5": tmp_path / "ou.cbm", "draw_detector": tmp_path / "draw.cbm", "absent": tmp_path / "none.cbm"}
-    for name in ("ou.cbm", "draw.cbm"):
+    models = {"ou_2_5": tmp_path / "ou.cbm", "xg_home": tmp_path / "xg.cbm", "absent": tmp_path / "none.cbm"}
+    for name in ("ou.cbm", "xg.cbm"):
         (tmp_path / name).write_bytes(b"x")
     lists = {
         "ou.cbm": ["elo_diff", "ref_avg_yellows", "weather_rain_sum", "home_xi_quality_score", "old_only"],
         # abs_elo_diff is in neither file: the engine computes it, not this check's business
-        "draw.cbm": ["elo_diff", "abs_elo_diff"],
+        "xg.cbm": ["elo_diff", "abs_elo_diff"],
     }
 
     result = hc.check_served_inputs(models, feature_names=lambda path: lists[path.name])
@@ -208,7 +109,7 @@ def test_the_check_names_the_model_and_the_inputs_it_will_never_be_served(monkey
     assert "ou_2_5: 2 (ref_avg_yellows, weather_rain_sum)" in result["detail"]
 
     clean = hc.check_served_inputs(
-        {"draw_detector": tmp_path / "draw.cbm"}, feature_names=lambda path: lists[path.name]
+        {"xg_home": tmp_path / "xg.cbm"}, feature_names=lambda path: lists[path.name]
     )
     assert clean["status"] == "OK" and clean["models"] == {}
 
@@ -720,5 +621,5 @@ def test_on_the_files_on_disk_every_model_is_fed_its_trainers_row():
 
     if not measured["fixtures"]:
         pytest.skip("no fixture is being served")
-    assert {"ou_2_5", "xg", "draw_detector"} <= set(measured["models"])
+    assert {"ou_2_5", "xg", "catboost_no_odds"} <= set(measured["models"])
     assert {name: m["differ"] for name, m in measured["models"].items() if m["differ"]} == {}

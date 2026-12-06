@@ -224,11 +224,6 @@ def generate_unified_report(data_dir: Optional[Path] = None) -> dict:
                     "edge": va.get("edge"),
                 }
 
-            # Draw analysis
-            da = pred.get("draw_analysis")
-            if da:
-                match["draw_analysis"] = da
-
         # ─ Betting recommendations ─
         match_bets = _extract_bets_for_match(all_bets, display_name)
         if match_bets:

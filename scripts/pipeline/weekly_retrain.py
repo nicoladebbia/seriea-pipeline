@@ -457,38 +457,6 @@ def retrain_no_odds(dry_run: bool = False) -> dict:
     return result
 
 
-def retrain_draw_detector(dry_run: bool = False) -> dict:
-    """Retrain draw_detector.cbm + calibrator + ablation test."""
-    result = {"model": "draw_detector", "promoted": False}
-    log.info("Retraining draw detector...")
-
-    try:
-        cmd = [sys.executable, str(PROJECT_ROOT / "scripts" / "models" / "retrain_draw_detector.py")]
-        if dry_run:
-            cmd.append("--dry-run")
-
-        proc = subprocess.run(
-            cmd, cwd=str(PROJECT_ROOT),
-            capture_output=True, text=True, timeout=600,
-        )
-        result["returncode"] = proc.returncode
-        if proc.returncode == 0:
-            result["promoted"] = True
-            log.info("draw_detector retrained successfully")
-        else:
-            log.warning("draw_detector retrain issue: %s", proc.stderr[-500:] if proc.stderr else "unknown")
-            result["error"] = proc.stderr[-300:] if proc.stderr else "exit code non-zero"
-
-    except subprocess.TimeoutExpired:
-        log.error("draw_detector retrain timed out (10 min)")
-        result["error"] = "timeout"
-    except Exception as e:
-        log.error("draw_detector retrain error: %s", e)
-        result["error"] = str(e)
-
-    return result
-
-
 def retrain_xg_models(dry_run: bool = False) -> dict:
     """Retrain xg_home.cbm and xg_away.cbm (xG regressors for Poisson predictions).
 
@@ -982,15 +950,14 @@ def _is_last_week_of_month() -> bool:
 def _retrain_auxiliary_models(dry_run: bool = False) -> dict:
     """Retrain every model that is NOT gated by the ensemble comparison.
 
-    catboost_no_odds (the ML leg), the xG regressors, the draw detector and the
-    O/U classifiers behind the only enabled betting markets. Each carries its
-    own promotion gate, so none of them waits on the 1X2 decision.
+    catboost_no_odds (the ML leg), the xG regressors and the O/U classifiers
+    behind the only enabled betting markets. Each carries its own promotion
+    gate, so none of them waits on the 1X2 decision.
     """
-    log.info("Retraining auxiliary models (catboost_no_odds + xG + draw detector + O/U)...")
+    log.info("Retraining auxiliary models (catboost_no_odds + xG + O/U)...")
     aux = {
         "no_odds": retrain_no_odds(dry_run=dry_run),
         "xg": retrain_xg_models(dry_run=dry_run),
-        "draw_detector": retrain_draw_detector(dry_run=dry_run),
         "over_under": _retrain_ou_classifiers(dry_run=dry_run),
     }
     ok = sum(1 for r in aux.values() if r.get("promoted"))
@@ -1087,7 +1054,7 @@ def auto_retrain(dry_run: bool = False, force: bool = False) -> dict:
         log.info("Normal matchweek — running QUICK retrain")
         result = quick_retrain(dry_run=dry_run)
 
-    # The auxiliary models (catboost_no_odds, xG, draw detector, O/U classifiers)
+    # The auxiliary models (catboost_no_odds, xG, O/U classifiers)
     # are production models with their own gates — they retrain whether or not
     # the ensemble was promoted. Then ONE prediction refresh, after everything.
     result["auxiliary_models"] = _retrain_auxiliary_models(dry_run=dry_run)

@@ -511,8 +511,8 @@
     </div>
   </div>
 
-  <!-- 7. Cross-Market + Draw Analysis -->
-  <div class="pd-grid">
+  <!-- 7. Cross-Market -->
+  <div class="pd-grid" style="grid-template-columns:1fr">
     <div class="pd-card" id="sec-cross-market">
       <div class="pd-card__header">
         <span class="pd-card__title">
@@ -521,15 +521,6 @@
         </span>
       </div>
       <div class="pd-card__body" id="body-cross-market"></div>
-    </div>
-    <div class="pd-card" id="sec-draw">
-      <div class="pd-card__header">
-        <span class="pd-card__title">
-          <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M8 12h.01M12 12h.01M16 12h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
-          Draw Analysis
-        </span>
-      </div>
-      <div class="pd-card__body" id="body-draw"></div>
     </div>
   </div>
 
@@ -943,7 +934,6 @@ function renderValueBets(m, slipBets) {
 // ═══════════════════════════════════════════════════════════════
 function renderKeyStats(m) {
   const p = m.probabilities || {};
-  const da = m.draw_analysis || {};
   const cm = m.cross_market || {};
   const totals = m.odds?.totals || [];
   const h2h = m.odds?.h2h || {};
@@ -966,12 +956,6 @@ function renderKeyStats(m) {
   if (ou25) {
     items.push({ label: 'O2.5', value: oddsFmt(ou25.over), sub: 'odds' });
     items.push({ label: 'U2.5', value: oddsFmt(ou25.under), sub: 'odds' });
-  }
-
-  // Draw score
-  if (da.draw_score != null) {
-    const ds = (da.draw_score * 100).toFixed(0);
-    items.push({ label: 'Draw Score', value: ds + '%', col: da.is_draw_candidate ? 'text-amber' : 'text-tertiary' });
   }
 
   // Confidence
@@ -1348,22 +1332,6 @@ function renderCrossMarket(m) {
   if (reasons.length) html += `<div class="text-small text-tertiary mt-2" style="font-style:italic;margin-top:var(--space-2)">${reasons.join(' | ')}</div>`;
 
   return html;
-}
-
-
-// ═══════════════════════════════════════════════════════════════
-// RENDER: Draw Analysis
-// ═══════════════════════════════════════════════════════════════
-function renderDrawAnalysis(m) {
-  const da = m.draw_analysis||{};
-  if (da.draw_score == null && !da.is_draw_candidate) return '<div class="text-small text-tertiary">No draw analysis data</div>';
-  const dp = (da.draw_score||0)*100;
-  return `
-    <div class="flex items-center gap-3 mb-2">
-      <span class="text-mono font-semibold ${da.is_draw_candidate?'text-amber':'text-secondary'}" style="font-size:20px">${dp.toFixed(0)}%</span>
-      ${da.is_draw_candidate ? '<span class="badge badge--amber">DRAW CANDIDATE</span>' : '<span class="text-small text-tertiary">Not a draw candidate</span>'}
-    </div>
-    ${(da.indicators||[]).length ? `<div class="flex flex-wrap gap-1 mt-2">${da.indicators.map(i=>`<span class="badge badge--neutral">${i.replace(/_/g,' ')}</span>`).join('')}</div>` : ''}`;
 }
 
 
@@ -2026,7 +1994,6 @@ async function loadMatchDetail() {
     document.getElementById('body-market').innerHTML = renderMarketIntel(match);
     document.getElementById('body-factors').innerHTML = renderFactors(match);
     document.getElementById('body-cross-market').innerHTML = renderCrossMarket(match);
-    document.getElementById('body-draw').innerHTML = renderDrawAnalysis(match);
     document.getElementById('body-conditions').innerHTML = renderConditions(match);
     document.getElementById('body-sentiment').innerHTML = renderSentiment(match);
     document.getElementById('body-betting').innerHTML = renderBetting(match);

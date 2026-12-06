@@ -356,7 +356,7 @@ def retrain(full: bool, quick: bool, check: bool, force: bool, dry_run: bool):
         return
 
     # --full / --quick go through forced_retrain, never the ensemble-only trainers
-    # directly. The auxiliary models (catboost_no_odds, xG, draw detector, the O/U
+    # directly. The auxiliary models (catboost_no_odds, xG, the O/U
     # classifiers behind the enabled bets) and the prediction refresh run in the
     # caller, and the retrain gate must be stamped.
     if full:

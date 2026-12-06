@@ -388,10 +388,6 @@ def _predict_match(model, match_key: str, match_data: Dict, league: str) -> Opti
         "home_factors": home_factors,
         "away_factors": away_factors,
         "neutral_factors": [],
-        "draw_analysis": {
-            "probability": round(prob_d, 4),
-            "market_probability": round(market_d, 4),
-        },
         "model_source": "league_model",
         "generated_at": now_utc().isoformat(),
     }
