@@ -28,7 +28,6 @@ Zero importers, but valid standalone backfills/diagnostics/scrapers. Project rul
 - `scraper/fbref_auto_scraper.py`
 - `scraper/fbref_fast.py`
 - `scraper/upcoming.py`
-- `scripts/models/train_draw_specialist_production.py`
 - `scripts/models/validate_league_deployment.py`
 - `scripts/analysis/backtest_multimarket.py`
 - `scripts/analysis/calibration_analysis.py`
@@ -36,7 +35,6 @@ Zero importers, but valid standalone backfills/diagnostics/scrapers. Project rul
 - `scripts/analysis/feature_importance_analysis.py`
 - `scripts/analysis/high_confidence_analyzer.py`
 - `scripts/analysis/player_data_audit.py`
-- `scripts/analysis/train_draw_specialist.py`
 - `scripts/analysis/validate_player_backfill.py`
 - `scripts/diagnostics/subset_alpha_search.py`
 - `parser/html_parser.py`
@@ -122,4 +120,6 @@ The match record moved to ESPN and everything that could only read a source this
 
 **2026-12-06, three trainers nothing runs.** `scripts/models/train_no_odds.py` (a three-model no-odds blend saved under `universal/no_odds/`, which nothing has loaded since the served 1X2 became the gated CatBoost model alone), `scripts/models/optimize_unified.py` (Optuna and grid searches of the typed ensemble weights that no longer exist, and of Kelly / edge thresholds on a backtest) and `scripts/models/comprehensive_markets.py` (the corners / cards / BTTS trainer of the island §1 names; imported only by the optimizer) are deleted, 3,388 lines, with the four tests that imported the optimizer's config. No plist, CLI command or module called any of them.
 
-**Still flagged, not deleted:** `scraper/referee.py` (worldfootball, refused here) is reachable only from `cli.py fetch-referees` and nothing reads the file it writes; `scripts/data/substitution_tracker.py` is called by the dashboard's settle button and writes a ledger nothing reads; `scripts/analysis/*` and `scripts/fantacalcio/*` still try `understat_players.parquet` and step aside when it is missing.
+**2026-12-06, the command line and what it reached.** `cli.py` still offered the pre-rebuild system: `scrape-fixtures` (FBref), `fetch-referees` (worldfootball), `features --season` (which wrote one season over the whole frame) and seven `ml` commands for the three-model blend (`train`, `train-rich`, `optimize`, `evaluate`, `importance`, `backtest`, `ablation`). Deleted with what only they reached: `scraper/referee.py`, `ml/training.py`'s three trainers (`_strip_meta` and `walk_forward_validate` stay), `ml/draw_specialist.py` and its two scripts (they read the half-time score and the closing price as inputs), `scripts/prediction/referee_integration.py` (typed lists of "home-favouring" referees for a referee nobody names before a match), the factor veto in the betting engine, and six guides under `docs/` that described the old system (the README, `AGENTS.md`, `DATA_CATALOG.md` and this file's sibling map are the references).
+
+**Still flagged, not deleted:** `scripts/data/substitution_tracker.py` is called by the dashboard's settle button and writes a ledger nothing reads; `scripts/analysis/*` and `scripts/fantacalcio/*` still try `understat_players.parquet` and step aside when it is missing.

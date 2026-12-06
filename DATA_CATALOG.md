@@ -266,7 +266,7 @@
 | 14 | `data/external/sofascore/captains.parquet` | 6,650 | — | ✅ | `scrape_sofascore.py` weekly | 23h ago |
 | 15 | `data/external/understat/matches_xg.parquet` | 3,370 | 330/330 | ✅ | `scrape_understat_xg()` + `parse_all_understat` | 5h ago |
 | 16 | `data/external/weather.parquet` | 11,433 | 330/330 | ✅ | `scraper/weather.py` weekly (Open-Meteo) | 4h ago |
-| 17 | `data/external/referee/referee_assignments.parquet` | 3,368 | 328/330 | ✅ | `scraper/referee.py` weekly (whoscored) | 6h ago |
+| 17 | `data/external/referee/referee_assignments.parquet` | — | — | ❌ gone | not on disk since the 2026-12 rebuild; its scraper (`scraper/referee.py`, worldfootball) was deleted 2026-12-06. The referee of a played match is the match record's `referee` column (ESPN, post-match) | — |
 | 18 | `data/parsed/player_stats_epl.parquet` | 87,326 | 309/309 EPL matches | ✅ | `scrape_epl_match_reports.py --season 2025-2026` | 2026-04-25 |
 | 19 | `data/parsed/understat_players.parquet` | 11,669 | 1,086 (SA + EPL) | ✅ | `scripts.data.refresh_understat_players` (manual; no scheduler yet) | 2026-04-24 |
 | 20 | `data/parsed/missing_players.parquet` | not on disk | — | ❌ retired 2026-12-05 (its Sofascore match JSONs are gone; `features/missing_players.py` deleted) | derived from `data/external/sofascore/matches{,_premier_league}/*/*.json` by `features/missing_players.py` | 2026-08-25 |
@@ -663,7 +663,8 @@ and `health_check.check_lineup_predictions` names it.
 - **Known issue:** Open-Meteo has 30s read timeout, sometimes all 3 retries fail. Affects ~25% of 2025-26 matches currently.
 
 ### `data/external/referee/referee_assignments.parquet`
-- **Source:** whoscored.com scraper (`scraper/referee.py::scrape_all_referee_assignments`)
+- **Gone (2026-12-06):** the file is not on disk since the 2026-12 rebuild and its scraper (`scraper/referee.py`, worldfootball, refused from this machine) is deleted with `cli.py fetch-referees`. What follows describes it as it was. The referee of a played match is `matches.parquet` `referee` (ESPN, post-match); nobody names one before a match, so no fixture row and no prediction carries a referee.
+- **Source (was):** whoscored.com scraper (`scraper/referee.py::scrape_all_referee_assignments`)
 - **3,368 rows** — 9 seasons
 - **Columns:** match_date, home_team, away_team, referee, matchweek, ref_yellows, ref_second_yellows, ref_reds, season
 - **Refresh:** Weekly. Per-league caches `referee_assignments_{league}.parquet` are rebuilt
@@ -5411,7 +5412,7 @@ _Jsonl history of all retraining attempts._
   `promoted`, `held` (the gate kept the model on file: a verdict, not a failure), `comparison` (the
   gate's reason), `error` (the trainer crashed) and, for xG, the whole `gate` block. The matchweek
   retrain is the three served models and nothing else (the three-model blend it used to train first
-  was loaded by nothing). Read with `cli.py retrain-history` or `weekly_retrain --history`.
+  was loaded by nothing). Read with `cli.py ml retrain-history` or `weekly_retrain --history`.
 
 ---
 

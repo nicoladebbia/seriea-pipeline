@@ -148,7 +148,7 @@ Check: `for p in ~/Library/LaunchAgents/com.seriea-pipeline.*.plist; do head -c 
   `[7.0, 10.0]`; line 1.5 `line_shrinkage 0.6` (model 60% / market 40% before the edge
   is computed), line 2.5 unshrunk. `BettingConfig.band_of` is the one reader of the band
   (bet builder, /betting market table, open-bets card, T-30 ticket floor).
-- Selection rules applied in order: the factor veto (`_veto_applies`, 1X2/DC/DNB only);
+- Selection rules applied in order:
   reject below min edge, above max edge, raw edge < 2%; `min_odds 1.25`, `max_odds 4.0`;
   a Pinnacle price is REQUIRED and the best price must be ≤ Pinnacle × 1.05; EV > 0.
   Nothing else moves the bar or the stake: the situational table, the 1.5-2.0 "dead
