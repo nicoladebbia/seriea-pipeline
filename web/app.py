@@ -5660,37 +5660,25 @@ def api_live_config():
 # API: Match Clock — lightweight real-time status for all matches
 # ---------------------------------------------------------------------------
 
-def _parse_kickoff(commence_time: str, date_str: str = "", time_str: str = ""):
-    """Parse kickoff into UTC datetime.
+def _parse_kickoff(commence_time: str | None):
+    """A kickoff time as a UTC datetime, or None when there is none to read.
 
-    Priority:
-    1. commence_time (UTC ISO string from Odds API) — authoritative
-    2. commence_time from odds_full map (by match key)
-    3. Date-only fallback: assume 19:45 UTC (typical prime-time Italian kickoff)
-
-    NOTE: The `time` field in predictions.json is unreliable (wrong timezone).
-    We intentionally skip date+time fallback and use date-only with typical
-    Italian kickoff time.
+    Until 2026-12-05 a match with no time got "19:45 UTC, the typical
+    prime-time kickoff" on its date, and the caller asked only the odds file:
+    on a week the free file prices one round, every match of the second round
+    counted down to 20:45 Italian time whatever its slot (Cagliari v Venezia,
+    15:00: "in 6d 16h" beside its own "09:00"), and a lunchtime match the
+    file did not list would have read "upcoming" for eight hours into its
+    evening. A time nobody gave is not a time.
     """
-    # 1. Try commence_time directly
-    if commence_time:
-        try:
-            return datetime.fromisoformat(commence_time.replace("Z", "+00:00"))
-        except (ValueError, TypeError) as e:
-            log.debug(f"Failed to parse kickoff commence_time: {e}")
-
-    # 2. Try to find commence_time from odds_full map
-    ct_map = _get_commence_times()
-    # We don't have match_key here, but the caller may pass it via commence_time
-    # This fallback is for when we only have date_str
-    if date_str:
-        try:
-            # Assume typical Italian prime-time kickoff: 20:45 CET = 19:45 UTC
-            local = datetime.strptime(f"{date_str} 19:45", "%Y-%m-%d %H:%M")
-            return local.replace(tzinfo=UTC)
-        except (ValueError, TypeError) as e:
-            log.debug(f"Failed to parse kickoff date-only: {e}")
-    return None
+    if not commence_time:
+        return None
+    try:
+        kickoff = datetime.fromisoformat(str(commence_time).replace("Z", "+00:00"))
+    except (ValueError, TypeError) as e:
+        log.debug(f"Failed to parse kickoff commence_time: {e}")
+        return None
+    return kickoff if kickoff.tzinfo else kickoff.replace(tzinfo=UTC)
 
 
 def _format_countdown(secs: float) -> str:
@@ -5772,11 +5760,11 @@ def api_match_clock():
         if not mk:
             continue
 
+        # The fixture's own kickoff: the odds file's when it lists the match,
+        # else the one on the prediction row (the fixture list's). A match
+        # with neither has no clock: its row keeps what the page drew itself.
         odds_data = odds_matches.get(mk, {})
-        commence = odds_data.get("commence_time", "")
-
-        # Parse kickoff
-        kickoff = _parse_kickoff(commence, pred.get("date", ""))
+        kickoff = _parse_kickoff(odds_data.get("commence_time")) or _parse_kickoff(pred.get("commence_time"))
         if kickoff is None:
             continue
 
@@ -6135,6 +6123,7 @@ def api_match_record_status():
 def api_credits():
     """Get API credit usage summary."""
     try:
+        from scripts.data import odds_fetcher
         from scripts.data.odds_fetcher import _load_usage, action_cost_estimates, get_usage_summary
         summary = get_usage_summary()
         usage = _load_usage()
@@ -6144,6 +6133,9 @@ def api_credits():
         daily = {k: v for k, v in usage.get("daily_calls", {}).items() if k.startswith(month)}
 
         return jsonify({
+            # False = no Odds API key on this machine: there are no credits to
+            # count, whatever plan is configured (the card said "500").
+            "key_set": bool(odds_fetcher.API_KEY),
             "today": summary["daily_used"],
             "daily_limit": summary["daily_limit"],
             "monthly": summary["monthly_used"],

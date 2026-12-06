@@ -555,9 +555,20 @@ function formatMatchDate(d) {
   return dt.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
 }
 
+// A countdown needs a kickoff: a match with a date and no time has none
+// (it used to count down to 23:59 UTC of its day).
 function timeUntilMatch(d, t, commenceTime) {
-  const iso = commenceTime || (d ? d + 'T23:59:00Z' : '');
-  return timeUntil(iso);
+  return commenceTime ? timeUntil(commenceTime) : '';
+}
+
+// Rows of a day in kickoff order. The key was `date + time`, and the payload
+// carries no `time`: every row of a day tied and kept the order of the file
+// (06:30, 12:00, 09:00, 14:45).
+function byKickoff(a, b) {
+  const ka = a.commence_time || ((a.date || '9999') + 'T99'), kb = b.commence_time || ((b.date || '9999') + 'T99');
+  const ta = Date.parse(ka), tb = Date.parse(kb);
+  if (!isNaN(ta) && !isNaN(tb)) return ta - tb;
+  return String(ka).localeCompare(String(kb));
 }
 
 function formatKickoff(commenceTime, date) {
@@ -2173,12 +2184,7 @@ async function loadBetting() {
     riskState = data.risk_state || {};
     marketRules = data.market_rules || {};
 
-    _allSortedMatchKeys = Object.keys(allMatches).sort((a, b) => {
-      const ma = allMatches[a], mb = allMatches[b];
-      const da = (ma.date||'9999') + (ma.time||'99:99');
-      const db = (mb.date||'9999') + (mb.time||'99:99');
-      return da.localeCompare(db);
-    });
+    _allSortedMatchKeys = Object.keys(allMatches).sort((a, b) => byKickoff(allMatches[a], allMatches[b]));
     sortedMatchKeys = [..._allSortedMatchKeys];
 
     const hasMatches = sortedMatchKeys.length > 0;
@@ -2189,7 +2195,8 @@ async function loadBetting() {
       return;
     }
 
-    document.getElementById('generated-at').textContent = data.generated_at ? 'Data ' + formatAge(data.generated_at) : '';
+    // the slip's own time (the engine's last T-30 scan), not a third "data" clock
+    document.getElementById('generated-at').textContent = data.generated_at ? 'Bet slip ' + formatAge(data.generated_at) : '';
 
     if (!window._liveClockStarted) {
       window._liveClockStarted = true;

@@ -992,6 +992,19 @@ async function loadCredits() {
     const data = await fetch('/api/credits').then(r => r.json());
     if (data.error || !data.monthly_limit) return;
     ODDS_PLAN = data;
+    const costs = data.action_costs || {};
+    document.querySelectorAll('[data-cost]').forEach(el => {
+      const n = costs[el.dataset.cost];
+      if (n !== undefined) el.textContent = costLabel(n);
+    });
+    if (data.key_set === false) {
+      // No key: no credits to count. The card said "500 · 0 of 500 used".
+      document.getElementById('ps-credits').textContent = 'No key';
+      document.getElementById('ps-credits-sub').innerHTML =
+        '<span style="font-size:10px;color:var(--text-tertiary);">no Odds API key &middot; free prices, paper only</span>';
+      estimateCredits();
+      return;
+    }
     const limit = data.monthly_limit;
     // The API's own counter is the truth once a response has carried it this
     // month; until then, what this machine tracked.
@@ -1008,11 +1021,6 @@ async function loadCredits() {
         <div id="ps-credits-bar" class="pipe-progress__fill" style="width:${Math.min(pct,100)}%;background:${color};"></div>
       </div>`;
 
-    const costs = data.action_costs || {};
-    document.querySelectorAll('[data-cost]').forEach(el => {
-      const n = costs[el.dataset.cost];
-      if (n !== undefined) el.textContent = costLabel(n);
-    });
     estimateCredits();
   } catch { /* silent */ }
 }
@@ -1402,6 +1410,11 @@ function estimateCredits() {
   const el = document.getElementById('sched-estimate');
   if (!el) return;
   if (!ODDS_PLAN) { el.textContent = 'Est. --'; return; }
+  if (ODDS_PLAN.key_set === false) {
+    el.style.color = 'var(--text-tertiary)';
+    el.textContent = 'No Odds API key: nothing here is billed';
+    return;
+  }
   const costs = ODDS_PLAN.action_costs || {};
   const limit = ODDS_PLAN.monthly_limit;
   const extraN = document.getElementById('cfg-extra-times').value.split(',').filter(s => s.trim()).length;

@@ -1746,6 +1746,21 @@ def test_the_web_shows_used_of_the_configured_plan_and_refuses_what_lean_cannot_
     assert world.api.calls == [] and appmod._extra_markets_running is False
 
 
+def test_a_machine_with_no_key_has_no_credits_and_no_button_that_bills(world, monkeypatch):
+    """/system said "500 · 0 of 500 used · lean plan" and "Full Pipeline: up
+    to 2 credits" on a machine with no key: a plan's size is not a balance."""
+    import web.app as appmod
+
+    client = appmod.app.test_client()
+    assert client.get("/api/credits").get_json()["key_set"] is True
+    monkeypatch.setattr(of, "API_KEY", "")
+    credits = client.get("/api/credits").get_json()
+    assert credits["key_set"] is False
+    assert set(credits["action_costs"].values()) == {0} and len(credits["action_costs"]) == 6
+    system = (ROOT / "web" / "templates" / "system.html").read_text()
+    assert "data.key_set === false" in system and "ODDS_PLAN.key_set === false" in system
+
+
 def test_the_pages_carry_no_plan_and_no_credit_cost_of_their_own():
     """Every credit figure on /system and the dashboard comes from the API
     payloads above: the page that said "of 100,000" was right for one plan."""

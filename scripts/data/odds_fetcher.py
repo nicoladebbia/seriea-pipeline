@@ -654,6 +654,10 @@ def action_cost_estimates() -> Dict[str, int]:
     from the market lists the fetchers actually request (markets x regions). The
     web app prints these next to its buttons; a number typed into a template is
     how "Odds Snapshot ~12 credits" stayed on a button that makes no request."""
+    if not API_KEY:
+        # no key, no request: /system printed "Full Pipeline: up to 2 credits"
+        # beside "500 credits left" on a machine that had neither
+        return dict.fromkeys(("snapshot", "settle", "live_poll", "extra_markets", "smart_refresh", "pipeline"), 0)
     n_regions = len(REGIONS.split(","))
     bulk = len(MARKETS) * n_regions
     sweep = len(PER_EVENT_MARKETS) * n_regions * _plan.SERIE_A_MATCHES_PER_ROUND
