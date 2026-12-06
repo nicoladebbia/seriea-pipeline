@@ -361,6 +361,9 @@ def files(tmp_path, monkeypatch):
         "predictions": tmp_path / "upcoming" / "predictions.json",
         "european": tmp_path / "parsed" / "european_matches.json",
         "coppa": tmp_path / "parsed" / "coppa_italia_matches.json",
+        "model_1x2": tmp_path / "models" / "universal" / "catboost_no_odds.cbm",
+        "model_ou": tmp_path / "models" / "universal" / "over_under" / "ou_2_5_catboost_latest.cbm",
+        "quantiles": tmp_path / "models" / "universal" / "feature_quantiles.json",
     }
     monkeypatch.setattr(fb_mod, "features_path", lambda league=None: paths["frame"])
     monkeypatch.setattr(fb_mod, "upcoming_features_path", lambda league: paths["rows"])
@@ -437,9 +440,12 @@ def follow(files, monkeypatch):
         files("predictions", hours_ago=0)
         return {"predictions": [{}] * 10}
 
+    from scripts.utils import match_timing
+
     monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows", rebuild_rows)
     monkeypatch.setattr(ensemble_prediction_engine, "run_ensemble_predictions", predict)
     monkeypatch.setattr(over_under_model, "refresh_from_predictions", lambda: done.append("goals") or 10)
+    monkeypatch.setattr(match_timing, "fixtures_due", lambda *a, **k: 10)  # a matchweek inside the horizon
     return rfp.predictions_follow_the_frame, done
 
 
@@ -467,6 +473,127 @@ def test_rows_somebody_else_rebuilt_still_get_their_predictions(files, follow):
     files("predictions", hours_ago=4)
     files("rows", hours_ago=1)
     assert call()["predictions"] == 10 and done == ["predictions", "goals"]
+
+
+def test_a_released_model_is_followed_by_both_prediction_files(files, follow):
+    """The predictions are made from the rows AND the models. Only the rows
+    counted, so a release was followed by whoever remembered to run the engine
+    (the retrain did, on rows of before the frame it had just rebuilt)."""
+    call, done = follow
+    files("frame", hours_ago=6)
+    files("rows", hours_ago=5)
+    files("model_1x2", hours_ago=4.5)
+    files("model_ou", hours_ago=4.5)
+    files("predictions", hours_ago=4)
+    assert call()["predictions"] == 0 and done == []
+
+    files("model_ou", hours_ago=1)  # the matchweek retrain promoted O/U 2.5
+    out = call()
+    assert done == ["predictions", "goals"]  # the rows stand: only what the model feeds is made again
+    assert out["predictions"] == 10 and out["goal_predictions"] == 10
+
+    done.clear()
+    assert call()["predictions"] == 0 and done == []
+
+
+def test_a_file_the_engine_writes_beside_the_models_is_not_a_release(files, follow):
+    """feature_quantiles.json lives in the models folder and is written by
+    every prediction run: as a source it would put the predictions behind
+    themselves."""
+    call, done = follow
+    files("frame", hours_ago=6)
+    files("rows", hours_ago=5)
+    files("model_1x2", hours_ago=5)
+    files("predictions", hours_ago=4)
+    files("quantiles", hours_ago=1)
+    assert call()["predictions"] == 0 and done == []
+
+
+def test_a_release_the_engine_cannot_serve_waits_like_any_other(files, follow, monkeypatch):
+    from scripts.prediction import ensemble_prediction_engine
+
+    call, done = follow
+    tries = []
+    monkeypatch.setattr(ensemble_prediction_engine, "run_ensemble_predictions", lambda use_ensemble=True: tries.append(1) or {})
+    files("frame", hours_ago=6)
+    files("rows", hours_ago=5)
+    files("predictions", hours_ago=4)
+    files("model_1x2", hours_ago=1)
+    assert call()["error"] == "the prediction run wrote no predictions.json" and "goals" not in done
+    _later(monkeypatch, 5)
+    out = call()
+    assert tries == [1] and "a model has been released since" in out["waiting"]
+    files("model_1x2", hours_ago=0)  # another release: tried at once
+    call()
+    assert tries == [1, 1]
+
+
+def test_a_break_in_the_calendar_leaves_nothing_behind(files, follow, monkeypatch, caplog):
+    """20 December to 2 January is thirteen days and the horizon is ten: after
+    the last result of the year the frame is rebuilt, the rows cannot be (there
+    is no fixture to build one for) and every half hour said "fixture rows
+    still behind after a rebuild". Nothing is behind: there is nothing to serve."""
+    import logging
+
+    from scripts.utils import match_timing
+
+    call, done = follow
+    monkeypatch.setattr(match_timing, "fixtures_due", lambda *a, **k: 0)
+    monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows", lambda leagues=None: done.append("rows") or {})
+    files("rows", hours_ago=5)
+    files("predictions", hours_ago=4)
+    files("frame", hours_ago=1)
+    files("model_1x2", hours_ago=1)
+    with caplog.at_level(logging.WARNING):
+        out = call()
+    assert out == {"upcoming_features_built": {}, "predictions": 0, "goal_predictions": 0,
+                   "idle": "no fixture inside the serving horizon"}
+    assert done == [] and not caplog.records
+
+
+def test_a_calendar_nobody_can_read_is_not_a_break(files, follow, monkeypatch):
+    """None is not 0: with no calendar the build is still asked, and says what
+    it could not do."""
+    from scripts.utils import match_timing
+
+    call, done = follow
+    monkeypatch.setattr(match_timing, "fixtures_due", lambda *a, **k: None)
+    monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows", lambda leagues=None: done.append("rows") or {})
+    files("rows", hours_ago=5)
+    files("predictions", hours_ago=4)
+    files("frame", hours_ago=1)
+    out = call()
+    assert done == ["rows"] and "fixture rows still behind" in out["error"]
+
+
+def test_fixtures_due_counts_the_calendar_inside_the_horizon(tmp_path, monkeypatch):
+    import json
+    from datetime import datetime
+
+    from scripts.utils import match_timing
+
+    def fixture(day: str, home: str, away: str) -> dict:
+        return {"startTimestamp": datetime.fromisoformat(f"{day}T19:45:00+00:00").timestamp(),
+                "homeTeam": {"name": home}, "awayTeam": {"name": away}}
+
+    def at(day: str) -> datetime:
+        return datetime.fromisoformat(f"{day}T12:00:00+00:00")
+
+    calendar = tmp_path / "fixtures_2026_2027.json"
+    calendar.write_text(json.dumps([
+        fixture("2026-12-19", "Inter", "Lecce"), fixture("2026-12-20", "Roma", "Genoa"),
+        fixture("2027-01-02", "Milan", "Torino"),
+    ]))
+    monkeypatch.setattr(match_timing, "_sofascore_fixture_files", lambda: [(calendar, "serie_a")])
+
+    assert match_timing.fixtures_due(now=at("2026-12-15")) == 2
+    assert match_timing.fixtures_due(now=at("2026-12-21")) == 0  # the winter break: thirteen days, horizon ten
+    assert match_timing.fixtures_due(now=at("2026-12-24")) == 1
+    assert match_timing.fixtures_due(league="premier_league", now=at("2026-12-15")) is None  # no calendar of that league
+    calendar.write_text("not json")
+    assert match_timing.fixtures_due(now=at("2026-12-15")) is None
+    calendar.unlink()
+    assert match_timing.fixtures_due(now=at("2026-12-15")) is None
 
 
 def _later(monkeypatch, minutes: float) -> None:

@@ -338,3 +338,31 @@ def _load_sofascore_fixtures(
                 "league": league,
             })
     return out
+
+
+def fixtures_due(
+    league: str = "serie_a",
+    now: datetime | None = None,
+    horizon_days: int = UPCOMING_HORIZON_DAYS,
+) -> int | None:
+    """How many fixtures of ``league`` the season calendar lists inside the
+    serving horizon, or None when no calendar of the league can be read.
+
+    0 is a break longer than the horizon (20 December to 2 January, the March
+    internationals, the summer): no fixture row and no prediction is owed, and
+    a job that finds none has nothing to report. None is not 0: a calendar
+    that is missing or unreadable says nothing about what is to be played.
+    """
+    readable: List[Tuple[Path, str]] = []
+    for path, file_league in _sofascore_fixture_files():
+        if file_league != league:
+            continue
+        try:
+            rows = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(rows, list) and rows:
+            readable.append((path, file_league))
+    if not readable:
+        return None
+    return len(_load_sofascore_fixtures(now or now_utc(), files=readable, horizon_days=horizon_days))

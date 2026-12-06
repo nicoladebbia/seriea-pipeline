@@ -161,15 +161,56 @@ def _refresh_upcoming_feature_rows(summary: Dict, leagues: list = None,
         log.warning(f"Upcoming feature rows: {e}")
 
 
-def _predictions_behind_served_rows(league: str = "serie_a") -> bool:
-    """Were the predictions on file made before the served fixture rows were
-    last built? Then they are a result (or a source refresh) behind."""
+def served_model_files() -> list:
+    """What a prediction is computed with, beside the fixture rows: the served
+    models and the metadata their serving corrections are read from (the 1X2
+    class bias, the xG goal shift). Each trainer replaces its files only when
+    its gate passes, so a newer file here is a release."""
+    universal = DATA_DIR / "models" / "universal"
+    return [
+        universal / "catboost_no_odds.cbm",
+        universal / "catboost_no_odds_metadata.json",
+        universal / "xg_home.cbm",
+        universal / "xg_away.cbm",
+        universal / "xg_metadata.json",
+        universal / "over_under" / "ou_1_5_catboost_latest.cbm",
+        universal / "over_under" / "ou_2_5_catboost_latest.cbm",
+    ]
+
+
+def _prediction_sources(league: str = "serie_a") -> list:
+    from features.build import upcoming_features_path
+
+    return [upcoming_features_path(league), *served_model_files()]
+
+
+def _predictions_behind(league: str = "serie_a") -> str | None:
+    """Why the predictions on file must be made again, or None while they stand.
+
+    They are made from the served fixture rows and the served models, so they
+    are behind the moment either is rewritten: the rows were built again (a
+    result, or a source refresh), or a trainer released a model. Until
+    2026-12-06 only the rows counted, and the matchweek retrain ran the engine
+    itself after a release: on the rows of before the frame it had just
+    rebuilt, with a log line that read a key the engine does not return
+    ("0 matches predicted with new model" over thirteen), and counting an
+    engine that wrote nothing as a refresh.
+    """
     try:
         from features.build import upcoming_features_path
+
         rows, predictions = upcoming_features_path(league), DATA_DIR / "upcoming" / "predictions.json"
-        return rows.exists() and predictions.exists() and predictions.stat().st_mtime < rows.stat().st_mtime
+        if not (rows.exists() and predictions.exists()):
+            return None
+        made = predictions.stat().st_mtime
+        if rows.stat().st_mtime > made:
+            return "the fixture rows have been rebuilt since"
+        released = [p.name for p in served_model_files() if p.exists() and p.stat().st_mtime > made]
+        if released:
+            return f"a model has been released since ({', '.join(released)})"
     except OSError:
-        return False
+        return None
+    return None
 
 
 def _goal_predictions_follow(context: str) -> int:
@@ -226,14 +267,16 @@ def _newest(paths: list) -> float:
 
 
 def predictions_follow_the_frame(leagues: list = None) -> Dict:
-    """Bring what a rebuilt frame leaves a build behind up to it: the served
-    fixture rows, then the predictions made from them (1X2 and goals).
+    """Bring what a rebuilt frame or a released model leaves behind up to it:
+    the served fixture rows, then the predictions made from them and from the
+    served models (1X2 and goals).
 
     Keyed on the files, never on the caller: the rows are built again when the
     frame (or a cup list) is newer than they are, the predictions when the rows
-    are newer than they are, whoever rebuilt either. The settlement job calls
-    this after every ingest (it is the first to see a final whistle and
-    rebuilds the frame); a call with nothing behind costs a few stat() calls.
+    or a served model are newer than they are, whoever rebuilt or released
+    either. The settlement job calls this after every ingest (it is the first
+    to see a final whistle and rebuilds the frame) and the matchweek retrain
+    after a release; a call with nothing behind costs a few stat() calls.
     Never on the T-30 path.
 
     A step that leaves its file behind is named in ``error`` and waits
@@ -241,10 +284,21 @@ def predictions_follow_the_frame(leagues: list = None) -> Dict:
     the job runs every five minutes, and a rows build is a minute of work and a
     weather forecast per fixture.
     """
-    from features.build import upcoming_features_path, upcoming_rows_sources, upcoming_rows_stale
+    from features.build import upcoming_rows_sources, upcoming_rows_stale
+    from scripts.utils.match_timing import fixtures_due
 
     out: Dict = {"upcoming_features_built": {}, "predictions": 0, "goal_predictions": 0}
     why = upcoming_rows_stale()
+    if not why and not _predictions_behind():
+        return out
+    if fixtures_due() == 0:
+        # A break in the calendar longer than the horizon (20 December to 2
+        # January, the March internationals, the summer): there is no fixture
+        # to build a row or a prediction for, and nothing is behind. A
+        # calendar that cannot be read (None) is not a break: carry on, and
+        # let the build say what it could not do.
+        out["idle"] = "no fixture inside the serving horizon"
+        return out
     if why:
         basis = _newest(upcoming_rows_sources())
         if _follow_left_behind("rows", basis):
@@ -256,11 +310,12 @@ def predictions_follow_the_frame(leagues: list = None) -> Dict:
             if still:
                 out["error"] = f"fixture rows still behind after a rebuild: {still}"
                 log.warning("Served rows not brought up to the frame: %s", still)
-    if not _predictions_behind_served_rows():
+    behind = _predictions_behind()
+    if not behind:
         return out
-    rows_built = _newest([upcoming_features_path("serie_a")])
-    if _follow_left_behind("predictions", rows_built):
-        out.setdefault("waiting", f"predictions: the last run wrote none, tried again in {FOLLOW_RETRY_MIN} min at most")
+    sources_at = _newest(_prediction_sources())
+    if _follow_left_behind("predictions", sources_at):
+        out.setdefault("waiting", f"predictions ({behind}): the last run wrote none, tried again in {FOLLOW_RETRY_MIN} min at most")
         return out
     failure = ""
     try:
@@ -268,18 +323,18 @@ def predictions_follow_the_frame(leagues: list = None) -> Dict:
         out["predictions"] = len(run_ensemble_predictions().get("predictions", []))
     except Exception as e:  # noqa: BLE001 - reported; tried again after FOLLOW_RETRY_MIN
         failure = f"{type(e).__name__}: {e}"
-    if _predictions_behind_served_rows():
+    if _predictions_behind():
         # raised, or returned without writing: the goals file is made FROM
         # predictions.json, and refreshing it now would re-stamp the old one.
         failure = failure or "the prediction run wrote no predictions.json"
-        _follow_mark("predictions", rows_built, failure)
-        log.warning("predictions not refreshed after the fixture rows were rebuilt: %s", failure)
+        _follow_mark("predictions", sources_at, failure)
+        log.warning("predictions not refreshed (%s): %s", behind, failure)
         out["error"] = failure
         return out
     _follow_mark("predictions", None)
-    out["goal_predictions"] = _goal_predictions_follow("after a frame rebuild")
-    log.info("Predictions follow the frame: %d fixture rows, %d predictions, %d goal predictions",
-             sum(out["upcoming_features_built"].values()), out["predictions"], out["goal_predictions"])
+    out["goal_predictions"] = _goal_predictions_follow(behind)
+    log.info("Predictions follow their sources (%s): %d fixture rows, %d predictions, %d goal predictions",
+             behind, sum(out["upcoming_features_built"].values()), out["predictions"], out["goal_predictions"])
     return out
 
 
@@ -704,12 +759,12 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             # ... or the served rows have been rebuilt since (a result landed,
             # here or in the settlement job): the predictions on file are from
             # before it.
-            rows_moved = _predictions_behind_served_rows()
-            should_regenerate = bool(new_fixtures) or (odds_were_refreshed and predictions_stale) or rows_moved
+            behind = _predictions_behind()
+            should_regenerate = bool(new_fixtures) or (odds_were_refreshed and predictions_stale) or bool(behind)
 
             if should_regenerate:
-                if rows_moved:
-                    print(f"  Fixture rows rebuilt since the last predictions — regenerating")
+                if behind:
+                    print(f"  Predictions are behind ({behind}): regenerating")
                 elif not new_fixtures:
                     print(f"  Odds refreshed & predictions >3h old — regenerating with fresh odds")
 
