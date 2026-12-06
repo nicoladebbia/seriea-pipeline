@@ -2058,3 +2058,15 @@ def test_a_nearly_empty_allowance_starves_the_closing_capture_last(world):
     assert min(c["remaining"] for c in api.paid("closing")) < of.HARD_STOP_REMAINING
     # a refused commit is refused WHOLE: no bulk call paid for a slot whose lines could not follow
     assert all(_slot_calls(api, "T-30", kickoff, 45, 10) == [] for kickoff in slots if kickoff > refused[0]["at"])
+
+
+def test_a_job_with_no_key_logs_no_warning_of_its_own(monkeypatch, caplog):
+    """The monitor carries the one standing WARNING about a missing key. Every
+    job is a new process: said at WARNING by each, it was 44 identical lines
+    in one evening's pre-kickoff log."""
+    monkeypatch.setattr(of, "API_KEY", "")
+    monkeypatch.setattr(of, "_KEY_WARNED", False)
+    with caplog.at_level("INFO"):
+        assert of.check_api_key() is False and of.check_api_key() is False
+    said = [r for r in caplog.records if "ODDS_API_KEY not set" in r.getMessage()]
+    assert len(said) == 1 and said[0].levelname == "INFO"

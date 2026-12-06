@@ -156,13 +156,16 @@ _KEY_WARNED = False
 
 
 def check_api_key() -> bool:
-    """Check if API key is configured. A missing key is said once per process:
-    running without one is a supported state (the free fixtures file prices the
-    slate on paper), not an error to repeat for every market."""
+    """Check if API key is configured. A missing key is said once per process,
+    at INFO: running without one is a supported state (the free fixtures file
+    prices the slate on paper), and the standing WARNING about it is the
+    health monitor's (monitor.check_odds_api_key, shown on /system and pushed
+    once). Most jobs are a new process every few minutes: at WARNING this
+    line was in the logs 44 times an evening, saying nothing new."""
     global _KEY_WARNED
     if not API_KEY:
         if not _KEY_WARNED:
-            log.warning("ODDS_API_KEY not set: no Odds API calls this run (free key at https://the-odds-api.com/)")
+            log.info("ODDS_API_KEY not set: no Odds API calls this run (free key at https://the-odds-api.com/)")
             _KEY_WARNED = True
         return False
     return True
