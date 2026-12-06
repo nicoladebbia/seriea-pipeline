@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -558,7 +559,7 @@ def _projection_floors(monkeypatch, feat: pd.DataFrame, date: str) -> dict:
     monkeypatch.setattr(app, "_player_engine", lambda: (feat, compute_position_base_rates(feat)))
     monkeypatch.setattr(app, "_load_json", lambda path, default=None: {})
     monkeypatch.setattr(pp, "_get_floor_calibration", lambda frame: {})
-    proj = {"match": "Inter vs Milan", "home_team": "Inter", "away_team": "Milan", "date": date}
+    proj: dict[str, Any] = {"match": "Inter vs Milan", "home_team": "Inter", "away_team": "Milan", "date": date}
     app._attach_player_floors({"Inter vs Milan": proj})
     return proj["player_floors"]
 

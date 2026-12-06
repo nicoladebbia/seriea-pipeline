@@ -94,7 +94,7 @@ def mismatched_calls(src: str) -> tuple[int, list[tuple[int, str, str]]]:
         names = [x.arg for x in a.posonlyargs + a.args]
         required = names[: len(names) - len(a.defaults)]
         required += [x.arg for x, dflt in zip(a.kwonlyargs, a.kw_defaults) if dflt is None]
-        kw = {k.arg for k in node.keywords}
+        kw = {k.arg for k in node.keywords if k.arg is not None}
         given = set(names[: len(node.args)]) | kw
         if len(node.args) > len(names):
             bad.append((node.lineno, name, f"{len(node.args)} positional, takes {len(names)}"))

@@ -368,8 +368,8 @@ def test_a_namesake_a_generation_apart_is_not_the_same_player(tmp_path) -> None:
     _squad(d, "2022_2023", [_player("Parma", "Mario Rossi", 1e6, age=19), _player("Parma", "Keeper", 4e6, age=31),
                              _player("Parma", "Third", 1e6, age=20)])
     values = preseason_player_values(d)
-    values = values[values["season"] == "2022-2023"].set_index("player_key")["value"]
-    assert pd.isna(values["mario rossi"]) and values["keeper"] == pytest.approx(4e6)
+    by_player = values[values["season"] == "2022-2023"].set_index("player_key")["value"]
+    assert pd.isna(by_player["mario rossi"]) and by_player["keeper"] == pytest.approx(4e6)
 
 
 def test_a_squad_mostly_without_a_known_value_is_blank_not_cheap(tmp_path) -> None:

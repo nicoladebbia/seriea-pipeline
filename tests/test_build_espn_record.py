@@ -16,8 +16,10 @@ import copy
 import json
 import math
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -30,10 +32,10 @@ from scripts.models import shot_xg as sx
 
 FIXTURES = Path(__file__).parent / "fixtures" / "espn"
 
-OLD = {"season": "2025-2026", "event_id": 736891, "day": "20251109", "date": "2025-11-09"}
-NEW = {"season": "2026-2027", "event_id": 401874980, "day": "20261027", "date": "2026-10-27"}
+OLD: dict[str, Any] = {"season": "2025-2026", "event_id": 736891, "day": "20251109", "date": "2025-11-09"}
+NEW: dict[str, Any] = {"season": "2026-2027", "event_id": 401874980, "day": "20261027", "date": "2026-10-27"}
 # The 2025-26 specimen filed again as a match played a year earlier.
-CLONE = {"season": "2024-2025", "event_id": 700001, "day": "20241110", "date": "2024-11-10"}
+CLONE: dict[str, Any] = {"season": "2024-2025", "event_id": 700001, "day": "20241110", "date": "2024-11-10"}
 UNPLAYED_ID = 401879999
 
 PENALTY_XG = 0.77
@@ -222,7 +224,7 @@ def _write_ground_truth(path: Path) -> None:
 
 
 @pytest.fixture
-def world(tmp_path, monkeypatch) -> World:
+def world(tmp_path, monkeypatch) -> Iterator[World]:
     root, sofa = tmp_path / "archive", tmp_path / "sofascore"
     unused = tmp_path / "default-archive-must-stay-empty"
     tables = {
@@ -283,7 +285,9 @@ def _parsed(spec: dict) -> dict:
     if spec is CLONE:
         board["events"][0]["id"] = str(CLONE["event_id"])
         board["events"][0]["date"] = "2024-11-10T14:00Z"
-    return er.parse_summary(_fixture_summary(spec), er.match_from_event(board["events"][0], spec["season"]))
+    match = er.match_from_event(board["events"][0], spec["season"])
+    assert match is not None
+    return er.parse_summary(_fixture_summary(spec), match)
 
 
 def _rows_of(frame: pd.DataFrame, event_id: int) -> pd.DataFrame:
@@ -298,7 +302,7 @@ def _without(frame: pd.DataFrame, event_id: int) -> pd.DataFrame:
 
 def _counts(frame: pd.DataFrame) -> dict[int, int]:
     key = "event_id" if "event_id" in frame else "match_id"
-    return frame.groupby(frame[key].astype(int)).size().to_dict()
+    return {int(cast(Any, k)): int(v) for k, v in frame.groupby(frame[key].astype(int)).size().items()}
 
 
 def _rewrite(path: Path, edit) -> None:
@@ -810,7 +814,7 @@ def test_an_unreadable_re_download_does_not_delete_the_rows_already_on_record(wo
 
 def _plain(frame: pd.DataFrame) -> pd.DataFrame:
     """Values only: one spelling for "empty", so None and NaN compare as the same nothing."""
-    return frame.astype(object).where(frame.notna(), None).reset_index(drop=True)
+    return frame.astype(object).where(frame.notna(), cast(Any, None)).reset_index(drop=True)
 
 
 def _foreign_rows(match_id: int) -> dict[str, pd.DataFrame]:

@@ -57,7 +57,7 @@ def season_file(tmp_path, monkeypatch) -> Path:
 
 
 def _use(monkeypatch, site: _Site) -> _Site:
-    monkeypatch.setattr(odds.requests, "get", site.get)
+    monkeypatch.setattr("scraper.odds.requests.get", site.get)
     return site
 
 

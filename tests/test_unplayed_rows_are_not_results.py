@@ -32,7 +32,7 @@ OPPONENTS = ["Lazio", "Milan", "Inter", "Napoli", "Genoa", "Parma", "Lecce", "Co
 
 def _matches(fixtures: int) -> pd.DataFrame:
     """Roma at home eight times, then `fixtures` unplayed home matches."""
-    rows = []
+    rows: list[tuple[str, str, str, float, float]] = []
     for i, ((gs, gc), opp) in enumerate(zip(PLAYED, OPPONENTS, strict=True)):
         rows.append((f"2026-09-{1 + 3 * i:02d}", "Roma", opp, gs, gc))
     for k in range(fixtures):
@@ -131,7 +131,7 @@ def _league(fixtures: int) -> pd.DataFrame:
         [("Milan", "Lazio", 0, 0), ("Roma", "Inter", 3, 0)],
         [("Milan", "Roma", 0, 1), ("Inter", "Lazio", 0, 2)],
     ]
-    rows = []
+    rows: list[tuple[str, str, str, float, float]] = []
     for r, games in enumerate(rounds):
         for home, away, hs, as_ in games:
             rows.append((f"2026-09-{1 + 4 * r:02d}", home, away, hs, as_))

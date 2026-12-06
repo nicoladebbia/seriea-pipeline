@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -118,7 +119,7 @@ def _side(rng, season: str, club: str, lam: float) -> tuple[list[dict], list[dic
     count = int(rng.integers(7, 15))
     raw = rng.gamma(0.7, 1.0, count)
     xg = np.clip(raw / raw.sum() * lam * np.exp(rng.normal(0.0, 0.25)), 0.02, 0.8)
-    shots = []
+    shots: list[dict[str, Any]] = []
     for value in xg:
         shooter = int(rng.choice(outfield, p=pull / pull.sum()))
         helper = int(rng.choice([slot for slot in outfield if slot != shooter]))
@@ -333,7 +334,7 @@ def _family(columns: list[str], family: str) -> list[str]:
 
 
 def _event_of(league: League, row: int) -> int:
-    return int(league.meta.loc[row, "event_id"])
+    return int(league.meta["event_id"].loc[row])
 
 
 def _row_of(league: League, event: int) -> int:
@@ -533,8 +534,8 @@ def test_a_match_never_describes_itself(league, tmp_path, shift_days):
 def _unjoined(league: League, row: int, shift_days: int) -> pd.DataFrame:
     """The frame with one club of one match spelled the way ESPN does not: that row joins to no event."""
     frame = league.frame.copy()
-    frame.loc[row, "away_team"] = frame.loc[row, "away_team"] + " Calcio"
-    frame.loc[row, "match_date"] += pd.Timedelta(shift_days, unit="D")
+    frame.loc[row, "away_team"] = str(frame["away_team"].loc[row]) + " Calcio"
+    frame.loc[row, "match_date"] = frame["match_date"].loc[row] + pd.Timedelta(shift_days, unit="D")
     return frame
 
 
@@ -543,11 +544,11 @@ def _own_squad_after_sabotage(league: League, frame: pd.DataFrame, row: int, dir
     clean = run(league.tables, frame, directory / "clean")
     dirty = run(sabotage(league.tables, event), frame, directory / "dirty")
     squad = [c for c in es_columns(clean) if c.startswith("home_es_sq_")]
-    assert len(squad) == 11 and clean.loc[row, squad].notna().all()
+    assert len(squad) == 11 and clean[squad].loc[row].notna().all()
     # the sabotage is in the player table whatever the frame calls the clubs: the home club's next match sees it
-    nxt, side = _next_row(frame, frame.loc[row, "home_team"], frame.loc[row, "match_date"])
+    nxt, side = _next_row(frame, str(frame["home_team"].loc[row]), frame["match_date"].loc[row])
     assert dirty.loc[nxt, f"{side}_es_sq_xg90"] != clean.loc[nxt, f"{side}_es_sq_xg90"]
-    return clean.loc[row, squad], dirty.loc[row, squad]
+    return clean[squad].loc[row], dirty[squad].loc[row]
 
 
 def test_a_row_that_joins_to_no_event_is_still_kept_from_its_own_match_by_the_date(league, tmp_path):
