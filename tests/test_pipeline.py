@@ -9,6 +9,8 @@ results file no trainer writes). A check here fails the test.
 """
 
 import importlib
+import json
+from datetime import datetime
 
 import pytest
 
@@ -125,3 +127,17 @@ def test_a_prediction_run_gives_one_well_formed_line_per_fixture(engine_artifact
         assert all(0.0 <= value <= 1.0 for value in values), (match, probabilities)
         assert sum(values) == pytest.approx(1.0, abs=0.01), (match, probabilities)
     assert len({prediction["match"] for prediction in predictions}) == len(predictions), "a fixture was predicted twice"
+
+    # ... and the run handed the file it wrote to the prediction archive: every
+    # fixture still to be played has the forecast of THIS run on file. (Three
+    # runs archived before they wrote and the T-30 run not at all, so the
+    # forecast on the confirmed line-ups was never the one kept.)
+    made = datetime.fromisoformat(written["generated_at"])
+    to_play = [p for p in predictions if p.get("commence_time")
+               and datetime.fromisoformat(p["commence_time"].replace("Z", "+00:00")) > made]
+    if to_play:
+        archive = json.loads((engine_artifacts_in_tmp / "upcoming" / "predictions_archive.json").read_text())
+        for prediction in to_play:
+            row = archive[f"{prediction['match']}_{str(prediction['date'])[:10]}"]
+            assert row["made_at"] == written["generated_at"], prediction["match"]
+            assert row["probabilities"] == pytest.approx(prediction["probabilities"]), prediction["match"]

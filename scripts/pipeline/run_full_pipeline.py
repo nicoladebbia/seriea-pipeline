@@ -434,11 +434,6 @@ def predictions_follow_the_frame(leagues: list = None) -> Dict:
     if _follow_left_behind("predictions", rows_built):
         out.setdefault("waiting", f"predictions: the last run wrote none, tried again in {FOLLOW_RETRY_MIN} min at most")
         return out
-    try:
-        from scripts.analysis.feedback_analyzer import archive_predictions
-        archive_predictions()
-    except Exception as e:  # noqa: BLE001 - the archive is the grader's copy; the refresh still runs
-        log.warning("predictions not archived before the refresh: %s", e)
     failure = ""
     try:
         from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
@@ -889,13 +884,6 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
                     print(f"  Fixture rows rebuilt since the last predictions — regenerating")
                 elif not new_fixtures:
                     print(f"  Odds refreshed & predictions >3h old — regenerating with fresh odds")
-
-                # Archive existing predictions first
-                try:
-                    from scripts.analysis.feedback_analyzer import archive_predictions
-                    archive_predictions()
-                except Exception:
-                    pass
 
                 # Run ensemble predictions (runs for ALL matches but we track which are new)
                 from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
@@ -1678,15 +1666,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     print(f"\n  Start Time: {now_local().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"  Mode: {mode_label}")
     print(f"  Bankroll: ${bankroll:.2f}")
-
-    # Archive previous predictions before they get overwritten
-    try:
-        from scripts.analysis.feedback_analyzer import archive_predictions
-        n = archive_predictions()
-        if n:
-            print(f"  Archived {n} previous predictions for tracking")
-    except Exception as e:
-        log.debug(f"Prediction archive skipped: {e}")
 
     odds = {}
     predictions = []

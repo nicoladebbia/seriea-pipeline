@@ -145,7 +145,7 @@ def test_archive_copies_lesson_fields(monkeypatch, tmp_path):
     monkeypatch.setattr(pdash, "ARCHIVE_PATH", tmp_path / "arch.json")
     shadow = {"base": {"prob_H": 0.4}, "adjusted": {"prob_H": 0.5},
               "ids": ["lesson_001"]}
-    (tmp_path / "preds.json").write_text(json.dumps({"predictions": [{
+    (tmp_path / "preds.json").write_text(json.dumps({"generated_at": "2026-09-09T00:00:00+00:00", "predictions": [{
         "match": "Roma vs Lazio", "home_team": "Roma", "away_team": "Lazio",
         "date": "2026-09-10", "predicted_outcome": "HOME",
         "lessons_applied": ["lesson_001"], "lessons_shadow": shadow}]}))

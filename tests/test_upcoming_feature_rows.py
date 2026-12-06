@@ -421,7 +421,6 @@ def test_only_stale_rows_are_built_again(files, monkeypatch):
 @pytest.fixture
 def follow(files, monkeypatch):
     """predictions_follow_the_frame with the three writers stubbed; returns (call, log)."""
-    from scripts.analysis import feedback_analyzer
     from scripts.models import over_under_model
     from scripts.pipeline import run_full_pipeline as rfp
     from scripts.prediction import ensemble_prediction_engine
@@ -439,7 +438,6 @@ def follow(files, monkeypatch):
         return {"predictions": [{}] * 10}
 
     monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows", rebuild_rows)
-    monkeypatch.setattr(feedback_analyzer, "archive_predictions", lambda: done.append("archive"))
     monkeypatch.setattr(ensemble_prediction_engine, "run_ensemble_predictions", predict)
     monkeypatch.setattr(over_under_model, "refresh_from_predictions", lambda: done.append("goals") or 10)
     return rfp.predictions_follow_the_frame, done
@@ -454,7 +452,7 @@ def test_a_rebuilt_frame_is_followed_by_the_rows_and_then_both_prediction_files(
 
     files("frame", hours_ago=1)  # the settlement job ingested a result
     out = call()
-    assert done == ["rows", "archive", "predictions", "goals"]  # the old predictions are archived first
+    assert done == ["rows", "predictions", "goals"]  # the engine archives what it writes, itself
     assert out == {"upcoming_features_built": {"serie_a": 10}, "predictions": 10, "goal_predictions": 10}
 
     done.clear()
@@ -468,7 +466,7 @@ def test_rows_somebody_else_rebuilt_still_get_their_predictions(files, follow):
     files("frame", hours_ago=6)
     files("predictions", hours_ago=4)
     files("rows", hours_ago=1)
-    assert call()["predictions"] == 10 and done == ["archive", "predictions", "goals"]
+    assert call()["predictions"] == 10 and done == ["predictions", "goals"]
 
 
 def _later(monkeypatch, minutes: float) -> None:
@@ -509,7 +507,7 @@ def test_a_prediction_run_that_fails_is_said_once_and_waits_before_it_is_tried_a
     _later(monkeypatch, 5)
     out = call()
     assert tries == [1] and "error" not in out and "predictions" in out["waiting"]
-    assert "goals" not in done and done.count("archive") == 1
+    assert "goals" not in done
     # half an hour later it is
     _later(monkeypatch, 31)
     assert call()["error"] == "RuntimeError: model file unreadable" and tries == [1, 1]

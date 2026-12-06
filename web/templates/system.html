@@ -676,7 +676,8 @@ function dotClass(ageHours) {
 // The risk gate's own verdict (data.risk_gate, written by the engine). The page
 // used to grade the drawdown itself on two typed thresholds (10% / 15%) and
 // said "LOW risk" while the gate had the stakes halved.
-function gateLabel(gate) {
+function gateLabel(gate, problem) {
+  if (!gate && problem) return { text: 'risk verdict unreadable', color: 'var(--amber)' };
   if (!gate) return { text: 'no risk verdict on file', color: 'var(--text-tertiary)' };
   if (!gate.allow_betting) return { text: 'betting paused', color: 'var(--red)' };
   if (gate.reduce_stakes) {
@@ -942,7 +943,7 @@ function renderStatusBar(data) {
   const brSubEl = document.getElementById('ps-bankroll-sub');
   if (bankroll) {
     brEl.textContent = eurFmt(bankroll);
-    const gate = gateLabel(data.risk_gate);
+    const gate = gateLabel(data.risk_gate, data.risk_gate_problem);
     brSubEl.innerHTML = `<span style="color:${gate.color};font-size:10px;">${gate.text}</span> <a href="/" style="color:var(--accent);font-size:10px;margin-left:4px;">Dashboard &rarr;</a>`;
   }
 
@@ -1188,8 +1189,11 @@ function renderHealthMonitor(data) {
   // What the monitor itself reported, then what this page can see from the
   // files: nothing here is a verdict of the page's own.
   const issues = [];
-  if (!mon) issues.push({ text: 'No monitor report on file', critical: false });
+  // "nothing there yet" and "could not read it" are two different things to be told
+  if (!mon && data.monitor_problem) issues.push({ text: 'The monitor report could not be read: ' + data.monitor_problem, critical: false });
+  else if (!mon) issues.push({ text: 'No monitor report on file', critical: false });
   else mon.issues.forEach(i => issues.push({ text: i.text, critical: i.level === 'CRITICAL' }));
+  if (!gate && data.risk_gate_problem) issues.push({ text: 'The risk gate verdict could not be read: ' + data.risk_gate_problem, critical: false });
   if (staleKeys.length) issues.push({ text: `Stale data: ${staleKeys.join(', ')}`, critical: false });
   if (gate && !gate.allow_betting) issues.push({ text: 'Betting paused: ' + (gate.reason || 'risk gate'), critical: true });
   else if (gate && gate.reduce_stakes) issues.push({ text: gate.reason || 'Stakes reduced by the risk gate', critical: false });
@@ -1230,7 +1234,7 @@ function renderHealthMonitor(data) {
   // Bankroll: the drawdown (ledger) and what the risk gate did about it
   if (bh.current_bankroll) {
     const dd = bh.drawdown || 0;
-    const g = gateLabel(gate);
+    const g = gateLabel(gate, data.risk_gate_problem);
     html += `<div style="margin-top:var(--space-3);background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
       <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Bankroll risk</div>
       <div style="display:flex;align-items:center;gap:var(--space-4);flex-wrap:wrap;">

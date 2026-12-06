@@ -209,6 +209,19 @@ def test_the_system_page_says_when_no_verdict_is_on_file(tmp_path, monkeypatch):
     """No gate file is "no verdict", never "no restriction"; no run is no run."""
     body = _system_payload(tmp_path, monkeypatch)
     assert body["risk_gate"] is None and body["monitor"] is None and body["last_run"] is None
+    assert body["risk_gate_problem"] == "" and body["monitor_problem"] == ""
+
+
+def test_a_verdict_file_that_cannot_be_read_is_not_a_verdict_nobody_gave(tmp_path, monkeypatch):
+    """Both read as "no verdict on file": nothing there yet and could not
+    read it are two different things to be told."""
+    body = _system_payload(tmp_path, monkeypatch, gate={"reduce_stakes": True}, monitor=["not", "a", "report"])
+    assert body["risk_gate"] is None and body["risk_gate_problem"] == "risk_state.json has no 'allow_betting'"
+    assert body["monitor"] is None and body["monitor_problem"] == "health_status.json has no 'overall_status'"
+
+    (tmp_path / "betting" / "risk_state.json").write_text('{"allow_betting": tr')   # cut off mid-write
+    with W.app.test_client() as client:
+        assert client.get("/api/system").get_json()["risk_gate_problem"] == "risk_state.json is not valid JSON"
 
 
 def test_no_second_dashboard_file_is_written_or_read():
@@ -231,6 +244,10 @@ def test_no_second_dashboard_file_is_written_or_read():
      ["betting paused", "Betting paused: Drawdown 26% over the limit", "Key valid, 480 of 500", "dot--green"],
      ["stakes at", "every bet is paper"]),
     (None, None, ["no risk verdict on file", "No monitor report on file", "not checked yet"], ["no restriction"]),
+    ("unreadable", "unreadable",
+     ["risk verdict unreadable", "The risk gate verdict could not be read: risk_state.json is not valid JSON",
+      "The monitor report could not be read: health_status.json has no 'overall_status'"],
+     ["no restriction", "no risk verdict on file", "No monitor report on file"]),
 ])
 def test_the_system_pages_health_card_draws_what_the_gate_and_the_monitor_said(tmp_path, gate, monitor, said, not_said):
     """The card is run in node on the payload: `node --check` does not see a
@@ -240,13 +257,18 @@ def test_the_system_pages_health_card_draws_what_the_gate_and_the_monitor_said(t
     with W.app.test_client() as client:
         html = client.get("/system").get_data(as_text=True)
     script = "\n".join(block["body"] for block in _inline_scripts(html))
+    problems = {"risk_gate_problem": "", "monitor_problem": ""}
+    if gate == "unreadable":
+        gate, monitor = None, None
+        problems = {"risk_gate_problem": "risk_state.json is not valid JSON",
+                    "monitor_problem": "health_status.json has no 'overall_status'"}
     served_monitor = None if monitor is None else {
         "timestamp": monitor["timestamp"], "overall_status": monitor["overall_status"],
         "issues": [{"level": level, "text": text} for level, text in monitor["issues"]],
         "odds_api_key": monitor["checks"]["odds_api_key"],
     }
     payload = {"data_freshness": {}, "bankroll_health": {"current_bankroll": 1019.19, "drawdown": 0.187},
-               "risk_gate": gate, "monitor": served_monitor}
+               "risk_gate": gate, "monitor": served_monitor, **problems}
     program = "\n".join([
         "const body = { innerHTML: '' };",
         "const badge = { textContent: '', style: {} };",

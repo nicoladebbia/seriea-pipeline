@@ -4595,6 +4595,30 @@ def _live_data_freshness(cached: dict) -> dict:
     return result
 
 
+def _verdict_file(path: Path, key: str) -> tuple[dict | None, str]:
+    """A verdict another job wrote, and why it could not be read when it could not.
+
+    (payload, "") when the file holds a JSON object with ``key``; (None, "")
+    when there is no file: nothing has been said yet. (None, reason) when a
+    file is there and is not that: the page said "no verdict on file" for an
+    unreadable gate file too, and "nothing there" is not "could not read it".
+    Read straight from disk: a verdict is not a thing to serve from a cache.
+    """
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return None, ""
+    except OSError as e:
+        return None, f"{path.name} could not be opened ({type(e).__name__})"
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return None, f"{path.name} is not valid JSON"
+    if not isinstance(payload, dict) or key not in payload:
+        return None, f"{path.name} has no '{key}'"
+    return payload, ""
+
+
 @app.route("/api/system")
 def api_system():
     """The system page's payload. Every count has one source: the bankroll and
@@ -4686,9 +4710,9 @@ def api_system():
     # run). This block said `can_bet: True, risk_level: "LOW"` as constants
     # while the gate had the stakes halved for drawdown. None = no verdict on
     # file, which the page says; it is never read as "no restriction".
-    gate = _load_json(BETTING_DIR / "risk_state.json", None)
+    gate, risk_gate_problem = _verdict_file(BETTING_DIR / "risk_state.json", "allow_betting")
     risk_gate = None
-    if isinstance(gate, dict) and "allow_betting" in gate:
+    if gate is not None:
         risk_gate = {
             "allow_betting": bool(gate.get("allow_betting")),
             "reduce_stakes": bool(gate.get("reduce_stakes")),
@@ -4698,9 +4722,9 @@ def api_system():
     # The monitor's own report (every 30 min): its verdict, its issue lines
     # and what it found about the Odds API key. The page drew two green "API
     # key" dots from nothing.
-    monitor_raw = _load_json(DATA_DIR / "monitoring" / "health_status.json", None)
+    monitor_raw, monitor_problem = _verdict_file(DATA_DIR / "monitoring" / "health_status.json", "overall_status")
     monitor = None
-    if isinstance(monitor_raw, dict) and "overall_status" in monitor_raw:  # an absent file reads as {}
+    if monitor_raw is not None:
         key_check = (monitor_raw.get("checks") or {}).get("odds_api_key")
         monitor = {
             "timestamp": monitor_raw.get("timestamp"),
@@ -4743,6 +4767,9 @@ def api_system():
         "last_run_status": run_state.get("last_run_status") or None,
         "bankroll_health": bankroll_health,
         "risk_gate": risk_gate,
+        # "" when the verdict was read or there is none; else why it could not be
+        "risk_gate_problem": risk_gate_problem,
+        "monitor_problem": monitor_problem,
         "monitor": monitor,
         "metrics": metrics,
         "data_freshness": _live_data_freshness(quality.get("data_freshness", {})),

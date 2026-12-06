@@ -2,7 +2,8 @@
 """FEEDBACK ANALYZER - the prediction archive and its grader
 
 archive_predictions() keeps, per match, the forecast it was served with at
-kickoff (predictions_archive.json). The rest reads that archive against
+kickoff (predictions_archive.json); the prediction engine calls it right
+after it writes predictions.json. The rest reads that archive against
 matches.parquet: per-method Brier scores, factor effectiveness, xG accuracy.
 
 Outputs: data/feedback/analysis.json
@@ -88,13 +89,45 @@ def _day(value) -> datetime | None:
         return None
 
 
-def archive_predictions(now: datetime | None = None) -> int:
+def _when(value) -> datetime | None:
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+
+
+def _made_at(payload, from_file: bool, now: datetime) -> datetime:
+    """When a predictions file was made: its own ``generated_at``; for a file
+    on disk that does not say, when it was last written; else now."""
+    made = _when(payload.get("generated_at")) if isinstance(payload, dict) else None
+    if made is None and from_file:
+        try:
+            made = datetime.fromtimestamp(PREDICTIONS_PATH.stat().st_mtime, tz=UTC)
+        except OSError:
+            made = None
+    return made or now
+
+
+def archive_predictions(now: datetime | None = None, served: dict | None = None) -> int:
     """Keep the forecast each match was SERVED WITH AT KICKOFF. Returns rows written.
 
-    Called before every run that rewrites predictions.json. A match's row is
-    replaced by each call while the match is still to be played and frozen
-    from its kickoff on: what the grader reads is the last number anybody
-    could have acted on, and never one made with the match under way.
+    Called by the prediction engine right after it writes predictions.json
+    (``served`` is that payload; with none the file on disk is read). A
+    match's row is replaced by every forecast MADE before its kickoff and by
+    none made from kickoff on: what the grader reads is the last number
+    anybody could have acted on, and never one made with the match under way.
+
+    The clock is the file's own ``generated_at``, not the time of this call.
+    For half a day on 2026-12-05 the rule was "replace until kickoff" with the
+    call's time as the clock, and the call sat BEFORE each run's write: the
+    archive held the file of the run before the last. Saturday evening's file
+    says 60%, Sunday's 07:00 run archives it and writes 65%, the T-30 run
+    writes 70% on the confirmed line-ups and archives nothing (it never
+    called), the next run after kickoff finds the match started: 60% in the
+    archive, stamped 07:00, beside 70% in the component ledger, which reads
+    the current file at every tick. Archiving after the write, keyed on when
+    the forecast was made, cannot miss a writer or take a late file.
 
     Until 2026-12-05 the FIRST forecast ever archived for a match was kept
     and every later one dropped. Predictions look two rounds ahead, so the
@@ -103,18 +136,24 @@ def archive_predictions(now: datetime | None = None) -> int:
     between had been played; and on the day the served 1X2 became the gated
     model alone, all sixteen fixtures on file stayed archived as the typed
     blend of that morning (Inter v Torino 66% in the archive, 84% served).
-    The component ledger (scripts/prediction/component_ledger.snapshot) has
-    always frozen at kickoff; the two records follow one rule now.
 
-    A row with no kickoff time: one dated before today is never taken, one
-    already on file is left as it is (nothing says whether the match has
-    started), a new one is added. A fixture whose date moved keeps one row.
+    ``made_at`` is when the forecast was made, ``archived_at`` when it was
+    copied here, ``first_archived_at`` when this match first got a row. A row
+    on file made at the same time or later is left alone, so a second call
+    on the same file writes nothing.
+
+    A row with no kickoff time: one dated before the day the forecast was
+    made is never taken, one already on file is left as it is (nothing says
+    whether the match has started), a new one is added. A fixture whose date
+    moved keeps one row.
     """
     now = now or now_utc()
-    preds = load_json_safe(PREDICTIONS_PATH, default=[])
+    from_file = served is None
+    preds = load_json_safe(PREDICTIONS_PATH, default=[]) if from_file else served
     predictions = preds if isinstance(preds, list) else (preds or {}).get("predictions", [])
     if not predictions:
         return 0
+    made = _made_at(preds, from_file, now)
 
     archive = load_json_safe(ARCHIVE_PATH, default={})
     if not isinstance(archive, dict):
@@ -134,27 +173,36 @@ def archive_predictions(now: datetime | None = None) -> int:
         day = _day(match_date)
         pair = (pred.get("home_team"), pred.get("away_team"))
         if kickoff is None:
-            if on_file is not None or (day is not None and day.date() < now.date()):
+            if on_file is not None or (day is not None and day.date() < made.date()):
                 continue
-        elif now >= kickoff:
+        elif made >= kickoff:
             continue
-        elif day is not None and all(pair):
-            # Still to play, so any other row of this pair near it is this
-            # fixture under the date it had before it was moved: one match,
-            # one row, or the grader's +-3 day join counts it twice.
-            for other_key, other in list(archive.items()):
-                if other_key == key or not isinstance(other, dict):
+        else:
+            if isinstance(on_file, dict):
+                # a row written before rows carried `made_at` was copied from the
+                # file that was current at its `archived_at`: a file made at or
+                # before that moment is that same file
+                on_file_made = _when(on_file.get("made_at")) or _when(on_file.get("archived_at"))
+                if on_file_made is not None and on_file_made >= made:
                     continue
-                if (other.get("home_team"), other.get("away_team")) != pair:
-                    continue
-                other_day = _day(other.get("date"))
-                if other_day is not None and abs(other_day - day) <= timedelta(days=MOVED_FIXTURE_DAYS):
-                    on_file = on_file or other
-                    del archive[other_key]
+            if day is not None and all(pair):
+                # Made before this kickoff, so any other row of this pair near it
+                # is this fixture under the date it had before it was moved: one
+                # match, one row, or the grader's +-3 day join counts it twice.
+                for other_key, other in list(archive.items()):
+                    if other_key == key or not isinstance(other, dict):
+                        continue
+                    if (other.get("home_team"), other.get("away_team")) != pair:
+                        continue
+                    other_day = _day(other.get("date"))
+                    if other_day is not None and abs(other_day - day) <= timedelta(days=MOVED_FIXTURE_DAYS):
+                        on_file = on_file or other
+                        del archive[other_key]
 
         stamp = now.isoformat()
         row = {field: pred.get(field, absent) for field, absent in ARCHIVED_FIELDS.items()}
         row["date"] = match_date
+        row["made_at"] = made.isoformat()
         row["archived_at"] = stamp
         row["first_archived_at"] = (on_file or {}).get("first_archived_at") or (on_file or {}).get("archived_at") or stamp
         archive[key] = row
@@ -162,7 +210,8 @@ def archive_predictions(now: datetime | None = None) -> int:
 
     if written:
         atomic_write_json(ARCHIVE_PATH, archive, indent=2, default=str)
-        log.info("Archived %d predictions still to be played (%d on file)", written, len(archive))
+        log.info("Archived %d forecasts made %s, before their kickoff (%d on file)",
+                 written, made.strftime("%Y-%m-%d %H:%M"), len(archive))
     return written
 
 
@@ -214,9 +263,11 @@ def match_predictions_to_results(league: str | None = "serie_a"):
     analyzer graded 2 matches ever and every downstream gate sat in
     cold_start forever. matches.parquet holds every settled result.
 
-    Archive entries are first-write-wins pre-kickoff snapshots (verified
-    2026-09-05: 0 of 216 archived after their match date), so grades are
-    ex-ante — of the EARLIEST forecast vintage, not the T-30 refresh.
+    An archive entry is the last forecast MADE before its match kicked off
+    (`archive_predictions`; `made_at` on the row), so grades are ex-ante and
+    of the number served at kickoff. Rows archived before 2026-12-05 are the
+    FIRST forecast ever made for their match (first-write-wins until then;
+    verified 2026-09-05: 0 of 216 archived after their match date).
 
     Join key: (date, normalized home, normalized away), with a ±3-day
     fallback. Measured 2026-09-07 over the whole archive: 185 entries land on

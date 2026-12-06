@@ -90,7 +90,7 @@ Predictions must include `home_team` and `away_team` as separate fields, not jus
 
 ### `predictions.json empty after pipeline run`
 
-The pipeline overwrites `predictions.json` on each run. Before it does, the forecast of every match still to play is copied to `predictions_archive.json` (`feedback_analyzer.archive_predictions`; a match's row is frozen at its kickoff). To look at it:
+The pipeline overwrites `predictions.json` on each run. Right after each write the engine copies the forecast of every match still to play to `predictions_archive.json` (`feedback_analyzer.archive_predictions`; a match's row is the last forecast made before its kickoff). To look at it:
 
 ```bash
 # Check archive

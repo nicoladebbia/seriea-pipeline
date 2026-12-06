@@ -970,17 +970,18 @@ def check_calibration_drift() -> Dict:
                 continue
             hs, as_ = res[k]
             act = "home" if hs > as_ else ("away" if as_ > hs else "draw")
+            # the window is the latest forecasts: when each was MADE (rows from
+            # before 2026-12-05 only say when they were copied to the archive)
+            made = p.get("made_at") or p.get("archived_at", "")
             money, layer = _money_probs(p)
             if money:
                 call = max(money, key=money.get)
-                graded.append((p.get("archived_at", ""), float(money[call]),
-                               int(call == act)))
+                graded.append((made, float(money[call]), int(call == act)))
                 layers[layer] = layers.get(layer, 0) + 1
             disp = p.get("probabilities") or {}
             if disp:
                 dcall = max(disp, key=disp.get)
-                graded_disp.append((p.get("archived_at", ""), float(disp[dcall]),
-                                    int(dcall == act)))
+                graded_disp.append((made, float(disp[dcall]), int(dcall == act)))
         graded.sort()
         window = [(g[1], g[2]) for g in graded[-CALIB_WINDOW:]]
         out["n"] = len(window)

@@ -3893,7 +3893,27 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
     atomic_write_json(output_path, output, indent=2, cls=_NumpySafeEncoder)
 
     log.info(f"\nSaved {league_display} ensemble predictions to {output_path}")
+    if league == "serie_a":
+        _archive_for_the_grader(output)
     return output
+
+
+def _archive_for_the_grader(output: Dict) -> None:
+    """Hand the file just written to the prediction archive (the grader's copy
+    of what each match was served with at kickoff).
+
+    Here, at the one place every writer of predictions.json goes through. The
+    archive was called by three of the pipeline's runs BEFORE they wrote, and
+    by neither the T-30 run nor the weekly retrain's refresh: the forecast on
+    the confirmed line-ups, the last one before kickoff, was never kept. A
+    failure costs the grader a row, never the predictions."""
+    try:
+        from scripts.analysis.feedback_analyzer import archive_predictions
+
+        # what a reader of the file gets: plain JSON types, no numpy
+        archive_predictions(served=json.loads(json.dumps(output, cls=_NumpySafeEncoder)))
+    except Exception as e:  # noqa: BLE001 - the file is written; say the archive is not
+        log.warning("predictions.json written but not archived for the grader: %s", e)
 
 
 def print_ensemble_predictions(output: Dict):
