@@ -100,7 +100,8 @@ def test_every_page_links_an_icon_that_exists():
 # What may stand before a `/` that opens a regular expression (after anything
 # else it divides). Enough for the pages' own scripts; node checks the result.
 _BEFORE_A_REGEX = set("(,=:[!&|?{};+-*%<>~^")
-_WORDS_BEFORE_A_REGEX = ("return", "typeof", "case", "throw", "delete", "void", "in", "of")
+# ...and the words: `return /x/`, but `win / n` and `margin / 2` divide
+_WORD_BEFORE_A_REGEX = re.compile(r"(?:^|[^\w$.])(?:return|typeof|case|throw|delete|void|in|of)\s*$")
 _CLOSERS = {"{": "}", "(": ")", "[": "]"}
 
 
@@ -154,16 +155,20 @@ def _closing(script: str, i: int) -> int:
     opener, closer = script[i], _CLOSERS[script[i]]
     depth, last = 0, ""
     while True:
+        if i >= len(script):
+            raise ValueError(f"the script ends before the `{closer}` that closes this `{opener}`")
         ch = script[i]
         if script.startswith("//", i):
-            i = script.index("\n", i)
+            end = script.find("\n", i)
+            i = len(script) if end < 0 else end
         elif script.startswith("/*", i):
             i = script.index("*/", i) + 2
         elif ch in "'\"":
             i, last = _after_string(script, i), ch
         elif ch == "`":
             i, last = _after_template(script, i), ch
-        elif ch == "/" and (not last or last in _BEFORE_A_REGEX or script[:i].rstrip().endswith(_WORDS_BEFORE_A_REGEX)):
+        elif ch == "/" and (not last or last in _BEFORE_A_REGEX
+                            or _WORD_BEFORE_A_REGEX.search(script[max(0, i - 12):i])):
             i, last = _after_regex(script, i), "/"
         else:
             if ch == opener:
@@ -177,11 +182,21 @@ def _closing(script: str, i: int) -> int:
             i += 1
 
 
+_DECLARATION = re.compile(r"^(?:async )?function \w+\(", re.M)
+
+
 def _function_source(script: str, name: str) -> str:
-    """The text of one ``function name(...) { ... }`` of a page script."""
+    """The text of one ``function name(...) { ... }`` of a page script.
+
+    Whether a `/` divides or opens a regular expression cannot always be told
+    without a parser (`if (s) /'/.test(s)`), so the cut checks itself: a span
+    that ran on into the next function holds a second declaration.
+    """
     start = script.index(f"function {name}(")
     parameters_end = _closing(script, script.index("(", start))
-    return script[start:_closing(script, script.index("{", parameters_end)) + 1]
+    source = script[start:_closing(script, script.index("{", parameters_end)) + 1]
+    assert len(_DECLARATION.findall("\n" + source)) <= 1, f"the cut of {name}() runs on into another function"
+    return source
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed: no JavaScript parser to ask")
@@ -199,8 +214,6 @@ def test_a_function_is_cut_out_of_a_page_whole(page, tmp_path):
     for name in names:
         source = _function_source(script, name)
         cut[name] = ("async " if script[: script.index(source)].rstrip().endswith("async") else "") + source
-        # a cut that ran on into the next function would still compile
-        assert len(re.findall(r"^(?:async )?function \w+\(", source, re.M)) == 1, f"{page}: {name} runs on"
     # one node process for the page: each function compiled by itself
     (tmp_path / "functions.json").write_text(json.dumps(cut))
     (tmp_path / "compile.js").write_text(
@@ -231,6 +244,14 @@ def test_the_cutter_reads_comments_templates_and_regular_expressions_as_what_the
     first = _function_source(script, "first")
     assert first.startswith("function first(") and first.endswith("/ 2;\n}")
     assert _function_source(script, "second") == "function second() { return '}'; }"
+    # a name that ends like a keyword divides: `win / n` is not `in /n.../`
+    ratio = "function ratio(win, margin) {\n  return win / margin + ' x' + margin / 2;\n}\nfunction next() {}\n"
+    assert _function_source(ratio, "ratio").endswith("margin / 2;\n}")
+    # a cut that cannot be told apart from a longer one says so, never hands it over
+    with pytest.raises(AssertionError, match="runs on"):
+        _function_source("function f(s) {\n  if (s) /'/.test(s);\n}\nfunction g() { return '}'; }\n", "f")
+    with pytest.raises(ValueError, match="ends before"):
+        _function_source("function open() { // never closed", "open")
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
