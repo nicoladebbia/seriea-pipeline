@@ -345,3 +345,59 @@ def test_a_market_with_no_rule_of_its_own_is_off():
     assert engine._make_bet("Inter vs Napoli", args[0], "O/U 1.5", "Over 1.5", *args[1:]) is not None
     assert engine._make_bet("Inter vs Napoli", args[0], "BTTS", "Yes", *args[1:]) is None
     assert engine._make_bet("Inter vs Napoli", args[0], "Corners 9.5", "Over 9.5", *args[1:]) is None
+
+
+def test_no_handicap_is_priced_on_a_typed_curve():
+    """Two handicap scans stood behind switches that were off: a normal curve
+    of typed width (1.3 goals) on the xG models' difference, read as 1.3 v 1.1
+    for a match the models gave nothing for. Nobody had scored it. They are
+    gone with their rules, and a handicap market string builds no bet."""
+    import inspect
+
+    import scripts.betting.betting_unified as bu
+
+    assert not hasattr(bu.UnifiedBettingEngine, "scan_ah_market")
+    assert not hasattr(bu.UnifiedBettingEngine, "scan_alt_spreads_market")
+    rules = bu.BettingConfig().market_rules
+    assert "AH" not in rules and "Alt_AH" not in rules
+    source = inspect.getsource(bu)
+    assert "norm.cdf" not in source and "or 1.3" not in source and "or 1.1" not in source
+    # every rule left has a scan that run() calls
+    run = inspect.getsource(bu.UnifiedBettingEngine.run)
+    for scan in ("scan_1x2_market", "scan_ou_market", "scan_dc_market", "scan_dnb_market"):
+        assert scan in run
+    assert sorted({k.split("_")[0] for k in rules}) == ["1X2", "DC", "DNB", "O/U"]
+    engine = bu.UnifiedBettingEngine()
+    args = ("2026-09-05", 0.60, 0.50, 2.05, "bet365", 2.00, 1.98, 5)
+    assert engine._make_bet("Inter vs Napoli", args[0], "AH -1.0", "Home -1", *args[1:]) is None
+
+
+def test_a_double_chance_is_the_served_1x2_added_up():
+    """The double chance was the served 1X2's two outcomes mixed 40 / 60 with
+    the Poisson of the two xG numbers (`extended_markets.json`), on a weight
+    nobody had measured. It is the sum now, against a price a book offers; a
+    match with no sharp book or no double-chance price has no bet."""
+    import scripts.betting.betting_unified as bu
+
+    engine = bu.UnifiedBettingEngine()
+    engine.cfg.market_rules["DC"] = dict(engine.cfg.market_rules["DC"], enabled=True)
+    seen = []
+
+    def _record(match, date, market, selection, model_p, sharp_p, *rest, **kw):
+        seen.append((market, selection, round(model_p, 4), round(sharp_p, 4)))
+
+    engine._make_bet = _record
+    pred = {"match": "Inter vs Torino", "date": "2026-12-13",
+            "probabilities": {"home": 0.55, "draw": 0.25, "away": 0.20}}
+    books = [{"bookmaker": "Pinnacle", "home": 1.80, "draw": 3.80, "away": 4.60}]
+    odds = {"Inter vs Torino": {"h2h": {"all_bookmakers": books}}}
+    price = {"Inter vs Torino": {"double_chance": {"1X": {"best": 1.25, "avg": 1.22, "bookmakers_count": 4},
+                                                   "X2": {"best": 2.10, "avg": 2.05, "bookmakers_count": 4}}}}
+    engine.scan_dc_market([pred], odds, extra_odds=price)
+    assert [(m, s, p) for m, s, p, _ in seen] == [("DC", "1X (Home or Draw)", 0.80), ("DC", "X2 (Draw or Away)", 0.45)]
+
+    seen.clear()
+    engine.scan_dc_market([pred], odds, extra_odds={})                       # no double-chance price
+    no_sharp = {"Inter vs Torino": {"h2h": {"all_bookmakers": [{"bookmaker": "Snai", "home": 1.8, "draw": 3.8, "away": 4.6}]}}}
+    engine.scan_dc_market([pred], no_sharp, extra_odds=price)                # no sharp book: no reference
+    assert seen == []

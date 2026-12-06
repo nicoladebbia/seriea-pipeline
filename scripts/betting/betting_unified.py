@@ -11,7 +11,7 @@ Merges ALL betting engines into a single, authoritative script:
   - bankroll_manager.py         (bankroll tracking + flat/Kelly staking)
 
 Architecture:
-  1. DATA LAYER      — Load predictions, odds (40+ bookmakers), extended markets
+  1. DATA LAYER      — Load predictions, goal rows, odds (40+ bookmakers)
   2. EDGE LAYER      — Model prob vs sharp implied prob, proper overround removal
   3. ODDS LAYER      — Best odds hunting across all bookmakers per selection
   4. STAKE LAYER     — Fractional Kelly (1/4) with caps and variance reduction
@@ -71,20 +71,6 @@ def _league_betting_enabled(league: str) -> bool:
 # =============================================================================
 # 0. HELPERS
 # =============================================================================
-
-def _fmt_hc(val: float) -> str:
-    """Format a handicap value with proper precision and sign.
-
-    0.25 → '+0.25', -1.0 → '-1', 0.5 → '+0.5', -0.75 → '-0.75'
-    """
-    # Use .2g to drop trailing zeros while keeping precision
-    if val == int(val):
-        return f"{int(val):+d}"
-    elif val * 4 == int(val * 4):  # quarter line (0.25, 0.75)
-        return f"{val:+.2f}"
-    else:  # half line (0.5, 1.5)
-        return f"{val:+.1f}"
-
 
 # =============================================================================
 # 1. CONFIGURATION — BettingConfig dataclass with ALL tunables
@@ -237,10 +223,8 @@ class BettingConfig:
                        # an empty band until 2026-09-01
                        "line_max_edge": {2.5: 10.0}},
         "O/U_Under":  {"enabled": False, "min_edge_pct": 6.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
-        "AH":         {"enabled": False, "min_edge_pct": 4.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
         "DC":         {"enabled": False, "min_edge_pct": 4.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
         "DNB":        {"enabled": False, "min_edge_pct": 5.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
-        "Alt_AH":     {"enabled": False, "min_edge_pct": 4.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
     })
 
     def band_of(self, market_cat: str, market: str,
@@ -553,16 +537,6 @@ def load_simple_odds() -> Dict:
             except Exception:
                 pass
     return all_odds
-
-
-def load_extended_markets() -> Dict:
-    """Load extended market predictions (DC, exact scores, team totals, 1H)."""
-    p = UPCOMING / "extended_markets.json"
-    if not p.exists():
-        return {}
-    with open(p) as f:
-        data = json.load(f)
-    return data.get("matches", {})
 
 
 def _gate_aux_predictions(rows, allowed: set, label: str, league: str | None = None):
@@ -1451,9 +1425,9 @@ class UnifiedBettingEngine:
     # -----------------------------------------------------------------
     def scan_1x2_market(self, predictions: List[Dict],
                         odds_full: Dict) -> List[ValueBet]:
-        """Scan 1X2 market for value bets.
-        BACKTEST-PROVEN: Only Draw bets are profitable in 1X2.
-        """
+        """1X2 value bets, for whichever of the three rules is on. None is:
+        the 1X2 model trails the de-vigged price on its own walk-forward
+        (CLAUDE.md, "The served 1X2 is the gate's model alone")."""
         bets = []
         for pred in predictions:
             match = pred["match"]
@@ -1612,72 +1586,13 @@ class UnifiedBettingEngine:
                         bets.append(bet)
         return bets
 
-    def scan_ah_market(self, predictions: List[Dict], odds_full: Dict,
-                       extended: Dict) -> List[ValueBet]:
-        """Scan Asian Handicap / Spread market for value (a normal curve on the
-        xG models' difference; the market is off)."""
-        bets = []
-
-        for pred in predictions:
-            match = pred["match"]
-            date = pred.get("date", "")
-            home_xg = pred.get("home_xg", 0)
-            away_xg = pred.get("away_xg", 0)
-            if match not in odds_full:
-                continue
-
-            spreads = odds_full[match].get("spreads", [])
-            if not spreads:
-                continue
-
-            for spread in spreads:
-                line = spread.get("line", 0)
-                home_hc = spread.get("home_handicap", 0)
-                away_hc = spread.get("away_handicap", 0)
-                bookmakers = spread.get("all_bookmakers", [])
-                if not bookmakers:
-                    continue
-
-                try:
-                    from scipy.stats import norm
-                    xg_diff = (home_xg or 1.3) - (away_xg or 1.1)
-                    adjusted_diff = xg_diff + home_hc
-                    home_ah_prob = norm.cdf(adjusted_diff / 1.3)
-                    away_ah_prob = 1 - home_ah_prob
-                except ImportError:
-                    continue
-
-                pin_home = get_pinnacle_odds(bookmakers, "home")
-                pin_away = get_pinnacle_odds(bookmakers, "away")
-                if not pin_home or not pin_away or pin_home <= 1 or pin_away <= 1:
-                    pin_home = spread.get("home_odds", 0)
-                    pin_away = spread.get("away_odds", 0)
-                if pin_home <= 1 or pin_away <= 1:
-                    continue
-
-                true_probs = remove_overround([pin_home, pin_away])
-
-                for side_idx, (sel_name, sel_key, model_p) in enumerate([
-                    (f"Home {_fmt_hc(home_hc)}", "home", home_ah_prob),
-                    (f"Away {_fmt_hc(away_hc)}", "away", away_ah_prob),
-                ]):
-                    best_o, best_bk, avg_o, count = find_best_odds(bookmakers, sel_key)
-                    pin_o = [pin_home, pin_away][side_idx]
-                    bet = self._make_bet(
-                        match, date, f"AH {line}", sel_name, model_p,
-                        true_probs[side_idx], best_o, best_bk, avg_o, pin_o,
-                        count)
-                    if bet:
-                        bets.append(bet)
-        return bets
-
-    def scan_dc_market(self, predictions: List[Dict], extended: Dict,
+    def scan_dc_market(self, predictions: List[Dict],
                        odds_full: Dict,
                        extra_odds: Dict = None) -> List[ValueBet]:
-        """Scan Double Chance market for value.
-        Uses REAL DC bookmaker odds from extra_odds when available.
-        Falls back to derived DC from best 1X2 odds otherwise.
-        """
+        """Double chance (the market is off): the served 1X2's two outcomes
+        added, against a real double-chance price. Until 2026-12-06 the sum
+        was mixed 40 / 60 with the Poisson of the two xG numbers, a weight
+        nobody had measured. A match with no real price has no bet."""
         bets = []
         extra_odds = extra_odds or {}
 
@@ -1697,13 +1612,10 @@ class UnifiedBettingEngine:
             pd_ = probs.get("draw", 0)
             pa = probs.get("away", 0)
 
-            ext = extended.get(match, {})
-            ext_dc = ext.get("double_chance", {})
-
             pin_h = get_pinnacle_odds(bookmakers, "home")
             pin_d = get_pinnacle_odds(bookmakers, "draw")
             pin_a = get_pinnacle_odds(bookmakers, "away")
-            if not all([pin_h > 1, pin_d > 1, pin_a > 1]):
+            if not all(o and o > 1 for o in (pin_h, pin_d, pin_a)):   # no sharp book on the match
                 continue
             true_1x2 = remove_overround([pin_h, pin_d, pin_a])
 
@@ -1713,34 +1625,20 @@ class UnifiedBettingEngine:
                 ("1X (Home or Draw)", ph + pd_, true_1x2[0] + true_1x2[1], "1X"),
                 ("X2 (Draw or Away)", pd_ + pa, true_1x2[1] + true_1x2[2], "X2"),
             ]:
-                # Blend with extended Poisson DC prob if available
-                if ext_dc and ext_key in ext_dc:
-                    ext_p = ext_dc[ext_key].get("prob", 0)
-                    if ext_p > 0:
-                        model_p = 0.6 * ext_p + 0.4 * model_p
-
-                # Try real DC odds first
-                real_found = False
-                if real_dc and ext_key in real_dc:
-                    dc_data = real_dc[ext_key]
-                    best_o = dc_data.get("best", 0)
-                    avg_o = dc_data.get("avg", 0)
-                    n_books = dc_data.get("bookmakers_count", 0)
-                    if best_o > 1:
-                        bet = self._make_bet(
-                            match, date, "DC", dc_name, model_p, sharp_p,
-                            best_o, f"DC bookmaker (real)", avg_o, avg_o, n_books,
-                            confidence=pred.get("confidence", 0))
-                        if bet:
-                            bets.append(bet)
-                        real_found = True
-
-                # Derived DC bets DISABLED: when real DC odds are unavailable,
-                # the fallback used fair price (1/sharp_prob) as best_odds.
-                # No bookmaker offers vig-free odds — this created phantom edges
-                # of ~5-8% that don't exist in reality. CLV data confirmed all
-                # derived DC bets had -6.5% to -9.6% adverse selection.
-                # Only bet DC when real bookmaker odds are available (above).
+                # Only against a double-chance price a book offers. A price
+                # derived from the 1X2 (1 / sharp probability) is one nobody
+                # offers: it made edges of 5-8% that were the missing margin.
+                dc_data = real_dc.get(ext_key) or {}
+                best_o = dc_data.get("best", 0)
+                avg_o = dc_data.get("avg", 0)
+                if best_o > 1:
+                    bet = self._make_bet(
+                        match, date, "DC", dc_name, model_p, sharp_p,
+                        best_o, "DC bookmaker (real)", avg_o, avg_o,
+                        dc_data.get("bookmakers_count", 0),
+                        confidence=pred.get("confidence", 0))
+                    if bet:
+                        bets.append(bet)
         return bets
 
     def scan_dnb_market(self, predictions: List[Dict],
@@ -1793,74 +1691,6 @@ class UnifiedBettingEngine:
                     avg_o, avg_o, n_books)
                 if bet:
                     bets.append(bet)
-        return bets
-
-    def scan_alt_spreads_market(self, predictions: List[Dict],
-                                extra_odds: Dict) -> List[ValueBet]:
-        """Scan alternate Asian Handicap lines from extra_odds with real bookmaker odds."""
-        bets = []
-        pred_by_match = {p["match"]: p for p in predictions}
-
-        for match_key, extra in extra_odds.items():
-            alt_spreads = extra.get("alternate_spreads", {})
-            if not alt_spreads:
-                continue
-            pred = pred_by_match.get(match_key, {})
-            if not pred:
-                continue
-
-            date = pred.get("date", "")
-            home_xg = pred.get("home_xg", 1.3) or 1.3
-            away_xg = pred.get("away_xg", 1.1) or 1.1
-
-            for line_str, line_data in alt_spreads.items():
-                try:
-                    line = float(line_str)
-                except (ValueError, TypeError):
-                    continue
-
-                best_home = line_data.get("best_home", 0)
-                best_away = line_data.get("best_away", 0)
-                avg_home = line_data.get("home", 0)
-                avg_away = line_data.get("away", 0)
-                n_books = line_data.get("bookmakers_count", 0)
-
-                has_home = best_home > 1 and avg_home > 1
-                has_away = best_away > 1 and avg_away > 1
-                if not has_home and not has_away:
-                    continue
-
-                try:
-                    from scipy.stats import norm
-                    xg_diff = home_xg - away_xg
-                    adjusted_diff = xg_diff + line
-                    home_ah_prob = norm.cdf(adjusted_diff / 1.3)
-                    away_ah_prob = 1 - home_ah_prob
-                except ImportError:
-                    continue
-
-                if has_home and has_away:
-                    true_probs = remove_overround([avg_home, avg_away])
-                elif has_home:
-                    true_probs = [1 / avg_home, 1 - 1 / avg_home]
-                else:
-                    true_probs = [1 - 1 / avg_away, 1 / avg_away]
-
-                sides = []
-                if has_home:
-                    sides.append((f"Home {_fmt_hc(line)}", "home", home_ah_prob,
-                                  best_home, avg_home, 0))
-                if has_away:
-                    sides.append((f"Away {_fmt_hc(-line)}", "away", away_ah_prob,
-                                  best_away, avg_away, 1))
-
-                for sel_name, sel_key, model_p, best_o, avg_o, idx in sides:
-                    bet = self._make_bet(
-                        match_key, date, f"AH {line}", sel_name, model_p,
-                        true_probs[idx], best_o, "Alt spread book",
-                        avg_o, avg_o, n_books)
-                    if bet:
-                        bets.append(bet)
         return bets
 
     # -----------------------------------------------------------------
@@ -2144,8 +1974,6 @@ class UnifiedBettingEngine:
                 return False
             if bet.market.startswith("O/U") and any(mk == bet.market for mk, _ in existing):
                 return False
-            if bet.market.startswith("AH") and any(mk == bet.market for mk, _ in existing):
-                return False
             if bet.market == "DC" and any(mk == "DC" for mk, _ in existing):
                 return False
             # DC + DNB on same match is redundant (both profit from same team winning)
@@ -2363,7 +2191,6 @@ class UnifiedBettingEngine:
         log.info("\nLoading live data...")
         predictions = load_predictions()
         odds_full = load_odds_full()
-        extended = load_extended_markets()
         goal_preds = load_goal_predictions()
         extra_odds = load_extra_market_odds()
         movement = load_odds_movement()
@@ -2393,7 +2220,6 @@ class UnifiedBettingEngine:
 
         log.info("  Predictions:    %d matches", len(predictions))
         log.info("  Odds (40+ bk):  %d matches", len(odds_full))
-        log.info("  Extended mkts:  %d matches", len(extended))
         log.info("  Goal preds:     %d matches", len(goal_preds))
         log.info("  Extra odds:     %d matches (BTTS, DC, alt totals, DNB)",
                  len(extra_odds))
@@ -2514,15 +2340,8 @@ class UnifiedBettingEngine:
         else:
             log.info("  O/U:      DISABLED (both Over and Under)")
 
-        if mr.get("AH", {}).get("enabled", False):
-            bets_ah = self.scan_ah_market(predictions, odds_full, extended)
-            log.info("  AH:       %d value bets", len(bets_ah))
-            all_bets.extend(bets_ah)
-        else:
-            log.info("  AH:       DISABLED")
-
         if mr.get("DC", {}).get("enabled", False):
-            bets_dc = self.scan_dc_market(predictions, extended, odds_full,
+            bets_dc = self.scan_dc_market(predictions, odds_full,
                                           extra_odds=extra_odds)
             log.info("  DC:       %d value bets", len(bets_dc))
             all_bets.extend(bets_dc)
@@ -2541,12 +2360,11 @@ class UnifiedBettingEngine:
         else:
             log.info("  DNB:      DISABLED")
 
-        if mr.get("Alt_AH", {}).get("enabled", False):
-            bets_alt_ah = self.scan_alt_spreads_market(predictions, extra_odds)
-            log.info("  Alt AH:   %d value bets", len(bets_alt_ah))
-            all_bets.extend(bets_alt_ah)
-        else:
-            log.info("  Alt AH:   DISABLED")
+        # No handicap scan. Two stood here behind switches that were off: a
+        # normal curve of typed width (1.3 goals) on the xG models' difference,
+        # which read 1.3 v 1.1 for a match the models gave nothing for. Nobody
+        # had scored it, and the journal's handicap rows are a market string
+        # with no rule: a market with no rule is off.
 
         log.info("\n  TOTAL: %d value bets across %d market types",
                  len(all_bets), len(set(b.market for b in all_bets)) if all_bets else 0)
