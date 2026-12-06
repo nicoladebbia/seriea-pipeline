@@ -1191,17 +1191,6 @@ def estimate_odds(probability: float) -> float:
 # =============================================================================
 # 5. UNIFIED BETTING ENGINE CLASS
 # =============================================================================
-_VETO_FACTORS = {"cold_home", "away_fav_ref"}
-_VETO_MARKET_PREFIXES = ("1X2", "DC", "DNB")
-
-
-def _veto_applies(market_cat: str) -> bool:
-    """The cold_home / away_fav_ref veto is 1X2-era evidence (who wins, n=8,
-    -33% ROI). It applies to the result markets only; a totals bet is judged
-    on its edge alone (Nicola, 2026-09-05: "bet more")."""
-    return str(market_cat or "").startswith(_VETO_MARKET_PREFIXES)
-
-
 class UnifiedBettingEngine:
     """Unified betting engine consolidating all market scanners, portfolio
     optimization, intelligence filters, and output.
@@ -1222,11 +1211,8 @@ class UnifiedBettingEngine:
 
     def top_near_misses(self, n: int = 10) -> List[Dict]:
         """Closest-to-band rejections first (gap_pp 0 = inside the edge band,
-        rejected by another gate), then by descending edge. Factor-vetoed
-        candidates sort last: they are informative, not near."""
-        return sorted(self.near_misses,
-                      key=lambda m: (str(m.get("reason", "")).startswith("veto_factor"),
-                                     m["gap_pp"], -m["edge_pct"]))[:n]
+        rejected by another gate), then by descending edge."""
+        return sorted(self.near_misses, key=lambda m: (m["gap_pp"], -m["edge_pct"]))[:n]
 
     def _log_near_misses(self, n: int = 5) -> None:
         top = self.top_near_misses(n)
@@ -1303,8 +1289,12 @@ class UnifiedBettingEngine:
         backtest buckets of 28 to 49 bets on models since replaced. On the O/U
         models' own 1,520 walk-forward matches no entry held: in the three
         situations that lowered the bar Over landed LESS often than the model
-        said, on both lines. ``pred`` carries the factor labels the 1X2 veto
-        reads.
+        said, on both lines. No situation label vetoes a bet either: a
+        "cold home side" or an "away-favouring referee" refused a result-market
+        bet here until 2026-12-06, on a journal bucket of 8 bets, for markets
+        that have been off since April (and a referee nobody names before a
+        match). ``pred`` is the match's prediction row and is read for its
+        league alone (the league's Kelly fraction, the bet's ``league``).
         """
         cfg = self.cfg
 
@@ -1325,21 +1315,6 @@ class UnifiedBettingEngine:
         # +8.3% edge died as above_max_edge on 2026-09-01).
         min_edge, max_edge, shrinkage = cfg.band_of(
             market_cat, market, min_edge_override, max_edge_override)
-
-        # Veto factors that are statistically losing — on 1X2/DC/DNB (journal:
-        # n=8, -33% ROI). Scoped to those result markets since 2026-09-05
-        # (_veto_applies): on O/U the evidence was n=2 (+23%) and neither
-        # factor has a mechanism on total goals, yet the shared builder killed
-        # 14/19 SA O/U candidates a matchweek. Resolved AFTER the edge calc so
-        # the slip records it where it still applies.
-        _veto_hits: set = set()
-        if pred and _veto_applies(market_cat):
-            _all_factors = set(
-                (pred.get("neutral_factors") or []) +
-                (pred.get("home_factors") or []) +
-                (pred.get("away_factors") or [])
-            )
-            _veto_hits = _all_factors & _VETO_FACTORS
 
         # Validate inputs — reject NaN/inf before any calculation
         if (any(math.isnan(v) or math.isinf(v) for v in [model_p, sharp_p, best_o] if isinstance(v, float))
@@ -1375,9 +1350,6 @@ class UnifiedBettingEngine:
                 "reason": reason,
             })
             return None
-
-        if _veto_hits:
-            return _miss("veto_factor:" + ",".join(sorted(_veto_hits)))
 
         # From here the bar is the market's (and the line's) own band and the
         # price checks, nothing else. Deleted 2026-12-05, each typed from a
@@ -2502,7 +2474,7 @@ class UnifiedBettingEngine:
         log.info("\nScanning markets for value (market rules applied)...")
         all_bets = []
 
-        # Predictions by match: the league gate of the O/U scan, the factor labels of the veto
+        # Predictions by match: the league gate of the O/U scan, the league of each bet
         pred_by_match = {p["match"]: p for p in predictions}
 
         # Run 1X2 scanner if ANY 1X2 variant (Home, Away, Draw) is enabled

@@ -431,7 +431,6 @@ def check_feature_availability() -> Dict:
     """Check availability of all prediction features."""
     features = {
         "weather": DATA_DIR / "upcoming" / "weather.json",
-        "referee": DATA_DIR / "upcoming" / "referees.json",
         "form": DATA_DIR / "upcoming" / "current_form.json",
         "odds": DATA_DIR / "upcoming" / "odds.json",
         "predictions": DATA_DIR / "upcoming" / "predictions.json",

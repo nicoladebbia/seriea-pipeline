@@ -877,8 +877,6 @@ def _ou_signal(match_key: str, league: str, goal_pred, totals,
                  all of them NEAR: "NEAR O2.5 -20.9% <4.5" on a match where the
                  model sat 21 points under the market (2026-12-05, 9 rows of 9).
                  The sign is the gate's own number; nothing is recomputed.
-      vetoed     priced, then blocked by the cold_home / away_fav_ref factor veto
-                 (a near_miss whose reason starts with "veto_factor")
       none       no signal in either file (a T-30 scan may still price it)
     The model/market comparison is raw (no shrinkage, no per-line band):
     it is the INPUT, the verdict is the DECISION.
@@ -904,9 +902,7 @@ def _ou_signal(match_key: str, league: str, goal_pred, totals,
     entry = slip_selected or candidate or slip_near
     if entry:
         status = "selected" if slip_selected else "candidate" if candidate else "near_miss"
-        if status == "near_miss" and str(entry.get("reason", "")).startswith("veto_factor"):
-            status = "vetoed"  # priced, in or near band, blocked by a 1X2-era factor veto
-        elif status == "near_miss" and isinstance(entry.get("edge_pct"), int | float) and entry["edge_pct"] <= 0:
+        if status == "near_miss" and isinstance(entry.get("edge_pct"), int | float) and entry["edge_pct"] <= 0:
             status = "no_edge"
         bet = {
             "status": status,
@@ -3064,7 +3060,6 @@ def api_dashboard():
     cross_market = _load_json(UPCOMING_DIR / "cross_market_signals.json")
     odds_movement = _load_json(UPCOMING_DIR / "odds_movement.json")
     weather_raw = _load_json(UPCOMING_DIR / "weather.json")
-    referees_raw = _load_json(UPCOMING_DIR / "referees.json")
     lineups_raw = _load_json(UPCOMING_DIR / "confirmed_lineups.json")
     lineup_preds_raw = _load_json(UPCOMING_DIR / "lineup_predictions.json")
     epl_injuries_raw = _load_json(UPCOMING_DIR / "injuries_premier_league.json")
@@ -3147,9 +3142,6 @@ def api_dashboard():
     lineup_matches = lineups_raw.get("matches", {}) if isinstance(lineups_raw, dict) else {}
     lineup_pred_matches = lineup_preds_raw.get("matches", {}) if isinstance(lineup_preds_raw, dict) else {}
     epl_injury_matches = epl_injuries_raw.get("matches", {}) if isinstance(epl_injuries_raw, dict) else {}
-
-    # referees.json is a flat dict: {"Team vs Team": "Referee Name"}
-    referees_map = referees_raw if isinstance(referees_raw, dict) else {}
 
     # Load settled results to mark completed matches
     results_data = _load_json(UPCOMING_DIR / "results.json")
@@ -3257,10 +3249,6 @@ def api_dashboard():
 
             # Weather
             "weather": weather_matches.get(match_key, {}),
-
-            # Referee
-            "referee": referees_map.get(match_key, pred.get("referee", "")),
-            "referee_bias": pred.get("referee_bias", ""),
 
             # Confirmed lineups
             "confirmed_lineups": lineup_matches.get(match_key, {}),
@@ -3760,10 +3748,6 @@ def api_betting():
 
             # Per-bookmaker odds
             "odds_bookmakers": odds_bk_matches.get(match_key, {}),
-
-            # Referee
-            "referee": pred.get("referee", ""),
-            "referee_bias": pred.get("referee_bias", ""),
 
             # Predicted lineups
             "lineup_prediction": lineup_pred_matches2.get(match_key, {}),
@@ -7569,8 +7553,6 @@ def api_team(team_name):
             "probabilities": pred.get("probabilities", {}),
             "betting_probabilities": pred.get("betting_probabilities", {}),
             "is_home": pred.get("home_team", "").lower() == team.lower(),
-            "referee": pred.get("referee", ""),
-            "referee_bias": pred.get("referee_bias", ""),
             "home_xg": pred.get("home_xg"),
             "away_xg": pred.get("away_xg"),
             # Over 2.5 is the trained O/U model's probability or nothing
@@ -8067,21 +8049,13 @@ def _attendance_for_match(date: str, home: str, away: str) -> int | None:
 
 
 def _referee_for_match(date: str, home: str, away: str) -> str:
-    """Resolve referee name from matches.parquet (or upcoming/referees.json)."""
+    """The referee of a played match, from the match record ("" when it names
+    none). A match still to play has no referee: nobody names one before it."""
     row = _match_record_row(date, home, away)
     if row is not None:
         ref = str(row.get("referee", "") or "").strip()
         if ref and ref.lower() not in ("nan", "none"):
             return ref
-
-    # Fallback: upcoming/referees.json (for scheduled matches)
-    refs = _load_json(UPCOMING_DIR / "referees.json", {})
-    if isinstance(refs, dict):
-        # Common formats: {date_home_away: {referee:...}} or {match: {...}}
-        key1 = f"{date}_{home}_{away}"
-        for k in (key1, f"{home} vs {away}"):
-            if k in refs and isinstance(refs[k], dict):
-                return refs[k].get("referee", refs[k].get("name", ""))
     return ""
 
 

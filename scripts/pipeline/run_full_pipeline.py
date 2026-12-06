@@ -1838,20 +1838,9 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # written by weather_integration.fetch_all_match_weather when the
     # predictions are made.
 
-    # =========================================================================
-    # Step 10b: Refresh Referee Assignments
-    # =========================================================================
-    try:
-        from scripts.prediction.referee_integration import load_referee_assignments
-        _refs = load_referee_assignments()
-        if _refs:
-            _ref_path = DATA_DIR / "upcoming" / "referees.json"
-            from config.settings import atomic_write_json as _awj
-            _awj(_ref_path, _refs)
-            print(f"  Referees: {len(_refs)} assignments loaded")
-    except Exception as e:
-        print(f"  Referee data warning: {e}")
-        log.warning(f"Referee fetch error: {e}")
+    # No referee step here. "Step 10b" read data/upcoming/referees.json (a
+    # list somebody was to type in by hand; no file since the rebuild) and
+    # wrote it back to the same path. Nobody names the referee before a match.
 
     # =========================================================================
     # Step 10c: Fetch Odds for Extra Leagues
@@ -1997,10 +1986,10 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
 
     # =========================================================================
     # Step 18b: EPL Supplementary Data (bookmaker, cross-market,
-    #           weather, referees — mirrors Serie A supplementary data)
+    #           weather — mirrors Serie A supplementary data)
     # =========================================================================
     if extra_leagues and "premier_league" in extra_leagues:
-        print(f"\n  Generating EPL supplementary data (bookmaker, cross-market, weather, referees)...")
+        print("\n  Generating EPL supplementary data (bookmaker, cross-market, weather)...")
         try:
             from scripts.prediction.generate_epl_supplementary import generate_all_epl_supplementary
             generate_all_epl_supplementary()

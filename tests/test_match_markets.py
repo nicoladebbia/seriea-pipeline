@@ -199,7 +199,7 @@ def test_endpoint_serves_fixtures_and_survives_a_dead_player_engine(monkeypatch)
         if name == "unified_bet_slip.json":
             return {"near_misses": [{"match": "Fiorentina vs Torino", "market": "O/U 2.5",
                                      "selection": "Over 2.5", "edge_pct": 7.5, "min_edge": 7.0,
-                                     "max_edge": 10.0, "gap_pp": 0.0, "reason": "veto_factor:cold_home",
+                                     "max_edge": 10.0, "gap_pp": 0.0, "reason": "no_pinnacle_reference",
                                      "best_odds": 2.14}]}
         if name in ("odds_full.json", "betting_candidates.json", "predictions_premier_league.json",
                     "lineup_predictions.json"):
@@ -215,7 +215,7 @@ def test_endpoint_serves_fixtures_and_survives_a_dead_player_engine(monkeypatch)
     assert r.status_code == 200, r.data
     d = r.get_json()
     assert d["match"] == "Fiorentina vs Torino"
-    assert d["engine_bet"]["status"] == "vetoed" and d["engine_bet"]["reason"] == "veto_factor:cold_home"
+    assert d["engine_bet"]["status"] == "near_miss" and d["engine_bet"]["reason"] == "no_pinnacle_reference"
     assert [x["probability_pct"] for x in d["markets"] if x["bet_type"] == "1x2 finale"] == [34.9, 34.8, 30.3]
     assert d["players"] == [] and "player floors (no lineup or engine)" in d["missing"]
     assert appmod.app.test_client().get("/api/match-markets/nope-vs-nobody").status_code == 404

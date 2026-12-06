@@ -2759,7 +2759,6 @@ function renderNextMatch(upcoming) {
 
         <div style="display:flex;justify-content:center;gap:16px;flex-wrap:wrap;font-size:11px;color:rgba(255,255,255,0.55);margin-bottom:18px;">
           ${upcoming.venue ? `<span class="glass-pill">📍 ${upcoming.venue}</span>` : ''}
-          ${upcoming.referee ? `<span class="glass-pill">🟨 ${upcoming.referee}${upcoming.referee_bias ? ' · ' + upcoming.referee_bias.replace(/_/g,' ') : ''}</span>` : ''}
         </div>
 
         <!-- Prediction headline -->

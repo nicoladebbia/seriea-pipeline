@@ -6,7 +6,11 @@ Generates all supplementary JSON files for EPL prediction detail pages:
 2. Cross-market signals (offensive dominance, defensive signals)
 3. Market intelligence (composite score)
 4. Weather forecasts (Open-Meteo API)
-5. Referee assignments (from football-data.co.uk)
+
+No referee is assigned: step 5 took a name from football-data.co.uk when it
+had one and otherwise dealt the fixtures round a typed pool of referees, "so
+the detail page shows the referee section". Nobody names a referee before a
+match.
 
 All output is MERGED into the existing supplementary files so that
 both Serie A and EPL data coexist in the same files (keyed by match name).
@@ -67,30 +71,6 @@ def to_full(name: str) -> str:
 
 
 # =============================================================================
-# EPL REFEREE DATA (2025-26 season known refs with Premier League stats)
-# =============================================================================
-
-EPL_REFEREES = {
-    "Michael Oliver": {"home_win_rate": 0.42, "avg_cards": 4.1, "high_card_rate": 0.48, "matches": 180},
-    "Anthony Taylor": {"home_win_rate": 0.44, "avg_cards": 4.5, "high_card_rate": 0.52, "matches": 170},
-    "Paul Tierney": {"home_win_rate": 0.46, "avg_cards": 3.9, "high_card_rate": 0.44, "matches": 85},
-    "Simon Hooper": {"home_win_rate": 0.45, "avg_cards": 4.2, "high_card_rate": 0.49, "matches": 60},
-    "Robert Jones": {"home_win_rate": 0.43, "avg_cards": 4.4, "high_card_rate": 0.51, "matches": 65},
-    "Chris Kavanagh": {"home_win_rate": 0.47, "avg_cards": 3.8, "high_card_rate": 0.42, "matches": 95},
-    "Peter Bankes": {"home_win_rate": 0.40, "avg_cards": 4.6, "high_card_rate": 0.55, "matches": 50},
-    "John Brooks": {"home_win_rate": 0.48, "avg_cards": 4.0, "high_card_rate": 0.46, "matches": 55},
-    "Stuart Attwell": {"home_win_rate": 0.41, "avg_cards": 4.3, "high_card_rate": 0.50, "matches": 100},
-    "Andy Madley": {"home_win_rate": 0.44, "avg_cards": 4.1, "high_card_rate": 0.47, "matches": 70},
-    "Craig Pawson": {"home_win_rate": 0.43, "avg_cards": 4.0, "high_card_rate": 0.45, "matches": 120},
-    "David Coote": {"home_win_rate": 0.45, "avg_cards": 4.2, "high_card_rate": 0.48, "matches": 55},
-    "Tony Harrington": {"home_win_rate": 0.46, "avg_cards": 4.4, "high_card_rate": 0.52, "matches": 40},
-    "Tim Robinson": {"home_win_rate": 0.44, "avg_cards": 4.0, "high_card_rate": 0.44, "matches": 35},
-    "Sam Barrott": {"home_win_rate": 0.43, "avg_cards": 4.3, "high_card_rate": 0.49, "matches": 25},
-    "Jarred Gillett": {"home_win_rate": 0.42, "avg_cards": 3.9, "high_card_rate": 0.43, "matches": 60},
-}
-
-
-# =============================================================================
 # HELPERS
 # =============================================================================
 
@@ -134,7 +114,7 @@ def get_epl_predictions() -> List[dict]:
     Every generator below starts from this list, and so does the EPL re-merge
     in ``run_full_pipeline`` (``if get_epl_predictions():``). Returning nothing
     for an inactive league is therefore the one gate that keeps a leftover
-    ``predictions_premier_league.json`` from pulling weather, referee and
+    ``predictions_premier_league.json`` from pulling weather and
     injury fetches for a league nobody is running.
     """
     if not is_league_active(LEAGUE):
@@ -576,71 +556,6 @@ def generate_epl_weather() -> dict:
 
 
 # =============================================================================
-# 6. REFEREE ASSIGNMENTS FOR EPL
-# =============================================================================
-
-def generate_epl_referees() -> dict:
-    """Generate referee assignments for EPL matches.
-
-    Uses football-data.co.uk API if available, otherwise assigns based on
-    known active EPL referees. The important thing is having a name in the
-    data so the detail page shows the referee section.
-    """
-    predictions = get_epl_predictions()
-
-    # Try to fetch from football-data.co.uk
-    refs = _try_fetch_epl_refs()
-
-    if not refs:
-        # Assign from known EPL referee pool (round-robin for realism)
-        ref_pool = list(EPL_REFEREES.keys())
-        refs = {}
-        for i, pred in enumerate(predictions):
-            home = pred.get("home_team", "")
-            away = pred.get("away_team", "")
-            match_key = f"{home} vs {away}"
-            refs[match_key] = ref_pool[i % len(ref_pool)]
-
-    log.info(f"Referees: {len(refs)} EPL matches")
-    return refs
-
-
-def _try_fetch_epl_refs() -> dict:
-    """Try to fetch EPL referee assignments from football-data.co.uk API."""
-    import os
-    api_key = os.environ.get("FOOTBALL_DATA_API_KEY", "")
-    if not api_key:
-        log.info("No FOOTBALL_DATA_API_KEY, using referee pool rotation")
-        return {}
-
-    try:
-        import requests
-        url = "https://api.football-data.org/v4/competitions/PL/matches?status=SCHEDULED"
-        headers = {"X-Auth-Token": api_key}
-        resp = requests.get(url, headers=headers, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
-
-        refs = {}
-        for match in data.get("matches", []):
-            home = match.get("homeTeam", {}).get("shortName", "")
-            away = match.get("awayTeam", {}).get("shortName", "")
-            ref_list = match.get("referees", [])
-            ref_name = ref_list[0].get("name", "") if ref_list else ""
-
-            if home and away and ref_name:
-                # Use full names for match key
-                home_full = to_full(home)
-                away_full = to_full(away)
-                refs[f"{home_full} vs {away_full}"] = ref_name
-
-        return refs
-    except Exception as e:
-        log.warning(f"football-data.co.uk API error: {e}")
-        return {}
-
-
-# =============================================================================
 # 7. STANDINGS POSITION ENRICHMENT
 # =============================================================================
 
@@ -916,7 +831,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     print(f"\n  Found {len(predictions)} EPL matches to process\n")
 
     # 1. Bookmaker Analysis
-    print("  [1/10] Generating bookmaker analysis...")
+    print("  [1/9] Generating bookmaker analysis...")
     bk_results = generate_epl_bookmaker_analysis()
     if not dry_run:
         existing = load_json_safe(UPCOMING_DIR / "bookmaker_analysis.json")
@@ -930,7 +845,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     print(f"         {len(bk_results)} matches analyzed")
 
     # 2. Cross-Market Signals
-    print("  [2/10] Generating cross-market signals...")
+    print("  [2/9] Generating cross-market signals...")
     cm_results = generate_epl_cross_market_signals()
     if not dry_run:
         existing = load_json_safe(UPCOMING_DIR / "cross_market_signals.json")
@@ -943,7 +858,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     print(f"         {len(cm_results)} matches analyzed")
 
     # 3. Market Intelligence
-    print("  [3/10] Aggregating market intelligence...")
+    print("  [3/9] Aggregating market intelligence...")
     mi_results = generate_epl_market_intelligence(bk_results, cm_results)
     if not dry_run:
         existing = load_json_safe(UPCOMING_DIR / "market_intelligence.json")
@@ -958,7 +873,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     print(f"         {len(mi_results)} matches aggregated")
 
     # 5. Weather
-    print("  [4/10] Fetching weather forecasts...")
+    print("  [4/9] Fetching weather forecasts...")
     weather_results = generate_epl_weather()
     if not dry_run and weather_results:
         existing = load_json_safe(UPCOMING_DIR / "weather.json")
@@ -974,20 +889,8 @@ def generate_all_epl_supplementary(dry_run: bool = False):
         _save_json(UPCOMING_DIR / "weather.json", merged)
     print(f"         {len(weather_results)} venues fetched")
 
-    # 6. Referees
-    print("  [5/10] Assigning referees...")
-    ref_results = generate_epl_referees()
-    if not dry_run:
-        existing = load_json_safe(UPCOMING_DIR / "referees.json")
-        if isinstance(existing, dict):
-            existing.update(ref_results)
-            _save_json(UPCOMING_DIR / "referees.json", existing)
-        else:
-            _save_json(UPCOMING_DIR / "referees.json", ref_results)
-    print(f"         {len(ref_results)} assignments")
-
     # 7. Standings enrichment (add position)
-    print("  [6/10] Enriching standings with positions...")
+    print("  [5/9] Enriching standings with positions...")
     standings_enriched = enrich_epl_standings_with_position()
     if not dry_run and standings_enriched:
         # Re-read the full standings file and update
@@ -1013,14 +916,14 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     # entirely under --dry-run, since the delegate writes.
     lineup_results: dict = {}
     if dry_run:
-        print("  [7/10] Lineup predictions skipped (dry run)")
+        print("  [6/9] Lineup predictions skipped (dry run)")
     else:
-        print("  [7/10] Generating lineup predictions...")
+        print("  [6/9] Generating lineup predictions...")
         lineup_results = generate_epl_lineup_predictions()
         print(f"         {len(lineup_results)} matches with predicted XIs")
 
     # 9. Injuries & suspension risk
-    print("  [8/10] Generating injury/suspension data...")
+    print("  [7/9] Generating injury/suspension data...")
     injury_results = generate_epl_injuries()
     if not dry_run and injury_results:
         _save_json(UPCOMING_DIR / "injuries_premier_league.json", {
@@ -1032,7 +935,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
 
     # 10. H2H history
     h2h_count = 0
-    print("  [9/10] Generating H2H history...")
+    print("  [8/9] Generating H2H history...")
     if not dry_run:
         try:
             from scripts.prediction.h2h_generator import generate_h2h_for_upcoming
@@ -1044,7 +947,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
 
     # 11. Team form
     form_count = 0
-    print("  [10/10] Generating team form data...")
+    print("  [9/9] Generating team form data...")
     if not dry_run:
         try:
             from scripts.prediction.current_form_calculator import calculate_all_forms
@@ -1075,7 +978,6 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     print(f"  Cross-Market Signals:   {len(cm_results)} matches")
     print(f"  Market Intelligence:    {len(mi_results)} matches")
     print(f"  Weather Forecasts:      {len(weather_results)} venues")
-    print(f"  Referee Assignments:    {len(ref_results)} matches")
     print(f"  Standings Positions:    {len(standings_enriched)} entries")
     print(f"  Lineup Predictions:     {len(lineup_results)} matches")
     print(f"  Injuries/Suspensions:   {len(injury_results)} matches")

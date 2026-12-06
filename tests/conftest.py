@@ -591,7 +591,6 @@ def engine_artifacts_in_tmp(tmp_path, monkeypatch):
         "scripts.prediction.ensemble_prediction_engine",
         "scripts.prediction.current_form_calculator",
         "scripts.prediction.weather_integration",
-        "scripts.prediction.referee_integration",
         # the engine hands every file it writes to the prediction archive
         "scripts.analysis.feedback_analyzer",
     ):

@@ -1489,19 +1489,6 @@ def _tool_get_match_context(args: dict) -> str:
 
     result: dict[str, Any] = {"home_team": h, "away_team": a}
 
-    # Referee
-    refs = load_json_safe(UPCOMING_DIR / "referees.json")
-    if isinstance(refs, dict):
-        for match_key, ref_info in refs.items():
-            if h in match_key and a in match_key:
-                result["referee"] = ref_info
-                break
-    elif isinstance(refs, list):
-        for r in refs:
-            if r.get("home_team") == h and r.get("away_team") == a:
-                result["referee"] = r
-                break
-
     # Weather
     weather = load_json_safe(UPCOMING_DIR / "weather.json")
     if isinstance(weather, dict):
@@ -2795,7 +2782,7 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_match_context",
-        "description": "Get contextual intelligence for a match: referee, weather, odds movement, injuries, cross-market signals. Use alongside get_match_prediction for deep analysis.",
+        "description": "Get contextual intelligence for a match: weather, odds movement, injuries, cross-market signals. Use alongside get_match_prediction for deep analysis. It names no referee: nobody does before a match.",
         "input_schema": {
             "type": "object",
             "properties": {

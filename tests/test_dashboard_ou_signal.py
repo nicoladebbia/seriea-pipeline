@@ -146,23 +146,33 @@ def test_the_template_knows_every_status_the_endpoint_can_send():
     import web.app as wa
 
     page = (Path(wa.__file__).parent / "templates" / "dashboard.html").read_text()
-    for status in ("selected", "candidate", "near_miss", "no_edge", "vetoed", "gated", "no_odds", "no_model"):
+    for status in ("selected", "candidate", "near_miss", "no_edge", "gated", "no_odds", "no_model"):
         assert f"case '{status}':" in page, status
         assert f"{status}:" in page.split("const _BET_TIER = {")[1].split("}")[0], status
     detail = (Path(wa.__file__).parent / "templates" / "prediction_detail.html").read_text()
     assert "no_edge:" in detail and "near_miss:" in detail
 
 
-def test_factor_veto_is_its_own_status_not_a_near_miss():
-    """The engine records the cold_home / away_fav_ref veto as a near-miss row
-    with reason veto_factor:*; the pill must not call that NEAR."""
+def test_a_rejection_inside_the_band_is_a_near_miss_with_the_gates_reason():
+    """A positive edge the gate priced and refused is NEAR whatever refused it,
+    and carries the gate's own reason. There is no "vetoed" tier: the factor
+    veto that had one is gone (2026-12-06) and no page knows the word."""
+    import re
+    from pathlib import Path
+
+    import web.app as wa
+
     nm = {"match": "Atalanta vs Cagliari", "market": "O/U 2.5", "selection": "Over 2.5",
           "edge_pct": 7.5, "min_edge": 7.0, "max_edge": 10.0, "gap_pp": 0.0,
-          "reason": "veto_factor:away_fav_ref", "best_odds": 2.02}
+          "reason": "no_pinnacle_reference", "best_odds": 2.02}
     s = _ou_signal("Atalanta vs Cagliari", "serie_a", GP, TOTALS, None, nm, True)
-    assert s["bet"]["status"] == "vetoed"
-    assert s["bet"]["reason"] == "veto_factor:away_fav_ref"
+    assert s["bet"]["status"] == "near_miss"
+    assert s["bet"]["reason"] == "no_pinnacle_reference"
     assert s["bet"]["edge_pct"] == 7.5
+    templates = Path(wa.__file__).parent / "templates"
+    for page in ("dashboard.html", "prediction_detail.html"):
+        # the word, not the letters: a chart's ctx.moveTo( holds them too
+        assert not re.search(r"\bveto(ed|_factor)?\b", (templates / page).read_text(), re.IGNORECASE), page
 
 
 def test_importing_the_web_app_in_a_test_starts_no_background_writer():

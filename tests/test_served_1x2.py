@@ -328,18 +328,43 @@ def test_nothing_typed_is_left_to_serve_a_1x2():
 def test_a_label_carries_no_number():
     form = {"matchups": {"Inter vs Milan": {"factors": ["big_stadium", "home_favorite", "hot_away", "derby"]}}}
     weather = {"Inter vs Milan": {"impact": {"factors": ["rain"]}}}
-    referee = {"Inter vs Milan": {"factors": ["home_fav_ref", "strict_ref"]}}
-    out = predict_unified.identify_all_factors({"home_team": "Inter", "away_team": "Milan"}, form, weather, referee)
-    assert out["home_factors"] == ["big_stadium", "home_favorite", "home_fav_ref"]
+    out = predict_unified.identify_all_factors({"home_team": "Inter", "away_team": "Milan"}, form, weather)
+    assert out["home_factors"] == ["big_stadium", "home_favorite"]
     assert out["away_factors"] == ["hot_away"]
-    assert out["neutral_factors"] == ["derby", "rain", "strict_ref"]
-    assert (out["n_home_factors"], out["n_away_factors"]) == (3, 1)
+    assert out["neutral_factors"] == ["derby", "rain"]
+    assert (out["n_home_factors"], out["n_away_factors"]) == (2, 1)
     assert not [k for k in out if "lift" in k]
-    # a referee's name is a label only through his record, never through a typed list of names
-    bare = predict_unified.identify_all_factors(
-        {"home_team": "Inter", "away_team": "Milan", "referee": "Daniele Orsato"}, {}, {}, None
-    )
+    bare = predict_unified.identify_all_factors({"home_team": "Inter", "away_team": "Milan"}, {}, {})
     assert bare["home_factors"] == bare["away_factors"] == bare["neutral_factors"] == []
+
+
+def test_no_referee_is_named_before_a_match():
+    """Nobody names the referee before a match (ESPN's officials list is empty
+    until the whistle), so nothing may put one on a prediction. Until
+    2026-12-06 a module of typed lists ("home-favouring" referees, "91.5%
+    accuracy") stood ready to label a match from a file somebody was to type by
+    hand, the engine asked it at every run, the prediction page promised
+    "TBA: assigned closer to matchday", and the second league's script dealt
+    its fixtures round a typed pool of names "so the detail page shows the
+    referee section"."""
+    assert not (ROOT / "scripts" / "prediction" / "referee_integration.py").exists()
+    assert not (ROOT / "scraper" / "referee.py").exists()
+    readers = [
+        "scripts/prediction/ensemble_prediction_engine.py",
+        "scripts/prediction/predict_unified.py",
+        "scripts/prediction/generate_epl_supplementary.py",
+        "scripts/pipeline/run_full_pipeline.py",
+        "web/advisor.py",
+        "web/templates/prediction_detail.html",
+    ]
+    for rel in readers:
+        text = (ROOT / rel).read_text()
+        for gone in ("referee_integration", "referee_bias", "analyze_referee_impact", "EPL_REFEREES"):
+            assert gone not in text, f"{rel} names {gone}"
+    app = (ROOT / "web" / "app.py").read_text()
+    assert "referee_bias" not in app and "referees.json" not in app
+    with pytest.raises(TypeError):  # the labels take no referee table
+        predict_unified.identify_all_factors({"home_team": "Inter", "away_team": "Milan"}, {}, {}, {})
 
 
 def test_no_run_falls_back_to_a_factor_only_prediction():

@@ -82,7 +82,6 @@ from scripts.utils.match_timing import _is_future, _load_sofascore_fixtures
 # Import existing components
 from scripts.prediction.current_form_calculator import calculate_all_forms
 from scripts.prediction.predict_unified import identify_all_factors, load_upcoming_matches
-from scripts.prediction.referee_integration import analyze_referee_impact
 from scripts.prediction.weather_integration import fetch_all_match_weather
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -1448,34 +1447,6 @@ class FeatureBuilder:
         ]:
             features.setdefault(ct_col, 0.0)
 
-        # Referee features — defaults when no referee is assigned.
-        # Overridden in predict() if a referee name is known.
-        for ref_col in [
-            "ref_avg_yellows",
-            "ref_avg_reds",
-            "ref_avg_fouls",
-            "ref_avg_penalties",
-            "ref_matches_officiated",
-            "ref_strictness_score",
-            "ref_home_bias",
-            "ref_home_cards_bias",
-            "ref_avg_total_goals",
-            "ref_avg_xg",
-            "ref_xg_vs_league",
-            "ref_strictness_trend",
-            "ref_big_match_card_modifier",
-            "ref_home_team_cards",
-            "ref_away_team_cards",
-            "ref_vs_home_team_bias",
-            "ref_vs_away_team_bias",
-            # 4 features from referee_assignments (comprehensive_markets)
-            "ref_matches",
-            "ref_avg_yellows_given",
-            "ref_avg_reds_given",
-            "ref_total_cards_mean",
-        ]:
-            features.setdefault(ref_col, 0.0)
-
         # --- Compute matchup-specific derived features (mirrors the exact
         # training formulas in features/derived.py, goal_features.py, build.py,
         # league_position.py, lineup_xg.py) — measured 2026-08-31: 23 match-
@@ -2281,7 +2252,7 @@ class EnsemblePredictor:
                 predictions["market"] = market_probs
                 component_probs["market"] = market_probs
 
-        # Build features ONCE for both xG and ML (avoid double I/O + inject odds + referee)
+        # Build features ONCE for both xG and ML (avoid double I/O + inject odds)
         match_features = None
         if "xg" in self.available_methods or "ml" in self.available_methods:
             match_features = self.feature_builder.build_match_features(
@@ -2297,34 +2268,6 @@ class EnsemblePredictor:
                 match_features = self._inject_odds_into_features(
                     match_features, home, away, match_date=match.get("date")
                 )
-                # Inject computed referee features (same 17 features as training)
-                referee_name = match.get("referee", "")
-                if referee_name:
-                    try:
-                        from scripts.prediction.referee_integration import get_referee_features_for_prediction
-
-                        ref_feats = get_referee_features_for_prediction(referee_name, home, away)
-                        for feat_name, feat_val in ref_feats.items():
-                            match_features[feat_name] = feat_val
-                        # Also compute the 4 comprehensive_markets referee features
-                        # from referee_assignments.parquet (ref_matches, ref_avg_yellows_given, etc.)
-                        try:
-                            ref_assign_path = DATA_DIR / "external" / "referee" / "referee_assignments.parquet"
-                            if ref_assign_path.exists():
-                                _ref_df = pd.read_parquet(ref_assign_path)
-                                _ref_matches = _ref_df[_ref_df["referee"] == referee_name]
-                                if len(_ref_matches) > 0:
-                                    match_features["ref_matches"] = float(len(_ref_matches))
-                                    match_features["ref_avg_yellows_given"] = float(_ref_matches["ref_yellows"].mean())
-                                    match_features["ref_avg_reds_given"] = float(_ref_matches["ref_reds"].mean())
-                                    match_features["ref_total_cards_mean"] = float(
-                                        _ref_matches["ref_yellows"].mean() + _ref_matches["ref_reds"].mean()
-                                    )
-                        except Exception as e:
-                            log.debug(f"Failed to compute referee stats: {e}")
-                    except Exception as e:
-                        log.debug(f"Failed to load referee assignments: {e}")
-
                 # Formation columns from the database's current state: the same
                 # numbers the feature pipeline writes on the fixture row (state
                 # after every played match), and the right ones when the row came
@@ -3384,14 +3327,6 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
         log.warning("Weather fetch failed for %s: %s", league_display, e)
         weather_data = {}
 
-    # Step 4: Analyze referees (graceful for non-Serie A)
-    log.info("\n[4/4] Analyzing referee assignments...")
-    try:
-        referee_data = analyze_referee_impact(matches)
-    except Exception as e:
-        log.warning("Referee analysis failed for %s: %s", league_display, e)
-        referee_data = {}
-
     # Load confirmed lineups if available
     confirmed_lineups = None
     try:
@@ -3422,16 +3357,16 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
         log.debug(f"No injury data available: {e}")
 
     # Generate predictions
-    log.info("\n[5/5] Generating ensemble predictions...")
+    log.info("\n[4/4] Generating ensemble predictions...")
     predictions = []
 
     for match in matches:
         match_name = match.get("match", f"{match.get('home_team', '?')} vs {match.get('away_team', '?')}")
 
-        # Situation labels (derby, weather, referee, form): shown on the page
+        # Situation labels (derby, weather, form): shown on the page
         # and read by the secondary market models. They move no 1X2 number.
         try:
-            factors = identify_all_factors(match, form_data, weather_data, referee_data)
+            factors = identify_all_factors(match, form_data, weather_data)
         except Exception as e:
             log.warning("Factor labels failed for %s: %s — none attached", match_name, e)
             factors = {
@@ -3473,12 +3408,6 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
         matchup = form_data.get("matchups", {}).get(key, {})
         pred["home_form"] = matchup.get("home_form", {})
         pred["away_form"] = matchup.get("away_form", {})
-
-        # Referee
-        ref_info = referee_data.get(key, {})
-        if ref_info.get("referee"):
-            pred["referee"] = ref_info["referee"]
-            pred["referee_bias"] = ref_info.get("classification", {}).get("bias_type", "unknown")
 
         # Expected goals: the xG models' two numbers, or nothing.
         pred.update(served_expected_goals(pred.get("component_predictions")))

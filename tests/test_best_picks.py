@@ -139,7 +139,7 @@ def test_handle_picks_renders_every_label_and_tolerates_missing(tmp_path, monkey
                {"match": "C vs D", "home_team": "Genoa", "away_team": "Frosinone", "date": "2026-09-06",
                 "label": "LEAN",
                 "pick": {"bet_type": "1x2 finale", "selection": "1", "odds": 2.9, "edge_pct": 4.4, "tier": "A",
-                         "engine_note": "engine rejected it: veto_factor:cold_home at +1.8% (band 7.0-10.0%)"},
+                         "engine_note": "engine rejected it: below_min_edge at +1.8% (band 7.0-10.0%)"},
                 "alternatives": [{"bet_type": "Under/over", "selection": "Over 2.5", "odds": 1.9, "edge_pct": 2.0,
                                   "tier": "B"}],
                 "exotic": [{"bet_type": "Assist giocatore", "player": "Federico Dimarco", "selection": "Sì",
@@ -159,7 +159,7 @@ def test_handle_picks_renders_every_label_and_tolerates_missing(tmp_path, monkey
     assert "📝 <i>carta €10 l'una · 1 · si scrivono a T-30</i>\n📝 <b>Milan o pareggio @1.40 · +9.6%</b>" in out
     # a match with no real bet says so, then lists its paper bets, all marked 📝
     assert "💰 <i>nessuna vera</i>\n📝 <i>carta €10 l'una · 3 · si scrivono a T-30</i>" in out
-    assert "📝 <b>Genoa vince @2.90 · +4.4% ✓</b>" in out and "motore: veto fattori" in out
+    assert "📝 <b>Genoa vince @2.90 · +4.4% ✓</b>" in out and "motore: edge sotto banda" in out
     assert "📝 Dimarco assist @4.50 · +3.5% ~ (1 book)" in out
     assert "📝 Over 2.5 gol @1.90 · +2.0%" in out
     assert "▫️" not in out and "🎲" not in out

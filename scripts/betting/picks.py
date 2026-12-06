@@ -5,7 +5,7 @@ Decision (2026-09-05, Nicola): "Pick every match, real money only on VALUE".
 Three labels, one rule each:
   VALUE   the betting engine's own verdict (a selected bet in the unified slip,
           or a morning candidate that commits at T-30). Read from the slip,
-          never recomputed here — shrinkage, bands and vetoes live in
+          never recomputed here — shrinkage and bands live in
           betting_unified.py.
   LEAN    the best positive-edge angle across every market the system prices
           (ensemble 1x2, O/U blend, Poisson artifact, goal-process simulator,

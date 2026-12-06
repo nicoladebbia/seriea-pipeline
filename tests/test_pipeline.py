@@ -22,7 +22,6 @@ PIPELINE_MODULES = [
     "scripts.data.odds_fetcher",
     "scripts.models.over_under_model",
     "scripts.prediction.weather_integration",
-    "scripts.prediction.referee_integration",
     "scripts.prediction.current_form_calculator",
     "scripts.pipeline.scheduler",
     "scripts.utils.error_handling",

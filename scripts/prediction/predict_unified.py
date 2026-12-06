@@ -100,15 +100,14 @@ def load_upcoming_matches() -> List[Dict]:
     return matches
 
 
-def identify_all_factors(
-    match: Dict, form_data: Dict, weather_data: Dict, referee_data: Optional[Dict] = None
-) -> Dict:
+def identify_all_factors(match: Dict, form_data: Dict, weather_data: Dict) -> Dict:
     """The situation labels of a match, by the side they speak for.
 
-    From the form table (``current_form_calculator.identify_factors``), the
-    weather forecast and the referee's record (``referee_integration``). No
-    number is attached to a label here: what a label is worth is for a model
-    that was scored with it to say.
+    From the form table (``current_form_calculator.identify_factors``) and the
+    weather forecast. No number is attached to a label here: what a label is
+    worth is for a model that was scored with it to say. There is no referee
+    label: nobody names the referee before a match (ESPN's officials list is
+    empty until the whistle), so the labels that read one never appeared.
     """
     home = match["home_team"]
     away = match["away_team"]
@@ -128,14 +127,6 @@ def identify_all_factors(
 
     weather_impact = weather_data.get(key, {}).get("impact", {})
     neutral_factors.extend(weather_impact.get("factors", []))
-
-    for f in ((referee_data or {}).get(key, {})).get("factors", []):
-        if f == "home_fav_ref":
-            home_factors.append(f)
-        elif f == "away_fav_ref":
-            away_factors.append(f)
-        elif f in ("strict_ref", "lenient_ref"):
-            neutral_factors.append(f)
 
     return {
         "home_factors": home_factors,

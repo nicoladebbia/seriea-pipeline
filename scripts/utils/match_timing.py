@@ -291,8 +291,8 @@ def _load_sofascore_fixtures(
 
     This is the only fixture source that does NOT depend on the Odds API, which
     is why it leads. Emits the same shape ``manual_matches.json`` uses, so the
-    downstream readers (referee_integration, current_form_calculator,
-    weather_integration, scheduler) need no change.
+    downstream readers (current_form_calculator, weather_integration,
+    scheduler) need no change.
 
     The horizon is applied HERE and defaults to ON. These files carry the whole
     season (~740 fixtures across both leagues), so an unhorizoned read is a

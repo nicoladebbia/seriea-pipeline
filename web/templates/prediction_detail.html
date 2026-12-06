@@ -791,8 +791,8 @@ function renderValueBets(m, slipBets) {
 
   // No ad-hoc computation here. Until 2026-09-05 this fell back to a browser-side
   // 1X2 model-minus-market gap (>3pp) and labelled it a value bet — on a market
-  // the engine has had DISABLED since April (−20% ROI), unshrunk, ignoring the
-  // factor veto. Fiorentina–Torino showed "Draw +5.7%" and "Torino Win +8.0%"
+  // the engine has had DISABLED since April (−20% ROI), unshrunk.
+  // Fiorentina–Torino showed "Draw +5.7%" and "Torino Win +8.0%"
   // for a match the engine never priced. The page shows the gate's own word.
   if (!bets.length) {
     const ob = m.ou?.bet || {};
@@ -802,7 +802,6 @@ function renderValueBets(m, slipBets) {
     const why = {
       near_miss: `Priced and rejected by the gate: ${sanitizeHTML(ob.selection || '')} at ${edge}${band}, reason <code>${sanitizeHTML(ob.reason || '')}</code>.`,
       no_edge: `Priced by the gate, no edge: on ${sanitizeHTML(ob.selection || '')} the model is at or below the market price (${edge}${band}).`,
-      vetoed: `Priced at ${edge}${band}, then blocked by the factor veto <code>${sanitizeHTML((ob.reason || '').replace('veto_factor:', ''))}</code>. That veto's evidence is 1X2 (n=8, −33% ROI); on O/U it is untested (n=2).`,
       selected: `Journaled bet: ${sanitizeHTML(ob.selection || '')} at ${edge} @ ${ob.best_odds ?? '?'}${ob.stake_amount ? ' · €' + Number(ob.stake_amount).toFixed(2) : ''}.`,
       candidate: `Would bet ${sanitizeHTML(ob.selection || '')} at ${edge}; commits at T-30 against fresh odds.`,
       gated: 'League betting is disabled (deployment_state.json).',
@@ -1279,11 +1278,6 @@ function renderConditions(m) {
     html += '</div>';
   } else if (daysUntil > 5) {
     html += '<div class="dp-intel-grid"><div class="dp-intel-item"><span class="text-label">Weather</span><span class="text-small text-tertiary mt-1">Forecast available closer to kickoff</span></div></div>';
-  }
-  if (m.referee && daysUntil <= 3) {
-    html += `<div style="margin-top:var(--space-3)"><div class="dp-intel-grid"><div class="dp-intel-item"><span class="text-label">Referee</span><span class="text-small mt-1">${m.referee}${m.referee_bias?' <span class="badge badge--neutral" style="font-size:9px">'+m.referee_bias.replace(/_/g,' ')+'</span>':''}</span></div></div></div>`;
-  } else if (daysUntil > 3) {
-    html += `<div style="margin-top:var(--space-3)"><div class="dp-intel-grid"><div class="dp-intel-item"><span class="text-label">Referee</span><span class="text-small text-tertiary mt-1">TBA — assigned closer to matchday</span></div></div></div>`;
   }
   if (!html) html = '<div class="text-small text-tertiary">No conditions data</div>';
   return html;

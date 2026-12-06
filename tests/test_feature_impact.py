@@ -203,33 +203,3 @@ def test_elo_difference_impacts_favorite_status():
                         f"No away_favorite in: {factors_away_fav}")
 
 
-def test_a_referee_is_read_from_his_record_and_from_the_typed_lists_only_without_one():
-    """The record decides when there is one (ten matches); the typed lists are
-    the fallback. The check this replaces asked the live record about the first
-    name on the strict list and counted the answer "neutral" as a pass."""
-    from scripts.prediction.referee_integration import (
-        HOME_FAVORING_REFS,
-        STRICT_REFS,
-        _classify_from_hardcoded,
-        _classify_from_profile,
-        classify_referee,
-    )
-
-    def from_record(home_win_pct: float, yellows: float) -> dict:
-        return _classify_from_profile({"matches": 60, "home_win_pct": home_win_pct, "avg_yellows_per_match": yellows})
-
-    assert from_record(45.0, 5.4)["bias_type"] == "strict"
-    assert from_record(45.0, 3.6)["bias_type"] == "lenient"
-    assert from_record(45.0, 4.5)["bias_type"] == "neutral"
-    home = from_record(56.0, 4.5)
-    assert home["bias_type"] == "home_favoring" and home["home_win_lift"] > 0
-    away = from_record(35.0, 4.5)
-    assert away["bias_type"] == "away_favoring" and away["home_win_lift"] < 0
-
-    for name in STRICT_REFS:
-        assert _classify_from_hardcoded(name)["bias_type"] == "strict", name
-    for name in HOME_FAVORING_REFS:
-        typed = _classify_from_hardcoded(name)
-        assert typed["bias_type"] == "home_favoring" and typed["home_win_lift"] > 0, name
-    assert _classify_from_hardcoded("Nobody On Any List")["bias_type"] == "neutral"
-    assert classify_referee("")["bias_type"] == "unknown"
