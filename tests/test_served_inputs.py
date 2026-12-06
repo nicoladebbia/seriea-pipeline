@@ -627,6 +627,52 @@ def test_a_long_stretch_with_nothing_comparable_is_said(monkeypatch, tmp_path):
     assert hc.check_served_vs_trained(models, feature_names=names)["blind_days"] < 0.001  # the clock starts again
 
 
+def test_the_blind_stretch_is_said_whatever_left_the_played_matches_out(monkeypatch, tmp_path):
+    """The warning asked for five rows of EARLIER CODE. Six played matches on
+    file, every one served before an earlier result had landed (the rows not
+    following the results for three weeks), or three of each kind, compared
+    nothing for as long as it lasted and said OK. What is asked is the
+    docstring's own sentence: played matches on file and none comparable."""
+    from datetime import timedelta
+
+    import features.build as fb
+    from scripts.pipeline import health_check as hc
+
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    (tmp_path / "ou.cbm").write_bytes(b"x")
+    models, names = {"ou_2_5": tmp_path / "ou.cbm"}, (lambda path: ["capacity_ratio"])
+    start = hc.now_utc()
+    clock = {"now": start}
+    monkeypatch.setattr(hc, "now_utc", lambda: clock["now"])
+    late = start + timedelta(days=hc.SERVED_TRAINED_BLIND_DAYS + 1)
+
+    def after_three_weeks(n=6, **rows):
+        (tmp_path / "monitoring" / "served_vs_trained.json").unlink(missing_ok=True)
+        _served_and_trained(tmp_path, [0.8] * n, [0.8] * n, n=n, **rows)
+        clock["now"] = start
+        first = hc.check_served_vs_trained(models, feature_names=names)
+        clock["now"] = late
+        return first, hc.check_served_vs_trained(models, feature_names=names)
+
+    first, early = after_three_weeks(knew=EARLIER - 1)                # every row built before a result landed
+    assert first["status"] == "OK" and first["served_early"] == 6
+    assert early["status"] == "WARNING" and early["earlier_code"] == 0 and early["served_early"] == 6
+    assert "for 22 days" in early["detail"] and "not following the results" in early["detail"]
+    assert "feature code has changed" not in early["detail"]          # the reason given is the one that holds
+
+    today = fb.feature_code_signature()
+    _, mixed = after_three_weeks(built_by=["0123456789ab"] * 3 + [today] * 3, knew=[EARLIER] * 3 + [EARLIER - 1] * 3)
+    assert mixed["status"] == "WARNING" and mixed["earlier_code"] == 3 and mixed["served_early"] == 3
+
+    _, old = after_three_weeks(knew=None)                             # kept before results were counted
+    assert old["status"] == "WARNING" and old["uncounted"] == 6
+
+    # three played matches on file say nothing either way, however long it lasts:
+    # a break in the calendar is not a blind check
+    _, quiet = after_three_weeks(n=3)
+    assert quiet["status"] == "OK" and quiet["matches"] == 3 and quiet["blind_days"] > hc.SERVED_TRAINED_BLIND_DAYS
+
+
 def test_fixtures_served_but_not_kept_is_a_warning(monkeypatch, tmp_path):
     """archive_served_rows never fails the build; a comparison nobody feeds must not read as a pass."""
     from scripts.pipeline import health_check as hc

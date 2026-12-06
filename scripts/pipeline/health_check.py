@@ -1845,7 +1845,9 @@ def check_served_vs_trained(models: Dict[str, Path] | None = None, feature_names
     bytes, so a comment or a formatter pass leaves every row comparable. What
     is left: a row is never built again once its match is played, so changes
     under features/ that come faster than rounds are played leave nothing to
-    compare. SERVED_TRAINED_BLIND_DAYS of that is a WARNING (``blind_days``).
+    compare. SERVED_TRAINED_BLIND_DAYS with SERVED_TRAINED_MIN_MATCHES played
+    matches on file and none compared is a WARNING (``blind_days``), whatever
+    left them out: earlier code, rows that did not follow the results, both.
     Inputs that differ on SERVED_TRAINED_SHARE of at least
     SERVED_TRAINED_MIN_MATCHES matches are named per model.
 
@@ -1921,14 +1923,23 @@ def check_served_vs_trained(models: Dict[str, Path] | None = None, feature_names
                    "earlier_code": earlier_code, "blind_days": blind_days}
             detail = (f"{n} played match(es) served on the results they are trained on, "
                       f"{SERVED_TRAINED_MIN_MATCHES} needed ({left_out}; not compared)")
-            if blind_days >= SERVED_TRAINED_BLIND_DAYS and earlier_code >= SERVED_TRAINED_MIN_MATCHES:
-                # every features/ change makes the rows kept before it uncomparable, and a row is
-                # never built again once its match is played: changes that come faster than rounds
-                # are played leave nothing to compare, and "OK, not compared" said so to nobody
+            on_file = n + served_early + uncounted + earlier_code
+            if blind_days >= SERVED_TRAINED_BLIND_DAYS and on_file >= SERVED_TRAINED_MIN_MATCHES:
+                # Played matches on file and none comparable, for weeks: "OK, not compared" said so
+                # to nobody. Whatever left them out: the first version asked for five rows of
+                # EARLIER CODE, so rows that never followed the results (or three of each kind)
+                # stayed quiet. Fewer than five played matches on file is a break in the calendar.
+                why = max((
+                    (earlier_code, "the feature code has changed faster than rounds are played (a row is "
+                                   "never built again once its match is played)"),
+                    (served_early, "the fixture rows are not following the results (each was last built "
+                                   "before an earlier result had landed; `served.error` in the settlement job's log)"),
+                    (uncounted, "the rows on file were kept before results were counted"),
+                    (n, "too few of them were served on the results they are trained on"),
+                ), key=lambda kind: kind[0])[1]   # the first of a tie: the order above
                 return {"status": "WARNING", **few,
                         "detail": f"no played match has been compared with its training row for {blind_days:.0f} days: "
-                                  + detail + " — the feature code has changed faster than rounds are played; the "
-                                  "replay covers inputs built from the results table only"}
+                                  + detail + f" — {why}; the replay covers inputs built from the results table only"}
             return {"status": "OK", **few, "detail": detail}
         trained = train.reindex(served.index)
         differs: Dict[str, int] = {}

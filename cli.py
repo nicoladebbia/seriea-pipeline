@@ -330,7 +330,10 @@ def optimize(trials: int | None, top_k: int | None, corr_threshold: float | None
 @ml.command()
 @click.option("--check", is_flag=True, help="Say whether a retrain is due; train nothing")
 @click.option("--force", is_flag=True, help="Retrain now, whatever the matchweek")
-@click.option("--dry-run", is_flag=True, help="Train and gate; release nothing, record nothing")
+@click.option("--dry-run", is_flag=True,
+              help="Train and gate; release nothing, leave the matchweek open. Not read-only: the frame is "
+                   "rebuilt and replayed, the O/U candidates are kept under over_under/candidate/ and the "
+                   "retrain log gets lines marked 'dry run'.")
 def retrain(check: bool, force: bool, dry_run: bool):
     """The matchweek retrain: the 1X2 model, the xG regressors and the O/U models, each through its own gate."""
     from scripts.pipeline.weekly_retrain import (

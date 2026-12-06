@@ -667,6 +667,13 @@ def run_retrain(dry_run: bool = False) -> dict:
 
     ``completed`` is True when every trainer ran to a verdict (released or
     held). ``promoted`` is True when at least one model was released.
+
+    A dry run is a verdict on the frame a real run would train on, so it
+    builds that frame and takes its replay like a real one: both files say
+    what is true of the data either way. It releases no model, keeps no copy,
+    makes no prediction again, takes no gate again and stamps no matchweek;
+    its O/U candidates stay under over_under/candidate/ (which no loader
+    reads) and its lines in the retrain log are marked ``dry_run``.
     """
     result: dict = {
         "mode": "matchweek",
@@ -841,7 +848,9 @@ def main():
                         help="Retrain now, whatever the matchweek")
     parser.add_argument("--dry-run", action="store_true",
                         help="Train and gate; release nothing, leave the matchweek open. Not read-only: "
-                             "the frame is rebuilt and the retrain log gets lines marked 'dry run'.")
+                             "the frame is rebuilt and replayed (served_replay.json is of the new frame), the "
+                             "O/U candidates are kept under over_under/candidate/ and the retrain log gets "
+                             "lines marked 'dry run'.")
     parser.add_argument("--rollback", nargs="?", const="latest", metavar="VERSION",
                         help="Put back the copy of the models kept before the last retrain")
     parser.add_argument("--history", action="store_true",
