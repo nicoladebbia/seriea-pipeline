@@ -3975,7 +3975,6 @@ def api_betting():
             # Formations
             "home_formation": hf,
             "away_formation": af,
-            "predicted_stats": pred.get("predicted_stats", {}),
 
             # Injuries — use prediction-embedded data, or EPL injury file as fallback
             "injury_adjustments": pred.get("injury_adjustments") or epl_injury_matches2.get(match_key, {}),
@@ -4053,7 +4052,6 @@ def api_betting():
             "home_elo": m["home_elo"], "away_elo": m["away_elo"],
             "h2h": m["h2h"],
             "home_formation": m["home_formation"], "away_formation": m["away_formation"],
-            "predicted_stats": m["predicted_stats"],
         }
 
     # ---- Bankroll (ledger.get_metrics() — the one computation) ----

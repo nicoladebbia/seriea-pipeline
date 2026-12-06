@@ -1089,11 +1089,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **To change which markets are calibrated, add a key to `series` in `_build_maps` and the matching `calibrate` call in `web/app.py`.**
 - **Quality signals:** no test imports it. The maps are fitted on Poisson-derived probabilities, but `/api/projections` also applies the 1x2 maps to the ensemble's `probabilities` from `predictions.json`, a different quantity (display only; nothing bets on it).
 
-#### 🟢 `scripts/prediction/match_stats_predictor.py` — grade B · keep
-- **Does:** Predicts match statistics (shots, corners, cards, possession, fouls) from rolling team averages via SofaScore and FBref data.
-- **Talks to:** imports: config/team_names.py. Imported by: scripts/pipeline/run_full_pipeline.py
-- **Quality signals:** 120+ lines with 2 public functions: _build_team_rolling_stats, predict_match_stats, add_match_stats_predictions. Aggregates SofaScore (shots, shots on target, fouls, touches, passes) and FBref (cards) separately then merges. Rolling average computation. Missing: validation against actual stats, edge case handling for incomplete data.
-
 #### 🟢 `scripts/prediction/predict_league.py` — grade B · keep
 - **Does:** Multi-league prediction router that runs ensemble predictions parameterized by league (Serie A, Premier League, etc.).
 - **Talks to:** imports: config/settings.py (DATA_DIR, MODELS_DIR, LEAGUES, DEFAULT_LEAGUE). Imported by: scripts/pipeline/run_full_pipeline.py

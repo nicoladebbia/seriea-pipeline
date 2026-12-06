@@ -450,7 +450,6 @@ module = [
     "scripts.prediction.ensemble_prediction_engine",
     "scripts.prediction.generate_epl_supplementary",
     "scripts.prediction.h2h_generator",
-    "scripts.prediction.match_stats_predictor",
     "scripts.prediction.predict_league",
     "scripts.prediction.settle_shadow_log",
     "scripts.prediction.weather_integration",

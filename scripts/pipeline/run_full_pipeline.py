@@ -2008,20 +2008,14 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         print(f"  Prediction error: {e}")
         log.error(f"Prediction step failed, no predictions written: {e}")
 
-    # =========================================================================
-    # Step 11c: Predicted Match Stats
-    # =========================================================================
-    step(11, total_steps, "Predicting Match Stats (shots, cards, possession)")
-    try:
-        from scripts.prediction.match_stats_predictor import add_match_stats_predictions
-        predictions = add_match_stats_predictions(predictions)
-        has_stats = sum(1 for p in predictions if p.get("predicted_stats"))
-        print(f"  Added predicted stats for {has_stats} matches")
-    except Exception as e:
-        print(f"  Match stats prediction warning: {e}")
-        log.warning(f"Match stats prediction error: {e}")
+    # Step 11c ("predicted match stats": a club's last five matches averaged
+    # into shots, corners, cards, fouls and possession, written onto the row as
+    # `predicted_stats`) was deleted on 2026-12-05. It had raised on every full
+    # run since the rebuild (it asked the player table for pass and touch
+    # columns ESPN does not have), no page drew its numbers, and nothing had
+    # scored them (corners and cards as rolling rates measured skill <= 0).
 
-    # Save enriched predictions back to predictions.json (preserving wrapper dict)
+    # Save the predictions back to predictions.json (preserving wrapper dict)
     if predictions:
         preds_path = DATA_DIR / "upcoming" / "predictions.json"
         preds_path.parent.mkdir(parents=True, exist_ok=True)
