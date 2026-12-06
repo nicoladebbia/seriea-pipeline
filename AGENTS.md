@@ -32,7 +32,7 @@ journal row at the sized stake; placing it is a human act.
 - Python ≥ 3.11 (`pyproject.toml`; launchd runs 3.13). pandas, pyarrow, numpy, scipy,
   scikit-learn, xgboost, lightgbm, catboost, optuna, flask, requests, curl_cffi, duckdb.
 - Env var NAMES (`.env.example`, values never in the repo): `ODDS_API_KEY`,
-  `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `APIFOOTBALL_KEY`,
+  `ANTHROPIC_API_KEY`, `APIFOOTBALL_KEY`,
   `FOOTBALLDATA_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `PORT`.
 - League keys `serie_a`, `premier_league` (`config/leagues.py`). Season strings
   `"YYYY-YYYY"`. Odds API sport keys `soccer_italy_serie_a`, `soccer_epl`; region `eu`.

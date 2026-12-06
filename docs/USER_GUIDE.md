@@ -31,8 +31,6 @@ cp .env.example .env
 | Variable | Required | Source | Purpose |
 |----------|----------|--------|---------|
 | `ODDS_API_KEY` | Yes | [the-odds-api.com](https://the-odds-api.com/) | Live betting odds |
-| `OPENAI_API_KEY` | No | [platform.openai.com](https://platform.openai.com/) | AI reasoning narratives |
-| `PERPLEXITY_API_KEY` | No | [perplexity.ai](https://www.perplexity.ai/) | Sentiment analysis |
 | `APIFOOTBALL_KEY` | No | [rapidapi.com](https://rapidapi.com/api-sports/api/api-football) | Confirmed lineups |
 | `FOOTBALLDATA_KEY` | No | [football-data.org](https://www.football-data.org/) | Squad roster fallback |
 | `FLASK_SECRET_KEY` | No | Generate locally | Web app session security |

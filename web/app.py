@@ -3836,19 +3836,6 @@ def api_betting():
             predictions_list.extend(extra_list)
     pred_by_match = _index_list_by_match(predictions_list)
 
-    # ---- Load AI reasoning cache ----
-    ai_cache_dir = DATA_DIR / "ai_reasoning_cache"
-    ai_reasoning_by_match = {}
-    if ai_cache_dir.exists():
-        for f in ai_cache_dir.glob("*.json"):
-            try:
-                entry = json.loads(f.read_text())
-                mk = entry.get("match", "")
-                if mk:
-                    ai_reasoning_by_match.setdefault(mk, []).append(entry)
-            except Exception as e:
-                log.debug(f"Failed to load AI reasoning cache entry: {e}")
-
     # ---- Bets: enrich with time, filter live/completed ----
     ct_map = _get_commence_times()
     raw_bets = unified.get("bets", [])
@@ -3929,13 +3916,6 @@ def api_betting():
             "away_formation", ""
         )
 
-        # Gather AI reasoning for this match
-        ai_entries = ai_reasoning_by_match.get(match_key, [])
-        ai_reasoning_text = ""
-        if ai_entries:
-            best = max(ai_entries, key=lambda e: len(e.get("analysis", "")))
-            ai_reasoning_text = best.get("analysis", "")
-
         matches[match_key] = {
             "status": status,
             "commence_time": pred.get("commence_time", ct_map.get(match_key, "")),
@@ -4014,9 +3994,6 @@ def api_betting():
             # Referee
             "referee": pred.get("referee", ""),
             "referee_bias": pred.get("referee_bias", ""),
-
-            # AI reasoning
-            "ai_reasoning": ai_reasoning_text,
 
             # Predicted lineups
             "lineup_prediction": lineup_pred_matches2.get(match_key, {}),

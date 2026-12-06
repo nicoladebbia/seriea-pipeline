@@ -905,7 +905,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** `STEPS` tuple is the whole schedule; `tests/test_weekly_refresh.py` holds the list, the exit code per failing step (differential), the card, and that no step imports a refused source.
 
 #### 🟢 `scripts/pipeline/run_full_pipeline.py` — grade A · keep
-- **Does:** Complete 32-step betting intelligence pipeline: orchestrates odds fetching, squad/lineup updates, ensemble predictions, model ensembles (over/under, handicap, cards, BTTS), betting engine, parlay generation, and result settlement.
+- **Does:** The scheduled betting pipeline (its steps are listed in the module's own header, checked by `tests/test_pipeline.py`): orchestrates odds fetching, squad/lineup updates, ensemble predictions, model ensembles (over/under, handicap, cards, BTTS), betting engine, parlay generation, and result settlement.
 - **Talks to:** Imported by: scheduler.py, web/app.py. Imports: ~40 modules across config, scraper, features, scripts/models, scripts/analysis, scripts/prediction, scripts/betting. Core hub importing nearly all pipeline components.
 - **Quality signals:** ~1500 LOC orchestrating massive pipeline. Has nested functions (_run_parallel_data_collection with 5 parallel groups), step timing tracking, file locking, incremental mode (--quick, --bankroll, --snapshot-only, --pre-kickoff, --live-*), CLI argument parsing. Well-documented 32-step process. Good error handling patterns.
 
@@ -1020,11 +1020,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Module docstring documenting the prediction engines package.
 - **Talks to:** No imports or importers; purely documentation.
 - **Quality signals:** Well-written docstring (1 line); correct purpose statement. Standard __init__.py.
-
-#### 🟢 `scripts/prediction/ai_reasoning.py` — grade B · keep
-- **Does:** Generates AI-powered bet reasoning using OpenAI GPT-4o-mini with caching and fallback logic.
-- **Talks to:** imports: config/settings.py (DATA_DIR). Imported by: scripts/pipeline/run_full_pipeline.py
-- **Quality signals:** 150 lines of well-structured code with OpenAI client initialization, caching system (cache_key, load_cached_reasoning, save_cached_reasoning). Type hints present. Graceful fallback when OpenAI unavailable. Missing: comprehensive error handling and edge case testing indicated by multiple try-except blocks without detailed logging.
 
 #### 🟢 `scripts/prediction/best_bets.py` — grade B · keep
 - **Does:** Per-match best-bets ranker over one `/api/projections` entry. `rank_bets(proj, comparative, total_cards, total_fouls)` flattens 1X2, Over 2.5 (from the multigol "3+" range), BTTS, the referee total cards and fouls lines and the who-makes-more markets into candidates, looks each up in the config `market_trust` table (trust verdict and base rate), computes lift over the base rate, and recommends only trusted markets with probability and lift above the config minimums. Returns `best_single`, `best_combo` (up to the configured number of legs from distinct market families, joint probability above a floor), `all_ranked` and `n_recommended`. No I/O.

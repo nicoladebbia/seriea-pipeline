@@ -1071,14 +1071,8 @@ function renderTabOverview(m) {
   }
 
 
-  // AI Reasoning
-  if (m.ai_reasoning) {
-    html += `<details style="margin-bottom:var(--space-4);"><summary style="font-size:12px;color:var(--text-tertiary);cursor:pointer;padding:4px 0;">AI Detailed Analysis</summary>
-    <div class="md-content vb-inner-card" style="margin-top:4px;">${typeof marked !== 'undefined' && marked.parse ? marked.parse(m.ai_reasoning) : m.ai_reasoning.replace(/\n/g, '<br>')}</div></details>`;
-  }
-
   // Synthetic Quick Summary
-  if (!m.ai_reasoning && pH) {
+  if (pH) {
     let summary = '';
     if (pred === 'HOME') summary = `Model favours <strong>${m.home_team}</strong> (${(pH*100).toFixed(0)}%). `;
     else if (pred === 'AWAY') summary = `Model favours <strong>${m.away_team}</strong> (${(pA*100).toFixed(0)}%). `;

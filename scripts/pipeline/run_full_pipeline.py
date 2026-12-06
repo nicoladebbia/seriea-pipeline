@@ -1,35 +1,38 @@
 #!/usr/bin/env python3
-"""FULL BETTING PIPELINE RUNNER - 32-Step Intelligence Pipeline
+"""FULL BETTING PIPELINE RUNNER
 
-Runs the complete betting AI pipeline with all models and intelligence systems.
+The scheduled run: odds, market intelligence, predictions, the goal rows, the
+betting engine, settlement and the feedback steps.
 
-Pipeline Steps:
- 1. Fetch multi-market odds
- 2. Sync matches from Odds API
- 4. Save per-bookmaker data
- 5. Bookmaker analysis (sharp/soft divergence)
- 6. Track odds movement (enhanced with per-bookmaker snapshots)
- 7. Cross-market correlation analysis
- 8. Market intelligence aggregation
- 9. Fetch confirmed lineups (pre-kickoff)
-10. Fetch injury data
-11. Ensemble predictions (enhanced with confirmed lineups)
-11b. Match stats predictions (shots, cards, possession, fouls)
-12. Generate current standings
-13. Generate H2H records
-14. Extended markets (double chance, team totals, exact score, etc.)
-19. Over/Under model
-20. Handicap model
-21. Cards model
-22. BTTS & Corners model
-23. Betting engine
-24. Advanced multi-market engine
-25. Parlay generator (correlation-adjusted multi-leg bets)
-26. AI reasoning for bets (GPT-4o-mini)
-27. Italian market standards
-28. Results, auto-settle & CLV tracking
-29. Feedback analysis & weight optimization
-30. Performance dashboard
+A step's number is its NAME in the log and the docs, not its position: deleted
+steps left gaps, and no run has all of them. The steps of the full run
+(`run_pipeline`), in the order they run. `tests/test_pipeline.py` fails when
+this list and the code disagree.
+
+ 1    Fetch multi-market odds
+ 2    Sync matches from the Odds API
+ 2.5  Refresh historical odds (CSV -> matches.parquet)
+ 4    Save per-bookmaker data
+ 5    Bookmaker analysis (sharp / soft divergence)
+ 6    Track odds movement
+ 7    Cross-market analysis
+ 8    Market intelligence aggregation
+ 9    Fetch confirmed lineups
+10    Fetch injury data
+11    Ensemble predictions
+12    Current standings
+13    Head-to-head records
+14    Extended markets
+19    The goal rows (the O/U models' numbers)
+22    Player prop odds
+23    Betting engine
+24    Bet candidates (morning / evening); the commit is the T-30 run's
+25    Parlays, then CLV tracking
+28    Results, auto-settle and CLV
+29    Feedback analysis, then the learning loop
+31    Model challenger
+
+The T-30 run (`run_pre_kickoff`) has five steps of its own, numbered 1 to 5.
 
 Usage:
     python scripts/run_full_pipeline.py                 # Full run
@@ -2285,48 +2288,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     except Exception as e:
         print(f"  CLV tracking warning: {e}")
         log.warning(f"CLV tracking error: {e}")
-
-    # =========================================================================
-    # Step 26: AI Reasoning for Bets (GPT-4o-mini)
-    # =========================================================================
-    step(26, "Generating AI Reasoning (GPT-4o-mini)")
-    try:
-        from scripts.prediction.ai_reasoning import generate_bet_reasoning
-
-        if report and report.get("bets"):
-            match_contexts = {}
-            for pred in predictions:
-                match_name = pred.get("match", "")
-                match_contexts[match_name] = {
-                    "probabilities": pred.get("probabilities", {}),
-                    "home_xg": pred.get("home_xg"),
-                    "away_xg": pred.get("away_xg"),
-                    "confidence_level": pred.get("confidence_level", "MEDIUM"),
-                    "market_intelligence": pred.get("market_intelligence", {}),
-                }
-
-            reasoning_count = 0
-            for bet in report["bets"]:
-                match_name = bet.get("match", "")
-                context = match_contexts.get(match_name)
-                try:
-                    reasoning = generate_bet_reasoning(bet, context)
-                    bet["ai_reasoning"] = reasoning.get("analysis", "")
-                    bet["ai_confidence"] = reasoning.get("confidence_level", "MEDIUM")
-                    reasoning_count += 1
-                except Exception as re:
-                    log.debug(f"Reasoning failed for {match_name}: {re}")
-
-            if reasoning_count > 0:
-                from scripts.betting.betting_unified import save_report as resave
-                resave(report)
-
-            print(f"  Generated AI reasoning for {reasoning_count}/{len(report['bets'])} bets")
-        else:
-            print(f"  No bets to analyze")
-    except Exception as e:
-        print(f"  AI reasoning warning: {e}")
-        log.warning(f"AI reasoning error: {e}")
 
     # =========================================================================
     # Step 28: Fetch Results, Auto-Settle & CLV Tracking

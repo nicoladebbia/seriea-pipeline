@@ -65,10 +65,9 @@ web = ["flask-compress>=1.26"]
 # libomp.dylib, which segfaults next to the Homebrew one xgboost / lightgbm load when both
 # end up in one process — install it only to train the deep model.
 deep = ["torch>=2.15"]
-# LLM SDKs, each imported inside the function that needs it or behind a try/except:
-# Telegram free text + web advisor (anthropic), bet reasoning (openai). Neither is in the
-# reference venv, so they carry no tested lower bound.
-ai = ["anthropic", "openai"]
+# The LLM SDK, imported inside the function that needs it: Telegram free text + web
+# advisor (anthropic). Not in the reference venv, so it carries no tested lower bound.
+ai = ["anthropic"]
 # Browser-driven scrapers, each imported inside the function that needs it: Understat
 # (selenium), FBref (botasaurus), Sofascore ingest (sofascore-wrapper, pulls playwright).
 # Not in the reference venv: the bounds are the previous declaration, untested here.
@@ -241,7 +240,7 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = [
     "torch.*", "selenium.*", "botasaurus.*", "undetected_chromedriver.*",
-    "openai.*", "apscheduler.*", "shap.*",
+    "apscheduler.*", "shap.*",
 ]
 ignore_missing_imports = true
 follow_imports = "skip"
@@ -441,7 +440,6 @@ module = [
     "scripts.pipeline.scheduler",
     "scripts.pipeline.telegram_bot",
     "scripts.pipeline.weekly_retrain",
-    "scripts.prediction.ai_reasoning",
     "scripts.prediction.best_bets",
     "scripts.prediction.comparative_markets",
     "scripts.prediction.component_ledger",

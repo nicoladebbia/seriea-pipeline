@@ -256,7 +256,6 @@ data/
 | API-Football | Confirmed lineups | `APIFOOTBALL_KEY` | 100 req/day (free) |
 | Football-Data.org | Squad rosters | `FOOTBALLDATA_KEY` | 10 req/min (free) |
 | Open-Meteo | Weather data | None | Unlimited |
-| OpenAI | AI reasoning | `OPENAI_API_KEY` | Per-key |
 | FBref | Match reports | None (scraping) | 12s delay enforced |
 | Worldfootball.net | Referee data | None (scraping) | Rate limited |
 | Transfermarkt | Market values | None (scraping) | Rate limited |
