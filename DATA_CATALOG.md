@@ -5345,10 +5345,12 @@ _Jsonl history of all retraining attempts._
   with `promoted`, `reason`/`comparison` (the gate's verdict vs the incumbent), `holdout`
   (n, dates, candidate + incumbent metrics, naive log-loss), `cv_log_loss`, `cv_calibration_gap`,
   and `dry_run: true` on a preview run (the verdict is then in the reason as "DRY RUN — would
-  PROMOTE/HOLD"). Written by `weekly_retrain._retrain_ou_classifiers`, which runs as an
-  **auxiliary model on every retrain, whether or not the 1X2 ensemble was promoted** — until
-  2026-09-05 it only ran inside the ensemble's promote branch, so a held ensemble froze the
-  money model too. Read with `cli.py retrain_history` or `weekly_retrain --history`.
+  PROMOTE/HOLD"). Written by `weekly_retrain._retrain_ou_classifiers`.
+- **1X2 and xG entries (since 2026-12-06):** one line per trainer per retrain, `mode: 1x2` / `xg`, with
+  `promoted`, `held` (the gate kept the model on file: a verdict, not a failure), `comparison` (the
+  gate's reason), `error` (the trainer crashed) and, for xG, the whole `gate` block. The matchweek
+  retrain is the three served models and nothing else (the three-model blend it used to train first
+  was loaded by nothing). Read with `cli.py retrain-history` or `weekly_retrain --history`.
 
 ---
 
@@ -5470,7 +5472,7 @@ These dirs contain many files (often one per match, day, or experiment). Summari
 - **File count:** 833  
 - **Total size:** 1.6GB  
 - **Extensions:** {'.json': 494, '.pkl': 38, '.cbm': 177, '.md': 5, '.txt': 104, '.bak': 10, '.parquet': 5}  
-- **Live files (2026-12-05):** `catboost_no_odds.cbm` + `catboost_no_odds_metadata.json` (1X2; its `calibration` block is the class bias the engine serves it through, `ml.calibration.served_class_bias`), `xg_home.cbm` / `xg_away.cbm`, `over_under/ou_{1_5,2_5}_catboost_latest.cbm`, `feature_quantiles.json`. `lean_calibrators.pkl` (isotonic curves) is no longer written or read; the draw detector's three files are in `archive/draw_detector_removed_20261205/`.  
+- **Live files (2026-12-05):** `catboost_no_odds.cbm` + `catboost_no_odds_metadata.json` (1X2; its `calibration` block is the class bias the engine serves it through, `ml.calibration.served_class_bias`), `xg_home.cbm` / `xg_away.cbm` with `xg_metadata.json` (their inputs, the walk-forward, the release `gate`, and `calibration`: the goal shift the walk-forward measured and whether it `ships`; read by `ml.calibration.served_goal_shift`) and `xg_oof.parquet` (one row per walk-forward match: `match_id`, `season`, `match_date`, `pred_home` / `pred_away`, `naive_home` / `naive_away`, `home_goals` / `away_goals`, the fold's `n_train` / `n_test` / trees; what the NEXT candidate is compared with), all four written together by `scripts.models.train_xg` and only when its gate passes; `over_under/ou_{1_5,2_5}_catboost_latest.cbm`, `feature_quantiles.json`. `lean_calibrators.pkl` (isotonic curves) is no longer written or read; the draw detector's three files are in `archive/draw_detector_removed_20261205/`.  
 
 ---
 

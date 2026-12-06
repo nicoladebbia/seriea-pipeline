@@ -328,21 +328,19 @@ def optimize(trials: int | None, top_k: int | None, corr_threshold: float | None
 
 
 @ml.command()
-@click.option("--full", is_flag=True, help="Force full Optuna retrain (2-3 hours)")
-@click.option("--quick", is_flag=True, help="Force quick retrain (~15-20 min)")
-@click.option("--check", is_flag=True, help="Just check matchweek status")
-@click.option("--force", is_flag=True, help="Force retrain even if matchweek not complete")
-@click.option("--dry-run", is_flag=True, help="Compare only, don't promote")
-def retrain(full: bool, quick: bool, check: bool, force: bool, dry_run: bool):
-    """Retrain models — auto-triggered when a matchweek completes."""
+@click.option("--check", is_flag=True, help="Say whether a retrain is due; train nothing")
+@click.option("--force", is_flag=True, help="Retrain now, whatever the matchweek")
+@click.option("--dry-run", is_flag=True, help="Train and gate; release nothing, record nothing")
+def retrain(check: bool, force: bool, dry_run: bool):
+    """The matchweek retrain: the 1X2 model, the xG regressors and the O/U models, each through its own gate."""
     from scripts.pipeline.weekly_retrain import (
+        MATCHES_PER_MATCHWEEK,
         auto_retrain,
-        forced_retrain,
         get_matchweek_status,
+        verdict_line,
     )
 
     if check:
-        from scripts.pipeline.weekly_retrain import MATCHES_PER_MATCHWEEK
         status = get_matchweek_status()
         if "error" in status:
             click.echo(f"Error: {status['error']}")
@@ -355,43 +353,30 @@ def retrain(full: bool, quick: bool, check: bool, force: bool, dry_run: bool):
         click.echo(f"Needs retrain: {'YES' if status['needs_retrain'] else 'NO'}")
         return
 
-    # --full / --quick go through forced_retrain, never the ensemble-only trainers
-    # directly. The auxiliary models (catboost_no_odds, xG, the O/U
-    # classifiers behind the enabled bets) and the prediction refresh run in the
-    # caller, and the retrain gate must be stamped.
-    if full:
-        click.echo("Starting FULL retrain (Optuna + feature selection, ~2-3 hours)...")
-        result = forced_retrain("full", dry_run=dry_run)
-    elif quick:
-        click.echo("Starting QUICK retrain (reuse hyperparams, ~15-20 min)...")
-        result = forced_retrain("quick", dry_run=dry_run)
-    else:
-        click.echo("Checking matchweek status...")
-        result = auto_retrain(dry_run=dry_run, force=force)
-        if result.get("action") == "skipped":
-            click.echo(f"Skipped: {result.get('reason')}")
-            return
+    # One entry point, the scheduled job's own: the frame rebuild, the copy of
+    # the models on file, the three gated trainers, the prediction refresh and
+    # the record of the matchweek cannot diverge between the two.
+    click.echo("Checking matchweek status...")
+    result = auto_retrain(dry_run=dry_run, force=force)
+    if result.get("action") == "skipped":
+        click.echo(f"Skipped: {result.get('reason')}")
+        return
 
-    status = "PROMOTED" if result.get("promoted") else "NOT PROMOTED"
-    click.echo(f"\nResult: {status}")
+    click.echo(f"\nRetrain: {verdict_line(result)}")
     if result.get("matchweek"):
         click.echo(f"Matchweek: {result['matchweek']}")
-    click.echo(f"Reason: {result.get('comparison', result.get('error', '?'))}")
-    if result.get("new_metrics"):
-        m = result["new_metrics"]
-        click.echo(f"New LL: {m.get('ensemble_log_loss', 0):.4f}")
-    ou = (result.get("auxiliary_models") or {}).get("over_under") or {}
-    if ou:
-        ou_lines = ", ".join(f"{k} {v}" for k, v in ou.get("lines", {}).items())
-        click.echo(f"O/U classifiers: {ou_lines or ou.get('error', '?')}")
+    for name, model in (result.get("models") or {}).items():
+        why = model.get("error") or model.get("reason")
+        if why:
+            click.echo(f"  {name}: {why}")
     if result.get("predictions_refreshed_for"):
         click.echo(f"Predictions refreshed for: {', '.join(result['predictions_refreshed_for'])}")
 
 
 @ml.command()
-@click.option("--version", default=None, help="Archive version to restore (default: latest)")
+@click.option("--version", default=None, help="Kept copy to restore (default: the last one a retrain made)")
 def rollback(version: str | None):
-    """Rollback models to a previous archived version."""
+    """Put back the copy of the models kept before a retrain."""
     from scripts.pipeline.weekly_retrain import rollback as do_rollback
 
     success = do_rollback(version)
@@ -403,28 +388,10 @@ def rollback(version: str | None):
 
 @ml.command()
 def retrain_history():
-    """Show retrain history (promotions, metrics, comparisons)."""
-    from scripts.pipeline.weekly_retrain import METRICS_HISTORY
+    """The retrain log: one line per trainer verdict and per run."""
+    from scripts.pipeline.weekly_retrain import print_history
 
-    if not METRICS_HISTORY.exists():
-        click.echo("No retrain history yet. Run `seriea ml retrain` first.")
-        return
-
-    import json
-    click.echo(f"{'Date':<22} {'Mode':<8} {'Promoted':<10} {'LL Old':<10} {'LL New':<10} {'Reason'}")
-    click.echo("-" * 85)
-    with open(METRICS_HISTORY) as f:
-        for line in f:
-            entry = json.loads(line)
-            ts = entry.get("timestamp", "?")[:19]
-            mode = entry.get("mode", "?")
-            promoted = "YES" if entry.get("promoted") else "NO"
-            old_m = entry.get("current_metrics") or {}
-            new_m = entry.get("new_metrics") or {}
-            old = f"{old_m.get('ensemble_log_loss', 0):.4f}" if old_m else "N/A"
-            new = f"{new_m.get('ensemble_log_loss', 0):.4f}" if new_m else "N/A"
-            reason = entry.get("comparison", entry.get("error", "?"))[:30]
-            click.echo(f"{ts:<22} {mode:<8} {promoted:<10} {old:<10} {new:<10} {reason}")
+    print_history()
 
 
 @ml.command()

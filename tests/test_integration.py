@@ -37,12 +37,12 @@ if str(PROJECT_ROOT) not in sys.path:
 class TestUnifiedImports:
     """Verify that all unified scripts import cleanly and expose expected APIs."""
 
-    def test_train_unified_imports(self):
-        """train_unified.py imports without error."""
-        from scripts.models.train_unified import TrainConfig, UnifiedTrainer
+    def test_train_xg_imports(self):
+        """train_xg.py (the xG regressors' trainer) imports without error."""
+        from scripts.models.train_xg import XGConfig, evaluate_gate, train_xg
 
-        assert TrainConfig is not None
-        assert UnifiedTrainer is not None
+        assert XGConfig is not None
+        assert callable(train_xg) and callable(evaluate_gate)
 
     def test_predict_unified_imports(self):
         """predict_unified.py is the fixture loader and the label function, no predictor."""
@@ -81,10 +81,8 @@ class TestUnifiedImports:
 
     def test_backward_compat_wrappers(self):
         """Backward-compatible wrapper functions exist and are callable."""
-        from scripts.models.train_unified import load_and_prepare_data
         from scripts.betting.betting_unified import generate_betting_slip
 
-        assert callable(load_and_prepare_data)
         assert callable(generate_betting_slip)
 
     def test_feature_build_imports(self):
@@ -380,58 +378,33 @@ class TestFeaturePipeline:
 class TestTrainingPipeline:
     """Tests for the unified training pipeline."""
 
-    def test_train_config_defaults(self):
-        """TrainConfig has sensible defaults."""
-        from scripts.models.train_unified import TrainConfig
+    def test_xg_config_defaults(self):
+        """XGConfig has sensible defaults."""
+        from scripts.models.train_xg import XGConfig
 
-        cfg = TrainConfig()
-        assert cfg.mode == "hybrid"
+        cfg = XGConfig()
         assert cfg.random_seed == 42
         assert cfg.n_cv_splits == 5
         assert cfg.top_k_features > 0
         assert 0.0 < cfg.corr_threshold <= 1.0
         assert 0.0 < cfg.nan_threshold <= 1.0
         assert cfg.final_train_ratio > 0.5
-        assert cfg.xg_iterations > 0
-        assert cfg.cls_iterations > 0
+        assert cfg.iterations > 0
 
-    def test_training_modes_available(self):
-        """All 7 training modes are recognized as valid identifiers."""
-        expected_modes = {
-            "hybrid", "classifier_only", "xg_only",
-            "fast", "with_odds", "deep", "optimized",
-        }
-        from scripts.models.train_unified import TrainConfig
+    def test_the_trainer_has_one_job(self):
+        """The seven-mode trainer is gone: six of its modes wrote a model file no
+        gate had scored (``fast`` wrote the served 1X2 model's own file)."""
+        import scripts.models.train_xg as trainer
 
-        # Each mode should be settable without error
-        for mode in expected_modes:
-            cfg = TrainConfig(mode=mode)
-            assert cfg.mode == mode
-
-    def test_train_config_fast_overrides(self):
-        """Fast mode has separate iteration/learning-rate settings."""
-        from scripts.models.train_unified import TrainConfig
-
-        cfg = TrainConfig(mode="fast")
-        assert cfg.fast_iterations > 0
-        assert cfg.fast_learning_rate > 0
-        assert cfg.fast_iterations < cfg.cls_iterations, (
-            "Fast mode should use fewer iterations than default classifier"
-        )
-
-    def test_trainer_initialization(self, tmp_path):
-        """UnifiedTrainer initializes and creates model directory."""
-        from scripts.models.train_unified import TrainConfig, UnifiedTrainer
-
-        cfg = TrainConfig(mode="fast", model_dir=str(tmp_path / "models"))
-        trainer = UnifiedTrainer(cfg)
-
-        assert trainer.cfg.mode == "fast"
-        assert trainer._model_dir.exists()
+        assert not (PROJECT_ROOT / "scripts" / "models" / "train_unified.py").exists()
+        for gone in ("UnifiedTrainer", "TrainConfig", "_train_fast", "_train_hybrid", "_train_with_odds"):
+            assert not hasattr(trainer, gone)
+        source = (PROJECT_ROOT / "scripts" / "models" / "train_xg.py").read_text()
+        assert '"--mode"' not in source, "the trainer takes no mode"
 
     def test_feature_discovery(self, features_df):
         """Feature discovery identifies usable numeric pre-match columns."""
-        from scripts.models.train_unified import discover_features
+        from scripts.models.train_xg import discover_features
 
         usable = discover_features(features_df)
         assert len(usable) > 20, f"Expected >20 usable features, got {len(usable)}"
@@ -444,7 +417,8 @@ class TestTrainingPipeline:
 
     def test_correlation_pruning(self, features_df):
         """Correlation pruning removes redundant features."""
-        from scripts.models.train_unified import discover_features, correlation_pruning
+        from ml.feature_selection import correlation_pruning
+        from scripts.models.train_xg import discover_features
 
         usable = discover_features(features_df)
         if len(usable) < 3:
@@ -459,7 +433,7 @@ class TestTrainingPipeline:
 
     def test_time_series_split(self, full_features_df):
         """Walk-forward time series split produces valid train/test indices."""
-        from scripts.models.train_unified import time_series_split
+        from scripts.models.train_xg import time_series_split
 
         df = full_features_df
         if "season" not in df.columns:
@@ -483,7 +457,7 @@ class TestTrainingPipeline:
 
     def test_poisson_win_prob(self):
         """Poisson win probability utility produces valid distributions."""
-        from scripts.models.train_unified import poisson_win_prob
+        from ml.poisson import poisson_win_prob
 
         probs = poisson_win_prob(1.5, 1.0)
 
@@ -1204,7 +1178,7 @@ class TestMathematicalCorrectness:
 
     def test_poisson_convergence(self):
         """Poisson probabilities converge as max_goals increases."""
-        from scripts.models.train_unified import poisson_win_prob
+        from ml.poisson import poisson_win_prob
 
         probs_5 = poisson_win_prob(1.5, 1.0, max_goals=5)
         probs_10 = poisson_win_prob(1.5, 1.0, max_goals=10)

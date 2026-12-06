@@ -70,47 +70,17 @@ def test_xg_predictor_loads():
 
 
 def test_xg_poisson_conversion():
-    """Test Poisson probability conversion."""
-    print("\n=== Testing Poisson Conversion ===")
+    """The xG legs' 1X2 is the plain Poisson of the two numbers (``ml.poisson``):
+    the engine's own copy, with a typed draw table on top, is gone."""
+    from ml.poisson import poisson_win_prob
 
-    try:
-        from scripts.prediction.ensemble_prediction_engine import XGPredictor
+    probs = poisson_win_prob(1.5, 1.0)
+    assert probs["H"] > probs["A"], "home xG 1.5 v away 1.0 should favour home"
+    assert abs(probs["H"] + probs["D"] + probs["A"] - 1.0) < 0.001
 
-        predictor = XGPredictor()
-
-        # Test with typical xG values
-        probs = predictor._poisson_win_prob(1.5, 1.0)
-
-        # Home win should be most likely when home_xg > away_xg
-        if probs["H"] > probs["A"]:
-            results.add_pass("Poisson: Higher xG -> higher win prob",
-                           f"H={probs['H']:.1%}, A={probs['A']:.1%}")
-        else:
-            results.add_fail("Poisson conversion", "Home xG 1.5 vs Away 1.0 should favor home")
-
-        # Probabilities should sum to 1
-        total = probs["H"] + probs["D"] + probs["A"]
-        if abs(total - 1.0) < 0.001:
-            results.add_pass("Poisson probabilities sum to 1", f"Total: {total:.4f}")
-        else:
-            results.add_fail("Poisson normalization", f"Total: {total}")
-
-        # Test equal xG -> roughly equal H/A
-        equal_probs = predictor._poisson_win_prob(1.5, 1.5)
-        if abs(equal_probs["H"] - equal_probs["A"]) < 0.05:
-            results.add_pass("Equal xG -> equal win probs",
-                           f"H={equal_probs['H']:.1%}, A={equal_probs['A']:.1%}")
-        else:
-            results.add_fail("Equal xG test", "Should have similar H and A probabilities")
-
-        # Draw should be significant with equal xG
-        if equal_probs["D"] > 0.20:
-            results.add_pass("Draw probability reasonable", f"D={equal_probs['D']:.1%}")
-        else:
-            results.add_fail("Draw probability", f"Too low: {equal_probs['D']:.1%}")
-
-    except Exception as e:
-        results.add_fail("Poisson conversion test", str(e)[:80])
+    equal = poisson_win_prob(1.5, 1.5)
+    assert abs(equal["H"] - equal["A"]) < 1e-9
+    assert equal["D"] > 0.20
 
 
 def test_ml_classifier_loads():

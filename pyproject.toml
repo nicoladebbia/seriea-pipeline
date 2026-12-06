@@ -196,7 +196,6 @@ ignore = [
 "scripts/diagnostics/epl_rich_features_test.py" = ["S607"]
 "scripts/diagnostics/paper_trade_draw_boost.py" = ["E401"]
 "scripts/fantacalcio/news.py" = ["S314"]
-"scripts/models/train_unified.py" = ["F811"]
 "scripts/pipeline/monitor.py" = ["S310"]
 "scripts/pipeline/notify.py" = ["S310", "S607"]
 "scripts/pipeline/run_full_pipeline.py" = ["F823"]      # line 1701: `json` used before a later local import
@@ -425,7 +424,6 @@ module = [
     "scripts.models.train_league",
     "scripts.models.train_no_odds",
     "scripts.models.train_over_under",
-    "scripts.models.train_unified",
     "scripts.models.train_walkforward",
     "scripts.pipeline.health_check",
     "scripts.pipeline.monitor",

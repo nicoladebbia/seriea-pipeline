@@ -28,6 +28,7 @@ The traps are real — read the ⚠️ notes before acting.
 gh pr view 2 --json state,mergedAt
 git log --oneline main | grep -i "shrinkage\|8af99e4" | head -3
 ```
+
 If still open: merge it BEFORE reactivating, or the per-line shrinkage
 (`line_shrinkage: {1.5: 0.6}` in betting_unified) is not live.
 
@@ -41,6 +42,7 @@ If still open: merge it BEFORE reactivating, or the per-line shrinkage
 ## 3. Promoted teams 2026-27 — BEFORE first pipeline run
 
 Three teams come up from Serie B. For each:
+
 - [ ] `config/team_names.py` (or the normaliser map) — all spelling variants
 - [ ] `scraper/weather.py` TEAM_TO_CITY — city entry (the EPL lesson: missing
       lookup = silently zero rows)
@@ -56,7 +58,7 @@ Three teams come up from Serie B. For each:
 Found 2026-07-16 while exercising the jobs. Both of these pin the season in
 `ProgramArguments`, so on reload they refresh the **completed 2025-26 season**
 and never touch 2026-27. They exit 0 and log success — green, and useless.
-The modules are fine; the *invocation* is the bug.
+The modules are fine; the _invocation_ is the bug.
 
 - [ ] `scripts/pipeline/com.seriea-pipeline.scrape-epl-current.plist`
       → `--season 2025-2026` → `2026-2027`
@@ -66,11 +68,12 @@ The modules are fine; the *invocation* is the bug.
       reinstall from the repo copies — launchd reads the installed ones.
       Edit XML form only; never `plutil -convert json` a launchd plist.
 - [ ] `scripts/pipeline/refresh_weekly_data.py:27` — `CURRENT_SEASON =
-      "2025-2026"`. Same trap, module constant instead of a plist arg: it is
+    "2025-2026"`. Same trap, module constant instead of a plist arg: it is
       what Step 2/3 pass to all five parsers, so the whole weekly FBref path
       refreshes the completed season until this is bumped.
 
 Check every plist for a pinned season while you're in here:
+
 ```bash
 grep -l "2025-2026" ~/Library/LaunchAgents/com.seriea-pipeline.*.plist
 ```
@@ -94,11 +97,12 @@ deleting "untracked" files. Evidence they were alive on Jun 1:
 ### The list (verified 2026-07-16 — file absent AND never in git history)
 
 **Plist-invoked (job dies on first tick):**
-| Job | Module | Note |
-|---|---|---|
-| `sofascore-watcher` | `scripts.data.sofascore_watcher` | ✅ **BUILT 2026-07-16**, EPL-only, exits 0 — see §3c |
+
+| Job                 | Module                                   | Note                                                                                                                                       |
+| ------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `sofascore-watcher` | `scripts.data.sofascore_watcher`         | ✅ **BUILT 2026-07-16**, EPL-only, exits 0 — see §3c                                                                                       |
 | `refresh-understat` | `scripts.data.refresh_understat_players` | writer of `understat_players.parquet` (11.7k rows, LIVE — read by `features/understat_features.py`, `features/lineup_xg.py`, `web/app.py`) |
-| `transfer-refresh` | `scripts.data.refresh_transfers` | ✅ **LANDED 2026-07-16** (PR #14 — the transfers half of #7, split out). Job re-verified: `launchctl list` exit **0**, was 1. |
+| `transfer-refresh`  | `scripts.data.refresh_transfers`         | ✅ **LANDED 2026-07-16** (PR #14 — the transfers half of #7, split out). Job re-verified: `launchctl list` exit **0**, was 1.              |
 
 **`refresh_weekly_data.py` (weekly-data-refresh.plist, Mon 04:00) — the whole FBref path:**
 `scrape_fbref_missing` (Step 2) · `parse_all_player_stats` · `parse_all_lineups`
@@ -108,12 +112,13 @@ fail **loudly** (exit 1) but `run()` records the step and continues.
 
 > ✅ **Step 3's five parsers are REBUILT** (2026-07-16). They only read cached
 > HTML, so they work with FBref blocked. **`--append` replaces only the parsed
-> *matches*, never a whole season** — `lineups`/`events` hold hundreds of matches
+> _matches_, never a whole season** — `lineups`/`events` hold hundreds of matches
 > under the canonical `date_Home_Away` id that FBref parsing does not own, and
 > `player_stats` holds the `sofascore_fallback` rows.
 >
 > **What was actually verified** (state it precisely — the earlier wording here
 > claimed more than was proven):
+>
 > - **2025-2026 — the only season the job parses — is exact for all five.** Each
 >   module's `main()` was run through the real CLI (`--season 2025-2026 --append`)
 >   with `OUTPUT_PATH` redirected to a scratch copy; the written file matched the
@@ -121,7 +126,7 @@ fail **loudly** (exit 1) but `run()` records the step and continues.
 >   parquet was md5-confirmed unchanged.
 > - **2024-2025 re-parse:** `lineups` and `events` reproduce; `player_stats`
 >   **does not** (see below); `shots` reproduces (it is that module's only season).
-> - Rows from *other* seasons in a passing full-file check were **preserved by the
+> - Rows from _other_ seasons in a passing full-file check were **preserved by the
 >   merge, not re-parsed** — that is not evidence those seasons re-parse.
 >
 > ⚠️ **`--season` is REQUIRED on all five (no all-seasons default).** The stored
@@ -132,7 +137,7 @@ fail **loudly** (exit 1) but `run()` records the step and continues.
 > (`CB`) and the unprefixed `fouls`/`fouled`/… columns. Today's cached 2024-25
 > HTML parses to fine positions, so the stored slice is **not reproducible from
 > surviving inputs**. A bare run would have silently rewritten 10,096 position
-> values in a *training* season. It now fails loudly instead. Do **not** "fix"
+> values in a _training_ season. It now fails loudly instead. Do **not** "fix"
 > this by mapping fine→coarse: that invents provenance and would corrupt 2025-26.
 > (DATA_CATALOG.md's step table showed the bare form until 2026-07-16 — corrected,
 > since following the doc was itself the path into this.)
@@ -149,17 +154,17 @@ fail **loudly** (exit 1) but `run()` records the step and continues.
 > the Serie A path `refresh_weekly_data.py` invokes. **Existing EPL rows are
 > safe** (the merge replaces only parsed match_ids — 271,530 rows / 6,427
 > other-convention matches verified surviving a 2025-26 run). What is missing is
-> *refreshing* EPL lineups from `{season}_epl/` HTML. The oracle for building it
+> _refreshing_ EPL lineups from `{season}_epl/` HTML. The oracle for building it
 > exists locally (`data/raw/html/2025_2026_epl/` + the EPL rows already in
 > `lineups.parquet`), so this is buildable offline — it was left out to keep the
 > rebuild scoped to what the live job runs. Old flag now errors loudly.
 >
 > ~~Still missing: **`scrape_fbref_missing`**~~ — ✅ **BUILT 2026-07-16.** It was
-> never "August work": FBref is *headless*-blocked, not banned, and a visible
+> never "August work": FBref is _headless_-blocked, not banned, and a visible
 > browser fetches fine (measured — see the fallback matrix). Step 1
 > (`_refresh_fbref_fixtures`) was **also broken**, silently, since April: it
 > fetched headless and reported the wall as `TypeError: data must be str, not
-> NoneType`, so fixtures.html froze at its 2026-04-21 copy and hid 50 published
+NoneType`, so fixtures.html froze at its 2026-04-21 copy and hid 50 published
 > matches from Step 2. Both fixed.
 
 #### `fallback_sofascore_to_fbref` — REBUILT 2026-07-16 (reimplemented, NOT recovered)
@@ -169,21 +174,22 @@ Plan-B for match stats: every logged weekly run (04-27 → 06-01) shows
 parquets**, so the Sofascore 403 does not block it.
 
 ⚠️ **The stored output is run history, not a spec** — 94 of the 120 matches in its
-window, 26 holes *inside* the window, 260 before it untouched. No rule reproduces
+window, 26 holes _inside_ the window, 260 before it untouched. No rule reproduces
 that; don't try. What IS recoverable is the **transform**, and every mapping was
-*derived by searching all candidate columns against those 94 rows*, keeping only
+_derived by searching all candidate columns against those 94 rows_, keeping only
 exact reproductions: 46 identity cols from `match_team_stats` (period=ALL),
 `passing_accuracy` = round(acc/total*100,1), `cards` = yellow+red, `ht_score` =
 goals with minute<=45 from `match_incidents` (94/94). `venue`/`manager`/`captain`
 are **empty strings** in the original — reproduced faithfully.
 
 Held-out test: blanking the 94 and refilling reproduces **all 52 columns' values
-exactly**; 4 columns fill *more* than the original (source has grown since).
+exactly**; 4 columns fill _more_ than the original (source has grown since).
 **Result: 286/286 previously-empty Serie A 2025-26 matches filled** — xG,
 possession, ht_score, passing accuracy all 0% → 100%.
 
 🚨 **Two deliberate deviations:**
-1. **`match_id` left alone.** The original *overwrote* it with Sofascore's numeric
+
+1. **`match_id` left alone.** The original _overwrote_ it with Sofascore's numeric
    id, so `matches.parquet` holds two id formats (94 numeric vs 286 canonical
    `{date}_{home}_{away}`) — join-breaking. Reproducing it would spread the bug to
    286 more rows. **The repair is a separate multi-file migration:** it must also
@@ -205,13 +211,13 @@ provenance:
    are absent from 45 of the 123 persisted blocks and reproduce only 78/123. The
    **last snapshot carrying a `score`** reproduces **123/123**. Snapshots use
    `min` + `score: [h, a]` — not `minute`/`home_score`/`away_score`.
-2. **Sofascore's `is_home` marks the *scorer's* side, so an own goal credits the
+2. **Sofascore's `is_home` marks the _scorer's_ side, so an own goal credits the
    opponent.** `goal_type == "ownGoal"` must flip the side. Without this the 4
    asymmetric `score_mismatch` blocks replay backwards (e.g. Bologna–Inter
    computes 3-2 where truth is 2-3). Only the replay oracle surfaces this.
 
 Also sharpened: `sofascore` enters `sources_checked` **iff `live_events` is
-non-empty** (45/45 with, 78/78 without). A bare `sofascore_id` is *not* enough —
+non-empty** (45/45 with, 78/78 without). A bare `sofascore_id` is _not_ enough —
 2 blocks have the id and no events and stay single-source.
 
 **Choices made (the spec asked to state them):** return value = **discrepancy
@@ -221,7 +227,7 @@ derived from **n=1** (the only stored case is `first_half` + events at 90'); it 
 checked only for `first_half`/`half_time`, since no block exercises another status.
 
 ⚠️ **Supersedes the earlier "semantics unrecoverable" verdict — that was wrong.**
-I had only checked that `scripts/analysis/live_reconciliation.py` (a *different*,
+I had only checked that `scripts/analysis/live_reconciliation.py` (a _different_,
 tracked module sharing the name — it has no `reconcile_all_matches`) didn't fit.
 The real evidence was in the data all along: **`data/live/*.json` stores this
 module's own output** in `matches[k]["reconciliation"]` — **123 blocks across 33
@@ -234,6 +240,7 @@ faithful-but-imperfect rebuild is low risk. It mutates
 `matchday["matches"][k]["reconciliation"]`; the caller persists the matchday.
 
 **Output block (schema exact, n=123):**
+
 ```json
 {"scores_agree": bool, "sources_checked": ["odds_api"] | ["odds_api","sofascore"],
  "discrepancies": [...], "score_used": {"home": int, "away": int, "source": "odds_api"|"consensus"},
@@ -242,14 +249,16 @@ faithful-but-imperfect rebuild is low risk. It mutates
 ```
 
 **Rules (derived from all 123):**
+
 - `sources_checked` = `["odds_api"]`, plus `"sofascore"` when the match has Sofascore data (`sofascore_id`/`live_events` present — 45 of 123 blocks).
 - odds_api score = `_last_home_score`/`_last_away_score`; sofascore score = goals counted from `live_events` by side.
 - `scores_agree` = no `score_mismatch` (all sources equal).
 - `severity` = `critical` if any critical, else `info` if any info, else `ok`.
 - `score_used.source` = `"consensus"` when >1 source **and** they agree; otherwise `"odds_api"` (it is always primary on disagreement).
-- Return = number of discrepancy **items** (13 across the 11 flagged matches) — *ambiguous vs. flagged-match count (11); the caller only logs it, so either is tolerable. Say which you chose.*
+- Return = number of discrepancy **items** (13 across the 11 flagged matches) — _ambiguous vs. flagged-match count (11); the caller only logs it, so either is tolerable. Say which you chose._
 
 **Discrepancy shapes (verbatim from the oracle):**
+
 ```json
 {"type":"score_mismatch","severity":"critical","source":"sofascore","reported":[1,2],"expected":[0,3],
  "message":"All sources disagree: sofascore reports 1-2, using odds_api 0-3 as primary"}
@@ -270,7 +279,7 @@ find its real trigger first — it is `info` severity and does not affect
 `scores_agree`, so omitting it is the safe default. Say which you chose.
 
 **SECOND hypothesis family — also REFUTED 2026-07-16. Chose: OMIT.**
-The tolerance sweep's *shape* error looked explainable: it flags goals that have
+The tolerance sweep's _shape_ error looked explainable: it flags goals that have
 no score-change window **at all**, but truth doesn't. Motivating case —
 **Cagliari–Napoli**: goal at 2', snapshots start at 9' with the score already
 0-1, so no window can exist, and truth does **not** flag it. So the sweep was
@@ -303,13 +312,14 @@ Verona–Roma 0-1 vs 0-2). Sofascore lagging on live goals is a known-good reaso
 pipeline treats odds_api as primary.
 
 **Imported by live code (raises ImportError at the call site):**
-| Module | Caller | Status |
-|---|---|---|
-| `scripts.data.fetch_upcoming_matches` | `scripts/pipeline/scheduler.py:923` | ✅ **REBUILT** — Odds API `/events`; schema verified, **live unverified until the key is reactivated** |
-| `scripts.data.odds_tracker` | `run_full_pipeline.py:362`, `betting_unified.py:3565`, `web/app.py:5506,5836` | ✅ **REBUILT** — see caveat below |
-| `scripts.data.live_sofascore` | `scripts/data/live_monitor.py:1140` | ✅ **REBUILT** — replays the oracle exactly (events/stats/players); **not** live-tested vs a Serie A fixture (off-season) |
-| `scripts.data.live_reconciliation` | `scripts/data/live_monitor.py:1181` | ✅ **REBUILT** — replays all 123 stored blocks exactly |
-| `scripts.data.backfill_historical_odds` | `run_full_pipeline.py:1337` (subprocess) | ✅ **REBUILT** — see below |
+
+| Module                                  | Caller                                                                        | Status                                                                                                                    |
+| --------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `scripts.data.fetch_upcoming_matches`   | `scripts/pipeline/scheduler.py:923`                                           | ✅ **REBUILT** — Odds API `/events`; schema verified, **live unverified until the key is reactivated**                    |
+| `scripts.data.odds_tracker`             | `run_full_pipeline.py:362`, `betting_unified.py:3565`, `web/app.py:5506,5836` | ✅ **REBUILT** — see caveat below                                                                                         |
+| `scripts.data.live_sofascore`           | `scripts/data/live_monitor.py:1140`                                           | ✅ **REBUILT** — replays the oracle exactly (events/stats/players); **not** live-tested vs a Serie A fixture (off-season) |
+| `scripts.data.live_reconciliation`      | `scripts/data/live_monitor.py:1181`                                           | ✅ **REBUILT** — replays all 123 stored blocks exactly                                                                    |
+| `scripts.data.backfill_historical_odds` | `run_full_pipeline.py:1337` (subprocess)                                      | ✅ **REBUILT** — see below                                                                                                |
 
 #### PR #7 — CLOSED (transfers landed; the WorldCup half died with the surface)
 
@@ -377,6 +387,7 @@ runs were informative). A `0/0` summary post-reload is **expected and healthy**,
 not a bug — do not "fix" it.
 
 The confirmation needs **both** preconditions:
+
 1. **≥48h of fresh post-reload snapshots** have accumulated (i.e. ≥2 snapshots
    for the same match spanning >0h), and
 2. **at least one match actually moved ≥0.10** in-window — otherwise there is
@@ -394,25 +405,25 @@ surviving per-match output is the all-`stable` run) and the
 **`backfill_historical_odds` — REBUILT.** It is the **closing-odds + Asian-handicap
 half of the football-data.co.uk CSV import**, established from the data, not the docs:
 `scripts/import_seriea_odds.py` (tracked, daily) maps **16** CSV columns; the parquet
-stores **28**; the **12** it omits (Pinnacle/B365 *closing* 1X2, B365 closing O/U 2.5,
+stores **28**; the **12** it omits (Pinnacle/B365 _closing_ 1X2, B365 closing O/U 2.5,
 the AH block) are exactly this module's output. All 28 stored columns were verified to
 reproduce **exactly** from the 2024-25 CSV (380 matches, 0 mismatches).
 
 ⚠️ **Two docs are wrong — don't "fix" the module to match them.** The call-site comment
-at `run_full_pipeline.py:1337` says *"Odds API since {since}"* / *"only if Odds API quota
-allows"*: **stale** — this reads the free CSV, no key, no quota. `DATA_CATALOG.md:172`
+at `run_full_pipeline.py:1337` says _"Odds API since {since}"_ / _"only if Odds API quota
+allows"_: **stale** — this reads the free CSV, no key, no quota. `DATA_CATALOG.md:172`
 credits `odds_PS_close_*` to an "Odds API historical backfill": also wrong, `PSCH` is a
 CSV column. (`DATA_CATALOG.md:179` is the one that's right.)
 
 🔑 **The real find: `scraper.odds.download_odds` is cache-first and NEVER refreshes a
 season it already cached.** The 2025-26 cache was captured **2026-05-01 with 346 of 380
-matches**, so cache-only permanently misses the season's tail. But the live CSV is *not*
+matches**, so cache-only permanently misses the season's tail. But the live CSV is _not_
 a superset either — football-data has since **dropped ~143 Pinnacle closing prices**
 (cached `PSCH` 341/346, live 198/380). Re-downloading alone would destroy real data.
 So this module **unions cache + live in memory** (it does not rewrite the cache file).
-Safe because absence ≠ revision *for these 12*: on the overlap they agree **100%**.
+Safe because absence ≠ revision _for these 12_: on the overlap they agree **100%**.
 ⚠️ That does NOT generalise — `MaxH`/`AvgH` agree only **~78%** (football-data recomputes
-market aggregates), so anything unioning *those* must decide which wins. They belong to
+market aggregates), so anything unioning _those_ must decide which wins. They belong to
 `import_seriea_odds`'s 16 and are never touched here.
 
 **This staleness also hits the DAILY import** (`import_seriea_odds` reads the same cached
@@ -433,7 +444,7 @@ overround **1.032** (a clean ~3.2% Pinnacle O/U vig). It computed those from tha
 (Why the outputs look sparse: `odds_Avg_gt_2.5`, `pinnacle_ou_under_prob` and
 `market_home/away_prob` are absent because the **exact-duplicate pruner** at
 `build.py:~1620` drops them — `under_prob ≡ 1 − over_prob` is perfectly collinear.
-Dropped *after* being used, not missing.)
+Dropped _after_ being used, not missing.)
 
 Result (verified on a scratch copy, live parquet md5-unchanged): **1,663 cells filled,
 0 overwritten, 0 nulled, idempotent** (2nd run = 0). 2024-25 → **100% on all 12**;
@@ -446,19 +457,19 @@ overwrites, which is what makes the call site's "safe to run daily" true.
 ~~blocked, do not build~~ — that verdict was correct when written and is now **stale**.
 Measured directly (not inferred):
 
-| probe | result |
-|---|---|
-| plain `curl` → api.sofascore.com | **403** |
-| plain `curl` → www.sofascore.com hub | **403** |
-| **curl_cffi `impersonate="chrome124"` → api** | **200**, 8 live matches, real in-progress scores + "1st half"/"2nd half" status |
-| **curl_cffi → www tournament hub** | **200**, 683 KB |
-| curl_cffi → `/event/{id}/incidents` | **200**, goal incidents present |
-| curl_cffi → fbref.com (chrome124/chrome120/safari17_0) | **403 on all** — still genuinely Cloudflare-blocked |
+| probe                                                  | result                                                                          |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------- |
+| plain `curl` → api.sofascore.com                       | **403**                                                                         |
+| plain `curl` → www.sofascore.com hub                   | **403**                                                                         |
+| **curl_cffi `impersonate="chrome124"` → api**          | **200**, 8 live matches, real in-progress scores + "1st half"/"2nd half" status |
+| **curl_cffi → www tournament hub**                     | **200**, 683 KB                                                                 |
+| curl_cffi → `/event/{id}/incidents`                    | **200**, goal incidents present                                                 |
+| curl_cffi → fbref.com (chrome124/chrome120/safari17_0) | **403 on all** — still genuinely Cloudflare-blocked                             |
 
 **This means the ban LIFTED — it is not a new bypass.** `scraper/sofascore_events.py`
 already rotates curl_cffi impersonate profiles, i.e. the exact stack that the
 "403 across all curl-cffi profiles" note was measured with. Plain-`curl` 403 is
-Sofascore's *normal* always-on TLS-fingerprint protection, which curl_cffi has always
+Sofascore's _normal_ always-on TLS-fingerprint protection, which curl_cffi has always
 handled; the June IP-level ban that also killed curl_cffi is what's gone.
 
 🔑 **The lesson worth keeping: a recorded ban is a snapshot, not a standing fact.**
@@ -481,7 +492,7 @@ its values, independently confirming the own-goal rule found via the reconciliat
 
 **`live_reconciliation` — genuine phantom, and a name trap.** ⚠️
 `scripts/analysis/live_reconciliation.py` **exists and is tracked** but is a
-*different module* that merely shares the name — it has no
+_different module_ that merely shares the name — it has no
 `reconcile_all_matches`. Repointing the import swaps `ModuleNotFoundError` for
 `ImportError`; it does **not** fix anything. The contract is
 `reconcile_all_matches(matchday) -> int` (discrepancy count), but what counts as a
@@ -490,7 +501,7 @@ its values, independently confirming the own-goal rule found via the reconciliat
 **`fetch_upcoming_matches` — ✅ REBUILT 2026-07-16. Schema verified, live NOT.**
 
 The oracle problem was real and stands: the only artifact,
-`data/upcoming/matches.json`, is a *synthetic fallback* (`"source": "manual"`,
+`data/upcoming/matches.json`, is a _synthetic fallback_ (`"source": "manual"`,
 templated venues `"Milan Stadium"`, a `fetched_at` a week **after** the matches
 it lists, and **no `league` key**). It records the fallback, not the real fetch,
 so it could not serve as an oracle. The source was therefore **chosen
@@ -525,7 +536,7 @@ and no consumer reads them from this file. Templating them is exactly what made
 the old artifact worthless. Don't "restore" them.
 
 ⚠️ **NOT a phantom:** `scripts.pipeline.matchday_update` — `web/app.py:6517` is a
-comment recording its *intentional* removal. Don't "restore" it.
+comment recording its _intentional_ removal. Don't "restore" it.
 
 ### `fallback_sofascore_to_fbref` — mapping recovered, selection rule NOT
 
@@ -539,19 +550,19 @@ It owns the `data_source="sofascore_fallback"` rows of `player_stats.parquet`
 overlap with FBref's 8-hex ids). The **column mapping is recovered and exact**
 (row counts match per match, e.g. 32↔32):
 
-| player_stats | ← player_match_stats.parquet |
-|---|---|
-| `player` | `player_name` |
-| `shirtnumber` | `shirt_number` |
-| `shots` | `total_shots` |
-| `fouled` | `was_fouled` |
-| `team` / `is_home` / `position` / `minutes` / `goals` / `assists` / `shots_on_target` / `fouls` / `interceptions` / `tackles` / `season` | same name |
-| `data_source` | literal `"sofascore_fallback"` |
+| player_stats                                                                                                                             | ← player_match_stats.parquet   |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `player`                                                                                                                                 | `player_name`                  |
+| `shirtnumber`                                                                                                                            | `shirt_number`                 |
+| `shots`                                                                                                                                  | `total_shots`                  |
+| `fouled`                                                                                                                                 | `was_fouled`                   |
+| `team` / `is_home` / `position` / `minutes` / `goals` / `assists` / `shots_on_target` / `fouls` / `interceptions` / `tackles` / `season` | same name                      |
+| `data_source`                                                                                                                            | literal `"sofascore_fallback"` |
 
-**Why it was not rebuilt:** the *selection* rule can't be recovered. For 2025-26
+**Why it was not rebuilt:** the _selection_ rule can't be recovered. For 2025-26
 Sofascore has 380 SA matches and FBref parsing covers 260, leaving 120
 uncovered — yet only **64** carry fallback rows, and **3 fallback ids are not in
-the uncovered set at all**. So the stored set is an artifact of *run history*
+the uncovered set at all**. So the stored set is an artifact of _run history_
 (what was missing on the day each weekly run fired), not a function of today's
 data. Any rule written now would produce a different set (~120) and write it
 into a live parquet. That is inventing policy, not restoring a module — so the
@@ -560,11 +571,11 @@ build to it; the transform above can be verified exactly against the 64.
 
 ### Source reachability (measured 2026-07-16 — gates what can be rebuilt)
 
-| Source | State | Consequence |
-|---|---|---|
-| FBref | **Headless-blocked, not banned** — re-measured 2026-07-16 | Turnstile turns a *headless* browser away (a ~27 KB wall); a **visible** one passes in ~6s and fetches a real 426 KB report. `curl_cffi` is 403 either way. So `scrape_fbref_missing` works — **run it without `--headless`**; the weekly job's `--headless` call probes once, says so, and exits 0. Same fix applied to `_refresh_fbref_fixtures.py`, which had been failing since April behind a misleading `TypeError`. |
-| Sofascore | **200 via curl_cffi** — the June 403 lifted, re-measured 2026-07-16 | `sofascore_watcher` standings scrape verified live end-to-end. A ban is a timestamped measurement, not a standing fact — re-probe before believing one. Plain `curl` 403s even when nothing is banned. |
-| Understat | **HTTP 200 but JS shell** (`playersData` count = 0 via plain HTTP) | needs Selenium — catalog confirms. Not an IP ban. |
+| Source    | State                                                               | Consequence                                                                                                                                                                                                                                                                                                                                                                                                                |
+| --------- | ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| FBref     | **Headless-blocked, not banned** — re-measured 2026-07-16           | Turnstile turns a _headless_ browser away (a ~27 KB wall); a **visible** one passes in ~6s and fetches a real 426 KB report. `curl_cffi` is 403 either way. So `scrape_fbref_missing` works — **run it without `--headless`**; the weekly job's `--headless` call probes once, says so, and exits 0. Same fix applied to `_refresh_fbref_fixtures.py`, which had been failing since April behind a misleading `TypeError`. |
+| Sofascore | **200 via curl_cffi** — the June 403 lifted, re-measured 2026-07-16 | `sofascore_watcher` standings scrape verified live end-to-end. A ban is a timestamped measurement, not a standing fact — re-probe before believing one. Plain `curl` 403s even when nothing is banned.                                                                                                                                                                                                                     |
+| Understat | **HTTP 200 but JS shell** (`playersData` count = 0 via plain HTTP)  | needs Selenium — catalog confirms. Not an IP ban.                                                                                                                                                                                                                                                                                                                                                                          |
 
 ### Prevention rule (worth more than the modules)
 
@@ -585,8 +596,10 @@ health check:
     echo "MISSING: $m"
   done
 ```
+
 **Known limits — triage each hit, don't act blind (tested 2026-07-16, 22 hits):**
-- **False positives:** stale *docstring* examples. 9 of the 22 hits (e.g.
+
+- **False positives:** stale _docstring_ examples. 9 of the 22 hits (e.g.
   `scripts.learning_loop`, `scripts.feedback_analyzer`, `scripts.scrape_sofascore`)
   are files that moved into subpackages while their docstrings still say the old
   `python3 -m scripts.X`. The file exists; the doc is wrong. Same for
@@ -629,7 +642,7 @@ surviving state file; the logs can rotate away, so this is now the record.**
   (fixtures cache) and `scraper.sofascore_events` (incidents). It did **NOT**
   import `web.app` — zero `Auto-settle scheduler started` lines.
 - **State:** `data/external/sofascore/.watcher_tick.json` — `{"tick": N,
-  "updated_at": ISO}`. Survives at tick 3055 (2026-06-01), so the counter
+"updated_at": ISO}`. Survives at tick 3055 (2026-06-01), so the counter
   persists across the per-tick process launches. Ticks ran 1.1–5.9s.
 - **Writes:** `data/upcoming/standings.json` (serie_a) and
   `standings_premier_league.json` — the convention in
@@ -645,7 +658,7 @@ and the whole World Cup surface were deleted 2026-09-07; the suite is green now)
 
 **The import side-effect was WORSE than recorded, which is why extraction was
 right.** Measured: `import web.app` = 134ms and starts **two** threads —
-`_auto_settle_loop` *and* `_maybe_start_live_poll`, the odds auto-poll the
+`_auto_settle_loop` _and_ `_maybe_start_live_poll`, the odds auto-poll the
 project CLAUDE.md documents as a credit burn. Only the settler was known before.
 `import scraper.sofascore_standings` = **9ms, zero threads, no Flask.**
 
@@ -675,7 +688,7 @@ importing `web.app` starts the auto-settle thread.~~
 >    real tick left the file byte-identical.
 >
 > **The one deliberate deviation — no `home`/`away` blocks.** There was no
-> faithful option that was not buggy. `web/app.py:7528` overrides the *computed*
+> faithful option that was not buggy. `web/app.py:7528` overrides the _computed_
 > `_split_stats` record whenever `if s_home:` passes, and a dict is truthy on
 > **presence**, not on whether its values mean anything. So the oracle's
 > `{played: 19, wins: 0, ...}` renders "19 played, 0-0-0" on the EPL team page,
@@ -683,7 +696,7 @@ importing `web.app` starts the auto-settle thread.~~
 > `app.py:7259` return `{}` and skip the override. `7528` is left alone — for
 > Serie A the parquet splits it applies are real. The original's `played//2` is
 > also unpinned by its own output: every oracle team sits at `played=38`, the one
-> point where home and away are *necessarily* 19.
+> point where home and away are _necessarily_ 19.
 >
 > Both oracles are now committed fixtures (`tests/fixtures/sofascore/watcher_*`).
 > They were self-destructing evidence — the watcher overwrites both every 10 min.
@@ -717,7 +730,7 @@ importing `web.app` starts the auto-settle thread.~~
 >    is the sole writer and the oracle is exact. Serie A keeps its parquet
 >    generator. Safest; matches the only evidence that survives. **Tradeoff, in
 >    full:** the serie_a `standings.json` gets no 10-min HTML freshness for its
->    *non-dashboard* consumers (`ensemble_prediction_engine`, `web/advisor.py`,
+>    _non-dashboard_ consumers (`ensemble_prediction_engine`, `web/advisor.py`,
 >    `generate_epl_supplementary` read the **file**, not `_get_standings`); it
 >    stays pipeline-fresh. The dashboard is unaffected — it scrapes HTML live per
 >    request already.
@@ -727,11 +740,11 @@ importing `web.app` starts the auto-settle thread.~~
 >    copies home/away splits **only when `parquet_max_played == html_max_played`**.
 >    When HTML leads the parquet — **precisely the window the watcher exists to
 >    serve** — the splits stay at the HTML payload's **zeros**. The dashboard
->    tolerates that because it is *transient*: per-request, recomputed, never
+>    tolerates that because it is _transient_: per-request, recomputed, never
 >    stored. A watcher **persists** it, zeroing the home/away records
 >    `web/app.py:7214` calls "single source of truth". Every parquet source lags
->    the live table by construction, so this fires *whenever the scrape is fresher
->    than the ingest* — it is intrinsic, not an edge. **And it cannot be guarded
+>    the live table by construction, so this fires _whenever the scrape is fresher
+>    than the ingest_ — it is intrinsic, not an edge. **And it cannot be guarded
 >    away:** the only fix is carrying forward the previous file's splits, which is
 >    a reconciliation **no oracle pins** — inventing policy into a live file, the
 >    same line `fallback_sofascore_to_fbref` was held to. The guard would trade a
@@ -763,10 +776,12 @@ for p in ~/Library/LaunchAgents/com.seriea-pipeline.*.plist; do
 done
 launchctl list | grep seriea-pipeline | awk '$2 != 0 && $2 != "-" {print}'
 ```
+
 ⚠️ RunAtLoad is still TRUE on morning/evening → the reload itself fires one
 immediate pipeline run each (wake-storm pattern). That's ONE duplicate run,
 absorbed by the 60-min odds cache — acceptable. Do the reload once, not
 repeatedly.
+
 - Verify timing mode is live: next morning run's log must show bets as
   CANDIDATES ("no journal write"), and `run_pre_kickoff` commits them at
   T-30. If bets journal-write straight from the morning run, the env var
@@ -775,16 +790,17 @@ repeatedly.
 ## 5. O/U 1.5 shrinkage verification (the 4-point check)
 
 After the first 2-3 matchweeks:
+
 1. O/U 1.5 stakes SMALLER than pre-June journal entries (Kelly on ~4.6%
    deflated edge, not ~8%).
 2. ~24% of marginal O/U 1.5 signals no longer become bets.
 3. O/U 2.5 bets UNCHANGED (same stakes/selection as before). If 2.5 changed,
    something is wrong — investigate before continuing.
 4. O/U 1.5 ROI regressing toward ~2.5% is the fix WORKING.
-⚠️ THE TRAP: do NOT revert the shrinkage because ROI dropped from +10% to
-~2.5%. The +10% was variance (top-3 bets = 72% of profit). Only revert if
-the EXCLUDED 24% of bets turn out to be systematic winners (settle them on
-paper and check).
+   ⚠️ THE TRAP: do NOT revert the shrinkage because ROI dropped from +10% to
+   ~2.5%. The +10% was variance (top-3 bets = 72% of profit). Only revert if
+   the EXCLUDED 24% of bets turn out to be systematic winners (settle them on
+   paper and check).
 
 ## 6. Scanner + monitors back on (+ Betfair first contact)
 
@@ -800,9 +816,8 @@ paper and check).
 - `odds_edge_monitor.py` was deleted on 2026-12-05 (a second pricing engine: see CLAUDE.md).
 - Health monitor: `curl -s localhost:5001/api/data-freshness | python3 -m json.tool`
   → `ok=true`, no CRITICAL.
-- (Deleted 2026-12-05: the kill-switch and `clv_tracker` are gone; a market's money is decided by `market_promotion`.) CLV kill-switch needs no activation (in-code), but verify after ~2 weeks:
-  `python3 -c "from scripts.betting.clv_tracker import get_market_clv_gate; print(get_market_clv_gate('O/U 2.5','serie_a'))"`
-  — expect a growing n and a sane clv_mean, not a permanently-insufficient 0.
+- The CLV kill-switch and `clv_tracker` were deleted on 2026-12-05: a market's money is decided by
+  `market_promotion` (`/record` on Telegram, the "Market record" card on `/betting`).
 
 ## 7. Prop forward sample (the only path to un-gating Player_Props)
 
@@ -870,6 +885,7 @@ too; the staged file exists because the source had been unreachable for a
 month and might have been again.
 
 Do NOT hand-write the parquet. Apply through the normal flow:
+
 1. Write the 13 scores into `matches.parquet` via the normal parser path.
 2. `build_features(use_cache=False)` — a FULL rebuild. This is destructive
    (overwrites `features_serie_a.parquet`) and it is REQUIRED: 20 real-result
@@ -900,32 +916,34 @@ one. On complete data this fold stops being the anchor.
 
 ## Quick reference — what was built in June (off-season)
 
-| Thing | Where | State |
-|---|---|---|
-| 19-market floor engine | scripts/betting/player_predictions.py | live, betting-gated |
-| CLV kill-switch | clv_tracker.get_market_clv_gate + apply_intelligence_filters | DELETED 2026-12-05 with `clv_tracker` (date-blind closing prices, never fired; see CLAUDE.md) |
-| T-30 candidate mode | morning/evening plists env var | arms at step 4 reload |
-| Prop auto-settlement | scheduler settlement_check | live at reload |
-| Result-pinned WC sim | scripts/worldcup/ | ~~WC-only~~ DELETED 2026-09-07 (archived to iCloud) |
-| Betfair feed / lineup scraper | NOT BUILT — master plan WS3.3/3.7 | next build block |
+| Thing                         | Where                                                        | State                                                                                         |
+| ----------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
+| 19-market floor engine        | scripts/betting/player_predictions.py                        | live, betting-gated                                                                           |
+| CLV kill-switch               | clv_tracker.get_market_clv_gate + apply_intelligence_filters | DELETED 2026-12-05 with `clv_tracker` (date-blind closing prices, never fired; see CLAUDE.md) |
+| T-30 candidate mode           | morning/evening plists env var                               | arms at step 4 reload                                                                         |
+| Prop auto-settlement          | scheduler settlement_check                                   | live at reload                                                                                |
+| Result-pinned WC sim          | scripts/worldcup/                                            | ~~WC-only~~ DELETED 2026-09-07 (archived to iCloud)                                           |
+| Betfair feed / lineup scraper | NOT BUILT — master plan WS3.3/3.7                            | next build block                                                                              |
 
 ## Quick reference — what was hardened mid-June (scanner audit session)
 
 _The four `odds_edge_monitor.py` rows below describe a module deleted on 2026-12-05: the scanner priced O/U on its own rule and is gone; the engine's near misses are the watchlist._
 
-| Thing | Where | State |
-|---|---|---|
-| Scanner reads BettingConfig enabled-flags | odds_edge_monitor.py `_build_edge_thresholds` | live; only O/U_Over surfaces as actionable, 1X2/DC/O/U_Under → watchlist (flagged "no proven edge") |
-| 1X2 Home now evaluated (was silently dropped) | odds_edge_monitor.py selection loop | live; routed to watchlist (1X2 disabled), not actionable |
-| De-vig fixes (no phantom edges) | odds_edge_monitor.py 1X2 fallback + O/U pair + live | live; fallback de-vigs best-line triplet, O/U skips when no real under price, live path de-vigs + ±50% clamp; `no_sharp_ref` flag added |
-| LIVE_MONITORING gate (default OFF) | odds_edge_monitor.scan_live_value + run_full_pipeline | live; in-play polling off until `LIVE_MONITORING=1`. **August: leave OFF unless betting live.** |
-| O/U Over 2.5 validation logging | prediction_tracker.score_predictions | **deleted 2026-12-05** (its O/U columns were null and nothing read the file; the trainer's market benchmark and `component_ledger` grade the O/U legs). Was: live; logs `model_over_2_5` (Poisson from xG, NOT the bogus `over_25` boolean flag), `home/away_xg`, `total_goals`, `over_2_5_hit` |
+| Thing                                         | Where                                                 | State                                                                                                                                                                                                                                                                                           |
+| --------------------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Scanner reads BettingConfig enabled-flags     | odds_edge_monitor.py `_build_edge_thresholds`         | live; only O/U_Over surfaces as actionable, 1X2/DC/O/U_Under → watchlist (flagged "no proven edge")                                                                                                                                                                                             |
+| 1X2 Home now evaluated (was silently dropped) | odds_edge_monitor.py selection loop                   | live; routed to watchlist (1X2 disabled), not actionable                                                                                                                                                                                                                                        |
+| De-vig fixes (no phantom edges)               | odds_edge_monitor.py 1X2 fallback + O/U pair + live   | live; fallback de-vigs best-line triplet, O/U skips when no real under price, live path de-vigs + ±50% clamp; `no_sharp_ref` flag added                                                                                                                                                         |
+| LIVE_MONITORING gate (default OFF)            | odds_edge_monitor.scan_live_value + run_full_pipeline | live; in-play polling off until `LIVE_MONITORING=1`. **August: leave OFF unless betting live.**                                                                                                                                                                                                 |
+| O/U Over 2.5 validation logging               | prediction_tracker.score_predictions                  | **deleted 2026-12-05** (its O/U columns were null and nothing read the file; the trainer's market benchmark and `component_ledger` grade the O/U legs). Was: live; logs `model_over_2_5` (Poisson from xG, NOT the bogus `over_25` boolean flag), `home/away_xg`, `total_goals`, `over_2_5_hit` |
 
 ### CRITICAL August check — validate O/U Over before trusting it
+
 The scanner's ONLY enabled market (O/U Over) has NEVER been validated on real
 data — the "+10% ROI" is a BettingConfig comment, not a reproduced number. The
 June scanner backtest couldn't test it because the tracker logged 1X2 probs
 only. That gap is now closed (tracker logs O/U prob + outcome as of mid-June):
+
 1. After ~4-6 weeks of resumed Serie A, backtest `model_over_2_5` vs
    `over_2_5_hit` in `prediction_tracker.json:scored`: skill score
    `1 - brier/baseline_brier > 0` AND realized ROI at the de-vigged edge.

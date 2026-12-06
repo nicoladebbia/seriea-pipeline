@@ -1965,55 +1965,64 @@ def notify_full_time(match_key: str, home_score: int, away_score: int,
                   priority=PRIORITY_URGENT if had_bet else PRIORITY_NORMAL)
 
 
-def notify_retrain(mode: str, matchweek: int, promoted: bool,
-                   old_ll: float = 0, new_ll: float = 0, reason: str = "") -> dict:
-    """Send a coaching-style retrain notification."""
-    if promoted:
-        improved = new_ll < old_ll - 0.005
-        if improved:
-            msg = f"MW {matchweek} data is in. Retrained the model and it got sharper.\n\n"
-            msg += f"Log-loss: {old_ll:.4f} -> {new_ll:.4f} ({reason})\n"
-            msg += "Next matchweek's predictions will use the upgraded model."
-        else:
-            msg = f"MW {matchweek} done. Retrained the model — performance is steady.\n\n"
-            msg += f"Log-loss: {new_ll:.4f} ({reason})\n"
-            msg += "Model promoted. Predictions are fresh."
+_RETRAIN_MODEL_NAMES = (
+    ("no_odds", "1X2 model"),
+    ("xg", "Goal models (xG)"),
+    ("over_under", "Over/Under models"),
+)
+
+
+def _retrain_verdict(key: str, model: dict) -> tuple[str, str]:
+    """(verdict, why) of one model of the matchweek retrain, in plain words."""
+    if model.get("error"):
+        return "FAILED", str(model["error"])[:160]
+    if key == "over_under" and model.get("lines"):
+        words = {"promoted": "new model in use", "held": "kept the current one",
+                 "would_promote": "would be replaced (dry run)", "would_hold": "would be kept (dry run)"}
+        return ", ".join(f"{line}: {words.get(v, v)}" for line, v in model["lines"].items()), ""
+    if model.get("promoted"):
+        return "new model in use", str(model.get("reason") or "")
+    if model.get("would_promote"):
+        return "would be replaced (dry run)", str(model.get("reason") or "")
+    if model.get("held"):
+        return "kept the current one", str(model.get("reason") or "")
+    return "unchanged", str(model.get("reason") or "")
+
+
+def notify_retrain(matchweek: int, models: dict, error: str | None = None, dry_run: bool = False) -> dict:
+    """The matchweek retrain's card: what happened to each of the three served models.
+
+    ``models`` is weekly_retrain's per-model result (``promoted`` / ``held`` +
+    ``reason`` / ``error``). A model whose candidate was held is the gate
+    working, not a problem; the card is a warning only when a trainer failed.
+    """
+    rows = [(label, *_retrain_verdict(key, models[key])) for key, label in _RETRAIN_MODEL_NAMES if key in models]
+    failed = [label for label, verdict, _ in rows if verdict == "FAILED"]
+    released = any(m.get("promoted") for m in models.values())
+    if failed or (error and not rows):
+        headline = "A model could not be retrained: " + (", ".join(failed) or str(error)) + "."
+        level = "error"
+    elif released:
+        headline = "Retrained on the finished matchweek. Predictions now use the new models."
         level = "success"
     else:
-        msg = f"MW {matchweek} retrain ran but the new model wasn't better.\n\n"
-        msg += f"{reason}\n"
-        msg += "Keeping the current model. No action needed."
-        level = "warning"
+        headline = "Retrained on the finished matchweek. No candidate beat what is in use: nothing changed."
+        level = "info"
+    if dry_run:
+        headline = "Dry run: nothing was replaced. " + headline
 
-    title = f"Retrain: MW {matchweek} {'upgraded' if promoted else 'unchanged'}"
-
+    msg = headline + "\n" + "\n".join(
+        f"{label}: {verdict}" + (f" ({why})" if why else "") for label, verdict, why in rows
+    )
     tg = TgMsg()
-    if promoted:
-        tg.title(f"MW {matchweek} — model promoted", emoji="\U0001f504")
+    tg.line(headline)
+    if rows:
         tg.blank()
-        if new_ll < old_ll - 0.005:
-            tg.line("Retrained and it got sharper.")
-            tg.blank()
-            tg.kv("Log-loss", f"{old_ll:.4f} → {new_ll:.4f}")
-        else:
-            tg.line("Retrained — performance is steady.")
-            tg.blank()
-            tg.kv("Log-loss", f"{new_ll:.4f}")
-        if reason:
-            tg.kv("Reason", reason)
-        tg.blank()
-        tg.italic("Next matchweek's predictions use the upgraded model.")
-    else:
-        tg.title(f"MW {matchweek} — model unchanged", emoji="\U0001f7e1")
-        tg.blank()
-        tg.line("Retrain ran. The new model wasn't better.")
-        if reason:
-            tg.blank()
-            tg.kv("Reason", reason)
-        tg.blank()
-        tg.italic("Keeping the current model. No action needed.")
-
-    return notify(msg, title=title, level=level, category="retrain",
+    for label, verdict, why in rows:
+        tg.kv(label, verdict)
+        if why:
+            tg.italic(why[:200])
+    return notify(msg, title=f"Retrain: matchweek {matchweek}", level=level, category="retrain",
                   tg_html=tg.build())
 
 

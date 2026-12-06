@@ -474,7 +474,7 @@ def test_the_xg_regressors_rule_is_their_own_trainers():
         frame, ["home_squad_value", "h2h_home_win_rate", "home_stadium_capacity", "home_elo"], impute=impute_by_name
     )
 
-    assert fills["home_squad_value"] == 0.0  # train_unified knows no season medians
+    assert fills["home_squad_value"] == 0.0  # the xG trainer's imputer knows no season medians
     assert fills["h2h_home_win_rate"] == pytest.approx(1 / 3)
     assert fills["home_stadium_capacity"] == 0.0  # was served as 30,000
     assert fills["home_elo"] == 1450.0  # the trainer forward-fills an Elo

@@ -637,6 +637,121 @@ def served_class_bias(metadata: dict | None) -> list[float] | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# The xG regressors' goal shift
+# ---------------------------------------------------------------------------
+# The engine took 0.09 off every home xG and 0.04 off every away xG, constants
+# "cross-validated on 2022-2025" on regressors that read the bookmaker's prices
+# and have since been replaced. Measured 2026-12-05 on the present regressors'
+# own 1,654 walk-forward matches: they do run high (home +0.145, away +0.063
+# goals), and a shift fitted on EARLIER folds only improves the Poisson deviance
+# by 0.018 a match, z -2.38 on 1,274 matches: short of the bar every other
+# correction here must clear, and worse in the season being played (3.08 goals
+# a match after 2.43). So the shift is measured by the trainer at every retrain,
+# written beside the models, and applied only while it ships; the constants are
+# gone. A lasting bias belongs in the regressors' frame, through their gate.
+GOAL_SHIFT_Z = 2.5
+GOAL_SHIFT_MIN_FIT = 200  # matches behind a fitted shift, and behind the verdict on it
+XG_FLOOR = 0.3            # the engine's own clip: an expected-goals number is never below it
+XG_CEIL = 4.0
+
+
+def poisson_deviance(goals, expected) -> np.ndarray:
+    """Per-row Poisson deviance of ``goals`` under the mean ``expected``."""
+    y = np.asarray(goals, dtype=float)
+    mu = np.clip(np.asarray(expected, dtype=float), 1e-6, None)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        term = np.where(y > 0, y * np.log(y / mu), 0.0)
+    return 2.0 * (term - (y - mu))
+
+
+def apply_goal_shift(expected, shift: float) -> np.ndarray:
+    """The engine's arithmetic: clip to [XG_FLOOR, XG_CEIL], take the shift off, floor again."""
+    clipped = np.clip(np.asarray(expected, dtype=float), XG_FLOOR, XG_CEIL)
+    return np.maximum(XG_FLOOR, clipped - float(shift))
+
+
+def goal_shift_walk_forward(folds: list[dict]) -> dict:
+    """Score a constant shift of the regressors' output walk-forward; say whether it ships.
+
+    ``folds``: out-of-fold predictions in time order, each ``{"pred_home",
+    "pred_away", "home_goals", "away_goals"}`` (arrays). A fold is shifted by
+    the mean error (predicted minus scored) of the folds BEFORE it, at least
+    GOAL_SHIFT_MIN_FIT matches, and the shifted and raw deviance are compared
+    match by match. ``shift`` is fitted on every fold; ``ships`` is False (the
+    engine serves the regressors as they are) unless the shift is better by
+    GOAL_SHIFT_Z on at least GOAL_SHIFT_MIN_FIT scored matches.
+    """
+    out: dict = {"method": "goal_shift", "shift": None, "ships": False, "bar_z": GOAL_SHIFT_Z}
+    if not folds:
+        out["reason"] = "no out-of-fold predictions: nothing to measure a shift on"
+        return out
+
+    def col(parts: list[dict], key: str) -> np.ndarray:
+        return np.concatenate([np.asarray(f[key], dtype=float) for f in parts])
+
+    raw, served = [], []
+    for k in range(1, len(folds)):
+        before = folds[:k]
+        if len(col(before, "home_goals")) < GOAL_SHIFT_MIN_FIT:
+            continue
+        shift_home = float((col(before, "pred_home") - col(before, "home_goals")).mean())
+        shift_away = float((col(before, "pred_away") - col(before, "away_goals")).mean())
+        fold = folds[k]
+        raw.append(
+            poisson_deviance(fold["home_goals"], apply_goal_shift(fold["pred_home"], 0.0))
+            + poisson_deviance(fold["away_goals"], apply_goal_shift(fold["pred_away"], 0.0))
+        )
+        served.append(
+            poisson_deviance(fold["home_goals"], apply_goal_shift(fold["pred_home"], shift_home))
+            + poisson_deviance(fold["away_goals"], apply_goal_shift(fold["pred_away"], shift_away))
+        )
+
+    out["shift"] = [
+        round(float((col(folds, "pred_home") - col(folds, "home_goals")).mean()), 4),
+        round(float((col(folds, "pred_away") - col(folds, "away_goals")).mean()), 4),
+    ]
+    out["n_fit"] = int(len(col(folds, "home_goals")))
+    if not raw:
+        out["reason"] = f"no fold has {GOAL_SHIFT_MIN_FIT} out-of-fold matches before it: the regressors are served as they are"
+        return out
+
+    raw_dev, served_dev = np.concatenate(raw), np.concatenate(served)
+    diff, z = _paired(served_dev - raw_dev)
+    out["walk_forward"] = {
+        "n": int(len(raw_dev)),
+        "folds": len(raw),
+        "deviance_raw": round(float(raw_dev.mean()), 4),
+        "deviance_served": round(float(served_dev.mean()), 4),
+        "served_vs_raw": round(diff, 4),
+        "served_vs_raw_z": None if z is None else round(z, 2),
+    }
+    if len(raw_dev) < GOAL_SHIFT_MIN_FIT:
+        out["reason"] = (
+            f"scored on {len(raw_dev)} walk-forward matches, under the {GOAL_SHIFT_MIN_FIT} a verdict needs: "
+            "the regressors are served as they are"
+        )
+        return out
+    out["ships"] = bool(z is not None and z <= -GOAL_SHIFT_Z)
+    out["reason"] = (
+        f"better than the regressors as they are on {len(raw_dev)} walk-forward matches (z {z:+.2f})"
+        if out["ships"]
+        else f"not better than the regressors as they are by z {GOAL_SHIFT_Z} on {len(raw_dev)} walk-forward matches "
+        f"(z {'n/a' if z is None else format(z, '+.2f')}): they are served as they are"
+    )
+    return out
+
+
+def served_goal_shift(metadata: dict | None) -> tuple[float, float]:
+    """(home, away) goals the engine takes off the regressors' output: the
+    metadata's shift, and only while it ships; otherwise nothing."""
+    block = (metadata or {}).get("calibration") or {}
+    shift = block.get("shift")
+    if block.get("method") == "goal_shift" and block.get("ships") and isinstance(shift, list) and len(shift) == 2:
+        return float(shift[0]), float(shift[1])
+    return 0.0, 0.0
+
+
 def fit_calibrator_from_cv(
     X: pd.DataFrame,
     y: pd.Series,

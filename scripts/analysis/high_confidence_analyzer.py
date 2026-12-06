@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from config.settings import DATA_DIR, atomic_write_json
 from ml.config import LABEL_MAP
-from scripts.models.train_unified import time_series_split
+from scripts.models.train_xg import time_series_split
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)

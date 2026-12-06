@@ -277,13 +277,43 @@ def test_builders_send_html_not_the_macos_body(monkeypatch, fn, args):
         f"{fn} ships no HTML markup at all"
 
 
-@pytest.mark.parametrize("promoted", [True, False])
-def test_retrain_card_has_html(monkeypatch, promoted):
+_RETRAIN_MODELS = {
+    "no_odds": {"model": "catboost_no_odds", "promoted": True, "reason": "passed the release gate"},
+    "xg": {"model": "xg_home/xg_away", "promoted": False, "held": True, "reason": "worse than the regressors on file"},
+    "over_under": {"model": "over_under", "promoted": True, "lines": {"1.5": "promoted", "2.5": "held"}},
+}
+
+
+def test_retrain_card_says_what_happened_to_each_served_model(monkeypatch):
+    sent: list[tuple] = []
+    monkeypatch.setattr(N, "notify", lambda *a, **k: sent.append((a, k)) or {})
+    N.notify_retrain(matchweek=3, models=_RETRAIN_MODELS)
+    args, kwargs = sent[0]
+    html = kwargs["tg_html"]
+    assert kwargs["title"] == "Retrain: matchweek 3" and kwargs["level"] == "success"
+    assert "1X2 model" in html and "new model in use" in html
+    assert "kept the current one" in html and "worse than the regressors on file" in html
+    assert "1.5: new model in use" in html and "2.5: kept the current one" in html
+    assert re.search(r"</?(b|i|code)>", html)
+
+
+def test_a_retrain_that_holds_every_candidate_is_not_a_warning(monkeypatch):
+    """A held candidate is the gate working: the card says nothing changed, at info."""
     sent: list[dict] = []
     monkeypatch.setattr(N, "notify", lambda *a, **k: sent.append(k) or {})
-    N.notify_retrain("quick", 3, promoted, old_ll=0.99, new_ll=0.97, reason="better")
-    assert sent[0].get("tg_html")
-    assert "MW 3" in sent[0]["tg_html"]
+    held = {k: {"promoted": False, "held": True, "reason": "level with the incumbent"} for k in ("no_odds", "xg")}
+    N.notify_retrain(matchweek=3, models=held)
+    assert sent[0]["level"] == "info"
+    assert "nothing changed" in sent[0]["tg_html"]
+
+
+def test_a_trainer_that_crashed_makes_the_retrain_card_an_error(monkeypatch):
+    sent: list[dict] = []
+    monkeypatch.setattr(N, "notify", lambda *a, **k: sent.append(k) or {})
+    models = dict(_RETRAIN_MODELS, xg={"model": "xg_home/xg_away", "promoted": False, "error": "KeyError: 'match_id'"})
+    N.notify_retrain(matchweek=3, models=models, error="xg: KeyError: 'match_id'")
+    assert sent[0]["level"] == "error"
+    assert "Goal models (xG)" in sent[0]["tg_html"] and "FAILED" in sent[0]["tg_html"]
 
 
 # ---------------------------------------------------------------------------
@@ -500,7 +530,9 @@ _CARD_BUILDERS = [
     ("market_promotion", lambda mp, tp: N.notify_market_promotion([
         {"kind": "promoted", "market": _NASTY, "reason": "bar cleared",
          "n": 52, "roi_pct": 4.1, "z": 2.7}])),
-    ("retrain", lambda mp, tp: N.notify_retrain("quick", 3, True, old_ll=0.99, new_ll=0.97, reason=_NASTY)),
+    ("retrain", lambda mp, tp: N.notify_retrain(matchweek=3, models={
+        "no_odds": {"promoted": True, "reason": _NASTY},
+        "xg": {"promoted": False, "error": "<class 'KeyError'>: 'x' & more"}}, error=_NASTY)),
     ("goal_with_bet", lambda mp, tp: N.notify_goal(
         _NASTY, "Dybala <10>", "AS Roma & Co", 1, 0, 30, True,
         bet_context={"has_bets": True, "bets": [{"selection": "OVER 1.5 <x>", "odds": 1.8,

@@ -39,11 +39,11 @@ class _NumpySafeEncoder(json.JSONEncoder):
 
 import sys
 
-from scipy.stats import poisson
-
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from config.settings import DATA_DIR, MODELS_DIR, atomic_write_json
+from ml.calibration import apply_goal_shift
+from ml.poisson import poisson_win_prob
 from scripts.utils.match_timing import fixture_display_fields, now_local, now_utc
 
 # Import formation analysis
@@ -215,45 +215,47 @@ class XGPredictor:
         self.away_model = None
         self.feature_names = []
         self.loaded = False
+        self._goal_shift: tuple[float, float] = (0.0, 0.0)
 
     def load_models(self) -> bool:
-        """Load xG regression models and feature list from metadata."""
+        """Load the two regressors ``train_xg`` released, and the goal shift its
+        walk-forward measured (applied only while it ships: ml.calibration)."""
+        home_path = MODELS_DIR / "universal" / "xg_home.cbm"
+        away_path = MODELS_DIR / "universal" / "xg_away.cbm"
+        if not (home_path.exists() and away_path.exists()):
+            log.warning("No xG regressors on file (%s): train them with scripts.models.train_xg", home_path.name)
+            return False
         try:
             from catboost import CatBoostRegressor
 
-            # Prefer extended models if they exist on disk.
-            # Fall back to base models otherwise.
-            home_ext = MODELS_DIR / "universal" / "xg_home_extended.cbm"
-            away_ext = MODELS_DIR / "universal" / "xg_away_extended.cbm"
-            home_base = MODELS_DIR / "universal" / "xg_home.cbm"
-            away_base = MODELS_DIR / "universal" / "xg_away.cbm"
-
-            if home_ext.exists() and away_ext.exists():
-                home_path, away_path = home_ext, away_ext
-            elif home_base.exists() and away_base.exists():
-                home_path, away_path = home_base, away_base
-            else:
-                log.warning("xG models not found. Run train_extended_ensemble.py first.")
-                return False
-
             self.home_model = CatBoostRegressor()
             self.home_model.load_model(str(home_path))
-
             self.away_model = CatBoostRegressor()
             self.away_model.load_model(str(away_path))
-
-            # ALWAYS read feature names from the loaded model itself.
-            # Metadata files can go stale — the model is the source of truth.
+            # The model is the source of truth for its own inputs.
             self.feature_names = list(self.home_model.feature_names_)
-            log.info("Loaded xG models from %s (%d features)", home_path.name, len(self.feature_names))
-
-            self.loaded = True
-            log.info("Loaded xG models successfully")
-            return True
-
-        except Exception as e:
-            log.error(f"Failed to load xG models: {e}", exc_info=True)
+        except Exception as e:  # noqa: BLE001 - whatever stops the load, the regressors are not served
+            log.error("The xG regressors on file could not be loaded (%s: %s)", type(e).__name__, e, exc_info=True)
             return False
+
+        from ml.calibration import served_goal_shift
+
+        meta: dict = {}
+        meta_path = MODELS_DIR / "universal" / "xg_metadata.json"
+        if meta_path.exists():
+            try:
+                with open(meta_path) as f:
+                    meta = json.load(f)
+            except (OSError, ValueError) as meta_e:
+                log.warning("xG metadata unreadable (%s): the regressors are served as they are", meta_e)
+        self._goal_shift = served_goal_shift(meta if isinstance(meta, dict) else None)
+        self.loaded = True
+        log.info(
+            "Loaded the xG regressors (%d features, %s)",
+            len(self.feature_names),
+            f"goal shift {self._goal_shift}" if any(self._goal_shift) else "served as they are",
+        )
+        return True
 
     def predict(self, features: pd.DataFrame) -> Dict[str, float]:
         """Predict win probabilities from features using Poisson distribution."""
@@ -269,19 +271,17 @@ class XGPredictor:
             home_xg = float(self.home_model.predict(X)[0])
             away_xg = float(self.away_model.predict(X)[0])
 
-            # Clip to reasonable range
-            home_xg = max(0.3, min(4.0, home_xg))
-            away_xg = max(0.3, min(4.0, away_xg))
+            # Clipped to a football range, less the shift the trainer's
+            # walk-forward measured (nothing unless it ships). Two typed
+            # constants stood here (0.09 home, 0.04 away, fitted in 2025 on
+            # regressors that read the odds) and a typed table then inflated
+            # the draw by up to 1.55: on the present regressors' 1,654
+            # out-of-fold matches the table is level with the plain Poisson
+            # (z +0.1) and says draw 30.6% where 26.8% were drawn.
+            home_xg = float(apply_goal_shift(home_xg, self._goal_shift[0]))
+            away_xg = float(apply_goal_shift(away_xg, self._goal_shift[1]))
 
-            # xG bias correction: CatBoost regressors systematically over-predict
-            # home goals (+0.04 avg across 2020-2025) and slightly over-predict away.
-            # Cross-validated on 3 seasons (2022-2025, 1140 matches):
-            #   bias_h=+0.09, bias_a=+0.04 → avg ensemble LL 0.9157→0.9151
-            home_xg = max(0.3, home_xg - 0.09)
-            away_xg = max(0.3, away_xg - 0.04)
-
-            # Convert to win probabilities using Poisson
-            probs = self._poisson_win_prob(home_xg, away_xg)
+            probs = poisson_win_prob(home_xg, away_xg)
 
             return {
                 "home_xg": home_xg,
@@ -296,7 +296,7 @@ class XGPredictor:
             return None
 
     def _prepare_features(self, features: pd.DataFrame) -> pd.DataFrame:
-        """The regressors' inputs in training order, blanks filled as ``train_unified`` filled them.
+        """The regressors' inputs in training order, blanks filled as ``train_xg`` filled them.
 
         Until 2026-12-04 an input the row lacked took a "sensible default"
         (form points 5.0, stadium capacity 30,000, rest days 7, league position
@@ -309,47 +309,6 @@ class XGPredictor:
             self._blank_fills = trained_blank_fills(self.feature_names, impute=impute_by_name)
         X = fill_blanks_as_trained(features, self.feature_names, self._blank_fills)
         return X.fillna(0)  # the trainer's own last step
-
-    def _poisson_win_prob(self, home_xg: float, away_xg: float, max_goals: int = 10) -> Dict[str, float]:
-        """Calculate win probabilities from expected goals using calibrated Poisson.
-
-        Standard Poisson under-predicts draws at typical Serie A xG (1.2-1.5)
-        because P(draw) ≈ 25% while P(home) and P(away) are each ≈ 37%.
-        Historical calibration (2020-2024, 1520 matches) shows:
-          - Close xG (gap<0.2): actual draws 39.1% vs Poisson 27.3% → inflate 1.43x
-          - Large xG gap (>0.8): actual draws 18.7% vs Poisson 21.1% → deflate 0.89x
-        Apply xG-gap-dependent draw inflation, then renormalize.
-        """
-        home_probs = [poisson.pmf(g, home_xg) for g in range(max_goals)]
-        away_probs = [poisson.pmf(g, away_xg) for g in range(max_goals)]
-
-        prob_home = 0.0
-        prob_draw = 0.0
-        prob_away = 0.0
-
-        for h in range(max_goals):
-            for a in range(max_goals):
-                prob = home_probs[h] * away_probs[a]
-                if h > a:
-                    prob_home += prob
-                elif h == a:
-                    prob_draw += prob
-                else:
-                    prob_away += prob
-
-        # Draw calibration: inflate draws for close matches, deflate for lopsided
-        # Optimized via grid search. Current: (1.55, 0.20) from LOO CV on 2017+ data.
-        xg_gap = abs(home_xg - away_xg)
-        draw_inflate = max(0.90, min(1.55, 1.55 - 0.20 * xg_gap))
-        prob_draw *= draw_inflate
-
-        # Normalize
-        total = prob_home + prob_draw + prob_away
-        return {
-            "H": prob_home / total,
-            "D": prob_draw / total,
-            "A": prob_away / total,
-        }
 
 
 # =============================================================================
@@ -774,8 +733,9 @@ class PlayerXGPredictor:
             home_xg = home_pred["predicted_xg"]
             away_xg = away_pred["predicted_xg"]
 
-            # Convert to probabilities using Poisson
-            probs = self._poisson_win_prob(home_xg, away_xg)
+            # The plain Poisson of the two numbers (clipped to 0.3-4.0), as
+            # for the regressors' leg: no typed draw table.
+            probs = poisson_win_prob(home_xg, away_xg)
 
             return {
                 "prob_H": probs["H"],
@@ -791,44 +751,6 @@ class PlayerXGPredictor:
         except Exception as e:
             log.error(f"Player xG prediction failed: {e}")
             return None
-
-    def _poisson_win_prob(self, home_xg: float, away_xg: float, max_goals: int = 10) -> Dict[str, float]:
-        """Calculate win probabilities from expected goals using calibrated Poisson.
-
-        Same draw calibration as XGPredictor — see that docstring for derivation.
-        """
-        home_xg = max(0.3, min(4.0, home_xg))
-        away_xg = max(0.3, min(4.0, away_xg))
-
-        home_probs = [poisson.pmf(g, home_xg) for g in range(max_goals)]
-        away_probs = [poisson.pmf(g, away_xg) for g in range(max_goals)]
-
-        prob_home = 0.0
-        prob_draw = 0.0
-        prob_away = 0.0
-
-        for h in range(max_goals):
-            for a in range(max_goals):
-                prob = home_probs[h] * away_probs[a]
-                if h > a:
-                    prob_home += prob
-                elif h == a:
-                    prob_draw += prob
-                else:
-                    prob_away += prob
-
-        # Draw calibration: inflate draws for close matches, deflate for lopsided
-        # Same optimized params as XGPredictor (1.55, 0.20)
-        xg_gap = abs(home_xg - away_xg)
-        draw_inflate = max(0.90, min(1.55, 1.55 - 0.20 * xg_gap))
-        prob_draw *= draw_inflate
-
-        total = prob_home + prob_draw + prob_away
-        return {
-            "H": prob_home / total,
-            "D": prob_draw / total,
-            "A": prob_away / total,
-        }
 
 
 # =============================================================================

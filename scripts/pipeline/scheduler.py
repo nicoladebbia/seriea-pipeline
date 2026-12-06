@@ -2025,92 +2025,6 @@ def run_weekly_monitoring() -> bool:
     return success
 
 
-def run_model_retrain() -> bool:
-    """Force model retraining with walk-forward validation.
-
-    Called monthly by launchd or on-demand. Retrains all models using latest
-    data and validates via walk-forward CV before promoting.
-    """
-    import time as _t
-    log.info("=" * 60)
-    log.info("MODEL RETRAINING")
-    log.info("=" * 60)
-
-    t0 = _t.time()
-    status = "fail"
-    details: dict = {}
-    error_msg = None
-    success = False
-
-    try:
-        cmd = [
-            sys.executable,
-            str(PROJECT_ROOT / "scripts" / "models" / "train_unified.py"),
-            "--exclude-odds",
-        ]
-
-        result = subprocess.run(
-            cmd,
-            cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-            timeout=1800,  # 30 minute timeout
-        )
-
-        if result.returncode == 0:
-            log.info("Model retraining completed successfully")
-            details["Ensemble retrain"] = "promoted"
-
-            try:
-                from scripts.models.train_over_under import train_over_under
-                log.info("Retraining O/U classifiers...")
-                ou_report = train_over_under(lines=[1.5, 2.5], top_k=60, n_tune_trials=0)
-                # The trainer gates promotion vs the incumbent; say what happened.
-                ou_summary = ", ".join(
-                    f"{ln} {'promoted' if info.get('promoted') else 'held'}"
-                    for ln, info in ou_report.get("lines", {}).items()
-                ) or "no lines trained"
-                log.info("O/U classifiers: %s", ou_summary)
-                details["O/U classifiers"] = ou_summary
-            except Exception as ou_e:
-                log.error("O/U retrain failed (non-fatal): %s", ou_e)
-                details["O/U classifiers"] = f"failed: {ou_e}"
-                status = "warn"
-
-            if status != "warn":
-                status = "success"
-            success = True
-        else:
-            tail = result.stderr[-500:]
-            log.error("Model retraining failed: %s", tail)
-            error_msg = tail
-            success = False
-
-    except subprocess.TimeoutExpired:
-        log.error("Model retraining timed out (30 min)")
-        error_msg = "Timed out after 30 minutes"
-        success = False
-    except Exception as e:
-        log.error("Model retraining error: %s", e)
-        error_msg = str(e)
-        success = False
-
-    elapsed = _t.time() - t0
-    try:
-        from scripts.pipeline.notify import notify_scheduler_run
-        notify_scheduler_run(
-            name="monthly-retrain",
-            status=status if success else "fail",
-            duration_sec=elapsed,
-            details=details,
-            error=error_msg,
-        )
-    except Exception as e:
-        log.debug("Notify failed: %s", e)
-
-    return success
-
-
 # =============================================================================
 # SCHEDULER MODES
 # =============================================================================
@@ -2401,9 +2315,9 @@ def main():
     parser.add_argument(
         "mode",
         choices=["daemon", "once", "refresh", "pre-kickoff", "pre-kickoff-monitor",
-                 "settle", "health", "monitor", "retrain", "cron-setup", "status",
+                 "settle", "health", "monitor", "cron-setup", "status",
                  "line-movement"],
-        help="Run mode (monitor: weekly drift/calibration check, retrain: force model retraining)"
+        help="Run mode (monitor: weekly CLV trend check; the retrain is scripts.pipeline.weekly_retrain)"
     )
     parser.add_argument(
         "--bankroll",
@@ -2457,9 +2371,6 @@ def main():
         sys.exit(0 if result["overall_status"] == "HEALTHY" else 1)
     elif args.mode == "monitor":
         success = run_weekly_monitoring()
-        sys.exit(0 if success else 1)
-    elif args.mode == "retrain":
-        success = run_model_retrain()
         sys.exit(0 if success else 1)
     elif args.mode == "cron-setup":
         show_cron_setup(args.bankroll)

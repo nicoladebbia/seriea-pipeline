@@ -208,7 +208,7 @@ def _smart_impute(df: pd.DataFrame, cols: list[str], fit_mask: pd.Series | None 
 
 
 def impute_by_name(df: pd.DataFrame, features: list[str]) -> pd.DataFrame:
-    """The xG regressors' imputer (``train_unified``): a blank by the column's name."""
+    """The xG regressors' imputer (``scripts.models.train_xg``): a blank by the column's name."""
     df = df.copy()
     for col in features:
         if df[col].isna().any():
@@ -224,7 +224,7 @@ def impute_by_name(df: pd.DataFrame, features: list[str]) -> pd.DataFrame:
 def blank_fill_values(df: pd.DataFrame, cols: list[str], impute=None) -> dict[str, float]:
     """Per input: the number a blank has to be served as, which is what its trainer made of one.
 
-    No model trained through ``DataLoader`` or ``train_unified`` ever saw a
+    No model trained through ``DataLoader`` or ``train_xg`` ever saw a
     blank: the imputer wrote a number first (0.0 for a rolling stat, 1/3 for a
     head-to-head rate, a season's median for a squad value). Serving had three
     rules of its own (the frame's median for the 1X2 classifier, 0.0 or the

@@ -72,7 +72,7 @@ def bootstrap_feature_set(top_k: int = BOOTSTRAP_TOP_K) -> list[str]:
     prices, importance is measured walk-forward on training folds and the
     survivors are pruned for correlation.
 
-    ``train_unified --mode fast`` was the only other way to create the first
+    ``train_unified --mode fast`` (deleted 2026-12-05) was the only other way to create the first
     model, and it takes every numeric column, post-match columns included.
     Availability flags (``_has_*``) are computed by the loader and are not
     columns of the parquet this script reads, so they are left out.
@@ -151,6 +151,11 @@ MARKET_1X2_PRICES = (
 )
 MARKET_MIN_ROWS = 400    # fewer priced out-of-fold matches than this: no verdict
 MARKET_Z_BAR = 2.0       # paired z to be called better than the price
+
+# Exit code of a candidate the gate held: a verdict, which the matchweek
+# retrain tells apart from a crash (exit 1) and reports as "held", with the
+# reasons logged above it (weekly_retrain.NO_ODDS_EXIT_HELD).
+EXIT_HELD = 3
 
 
 def market_1x2_proba(df: pd.DataFrame) -> np.ndarray:
@@ -871,7 +876,7 @@ def main(
             log.error(f"  ✗ {r}")
         log.error("")
         log.error("DO NOT DEPLOY THIS MODEL. Investigate data quality or feature alignment.")
-        sys.exit(1)
+        sys.exit(EXIT_HELD)
 
     log.info("=" * 70)
     log.info("✓ Model PASSES the release gate")
