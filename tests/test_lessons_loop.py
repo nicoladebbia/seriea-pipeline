@@ -116,7 +116,7 @@ def test_deactivation_reviews_graded_not_applied(monkeypatch, tmp_path):
 
 def test_apply_lessons_counts_distinct_matches_and_never_mutates_input():
     from scripts.prediction.ensemble_prediction_engine import EnsemblePredictor
-    eng = EnsemblePredictor(live_mode=False)
+    eng = EnsemblePredictor()
     eng._lessons_data = {"lessons": [
         {"id": "lesson_001", "type": "xg_bias", "active": True,
          "scope": {"team": "Roma"}, "correction": {"team_xg_adjust": 0.4},

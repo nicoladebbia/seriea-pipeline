@@ -109,9 +109,9 @@ def test_a_share_for_a_leg_outside_the_mix_is_refused():
     """Weights handed to the predictor skipped the filter the weights file goes
     through: {"ml": 0.5, "market": 0.5} served half the price."""
     with pytest.raises(ValueError, match="market"):
-        eng.EnsemblePredictor(weights={"ml": 0.5, "market": 0.5}, live_mode=False)
+        eng.EnsemblePredictor(weights={"ml": 0.5, "market": 0.5})
     with pytest.raises(ValueError, match="factor"):
-        eng.EnsemblePredictor(weights={"ml": 0.9, "factor": 0.1}, live_mode=False)
+        eng.EnsemblePredictor(weights={"ml": 0.9, "factor": 0.1})
     # and a predictor that holds such a share anyway does not serve it
     ep = _bare({"ml": 0.5, "market": 0.5})
     assert ep._mix_weights({"ml": MODEL, "market": PRICE}) == {"ml": 1.0}
@@ -218,7 +218,6 @@ class _NoOverUnder:
 def _engine(*, model=MODEL, xg=XG, price=PRICE, source="pipeline", weights=None):
     ep = _bare(weights)
     ep.league = "serie_a"
-    ep.live_mode = False
     ep.available_methods = ["xg", "ml", "player_xg"] + (["market"] if price else [])
     ep.phase4_features = []
     ep.market_odds = {"Inter vs Torino": dict(price, overround=4.0, source="test")} if price else {}
@@ -232,7 +231,6 @@ def _engine(*, model=MODEL, xg=XG, price=PRICE, source="pipeline", weights=None)
     ep.ou_predictor = _NoOverUnder()
     ep.formation_db = None
     ep.market_intel = None
-    ep.correction_layer = None
     ep._lessons_data = None
     ep._inject_odds_into_features = lambda features, home, away, match_date=None: features
     return ep

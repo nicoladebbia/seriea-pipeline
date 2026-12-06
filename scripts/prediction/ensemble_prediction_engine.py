@@ -81,18 +81,6 @@ try:
 except ImportError:
     SENTIMENT_AVAILABLE = False
 
-# Import Phase 7: Prediction Correction Layer (Static + Rolling bias correction)
-try:
-    from ml.correction_layer import (
-        CorrectionLayer,
-        append_to_ledger,
-        extract_context_features,
-    )
-
-    CORRECTION_LAYER_AVAILABLE = True
-except ImportError:
-    CORRECTION_LAYER_AVAILABLE = False
-
 # Fixture-source primitives. Imported from match_timing (not re-exported via
 # predict_unified) so this stays available even if the try/except import block
 # below falls through to its fallback branch.
@@ -2195,13 +2183,9 @@ class EnsemblePredictor:
     def __init__(
         self,
         weights: Dict[str, float] = None,
-        live_mode: bool = True,
         league: str = "serie_a",
     ):
         self.league = league
-        # live_mode=True logs predictions to the ledger for rolling corrections.
-        # Set to False for backtests / analysis to avoid polluting the ledger.
-        self.live_mode = live_mode
 
         # The model alone, unless the component ledger's refit has deployed a
         # share for another leg (holdout-gated, see ENSEMBLE_WEIGHTS above).
@@ -2225,9 +2209,6 @@ class EnsemblePredictor:
 
         # Phase 4: Market Intelligence
         self.market_intel = None
-
-        # Phase 7: Prediction Correction Layer
-        self.correction_layer = None
 
         # O/U ML predictor (binary CatBoost for over/under markets)
         self.ou_predictor = OverUnderPredictor()
@@ -2343,51 +2324,6 @@ class EnsemblePredictor:
             self.phase4_features.append("enhanced_momentum")
         if SENTIMENT_AVAILABLE:
             self.phase4_features.append("sentiment")
-
-        # Phase 7: Prediction Correction Layer (Static + Rolling bias correction)
-        #
-        # DEFAULT OFF since 2026-08-25. It was not correcting a bias, it was
-        # destroying the prediction: 14 of 20 Serie A fixtures came out at
-        # exactly 0.98/0.01/0.01, and 19 of 20 predicted HOME.
-        #
-        # Mechanism, measured, not guessed:
-        #   * The static path is disabled in the artifact's own config, because
-        #     it REGRESSED calibration when fitted (ece 0.0113 -> 0.0180, and a
-        #     log-loss gain of 0.0014 that is noise). So rolling is the only
-        #     live path.
-        #   * `correction_factor_min/max` (0.7-1.3) is applied ONLY in the
-        #     static path (correction_layer.py:317). RollingCorrector.correct
-        #     adds its EMA with NO magnitude bound, clips to [0.01, 0.99] and
-        #     renormalises — so an EMA of any size saturates the output.
-        #   * The live EMA is enormous: bucket H_0.40_0.50 holds +0.600 on
-        #     prob_H, bucket A_0.60_1.00 holds +0.883. A blend of 0.452 + 0.600
-        #     clips to 0.99 against 0.01/0.01 and renormalises to 0.98. Most
-        #     fixtures land in that bucket.
-        #   * The state was last updated 2026-05-27 with processed_count reset
-        #     to 0 — stale across a season boundary on top of everything else.
-        #
-        # Re-enabling requires the project's standard bar, same as the
-        # corners/cards models that were ripped out: a held-out backtest
-        # beating the uncorrected blend on BOTH skill score and ECE, plus a
-        # magnitude bound on the rolling path so it cannot saturate again. The
-        # prediction ledger below still accumulates, so the data to re-fit it
-        # keeps arriving while this is off.
-        if CORRECTION_LAYER_AVAILABLE and os.getenv("ENABLE_CORRECTION_LAYER") == "1":
-            try:
-                self.correction_layer = CorrectionLayer()
-                if self.correction_layer.load():
-                    self.phase4_features.append("correction_layer")
-                    log.info(
-                        "Correction layer loaded (static=%s, rolling_buckets=%d)",
-                        self.correction_layer.static.is_fitted,
-                        len(self.correction_layer.rolling.buckets),
-                    )
-                else:
-                    self.correction_layer = None
-                    log.info("Correction layer not trained yet — passthrough mode")
-            except Exception as e:
-                self.correction_layer = None
-                log.warning(f"Correction layer not available: {e}")
 
         # O/U ML predictor (binary classifier for over/under markets)
         if self.ou_predictor.load_models():
@@ -2555,69 +2491,7 @@ class EnsemblePredictor:
         # the typed score -0.0019 (z -1.8, on thresholds chosen on half of those
         # seasons). A signal goes into the model's frame and through its gate.
 
-        # Formation adjustment DISABLED — formation matchup data has look-ahead bias
-        # and the signal is too weak relative to the noise it introduces.
-        formation_adjustment = None
-        if False and self.formation_db:
-            try:
-                formation_data = self.formation_db.get_matchup_advantage(home, away)
-                conf = formation_data.get("confidence", "low")
-                if conf in ("high", "medium"):
-                    fm_home = formation_data["matchup_home_win_rate"]
-                    fm_draw = formation_data["matchup_draw_rate"]
-                    fm_away = formation_data["matchup_away_win_rate"]
-
-                    # Strength: high-conf (n>=20) = 0.15, medium (n>=10) = 0.08
-                    strength = 0.15 if conf == "high" else 0.08
-
-                    adj_h = (fm_home - 0.45) * strength
-                    adj_d = (fm_draw - 0.27) * strength
-                    adj_a = (fm_away - 0.28) * strength
-
-                    # Cap total formation adjustment at ±5pp per outcome
-                    adj_h = max(-0.05, min(0.05, adj_h))
-                    adj_d = max(-0.05, min(0.05, adj_d))
-                    adj_a = max(-0.05, min(0.05, adj_a))
-
-                    old_H, old_D, old_A = ensemble_probs["prob_H"], ensemble_probs["prob_D"], ensemble_probs["prob_A"]
-                    prob_H = max(0.05, old_H + adj_h)
-                    prob_D = max(0.05, old_D + adj_d)
-                    prob_A = max(0.05, old_A + adj_a)
-
-                    # Normalize (preserve raw_prob_* keys through adjustment)
-                    total = prob_H + prob_D + prob_A
-                    ensemble_probs = {
-                        "prob_H": prob_H / total,
-                        "prob_D": prob_D / total,
-                        "prob_A": prob_A / total,
-                        "raw_prob_H": ensemble_probs.get("raw_prob_H", prob_H / total),
-                        "raw_prob_D": ensemble_probs.get("raw_prob_D", prob_D / total),
-                        "raw_prob_A": ensemble_probs.get("raw_prob_A", prob_A / total),
-                    }
-
-                    formation_adjustment = {
-                        "adj_h": round(adj_h, 4),
-                        "adj_d": round(adj_d, 4),
-                        "adj_a": round(adj_a, 4),
-                        "confidence": conf,
-                        "strength": strength,
-                    }
-
-                    # Log if adjustment flips the predicted outcome
-                    old_pred = max(("H", old_H), ("D", old_D), ("A", old_A), key=lambda x: x[1])[0]
-                    new_pred = max(
-                        ("H", ensemble_probs["prob_H"]),
-                        ("D", ensemble_probs["prob_D"]),
-                        ("A", ensemble_probs["prob_A"]),
-                        key=lambda x: x[1],
-                    )[0]
-                    if old_pred != new_pred:
-                        log.info(f"Formation adjustment flipped {home} vs {away}: {old_pred} -> {new_pred}")
-            except Exception as e:
-                log.debug(f"Formation adjustment failed: {e}")
-
-        # Apply persistent lessons BEFORE calibration (lessons are raw corrections;
-        # calibration should see the corrected probabilities, not override them)
+        # Lessons (shadow only, see below) are scored on the served numbers.
         xg_details = component_probs.get("xg_details", {})
         lesson_home_xg = xg_details.get("home_xg", 1.3)
         lesson_away_xg = xg_details.get("away_xg", 1.1)
@@ -2682,67 +2556,6 @@ class EnsemblePredictor:
         # "strong bet, 2 units" label on a market that places no bet.
         predicted, max_prob = pick_of(ensemble_probs)
 
-        # Phase 7: Apply prediction correction layer (Static + Rolling bias correction)
-        correction_deltas = None
-        if self.correction_layer and CORRECTION_LAYER_AVAILABLE:
-            try:
-                context = extract_context_features(
-                    ensemble_probs["prob_H"],
-                    ensemble_probs["prob_D"],
-                    ensemble_probs["prob_A"],
-                    features_dict,
-                )
-                corrected = self.correction_layer.correct(
-                    ensemble_probs["prob_H"],
-                    ensemble_probs["prob_D"],
-                    ensemble_probs["prob_A"],
-                    context,
-                )
-                ensemble_probs["prob_H"] = corrected["prob_H"]
-                ensemble_probs["prob_D"] = corrected["prob_D"]
-                ensemble_probs["prob_A"] = corrected["prob_A"]
-
-                # Re-derive predicted outcome and confidence from corrected probs
-                probs = [corrected["prob_H"], corrected["prob_D"], corrected["prob_A"]]
-                max_prob = max(probs)
-                max_idx = probs.index(max_prob)
-                predicted = ["HOME", "DRAW", "AWAY"][max_idx]
-
-                correction_deltas = {
-                    "delta_H": corrected["delta_H"],
-                    "delta_D": corrected["delta_D"],
-                    "delta_A": corrected["delta_A"],
-                }
-            except Exception as e:
-                log.debug("Correction layer failed for %s vs %s: %s", home, away, e)
-
-        # Log to prediction ledger for rolling updates (live mode only —
-        # backtests would pollute the ledger with thousands of non-live entries)
-        if CORRECTION_LAYER_AVAILABLE and self.live_mode:
-            try:
-                # Get match date — try match dict first, then match_features
-                match_date_str = ""
-                md = match.get("date", "")
-                if md:
-                    match_date_str = str(md)[:10]
-                elif match_features is not None and len(match_features) > 0:
-                    row = match_features.iloc[0]
-                    md = row["match_date"] if "match_date" in row.index else ""
-                    match_date_str = str(md)[:10] if md else ""
-                append_to_ledger(
-                    home,
-                    away,
-                    match_date_str,
-                    ensemble_probs["prob_H"],
-                    ensemble_probs["prob_D"],
-                    ensemble_probs["prob_A"],
-                    predicted,
-                    max_prob,
-                    correction_deltas,
-                )
-            except Exception as e:
-                log.debug("Prediction ledger write failed: %s", e)
-
         # Validate probability integrity before output
         _p_sum = ensemble_probs["prob_H"] + ensemble_probs["prob_D"] + ensemble_probs["prob_A"]
         if abs(_p_sum - 1.0) > 0.01:
@@ -2765,8 +2578,9 @@ class EnsemblePredictor:
                 "draw": round(ensemble_probs["prob_D"], 3),
                 "away": round(ensemble_probs["prob_A"], 3),
             },
-            # Raw probabilities without draw boost or temperature scaling.
-            # Betting system uses these to avoid inflated edges from accuracy-tuned boosts.
+            # The same numbers, to four places: nothing is laid over the served
+            # 1X2 any more, and the readers of this key (betting layer, grader,
+            # component ledger) predate that.
             "betting_probabilities": {
                 "home": round(ensemble_probs.get("raw_prob_H", ensemble_probs["prob_H"]), 4),
                 "draw": round(ensemble_probs.get("raw_prob_D", ensemble_probs["prob_D"]), 4),
@@ -2790,19 +2604,11 @@ class EnsemblePredictor:
         if ml_drift:
             result["ml_drift"] = ml_drift
 
-        # Add formation adjustment details if applied
-        if formation_adjustment:
-            result["formation_adjustment"] = formation_adjustment
-
         # Add lessons applied (shadow-only — see the shadow block above)
         if lessons_applied:
             result["lessons_applied"] = lessons_applied
         if lessons_shadow:
             result["lessons_shadow"] = lessons_shadow
-
-        # Add correction layer deltas
-        if correction_deltas:
-            result["correction_deltas"] = correction_deltas
 
         if include_components:
             result["component_predictions"] = component_probs

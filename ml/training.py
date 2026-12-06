@@ -281,9 +281,8 @@ def train_optimized(
         loader = DataLoader(fp)
         X, y, feature_names = loader.get_universal_dataset()
 
-    # Extract context columns from the raw DataFrame for correction layer OOF persistence.
-    # These columns (matchweek, home_team, etc.) may not be in the universal feature set
-    # but are needed for correction layer training (training-serving parity).
+    # Context columns kept beside the out-of-fold predictions (cv_predictions.parquet).
+    # These columns (matchweek, home_team, etc.) may not be in the universal feature set.
     # CRITICAL: apply the same league + season filters as get_universal_dataset() so
     # context_for_oof has the same row count as X.
     _context_cols = ["matchweek", "home_is_promoted", "away_is_promoted",
@@ -472,55 +471,6 @@ def train_optimized(
     ensemble.save(variant)
     results["ensemble_path"] = str(MODELS_DIR / variant / "ensemble")
     results["holdout_season"] = holdout_season
-
-    # --- Step 6: Train correction layer on OOF predictions ---
-    log.info("=" * 60)
-    log.info("STEP 6: Training prediction correction layer")
-    log.info("=" * 60)
-    try:
-        from ml.correction_layer import CorrectionLayer
-
-        cv_preds_path = MODELS_DIR / variant / "cv_predictions.parquet"
-        if cv_preds_path.exists():
-            oof_df = pd.read_parquet(cv_preds_path)
-
-            # Use raw (pre-calibration) probabilities to avoid double-calibration.
-            # The correction layer should learn to correct the raw ensemble output,
-            # not an already-calibrated version.
-            if "raw_prob_H" in oof_df.columns:
-                oof_df["prob_H"] = oof_df["raw_prob_H"]
-                oof_df["prob_D"] = oof_df["raw_prob_D"]
-                oof_df["prob_A"] = oof_df["raw_prob_A"]
-
-            # Load raw features for context join
-            features_df = pd.read_parquet(str(features_path(league=league)))
-
-            layer = CorrectionLayer(league=league)
-            correction_metrics = layer.train_static(oof_df, features_df)
-            results["correction_layer"] = correction_metrics
-
-            if correction_metrics.get("skipped"):
-                log.info("Correction layer skipped: %s (baseline ll=%.4f)",
-                         correction_metrics.get("reason", "unknown"),
-                         correction_metrics.get("log_loss_before", 0))
-                # Delete stale model if it exists so we don't use an old one
-                stale_path = MODELS_DIR / variant / "correction_layer.pkl"
-                if stale_path.exists():
-                    stale_path.unlink()
-                    log.info("Removed stale correction model at %s", stale_path)
-            else:
-                layer.save()
-                log.info("Correction layer: ll %.4f → %.4f (Δ=%.4f), ECE %.4f → %.4f",
-                         correction_metrics["log_loss_before"],
-                         correction_metrics["log_loss_after"],
-                         correction_metrics["log_loss_improvement"],
-                         correction_metrics["ece_before"],
-                         correction_metrics["ece_after"])
-        else:
-            log.warning("No OOF predictions found at %s — skipping correction layer",
-                        cv_preds_path)
-    except Exception as e:
-        log.warning("Correction layer training failed (non-fatal): %s", e)
 
     # --- Final summary ---
     log.info("=" * 60)

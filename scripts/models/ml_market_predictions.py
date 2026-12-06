@@ -49,7 +49,7 @@ def generate_ml_predictions() -> Dict:
     log.info("ML market predictions: %d features required", len(features))
 
     # Initialize ensemble (just for FeatureBuilder + odds injection)
-    ensemble = EnsemblePredictor(live_mode=False)
+    ensemble = EnsemblePredictor()
     ensemble.initialize()
 
     # Load upcoming matches across all active leagues

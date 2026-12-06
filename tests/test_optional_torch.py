@@ -118,9 +118,9 @@ def test_the_engine_has_no_deep_leg_and_never_imports_torch():
 
         import scripts.prediction.ensemble_prediction_engine as eng
 
-        predictor = eng.EnsemblePredictor(weights=dict(eng.ENSEMBLE_WEIGHTS), live_mode=False)
+        predictor = eng.EnsemblePredictor(weights=dict(eng.ENSEMBLE_WEIGHTS))
         try:
-            eng.EnsemblePredictor(weights={**eng.ENSEMBLE_WEIGHTS, "deep": 0.05}, live_mode=False)
+            eng.EnsemblePredictor(weights={**eng.ENSEMBLE_WEIGHTS, "deep": 0.05})
             refused = False
         except ValueError:
             refused = True

@@ -547,8 +547,7 @@ def ledger_in_tmp(tmp_path, monkeypatch):
 def engine_artifacts_in_tmp(tmp_path, monkeypatch):
     """A test that builds the prediction engine (or runs it over the fixtures)
     asks for this. The engine writes as it loads: the player-xG profiles are
-    rebuilt and SAVED on every init, each prediction is
-    appended to the prediction ledger, and a run with fixtures on disk goes on
+    rebuilt and SAVED on every init, and a run with fixtures on disk goes on
     to write current_form.json, weather.json and predictions.json. Every JSON
     the modules below write under data/ lands at the same relative path under
     tmp_path instead. Only the writes move: the engine still reads whatever
@@ -557,7 +556,6 @@ def engine_artifacts_in_tmp(tmp_path, monkeypatch):
     import importlib
 
     from config import settings as _settings
-    from ml import correction_layer as _cl
 
     out = tmp_path / "engine_data"
     real = Path(_settings.DATA_DIR)
@@ -576,7 +574,6 @@ def engine_artifacts_in_tmp(tmp_path, monkeypatch):
         "scripts.prediction.referee_integration",
     ):
         monkeypatch.setattr(importlib.import_module(name), "atomic_write_json", _write_under_tmp)
-    monkeypatch.setattr(_cl, "PREDICTION_LEDGER_PATH", out / "predictions" / "prediction_ledger.jsonl")
     return out
 
 

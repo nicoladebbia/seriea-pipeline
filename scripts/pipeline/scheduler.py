@@ -1931,53 +1931,6 @@ def run_settle() -> bool:
         send_notification(f"Settlement failed: {e}", title="Betting Pipeline Settlement ERROR")
         return False
 
-    # --- Update rolling correction layer with settled results ---
-    if settled > 0:
-        try:
-            from ml.correction_layer import CorrectionLayer, read_ledger
-            from storage.paths import features_path
-
-            layer = CorrectionLayer()
-            layer.load()
-
-            if layer.active:
-                ledger = read_ledger()
-                watermark = layer.rolling.processed_count
-
-                # Only process NEW ledger entries (skip already-incorporated ones)
-                new_entries = ledger[watermark:]
-                if new_entries:
-                    # Read actual results from features.parquet
-                    feat_df = pd.read_parquet(str(features_path()),
-                                             columns=["home_team", "match_date", "result"])
-                    feat_df["match_date"] = pd.to_datetime(feat_df["match_date"])
-                    feat_df["_key"] = (feat_df["home_team"] + "_" +
-                                       feat_df["match_date"].dt.strftime("%Y-%m-%d"))
-                    results_map = dict(zip(feat_df["_key"], feat_df["result"]))
-
-                    updated = 0
-                    for entry in new_entries:
-                        key = entry.get("home_team", "") + "_" + entry.get("match_date", "")[:10]
-                        actual = results_map.get(key)
-                        if actual and actual in ("H", "D", "A"):
-                            layer.update_rolling(
-                                entry["prob_H"], entry["prob_D"], entry["prob_A"],
-                                actual, entry.get("match_date"),
-                            )
-                            updated += 1
-
-                    # Advance watermark to total ledger length
-                    layer.rolling.processed_count = len(ledger)
-                    if updated > 0:
-                        layer.save_rolling()
-                        log.info("Rolling correction updated with %d new settled matches "
-                                 "(watermark %d → %d)", updated, watermark, len(ledger))
-                    else:
-                        # Still save to advance watermark even if no matches settled yet
-                        layer.save_rolling()
-        except Exception as e:
-            log.warning("Rolling correction update failed (non-fatal): %s", e)
-
     # --- Post-matchday data ingest (Sofascore stats + features rebuild) ---
     # Runs after settlement so the morning pipeline has fresh data.
     try:

@@ -79,7 +79,7 @@ def _smoke_test() -> bool:
         from scripts.prediction.ensemble_prediction_engine import EnsemblePredictor
         import numpy as np
 
-        ensemble = EnsemblePredictor(live_mode=False)
+        ensemble = EnsemblePredictor()
         if not ensemble.initialize():
             log.warning("Smoke test: ensemble failed to initialize")
             return False

@@ -78,6 +78,27 @@ def test_nothing_moves_the_1x2_after_calibration():
         assert name not in pipeline, f"run_full_pipeline.py names {name} again"
 
 
+def test_no_running_correction_waits_behind_a_switch():
+    """A "correction layer" sat in the engine behind ENABLE_CORRECTION_LAYER:
+    an exponential average of the last errors per (pick, confidence band),
+    added back onto the served 1X2. It was switched off in August after it
+    served 14 of 20 fixtures at 0.98 / 0.01 / 0.01, and it went on being fed:
+    every prediction run appended to a ledger and every settlement updated the
+    averages from it. Walk-forward on the model's own 1,274 out-of-fold
+    matches, served through the class bias, it loses at every setting tried
+    (as shipped +0.0377 log-loss, z +4.0; the mildest +0.0136, z +2.1). The
+    module, its switch, its ledger writer and its updater are deleted, and so
+    is the formation adjustment that stood beside it under `if False`."""
+    assert importlib.util.find_spec("ml.correction_layer") is None
+    engine = (ROOT / "scripts" / "prediction" / "ensemble_prediction_engine.py").read_text()
+    for name in ("correction_layer", "CORRECTION_LAYER", "append_to_ledger", "correction_deltas",
+                 "formation_adjustment", "if False"):
+        assert name not in engine, f"the engine names {name} again"
+    for path in ("scripts/pipeline/scheduler.py", "ml/training.py"):
+        source = (ROOT / path).read_text()
+        assert "correction_layer" not in source and "CorrectionLayer" not in source, path
+
+
 def test_the_engine_tries_no_blend_that_nothing_trains():
     """Every start of the engine tried to load `meta_learner.pkl` and warned
     that it was not there: no trainer in the tree writes it, and the blend it

@@ -569,12 +569,6 @@ def run(
     # "accuracy 0.0%" on two matches every 15 minutes. The grader is
     # feedback_analyzer, on the whole match table.)
 
-    # (No "Step 2d". Until 2026-12-05 this fed the 1X2 correction layer from the
-    # bet journal, which stores one probability per bet: the other two were made
-    # up (the remainder split 35/65 or 55/45). The layer is off (see the engine),
-    # 1X2 has placed no bet since April, and its real input is the prediction
-    # ledger, read by scheduler.run_settle with all three probabilities.)
-
     # ── Step 3: Rolling metrics ──
     rolling = compute_rolling_metrics()
 

@@ -61,16 +61,9 @@ def settle_job(monkeypatch, tmp_path):
     """run_settle with everything around the after-settlement step stubbed: the
     journal's newest settlement stamp is ``state["newest"]``, this run's own
     count is ``state["settled"]``, the marker lives in tmp."""
-    import ml.correction_layer as correction_layer
     import scripts.betting.auto_settle as auto_settle
     import scripts.betting.bet_journal as bet_journal
     import scripts.prediction.component_ledger as component_ledger
-
-    class _Layer:
-        active = False
-
-        def load(self):
-            return None
 
     state = {"newest": "", "settled": 0, "risk": 0, "match_day": True, "streak": 1, "streak_cards": []}
     monkeypatch.setattr(scheduler, "_RISK_CHECK_MARKER", tmp_path / "risk_check_state.json")
@@ -81,7 +74,6 @@ def settle_job(monkeypatch, tmp_path):
     monkeypatch.setattr(scheduler, "run_post_matchday_ingest", lambda: {})
     monkeypatch.setattr(scheduler, "_post_settlement_risk_check", lambda: state.__setitem__("risk", state["risk"] + 1) or {})
     monkeypatch.setattr(component_ledger, "run", lambda: {})
-    monkeypatch.setattr(correction_layer, "CorrectionLayer", _Layer)
     monkeypatch.setattr(bet_journal, "get_pending_bets", lambda *a, **k: [])
     monkeypatch.setattr(bet_journal, "get_journal_stats", lambda *a, **k: {"current_streak": state["streak"]})
     monkeypatch.setattr("scripts.pipeline.notify.notify_loss_streak",

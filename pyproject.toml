@@ -187,7 +187,6 @@ ignore = [
 "scripts/legacy/*" = ["ALL"]  # Ignore legacy scripts
 # --- deferred, per file: the rule stays enforced everywhere else ---
 "features/creative_factors.py" = ["UP034"]
-"ml/correction_layer.py" = ["UP024"]
 "ml/statistical_validation.py" = ["S607"]
 "scraper/cloudflare_solver.py" = ["UP031"]
 "scripts/betting/auto_settle.py" = ["UP031"]
@@ -327,7 +326,6 @@ module = [
     "features.venue",
     # ml: 11 modules, 110 errors
     "ml.calibration",
-    "ml.correction_layer",
     "ml.data",
     "ml.draw_specialist",
     "ml.ensemble",
