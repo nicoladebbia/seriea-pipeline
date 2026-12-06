@@ -43,15 +43,19 @@ Layout:
 - `cli.py` — CLI entry for pipeline steps
 - `config/` — settings (note `config/settings.py:SEASONS`, §4)
 - `features/` — feature engineering; `features/build.py` is the plugin pipeline
-  (52 plugins, topologically ordered by declared dependencies; NO step cache since
-  2026-09-06 — every build is a fresh ~23-min run; `build_upcoming_features()` runs
-  fixture rows through it)
+  (38 steps since 2026-12-05, topologically ordered by declared dependencies; no step
+  cache, every build is a fresh run of well under a minute on the ESPN record;
+  `build_upcoming_feature_rows()` runs the fixture rows through the same pipeline)
 - `ml/` — training config (`ml/config.py`: `time_decay_per_season = 0.90`, fold
   recency weighting), walk-forward helpers
-- `scripts/models/` — `train_walkforward.py` (1X2), `train_over_under.py` (O/U:
-  `TimeSeriesSplitter` season folds, XGBoost-importance feature selection, CatBoost
-  early stop 150 rounds, isotonic calibration, artifacts in
-  `data/models/universal/over_under/`), `goal_process.py` (minute-resolved simulator)
+- `scripts/models/` — the three served trainers, each with its own release gate:
+  `retrain_no_odds_catboost.py` (1X2), `train_xg.py` (the two xG regressors),
+  `train_over_under.py` (O/U 1.5 / 2.5: season folds, an input list chosen per fold
+  from XGBoost importance on that fold's training seasons, CatBoost early stop 150
+  rounds, artifacts and out-of-fold predictions in `data/models/universal/over_under/`);
+  `goal_process.py` (minute-resolved simulator). `scripts/pipeline/weekly_retrain.py`
+  runs the three. `train_walkforward.py` and `train_league.py` are older trainers that
+  write nothing a Serie A prediction reads
 - `scripts/prediction/ensemble_prediction_engine.py` — the prediction engine. The served
   1X2 is the no-odds CatBoost alone, through its measured class bias (`ENSEMBLE_WEIGHTS`
   = `{"ml": 1.0, ...}` since 2026-12-05; the typed blend, the factor lifts and the price
