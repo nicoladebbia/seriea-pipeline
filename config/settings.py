@@ -458,8 +458,8 @@ ODDS_API_SOFT_STOP = odds_api_soft_stop(ODDS_API_MONTHLY_CREDITS)
 ODDS_API_DAILY_GUIDE = odds_api_daily_guide(ODDS_API_MONTHLY_CREDITS)
 
 # Stage profile. `full` is the whole match-clock schedule (opening / T-24h / T-6h /
-# T-3h snapshots, the extras sweep, pick markets, props, hourly line movement, the
-# edge scanner, in-play odds); `lean` is the money path only. The full schedule was
+# T-3h snapshots, the extras sweep, pick markets, props, hourly line movement,
+# in-play odds); `lean` is the money path only. The full schedule was
 # measured at up to 11,000 credits per Serie A matchweek and a month holds up to
 # six rounds (five weekends and a midweek), so a plan must carry that to run it.
 # The published plans are 500 / 20K / 100K / 5M / 15M credits a month: this line

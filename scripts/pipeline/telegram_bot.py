@@ -2656,67 +2656,6 @@ def _handle_callback_query(token: str, chat_id: str, callback_query: dict,
         }, timeout=5)
         return _handle_week_detail(week_key)
 
-    if data == "view:all_bets":
-        _tg_request(token, "answerCallbackQuery", {
-            "callback_query_id": query_id, "text": "Loading bets..."
-        }, timeout=5)
-        # Respond directly with merged bet list from ALL sources (instant)
-        try:
-            import json as _json
-            from pathlib import Path as _Path
-            _data = _Path(__file__).parent.parent.parent / "data"
-
-            all_bets = []
-            seen = set()
-
-            # Source 1: Pipeline unified report (has O/U, DC, 1X2)
-            report_path = _data / "upcoming" / "unified_bet_slip.json"
-            if report_path.exists():
-                report = _json.load(open(report_path))
-                for b in report.get("selected_bets", []):
-                    key = f"{b.get('match','')}_{b.get('selection','')}"
-                    if key not in seen:
-                        seen.add(key)
-                        all_bets.append({
-                            "match": b.get("match", "?"),
-                            "sel": b.get("selection", "?"),
-                            "market": b.get("market", "?"),
-                            "odds": b.get("best_odds", b.get("odds", 0)),
-                            "edge": b.get("edge_pct", 0),
-                            "source": "pipeline",
-                        })
-
-            # Source 2: Edge monitor (may find newer draws)
-            scan_path = _data / "betting" / "edge_scan_latest.json"
-            if scan_path.exists():
-                scan = _json.load(open(scan_path))
-                for b in scan.get("value_bets", []):
-                    key = f"{b.get('match','')}_{b.get('selection','')}"
-                    if key not in seen:
-                        seen.add(key)
-                        all_bets.append({
-                            "match": b.get("match", "?"),
-                            "sel": b.get("selection", "?"),
-                            "market": b.get("market", "?"),
-                            "odds": b.get("best_odds", 0),
-                            "edge": b.get("edge_pct", 0),
-                            "source": "scan",
-                        })
-
-            if not all_bets:
-                return "\U0001f4ad No value bets right now — market is efficient today."
-
-            all_bets.sort(key=lambda x: x["edge"], reverse=True)
-
-            lines = [f"\U0001f3af <b>All Value Bets ({len(all_bets)})</b>\n"]
-            for i, b in enumerate(all_bets[:10], 1):
-                emoji = "\U0001f534" if "Draw" in b["sel"] else "\u26bd" if "Over" in b["sel"] else "\U0001f7e2"
-                lines.append(f"{i}. {emoji} <b>{b['match']}</b>")
-                lines.append(f"   {b['market']} {b['sel']} @{b['odds']:.2f} | edge {b['edge']:+.1f}%\n")
-            return "\n".join(lines)
-        except Exception as e:
-            return f"Failed to load bets: {e}"
-
     # Default: answer the callback to remove loading spinner (unrecognized action)
     _tg_request(token, "answerCallbackQuery", {"callback_query_id": query_id}, timeout=5)
     return None

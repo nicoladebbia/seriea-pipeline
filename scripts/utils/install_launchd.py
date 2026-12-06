@@ -148,6 +148,7 @@ PLACEHOLDER_PYTHON = "__PYTHON__"
 #: history (without the hardcoded paths), delete its name here, reinstall.
 RETIRED_JOBS: tuple[str, ...] = (
     "friendlies-refresh",
+    "odds-edge-scanner",
     "refresh-understat",
     "scrape-epl-current",
     "sofascore-watcher",

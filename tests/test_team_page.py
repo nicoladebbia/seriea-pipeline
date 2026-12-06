@@ -219,3 +219,80 @@ def test_lineup_accuracy_is_the_backtest_file_or_says_there_is_none(tmp_path, mo
     assert said["record"] == "ok" and said["gate"]["1"]["passed"] is True
     assert said["horizons"]["1"]["eleven_right"] == 8.6 and said["horizons"]["1"]["last_eleven_right"] == 8.225
     assert "base_rate" not in said["horizons"]["1"] and said["formation"]["hit_rate"] == 0.64
+
+
+def test_the_next_fixtures_over_2_5_is_the_ou_models_number_or_nothing(club, tmp_path):
+    """The card said Over 2.5 YES / NO: "the xG models' two numbers add up to
+    more than 2.5", a flag on the prediction row (`over_25`). That sum carries
+    nothing about the total, and the card said NO beside the O/U model's 48%.
+    It is the goal row's probability when a promoted model is behind it, and
+    absent when none is: a Poisson ladder value is not shown as the model."""
+    import json
+    from dataclasses import asdict
+
+    from scripts.models.over_under_model import predict_goals
+
+    up = tmp_path / "upcoming"
+    pred = {"match": "Inter vs Torino", "home_team": "Inter", "away_team": "Torino", "date": "2099-01-10",
+            "predicted_outcome": "H", "probabilities": {"home": 0.6, "draw": 0.25, "away": 0.15},
+            "home_xg": 1.9, "away_xg": 0.8, "expected_goals": 2.7}
+    (up / "predictions.json").write_text(json.dumps({"predictions": [pred]}))
+
+    def card(ml_over):
+        row = asdict(predict_goals("Inter", "Torino", "2099-01-10", home_xg=1.9, away_xg=0.8, ml_over=ml_over))
+        (up / "goal_predictions.json").write_text(json.dumps({"predictions": [row]}))
+        W._json_cache.clear()
+        with W.app.test_client() as client:
+            return row, client.get("/api/team/Inter").get_json()["upcoming"]
+
+    row, said = card({2.5: 0.48})
+    assert said["over_2_5"] == 0.48 and said["expected_total_goals"] == row["expected_total_goals"]
+    assert "over_25" not in said
+
+    row, said = card({1.5: 0.80})                    # only the 1.5 model: the 2.5 is that model's Poisson ladder
+    assert row["over_2_5"] is not None and said["over_2_5"] is None
+
+    _, said = card(None)                             # no promoted model: nothing
+    assert said["over_2_5"] is None and said["expected_total_goals"] is None
+
+
+def test_the_prediction_row_carries_no_over_2_5_flag_and_no_second_scanner_reads_one():
+    """`over_25` was a boolean on every 1X2 prediction row; a second edge
+    scanner (`odds_edge_monitor`, reached by a GET on /api/edge-scan) read it
+    as a PROBABILITY (True = 1.0, thrown away as "an edge above 50%"; False
+    = fall back to a Poisson of the two xG numbers) and judged the unshrunk
+    gap against the engine's band: Genoa v Torino Over 2.5 at 37.5% beside the
+    engine's 48.4%, and a Telegram card at urgent priority when it "found"
+    something. One engine prices a match; its near misses are the watchlist."""
+    import importlib.util
+    import inspect
+
+    from scripts.prediction import ensemble_prediction_engine as engine
+
+    assert importlib.util.find_spec("scripts.betting.odds_edge_monitor") is None
+    assert '"over_25"' not in inspect.getsource(engine)
+    routes = {r.rule for r in W.app.url_map.iter_rules()}
+    assert not routes & {"/api/edge-scan", "/api/best-bets", "/api/odds-improved"}
+
+
+def test_the_next_fixture_is_the_earliest_one_still_to_play(club, tmp_path, monkeypatch):
+    """Predictions look two rounds ahead and the file is in no order a page can
+    rely on. The card took the first row naming the club: Genoa's showed
+    Atalanta away on the 14th the evening before Torino at home on the 6th.
+    A match that has kicked off is never the next one."""
+    import json
+
+    def row(home, away, when):
+        return {"match": f"{home} vs {away}", "home_team": home, "away_team": away, "date": when[:10],
+                "commence_time": when, "predicted_outcome": "H"}
+
+    rows = [row("Atalanta", "Inter", "2099-01-14T17:30:00Z"),        # the second round, listed first
+            row("Inter", "Torino", "2099-01-06T11:30:00Z"),
+            row("Inter", "Genoa", "2020-01-01T14:00:00Z")]           # played long ago, still in the file
+    (tmp_path / "upcoming" / "predictions.json").write_text(json.dumps({"predictions": rows}))
+    monkeypatch.setattr(W, "_next_fixture_for_team", lambda league, team: None)  # the calendar fallback: not this test
+    W._json_cache.clear()
+    with W.app.test_client() as client:
+        assert client.get("/api/team/Inter").get_json()["upcoming"]["match"] == "Inter vs Torino"
+        assert client.get("/api/team/Atalanta").get_json()["upcoming"]["match"] == "Atalanta vs Inter"
+        assert not client.get("/api/team/Genoa").get_json().get("upcoming")

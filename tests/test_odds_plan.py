@@ -1427,7 +1427,6 @@ def test_a_failed_morning_call_releases_the_day(world):
 
 def test_every_disabled_job_exits_without_a_request(world, monkeypatch, caplog):
     """Zero credits AND zero requests — the free listings included."""
-    import scripts.betting.odds_edge_monitor as edge
     import scripts.betting.player_prop_odds as props
 
     kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
@@ -1446,7 +1445,6 @@ def test_every_disabled_job_exits_without_a_request(world, monkeypatch, caplog):
         "scorer props": of.fetch_anytime_scorer_odds,
         "player props": lambda: props.fetch_player_prop_odds(use_cache=False),
         "hourly line movement": sched.run_line_movement,
-        "edge scanner daemon": lambda: edge.run_daemon(interval_seconds=900, max_hours=12),
     }
     for name, job in jobs.items():
         caplog.clear()
@@ -1788,7 +1786,7 @@ ROUNDS = (
 MONTH_START = datetime(2027, 1, 1, 0, 0, tzinfo=NY).astimezone(UTC)
 MONTH_END = datetime(2027, 2, 1, 0, 0, tzinfo=NY).astimezone(UTC)
 PAID_CONTEXTS = {"morning", "wake", "T-30", "closing"}
-OFF_CONTEXTS = {"evening", "line-movement", "edge", "sweeps", "pick-markets", "T-30 re-fire"}
+OFF_CONTEXTS = {"evening", "line-movement", "sweeps", "pick-markets", "T-30 re-fire"}
 
 
 def _calendar(rounds=ROUNDS) -> tuple[dict[str, list[dict]], dict[datetime, list[dict]]]:
@@ -1827,7 +1825,7 @@ def _timeline(start: datetime, end: datetime, tick_minute: int, wake: datetime |
         at += timedelta(hours=1)
     day = start.astimezone(NY).date()
     while datetime(day.year, day.month, day.day, tzinfo=NY).astimezone(UTC) < end:
-        for hour, job in ((settings.DAILY_RUN_HOURS["morning"], "morning"), (11, "edge"),
+        for hour, job in ((settings.DAILY_RUN_HOURS["morning"], "morning"),
                           (settings.DAILY_RUN_HOURS["evening"], "evening")):  # fmt: skip
             when = datetime(day.year, day.month, day.day, hour, 0, tzinfo=NY).astimezone(UTC)
             if start <= when < end:
@@ -1847,7 +1845,6 @@ def _run_calendar(world, start: datetime, end: datetime, *, tick_minute: int = 7
     child process). Every job that is off on lean is still invoked on its own
     schedule, so a request from any of them shows up under its name.
     """
-    import scripts.betting.odds_edge_monitor as edge
     import scripts.betting.player_prop_odds as props
 
     api = world.api
@@ -1874,9 +1871,6 @@ def _run_calendar(world, start: datetime, end: datetime, *, tick_minute: int = 7
         elif job == "line-movement":
             api.context = job
             assert sched.run_line_movement() is True
-        elif job == "edge":
-            api.context = job
-            edge.run_daemon(interval_seconds=900, max_hours=12)
         else:
             api.context = "tick"
             kickoffs = sched.get_kickoff_times()

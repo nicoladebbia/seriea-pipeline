@@ -35,7 +35,6 @@ EXPECTED_JOBS = {
     "live-loop",
     "matchweek-retrain",
     "morning",
-    "odds-edge-scanner",
     "odds-line-movement",
     "pre-kickoff-monitor",
     "settlement",
@@ -62,11 +61,13 @@ def test_the_vendored_jobs_are_exactly_the_scheduled_set():
 def test_the_retired_jobs_have_no_template_and_no_stray_copy():
     """FBref (EPL) scrape, the EPL Sofascore table watcher, the Sofascore
     friendlies ingest and the Understat player refresh: their sources are gone
-    for scheduling purposes. A stray copy elsewhere in the tree
+    for scheduling purposes. The odds edge scanner was a second pricing engine
+    (deleted 2026-12-05). A stray copy elsewhere in the tree
     (scripts/pipeline/ held four until 2026-12) is how a retired job gets
     hand-installed again."""
     assert set(il.RETIRED_JOBS) == {
         "friendlies-refresh",
+        "odds-edge-scanner",
         "refresh-understat",
         "scrape-epl-current",
         "sofascore-watcher",

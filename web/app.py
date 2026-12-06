@@ -3952,7 +3952,6 @@ def api_betting():
             "home_xg": pred.get("home_xg") or None,
             "away_xg": pred.get("away_xg") or None,
             "expected_goals": pred.get("expected_goals", {}),
-            "over_25": pred.get("over_25", 0),
             "market_edge": pred.get("market_edge", 0),
             "lineup_source": pred.get("lineup_source", "predicted"),
 
@@ -8066,55 +8065,66 @@ def api_team(team_name):
     from datetime import datetime, timezone
     _now_utc = datetime.now(UTC)
     _today_str = _now_utc.strftime("%Y-%m-%d")
+    _goal_by_match = {g.get("match"): g for g in _rows_of(_load_json(UPCOMING_DIR / "goal_predictions.json", default=[]))}
+    # The club's NEXT fixture: the earliest one still to be played. The file
+    # looks two rounds ahead and is in no order a page can rely on: the first
+    # row naming the club was taken, so Genoa's card showed Atalanta away on
+    # the 14th the evening before Torino at home on the 6th.
+    _to_play = []
     for pred in pred_list:
-        if isinstance(pred, dict):
-            if (pred.get("home_team", "").lower() == team.lower() or
-                    pred.get("away_team", "").lower() == team.lower()):
-                match_key = pred.get("match", "")
-                ct = ct_map.get(match_key, pred.get("commence_time", ""))
-                # Skip predictions for matches that have already kicked off
-                # (predictions.json gets stale when Odds API quota stops feeding it)
-                _pred_date = pred.get("date", "")
-                _is_past = False
-                if ct:
-                    try:
-                        _kt = datetime.fromisoformat(str(ct).replace("Z", "+00:00"))
-                        if _kt.tzinfo is None:
-                            _kt = _kt.replace(tzinfo=UTC)
-                        _is_past = _kt < _now_utc
-                    except Exception:
-                        pass
-                elif _pred_date and _pred_date < _today_str:
-                    _is_past = True
-                if _is_past:
-                    continue
-                data["upcoming"] = {
-                    "match": match_key,
-                    "date": pred.get("date", ""),
-                    "commence_time": ct,
-                    "venue": pred.get("venue", ""),
-                    "predicted_outcome": pred.get("predicted_outcome", ""),
-                    "confidence": pred.get("confidence_level", ""),
-                    "probabilities": pred.get("probabilities", {}),
-                    "betting_probabilities": pred.get("betting_probabilities", {}),
-                    "is_home": pred.get("home_team", "").lower() == team.lower(),
-                    "referee": pred.get("referee", ""),
-                    "referee_bias": pred.get("referee_bias", ""),
-                    "expected_goals": pred.get("expected_goals"),
-                    "home_xg": pred.get("home_xg"),
-                    "away_xg": pred.get("away_xg"),
-                    "over_25": pred.get("over_25"),
-                    "market_edge": pred.get("market_edge"),
-                    "market_implied": pred.get("market_implied", {}),
-                    "home_factors": pred.get("home_factors", []),
-                    "away_factors": pred.get("away_factors", []),
-                    "home_form": pred.get("home_form", {}),
-                    "away_form": pred.get("away_form", {}),
-                    "component_predictions": pred.get("component_predictions", {}),
-                    "methods_used": pred.get("methods_used", []),
-                    "formation_analysis": pred.get("formation_analysis", {}),
-                }
-                break
+        if not isinstance(pred, dict) or team.lower() not in (
+            str(pred.get("home_team", "")).lower(), str(pred.get("away_team", "")).lower()
+        ):
+            continue
+        match_key = pred.get("match", "")
+        ct = ct_map.get(match_key, pred.get("commence_time", ""))
+        _pred_date = str(pred.get("date") or "")
+        _kt = None
+        if ct:
+            try:
+                _kt = datetime.fromisoformat(str(ct).replace("Z", "+00:00"))
+                if _kt.tzinfo is None:
+                    _kt = _kt.replace(tzinfo=UTC)
+            except ValueError:
+                _kt = None
+        # already kicked off (predictions.json outlives its matches when nothing refreshes it)
+        if (_kt is not None and _kt < _now_utc) or (_kt is None and _pred_date and _pred_date < _today_str):
+            continue
+        _to_play.append((_kt.isoformat() if _kt is not None else _pred_date or "9999", match_key, ct, pred))
+    for _when, match_key, ct, pred in sorted(_to_play, key=lambda t: t[:2])[:1]:
+        data["upcoming"] = {
+            "match": match_key,
+            "date": pred.get("date", ""),
+            "commence_time": ct,
+            "venue": pred.get("venue", ""),
+            "predicted_outcome": pred.get("predicted_outcome", ""),
+            "confidence": pred.get("confidence_level", ""),
+            "probabilities": pred.get("probabilities", {}),
+            "betting_probabilities": pred.get("betting_probabilities", {}),
+            "is_home": pred.get("home_team", "").lower() == team.lower(),
+            "referee": pred.get("referee", ""),
+            "referee_bias": pred.get("referee_bias", ""),
+            "home_xg": pred.get("home_xg"),
+            "away_xg": pred.get("away_xg"),
+            # Over 2.5 is the trained O/U model's probability or nothing
+            # (the goal row; None with no promoted model). Until
+            # 2026-12-05 this was a YES / NO: "the xG models' two
+            # numbers add up to more than 2.5", a sum that carries no
+            # information about the total (corr 0.06 with goals) and
+            # said NO beside the model's 48%.
+            "over_2_5": (_goal_by_match.get(match_key) or {}).get("over_2_5")
+            if ((_goal_by_match.get(match_key) or {}).get("ou_ml") or {}).get("2.5") is not None else None,
+            "expected_total_goals": (_goal_by_match.get(match_key) or {}).get("expected_total_goals"),
+            "market_edge": pred.get("market_edge"),
+            "market_implied": pred.get("market_implied", {}),
+            "home_factors": pred.get("home_factors", []),
+            "away_factors": pred.get("away_factors", []),
+            "home_form": pred.get("home_form", {}),
+            "away_form": pred.get("away_form", {}),
+            "component_predictions": pred.get("component_predictions", {}),
+            "methods_used": pred.get("methods_used", []),
+            "formation_analysis": pred.get("formation_analysis", {}),
+        }
 
     # ── 6. H2H data (all leagues) ──
     h2h_all = {}
@@ -8122,10 +8132,17 @@ def api_team(team_name):
         _hr = _load_json(_hf, {})
         if isinstance(_hr, dict):
             h2h_all.update(_hr.get("h2h", _hr))
-    for match_key, h2h_data in h2h_all.items():
-        if team.lower() in match_key.lower():
-            data["h2h"] = h2h_data
-            break
+    # the head-to-head of the fixture on the card above; with no card, of the
+    # first fixture on file that names the club as one of its two sides (a
+    # substring test stood here: "Inter" matched nothing wrong, "Roma" would)
+    _next_key = (data.get("upcoming") or {}).get("match")
+    if _next_key in h2h_all:
+        data["h2h"] = h2h_all[_next_key]
+    else:
+        for match_key, h2h_data in h2h_all.items():
+            if team.lower() in [side.strip().lower() for side in str(match_key).split(" vs ")]:
+                data["h2h"] = h2h_data
+                break
 
     # ── 7. Lineup prediction ──
     lineup_preds = _load_json(UPCOMING_DIR / "lineup_predictions.json", {})
@@ -9825,99 +9842,6 @@ def api_notifications_digest():
 # Medium-Impact Betting APIs (Mar 24 2026)
 # ---------------------------------------------------------------------------
 
-@app.route("/api/best-bets")
-def api_best_bets():
-    """Top bets right now — the 5-second answer to 'what should I bet?'
-
-    Returns the best value bets ranked by confidence × edge, with
-    clear action: match, selection, odds, bookmaker, stake, edge.
-    Designed for a quick-glance widget on the dashboard.
-
-    Query params:
-        league: optional league filter (e.g. 'premier_league', 'epl', 'serie_a')
-    """
-    league_filter = _get_league_filter()
-
-    try:
-        # Load latest bets from the live slip (legacy unified_report.json removed 2026-08-31)
-        report = _load_json(UPCOMING_DIR / "unified_bet_slip.json")
-        bets = _filter_by_league(report.get("selected_bets", []) if isinstance(report, dict) else [], league_filter)
-
-        # Also check edge scan for newer discoveries
-        scan = _load_json(BETTING_DIR / "edge_scan_latest.json")
-        scan_bets = _filter_by_league(scan.get("value_bets", []) if scan else [], league_filter)
-
-        # Build a unified best-bets list
-        best = []
-        seen = set()
-
-        # Score each bet: confidence (0-100) × edge (%)
-        for b in bets:
-            match = b.get("match", "")
-            sel = b.get("selection", "")
-            key = f"{match}_{sel}"
-            if key in seen:
-                continue
-            seen.add(key)
-
-            edge = b.get("edge_pct", 0)
-            odds = b.get("best_odds", b.get("odds", 0))
-            conf = b.get("confidence_tier", "")
-            conf_score = {"ELITE": 90, "STRONG": 70, "STANDARD": 50}.get(conf, 40)
-            score = conf_score * (1 + edge / 100)
-
-            best.append({
-                "match": match,
-                "date": b.get("date", ""),
-                "selection": sel,
-                "market": b.get("market", ""),
-                "odds": round(odds, 2),
-                "bookmaker": b.get("best_bookmaker", b.get("bookmaker", "")),
-                "edge_pct": round(edge, 1),
-                "model_prob": round(b.get("model_prob", 0) * 100, 1),
-                "stake": round(b.get("stake_amount", b.get("stake", 0)), 2),
-                "confidence": conf,
-                "score": round(score, 1),
-                "source": "pipeline",
-            })
-
-        # Add edge scan discoveries not already in pipeline bets
-        for b in scan_bets:
-            match = b.get("match", "")
-            sel = b.get("selection", "")
-            key = f"{match}_{sel}"
-            if key in seen:
-                continue
-            seen.add(key)
-
-            best.append({
-                "match": match,
-                "selection": sel,
-                "market": b.get("market", ""),
-                "odds": round(b.get("best_odds", 0), 2),
-                "bookmaker": b.get("best_bookmaker", ""),
-                "edge_pct": round(b.get("edge_pct", 0), 1),
-                "model_prob": round(b.get("model_prob", 0) * 100, 1),
-                "stake": 0,  # Not sized yet
-                "confidence": "",
-                "score": round(b.get("edge_pct", 0) * 10, 1),
-                "source": "edge_scan",
-            })
-
-        # Sort by score (best first) and return top 5
-        best.sort(key=lambda x: x["score"], reverse=True)
-
-        return jsonify({
-            "best_bets": best[:5],
-            "total_value_bets": len(best),
-            "last_scan": scan.get("scan_time") if scan else None,
-            "summary": f"{len(best)} value bet{'s' if len(best) != 1 else ''} available"
-                       if best else "No value bets right now — market is efficient",
-        })
-    except Exception as e:
-        return jsonify({"best_bets": [], "error": str(e)}), 200
-
-
 @app.route("/api/player-history/<match_key>")
 def api_player_history(match_key):
     """Player team history for a match — who's facing their former team."""
@@ -9979,20 +9903,6 @@ def api_odds_timeline(match_key):
         timeline["summary"] = summary.get("outcomes", {})
 
         return jsonify(timeline)
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
-@app.route("/api/edge-scan")
-def api_edge_scan():
-    """Run lightweight edge scan — returns current value bets, watchlist, live value.
-
-    Uses cached odds (no API cost). For fresh odds, run the full pipeline.
-    """
-    try:
-        from scripts.betting.odds_edge_monitor import run_scan
-        result = run_scan(fetch_fresh=False)
-        return jsonify(result)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -10077,55 +9987,6 @@ def api_place_bet():
         return jsonify({"ok": True, "bet_id": bet_id, "result": result})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
-
-
-@app.route("/api/odds-improved")
-def api_odds_improved():
-    """Check which recommended bets now have better odds than when first discovered.
-
-    Compares current odds vs last scan's odds from edge_monitor_state.json.
-    """
-    try:
-        state_path = BETTING_DIR / "edge_monitor_state.json"
-        if not state_path.exists():
-            return jsonify({"improved": [], "message": "No edge monitor state yet"})
-
-        state = _load_json(state_path)
-        alerted = state.get("alerted", {})
-
-        # Load current odds
-        odds_data = _load_json(UPCOMING_DIR / "odds_full.json")
-        matches = odds_data.get("matches", {})
-
-        improved = []
-        for key, prev_bet in alerted.items():
-            match = prev_bet.get("match", "")
-            selection = prev_bet.get("selection", "").lower()
-            prev_odds = prev_bet.get("best_odds", 0)
-
-            mo = matches.get(match, {})
-            h2h = mo.get("h2h", {})
-            current_odds = 0
-            if isinstance(h2h, dict):
-                current_odds = h2h.get(f"best_{selection}", h2h.get(selection, 0))
-
-            if current_odds > prev_odds + 0.05:
-                improved.append({
-                    "match": match,
-                    "selection": prev_bet.get("selection"),
-                    "prev_odds": round(prev_odds, 3),
-                    "current_odds": round(current_odds, 3),
-                    "improvement": round(current_odds - prev_odds, 3),
-                    "edge_pct": prev_bet.get("edge_pct", 0),
-                })
-
-        return jsonify({
-            "improved": sorted(improved, key=lambda x: x["improvement"], reverse=True),
-            "total_tracked": len(alerted),
-            "last_scan": state.get("last_poll"),
-        })
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
 
 
 # ---------------------------------------------------------------------------

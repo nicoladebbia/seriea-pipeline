@@ -3833,7 +3833,10 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
                 "away_injured": away_injured,
             }
 
-        pred["over_25"] = bool(pred["expected_goals"] > 2.5)
+        # No Over 2.5 verdict on this row: "the two xG numbers add up to more
+        # than 2.5" stood here as a boolean until 2026-12-05, was shown as YES /
+        # NO on the team page and was read as a PROBABILITY (True = 1.0) by a
+        # second edge scanner. The O/U models' numbers are the goal row's.
         # No "betting recommendation" on a 1X2 prediction. Until 2026-12-05
         # every row carried one ("STRONG BET: Home Win" above 60%, "STRONG
         # DRAW EDGE" when the model's draw sat 5 points over the market's)

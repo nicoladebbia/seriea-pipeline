@@ -71,7 +71,7 @@ Layout:
   `/track-record`, `/value-bets`, `/prediction/<slug>`, `/rosters`, `/fantacalcio`,
   API: `/api/dashboard`, `/api/live`, `/api/data-freshness`,
   `/api/standings/<league>`, `/api/projections`, `/api/match-markets/<slug>`,
-  `/api/match/<date>/<home>/<away>`, `/api/best-bets`, `/api/players`.
+  `/api/match/<date>/<home>/<away>`, `/api/players`.
 - `tests/` — 109 files. `conftest.py` autouse `_promotion_state_isolated` redirects the
   promotion state file to tmp; there is no autouse redirect for the journals or
   bankroll — a test that imports a module-level PATH constant and writes through it
@@ -99,12 +99,12 @@ python3 -m scripts.betting.market_promotion --null-sim   # the bar's behaviour o
 python3 scripts/analysis/backtest_unified.py --mode {accuracy,betting,value,ml-walkforward,all} --season 2024-2025
 ```
 
-Entry points are 17 launchd jobs, vendored as templates in `config/launchd/` and installed
+Entry points are 16 launchd jobs, vendored as templates in `config/launchd/` and installed
 into `~/Library/LaunchAgents/` by `python -m scripts.utils.install_launchd`
 (morning, evening, pre-kickoff-monitor, settlement, matchweek-retrain, health-monitor,
-telegram-bot, web-dashboard, live-loop, odds-edge-scanner, odds-line-movement,
+telegram-bot, web-dashboard, live-loop, odds-line-movement,
 weekly-data-refresh, weekly-monitor, daily-digest, transfer-refresh, fanta-tracker,
-state-backup; `install_launchd.RETIRED_JOBS` lists the four that are gone and why) plus
+state-backup; `install_launchd.RETIRED_JOBS` lists the five that are gone and why) plus
 `web/app.py` on port 5001 and `cli.py`. `launchctl list | grep seriea-pipeline` shows what
 is loaded; `-` as PID means an interval job between runs, not a dead job. Morning and
 evening plists have `RunAtLoad: true`: a Mac wake or `launchctl reload` fires both at once,

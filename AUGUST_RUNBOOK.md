@@ -796,8 +796,7 @@ paper and check).
   passes: schedule `--fetch` snapshots (toward-the-close history per match →
   the sharpest CLV benchmark we can get).
 
-- `odds_edge_monitor.py` (soft lines, CLV-validated) — confirm its schedule
-  fires; it also runs `scan_arbitrage` (cross-book arbs) for free.
+- `odds_edge_monitor.py` was deleted on 2026-12-05 (a second pricing engine: see CLAUDE.md).
 - Health monitor: `curl -s localhost:5001/api/data-freshness | python3 -m json.tool`
   → `ok=true`, no CRITICAL.
 - CLV kill-switch needs no activation (in-code), but verify after ~2 weeks:
@@ -910,6 +909,8 @@ one. On complete data this fold stops being the anchor.
 | Betfair feed / lineup scraper | NOT BUILT — master plan WS3.3/3.7 | next build block |
 
 ## Quick reference — what was hardened mid-June (scanner audit session)
+
+_The four `odds_edge_monitor.py` rows below describe a module deleted on 2026-12-05: the scanner priced O/U on its own rule and is gone; the engine's near misses are the watchlist._
 
 | Thing | Where | State |
 |---|---|---|

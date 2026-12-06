@@ -1249,6 +1249,14 @@ function switchTab(tab, btn) {
   if (tab === 'stats' && _teamData) {
     renderCharts(_teamData.stats || {});
   }
+  // the tab is part of the address, so a link can open the page on it
+  if (location.hash !== '#' + tab) history.replaceState(null, '', tab === 'overview' ? location.pathname + location.search : '#' + tab);
+}
+
+// /team/<name>#next opens on that tab (called once the data is on the page)
+function openTabFromAddress() {
+  const tab = location.hash.slice(1);
+  if (tab && document.getElementById('tab-' + tab)) switchTab(tab);
 }
 
 // ─── Load team data ─────────────────────────────────────────────────────
@@ -1332,6 +1340,7 @@ function renderOverview(data) {
   renderXgChart(data.match_history || []);
   renderHomeAwayBars(data.form_stats || {}, data.overview || {});
   renderOpponentCompare(data.upcoming || {}, data.h2h || {}, data.overview || {}, data.stats || {});
+  openTabFromAddress();
   renderSquadLeaders(data.squad || {});
 
   // Season summaries
@@ -1666,7 +1675,10 @@ function renderOpponentCompare(upcoming, h2h, overview, stats) {
   const h2hWins = (isHome ? h2h.home_wins : h2h.away_wins) || 0;
   const h2hLosses = (isHome ? h2h.away_wins : h2h.home_wins) || 0;
   const h2hDraws = h2h.draws || 0;
-  const h2hLast = h2h.last_score ? `${h2h.last_score} (${h2h.last_result || '?'})` : '—';
+  // last_score / last_result are told from the side at home in the coming fixture
+  const fxHome = upcoming.match.split(' vs ')[0] || '', fxAway = upcoming.match.split(' vs ')[1] || '';
+  const h2hWho = {home_win: `${fxHome} won`, away_win: `${fxAway} won`, draw: 'draw'}[h2h.last_result];
+  const h2hLast = h2h.last_score ? `${fxHome} ${h2h.last_score} ${fxAway}${h2hWho ? ` · ${h2hWho}` : ''}` : '—';
 
   // Opponent overview is not in this payload; show only this team's metrics + h2h
   wrap.innerHTML = `
@@ -1677,7 +1689,7 @@ function renderOpponentCompare(upcoming, h2h, overview, stats) {
           <div style="display:flex;justify-content:space-between;font-size:13px;"><span style="color:var(--text-tertiary);">Position</span><span style="font-weight:600;">${ovPos}</span></div>
           <div style="display:flex;justify-content:space-between;font-size:13px;"><span style="color:var(--text-tertiary);">Points</span><span style="font-weight:600;">${ovPts}</span></div>
           <div style="display:flex;justify-content:space-between;font-size:13px;"><span style="color:var(--text-tertiary);">Goals (F-A)</span><span style="font-weight:600;">${ovGf}-${ovGa}</span></div>
-          <div style="display:flex;justify-content:space-between;font-size:13px;"><span style="color:var(--text-tertiary);">Avg goals (last N)</span><span style="font-weight:600;">${(avgXg||0).toFixed(2)}</span></div>
+          <div style="display:flex;justify-content:space-between;font-size:13px;"><span style="color:var(--text-tertiary);">Goals per match (last 10)</span><span style="font-weight:600;">${(avgXg||0).toFixed(2)}</span></div>
         </div>
       </div>
       <div>
@@ -1685,7 +1697,7 @@ function renderOpponentCompare(upcoming, h2h, overview, stats) {
         <div style="display:flex;flex-direction:column;gap:4px;">
           <div style="display:flex;justify-content:space-between;font-size:13px;"><span style="color:var(--text-tertiary);">Meetings</span><span style="font-weight:600;">${h2hMeetings}</span></div>
           <div style="display:flex;justify-content:space-between;font-size:13px;"><span style="color:var(--text-tertiary);">W-D-L</span><span style="font-weight:600;"><span class="text-green">${h2hWins}</span>-<span class="text-amber">${h2hDraws}</span>-<span class="text-red">${h2hLosses}</span></span></div>
-          <div style="display:flex;justify-content:space-between;font-size:13px;"><span style="color:var(--text-tertiary);">Last meeting</span><span style="font-weight:600;font-family:var(--font-mono);">${h2hLast}</span></div>
+          <div style="display:flex;justify-content:space-between;font-size:13px;"><span style="color:var(--text-tertiary);">Last meeting</span><span style="font-weight:600;">${h2hLast}</span></div>
         </div>
       </div>
     </div>
@@ -2674,7 +2686,7 @@ function renderNextMatch(upcoming) {
 
   // Factors as glass pills
   const factorPill = (txt, hue) =>
-    `<span class="glass-pill" style="background:${hue}1f;border-color:${hue}55;color:${hue};">${txt}</span>`;
+    `<span class="glass-pill" style="background:${hue}1f;border-color:${hue}55;color:${hue};">${escapeHtml(String(txt).replace(/_/g, ' '))}</span>`;
   const hFactors = (upcoming.home_factors || []).map(f => factorPill(f, '#34d399')).join(' ');
   const aFactors = (upcoming.away_factors || []).map(f => factorPill(f, '#f87171')).join(' ');
 
@@ -2683,9 +2695,14 @@ function renderNextMatch(upcoming) {
   const aForm = upcoming.away_form || {};
 
   // Component predictions
+  // The served 1X2 is the gated model alone; the other legs are computed and
+  // graded beside it, and the price is never part of the number.
   const comps = upcoming.component_predictions || {};
+  const COMP_NAMES = {ml: '1X2 model · the number served', xg: 'xG models (Poisson)', player_xg: 'Line-up xG',
+                      market: 'Market price · not in the number'};
   let compRows = '';
-  for (const [method, pred] of Object.entries(comps)) {
+  for (const method of [...Object.keys(COMP_NAMES), ...Object.keys(comps).filter(k => !(k in COMP_NAMES))]) {
+    const pred = comps[method];
     if (!pred || typeof pred !== 'object' || pred.prob_H == null || method === 'factor') continue;
     const pH = Math.round((pred.prob_H || 0) * 100);
     const pD = Math.round((pred.prob_D || 0) * 100);
@@ -2694,7 +2711,7 @@ function renderNextMatch(upcoming) {
     const wColor = winner === 'H' ? 'text-green' : winner === 'D' ? 'text-amber' : 'text-red';
     const wInline = winner === 'H' ? '#34d399' : winner === 'D' ? '#fbbf24' : '#f87171';
     compRows += `<tr>
-      <td style="text-transform:capitalize;color:rgba(255,255,255,0.7);">${method}</td>
+      <td style="color:rgba(255,255,255,0.7);">${escapeHtml(COMP_NAMES[method] || method)}</td>
       <td style="text-align:center;color:#34d399;">${pH}%</td>
       <td style="text-align:center;color:#fbbf24;">${pD}%</td>
       <td style="text-align:center;color:#f87171;">${pA}%</td>
@@ -2765,20 +2782,22 @@ function renderNextMatch(upcoming) {
           </div>
         </div>
 
-        <!-- xG & Edge -->
-        <div class="glass-grid-${[upcoming.home_xg != null, upcoming.over_25 != null, upcoming.market_edge != null].filter(Boolean).length === 3 ? '5' : '5'}" style="grid-template-columns:repeat(${[upcoming.home_xg != null, upcoming.over_25 != null, upcoming.market_edge != null].filter(Boolean).length || 1},1fr);">
+        <!-- xG, the O/U model's Over 2.5, model vs market -->
+        <div class="glass-grid-5" style="grid-template-columns:repeat(${[upcoming.home_xg != null, upcoming.over_2_5 != null, upcoming.market_edge != null].filter(Boolean).length || 1},1fr);">
           ${upcoming.home_xg != null ? `<div class="glass-stat" style="text-align:center;">
             <div class="glass-stat__label">Expected Goals</div>
             <div class="glass-stat__value glass-stat__value--accent">${upcoming.home_xg?.toFixed(2) || '?'} – ${upcoming.away_xg?.toFixed(2) || '?'}</div>
-            <div class="glass-stat__sub">Total ${upcoming.expected_goals?.toFixed(2) || '?'}</div>
+            <div class="glass-stat__sub">xG models, each side</div>
           </div>` : ''}
-          ${upcoming.over_25 != null ? `<div class="glass-stat" style="text-align:center;">
+          ${upcoming.over_2_5 != null ? `<div class="glass-stat" style="text-align:center;">
             <div class="glass-stat__label">Over 2.5</div>
-            <div class="glass-stat__value ${upcoming.over_25 ? 'glass-stat__value--green' : 'glass-stat__value--red'}">${upcoming.over_25 ? 'YES' : 'NO'}</div>
+            <div class="glass-stat__value glass-stat__value--accent">${(upcoming.over_2_5 * 100).toFixed(0)}%</div>
+            <div class="glass-stat__sub">O/U model${upcoming.expected_total_goals != null ? ` · total ${upcoming.expected_total_goals.toFixed(2)}` : ''}</div>
           </div>` : ''}
           ${upcoming.market_edge != null ? `<div class="glass-stat" style="text-align:center;">
-            <div class="glass-stat__label">Market Edge</div>
-            <div class="glass-stat__value ${upcoming.market_edge > 0 ? 'glass-stat__value--green' : 'glass-stat__value--red'}">${(upcoming.market_edge * 100).toFixed(1)}%</div>
+            <div class="glass-stat__label">Model − Market</div>
+            <div class="glass-stat__value">${upcoming.market_edge > 0 ? '+' : ''}${(upcoming.market_edge * 100).toFixed(1)}%</div>
+            <div class="glass-stat__sub">1X2, on the pick · no bet</div>
           </div>` : ''}
         </div>
       </div>
@@ -2796,7 +2815,7 @@ function renderNextMatch(upcoming) {
 
     ${compRows ? `<div class="glass-card">
       <div class="glass-card__inner">
-        <div class="glass-card__header"><span class="glass-card__title">Model Components</span></div>
+        <div class="glass-card__header"><span class="glass-card__title">The 1X2 model and the legs graded beside it</span></div>
         <div style="overflow-x:auto;">
           <table class="glass-table">
             <thead><tr>
