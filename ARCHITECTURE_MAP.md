@@ -237,11 +237,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imported by: scripts/betting/player_prop_odds.py (uses get_odds_api_key, get_telegram_token, get_telegram_chat_id). Loads from: dotenv (load_dotenv), os.environ.
 - **Quality signals:** Well-structured getter functions (8 functions total), clear docstrings, type hints, enforces environment-only pattern (no JSON fallback). No dead code. All getters are simple and defensive.
 
-#### 🔧 `config/betting_rules.py` — grade B · keep
-- **Does:** Loads and evaluates betting rules from betting_rules.json; encapsulates walk-forward-validated strategy rules including edge thresholds, Kelly staking, odds bands, and paper-trade gates.
-- **Talks to:** Imports: json, logging, dataclasses, pathlib, typing. Loads from: config/betting_rules.json file. Used by betting engine to evaluate BetCandidate against rules.
-- **Quality signals:** Well-structured with frozen dataclasses (BetCandidate, BetDecision), comprehensive rule evaluation in evaluate() method (Kelly fraction, paper-trade gate, odds bands, edge thresholds). Fact card shows live=false and dead_candidate=true, but code shows it is intentionally a rule loader module. No obvious dead code, but imported_by list is empty despite being a core betting component.
-
 #### 🟢 `config/leagues.py` — grade A · keep
 - **Does:** Master registry of multi-league configuration: league metadata (API IDs, timezone, draw rate), derby/rivalry definitions by intensity, promoted team tracking per season, and team-to-league inference.
 - **Talks to:** Imported by 24 files across features, scraper, scripts, web, and utils modules (see fact card for full list). Exports: LEAGUE_REGISTRY, ACTIVE_LEAGUES, DERBIES, PROMOTED_TEAMS, backward-compat MATCHWEEKS_PER_SEASON, helper functions (get_league_config, get_derbies, get_promoted_teams, infer_league, get_matchweeks).
@@ -670,7 +665,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `ml/feature_selection.py` — grade A · keep
 - **Does:** Feature engineering and selection: identify_odds_columns() detects betting-odds-derived features; exclude_odds() removes them for training no-odds models; importance_based_selection() ranks features by tree model importance; correlation_pruning() removes collinear features; save_importance_history() logs feature importance over time
-- **Talks to:** IMPORTED BY cli.py, ml/training.py, scripts/diagnostics (7 diagnostic scripts), scripts/models (9 training scripts). IMPORTS ml/config.py, ml/data.py, ml/tuning.py, config/settings.py. Functions: identify_odds_columns(), exclude_odds(), importance_based_selection(), correlation_pruning(), save_importance_history(), compare_importance().
+- **Talks to:** IMPORTED BY cli.py, ml/training.py and the trainers under scripts/models. IMPORTS ml/config.py, ml/data.py, ml/tuning.py, config/settings.py. Functions: identify_odds_columns(), exclude_odds(), importance_based_selection(), correlation_pruning(), save_importance_history(), compare_importance().
 - **Quality signals:** Well-structured feature engineering pipeline: identify_odds_columns() uses ODDS_COLUMN_PATTERNS from config; exclude_odds() handles both full exclusion and ODDS_META_KEEP subset; importance_based_selection() uses either tree feature_importances_ or permutation importance; correlation_pruning() uses Spearman for feature pairs. Extensive logging with feature counts at each step. ~250 lines.
 
 #### 🟢 `ml/models.py` — grade A · keep
@@ -707,11 +702,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Walk-forward backtesting framework: walk_forward_split() partitions data into sequential train/test folds with optional purge for lookahead bias; evaluate_walk_forward() runs full WF evaluation; WalkForwardFold/WalkForwardResult dataclasses structure results; print_walk_forward_summary() formats output
 - **Talks to:** IMPORTED BY scripts/analysis/backtest_unified.py. IMPORTS ml/evaluation.py, ml/statistical_validation.py, storage/paths.py. Classes: WalkForwardFold, WalkForwardResult. Functions: walk_forward_split(), walk_forward_matchweek_split(), evaluate_walk_forward(), print_walk_forward_summary(). Constant: DEFAULT_PURGE_MATCHWEEKS.
 - **Quality signals:** Well-structured backtesting framework: walk_forward_split() creates sequential folds with optional purge (remove recent matches from training to prevent lookahead); walk_forward_matchweek_split() variant using matchweek boundaries. evaluate_walk_forward() runs full evaluation pipeline with per-fold metrics. WalkForwardResult aggregates metrics across folds. ~250 lines.
-
-#### 🔧 `ml/walkforward_core.py` — grade A · keep
-- **Does:** Walk-forward validation core: WalkForwardConfig configuration, FoldResult per-fold metrics, WalkForwardReport aggregation, _fit_one_fold() trains and evaluates a single fold, run_walkforward() orchestrates full walk-forward pipeline with isotonic calibration
-- **Talks to:** IMPORTED BY scripts/diagnostics/paper_trade_draw_boost.py, scripts/diagnostics/validate_walkforward_core.py. IMPORTS no ml/ modules (self-contained). Classes: WalkForwardConfig, FoldResult, WalkForwardReport. Functions: detect_leakage(), fit_isotonic_calibrator(), apply_calibrator(), _ece_multiclass(), _brier_multiclass(), _logloss(), _fit_one_fold(), run_walkforward().
-- **Quality signals:** Comprehensive walk-forward implementation: WalkForwardConfig captures all hyperparameters (min_train_seasons, min_test_samples, early_stopping_rounds). detect_leakage() flags if test set contains training data. fit_isotonic_calibrator() uses sklearn.isotonic.IsotonicRegression for per-fold calibration. _fit_one_fold() trains model, calibrates, evaluates on fold. run_walkforward() orchestrates full pipeline with proper cross-fold aggregation. ~400 lines.
 
 ### `models/` — 20 files
 
@@ -969,7 +959,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🔧 `scripts/models/train_walkforward.py` — grade A · keep
 - **Does:** Core walk-forward training for diagnostic models, ensuring NO information from eval season leaks into training data; used by 7 diagnostic/ablation scripts.
-- **Talks to:** Imported by: 7 scripts/diagnostics/* files (one_shot_script). Imports: ml.feature_selection.
+- **Talks to:** Imported by nothing since 2026-12-06 (the April diagnostics that read its fold models are deleted); run by hand. Imports: ml.feature_selection.
 - **Quality signals:** 80 lines shown. Strict time-series separation: models trained on seasons < eval_season only, excludes raw odds (independence from market), per-(league, market, eval_season) artifacts, honest evaluation (never mixed with training data). Used heavily by diagnostic suites.
 
 #### ⚫ `scripts/models/validate_league_deployment.py` — grade F · **delete**
@@ -1266,64 +1256,17 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** Implements 7 validation checks: check_record_counts (warns <10k rows), check_season_coverage (expects 2017-2025 + 2025-2026), check_key_players (spot-check known stars per era with STAR_PLAYERS dict), plus stat sanity and team coverage. Code snippet shows check_record_counts and check_season_coverage with per-season analysis. Fact card: dead_candidate=true, zero importers. One-time backfill validation
 - **Verdict reason:** Dead candidate with zero importers. One-time validation of a historical backfill (player_stats.parquet 2017-2025). Unlikely to be reused unless data is re-backfilled. Remove
 
-### `scripts/diagnostics/` — 11 files
+### `scripts/diagnostics/` — 2 files
 
 #### 🟢 `scripts/diagnostics/__init__.py` — grade A · keep
 - **Does:** Package marker documenting that scripts/diagnostics contains diagnostic and backtest scripts producing JSON artifacts for the simulator plan.
 - **Talks to:** None — docstring only.
 - **Quality signals:** Minimal but correct: docstring explains the module's purpose and artifact destination (data/diagnostics/).
 
-#### 🔧 `scripts/diagnostics/deep_backtest_1x2.py` — grade A · keep
-- **Does:** Comprehensive 1X2 backtest harness scoring walkforward models against 5 odds sources (B365 open/close, Pinnacle open/close, Market Max) with per-threshold metrics, bootstrap CIs, Kelly staking, and CLV analysis.
-- **Talks to:** Imports: none. Loads CatBoost models and calibrators directly from data/models/walkforward/; reads features_serie_a and features_premier_league parquets. Entry point: main() executed at module level.
-- **Quality signals:** 900 LOC, well-structured main flow with clear sections (load_walkforward_proba, deoverround, kelly_stake_fraction, bootstrap_ci, run_league). Type hints present. Proper error handling for missing models/calibrators. Uses environment variables for test variants (WALKFORWARD_SUFFIX, USE_RAW_PROBA). Outputs JSON diagnostics.
-
-#### 🔧 `scripts/diagnostics/deep_backtest_1x2_subset.py` — grade B · keep
-- **Does:** Subset breakdown of 1X2 backtest into bet-class (H/D/A), odds-band (favorites/mid/longshots), and model-probability-band slices; computes ROI per slice at edge≥7%.
-- **Talks to:** Imports: none. Directly loads CatBoost models and calibrators. Reads features parquets. Module-level execution.
-- **Quality signals:** 280 LOC, functional but dense — loads proba inline with minimal helper abstraction. Type hints absent. Replicates load_proba / bootstrap logic from other files (duplication risk). No docstrings for functions. Module-level for-loop processes both leagues inline without function wrapper.
-
-#### 🔧 `scripts/diagnostics/epl_loss_pattern.py` — grade B · keep
-- **Does:** Diagnostic to slice EPL 2025-26 season bets by dimensions (matchweek, prob-band, odds-band, calibration-drift) to identify which subsets drive ROI losses at -22%.
-- **Talks to:** Imports: ml/feature_selection.py (exclude_odds function), scripts/models/train_walkforward.py (LEAKY_COLUMNS, META_COLUMNS). Loads CatBoost models and matches/features parquets.
-- **Quality signals:** 207 LOC, focused script with clear slicing logic. Type hints for main() only. Duplicates kelly-stake and bet-settlement logic. Hardcodes 5% edge threshold. Reads matches.parquet and features_premier_league.parquet; loads fresh_2025_seed42 model variant.
-
-#### 🔧 `scripts/diagnostics/epl_rich_features_test.py` — grade B · keep
-- **Does:** Validation gate (M2) for EPL rich-features retrain: cache-busts feature caches, rebuilds features, trains fresh walkforward fold, computes holdout ROI on 2025-26, compares to -22.6% baseline to gate M3/M4 pipeline steps.
-- **Talks to:** Imports: ml/feature_selection.py (exclude_odds), scripts/models/train_walkforward.py (LEAKY_COLUMNS, META_COLUMNS). Runs subprocess calls to cli.py and train_walkforward. Reads matches, features, loads CatBoost models.
-- **Quality signals:** 313 LOC, structured 5-step validation harness with logging. Type hints for step functions. Subprocess execution adds operational robustness. Duplicates kelly-stake and probability-mapping logic from epl_loss_pattern. Returns gate decision code (0=pass, 2=fail).
-
-#### 🔧 `scripts/diagnostics/epl_targeted_filter.py` — grade B · keep
-- **Does:** Filter design and validation for EPL betting: scores all 4 seasons with appropriate fold models, splits discovery/validation/holdout, applies 6 candidate filters, reports ROI per filter per split.
-- **Talks to:** Imports: ml/feature_selection.py (exclude_odds), scripts/models/train_walkforward.py (LEAKY_COLUMNS, META_COLUMNS). Loads CatBoost models from walkforward dirs. Reads matches_premiere_league and features_premier_league.
-- **Quality signals:** 221 LOC, clear filter-design workflow with apply_filter and report helpers. Type hints absent. Duplicates kelly-stake logic. Handles missing models gracefully. Compares filter variants (v1_drop_home, v2/v3/v4/v5 variants) on holdout set.
-
-#### 🔧 `scripts/diagnostics/paper_trade_draw_boost.py` — grade A · keep
-- **Does:** Paper-trade harness for H4 draw-boost fix: compares predictions with and without post-calibration draw boost=0.30 on latest 150 SA matches using walkforward_core; reports side-by-side ROI, win rate, per-bet logs.
-- **Talks to:** Imports: ml/walkforward_core (WalkForwardConfig, run_walkforward, apply_calibrator), ml/feature_selection (exclude_odds), scripts/models/train_walkforward (LEAKY_COLUMNS, META_COLUMNS). Loads matches, features_serie_a; executes walkforward pipeline.
-- **Quality signals:** 389 LOC, clean harness using walkforward_core as intended design. Type hints present. Helper functions: build_1x2_target, select_features, kelly_stake, implied_prob, select_bet, settle_bet. Well-documented methodology for draw-boost comparison. Reports to data/diagnostics/ CSVs.
-
 #### 🔧 `scripts/diagnostics/print_model_status.py` — grade A · keep
 - **Does:** Single-source-of-truth CLI reporting for production model metadata: reads data/models/universal/catboost_no_odds_metadata.json and displays CV metrics, calibration, Kelly ROI, with sanity-check against 55% academic ceiling.
 - **Talks to:** Reads: data/models/universal/catboost_no_odds_metadata.json. No imports. Simple standalone utility.
 - **Quality signals:** 86 LOC, minimal and focused. No dependencies. Clear documentation of metrics. Graceful error handling (metadata missing). Enforces contract that metadata is source of truth vs. markdown docs.
-
-#### 🔧 `scripts/diagnostics/subset_alpha_fresh.py` — grade B · keep
-- **Does:** Deep subset analysis for Series A 1X2: discovery-validation-holdout split-test across 12 binary dimensions, 3 outcome classes, 7 continuous bins, finds effects consistent across splits, outputs data/diagnostics/subset_alpha_findings.json.
-- **Talks to:** Imports: ml/feature_selection (exclude_odds), scripts/models/train_walkforward (LEAKY_COLUMNS, META_COLUMNS). Loads matches_serie_a, features_serie_a; loads walkforward fold models from data/models/walkforward/serie_a/1x2__5season_seed42.
-- **Quality signals:** 452 LOC, comprehensive subset-analysis harness. Type hints for main() only. Helper functions: kelly_stake, implied_prob, select_bet_from_probs, get_actual_outcome, make_bets_df, slice_stats. Clear discovery/validation/holdout logic with verdict classification (STRONG+, weak+, STRONG-, weak-, —). Duplicates kelly-stake logic.
-
-#### 🔧 `scripts/diagnostics/subset_alpha_search.py` — grade C · **delete**
-- **Does:** Deep subset analysis for Series A 1X2: discovery-validation-holdout split-test (identical to subset_alpha_fresh but targeted at Serie A with different model directory).
-- **Talks to:** Imports: ml/feature_selection (exclude_odds), scripts/models/train_walkforward (LEAKY_COLUMNS, META_COLUMNS). Loads matches_serie_a, features_serie_a; loads walkforward fold models from data/models/walkforward/serie_a/1x2__5season_seed42.
-- **Quality signals:** 456 LOC, near-identical to subset_alpha_fresh and subset_alpha_fresh_epl. No type hints except main(). High code duplication (440+ LOC identical logic). Split-test logic is sound (discovery n≥30, validation/holdout n≥5-10). Clear verdict classification.
-- **⚠️ Missing connection:** Exact duplicate of subset_alpha_fresh — no functional difference.
-- **Verdict reason:** Redundant duplicate of subset_alpha_fresh. Both target Serie A 1X2 with identical split-test methodology. No distinguishing features. Keeping subset_alpha_fresh; delete subset_alpha_search to eliminate dead duplication.
-
-#### 🔧 `scripts/diagnostics/validate_walkforward_core.py` — grade A · keep
-- **Does:** Validation test for walkforward_core migration: runs new ml/walkforward_core.run_walkforward on Series A 1X2 against baseline, gates H3 refactoring by accuracy within 0.5pp.
-- **Talks to:** Imports: ml/walkforward_core (WalkForwardConfig, run_walkforward), ml/feature_selection (exclude_odds), scripts/models/train_walkforward (LEAKY_COLUMNS, META_COLUMNS). Reads features_serie_a; compares against data/models/walkforward/run_summary_5season_seed43.json.
-- **Quality signals:** 124 LOC, focused validation script. Type hints present. Clear helpers: build_1x2_target, select_features. Single-fold fast validation (2024-2025 only). Hardcoded baseline path and acceptance threshold (0.5pp). Proper logging. Exit codes: 0=pass, 1=error.
 
 ### `scripts/utils/` — 12 files
 

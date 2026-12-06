@@ -18,8 +18,6 @@ SKIP_DIRS = {"tests", "data", "logs", ".git", ".claude", ".plans", "node_modules
 _PATH_LITERAL = re.compile(r'["\'][^"\']*20\d{2}[_-]20\d{2}[^"\']*\.(?:json|parquet|csv|html)["\']')
 ALLOWED_PATH_LITERALS = {
     "web/app.py": "backtest_2023-2024 / backtest_2024-2025 are finished-season artifacts",
-    "scripts/diagnostics/epl_loss_pattern.py": "one-shot diagnostic pinned to the season it analysed",
-    "scripts/diagnostics/epl_rich_features_test.py": "one-shot diagnostic pinned to the season it analysed",
 }
 
 

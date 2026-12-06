@@ -207,8 +207,6 @@ ignore = [
 "scripts/betting/extended_markets.py" = ["E731"]
 "scripts/data/odds_fetcher.py" = ["W293"]
 "scripts/data/odds_tracker.py" = ["UP034"]
-"scripts/diagnostics/epl_rich_features_test.py" = ["S607"]
-"scripts/diagnostics/paper_trade_draw_boost.py" = ["E401"]
 "scripts/fantacalcio/news.py" = ["S314"]
 "scripts/pipeline/monitor.py" = ["S310"]
 "scripts/pipeline/notify.py" = ["S310", "S607"]
@@ -280,7 +278,6 @@ module = [
     "models.simulator.base_rates.shot_generator",
     "scraper.odds",
     "scripts.betting.verify_invariants",
-    "scripts.diagnostics.validate_walkforward_core",
     "scripts.fantacalcio.scorer_check",
     "scripts.utils.json_utils",
     "scripts.utils.parsing",
@@ -341,7 +338,6 @@ module = [
     "ml.persistence",
     "ml.training",
     "ml.tuning",
-    "ml.walkforward_core",
     # models: 5 modules, 39 errors
     "models.deep_learning",
     "models.simulator.backtests.harness",
@@ -410,13 +406,6 @@ module = [
     "scripts.data.scrape_sofascore",
     "scripts.data.substitution_tracker",
     "scripts.data.transfer_change_detector",
-    "scripts.diagnostics.deep_backtest_1x2",
-    "scripts.diagnostics.deep_backtest_1x2_subset",
-    "scripts.diagnostics.epl_loss_pattern",
-    "scripts.diagnostics.epl_targeted_filter",
-    "scripts.diagnostics.paper_trade_draw_boost",
-    "scripts.diagnostics.subset_alpha_fresh",
-    "scripts.diagnostics.subset_alpha_search",
     "scripts.fantacalcio.backtest",
     "scripts.fantacalcio.build_auction_board",
     "scripts.fantacalcio.build_auction_page",

@@ -88,12 +88,6 @@ ALLOWED = {
     ("scraper/injuries.py", "loop over the whole league registry LEAGUE_TEAMS_TM in def scrape_team_injuries_tm"): (
         "finds which mapping holds the ONE team asked for; fetches that team only"
     ),
-    ("scripts/diagnostics/deep_backtest_1x2.py", "loop over the whole league registry LEAGUES in def main"): (
-        "manual diagnostic over feature parquets on disk; not scheduled, fetches nothing"
-    ),
-    ("scripts/diagnostics/deep_backtest_1x2_subset.py", "loop over the whole league registry LEAGUES in <module>"): (
-        "manual diagnostic over feature parquets on disk; not scheduled, fetches nothing"
-    ),
 }
 
 #: NOT blessed: sites that still name the Premier League as work, in modules this

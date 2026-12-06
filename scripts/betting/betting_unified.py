@@ -124,12 +124,11 @@ class BettingConfig:
     proportional_stake_pct: float = 2.0  # flat % when mode=proportional
 
     # -- Kelly fraction --
-    # AUTHORITATIVE FOR LIVE BETTING. This value (0.05) is what production
-    # actually uses, set by UnifiedBettingEngine and called from
-    # scripts/pipeline/run_full_pipeline.py. The 0.25 in config/betting_rules.json
-    # is parallel walkforward infrastructure NOT yet wired into production.
+    # One definition, config/settings.py (KELLY_FRACTION). Until 2026-12-06 a
+    # second table sat beside it (config/betting_rules.json: Kelly 0.25 and a
+    # 10% edge bar for walk-forward 1X2 models of April that no longer exist),
+    # read by nothing and one import away from sizing a bet; deleted.
     #
-    # 5% Kelly: conservative sizing to reduce variance and drawdown.
     # At 0.15 a typical O/U 1.5 bet (p 0.73 @ 1.44) sizes ~1.6% (EUR 16 on 1000),
     # a 3% edge @ 1.35 ~2.1%; the 2.5% cap is rarely hit, so edge still drives size.
     # Was 0.05 (EUR 5–10 a bet) Apr–Sep 2026 after the 2026-04-28 edge-erosion
@@ -145,9 +144,6 @@ class BettingConfig:
     # from zero: 3-5 points -3.6% (198 bets), 5-7 -0.7% (163), 7-10 -10.5%
     # (221), 10+ +9.5% (198). The bands stay as the owner's settings; they are
     # not evidence of an edge, and nothing else is keyed on a bucket any more.
-    # AUTHORITATIVE FOR LIVE BETTING — the 10% (SA) / 7% (EPL) values in
-    # config/betting_rules.json are for the walkforward flow not yet in
-    # production.
     min_edge_pct: float = 3.0        # Lowered from 4.0 — 3-5% is the best bucket
     max_edge_pct: float = 7.0        # Lowered from 8.0 — 7-10% edges = -1% ROI
     max_edge_draw_pct: float = 6.0   # Tightened from 7.0
