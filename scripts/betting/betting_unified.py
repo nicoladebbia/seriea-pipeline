@@ -2974,7 +2974,7 @@ Examples:
   python scripts/betting_unified.py                    # Full run
   python scripts/betting_unified.py --bankroll 500     # Custom bankroll
   python scripts/betting_unified.py --min-edge 4.0     # Higher threshold
-  python scripts/betting_unified.py --kelly 0.15       # More conservative
+  python scripts/betting_unified.py --kelly 0.05       # More conservative
   python scripts/betting_unified.py --track-record     # The journal's settled record
   python scripts/betting_unified.py --json             # JSON output only
   python scripts/betting_unified.py --dry-run          # No file writes
@@ -2982,20 +2982,25 @@ Examples:
 
     parser.add_argument("--bankroll", type=float, default=0,
                         help="Bankroll amount (default: 0 = auto-load from journal)")
-    parser.add_argument("--min-edge", type=float, default=2.0,
-                        help="Minimum edge %% (default: 2.0)")
-    parser.add_argument("--max-edge", type=float, default=12.0,
-                        help="Maximum edge %% (default: 12.0)")
-    parser.add_argument("--kelly", type=float, default=0.15,
-                        help="Kelly fraction (default: 0.10)")
-    parser.add_argument("--max-stake", type=float, default=2.5,
-                        help="Max stake %% of bankroll (default: 2.5)")
-    parser.add_argument("--staking", choices=["kelly", "proportional"], default="kelly",
-                        help="Staking mode: kelly (edge-scaled, recommended) or proportional (flat %%)")
-    parser.add_argument("--prop-pct", type=float, default=2.0,
-                        help="Proportional stake %% of bankroll (default: 2.0)")
-    parser.add_argument("--max-bets", type=int, default=20,
-                        help="Max total bets (default: 20)")
+    # No default of its own on any of these: a flag that is not given leaves the
+    # scheduled run's configuration (BettingConfig, config/settings.py) as it
+    # is. Until 2026-12-06 each carried one (edge 2.0-12.0 against the engine's
+    # 3.0-7.0, "Kelly fraction (default: 0.10)" beside a default of 0.15), so a
+    # hand run priced and journaled under other settings than the T-30 run.
+    parser.add_argument("--min-edge", type=float, default=None,
+                        help="Minimum edge %% for a market with no band of its own (default: the engine's)")
+    parser.add_argument("--max-edge", type=float, default=None,
+                        help="Maximum edge %% for a market with no band of its own (default: the engine's)")
+    parser.add_argument("--kelly", type=float, default=None,
+                        help=f"Kelly fraction (default: config/settings.py, {KELLY_FRACTION})")
+    parser.add_argument("--max-stake", type=float, default=None,
+                        help=f"Max stake %% of bankroll (default: config/settings.py, {MAX_STAKE_PCT})")
+    parser.add_argument("--staking", choices=["kelly", "proportional"], default=None,
+                        help="Staking mode: kelly (edge-scaled) or proportional (flat %%) (default: the engine's)")
+    parser.add_argument("--prop-pct", type=float, default=None,
+                        help="Proportional stake %% of bankroll (default: the engine's)")
+    parser.add_argument("--max-bets", type=int, default=None,
+                        help="Max total bets (default: the engine's)")
     parser.add_argument("--json", action="store_true",
                         help="Output JSON only (no pretty print)")
     parser.add_argument("--dry-run", action="store_true",
@@ -3016,13 +3021,13 @@ Examples:
     cfg = BettingConfig.from_config(
         bankroll_override=args.bankroll if args.bankroll > 0 else None,
     )
-    cfg.kelly_fraction = args.kelly
-    cfg.staking_mode = args.staking
-    cfg.proportional_stake_pct = args.prop_pct
-    cfg.min_edge_pct = args.min_edge
-    cfg.max_edge_pct = args.max_edge
-    cfg.max_stake_pct = args.max_stake
-    cfg.max_total_bets = args.max_bets
+    for flag, field_name in (("kelly", "kelly_fraction"), ("staking", "staking_mode"),
+                             ("prop_pct", "proportional_stake_pct"), ("min_edge", "min_edge_pct"),
+                             ("max_edge", "max_edge_pct"), ("max_stake", "max_stake_pct"),
+                             ("max_bets", "max_total_bets")):
+        given = getattr(args, flag)
+        if given is not None:
+            setattr(cfg, field_name, given)
     cfg.dry_run = args.dry_run
 
     # -- Run engine --

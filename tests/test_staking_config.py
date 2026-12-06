@@ -62,3 +62,42 @@ def test_no_kelly_literal_survives_outside_the_definition():
             for m in LITERAL.finditer(text):
                 offenders.append(f"{py.relative_to(ROOT)}: {m.group(0).strip()}")
     assert not offenders, "kelly literal outside config.settings:\n" + "\n".join(offenders)
+
+
+def test_a_hand_run_of_the_engine_is_the_scheduled_runs_configuration(monkeypatch, capsys):
+    """`python -m scripts.betting.betting_unified` gave every staking flag a
+    default of its own and wrote it over the engine's: edge 2.0-12.0 against
+    3.0-7.0, a Kelly literal of 0.15 under a help line that said 0.10. A hand
+    run priced, and without --dry-run journaled, under other settings than
+    the T-30 run of the same slate."""
+    from dataclasses import fields
+    from types import SimpleNamespace
+
+    from scripts.betting import betting_unified as bu
+
+    seen = {}
+
+    class Engine:
+        def __init__(self, cfg):
+            seen["cfg"] = cfg
+
+        def run(self):
+            return SimpleNamespace(bets=[]), []
+
+    monkeypatch.setattr(bu.BettingConfig, "from_config", classmethod(lambda cls, bankroll_override=None: cls()))
+    monkeypatch.setattr(bu, "UnifiedBettingEngine", Engine)
+
+    monkeypatch.setattr("sys.argv", ["betting_unified.py", "--dry-run"])
+    assert bu.main() == 0
+    scheduled = bu.BettingConfig()
+    differing = [f.name for f in fields(scheduled)
+                 if f.name != "dry_run" and getattr(seen["cfg"], f.name) != getattr(scheduled, f.name)]
+    assert differing == [], "a flag nobody gave changed the engine's configuration"
+    assert seen["cfg"].dry_run is True
+
+    # a flag that IS given is taken
+    monkeypatch.setattr("sys.argv", ["betting_unified.py", "--dry-run", "--kelly", "0.05", "--max-bets", "3"])
+    assert bu.main() == 0
+    assert (seen["cfg"].kelly_fraction, seen["cfg"].max_total_bets) == (0.05, 3)
+    assert seen["cfg"].max_stake_pct == MAX_STAKE_PCT and seen["cfg"].min_edge_pct == scheduled.min_edge_pct
+    capsys.readouterr()
