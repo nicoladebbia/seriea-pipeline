@@ -107,7 +107,8 @@ def download_odds(season: str, league: str | None = None) -> pd.DataFrame:
     if cache_path.exists():
         log.info("Loading cached odds from %s", cache_path)
         try:
-            return pd.read_csv(cache_path)
+            # the files end in blank lines; the download below drops them too
+            return pd.read_csv(cache_path).dropna(how="all")
         except Exception:
             # Corrupted cache, re-download
             cache_path.unlink()

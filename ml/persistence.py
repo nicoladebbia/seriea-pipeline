@@ -1,12 +1,11 @@
-"""Model persistence: save and load trained models with metadata and versioning."""
+"""Model persistence: save a trained model with its metadata, versioned."""
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict
 
 from config.settings import MODELS_DIR, atomic_write_json
 from ml.config import MODEL_EXTENSIONS
@@ -70,39 +69,3 @@ def save_model(
 
     log.info("Saved %s (%s) v%s to %s", model_type, variant, ts, latest_path)
     return latest_path
-
-
-def load_model(
-    variant: str, model_type: str, version: str | None = None,
-) -> Tuple[Any, Dict]:
-    """Load model + metadata from disk.
-
-    If version is None, loads the latest version.
-    """
-    from ml.models import get_model
-
-    load_dir = MODELS_DIR / variant
-    ext = MODEL_EXTENSIONS.get(model_type, ".pkl")
-
-    if version:
-        meta_path = load_dir / f"{model_type}_{version}_metadata.json"
-        model_path = load_dir / f"{model_type}_{version}{ext}"
-    else:
-        meta_path = load_dir / f"{model_type}_metadata.json"
-        model_path = load_dir / f"{model_type}_latest{ext}"
-
-    if not meta_path.exists():
-        raise FileNotFoundError(f"No metadata at {meta_path}. Train first.")
-    with open(meta_path) as f:
-        metadata = json.load(f)
-
-    if not model_path.exists():
-        raise FileNotFoundError(f"No model at {model_path}. Train first.")
-
-    wrapper = get_model(model_type)
-    wrapper.load(str(model_path))
-    wrapper.feature_names = metadata["feature_names"]
-
-    log.info("Loaded %s (%s) v%s from %s",
-             model_type, variant, metadata.get("version", "unknown"), model_path)
-    return wrapper, metadata

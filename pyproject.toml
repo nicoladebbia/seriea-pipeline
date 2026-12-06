@@ -331,7 +331,6 @@ module = [
     # ml: 11 modules, 110 errors
     "ml.calibration",
     "ml.data",
-    "ml.draw_specialist",
     "ml.ensemble",
     "ml.evaluation",
     "ml.feature_selection",
@@ -357,7 +356,6 @@ module = [
     "scraper.historical",
     "scraper.injuries",
     "scraper.lineup_fetcher",
-    "scraper.referee",
     "scraper.sofascore_client",
     "scraper.transfermarkt",
     "scraper.upcoming",
@@ -375,7 +373,6 @@ module = [
     "scripts.analysis.player_data_audit",
     "scripts.analysis.player_history",
     "scripts.analysis.roster_reconciliation",
-    "scripts.analysis.train_draw_specialist",
     "scripts.betting.auto_settle",
     "scripts.betting.bankroll_loader",
     "scripts.betting.benchmark_tracker",

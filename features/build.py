@@ -1099,15 +1099,18 @@ def frame_built_by(path: Path) -> str | None:
     return stamped.decode() if stamped else None
 
 
-def build_features(season: str | None = None) -> pd.DataFrame:
-    """Build the complete ML feature table, always from scratch.
+def build_features() -> pd.DataFrame:
+    """Build the complete ML feature table, always from scratch, from every season on file.
 
-    Returns a DataFrame with one row per match and ~400+ feature columns.
-    If multi-league data is present, builds features per-league to keep
-    strength ratings, league position, and Elo scoped correctly.
+    Returns a DataFrame with one row per match and ~960 columns, and writes it
+    as the training frame. If multi-league data is present, builds features
+    per-league to keep strength ratings, league position, and Elo scoped
+    correctly.
 
-    Args:
-        season: Optional season filter (e.g. "2024-2025").
+    There is no season filter. Until 2026-12-06 there was one, reachable from
+    ``cli.py features --season``: it cut the match table to that season, built
+    every rolling feature from nothing and wrote the 380 rows over the frame
+    the models train on.
     """
     # Load matches
     matches_path = parsed_path("matches")
@@ -1123,11 +1126,8 @@ def build_features(season: str | None = None) -> pd.DataFrame:
     matches = matches.drop_duplicates(subset=["home_team", "away_team", "match_date", "season"], keep="first")
     if len(matches) < before:
         log.warning("Dropped %d duplicate matches from matches.parquet", before - len(matches))
-    if season:
-        matches = matches[matches["season"] == season].copy()
-
     if matches.empty:
-        log.warning("No matches found%s", f" for season {season}" if season else "")
+        log.warning("No matches found")
         return pd.DataFrame()
 
     # Ensure league column exists
@@ -1144,7 +1144,7 @@ def build_features(season: str | None = None) -> pd.DataFrame:
         for league in leagues:
             league_matches = matches[matches["league"] == league].copy()
             log.info("--- Building features for %s (%d matches) ---", league, len(league_matches))
-            features = _build_features_for_matches(league_matches, season, league=league)
+            features = _build_features_for_matches(league_matches, None, league=league)
             if not features.empty:
                 # Save per-league parquet (source of truth for per-league training)
                 league_out = features_path(league=league)
@@ -1173,7 +1173,7 @@ def build_features(season: str | None = None) -> pd.DataFrame:
         # check read features_{league}.parquet; before this a single-league
         # build wrote features.parquet only and left them without input.
         only = str(leagues[0])
-        feature_df = _build_features_for_matches(matches, season, league=only)
+        feature_df = _build_features_for_matches(matches, None, league=only)
         if not feature_df.empty:
             league_out = features_path(league=only)
             _atomic_to_parquet(feature_df, league_out, built_by=signature_of_this_build())

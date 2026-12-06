@@ -1,11 +1,14 @@
-"""CLI entry point for the Serie A pipeline."""
+"""CLI entry point for the Serie A pipeline.
+
+The commands a person runs by hand. Everything scheduled goes through launchd
+(``config/launchd/``); the daily ingest of the match record is
+``python -m scripts.data.build_espn_record --refresh``.
+"""
 
 import logging
 
 import click
 
-from config.settings import SEASONS
-from ml.config import MODEL_TYPES, TuningConfig
 from storage.paths import ensure_dirs
 
 logging.basicConfig(
@@ -18,40 +21,38 @@ log = logging.getLogger("seriea")
 
 @click.group()
 def main():
-    """Serie A pipeline: feature engineering, models, retraining."""
+    """Serie A pipeline: the data on file, the feature frame, the served models."""
     ensure_dirs()
 
 
 # ---------------------------------------------------------------------------
-# Scraping commands
+# Data
 # ---------------------------------------------------------------------------
 
 
 @main.command()
-@click.option("--season", default=SEASONS[-1], help="Season to scrape (e.g. 2024-2025)")
-def scrape_fixtures(season: str):
-    """Scrape the fixture list for a season from FBref."""
-    from scraper.fixtures import scrape_season_fixtures
+@click.option("--season", default=None, help="A finished season, e.g. 2024-2025 (default: the one being played)")
+def fetch_odds(season: str | None):
+    """The season's results-and-prices file from football-data.co.uk.
 
-    log.info("Scraping fixtures for %s", season)
-    df = scrape_season_fixtures(season)
-    log.info("Scraped %d fixtures", len(df))
+    The season being played is asked for again when the copy on disk is old; a
+    finished season is read from disk and downloaded only when it is missing.
+    """
+    from config.settings import get_current_season
+    from scraper.odds import download_odds, refresh_season_file
 
-
-@main.command()
-@click.option("--season", default=SEASONS[-1], help="Season to fetch odds for")
-def fetch_odds(season: str):
-    """Download betting odds from football-data.co.uk."""
-    from scraper.odds import download_odds
-
-    log.info("Downloading betting odds for %s", season)
+    if season is None or season == get_current_season():
+        report = refresh_season_file()
+        click.echo(f"{report['season']}: {report['status']} ({report.get('rows_after')} matches on file)"
+                   + (f" [{report['error']}]" if report.get("error") else ""))
+        return
     df = download_odds(season)
-    log.info("Downloaded %d match odds", len(df))
+    click.echo(f"{season}: {len(df)} matches on file")
 
 
 @main.command()
 def fetch_weather():
-    """Fetch historical weather data for all parsed matches."""
+    """Fetch the measured weather of every played match not on file yet (Open-Meteo)."""
     import pandas as pd
 
     from scraper.weather import fetch_weather_for_matches
@@ -72,11 +73,13 @@ def fetch_weather():
 
 
 @main.command()
-@click.option("--season", default=SEASONS[-1], help="Season to scrape")
-def fetch_transfers(season: str):
-    """Scrape transfer and market value data from Transfermarkt."""
+@click.option("--season", default=None, help="Season to scrape (default: the one being played)")
+def fetch_transfers(season: str | None):
+    """Scrape squad values and transfers from Transfermarkt."""
+    from config.settings import get_current_season
     from scraper.transfermarkt import scrape_prior_season_squads, scrape_squad_market_values, scrape_transfers
 
+    season = season or get_current_season()
     log.info("Scraping market values for %s", season)
     mv = scrape_squad_market_values(season)
     log.info("Market values: %d players", len(mv))
@@ -90,241 +93,71 @@ def fetch_transfers(season: str):
 
 @main.command()
 def import_historical():
-    """Import historical match data from football-data.co.uk (2020-2024)."""
+    """Start the match table from football-data.co.uk's results (Serie A, 2005-06 on).
+
+    Only for a folder with no match table, or one missing whole seasons: a
+    match already on file is never touched. The ESPN record fills the rest
+    (`python -m scripts.data.build_espn_record --refresh`).
+    """
     from scraper.historical import import_all_historical
 
-    log.info("Importing historical match data from football-data.co.uk")
-    df = import_all_historical()
-    log.info("Total matches in dataset: %d", len(df))
+    report = import_all_historical()
+    click.echo(f"Match table: {report['rows']} rows ({report['added']} added, "
+               f"{report['on_file']} were on file) from {report['seasons']} seasons")
+    for season, why in report["unreadable"].items():
+        click.echo(f"  {season}: not imported ({why})")
 
 
 @main.command()
-@click.option("--season", default=None, help="Season to scrape (default: all)")
-def fetch_referees(season: str | None):
-    """Scrape referee assignments from worldfootball.net."""
-    from scraper.referee import scrape_all_referee_assignments
-
-    seasons = [season] if season else None
-    log.info("Scraping referee assignments%s", f" for {season}" if season else " for all seasons")
-    df = scrape_all_referee_assignments(seasons=seasons)
-    log.info("Referee assignments: %d records", len(df))
-
-
-# ---------------------------------------------------------------------------
-# Parsing commands
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Feature engineering commands
-# ---------------------------------------------------------------------------
-
-
-@main.command()
-@click.option("--season", default=None, help="Season to build features for (default: all)")
-def features(season: str | None):
-    """Build ML-ready feature table from parsed data."""
+def features():
+    """Build the feature frame from the match record (about 40 s, every season)."""
     from features.build import build_features
 
-    log.info("Building features%s", f" for {season}" if season else "")
-    df = build_features(season=season)
+    df = build_features()
     log.info("Feature table: %d rows x %d columns", len(df), len(df.columns))
-
-
-# ---------------------------------------------------------------------------
-# Pipeline commands
-# ---------------------------------------------------------------------------
 
 
 @main.command()
 def status():
-    """Show pipeline status: parsed-table and feature counts."""
-    import pandas as pd
+    """The match record's tables and the feature frame: rows, columns, last written."""
+    from datetime import datetime
 
-    from storage.paths import features_path, parsed_path
+    import pyarrow.parquet as pq
 
-    for table in ["matches", "player_stats", "goalkeeper_stats", "shots", "lineups", "events"]:
-        p = parsed_path(table)
-        if p.exists():
-            df = pd.read_parquet(p)
-            click.echo(f"  {table}: {len(df)} rows x {len(df.columns)} cols")
-        else:
-            click.echo(f"  {table}: not yet created")
+    from config.settings import DEFAULT_LEAGUE
+    from scripts.data.build_espn_record import MATCHES_PATH, PLAYER_DIR_PATH, TABLES
+    from storage.paths import features_path
 
-    fp = features_path()
-    if fp.exists():
-        df = pd.read_parquet(fp)
-        click.echo(f"  features: {len(df)} rows x {len(df.columns)} cols")
-    else:
-        click.echo(f"  features: not yet created")
+    files = {
+        "matches": MATCHES_PATH,
+        **{name: path for name, (path, _) in TABLES.items()},
+        "player profiles": PLAYER_DIR_PATH,
+        "features": features_path(DEFAULT_LEAGUE),
+    }
+    for name, path in files.items():
+        if not path.exists():
+            click.echo(f"  {name}: no file at {path}")
+            continue
+        try:
+            meta = pq.ParquetFile(path).metadata
+        except (OSError, ValueError) as exc:
+            click.echo(f"  {name}: {path} cannot be read ({type(exc).__name__}: {exc})")
+            continue
+        written = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+        click.echo(f"  {name}: {meta.num_rows} rows x {meta.num_columns} columns, written {written}")
 
 
 # ---------------------------------------------------------------------------
-# ML commands
+# The served models
 # ---------------------------------------------------------------------------
 
 
 @main.group()
 def ml():
-    """Machine learning: train, evaluate, predict."""
-    pass
+    """The served models: the matchweek retrain, a rollback, the retrain log.
 
-
-@ml.command()
-@click.option("--model", "model_types", multiple=True, default=MODEL_TYPES,
-              help="Model type(s) to train")
-@click.option("--no-validate", is_flag=True, help="Skip walk-forward CV")
-def train(model_types: tuple, no_validate: bool):
-    """Train universal models on all seasons."""
-    from ml.training import train_universal
-
-    results = train_universal(
-        model_types=list(model_types),
-        validate=not no_validate,
-    )
-    for key, val in results.items():
-        if key.endswith("_path"):
-            click.echo(f"  {key}: {val}")
-
-
-@ml.command()
-@click.option("--season", default=None, help="Season for rich model (default: latest)")
-@click.option("--model", "model_types", multiple=True, default=MODEL_TYPES,
-              help="Model type(s) to train")
-def train_rich(season: str | None, model_types: tuple):
-    """Train rich models using all features for one season."""
-    from ml.training import train_rich as _train_rich
-
-    results = _train_rich(season=season, model_types=list(model_types))
-    for key, val in results.items():
-        if key.endswith("_path"):
-            click.echo(f"  {key}: {val}")
-
-
-@ml.command()
-@click.option("--variant", default="universal", help="Model variant")
-@click.option("--model", default="xgboost", help="Model type")
-def evaluate(variant: str, model: str):
-    """Evaluate a trained model on the last season."""
-    from ml.data import DataLoader
-    from ml.evaluation import compute_metrics, print_report
-    from ml.persistence import load_model
-    from ml.training import _strip_meta
-    from storage.paths import features_path
-
-    wrapper, metadata = load_model(variant, model)
-    fp = str(features_path())
-    loader = DataLoader(fp)
-
-    if variant == "universal":
-        X, y, _ = loader.get_universal_dataset()
-    else:
-        X, y, _ = loader.get_rich_dataset()
-
-    last_season = sorted(X["_season"].unique())[-1]
-    mask = X["_season"] == last_season
-    X_test = _strip_meta(X[mask])
-    y_test = y[mask]
-
-    # Align features
-    for col in metadata["feature_names"]:
-        if col not in X_test.columns:
-            X_test[col] = float("nan")
-    X_test = X_test[metadata["feature_names"]]
-
-    y_proba = wrapper.predict_proba(X_test)
-    metrics = compute_metrics(y_test, y_proba)
-    click.echo(print_report(metrics))
-
-
-@ml.command()
-@click.option("--variant", default="universal", help="Model variant")
-@click.option("--model", default="xgboost", help="Model type")
-@click.option("--top-n", default=20, help="Number of top features to show")
-def importance(variant: str, model: str, top_n: int):
-    """Show top feature importances for a trained model."""
-    from ml.persistence import load_model
-
-    _, metadata = load_model(variant, model)
-    imp = metadata.get("feature_importance", {})
-    if not imp:
-        click.echo("No feature importance data available.")
-        return
-
-    sorted_imp = sorted(imp.items(), key=lambda x: x[1], reverse=True)[:top_n]
-    click.echo(f"\nTop {top_n} features ({variant}/{model}):")
-    click.echo("-" * 50)
-    for feat, score in sorted_imp:
-        click.echo(f"  {feat:<40} {score:.4f}")
-
-
-@ml.command()
-def backtest():
-    """Run full walk-forward backtest and display results."""
-    from ml.training import train_universal
-
-    click.echo("Running walk-forward backtest (universal features)...")
-    results = train_universal(model_types=list(MODEL_TYPES), validate=True)
-
-    for mt in MODEL_TYPES:
-        cv_key = f"{mt}_cv"
-        if cv_key in results:
-            cv = results[cv_key]
-            click.echo(f"\n=== {mt.upper()} Walk-Forward CV ===")
-            click.echo(cv.to_string(index=False))
-            click.echo(f"\nAverages:")
-            avg = cv[["accuracy", "log_loss", "brier_score"]].mean()
-            click.echo(f"  Accuracy:    {avg['accuracy']:.4f}")
-            click.echo(f"  Log Loss:    {avg['log_loss']:.4f}")
-            click.echo(f"  Brier Score: {avg['brier_score']:.4f}")
-
-
-@ml.command()
-@click.option("--trials", default=None, type=int, help="Optuna trials per model (default: from config)")
-@click.option("--top-k", default=None, type=int, help="Keep top K features (default: all non-zero)")
-@click.option("--corr-threshold", default=None, type=float, help="Correlation pruning threshold (default: from config)")
-def optimize(trials: int | None, top_k: int | None, corr_threshold: float | None):
-    """Full optimized pipeline: feature selection + tuning + calibration + ensemble."""
-    from ml.training import train_optimized
-
-    tuning_cfg = TuningConfig()
-    display_trials = trials if trials is not None else tuning_cfg.n_trials
-    click.echo(f"Running full optimization ({display_trials} trials per model)...")
-    results = train_optimized(
-        n_tune_trials=trials,
-        top_k_features=top_k,
-        corr_threshold=corr_threshold,
-    )
-
-    click.echo(f"\n{'=' * 60}")
-    click.echo("OPTIMIZATION RESULTS")
-    click.echo(f"{'=' * 60}")
-    click.echo(f"Features: {results.get('n_features_original', '?')} -> {results.get('n_features_selected', '?')}")
-
-    for mt in MODEL_TYPES:
-        ts = results.get(f"{mt}_tune_score")
-        if ts:
-            click.echo(f"{mt} tuned best CV log_loss: {ts:.4f}")
-        cv_key = f"{mt}_cv"
-        if cv_key in results:
-            avg = results[cv_key][["accuracy", "log_loss", "brier_score"]].mean()
-            click.echo(f"{mt} tuned CV avg: acc={avg['accuracy']:.4f}  ll={avg['log_loss']:.4f}  brier={avg['brier_score']:.4f}")
-
-    if "ensemble_cv" in results:
-        ens = results["ensemble_cv"]
-        avg = ens[["ensemble_accuracy", "ensemble_log_loss", "ensemble_brier"]].mean()
-        click.echo(f"\nEnsemble CV avg: acc={avg['ensemble_accuracy']:.4f}  ll={avg['ensemble_log_loss']:.4f}  brier={avg['ensemble_brier']:.4f}")
-
-        # Show per-fold comparison
-        click.echo(f"\nPer-fold comparison:")
-        display_cols = ["fold", "test", "ensemble_accuracy", "ensemble_log_loss"]
-        for mt in MODEL_TYPES:
-            display_cols.extend([f"{mt}_accuracy", f"{mt}_log_loss"])
-        click.echo(ens[display_cols].to_string(index=False))
-
-    for key, val in results.items():
-        if key.endswith("_path"):
-            click.echo(f"  {key}: {val}")
+    How the models are doing is `python scripts/diagnostics/print_model_status.py`.
+    """
 
 
 @ml.command()
@@ -395,43 +228,6 @@ def retrain_history():
     from scripts.pipeline.weekly_retrain import print_history
 
     print_history()
-
-
-@ml.command()
-def ablation():
-    """Compare models with and without betting odds features."""
-    from ml.data import DataLoader
-    from ml.feature_selection import exclude_odds
-    from ml.training import train_universal
-    from storage.paths import features_path
-
-    fp = str(features_path())
-    loader = DataLoader(fp)
-    X, y, feature_names = loader.get_universal_dataset()
-
-    # With odds (baseline)
-    click.echo("=== WITH betting odds ===")
-    results_odds = train_universal(
-        model_types=["xgboost"], validate=True, use_sample_weights=True,
-    )
-
-    # Without odds
-    _, no_odds_feats = exclude_odds(X, feature_names)
-    click.echo(f"\n=== WITHOUT betting odds ({len(no_odds_feats)} features) ===")
-    results_no_odds = train_universal(
-        model_types=["xgboost"], validate=True, use_sample_weights=True,
-        feature_names_override=no_odds_feats,
-    )
-
-    click.echo(f"\n{'=' * 60}")
-    click.echo("ABLATION COMPARISON")
-    click.echo(f"{'=' * 60}")
-
-    for label, res in [("With odds", results_odds), ("Without odds", results_no_odds)]:
-        cv = res.get("xgboost_cv")
-        if cv is not None:
-            avg = cv[["accuracy", "log_loss", "brier_score", "f1_D"]].mean()
-            click.echo(f"{label}: acc={avg['accuracy']:.4f}  ll={avg['log_loss']:.4f}  brier={avg['brier_score']:.4f}  f1_D={avg['f1_D']:.4f}")
 
 
 if __name__ == "__main__":

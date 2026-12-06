@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Generic league model trainer -- train the full optimized pipeline for any league.
 
-This is the canonical entry point for per-league model training. It reuses the
-exact same methodology as the Serie A pipeline (train_optimized):
+The trainer of a league other than Serie A (none is switched on: see
+``_league_betting_enabled``). Serie A's served models have their own trainers
+and gates (``scripts/pipeline/weekly_retrain.py``); nothing loads what this
+writes for ``serie_a``. Its methodology:
   - min_train_season = "2017-2018"
   - time_decay = 0.85 (via ModelConfig)
   - auto draw weights
@@ -11,11 +13,11 @@ exact same methodology as the Serie A pipeline (train_optimized):
   - Walk-forward CV with sample weights
   - 3-model ensemble (XGB + LGB + CB) with post-blend calibration
 
-The only difference: data is filtered to a single league, and models are saved
-to data/models/{league}/ instead of data/models/universal/.
+Data is filtered to a single league, and models are saved to
+data/models/{league}/.
 
 Usage:
-    # Train Serie A (default -- equivalent to train_optimized)
+    # The default league is serie_a: files under data/models/serie_a/, which no loader reads
     python -m scripts.models.train_league
 
     # Train Premier League
@@ -82,8 +84,7 @@ def train_league_model(
 ) -> Dict:
     """Train a model for any league using the standard methodology.
 
-    This mirrors train_optimized() but operates on a single league's data
-    and saves to data/models/{league}/.
+    Operates on a single league's data and saves to data/models/{league}/.
 
     Args:
         league: League identifier (e.g. "serie_a", "premier_league").
