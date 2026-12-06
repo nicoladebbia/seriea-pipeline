@@ -22,7 +22,6 @@ Input files (all optional — missing data is gracefully skipped):
     margin_predictions.json     — Score margin predictions
     extended_markets.json       — O/U, AH, DC, DNB, BTTS odds
     odds_full.json              — Full odds data (1X2 + extras)
-    sentiment_analysis.json     — Sentiment data
     standings.json              — Current league table
     btts_predictions.json       — BTTS predictions
     cards_predictions.json      — Cards predictions
@@ -129,7 +128,6 @@ def generate_unified_report(data_dir: Optional[Path] = None) -> dict:
     margins = load_json_safe(data_dir / "margin_predictions.json", default=None)
     extended = load_json_safe(data_dir / "extended_markets.json", default=None)
     odds_full = load_json_safe(data_dir / "odds_full.json", default=None)
-    sentiment = load_json_safe(data_dir / "sentiment_analysis.json", default=None)
     standings_data = load_json_safe(data_dir / "standings.json", default=None)
     btts = load_json_safe(data_dir / "btts_predictions.json", default=None)
     # cards + corners predictions DROPPED from report 2026-05-06 — backtest
@@ -148,7 +146,6 @@ def generate_unified_report(data_dir: Optional[Path] = None) -> dict:
     margin_index = _extract_matches(margins, "predictions")
     ext_index = _extract_matches(extended, "matches")
     odds_index = _extract_matches(odds_full, "matches")
-    sent_index = _extract_matches(sentiment, "matches")
     btts_index = _extract_matches(btts, "predictions") if isinstance(btts, dict) else _build_match_index_from_list(btts or [])
 
     # Referee data is keyed by match name directly
@@ -174,7 +171,7 @@ def generate_unified_report(data_dir: Optional[Path] = None) -> dict:
     all_match_keys = set()
     for idx in [pred_index, form_index, h2h_index, intel_index,
                 weather_index, lineup_index, cross_index, book_index, goal_index,
-                margin_index, ext_index, odds_index, sent_index, btts_index,
+                margin_index, ext_index, odds_index, btts_index,
                 ref_index]:
         all_match_keys.update(idx.keys())
 
@@ -322,12 +319,6 @@ def generate_unified_report(data_dir: Optional[Path] = None) -> dict:
                 "home_clean_sheet": mp.get("home_clean_sheet_prob"),
                 "away_clean_sheet": mp.get("away_clean_sheet_prob"),
             }
-
-        # ─ Sentiment ─
-        sa = sent_index.get(norm_key)
-        if sa:
-            sources_used.add("sentiment")
-            match["sentiment"] = sa
 
         # ─ BTTS ─
         bt = btts_index.get(norm_key)

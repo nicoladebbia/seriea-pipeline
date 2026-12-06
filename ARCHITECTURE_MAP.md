@@ -8,7 +8,7 @@
 - **321 code files** audited (~173K LOC). DATA excluded (4.4 GB, see DATA_CATALOG.md).
 - **Liveness:** 203 live (reachable from a launchd/cli entry point) · 35 one-shot scripts (kept by rule) · 31 tests · 51 flagged dead → **12 confirmed garbage** (see CLEANUP_PLAN.md).
 - **Quality:** A=147 · B=144 · C=6 · D=5 · F=19.
-- **Recount 2026-12-05:** 284 code entries and 19 test entries below; every section heading's file count is recomputed from its entries. The liveness and quality tallies above are from the June audit and were not recounted. Entries written in December carry their own liveness emoji and grade. Where an entry says `candidate for deletion`, nothing was deleted: it is a finding, not an action.
+- **Recount 2026-12-05:** 282 code entries and 19 test entries below; every section heading's file count is recomputed from its entries. The liveness and quality tallies above are from the June audit and were not recounted. Entries written in December carry their own liveness emoji and grade. Where an entry says `candidate for deletion`, nothing was deleted: it is a finding, not an action.
 
 ## Entry points — what actually runs the system
 17 launchd jobs, vendored as templates in `config/launchd/` and installed by
@@ -36,7 +36,7 @@ table watcher, the Sofascore friendlies ingest, the Understat player refresh).
 | transfer-refresh | `refresh_transfers` | `scripts/data/refresh_transfers.py` |
 | state-backup | `state_backup` | `scripts/utils/state_backup.py` |
 
-**External subscriptions/APIs:** Odds API (h2h/totals/spreads bulk + per-event markets), Groq (sentiment — default OFF, `RUN_SENTIMENT=1`, `$1/day` cap), Telegram Bot API. Key env vars: `RUN_SENTIMENT`, `GROQ_DAILY_BUDGET_USD`, Odds API key/tier.
+**External subscriptions/APIs:** Odds API (h2h/totals/spreads bulk + per-event markets), OpenAI (bet reasoning, optional), Anthropic (advisor free text, optional), Telegram Bot API. Key env vars: `ODDS_API_KEY`, `TELEGRAM_BOT_TOKEN`.
 
 ---
 
@@ -478,7 +478,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** 49 LOC with clear type hints. Handles missing table gracefully. Normalizes team names for cross-team identification (line 45). Adds context columns (match_id, is_home_team_shot). Clean lambda expression for normalization.
 
 
-### `features/` — 36 files
+### `features/` — 35 files
 
 #### 🟢 `features/__init__.py` — grade A · keep
 - **Does:** Empty package marker for the features module.
@@ -622,11 +622,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Rolling average features: computes sliding-window statistics (goals, xG, possession, etc.) over configurable windows with proper leakage prevention via shift(1).
 - **Talks to:** Imports: config/settings.py. Imported by: features/build.py. Functions: add_rolling_features(). Constants: ROLLING_STATS (14 stats: goals_scored through red_cards).
 - **Quality signals:** Core rolling stats: 14 statistics across configurable windows (from config.settings.ROLLING_WINDOWS). Uses .shift(1).rolling() pattern to prevent data leakage (current match never included in its own features). Season-aware grouping prevents rolling averages bleeding across seasons. ROLLING_STATS constant clearly documents available stats.
-
-#### 🟢 `features/sentiment_analysis.py` — grade B · keep
-- **Does:** Pre-match sentiment analysis Phase 4: keyword-based scoring for injury news, team morale, motivation signals, public perception.
-- **Talks to:** Imports: config/settings.py. Imported by: scripts/prediction/ensemble_prediction_engine.py. Functions: add_sentiment_features(). Constants: POSITIVE_KEYWORDS, NEGATIVE_KEYWORDS (with tuples of category + impact weight).
-- **Quality signals:** Keyword-based sentiment: POSITIVE_KEYWORDS dict with entries like {"strong": ("high confidence", 0.1), "recovered": ("positive injury news", 0.06)}. Covers injury sentiment, morale, motivation, and public perception. ~60+ LOC of keyword definitions.
 
 #### 🟢 `features/shot_level_xg.py` — grade B · keep
 - **Does:** Shot-level xG feature extraction: shot location distribution, high-value shots, efficiency metrics per shot type.
@@ -1063,7 +1058,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** Zero importers, dead_candidate, minimal imports.
 - **Verdict reason:** Abandoned validation stub.
 
-### `scripts/prediction/` — 23 files
+### `scripts/prediction/` — 22 files
 
 #### ⚫ `scripts/prediction/__init__.py` — grade A · keep
 - **Does:** Module docstring documenting the prediction engines package.
@@ -1106,13 +1101,13 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/prediction/ensemble_prediction_engine.py` — grade A · keep
 - **Does:** One row per upcoming fixture. The served 1X2 is the no-odds CatBoost the release gate scores, through the class bias its walk-forward measured (`ENSEMBLE_WEIGHTS` = the model alone since 2026-12-05; `one_x_two_source` says `model` or `stand_in`; the 1X2 model is `catboost_no_odds.cbm` or nothing, never an older ungated file; `pick_of` is the pick). The xG models' Poisson, the line-up xG leg, the de-vigged price and the O/U models' P(over) are computed beside it (`component_predictions`) and graded by `component_ledger.py`; a leg gets a share only from that ledger's refit (`data/models/ensemble_weights.json`), the price never. To change what is served: `EnsemblePredictor._mix_weights` (the shares) and `_combine_predictions`.
-- **Talks to:** imports: config/leagues.py, config/settings.py, features (build, enhanced_momentum, formation_analysis, market_intelligence, player_xg_model, sentiment_analysis, venue), ml (calibration, data, ensemble), scraper/injuries.py, scripts/data/odds_fetcher.py, scripts/prediction/current_form_calculator.py, predict_unified.py (`load_upcoming_matches`, `identify_all_factors`: labels), referee_integration.py, weather_integration.py, scripts/utils/match_timing.py. Imported by: run_full_pipeline.py, weekly_retrain.py, predict_league.py, health_check.py, component_ledger.py, betting_unified.py, features/build.py, model_challenger.py, ml_market_predictions.py, comprehensive_markets.py, calibration_analysis.py, backtest_unified.py
+- **Talks to:** imports: config/leagues.py, config/settings.py, features (build, enhanced_momentum, formation_analysis, market_intelligence, player_xg_model, venue), ml (calibration, data, ensemble), scraper/injuries.py, scripts/data/odds_fetcher.py, scripts/prediction/current_form_calculator.py, predict_unified.py (`load_upcoming_matches`, `identify_all_factors`: labels), referee_integration.py, weather_integration.py, scripts/utils/match_timing.py. Imported by: run_full_pipeline.py, weekly_retrain.py, predict_league.py, health_check.py, component_ledger.py, betting_unified.py, features/build.py, model_challenger.py, ml_market_predictions.py, comprehensive_markets.py, calibration_analysis.py, backtest_unified.py
 - **Quality signals:** 4,400 lines; classes XGPredictor, MLClassifier, PlayerXGPredictor, _PipelineRow, FeatureBuilder, OverUnderPredictor, EnsemblePredictor. Tests: test_served_1x2.py (what is served), test_ensemble_predictions.py, test_upcoming_feature_rows.py, test_served_inputs.py, test_class_bias.py.
 
 #### 🟢 `scripts/prediction/generate_epl_supplementary.py` — grade B · keep
-- **Does:** Generates EPL supplementary JSON files (bookmaker analysis, cross-market signals, market intelligence, sentiment, weather, referees) merged with existing Serie A files.
+- **Does:** Generates EPL supplementary JSON files (bookmaker analysis, cross-market signals, market intelligence, weather, referees) merged with existing Serie A files.
 - **Talks to:** imports: config/settings.py, features/bookmaker_analysis.py, scraper/injuries.py, scripts/prediction/current_form_calculator.py, h2h_generator.py, lineup_predictor.py, weather_integration.py, scripts/utils/json_utils.py. Imported by: scripts/pipeline/run_full_pipeline.py
-- **Quality signals:** 80+ lines with EPL-specific logic: FULL_TO_SHORT team name mapping, EPL_RIVALRIES constant, 18 functions including generate_epl_bookmaker_analysis, generate_epl_sentiment, generate_epl_weather. Merges output into shared files for multi-league support. Missing: comprehensive EPL odds provider support (currently imports from single source), error handling for partial data.
+- **Quality signals:** 80+ lines with EPL-specific logic: FULL_TO_SHORT team name mapping, 18 functions including generate_epl_bookmaker_analysis, generate_epl_sentiment, generate_epl_weather. Merges output into shared files for multi-league support. Missing: comprehensive EPL odds provider support (currently imports from single source), error handling for partial data.
 
 #### 🟢 `scripts/prediction/generate_unified_report.py` — grade A · keep
 - **Does:** Consolidates ~19 separate JSON files (predictions, bets, form, lineups, weather, etc.) into a single unified_report.json for dashboard/API consumption.
@@ -1162,11 +1157,6 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Does:** Integrates referee assignments with validated referee bias data (home-favoring, away-favoring, strict, lenient) to adjust predictions.
 - **Talks to:** imports: config/settings.py, features/referee.py. Imported by: scripts/models/ml_market_predictions.py, scripts/pipeline/run_full_pipeline.py, scripts/prediction/ensemble_prediction_engine.py, tests/test_feature_impact.py
 - **Quality signals:** 100+ lines with hardcoded referee classifications: HOME_FAVORING_REFS (6 refs, 0.52-0.58 home win rate, +10-16pp lift), AWAY_FAVORING_REFS (5 refs, 0.29-0.38 home win rate, -5 to -13pp lift), STRICT_REFS (5 refs, high card rates), LENIENT_REFS (3 refs, low card rates). Functions: classify_referee, get_referee_factors, load_referee_assignments, predict_referee_from_history, analyze_referee_impact, create_referee_template. Type hints throughout. 8 seasons of validation data.
-
-#### 🟢 `scripts/prediction/sentiment_analyzer.py` — grade B · keep
-- **Does:** Analyzes match sentiment via web search (Google Gemini or Groq) with fan confidence, media hype, injury impact, transfer buzz, and contrarian opportunity detection.
-- **Talks to:** imports: config/leagues.py, config/settings.py. Imported by: scripts/pipeline/monitor.py, scripts/pipeline/run_full_pipeline.py, tests/test_feature_impact.py
-- **Quality signals:** 100+ lines with API client classes (APIUsageTracker, GeminiClient, GroqClient, DataDrivenSentiment, SentimentAnalyzer, SentimentScore, MatchSentiment). Supports two web search backends (Gemini primary, Groq fallback) with cost controls (GROQ_DAILY_BUDGET_USD, usage tracking). Italian-specific rivalries defined. Cache system with 6-hour duration. Missing: comprehensive rate limit handling, fallback logic when both APIs unavailable.
 
 #### 🧪 `scripts/prediction/settle_shadow_log.py` — grade B · keep
 - **Does:** Settles shadow predictions against actual match outcomes; computes Brier scores, accuracy, log-loss per market; appends to growing ledger.

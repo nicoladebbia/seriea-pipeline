@@ -31,8 +31,8 @@ journal row at the sized stake; placing it is a human act.
 
 - Python ≥ 3.11 (`pyproject.toml`; launchd runs 3.13). pandas, pyarrow, numpy, scipy,
   scikit-learn, xgboost, lightgbm, catboost, optuna, flask, requests, curl_cffi, duckdb.
-- Env var NAMES (`.env.example`, values never in the repo): `ODDS_API_KEY`, `GROQ_API_KEY`,
-  `OPENAI_API_KEY`, `GOOGLE_GEMINI_KEY`, `ANTHROPIC_API_KEY`, `APIFOOTBALL_KEY`,
+- Env var NAMES (`.env.example`, values never in the repo): `ODDS_API_KEY`,
+  `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `APIFOOTBALL_KEY`,
   `FOOTBALLDATA_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `PORT`.
 - League keys `serie_a`, `premier_league` (`config/leagues.py`). Season strings
   `"YYYY-YYYY"`. Odds API sport keys `soccer_italy_serie_a`, `soccer_epl`; region `eu`.
@@ -230,8 +230,7 @@ its walk-forward gate passes (`data/models/lineup/backtest.json`, re-taken by th
 markets cost 10 credits per event, 45-minute refresh, `PRIORITY_EXTRAS`; the per-cycle
 result is archived to `data/odds_snapshots/pick_markets_<ts>.json.gz` (since 2026-09-06).
 
-**Other**: sentiment off unless `RUN_SENTIMENT=1`, `GROQ_DAILY_BUDGET_USD` caps calls.
-Telegram dedups by issue signature with numbers collapsed; quiet hours 23:00–07:00 drop
+**Other**: Telegram dedups by issue signature with numbers collapsed; quiet hours 23:00–07:00 drop
 routine messages. `data/notification_history.jsonl` logs the macOS fallback text, not what
 Telegram rendered. Bot commands: `/today /picks /record /bets /bankroll /live /parlays
 /xi /formazioni /sfide /help`.
@@ -449,7 +448,7 @@ arguments), the maintainer's memory directory (per-path, not in the repo), and u
 directories of stored analyses and LLM narratives: `data/ai_reasoning_cache/`,
 `data/analysis/`, `data/diagnostics/`, `data/experiments/`, `data/feedback/`,
 `data/optimization/`, `data/quality/`, `data/pipeline/proof_of_edge_state.json`,
-`data/upcoming/{match_reasoning,sentiment_analysis,bookmaker_analysis}.json`.
+`data/upcoming/{match_reasoning,bookmaker_analysis}.json`.
 
 Cannot be withheld: the code's structure encodes the decisions; test names, docstrings and
 the ROI comments beside thresholds carry rationale. A repo-level read can re-verify

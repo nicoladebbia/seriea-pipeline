@@ -316,7 +316,6 @@ def _epl_only_entry_points():
             [],
             [
                 "generate_epl_bookmaker_analysis",
-                "generate_epl_sentiment",
                 "generate_epl_weather",
                 "generate_epl_injuries",
             ],
@@ -367,7 +366,7 @@ def test_an_epl_only_job_is_a_no_op_while_the_league_is_inactive(name, monkeypat
 def test_a_leftover_epl_predictions_file_yields_no_predictions(monkeypatch, tmp_path):
     """``run_full_pipeline`` re-merges and re-enriches the EPL whenever this
     list is non-empty, so it is the one gate between a file left on disk and
-    weather / referee / injury / sentiment fetches for a league nobody runs."""
+    weather / referee / injury fetches for a league nobody runs."""
     from scripts.prediction import generate_epl_supplementary as ges
 
     row = {"match": "Arsenal vs Chelsea"}

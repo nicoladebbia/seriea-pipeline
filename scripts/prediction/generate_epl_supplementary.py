@@ -5,9 +5,8 @@ Generates all supplementary JSON files for EPL prediction detail pages:
 1. Bookmaker analysis (sharp/soft divergence)
 2. Cross-market signals (offensive dominance, defensive signals)
 3. Market intelligence (composite score)
-4. Sentiment analysis (data-driven from form/standings)
-5. Weather forecasts (Open-Meteo API)
-6. Referee assignments (from football-data.co.uk)
+4. Weather forecasts (Open-Meteo API)
+5. Referee assignments (from football-data.co.uk)
 
 All output is MERGED into the existing supplementary files so that
 both Serie A and EPL data coexist in the same files (keyed by match name).
@@ -66,29 +65,6 @@ def to_full(name: str) -> str:
     """Convert short team name to full Odds API form."""
     return SHORT_TO_FULL.get(name, name)
 
-
-# =============================================================================
-# EPL RIVALRIES (for sentiment derby detection)
-# =============================================================================
-
-EPL_RIVALRIES = {
-    ("Arsenal", "Tottenham"): "North London Derby",
-    ("Arsenal", "Chelsea"): "London Derby",
-    ("Chelsea", "Tottenham"): "London Derby",
-    ("Liverpool", "Everton"): "Merseyside Derby",
-    ("Liverpool", "Man United"): "North West Derby",
-    ("Man City", "Man United"): "Manchester Derby",
-    ("Newcastle", "Sunderland"): "Tyne-Wear Derby",
-    ("Crystal Palace", "Brighton"): "M23 Derby",
-    ("Aston Villa", "Wolves"): "West Midlands Derby",
-    ("Leeds", "Man United"): "Roses Derby",
-    ("Nottingham Forest", "Leeds"): "Brian Clough Derby",
-    ("West Ham", "Tottenham"): "London Derby",
-    ("Chelsea", "West Ham"): "London Derby",
-    ("Arsenal", "West Ham"): "London Derby",
-    ("Fulham", "Chelsea"): "West London Derby",
-    ("Burnley", "Brentford"): "Promoted Rivals",
-}
 
 # =============================================================================
 # EPL REFEREE DATA (2025-26 season known refs with Premier League stats)
@@ -158,8 +134,8 @@ def get_epl_predictions() -> List[dict]:
     Every generator below starts from this list, and so does the EPL re-merge
     in ``run_full_pipeline`` (``if get_epl_predictions():``). Returning nothing
     for an inactive league is therefore the one gate that keeps a leftover
-    ``predictions_premier_league.json`` from pulling weather, referee, injury
-    and sentiment fetches for a league nobody is running.
+    ``predictions_premier_league.json`` from pulling weather, referee and
+    injury fetches for a league nobody is running.
     """
     if not is_league_active(LEAGUE):
         return []
@@ -531,255 +507,6 @@ def generate_epl_market_intelligence(bookmaker_results: dict, cross_market_resul
         results[match_key] = result
 
     log.info(f"Market intelligence: {len(results)} EPL matches")
-    return results
-
-
-# =============================================================================
-# 4. SENTIMENT ANALYSIS FOR EPL (Data-Driven)
-# =============================================================================
-
-def generate_epl_sentiment() -> list:
-    """Generate data-driven sentiment for EPL matches.
-
-    Uses EPL standings and form data (no Perplexity API calls).
-    """
-    predictions = get_epl_predictions()
-    standings = get_epl_standings()
-    form_teams = get_epl_form()
-
-    results = []
-
-    for pred in predictions:
-        home_full = pred.get("home_team", "")
-        away_full = pred.get("away_team", "")
-        match_date = pred.get("date", "")
-        match_key = f"{home_full} vs {away_full}"
-
-        home_short = to_short(home_full)
-        away_short = to_short(away_full)
-
-        h_st = standings.get(home_short, {})
-        a_st = standings.get(away_short, {})
-        h_ft = form_teams.get(home_full, {})
-        a_ft = form_teams.get(away_full, {})
-
-        # --- Fan Confidence ---
-        def fan_confidence(st, ft, team):
-            if not st and not ft:
-                return 50.0, f"No data for {team}"
-            score = 50.0
-            reasons = []
-
-            form_str = st.get("form_last5", "")
-            if form_str:
-                w = form_str.count("W")
-                d = form_str.count("D")
-                l = form_str.count("L")
-                form_pts = w * 8 + d * 1 + l * (-6)
-                score += form_pts
-                reasons.append(f"Last 5: {form_str} ({w}W {d}D {l}L)")
-
-            # Position (EPL has 20 teams)
-            pos = 0
-            # Try to derive position from standings
-            all_teams_sorted = sorted(standings.items(), key=lambda x: x[1].get("points", 0), reverse=True)
-            for i, (t, _) in enumerate(all_teams_sorted, 1):
-                if t == to_short(team):
-                    pos = i
-                    break
-
-            if pos <= 4:
-                score += 10
-                reasons.append(f"Champions League zone ({pos}th)")
-            elif pos <= 6:
-                score += 5
-                reasons.append(f"Europa League zone ({pos}th)")
-            elif pos >= 18:
-                score -= 12
-                reasons.append(f"Relegation zone ({pos}th)")
-            elif pos >= 15:
-                score -= 5
-                reasons.append(f"Lower table ({pos}th)")
-
-            ppg = ft.get("ppg", st.get("ppg", 0))
-            if ppg >= 2.4:
-                score += 8
-                reasons.append(f"Excellent run ({ppg:.1f} ppg)")
-            elif ppg >= 2.0:
-                score += 4
-                reasons.append(f"Good run ({ppg:.1f} ppg)")
-            elif ppg <= 0.8:
-                score -= 8
-                reasons.append(f"Poor run ({ppg:.1f} ppg)")
-            elif ppg <= 1.2:
-                score -= 3
-                reasons.append(f"Below average run ({ppg:.1f} ppg)")
-
-            form_status = ft.get("form_status", "normal")
-            if form_status == "hot":
-                score += 5
-                reasons.append("Hot streak")
-            elif form_status == "cold":
-                score -= 5
-                reasons.append("Cold streak")
-
-            score = max(10, min(95, score))
-            return score, "; ".join(reasons) if reasons else "Average form"
-
-        home_fan, home_fan_reason = fan_confidence(h_st, h_ft, home_full)
-        away_fan, away_fan_reason = fan_confidence(a_st, a_ft, away_full)
-
-        # --- Media Hype ---
-        h_elo = h_ft.get("elo", 1500)
-        a_elo = a_ft.get("elo", 1500)
-
-        # Compute position for media hype
-        sorted_teams = sorted(standings.items(), key=lambda x: x[1].get("points", 0), reverse=True)
-        team_positions = {t: i + 1 for i, (t, _) in enumerate(sorted_teams)}
-        h_pos = team_positions.get(home_short, 10)
-        a_pos = team_positions.get(away_short, 10)
-
-        h_hype = (h_elo - 1500) / 30 + (10 - h_pos) * 2
-        a_hype = (a_elo - 1500) / 30 + (10 - a_pos) * 2
-        h_hype = round(max(-40, min(40, h_hype)), 1)
-        a_hype = round(max(-40, min(40, a_hype)), 1)
-        media_reason = f"{home_full} ({h_pos}th, Elo {h_elo:.0f}) vs {away_full} ({a_pos}th, Elo {a_elo:.0f})"
-
-        # --- Injury Impact (proxy from defensive record) ---
-        def injury_impact(st, team):
-            if not st:
-                return -10.0, f"No standings data for {team}"
-            played = st.get("played", 1) or 1
-            gc_per_game = st.get("ga", 0) / played
-            if gc_per_game >= 2.0:
-                return -55.0, f"Leaking goals ({gc_per_game:.1f}/game)"
-            elif gc_per_game >= 1.5:
-                return -35.0, f"Defensive concerns ({gc_per_game:.1f} GA/game)"
-            elif gc_per_game <= 0.6:
-                return -5.0, f"Solid defense ({gc_per_game:.1f} GA/game)"
-            elif gc_per_game <= 1.0:
-                return -15.0, f"Good defense ({gc_per_game:.1f} GA/game)"
-            else:
-                return -25.0, f"Average defense ({gc_per_game:.1f} GA/game)"
-
-        home_injury, home_injury_reason = injury_impact(h_st, home_full)
-        away_injury, away_injury_reason = injury_impact(a_st, away_full)
-
-        # --- Transfer Buzz ---
-        def transfer_buzz(ft):
-            ppg = ft.get("ppg", 1.3)
-            form_status = ft.get("form_status", "normal")
-            if form_status == "hot" and ppg >= 2.0:
-                return 35.0, "Squad gelling well, positive momentum"
-            elif form_status == "hot":
-                return 28.0, "Good squad chemistry"
-            elif form_status == "cold" and ppg <= 1.0:
-                return 5.0, "Squad struggling, possible unrest"
-            elif form_status == "cold":
-                return 10.0, "Mixed signals from squad"
-            return 18.0, "Stable squad situation"
-
-        home_transfer, home_transfer_reason = transfer_buzz(h_ft)
-        away_transfer, away_transfer_reason = transfer_buzz(a_ft)
-
-        # --- Derby Detection ---
-        derby_pressure = 0.0
-        derby_reason = "No significant rivalry"
-        for (team1, team2), name in EPL_RIVALRIES.items():
-            if (home_short in [team1, team2] or home_full in [team1, team2]) and \
-               (away_short in [team1, team2] or away_full in [team1, team2]):
-                derby_pressure = 15.0
-                derby_reason = f"{name} -- high-pressure derby"
-                break
-
-        # --- Composite Scores ---
-        # Manual composite (same as SentimentAnalyzer.calculate_composite_score)
-        home_composite = round(
-            home_fan * 0.35 + h_hype * 0.25 + home_injury * 0.20 +
-            home_transfer * 0.10 + derby_pressure * 0.10, 1
-        )
-        away_composite = round(
-            away_fan * 0.35 + a_hype * 0.25 + away_injury * 0.20 +
-            away_transfer * 0.10 + (-derby_pressure) * 0.10, 1
-        )
-
-        edge_diff = home_composite - away_composite
-        if edge_diff > 15:
-            sentiment_edge = "home"
-        elif edge_diff < -15:
-            sentiment_edge = "away"
-        else:
-            sentiment_edge = "neutral"
-
-        contrarian = abs(home_composite) > 60 or abs(away_composite) > 60
-
-        key_factors = []
-        if home_fan > 75:
-            key_factors.append("high_home_fan_confidence")
-        if away_fan > 75:
-            key_factors.append("high_away_fan_confidence")
-        if home_fan < 35:
-            key_factors.append("low_home_fan_confidence")
-        if away_fan < 35:
-            key_factors.append("low_away_fan_confidence")
-        if abs(h_hype) > 30:
-            key_factors.append("media_hype_home" if h_hype > 0 else "media_criticism_home")
-        if abs(a_hype) > 30:
-            key_factors.append("media_hype_away" if a_hype > 0 else "media_criticism_away")
-        if home_injury < -50:
-            key_factors.append("home_injury_crisis")
-        if away_injury < -50:
-            key_factors.append("away_injury_crisis")
-        if derby_pressure != 0:
-            key_factors.append("derby_pressure")
-
-        reasoning = f"""Sentiment Analysis for {match_key} [Data-Driven Analysis]:
-
-HOME ({home_full}):
-- Fan Confidence: {home_fan:.0f}/100 - {home_fan_reason}
-- Media Hype: {h_hype:+.0f} - {media_reason}
-- Injury Impact: {home_injury:.0f} - {home_injury_reason}
-- Transfer Buzz: {home_transfer:.0f} - {home_transfer_reason}
-- Composite Score: {home_composite:+.1f}
-
-AWAY ({away_full}):
-- Fan Confidence: {away_fan:.0f}/100 - {away_fan_reason}
-- Media Hype: {a_hype:+.0f}
-- Injury Impact: {away_injury:.0f} - {away_injury_reason}
-- Transfer Buzz: {away_transfer:.0f} - {away_transfer_reason}
-- Composite Score: {away_composite:+.1f}
-
-Derby Factor: {derby_reason}
-
-CONCLUSION: Sentiment edge favors {sentiment_edge.upper()}"""
-
-        entry = {
-            "match": match_key,
-            "date": match_date,
-            "home_team": home_full,
-            "away_team": away_full,
-            "home_fan_confidence": home_fan,
-            "away_fan_confidence": away_fan,
-            "media_hype_home": h_hype,
-            "media_hype_away": a_hype,
-            "home_injury_impact": home_injury,
-            "away_injury_impact": away_injury,
-            "home_transfer_buzz": home_transfer,
-            "away_transfer_buzz": away_transfer,
-            "derby_pressure": derby_pressure,
-            "home_composite": home_composite,
-            "away_composite": away_composite,
-            "sentiment_edge": sentiment_edge,
-            "key_factors": key_factors,
-            "contrarian_opportunity": contrarian,
-            "reasoning": reasoning.strip(),
-            "generated_at": now_utc().isoformat(),
-            "sources_used": ["Standings & Form", "Elo Ratings", "Premier League Data"],
-        }
-
-        results.append(entry)
-
-    log.info(f"Sentiment analysis: {len(results)} EPL matches")
     return results
 
 
@@ -1189,7 +916,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     print(f"\n  Found {len(predictions)} EPL matches to process\n")
 
     # 1. Bookmaker Analysis
-    print("  [1/9] Generating bookmaker analysis...")
+    print("  [1/10] Generating bookmaker analysis...")
     bk_results = generate_epl_bookmaker_analysis()
     if not dry_run:
         existing = load_json_safe(UPCOMING_DIR / "bookmaker_analysis.json")
@@ -1203,7 +930,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     print(f"         {len(bk_results)} matches analyzed")
 
     # 2. Cross-Market Signals
-    print("  [2/9] Generating cross-market signals...")
+    print("  [2/10] Generating cross-market signals...")
     cm_results = generate_epl_cross_market_signals()
     if not dry_run:
         existing = load_json_safe(UPCOMING_DIR / "cross_market_signals.json")
@@ -1216,7 +943,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     print(f"         {len(cm_results)} matches analyzed")
 
     # 3. Market Intelligence
-    print("  [3/9] Aggregating market intelligence...")
+    print("  [3/10] Aggregating market intelligence...")
     mi_results = generate_epl_market_intelligence(bk_results, cm_results)
     if not dry_run:
         existing = load_json_safe(UPCOMING_DIR / "market_intelligence.json")
@@ -1230,38 +957,8 @@ def generate_all_epl_supplementary(dry_run: bool = False):
         _save_json(UPCOMING_DIR / "market_intelligence.json", merged)
     print(f"         {len(mi_results)} matches aggregated")
 
-    # 4. Sentiment Analysis
-    print("  [4/9] Generating sentiment analysis...")
-    sentiment_results = generate_epl_sentiment()
-    if not dry_run:
-        existing = load_json_safe(UPCOMING_DIR / "sentiment_analysis.json")
-        # Sentiment is list-based, not dict-based
-        existing_list = existing.get("matches", [])
-        if isinstance(existing_list, dict):
-            existing_list = list(existing_list.values())
-        # Remove old EPL entries (keep Serie A)
-        epl_match_keys = {s["match"] for s in sentiment_results}
-        filtered = [s for s in existing_list if s.get("match") not in epl_match_keys]
-        filtered.extend(sentiment_results)
-
-        output = {
-            "generated_at": now_utc().isoformat(),
-            "matches": filtered,
-            "summary": {
-                "total_analyzed": len(filtered),
-                "home_edge": sum(1 for s in filtered if s.get("sentiment_edge") == "home"),
-                "away_edge": sum(1 for s in filtered if s.get("sentiment_edge") == "away"),
-                "neutral": sum(1 for s in filtered if s.get("sentiment_edge") == "neutral"),
-                "contrarian_opportunities": sum(1 for s in filtered if s.get("contrarian_opportunity")),
-            }
-        }
-        _save_json(UPCOMING_DIR / "sentiment_analysis.json", output)
-    home_edge = sum(1 for s in sentiment_results if s.get("sentiment_edge") == "home")
-    away_edge = sum(1 for s in sentiment_results if s.get("sentiment_edge") == "away")
-    print(f"         {len(sentiment_results)} matches (home edge: {home_edge}, away edge: {away_edge})")
-
     # 5. Weather
-    print("  [5/9] Fetching weather forecasts...")
+    print("  [4/10] Fetching weather forecasts...")
     weather_results = generate_epl_weather()
     if not dry_run and weather_results:
         existing = load_json_safe(UPCOMING_DIR / "weather.json")
@@ -1278,7 +975,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     print(f"         {len(weather_results)} venues fetched")
 
     # 6. Referees
-    print("  [6/9] Assigning referees...")
+    print("  [5/10] Assigning referees...")
     ref_results = generate_epl_referees()
     if not dry_run:
         existing = load_json_safe(UPCOMING_DIR / "referees.json")
@@ -1290,7 +987,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     print(f"         {len(ref_results)} assignments")
 
     # 7. Standings enrichment (add position)
-    print("  [7/9] Enriching standings with positions...")
+    print("  [6/10] Enriching standings with positions...")
     standings_enriched = enrich_epl_standings_with_position()
     if not dry_run and standings_enriched:
         # Re-read the full standings file and update
@@ -1316,14 +1013,14 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     # entirely under --dry-run, since the delegate writes.
     lineup_results: dict = {}
     if dry_run:
-        print("  [8/9] Lineup predictions skipped (dry run)")
+        print("  [7/10] Lineup predictions skipped (dry run)")
     else:
-        print("  [8/9] Generating lineup predictions...")
+        print("  [7/10] Generating lineup predictions...")
         lineup_results = generate_epl_lineup_predictions()
         print(f"         {len(lineup_results)} matches with predicted XIs")
 
     # 9. Injuries & suspension risk
-    print("  [9/11] Generating injury/suspension data...")
+    print("  [8/10] Generating injury/suspension data...")
     injury_results = generate_epl_injuries()
     if not dry_run and injury_results:
         _save_json(UPCOMING_DIR / "injuries_premier_league.json", {
@@ -1335,7 +1032,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
 
     # 10. H2H history
     h2h_count = 0
-    print("  [10/11] Generating H2H history...")
+    print("  [9/10] Generating H2H history...")
     if not dry_run:
         try:
             from scripts.prediction.h2h_generator import generate_h2h_for_upcoming
@@ -1347,7 +1044,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
 
     # 11. Team form
     form_count = 0
-    print("  [11/11] Generating team form data...")
+    print("  [10/10] Generating team form data...")
     if not dry_run:
         try:
             from scripts.prediction.current_form_calculator import calculate_all_forms
@@ -1377,7 +1074,6 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     print(f"\n  Bookmaker Analysis:     {len(bk_results)} matches")
     print(f"  Cross-Market Signals:   {len(cm_results)} matches")
     print(f"  Market Intelligence:    {len(mi_results)} matches")
-    print(f"  Sentiment Analysis:     {len(sentiment_results)} matches")
     print(f"  Weather Forecasts:      {len(weather_results)} venues")
     print(f"  Referee Assignments:    {len(ref_results)} matches")
     print(f"  Standings Positions:    {len(standings_enriched)} entries")

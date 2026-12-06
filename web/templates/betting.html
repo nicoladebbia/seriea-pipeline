@@ -1665,26 +1665,6 @@ function renderTabMarkets(m, mk) {
     html += `</div></details>`;
   }
 
-  // Sentiment
-  const sent = m.sentiment || {};
-  if (sent.home_fan_confidence || sent.away_fan_confidence) {
-    html += `<details style="margin-bottom:var(--space-4);margin-top:var(--space-4);"><summary style="font-size:12px;color:var(--text-tertiary);cursor:pointer;padding:4px 0;">Public Sentiment</summary>
-    <div class="vb-grid-2" style="margin-top:4px;">`;
-    for (const [team, conf] of [[m.home_team, sent.home_fan_confidence||0], [m.away_team, sent.away_fan_confidence||0]]) {
-      const confCol = conf > 65 ? 'var(--green)' : conf > 40 ? 'var(--amber)' : 'var(--red)';
-      html += `<div class="vb-inner-card">
-        <div style="font-size:10px;color:var(--text-tertiary);margin-bottom:4px;">${team}</div>
-        <div class="vb-flex" style="gap:var(--space-2);margin-bottom:4px;">
-          <span class="vb-mono" style="font-size:18px;font-weight:700;color:${confCol};">${conf.toFixed(0)}%</span>
-          <span style="font-size:10px;color:var(--text-tertiary);">fan confidence</span>
-        </div>
-        <div style="width:100%;background:var(--bg-primary);border-radius:3px;height:6px;"><div style="height:6px;border-radius:3px;width:${conf}%;background:${confCol};"></div></div>
-      </div>`;
-    }
-    html += `</div></details>`;
-  }
-
-
   return html || `<div style="font-size:13px;color:var(--text-tertiary);">No market data available</div>`;
 }
 

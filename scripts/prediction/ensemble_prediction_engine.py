@@ -74,13 +74,6 @@ try:
 except ImportError:
     MARKET_INTELLIGENCE_AVAILABLE = False
 
-try:
-    from features.sentiment_analysis import get_match_sentiment_features
-
-    SENTIMENT_AVAILABLE = True
-except ImportError:
-    SENTIMENT_AVAILABLE = False
-
 # Fixture-source primitives. Imported from match_timing (not re-exported via
 # predict_unified) so this stays available even if the try/except import block
 # below falls through to its fallback branch.
@@ -2322,8 +2315,6 @@ class EnsemblePredictor:
         # Track other Phase 4 feature availability
         if ENHANCED_MOMENTUM_AVAILABLE:
             self.phase4_features.append("enhanced_momentum")
-        if SENTIMENT_AVAILABLE:
-            self.phase4_features.append("sentiment")
 
         # O/U ML predictor (binary classifier for over/under markets)
         if self.ou_predictor.load_models():
@@ -2721,37 +2712,10 @@ class EnsemblePredictor:
             except Exception as e:
                 log.debug(f"Enhanced momentum failed: {e}")
 
-        # Phase 4: Add sentiment analysis
-        if SENTIMENT_AVAILABLE and "sentiment" in self.phase4_features:
-            try:
-                # Get league positions from form data
-                key = f"{home} vs {away}"
-                matchup = form_data.get("matchups", {}).get(key, {})
-                home_pos = matchup.get("home_form", {}).get("league_position", 10)
-                away_pos = matchup.get("away_form", {}).get("league_position", 10)
-
-                # Get recent results
-                home_results = matchup.get("home_form", {}).get("form_string", "")
-                away_results = matchup.get("away_form", {}).get("form_string", "")
-
-                sentiment = get_match_sentiment_features(
-                    home,
-                    away,
-                    home_position=home_pos,
-                    away_position=away_pos,
-                    home_results=list(home_results),
-                    away_results=list(away_results),
-                )
-                result["sentiment_analysis"] = {
-                    "home_motivation": round(sentiment.get("home_motivation_factor", 0.5), 3),
-                    "away_motivation": round(sentiment.get("away_motivation_factor", 0.5), 3),
-                    "sentiment_diff": round(sentiment.get("sentiment_diff", 0), 3),
-                    "home_pressure": round(sentiment.get("home_pressure_factor", 0.5), 3),
-                    "away_pressure": round(sentiment.get("away_pressure_factor", 0.5), 3),
-                }
-            except Exception as e:
-                log.debug(f"Sentiment analysis failed: {e}")
-
+        # A "sentiment_analysis" block stood here until 2026-12-05: motivation
+        # and pressure "factors" from typed tables over the league position
+        # and cached headlines nobody fetched. Every row on file carried the
+        # same 0.5 / 0.5 / 0.5 / 0.5 / 0.0 and no page drew it.
         return result
 
     # Mapping from The Odds API bookmaker names → football-data.co.uk column prefixes.
@@ -3993,16 +3957,6 @@ def print_ensemble_predictions(output: Dict):
             print(
                 f"    Home: Big win recency {momentum.get('home_big_win_recency', 0):.2f} | "
                 f"Away: {momentum.get('away_big_win_recency', 0):.2f}"
-            )
-
-        # Phase 4: Sentiment
-        sentiment = pred.get("sentiment_analysis", {})
-        if sentiment:
-            print(f"\n  Sentiment/Motivation:")
-            print(
-                f"    Home: {sentiment.get('home_motivation', 0.5):.2f} | "
-                f"Away: {sentiment.get('away_motivation', 0.5):.2f} | "
-                f"Diff: {sentiment.get('sentiment_diff', 0):+.3f}"
             )
 
 

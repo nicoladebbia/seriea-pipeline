@@ -17,7 +17,6 @@ from config.settings import DATA_DIR
 PIPELINE_MODULES = [
     "config.settings",
     "scripts.data.odds_fetcher",
-    "scripts.prediction.sentiment_analyzer",
     "scripts.models.over_under_model",
     "scripts.models.handicap_model",
     "scripts.models.cards_model",

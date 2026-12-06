@@ -268,13 +268,6 @@ def _tool_get_match_prediction(args: dict) -> str:
             for b in match_bets
         ]
 
-    # Inject sentiment narrative
-    sa = load_json_safe(UPCOMING_DIR / "sentiment_analysis.json")
-    for m in sa.get("matches", []):
-        if m.get("home_team") == h_canon and m.get("away_team") == a_canon:
-            result["sentiment"] = m.get("analysis", m.get("summary", ""))
-            break
-
     # Inject goal predictions (detailed)
     goals = load_json_safe(UPCOMING_DIR / "goal_predictions.json")
     match_str = f"{h_canon} vs {a_canon}"
@@ -3113,7 +3106,7 @@ TOOL_HANDLERS = {
 TOOL_DEFINITIONS = [
     {
         "name": "get_match_prediction",
-        "description": "Get the full prediction for a specific match including probabilities, value bets, player analysis narrative, and sentiment. Use this when asked about a specific match.",
+        "description": "Get the full prediction for a specific match: the 1X2 probabilities, the goal model's numbers and the engine's bets on it. Use this when asked about a specific match.",
         "input_schema": {
             "type": "object",
             "properties": {

@@ -66,10 +66,9 @@ web = ["flask-compress>=1.26"]
 # end up in one process — install it only to train the deep model.
 deep = ["torch>=2.15"]
 # LLM SDKs, each imported inside the function that needs it or behind a try/except:
-# Telegram free text + web advisor (anthropic), sentiment (google-genai, groq; off unless
-# RUN_SENTIMENT=1), bet reasoning (openai). anthropic and openai are not in the reference
-# venv, so they carry no tested lower bound.
-ai = ["anthropic", "google-genai>=3.7", "groq>=1.7", "openai"]
+# Telegram free text + web advisor (anthropic), bet reasoning (openai). Neither is in the
+# reference venv, so they carry no tested lower bound.
+ai = ["anthropic", "openai"]
 # Browser-driven scrapers, each imported inside the function that needs it: Understat
 # (selenium), FBref (botasaurus), Sofascore ingest (sofascore-wrapper, pulls playwright).
 # Not in the reference venv: the bounds are the previous declaration, untested here.
@@ -244,7 +243,7 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = [
     "torch.*", "selenium.*", "botasaurus.*", "undetected_chromedriver.*",
-    "google.*", "groq.*", "openai.*", "apscheduler.*", "shap.*",
+    "openai.*", "apscheduler.*", "shap.*",
 ]
 ignore_missing_imports = true
 follow_imports = "skip"
@@ -321,7 +320,6 @@ module = [
     "features.match_patterns",
     "features.player_xg_model",
     "features.referee",
-    "features.sentiment_analysis",
     "features.transfer_impact_analysis",
     "features.venue",
     # ml: 11 modules, 110 errors
@@ -464,7 +462,6 @@ module = [
     "scripts.prediction.h2h_generator",
     "scripts.prediction.match_stats_predictor",
     "scripts.prediction.predict_league",
-    "scripts.prediction.sentiment_analyzer",
     "scripts.prediction.settle_shadow_log",
     "scripts.prediction.weather_integration",
     "scripts.utils.alert_system",

@@ -511,8 +511,8 @@
     </div>
   </div>
 
-  <!-- 7. Cross-Market -->
-  <div class="pd-grid" style="grid-template-columns:1fr">
+  <!-- 7. Cross-Market + Conditions -->
+  <div class="pd-grid">
     <div class="pd-card" id="sec-cross-market">
       <div class="pd-card__header">
         <span class="pd-card__title">
@@ -522,10 +522,6 @@
       </div>
       <div class="pd-card__body" id="body-cross-market"></div>
     </div>
-  </div>
-
-  <!-- 8. Conditions + Sentiment -->
-  <div class="pd-grid">
     <div class="pd-card" id="sec-conditions">
       <div class="pd-card__header">
         <span class="pd-card__title">
@@ -534,15 +530,6 @@
         </span>
       </div>
       <div class="pd-card__body" id="body-conditions"></div>
-    </div>
-    <div class="pd-card" id="sec-sentiment">
-      <div class="pd-card__header">
-        <span class="pd-card__title">
-          <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z"/></svg>
-          Sentiment
-        </span>
-      </div>
-      <div class="pd-card__body" id="body-sentiment"></div>
     </div>
   </div>
 
@@ -1371,57 +1358,6 @@ function renderConditions(m) {
 
 
 // ═══════════════════════════════════════════════════════════════
-// RENDER: Sentiment
-// ═══════════════════════════════════════════════════════════════
-function renderSentiment(m) {
-  const sent = m.sentiment||{};
-  if (!sent.home_fan_confidence && !sent.away_fan_confidence) return '<div class="text-small text-tertiary">No sentiment data</div>';
-
-  let html = '<div class="dp-mini-grid">';
-
-  // Fan confidence bars
-  html += `<div class="dp-mini-stat"><span class="text-label">${sanitizeHTML(m.home_team)} Fan Confidence</span><div class="flex items-center gap-2 mt-1"><div class="progress flex-1"><div class="progress__fill progress__fill--green" style="width:${sent.home_fan_confidence||0}%"></div></div><span class="text-mono" style="font-size:12px">${sent.home_fan_confidence||0}%</span></div></div>`;
-  html += `<div class="dp-mini-stat"><span class="text-label">${sanitizeHTML(m.away_team)} Fan Confidence</span><div class="flex items-center gap-2 mt-1"><div class="progress flex-1"><div class="progress__fill progress__fill--red" style="width:${sent.away_fan_confidence||0}%"></div></div><span class="text-mono" style="font-size:12px">${sent.away_fan_confidence||0}%</span></div></div>`;
-  html += '</div>';
-
-  // Sentiment edge + contrarian + media hype
-  html += '<div class="dp-intel-grid" style="margin-top:var(--space-3)">';
-  if (sent.sentiment_edge) {
-    const edgeCol = sent.sentiment_edge.toLowerCase().includes('home') ? 'text-green' : sent.sentiment_edge.toLowerCase().includes('away') ? 'text-red' : 'text-tertiary';
-    html += `<div class="dp-intel-item"><span class="text-label">Sentiment Edge</span><span class="text-small mt-1 ${edgeCol} font-semibold">${sanitizeHTML(sent.sentiment_edge)}</span></div>`;
-  }
-  if (sent.contrarian_opportunity) {
-    html += `<div class="dp-intel-item"><span class="text-label">Contrarian</span><span class="text-small mt-1"><span class="badge badge--amber">OPPORTUNITY</span></span></div>`;
-  }
-  if (sent.media_hype_home != null || sent.media_hype_away != null) {
-    html += `<div class="dp-intel-item"><span class="text-label">Media Hype</span><span class="text-small mt-1 text-mono">${m.home_team}: ${sent.media_hype_home != null ? (sent.media_hype_home > 0 ? '+' : '') + sent.media_hype_home : '-'} | ${m.away_team}: ${sent.media_hype_away != null ? (sent.media_hype_away > 0 ? '+' : '') + sent.media_hype_away : '-'}</span></div>`;
-  }
-  if (sent.derby_pressure && sent.derby_pressure > 0) {
-    html += `<div class="dp-intel-item"><span class="text-label">Derby Pressure</span><span class="text-small mt-1 text-amber font-semibold">${sent.derby_pressure}</span></div>`;
-  }
-  html += '</div>';
-
-  // Reasoning text
-  if (sent.reasoning) {
-    // Show only the CONCLUSION line if present, otherwise truncate
-    const lines = sent.reasoning.split('\n').filter(l => l.trim());
-    const conclusion = lines.find(l => l.includes('CONCLUSION'));
-    const display = conclusion || lines[lines.length - 1] || '';
-    html += `<div style="margin-top:var(--space-3);padding:var(--space-3);background:var(--bg-tertiary);border-radius:var(--radius-sm);font-size:11px;color:var(--text-secondary);line-height:1.5;font-style:italic">${sanitizeHTML(display)}</div>`;
-  }
-
-  // Data sources
-  if (sent.sources_used) {
-    html += `<div class="text-small text-tertiary mt-2">Sources: ${sanitizeHTML(String(sent.sources_used))}</div>`;
-  } else {
-    html += `<div class="text-small text-tertiary mt-2">Based on: form analysis, league standings, injury reports, Elo ratings</div>`;
-  }
-
-  return html;
-}
-
-
-// ═══════════════════════════════════════════════════════════════
 // RENDER: Betting Recommendation
 // ═══════════════════════════════════════════════════════════════
 function renderBetting(m) {
@@ -1999,7 +1935,6 @@ async function loadMatchDetail() {
     document.getElementById('body-factors').innerHTML = renderFactors(match);
     document.getElementById('body-cross-market').innerHTML = renderCrossMarket(match);
     document.getElementById('body-conditions').innerHTML = renderConditions(match);
-    document.getElementById('body-sentiment').innerHTML = renderSentiment(match);
     document.getElementById('body-betting').innerHTML = renderBetting(match);
 
     // Try to load live data

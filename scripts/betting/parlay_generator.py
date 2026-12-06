@@ -387,7 +387,6 @@ _INPUT_FILES_FOR_HASH = [
     "upcoming/odds_full.json",
     "upcoming/extended_markets.json",
     "upcoming/bookmaker_analysis.json",
-    "upcoming/sentiment_analysis.json",
 ]
 
 
@@ -1451,7 +1450,7 @@ def _copula_joint_probability(legs):
 # Engine 4: Multi-Signal Leg Quality Scoring
 # ---------------------------------------------------------------------------
 
-def _compute_leg_quality(leg, sentiment_data=None):
+def _compute_leg_quality(leg):
     """Compute quality score (0-100) for a leg."""
     scores = {}
 
@@ -1505,40 +1504,6 @@ def _compute_leg_quality(leg, sentiment_data=None):
     else:
         scores["prob_bonus"] = 0
 
-    # 9. Sentiment & injury adjustment (Step 7)
-    sentiment_adj = 0
-    if sentiment_data:
-        mk = _normalize_match(leg.get("match", ""))
-        sent = sentiment_data.get(mk, {})
-        if sent:
-            sel_upper = leg.get("selection", "").upper()
-            # Determine which side we're betting on
-            betting_home = any(x in sel_upper for x in ("HOME", "1X", "OVER"))
-            betting_away = any(x in sel_upper for x in ("AWAY", "X2"))
-
-            # Injury impact: negative = team hurt by injuries
-            if betting_home:
-                injury = sent.get("home_injury_impact", 0)
-                composite = sent.get("home_composite", 0)
-            elif betting_away:
-                injury = sent.get("away_injury_impact", 0)
-                composite = sent.get("away_composite", 0)
-            else:
-                injury = 0
-                composite = 0
-
-            # Strong injuries against our pick: penalty
-            if injury < -40:
-                sentiment_adj -= 10
-            elif injury < -20:
-                sentiment_adj -= 5
-
-            # Strong positive sentiment for our pick: bonus
-            if composite > 30:
-                sentiment_adj += 5
-            elif composite > 15:
-                sentiment_adj += 3
-
     # Weighted composite (prob_bonus gets 15%, taken from value_edge 25%→15% and confidence 20%→15%)
     quality = (
         scores["value_edge"] * 0.15 +
@@ -1550,10 +1515,9 @@ def _compute_leg_quality(leg, sentiment_data=None):
         scores["prob_bonus"] * 0.15 +
         scores["momentum"] * 0.05
     )
-    quality = max(0, min(100, quality + sentiment_adj))
+    quality = max(0, min(100, quality))
 
     leg["quality_score"] = round(quality, 1)
-    leg["sentiment_adj"] = sentiment_adj
     leg["quality_breakdown"] = {k: round(v, 1) for k, v in scores.items()}
     return quality
 
@@ -2854,20 +2818,10 @@ def generate_parlay_report(bankroll=None):
         _save_input_hash()
         return report
 
-    # Step 7: Load sentiment data for quality scoring
-    sentiment_data = {}
-    sent_raw = load_json_safe(UPCOMING_DIR / "sentiment_analysis.json")
-    sent_matches = sent_raw.get("matches", [])
-    if isinstance(sent_matches, list):
-        for s in sent_matches:
-            mk = _normalize_match(s.get("match", ""))
-            if mk:
-                sentiment_data[mk] = s
-
-    # Engine 4: Score all legs (with sentiment integration)
-    print("  [Engine 4] Computing leg quality scores (with sentiment)...")
+    # Engine 4: Score all legs
+    print("  [Engine 4] Computing leg quality scores...")
     for leg in legs:
-        _compute_leg_quality(leg, sentiment_data=sentiment_data)
+        _compute_leg_quality(leg)
     qualified = [l for l in legs if l.get("quality_score", 0) >= MIN_LEG_QUALITY]
     print(f"  {len(qualified)}/{len(legs)} legs passed quality threshold (>={MIN_LEG_QUALITY})")
 

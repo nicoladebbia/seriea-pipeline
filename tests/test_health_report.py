@@ -252,43 +252,38 @@ def test_no_archive_is_nothing_to_grade_and_the_table_is_never_opened(tmp_path, 
     assert out["status"] == "OK" and out["detail"] == "no prediction archived yet"
 
 
-# --- the monitor does not open a switched-off feature to ask how much of it was used ------------
+# --- no web "sentiment" waits behind a switch ----------------------------------------------------
 
 
-def test_api_usage_is_not_looked_at_while_sentiment_is_off(monkeypatch):
-    """Only sentiment spends the web-search limits. With RUN_SENTIMENT unset
-    the monitor imported its module anyway, and the import logged "No web
-    search API key set ... sentiment will use fallback data" on every
-    30-minute cycle, about a feature that cannot run."""
-    import sys
-    import types
+def test_no_sentiment_waits_behind_a_switch():
+    """Two modules (1,780 lines): Gemini / Groq web searches per match scored
+    into "fan confidence", "media hype" and a "sentiment edge", and a table of
+    motivation / pressure "factors". $73 a month until May, then off behind
+    RUN_SENTIMENT; never measured against a result. While off, every
+    prediction still carried a `sentiment_analysis` block of 0.5 / 0.5 / 0.5 /
+    0.5 / 0.0, the prediction page drew an empty Sentiment card, the monitor
+    kept two key probes for it, and setting the variable would have moved a
+    parlay leg's score by typed points."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    assert not (root / "features" / "sentiment_analysis.py").exists()
+    assert not (root / "scripts" / "prediction" / "sentiment_analyzer.py").exists()
 
     from scripts.pipeline import monitor
+    assert not hasattr(monitor, "check_groq_api_key") and not hasattr(monitor, "check_gemini_api_key")
+    assert not hasattr(monitor, "check_api_usage")
 
-    class Tracker:
-        def __init__(self, status: dict):
-            self.status = status
-            self.asked = 0
+    for rel in ("scripts/pipeline/run_full_pipeline.py", "scripts/pipeline/monitor.py",
+                "scripts/betting/parlay_generator.py", "scripts/prediction/ensemble_prediction_engine.py",
+                "web/app.py", "web/advisor.py"):
+        src = (root / rel).read_text()
+        assert "RUN_SENTIMENT" not in src.replace("behind RUN_SENTIMENT for seven months", ""), rel
+        assert "sentiment_analysis.json" not in src, rel
+        names = {node.id for node in ast.walk(ast.parse(src)) if isinstance(node, ast.Name)}
+        assert not {n for n in names if "sentiment" in n.lower()}, rel
 
-        def get_status(self) -> dict:
-            self.asked += 1
-            return self.status
-
-    tracker = Tracker({
-        "gemini": {"used": 4400, "limit": 4500, "pct_used": 97.8, "remaining": 100, "period": "monthly"},
-        "groq": {"used": 21, "limit": 25, "pct_used": 84.0, "remaining": 4, "period": "daily"},
-    })
-    stub = types.ModuleType("scripts.prediction.sentiment_analyzer")
-    stub._usage_tracker = tracker  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "scripts.prediction.sentiment_analyzer", stub)
-
-    monkeypatch.delenv("RUN_SENTIMENT", raising=False)
-    assert monitor.check_api_usage() == ({}, []) and tracker.asked == 0
-
-    monkeypatch.setenv("RUN_SENTIMENT", "1")
-    usage, issues = monitor.check_api_usage()
-    assert tracker.asked == 1 and set(usage) == {"gemini", "groq"}
-    assert [level for level, _ in issues] == ["CRITICAL", "WARNING"]
-    assert "gemini monthly limit EXHAUSTED: 4400/4500" in issues[0][1]
-    assert "groq daily usage high: 21/25" in issues[1][1]
+    for page in ("prediction_detail.html", "betting.html"):
+        assert "sentiment" not in (root / "web" / "templates" / page).read_text().lower(), page
 

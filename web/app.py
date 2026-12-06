@@ -3345,7 +3345,6 @@ def api_dashboard():
     bookmaker_raw = _load_json(UPCOMING_DIR / "bookmaker_analysis.json")
     cross_market = _load_json(UPCOMING_DIR / "cross_market_signals.json")
     odds_movement = _load_json(UPCOMING_DIR / "odds_movement.json")
-    sentiment_raw = _load_json(UPCOMING_DIR / "sentiment_analysis.json")
     weather_raw = _load_json(UPCOMING_DIR / "weather.json")
     referees_raw = _load_json(UPCOMING_DIR / "referees.json")
     lineups_raw = _load_json(UPCOMING_DIR / "confirmed_lineups.json")
@@ -3427,9 +3426,6 @@ def api_dashboard():
     lineup_matches = lineups_raw.get("matches", {}) if isinstance(lineups_raw, dict) else {}
     lineup_pred_matches = lineup_preds_raw.get("matches", {}) if isinstance(lineup_preds_raw, dict) else {}
     epl_injury_matches = epl_injuries_raw.get("matches", {}) if isinstance(epl_injuries_raw, dict) else {}
-
-    sentiment_list = sentiment_raw.get("matches", []) if isinstance(sentiment_raw, dict) else sentiment_raw if isinstance(sentiment_raw, list) else []
-    sentiment_by_match = _index_list_by_match(sentiment_list)
 
     # referees.json is a flat dict: {"Team vs Team": "Referee Name"}
     referees_map = referees_raw if isinstance(referees_raw, dict) else {}
@@ -3516,9 +3512,6 @@ def api_dashboard():
             # Injuries — use prediction-embedded data, or EPL injury file as fallback
             "injury_adjustments": pred.get("injury_adjustments") or epl_injury_matches.get(match_key, {}),
 
-            # Sentiment (prediction engine)
-            "sentiment_analysis": pred.get("sentiment_analysis", {}),
-
             # Market implied
             "market_implied": pred.get("market_implied", {}),
 
@@ -3540,11 +3533,6 @@ def api_dashboard():
 
             # Cross-market signals
             "cross_market": cross_matches.get(match_key, {}),
-
-            # Sentiment
-            "sentiment": sentiment_by_match.get(match_key, {}),
-
-            # Player analysis
 
             # Weather
             "weather": weather_matches.get(match_key, {}),
@@ -3842,7 +3830,6 @@ def api_betting():
     extended_raw = _load_json(UPCOMING_DIR / "extended_markets.json")
 
     # Step 2: additional data sources
-    sentiment_raw = _load_json(UPCOMING_DIR / "sentiment_analysis.json")
     odds_movement_raw = _load_json(UPCOMING_DIR / "odds_movement.json")
     bookmaker_raw = _load_json(UPCOMING_DIR / "bookmaker_analysis.json")
     market_intel_raw = _load_json(UPCOMING_DIR / "market_intelligence.json")
@@ -3870,9 +3857,6 @@ def api_betting():
     standings = standings_raw.get("standings", {}) if isinstance(standings_raw, dict) else {}
     h2h_map = h2h_raw.get("h2h", {}) if isinstance(h2h_raw, dict) else {}
     ext_matches = extended_raw.get("matches", {}) if isinstance(extended_raw, dict) else {}
-
-    sentiment_list = sentiment_raw.get("matches", []) if isinstance(sentiment_raw, dict) else []
-    sentiment_by_match = _index_list_by_match(sentiment_list)
 
     odds_move_matches = odds_movement_raw.get("matches", {}) if isinstance(odds_movement_raw, dict) else {}
     book_matches = bookmaker_raw.get("matches", {}) if isinstance(bookmaker_raw, dict) else {}
@@ -4119,9 +4103,6 @@ def api_betting():
 
             # Extended markets
             "extended_markets": ext_matches.get(match_key, {}),
-
-            # Sentiment
-            "sentiment": sentiment_by_match.get(match_key, {}),
 
             # Weather
             "weather": weather_matches.get(match_key, {}),

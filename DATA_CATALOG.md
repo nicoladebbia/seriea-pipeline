@@ -4892,7 +4892,7 @@ Fields (41):
 | 33 | `probabilities` | dict | 100.0% | {'home': 0.743, 'draw': 0.146, 'away': 0.111} |
 | 34 | `referee` | str | 100.0% | Daniele Doveri |
 | 35 | `referee_bias` | str | 100.0% | away_favoring |
-| 36 | `sentiment_analysis` | dict | 100.0% | {'home_motivation': 0.5, 'away_motivation': 0 |
+| 36 | ~~`sentiment_analysis`~~ | dict | removed 2026-12-05 | the same 0.5 / 0.5 / 0.5 / 0.5 / 0.0 on every row; deleted with the sentiment modules |
 | 37 | ~~`situational_context`~~ | dict | removed 2026-12-05 | fed a table that moved the edge bar by situation; deleted with it |
 | 38 | `strategy` | str | 100.0% | default |
 | 39 | `time` | str | 100.0% | 14:45 |

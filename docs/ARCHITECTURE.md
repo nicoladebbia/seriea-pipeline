@@ -33,7 +33,6 @@ FBref HTML ──> Parser ──> Parquet Tables ──> Feature Build (36 steps
 
  Odds API ──────────────┐
  API-Football (lineups) ─┤
- Perplexity (sentiment) ─┤
  OpenAI (reasoning) ─────┤
                          ▼
               ┌─────────────────────┐
@@ -257,7 +256,6 @@ data/
 | API-Football | Confirmed lineups | `APIFOOTBALL_KEY` | 100 req/day (free) |
 | Football-Data.org | Squad rosters | `FOOTBALLDATA_KEY` | 10 req/min (free) |
 | Open-Meteo | Weather data | None | Unlimited |
-| Perplexity | Sentiment analysis | `PERPLEXITY_API_KEY` | Per-key |
 | OpenAI | AI reasoning | `OPENAI_API_KEY` | Per-key |
 | FBref | Match reports | None (scraping) | 12s delay enforced |
 | Worldfootball.net | Referee data | None (scraping) | Rate limited |

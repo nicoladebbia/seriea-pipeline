@@ -8,11 +8,9 @@ instead of after 16 days.
 Checks:
   1. All existing health_check checks (data freshness, models, betting, system)
   2. Odds API key alive? (GET /v4/sports/ — costs 0 requests)
-  3. Gemini + Groq API keys alive? (minimal ping requests)
-  3. Perplexity API key alive? (tiny chat completion)
-  4. Last successful pipeline run age (from pipeline_state.json)
-  5. Last successful odds fetch age (from api_usage.json)
-  6. Pending bets past match time (placed_bets.json entries > 3h old)
+  3. Last successful pipeline run age (from pipeline_state.json)
+  4. Last successful odds fetch age (from api_usage.json)
+  5. Pending bets past match time (placed_bets.json entries > 3h old)
 
 Outputs:
   - data/monitoring/health_status.json  (always written)
@@ -161,88 +159,6 @@ def check_odds_api_key() -> Dict:
         return {"status": "WARNING", "detail": f"HTTP {e.code}: {e.reason}"}
     except Exception as e:
         return {"status": "WARNING", "detail": f"Connection failed: {e}"}
-
-
-def check_gemini_api_key() -> Dict:
-    """Validate the Google Gemini API key with a minimal request."""
-    key = _load_env_key("GOOGLE_GEMINI_KEY")
-    if not key:
-        # optional and unset is a state, not something to act on every 30 minutes
-        return {"status": "OK", "detail": "GOOGLE_GEMINI_KEY not set (optional: AI match reasoning is off)"}
-
-    try:
-        from google import genai
-        client = genai.Client(api_key=key)
-        from google.genai import types as genai_types
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents="Say OK.",
-            config=genai_types.GenerateContentConfig(
-                max_output_tokens=10,
-                thinking_config=genai_types.ThinkingConfig(thinking_budget=0),
-            ),
-        )
-        if response.text is not None:
-            return {"status": "OK", "detail": "Gemini key valid"}
-        return {"status": "WARNING", "detail": "Gemini returned empty response"}
-    except Exception as e:
-        err = str(e)
-        if "401" in err or "403" in err or "INVALID" in err.upper() or "API_KEY" in err.upper():
-            return {"status": "CRITICAL", "detail": f"Gemini key INVALID: {err[:80]}"}
-        if "429" in err:
-            return {"status": "OK", "detail": "Gemini key valid (rate limited)"}
-        # Google-side availability, not our key. A 503 UNAVAILABLE / "model is
-        # overloaded" means Google authenticated us and then declined to serve --
-        # exactly as much proof the key works as a 429. Reporting it as WARNING
-        # pinned a permanent yellow banner on /analytics for a condition nobody
-        # here can act on, which is the failure mode the weekly-refresh fix
-        # (efac03d) named: a step that cannot succeed must be a watch, not a gate.
-        upper = err.upper()
-        if any(code in err for code in ("500", "502", "503", "504")) or \
-                "UNAVAILABLE" in upper or "OVERLOADED" in upper:
-            return {"status": "OK", "detail": f"Gemini key valid (service busy: {err[:60]})"}
-        return {"status": "WARNING", "detail": f"Gemini check failed: {err[:80]}"}
-
-
-def _sentiment_enabled() -> bool:
-    return os.environ.get("RUN_SENTIMENT", "").lower() in ("1", "true", "yes")
-
-
-def check_groq_api_key() -> Dict:
-    """Validate the Groq API key with a minimal request.
-
-    Gated on RUN_SENTIMENT: sentiment has been default-OFF since 2026-05-06
-    and nothing else calls Groq, so a key problem for a disabled feature must
-    not page — it was the channel's only CRITICAL on go-live morning, over a
-    feature that cannot run. Flipping RUN_SENTIMENT=1 re-arms the probe.
-    """
-    if not _sentiment_enabled():
-        return {"status": "OK",
-                "detail": "sentiment disabled (RUN_SENTIMENT unset) — key not probed"}
-    key = _load_env_key("GROQ_API_KEY")
-    if not key:
-        return {"status": "WARNING", "detail": "GROQ_API_KEY not set (optional)"}
-
-    try:
-        from groq import Groq
-        client = Groq(api_key=key)
-        # List models rather than completing against a named one. The old probe
-        # hardcoded llama-3.3-70b-versatile, which Groq decommissioned — the
-        # check then reported a 404 every 30 minutes about a PERFECTLY VALID
-        # key, because it was asking a question that rots. A key is valid if the
-        # provider will talk to it; that is what this asks. It also costs no
-        # tokens, which matters for a check on a 30-minute timer.
-        models = getattr(client.models.list(), "data", None) or []
-        if models:
-            return {"status": "OK", "detail": f"Groq key valid ({len(models)} models)"}
-        return {"status": "WARNING", "detail": "Groq key valid but no models listed"}
-    except Exception as e:
-        err = str(e)
-        if "401" in err or "403" in err:
-            return {"status": "CRITICAL", "detail": f"Groq key INVALID: {err[:80]}"}
-        if "429" in err:
-            return {"status": "OK", "detail": "Groq key valid (rate limited)"}
-        return {"status": "WARNING", "detail": f"Groq check failed: {err[:80]}"}
 
 
 def check_pipeline_staleness() -> Dict:
@@ -583,40 +499,6 @@ def send_macos_notification(title: str, message: str):
 
 # ─── Main monitor ───
 
-def check_api_usage() -> tuple[Dict, list]:
-    """Web-search API usage against its limits, and the issues it raises.
-
-    Only sentiment spends these limits, and sentiment is off unless
-    RUN_SENTIMENT is set (the gate of the Groq key probe). While it is off the
-    tracker is not opened: importing its module with no key logged a WARNING
-    about a feature that cannot run, on every 30-minute cycle.
-    """
-    if not _sentiment_enabled():
-        log.info("  API usage: not checked, sentiment disabled (RUN_SENTIMENT unset)")
-        return {}, []
-    issues: list = []
-    try:
-        from scripts.prediction.sentiment_analyzer import _usage_tracker
-        usage = _usage_tracker.get_status()
-    except Exception as e:
-        log.debug(f"API usage check skipped: {e}")
-        return {}, []
-    for provider, info in usage.items():
-        pct = info.get("pct_used", 0)
-        remaining = info.get("remaining", 0)
-        period = info.get("period", "?")
-        if pct >= 95:
-            issues.append(("CRITICAL",
-                f"[api_usage] {provider} {period} limit EXHAUSTED: "
-                f"{info['used']}/{info['limit']} ({pct}%) — sentiment will use fallback"))
-        elif pct >= 80:
-            issues.append(("WARNING",
-                f"[api_usage] {provider} {period} usage high: "
-                f"{info['used']}/{info['limit']} ({pct}%), {remaining} remaining"))
-        log.info(f"  {provider}: {info['used']}/{info['limit']} {period} ({pct}% used)")
-    return usage, issues
-
-
 def run_monitor() -> Dict:
     """Run all monitoring checks and return unified result."""
     log.info("=" * 50)
@@ -664,32 +546,6 @@ def run_monitor() -> Dict:
     elif odds_api["status"] == "WARNING":
         result["issues"].append(("WARNING", f"[odds_api] {odds_api['detail']}"))
     log.info(f"  Odds API: {odds_api['status']} — {odds_api['detail']}")
-
-    # 3. Web Search API keys (Gemini primary, Groq fallback)
-    log.info("Checking Gemini API key...")
-    gemini = check_gemini_api_key()
-    result["checks"]["gemini_api_key"] = gemini
-    if gemini["status"] == "CRITICAL":
-        result["issues"].append(("CRITICAL", f"[gemini] {gemini['detail']}"))
-    elif gemini["status"] == "WARNING":
-        result["issues"].append(("WARNING", f"[gemini] {gemini['detail']}"))
-    log.info(f"  Gemini: {gemini['status']} — {gemini['detail']}")
-
-    log.info("Checking Groq API key...")
-    groq_check = check_groq_api_key()
-    result["checks"]["groq_api_key"] = groq_check
-    if groq_check["status"] == "CRITICAL":
-        result["issues"].append(("CRITICAL", f"[groq] {groq_check['detail']}"))
-    elif groq_check["status"] == "WARNING":
-        result["issues"].append(("WARNING", f"[groq] {groq_check['detail']}"))
-    log.info(f"  Groq: {groq_check['status']} — {groq_check['detail']}")
-
-    # 3b. API usage limits (sentiment only; not looked at while it is off)
-    log.info("Checking API usage limits...")
-    usage, usage_issues = check_api_usage()
-    if usage:
-        result["checks"]["api_usage"] = usage
-    result["issues"].extend(usage_issues)
 
     # 4. Pipeline staleness
     log.info("Checking pipeline staleness...")
@@ -833,7 +689,7 @@ def print_monitor_result(result: Dict):
 
     for name, check in result["checks"].items():
         if "status" not in check:
-            continue  # a raw table (api_usage: one row per provider), not a check: its issues are listed below
+            continue  # a raw table, not a check
         check_status = check.get("status", "?")
         detail = check.get("detail", "")
         check_icon = {"OK": "[OK]", "HEALTHY": "[OK]", "WARNING": "[!!]", "CRITICAL": "[XX]"}.get(

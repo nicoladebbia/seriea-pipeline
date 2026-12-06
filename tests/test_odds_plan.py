@@ -1632,8 +1632,6 @@ def test_no_key_is_a_warning_that_states_its_consequence_and_a_refused_key_is_cr
     no_key = monitor.check_odds_api_key()
     assert no_key["status"] == "WARNING" and no_key["keyless"] is True
     assert "PAPER" in no_key["detail"] and "no market can earn real stakes" in no_key["detail"]
-    # an optional key that is not set is not an issue at all
-    assert monitor.check_gemini_api_key()["status"] == "OK"
 
     def refused(req, timeout=10):
         raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)   # type: ignore[arg-type]

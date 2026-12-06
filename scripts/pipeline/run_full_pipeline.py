@@ -18,7 +18,6 @@ Pipeline Steps:
 12. Generate current standings
 13. Generate H2H records
 14. Extended markets (double chance, team totals, exact score, etc.)
-16. Sentiment analysis (Perplexity AI)
 19. Over/Under model
 20. Handicap model
 21. Cards model
@@ -601,26 +600,6 @@ def _refresh_lineup_predictions(summary: dict) -> None:
         log.warning("Lineup predictions failed: %s: %s", type(e).__name__, e)
 
 
-def _run_supplementary_analysis(summary: dict):
-    """Sentiment, when it is switched on: a local computation."""
-
-    # Sentiment analysis — DISABLED 2026-05-06 unless RUN_SENTIMENT=1.
-    # See cost audit comment at Step 16 ($73/mo Groq compound-beta).
-    if os.environ.get("RUN_SENTIMENT") == "1":
-        print(f"    Sentiment...")
-        try:
-            from scripts.prediction.sentiment_analyzer import analyze_all_upcoming_matches as analyze_sentiment
-            results = analyze_sentiment()
-            if results:
-                print(f"      {len(results)} matches")
-                summary["sentiment_updated"] = True
-        except Exception as e:
-            print(f"      Sentiment warning: {e}")
-            log.debug(f"Incremental sentiment: {e}")
-    else:
-        print(f"    Sentiment SKIPPED (RUN_SENTIMENT≠1)")
-
-
 def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     """Run an incremental pipeline refresh.
 
@@ -634,7 +613,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     5. Archive predictions, update pipeline state
 
     Market analysis (bookmaker, cross-market, intelligence) and supplementary
-    data (lineups, sentiment when switched on) are LOCAL computations on
+    data (lineups) are LOCAL computations on
     already-fetched data — zero additional API credits.
 
     Returns a summary dict suitable for the web UI.
@@ -845,17 +824,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     else:
         print(f"\n[3/6] Market analysis is fresh, skipping")
 
-    # ── Step 4: Sentiment (opt-in: nothing runs unless RUN_SENTIMENT=1) ──
-    sentiment_path = DATA_DIR / "upcoming" / "sentiment_analysis.json"
-    if os.environ.get("RUN_SENTIMENT") != "1":
-        print(f"\n[4/6] Sentiment is off (RUN_SENTIMENT≠1), skipping")
-    elif _is_data_stale(sentiment_path, max_age_hours=12.0) or odds_were_refreshed:
-        print(f"\n[4/6] Refreshing sentiment...")
-        _run_supplementary_analysis(summary)
-    else:
-        print(f"\n[4/6] Sentiment is fresh, skipping")
-
-    # ── Step 4b: The day's injury list ──
+    # ── Step 4: The day's injury list ──
     # Taken once a day by whichever run comes first (Transfermarkt, one page per
     # club, no key). Until 2026-12-05 this step tested the age of a file nothing
     # writes (upcoming/injuries.json), so it ran every time, and then failed on
@@ -867,7 +836,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
         had_today = todays.exists()
         listed = injury_lists.get_current_injuries(auto_scrape=True)
         if not had_today and todays.exists():
-            print(f"\n[4b/6] Today's injury list taken: {len(listed)} players out")
+            print(f"\n[4/6] Today's injury list taken: {len(listed)} players out")
             summary["injuries_refreshed"] = True
     except Exception as e:
         print(f"  Injury refresh warning: {e}")
@@ -1724,7 +1693,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
 
     odds = {}
     predictions = []
-    sentiment_results = []
     market_intel_results = {}
     report = None
 
@@ -2148,37 +2116,10 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         print(f"  Extended markets warning: {e}")
         log.warning(f"Extended markets error: {e}")
 
-    # =========================================================================
-    # Step 16: Sentiment Analysis — DISABLED 2026-05-06
-    #
-    # Cost audit: Groq compound-beta sentiment was the single biggest line
-    # item on the Groq bill ($73 of $114 in last 30 days). The model makes
-    # 5-15 web-search-augmented calls per match × 41 matches × 3 builds/day,
-    # and the output ("Edge: home/away/neutral") is a soft signal not used
-    # by any betting decision in this codebase.
-    #
-    # Set RUN_SENTIMENT=1 to re-enable. Before doing so, prove the signal
-    # is worth its cost: backtest sentiment_edge as a binary feature against
-    # 1X2 outcomes, require skill score > 0.02 over 200+ matches.
-    # =========================================================================
-    if os.environ.get("RUN_SENTIMENT") == "1":
-        step(16, total_steps, "Running Sentiment Analysis (opt-in)")
-        try:
-            from scripts.prediction.sentiment_analyzer import analyze_all_upcoming_matches
-            sentiment_results = analyze_all_upcoming_matches()
-            home_edge = sum(1 for s in sentiment_results if s.sentiment_edge == "home")
-            away_edge = sum(1 for s in sentiment_results if s.sentiment_edge == "away")
-            contrarian = sum(1 for s in sentiment_results if s.contrarian_opportunity)
-            print(f"  Analyzed sentiment for {len(sentiment_results)} matches")
-            print(f"  Edge: {home_edge} home, {away_edge} away")
-            if contrarian > 0:
-                print(f"  {contrarian} contrarian opportunities detected!")
-        except Exception as e:
-            print(f"  Sentiment analysis warning: {e}")
-            log.warning(f"Sentiment analysis error: {e}")
-    else:
-        print(f"[16/{total_steps}] Sentiment analysis SKIPPED (RUN_SENTIMENT≠1, see CLAUDE.md cost audit)")
-
+    # Step 16 (web "sentiment" through Gemini / Groq searches, $73 a month until
+    # it was switched off in May) was deleted on 2026-12-05 with its two
+    # modules: off behind RUN_SENTIMENT for seven months, never measured, and
+    # one environment variable from moving a parlay's leg score by typed points.
     # Steps 17 (a 0-100 "squad strength" from typed formulas) and 18 (that score,
     # sentiment and the market signals moving the 1X2 by up to 15 points after
     # calibration) were deleted on 2026-12-05: nothing had measured either, the
@@ -2186,11 +2127,11 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # them (the incremental refresh served the model's own number).
 
     # =========================================================================
-    # Step 18b: EPL Supplementary Data (bookmaker, cross-market, sentiment,
+    # Step 18b: EPL Supplementary Data (bookmaker, cross-market,
     #           weather, referees — mirrors Serie A supplementary data)
     # =========================================================================
     if extra_leagues and "premier_league" in extra_leagues:
-        print(f"\n  Generating EPL supplementary data (bookmaker, cross-market, sentiment, weather, referees)...")
+        print(f"\n  Generating EPL supplementary data (bookmaker, cross-market, weather, referees)...")
         try:
             from scripts.prediction.generate_epl_supplementary import generate_all_epl_supplementary
             generate_all_epl_supplementary()
@@ -2467,11 +2408,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
                     "confidence_level": pred.get("confidence_level", "MEDIUM"),
                     "market_intelligence": pred.get("market_intelligence", {}),
                 }
-                for s in sentiment_results:
-                    if s.match == match_name:
-                        match_contexts[match_name]["home_sentiment"] = s.home_composite
-                        match_contexts[match_name]["away_sentiment"] = s.away_composite
-                        match_contexts[match_name]["sentiment_reasoning"] = s.reasoning[:500]
 
             reasoning_count = 0
             for bet in report["bets"]:
@@ -2735,7 +2671,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         "data/upcoming/cross_market_signals.json",
         "data/upcoming/market_intelligence.json",
         "data/upcoming/predictions.json",
-        "data/upcoming/sentiment_analysis.json",
         "data/upcoming/goal_predictions.json",
         "data/upcoming/margin_predictions.json",
         "data/upcoming/cards_predictions.json",
