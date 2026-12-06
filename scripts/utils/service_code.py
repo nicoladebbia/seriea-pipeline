@@ -224,34 +224,23 @@ def _stamps(files: list[str], root: Path | None = None) -> dict[str, float | Non
     return stamps
 
 
-def entry_module(root: Path | None = None) -> str | None:
-    """The module this process was started as: ``-m scripts.data.live_monitor``
-    names it, ``python web/app.py`` is its path under the repository."""
-    main = sys.modules.get("__main__")
-    spec = getattr(main, "__spec__", None)
-    if spec is not None and getattr(spec, "name", None):
-        return str(spec.name)
-    file = getattr(main, "__file__", None)
-    if not isinstance(file, str) or not file.endswith(".py"):
-        return None
-    try:
-        rel = Path(file).resolve().relative_to((root or ROOT).resolve())
-    except (OSError, ValueError):
-        return None
-    return ".".join(rel.with_suffix("").parts)
-
-
 def modules_to_import(modules=None, root: Path | None = None) -> list[str]:
-    """What the process launchd would start has to be able to import: this
-    process's entry module and every module of the repository it has loaded
-    whose file is still there (a module deleted with its last import is not
-    asked for; one loaded inside a function is, the entry module alone would
-    not reach it)."""
+    """What the process launchd would start has to be able to import: every
+    module of the repository this process has loaded whose file is still
+    there (a module deleted with its last import is not asked for; one loaded
+    inside a function is, the entry module alone would not reach it).
+
+    Named by its path under the repository, not by its key in ``sys.modules``:
+    the module a process was started as is there as ``__main__`` (and, once
+    anything has touched multiprocessing, as ``__mp_main__`` too), names no
+    new interpreter can import. ``web/app.py`` is ``web.app`` whatever this
+    process calls it. The first version asked for the keys and the dashboard
+    could never end: "No module named '__mp_main__'"."""
     root = (root or ROOT).resolve()
     names = set()
-    for name, module in list((sys.modules if modules is None else modules).items()):
+    for module in list((sys.modules if modules is None else modules).values()):
         file = getattr(module, "__file__", None)
-        if name == "__main__" or not isinstance(file, str) or not file.endswith(".py"):
+        if not isinstance(file, str) or not file.endswith(".py"):
             continue
         try:
             rel = Path(file).resolve().relative_to(root)
@@ -259,11 +248,22 @@ def modules_to_import(modules=None, root: Path | None = None) -> list[str]:
             continue
         if rel.parts[0] in (".venv", "venv", "node_modules") or not Path(file).exists():
             continue
-        names.add(name)
-    entry = entry_module(root) if modules is None else None
-    if entry:
-        names.add(entry)
+        parts = rel.with_suffix("").parts
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        if parts and all(part.isidentifier() for part in parts):
+            names.add(".".join(parts))
     return sorted(names)
+
+
+IMPORT_CHECK_ENV = "SERVICE_CODE_IMPORT_CHECK"
+
+
+def import_check_only() -> bool:
+    """True in the interpreter ``import_error`` starts. It is asked one thing,
+    whether the code imports: a module that starts work when it is loaded (the
+    dashboard's market-analysis thread) asks this first."""
+    return bool(os.environ.get(IMPORT_CHECK_ENV))
 
 
 _IMPORT_ALL = "import importlib, sys\nfor name in sys.argv[1:]:\n    importlib.import_module(name)\n"
@@ -281,6 +281,7 @@ def import_error(names: list[str] | None = None, *, root: Path | None = None,
         return None
     env = {k: v for k, v in os.environ.items() if k != "XPC_SERVICE_NAME"}    # the child is nobody's job
     env["PYTHONPATH"] = os.pathsep.join(x for x in (str(root), env.get("PYTHONPATH", "")) if x)
+    env[IMPORT_CHECK_ENV] = "1"
     try:
         out = subprocess.run(
             [sys.executable, "-c", _IMPORT_ALL, *names],  # noqa: S603

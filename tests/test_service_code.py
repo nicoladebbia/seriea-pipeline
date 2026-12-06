@@ -998,37 +998,60 @@ def test_the_import_check_is_not_taken_for_a_job_of_launchd(tmp_path, monkeypatc
     import_error = _service_code_state_isolated.import_error
     root = tmp_path / "repo"
     monkeypatch.setenv("XPC_SERVICE_NAME", "com.seriea-pipeline.web-dashboard")
-    says = _package(root, "says", "import os\nassert 'XPC_SERVICE_NAME' not in os.environ, 'the child thinks it is the service'\n")
+    says = _package(root, "says", "import os\nassert 'XPC_SERVICE_NAME' not in os.environ, 'the child thinks it is the service'\n"
+                                  "assert os.environ.get('SERVICE_CODE_IMPORT_CHECK') == '1', 'nothing tells a module it is only being tried'\n")
     assert import_error([says], root=root) is None
 
 
-def test_what_is_tried_is_what_the_process_loaded_and_its_entry_module(tmp_path, monkeypatch):
+def test_the_dashboard_starts_no_work_in_the_interpreter_that_only_tries_the_code(dashboard, monkeypatch):
+    """Loading web.app starts the market-intel thread. In the import check it
+    would recompute the analysis beside the real dashboard's thread and be cut
+    off when the check ends."""
+    monkeypatch.setattr(dashboard, "_in_test_process", lambda: False)
+    monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+    monkeypatch.delenv(svc.IMPORT_CHECK_ENV, raising=False)
+    assert dashboard._starts_background_work() is True
+    monkeypatch.setenv(svc.IMPORT_CHECK_ENV, "1")
+    assert dashboard._starts_background_work() is False
+
+
+def test_what_is_tried_is_what_the_process_loaded_named_by_its_path(tmp_path):
     root = tmp_path / "repo"
-    here = _file(root, "web/advisor.py", T0)
+    started_as = _file(root, "web/app.py", T0)                  # python web/app.py
     lazy = _file(root, "scripts/betting/picks.py", T0)          # loaded inside a function: the entry would not reach it
     gone = _file(root, "scripts/old.py", T0)
     gone.unlink()
-    library = _file(root, ".venv/lib/python3.13/site-packages/flask/app.py", T0)
-    elsewhere = _file(tmp_path, "other/thing.py", T0)
     modules = {
-        "__main__": _module(_file(root, "web/app.py", T0)),
-        "web.advisor": _module(here),
-        "scripts.betting.picks": _module(lazy),
+        "__main__": _module(started_as),
+        "__mp_main__": _module(started_as),                     # multiprocessing's second name for the same module
+        "web.advisor": _module(_file(root, "web/advisor.py", T0)),
+        "web": _module(_file(root, "web/__init__.py", T0)),
+        "picks": _module(lazy),                                 # imported under a short name from a script's folder
         "scripts.old": _module(gone),
-        "flask.app": _module(library),
-        "thing": _module(elsewhere),
+        "flask.app": _module(_file(root, ".venv/lib/python3.13/site-packages/flask/app.py", T0)),
+        "thing": _module(_file(tmp_path, "other/thing.py", T0)),
+        "odd": _module(_file(root, "scripts/one-shot.py", T0)),  # not a name an import statement can say
         "builtin": types.SimpleNamespace(),
     }
-    assert svc.modules_to_import(modules, root=root) == ["scripts.betting.picks", "web.advisor"]
+    assert svc.modules_to_import(modules, root=root) == ["scripts.betting.picks", "web", "web.advisor", "web.app"]
 
-    monkeypatch.setitem(svc.sys.modules, "__main__", types.SimpleNamespace(__file__=str(root / "web" / "app.py"), __spec__=None))
-    assert svc.entry_module(root) == "web.app", "python web/app.py"
-    monkeypatch.setitem(svc.sys.modules, "__main__", types.SimpleNamespace(
-        __file__=str(root / "scripts" / "data" / "live_monitor.py"),
-        __spec__=types.SimpleNamespace(name="scripts.data.live_monitor")))
-    assert svc.entry_module(root) == "scripts.data.live_monitor", "python -m scripts.data.live_monitor"
-    monkeypatch.setitem(svc.sys.modules, "__main__", types.SimpleNamespace(__file__=str(elsewhere), __spec__=None))
-    assert svc.entry_module(root) is None
+
+def test_everything_this_process_would_ask_a_new_interpreter_for_is_a_file_of_the_repository():
+    """The check ran on stand-in modules only, and the dashboard asked a new
+    interpreter for '__mp_main__' on its first real try."""
+    names = svc.modules_to_import()
+    assert "scripts.utils.service_code" in names and "tests.test_service_code" in names
+    for name in names:
+        path = svc.ROOT.joinpath(*name.split("."))
+        assert path.with_suffix(".py").exists() or (path / "__init__.py").exists(), name
+    assert not [name for name in names if "__main__" in name or name.startswith(("_pytest", "flask"))]
+
+
+def test_the_services_own_modules_import_in_a_new_interpreter(_service_code_state_isolated):
+    """The real check on real modules: the three entry modules, as a new
+    process of each service would load them."""
+    entries = ["scripts.data.live_monitor", "scripts.pipeline.telegram_bot", "scripts.utils.service_code"]
+    assert _service_code_state_isolated.import_error(entries) is None
 
 
 def test_code_on_disk_that_does_not_import_is_named_at_once():

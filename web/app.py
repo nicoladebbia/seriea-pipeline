@@ -6802,8 +6802,17 @@ def _in_test_process() -> bool:
     return "pytest" in sys.modules or bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
-# Start the market-intel thread on app startup (outside of debug reloader, never under pytest)
-if (os.environ.get("WERKZEUG_RUN_MAIN") == "true" or not app.debug) and not _in_test_process():
+def _starts_background_work() -> bool:
+    """Loading this module starts the market-intel thread: in the server
+    process (not the debug reloader's parent), never under pytest, and never
+    in the interpreter that only checks that the code on disk imports
+    (service_code.import_error): its thread would recompute the analysis
+    beside the dashboard's and be cut off when the check ends."""
+    return ((os.environ.get("WERKZEUG_RUN_MAIN") == "true" or not app.debug)
+            and not _in_test_process() and not service_code.import_check_only())
+
+
+if _starts_background_work():
     start_intel_maintenance()
 
     # The live loop is its own launchd process (com.seriea-pipeline.live-loop); nothing to arm here.
