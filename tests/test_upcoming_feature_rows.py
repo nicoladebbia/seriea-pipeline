@@ -146,36 +146,6 @@ def test_feature_builder_without_prebuilt_file_falls_back_quietly(tmp_path, monk
     assert fb._prebuilt_row("Genoa", "Como", "2026-09-04") is None
 
 
-def _predictor(scale):
-    ep = eng.EnsemblePredictor.__new__(eng.EnsemblePredictor)
-    ep.weights = dict(eng.ENSEMBLE_WEIGHTS)
-    ep._ml_weight_scale = scale
-    return ep
-
-
-_FIVE = {m: {"home": 0.4, "draw": 0.3, "away": 0.3} for m in ("factor", "xg", "ml", "player_xg", "market")}
-
-
-def test_ml_weight_is_scaled_only_on_cache_fallback():
-    base = _predictor(1.0)._get_effective_weights(_FIVE)
-    scaled = _predictor(eng.ML_CACHE_FALLBACK_SCALE)._get_effective_weights(_FIVE)
-
-    assert abs(sum(base.values()) - 1.0) < 1e-9 and abs(sum(scaled.values()) - 1.0) < 1e-9
-    assert scaled["ml"] < base["ml"]
-    # ml is cut by exactly the scale factor RELATIVE to every other method
-    for m in ("factor", "xg", "player_xg", "market"):
-        assert scaled["ml"] / scaled[m] == pytest.approx(eng.ML_CACHE_FALLBACK_SCALE * base["ml"] / base[m])
-    # a predictor that never set the flag behaves like the pipeline path
-    ep = eng.EnsemblePredictor.__new__(eng.EnsemblePredictor)
-    ep.weights = dict(eng.ENSEMBLE_WEIGHTS)
-    assert ep._get_effective_weights(_FIVE) == base
-
-
-def test_weight_scale_leaves_ensembles_without_ml_untouched():
-    three = {m: {"home": 0.4, "draw": 0.3, "away": 0.3} for m in ("factor", "xg", "market")}
-    assert _predictor(0.5)._get_effective_weights(three) == _predictor(1.0)._get_effective_weights(three)
-
-
 # ------------------------------------------------ fill-only invariant (real data)
 
 _FEATURES_PARQUET = fb_mod.DATA_DIR / "features" / "features_serie_a.parquet"

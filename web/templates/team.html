@@ -2686,7 +2686,7 @@ function renderNextMatch(upcoming) {
   const comps = upcoming.component_predictions || {};
   let compRows = '';
   for (const [method, pred] of Object.entries(comps)) {
-    if (!pred || typeof pred !== 'object' || pred.prob_H == null) continue;
+    if (!pred || typeof pred !== 'object' || pred.prob_H == null || method === 'factor') continue;
     const pH = Math.round((pred.prob_H || 0) * 100);
     const pD = Math.round((pred.prob_D || 0) * 100);
     const pA = Math.round((pred.prob_A || 0) * 100);

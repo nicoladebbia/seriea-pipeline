@@ -437,7 +437,7 @@
       <div class="pd-card__header">
         <span class="pd-card__title">
           <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
-          Ensemble Breakdown
+          1X2 Breakdown
         </span>
       </div>
       <div class="pd-card__body" id="body-prediction"></div>
@@ -625,10 +625,13 @@ function getMatchEdges(m) {
   };
 }
 
+// How many of the legs BESIDE the served number make the same call. The leg
+// that is served (the model) is not counted: it agrees with itself.
 function getAgreement(m) {
   const comp = m.component_methods || {};
-  const methods = Object.entries(comp).filter(([k]) => !['xg_details','player_xg_details','lineup_source','over_under_ml'].includes(k));
-  if (methods.length < 2) return null;
+  const served = m.weights_applied || {};
+  const methods = Object.entries(comp).filter(([k, v]) => v && v.prob_H != null && k !== 'factor' && !(served[k] > 0));
+  if (!methods.length) return null;
   const calls = methods.map(([, p]) => {
     const pH = p.prob_H||0, pD = p.prob_D||0, pA = p.prob_A||0;
     return pH >= pD && pH >= pA ? 'H' : pD >= pH && pD >= pA ? 'D' : 'A';
@@ -817,9 +820,9 @@ function renderVerdict(m) {
   if (agr) {
     const agrCol = agr.agree === agr.total ? 'text-green' : agr.agree >= agr.total * 0.5 ? 'text-amber' : 'text-red';
     document.getElementById('verdict-agreement-badge').innerHTML =
-      `<span class="badge badge--neutral">${agr.agree}/${agr.total} models agree</span>`;
+      `<span class="badge badge--neutral">${agr.agree}/${agr.total} other legs agree</span>`;
     html += `<div style="text-align:center;margin-top:var(--space-3);font-size:12px;color:var(--text-tertiary)">
-      <span class="${agrCol} font-semibold">${agr.agree}/${agr.total}</span> ensemble models agree on this call
+      <span class="${agrCol} font-semibold">${agr.agree}/${agr.total}</span> of the legs beside the model (xG, line-up xG, the price) make the same call
     </div>`;
   }
 
@@ -1023,45 +1026,46 @@ function renderPredictionAnalysis(m) {
     }
   }
 
-  // Ensemble Components
+  // The served 1X2 is the model's. The other legs are shown for comparison
+  // and carry a share only when the component ledger's refit gave them one.
   const comp = m.component_methods || {};
   const wts = m.weights_applied || {};
-  const methods = Object.entries(comp).filter(([k]) => !['xg_details','player_xg_details','lineup_source','over_under_ml'].includes(k));
+  const methods = Object.entries(comp).filter(([k, v]) => v && v.prob_H != null && k !== 'factor');
   if (methods.length) {
-    const nameMap = { ml:'ML CatBoost', market:'Market Odds', xg:'xG Poisson', player_xg:'Player xG', factor:'Factor', deep:'Deep Learn' };
-    const order = ['ml','market','xg','player_xg','factor','deep'];
+    const nameMap = { ml:'1X2 model', market:'Bookmakers\' price', xg:'xG models', player_xg:'Line-up xG' };
+    const order = ['ml','xg','player_xg','market'];
     methods.sort(([a],[b]) => { const ia=order.indexOf(a),ib=order.indexOf(b); return (ia<0?99:ia)-(ib<0?99:ib); });
     const ensCall = m.predicted_outcome === 'HOME' ? 'H' : m.predicted_outcome === 'AWAY' ? 'A' : 'D';
 
-    html += `<div style="margin-top:var(--space-4)"><div class="text-label mb-2">Ensemble Components</div>`;
+    html += `<div style="margin-top:var(--space-4)"><div class="text-label mb-2">The model and the legs beside it</div>`;
     for (const [method, preds] of methods) {
-      const w = wts[method]; const wPct = w != null ? (w*100).toFixed(0) : '?';
+      const w = wts[method]; const wPct = w > 0 ? (w*100).toFixed(0) + '%' : '\u2013';
       const pH = (preds.prob_H||0)*100, pD = (preds.prob_D||0)*100, pA = (preds.prob_A||0)*100;
       const call = pH >= pD && pH >= pA ? 'H' : pD >= pH && pD >= pA ? 'D' : 'A';
       const callCol = call === 'H' ? 'text-green' : call === 'D' ? 'text-amber' : 'text-red';
       const agrees = call === ensCall;
       html += `<div class="ens-row">
         <span class="ens-name">${nameMap[method]||method}</span>
-        <span class="ens-weight">${wPct}%</span>
+        <span class="ens-weight" title="share of the served number">${wPct}</span>
         <div class="ens-bar-wrap">
           <div class="ens-bar-seg" style="width:${pH.toFixed(0)}%;background:var(--green)"></div>
           <div class="ens-bar-seg" style="width:${pD.toFixed(0)}%;background:var(--amber)"></div>
           <div class="ens-bar-seg" style="width:${pA.toFixed(0)}%;background:var(--red)"></div>
         </div>
         <span class="ens-call ${callCol}">${call}</span>
-        <span class="ens-agree-icon">${agrees ? '<span style="color:var(--green)">\u2713</span>' : '<span style="color:var(--red)">\u2717</span>'}</span>
+        <span class="ens-agree-icon">${w > 0 ? '' : agrees ? '<span style="color:var(--green)">\u2713</span>' : '<span style="color:var(--red)">\u2717</span>'}</span>
       </div>`;
     }
 
-    // Final ensemble row
+    // The served row
     const fp = m.probabilities || {};
     const fH = (fp.home||0)*100, fD = (fp.draw||0)*100, fA = (fp.away||0)*100;
     const fCol = ensCall === 'H' ? 'text-green' : ensCall === 'D' ? 'text-amber' : 'text-red';
     const agr = getAgreement(m);
     html += `<div class="ens-separator"></div>
       <div class="ens-row" style="font-weight:600">
-        <span class="ens-name" style="color:var(--text-primary)">Ensemble</span>
-        <span class="ens-weight" style="color:var(--accent)">FIN</span>
+        <span class="ens-name" style="color:var(--text-primary)">Served</span>
+        <span class="ens-weight" style="color:var(--accent)">1X2</span>
         <div class="ens-bar-wrap" style="height:18px">
           <div class="ens-bar-seg" style="width:${fH.toFixed(0)}%;background:var(--green)"></div>
           <div class="ens-bar-seg" style="width:${fD.toFixed(0)}%;background:var(--amber)"></div>
@@ -1079,7 +1083,7 @@ function renderPredictionAnalysis(m) {
     const clsName = mlr.class === 'H' ? 'Home' : mlr.class === 'A' ? 'Away' : 'Draw';
     const clsCol = mlr.class === 'H' ? 'text-green' : mlr.class === 'A' ? 'text-red' : 'text-amber';
     const maxAbs = Math.max(...mlr.drivers.map(d => Math.abs(d.shap))) || 1;
-    html += `<div style="margin-top:var(--space-4)"><div class="text-label mb-2">Why the ML leg says <span class="${clsCol}">${clsName}</span></div>`;
+    html += `<div style="margin-top:var(--space-4)"><div class="text-label mb-2">Why the model says <span class="${clsCol}">${clsName}</span></div>`;
     for (const d of mlr.drivers) {
       const pct = Math.round(Math.abs(d.shap) / maxAbs * 100);
       const col = d.shap >= 0 ? 'var(--green)' : 'var(--red)';

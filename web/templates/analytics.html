@@ -295,11 +295,6 @@
         </div>
         <div id="brier-scores"></div>
       </div>
-      <!-- Weight Changes -->
-      <div>
-        <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-tertiary);font-weight:600;margin-bottom:var(--space-2);">Weight Optimization</div>
-        <div id="weight-changes"></div>
-      </div>
     </div>
   </details>
 </div>
@@ -578,7 +573,7 @@ function renderCLV(clv) {
 }
 
 /* --- Model Health --- */
-function renderModelHealth(feedback, weights) {
+function renderModelHealth(feedback) {
   if (!feedback || !feedback.method_brier_scores) return;
 
   document.getElementById('model-settled').textContent = `${feedback.n_settled || 0} settled predictions`;
@@ -599,21 +594,6 @@ function renderModelHealth(feedback, weights) {
         <div class="perf-bar-fill" style="width:${pct}%;background:${color};"></div>
       </div>
       <div class="perf-metric-row__value">${b.mean_brier.toFixed(3)}</div>
-    </div>`;
-  }).join('');
-
-  // Weight changes
-  const changes = weights?.changes || {};
-  document.getElementById('weight-changes').innerHTML = Object.entries(changes).map(([m, c]) => {
-    const delta = c.delta || 0;
-    const color = Math.abs(c.pct_change) > 20 ? (delta > 0 ? 'var(--green)' : 'var(--red)') : 'var(--text-tertiary)';
-    const arrow = delta > 0.01 ? '\u2191' : delta < -0.01 ? '\u2193' : '\u2192';
-    return `<div class="perf-kv-row">
-      <span style="color:var(--text-tertiary);">${m}</span>
-      <div style="display:flex;align-items:center;gap:var(--space-2);">
-        <span style="color:var(--text-tertiary);font-family:var(--font-mono);font-size:11px;">${(c.current || 0).toFixed(2)} \u2192 ${(c.optimized || 0).toFixed(2)}</span>
-        <span style="font-weight:700;font-family:var(--font-mono);color:${color};">${arrow} ${c.pct_change > 0 ? '+' : ''}${(c.pct_change || 0).toFixed(0)}%</span>
-      </div>
     </div>`;
   }).join('');
 
@@ -929,7 +909,7 @@ async function loadAnalytics() {
     }
 
     if (hasCLV) renderCLV(data.clv);
-    if (hasFeedback) renderModelHealth(data.feedback, data.weights);
+    if (hasFeedback) renderModelHealth(data.feedback);
     if ((hasCLV || hasFeedback) && !hasHistory) {
       document.getElementById('section-model-row').style.display = '';
     }

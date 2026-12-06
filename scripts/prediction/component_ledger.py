@@ -1,9 +1,10 @@
 """Per-component prediction ledger — the hub's calibration flywheel.
 
-The ensemble's weights were frozen guesses (ENSEMBLE_WEIGHTS, hardcoded since
-Phase 6) and nothing graded the components: the ML leg served skewed features
-for months (P1, 2026-08-31) with no instrument to notice. This module closes
-the loop, the same shape as the fantacalcio pred_ledger:
+Nothing graded the legs of a prediction: the ML leg served skewed features for
+months (P1, 2026-08-31) with no instrument to notice, and the 1X2 was a blend
+on typed weights until 2026-12-05. The served 1X2 is the model alone now
+(ensemble_prediction_engine.ENSEMBLE_WEIGHTS); this ledger is where another
+leg earns a share of it. The same shape as the fantacalcio pred_ledger:
 
 - snapshot(): upsert the CURRENT predictions.json per-component 1X2 probs per
   match, refusing writes once that match's kickoff has passed — the stored
@@ -12,11 +13,13 @@ the loop, the same shape as the fantacalcio pred_ledger:
   per row: multiclass Brier, log-loss, pick-correct.
 - summary(): rolling per-component health; rot_alarm() notifies (change-gated)
   when a component's recent Brier degrades against its own trailing mean.
-- refit_weights(): once >= REFIT_N settled rows hold ALL core components,
-  optimize the mix weights by log-loss with shrinkage toward the current
-  weights, gate on a time-ordered holdout, and write the override file
-  data/models/ensemble_weights.json ONLY on a pass. The engine reads that
-  override at init (fail-soft) — no silent weight changes, full provenance.
+- refit_weights(): once >= REFIT_N settled rows hold ALL the mix legs (MIX:
+  the model, the xG leg, the line-up leg), optimize the mix weights by
+  log-loss with shrinkage toward the current weights, gate on a time-ordered
+  holdout, and write the override file data/models/ensemble_weights.json ONLY
+  on a pass. The engine reads that override at init (fail-soft) — no silent
+  weight changes, full provenance. The price is graded beside the legs and is
+  never a candidate: it is the bar, not an ingredient.
 
 The O/U leg — the model that actually places bets (O/U Over / Alt O/U are the
 only enabled markets) — rides the same rows: snapshot() attaches the ML, Poisson
@@ -47,7 +50,13 @@ WEIGHTS_OVERRIDE = ROOT / "data" / "models" / "ensemble_weights.json"
 GOAL_PREDICTIONS = ROOT / "data" / "upcoming" / "goal_predictions.json"
 OU_WEIGHTS_OVERRIDE = ROOT / "data" / "models" / "ou_blend_weights.json"
 
-CORE = ("ml", "market", "xg", "player_xg", "factor")   # 1X2 components
+# The legs a refit may give a share of the served 1X2 (the engine's MIX_LEGS;
+# a test holds the two equal), and everything that is graded: those plus the
+# price. Rows frozen before 2026-12-05 also hold a "factor" leg; its grades
+# stay on those rows and nothing reads them.
+MIX = ("ml", "xg", "player_xg")
+GRADED = (*MIX, "market")
+DEFAULT_WEIGHTS = {"ml": 1.0, "xg": 0.0, "player_xg": 0.0}
 OU_LINES = ("1.5", "2.5")          # the bet lines (the only enabled markets)
 OU_LEGS = ("ml", "poisson", "served")
 OU_DEFAULT_ML_WEIGHT = 1.0         # over_under_model.DEFAULT_ML_BLEND_WEIGHT (a test holds the two equal)
@@ -175,7 +184,7 @@ def snapshot(now_ts: float | None = None) -> dict:
             continue
         comp = r.get("component_predictions") or {}
         comps = {}
-        for name in CORE:
+        for name in GRADED:
             c = comp.get(name)
             if isinstance(c, dict) and c.get("prob_H") is not None:
                 comps[name] = {k: round(float(c[k]), 4)
@@ -404,25 +413,24 @@ def _paired_z(new: list[float], cur: list[float]) -> float:
 def refit_weights(current: dict | None = None) -> dict:
     """Evidence-based weight refit, deployment-gated. Returns a report dict.
 
-    Coordinate-descent on the simplex over settled rows holding ALL core
-    components, shrunk toward the current weights, judged on the newest
+    Coordinate-descent on the simplex over settled rows holding ALL the mix
+    legs, shrunk toward the current weights, judged on the newest
     REFIT_HOLDOUT slice. Writes the override ONLY when it beats the current
     weights there by a paired z of REFIT_Z. Below the data floor: report-only.
     """
     led = _load()
     rows = [e for e in _settled_rows(led)
             if e.get("outcome") and all(n in (e.get("components") or {})
-                                        for n in CORE)]
+                                        for n in MIX)]
     if current is None:
         # Baseline = what production actually runs: a previously deployed
-        # override if one exists, else the hardcoded engine constants.
+        # override if one exists, else the model alone.
         try:
             prev = json.loads(WEIGHTS_OVERRIDE.read_text()).get("weights")
-            current = prev if prev and set(prev) == set(CORE) else None
+            current = prev if prev and set(prev) == set(MIX) else None
         except (OSError, ValueError):
             current = None
-    cur = dict(current or {"factor": 0.035, "xg": 0.124, "ml": 0.605,
-                           "player_xg": 0.032, "market": 0.205})
+    cur = dict(current or DEFAULT_WEIGHTS)
     if len(rows) < REFIT_N:
         return {"status": "below-floor", "n": len(rows), "floor": REFIT_N}
     cut = int(len(rows) * (1 - REFIT_HOLDOUT))
@@ -430,10 +438,10 @@ def refit_weights(current: dict | None = None) -> dict:
     w = dict(cur)
     for _ in range(200):
         improved = False
-        for name in CORE:
+        for name in MIX:
             for step in (0.05, -0.05, 0.02, -0.02):
                 trial = dict(w)
-                trial[name] = min(max(trial[name] + step, 0.0), 0.95)
+                trial[name] = min(max(trial[name] + step, 0.0), 1.0)
                 s = sum(trial.values()) or 1.0
                 trial = {k: v / s for k, v in trial.items()}
                 if _mix_ll(train, trial) < _mix_ll(train, w) - 1e-6:
@@ -441,7 +449,7 @@ def refit_weights(current: dict | None = None) -> dict:
                     improved = True
         if not improved:
             break
-    w = {k: round(cur[k] + REFIT_SHRINK * (w[k] - cur[k]), 4) for k in CORE}
+    w = {k: round(cur[k] + REFIT_SHRINK * (w[k] - cur[k]), 4) for k in MIX}
     s = sum(w.values())
     w = {k: round(v / s, 4) for k, v in w.items()}
     loss_new, loss_cur = _mix_losses(hold, w), _mix_losses(hold, cur)

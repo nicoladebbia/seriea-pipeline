@@ -21,4 +21,4 @@ Is it in scripts/ensemble_prediction_engine.py?
 - **DO NOT** run `pip install` — use existing virtualenv
 - **DO NOT** add Cards/Corners bets — heuristic Poisson, no real odds, zero provable edge
 - **DO NOT** inflate DC fallback odds — was Bug B2, must stay at `* 1.00`
-- **DO NOT** change `ENSEMBLE_WEIGHTS` without also updating `ENSEMBLE_WEIGHTS_WITH_DEEP`
+- **DO NOT** type a weight into `ENSEMBLE_WEIGHTS`: the served 1X2 is the gate's model alone, and a leg gets a share only from the component ledger's refit (paired z >= 2.5)

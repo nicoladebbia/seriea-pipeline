@@ -102,7 +102,7 @@ def test_the_health_endpoint_states_a_status(client):
 def test_a_prediction_run_gives_one_well_formed_line_per_fixture(engine_artifacts_in_tmp, monkeypatch):
     """The real engine over the fixtures on disk; only its writes and its
     forecast request are moved."""
-    from scripts.prediction import predict_unified, weather_integration
+    from scripts.prediction import ensemble_prediction_engine, predict_unified, weather_integration
 
     if not (DATA_DIR / "features" / "features_serie_a.parquet").exists():
         pytest.skip("no feature frame on disk")
@@ -111,13 +111,20 @@ def test_a_prediction_run_gives_one_well_formed_line_per_fixture(engine_artifact
         pytest.skip("no fixture is waiting to be predicted")
     monkeypatch.setattr(weather_integration, "get_weather_forecast", lambda *args, **kwargs: None)
 
-    predictions = predict_unified.run_predictions().get("predictions") or []
+    written = ensemble_prediction_engine.run_ensemble_predictions()
+    predictions = written.get("predictions") or []
 
     assert predictions, f"{len(fixtures)} fixtures on disk and no prediction came back"
+    sources = written["one_x_two_sources"]
+    assert set(sources) <= {"model", "stand_in"} and sum(sources.values()) == len(predictions), sources
     for prediction in predictions:
         match = prediction.get("match")
         assert match and " vs " in match
         assert prediction.get("predicted_outcome"), match
+        # the 1X2 on the row is the model's (or its named stand-in), never a blend with the price
+        assert set(prediction["weights_applied"]) <= {"ml", "xg", "player_xg"}, (match, prediction["weights_applied"])
+        assert prediction["one_x_two_source"] in ("model", "stand_in"), match
+        assert prediction["confidence_level"] == ensemble_prediction_engine.confidence_level(prediction["confidence"])
         probabilities = prediction["probabilities"]
         values = [probabilities[side] for side in ("home", "draw", "away")]
         assert all(0.0 <= value <= 1.0 for value in values), (match, probabilities)

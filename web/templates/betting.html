@@ -1034,7 +1034,7 @@ function renderTabOverview(m) {
   // Component Prediction Consensus
   {
     const comps = m.component_predictions || {};
-    const methods = Object.entries(comps).filter(([k,v]) => v && v.prob_H != null);
+    const methods = Object.entries(comps).filter(([k,v]) => v && v.prob_H != null && k !== 'factor');
     if (methods.length) {
       const weights = m.weights_applied || {};
       const predicted = (m.predicted_outcome || '')[0];
@@ -1042,12 +1042,10 @@ function renderTabOverview(m) {
         const best = Math.max(v.prob_H, v.prob_D, v.prob_A);
         return (v.prob_H === best ? 'H' : v.prob_D === best ? 'D' : 'A') === predicted;
       });
-      const consensusCol = agreeing.length >= 3 ? 'var(--green)' : 'var(--amber)';
-      const consensusLabel = agreeing.length >= 3 ? 'STRONG' : 'MIXED';
       html += '<div class="vb-inner-card" style="margin-top:var(--space-3);">';
       html += '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">';
-      html += '<span style="font-size:10px;color:var(--text-tertiary);text-transform:uppercase;">🧠 Model Consensus</span>';
-      html += '<span style="font-size:11px;font-weight:600;color:' + consensusCol + ';">' + agreeing.length + '/' + methods.length + ' agree &rarr; ' + consensusLabel + '</span>';
+      html += '<span style="font-size:10px;color:var(--text-tertiary);text-transform:uppercase;">The model and the legs beside it</span>';
+      html += '<span style="font-size:11px;font-weight:600;color:var(--text-secondary);">' + agreeing.length + ' of ' + methods.length + ' make the same pick</span>';
       html += '</div>';
       for (const [method, vals] of methods) {
         const w = weights[method] || 0;
@@ -1055,7 +1053,8 @@ function renderTabOverview(m) {
         const out = vals.prob_H === best ? 'H' : vals.prob_D === best ? 'D' : 'A';
         const agrees = out === predicted;
         html += '<div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">';
-        html += '<span style="width:75px;font-size:10px;color:var(--text-secondary);">' + method + ' (' + (w*100).toFixed(0) + '%)</span>';
+        const legName = ({ml: '1X2 model', xg: 'xG models', player_xg: 'Line-up xG', market: 'Price'})[method] || method;
+        html += '<span style="width:75px;font-size:10px;color:var(--text-secondary);" title="share of the served number">' + legName + (w > 0 ? ' (' + (w*100).toFixed(0) + '%)' : '') + '</span>';
         html += '<div style="flex:1;display:flex;height:12px;border-radius:2px;overflow:hidden;background:var(--bg-tertiary);">';
         html += '<div style="width:' + (vals.prob_H*100) + '%;background:#3b82f6;" title="H ' + (vals.prob_H*100).toFixed(0) + '%"></div>';
         html += '<div style="width:' + (vals.prob_D*100) + '%;background:#f59e0b;" title="D ' + (vals.prob_D*100).toFixed(0) + '%"></div>';

@@ -437,7 +437,7 @@ def predictions_follow_the_frame(leagues: list = None) -> Dict:
     failure = ""
     try:
         from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
-        out["predictions"] = len(run_ensemble_predictions(use_ensemble=True).get("predictions", []))
+        out["predictions"] = len(run_ensemble_predictions().get("predictions", []))
     except Exception as e:  # noqa: BLE001 - reported; tried again after FOLLOW_RETRY_MIN
         failure = f"{type(e).__name__}: {e}"
     if _predictions_behind_served_rows():
@@ -924,7 +924,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
 
                 # Run ensemble predictions (runs for ALL matches but we track which are new)
                 from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
-                result = run_ensemble_predictions(use_ensemble=True)
+                result = run_ensemble_predictions()
                 predictions = result.get("predictions", [])
                 print(f"  Generated {len(predictions)} predictions")
                 summary["predictions_updated"] = True
@@ -945,14 +945,6 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
                             "draw_prob": pred.get("probabilities", {}).get("draw", 0),
                             "away_prob": pred.get("probabilities", {}).get("away", 0),
                         })
-
-                # Run betting engine on fresh predictions
-                try:
-                    from scripts.betting.betting_unified import BetSlip, record_bets
-                    from scripts.betting.betting_unified import load_predictions as load_betting_preds
-                    log.info("Betting recommendations generated via predict_unified pipeline step")
-                except ImportError:
-                    pass
 
                 # Mark all current fixtures as predicted
                 pred_keys = [p.get("match", "") for p in predictions]
@@ -1353,7 +1345,7 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     step4_error = None
     try:
         from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
-        result = run_ensemble_predictions(use_ensemble=True)
+        result = run_ensemble_predictions()
         predictions = result.get("predictions", [])
         confirmed_count = sum(1 for p in predictions if p.get("lineup_source") == "confirmed")
         print(f"  Generated {len(predictions)} predictions")
@@ -2024,39 +2016,32 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             pass
 
     # Step 10d: pipeline-built feature rows for the upcoming Serie A fixtures —
-    # read by the ensemble FeatureBuilder in Step 11 (team-cache fallback, with
-    # the ML weight scaled down, when absent). Serie A only: it is the betting
-    # league and each league costs ~10 min; gated by 24h staleness.
+    # read by the engine's FeatureBuilder in Step 11 (when absent the row is put
+    # together from the team cache and the prediction says so: feature_source).
+    # Serie A only.
     if not snapshot_only:
         _refresh_upcoming_feature_rows({}, ["serie_a"])
 
     # =========================================================================
-    # Step 11: Generate Ensemble Predictions (Enhanced with injury adjustments)
+    # Step 11: Predictions (the 1X2 model, with every leg beside it)
     # =========================================================================
     step(11, total_steps, "Generating Ensemble Predictions")
     try:
         from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
 
-        result = run_ensemble_predictions(use_ensemble=True)
+        result = run_ensemble_predictions()
         predictions = result.get("predictions", [])
-        methods = result.get("methods_available", ["factor"])
-        print(f"  Generated {len(predictions)} ensemble predictions")
+        methods = result.get("methods_available", [])
+        print(f"  Generated {len(predictions)} predictions")
         print(f"  Methods: {', '.join(methods)}")
-        # Report injury adjustments
-        injury_adj_count = sum(1 for p in predictions if p.get("injury_adjustments"))
-        if injury_adj_count > 0:
-            print(f"  {injury_adj_count} predictions with injury xG adjustments")
+        if not predictions:
+            log.error("Prediction step wrote nothing: no model that can serve a 1X2 is loaded, or no fixtures")
     except Exception as e:
-        print(f"  Ensemble failed, falling back to factor-only: {e}")
-        log.warning(f"Ensemble error: {e}, falling back")
-        try:
-            from scripts.prediction.predict_unified import run_predictions
-            result = run_predictions()
-            predictions = result.get("predictions", [])
-            print(f"  Generated {len(predictions)} factor-only predictions (fallback)")
-        except Exception as e2:
-            print(f"  Prediction error: {e2}")
-            log.warning(f"Prediction error: {e2}")
+        # Nothing stands in for the models: until 2026-12-05 a table of typed
+        # "factor lifts" was served under the same file name when this failed.
+        predictions = []
+        print(f"  Prediction error: {e}")
+        log.error(f"Prediction step failed, no predictions written: {e}")
 
     # =========================================================================
     # Step 11c: Predicted Match Stats
@@ -2592,12 +2577,15 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         log.warning(f"Results fetcher error: {e}")
 
     # =========================================================================
-    # Step 29: Feedback Analysis & Weight Optimization
+    # Step 29: Feedback analysis (every archived prediction against its result)
     # =========================================================================
-    step(29, total_steps, "Feedback Analysis & Weight Optimization")
+    # An inverse-Brier "weight optimizer" ran after it until 2026-12-05: it
+    # proposed new blend weights and multipliers for the typed factor lifts,
+    # could never deploy either (advisory since September), and the blend and
+    # the lifts it tuned are gone. A leg's share is the component ledger's.
+    step(29, total_steps, "Feedback Analysis")
     try:
         from scripts.analysis.feedback_analyzer import run_feedback_analysis
-        from scripts.models.weight_optimizer import run_weight_optimization
 
         fb_analysis = run_feedback_analysis()
         n_settled = fb_analysis.get("n_settled", 0)
@@ -2613,27 +2601,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             if method_brier:
                 best = min(method_brier.items(), key=lambda x: x[1]["mean_brier"])
                 print(f"  Best method: {best[0]} (Brier: {best[1]['mean_brier']:.4f})")
-
-        # Run weight optimization
-        opt_result = run_weight_optimization()
-        weights_info = opt_result.get("weights", {})
-        print(f"  Weight status: {weights_info.get('status', 'unknown')}")
-
-        # Factor adjustments
-        factor_info = opt_result.get("factor_adjustments", {})
-        n_adjusted = sum(1 for d in factor_info.get("details", {}).values()
-                         if d.get("action") in ("decay", "boost"))
-        if n_adjusted:
-            print(f"  Factor adjustments: {n_adjusted} factors modified")
-
-        # Calibration
-        cal_info = opt_result.get("calibration", {})
-        cal_status = cal_info.get("status", "unknown")
-        if cal_status == "active":
-            print(f"  Calibration: {cal_info.get('bias', 'unknown')} "
-                  f"(error: {cal_info.get('mean_calibration_error', 0):.3f})")
-        else:
-            print(f"  Calibration: {cal_status}")
 
     except Exception as e:
         print(f"  Feedback analysis warning: {e}")
@@ -2793,9 +2760,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         "data/betting/clv_history.json",
         "data/upcoming/predictions_archive.json",
         "data/feedback/analysis.json",
-        "data/feedback/optimized_weights.json",
-        "data/feedback/factor_adjustments.json",
-        "data/feedback/calibration_curve.json",
         "data/performance_dashboard.json",
     ]
 

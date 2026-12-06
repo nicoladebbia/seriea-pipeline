@@ -210,37 +210,46 @@ def _tool_get_match_prediction(args: dict) -> str:
             "hint": "Try using the exact match name from the available list. Format is 'Home vs Away'."
         })
 
-    # Compute clear ensemble-average probabilities for Claude
+    # The served 1X2, the number on the page. Until 2026-12-05 this tool
+    # quoted the unweighted mean of every leg (the price and a typed factor
+    # table among them) as "the exact numbers": a third set of probabilities,
+    # on no page and scored by nothing.
     comp = match.get("component_predictions", {})
-    ens_probs = []
-    for method_data in comp.values():
-        if isinstance(method_data, dict) and "prob_H" in method_data:
-            h, d, a = method_data["prob_H"], method_data["prob_D"], method_data["prob_A"]
-            if h > 0 and d > 0:
-                ens_probs.append((h, d, a))
-    if ens_probs:
-        avg_h = round(sum(p[0] for p in ens_probs) / len(ens_probs), 3)
-        avg_d = round(sum(p[1] for p in ens_probs) / len(ens_probs), 3)
-        avg_a = round(sum(p[2] for p in ens_probs) / len(ens_probs), 3)
+    served = match.get("probabilities") or {}
+    p_home, p_draw, p_away = served.get("home"), served.get("draw"), served.get("away")
+    if None in (p_home, p_draw, p_away):
+        note = "No 1X2 on file for this match."
     else:
-        avg_h = avg_d = avg_a = 0
+        # whose number it is: the gated 1X2 model's, or (no model on file for
+        # this run) the xG models' Poisson standing in for it
+        whose = (
+            "They are the 1X2 model's"
+            if match.get("one_x_two_source") == "model"
+            else "The 1X2 model did not answer for this match, so they are the xG models' Poisson standing in for it"
+        )
+        note = (
+            f"Probabilities: {match.get('home_team')} {p_home * 100:.1f}%, Draw {p_draw * 100:.1f}%, "
+            f"{match.get('away_team')} {p_away * 100:.1f}%. Quote these EXACT numbers. {whose}; "
+            "the bookmakers' price (market_implied) has been the better forecast out of sample, so a gap "
+            "between the two is the model's opinion, not value."
+        )
 
     result = {
         "match": match.get("match"),
         "home_team": match.get("home_team"),
         "away_team": match.get("away_team"),
         "predicted_outcome": match.get("predicted_outcome"),
-        # Clear, unambiguous probabilities — Claude MUST use these exact numbers
-        "home_win_probability": avg_h,
-        "draw_probability": avg_d,
-        "away_win_probability": avg_a,
-        "_note": f"Probabilities: {match.get('home_team')} {avg_h*100:.1f}%, Draw {avg_d*100:.1f}%, {match.get('away_team')} {avg_a*100:.1f}%. Quote these EXACT numbers.",
+        "home_win_probability": p_home,
+        "draw_probability": p_draw,
+        "away_win_probability": p_away,
+        "_note": note,
+        "one_x_two_source": match.get("one_x_two_source"),
+        "market_implied": match.get("market_implied"),
         "probabilities": match.get("probabilities"),
         "confidence_level": match.get("confidence_level"),
         "home_xg": match.get("home_xg"),
         "away_xg": match.get("away_xg"),
         "component_methods": comp,
-        "strategy": match.get("strategy"),
     }
 
     # Inject betting info

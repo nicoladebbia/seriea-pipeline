@@ -1,19 +1,15 @@
 """The confidence on a prediction must be the PICKED outcome's probability.
 
 Archived Bologna v Udinese 2026-02-23 carried `predicted_outcome: "DRAW"` with
-`confidence: 0.4016` — the HOME probability. A draw-candidate override in
-`calibrate_prediction` flipped the pick without moving the confidence, which was
-still `max(prob_H, prob_D, prob_A)`. `classify_prediction` reads that number to
-set confidence_class / recommendation / suggested_bet_size, so the row was
-classified on an outcome it did not pick.
+`confidence: 0.4016`, the HOME probability. A draw-candidate override flipped
+the pick without moving the confidence, which was still the largest of the
+three, and the row was classified on an outcome it did not pick.
 
 That override was DELETED 2026-09-07 after a held-out replay measured it at net
-zero (see the comment in `calibrate_prediction`). These tests pin both halves:
-the confidence-follows-the-pick invariant, and the deletion itself. The typed
-draw score behind it went on 2026-12-05 (last test of the file).
-
-Every test computes the OLD value alongside the new one and asserts they differ,
-so the test fails against the code it was written to pin.
+zero. The typed draw score behind it went on 2026-12-05, and the "calibration
+pipeline" that held both went the same day: the pick is the engine's `pick_of`.
+These tests pin the confidence-follows-the-pick invariant, the deletions, and
+that nothing between the model and the page moves a probability.
 """
 
 import importlib.util
@@ -21,53 +17,44 @@ from pathlib import Path
 
 import pytest
 
-from features.prediction_calibration import CalibrationPipeline
+from scripts.prediction.ensemble_prediction_engine import pick_of
 
-
-def _calibrator():
-    return CalibrationPipeline("default")
-
-
-# The archived row, to 4dp: draw wins the override, home is the leader.
+# The archived row, to 4dp: the draw is inside 3 points of the leader, home leads.
 BOLOGNA = {"prob_H": 0.4016, "prob_D": 0.3980, "prob_A": 0.2004}
-# What switched the typed draw score on: a derby, level Elo, both sides drawing often.
-DRAW_SHAPED = {"elo_diff": 4.0, "home_draw_tendency_10": 0.5, "away_draw_tendency_10": 0.5,
-               "home_defense_strength": 1.4, "away_defense_strength": 1.4}
 
 
 def test_a_draw_candidate_no_longer_overrides_the_argmax_pick():
     """The deleted override, pinned. Bologna v Udinese is its exact shape."""
-    res = _calibrator().calibrate_prediction("Bologna", "Udinese", dict(BOLOGNA), dict(DRAW_SHAPED))
-
-    # Precondition — the old override's condition is genuinely armed here, or
-    # this test proves nothing (a rejection test needs a true positive).
+    # Precondition: the old override's condition is armed here, or this test
+    # proves nothing (a rejection test needs a true positive) ...
     assert BOLOGNA["prob_D"] > 0.28
     assert BOLOGNA["prob_D"] >= max(BOLOGNA["prob_H"], BOLOGNA["prob_A"]) - 0.03
-    # ...so the old code returned DRAW on exactly these inputs.
-
-    assert res["predicted_outcome"] == "HOME"
-    assert res["confidence"] == pytest.approx(BOLOGNA["prob_H"])
+    # ... so the old code returned DRAW on exactly these inputs.
+    assert pick_of(dict(BOLOGNA)) == ("HOME", pytest.approx(BOLOGNA["prob_H"]))
 
 
 def test_confidence_equals_the_probability_of_whatever_was_picked():
     """The invariant across every branch of the if/elif/else."""
-    key = {"HOME": "home", "DRAW": "draw", "AWAY": "away"}
+    key = {"HOME": "prob_H", "DRAW": "prob_D", "AWAY": "prob_A"}
     shapes = {
         "home leads": {"prob_H": 0.50, "prob_D": 0.28, "prob_A": 0.22},
         "draw leads": {"prob_H": 0.30, "prob_D": 0.45, "prob_A": 0.25},
         "away leads": {"prob_H": 0.22, "prob_D": 0.28, "prob_A": 0.50},
-        "near tie":   dict(BOLOGNA),
+        "near tie": dict(BOLOGNA),
+        "home and away level": {"prob_H": 0.40, "prob_D": 0.20, "prob_A": 0.40},
+        "away and draw level": {"prob_H": 0.20, "prob_D": 0.40, "prob_A": 0.40},
     }
     seen = set()
     for name, probs in shapes.items():
-        res = _calibrator().calibrate_prediction("Bologna", "Udinese", dict(probs))
-        pick = res["predicted_outcome"]
+        pick, confidence = pick_of(dict(probs))
         seen.add(pick)
-        assert res["confidence"] == pytest.approx(
-            res["probabilities"][key[pick]], abs=1e-3
-        ), f"{name}: confidence does not match the pick"
+        assert confidence == probs[key[pick]], f"{name}: confidence does not match the pick"
+        assert confidence == max(probs.values()), f"{name}: the pick is not a most probable outcome"
     # All three branches were actually exercised, so the sweep is not vacuous.
     assert seen == {"HOME", "DRAW", "AWAY"}
+    # a tie goes home before away before draw
+    assert pick_of(shapes["home and away level"])[0] == "HOME"
+    assert pick_of(shapes["away and draw level"])[0] == "AWAY"
 
 
 # --- nothing moves the 1X2 after calibration -------------------------------------
@@ -123,17 +110,16 @@ def test_calibration_hands_back_the_probabilities_it_was_given():
     from the dashboard's fair-odds ledger took 5 points off every home win
     (126 settled rows, 60 of them Premier League, all of it May's; fitted on
     the models replaced that day; worse than no correction walk-forward on its
-    own ledger). What goes in comes out, whatever ledger is on disk (the real
-    one still is); its writer is deleted with it."""
+    own ledger). The step is gone with its writer: the engine picks from the
+    probabilities it combined and hands the same ones on."""
     assert importlib.util.find_spec("scripts.betting.fair_odds_tracker") is None
-    import features.prediction_calibration as calibration
-
-    assert not hasattr(calibration, "LiveBiasCorrector") and not hasattr(calibration, "HomeAdvantageCalibrator")
-    pipeline = calibration.CalibrationPipeline("default")
+    assert importlib.util.find_spec("features.prediction_calibration") is None
+    engine_src = (ROOT / "scripts" / "prediction" / "ensemble_prediction_engine.py").read_text()
+    assert "calibrate_prediction" not in engine_src and "CalibrationPipeline" not in engine_src
     served = {"prob_H": 0.52, "prob_D": 0.26, "prob_A": 0.22}
-    out = pipeline.calibrate_prediction("Inter", "Lecce", dict(served), {"home_elo": 1700, "away_elo": 1450})
-    assert out["probabilities"] == {"home": 0.52, "draw": 0.26, "away": 0.22}
-    assert out["predicted_outcome"] == "HOME" and "live_bias_active" not in out
+    before = dict(served)
+    assert pick_of(served) == ("HOME", 0.52)
+    assert served == before
 
 
 def test_no_draw_adjustment_is_laid_over_the_blend():
@@ -161,9 +147,9 @@ def test_no_draw_adjustment_is_laid_over_the_blend():
     assert "retrain_draw_detector" not in retrain
 
     derby = {"prob_H": 0.36, "prob_D": 0.30, "prob_A": 0.34}
-    out = _calibrator().calibrate_prediction("Roma", "Lazio", dict(derby), dict(DRAW_SHAPED))
-    assert out["probabilities"] == {"home": 0.36, "draw": 0.30, "away": 0.34}
-    assert "draw_analysis" not in out
+    before = dict(derby)
+    assert pick_of(derby) == ("HOME", 0.36)
+    assert derby == before
 
     # no page asks for a score nothing computes any more
     for page in ("betting.html", "prediction_detail.html"):

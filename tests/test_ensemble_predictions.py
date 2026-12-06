@@ -199,17 +199,7 @@ def test_ensemble_predictor():
                 "away_team": "Cagliari",
                 "date": "2026-02-09",
             }
-            test_factors = {
-                "home_factors": ["home_favorite"],
-                "away_factors": [],
-                "neutral_factors": [],
-                "home_lift": 0.12,
-                "away_lift": 0,
-                "n_home_factors": 1,
-                "n_away_factors": 0,
-            }
-
-            pred = ensemble.predict(test_match, test_factors, {}, include_components=True)
+            pred = ensemble.predict(test_match, {}, include_components=True)
 
             if pred:
                 results.add_pass("Ensemble prediction generated")
@@ -226,7 +216,7 @@ def test_ensemble_predictor():
                 # Check component predictions exist
                 components = pred.get("component_predictions", {})
                 if "factor" in components:
-                    results.add_pass("Factor component included")
+                    results.add_fail("Factor leg", "the typed factor leg is back among the components")
                 if "xg" in components:
                     results.add_pass("xG component included",
                                    f"H={components['xg']['prob_H']:.1%}")
@@ -298,53 +288,28 @@ def test_xg_predictions_realistic():
         results.add_fail("xG realism test", str(e)[:80])
 
 
-def test_ensemble_vs_factor_only():
-    """Test that ensemble provides different predictions than factor-only."""
-    print("\n=== Testing Ensemble vs Factor-Only ===")
+def test_the_served_1x2_is_the_models_component():
+    """With the real models loaded: the number on the row is the 1X2 model's
+    own (through the class bias its walk-forward measured), to the rounding."""
+    from config.settings import DATA_DIR, MODELS_DIR
+    from scripts.prediction.ensemble_prediction_engine import EnsemblePredictor
 
-    try:
-        from scripts.prediction.ensemble_prediction_engine import EnsemblePredictor
+    if not (MODELS_DIR / "universal" / "catboost_no_odds.cbm").exists():
+        pytest.skip("no 1X2 model on disk")
+    if not (DATA_DIR / "features" / "features_serie_a.parquet").exists():
+        pytest.skip("no feature frame on disk")
+    ensemble = EnsemblePredictor()
+    assert ensemble.initialize()
+    assert "ml" in ensemble.available_methods, "the 1X2 model is on disk and did not load"
 
-        ensemble = EnsemblePredictor()
-        if not ensemble.initialize():
-            results.add_fail("Ensemble not initialized", "Skip comparison test")
-            return
-
-        test_cases = [
-            ("Roma", "Cagliari"),
-            ("Inter", "Lecce"),
-            ("Juventus", "Lazio"),
-        ]
-
-        differences = []
-        for home, away in test_cases:
-            match = {"home_team": home, "away_team": away}
-            factors = {
-                "home_factors": ["home_favorite"],
-                "away_factors": [],
-                "neutral_factors": [],
-                "home_lift": 0.12,
-                "away_lift": 0,
-                "n_home_factors": 1,
-                "n_away_factors": 0,
-            }
-
-            pred = ensemble.predict(match, factors, {}, include_components=True)
-            if pred and "component_predictions" in pred:
-                factor_h = pred["component_predictions"].get("factor", {}).get("prob_H", 0)
-                ensemble_h = pred["probabilities"]["home"]
-                diff = abs(ensemble_h - factor_h)
-                differences.append(diff)
-
-        if differences:
-            avg_diff = np.mean(differences)
-            if avg_diff > 0.01:  # At least 1% difference on average
-                results.add_pass("Ensemble differs from factor-only",
-                               f"Avg difference: {avg_diff:.1%}")
-            else:
-                results.add_fail("Ensemble too similar", f"Avg diff: {avg_diff:.1%}")
-        else:
-            results.add_fail("No predictions generated", "Comparison failed")
-
-    except Exception as e:
-        results.add_fail("Ensemble vs factor test", str(e)[:80])
+    scored = 0
+    for home, away in (("Roma", "Cagliari"), ("Inter", "Lecce"), ("Juventus", "Lazio")):
+        pred = ensemble.predict({"home_team": home, "away_team": away}, {}, include_components=True)
+        assert pred is not None, f"{home} v {away}: no prediction"
+        model = pred["component_predictions"]["ml"]
+        assert pred["weights_applied"] == {"ml": 1.0} and pred["one_x_two_source"] == "model"
+        for side, key in (("home", "prob_H"), ("draw", "prob_D"), ("away", "prob_A")):
+            assert pred["probabilities"][side] == pytest.approx(model[key], abs=0.0006)
+            assert pred["betting_probabilities"][side] == pytest.approx(model[key], abs=0.0001)
+        scored += 1
+    assert scored == 3

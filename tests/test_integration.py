@@ -45,11 +45,11 @@ class TestUnifiedImports:
         assert UnifiedTrainer is not None
 
     def test_predict_unified_imports(self):
-        """predict_unified.py imports without error."""
-        from scripts.prediction.predict_unified import PredictionConfig, UnifiedPredictor
+        """predict_unified.py is the fixture loader and the label function, no predictor."""
+        from scripts.prediction.predict_unified import identify_all_factors, load_upcoming_matches
 
-        assert PredictionConfig is not None
-        assert UnifiedPredictor is not None
+        assert callable(load_upcoming_matches)
+        assert callable(identify_all_factors)
 
     def test_betting_unified_imports(self):
         """betting_unified.py imports without error."""
@@ -82,11 +82,9 @@ class TestUnifiedImports:
     def test_backward_compat_wrappers(self):
         """Backward-compatible wrapper functions exist and are callable."""
         from scripts.models.train_unified import load_and_prepare_data
-        from scripts.prediction.predict_unified import run_predictions
         from scripts.betting.betting_unified import generate_betting_slip
 
         assert callable(load_and_prepare_data)
-        assert callable(run_predictions)
         assert callable(generate_betting_slip)
 
     def test_feature_build_imports(self):
@@ -514,99 +512,6 @@ class TestTrainingPipeline:
 class TestPredictionPipeline:
     """Tests for the unified prediction pipeline."""
 
-    def test_prediction_config_defaults(self):
-        """PredictionConfig has sensible defaults."""
-        from scripts.prediction.predict_unified import PredictionConfig
-
-        cfg = PredictionConfig()
-        assert cfg.mode == "ensemble"
-        assert cfg.bankroll > 0
-        assert 0.0 < cfg.kelly_fraction <= 1.0
-        assert cfg.output_format in ("text", "json")
-        assert cfg.strategy in ("default", "volume", "selective", "ml_heavy", "xg_dominant")
-
-    def test_all_prediction_modes(self):
-        """All 5 prediction modes can create a PredictionConfig without error."""
-        from scripts.prediction.predict_unified import PredictionConfig
-
-        modes = ["ensemble", "factor", "xg", "ml", "market"]
-        for mode in modes:
-            cfg = PredictionConfig(mode=mode)
-            assert cfg.mode == mode
-
-    def test_predictor_instantiation(self):
-        """UnifiedPredictor can be instantiated in each mode."""
-        from scripts.prediction.predict_unified import PredictionConfig, UnifiedPredictor
-
-        for mode in ["ensemble", "factor", "xg", "ml", "market"]:
-            cfg = PredictionConfig(mode=mode)
-            predictor = UnifiedPredictor(cfg)
-            assert predictor.config.mode == mode
-            assert predictor.initialized is False
-
-    def test_factor_predict_produces_valid_probabilities(self):
-        """Factor-based prediction produces valid probabilities summing to ~1.0."""
-        from scripts.prediction.predict_unified import factor_predict, BASE_RATES
-
-        match = {"home_team": "Inter", "away_team": "Milan"}
-        factors = {
-            "home_factors": ["home_favorite", "big_stadium"],
-            "away_factors": [],
-            "neutral_factors": ["derby"],
-            "n_home_factors": 2,
-            "n_away_factors": 0,
-            "home_lift": 0.15,
-            "away_lift": 0.0,
-            "weather": {},
-        }
-        form_data = {"matchups": {}}
-
-        result = factor_predict(match, factors, form_data)
-
-        # Probabilities must exist
-        assert "probabilities" in result
-        probs = result["probabilities"]
-        assert "home" in probs
-        assert "draw" in probs
-        assert "away" in probs
-
-        # Each probability between 0 and 1
-        for key, val in probs.items():
-            assert 0.0 <= val <= 1.0, f"Probability {key}={val} out of [0,1]"
-
-        # Sum close to 1
-        total = probs["home"] + probs["draw"] + probs["away"]
-        assert abs(total - 1.0) < 0.02, f"Probabilities sum to {total}"
-
-    def test_factor_predict_with_market_anchor(self):
-        """Factor prediction with market_probs anchor uses dampened lifts."""
-        from scripts.prediction.predict_unified import factor_predict
-
-        match = {"home_team": "Roma", "away_team": "Cagliari"}
-        factors = {
-            "home_factors": ["home_favorite"],
-            "away_factors": [],
-            "neutral_factors": [],
-            "n_home_factors": 1,
-            "n_away_factors": 0,
-            "home_lift": 0.12,
-            "away_lift": 0.0,
-            "weather": {},
-        }
-        form_data = {"matchups": {}}
-        market_probs = {"prob_H": 0.55, "prob_D": 0.25, "prob_A": 0.20}
-
-        result = factor_predict(match, factors, form_data, market_probs=market_probs)
-
-        probs = result["probabilities"]
-        total = probs["home"] + probs["draw"] + probs["away"]
-        assert abs(total - 1.0) < 0.02
-
-        # Market-anchored prediction should be close to market
-        assert abs(probs["home"] - 0.55) < 0.15, (
-            "Market-anchored prediction should be within 15pp of market"
-        )
-
     def test_prediction_output_format(self, sample_prediction):
         """Predictions have required keys: probabilities, confidence, factors."""
         required_keys = {"match", "probabilities", "confidence"}
@@ -615,29 +520,15 @@ class TestPredictionPipeline:
         probs = sample_prediction["probabilities"]
         assert {"home", "draw", "away"} == set(probs.keys())
 
-    def test_base_rates_valid(self):
-        """BASE_RATES represent a valid probability distribution."""
-        from scripts.prediction.predict_unified import BASE_RATES
-
-        assert "home_win" in BASE_RATES
-        assert "draw" in BASE_RATES
-        assert "away_win" in BASE_RATES
-
-        total = BASE_RATES["home_win"] + BASE_RATES["draw"] + BASE_RATES["away_win"]
-        assert abs(total - 1.0) < 0.01, f"BASE_RATES 1X2 sum to {total}"
-
     def test_ensemble_weights_valid(self):
-        """ENSEMBLE_WEIGHTS sum to 1.0 and contain expected methods."""
-        from scripts.prediction.predict_unified import ENSEMBLE_WEIGHTS
+        """The weights in use sum to one and are the model's alone."""
+        from scripts.prediction.ensemble_prediction_engine import ENSEMBLE_WEIGHTS
 
-        total = sum(ENSEMBLE_WEIGHTS.values())
-        assert abs(total - 1.0) < 0.01, f"ENSEMBLE_WEIGHTS sum to {total}"
-
-        expected_methods = {"factor", "xg", "ml"}
-        assert expected_methods.issubset(set(ENSEMBLE_WEIGHTS.keys()))
+        assert abs(sum(ENSEMBLE_WEIGHTS.values()) - 1.0) < 1e-9
+        assert ENSEMBLE_WEIGHTS["ml"] == 1.0
 
     def test_identify_all_factors(self):
-        """Factor identification produces a structured output dict."""
+        """The labels of a match come back by side, with no number attached."""
         from scripts.prediction.predict_unified import identify_all_factors
 
         match = {
@@ -652,32 +543,13 @@ class TestPredictionPipeline:
                 },
             },
         }
-        weather_data = {}
 
-        result = identify_all_factors(match, form_data, weather_data)
+        result = identify_all_factors(match, form_data, {})
 
-        assert "home_factors" in result
-        assert "away_factors" in result
-        assert "neutral_factors" in result
-        assert "home_lift" in result
-        assert "away_lift" in result
-        assert isinstance(result["home_factors"], list)
-        assert isinstance(result["home_lift"], (int, float))
-
-    def test_stacking_bonuses(self):
-        """STACKING_BONUSES are defined for factor counts 1-5."""
-        from scripts.prediction.predict_unified import STACKING_BONUSES
-
-        for n in [1, 2, 3, 4, 5]:
-            assert n in STACKING_BONUSES
-            assert STACKING_BONUSES[n] > 0
-
-        # Bonuses should increase monotonically
-        for n in [2, 3, 4, 5]:
-            assert STACKING_BONUSES[n] > STACKING_BONUSES[n - 1], (
-                f"Stacking bonus {n}={STACKING_BONUSES[n]} should be > "
-                f"{n-1}={STACKING_BONUSES[n-1]}"
-            )
+        assert result["home_factors"] == ["home_favorite", "big_stadium"]
+        assert result["away_factors"] == [] and result["neutral_factors"] == []
+        assert result["n_home_factors"] == 2 and result["n_away_factors"] == 0
+        assert "home_lift" not in result and "away_lift" not in result
 
 
 # ============================================================================
@@ -1300,47 +1172,13 @@ class TestCrossModuleConsistency:
         )
 
     def test_base_rates_sum_to_one(self):
-        """Base rates in prediction and backtest modules are valid distributions."""
-        from scripts.prediction.predict_unified import BASE_RATES as PRED_RATES
+        """The backtest's base rates are a valid distribution."""
         from scripts.analysis.backtest_unified import BASE_RATES as BT_RATES
-
-        pred_total = PRED_RATES["home_win"] + PRED_RATES["draw"] + PRED_RATES["away_win"]
-        assert abs(pred_total - 1.0) < 0.01, (
-            f"predict_unified BASE_RATES sum to {pred_total}"
-        )
 
         bt_total = BT_RATES["H"] + BT_RATES["D"] + BT_RATES["A"]
         assert abs(bt_total - 1.0) < 0.01, (
             f"backtest_unified BASE_RATES sum to {bt_total}"
         )
-
-    def test_ensemble_weights_consistency(self):
-        """ENSEMBLE_WEIGHTS and ENSEMBLE_WEIGHTS_WITH_DEEP have matching keys."""
-        from scripts.prediction.predict_unified import (
-            ENSEMBLE_WEIGHTS,
-            ENSEMBLE_WEIGHTS_WITH_DEEP,
-        )
-
-        # WITH_DEEP should be a superset of ENSEMBLE_WEIGHTS keys
-        base_keys = set(ENSEMBLE_WEIGHTS.keys())
-        deep_keys = set(ENSEMBLE_WEIGHTS_WITH_DEEP.keys())
-        assert base_keys.issubset(deep_keys), (
-            f"Keys in ENSEMBLE_WEIGHTS but not WITH_DEEP: {base_keys - deep_keys}"
-        )
-
-        # Both should sum to ~1.0
-        assert abs(sum(ENSEMBLE_WEIGHTS.values()) - 1.0) < 0.01
-        assert abs(sum(ENSEMBLE_WEIGHTS_WITH_DEEP.values()) - 1.0) < 0.01
-
-    def test_fallback_weights_all_valid(self):
-        """All fallback weight sets sum to 1.0."""
-        from scripts.prediction.predict_unified import FALLBACK_WEIGHTS
-
-        for name, weights in FALLBACK_WEIGHTS.items():
-            total = sum(weights.values())
-            assert abs(total - 1.0) < 0.01, (
-                f"Fallback weights '{name}' sum to {total}"
-            )
 
     def test_kelly_fraction_consistent(self):
         """Kelly fraction defaults match between prediction and betting configs."""

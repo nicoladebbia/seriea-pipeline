@@ -201,7 +201,7 @@ def _refresh_predictions():
     log.info("Refreshing predictions with new model...")
     try:
         from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
-        result = run_ensemble_predictions(use_ensemble=True)
+        result = run_ensemble_predictions()
         n = result.get("n_predictions", 0)
         log.info("Predictions refreshed: %d matches predicted with new model", n)
         return True

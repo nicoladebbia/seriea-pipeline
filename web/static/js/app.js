@@ -211,8 +211,8 @@ function probBarHTML(probs) {
 // --- Mini Prob Bars (component methods) ---
 function miniProbBarsHTML(methods) {
   if (!methods || typeof methods !== 'object') return '<span class="text-small text-tertiary">No component data</span>';
-  const names = ['factor', 'xg', 'ml', 'player_xg', 'deep', 'market'];
-  const labels = { factor: 'Factor', xg: 'xG', ml: 'ML', player_xg: 'Plyr xG', deep: 'Deep', market: 'Market' };
+  const names = ['ml', 'xg', 'player_xg', 'market'];
+  const labels = { ml: 'Model', xg: 'xG', player_xg: 'Line-up xG', market: 'Price' };
   let html = '';
   for (const n of names) {
     const m = methods[n];

@@ -106,74 +106,39 @@ def test_deep_learning_imports_without_torch_and_names_the_reason_once():
     assert out["unknown"] == "AttributeError"
 
 
-def test_engine_imports_without_torch_and_reports_deep_unavailable():
-    out = _child(
-        """
-        import json
-        import logging
-
-        import scripts.prediction.ensemble_prediction_engine as eng
-
-        warnings = []
-
-
-        class _Capture(logging.Handler):
-            def emit(self, record):
-                if record.levelno >= logging.WARNING:
-                    warnings.append(record.getMessage())
-
-
-        eng.log.addHandler(_Capture())
-        # a weight source that DOES give the deep method weight: the worst case
-        predictor = eng.EnsemblePredictor(
-            weights={**eng.ENSEMBLE_WEIGHTS_WITH_DEEP, "deep": 0.05}, live_mode=False
-        )
-        joined = predictor._init_deep()
-        print(json.dumps({
-            "flag": eng.DEEP_LEARNING_AVAILABLE,
-            "joined": joined,
-            "methods": predictor.available_methods,
-            "predictor_is_none": predictor.deep_predictor is None,
-            "warnings": warnings,
-        }))
-        """,
-        block_torch=True,
-    )
-    assert out["flag"] is False
-    assert out["joined"] is False
-    assert "deep" not in out["methods"]
-    assert out["predictor_is_none"] is True
-    assert any("PyTorch is not installed" in w and "deep" in w.lower() for w in out["warnings"]), out["warnings"]
-
-
-def test_production_weights_never_import_torch():
-    """The premise that took torch out of the default install: the deep method has no
-    weight, so the engine must not load torch at all — installed or not. If this fails
-    because the deep method was given weight, torch is a real dependency again: move it
-    back out of the optional `deep` extra in pyproject.toml."""
-    out = _child(
-        """
+def test_the_engine_has_no_deep_leg_and_never_imports_torch():
+    """The engine once imported torch into every pipeline process for a method
+    whose share was 0 (torch's bundled libomp next to the one xgboost / lightgbm
+    load: a segfault). The leg is out of the engine since 2026-12-05: only the
+    legs in MIX_LEGS can hold a share of the served 1X2, and a share for
+    anything else is refused. With or without torch installed, building a
+    predictor loads neither torch nor the deep module."""
+    code = """
         import json
 
         import scripts.prediction.ensemble_prediction_engine as eng
 
         predictor = eng.EnsemblePredictor(weights=dict(eng.ENSEMBLE_WEIGHTS), live_mode=False)
-        joined = predictor._init_deep()
+        try:
+            eng.EnsemblePredictor(weights={**eng.ENSEMBLE_WEIGHTS, "deep": 0.05}, live_mode=False)
+            refused = False
+        except ValueError:
+            refused = True
         print(json.dumps({
-            "deep_weight": eng.ENSEMBLE_WEIGHTS.get("deep", 0),
-            "deep_weight_six_methods": eng.ENSEMBLE_WEIGHTS_WITH_DEEP["deep"],
-            "joined": joined,
+            "mix_legs": list(eng.MIX_LEGS),
+            "refused": refused,
+            "has_deep_hook": hasattr(predictor, "_init_deep") or hasattr(eng, "DEEP_LEARNING_AVAILABLE"),
             "torch_loaded": "torch" in sys.modules,
             "deep_module_loaded": "models.deep_learning" in sys.modules,
         }))
-        """,
-        block_torch=False,
-    )
-    assert out["deep_weight"] == 0
-    assert out["deep_weight_six_methods"] == 0
-    assert out["joined"] is False
-    assert out["torch_loaded"] is False
-    assert out["deep_module_loaded"] is False
+        """
+    for block_torch in (True, False):
+        out = _child(code, block_torch=block_torch)
+        assert "deep" not in out["mix_legs"]
+        assert out["refused"] is True
+        assert out["has_deep_hook"] is False
+        assert out["torch_loaded"] is False
+        assert out["deep_module_loaded"] is False
 
 
 @pytest.mark.skipif(not TORCH_INSTALLED, reason="torch (the optional `deep` extra) is not installed")

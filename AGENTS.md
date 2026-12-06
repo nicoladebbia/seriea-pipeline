@@ -52,10 +52,12 @@ Layout:
   `TimeSeriesSplitter` season folds, XGBoost-importance feature selection, CatBoost
   early stop 150 rounds, isotonic calibration, artifacts in
   `data/models/universal/over_under/`), `goal_process.py` (minute-resolved simulator)
-- `scripts/prediction/ensemble_prediction_engine.py` — 1X2 ensemble. Default weights
-  `factor 0.035, xg 0.124, ml 0.605, player_xg 0.032, market 0.205`; overridable by
-  `data/models/ensemble_weights.json` / `optimized_weights.json` written by the
-  component ledger's gated refit. Appends every live prediction to
+- `scripts/prediction/ensemble_prediction_engine.py` — the prediction engine. The served
+  1X2 is the no-odds CatBoost alone, through its measured class bias (`ENSEMBLE_WEIGHTS`
+  = `{"ml": 1.0, ...}` since 2026-12-05; the typed blend, the factor lifts and the price
+  inside it are gone). The xG, line-up xG and price legs are computed beside it and
+  graded; a leg gets a share only from `data/models/ensemble_weights.json`, written by the
+  component ledger's gated refit (paired z >= 2.5), the price never. Appends every live prediction to
   `data/predictions/prediction_ledger.jsonl` (§6).
 - `scripts/betting/` — `betting_unified.py` (real-money engine), `picks.py` (per-match
   line + paper journal), `inplay.py` (paper in-play engine), `market_promotion.py`

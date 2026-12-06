@@ -924,13 +924,12 @@ def check_calibration_drift() -> Dict:
     window whose newest entry is over CALIB_MAX_AGE_DAYS old — an ECE computed
     entirely on last season is not live drift no matter how it is thresholded.
 
-    Grades the MONEY PATH, not the display layer (isolated 2026-06-11):
-    display "probabilities" carry a deliberate draw-boost + temperature
-    sharpening (ECE ~0.11 by design, accuracy/draw-recall trade) while the
-    raw blend the betting system prices with sat at ~0.06. Preference order:
-    archived betting_probabilities -> raw blend reconstructed from
-    component_predictions with ENSEMBLE_WEIGHTS -> display (last resort,
-    labeled). display_ece is reported informationally either way.
+    Grades the archived ``betting_probabilities`` (the number the betting
+    layer reads), else the displayed ``probabilities``. The two are the same
+    number since 2026-12-05 (the served 1X2 is the model's, nothing laid over
+    it); on older archive rows the display carried a draw boost and a
+    temperature (ECE ~0.11 by design) and is labelled when it is all a row
+    has. display_ece is reported informationally either way.
     """
     CALIB_WINDOW = 100
     CALIB_MIN_N = 60
@@ -958,29 +957,10 @@ def check_calibration_drift() -> Dict:
         res = {r["key"]: (int(r["home_score"]), int(r["away_score"]))
                for _, r in m.iterrows()}
 
-        # ENSEMBLE_WEIGHTS mirror (scripts/prediction/ensemble_prediction_engine.py)
-        # for reconstructing the raw money-path blend from archived components.
-        weights = {"factor": 0.035, "xg": 0.124, "ml": 0.605,
-                   "player_xg": 0.032, "market": 0.205}
-
         def _money_probs(p: dict) -> tuple[dict | None, str]:
             bp = p.get("betting_probabilities") or {}
             if bp.get("home"):
                 return bp, "betting_probabilities"
-            cp = p.get("component_predictions") or {}
-            acc, wsum = [0.0, 0.0, 0.0], 0.0
-            for name, w in weights.items():
-                c = cp.get(name) or {}
-                if "prob_H" in c:
-                    s = float(c["prob_H"]) + float(c["prob_D"]) + float(c["prob_A"])
-                    if s > 0:
-                        acc[0] += w * float(c["prob_H"]) / s
-                        acc[1] += w * float(c["prob_D"]) / s
-                        acc[2] += w * float(c["prob_A"]) / s
-                        wsum += w
-            if wsum >= 0.5:
-                return ({"home": acc[0] / wsum, "draw": acc[1] / wsum,
-                         "away": acc[2] / wsum}, "raw_blend")
             disp = p.get("probabilities") or {}
             return (disp or None), "display"
 
@@ -2079,6 +2059,51 @@ def check_managers_on_file() -> Dict:
                       f"{age_days * 24:.0f}h ago"}
 
 
+def check_served_1x2() -> Dict:
+    """Is every 1X2 on file the gated model's, on the row the feature build
+    made for its fixture?
+
+    The served 1X2 is the 1X2 model alone, and two other things can stand
+    behind a number that looks the same on the page. With no model on file, or
+    one that could not be loaded, the xG models' Poisson stands in
+    (``one_x_two_source`` "stand_in"). And a fixture with no served row is
+    scored on a row put together from each club's last played match
+    (``feature_source`` "cache"), which no model was trained on;
+    check_engine_row_parity cannot name it, it walks the served rows. The
+    engine writes both on the prediction, and until 2026-12-05 nothing read
+    either: a model file that failed to load meant sixteen stand-in numbers
+    under a header that said "gated model".
+    """
+    path = DATA_DIR / "upcoming" / "predictions.json"
+    if not path.exists():
+        return {"status": "OK", "detail": "no predictions on file", "stand_in": [], "off_the_row": []}
+    try:
+        rows = json.loads(path.read_text()).get("predictions") or []
+    except (OSError, ValueError, AttributeError) as e:
+        return {"status": "WARNING", "detail": f"predictions.json could not be read: {type(e).__name__}: {e}",
+                "stand_in": [], "off_the_row": []}
+
+    def _name(row: dict) -> str:
+        return f"{row.get('home_team')} vs {row.get('away_team')}"
+
+    rows = [r for r in rows if isinstance(r, dict)]
+    stand_in = sorted(_name(r) for r in rows if r.get("one_x_two_source") != "model")
+    off_the_row = sorted(_name(r) for r in rows if r.get("feature_source") != "pipeline")
+    problems = []
+    if stand_in:
+        problems.append(f"{len(stand_in)} of {len(rows)} 1X2 on file are not the gated model's "
+                        f"({', '.join(stand_in[:4])}{' ...' if len(stand_in) > 4 else ''}): the model is not on file "
+                        "or could not be loaded, and the xG models' Poisson stands in")
+    if off_the_row:
+        problems.append(f"{len(off_the_row)} of {len(rows)} fixtures were scored on a row made from each club's last "
+                        f"match, not the fixture's own ({', '.join(off_the_row[:4])}"
+                        f"{' ...' if len(off_the_row) > 4 else ''}): the served rows do not hold them")
+    if problems:
+        return {"status": "WARNING", "detail": "; ".join(problems), "stand_in": stand_in, "off_the_row": off_the_row}
+    return {"status": "OK", "stand_in": [], "off_the_row": [],
+            "detail": f"all {len(rows)} 1X2 on file are the gated model's, each on its fixture's own row"}
+
+
 GRADE_GRACE_HOURS = 36  # the match's own day plus the overnight ingest; the archive dates a match, it does not time it
 
 
@@ -2317,6 +2342,7 @@ def run_health_check() -> Dict:
         "managers_on_file": check_managers_on_file(),
         "club_calendars": check_club_calendars(),
         "predictions_graded": check_predictions_graded(),
+        "served_1x2": check_served_1x2(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
         "calibration_drift": check_calibration_drift(),
@@ -2452,6 +2478,10 @@ def run_health_check() -> Dict:
     grading = result.get("predictions_graded", {})
     if grading.get("status") in ("WARNING", "CRITICAL"):
         issues.append((grading["status"], f"Prediction grading: {grading.get('detail')}"))
+
+    served_1x2 = result.get("served_1x2", {})
+    if served_1x2.get("status") == "WARNING":
+        issues.append(("WARNING", f"Served 1X2: {served_1x2.get('detail')}"))
 
     crew = result.get("managers_on_file", {})
     if crew.get("status") == "WARNING":

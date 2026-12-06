@@ -187,7 +187,6 @@ ignore = [
 "scripts/legacy/*" = ["ALL"]  # Ignore legacy scripts
 # --- deferred, per file: the rule stays enforced everywhere else ---
 "features/creative_factors.py" = ["UP034"]
-"features/prediction_calibration.py" = ["UP024"]
 "ml/correction_layer.py" = ["UP024"]
 "ml/statistical_validation.py" = ["S607"]
 "scraper/cloudflare_solver.py" = ["UP031"]
@@ -322,11 +321,9 @@ module = [
     "features.market_intelligence",
     "features.match_patterns",
     "features.player_xg_model",
-    "features.prediction_calibration",
     "features.referee",
     "features.sentiment_analysis",
     "features.transfer_impact_analysis",
-    "features.value_betting",
     "features.venue",
     # ml: 11 modules, 110 errors
     "ml.calibration",
@@ -469,7 +466,6 @@ module = [
     "scripts.prediction.h2h_generator",
     "scripts.prediction.match_stats_predictor",
     "scripts.prediction.predict_league",
-    "scripts.prediction.predict_unified",
     "scripts.prediction.sentiment_analyzer",
     "scripts.prediction.settle_shadow_log",
     "scripts.prediction.weather_integration",

@@ -1,30 +1,23 @@
 #!/usr/bin/env python3
-"""ENSEMBLE PREDICTION ENGINE - Combines All Prediction Methods
+"""The prediction engine: one row per upcoming fixture.
 
-This engine combines three prediction approaches for maximum accuracy:
+The served 1X2 is the no-odds CatBoost the release gate scores, through the
+class bias its walk-forward measured (see ENSEMBLE_WEIGHTS below for what stood
+here before and how it scored). Beside it, on the same row and graded ex ante
+by scripts.prediction.component_ledger:
 
-1. FACTOR-BASED (40% weight)
-   - Validated factors from 21 seasons
-   - Interpretable and robust
-   - Current production system
+- the xG models (expected goals per side, and their Poisson 1X2);
+- the line-up xG leg (the eleven expected to start, or the confirmed sheet);
+- the bookmakers' de-vigged price, when one is on file;
+- the O/U models' P(over) per line, which is what the betting layer prices.
 
-2. XG-BASED (40% weight)
-   - Predicts home_xG and away_xG using regression
-   - Converts to win probabilities using Poisson distribution
-   - This is how bookmakers actually work
-
-3. ML CLASSIFIER (20% weight)
-   - CatBoost trained on 51 features
-   - 52.8% CV accuracy
-   - Captures patterns humans miss
-
-Expected improvement: 50.8% -> 55%+ accuracy
+Never quote an accuracy from here: scripts/diagnostics/print_model_status.py.
 """
 
-import importlib.util
 import json
 import logging
 import os
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -88,28 +81,6 @@ try:
 except ImportError:
     SENTIMENT_AVAILABLE = False
 
-# Phase 5: Deep Learning Models. OPTIONAL (the `deep` extra = torch) and only DETECTED
-# here: models.deep_learning, and torch with it, is imported by _init_deep() when the
-# method has weight. Its weight is 0 from every production source, and importing torch
-# into each pipeline process for nothing put its bundled libomp next to the one
-# xgboost/lightgbm load (segfault) — and without torch the import took the engine down.
-try:
-    DEEP_LEARNING_AVAILABLE = importlib.util.find_spec("torch") is not None
-except (ImportError, ValueError):
-    DEEP_LEARNING_AVAILABLE = False
-
-# Import Phase 6: the pick and its confidence class
-try:
-    from features.prediction_calibration import (
-        BETTING_STRATEGIES,
-        CalibrationPipeline,
-        list_strategies,
-    )
-
-    CALIBRATION_AVAILABLE = True
-except ImportError:
-    CALIBRATION_AVAILABLE = False
-
 # Import Phase 7: Prediction Correction Layer (Static + Rolling bias correction)
 try:
     from ml.correction_layer import (
@@ -128,96 +99,91 @@ except ImportError:
 from scripts.utils.match_timing import _is_future, _load_sofascore_fixtures
 
 # Import existing components
-try:
-    from scripts.prediction.current_form_calculator import calculate_all_forms
-    from scripts.prediction.predict_unified import (
-        BASE_RATES,
-        FACTOR_LIFTS,
-        STACKING_BONUSES,
-        generate_prediction,
-        identify_all_factors,
-        load_upcoming_matches,
-    )
-    from scripts.prediction.referee_integration import analyze_referee_impact
-    from scripts.prediction.weather_integration import fetch_all_match_weather
-except ImportError:
-    from scripts.prediction.current_form_calculator import calculate_all_forms
-    from scripts.prediction.predict_unified import (
-        BASE_RATES,
-        generate_prediction,
-        identify_all_factors,
-        load_upcoming_matches,
-    )
-    from scripts.prediction.referee_integration import analyze_referee_impact
-    from scripts.prediction.weather_integration import fetch_all_match_weather
+from scripts.prediction.current_form_calculator import calculate_all_forms
+from scripts.prediction.predict_unified import identify_all_factors, load_upcoming_matches
+from scripts.prediction.referee_integration import analyze_referee_impact
+from scripts.prediction.weather_integration import fetch_all_match_weather
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
 
 # =============================================================================
-# ENSEMBLE WEIGHTS
+# WHAT THE SERVED 1X2 IS
 # =============================================================================
 
-# When a match has NO pipeline-built feature row (data/features/upcoming_features_
-# {league}.parquet, written by the daily build) the FeatureBuilder falls back to
-# its cache-from-last-row approximation, which cannot reproduce training
-# features (2026-08-31: 8/126 exact, ML L1 0.22). The ML weight is scaled by
-# this factor on those matches and the remainder renormalised over the others.
-ML_CACHE_FALLBACK_SCALE = 0.5
+# The served 1X2 is the model the release gate scores (the no-odds CatBoost,
+# through the class bias its walk-forward measured), alone. Until 2026-12-05 it
+# was a blend on typed weights: 60.5% that model, 20.5% the bookmakers' price,
+# 12.4% the xG models' Poisson, 3.5% a table of typed "factor lifts" (big
+# stadium +15, home favourite +12, a stacking bonus ...) and 3.2% line-up xG;
+# and with no price on file a second typed table, in which the factor lifts
+# carried 35-40% and the gate's model 20%. Scored on the 1X2 model's own 1,274
+# walk-forward matches (log-loss):
+#   model alone 0.9797 | xG leg 0.9822 | factor leg 1.0235 (z +4.9 against the
+#   model: it said home 35% where home won 24%) | the no-price blend 0.9832
+#   (z +0.7: no better than the model it diluted to a fifth);
+#   with a price: blend 0.9666, model 0.9765, the price itself 0.9569. The
+#   blend beat the model by the price inside it (z -5.0) and still lost to the
+#   price (z +2.7): neither the model's view nor the best forecast.
+# So: the model's number is the model's, and the price is shown beside it
+# (``market_implied``), never mixed into it. The price is the bar here as it is
+# for the O/U lines.
+#
+# Every leg is still computed, written to ``component_predictions`` and graded
+# ex ante by scripts.prediction.component_ledger. A leg other than the model
+# gets a share only from that ledger's refit (paired z >= REFIT_Z on a
+# time-ordered holdout, data/models/ensemble_weights.json). The price is not a
+# candidate. The xG leg at the old 17% of the model's share measured -0.0029
+# (z -2.6) on the walk-forward; a share fitted on earlier folds only measured
+# z -1.1, so it starts at nothing and has to earn it there.
+MIX_LEGS = ("ml", "xg", "player_xg")
+ENSEMBLE_WEIGHTS = {"ml": 1.0, "xg": 0.0, "player_xg": 0.0}
 
-ENSEMBLE_WEIGHTS = {
-    "factor": 0.035,  # Market-anchored + situational factors
-    "xg": 0.124,  # xG + Poisson distribution
-    "ml": 0.605,  # ML classifier (no-odds CatBoost, 126 features)
-    "player_xg": 0.032,  # Player-level xG
-    "market": 0.205,  # Market-implied probabilities
-}
-# Phase 6 (Apr 26 2026) attempted to lift market weight 0.205→0.305 based on
-# an offline 2-component sweep showing +2.7pp accuracy. Reverted: the original
-# sweep used Pinnacle odds for all 330 matches, but production has Pinnacle for
-# only 200/330 (post-Jan 2026 odds gap). Honest re-test under current odds
-# availability shows -0.3pp on accuracy and only +0.004 log-loss improvement.
-# Feature-prune retrain (126→75) was also REJECTED — CV acc 0.508 < 0.52.
-# Net: no production change shipped from Phase 6. Stress-tested measurement
-# system reset to honest thresholds. ML T=0.75, draw_boost=1.12, post_T=0.90.
+# With no 1X2 model on file the xG models' Poisson stands in (0.9822 against
+# the model's 0.9797 on the same matches, z +0.4) and the row says so
+# (``one_x_two_source``). With neither there is no 1X2 for the match: nothing
+# typed is served under the model's name.
+STAND_IN_LEG = "xg"
 
-# Deep learning weights: DISABLED (0%).
-# LSTM/Transformer accuracy 45-46% (near random on 3-way classification).
-# Root causes: random_split ignores temporal order (data leakage), and 7,829
-# matches is too small for deep learning. Keeping infrastructure for future
-# use when we have 30k+ multi-league matches.
-# NOTE: These weights MUST match ENSEMBLE_WEIGHTS with deep=0.00 added.
-# Deep learning is loaded in production, so this dict is used for the
-# 6-method case. If deep ever gets real weight, re-optimize all weights.
-ENSEMBLE_WEIGHTS_WITH_DEEP = {
-    "factor": 0.035,
-    "xg": 0.124,
-    "ml": 0.605,  # 126-feature no-odds CatBoost
-    "player_xg": 0.032,
-    "deep": 0.00,  # Disabled: insufficient data for deep learning
-    "market": 0.205,
-}
 
-# Fallback weights if a method fails
-# Derived proportionally from ENSEMBLE_WEIGHTS (factor=0.035, xg=0.124, ml=0.605, player_xg=0.032, market=0.205)
-FALLBACK_WEIGHTS = {
-    # ML fails: redistribute across factor+xg+pxg+market (0.396)
-    "factor_xg_player_market": {"factor": 0.09, "xg": 0.31, "player_xg": 0.08, "market": 0.52},
-    # ML + market fail: redistribute across factor+xg+pxg (0.191)
-    "factor_xg_player": {"factor": 0.18, "xg": 0.65, "player_xg": 0.17},
-    # player_xg fails: redistribute across factor+xg+ml+market (0.969)
-    "factor_xg_ml_market": {"factor": 0.04, "xg": 0.13, "ml": 0.62, "market": 0.21},
-    # ML+player+market fail: only factor+xg (0.159)
-    "factor_xg": {"factor": 0.22, "xg": 0.78},
-    # xG+player fail: factor+ml+market (0.845)
-    "factor_ml_market": {"factor": 0.04, "ml": 0.72, "market": 0.24},
-    # xG+player+market fail: factor+ml only (0.640)
-    "factor_ml": {"factor": 0.05, "ml": 0.95},
-    # xG+ML+player fail: factor+market (0.240)
-    "factor_market": {"factor": 0.15, "market": 0.85},
-    # Everything except factor fails
-    "factor_only": {"factor": 1.0},
-}
+def pick_of(probs: Dict[str, float]) -> tuple[str, float]:
+    """The pick and its confidence: the most probable outcome and ITS probability.
+
+    A tie goes home before away before draw. The confidence is read off the
+    picked outcome, never taken as the largest of the three: with a rule that
+    picked anything but the leader the two differ (an archived Bologna v
+    Udinese said DRAW at 0.4016, the home win's number). There is no such rule;
+    a "draw candidate" override that flipped the pick within 3 points of the
+    leader was deleted on 2026-09-07 (5 flips in four seasons, 2 right, where
+    the leader was also right on 2). Do not add a pick-level rule without a
+    pick-level measurement.
+    """
+    prob_H, prob_D, prob_A = probs["prob_H"], probs["prob_D"], probs["prob_A"]
+    if prob_H >= prob_D and prob_H >= prob_A:
+        predicted = "HOME"
+    elif prob_A >= prob_D:
+        predicted = "AWAY"
+    else:
+        predicted = "DRAW"
+    return predicted, {"HOME": prob_H, "DRAW": prob_D, "AWAY": prob_A}[predicted]
+
+
+def confidence_level(pick_probability: float) -> str:
+    """The pick's probability as a class, for sorting and for the page."""
+    if pick_probability >= 0.58:
+        return "VERY HIGH"
+    if pick_probability >= 0.48:
+        return "HIGH"
+    if pick_probability >= 0.40:
+        return "MEDIUM-HIGH"
+    if pick_probability >= 0.33:
+        return "MEDIUM"
+    return "LOW"
+
+
+def _has_nan(probs: Dict) -> bool:
+    """A leg's 1X2 with a blank in it (a model that could not score the row)."""
+    return any(probs.get(k) is None or np.isnan(probs[k]) for k in ("prob_H", "prob_D", "prob_A"))
 
 
 def trained_blank_fills(feature_names, impute=None) -> Dict[str, float]:
@@ -411,11 +377,8 @@ class XGPredictor:
 
 
 class MLClassifier:
-    """Multi-model ensemble classifier for match outcome prediction.
-
-    Priority: WeightedAverageEnsemble (3-model blend: XGB + LGB + CB)
-            > single CatBoost (catboost_upcoming.cbm)
-    """
+    """The 1X2 model: for Serie A the no-odds CatBoost the release gate scores,
+    or nothing (the engine then serves its stand-in and says so on the row)."""
 
     def __init__(self, league: str = "serie_a"):
         self.model = None
@@ -427,15 +390,6 @@ class MLClassifier:
         # What the trainer measured the model is best served through: a constant
         # per class on the log-probability, or None = the raw model (ml.calibration).
         self._class_bias: list[float] | None = None
-        # Post-calibration draw boost. CV said boost=0.30 helped (+18pp draw recall,
-        # near-zero accuracy cost). PAPER TRADE on 150 latest SA matches said the
-        # opposite: boost overshoots draw participation 6.5× (14 → 91 draw bets),
-        # win rate on those collapses (57% → 24%), flat ROI flips +19% → -11%.
-        # Diagnosis: CV measures classification recall; betting ROI measures market
-        # efficiency — they diverge here. Default 0.0 (disabled) until a smarter
-        # boost (e.g. only when raw P(D) > threshold) is designed and validated.
-        # See docs/2026-04-28_paper_trade_h4_negative.md.
-        self._draw_boost = float(os.environ.get("DRAW_BOOST", "0.0"))
         # Last prepared feature vector + its drift report, for explain_last()
         # and the serving-skew tripwire (P1: skewed features served for months
         # with no instrument to notice).
@@ -449,110 +403,60 @@ class MLClassifier:
         return MODELS_DIR / self.league
 
     def load_model(self) -> bool:
-        """Load trained ML models.
+        """Load the 1X2 model.
 
-        For Serie A:
-          Priority: no-odds CatBoost (independent signal, no market overlap)
-                  > multi-model ensemble (XGB + LGB + CB)
-                  > single CatBoost (catboost_upcoming.cbm)
+        Serie A: the no-odds CatBoost the release gate scored
+        (retrain_no_odds_catboost), with the class bias its walk-forward
+        measured, or nothing. Two older models used to be tried after it (a
+        three-model blend, then ``catboost_upcoming.cbm``, which was trained
+        with the odds): no gate had scored either, and whichever loaded was
+        served under the gated model's name. A model file that is there and
+        cannot be read is an ERROR: the run serves the stand-in for every
+        fixture until it is fixed.
 
-        For other leagues:
-          Priority: league-specific ensemble (XGB + LGB + CB)
-                  > league-specific CatBoost (catboost_latest.cbm)
+        Another league: its own directory (``_load_league_model``).
         """
-        # --- Non-Serie A: load from league-specific model directory ---
         if self.league != "serie_a":
             return self._load_league_model()
 
-        # --- Serie A: original priority chain ---
-        # Priority 1: No-odds CatBoost — provides independent signal that
-        # doesn't overlap with the market predictor. Backtested at +2.6pp
-        # accuracy improvement over the odds-based ensemble.
-        try:
-            from catboost import CatBoostClassifier
-
-            no_odds_path = MODELS_DIR / "universal" / "catboost_no_odds.cbm"
-            no_odds_meta = MODELS_DIR / "universal" / "catboost_no_odds_metadata.json"
-            if no_odds_path.exists():
-                self.model = CatBoostClassifier()
-                self.model.load_model(str(no_odds_path))
-                self.feature_names = list(self.model.feature_names_)
-                meta: dict = {}
-                if no_odds_meta.exists():
-                    try:
-                        with open(no_odds_meta) as f:
-                            meta = json.load(f)
-                    except (OSError, ValueError) as meta_e:
-                        log.warning(
-                            "1X2 model metadata unreadable (%s): the model is served raw, with no class-bias correction",
-                            meta_e,
-                        )
-                if not self.feature_names:
-                    self.feature_names = meta.get("feature_names", [])
-                self.loaded = True
-                from ml.calibration import served_class_bias
-
-                self._class_bias = served_class_bias(meta)
-                log.info(
-                    "Loaded no-odds CatBoost (%d features, %s) — independent ML signal",
-                    len(self.feature_names),
-                    f"class bias {self._class_bias}" if self._class_bias else "served raw",
-                )
-                return True
-        except Exception as e:
-            log.info("No-odds model not available (%s), trying ensemble", e)
-
-        # Priority 2: Multi-model ensemble (XGB + LGB + CB with blend weights)
-        try:
-            from ml.ensemble import WeightedAverageEnsemble
-
-            ens = WeightedAverageEnsemble.load("universal")
-            ens.blend_calibrator = None
-            self.ensemble = ens
-            self.use_ensemble = True
-            self.feature_names = ens.feature_names
-            self.loaded = True
-            log.info(
-                "Loaded multi-model ensemble (%d features, weights: %s)",
-                len(self.feature_names),
-                ", ".join(f"{mt}={w:.3f}" for mt, w in zip(ens.model_order, ens.weights)),
-            )
-            return True
-        except Exception as e:
-            log.info("Ensemble not available (%s), falling back to single CatBoost", e)
-
-        # Priority 3: Single CatBoost model
-        try:
-            from catboost import CatBoostClassifier
-
-            v1_path = MODELS_DIR / "universal" / "catboost_upcoming.cbm"
-            v2_path = MODELS_DIR / "universal" / "catboost_upcoming_v2.cbm"
-            primary_meta = MODELS_DIR / "universal" / "catboost_upcoming_v2_metadata.json"
-
-            if v1_path.exists():
-                model_path = v1_path
-            elif v2_path.exists():
-                model_path = v2_path
-            else:
-                log.warning("ML classifier not found. Run training first.")
-                return False
-
-            self.model = CatBoostClassifier()
-            self.model.load_model(str(model_path))
-            self.feature_names = list(self.model.feature_names_)
-
-            if not self.feature_names and primary_meta.exists():
-                with open(primary_meta) as f:
-                    meta = json.load(f)
-                    self.feature_names = meta.get("feature_names", [])
-
-            self.loaded = True
-            log.info(f"Loaded single CatBoost from {model_path.name} with {len(self.feature_names)} features")
-            return True
-
-        except Exception as e:
-            log.error(f"Failed to load ML classifier: {e}")
+        no_odds_path = MODELS_DIR / "universal" / "catboost_no_odds.cbm"
+        no_odds_meta = MODELS_DIR / "universal" / "catboost_no_odds_metadata.json"
+        if not no_odds_path.exists():
+            log.warning("No 1X2 model on file (%s): train one with retrain_no_odds_catboost", no_odds_path.name)
             return False
+        try:
+            from catboost import CatBoostClassifier
+
+            model = CatBoostClassifier()
+            model.load_model(str(no_odds_path))
+            feature_names = list(model.feature_names_)
+        except Exception as e:  # noqa: BLE001 - whatever stops the load, the model is not served
+            log.error("The 1X2 model on file could not be loaded (%s: %s): no fixture is served by it", type(e).__name__, e)
+            return False
+        meta: dict = {}
+        if no_odds_meta.exists():
+            try:
+                with open(no_odds_meta) as f:
+                    meta = json.load(f)
+            except (OSError, ValueError) as meta_e:
+                log.warning(
+                    "1X2 model metadata unreadable (%s): the model is served raw, with no class-bias correction",
+                    meta_e,
+                )
+        if not isinstance(meta, dict):
+            meta = {}
+        from ml.calibration import served_class_bias
+
+        self.model = model
+        self.feature_names = feature_names or meta.get("feature_names", [])
+        self._class_bias = served_class_bias(meta)
+        self.loaded = True
+        log.info(
+            "Loaded the 1X2 model (%d features, %s)",
+            len(self.feature_names),
+            f"class bias {self._class_bias}" if self._class_bias else "served raw",
+        )
+        return True
 
     def _load_league_model(self) -> bool:
         """Load models from a league-specific directory (non-Serie A).
@@ -640,15 +544,6 @@ class MLClassifier:
                 from ml.calibration import apply_class_bias
 
                 proba = apply_class_bias(proba, self._class_bias)
-
-            # Post-calibration draw boost (architectural fix for draw recall).
-            # Class index 1 is Draw (proba[H, D, A]). Multi-seed verified: +18pp
-            # draw recall at boost=0.30, ~0pp accuracy cost. Disable via env var
-            # DRAW_BOOST=0.0 if needed.
-            if self._draw_boost > 0.0:
-                proba = proba.copy()
-                proba[1] = proba[1] * (1.0 + self._draw_boost)
-                proba = proba / proba.sum()
 
             return {
                 "prob_H": float(proba[0]),
@@ -2295,37 +2190,28 @@ class OverUnderPredictor:
 
 
 class EnsemblePredictor:
-    """Combines Factor, xG, ML, and Player-level predictions."""
+    """One prediction per fixture: the served 1X2 and every leg beside it."""
 
     def __init__(
         self,
         weights: Dict[str, float] = None,
-        strategy: str = "default",
         live_mode: bool = True,
         league: str = "serie_a",
     ):
-        self.strategy = strategy
         self.league = league
         # live_mode=True logs predictions to the ledger for rolling corrections.
         # Set to False for backtests / analysis to avoid polluting the ledger.
         self.live_mode = live_mode
 
+        # The model alone, unless the component ledger's refit has deployed a
+        # share for another leg (holdout-gated, see ENSEMBLE_WEIGHTS above).
         if weights is not None:
-            self.weights = weights
+            other = sorted(set(weights) - set(MIX_LEGS))
+            if other:
+                raise ValueError(f"no share of the served 1X2 for {other}: the legs that may hold one are {MIX_LEGS}")
+            self.weights = dict(weights)
         else:
-            # Priority: ledger-refit (holdout-gated) > feedback-optimized (if
-            # active) > hardcoded (backtest-validated).
-            # NOTE: BETTING_STRATEGIES weights are NOT used — they are stale relics
-            # from an earlier phase with market=0.22 instead of the validated 0.45.
-            # ENSEMBLE_WEIGHTS were optimized via LOO CV on 989 matches (2023-2026).
-            ledger = self._load_ledger_weights()
-            optimized = self._load_optimized_weights()
-            if ledger:
-                self.weights = ledger
-            elif optimized:
-                self.weights = optimized
-            else:
-                self.weights = ENSEMBLE_WEIGHTS
+            self.weights = self._load_ledger_weights() or dict(ENSEMBLE_WEIGHTS)
 
         self.xg_predictor = XGPredictor()
         self.ml_classifier = MLClassifier(league=league)
@@ -2339,12 +2225,6 @@ class EnsemblePredictor:
 
         # Phase 4: Market Intelligence
         self.market_intel = None
-
-        # Phase 5: Deep Learning
-        self.deep_predictor = None
-
-        # Phase 6: Calibration Pipeline
-        self.calibration_pipeline = None
 
         # Phase 7: Prediction Correction Layer
         self.correction_layer = None
@@ -2363,12 +2243,13 @@ class EnsemblePredictor:
     def _load_ledger_weights() -> Optional[Dict[str, float]]:
         """Load component-ledger refit weights if a gated refit has deployed.
 
-        Written only by scripts.prediction.component_ledger.refit_weights on a
-        holdout log-loss improvement (>=100 ex-ante graded matches, fit shrunk
-        0.5 toward current). Unlike the feedback optimizer, every graded row
-        was frozen pre-kickoff and settled against matches.parquet — the same
-        production conditions this engine runs under (the Phase 6 revert was
-        an offline sweep graded on odds production didn't have).
+        Written only by scripts.prediction.component_ledger.refit_weights when
+        a refit beats the weights in use on its time-ordered holdout by a
+        paired z of REFIT_Z (>=100 ex-ante graded matches, fit shrunk 0.5
+        toward current). Every graded row was frozen before kickoff and settled
+        against the match record. A file with other legs than MIX_LEGS (one
+        written before 2026-12-05 holds the price and the factor leg) is
+        ignored.
         """
         path = DATA_DIR / "models" / "ensemble_weights.json"
         if not path.exists():
@@ -2381,8 +2262,8 @@ class EnsemblePredictor:
                 log.warning("Ledger weights keys %s != expected %s, ignoring", sorted(w), sorted(ENSEMBLE_WEIGHTS))
                 return None
             vals = list(w.values())
-            if not all(isinstance(v, (int, float)) and 0.0 <= v <= 0.95 for v in vals):
-                log.warning("Ledger weights out of [0, 0.95], ignoring: %s", w)
+            if not all(isinstance(v, (int, float)) and 0.0 <= v <= 1.0 for v in vals):
+                log.warning("Ledger weights out of [0, 1], ignoring: %s", w)
                 return None
             if abs(sum(vals) - 1.0) > 0.01:
                 log.warning("Ledger weights sum to %.3f, ignoring", sum(vals))
@@ -2398,86 +2279,23 @@ class EnsemblePredictor:
             log.debug("Could not load ledger weights: %s", e)
             return None
 
-    @staticmethod
-    def _load_optimized_weights() -> Optional[Dict[str, float]]:
-        """Load feedback-optimized weights if available and active.
-
-        Returns optimized weights dict or None to fall back to hardcoded.
-        Only applies when status == "active" (30+ settled predictions).
-        """
-        weights_path = DATA_DIR / "feedback" / "optimized_weights.json"
-        if not weights_path.exists():
-            return None
-        try:
-            with open(weights_path) as f:
-                data = json.load(f)
-            if data.get("status") != "active":
-                log.info("Feedback weights status=%s, using hardcoded weights", data.get("status", "unknown"))
-                return None
-            optimized = data.get("optimized_weights", {})
-            if not optimized:
-                return None
-            # Validate: weights must sum to ~1.0
-            total = sum(optimized.values())
-            if abs(total - 1.0) > 0.05:
-                log.warning("Optimized weights sum to %.3f (expected ~1.0), ignoring", total)
-                return None
-            log.info("Loaded feedback-optimized weights (n_settled=%d): %s", data.get("n_settled", 0), optimized)
-            return optimized
-        except Exception as e:
-            log.debug("Could not load optimized weights: %s", e)
-            return None
-
-    def _init_deep(self) -> bool:
-        """Load the deep method if it has weight; True when it joined the ensemble.
-
-        Optional method: it needs torch (the `deep` extra) and trained artifacts under
-        data/models/deep. With weight 0 nothing is imported. Whatever goes wrong, the
-        method is reported unavailable and the other methods carry on.
-        """
-        weight = self.weights.get("deep", 0)
-        if weight <= 0:
-            return False
-        if not DEEP_LEARNING_AVAILABLE:
-            log.warning(
-                "Deep method has weight %.2f but PyTorch is not installed (optional extra: "
-                "uv pip install -e '.[deep]') - method unavailable, the others carry on",
-                weight,
-            )
-            return False
-        try:
-            from models.deep_learning import TORCH_AVAILABLE, DeepPredictor
-
-            self.deep_predictor = DeepPredictor()
-            if self.deep_predictor.load():
-                self.available_methods.append("deep")
-                log.info("Deep learning models loaded")
-                return True
-            # installed but not importable: load() has already logged the real reason
-            if TORCH_AVAILABLE:
-                log.warning("Deep learning models not trained yet")
-        except Exception as e:  # noqa: BLE001 - an optional method never takes the engine down
-            log.warning(f"Deep learning not available: {e}")
-        return False
-
     def initialize(self) -> bool:
         """Initialize all prediction components."""
         success = True
-
-        # Factor-based is always available (no external dependencies)
-        self.available_methods.append("factor")
 
         # Try to load xG models
         if self.xg_predictor.load_models():
             self.available_methods.append("xg")
         else:
-            log.warning("xG models not available - ensemble will use fallback weights")
+            log.warning("xG models not available: no expected goals, and nothing to stand in for the 1X2 model")
 
-        # Try to load ML classifier
+        # The 1X2 model: the served number is this one (ENSEMBLE_WEIGHTS)
         if self.ml_classifier.load_model():
             self.available_methods.append("ml")
+        elif "xg" in self.available_methods:
+            log.warning("1X2 model not available: the xG models' Poisson stands in and every row says so")
         else:
-            log.warning("ML classifier not available - ensemble will use fallback weights")
+            log.error("Neither the 1X2 model nor the xG models could be loaded: no 1X2 can be served")
 
         # Try to load player xG predictor
         if self.player_xg_predictor.load():
@@ -2491,7 +2309,7 @@ class EnsemblePredictor:
             self.available_methods.append("market")
             log.info(f"Loaded market odds for {len(self.market_odds)} matches")
         else:
-            log.warning("Market odds not available - ensemble will exclude market method")
+            log.info("No 1X2 price on file: predictions carry no market_implied")
 
         # Try to load formation database
         if FORMATION_AVAILABLE:
@@ -2525,18 +2343,6 @@ class EnsemblePredictor:
             self.phase4_features.append("enhanced_momentum")
         if SENTIMENT_AVAILABLE:
             self.phase4_features.append("sentiment")
-
-        # Phase 5: Deep Learning (skip if weight is 0 — saves memory + init time)
-        self._init_deep()
-
-        # Phase 6: Calibration Pipeline (Draw Detection, Confidence Filtering, Home Calibration)
-        if CALIBRATION_AVAILABLE:
-            try:
-                self.calibration_pipeline = CalibrationPipeline(self.strategy)
-                self.phase4_features.append("calibration")
-                log.info(f"Calibration pipeline loaded with strategy: {self.strategy}")
-            except Exception as e:
-                log.warning(f"Calibration pipeline not available: {e}")
 
         # Phase 7: Prediction Correction Layer (Static + Rolling bias correction)
         #
@@ -2591,17 +2397,25 @@ class EnsemblePredictor:
 
         log.info(f"Ensemble initialized with methods: {self.available_methods}")
         log.info(f"Phase 4 features: {self.phase4_features}")
-        return len(self.available_methods) > 0
+        return self.can_serve_1x2()
+
+    def can_serve_1x2(self) -> bool:
+        """A leg that may carry the served 1X2 is loaded: one with a share, or the stand-in."""
+        carriers = {m for m in MIX_LEGS if self.weights.get(m, 0) > 0} | {STAND_IN_LEG}
+        return bool(carriers & set(self.available_methods))
 
     def predict(
         self,
         match: Dict,
-        factors: Dict,
         form_data: Dict,
         include_components: bool = True,
         confirmed_lineups: Dict = None,
-    ) -> Dict:
-        """Generate ensemble prediction for a match."""
+    ) -> Optional[Dict]:
+        """The 1X2 for a match, with every leg that answered beside it.
+
+        None when no leg that may carry the served number answered (see
+        ``_mix_weights``): the caller skips the match.
+        """
         # Auto-initialize if not already done
         if not self.available_methods:
             self.initialize()
@@ -2611,19 +2425,15 @@ class EnsemblePredictor:
 
         predictions = {}
         component_probs = {}
+        feature_source = None
 
-        # 0. FETCH MARKET PROBS FIRST (needed as anchor for factor predictor)
-        market_probs = None
+        # 1. THE PRICE: recorded beside the legs and graded with them, never
+        # mixed into the served number (it has no share in ENSEMBLE_WEIGHTS)
         if "market" in self.available_methods:
             market_probs = self._get_market_probs(home, away)
             if market_probs:
                 predictions["market"] = market_probs
                 component_probs["market"] = market_probs
-
-        # 1. FACTOR-BASED PREDICTION (anchored on market when available)
-        factor_probs = self._get_factor_probabilities(factors, market_probs=market_probs)
-        predictions["factor"] = factor_probs
-        component_probs["factor"] = factor_probs
 
         # Build features ONCE for both xG and ML (avoid double I/O + inject odds + referee)
         match_features = None
@@ -2631,11 +2441,12 @@ class EnsemblePredictor:
             match_features = self.feature_builder.build_match_features(
                 home, away, form_data, match_date=match.get("date")
             )
-            self._ml_weight_scale = (
-                1.0
-                if getattr(self.feature_builder, "last_feature_source", "cache") == "pipeline"
-                else ML_CACHE_FALLBACK_SCALE
-            )
+            # "pipeline" = the row the feature build made for this fixture;
+            # "cache" = put together from each club's last played row, which
+            # no model was trained on (2026-08-31: 8 of 126 inputs exact). The
+            # number is still the model's; the row carries the source and
+            # health_check.check_served_1x2 names the fixture.
+            feature_source = getattr(self.feature_builder, "last_feature_source", "cache")
             if match_features is not None:
                 match_features = self._inject_odds_into_features(
                     match_features, home, away, match_date=match.get("date")
@@ -2721,31 +2532,19 @@ class EnsemblePredictor:
                 }
                 component_probs["lineup_source"] = player_result.get("lineup_source", "predicted")
 
-        # 5. DEEP LEARNING PREDICTION (Phase 5)
-        if "deep" in self.available_methods and self.deep_predictor:
-            try:
-                deep_result = self.deep_predictor.predict(home, away, self.feature_builder.df)
-                if deep_result:
-                    predictions["deep"] = {
-                        "prob_H": deep_result["prob_H"],
-                        "prob_D": deep_result["prob_D"],
-                        "prob_A": deep_result["prob_A"],
-                    }
-                    component_probs["deep"] = predictions["deep"]
-            except Exception as e:
-                log.debug(f"Deep prediction failed: {e}")
-
         # 6. O/U ML PREDICTION (binary CatBoost for over/under markets)
         if self.ou_predictor.loaded and match_features is not None:
             ou_ml_probs = self.ou_predictor.predict_all_lines(match_features)
             if ou_ml_probs:
                 component_probs["over_under_ml"] = ou_ml_probs
 
-        # 7. MARKET IMPLIED PROBABILITIES — already fetched at step 0
-
-        # COMBINE PREDICTIONS
+        # THE SERVED NUMBER
         lineup_source = component_probs.get("lineup_source", "predicted")
-        ensemble_probs = self._combine_predictions(predictions, lineup_source=lineup_source)
+        weights_applied = self._mix_weights(predictions)
+        if not weights_applied:
+            log.warning("No 1X2 for %s vs %s: neither the model nor its stand-in answered", home, away)
+            return None
+        ensemble_probs = self._combine_predictions(predictions)
 
         # Nothing is laid over the blend. Until 2026-12-05 two draw adjustments
         # were: a binary draw model mixed in at 0.32 (its trainer wrote a verdict,
@@ -2873,33 +2672,15 @@ class EnsemblePredictor:
             if feature_df is not None:
                 features_dict = feature_df.iloc[0].to_dict() if len(feature_df) > 0 else {}
 
-        # Phase 6: the pick and its confidence class (the probabilities come back as given)
-        if self.calibration_pipeline:
-            calibrated_result = self.calibration_pipeline.calibrate_prediction(
-                home, away, ensemble_probs, features_dict
-            )
-            predicted = calibrated_result["predicted_outcome"]
-            ensemble_probs = {
-                "prob_H": calibrated_result["probabilities"]["home"],
-                "prob_D": calibrated_result["probabilities"]["draw"],
-                "prob_A": calibrated_result["probabilities"]["away"],
-                # Preserve raw_prob_* through calibration — betting uses these
-                "raw_prob_H": ensemble_probs.get("raw_prob_H", calibrated_result["probabilities"]["home"]),
-                "raw_prob_D": ensemble_probs.get("raw_prob_D", calibrated_result["probabilities"]["draw"]),
-                "raw_prob_A": ensemble_probs.get("raw_prob_A", calibrated_result["probabilities"]["away"]),
-            }
-            max_prob = calibrated_result["confidence"]
-        else:
-            if (
-                ensemble_probs["prob_H"] >= ensemble_probs["prob_D"]
-                and ensemble_probs["prob_H"] >= ensemble_probs["prob_A"]
-            ):
-                predicted = "HOME"
-            elif ensemble_probs["prob_A"] >= ensemble_probs["prob_D"]:
-                predicted = "AWAY"
-            else:
-                predicted = "DRAW"
-            max_prob = max(ensemble_probs["prob_H"], ensemble_probs["prob_D"], ensemble_probs["prob_A"])
+        # The pick. Nothing between the model and here moves a probability:
+        # a "calibration pipeline" stood here until 2026-12-05 with a table of
+        # typed home/away scaling factors, a "live bias" from the dashboard's
+        # fair-odds ledger (5 points off every home win, fitted on 126 rows of
+        # other models and another league) and a typed score of "draw
+        # indicators" worth up to 15 points; what was left of it by then was
+        # this pick, a table of typed "strategy" weights nothing read and a
+        # "strong bet, 2 units" label on a market that places no bet.
+        predicted, max_prob = pick_of(ensemble_probs)
 
         # Phase 7: Apply prediction correction layer (Static + Rolling bias correction)
         correction_deltas = None
@@ -2992,11 +2773,16 @@ class EnsemblePredictor:
                 "away": round(ensemble_probs.get("raw_prob_A", ensemble_probs["prob_A"]), 4),
             },
             "confidence": max_prob,
-            "methods_used": list(predictions.keys()),
-            "weights_applied": self._get_effective_weights(predictions),
-            "strategy": self.strategy,
+            # the legs the served number is made of, and their shares; every
+            # leg that answered is in component_predictions whether or not it
+            # has one
+            "methods_used": list(weights_applied),
+            "weights_applied": weights_applied,
+            "one_x_two_source": "model" if "ml" in weights_applied else "stand_in",
             "lineup_source": lineup_source,
         }
+        if feature_source:
+            result["feature_source"] = feature_source
 
         # ML explainability + serving-skew tripwire
         if ml_explain:
@@ -3765,244 +3551,51 @@ class EnsemblePredictor:
             }
         return None
 
-    def _get_factor_probabilities(self, factors: Dict, market_probs: Dict = None) -> Dict:
-        """Convert factor analysis to probabilities.
+    def _mix_weights(self, predictions: Dict) -> Dict[str, float]:
+        """The share of each leg in the served 1X2, over the legs that answered.
 
-        When market_probs are available, anchors on them and applies dampened
-        factor lifts (since market already prices in most information).
-        Without market_probs, falls back to BASE_RATES as anchor.
+        The weights in use (the model alone unless a ledger refit deployed
+        more), kept to the legs with a share that answered for this match and
+        summing to one. When none of them did, the stand-in leg alone. Empty
+        when that did not answer either: no 1X2.
         """
-        if market_probs:
-            # Anchor on market-implied probabilities — factors add situational
-            # adjustments (weather, referee, derby) that the market may underweight.
-            # Dampen lifts by 0.35x since market already captures most team strength.
-            DAMPEN = 0.35
-            home_prob = market_probs["prob_H"]
-            draw_prob = market_probs["prob_D"]
-            away_prob = market_probs["prob_A"]
-        else:
-            # No market data — fall back to league averages (less accurate)
-            DAMPEN = 1.0
-            home_prob = BASE_RATES["home_win"]
-            draw_prob = BASE_RATES["draw"]
-            away_prob = BASE_RATES["away_win"]
-
-        # Apply dampened lifts
-        home_prob += factors.get("home_lift", 0) * DAMPEN
-        away_prob += factors.get("away_lift", 0) * DAMPEN
-
-        # Derby adjustment (dampened)
-        if "derby" in factors.get("neutral_factors", []):
-            draw_prob += 0.08 * DAMPEN
-            home_prob -= 0.04 * DAMPEN
-            away_prob -= 0.04 * DAMPEN
-
-        # Clamp to valid range before normalizing
-        home_prob = max(0.03, home_prob)
-        draw_prob = max(0.03, draw_prob)
-        away_prob = max(0.03, away_prob)
-
-        # Normalize
-        total = home_prob + draw_prob + away_prob
-        return {
-            "prob_H": home_prob / total,
-            "prob_D": draw_prob / total,
-            "prob_A": away_prob / total,
+        shares = {
+            m: float(self.weights[m])
+            for m in MIX_LEGS
+            if self.weights.get(m, 0) > 0 and m in predictions and not _has_nan(predictions[m])
         }
+        total = sum(shares.values())
+        if total > 0:
+            return {m: w / total for m, w in shares.items()}
+        if STAND_IN_LEG in predictions and not _has_nan(predictions[STAND_IN_LEG]):
+            return {STAND_IN_LEG: 1.0}
+        return {}
 
-    def _get_effective_weights(self, predictions: Dict) -> Dict:
-        """Effective weights for the available methods, with the ML weight
-        scaled down when this match's features came from the cache fallback
-        rather than a pipeline-built row (see ML_CACHE_FALLBACK_SCALE)."""
-        weights = dict(self._base_effective_weights(predictions))
-        scale = getattr(self, "_ml_weight_scale", 1.0)
-        if "ml" in weights and scale != 1.0 and weights["ml"] > 0:
-            weights["ml"] = weights["ml"] * scale
-            total = sum(weights.values())
-            if total > 0:
-                weights = {m: w / total for m, w in weights.items()}
-        return weights
+    def _combine_predictions(self, predictions: Dict) -> Dict:
+        """The served 1X2: the legs' probabilities at ``_mix_weights`` shares.
 
-    def _base_effective_weights(self, predictions: Dict) -> Dict:
-        """Get effective weights based on available methods."""
-        available = set(predictions.keys())
-        has_market = "market" in available
-
-        # Full ensemble (6 methods: all + market)
-        if available == {"factor", "xg", "ml", "player_xg", "deep", "market"}:
-            return ENSEMBLE_WEIGHTS_WITH_DEEP
-
-        # 5 methods with deep but no market
-        if available == {"factor", "xg", "ml", "player_xg", "deep"}:
-            return {"factor": 0.30, "xg": 0.40, "ml": 0.20, "player_xg": 0.10, "deep": 0.00}
-
-        # 5 methods: all stats + market (no deep) = standard production
-        if available == {"factor", "xg", "ml", "player_xg", "market"}:
-            # Filter self.weights to only available methods (strategy weights may include 'deep')
-            subset = {m: self.weights[m] for m in available if m in self.weights}
-            if not subset:
-                subset = {m: ENSEMBLE_WEIGHTS[m] for m in available if m in ENSEMBLE_WEIGHTS}
-            total = sum(subset.values())
-            return {m: w / total for m, w in subset.items()} if total > 0 else ENSEMBLE_WEIGHTS
-
-        # 4 methods without deep or market
-        if available == {"factor", "xg", "ml", "player_xg"}:
-            return {"factor": 0.35, "xg": 0.35, "ml": 0.20, "player_xg": 0.10}
-
-        # 4 methods with market but no player_xg or deep
-        if available == {"factor", "xg", "ml", "market"}:
-            return FALLBACK_WEIGHTS["factor_xg_ml_market"]
-
-        # 4 methods with deep but no player_xg or market
-        if available == {"factor", "xg", "ml", "deep"}:
-            return {"factor": 0.38, "xg": 0.38, "ml": 0.19, "deep": 0.05}
-
-        # 3 methods with market (proportional from ENSEMBLE_WEIGHTS)
-        if available == {"factor", "xg", "market"}:
-            return {"factor": 0.19, "xg": 0.25, "market": 0.56}
-        if available == {"factor", "xg", "player_xg"}:
-            return FALLBACK_WEIGHTS["factor_xg_player"]
-
-        # 3 methods without market
-        if available == {"factor", "xg", "ml"}:
-            return {"factor": 0.40, "xg": 0.40, "ml": 0.20}
-
-        # 2 methods
-        if available == {"factor", "xg"}:
-            return FALLBACK_WEIGHTS["factor_xg"]
-        if available == {"factor", "ml"}:
-            return FALLBACK_WEIGHTS["factor_ml"]
-        if available == {"factor", "market"}:
-            return FALLBACK_WEIGHTS["factor_market"]
-        if available == {"factor", "player_xg"}:
-            return {"factor": 0.70, "player_xg": 0.30}
-        if available == {"factor", "deep"}:
-            return {"factor": 0.90, "deep": 0.10}
-
-        # Dynamic fallback: proportionally redistribute from full weights
-        # Handles any method subset not covered by explicit cases above
-        ref = ENSEMBLE_WEIGHTS_WITH_DEEP if "deep" in available else ENSEMBLE_WEIGHTS
-        subset = {m: ref.get(m, 0.1) for m in available if m in ref}
-        if subset:
-            total = sum(subset.values())
-            if total > 0:
-                return {m: w / total for m, w in subset.items()}
-
-        # Factor only (absolute last resort)
-        if "factor" in available:
-            return FALLBACK_WEIGHTS["factor_only"]
-
-        # No factor available — equal weight everything
-        return {m: 1.0 / len(available) for m in available}
-
-    @staticmethod
-    def _method_confidence(probs: Dict) -> float:
-        """Measure how decisive a method is (0 = uniform/guessing, 1 = certain).
-
-        Uses max probability deviation from uniform (0.333).
-        Methods outputting ~33/33/33 get penalized; those with clear
-        favorites (e.g. 60/20/20) keep full weight.
+        With the weights in ENSEMBLE_WEIGHTS that is the 1X2 model's own
+        number. The shares are never a caller's: a boost for a confirmed team
+        sheet (line-up leg to 12%) and a penalty for a leg whose output looked
+        "near uniform" stood here until 2026-12-05, both typed in.
         """
-        max_p = max(probs["prob_H"], probs["prob_D"], probs["prob_A"])
-        # Uniform = 0.333, perfect = 1.0. Scale 0-1.
-        return min(1.0, max(0.0, (max_p - 0.333) / 0.333))
-
-    def _combine_predictions(self, predictions: Dict, lineup_source: str = "predicted") -> Dict:
-        """Combine predictions using weighted average with auto-downweighting.
-
-        Methods that output near-uniform probabilities (sign of guessing)
-        get their weight reduced automatically. When confirmed lineups are
-        available, player_xg gets a weight boost (0.05 → 0.12).
-
-        The weights are the only blend. A "meta-learner" path stood before
-        this one until 2026-12-05: a pickle no trainer in the tree writes
-        (and with the market among its inputs), tried and warned about at
-        every start of the engine.
-        """
-        weights = self._get_effective_weights(predictions)
-
-        # Boost player_xg weight when using confirmed lineups (re-normalize to 1.0)
-        if lineup_source == "confirmed" and "player_xg" in weights:
-            old_w = weights.get("player_xg", 0.05)
-            target_w = 0.12
-            if target_w > old_w:
-                boost = target_w - old_w
-                other_total = sum(v for k, v in weights.items() if k != "player_xg")
-                if other_total > 0:
-                    weights = {
-                        k: (target_w if k == "player_xg" else v - (v / other_total) * boost) for k, v in weights.items()
-                    }
-                log.info(f"Confirmed lineups: player_xg weight {old_w:.2f} → {target_w:.2f} (re-normalized)")
-
-        # Auto-downweight methods that look unreliable (near-uniform output)
-        # Only penalize deep and player_xg — core methods keep full weight
-        # Skip downweighting player_xg when using confirmed lineups
-        downweight_eligible = {"deep", "player_xg"} if lineup_source != "confirmed" else {"deep"}
-        effective_weights = {}
-        for method, w in weights.items():
-            if method in downweight_eligible and method in predictions:
-                conf = self._method_confidence(predictions[method])
-                # Scale: conf=0 → 30% of weight, conf=1 → 100% of weight
-                penalty = 0.3 + 0.7 * conf
-                effective_weights[method] = w * penalty
-            else:
-                effective_weights[method] = w
-
-        # Calculate weighted average
-        prob_H = 0.0
-        prob_D = 0.0
-        prob_A = 0.0
-        total_weight = 0.0
-
-        for method, probs in predictions.items():
-            w = effective_weights.get(method, 0)
-            if w > 0:
-                pH, pD, pA = probs["prob_H"], probs["prob_D"], probs["prob_A"]
-                # Skip methods that returned NaN (prevents poisoning entire ensemble)
-                if np.isnan(pH) or np.isnan(pD) or np.isnan(pA):
-                    log.warning(f"Skipping {method}: NaN probabilities")
-                    continue
-                prob_H += w * pH
-                prob_D += w * pD
-                prob_A += w * pA
-                total_weight += w
-
-        if total_weight > 0:
-            prob_H /= total_weight
-            prob_D /= total_weight
-            prob_A /= total_weight
-        else:
-            # All methods returned NaN or had 0 weight — fall back to uniform
-            log.error("All prediction methods failed or returned NaN, using uniform probs")
-            prob_H, prob_D, prob_A = 1 / 3, 1 / 3, 1 / 3
-
-        # Draw boost REMOVED — was fighting post-ensemble temperature scaling.
-        # Post-ensemble temperature scaling REMOVED — was distorting calibration.
-        # Draw ceiling REMOVED — let calibration handle draw probabilities naturally.
-
-        # Safety clip: ensure valid probabilities after all adjustments
-        prob_H = max(0.001, min(0.999, prob_H))
-        prob_D = max(0.001, min(0.999, prob_D))
-        prob_A = max(0.001, min(0.999, prob_A))
+        weights = self._mix_weights(predictions)
+        prob_H = sum(w * predictions[m]["prob_H"] for m, w in weights.items())
+        prob_D = sum(w * predictions[m]["prob_D"] for m, w in weights.items())
+        prob_A = sum(w * predictions[m]["prob_A"] for m, w in weights.items())
         total = prob_H + prob_D + prob_A
-        prob_H /= total
-        prob_D /= total
-        prob_A /= total
-
-        # Capture betting probabilities AFTER draw boost + temperature + clip.
-        # Previously captured BEFORE draw boost, causing the betting system to
-        # work with systematically underestimated draw probabilities (~22% vs
-        # ~26.5% base rate). The calibrated probabilities are the model's best
-        # estimate — the betting system should use them.
-        raw_H, raw_D, raw_A = prob_H, prob_D, prob_A
-
+        if not weights or total <= 0:
+            raise ValueError("no leg to serve a 1X2 from")
+        prob_H, prob_D, prob_A = prob_H / total, prob_D / total, prob_A / total
         return {
             "prob_H": prob_H,
             "prob_D": prob_D,
             "prob_A": prob_A,
-            "raw_prob_H": raw_H,
-            "raw_prob_D": raw_D,
-            "raw_prob_A": raw_A,
+            # the same numbers: the betting layer reads raw_prob_* and nothing
+            # is laid over the model between here and the page
+            "raw_prob_H": prob_H,
+            "raw_prob_D": prob_D,
+            "raw_prob_A": prob_A,
         }
 
     def _load_lessons(self):
@@ -4276,13 +3869,13 @@ def _load_league_matches(league: str) -> List[Dict]:
     return kept
 
 
-def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a") -> Dict:
-    """Run the full ensemble prediction pipeline.
+def run_ensemble_predictions(league: str = "serie_a") -> Dict:
+    """Predict every upcoming fixture of a league and write its predictions file.
 
-    Args:
-        use_ensemble: Whether to use the full ensemble (True) or factor-only (False).
-        league: League identifier ("serie_a", "premier_league", etc.).
-                Default "serie_a" preserves backward compatibility.
+    Returns {} and writes nothing when no model that may carry the 1X2 could
+    be loaded. A "factor-only" prediction (base rates plus typed lifts) stood
+    in for the models until 2026-12-05, under the same file name and the same
+    keys, whenever the engine failed to start.
     """
     from config.leagues import LEAGUE_REGISTRY
 
@@ -4293,9 +3886,13 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
 
     # Initialize ensemble with league context
     ensemble = EnsemblePredictor(league=league)
-    if use_ensemble and not ensemble.initialize():
-        log.warning("Failed to initialize ensemble - falling back to factor-only")
-        use_ensemble = False
+    if not ensemble.initialize():
+        log.error(
+            "No %s prediction written: no model that can serve a 1X2 is loaded (methods: %s)",
+            league_display,
+            ensemble.available_methods,
+        )
+        return {}
 
     # Step 1: Load upcoming matches
     log.info("\n[1/4] Loading upcoming %s matches...", league_display)
@@ -4375,138 +3972,126 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
     predictions = []
 
     # Load lessons once for the entire batch (fix: no per-match file I/O)
-    if use_ensemble:
-        ensemble._load_lessons()
+    ensemble._load_lessons()
 
     for match in matches:
         match_name = match.get("match", f"{match.get('home_team', '?')} vs {match.get('away_team', '?')}")
 
-        # Get factor analysis
+        # Situation labels (derby, weather, referee, form): shown on the page
+        # and read by the secondary market models. They move no 1X2 number.
         try:
             factors = identify_all_factors(match, form_data, weather_data, referee_data)
         except Exception as e:
-            log.warning("Factor analysis failed for %s: %s — using defaults", match_name, e)
-            factors = {"n_home_factors": 0, "n_away_factors": 0, "home_factors": [], "away_factors": []}
+            log.warning("Factor labels failed for %s: %s — none attached", match_name, e)
+            factors = {
+                "n_home_factors": 0,
+                "n_away_factors": 0,
+                "home_factors": [],
+                "away_factors": [],
+                "neutral_factors": [],
+            }
 
-        if use_ensemble:
-            # Use ensemble — gracefully skip this match if it fails
-            try:
-                pred = ensemble.predict(match, factors, form_data, confirmed_lineups=confirmed_lineups)
-            except Exception as e:
-                log.error("Ensemble prediction FAILED for %s: %s — skipping match", match_name, e)
-                continue  # Skip this match, don't crash the entire batch
+        # A match the engine cannot score is skipped, not the batch
+        try:
+            pred = ensemble.predict(match, form_data, confirmed_lineups=confirmed_lineups)
+        except Exception as e:
+            log.error("Ensemble prediction FAILED for %s: %s — skipping match", match_name, e)
+            continue
 
-            if pred is None:
-                log.warning("Ensemble returned None for %s — skipping", match_name)
-                continue
+        if pred is None:
+            log.warning("No prediction for %s — skipping", match_name)
+            continue
 
-            # Merge with standard format
-            pred.update(fixture_display_fields(match))
+        # Merge with standard format
+        pred.update(fixture_display_fields(match))
 
-            # Get confidence level — primarily probability-based
-            # pred["confidence"] is max(prob_H, prob_D, prob_A) from ensemble
-            max_prob = pred["confidence"]
-            n_factors = factors["n_home_factors"] + factors["n_away_factors"]
-            # Minor factor bonus: +2pp per factor above 3, capped at +4pp
-            factor_bonus = max(0, min(0.04, (n_factors - 3) * 0.02))
-            adjusted_conf = max_prob + factor_bonus
+        # The confidence class is the pick's probability in bands, and
+        # nothing else (two points per "factor" above three were added
+        # to it before the bands until 2026-12-05)
+        pred["confidence_level"] = confidence_level(pred["confidence"])
+        n_factors = factors["n_home_factors"] + factors["n_away_factors"]
 
-            if adjusted_conf >= 0.58:
-                pred["confidence_level"] = "VERY HIGH"
-            elif adjusted_conf >= 0.48:
-                pred["confidence_level"] = "HIGH"
-            elif adjusted_conf >= 0.40:
-                pred["confidence_level"] = "MEDIUM-HIGH"
-            elif adjusted_conf >= 0.33:
-                pred["confidence_level"] = "MEDIUM"
-            else:
-                pred["confidence_level"] = "LOW"
+        # Add factors
+        pred["home_factors"] = factors["home_factors"]
+        pred["away_factors"] = factors["away_factors"]
+        pred["neutral_factors"] = factors["neutral_factors"]
+        pred["n_factors"] = n_factors
 
-            # Add factors
-            pred["home_factors"] = factors["home_factors"]
-            pred["away_factors"] = factors["away_factors"]
-            pred["neutral_factors"] = factors["neutral_factors"]
-            pred["n_factors"] = n_factors
+        # Home/away form
+        key = f"{match['home_team']} vs {match['away_team']}"
+        matchup = form_data.get("matchups", {}).get(key, {})
+        pred["home_form"] = matchup.get("home_form", {})
+        pred["away_form"] = matchup.get("away_form", {})
 
-            # Home/away form
-            key = f"{match['home_team']} vs {match['away_team']}"
-            matchup = form_data.get("matchups", {}).get(key, {})
-            pred["home_form"] = matchup.get("home_form", {})
-            pred["away_form"] = matchup.get("away_form", {})
+        # Referee
+        ref_info = referee_data.get(key, {})
+        if ref_info.get("referee"):
+            pred["referee"] = ref_info["referee"]
+            pred["referee_bias"] = ref_info.get("classification", {}).get("bias_type", "unknown")
 
-            # Referee
-            ref_info = referee_data.get(key, {})
-            if ref_info.get("referee"):
-                pred["referee"] = ref_info["referee"]
-                pred["referee_bias"] = ref_info.get("classification", {}).get("bias_type", "unknown")
-
-            # Expected goals from xG (if available)
-            xg_details = pred.get("component_predictions", {}).get("xg_details", {})
-            player_xg = pred.get("component_predictions", {}).get("player_xg_details", {})
-            if xg_details:
-                pred["expected_goals"] = round(xg_details["home_xg"] + xg_details["away_xg"], 2)
-                pred["home_xg"] = round(xg_details["home_xg"], 2)
-                pred["away_xg"] = round(xg_details["away_xg"], 2)
-            elif (
-                player_xg
-                and player_xg.get("home_lineup_xg")
-                and player_xg.get("away_lineup_xg")
-                and player_xg["home_lineup_xg"] != player_xg["away_lineup_xg"]
-            ):
-                # Only use player xG if values differ (not default fallbacks)
-                pred["home_xg"] = round(float(player_xg["home_lineup_xg"]), 2)
-                pred["away_xg"] = round(float(player_xg["away_lineup_xg"]), 2)
-                pred["expected_goals"] = round(pred["home_xg"] + pred["away_xg"], 2)
-            else:
-                # Derive xG from match probabilities via Poisson inverse
-                # -ln(P(draw)) correlates with total goals; scale factor calibrated
-                # so that average P(draw)≈0.25 yields ~2.7 total goals (league avg)
-                import math as _math
-
-                _probs = pred.get("probabilities", {})
-                _ph = _probs.get("home", 0.4)
-                _pd = max(_probs.get("draw", 0.3), 0.05)
-                _pa = _probs.get("away", 0.3)
-                _total = -_math.log(_pd) * 1.95
-                _total = max(1.5, min(6.0, _total))
-                _ratio = _ph / (_ph + _pa) if (_ph + _pa) > 0 else 0.5
-                pred["home_xg"] = round(max(0.3, min(4.0, _total * _ratio)), 2)
-                pred["away_xg"] = round(max(0.3, min(4.0, _total * (1.0 - _ratio))), 2)
-                pred["expected_goals"] = round(pred["home_xg"] + pred["away_xg"], 2)
-
-            # Who is out, for the match page. It moves no number: the line-up
-            # leg already prices the eleven expected to start, and the shift
-            # that used to be applied here on top of it (a key attacker out =
-            # minus half his xG/90, a goalkeeper out = +0.15 to the opponent,
-            # two defenders out = +0.10) was typed in, never measured.
-            home_team = match["home_team"]
-            away_team = match["away_team"]
-            home_injured = injury_map.get(home_team, [])
-            away_injured = injury_map.get(away_team, [])
-            if home_injured or away_injured:
-                pred["injury_adjustments"] = {
-                    "home_injured": home_injured,
-                    "away_injured": away_injured,
-                }
-
-            pred["over_25"] = bool(pred["expected_goals"] > 2.5)
-            # No "betting recommendation" on a 1X2 prediction. Until 2026-12-05
-            # every row carried one ("STRONG BET: Home Win" above 60%, "STRONG
-            # DRAW EDGE" when the model's draw sat 5 points over the market's)
-            # from thresholds typed in for the old models. This model loses to
-            # the de-vigged 1X2 price out of fold (print_model_status), so its
-            # distance from the market is its own error, and it places no bet:
-            # a verdict is the betting gate's (unified_bet_slip.json), a pick
-            # is predicted_outcome with its probabilities.
+        # Expected goals from xG (if available)
+        xg_details = pred.get("component_predictions", {}).get("xg_details", {})
+        player_xg = pred.get("component_predictions", {}).get("player_xg_details", {})
+        if xg_details:
+            pred["expected_goals"] = round(xg_details["home_xg"] + xg_details["away_xg"], 2)
+            pred["home_xg"] = round(xg_details["home_xg"], 2)
+            pred["away_xg"] = round(xg_details["away_xg"], 2)
+        elif (
+            player_xg
+            and player_xg.get("home_lineup_xg")
+            and player_xg.get("away_lineup_xg")
+            and player_xg["home_lineup_xg"] != player_xg["away_lineup_xg"]
+        ):
+            # Only use player xG if values differ (not default fallbacks)
+            pred["home_xg"] = round(float(player_xg["home_lineup_xg"]), 2)
+            pred["away_xg"] = round(float(player_xg["away_lineup_xg"]), 2)
+            pred["expected_goals"] = round(pred["home_xg"] + pred["away_xg"], 2)
         else:
-            # Fall back to factor-only
-            pred = generate_prediction(match, factors, form_data)
+            # Derive xG from match probabilities via Poisson inverse
+            # -ln(P(draw)) correlates with total goals; scale factor calibrated
+            # so that average P(draw)≈0.25 yields ~2.7 total goals (league avg)
+            import math as _math
+
+            _probs = pred.get("probabilities", {})
+            _ph = _probs.get("home", 0.4)
+            _pd = max(_probs.get("draw", 0.3), 0.05)
+            _pa = _probs.get("away", 0.3)
+            _total = -_math.log(_pd) * 1.95
+            _total = max(1.5, min(6.0, _total))
+            _ratio = _ph / (_ph + _pa) if (_ph + _pa) > 0 else 0.5
+            pred["home_xg"] = round(max(0.3, min(4.0, _total * _ratio)), 2)
+            pred["away_xg"] = round(max(0.3, min(4.0, _total * (1.0 - _ratio))), 2)
+            pred["expected_goals"] = round(pred["home_xg"] + pred["away_xg"], 2)
+
+        # Who is out, for the match page. It moves no number: the line-up
+        # leg already prices the eleven expected to start, and the shift
+        # that used to be applied here on top of it (a key attacker out =
+        # minus half his xG/90, a goalkeeper out = +0.15 to the opponent,
+        # two defenders out = +0.10) was typed in, never measured.
+        home_team = match["home_team"]
+        away_team = match["away_team"]
+        home_injured = injury_map.get(home_team, [])
+        away_injured = injury_map.get(away_team, [])
+        if home_injured or away_injured:
+            pred["injury_adjustments"] = {
+                "home_injured": home_injured,
+                "away_injured": away_injured,
+            }
+
+        pred["over_25"] = bool(pred["expected_goals"] > 2.5)
+        # No "betting recommendation" on a 1X2 prediction. Until 2026-12-05
+        # every row carried one ("STRONG BET: Home Win" above 60%, "STRONG
+        # DRAW EDGE" when the model's draw sat 5 points over the market's)
+        # from thresholds typed in for the old models. This model loses to
+        # the de-vigged 1X2 price out of fold (print_model_status), so its
+        # distance from the market is its own error, and it places no bet:
+        # a verdict is the betting gate's (unified_bet_slip.json), a pick
+        # is predicted_outcome with its probabilities.
 
         predictions.append(pred)
 
     # Flush accumulated lesson applied_count changes (one write, not per-match)
-    if use_ensemble:
-        ensemble._flush_lessons()
+    ensemble._flush_lessons()
 
     # Sort by confidence
     confidence_order = {"VERY HIGH": 0, "HIGH": 1, "MEDIUM-HIGH": 2, "MEDIUM": 3, "LOW": 4}
@@ -4525,10 +4110,13 @@ def run_ensemble_predictions(use_ensemble: bool = True, league: str = "serie_a")
     output = {
         "generated_at": now_utc().isoformat(),
         "league": league,
-        "model_version": "v4.0-deep-learning" if use_ensemble else "v2.0-21seasons",
-        "ensemble_enabled": use_ensemble,
-        "methods_available": ensemble.available_methods if use_ensemble else ["factor"],
-        "phase4_features": ensemble.phase4_features if use_ensemble else [],
+        "model_version": "v5.0-gated-model",
+        # what stands behind the 1X2 of each row: {"model": n} on a normal run,
+        # "stand_in" for rows the xG models' Poisson answered for
+        "one_x_two_sources": dict(Counter(str(p.get("one_x_two_source")) for p in predictions)),
+        "methods_available": ensemble.available_methods,
+        "weights": dict(ensemble.weights),
+        "phase4_features": ensemble.phase4_features,
         "predictions": predictions,
         "summary": {
             "total_matches": len(predictions),
@@ -4561,7 +4149,7 @@ def print_ensemble_predictions(output: Dict):
     print("=" * 80)
     print(f"Generated: {output.get('generated_at', 'Unknown')}")
     print(f"Model: {output.get('model_version', 'Unknown')}")
-    print(f"Methods: {', '.join(output.get('methods_available', ['factor']))}")
+    print(f"Methods: {', '.join(output.get('methods_available', []))}")
     if output.get("phase4_features"):
         print(f"Phase 4: {', '.join(output.get('phase4_features', []))}")
 
@@ -4637,6 +4225,6 @@ def print_ensemble_predictions(output: Dict):
 
 
 if __name__ == "__main__":
-    output = run_ensemble_predictions(use_ensemble=True)
+    output = run_ensemble_predictions()
     if output:
         print_ensemble_predictions(output)

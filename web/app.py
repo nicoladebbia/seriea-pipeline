@@ -4554,8 +4554,6 @@ def api_analytics():
         # clv_history.json retires in Phase 3; per-bet CLV lives in metrics["clv"]
         "clv": _load_json(BETTING_DIR / "clv_history.json", default={}),
         "feedback": _load_json(FEEDBACK_DIR / "analysis.json", default={}),
-        "calibration": _load_json(FEEDBACK_DIR / "calibration_curve.json", default={}),
-        "weights": _load_json(FEEDBACK_DIR / "optimized_weights.json", default={}),
         # Per-market ROI breakdown
         "roi_report": _load_json(FEEDBACK_DIR / "roi_report.json", default={}),
         # Backtest baselines (per-season)
@@ -4778,9 +4776,6 @@ def api_system():
 
     # Feedback loop data
     fb_analysis = _load_json(FEEDBACK_DIR / "analysis.json")
-    fb_weights = _load_json(FEEDBACK_DIR / "optimized_weights.json")
-    fb_factors = _load_json(FEEDBACK_DIR / "factor_adjustments.json")
-    fb_calibration = _load_json(FEEDBACK_DIR / "calibration_curve.json")
 
     feedback_loop = {}
     if fb_analysis:
@@ -4788,26 +4783,6 @@ def api_system():
         feedback_loop["method_brier_scores"] = fb_analysis.get("method_brier_scores", {})
         feedback_loop["xg_accuracy"] = fb_analysis.get("xg_accuracy", {})
         feedback_loop["factor_count_accuracy"] = fb_analysis.get("factor_count_accuracy", {})
-    if fb_weights:
-        feedback_loop["weight_optimization"] = {
-            "status": fb_weights.get("status", ""),
-            "n_settled": fb_weights.get("n_settled", 0),
-            "current_weights": fb_weights.get("current_weights", {}),
-            "optimized_weights": fb_weights.get("optimized_weights", {}),
-            "changes": fb_weights.get("changes", {}),
-        }
-    if fb_factors:
-        feedback_loop["factor_adjustments"] = {
-            "multipliers": fb_factors.get("multipliers", {}),
-            "details": fb_factors.get("details", {}),
-        }
-    if fb_calibration:
-        feedback_loop["calibration"] = {
-            "status": fb_calibration.get("status", ""),
-            "bias": fb_calibration.get("bias", ""),
-            "mean_calibration_error": fb_calibration.get("mean_calibration_error", 0),
-            "curve": fb_calibration.get("curve", {}),
-        }
 
     # Extra feedback data
     drift_report = _load_json(FEEDBACK_DIR / "drift_report.json", {})

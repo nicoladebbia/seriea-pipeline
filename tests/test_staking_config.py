@@ -33,14 +33,9 @@ def test_the_production_engine_reads_the_one_definition():
 
 
 def test_every_module_that_claimed_to_be_synced_actually_is():
-    from features.value_betting import ValueBettingPipeline, get_value_pipeline
     from scripts.analysis.backtest_unified import BacktestConfig
-    from scripts.prediction.predict_unified import PredictionConfig
 
-    assert inspect.signature(ValueBettingPipeline.__init__).parameters["kelly_fraction"].default == KELLY_FRACTION
-    assert inspect.signature(get_value_pipeline).parameters["kelly_fraction"].default == KELLY_FRACTION
     assert BacktestConfig().kelly_fraction == KELLY_FRACTION
-    assert PredictionConfig().kelly_fraction == KELLY_FRACTION
 
 
 def test_parlays_stake_and_report_the_same_fraction():

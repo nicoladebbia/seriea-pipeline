@@ -146,7 +146,7 @@ def run_predictions_for_league(league: str = "serie_a") -> Dict:
 
     # --- Route all leagues through the ensemble engine ---
     from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
-    result = run_ensemble_predictions(use_ensemble=True, league=league)
+    result = run_ensemble_predictions(league=league)
     return {
         "predictions": result.get("predictions", []),
         "league": league,

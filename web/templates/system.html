@@ -1371,15 +1371,6 @@ function renderModelFeedback(data) {
     </div>`;
   }
 
-  // Calibration
-  const cal = fl.calibration || {};
-  if (cal.status) {
-    html += `<div style="margin-top:var(--space-3);font-size:11px;color:var(--text-tertiary);">
-      Calibration: <span style="color:${cal.status === 'good' ? 'var(--green)' : 'var(--text-secondary)'};">${cal.status}</span>
-      ${cal.mean_calibration_error != null ? ` | MCE: ${(cal.mean_calibration_error * 100).toFixed(2)}%` : ''}
-    </div>`;
-  }
-
   body.innerHTML = html;
 }
 
