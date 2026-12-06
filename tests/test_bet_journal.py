@@ -573,6 +573,13 @@ class TestCLVIsNotTheEntryEdge:
         assert is_the_bets_fixture({"date": ""}, entry) is False
         assert is_the_bets_fixture({"date": "soon"}, entry) is False
 
+        # an entry with no kickoff time (a match listed in the extra-markets
+        # file alone) gives no close either, and the run says which that was
+        del entry["commence_time"]
+        summary = capture_clv(from_cache=True)
+        assert (summary["captured"], summary["other_fixture"], summary["no_kickoff"]) == (0, 0, 2)
+        assert _load_journal()["bets"][new_id]["closing_odds"] == 3.105
+
     def test_a_repriced_bet_takes_the_sharp_entry_price_of_its_new_price(self, clean_journal):
         """The movement leg is the sharp book's close against the same book's
         price when the bet was priced. A bet re-priced at T-30 on a fresh sheet
@@ -734,15 +741,24 @@ class TestCLVIsNotTheEntryEdge:
 # ONE RECORD OF A BET (2026-12-05)
 # =============================================================================
 
-def _engine_bet(entry_sharp=(None, "")):
-    """An Over 2.5 the engine's own builder accepts (inside the line's band)."""
+def _kickoff(minutes: float, now=None) -> str:
+    from datetime import UTC, timedelta
+
+    return ((now or datetime.now(UTC)) + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _engine_bet(entry_sharp=(None, ""), *, match="Inter vs Milan", date="2026-12-13", kickoff_in=30, now=None):
+    """An Over 2.5 the engine's own builder accepts (inside the line's band),
+    half an hour from its kickoff unless the test says otherwise (None = the
+    odds carried no kickoff time)."""
     from scripts.betting.betting_unified import UnifiedBettingEngine
 
     bet = UnifiedBettingEngine()._make_bet(
-        "Inter vs Milan", "2026-12-13", "O/U 2.5", "Over 2.5", 0.483, 0.40,
+        match, date, "O/U 2.5", "Over 2.5", 0.483, 0.40,
         2.45, "Bet365", 2.45, 2.40, 5, min_edge_override=7.0, entry_sharp=entry_sharp,
     )
     assert bet is not None
+    bet.kickoff = "" if kickoff_in is None else _kickoff(kickoff_in, now)
     return bet
 
 
@@ -812,6 +828,135 @@ def test_a_parlay_is_checked_against_the_journals_open_singles(clean_journal):
     settled = add_bet({**row, "match": "Napoli vs Lecce", "date": today})
     settle_bet(settled, "won", "3-1")
     assert _load_todays_singles() == {(_normalize_match("Inter vs Milan"), "o/u 2.5", "OVER 2.5")}
+
+
+# -----------------------------------------------------------------------------
+# A real bet is taken at its own match's T-30 and stands once the match starts
+# -----------------------------------------------------------------------------
+
+def _now():
+    from datetime import UTC
+
+    return datetime(2026, 12, 12, 16, 30, tzinfo=UTC)  # a Saturday, half an hour before the 18:00 (Rome) kickoff
+
+
+def test_a_real_bet_is_journaled_by_its_own_matchs_run(ledger_in_tmp, clean_journal):
+    """Every T-30 run prices the whole slate. The paper journal has taken a
+    selection only inside three hours of its own kickoff since the rebuild; the
+    real one took all of them, Sunday's on Saturday at Saturday's price."""
+    from datetime import timedelta
+
+    from scripts.betting.betting_unified import journal_real_bets
+
+    now = _now()
+    today = _engine_bet(match="Inter vs Milan", date="2026-12-12", kickoff_in=30, now=now)
+    tomorrow = _engine_bet(match="Roma vs Lazio", date="2026-12-13", kickoff_in=27 * 60, now=now)
+    kickoffs = {today.match: today.kickoff, tomorrow.match: tomorrow.kickoff}
+
+    out = journal_real_bets([today, tomorrow], placed_at=now.isoformat(), kickoffs=kickoffs, now=now)
+    assert (out["recorded"], out["blocked"], out["waiting"], out["withdrawn"]) == (1, [], 1, 0)
+    (row,) = _load_journal()["bets"].values()
+    assert (row["match"], row["status"], row["pipeline_status"]) == ("Inter vs Milan", "pending", "current")
+
+    # its own run, the next day
+    later = now + timedelta(hours=26, minutes=30)
+    out = journal_real_bets([tomorrow], placed_at=later.isoformat(), kickoffs={tomorrow.match: tomorrow.kickoff}, now=later)
+    assert (out["recorded"], out["waiting"]) == (1, 0)
+    assert sorted(r["match"] for r in _load_journal()["bets"].values()) == ["Inter vs Milan", "Roma vs Lazio"]
+    assert all(r["status"] == "pending" for r in _load_journal()["bets"].values())
+
+
+def test_a_later_run_does_not_withdraw_a_bet_whose_match_has_kicked_off(ledger_in_tmp, clean_journal):
+    """The pass this replaces withdrew every pending bet of a date the run
+    selected on and no longer listed: the 20:45 match's run would have
+    superseded the bet placed on the 18:00 match while it was being played,
+    and a superseded bet is never settled."""
+    from datetime import timedelta
+
+    from scripts.betting.betting_unified import journal_real_bets
+
+    now = _now()
+    early = _engine_bet(match="Inter vs Milan", date="2026-12-12", kickoff_in=30, now=now)
+    journal_real_bets([early], placed_at=now.isoformat(), kickoffs={early.match: early.kickoff}, now=now)
+
+    # 2h15 later: the early match is in its second half, the late one is at T-30
+    later = now + timedelta(hours=2, minutes=15)
+    late = _engine_bet(match="Napoli vs Juventus", date="2026-12-12", kickoff_in=30, now=later)
+    out = journal_real_bets(
+        [late], placed_at=later.isoformat(), now=later,
+        # with the kicked-off match still in the odds on disk, and without it
+        kickoffs={early.match: early.kickoff, late.match: late.kickoff},
+    )
+    assert (out["recorded"], out["withdrawn"]) == (1, 0)
+    rows = {r["match"]: r for r in _load_journal()["bets"].values()}
+    assert rows["Inter vs Milan"]["status"] == "pending", "a placed bet was withdrawn after its kickoff"
+    assert rows["Napoli vs Juventus"]["status"] == "pending"
+
+    # and a selection on a match that has kicked off is not a bet: the row keeps its T-30 price
+    again = _engine_bet(match="Inter vs Milan", date="2026-12-12", kickoff_in=-135, now=later)
+    again.best_odds, again.stake_amount = 9.99, 99.0
+    out = journal_real_bets([again], placed_at=later.isoformat(), kickoffs={again.match: again.kickoff}, now=later)
+    assert (out["recorded"], out["waiting"]) == (0, 1)
+    assert _load_journal()["bets"][rows["Inter vs Milan"]["bet_id"]]["odds"] == early.best_odds
+
+
+def test_a_bet_the_run_no_longer_selects_is_withdrawn_before_kickoff_only(ledger_in_tmp, clean_journal):
+    """Withdrawn: a pending engine bet on a match this run priced, still to kick
+    off, that it no longer selects (the team sheet moved the number). Left
+    alone: a match the run did not price, the same clubs on another day, and a
+    row the engine did not write."""
+    from datetime import timedelta
+
+    from scripts.betting.betting_unified import journal_real_bets
+
+    now = _now()
+    placed = _engine_bet(match="Inter vs Milan", date="2026-12-12", kickoff_in=60, now=now)
+    journal_real_bets([placed], placed_at=now.isoformat(), kickoffs={placed.match: placed.kickoff}, now=now)
+    engine_id = next(iter(_load_journal()["bets"]))
+    # the same clubs' return fixture, and a row somebody else put in the journal
+    other_day = add_bet({"match": "Inter vs Milan", "date": "2027-04-18", "market": "O/U 2.5", "selection": "Over 2.5",
+                         "odds": 1.9, "stake": 10.0, "pipeline_status": "current"})
+    by_hand = add_bet({"match": "Inter vs Milan", "date": "2026-12-12", "market": "PARLAY", "selection": "2-leg parlay",
+                       "odds": 3.4, "stake": 5.0})
+
+    # a run that priced another match only: no opinion on this one
+    at_t20 = now + timedelta(minutes=40)
+    out = journal_real_bets([], placed_at=at_t20.isoformat(), kickoffs={"Roma vs Lazio": _kickoff(30, at_t20)}, now=at_t20)
+    assert out["withdrawn"] == 0 and _load_journal()["bets"][engine_id]["status"] == "pending"
+    # and one with no list of what it priced withdraws nothing
+    assert journal_real_bets([], now=at_t20)["withdrawn"] == 0
+
+    out = journal_real_bets([], placed_at=at_t20.isoformat(), kickoffs={placed.match: placed.kickoff}, now=at_t20)
+    assert out["withdrawn"] == 1
+    bets = _load_journal()["bets"]
+    assert bets[engine_id]["status"] == "superseded"
+    assert bets[engine_id]["superseded_reason"] == "no longer selected before kickoff"
+    assert bets[other_day]["status"] == "pending" and bets[by_hand]["status"] == "pending"
+
+
+def test_a_selection_with_no_kickoff_time_is_not_journaled(ledger_in_tmp, clean_journal, caplog):
+    import logging
+
+    import scripts.betting.betting_unified as BU
+
+    undated = _engine_bet(kickoff_in=None)
+    with caplog.at_level(logging.WARNING, logger=BU.log.name):
+        out = BU.journal_real_bets([undated], kickoffs={undated.match: ""})
+    assert (out["recorded"], out["waiting"]) == (0, 1) and _load_journal()["bets"] == {}
+    assert any("no kickoff time" in r.getMessage() and "Inter vs Milan" in r.getMessage() for r in caplog.records)
+
+
+def test_the_engines_bets_have_one_writer():
+    """The runner journaled the slip's bets a second time after save_report had
+    (fewer fields, its own withdrawal rule, a count of what it offered)."""
+    root = Path(__file__).resolve().parent.parent
+    runner = (root / "scripts" / "pipeline" / "run_full_pipeline.py").read_text()
+    assert "_journal_current_bets" not in runner
+    assert "add_bet" not in runner and "supersede_many" not in runner
+    engine = (root / "scripts" / "betting" / "betting_unified.py").read_text()
+    start = engine.index("def save_bet_slip(")
+    slip_writer = engine[start:engine.index("\ndef ", start + 1)]
+    assert "journal_real_bets(" in slip_writer and "journal_add_bet(" not in slip_writer
 
 
 def test_no_second_record_of_a_bet_is_written_or_read():

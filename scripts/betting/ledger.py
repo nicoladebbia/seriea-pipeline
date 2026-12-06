@@ -559,6 +559,10 @@ def get_metrics(
         "positive_rate": round(sum(1 for v in clv_vals if v > 0) / len(clv_vals) * 100, 2) if clv_vals else None,
         "positive_n": sum(1 for v in clv_vals if v > 0),
         "negative_n": sum(1 for v in clv_vals if v < 0),
+        # closes that say where and when they were read (clv_capture, before
+        # kickoff). The rest were written at settlement by a tracker deleted
+        # 2026-12-05 that named no source: a price of unknown vintage.
+        "sourced_n": sum(1 for b in clv_rows if str(b.get("closing_source") or "").strip()),
         "by_market": {},
     }
     for mk in {str(b.get("market")) for b in clv_rows}:

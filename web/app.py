@@ -687,6 +687,22 @@ def _get_ledger_metrics(max_age_sec: float = 15.0):
     return payload
 
 
+def _ledger_metrics_for(league_key: str | None) -> dict:
+    """ledger.get_metrics() over one league's journal rows; the whole ledger
+    for no league. One function over one set of rows, so a league's page adds
+    up: its tiles, its market table, its open bets and its closing prices.
+    (The settled counts were the league's while "pending", the CLV card and the
+    market table stayed the whole ledger's: the Premier League view listed
+    Serie A's open bet and "1 closing prices" over no row.)"""
+    if not league_key:
+        return _get_ledger_metrics() or {}
+    journal = betting_ledger._read_journal()
+    bets = journal.get("bets", {})
+    mine = {bet_id: b for bet_id, b in bets.items()
+            if isinstance(b, dict) and _match_belongs_to_league(b, league_key)} if isinstance(bets, dict) else {}
+    return betting_ledger.get_metrics(journal={**journal, "bets": mine}, include_alerts=False)
+
+
 def _get_betting_stats(league_filter: str = None):
     """Record/ROI numbers from ledger.get_metrics() — never recomputed here.
 
@@ -4286,15 +4302,24 @@ def api_analytics():
     the closing-line value of last season's bet on the same fixture.
     """
     league_filter = _get_league_filter()
-    metrics = _get_ledger_metrics() or {}
-    stats = _get_betting_stats(league_filter=league_filter)
+    # the bankroll is one pot; everything else on the page is the view's
+    _pot = (_get_ledger_metrics() or {}).get("bankroll", {})
+    metrics = _ledger_metrics_for(league_filter)
+    rec, roi = metrics.get("record") or {}, metrics.get("roi") or {}
+    stats = {
+        "wins": rec.get("won", 0), "losses": rec.get("lost", 0), "pushes": rec.get("push", 0),
+        "settled_bets": rec.get("settled_n", 0),
+        "total_stake": roi.get("all_time_staked", 0), "total_profit": roi.get("all_time_profit", 0),
+        "win_rate": rec.get("win_rate_decisive", 0), "roi": roi.get("all_time_pct", 0),
+        "roi_se_pp": roi.get("all_time_se_pp", 0.0),
+    }
     _mb = metrics.get("bankroll", {})
     _clv = metrics.get("clv") or {}
     bankroll = {
-        "current_balance": _mb.get("current", 0.0),
-        "initial_balance": _mb.get("initial", 0.0),
-        "peak_balance": _mb.get("peak", 0.0),
-        "lowest_balance": _mb.get("lowest", 0.0),
+        "current_balance": _pot.get("current", 0.0),
+        "initial_balance": _pot.get("initial", 0.0),
+        "peak_balance": _pot.get("peak", 0.0),
+        "lowest_balance": _pot.get("lowest", 0.0),
         "net_profit": stats["total_profit"],
         "settled_bets": stats["settled_bets"],
         "wins": stats["wins"],

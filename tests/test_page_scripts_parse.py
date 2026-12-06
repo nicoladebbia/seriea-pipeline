@@ -414,6 +414,42 @@ def test_the_analytics_endpoint_counts_what_the_journal_holds_and_nothing_else(t
     assert "2026-12-06,Genoa vs Torino,O/U 1.5,Over 1.5,1.45,10.0,4.5,won,,," in csv_text
 
 
+def test_a_leagues_analytics_view_is_that_leagues_rows_everywhere(tmp_path, monkeypatch):
+    """With a league chosen the settled counts were that league's and the open
+    bets, the CLV card and the market table the whole ledger's: the Premier
+    League view listed Serie A's open bet and "1 closing prices" over no row."""
+    _journal_of(tmp_path, monkeypatch, [
+        *_ANALYTICS_BETS,
+        {"match": "Arsenal vs Chelsea", "date": "2026-03-01", "market": "O/U 2.5", "selection": "Over 2.5", "odds": 1.80,
+         "stake": 20.0, "status": "won", "profit": 16.0, "closing_odds": 1.75, "clv_pct": 2.86,
+         "closing_source": "totals.2.5.over (7 bm) [Pinnacle]", "league": "premier_league"},
+        {"match": "Liverpool vs Everton", "date": "2026-12-08", "market": "O/U 2.5", "selection": "Over 2.5", "odds": 1.70,
+         "stake": 7.5, "status": "pending", "profit": None, "league": "premier_league"},
+    ])
+    with W.app.test_client() as client:
+        whole = client.get("/api/analytics").get_json()
+        serie_a = client.get("/api/analytics?league=serie_a").get_json()
+        epl = client.get("/api/analytics?league=premier_league").get_json()
+
+    def shape(data):
+        clv, by_market = data["metrics"]["clv"], data["metrics"]["roi"]["by_market"]
+        return {
+            "settled": data["summary"]["settled_bets"], "pending": data["summary"]["pending"],
+            "pending_stake": data["summary"]["pending_stake"], "rows": len(data["timeline"]),
+            "clv": (clv["n"], clv["sourced_n"]), "market_rows": sum(g["n"] for g in by_market.values()),
+            "profit": data["summary"]["total_profit"],
+        }
+
+    assert shape(epl) == {"settled": 1, "pending": 1, "pending_stake": 7.5, "rows": 1, "clv": (1, 1),
+                          "market_rows": 1, "profit": 16.0}
+    assert shape(serie_a) == {"settled": 4, "pending": 1, "pending_stake": 12.5, "rows": 3, "clv": (2, 0),
+                              "market_rows": 4, "profit": -1.5}
+    assert shape(whole) == {"settled": 5, "pending": 2, "pending_stake": 20.0, "rows": 4, "clv": (3, 1),
+                            "market_rows": 5, "profit": 14.5}
+    # one pot, whichever league is looked at
+    assert epl["bankroll"]["current_balance"] == serie_a["bankroll"]["current_balance"] == whole["bankroll"]["current_balance"] == 1014.5
+
+
 @pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
 def test_the_analytics_clv_card_and_history_draw_each_bets_own_close(tmp_path, monkeypatch):
     """The history table joined CLV on "match_selection": a bet took the value
@@ -443,6 +479,8 @@ def test_the_analytics_clv_card_and_history_draw_each_bets_own_close(tmp_path, m
     drawn = json.loads(run.stdout)
 
     assert drawn["clv-badge"] == "2 closing prices"
+    # neither close says where it was read: the card says so
+    assert drawn["clv-provenance"].startswith("2 of these 2 closing prices were written after the match")
     assert drawn["clv-running"].startswith("-0.9%") and (drawn["clv-positive"], drawn["clv-negative"]) == (1, 1)
     text = lambda html: [re.sub(r"<[^>]+>", "", c).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", html, re.S)]  # noqa: E731
     assert text(drawn["clv-markets"]) == ["O/U 1.5", "1", "+2.9%", "O/U 2.5", "1", "-4.8%"]

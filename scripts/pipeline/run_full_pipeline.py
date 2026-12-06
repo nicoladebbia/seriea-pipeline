@@ -103,75 +103,6 @@ def _validate_data_gate(name: str, data, min_threshold: int, required: bool = Tr
     return True
 
 
-def _journal_current_bets(bets: list, generated_at: str):
-    """Mark the journal's pending bets this run no longer selects as superseded
-    and stamp the ones it does as current.
-
-    The bets themselves are journaled by `save_bet_slip` (with the prices and
-    the sharp entry quote); this is the supersede pass over the same dates.
-    Until 2026-12-05 it also appended every bet to a second log
-    (placed_bets_log.json) that a second settlement pass marked won or lost
-    off the history snapshot: 133 rows, 21 of them "pending" for ever, mixed
-    into the analytics page's counts.
-    """
-    try:
-        from scripts.betting import ledger as _ledger
-        from scripts.betting.bet_journal import _generate_bet_id, _load_journal
-        from scripts.betting.bet_journal import add_bet as journal_add_bet
-
-        # Compute logical-key -> new_bet_id for the supersede backlink
-        current_bet_ids: set = set()
-        logical_key_to_new_id: dict = {}
-        for bet in bets:
-            bid = _generate_bet_id(bet.get("date", ""), bet.get("match", ""),
-                                   bet.get("market", ""), bet.get("selection", ""))
-            current_bet_ids.add(bid)
-            logical_key = (bet.get("date", ""), bet.get("match", ""),
-                           bet.get("market", ""), bet.get("selection", ""))
-            logical_key_to_new_id[logical_key] = bid
-
-        # Read-only snapshot to build the supersede list; the actual mutation
-        # is delegated to ledger.supersede_many which owns the lock + rebuild.
-        journal_snapshot = _load_journal()
-        current_bet_dates = {bet.get("date", "") for bet in bets if bet.get("date")}
-        replacements: list = []
-        for bid, b in journal_snapshot.get("bets", {}).items():
-            if (isinstance(b, dict) and b.get("status") == "pending"
-                    and bid not in current_bet_ids
-                    and b.get("date", "") in current_bet_dates):
-                lk = (b.get("date", ""), b.get("match", ""),
-                      b.get("market", ""), b.get("selection", ""))
-                replacements.append((bid, logical_key_to_new_id.get(lk)))
-
-        stale_count = _ledger.supersede_many(
-            replacements, reason="replaced_by_newer_pipeline_output"
-        )
-
-        journal_count = 0
-        for bet in bets:
-            journal_add_bet({
-                "match": bet.get("match", ""),
-                "date": bet.get("date", ""),
-                "market": bet.get("market", ""),
-                "selection": bet.get("selection", ""),
-                "model_prob": bet.get("model_prob", bet.get("our_probability")),
-                "edge_pct": bet.get("edge_pct", bet.get("value_pct")),
-                "odds": bet.get("best_odds", bet.get("odds")),
-                "stake": bet.get("stake_amount", bet.get("stake")),
-                "confidence": bet.get("confidence_tier", bet.get("confidence")),
-                "factors": bet.get("factors"),
-                "placed_at": generated_at,
-                "pipeline_status": "current",
-            })
-            journal_count += 1
-        if journal_count:
-            print(f"  Journal: {journal_count} bet(s) of this run marked current, "
-                  f"{stale_count} older marked superseded")
-    except Exception as e:
-        # the run goes on, but a journal that could not be written is said
-        log.error("Journal: the supersede pass failed: %s: %s", type(e).__name__, e, exc_info=True)
-
-
 def banner(text: str):
     """Print a banner."""
     width = 70
@@ -1227,8 +1158,8 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     step(5, "Regenerating Betting Recommendations")
     # Snapshot pending bet ids BEFORE the engine runs — the diff after Step 5
     # is exactly the set of bets THIS run committed, and drives the order
-    # ticket in Step 5c regardless of which path journaled them
-    # (save_report/save_bet_slip or _journal_current_bets).
+    # ticket in Step 5c. save_report journals them (betting_unified
+    # .journal_real_bets: only a match inside its own kickoff window).
     try:
         from scripts.betting.bet_journal import get_pending_bets as _gpb
         _pre_ids = {b.get("bet_id") for b in _gpb(include_superseded=False)}
@@ -1242,9 +1173,6 @@ def run_pre_kickoff(bankroll: float = 1000.0):
         save_report(report)
         print(f"  Generated {report['summary']['total_bets']} optimized bets")
         print(f"  Total stake: ${report['summary']['total_stake']:.2f}")
-
-        if report.get("bets"):
-            _journal_current_bets(report["bets"], report.get("generated_at", ""))
     except Exception as e:
         engine_failed = True
         print(f"  Betting engine FAILED: {e}")
@@ -2110,9 +2038,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Generated unified report with {report['summary']['total_bets']} optimized bets")
             print(f"  Total stake: ${report['summary']['total_stake']:.2f}")
             print(f"  Potential profit: ${report['summary']['total_potential_profit']:.2f}")
-
-            if report.get("bets"):
-                _journal_current_bets(report["bets"], report.get("generated_at", ""))
     except Exception as e:
         print(f"  Advanced engine warning: {e}")
         log.warning(f"Advanced engine error: {e}")

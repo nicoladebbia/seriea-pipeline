@@ -242,6 +242,7 @@
         price on offer and the sharp book at entry, so nearly every bet reads positive: the stake gate
         reads how the line moved instead (Market record, on the betting page).
       </div>
+      <div id="clv-provenance" style="display:none;font-size:11px;color:var(--amber);margin-bottom:var(--space-3);"></div>
       <div class="perf-inline-stats">
         <div class="perf-inline-stat">
           <div class="perf-inline-stat__label">Average CLV</div>
@@ -536,6 +537,15 @@ function renderCLV(metrics, timeline) {
   const badge = document.getElementById('clv-badge');
   badge.textContent = `${clv.n} closing prices`;
   badge.className = 'perf-badge perf-badge--neutral';
+  // Whose prices these are. Only the pre-kickoff capture names the book and
+  // the moment it read; the rest were written after the match by a tracker
+  // that is gone, and nobody can say when they were quoted.
+  const undated = clv.n - (clv.sourced_n ?? 0);
+  const provenance = document.getElementById('clv-provenance');
+  provenance.textContent = undated > 0
+    ? `${undated} of these ${clv.n} closing prices were written after the match by a tracker removed in December 2026 and do not say when they were quoted. ${clv.sourced_n ?? 0} were read before kickoff and name their book.`
+    : '';
+  provenance.style.display = undated > 0 ? '' : 'none';
 
   // by market, the most bets first: a market of one bet is one bet
   const markets = Object.entries(clv.by_market || {}).sort((a, b) => (b[1].n || 0) - (a[1].n || 0) || a[0].localeCompare(b[0]));

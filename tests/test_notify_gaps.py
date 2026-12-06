@@ -86,7 +86,7 @@ def test_save_bet_slip_pushes_on_rejection():
     """The WARNING existed; the push did not."""
     src = Path("scripts/betting/betting_unified.py").read_text(encoding="utf-8")
     block = src[src.index("Journal: %d of %d bets NOT recorded"):]
-    block = block[:block.index("Journal: recorded %d of %d bets")]
+    block = block[:block.index("Journal: recorded %d of %d bet(s) due now")]
     assert "notify_journal_rejected" in block
 
 
@@ -339,6 +339,9 @@ def test_a_blocked_bet_actually_pushes_from_save_bet_slip(tmp_path, monkeypatch)
         edge_pct=7.0, raw_edge=7.0, best_odds=1.40, best_bookmaker="Pinnacle",
         avg_odds=1.38, pinnacle_odds=1.40, odds_count=5, stake_amount=10.0,
     )
+    # the T-30 of its own match: a bet is journaled only inside its kickoff window
+    from datetime import UTC, datetime, timedelta
+    bet.kickoff = (datetime.now(UTC) + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     slip = BU.BetSlip(bets=[bet], total_stake=10.0, generated_at="2026-09-13T18:00:00+00:00",
                       bankroll=1000.0, n_matches=1)
 

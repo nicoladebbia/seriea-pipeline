@@ -26,7 +26,6 @@ Usage:
     python scripts/betting_unified.py --bankroll 500           # Custom bankroll
     python scripts/betting_unified.py --min-edge 4.0           # Higher edge threshold
     python scripts/betting_unified.py --kelly 0.15             # More conservative Kelly
-    python scripts/betting_unified.py --update-results         # Mark bet results
     python scripts/betting_unified.py --track-record           # Show cumulative P/L
     python scripts/betting_unified.py --json                   # JSON output only
     python scripts/betting_unified.py --dry-run                # No file writes
@@ -735,20 +734,20 @@ def run_paper_track() -> int:
     return n_journaled
 
 
-PAPER_JOURNAL_WINDOW_H = 3.0  # = picks.PICK_JOURNAL_WINDOW_H: a paper bet is taken at its own match's T-30
+JOURNAL_WINDOW_H = 3.0  # = picks.PICK_JOURNAL_WINDOW_H: a bet, real or paper, is taken at its own match's T-30
 
 
-def _in_paper_window(kickoff: str, now: datetime) -> bool:
+def _in_journal_window(kickoff: str, now: datetime) -> bool:
     ko = to_utc(kickoff) if kickoff else None
-    return ko is not None and timedelta(0) <= ko - now <= timedelta(hours=PAPER_JOURNAL_WINDOW_H)
+    return ko is not None and timedelta(0) <= ko - now <= timedelta(hours=JOURNAL_WINDOW_H)
 
 
-# A bet is taken inside PAPER_JOURNAL_WINDOW_H of its kickoff, so the price it is
+# A bet is taken inside JOURNAL_WINDOW_H of its kickoff, so the price it is
 # taken at must have been sampled inside the same window. Every healthy path is
 # minutes old (an API capture at the run that prices it). What this refuses is a
 # price nobody can take any more: the free fixtures file (sampled twice a week),
 # the on-disk copy served when the API returns nothing, a row with no timestamp.
-PRICE_MAX_AGE_H = PAPER_JOURNAL_WINDOW_H
+PRICE_MAX_AGE_H = JOURNAL_WINDOW_H
 # Sources whose rows are quotes captured from the books' live feeds
 # (= odds_fetcher.ODDS_API_SOURCE). Anything else is a published sample: the
 # fixtures file names two totals books and a market average, and its exchange
@@ -777,6 +776,103 @@ def price_is_takeable(priced_at: str, now: datetime, source: str = "") -> tuple[
     return True, ""
 
 
+def _same_match_day(bet_date, kickoff: str) -> bool:
+    """Is a journal row's date the day of this kickoff (a day either side: the
+    row holds a local match day, the kickoff is UTC)? The two clubs alone are a
+    fixture that comes round every season."""
+    ko = to_utc(kickoff) if kickoff else None
+    try:
+        day = datetime.strptime(str(bet_date)[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    return ko is not None and abs((ko.date() - day).days) <= 1
+
+
+def journal_real_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
+                      kickoffs: Dict[str, str] | None = None, now: datetime | None = None) -> Dict:
+    """THE writer of an engine bet in the real journal. Returns ``recorded``
+    (how many the journal accepted), ``blocked`` (offered and refused, one line
+    each), ``waiting`` (selected, not yet inside their window) and ``withdrawn``.
+
+    The two rules of the paper record below, which the money path did not have:
+
+    - a selection is journaled only when its kickoff is inside JOURNAL_WINDOW_H
+      and still ahead. Every T-30 run prices the whole slate on fresh quotes, so
+      Saturday's first kickoff journaled Sunday's bets a day early (the timing
+      measured at -5% against +63% inside 24h; /open-bets flagged them EARLY
+      and nothing stopped them). Each match has its own T-30 run. A match that
+      has kicked off is not a bet any more, and no known kickoff = not
+      journaled: fail closed.
+    - a pending engine entry is withdrawn (superseded) only for a match this
+      run priced, still inside its window, that it no longer selects. Until
+      2026-12-05 a second pass (`run_full_pipeline._journal_current_bets`)
+      withdrew every pending bet of a DATE the run selected on: the run for the
+      20:45 kickoff would withdraw the bet placed on the 18:00 match, then
+      being played, and a superseded bet is never settled. ``kickoffs`` (match
+      -> commence_time of everything the run priced) says which matches the run
+      had an opinion on; without it nothing is withdrawn.
+    """
+    from scripts.betting import ledger
+    from scripts.betting.bet_journal import _generate_bet_id, _load_journal
+    from scripts.betting.bet_journal import add_bet as journal_add_bet
+
+    now = now or now_utc()
+    due = [b for b in bets if _in_journal_window(b.kickoff, now)]
+    waiting = [b for b in bets if not _in_journal_window(b.kickoff, now)]
+    undated = [b for b in waiting if not (b.kickoff and to_utc(b.kickoff))]
+    if undated:
+        log.warning("Journal: %d selected bet(s) carry no kickoff time and are not journaled: %s",
+                    len(undated), "; ".join(f"{b.match} {b.selection}" for b in undated[:4]))
+    if len(waiting) > len(undated):
+        log.info("Journal: %d selection(s) outside their %gh kickoff window, not journaled by this run",
+                 len(waiting) - len(undated), JOURNAL_WINDOW_H)
+
+    recorded = 0
+    blocked: list[str] = []
+    for bet in due:
+        entry = {
+            "match": bet.match, "date": bet.date, "market": bet.market, "selection": bet.selection,
+            "model_prob": bet.model_prob, "sharp_implied_prob": bet.sharp_implied_prob,
+            "edge_pct": bet.edge_pct, "odds": bet.best_odds, "bookmaker": bet.best_bookmaker,
+            "avg_odds": bet.avg_odds, "pinnacle_odds": bet.pinnacle_odds,
+            # The named sharp book's own price at entry: the stake ladder's
+            # movement leg is this against the same book's close. Until
+            # 2026-12-05 only a hand run passed it on; every bet the T-30 run
+            # journaled had none, so no movement was ever on file.
+            "entry_sharp_odds": bet.entry_sharp_odds, "entry_sharp_book": bet.entry_sharp_book,
+            "stake": bet.stake_amount, "confidence": bet.confidence_tier,
+            "league": getattr(bet, "league", "serie_a") or "serie_a",
+            "pipeline_status": "current",
+        }
+        if placed_at:
+            entry["placed_at"] = placed_at
+        bet_id = journal_add_bet(entry)
+        # add_bet answers with the id it kept: the bet's own id (new or
+        # refreshed) or an OLDER entry's id when its duplicate guard fired.
+        # "recorded N" used to be len(slip.bets): it said 1 on 2026-09-05 while
+        # the journal took nothing.
+        if bet_id and bet_id.startswith(str(bet.date)[:10]):
+            recorded += 1
+        else:
+            blocked.append(f"{bet.match} {bet.selection} -> {bet_id or 'rejected'}")
+
+    withdrawn = 0
+    priced_now = {m: ko for m, ko in (kickoffs or {}).items() if _in_journal_window(ko, now)}
+    if priced_now:
+        keep = {_generate_bet_id(b.date, b.match, b.market, b.selection) for b in due}
+        gone = [
+            (bet_id, None) for bet_id, row in _load_journal().get("bets", {}).items()
+            if isinstance(row, dict) and row.get("status") == "pending"
+            and row.get("pipeline_status") == "current" and bet_id not in keep
+            and _same_match_day(row.get("date"), priced_now.get(row.get("match"), ""))
+        ]
+        withdrawn = ledger.supersede_many(gone, reason="no longer selected before kickoff")
+        if withdrawn:
+            log.info("Journal: %d pending bet(s) withdrawn (no longer selected before kickoff): %s",
+                     withdrawn, "; ".join(bet_id for bet_id, _ in gone[:4]))
+    return {"recorded": recorded, "blocked": blocked, "waiting": len(waiting), "withdrawn": withdrawn}
+
+
 def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
                        kickoffs: Dict[str, str] | None = None, now: datetime | None = None) -> int:
     """Flat-stake PAPER entries for selections the engine made on a market
@@ -789,7 +885,7 @@ def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
     staked at each match's own T-30 and nothing else:
 
     - a selection is journaled only when its kickoff is inside
-      PAPER_JOURNAL_WINDOW_H. The engine prices the whole slate on every run;
+      JOURNAL_WINDOW_H. The engine prices the whole slate on every run;
       until 2026-12 Sunday's selections went in on Friday at Friday's prices
       (the timing measured at -5% against +63% inside 24h) and stayed, because
       a journal entry keeps its first ``placed_at``. No known kickoff = not
@@ -804,11 +900,11 @@ def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
     from scripts.betting.bet_journal import add_bet as journal_add_bet
 
     now = now or now_utc()
-    due = [b for b in bets if _in_paper_window(b.kickoff, now)]
+    due = [b for b in bets if _in_journal_window(b.kickoff, now)]
     early = len(bets) - len(due)
     if early:
         log.info("Paper journal: %d selection(s) outside their %gh kickoff window, not journaled yet",
-                 early, PAPER_JOURNAL_WINDOW_H)
+                 early, JOURNAL_WINDOW_H)
 
     n = 0
     for bet in due:
@@ -838,7 +934,7 @@ def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
         if bet_id and bet_id.startswith(str(bet.date)[:10]):
             n += 1
 
-    live = {m for m, ko in (kickoffs or {}).items() if _in_paper_window(ko, now)}
+    live = {m for m, ko in (kickoffs or {}).items() if _in_journal_window(ko, now)}
     if live:
         keep = {_generate_bet_id(b.date, b.match, b.market, b.selection) for b in due}
         journal = _load_journal(PAPER_JOURNAL_PATH)
@@ -2946,7 +3042,7 @@ def print_bet_slip(engine: UnifiedBettingEngine, slip: BetSlip,
     print("  1. Bet ONLY at the listed bookmaker and odds (or better)")
     print("  2. If odds drop below Pinnacle -> skip the bet (edge gone)")
     print("  3. Never exceed the stake shown -- discipline = profit")
-    print("  4. Record results with: python betting_unified.py --update-results")
+    print("  4. The settlement job grades every bet; the record: python betting_unified.py --track-record")
     print(f"  {'=' * 91}")
 
 
@@ -3029,56 +3125,30 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
     atomic_write_json(path, output)
     log.info("Saved bet slip to %s", path)
 
-    # The journal is the one record of a bet. A second placement log
-    # (placed_bets.json, for a CLV tracker deleted 2026-12-05) was written here.
+    # The journal is the one record of a bet, and journal_real_bets its one
+    # writer for the engine (a second placement log, placed_bets.json, was
+    # written here until 2026-12-05, and a second pass over the journal ran
+    # from the pipeline runner until the same night).
+    kickoffs: Dict[str, str] = {}
     try:
-        from scripts.betting.bet_journal import add_bet as journal_add_bet
-        n_recorded = 0
-        blocked: list[str] = []
-        for bet in slip.bets:
-            bet_id = journal_add_bet({
-                "match": bet.match,
-                "date": bet.date,
-                "market": bet.market,
-                "selection": bet.selection,
-                "model_prob": bet.model_prob,
-                "sharp_implied_prob": bet.sharp_implied_prob,
-                "edge_pct": bet.edge_pct,
-                "odds": bet.best_odds,
-                "bookmaker": bet.best_bookmaker,
-                "avg_odds": bet.avg_odds,
-                "pinnacle_odds": bet.pinnacle_odds,
-                # The named sharp book's own price at entry: the stake ladder's
-                # movement leg is this against the same book's close. Until
-                # 2026-12-05 only a hand run passed it on; every bet this
-                # function journaled had none, so no movement was ever on file.
-                "entry_sharp_odds": bet.entry_sharp_odds,
-                "entry_sharp_book": bet.entry_sharp_book,
-                "stake": bet.stake_amount,
-                "confidence": bet.confidence_tier,
-                "placed_at": slip.generated_at,
-                "league": getattr(bet, 'league', 'serie_a'),
-            })
-            # add_bet answers with the id it kept: the bet's own id (new or
-            # refreshed) or an OLDER entry's id when its duplicate guard fired.
-            # "recorded N" used to be len(slip.bets) — it said 1 on 2026-09-05
-            # while the journal took nothing.
-            if bet_id and bet_id.startswith(str(bet.date)[:10]):
-                n_recorded += 1
-            else:
-                blocked.append(f"{bet.match} {bet.selection} -> {bet_id or 'rejected'}")
+        kickoffs = {m: str(row.get("commence_time") or "")
+                    for m, row in load_odds_full().items() if isinstance(row, dict)}
+        outcome = journal_real_bets(slip.bets, placed_at=slip.generated_at, kickoffs=kickoffs)
+        blocked = outcome["blocked"]
+        offered = outcome["recorded"] + len(blocked)
         if blocked:
-            log.warning("Journal: %d of %d bets NOT recorded: %s", len(blocked), len(slip.bets), "; ".join(blocked))
+            log.warning("Journal: %d of %d bets NOT recorded: %s", len(blocked), offered, "; ".join(blocked))
             # A rejected bet is money the engine decided to place and the store
             # refused. The date-blind dedup ate EVERY real bet for nine days
             # (2026-08-27 → 09-05) and this WARNING was the only trace, in a log
             # nobody reads at 20:15. Push it.
             try:
                 from scripts.pipeline.notify import notify_journal_rejected
-                notify_journal_rejected(blocked, len(slip.bets))
+                notify_journal_rejected(blocked, offered)
             except Exception as notify_err:
                 log.error("Journal-rejection alert could not be sent: %s", notify_err)
-        log.info("Journal: recorded %d of %d bets", n_recorded, len(slip.bets))
+        log.info("Journal: recorded %d of %d bet(s) due now (%d selected for a later kickoff, %d withdrawn)",
+                 outcome["recorded"], offered, outcome["waiting"], outcome["withdrawn"])
     except Exception as e:
         # The slip is on file and the journal is not: the bets of this run are
         # on no record. This was a debug line.
@@ -3096,9 +3166,7 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
     # the paper journal on the same T-30 timing; that record is what earns it
     # real stakes (market_promotion.price_evidence).
     try:
-        n_own = journal_paper_bets(slip.paper_bets, placed_at=slip.generated_at,
-                                   kickoffs={m: str(row.get("commence_time") or "")
-                                             for m, row in load_odds_full().items() if isinstance(row, dict)})
+        n_own = journal_paper_bets(slip.paper_bets, placed_at=slip.generated_at, kickoffs=kickoffs)
         if n_own:
             log.info("Paper journal: %d engine selection(s) recorded", n_own)
     except Exception as e:

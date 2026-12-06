@@ -536,6 +536,7 @@ def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
     skipped = 0
     no_match = 0
     other_fixture = 0
+    no_kickoff = 0
     entry_snapshot = 0
     undated = 0
 
@@ -545,9 +546,18 @@ def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
 
         entry = _match_entry(bet, odds_data)
         if entry is not None and not is_the_bets_fixture(bet, entry):
-            # the same two clubs on another day (last season's bet, still
-            # listed as superseded), or an entry nobody can date
-            other_fixture += 1
+            if to_utc(entry.get("commence_time")) is None:
+                # an entry that does not say when it kicks off (a match listed
+                # in the extra-markets file alone): it cannot be shown to be
+                # this bet's match. Said by name: a bet left without a close
+                # for this reason is not "another meeting of the same clubs".
+                no_kickoff += 1
+                log.warning("CLV capture: the odds on file for %s carry no kickoff time; no close taken for %s",
+                            bet.get("match"), bet_id)
+            else:
+                # the same two clubs on another day (last season's bet, still
+                # listed as superseded)
+                other_fixture += 1
             continue
 
         result = _match_bet_to_odds(bet, odds_data)
@@ -609,6 +619,7 @@ def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
         "skipped": skipped,
         "no_match": no_match,
         "other_fixture": other_fixture,  # priced, but for another meeting of the same clubs
+        "no_kickoff": no_kickoff,  # priced, but the odds entry does not say when the match is
         "entry_snapshot": entry_snapshot,  # of `captured`: entry prices, not closes
         "undated": undated,  # of `captured`: prices that cannot say when they were read
         "total_pending": len(pending),
@@ -618,8 +629,8 @@ def capture_clv(dry_run: bool = False, from_cache: bool = False) -> Dict:
 
     log.info("CLV capture: %d captured (%d of them the bet's own entry snapshot, awaiting the closing "
              "capture; %d undated), %d frozen (kickoff passed), %d no match, %d priced for another "
-             "meeting of the same clubs",
-             captured, entry_snapshot, undated, skipped, no_match, other_fixture)
+             "meeting of the same clubs, %d whose odds carry no kickoff time",
+             captured, entry_snapshot, undated, skipped, no_match, other_fixture, no_kickoff)
     return summary
 
 

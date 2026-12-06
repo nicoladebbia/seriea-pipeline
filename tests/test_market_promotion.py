@@ -859,7 +859,7 @@ def test_a_paper_selection_is_journaled_at_its_own_matchs_t30_not_days_early(tmp
     tonight.kickoff = _kickoff_in(minutes=-5)
     sunday.kickoff = _kickoff_in(minutes=179)
     assert BU.journal_paper_bets([tonight, sunday]) == 1
-    assert BU.PAPER_JOURNAL_WINDOW_H == __import__("scripts.betting.picks", fromlist=["x"]).PICK_JOURNAL_WINDOW_H
+    assert BU.JOURNAL_WINDOW_H == __import__("scripts.betting.picks", fromlist=["x"]).PICK_JOURNAL_WINDOW_H
 
 
 def test_a_paper_selection_the_engine_drops_before_kickoff_does_not_count(tmp_path):
@@ -977,7 +977,7 @@ def test_a_price_nobody_can_take_any_more_is_never_real_money(tmp_path):
     now, api = BU.now_utc(), "the-odds-api.com"
     assert BU.price_is_takeable(_kickoff_in(minutes=-(BU.PRICE_MAX_AGE_H * 60 - 1)), now, api)[0] is True
     assert BU.price_is_takeable(_kickoff_in(minutes=-(BU.PRICE_MAX_AGE_H * 60 + 1)), now, api)[0] is False
-    assert BU.PRICE_MAX_AGE_H == BU.PAPER_JOURNAL_WINDOW_H
+    assert BU.PRICE_MAX_AGE_H == BU.JOURNAL_WINDOW_H
     # a published sample is not a quote, however recent; neither is a row that names no source
     assert BU.price_is_takeable(_kickoff_in(minutes=-5), now, "football-data.co.uk") == (
         False, "paper: the price (football-data.co.uk) is a published sample, not a quote a bet can be taken at")
