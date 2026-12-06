@@ -422,6 +422,9 @@ def files(tmp_path, monkeypatch):
     monkeypatch.setattr(cups, "EUROPEAN_PATH", paths["european"])
     monkeypatch.setattr(cups, "COPPA_PATH", paths["coppa"])
     monkeypatch.setattr(rfp, "DATA_DIR", tmp_path)
+    # the frame here is a file with a date, not a parquet with a signature:
+    # whether it is behind its CODE is the tests' to say (default: it is not)
+    monkeypatch.setattr(rfp, "_frame_behind_its_code", lambda frame: "")
 
     def touch(name: str, hours_ago: float, built_by: str | None = "today") -> None:
         path = paths[name]
@@ -640,6 +643,68 @@ def test_a_release_the_engine_cannot_serve_waits_like_any_other(files, follow, m
     files("model_1x2", hours_ago=0)  # another release: tried at once
     call()
     assert tries == [1, 1]
+
+
+def test_a_frame_of_earlier_code_is_built_again_by_the_follow_whatever_the_calendar(files, follow, monkeypatch, caplog):
+    """Only the incremental run built a frame again for its code, and no
+    scheduled job is an incremental run. After a change under features/ the
+    replay and the served-vs-trained check waited for the next result to be
+    ingested (two weeks, in a winter break) and said OK meanwhile. The follow
+    runs every five minutes with the settlement job."""
+    import logging
+
+    import features.build as fb
+    from scripts.pipeline import run_full_pipeline as rfp
+    from scripts.utils import match_timing
+
+    call, done = follow
+    behind = {"why": "built by earlier feature code"}
+    monkeypatch.setattr(rfp, "_frame_behind_its_code", lambda frame: behind["why"])
+
+    def build():
+        done.append("frame")
+        files("frame", hours_ago=0)
+        behind["why"] = ""
+
+    monkeypatch.setattr(fb, "build_features", build)
+    monkeypatch.setattr(fb, "feature_code_on_disk", lambda: "0123456789ab")
+    files("frame", hours_ago=6)
+    files("rows", hours_ago=5)
+    files("predictions", hours_ago=4)
+    out = call()
+    assert done == ["frame", "rows", "predictions", "goals"]      # and what the new frame leaves behind follows it
+    assert out["frame_rebuilt"] == "built by earlier feature code" and "frame_error" not in out
+
+    # a break in the calendar: no fixture to serve, and the frame is still built
+    done.clear()
+    behind["why"] = "built by code nobody signed"
+    monkeypatch.setattr(match_timing, "fixtures_due", lambda *a, **k: 0)
+    out = call()
+    assert done == ["frame"] and out["frame_rebuilt"] == "built by code nobody signed" and "idle" in out
+
+    # a build that raises leaves it behind: said once, tried again after FOLLOW_RETRY_MIN, not at every tick
+    done.clear()
+    behind["why"] = "built by earlier feature code"
+
+    def broken():
+        done.append("frame")
+        raise RuntimeError("matches.parquet unreadable")
+
+    monkeypatch.setattr(fb, "build_features", broken)
+    with caplog.at_level(logging.WARNING):
+        out = call()
+    assert done == ["frame"] and "RuntimeError: matches.parquet unreadable" in out["frame_error"]
+    assert "Training frame not brought up to its feature code" in caplog.text
+    out = call()                                                  # five minutes later
+    assert done == ["frame"] and "frame_waiting" in out
+    _later(monkeypatch, rfp.FOLLOW_RETRY_MIN + 1)
+    call()
+    assert done == ["frame", "frame"]
+    # another change to the code is another input: tried at once
+    monkeypatch.setattr(fb, "feature_code_on_disk", lambda: "ba9876543210")
+    _later(monkeypatch, rfp.FOLLOW_RETRY_MIN + 2)
+    call()
+    assert done == ["frame", "frame", "frame"]
 
 
 def test_a_break_in_the_calendar_leaves_nothing_behind(files, follow, monkeypatch, caplog):

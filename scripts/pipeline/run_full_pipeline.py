@@ -231,7 +231,7 @@ def _follow_state_path() -> Path:
     return DATA_DIR / "pipeline" / "served_follow_state.json"
 
 
-def _follow_left_behind(step: str, basis: float) -> bool:
+def _follow_left_behind(step: str, basis: float | str) -> bool:
     """Was ``step`` tried on this very input (``basis``: the newest mtime of
     what it reads) less than FOLLOW_RETRY_MIN ago, and its file left behind?"""
     try:
@@ -242,7 +242,7 @@ def _follow_left_behind(step: str, basis: float) -> bool:
     return entry.get("basis") == basis and (now_utc() - tried) < timedelta(minutes=FOLLOW_RETRY_MIN)
 
 
-def _follow_mark(step: str, basis: float | None, why: str = "") -> None:
+def _follow_mark(step: str, basis: float | str | None, why: str = "") -> None:
     """Record a try that left its file behind, or (basis None) forget one."""
     path = _follow_state_path()
     try:
@@ -281,11 +281,17 @@ def predictions_follow_the_frame(leagues: list = None) -> Dict:
     FOLLOW_RETRY_MIN before it is tried on the same input again (``waiting``):
     the job runs every five minutes, and a rows build is a minute of work and a
     weather forecast per fixture.
+
+    Before any of it, the frame itself follows its CODE
+    (``_frame_follows_its_code``; ``frame_rebuilt`` / ``frame_error`` /
+    ``frame_waiting`` in the result): the feature modules are a source of the
+    frame like any table.
     """
     from features.build import upcoming_rows_sources, upcoming_rows_stale
     from scripts.utils.match_timing import fixtures_due
 
     out: Dict = {"upcoming_features_built": {}, "predictions": 0, "goal_predictions": 0}
+    _frame_follows_its_code(out)
     why = upcoming_rows_stale()
     if not why and not _predictions_behind():
         return out
@@ -334,6 +340,51 @@ def predictions_follow_the_frame(leagues: list = None) -> Dict:
     log.info("Predictions follow their sources (%s): %d fixture rows, %d predictions, %d goal predictions",
              behind, sum(out["upcoming_features_built"].values()), out["predictions"], out["goal_predictions"])
     return out
+
+
+def _frame_follows_its_code(out: Dict) -> None:
+    """Build the training frame again when the feature code has changed since
+    it was built, so that what waits for a frame of today's code is not left
+    waiting: the served replay, the served-vs-trained check, and the fixture
+    rows, which are built by the code on disk and would stand beside a frame of
+    the code before it.
+
+    Until 2026-12-06 only the incremental run did this, and no scheduled job
+    is an incremental run: after a change under features/ the frame was built
+    again by the next result ingested or the next matchweek retrain, which in
+    the winter break is two weeks away, and both checks said OK the whole time.
+    This runs with the settlement job, every five minutes, whatever the
+    calendar holds. A build that leaves the frame behind waits FOLLOW_RETRY_MIN
+    before it is tried on the same code again.
+    """
+    frames = [DATA_DIR / "features" / name for name in ("features_serie_a.parquet", "features.parquet")]
+
+    def behind() -> str:
+        return next((w for w in (_frame_behind_its_code(f) for f in frames if f.exists()) if w), "")
+
+    why = behind()
+    if not why:
+        return
+    from features.build import build_features, feature_code_on_disk
+
+    code = feature_code_on_disk()
+    if _follow_left_behind("frame", code):
+        out["frame_waiting"] = (f"the training frame ({why}): the last rebuild left it behind, "
+                                f"tried again in {FOLLOW_RETRY_MIN} min at most")
+        return
+    failure = ""
+    try:
+        build_features()
+    except Exception as e:  # noqa: BLE001 - reported; tried again after FOLLOW_RETRY_MIN
+        failure = f"{type(e).__name__}: {e}"
+    still = behind()
+    _follow_mark("frame", code if still else None, failure or still)
+    if still:
+        out["frame_error"] = f"the training frame is still {still} after a rebuild" + (f" ({failure})" if failure else "")
+        log.warning("Training frame not brought up to its feature code: %s", out["frame_error"])
+        return
+    out["frame_rebuilt"] = why
+    log.info("Training frame built again for its code (it was %s)", why)
 
 
 def _frame_behind_its_code(frame: Path) -> str:

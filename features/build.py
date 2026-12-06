@@ -1148,7 +1148,7 @@ def build_features(season: str | None = None) -> pd.DataFrame:
             if not features.empty:
                 # Save per-league parquet (source of truth for per-league training)
                 league_out = features_path(league=league)
-                _atomic_to_parquet(features, league_out, built_by=feature_code_signature())
+                _atomic_to_parquet(features, league_out, built_by=signature_of_this_build())
                 log.info(
                     "Per-league features saved: %s (%d rows x %d cols)",
                     league_out,
@@ -1176,7 +1176,7 @@ def build_features(season: str | None = None) -> pd.DataFrame:
         feature_df = _build_features_for_matches(matches, season, league=only)
         if not feature_df.empty:
             league_out = features_path(league=only)
-            _atomic_to_parquet(feature_df, league_out, built_by=feature_code_signature())
+            _atomic_to_parquet(feature_df, league_out, built_by=signature_of_this_build())
             log.info(
                 "Per-league features saved: %s (%d rows x %d cols)",
                 league_out,
@@ -1190,7 +1190,7 @@ def build_features(season: str | None = None) -> pd.DataFrame:
 
     # Save
     out_path = features_path()
-    _atomic_to_parquet(feature_df, out_path, built_by=feature_code_signature())
+    _atomic_to_parquet(feature_df, out_path, built_by=signature_of_this_build())
     log.info(
         "Feature table saved: %d rows x %d columns at %s",
         len(feature_df),
@@ -1469,9 +1469,10 @@ def feature_code_on_disk() -> str:
 @functools.lru_cache(maxsize=1)
 def feature_code_signature() -> str:
     """Which code builds a row in THIS process: ``feature_code_on_disk`` taken
-    once, at the first call. A process started by launchd for one job has just
-    loaded the modules it hashes; a long-lived one (the dashboard) keeps the
-    signature of the code it started with, which is the code it runs.
+    once, when this module is loaded (see ``signature_of_this_build``). A
+    process started by launchd for one job has just loaded the modules it
+    hashes; a long-lived one (the dashboard) keeps the signature of the code it
+    started with, which is the code it runs.
 
     A kept served row is compared with its training row to find an input that
     means one thing when served and another when trained
@@ -1488,6 +1489,35 @@ def runs_the_code_on_disk() -> bool:
     """False in a process that loaded the feature modules before they were
     last changed: what it builds is the old code's, whatever it is asked."""
     return feature_code_signature() == feature_code_on_disk()
+
+
+def signature_of_this_build() -> str | None:
+    """What to sign a file with that this process has JUST built: the code it
+    loaded, or None when the code on disk is no longer that code.
+
+    The signature is taken when this module is loaded (the line under this
+    function). Until 2026-12-06 it was taken at its first call, which in a
+    frame build came AFTER the build, at the write: an edit or a checkout
+    under features/ that landed while the settlement job was rebuilding the
+    frame left a frame of the old code signed with the new signature. The
+    replay then accepted it and named every column the edit had changed, under
+    today's signature, and the trainers read that list. A build also imports
+    feature modules as it goes, so "the code when I started" is not enough
+    either: the two are compared at the write, and a file built across a
+    change carries no signature. It is then a file of earlier code to every
+    reader, and the next run builds it again.
+    """
+    loaded = feature_code_signature()
+    on_disk = feature_code_on_disk()
+    if on_disk != loaded:
+        log.warning(
+            "The feature code changed while this was being built (%s loaded, %s on disk): "
+            "the file is written unsigned and built again by the next run", loaded, on_disk)
+        return None
+    return loaded
+
+
+feature_code_signature()    # pinned now, when the code is loaded: not at the first write
 
 
 def results_known_before(match_dates: pd.Series, played_dates: pd.Series) -> np.ndarray:
@@ -1588,7 +1618,7 @@ def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10, now=None) 
             log.warning("upcoming features: %s build returned 0 rows for %d fixtures", league, len(fx))
             continue
         feats["built_at"] = now.isoformat()
-        feats["built_by"] = feature_code_signature()
+        feats["built_by"] = signature_of_this_build() or ""   # "" = of no code: stale at the next look
         out = upcoming_features_path(league)
         out.parent.mkdir(parents=True, exist_ok=True)
         _atomic_to_parquet(feats, out)

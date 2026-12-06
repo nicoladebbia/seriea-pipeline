@@ -460,17 +460,28 @@ def _replay_the_frame() -> dict:
     read a replay of the frame they are about to fit. The retrain of
     2026-12-06 ran before any such replay existed and selected the points pace
     for O/U 2.5 and both xG regressors while every fixture of a round already
-    begun was served it a matchweek out. A replay that cannot run is logged
-    and holds nothing back: the trainers' own gates still stand.
+    begun was served it a matchweek out.
+
+    ``gap`` says why no replay of THIS frame is on file afterwards ("" when
+    there is one): the replay raised, found no played day to replay, or met a
+    frame its own build could not sign. ``run_retrain`` trains nothing then.
+    The first version logged it and went on, "the trainers' own gates still
+    stand": a gate scores a model on the training frame and cannot see a
+    column a fixture is served differently, which is the one thing the replay
+    is for.
     """
+    from ml.feature_selection import replay_gap
+
     try:
         from scripts.pipeline.health_check import check_served_replay
 
         replay = check_served_replay()
-    except Exception as e:  # noqa: BLE001 - reported; the retrain goes on to its gates
+    except Exception as e:  # noqa: BLE001 - reported; run_retrain holds on the gap
         log.error("The served replay could not run: %s", e, exc_info=True)
-        return {"status": "WARNING", "detail": f"could not run: {type(e).__name__}: {e}", "differs": {}}
-    (log.warning if replay.get("status") == "WARNING" else log.info)("Served replay: %s", replay.get("detail"))
+        replay = {"status": "WARNING", "detail": f"could not run: {type(e).__name__}: {e}", "differs": {}}
+    replay["gap"] = replay_gap()
+    (log.warning if replay.get("status") == "WARNING" or replay["gap"] else log.info)(
+        "Served replay: %s%s", replay.get("detail"), f" [{replay['gap']}]" if replay["gap"] else "")
     return replay
 
 
@@ -624,7 +635,16 @@ def run_retrain(dry_run: bool = False) -> dict:
         return result
     replay = _replay_the_frame()
     result["served_replay"] = {"status": replay.get("status"), "detail": replay.get("detail"),
-                               "left_out": sorted(replay.get("differs") or {})}
+                               "left_out": sorted(replay.get("differs") or {}), "gap": replay.get("gap") or ""}
+    if replay.get("gap"):
+        # Held, not failed over: nothing on file says which columns of this
+        # frame a fixture is served differently, so no trainer selects from it.
+        # The models in use stay; the matchweek is still owed its retrain.
+        result["error"] = (f"no replay of the rebuilt frame ({replay['gap']}; the replay said: {replay.get('detail')}): "
+                           "no model was retrained, the ones in use stay")
+        log.error("Retrain held: %s", result["error"])
+        _append_metrics_history(result)
+        return result
     if not dry_run:
         archive_path = _archive_current_models()
         result["archive_path"] = str(archive_path) if archive_path else None

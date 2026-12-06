@@ -1661,6 +1661,52 @@ SERVED_TRAINED_FORECAST = ("weather_",)   # served from a forecast, trained on t
 SERVED_TRAINED_BLIND_DAYS = 21     # this long with played matches on file and none comparable: said
 
 
+# A frame of earlier feature code is built again by the settlement job's follow
+# (run_full_pipeline._frame_follows_its_code) within minutes of the change, and
+# again FOLLOW_RETRY_MIN after a build that failed. Past this many hours since
+# the code last changed, nothing is rebuilding it.
+FRAME_BEHIND_CODE_MAX_H = 3.0
+
+
+def _feature_code_age_hours() -> float:
+    """Hours since a module under features/ was last written. The bytes, not
+    the signature: a comment moves it, which only makes the wait longer.
+    Infinite when it cannot be read: not knowing is no reason to stay quiet."""
+    try:
+        import features
+
+        root = Path(features.__file__).resolve().parent
+        changed = max(p.stat().st_mtime for p in root.rglob("*.py"))
+    except (OSError, ValueError, TypeError):
+        return float("inf")
+    return max(0.0, (now_utc().timestamp() - changed) / 3600.0)
+
+
+def _frame_of_earlier_code(built_by: str | None, what_waits: str) -> Dict:
+    """Verdict for a check that needs a frame today's feature code built and
+    found one it did not: OK while the rebuild is due, WARNING once it is late.
+
+    Both checks that wait for the frame (the served replay, served-vs-trained)
+    said OK here for as long as it lasted, and "the daily run builds it again":
+    no scheduled run did (2026-12-06), so after a change under features/ they
+    were silent until the next result was ingested, two weeks in a winter break.
+    """
+    from features.build import feature_code_signature
+
+    whose = "earlier feature code" if built_by else "code nobody signed"
+    said = (f"the frame on file was built by {whose} ({built_by or 'no signature'}, "
+            f"today's is {feature_code_signature()})")
+    hours = _feature_code_age_hours()
+    if hours < FRAME_BEHIND_CODE_MAX_H:
+        return {"status": "OK",
+                "detail": f"{said}: {what_waits} once the settlement job has built it again (within minutes)"}
+    late = "an unknown time" if hours == float("inf") else f"{hours:.0f}h"
+    return {"status": "WARNING",
+            "detail": f"{said} and the feature code last changed {late} ago: {what_waits} only on a frame of "
+                      "today's code, and the settlement job's follow has not built one "
+                      "(`served.frame_error` in its log; `python cli.py features` builds it by hand)"}
+
+
 def _served_trained_blind_days(compared: bool) -> float:
     """Days since ``check_served_vs_trained`` last had enough comparable
     matches; 0 when it has them now (``compared``), or on the first call.
@@ -1771,9 +1817,8 @@ def check_served_vs_trained(models: Dict[str, Path] | None = None, feature_names
         if frame_code != feature_code_signature():
             # the other side of the comparison: a training row of earlier code
             # differs from a served row of today's wherever the code changed
-            return {"status": "OK", "models": {}, "matches": 0,
-                    "detail": f"the frame on file was built by {'earlier feature code' if frame_code else 'code nobody signed'}"
-                              ": its rows are compared with the served ones once it is built again"}
+            return {**_frame_of_earlier_code(frame_code, "its rows are compared with the served ones"),
+                    "models": {}, "matches": 0, "blind_days": _served_trained_blind_days(compared=False)}
         counted, signed = "known_results" in served_cols, "built_by" in served_cols
         served = pd.read_parquet(
             served_path, columns=["match_id", "match_date", *(["known_results"] if counted else []),
@@ -2125,10 +2170,7 @@ def check_served_replay(measure=None, feature_names=None) -> Dict:
         # Fixture rows of today's code beside a frame the code of before built
         # differ wherever the code was changed: every fixed column would be
         # named, under today's signature, and the trainers read the list.
-        return {"status": "OK", "differs": {}, "matches": 0,
-                "detail": f"the frame on file was built by {'earlier feature code' if built_by else 'code nobody signed'}"
-                          f" ({built_by or 'no signature'}, today's is {signature}): replayed once it is built again "
-                          "(the daily run does, and every ingest of a result)"}
+        return {**_frame_of_earlier_code(built_by, "a played day is replayed on it"), "differs": {}, "matches": 0}
     identity = feature_selection.frame_identity(frame)
     key = f"{signature}:{day}:{identity[0]}:{identity[1]}"
     state_path = feature_selection.SERVED_REPLAY_PATH   # the file the trainers read: one definition

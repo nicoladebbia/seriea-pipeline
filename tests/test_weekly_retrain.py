@@ -148,7 +148,7 @@ def test_the_frame_just_rebuilt_is_replayed_before_any_trainer_selects_a_column(
     assert result["served_replay"]["status"] == "WARNING"
 
 
-def test_a_replay_that_cannot_run_is_said_and_the_retrain_goes_on(monkeypatch, caplog):
+def test_a_replay_that_cannot_run_is_said_and_leaves_a_gap(monkeypatch, caplog):
     from scripts.pipeline import health_check as hc
     from scripts.pipeline import weekly_retrain as wr
 
@@ -160,6 +160,27 @@ def test_a_replay_that_cannot_run_is_said_and_the_retrain_goes_on(monkeypatch, c
         replay = wr._replay_the_frame()
     assert replay["status"] == "WARNING" and "RuntimeError: frame unreadable" in replay["detail"]
     assert replay["differs"] == {} and "served replay could not run" in caplog.text
+    assert replay["gap"] == "no replay on file"      # nothing on file says what a fixture is served differently
+
+    # a replay that ran and said OK without measuring (no played day, a frame
+    # its own build could not sign) leaves the same gap: the status is not the answer
+    monkeypatch.setattr(hc, "check_served_replay", lambda: {"status": "OK", "detail": "no played match", "differs": {}})
+    assert wr._replay_the_frame()["gap"] == "no replay on file"
+
+
+def test_with_no_replay_of_the_rebuilt_frame_nothing_is_retrained(monkeypatch):
+    """It was logged and the trainers went on, "their own gates still stand".
+    A gate scores a model on the training frame: it cannot see a column a
+    fixture is served differently. With no replay of the frame on file,
+    `replay_named_columns` is [] and every trainer selects from the whole
+    frame, the columns last week's replay named included."""
+    gap = {"status": "OK", "detail": "the frame on file was built by code nobody signed", "differs": {},
+           "gap": "the replay on file is of another frame than the one on file"}
+    result, calls, saved = _run_auto(monkeypatch, replay=gap)
+    assert [c[0] for c in calls] == ["rebuild", "replay"]            # no copy, no trainer, no follow
+    assert "no replay of the rebuilt frame" in result["error"] and not result.get("completed")
+    assert result["served_replay"]["gap"] == gap["gap"]
+    assert saved == {}                                              # the matchweek is still owed its retrain
 
 
 def test_the_summary_line_is_each_models_own_verdict(monkeypatch, caplog):

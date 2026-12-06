@@ -418,10 +418,12 @@ def test_a_row_built_by_earlier_feature_code_is_counted_not_compared(monkeypatch
 
     # the frame is held to the same signature: a training row of earlier code
     # differs from a served row of today's wherever the code was changed
+    monkeypatch.setattr(hc, "_feature_code_age_hours", lambda: 0.2)
     for code in ("0123456789ab", None):
         _served_and_trained(tmp_path, [0.0] * 6, [0.8] * 6, frame_code=code)
         waiting = hc.check_served_vs_trained(models, feature_names=names)
-        assert waiting["status"] == "OK" and waiting["matches"] == 0 and "once it is built again" in waiting["detail"]
+        assert waiting["status"] == "OK" and waiting["matches"] == 0
+        assert "once the settlement job has built it again" in waiting["detail"]
 
     # the signature is the code's: it moves when the epoch is bumped
     assert len(fb.feature_code_signature()) == 12
@@ -433,6 +435,96 @@ def test_a_row_built_by_earlier_feature_code_is_counted_not_compared(monkeypatch
     monkeypatch.undo()
     fb.feature_code_signature.cache_clear()
     assert fb.feature_code_signature() == before
+
+
+def test_a_frame_left_behind_its_code_is_a_warning_and_starts_the_blind_clock(monkeypatch, tmp_path):
+    """Both checks that need a frame of today's code said "OK, compared once it
+    is built again (the daily run does)". No scheduled run did: after a change
+    under features/ the frame waited for the next result, two weeks in a winter
+    break, and the early return sat before the clock that says how long
+    nothing has been compared."""
+    from scripts.pipeline import health_check as hc
+
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    (tmp_path / "ou.cbm").write_bytes(b"x")
+    models, names = {"ou_2_5": tmp_path / "ou.cbm"}, (lambda path: ["capacity_ratio"])
+    _served_and_trained(tmp_path, [0.0] * 6, [0.8] * 6, frame_code="0123456789ab")
+
+    monkeypatch.setattr(hc, "_feature_code_age_hours", lambda: 0.1)
+    due = hc.check_served_vs_trained(models, feature_names=names)
+    assert due["status"] == "OK" and due["blind_days"] == 0.0
+    state = json.loads((tmp_path / "monitoring" / "served_vs_trained.json").read_text())
+    assert "blind_since" in state          # the clock runs from the first look that could not compare
+
+    monkeypatch.setattr(hc, "_feature_code_age_hours", lambda: hc.FRAME_BEHIND_CODE_MAX_H)
+    late = hc.check_served_vs_trained(models, feature_names=names)
+    assert late["status"] == "WARNING" and late["matches"] == 0
+    assert "earlier feature code (0123456789ab" in late["detail"] and "has not built one" in late["detail"]
+
+    monkeypatch.setattr(hc, "_feature_code_age_hours", lambda: float("inf"))   # the folder cannot be read
+    assert hc.check_served_vs_trained(models, feature_names=names)["status"] == "WARNING"
+
+
+def test_a_file_built_across_a_code_change_is_not_signed(monkeypatch, tmp_path, caplog):
+    """The signature was taken at its first call, which in a frame build came
+    after the build, at the write. An edit under features/ that landed while
+    the settlement job was rebuilding left a frame of the OLD code signed with
+    the NEW signature: the replay accepted it and named every column the edit
+    had changed, and nothing asked for a rebuild."""
+    fb, code = _features_copy(monkeypatch, tmp_path)
+    try:
+        loaded = fb.feature_code_signature()            # pinned when the code is loaded
+        assert fb.signature_of_this_build() == loaded
+        frame = tmp_path / "frame.parquet"
+        fb._atomic_to_parquet(pd.DataFrame({"a": [1]}), frame, built_by=fb.signature_of_this_build())
+        assert fb.frame_built_by(frame) == loaded
+
+        (code / "form.py").write_text("def points(row):\n    return 2 * row.wins + row.draws\n")   # mid-build
+        with caplog.at_level("WARNING"):
+            assert fb.signature_of_this_build() is None
+        assert "changed while this was being built" in caplog.text
+        fb._atomic_to_parquet(pd.DataFrame({"a": [1]}), frame, built_by=fb.signature_of_this_build())
+        assert not fb.frame_built_by(frame)             # a frame of no code: built again by the next run
+        assert fb.frame_built_by(frame) != fb.feature_code_on_disk()
+    finally:
+        monkeypatch.undo()
+        fb.feature_code_signature.cache_clear()
+
+
+def test_the_signature_is_pinned_when_the_code_is_loaded():
+    """Not at the first write: `features.build` hashes its folder as it is
+    imported, so the first caller reads a value that was already there."""
+    import features.build as fb
+
+    from pathlib import Path
+
+    source = Path(fb.__file__).read_text()
+    tail = source[source.index("def signature_of_this_build"):]
+    tail = tail[:tail.index("\ndef ", 10)]
+    assert "\nfeature_code_signature()" in tail, "the module no longer pins the signature at import"
+    for write in ("built_by=feature_code_signature()", 'feats["built_by"] = feature_code_signature()'):
+        assert write not in source, "a build signs with signature_of_this_build(), which checks the code did not move"
+
+
+def test_no_replay_of_the_frame_on_file_is_told_apart_from_a_replay_that_named_nothing(monkeypatch, tmp_path):
+    """`replay_named_columns` answers [] for both. The retrain asks `replay_gap`."""
+    import features.build as fb
+    from ml import feature_selection as fs
+
+    frame = tmp_path / "features_serie_a.parquet"
+    _signed_frame(pd.DataFrame({"match_id": ["a"], "home_score": [1.0]}), frame)
+    monkeypatch.setattr(fs, "SERVED_REPLAY_FRAME", frame)
+    assert fs.replay_gap() == "no replay on file"
+    fs.SERVED_REPLAY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fs.SERVED_REPLAY_PATH.write_text("{not json")
+    assert fs.replay_gap() == "the replay file cannot be read"
+    good = {"built_by": fb.feature_code_signature(), "frame": fs.frame_identity(frame), "differs": {}}
+    fs.SERVED_REPLAY_PATH.write_text(json.dumps(good))
+    assert fs.replay_gap() == "" and fs.replay_named_columns() == []
+    fs.SERVED_REPLAY_PATH.write_text(json.dumps(good | {"built_by": "0123456789ab"}))
+    assert fs.replay_gap() == "the replay on file is of earlier feature code"
+    fs.SERVED_REPLAY_PATH.write_text(json.dumps(good | {"frame": [1, 2]}))
+    assert fs.replay_gap() == "the replay on file is of another frame than the one on file"
 
 
 def _features_copy(monkeypatch, tmp_path):
@@ -778,9 +870,15 @@ def test_a_played_day_is_replayed_once_and_again_when_the_day_the_code_or_the_fr
     # today's signature, for the trainers to leave out
     monkeypatch.setattr(fb, "feature_code_signature", lambda: "0123456789ab")
     monkeypatch.setattr(fb, "feature_code_on_disk", lambda: "0123456789ab")
+    monkeypatch.setattr(hc, "_feature_code_age_hours", lambda: 0.2)
     waiting = hc.check_served_replay(measure)
-    assert len(days) == 3 and waiting["status"] == "OK" and "replayed once it is built again" in waiting["detail"]
-    assert fs.replay_named_columns() == []
+    assert len(days) == 3 and waiting["status"] == "OK"
+    assert "a played day is replayed on it once the settlement job has built it again" in waiting["detail"]
+    assert fs.replay_named_columns() == [] and fs.replay_gap() == "the replay on file is of earlier feature code"
+    # ... and a rebuild that is hours late is no longer "OK, waiting"
+    monkeypatch.setattr(hc, "_feature_code_age_hours", lambda: hc.FRAME_BEHIND_CODE_MAX_H + 1)
+    late = hc.check_served_replay(measure)
+    assert len(days) == 3 and late["status"] == "WARNING" and "has not built one" in late["detail"]
     _signed_frame(pd.DataFrame({"match_id": ["a", "b"], "home_score": [1.0, 2.0]}), frame)  # built by the new code
     hc.check_served_replay(measure)
     assert len(days) == 4

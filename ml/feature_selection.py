@@ -63,13 +63,37 @@ def replay_named_columns() -> list[str]:
         state = json.loads(SERVED_REPLAY_PATH.read_text())
     except (OSError, ValueError):
         return []
-    from features.build import feature_code_signature
-
-    if not isinstance(state, dict) or state.get("built_by") != feature_code_signature():
-        return []
-    if state.get("frame") != frame_identity(SERVED_REPLAY_FRAME):
+    if replay_gap(state):
         return []
     return sorted(state.get("differs") or {})
+
+
+def replay_gap(state: dict | None = None) -> str:
+    """Why there is no replay of the frame on file by today's code, or "".
+
+    ``replay_named_columns`` answers [] in every one of these cases, which a
+    trainer cannot tell from "the replay ran and named nothing". The matchweek
+    retrain asks here first and holds when the answer is not "": a replay that
+    raised, found no played day, or met a frame nobody signed would otherwise
+    let every trainer select from the whole frame, the columns the replay of
+    the week before named included.
+    """
+    if state is None:
+        try:
+            state = json.loads(SERVED_REPLAY_PATH.read_text())
+        except OSError:
+            return "no replay on file"
+        except ValueError:
+            return "the replay file cannot be read"
+    from features.build import feature_code_signature
+
+    if not isinstance(state, dict):
+        return "the replay file cannot be read"
+    if state.get("built_by") != feature_code_signature():
+        return "the replay on file is of earlier feature code"
+    if state.get("frame") != frame_identity(SERVED_REPLAY_FRAME):
+        return "the replay on file is of another frame than the one on file"
+    return ""
 
 
 def unserved_columns(feature_names: list[str]) -> list[str]:
