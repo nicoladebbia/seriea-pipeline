@@ -629,7 +629,14 @@ def fetch_and_save_lineups(odds_data: Dict = None,
         atomic_write_json(LINEUP_CHAIN_FILE, report, indent=2, ensure_ascii=False)
     except OSError as e:
         log.warning("Could not write %s: %s", LINEUP_CHAIN_FILE, e)
-    due = sheets_due(odds_data, confirmed)
+    # A sheet an earlier run delivered is on file, not owed. This run is asked
+    # only for the matches still to kick off, so on 2026-12-06 the run before
+    # the 18:00 kickoff said "No lineup source produced a team sheet for Lazio
+    # vs Atalanta": a match in its second half, priced on its sheet at T-40.
+    output_path = DATA_DIR / "upcoming" / "confirmed_lineups.json"
+    saved_at = datetime.now(UTC)
+    on_file = fresh_sheets(output_path, saved_at)
+    due = sheets_due(odds_data, {*confirmed, *on_file}, saved_at)
     if due:
         log.warning("No lineup source produced a team sheet for %s — %s",
                     ", ".join(due), report["reason"] or lineup_chain_reason(chain))
@@ -640,9 +647,7 @@ def fetch_and_save_lineups(odds_data: Dict = None,
     # ── Save merged results ───────────────────────────────────────────
     if confirmed:
         from config.leagues import infer_league
-        output_dir = DATA_DIR / "upcoming"
-        output_dir.mkdir(parents=True, exist_ok=True)
-        output_path = output_dir / "confirmed_lineups.json"
+        output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Tag each lineup with league
         for lineup in confirmed.values():
@@ -652,8 +657,7 @@ def fetch_and_save_lineups(odds_data: Dict = None,
                 )
 
         # Earlier matches' sheets stay on file while they are fresh (merge_sheets)
-        saved_at = datetime.now(UTC)
-        kept = merge_sheets(confirmed, fresh_sheets(output_path, saved_at), saved_at)
+        kept = merge_sheets(confirmed, on_file, saved_at)
 
         # Determine primary source for metadata
         sources = set()

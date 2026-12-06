@@ -89,6 +89,42 @@ def test_a_sheet_is_due_from_25_minutes_before_kickoff_until_the_match_is_over()
     assert lf.sheets_due({}, set(), now) == []
 
 
+def test_a_sheet_an_earlier_run_delivered_is_not_owed_by_this_one(tmp_path, monkeypatch, caplog):
+    """A run is asked only for the matches still to kick off. The run before
+    the 18:00 kickoff of 2026-12-06 logged "No lineup source produced a team
+    sheet for Lazio vs Atalanta": a match in its second half whose sheet had
+    been fetched at T-40 and was on file."""
+    import scraper.espn_lineups as es
+
+    monkeypatch.setattr(lf, "LINEUP_CHAIN_FILE", tmp_path / "lineup_chain_status.json")
+    monkeypatch.setattr(lf, "DATA_DIR", tmp_path)
+    monkeypatch.delenv("FOOTBALLDATA_KEY", raising=False)
+    monkeypatch.delenv("APIFOOTBALL_KEY", raising=False)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: None)
+    now = datetime.now(UTC)
+    sheet = {"home_team": "Lazio", "away_team": "Atalanta", "home_lineup": ["a"] * 11, "away_lineup": ["b"] * 11,
+             "source_api": "espn", "confirmed_at": (now - timedelta(hours=2, minutes=40)).isoformat()}
+    on_file = tmp_path / "upcoming" / "confirmed_lineups.json"
+    on_file.parent.mkdir(parents=True)
+    on_file.write_text(json.dumps({"fetched_at": sheet["confirmed_at"], "matches": {"Lazio vs Atalanta": sheet}}))
+    slate = {
+        "Lazio vs Atalanta": {"commence_time": (now - timedelta(hours=2)).isoformat()},   # being played
+        "Milan vs Parma": {"commence_time": (now + timedelta(hours=3)).isoformat()},      # not due yet
+    }
+    monkeypatch.setattr(es, "fetch_lineups_espn", lambda *a, **k: {})  # nothing new: the next match is hours away
+    with caplog.at_level(logging.INFO):
+        assert lf.fetch_and_save_lineups(slate, deadline_sec=0) == {}
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING], [r.getMessage() for r in caplog.records]
+    assert json.loads(on_file.read_text())["matches"].keys() == {"Lazio vs Atalanta"}  # and it is still there
+
+    # the same run with no sheet on file for the match being played does say so
+    on_file.unlink()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        lf.fetch_and_save_lineups(slate, deadline_sec=0)
+    assert any("No lineup source produced a team sheet for Lazio vs Atalanta" in r.getMessage() for r in caplog.records)
+
+
 def test_chain_status_is_clean_when_a_source_delivers(tmp_path, monkeypatch):
     import scraper.espn_lineups as es
 
