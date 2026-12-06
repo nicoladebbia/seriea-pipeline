@@ -197,8 +197,6 @@ ignore = [
 "scripts/diagnostics/epl_rich_features_test.py" = ["S607"]
 "scripts/diagnostics/paper_trade_draw_boost.py" = ["E401"]
 "scripts/fantacalcio/news.py" = ["S314"]
-"scripts/models/btts_corners_model.py" = ["F601"]       # "Sassuolo" keyed twice in six dicts
-"scripts/models/ml_market_predictions.py" = ["W293"]
 "scripts/models/train_unified.py" = ["F811"]
 "scripts/pipeline/monitor.py" = ["S310"]
 "scripts/pipeline/notify.py" = ["S310", "S607"]
@@ -314,7 +312,6 @@ module = [
     "features.goal_features",
     "features.h2h",
     "features.league_position",
-    "features.lineup_stats",
     "features.manager",
     "features.market_intelligence",
     "features.match_patterns",
@@ -383,7 +380,6 @@ module = [
     "scripts.betting.entry_timer",
     "scripts.betting.extended_markets",
     "scripts.betting.inplay",
-    "scripts.betting.italian_market_standards",
     "scripts.betting.ledger",
     "scripts.betting.live_bet_context",
     "scripts.betting.market_promotion",
@@ -397,7 +393,6 @@ module = [
     "scripts.betting.risk_controls",
     "scripts.data.backfill_transfer_windows",
     "scripts.data.build_player_metadata",
-    "scripts.data.build_team_rates",
     "scripts.data.live_espn",
     "scripts.data.live_monitor",
     "scripts.data.match_record_chain",
@@ -427,11 +422,8 @@ module = [
     "scripts.fantacalcio.trades",
     "scripts.fantacalcio.voti",
     "scripts.fantacalcio.xi_advisor",
-    "scripts.models.btts_corners_model",
-    "scripts.models.cards_model",
     "scripts.models.comprehensive_markets",
     "scripts.models.goal_process",
-    "scripts.models.handicap_model",
     "scripts.models.model_challenger",
     "scripts.models.optimize_unified",
     "scripts.models.over_under_model",
@@ -458,7 +450,6 @@ module = [
     "scripts.prediction.current_form_calculator",
     "scripts.prediction.ensemble_prediction_engine",
     "scripts.prediction.generate_epl_supplementary",
-    "scripts.prediction.generate_unified_report",
     "scripts.prediction.h2h_generator",
     "scripts.prediction.match_stats_predictor",
     "scripts.prediction.predict_league",

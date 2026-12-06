@@ -126,148 +126,6 @@ def test_value_detection():
                     f"Our prob: {our_prob_marginal:.0%}, Implied: {1/odds_marginal:.1%}, Value: {value_marginal:.2%}")
 
 
-def test_italian_market_handicap_conversion():
-    """Test Italian market handicap line conversions."""
-    print("\n=== Testing Italian Handicap Conversion ===")
-
-    from scripts.betting.italian_market_standards import normalize_line_to_italian
-
-    # Test 1: -1.5 should become -1 (round toward zero)
-    result = normalize_line_to_italian(-1.5, "handicap")
-    if result == -1:
-        results.add_pass("Handicap -1.5 -> -1",
-                        f"Converted -1.5 to {result}")
-    else:
-        results.add_fail("Handicap -1.5 conversion",
-                        f"Expected -1, got {result}")
-
-    # Test 2: -2.5 should become -2 (round toward zero)
-    result = normalize_line_to_italian(-2.5, "handicap")
-    if result == -2:
-        results.add_pass("Handicap -2.5 -> -2",
-                        f"Converted -2.5 to {result}")
-    else:
-        results.add_fail("Handicap -2.5 conversion",
-                        f"Expected -2, got {result}")
-
-    # Test 3: +1.5 should become +1 (round toward zero)
-    result = normalize_line_to_italian(1.5, "handicap")
-    if result == 1:
-        results.add_pass("Handicap +1.5 -> +1",
-                        f"Converted +1.5 to {result}")
-    else:
-        results.add_fail("Handicap +1.5 conversion",
-                        f"Expected +1, got {result}")
-
-    # Test 4: Integer handicaps unchanged
-    result = normalize_line_to_italian(-2, "handicap")
-    if result == -2:
-        results.add_pass("Integer handicap -2 unchanged",
-                        f"Kept -2 as {result}")
-    else:
-        results.add_fail("Integer handicap unchanged",
-                        f"Expected -2, got {result}")
-
-
-def test_italian_market_ou_conversion():
-    """Test Italian market over/under line conversions."""
-    print("\n=== Testing Italian O/U Conversion ===")
-
-    from scripts.betting.italian_market_standards import normalize_line_to_italian
-
-    # Test 1: 2.75 should become 3.5 (round up)
-    result = normalize_line_to_italian(2.75, "totals")
-    if result == 3.5:
-        results.add_pass("O/U 2.75 -> 3.5",
-                        f"Converted 2.75 to {result}")
-    else:
-        results.add_fail("O/U 2.75 conversion",
-                        f"Expected 3.5, got {result}")
-
-    # Test 2: 3.0 should become 3.5 (round up for conservative)
-    result = normalize_line_to_italian(3.0, "totals")
-    if result == 3.5:
-        results.add_pass("O/U 3.0 -> 3.5",
-                        f"Converted 3.0 to {result}")
-    else:
-        results.add_fail("O/U 3.0 conversion",
-                        f"Expected 3.5, got {result}")
-
-    # Test 3: 2.25 should become 2.5
-    result = normalize_line_to_italian(2.25, "totals")
-    if result == 2.5:
-        results.add_pass("O/U 2.25 -> 2.5",
-                        f"Converted 2.25 to {result}")
-    else:
-        results.add_fail("O/U 2.25 conversion",
-                        f"Expected 2.5, got {result}")
-
-    # Test 4: Standard lines unchanged
-    result = normalize_line_to_italian(2.5, "totals")
-    if result == 2.5:
-        results.add_pass("O/U 2.5 unchanged",
-                        f"Kept 2.5 as {result}")
-    else:
-        results.add_fail("Standard O/U line unchanged",
-                        f"Expected 2.5, got {result}")
-
-
-def test_bet_recommendations_have_positive_value():
-    """Test that all recommended bets have positive expected value."""
-    print("\n=== Testing Bet Recommendations Value ===")
-
-    data_dir = PROJECT_ROOT / "data" / "upcoming"
-    if not any((data_dir / name).exists() for name in ("over_under_bets.json", "handicap_bets.json")):
-        pytest.skip("no recommendation file on disk (the pipeline has not run in this checkout)")
-
-    # Check over/under bets
-    ou_path = data_dir / "over_under_bets.json"
-    if ou_path.exists():
-        with open(ou_path) as f:
-            ou_data = json.load(f)
-
-        recommended = ou_data.get("recommended", [])
-        all_positive = True
-        negative_bets = []
-
-        for bet in recommended:
-            value_pct = bet.get("value_pct", 0)
-            if value_pct <= 0:
-                all_positive = False
-                negative_bets.append(f"{bet.get('match')}: {value_pct}%")
-
-        if all_positive and recommended:
-            results.add_pass(f"All {len(recommended)} O/U recommendations have +EV",
-                           f"Min value: {min(b.get('value_pct', 0) for b in recommended):.1f}%")
-        elif not recommended:
-            results.add_pass("No O/U bets (data may be stale)", "No recommendations to validate")
-        else:
-            results.add_fail("O/U recommendations have positive value",
-                           f"Negative EV bets: {negative_bets[:3]}")
-
-    # Check handicap bets
-    hc_path = data_dir / "handicap_bets.json"
-    if hc_path.exists():
-        with open(hc_path) as f:
-            hc_data = json.load(f)
-
-        recommended = hc_data.get("recommended", [])
-        all_positive = True
-
-        for bet in recommended:
-            if bet.get("value_pct", 0) <= 0:
-                all_positive = False
-
-        if all_positive and recommended:
-            results.add_pass(f"All {len(recommended)} handicap recommendations have +EV",
-                           f"Min value: {min(b.get('value_pct', 0) for b in recommended):.1f}%")
-        elif not recommended:
-            results.add_pass("No handicap bets (data may be stale)", "No recommendations")
-        else:
-            results.add_fail("Handicap recommendations have positive value",
-                           f"Found bets with <= 0 value")
-
-
 def test_stake_sizing_is_reasonable():
     """Test that stake recommendations are within reasonable bounds."""
     print("\n=== Testing Stake Sizing ===")
@@ -459,26 +317,88 @@ def test_the_sharp_entry_price_is_recorded_without_moving_the_bet():
     assert a.entry_sharp_odds != a.pinnacle_odds, "the two references differ"
 
 
-def test_a_poisson_only_total_is_never_bet():
-    """No promoted O/U model -> goal_predictions carries the Poisson total alone
-    under the same ``over_X_Y`` key, and until 2026-12-04 the scanner priced
-    it as the served blend: an empty models folder, or a retrain refused by its
-    gate, still produced O/U bets. Differential: the same match, price and
-    probability, with and without the model's leg."""
+def _goal_row(match, ml_over):
+    """A row as over_under_model writes it (the file's own shape, not a dict
+    typed here: the first version of this test fed a float where the writer
+    puts None, and the scanner it passed raised on the real file)."""
+    from dataclasses import asdict
+
+    from scripts.models.over_under_model import predict_goals
+
+    home, away = match.split(" vs ")
+    return asdict(predict_goals(home, away, "2026-09-05", home_xg=1.8, away_xg=0.9, ml_over=ml_over))
+
+
+def test_a_total_with_no_model_behind_it_is_never_bet():
+    """Until 2026-12-04 a goal row with no promoted O/U model carried a Poisson
+    total under ``over_X_Y`` and the scanner priced it as the model: an empty
+    models folder, or a retrain refused by its gate, still produced O/U bets.
+    Since 2026-12-05 such a row holds None there. Differential: the same match
+    and price, with and without the model's leg."""
     from scripts.betting.betting_unified import UnifiedBettingEngine, has_ou_model_leg
 
     match = "Inter vs Napoli"
-    blended = {"match": match, "date": "2026-09-05", "over_1_5": 0.84, "ou_ml": {"1.5": 0.86}}
-    poisson_only = {"match": match, "date": "2026-09-05", "over_1_5": 0.84, "ou_ml": {}}
-    assert has_ou_model_leg(blended, 1.5) and not has_ou_model_leg(poisson_only, 1.5)
-    assert not has_ou_model_leg(blended, 2.5), "a leg for one line says nothing about another"
+    modelled = _goal_row(match, {1.5: 0.84})
+    no_model = _goal_row(match, None)
+    assert modelled["over_1_5"] == 0.84 and no_model["over_1_5"] is None
+    assert has_ou_model_leg(modelled, 1.5) and not has_ou_model_leg(no_model, 1.5)
+    assert not has_ou_model_leg(modelled, 2.5), "a leg for one line says nothing about another"
     assert not has_ou_model_leg({"match": match, "over_1_5": 0.84}, 1.5), "old files have no ou_ml at all"
 
     with_model = UnifiedBettingEngine()
-    assert len(with_model.scan_ou_market([blended], _alt_line_odds(match), None)) == 1
+    assert len(with_model.scan_ou_market([modelled], _alt_line_odds(match), None)) == 1
     assert with_model.no_model_lines == set()
 
     without = UnifiedBettingEngine()
-    assert without.scan_ou_market([poisson_only], _alt_line_odds(match), None) == []
+    assert without.scan_ou_market([no_model], _alt_line_odds(match), None) == []
     assert without.no_model_lines == {(match, 1.5)}
     assert without.near_misses == [], "never priced, so not a near miss either"
+
+
+def test_a_row_with_no_model_does_not_take_the_slate_with_it():
+    """The None of a row with no model was compared with 0: a TypeError that
+    ended the scan, so one fixture the engine could not score (no served row,
+    no model leg) left every other match without a slip, a journal entry or a
+    near miss. Found by the review of the change that introduced the None."""
+    from scripts.betting.betting_unified import UnifiedBettingEngine
+
+    priced, blank = "Inter vs Napoli", "Lecce vs Como"
+    odds = {**_alt_line_odds(blank), **_alt_line_odds(priced)}
+    engine = UnifiedBettingEngine()
+    bets = engine.scan_ou_market([_goal_row(blank, None), _goal_row(priced, {1.5: 0.84})], odds, None)
+    assert [b.match for b in bets] == [priced]
+    assert engine.no_model_lines == {(blank, 1.5)}
+
+
+def test_a_ladder_line_beside_the_modelled_one_is_display_only():
+    """With one promoted model the other lines of the row are that model's
+    Poisson ladder: a number on a page. A price on such a line is never a bet,
+    and only a line the engine bets is named as missing its model."""
+    from scripts.betting.betting_unified import UnifiedBettingEngine
+
+    match = "Inter vs Napoli"
+    row = _goal_row(match, {1.5: 0.84})
+    assert row["over_2_5"] is not None and row["over_3_5"] is not None, "the ladder is filled"
+    books = [{"bookmaker": b, "over": o, "under": u} for b, o, u in
+             (("bet365", 2.60, 1.50), ("Pinnacle", 2.55, 1.52), ("Unibet", 2.62, 1.48))]
+    odds = {match: {"totals": [{"line": ln, "over": 2.58, "under": 1.50, "bookmakers_count": 3,
+                                "all_bookmakers": books} for ln in (2.5, 3.5)]}}
+    engine = UnifiedBettingEngine()
+    assert engine.scan_ou_market([row], odds, None) == []
+    assert engine.near_misses == []
+    assert engine.no_model_lines == {(match, 2.5)}, "3.5 is not a line the engine bets"
+
+
+def test_a_market_with_no_rule_of_its_own_is_off():
+    """The bet builder asked its rule table with a default of ON. The BTTS,
+    corners and cards rules went out with their models (2026-12-05), so a bet
+    in one of those markets would have been built on the default band. Same
+    price and probability, in a market with a rule and in one without."""
+    from scripts.betting.betting_unified import BettingConfig, UnifiedBettingEngine
+
+    engine = UnifiedBettingEngine()
+    assert "BTTS" not in BettingConfig().market_rules
+    args = ("2026-09-05", 0.84, 0.7377, 1.32, "bet365", 1.30, 1.29, 5)
+    assert engine._make_bet("Inter vs Napoli", args[0], "O/U 1.5", "Over 1.5", *args[1:]) is not None
+    assert engine._make_bet("Inter vs Napoli", args[0], "BTTS", "Yes", *args[1:]) is None
+    assert engine._make_bet("Inter vs Napoli", args[0], "Corners 9.5", "Over 9.5", *args[1:]) is None

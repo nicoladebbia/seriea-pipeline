@@ -282,66 +282,19 @@ def _tool_get_match_prediction(args: dict) -> str:
                     "over_1_5": m_data.get("over_1_5"),
                     "over_2_5": m_data.get("over_2_5"),
                     "over_3_5": m_data.get("over_3_5"),
-                    "factors": m_data.get("factors", []),
+                    # which trained O/U line the total and the other lines were read from
+                    "total_from_line": m_data.get("total_from_line"),
                 }
                 break
 
-    # Inject BTTS predictions
-    btts = load_json_safe(UPCOMING_DIR / "btts_predictions.json", default=[])
-    if isinstance(btts, list):
-        for m in btts:
-            if h_canon in m.get("match", "") and a_canon in m.get("match", ""):
-                result["btts"] = {
-                    "btts_yes": m.get("btts_yes"),
-                    "btts_no": m.get("btts_no"),
-                    "expected_home_goals": m.get("expected_home_goals"),
-                    "expected_away_goals": m.get("expected_away_goals"),
-                }
-                break
-
-    # Inject corners predictions
-    corners = load_json_safe(UPCOMING_DIR / "corners_predictions.json", default=[])
-    if isinstance(corners, list):
-        for m in corners:
-            if h_canon in m.get("match", "") and a_canon in m.get("match", ""):
-                result["corners"] = {
-                    "expected_corners": m.get("expected_corners"),
-                    "expected_home": m.get("expected_home_corners"),
-                    "expected_away": m.get("expected_away_corners"),
-                    "over_8_5": m.get("over_8_5"),
-                    "over_9_5": m.get("over_9_5"),
-                    "over_10_5": m.get("over_10_5"),
-                }
-                break
-
-    # Inject cards predictions
-    cards = load_json_safe(UPCOMING_DIR / "cards_predictions.json", default=[])
-    if isinstance(cards, list):
-        for m in cards:
-            if h_canon in m.get("match", "") and a_canon in m.get("match", ""):
-                result["cards"] = {
-                    "expected_cards": m.get("expected_cards"),
-                    "expected_home": m.get("expected_home_cards"),
-                    "expected_away": m.get("expected_away_cards"),
-                    "over_3_5": m.get("over_3_5"),
-                    "over_4_5": m.get("over_4_5"),
-                }
-                break
-
-    # Inject margin predictions
-    margins = load_json_safe(UPCOMING_DIR / "margin_predictions.json")
-    if isinstance(margins, dict):
-        for key, m in (margins.get("predictions", {}).items() if isinstance(margins.get("predictions"), dict) else enumerate(margins.get("predictions", []))):
-            m_data = m if isinstance(m, dict) else {}
-            if m_data.get("home_team") == h_canon or match_str in str(m_data.get("match", "")):
-                result["margin"] = {
-                    "expected_margin": m_data.get("expected_margin"),
-                    "home_rating": m_data.get("home_rating"),
-                    "away_rating": m_data.get("away_rating"),
-                    "handicap_probs": m_data.get("handicap_probs"),
-                    "factors": m_data.get("factors", []),
-                }
-                break
+    # Both teams to score: the extended-markets row (the xG models' score matrix,
+    # scored at the base rate). Cards, corners and handicap margins have no model.
+    ext = load_json_safe(UPCOMING_DIR / "extended_markets.json")
+    ext_row = (ext.get("matches") or {}).get(match_str) if isinstance(ext, dict) else None
+    bt = (ext_row or {}).get("btts") or {}
+    if (bt.get("yes") or {}).get("prob") is not None:
+        result["btts"] = {"btts_yes": bt["yes"]["prob"], "btts_no": (bt.get("no") or {}).get("prob"),
+                          "note": "base-rate grade: not an edge"}
 
     # Inject lineups (confirmed or predicted)
     confirmed = load_json_safe(UPCOMING_DIR / "confirmed_lineups.json")
@@ -1411,44 +1364,6 @@ def _tool_get_value_bets(args: dict) -> str:
         "_note": f"Today is {today}. Only recommend bets from today_bets for immediate action. future_bets are for upcoming matchdays.",
     }
 
-    # Add handicap bets — mark which are today
-    hcap = load_json_safe(UPCOMING_DIR / "handicap_bets.json")
-    hcap_bets = hcap.get("recommended", [])
-    if hcap_bets:
-        result["handicap_bets"] = [
-            {
-                "match": b.get("match"),
-                "date": b.get("date", ""),
-                "is_today": b.get("date", "") == today,
-                "bet": b.get("bet"),
-                "italian_format": b.get("italian_format"),
-                "odds": b.get("odds"),
-                "our_probability": b.get("our_probability"),
-                "value_pct": b.get("value_pct"),
-                "stake_pct": b.get("stake_pct"),
-            }
-            for b in hcap_bets[:10]
-        ]
-
-    # Add over/under bets — mark which are today
-    ou = load_json_safe(UPCOMING_DIR / "over_under_bets.json")
-    ou_bets = ou.get("recommended", [])
-    if ou_bets:
-        result["over_under_bets"] = [
-            {
-                "match": b.get("match"),
-                "date": b.get("date", ""),
-                "is_today": b.get("date", "") == today,
-                "bet": b.get("bet"),
-                "italian_format": b.get("italian_format"),
-                "odds": b.get("odds"),
-                "our_probability": b.get("our_probability"),
-                "value_pct": b.get("value_pct"),
-                "stake_pct": b.get("stake_pct"),
-            }
-            for b in ou_bets[:10]
-        ]
-
     return json.dumps(result, default=str)
 
 
@@ -2332,10 +2247,6 @@ def _tool_place_bet(args: dict) -> str:
     # Search the unified bet slip for matching bets
     slip = load_json_safe(UPCOMING_DIR / "unified_bet_slip.json")
     all_bets = slip.get("selected_bets", [])
-
-    # Also check handicap + O/U specialty bets
-    hcap = load_json_safe(UPCOMING_DIR / "handicap_bets.json")
-    ou = load_json_safe(UPCOMING_DIR / "over_under_bets.json")
 
     # Find bets matching the team/match query
     q_lower = match_query.lower()

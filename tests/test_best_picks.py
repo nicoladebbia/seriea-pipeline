@@ -1,85 +1,116 @@
-"""best_pick_per_match — the advisory that ranks every match's best angle.
+"""The pick surfaces: the digest's best-angle lines, the /picks card, the bot's
+AI budget.
 
-The advisory must (1) prefer credible in-band edges over out-of-band
-mirages, (2) let noise-tier markets top a match only when nothing
-validated has a price, (3) skip quarter/whole O/U lines the goals model
-has no probability for, and (4) never crash the money path — it's pure.
+One engine ranks a match's angles (scripts/betting/picks.py -> picks.json).
+Until 2026-12-05 the betting engine carried a second ranking of its own
+(`best_pick_per_match`: best edge against the best price on offer, over every
+line of the goal ladder, each one called "validated") and the daily digest
+quoted it. It is deleted; the digest reads the pick engine's file.
 """
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from scripts.betting.betting_unified import best_pick_per_match
+from scripts.pipeline.notify import pick_headlines
+
+_NOW = datetime(2026, 12, 5, 20, 0, tzinfo=UTC)
 
 
-def _pred(match="A vs B", ph=0.5, pd=0.3, pa=0.2):
-    return {"match": match, "date": "2026-09-05", "time": "18:00",
-            "league": "serie_a",
-            "probabilities": {"home": ph, "draw": pd, "away": pa}}
+def _doc(*picks, generated_at="2026-12-05T19:00:00+00:00"):
+    return {"generated_at": generated_at, "picks": list(picks)}
 
 
-def test_in_band_edge_outranks_out_of_band_mirage():
-    # Home: p=0.5 @ 2.10 -> +5% (in band). Away: p=0.2 @ 12.0 -> +140% (mirage).
-    odds = {"A vs B": {"h2h": {"best_home": 2.10, "best_draw": 3.0,
-                               "best_away": 12.0, "bookmakers_count": 20}}}
-    picks = best_pick_per_match([_pred()], odds, [], {}, band=(2.0, 12.0))
-    assert len(picks) == 1
-    best = picks[0]["best"]
-    assert best["selection"] == "Home" and best["in_band"]
-    # the mirage is still visible in top3, flagged
-    mirage = [c for c in picks[0]["top3"] if c["selection"] == "Away"]
-    assert mirage and not mirage[0]["in_band"]
+def _pick(match, label="LEAN", date="2026-12-06", in_band=True, **best):
+    row = {"bet_type": "1x2 finale", "selection": "X", "odds": 4.8, "edge_pct": 9.0, "in_band": in_band,
+           "price_source": "the-odds-api.com", "priced_at": "2026-12-05T19:00:00+00:00", **best}
+    return {"match": match, "date": date, "label": label, "pick": row}
 
 
-def test_noise_tier_only_tops_without_validated_price():
-    # No h2h/totals at all; only a BTTS price + noise-tier model prob.
-    extra = {"A vs B": {"btts": {"best_yes": 2.2, "best_no": 1.7,
-                                 "bookmakers_count": 3}}}
-    btts = [{"match": "A vs B", "btts_yes": 0.55, "btts_no": 0.45}]
-    picks = best_pick_per_match([_pred()], {}, [], extra, btts)
-    assert picks[0]["best"]["tier"] == "noise"
-    # ...but with any validated candidate present, noise never wins
-    odds = {"A vs B": {"h2h": {"best_home": 2.05, "best_draw": 3.2,
-                               "best_away": 5.0, "bookmakers_count": 10}}}
-    picks2 = best_pick_per_match([_pred()], odds, [], extra, btts)
-    assert picks2[0]["best"]["tier"] != "noise"
+def _value_pick(match, date="2026-12-06", **verdict):
+    """A VALUE line as the pick engine writes it: `picks.build_match_pick` on a
+    slip that selected the match, not a dict typed here (the typed one had an
+    `in_band` key the real row never carries, and the filter it passed dropped
+    every real bet)."""
+    from scripts.betting import picks
+
+    bet = {"match": match, "market": "O/U 1.5", "selection": "Over 1.5", "best_odds": 1.41,
+           "best_bookmaker": "Bet365", "edge_pct": 6.5, "model_prob": 0.79, "stake_amount": 12.0, **verdict}
+    line = picks.build_match_pick(match, [], {}, slip={"selected_bets": [bet]}, candidates={}, band=(3.0, 12.0))
+    assert line["label"] == "VALUE" and "in_band" not in line["pick"]
+    return {**line, "date": date}
 
 
-def test_ou_quarter_lines_skipped_half_lines_priced():
-    gp = [{"match": "A vs B", "over_2_5": 0.55}]
-    odds = {"A vs B": {"h2h": {}, "totals": [
-        {"line": 2.5, "best_over": 1.95, "best_under": 1.95,
-         "bookmakers_count": 5},
-        {"line": 2.25, "best_over": 2.04, "best_under": 1.86,
-         "bookmakers_count": 5},   # quarter line: no model prob -> skipped
-        {"line": 3.0, "best_over": 2.4, "best_under": 1.6,
-         "bookmakers_count": 5},   # whole line -> skipped
-    ]}}
-    picks = best_pick_per_match([_pred()], odds, gp, {})
-    markets = {(c["market"], c["selection"]) for c in picks[0]["top3"]}
-    assert ("O/U", "Over 2.5") in markets
-    assert not any("2.25" in s or "3.0" in s for _, s in markets)
+def test_the_digest_quotes_the_pick_engines_headline_for_the_day():
+    lines = pick_headlines(_doc(
+        _pick("Juventus vs Udinese"),
+        _value_pick("Lazio vs Atalanta"),
+        _pick("Inter vs Torino", date="2026-12-13"),                     # another day
+    ), "2026-12-06", now=_NOW)
+    assert lines[0].startswith("  <b>") and "/picks" in lines[0]
+    assert lines[1:] == [
+        "    • Juventus vs Udinese: 1x2 finale X @ 4.8 (edge +9.0%) · paper",
+        "    • Lazio vs Atalanta: O/U 1.5 Over 1.5 @ 1.41 (edge +6.5%)",   # the engine's own bet: not paper
+    ]
 
 
-def test_thin_market_guard_and_missing_prob():
-    # 1 bookmaker -> excluded; missing model prob -> excluded; no crash
-    odds = {"A vs B": {"h2h": {"best_home": 3.0, "bookmakers_count": 1}}}
-    picks = best_pick_per_match([_pred()], odds, [], {})
-    assert picks == []  # nothing credible to say
-    picks2 = best_pick_per_match([{"match": "A vs B", "probabilities": {}}],
-                                 odds, [], {})
-    assert picks2 == []
+def test_an_angle_below_the_band_or_with_no_pick_is_not_quoted():
+    doc = _doc(
+        _pick("Lazio vs Atalanta", in_band=False),                       # +2.9%: under the band
+        {"match": "Napoli vs Lecce", "date": "2026-12-06", "label": "NO_EDGE", "pick": None},
+        {"match": "Como vs Parma", "date": "2026-12-06", "label": "NO_EDGE",
+         "pick": {"bet_type": "1x2 finale", "selection": "1", "odds": 1.5, "edge_pct": -4.0, "in_band": True}},
+    )
+    assert pick_headlines(doc, "2026-12-06", now=_NOW) == []
 
 
-def test_every_match_on_the_slate_gets_a_row():
-    preds = [_pred("A vs B"), _pred("C vs D", 0.4, 0.3, 0.3)]
-    odds = {m: {"h2h": {"best_home": 2.2, "best_draw": 3.3, "best_away": 4.0,
-                        "bookmakers_count": 8}} for m in ("A vs B", "C vs D")}
-    picks = best_pick_per_match(preds, odds, [], {})
-    assert {p["match"] for p in picks} == {"A vs B", "C vs D"}
-    for p in picks:
-        assert p["best"]["edge_pct"] == p["top3"][0]["edge_pct"]
+def test_an_old_or_undated_file_is_no_angle():
+    fresh = _doc(_pick("Juventus vs Udinese"))
+    assert len(pick_headlines(fresh, "2026-12-06", now=_NOW)) == 2
+    assert pick_headlines(_doc(_pick("Juventus vs Udinese"), generated_at="2026-12-03T19:00:00+00:00"),
+                          "2026-12-06", now=_NOW) == []
+    assert pick_headlines(_doc(_pick("Juventus vs Udinese"), generated_at=""), "2026-12-06", now=_NOW) == []
+    for junk in (None, [], {}, {"picks": "x", "generated_at": "2026-12-05T19:00:00+00:00"}):
+        assert pick_headlines(junk, "2026-12-06", now=_NOW) == []
+
+
+def test_a_player_angle_names_the_player_and_markup_is_escaped():
+    lines = pick_headlines(_doc(
+        _pick("A <b> vs B", bet_type="Tiri in porta", selection="Over 0.5", player="M'Bala Nzola", odds=1.9,
+              edge_pct=5.0),
+    ), "2026-12-06", now=_NOW)
+    # Telegram's HTML wants < > & escaped; an apostrophe goes through as it is
+    assert lines[1] == "    • A &lt;b&gt; vs B: M'Bala Nzola Tiri in porta Over 0.5 @ 1.9 (edge +5.0%) · paper"
+
+
+def test_a_paper_angle_on_a_price_nobody_can_take_says_so():
+    """With no Odds API key the slate is priced from the free fixtures file, a
+    sample a day or more old: the line still shows the angle, and says the
+    price is not one to take (the gate's rule, `price_is_takeable`)."""
+    lines = pick_headlines(_doc(
+        _pick("Juventus vs Udinese", price_source="football-data.co.uk", priced_at="2026-12-04T14:39:27+00:00"),
+        _pick("Como vs Parma", priced_at=None),                          # nobody dated it
+        _pick("Lazio vs Atalanta"),                                      # live feed, an hour old
+    ), "2026-12-06", now=_NOW)
+    assert [ln.rsplit(" · ", 1)[1] for ln in lines[1:]] == [
+        "paper, indicative price", "paper, indicative price", "paper"]
+
+
+def test_the_list_is_capped_and_keeps_the_engines_order():
+    doc = _doc(*[_pick(f"H{i} vs A{i}", edge_pct=float(i)) for i in range(9)])
+    lines = pick_headlines(doc, "2026-12-06", limit=6, now=_NOW)
+    assert len(lines) == 7 and "H0 vs A0" in lines[1] and "H5 vs A5" in lines[6]
+
+
+def test_the_betting_engine_ranks_no_angles_of_its_own():
+    import inspect
+
+    import scripts.betting.betting_unified as bu
+
+    assert not hasattr(bu, "best_pick_per_match")
+    assert "best_picks" not in inspect.signature(bu.save_bet_slip).parameters
+    assert "best_pick" not in inspect.getsource(bu)
 
 
 # ── bot surface: /picks handler + AI budget gate ─────────────────────────

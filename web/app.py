@@ -2874,59 +2874,6 @@ def api_predictions_context():
 
 
 
-@app.route("/api/match-intel/<match_slug>")
-def api_match_intel(match_slug):
-    """Per-match intelligence bundle for the prediction-detail page.
-
-    Returns scorer suitability + AI reasoning. The corners/cards/yc-eagerness/
-    pass-probability fields were removed 2026-05-04 — held-out 2024-25 SA
-    backtest (380 matches) showed corners/cards walkforward models had
-    skill score ≤ 0 (worse than always-predict-base-rate) and AUC ≈
-    0.51-0.60. They weren't worth showing.
-
-    Reads from scorers_predictions.json and match_reasoning.json. Anything
-    not produced by an existing model is returned with `_unavailable=True`.
-    """
-    def _to_slug(s: str) -> str:
-        import re
-        return re.sub(r"[^a-z0-9]+", "-", (s or "").lower()).strip("-")
-
-    scorers_raw = _load_json(UPCOMING_DIR / "scorers_predictions.json", default=[])
-    reasoning_raw = _load_json(UPCOMING_DIR / "match_reasoning.json", default=[])
-
-    def _list(d):
-        if isinstance(d, list):
-            return d
-        if isinstance(d, dict):
-            return d.get("predictions", []) or []
-        return []
-
-    def _find_by_slug(items):
-        for p in _list(items):
-            mk = p.get("match", "")
-            if _to_slug(mk) == match_slug:
-                return p
-        return None
-
-    scorers = _find_by_slug(scorers_raw)
-    reasoning = _find_by_slug(reasoning_raw)
-
-    out = {
-        "match_slug": match_slug,
-        "scorer_suitability": {
-            "home_top": (scorers or {}).get("home_top_scorers", []),
-            "away_top": (scorers or {}).get("away_top_scorers", []),
-            "source": (scorers or {}).get("source"),
-            "_unavailable": scorers is None,
-        },
-        "ai_reason": {
-            "sentence": (reasoning or {}).get("reasoning"),
-            "_unavailable": reasoning is None,
-        },
-    }
-    return jsonify(out)
-
-
 def _match_slug(s: str) -> str:
     import re
     return re.sub(r"[^a-z0-9]+", "-", (s or "").lower()).strip("-")
@@ -3350,9 +3297,12 @@ def api_dashboard():
     lineups_raw = _load_json(UPCOMING_DIR / "confirmed_lineups.json")
     lineup_preds_raw = _load_json(UPCOMING_DIR / "lineup_predictions.json")
     epl_injuries_raw = _load_json(UPCOMING_DIR / "injuries_premier_league.json")
-    btts_raw = _load_json(UPCOMING_DIR / "btts_predictions.json", default=[])
-    btts_list = btts_raw if isinstance(btts_raw, list) else btts_raw.get("predictions", [])
-    btts_by_match = {b.get("match", ""): b for b in btts_list if isinstance(b, dict)}
+    # Both teams to score is a row of the extended-markets file (the xG models'
+    # score matrix); the typed table that had its own file is gone.
+    _ext_raw = _load_json(UPCOMING_DIR / "extended_markets.json", default={})
+    _ext_matches = (_ext_raw.get("matches") if isinstance(_ext_raw, dict) else None) or {}
+    btts_by_match = {k: (((v or {}).get("btts") or {}).get("yes") or {}).get("prob")
+                     for k, v in _ext_matches.items() if isinstance(v, dict)}
 
     # O/U — the market that is actually bet. goal_predictions.json is a merged
     # both-league file; the slip is the real gate's output (selected + near-miss).
@@ -3548,7 +3498,7 @@ def api_dashboard():
             "lineup_prediction": lineup_pred_matches.get(match_key, {}),
 
             # BTTS probability
-            "btts_probability": btts_by_match.get(match_key, {}).get("btts_yes"),
+            "btts_probability": btts_by_match.get(match_key),
 
             # O/U signal — the bet market. Slip verdict + raw model-vs-market at the line.
             "ou": _ou_signal(
@@ -3835,7 +3785,6 @@ def api_betting():
     market_intel_raw = _load_json(UPCOMING_DIR / "market_intelligence.json")
     cross_market_raw = _load_json(UPCOMING_DIR / "cross_market_signals.json")
     goal_preds_raw = _load_json(UPCOMING_DIR / "goal_predictions.json")
-    margin_preds_raw = _load_json(UPCOMING_DIR / "margin_predictions.json")
     weather_raw = _load_json(UPCOMING_DIR / "weather.json")
     form_raw = _load_all_leagues_json("current_form.json", "teams")
     # Also merge matchups key for form
@@ -3868,8 +3817,6 @@ def api_betting():
 
     goal_pred_list = goal_preds_raw.get("predictions", []) if isinstance(goal_preds_raw, dict) else []
     goal_by_match = _index_list_by_match(goal_pred_list)
-    margin_pred_list = margin_preds_raw.get("predictions", []) if isinstance(margin_preds_raw, dict) else []
-    margin_by_match = _index_list_by_match(margin_pred_list)
 
     # ---- Build predictions lookup ----
     predictions_list = predictions_raw.get("predictions", []) if isinstance(predictions_raw, dict) else []
@@ -3929,46 +3876,6 @@ def api_betting():
     main_bets = [b for b in raw_bets if _is_upcoming(b)]
     main_bets = _filter_by_league(main_bets, league_filter)
 
-    # Specialty market bets
-    ou_raw = _load_json(UPCOMING_DIR / "over_under_bets.json")
-    hc_raw = _load_json(UPCOMING_DIR / "handicap_bets.json")
-    cards_raw = _load_json(UPCOMING_DIR / "cards_bets.json")
-    btts_raw = _load_json(UPCOMING_DIR / "btts_predictions.json")
-    corners_raw = _load_json(UPCOMING_DIR / "corners_predictions.json")
-    btts_corners_raw = _load_json(UPCOMING_DIR / "btts_corners_bets.json")
-
-    def _filter_upcoming(items):
-        return [b for b in items if _is_upcoming(b, pred_by_match)]
-
-    def _filter_ou_over_only(items):
-        """Filter O/U bets to Over only (Under disabled: -1% to -14% ROI in backtest)."""
-        return [b for b in items if "OVER" in (b.get("bet", "") or "").upper()]
-
-    ou_rec = _filter_upcoming(ou_raw.get("recommended", []))
-    ou_con = _filter_upcoming(ou_raw.get("consider", []))
-
-    specialty_bets = {
-        "over_under": {
-            "recommended": _filter_ou_over_only(ou_rec),
-            "consider": _filter_ou_over_only(ou_con),
-        },
-        "handicap": {
-            # AH DISABLED: -20% to -42% ROI in multi-market backtest (760 matches)
-            "recommended": [],
-            "consider": [],
-        },
-        "cards": {
-            "recommended": _filter_upcoming(cards_raw.get("recommended", [])),
-            "consider": _filter_upcoming(cards_raw.get("consider", [])),
-        },
-        "btts_corners": {
-            "recommended": _filter_upcoming(btts_corners_raw.get("recommended", [])),
-            "consider": _filter_upcoming(btts_corners_raw.get("consider", [])),
-        },
-    }
-    btts_predictions = btts_raw if isinstance(btts_raw, list) else btts_raw.get("predictions", [])
-    corners_predictions = corners_raw if isinstance(corners_raw, list) else corners_raw.get("predictions", [])
-
     # Enrich main bets with prediction context
     for bet in main_bets:
         match_key = bet.get("match", "")
@@ -3982,17 +3889,10 @@ def api_betting():
     bets_by_match = defaultdict(list)
     for b in main_bets:
         bets_by_match[b.get("match", "")].append(b)
-    for mtype, mdata in specialty_bets.items():
-        for b in mdata.get("recommended", []) + mdata.get("consider", []):
-            mk = b.get("match", "")
-            b["_specialty_type"] = mtype
-            # Normalize specialty bets: use fair_odds as odds if no bookmaker odds
-            if not b.get("odds") and b.get("fair_odds"):
-                b["odds"] = b["fair_odds"]
-                b["_advisory"] = True  # No bookmaker odds, advisory only
-            if not b.get("selection") and b.get("bet"):
-                b["selection"] = b["bet"]
-            bets_by_match[mk].append(b)
+    # A bet on this page is one the engine selected (the slip). Four typed side
+    # models used to add their own "recommended" lists here (a second O/U
+    # recommender, handicap, cards, BTTS & corners): the page showed a Top
+    # Value Bet on a match where the engine had selected nothing.
 
     # ---- Step 3: Build unified match-centric response ----
     ct_map = _get_commence_times()
@@ -4109,7 +4009,6 @@ def api_betting():
 
             # Goal/margin predictions
             "goal_predictions": goal_by_match.get(match_key, {}),
-            "margin_predictions": margin_by_match.get(match_key, {}),
 
             # Per-bookmaker odds
             "odds_bookmakers": odds_bk_matches.get(match_key, {}),
@@ -4128,27 +4027,18 @@ def api_betting():
             "league": pred.get("league", "serie_a"),
         }
 
-    # ---- Best bets: top 10 by composite score ----
-    all_value_bets = []
-    for mk, m in matches.items():
-        for b in m.get("bets", []):
-            vp = b.get("value_pct", 0) or 0
-            odds = b.get("odds", 0) or b.get("fair_odds", 0) or 0
-            # Only include bets that have real value and odds
-            if vp <= 0 or odds <= 1:
-                continue
-            conf_score = b.get("confidence_score", b.get("our_probability", 0)) or 0
-            our_prob = b.get("our_probability", 0) or 0
-            # Weight edge (value) highest, then confidence, then raw probability
-            composite = vp * 0.5 + conf_score * 100 * 0.3 + our_prob * 100 * 0.2
-            # Normalize fields for frontend consistency
-            enriched = {**b, "_composite": composite, "_match_key": mk}
-            if "selection" not in enriched and "bet" in enriched:
-                enriched["selection"] = enriched["bet"]
-            if "odds" not in enriched and "fair_odds" in enriched:
-                enriched["odds"] = enriched["fair_odds"]
-            all_value_bets.append(enriched)
-    all_value_bets.sort(key=lambda x: x.get("_composite", 0), reverse=True)
+    # ---- Top of the page: the engine's selected bets, in the engine's own
+    # order (expected profit = stake x EV, the order it fills a cap in). ----
+    def _expected_profit(b: dict) -> float:
+        prob, odds, stake = b.get("our_probability") or 0, b.get("odds") or 0, b.get("stake") or 0
+        return float(stake) * (float(prob) * float(odds) - 1.0)
+
+    all_value_bets = [
+        {**b, "_match_key": mk}
+        for mk, m in matches.items() for b in m.get("bets", [])
+        if (b.get("odds") or 0) > 1
+    ]
+    all_value_bets.sort(key=lambda b: (_expected_profit(b), b.get("value_pct") or 0), reverse=True)
     best_bets = all_value_bets[:10]
 
     # ---- Legacy match_context for backward compat ----
@@ -4200,10 +4090,7 @@ def api_betting():
 
     # ---- Compute summary from actual bets (frontend-compatible fields) ----
     raw_summary = unified.get("summary", {})
-    all_bets_for_summary = main_bets + [
-        b for mdata in specialty_bets.values()
-        for b in mdata.get("recommended", [])
-    ]
+    all_bets_for_summary = list(main_bets)
     bet_odds = [b.get("odds", 0) for b in all_bets_for_summary if b.get("odds")]
     bet_values = [b.get("value_pct", 0) for b in all_bets_for_summary if b.get("value_pct")]
     bet_stakes = [b.get("stake", 0) for b in all_bets_for_summary if b.get("stake")]
@@ -4243,9 +4130,6 @@ def api_betting():
         "summary": summary,
         "match_analyses": unified.get("match_analyses", []),
         "bets": main_bets,
-        "specialty_bets": specialty_bets,
-        "btts_predictions": btts_predictions,
-        "corners_predictions": corners_predictions,
         "match_context": match_context,
         "extended_markets": ext_matches,
         "parlays": parlay_raw if isinstance(parlay_raw, dict) else {},
@@ -6038,7 +5922,7 @@ def api_refresh_status():
                     (9, UPCOMING_DIR / "predictions.json", "Running predictions..."),
                     (12, UPCOMING_DIR / "standings.json", "Generating standings..."),
                     (14, UPCOMING_DIR / "extended_markets.json", "Extended markets..."),
-                    (18, UPCOMING_DIR / "over_under_bets.json", "Over/Under model..."),
+                    (18, UPCOMING_DIR / "goal_predictions.json", "Goal rows..."),
                     (22, UPCOMING_DIR / "unified_bet_slip.json", "Betting engine..."),
                     (27, DATA_DIR / "performance_dashboard.json", "Dashboard..."),
                 ]

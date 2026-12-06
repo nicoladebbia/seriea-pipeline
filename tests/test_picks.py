@@ -599,7 +599,7 @@ def test_slate_prices_player_rows_too(monkeypatch, tmp_path):
                           "home_team": "A", "away_team": "B"}]}
         if getattr(path, "name", "") == "predictions.json" else default))
     monkeypatch.setattr(mm, "assemble_market_inputs", lambda *a, **k: {"pred": {}, "goal_pred": None, "ext": None,
-                                                                        "btts": None, "players": None, "sim": None,
+                                                                        "players": None, "sim": None,
                                                                         "halves_gate": None, "kickoff_utc": None,
                                                                         "league": "serie_a"})
     monkeypatch.setattr(mm, "build_match_markets", lambda *a, **k: {
@@ -629,7 +629,7 @@ def test_slate_drops_a_match_that_has_kicked_off(monkeypatch, tmp_path):
                                        "Bologna vs Sassuolo": {"commence_time": "2026-09-06T16:00:00Z"}}},
     }.get(getattr(path, "name", ""), default))
     monkeypatch.setattr(mm, "assemble_market_inputs", lambda *a, **k: {"pred": {}, "goal_pred": None, "ext": None,
-                                                                        "btts": None, "players": None, "sim": None,
+                                                                        "players": None, "sim": None,
                                                                         "halves_gate": None, "kickoff_utc": None,
                                                                         "league": "serie_a"})
     monkeypatch.setattr(mm, "build_match_markets", lambda *a, **k: {"markets": [], "players": []})
@@ -844,7 +844,7 @@ def test_t30_journals_every_in_band_angle_not_just_the_headline(monkeypatch, tmp
         "odds_full.json": {"matches": {"Bologna vs Sassuolo": {"commence_time": "2026-09-06T16:00:00Z"}}},
     }.get(getattr(path, "name", ""), default))
     monkeypatch.setattr(mm, "assemble_market_inputs", lambda *a, **k: {"pred": {}, "goal_pred": None, "ext": None,
-                                                                        "btts": None, "players": None, "sim": None,
+                                                                        "players": None, "sim": None,
                                                                         "halves_gate": None, "kickoff_utc": None,
                                                                         "league": "serie_a"})
     monkeypatch.setattr(mm, "build_match_markets", lambda *a, **k: {

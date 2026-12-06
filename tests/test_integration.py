@@ -725,14 +725,6 @@ class TestBettingPipeline:
         assert engine2.cfg.bankroll == 500
         assert engine2.cfg.kelly_fraction == 0.10
 
-    def test_market_priority_ordering(self):
-        """Market priorities are correctly defined for portfolio optimization."""
-        from scripts.betting.betting_unified import MARKET_PRIORITY
-
-        assert MARKET_PRIORITY["1X2"] >= MARKET_PRIORITY["O/U"]
-        assert MARKET_PRIORITY["O/U"] >= MARKET_PRIORITY["AH"]
-        assert len(MARKET_PRIORITY) >= 4
-
     def test_confidence_rank_mapping(self):
         """Confidence rank mapping covers all expected tiers."""
         from scripts.betting.betting_unified import CONFIDENCE_RANK

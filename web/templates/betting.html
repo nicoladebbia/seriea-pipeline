@@ -363,7 +363,7 @@
 // ============================================================
 const SHARP_BOOKMAKERS = ['Pinnacle', 'BetCRIS', 'Matchbook', 'Betfair Exchange', 'Smarkets', 'Betfair'];
 const CONF_COLORS = { HIGH: '#4ade80', MEDIUM: '#fbbf24', LOW: '#f87171', 'Very High': '#4ade80', High: '#4ade80', 'Medium-High': '#a3e635', Medium: '#fbbf24', Low: '#f87171' };
-const MARKET_LABELS = { h2h: '1X2', totals: 'Over/Under', spreads: 'Handicap', cards: 'Cards', btts: 'BTTS', corners: 'Corners', over_under: 'O/U', handicap: 'HC', btts_corners: 'BTTS/Corners' };
+const MARKET_LABELS = { h2h: '1X2', totals: 'Over/Under', spreads: 'Handicap' };
 const LEAGUE_BADGE_MAP = {
   'serie_a': '<span style="font-size:8px;padding:1px 5px;border-radius:3px;font-weight:700;letter-spacing:0.3px;text-transform:uppercase;background:rgba(0,146,70,0.15);color:#00c853;">Serie A</span>',
   'premier_league': '<span style="font-size:8px;padding:1px 5px;border-radius:3px;font-weight:700;letter-spacing:0.3px;text-transform:uppercase;background:rgba(55,0,128,0.15);color:#a78bfa;">EPL</span>',
@@ -525,8 +525,6 @@ async function loadMarketRecord() {
 }
 let rejectedBets = [];
 let riskState = {};
-let bttsPredictions = [];
-let cornersPredictions = [];
 let marketRules = {};
 const STANDARD_OU_LINES = ['0.5', '1.5', '2.5', '3.5', '4.5'];
 
@@ -746,8 +744,8 @@ function renderBestBets(bets) {
     <div style="padding:var(--space-4);">
       <div class="vb-flex" style="gap:var(--space-2);margin-bottom:var(--space-4);">
         <svg style="width:18px;height:18px;color:var(--green);" fill="currentColor" viewBox="0 0 20 20"><path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z"/></svg>
-        <span style="font-size:15px;font-weight:700;color:var(--green);">Top Value Bets</span>
-        <span style="font-size:11px;color:var(--text-tertiary);margin-left:var(--space-2);">Top picks by value + confidence</span>
+        <span style="font-size:15px;font-weight:700;color:var(--green);">Selected Bets</span>
+        <span style="font-size:11px;color:var(--text-tertiary);margin-left:var(--space-2);">what the betting engine selected, by expected profit</span>
       </div>
       <div class="vb-grid-5">`;
 
@@ -760,7 +758,7 @@ function renderBestBets(bets) {
       <div style="font-size:12px;font-weight:500;color:var(--text-primary);margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${mk}</div>
       <div style="font-size:13px;font-weight:700;color:var(--green);margin-bottom:8px;">${bet.selection||bet.bet||'\u2014'}</div>
       <div class="vb-grid-2" style="font-size:10px;">
-        <div><span style="color:var(--text-tertiary)">Odds</span> <span class="vb-mono" style="color:var(--text-primary);font-weight:700;">${(bet.odds||bet.fair_odds||0).toFixed(2)}</span></div>
+        <div><span style="color:var(--text-tertiary)">Odds</span> <span class="vb-mono" style="color:var(--text-primary);font-weight:700;">${(bet.odds||0).toFixed(2)}</span></div>
         <div><span style="color:var(--text-tertiary)">Value</span> <span class="vb-mono" style="color:var(--green);font-weight:700;">+${vp.toFixed(1)}%</span></div>
         <div><span style="color:var(--text-tertiary)">Prob</span> <span class="vb-mono" style="color:var(--accent);">${((bet.our_probability||0)*100).toFixed(0)}%</span></div>
         <div><span style="color:var(--text-tertiary)">Stake</span> <span class="vb-mono" style="color:var(--text-primary);">${bet.stake ? '\u20ac'+bet.stake.toFixed(1) : '\u2014'}</span></div>
@@ -833,7 +831,7 @@ function renderMatchesGrid() {
         </div>
         <!-- Odds & Value -->
         ${(() => {
-          const valueBets = (m.bets || []).filter(b => b.value_pct > 0 && !b._advisory);
+          const valueBets = (m.bets || []).filter(b => b.value_pct > 0);
           const bestEdge = valueBets.length ? Math.max(...valueBets.map(b => b.value_pct || b.edge_pct || 0)) : 0;
           const steamDetected = m.market_intelligence?.steam_detected || false;
           return `<div class="card-right" style="min-width:110px;text-align:right;">
@@ -915,7 +913,7 @@ function renderMatchDetail(mk) {
   let html = `<div style="padding:0 var(--space-3) var(--space-1);display:flex;flex-wrap:wrap;gap:4px;border-top:1px solid var(--border-subtle);padding-top:var(--space-2);">`;
   for (const [key, label] of TABS) {
     let badge = '';
-    if (key === 'bets') { const c = (m.bets||[]).filter(b => !b._advisory && (b.value_pct||0) > 0).length; if (c) badge = ` (${c})`; }
+    if (key === 'bets') { const c = (m.bets||[]).filter(b => (b.value_pct||0) > 0).length; if (c) badge = ` (${c})`; }
     if (key === 'props') {
       const matchKey2 = `${m.home_team} vs ${m.away_team}`;
       const c = playerPropVBets.filter(p => p.match === matchKey2 || p.match === mk).length;
@@ -984,7 +982,7 @@ function renderTabOverview(m) {
   const confNorm = conf.toUpperCase();
   const confCol = confNorm.includes('HIGH') ? 'var(--green)' : confNorm === 'MEDIUM' ? 'var(--amber)' : 'var(--text-tertiary)';
   const bets = m.bets || [];
-  const valueBets = bets.filter(b => !b._advisory && (b.value_pct || 0) > 0);
+  const valueBets = bets.filter(b => (b.value_pct || 0) > 0);
   const bestEdge = valueBets.length ? Math.max(...valueBets.map(b => b.value_pct || 0)) : 0;
   const predLabel = pred === 'HOME' ? m.home_team + ' Win' : pred === 'AWAY' ? m.away_team + ' Win' : pred === 'DRAW' ? 'Draw' : pred;
 
@@ -1489,46 +1487,6 @@ function renderTabMarkets(m, mk) {
     html += `</div>`;
   }
 
-  // Asian Handicap
-  const mp = m.margin_predictions || {};
-  if (mp.handicap_probs || mp.expected_margin !== undefined) {
-    html += `<div style="border-top:1px solid var(--border-subtle);padding-top:var(--space-4);margin-top:var(--space-4);"><div style="font-size:10px;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-tertiary);margin-bottom:var(--space-3);">Asian Handicap Analysis</div>`;
-    if (mp.expected_margin !== undefined) {
-      const margin = mp.expected_margin;
-      const fav = margin > 0.2 ? m.home_team : margin < -0.2 ? m.away_team : 'Neither';
-      const marginCol = Math.abs(margin) > 1.0 ? 'var(--green)' : Math.abs(margin) > 0.5 ? 'var(--amber)' : 'var(--text-tertiary)';
-      html += `<div class="vb-inner-card" style="margin-bottom:var(--space-3);">
-        <div class="vb-flex" style="gap:var(--space-3);">
-          <div style="text-align:center;"><div style="font-size:10px;color:var(--text-tertiary);">Expected Margin</div>
-            <div class="vb-mono" style="font-size:18px;font-weight:700;color:${marginCol};">${margin > 0 ? '+' : ''}${margin.toFixed(2)}</div></div>
-          <div style="text-align:center;"><div style="font-size:10px;color:var(--text-tertiary);">Favourite</div>
-            <div style="font-size:14px;font-weight:500;color:var(--text-primary);">${fav}</div></div>
-          <div style="text-align:center;"><div style="font-size:10px;color:var(--text-tertiary);">Std Dev</div>
-            <div class="vb-mono" style="font-size:14px;color:var(--text-secondary);">${(mp.margin_std_dev||0).toFixed(2)}</div></div>
-          <div style="text-align:center;"><div style="font-size:10px;color:var(--text-tertiary);">Confidence</div>
-            <div style="font-size:14px;color:var(--text-secondary);">${mp.confidence || 'N/A'}</div></div>
-        </div>
-      </div>`;
-    }
-    if (mp.handicap_probs) {
-      html += `<div style="overflow-x:auto;"><table class="vb-table" style="margin-bottom:var(--space-3);">
-        <thead><tr><th style="text-align:left;">Line</th><th style="text-align:right;">Home Cover</th><th style="text-align:right;">Away Cover</th><th style="text-align:right;">Fair Home</th><th style="text-align:right;">Fair Away</th></tr></thead><tbody>`;
-      for (const [line, probs] of Object.entries(mp.handicap_probs)) {
-        const hProb = probs.home || 0, aProb = probs.away || 0;
-        const hOdds = hProb > 0 ? (1/hProb) : 0, aOdds = aProb > 0 ? (1/aProb) : 0;
-        html += `<tr>
-          <td style="font-weight:500;color:var(--text-primary);">${parseFloat(line) > 0 ? '+' : ''}${line}</td>
-          <td class="vb-mono" style="text-align:right;color:${hProb > 0.55 ? 'var(--green)' : hProb < 0.45 ? 'var(--red)' : 'var(--text-secondary)'};">${(hProb*100).toFixed(1)}%</td>
-          <td class="vb-mono" style="text-align:right;color:${aProb > 0.55 ? 'var(--green)' : aProb < 0.45 ? 'var(--red)' : 'var(--text-secondary)'};">${(aProb*100).toFixed(1)}%</td>
-          <td class="vb-mono" style="text-align:right;color:var(--text-tertiary);">${hOdds > 0 ? hOdds.toFixed(2) : '-'}</td>
-          <td class="vb-mono" style="text-align:right;color:var(--text-tertiary);">${aOdds > 0 ? aOdds.toFixed(2) : '-'}</td>
-        </tr>`;
-      }
-      html += `</tbody></table></div>`;
-    }
-    html += `</div>`;
-  }
-
   // Additional Extended Markets
   const ext2 = m.extended_markets || {};
   const hasExtra = ext2.winning_margin || ext2.team_totals || ext2.first_half || ext2.win_to_nil || ext2.goal_both_halves;
@@ -1627,42 +1585,23 @@ function renderTabMarkets(m, mk) {
     html += `</div>`;
   }
 
-  // BTTS + Corners
-  const matchName = mk;
-  const bttsP = bttsPredictions.find(b => b.match === matchName);
-  const cornersP = cornersPredictions.find(c => c.match === matchName);
-  if (bttsP || cornersP) {
-    html += `<details style="margin-bottom:var(--space-4);margin-top:var(--space-4);"><summary style="font-size:12px;color:var(--text-tertiary);cursor:pointer;padding:4px 0;">BTTS &amp; Corners Predictions</summary><div class="vb-grid-2" style="margin-top:4px;">`;
-    if (bttsP) {
-      const yPct = ((bttsP.btts_yes||0)*100).toFixed(0);
-      const nPct = ((bttsP.btts_no||0)*100).toFixed(0);
-      const bttsCol = bttsP.btts_yes > 0.55 ? 'var(--green)' : bttsP.btts_yes > 0.45 ? 'var(--amber)' : 'var(--red)';
-      html += `<div class="vb-inner-card">
-        <div style="font-size:10px;color:var(--text-tertiary);text-transform:uppercase;margin-bottom:var(--space-2);">BTTS</div>
+  // Both teams to score: the score-matrix row of the extended markets
+  const bttsYes = (((m.extended_markets || {}).btts || {}).yes || {}).prob;
+  if (bttsYes != null) {
+    const yPct = (bttsYes * 100).toFixed(0);
+    const nPct = ((1 - bttsYes) * 100).toFixed(0);
+    html += `<details style="margin-bottom:var(--space-4);margin-top:var(--space-4);"><summary style="font-size:12px;color:var(--text-tertiary);cursor:pointer;padding:4px 0;">Both teams to score</summary>
+      <div class="vb-inner-card" style="margin-top:4px;max-width:320px;">
         <div class="vb-flex" style="gap:var(--space-3);margin-bottom:var(--space-2);">
-          <div><div style="font-size:10px;color:var(--text-tertiary);">Yes</div><div class="vb-mono" style="font-size:18px;font-weight:700;color:${bttsCol};">${yPct}%</div></div>
+          <div><div style="font-size:10px;color:var(--text-tertiary);">Yes</div><div class="vb-mono" style="font-size:18px;font-weight:700;color:var(--text-primary);">${yPct}%</div></div>
           <div><div style="font-size:10px;color:var(--text-tertiary);">No</div><div class="vb-mono" style="font-size:18px;font-weight:700;color:var(--text-tertiary);">${nPct}%</div></div>
         </div>
         <div style="width:100%;background:var(--bg-primary);border-radius:4px;height:8px;display:flex;overflow:hidden;">
-          <div style="height:8px;background:var(--green);width:${yPct}%;"></div>
+          <div style="height:8px;background:var(--accent);width:${yPct}%;"></div>
           <div style="height:8px;background:var(--text-tertiary);flex:1;"></div>
         </div>
-        <div style="font-size:10px;color:var(--text-tertiary);margin-top:4px;">xG: ${(bttsP.expected_home_goals||0).toFixed(2)} - ${(bttsP.expected_away_goals||0).toFixed(2)}</div>
-      </div>`;
-    }
-    if (cornersP) {
-      html += `<div class="vb-inner-card">
-        <div style="font-size:10px;color:var(--text-tertiary);text-transform:uppercase;margin-bottom:var(--space-2);">Corners</div>
-        <div class="vb-mono" style="font-size:18px;font-weight:700;color:var(--text-primary);margin-bottom:4px;">${(cornersP.expected_corners||0).toFixed(1)} expected</div>
-        <div style="font-size:10px;color:var(--text-tertiary);">${m.home_team}: ${(cornersP.expected_home_corners||0).toFixed(1)} | ${m.away_team}: ${(cornersP.expected_away_corners||0).toFixed(1)}</div>
-        <div class="vb-space-y" style="margin-top:var(--space-2);">
-          ${cornersP.over_8_5 != null ? `<div class="vb-flex-between" style="font-size:10px;"><span style="color:var(--text-tertiary);">Over 8.5</span><span class="vb-mono" style="color:var(--text-secondary);">${(cornersP.over_8_5*100).toFixed(0)}%</span></div>` : ''}
-          ${cornersP.over_9_5 != null ? `<div class="vb-flex-between" style="font-size:10px;"><span style="color:var(--text-tertiary);">Over 9.5</span><span class="vb-mono" style="color:var(--text-secondary);">${(cornersP.over_9_5*100).toFixed(0)}%</span></div>` : ''}
-          ${cornersP.over_10_5 != null ? `<div class="vb-flex-between" style="font-size:10px;"><span style="color:var(--text-tertiary);">Over 10.5</span><span class="vb-mono" style="color:var(--text-secondary);">${(cornersP.over_10_5*100).toFixed(0)}%</span></div>` : ''}
-        </div>
-      </div>`;
-    }
-    html += `</div></details>`;
+        <div style="font-size:10px;color:var(--text-tertiary);margin-top:4px;">From the expected goals of the two sides. Scored at the league's base rate: a reading, not an edge.</div>
+      </div></details>`;
   }
 
   return html || `<div style="font-size:13px;color:var(--text-tertiary);">No market data available</div>`;
@@ -1878,29 +1817,21 @@ function renderFormationDiagram(formation, players) {
 function renderTabBets(m) {
   const allBets = m.bets || [];
   const mk = `${m.home_team} vs ${m.away_team}`;
-  const realBets = allBets.filter(b => !b._advisory && (b.value_pct || 0) > 0);
-  const advisoryBets = allBets.filter(b => b._advisory || (b.value_pct || 0) <= 0);
-
-  if (!realBets.length && !advisoryBets.length) {
-    return `<div style="text-align:center;padding:var(--space-6) 0;">
-      <div style="font-size:13px;color:var(--text-tertiary);margin-bottom:4px;">No value bets for this match</div>
-      <div style="font-size:10px;color:var(--text-tertiary);">Our model didn't find sufficient edge over market odds</div>
-    </div>`;
-  }
+  const realBets = allBets.filter(b => (b.value_pct || 0) > 0);
 
   let html = '';
   if (!realBets.length) {
-    html += `<div style="text-align:center;padding:var(--space-4) 0;margin-bottom:var(--space-3);">
-      <div style="font-size:13px;color:var(--text-tertiary);">No value bets with real bookmaker odds</div>
-      <div style="font-size:10px;color:var(--text-tertiary);">Only fair-odds estimates available below</div>
+    html += `<div style="text-align:center;padding:var(--space-6) 0;">
+      <div style="font-size:13px;color:var(--text-tertiary);margin-bottom:4px;">The engine selected no bet on this match</div>
+      <div style="font-size:10px;color:var(--text-tertiary);">No market cleared its edge band at a price that can be taken</div>
     </div>`;
   }
 
   html += `<div class="vb-space-y">`;
-  for (const bet of (realBets.length ? realBets : [])) {
+  for (const bet of realBets) {
     const impliedProb = bet.odds > 0 ? 1 / bet.odds : 0;
     const valuePct = bet.value_pct || 0;
-    const mktLabel = MARKET_LABELS[bet.market] || MARKET_LABELS[bet._specialty_type] || bet.market || '';
+    const mktLabel = MARKET_LABELS[bet.market] || bet.market || '';
     const tracking = getBetTrackingStatus(mk, bet);
     let trackingHtml = '';
     let borderCol = valuePct > 10 ? 'var(--green)' : valuePct > 3 ? 'var(--amber)' : 'var(--text-tertiary)';
@@ -1920,7 +1851,7 @@ function renderTabBets(m) {
         const score = ci.score || [0, 0];
         const totalGoals = score[0] + score[1];
         const sel = (bet.selection || bet.bet || '').toLowerCase();
-        const market = (bet.market || bet._specialty_type || '').toLowerCase();
+        const market = (bet.market || '').toLowerCase();
         const isCompleted = ci.status === 'completed';
         let evalResult = null;
         if (market.includes('o/u') || market.includes('over') || market.includes('total')) {
@@ -1970,7 +1901,6 @@ function renderTabBets(m) {
           <span style="font-size:14px;font-weight:700;color:var(--text-primary);">${bet.selection || bet.bet || ''}</span>
         </div>
         <span class="vb-mono" style="font-size:20px;font-weight:700;color:var(--text-primary);">${(bet.odds||0).toFixed(2)}</span>
-        ${bet._advisory ? '<span style="font-size:10px;color:var(--amber);margin-left:4px;">FAIR</span>' : ''}
         ${bet.entry_timing?.action ? `<span class="vb-badge${bet.entry_timing.action === 'ENTER_NOW' ? ' vb-badge--value' : ''}" style="font-size:9px;margin-left:6px;">${bet.entry_timing.action === 'ENTER_NOW' ? '⚡ NOW' : '⏳ WAIT'}</span>` : ''}
       </div>
       ${probBar(bet.our_probability || 0, impliedProb, bet.selection || bet.bet || '')}
@@ -1980,50 +1910,16 @@ function renderTabBets(m) {
         ${m.market_intelligence?.sharp_direction && m.market_intelligence.sharp_direction !== 'neutral' ? `<div style="color:${m.market_intelligence.steam_detected ? 'var(--red)' : 'var(--text-secondary)'};">${m.market_intelligence.steam_detected ? '🔥' : '📈'} Sharp: ${m.market_intelligence.sharp_direction}${m.market_intelligence.steam_detected ? ' (STEAM)' : ''}</div>` : ''}
       </div>
       <div class="vb-grid-4" style="margin-top:var(--space-2);text-align:center;">
-        ${bet._advisory ? `
-        <div><div style="font-size:10px;color:var(--text-tertiary);">Fair Odds</div><div class="vb-mono" style="font-size:14px;color:var(--amber);">${(bet.odds||0).toFixed(2)}</div></div>
-        <div><div style="font-size:10px;color:var(--text-tertiary);">Prob</div><div class="vb-mono" style="font-size:14px;">${((bet.our_probability||0)*100).toFixed(0)}%</div></div>
-        <div><div style="font-size:10px;color:var(--text-tertiary);">Value</div><div style="font-size:14px;color:var(--text-tertiary);">Need odds</div></div>
-        <div><div style="font-size:10px;color:var(--text-tertiary);">Stake</div><div style="font-size:14px;color:var(--text-tertiary);">\u2014</div></div>
-        ` : `
         <div><div style="font-size:10px;color:var(--text-tertiary);">Stake</div><div class="vb-mono" style="font-size:14px;">\u20ac${(bet.stake||0).toFixed(1)}</div></div>
         <div><div style="font-size:10px;color:var(--text-tertiary);">Profit</div><div class="vb-mono" style="font-size:14px;color:var(--green);">+\u20ac${(bet.potential_profit||0).toFixed(1)}</div></div>
         <div><div style="font-size:10px;color:var(--text-tertiary);">Value</div><div class="vb-mono" style="font-size:14px;color:${valuePct>0?'var(--green)':'var(--red)'};">${valuePct.toFixed(1)}%</div></div>
         <div><div style="font-size:10px;color:var(--text-tertiary);">Prob</div><div class="vb-mono" style="font-size:14px;">${((bet.our_probability||0)*100).toFixed(0)}%</div></div>
-        `}
       </div>
       ${trackingHtml}
       ${bet.factors && bet.factors.length ? `<div class="vb-flex" style="flex-wrap:wrap;gap:4px;margin-top:var(--space-2);">${bet.factors.map(f => `<span style="font-size:10px;background:var(--bg-primary);color:var(--text-tertiary);padding:2px 8px;border-radius:12px;">${f}</span>`).join('')}</div>` : ''}
     </div>`;
   }
   html += `</div>`;
-
-  // Advisory bets
-  if (advisoryBets.length) {
-    const advisoryId = `advisory-${mk.replace(/[^a-zA-Z0-9]/g, '')}`;
-    html += `<div style="margin-top:var(--space-4);border-top:1px solid var(--border-subtle);padding-top:var(--space-3);">
-      <button onclick="document.getElementById('${advisoryId}').style.display=document.getElementById('${advisoryId}').style.display==='none'?'':'none';this.querySelector('svg').classList.toggle('rotate-180')"
-        style="display:flex;align-items:center;gap:var(--space-2);font-size:10px;color:var(--text-tertiary);background:none;border:none;width:100%;padding:0;">
-        <svg style="width:12px;height:12px;transition:transform 0.2s;" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
-        <span>Fair-odds estimates (${advisoryBets.length})</span>
-        <span style="color:var(--text-tertiary);margin-left:4px;">\u2014 No bookmaker odds, model estimates only</span>
-      </button>
-      <div id="${advisoryId}" style="display:none;margin-top:var(--space-2);" class="vb-space-y">`;
-    for (const ab of advisoryBets) {
-      const mktLabel = MARKET_LABELS[ab.market] || MARKET_LABELS[ab._specialty_type] || ab.market || '';
-      html += `<div class="vb-inner-card vb-flex-between" style="font-size:12px;">
-        <div class="vb-flex" style="gap:var(--space-2);">
-          <span style="font-size:10px;color:var(--text-tertiary);">${mktLabel}</span>
-          <span style="color:var(--text-secondary);">${ab.selection || ab.bet || ''}</span>
-        </div>
-        <div class="vb-flex" style="gap:var(--space-3);">
-          <span style="color:var(--text-tertiary);">Fair: ${(ab.odds||0).toFixed(2)}</span>
-          ${ab.our_probability ? `<span style="color:var(--text-tertiary);">${((ab.our_probability||0)*100).toFixed(0)}%</span>` : ''}
-        </div>
-      </div>`;
-    }
-    html += `</div></div>`;
-  }
 
   // Alternative bets considered
   {
@@ -2160,7 +2056,7 @@ function getBetTrackingStatus(mk, bet) {
   const ci = clockData[mk];
   if (!ci || !ci.bet_tracking) return null;
   const sel = (bet.selection || bet.bet || '').toUpperCase();
-  const market = bet.market || bet._specialty_type || '';
+  const market = bet.market || '';
   for (const bt of ci.bet_tracking) {
     if (bt.market === market && (bt.selection || '').toUpperCase() === sel) return bt;
   }
@@ -2281,8 +2177,6 @@ async function loadBetting() {
     fetch('/api/props/kelly-pnl').then(r => r.json()).then(d => { if (!d.error) kellyPnl = d; }).catch(() => {});
     loadMarketRecord();
     riskState = data.risk_state || {};
-    bttsPredictions = data.btts_predictions || [];
-    cornersPredictions = data.corners_predictions || [];
     marketRules = data.market_rules || {};
 
     _allSortedMatchKeys = Object.keys(allMatches).sort((a, b) => {
@@ -2744,12 +2638,12 @@ function renderLiveBanner() {
     }
 
     let betsHtml = '';
-    const matchBets = (m.bets || []).filter(b => !b._advisory && (b.value_pct || 0) > 0);
+    const matchBets = (m.bets || []).filter(b => (b.value_pct || 0) > 0);
     const totalGoals = score[0] + score[1];
     const isCompleted = info.status === 'completed';
     for (const b of matchBets.slice(0, 3)) {
       const sel = (b.selection || b.bet || '').toLowerCase();
-      const mkt = (b.market || b._specialty_type || '').toLowerCase();
+      const mkt = (b.market || '').toLowerCase();
       let status = 'open';
       if (mkt.includes('o/u') || mkt.includes('over') || mkt.includes('total')) {
         const lineMatch = sel.match(/(\d+\.?\d*)/);

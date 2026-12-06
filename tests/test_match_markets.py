@@ -17,14 +17,10 @@ GOAL = {"match": "Fiorentina vs Torino", "expected_total_goals": 2.15, "over_0_5
         "over_1_5": 0.627, "over_2_5": 0.392, "over_3_5": 0.215, "over_4_5": 0.067}
 EXT = {"double_chance": {"1X": {"prob": 0.697}, "X2": {"prob": 0.651}, "12": {"prob": 0.652}},
        "exact_score": [{"score": "1-0", "prob": 0.1468}, {"score": "1-1", "prob": 0.1335}],
-       "team_corners": {"home_expected": 5.0, "away_expected": 4.8, "home_over_4_5": {"prob": 0.5595}},
-       "red_card": {"yes": {"prob": 0.1393}, "no": {"prob": 0.8607}},
+       "btts": {"yes": {"prob": 0.395, "fair_odds": 2.53}, "no": {"prob": 0.605, "fair_odds": 1.65}},
        "first_half": {"result_1x2": {"home": {"prob": 0.2858}, "draw": {"prob": 0.4975}, "away": {"prob": 0.2167}},
                       "over_under": {"over_0.5": {"prob": 0.5858}}},
-       "team_cards": {"home_expected": 2.16, "home_over_1_5": {"prob": 0.6356}, "away_over_2_5": {"prob": 0.41}},
        # scalar siblings next to {"prob": …} cells, exactly as the live artifact has them
-       "booking_points": {"expected": 45.2, "over_40.5": {"prob": 0.6792}},
-       "cards_by_half": {"first_half": {"expected": 2.08, "over_1_5": {"prob": 0.6161}}},
        "team_totals": {"home": {"expected": 1.27, "over_0.5": {"prob": 0.6802}}}}
 PLAYERS = {"home_players": [{"player_name": "Kean", "position": "F", "proj_minutes": 84.0,
                              "markets": {"shots_o15": {"prob": 0.71, "label": "Shots Over 1.5"},
@@ -33,8 +29,7 @@ PLAYERS = {"home_players": [{"player_name": "Kean", "position": "F", "proj_minut
 
 
 def _build(**over):
-    kw = dict(pred=PRED, goal_pred=GOAL, ext=EXT, btts={"btts_yes": 0.395, "btts_no": 0.605},
-              engine_bet={"status": "none"}, players=PLAYERS)
+    kw = dict(pred=PRED, goal_pred=GOAL, ext=EXT, engine_bet={"status": "none"}, players=PLAYERS)
     kw.update(over)
     return build_match_markets("Fiorentina vs Torino", **kw)
 
@@ -59,26 +54,40 @@ def test_over_under_uses_the_ou_blend_and_flags_the_bet_lines():
     assert all(x["tier"] == "B" for x in r.values())
 
 
-def test_constant_corners_are_excluded_not_served():
+def test_cards_and_corners_have_no_model_and_no_row():
+    """Both had typed tables behind them (referee strictness, club discipline, a
+    per-match corner constant). An artifact that still carries their keys gives
+    no row either: the builder does not read them."""
+    stale = {**EXT, "team_corners": {"home_over_4_5": {"prob": 0.5595}},
+             "team_cards": {"home_over_1_5": {"prob": 0.6356}},
+             "booking_points": {"over_40.5": {"prob": 0.6792}},
+             "red_card": {"yes": {"prob": 0.1393}}, "penalty_in_match": {"penalty_yes": {"prob": 0.22}}}
+    out = _build(ext=stale)
+    served = {r["bet_type"] for r in out["markets"]}
+    assert not any(("artellini" in b) or ("Corner" in b) or b in ("Espulsione", "Rigore") for b in served)
+    assert {e["bet_type"] for e in out["excluded"]} >= {"Cartellini", "Corner"}
+
+
+def test_both_teams_to_score_is_the_score_matrix_row_not_a_typed_table():
     out = _build()
-    assert not _rows(out, "Corner")
-    ex = [e for e in out["excluded"] if e["bet_type"] == "Corner"]
-    assert ex and "CONSTANT" in ex[0]["reason"]
+    r = {x["selection"]: x for x in _rows(out, "Goal")}
+    assert r["Sì"]["probability_pct"] == 39.5 and r["No"]["probability_pct"] == 60.5
+    assert all(x["tier"] == "B" and x["source"] == "poisson" for x in r.values())
+    assert not _rows(_build(ext={k: v for k, v in EXT.items() if k != "btts"}), "Goal")
 
 
 def test_scalar_siblings_in_artifact_cells_are_skipped_not_500():
     out = _build()
     sel = {(r["bet_type"], r["selection"]) for r in out["markets"]}
-    assert ("Punti cartellini", "Over 40.5") in sel and ("Punti cartellini", "Expected") not in sel
-    assert ("Cartellini 1° tempo", "Over 1.5") in sel
     assert ("Gol Casa", "Over 0.5") in sel and ("Gol Casa", "Expected") not in sel
 
 
-def test_rare_events_are_tier_c_and_unbuilt_engines_are_listed_not_priced():
-    out = _build()
-    assert all(x["tier"] == "C" for x in _rows(out, "Espulsione"))
+def test_a_red_card_row_is_the_simulators_measured_one_and_unbuilt_engines_are_listed():
+    sim = [{"group": "Speciali match", "bet_type": "Espulsione", "selection": "Sì", "probability_pct": 21.4,
+            "tier": "C", "source": "goal_process"}]
+    out = _build(sim=sim)
+    assert [(x["tier"], x["source"]) for x in _rows(out, "Espulsione")] == [("C", "goal_process")]
     assert out["not_built"] is NOT_BUILT
-    assert not any(n["bet_type"] == "Vince o quasi" for n in out["not_built"])  # built 2026-09-05 (goal_process)
     assert any(n["bet_type"] == "Estro finale" for n in out["not_built"])
     assert not any("Vince" in r["bet_type"] for r in out["markets"])
 
@@ -118,7 +127,7 @@ def test_a_row_priced_at_the_positions_base_rate_is_tier_c_whatever_the_market()
 
 
 def test_missing_artifacts_degrade_to_empty_groups_and_are_named():
-    out = _build(pred=None, goal_pred=None, ext=None, btts=None, players=None)
+    out = _build(pred=None, goal_pred=None, ext=None, players=None)
     assert out["markets"] == [] and out["players"] == []
     assert "predictions.json row" in out["missing"]
     assert "goal_predictions.json row" in out["missing"]
@@ -144,8 +153,6 @@ def test_endpoint_serves_fixtures_and_survives_a_dead_player_engine(monkeypatch)
             return [GOAL]
         if name == "extended_markets.json":
             return {"matches": {"Fiorentina vs Torino": EXT}}
-        if name == "btts_predictions.json":
-            return [{"match": "Fiorentina vs Torino", "btts_yes": 0.395, "btts_no": 0.605}]
         if name == "unified_bet_slip.json":
             return {"near_misses": [{"match": "Fiorentina vs Torino", "market": "O/U 2.5",
                                      "selection": "Over 2.5", "edge_pct": 7.5, "min_edge": 7.0,
@@ -183,7 +190,7 @@ def test_simulator_rows_replace_their_poisson_twins_and_add_new_markets():
         {"group": "Under/over", "bet_type": "Under/over", "selection": "Over 5.5", "probability_pct": 2.6, "tier": "B", "source": "goal_process"},
     ]
     out = build_match_markets("A vs B", pred={"probabilities": {"home": .4, "draw": .3, "away": .3}},
-                              goal_pred={"over_2_5": 0.5}, ext=ext, btts=None, engine_bet=None,
+                              goal_pred={"over_2_5": 0.5}, ext=ext, engine_bet=None,
                               players=None, league="serie_a", sim=sim)
     ht1 = [r for r in out["markets"] if r["bet_type"] == "1° tempo 1x2" and r["selection"] == "1"]
     assert len(ht1) == 1 and ht1[0]["source"] == "goal_process" and ht1[0]["tier"] == "A"
@@ -197,7 +204,7 @@ def test_simulator_rows_replace_their_poisson_twins_and_add_new_markets():
 
 def test_no_simulator_rows_is_named_not_silent():
     from web.match_markets import build_match_markets
-    out = build_match_markets("A vs B", pred=None, goal_pred={"over_2_5": 0.5}, ext=None, btts=None,
+    out = build_match_markets("A vs B", pred=None, goal_pred={"over_2_5": 0.5}, ext=None,
                               engine_bet=None, players=None, league="serie_a", sim=None)
     assert any("simulator" in m for m in out["missing"])
     assert any(e["selection"] == "Over/Under 5.5" for e in out["excluded"])

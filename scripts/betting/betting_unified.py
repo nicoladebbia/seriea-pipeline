@@ -206,11 +206,6 @@ class BettingConfig:
     acca_min_leg_edge_pct: float = 2.0   # Min edge per leg for value parlays (was 2.5)
     acca_max_per_day: int = 3        # Max parlays per matchday (was 1)
 
-    # Markets to scan for parlay legs even when disabled for singles.
-    # BTTS was disabled for singles (negative ROI) but is viable as parlay legs
-    # because we only pick high-confidence BTTS Yes (model_prob > 60%).
-    acca_parlay_only_markets: List = field(default_factory=lambda: ["BTTS"])
-
     # Safe parlay settings: combine highest-probability legs from different matches
     acca_safe_min_prob: float = 0.70   # Minimum model prob for safe parlay legs
     acca_safe_max_legs: int = 4        # Max legs in safe parlay
@@ -263,10 +258,7 @@ class BettingConfig:
         "AH":         {"enabled": False, "min_edge_pct": 4.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
         "DC":         {"enabled": False, "min_edge_pct": 4.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
         "DNB":        {"enabled": False, "min_edge_pct": 5.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
-        "BTTS":       {"enabled": False, "min_edge_pct": 5.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
         "Alt_AH":     {"enabled": False, "min_edge_pct": 4.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
-        "Corners":    {"enabled": False, "min_edge_pct": 5.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
-        "Cards":      {"enabled": False, "min_edge_pct": 5.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
     })
 
     def band_of(self, market_cat: str, market: str,
@@ -358,28 +350,6 @@ class BettingConfig:
                 raise RuntimeError(f"Cannot load bankroll: {e}") from e
         return cfg
 
-
-# -- Market priorities (from advanced_betting_engine) --
-MARKET_PRIORITY = {
-    "1X2": 5,
-    "O/U": 4,
-    "AH":  3,
-    "DC":  3,
-    "DNB": 2,
-    "BTTS": 2,
-    "Corners": 1,
-    "Cards": 1,
-}
-
-# -- Value thresholds by market (from advanced_betting_engine) --
-VALUE_THRESHOLDS = {
-    "h2h":     {"strong": 0.15, "moderate": 0.08, "minimum": 0.03},
-    "totals":  {"strong": 0.12, "moderate": 0.06, "minimum": 0.03},
-    "spreads": {"strong": 0.10, "moderate": 0.05, "minimum": 0.03},
-    "btts":    {"strong": 0.12, "moderate": 0.06, "minimum": 0.03},
-    "corners": {"strong": 0.12, "moderate": 0.06, "minimum": 0.03},
-    "cards":   {"strong": 0.10, "moderate": 0.05, "minimum": 0.03},
-}
 
 # -- Stake allocation by value tier (from advanced_betting_engine) --
 STAKE_ALLOCATION = {
@@ -644,7 +614,7 @@ def load_extended_markets() -> Dict:
 def _gate_aux_predictions(rows, allowed: set, label: str, league: str | None = None):
     """Row-level league gate for the AUXILIARY prediction files.
 
-    goal/btts/cards/corners/margin predictions are merged both-league files
+    goal predictions were a merged both-league file
     (goal_predictions.json on 2026-08-31: 23 rows = 10 SA + 10 EPL + 3 stale).
     The per-league betting gate lived in load_predictions() only, and the O/U
     scanner — the ONLY enabled market — iterated these files against the merged
@@ -889,52 +859,6 @@ def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
     return n
 
 
-def load_btts_predictions() -> List[Dict]:
-    """Load BTTS model predictions."""
-    p = UPCOMING / "btts_predictions.json"
-    if not p.exists():
-        return []
-    with open(p) as f:
-        data = json.load(f)
-    if isinstance(data, list):
-        return data
-    return data.get("predictions", [])
-
-
-def load_cards_predictions() -> List[Dict]:
-    """Load cards model predictions."""
-    p = UPCOMING / "cards_predictions.json"
-    if not p.exists():
-        return []
-    with open(p) as f:
-        data = json.load(f)
-    if isinstance(data, list):
-        return data
-    return data.get("predictions", [])
-
-
-def load_corners_predictions() -> List[Dict]:
-    """Load corners model predictions."""
-    p = UPCOMING / "corners_predictions.json"
-    if not p.exists():
-        return []
-    with open(p) as f:
-        data = json.load(f)
-    if isinstance(data, list):
-        return data
-    return data.get("predictions", [])
-
-
-def load_margin_predictions() -> List[Dict]:
-    """Load margin predictions with handicap probabilities at every line."""
-    p = UPCOMING / "margin_predictions.json"
-    if not p.exists():
-        return []
-    with open(p) as f:
-        data = json.load(f)
-    return data.get("predictions", [])
-
-
 def load_extra_market_odds() -> Dict:
     """Load extra market odds (BTTS, DC, alternate totals) with real bookmaker prices.
 
@@ -972,33 +896,6 @@ def load_bookmaker_analysis() -> Dict:
     with open(p) as f:
         data = json.load(f)
     return data.get("matches", {})
-
-
-def load_all_predictions() -> Dict[str, List[Dict]]:
-    """Load all predictions from all models (for match context).
-    (From advanced_betting_engine)
-    """
-    predictions = {}
-    loaders = {
-        "goals":   UPCOMING / "goal_predictions.json",
-        "margins": UPCOMING / "margin_predictions.json",
-        "cards":   UPCOMING / "cards_predictions.json",
-        "btts":    UPCOMING / "btts_predictions.json",
-        "corners": UPCOMING / "corners_predictions.json",
-        "main":    UPCOMING / "predictions.json",
-    }
-    for key, path in loaders.items():
-        if path.exists():
-            try:
-                with open(path) as f:
-                    data = json.load(f)
-                if isinstance(data, list):
-                    predictions[key] = data
-                else:
-                    predictions[key] = data.get("predictions", [])
-            except Exception as e:
-                log.warning(f"Failed to load predictions from {path}: {e}")
-    return predictions
 
 
 def load_market_adjustments() -> Dict:
@@ -1292,8 +1189,11 @@ class UnifiedBettingEngine:
         market_cat = self._get_market_category(market, selection)
         rules = cfg.market_rules.get(market_cat, {})
 
-        # Check if this specific market side is enabled (e.g., O/U_Under disabled)
-        if not rules.get("enabled", True):
+        # Is this market side on (O/U_Under is not)? A market with no rule of
+        # its own is OFF: the lookup defaulted to on, so the day the BTTS /
+        # corners / cards rules were deleted with their models a bet in one of
+        # them would have been built on the default band.
+        if not rules.get("enabled", False):
             return None
 
         # The band and the shrinkage are the config's (band_of): the market's,
@@ -1614,18 +1514,24 @@ class UnifiedBettingEngine:
                 if total.get("bookmakers_count", len(bookmakers)) < 3:
                     continue
 
-                # Map line to probability. over_X_Y already IS the served blend
-                # (w_ml × O/U CatBoost + (1 − w_ml) × Poisson, made in
-                # over_under_model; legs audited in ou_ml / ou_poisson). A former
-                # "prefer ml_over_under" branch here read a key nothing ever wrote.
-                key = f"over_{str(line).replace('.', '_')}"
-                model_over = gp.get(key, 0)
-
-                if model_over <= 0:
-                    continue
+                # over_X_Y is the trained O/U model's own probability for a
+                # line with a promoted model (its leg is in ou_ml), a Poisson
+                # ladder value for a line without one, and None on a row with
+                # no promoted model at all (over_under_model). Only the first
+                # is priced; the question is asked before the number is read,
+                # because a None compared with 0 raised and took the whole
+                # slate's slip with it.
                 if not has_ou_model_leg(gp, line):
-                    # Poisson-only total: displayed, never bet (has_ou_model_leg)
-                    self.no_model_lines.add((match, float(line)))
+                    if any(
+                        rules.get("enabled", False)
+                        and (rules.get("allowed_lines") is None or line in rules["allowed_lines"])
+                        for rules in (ou_over_rules, ou_under_rules)
+                    ):
+                        # a line the engine bets, with a price and no model
+                        self.no_model_lines.add((match, float(line)))
+                    continue
+                model_over = gp.get(f"over_{str(line).replace('.', '_')}") or 0
+                if not 0 < model_over < 1:
                     continue
                 model_under = 1 - model_over
 
@@ -1672,14 +1578,10 @@ class UnifiedBettingEngine:
         return bets
 
     def scan_ah_market(self, predictions: List[Dict], odds_full: Dict,
-                       extended: Dict,
-                       margin_preds: List[Dict] = None) -> List[ValueBet]:
-        """Scan Asian Handicap / Spread market for value.
-        Uses ML-calibrated handicap_probs when available, falls back to norm.cdf.
-        """
+                       extended: Dict) -> List[ValueBet]:
+        """Scan Asian Handicap / Spread market for value (a normal curve on the
+        xG models' difference; the market is off)."""
         bets = []
-        margin_preds = margin_preds or []
-        margin_by_match = {mp["match"]: mp for mp in margin_preds}
 
         for pred in predictions:
             match = pred["match"]
@@ -1693,9 +1595,6 @@ class UnifiedBettingEngine:
             if not spreads:
                 continue
 
-            ml_margin = margin_by_match.get(match, {})
-            handicap_probs = ml_margin.get("handicap_probs", {})
-
             for spread in spreads:
                 line = spread.get("line", 0)
                 home_hc = spread.get("home_handicap", 0)
@@ -1704,27 +1603,14 @@ class UnifiedBettingEngine:
                 if not bookmakers:
                     continue
 
-                # Try ML handicap probs first
-                line_key = str(home_hc) if home_hc != 0 else "0"
-                ml_probs = handicap_probs.get(line_key, {})
-                if not ml_probs:
-                    for fmt in [f"{home_hc:.2f}", f"{home_hc:.1f}", f"{home_hc:+.1f}", f"{home_hc:.0f}"]:
-                        ml_probs = handicap_probs.get(fmt, {})
-                        if ml_probs:
-                            break
-
-                if ml_probs and "home" in ml_probs and "away" in ml_probs:
-                    home_ah_prob = ml_probs["home"]
-                    away_ah_prob = ml_probs["away"]
-                else:
-                    try:
-                        from scipy.stats import norm
-                        xg_diff = (home_xg or 1.3) - (away_xg or 1.1)
-                        adjusted_diff = xg_diff + home_hc
-                        home_ah_prob = norm.cdf(adjusted_diff / 1.3)
-                        away_ah_prob = 1 - home_ah_prob
-                    except ImportError:
-                        continue
+                try:
+                    from scipy.stats import norm
+                    xg_diff = (home_xg or 1.3) - (away_xg or 1.1)
+                    adjusted_diff = xg_diff + home_hc
+                    home_ah_prob = norm.cdf(adjusted_diff / 1.3)
+                    away_ah_prob = 1 - home_ah_prob
+                except ImportError:
+                    continue
 
                 pin_home = get_pinnacle_odds(bookmakers, "home")
                 pin_away = get_pinnacle_odds(bookmakers, "away")
@@ -1822,26 +1708,6 @@ class UnifiedBettingEngine:
                 # Only bet DC when real bookmaker odds are available (above).
         return bets
 
-    def scan_btts_market(self, btts_preds: List[Dict],
-                         extra_odds: Dict) -> List[ValueBet]:
-        """Scan BTTS market — DISABLED 2026-05-06.
-
-        btts_predictions.json is written by ml_market_predictions.py which
-        falls back to constants (btts_yes=0.5148 for every match) because
-        data/models/markets/*.cbm were deleted in the 2026-04-27 cleanup.
-        Comparing real bookmaker BTTS odds against a constant 51.48% model
-        probability generated bets with no real edge calculation.
-
-        Walkforward HAS a BTTS model at
-        data/models/walkforward/serie_a/btts/season_2024-2025.cbm but it
-        hasn't been backtested or wired in yet. Re-enable only after a
-        held-out backtest with skill_score > 0.02 AND ECE < 0.05.
-
-        See CLAUDE.md "Match Intelligence shows corners/cards" symptom block.
-        """
-        log.info("  BTTS: skipped (predictions are constants — see CLAUDE.md)")
-        return []
-
     def scan_dnb_market(self, predictions: List[Dict],
                         extra_odds: Dict) -> List[ValueBet]:
         """Scan Draw-No-Bet market using real bookmaker odds."""
@@ -1895,12 +1761,10 @@ class UnifiedBettingEngine:
         return bets
 
     def scan_alt_spreads_market(self, predictions: List[Dict],
-                                extra_odds: Dict,
-                                margin_preds: List[Dict]) -> List[ValueBet]:
+                                extra_odds: Dict) -> List[ValueBet]:
         """Scan alternate Asian Handicap lines from extra_odds with real bookmaker odds."""
         bets = []
         pred_by_match = {p["match"]: p for p in predictions}
-        margin_by_match = {mp["match"]: mp for mp in (margin_preds or [])}
 
         for match_key, extra in extra_odds.items():
             alt_spreads = extra.get("alternate_spreads", {})
@@ -1913,8 +1777,6 @@ class UnifiedBettingEngine:
             date = pred.get("date", "")
             home_xg = pred.get("home_xg", 1.3) or 1.3
             away_xg = pred.get("away_xg", 1.1) or 1.1
-            ml_margin = margin_by_match.get(match_key, {})
-            handicap_probs = ml_margin.get("handicap_probs", {})
 
             for line_str, line_data in alt_spreads.items():
                 try:
@@ -1933,25 +1795,14 @@ class UnifiedBettingEngine:
                 if not has_home and not has_away:
                     continue
 
-                ml_probs = handicap_probs.get(line_str, {})
-                if not ml_probs:
-                    for fmt in [f"{line:.2f}", f"{line:.1f}", f"{line:+.1f}", f"{line:.0f}"]:
-                        ml_probs = handicap_probs.get(fmt, {})
-                        if ml_probs:
-                            break
-
-                if ml_probs and "home" in ml_probs and "away" in ml_probs:
-                    home_ah_prob = ml_probs["home"]
-                    away_ah_prob = ml_probs["away"]
-                else:
-                    try:
-                        from scipy.stats import norm
-                        xg_diff = home_xg - away_xg
-                        adjusted_diff = xg_diff + line
-                        home_ah_prob = norm.cdf(adjusted_diff / 1.3)
-                        away_ah_prob = 1 - home_ah_prob
-                    except ImportError:
-                        continue
+                try:
+                    from scipy.stats import norm
+                    xg_diff = home_xg - away_xg
+                    adjusted_diff = xg_diff + line
+                    home_ah_prob = norm.cdf(adjusted_diff / 1.3)
+                    away_ah_prob = 1 - home_ah_prob
+                except ImportError:
+                    continue
 
                 if has_home and has_away:
                     true_probs = remove_overround([avg_home, avg_away])
@@ -1976,22 +1827,6 @@ class UnifiedBettingEngine:
                     if bet:
                         bets.append(bet)
         return bets
-
-    def scan_cards_market(self, cards_preds: List[Dict]) -> List[ValueBet]:
-        """Cards market scanner.
-        HONEST ASSESSMENT: Without real bookmaker odds, we cannot identify
-        genuine value. Returns empty list until real cards odds are available.
-        """
-        log.info("  Cards: skipped (no real bookmaker odds)")
-        return []
-
-    def scan_corners_market(self, corners_preds: List[Dict]) -> List[ValueBet]:
-        """Corners market scanner.
-        HONEST ASSESSMENT: Without real bookmaker odds, we cannot identify
-        genuine value. Returns empty list until real corners odds are available.
-        """
-        log.info("  Corners: skipped (no real bookmaker odds)")
-        return []
 
     # -----------------------------------------------------------------
     # INTELLIGENCE LAYER (steam moves + sharp/soft divergence)
@@ -2401,9 +2236,7 @@ class UnifiedBettingEngine:
     # -----------------------------------------------------------------
     # ACCUMULATOR GENERATION
     # -----------------------------------------------------------------
-    def generate_accumulators(self, selected_singles: List[ValueBet],
-                              parlay_only_bets: List[ValueBet] | None = None,
-                              ) -> List[AccumulatorBet]:
+    def generate_accumulators(self, selected_singles: List[ValueBet]) -> List[AccumulatorBet]:
         """Generate parlays in two tiers: Safe (high-prob) and Value (edge-based).
 
         Why parlays work when done right:
@@ -2411,33 +2244,25 @@ class UnifiedBettingEngine:
         the product of individual EVs, minus margin compounding. The key constraints:
         1. Each leg must individually be +EV (model_prob × best_odds > 1)
         2. Legs MUST be from different matches (independence assumption)
-        3. Safe parlays: pick legs with model_prob > 70% — things like Over 0.5 goals
-           for a team with xG=2.0, or BTTS Yes when both teams have xG > 1.0.
-           Combined odds are modest (2-5x) but hit rate is high (~40-55%).
+        3. Safe parlays: pick legs with model_prob > 70%.
         4. Value parlays: pick legs with highest edge per unit, 2-3 legs max.
 
-        Eligible markets for parlay legs (a leg is still a bet the scans
-        produced, so a market that is off for singles gives none unless it is
-        listed in acca_parlay_only_markets):
+        Eligible markets for parlay legs (a leg is a bet the scans selected,
+        so a market that is off gives none):
         - DC, AH
         - O/U Over (alternate lines included)
-        - BTTS Yes (parlay-only)
         - 1X2 (only heavy favorites with model_prob >= 65%)
         """
         cfg = self.cfg
         if not selected_singles:
             return []
 
-        # Pool all available legs: portfolio singles + parlay-only bets
         all_available = list(selected_singles)
-        if parlay_only_bets:
-            all_available.extend(parlay_only_bets)
 
         accumulators: List[AccumulatorBet] = []
 
         # --- TIER 1: SAFE PARLAYS ---
         # High-probability legs from any eligible market, 3-4 legs from different matches.
-        # The idea: Over 0.5 at @1.15 with 87% prob + BTTS Yes @1.80 with 62% prob + ...
         # Combined odds 2.5-4.0x with 40-55% combined prob → real edge.
         safe_legs = [b for b in all_available
                      if b.model_prob >= cfg.acca_safe_min_prob
@@ -2585,9 +2410,8 @@ class UnifiedBettingEngine:
     def _is_parlay_eligible(bet: ValueBet) -> bool:
         """Check if a bet qualifies as a parlay leg.
 
-        Eligible: DC, O/U Over, BTTS Yes, AH, 1X2 favorites.
-        Not eligible: O/U Under (low prob), BTTS No (defeats purpose),
-                      DNB (redundant with 1X2), Under lines (low-variance legs).
+        Eligible: DC, O/U Over, AH, 1X2 favorites.
+        Not eligible: O/U Under, DNB (redundant with 1X2).
         """
         market = bet.market
         sel = bet.selection
@@ -2597,9 +2421,6 @@ class UnifiedBettingEngine:
             return True
         # O/U Over: great parlay leg especially at low lines (Over 0.5, Over 1.5)
         if market.startswith("O/U") and "Over" in sel:
-            return True
-        # BTTS Yes: viable parlay leg when both teams expected to score
-        if market == "BTTS" and "Yes" in sel:
             return True
         # AH: best single-market ROI (+103% in backtest)
         if market.startswith("AH"):
@@ -2720,13 +2541,9 @@ class UnifiedBettingEngine:
         odds_full = load_odds_full()
         extended = load_extended_markets()
         goal_preds = load_goal_predictions()
-        btts_preds = load_btts_predictions()
-        cards_preds = load_cards_predictions()
-        corners_preds = load_corners_predictions()
         extra_odds = load_extra_market_odds()
         movement = load_odds_movement()
         bk_analysis = load_bookmaker_analysis()
-        margin_preds = load_margin_predictions()
 
         # -- Filter out past matches (prevent betting on already-played games) --
         today_str = now_local().strftime("%Y-%m-%d")
@@ -2749,19 +2566,11 @@ class UnifiedBettingEngine:
             log.warning("  Gated predictions name %d leagues (%s): row-level league "
                         "check disabled for this run", len(_leagues), sorted(_leagues))
         goal_preds = _gate_aux_predictions(goal_preds, _allowed, "goal", league=_league)
-        btts_preds = _gate_aux_predictions(btts_preds, _allowed, "btts", league=_league)
-        cards_preds = _gate_aux_predictions(cards_preds, _allowed, "cards", league=_league)
-        corners_preds = _gate_aux_predictions(corners_preds, _allowed, "corners", league=_league)
-        margin_preds = _gate_aux_predictions(margin_preds, _allowed, "margin", league=_league)
 
         log.info("  Predictions:    %d matches", len(predictions))
         log.info("  Odds (40+ bk):  %d matches", len(odds_full))
         log.info("  Extended mkts:  %d matches", len(extended))
         log.info("  Goal preds:     %d matches", len(goal_preds))
-        log.info("  BTTS preds:     %d matches", len(btts_preds))
-        log.info("  Cards preds:    %d matches", len(cards_preds))
-        log.info("  Corners preds:  %d matches", len(corners_preds))
-        log.info("  Margin preds:   %d matches (ML handicap probs)", len(margin_preds))
         log.info("  Extra odds:     %d matches (BTTS, DC, alt totals, DNB)",
                  len(extra_odds))
         log.info("  Odds movement:  %d matches (steam/line moves)", len(movement))
@@ -2864,8 +2673,8 @@ class UnifiedBettingEngine:
         else:
             log.info("  1X2:      DISABLED (all variants off)")
 
-        ou_over_on = mr.get("O/U_Over", {}).get("enabled", True)
-        ou_under_on = mr.get("O/U_Under", {}).get("enabled", True)
+        ou_over_on = mr.get("O/U_Over", {}).get("enabled", False)
+        ou_under_on = mr.get("O/U_Under", {}).get("enabled", False)
         if ou_over_on or ou_under_on:
             bets_ou = self.scan_ou_market(goal_preds, odds_full, pred_by_match)
             n_over = sum(1 for b in bets_ou if "Over" in b.selection)
@@ -2881,15 +2690,14 @@ class UnifiedBettingEngine:
         else:
             log.info("  O/U:      DISABLED (both Over and Under)")
 
-        if mr.get("AH", {}).get("enabled", True):
-            bets_ah = self.scan_ah_market(predictions, odds_full, extended,
-                                          margin_preds=margin_preds)
+        if mr.get("AH", {}).get("enabled", False):
+            bets_ah = self.scan_ah_market(predictions, odds_full, extended)
             log.info("  AH:       %d value bets", len(bets_ah))
             all_bets.extend(bets_ah)
         else:
             log.info("  AH:       DISABLED")
 
-        if mr.get("DC", {}).get("enabled", True):
+        if mr.get("DC", {}).get("enabled", False):
             bets_dc = self.scan_dc_market(predictions, extended, odds_full,
                                           extra_odds=extra_odds)
             log.info("  DC:       %d value bets", len(bets_dc))
@@ -2897,49 +2705,24 @@ class UnifiedBettingEngine:
         else:
             log.info("  DC:       DISABLED")
 
-        parlay_extra = []  # Legs from disabled markets, eligible for parlays only
-
-        if mr.get("BTTS", {}).get("enabled", True):
-            bets_btts = self.scan_btts_market(btts_preds, extra_odds)
-            log.info("  BTTS:     %d value bets", len(bets_btts))
-            all_bets.extend(bets_btts)
-        else:
-            # BTTS disabled for singles but scan for parlay legs if configured
-            if btts_preds and "BTTS" in getattr(cfg, 'acca_parlay_only_markets', []):
-                _btts_parlay = self.scan_btts_market(btts_preds, extra_odds)
-                parlay_extra.extend(_btts_parlay)
-                log.info("  BTTS:     DISABLED for singles (%d legs for parlays)",
-                         len(_btts_parlay))
-            else:
-                log.info("  BTTS:     DISABLED")
-
         # Alternate totals lines (where the 1.5 line lives) are merged into
         # odds_full before scan_ou_market: one scan, one rule (O/U_Over). A
         # second scanner and an "Alt_OU" rule of its own stood here unused
         # until 2026-12-05; the status print listed it as a second market.
 
-        if mr.get("DNB", {}).get("enabled", True):
+        if mr.get("DNB", {}).get("enabled", False):
             bets_dnb = self.scan_dnb_market(predictions, extra_odds)
             log.info("  DNB:      %d value bets", len(bets_dnb))
             all_bets.extend(bets_dnb)
         else:
             log.info("  DNB:      DISABLED")
 
-        if mr.get("Alt_AH", {}).get("enabled", True):
-            bets_alt_ah = self.scan_alt_spreads_market(predictions, extra_odds,
-                                                       margin_preds)
+        if mr.get("Alt_AH", {}).get("enabled", False):
+            bets_alt_ah = self.scan_alt_spreads_market(predictions, extra_odds)
             log.info("  Alt AH:   %d value bets", len(bets_alt_ah))
             all_bets.extend(bets_alt_ah)
         else:
             log.info("  Alt AH:   DISABLED")
-
-        if mr.get("Cards", {}).get("enabled", True):
-            bets_cards = self.scan_cards_market(cards_preds)
-            all_bets.extend(bets_cards)
-
-        if mr.get("Corners", {}).get("enabled", True):
-            bets_corners = self.scan_corners_market(corners_preds)
-            all_bets.extend(bets_corners)
 
         log.info("\n  TOTAL: %d value bets across %d market types",
                  len(all_bets), len(set(b.market for b in all_bets)) if all_bets else 0)
@@ -2967,22 +2750,10 @@ class UnifiedBettingEngine:
         self.all_bets = all_bets
         self._log_near_misses()
 
-        # Advisory: the best-priced angle for EVERY match on the slate,
-        # regardless of whether anything cleared the betting bar. Never
-        # enters the money path.
-        try:
-            self.best_picks = best_pick_per_match(
-                predictions, odds_full, goal_preds, extra_odds, btts_preds,
-                band=(cfg.min_edge_pct, cfg.max_edge_pct))
-            log.info("  Best-pick advisory: %d matches ranked", len(self.best_picks))
-        except Exception as e:
-            self.best_picks = []
-            log.warning("  Best-pick advisory failed (bets unaffected): %s", e)
-
         # the priced event's kickoff, for the paper journal's own-match window
         self.kickoffs = {m: str(row.get("commence_time") or "") for m, row in odds_full.items()
                          if isinstance(row, dict)}
-        self.stamp_prices(all_bets + parlay_extra, odds_full)
+        self.stamp_prices(all_bets, odds_full)
 
         # -- Portfolio optimization --
         log.info("\nOptimizing portfolio...")
@@ -2994,8 +2765,7 @@ class UnifiedBettingEngine:
 
         # -- Generate accumulators (parlays) -- real legs only: a parlay with a
         # paper leg carried a stake amount onto the slip and the Telegram card.
-        accumulators = self.generate_accumulators(selected_real,
-                                                   parlay_only_bets=[b for b in parlay_extra if not b.paper])
+        accumulators = self.generate_accumulators(selected_real)
         if accumulators:
             n_safe = sum(1 for a in accumulators if a.category == "safe")
             n_value = len(accumulators) - n_safe
@@ -3054,133 +2824,6 @@ class UnifiedBettingEngine:
             log.debug("Entry timing enrichment skipped: %s", e)
 
         return slip, all_bets
-
-
-def best_pick_per_match(predictions: List[Dict], odds_full: Dict,
-                        goal_preds: List[Dict], extra_odds: Dict,
-                        btts_preds: List[Dict] = None,
-                        band: Tuple[float, float] = (2.0, 12.0)) -> List[Dict]:
-    """One ranked best pick for EVERY match on the gated slate — advisory only.
-
-    Scans every market where we hold BOTH a model probability and a real
-    price: 1X2 (ensemble), O/U half-integer lines (dedicated goals model),
-    DC/DNB (arithmetic on the ensemble), BTTS (noise-tier model, labeled).
-    Ranks by edge = p*best_odds - 1. Tiers: VALIDATED (1X2, O/U) and DERIVED
-    (DC, DNB — same ensemble, thinner market) compete on edge; NOISE (BTTS)
-    can only top a match when nothing validated has a price, and is labeled.
-
-    Edges are only credible inside the betting band: live results showed
-    edges past ~max_edge are model overconfidence (>10% edge = 38% WR),
-    so a pick is `in_band` when band[0] <= edge <= band[1]. In-band picks
-    outrank out-of-band ones regardless of raw edge size; an out-of-band
-    "monster edge" surfaces last and flagged, never as the headline.
-
-    INFORMATIONAL ONLY: this list never touches the money path — journaled
-    bets still come exclusively from the edge-gated scanners above. It exists
-    so every match shows its best-priced angle even when nothing clears the
-    betting bar.
-    """
-    gp_by_match = {g.get("match"): g for g in (goal_preds or [])}
-    btts_by_match = {b.get("match"): b for b in (btts_preds or [])}
-    picks = []
-    for pred in predictions:
-        match = pred.get("match")
-        probs = pred.get("probabilities") or {}
-        ph, pd_, pa = (probs.get("home"), probs.get("draw"), probs.get("away"))
-        if None in (ph, pd_, pa):
-            continue
-        cands = []
-
-        def cand(market, sel, prob, odds, tier, books=99):
-            if not odds or odds <= 1.01 or prob is None or books < 2:
-                return
-            cands.append({"market": market, "selection": sel,
-                          "model_prob": round(float(prob), 4),
-                          "odds": round(float(odds), 2),
-                          "edge_pct": round((float(prob) * float(odds) - 1) * 100, 1),
-                          "tier": tier})
-
-        om = odds_full.get(match) or {}
-        h2h = om.get("h2h") or {}
-        cand("1X2", "Home", ph, h2h.get("best_home"), "validated",
-             h2h.get("bookmakers_count", 0))
-        cand("1X2", "Draw", pd_, h2h.get("best_draw"), "validated",
-             h2h.get("bookmakers_count", 0))
-        cand("1X2", "Away", pa, h2h.get("best_away"), "validated",
-             h2h.get("bookmakers_count", 0))
-
-        xm = extra_odds.get(match) or {}
-        gp = gp_by_match.get(match) or {}
-        # O/U: dedicated goals model carries over_0_5..over_4_5 → half lines only
-        seen_lines = set()
-        def ou_cand(line, best_over, best_under, books):
-            if line in seen_lines or (line * 2) % 2 != 1:
-                return
-            key = f"over_{str(line).replace('.', '_')}"
-            p_over = gp.get(key)
-            if p_over is None:
-                return
-            seen_lines.add(line)
-            cand("O/U", f"Over {line}", p_over, best_over, "validated", books)
-            cand("O/U", f"Under {line}", 1 - p_over, best_under, "validated", books)
-        for t in om.get("totals") or []:
-            try:
-                ou_cand(float(t.get("line")), t.get("best_over"),
-                        t.get("best_under"), t.get("bookmakers_count", 0))
-            except (TypeError, ValueError):
-                continue
-        for line_s, t in (xm.get("alternate_totals") or {}).items():
-            try:
-                ou_cand(float(line_s), t.get("best_over"), t.get("best_under"),
-                        t.get("bookmakers_count", 0))
-            except (TypeError, ValueError):
-                continue
-
-        dc = xm.get("double_chance") or {}
-        for sel, prob in (("1X", ph + pd_), ("X2", pd_ + pa), ("12", ph + pa)):
-            d = dc.get(sel) or {}
-            cand("DC", sel, prob, d.get("best"), "derived",
-                 d.get("bookmakers_count", 0))
-        dnb = xm.get("draw_no_bet") or {}
-        if ph + pa > 0:
-            cand("DNB", "Home", ph / (ph + pa), dnb.get("best_home"),
-                 "derived", dnb.get("bookmakers_count", 0))
-            cand("DNB", "Away", pa / (ph + pa), dnb.get("best_away"),
-                 "derived", dnb.get("bookmakers_count", 0))
-
-        bt = btts_by_match.get(match) or {}
-        bto = xm.get("btts") or {}
-        cand("BTTS", "Yes", bt.get("btts_yes"), bto.get("best_yes"),
-             "noise", bto.get("bookmakers_count", 0))
-        cand("BTTS", "No", bt.get("btts_no"), bto.get("best_no"),
-             "noise", bto.get("bookmakers_count", 0))
-
-        if not cands:
-            continue
-        lo, hi = band
-        for c in cands:
-            c["in_band"] = lo <= c["edge_pct"] <= hi
-        trusted = [c for c in cands if c["tier"] != "noise"]
-        pool = trusted or cands
-        # in-band first (credible edges), then by closeness to the band from
-        # below (a +1% edge beats a +150% mirage), then raw edge
-        pool.sort(key=lambda c: (
-            not c["in_band"],
-            -c["edge_pct"] if c["in_band"] else abs(c["edge_pct"] - hi),
-        ))
-        picks.append({
-            "match": match,
-            "date": pred.get("date"),
-            "time": pred.get("time"),
-            "league": pred.get("league"),
-            "best": pool[0],
-            "top3": pool[:3],
-            "n_markets_scanned": len(cands),
-        })
-    picks.sort(key=lambda x: (not x["best"]["in_band"],
-                              -x["best"]["edge_pct"] if x["best"]["in_band"]
-                              else abs(x["best"]["edge_pct"])))
-    return picks
 
 
 # =============================================================================
@@ -3547,8 +3190,7 @@ def print_monte_carlo(mc: Dict):
 def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
                   accumulators: List[AccumulatorBet] = None,
                   dry_run: bool = False,
-                  near_misses: List[Dict] = None,
-                  best_picks: List[Dict] = None) -> Path | None:
+                  near_misses: List[Dict] = None) -> Path | None:
     """Save bet slip to JSON for tracking."""
     output = {
         "generated_at": slip.generated_at,
@@ -3569,9 +3211,6 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
         "rejected_bets": [asdict(b) for b in all_value if not b.is_selected],
         # closest post-edge rejections — why "0 bets" is 0 bets
         "near_misses": list(near_misses or []),
-        # advisory best angle per match (all markets, edge-ranked, tiered) —
-        # informational, never journaled
-        "best_picks": list(best_picks or []),
     }
 
     if accumulators:
@@ -3759,8 +3398,7 @@ def save_report(report: Dict):
     slip = report.get("_slip")
     engine = report.get("_engine")
     if slip and engine:
-        save_bet_slip(slip, engine.all_bets, near_misses=engine.top_near_misses(40),
-                      best_picks=getattr(engine, 'best_picks', []))
+        save_bet_slip(slip, engine.all_bets, near_misses=engine.top_near_misses(40))
     else:
         # No slip/engine attached: nothing to journal. The old fallback wrote
         # data/betting/unified_report.json — a legacy file that froze in
@@ -3903,12 +3541,10 @@ Examples:
     slip, all_bets = engine.run()
 
     if not slip.bets:
-        # Still persist the slip: near_misses and the best-pick advisory are
-        # exactly what a 0-bet day needs on disk (dashboard, /picks, digest).
+        # Still persist the slip: the near misses are exactly what a 0-bet
+        # day needs on disk (the dashboard's Bet column, the audit of "0 bets").
         if not cfg.dry_run:
-            save_bet_slip(slip, all_bets,
-                          near_misses=engine.top_near_misses(40),
-                          best_picks=getattr(engine, 'best_picks', []))
+            save_bet_slip(slip, all_bets, near_misses=engine.top_near_misses(40))
         if args.json:
             print(json.dumps({"bets": [], "message": "No value bets found"},
                              indent=2))
@@ -3970,8 +3606,7 @@ Examples:
     # -- Save --
     if not cfg.dry_run:
         save_bet_slip(slip, all_bets, engine.accumulators,
-                      near_misses=engine.top_near_misses(40),
-                      best_picks=getattr(engine, 'best_picks', []))
+                      near_misses=engine.top_near_misses(40))
         n_recorded = record_bets(slip)
         log.info("Recorded %d bets to history tracker", n_recorded)
 

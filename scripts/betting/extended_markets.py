@@ -477,6 +477,27 @@ def compute_win_to_nil(home_xg: float, away_xg: float, probs: dict) -> dict:
     }
 
 
+def compute_btts(home_xg: float, away_xg: float) -> dict:
+    """Both teams to score, from the same score matrix as its neighbours.
+
+    Scored 2026-12-05 on the xG models' out-of-fold numbers (1,274 walk-forward
+    matches): log-loss 0.6976 against 0.6975 for the rate of the seasons before
+    (z +0.01). It is a base-rate grade number and the page labels it so.
+    """
+    mat = score_matrix(home_xg, away_xg)
+    yes = sum(v for (h, a), v in mat.items() if h > 0 and a > 0)
+    total = sum(mat.values())
+    yes = yes / total if total > 0 else 0.0
+
+    def safe_odds(p):
+        return round(1 / p, 2) if p > 0.001 else 99
+
+    return {
+        "yes": {"prob": round(yes, 4), "fair_odds": safe_odds(yes)},
+        "no": {"prob": round(1 - yes, 4), "fair_odds": safe_odds(1 - yes)},
+    }
+
+
 def compute_goal_in_both_halves(home_xg: float, away_xg: float) -> dict:
     """Goal in both halves, highest scoring half, team to score in both halves."""
     fh_total = (home_xg + away_xg) * 0.43
@@ -648,92 +669,6 @@ def compute_second_half_result(home_xg: float, away_xg: float) -> dict:
     }
 
 
-def compute_penalty_probability(home_xg: float, away_xg: float) -> dict:
-    """Penalty in match probability.
-
-    Serie A average: ~0.25 penalties per match. Adjusted by total xG
-    (more attacking play = more box entries = more penalties).
-    """
-    base_pen_rate = 0.25  # Serie A avg penalties per match
-    xg_factor = (home_xg + away_xg) / 2.6  # 2.6 is avg total xG
-    adj_pen_rate = base_pen_rate * max(0.5, min(1.5, xg_factor))
-    p_penalty = 1 - poisson_pmf(0, adj_pen_rate)
-
-    def safe_odds(p):
-        return round(1 / p, 2) if p > 0.001 else 99
-
-    return {
-        "penalty_yes": {"prob": round(p_penalty, 4), "fair_odds": safe_odds(p_penalty)},
-        "penalty_no": {"prob": round(1 - p_penalty, 4), "fair_odds": safe_odds(1 - p_penalty)},
-    }
-
-
-def compute_cards_by_half(expected_cards: float) -> dict:
-    """Cards split by half: 1H gets ~45% of cards, 2H gets ~55%.
-
-    Also computes O/U 1.5 and 2.5 per half.
-    """
-    fh_cards = expected_cards * 0.45
-    sh_cards = expected_cards * 0.55
-
-    def safe_odds(p):
-        return round(1 / p, 2) if p > 0.001 else 99
-
-    return {
-        "first_half": {
-            "expected": round(fh_cards, 2),
-            "over_1_5": {"prob": round(1 - poisson_cdf(1, fh_cards), 4),
-                         "fair_odds": safe_odds(1 - poisson_cdf(1, fh_cards))},
-            "over_2_5": {"prob": round(1 - poisson_cdf(2, fh_cards), 4),
-                         "fair_odds": safe_odds(1 - poisson_cdf(2, fh_cards))},
-        },
-        "second_half": {
-            "expected": round(sh_cards, 2),
-            "over_1_5": {"prob": round(1 - poisson_cdf(1, sh_cards), 4),
-                         "fair_odds": safe_odds(1 - poisson_cdf(1, sh_cards))},
-            "over_2_5": {"prob": round(1 - poisson_cdf(2, sh_cards), 4),
-                         "fair_odds": safe_odds(1 - poisson_cdf(2, sh_cards))},
-        },
-        "more_cards_half": {
-            "first_half": {"prob": round(sum(
-                poisson_pmf(i, fh_cards) * poisson_pmf(j, sh_cards)
-                for i in range(10) for j in range(10) if i > j
-            ), 4)},
-            "second_half": {"prob": round(sum(
-                poisson_pmf(i, fh_cards) * poisson_pmf(j, sh_cards)
-                for i in range(10) for j in range(10) if j > i
-            ), 4)},
-            "equal": {"prob": round(sum(
-                poisson_pmf(i, fh_cards) * poisson_pmf(j, sh_cards)
-                for i in range(10) for j in range(10) if i == j
-            ), 4)},
-        },
-    }
-
-
-def compute_first_card_timing(expected_cards: float) -> dict:
-    """Probability of first card before minute X.
-
-    Models card arrival as a Poisson process: inter-arrival time is
-    exponential with rate = expected_cards / 90 per minute.
-    P(first card before minute t) = 1 - exp(-rate * t).
-    """
-    rate = expected_cards / 90.0  # cards per minute
-
-    def safe_odds(p):
-        return round(1 / p, 2) if p > 0.001 else 99
-
-    result = {}
-    for minute in [15, 20, 25, 30, 45]:
-        p = 1 - math.exp(-rate * minute)
-        result[f"before_{minute}_min"] = {
-            "prob": round(p, 4),
-            "fair_odds": safe_odds(p),
-        }
-
-    return result
-
-
 def compute_european_handicap(home_xg: float, away_xg: float) -> dict:
     """European handicap (integer handicap, 3-way result).
 
@@ -782,55 +717,20 @@ def generate_extended_markets():
     # Create a fake pred_data structure for backward compat
     pred_data = {"predictions": all_predictions}
 
-    # Load cards predictions for red card market
-    cards_data = {}
-    cards_path = DATA_DIR / "upcoming" / "cards_predictions.json"
-    if cards_path.exists():
-        with open(cards_path) as f:
-            cards_raw = json.load(f)
-        cards_list = cards_raw if isinstance(cards_raw, list) else cards_raw.get("predictions", [])
-        for cp in cards_list:
-            cards_data[cp["match"]] = cp
-
-    # Load corners predictions for team corners
-    corners_data = {}
-    corners_path = DATA_DIR / "upcoming" / "corners_predictions.json"
-    if corners_path.exists():
-        with open(corners_path) as f:
-            corners_raw = json.load(f)
-        corners_list = corners_raw if isinstance(corners_raw, list) else corners_raw.get("predictions", [])
-        for cp in corners_list:
-            corners_data[cp["match"]] = cp
-
     predictions = pred_data.get("predictions", [])
     matches = {}
 
     for pred in predictions:
         match = pred.get("match", "")
-        home_xg = pred.get("home_xg", 1.3)
-        away_xg = pred.get("away_xg", 1.0)
+        home_xg = pred.get("home_xg")
+        away_xg = pred.get("away_xg")
+        if not home_xg or not away_xg:
+            # every row below is arithmetic on the xG models' two numbers
+            log.warning("Extended markets: %s has no expected goals, no rows written", match)
+            continue
         probs = pred.get("probabilities", {})
-
-        # Red card market from cards model
-        card_pred = cards_data.get(match, {})
-        expected_reds = card_pred.get("expected_reds", 0.15)
-        p_red_card = 1 - poisson_pmf(0, expected_reds)
-        expected_cards = card_pred.get("expected_cards", 4.5)
-
-        # Team cards split (proportional to team discipline)
         home_team = pred.get("home_team", "")
         away_team = pred.get("away_team", "")
-        total_cards = expected_cards
-        # Home teams get ~52% of cards on average (away slightly less disciplined but ref bias)
-        home_share = 0.48
-        exp_home_cards = total_cards * home_share
-        exp_away_cards = total_cards * (1 - home_share)
-
-        # Team corners from corners model. Walkforward writes None for
-        # per-team values (total-only model) so we coerce to defaults.
-        corner_pred = corners_data.get(match, {})
-        exp_home_corners = corner_pred.get("expected_home_corners") or 5.0
-        exp_away_corners = corner_pred.get("expected_away_corners") or 4.8
 
         def safe_odds(p):
             return round(1 / p, 2) if p > 0.001 else 99
@@ -859,52 +759,7 @@ def generate_extended_markets():
             "team_to_score_first": compute_team_to_score_first(home_xg, away_xg),
             "race_to_goals": compute_race_to_goals(home_xg, away_xg),
             "second_half_result": compute_second_half_result(home_xg, away_xg),
-            "penalty_in_match": compute_penalty_probability(home_xg, away_xg),
-            # Red card market
-            "red_card": {
-                "yes": {"prob": round(p_red_card, 4), "fair_odds": safe_odds(p_red_card)},
-                "no": {"prob": round(1 - p_red_card, 4), "fair_odds": safe_odds(1 - p_red_card)},
-            },
-            # Team cards
-            "team_cards": {
-                "home_expected": round(exp_home_cards, 2),
-                "away_expected": round(exp_away_cards, 2),
-                "home_over_1_5": {"prob": round(1 - poisson_cdf(1, exp_home_cards), 4),
-                                  "fair_odds": safe_odds(1 - poisson_cdf(1, exp_home_cards))},
-                "home_over_2_5": {"prob": round(1 - poisson_cdf(2, exp_home_cards), 4),
-                                  "fair_odds": safe_odds(1 - poisson_cdf(2, exp_home_cards))},
-                "away_over_1_5": {"prob": round(1 - poisson_cdf(1, exp_away_cards), 4),
-                                  "fair_odds": safe_odds(1 - poisson_cdf(1, exp_away_cards))},
-                "away_over_2_5": {"prob": round(1 - poisson_cdf(2, exp_away_cards), 4),
-                                  "fair_odds": safe_odds(1 - poisson_cdf(2, exp_away_cards))},
-                "home_more_cards": {"prob": round(sum(
-                    poisson_pmf(i, exp_home_cards) * poisson_pmf(j, exp_away_cards)
-                    for i in range(10) for j in range(10) if i > j
-                ), 4)},
-            },
-            # Team corners
-            "team_corners": {
-                "home_expected": round(exp_home_corners, 2),
-                "away_expected": round(exp_away_corners, 2),
-                "home_over_4_5": {"prob": round(1 - poisson_cdf(4, exp_home_corners), 4),
-                                  "fair_odds": safe_odds(1 - poisson_cdf(4, exp_home_corners))},
-                "home_over_5_5": {"prob": round(1 - poisson_cdf(5, exp_home_corners), 4),
-                                  "fair_odds": safe_odds(1 - poisson_cdf(5, exp_home_corners))},
-                "away_over_4_5": {"prob": round(1 - poisson_cdf(4, exp_away_corners), 4),
-                                  "fair_odds": safe_odds(1 - poisson_cdf(4, exp_away_corners))},
-                "away_over_5_5": {"prob": round(1 - poisson_cdf(5, exp_away_corners), 4),
-                                  "fair_odds": safe_odds(1 - poisson_cdf(5, exp_away_corners))},
-                "corner_handicap": round(exp_home_corners - exp_away_corners, 2),
-                "home_more_corners": {"prob": round(sum(
-                    poisson_pmf(i, exp_home_corners) * poisson_pmf(j, exp_away_corners)
-                    for i in range(15) for j in range(15) if i > j
-                ), 4)},
-            },
-            # Booking points ranges
-            "booking_points": _compute_booking_points_ranges(expected_cards),
-            # NEW Tier 2 additions
-            "cards_by_half": compute_cards_by_half(expected_cards),
-            "first_card_timing": compute_first_card_timing(expected_cards),
+            "btts": compute_btts(home_xg, away_xg),
             "european_handicap": compute_european_handicap(home_xg, away_xg),
         }
 
@@ -915,9 +770,7 @@ def generate_extended_markets():
             "double_chance", "team_totals", "first_half", "exact_score",
             "multi_goal", "htft", "win_to_nil", "goal_both_halves",
             "odd_even", "winning_margin", "team_to_score_first",
-            "race_to_goals", "second_half_result", "penalty_in_match",
-            "red_card", "team_cards", "team_corners", "booking_points",
-            "cards_by_half", "first_card_timing", "european_handicap",
+            "race_to_goals", "second_half_result", "btts", "european_handicap",
         ],
         "matches": matches,
     }
@@ -928,33 +781,6 @@ def generate_extended_markets():
     log.info("Extended markets generated for %d matches (%d market types) -> %s",
              len(matches), len(output['markets_available']), out_path)
     return output
-
-
-def _compute_booking_points_ranges(expected_cards: float) -> dict:
-    """Booking points ranges (10 per yellow, 25 per red).
-
-    Approximate: expected_bp ~ expected_cards * 10.4 (avg 10 per yellow, 25 per red).
-    """
-    avg_bp_per_card = 10.4  # weighted by yellow/red ratio
-    expected_bp = expected_cards * avg_bp_per_card
-
-    def safe_odds(p):
-        return round(1 / p, 2) if p > 0.001 else 99
-
-    # Use normal distribution approximation for booking points
-    # Std dev ~ 12 BP per match
-    bp_std = 12.0
-    ranges = {}
-    for line in [20.5, 30.5, 40.5, 50.5, 60.5]:
-        # P(BP > line) using Poisson approximation on cards then scaling
-        # Simpler: use cards Poisson scaled by avg_bp_per_card
-        k_cards = line / avg_bp_per_card
-        p_over = 1 - poisson_cdf(int(k_cards), expected_cards)
-        ranges[f"over_{line}"] = {"prob": round(p_over, 4), "fair_odds": safe_odds(p_over)}
-        ranges[f"under_{line}"] = {"prob": round(1 - p_over, 4), "fair_odds": safe_odds(1 - p_over)}
-
-    ranges["expected"] = round(expected_bp, 1)
-    return ranges
 
 
 def compute_somma_goal(home_xg: float, away_xg: float) -> list:

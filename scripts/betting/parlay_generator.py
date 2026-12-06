@@ -721,26 +721,6 @@ def load_all_value_legs():
                 "source": "unified",
             })
 
-    # --- Over/Under value bets ---
-    ou = load_json_safe(UPCOMING_DIR / "over_under_bets.json")
-    for bet in ou.get("recommended", []) + ou.get("consider", []):
-        prob = bet.get("our_probability", 0) or 0
-        odds = bet.get("odds", 0) or 0
-        val = bet.get("value_pct", 0) or 0
-        if prob > 0 and odds > 1 and val >= MIN_LEG_VALUE_PCT:
-            legs.append({
-                "match": bet.get("match", ""),
-                "date": bet.get("date", ""),
-                "market": "totals",
-                "selection": bet.get("bet", ""),
-                "odds": round(odds, 2),
-                "probability": round(prob, 4),
-                "value_pct": round(val, 1),
-                "confidence": bet.get("confidence", "MEDIUM"),
-                "factors": bet.get("factors", []),
-                "source": "over_under",
-            })
-
     # --- Over/Under from goal_predictions (raw probabilities) ---
     # Use real bookmaker odds from extra_odds when available (especially for Over 0.5/1.5
     # which are excellent high-probability parlay legs).
@@ -757,7 +737,6 @@ def load_all_value_legs():
                 bk_odds = bk_data.get("best_over", 0)
                 use_odds = bk_odds if bk_odds > 1 else fair_odds
                 val = ((prob * use_odds) - 1) * 100 if use_odds > 1 else 0
-                # Only add if not already present from over_under_bets
                 already_has = any(
                     l["match"] == mk and l["market"] == "totals" and line_label in l["selection"]
                     for l in legs
@@ -771,113 +750,14 @@ def load_all_value_legs():
                         "odds": round(use_odds, 2),
                         "probability": round(prob, 4),
                         "value_pct": round(val, 1),
-                        "confidence": gp.get("confidence", "MEDIUM"),
-                        "factors": gp.get("factors", []),
+                        "confidence": "MEDIUM",
+                        "factors": [],
                         "source": "goal_predictions" + ("_live_odds" if bk_odds > 1 else ""),
                     })
 
-    # --- Handicap value bets ---
-    hc = load_json_safe(UPCOMING_DIR / "handicap_bets.json")
-    for bet in hc.get("recommended", []) + hc.get("consider", []):
-        prob = bet.get("our_probability", 0) or 0
-        odds = bet.get("odds", 0) or 0
-        val = bet.get("value_pct", 0) or 0
-        if prob > 0 and odds > 1 and val >= MIN_LEG_VALUE_PCT:
-            legs.append({
-                "match": bet.get("match", ""),
-                "date": bet.get("date", ""),
-                "market": "spreads",
-                "selection": bet.get("bet", ""),
-                "odds": round(odds, 2),
-                "probability": round(prob, 4),
-                "value_pct": round(val, 1),
-                "confidence": bet.get("confidence", "MEDIUM"),
-                "factors": bet.get("factors", []),
-                "source": "handicap",
-            })
-
-    # --- Handicap from margin_predictions (raw probs, all 7 lines) ---
-    margin_raw = load_json_safe(UPCOMING_DIR / "margin_predictions.json")
-    for pred_entry in margin_raw.get("predictions", []):
-        mk = pred_entry.get("match", "")
-        hc_probs = pred_entry.get("handicap_probs", {})
-        for line, sides in hc_probs.items():
-            if not isinstance(sides, dict):
-                continue
-            for side in ["home", "away"]:
-                prob = sides.get(side, 0)
-                if prob > 0.50:
-                    fair_odds = round(1.0 / prob, 2)
-                    sel = f"{side.upper()} {line}"
-                    already = any(
-                        l["match"] == mk and l["market"] == "spreads" and l["selection"] == sel
-                        for l in legs
-                    )
-                    if not already and fair_odds > 1:
-                        legs.append({
-                            "match": mk,
-                            "date": pred_entry.get("date", ""),
-                            "market": "spreads",
-                            "selection": sel,
-                            "odds": fair_odds,
-                            "probability": round(prob, 4),
-                            "value_pct": 0,
-                            "confidence": pred_entry.get("confidence", "MEDIUM"),
-                            "factors": pred_entry.get("factors", []),
-                            "source": "margin_predictions",
-                        })
-
-    # --- BTTS & Corners value bets ---
-    bc = load_json_safe(UPCOMING_DIR / "btts_corners_bets.json")
-    for bet in bc.get("recommended", []) + bc.get("consider", []):
-        prob = bet.get("our_probability", 0) or 0
-        val = bet.get("value_pct", 0) or 0
-        mkt = bet.get("market", "btts")
-        odds = bet.get("odds", 0) or 0
-        fair_odds = bet.get("fair_odds", 0) or 0
-        if odds <= 1 and fair_odds > 1:
-            odds = fair_odds
-        if prob > 0 and odds > 1 and val >= MIN_LEG_VALUE_PCT:
-            legs.append({
-                "match": bet.get("match", ""),
-                "date": bet.get("date", ""),
-                "market": mkt,
-                "selection": bet.get("bet", ""),
-                "odds": round(odds, 2),
-                "probability": round(prob, 4),
-                "value_pct": round(val, 1),
-                "confidence": bet.get("confidence", "MEDIUM"),
-                "factors": bet.get("factors", []),
-                "source": "btts_corners",
-            })
-
-    # --- BTTS: DISABLED 2026-05-06 ---
-    #
-    # btts_predictions.json is written by ml_market_predictions.py which
-    # falls back to constants (btts_yes=0.5148 every match) because
-    # data/models/markets/*.cbm were deleted in the 2026-04-27 cleanup.
-    # With prob > 0.50 always true, this block generated a "BTTS YES" leg
-    # for every match using the constant as both probability and edge basis.
-    # Re-enable only after walkforward BTTS is wired and backtested with
-    # skill_score > 0.02. See CLAUDE.md.
-
-    # --- Corners + Cards: DISABLED 2026-05-06 ---
-    #
-    # Held-out 2024-25 backtest on the walkforward corners + cards models
-    # (380 SA matches, all 6 lines: 8.5/9.5/10.5 corners, 3.5/4.5/5.5 cards)
-    # showed skill score ≤ 0 across the board — predictions don't beat
-    # "always predict the base rate." Brier ~ 0.249 vs baseline 0.246-0.249,
-    # AUC 0.51-0.60. Cards models also systematically over-predict "Over"
-    # by 11-14pp (calibration_gap > 0.09 post-isotonic).
-    #
-    # The separate cards_model.py writer that produces cards_bets.json
-    # has NOT been backtested. Until it is, we don't insert its bets
-    # into parlays either — same standard for both.
-    #
-    # Re-enabling requires: (a) a held-out backtest with skill > 0 and
-    # ECE < 0.05, AND (b) real bookmaker odds for the lines being bet
-    # (currently we only have h2h/totals/spreads odds, not corners/cards).
-    # See CLAUDE.md "Match Intelligence shows corners/cards" symptom block.
+    # Handicap, cards, BTTS & corners legs came from four typed side models
+    # (their own "recommended" lists and fair-odds probabilities); deleted
+    # 2026-12-05 with the models. A leg is a row some model prices.
 
     # --- Extended markets (double chance, team totals, first half, multi-goal) ---
     # Now enhanced with real bookmaker odds from per-event endpoint
@@ -1006,19 +886,9 @@ def load_all_value_legs():
                 continue  # Skip non-standard lines (2.0, 2.75, etc.)
             # Map line to our model probability (try pre-computed first)
             line_key = f"over_{str(line_val).replace('.', '_')}"
-            our_prob = gp.get(line_key, 0) if gp else 0
-            # If no pre-computed prob, compute from Poisson using ensemble xG
-            if our_prob <= 0 and pred:
-                h_xg = pred.get("home_xg", 0)
-                a_xg = pred.get("away_xg", 0)
-                if h_xg > 0 and a_xg > 0:
-                    total_xg = h_xg + a_xg
-                    our_prob = 1.0 - sum(
-                        poisson.pmf(g, total_xg) for g in range(int(line_val) + 1)
-                    ) if line_val == int(line_val) else 1.0 - sum(
-                        poisson.pmf(g, total_xg) for g in range(math.ceil(line_val))
-                    )
-                    our_prob = max(0, min(1, our_prob))
+            # No goal row (no promoted O/U model behind the ladder) = no leg:
+            # the xG models' sum is not a model of the total.
+            our_prob = (gp.get(line_key) or 0) if gp else 0
             bk_over = odds_info.get("best_over", 0)
             bk_under = odds_info.get("best_under", 0)
             # Over side
@@ -1036,8 +906,8 @@ def load_all_value_legs():
                         "odds": round(bk_over, 2),
                         "probability": round(our_prob, 4),
                         "value_pct": round(val, 1),
-                        "confidence": gp.get("confidence", "MEDIUM"),
-                        "factors": gp.get("factors", []),
+                        "confidence": "MEDIUM",
+                        "factors": [],
                         "source": "alt_totals_live_odds",
                     })
             # Under side
@@ -1056,8 +926,8 @@ def load_all_value_legs():
                         "odds": round(bk_under, 2),
                         "probability": round(under_prob, 4),
                         "value_pct": round(val, 1),
-                        "confidence": gp.get("confidence", "MEDIUM"),
-                        "factors": gp.get("factors", []),
+                        "confidence": "MEDIUM",
+                        "factors": [],
                         "source": "alt_totals_live_odds",
                     })
 
@@ -1216,7 +1086,7 @@ def load_all_value_legs():
 
             # Check if this market category is enabled in market_rules
             rule = cfg.market_rules.get(rule_key, {})
-            is_enabled = rule.get("enabled", True)
+            is_enabled = rule.get("enabled", False)  # no rule = off, as in the bet builder
             is_parlay_only = raw_mkt.upper() in _parlay_only
 
             if is_enabled or is_parlay_only:

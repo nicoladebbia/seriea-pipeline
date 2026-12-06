@@ -146,7 +146,7 @@ def _split_row(split: dict | None, halves_gate: dict, key: str, role: str | None
 
 
 def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | None,
-                        ext: dict | None, btts: dict | None, engine_bet: dict | None,
+                        ext: dict | None, engine_bet: dict | None,
                         players: dict | None, kickoff_utc: str | None = None,
                         league: str | None = None, sim: list[dict[str, Any]] | None = None,
                         halves_gate: dict | None = None, floors_gate: dict | None = None) -> dict[str, Any]:
@@ -159,7 +159,6 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
     pred = pred or {}
     goal_pred = goal_pred or {}
     ext = ext or {}
-    btts = btts or {}
     rows: list[dict[str, Any]] = []
     excluded: list[dict[str, str]] = []
     missing: list[str] = []
@@ -214,9 +213,11 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
     for sel, key in (("Casa vince senza subire", "home_win_to_nil"), ("Ospite vince senza subire", "away_win_to_nil"),
                      ("Casa porta inviolata", "home_clean_sheet"), ("Ospite porta inviolata", "away_clean_sheet")):
         add(_row("Casa/ospite", "Vince a zero / Porta inviolata", sel, (wtn.get(key) or {}).get("prob"), TIER_B, "poisson"))
-    if btts.get("btts_yes") is not None:
-        add(_row("Goal", "Goal", "Sì", btts.get("btts_yes"), TIER_B, "btts_model"))
-        add(_row("Goal", "Goal", "No", btts.get("btts_no", 1 - float(btts["btts_yes"])), TIER_B, "btts_model"))
+    # Both teams to score: the same score matrix as the rows around it (it was a
+    # typed table of club scoring rates; scored at the base rate, hence tier B).
+    bt = ext.get("btts") or {}
+    for sel, key in (("Sì", "yes"), ("No", "no")):
+        add(_row("Goal", "Goal", sel, (bt.get(key) or {}).get("prob"), TIER_B, "poisson"))
     gbh = ext.get("goal_both_halves") or {}
     for sel, key in (("Sì", "goal_both_halves_yes"), ("No", "goal_both_halves_no")):
         add(_row("Goal", "Gol in entrambi i tempi", sel, (gbh.get(key) or {}).get("prob"), TIER_B, "poisson"))
@@ -237,34 +238,14 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
     for c in ext.get("htft") or []:
         add(_row("Tempi", "Primo tempo / Finale", c.get("combo", "?"), c.get("prob"), TIER_B, "poisson"))
 
-    # ---- Sanzioni (cards: skill ≤ 0 measured 2026-05-06 → tier B, base-rate grade) --
-    tc = ext.get("team_cards") or {}
-    for side, label in (("home", "Casa"), ("away", "Ospite")):
-        for k, v in tc.items():
-            if k.startswith(f"{side}_over_"):
-                add(_row("Sanzioni", f"Cartellini {label}", "Over " + k.split("_over_")[1].replace("_", "."),
-                         _p(v), TIER_B, "cards_poisson"))
-    for k, v in (ext.get("booking_points") or {}).items():
-        add(_row("Sanzioni", "Punti cartellini", k.replace("_", " ").capitalize(), _p(v), TIER_B, "cards_poisson"))
-    cbh = ext.get("cards_by_half") or {}
-    for half, label in (("first_half", "1° tempo"), ("second_half", "2° tempo")):
-        for k, v in (cbh.get(half) or {}).items():
-            if k.startswith("over_"):
-                add(_row("Sanzioni", f"Cartellini {label}", "Over " + k[5:].replace("_", "."), _p(v), TIER_B, "cards_poisson"))
-
-    # ---- Corner: constant in the artifact → excluded, never served -----------
-    tcorn = ext.get("team_corners") or {}
-    if tcorn:
-        excluded.append({"bet_type": "Corner", "selection": "tutti",
-                         "reason": f"extended_markets.json serves a per-match CONSTANT (home {tcorn.get('home_expected')}, away {tcorn.get('away_expected')} on every row); corners model skill ≤ 0 (2026-05-06)"})
-
-    # ---- Speciali match (tier C: base rate) ------------------------------------
-    rc = ext.get("red_card") or {}
-    for sel, key in (("Sì", "yes"), ("No", "no")):
-        add(_row("Speciali match", "Espulsione", sel, (rc.get(key) or {}).get("prob"), TIER_C, "base_rate"))
-    pen = ext.get("penalty_in_match") or {}
-    for sel, key in (("Sì", "penalty_yes"), ("No", "penalty_no")):
-        add(_row("Speciali match", "Rigore", sel, (pen.get(key) or {}).get("prob"), TIER_C, "base_rate"))
+    # ---- Sanzioni and corners: no model, no row --------------------------------
+    # Cards and corners had typed tables behind them (referee "strictness", club
+    # discipline, a per-match corner constant); the trained models scored at or
+    # under the base rate (2026-05-06). Red card and penalty are the simulator's
+    # measured rare-event rows (group "Speciali match"), nothing else.
+    for bet_type in ("Cartellini", "Corner"):
+        excluded.append({"bet_type": bet_type, "selection": "tutti",
+                         "reason": "no model: the trained one scored at or under the base rate (2026-05-06)"})
 
     # ---- Giocatori (floor engine; tier from its backtest, see _player_tier) ------
     player_rows: list[dict[str, Any]] = []
@@ -344,8 +325,6 @@ def assemble_market_inputs(match_key: str, *, pred: dict, load_json, league: str
     league = league or pred.get("league", "serie_a")
     goal = next((g for g in _rows(load_json(UPCOMING_DIR / "goal_predictions.json", []))
                  if g.get("match") == match_key), None)
-    btts = next((b for b in _rows(load_json(UPCOMING_DIR / "btts_predictions.json", []))
-                 if b.get("match") == match_key), None)
     ext_raw = load_json(UPCOMING_DIR / "extended_markets.json", {})
     ext = (ext_raw.get("matches", {}) if isinstance(ext_raw, dict) else {}).get(match_key)
     odds_file = "odds_full.json" if league == "serie_a" else f"odds_full_{league}.json"
@@ -372,6 +351,6 @@ def assemble_market_inputs(match_key: str, *, pred: dict, load_json, league: str
     floors_dir = Path(DATA_DIR) / "models" / "player_floors"
     halves_gate = (load_json(floors_dir / "halves_backtest.json", {}) or {}).get("gate") or {}
     floors_gate = (load_json(floors_dir / "backtest.json", {}) or {}).get("gate") or {}
-    return {"pred": pred, "goal_pred": goal, "ext": ext, "btts": btts, "players": players, "sim": sim_rows,
+    return {"pred": pred, "goal_pred": goal, "ext": ext, "players": players, "sim": sim_rows,
             "halves_gate": halves_gate, "floors_gate": floors_gate,
             "kickoff_utc": odds.get("commence_time"), "league": league}

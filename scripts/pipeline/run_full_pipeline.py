@@ -1674,7 +1674,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
 
     start_time = time.time()
 
-    total_steps = 6 if snapshot_only else 33
+    total_steps = 6 if snapshot_only else 31
     mode_label = "Snapshot-only" if snapshot_only else ("Quick (cached)" if quick else "Full (fresh data)")
 
     banner(f"FULL BETTING PIPELINE - {total_steps} STEPS")
@@ -2140,9 +2140,9 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             log.warning(f"EPL supplementary data error: {e}")
 
     # =========================================================================
-    # Step 19: Over/Under model
+    # Step 19: the goal rows (goal_predictions.json: the file the O/U gate prices)
     # =========================================================================
-    step(19, total_steps, "Running Over/Under Model")
+    step(19, total_steps, "Writing the goal rows")
     try:
         from scripts.models.over_under_model import (
             generate_over_under_predictions,
@@ -2153,92 +2153,20 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         # ML O/U probabilities from the ensemble predictions (step 11) — same
         # extractor weekly_retrain uses to refresh this file after a promotion
         ml_ou_probs = ml_probs_from_predictions(predictions)
-        if ml_ou_probs:
-            print(f"  ML O/U probs available for {len(ml_ou_probs)} matches")
-
-        goal_preds, ou_bets = generate_over_under_predictions(ml_ou_probs=ml_ou_probs)
-        save_over_under_predictions(goal_preds, ou_bets)
-        recommended_ou = [b for b in ou_bets if b.recommendation == "BET"]
-        print(f"  Generated {len(goal_preds)} goal predictions")
-        print(f"  Found {len(recommended_ou)} recommended O/U bets")
+        goal_preds = generate_over_under_predictions(ml_ou_probs=ml_ou_probs)
+        save_over_under_predictions(goal_preds)
+        print(f"  {len(goal_preds)} goal rows, {len(ml_ou_probs)} with an O/U model behind them")
     except Exception as e:
-        print(f"  O/U model warning: {e}")
-        log.warning(f"O/U model error: {e}")
+        print(f"  Goal rows warning: {e}")
+        log.warning(f"Goal rows error: {e}")
 
-    # =========================================================================
-    # Step 20: Handicap model
-    # =========================================================================
-    step(20, total_steps, "Running Handicap Model")
-    try:
-        from scripts.models.handicap_model import generate_handicap_predictions, save_handicap_predictions
-
-        margin_preds, hc_bets = generate_handicap_predictions()
-        save_handicap_predictions(margin_preds, hc_bets)
-        recommended_hc = [b for b in hc_bets if b.recommendation == "BET"]
-        print(f"  Generated {len(margin_preds)} margin predictions")
-        print(f"  Found {len(recommended_hc)} recommended handicap bets")
-    except Exception as e:
-        print(f"  Handicap model warning: {e}")
-        log.warning(f"Handicap model error: {e}")
-
-    # =========================================================================
-    # Step 21: Cards model
-    # =========================================================================
-    step(21, total_steps, "Running Cards Model")
-    try:
-        from scripts.models.cards_model import generate_cards_predictions, save_cards_predictions
-
-        cards_preds, cards_bets = generate_cards_predictions()
-        save_cards_predictions(cards_preds, cards_bets)
-        recommended_cards = [b for b in cards_bets if b.recommendation == "BET"]
-        print(f"  Generated {len(cards_preds)} cards predictions")
-        print(f"  Found {len(recommended_cards)} recommended cards bets")
-    except Exception as e:
-        print(f"  Cards model warning: {e}")
-        log.warning(f"Cards model error: {e}")
-
-    # =========================================================================
-    # Step 22: BTTS & Corners model
-    # =========================================================================
-    step(22, total_steps, "Running BTTS & Corners Model")
-    try:
-        from scripts.models.btts_corners_model import generate_all_predictions, save_predictions
-
-        btts_preds, corners_preds, bc_bets = generate_all_predictions()
-        save_predictions(btts_preds, corners_preds, bc_bets)
-        recommended_bc = [b for b in bc_bets if b.recommendation == "BET"]
-        print(f"  Generated {len(btts_preds)} BTTS, {len(corners_preds)} corners predictions")
-        print(f"  Found {len(recommended_bc)} recommended BTTS/corners bets")
-    except Exception as e:
-        print(f"  BTTS/Corners model warning: {e}")
-        log.warning(f"BTTS/Corners model error: {e}")
-
-    # =========================================================================
-    # Step 22b: ML Market Predictions (CatBoost) was REMOVED 2026-05-31.
-    # ml_market_predictions.generate_ml_predictions() loaded a nonexistent
-    # `prod_1x2.cbm`, silently fell back to a 1X2 blend that was 55% raw
-    # Pinnacle market odds + 45% constant-xG (1.4/1.15) Poisson — contaminating
-    # its output with the very odds this project excludes as inputs.
-    #   - ml_predictions.json: its sole writer was this step, and NOTHING reads
-    #     it downstream (verified) — now an unwritten, unread file. Safe.
-    #   - cards/corners/btts_predictions.json: this step only MERGED ML rows
-    #     into them ("%d ML + %d preserved"). Their real writers survive — Step
-    #     22a save_predictions (btts_corners_model.py) + cards_model.py — so
-    #     readers (web/advisor, generate_unified_report, …) still get those
-    #     files, minus the odds-contaminated ML overlay. That removal is the goal.
-    # scripts/models/ml_market_predictions.py + comprehensive_markets.py are kept
-    # on disk for reference; re-wire only after a real prod_1x2.cbm exists and
-    # passes a held-out backtest (skill_score > 0.02). See CLAUDE.md.
-    # =========================================================================
-
-    # =========================================================================
-    # Step 22b-2 (Walkforward overlay for SA corners + cards) was REMOVED
-    # 2026-05-06 after held-out 2024-25 backtest showed those models had
-    # skill score ≤ 0. See CLAUDE.md "Match Intelligence shows corners/cards"
-    # symptom block. The walkforward script (predict_walkforward_markets.py)
-    # is kept on disk for future re-enablement once models actually beat
-    # base rate on a held-out fold.
-    # =========================================================================
+    # Steps 20-22 (handicap, cards, BTTS & corners "models", the CatBoost
+    # "market predictions" and the walk-forward corners / cards overlay) were
+    # deleted on 2026-12-05 with the second O/U recommender that lived in step
+    # 19: typed team tables and factor lists, each writing its own list of
+    # "recommended" bets beside the engine's. Corners and cards had measured
+    # skill <= 0 on a held-out season, both teams to score z +0.01 against the
+    # base rate. The step numbers that are left keep their old labels.
 
     # =========================================================================
     # Step 22d: Player Prop Odds & Value Scanner
@@ -2433,21 +2361,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         log.warning(f"AI reasoning error: {e}")
 
     # =========================================================================
-    # Step 27: Apply Italian Market Standards
-    # =========================================================================
-    step(27, total_steps, "Applying Italian Market Standards")
-    try:
-        from scripts.betting.italian_market_standards import apply_all_italian_standards
-
-        results = apply_all_italian_standards()
-        total_converted = sum(r.get("filtered_bets", 0) for r in results.values())
-        print(f"  Applied Italian standards to {len(results)} files")
-        print(f"  {total_converted} bets formatted for SISAL/Italian markets")
-    except Exception as e:
-        print(f"  Italian standards warning: {e}")
-        log.warning(f"Italian standards error: {e}")
-
-    # =========================================================================
     # Step 28: Fetch Results, Auto-Settle & CLV Tracking
     # =========================================================================
     step(28, total_steps, "Fetching Results, Auto-Settling & CLV Tracking")
@@ -2595,24 +2508,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             log.warning(f"Model challenger error: {e}")
 
     # =========================================================================
-    # Step 32: Generate Unified Report
-    # =========================================================================
-    step(32, total_steps, "Unified Report (consolidate all match intelligence)")
-    try:
-        from scripts.prediction.generate_unified_report import generate_unified_report
-        ur = generate_unified_report()
-        match_count = len(ur.get("matches", {}))
-        print(f"  Consolidated {match_count} matches into unified_report.json")
-        avg_sources = sum(
-            m.get("_data_sources", 0)
-            for m in ur.get("matches", {}).values()
-        ) / max(match_count, 1)
-        print(f"  Average data sources per match: {avg_sources:.1f}")
-    except Exception as e:
-        print(f"  Unified report warning: {e}")
-        log.warning(f"Unified report error: {e}")
-
-    # =========================================================================
     # Final Summary
     # =========================================================================
     elapsed = time.time() - start_time
@@ -2672,18 +2567,9 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         "data/upcoming/market_intelligence.json",
         "data/upcoming/predictions.json",
         "data/upcoming/goal_predictions.json",
-        "data/upcoming/margin_predictions.json",
-        "data/upcoming/cards_predictions.json",
-        "data/upcoming/btts_predictions.json",
-        "data/upcoming/corners_predictions.json",
-        "data/upcoming/over_under_bets.json",
-        "data/upcoming/handicap_bets.json",
-        "data/upcoming/cards_bets.json",
-        "data/upcoming/btts_corners_bets.json",
         "data/upcoming/standings.json",
         "data/upcoming/h2h_upcoming.json",
         "data/upcoming/extended_markets.json",
-        "data/upcoming/unified_report.json",
         "data/upcoming/results.json",
         "data/betting/betting_slip.json",
         "data/upcoming/unified_bet_slip.json",

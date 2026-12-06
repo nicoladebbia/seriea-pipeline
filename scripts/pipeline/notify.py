@@ -2057,6 +2057,61 @@ def _chain_armed_check() -> list:
     return checks
 
 
+PICKS_MAX_AGE_H = 48
+
+
+def pick_headlines(doc, day: str, limit: int = 6, now: datetime | None = None) -> list[str]:
+    """The digest's "best angles" lines for ``day``: the pick engine's headline
+    of each match (picks.json: a VALUE or a LEAN whose edge is inside the band),
+    in the engine's own order. Empty for a file older than PICKS_MAX_AGE_H or
+    one nobody can date: a pick is a price, and an old price is not an angle.
+
+    Until 2026-12-05 these lines came from a second ranking inside the betting
+    engine (best edge against the best price on offer over every line of the
+    goal ladder, each called "validated"); the pick engine reads the measured
+    tier of every row and is the one /picks shows.
+    """
+    if not isinstance(doc, dict):
+        return []
+    try:
+        gen = datetime.fromisoformat(str(doc.get("generated_at") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return []
+    if gen.tzinfo is None:
+        gen = gen.replace(tzinfo=UTC)
+    at = now or datetime.now(UTC)
+    if (at - gen).total_seconds() > PICKS_MAX_AGE_H * 3600:
+        return []
+    from scripts.betting.betting_unified import price_is_takeable
+
+    rows = []
+    for pk in doc.get("picks") or []:
+        best = pk.get("pick") if isinstance(pk, dict) else None
+        if not isinstance(best, dict) or not str(pk.get("date") or "").startswith(day):
+            continue
+        # A VALUE pick is the betting engine's own selection: its band was the
+        # engine's to check and the row carries no ``in_band`` (the first
+        # version asked every pick for it and so dropped exactly the real bets).
+        if pk.get("label") != "VALUE" and not (pk.get("label") == "LEAN" and best.get("in_band")):
+            continue
+        who = f"{best['player']} " if best.get("player") else ""
+        edge = best.get("edge_pct")
+        tail = f" (edge {edge:+.1f}%)" if isinstance(edge, int | float) else ""
+        money = "" if pk.get("label") == "VALUE" else " · paper"
+        if money and not price_is_takeable(str(best.get("priced_at") or ""), at, str(best.get("price_source") or ""))[0]:
+            # a sample published a day ago, or a price nobody dated (the gate's
+            # own rule, the one the /picks card asks at every render)
+            money += ", indicative price"
+        rows.append(
+            f"    • {_html_escape(str(pk.get('match')))}: {_html_escape(who)}"
+            f"{_html_escape(str(best.get('bet_type')))} {_html_escape(str(best.get('selection')))}"
+            f" @ {best.get('odds')}{tail}{money}"
+        )
+    if not rows:
+        return []
+    return ["  <b>\U0001f3af Best angles</b> (/picks for all):", *rows[:limit]]
+
+
 def notify_daily_digest() -> dict:
     """Generate and send end-of-day betting summary.
 
@@ -2460,23 +2515,10 @@ def notify_daily_digest() -> dict:
         # tomorrow's candidates don't exist until tomorrow's morning run.
         tg.raw("  <i>Candidates generate tomorrow morning; selections arrive "
                "on the T-30 ticket.</i>")
-        # Best angle per tomorrow match — the edge-ranked advisory the slip
-        # carries (in-band only; real money still commits at T-30, edge-gated).
-        try:
-            _bp = (slip.get("best_picks") or []) if isinstance(slip, dict) else []
-            _bp_tmrw = [pk for pk in _bp
-                        if (pk.get("date") or "").startswith(tomorrow_str)
-                        and (pk.get("best") or {}).get("in_band")]
-            if _bp_tmrw and not slip_is_stale:
-                tg.raw("  <b>\U0001f3af Best angles</b> (advisory — /picks for all):")
-                for pk in _bp_tmrw[:6]:
-                    b = pk["best"]
-                    tg.raw(f"    • {_html_escape(str(pk.get('match')))}: "
-                           f"{_html_escape(str(b.get('market')))} "
-                           f"{_html_escape(str(b.get('selection')))} @ {b.get('odds')} "
-                           f"(edge {b.get('edge_pct', 0):+.1f}%)")
-        except Exception as e:
-            log.debug("Digest best-picks section failed: %s", e)
+        # Best angle per tomorrow match: the pick engine's own headline
+        # (picks.json, in band only). Paper; real money commits at T-30.
+        for line in pick_headlines(_load_json(DATA_DIR / "upcoming" / "picks.json"), tomorrow_str):
+            tg.raw(line)
     elif next_bet_date:
         tg.raw(f"\n\U0001f4c5 <b>Next card:</b> {_html_escape(next_bet_date)}")
     else:
