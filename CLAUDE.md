@@ -136,76 +136,29 @@ So "how is the model performing right now?" is answered in this order:
    (2026-06-04) — do not re-run accuracy hunts.
 4. If you see a markdown file claiming a number, the doc is wrong — fix or delete it.
 
-## Dashboard match table — column rules (settled 2026-09-04)
+## Dashboard (redesign 2026-12-07)
 
-The `/` match table (`web/templates/dashboard.html`, fed by `/api/dashboard`) is a
-**betting surface for the market that is actually bet** — O/U Over 1.5 / 2.5. It is NOT a
-1X2 display. Until 2026-09-04 every one of its ten columns (PRED, H-D-A, xG, EDGE, CONF,
-FLAGS) described the display-only 1X2 ensemble, EDGE was 1X2 model-minus-market on the
-pick, and the footer counted "+3% model edge" for a market switched off since April.
-Nothing on the row drove a bet.
+Today `/`, Money `/money`, League `/league` (`/league/<club>`, `/league/<club>/<player>`), Fanta `/fanta`, System
+`/system`, match page `/match/<slug>`, all on one shell (`web/templates/shell.html`, `notturna.css`, `notturna.js`).
+Design and page contracts: `docs/redesign/foundation.md` (tokens, `N.*` helpers, one page = one question) and
+`docs/redesign/architecture.md` (routes, payloads, old-URL map). `⌘K` is the only chat (`N.ask` streams `/api/chat`;
+no floating bubble). Every pre-redesign URL is a 301 (`web/redirects.py`, `tests/test_redirects.py`); the old match
+table, `/betting`, `/analytics`, `/projections` and their templates are deleted: put a number on the page that owns it.
 
-**The row is five columns, ranked by how often a value in it flips a decision:**
-
-| # | Column | What it is | Source |
-|---|---|---|---|
-| 1 | **Bet** | The gate's verdict: `selected` > `candidate` > `near_miss` > `none` / `no_edge` / `gated` / `no_odds` / `no_model` | `unified_bet_slip.json` (selected_bets, near_misses) + `betting_candidates.json` — **read, never recomputed** |
-| 2 | **KO** | Kickoff. Timing IS the edge (>24h-early bets −5%, <24h +63%). Also disambiguates a blank pill: hours out = not scanned yet, minutes out = rejected | odds `commence_time` |
-| 3 | **O/U Over** | `O2.5 63% vs 47% +15.3` — model Over prob at the bettable line vs de-vigged market (Pinnacle, else consensus, ≥3 books), raw gap | `goal_predictions.json` + totals; `web/app.py::_ou_signal` |
-| 4 | **XI badge** | Conditional, zero cost when absent (the STEAM badge was deleted 2026-12-07 with the typed market signals) | lineup source |
-| 5 | **Match** | Row key, not a signal. Row click opens `/prediction/<slug>` which has everything else | — |
-
-**Rules:**
-- **Every column must be justified against the market that is bet.** A 1X2 quantity
-  (pick, H-D-A, 1X2 edge, confidence bucket, home/away xG split) never returns to the
-  main row. The prediction detail page owns them. Don't add a hidden/expandable 1X2 row
-  either — it was tried the same day and cut: the row click already goes there.
-- **The Bet column shows the gate's OWN output.** Never recompute an edge in the dashboard
-  and label it a verdict — shrinkage and the per-line bands live in
-  `betting_unified.py`; a recomputation drifts silently. The O/U column's raw gap is the
-  INPUT and is labelled as such; the pill is the DECISION.
-- **NEAR means a positive edge under the bar (2026-12-05).** The slip files every post-edge rejection under `near_misses` so that "0 bets" can be audited, and the pill called all of them NEAR: nine rows of nine read "NEAR O2.5" with edges down to −20.9% against a 4.5% bar. A rejection at an edge of zero or less is `no_edge` ("NO EDGE O2.5 −20.9%", quiet row, same tier as no signal; footer "N priced, no edge"). The sign is the gate's own `edge_pct`; nothing is recomputed.
-- **A blank pill is not "no edge".** The slip is a T-30 artifact by design (candidate mode
-  does not write it), so a match >30 min out legitimately has no verdict. Label it
-  "no signal in the latest scan", never "rejected". The footer shows scan age for this
-  reason — keep it.
-- **Never merge two orthogonal signals into one badge.** CONF (max 1X2 prob, bucketed)
-  and EDGE (model − market on the pick) looked like the same thing and were not: Man City
-  vs Coventry was VERY HIGH with −10.3% edge. CONF was cut because it restated the H-D-A
-  bar, not because it duplicated EDGE.
-- **Stale-odds muting targets classes, not column positions** (`.ou-cell`, `.bet-cell`,
-  `.dash-row__badges`). `nth-last-child` selectors broke every time a column moved.
-- **The table is scanned for the exception, then that row is read alone — design for
-  triage, not comparison and not isolated reading.** Within a day group rows sort by
-  verdict tier (selected > candidate > near miss > none > no odds/model), then kickoff;
-  verdict rows are highlighted, no-signal rows recede at 55% opacity (full on hover),
-  gated-league rows collapse behind a one-line "N gated · show" toggle (EPL was 7 of 10
-  rows on a Saturday, all saying GATED). The O/U cell is fixed-width right-aligned
-  sub-columns so the eye can run down the column. Never re-sort by kickoff alone: the
-  row that matters would be buried under seven that don't.
-- **Staleness is per row and per artifact, not one global age.** Header dots stay small:
-  the loud states are (a) the age ON the Bet pill when the verdict predates the current
-  odds fetch by >30 min ("NEAR O2.5 +6.6% · 8h", amber border), (b) the O/U cell going
-  amber when kickoff is inside 2h and odds are >30 min old, (c) the 24h DO-NOT-BET banner
-  that mutes the numbers. The quick strip reads the SAME ages/thresholds as the header
-  dots (60m / 6h) — it used to be a third clock with a 12h bar that said "Data fresh"
-  under an amber dot. The footer names BOTH verdict clocks (slip vs candidates) when they
-  differ by >30 min, so a pill saying 8h never sits under a footer saying "scan 3h".
-- **The page is live, not a screenshot.** Until 2026-09-04 the table rendered once and
-  every "Xm ago" was a string frozen at load — a tab left open an hour still said
-  "Odds: 7m ago" and the stale banner never fired. Now `renderDashboard(data)` is
-  idempotent and re-runs every 30s from the cached payload (ages, pill ages, per-row
-  odds check, banner all re-derive); `pollDashboard()` + `loadQuickStats()` re-fetch
-  every 60s while visible and on tab focus (local JSON reads — `record_predictions` on
-  the endpoint dedups by match+date, so polling is safe); changed cells and stat values
-  flash amber 2s; a verdict tier change toasts; a change that would re-sort rows is HELD
-  while the cursor is in the table (amber chip in the header, applied on mouse-leave or
-  click). Keep it that way: any new number on the page must be re-derived on the tick
-  or diffed on the poll — a static string with a timestamp in it is a lie in 30 minutes.
-- **Any new column needs a rank in the table above and a reason it beats #5.** If it
-  cannot flip a decision, it belongs on the detail page.
-- Tests: `tests/test_dashboard_ou_signal.py` (every verdict tier, line choice, thin
-  markets, gating, Pinnacle fallback, null lists in the slip).
+Integrity rules carried over (each has a test; a page reads the payload, never a typed value):
+- **The verdict pill is the engine's own output** (slip `selected_bets` / `near_misses`, `betting_candidates.json`),
+  read, never recomputed. A raw gap beside it is labelled as the input.
+- **NEAR = positive edge under the bar; NO EDGE = edge of zero or less** (the gate's `edge_pct`). A blank verdict far
+  from kickoff is "not scanned yet" (the slip is a T-30 artifact), never "rejected"; no usable price is `no_odds`.
+- **1X2 is display only, never a bet.** O/U Over 1.5 / 2.5 are the bet markets, real money only where `real_stakes`
+  says so (else PAPER with the gate's reason).
+- **A number has a source and a tier read from a walk-forward file at request time, never a constant;** an unmeasured
+  stat is None and an empty cell, never 0; a price is shown as it is with its age, no "steam" / "sharp money" label.
+- **Live, not a screenshot:** every age and countdown is re-derived on a tick (`N.live`: render every 30s from the
+  cached payload, re-fetch every 60s while visible and on focus); a re-sort is held while the cursor is in the table.
+- **One reader per datum:** pages call the engine's functions in-process, open no other site, and a GET writes nothing.
+- Tests: `test_today_payload.py`, `test_money_page.py`, `test_match_page.py`, `test_dashboard_ou_signal.py` (verdict
+  tiers, gating), `test_page_scripts_parse.py` (every inline script parses and renders in node).
 
 ## In-play paper engine (built 2026-09-05) — measured first, money never
 

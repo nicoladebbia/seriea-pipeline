@@ -130,7 +130,7 @@ The tokens are in `:root` of `notturna.css`. Change a value there, never in a pa
 ## Links and old URLs
 
 - `N.url` is the one place a shared component gets a link: `match` opens `/match/<slug>` (`web/match_page.py`), `club` and `player` open `/league/<club>` and `/league/<club>/<player>`, `system` opens `/system`.
-- Every pre-redesign URL answers a 301 to its page (`web/app.py::REDIRECTS`, the map in `architecture.md` §2); `tests/test_redirects.py` holds it. The old templates, scripts and the floating chat bubble are deleted.
+- Every pre-redesign URL answers a 301 to its page (`web/redirects.py::REDIRECTS`, the map in `architecture.md` §2); `tests/test_redirects.py` holds it. The old templates, scripts and the floating chat bubble are deleted.
 
 ## What to reuse next
 
