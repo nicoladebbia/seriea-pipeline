@@ -187,3 +187,21 @@ def test_the_table_endpoint_never_names_a_1x2_field(client):
     text = r.get_data(as_text=True)
     for word in ("predicted_outcome", "home_win_prob", "draw_prob", "away_win_prob"):
         assert word not in text
+
+
+def test_only_this_seasons_clubs_are_marked_for_a_link():
+    art = {**ART, "Frosinone": {"crest": "f.png", "color": "#ffff00"}}
+    transfers = {
+        "clubs": {
+            "Inter": {
+                "in": [
+                    {"player": "Z", "from_club": "Frosinone", "to_club": "Inter", "fee_text": "€5.00m", "fee_eur": 5e6}
+                ]
+            }
+        }
+    }
+    out = L.window_moves(transfers, art)
+    assert out["art"]["Inter"]["league"] is True and out["art"]["Frosinone"]["league"] is False
+    detail = {"player": {"team": "Inter"}, "career_history": [{"team": "Frosinone"}], "match_log": []}
+    paid = L.player_payload(detail, art, "2026-2027", {"Inter"})
+    assert paid["art"]["Frosinone"]["league"] is False and paid["art"]["Inter"]["league"] is True

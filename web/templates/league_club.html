@@ -73,7 +73,7 @@
 .c-pl .nm { font-size: 12px; font-weight: 700; color: var(--flood); line-height: 1.15; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .c-pl .pc { font-size: 11px; font-weight: 700; color: var(--flood-2); }
 .c-pl a:hover .nm { text-decoration: underline; }
-.c-pl a { display: contents; }
+.c-pl a { display: flex; flex-direction: column; align-items: center; gap: 5px; max-width: 100%; border-radius: 12px; padding: 2px 4px; }
 .c-meta { position: absolute; left: 16px; bottom: 14px; font-size: 12px; color: var(--flood-2); }
 .c-meta b { font-family: var(--display); font-weight: 800; font-size: 22px; color: var(--flood); display: block; }
 .c-side { display: flex; flex-direction: column; gap: 16px; }
@@ -285,7 +285,7 @@ function squadHtml(d) {
   const fold = roster.length ? `<details class="c-fold"><summary>Transfermarkt's squad list: ${roster.length} players${N.has(d.roster_value) ? `, ${feeShort(d.roster_value)} in all` : ''}</summary>
     <div class="c-box"><table class="c-t"><thead><tr><th class="l" scope="col">Player</th><th class="l" scope="col">Position</th><th scope="col">Age</th><th class="l" scope="col">Nationality</th><th scope="col">Contract to</th><th scope="col">Value</th></tr></thead><tbody>
     ${roster.map(p => `<tr><td class="l">${N.esc(p.name)}${p.new ? '<span class="new">New</span>' : ''}</td><td class="l">${N.esc(p.position || '')}</td><td>${cell(p.age)}</td><td class="l">${N.esc(p.nationality || '')}</td><td>${N.esc((p.contract_until || '').slice(0, 4))}</td><td>${feeShort(p.value)}</td></tr>`).join('')}</tbody></table></div></details>` : '';
-  return `${t}<p class="c-note">${rows.length} players with a league minute this season (the match record). Transfermarkt lists ${roster.length}; the two lists differ by youth players, new arrivals and men not yet used.</p>${fold}`;
+  return `${t}<p class="c-note">${rows.length} players with a league minute this season (the match record). Transfermarkt lists ${roster.length}${roster.length !== rows.length ? ': the two lists differ by youth players, new arrivals and men not yet used' : ''}.</p>${fold}`;
 }
 function transfersHtml(d) {
   const tr = d.transfers || {}, art = tr.art || {};

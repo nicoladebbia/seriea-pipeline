@@ -36,10 +36,10 @@
 .p-sec span { color: var(--mist); font-size: 14px; }
 
 /* match by match: xG as a bar, each goal a dot on it */
-.p-chart { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(44px, 1fr); gap: 6px; height: 236px; padding: 18px 18px 12px; border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk);
+.p-chart { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(52px, 1fr); gap: 6px; height: 236px; padding: 18px 18px 12px; border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk);
   overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none; }
 .p-chart::-webkit-scrollbar { display: none; }
-.p-col { display: grid; grid-template-rows: 1fr auto; justify-items: center; gap: 8px; min-width: 44px; }
+.p-col { display: grid; grid-template-rows: 1fr auto; justify-items: center; gap: 8px; min-width: 52px; }
 .p-col .stack { position: relative; width: 22px; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; }
 .p-col .bar { width: 100%; border-radius: 6px 6px 2px 2px; background: color-mix(in srgb, var(--kit) 70%, var(--flood) 30%); min-height: 2px; }
 .p-col .bar.none { background: var(--chalk); }
@@ -101,7 +101,7 @@ table.p-t { width: 100%; border-collapse: collapse; font-size: 13px; }
   .p-sec { margin-top: 44px; }
   .p-sec h2 { font-size: 28px; }
   .p-t .wide { display: none; }
-  .p-chart { grid-auto-columns: 40px; }
+  .p-chart { grid-auto-columns: 52px; }
 }
 </style>
 {% endblock %}
@@ -169,10 +169,10 @@ function chartHtml(d, log) {
     const t = Date.parse(m.date);
     const tip = `${m.is_home ? 'v' : 'at'} ${m.opponent}, ${m.home_score}-${m.away_score}. ${v(m.minutes)} min${p.is_gk ? `, ${v(m.saves)} saves` : `, xG ${v(m.xg, 2)}, ${m.goals || 0} goals, ${m.assists || 0} assists`}`;
     return `<div class="p-col" title="${N.esc(tip)}"><div class="stack"><span class="gl">${dots}</span><span class="bar${N.has(x) ? '' : ' none'}" style="height:${h}%"></span></div>
-      <span class="lbl">${N.plate({name: m.opponent, crest: art(d, m.opponent).crest}, 22)}<span>${Number.isNaN(t) ? '' : N.esc(N.time.day(t).split(' ')[1])}</span></span></div>`;
+      <span class="lbl">${N.plate({name: m.opponent, crest: art(d, m.opponent).crest}, 22)}<span>${Number.isNaN(t) ? '' : N.esc(N.time.day(t).replace(/^\w+ /, ''))}</span></span></div>`;
   }).join('');
-  return `<div class="p-chart" style="--kit:${kit}" role="img" aria-label="${p.is_gk ? 'Saves' : 'Expected goals'} per match this season, oldest first">${cols}</div>
-    <div class="p-legend" style="--kit:${kit}"><span><i class="x"></i>${p.is_gk ? 'saves' : 'xG'} in the match</span>${p.is_gk ? '' : '<span><i></i>a goal</span><span><i class="a"></i>an assist</span>'}</div>`;
+  return `<div class="p-chart" style="--kit:${kit}" aria-hidden="true">${cols}</div>
+    <p class="sr-only">The table under "Every match this season" holds the same numbers.</p><div class="p-legend" style="--kit:${kit}"><span><i class="x"></i>${p.is_gk ? 'saves' : 'xG'} in the match</span>${p.is_gk ? '' : '<span><i></i>a goal</span><span><i class="a"></i>an assist</span>'}</div>`;
 }
 function logTable(d, log) {
   const p = d.player || {};
@@ -198,11 +198,12 @@ function careerHtml(d) {
   const clubs = C.length ? C.map(c => {
     const a = art(d, c.team);
     const span = c.first_season === c.last_season ? shortSeason(c.first_season) : `${shortSeason(c.first_season)} to ${shortSeason(c.last_season)}`;
-    const goals = (c.by_season || []).reduce((s, x) => s + (Number(x.goals) || 0), 0);
+    const gs = (c.by_season || []).map(x => x.goals);
+    const goals = gs.length && gs.every(N.has) ? gs.reduce((s, x) => s + Number(x), 0) : null;
     const seasons = (c.by_season || []).map(x => `<span>${N.esc(shortSeason(x.season))}: ${v(x.matches)} apps${p.is_gk ? '' : `, ${v(x.goals)} g`}</span>`).join('');
     return `<div class="p-club-row">${N.plate({name: c.team, crest: a.crest}, 44)}
-      <a class="nm" href="${N.url.club(c.team)}">${N.esc(c.team)}<small>${N.esc(span)}</small></a>
-      <div class="tot"><b class="num">${v(c.total_matches)}</b>matches${p.is_gk ? '' : `, ${goals} goals`}</div>
+      ${a.league ? `<a class="nm" href="${N.url.club(c.team)}">` : '<span class="nm">'}${N.esc(c.team)}<small>${N.esc(span)}</small>${a.league ? '</a>' : '</span>'}
+      <div class="tot"><b class="num">${v(c.total_matches)}</b>matches${p.is_gk || goals === null ? '' : `, ${goals} goals`}</div>
       <div class="p-seasons">${seasons}</div></div>`;
   }).join('') : '<div class="n-state">No Serie A season on file before this one.</div>';
   const vh = (d.market_value_history || []).filter(x => N.has(x.value));

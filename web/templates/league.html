@@ -138,6 +138,7 @@ table.lg-table { width: 100%; border-collapse: collapse; font-size: 14px; }
 .lg-mv .kind { color: var(--flood-2); }
 .lg-mv .amt { text-align: right; font-weight: 700; color: var(--flood); font-variant-numeric: tabular-nums; }
 .lg-more { margin-top: 14px; }
+.lg-more[hidden] { display: none; }
 
 .lg-skel-table { height: 1290px; border-radius: var(--r-card); }
 .lg-skel-rail { height: 96px; }
@@ -177,7 +178,8 @@ table.lg-table { width: 100%; border-collapse: collapse; font-size: 14px; }
   .lg-pc { min-height: 240px; }
   .lg-pc .fee { font-size: 68px; }
   .lg-top li { padding: 12px 16px; gap: 10px; }
-  .lg-top .fee { font-size: 26px; }
+  .lg-top .fee { font-size: 26px; grid-row: 1; }
+  .lg-top .lg-route { grid-column: 2 / 4; }
   .lg-mv { grid-template-columns: minmax(0, 1fr) auto; padding: 12px 16px; }
   .lg-mv .lg-route { grid-column: 1 / -1; grid-row: 2; }
   .lg-mv .kind { grid-column: 1; grid-row: 3; font-size: 12px; color: var(--mist); }
@@ -416,7 +418,8 @@ const KIND_WORD = {transfer: 'Transfer', loan: 'Loan', loan_end: 'End of loan', 
 function routeHtml(m, art, size) {
   const end = name => {
     const a = art[name];
-    return a ? `<a class="c sa" href="${clubHref(name)}">${N.plate({name, crest: a.crest}, size)}<span>${N.esc(name)}</span></a>`
+    return a && a.league ? `<a class="c sa" href="${clubHref(name)}">${N.plate({name, crest: a.crest}, size)}<span>${N.esc(name)}</span></a>`
+      : a ? `<span class="c">${N.plate({name, crest: a.crest}, size)}<span>${N.esc(name)}</span></span>`
       : `<span class="c"><i class="lg-dot" aria-hidden="true" style="width:${size}px;height:${size}px"></i><span>${N.esc(name || 'Unknown club')}</span></span>`;
   };
   return `<div class="lg-route">${end(m.from)}${N.icon('right', 14)}${end(m.to)}</div>`;

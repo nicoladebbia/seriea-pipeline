@@ -300,8 +300,10 @@ def window_moves(transfers: dict, art: dict) -> dict:
     moves = list(seen.values())
     paid = sorted((m for m in moves if m["kind"] == "transfer" and m["fee"]), key=lambda m: -(m["fee"] or 0))
     named = {c for m in moves for c in (m["from"], m["to"]) if c}
+    season_clubs = {normalize_team(c) for c in (transfers.get("clubs") or {})}
     return {
-        "art": {c: _art(c, art) for c in sorted(named) if c in art},
+        # a club page exists only for this season's clubs: "league" says which to link
+        "art": {c: {**_art(c, art), "league": c in season_clubs} for c in sorted(named) if c in art},
         "season": transfers.get("season"),
         "count": len(moves),
         "top": paid[:TOP_MOVES],
@@ -544,9 +546,10 @@ def club_payload(
 # ---------------------------------------------------------------------------
 
 
-def player_payload(detail: dict, art: dict, season: str) -> dict:
-    """``/api/player``'s payload as it is, plus each club's crest and colour
-    and a match slug for this season's log rows."""
+def player_payload(detail: dict, art: dict, season: str, season_clubs: set[str] | None = None) -> dict:
+    """``/api/player``'s payload as it is, plus each club's crest and colour,
+    whether the club is in the league this season (only those have a page) and
+    a match slug for this season's log rows."""
     clubs = {normalize_team(str((detail.get("player") or {}).get("team") or ""))}
     for c in detail.get("career_history") or []:
         clubs.add(normalize_team(str(c.get("team") or "")))
@@ -554,7 +557,7 @@ def player_payload(detail: dict, art: dict, season: str) -> dict:
         clubs.add(normalize_team(str(m.get("opponent") or "")))
         if m.get("season") == season and m.get("home_team") and m.get("away_team"):
             m["slug"] = slug(f"{normalize_team(m['home_team'])} vs {normalize_team(m['away_team'])}")
-    detail["art"] = {c: _art(c, art) for c in clubs if c}
+    detail["art"] = {c: {**_art(c, art), "league": c in (season_clubs or set())} for c in clubs if c}
     return detail
 
 
@@ -596,11 +599,14 @@ def _calendar() -> tuple[list[dict], str | None]:
     return [], "Serie A is not an active league"
 
 
+def _season_clubs() -> set[str]:
+    overview, _ = _view_json("api_teams_overview")
+    return {normalize_team(t.get("team", "")) for t in overview.get("teams") or []}
+
+
 def _known_club(club: str) -> str | None:
     team = normalize_team(club)
-    overview, _ = _view_json("api_teams_overview")
-    names = {normalize_team(t.get("team", "")) for t in overview.get("teams") or []}
-    return team if team in names else None
+    return team if team in _season_clubs() else None
 
 
 @bp.route("/league")
@@ -674,5 +680,5 @@ def api_league_player(club: str, player: str):
     detail, code = _view_json("api_player_detail", team_name=club, player_name=player)
     if code != 200 and not detail:
         abort(code)
-    payload = player_payload(detail, crests.club_art(), _season())
+    payload = player_payload(detail, crests.club_art(), _season(), _season_clubs())
     return jsonify(payload), code
