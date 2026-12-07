@@ -120,33 +120,61 @@ def test_a_tracked_row_with_no_bet_of_this_fixture_behind_it_is_dropped(tmp_path
     from scripts.data import live_monitor
 
     mine = _row("mine", "2026-12-06", "lost", market="O/U 2.5", selection="Over 2.5", profit=-5.0)
-    _journal(tmp_path, monkeypatch, [LAST_SEASONS, SUPERSEDED, mine])
+    still_open = _row("open", "2026-12-06", "pending", market="O/U 1.5", selection="Over 1.5")
+    journal = _journal(tmp_path, monkeypatch, [LAST_SEASONS, SUPERSEDED, mine, still_open])
+    decided = {"match": "Milan vs Parma", "market": "O/U 2.5", "selection": "Over 2.5", "status": "lost",
+               "decided_at_minute": 90}
+    riding = {"match": "Milan vs Parma", "market": "O/U 1.5", "selection": "Over 1.5", "status": "open"}
     matchday = {
         "matches": {"AC Milan vs Parma": {"commence_time": KICKOFF, "snapshots": [], "status": "completed"}},
         "bet_tracking": [
             {"match": "AC Milan vs Parma", "market": "BTTS", "selection": "BTTS Yes", "status": "lost"},
-            {"match": "Milan vs Parma", "market": "O/U 2.5", "selection": "Over 2.5", "status": "lost",
-             "decided_at_minute": 90},
+            dict(decided),
+            dict(riding),
             {"match": "Roma vs Lazio", "market": "O/U 2.5", "selection": "Over 2.5", "status": "open"},
         ],
     }
     norm_map = {_fuzzy_match_key(k): k for k in matchday["matches"]}
-    dropped = live_monitor._drop_rows_of_other_fixtures(
-        matchday, norm_map, live_monitor._load_active_bets(), _fuzzy_match_key, on_this_fixture)
+    dropped = live_monitor._drop_rows_of_other_fixtures(matchday, norm_map, _fuzzy_match_key, on_this_fixture)
     # last season's BTTS bet and a match the loop does not track go; this
-    # match's own bet stays after the settlement job graded it, as it was written
+    # match's own bets stay, the open one and the one the settlement job
+    # graded, as they were written
     assert dropped == 2
-    assert matchday["bet_tracking"] == [
-        {"match": "Milan vs Parma", "market": "O/U 2.5", "selection": "Over 2.5", "status": "lost",
-         "decided_at_minute": 90}]
+    assert matchday["bet_tracking"] == [decided, riding]
 
-    # a journal nobody can read is not "no bets": the rows on file stay
-    def unreadable():
-        raise ValueError("journal cut off mid-write")
 
-    monkeypatch.setattr(live_monitor, "_settled_bets", unreadable)
-    assert live_monitor._drop_rows_of_other_fixtures(matchday, norm_map, [], _fuzzy_match_key, on_this_fixture) == 0
-    assert len(matchday["bet_tracking"]) == 1
+@pytest.mark.parametrize("damage", ['{"metadata": {}, "bets": {"mine": {"bet_id": "mine", "match": "Mil', "[]", ""])
+def test_a_journal_nobody_can_read_drops_no_tracked_row(tmp_path, monkeypatch, damage):
+    """Through the journal's OWN reader, on a file as a cut-off write leaves it.
+
+    The first version of the cut was tested on a stand-in reader that raised.
+    The real one answers "no bets" for a damaged file and never raises, so
+    every row had "no bet behind it": the next poll would have emptied /live
+    "Your Bets", with the minute and the score each bet was decided at."""
+    from scripts.betting import bet_journal
+    from scripts.betting.live_bet_context import _fuzzy_match_key
+    from scripts.data import live_monitor
+
+    journal = _journal(tmp_path, monkeypatch, [])
+    journal.write_text(damage)
+    assert bet_journal.get_settled_bets() == [], "a plain reader is still answered"
+    with pytest.raises(bet_journal.JournalUnreadable):
+        bet_journal.get_settled_bets(strict=True)
+    with pytest.raises(bet_journal.JournalUnreadable):
+        bet_journal.get_pending_bets(strict=True)
+
+    rows = [{"match": "Milan vs Parma", "market": "O/U 2.5", "selection": "Over 2.5", "status": "lost",
+             "decided_at_minute": 90, "score_when_decided": "1-0"}]
+    matchday = {"matches": {"AC Milan vs Parma": {"commence_time": KICKOFF, "snapshots": []}},
+                "bet_tracking": [dict(row) for row in rows]}
+    norm_map = {_fuzzy_match_key(k): k for k in matchday["matches"]}
+    assert live_monitor._drop_rows_of_other_fixtures(matchday, norm_map, _fuzzy_match_key, on_this_fixture) == 0
+    assert matchday["bet_tracking"] == rows
+
+    # no journal at all is an empty one: nothing stands behind the row
+    journal.unlink()
+    assert live_monitor._drop_rows_of_other_fixtures(matchday, norm_map, _fuzzy_match_key, on_this_fixture) == 1
+    assert matchday["bet_tracking"] == []
 
 
 def test_the_live_loop_asks_for_the_fixture_wherever_it_asks_for_bets():
@@ -164,7 +192,8 @@ def test_the_live_loop_asks_for_the_fixture_wherever_it_asks_for_bets():
     blocks = source.split("_get_bet_context(")[2:]  # after the definition
     assert all("match_day=_fixture_day(" in block[:400] for block in blocks)
     assert "on_this_fixture(bet, mk_resolved, _fixture_day(match_entry))" in source
-    assert "_drop_rows_of_other_fixtures(matchday, norm_map, active_bets" in inspect.getsource(live_monitor.poll_once)
+    assert "_drop_rows_of_other_fixtures(matchday, norm_map, _fuzzy_match_key" in inspect.getsource(
+        live_monitor.poll_once)
     assert not hasattr(live_bet_context, "_find_match_bets")
     assert not hasattr(live_bet_context, "_load_match_bets_including_settled")
 

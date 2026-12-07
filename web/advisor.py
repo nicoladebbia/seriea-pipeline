@@ -1129,13 +1129,23 @@ def _tool_get_results(args: dict) -> str:
         history.get("settled_bets", []) if isinstance(history, dict) else history if isinstance(history, list) else []
     )
 
-    # Filter settled bets to matching dates
-    match_names = {r.get("match", "") for r in formatted}
+    # The settled bets of THOSE matches. A fixture comes round every season:
+    # the result of this week's Genoa v Torino carried last season's bet on
+    # the same two clubs ("you bet on that match and won") until 2026-12-07.
+    # The day must agree too, by the rule the settlement uses.
+    from scripts.betting.bet_journal import result_is_for_bet
+
+    day_of = {r["match"]: r["date"] for r in formatted}
     relevant_bets = []
     for b in settled:
         bet_match = b.get("match", "")
-        bet_date = (b.get("date", "") or b.get("settled_at", ""))[:10]
-        if (date_filter and date_filter in bet_date) or bet_match in match_names:
+        bet_date = str(b.get("date") or "")[:10]
+        # a result or a bet nobody can date is nobody's (result_is_for_bet
+        # takes an undated one as matching, for the settlement's old shapes)
+        of_a_listed_result = bool(day_of.get(bet_match)) and bool(bet_date) and result_is_for_bet(
+            {"day": day_of[bet_match]}, bet_date
+        )
+        if (date_filter and date_filter in bet_date) or of_a_listed_result:
             relevant_bets.append(
                 {
                     "match": bet_match,
@@ -1257,9 +1267,12 @@ def _tool_get_betting_performance(args: dict) -> str:
             "Real money only, every settled bet, from the ledger. ROI is on stake; plus_or_minus_pp is one "
             "standard error of it. A market's ROI on a few dozen bets is well inside that, so nothing here "
             "(a market, a label, an edge size, a streak) is a reason to take or to skip a bet. Which bets are "
-            "taken is the engine's rule; whether a market stakes real money is bet_markets[].money, with the "
-            "gate's own reason. bet_markets[].real_record is the gate's measure of the market: one unit a bet "
-            "(not the stakes placed, so it differs from by_market), with its z against the bar."
+            "taken is the engine's rule; whether a market stakes real money NOW is bet_markets[].money, with "
+            "the reason of the gate that decides it (the market's record, or the risk gates: risk_gates holds "
+            "their words when they stop or cut it). stake_level is the multiplier a real stake carries (the "
+            "record's ladder times the risk cut). bet_markets[].real_record is the gate's measure of the "
+            "market: one unit a bet (not the stakes placed, so it differs from by_market), with its z "
+            "against the bar."
         ),
         "record": {
             "settled": rec["settled_n"], "won": rec["won"], "lost": rec["lost"], "push": rec["push"],
@@ -1297,10 +1310,22 @@ def _tool_get_betting_performance(args: dict) -> str:
 
 
 def _bet_markets_verdict() -> list[dict] | dict:
-    """Each market the engine bets: real money or paper, the gate's reason,
-    and its real record against the bar (``market_promotion``'s state file,
-    the one /betting's Market record card and Telegram /record read)."""
+    """Each market that can stake real money, as a bet placed NOW would be
+    taken: the engine's lines and every pick market the promotion gate has
+    promoted (``market_promotion``'s state file, the one /betting's Market
+    record card and Telegram /record read).
+
+    ``money`` is real only when BOTH gates say so: the promotion gate (the
+    market's record) and the risk gates as they stand (a pause, the market
+    family's own stop), asked the way every writer of real money asks them
+    (risk_controls.money_verdict). The first version read the promotion state
+    alone: with the book paused it would have told the user a market stakes
+    real money while every selection on it went to paper, and it listed the
+    engine's two lines only, never a promoted pick market. ``stake_level`` is
+    the ladder's scale times the risk cut, the multiplier a stake carries.
+    """
     from scripts.betting import market_promotion
+    from scripts.betting.risk_controls import money_verdict, read_gates
 
     path = market_promotion.STATE_PATH
     if not path.exists():
@@ -1309,19 +1334,43 @@ def _bet_markets_verdict() -> list[dict] | dict:
         state = json.loads(path.read_text())
     except (OSError, ValueError) as e:
         return {"state": "unreadable", "note": f"{path.name}: {e}"}
+    gates = read_gates()
+
+    def verdict(label, market, promoted, promoted_why, ladder, ladder_why, record, distance):
+        risk_real, risk_cut, risk_why = money_verdict(gates, market)
+        real = promoted and risk_real
+        level = None
+        if real and ladder is not None:
+            level = round(float(ladder) * risk_cut, 4)
+        stake_why = "; ".join(part for part in (ladder_why, risk_why if risk_real else "") if part) or None
+        return {
+            "market": label,
+            "money": "real" if real else "paper",
+            # the gate that says paper speaks; the promotion gate first, it is the standing one
+            "why": risk_why if promoted and not risk_real else promoted_why,
+            "risk_gates": risk_why or None,
+            "stake_level": level,
+            "stake_why": stake_why,
+            "real_record": {"n": record.get("n"), "won": record.get("won"),
+                            "flat_stake_roi_pct": record.get("roi_pct"), "z": record.get("z")},
+            "short_of_the_bar": distance or None,
+        }
+
     rows = []
     for row in (state.get("incumbents") or {}).values():
-        real = row.get("real") or {}
-        rows.append({
-            "market": f"{row.get('market')} {row.get('side')}",
-            "money": "real" if row.get("real_stakes") else "paper",
-            "why": row.get("real_stakes_reason"),
-            "stake_level": row.get("stake_scale"),
-            "stake_why": row.get("stake_reason"),
-            "real_record": {"n": real.get("n"), "won": real.get("won"),
-                            "flat_stake_roi_pct": real.get("roi_pct"), "z": real.get("z")},
-            "short_of_the_bar": row.get("distance") or None,
-        })
+        market = str(row.get("market") or "")
+        rows.append(verdict(
+            f"{market} {row.get('side')}", market, bool(row.get("real_stakes")), row.get("real_stakes_reason"),
+            row.get("stake_scale"), row.get("stake_reason"), row.get("real") or {}, row.get("distance"),
+        ))
+    for key, row in (state.get("markets") or {}).items():
+        if row.get("status") != "promoted":
+            continue  # a paper pick market stakes nothing; Telegram /record lists them
+        rows.append(verdict(
+            f"{key} (promoted pick market)", str(key), True, row.get("reason") or "promoted on its paper record",
+            market_promotion.PROMOTED_KELLY_SCALE, "a promoted market is staked at half Kelly",
+            row.get("real") or {}, None,
+        ))
     return rows
 
 

@@ -146,6 +146,26 @@ def test_a_salary_file_that_cannot_be_used_is_not_a_squad_with_no_wages(squads):
     assert len(_players(short)) == 4, "the squads are still served"
 
 
+def test_a_wage_that_is_not_a_number_does_not_take_the_page_down(squads):
+    """The row loop did `int(annual)` on whatever the file held: a salary file
+    with its wages as text ("4.5M") answered 500 for the whole Squads page."""
+    _salary_file(squads, [{**_wage("Inter", "Lautaro Martínez", None), "annual_gross_eur": "9M"}])
+    as_text = _payload()
+    assert as_text["salaries"]["state"] == "unreadable" and as_text["salaries"]["why"] == "annual_gross_eur is not a number"
+    assert len(_players(as_text)) == 4 and as_text["salaries"]["with_wage"] == 0
+
+    # a numeric wage beside a side column that is text or out of range: the wage is served, the cell is blank
+    _salary_file(squads, [
+        {**_wage("Inter", "Lautaro Martínez", 9_000_000.0), "monthly_gross_eur": "n/a", "years_remaining": float("inf")},
+        {**_wage("Inter", "Yann Bisseck", float("inf")), "monthly_gross_eur": "n/a"},
+    ])
+    mixed = _payload()
+    assert mixed["salaries"]["state"] == "ok" and mixed["salaries"]["with_wage"] == 1
+    wage = _players(mixed)["Lautaro Martínez"]["salary"]
+    assert (wage["annual"], wage["monthly"], wage["years"]) == (9_000_000, None, None)
+    assert _players(mixed)["Yann Bisseck"]["salary"] is None
+
+
 def test_a_player_listed_with_no_market_value_has_none_rather_than_zero(squads):
     payload = _payload()
     players = _players(payload)

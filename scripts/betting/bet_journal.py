@@ -159,13 +159,31 @@ def _load_journal(journal_path: Path | None = None) -> Dict:
     return data
 
 
+class JournalUnreadable(ValueError):
+    """The journal file is on disk and cannot be parsed."""
+
+
+def _load_journal_strict(journal_path: Path | None = None) -> Dict:
+    """The journal, or JournalUnreadable for a file that cannot be parsed.
+
+    For a reader that would DROP or REPLACE something on "no bets": the live
+    loop cut ``bet_tracking`` to the rows a journal bet stood behind, and a
+    damaged journal answered "no bets" like an empty one, so every row on
+    /live went with it (2026-12-07)."""
+    journal = _load_journal(journal_path)
+    unreadable = (journal.get("metadata") or {}).get("unreadable")
+    if unreadable:
+        raise JournalUnreadable(f"the journal on disk could not be read ({unreadable})")
+    return journal
+
+
 def _save_journal(journal: Dict, journal_path: Path | None = None):
     """Save journal to disk atomically. Refuses a journal that was handed out
     for a file that could not be read (see _load_journal)."""
     journal_path = journal_path or JOURNAL_PATH
     unreadable = (journal.get("metadata") or {}).get("unreadable")
     if unreadable:
-        raise ValueError(f"the journal on disk could not be read ({unreadable}); it is not written over")
+        raise JournalUnreadable(f"the journal on disk could not be read ({unreadable}); it is not written over")
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     journal["metadata"]["updated_at"] = now_utc().isoformat()
     journal["metadata"]["total_bets"] = len(journal["bets"])
@@ -626,7 +644,8 @@ def add_bet(bet_data: Dict, journal_path: Path | None = None, *, dedup_by_market
 
 
 def get_pending_bets(
-    match_date: str = None, include_superseded: bool = True, journal_path: Path | None = None
+    match_date: str = None, include_superseded: bool = True, journal_path: Path | None = None,
+    strict: bool = False,
 ) -> List[Dict]:
     """Get all unsettled bets, optionally filtered by match date.
 
@@ -635,8 +654,10 @@ def get_pending_bets(
         include_superseded: If True, also return superseded bets (pipeline
             re-ran and generated different bets, but originals may have
             already been placed by the user).
+        strict: raise JournalUnreadable for a journal that cannot be parsed
+            (the default answers "no bets" with a WARNING).
     """
-    journal = _load_journal(journal_path)
+    journal = _load_journal_strict(journal_path) if strict else _load_journal(journal_path)
     settleable = {"pending", "superseded"} if include_superseded else {"pending"}
     pending = []
     for bet in journal["bets"].values():
@@ -648,9 +669,10 @@ def get_pending_bets(
     return sorted(pending, key=lambda b: (b.get("date") or "", b.get("match") or ""))
 
 
-def get_settled_bets(journal_path: Path | None = None) -> List[Dict]:
-    """Get all settled bets (won/lost/push/void)."""
-    journal = _load_journal(journal_path)
+def get_settled_bets(journal_path: Path | None = None, strict: bool = False) -> List[Dict]:
+    """Get all settled bets (won/lost/push/void). ``strict``: raise
+    JournalUnreadable for a journal that cannot be parsed."""
+    journal = _load_journal_strict(journal_path) if strict else _load_journal(journal_path)
     settled = []
     for bet in journal["bets"].values():
         if bet.get("status") in _SETTLED_STATUSES:

@@ -654,31 +654,17 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             if new_results:
                 save_results(all_results)
 
-                # Load existing predictions to check accuracy
-                preds_archive = {}
-                archive_path = DATA_DIR / "upcoming" / "predictions_archive.json"
-                if archive_path.exists():
-                    try:
-                        with open(archive_path) as f:
-                            preds_archive = json.load(f)
-                    except Exception:
-                        pass
-
+                # The results this run took in. Whether a prediction was right
+                # is the grader's to say (feedback_analyzer, on the match
+                # table): until 2026-12-07 each entry also carried a grade of
+                # its own, read from the first archived prediction that named
+                # the same two clubs, whatever its date, which no page read.
                 for match_key, result in new_results.items():
-                    result_entry = {
+                    summary["new_results"].append({
                         "match": match_key,
                         "score": f"{result['home_score']}-{result['away_score']}",
                         "result": result["result"],
-                    }
-                    # Check our prediction accuracy
-                    for archive_key, pred in preds_archive.items():
-                        if pred.get("match") == match_key:
-                            result_entry["our_prediction"] = pred.get("predicted_outcome", "")
-                            result_entry["correct"] = (
-                                pred.get("predicted_outcome", "").upper() == result["result"]
-                            )
-                            break
-                    summary["new_results"].append(result_entry)
+                    })
 
                 # Settle bets against new results
                 settlement = settle_bets(new_results)

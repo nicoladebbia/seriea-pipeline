@@ -480,16 +480,22 @@ def _load_active_bets() -> List[Dict]:
         return []
 
 
-def _settled_bets() -> List[Dict]:
-    """The journal's settled bets: a tracked row stays on /live after the
-    settlement job has graded the bet it follows."""
-    from scripts.betting.bet_journal import get_settled_bets
+def _journal_bets_of_record() -> List[Dict]:
+    """Every journal bet a tracked row may stand on: open, or settled (a row
+    stays on /live after the settlement job has graded the bet it follows).
 
-    return get_settled_bets()
+    Raises JournalUnreadable for a journal that cannot be parsed. The plain
+    readers answer "no bets" for one, and the cut below took that as "no row
+    has a bet behind it": the first version dropped every row on /live, with
+    the minute and the score each bet was decided at, at the first poll after
+    a damaged write (its test stubbed a reader that raised; the real one
+    never did)."""
+    from scripts.betting.bet_journal import get_pending_bets, get_settled_bets
+
+    return get_pending_bets(include_superseded=False, strict=True) + get_settled_bets(strict=True)
 
 
-def _drop_rows_of_other_fixtures(matchday: Dict, norm_map: Dict, active_bets: List[Dict],
-                                 fuzzy_key, on_this_fixture) -> int:
+def _drop_rows_of_other_fixtures(matchday: Dict, norm_map: Dict, fuzzy_key, on_this_fixture) -> int:
     """Keep in ``bet_tracking`` only the rows a journal bet ON THIS FIXTURE
     stands behind (open, or settled since kickoff).
 
@@ -504,9 +510,9 @@ def _drop_rows_of_other_fixtures(matchday: Dict, norm_map: Dict, active_bets: Li
     if not rows:
         return 0
     try:
-        journal_rows = list(active_bets) + _settled_bets()
-    except Exception as exc:  # noqa: BLE001 - an unreadable journal is not "no bets"
-        log.warning("Bet tracking left as it is: the journal could not be read (%s)", exc)
+        journal_rows = _journal_bets_of_record()
+    except (OSError, ValueError) as exc:  # JournalUnreadable is a ValueError: not "no bets"
+        log.warning("Bet tracking left as it is: %s", exc)
         return 0
     backed = set()
     for bet in journal_rows:
@@ -1717,7 +1723,7 @@ def poll_once() -> Dict:
         log.warning("live_bet_context unavailable (%s) — bet tracking skipped", e)
 
     if norm_map is not None:
-        _drop_rows_of_other_fixtures(matchday, norm_map, active_bets, _fuzzy_match_key, on_this_fixture)
+        _drop_rows_of_other_fixtures(matchday, norm_map, _fuzzy_match_key, on_this_fixture)
 
     for bet in (active_bets if norm_map is not None else []):
         match_name = bet.get("match", "")

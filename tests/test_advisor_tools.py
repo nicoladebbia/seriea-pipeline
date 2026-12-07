@@ -788,6 +788,105 @@ def test_the_chats_record_is_the_ledgers_and_carries_no_bucket(money, tmp_path):
     assert json.loads(advisor._tool_get_betting_performance({}))["bet_markets"]["state"] == "unreadable"
 
 
+def test_a_market_is_real_money_in_the_chat_only_when_the_risk_gates_say_so_too(money, monkeypatch):
+    """`bet_markets[].money` is what the prompt tells the model to quote. It
+    read the promotion state alone: with the book paused, or the market's own
+    family stopped, it said "real" over selections that were all going to
+    paper, and a stake level without the drawdown cut. It listed the engine's
+    two lines only, never a pick market the gate had promoted."""
+    from scripts.betting import market_promotion, risk_controls
+
+    money([_bet("a", "2026-12-06", "won")])
+    market_promotion.STATE_PATH.write_text(json.dumps({
+        "incumbents": {"ou_over_1_5": {
+            "market": "O/U 1.5", "side": "Over", "real_stakes": True, "real_stakes_reason": "beats the market",
+            "stake_scale": 0.5, "stake_reason": "since go-live 0/30 settled", "distance": "z 0.29 < 2.5",
+            "real": {"n": 51, "won": 37, "roi_pct": 2.6, "z": 0.29}}},
+        "markets": {
+            "player_shots": {"status": "promoted", "reason": "promoted: 61 settled, z 2.7", "distance": "promoted",
+                             "real": {"n": 4, "won": 2, "roi_pct": 1.0, "z": 0.1}},
+            "h2h": {"status": "paper", "distance": "14/50 settled", "real": None},
+        },
+    }))
+
+    def markets(gates):
+        monkeypatch.setattr(risk_controls, "read_gates", lambda: gates)
+        rows = json.loads(advisor._tool_get_betting_performance({}))["bet_markets"]
+        return {row["market"]: row for row in rows}
+
+    open_gates = {"allow_betting": True, "reduce_stakes": False, "stake_multiplier": 1.0, "stress_multiplier": 1.0,
+                  "reason": "", "checks": {}}
+    rows = markets(open_gates)
+    assert list(rows) == ["O/U 1.5 Over", "player_shots (promoted pick market)"], "a paper pick market stakes nothing"
+    line = rows["O/U 1.5 Over"]
+    assert (line["money"], line["why"], line["risk_gates"], line["stake_level"]) == (
+        "real", "beats the market", None, 0.5)
+    promoted = rows["player_shots (promoted pick market)"]
+    assert (promoted["money"], promoted["stake_level"], promoted["short_of_the_bar"]) == ("real", 0.5, None)
+    assert promoted["why"] == "promoted: 61 settled, z 2.7" and promoted["real_record"]["n"] == 4
+
+    # a drawdown cut: still real money, at the ladder's scale times the cut, and the note names both
+    cut = markets({**open_gates, "reduce_stakes": True, "stake_multiplier": 0.5, "reason": "drawdown 18.7%"})
+    line = cut["O/U 1.5 Over"]
+    assert (line["money"], line["stake_level"]) == ("real", 0.25)
+    assert line["risk_gates"] == "stake x0.5: drawdown 18.7%"
+    assert line["stake_why"] == "since go-live 0/30 settled; stake x0.5: drawdown 18.7%"
+
+    # a pause: nothing stakes real money, and the reason is the pause's
+    paused = markets({**open_gates, "allow_betting": False, "reason": "drawdown 31% from the peak"})
+    for row in paused.values():
+        assert (row["money"], row["stake_level"]) == ("paper", None)
+        assert row["why"] == "risk pause: drawdown 31% from the peak" == row["risk_gates"]
+
+    # the O/U family's own stop: its line goes to paper, the promoted prop market does not
+    stopped = markets({**open_gates, "checks": {"market_health": {"killed": {"O/U": "O/U (12 bets, -23.4% ROI)"}}}})
+    assert stopped["O/U 1.5 Over"]["money"] == "paper"
+    assert stopped["O/U 1.5 Over"]["why"] == "risk stop on this market: O/U (12 bets, -23.4% ROI)"
+    assert stopped["player_shots (promoted pick market)"]["money"] == "real"
+
+    # a line the record keeps on paper says the record's reason, whatever the risk gates add
+    state = json.loads(market_promotion.STATE_PATH.read_text())
+    state["incumbents"]["ou_over_1_5"].update(real_stakes=False, real_stakes_reason="paper: no price evidence")
+    market_promotion.STATE_PATH.write_text(json.dumps(state))
+    held = markets({**open_gates, "allow_betting": False, "reason": "drawdown 31% from the peak"})["O/U 1.5 Over"]
+    assert (held["money"], held["why"]) == ("paper", "paper: no price evidence")
+    assert held["risk_gates"] == "risk pause: drawdown 31% from the peak"
+
+
+def test_a_result_carries_the_bets_of_its_own_match_not_of_last_seasons(money):
+    """`get_results` attached every settled bet whose two clubs were those of a
+    listed result. A fixture comes round every season: this week's Milan v
+    Parma carried February's bet on the same pair, and the chat could say
+    "you bet on that match and won" about a match of last season. The sixth
+    lookup by the clubs alone; the day must agree, by the settlement's rule."""
+    money([
+        _bet("last", "2026-02-22", "won"),
+        _bet("mine", "2026-12-06", "lost", market="O/U 1.5", selection="Over 1.5"),
+        _bet("other", "2026-12-06", "won", match="Roma vs Lazio"),
+    ])
+    results = {
+        "Milan vs Parma": {"match": "Milan vs Parma", "home_team": "Milan", "away_team": "Parma", "home_score": 1,
+                           "away_score": 0, "result": "HOME", "commence_time": "2026-12-06T19:45:00Z",
+                           "day": "2026-12-06", "completed": True},
+        # a result nobody can date is the result of no bet
+        "Genoa vs Torino": {"match": "Genoa vs Torino", "home_team": "Genoa", "away_team": "Torino", "home_score": 2,
+                            "away_score": 1, "result": "HOME", "completed": True},
+    }
+    (advisor.UPCOMING_DIR / "results.json").write_text(json.dumps({"fetched_at": "x", "results": results}))
+    money_rows = json.loads(advisor._tool_get_results({}))["settled_bets"]
+    assert [(b["match"], b["market"], b["status"]) for b in money_rows] == [("Milan vs Parma", "O/U 1.5", "lost")]
+
+    # a bet dated the evening before in another timezone is still this match's
+    money([_bet("eve", "2026-12-05", "won"), _bet("gen", "2026-12-06", "won", match="Genoa vs Torino")])
+    assert [b["match"] for b in json.loads(advisor._tool_get_results({}))["settled_bets"]] == ["Milan vs Parma"]
+
+    # asked for a day: that day's bets, by the MATCH's day
+    money([_bet("last", "2026-02-22", "won"), _bet("late", "2026-09-12", "won", settled_at="2026-12-06T03:00:00+00:00")])
+    assert json.loads(advisor._tool_get_results({"date": "2026-12-06"}))["settled_bets"] == []
+    feb = json.loads(advisor._tool_get_results({"date": "2026-02-22"}))["settled_bets"]
+    assert [b["status"] for b in feb] == ["won"]
+
+
 def test_the_greeting_counts_open_bets_from_the_journal_and_calls_paper_paper(money):
     """It read `pending_bets.json`, a file nothing writes, so the reminder never
     showed; it called every selection of the slip a "value play" and wrote a

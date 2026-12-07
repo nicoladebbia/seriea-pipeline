@@ -1219,6 +1219,19 @@ def api_rosters():
                 log.warning("The salary file %s is short of %s", sal_path.name, ", ".join(short))
                 salaries = {"state": "unreadable", "as_of": None, "why": "it is short of " + ", ".join(short)}
                 sal = None
+            elif not pd.api.types.is_numeric_dtype(sal["annual_gross_eur"]):
+                # "4.5M" in every cell: without this the row loop raised and
+                # the whole Squads page answered 500 for a file of wages
+                log.warning("The salary file %s holds annual_gross_eur as text", sal_path.name)
+                salaries = {"state": "unreadable", "as_of": None, "why": "annual_gross_eur is not a number"}
+                sal = None
+
+    def _whole(value) -> int | None:
+        """A count of euros or years as an int; None for a blank, a cell that
+        is not a number, or one no int can hold."""
+        number = pd.to_numeric(value, errors="coerce")
+        return int(number) if pd.notna(number) and abs(number) != float("inf") else None
+
     if sal is not None:
         salaries = {
             "state": "ok",
@@ -1227,18 +1240,18 @@ def api_rosters():
             "as_of": datetime.fromtimestamp(sal_path.stat().st_mtime, tz=timezone.utc).isoformat(),
         }
         for _, s in sal.iterrows():
-            ann = s.get("annual_gross_eur")
-            if pd.isna(ann):
+            ann = _whole(s.get("annual_gross_eur"))
+            if ann is None:
                 continue
             nn = _norm(s.get("player_name"))
             payload = {
-                "annual": int(ann),
-                "monthly": int(s["monthly_gross_eur"]) if pd.notna(s.get("monthly_gross_eur")) else None,
-                "weekly": int(s["weekly_gross_eur"]) if pd.notna(s.get("weekly_gross_eur")) else None,
+                "annual": ann,
+                "monthly": _whole(s.get("monthly_gross_eur")),
+                "weekly": _whole(s.get("weekly_gross_eur")),
                 "verified": bool(s.get("verified")),
                 # Capology's own contract read (independent of TM's contract_until):
                 # years remaining + expiry ISO date.
-                "years": int(s["years_remaining"]) if pd.notna(s.get("years_remaining")) else None,
+                "years": _whole(s.get("years_remaining")),
                 "expires": s.get("contract_expiration") if pd.notna(s.get("contract_expiration")) else None,
             }
             sal_by_key[(s["team"], nn)] = payload
