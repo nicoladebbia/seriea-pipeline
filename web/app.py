@@ -269,6 +269,7 @@ app.register_blueprint(__import__("web.system_page", fromlist=["bp"]).bp)  # /ap
 from web.fanta_page import fanta_bp  # noqa: E402
 
 app.register_blueprint(fanta_bp)
+app.register_blueprint(__import__("web.match_page", fromlist=["match_page_bp"]).match_page_bp)  # /match/<slug>
 
 # What a page and the advisor both say about the match record (the advisor
 # cannot import this module, so the builders live in one both can).
