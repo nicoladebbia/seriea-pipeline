@@ -587,12 +587,15 @@ def _tool_get_match_prediction(args: dict) -> str:
             "note": "base-rate grade: not an edge",
         }
 
-    # Inject lineups (confirmed or predicted)
-    confirmed = load_json_safe(UPCOMING_DIR / "confirmed_lineups.json")
-    conf_matches = confirmed.get("matches", {})
+    # Inject lineups (confirmed or predicted). A team sheet is its match's for half a day
+    # (lineup_fetcher.fresh_sheets): the file keeps a sheet until a later run replaces it, and
+    # the same two clubs meet again, so one read by the clubs' names alone was last round's.
+    from scraper.lineup_fetcher import fresh_sheets
+
+    conf_matches = fresh_sheets(UPCOMING_DIR / "confirmed_lineups.json")
     lineup_found = False
     for key, lu in conf_matches.items():
-        if h_canon in key and a_canon in key:
+        if key == f"{h_canon} vs {a_canon}":
             home_lu = lu.get("home_lineup", [])
             away_lu = lu.get("away_lineup", [])
             result["lineups"] = {

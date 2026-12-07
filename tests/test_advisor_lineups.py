@@ -113,3 +113,45 @@ def test_with_no_passed_gate_the_model_is_told_the_eleven_carries_no_start_proba
     lineups = _lineups(upcoming, gate_passed=False, start_pct=None)
     assert lineups["start_pct_measured"] is False
     assert {p["start_pct"] for p in lineups["home_lineup"]} == {None}
+
+
+def test_a_team_sheet_is_the_matchs_for_half_a_day_and_never_another_days(upcoming):
+    """The file keeps a sheet until a later run replaces it. Read by the two
+    clubs' names alone it answered for the next meeting of the same pair, and
+    for the return fixture (the names in the other order)."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    eleven = lambda club: [f"{club} {n}" for n in range(1, 12)]  # noqa: E731
+
+    def sheets(confirmed_at: datetime, key: str = "Inter vs Torino") -> None:
+        home, away = key.split(" vs ")
+        (upcoming / "confirmed_lineups.json").write_text(
+            json.dumps(
+                {
+                    "fetched_at": confirmed_at.isoformat(),
+                    "matches": {
+                        key: {
+                            "home_team": home,
+                            "away_team": away,
+                            "confirmed_at": confirmed_at.isoformat(),
+                            "home_lineup": eleven(home),
+                            "away_lineup": eleven(away),
+                            "home_formation": "3-5-2",
+                            "away_formation": "4-2-3-1",
+                        }
+                    },
+                }
+            )
+        )
+
+    sheets(now - timedelta(minutes=40))
+    lineups = _lineups(upcoming, gate_passed=True, start_pct=93.0)
+    assert lineups["source"] == "confirmed" and lineups["home_lineup"] == eleven("Inter")
+    assert lineups["away_formation"] == "4-2-3-1"
+
+    sheets(now - timedelta(days=6))  # last round's, still on file: no run has replaced it
+    assert _lineups(upcoming, gate_passed=True, start_pct=93.0)["source"] == "predicted"
+
+    sheets(now - timedelta(minutes=40), key="Torino vs Inter")  # the return fixture is another match
+    assert _lineups(upcoming, gate_passed=True, start_pct=93.0)["source"] == "predicted"

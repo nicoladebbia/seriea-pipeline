@@ -377,6 +377,69 @@ def _press_view(press: Any, measured: Any = None) -> dict | None:
     }
 
 
+def _same_man(name: Any) -> str:
+    """A name as two files of one source write it: accents and case aside."""
+    from config.team_names import strip_accents
+
+    return " ".join(strip_accents(str(name or "")).casefold().split())
+
+
+# The source whose names the predicted eleven is written in (the match record's).
+# A sheet from a backup source writes "L. Martínez" where the record writes
+# "Lautaro Martínez": compared by name it would say we had predicted two of eleven.
+RECORD_SOURCE = "espn"
+
+
+def official_xi(off: Any) -> dict | None:
+    """The official eleven of the club's match (``lineup_fetcher.official_side``,
+    with the eleven we had predicted for it under ``predicted``), for the pitch.
+
+    A man's line is the sheet's own place for him (``slots``, read by the
+    record's rule, ``espn_record.position_group``), else the line the record has
+    him in, and no line when neither says: the source does not list the eleven
+    in the order of the shape, so a line is never read from a place in the
+    list. ``predicted_right`` is how many of the eleven we had named: None when
+    no prediction for this match is on file, and for a sheet from a source
+    other than the record's, whose names cannot be held against ours. A count
+    nobody took is not a 0."""
+    from scripts.data.espn_record import position_group
+
+    if not isinstance(off, dict) or not isinstance(off.get("eleven"), list) or len(off["eleven"]) != 11:
+        return None
+    had = off.get("predicted")
+    predicted: dict = had if isinstance(had, dict) and off.get("source") == RECORD_SOURCE else {}
+    ours = [p for p in predicted.get("predicted_xi") or [] if isinstance(p, dict) and p.get("name")]
+    known = {_same_man(p.get("name")): p for p in [*(predicted.get("bench") or []), *ours] if isinstance(p, dict)}
+    named = {_same_man(p["name"]) for p in ours}
+    slots = off.get("slots") if isinstance(off.get("slots"), list) and len(off["slots"]) == 11 else None
+    xi = []
+    for place, name in enumerate(off["eleven"]):
+        man = known.get(_same_man(name)) or {}
+        slot = slots[place] if slots else None
+        xi.append(
+            {
+                "name": name,
+                "number": _int(man.get("shirt_number")),
+                "position": (position_group(slot) if isinstance(slot, str) else None) or man.get("position") or None,
+                "predicted": _same_man(name) in named if ours else None,
+            }
+        )
+    started = {_same_man(n) for n in off["eleven"]}
+    return {
+        "match": off.get("match") or None,
+        "opponent": off.get("opponent") or None,
+        "is_home": bool(off.get("is_home")),
+        "formation": off.get("formation") or None,
+        "confirmed_at": off.get("confirmed_at") or None,
+        "source": off.get("source") or None,
+        "xi": xi,
+        "bench": [n for n in off.get("bench") or [] if isinstance(n, str)],
+        "predicted_right": sum(1 for m in xi if m["predicted"]) if ours else None,
+        "not_predicted": [m["name"] for m in xi if m["predicted"] is False],
+        "predicted_not_started": [p["name"] for p in ours if _same_man(p["name"]) not in started],
+    }
+
+
 def predicted_xi(lp: dict) -> dict | None:
     """The line-up predictor's eleven for the club's next match.
 
@@ -558,6 +621,8 @@ def club_payload(
         "next": next_match(team, team_payload.get("upcoming") or {}, art),
         "form": form_rows(history, art),
         "lineup": predicted_xi(team_payload.get("lineup_prediction") or {}),
+        # the official team sheet while it is its match's: it stands in place of a prediction for that match
+        "official": official_xi(team_payload.get("lineup_official")),
         "leaders": leaders(squad),
         "squad": squad,
         "squad_source": "match record, league minutes this season",

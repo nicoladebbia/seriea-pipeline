@@ -909,3 +909,63 @@ def test_the_club_page_lists_the_press_eleven_as_text_and_says_why_an_eleven_is_
                           " until that is played.")
     assert out["far"] == " This fixture is two rounds out, so the eleven is provisional."
     assert out["none"] == "" and out["settled"] == ""
+
+
+def test_the_club_page_shows_the_official_eleven_in_place_of_a_prediction_for_that_match(tmp_path):
+    """From about an hour before kickoff the eleven is known: the page draws
+    the team sheet (no start %, a ring on a man we had not predicted), says
+    how the prediction did, and keeps the predicted eleven only for ANOTHER
+    match (the next one, once this one has kicked off)."""
+    from tests.test_league_page import _lineup, _sheet
+    from web import league_page as L
+
+    with W.app.test_client() as client:
+        html = client.get("/league/Inter", follow_redirects=True).get_data(as_text=True)
+    script = "\n".join(block["body"] for block in _inline_scripts(html))
+    sheet = _sheet()
+    sheet["eleven"][10] = "<i>Man 11</i>"  # a name is the source's text
+    club = {"team": "Inter", "color": "#00239c", "official": L.official_xi(sheet), "lineup": L.predicted_xi(_lineup(True))}
+    program = "\n".join([
+        "const N = { esc: (s) => String(s ?? '').replace(/[&<>\"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'})[c]),"
+        " has: (v) => v !== null && v !== undefined && !Number.isNaN(v), kit: (c) => c,"
+        " time: { day: (t) => new Date(t).toISOString().slice(0, 10), age: (t) => 'some time' } };",
+        "const playerHref = (n) => '/league/Inter/' + encodeURIComponent(n);",
+        "const inkOn = () => '#fff';",
+        "const sideHtml = () => '<aside>side</aside>';",
+        *(_function_source(script, name) for name in ("pitchOf", "pitchHtml", "officialHtml", "predictedHtml")),
+        f"const club = {json.dumps(club)};",
+        "const tonight = {...club, next: {match: 'Inter vs Torino'}};",
+        "const after = {...club, next: {match: 'Parma vs Inter'}};",
+        "const unscored = {...tonight, official: {...club.official, predicted_right: null, not_predicted: [], predicted_not_started: []}};",
+        "const placeless = {...tonight, official: {...club.official, xi: club.official.xi.map(p => ({...p, position: null}))}};",
+        "process.stdout.write(JSON.stringify({official: officialHtml(tonight), same: predictedHtml(tonight),"
+        " next: predictedHtml(after), none: officialHtml({...club, official: null}),"
+        " plain: predictedHtml({...club, official: null, next: {match: 'Inter vs Torino'}}), unscored: officialHtml(unscored),"
+        " placeless: officialHtml(placeless)}));",
+    ])
+    path = tmp_path / "official.js"
+    path.write_text(program)
+    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    out = json.loads(run.stdout)
+    assert "<h2>Official eleven</h2>" in out["official"] and "For Inter vs Torino" in out["official"]
+    assert "9 of 11</b> were in the eleven we had predicted" in out["official"]
+    assert "Starting and not predicted: <b>Man 10</b>, <b>&lt;i&gt;Man 11&lt;/i&gt;</b>." in out["official"]
+    assert "Predicted and not starting: <b>Man 20</b>, <b>Man 21</b>." in out["official"]
+    assert "<i>Man 11</i>" not in out["official"]  # text, never markup
+    assert out["official"].count('class="c-pl miss"') == 2 and out["official"].count('class="c-pl"') == 9
+    assert 'class="pc num"' not in out["official"]  # he starts: no percentage is claimed for it
+    assert 'data-age="2026-12-12T18:47:00+00:00"' in out["official"] and "as ESPN published it" in out["official"]
+    # the sheet of the next match itself stands in place of its prediction; of a match under way, above the next one's
+    assert out["same"] == "" and "<h2>Predicted eleven</h2>" in out["next"] and "For Parma vs Inter" in out["next"]
+    assert out["none"] == "" and "<h2>Predicted eleven</h2>" in out["plain"]
+    assert 'class="pc num">86%' in out["plain"]  # the predicted pitch still carries its start %
+    assert "No prediction for this match is on file" in out["unscored"] and "0 of 11" not in out["unscored"]
+    # the pitch has the striker alone up front (ninth in the sheet's list), not whoever is listed last
+    rows = re.findall(r'<div class="c-row">(.*?)</div></div>', out["official"].replace("\n", " "))
+    assert [row.count('class="nm"') for row in rows] == [1, 4, 5, 1] and ">9</span>" in rows[-1]
+    # a sheet that names no place per man is the list as published, never eleven shirts in one row
+    assert 'class="c-pitch"' not in out["placeless"] and "does not say where each man plays" in out["placeless"]
+    listed = out["placeless"].split("<h3>The eleven, 4-2-3-1</h3>")[1].split("</div>")[0]
+    assert listed.count("<a href=") == 11 and listed.count("/league/Inter/Man%20") == 10
+    assert "&lt;i&gt;Man 11&lt;/i&gt;</a>" in listed and "<i>Man 11</i>" not in out["placeless"]

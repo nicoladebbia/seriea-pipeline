@@ -355,6 +355,17 @@ def _mtime_iso(path: Path) -> str:
         return ""
 
 
+def _days_around(stamp) -> set[str]:
+    """The day of an ISO stamp and the days beside it (a sheet confirmed at
+    23:30 UTC is for a match dated the next day in Rome); empty when it cannot
+    be read."""
+    try:
+        at = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return set()
+    return {(at + timedelta(days=d)).strftime("%Y-%m-%d") for d in (-1, 0, 1)}
+
+
 def _load_json(path: Path, default=None):
     """Safely load a JSON file with 60-second mtime-aware cache.
 
@@ -7265,6 +7276,22 @@ def api_team(team_name):
             "measured": gate if isinstance(gate, dict) else None,
             "press_measured": press_gate if isinstance(press_gate, dict) else None,
         }
+
+    # ── 7b. The official team sheet, while it is its match's (about an hour before kickoff, half a day on) ──
+    # with the eleven that was predicted for that match: the file keeps a played fixture's entry as it stood
+    try:
+        from scraper.lineup_fetcher import official_side
+
+        sheet = official_side(team, UPCOMING_DIR / "confirmed_lineups.json")
+    except Exception as e:
+        log.warning("team sheet for %s could not be read: %s: %s", team, type(e).__name__, e)
+        sheet = None
+    if sheet:
+        entry = (lineup_preds.get("matches") or {}).get(sheet["match"]) if isinstance(lineup_preds, dict) else None
+        predicted = (entry or {}).get("home_lineup" if sheet["is_home"] else "away_lineup")
+        same_day = str((entry or {}).get("date") or "")[:10] in _days_around(sheet.get("confirmed_at"))
+        said = predicted if same_day and isinstance(predicted, dict) and predicted else None
+        data["lineup_official"] = {**sheet, "predicted": said}
 
     if not data.get("league"):
         try:

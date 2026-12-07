@@ -224,16 +224,21 @@ def test_espn_parser_on_the_roma_atalanta_specimen(monkeypatch):
     diacritics (Pasalic). A side whose roster is not released yet is dropped."""
     import scraper.espn_lineups as es
 
+    places = ["G", "CD-L", "CD-R", "LB", "RB", "CM", "LM", "RM", "F", "LF", "RF"]  # ESPN's order of a 4-3-3
+
     def roster(team, xi, bench, formation):
         return {"team": {"displayName": team}, "formation": formation,
-                "roster": [{"starter": True, "athlete": {"displayName": n}} for n in xi]
-                + [{"starter": False, "athlete": {"displayName": n}} for n in bench]}
+                "roster": [{"starter": True, "athlete": {"displayName": n}, "position": {"abbreviation": place}}
+                           for n, place in zip(xi, places)]
+                + [{"starter": False, "athlete": {"displayName": n}, "position": {"abbreviation": "SUB"}} for n in bench]}
     summary = {"rosters": [roster("AS Roma", [f"R{i}" for i in range(11)], ["Matìas Soulè"], "3-4-1-2"),
                            roster("Atalanta", ["Marco Carnesecchi", "Éderson"] + [f"A{i}" for i in range(9)],
                                   ["Mario Pasalic", "Giacomo Raspadori"], "4-3-3")]}
     parsed = es.parse_summary_rosters(summary)
     assert set(parsed) == {"Roma", "Atalanta"}          # canonical names, not ESPN's
     assert "Mario Pasalic" in parsed["Atalanta"]["bench"] and parsed["Atalanta"]["formation"] == "4-3-3"
+    # each starter's own place, in the order of the eleven: the list is not in the order of the shape
+    assert parsed["Atalanta"]["slots"] == places and parsed["Atalanta"]["xi"][8] == "A6"
     partial = {"rosters": [roster("AS Roma", ["R1"], [], "")]}
     assert es.parse_summary_rosters(partial) == {}
 
@@ -253,6 +258,7 @@ def test_espn_parser_on_the_roma_atalanta_specimen(monkeypatch):
     assert set(out) == {"Roma vs Atalanta"}
     sheet = out["Roma vs Atalanta"]
     assert sheet["source_api"] == "espn" and sheet["away_lineup"][1] == "Éderson" and len(sheet["away_bench"]) == 2
+    assert sheet["home_slots"] == places and sheet["away_slots"] == places  # kept with the sheet, a place per man
     assert calls == [("scoreboard", {"dates": "20260905"}), ("summary", {"event": "401874781"})]
     assert es.fetch_lineups_espn(odds, league="ligue_1") == {}   # no ESPN code mapped: nothing, no error
 
@@ -404,6 +410,53 @@ def test_merge_drops_a_sheet_older_than_half_a_day_and_one_nobody_can_date(tmp_p
     assert lf.fresh_sheets(path, now) == {}
     path.write_text(json.dumps({"matches": {"Nobody vs Knows": {}}}))
     assert lf.fresh_sheets(path, now) == {}
+
+
+def test_a_clubs_official_eleven_is_its_fresh_sheets_side_and_nothing_older_or_partial(tmp_path):
+    """The one reader for "the official eleven": a sheet of another day is not
+    answered (the file keeps it until a later run replaces it, and the same
+    two clubs meet again), and a roster half released is not a team sheet."""
+    from datetime import UTC, datetime
+    now = datetime(2026, 12, 7, 19, 30, tzinfo=UTC)
+    names = lambda club: [f"{club} {n}" for n in range(1, 12)]  # noqa: E731
+    path = tmp_path / "confirmed_lineups.json"
+    path.write_text(json.dumps({
+        "fetched_at": "2026-12-07T18:50:00+00:00",
+        "matches": {
+            "Fiorentina vs Cagliari": {
+                "home_team": "Fiorentina", "away_team": "Cagliari", "confirmed_at": "2026-12-07T18:47:00+00:00",
+                "home_lineup": names("Viola"), "away_lineup": names("Casteddu"), "home_formation": "4-3-3",
+                "away_formation": "4-3-2-1", "home_bench": ["Viola 12", "", None], "source_api": "espn",
+                "home_slots": ["G", *["CD"] * 4, *["CM"] * 3, *["F"] * 3], "away_slots": ["G", "CD"],  # one short list
+            },
+            "Milan vs Parma": {  # last night's: history
+                "home_team": "Milan", "away_team": "Parma", "confirmed_at": "2026-12-06T18:47:00+00:00",
+                "home_lineup": names("Milan"), "away_lineup": names("Parma"),
+            },
+            "Roma vs Lazio": {  # the roster is out for one side only
+                "home_team": "Roma", "away_team": "Lazio", "confirmed_at": "2026-12-07T19:00:00+00:00",
+                "home_lineup": names("Roma"), "away_lineup": names("Lazio")[:8],
+            },
+        },
+    }))
+    home = lf.official_side("Fiorentina", path, now)
+    assert home == {
+        "match": "Fiorentina vs Cagliari", "is_home": True, "opponent": "Cagliari", "formation": "4-3-3",
+        "eleven": names("Viola"), "bench": ["Viola 12"], "confirmed_at": "2026-12-07T18:47:00+00:00", "source": "espn",
+        "slots": ["G", *["CD"] * 4, *["CM"] * 3, *["F"] * 3],
+    }
+    away = lf.official_side("Cagliari", path, now)
+    assert away["is_home"] is False and away["eleven"] == names("Casteddu") and away["formation"] == "4-3-2-1"
+    assert away["opponent"] == "Fiorentina" and away["bench"] == []
+    assert away["slots"] is None  # a place for two men of eleven is no place per man
+    assert lf.official_side("Milan", path, now) is None and lf.official_side("Parma", path, now) is None
+    assert lf.official_side("Roma", path, now)["eleven"] == names("Roma")
+    assert lf.official_side("Roma", path, now)["slots"] is None  # a sheet kept before sheets carried them
+    assert lf.official_side("Lazio", path, now) is None  # eight names are not an eleven
+    assert lf.official_side("Inter", path, now) is None
+    # half a day after it was confirmed the sheet is history for this reader too
+    assert lf.official_side("Fiorentina", path, datetime(2026, 12, 8, 7, 0, tzinfo=UTC)) is None
+    assert lf.official_side("Fiorentina", tmp_path / "absent.json", now) is None
 
 
 def test_late_sheet_retriggers_the_prediction_update():

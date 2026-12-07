@@ -76,6 +76,9 @@
 .c-pl a { display: flex; flex-direction: column; align-items: center; gap: 5px; max-width: 100%; border-radius: 12px; padding: 2px 4px; }
 .c-meta { position: absolute; left: 16px; bottom: 14px; font-size: 12px; color: var(--flood-2); }
 .c-meta b { font-family: var(--display); font-weight: 800; font-size: 22px; color: var(--flood); display: block; }
+/* the official team sheet: a man we had not predicted wears the sodium ring */
+.c-pl.miss .shirt { box-shadow: 0 0 0 2px var(--sodium), 0 6px 14px rgba(0, 0, 0, .4); }
+.c-official { display: inline-block; margin-left: 2px; padding: 3px 10px; border-radius: var(--r-pill); background: var(--sodium-soft); color: var(--sodium); font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; vertical-align: middle; }
 .c-side { display: flex; flex-direction: column; gap: 16px; }
 .c-card { border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); padding: 18px 20px; }
 .c-card h3 { font-size: 14px; font-weight: 700; margin-bottom: 10px; }
@@ -235,20 +238,59 @@ function formHtml(d) {
       <div><span class="r">${RESULT_WORD[m.result] || ''}</span><div class="xg num">${xg}</div></div></div>`;
   }).join('')}</div>`;
 }
-function pitchHtml(d) {
-  const lp = d.lineup;
-  if (!lp) return '<div class="n-state">No predicted eleven on file for the next match.</div>';
+// One pitch for both elevens: the predicted one (a start % under a man while the gate passes) and the
+// official one (no percentage: he starts; a ring on a man we had not predicted).
+function pitchOf(d, xi, formation, note, label) {
   const kit = N.kit(d.color), ink = inkOn(d.color);
-  const groups = ['G', 'D', 'M', 'F'].map(g => lp.xi.filter(p => p.position === g)).filter(g => g.length);
-  const other = lp.xi.filter(p => !['G', 'D', 'M', 'F'].includes(p.position));
+  const groups = ['G', 'D', 'M', 'F'].map(g => xi.filter(p => p.position === g)).filter(g => g.length);
+  const other = xi.filter(p => !['G', 'D', 'M', 'F'].includes(p.position));
   if (other.length) groups.push(other);
-  const token = p => `<div class="c-pl"><a href="${playerHref(p.name)}"><span class="shirt num">${N.esc(p.number ?? '')}</span>
+  const token = p => `<div class="c-pl${p.predicted === false ? ' miss' : ''}"><a href="${playerHref(p.name)}"><span class="shirt num">${N.esc(p.number ?? '')}</span>
     <span class="nm">${N.esc(String(p.name || '').split(' ').slice(-1)[0])}</span></a>${N.has(p.start_pct) ? `<span class="pc num">${Math.round(p.start_pct)}%</span>` : ''}</div>`;
-  const shape = lp.formation ? `<b>${N.esc(lp.formation)}</b>${N.has(lp.formation_count) && N.has(lp.formation_of) ? `${lp.formation_count} of last ${lp.formation_of}` : ''}` : '';
-  return `<div class="c-pitch" style="--kit:${kit};--ink:${ink}" role="img" aria-label="Predicted eleven, ${N.esc(lp.formation || '')}: ${N.esc(lp.xi.map(p => p.name).join(', '))}">
+  const shape = formation ? `<b>${N.esc(formation)}</b>${N.esc(note || '')}` : '';
+  return `<div class="c-pitch" style="--kit:${kit};--ink:${ink}" role="img" aria-label="${N.esc(label)}, ${N.esc(formation || '')}: ${N.esc(xi.map(p => p.name).join(', '))}">
     <i class="ln half"></i><i class="ln circ"></i><i class="ln box"></i><i class="ln six"></i>
     <div class="c-meta">${shape}</div>
     <div class="c-rows">${groups.map(g => `<div class="c-row">${g.map(token).join('')}</div>`).join('')}</div></div>`;
+}
+function pitchHtml(d) {
+  const lp = d.lineup;
+  if (!lp) return '<div class="n-state">No predicted eleven on file for the next match.</div>';
+  const count = N.has(lp.formation_count) && N.has(lp.formation_of) ? `${lp.formation_count} of last ${lp.formation_of}` : '';
+  return pitchOf(d, lp.xi, lp.formation, count, 'Predicted eleven');
+}
+// The official team sheet, from about an hour before kickoff: it is the eleven, so it stands in place of
+// a prediction for that match. Names are the source's text: escaped, never markup.
+function officialHtml(d) {
+  const of = d.official;
+  if (!of || !(of.xi || []).length) return '';
+  const names = list => list.map(n => `<b>${N.esc(n)}</b>`).join(', ');
+  const missed = of.not_predicted || [], wrong = of.predicted_not_started || [];
+  const scored = N.has(of.predicted_right)
+    ? `<p><b class="num">${N.esc(of.predicted_right)} of ${of.xi.length}</b> were in the eleven we had predicted.${missed.length ? ` Starting and not predicted: ${names(missed)}.` : ''}${wrong.length ? ` Predicted and not starting: ${names(wrong)}.` : ''}</p>`
+    : '<p>No prediction for this match is on file to hold against it.</p>';
+  const bench = (of.bench || []).map(n => `<a href="${playerHref(n)}">${N.esc(n)}</a>`).join('');
+  // a pitch needs a line per man; a sheet that names no places (a backup source's) is the list as published
+  const placed = of.xi.every(p => ['G', 'D', 'M', 'F'].includes(p.position));
+  const eleven = placed ? pitchOf(d, of.xi, of.formation, '', 'Official eleven')
+    : `<div class="c-card"><h3>The eleven${of.formation ? `, ${N.esc(of.formation)}` : ''}</h3>
+        <div class="c-bench">${of.xi.map(p => `<a href="${playerHref(p.name)}">${N.esc(p.name)}</a>`).join('')}</div>
+        <p class="c-note">In the sheet's own order: it does not say where each man plays.</p></div>`;
+  return `<div class="c-sec"><h2>Official eleven</h2><span>For ${N.esc(of.match || '')} <b class="c-official">Team sheet</b></span></div>
+    <div class="c-grid">${eleven}
+    <div class="c-side">
+      <div class="c-card"><h3>The team sheet</h3>
+        <p>The eleven the club has named${of.source ? `, as ${N.esc(String(of.source).toUpperCase())} published it` : ''}. Nothing here is predicted.</p>
+        ${of.confirmed_at ? `<p class="c-note">On file <span data-age="${N.esc(of.confirmed_at)}">${N.esc(N.time.age(Date.parse(of.confirmed_at)))}</span> ago.</p>` : ''}</div>
+      <div class="c-card"><h3>Against our prediction</h3>${scored}${missed.length ? '<p class="c-note">A ringed shirt is a man we had not predicted.</p>' : ''}</div>
+      ${bench ? `<div class="c-card"><h3>Bench</h3><div class="c-bench">${bench}</div></div>` : ''}
+    </div></div>`;
+}
+// The prediction for the next match, unless the official sheet of that very match is out.
+function predictedHtml(d) {
+  if (d.official && d.next && d.official.match === d.next.match) return '';
+  return `<div class="c-sec"><h2>Predicted eleven</h2><span>${d.next ? `For ${N.esc(d.next.match)}` : ''}${d.lineup && d.lineup.record_through ? `, record through ${N.esc(N.time.day(Date.parse(d.lineup.record_through)))}` : ''}</span></div>
+    <div class="c-grid">${pitchHtml(d)}${sideHtml(d)}</div>`;
 }
 // Why an eleven may still change: a match outside the league comes first (its
 // sheet is read the moment it is played), or the fixture is two rounds out.
@@ -354,8 +396,8 @@ function renderClub(d) {
   const keep = form ? form.scrollLeft : 0;
   N.patch(N.$('#c-body'), `
     <div class="c-sec"><h2>Form</h2><span>Last ${(d.form || []).length} league matches, newest first</span></div><div id="c-formbox">${formHtml(d)}</div>
-    <div class="c-sec"><h2>Predicted eleven</h2><span>${d.next ? `For ${N.esc(d.next.match)}` : ''}${d.lineup && d.lineup.record_through ? `, record through ${N.esc(N.time.day(Date.parse(d.lineup.record_through)))}` : ''}</span></div>
-    <div class="c-grid">${pitchHtml(d)}${sideHtml(d)}</div>
+    ${officialHtml(d)}
+    ${predictedHtml(d)}
     ${leadersHtml(d)}
     <div class="c-sec"><h2>The club</h2></div>
     <div class="c-tabs" role="tablist" aria-label="Club views">${[['squad', 'Squad'], ['transfers', 'Transfers'], ['seasons', 'Seasons']].map(([k, l]) =>

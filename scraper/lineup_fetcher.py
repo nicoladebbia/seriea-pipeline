@@ -32,6 +32,7 @@ from config.settings import DATA_DIR, atomic_write_json
 from config.team_names import normalize_team as _canonical_normalize
 
 LINEUP_CHAIN_FILE = DATA_DIR / "upcoming" / "lineup_chain_status.json"
+CONFIRMED_PATH = DATA_DIR / "upcoming" / "confirmed_lineups.json"
 # A team sheet belongs to one match: half a day after it was confirmed it is history.
 SHEET_KEEP_HOURS = 12.0
 # A sheet is DUE when kickoff is this close: sources publish ~T-60..T-50 and the
@@ -72,6 +73,46 @@ def fresh_sheets(path: Path, now: Optional[datetime] = None) -> Dict[str, dict]:
         if when is not None and 0 <= (now - when).total_seconds() <= SHEET_KEEP_HOURS * 3600:
             out[match_key] = sheet
     return out
+
+
+def official_side(team: str, path: Optional[Path] = None, now: Optional[datetime] = None) -> Optional[dict]:
+    """The club's eleven from a team sheet on file that is still its match's
+    (``fresh_sheets``): the official one, as the source published it.
+
+    ``match`` ("Home vs Away"), ``is_home``, ``opponent``, ``formation``,
+    ``eleven`` (eleven names, in the source's order), ``slots`` (the source's
+    own place for each of them, in the same order; None when the sheet does
+    not carry one per man), ``bench``, ``confirmed_at``, ``source``. None with
+    no fresh sheet naming the club, or
+    a side that is not eleven names: a roster a source has half released is a
+    list of men, not a team sheet. The one reader for a page or a tool that
+    shows "the official eleven": a sheet of another day is never answered,
+    which a lookup by the two clubs' names alone does (the file keeps a sheet
+    until a later run replaces it, and the same two clubs meet again)."""
+    want = _canonical_normalize(team)
+    for match_key, sheet in fresh_sheets(path or CONFIRMED_PATH, now).items():
+        home = _canonical_normalize(str(sheet.get("home_team") or ""))
+        away = _canonical_normalize(str(sheet.get("away_team") or ""))
+        if want not in (home, away):
+            continue
+        side = "home" if want == home else "away"
+        eleven = sheet.get(f"{side}_lineup")
+        if not isinstance(eleven, list) or len(eleven) != 11 or not all(isinstance(n, str) and n for n in eleven):
+            return None
+        bench = sheet.get(f"{side}_bench")
+        slots = sheet.get(f"{side}_slots")
+        return {
+            "match": match_key,
+            "is_home": side == "home",
+            "opponent": away if side == "home" else home,
+            "formation": sheet.get(f"{side}_formation") or None,
+            "eleven": list(eleven),
+            "slots": list(slots) if isinstance(slots, list) and len(slots) == len(eleven) else None,
+            "bench": [n for n in bench if isinstance(n, str) and n] if isinstance(bench, list) else [],
+            "confirmed_at": sheet.get("confirmed_at") or None,
+            "source": sheet.get("source_api") or None,
+        }
+    return None
 
 
 def merge_sheets(new: Dict[str, dict], on_file: Dict[str, dict], now: datetime) -> Dict[str, dict]:

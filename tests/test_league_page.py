@@ -208,6 +208,90 @@ def test_the_press_eleven_and_the_ties_before_the_match_reach_the_page_as_the_fi
     assert bare["measured"] is None
 
 
+# The places ESPN gives the eleven of each shape, in ITS order (the summaries of 2026-27): the starters are
+# not listed in the order of the shape. In a 4-2-3-1 the striker is ninth, before two of the three behind him.
+ESPN_ORDER = {
+    "4-2-3-1": ["G", "CD-L", "CD-R", "LB", "RB", "AM", "LM", "RM", "F", "AM-L", "AM-R"],
+    "3-4-2-1": ["G", "CD", "CD-L", "CD-R", "CM-L", "CM-R", "LM", "RM", "F", "CF-L", "CF-R"],
+    "4-3-3": ["G", "CD-L", "CD-R", "LB", "RB", "CM", "LM", "RM", "F", "LF", "RF"],
+}
+
+
+def _sheet(source="espn", formation="4-2-3-1", predicted=True, slots=True):
+    """A club's official side as the code makes it: a roster of ESPN's shape through the summary parser, kept
+    as the fetch keeps a sheet, read back by ``lineup_fetcher.official_side``; with the eleven we had predicted.
+    ``slots=False`` is a sheet that names no place per man (a backup source's, or one kept before they were)."""
+    import json
+    import tempfile
+    from pathlib import Path
+
+    from scraper import espn_lineups as es
+    from scraper import lineup_fetcher as lf
+
+    def roster(team, prefix):
+        return {
+            "team": {"displayName": team},
+            "formation": formation,
+            "roster": [
+                {"starter": True, "athlete": {"displayName": f"{prefix} {n}"}, "position": {"abbreviation": place}}
+                for n, place in enumerate(ESPN_ORDER[formation], 1)
+            ]
+            + [{"starter": False, "athlete": {"displayName": f"{prefix} 12"}, "position": {"abbreviation": "SUB"}}],
+        }
+
+    sides = es.parse_summary_rosters({"rosters": [roster("Inter", "Man"), roster("Torino", "Toro")]})
+    kept = {"home_team": "Inter", "away_team": "Torino", "source_api": source, "confirmed_at": "2026-12-12T18:47:00+00:00"}
+    for side, club in (("home", "Inter"), ("away", "Torino")):
+        kept |= {f"{side}_lineup": sides[club]["xi"], f"{side}_bench": sides[club]["bench"]}
+        kept |= {f"{side}_formation": sides[club]["formation"]}
+        if slots:
+            kept[f"{side}_slots"] = sides[club]["slots"]
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "confirmed_lineups.json"
+        path.write_text(json.dumps({"matches": {"Inter vs Torino": kept}}))
+        off = lf.official_side("Inter", path, datetime(2026, 12, 12, 19, 0, tzinfo=UTC))
+    ours = [{"name": f"Man {n}", "shirt_number": n, "position": "M"} for n in (*range(1, 10), 20, 21)]
+    said = {"predicted_xi": ours, "bench": [{"name": "MAN 10", "shirt_number": 10, "position": "F"}]}
+    return off | {"predicted": said if predicted else None}
+
+
+def test_the_official_eleven_is_the_sheets_own_and_says_how_the_prediction_did():
+    out = L.official_xi(_sheet())
+    assert out["match"] == "Inter vs Torino" and out["formation"] == "4-2-3-1" and out["source"] == "espn"
+    assert [m["name"] for m in out["xi"]] == [f"Man {n}" for n in range(1, 12)]  # the sheet's order, nobody dropped
+    # a man's line is the sheet's own place for him: the striker is ninth in the list, the two beside the
+    # number ten are after him. Read from the order of the list, he was drawn in midfield and one of them up front
+    assert [m["position"] for m in out["xi"]] == ["G", *"DDDD", *"MMM", "F", "M", "M"]
+    assert "".join(m["position"] for m in L.official_xi(_sheet(formation="3-4-2-1"))["xi"]) == "GDDDMMMMFFF"
+    assert "".join(m["position"] for m in L.official_xi(_sheet(formation="4-3-3"))["xi"]) == "GDDDDMMMFFF"
+    # the number is the record's (case and accents aside); a man the prediction never listed has none
+    assert out["xi"][8] == {"name": "Man 9", "number": 9, "position": "F", "predicted": True}
+    assert out["xi"][9] == {"name": "Man 10", "number": 10, "position": "M", "predicted": False}
+    assert out["xi"][10] == {"name": "Man 11", "number": None, "position": "M", "predicted": False}
+    assert out["predicted_right"] == 9 and out["not_predicted"] == ["Man 10", "Man 11"]
+    assert out["predicted_not_started"] == ["Man 20", "Man 21"] and out["bench"] == ["Man 12"]
+
+    # a sheet that names no place per man: the line is the one the record has him in, or nobody's
+    placeless = L.official_xi(_sheet(slots=False))
+    assert [m["position"] for m in placeless["xi"]] == [*"MMMMMMMMM", "F", None]
+    assert placeless["predicted_right"] == 9
+
+    # a backup source writes its own names ("L. Martínez"): they are not held against ours, and a count
+    # nobody can take is None, never "2 of 11"
+    other = L.official_xi(_sheet(source="football-data", slots=False))
+    assert other["source"] == "football-data" and other["predicted_right"] is None
+    assert other["not_predicted"] == [] and other["predicted_not_started"] == []
+    assert all(m["predicted"] is None and m["position"] is None and m["number"] is None for m in other["xi"])
+
+    # no prediction for this match on file: a count nobody took is None, never 0 of 11
+    bare = L.official_xi(_sheet(predicted=False))
+    assert bare["predicted_right"] is None and bare["not_predicted"] == [] and bare["predicted_not_started"] == []
+    assert all(m["predicted"] is None and m["number"] is None for m in bare["xi"])
+    assert "".join(m["position"] for m in bare["xi"]) == "GDDDDMMMFMM"  # the places are the sheet's own
+    for nothing in (None, {}, {"eleven": ["a"] * 10}, "sheet"):
+        assert L.official_xi(nothing) is None
+
+
 def test_the_next_match_carries_the_ou_model_and_nothing_of_the_1x2():
     up = {"match": "Inter vs Torino", "is_home": True, "over_2_5": 0.54, "home_win_prob": 0.7, "predicted_outcome": "H"}
     n = L.next_match("Inter", up, ART)

@@ -162,6 +162,50 @@ def test_the_predicted_eleven_comes_with_what_its_start_probability_is_worth(clu
 
 
 
+def test_the_official_sheet_comes_with_the_prediction_for_that_match_and_no_other(club, tmp_path):
+    """A club's team sheet, while it is its match's, with the eleven that was
+    predicted for THAT match: the predictions file keeps a played fixture's
+    entry, and the same two clubs meet again. A sheet nobody can hold a
+    prediction against still comes, with none."""
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    men = [f"Man {n}" for n in range(1, 12)]
+    sheet = {"home_team": "Inter", "away_team": "Torino", "confirmed_at": (now - timedelta(hours=1)).isoformat(),
+             "home_lineup": men, "away_lineup": [f"Toro {n}" for n in range(1, 12)], "home_formation": "3-5-2",
+             "home_slots": ["G", *["CD"] * 3, *["CM"] * 5, "CF-L", "CF-R"], "source_api": "espn"}
+    said = {"predicted_xi": [{"name": "Man 1"}], "bench": []}
+    upcoming = tmp_path / "upcoming"
+
+    def served(club_name, entry_day, sheet_on_file=sheet):
+        (upcoming / "confirmed_lineups.json").write_text(json.dumps({"matches": {"Inter vs Torino": sheet_on_file}}))
+        (upcoming / "lineup_predictions.json").write_text(json.dumps(
+            {"teams": {}, "matches": {"Inter vs Torino": {"date": entry_day, "home_lineup": said, "away_lineup": {}}}}
+        ))
+        W._json_cache.clear()
+        with W.app.test_client() as client:
+            return client.get(f"/api/team/{club_name}").get_json().get("lineup_official")
+
+    today = now.strftime("%Y-%m-%d")
+    official = served("Inter", today)
+    assert official["match"] == "Inter vs Torino" and official["is_home"] is True and official["eleven"] == men
+    assert official["slots"][0] == "G" and official["source"] == "espn" and official["predicted"] == said
+    # a sheet confirmed late in the evening (UTC) is for a match dated the day after in Rome, and the other way
+    assert served("Inter", (now + timedelta(days=1)).strftime("%Y-%m-%d"))["predicted"] == said
+    # an entry of another day is another match's: the sheet comes, no prediction is held against it
+    assert served("Inter", (now - timedelta(days=7)).strftime("%Y-%m-%d"))["predicted"] is None
+    assert served("Inter", "")["predicted"] is None
+    # the away side has its own eleven, and a side the file predicted nothing for has no prediction
+    away = served("Torino", today)
+    assert away["is_home"] is False and away["eleven"][0] == "Toro 1" and away["predicted"] is None
+    # yesterday's sheet is history, and a club with no sheet has no block
+    assert served("Inter", today, sheet | {"confirmed_at": (now - timedelta(hours=13)).isoformat()}) is None
+    assert served("Atalanta", today) is None
+    assert W._days_around("2026-12-07T23:30:00+00:00") == {"2026-12-06", "2026-12-07", "2026-12-08"}
+    assert W._days_around("yesterday") == set() and W._days_around(None) == set()
+
+
 def test_the_next_fixtures_over_2_5_is_the_ou_models_number_or_nothing(club, tmp_path):
     """The card said Over 2.5 YES / NO: "the xG models' two numbers add up to
     more than 2.5", a flag on the prediction row (`over_25`). That sum carries
