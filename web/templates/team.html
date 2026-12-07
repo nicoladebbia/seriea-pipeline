@@ -19,14 +19,6 @@
     .team-header__name { font-size:22px; font-weight:700; color:var(--text-primary); }
     .team-header__badges { display:flex; align-items:center; gap:var(--space-2); }
     .team-header__form { display:flex; align-items:center; gap:4px; }
-    .form-dot {
-      width:26px; height:26px; border-radius:50%; display:flex; align-items:center;
-      justify-content:center; font-size:10px; font-weight:700; color:#fff;
-    }
-    .form-dot--W { background:var(--green); }
-    .form-dot--D { background:var(--amber); }
-    .form-dot--L { background:var(--red); }
-    .form-dot--X { background:var(--bg-tertiary); }
 
     /* Stats grid (reuses pipe-stat pattern from system/dashboard) */
     .team-stats-grid {
@@ -781,12 +773,6 @@
     .season-card .team-table td a { color:#a78bfa; text-decoration:none; }
     .season-card .team-table td a:hover { color:#c4a8ff; }
 
-    /* form-dot helper (legacy form dots) */
-    .form-dot { width:24px; height:24px; border-radius:6px; display:flex; align-items:center; justify-content:center; font-size:10px; font-weight:800; color:#fff; }
-    .form-dot--W { background:linear-gradient(180deg,#4ade80,#10b981); }
-    .form-dot--D { background:linear-gradient(180deg,#a3aebd,#64748b); }
-    .form-dot--L { background:linear-gradient(180deg,#fb7185,#ef4444); }
-    .form-dot--X { background:rgba(255,255,255,0.06); }
 
     /* Pitch-formation legend (used in lineup card) */
     .pitch-legend__dot { display:inline-block; width:10px; height:10px; border-radius:50%; }
@@ -867,10 +853,6 @@
       </div>
     </div>
 
-    <!-- legacy hidden anchors so existing JS keeps working -->
-    <span id="position-badge" style="display:none;"></span>
-    <span id="elo-badge" style="display:none;"></span>
-    <span id="form-dots" style="display:none;"></span>
 
     <!-- ── Glass Tabs ───────────────────────────────────────── -->
     <div class="glass-tabs" role="tablist">
@@ -1295,14 +1277,7 @@ async function loadTeam() {
 function renderOverview(data) {
   const o = data.overview || {};
 
-  // Position & Elo badges (legacy hidden anchors)
-  if (o.position) {
-    document.getElementById('position-badge').textContent = '#' + o.position;
-  }
   const stats = data.stats || {};
-  if (stats.current_elo) {
-    document.getElementById('elo-badge').textContent = 'Elo ' + Math.round(stats.current_elo);
-  }
 
   // New glassmorphism hero
   renderHero(data);
@@ -1348,9 +1323,6 @@ function renderOverview(data) {
 
   // Lineup prediction compact view in overview
   renderOverviewLineup(data.lineup_prediction || {});
-
-  // Form dots
-  renderFormDots(data.form || data.match_history || []);
 
   // Recent form detail
   renderFormDetail(data.match_history || []);
@@ -1964,29 +1936,6 @@ function renderOverviewLineup(lp) {
       </div>
     </div>
   </div>`;
-}
-
-function renderFormDots(form) {
-  const container = document.getElementById('form-dots');
-  let items = [];
-
-  if (Array.isArray(form)) {
-    items = form.slice(0, 5);
-  }
-
-  if (items.length === 0) return;
-
-  container.innerHTML = items.map(item => {
-    let result = '';
-    if (typeof item === 'string') {
-      result = item.toUpperCase();
-    } else if (typeof item === 'object') {
-      result = (item.result || '').toUpperCase();
-    }
-    const r = result.charAt(0);
-    const cls = r === 'W' ? 'form-dot--W' : r === 'D' ? 'form-dot--D' : r === 'L' ? 'form-dot--L' : 'form-dot--X';
-    return `<div class="form-dot ${cls}">${r || '?'}</div>`;
-  }).join('');
 }
 
 function renderFormDetail(history) {

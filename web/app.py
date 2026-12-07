@@ -6692,7 +6692,6 @@ def api_team(team_name):
     data = {
         "team": team,
         "overview": {},
-        "form": [],
         "match_history": [],
         "stats": {},
         "upcoming": {},
@@ -6745,7 +6744,6 @@ def api_team(team_name):
     if isinstance(form_data, dict):
         team_form = form_data.get("teams", {}).get(team, form_data.get(team, {}))
         if isinstance(team_form, dict):
-            data["form"] = team_form.get("results", team_form.get("form", []))
             data["form_stats"] = {
                 "ppg": team_form.get("ppg"),
                 "wins": team_form.get("wins"),
@@ -6757,8 +6755,6 @@ def api_team(team_name):
                 "home_form_status": team_form.get("home_form_status"),
                 "away_form_status": team_form.get("away_form_status"),
             }
-        elif isinstance(team_form, list):
-            data["form"] = team_form
 
     # ── 3. Match history from features.parquet (wide-format: one row per match) ──
     try:
