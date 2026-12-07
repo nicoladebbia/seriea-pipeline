@@ -30,7 +30,7 @@ import pytest
 import web.app as W
 from scripts.analysis import player_history as H
 
-TEMPLATE = Path(W.__file__).parent / "templates" / "player.html"
+TEMPLATE = Path(W.__file__).parent / "templates" / "league_player.html"
 
 # Every stat the page once showed that the record does not hold.
 UNSOURCED = (
@@ -485,9 +485,9 @@ def test_a_man_who_moved_in_january_has_his_new_clubs_value_fee_and_header(pages
         assert (arrival["club"], arrival["fee_eur"], arrival["from_club"]) == ("Roma", 12_000_000, "Genoa CFC")
         assert mover["season_stats"]["goals"] == 3 and mover["career"]["matches"] == 2
         assert [(h["season"], h["team"]) for h in mover["market_value_history"]] == [("2025-2026", "Roma")]
-    # the bar above the page is written from the link's club and corrected from the payload
+    # the header and the way back name the club the payload says he is at, not the club the link was on
     page = TEMPLATE.read_text()
-    assert 'id="player-club"' in page and "club.textContent = data.player.team" in page
+    assert "${N.esc(p.team)}</a>" in page and "N.url.club(p.team)" in page
 
 
 def test_the_seasons_are_the_folders_not_a_list_in_the_code(pages, tmp_path):
@@ -577,14 +577,14 @@ def test_the_page_says_why_it_is_empty(pages, tmp_path):
     W._parquet_cache.clear()
     assert _player(pages, "Inter", "Lautaro Martínez")["record"] == "unreadable"
     page = TEMPLATE.read_text()
-    assert "data.record === 'unreadable'" in page and "data.record === 'no_player'" in page
+    assert "d.record === 'unreadable'" in page and "The match record holds no player called" in page
 
 
 def test_a_name_with_an_apostrophe_reaches_the_api(pages):
     assert _player(pages, "Cagliari", "M'Bala Nzola")["record"] == "ok"
-    html = pages.get("/player/Cagliari/M'Bala Nzola").get_data(as_text=True)
+    html = pages.get("/league/Cagliari/M'Bala Nzola").get_data(as_text=True)
     # the script holds the name as a JSON string, not as HTML text (&#39;)
-    assert 'const PLAYER_NAME = "M\\u0027Bala Nzola";' in html
+    assert 'PNAME = "M\\u0027Bala Nzola";' in html
     assert '&#39;Bala Nzola";' not in html
 
 

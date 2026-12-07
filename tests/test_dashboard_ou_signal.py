@@ -140,19 +140,6 @@ def test_a_rejection_at_a_negative_edge_is_not_called_near():
     assert _ou_signal("Frosinone vs Inter", "serie_a", GP, TOTALS, None, short, True)["bet"]["status"] == "near_miss"
 
 
-def test_the_template_knows_every_status_the_endpoint_can_send():
-    from pathlib import Path
-
-    import web.app as wa
-
-    page = (Path(wa.__file__).parent / "templates" / "dashboard.html").read_text()
-    for status in ("selected", "candidate", "near_miss", "no_edge", "gated", "no_odds", "no_model"):
-        assert f"case '{status}':" in page, status
-        assert f"{status}:" in page.split("const _BET_TIER = {")[1].split("}")[0], status
-    detail = (Path(wa.__file__).parent / "templates" / "prediction_detail.html").read_text()
-    assert "no_edge:" in detail and "near_miss:" in detail
-
-
 def test_a_rejection_inside_the_band_is_a_near_miss_with_the_gates_reason():
     """A positive edge the gate priced and refused is NEAR whatever refused it,
     and carries the gate's own reason. There is no "vetoed" tier: the factor
@@ -170,9 +157,9 @@ def test_a_rejection_inside_the_band_is_a_near_miss_with_the_gates_reason():
     assert s["bet"]["reason"] == "no_pinnacle_reference"
     assert s["bet"]["edge_pct"] == 7.5
     templates = Path(wa.__file__).parent / "templates"
-    for page in ("dashboard.html", "prediction_detail.html"):
+    for page in sorted(templates.glob("*.html")):
         # the word, not the letters: a chart's ctx.moveTo( holds them too
-        assert not re.search(r"\bveto(ed|_factor)?\b", (templates / page).read_text(), re.IGNORECASE), page
+        assert not re.search(r"\bveto(ed|_factor)?\b", page.read_text(), re.IGNORECASE), page.name
 
 
 def test_importing_the_web_app_in_a_test_starts_no_background_writer():

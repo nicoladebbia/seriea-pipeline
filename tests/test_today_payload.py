@@ -365,12 +365,15 @@ def test_the_today_endpoint_composes_the_readers_and_writes_nothing(monkeypatch,
         assert "1x2" not in (a["bet_type"] or "").lower()
 
 
-def test_the_old_dashboard_stays_reachable_and_today_is_the_front_page():
+def test_today_is_the_front_page_and_the_old_dashboard_is_gone():
+    from pathlib import Path
+
     with W.app.test_client() as client:
         old = client.get("/old")
         front = client.get("/")
-    assert old.status_code == 200 and "dashboard" in old.get_data(as_text=True).lower()
+    assert old.status_code == 301 and old.headers["Location"].endswith("/")
     assert front.status_code == 200 and 'id="today"' in front.get_data(as_text=True)
+    assert not (Path(W.__file__).parent / "templates" / "dashboard.html").exists()
 
 
 def test_the_new_pages_know_every_status_the_endpoint_can_send():

@@ -457,14 +457,6 @@ class TestDisplayContract:
         assert set(display) == set(TARGETS), "the page lists a market the engine does not price, or misses one"
         assert set(headline) <= set(display)
 
-    def test_template_mk_order_covers_display(self):
-        src = (BASE_DIR / "web" / "templates" / "projections.html").read_text()
-        app_src = (BASE_DIR / "web" / "app.py").read_text()
-        mk_order = self._extract(src, "const MK_ORDER")
-        display = self._extract(app_src, "_FLOOR_DISPLAY_MARKETS")
-        assert set(display) <= set(mk_order), "template would silently drop markets"
-        assert set(mk_order) <= set(TARGETS)
-
     def test_the_match_page_names_every_market_and_no_other(self):
         from web.match_markets import _PLAYER_MARKET_IT
 

@@ -139,9 +139,9 @@ def test_no_stake_multiplier_is_typed_from_three_bets_and_no_report_recounts_the
     app = (ROOT / "web" / "app.py").read_text()
     for name in ("market_adjustments", "drift_report", "prediction_audit", "roi_report", "lessons.json"):
         assert name not in app, f"web/app.py reads {name} again"
-    for page in ("system.html", "analytics.html"):
-        template = (ROOT / "web" / "templates" / page).read_text()
-        assert "drift_report" not in template and "roi_report" not in template, page
+    for page in sorted((ROOT / "web" / "templates").glob("*.html")):
+        template = page.read_text()
+        assert "drift_report" not in template and "roi_report" not in template, page.name
 
 
 def test_one_path_releases_a_model():
@@ -230,6 +230,6 @@ def test_no_draw_adjustment_is_laid_over_the_blend():
     assert derby == before
 
     # no page asks for a score nothing computes any more
-    for page in ("betting.html", "prediction_detail.html"):
-        text = (ROOT / "web" / "templates" / page).read_text()
-        assert "draw_analysis" not in text and "draw_score" not in text, page
+    for page in sorted((ROOT / "web" / "templates").glob("*.html")):
+        text = page.read_text()
+        assert "draw_analysis" not in text and "draw_score" not in text, page.name

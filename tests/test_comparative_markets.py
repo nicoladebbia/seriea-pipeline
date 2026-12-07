@@ -13,9 +13,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
-import shutil
-import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -24,9 +21,7 @@ import pytest
 
 import web.app as W
 from scripts.prediction import comparative_markets as cm
-from tests.test_page_scripts_parse import _inline_scripts
 
-NODE = shutil.which("node")
 CLUBS = [f"Club {i:02d}" for i in range(20)]
 
 
@@ -311,60 +306,3 @@ def test_the_endpoint_sends_nothing_the_page_no_longer_draws(record):
     endpoint = source[source.index("def api_projections(") : source.index("def _club_leagues_dormant(")]
     for name in ("best_bets", "market_calibration", "odds_comparison", "comparison_odds", "grading"):
         assert name not in endpoint.split('"""', 2)[2], name  # the docstring says why they went
-
-
-@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
-def test_the_projections_page_draws_the_payload_and_ranks_what_was_measured_first(record, tmp_path):
-    """The page's whole script, run in node on a payload the endpoint's own
-    functions built. `node --check` cannot see a field the page reads and the
-    endpoint no longer sends, or a helper the page calls and never defined."""
-    with W.app.test_client() as client:
-        html = client.get("/projections").get_data(as_text=True)
-    script = "\n".join(block["body"] for block in _inline_scripts(html) if "pj-container" in block["body"])
-    assert "renderMatch" in script
-    payload = {"generated_at": "2026-12-06T12:00:00+00:00", "count": 1, "projections": [_projection(record)]}
-    program = "\n".join(
-        [
-            "const box = { innerHTML: '', querySelector: () => null };",
-            "const document = { getElementById: (id) => id === 'pj-container' ? box : null };",
-            f"const payload = {json.dumps(payload)};",
-            "const fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve(payload) });",
-            script,
-            "setTimeout(() => process.stdout.write(box.innerHTML), 20);",
-        ]
-    )
-    path = tmp_path / "projections.js"
-    path.write_text(program)
-    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
-    assert run.returncode == 0, run.stderr[:1500]
-    drawn = run.stdout
-    assert "failed:" not in drawn and "Failed to load" not in drawn, drawn[:600]
-    for gone in ("BEST", "VALUE vs", "COMBO", "RESULTS ·", "undefined", "NaN", "signal"):
-        assert gone not in drawn, gone
-    # a name is text, never markup
-    assert "D&#39;Angelo &lt;b&gt;FC&lt;/b&gt;" in drawn and "<b>FC</b>" not in drawn
-    assert "Uno &lt;i&gt;Due&lt;/i&gt;" in drawn and "<i>Due</i>" not in drawn
-
-    measured, fold = drawn.split('<details class="pj-noise">')
-
-    def titles(part: str) -> list[str]:
-        return [re.sub(r"<[^>]+>", "", t).strip() for t in re.findall(r'pj-card__title">(.*?)</div>', part, re.S)]
-
-    top = titles(measured)
-    # measured first: the served 1X2 restated, the simulator's tier-A card, who makes more, the players
-    assert top[0].startswith("Double chance") and "1X2 model" in top[0]
-    assert any(t.startswith("Team to score first") and "tier A" in t for t in top)
-    assert any(t.startswith(cm.STATS["corners"]) and "tier A" in t for t in top)
-    assert any(t.startswith("Players") for t in top)
-    assert "skill +0.052" in measured  # the gate's own number, on the chip
-    # everything nobody scored is behind the fold and says what it is
-    rest = titles(fold)
-    assert rest and all(("display" in t) or ("tier B" in t) or ("tier C" in t) for t in rest), rest
-    assert any(t.startswith("Most likely scores") for t in rest) and any(t.startswith("Minuti") for t in rest)
-    assert f"{len(rest)} more markets" in fold
-    # the three combo cards share one dict: each lists its own rows and no other's
-    combos = re.findall(r'pj-card__title">Combo[^<]*.*?(?=<div class="pj-card|</div></details>)', fold, re.S)
-    assert len(combos) == 3
-    assert "GG &amp; Over" in combos[1] and "1 &amp; Over" not in combos[1] and "1_or_gg" not in "".join(combos)
-    # a player's own markets carry the tier of his role
-    assert "Over 0.5 shots" in measured and "Assist" in measured and measured.count("tier B") >= 1

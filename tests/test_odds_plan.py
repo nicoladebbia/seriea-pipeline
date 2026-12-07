@@ -1711,12 +1711,11 @@ def test_the_web_shows_used_of_the_configured_plan_and_refuses_what_lean_cannot_
     assert (credits["soft_stop"], credits["hard_stop"]) == (of.SOFT_STOP_REMAINING, of.HARD_STOP_REMAINING)
     assert credits["action_costs"] == of.action_cost_estimates()
 
-    quota = client.get("/api/quota").get_json()
-    assert quota["monthly_limit"] == FREE_PLAN and quota["monthly_used"] == 70 and quota["profile"] == "lean"
+    assert client.get("/api/quota").status_code == 404  # /api/credits is the one reader of the plan
     world.seed_usage(of.SOFT_STOP_REMAINING - 1, world.clock.now, 441)
-    assert client.get("/api/quota").get_json()["status"] == "soft_stop"
+    assert client.get("/api/credits").get_json()["status"] == "soft_stop"
     world.seed_usage(of.HARD_STOP_REMAINING - 1, world.clock.now, 489)
-    assert client.get("/api/quota").get_json()["status"] == "hard_stop"
+    assert client.get("/api/credits").get_json()["status"] == "hard_stop"
 
     # the same routes on a paid plan: nothing in the page or the app is a plan of its own
     _use_plan(monkeypatch, 100_000)
@@ -1756,8 +1755,8 @@ def test_a_machine_with_no_key_has_no_credits_and_no_button_that_bills(world, mo
 
 
 def test_the_pages_carry_no_plan_and_no_credit_cost_of_their_own():
-    """Every credit figure on /system and the dashboard comes from the API
-    payloads above: the page that said "of 100,000" was right for one plan."""
+    """Every credit figure on /system comes from the API payloads above: the
+    page that said "of 100,000" was right for one plan."""
     system = (ROOT / "web" / "templates" / "system.html").read_text()
     for action in ("snapshot", "pipeline", "extra_markets", "live_poll", "settle", "smart_refresh"):
         assert f'data-cost="{action}"' in system, f"/system button {action} has no cost slot"
@@ -1766,8 +1765,8 @@ def test_the_pages_carry_no_plan_and_no_credit_cost_of_their_own():
     }  # fmt: skip
     assert not re.search(r"pipe-action__cost[^>]*>\s*~?\d", system), "a hand-typed credit cost is back on /system"
     assert "monthly_limit" in system and "data.refused" in system
-    dashboard = (ROOT / "web" / "templates" / "dashboard.html").read_text()
-    assert "monthly_limit" in dashboard
+    for page in sorted((ROOT / "web" / "templates").glob("*.html")):
+        assert not re.search(r"of (?:100,000|500) credits", page.read_text()), f"{page.name} types a plan"
 
 
 # ---------------------------------------------------------------------------

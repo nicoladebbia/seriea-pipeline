@@ -91,17 +91,6 @@ def test_a_match_in_the_history_carries_its_own_numbers(club):
     assert [p["name"] for p in data["squad"]["players"]] == ["Marcus Thuram"]
 
 
-def test_every_tile_on_the_page_has_a_number_behind_it():
-    from pathlib import Path
-
-    page = (Path(W.__file__).parent / "templates" / "team.html").read_text()
-    for dead in ("Big Chances", "Key Passes", "Avg Rating", "stat-avg-rating", "m.rating", "p.rating"):
-        assert dead not in page, f"the team page still renders {dead!r}"
-    for tile, field in (("stat-shots", "avg_shots"), ("stat-sot", "avg_shots_on_target"), ("stat-goals", "avg_goals_scored"),
-                        ("stat-corners", "avg_corners"), ("stat-poss", "avg_possession"), ("stat-pass", "avg_pass_accuracy"),
-                        ("stat-fouls", "avg_fouls"), ("stat-tackles", "avg_tackles")):
-        assert f'id="{tile}"' in page and f"stats.{field}" in page, tile
-
 
 def test_a_player_nobody_measured_has_no_xg_rather_than_zero(club):
     path = club / "external" / "sofascore" / "player_match_stats.parquet"
@@ -137,34 +126,6 @@ def test_the_teams_table_averages_each_matchs_own_xg(club, monkeypatch):
     assert (lecce["avg_xg"], lecce["avg_xga"], lecce["xg_diff"]) == (None, None, None)
 
 
-def test_a_head_to_head_meeting_carries_its_own_xg(club):
-    with W.app.test_client() as client:
-        data = client.get("/api/teams/compare?a=Inter&b=Atalanta").get_json()
-    (meeting,) = data["h2h"]
-    assert (meeting["home"], meeting["score"], meeting["home_xg"], meeting["away_xg"]) == ("Atalanta", "4-4", 2.77, 2.95)
-
-
-def test_the_match_page_reads_form_columns_the_frame_holds():
-    from pathlib import Path
-
-    import pyarrow.parquet as pq
-
-    page = (Path(W.__file__).parent / "templates" / "match.html").read_text()
-    source = Path(W.__file__).read_text()
-    assert "ss_roll_" not in page, "the match page still reads a Sofascore rolling column"
-    assert "Sofascore L5" not in page
-    read = ("roll_5_xg_for", "roll_5_xg_against", "es_shots_5", "roll_5_possession", "roll_5_passing_accuracy")
-    for column in read:
-        for side in ("home", "away"):
-            assert f"'{side}_{column}'" in page, f"{side}_{column} is not on the page"
-            assert f'"{side}_{column}"' in source, f"the endpoint does not ask the frame for {side}_{column}"
-    frame = W.DATA_DIR / "features" / "features.parquet"
-    if not frame.exists():
-        pytest.skip("no feature frame on this machine")
-    held = set(pq.read_schema(frame).names)
-    missing = [f"{side}_{column}" for column in read for side in ("home", "away") if f"{side}_{column}" not in held]
-    assert not missing, f"the match page reads columns the frame does not hold: {missing}"
-
 
 # --- the predicted line-up on the page ---------------------------------------------
 
@@ -194,31 +155,6 @@ def test_the_predicted_eleven_comes_with_what_its_start_probability_is_worth(clu
     with W.app.test_client() as client:
         assert client.get("/api/team/Inter").get_json()["lineup_prediction"]["measured"] is None
 
-
-def test_lineup_accuracy_is_the_backtest_file_or_says_there_is_none(tmp_path, monkeypatch):
-    import json
-
-    from scripts.prediction import lineup_predictor
-
-    monkeypatch.setattr(lineup_predictor, "BACKTEST_PATH", tmp_path / "backtest.json")
-    W._json_cache.clear()
-    with W.app.test_client() as client:
-        assert client.get("/api/lineup-accuracy").get_json() == {"record": "no_backtest", "horizons": {}, "gate": {}}
-        (tmp_path / "backtest.json").write_text(
-            json.dumps(
-                {
-                    "generated_at": "2026-12-05T20:00:00+00:00",
-                    "horizons": {"1": {"n": 84595, "club_matches": 2544, "eleven_right": 8.6,
-                                       "last_eleven_right": 8.225, "brier": 0.0988, "base_rate": 0.31}},
-                    "gate": {"1": {"passed": True, "skill": 0.39, "z": 47.8}},
-                    "formation": {"n": 7057, "hit_rate": 0.64},
-                }
-            )
-        )
-        said = client.get("/api/lineup-accuracy").get_json()
-    assert said["record"] == "ok" and said["gate"]["1"]["passed"] is True
-    assert said["horizons"]["1"]["eleven_right"] == 8.6 and said["horizons"]["1"]["last_eleven_right"] == 8.225
-    assert "base_rate" not in said["horizons"]["1"] and said["formation"]["hit_rate"] == 0.64
 
 
 def test_the_next_fixtures_over_2_5_is_the_ou_models_number_or_nothing(club, tmp_path):

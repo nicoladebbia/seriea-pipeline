@@ -379,8 +379,8 @@ def test_no_sentiment_waits_behind_a_switch():
         names = {node.id for node in ast.walk(ast.parse(src)) if isinstance(node, ast.Name)}
         assert not {n for n in names if "sentiment" in n.lower()}, rel
 
-    for page in ("prediction_detail.html", "betting.html"):
-        assert "sentiment" not in (root / "web" / "templates" / page).read_text().lower(), page
+    for page in sorted((root / "web" / "templates").glob("*.html")):
+        assert "sentiment" not in page.read_text().lower(), page.name
 
 
 # --- no parlay generator: one engine prices a match ----------------------------------------------
@@ -437,7 +437,8 @@ def test_no_parlay_generator_scans_the_slate(tmp_path, monkeypatch, ledger_in_tm
             if named.search(code):
                 offenders.append(str(path.relative_to(root)))
     assert offenders == []
-    assert "parlay" not in (root / "web" / "templates" / "betting.html").read_text().lower()
+    for page in sorted((root / "web" / "templates").glob("*.html")):
+        assert "parlay" not in page.read_text().lower(), page.name
 
     # the betting page's payload: no parlay block, whatever is still on disk
     import web.app as W
@@ -505,9 +506,10 @@ def test_no_second_scanner_prices_player_props(tmp_path, monkeypatch, ledger_in_
             if named.search(code):
                 offenders.append(str(path.relative_to(root)))
     assert offenders == []
-    page = (root / "web" / "templates" / "betting.html").read_text()
-    for drawn in ("renderTabProps", "/api/props", "live/props", "playerPropVBets", "kellyPnl"):
-        assert drawn not in page, drawn
+    for template in sorted((root / "web" / "templates").glob("*.html")):
+        page = template.read_text()
+        for drawn in ("renderTabProps", "/api/props", "live/props", "playerPropVBets", "kellyPnl"):
+            assert drawn not in page, f"{template.name}: {drawn}"
 
     # the betting page's payload and the routes: nothing, whatever is still on disk
     import web.app as W

@@ -238,19 +238,6 @@ app = Flask(__name__, template_folder="templates", static_folder="static")
 app.config["TEMPLATES_AUTO_RELOAD"] = True
 app.jinja_env.auto_reload = True
 
-
-@app.context_processor
-def _inject_active_leagues() -> dict:
-    """Give every template the ACTIVE leagues (key / name / country / timezone).
-
-    The league switchers on eight pages were typed out by hand as "All | Serie A
-    | EPL". They are now drawn from this list and only when it holds more than
-    one league, so a Serie A-only system shows no dead switcher and a league
-    added to ``ACTIVE_LEAGUES`` appears on every page without a template edit.
-    """
-    return {"active_leagues": _active_leagues_info()}
-
-
 # Gzip compression for all responses
 try:
     from flask_compress import Compress
@@ -270,6 +257,7 @@ from web.fanta_page import fanta_bp  # noqa: E402
 
 app.register_blueprint(fanta_bp)
 app.register_blueprint(__import__("web.match_page", fromlist=["match_page_bp"]).match_page_bp)  # /match/<slug>
+app.register_blueprint(__import__("web.redirects", fromlist=["bp"]).bp)  # every pre-redesign URL: 301 to its page
 
 # What a page and the advisor both say about the match record (the advisor
 # cannot import this module, so the builders live in one both can).
@@ -1094,12 +1082,6 @@ def today_page():
     return render_template("today.html", section="today")
 
 
-@app.route("/old")
-def dashboard():
-    """The pre-redesign dashboard, kept reachable until its sections are rebuilt."""
-    return render_template("dashboard.html", active_page="dashboard")
-
-
 def _status_verdict() -> dict:
     """The one status verdict: the top bar's dot on every page and /system read it."""
     monitor, problem = _verdict_file(DATA_DIR / "monitoring" / "health_status.json", "overall_status")
@@ -1167,21 +1149,6 @@ def api_today():
 def favicon():
     """A browser asks for this path whatever the page links (73 404s in a day's log)."""
     return app.send_static_file("favicon.svg")
-
-
-@app.route("/betting")
-def betting():
-    return render_template("betting.html", active_page="betting")
-
-
-@app.route("/analytics")
-def analytics():
-    return render_template("analytics.html", active_page="analytics")
-
-
-@app.route("/transfers")
-def transfers_page():
-    return render_template("transfers.html", active_page="transfers")
 
 
 @app.route("/api/transfers")
@@ -1295,14 +1262,6 @@ def api_transfers():
             ),
         }
     )
-
-
-@app.route("/rosters")
-def rosters_page():
-    from config.settings import transfer_season
-
-    season = transfer_season()
-    return render_template("rosters.html", active_page="rosters", season_label=f"{season[:4]}-{season[-2:]}")
 
 
 @app.route("/api/rosters")
@@ -1511,101 +1470,9 @@ def api_rosters():
     )
 
 
-@app.route("/api/transfer-changes")
-def api_transfer_changes():
-    """Recent squad changes (signings, departures, value/contract moves) for the feed.
-
-    Reads the append-only log written by the change detector on each refresh. Pure
-    display — never a model input. Returns newest-first, capped for the UI.
-    """
-    import pandas as pd
-
-    from config.settings import DATA_DIR, transfer_season
-
-    season = flask_request.args.get("season") or transfer_season()
-    limit = min(int(flask_request.args.get("limit", 100)), 500)
-    path = DATA_DIR / "external" / "transfermarkt" / f"transfer_changes_{season.replace('-', '_')}.json"
-    if not path.exists():
-        return jsonify({"season": season, "changes": [], "count": 0})
-    try:
-        import json as _json
-
-        changes = _json.loads(path.read_text())
-    except Exception:  # noqa: BLE001 — corrupt/missing log degrades to empty
-        changes = []
-    return jsonify({"season": season, "changes": changes[:limit], "count": len(changes)})
-
-
-@app.route("/api/quota")
-def api_quota():
-    """The Odds API quota snapshot: remaining credits, days to reset, undercount warnings.
-
-    Surfaces the authoritative header-derived numbers from odds_fetcher so the
-    dashboard never silently over-burns again. Frontend can poll this.
-    """
-    try:
-        from scripts.data.odds_fetcher import get_usage_summary
-
-        # status / soft_stop / hard_stop / monthly_limit / profile all come from
-        # the fetcher, which derives them from the ONE plan setting
-        # (config.settings.ODDS_API_MONTHLY_CREDITS). The thresholds used to be
-        # re-typed here and stopped matching the plan the day it changed.
-        return jsonify(get_usage_summary())
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
 @app.route("/system")
 def system():
-    return render_template("system.html", active_page="system")
-
-
-@app.route("/live")
-def live_page():
-    return render_template("live.html", active_page="live")
-
-
-@app.route("/matches")
-def matches_page():
-    return render_template("matches.html", active_page="matches")
-
-
-@app.route("/projections")
-@app.route("/proj")
-@app.route("/score-projections")
-def projections_page():
-    # no-cache so the browser never serves a stale version of this evolving page
-    resp = app.make_response(render_template("projections.html", active_page="projections"))
-    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-    resp.headers["Pragma"] = "no-cache"
-    return resp
-
-
-@app.route("/api/fantacalcio/my-team", methods=["GET", "POST"])
-def api_fantacalcio_my_team():
-    """The squad actually won at auction.
-
-    The board page keeps its state in localStorage, which is invisible to anything else --
-    a scheduled scorer cannot read one browser's storage. So the page mirrors every buy
-    here, and this file, not localStorage, is what the tracker scores.
-    """
-    path = DATA_DIR / "fantacalcio" / "my_team.json"
-    if flask_request.method == "GET":
-        try:
-            with open(path, encoding="utf-8") as fh:
-                return jsonify(json.load(fh))
-        except (OSError, ValueError):
-            return jsonify({"roster": [], "saved_at": None})
-    payload = flask_request.get_json(silent=True) or {}
-    roster = [
-        {"id": int(r["id"]), "paid": int(r.get("paid", 0))}
-        for r in payload.get("roster", [])
-        if str(r.get("id", "")).isdigit()
-    ]
-    data = {"saved_at": datetime.now(UTC).isoformat(), "budget": int(payload.get("budget", 500)), "roster": roster}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(path, data, indent=1)
-    return jsonify({"ok": True, "n": len(roster)})
+    return render_template("system.html", section="")
 
 
 @app.route("/api/fantacalcio/tracker")
@@ -1803,30 +1670,6 @@ def api_fantacalcio_svincolati():
             return jsonify(json.load(fh))
     except (OSError, ValueError):
         return jsonify({"picks": {}, "error": "unavailable"})
-
-
-@app.route("/fantacalcio")
-@app.route("/asta")
-def fantacalcio_page():
-    """Season hub: squad, weekly formation, per-player detail, league rosters.
-
-    Replaced the auction board 2026-09-02 (auction over; the board build script
-    survives in scripts/fantacalcio/ and git keeps the old template). Data comes
-    from the tracker / xi-advisor / league endpoints client-side, so this route
-    serves markup only.
-    """
-    resp = app.make_response(render_template("fantacalcio.html", active_page="fantacalcio"))
-    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-    resp.headers["Pragma"] = "no-cache"
-    return resp
-
-
-@app.route("/track-record")
-@app.route("/track")
-def track_record_page():
-    resp = app.make_response(render_template("track_record.html", active_page="track_record"))
-    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-    return resp
 
 
 # Player floor engine helpers live with the engine (scripts/betting/
@@ -2818,16 +2661,6 @@ def api_data_freshness():
     return jsonify(_data_freshness_payload())
 
 
-@app.route("/standings")
-def standings_page():
-    """Unified standings page (Serie A / Premier League / future leagues).
-
-    Reuses the teams.html template. League is chosen via ?league= query param
-    or the dropdown at the top of the page.
-    """
-    return render_template("teams.html", active_page="standings")
-
-
 @app.route("/api/standings/<league>")
 def api_standings(league):
     """Live standings for a league, derived from Sofascore parquet."""
@@ -2845,88 +2678,9 @@ def api_standings(league):
     )
 
 
-@app.route("/predictions")
-def predictions_page():
-    return render_template("predictions.html", active_page="predictions")
-
-
-@app.route("/prediction/<match_slug>")
-def prediction_detail_page(match_slug):
-    """Individual match prediction page.
-
-    Slug format: 'sassuolo-vs-verona' (lowercase, hyphens).
-    """
-    return render_template("prediction_detail.html", active_page="predictions", match_slug=match_slug)
-
-
 # ---------------------------------------------------------------------------
-# API: Predictions context — H2H, standings, calibration
+# Match slug (the id the match pages and /api/match-markets share)
 # ---------------------------------------------------------------------------
-
-
-@app.route("/api/predictions/context")
-def api_predictions_context():
-    """Supplementary intelligence for predictions page.
-
-    Returns H2H history per match, league standings, and model calibration
-    metrics. Consumed by the predictions page alongside /api/dashboard.
-    """
-    h2h_raw = _load_json(UPCOMING_DIR / "h2h_upcoming.json")
-    analysis = _load_json(FEEDBACK_DIR / "analysis.json")
-
-    # Build standings lookup keyed by team name. Live derivation from Sofascore
-    # parquet via _get_standings — same source as /matches, so they cannot drift.
-    standings_by_team: dict = {}
-    sa_payload = _get_standings("serie_a")
-    sa_dict = sa_payload.get("standings", {})
-    if isinstance(sa_dict, dict):
-        standings_by_team.update(sa_dict)
-
-    # Load EPL standings (live)
-    _epl_full_to_short = {
-        "Brighton and Hove Albion": "Brighton",
-        "Manchester City": "Man City",
-        "Manchester United": "Man United",
-        "Newcastle United": "Newcastle",
-        "Wolverhampton Wanderers": "Wolves",
-        "West Ham United": "West Ham",
-        "Tottenham Hotspur": "Tottenham",
-        "Leeds United": "Leeds",
-    }
-    epl_payload = _get_standings("premier_league") if "premier_league" in ACTIVE_LEAGUES else {}
-    epl_dict = epl_payload.get("standings", {})
-    if isinstance(epl_dict, dict):
-        standings_by_team.update(epl_dict)
-        # Also add entries keyed by full Odds API names so JS lookups work
-        _short_to_full = {v: k for k, v in _epl_full_to_short.items()}
-        for short_name, entry in epl_dict.items():
-            full_name = _short_to_full.get(short_name)
-            if full_name and full_name not in standings_by_team:
-                standings_by_team[full_name] = entry
-
-    # Compute H2H for EPL from matches.parquet if not in static file
-    all_h2h = h2h_raw.get("h2h", {})
-    try:
-        epl_h2h = _compute_epl_h2h()
-        all_h2h.update(epl_h2h)
-    except Exception:
-        pass
-
-    # Calibration: by-confidence accuracy + method rankings
-    overall = analysis.get("overall", {})
-    calibration = {
-        "by_confidence": overall.get("by_confidence", {}),
-        "method_scores": analysis.get("method_brier_scores", {}),
-        "n_settled": analysis.get("n_settled", overall.get("total_predictions", 0)),
-    }
-
-    return jsonify(
-        {
-            "h2h": all_h2h,
-            "standings": standings_by_team,
-            "calibration": calibration,
-        }
-    )
 
 
 def _match_slug(s: str) -> str:
@@ -3004,83 +2758,6 @@ def api_match_markets(match_slug):
     return jsonify(payload)
 
 
-def _compute_epl_h2h() -> dict:
-    """Compute H2H stats for upcoming EPL matches from matches.parquet."""
-    import pandas as pd
-
-    from config.team_names import normalize_team
-
-    preds_path = UPCOMING_DIR / "predictions_premier_league.json"
-    if not preds_path.exists():
-        return {}
-
-    with open(preds_path) as f:
-        preds = json.load(f).get("predictions", [])
-
-    matches_path = DATA_DIR / "parsed" / "matches.parquet"
-    if not matches_path.exists():
-        return {}
-
-    df = pd.read_parquet(matches_path)
-    epl = df[df["league"] == "premier_league"]
-
-    h2h = {}
-    for pred in preds:
-        home = normalize_team(pred.get("home_team", ""))
-        away = normalize_team(pred.get("away_team", ""))
-        match_key = f"{pred.get('home_team', '')} vs {pred.get('away_team', '')}"
-
-        past = epl[
-            ((epl["home_team"] == home) & (epl["away_team"] == away))
-            | ((epl["home_team"] == away) & (epl["away_team"] == home))
-        ].sort_values("match_date", ascending=False)
-
-        if len(past) == 0:
-            continue
-
-        home_wins = ((past["home_team"] == home) & (past["result"] == "H")).sum() + (
-            (past["away_team"] == home) & (past["result"] == "A")
-        ).sum()
-        away_wins = ((past["home_team"] == away) & (past["result"] == "H")).sum() + (
-            (past["away_team"] == away) & (past["result"] == "A")
-        ).sum()
-        draws = (past["result"] == "D").sum()
-        total = len(past)
-
-        last = past.iloc[0]
-        last_score = f"{int(last['home_score'])}-{int(last['away_score'])}"
-        last_result = (
-            "draw"
-            if last["result"] == "D"
-            else (
-                "home"
-                if (last["home_team"] == home and last["result"] == "H")
-                or (last["away_team"] == home and last["result"] == "A")
-                else "away"
-            )
-        )
-
-        home_goals = (
-            past[past["home_team"] == home]["home_score"].sum() + past[past["away_team"] == home]["away_score"].sum()
-        )
-        away_goals = (
-            past[past["home_team"] == away]["home_score"].sum() + past[past["away_team"] == away]["away_score"].sum()
-        )
-
-        h2h[match_key] = {
-            "total_meetings": int(total),
-            "home_wins": int(home_wins),
-            "away_wins": int(away_wins),
-            "draws": int(draws),
-            "home_goals_avg": round(float(home_goals / total), 1),
-            "away_goals_avg": round(float(away_goals / total), 1),
-            "last_result": last_result,
-            "last_score": last_score,
-        }
-
-    return h2h
-
-
 # ---------------------------------------------------------------------------
 # API: Matches - all played matches grouped by matchweek
 # ---------------------------------------------------------------------------
@@ -3112,19 +2789,6 @@ def api_matches():
         return _api_matches_sofascore(season)
     else:
         return _api_matches_features(season)
-
-
-@app.route("/api/matches/seasons")
-def api_matches_seasons():
-    """List available seasons."""
-    import pandas as pd
-
-    try:
-        df = pd.read_parquet(DATA_DIR / "features" / "features.parquet", columns=["season"])
-        seasons = sorted(df["season"].unique(), reverse=True)
-        return jsonify({"seasons": list(seasons)})
-    except Exception:
-        return jsonify({"seasons": [get_current_season()]})
 
 
 _matches_response_cache: dict[tuple, tuple[float, dict]] = {}  # key → (cached_at, payload)
@@ -4257,59 +3921,6 @@ def _market_rules_view(state: dict | None = None) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# API: Sidebar stats — the three strings in the rail footer
-# ---------------------------------------------------------------------------
-
-
-@app.route("/api/sidebar-stats")
-def api_sidebar_stats():
-    """Bankroll, ROI and next kickoff for the sidebar footer.
-
-    These three strings used to cost 2.45 MB per page view: app.js pulled the
-    whole of /api/betting (1.30 MB) for two numbers and the whole of
-    /api/dashboard (1.15 MB) for one countdown, on EVERY page including ones
-    that display neither. Same sources, so the numbers cannot drift:
-    _get_ledger_metrics() is the one money computation (journal-derived, the
-    same call /api/betting and /api/analytics make) and commence_time comes
-    from the same odds_full files the dashboard reads.
-    """
-    metrics = _get_ledger_metrics() or {}
-    stats = _get_betting_stats()
-    _mb = metrics.get("bankroll", {})
-
-    # Earliest kickoff still in the future, across both leagues.
-    now = datetime.now(timezone.utc)
-    next_ko = None
-    for fname in ("odds_full.json", "odds_full_premier_league.json"):
-        raw = _load_json(UPCOMING_DIR / fname)
-        matches = raw.get("matches") if isinstance(raw, dict) else None
-        if not isinstance(matches, dict):
-            continue
-        for info in matches.values():
-            if not isinstance(info, dict):
-                continue
-            ct = info.get("commence_time")
-            if not ct:
-                continue
-            try:
-                dt = datetime.fromisoformat(str(ct).replace("Z", "+00:00"))
-            except ValueError:
-                continue
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            if dt > now and (next_ko is None or dt < next_ko):
-                next_ko = dt
-
-    return jsonify(
-        {
-            "bankroll": _mb.get("current", 0.0),
-            "roi": stats["roi"],
-            "next_match": next_ko.isoformat() if next_ko else None,
-        }
-    )
-
-
-# ---------------------------------------------------------------------------
 # API: Analytics - P&L, history, performance
 # ---------------------------------------------------------------------------
 
@@ -4761,41 +4372,6 @@ def api_system():
             "feedback_loop": feedback_loop,
             "deployment_state": deployment,
             "active_leagues": _active_leagues_info(),
-        }
-    )
-
-
-# ---------------------------------------------------------------------------
-# Health check
-# ---------------------------------------------------------------------------
-
-
-@app.route("/api/health")
-def api_health():
-    data_files = {
-        "predictions": UPCOMING_DIR / "predictions.json",
-        "odds_full": UPCOMING_DIR / "odds_full.json",
-        "bookmaker_analysis": UPCOMING_DIR / "bookmaker_analysis.json",
-        # key kept for API compatibility; the live bet artifact is the slip
-        "unified_report": UPCOMING_DIR / "unified_bet_slip.json",
-        "bankroll": BETTING_DIR / "bankroll.json",
-    }
-
-    files = {}
-    for name, path in data_files.items():
-        if path.exists():
-            mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
-            age_h = (now_utc() - mtime).total_seconds() / 3600
-            files[name] = {"exists": True, "age_hours": round(age_h, 1), "stale": age_h > 24}
-        else:
-            files[name] = {"exists": False, "stale": True}
-
-    stale = sum(1 for f in files.values() if f["stale"])
-    return jsonify(
-        {
-            "status": "fresh" if stale == 0 else "stale",
-            "files": files,
-            "timestamp": now_utc().isoformat(),
         }
     )
 
@@ -6591,16 +6167,6 @@ def api_market_record():
         return jsonify({"error": str(e)}), 500
 
 
-@app.route("/open-bets")
-def open_bets_page():
-    """The bets that are actually on: every pending entry in the real journal,
-    each with the arithmetic that put it there. Reached from the Open Bets
-    card on /betting."""
-    resp = app.make_response(render_template("open_bets.html", active_page="betting"))
-    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-    return resp
-
-
 def _ou_line_band(market: str, selection: str) -> dict:
     """The edge band and shrinkage the engine judged this line against
     (BettingConfig.market_rules), so the page shows the bar the bet cleared,
@@ -6888,91 +6454,6 @@ def start_market_maintenance():
     _market_maint_thread.start()
 
 
-# ---------------------------------------------------------------------------
-# API: Value Bet Alerts
-# ---------------------------------------------------------------------------
-# Tracks changes to the unified bet slip and returns new/improved bets.
-# Frontend polls this every 5 minutes and shows browser notifications.
-
-_alerts_last_seen = {}  # {bet_key: {odds, edge_pct, generated_at}}
-
-
-@app.route("/api/alerts/check")
-def api_alerts_check():
-    """Check for new or improved value bets since last check.
-
-    Returns new bets (not seen before) and improved bets (odds/edge improved).
-    Client polls this every 5 minutes.
-    """
-    global _alerts_last_seen
-
-    slip = _load_json(UPCOMING_DIR / "unified_bet_slip.json", default={})
-    bets = slip.get("selected_bets", [])
-    generated_at = slip.get("generated_at", "")
-
-    new_bets = []
-    improved_bets = []
-    current_keys = set()
-
-    for b in bets:
-        key = f"{b.get('date')}_{b.get('match')}_{b.get('market')}_{b.get('selection')}"
-        current_keys.add(key)
-
-        odds = b.get("best_odds", 0)
-        edge = b.get("edge_pct", 0)
-
-        if key not in _alerts_last_seen:
-            # Brand new bet
-            new_bets.append(
-                {
-                    "match": b.get("match"),
-                    "date": b.get("date"),
-                    "market": b.get("market"),
-                    "selection": b.get("selection"),
-                    "odds": odds,
-                    "edge_pct": edge,
-                    "bookmaker": b.get("best_bookmaker"),
-                    "stake": b.get("stake_amount"),
-                    "confidence": b.get("confidence_tier"),
-                }
-            )
-        else:
-            prev = _alerts_last_seen[key]
-            # Odds improved (higher odds = better value)
-            if odds > prev.get("odds", 0) + 0.02:
-                improved_bets.append(
-                    {
-                        "match": b.get("match"),
-                        "market": b.get("market"),
-                        "selection": b.get("selection"),
-                        "old_odds": prev.get("odds"),
-                        "new_odds": odds,
-                        "edge_pct": edge,
-                        "bookmaker": b.get("best_bookmaker"),
-                    }
-                )
-
-        _alerts_last_seen[key] = {"odds": odds, "edge_pct": edge, "generated_at": generated_at}
-
-    # Remove bets that are no longer in the slip (expired/removed)
-    removed = [k for k in _alerts_last_seen if k not in current_keys]
-    for k in removed:
-        del _alerts_last_seen[k]
-
-    has_alerts = len(new_bets) > 0 or len(improved_bets) > 0
-
-    return jsonify(
-        {
-            "has_alerts": has_alerts,
-            "new_bets": new_bets,
-            "improved_bets": improved_bets,
-            "total_value_bets": len(bets),
-            "slip_generated_at": generated_at,
-            "removed_count": len(removed),
-        }
-    )
-
-
 def _in_test_process() -> bool:
     """True inside pytest. Importing this module used to start both background
     writers in the TEST process, on the real tree: the market-analysis loop acts
@@ -7005,74 +6486,6 @@ if _starts_background_work():
 # ---------------------------------------------------------------------------
 # API: Team Research
 # ---------------------------------------------------------------------------
-
-
-@app.route("/teams")
-def teams_page():
-    """Render teams overview page with league table, grid, and comparison mode."""
-    return render_template("teams.html", active_page="teams")
-
-
-@app.route("/team/<team_name>")
-def team_page(team_name):
-    """Render team research page."""
-    return render_template("team.html", team_name=team_name, active_page="teams")
-
-
-@app.route("/api/teams")
-def api_teams():
-    """List all teams for search/autocomplete."""
-    teams = set()
-
-    # From standings (all leagues)
-    for _sf in [UPCOMING_DIR / "standings.json", UPCOMING_DIR / "standings_premier_league.json"]:
-        standings = _load_json(_sf, {})
-        if isinstance(standings, list):
-            for entry in standings:
-                if isinstance(entry, dict) and entry.get("team"):
-                    teams.add(entry["team"])
-        elif isinstance(standings, dict):
-            inner = standings.get("standings", standings.get("table", {}))
-            if isinstance(inner, dict):
-                for team_name, entry in inner.items():
-                    if isinstance(entry, dict) and entry.get("team"):
-                        teams.add(entry["team"])
-                    else:
-                        teams.add(team_name)
-            elif isinstance(inner, list):
-                for entry in inner:
-                    if isinstance(entry, dict) and entry.get("team"):
-                        teams.add(entry["team"])
-
-    # From predictions (all leagues)
-    for _pf in [UPCOMING_DIR / "predictions.json"] + list(UPCOMING_DIR.glob("predictions_*.json")):
-        if not _pf.exists() or _pf.name == "predictions_archive.json":
-            continue
-        preds = _load_json(_pf, [])
-        pred_list = preds if isinstance(preds, list) else preds.get("predictions", [])
-        for p in pred_list:
-            if isinstance(p, dict):
-                if p.get("home_team"):
-                    teams.add(p["home_team"])
-                if p.get("away_team"):
-                    teams.add(p["away_team"])
-
-    # From features.parquet if available
-    try:
-        import pandas as pd
-
-        fp = DATA_DIR / "features" / "features.parquet"
-        if fp.exists():
-            df = pd.read_parquet(fp, columns=["team"])
-            teams.update(df["team"].dropna().unique().tolist())
-    except Exception:
-        pass
-
-    league_filter = _get_league_filter()
-    if league_filter:
-        teams = {t for t in teams if _team_belongs_to_league(t, league_filter)}
-
-    return jsonify({"teams": sorted(teams)})
 
 
 @app.route("/api/teams/overview")
@@ -7286,108 +6699,6 @@ def api_teams_overview():
             "generated_at": "",
         }
     )
-
-
-@app.route("/api/teams/compare")
-def api_teams_compare():
-    """Compare two teams head-to-head."""
-    import pandas as pd
-
-    team_a = flask_request.args.get("a", "")
-    team_b = flask_request.args.get("b", "")
-    if not team_a or not team_b:
-        return jsonify({"error": "Both ?a= and ?b= required"}), 400
-
-    result = {"team_a": team_a, "team_b": team_b, "h2h": [], "prediction": None}
-
-    # H2H from features.parquet
-    try:
-        fp = DATA_DIR / "features" / "features.parquet"
-        if fp.exists():
-            import pyarrow.parquet as pq
-
-            schema_cols = [f.name for f in pq.read_schema(fp)]
-            h2h_cols = ["home_team", "away_team", "match_date", "season", "home_score", "away_score"]
-            # Each meeting's own xG (the record's shot model; from 2013-14)
-            for xc in ["home_xg", "away_xg"]:
-                if xc in schema_cols:
-                    h2h_cols.append(xc)
-            df = pd.read_parquet(fp, columns=h2h_cols)
-            mask = (
-                (df["home_team"].str.lower() == team_a.lower()) & (df["away_team"].str.lower() == team_b.lower())
-            ) | ((df["home_team"].str.lower() == team_b.lower()) & (df["away_team"].str.lower() == team_a.lower()))
-            h2h = df[mask].sort_values("match_date", ascending=False)
-            for _, row in h2h.head(10).iterrows():
-                result["h2h"].append(
-                    {
-                        "date": str(row["match_date"])[:10],
-                        "season": str(row.get("season", "")),
-                        "home": row["home_team"],
-                        "away": row["away_team"],
-                        "score": f"{int(row['home_score'])}-{int(row['away_score'])}"
-                        if pd.notna(row.get("home_score"))
-                        else None,
-                        "home_xg": round(float(row["home_xg"]), 2) if pd.notna(row.get("home_xg")) else None,
-                        "away_xg": round(float(row["away_xg"]), 2) if pd.notna(row.get("away_xg")) else None,
-                    }
-                )
-
-            # Summary
-            a_wins = sum(
-                1
-                for m in result["h2h"]
-                if m["score"]
-                and (
-                    (
-                        m["home"].lower() == team_a.lower()
-                        and int(m["score"].split("-")[0]) > int(m["score"].split("-")[1])
-                    )
-                    or (
-                        m["away"].lower() == team_a.lower()
-                        and int(m["score"].split("-")[1]) > int(m["score"].split("-")[0])
-                    )
-                )
-            )
-            draws = sum(1 for m in result["h2h"] if m["score"] and m["score"].split("-")[0] == m["score"].split("-")[1])
-            result["summary"] = {
-                "total": len(result["h2h"]),
-                "a_wins": a_wins,
-                "draws": draws,
-                "b_wins": len(result["h2h"]) - a_wins - draws,
-            }
-    except Exception as e:
-        log.warning("teams/compare h2h error: %s", e)
-
-    # Check if they have an upcoming match against each other (all leagues)
-    pred_list = []
-    for _pf in [UPCOMING_DIR / "predictions.json"] + list(UPCOMING_DIR.glob("predictions_*.json")):
-        if not _pf.exists() or _pf.name == "predictions_archive.json":
-            continue
-        _pr = _load_json(_pf, [])
-        _pl = _pr if isinstance(_pr, list) else _pr.get("predictions", [])
-        pred_list.extend(_pl)
-    ct_map = _get_commence_times()
-    for pred in pred_list:
-        if not isinstance(pred, dict):
-            continue
-        h = pred.get("home_team", "").lower()
-        a = pred.get("away_team", "").lower()
-        if (h == team_a.lower() and a == team_b.lower()) or (h == team_b.lower() and a == team_a.lower()):
-            mk = pred.get("match", "")
-            result["prediction"] = {
-                "match": mk,
-                "home_team": pred.get("home_team"),
-                "away_team": pred.get("away_team"),
-                "predicted_outcome": pred.get("predicted_outcome"),
-                "probabilities": pred.get("probabilities", {}),
-                "confidence_level": pred.get("confidence_level"),
-                "home_xg": pred.get("home_xg"),
-                "away_xg": pred.get("away_xg"),
-                "commence_time": ct_map.get(mk, ""),
-            }
-            break
-
-    return jsonify(result)
 
 
 @app.route("/api/team/<team_name>")
@@ -7935,154 +7246,6 @@ def api_team(team_name):
 
 
 # ---------------------------------------------------------------------------
-# Lineup Predictions API
-# ---------------------------------------------------------------------------
-
-
-@app.route("/api/lineup-predictions")
-def api_lineup_predictions():
-    """Get all lineup predictions for upcoming matches."""
-    data = _load_json(UPCOMING_DIR / "lineup_predictions.json", {})
-    return jsonify(data)
-
-
-@app.route("/api/lineup-prediction/<team_name>")
-def api_lineup_prediction(team_name):
-    """Get lineup prediction for a specific team."""
-    from urllib.parse import unquote
-
-    team = unquote(team_name)
-    data = _load_json(UPCOMING_DIR / "lineup_predictions.json", {})
-    teams = data.get("teams", {})
-    result = teams.get(team, {})
-    if not result:
-        for t, tdata in teams.items():
-            if t.lower() == team.lower():
-                result = tdata
-                break
-    return jsonify(result)
-
-
-@app.route("/api/lineup-assessment")
-def api_lineup_assessment():
-    """Compare confirmed vs predicted lineups and return impact assessment.
-
-    Only returns data for matches that have confirmed lineups available.
-    Includes squad strength delta, key changes, and a verdict on whether
-    the original match prediction should still be trusted.
-    """
-    from scripts.prediction.lineup_predictor import assess_lineup_impact
-
-    confirmed_raw = _load_json(UPCOMING_DIR / "confirmed_lineups.json", {})
-    predicted_raw = _load_json(UPCOMING_DIR / "lineup_predictions.json", {})
-
-    confirmed_matches = confirmed_raw.get("matches", {}) if isinstance(confirmed_raw, dict) else {}
-    predicted_matches = predicted_raw.get("matches", {}) if isinstance(predicted_raw, dict) else {}
-
-    if not confirmed_matches:
-        return jsonify({"matches": {}, "message": "No confirmed lineups available yet"})
-
-    # Build player xG map from Sofascore stats (per-90 rates) — both leagues
-    player_xg_map = {}
-    try:
-        import pandas as pd
-
-        frames = []
-        for fname in ("player_match_stats.parquet", "player_match_stats_premier_league.parquet"):
-            p = DATA_DIR / "external" / "sofascore" / fname
-            if p.exists():
-                frames.append(pd.read_parquet(p, columns=["player_name", "xg", "minutes"]))
-        if frames:
-            pms = pd.concat(frames, ignore_index=True)
-            agg = pms.groupby("player_name").agg(
-                total_xg=("xg", "sum"),
-                total_mins=("minutes", "sum"),
-            )
-            for name, row in agg.iterrows():
-                if row["total_mins"] > 0:
-                    player_xg_map[name] = row["total_xg"] / row["total_mins"] * 90
-    except Exception:
-        pass  # Assessment will work without xG data (overlap only)
-
-    assessments = {}
-    for match_key, conf_data in confirmed_matches.items():
-        pred_data = predicted_matches.get(match_key, {})
-        if not pred_data:
-            continue
-
-        match_assessment = {}
-        for side in ("home", "away"):
-            conf_names = conf_data.get(f"{side}_lineup", [])
-            pred_lineup = pred_data.get(f"{side}_lineup", {})
-            pred_xi = pred_lineup.get("predicted_xi", [])
-            pred_names = [p["name"] for p in pred_xi]
-            team = conf_data.get(f"{side}_team", pred_data.get(f"{side}_team", ""))
-
-            if not conf_names or not pred_names:
-                continue
-
-            match_assessment[side] = assess_lineup_impact(
-                predicted_names=pred_names,
-                confirmed_names=conf_names,
-                team=team,
-                player_xg_map=player_xg_map,
-            )
-            match_assessment[side]["confirmed_formation"] = conf_data.get(f"{side}_formation", "")
-            match_assessment[side]["predicted_formation"] = pred_lineup.get("formation", {}).get("predicted", "")
-
-        if match_assessment:
-            assessments[match_key] = match_assessment
-
-    return jsonify(
-        {
-            "matches": assessments,
-            "confirmed_at": confirmed_raw.get("fetched_at", ""),
-            "match_count": len(assessments),
-        }
-    )
-
-
-@app.route("/api/lineup-accuracy")
-def api_lineup_accuracy():
-    """How good the predicted line-ups are, from the predictor's own
-    walk-forward backtest (``data/models/lineup/backtest.json``, re-taken by
-    the weekly job): per horizon, how many of the eleven predicted starters
-    started against "the last eleven start again", the Brier skill and its z,
-    whether the gate passed, and what a stated start % turned out to be.
-    ``record`` says which of "ok" and "no_backtest" happened."""
-    from scripts.prediction import lineup_predictor
-
-    data = _load_json(lineup_predictor.BACKTEST_PATH, {})
-    horizons = data.get("horizons") if isinstance(data, dict) else None
-    if not isinstance(horizons, dict) or not horizons:
-        return jsonify({"record": "no_backtest", "horizons": {}, "gate": {}})
-    keep = (
-        "n",
-        "club_matches",
-        "test_seasons",
-        "eleven_right",
-        "last_eleven_right",
-        "brier",
-        "brier_last_eleven",
-        "skill_vs_last_eleven",
-        "z_vs_last_eleven",
-        "buckets",
-    )
-    return jsonify(
-        {
-            "record": "ok",
-            "generated_at": data.get("generated_at"),
-            "horizons": {
-                h: {k: block.get(k) for k in keep} for h, block in horizons.items() if isinstance(block, dict)
-            },
-            "gate": data.get("gate") or {},
-            "formation": data.get("formation") or {},
-            "bans": data.get("bans") or {},
-        }
-    )
-
-
-# ---------------------------------------------------------------------------
 # Match Events / History API
 # ---------------------------------------------------------------------------
 
@@ -8179,300 +7342,6 @@ _HOME_VENUES: dict[str, str] = {
     "Leeds United": "Elland Road, Leeds",
     "Sunderland": "Stadium of Light, Sunderland",
 }
-
-
-def _venue_for(home_team: str) -> str:
-    """Return home stadium name for a team, or empty string if unknown."""
-    return _HOME_VENUES.get(home_team, "")
-
-
-def _standings_as_of(league: str, cutoff_date: str) -> dict[str, dict]:
-    """Compute standings as they were BEFORE matches on `cutoff_date`.
-
-    Returns {team_name: {position, played, points, ...}} reflecting only
-    matches strictly before cutoff_date. Used for "table position at kickoff".
-    """
-    import pandas as pd
-
-    from config.settings import PROJECT_ROOT
-
-    rel = _LEAGUE_PARQUET.get(league)
-    if not rel:
-        return {}
-    parquet_path = PROJECT_ROOT / rel
-    df = _read_parquet_cached(parquet_path)
-    if df is None or len(df) == 0:
-        return {}
-
-    season = get_current_season()
-    df = df[df["season"] == season]
-    matches = (
-        df[["match_id", "date", "home_team", "away_team", "home_score", "away_score"]]
-        .drop_duplicates(subset=["match_id"])
-        .dropna(subset=["home_score", "away_score"])
-    )
-    # Only matches strictly before cutoff
-    matches = matches[matches["date"].astype(str) < str(cutoff_date)]
-    if len(matches) == 0:
-        return {}
-
-    teams: dict[str, dict] = {}
-
-    def _row(t: str) -> dict:
-        if t not in teams:
-            teams[t] = {
-                "team": t,
-                "played": 0,
-                "wins": 0,
-                "draws": 0,
-                "losses": 0,
-                "gf": 0,
-                "ga": 0,
-                "gd": 0,
-                "points": 0,
-            }
-        return teams[t]
-
-    for _, m in matches.iterrows():
-        ht, at = m["home_team"], m["away_team"]
-        hs, ascore = int(m["home_score"]), int(m["away_score"])
-        h, a = _row(ht), _row(at)
-        h["played"] += 1
-        a["played"] += 1
-        h["gf"] += hs
-        h["ga"] += ascore
-        a["gf"] += ascore
-        a["ga"] += hs
-        if hs > ascore:
-            h["wins"] += 1
-            h["points"] += 3
-            a["losses"] += 1
-        elif hs < ascore:
-            a["wins"] += 1
-            a["points"] += 3
-            h["losses"] += 1
-        else:
-            h["draws"] += 1
-            h["points"] += 1
-            a["draws"] += 1
-            a["points"] += 1
-
-    for t in teams.values():
-        t["gd"] = t["gf"] - t["ga"]
-
-    ranked = sorted(teams.values(), key=lambda r: (-r["points"], -r["gd"], -r["gf"]))
-    for i, t in enumerate(ranked, 1):
-        t["position"] = i
-    return {t["team"]: t for t in ranked}
-
-
-def _h2h_last_n(league: str, team_a: str, team_b: str, before_date: str, n: int = 5) -> list[dict]:
-    """Last N head-to-head meetings between two teams strictly before a date.
-
-    Source: Sofascore parquet (one row per match). Returns oldest→newest.
-    """
-    import pandas as pd
-
-    from config.settings import PROJECT_ROOT
-    from config.team_names import normalize_team
-
-    rel = _LEAGUE_PARQUET.get(league)
-    if not rel:
-        return []
-    df = _read_parquet_cached(PROJECT_ROOT / rel)
-    if df is None or len(df) == 0:
-        return []
-
-    a_norm = normalize_team(team_a)
-    b_norm = normalize_team(team_b)
-    matches = df[
-        ["match_id", "date", "round", "season", "home_team", "away_team", "home_score", "away_score"]
-    ].drop_duplicates(subset=["match_id"])
-    matches = matches.dropna(subset=["home_score", "away_score"])
-    # Filter to fixtures involving both teams
-    pairs = matches[
-        (
-            (matches["home_team"].apply(lambda t: normalize_team(str(t))) == a_norm)
-            & (matches["away_team"].apply(lambda t: normalize_team(str(t))) == b_norm)
-        )
-        | (
-            (matches["home_team"].apply(lambda t: normalize_team(str(t))) == b_norm)
-            & (matches["away_team"].apply(lambda t: normalize_team(str(t))) == a_norm)
-        )
-    ]
-    pairs = pairs[pairs["date"].astype(str) < str(before_date)]
-    pairs = pairs.sort_values("date", ascending=False).head(n)
-    pairs = pairs.sort_values("date")  # oldest → newest
-
-    out = []
-    for _, m in pairs.iterrows():
-        out.append(
-            {
-                "date": str(m["date"])[:10],
-                "season": str(m.get("season", "")),
-                "matchweek": int(m["round"]) if pd.notna(m.get("round")) else None,
-                "home_team": str(m["home_team"]),
-                "away_team": str(m["away_team"]),
-                "home_score": int(m["home_score"]),
-                "away_score": int(m["away_score"]),
-            }
-        )
-    return out
-
-
-def _weather_for_match(match_id: int, date: str = "", home: str = "", away: str = "") -> dict:
-    """Look up weather for a match.
-
-    weather.parquet has two ID formats living together:
-      - Legacy: '{date}_{home}_{away}' (used for SA + new EPL backfill)
-      - Sofascore numeric: e.g. 13980106
-    Try both — fall back to date+home+away derivation if numeric lookup misses.
-    """
-    import pandas as pd
-
-    from config.settings import PROJECT_ROOT
-
-    try:
-        w = _read_parquet_cached(PROJECT_ROOT / "data" / "external" / "weather.parquet")
-        if w is None or len(w) == 0:
-            return {}
-        # Try numeric match_id first
-        rows = w[w["match_id"].astype(str) == str(match_id)]
-        # Fallback: legacy "{date}_{home}_{away}" key (with both raw and underscore-sanitized variants)
-        if len(rows) == 0 and date and home and away:
-            for h_norm, a_norm in [(home, away), (home.replace(" ", "_"), away.replace(" ", "_"))]:
-                key = f"{str(date)[:10]}_{h_norm}_{a_norm}"
-                rows = w[w["match_id"].astype(str) == key]
-                if len(rows):
-                    break
-        if len(rows) == 0:
-            return {}
-        r = rows.iloc[0]
-        return {
-            "temp_mean": float(r["weather_temperature_2m_mean"])
-            if pd.notna(r.get("weather_temperature_2m_mean"))
-            else None,
-            "temp_min": float(r["weather_temperature_2m_min"])
-            if pd.notna(r.get("weather_temperature_2m_min"))
-            else None,
-            "temp_max": float(r["weather_temperature_2m_max"])
-            if pd.notna(r.get("weather_temperature_2m_max"))
-            else None,
-            "precipitation_mm": float(r["weather_precipitation_sum"])
-            if pd.notna(r.get("weather_precipitation_sum"))
-            else None,
-            "rain_mm": float(r["weather_rain_sum"]) if pd.notna(r.get("weather_rain_sum")) else None,
-            "wind_speed_kmh": float(r["weather_wind_speed_10m_max"])
-            if pd.notna(r.get("weather_wind_speed_10m_max"))
-            else None,
-            "humidity_pct": float(r["weather_relative_humidity_2m_mean"])
-            if pd.notna(r.get("weather_relative_humidity_2m_mean"))
-            else None,
-            "snowfall_cm": float(r["weather_snowfall_sum"]) if pd.notna(r.get("weather_snowfall_sum")) else None,
-        }
-    except Exception as e:
-        log.warning(f"weather lookup failed for {match_id}: {e}")
-        return {}
-
-
-def _match_record_row(date: str, home: str, away: str):
-    """The match record's row for (date, home, away), or None."""
-    from config.settings import PROJECT_ROOT
-    from config.team_names import normalize_team
-
-    try:
-        mp = _read_parquet_cached(PROJECT_ROOT / "data" / "parsed" / "matches.parquet")
-        if mp is None or not len(mp):
-            return None
-        # match_date is datetime; cast to str for compare
-        d = str(date)[:10]
-        home_n = normalize_team(home)
-        away_n = normalize_team(away)
-        rows = mp[
-            (mp["match_date"].astype(str).str[:10] == d)
-            & (mp["home_team"].apply(lambda t: normalize_team(str(t))) == home_n)
-            & (mp["away_team"].apply(lambda t: normalize_team(str(t))) == away_n)
-        ]
-        return rows.iloc[0] if len(rows) else None
-    except Exception:
-        return None
-
-
-def _attendance_for_match(date: str, home: str, away: str) -> int | None:
-    """The crowd as the match record has it; None when it was not reported."""
-    import pandas as pd
-
-    row = _match_record_row(date, home, away)
-    if row is None:
-        return None
-    crowd = pd.to_numeric(row.get("attendance"), errors="coerce")
-    return int(crowd) if pd.notna(crowd) and crowd > 0 else None
-
-
-def _referee_for_match(date: str, home: str, away: str) -> str:
-    """The referee of a played match, from the match record ("" when it names
-    none). A match still to play has no referee: nobody names one before it."""
-    row = _match_record_row(date, home, away)
-    if row is not None:
-        ref = str(row.get("referee", "") or "").strip()
-        if ref and ref.lower() not in ("nan", "none"):
-            return ref
-    return ""
-
-
-def _build_match_context(match_id: int | None, date: str, home: str, away: str, league: str) -> dict:
-    """Assemble the match-context block: referee, venue, weather, table positions, h2h.
-
-    Everything is read from the match record. Until 2026-12-05 a known
-    ``match_id`` also fetched Sofascore's page for that event for stoppage
-    time and attendance, and since the rebuild that id is ESPN's: Sofascore
-    was asked, per page view, about another site's event number. Attendance is
-    the record's own column; added time is not in the record and stays empty.
-    """
-    referee = _referee_for_match(date, home, away)
-    venue = _venue_for_home(league, home)
-    stoppage_time: dict = {}
-    had_extra_time = False
-    attendance = _attendance_for_match(date, home, away)
-    ctx: dict = {
-        "referee": referee,
-        "venue": venue,
-        "weather": _weather_for_match(match_id, date, home, away)
-        if match_id
-        else _weather_for_match(0, date, home, away)
-        if (date and home and away)
-        else {},
-        "league": league,
-        "stoppage_time": stoppage_time,
-        "had_extra_time": had_extra_time,
-        "attendance": attendance,
-    }
-    # Table positions as of the day before kickoff
-    standings = _standings_as_of(league, date)
-    home_row = standings.get(home, {})
-    away_row = standings.get(away, {})
-    if home_row:
-        ctx["home_position"] = {
-            "position": home_row.get("position"),
-            "played": home_row.get("played", 0),
-            "points": home_row.get("points", 0),
-            "gd": home_row.get("gd", 0),
-        }
-    if away_row:
-        ctx["away_position"] = {
-            "position": away_row.get("position"),
-            "played": away_row.get("played", 0),
-            "points": away_row.get("points", 0),
-            "gd": away_row.get("gd", 0),
-        }
-    # H2H last 5
-    ctx["h2h_last5"] = _h2h_last_n(league, home, away, date, n=5)
-    return ctx
-
-
-def _venue_for_home(league: str, home_team: str) -> str:
-    """Wrapper around _venue_for that respects league when names collide."""
-    return _HOME_VENUES.get(home_team, "")
 
 
 _RECORD_TABLES = {
@@ -8729,72 +7598,6 @@ def _match_player_stats(match_id: int) -> dict:
         return {"home": [], "away": []}
 
 
-@app.route("/api/match-events/<date>/<home_team>/<away_team>")
-def api_match_events(date, home_team, away_team):
-    """Get detailed match events: formation, lineup, goals, cards, subs.
-
-    URL: /api/match-events/2026-02-09/Roma/Cagliari
-    """
-    from urllib.parse import unquote
-
-    from config.team_names import normalize_team
-
-    home = normalize_team(unquote(home_team))
-    away = normalize_team(unquote(away_team))
-
-    lookup = _get_sofascore_lookup()
-    ss_id = lookup.get((date, home, away))
-
-    # League inference (match parquet → fallback to team-name lookup)
-    try:
-        from config.leagues import infer_league
-
-        league_inferred = infer_league(home, away)
-    except Exception:
-        league_inferred = "serie_a"
-
-    context = _build_match_context(ss_id, date, home, away, league_inferred)
-
-    if not ss_id:
-        # Return empty events gracefully instead of 404
-        # (match exists in features.parquet but not in Sofascore data)
-        return jsonify(
-            {
-                "match_id": None,
-                "date": date,
-                "home_team": home,
-                "away_team": away,
-                "home_lineup": {"formation": "", "starters": [], "bench": []},
-                "away_lineup": {"formation": "", "starters": [], "bench": []},
-                "goals": [],
-                "cards": [],
-                "substitutions": [],
-                "context": context,
-                "no_detail": True,
-            }
-        )
-
-    events = _load_match_events(ss_id)
-    lineup = _load_match_lineup(ss_id)
-    team_stats = _load_match_team_stats(ss_id)
-
-    return jsonify(
-        {
-            "match_id": ss_id,
-            "date": date,
-            "home_team": home,
-            "away_team": away,
-            "home_lineup": lineup["home"],
-            "away_lineup": lineup["away"],
-            "goals": events["goals"],
-            "cards": events["cards"],
-            "substitutions": events["substitutions"],
-            "team_stats": team_stats,
-            "context": context,
-        }
-    )
-
-
 @app.route("/api/team/<team_name>/match-history")
 def api_team_match_history(team_name):
     """Get enriched match history with events for a team.
@@ -8871,18 +7674,8 @@ def api_team_match_history(team_name):
 
 
 # ---------------------------------------------------------------------------
-# Match Detail Page
+# API: Match detail (the record's stats, events, shots and line-ups once played)
 # ---------------------------------------------------------------------------
-
-
-@app.route("/match/<date>/<home_team>/<away_team>")
-def match_page(date, home_team, away_team):
-    """Render match detail page."""
-    from urllib.parse import unquote
-
-    return render_template(
-        "match.html", active_page="matches", date=date, home_team=unquote(home_team), away_team=unquote(away_team)
-    )
 
 
 @app.route("/api/match/<date>/<home_team>/<away_team>")
@@ -9102,20 +7895,6 @@ def api_match_detail(date, home_team, away_team):
 # ---------------------------------------------------------------------------
 # Players Pages
 # ---------------------------------------------------------------------------
-
-
-@app.route("/players")
-def players_page():
-    """Render players overview page."""
-    return render_template("players.html", active_page="players")
-
-
-@app.route("/player/<team_name>/<player_name>")
-def player_page(team_name, player_name):
-    """Render individual player detail page."""
-    from urllib.parse import unquote
-
-    return render_template("player.html", active_page="players", team=unquote(team_name), player=unquote(player_name))
 
 
 def _squad_market_values(season: str) -> dict[str, dict[str, float]]:
@@ -9454,119 +8233,6 @@ def api_notifications_digest():
         message = "\n".join(lines)
         results = notify(message, title="Daily Digest", level="info", category="system")
         return jsonify({"ok": True, "results": results})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
-
-
-# ---------------------------------------------------------------------------
-# Medium-Impact Betting APIs (Mar 24 2026)
-# ---------------------------------------------------------------------------
-
-
-@app.route("/api/player-history/<match_key>")
-def api_player_history(match_key):
-    """Player team history for a match — who's facing their former team."""
-    try:
-        from scripts.analysis.player_history import get_match_context
-
-        # The team sheets on file (ESPN, ~T-60) are the only line-ups this reads.
-        context = get_match_context(match_key)
-        if "error" not in context:
-            return jsonify(context)
-
-        return jsonify(
-            {
-                "match": match_key,
-                "home_vs_former": [],
-                "away_vs_former": [],
-                "note": "No confirmed lineups yet — check closer to kickoff",
-            }
-        )
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
-@app.route("/api/bet/place", methods=["POST"])
-def api_place_bet():
-    """Mark a bet as placed — records execution details in journal.
-
-    Expects JSON body:
-    {
-        "bet_id": "2026-03-30_Milan_vs_Roma_h2h_DRAW",
-        "bookmaker": "Pinnacle",
-        "execution_odds": 3.45,
-        "stake": 25.00
-    }
-    """
-    try:
-        data = flask_request.get_json(silent=True) or {}
-        if not data:
-            return jsonify({"ok": False, "error": "No JSON body"}), 400
-
-        bet_id = data.get("bet_id", "")
-        bookmaker = data.get("bookmaker", "")
-        exec_odds = data.get("execution_odds", 0)
-        stake = data.get("stake", 0)
-
-        if not bet_id:
-            return jsonify({"ok": False, "error": "bet_id required"}), 400
-
-        # Validate stake
-        import re as _re_bet
-
-        try:
-            stake = float(stake)
-        except (TypeError, ValueError):
-            return jsonify({"ok": False, "error": "stake must be a number"}), 400
-        if stake <= 0:
-            return jsonify({"ok": False, "error": "stake must be positive"}), 400
-        if stake > 10000:
-            return jsonify({"ok": False, "error": "stake exceeds maximum (10000)"}), 400
-
-        # Validate odds
-        try:
-            exec_odds = float(exec_odds)
-        except (TypeError, ValueError):
-            return jsonify({"ok": False, "error": "execution_odds must be a number"}), 400
-        if exec_odds < 1.01 or exec_odds > 50.0:
-            return jsonify({"ok": False, "error": "odds must be between 1.01 and 50.0"}), 400
-
-        # Validate bookmaker
-        if bookmaker and not _re_bet.match(r"^[a-zA-Z0-9_ -]+$", str(bookmaker)):
-            return jsonify({"ok": False, "error": "Invalid bookmaker name"}), 400
-
-        # Record in journal
-        from scripts.betting.bet_journal import add_bet
-
-        bet_data = {
-            "bet_id": bet_id,
-            "match": data.get("match", bet_id.rsplit("_", 2)[0] if "_" in bet_id else bet_id),
-            "date": data.get("date", ""),
-            "market": data.get("market", ""),
-            "selection": data.get("selection", ""),
-            "bookmaker": bookmaker,
-            "odds": exec_odds,
-            "stake": stake,
-            "model_prob": data.get("model_prob", 0),
-            "edge_pct": data.get("edge_pct", 0),
-            "placed_at": now_utc().isoformat(),
-        }
-        result = add_bet(bet_data)
-
-        # Notify
-        try:
-            from scripts.pipeline.notify import notify
-
-            notify(
-                message=f"Bet placed: {bet_id} @{exec_odds:.2f} ({bookmaker}) EUR {stake:.2f}",
-                title="Bet Placed",
-                level="info",
-                category="betting",
-            )
-        except Exception:
-            pass
-
-        return jsonify({"ok": True, "bet_id": bet_id, "result": result})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 

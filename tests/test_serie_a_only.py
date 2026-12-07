@@ -28,6 +28,7 @@ argument, or a shell script. The behaviour half exists because of that.
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import logging
 import os
@@ -608,49 +609,32 @@ def test_an_inactive_leagues_standings_are_empty_and_cost_no_work(web):
 # 2d. Dashboard and Telegram: no dead switcher on a one-league system
 # ---------------------------------------------------------------------------
 
-#: page -> the element that IS its league switcher.
-SWITCHERS = {
-    "/": 'id="league-filter"',
-    "/betting": 'id="vb-league-tabs"',
-    "/analytics": 'id="analytics-league-tabs"',
-    "/live": 'id="live-league-tabs"',
-    "/matches": 'id="matches-league-tabs"',
-    "/predictions": 'id="pred-league-tabs"',
-    "/players": 'id="league-tabs"',
-    "/standings": 'id="league-select"',
-}
+#: every page the redesign renders is the Serie A system's: none draws a league switcher, whatever
+#: ACTIVE_LEAGUES holds (the pre-redesign pages drew one from the active list).
+PAGES = ["/", "/money", "/league", "/league/results", "/league/window", "/fanta", "/system"]
+SWITCHER_MARKS = ('id="league-filter"', "league-tabs", 'id="league-select"', ">Premier League</")
 
 
-@pytest.mark.parametrize("page", sorted(SWITCHERS))
-def test_a_one_league_system_renders_no_league_switcher(page):
+@pytest.mark.parametrize("page", PAGES)
+def test_no_page_draws_a_league_switcher(page):
     import web.app as wa
 
     client = wa.app.test_client()
-    resp = client.get(page)
-    assert resp.status_code == 200, f"{page}: an error page has no switcher either"
-    html = resp.get_data(as_text=True)
-    assert "</html>" in html and SWITCHERS[page] not in html, f"{page} draws a switcher with one league to switch to"
-    with active_leagues(*BOTH):
-        resp = client.get(page)
-    html = resp.get_data(as_text=True)
-    assert resp.status_code == 200
-    assert SWITCHERS[page] in html and ">Premier League</" in html, f"{page}: the switcher follows the active list"
+    for leagues in ((), BOTH):
+        with active_leagues(*leagues) if leagues else contextlib.nullcontext():
+            resp = client.get(page)
+        html = resp.get_data(as_text=True)
+        assert resp.status_code == 200 and "</html>" in html, page
+        assert not any(mark in html for mark in SWITCHER_MARKS), f"{page} draws a switcher for {leagues or 'one league'}"
 
 
-def test_a_bookmarked_inactive_league_falls_back_to_the_active_one():
+def test_a_bookmarked_league_url_lands_on_the_serie_a_league_page():
+    """/standings?league=premier_league used to build a table for a league nobody runs;
+    the redirect keeps no league argument, and /league is Serie A's."""
     import web.app as wa
 
-    client = wa.app.test_client()
-    resp = client.get(f"/standings?league={EPL}")
-    html = resp.get_data(as_text=True)
-    assert resp.status_code == 200
-    assert "<title>Serie A Standings" in html and 'const _leagueParam = "serie_a";' in html
-    assert "Premier League Standings" not in html, "the page must not ask the API for a league nobody runs"
-    with active_leagues(*BOTH):
-        resp = client.get(f"/standings?league={EPL}")
-    html = resp.get_data(as_text=True)
-    assert resp.status_code == 200
-    assert "<title>Premier League Standings" in html and f'const _leagueParam = "{EPL}";' in html
+    resp = wa.app.test_client().get(f"/standings?league={EPL}")
+    assert resp.status_code == 301 and resp.headers["Location"].endswith("/league")
 
 
 class _Conversation:

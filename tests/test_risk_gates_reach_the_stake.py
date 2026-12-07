@@ -482,7 +482,12 @@ def test_every_writer_of_real_money_asks_the_gates_and_nobody_else_sizes_on_them
         for path in sorted((root / folder).rglob("*.py")):
             if "money_verdict" in _names_used(path):
                 users.add(str(path.relative_to(root)))
-    assert users == {"scripts/betting/betting_unified.py", "scripts/betting/market_promotion.py", "web/advisor.py"}
+    assert users == {
+        "scripts/betting/betting_unified.py",
+        "scripts/betting/market_promotion.py",
+        "web/advisor.py",
+        "web/money_page.py",  # shows the stake level the gates give; it stakes nothing and writes no journal
+    }
 
     from scripts.betting.betting_unified import UnifiedBettingEngine
     from web import advisor
@@ -507,8 +512,7 @@ def test_every_writer_of_real_money_asks_the_gates_and_nobody_else_sizes_on_them
         "scripts/betting/market_promotion.py",  # journal_promoted
         "scripts/betting/picks.py",             # the paper pick journal
         "scripts/betting/inplay.py",            # the in-play paper journal
-        "web/advisor.py",                       # _tool_place_bet
-        "web/app.py",                           # "I placed this": a person's record of their own bet
+        "web/advisor.py",                       # _tool_place_bet (the "I placed this" button went with the old Betting page)
     }, "a new writer of the journal: does it stake real money, and does it ask the gates?"
 
     # the morning run asks the gates nothing, and the engine reads the journal

@@ -20,7 +20,6 @@ import pytest
 import web.app as W
 
 MATCH_ID = 401874975
-TEMPLATE = Path(W.__file__).parent / "templates" / "match.html"
 
 
 def _team_row(period: str, team: str, is_home: bool, **numbers) -> dict:
@@ -447,17 +446,6 @@ def test_the_shot_map_finds_the_shots_under_their_string_id(record):
     )
 
 
-def test_each_sides_shots_are_drawn_under_its_name_the_right_way_up():
-    page = TEMPLATE.read_text()
-    # the home side in the left half, the away side in the right half
-    assert "const left = isHome ? s.shot_x : 100 - s.shot_x;" in page
-    # shot_y < 50 is the shooter's right: the top of the picture facing the left goal, the bottom facing the right
-    assert "const top = isHome ? s.shot_y : 100 - s.shot_y;" in page
-    # the picture scales with the page: no pixel positions, no fixed width
-    assert "left:${left}%;top:${top}%" in page
-    assert "width:${W}px;height:${H}px" not in page
-
-
 def test_the_line_ups_come_with_formation_order_and_minutes(record):
     lineups = _page(record)["lineups"]
     home = lineups["home"]
@@ -540,55 +528,6 @@ def test_a_match_ingested_after_the_dashboard_started_has_a_page(record):
 
 
 # --- the page ---------------------------------------------------------------------
-
-
-def test_the_page_draws_one_bar_a_side_and_no_number_without_a_source():
-    page = TEMPLATE.read_text()
-    for dead in (
-        "rating-badge",
-        "ratingClass",
-        "p.rating",
-        "key_passes",
-        "duels_won",
-        "Sofascore",
-        "bigChanceCreated",
-        "touchesInOppBox",
-        "stat-row__bars",
-    ):
-        assert dead not in page, f"the match page still carries {dead!r}"
-    rows = page[page.index("function statRows(period)") : page.index("function showStatPeriod(period)")]
-    # the old markup drew both sides' bars on both sides of the label
-    assert rows.count("stat-row__bar--home") == 1 and rows.count("stat-row__bar--away") == 1
-    assert "${r.home_display}" in rows and "${r.away_share}" in rows
-    # every stat the endpoint can send is a column of the record's team table
-    held = {
-        "possession",
-        "xg",
-        "total_shots",
-        "shots_on_target",
-        "shots_off_target",
-        "blocked_shots",
-        "corners",
-        "offsides",
-        "gk_saves",
-        "total_passes",
-        "accurate_passes",
-        "total_crosses",
-        "accurate_crosses",
-        "total_long_balls",
-        "accurate_long_balls",
-        "total_tackles",
-        "tackles_won",
-        "interceptions",
-        "clearances",
-        "fouls",
-        "yellow_cards",
-        "red_cards",
-    }
-    asked = set()
-    for _key, _label, column, _kind in W._MATCH_STAT_ROWS:
-        asked.update([column] if isinstance(column, str) else column)
-    assert asked <= held, f"the Stats tab asks for columns the record does not write: {sorted(asked - held)}"
 
 
 def test_the_live_team_table_holds_every_column_the_stats_tab_asks_for():

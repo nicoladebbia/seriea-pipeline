@@ -32,8 +32,6 @@ import dataclasses
 import json
 import os
 import re
-import shutil
-import subprocess
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -41,10 +39,8 @@ from pathlib import Path
 import pytest
 
 import web.app as W
-from tests.test_page_scripts_parse import _function_source, _inline_scripts
 
 ROOT = Path(__file__).resolve().parents[1]
-NODE = shutil.which("node")
 KEY = "Inter vs Milan"
 OPENING = {"home": 2.40, "draw": 3.30, "away": 3.00}
 CURRENT = {"home": 2.10, "draw": 3.40, "away": 3.60}
@@ -411,77 +407,28 @@ def test_the_dashboard_payload_carries_the_prices_and_no_signal(tmp_path, monkey
         assert f'"{label}"' not in text, label
 
 
-def _run_in_node(tmp_path, lines: list[str]) -> str:
-    assert NODE is not None
-    path = tmp_path / "page.js"
-    path.write_text("\n".join(lines))
-    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
-    assert run.returncode == 0, run.stderr[:1200]
-    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", run.stdout))
-
-
-def _page_script(url: str) -> str:
-    with W.app.test_client() as client:
-        html = client.get(url).get_data(as_text=True)
-    return "\n".join(block["body"] for block in _inline_scripts(html))
-
-
-@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
-def test_the_match_page_draws_the_prices_as_they_are(tmp_path, monkeypatch):
-    movement, _ = _movement(tmp_path, monkeypatch)
-    payload = _dashboard_payload(monkeypatch, movement, _books())
-    (match,) = payload["matches"]
-    script = _page_script("/prediction/inter-vs-milan")
-    shared = (ROOT / "web" / "static" / "js" / "app.js").read_text()
-    functions = [_function_source(shared, "oddsFmt"), _function_source(script, "renderPrices")]
-
-    drawn = _run_in_node(tmp_path, [*functions, f"process.stdout.write(renderPrices({json.dumps(match)}));"])
-    assert "(2 captures over 40h)" in drawn
-    assert "H 2.40 → 2.10" in drawn and "A 3.00 → 3.60" in drawn
-    assert "Sharp books (1)" in drawn and "Recreational books (2)" in drawn
-    gap = f"{match['bookmaker_analysis']['divergence'] * 100:.1f} pts"
-    assert f"Largest gap {gap}" in drawn
-    assert "is not a signal" in drawn
-    for word in ("Steam", "STEAM", "Sharp Money", "Confidence", "DETECTED"):
-        assert word not in drawn, word
-
-    bare = {"home_team": "Inter", "away_team": "Milan"}
-    nothing = _run_in_node(tmp_path, [*functions, f"process.stdout.write(renderPrices({json.dumps(bare)}));"])
-    assert nothing.strip() == "No price history or per-book prices on file for this match"
-
-    for gone in ("renderMarketIntel", "renderCrossMarket", "body-cross-market", "hasSteam"):
-        assert gone not in script, gone
-
-
-@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
-def test_the_betting_pages_markets_tab_draws_prices_and_no_signal(tmp_path, monkeypatch):
-    """The tab also said "Odds drifting toward Inter" in green, drew a
-    divergence badge on a threshold of 3 over a number that is a fraction
-    (never shown), counted every book that is not sharp as recreational, and
-    drew the typed score as a bar with "Very strong market signal"."""
-    movement, _ = _movement(tmp_path, monkeypatch)
-    payload = _dashboard_payload(monkeypatch, movement, _books())
-    (match,) = payload["matches"]
-    # what the payload would hold if the retired files were read again
-    match["market_intelligence"] = {"composite_score": 0.8, "steam_detected": True, "sharp_direction": "home"}
-    match["cross_market"] = {"signals_count": 2, "has_anomaly": True, "offensive_dominance": 0.9}
-    script = _page_script("/betting")
-    constants = re.findall(r"^const (?:SHARP_BOOKMAKERS|STANDARD_OU_LINES) = .*$", script, re.M)
-    assert len(constants) == 2
-
-    drawn = _run_in_node(
-        tmp_path,
-        [
-            *constants,
-            _function_source(script, "renderTabMarkets"),
-            f"process.stdout.write(renderTabMarkets({json.dumps(match)}, {json.dumps(KEY)}));",
-        ],
-    )
-    assert "Market favourite: Inter @2.10 (48% implied)" in drawn
-    assert "↓ was 2.40" in drawn and "↑ was 3.00" in drawn
-    assert "SHARP (1 books)" in drawn and "RECREATIONAL (2 books)" in drawn
-    for word in ("drifting", "divergence", "signal", "Signal", "STEAM", "anomaly", "leans"):
-        assert word not in drawn, word
+def test_no_page_draws_a_signal_over_a_price():
+    """The old pages drew "Steam", "Sharp Money", "Odds drifting toward Inter" in green and a
+    0-1 market score as a bar ("Very strong market signal"). The match page draws the books,
+    the first and the latest price, and says a move is not a signal; no page names one."""
+    templates = ROOT / "web" / "templates"
+    for page in sorted(templates.glob("*.html")):
+        script = page.read_text()
+        for gone in (
+            "renderMarketIntel",
+            "renderCrossMarket",
+            "body-cross-market",
+            "hasSteam",
+            "steam_detected",
+            "sharp_direction",
+            "composite_score",
+            "Sharp Money",
+            "Odds drifting",
+            "market signal",
+        ):
+            assert gone not in script, f"{page.name}: {gone}"
+    match = (templates / "match_night.html").read_text()
+    assert "is not a signal" in match, "the prices card says what a move or a gap is"
 
 
 def test_the_snapshot_button_is_told_how_the_snapshot_ended(monkeypatch):

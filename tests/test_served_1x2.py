@@ -385,7 +385,7 @@ def test_no_referee_is_named_before_a_match():
         "scripts/prediction/generate_epl_supplementary.py",
         "scripts/pipeline/run_full_pipeline.py",
         "web/advisor.py",
-        "web/templates/prediction_detail.html",
+        "web/templates/match_night.html",
     ]
     for rel in readers:
         text = (ROOT / rel).read_text()

@@ -572,7 +572,7 @@ def test_a_real_settlement_alone_scores_the_gate_and_pushes_the_stake_card(tmp_p
 
 
 def test_api_market_record_serves_the_same_state_as_the_bot_card(tmp_path):
-    """/betting renders the gate from /api/market-record; it must read the
+    """/money renders the gate from /api/market-record's function; it must read the
     same derived file the Telegram card reads, with names and thresholds."""
     import web.app as appmod
     real = _real_engine("O/U 1.5", "Over 1.5", 35, 12, 1.41, "2026-03-01T17:00:00+00:00", clv=2.4)
@@ -593,11 +593,10 @@ def test_api_market_record_serves_the_same_state_as_the_bot_card(tmp_path):
     assert inc["real_since_live"]["n"] == 0
     (mk,) = d["markets"]
     assert mk["key"] == "btts_h1" and mk["name"] == "Goal 1° tempo" and mk["status"] == "paper" and mk["distance"] == "20/50 settled"
-    assert "market-record" in appmod.app.test_client().get("/betting").get_data(as_text=True)
 
 
 def test_api_open_bets_lists_every_pending_real_bet_with_its_reason_and_flags_early_ones(monkeypatch):
-    """The Open Bets card on /betting opens /open-bets: every pending entry in
+    """The Open Bets card on /money reads this payload: every pending entry in
     the real journal with the arithmetic that put it there, an early flag when
     it was journaled > 24h before kickoff, and the slip's not-yet-journaled
     selections as candidates."""
@@ -634,9 +633,8 @@ def test_api_open_bets_lists_every_pending_real_bet_with_its_reason_and_flags_ea
     assert bologna["band"]["min_edge_pct"] == 7.0 and bologna["band"]["max_edge_pct"] == 10.0
     assert [c["match"] for c in d["candidates"]] == ["Napoli vs Bologna"]      # Lazio is already journaled
     assert d["candidates"][0]["stake_scale"] == 0.5
-    assert "Open Bets" in client.get("/open-bets").get_data(as_text=True)
+    assert client.get("/open-bets").status_code == 301                         # the old page is a bookmark on Money
     assert client.get("/value-bets").status_code == 404                        # the duplicate page is gone
-    assert client.get("/betting").get_data(as_text=True).count("sidebar__nav-label\">Value Bets") == 1
 
 
 # ---------------------------------------------------------------------------

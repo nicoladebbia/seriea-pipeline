@@ -40,6 +40,8 @@ def _pages() -> list[str]:
     for rule in W.app.url_map.iter_rules():
         if "GET" not in (rule.methods or ()) or rule.rule.startswith(("/api/", "/static/")):
             continue
+        if rule.endpoint.startswith("redirects."):
+            continue  # an old URL: tests/test_redirects.py follows it to the page that is tested here
         if not set(rule.arguments) <= set(SAMPLE_ARGS):
             continue
         pages.append(rule.rule if not rule.arguments else W.app.url_map.bind("localhost").build(
@@ -56,8 +58,10 @@ def _inline_scripts(html: str) -> list[re.Match[str]]:
 
 
 def test_the_route_table_yields_the_pages():
-    assert len(PAGES) >= 15, PAGES
-    assert "/" in PAGES and any(page.startswith("/team/") for page in PAGES), PAGES
+    assert len(PAGES) >= 9, PAGES
+    expected = ["/", "/money", "/league", "/fanta", "/system", "/match/napoli-vs-lecce", "/league/Inter"]
+    assert set(expected) <= set(PAGES), PAGES
+    assert not any(page.startswith(("/team/", "/player/", "/prediction/")) for page in PAGES), PAGES
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed: no JavaScript parser to ask")
@@ -69,7 +73,7 @@ def test_the_pages_inline_scripts_parse(page, tmp_path):
         pytest.skip(f"{page} is not an HTML page ({response.mimetype})")
     assert response.status_code == 200, f"{page} answered {response.status_code}"
     blocks = _inline_scripts(response.get_data(as_text=True))
-    if page in ("/", "/team/Inter"):
+    if page in ("/", "/league/Inter"):
         # the extraction itself is under test: a pattern that stops matching
         # would pass every page on zero blocks
         assert blocks, f"{page} yielded no inline script to check"
@@ -201,7 +205,7 @@ def _function_source(script: str, name: str) -> str:
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed: no JavaScript parser to ask")
-@pytest.mark.parametrize("page", ["/", "/betting", "/system", "/analytics", "/team/Inter"])
+@pytest.mark.parametrize("page", ["/", "/money", "/system", "/league", "/league/Inter", "/fanta"])
 def test_a_function_is_cut_out_of_a_page_whole(page, tmp_path):
     """The tests below run single functions of a page in node. Every function a
     page declares is cut out here and must parse by itself: a cut that stops
@@ -254,163 +258,6 @@ def test_the_cutter_reads_comments_templates_and_regular_expressions_as_what_the
     with pytest.raises(ValueError, match="ends before"):
         _function_source("function open() { // never closed", "open")
 
-
-def _element_ids(html: str) -> set[str]:
-    """The ids of the elements the served markup holds (scripts left out)."""
-    return set(re.findall(r"""\bid\s*=\s*["']([^"'{}$]+)["']""", SCRIPT.sub("", html)))
-
-
-def test_the_betting_pages_inserted_sections_hang_after_an_element_the_page_has():
-    """"Filtered Out" and "Market Rules" are not in the markup: each is inserted
-    after an element its renderer looks up, and returns without a word when the
-    lookup finds nothing. Both hung after the parlay section until it was
-    deleted on 2026-12-05."""
-    with W.app.test_client() as client:
-        html = client.get("/betting").get_data(as_text=True)
-    ids = _element_ids(html)
-    script = "\n".join(block["body"] for block in _inline_scripts(html))
-    for name in ("renderRejectedBets", "renderMarketRules"):
-        asked = set(re.findall(r"getElementById\(\s*['\"]([^'\"]+)['\"]\s*\)", _function_source(script, name)))
-        assert asked, f"{name} looks up no element: where does its section go?"
-        assert asked <= ids, f"{name} asks for {sorted(asked - ids)}, which the page does not have"
-
-
-@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
-def test_the_betting_pages_market_table_renders_what_the_engine_holds(tmp_path):
-    """`node --check` passed the first version of this table: it called an
-    `escapeHtml` the page never defined, so the first load would have thrown
-    and drawn nothing. The renderer is run here, on the payload the app
-    builds, with a line of text only an escape keeps out of the markup."""
-    rules = W._market_rules_view(state={"incumbents": {
-        "ou_over_1_5": {"real_stakes": False, "real_stakes_reason": "paper: <b>no price history</b>"},
-        "ou_over_2_5": {"real_stakes": True, "real_stakes_reason": "beats the market out of fold"}}})
-    with W.app.test_client() as client:
-        html = client.get("/betting").get_data(as_text=True)
-    script = "\n".join(block["body"] for block in _inline_scripts(html))
-    program = "\n".join([
-        "let drawn = '';",
-        "const section = { insertAdjacentHTML: (where, markup) => { drawn = markup; } };",
-        "const container = { parentNode: { querySelectorAll: () => [section] }, insertAdjacentHTML: section.insertAdjacentHTML };",
-        # the page's own elements and no others: a lookup of one it lacks draws nothing
-        f"const pageIds = new Set({json.dumps(sorted(_element_ids(html)))});",
-        "const document = { getElementById: (id) => pageIds.has(id) ? container : null };",
-        _function_source(script, "escapeHtml"),
-        _function_source(script, "renderMarketRules"),
-        f"renderMarketRules({json.dumps(rules)});",
-        "process.stdout.write(drawn);",
-    ])
-    path = tmp_path / "market_rules.js"
-    path.write_text(program)
-    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
-    assert run.returncode == 0, run.stderr[:1200]
-    drawn = run.stdout
-    rows = dict(re.findall(r"<tr>\s*<td[^>]*>([^<]+)</td>(.*?)</tr>", drawn, re.S))
-    assert set(rules) == set(rows), "one row per market the engine knows"
-    assert "5–7 pts" in rows["O/U Over 1.5"] and "model ×0.6" in rows["O/U Over 1.5"]
-    assert "7–10 pts" in rows["O/U Over 2.5"] and "model ×" not in rows["O/U Over 2.5"]
-    assert ">PAPER<" in rows["O/U Over 1.5"] and ">REAL<" in rows["O/U Over 2.5"]
-    assert "&lt;b&gt;no price history&lt;/b&gt;" in rows["O/U Over 1.5"] and "<b>" not in rows["O/U Over 1.5"]
-    assert ">OFF<" in rows["DC"] and "pts" not in rows["DC"] and "PAPER" not in rows["DC"]
-
-
-@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
-def test_the_betting_page_says_when_a_market_family_has_no_real_stakes(tmp_path, monkeypatch):
-    """A family's own stop leaves `allow_betting` true, and the page said
-    "Risk: OK" over the one family that bets going to paper. The banner is run
-    in node on the verdict the gates themselves write for such a record."""
-    from scripts.betting import risk_controls as rc
-
-    lost = [{"status": "lost", "profit": -10.0, "market": "O/U 2.5", "stake": 10.0}] * 10
-    won = [{"status": "won", "profit": 100.0, "market": "DC", "stake": 10.0}] * 2
-    monkeypatch.setattr("scripts.betting.ledger.get_initial_bankroll", lambda: 1000.0)
-    monkeypatch.setattr(rc, "_load_settled_bets", lambda: lost + won)
-    stopped = rc.check_risk_gates()
-    assert stopped["allow_betting"] is True and rc.stopped_families(stopped)
-    monkeypatch.setattr(rc, "_load_settled_bets", lambda: [])
-    open_gates = rc.check_risk_gates()
-
-    with W.app.test_client() as client:
-        html = client.get("/betting").get_data(as_text=True)
-    script = "\n".join(block["body"] for block in _inline_scripts(html))
-    program = "\n".join([
-        "const drawn = [];",
-        "const element = () => ({ id: '', style: {}, innerHTML: '', textContent: '',"
-        " after(next) { drawn.push(next); }, remove() { drawn.splice(drawn.indexOf(this), 1); } });",
-        "const bar = element();",
-        "const document = { createElement: element,"
-        " getElementById: (id) => id === 'freshness-bar' ? bar : (drawn.find(e => e.id === id) || null) };",
-        _function_source(script, "renderRiskState"),
-        f"renderRiskState({json.dumps(stopped)});",
-        "const first = drawn.map(e => e.id + '|' + e.textContent + e.innerHTML).join('\\n');",
-        # the page loads its data again after a settlement: one banner, the latest
-        f"renderRiskState({json.dumps(open_gates)});",
-        "process.stdout.write(first + '\\n----\\n' + drawn.map(e => e.id + '|' + e.textContent + e.innerHTML).join('\\n'));",
-    ])
-    path = tmp_path / "risk_banner.js"
-    path.write_text(program)
-    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
-    assert run.returncode == 0, run.stderr[:1200]
-    first, second = run.stdout.split("\n----\n")
-    assert "risk-stopped|Real stakes off on O/U (10 bets, -100.0% ROI): its selections go on paper." in first
-    assert first.count("risk-banner|") == 1
-    assert "risk-stopped" not in second and second.count("risk-banner|") == 1 and "Risk: OK" in second
-
-
-@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
-def test_the_analytics_market_table_is_the_ledgers_record_and_adds_up_to_its_total(tmp_path):
-    """The table read a report file a post-run job wrote from a snapshot of the
-    journal, won and lost bets only: "188 settled / EUR 2296 staked" under tiles
-    that said 191 and EUR 2359. It is the ledger's own grouping now, run here in
-    node on a journal with a push, a void and a market name only an escape
-    keeps out of the markup."""
-    from scripts.betting import ledger
-
-    bets = [
-        {"market": "O/U 1.5", "status": "won", "stake": 10.0, "profit": 4.0},
-        {"market": "O/U 1.5", "status": "lost", "stake": 10.0, "profit": -10.0},
-        {"market": "O/U 1.5", "status": "push", "stake": 10.0, "profit": 0.0},
-        {"market": "O/U 2.5", "status": "won", "stake": 20.0, "profit": 21.0},
-        {"market": "<i>1X2</i>", "status": "voided", "stake": 5.0, "profit": 0.0},
-    ]
-    groups = ledger._group(bets, "market")
-    staked = sum(b["stake"] for b in bets)
-    profit = sum(b["profit"] for b in bets)
-    metrics = {
-        "roi": {"by_market": groups, "all_time_n": len(bets), "all_time_staked": staked,
-                "all_time_profit": profit, "all_time_pct": round(profit / staked * 100, 2)},
-        "record": {"won": 2, "lost": 1, "push": 1, "voided": 1, "win_rate_decisive": 66.67},
-    }
-    with W.app.test_client() as client:
-        html = client.get("/analytics").get_data(as_text=True)
-    script = "\n".join(block["body"] for block in _inline_scripts(html))
-    assert "roi_report" not in script and "renderROIReport" not in script
-    program = "\n".join([
-        "const el = { innerHTML: '', style: {} };",
-        "const document = { getElementById: () => el };",
-        _function_source(script, "esc"),
-        _function_source(script, "renderMarketTable"),
-        f"renderMarketTable({json.dumps(metrics)});",
-        "process.stdout.write(el.innerHTML);",
-    ])
-    path = tmp_path / "market_table.js"
-    path.write_text(program)
-    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
-    assert run.returncode == 0, run.stderr[:1200]
-    rows = [[re.sub(r"<[^>]+>", "", cell).strip() for cell in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)]
-            for row in re.findall(r"<tr[^>]*>(.*?)</tr>", run.stdout, re.S)]
-    rows = [row for row in rows if row]
-    by_name = {row[0]: row[1:] for row in rows}
-    # the market with the most bets first, the total last
-    assert [row[0] for row in rows] == ["O/U 1.5", "&lt;i&gt;1X2&lt;/i&gt;", "O/U 2.5", "TOTAL"]
-    assert "<i>1X2</i>" not in run.stdout
-    assert by_name["O/U 1.5"] == ["3", "1", "1", "1", "50%", "\u20ac30", "-\u20ac6.00", "-20.0%"]
-    assert by_name["O/U 2.5"] == ["1", "1", "0", "", "100%", "\u20ac20", "+\u20ac21.00", "+105.0%"]
-    # a voided bet is a bet with no win rate, not a lost one
-    assert by_name["&lt;i&gt;1X2&lt;/i&gt;"] == ["1", "0", "0", "1", "", "\u20ac5", "+\u20ac0.00", "+0.0%"]
-    assert by_name["TOTAL"] == ["5", "2", "1", "2", "67%", "\u20ac55", "+\u20ac15.00", "+27.3%"]
-    # the rows add up to the total the tiles show
-    assert sum(int(by_name[name][0]) for name in by_name if name != "TOTAL") == int(by_name["TOTAL"][0])
-    assert "5 settled / \u20ac55 staked" in run.stdout
 
 
 def _journal_of(tmp_path, monkeypatch, bets: list[dict]):
@@ -515,45 +362,6 @@ def test_a_leagues_analytics_view_is_that_leagues_rows_everywhere(tmp_path, monk
     # one pot, whichever league is looked at
     assert epl["bankroll"]["current_balance"] == serie_a["bankroll"]["current_balance"] == whole["bankroll"]["current_balance"] == 1014.5
 
-
-@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
-def test_the_analytics_clv_card_and_history_draw_each_bets_own_close(tmp_path, monkeypatch):
-    """The history table joined CLV on "match_selection": a bet took the value
-    of any other bet on the same clubs. Run in node on the endpoint's payload."""
-    _journal_of(tmp_path, monkeypatch, _ANALYTICS_BETS)
-    with W.app.test_client() as client:
-        data = client.get("/api/analytics").get_json()
-        html = client.get("/analytics").get_data(as_text=True)
-    script = "\n".join(block["body"] for block in _inline_scripts(html))
-    assert "renderBacktests" not in script and "data.clv" not in script and "clvMap" not in script
-    program = "\n".join([
-        "const els = {};",
-        "const document = { getElementById: (id) => (els[id] = els[id] || { innerHTML: '', textContent: '', style: {}, className: '' }) };",
-        # the page's list helper: all rows, no "show more" button
-        "function collapseTo(container, rowHtml) { container.innerHTML = rowHtml.join(''); }",
-        _function_source(script, "esc"),
-        _function_source(script, "renderCLV"),
-        _function_source(script, "renderHistory"),
-        f"const data = {json.dumps(data)};",
-        "renderCLV(data.metrics, data.timeline); renderHistory(data.timeline);",
-        "process.stdout.write(JSON.stringify(Object.fromEntries(Object.entries(els).map(([k, v]) => [k, v.innerHTML || v.textContent]))));",
-    ])
-    path = tmp_path / "clv_card.js"
-    path.write_text(program)
-    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
-    assert run.returncode == 0, run.stderr[:1200]
-    drawn = json.loads(run.stdout)
-
-    assert drawn["clv-badge"] == "2 closing prices"
-    # neither close says where it was read: the card says so
-    assert drawn["clv-provenance"].startswith("2 of these 2 closing prices were written after the match")
-    assert drawn["clv-running"].startswith("-0.9%") and (drawn["clv-positive"], drawn["clv-negative"]) == (1, 1)
-    text = lambda html: [re.sub(r"<[^>]+>", "", c).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", html, re.S)]  # noqa: E731
-    assert text(drawn["clv-markets"]) == ["O/U 1.5", "1", "+2.9%", "O/U 2.5", "1", "-4.8%"]
-    # the card lists the two bets with a close, newest first; the third has none
-    assert re.findall(r"Closing: ([\d.\-]+)", drawn["clv-bets"]) == ["2.10", "1.36"]
-    history = [text(row) for row in re.findall(r"<tr>(.*?)</tr>", drawn["history-body"], re.S)]
-    assert [(row[0], row[7]) for row in history] == [("2026-12-06", "-"), ("2026-03-08", "-4.8%"), ("2026-02-22", "+2.9%")]
 
 
 def _system_payload(tmp_path, monkeypatch, *, gate=None, monitor=None, state=None):
@@ -793,25 +601,6 @@ def test_the_odds_age_on_the_system_page_is_the_validators_rule(tmp_path, monkey
     odds.unlink()
     assert dv.odds_file_age(now=now) is None
 
-
-def test_the_betting_page_keeps_no_second_list_of_the_open_bets():
-    """/open-bets is the list of what is on: every pending row of the journal
-    with the arithmetic that put it there. The betting page had a "My Bets"
-    tab of its own over the same rows (`placed_bets` in the payload). It split
-    them into "current" and "old pipeline" on a tag no writer has written
-    since the rebuild (`pipeline_status: stale`: 126 rows of the journal, all
-    settled long ago), counted a chat placement or a promoted pick as neither,
-    and graded WON / LOST on a status ("settled") the journal never had."""
-    from pathlib import Path
-
-    page = (Path(W.__file__).parent / "templates" / "betting.html").read_text()
-    for gone in ("renderMyBets", "placedBets", "placed_bets", "toggleView", "my-bets"):
-        assert gone not in page, gone
-    assert "location.href='/open-bets'" in page, "the Open Bets card no longer opens the list"
-    source = Path(W.__file__).read_text()
-    assert '"placed_bets"' not in source and "_get_placed_bets" not in source
-    assert "open_bets" in {rule.endpoint for rule in W.app.url_map.iter_rules()} or any(
-        rule.rule == "/open-bets" for rule in W.app.url_map.iter_rules())
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")

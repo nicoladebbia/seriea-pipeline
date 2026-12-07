@@ -197,11 +197,10 @@ def test_the_typed_in_scorer_engine_and_the_all_time_squad_file_are_gone():
     assert readers == []
 
 
-def test_the_betting_page_lists_the_predicted_forwards_and_no_typed_in_goal_chance():
-    page = (ROOT / "web" / "templates" / "betting.html").read_text()
-    assert "player_props" not in page
-    assert "anytime_goal_prob" not in page
-    assert "Likely Scorers" in page
+def test_no_page_reads_a_typed_in_goal_chance():
+    for page in (ROOT / "web" / "templates").glob("*.html"):
+        text = page.read_text()
+        assert "player_props" not in text and "anytime_goal_prob" not in text, page.name
 
 
 # --- the player, team and played-match tools read the match record ----------------
@@ -896,26 +895,6 @@ def test_a_result_carries_the_bets_of_its_own_match_not_of_last_seasons(money):
     assert [b["status"] for b in feb] == ["won"]
 
 
-def test_the_greeting_counts_open_bets_from_the_journal_and_calls_paper_paper(money):
-    """It read `pending_bets.json`, a file nothing writes, so the reminder never
-    showed; it called every selection of the slip a "value play" and wrote a
-    euro balance beside a dollar profit."""
-    money([_bet("d", "2026-12-13", "pending", match="Inter vs Torino"), _bet("e", "2026-03-01", "superseded")])
-    (advisor.UPCOMING_DIR / "results.json").write_text(json.dumps({"results": {}}))
-    (advisor.UPCOMING_DIR / "unified_bet_slip.json").write_text(json.dumps({
-        "selected_bets": [],
-        "paper_bets": [{"match": "Inter vs Torino", "selection": "Over 2.5", "edge_pct": 7.5,
-                        "paper_reason": "paper: no edge over the price"}]}))
-    said = advisor._build_greeting()["content"]
-    assert "**1 pending bet**" in said, "the withdrawn row is not an open bet"
-    assert "Nothing stakes real money right now. 1 selection is on paper (paper: no edge over the price)." in said
-    assert "value play" not in said and "$" not in said
-
-    (advisor.UPCOMING_DIR / "unified_bet_slip.json").write_text(json.dumps({
-        "selected_bets": [{"match": "Inter vs Torino", "selection": "Over 2.5", "edge_pct": 7.5, "best_odds": 1.9}]}))
-    assert "The engine's slip has **Inter vs Torino** — Over 2.5 at 1.9, edge **7.5%**" in advisor._build_greeting()["content"]
-
-
 def test_no_second_count_of_the_journal_is_a_page_a_card_or_a_prompt():
     import importlib.util
 
@@ -924,8 +903,10 @@ def test_no_second_count_of_the_journal_is_a_page_a_card_or_a_prompt():
     assert importlib.util.find_spec("scripts.betting.benchmark_tracker") is None
     assert not (ROOT / "web" / "templates" / "performance.html").exists()
     client = app.test_client()
-    assert client.get("/performance").status_code == 404 and client.get("/api/performance").status_code == 404
-    assert "/performance" not in (ROOT / "web" / "templates" / "base.html").read_text()
+    old = client.get("/performance")  # the old page is a bookmark that lands on Money
+    assert old.status_code == 301 and old.headers["Location"].endswith("/money")
+    assert client.get("/api/performance").status_code == 404
+    assert "/performance" not in (ROOT / "web" / "templates" / "shell.html").read_text()
     bot = (ROOT / "scripts" / "pipeline" / "telegram_bot.py").read_text()
     assert "benchmark" not in bot and "Since Improvements" not in bot
 

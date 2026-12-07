@@ -27,24 +27,16 @@ PIPELINE_MODULES = [
     "web.app",
 ]
 
-# Every page in the sidebar, plus the pages a card links to.
+# Every page the app renders: the four sections, the League tabs and System. The match
+# page, the club page and the player page take an argument and are tested in their own files;
+# every pre-redesign URL is a redirect (tests/test_redirects.py).
 DASHBOARD_PAGES = [
     "/",
-    "/betting",
-    "/open-bets",
-    "/analytics",
-    "/track-record",
-    "/predictions",
-    "/projections",
-    "/matches",
-    "/live",
-    "/standings",
-    "/teams",
-    "/players",
-    "/rosters",
-    "/transfers",
-    "/fantacalcio",
-    "/advisor",
+    "/money",
+    "/league",
+    "/league/results",
+    "/league/window",
+    "/fanta",
     "/system",
 ]
 
@@ -71,25 +63,19 @@ def test_a_dashboard_page_answers(client, page):
 
 
 def test_the_page_list_is_every_page_the_app_serves():
-    """A new page gets its line above; a deleted one loses it."""
+    """A new page gets its line above; a deleted one loses it. A redirect is not a page."""
     from web.app import app
+    from web.redirects import REDIRECTS
 
-    aliases = {"/proj", "/score-projections", "/fanta", "/asta", "/track"}
     served = {
         rule.rule
         for rule in app.url_map.iter_rules()
         if "GET" in rule.methods
         and not rule.arguments
         and not rule.rule.startswith(("/api/", "/static", "/favicon.ico"))  # the icon is a file, not a page
-        and rule.rule not in aliases
+        and rule.rule not in REDIRECTS
     }
     assert served == set(DASHBOARD_PAGES)
-
-
-def test_the_health_endpoint_states_a_status(client):
-    response = client.get("/api/health")
-    assert response.status_code in (200, 503)
-    assert response.get_json()["status"]
 
 
 def test_a_prediction_run_gives_one_well_formed_line_per_fixture(engine_artifacts_in_tmp, monkeypatch):
@@ -180,5 +166,6 @@ def test_no_narrative_is_written_about_a_bet():
     assert importlib.util.find_spec("scripts.prediction.ai_reasoning") is None
     assert "ai_reasoning" not in inspect.getsource(run_full_pipeline)
     assert "ai_reasoning" not in inspect.getsource(web.app)
-    page = (Path(web.app.__file__).parent / "templates" / "betting.html").read_text()
-    assert "ai_reasoning" not in page and "AI Detailed Analysis" not in page
+    for template in (Path(web.app.__file__).parent / "templates").glob("*.html"):
+        page = template.read_text()
+        assert "ai_reasoning" not in page and "AI Detailed Analysis" not in page, template.name

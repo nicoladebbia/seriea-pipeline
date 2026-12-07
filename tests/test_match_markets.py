@@ -146,11 +146,11 @@ def test_no_developer_placeholder_is_served():
     root = Path(match_markets.__file__).resolve().parents[1]
     files = [p for folder in ("web", "scripts", "features", "ml", "config", "scraper")
              for p in (root / folder).rglob("*") if p.suffix in (".py", ".html", ".js")]
-    assert len(files) > 200
+    assert len(files) > 150  # the sweep found the tree (the old pages and their scripts are gone)
     marker = re.compile(r"\[(FILL|PLACEHOLDER|TODO|TBD)\b[^\]]*\]")
     found = [f"{p.relative_to(root)}: {m.group(0)}" for p in files for m in marker.finditer(p.read_text(errors="ignore"))]
     assert found == []
-    page = (root / "web/templates/prediction_detail.html").read_text()
+    page = (root / "web/templates/match_night.html").read_text()
     assert "not_built" not in page and "Not built" not in page
 
 

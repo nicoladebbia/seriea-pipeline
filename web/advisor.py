@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from flask import Blueprint, Response, jsonify, render_template, request
+from flask import Blueprint, Response, jsonify, request
 
 from scripts.betting.ledger import get_history_view
 from scripts.utils.match_timing import now_local, now_utc
@@ -3196,122 +3196,6 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
 
 
 # ---------------------------------------------------------------------------
-# Greeting builder (zero API cost)
-# ---------------------------------------------------------------------------
-
-
-def _build_greeting() -> dict:
-    """Build coaching-style greeting from local data — no Claude API call.
-
-    Leads with insight, not data dump. The dashboard already shows numbers.
-    """
-    today = now_local().strftime("%Y-%m-%d")
-
-    # Check if matches settled today
-    history = get_history_view()
-    settled_bets = (
-        history.get("settled_bets", []) if isinstance(history, dict) else history if isinstance(history, list) else []
-    )
-    today_settled = [b for b in settled_bets if today in (b.get("settled_at", "") or b.get("date", ""))]
-
-    # Check today's results
-    results_data = load_json_safe(UPCOMING_DIR / "results.json")
-    results_all = results_data.get("results", {})
-    today_results = []
-    if isinstance(results_all, dict):
-        for key, r in results_all.items():
-            if today in (r.get("commence_time", "") or ""):
-                today_results.append(r)
-    elif isinstance(results_all, list):
-        today_results = [r for r in results_all if today in (r.get("commence_time", "") or r.get("date", ""))]
-
-    # The engine's slip: what it selected for real money, and what it kept on paper
-    slip = load_json_safe(UPCOMING_DIR / "unified_bet_slip.json")
-    completed_matches = {r.get("match", "") for r in today_results}
-    future_bets = [b for b in slip.get("selected_bets") or [] if b.get("match", "") not in completed_matches]
-    paper_bets = [b for b in slip.get("paper_bets") or [] if b.get("match", "") not in completed_matches]
-
-    # Build coaching-style greeting — lead with insight, not data dump
-    greeting_parts = []
-
-    # If matches settled today, lead with the result story
-    if today_results and today_settled:
-        wins = sum(1 for b in today_settled if b.get("status", "").lower() in ("won", "win"))
-        losses = sum(1 for b in today_settled if b.get("status", "").lower() in ("lost", "loss"))
-        profit = sum(b.get("profit", b.get("profit_loss", 0)) for b in today_settled)
-        if profit > 0:
-            greeting_parts.append(f"Good day today — **{wins}W-{losses}L, +€{profit:.2f}**. ")
-        elif profit < 0:
-            greeting_parts.append(
-                f"Tough one today — **{wins}W-{losses}L, -€{abs(profit):.2f}**. Don't chase it. Let's look at what's next."
-            )
-        else:
-            greeting_parts.append(f"Break-even today — **{wins}W-{losses}L**. ")
-
-        # Show results briefly
-        result_lines = []
-        for r in today_results[:4]:
-            result_lines.append(
-                f"{r.get('home_team', '?')} {r.get('home_score', '?')}-{r.get('away_score', '?')} {r.get('away_team', '?')}"
-            )
-        greeting_parts.append(" | ".join(result_lines) + "\n")
-
-    # One line on the slip, in the engine's own terms (a paper selection is
-    # not called a value play: it stakes nothing, and the slip says why)
-    if future_bets:
-        best = max(future_bets, key=lambda b: b.get("edge_pct", 0))
-        more = f" ({len(future_bets)} on the slip.)" if len(future_bets) > 1 else ""
-        greeting_parts.append(
-            f"The engine's slip has **{best.get('match', '?')}** — "
-            f"{best.get('selection', '?')} at {best.get('best_odds', '?')}, "
-            f"edge **{best.get('edge_pct', 0)}%** against the sharp price.{more}"
-        )
-    elif paper_bets:
-        why = paper_bets[0].get("paper_reason") or "its market has not earned real stakes"
-        greeting_parts.append(
-            f"Nothing stakes real money right now. {len(paper_bets)} selection"
-            f"{'s are' if len(paper_bets) != 1 else ' is'} on paper ({why})."
-        )
-    elif not greeting_parts:
-        greeting_parts.append("Nothing clears the engine's bar right now. Sometimes the best move is no move.")
-
-    # Bankroll — one line, coaching tone (payload numbers, honest labels)
-    bank = _get_bankroll()
-    if bank.get("current_bankroll"):
-        current = bank["current_bankroll"]
-        peak = bank.get("peak_bankroll", current)
-        roi = bank.get("bankroll_growth_pct", 0)
-        drawdown = bank.get("drawdown_pct", 0)
-        if drawdown > 15:
-            greeting_parts.append(
-                f"\n\nBankroll: **€{current:,.2f}** (growth: {roi:+.1f}%). "
-                f"You're {drawdown:.0f}% off your peak of €{peak:,.2f}."
-            )
-        elif roi > 5:
-            greeting_parts.append(f"\n\nBankroll: **€{current:,.2f}** (growth: {roi:+.1f}%). You're in good shape.")
-        else:
-            greeting_parts.append(f"\n\nBankroll: **€{current:,.2f}** (growth: {roi:+.1f}%).")
-
-    # Open bets, from the journal. It read `pending_bets.json`, a file nothing
-    # has written for months: the reminder never showed.
-    try:
-        from scripts.betting.bet_journal import get_pending_bets
-
-        pending_list = get_pending_bets(include_superseded=False)
-    except (OSError, ValueError) as e:
-        log.warning("greeting: the journal's open bets could not be read (%s)", e)
-        pending_list = []
-    if pending_list:
-        greeting_parts.append(
-            f"\n\nYou have **{len(pending_list)} pending bet{'s' if len(pending_list) != 1 else ''}** waiting on results."
-        )
-
-    greeting_parts.append("\n\nWhat do you want to look at?")
-
-    return {"role": "assistant", "content": "".join(greeting_parts)}
-
-
-# ---------------------------------------------------------------------------
 # Conversation store (in-memory, per-session)
 # ---------------------------------------------------------------------------
 _MODEL_SONNET = "claude-sonnet-4-6"
@@ -3867,46 +3751,3 @@ def chat():
         },
     )
 
-
-# ---------------------------------------------------------------------------
-# Greeting endpoint (zero API cost)
-# ---------------------------------------------------------------------------
-
-
-@advisor_bp.route("/api/chat/greeting")
-def greeting():
-    return jsonify(_build_greeting())
-
-
-# ---------------------------------------------------------------------------
-# History endpoint
-# ---------------------------------------------------------------------------
-
-
-@advisor_bp.route("/api/chat/history")
-def chat_history():
-    session_id = request.args.get("session_id", "default")
-    return jsonify({"messages": _conversations.get(session_id, [])})
-
-
-# ---------------------------------------------------------------------------
-# Clear conversation
-# ---------------------------------------------------------------------------
-
-
-@advisor_bp.route("/api/chat/clear", methods=["POST"])
-def clear_chat():
-    body = request.get_json(silent=True) or {}
-    session_id = body.get("session_id", "default")
-    _conversations.pop(session_id, None)
-    return jsonify({"status": "cleared"})
-
-
-# ---------------------------------------------------------------------------
-# Page route
-# ---------------------------------------------------------------------------
-
-
-@advisor_bp.route("/advisor")
-def advisor_page():
-    return render_template("advisor.html", active_page="advisor")

@@ -18,7 +18,7 @@ import pytest
 
 import web.app as W
 
-TEMPLATE = Path(W.__file__).parent / "templates" / "players.html"
+TEMPLATE = Path(W.__file__).parent / "templates" / "league_club.html"  # the squad lives on the club page
 
 
 # --- the squad-page join -------------------------------------------------------
@@ -129,8 +129,8 @@ def test_a_player_the_squad_page_does_not_list_has_no_value(players):
 def test_the_page_has_no_column_without_a_source(players):
     for row in players.values():
         assert "rating" not in row and "fbref" not in row
-    page = TEMPLATE.read_text()
-    for dead in ("fbref", "p.rating", "Rtg", "SCA90", "Pass%", "ratingTrend"):
-        assert dead not in page, f"the players page still renders {dead!r}"
-    for column in ("p.shots", "sotPct(p)", "p.xg", "p.xa", "p.market_value"):
-        assert column in page
+    # no page of the app draws a column the record does not hold
+    for template in sorted((TEMPLATE.parent).glob("*.html")):
+        page = template.read_text()
+        for dead in ("fbref", "p.rating", "Rtg", "SCA90", "Pass%", "ratingTrend"):
+            assert dead not in page, f"{template.name} still renders {dead!r}"

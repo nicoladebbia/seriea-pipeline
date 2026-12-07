@@ -23,14 +23,14 @@ from tests.test_page_scripts_parse import _function_source, _inline_scripts
 NODE = shutil.which("node")
 
 
-def test_fanta_is_the_redesigned_page_and_the_old_one_stays_reachable():
+def test_fanta_is_the_redesigned_page_and_the_old_urls_redirect_to_it():
     with W.app.test_client() as client:
         new = client.get("/fanta").get_data(as_text=True)
-        old = client.get("/fantacalcio")
+        old = [client.get(path) for path in ("/fantacalcio", "/asta")]
     assert 'id="f-pitch"' in new and 'role="tablist"' in new
     # the shell marks the section the route names
     assert 'aria-current="page">Fanta' in new.replace("\n", "")
-    assert old.status_code == 200 and 'id="f-pitch"' not in old.get_data(as_text=True)
+    assert [r.status_code for r in old] == [301, 301] and all(r.headers["Location"].endswith("/fanta") for r in old)
 
 
 def test_the_club_art_covers_every_club_a_fanta_file_names(tmp_path):
