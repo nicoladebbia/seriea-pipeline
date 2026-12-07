@@ -9752,6 +9752,9 @@ def _code_watch_loop() -> None:
             log.warning("Could not check the dashboard's code against the disk: %s", e)
 
 
+app.register_blueprint(__import__("web.money_page", fromlist=["bind"]).bind(sys.modules[__name__]))  # Money (/money)
+
+
 def main():
     port = int(os.environ.get("PORT", 5001))
     log.info(f"Starting server on http://localhost:{port}")
