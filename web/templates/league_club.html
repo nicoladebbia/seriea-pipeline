@@ -1,0 +1,354 @@
+{% extends "shell.html" %}
+{#- Club: "How is this club doing, and who plays next?"
+    Data: /api/league/club/<club> (web/league_page.py). Never format with prettier. -#}
+{% block title %}{{ club }} · League · SerieAI{% endblock %}
+{% block head %}
+<style>
+.c-back { display: inline-flex; align-items: center; gap: 6px; margin: 28px 0 18px; font-size: 13px; font-weight: 600; color: var(--mist); }
+@media (hover: hover) and (pointer: fine) { .c-back:hover { color: var(--flood); } }
+
+/* the hero: the club's kit, its crest on the cream plate, its place on the art */
+.c-hero { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 40px; min-height: 380px; padding: 48px 56px;
+  border-radius: var(--r-poster); overflow: hidden; isolation: isolate; border: 1px solid var(--chalk); }
+.c-hero::before { content: ""; position: absolute; inset: 0; z-index: -2;
+  background: linear-gradient(118deg, var(--kit) 0%, color-mix(in srgb, var(--kit) 55%, var(--night)) 42%, var(--night) 86%); }
+.c-hero::after { content: ""; position: absolute; inset: 0; z-index: -1; background:
+  radial-gradient(ellipse 55% 80% at 18% 0%, rgba(255, 250, 230, .18), transparent 60%),
+  url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='.07'/%3E%3C/svg%3E"); }
+.c-hero h1 { font-family: var(--display); font-weight: 900; font-size: 104px; line-height: .84; text-transform: uppercase; letter-spacing: .005em; text-shadow: 0 2px 30px rgba(0, 0, 0, .35); overflow-wrap: anywhere; }
+.c-hero .rec { margin-top: 16px; font-size: var(--fs-lead); color: var(--flood-2); }
+.c-hero .rec b { color: var(--flood); font-weight: 600; }
+.c-place { text-align: right; }
+.c-place .big { font-family: var(--display); font-weight: 900; font-size: 168px; line-height: .78; }
+.c-place .big sup { font-size: 56px; vertical-align: top; margin-left: 4px; }
+.c-place .cap { margin-top: 10px; font-size: 14px; color: var(--flood-2); }
+.c-place .cap b { display: block; font-size: 16px; color: var(--flood); }
+
+/* next match: overlaps the poster's foot */
+.c-next { position: relative; z-index: 1; display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 24px; margin: -44px 40px 0; padding: 20px 26px;
+  border-radius: var(--r-card); background: rgba(19, 32, 27, .92); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border: 1px solid var(--chalk-2); box-shadow: 0 20px 50px rgba(0, 0, 0, .35); }
+.c-next .what { font-size: 13px; color: var(--mist); }
+.c-next .what b { display: block; margin-top: 2px; font-size: 18px; color: var(--flood); font-weight: 700; }
+.c-next .cd { font-family: var(--display); font-weight: 800; font-size: 40px; line-height: 1; text-align: right; }
+.c-next .cd small { display: block; font-family: var(--text); font-size: 12px; font-weight: 500; color: var(--mist); }
+.c-next .ou { display: flex; align-items: flex-end; gap: 10px; padding-left: 24px; border-left: 1px solid var(--chalk); }
+.c-next .ou .v { font-family: var(--display); font-weight: 900; font-size: 56px; line-height: .8; }
+.c-next .ou .v sup { font-size: 22px; vertical-align: top; }
+.c-next .ou .l { font-size: 12px; color: var(--flood-2); line-height: 1.35; }
+.c-next > a.cover { position: absolute; inset: 0; border-radius: inherit; }
+@media (hover: hover) and (pointer: fine) { .c-next:hover { border-color: var(--flood-2); } }
+
+.c-sec { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 16px; margin: 64px 0 18px; }
+.c-sec h2 { font-family: var(--display); font-weight: 800; font-size: var(--fs-h2); line-height: 1; }
+.c-sec span { color: var(--mist); font-size: 14px; }
+
+/* form: the last ten, sideways only, fixed height */
+.c-form { display: grid; grid-auto-flow: column; grid-auto-columns: 118px; gap: 10px; height: 152px; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none; scroll-snap-type: x proximity; }
+.c-form::-webkit-scrollbar { display: none; }
+.c-fm { scroll-snap-align: start; height: 148px; display: flex; flex-direction: column; justify-content: space-between; padding: 12px 14px; border-radius: 18px; background: var(--turf); border: 1px solid var(--chalk); position: relative; overflow: hidden; }
+.c-fm::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 3px; background: var(--chalk-2); }
+.c-fm[data-r="W"]::before { background: var(--real); }
+.c-fm[data-r="L"]::before { background: var(--edge-neg); }
+.c-fm .top { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--mist); }
+.c-fm .sc { font-family: var(--display); font-weight: 900; font-size: 40px; line-height: .9; }
+.c-fm .xg { font-size: 11px; color: var(--mist); }
+.c-fm .r { font-weight: 800; font-size: 12px; }
+.c-fm[data-r="W"] .r { color: var(--real); }
+.c-fm[data-r="L"] .r { color: var(--edge-neg); }
+
+/* predicted eleven */
+.c-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 24px; align-items: start; }
+.c-pitch { position: relative; aspect-ratio: 68 / 80; border-radius: var(--r-card); overflow: hidden;
+  background: repeating-linear-gradient(180deg, #16271f 0 10%, #13221b 10% 20%); border: 1px solid var(--chalk); }
+.c-pitch .ln { position: absolute; border: 1.5px solid rgba(236, 232, 218, .16); pointer-events: none; }
+.c-pitch .half { left: 0; right: 0; top: 0; height: 0; border-width: 1.5px 0 0; }
+.c-pitch .circ { left: 50%; top: 0; width: 26%; aspect-ratio: 1; border-radius: 50%; transform: translate(-50%, -50%); }
+.c-pitch .box { left: 22%; right: 22%; bottom: 0; height: 18%; border-bottom: 0; }
+.c-pitch .six { left: 37%; right: 37%; bottom: 0; height: 7%; border-bottom: 0; }
+.c-rows { position: absolute; inset: 6% 3% 4%; display: flex; flex-direction: column-reverse; justify-content: space-between; }
+.c-row { display: flex; justify-content: space-evenly; }
+.c-pl { display: flex; flex-direction: column; align-items: center; gap: 5px; width: 96px; text-align: center; }
+.c-pl .shirt { width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; font-family: var(--display); font-weight: 900; font-size: 20px;
+  background: var(--kit); color: var(--ink, #fff); box-shadow: 0 0 0 2px rgba(236, 232, 218, .55), 0 6px 14px rgba(0, 0, 0, .4); }
+.c-pl .nm { font-size: 12px; font-weight: 700; color: var(--flood); line-height: 1.15; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.c-pl .pc { font-size: 11px; font-weight: 700; color: var(--flood-2); }
+.c-pl a:hover .nm { text-decoration: underline; }
+.c-pl a { display: contents; }
+.c-meta { position: absolute; left: 16px; bottom: 14px; font-size: 12px; color: var(--flood-2); }
+.c-meta b { font-family: var(--display); font-weight: 800; font-size: 22px; color: var(--flood); display: block; }
+.c-side { display: flex; flex-direction: column; gap: 16px; }
+.c-card { border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); padding: 18px 20px; }
+.c-card h3 { font-size: 14px; font-weight: 700; margin-bottom: 10px; }
+.c-card p { font-size: 13px; color: var(--flood-2); line-height: 1.55; }
+.c-li { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-top: 1px solid var(--chalk); font-size: 13px; }
+.c-li:first-of-type { border-top: 0; }
+.c-li b { font-weight: 600; color: var(--flood); }
+.c-li span { color: var(--mist); text-align: right; }
+.c-bench { display: flex; flex-wrap: wrap; gap: 6px; }
+.c-bench a { font-size: 12px; padding: 5px 10px; border-radius: var(--r-pill); border: 1px solid var(--chalk); color: var(--flood-2); }
+
+/* leaders: four numbers, each with its man */
+.c-lead { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.c-ld { display: flex; flex-direction: column; gap: 6px; padding: 18px 20px; border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); transition: border-color .15s ease; }
+@media (hover: hover) and (pointer: fine) { .c-ld:hover { border-color: var(--chalk-2); } }
+.c-ld .k { font-size: 12px; color: var(--mist); }
+.c-ld .v { font-family: var(--display); font-weight: 900; font-size: 56px; line-height: .85; }
+.c-ld .n { font-weight: 700; font-size: 14px; }
+
+/* tabs */
+.c-tabs { display: inline-flex; padding: 4px; gap: 2px; border-radius: var(--r-pill); background: var(--turf); border: 1px solid var(--chalk); margin-bottom: 16px; }
+.c-tabs button { height: 38px; padding: 0 18px; border: 0; background: none; border-radius: var(--r-pill); font-weight: 700; font-size: 14px; color: var(--mist); cursor: pointer; }
+.c-tabs button[aria-selected="true"] { background: var(--flood); color: var(--night); }
+.c-box { border-radius: var(--r-card); border: 1px solid var(--chalk); background: var(--turf); overflow-x: auto; }
+table.c-t { width: 100%; border-collapse: collapse; font-size: 13px; }
+.c-t th { text-align: right; font-weight: 600; font-size: 12px; color: var(--mist); padding: 14px 12px 10px; white-space: nowrap; }
+.c-t td { text-align: right; padding: 11px 12px; border-top: 1px solid var(--chalk); white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--flood-2); }
+.c-t .l { text-align: left; }
+.c-t td.l a { color: var(--flood); font-weight: 600; }
+@media (hover: hover) and (pointer: fine) { .c-t td.l a:hover { text-decoration: underline; } }
+.c-t td .new { margin-left: 8px; font-size: 11px; font-weight: 700; color: var(--sodium); }
+.c-note { margin: 10px 2px 0; font-size: 12px; color: var(--mist); line-height: 1.6; }
+.c-fold { margin-top: 18px; }
+.c-fold summary { cursor: pointer; font-weight: 700; font-size: 14px; padding: 10px 0; list-style: none; display: inline-flex; gap: 8px; align-items: center; }
+.c-fold summary::-webkit-details-marker { display: none; }
+.c-fold summary::before { content: "+"; width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--chalk-2); display: grid; place-items: center; font-size: 14px; }
+.c-fold[open] summary::before { content: "–"; }
+.c-tr { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.c-tr h3 { font-size: 14px; font-weight: 700; margin: 0 0 8px 4px; }
+.c-mv { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; padding: 12px 18px; border-top: 1px solid var(--chalk); font-size: 13px; }
+.c-mv:first-child { border-top: 0; }
+.c-mv b { color: var(--flood); font-weight: 600; }
+.c-mv .meta { grid-column: 1 / -1; color: var(--mist); font-size: 12px; }
+.c-mv .amt { font-weight: 700; color: var(--flood); text-align: right; }
+.c-ss { display: grid; grid-template-columns: 90px 130px minmax(0, 1fr) 80px; align-items: center; gap: 16px; padding: 10px 20px; border-top: 1px solid var(--chalk); font-size: 13px; color: var(--flood-2); font-variant-numeric: tabular-nums; }
+.c-ss:first-child { border-top: 0; }
+.c-ss .s { font-weight: 700; color: var(--flood); }
+.c-ss .bar { height: 8px; border-radius: 4px; background: var(--turf-3); overflow: hidden; }
+.c-ss .bar i { display: block; height: 100%; background: var(--kit); border-radius: 4px; }
+.c-ss .pct { text-align: right; color: var(--flood); font-weight: 700; }
+
+.c-skel-hero { height: 380px; border-radius: var(--r-poster); }
+
+@media (max-width: 1100px) {
+  .c-hero { grid-template-columns: auto minmax(0, 1fr); }
+  .c-place { grid-column: 1 / -1; text-align: left; display: flex; align-items: flex-end; gap: 16px; }
+  .c-place .cap { margin: 0 0 8px; }
+  .c-grid { grid-template-columns: 1fr; }
+  .c-lead { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .c-back { margin: 18px 0 12px; }
+  .c-hero { grid-template-columns: 1fr; gap: 18px; padding: 28px 20px 80px; min-height: 0; border-radius: 24px; }
+  .c-hero .n-plate { --size: 104px !important; }
+  .c-hero h1 { font-size: 60px; }
+  .c-hero .rec { font-size: 14px; margin-top: 10px; }
+  .c-place .big { font-size: 112px; }
+  .c-place .big sup { font-size: 38px; }
+  .c-next { margin: -56px 12px 0; grid-template-columns: auto minmax(0, 1fr); gap: 14px; padding: 16px; }
+  .c-next .cd { grid-column: 1 / -1; text-align: left; font-size: 30px; }
+  .c-next .ou { grid-column: 1 / -1; padding: 12px 0 0; border-left: 0; border-top: 1px solid var(--chalk); }
+  .c-sec { margin-top: 44px; }
+  .c-sec h2 { font-size: 28px; }
+  .c-form { grid-auto-columns: 104px; }
+  .c-pl { width: 70px; }
+  .c-pl .shirt { width: 36px; height: 36px; font-size: 16px; }
+  .c-pl .nm { font-size: 11px; }
+  .c-lead { gap: 10px; }
+  .c-ld { padding: 14px; }
+  .c-ld .v { font-size: 44px; }
+  .c-tr { grid-template-columns: 1fr; }
+  .c-ss { grid-template-columns: 76px minmax(0, 1fr) 56px; padding: 10px 14px; gap: 10px; }
+  .c-ss .wdl { display: none; }
+  .c-tabs { width: 100%; }
+  .c-tabs button { flex: 1; padding: 0 8px; }
+}
+</style>
+{% endblock %}
+
+{% block content %}
+<div id="club" data-club="{{ club }}">
+  <a class="c-back" href="/league">{{ '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>'|safe }}League table</a>
+  <div id="c-hero"><div class="n-skel c-skel-hero"></div></div>
+  <div id="c-next"></div>
+  <div id="c-body"></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+N.shell();
+const CLUB = {{ club|tojson }};
+const C = {tab: 'squad'};
+const RESULT_WORD = {W: 'Won', D: 'Drew', L: 'Lost'};
+
+function ordSup(n) {
+  const o = N.ordinal(n);
+  return `${n}<sup>${N.esc(o.slice(String(n).length))}</sup>`;
+}
+function playerHref(name) { return N.url.player(CLUB, name); }
+function feeShort(eur) {
+  if (!N.has(eur)) return '';
+  return eur >= 1e6 ? `€${(eur / 1e6).toFixed(1).replace(/\.0$/, '')}m` : `€${Math.round(eur / 1e3)}k`;
+}
+function inkOn(hex) {
+  if (!hex || !/^#[0-9a-f]{6}$/i.test(hex)) return '#fff';
+  const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.6 ? '#0c1411' : '#fff';
+}
+
+function heroHtml(d) {
+  const s = d.standing || {};
+  const rec = N.has(s.played)
+    ? `<b>${s.points} points</b> from ${s.played} matches: ${s.won} won, ${s.drawn} drawn, ${s.lost} lost. Goals ${s.gf} for, ${s.ga} against.`
+    : 'No league match on file this season yet.';
+  return `<section class="c-hero" style="--kit:${N.kit(d.color)}" aria-label="${N.esc(d.team)}">
+    ${N.plate({name: d.team, crest: d.crest}, 180, `${d.team} crest`)}
+    <div><h1>${N.esc(d.team)}</h1><p class="rec">${rec}</p></div>
+    ${N.has(s.position) ? `<div class="c-place"><div class="big num">${ordSup(s.position)}</div><p class="cap"><b>in Serie A</b>${N.esc(d.season || '')}</p></div>` : ''}
+  </section>`;
+}
+function nextHtml(d) {
+  const n = d.next;
+  if (!n) return '';
+  const t = N.time.ms(n.kickoff_utc);
+  const opp = n.opponent || {};
+  const ou = N.has(n.over_2_5)
+    ? `<div class="ou" title="The O/U model's probability of three or more goals. Display here: the bet verdict is on the match page."><span class="v num">${N.pct(n.over_2_5)}<sup>%</sup></span><span class="l">Over 2.5<br>O/U model</span></div>`
+    : `<div class="ou"><span class="l">No O/U model<br>number yet</span></div>`;
+  return `<section class="c-next" aria-label="Next match">
+    <a class="cover" href="${N.url.match(n.slug)}" aria-label="Open ${N.esc(n.match)}"></a>
+    ${N.plate(opp, 56)}
+    <div class="what">Next, ${n.is_home ? 'at home' : 'away'}${n.venue ? `, ${N.esc(n.venue)}` : ''}<b>${n.is_home ? 'v' : 'at'} ${N.esc(opp.name)}</b></div>
+    <div class="cd num">${Number.isNaN(t) ? N.esc(n.date || '') : `<span data-until="${N.esc(n.kickoff_utc)}"></span><small>${N.esc(N.time.day(t))}, ${N.esc(N.time.hm(t))} ${N.esc(N.time.zone(t))}</small>`}</div>
+    ${ou}
+  </section>`;
+}
+function formHtml(d) {
+  const f = d.form || [];
+  if (!f.length) return '<div class="n-state">No league match on file this season yet.</div>';
+  return `<div class="c-form" tabindex="0" role="list" aria-label="Last ${f.length} league matches, newest first">${f.map(m => {
+    const t = Date.parse(m.date);
+    const xg = N.has(m.xg) && N.has(m.xga) ? `xG ${m.xg.toFixed(1)}–${m.xga.toFixed(1)}` : '';
+    return `<div class="c-fm" role="listitem" data-r="${N.esc(m.result || '')}" title="${m.is_home ? 'v' : 'at'} ${N.esc(m.opponent.name)}">
+      <div class="top"><span>${m.is_home ? 'H' : 'A'}, ${Number.isNaN(t) ? '' : N.esc(N.time.day(t).replace(/^\w+ /, ''))}</span>${N.plate(m.opponent, 28)}</div>
+      <span class="sc num">${N.esc(m.gf ?? '')}–${N.esc(m.ga ?? '')}</span>
+      <div><span class="r">${RESULT_WORD[m.result] || ''}</span><div class="xg num">${xg}</div></div></div>`;
+  }).join('')}</div>`;
+}
+function pitchHtml(d) {
+  const lp = d.lineup;
+  if (!lp) return '<div class="n-state">No predicted eleven on file for the next match.</div>';
+  const kit = N.kit(d.color), ink = inkOn(d.color);
+  const groups = ['G', 'D', 'M', 'F'].map(g => lp.xi.filter(p => p.position === g)).filter(g => g.length);
+  const other = lp.xi.filter(p => !['G', 'D', 'M', 'F'].includes(p.position));
+  if (other.length) groups.push(other);
+  const token = p => `<div class="c-pl"><a href="${playerHref(p.name)}"><span class="shirt num">${N.esc(p.number ?? '')}</span>
+    <span class="nm">${N.esc(String(p.name || '').split(' ').slice(-1)[0])}</span></a>${N.has(p.start_pct) ? `<span class="pc num">${Math.round(p.start_pct)}%</span>` : ''}</div>`;
+  const shape = lp.formation ? `<b>${N.esc(lp.formation)}</b>${N.has(lp.formation_count) && N.has(lp.formation_of) ? `${lp.formation_count} of last ${lp.formation_of}` : ''}` : '';
+  return `<div class="c-pitch" style="--kit:${kit};--ink:${ink}" role="img" aria-label="Predicted eleven, ${N.esc(lp.formation || '')}: ${N.esc(lp.xi.map(p => p.name).join(', '))}">
+    <i class="ln half"></i><i class="ln circ"></i><i class="ln box"></i><i class="ln six"></i>
+    <div class="c-meta">${shape}</div>
+    <div class="c-rows">${groups.map(g => `<div class="c-row">${g.map(token).join('')}</div>`).join('')}</div></div>`;
+}
+function sideHtml(d) {
+  const lp = d.lineup;
+  if (!lp) return '';
+  const m = lp.measured || {};
+  const gate = lp.gate_passed
+    ? `<p>The start % is the line-up model's. Measured on ${N.esc(m.club_matches ?? '')} club matches it got ${N.has(m.eleven_right) ? m.eleven_right.toFixed(1) : ''} of the eleven right, against ${N.has(m.last_eleven_right) ? m.last_eleven_right.toFixed(1) : ''} for "the last eleven again".${lp.provisional ? ' This fixture is two rounds out, so the eleven is provisional.' : ''}</p>`
+    : '<p>The line-up model has not passed its gate, so no start % is shown: each man sits where he most often played.</p>';
+  const out = (lp.unavailable || []).map(u => `<div class="c-li"><b>${N.esc(u.name)}</b><span>${N.esc(u.description || u.reason || '')}${u.expected_return ? `, back ${N.esc(N.time.day(Date.parse(u.expected_return)).replace(/^\w+ /, ''))}` : ''}</span></div>`).join('');
+  const risk = (lp.suspension_risk || []).map(s => `<div class="c-li"><b>${N.esc(s.name)}</b><span>${N.esc(s.yellows ?? '')} yellows, one from a ban</span></div>`).join('');
+  const bench = (lp.bench || []).map(p => `<a href="${playerHref(p.name)}">${N.esc(p.name)}${N.has(p.start_pct) ? ` <span class="num muted">${Math.round(p.start_pct)}%</span>` : ''}</a>`).join('');
+  const src = (lp.unavailable || [])[0] && lp.unavailable[0].source;
+  return `<div class="c-side">
+    <div class="c-card"><h3>How the eleven is picked</h3>${gate}</div>
+    <div class="c-card"><h3>Out</h3>${out || '<p>Nobody on the injury list.</p>'}${src ? `<p class="c-note">Injury list: ${N.esc(src)}.</p>` : ''}</div>
+    ${risk ? `<div class="c-card"><h3>One booking from a ban</h3>${risk}</div>` : ''}
+    ${bench ? `<div class="c-card"><h3>Bench</h3><div class="c-bench">${bench}</div></div>` : ''}
+  </div>`;
+}
+function leadersHtml(d) {
+  const L = d.leaders || [];
+  if (!L.length) return '';
+  const fmt = l => l.key === 'xg' ? l.value.toFixed(1) : l.key === 'minutes' ? Math.round(l.value).toLocaleString('en-GB') : Math.round(l.value);
+  return `<div class="c-sec"><h2>Squad leaders</h2><span>This season, from the match record</span></div>
+    <div class="c-lead">${L.map(l => `<a class="c-ld" href="${playerHref(l.name)}"><span class="k">${N.esc(l.label)}</span><span class="v num">${fmt(l)}</span><span class="n">${N.esc(l.name)}</span></a>`).join('')}</div>`;
+}
+function cell(v, d = 0) { return N.has(v) ? (d ? v.toFixed(d) : v) : ''; }
+function squadHtml(d) {
+  const rows = d.squad || [];
+  const t = rows.length ? `<div class="c-box"><table class="c-t"><thead><tr><th class="l" scope="col">Player</th><th class="l" scope="col">Pos</th><th scope="col">Apps</th><th scope="col">Starts</th><th scope="col">Min</th><th scope="col">Goals</th><th scope="col">Assists</th><th scope="col">xG</th><th scope="col" title="Transfermarkt value, where the squad page names him">Value</th></tr></thead><tbody>
+    ${rows.map(p => `<tr><td class="l"><a href="${playerHref(p.name)}">${N.esc(p.name)}</a></td><td class="l">${N.esc(p.position || '')}</td><td>${cell(p.matches)}</td><td>${cell(p.starts)}</td><td>${cell(p.minutes)}</td><td>${cell(p.goals)}</td><td>${cell(p.assists)}</td><td>${cell(p.xg, 2)}</td><td>${feeShort(p.value)}</td></tr>`).join('')}</tbody></table></div>`
+    : '<div class="n-state">No league minutes on file for this club this season.</div>';
+  const roster = d.roster || [];
+  const fold = roster.length ? `<details class="c-fold"><summary>Transfermarkt's squad list: ${roster.length} players${N.has(d.roster_value) ? `, ${feeShort(d.roster_value)} in all` : ''}</summary>
+    <div class="c-box"><table class="c-t"><thead><tr><th class="l" scope="col">Player</th><th class="l" scope="col">Position</th><th scope="col">Age</th><th class="l" scope="col">Nationality</th><th scope="col">Contract to</th><th scope="col">Value</th></tr></thead><tbody>
+    ${roster.map(p => `<tr><td class="l">${N.esc(p.name)}${p.new ? '<span class="new">New</span>' : ''}</td><td class="l">${N.esc(p.position || '')}</td><td>${cell(p.age)}</td><td class="l">${N.esc(p.nationality || '')}</td><td>${N.esc((p.contract_until || '').slice(0, 4))}</td><td>${feeShort(p.value)}</td></tr>`).join('')}</tbody></table></div></details>` : '';
+  return `${t}<p class="c-note">${rows.length} players with a league minute this season (the match record). Transfermarkt lists ${roster.length}; the two lists differ by youth players, new arrivals and men not yet used.</p>${fold}`;
+}
+function transfersHtml(d) {
+  const tr = d.transfers || {}, art = tr.art || {};
+  const word = {transfer: 'Transfer', loan: 'Loan', loan_end: 'End of loan', free: 'Free transfer', unknown: 'Fee not stated'};
+  const list = (rows, dir) => rows.length ? rows.map(m => {
+    const other = dir === 'in' ? m.from : m.to;
+    return `<div class="c-mv"><b>${N.esc(m.player)}</b><span class="amt">${m.fee ? feeShort(m.fee) : ''}</span>
+      <span class="meta">${dir === 'in' ? 'from' : 'to'} ${N.esc(other || 'unknown club')}${art[other] ? '' : ''}, ${N.esc(word[m.kind] || '')}${m.position ? `, ${N.esc(m.position)}` : ''}</span></div>`;
+  }).join('') : '<div class="n-state">None on file.</div>';
+  return `<div class="c-tr"><div><h3>In (${(tr.in || []).length})</h3><div class="c-box">${list(tr.in || [], 'in')}</div></div>
+    <div><h3>Out (${(tr.out || []).length})</h3><div class="c-box">${list(tr.out || [], 'out')}</div></div></div>
+    <p class="c-note">Transfermarkt's lists for ${N.esc(d.season || '')}, biggest fee first. <a href="/league/window">Every move in the league</a></p>`;
+}
+function seasonsHtml(d) {
+  const S = d.seasons || [];
+  if (!S.length) return '<div class="n-state">No season on file.</div>';
+  return `<div class="c-box" style="--kit:${N.kit(d.color)}">${S.map(s => `<div class="c-ss"><span class="s">${N.esc(s.season.replace(/^(\d{4})-\d{2}(\d{2})$/, '$1-$2'))}</span>
+    <span class="wdl">${N.esc(s.won)} W, ${N.esc(s.drawn)} D, ${N.esc(s.lost)} L</span>
+    <span class="bar" title="${N.esc(s.gf)} scored, ${N.esc(s.ga)} conceded in ${N.esc(s.played)}"><i style="width:${N.has(s.win_pct) ? s.win_pct : 0}%"></i></span>
+    <span class="pct num">${N.has(s.win_pct) ? Math.round(s.win_pct) + '%' : ''}</span></div>`).join('')}</div>
+    <p class="c-note">Share of league matches won each season, from the match record. Seasons in another league are not on file.</p>`;
+}
+function tabBody(d) { return {squad: squadHtml, transfers: transfersHtml, seasons: seasonsHtml}[C.tab](d); }
+function renderClub(d) {
+  C.data = d;
+  document.title = `${d.team} · League · SerieAI`;
+  N.patch(N.$('#c-hero'), heroHtml(d));
+  N.patch(N.$('#c-next'), nextHtml(d));
+  const form = N.$('#c-formbox');
+  const keep = form ? form.scrollLeft : 0;
+  N.patch(N.$('#c-body'), `
+    <div class="c-sec"><h2>Form</h2><span>Last ${(d.form || []).length} league matches, newest first</span></div><div id="c-formbox">${formHtml(d)}</div>
+    <div class="c-sec"><h2>Predicted eleven</h2><span>${d.next ? `For ${N.esc(d.next.match)}` : ''}${d.lineup && d.lineup.record_through ? `, record through ${N.esc(N.time.day(Date.parse(d.lineup.record_through)))}` : ''}</span></div>
+    <div class="c-grid">${pitchHtml(d)}${sideHtml(d)}</div>
+    ${leadersHtml(d)}
+    <div class="c-sec"><h2>The club</h2></div>
+    <div class="c-tabs" role="tablist" aria-label="Club views">${[['squad', 'Squad'], ['transfers', 'Transfers'], ['seasons', 'Seasons']].map(([k, l]) =>
+      `<button type="button" role="tab" id="c-tab-${k}" aria-controls="c-tabpanel" aria-selected="${C.tab === k}" tabindex="${C.tab === k ? 0 : -1}" data-tab="${k}">${l}</button>`).join('')}</div>
+    <div id="c-tabpanel" role="tabpanel" aria-labelledby="c-tab-${C.tab}">${tabBody(d)}</div>`);
+  const nf = N.$('#c-formbox .c-form');
+  if (nf) nf.scrollLeft = keep;
+}
+function failClub(e, had) {
+  if (had) return;
+  const notFound = /404/.test(e.message);
+  N.patch(N.$('#c-hero'), `<div class="n-state" data-kind="error" role="alert">${notFound
+    ? `<b>No Serie A club called "${N.esc(CLUB)}" this season.</b> <a href="/league">Pick one from the table</a>.`
+    : `<b>The club could not be loaded.</b> ${N.esc(e.message)}. The page tries again every minute.`}</div>`);
+}
+N.$('#c-body').addEventListener('click', e => {
+  const b = e.target.closest('[role="tab"]');
+  if (!b || !C.data) return;
+  C.tab = b.dataset.tab;
+  renderClub(C.data);
+  N.$(`#c-tab-${C.tab}`).focus();
+});
+N.$('#c-body').addEventListener('keydown', e => {
+  if (!e.target.matches('[role="tab"]') || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+  const tabs = ['squad', 'transfers', 'seasons'];
+  C.tab = tabs[(tabs.indexOf(C.tab) + (e.key === 'ArrowRight' ? 1 : 2)) % 3];
+  renderClub(C.data);
+  N.$(`#c-tab-${C.tab}`).focus();
+});
+N.live({url: `/api/league/club/${encodeURIComponent(CLUB)}`, render: renderClub, onError: failClub});
+</script>
+{% endblock %}
