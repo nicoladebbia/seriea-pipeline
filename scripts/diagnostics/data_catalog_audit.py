@@ -179,6 +179,7 @@ DESCRIPTIONS: dict[str, str] = {
     "models/inplay/backtest.json": "The in-play paper engine's verdict against the in-play market.",
     "models/shot_xg/model.json": "Our shot xG model.",
     # --- state
+    "api_usage.json": "The Odds API's credit ledger: real credits by day and month (from the response headers), the last calls, what is left on the plan (`scripts/data/odds_fetcher.track_api_call`). The plan's stops read it; nothing else writes it.",
     "pipeline_state.json": "The pipeline's running state: what was predicted and settled, last fetches, the live loop's requests.",
     "pipeline/served_follow_state.json": "A step the follow could not bring up to its sources (`health_check.check_served_follow`). On disk only while something is behind.",
     "pipeline/risk_check_state.json": "The newest settlement the risk announcement has seen, and the verdict it announced.",
@@ -237,6 +238,7 @@ DESCRIPTIONS: dict[str, str] = {
     "monitoring/sofascore_cooldown.json": "The Sofascore client's parked-until stamp (API tier). Only the unused second-league path can ask.",
     "monitoring/sofascore_cooldown_www.json": "The same for the www tier.",
     "monitoring/tg_ai_usage.json": "The Telegram bot's AI-call counter.",
+    "monitoring/chat_usage.json": "The web chat's spend, one row a day (requests, tokens, estimated USD); `web.advisor.chat_budget` reads today's row against CHAT_DAILY_USD.",
     "monitoring/service_code/live-loop.json": "Whether the live loop runs the code on disk.",
     "monitoring/service_code/telegram-bot.json": "Whether the Telegram bot runs the code on disk.",
     "cache/espn_results.json": "The results fetcher's cache of ESPN's scoreboard.",

@@ -22,6 +22,36 @@ if str(PROJECT_ROOT) not in sys.path:
 # a test, which pytest's per-test variable also does but only while a test runs.
 os.environ.setdefault("NOTIFY_DISABLED", "1")
 
+# No test may see this machine's credentials. Every reader of `.env` lets a name that
+# is already in the environment win (config.settings._load_dotenv_once, python-dotenv's
+# load_dotenv, and the three functions that open the file themselves), so a name set to
+# "" here, before any project module is imported, is "" for the whole run and in every
+# child a test starts. Found 2026-12-07, the day the keys came back: with ODDS_API_KEY
+# in `.env`, two scheduler tests asked the Odds API for its event list (refused by the
+# network guard below: a red suite), after passing for months on a machine with no key.
+# A test that needs a key sets one (monkeypatch.setenv, or the module's constant).
+_CREDENTIAL_NAME = re.compile(r"(_KEY|_TOKEN|_SECRET|_PASSWORD|_CHAT_ID)$")
+
+
+def _credential_names() -> list[str]:
+    """Names, never values: what `.env.example` documents and what this machine's `.env` sets."""
+    names: set[str] = set()
+    for filename in (".env.example", ".env"):
+        try:
+            text = (PROJECT_ROOT / filename).read_text()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            name = line.partition("=")[0].strip().removeprefix("export ").strip()
+            if "=" in line and not name.startswith("#") and _CREDENTIAL_NAME.search(name):
+                names.add(name)
+    return sorted(names)
+
+
+CREDENTIAL_NAMES = _credential_names()
+for _name in CREDENTIAL_NAMES:
+    os.environ[_name] = ""
+
 
 # ---------------------------------------------------------------------------
 # Markers registration

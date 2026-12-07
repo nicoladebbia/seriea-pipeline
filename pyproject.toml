@@ -69,8 +69,10 @@ dependencies = [
 # guarded: without it the dashboard serves uncompressed responses.
 web = ["flask-compress>=1.26"]
 # The LLM SDK, imported inside the function that needs it: Telegram free text + web
-# advisor (anthropic). Not in the reference venv, so it carries no tested lower bound.
-ai = ["anthropic"]
+# advisor (anthropic). The bound is the release the chat was run on (2026-12-07). From
+# 2.0 the SDK speaks API version 2026-10-21, which refuses temperature / top_p / top_k
+# on every model: tests/test_model_calls.py holds every call to the SDK's own arguments.
+ai = ["anthropic>=2.17"]
 # The second league's dormant Sofascore ingest (sofascore-wrapper, pulls playwright),
 # imported inside the functions that need it. Not in the reference venv: the bound is the
 # previous declaration, untested here.

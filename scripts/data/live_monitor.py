@@ -666,15 +666,17 @@ from scraper.footballdata_lineups import _normalize_fd_team  # noqa: E402
 
 
 def _get_footballdata_key() -> str:
-    """Read FOOTBALLDATA_KEY from env or .env file."""
-    key = os.environ.get("FOOTBALLDATA_KEY", "")
-    if not key:
-        env_path = Path(__file__).parent.parent.parent / ".env"
-        if env_path.exists():
-            for line in env_path.read_text().splitlines():
-                line = line.strip()
-                if line.startswith("FOOTBALLDATA_KEY="):
-                    key = line.split("=", 1)[1].strip()
+    """FOOTBALLDATA_KEY from the environment, else from the .env file. A name that is
+    IN the environment is the answer, also when it is empty (notify._load_env_key)."""
+    if "FOOTBALLDATA_KEY" in os.environ:
+        return os.environ["FOOTBALLDATA_KEY"]
+    key = ""
+    env_path = Path(__file__).parent.parent.parent / ".env"
+    if env_path.exists():
+        for line in env_path.read_text().splitlines():
+            line = line.strip()
+            if line.startswith("FOOTBALLDATA_KEY="):
+                key = line.split("=", 1)[1].strip()
     return key
 
 

@@ -5,7 +5,7 @@ Provides:
 - data tools that hand the model the engine's files and the match record
 - Zero-cost greeting from local data files
 - Prompt caching for 90% discount on repeated system prompt
-- Cost tracking to data/api_usage.json
+- Cost tracking to data/monitoring/chat_usage.json, read as the day's budget
 """
 
 from __future__ import annotations
@@ -41,7 +41,16 @@ from config.settings import (
 from scripts.utils import service_code
 from scripts.utils.json_utils import load_json_safe
 
-USAGE_FILE = DATA_DIR / "api_usage.json"
+# The chat's own spend, one row a day. Until 2026-12-07 this was DATA_DIR / "api_usage.json",
+# which is the Odds API's credit ledger (scripts/data/odds_fetcher.USAGE_FILE): two ledgers
+# in one file, each read whole and written back by its own process, so a chat answer could
+# put back the credit count of before an odds fetch (the count the paid plan's stops read).
+# Nobody saw it: the chat had not run since the rebuild.
+USAGE_FILE = DATA_DIR / "monitoring" / "chat_usage.json"
+
+# The web chat's budget for one day, in USD (CHAT_DAILY_USD in .env). A question costs
+# 3 to 9 cents; the Telegram bot has its own cap, in calls a day (TG_AI_DAILY_CALLS).
+CHAT_DAILY_USD_DEFAULT = 2.0
 
 # ---------------------------------------------------------------------------
 # Data helpers
@@ -3434,7 +3443,7 @@ def _verify_answer_deterministic(answer: str) -> list[str]:
 def _verify_answer_critic(answer: str, tool_data: str, api_key: str) -> list[str]:
     """PROBABILISTIC post-generation critic — a FLAG, not a hard gate.
 
-    A separate Sonnet call (temp=0) re-reads the streamed answer against the raw
+    A separate Sonnet call re-reads the streamed answer against the raw
     tool data with a REFUTE framing, looking for narrative-spin the prompt rules can't
     deterministically prevent: a real number inflated into a story ("best of his
     career"), an invented reassurance ("that tracks with his shot volume"), a
@@ -3442,12 +3451,21 @@ def _verify_answer_critic(answer: str, tool_data: str, api_key: str) -> list[str
 
     Honest labelling: this is a second opinion, not a guarantee. It has false
     positives and negatives. It NEVER blocks — the answer already streamed.
+
+    The call sets no sampling parameter: the API version the SDK speaks since 2.0
+    (2026-10-21) refuses `temperature` on every model, and the SDK's `create` no
+    longer takes it. Until 2026-12-07 this passed `temperature=0`; the TypeError was
+    caught below as "critic failed" at WARNING and the check never ran.
+
+    Two ways to come back with nothing, logged apart: the API did not answer (a
+    WARNING: network, rate limit, overload) and a bug in this function (an ERROR
+    with its traceback). Neither breaks the answer.
     """
     if not answer or len(answer) < 200:
         return []  # too short to contain a developed narrative
-    try:
-        import anthropic
+    import anthropic  # the caller streamed the answer through it
 
+    try:
         client = anthropic.Anthropic(api_key=api_key)
         critic_prompt = (
             "You are checking a betting analyst's answer for NARRATIVE SPIN — real "
@@ -3479,10 +3497,9 @@ def _verify_answer_critic(answer: str, tool_data: str, api_key: str) -> list[str
         resp = client.messages.create(
             model=_CRITIC_MODEL,
             max_tokens=400,
-            temperature=0,  # deterministic — a fact-check must not vary draw-to-draw
             messages=[{"role": "user", "content": critic_prompt}],
         )
-        # The critic is a real billed call — track it (was invisible in api_usage.json,
+        # The critic is a real billed call — track it (was invisible in the usage file,
         # which understated spend on every long answer that triggered a spin check).
         if hasattr(resp, "usage"):
             _track_usage(
@@ -3495,8 +3512,11 @@ def _verify_answer_critic(answer: str, tool_data: str, api_key: str) -> list[str
         # split into bullet lines, strip markers
         lines = [ln.lstrip("-•* ").strip() for ln in out.splitlines() if ln.strip() and "CLEAN" not in ln.upper()]
         return [ln for ln in lines if len(ln) > 10][:3]
-    except Exception as e:  # noqa: BLE001 — critic is best-effort; never breaks the answer
-        log.warning("Answer critic failed: %s", e)
+    except anthropic.APIError as e:
+        log.warning("Answer critic: the API did not answer (%s); the answer goes out unchecked", e)
+        return []
+    except Exception:  # noqa: BLE001 — never breaks the answer, and never quietly
+        log.exception("Answer critic: a bug in the check itself; the answer goes out unchecked")
         return []
 
 
@@ -3567,7 +3587,7 @@ _PRICING_DEFAULT = _PRICING[_MODEL_SONNET]
 
 
 def _track_usage(usage: dict, model: str = _MODEL_SONNET):
-    """Append usage stats to data/api_usage.json, priced by the model that ran.
+    """Add a call to today's row of the chat's usage file, priced by the model that ran.
 
     `model` MUST be the model ID that produced `usage` — the streaming answer loop
     and the spin-critic run on different tiers, so passing the wrong one mis-prices
@@ -3608,6 +3628,30 @@ def _track_usage(usage: dict, model: str = _MODEL_SONNET):
         log.warning("Failed to track usage: %s", e)
 
 
+def chat_budget() -> dict[str, float]:
+    """Today's chat spend against the day's budget: {"spent": ..., "limit": ...} in USD.
+
+    The usage file's one reader. The limit is CHAT_DAILY_USD (a number; anything else
+    is the default, said in the log). A usage file that cannot be read counts as
+    nothing spent: the next tracked call writes it again.
+    """
+    raw = (os.environ.get("CHAT_DAILY_USD") or "").strip()
+    limit = CHAT_DAILY_USD_DEFAULT
+    if raw:
+        try:
+            limit = float(raw)
+        except ValueError:
+            log.warning("CHAT_DAILY_USD is not a number (%r): the default, %.2f, applies", raw, limit)
+    data = load_json_safe(USAGE_FILE, default={})
+    daily = data.get("daily") if isinstance(data, dict) else None
+    day = daily.get(now_local().strftime("%Y-%m-%d")) if isinstance(daily, dict) else None
+    try:
+        spent = float((day or {}).get("estimated_cost") or 0.0)
+    except (TypeError, ValueError, AttributeError):
+        spent = 0.0
+    return {"spent": spent, "limit": limit}
+
+
 # ---------------------------------------------------------------------------
 # SSE Chat endpoint
 # ---------------------------------------------------------------------------
@@ -3619,6 +3663,21 @@ def chat():
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         return jsonify({"error": "ANTHROPIC_API_KEY not configured"}), 500
+
+    budget = chat_budget()
+    if budget["spent"] >= budget["limit"]:
+        return (
+            jsonify(
+                {
+                    "error": (
+                        f"Today's chat budget is used up (${budget['spent']:.2f} of "
+                        f"${budget['limit']:.2f}). It starts again tomorrow; "
+                        "CHAT_DAILY_USD in .env sets the limit."
+                    )
+                }
+            ),
+            429,
+        )
 
     body = request.get_json(silent=True) or {}
     user_message = body.get("message", "").strip()
@@ -3648,7 +3707,7 @@ def chat():
 
             # Route simple queries to Haiku, complex ones to Sonnet
             model = _select_model(user_message, history)
-            max_out = 4096 if model == "claude-sonnet-4-6" else 2048
+            max_out = 4096 if model == _MODEL_SONNET else 2048
 
             # Accumulate raw tool data across rounds so the post-generation critic
             # can compare the final answer against everything the tools returned.
@@ -3720,7 +3779,7 @@ def chat():
                     # We run two checks and, if either fires, append a correction note
                     # the frontend renders below the answer:
                     #   • deterministic: hard numeric self-contradictions (always run)
-                    #   • critic (Sonnet, temp=0): narrative-spin vs the tool data
+                    #   • critic (Sonnet): narrative-spin vs the tool data
                     #     (only when the answer was grounded on tool calls — skip chit-chat)
                     try:
                         notes = _verify_answer_deterministic(full_text)
@@ -3731,8 +3790,8 @@ def chat():
                         notes = [n for n in notes if not (n in seen or seen.add(n))]
                         if notes:
                             yield f"data: {json.dumps({'type': 'data_note', 'notes': notes})}\n\n"
-                    except Exception as _ve:  # noqa: BLE001 — verification never breaks the answer
-                        log.warning("Answer verification failed: %s", _ve)
+                    except Exception:  # noqa: BLE001 — verification never breaks the answer
+                        log.exception("Answer verification raised: a bug in the checks, the answer went out unchecked")
                     yield f"data: {json.dumps({'type': 'done'})}\n\n"
                     return
 

@@ -79,10 +79,10 @@ def _load_env() -> dict[str, str]:
 
 
 def _get_env(name: str) -> str:
-    """Get env var from os.environ or .env file."""
-    val = os.environ.get(name)
-    if val:
-        return val
+    """A name from the environment, else from the .env file. A name that is IN
+    the environment is the answer, also when it is empty (notify._load_env_key)."""
+    if name in os.environ:
+        return os.environ[name]
     return _load_env().get(name, "")
 
 

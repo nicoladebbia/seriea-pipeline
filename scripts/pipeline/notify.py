@@ -361,10 +361,15 @@ def _sending_suppressed() -> bool:
 
 
 def _load_env_key(name: str) -> str:
-    """Load a key from os.environ or .env file."""
-    val = os.environ.get(name)
-    if val:
-        return val
+    """A key from the environment, else from the .env file.
+
+    A name that is IN the environment is the answer, also when it is empty: the
+    rule of every other reader of `.env` (existing env wins). The file was read
+    for an empty one, so a test run with the credentials blanked still saw the
+    machine's own (tests/conftest.py).
+    """
+    if name in os.environ:
+        return os.environ[name]
     env_file = PROJECT_ROOT / ".env"
     if env_file.exists():
         with open(env_file) as f:

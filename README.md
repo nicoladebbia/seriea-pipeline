@@ -106,7 +106,7 @@ The class weights that make the 1X2 model predict draws at all (`ml/tuning.py:_c
 ```bash
 brew install libomp              # OpenMP runtime the xgboost / lightgbm wheels load
 uv venv --python 3.13 .venv
-uv pip install --python .venv/bin/python -e ".[dev]"   # core + dashboard + pytest, ruff, mypy
+uv pip install --python .venv/bin/python -e ".[dev,ai]"   # core + dashboard + pytest, ruff, mypy; "ai" = the chat's SDK
 cp .env.example .env             # only the keys for features you use; with no Odds API key,
                                  # prices come from football-data.co.uk's free file and every bet is paper
 
