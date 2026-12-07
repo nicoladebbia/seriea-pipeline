@@ -27,14 +27,13 @@ from pathlib import Path
 
 from config.settings import atomic_write_json
 
-from scripts.fantacalcio.live_scores import fetch_round, played_rounds
+from scripts.fantacalcio.live_scores import fanta_season, fetch_round, played_rounds
 
 ROOT = Path(__file__).resolve().parents[2]
 BOARD = ROOT / "data" / "fantacalcio" / "auction_board.json"
 TEAM = ROOT / "data" / "fantacalcio" / "my_team.json"
 OUT = ROOT / "data" / "fantacalcio" / "tracker.json"
 
-SEASON = "2026-27"
 # In-season level updating. Measured on all 38 rounds of 2025-26 (10,787 player-rounds):
 # round-to-round "form" does NOT exist -- lag-1..3 autocorrelation of a player's residual
 # fantavoto is -0.04 to -0.06, slightly mean-REVERTING -- so there is deliberately no
@@ -175,7 +174,8 @@ def _pick(roster: list[dict], votes: dict, table: list, office: list[float],
                                  "total": 0.0, "subs": [], "xi": []}
 
 
-def build(season: str = SEASON, refresh: bool = False) -> dict:
+def build(season: str | None = None, refresh: bool = False) -> dict:
+    season = season or fanta_season()
     board = json.loads(BOARD.read_text())
     table = [tuple(x) for x in board["settings"]["mod_table"]]
     office = board["settings"]["mod_office"]
@@ -332,9 +332,11 @@ def _discipline_from_frames(frames: list) -> dict[int, dict]:
     return out
 
 
-def discipline_status(season: str = SEASON) -> dict[int, dict]:
+def discipline_status(season: str | None = None) -> dict[int, dict]:
     """League-wide card ledger from the round parquets on disk (no network)."""
     import pandas as pd
+
+    season = season or fanta_season()
     frames = []
     voti_dir = ROOT / "data" / "fantacalcio" / "voti"
     tag = f"round_{season.replace('-', '_')}_"
@@ -596,10 +598,9 @@ def _round_digest(state: dict) -> dict | None:
     if missed:
         lines.append(f"Rimpianto: {missed['nome']} "
                      f"({missed.get('fantavoto')}) fuori dall'XI")
+    from scripts.fantacalcio.pred_ledger import LedgerUnreadable, season_rounds
     try:
-        led = json.loads((ROOT / "data" / "fantacalcio"
-                          / "pred_ledger.json").read_text())
-        rec = (led.get("rounds") or {}).get(str(rnd))
+        rec = season_rounds().get(str(rnd))
         if rec and rec.get("actual_total") is not None:
             lines.append(f"Previsto {rec.get('predicted_total')} -> "
                          f"reale {rec.get('actual_total')}")
@@ -614,8 +615,8 @@ def _round_digest(state: dict) -> dict | None:
         if (rec or {}).get("h2h") and not graded:
             lines.append("📥 Ridroppa i calendari Leghe: mancano i risultati "
                          "H2H (grading automatico appena arrivano)")
-    except (OSError, ValueError):
-        pass
+    except LedgerUnreadable as e:
+        print(f"round digest without its forecast lines: {e}")
     lines.append("Riesporta i calendari di lega per aggiornare le classifiche")
     state["digest_round"] = played
     text = f"Giornata {rnd} — bilancio\n" + "\n".join(lines)

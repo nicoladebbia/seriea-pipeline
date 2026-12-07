@@ -81,72 +81,109 @@ def _get_bankroll() -> dict:
     }
 
 
-def _resolve_team(query: str) -> str | None:
-    """Fuzzy-resolve user input to canonical team name (Serie A + EPL)."""
-    try:
-        from config.team_names import (
-            PREMIER_LEAGUE_2026_27,
-            SERIE_A_2026_27,
-            normalize_team,
+# What people call a club. A name resolves only when its club is in this
+# season's league, so a line for a club that went down costs nothing.
+_NICKNAMES: dict[str, str] = {
+    # Serie A
+    "juve": "Juventus",
+    "viola": "Fiorentina",
+    "toro": "Torino",
+    "samp": "Sampdoria",
+    "ata": "Atalanta",
+    "dea": "Atalanta",
+    "grifone": "Genoa",
+    # Premier League (resolves only while that league is active)
+    "city": "Man City",
+    "united": "Man United",
+    "spurs": "Tottenham",
+    "toffees": "Everton",
+    "gunners": "Arsenal",
+    "reds": "Liverpool",
+    "blues": "Chelsea",
+    "hammers": "West Ham",
+    "magpies": "Newcastle",
+    "saints": "Southampton",
+    "foxes": "Leicester",
+    "bees": "Brentford",
+    "seagulls": "Brighton",
+    "cherries": "Bournemouth",
+    "eagles": "Crystal Palace",
+    "forest": "Nottingham Forest",
+    "cottagers": "Fulham",
+    "villa": "Aston Villa",
+    "lfc": "Liverpool",
+    "mufc": "Man United",
+    "mcfc": "Man City",
+    "cfc": "Chelsea",
+    "afc": "Arsenal",
+    "thfc": "Tottenham",
+}
+
+
+_SEASON_CLUBS_UNKNOWN_SAID = False
+
+
+def _season_clubs() -> set[str]:
+    """The clubs a typed name is resolved against: this season's of every
+    active league, as the record names them (the calendar and the match table:
+    ``match_timing.clubs_of_season``).
+
+    When neither file holds the season (unreadable, or the first days of
+    August before the new calendar is listed) the answer is "cannot tell", and
+    the chat does not then tell everybody "Team 'Inter' not found": a name is
+    resolved against every club the name map knows, and the log says so once.
+    The tool that reads the record afterwards says what it could not read.
+    """
+    global _SEASON_CLUBS_UNKNOWN_SAID
+    from config import leagues as league_config
+    from config.team_names import TEAM_NAME_MAP
+    from scripts.utils.match_timing import clubs_of_season
+
+    clubs: set[str] = set()
+    for league in league_config.ACTIVE_LEAGUES:
+        clubs |= clubs_of_season(league=league)
+    if clubs:
+        _SEASON_CLUBS_UNKNOWN_SAID = False
+        return clubs
+    if not _SEASON_CLUBS_UNKNOWN_SAID:
+        _SEASON_CLUBS_UNKNOWN_SAID = True
+        log.warning(
+            "Neither the calendar nor the match table names this season's clubs: "
+            "the chat resolves a club against every name on file until one of them does"
         )
-    except ImportError:
-        return query
+    return set(TEAM_NAME_MAP.values())
 
-    all_teams = set(SERIE_A_2026_27) | set(PREMIER_LEAGUE_2026_27)
 
-    # Exact match via normalize_team
+def _resolve_team(query: str) -> str | None:
+    """A club of this season by the name somebody typed, or None.
+
+    The clubs are read, never typed: until 2026-12-06 they were two lists in
+    ``config.team_names`` rolled by hand every August, one of them for a league
+    that is no longer active, so a promoted club nobody had typed had no name
+    in the chat. In order: the name as the canonical map knows it, a nickname,
+    the one club whose name begins with what was typed, the one club that
+    contains it. More than one fit is nobody: the old loop walked a set and
+    answered with whichever club came first ("ven" was Venezia or Juventus).
+    """
+    from config.team_names import normalize_team
+
+    clubs = _season_clubs()
     canonical = normalize_team(query)
-    if canonical in all_teams:
+    if canonical in clubs:
         return canonical
-
-    # Substring match
     q = query.lower().strip()
-    for team in all_teams:
-        if q in team.lower():
-            return team
-    # Common nicknames
-    nicknames = {
-        # Serie A
-        "juve": "Juventus",
-        "inter": "Inter",
-        "milan": "Milan",
-        "roma": "Roma",
-        "lazio": "Lazio",
-        "napoli": "Napoli",
-        "viola": "Fiorentina",
-        "toro": "Torino",
-        "samp": "Sampdoria",
-        "ata": "Atalanta",
-        "dea": "Atalanta",
-        "grifone": "Genoa",
-        # EPL
-        "city": "Man City",
-        "united": "Man United",
-        "spurs": "Tottenham",
-        "toffees": "Everton",
-        "gunners": "Arsenal",
-        "reds": "Liverpool",
-        "blues": "Chelsea",
-        "hammers": "West Ham",
-        "magpies": "Newcastle",
-        "saints": "Southampton",
-        "foxes": "Leicester",
-        "bees": "Brentford",
-        "seagulls": "Brighton",
-        "cherries": "Bournemouth",
-        "eagles": "Crystal Palace",
-        "forest": "Nott'ham Forest",
-        "cottagers": "Fulham",
-        "villa": "Aston Villa",
-        "lfc": "Liverpool",
-        "mufc": "Man United",
-        "mcfc": "Man City",
-        "cfc": "Chelsea",
-        "afc": "Arsenal",
-        "thfc": "Tottenham",
-    }
-    if q in nicknames and nicknames[q] in all_teams:
-        return nicknames[q]
+    if not q:
+        return None
+    if _NICKNAMES.get(q) in clubs:
+        return _NICKNAMES[q]
+    for fits in (
+        [club for club in clubs if club.lower().startswith(q)],
+        [club for club in clubs if q in club.lower()],
+    ):
+        if len(fits) == 1:
+            return fits[0]
+        if fits:
+            return None
     return None
 
 

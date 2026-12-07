@@ -33,7 +33,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from config.settings import DATA_DIR, atomic_write_json, atomic_write_parquet
-from scraper.transfermarkt import TM_HEADERS
+from scraper.transfermarkt import LEAGUE_TEAMS_TM, SERIE_A_TEAMS_TM, TM_HEADERS
 
 log = logging.getLogger(__name__)
 
@@ -62,64 +62,12 @@ ESPN_HEADERS = {
     "Referer": "https://www.espn.com/soccer/",
 }
 
-# Serie A team IDs on Transfermarkt (team_name -> (slug, verein_id))
-SERIE_A_TEAMS_TM: dict[str, tuple[str, int]] = {
-    "Atalanta": ("atalanta-bc", 800),
-    "Bologna": ("fc-bologna", 1025),
-    "Cagliari": ("cagliari-calcio", 1390),
-    "Como": ("como-1907", 1047),
-    "Cremonese": ("us-cremonese", 3898),
-    "Empoli": ("fc-empoli", 749),
-    "Fiorentina": ("acf-fiorentina", 430),
-    "Frosinone": ("frosinone-calcio", 8970),
-    "Genoa": ("genoa-cfc", 252),
-    "Inter": ("inter-milan", 46),
-    "Juventus": ("juventus-fc", 506),
-    "Lazio": ("ss-lazio", 398),
-    "Lecce": ("us-lecce", 1005),
-    "Milan": ("ac-milan", 5),
-    "Monza": ("ac-monza", 2919),
-    "Napoli": ("ssc-napoli", 6195),
-    "Parma": ("parma-calcio-1913", 130),
-    "Pisa": ("ac-pisa-1909", 1029),
-    "Roma": ("as-roma", 12),
-    "Sassuolo": ("us-sassuolo-calcio", 6574),
-    "Torino": ("torino-fc", 416),
-    "Udinese": ("udinese-calcio", 410),
-    "Venezia": ("venezia-fc", 607),
-    "Verona": ("hellas-verona", 276),
-}
-
-# Premier League team IDs on Transfermarkt (team_name -> (slug, verein_id))
-EPL_TEAMS_TM: dict[str, tuple[str, int]] = {
-    "Arsenal": ("arsenal-fc", 11),
-    "Aston Villa": ("aston-villa", 405),
-    "Bournemouth": ("afc-bournemouth", 989),
-    "Brentford": ("brentford-fc", 1148),
-    "Brighton": ("brighton-amp-hove-albion", 1237),
-    "Chelsea": ("chelsea-fc", 631),
-    "Crystal Palace": ("crystal-palace", 873),
-    "Everton": ("everton-fc", 29),
-    "Fulham": ("fulham-fc", 931),
-    "Ipswich Town": ("ipswich-town", 677),
-    "Leicester City": ("leicester-city", 1003),
-    "Liverpool": ("liverpool-fc", 31),
-    "Manchester City": ("manchester-city", 281),
-    "Manchester United": ("manchester-united", 985),
-    "Newcastle United": ("newcastle-united", 762),
-    "Nottingham Forest": ("nottingham-forest", 703),
-    "Southampton": ("southampton-fc", 180),
-    "Sunderland": ("sunderland-afc", 289),
-    "Tottenham Hotspur": ("tottenham-hotspur", 148),
-    "West Ham United": ("west-ham-united", 379),
-    "Wolverhampton Wanderers": ("wolverhampton-wanderers", 543),
-}
-
-# League -> TM mapping registry
-LEAGUE_TEAMS_TM: dict[str, dict[str, tuple[str, int]]] = {
-    "serie_a": SERIE_A_TEAMS_TM,
-    "premier_league": EPL_TEAMS_TM,
-}
+# The Transfermarkt ids are scraper.transfermarkt's (team -> (slug, verein id)),
+# every Serie A club since 2005-06, checked against the league's own pages.
+# This module kept a second table of 24 clubs until 2026-12-06: the fix of
+# 2026-12-04 (Cremonese is 2239, Pisa 4172) landed on the other one alone, so
+# the injury list of either club would have been asked of somebody else's page
+# the season they came back up.
 
 # ESPN team IDs for Serie A (corrected — no duplicates)
 SERIE_A_TEAMS_ESPN: dict[str, int] = {
@@ -389,18 +337,16 @@ def scrape_team_injuries_espn(team: str) -> list[PlayerInjury]:
 
 
 def clubs_this_season(league: str = "serie_a") -> set[str]:
-    """Clubs with a match on record this season; empty when it cannot be told
-    (no table, a season not started)."""
-    try:
-        from config.settings import get_current_season
+    """This season's clubs, from the calendar and the match table
+    (``match_timing.clubs_of_season``); empty when neither holds the season.
 
-        matches = pd.read_parquet(
-            DATA_DIR / "parsed" / "matches.parquet", columns=["season", "league", "home_team", "away_team"]
-        )
-        mine = matches[(matches["season"] == get_current_season()) & (matches["league"] == league)]
-        return set(mine["home_team"].dropna().astype(str)) | set(mine["away_team"].dropna().astype(str))
-    except Exception:  # noqa: BLE001 - an unreadable table means "cannot tell", never a failed scrape
-        return set()
+    It read the match table alone, which has no row of a season until its first
+    match: for three weeks of every August the whole id table was scraped, the
+    relegated clubs included, and a promoted club with no id was named by
+    nobody."""
+    from scripts.utils.match_timing import clubs_of_season
+
+    return clubs_of_season(league=league)
 
 
 def teams_to_scrape(league: str = "serie_a") -> list[str]:
@@ -409,17 +355,24 @@ def teams_to_scrape(league: str = "serie_a") -> list[str]:
     The id table is kept by hand and outlives a season: in 2026-27 it still
     listed four relegated clubs (scraped for nobody) and lacked Frosinone, Monza
     and Venezia (never scraped, so their absentees were never listed). A club
-    in the league with no id is named in a WARNING; with no season on record
-    the whole table is scraped, as before.
+    in the league with no id is named in a WARNING here and by
+    ``health_check.check_transfermarkt_ids_on_file``; with no season on file
+    the whole table is asked for, and the log says so.
     """
     table = LEAGUE_TEAMS_TM.get(league, SERIE_A_TEAMS_TM)
     playing = clubs_this_season(league)
     if not playing:
+        log.warning(
+            "Injuries: the season's clubs are not on file (no calendar, no played match): "
+            "asking for every club in the id table (%d)",
+            len(table),
+        )
         return list(table)
     unknown = sorted(playing - set(table))
     if unknown:
         log.warning(
-            "Injuries: no Transfermarkt id on file for %s - not scraped (add the club to the id table in scraper/injuries.py)",
+            "Injuries: no Transfermarkt id on file for %s - not scraped "
+            "(add the club to scraper.transfermarkt.SERIE_A_TEAMS_TM)",
             ", ".join(unknown),
         )
     return [team for team in table if team in playing]

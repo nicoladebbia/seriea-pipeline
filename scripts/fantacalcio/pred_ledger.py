@@ -22,37 +22,124 @@ that is exactly the miss the Brier term must record.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
 
 from config.settings import atomic_write_json
+from scripts.fantacalcio.live_scores import fanta_season
 
 ROOT = Path(__file__).resolve().parents[2]
 LEDGER = ROOT / "data" / "fantacalcio" / "pred_ledger.json"
 SCHEDULE = ROOT / "data" / "fantacalcio" / "league_schedule.json"
 ROSTERS = ROOT / "data" / "fantacalcio" / "league_rosters.json"
 VOTI_DIR = ROOT / "data" / "fantacalcio" / "voti"
-SEASON = "2026-27"
 RECONCILE_GRACE_DAYS = 4.0
+
+log = logging.getLogger(__name__)
+
+
+class LedgerUnreadable(Exception):
+    """The ledger file is on disk and is not a ledger (cut off, hand-edited)."""
+
+
+def _on_file() -> dict | None:
+    """The ledger as it stands on disk, whatever season it is of; None when
+    there is no file. A file that is there and cannot be used raises: "no
+    forecast was ever stored" and "the record cannot be read" are two answers.
+    """
+    try:
+        text = LEDGER.read_text()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise LedgerUnreadable(f"{LEDGER.name}: {e}") from e
+    try:
+        led = json.loads(text)
+    except ValueError as e:
+        raise LedgerUnreadable(f"{LEDGER.name}: {e}") from e
+    if not isinstance(led, dict) or not isinstance(led.get("rounds", {}), dict):
+        raise LedgerUnreadable(f"{LEDGER.name}: not a ledger")
+    return led
+
+
+def _of_this_season(led: dict | None, season: str) -> dict:
+    """A file with no season is from before the field existed: this season's."""
+    if led is None or led.get("season") not in (None, season):
+        return {"season": season, "rounds": {}}
+    led.setdefault("season", season)
+    led.setdefault("rounds", {})
+    return led
 
 
 def _load() -> dict:
+    """THIS season's ledger. Rounds are keyed by their number, and round 3
+    comes round every season: a ledger of last season read as this one's had
+    ``snapshot`` refuse every round it held (its kickoff is long past) and
+    ``frozen_entry`` hand the advisor last year's eleven as the forecast in
+    play. A file that says another season is not read, and neither is one that
+    cannot be parsed; ``_save`` sets either aside before it writes.
+    """
+    season = fanta_season()
     try:
-        return json.loads(LEDGER.read_text())
-    except (OSError, ValueError):
-        return {"season": SEASON, "rounds": {}}
+        return _of_this_season(_on_file(), season)
+    except LedgerUnreadable as e:
+        log.warning("Forecast ledger unreadable, starting an empty one (the file is kept at the next save): %s", e)
+        return {"season": season, "rounds": {}}
 
 
-def _save(led: dict) -> None:
+def season_rounds() -> dict[str, dict]:
+    """THIS season's rounds by number, for a reader outside this module (the
+    round digest, the system page). Raises ``LedgerUnreadable`` for a file
+    that cannot be used; no file, or another season's, is no rounds."""
+    return _of_this_season(_on_file(), fanta_season())["rounds"]
+
+
+def _set_aside(label: str) -> Path:
+    """Move the file on disk under archive/ and never onto a file already
+    there: the archive is the only copy of what it holds."""
+    kept = LEDGER.parent / "archive" / f"{LEDGER.stem}_{label}{LEDGER.suffix}"
+    if kept.exists():
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
+        kept = kept.with_name(f"{LEDGER.stem}_{label}_{stamp}{LEDGER.suffix}")
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    LEDGER.replace(kept)
+    return kept
+
+
+def _save(led: dict) -> bool:
+    """Write THIS season's ledger; False when nothing was written.
+
+    A ledger of another season is not saved. A process that loaded before the
+    season turned and saves after it would otherwise move the new season's
+    file aside as "last season's" and, one save later, write its old rounds
+    over the archive of the season it came from (found by review, 2026-12-06).
+    What is on disk and is not this season's (another season, a file that
+    cannot be parsed) is kept under archive/ before the write.
+    """
+    season = fanta_season()
+    if led.get("season") != season:
+        log.warning("Forecast ledger of %s not saved: the season being played is %s", led.get("season"), season)
+        return False
     led["updated_at"] = datetime.now(UTC).isoformat()
     LEDGER.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        on_file = _on_file()
+    except LedgerUnreadable as e:
+        log.warning("Forecast ledger kept as %s before a new one is written: %s", _set_aside("unreadable").name, e)
+    else:
+        other = (on_file or {}).get("season")
+        if other not in (None, season):
+            # last season's record is kept, under its own name
+            _set_aside(str(other).replace("-", "_"))
     atomic_write_json(LEDGER, led, indent=1, ensure_ascii=False)
+    return True
 
 
 def _round_parquet(rnd: int) -> Path:
-    return VOTI_DIR / f"round_{SEASON.replace('-', '_')}_{rnd:02d}.parquet"
+    return VOTI_DIR / f"round_{fanta_season().replace('-', '_')}_{rnd:02d}.parquet"
 
 
 def _row(p: dict, slot: str) -> dict:

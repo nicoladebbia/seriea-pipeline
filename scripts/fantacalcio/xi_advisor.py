@@ -37,7 +37,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from config.settings import atomic_write_json
+from config.settings import atomic_write_json, get_current_season
 
 from config.team_names import normalize_team as NT
 from scripts.fantacalcio.probabili import (
@@ -58,11 +58,11 @@ from scripts.fantacalcio.probabili import (
 from scripts.fantacalcio.player_rates import load_rates, p_from_lam
 from scripts.fantacalcio.pred_ledger import exp_bias as ledger_exp_bias
 from scripts.fantacalcio.pred_ledger import frozen_entry
+from scripts.fantacalcio.live_scores import fanta_season
 from scripts.fantacalcio.tracker import (
     LEVEL_K,
     MODULES,
     PORTA_INVIOLATA,
-    SEASON,
     _modifier,
     discipline_status,
 )
@@ -97,23 +97,41 @@ SD_K = 17.0
 
 
 _HISTORY: dict | None = None
+# What _HISTORY is a read of: the season and every round file as it stood.
+_HISTORY_OF: tuple | None = None
+
+
+def _history_stamp(cur_tag: str) -> tuple:
+    files = []
+    for f in sorted(VOTI_DIR.glob("round_*.parquet")):
+        try:
+            files.append((f.name, f.stat().st_mtime_ns))
+        except OSError:
+            continue
+    return (cur_tag, tuple(files))
 
 
 def _history() -> dict:
     """One read of every round parquet: per-pid voti history, both seasons.
+
+    Kept until a round file is added or rewritten, or the season turns. It was
+    kept for the life of the process: the dashboard and the Telegram bot run
+    for days, and a round published after they started was not in a player's
+    live level until somebody restarted them.
 
     Returns {"sd": pid->shrunk fantavoto sd, "live": pid->{n, fv, voto} for the
     CURRENT season, "rounds_elapsed": current-season rounds on disk}. The round
     parquets are league-wide (every Serie A player), which is what makes rival
     squads scoreable with the same formulas as mine.
     """
-    global _HISTORY
-    if _HISTORY is not None:
+    global _HISTORY, _HISTORY_OF
+    # The season being played, from the calendar: never a literal (the
+    # annual-fuse trap this repo keeps paying for, see CLAUDE.md).
+    cur_tag = "round_" + fanta_season().replace("-", "_")
+    stamp = _history_stamp(cur_tag)
+    if _HISTORY is not None and stamp == _HISTORY_OF:
         return _HISTORY
     import pandas as pd
-    # Derived from SEASON, never a literal — a hardcoded season tag is the
-    # annual-fuse trap this repo keeps paying for (see CLAUDE.md).
-    cur_tag = "round_" + SEASON.replace("-", "_")
     frames, cur_frames = [], []
     by_tag: dict[str, list] = {}
     for f in sorted(VOTI_DIR.glob("round_*.parquet")):
@@ -164,6 +182,7 @@ def _history() -> dict:
                               "voto": float(grp.voto.mean())}
     _HISTORY = {"sd": sd, "voto_sd": voto_sd, "live": live, "prev": prev,
                 "rounds_elapsed": len(list(VOTI_DIR.glob(f"{cur_tag}_*.parquet")))}
+    _HISTORY_OF = stamp
     return _HISTORY
 
 
@@ -1325,10 +1344,9 @@ def build_scorer_edges() -> dict | None:
 
 
 def _record_seasons() -> list[str]:
-    """Current + previous season as the match record writes them, derived from
-    SEASON ('2026-27' -> ['2025-2026', '2026-2027']) — never a literal."""
-    y1 = int("20" + SEASON.split("-")[0][-2:]) if len(SEASON.split("-")[0]) == 2 \
-        else int(SEASON.split("-")[0])
+    """Last season and the one being played as the match record writes them
+    (['2025-2026', '2026-2027']), from the calendar: never a literal."""
+    y1 = int(get_current_season()[:4])
     return [f"{y1 - 1}-{y1}", f"{y1}-{y1 + 1}"]
 
 

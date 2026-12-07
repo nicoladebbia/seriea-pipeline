@@ -3181,3 +3181,253 @@ def test_pinned_module_that_cannot_be_filled_returns_none():
     pin = {"module": "5-3-2", "xi": [], "bench": []}
     assert _pinned_advice(pin, squad, FIX, ELO, {}) is None
     assert _pinned_advice({"module": "junk"}, squad, FIX, ELO, {}) is None
+
+
+# ---------------------------------------------------------------------------
+# The season is the calendar's (2026-12-06). It was the literal "2026-27" in
+# the tracker and the forecast ledger: from August 2027 the tracker would have
+# scored last season's rounds again, and the ledger (keyed by round number)
+# would have refused every round it already held and handed the advisor last
+# year's eleven as the forecast in play.
+# ---------------------------------------------------------------------------
+
+import json  # noqa: E402
+
+import scripts.fantacalcio.live_scores as ls_season  # noqa: E402
+
+
+def _season(monkeypatch, season):
+    monkeypatch.setattr(ls_season, "get_current_season", lambda: season)
+
+
+def test_the_fantacalcio_season_is_the_one_being_played(monkeypatch):
+    _season(monkeypatch, "2027-2028")
+    assert ls_season.fanta_season() == "2027-28"
+    _season(monkeypatch, "2099-2100")
+    assert ls_season.fanta_season() == "2099-00"
+
+
+def test_the_tracker_scores_the_season_being_played_when_told_none(monkeypatch, tmp_path):
+    import scripts.fantacalcio.tracker as tr
+
+    _season(monkeypatch, "2027-2028")
+    voti = tmp_path / "data" / "fantacalcio" / "voti"
+    voti.mkdir(parents=True)
+    monkeypatch.setattr(tr, "ROOT", tmp_path)
+    for tag, cards in (("2026_27", 1), ("2027_28", 0)):
+        pd.DataFrame({"pid": [7], "cards": [cards], "played": [True]}).to_parquet(
+            voti / f"round_{tag}_01.parquet", index=False
+        )
+    seen: list[str] = []
+    real = pd.read_parquet
+    monkeypatch.setattr(pd, "read_parquet", lambda f, **k: seen.append(_Path(f).name) or real(f, **k))
+    tr.discipline_status()
+    assert seen == ["round_2027_28_01.parquet"], "last season's cards are not this season's"
+
+
+def test_a_ledger_of_another_season_is_not_this_seasons(monkeypatch, tmp_path):
+    _patch(monkeypatch, tmp_path)
+    _season(monkeypatch, "2026-2027")
+    assert pl.snapshot(_adv(60.0), now_ts=KICK - 1000) == "updated"
+    assert pl.snapshot(_adv(60.0), now_ts=KICK + 10) == "frozen"
+    assert pl.frozen_entry(3) is not None
+
+    # the next season: round 3 comes round again, a year later
+    _season(monkeypatch, "2027-2028")
+    assert pl._load() == {"season": "2027-28", "rounds": {}}
+    assert pl.frozen_entry(3) is None, "last year's eleven is not the forecast in play"
+    assert pl.exp_bias() == {}
+    later = KICK + 365 * 86400
+    adv = dict(_adv(64.0), first_kickoff=later)
+    assert pl.snapshot(adv, now_ts=later - 1000) == "updated", "the round was refused: its number was on file"
+    led = json.loads((tmp_path / "pred_ledger.json").read_text())
+    assert led["season"] == "2027-28" and led["rounds"]["3"]["predicted_total"] == 64.0
+    # last season's record is kept, under its own name
+    kept = json.loads((tmp_path / "archive" / "pred_ledger_2026_27.json").read_text())
+    assert kept["season"] == "2026-27" and kept["rounds"]["3"]["frozen_at"]
+    assert pl._round_parquet(3).name == "round_2027_28_03.parquet"
+
+
+def test_a_ledger_that_names_no_season_is_read_as_it_always_was(monkeypatch, tmp_path):
+    _patch(monkeypatch, tmp_path)
+    _season(monkeypatch, "2026-2027")
+    (tmp_path / "pred_ledger.json").write_text(json.dumps({"rounds": {"1": {"reconciled_at": None}}}))
+    assert list(pl._load()["rounds"]) == ["1"]
+
+
+def test_a_ledger_loaded_before_the_season_turned_is_not_saved_after_it(monkeypatch, tmp_path, caplog):
+    """Found by review, 2026-12-06. A process loads the 2026-27 ledger, the
+    season turns, another process writes the 2027-28 one, the first saves: the
+    new season's file went to the archive as "last season's", the old rounds
+    became the live file, and one save later they were written over the
+    archive of the season they came from."""
+    import logging
+
+    _patch(monkeypatch, tmp_path)
+    _season(monkeypatch, "2026-2027")
+    assert pl.snapshot(_adv(60.0), now_ts=KICK - 1000) == "updated"
+    stale = pl._load()  # in the hands of a process that started before 1 August
+
+    _season(monkeypatch, "2027-2028")
+    later = KICK + 365 * 86400
+    assert pl.snapshot(dict(_adv(64.0), first_kickoff=later), now_ts=later - 1000) == "updated"
+    live = (tmp_path / "pred_ledger.json").read_text()
+    archive = tmp_path / "archive" / "pred_ledger_2026_27.json"
+    kept = archive.read_text()
+
+    with caplog.at_level(logging.WARNING, logger=pl.log.name):
+        assert pl._save(stale) is False
+    assert "not saved" in caplog.text and "2027-28" in caplog.text
+    assert (tmp_path / "pred_ledger.json").read_text() == live, "the new season's ledger was moved aside"
+    assert archive.read_text() == kept
+    assert sorted(f.name for f in (tmp_path / "archive").iterdir()) == ["pred_ledger_2026_27.json"]
+
+
+def test_an_archive_on_file_is_never_written_over(monkeypatch, tmp_path):
+    """The archive is the only copy of a finished season: a second file of the
+    same season set aside later gets a name of its own."""
+    _patch(monkeypatch, tmp_path)
+    (tmp_path / "archive").mkdir()
+    first = json.dumps({"season": "2026-27", "rounds": {str(n): {} for n in range(1, 39)}})
+    (tmp_path / "archive" / "pred_ledger_2026_27.json").write_text(first)
+    (tmp_path / "pred_ledger.json").write_text(json.dumps({"season": "2026-27", "rounds": {"38": {}}}))
+
+    _season(monkeypatch, "2027-2028")
+    assert pl._save(pl._load()) is True
+    assert (tmp_path / "archive" / "pred_ledger_2026_27.json").read_text() == first
+    others = [f for f in (tmp_path / "archive").iterdir() if f.name != "pred_ledger_2026_27.json"]
+    assert len(others) == 1 and others[0].name.startswith("pred_ledger_2026_27_")
+    assert json.loads(others[0].read_text())["rounds"] == {"38": {}}
+    assert json.loads((tmp_path / "pred_ledger.json").read_text())["season"] == "2027-28"
+
+
+def test_a_ledger_that_cannot_be_parsed_is_kept_and_said(monkeypatch, tmp_path, caplog):
+    """It was read as "no forecast yet", and the next save wrote an empty
+    ledger over it. The file is set aside first; a reader outside the module
+    is told it could not be read, which is not "nothing stored"."""
+    import logging
+
+    _patch(monkeypatch, tmp_path)
+    _season(monkeypatch, "2026-2027")
+    assert pl.season_rounds() == {}, "no file: nothing stored yet"
+    cut_off = '{"season": "2026-27", "rounds": {"3": {"frozen_at": "2026-09'
+    (tmp_path / "pred_ledger.json").write_text(cut_off)
+    with pytest.raises(pl.LedgerUnreadable, match="pred_ledger.json"):
+        pl.season_rounds()
+    with caplog.at_level(logging.WARNING, logger=pl.log.name):
+        assert pl.frozen_entry(3) is None
+        assert pl.snapshot(_adv(60.0), now_ts=KICK - 1000) == "updated"
+    assert "unreadable" in caplog.text
+    assert (tmp_path / "archive" / "pred_ledger_unreadable.json").read_text() == cut_off
+    assert list(pl.season_rounds()) == ["3"]
+
+    # a list where the ledger should be is not a ledger either
+    (tmp_path / "pred_ledger.json").write_text("[]")
+    with pytest.raises(pl.LedgerUnreadable, match="not a ledger"):
+        pl.season_rounds()
+
+
+def test_the_readers_outside_the_ledger_ask_for_this_seasons_rounds(monkeypatch, tmp_path):
+    """The round digest, the system page and the scorer check opened the file
+    themselves and read round N of whatever season it held."""
+    _patch(monkeypatch, tmp_path)
+    _season(monkeypatch, "2026-2027")
+    assert pl.snapshot(_adv(60.0), now_ts=KICK - 1000) == "updated"
+    assert list(pl.season_rounds()) == ["3"]
+    _season(monkeypatch, "2027-2028")
+    assert pl.season_rounds() == {}, "round 3 of last season is not round 3 of this one"
+
+    root = _Path(__file__).resolve().parent.parent
+    for module in ("scripts/fantacalcio/tracker.py", "scripts/fantacalcio/scorer_check.py", "web/app.py"):
+        source = (root / module).read_text()
+        assert "season_rounds" in source, module
+        opened = [line for line in source.splitlines() if "pred_ledger.json" in line and not line.lstrip().startswith("#")]
+        assert not [line for line in opened if "read_text" in line or "_load_json" in line or "LEDGER" in line], module
+
+
+def _scorer_chain_on_file(monkeypatch, tmp_path, *, commence, fetched_at, log_line):
+    """The four things the scorer check reads, as the chain writes them."""
+    import scripts.fantacalcio.scorer_check as sc
+
+    _patch(monkeypatch, tmp_path)
+    _season(monkeypatch, "2026-2027")
+    monkeypatch.setattr(sc, "RAW", tmp_path / "scorer_odds_raw.json")
+    monkeypatch.setattr(sc, "EDGES", tmp_path / "scorer_edges.json")
+    monkeypatch.setattr(sc, "SCHED_LOG", tmp_path / "pre-kickoff.log")
+    event = {"home": "Milan", "away": "Lecce", "commence": commence, "fetched_at": fetched_at, "prices": {"a": 2.5}}
+    sc.RAW.write_text(json.dumps({"events": {"e1": event}}))
+    sc.EDGES.write_text(json.dumps({"by_pid": {str(n): {} for n in range(20)}, "built_at": fetched_at}))
+    sc.SCHED_LOG.write_text(f"2026-12-06 13:53:55,802 [INFO] {log_line}\n")
+    adv = _adv(60.0)
+    adv["xi"][0]["scorer_edge"] = 0.04
+    assert pl.snapshot(adv, now_ts=KICK - 1000) == "updated"
+    return sc
+
+
+def test_the_scorer_check_is_of_the_round_just_played(monkeypatch, tmp_path):
+    """It judged the newest fetch on file whatever its age and any scheduler
+    line at all: on 2026-12-06 it said "TUTTO OK" over a fetch of 20 September
+    and a log whose last word was "no scorer odds fetched yet"."""
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 6, 22, 0, tzinfo=UTC)
+    ran = dict(commence="2026-12-06T19:45:00Z", fetched_at="2026-12-06T18:50:00+00:00")
+    sc = _scorer_chain_on_file(monkeypatch, tmp_path, **ran, log_line="Fanta scorer props: 1 event, 43 players priced")
+    ok, body = sc.run_check(now=now)
+    assert ok, body
+    assert "T-55min" in body and "ledger G3: 1 righe" in body
+
+    # the scheduler's own line says nothing was fetched
+    sc.SCHED_LOG.write_text("2026-12-06 13:53:55,802 [INFO] Fanta scorer props: no scorer odds fetched yet\n")
+    ok, body = sc.run_check(now=now)
+    assert not ok and "FAIL scheduler: no scorer odds fetched yet" in body
+    sc.SCHED_LOG.write_text("2026-12-06 13:53:55,802 [WARNING] Fanta scorer props failed (betting unaffected): boom\n")
+    ok, body = sc.run_check(now=now)
+    assert not ok and "FAIL scheduler: failed" in body
+
+    # a fetch of eleven weeks ago is not this round's, however well timed it was
+    old = dict(commence="2026-09-20T18:45:00Z", fetched_at="2026-09-20T17:50:00+00:00")
+    sc = _scorer_chain_on_file(monkeypatch, tmp_path, **old, log_line="Fanta scorer props: 1 event, 43 players priced")
+    ok, body = sc.run_check(now=now)
+    assert not ok and "FAIL Milan-Lecce: ultimo fetch di 77 giorni fa" in body
+
+    # and last season's tilted rows are not this season's
+    _season(monkeypatch, "2027-2028")
+    ok, body = sc.run_check(now=now)
+    assert "FAIL ledger: nessuno snapshot in questa stagione" in body
+
+
+def test_the_advisors_history_follows_the_round_files(monkeypatch, tmp_path):
+    """Kept for the life of the process, in a dashboard and a bot that run for
+    days: a round published after they started was in nobody's live level."""
+    import scripts.fantacalcio.xi_advisor as xa
+
+    _season(monkeypatch, "2026-2027")
+    monkeypatch.setattr(xa, "VOTI_DIR", tmp_path)
+    monkeypatch.setattr(xa, "_HISTORY", None)
+    monkeypatch.setattr(xa, "_HISTORY_OF", None)
+
+    def round_file(tag, rnd, fv):
+        pd.DataFrame(
+            {"pid": [7], "role": ["A"], "voto": [6.0], "fantavoto": [fv], "played": [True]}
+        ).to_parquet(tmp_path / f"round_{tag}_{rnd:02d}.parquet", index=False)
+
+    round_file("2025_26", 38, 5.0)
+    round_file("2026_27", 1, 7.0)
+    first = xa._history()
+    assert first["live"][7] == {"n": 1, "fv": 7.0, "voto": 6.0} and first["rounds_elapsed"] == 1
+    assert first["prev"][7]["fv"] == 5.0
+    assert xa._history() is first, "nothing changed: one read"
+
+    round_file("2026_27", 2, 9.0)
+    second = xa._history()
+    assert second["live"][7]["n"] == 2 and second["live"][7]["fv"] == 8.0
+    assert second["rounds_elapsed"] == 2
+
+    # the season turns: this season's rounds become the last one's
+    _season(monkeypatch, "2027-2028")
+    third = xa._history()
+    assert third["live"] == {} and third["rounds_elapsed"] == 0
+    assert third["prev"][7]["n"] == 2
+    monkeypatch.setattr(xa, "get_current_season", lambda: "2027-2028")
+    assert xa._record_seasons() == ["2026-2027", "2027-2028"]

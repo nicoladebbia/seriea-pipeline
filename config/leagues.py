@@ -146,18 +146,21 @@ def is_league_active(league_key: str) -> bool:
     return league_key in ACTIVE_LEAGUES
 
 
+def league_file_name(stem: str, league: str, suffix: str = ".json") -> str:
+    """One league's filename for *stem*: Serie A owns the bare name
+    (``predictions.json``), every other league is a ``_<league>`` sibling
+    (``predictions_premier_league.json``)."""
+    return f"{stem}{suffix}" if league == "serie_a" else f"{stem}_{league}{suffix}"
+
+
 def active_league_files(stem: str, suffix: str = ".json") -> list[str]:
     """Per-league filenames for *stem* across the ACTIVE leagues.
 
-    Serie A owns the bare name (``predictions.json``); every other league is a
-    ``_<league>`` sibling (``predictions_premier_league.json``). A checker that
-    iterates this list reports nothing about an inactive league, where a
-    literal two-file list reports its leftovers as stale forever.
+    A checker that iterates this list reports nothing about an inactive
+    league, where a literal two-file list reports its leftovers as stale
+    forever.
     """
-    return [
-        f"{stem}{suffix}" if league == "serie_a" else f"{stem}_{league}{suffix}"
-        for league in ACTIVE_LEAGUES
-    ]
+    return [league_file_name(stem, league, suffix) for league in ACTIVE_LEAGUES]
 
 
 # ---------------------------------------------------------------------------

@@ -39,6 +39,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from scripts.utils import match_timing
 from tests.test_player_page import UNSOURCED, _row, pages  # noqa: F401 - `pages` is the player page's fixture
 from web import advisor
 
@@ -84,6 +85,8 @@ def fixture_on_file(tmp_path, monkeypatch):
     """One fixture, a gate file and a player table in a temp tree."""
     monkeypatch.setattr(advisor, "UPCOMING_DIR", tmp_path)
     monkeypatch.setattr(advisor, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(match_timing, "DATA_DIR", tmp_path)  # the season's clubs: never the live tree's
+    monkeypatch.setattr(match_timing, "get_current_season", lambda: "2026-2027")
     monkeypatch.setattr(advisor, "_PLAYER_GATE", tmp_path / "backtest.json")
     monkeypatch.setattr(advisor, "get_current_season", lambda: "2026-2027")
     (tmp_path / "predictions.json").write_text(
@@ -210,6 +213,8 @@ def record(pages, tmp_path, monkeypatch):  # noqa: F811 - the imported fixture, 
     the advisor reading the same tree, an away side for one match, that match's
     incidents and a match table. Returns the dashboard's test client."""
     monkeypatch.setattr(advisor, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(match_timing, "DATA_DIR", tmp_path)  # the season's clubs: never the live tree's
+    monkeypatch.setattr(match_timing, "get_current_season", lambda: "2026-2027")
     monkeypatch.setattr(advisor, "UPCOMING_DIR", tmp_path / "upcoming")
     monkeypatch.setattr(advisor, "_PLAYER_GATE", tmp_path / "backtest.json")
     monkeypatch.setattr(advisor, "get_current_season", lambda: "2026-2027")

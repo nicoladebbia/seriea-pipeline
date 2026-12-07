@@ -282,6 +282,81 @@ def _sofascore_fixture_files() -> List[Tuple[Path, str]]:
     return [(base / name, league) for name, league in zip(names, league_config.ACTIVE_LEAGUES, strict=True)]
 
 
+# (calendar path, table path, season, league) -> ((calendar mtime, table mtime), clubs)
+_CLUBS_OF_SEASON: Dict[Tuple[str, str, str, str], Tuple[Tuple[int | None, int | None], frozenset[str]]] = {}
+
+
+def _mtime(path: Path) -> int | None:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def clubs_of_season(season: str | None = None, league: str = "serie_a") -> set[str]:
+    """The clubs of a league's season (default: the one being played), as the
+    record names them.
+
+    Two files say it and nobody types either. The season's CALENDAR lists every
+    fixture, so it names a club before it has played: between 1 August and the
+    first match the table holds no row of the season. The MATCH TABLE names the
+    clubs of every played match, also of a season whose calendar is not on
+    file. The answer is both together; an EMPTY set when neither holds the
+    season, which means "cannot tell": never another season's clubs.
+
+    Until 2026-12-06 three readers each had their own answer: the chat resolved
+    a club against two lists typed per season in ``config.team_names`` ("roll
+    BOTH lists every August"), the injury fetch read the match table alone (the
+    whole id table, relegated clubs included, until the first match), and the
+    transfer job's Wikipedia cross-check read nothing on a day Transfermarkt
+    named no clubs. Kept per pair of files and re-read when either changes.
+    """
+    season = season or get_current_season()
+    calendar = (
+        DATA_DIR
+        / "external"
+        / "sofascore"
+        / league_config.league_file_name(f"fixtures_{season.replace('-', '_')}", league)
+    )
+    table = DATA_DIR / "parsed" / "matches.parquet"
+    key = (str(calendar), str(table), season, league)
+    stamp = (_mtime(calendar), _mtime(table))
+    kept = _CLUBS_OF_SEASON.get(key)
+    if kept is not None and kept[0] == stamp:
+        return set(kept[1])
+
+    clubs: set[str] = set()
+    read_whole = True  # a file that is there and could not be read is asked again, not remembered
+    if stamp[0] is not None:
+        try:
+            rows = json.loads(calendar.read_text())
+        except (OSError, ValueError) as e:
+            log.warning("Could not read the calendar %s: %s", calendar.name, e)
+            rows, read_whole = [], False
+        for row in rows if isinstance(rows, list) else []:
+            for side in ("homeTeam", "awayTeam"):
+                club = row.get(side) if isinstance(row, dict) else None
+                name = club.get("name") if isinstance(club, dict) else None
+                if isinstance(name, str) and name.strip():
+                    clubs.add(normalize_team(name))
+    if stamp[1] is not None:
+        import pandas as pd
+
+        try:
+            played = pd.read_parquet(table, columns=["season", "league", "home_team", "away_team"])
+        except (OSError, ValueError, KeyError) as e:
+            log.warning("Could not read the clubs of %s from %s: %s", season, table.name, e)
+            read_whole = False
+        else:
+            mine = played[(played["season"] == season) & (played["league"] == league)]
+            for column in ("home_team", "away_team"):
+                clubs.update(normalize_team(name) for name in mine[column].dropna().astype(str))
+    clubs.discard("")
+    if read_whole:
+        _CLUBS_OF_SEASON[key] = (stamp, frozenset(clubs))
+    return clubs
+
+
 def _load_sofascore_fixtures(
     now: datetime,
     files: List[Tuple[Path, str]] | None = None,

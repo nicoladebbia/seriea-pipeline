@@ -73,13 +73,14 @@ def fetch_weather():
 
 
 @main.command()
-@click.option("--season", default=None, help="Season to scrape (default: the one being played)")
+@click.option("--season", default=None, help="Season to scrape (default: the one the transfer market is working on)")
 def fetch_transfers(season: str | None):
     """Scrape squad values and transfers from Transfermarkt."""
-    from config.settings import get_current_season
+    from config.settings import transfer_season
     from scraper.transfermarkt import scrape_prior_season_squads, scrape_squad_market_values, scrape_transfers
 
-    season = season or get_current_season()
+    # The scheduled job's own default: from 1 June the season about to start.
+    season = season or transfer_season()
     log.info("Scraping market values for %s", season)
     mv = scrape_squad_market_values(season)
     log.info("Market values: %d players", len(mv))

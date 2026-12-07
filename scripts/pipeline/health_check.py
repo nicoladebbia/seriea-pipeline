@@ -2357,31 +2357,76 @@ def check_served_replay(measure=None, feature_names=None) -> Dict:
             "detail": detail}
 
 
+def _season_clubs() -> set[str]:
+    """This season's Serie A clubs as the calendar and the match table name
+    them; empty when neither holds the season (``match_timing.clubs_of_season``)."""
+    from scripts.utils.match_timing import clubs_of_season
+
+    return clubs_of_season()
+
+
 def check_stadiums_on_file() -> Dict:
-    """Does every club with a fixture coming have a ground in the stadium table?
+    """Does every club of the season, and every club with a fixture coming,
+    have a ground in the stadium table?
 
     ``features.venue`` builds travel distance, altitude difference and stadium
     capacity from a table kept by hand. A club it does not hold gets blanks
     (and got 0.0 km until 2026-12-04: 23 clubs, 35% of all Serie A rows read
     "the away side did not travel"). The table needs a line the day a club is
     promoted; this names the club instead of waiting for someone to notice.
+
+    The season's clubs are asked as well as the fixture rows' (2026-12-06):
+    the rows look ten days ahead, so a promoted club was named ten days before
+    its first match. The calendar names it the day it is listed, in the first
+    days of August.
     """
     served_path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
-    if not served_path.exists():
-        return {"status": "OK", "detail": "no fixture rows built yet", "clubs": []}
     try:
         import pandas as pd
 
         from features.venue import clubs_without_a_stadium
 
-        clubs = clubs_without_a_stadium(pd.read_parquet(served_path, columns=["home_team", "away_team"]))
+        season = sorted(_season_clubs())
+        if not season and not served_path.exists():
+            return {"status": "OK", "detail": "no fixture rows built yet", "clubs": []}
+        asked = pd.DataFrame({"home_team": season, "away_team": season}, dtype=object)
+        if served_path.exists():
+            asked = pd.concat([asked, pd.read_parquet(served_path, columns=["home_team", "away_team"])])
+        clubs = clubs_without_a_stadium(asked)
     except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
         return {"status": "WARNING", "detail": f"stadium check failed: {type(e).__name__}: {e}", "clubs": []}
     if clubs:
         return {"status": "WARNING", "clubs": clubs,
                 "detail": f"no stadium on file for {', '.join(clubs)}: travel distance, altitude and capacity are "
                           "blank on their fixtures (add the ground to features.venue.SERIE_A_STADIUMS)"}
-    return {"status": "OK", "clubs": [], "detail": "every club with a fixture coming has its ground on file"}
+    return {"status": "OK", "clubs": [], "detail": "every club of the season has its ground on file"}
+
+
+def check_transfermarkt_ids_on_file() -> Dict:
+    """Does every club of the season have its Transfermarkt id?
+
+    The injury list, the squad values and the transfers are asked of
+    Transfermarkt by a club id from a table kept by hand
+    (``scraper.transfermarkt.SERIE_A_TEAMS_TM``). A club that is not in it is
+    asked for nowhere: nobody of its squad is left out of a predicted eleven
+    for injury and its squad has no value. In 2026-27 three promoted clubs
+    went without for months, and the only trace was a WARNING in the injury
+    fetch's own log.
+    """
+    try:
+        from scraper.transfermarkt import SERIE_A_TEAMS_TM
+
+        season = _season_clubs()
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"Transfermarkt id check failed: {type(e).__name__}: {e}", "clubs": []}
+    if not season:
+        return {"status": "OK", "clubs": [], "detail": "the season's clubs are not on file yet"}
+    clubs = sorted(season - set(SERIE_A_TEAMS_TM))
+    if clubs:
+        return {"status": "WARNING", "clubs": clubs,
+                "detail": f"no Transfermarkt id on file for {', '.join(clubs)}: no injury list, squad values or "
+                          "transfers are fetched for them (add the club to scraper.transfermarkt.SERIE_A_TEAMS_TM)"}
+    return {"status": "OK", "clubs": [], "detail": "every club of the season has its Transfermarkt id on file"}
 
 
 CLUB_CALENDAR_MAX_AGE_DAYS = 3  # the matchday ingest lists the season's calendars again once a day
@@ -2879,6 +2924,7 @@ def run_health_check() -> Dict:
         "engine_row_parity": check_engine_row_parity(),
         "served_replay": check_served_replay(),
         "stadiums_on_file": check_stadiums_on_file(),
+        "transfermarkt_ids": check_transfermarkt_ids_on_file(),
         "managers_on_file": check_managers_on_file(),
         "club_calendars": check_club_calendars(),
         "predictions_graded": check_predictions_graded(),
@@ -3023,6 +3069,10 @@ def run_health_check() -> Dict:
     grounds = result.get("stadiums_on_file", {})
     if grounds.get("status") == "WARNING":
         issues.append(("WARNING", f"Stadiums: {grounds.get('detail')}"))
+
+    tm_ids = result.get("transfermarkt_ids", {})
+    if tm_ids.get("status") == "WARNING":
+        issues.append(("WARNING", f"Transfermarkt ids: {tm_ids.get('detail')}"))
 
     grading = result.get("predictions_graded", {})
     if grading.get("status") in ("WARNING", "CRITICAL"):

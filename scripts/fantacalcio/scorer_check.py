@@ -19,7 +19,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 RAW = ROOT / "data" / "fantacalcio" / "scorer_odds_raw.json"
 EDGES = ROOT / "data" / "fantacalcio" / "scorer_edges.json"
-LEDGER = ROOT / "data" / "fantacalcio" / "pred_ledger.json"
 SCHED_LOG = ROOT / "logs" / "launchd-pre-kickoff-monitor-err.log"
 SELF_PLIST = (Path.home() / "Library" / "LaunchAgents"
               / "com.seriea-pipeline.scorer-check-once.plist")
@@ -36,7 +35,15 @@ def _local(iso: str | None) -> str:
         return iso
 
 
-def run_check() -> tuple[bool, str]:
+# The check is of the round just played. Until 2026-12-06 it judged the newest
+# fetch on file whatever its age, any ledger row ever tilted and any scheduler
+# line: on 6 December it answered "TUTTO OK" over a fetch of 20 September and
+# a log that said "no scorer odds fetched yet".
+LAST_ROUND_DAYS = 4.0
+
+
+def run_check(now: datetime | None = None) -> tuple[bool, str]:
+    now = now or datetime.now(UTC)
     checks: list[tuple[bool, str]] = []
     raw = {}
     try:
@@ -55,8 +62,11 @@ def run_check() -> tuple[bool, str]:
         except (KeyError, ValueError):
             ko, lead_min = None, None
         tag = f"{ev.get('home')}-{ev.get('away')}"
-        if lead_min is None:
+        if ko is None or lead_min is None:
             checks.append((False, f"{tag}: timestamp fetch illeggibile"))
+        elif (days_ago := (now - ko).total_seconds() / 86400) > LAST_ROUND_DAYS:
+            checks.append((False, f"{tag}: ultimo fetch di {days_ago:.0f} giorni fa "
+                                  f"({ko.astimezone().strftime('%d %b')}), la catena non gira da allora"))
         elif 0 <= lead_min <= 90:
             checks.append((True, f"{tag}: odds prese a T-{lead_min:.0f}min "
                                  f"({_local(ev['fetched_at'])}, "
@@ -73,22 +83,23 @@ def run_check() -> tuple[bool, str]:
                        + ("" if fresh else " (PIU VECCHIO del fetch)")))
     except (OSError, ValueError):
         checks.append((False, "scorer_edges.json assente/illeggibile"))
+    from scripts.fantacalcio.pred_ledger import LedgerUnreadable, season_rounds
     try:
-        led = json.loads(LEDGER.read_text())
-        rows = [r for snap in (led.get("rounds") or {}).values()
-                for r in (snap.get("players") or [])] or \
-               [r for r in led.get("players", [])]
+        rounds = season_rounds()
+        last = max(rounds, key=int, default=None)
+        rows = (rounds[last].get("players") or []) if last is not None else []
         tilted = [r for r in rows if r.get("scorer_edge") is not None]
         checks.append((bool(tilted),
-                       f"ledger: {len(tilted)} righe con scorer_edge"))
-    except (OSError, ValueError):
-        checks.append((False, "pred_ledger.json assente — snapshot non scattato?"))
+                       (f"ledger G{last}: {len(tilted)} righe con scorer_edge" if last is not None
+                        else "ledger: nessuno snapshot in questa stagione")))
+    except LedgerUnreadable as e:
+        checks.append((False, f"pred_ledger.json illeggibile: {e}"))
     try:
         lines = [ln for ln in SCHED_LOG.read_text().splitlines()[-400:]
                  if "Fanta scorer props" in ln]
-        checks.append((bool(lines), "scheduler: " +
-                       (lines[-1].split("Fanta scorer props:")[-1].strip()
-                        if lines else "nessuna riga 'Fanta scorer props' nel log")))
+        said = lines[-1].split("Fanta scorer props", 1)[-1].lstrip(": ").strip() if lines else ""
+        ran = bool(lines) and "no scorer odds" not in said and not said.startswith("failed")
+        checks.append((ran, "scheduler: " + (said or "nessuna riga 'Fanta scorer props' nel log")))
     except OSError:
         checks.append((False, "log pre-kickoff-monitor illeggibile"))
 

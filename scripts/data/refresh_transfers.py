@@ -119,7 +119,17 @@ def main() -> int:
     if teams:
         _log(f"resolved {len(teams)} current {args.league} clubs")
     else:
-        _log("could not resolve current clubs — falling back to full team map")
+        # Transfermarkt named nobody (refused, or a page that did not parse).
+        # The season's clubs are on file all the same: without them the
+        # Wikipedia cross-check, the second source, read nothing on exactly the
+        # day the first one was down.
+        from scripts.utils import match_timing
+
+        teams = match_timing.clubs_of_season(args.season, args.league) or None
+        if teams:
+            _log(f"Transfermarkt named no clubs: the {len(teams)} on file for {args.season} (calendar, match table)")
+        else:
+            _log("could not resolve current clubs — falling back to full team map")
 
     # 2. Squad market values (talent weights for the delta).
     #    Runs in EVERY mode: values and contract dates move year-round, and the

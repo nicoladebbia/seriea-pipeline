@@ -85,9 +85,6 @@ ALLOWED = {
     ("config/leagues.py", "loop over the whole league registry LEAGUE_REGISTRY in <module>"): (
         "builds the league name -> matchweeks lookup table"
     ),
-    ("scraper/injuries.py", "loop over the whole league registry LEAGUE_TEAMS_TM in def scrape_team_injuries_tm"): (
-        "finds which mapping holds the ONE team asked for; fetches that team only"
-    ),
 }
 
 #: NOT blessed: sites that still name the Premier League as work, in modules this

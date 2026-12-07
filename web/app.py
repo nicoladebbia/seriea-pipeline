@@ -5885,8 +5885,9 @@ def _automation_registry() -> list:
 
     # ── Fantacalcio: H2H freeze/grading + refit trigger (pred_ledger.json) ──
     try:
-        led = _load_json(fanta / "pred_ledger.json") or {}
-        lrounds = led.get("rounds") or {}
+        from scripts.fantacalcio.pred_ledger import season_rounds
+
+        lrounds = season_rounds()  # this season's: round 3 comes round every year
         if lrounds:
             cur = max(lrounds, key=lambda k: int(k))
             r = lrounds[cur]

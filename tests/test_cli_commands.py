@@ -92,16 +92,23 @@ def test_fetch_odds_asks_for_the_season_being_played_unless_told_another(run, mo
     assert asked[-1] == "refresh"
 
 
-def test_fetch_transfers_defaults_to_the_season_being_played(run, monkeypatch):
+def test_fetch_transfers_defaults_to_the_season_the_transfer_job_works_on(run, monkeypatch):
+    """The scheduled job works on `transfer_season()` (from 1 June the season
+    about to start); this command asked for the season being played, so a hand
+    run in June or July wrote last season's files beside the job's."""
     from config import settings
     from scraper import transfermarkt as tm
 
     seen = []
     monkeypatch.setattr(settings, "get_current_season", lambda: "2026-2027")
+    monkeypatch.setattr(settings, "transfer_season", lambda: "2027-2028")
     for name in ("scrape_squad_market_values", "scrape_prior_season_squads", "scrape_transfers"):
         monkeypatch.setattr(tm, name, lambda season, _n=name: seen.append((_n, season)) or pd.DataFrame())
     assert run("fetch-transfers").exit_code == 0
-    assert {season for _, season in seen} == {"2026-2027"} and len(seen) == 3
+    assert {season for _, season in seen} == {"2027-2028"} and len(seen) == 3
+    seen.clear()
+    assert run("fetch-transfers", "--season", "2025-2026").exit_code == 0
+    assert {season for _, season in seen} == {"2025-2026"}
 
 
 def test_status_reads_the_tables_the_record_writes(run, monkeypatch, tmp_path):

@@ -133,6 +133,25 @@ class TestOffWindowStillTracksSquadChanges:
         assert asked == ["2027-2028"]
         assert "WINDOW_ONLY" in spy and "WIKI" in spy, "July is inside the summer window"
 
+    def test_wikipedia_is_still_read_when_transfermarkt_names_no_clubs(self, spy, monkeypatch):
+        """The cross-check is the second source: on the day Transfermarkt is
+        refused it was handed no clubs and read nothing. The season's clubs are
+        on file (the calendar, the match table)."""
+        import scraper.transfermarkt as tm
+        import scraper.wiki_transfers as wk
+        from scripts.utils import match_timing
+
+        handed: list = []
+        monkeypatch.setattr(tm, "current_league_teams", lambda s, l: None)
+        monkeypatch.setattr(match_timing, "clubs_of_season", lambda season=None, league="serie_a": {"Inter", "Milan"})
+        monkeypatch.setattr(
+            wk,
+            "scrape_wiki_transfers",
+            lambda season, clubs=None: handed.append((season, clubs)) or __import__("pandas").DataFrame(),
+        )
+        assert self._run(monkeypatch, date(2026, 7, 1)) == 0
+        assert handed == [("2026-2027", {"Inter", "Milan"})]
+
     def test_a_run_with_no_season_stays_on_the_season_being_played_in_winter(self, spy, monkeypatch):
         import scraper.transfermarkt as tm
 

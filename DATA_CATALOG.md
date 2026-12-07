@@ -344,13 +344,17 @@ block (`es_*`, step 38) is the player/team step for the record that exists.
 - **Read by:** the `market_data` and `transfer_impact` steps (squad value, post-window squad changes,
   `*_net_squad_delta`), the player page's Transfermarkt join (`scripts/analysis/player_history.py`: a value is the
   player's own or nobody's) and the squads pages.
-- A club's name is the record's; the site's club ids are a hand-kept table (`SERIE_A_TEAMS_TM`).
+- A club's name is the record's; the site's club ids are ONE hand-kept table
+  (`scraper.transfermarkt.SERIE_A_TEAMS_TM`, every Serie A club since 2005-06), read by the squad, transfer and injury
+  fetches alike. A club of the season with no id is named by `health_check.check_transfermarkt_ids_on_file`.
 
 ### `data/external/injuries/injuries_{date}.parquet`
 
 - **One list per day** (Transfermarkt), taken by the first pipeline run of the day
   (`scraper.injuries.get_current_injuries(auto_scrape=True)`); a list that cannot be taken is asked for again after
   `SCRAPE_RETRY_HOURS` (6). The archive starts 2026-12-04.
+- **Which clubs:** this season's, from the calendar and the match table
+  (`scripts.utils.match_timing.clubs_of_season`), that have an id in the table above.
 - **Not a feature source.** The line-up predictor leaves a listed man out of an eleven (a list at most two days
   old), and a prediction's `injury_adjustments` lists who is out; it moves no number.
 

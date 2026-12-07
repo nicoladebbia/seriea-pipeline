@@ -100,6 +100,7 @@ def test_the_health_check_names_a_club_with_a_fixture_and_no_ground(monkeypatch,
     from scripts.pipeline import health_check as hc
 
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(hc, "_season_clubs", lambda: set())
     assert hc.check_stadiums_on_file()["status"] == "OK"                 # nothing served yet
     (tmp_path / "features").mkdir()
     served = tmp_path / "features" / "upcoming_features_serie_a.parquet"
@@ -113,6 +114,49 @@ def test_the_health_check_names_a_club_with_a_fixture_and_no_ground(monkeypatch,
 
     pd.DataFrame({"elsewhere": [1]}).to_parquet(served)                  # a file it cannot read is not a pass
     assert hc.check_stadiums_on_file()["status"] == "WARNING"
+
+
+def test_a_promoted_club_is_named_from_the_day_the_calendar_lists_it(monkeypatch, tmp_path):
+    """The fixture rows look ten days ahead: a club with no ground was named
+    ten days before its first match. The season's clubs are on file from the
+    first days of August, with no fixture row built yet."""
+    from scripts.pipeline import health_check as hc
+
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(hc, "_season_clubs", lambda: {"Inter", "Milan", "Atlantide FC"})
+    named = hc.check_stadiums_on_file()
+    assert named["status"] == "WARNING" and named["clubs"] == ["Atlantide FC"]
+
+    # with fixture rows: both lists are asked, a club is named once
+    (tmp_path / "features").mkdir()
+    pd.DataFrame({"home_team": ["Atlantide FC", "Lemuria"], "away_team": ["Inter", "Milan"]}).to_parquet(
+        tmp_path / "features" / "upcoming_features_serie_a.parquet"
+    )
+    assert hc.check_stadiums_on_file()["clubs"] == ["Atlantide FC", "Lemuria"]
+
+    monkeypatch.setattr(hc, "_season_clubs", lambda: {"Inter", "Milan"})
+    (tmp_path / "features" / "upcoming_features_serie_a.parquet").unlink()
+    assert hc.check_stadiums_on_file()["status"] == "OK"
+
+
+def test_a_club_of_the_season_with_no_transfermarkt_id_is_in_the_health_report(monkeypatch):
+    from scripts.pipeline import health_check as hc
+
+    monkeypatch.setattr(hc, "_season_clubs", lambda: {"Inter", "Milan", "Atlantide FC"})
+    named = hc.check_transfermarkt_ids_on_file()
+    assert named["status"] == "WARNING" and named["clubs"] == ["Atlantide FC"]
+    assert "SERIE_A_TEAMS_TM" in named["detail"]
+
+    monkeypatch.setattr(hc, "_season_clubs", lambda: {"Inter", "Milan"})
+    assert hc.check_transfermarkt_ids_on_file()["status"] == "OK"
+    monkeypatch.setattr(hc, "_season_clubs", lambda: set())
+    assert hc.check_transfermarkt_ids_on_file()["status"] == "OK"        # cannot tell yet: other checks own that
+
+    def unreadable():
+        raise OSError("no calendar")
+
+    monkeypatch.setattr(hc, "_season_clubs", unreadable)
+    assert hc.check_transfermarkt_ids_on_file()["status"] == "WARNING"   # a check that cannot run is not a pass
 
 
 def test_travel_fatigue_is_blank_when_the_distance_is():
