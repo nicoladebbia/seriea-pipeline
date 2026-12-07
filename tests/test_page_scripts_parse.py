@@ -29,6 +29,7 @@ NODE = shutil.which("node")
 SAMPLE_ARGS = {
     "team_name": "Inter", "player_name": "Lautaro Martínez", "match_slug": "napoli-vs-lecce",
     "date": "2026-12-05", "home_team": "Monza", "away_team": "Como",
+    "club": "Inter", "player": "Marcus Thuram",
 }
 SCRIPT = re.compile(r"<script(?P<attrs>[^>]*)>(?P<body>.*?)</script>", re.S | re.I)
 NOT_JAVASCRIPT = re.compile(r"""type\s*=\s*["'](?!text/javascript|module)[^"']+["']""", re.I)

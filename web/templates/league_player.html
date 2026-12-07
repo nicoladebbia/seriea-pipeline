@@ -1,0 +1,254 @@
+{% extends "shell.html" %}
+{#- Player: "What has he done, this season and before?"
+    Data: /api/league/player/<club>/<player> (web/league_page.py over /api/player). Never format with prettier. -#}
+{% block title %}{{ player }} · League · SerieAI{% endblock %}
+{% block head %}
+<style>
+.p-back { display: inline-flex; align-items: center; gap: 6px; margin: 28px 0 18px; font-size: 13px; font-weight: 600; color: var(--mist); }
+@media (hover: hover) and (pointer: fine) { .p-back:hover { color: var(--flood); } }
+
+/* the poster: his club's kit, his shirt number as the artwork, the season's number on it */
+.p-hero { position: relative; min-height: 520px; padding: 44px 56px 48px; display: flex; flex-direction: column; border-radius: var(--r-poster); overflow: hidden; isolation: isolate; border: 1px solid var(--chalk); }
+.p-hero::before { content: ""; position: absolute; inset: 0; z-index: -3; background: linear-gradient(125deg, var(--kit) 0%, color-mix(in srgb, var(--kit) 45%, var(--night)) 48%, var(--night) 92%); }
+.p-hero::after { content: ""; position: absolute; inset: 0; z-index: -1; background: radial-gradient(ellipse 50% 70% at 80% 0%, rgba(255, 250, 230, .14), transparent 60%), linear-gradient(180deg, transparent 45%, rgba(12, 20, 17, .75)); }
+.p-shirt { position: absolute; right: 2%; top: 50%; transform: translateY(-50%); z-index: -2; font-family: var(--display); font-weight: 900; font-size: 560px; line-height: .8;
+  color: transparent; -webkit-text-stroke: 3px rgba(236, 232, 218, .22); letter-spacing: -.02em; user-select: none; }
+.p-club { display: inline-flex; align-items: center; gap: 12px; font-weight: 700; font-size: 15px; align-self: flex-start; padding: 6px 14px 6px 6px; border-radius: var(--r-pill); background: rgba(12, 20, 17, .35); }
+@media (hover: hover) and (pointer: fine) { .p-club:hover { background: rgba(12, 20, 17, .6); } }
+.p-name { margin-top: 28px; font-family: var(--display); text-transform: uppercase; line-height: .86; text-shadow: 0 2px 30px rgba(0, 0, 0, .35); }
+.p-name small { display: block; font-weight: 700; font-size: 40px; color: var(--flood-2); }
+.p-name b { display: block; font-weight: 900; font-size: 112px; overflow-wrap: anywhere; }
+.p-meta { margin-top: 14px; font-size: 15px; color: var(--flood-2); max-width: 60ch; }
+.p-focal { margin-top: auto; padding-top: 40px; display: flex; align-items: flex-end; gap: 18px; }
+.p-focal .big { font-family: var(--display); font-weight: 900; font-size: 150px; line-height: .78; }
+.p-focal .cap { padding-bottom: 8px; font-size: 14px; color: var(--flood-2); line-height: 1.5; }
+.p-focal .cap b { display: block; font-size: 18px; color: var(--flood); }
+
+/* the season in one line of numbers */
+.p-line { display: flex; flex-wrap: wrap; gap: 0; margin-top: 16px; border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); }
+.p-line div { flex: 1 1 120px; padding: 16px 20px; border-left: 1px solid var(--chalk); }
+.p-line div:first-child { border-left: 0; }
+.p-line span { display: block; font-size: 12px; color: var(--mist); }
+.p-line b { font-family: var(--display); font-weight: 800; font-size: 34px; line-height: 1.1; }
+
+.p-sec { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 16px; margin: 64px 0 18px; }
+.p-sec h2 { font-family: var(--display); font-weight: 800; font-size: var(--fs-h2); line-height: 1; }
+.p-sec span { color: var(--mist); font-size: 14px; }
+
+/* match by match: xG as a bar, each goal a dot on it */
+.p-chart { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(52px, 1fr); gap: 6px; height: 236px; padding: 18px 18px 12px; border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk);
+  overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none; }
+.p-chart::-webkit-scrollbar { display: none; }
+.p-col { display: grid; grid-template-rows: 1fr auto; justify-items: center; gap: 8px; min-width: 52px; }
+.p-col .stack { position: relative; width: 22px; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; }
+.p-col .bar { width: 100%; border-radius: 6px 6px 2px 2px; background: color-mix(in srgb, var(--kit) 70%, var(--flood) 30%); min-height: 2px; }
+.p-col .bar.none { background: var(--chalk); }
+.p-col .gl { display: flex; flex-direction: column; gap: 3px; margin-bottom: 4px; }
+.p-col .gl i { width: 10px; height: 10px; border-radius: 50%; background: var(--flood); box-shadow: 0 0 0 2px var(--turf); }
+.p-col .gl i.a { background: transparent; border: 2px solid var(--flood-2); }
+.p-col .lbl { display: flex; flex-direction: column; align-items: center; gap: 2px; font-size: 10px; color: var(--mist); }
+.p-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 10px; font-size: 12px; color: var(--mist); }
+.p-legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; background: var(--flood); }
+.p-legend i.a { background: transparent; border: 2px solid var(--flood-2); }
+.p-legend i.x { border-radius: 2px; background: var(--kit); }
+
+.p-box { border-radius: var(--r-card); border: 1px solid var(--chalk); background: var(--turf); overflow-x: auto; }
+table.p-t { width: 100%; border-collapse: collapse; font-size: 13px; }
+.p-t th { text-align: right; font-weight: 600; font-size: 12px; color: var(--mist); padding: 14px 12px 10px; white-space: nowrap; }
+.p-t td { text-align: right; padding: 10px 12px; border-top: 1px solid var(--chalk); white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--flood-2); }
+.p-t .l { text-align: left; }
+.p-t td.opp a, .p-t td.opp span { display: inline-flex; align-items: center; gap: 10px; color: var(--flood); font-weight: 600; }
+.p-t td.res b { color: var(--flood); }
+.p-t td.sub { color: var(--mist); }
+.p-fold { margin-top: 14px; }
+.p-fold summary { cursor: pointer; font-weight: 700; font-size: 14px; padding: 10px 0; list-style: none; display: inline-flex; gap: 8px; align-items: center; }
+.p-fold summary::-webkit-details-marker { display: none; }
+.p-fold summary::before { content: "+"; width: 22px; height: 22px; border-radius: 50%; border: 1px solid var(--chalk-2); display: grid; place-items: center; }
+.p-fold[open] summary::before { content: "–"; }
+
+/* career by club */
+.p-two { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 24px; align-items: start; }
+.p-club-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 16px; padding: 16px 20px; border-top: 1px solid var(--chalk); }
+.p-club-row:first-child { border-top: 0; }
+.p-club-row .nm { font-weight: 700; color: var(--flood); }
+.p-club-row .nm small { display: block; font-weight: 500; font-size: 12px; color: var(--mist); margin-top: 2px; }
+.p-club-row .tot { text-align: right; font-size: 12px; color: var(--mist); }
+.p-club-row .tot b { display: block; font-family: var(--display); font-weight: 800; font-size: 28px; color: var(--flood); line-height: 1; }
+.p-seasons { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px; }
+.p-seasons span { font-size: 12px; padding: 4px 10px; border-radius: var(--r-pill); border: 1px solid var(--chalk); color: var(--flood-2); font-variant-numeric: tabular-nums; }
+.p-tm { padding: 20px; }
+.p-tm .v { font-family: var(--display); font-weight: 900; font-size: 64px; line-height: .9; }
+.p-tm p { font-size: 13px; color: var(--flood-2); line-height: 1.6; margin-top: 8px; }
+.p-vals { display: flex; align-items: flex-end; gap: 10px; height: 110px; margin-top: 18px; }
+.p-vals div { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; height: 100%; justify-content: flex-end; font-size: 10px; color: var(--mist); }
+.p-vals i { width: 100%; max-width: 36px; border-radius: 6px 6px 2px 2px; background: color-mix(in srgb, var(--flood) 22%, var(--turf)); }
+.p-vals div:last-child i { background: var(--flood-2); }
+.p-note { margin-top: 10px; font-size: 12px; color: var(--mist); line-height: 1.6; }
+.p-skel-hero { height: 520px; border-radius: var(--r-poster); }
+
+@media (max-width: 1100px) { .p-two { grid-template-columns: 1fr; } .p-shirt { font-size: 420px; } }
+@media (max-width: 760px) {
+  .p-back { margin: 18px 0 12px; }
+  .p-hero { min-height: 520px; padding: 22px 20px 24px; border-radius: 24px; }
+  .p-shirt { font-size: 300px; right: -4%; top: 34%; -webkit-text-stroke-width: 2px; }
+  .p-name small { font-size: 28px; }
+  .p-name b { font-size: 60px; }
+  .p-meta { font-size: 13px; }
+  .p-focal .big { font-size: 110px; }
+  .p-line div { flex-basis: 33%; padding: 12px 14px; border-top: 1px solid var(--chalk); }
+  .p-line div:nth-child(3n + 1) { border-left: 0; }
+  .p-line b { font-size: 26px; }
+  .p-sec { margin-top: 44px; }
+  .p-sec h2 { font-size: 28px; }
+  .p-t .wide { display: none; }
+  .p-chart { grid-auto-columns: 52px; }
+}
+</style>
+{% endblock %}
+
+{% block content %}
+<div id="player">
+  <a class="p-back" id="p-back" href="/league/{{ club|urlencode }}">{{ '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>'|safe }}{{ club }}</a>
+  <div id="p-hero"><div class="n-skel p-skel-hero"></div></div>
+  <div id="p-body"></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+N.shell();
+const PCLUB = {{ club|tojson }}, PNAME = {{ player|tojson }};
+
+function art(d, club) { return (d.art || {})[club] || {}; }
+function shortSeason(s) { return String(s || '').replace(/^(\d{4})-\d{2}(\d{2})$/, '$1-$2'); }
+function eur(x) { return N.has(x) ? (x >= 1e6 ? `€${(x / 1e6).toFixed(1).replace(/\.0$/, '')}m` : `€${Math.round(x / 1e3)}k`) : ''; }
+function v(x, d = 0) { return N.has(x) ? (d ? Number(x).toFixed(d) : x) : ''; }
+
+function focal(d) {
+  const p = d.player || {}, s = d.season_stats || {};
+  if (!N.has(s.matches)) return '';
+  if (p.is_gk) {
+    return N.has(s.clean_sheets) ? `<div class="p-focal"><span class="big num">${s.clean_sheets}</span><p class="cap"><b>clean sheets this season</b>${v(s.saves)} saves, ${v(s.goals_conceded)} conceded in ${s.matches} matches</p></div>` : '';
+  }
+  return `<div class="p-focal"><span class="big num">${v(s.goals)}</span><p class="cap"><b>league goal${s.goals === 1 ? '' : 's'} this season</b>${N.has(s.xg) ? `from ${s.xg.toFixed(1)} xG, ` : ''}${s.matches} matches, ${v(s.minutes)} minutes</p></div>`;
+}
+function heroHtml(d) {
+  const p = d.player || {};
+  const a = art(d, p.team);
+  const parts = String(p.name || PNAME).split(' ');
+  const last = parts.length > 1 ? parts.pop() : parts[0];
+  const first = parts.length && parts[0] !== last ? parts.join(' ') : '';
+  const meta = [p.position, N.has(p.age) ? `${p.age} years old` : '', p.nationality, N.has(p.height) ? `${p.height} cm` : ''].filter(Boolean).join(', ');
+  return `<section class="p-hero" style="--kit:${N.kit(a.color)}" aria-label="${N.esc(p.name || PNAME)}">
+    ${N.has(p.number) ? `<span class="p-shirt num" aria-hidden="true">${N.esc(p.number)}</span>` : ''}
+    <a class="p-club" href="${N.url.club(p.team)}">${N.plate({name: p.team, crest: a.crest}, 40)}${N.esc(p.team)}</a>
+    <h1 class="p-name">${first ? `<small>${N.esc(first)}</small>` : ''}<b>${N.esc(last)}</b></h1>
+    <p class="p-meta">${N.esc(meta)}${N.has(p.number) ? `. Shirt ${N.esc(p.number)}` : ''}</p>
+    ${focal(d)}
+  </section>`;
+}
+function lineHtml(d) {
+  const p = d.player || {}, s = d.season_stats || {};
+  if (!N.has(s.matches)) return '';
+  const items = p.is_gk
+    ? [['Matches', s.matches], ['Starts', s.starts], ['Minutes', s.minutes], ['Saves per 90', v(s.saves_per_90, 1)], ['Conceded per 90', v(s.goals_conceded_per_90, 1)], ['Yellow cards', s.yellow_cards]]
+    : [['Matches', s.matches], ['Starts', s.starts], ['Minutes', s.minutes], ['Assists', s.assists], ['xA', v(s.xa, 1)], ['Shots per 90', v(s.shots_per_90, 1)]];
+  return `<div class="p-line">${items.map(([k, x]) => `<div><span>${k}</span><b class="num">${N.has(x) ? N.esc(x) : ''}</b></div>`).join('')}</div>`;
+}
+function chartHtml(d, log) {
+  const p = d.player || {};
+  if (!log.length) return '';
+  const rows = log.slice().reverse();
+  const key = p.is_gk ? 'saves' : 'xg';
+  const max = Math.max(0.5, ...rows.map(m => Number(m[key]) || 0));
+  const kit = N.kit(art(d, p.team).color);
+  const cols = rows.map(m => {
+    const x = m[key];
+    const h = N.has(x) ? Math.max(2, (x / max) * 100) : 0;
+    const dots = p.is_gk ? '' : `${'<i></i>'.repeat(m.goals || 0)}${'<i class="a"></i>'.repeat(m.assists || 0)}`;
+    const t = Date.parse(m.date);
+    const tip = `${m.is_home ? 'v' : 'at'} ${m.opponent}, ${m.home_score}-${m.away_score}. ${v(m.minutes)} min${p.is_gk ? `, ${v(m.saves)} saves` : `, xG ${v(m.xg, 2)}, ${m.goals || 0} goals, ${m.assists || 0} assists`}`;
+    return `<div class="p-col" title="${N.esc(tip)}"><div class="stack"><span class="gl">${dots}</span><span class="bar${N.has(x) ? '' : ' none'}" style="height:${h}%"></span></div>
+      <span class="lbl">${N.plate({name: m.opponent, crest: art(d, m.opponent).crest}, 22)}<span>${Number.isNaN(t) ? '' : N.esc(N.time.day(t).replace(/^\w+ /, ''))}</span></span></div>`;
+  }).join('');
+  return `<div class="p-chart" style="--kit:${kit}" aria-hidden="true">${cols}</div>
+    <p class="sr-only">The table under "Every match this season" holds the same numbers.</p><div class="p-legend" style="--kit:${kit}"><span><i class="x"></i>${p.is_gk ? 'saves' : 'xG'} in the match</span>${p.is_gk ? '' : '<span><i></i>a goal</span><span><i class="a"></i>an assist</span>'}</div>`;
+}
+function logTable(d, log) {
+  const p = d.player || {};
+  const head = p.is_gk
+    ? '<th scope="col">Min</th><th scope="col">Saves</th><th scope="col">Conceded</th><th class="wide" scope="col">Cards</th>'
+    : '<th scope="col">Min</th><th scope="col">Goals</th><th scope="col">Assists</th><th scope="col">xG</th><th class="wide" scope="col">Shots</th><th class="wide" scope="col">On target</th>';
+  const rows = log.map(m => {
+    const t = Date.parse(m.date);
+    const opp = `${N.plate({name: m.opponent, crest: art(d, m.opponent).crest}, 24)}${N.esc(m.opponent)}`;
+    const cards = [m.yellow_cards ? `${m.yellow_cards} Y` : '', m.red_cards ? `${m.red_cards} R` : ''].filter(Boolean).join(' ');
+    const cells = p.is_gk
+      ? `<td>${v(m.minutes)}</td><td>${v(m.saves)}</td><td>${v(m.goals_conceded)}</td><td class="wide">${cards}</td>`
+      : `<td>${v(m.minutes)}</td><td>${v(m.goals)}</td><td>${v(m.assists)}</td><td>${v(m.xg, 2)}</td><td class="wide">${v(m.total_shots)}</td><td class="wide">${v(m.shots_on_target)}</td>`;
+    return `<tr><td class="l sub num">${Number.isNaN(t) ? '' : N.esc(N.time.day(t))}</td>
+      <td class="l opp">${m.slug ? `<a href="${N.url.match(m.slug)}">${opp}</a>` : `<span>${opp}</span>`}</td>
+      <td class="l sub">${m.is_home ? 'H' : 'A'}${m.is_starter ? '' : ', sub'}</td><td class="res num"><b>${v(m.home_score)}–${v(m.away_score)}</b></td>${cells}</tr>`;
+  }).join('');
+  return `<div class="p-box"><table class="p-t"><thead><tr><th class="l" scope="col">Date</th><th class="l" scope="col">Opponent</th><th class="l" scope="col"><span class="sr-only">Home or away</span></th><th scope="col">Score</th>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+function careerHtml(d) {
+  const p = d.player || {};
+  const C = d.career_history || [];
+  const clubs = C.length ? C.map(c => {
+    const a = art(d, c.team);
+    const span = c.first_season === c.last_season ? shortSeason(c.first_season) : `${shortSeason(c.first_season)} to ${shortSeason(c.last_season)}`;
+    const gs = (c.by_season || []).map(x => x.goals);
+    const goals = gs.length && gs.every(N.has) ? gs.reduce((s, x) => s + Number(x), 0) : null;
+    const seasons = (c.by_season || []).map(x => `<span>${N.esc(shortSeason(x.season))}: ${v(x.matches)} apps${p.is_gk ? '' : `, ${v(x.goals)} g`}</span>`).join('');
+    return `<div class="p-club-row">${N.plate({name: c.team, crest: a.crest}, 44)}
+      ${a.league ? `<a class="nm" href="${N.url.club(c.team)}">` : '<span class="nm">'}${N.esc(c.team)}<small>${N.esc(span)}</small>${a.league ? '</a>' : '</span>'}
+      <div class="tot"><b class="num">${v(c.total_matches)}</b>matches${p.is_gk || goals === null ? '' : `, ${goals} goals`}</div>
+      <div class="p-seasons">${seasons}</div></div>`;
+  }).join('') : '<div class="n-state">No Serie A season on file before this one.</div>';
+  const vh = (d.market_value_history || []).filter(x => N.has(x.value));
+  const vmax = Math.max(1, ...vh.map(x => x.value));
+  const arr = p.arrival;
+  const arrival = arr ? `Joined ${N.esc(arr.club || p.team)} from ${N.esc(arr.from_club || 'an unnamed club')}${arr.is_loan ? ' on loan' : arr.free ? ' on a free' : N.has(arr.fee_eur) ? ` for ${eur(arr.fee_eur)}` : ''}${arr.season ? ` in ${N.esc(shortSeason(arr.season))}` : ''}.` : '';
+  const tm = N.has(p.market_value_eur)
+    ? `<div class="p-box p-tm"><span class="muted" style="font-size:12px">Transfermarkt value${p.market_value_season ? `, ${N.esc(shortSeason(p.market_value_season))}` : ''}</span>
+        <div class="v num">${eur(p.market_value_eur)}</div>
+        <p>${arrival}${p.contract_until ? ` Contract to ${N.esc(p.contract_until.slice(0, 4))}.` : ''}</p>
+        ${vh.length > 1 ? `<div class="p-vals" aria-label="Value by season">${vh.map(x => `<div title="${N.esc(x.team)}, ${eur(x.value)}"><i style="height:${Math.max(4, x.value / vmax * 80)}px"></i>${N.esc(shortSeason(x.season).slice(2))}</div>`).join('')}</div>` : ''}</div>`
+    : `<div class="p-box p-tm"><p>${d.transfermarkt === 'unreadable' ? 'A Transfermarkt page for his club could not be read, so no value is shown.' : 'No Transfermarkt listing names him, so no value is shown.'}</p></div>`;
+  return `<div class="p-two"><div class="p-box">${clubs}</div>${tm}</div>
+    <p class="p-note">Serie A seasons from the match record (league matches only).</p>`;
+}
+function renderPlayer(d) {
+  if (d.record !== 'ok') {
+    N.patch(N.$('#p-hero'), `<div class="n-state" data-kind="error" role="alert">${d.record === 'unreadable'
+      ? '<b>The match record could not be read.</b> The page tries again every minute.'
+      : `<b>The match record holds no player called "${N.esc(PNAME)}" at ${N.esc(PCLUB)}.</b> <a href="${N.url.club(PCLUB)}">Open the ${N.esc(PCLUB)} squad</a> or search with ⌘K.`}</div>`);
+    N.patch(N.$('#p-body'), '');
+    return;
+  }
+  const p = d.player || {};
+  document.title = `${p.name} · League · SerieAI`;
+  N.patch(N.$('#p-back'), `${N.icon('left', 14)}${N.esc(p.team)}`);
+  N.$('#p-back').href = N.url.club(p.team);
+  N.patch(N.$('#p-hero'), heroHtml(d));
+  const log = (d.match_log || []).filter(m => m.season === d.current_season);
+  const older = (d.match_log || []).filter(m => m.season !== d.current_season);
+  const chart = N.$('#player .p-chart'), keep = chart ? chart.scrollLeft : null;
+  N.patch(N.$('#p-body'), `${lineHtml(d)}
+    <div class="p-sec"><h2>Match by match</h2><span>${log.length ? `${N.esc(shortSeason(d.current_season))}, ${log.length} league matches` : 'No league match this season'}</span></div>
+    ${chartHtml(d, log)}
+    ${log.length ? `<details class="p-fold"><summary>Every match this season</summary>${logTable(d, log)}</details>` : ''}
+    ${older.length ? `<details class="p-fold"><summary>The ${older.length} before that</summary>${logTable(d, older)}</details>` : ''}
+    <div class="p-sec"><h2>Career by club</h2><span>${N.has((d.career || {}).matches) ? `${d.career.matches} Serie A matches${(d.player || {}).is_gk ? '' : `, ${v(d.career.goals)} goals`}` : ''}</span></div>
+    ${careerHtml(d)}`);
+  const nc = N.$('#player .p-chart');
+  if (nc) nc.scrollLeft = keep === null ? nc.scrollWidth : keep;
+}
+N.live({
+  url: `/api/league/player/${encodeURIComponent(PCLUB)}/${encodeURIComponent(PNAME)}`,
+  render: renderPlayer,
+  onError: (e, had) => { if (!had) N.patch(N.$('#p-hero'), `<div class="n-state" data-kind="error" role="alert"><b>The player could not be loaded.</b> ${N.esc(e.message)}. The page tries again every minute.</div>`); },
+});
+</script>
+{% endblock %}

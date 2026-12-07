@@ -9316,6 +9316,9 @@ def api_player_detail(team_name, player_name):
     )
 
 
+app.register_blueprint(__import__("web.league_page", fromlist=["bp"]).bp)  # League: /league, club, player
+
+
 # ---------------------------------------------------------------------------
 # API: Notification Test
 # ---------------------------------------------------------------------------
