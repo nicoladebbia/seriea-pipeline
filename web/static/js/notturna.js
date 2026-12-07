@@ -45,8 +45,8 @@
 
   // Where things live. The next wave changes these in one place.
   N.url = {
-    // the match page is /prediction/<slug> until the next wave builds /match/<slug>
-    match: (slug) => `/prediction/${encodeURIComponent(slug)}`,
+    // one page per fixture, before, during and after (web/match_page.py)
+    match: (slug) => `/match/${encodeURIComponent(slug)}`,
     club: (name) => `/team/${encodeURIComponent(name)}`,
     player: (team, name) =>
       `/player/${encodeURIComponent(team)}/${encodeURIComponent(name)}`,
