@@ -103,12 +103,12 @@ python3 -m scripts.betting.market_promotion           # gate state from the jour
 python3 -m scripts.betting.market_promotion --null-sim   # the bar's behaviour on a zero-edge market (§3)
 ```
 
-Entry points are 16 launchd jobs, vendored as templates in `config/launchd/` and installed
+Entry points are 15 launchd jobs, vendored as templates in `config/launchd/` and installed
 into `~/Library/LaunchAgents/` by `python -m scripts.utils.install_launchd`
 (morning, evening, pre-kickoff-monitor, settlement, matchweek-retrain, health-monitor,
 telegram-bot, web-dashboard, live-loop, odds-line-movement,
-weekly-data-refresh, weekly-monitor, daily-digest, transfer-refresh, fanta-tracker,
-state-backup; `install_launchd.RETIRED_JOBS` lists the five that are gone and why) plus
+weekly-data-refresh, daily-digest, transfer-refresh, fanta-tracker,
+state-backup; `install_launchd.RETIRED_JOBS` lists the six that are gone and why) plus
 `web/app.py` on port 5001 and `cli.py`. `launchctl list | grep seriea-pipeline` shows what
 is loaded; `-` as PID means an interval job between runs, not a dead job. Morning and
 evening plists have `RunAtLoad: true`: a Mac wake or `launchctl reload` fires both at once,

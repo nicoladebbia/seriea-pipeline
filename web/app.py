@@ -8556,14 +8556,13 @@ def api_notifications_digest():
 def api_player_history(match_key):
     """Player team history for a match — who's facing their former team."""
     try:
-        from scripts.analysis.player_history import get_match_context, build_player_history, find_ex_players
+        from scripts.analysis.player_history import get_match_context
 
-        # Try confirmed lineups first
+        # The team sheets on file (ESPN, ~T-60) are the only line-ups this reads.
         context = get_match_context(match_key)
         if "error" not in context:
             return jsonify(context)
 
-        # Fallback: check predictions for team names and try Sofascore lineups
         return jsonify({"match": match_key, "home_vs_former": [], "away_vs_former": [],
                        "note": "No confirmed lineups yet — check closer to kickoff"})
     except Exception as e:

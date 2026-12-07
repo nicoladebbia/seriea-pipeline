@@ -144,6 +144,15 @@ PLACEHOLDER_PYTHON = "__PYTHON__"
 #:                       included), so the job exited 1 every Tuesday. Player xG
 #:                       in the features comes from the ESPN record's own shot
 #:                       model and never depended on it.
+#:   weekly-monitor      one alert, Monday 06:00: "the mean closing-line value of
+#:                       the last two weeks is 1.5 points under the two weeks
+#:                       before". A bet's CLV has a spread of 10.9 points and a
+#:                       fortnight holds one to four bets: with the journal's own
+#:                       values shuffled over its dates (nothing changing) the
+#:                       rule fires on 31% of pairs (measured 2026-12-06), and
+#:                       169 of the 173 closing prices it read name no source.
+#:                       The record that decides anything on CLV is the gate's
+#:                       (`market_promotion`: same-book movement, z >= 2.5).
 #: To bring one back: restore its template under config/launchd/ from git
 #: history (without the hardcoded paths), delete its name here, reinstall.
 RETIRED_JOBS: tuple[str, ...] = (
@@ -152,6 +161,7 @@ RETIRED_JOBS: tuple[str, ...] = (
     "refresh-understat",
     "scrape-epl-current",
     "sofascore-watcher",
+    "weekly-monitor",
 )
 
 #: Keys the renderer owns. A template that sets one is refused.

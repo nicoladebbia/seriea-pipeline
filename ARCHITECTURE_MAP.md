@@ -8,14 +8,15 @@
 - **321 code files** audited (~173K LOC). DATA excluded (4.4 GB, see DATA_CATALOG.md).
 - **Liveness:** 203 live (reachable from a launchd/cli entry point) · 35 one-shot scripts (kept by rule) · 31 tests · 51 flagged dead → **12 confirmed garbage** (see CLEANUP_PLAN.md).
 - **Quality:** A=147 · B=144 · C=6 · D=5 · F=19.
-- **Recount 2026-12-06:** 183 code entries and 13 test entries below; every section heading's file count is recomputed from its entries, and every non-test module on disk has one. The liveness and quality tallies above are from the June audit and were not recounted. On 2026-12-06 the entries of 59 files were removed with the files: the FBref parsers and scrapers (`parser/`, six `scraper/` modules), the old blend's backtests and analysis scripts, the shadow simulator (`models/`), a second bankroll manager nothing imported (see CLEANUP_PLAN.md section 8). Entries written in December carry their date.
+- **Recount 2026-12-06:** 178 code entries and 13 test entries below; every section heading's file count is recomputed from its entries, and every non-test module on disk has one. The liveness and quality tallies above are from the June audit and were not recounted. On 2026-12-06 the entries of 59 files were removed with the files: the FBref parsers and scrapers (`parser/`, six `scraper/` modules), the old blend's backtests and analysis scripts, the shadow simulator (`models/`), a second bankroll manager nothing imported (see CLEANUP_PLAN.md section 8). Entries written in December carry their date.
 
 ## Entry points — what actually runs the system
-16 launchd jobs, vendored as templates in `config/launchd/` and installed by
+15 launchd jobs, vendored as templates in `config/launchd/` and installed by
 `scripts/utils/install_launchd.py` (re-count with `ls config/launchd/*.plist | wc -l`, never trust this
 number) + the Flask web app + cli.py. This is the entire command/subscription surface. Retired, with
 the reason beside each name: `install_launchd.RETIRED_JOBS` (the EPL FBref scrape, the EPL Sofascore
-table watcher, the Sofascore friendlies ingest, the Understat player refresh).
+table watcher, the Sofascore friendlies ingest, the Understat player refresh, the odds edge scanner,
+the weekly CLV alert).
 
 | Trigger (launchd plist) | Invokes | Module |
 |---|---|---|
@@ -23,7 +24,6 @@ table watcher, the Sofascore friendlies ingest, the Understat player refresh).
 | pre-kickoff-monitor | `scheduler.py pre-kickoff-monitor` | `scripts/pipeline/scheduler.py` |
 | odds-line-movement | `scheduler.py line-movement` | `scripts/pipeline/scheduler.py` |
 | settlement | `scheduler.py settle` | `scripts/pipeline/scheduler.py` |
-| weekly-monitor | `scheduler.py monitor` | `scripts/pipeline/scheduler.py` |
 | daily-digest | `notify --digest` | `scripts/pipeline/notify.py` |
 | health-monitor | `monitor --quiet` | `scripts/pipeline/monitor.py` |
 | matchweek-retrain | `weekly_retrain` | `scripts/pipeline/weekly_retrain.py` |
@@ -647,9 +647,9 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 
 #### 🟢 `scripts/pipeline/scheduler.py` — grade A · keep
-- **Does:** Automated betting pipeline scheduler with match-day detection, adaptive scheduling, and retry logic. Runs pipeline at fixed times daily + match-day-adaptive times with APScheduler or simple cron.
-- **Talks to:** Imported by: scripts/data/live_monitor.py (and tests); run by launchd as `scheduler.py <stage>`. Imports: config/leagues.py (ACTIVE_LEAGUES), config/settings.py (DAILY_RUN_HOURS, DATA_DIR, PROJECT_ROOT, atomic_write_json, ...), config/team_names.py (normalize_team), scripts/analysis/clv_analysis.py (analyze_trends), scripts/betting/auto_settle.py (run), scripts/betting/bankroll_loader.py (get_effective_bankroll), scripts/betting/bet_journal.py (get_journal_stats, get_pending_bets, sweep_unverified_fills), scripts/betting/clv_capture.py (capture_clv), scripts/betting/risk_controls.py (check_risk_gates), scripts/data/fetch_upcoming_matches.py (get_upcoming_matches, save_upcoming_matches), scripts/data/matchday_updater.py (run_matchday_update), scripts/data/odds_fetcher.py (buys_prices_for, check_budget_pacing, discover_kickoffs_via_events, fetch_pick_markets, ...), scripts/fantacalcio/lineup_check.py (run_official_lineup_check, run_scorer_props_check, run_screenshot_reminder), scripts/models/train_over_under.py (train_over_under), scripts/pipeline/health_check.py (print_health_check, run_health_check), scripts/pipeline/notify.py (notify, notify_clv_degradation, notify_day_wrap, notify_fill_nudge, ...), scripts/pipeline/run_full_pipeline.py (_t30_state, run_incremental), scripts/prediction/component_ledger.py, scripts/utils/match_timing.py (_entry_kickoff, _load_sofascore_fixtures, now_local, now_utc, ...), storage/paths.py (features_path). Central orchestrator.
-- **Quality signals:** ~800 LOC with sophisticated scheduling: SCHEDULE_CONFIG dict (daily + match-day runs), get_upcoming_matches, match-day detection, pre-kickoff state tracking, log rotation, retry logic (MAX_RETRIES), launchd integration (rotate_launchd_logs). run_daemon function supports --once and daemon modes. Well-designed state management (PRE_KICKOFF_STATE_FILE).
+- **Does:** The entry points launchd runs, `scheduler.py <mode>` with one mode per job (`MODES`): `once` (the morning and the evening run, with retries), `settle` (ingest, settlement, the follow), `pre-kickoff-monitor` (the match clock: `MATCH_CLOCK_STAGES` asked every 15 minutes), `line-movement`; `status`, `health`, `refresh` and `pre-kickoff` are a person's. It holds no schedule of its own: the `daemon` mode (APScheduler, never installed), the `cron-setup` printer and their table of typed kickoff times were deleted on 2026-12-06, with the weekly CLV alert (`monitor`).
+- **Talks to:** Imported by: scripts/data/live_monitor.py, web/app.py (`MATCH_CLOCK_STAGES`, `get_kickoff_times` for the /system card) and tests; run by launchd as `scheduler.py <mode>`. Imports: config/leagues.py (ACTIVE_LEAGUES), config/settings.py (DAILY_RUN_HOURS, DATA_DIR, PROJECT_ROOT, atomic_write_json, ...), config/team_names.py (normalize_team), scripts/betting/auto_settle.py (run), scripts/betting/bankroll_loader.py (get_effective_bankroll), scripts/betting/bet_journal.py (get_journal_stats, get_pending_bets, sweep_unverified_fills), scripts/betting/clv_capture.py (capture_clv), scripts/betting/risk_controls.py (check_risk_gates), scripts/data/fetch_upcoming_matches.py (get_upcoming_matches, save_upcoming_matches), scripts/data/matchday_updater.py (run_matchday_update), scripts/data/odds_fetcher.py (buys_prices_for, check_budget_pacing, discover_kickoffs_via_events, fetch_pick_markets, ...), scripts/fantacalcio/lineup_check.py (run_official_lineup_check, run_scorer_props_check, run_screenshot_reminder), scripts/models/train_over_under.py (train_over_under), scripts/pipeline/health_check.py (print_health_check, run_health_check), scripts/pipeline/notify.py (notify, notify_day_wrap, notify_fill_nudge, ...), scripts/pipeline/run_full_pipeline.py (_t30_state, run_incremental), scripts/prediction/component_ledger.py, scripts/utils/match_timing.py (_entry_kickoff, _load_sofascore_fixtures, now_local, now_utc, ...), storage/paths.py (features_path). Central orchestrator.
+- **Quality signals:** ~2,000 lines: match-day detection, the match clock's stage table and its state file (`PRE_KICKOFF_STATE_FILE`), log rotation (`rotate_launchd_logs`), retries (`MAX_RETRIES`), the post-settlement risk check. `tests/test_launchd_plists_vendored.py` holds every job's mode to `MODES`; `tests/test_odds_plan.py` runs the match clock at a frozen time.
 
 #### 🟢 `scripts/pipeline/telegram_bot.py` — grade A · keep
 - **Does:** Two-way Telegram chat bot: uses Claude API with tool-use to provide interactive betting coach with commands (/bets, /picks, /bankroll, /live, /help) and photo-based player analysis.
@@ -787,7 +787,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** imports: config/settings.py. Imported by: scripts/prediction/ensemble_prediction_engine.py, scripts/prediction/generate_epl_supplementary.py, tests/test_edge_cases.py, tests/test_feature_impact.py
 - **Quality signals:** 100+ lines with STADIUM_COORDS hardcoded for 50+ teams (Serie A + EPL). 4 public functions: get_weather_forecast, classify_weather, get_weather_impact, fetch_all_match_weather. Open-Meteo API call with fallback to historical patterns. Weather impact quantified (rain +0.20 goals, wind -0.22 goals, rain +3.2% home win, cold +5% cards). Type hints present. Missing: validation of Open-Meteo API reliability, caching strategy.
 
-### `scripts/betting/` — 19 files
+### `scripts/betting/` — 16 files
 
 #### 🟢 `scripts/betting/__init__.py` — grade A · keep
 - **Does:** Package marker with module docstring documenting betting systems, staking, market analysis, and bet journals.
@@ -872,17 +872,12 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Imports: scripts/betting/__init__.py (via ledger); Imported by: none
 - **Quality signals:** 50 LOC; clean CLI interface with --quiet/--json flags; runs ledger.verify_invariants() and formats output; intentionally not imported (run as: python -m scripts.betting.verify_invariants); production utility for ledger repair
 
-### `scripts/analysis/` — 5 files
+### `scripts/analysis/` — 4 files
 
 #### 🟢 `scripts/analysis/__init__.py` — grade A · keep
 - **Does:** Module marker with module-level documentation string for analysis package.
 - **Talks to:** none
 - **Quality signals:** Simple init file with docstring; zero complexity; serves as documentation for package purpose (backtesting, diagnostics, performance reporting, data audits)
-
-#### 🟢 `scripts/analysis/clv_analysis.py` — grade A · keep
-- **Does:** Analyzes Closing Line Value (CLV) to determine which bet types beat the closing line, linking CLV data with actual P&L to identify sustained edges vs luck/unluck.
-- **Talks to:** imported_by: scripts/pipeline/scheduler.py; imports: none (uses DATA_DIR/BETTING_DIR constants defined inline)
-- **Quality signals:** Well-designed analysis: load_clv_with_pnl reads bet_journal.json (each bet carries its own closing price), analyze_by_market computes per-market CLV + P&L, analyze_trends detects time-based patterns, analyze_by_edge_bucket and analyze_by_selection provide segmented views. Comprehensive output with generate_full_report and print_report. Used by scheduler. Pure function structure, no external dependencies beyond json/logging
 
 #### 🟢 `scripts/analysis/feedback_analyzer.py` — grade B · keep
 - **Does:** The prediction archive and its grader. `archive_predictions()` (called by the prediction engine right after it writes `predictions.json`) keeps, per match, the forecast it was served with at kickoff: a row is replaced by every forecast made before the kickoff, by the file's own `generated_at`, and by none made after (first-write-wins until 2026-12-05, which graded the forecast of up to two weeks before); a fixture whose date moved keeps one row. `match_predictions_to_results(league="serie_a")` joins every entry of `data/upcoming/predictions_archive.json` to the played rows of `data/parsed/matches.parquet` on date plus normalised team names, with a plus or minus three day fallback for moved kickoffs, and grades HOME/DRAW/AWAY from the score. `read_grading_table` reads only the date, team, score and league columns (never `result`) and raises `GradingUnavailable` when the table is missing, unreadable or lacks one of them, so "cannot grade" is never reported as "nothing played". Also `brier_score`, `compute_overall_metrics`, `compute_method_brier_scores`, `compute_factor_effectiveness`, `compute_xg_accuracy`, `compute_factor_count_accuracy`, and `run_feedback_analysis`, which writes `data/feedback/analysis.json`.
@@ -919,7 +914,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Talks to:** Reads: data/models/universal/catboost_no_odds_metadata.json. No imports. Simple standalone utility.
 - **Quality signals:** 86 LOC, minimal and focused. No dependencies. Clear documentation of metrics. Graceful error handling (metadata missing). Enforces contract that metadata is source of truth vs. markdown docs.
 
-### `scripts/utils/` — 11 files
+### `scripts/utils/` — 10 files
 
 #### ⚫ `scripts/utils/__init__.py` — grade A · keep
 - **Does:** Empty package marker for the scripts.utils module.

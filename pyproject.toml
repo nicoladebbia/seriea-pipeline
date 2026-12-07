@@ -75,9 +75,6 @@ ai = ["anthropic"]
 # imported inside the functions that need it. Not in the reference venv: the bound is the
 # previous declaration, untested here.
 scraping = ["sofascore-wrapper>=1.1"]
-# `scripts/pipeline/scheduler.py` daemon mode only (launchd uses the one-shot modes).
-# The code uses the 3.x API (BlockingScheduler / CronTrigger).
-daemon = ["apscheduler>=3.10,<4"]
 dev = [
     "seriea-pipeline[web]",     # the dashboard as it runs in production (14 test files import web.app)
     "pytest>=9.2",
@@ -235,13 +232,6 @@ disable_error_code = ["annotation-unchecked"]
 module = ["sklearn.*", "catboost.*", "pyarrow.*"]
 ignore_missing_imports = true
 
-# Optional extras (daemon). Never followed, installed or not, so `mypy .` gives the same
-# answer on a dev machine and on a production one.
-[[tool.mypy.overrides]]
-module = ["apscheduler.*"]
-ignore_missing_imports = true
-follow_imports = "skip"
-
 # STRICT. (`strict = true` is global-only in mypy, hence the flag list.)
 [[tool.mypy.overrides]]
 module = [
@@ -325,7 +315,6 @@ module = [
     "scraper.weather",
     "scraper.wiki_transfers",
     # scripts: 121 modules, 1493 errors
-    "scripts.analysis.clv_analysis",
     "scripts.analysis.feedback_analyzer",
     "scripts.analysis.player_history",
     "scripts.analysis.roster_reconciliation",

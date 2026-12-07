@@ -212,7 +212,6 @@ DESCRIPTIONS: dict[str, str] = {
     "external/transfermarkt/squad_snapshot_{season}.json": "The squads as last seen, the basis `transfer_change_detector` diffs a new listing against.",
     # --- betting: derived or operational
     "betting/drift_alerts.json": "Calibration-drift alerts `auto_settle` writes and the health check reads.",
-    "betting/clv_analysis_report.json": "Output of the hand-run `scripts/analysis/clv_analysis.py`.",
     # --- models: the rest
     "models/deployment_state.json": "Which leagues may bet (`_league_betting_enabled`); Serie A is always on.",
     "models/goal_process/rare_events.json": "Base rates of rare events (own goal, red card, penalty, VAR) and the measured-dead conditioning.",

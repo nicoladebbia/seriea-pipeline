@@ -556,7 +556,6 @@ _CARD_BUILDERS = [
     ("loss_streak", lambda mp, tp: N.notify_loss_streak(
         4, 120.0, [{"match": _NASTY, "selection": "Over 1.5 <x>", "odds": 1.9,
                     "stake": 10.0, "clv": -1.2}])),
-    ("clv_degradation", lambda mp, tp: N.notify_clv_degradation(0.5, 4.0, "2 weeks", [_NASTY])),
     ("matchweek_summary", _build_matchweek_summary),
     ("health_state_change", _build_health_state_change),
 ]

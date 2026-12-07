@@ -272,7 +272,6 @@ def test_the_timing_constants_are_the_schedulers_and_launchds_own():
         calendar = (job or {}).get("StartCalendarInterval")
         if isinstance(calendar, dict) and "Hour" in calendar:
             assert calendar["Hour"] == hour, f"{slot} plist runs at {calendar['Hour']}, settings say {hour}"
-    assert [run["hour"] for run in sched.SCHEDULE_CONFIG["daily_runs"]] == list(settings.DAILY_RUN_HOURS.values())
     assert settings.daily_run_slot(settings.DAILY_RUN_HOURS["morning"]) == "morning"
     assert settings.daily_run_slot(settings.DAILY_RUN_HOURS["evening"]) == "evening"
     # a wake-time RunAtLoad just after midnight is a morning run; a late-afternoon one is not

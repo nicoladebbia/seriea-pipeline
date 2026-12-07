@@ -64,7 +64,19 @@ def _py_files():
 
 def test_the_guard_reads_the_modules_it_was_written_for():
     scanned = {str(rel) for rel, _ in _py_files()}
-    assert len(scanned) >= 180, len(scanned)
+    # Every module of every code folder, found by a second walk that knows
+    # nothing of the skip lists (the skip lists are where the hole was). Not a
+    # count: a typed floor of 180 failed the day a module was deleted and
+    # would have passed with a whole folder unread while the tree was larger.
+    code_folders = [d for d in ROOT.iterdir() if d.is_dir() and (d / "__init__.py").exists() and d.name != "tests"]
+    assert {d.name for d in code_folders} >= {"config", "features", "ml", "scraper", "scripts", "web"}
+    on_disk = {
+        str(path.relative_to(ROOT))
+        for folder in code_folders
+        for path in folder.rglob("*.py")
+        if "__pycache__" not in path.parts
+    }
+    assert not on_disk - scanned, f"not read by the season guard: {sorted(on_disk - scanned)[:10]}"
     for module in (
         "scripts/data/refresh_transfers.py",
         "scripts/data/rumor_history.py",

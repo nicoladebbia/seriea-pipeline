@@ -2719,56 +2719,6 @@ def notify_loss_streak(streak_count: int, total_loss: float = 0,
     )
 
 
-def notify_clv_degradation(current_clv: float, previous_clv: float,
-                           period: str = "2 weeks",
-                           markets_at_risk: list = None) -> dict:
-    """Alert when CLV edge is declining — early warning for model staleness.
-
-    Fires when rolling CLV drops significantly between periods.
-    """
-    drop = previous_clv - current_clv
-    if drop < 1.5:  # Less than 1.5pp drop — not worth alerting
-        return {}
-
-    if current_clv < 1.0:
-        severity = "critical"
-        coaching = ("CLV near zero — the model's edge over closing lines is almost gone. "
-                    "Consider pausing high-stakes bets until next retrain.")
-    elif drop > 3.0:
-        severity = "warning"
-        coaching = (f"CLV dropped {drop:.1f}pp in {period}. Edge is narrowing. "
-                    "Market may be adapting. Monitor closely.")
-    else:
-        severity = "info"
-        coaching = f"CLV eased {drop:.1f}pp. Normal fluctuation if within {period}."
-
-    mac_msg = (f"CLV Alert: {current_clv:+.1f}% (was {previous_clv:+.1f}%) | "
-               f"Drop: {drop:.1f}pp | {coaching[:60]}")
-
-    tg = TgMsg()
-    tg.title("CLV Edge Degradation", emoji="\U0001f4c9")
-    tg.blank()
-    tg.raw(f"Current: <b>{current_clv:+.2f}%</b> (was {previous_clv:+.2f}%)")
-    tg.raw(f"Drop: <b>{drop:.1f}pp</b> over {_html_escape(period)}")
-    tg.blank()
-    tg.italic(coaching)
-
-    if markets_at_risk:
-        tg.blank()
-        tg.bold("Markets losing edge:")
-        for m in markets_at_risk[:5]:
-            tg.raw(f"  \u26a0\ufe0f {_html_escape(m)}")
-
-    return notify(
-        message=mac_msg,
-        title=f"CLV Drop: {drop:.1f}pp",
-        level="warning" if severity == "warning" else "info",
-        category="alert",
-        tg_html=tg.build(),
-        priority=PRIORITY_URGENT if severity == "critical" else PRIORITY_NORMAL,
-    )
-
-
 def notify_matchweek_summary(matchweek: int = 0) -> dict:
     """End-of-matchweek summary — all bets placed, results, P&L.
 
@@ -2958,14 +2908,10 @@ _SCHEDULER_BADGE = {
     "morning":              ("☀️", "Morning Pipeline"),
     "evening":              ("\U0001f30c", "Evening Pipeline"),
     "settlement":           ("\U0001f9fe", "Settlement Run"),
-    "odds-refresh":         ("\U0001f4b1", "Odds Refresh"),
     "health-monitor":       ("\U0001fa7a", "Health Monitor"),
     "pre-kickoff-monitor":  ("⏰", "Pre-Kickoff Watch"),
     "weekly-data-refresh":  ("\U0001f4e6", "Weekly Data Refresh"),
-    "weekly-monitor":       ("\U0001f9ea", "Weekly Monitor"),
     "matchweek-retrain":    ("\U0001f501", "Matchweek Retrain"),
-    "sunday-retrain":       ("\U0001f501", "Sunday Retrain"),
-    "monthly-retrain":      ("\U0001f3af", "Monthly Retrain"),
     "daily-digest":         ("\U0001f4ca", "Daily Digest"),
 }
 

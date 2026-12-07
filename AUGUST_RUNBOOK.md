@@ -817,6 +817,11 @@ After the first 2-3 matchweeks:
 
 ## 7. Prop forward sample (the only path to un-gating Player_Props)
 
+_Superseded 2026-12-06: `player_prop_odds.py`, `prop_tracker.py` and the `settle_props` step are deleted (their
+ledger: 88 settled, 18% hit where the model said 36%, ROI -55%). A player prop is a row of the pick engine
+(`scripts/betting/picks.py`), paper at EUR 10 until its market's settled record clears `PROMOTION_BAR`;
+there is no `betting_rules.json` switch. The three points below describe the scanner that is gone._
+
 - Prop settlement now runs on the match clock automatically (scheduler
   settlement_check → settle_props), and per-event prop odds fetch costs
   6 cr/event — confirm `player_prop_odds.py` is on its schedule.

@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""
-Module: scripts/scheduler.py
-Purpose: Automated betting pipeline scheduler with match-day detection, adaptive scheduling, and retry logic
-Inputs:  data/upcoming/predictions.json (for match-day detection), SCHEDULE_CONFIG (cron-like timing rules)
-Outputs: Triggers pipeline runs via subprocess, logs to logs/scheduler.log, optional Slack/email notifications
-Called by: systemd/cron (daemon mode), manual CLI invocation (once mode)
-Depends on: config.settings (DATA_DIR, PROJECT_ROOT)
+"""The entry points launchd runs: `scheduler.py <mode>`, one mode per job.
+
+launchd is the one schedule (config/launchd/, scripts/utils/install_launchd.py):
+this module decides nothing by the clock except what the match clock holds
+(MATCH_CLOCK_STAGES, asked every 15 minutes by the pre-kickoff monitor). Until
+2026-12-06 it also carried a schedule of its own: a `daemon` mode (APScheduler,
+a package the project does not install) and a `cron-setup` printer, both built
+on a table of "typical" kickoff times (12:30, 15:00, 18:00, 20:45) with a
+commit one hour before each and one settlement at 23:30. Nothing ran either;
+started by hand, the daemon would have run every job a second time beside
+launchd, and journaled bets at T-60 of a kickoff nobody had read.
+
+Inputs:  the fixture calendar and predictions (match-day detection), pipeline_state.json
+Outputs: pipeline runs (subprocess), logs/scheduler.log, Telegram cards
 """
 
 import argparse
 import json
 import logging
 import os
-import signal
 import subprocess
 import sys
 from datetime import UTC, datetime, timezone
@@ -34,14 +40,6 @@ from config.settings import (
     in_test_process,
 )
 
-# Try to import APScheduler (optional)
-try:
-    from apscheduler.schedulers.blocking import BlockingScheduler
-    from apscheduler.triggers.cron import CronTrigger
-    HAS_APSCHEDULER = True
-except ImportError:
-    HAS_APSCHEDULER = False
-
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
@@ -56,44 +54,6 @@ from scripts.utils.match_timing import _entry_kickoff, _load_sofascore_fixtures
 #: every tick. Both callers window far tighter than this (72h and
 #: MATCH_CLOCK_LOOKAHEAD_HOURS), so 14 days is slack, not a constraint.
 SOFA_FIXTURE_HORIZON_DAYS = 14
-
-# Schedule configuration (24h format, Italian timezone for Serie A)
-SCHEDULE_CONFIG = {
-    # Daily runs (regardless of match day)
-    "daily_runs": [
-        {"hour": DAILY_RUN_HOURS["morning"], "minute": 0, "description": "Morning data refresh"},
-        {"hour": DAILY_RUN_HOURS["evening"], "minute": 0, "description": "Evening odds update"},
-    ],
-
-    # Additional runs on match days (when matches are scheduled)
-    "match_day_runs": [
-        {"hours_before_match": 3, "description": "Pre-match analysis"},
-        {"hours_before_match": 1, "description": "Final pre-match update"},
-    ],
-
-    # Typical match times by league (for match day detection fallback)
-    # Times in local timezone: Italy (CET/CEST) for Serie A, UK (GMT/BST) for EPL
-    "typical_match_times": [
-        # Serie A
-        {"hour": 12, "minute": 30},  # Early kickoff
-        {"hour": 15, "minute": 0},   # Afternoon
-        {"hour": 18, "minute": 0},   # Early evening
-        {"hour": 20, "minute": 45},  # Prime time
-    ],
-
-    # EPL-specific typical kickoff times (GMT — Saturday + some midweek)
-    "epl_match_times": [
-        {"hour": 12, "minute": 30},  # Early kickoff (BT Sport)
-        {"hour": 15, "minute": 0},   # 3pm blackout traditional slots
-        {"hour": 17, "minute": 30},  # Late afternoon (Sky)
-        {"hour": 20, "minute": 0},   # Evening (midweek / Monday night)
-    ],
-
-    # Post-match settlement (runs after last match of the day finishes)
-    "settlement_runs": [
-        {"hour": 23, "minute": 30, "description": "Post-match auto-settlement"},
-    ],
-}
 
 # Retry configuration
 MAX_RETRIES = 3
@@ -214,44 +174,6 @@ def get_today_matches(leagues: List[str] = None) -> List[Dict]:
     today_str = now_local().strftime("%Y-%m-%d")
     matches = get_upcoming_matches(leagues)
     return [m for m in matches if m.get("date", "") == today_str]
-
-
-def get_next_match_time() -> datetime | None:
-    """Get the time of the next match (if today).
-
-    Checks both Serie A and EPL typical match times from schedule config.
-    """
-    today_matches = get_today_matches()
-    if not today_matches:
-        return None
-
-    now = now_utc()
-
-    # Collect all typical match times (Serie A + EPL)
-    all_match_times = list(SCHEDULE_CONFIG["typical_match_times"])
-    all_match_times.extend(SCHEDULE_CONFIG.get("epl_match_times", []))
-
-    # Deduplicate and sort by time
-    seen = set()
-    unique_times = []
-    for mt in all_match_times:
-        key = (mt["hour"], mt["minute"])
-        if key not in seen:
-            seen.add(key)
-            unique_times.append(mt)
-    unique_times.sort(key=lambda t: (t["hour"], t["minute"]))
-
-    # Find next upcoming match time
-    for match_time in unique_times:
-        match_dt = now.replace(
-            hour=match_time["hour"],
-            minute=match_time["minute"],
-            second=0
-        )
-        if match_dt > now:
-            return match_dt
-
-    return None
 
 
 def _utc_now() -> datetime:
@@ -1947,161 +1869,9 @@ def run_settle() -> bool:
 # WEEKLY MONITORING + MODEL RETRAINING
 # =============================================================================
 
-def run_weekly_monitoring() -> bool:
-    """Weekly CLV trend check.
-
-    Runs Monday 06:00 via the weekly-monitor plist. The former drift /
-    calibration / retrain cycle (monitoring/ package) was removed 2026-09-04:
-    its retrainer was a placeholder that trained nothing and its validator
-    scored random predictions. Real retraining is scripts/pipeline/weekly_retrain.py.
-    """
-    import time as _t
-    log.info("=" * 60)
-    log.info("WEEKLY CLV TREND CHECK")
-    log.info("=" * 60)
-
-    t0 = _t.time()
-    details: dict = {}
-    status = "ok"
-    error_msg = None
-
-    try:
-        from scripts.analysis.clv_analysis import analyze_trends
-        trends = analyze_trends(window_weeks=2)
-        if trends.get("periods") and len(trends["periods"]) >= 2:
-            latest_clv = trends["periods"][-1]["avg_clv"]
-            prev_clv = trends["periods"][-2]["avg_clv"]
-            details["CLV (latest)"] = f"{latest_clv:.2f}%"
-            if prev_clv - latest_clv > 1.5:
-                from scripts.pipeline.notify import notify_clv_degradation
-                notify_clv_degradation(latest_clv, prev_clv, period="2 weeks")
-                log.warning("CLV degradation: %.2f%% -> %.2f%%", prev_clv, latest_clv)
-                status = "warn"
-        else:
-            details["CLV"] = "not enough settled periods"
-
-        success = True
-
-    except Exception as e:
-        log.error("Weekly monitoring failed: %s", e)
-        status = "fail"
-        error_msg = str(e)
-        success = False
-
-    elapsed = _t.time() - t0
-    try:
-        from scripts.pipeline.notify import notify_scheduler_run
-        notify_scheduler_run(
-            name="weekly-monitor",
-            status=status,
-            duration_sec=elapsed,
-            details=details,
-            error=error_msg,
-        )
-    except Exception as e:
-        log.debug("Notify failed: %s", e)
-
-    return success
-
-
 # =============================================================================
 # SCHEDULER MODES
 # =============================================================================
-
-def run_daemon(bankroll: float = 0, leagues: list = None):
-    """Run as daemon with APScheduler.
-
-    Args:
-        bankroll: Bankroll amount.
-        leagues: Active leagues to run. Defaults to ACTIVE_LEAGUES.
-    """
-    if leagues is None:
-        leagues = ACTIVE_LEAGUES
-
-    if not HAS_APSCHEDULER:
-        log.error("APScheduler not installed. Run: pip install apscheduler")
-        sys.exit(1)
-
-    scheduler = BlockingScheduler()
-
-    # Add daily runs (full pipeline for all active leagues)
-    for run in SCHEDULE_CONFIG["daily_runs"]:
-        scheduler.add_job(
-            lambda: run_pipeline(bankroll, leagues=leagues),
-            CronTrigger(hour=run["hour"], minute=run["minute"]),
-            id=f"daily_{run['hour']}_{run['minute']}",
-            name=run["description"]
-        )
-        log.info(f"Scheduled: {run['description']} at {run['hour']:02d}:{run['minute']:02d}")
-
-    # Add pre-kickoff runs for typical Serie A match times.
-    # Runs 1h before each typical kickoff to fetch confirmed lineups.
-    # Skips automatically on non-match days.
-    for mt in SCHEDULE_CONFIG["typical_match_times"]:
-        pre_h = mt["hour"] - 1
-        pre_m = mt["minute"]
-        if pre_h < 0:
-            pre_h = 23
-        scheduler.add_job(
-            lambda: run_pre_kickoff(bankroll),
-            CronTrigger(hour=pre_h, minute=pre_m),
-            id=f"pre_kickoff_{mt['hour']}_{mt['minute']}",
-            name=f"Pre-kickoff for {mt['hour']:02d}:{mt['minute']:02d} matches"
-        )
-        log.info(f"Scheduled: Pre-kickoff at {pre_h:02d}:{pre_m:02d} "
-                 f"(for {mt['hour']:02d}:{mt['minute']:02d} kickoff)")
-
-    # Add EPL pre-kickoff runs (if premier_league is active)
-    if "premier_league" in leagues:
-        for mt in SCHEDULE_CONFIG.get("epl_match_times", []):
-            pre_h = mt["hour"] - 1
-            pre_m = mt["minute"]
-            if pre_h < 0:
-                pre_h = 23
-            job_id = f"epl_pre_kickoff_{mt['hour']}_{mt['minute']}"
-            # Avoid duplicate job IDs if Serie A and EPL share a time slot
-            if scheduler.get_job(job_id) is None:
-                scheduler.add_job(
-                    lambda: run_pre_kickoff(bankroll),
-                    CronTrigger(hour=pre_h, minute=pre_m),
-                    id=job_id,
-                    name=f"EPL Pre-kickoff for {mt['hour']:02d}:{mt['minute']:02d} matches"
-                )
-                log.info(f"Scheduled: EPL Pre-kickoff at {pre_h:02d}:{pre_m:02d} "
-                         f"(for {mt['hour']:02d}:{mt['minute']:02d} kickoff)")
-
-    # Add post-match settlement runs
-    for run in SCHEDULE_CONFIG.get("settlement_runs", []):
-        scheduler.add_job(
-            run_settle,
-            CronTrigger(hour=run["hour"], minute=run["minute"]),
-            id=f"settle_{run['hour']}_{run['minute']}",
-            name=run["description"]
-        )
-        log.info(f"Scheduled: {run['description']} at {run['hour']:02d}:{run['minute']:02d}")
-
-    # Graceful shutdown
-    def shutdown(signum, frame):
-        log.info("Shutting down scheduler...")
-        scheduler.shutdown()
-        sys.exit(0)
-
-    signal.signal(signal.SIGINT, shutdown)
-    signal.signal(signal.SIGTERM, shutdown)
-
-    log.info("=" * 60)
-    log.info("SCHEDULER STARTED")
-    log.info("=" * 60)
-    log.info(f"Bankroll: ${bankroll}")
-    log.info(f"Active leagues: {', '.join(leagues)}")
-    log.info(f"Match day: {'Yes' if is_match_day(leagues=leagues) else 'No'}")
-    log.info("Press Ctrl+C to stop")
-
-    try:
-        scheduler.start()
-    except (KeyboardInterrupt, SystemExit):
-        log.info("Scheduler stopped")
-
 
 def run_once(bankroll: float = 0, quick: bool = False, leagues: list = None):
     """Single pipeline run — morning or evening.
@@ -2145,67 +1915,6 @@ def run_once(bankroll: float = 0, quick: bool = False, leagues: list = None):
     sys.exit(0 if success else 1)
 
 
-def show_cron_setup(bankroll: float = 100.0):
-    """Print cron entries for manual cron setup."""
-    script_path = Path(__file__).resolve()
-    pipeline_path = PROJECT_ROOT / "scripts" / "pipeline" / "run_full_pipeline.py"
-    python_path = sys.executable
-    log_path = PROJECT_ROOT / "logs" / "cron.log"
-
-    print("=" * 60)
-    print("CRON SETUP FOR BETTING PIPELINE")
-    print("=" * 60)
-    print()
-    print("Add these lines to your crontab (crontab -e):")
-    print()
-
-    print("# --- Daily runs (full pipeline) ---")
-    for run in SCHEDULE_CONFIG["daily_runs"]:
-        cron_line = f"{run['minute']} {run['hour']} * * * {python_path} {script_path} once --bankroll {bankroll}"
-        print(f"# {run['description']}")
-        print(cron_line)
-        print()
-
-    print("# --- Pre-kickoff runs (confirmed lineups + re-prediction) ---")
-    print("# Runs 1h before each typical kickoff. Fetches confirmed lineups")
-    print("# from API-Football and re-runs predictions with 40% lineup xG weight.")
-    print("# Backtest: O/U Over ROI jumps from +4.6% to +25.2% with confirmed lineups.")
-    print("# Requires: APIFOOTBALL_KEY env variable set.")
-    for mt in SCHEDULE_CONFIG["typical_match_times"]:
-        pre_h = mt["hour"] - 1
-        pre_m = mt["minute"]
-        if pre_h < 0:
-            pre_h = 23
-        cron_line = (
-            f"{pre_m} {pre_h} * * * "
-            f"cd {PROJECT_ROOT} && {python_path} {pipeline_path} --pre-kickoff "
-            f"--bankroll {bankroll} >> {log_path} 2>&1"
-        )
-        print(f"# Pre-kickoff for {mt['hour']:02d}:{mt['minute']:02d} matches")
-        print(cron_line)
-        print()
-
-    print("# --- Post-match settlement (auto-settle + reconciliation + risk check) ---")
-    for run in SCHEDULE_CONFIG.get("settlement_runs", []):
-        cron_line = (
-            f"{run['minute']} {run['hour']} * * * "
-            f"cd {PROJECT_ROOT} && {python_path} {script_path} settle "
-            f">> {log_path} 2>&1"
-        )
-        print(f"# {run['description']}")
-        print(cron_line)
-        print()
-
-    print("# --- Manual one-off ---")
-    print(f"# Full pipeline:  {python_path} {script_path} once --bankroll {bankroll}")
-    print(f"# Pre-kickoff:    {python_path} {script_path} pre-kickoff --bankroll {bankroll}")
-    print(f"# Settlement:     {python_path} {script_path} settle")
-    print(f"# Risk check:     {python_path} -m scripts.betting.risk_controls --bankroll {bankroll}")
-    print(f"# Health check:   {python_path} {script_path} health")
-    print(f"# Status:         {python_path} {script_path} status")
-    print()
-
-
 def show_status():
     """Show scheduler and pipeline status."""
     print("=" * 60)
@@ -2247,7 +1956,7 @@ def show_status():
         if stats.get("total_bets", 0) > 0:
             print(f"Betting: {stats['total_bets']} total ({stats['pending']} pending, "
                   f"{stats['settled']} settled)")
-            print(f"P&L: ${stats['total_profit']:+,.2f} | ROI: {stats['roi_pct']:+.1f}%")
+            print(f"P&L: EUR {stats['total_profit']:+,.2f} | ROI: {stats['roi_pct']:+.1f}%")
         print()
     except Exception:
         pass
@@ -2272,17 +1981,26 @@ def show_status():
     except Exception:
         pass
 
-    # Next scheduled run (if daemon mode)
-    print("Scheduled runs (daily):")
-    for run in SCHEDULE_CONFIG["daily_runs"]:
-        print(f"  - {run['hour']:02d}:{run['minute']:02d} - {run['description']}")
-    for run in SCHEDULE_CONFIG.get("settlement_runs", []):
-        print(f"  - {run['hour']:02d}:{run['minute']:02d} - {run['description']}")
+    # The schedule is launchd's: the two daily runs are named here, the rest
+    # (settlement every five minutes, the match clock, the weekly jobs) is read
+    # from the installed jobs.
+    print("Daily runs (launchd):")
+    for slot, hour in DAILY_RUN_HOURS.items():
+        print(f"  - {hour:02d}:00 - {slot}")
+    print("Every job and its last exit: python -m scripts.utils.install_launchd --status")
 
 
 # =============================================================================
 # MAIN
 # =============================================================================
+
+#: What `scheduler.py <mode>` accepts. Four are a launchd job's (`once` is the
+#: morning and the evening run, `settle`, `pre-kickoff-monitor`,
+#: `line-movement`); the rest are a person's, run by hand. A job asking for a
+#: mode that is not here exits 2 at every run
+#: (tests/test_launchd_plists_vendored.py holds the two together).
+MODES = ("once", "refresh", "pre-kickoff", "pre-kickoff-monitor", "settle", "health", "status", "line-movement")
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -2293,10 +2011,8 @@ def main():
 
     parser.add_argument(
         "mode",
-        choices=["daemon", "once", "refresh", "pre-kickoff", "pre-kickoff-monitor",
-                 "settle", "health", "monitor", "cron-setup", "status",
-                 "line-movement"],
-        help="Run mode (monitor: weekly CLV trend check; the retrain is scripts.pipeline.weekly_retrain)"
+        choices=MODES,
+        help="Run mode, one per launchd job (the retrain is scripts.pipeline.weekly_retrain)"
     )
     parser.add_argument(
         "--bankroll",
@@ -2328,9 +2044,7 @@ def main():
     # Rotate launchd logs on every invocation (keeps them under 500KB)
     rotate_launchd_logs()
 
-    if args.mode == "daemon":
-        run_daemon(args.bankroll, leagues=active_leagues)
-    elif args.mode == "once":
+    if args.mode == "once":
         run_once(args.bankroll, args.quick, leagues=active_leagues)
     elif args.mode == "refresh":
         run_refresh(args.bankroll, leagues=active_leagues)
@@ -2348,11 +2062,6 @@ def main():
         result = run_health_check()
         print_health_check(result)
         sys.exit(0 if result["overall_status"] == "HEALTHY" else 1)
-    elif args.mode == "monitor":
-        success = run_weekly_monitoring()
-        sys.exit(0 if success else 1)
-    elif args.mode == "cron-setup":
-        show_cron_setup(args.bankroll)
     elif args.mode == "status":
         show_status()
     elif args.mode == "line-movement":

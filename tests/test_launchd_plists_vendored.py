@@ -15,6 +15,7 @@ RunAtLoad rule, and the drift check.
 """
 
 import plistlib
+import re
 from pathlib import Path
 
 import pytest
@@ -43,7 +44,6 @@ EXPECTED_JOBS = {
     "transfer-refresh",
     "web-dashboard",
     "weekly-data-refresh",
-    "weekly-monitor",
 }
 SERVICES = {"live-loop", "telegram-bot", "web-dashboard"}
 #: Short-interval pollers that decide from state what is due (installer docstring, rule 2).
@@ -62,15 +62,17 @@ def test_the_retired_jobs_have_no_template_and_no_stray_copy():
     """FBref (EPL) scrape, the EPL Sofascore table watcher, the Sofascore
     friendlies ingest and the Understat player refresh: their sources are gone
     for scheduling purposes. The odds edge scanner was a second pricing engine
-    (deleted 2026-12-05). A stray copy elsewhere in the tree
-    (scripts/pipeline/ held four until 2026-12) is how a retired job gets
-    hand-installed again."""
+    (deleted 2026-12-05). The weekly monitor was one alert, on a rule that
+    fires three weeks in ten when nothing has changed (deleted 2026-12-06).
+    A stray copy elsewhere in the tree (scripts/pipeline/ held four until
+    2026-12) is how a retired job gets hand-installed again."""
     assert set(il.RETIRED_JOBS) == {
         "friendlies-refresh",
         "odds-edge-scanner",
         "refresh-understat",
         "scrape-epl-current",
         "sofascore-watcher",
+        "weekly-monitor",
     }
     assert not set(il.RETIRED_JOBS) & set(_templates())
     # Tracked code directories only: .venv, .claude (worktrees) and data are
@@ -141,6 +143,53 @@ def test_every_module_a_job_runs_exists_in_the_repo():
         for script in scripts:
             assert (ROOT / script[len(il.PLACEHOLDER_REPO) + 1 :]).exists(), f"{name}: no file {script}"
         assert "-m" in args or scripts, f"{name}: runs neither a module nor a script of the repo"
+
+
+def _scheduler_modes_asked() -> dict[str, str]:
+    """Job name -> the mode it passes to scripts/pipeline/scheduler.py."""
+    asked = {}
+    for name, job in _templates().items():
+        args = [str(a) for a in job["ProgramArguments"]]
+        for i, arg in enumerate(args):
+            # both ways a job names its code: the script's path, or `-m` and the module
+            if arg.endswith("scripts/pipeline/scheduler.py") or (
+                arg == "scripts.pipeline.scheduler" and i > 0 and args[i - 1] == "-m"
+            ):
+                asked[name] = args[i + 1] if i + 1 < len(args) else ""
+    return asked
+
+
+def test_a_job_that_runs_the_scheduler_asks_for_a_mode_it_has():
+    """The module exists, so `test_every_module_a_job_runs_exists_in_the_repo`
+    passes, and the job still exits 2 at every run when the mode it names was
+    taken out of the parser (the weekly monitor's `monitor`, 2026-12-06: the
+    template and the mode go in one commit, and this is what says so)."""
+    from scripts.pipeline import scheduler
+
+    asked = _scheduler_modes_asked()
+    assert {"morning", "evening", "settlement", "pre-kickoff-monitor", "odds-line-movement"} <= set(asked)
+    for name, mode in asked.items():
+        assert mode in scheduler.MODES, f"{name} runs `scheduler.py {mode}`, which the scheduler does not have"
+
+
+def test_launchd_is_the_one_schedule():
+    """The scheduler module carried a second one until 2026-12-06: a `daemon`
+    mode on APScheduler (never installed) and a `cron-setup` printer, both on
+    a typed table of "typical" kickoff times with a commit an hour before
+    each. Started by hand it would have run every job beside launchd's."""
+    from scripts.pipeline import scheduler
+
+    assert not {"daemon", "cron-setup", "monitor"} & set(scheduler.MODES)
+    assert not hasattr(scheduler, "SCHEDULE_CONFIG")
+    importer = re.compile(r"^\s*(?:from|import)\s+(?:apscheduler|schedule|crontab)\b", re.M)
+    offenders = []
+    modules = [ROOT / "cli.py"]
+    for folder in ("config", "features", "ml", "scraper", "scripts", "storage", "web"):
+        modules.extend((ROOT / folder).rglob("*.py"))
+    for path in modules:
+        if importer.search(path.read_text(encoding="utf-8", errors="replace")):
+            offenders.append(str(path.relative_to(ROOT)))
+    assert not offenders, f"a clock-driven scheduler is imported by {offenders}: launchd is the one schedule"
 
 
 # ---------------------------------------------------------------------------

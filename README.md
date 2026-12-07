@@ -125,7 +125,7 @@ python3 scripts/pipeline/run_full_pipeline.py --quick   # cached data, no API ca
 # Honest model status (reads JSON metadata, not docs)
 python3 scripts/diagnostics/print_model_status.py
 
-# Web dashboard, and the 16 launchd jobs that run everything on a schedule
+# Web dashboard, and the 15 launchd jobs that run everything on a schedule
 python3 web/app.py               # http://localhost:5001
 python scripts/utils/install_launchd.py   # --dry-run previews, --status reports
 
@@ -138,7 +138,7 @@ ruff check . && mypy .
 
 ## Status
 
-Active personal project, Serie A only, run live on a schedule (16 launchd jobs, among them the Flask dashboard and a Telegram bot). **Honest about its ceiling, and about the price.** A model's bar here is the de-vigged pre-match market, not the base rate: the 1X2 and O/U trainers score every out-of-fold probability against the price of the day and the status print says the result in words. Markets bet real stakes only after their settled record clears a fixed promotion bar (≥ 50 settled, ROI > 0, z ≥ 2.5), and an O/U line can also earn them when the trainer's benchmark says the model beats the price; until then every pick is paper, and so is every pick on a price nobody could take (with no Odds API key the slate is priced from a free file). The O/U Over 1.5 / 2.5 classifiers are the only models wired to the betting engine; the 1X2 model feeds the dashboard and places no bet. Corners/cards and other markets that showed no skill over the base rate were **removed from every consumer** rather than left in to inflate the feature list. Read the current verdicts with `python3 scripts/diagnostics/print_model_status.py`.
+Active personal project, Serie A only, run live on a schedule (15 launchd jobs, among them the Flask dashboard and a Telegram bot). **Honest about its ceiling, and about the price.** A model's bar here is the de-vigged pre-match market, not the base rate: the 1X2 and O/U trainers score every out-of-fold probability against the price of the day and the status print says the result in words. Markets bet real stakes only after their settled record clears a fixed promotion bar (≥ 50 settled, ROI > 0, z ≥ 2.5), and an O/U line can also earn them when the trainer's benchmark says the model beats the price; until then every pick is paper, and so is every pick on a price nobody could take (with no Odds API key the slate is priced from a free file). The O/U Over 1.5 / 2.5 classifiers are the only models wired to the betting engine; the 1X2 model feeds the dashboard and places no bet. Corners/cards and other markets that showed no skill over the base rate were **removed from every consumer** rather than left in to inflate the feature list. Read the current verdicts with `python3 scripts/diagnostics/print_model_status.py`.
 
 Two further references:
 - [`ARCHITECTURE_MAP.md`](ARCHITECTURE_MAP.md) — per-file map (purpose, imports, liveness, quality grade) for the whole codebase.
