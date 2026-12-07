@@ -6,6 +6,13 @@
   <meta name="theme-color" content="#0c1411">
   <title>{% block title %}SerieAI{% endblock %}</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  {#- an app on the phone's home screen and in the Mac's Dock (Safari: Share, Add to Home Screen / Add to Dock) -#}
+  <link rel="manifest" href="/static/manifest.json">
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="SerieAI">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <link rel="preload" href="/static/fonts/big-shoulders-display.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/static/fonts/manrope.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/css/notturna.css">
