@@ -142,6 +142,6 @@ Active personal project, Serie A only, run live on a schedule (16 launchd jobs, 
 
 Two further references:
 - [`ARCHITECTURE_MAP.md`](ARCHITECTURE_MAP.md) — per-file map (purpose, imports, liveness, quality grade) for the whole codebase.
-- [`DATA_CATALOG.md`](DATA_CATALOG.md) — authoritative per-file / per-column data reference, including NaN rates and fallback matrices.
+- [`DATA_CATALOG.md`](DATA_CATALOG.md) — per-file / per-column data reference; its per-file audit is generated from the files on disk.
 
 Built and maintained by [Nicola Debbia](https://github.com/nicoladebbia).

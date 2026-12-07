@@ -441,7 +441,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 #### 🟢 `features/manager.py` — grade A · keep
 - **Does:** The ten manager columns: matches and days in charge, changed / new flags, and the two managers' record against each other, all as of the row's own day (rewritten 2026-12-05: the head-to-head used to be frozen at a pair's first meeting).
 - **Talks to:** Imported by: features/build.py (`Step22Manager`). Imports config/managers.py (`manager_spell` for the appointment date). One function, `add_manager_features()`; `MANAGER_COLUMNS` lists what it writes.
-- **To change a manager column:** here; definitions in DATA_CATALOG.md 11.17; the trainer's blank rule for them is `ml/data.py::_is_manager_feature`. Tests: tests/test_manager_features.py.
+- **To change a manager column:** here; definitions in DATA_CATALOG.md 6.17; the trainer's blank rule for them is `ml/data.py::_is_manager_feature`. Tests: tests/test_manager_features.py.
 
 #### 🟢 `features/market_intelligence.py` — grade B · keep
 - **Does:** Market intelligence aggregation: unifies signals from bookmaker analysis, odds movement, and cross-market correlations into composite score.
@@ -923,12 +923,17 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Liveness / State:** hand-run tool. A repo-wide grep (excluding `.venv` and `data/`) finds only the `pyproject.toml` mypy override list and DATA_CATALOG.md, which records a run on 2026-07-14. `data/analysis/` does not exist on this machine, so there is no output on disk. Source is Transfermarkt, which still answers from here.
 - **Quality signals:** no tests. By its own docstring it checks that our scrape mirrors Transfermarkt, not that Transfermarkt is right, and a window that is open makes both pages moving targets. Pitfall: `PREV_SEASON_ID` and `CURR_SEASON_ID` and the season passed to `current_league_teams` are literals for 2026-27 (only the transfers file name is derived), and the output path depends on the working directory.
 
-### `scripts/diagnostics/` — 2 files
+### `scripts/diagnostics/` — 3 files
 
 #### 🟢 `scripts/diagnostics/__init__.py` — grade A · keep
 - **Does:** Package marker documenting that scripts/diagnostics contains diagnostic and backtest scripts producing JSON artifacts for the simulator plan.
 - **Talks to:** None — docstring only.
 - **Quality signals:** Minimal but correct: docstring explains the module's purpose and artifact destination (data/diagnostics/).
+
+#### 🔧 `scripts/diagnostics/data_catalog_audit.py` — grade A · keep
+- **Does:** Writes the per-file audit of DATA_CATALOG.md from the files on disk, between the two `audit:` markers: one entry per data file (a dated or per-season family is one entry, audited on its newest member) with size, date, shape, the modules that name it and a row per column (dtype, filled %, distinct, sample, min, max); a wide table with the columns of one already audited is set against it instead of repeated; folders counted, model files, backups. `--check` exits 1 when a data file is on disk and not in the audit, or the other way round.
+- **Talks to:** Reads everything under `data/` and the text of the production tree (a search for each file's name; it leaves itself out). Writes DATA_CATALOG.md. No importers: hand-run, `python -m scripts.diagnostics.data_catalog_audit` (~3 s).
+- **To change X:** what a file is FOR → `DESCRIPTIONS`; a folder counted and not walked → `COLLAPSED`; a new kind of dated family → `_FAMILY`. Tests: tests/test_data_catalog_audit.py (on a tree of their own).
 
 #### 🔧 `scripts/diagnostics/print_model_status.py` — grade A · keep
 - **Does:** Single-source-of-truth CLI reporting for production model metadata: reads data/models/universal/catboost_no_odds_metadata.json and displays CV metrics, calibration, Kelly ROI, with sanity-check against 55% academic ceiling.

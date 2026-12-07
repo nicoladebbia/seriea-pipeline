@@ -86,8 +86,9 @@ Layout:
 plist scan (generated 2026-06-01; files added since are not in it). Its import/liveness
 facts are mechanical. Its per-file quality GRADES are opinion; ignore them.
 `DATA_CATALOG.md` is the per-file, per-column data reference with fill rates, dtypes,
-join recipes and provenance per pipeline step. Its column audit is mechanical. Its
-"broken / partial" section and "fallback rating" are dated claims; check the file dates.
+join recipes and provenance per pipeline step. Its per-file audit is generated from the
+files on disk (`python -m scripts.diagnostics.data_catalog_audit`) and says when it was
+taken; a number in a hand-written section is of the day named beside it.
 
 ## 2. Run surface
 
@@ -345,23 +346,23 @@ first snapshot after a goal already carries the repriced line); Pinnacle does no
 in-play through it; the `totals` lines in an in-play snapshot are the PRE-MATCH lines
 carried along, not live prices. In-play snapshots are stored under `data/live/`.
 
-**Others.** `football-data.co.uk` serves results as CSV (a working third source when
-Sofascore is denied). worldfootball publishes referee assignments weeks late; an empty
-frame must never be written as a cache. FBref: a visible browser gets the page, headless
-and `curl_cffi` get 403 (Turnstile); `shots_all` tables are gone from 2025-26 HTMLs.
-football-data.org free tier carries no lineup field; API-Football free plan refuses the
-2026 season. Betfair exchange odds: session token dies within 24h, fetch is manual.
+**Others.** `football-data.co.uk` serves each season's results and closing prices as CSV
+(the results spine and the price history) and a free `fixtures.csv` with prices for the
+next round (the keyless price source). Refused from this machine: Sofascore (403), FotMob
+(401), FBref (403), worldfootball (403), Understat (maintenance page). football-data.org's
+free tier carries no lineup field; API-Football's free plan refuses the 2026 season. No
+Betfair feed is read (deleted 2026-12-06).
 
 ## 6. Data substrate (where the evidence is)
 
 | What | Path | Notes |
 |---|---|---|
-| Ground truth | `data/parsed/matches.parquet` | both leagues, canonical id, score, HT, team stats, referee, `data_source` |
-| Features | `data/features/features_{serie_a,premier_league}.parquet` | ~1,000 cols; provenance per step in DATA_CATALOG §13 |
+| Ground truth | `data/parsed/matches.parquet` | Serie A, canonical id, score, HT, team stats, referee, xG (our shot model), `result`, `data_source` |
+| Features | `data/features/features_serie_a.parquet` | ~960 cols; the step table is DATA_CATALOG §2 |
 | Upcoming rows | `data/features/upcoming_features_{league}.parquet` | pipeline-built serving rows |
-| Goal timeline | `data/parsed/goal_timeline.parquet` | minute-stamped goals, both leagues |
-| Incidents | `data/external/sofascore/match_incidents*.parquet` | goals/cards/subs/VAR; `source` column |
-| Player match stats | `data/external/sofascore/player_match_stats*.parquet` | no card column; no minute stamps for fouls/tackles/passes |
+| Goal timeline | `data/parsed/goal_timeline.parquet` | minute-stamped goals from the record's incidents |
+| Incidents | `data/external/sofascore/match_incidents.parquet` | ESPN rows under the old path: goals, cards (`yellowRed` = second yellow), substitutions; no VAR rows |
+| Player match stats | `data/external/sofascore/player_match_stats.parquet` | ESPN rows: minutes, goals, assists, shots, SoT, fouls, cards, saves, `xg` / `xa`; no passes, tackles, duels or ratings |
 | Odds snapshots | `data/odds_snapshots/{bookmakers,odds,extra}_<ts>.json` | one triple per fetch (§6a) |
 | Pick-market snapshots | `data/odds_snapshots/pick_markets_<ts>.json.gz` | per-event props/1H/HT-FT/CS prices, per fetch cycle, from 2026-09-06 |
 | Current odds | `data/upcoming/odds_full.json`, `odds_extra_markets.json`, `pick_markets_raw.json` | merged both leagues; overwritten |
@@ -373,7 +374,7 @@ football-data.org free tier carries no lineup field; API-Football free plan refu
 | Closing prices | on each journal row (`closing_odds`, `closing_source`, `clv_pct`, `clv_move_pct`) | written before kickoff by `clv_capture`, for the bet's own match only; `clv_history.json` and the settlement-time `clv_tracker` are retired (2026-12-05) |
 | Lineup archive | `data/lineup_history/predictions_*.json` | every predicted-XI run |
 | Models | `data/models/universal/*.cbm`, `over_under/*.cbm`, `walkforward/`, `goal_process/profile.json` | metadata/backtest JSONs withheld |
-| Fixture calendar | `data/external/sofascore/fixtures_<season>*.json` | list of Sofascore event dicts: `startTimestamp` (epoch UTC), `homeTeam.name`, `status.type` |
+| Fixture calendar | `data/external/sofascore/fixtures_<season>.json` | ESPN's calendar in the old event-dict shape: `startTimestamp` (epoch UTC), `homeTeam.name`, `status.type`, `roundInfo.round` |
 | Pipeline state | `data/pipeline_state.json` | derived |
 
 **6a. Snapshot schemas.** `bookmakers_<ts>.json` = `{timestamp, matches: {"Home vs Away":

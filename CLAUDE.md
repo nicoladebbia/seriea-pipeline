@@ -638,42 +638,39 @@ This project accumulates abandoned experiments (`*_v2.py`, `*_hotfix.py`, `_phas
 ### When you MUST consult DATA_CATALOG.md (not optional)
 
 Any question or task involving:
-- **A specific file or parquet** (`matches.parquet`, `features_serie_a.parquet`, `player_stats.parquet`, `shotmap_stats.parquet`, `understat/*`, `sofascore/*`, etc.)
-- **A specific column** (`poisson_home_xg`, `home_elo`, `ref_strictness_score`, any `ss_roll_*`, `fb_roll_*`, `odds_*`, `weather_*`, etc.)
-- **Where data comes from** / which scraper writes it / how it's refreshed / what API feeds it
-- **How data is joined across sources** (Sofascore shot events → canonical match, Understat xG → matches.parquet, FBref hash → date-based match_id)
-- **What Plan A/B/C exists** if a source fails / what fallbacks are wired
-- **The auto-refresh schedule** (daily morning pipeline, weekly Monday 04:00 plist, per-step)
-- **What the 38 feature-pipeline steps produce** (which step writes `elo_diff`, `poisson_prob_H`, `ref_avg_yellows`, etc.)
-- **NaN rates, fill percentages, known gaps** (Pinnacle odds 65%, weather 75% 2025-26, pre-2017 ref data, etc.)
-- **Deprecated or broken files** (`shots.parquet` FBref-only through 2024-25, legacy Understat files in `_deprecated/`)
+- **A specific file or parquet** (`matches.parquet`, `features_serie_a.parquet`, `player_match_stats.parquet`, `all_shots_with_xg.parquet`, `predictions.json`, `bet_journal.json`, etc.)
+- **A specific column** (`poisson_home_xg`, `home_elo`, any `es_*`, `odds_*`, `weather_*`, `ref_*`, etc.)
+- **Where data comes from** / which scraper writes it / how it is refreshed
+- **How data is joined** (canonical `{date}_{home}_{away}` id → ESPN event id → the record's tables; the shots table types that id as a STRING)
+- **The refresh schedule** (which launchd job rewrites which file)
+- **What the 38 feature-pipeline steps produce**
+- **Fill rates and known gaps** (referee 30%, xG from 2012-13, no 1.5-line price history, cup columns blank before 2010-11)
 
 ### How to consult it
 
 1. **Open DATA_CATALOG.md first.** Do not skim — grep for the specific column/file/concept.
 2. **Quote the relevant section** in your response so the user can verify.
-3. If DATA_CATALOG.md contradicts something you remember, **trust the catalog over memory** — it was generated from the actual data.
+3. If DATA_CATALOG.md contradicts something you remember, **trust the catalog over memory**: its per-file audit is generated from the files on disk and says when it was taken.
 4. If the catalog doesn't answer the question, **say so explicitly** before falling back to code-reading or web search.
 
-### What's in it (16 top-level sections)
+### What's in it
 
-- **Data flow architecture** — ASCII diagram of scrapers → parsed → features → predictions → bets
-- **Dataset inventory** — 17 canonical files with rows, cols, status, refresh timestamps, 2025-26 coverage
-- **Ground truth** — matches.parquet deep description
-- **Features** — features_serie_a.parquet (1,059 cols from 38 pipeline steps)
-- **FBref / Sofascore / Understat / Weather / Referees** — per-source deep docs
-- **Cross-source mapping** — match_id_mapping.parquet (FBref hash ↔ Sofascore id ↔ Understat id ↔ canonical)
-- **Auto-refresh infrastructure** — what runs when, which plists, which scripts
-- **Fallback matrix** — Plan A/B/C per source with rating
-- **What's broken or partial** — known gaps and their mitigations
-- **Column glossary** — 20 feature families explained (elo, poisson, rolling, h2h, odds, weather, ref, ss_roll_*, fb_roll_*, understat, etc.)
-- **Join recipes** — 8 concrete code snippets for cross-source joins
-- **Feature provenance** — every one of 38 pipeline steps mapped to the columns it writes
-- **Per-file column audit** — 55+ files with per-column table: dtype, filled%, NaN%, unique, sample, min, max
+- **The system since the 2026-12 rebuild**: the raw ESPN archive, the tables built from it, what each is keyed on
+- **Data flow**: sources → the record → the frame → models → predictions → slip → journal
+- **1. Ground truth**: `matches.parquet`, who owns which cell
+- **2. Features**: `features_serie_a.parquet`, the 38 steps with what each adds (measured on a real build)
+- **3. Other sources**: weather, football-data.co.uk season files, Transfermarkt, injuries, prices
+- **4. `match_id_mapping.parquet`**: canonical id ↔ ESPN event id
+- **5. What refreshes what**: every launchd job and the weekly job's steps
+- **6. Column glossary**: the feature families (elo, poisson, rolling, h2h, odds, weather, ref, league position, manager, congestion, `es_*`)
+- **7. Join recipes**: six snippets, each run against the files on disk
+- **8. Feature provenance**: the clean-up after the steps
+- **Per-file audit (GENERATED)**: one entry per data file (157 on 2026-12-06): size, date, shape, the code that names it, a row per column with dtype, filled %, distinct, sample, min, max; folders counted, model files, backups
+- **Fantacalcio**: the files under `data/fantacalcio/`
 
 ### After making data changes
 
-Every time you **refresh, scrape, restructure, or backfill data**, update DATA_CATALOG.md so the catalog stays authoritative. The file is deliberately at project root (not `.plans/`) because it's permanent reference, not a plan artifact.
+The per-file audit is written by `python -m scripts.diagnostics.data_catalog_audit` (about 3 s; `--check` exits 1 when a data file is on disk and not in the audit, or the other way round). **Run it after a data change that adds, removes or reshapes a file**, and give a new file its line in that module's `DESCRIPTIONS`. Never edit the text between the two `audit:` markers by hand: it is lost at the next run. The hand-written sections above the audit are changed in the same commit as the code they describe. Until 2026-12-06 the audit was 4,500 lines generated once in April and patched by hand: 51 of its 90 sections described a file no longer on disk, under the rule that every data question is answered from it. Tests: `tests/test_data_catalog_audit.py`.
 
 **If I ask a data question and you don't cite DATA_CATALOG.md in your answer, you're breaking this rule.**
 
