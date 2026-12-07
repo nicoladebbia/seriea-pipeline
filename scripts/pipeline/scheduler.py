@@ -1198,7 +1198,41 @@ def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
         else:
             log.info("Match clock: all stages complete for today's matches")
 
+    _lineups_follow_their_sources(horizon_matches, now)
+
     return success
+
+
+def _lineups_follow_their_sources(horizon_matches: list[dict], now: datetime) -> dict | None:
+    """The press's page is read and the predicted elevens are made again when
+    one of their sources moved, at every cycle with a kickoff still ahead.
+
+    Until 2026-12-07 that was the morning and the evening run alone: a page
+    rewritten at noon on a match day reached the elevens at 20:00, after the
+    afternoon's kickoffs, and the page was never read on a kickoff's eve at
+    the distance the predictor is measured at. The page itself is asked at
+    most every two hours (hourly on a kickoff's eve: ``press_lineups.refresh``)
+    and the elevens are made only when a source is newer than the file
+    (``lineup_predictor.is_stale``): a cycle with nothing behind costs a few
+    stat() calls. LAST in the cycle and fully guarded: fitting the models takes
+    a minute or two, and the T-30 commit never waits for it. The gate is not
+    taken here (the daily runs do: ``retake_gate``). Returns the step's
+    summary, None when no kickoff is ahead or the step could not run."""
+    if not any(m["kickoff_utc"] > now for m in horizon_matches):
+        return None
+    try:
+        from scripts.pipeline.run_full_pipeline import refresh_lineup_predictions
+
+        summary: dict = {}
+        refresh_lineup_predictions(summary)
+        if summary.get("lineup_predictions_updated"):
+            log.info("Match clock: predicted elevens made again (a source moved)")
+        for problem in summary.get("errors") or []:
+            log.warning("Match clock: %s", problem)
+        return summary
+    except Exception as e:  # noqa: BLE001 - the clock's own stages are done; this never fails the cycle
+        log.warning("Match clock: line-up refresh failed: %s: %s", type(e).__name__, e)
+        return None
 
 
 # =============================================================================

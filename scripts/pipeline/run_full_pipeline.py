@@ -562,11 +562,19 @@ def _run_market_analysis(odds: dict, summary: dict):
         log.debug(f"EPL market merge: {e}")
 
 
-def _refresh_lineup_predictions(summary: dict) -> None:
+def refresh_lineup_predictions(summary: dict, *, retake_gate: bool = False) -> None:
     """Predicted line-ups, when the file is behind the record's squads, the
-    fixture list or the day's injury list (``lineup_predictor.is_stale``). Runs
-    AFTER the prediction step: the fixture list it reads is that step's output,
-    and a round added in this run had no eleven until the next one."""
+    fixture list, the press or the day's injury list (``lineup_predictor.is_stale``).
+    Runs AFTER the prediction step: the fixture list it reads is that step's
+    output, and a round added in this run had no eleven until the next one.
+
+    Called by the two daily runs and, since 2026-12-07, at the end of every
+    match-clock cycle with a kickoff ahead (``scheduler._lineups_follow_their_sources``):
+    the press's page was read twice a day, so one rewritten at noon reached the
+    elevens at 20:00, after the afternoon's kickoffs. ``retake_gate`` (the daily
+    runs only: the walk-forward takes minutes) takes the predictor's gate again
+    when the press table has grown past what it measured
+    (``lineup_predictor.gate_behind_the_press``)."""
     try:
         # the press's probable line-ups first: a new capture is a source of the file below
         from scripts.data import press_lineups
@@ -579,6 +587,22 @@ def _refresh_lineup_predictions(summary: dict) -> None:
     except Exception as e:
         print(f"    Press line-ups warning: {e}")
         log.warning("Press line-ups failed: %s: %s", type(e).__name__, e)
+    if retake_gate:
+        try:
+            from scripts.prediction import lineup_predictor
+
+            behind = lineup_predictor.gate_behind_the_press()
+            if behind:
+                print(
+                    f"    Line-up gate: the press table holds {behind['on_file']} readings of played club-matches, "
+                    f"the gate measured {behind['measured_on']}: taken again"
+                )
+                lineup_predictor.validate()
+                summary["lineup_gate_retaken"] = True
+        except Exception as e:
+            print(f"    Line-up gate warning: {e}")
+            summary.setdefault("errors", []).append(f"Line-up gate: {e}")
+            log.warning("Line-up gate could not be taken again: %s: %s", type(e).__name__, e)
     try:
         from scripts.prediction import lineup_predictor
 
@@ -926,7 +950,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
 
     # ── Step 5c: Predicted line-ups for the fixtures now on file ──
     print(f"\n[5c/6] Predicted line-ups...")
-    _refresh_lineup_predictions(summary)
+    refresh_lineup_predictions(summary, retake_gate=True)
 
     # ── Step 6: Update state ──
     print(f"\n[6/6] Updating state...")
@@ -1798,7 +1822,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
 
     # Step 11c-2: predicted line-ups for the fixtures just written (the
     # incremental path's step 5c; the full run never predicted an eleven)
-    _refresh_lineup_predictions({})
+    refresh_lineup_predictions({}, retake_gate=True)
 
     # =========================================================================
     # Step 11d: Multi-League Predictions (non-Serie-A leagues)

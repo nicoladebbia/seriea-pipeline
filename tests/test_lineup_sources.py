@@ -750,6 +750,54 @@ def test_no_file_or_no_press_block_is_neither_verdict(tmp_path):
     assert lp.read_press_gate(tmp_path / "held.json")["measured_by_lead"] == []
 
 
+def test_a_gate_is_taken_again_when_the_press_table_has_grown_a_round_past_it(tmp_path):
+    """The press model is fitted on every capture on disk, its verdict is the
+    gate file's: captures recovered from the archive land for days after a
+    gate was taken, and a distance a few club-matches short of its floor
+    stayed on the record's model until the weekly job."""
+    now = pd.Timestamp("2026-12-07T12:00:00", tz="UTC")
+    rows = []
+    for n in range(30):  # thirty club-matches played, one still to play
+        rows += press_rows(100 + n, "Inter", f"2026-11-{1 + n % 28:02d}T19:45:00", 20, PAGE_XI, PAGE_BENCH)
+    rows += press_rows(900, "Inter", "2026-12-12T19:45:00", 60, PAGE_XI, PAGE_BENCH)
+    index = press_index(rows)
+    assert len(index) == 31 and index.played(now) == 30
+    assert index.played(pd.Timestamp("2026-12-13")) == 31  # a naive time is UTC
+    # a page of the eve recovered for a match that had one of the day before is a reading more (the eve's
+    # verdict is counted on it); a second page at the same distance is not
+    eve = press_index(rows + press_rows(100, "Inter", "2026-11-01T19:45:00", 9, PAGE_XI, PAGE_BENCH))
+    assert len(eve) == 31 and eve.played(now) == 31
+    same = press_index(rows + press_rows(100, "Inter", "2026-11-01T19:45:00", 30, PAGE_XI, PAGE_BENCH))
+    assert same.played(now) == 30
+
+    gate = tmp_path / "backtest.json"
+
+    def measured_on(count) -> dict | None:
+        gate.write_text(json.dumps({"inputs": {"press_played_readings": count}, "press": {"ships": True}}))
+        return lp.gate_behind_the_press(gate, index)
+
+    played = index.played()
+    assert measured_on(played) is None and measured_on(played - lp.PRESS_REGATE_MORE + 1) is None
+    assert measured_on(played - lp.PRESS_REGATE_MORE) == {"measured_on": played - lp.PRESS_REGATE_MORE, "on_file": played}
+    # a gate from before the count was kept measured nobody knows how many: taken again, once
+    for unknown in (None, "many", True):
+        assert measured_on(unknown) == {"measured_on": None, "on_file": played}
+    # no gate file, one that is not a gate, no press table: none of them this rule's to mend
+    assert lp.gate_behind_the_press(tmp_path / "missing.json", index) is None
+    gate.write_text("[]")
+    assert lp.gate_behind_the_press(gate, index) is None
+    gate.write_text("{cut off")
+    assert lp.gate_behind_the_press(gate, index) is None
+
+
+def test_the_gate_file_says_how_many_readings_of_played_club_matches_it_measured(flips, small_floors, light_fit):
+    squads, played = flips
+    page = _the_page(played)
+    result = lp.validate(squads, press=page, write=False)
+    assert result["inputs"]["press_played_readings"] == page.played() > 0
+    assert lp.validate(squads, write=False)["inputs"]["press_played_readings"] == 0
+
+
 # --- the press in the file -----------------------------------------------------------------
 
 
@@ -917,7 +965,7 @@ def test_the_press_page_is_asked_about_only_while_something_served_reads_it(tmp_
 
     gate.write_text(json.dumps({"press": {"ships": True, "out_rule": {"holds": False}}}))
     problems, info = hc._press_behind(NOW, soon)
-    assert info == {"in_the_model": True, "out_rule": False, "read_hours_ago": None}
+    assert info == {"in_the_model": True, "out_rule": False, "read_hours_ago": None, "page_empty": False}
     assert "were last read never (limit 14h, last attempt: none)" in problems[0]
 
     def asked(hours_ago: float, outcome: str, answered_hours_ago: float | None = None) -> None:
@@ -939,7 +987,70 @@ def test_the_press_page_is_asked_about_only_while_something_served_reads_it(tmp_
         hc._press_behind(NOW, soon)[0][0]
     )
 
+    # From a round's last kickoff until the paper writes the next one the page is up and empty: asked and
+    # answered that way, it is not a problem three days out (it was a warning on every normal week) ...
+    in_three_days = [{"day": pd.Timestamp("2026-12-07")}]
+    asked(1, "no_lineups", answered_hours_ago=30)
+    problems, info = hc._press_behind(NOW, in_three_days)
+    assert problems == [] and info["page_empty"] is True and info["read_hours_ago"] == 30.0
+    # ... it is one the day before a fixture, when every capture on file holds line-ups
+    assert "last attempt: no_lineups, the page is up with no line-ups in it) with a fixture" in (
+        hc._press_behind(NOW, soon)[0][0]
+    )
+    assert len(hc._press_behind(NOW, in_three_days + soon)[0]) == 1
+    # ... and a reader that has stopped asking is behind, whatever the page said when it last looked
+    asked(20, "no_lineups", answered_hours_ago=30)
+    assert len(hc._press_behind(NOW, in_three_days)[0]) == 1
+    # any other outcome three days out is still said (a refusal, a page nobody can parse)
+    asked(1, "refused", answered_hours_ago=30)
+    assert len(hc._press_behind(NOW, in_three_days)[0]) == 1
+
     # the out rule alone is a reader too
     gate.write_text(json.dumps({"press": {"ships": False, "out_rule": {"holds": True}}}))
     asked(30, "new", answered_hours_ago=30)
     assert len(hc._press_behind(NOW, soon)[0]) == 1
+
+
+# --- the other desks: numbers to watch ----------------------------------------------------------
+
+
+def test_another_desks_eleven_is_scored_against_the_sheets_and_is_no_gate(flips, small_floors, light_fit):
+    """Each desk's own eleven on the club-matches played since its readings are
+    kept, on its newest reading and by distance from the kickoff; the press's
+    own eleven on the same club-matches beside it. Nothing reads the verdict:
+    the gate and the press's are what they were without it."""
+    squads, played = flips
+    histories = lp.club_histories(squads, None)
+    last = sorted(played, key=lambda row: row[2])[-6:]  # the last three matches of each of the two clubs
+    rows, page = [], []
+    for n, (mid, club, day, eleven, bench) in enumerate(last):
+        wrong = [*eleven[:-1], bench[0]]  # the desk has one man wrong three days out and none on the eve
+        rows += press_rows(mid, club, f"{day}T14:00:00", 60, wrong, bench[1:])
+        if n % 2 == 0:
+            rows += press_rows(mid, club, f"{day}T14:00:00", 9, eleven, bench)
+        page += press_rows(mid, club, f"{day}T14:00:00", 20, [*eleven[:-2], *bench[:2]], bench[2:])
+    rows += press_rows(9999, "Inter", "2027-06-01T14:00:00", 20, ELEVEN, BENCH)  # a fixture: nothing to score yet
+    desk = pd.DataFrame(rows).assign(start_pct=90.0)
+    desk["player_id"] = desk["player_id"].astype("Int64")
+
+    out = lp.desks_record(histories, {"fantacalcio": desk, "sosfanta": desk.iloc[0:0]}, press_index(page))
+    block = out["fantacalcio"]
+    assert block["readings"] == desk["captured_at"].nunique() and block["club_matches"] == 6
+    assert block["eleven_right"] == pytest.approx(10.5)  # three club-matches on the eve's reading, three on the early one
+    assert block["by_lead"] == {
+        "1.5-18h": {"club_matches": 3, "eleven_right": 11.0},
+        "42-90h": {"club_matches": 6, "eleven_right": 10.0},
+    }
+    assert block["press_club_matches"] == 6 and block["press_eleven_right"] == pytest.approx(9.0)
+    assert block["since"] == pd.Timestamp(desk["captured_at"].min()).isoformat()
+    # a desk with no reading kept is said as that: a count of nothing, a mean of nobody
+    assert out["sosfanta"] == {
+        "readings": 0, "since": None, "club_matches": 0, "eleven_right": None, "press_eleven_right": None,
+        "press_club_matches": 0, "by_lead": {},
+    }  # fmt: skip
+    assert lp.desks_record(histories, None) == {}
+
+    with_desks = lp.validate(squads, desks={"fantacalcio": desk}, write=False)
+    without = lp.validate(squads, write=False)
+    assert with_desks["desks"]["fantacalcio"]["club_matches"] == 6 and without["desks"] == {}
+    assert with_desks["gate"] == without["gate"] and with_desks["press"] == without["press"]

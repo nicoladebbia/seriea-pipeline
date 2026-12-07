@@ -2805,8 +2805,16 @@ def check_predictions_graded(now: datetime | None = None) -> Dict:
 LINEUP_PREDICTIONS_MAX_AGE_H = 26  # the morning and the evening run each rewrite the file
 LINEUP_GATE_MAX_AGE_DAYS = 10  # the weekly job re-takes the backtest
 CUP_SHEET_MAX_LAG_H = 36  # a cup tie's team sheet is fetched by the next matchday ingest
-PRESS_MAX_AGE_H = 14  # the morning and the evening run each ask the press's page
+# the match clock asks the press's page every two hours with a kickoff ahead (hourly on its eve), the two daily
+# runs whenever; a page up and empty between two rounds has not answered (gazzetta_probabili.fetch_live)
+PRESS_MAX_AGE_H = 14
 PRESS_FIXTURE_DAYS = 3  # the page is rewritten for a round in the days before it
+# From a round's last kickoff until the paper writes the next one the page is up with no line-ups in it
+# (seen 2026-12-07, two hours after the round's last match). Asked and answered that way, it is the paper
+# with nothing to say yet, and it is said as a problem only this near a fixture: every capture on file
+# from inside two days of a round's first kickoff holds line-ups (53 of them on 2026-12-07; how many days
+# before a round the page is written, the archive's captures do not say).
+PRESS_EMPTY_FIXTURE_DAYS = 1
 
 
 def _cup_sheets_behind(now: datetime) -> list[str]:
@@ -2848,7 +2856,10 @@ def _press_behind(now: datetime, coming: list[dict]) -> tuple[list[str], Dict]:
     page not read for ``PRESS_MAX_AGE_H`` is said, with the last attempt's
     outcome. "Read" is the last time it gave line-ups the parser could read
     (``answered_at``): a page whose layout changed is fetched every two hours
-    and has not answered since."""
+    and has not answered since. A page that is up with no line-ups in it
+    (``no_lineups``, the paper between two rounds) is said only with a fixture
+    inside ``PRESS_EMPTY_FIXTURE_DAYS``, and only while the page is still being
+    asked: a reader that stopped asking is behind whatever it last saw."""
     from scraper import gazzetta_probabili as gz
     from scripts.prediction import lineup_predictor as lp
     from scripts.utils.match_timing import to_utc
@@ -2861,12 +2872,21 @@ def _press_behind(now: datetime, coming: list[dict]) -> tuple[list[str], Dict]:
     answered = to_utc(state.get("answered_at")) if state.get("answered_at") else None
     age_h = (now - answered).total_seconds() / 3600 if answered is not None else None
     info["read_hours_ago"] = round(age_h, 1) if age_h is not None else None
-    soon = any(0 <= (fx["day"].date() - now.date()).days <= PRESS_FIXTURE_DAYS for fx in coming)
-    if soon and (age_h is None or age_h > PRESS_MAX_AGE_H):
+    days = [(fx["day"].date() - now.date()).days for fx in coming]
+    soon = any(0 <= d <= PRESS_FIXTURE_DAYS for d in days)
+    outcome = state.get("outcome") or "none"
+    asked = to_utc(state.get("asked_at")) if state.get("asked_at") else None
+    being_asked = asked is not None and (now - asked).total_seconds() <= PRESS_MAX_AGE_H * 3600
+    info["page_empty"] = outcome == "no_lineups"
+    between_rounds = (
+        outcome == "no_lineups" and being_asked and not any(0 <= d <= PRESS_EMPTY_FIXTURE_DAYS for d in days)
+    )
+    if soon and (age_h is None or age_h > PRESS_MAX_AGE_H) and not between_rounds:
         when = f"{age_h:.0f}h ago" if age_h is not None else "never"
-        outcome = state.get("outcome") or "none"
         if outcome == "unparsed":
             outcome = "unparsed, the page holds line-ups the parser cannot read: has its layout changed?"
+        elif outcome == "no_lineups":
+            outcome = "no_lineups, the page is up with no line-ups in it"
         return [
             f"the press's probable line-ups were last read {when} (limit {PRESS_MAX_AGE_H}h, last attempt: "
             f"{outcome}) with a fixture inside {PRESS_FIXTURE_DAYS} days: the predicted "

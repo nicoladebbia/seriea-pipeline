@@ -333,6 +333,13 @@ def test_probabili_parse_reads_teams_pids_and_ballots():
     assert data["ballots"] == {1000: 40, 1001: 99}
 
 
+def test_a_name_the_page_writes_with_an_entity_is_text():
+    """fantacalcio.it writes an accent as an entity (seen 2026-12-07: "Cal&#xF2;",
+    "N&#x27;Dri"): kept as written, the name was matched to nobody."""
+    data = prob_parse(_page().replace("<span>S3</span>", "<span>Cal&#xF2;</span>", 1))
+    assert data["teams"]["Team0"]["starters"][3]["nome"] == "Calò"
+
+
 def test_probabili_schema_break_returns_none_not_empty():
     """2 cards is a broken page, not a quiet week — cache fallback, never {}."""
     assert prob_parse(_page(n_teams=2)) is None
@@ -422,6 +429,9 @@ def test_sosfanta_parse_teams_ballots_and_status():
         {"nome": "Boh", "status": "indisponibile", "note": ""}]
     # away side of match 0 has none of Casa0's sections bleeding in
     assert "Panchinaro" not in d["teams"]["Ospite0"]["players"]
+    # the eleven is the names under "Titolari", in the page's order: ``players`` mixes them with the bench
+    assert t["starters"] == [f"H0n{j}" for j in range(11)] and "Panchinaro" not in t["starters"]
+    assert d["teams"]["Ospite0"]["starters"] == [f"A0n{j}" for j in range(11)]
 
 
 def _rig_card(name, base_pid):

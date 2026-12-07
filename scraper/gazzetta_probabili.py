@@ -77,6 +77,11 @@ TIMEOUT_S = 60
 REFUSED_PAUSE_S = 300.0  # after a refusal the archive is left alone this long (or as long as it asks)
 MAX_FAILURES_IN_A_ROW = 5
 LIVE_MIN_GAP_H = 2.0  # the live page is not asked for again inside this
+LIVE_EVE_GAP_H = 1.0  # ... or inside this while a fixture on it kicks off within its eve (the caller says so)
+# A page that says what the newest capture says is kept again once that capture is this old: a capture's
+# distance from the kickoff is when the page was READ, and the predictor serves (and later trains) a fixture
+# at that distance. With no capture of it, a page unchanged since Thursday was a Thursday reading on Saturday.
+KEEP_UNCHANGED_H = 6.0
 
 
 class GazzettaRefused(RuntimeError):
@@ -170,15 +175,24 @@ def _asked(root: Path | None, now: datetime, outcome: str) -> None:
     atomic_write_json(path, state, indent=None)
 
 
-def fetch_live(root: Path | None = None, *, now: datetime | None = None, session: Any = None) -> Path | None:
+def fetch_live(
+    root: Path | None = None,
+    *,
+    now: datetime | None = None,
+    session: Any = None,
+    min_gap_h: float = LIVE_MIN_GAP_H,
+    keep_unchanged_h: float = KEEP_UNCHANGED_H,
+) -> Path | None:
     """Fetch the page as it stands and keep it, unless it was asked less than
-    ``LIVE_MIN_GAP_H`` ago or it says what the newest capture says. Returns the
-    file written, or None; ``live_state`` keeps what happened."""
+    ``min_gap_h`` ago, or it says what the newest capture says and that capture
+    is younger than ``keep_unchanged_h``. Returns the file written, or None;
+    ``live_state`` keeps what happened (``unchanged`` also for a page kept
+    again: the outcome is what the page said, the file is when it was read)."""
     now = now or datetime.now(UTC)
     last = live_state(root).get("asked_at")
     if last:
         try:
-            if (now - datetime.fromisoformat(last)).total_seconds() < LIVE_MIN_GAP_H * 3600:
+            if (now - datetime.fromisoformat(last)).total_seconds() < min_gap_h * 3600:
                 return None
         except (ValueError, TypeError):
             pass
@@ -192,7 +206,12 @@ def fetch_live(root: Path | None = None, *, now: datetime | None = None, session
         _asked(root, now, "refused")
         raise GazzettaRefused(f"HTTP {resp.status_code} on the live page")
     if resp.status_code != 200 or not _is_the_page(resp.text):
-        log.warning("gazzetta: the live page answered %s with no line-ups in it", resp.status_code)
+        # Between two rounds the page is up with no line-ups in it (from the round's last kickoff until the
+        # next round's elevens are written): a normal week, said at INFO. The page is read from the match
+        # clock, so a WARNING here was one every two hours of every gap. A page that stays empty is the
+        # health check's to name, by the age of its last answer (check_lineup_predictions).
+        level = logging.INFO if resp.status_code == 200 else logging.WARNING
+        log.log(level, "gazzetta: the live page answered %s with no line-ups in it", resp.status_code)
         _asked(root, now, "no_lineups")
         return None
     held = snapshots(root)
@@ -205,10 +224,14 @@ def fetch_live(root: Path | None = None, *, now: datetime | None = None, session
             write_snapshot(snapshot_path(now.strftime("%Y%m%d%H%M%S"), root), resp.content)
         _asked(root, now, "unparsed")
         return None
+    target = snapshot_path(now.strftime("%Y%m%d%H%M%S"), root)
     if held and _content_key(read_snapshot(held[-1])) == _content_key(resp.text):
         _asked(root, now, "unchanged")
-        return None  # nothing was rewritten since the last capture
-    target = snapshot_path(now.strftime("%Y%m%d%H%M%S"), root)
+        newest = captured_at(held[-1])
+        if newest is not None and (now - newest).total_seconds() < keep_unchanged_h * 3600:
+            return None  # nothing was rewritten since a capture young enough to stand for this reading
+        write_snapshot(target, resp.content)
+        return target
     write_snapshot(target, resp.content)
     _asked(root, now, "new")
     return target
@@ -338,16 +361,28 @@ def round_openers(kickoffs: list[datetime]) -> list[datetime]:
     return out
 
 
+def _season_start(when: datetime) -> int:
+    return when.year if when.month >= 7 else when.year - 1
+
+
 def capture_order(index: list[dict[str, str]], kickoffs: list[datetime]) -> list[dict[str, str]]:
-    """The captures in the order they are worth having: first, for every round,
-    the last capture at least 90 minutes before its first kickoff (twenty
-    elevens a capture); then for every kickoff the last capture at least 90
-    minutes before it, then the last one a day before, two, three, five; then
-    everything else. Newest first inside each."""
+    """The captures in the order they are worth having. A capture is wanted
+    for a mark before a kickoff: the last one at least 90 minutes before a
+    round's first kickoff (twenty elevens a capture), then the last one at
+    least 90 minutes before each kickoff (the eve's page, what the model reads
+    on the day it matters most), then the last one a day before, two, three,
+    five. A season further back is worth one step less for each year, a later
+    mark two: this season's rounds, last season's rounds, this season's eves
+    and the rounds of two seasons ago, last season's eves and the rounds of
+    three seasons ago, and so on. The archive answers a few captures an hour,
+    so a run that went through every round since 2020 before any eve had the
+    newest season's eves days away. Everything else last; newest first inside
+    each step."""
     import bisect
 
-    stamps = [e["timestamp"] for e in index]
+    stamps = sorted(e["timestamp"] for e in index)
     chosen: dict[str, int] = {}
+    newest = max((_season_start(k) for k in kickoffs), default=0)
 
     def choose(kickoff: datetime, lead_h: float, rank: int) -> None:
         mark = datetime.fromtimestamp(kickoff.timestamp() - lead_h * 3600, UTC).strftime("%Y%m%d%H%M%S")
@@ -358,14 +393,16 @@ def capture_order(index: list[dict[str, str]], kickoffs: list[datetime]) -> list
         taken = datetime.strptime(stamps[at], "%Y%m%d%H%M%S").replace(tzinfo=UTC)
         if (kickoff - taken).total_seconds() > (lead_h + 96) * 3600:
             return
-        chosen.setdefault(stamps[at], rank)
+        step = 2 * rank + (newest - _season_start(kickoff))
+        chosen[stamps[at]] = min(chosen.get(stamps[at], step), step)
 
     for opener in round_openers(kickoffs):
         choose(opener, LEADS_H[0], 0)
     for rank, lead_h in enumerate(LEADS_H, start=1):
         for kickoff in kickoffs:
             choose(kickoff, lead_h, rank)
-    return sorted(index, key=lambda e: (chosen.get(e["timestamp"], len(LEADS_H) + 1), -int(e["timestamp"])))
+    last = max(chosen.values(), default=0) + 1
+    return sorted(index, key=lambda e: (chosen.get(e["timestamp"], last), -int(e["timestamp"])))
 
 
 class _Pace:

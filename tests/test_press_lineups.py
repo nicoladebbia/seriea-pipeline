@@ -156,6 +156,41 @@ def test_a_man_is_found_by_his_number_and_his_name_and_two_who_fit_are_nobody():
     assert pl.identify("Thuram", 9, "Como", "2026-2027", squads) is None
 
 
+def test_a_short_word_with_a_full_stop_is_the_start_of_a_first_name():
+    """The fantacalcio desks tell two men of one surname apart by the first
+    letters of the first name ("Martinez Jo.", "Esposito Se."). Read as a word,
+    "jo" was a word of nobody's name and the man was nobody."""
+    squads = _squads()
+    inter = ("Inter", "2026-2027")
+    assert pl.identify("Martinez Jo.", None, *inter, squads) == 13
+    assert pl.identify("Martinez La.", None, *inter, squads) == 10
+    assert pl.identify("Martinez L.", None, *inter, squads) == 10
+    assert pl.identify("Martinez Lu.", None, *inter, squads) is None  # the start of neither man's name
+    assert pl.fits("Thuram Ma.", "Marcus Thuram") and not pl.fits("Thuram Kh.", "Marcus Thuram")
+    assert pl._words("De Vrij") == (["de", "vrij"], [])  # a short word with no full stop is a word
+
+
+def test_of_two_men_who_fit_the_one_whose_name_holds_the_word_whole_is_the_man():
+    """ "Obert" is Adam Obert's name and five letters inside Roberto
+    Gagliardini's (seen 2026-12-07, Cagliari): with no shirt number to say
+    which, the page's word was two men's and so nobody's."""
+    lineups = pd.DataFrame(
+        [
+            ("Cagliari", "2026-2027", 33, "Adam Obert", 33),
+            ("Cagliari", "2026-2027", 21, "Roberto Gagliardini", 21),
+            ("Cagliari", "2026-2027", 9, "Marco Rossini", 9),
+            ("Cagliari", "2026-2027", 19, "Paolo Rossini", 19),
+        ],
+        columns=["team", "season", "player_id", "player_name", "shirt_number"],
+    )
+    squads = pl.squad_lists(lineups)
+    cagliari = ("Cagliari", "2026-2027")
+    assert pl.fits("Obert", "Roberto Gagliardini") and pl.fits("Obert", "Adam Obert")
+    assert pl.identify("Obert", None, *cagliari, squads) == 33
+    assert pl.identify("Obert", 21, *cagliari, squads) == 21  # the shirt still says first, as before
+    assert pl.identify("Rossini", None, *cagliari, squads) is None  # whole in both names: still nobody
+
+
 def test_a_man_who_has_not_played_yet_this_season_is_found_in_last_seasons_squad():
     squads = _squads()
     assert pl.identify("Taremi", 99, "Inter", "2026-2027", squads) == 99
@@ -270,6 +305,7 @@ def on_disk(tmp_path, monkeypatch):
     monkeypatch.setattr(pl, "PRESS_PATH", tmp_path / "gazzetta" / "press_lineups.parquet")
     monkeypatch.setattr(pl, "LINEUPS_PATH", lineups)
     monkeypatch.setattr(pl, "CUP_LINEUPS_PATH", tmp_path / "cup_lineups.parquet")
+    monkeypatch.setattr(pl, "read_desks", lambda eve=None: {})  # two other sites: stubbed, like the page
     squad = pd.DataFrame(
         [
             ("Cagliari", "2023-2024", 22, "Simone Scuffet", 22),
@@ -327,6 +363,7 @@ def test_a_page_that_refuses_stops_the_fetch_and_the_tables_are_still_built(on_d
         raise gz.GazzettaRefused("HTTP 403 on the live page")
 
     monkeypatch.setattr(gz, "fetch_live", refused)
+    monkeypatch.setattr(pl, "kickoff_on_its_eve", lambda now=None: False)
     monkeypatch.setattr(gz, "live_state", lambda root=None: {"outcome": "refused"})
     monkeypatch.setattr(gz, "build_table", lambda: built.append("table") or {"captures": 1})
     monkeypatch.setattr(pl, "build", lambda: built.append("press") or {"rows": 1})
@@ -339,3 +376,310 @@ def test_a_page_that_refuses_stops_the_fetch_and_the_tables_are_still_built(on_d
     monkeypatch.setattr(pl, "is_stale", lambda: False)
     out = pl.refresh()
     assert out["fetched"] == "20261205090000.html.gz" and out["fetch_error"] is None and "press" not in out
+
+
+def test_the_page_is_read_hourly_and_every_reading_kept_on_the_eve_of_a_kickoff(on_disk, monkeypatch):
+    fixtures = _fixtures(
+        (601, "2026-2027", "2026-12-12T19:45:00Z", "Inter", "Torino"),
+        (602, "2026-2027", "2026-12-13T14:00:00Z", "Milan", "Parma"),
+    )
+    at = lambda day, hour, minute=0: datetime(2026, 12, day, hour, minute, tzinfo=UTC)  # noqa: E731
+    assert pl.kickoff_on_its_eve(at(11, 12), fixtures) is False  # 31h and 50h out
+    assert pl.kickoff_on_its_eve(at(12, 2), fixtures) is True  # 17h45 before the first kickoff
+    # 75 minutes before the first (a reading that near is no row of any table) and 19h30 before the second
+    assert pl.kickoff_on_its_eve(at(12, 18, 30), fixtures) is False
+    assert pl.kickoff_on_its_eve(at(12, 21), fixtures) is True  # the first is being played, the second is 17h out
+    assert pl.kickoff_on_its_eve(at(13, 15), fixtures) is False  # both kicked off
+    assert pl.kickoff_on_its_eve(at(12, 2).replace(tzinfo=None), fixtures) is True  # a naive time is UTC
+
+    def unreadable():
+        raise OSError("calendar gone")
+
+    monkeypatch.setattr(pl, "fixtures_table", unreadable)
+    assert pl.kickoff_on_its_eve(at(12, 2)) is None  # cannot tell is not "no match"
+
+    asked: list[dict] = []
+    monkeypatch.setattr(gz, "fetch_live", lambda **kw: asked.append(kw))
+    monkeypatch.setattr(gz, "live_state", lambda root=None: {"outcome": "unchanged"})
+    monkeypatch.setattr(gz, "build_table", lambda: {"captures": 1})
+    monkeypatch.setattr(pl, "is_stale", lambda: False)
+    for eve in (True, False, None):
+        monkeypatch.setattr(pl, "kickoff_on_its_eve", lambda now=None, eve=eve: eve)
+        assert pl.refresh(now=at(12, 2))["eve"] is eve
+    assert asked[0] == {"now": at(12, 2), "min_gap_h": gz.LIVE_EVE_GAP_H, "keep_unchanged_h": gz.LIVE_EVE_GAP_H}
+    assert asked[1] == asked[2] == {"now": at(12, 2)}  # the scraper's own pace
+
+
+# --- the other desks ----------------------------------------------------------
+
+
+def _fanta_reading(taken: str, clubs: dict[str, list[str]], pct: int = 90) -> dict:
+    """A reading of fantacalcio.it as its parser hands it: a card per club, in match order."""
+    teams = {
+        club: {
+            "formation": "4-3-3",
+            "starters": [{"pid": 100 + i, "slug": n.lower(), "nome": n, "pct": pct} for i, n in enumerate(names)],
+            "reserves": [{"pid": 900, "slug": "riserva", "nome": f"Riserva {club}", "pct": 5}],
+        }
+        for club, names in clubs.items()
+    }
+    return {"fetched_at": taken, "matchweek": 15, "teams": teams, "ballots": {}}
+
+
+def test_a_desks_reading_is_kept_under_the_time_it_was_read(tmp_path):
+    """The cache holds the last reading: what a desk said before a match was
+    written over by what it said before the next. One file per reading; a page
+    that says the same is kept again once the kept one is too old to stand for
+    the reading (a reading's distance from the kickoff is when it was read)."""
+    import gzip
+    import json
+
+    from scripts.fantacalcio import probabili as pb
+
+    first = _fanta_reading("2026-12-11T08:00:00+00:00", {"Inter": ["Sommer"], "Torino": ["Paleari"]})
+    kept = pb.keep_reading("fantacalcio", first, tmp_path)
+    assert kept == tmp_path / "fantacalcio" / "20261211080000.json.gz"
+    assert json.loads(gzip.decompress(kept.read_bytes())) == first
+    same_later = first | {"fetched_at": "2026-12-11T11:00:00+00:00"}
+    assert pb.keep_reading("fantacalcio", same_later, tmp_path) is None  # three hours on, nothing rewritten
+    assert pb.keep_reading("fantacalcio", first | {"fetched_at": "2026-12-11T14:30:00+00:00"}, tmp_path) is not None
+    changed = _fanta_reading("2026-12-11T15:00:00+00:00", {"Inter": ["Martinez Jo."], "Torino": ["Paleari"]})
+    assert pb.keep_reading("fantacalcio", changed, tmp_path) is not None  # a rewritten page is a reading at once
+    assert pb.keep_reading("sosfanta", first, tmp_path) is not None  # each desk has its own folder
+    assert [p.name for p in sorted((tmp_path / "fantacalcio").iterdir())] == [
+        "20261211080000.json.gz", "20261211143000.json.gz", "20261211150000.json.gz",
+    ]  # fmt: skip
+    # a reading nobody can date is not kept; a newest file nobody can read stands for no reading
+    assert pb.keep_reading("fantacalcio", {"teams": {}}, tmp_path) is None
+    (tmp_path / "fantacalcio" / "20261211160000.json.gz").write_bytes(b"cut off")
+    assert pb.keep_reading("fantacalcio", changed | {"fetched_at": "2026-12-11T16:10:00+00:00"}, tmp_path) is not None
+    assert [r["fetched_at"][11:16] for r in pl.desk_readings("fantacalcio", tmp_path)] == [
+        "08:00", "14:30", "15:00", "16:10",
+    ]  # fmt: skip
+
+
+def test_a_fetched_desk_page_is_archived_and_an_archive_that_fails_never_costs_the_reading(tmp_path, monkeypatch):
+    import json
+
+    import curl_cffi.requests as rq
+
+    from scripts.fantacalcio import probabili as pb
+
+    class Answer:
+        status_code, text = 200, "<html>the page</html>"
+
+    reading = _fanta_reading("2026-12-11T08:00:00+00:00", {"Inter": ["Sommer"], "Torino": ["Paleari"]})
+    monkeypatch.setattr(rq, "get", lambda *a, **k: Answer())
+    monkeypatch.setattr(pb, "DESKS_DIR", tmp_path / "desks")
+    cache = tmp_path / "probabili.json"
+    assert pb._cached_feed("https://desk.example/", cache, lambda page: reading, desk="fantacalcio") == reading
+    assert json.loads(cache.read_text()) == reading and len(pl.desk_readings("fantacalcio", tmp_path / "desks")) == 1
+    # a feed that is no desk (penalty takers, the unavailable list) keeps no reading
+    pb._cached_feed("https://desk.example/", tmp_path / "rigoristi.json", lambda page: reading, refresh=True)
+    assert sorted(p.name for p in (tmp_path / "desks").iterdir()) == ["fantacalcio", "fantacalcio_asked.json"]
+
+    def broken(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pb, "keep_reading", broken)
+    later = reading | {"fetched_at": "2026-12-11T20:00:00+00:00"}
+    assert pb._cached_feed("https://desk.example/", cache, lambda page: later, refresh=True, desk="fantacalcio") == later
+    assert json.loads(cache.read_text()) == later  # the advisor still has its reading
+
+
+def test_a_desks_readings_are_joined_to_the_record_like_the_press_table(tmp_path):
+    """A row per man per reading, with the fixture the page pairs his club in
+    (held to the calendar) and his player id; the desk's own start % in a
+    column of its own. A club whose match the page still shows after it was
+    played has no row: the pair is no fixture still to play."""
+    from scripts.fantacalcio import probabili as pb
+
+    fixtures = _fixtures(
+        (501, "2026-2027", "2026-12-12T19:45:00", "Inter", "Juventus"),
+        (502, "2026-2027", "2026-12-07T19:45:00", "Cagliari", "Como"),  # played before the reading
+    )
+    lineups = pd.DataFrame(
+        [
+            ("Inter", "2026-2027", 10, "Lautaro Martínez", 10),
+            ("Inter", "2026-2027", 13, "Josep Martínez", 13),
+            ("Inter", "2026-2027", 9, "Marcus Thuram", 9),
+            ("Juventus", "2026-2027", 19, "Khéphren Thuram", 19),
+            ("Cagliari", "2026-2027", 33, "Adam Obert", 33),
+        ],
+        columns=["team", "season", "player_id", "player_name", "shirt_number"],
+    )
+    reading = _fanta_reading(
+        "2026-12-11T08:00:00+00:00",
+        {"Inter": ["Martinez Jo.", "Martinez L.", "Cal&#xF2;"], "Juventus": ["Thuram"], "Cagliari": ["Obert"], "Como": ["Butez"]},
+        pct=85,
+    )  # fmt: skip
+    no_cups = lineups.iloc[0:0]  # handed over, so that the table on disk is not read
+    pb.keep_reading("fantacalcio", reading, tmp_path)
+    table = pl.desk_table("fantacalcio", root=tmp_path, fixtures=fixtures, lineups=lineups, cups=no_cups)
+    assert list(table.columns) == pl.DESK_COLUMNS and set(table["match_id"]) == {501}
+    assert set(table["team"]) == {"Inter", "Juventus"}  # Cagliari v Como was played: the page is behind, not a fixture
+    inter = table[(table["team"] == "Inter") & (table["role"] == "starter")].set_index("name")
+    assert inter["player_id"].tolist() == [13, 10, pd.NA] and inter.index.tolist() == ["Martinez Jo.", "Martinez L.", "Calò"]
+    assert set(inter["start_pct"]) == {85.0} and inter["ballot_pct"].isna().all()
+    assert inter["lead_h"].iloc[0] == pytest.approx(35.75) and bool(inter["is_home"].iloc[0]) is True
+    bench = table[(table["team"] == "Inter") & (table["role"] == "bench")]
+    assert bench["name"].tolist() == ["Riserva Inter"] and bench["start_pct"].tolist() == [5.0]
+    assert table.loc[table["team"] == "Juventus", "player_id"].dropna().tolist() == [19]
+
+    # SosFanta names its matches itself, and its eleven is the names under "Titolari"
+    sos = {
+        "fetched_at": "2026-12-11T09:00:00+00:00",
+        "matches": [{"home": "Inter", "away": "Juventus", "kickoff": "2026-12-12T19:45:00.000Z"}],
+        "teams": {
+            "Inter": {
+                "formation": "3-5-2", "kickoff": "2026-12-12T19:45:00.000Z", "starters": ["Martinez L.", "Thuram"],
+                "players": {"Martinez L.": 100, "Thuram": 60, "Martinez Jo.": 5},
+                "out": [{"nome": "Sommer", "status": "squalificato", "note": ""}, {"nome": "Bisseck", "status": "infortunato", "note": ""}],
+                "doubt": [],
+            },
+            # a reading kept before the parser wrote the eleven: its first names are not asked to stand for it
+            "Juventus": {"formation": "4-2-3-1", "players": {"Thuram": 100}, "out": [], "doubt": []},
+        },
+    }  # fmt: skip
+    pb.keep_reading("sosfanta", sos, tmp_path)
+    table = pl.desk_table("sosfanta", root=tmp_path, fixtures=fixtures, lineups=lineups, cups=no_cups)
+    assert set(table["team"]) == {"Inter"}
+    said = table.set_index("name")
+    assert said["role"].to_dict() == {
+        "Martinez L.": "starter", "Thuram": "starter", "Martinez Jo.": "bench", "Sommer": "banned", "Bisseck": "out",
+    }  # fmt: skip
+    assert said.loc["Thuram", "start_pct"] == 60.0 and pd.isna(said.loc["Sommer", "start_pct"])
+    assert said.loc["Thuram", "player_id"] == 9 and said.loc["Martinez Jo.", "player_id"] == 13
+
+    # no reading kept: the columns and no row
+    empty = pl.desk_table("fantacalcio", root=tmp_path / "nothing", fixtures=fixtures, lineups=lineups, cups=no_cups)
+    assert empty.empty and list(empty.columns) == pl.DESK_COLUMNS
+
+
+def test_the_other_desks_are_read_with_the_press_and_hourly_on_the_eve(tmp_path, monkeypatch):
+    """Left to the fantacalcio pages a desk was read when somebody opened one:
+    its archive would have had no reading before most matches. The press step
+    asks both; a reading on file stands for six hours, and on the eve of a
+    kickoff one older than an hour is taken again."""
+    import json
+    from datetime import timedelta
+
+    from scripts.fantacalcio import probabili as pb
+
+    now = datetime.now(UTC)
+    asked: list[str] = []
+
+    def desk(name: str, cache, age_h: float | None):
+        if age_h is not None:
+            cache.write_text(json.dumps({"fetched_at": (now - timedelta(hours=age_h)).isoformat(), "desk": name}))
+
+        def fetch(refresh: bool = False):
+            assert refresh is True  # the step decides when a reading is due; the feed's own clock is not asked twice
+            asked.append(name)
+            return {"fetched_at": f"{name} read"}
+
+        return fetch
+
+    def read(eve):
+        asked.clear()
+        return pl.read_desks(eve=eve), list(asked)
+
+    monkeypatch.setattr(pb, "DESKS_DIR", tmp_path / "desks")
+    monkeypatch.setattr(pb, "CACHE", tmp_path / "probabili.json")
+    monkeypatch.setattr(pb, "SOSFANTA_CACHE", tmp_path / "sosfanta.json")
+    monkeypatch.setattr(pb, "fetch_probabili", desk("fantacalcio", pb.CACHE, 2.0))
+    monkeypatch.setattr(pb, "fetch_sosfanta", desk("sosfanta", pb.SOSFANTA_CACHE, 0.3))
+    on_file = json.loads(pb.SOSFANTA_CACHE.read_text())["fetched_at"]
+    # two hours old on an eve: again; twenty minutes: the reading on file answers
+    assert read(True) == ({"fantacalcio": "fantacalcio read", "sosfanta": on_file}, ["fantacalcio"])
+    assert read(False)[1] == [] and read(None)[1] == []  # no eve (or a calendar nobody could read): six hours
+    pb.CACHE.write_text(json.dumps({"fetched_at": (now - timedelta(hours=6.5)).isoformat()}))
+    assert read(False)[1] == ["fantacalcio"]
+    pb.SOSFANTA_CACHE.unlink()
+    assert read(False)[1] == ["fantacalcio", "sosfanta"]  # no reading on file at all
+
+    # a desk that cannot be read costs neither the other desk nor the step
+    def down(refresh: bool = False):
+        raise ConnectionError("no route")
+
+    monkeypatch.setattr(pb, "fetch_probabili", down)
+    monkeypatch.setattr(pb, "fetch_sosfanta", lambda refresh=False: None)  # nothing cached and nothing fetched
+    assert pl.read_desks(eve=True) == {"fantacalcio": None, "sosfanta": None}
+
+
+def test_a_desk_that_fails_is_not_asked_again_at_every_cycle_and_one_that_refuses_waits_longer(tmp_path, monkeypatch):
+    """The feed serves its last reading on any failure and that reading does
+    not get younger by failing: the step runs every 15 minutes with a kickoff
+    inside 80 hours, and asked a desk that had refused four times an hour until
+    it answered. Every request leaves its outcome on file; the step waits two
+    hours after a failure and six after a refusal, on an eve too."""
+    import json
+    from datetime import timedelta
+
+    import curl_cffi.requests as rq
+
+    from scripts.fantacalcio import probabili as pb
+
+    class Answer:
+        def __init__(self, status_code, text=""):
+            self.status_code, self.text = status_code, text
+
+    calls: list[str] = []
+    page = [Answer(503)]
+
+    def get(url, **_kwargs):
+        calls.append(url)
+        if isinstance(page[0], Exception):
+            raise page[0]
+        return page[0]
+
+    def later(hours: float) -> None:
+        """Move both desks' last request this far into the past."""
+        for desk in pl.DESKS:
+            state = pb.desk_asked(desk)
+            state["asked_at"] = (datetime.fromisoformat(state["asked_at"]) - timedelta(hours=hours)).isoformat()
+            (pb.DESKS_DIR / f"{desk}_asked.json").write_text(json.dumps(state))
+
+    monkeypatch.setattr(rq, "get", get)
+    monkeypatch.setattr(pb, "DESKS_DIR", tmp_path / "desks")
+    monkeypatch.setattr(pb, "CACHE", tmp_path / "probabili.json")
+    monkeypatch.setattr(pb, "SOSFANTA_CACHE", tmp_path / "sosfanta.json")
+    assert pb.desk_asked("fantacalcio") is None  # nobody has asked yet
+
+    assert pl.read_desks(eve=False) == {"fantacalcio": None, "sosfanta": None} and len(calls) == 2
+    assert pb.desk_asked("fantacalcio")["outcome"] == "http 503" and pb.desk_asked("sosfanta")["refused"] is False
+    for eve in (False, True, None, True):  # the next cycles, an eve among them: nobody is asked
+        pl.read_desks(eve=eve)
+    assert len(calls) == 2
+    later(2.1)
+    page[0] = Answer(403)
+    pl.read_desks(eve=True)
+    assert len(calls) == 4 and pb.desk_asked("sosfanta") | {"asked_at": ""} == {
+        "asked_at": "", "outcome": "http 403", "refused": True,
+    }  # fmt: skip
+    later(2.1)
+    pl.read_desks(eve=True)
+    assert len(calls) == 4  # a refusal waits six hours, not two
+    later(4.0)
+    page[0] = ConnectionError("no route")
+    pl.read_desks(eve=True)
+    assert len(calls) == 6 and pb.desk_asked("fantacalcio")["outcome"] == "error ConnectionError"
+    later(2.1)
+    page[0] = Answer(200, "<html>a page the parser cannot read</html>")
+    pl.read_desks(eve=False)
+    assert len(calls) == 8 and pb.desk_asked("fantacalcio")["outcome"] == "unparsed"
+
+    # answered: the reading's own age is the pace again, and a failure before it is forgotten
+    later(2.1)
+    reading = _fanta_reading(datetime.now(UTC).isoformat(), {"Inter": ["Sommer"], "Torino": ["Paleari"]})
+    monkeypatch.setattr(pb, "parse", lambda html: reading)
+    monkeypatch.setattr(pb, "parse_sosfanta", lambda html: reading)
+    assert pl.read_desks(eve=True) == {"fantacalcio": reading["fetched_at"], "sosfanta": reading["fetched_at"]}
+    assert len(calls) == 10 and pb.desk_asked("fantacalcio")["outcome"] == "ok"
+    assert len(pl.desk_readings("fantacalcio", tmp_path / "desks")) == 1  # and the reading is kept
+    pl.read_desks(eve=True)
+    assert len(calls) == 10  # minutes old: not due
+    # a state file nobody can read is no reason to wait (and no reason to fail)
+    (pb.DESKS_DIR / "fantacalcio_asked.json").write_text("{not json")
+    assert pb.desk_asked("fantacalcio") is None and pl._desk_may_be_asked(None, pd.Timestamp.now(tz="UTC"))
+    assert pl._desk_may_be_asked({"outcome": "http 500", "asked_at": "when?"}, pd.Timestamp.now(tz="UTC"))

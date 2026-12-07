@@ -52,6 +52,7 @@ CUP_LINEUPS_PATH = DATA_DIR / "external" / "espn" / "cup_lineups.parquet"
 
 MIN_LEAD_MIN = 90
 MAX_LEAD_DAYS = 8
+EVE_H = 18.0  # a kickoff this near: the page is read hourly and every reading kept (the predictor's nearest band)
 FUZZY_WITH_NUMBER = 0.72  # a misspelt name beside the right shirt number
 FUZZY_ALONE = 0.88
 
@@ -139,10 +140,15 @@ def attach_fixtures(table: pd.DataFrame, fixtures: pd.DataFrame) -> pd.DataFrame
 
 
 def _words(name: Any) -> tuple[list[str], list[str]]:
-    """(the words of a name, its initials), folded: "Martinez L." -> (["martinez"], ["l"])."""
-    folded = _fold(str(name or "").replace("'", "").replace("’", "").replace("-", " "))
-    parts = folded.split()
-    return [w for w in parts if len(w) > 1], [w for w in parts if len(w) == 1]
+    """(the words of a name, its initials), folded: "Martinez L." -> (["martinez"], ["l"]).
+    A short word written with a full stop is the start of a first name too:
+    "Esposito Se." -> (["esposito"], ["se"]), which is how the fantacalcio desks
+    tell Sebastiano from Salvatore."""
+    raw = str(name or "").replace("'", "").replace("’", "").replace("-", " ")
+    short = {_fold(token) for token in raw.split() if token.endswith(".") and len(token) <= 4}
+    parts = _fold(raw).split()
+    initial = [len(w) == 1 or w in short for w in parts]
+    return [w for w, i in zip(parts, initial) if not i], [w for w, i in zip(parts, initial) if i]
 
 
 def fits(press_name: Any, full_name: Any) -> bool:
@@ -166,6 +172,14 @@ def _fits(press_name: str, full_name: str) -> bool:
         elif word not in joined or len(word) < 4:
             return False
     return all(any(w.startswith(i) for w in rest) for i in initials)
+
+
+def _fits_whole(press_name: str, full_name: str) -> bool:
+    """``fits`` with every word of the page's name a WHOLE word of his: "Obert"
+    is Adam Obert's name and only letters inside Roberto Gagliardini's."""
+    words, _ = _words(press_name)
+    his, _ = _words(full_name)
+    return bool(words) and all(word in his for word in words)
 
 
 def _alike(press_name: Any, full_name: Any) -> float:
@@ -294,7 +308,10 @@ def identify(name: Any, number: Any, team: str, season: str, squads: dict[tuple[
         if len(fitting) == 1:
             return ids[fitting[0]]
         if len(fitting) > 1:
-            return None  # two men of the squad are written that way and the number does not say which
+            # two men of the squad are written that way and the number does not say which: the one whose
+            # name holds the page's words whole, when there is one such man, else nobody
+            whole = [i for i in fitting if _fits_whole(str(name or ""), str(men["player_name"].iloc[i]))]
+            return ids[whole[0]] if len(whole) == 1 else None
         if step == 0:
             alike = [_alike(name, full) for full in men["player_name"]]
             close = [i for i in range(len(men)) if wore[i] and alike[i] >= FUZZY_WITH_NUMBER]
@@ -372,6 +389,156 @@ def build(
     }
 
 
+# ---------------------------------------------------------------------------
+# the other desks
+# ---------------------------------------------------------------------------
+
+# Two more desks publish a probable eleven per club, each with its own start % per man:
+# fantacalcio.it and SosFanta (``scripts/fantacalcio/probabili.py`` fetches them for the fantacalcio
+# advisor and, since 2026-12-07, keeps every reading dated under ``data/external/desks/``). Their
+# history starts that day: nothing is measured on them yet and nothing served reads them.
+DESKS = ("fantacalcio", "sosfanta")
+# A desk that did not answer is asked again no sooner than this (the press page's
+# own pace), and one that refused (401 / 403 / 429) waits longer: the step runs
+# every 15 minutes, and every retry of a refusal is a vote for a longer one.
+DESK_RETRY_H = 2.0
+DESK_REFUSED_WAIT_H = 6.0
+DESK_COLUMNS = [*PRESS_COLUMNS, "start_pct"]
+
+
+def desk_readings(desk: str, root: Path | None = None) -> list[dict[str, Any]]:
+    """Every kept reading of a desk's page, oldest first. A file that cannot be
+    read is left out and said."""
+    import gzip
+    import json
+
+    from scripts.fantacalcio.probabili import DESKS_DIR
+
+    out = []
+    for path in sorted(((root or DESKS_DIR) / desk).glob("*.json.gz")):
+        try:
+            reading = json.loads(gzip.decompress(path.read_bytes()))
+        except (OSError, EOFError, ValueError) as exc:
+            log.warning("press: the %s reading %s cannot be read (%s)", desk, path.name, exc)
+            continue
+        if isinstance(reading, dict) and isinstance(reading.get("teams"), dict) and reading.get("fetched_at"):
+            out.append(reading)
+        else:
+            log.warning("press: the %s reading %s is not a reading of the page", desk, path.name)
+    return out
+
+
+def _desk_pairs(reading: dict[str, Any]) -> list[tuple[str, str]]:
+    """The matches a reading is about, as the page pairs its clubs: SosFanta
+    lists them; fantacalcio.it draws one card per club in match order, home
+    side first. A pair is only what the page says: ``attach_fixtures`` holds it
+    to the calendar (a pair that is no fixture still to play has no row)."""
+    listed = reading.get("matches")
+    if isinstance(listed, list):
+        return [
+            (str(m["home"]), str(m["away"])) for m in listed if isinstance(m, dict) and m.get("home") and m.get("away")
+        ]
+    clubs = list(reading["teams"])
+    return [(clubs[i], clubs[i + 1]) for i in range(0, len(clubs) - 1, 2)]
+
+
+def _desk_men(block: dict[str, Any]) -> list[tuple[str, str, float | None]] | None:
+    """(name, role, the desk's start %) for each man a club's block lists, or
+    None when the block does not say who its eleven is (a SosFanta reading kept
+    before the parser wrote ``starters``: the first eleven names are not asked
+    to stand for it)."""
+    from html import unescape
+
+    def text(name: Any) -> str:
+        return unescape(str(name or "")).strip()
+
+    men: list[tuple[str, str, float | None]] = []
+    starters = block.get("starters")
+    if not isinstance(starters, list):
+        return None
+    if isinstance(block.get("players"), dict):  # SosFanta: names, a % per name
+        share = {text(n): pct for n, pct in block["players"].items()}
+        eleven = [text(n) for n in starters]
+        men += [(n, "starter", share.get(n)) for n in eleven]
+        men += [(n, "bench", pct) for n, pct in share.items() if n not in eleven]
+        for row in block.get("out") or []:
+            banned = "squalific" in str(row.get("status") or "").lower()
+            men.append((text(row.get("nome")), "banned" if banned else "out", None))
+    else:  # fantacalcio.it: a row per man
+        men += [(text(r.get("nome")), "starter", r.get("pct")) for r in starters if isinstance(r, dict)]
+        men += [
+            (text(r.get("nome")), "bench", r.get("pct")) for r in block.get("reserves") or [] if isinstance(r, dict)
+        ]
+    return [(n, role, None if pct is None else float(pct)) for n, role, pct in men if n]
+
+
+def desk_rows(reading: dict[str, Any]) -> list[dict[str, Any]]:
+    """One reading as rows of the parsed-capture shape (a row per man, with the
+    match the page puts his club in), ready for ``attach_fixtures``."""
+    from config.team_names import normalize_team
+
+    taken = pd.Timestamp(reading["fetched_at"])
+    taken = taken.tz_localize("UTC") if taken.tzinfo is None else taken.tz_convert("UTC")
+    rows: list[dict[str, Any]] = []
+    for pair in _desk_pairs(reading):
+        home, away = normalize_team(pair[0]), normalize_team(pair[1])
+        for club, team in zip(pair, (home, away)):
+            block = reading["teams"].get(club)
+            men = _desk_men(block) if isinstance(block, dict) else None
+            for name, role, pct in men or []:
+                rows.append(
+                    {
+                        "captured_at": taken,
+                        "home": home,
+                        "away": away,
+                        "team": team,
+                        "is_home": team == home,
+                        "formation": block.get("formation"),
+                        "coach": None,
+                        "name": name,
+                        "number": float("nan"),
+                        "role": role,
+                        "note": None,
+                        "warned": False,
+                        "ballot_pct": float("nan"),
+                        "start_pct": pct,
+                    }
+                )
+    return rows
+
+
+def desk_table(
+    desk: str,
+    *,
+    root: Path | None = None,
+    fixtures: pd.DataFrame | None = None,
+    lineups: pd.DataFrame | None = None,
+    cups: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """A desk's kept readings joined to the record like the press table
+    (``DESK_COLUMNS``: the same columns plus the desk's own ``start_pct``; a
+    man's ``ballot_pct`` is blank, the desks give no share of a place): each
+    row's fixture by the pair the page names and the calendar, each name's
+    player id with the squads as they stood on the day of the reading. Empty,
+    with the columns, when no reading is kept."""
+    empty = pd.DataFrame(columns=DESK_COLUMNS)
+    rows = [row for reading in desk_readings(desk, root) for row in desk_rows(reading)]
+    if not rows:
+        return empty
+    fixtures = fixtures_table() if fixtures is None else fixtures
+    if lineups is None:
+        lineups = _sheets(LINEUPS_PATH)
+    if cups is None and CUP_LINEUPS_PATH.exists():
+        cups = _sheets(CUP_LINEUPS_PATH)
+    joined = attach_fixtures(pd.DataFrame(rows), fixtures)
+    if joined.empty:
+        return empty
+    joined = attach_players(joined, squad_lists(lineups, cups))
+    return joined.sort_values(["kickoff_utc", "match_id", "captured_at", "team"], kind="stable")[
+        DESK_COLUMNS
+    ].reset_index(drop=True)
+
+
 def _sheets(path: Path) -> pd.DataFrame:
     """The columns a squad list is made of; ``date`` when the table has it
     (both of the record's do: without it nobody's first sheet can be dated)."""
@@ -393,21 +560,102 @@ def is_stale(out_path: Path | None = None, probabili_path: Path | None = None) -
     return any(p.exists() and p.stat().st_mtime > written for p in (probabili_path, LINEUPS_PATH, CUP_LINEUPS_PATH))
 
 
+def kickoff_on_its_eve(now: Any = None, fixtures: pd.DataFrame | None = None) -> bool | None:
+    """Does a league match kick off inside the next ``EVE_H`` hours (and not
+    inside ``MIN_LEAD_MIN``: a reading that near is no row of any table)?
+    None when the calendar cannot be read."""
+    at = pd.Timestamp(now) if now is not None else pd.Timestamp.now(tz="UTC")
+    at = at.tz_localize("UTC") if at.tzinfo is None else at.tz_convert("UTC")
+    if fixtures is None:
+        try:
+            fixtures = fixtures_table()
+        except Exception as exc:  # the calendar is another module's files: unreadable is not "no match"
+            log.warning("press line-ups: the calendar could not be read (%s: %s)", type(exc).__name__, exc)
+            return None
+    lead_h = (pd.to_datetime(fixtures["kickoff_utc"], utc=True) - at).dt.total_seconds() / 3600.0
+    return bool(((lead_h * 60 >= MIN_LEAD_MIN) & (lead_h <= EVE_H)).any())
+
+
+def _desk_may_be_asked(asked: dict | None, now: pd.Timestamp) -> bool:
+    """May a desk's page be asked now, given how its last request went
+    (``probabili.desk_asked``)? Always after one that was answered (the age of
+    the reading on file is the pace then) or with nothing written down; after
+    one that failed only ``DESK_RETRY_H`` later, ``DESK_REFUSED_WAIT_H`` when
+    the site refused."""
+    if not asked or asked.get("outcome") == "ok":
+        return True
+    at = pd.to_datetime(str(asked.get("asked_at") or ""), utc=True, errors="coerce")
+    if pd.isna(at):
+        return True
+    wait_h = DESK_REFUSED_WAIT_H if asked.get("refused") else DESK_RETRY_H
+    return (now - at).total_seconds() >= wait_h * 3600
+
+
+def read_desks(eve: bool | None = None, now: Any = None) -> dict[str, str | None]:
+    """A reading of each other desk for its archive: the fantacalcio feeds' own
+    fetch, which keeps what it reads (``probabili.keep_reading``). Left to the
+    fantacalcio pages alone a desk was read when somebody opened one. A reading
+    on file stands for six hours, one hour on the eve of a kickoff; a desk whose
+    last request failed is not asked again before ``DESK_RETRY_H`` (a refusal:
+    ``DESK_REFUSED_WAIT_H``), because the reading on file does not get younger
+    by failing and this step runs every 15 minutes. Answers when each desk's
+    reading on file was taken; a desk that cannot be read keeps its last one
+    (the feed's rule), and nothing here raises: the press's own page and the
+    tables do not wait."""
+    import json
+
+    from scraper import gazzetta_probabili as gz
+    from scripts.fantacalcio import probabili as pb
+
+    at = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
+    at = at.tz_localize("UTC") if at.tzinfo is None else at.tz_convert("UTC")
+    out: dict[str, str | None] = {}
+    for desk, fetch, cache in (
+        ("fantacalcio", "fetch_probabili", pb.CACHE),
+        ("sosfanta", "fetch_sosfanta", pb.SOSFANTA_CACHE),
+    ):
+        try:
+            try:
+                reading = json.loads(cache.read_text())
+            except (OSError, ValueError):
+                reading = None
+            age_h = pb.feed_age_h(reading)
+            due = age_h is None or age_h >= (gz.LIVE_EVE_GAP_H if eve else pb.CACHE_TTL_H)
+            if due and _desk_may_be_asked(pb.desk_asked(desk), at):
+                reading = getattr(pb, fetch)(refresh=True)
+            out[desk] = reading.get("fetched_at") if isinstance(reading, dict) else None
+        except Exception as exc:  # noqa: BLE001 - an archive of another site's page never stops this step
+            log.warning("press line-ups: the %s desk could not be read (%s: %s)", desk, type(exc).__name__, exc)
+            out[desk] = None
+    return out
+
+
 def refresh(now: Any = None) -> dict[str, Any]:
     """The scheduled step: ask the page (at most once in the scraper's own
     minimum gap), parse the captures that are new, join them to the record
-    when the table is behind. A page that refuses or cannot be reached stops
-    the fetch, never the build: ``fetch_error`` says which."""
+    when the table is behind. On the eve of a kickoff the page is asked hourly
+    and every reading is kept, changed or not (the distance a fixture is
+    served at is when its page was last READ); otherwise every two hours, an
+    unchanged page kept once the newest capture is six hours old. A page that
+    refuses or cannot be reached stops the fetch, never the build:
+    ``fetch_error`` says which. The two other desks are read for their
+    archive in the same step (``read_desks``)."""
     from scraper import gazzetta_probabili as gz
 
     out: dict[str, Any] = {"fetched": None, "fetch_error": None}
+    eve = kickoff_on_its_eve(now)
+    out["eve"] = eve
     try:
-        written = gz.fetch_live(now=now)
+        if eve:
+            written = gz.fetch_live(now=now, min_gap_h=gz.LIVE_EVE_GAP_H, keep_unchanged_h=gz.LIVE_EVE_GAP_H)
+        else:
+            written = gz.fetch_live(now=now)
         out["fetched"] = written.name if written else None
     except gz.GazzettaRefused as exc:
         out["fetch_error"] = str(exc)
         log.warning("press line-ups: %s; building from the captures on disk", exc)
     out["outcome"] = gz.live_state().get("outcome")
+    out["desks"] = read_desks(eve)
     out["table"] = gz.build_table()
     if is_stale():
         out["press"] = build()

@@ -792,6 +792,43 @@ def test_what_was_said_before_a_played_match_is_not_rewritten_after_it(world, qu
     assert "Inter vs Torino" not in _generate(world, OPEN)["matches"]
 
 
+def test_what_was_said_stays_on_file_through_the_day_after_when_the_fixture_list_lets_the_match_go(
+    world, quick_model
+):
+    """The fixture list drops a match once it has kicked off; the club page
+    grades the prediction against the official sheet for half a day after."""
+    _fixture_list(world["fixtures"], [("2026-12-01", "Inter", "Milan"), ("2026-12-05", "Roma", "Inter")])
+    said = _generate(world, OPEN)["matches"]["Inter vs Milan"]
+    assert len(said["home_lineup"]["predicted_xi"]) == 11
+
+    _fixture_list(world["fixtures"], [("2026-12-05", "Roma", "Inter")])  # kicked off: the list has let it go
+
+    def on(day):
+        return lp.generate_lineup_predictions(
+            fixtures_path=world["fixtures"],
+            out_path=world["out"],
+            archive_dir=world["archive"],
+            squads=world["squads"],
+            gate=OPEN,
+            today=pd.Timestamp(day),
+        )
+
+    for day in ("2026-12-01", "2026-12-02"):
+        out = on(day)
+        assert out["matches"]["Inter vs Milan"] == said, day  # as it stood, not made again
+        assert out["match_count"] == 2 and set(out["teams"]) == {"Roma", "Inter"}
+        # the club's own entry is the eleven for its next match, not the kept one
+        assert out["teams"]["Inter"] == out["matches"]["Roma vs Inter"]["away_lineup"]
+    assert "Inter vs Milan" not in on("2026-12-03")["matches"]
+
+    # an entry nobody can date is nobody's, and a fixture still to come that left the list is not kept
+    doc = json.loads(world["out"].read_text())
+    doc["matches"]["Lecce vs Como"] = {"match": "Lecce vs Como", "home_lineup": {}}
+    doc["matches"]["Inter vs Monza"] = {"match": "Inter vs Monza", "date": "2026-12-09", "home_lineup": {}}
+    world["out"].write_text(json.dumps(doc))
+    assert set(on("2026-12-03")["matches"]) == {"Roma vs Inter"}
+
+
 def test_no_fixture_on_file_writes_nothing(world, quick_model):
     assert _generate(world, OPEN) == {} and not world["out"].exists()
     _fixture_list(world["fixtures"], [])
@@ -973,12 +1010,12 @@ def test_the_pipeline_predicts_line_ups_only_when_the_file_is_behind(monkeypatch
     monkeypatch.setattr(lp, "is_stale", lambda *a, **k: False)
     monkeypatch.setattr(lp, "generate_lineup_predictions", lambda **k: calls.append("run") or {"match_count": 3})
     summary: dict = {"errors": []}
-    pipeline._refresh_lineup_predictions(summary)
+    pipeline.refresh_lineup_predictions(summary)
     assert calls == ["press"] and "lineup_predictions_updated" not in summary
 
     # the press's page is asked first: a new capture is a source of the file
     monkeypatch.setattr(lp, "is_stale", lambda *a, **k: True)
-    pipeline._refresh_lineup_predictions(summary)
+    pipeline.refresh_lineup_predictions(summary)
     assert calls == ["press", "press", "run"]
     assert summary["lineup_predictions_updated"] is True and summary["errors"] == []
 
@@ -992,7 +1029,7 @@ def test_a_press_page_that_refuses_or_a_press_step_that_breaks_does_not_stop_the
     monkeypatch.setattr(lp, "generate_lineup_predictions", lambda **k: calls.append("run") or {"match_count": 3})
     monkeypatch.setattr(press_lineups, "refresh", lambda: {"fetch_error": "HTTP 403 on the live page"})
     summary: dict = {"errors": []}
-    pipeline._refresh_lineup_predictions(summary)
+    pipeline.refresh_lineup_predictions(summary)
     assert summary["errors"] == ["Press line-ups: HTTP 403 on the live page"] and calls == ["run"]
 
     def broken():
@@ -1000,7 +1037,7 @@ def test_a_press_page_that_refuses_or_a_press_step_that_breaks_does_not_stop_the
 
     monkeypatch.setattr(press_lineups, "refresh", broken)
     summary = {"errors": []}
-    pipeline._refresh_lineup_predictions(summary)
+    pipeline.refresh_lineup_predictions(summary)
     assert calls == ["run", "run"] and summary["lineup_predictions_updated"] is True
 
 
@@ -1016,9 +1053,84 @@ def test_a_line_up_run_that_fails_is_in_the_summary_and_does_not_stop_the_pipeli
     monkeypatch.setattr(lp, "is_stale", lambda *a, **k: True)
     monkeypatch.setattr(lp, "generate_lineup_predictions", broken)
     summary: dict = {"errors": []}
-    pipeline._refresh_lineup_predictions(summary)
+    pipeline.refresh_lineup_predictions(summary)
     assert summary["errors"] == ["Lineup predictions: lineups.parquet has no column role"]
     assert "lineup_predictions_updated" not in summary
+
+
+def test_the_daily_runs_take_the_gate_again_when_the_press_table_grew_past_it_and_the_clock_never_does(monkeypatch):
+    from scripts.data import press_lineups
+    from scripts.pipeline import run_full_pipeline as pipeline
+
+    calls: list[str] = []
+    monkeypatch.setattr(press_lineups, "refresh", lambda: calls.append("press") or {})
+    monkeypatch.setattr(lp, "is_stale", lambda *a, **k: calls[-1] == "gate")  # a new gate is a source of the file
+    monkeypatch.setattr(lp, "generate_lineup_predictions", lambda **k: calls.append("run") or {"match_count": 3})
+    monkeypatch.setattr(lp, "validate", lambda **k: calls.append("gate") or {})
+    behind: dict | None = {"measured_on": 568, "on_file": 590}
+    monkeypatch.setattr(lp, "gate_behind_the_press", lambda: behind)
+
+    summary: dict = {"errors": []}
+    pipeline.refresh_lineup_predictions(summary)  # the match clock's call: the walk-forward takes minutes
+    assert calls == ["press"] and "lineup_gate_retaken" not in summary
+    pipeline.refresh_lineup_predictions(summary, retake_gate=True)
+    assert calls == ["press", "press", "gate", "run"] and summary["lineup_gate_retaken"] is True
+
+    behind = None
+    calls.clear()
+    pipeline.refresh_lineup_predictions(summary := {"errors": []}, retake_gate=True)
+    assert calls == ["press"] and "lineup_gate_retaken" not in summary
+
+    # a walk-forward that raises is in the summary and the elevens are still made on the gate on file
+    def broken(**_k):
+        raise lp.LineupRecordUnusable("lineups.parquet has no column role")
+
+    behind = {"measured_on": 568, "on_file": 590}
+    monkeypatch.setattr(lp, "validate", broken)
+    monkeypatch.setattr(lp, "is_stale", lambda *a, **k: True)
+    calls.clear()
+    pipeline.refresh_lineup_predictions(summary := {"errors": []}, retake_gate=True)
+    assert summary["errors"] == ["Line-up gate: lineups.parquet has no column role"]
+    assert calls == ["press", "run"] and summary["lineup_predictions_updated"] is True
+
+
+def test_the_match_clock_keeps_the_elevens_up_with_their_sources_last_and_only_with_a_kickoff_ahead(monkeypatch):
+    """The press's page was read by the morning and the evening run alone: one
+    rewritten at noon on a match day reached the elevens after the afternoon's
+    kickoffs."""
+    import ast
+    import inspect
+    from datetime import UTC, datetime, timedelta
+
+    from scripts.pipeline import run_full_pipeline as pipeline
+    from scripts.pipeline import scheduler
+
+    now = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+    asked: list[dict] = []
+
+    def refresh(summary, **kw):
+        asked.append(kw)
+        summary["lineup_predictions_updated"] = True
+
+    monkeypatch.setattr(pipeline, "refresh_lineup_predictions", refresh)
+    played = {"match": "Inter vs Torino", "kickoff_utc": now - timedelta(hours=2)}
+    ahead = {"match": "Milan vs Parma", "kickoff_utc": now + timedelta(hours=26)}
+    assert scheduler._lineups_follow_their_sources([played], now) is None and asked == []
+    assert scheduler._lineups_follow_their_sources([], now) is None and asked == []
+    assert scheduler._lineups_follow_their_sources([played, ahead], now) == {"lineup_predictions_updated": True}
+    assert asked == [{}]  # the gate is the daily runs' to take again, never the clock's
+
+    def broken(summary, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pipeline, "refresh_lineup_predictions", broken)
+    assert scheduler._lineups_follow_their_sources([ahead], now) is None  # the cycle goes on
+
+    # LAST in the cycle: every stage of the clock (the T-30 commit among them) has been dispatched before it
+    body = ast.parse(inspect.getsource(scheduler.run_pre_kickoff_monitor)).body[0].body
+    step, end = body[-2], body[-1]
+    assert isinstance(end, ast.Return) and isinstance(step, ast.Expr) and isinstance(step.value, ast.Call)
+    assert step.value.func.id == "_lineups_follow_their_sources"
 
 
 def test_both_pipeline_paths_predict_line_ups_after_their_fixture_list_is_written():
@@ -1033,8 +1145,8 @@ def test_both_pipeline_paths_predict_line_ups_after_their_fixture_list_is_writte
         tree = ast.parse(inspect.getsource(function))
         return [n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
 
-    assert "_refresh_lineup_predictions" in calls(pipeline.run_incremental)
-    assert "_refresh_lineup_predictions" in calls(pipeline.run_pipeline)
+    assert "refresh_lineup_predictions" in calls(pipeline.run_incremental)
+    assert "refresh_lineup_predictions" in calls(pipeline.run_pipeline)
 
 
 def test_the_weekly_job_re_takes_the_gate_and_says_what_it_measured(monkeypatch):

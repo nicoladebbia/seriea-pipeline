@@ -116,6 +116,8 @@ INJURIES_DIR = DATA_DIR / "external" / "injuries"
 FIXTURES_PATH = DATA_DIR / "upcoming" / "predictions.json"
 OUT_PATH = DATA_DIR / "upcoming" / "lineup_predictions.json"
 ARCHIVE_DIR = DATA_DIR / "lineup_history"
+# a match the fixture list no longer holds keeps its entry on its day and the day after
+KEEP_SAID_DAYS = 1
 BACKTEST_PATH = DATA_DIR / "models" / "lineup" / "backtest.json"
 
 WINDOW = 10  # club matches a man's habits are read from
@@ -514,6 +516,12 @@ class PressIndex:
             self._at.setdefault((int(pair[0]), str(pair[1])), {})[pair[2]] = np.asarray(idx)
         kick = table.drop_duplicates(["match_id", "team"])
         self._kickoff = {(int(r.match_id), str(r.team)): r.kickoff_utc for r in _each(kick)}
+        # the distances from the kickoff each club-match was read at (the gate scores each band on its own)
+        self._bands: dict[tuple[int, str], set[tuple[float, float]]] = {}
+        for r in _each(table.drop_duplicates(["match_id", "team", "captured_at"])):
+            band = _band_of(float(r.lead_h))
+            if band is not None:
+                self._bands.setdefault((int(r.match_id), str(r.team)), set()).add(band)
         self._made: dict[tuple[int, str, Any], PressSheet | None] = {}
 
     def __len__(self) -> int:
@@ -522,6 +530,16 @@ class PressIndex:
     @property
     def club_matches(self) -> list[tuple[int, str]]:
         return list(self._at)
+
+    def played(self, now: Any = None) -> int:
+        """The readings a backtest can score or learn from: one per played
+        club-match per distance from the kickoff it was read at
+        (``PRESS_LEAD_BANDS_H``). A page of the eve recovered for a match that
+        already had one of three days out is a reading more: the eve's verdict
+        is counted on it. A fixture still to play is none."""
+        at = pd.Timestamp(now_utc() if now is None else now)
+        at = at.tz_localize("UTC") if at.tzinfo is None else at.tz_convert("UTC")
+        return sum(len(self._bands.get(key, ())) for key, kickoff in self._kickoff.items() if pd.Timestamp(kickoff) < at)
 
     def _sheet(self, match_id: int, team: str, stamp: Any) -> PressSheet | None:
         key = (match_id, team, stamp)
@@ -1253,6 +1271,7 @@ def _formation_hit_rate(histories: dict[str, ClubHistory], train_from: str, pres
 
 
 PRESS_MIN_TRAIN_MATCHES = 200  # club-matches with a capture to learn the press from before a season is scored
+PRESS_REGATE_MORE = 20  # readings of played club-matches beyond what the gate measured: taken again
 PRESS_MIN_BAND_MATCHES = 100  # ... and scored at one distance from the kickoff before that distance has a verdict
 
 
@@ -1543,11 +1562,86 @@ def _press_backtest(
     }
 
 
+def load_desks() -> dict[str, pd.DataFrame]:
+    """The other desks' kept readings joined to the record, one table a desk
+    (``press_lineups.desk_table``). A desk whose table cannot be built is left
+    out and said: the gate's own numbers do not wait for it."""
+    from scripts.data import press_lineups
+
+    tables = {}
+    for desk in press_lineups.DESKS:
+        try:
+            tables[desk] = press_lineups.desk_table(desk)
+        except Exception as exc:  # noqa: BLE001 - a number to watch never costs the gate
+            log.warning("line-ups: the %s readings could not be joined (%s: %s)", desk, type(exc).__name__, exc)
+    return tables
+
+
+def desks_record(
+    histories: dict[str, ClubHistory], desks: dict[str, pd.DataFrame] | None, press: PressIndex | None = None
+) -> dict[str, dict]:
+    """How many of each other desk's eleven started, on the club-matches played
+    since its readings are kept: each on the desk's newest reading before the
+    kickoff, and by distance from it on the newest reading inside the band
+    (``PRESS_LEAD_BANDS_H``). ``press_eleven_right`` is the press's own eleven
+    on the same club-matches where it has a capture too.
+
+    Numbers to watch, not a gate: nothing served reads a desk. A desk becomes
+    an input of the model through ``ClubHistory.rows`` and a walk-forward of
+    its own, once its readings span enough played club-matches to fit on."""
+    out: dict[str, dict] = {}
+    for desk, table in (desks or {}).items():
+        block: dict[str, Any] = {
+            "readings": int(table["captured_at"].nunique()) if len(table) else 0,
+            "since": pd.Timestamp(table["captured_at"].min()).isoformat() if len(table) else None,
+            "club_matches": 0,
+            "eleven_right": None,
+            "press_eleven_right": None,
+            "press_club_matches": 0,
+            "by_lead": {},
+        }
+        out[desk] = block
+        if not len(table):
+            continue
+        index = PressIndex(table)
+        played = [
+            (match_id, team)
+            for match_id, team in index.club_matches
+            if team in histories and match_id in histories[team].index_of
+        ]
+        right, beside = [], []
+        by_band: dict[tuple[float, float], list[float]] = {band: [] for band in PRESS_LEAD_BANDS_H}
+        for match_id, team in played:
+            started = _who_started(histories[team], match_id)
+            newest = index.latest(match_id, team)
+            if newest is None:
+                continue  # no reading of it names enough of its eleven
+            right.append(_page_right(newest, started))
+            page = press.latest(match_id, team) if press is not None else None
+            if page is not None:
+                beside.append(_page_right(page, started))
+            for sheet in index.for_training(match_id, team):
+                band = _band_of(sheet.lead_h)
+                if band is not None:
+                    by_band[band].append(_page_right(sheet, started))
+        block["club_matches"] = len(right)
+        block["eleven_right"] = round(float(np.mean(right)), 3) if right else None
+        block["press_club_matches"] = len(beside)
+        block["press_eleven_right"] = round(float(np.mean(beside)), 3) if beside else None
+        block["by_lead"] = {
+            f"{lo:g}-{hi:g}h": {"club_matches": len(hits), "eleven_right": round(float(np.mean(hits)), 3)}
+            for (lo, hi), hits in by_band.items()
+            if hits
+        }
+    return out
+
+
 def validate(
     squads: pd.DataFrame | None = None,
     *,
     cups: pd.DataFrame | None = None,
     press: PressIndex | None = None,
+    desks: dict[str, pd.DataFrame] | None = None,
     test_seasons: tuple[str, ...] | None = None,
     train_from: str = TRAIN_FROM,
     out_path: Path | None = None,
@@ -1559,11 +1653,12 @@ def validate(
     ``train_from``). ``gate[horizon].passed`` is what ``generate_lineup_predictions``
     reads before it writes a start probability, and ``press.ships`` before it
     hands a fixture to the model that reads the press. With no ``squads`` the
-    record, the sheets outside the league and the press table are read from
-    disk; with ``squads``, ``cups`` and ``press`` are what the caller passes.
+    record, the sheets outside the league, the press table and the other
+    desks' readings are read from disk; with ``squads``, ``cups``, ``press``
+    and ``desks`` are what the caller passes.
     """
     if squads is None:
-        squads, cups, press = load_squads(), load_cup_sheets(), load_press()
+        squads, cups, press, desks = load_squads(), load_cup_sheets(), load_press(), load_desks()
     histories = club_histories(squads, cups)
     result: dict[str, Any] = {
         "generated_at": now_utc().isoformat(),
@@ -1576,6 +1671,8 @@ def validate(
                 "matches": int(cups["match_id"].nunique()) if cups is not None and len(cups) else 0,
             },
             "press_club_matches": len(press) if press is not None else 0,
+            # ... of which already played: ``gate_behind_the_press`` holds the table on disk to this
+            "press_played_readings": press.played() if press is not None else 0,
         },
         "horizons": {},
         "gate": {},
@@ -1633,6 +1730,11 @@ def validate(
             "test_seasons": total["test_seasons"],
         }
     result["press"] = _press_backtest(histories, press, record_scored, train_from)
+    try:
+        result["desks"] = desks_record(histories, desks, press)
+    except Exception as exc:  # noqa: BLE001 - two other sites' tables never cost the gate file
+        log.warning("lineup gate: the other desks could not be scored (%s: %s)", type(exc).__name__, exc)
+        result["desks"] = {"error": f"{type(exc).__name__}: {exc}"}
     result["bans"] = _measured_bans(histories, train_from)
     result["formation"] = _formation_hit_rate(histories, train_from, press)
     if write:
@@ -1640,6 +1742,39 @@ def validate(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(out_path, result, indent=2)
     return result
+
+
+def gate_behind_the_press(path: Path | None = None, press: PressIndex | None = None) -> dict | None:
+    """Has the press table grown past what the gate file measured? The answer
+    when it has (``measured_on``, ``on_file``), else None.
+
+    The press model is fitted at every run on all the captures on disk; its
+    verdict (which distances from the kickoff it is served at) is the gate
+    file's. Captures recovered from the archive land for days after a gate was
+    taken, and a distance one round short of its hundred club-matches stayed
+    on the record's model until the weekly job. ``PRESS_REGATE_MORE`` readings
+    of played club-matches more than the gate saw (one round's page; a reading
+    is a club-match at one distance from its kickoff, ``PressIndex.played``) is
+    a gate to take again. A gate file that is absent or unreadable is not this rule's to mend
+    (the weekly job writes it; ``check_lineup_predictions`` names it)."""
+    try:
+        data = json.loads((path or BACKTEST_PATH).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    press = load_press() if press is None else press
+    if press is None:
+        return None
+    inputs = data.get("inputs")
+    measured = inputs.get("press_played_readings") if isinstance(inputs, dict) else None
+    on_file = press.played()
+    # a gate taken before the count was kept measured nobody knows how many: taken again once
+    if isinstance(measured, bool) or not isinstance(measured, int):
+        return {"measured_on": None, "on_file": on_file}
+    if on_file - measured < PRESS_REGATE_MORE:
+        return None
+    return {"measured_on": measured, "on_file": on_file}
 
 
 def read_gate(path: Path | None = None) -> dict[int, dict]:
@@ -2187,7 +2322,9 @@ def generate_lineup_predictions(
 ) -> dict:
     """Predict every club's next eleven (and, provisionally, the one after) and
     write the file. A fixture the record already holds keeps the entry it had:
-    what was predicted for a played match is not rewritten after it.
+    what was predicted for a played match is not rewritten after it, and stays
+    on file through the day after it when the fixture list has let it go
+    (``KEEP_SAID_DAYS``).
 
     With no ``squads`` everything is read from disk (the record, the sheets
     outside the league, the press table, the cup ties still to play); with
@@ -2292,6 +2429,16 @@ def generate_lineup_predictions(
             "home_lineup": sides.get("home", {}),
             "away_lineup": sides.get("away", {}),
         }
+
+    # What was said before a match stays on file through the day after it: the
+    # fixture list drops a match once it has kicked off, and the club page
+    # grades the prediction against the official sheet for half a day
+    # (lineup_fetcher.SHEET_KEEP_HOURS). An entry nobody can date is not kept.
+    day0 = pd.Timestamp(today).normalize() if today is not None else now.tz_localize(None).normalize()
+    kept_days = {(day0 - pd.Timedelta(back, "D")).strftime("%Y-%m-%d") for back in range(KEEP_SAID_DAYS + 1)}
+    for name, entry in before.items():
+        if name not in matches and isinstance(entry, dict) and str(entry.get("date") or "")[:10] in kept_days:
+            matches[name] = entry
 
     output = {
         "generated_at": now_utc().isoformat(),
