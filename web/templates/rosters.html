@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Squads — SerieAI{% endblock %}
-{% block page_title %}Serie A Squads 2026-27{% endblock %}
+{% block page_title %}Serie A Squads {{ season_label }}{% endblock %}
 
 {% block page_subtitle %}
 <span style="font-size:11px;color:var(--text-tertiary);margin-left:12px;">
@@ -147,15 +147,11 @@
 {% block content %}
 <div class="rs">
   <div class="rs-note">
-    <b>What this is:</b> the actual current squad per Serie A club for 2026-27 — live from Transfermarkt squad pages,
+    <b>What this is:</b> the actual current squad per Serie A club for {{ season_label }} — live from Transfermarkt squad pages,
     not reconstructed from transfer flows. Players sorted by market value within GK → DEF → MID → ATT.
-    <span class="new">“NEW”</span> marks a confirmed 2026-27 arrival (loan returns excluded).
+    <span class="new">“NEW”</span> marks a confirmed {{ season_label }} arrival (loan returns excluded).
     Values are Transfermarkt market values, not fees. Squad lists include primavera/youth on the senior page.
-    <br><b>💶 Salaries</b> are <b>Capology estimates</b> of <b>fixed gross</b> pay (excludes bonuses/image rights) —
-    <i>estimates, not official figures</i>. <b>✓</b> = Capology-verified, <b>≈</b> = estimated.
-    <br><b>~79%</b> of players show a wage; the remaining <b>~21%</b> are marked
-    <span class="rs-nowage">no wage data</span> — Capology doesn't publish an estimate for them
-    (mostly primavera/youth and deep-squad players). It means <i>no data</i>, <b>not</b> that they play for free.
+    <span id="rs-salary-note"></span>
   </div>
 
   <div class="rs-summary" id="rs-summary"></div>
@@ -219,6 +215,28 @@
   function chip(val, unit) {
     return '<span class="rs-wage__chip"><b>' + val + '</b> <span class="u">' + unit + '</span></span>';
   }
+  // What the page says about salaries is what the payload counted: how many
+  // players carry an estimate and when the file was taken. With no file on
+  // disk it says so once, and no row carries a wage line.
+  function salaryNote(sal) {
+    if (!sal || sal.state === "no_file") {
+      return '<br><b>💶 Salaries:</b> none shown. No salary file is on disk for this season ' +
+        '(Capology estimates, asked for once a week).';
+    }
+    if (sal.state !== "ok") {
+      return '<br><b>💶 Salaries:</b> none shown. The salary file on disk cannot be used' +
+        (sal.why ? ' (' + esc(sal.why) + ')' : '') + '.';
+    }
+    var taken = sal.as_of ? new Date(sal.as_of) : null;
+    var when = taken && !isNaN(taken)
+      ? ' · taken ' + taken.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })
+      : '';
+    return '<br><b>💶 Salaries</b> are <b>Capology estimates</b> of <b>fixed gross</b> pay (excludes bonuses/image rights) — ' +
+      '<i>estimates, not official figures</i>. <b>✓</b> = Capology-verified, <b>≈</b> = estimated.' +
+      '<br><b>' + sal.with_wage + ' of ' + sal.players + '</b> players show a wage' + when + '; the rest are marked ' +
+      '<span class="rs-nowage">no wage data</span>: Capology lists no estimate under their name. ' +
+      'It means <i>no data</i>, <b>not</b> that they play for free.';
+  }
   // "2028-06-30" → "'28 · 2y left" (or "8mo left" / "expired"); shows remaining term
   function contractLabel(iso) {
     var end = new Date(iso + "T00:00:00");
@@ -236,6 +254,10 @@
     var clubs = data.clubs || [];
     if (!clubs.length) { clubsEl.innerHTML = '<div class="rs-empty">' + esc(data.error || "No squad data on disk yet.") + '</div>'; return; }
     var maxVal = Math.max.apply(null, clubs.map(function (c) { return c.total_value; }));
+
+    var sal = data.salaries || { state: "no_file" };
+    var wagesShown = sal.state === "ok";
+    document.getElementById("rs-salary-note").innerHTML = salaryNote(sal);
 
     summaryEl.innerHTML =
       '<span><b>' + clubs.length + '</b>clubs</span>' +
@@ -264,8 +286,10 @@
             wage = '<div class="rs-wage" title="Capology estimate · fixed gross salary (excl. bonuses) · ' +
               (s.verified ? "verified" : "estimated") + '">' +
               '<span class="rs-wage__mark ' + mkc + '">' + mk + '</span>' + chips + '</div>';
+          } else if (wagesShown) {
+            wage = '<div class="rs-nowage" title="Capology lists no salary estimate under this name">no wage data</div>';
           } else {
-            wage = '<div class="rs-nowage" title="Capology publishes no salary estimate for this player">no wage data</div>';
+            wage = "";
           }
           // Top earner of the club — a crown badge on the name + a card accent.
           var crown = p.top_earner

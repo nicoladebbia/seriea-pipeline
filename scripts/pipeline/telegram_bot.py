@@ -1342,26 +1342,6 @@ def _handle_bankroll() -> str:
                        f"{wr:.0f}% WR ({stats['total']} bets), "
                        f"{sign}\u20ac{profit:.2f}")
 
-        # Post-improvement tracking
-        try:
-            from scripts.betting.benchmark_tracker import get_benchmark_report
-            bench = get_benchmark_report()
-            after = bench.get("after", {})
-            progress = bench.get("progress_pct", 0)
-            if after.get("count", 0) > 0 or progress > 0:
-                tg.blank()
-                tg.raw("<b>Since Improvements (Apr 10):</b>")
-                if after["count"] > 0:
-                    tg.raw(f"   Record: {after['wins']}W-{after['losses']}L"
-                           f" ({after['win_rate']:.0f}% WR)")
-                    tg.raw(f"   P&L: {'+'if after['total_profit']>=0 else ''}"
-                           f"\u20ac{after['total_profit']:.2f}"
-                           f" ({after['roi_pct']:+.1f}% ROI)")
-                tg.raw(f"   Progress: {after['count']}/{bench.get('target_bets', 50)} "
-                       f"bets ({progress:.0f}%)")
-        except Exception:
-            pass
-
         return tg.build()
     except Exception as e:
         log.warning("/bankroll failed: %s", e)

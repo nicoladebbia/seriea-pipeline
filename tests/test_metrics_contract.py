@@ -48,15 +48,6 @@ def test_web_endpoints_render_the_payload(payload):
     assert s["roi"] == payload["roi"]["all_time_pct"]
 
 
-def test_performance_endpoint_carries_the_payload(payload):
-    from web.app import app
-
-    r = app.test_client().get("/api/performance").get_json()
-    m = r.get("metrics") or {}
-    assert m.get("record", {}).get("settled_n") == payload["record"]["settled_n"]
-    assert m.get("roi", {}).get("all_time_pct") == payload["roi"]["all_time_pct"]
-
-
 def test_advisor_and_bot_tool_agree(payload):
     import json
 

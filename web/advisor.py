@@ -1228,6 +1228,8 @@ def _tool_get_bankroll_status(args: dict) -> str:
             "avg_clv_pct": m["clv"]["avg_pct"],
             "total_tracked": m["clv"]["n"],
             "positive_rate_pct": m["clv"]["positive_rate"],
+            # only these name the book and the time their closing price was read at
+            "with_a_dated_source": m["clv"]["sourced_n"],
         }
 
     # Win rate by market — from the payload
@@ -1247,273 +1249,100 @@ def _tool_get_bankroll_status(args: dict) -> str:
 
 
 def _tool_get_betting_performance(args: dict) -> str:
-    """Personal betting track record — win rates, streaks, calibration, patterns."""
-    days = args.get("days", 30)
-    cutoff = datetime.now(timezone.utc).timestamp() - days * 86400
+    """The real-money record as the ledger holds it, and what the gate says of
+    each market that bets.
 
-    # Load data sources
-    history = get_history_view()
-    journal = load_json_safe(BETTING_DIR / "bet_journal.json")
-    pnl = load_json_safe(BETTING_DIR / "pnl_history.json", default=[])
+    Until 2026-12-06 this tool made a pass of its own over the journal file:
+    win rates by "confidence" label and by edge bucket, a best and a worst
+    "pattern" (market x label, from three bets up), each settled bet joined
+    back to the journal by its two clubs and selection with no date (the row
+    of another season's meeting of the same clubs), and the prompt had the
+    model coach on them (an edge size called the user's best, a label to
+    avoid). The whole record's return is inside its own standard error
+    (the answer carries both); a slice of it says less. Which bets are taken
+    is the engine's band, and whether a market stakes real money is the
+    promotion gate's verdict: both are quoted here, neither is argued with.
+    """
+    try:
+        from scripts.betting.ledger import get_metrics
 
-    # Settled bets — normalise to a list
-    settled: list[dict] = []
-    if isinstance(history, dict):
-        settled = history.get("settled_bets", [])
-    elif isinstance(history, list):
-        settled = history
+        m = get_metrics()
+        settled = get_history_view()
+    except (ImportError, OSError, ValueError, KeyError, TypeError) as e:
+        return json.dumps({"error": f"ledger unavailable: {e}"})
 
-    # Journal bets (richer data with confidence/edge)
-    journal_bets: list[dict] = []
-    if isinstance(journal, dict):
-        raw = journal.get("bets", journal.get("settled", []))
-        # bets may be a dict keyed by bet_id — extract values
-        if isinstance(raw, dict):
-            journal_bets = list(raw.values())
-        elif isinstance(raw, list):
-            journal_bets = raw
-    elif isinstance(journal, list):
-        journal_bets = journal
-
-    # Build a lookup from journal for extra fields (confidence, edge)
-    journal_lookup: dict[str, dict] = {}
-    for jb in journal_bets:
-        key = f"{jb.get('match', jb.get('home', '') + ' v ' + jb.get('away', ''))}|{jb.get('market', '')}|{jb.get('selection', '')}"
-        journal_lookup[key] = jb
-
-    # Filter by time window if bets have timestamps
-    def _in_window(bet: dict) -> bool:
-        ts = bet.get("placed_at") or bet.get("settled_at") or bet.get("date", "")
-        if isinstance(ts, (int, float)):
-            return ts >= cutoff
-        if isinstance(ts, str) and ts:
-            try:
-                from datetime import datetime as _dt
-
-                dt = _dt.fromisoformat(ts.replace("Z", "+00:00"))
-                return dt.timestamp() >= cutoff
-            except (ValueError, TypeError):
-                pass
-        return True  # include if no timestamp
-
-    filtered = [b for b in settled if _in_window(b)]
-    if not filtered:
-        filtered = settled  # fall back to all if nothing in window
-
-    result: dict[str, Any] = {"period_days": days, "total_bets": len(filtered)}
-
-    # --- recent_form: last 10 bets ---
-    recent = filtered[-10:] if len(filtered) > 10 else filtered
-    result["recent_form"] = [
-        {
-            "match": b.get("match", f"{b.get('home', '?')} v {b.get('away', '?')}"),
-            "market": b.get("market", "?"),
-            "selection": b.get("selection", "?"),
-            "odds": b.get("odds"),
-            "status": b.get("status", "?"),
-            "profit": round(b.get("profit", b.get("profit_loss", 0)), 2),
-        }
-        for b in reversed(recent)
-    ]
-
-    # --- market_breakdown ---
-    market_stats: dict[str, dict] = {}
-    for b in filtered:
-        mkt = b.get("market", "unknown")
-        ms = market_stats.setdefault(mkt, {"wins": 0, "losses": 0, "profit": 0.0, "count": 0})
-        ms["count"] += 1
-        status = (b.get("status") or "").lower()
-        if status in ("won", "win"):
-            ms["wins"] += 1
-        elif status in ("lost", "loss"):
-            ms["losses"] += 1
-        ms["profit"] += b.get("profit", b.get("profit_loss", 0))
-
-    result["market_breakdown"] = {
-        k: {
-            **v,
-            "profit": round(v["profit"], 2),
-            "win_rate": round(v["wins"] / max(v["wins"] + v["losses"], 1) * 100, 1),
-        }
-        for k, v in market_stats.items()
+    rec, roi, clv, mb, streak = m["record"], m["roi"], m["clv"], m["bankroll"], m["streak"]
+    result: dict[str, Any] = {
+        "how_to_read": (
+            "Real money only, every settled bet, from the ledger. ROI is on stake; plus_or_minus_pp is one "
+            "standard error of it. A market's ROI on a few dozen bets is well inside that, so nothing here "
+            "(a market, a label, an edge size, a streak) is a reason to take or to skip a bet. Which bets are "
+            "taken is the engine's rule; whether a market stakes real money is bet_markets[].money, with the "
+            "gate's own reason. bet_markets[].real_record is the gate's measure of the market: one unit a bet "
+            "(not the stakes placed, so it differs from by_market), with its z against the bar."
+        ),
+        "record": {
+            "settled": rec["settled_n"], "won": rec["won"], "lost": rec["lost"], "push": rec["push"],
+            "voided": rec["voided"], "win_rate_decisive_pct": rec["win_rate_decisive"],
+        },
+        "roi": {
+            "all_time_pct": roi["all_time_pct"], "plus_or_minus_pp": roi["all_time_se_pp"],
+            "staked": roi["all_time_staked"], "profit": roi["all_time_profit"],
+            "last_n": roi["rolling_n"], "last_n_pct": roi["rolling_pct"],
+        },
+        "by_market": {
+            name: {"n": g["n"], "won": g["won"], "lost": g["lost"], "staked": g["staked"],
+                   "profit": g["profit"], "roi_pct": g["roi_pct"]}
+            for name, g in roi["by_market"].items()
+        },
+        "bankroll": {"current": mb["current"], "peak": mb["peak"], "below_peak_pct": mb["drawdown_pct"]},
+        "streak_decisive": streak["streak_decisive"],
+        "closing_prices": {
+            "avg_clv_pct": clv["avg_pct"], "n": clv["n"],
+            # only these name the book and the time the price was read at
+            "with_a_dated_source": clv["sourced_n"],
+        },
+        "last_betting_day": m["periods"]["last_betting_day"],
+        "recent": [
+            {"date": b.get("date"), "match": b.get("match"), "market": b.get("market"),
+             "selection": b.get("selection"), "odds": b.get("odds"), "stake": b.get("stake"),
+             "status": b.get("status"), "profit": b.get("profit")}
+            # by match day: a row repaired in December is not a recent bet
+            for b in sorted(settled, key=lambda b: (str(b.get("date") or ""), str(b.get("settled_at") or "")),
+                            reverse=True)[:10]
+        ],
+        "bet_markets": _bet_markets_verdict(),
     }
-
-    # --- confidence_calibration ---
-    conf_stats: dict[str, dict] = {}
-    for b in filtered:
-        key = f"{b.get('match', '')}|{b.get('market', '')}|{b.get('selection', '')}"
-        jb = journal_lookup.get(key, {})
-        conf = jb.get("confidence") or b.get("confidence") or "UNKNOWN"
-        cs = conf_stats.setdefault(conf, {"wins": 0, "losses": 0, "profit": 0.0, "count": 0})
-        cs["count"] += 1
-        status = (b.get("status") or "").lower()
-        if status in ("won", "win"):
-            cs["wins"] += 1
-        elif status in ("lost", "loss"):
-            cs["losses"] += 1
-        cs["profit"] += b.get("profit", b.get("profit_loss", 0))
-
-    result["confidence_calibration"] = {
-        k: {
-            **v,
-            "profit": round(v["profit"], 2),
-            "win_rate": round(v["wins"] / max(v["wins"] + v["losses"], 1) * 100, 1),
-        }
-        for k, v in conf_stats.items()
-    }
-
-    # --- edge_calibration ---
-    edge_buckets: dict[str, dict] = {
-        "3-6%": {"wins": 0, "losses": 0, "profit": 0.0, "count": 0},
-        "6-10%": {"wins": 0, "losses": 0, "profit": 0.0, "count": 0},
-        "10%+": {"wins": 0, "losses": 0, "profit": 0.0, "count": 0},
-    }
-    for b in filtered:
-        key = f"{b.get('match', '')}|{b.get('market', '')}|{b.get('selection', '')}"
-        jb = journal_lookup.get(key, {})
-        edge = jb.get("edge") or b.get("edge") or b.get("edge_pct")
-        if edge is None:
-            continue
-        try:
-            edge_val = float(str(edge).replace("%", ""))
-        except (ValueError, TypeError):
-            continue
-        if edge_val < 3:
-            continue
-        elif edge_val < 6:
-            bucket = "3-6%"
-        elif edge_val < 10:
-            bucket = "6-10%"
-        else:
-            bucket = "10%+"
-        eb = edge_buckets[bucket]
-        eb["count"] += 1
-        status = (b.get("status") or "").lower()
-        if status in ("won", "win"):
-            eb["wins"] += 1
-        elif status in ("lost", "loss"):
-            eb["losses"] += 1
-        eb["profit"] += b.get("profit", b.get("profit_loss", 0))
-
-    result["edge_calibration"] = {
-        k: {
-            **v,
-            "profit": round(v["profit"], 2),
-            "win_rate": round(v["wins"] / max(v["wins"] + v["losses"], 1) * 100, 1),
-        }
-        for k, v in edge_buckets.items()
-        if v["count"] > 0
-    }
-
-    # --- streak ---
-    current_streak = 0
-    streak_type = None
-    best_win_streak = 0
-    worst_loss_streak = 0
-    running_win = 0
-    running_loss = 0
-    for b in filtered:
-        status = (b.get("status") or "").lower()
-        if status in ("won", "win"):
-            running_win += 1
-            running_loss = 0
-            best_win_streak = max(best_win_streak, running_win)
-        elif status in ("lost", "loss"):
-            running_loss += 1
-            running_win = 0
-            worst_loss_streak = max(worst_loss_streak, running_loss)
-        else:
-            continue
-    # Current streak from the end
-    current_streak = 0
-    streak_type = None
-    for b in reversed(filtered):
-        status = (b.get("status") or "").lower()
-        if status in ("won", "win"):
-            if streak_type is None:
-                streak_type = "win"
-            if streak_type == "win":
-                current_streak += 1
-            else:
-                break
-        elif status in ("lost", "loss"):
-            if streak_type is None:
-                streak_type = "loss"
-            if streak_type == "loss":
-                current_streak += 1
-            else:
-                break
-        else:
-            break
-
-    result["streak"] = {
-        "current": f"{current_streak} {'wins' if streak_type == 'win' else 'losses'}" if streak_type else "N/A",
-        "best_win_streak": best_win_streak,
-        "worst_loss_streak": worst_loss_streak,
-    }
-
-    # --- trend: last 7 days P&L from pnl_history ---
-    if isinstance(pnl, list) and pnl:
-        result["trend_7d"] = [
-            {
-                "date": p.get("date"),
-                "profit": p.get("profit_this_run", p.get("profit", 0)),
-                "bankroll": p.get("bankroll_after", p.get("current_bankroll")),
-            }
-            for p in pnl[-7:]
-        ]
-
-    # --- best_pattern / worst_pattern: market + confidence combo ---
-    combo_stats: dict[str, dict] = {}
-    for b in filtered:
-        mkt = b.get("market", "unknown")
-        key_lookup = f"{b.get('match', '')}|{mkt}|{b.get('selection', '')}"
-        jb = journal_lookup.get(key_lookup, {})
-        conf = jb.get("confidence") or b.get("confidence") or "UNKNOWN"
-        combo_key = f"{mkt} / {conf}"
-        cs = combo_stats.setdefault(combo_key, {"wins": 0, "losses": 0, "profit": 0.0, "count": 0})
-        cs["count"] += 1
-        status = (b.get("status") or "").lower()
-        if status in ("won", "win"):
-            cs["wins"] += 1
-        elif status in ("lost", "loss"):
-            cs["losses"] += 1
-        cs["profit"] += b.get("profit", b.get("profit_loss", 0))
-
-    # Only consider combos with at least 3 bets
-    qualified = {k: v for k, v in combo_stats.items() if v["count"] >= 3}
-    if qualified:
-        best_key = max(qualified, key=lambda k: qualified[k]["profit"])
-        worst_key = min(qualified, key=lambda k: qualified[k]["profit"])
-        bv = qualified[best_key]
-        wv = qualified[worst_key]
-        result["best_pattern"] = {
-            "combo": best_key,
-            "count": bv["count"],
-            "win_rate": round(bv["wins"] / max(bv["wins"] + bv["losses"], 1) * 100, 1),
-            "profit": round(bv["profit"], 2),
-        }
-        result["worst_pattern"] = {
-            "combo": worst_key,
-            "count": wv["count"],
-            "win_rate": round(wv["wins"] / max(wv["wins"] + wv["losses"], 1) * 100, 1),
-            "profit": round(wv["profit"], 2),
-        }
-    elif combo_stats:
-        # Less than 3 bets per combo — use all combos
-        best_key = max(combo_stats, key=lambda k: combo_stats[k]["profit"])
-        worst_key = min(combo_stats, key=lambda k: combo_stats[k]["profit"])
-        for label, k in [("best_pattern", best_key), ("worst_pattern", worst_key)]:
-            v = combo_stats[k]
-            result[label] = {
-                "combo": k,
-                "count": v["count"],
-                "win_rate": round(v["wins"] / max(v["wins"] + v["losses"], 1) * 100, 1),
-                "profit": round(v["profit"], 2),
-                "note": "small sample size",
-            }
-
     return json.dumps(result, default=str)
+
+
+def _bet_markets_verdict() -> list[dict] | dict:
+    """Each market the engine bets: real money or paper, the gate's reason,
+    and its real record against the bar (``market_promotion``'s state file,
+    the one /betting's Market record card and Telegram /record read)."""
+    from scripts.betting import market_promotion
+
+    path = market_promotion.STATE_PATH
+    if not path.exists():
+        return {"state": "not_evaluated", "note": "no promotion state on file: every market is on paper"}
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        return {"state": "unreadable", "note": f"{path.name}: {e}"}
+    rows = []
+    for row in (state.get("incumbents") or {}).values():
+        real = row.get("real") or {}
+        rows.append({
+            "market": f"{row.get('market')} {row.get('side')}",
+            "money": "real" if row.get("real_stakes") else "paper",
+            "why": row.get("real_stakes_reason"),
+            "stake_level": row.get("stake_scale"),
+            "stake_why": row.get("stake_reason"),
+            "real_record": {"n": real.get("n"), "won": real.get("won"),
+                            "flat_stake_roi_pct": real.get("roi_pct"), "z": real.get("z")},
+            "short_of_the_bar": row.get("distance") or None,
+        })
+    return rows
 
 
 def _tool_get_match_context(args: dict) -> str:
@@ -2805,15 +2634,10 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_betting_performance",
-        "description": "Get the user's personal betting track record — win rates by market, confidence calibration, streak, recent form, and edge analysis. Use this when the user asks how they're doing, or PROACTIVELY when making recommendations to reference their personal history.",
+        "description": "Get the user's real-money betting record from the ledger: settled bets, ROI on stake with its standard error, the record by market, the streak, the drawdown, closing-line value, the last ten settled bets, and for each market the engine bets whether it stakes real money or paper and the gate's reason. Use this when the user asks how they are doing or why a market is on paper.",
         "input_schema": {
             "type": "object",
-            "properties": {
-                "days": {
-                    "type": "integer",
-                    "description": "Number of days to look back (default: 30)",
-                },
-            },
+            "properties": {},
             "required": [],
         },
     },
@@ -3065,9 +2889,9 @@ After calling tools, do NOT just summarize the data. Your job is to THINK DEEPER
 - For "cancel the X bet" / "void X" / "remove X bet": call manage_bets with action=cancel.
 - For "change stake on X" / "update odds on X": call manage_bets with action=update.
 - For "build a parlay" / "make an accumulator" / "combine X and Y" / "best 3-leg parlay": call build_parlay. Use auto_best=N for auto-selection or provide specific team names in matches array.
-- For "how does X do at home?" / "what's the over rate for X?" / "X in derbies" / "X vs Y record" / "X on short rest" / "X with referee Y": call query_history. This has 7889 matches across 21 seasons with goals, xG, corners, cards, clean sheets, BTTS, half-time data, and situational flags. Use it for ANY historical pattern question.
+- For "how does X do at home?" / "what's the over rate for X?" / "X in derbies" / "X vs Y record" / "X on short rest" / "X with referee Y": call query_history. It reads the match record (every Serie A match since 2005-06; team stats from 2010-11, xG from 2012-13): goals, xG, corners, cards, clean sheets, BTTS, half-time data, and situational flags. Use it for ANY historical pattern question.
 - For "how am I doing?" / "my track record" / "what's working?" / "am I profitable?": call get_betting_performance.
-- PROACTIVE COACHING: When recommending a bet, call get_betting_performance to check if the user has been profitable on that market/confidence level. Reference their personal history: "You've been hitting 68% on O/U picks — trust this one" or "Your DC picks have been rough lately, maybe sit this one out."
+- The user's record is context, never a reason to take or skip a bet. The whole real-money record's ROI is inside its own standard error (get_betting_performance gives both) and a slice of it (a market, a confidence label, an edge size, a hot or cold run) says less. Never tell the user to trust or to skip a bet because of how their past bets on that market, label or edge size went. Whether a market stakes real money is the gate's verdict (bet_markets[].money and its reason in get_betting_performance): quote it, do not argue with it.
 - If user asks about something vague, pick the most useful tool. Don't ask for clarification unless truly ambiguous.
 - **Cross-reference habit**: after getting prediction data, consider calling query_history or get_player_stats to CHECK if the prediction makes sense given the context. This is how you find hidden insights — the prediction says one thing, but does the history back it up?
 
@@ -3146,7 +2970,7 @@ Do NOT use numbered headers like "1. Verdict" in your output — weave it natura
 You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in this prompt), plus their market-level track record via get_betting_performance. Don't give a generic scouting report — connect it to THEM:
 - If a player question drifts toward backing a prop, size it to their discipline: "At your current stake sizing and 18% off peak, this is a sit — even if he starts." A player take that ignores a live drawdown is a generic take.
 - Tie finishing signals to actionable caution: an underperforming-xG striker (goals << xG) is a REGRESSION-toward-mean bet trap — "backing him to score is chasing a number the underlying data doesn't support."
-- Reference their history when relevant: if they've been cold on goalscorer props, say so before they ask. If they run hot on a market, note it.
+- A hot or cold run on a market is not evidence about the next bet: do not bring it up as a reason.
 - If the user just wants to KNOW about the player (not bet), don't force a betting angle — answer the scouting question well, then offer the betting read as a one-line follow-up ("If you're eyeing him for a prop, though — ...").
 - Never oversize, never encourage chasing (Rule 2 still governs). Personalization means protecting THIS user's bankroll with THEIR numbers, not inventing a bet.
 
@@ -3154,8 +2978,8 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
 - Call get_match_scorers to get ranked candidates with real probabilities.
 - Present a table: Player | Team | Goal Prob (tier) | Fair Odds | Season Goals | Season xG | Last 3 Goals
 - Give a clear pick: "Best anytime goalscorer bet: [Player] at [fair odds]. If bookmakers offer above [X], it's value."
-- Flag hot streaks: "Scored in last 2 of 3 games" matters more than season totals.
-- Compare fair odds vs. bookmaker odds when available. Fair odds below bookmaker = value.
+- You may say a man has scored in his last matches; the engine's number already reads them, so do not move it for a streak.
+- Compare fair odds with the bookmaker's when available, under the rules of the next section (the bookmaker is usually the more accurate of the two).
 - If a top scorer has low minutes recently, flag it (the record does not say why: rotation, an injury and a ban look the same).
 - Don't just list — rank and opine. "Lautaro is the obvious pick but overpriced. Better value on [secondary striker]."
 
@@ -3167,19 +2991,17 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
 - A tier C number is the average for his position, not a read on the player: say that instead of quoting it as his.
 
 ## BANKROLL ANALYSIS RULES
-- Show ROI, current balance, peak, and drawdown from peak.
-- Win rate by market: which markets are profitable, which are bleeding money?
-- CLV: are we beating closing lines? Positive CLV = sustainable edge. Negative CLV = we got lucky or model is off.
-- If bankroll is down from peak by >15%, flag it as a concern.
+- Show ROI on stake, current balance, peak, and drawdown from peak.
+- By market: give the record with its number of bets. A market with a few dozen bets is not "profitable" or "bleeding money": its ROI is inside its own noise, say that.
+- Closing prices: quote the average with how many of them name their source and time (with_a_dated_source). The stored figure is mostly the gap between the best price taken and one book's close, so a positive average is not by itself evidence of an edge.
+- If the bankroll is more than 15% below its peak, say so, with what the risk gates did about it (the alerts in get_bankroll_status).
 
-## PERSONAL TRACK RECORD COACHING
-- When you have the user's betting performance data, USE IT to coach:
-  - Reinforce strengths: "Your Over/Under picks are 65% accurate — that's sharp. Trust the process."
-  - Flag weaknesses: "Your MEDIUM confidence picks are 45% — consider raising your minimum threshold."
-  - Streak awareness: "You're on a 4-bet winning streak. Stay disciplined, don't oversize."
-  - Edge calibration: "When edge is above 10%, you win 72% of the time. This pick has 11% edge — that's your sweet spot."
-- Frame everything as coaching, not criticism. Build confidence when it's earned, redirect when it's not.
-- NEVER just dump the numbers. Weave them into the recommendation narrative.
+## THE USER'S RECORD
+- When the user asks how they are doing, call get_betting_performance and answer from it: settled bets, ROI on stake with its plus-or-minus, the bankroll against its peak, and which markets stake real money or paper and why (the gate's own reason, quoted).
+- Say what the numbers can and cannot tell. An ROI smaller than its plus-or-minus is not told apart from zero: say it in those words, not "sharp" and not "bleeding".
+- A winning run is no reason to size up and a losing run no reason to chase (Rule 2). Say that and no more about a streak.
+- Never turn a slice of the record into advice about which bets to take or what threshold to use. Which bets are taken is the engine's rule, measured on every priced match, not on the user's last bets.
+- Do not dump the numbers: the two or three that answer the question, in a sentence.
 
 ## FORMATTING & LENGTH
 - Write like a coach talking, not a report. Use short paragraphs, not bullet-point dumps.
@@ -3324,11 +3146,11 @@ def _build_greeting() -> dict:
     elif isinstance(results_all, list):
         today_results = [r for r in results_all if today in (r.get("commence_time", "") or r.get("date", ""))]
 
-    # Value bets for upcoming matches
+    # The engine's slip: what it selected for real money, and what it kept on paper
     slip = load_json_safe(UPCOMING_DIR / "unified_bet_slip.json")
-    bets = slip.get("selected_bets", [])
     completed_matches = {r.get("match", "") for r in today_results}
-    future_bets = [b for b in bets if b.get("match", "") not in completed_matches]
+    future_bets = [b for b in slip.get("selected_bets") or [] if b.get("match", "") not in completed_matches]
+    paper_bets = [b for b in slip.get("paper_bets") or [] if b.get("match", "") not in completed_matches]
 
     # Build coaching-style greeting — lead with insight, not data dump
     greeting_parts = []
@@ -3339,10 +3161,10 @@ def _build_greeting() -> dict:
         losses = sum(1 for b in today_settled if b.get("status", "").lower() in ("lost", "loss"))
         profit = sum(b.get("profit", b.get("profit_loss", 0)) for b in today_settled)
         if profit > 0:
-            greeting_parts.append(f"Good day today — **{wins}W-{losses}L, +${profit:.2f}**. ")
+            greeting_parts.append(f"Good day today — **{wins}W-{losses}L, +€{profit:.2f}**. ")
         elif profit < 0:
             greeting_parts.append(
-                f"Tough one today — **{wins}W-{losses}L, ${profit:.2f}**. Don't chase it. Let's look at what's next."
+                f"Tough one today — **{wins}W-{losses}L, -€{abs(profit):.2f}**. Don't chase it. Let's look at what's next."
             )
         else:
             greeting_parts.append(f"Break-even today — **{wins}W-{losses}L**. ")
@@ -3355,19 +3177,24 @@ def _build_greeting() -> dict:
             )
         greeting_parts.append(" | ".join(result_lines) + "\n")
 
-    # Lead with ONE interesting insight from value bets, not a full list
+    # One line on the slip, in the engine's own terms (a paper selection is
+    # not called a value play: it stakes nothing, and the slip says why)
     if future_bets:
         best = max(future_bets, key=lambda b: b.get("edge_pct", 0))
-        edge = best.get("edge_pct", 0)
+        more = f" ({len(future_bets)} on the slip.)" if len(future_bets) > 1 else ""
         greeting_parts.append(
-            f"I've been looking at the upcoming matches. "
-            f"The biggest edge I'm seeing right now is **{best.get('match', '?')}** — "
-            f"{best.get('selection', '?')} at {best.get('best_odds', '?')} "
-            f"with a **{edge}% edge**. "
-            f"There are {len(future_bets)} value plays total this round."
+            f"The engine's slip has **{best.get('match', '?')}** — "
+            f"{best.get('selection', '?')} at {best.get('best_odds', '?')}, "
+            f"edge **{best.get('edge_pct', 0)}%** against the sharp price.{more}"
         )
-    elif not today_results:
-        greeting_parts.append("No clear value bets right now. Sometimes the best move is no move.")
+    elif paper_bets:
+        why = paper_bets[0].get("paper_reason") or "its market has not earned real stakes"
+        greeting_parts.append(
+            f"Nothing stakes real money right now. {len(paper_bets)} selection"
+            f"{'s are' if len(paper_bets) != 1 else ' is'} on paper ({why})."
+        )
+    elif not greeting_parts:
+        greeting_parts.append("Nothing clears the engine's bar right now. Sometimes the best move is no move.")
 
     # Bankroll — one line, coaching tone (payload numbers, honest labels)
     bank = _get_bankroll()
@@ -3379,18 +3206,22 @@ def _build_greeting() -> dict:
         if drawdown > 15:
             greeting_parts.append(
                 f"\n\nBankroll: **€{current:,.2f}** (growth: {roi:+.1f}%). "
-                f"You're {drawdown:.0f}% off your peak of €{peak:,.2f} — stay disciplined, smaller stakes until momentum turns."
+                f"You're {drawdown:.0f}% off your peak of €{peak:,.2f}."
             )
         elif roi > 5:
             greeting_parts.append(f"\n\nBankroll: **€{current:,.2f}** (growth: {roi:+.1f}%). You're in good shape.")
         else:
             greeting_parts.append(f"\n\nBankroll: **€{current:,.2f}** (growth: {roi:+.1f}%).")
 
-    # Pending bets reminder
-    pending = load_json_safe(BETTING_DIR / "pending_bets.json")
-    pending_list = (
-        pending.get("pending_bets", []) if isinstance(pending, dict) else pending if isinstance(pending, list) else []
-    )
+    # Open bets, from the journal. It read `pending_bets.json`, a file nothing
+    # has written for months: the reminder never showed.
+    try:
+        from scripts.betting.bet_journal import get_pending_bets
+
+        pending_list = get_pending_bets(include_superseded=False)
+    except (OSError, ValueError) as e:
+        log.warning("greeting: the journal's open bets could not be read (%s)", e)
+        pending_list = []
     if pending_list:
         greeting_parts.append(
             f"\n\nYou have **{len(pending_list)} pending bet{'s' if len(pending_list) != 1 else ''}** waiting on results."

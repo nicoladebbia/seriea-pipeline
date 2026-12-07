@@ -33,7 +33,6 @@ DASHBOARD_PAGES = [
     "/betting",
     "/open-bets",
     "/analytics",
-    "/performance",
     "/track-record",
     "/predictions",
     "/projections",

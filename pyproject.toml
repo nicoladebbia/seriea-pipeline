@@ -332,7 +332,6 @@ module = [
     "scripts.analysis.roster_reconciliation",
     "scripts.betting.auto_settle",
     "scripts.betting.bankroll_loader",
-    "scripts.betting.benchmark_tracker",
     "scripts.betting.bet_journal",
     "scripts.betting.betting_unified",
     "scripts.betting.clv_capture",

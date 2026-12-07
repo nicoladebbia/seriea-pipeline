@@ -1016,24 +1016,6 @@ def analytics():
     return render_template("analytics.html", active_page="analytics")
 
 
-@app.route("/performance")
-def performance_page():
-    return render_template("performance.html", active_page="performance")
-
-
-@app.route("/api/performance")
-def api_performance():
-    try:
-        from scripts.betting.benchmark_tracker import get_benchmark_report
-        report = get_benchmark_report()
-        # Hero row renders all-time numbers from the ledger payload; the
-        # before/after buckets below stay benchmark-scoped (their whole point).
-        report["metrics"] = _get_ledger_metrics()
-        return jsonify(report)
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
 @app.route("/transfers")
 def transfers_page():
     return render_template("transfers.html", active_page="transfers")
@@ -1147,7 +1129,10 @@ def api_transfers():
 
 @app.route("/rosters")
 def rosters_page():
-    return render_template("rosters.html", active_page="rosters")
+    from config.settings import transfer_season
+
+    season = transfer_season()
+    return render_template("rosters.html", active_page="rosters", season_label=f"{season[:4]}-{season[-2:]}")
 
 
 @app.route("/api/rosters")
@@ -1212,34 +1197,53 @@ def api_rosters():
     # NEVER materialized into market_values (that would co-mingle an estimate
     # unlabeled beside TM's real market value). Every number here is a Capology
     # estimate of *fixed* gross salary (excludes bonuses) — surfaced as such in
-    # the UI, never as an official figure. Joined by (team, normalized name);
-    # ~79% of the roster matches (unmatched players simply show no salary).
+    # the UI, never as an official figure. Joined by (team, normalized name).
+    # How many players the join reaches is COUNTED into the payload
+    # (`salaries.with_wage` of `salaries.players`): the page said "~79% of
+    # players show a wage" from a July measurement while no salary file was on
+    # disk at all (Capology answers 403 from this machine) and every one of 578
+    # rows read "no wage data".
     sal_by_key: dict = {}          # exact (team, norm_name) → payload
     sal_by_team: dict = {}         # team → [(name_token_set, norm_name, payload)] for subset fallback
     sal_path = tm_dir / f"salaries_{sfx}.parquet"
+    salaries: dict = {"state": "no_file", "as_of": None}
+    sal = None
     if sal_path.exists():
         try:
             sal = pd.read_parquet(sal_path)
-            for _, s in sal.iterrows():
-                ann = s.get("annual_gross_eur")
-                if pd.isna(ann):
-                    continue
-                nn = _norm(s.get("player_name"))
-                payload = {
-                    "annual": int(ann),
-                    "monthly": int(s["monthly_gross_eur"]) if pd.notna(s.get("monthly_gross_eur")) else None,
-                    "weekly": int(s["weekly_gross_eur"]) if pd.notna(s.get("weekly_gross_eur")) else None,
-                    "verified": bool(s.get("verified")),
-                    # Capology's own contract read (independent of TM's contract_until):
-                    # years remaining + expiry ISO date.
-                    "years": int(s["years_remaining"]) if pd.notna(s.get("years_remaining")) else None,
-                    "expires": s.get("contract_expiration") if pd.notna(s.get("contract_expiration")) else None,
-                }
-                sal_by_key[(s["team"], nn)] = payload
-                sal_by_team.setdefault(s["team"], []).append((frozenset(nn.split()), nn, payload))
-        except Exception:  # noqa: BLE001 — salaries are optional garnish; squad still renders
-            sal_by_key = {}
-            sal_by_team = {}
+        except Exception as exc:  # noqa: BLE001 — a damaged file is named, the squad still renders
+            log.warning("The salary file %s cannot be read: %s", sal_path.name, exc)
+            salaries = {"state": "unreadable", "as_of": None, "why": "the file is damaged"}
+        else:
+            short = [c for c in ("team", "player_name", "annual_gross_eur") if c not in sal.columns]
+            if short:
+                log.warning("The salary file %s is short of %s", sal_path.name, ", ".join(short))
+                salaries = {"state": "unreadable", "as_of": None, "why": "it is short of " + ", ".join(short)}
+                sal = None
+    if sal is not None:
+        salaries = {
+            "state": "ok",
+            # When the estimates were last taken: the weekly scrape rewrites the
+            # file only when Capology answered, so its date is the estimates' age.
+            "as_of": datetime.fromtimestamp(sal_path.stat().st_mtime, tz=timezone.utc).isoformat(),
+        }
+        for _, s in sal.iterrows():
+            ann = s.get("annual_gross_eur")
+            if pd.isna(ann):
+                continue
+            nn = _norm(s.get("player_name"))
+            payload = {
+                "annual": int(ann),
+                "monthly": int(s["monthly_gross_eur"]) if pd.notna(s.get("monthly_gross_eur")) else None,
+                "weekly": int(s["weekly_gross_eur"]) if pd.notna(s.get("weekly_gross_eur")) else None,
+                "verified": bool(s.get("verified")),
+                # Capology's own contract read (independent of TM's contract_until):
+                # years remaining + expiry ISO date.
+                "years": int(s["years_remaining"]) if pd.notna(s.get("years_remaining")) else None,
+                "expires": s.get("contract_expiration") if pd.notna(s.get("contract_expiration")) else None,
+            }
+            sal_by_key[(s["team"], nn)] = payload
+            sal_by_team.setdefault(s["team"], []).append((frozenset(nn.split()), nn, payload))
 
     def _salary_for(team: str, name: str):
         """Exact (team, normalized-name) match first; then a SAFE subset fallback —
@@ -1247,8 +1251,7 @@ def api_rosters():
         "Yann Aurel Bisseck", "Pio Esposito" vs "Francesco Pio Esposito"). Accept
         only when one name's tokens are a subset of the other AND they share the
         same last name AND exactly ONE Capology row qualifies (never ambiguous).
-        Recovers ~7 real players with zero false matches; a wrong wage is worse
-        than none, so ambiguity → no match."""
+        A wrong wage is worse than none, so ambiguity → no match."""
         nn = _norm(name)
         hit = sal_by_key.get((team, nn))
         if hit is not None:
@@ -1271,7 +1274,9 @@ def api_rosters():
     for team, grp in mv.groupby("team"):
         players = []
         for _, p in grp.iterrows():
-            val = float(p["market_value_eur"]) if pd.notna(p.get("market_value_eur")) else 0.0
+            # A player Transfermarkt lists with no value has none (a dash on the
+            # page), not a value of zero.
+            val = float(p["market_value_eur"]) if pd.notna(p.get("market_value_eur")) else None
             wage = _salary_for(team, p.get("player_name"))
             players.append({
                 "name": p.get("player_name"),
@@ -1285,7 +1290,7 @@ def api_rosters():
                 # Capology salary estimate (fixed gross) — null if no match.
                 "salary": wage,
             })
-        players.sort(key=lambda x: (order.get(x["pg"], 9), -x["val"]))
+        players.sort(key=lambda x: (order.get(x["pg"], 9), -(x["val"] or 0.0)))
         # Flag the team's TOP EARNER — the single highest fixed annual among
         # matched players — so the UI can highlight it. On a tie, exactly ONE is
         # flagged (first in display order), since the user wants "the most paid one".
@@ -1306,11 +1311,15 @@ def api_rosters():
         })
     clubs.sort(key=lambda c: -c["total_value"])
 
+    salaries["players"] = int(len(mv))
+    salaries["with_wage"] = sum(1 for c in clubs for pl in c["players"] if pl["salary"])
+
     return jsonify({
         "season": season,
         "clubs": clubs,
         "league_total": float(mv["market_value_eur"].sum()),
         "total_players": int(len(mv)),
+        "salaries": salaries,
     })
 
 

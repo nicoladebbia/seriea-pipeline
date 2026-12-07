@@ -708,3 +708,122 @@ def test_the_advisor_reads_no_source_that_is_gone():
         assert "match record" in described[tool]
     for tool in ("get_player_stats", "get_match_players"):
         assert "no match rating" in described[tool]
+
+
+# ─── The money record in the chat ────────────────────────────────────────────
+#
+# One count of the journal: the ledger's. Until 2026-12-06 three more stood
+# beside it. A "Performance" page and a block of Telegram /bankroll split the
+# record at 10 April ("Since Improvements"), listed typed claims of that month
+# (an accuracy, "Monday+Friday blocked", "O/U 2.5 suspended") and advised on
+# buckets of five bets ("DC performing well: consider increasing Kelly"); the
+# chat's performance tool counted win rates by confidence label and edge size,
+# joined each bet back to the journal by its clubs with no date, and the prompt
+# had the model coach on them.
+
+
+def _bet(bet_id, date, status, **more):
+    row = {"bet_id": bet_id, "match": "Milan vs Parma", "date": date, "market": "O/U 2.5", "selection": "Over 2.5",
+           "odds": 2.0, "stake": 10.0, "status": status, "league": "serie_a", "placed_at": f"{date}T12:00:00+00:00"}
+    if status in ("won", "lost"):
+        row.update(profit=10.0 if status == "won" else -10.0, settled_at=f"{date}T22:00:00+00:00")
+    return {**row, **more}
+
+
+@pytest.fixture
+def money(ledger_in_tmp, monkeypatch):
+    """A journal in tmp_path that the ledger, the journal's readers and the
+    advisor all read, and no promotion state on file."""
+    from scripts.betting import bet_journal, market_promotion
+
+    path = ledger_in_tmp / "bet_journal.json"
+    monkeypatch.setattr(bet_journal, "JOURNAL_PATH", path)
+    monkeypatch.setattr(market_promotion, "STATE_PATH", ledger_in_tmp / "market_promotion.json")
+    monkeypatch.setattr(advisor, "UPCOMING_DIR", ledger_in_tmp)
+
+    def write(rows):
+        path.write_text(json.dumps({"metadata": {}, "bets": {row["bet_id"]: row for row in rows}}))
+
+    return write
+
+
+def test_the_chats_record_is_the_ledgers_and_carries_no_bucket(money, tmp_path):
+    from scripts.betting import ledger, market_promotion
+
+    money([
+        # the same two clubs a season apart, under different labels: the old
+        # tool gave both the label of whichever row it read last
+        _bet("a", "2026-02-22", "lost", confidence="HIGH", edge_pct=11.0),
+        _bet("b", "2026-12-06", "won", confidence="MEDIUM", edge_pct=4.0),
+        _bet("c", "2026-09-12", "won", match="Lazio vs Milan", market="O/U 1.5", selection="Over 1.5",
+             settled_at="2026-12-05T03:00:00+00:00"),  # settled late by a repair: not the latest bet
+        _bet("d", "2026-12-13", "pending", match="Inter vs Torino"),
+        _bet("e", "2026-03-01", "superseded"),
+    ])
+    out = json.loads(advisor._tool_get_betting_performance({"days": 30}))
+    m = ledger.get_metrics(include_alerts=False)
+
+    assert out["record"] == {"settled": 3, "won": 2, "lost": 1, "push": 0, "voided": 0,
+                             "win_rate_decisive_pct": m["record"]["win_rate_decisive"]}
+    assert out["roi"]["all_time_pct"] == m["roi"]["all_time_pct"]
+    assert out["roi"]["plus_or_minus_pp"] == m["roi"]["all_time_se_pp"]
+    assert {k: v["n"] for k, v in out["by_market"].items()} == {"O/U 2.5": 2, "O/U 1.5": 1}
+    assert [row["date"] for row in out["recent"]] == ["2026-12-06", "2026-09-12", "2026-02-22"]
+    assert "reason to take or to skip a bet" in out["how_to_read"]
+    for bucket in ("confidence_calibration", "edge_calibration", "best_pattern", "worst_pattern", "market_breakdown",
+                   "trend_7d", "period_days"):
+        assert bucket not in out, bucket
+    assert "confidence" not in json.dumps(out["recent"])
+
+    # the markets that bet: nothing evaluated, then the gate's own words, then a file nobody can read
+    assert out["bet_markets"]["state"] == "not_evaluated"
+    market_promotion.STATE_PATH.write_text(json.dumps({"incumbents": {"ou_over_2_5": {
+        "market": "O/U 2.5", "side": "Over", "real_stakes": False, "real_stakes_reason": "paper: no edge over the price",
+        "stake_scale": 0.5, "stake_reason": "since go-live 0/30 settled", "distance": "z 0.11 < 2.5",
+        "real": {"n": 45, "won": 20, "roi_pct": 1.9, "z": 0.11}}}}))
+    row = json.loads(advisor._tool_get_betting_performance({}))["bet_markets"][0]
+    assert (row["market"], row["money"], row["why"]) == ("O/U 2.5 Over", "paper", "paper: no edge over the price")
+    assert row["real_record"] == {"n": 45, "won": 20, "flat_stake_roi_pct": 1.9, "z": 0.11}
+    market_promotion.STATE_PATH.write_text("{ cut off")
+    assert json.loads(advisor._tool_get_betting_performance({}))["bet_markets"]["state"] == "unreadable"
+
+
+def test_the_greeting_counts_open_bets_from_the_journal_and_calls_paper_paper(money):
+    """It read `pending_bets.json`, a file nothing writes, so the reminder never
+    showed; it called every selection of the slip a "value play" and wrote a
+    euro balance beside a dollar profit."""
+    money([_bet("d", "2026-12-13", "pending", match="Inter vs Torino"), _bet("e", "2026-03-01", "superseded")])
+    (advisor.UPCOMING_DIR / "results.json").write_text(json.dumps({"results": {}}))
+    (advisor.UPCOMING_DIR / "unified_bet_slip.json").write_text(json.dumps({
+        "selected_bets": [],
+        "paper_bets": [{"match": "Inter vs Torino", "selection": "Over 2.5", "edge_pct": 7.5,
+                        "paper_reason": "paper: no edge over the price"}]}))
+    said = advisor._build_greeting()["content"]
+    assert "**1 pending bet**" in said, "the withdrawn row is not an open bet"
+    assert "Nothing stakes real money right now. 1 selection is on paper (paper: no edge over the price)." in said
+    assert "value play" not in said and "$" not in said
+
+    (advisor.UPCOMING_DIR / "unified_bet_slip.json").write_text(json.dumps({
+        "selected_bets": [{"match": "Inter vs Torino", "selection": "Over 2.5", "edge_pct": 7.5, "best_odds": 1.9}]}))
+    assert "The engine's slip has **Inter vs Torino** — Over 2.5 at 1.9, edge **7.5%**" in advisor._build_greeting()["content"]
+
+
+def test_no_second_count_of_the_journal_is_a_page_a_card_or_a_prompt():
+    import importlib.util
+
+    from web.app import app
+
+    assert importlib.util.find_spec("scripts.betting.benchmark_tracker") is None
+    assert not (ROOT / "web" / "templates" / "performance.html").exists()
+    client = app.test_client()
+    assert client.get("/performance").status_code == 404 and client.get("/api/performance").status_code == 404
+    assert "/performance" not in (ROOT / "web" / "templates" / "base.html").read_text()
+    bot = (ROOT / "scripts" / "pipeline" / "telegram_bot.py").read_text()
+    assert "benchmark" not in bot and "Since Improvements" not in bot
+
+    source = (ROOT / "web" / "advisor.py").read_text()
+    for typed in ("PROACTIVE COACHING", "sweet spot", "68%", "72%", "65% accurate", "7889", '"pending_bets.json"',
+                  "journal_lookup", "Positive CLV = sustainable edge"):
+        assert typed not in source, typed
+    schema = next(tool for tool in advisor.TOOL_DEFINITIONS if tool["name"] == "get_betting_performance")
+    assert schema["input_schema"]["properties"] == {} and "ledger" in schema["description"]
