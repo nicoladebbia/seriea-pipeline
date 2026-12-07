@@ -2109,6 +2109,23 @@ def pick_headlines(doc, day: str, limit: int = 6, now: datetime | None = None) -
     return ["  <b>\U0001f3af Best angles</b> (/picks for all):", *rows[:limit]]
 
 
+def _digest_slip() -> dict:
+    """The engine's slip (data/upcoming/unified_bet_slip.json), its selected
+    bets under ``recommended_singles`` as the digest reads them.
+
+    Until 2026-12-06 the digest took "the freshest" of that file and
+    data/betting/betting_slip.json, a slip of an engine deleted long ago whose
+    last copy was written on 2026-02-09: a unified slip that carried no
+    ``generated_at`` (or could not be read) had the digest list February's
+    bets as tomorrow's. One engine writes a slip; there is no second to read.
+    """
+    loaded = _load_json_safe(DATA_DIR / "upcoming" / "unified_bet_slip.json", {})
+    slip = dict(loaded) if isinstance(loaded, dict) else {}
+    if "recommended_singles" not in slip and "selected_bets" in slip:
+        slip["recommended_singles"] = slip["selected_bets"]
+    return slip
+
+
 def notify_daily_digest() -> dict:
     """Generate and send end-of-day betting summary.
 
@@ -2119,7 +2136,7 @@ def notify_daily_digest() -> dict:
       - Rolling ROI (last 50 settled) <- history.json sorted by settled_at
       - Tomorrow's matches       <- upcoming/predictions.json (Serie A)
                                     + upcoming/predictions_premier_league.json
-      - Tomorrow's value bets    <- betting/betting_slip.json .recommended_singles
+      - Tomorrow's value bets    <- upcoming/unified_bet_slip.json .selected_bets (the engine's slip)
       - Was today a match day?   <- parsed/matches.parquet + matches_epl.parquet
       - Systems block            <- monitoring/scheduler_state.json,
                                     monitoring/health_status.json
@@ -2163,35 +2180,7 @@ def notify_daily_digest() -> dict:
         (_load_json(DATA_DIR / "upcoming" / fname), league_key)
         for league_key, fname in zip(ACTIVE_LEAGUES, active_league_files("predictions"))
     ]
-    # Prefer the unified slip (refreshed every morning by the pipeline) over the
-    # legacy betting_slip.json which can sit stale for weeks. Normalize the
-    # picks list under `recommended_singles` so the rest of the digest works
-    # without further changes.
-    unified_slip_path = DATA_DIR / "upcoming" / "unified_bet_slip.json"
-    legacy_slip_path = DATA_DIR / "betting" / "betting_slip.json"
-    slip_unified = _load_json(unified_slip_path) if unified_slip_path.exists() else {}
-    slip_legacy = _load_json(legacy_slip_path) if legacy_slip_path.exists() else {}
-
-    def _slip_age_h(s):
-        gen = (s.get("generated_at") if isinstance(s, dict) else None) or ""
-        if not gen:
-            return float("inf")
-        try:
-            dt = datetime.fromisoformat(str(gen).replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=UTC)
-            return (datetime.now(UTC) - dt).total_seconds() / 3600
-        except Exception:
-            return float("inf")
-
-    # Pick the freshest slip
-    if _slip_age_h(slip_unified) <= _slip_age_h(slip_legacy):
-        slip = dict(slip_unified)
-        # Unified file uses `selected_bets`; alias to `recommended_singles`
-        if "recommended_singles" not in slip and "selected_bets" in slip:
-            slip["recommended_singles"] = slip["selected_bets"]
-    else:
-        slip = slip_legacy
+    slip = _digest_slip()
 
     # ---------- Bankroll (ledger is the single source of truth) ----------
     _br = _get_bankroll_context()
@@ -2327,7 +2316,7 @@ def notify_daily_digest() -> dict:
             if (p.get("date") or "").startswith(tomorrow_str):
                 tomorrow_matches.append({**p, "league": p.get("league", league_tag)})
 
-    # Tomorrow's value bets from betting_slip.json (recommended_singles is authoritative)
+    # Tomorrow's value bets: the engine's slip (see _digest_slip)
     slip_rec = slip.get("recommended_singles", []) if isinstance(slip, dict) else []
     # Slip staleness: compute age of the last slip write. >48h = show warning
     # instead of pretending entries are current (matters when the pipeline

@@ -2289,7 +2289,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         "data/upcoming/h2h_upcoming.json",
         "data/upcoming/extended_markets.json",
         "data/upcoming/results.json",
-        "data/betting/betting_slip.json",
         "data/upcoming/unified_bet_slip.json",
         "data/betting/history.json",
         "data/betting/bankroll.json",

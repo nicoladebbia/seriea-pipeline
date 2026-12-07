@@ -593,3 +593,41 @@ def test_no_card_prints_its_own_title_twice(monkeypatch, tmp_path, label, build,
             f"{label}: the body repeats the header {title!r} — drop the "
             f"tg.title() call, _notify_telegram already writes that line"
         )
+
+
+# ---- the digest reads the engine's slip, and no other ------------------------
+
+
+def test_the_digest_lists_the_engines_slip_and_never_a_slip_of_another_file(tmp_path, monkeypatch):
+    """The digest took "the freshest" of the engine's slip and
+    data/betting/betting_slip.json, the slip of an engine deleted long ago
+    (last written 2026-02-09). An engine slip with no `generated_at`, or one
+    that could not be read, had February's bets listed as tomorrow's."""
+    import json
+
+    from scripts.pipeline import notify
+
+    monkeypatch.setattr(notify, "DATA_DIR", tmp_path)
+    (tmp_path / "upcoming").mkdir()
+    (tmp_path / "betting").mkdir()
+    (tmp_path / "betting" / "betting_slip.json").write_text(json.dumps({
+        "generated_at": "2099-01-01T00:00:00+00:00",          # "fresher" than anything
+        "recommended_singles": [{"match": "Chievo vs Palermo"}],
+    }))
+
+    # no engine slip: nothing to list, whatever else is on disk
+    assert notify._digest_slip() == {}
+
+    # an engine slip with no stamp of its own is still the slip
+    (tmp_path / "upcoming" / "unified_bet_slip.json").write_text(json.dumps({
+        "selected_bets": [{"match": "Inter vs Torino"}],
+    }))
+    slip = notify._digest_slip()
+    assert slip["recommended_singles"] == [{"match": "Inter vs Torino"}]
+
+    # one that cannot be read lists nothing
+    (tmp_path / "upcoming" / "unified_bet_slip.json").write_text('{"selected_bets": [')
+    assert notify._digest_slip() == {}
+
+    source = Path(notify.__file__).read_text()
+    assert 'DATA_DIR / "betting" / "betting_slip.json"' not in source
