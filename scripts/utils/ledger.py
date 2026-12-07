@@ -1,7 +1,6 @@
 """Shared JSON ledger load/save helpers.
 
-Used by substitution_features, prop_tracker and
-substitution_tracker to read/write persistent JSON ledger files.
+Used by prop_tracker to read and write its persistent JSON ledger.
 """
 
 from __future__ import annotations

@@ -6281,16 +6281,6 @@ def api_settle():
                 log.warning(f"Prop settlement failed: {e}")
                 prop_summary = {"error": str(e)}
 
-            # Persist substitution data for future predictions
-            try:
-                from scripts.data.substitution_tracker import extract_substitutions
-                sub_result = extract_substitutions()
-                if sub_result.get("extracted", 0) > 0:
-                    log.info("Persisted %d substitution records", sub_result["extracted"])
-            except Exception as e:
-                log.warning(f"Substitution extraction failed: {e}")
-
-
             # Mark bets as settled (advisor can pick this up immediately)
             _settle_result = {
                 "status": "done",

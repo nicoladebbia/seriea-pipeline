@@ -1,9 +1,9 @@
 """
 Module: config/settings.py
-Purpose: Global configuration constants for FBref scraping, HTTP requests, seasons, paths, and league parameters
+Purpose: Global configuration constants: paths, seasons, league parameters, staking, the browser headers a scraper sends
 Inputs:  None (static configuration)
-Outputs: Constants for FBREF_BASE_URL, DATA_DIR, SEASONS, REQUEST_DELAY_SECONDS, HEADERS, etc.
-Called by: All modules needing path resolution, HTTP config, or season lists
+Outputs: Constants such as DATA_DIR, SEASONS, HEADERS, KELLY_FRACTION, and the path / season helpers
+Called by: All modules needing path resolution, season lists or the shared settings
 Depends on: stdlib only (base layer — nothing in this repo may be imported here)
 """
 
@@ -87,8 +87,7 @@ def season_file_suffix(season: str | None = None) -> str:
     return (season or get_current_season()).replace("-", "_")
 
 
-def latest_season_with_results(df, season_col: str = "season",
-                               result_col: str = "home_score"):
+def latest_season_with_results(df, season_col: str = "season", result_col: str = "home_score"):
     """Return the latest season that actually has PLAYED matches, or None.
 
     The counterpart to `get_current_season()`, and the correct choice for every
@@ -144,13 +143,17 @@ class SecretRedactingFilter(logging.Filter):
         never told about
     """
 
-    _PARAM_RE = re.compile(
-        r"(?i)\b(apikey|api_key|token|access_token|auth|key)=([^&\s\"']+)"
-    )
+    _PARAM_RE = re.compile(r"(?i)\b(apikey|api_key|token|access_token|auth|key)=([^&\s\"']+)")
     _SECRET_ENV_VARS = (
-        "ODDS_API_KEY", "OPENAI_API_KEY", "PERPLEXITY_API_KEY",
-        "APIFOOTBALL_KEY", "FOOTBALLDATA_KEY", "ANTHROPIC_API_KEY",
-        "TELEGRAM_BOT_TOKEN", "GOOGLE_GEMINI_KEY", "GROQ_API_KEY",
+        "ODDS_API_KEY",
+        "OPENAI_API_KEY",
+        "PERPLEXITY_API_KEY",
+        "APIFOOTBALL_KEY",
+        "FOOTBALLDATA_KEY",
+        "ANTHROPIC_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "GOOGLE_GEMINI_KEY",
+        "GROQ_API_KEY",
         "FLASK_SECRET_KEY",
     )
     # Short values would turn every log line into <redacted> soup.
@@ -235,6 +238,7 @@ def install_secret_redaction(logger: "logging.Logger | None" = None) -> None:
                 # nothing is lost except the secret.
                 if record.exc_info:
                     import traceback as _tb
+
                     ei = record.exc_info
                     if isinstance(ei, BaseException):
                         ei = (type(ei), ei, ei.__traceback__)
@@ -261,16 +265,8 @@ def install_secret_redaction(logger: "logging.Logger | None" = None) -> None:
             handler.addFilter(SecretRedactingFilter())
 
 
-# FBref
-FBREF_BASE_URL = "https://fbref.com"
-SERIE_A_COMP_ID = 11
-
-# HTTP
-REQUEST_DELAY_SECONDS = 12  # Conservative for historical backfill (revert to 6 after)
-REQUEST_TIMEOUT = 30
-MAX_RETRIES = 5
-BACKOFF_FACTOR = 2  # exponential: 4s, 8s, 16s, 32s, 64s
-MAX_BACKOFF = 60
+# HTTP: the browser headers a scraper sends (Transfermarkt). Each client keeps
+# its own pacing and retry rule beside its requests.
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -351,9 +347,9 @@ KELLY_FRACTION = 0.15
 MAX_STAKE_PCT = 2.5
 LEAGUE_KELLY_FRACTIONS = {
     "serie_a": KELLY_FRACTION,  # live production. 0.05 Apr–Sep 2026 (EUR 5–10 a bet); 3x on
-                                # 2026-09-05 on the settled O/U record (1.5: +10.5% ROI n=47,
-                                # CLV +2.4; 2.5: CLV +4.8) — worst drawdown so far -5.4%.
-    "premier_league": 0.12,     # one notch tighter (0.8x SA) — pending 50+ EPL settled bets
+    # 2026-09-05 on the settled O/U record (1.5: +10.5% ROI n=47,
+    # CLV +2.4; 2.5: CLV +4.8) — worst drawdown so far -5.4%.
+    "premier_league": 0.12,  # one notch tighter (0.8x SA) — pending 50+ EPL settled bets
 }
 # The chat advisor's build_parlay tool (a person combining bets of the engine's
 # own slip) is the one reader: edge estimation is noisier on a multiple.
@@ -517,10 +513,6 @@ def daily_run_slot(local_hour: int) -> str:
     """'morning' or 'evening' for a pipeline run starting at this local hour."""
     midpoint = (DAILY_RUN_HOURS["morning"] + DAILY_RUN_HOURS["evening"]) // 2
     return "morning" if local_hour < midpoint else "evening"
-
-# Existing data (from old project)
-OLD_PROJECT_ROOT = PROJECT_ROOT.parent
-OLD_HTML_DIR = OLD_PROJECT_ROOT / "season_2024_2025"
 
 
 # ---------------------------------------------------------------------------

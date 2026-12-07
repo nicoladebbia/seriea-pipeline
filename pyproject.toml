@@ -356,7 +356,6 @@ module = [
     "scripts.data.refresh_transfers",
     "scripts.data.results_fetcher",
     "scripts.data.scrape_sofascore",
-    "scripts.data.substitution_tracker",
     "scripts.data.transfer_change_detector",
     "scripts.fantacalcio.backtest",
     "scripts.fantacalcio.build_auction_board",
