@@ -52,7 +52,7 @@ scripts/betting (engine, promotion gate) · web/ (Flask dashboard) · Telegram  
         ▼
 ```
 
-**Data flow is one-directional and idempotent per stage:** each layer writes Parquet keyed by a deterministic `match_id`, so any stage can be recomputed without re-fetching. Coverage: Serie A results from 2005-06, line-ups and match stats from 2010-11, shot coordinates from 2013-14.
+**Data flow is one-directional and idempotent per stage:** each layer writes Parquet keyed by a deterministic `match_id`, so any stage can be recomputed without re-fetching. Coverage: Serie A results from 2005-06, line-ups and match stats from 2010-11, shot coordinates from 2012-13.
 
 ---
 

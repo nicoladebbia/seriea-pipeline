@@ -60,6 +60,7 @@ COLLAPSED: dict[str, str] = {
     "external/espn/schedules": "the raw archive: each club's calendar across all competitions, per season",
     "external/espn/athletes": "the raw archive: one profile per player of the record",
     "fantacalcio/voti": "published fantavoti, one file per round",
+    "models/universal/archive": "the served models as they stood before each retrain (`weekly_retrain`; what `--rollback` restores), and the last files of deleted models",
     "monitoring/reports": "one health report per run of the monitor",
     "odds_snapshots": "tagged odds captures (opening, T-6h, T-3h, closing), one file per capture",
 }
@@ -114,7 +115,7 @@ DESCRIPTIONS: dict[str, str] = {
     "external/sofascore/player_match_stats.parquet": "**The player table** (old path, ESPN rows): one row per player per match with what ESPN counts (minutes, goals, assists, shots, shots on target, fouls, cards, saves; `second_yellow`). No passes, tackles, duels or ratings: ESPN has none.",
     "external/sofascore/match_team_stats.parquet": "Per-team per-match stats (old path, ESPN rows): possession, shots, corners, fouls, cards, offsides, saves.",
     "external/sofascore/match_incidents.parquet": "The event timeline (old path, ESPN rows): goals, cards, substitutions with their minute; `card_type: yellowRed` for a second yellow.",
-    "external/sofascore/all_shots_with_xg.parquet": "One row per shot with its coordinates (2013-14 on) and our shot model's xG (`data/models/shot_xg/`). `match_id` is a STRING here and an int in the other tables.",
+    "external/sofascore/all_shots_with_xg.parquet": "One row per shot with its coordinates (2012-13 on) and our shot model's xG (`data/models/shot_xg/`). `match_id` is a STRING here and an int in the other tables.",
     "external/sofascore/shotmap_stats.parquet": "Per-team per-match shot aggregates built from the shot rows (counts, xG, situations).",
     "external/sofascore/fixtures_{season}.json": "The season calendar as ESPN lists it (old path), one file per season: every fixture with its kickoff, status and `roundInfo.round`. The prediction run and the fixture rows list their fixtures from the current one.",
     "parsed/goal_timeline.parquet": "One row per goal with its minute bin, built from the incidents (`goal_process.build_goal_timeline`): the goal-timing simulator's input.",
@@ -412,6 +413,48 @@ def named_by(key: str, code: dict[str, str]) -> list[str]:
     return sorted(path for path, text in code.items() if any(n in text for n in wanted))
 
 
+def namesakes(keys: Iterable[str]) -> dict[str, list[str]]:
+    """Each entry whose file name another entry has too -> those other entries."""
+    by_name: dict[str, list[str]] = defaultdict(list)
+    for key in keys:
+        by_name[key.rpartition("/")[2]].append(key)
+    return {key: [o for o in same if o != key] for same in by_name.values() if len(same) > 1 for key in same}
+
+
+def own_folder(key: str, others: list[str]) -> str | None:
+    """The nearest folder of ``key`` that none of its namesakes is under."""
+    head, _, name = key.rpartition("/")
+    theirs = {part for other in others for part in other.split("/")[:-1]}
+    for part in reversed(head.split("/")):
+        if part and part not in theirs and part not in name:
+            return part
+    return None
+
+
+def told_apart(key: str, others: list[str], namers: list[str], code: dict[str, str]) -> tuple[list[str], str]:
+    """The modules that name a shared file name AND this file's own folder, and what the entry says of it.
+
+    A search for `backtest.json` finds every module that names any of the five
+    gate files of that name: each entry listed all nine. The folder is looked
+    for whatever its case (`PARSED_DIR / "matches.parquet"` names `parsed`).
+    Where no folder is the file's own, or no module names it, the whole list
+    stays and the entry says the search could not tell the files apart.
+    """
+    folder = own_folder(key, others)
+    if folder:
+        kept = [m for m in namers if folder.lower() in code[m].lower()]
+        if kept:
+            share = "1 other file has" if len(others) == 1 else f"{len(others)} other files have"
+            return kept, (
+                f" ({share} this name: of the {len(namers)} modules that name it, those that also name `{folder}`)"
+            )
+    listed = ", ".join(f"`data/{o}`" for o in others)
+    return (
+        namers,
+        f" ({listed} {'has' if len(others) == 1 else 'have'} the same name: the search cannot tell them apart)",
+    )
+
+
 # ---------------------------------------------------------------------------
 # one file
 # ---------------------------------------------------------------------------
@@ -663,7 +706,13 @@ def _when(path: Path) -> str:
     return datetime.fromtimestamp(path.stat().st_mtime, UTC).astimezone().strftime("%Y-%m-%d %H:%M")
 
 
-def entry_lines(entry: Entry, data_dir: Path, code: dict[str, str], wide: dict[str, dict[str, float]]) -> list[str]:
+def entry_lines(
+    entry: Entry,
+    data_dir: Path,
+    code: dict[str, str],
+    wide: dict[str, dict[str, float]],
+    same_name: list[str] | None = None,
+) -> list[str]:
     newest = entry.newest
     out = [f"### `data/{entry.key}`", ""]
     # a family of one is listed under its own name and described under the family's
@@ -678,9 +727,13 @@ def entry_lines(entry: Entry, data_dir: Path, code: dict[str, str], wide: dict[s
         )
     out.append(f"- **Size:** {_size(newest.stat().st_size)} · **Written:** {_when(newest)}")
     namers = named_by(entry.key, code)
+    shared = ""
+    if namers and same_name:
+        namers, shared = told_apart(entry.key, same_name, namers, code)
     if namers:
         shown = ", ".join(f"`{n}`" for n in namers[:8])
-        out.append(f"- **Named in code by:** {shown}" + (f" (+{len(namers) - 8} more)" if len(namers) > 8 else ""))
+        more = f" (+{len(namers) - 8} more)" if len(namers) > 8 else ""
+        out.append(f"- **Named in code by:** {shown}{more}{shared}")
     else:
         out.append(
             "- **Named in code by:** nothing by this name (a name put together at run time is not found by a"
@@ -712,10 +765,12 @@ def render(data_dir: Path = DATA_DIR, project_root: Path = PROJECT_ROOT, now: da
         "",
         "*Filled % = not null and not an empty string. Distinct counts the filled values. A family of dated or"
         ' per-season files is one entry, audited on its newest member. "Named in code by" is a text search for the'
-        " file's name: where to look first, not a proof of who writes it.*",
+        " file's name: where to look first, not a proof of who writes it. A name several files share is narrowed to"
+        " the modules that also name the file's own folder.*",
         "",
     ]
     wide: dict[str, dict[str, float]] = {}
+    same_name = namesakes(e.key for e in disk.entries)
     top = None
     for entry in disk.entries:
         this_top = entry.key.split("/", 1)[0] if "/" in entry.key else "(data root)"
@@ -725,7 +780,7 @@ def render(data_dir: Path = DATA_DIR, project_root: Path = PROJECT_ROOT, now: da
                 f"## Audit: `data/{top}/`" if top != "(data root)" else "## Audit: files at the root of `data/`",
                 "",
             ]
-        out += entry_lines(entry, data_dir, code, wide)
+        out += entry_lines(entry, data_dir, code, wide, same_name.get(entry.key))
     out += _collapsed_lines(disk, data_dir) + _model_lines(disk, data_dir) + _backup_lines(disk, data_dir)
     out.append(END)
     return "\n".join(out) + "\n"

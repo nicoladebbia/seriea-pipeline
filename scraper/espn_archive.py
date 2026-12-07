@@ -5,12 +5,14 @@ client with no key, no cookie and no challenge, and one ``summary`` request per
 match carries the whole record: the 27-stat team boxscore, both squads with
 formation / starters / substitutions / 14 per-player stats, the key events
 (goals, cards, substitutions) with their minute, and the Opta text commentary
-whose shot plays carry pitch coordinates (from 2013-14 on). Measured 2026-12-04:
+whose shot plays carry pitch coordinates (from 2012-13 on). Measured 2026-12-04
+(shot coordinates re-measured on the built table 2026-12-06: 379 of 380 matches
+of 2012-13 carry them):
 
     season     boxscore  roster stats  commentary  shot coordinates
     2006-07    no        no            no          no        (rosters + key events only)
     2010-11    yes       yes           yes         no        (untyped commentary)
-    2013-14 →  yes       yes           yes         yes
+    2012-13 →  yes       yes           yes         yes
 
 This module only DOWNLOADS. It is deliberately dumb: raw payload in, gzip file
 out, no parsing — so a parser bug never costs a re-download, and the files are

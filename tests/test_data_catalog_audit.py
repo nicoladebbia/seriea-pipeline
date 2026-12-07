@@ -106,6 +106,65 @@ def test_the_block_names_every_entry_and_who_names_it_in_code(tmp_path):
     assert "nothing by this name" in matches
 
 
+def _namesakes(tmp_path: Path) -> tuple[Path, Path]:
+    """Three gate files of one name, and the modules that name each."""
+    data = tmp_path / "data"
+    for folder in ("models/inplay", "models/lineup", "models/over_under", "models/over_under/candidate"):
+        (data / folder).mkdir(parents=True)
+    for folder in ("models/inplay", "models/lineup"):
+        (data / folder / "backtest.json").write_text(json.dumps({"gate": {"passes": True}}))
+    for folder in ("models/over_under", "models/over_under/candidate"):
+        pd.DataFrame({"p": [0.5]}).to_parquet(data / folder / "oof.parquet")
+    root = tmp_path / "repo"
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "inplay.py").write_text('GATE = MODELS / "inplay" / "backtest.json"\n')
+    (root / "scripts" / "lineup.py").write_text('GATE = MODELS / "LINEUP".lower() / "backtest.json"\n')
+    (root / "scripts" / "trainer.py").write_text('OOF = "oof.parquet"\n')
+    return data, root
+
+
+def test_a_name_two_files_share_is_narrowed_to_the_code_that_names_its_folder(tmp_path):
+    """Five `backtest.json` files each listed all nine modules that name any of them."""
+    data, root = _namesakes(tmp_path)
+    block = audit.render(data, root)
+    inplay = block.split("### `data/models/inplay/backtest.json`")[1].split("### ")[0]
+    assert "`scripts/inplay.py`" in inplay
+    assert "`scripts/lineup.py`" not in inplay
+    assert "`inplay`" in inplay and "1 other file" in inplay
+    # the folder is looked for whatever its case: `PARSED_DIR / "matches.parquet"` names `parsed`
+    lineup = block.split("### `data/models/lineup/backtest.json`")[1].split("### ")[0]
+    assert "`scripts/lineup.py`" in lineup
+    assert "`scripts/inplay.py`" not in lineup
+
+
+def test_a_namesake_no_folder_tells_apart_keeps_the_whole_list_and_says_so(tmp_path):
+    """`over_under/oof.parquet` beside `over_under/candidate/oof.parquet`: no folder is its own."""
+    data, root = _namesakes(tmp_path)
+    block = audit.render(data, root)
+    served = block.split("### `data/models/over_under/oof.parquet`")[1].split("### ")[0]
+    assert "`scripts/trainer.py`" in served
+    assert "cannot tell" in served and "`data/models/over_under/candidate/oof.parquet`" in served
+    # the candidate's folder is its own, and no module names it: the list is not emptied in silence
+    candidate = block.split("### `data/models/over_under/candidate/oof.parquet`")[1].split("### ")[0]
+    assert "`scripts/trainer.py`" in candidate
+    assert "cannot tell" in candidate
+
+
+def test_a_folder_a_live_job_writes_is_not_called_a_deleted_writers_leftovers(tmp_path):
+    """The retrain's copies of the served models were described as what a deleted writer left."""
+    from scripts.pipeline import weekly_retrain
+
+    folder = weekly_retrain.ARCHIVE_DIR.relative_to(audit.DATA_DIR).as_posix()
+    assert folder in audit.COLLAPSED, f"{folder} is written by the matchweek retrain: say so"
+    assert "rollback" in audit.COLLAPSED[folder]
+    data = tmp_path / "data"
+    (data / folder / "20261206T181159").mkdir(parents=True)
+    (data / folder / "20261206T181159" / "catboost_no_odds.cbm").write_text("x")
+    block = audit.render(data, tmp_path)
+    row = next(line for line in block.splitlines() if line.startswith(f"| `data/{folder}/`"))
+    assert "rollback" in row and "deleted or replaced writer" not in row
+
+
 def test_the_generator_is_never_a_reader_of_the_files_it_describes():
     code = audit.read_code(audit.PROJECT_ROOT, roots=("scripts/diagnostics",))
     assert code, "the diagnostics folder holds modules"
