@@ -1329,8 +1329,8 @@ def build_upcoming_features(
 
 
 def upcoming_features_path(league: str) -> Path:
-    """Where the daily build leaves pipeline-built rows for unplayed fixtures.
-    Read by scripts.prediction.ensemble_prediction_engine.FeatureBuilder."""
+    """Where the build leaves the rows of the fixtures still to play: the one
+    row a model is fed (scripts.prediction.ensemble_prediction_engine.FixtureRows)."""
     return DATA_DIR / "features" / f"upcoming_features_{league}.parquet"
 
 
@@ -1343,6 +1343,54 @@ def upcoming_rows_sources(league: str = "serie_a") -> list[Path]:
     if not frame.exists():
         frame = features_path()
     return [frame, cups.EUROPEAN_PATH, cups.COPPA_PATH]
+
+
+def fixture_row_key(home_team, away_team, match_date) -> tuple[str, str, str] | None:
+    """(home, away, day): what a fixture's row is found by, here and in the
+    engine (``FixtureRows``). The same two clubs meet again next season, so
+    the day is part of it; None for a fixture nobody can date."""
+    if match_date is None:
+        return None
+    try:
+        day = pd.Timestamp(match_date)
+    except (ValueError, TypeError):
+        return None
+    if pd.isna(day):
+        return None
+    return (str(home_team), str(away_team), str(day.date()))
+
+
+def fixtures_without_a_row(league: str = "serie_a", now=None) -> list[str]:
+    """The fixtures inside the serving horizon that the rows on file do not
+    hold, by name.
+
+    The calendar is a source of the rows like the frame. They are built for
+    the fixtures of the next ``UPCOMING_HORIZON_DAYS`` as of the build, and
+    the horizon moves with the clock: a fixture comes inside it between two
+    builds. Until 2026-12-06 the engine scored such a fixture on a row it put
+    together itself; it has no such row now, so the fixture would have no
+    prediction (and a health warning) until the rows turned a day old.
+
+    A calendar that cannot be read lists no fixture and so names none here:
+    ``match_timing.fixtures_due`` is the reader that tells that from a break.
+    """
+    from datetime import datetime
+
+    from scripts.utils.match_timing import _load_sofascore_fixtures
+
+    due = [f for f in _load_sofascore_fixtures(now or datetime.now(UTC)) if f.get("league") == league]
+    if not due:
+        return []
+    held: set = set()
+    try:
+        rows = pd.read_parquet(upcoming_features_path(league), columns=["home_team", "away_team", "match_date"])
+    except (OSError, ValueError, KeyError):
+        pass    # no file, a damaged one, or rows that do not say whose they are: they hold nobody's
+    else:
+        held = {fixture_row_key(h, a, d)
+                for h, a, d in zip(rows["home_team"], rows["away_team"], rows["match_date"], strict=True)}
+    return [f"{f['home_team']} vs {f['away_team']}" for f in due
+            if fixture_row_key(f["home_team"], f["away_team"], f.get("date")) not in held]
 
 
 def upcoming_rows_stale(league: str = "serie_a", max_age_hours: float = 24.0) -> str | None:
@@ -1383,6 +1431,13 @@ def upcoming_rows_stale(league: str = "serie_a", max_age_hours: float = 24.0) ->
     # signature, for the next fresh process to build a third time.
     if _rows_built_by(served) != feature_code_on_disk():
         return "built by earlier feature code"
+    # ... or the calendar lists a fixture the rows were not built for: it came
+    # inside the horizon since. A fixture is scored on its own row or not at
+    # all, so the row is built before anything asks for its prediction.
+    missing = fixtures_without_a_row(league)
+    if missing:
+        return (f"{len(missing)} fixture(s) inside the horizon have no row "
+                f"({', '.join(missing[:3])}{' ...' if len(missing) > 3 else ''})")
     return None
 
 
@@ -1559,21 +1614,25 @@ def archive_served_rows(feats: pd.DataFrame, league: str, now, played_dates: pd.
         return 0
 
 
-def build_upcoming_feature_rows(leagues=None, horizon_days: int = 10, now=None) -> dict:
-    """Run the REAL feature pipeline over the next `horizon_days` of
-    fixtures and persist one row per fixture to upcoming_features_{league}.parquet.
+def build_upcoming_feature_rows(leagues=None, horizon_days: int | None = None, now=None) -> dict:
+    """Run the REAL feature pipeline over the next `horizon_days` of fixtures
+    (``match_timing.UPCOMING_HORIZON_DAYS`` unless given: the horizon the
+    prediction run lists its fixtures by, and ``fixtures_without_a_row`` checks)
+    and persist one row per fixture to upcoming_features_{league}.parquet.
 
-    This is the serving path for the ML classifiers: the engine's
-    FeatureBuilder used to approximate every upcoming row from a team cache
-    (the pre-match state of the PREVIOUS game), which reproduced 8/126
+    This is the serving path of every model: the engine reads these rows and
+    builds none of its own (a fixture with no row here has no prediction).
+    It used to approximate every upcoming row from each club's last played
+    match (the pre-match state of the PREVIOUS game), which reproduced 8/126
     training features exactly (measured 2026-08-31). Returns {league: rows}.
     """
     from datetime import datetime, timezone
 
     from config.settings import get_current_season
-    from scripts.utils.match_timing import _load_sofascore_fixtures
+    from scripts.utils.match_timing import UPCOMING_HORIZON_DAYS, _load_sofascore_fixtures
 
     now = now or datetime.now(UTC)
+    horizon_days = UPCOMING_HORIZON_DAYS if horizon_days is None else horizon_days
     leagues = list(leagues) if leagues else ["serie_a"]
     if not runs_the_code_on_disk():
         log.warning(

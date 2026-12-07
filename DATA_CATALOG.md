@@ -4856,62 +4856,51 @@ _Pre-computed formation advantages._
 
 ### `data/upcoming/predictions.json`
 
-_**Top-level prediction file** consumed by the betting + web layers._
+_**One row per upcoming Serie A fixture: the served 1X2 and every leg beside it.** Read by the betting layer (for the league gate and the goal rows), the dashboard, the Telegram bot and the advisor._
 
-- **Format:** JSON  
-- **Size:** 106.3KB  
-- **Modified:** 2026-04-18 10:31  
-- **Type:** dict  
-- **Top-level keys:** 8  
-- **Keys:** `['generated_at', 'league', 'model_version', 'ensemble_enabled', 'methods_available', 'phase4_features', 'predictions', 'summary']`  
+- **Writer:** `scripts/prediction/ensemble_prediction_engine.run_ensemble_predictions`, the one writer (atomic). It hands the file to the prediction archive itself (`_archive_for_the_grader`). A run with nothing to serve writes no file.
+- **Made from:** the fixture rows (`data/features/upcoming_features_serie_a.parquet`) and the served models. `run_full_pipeline.predictions_follow_the_frame` makes it again when either is newer than it.
+- **A fixture is scored on its own row or not at all (2026-12-06).** The engine reads the row the feature build made for the fixture (`FixtureRows.row_for`, found by `features.build.fixture_row_key`: home, away, day) and builds none of its own. A fixture of the run with no row has no prediction and is named in the header's `no_row`; `health_check.check_served_1x2` WARNs on it, and `features.build.upcoming_rows_stale` calls the rows stale the moment the calendar lists a fixture inside the horizon that they do not hold. Until that day such a fixture was scored on a row put together from each club's last played match (`feature_source: "cache"`), and every row carried a `momentum_analysis` block of typed composite scores that no page drew.
+- **Header keys:** `generated_at`, `league`, `model_version`, `one_x_two_sources`, `methods_available`, `weights`, `phase4_features`, `no_row`, `summary`. `one_x_two_sources` counts the rows by what stands behind their 1X2 (`{"model": n}` on a normal run); `no_row` lists the fixtures the run was given and could not score.
 
-**Nested `predictions` list (20 entries):**
+**Row fields (34, from the file of 2026-12-06, 12 fixtures):**
 
-Fields (41):
-
-| # | Field | Type | Filled % | Sample |
-|---|-------|------|----------|--------|
-| 1 | `away_factors` | list | 90.0% | ['away_fav_ref'] |
-| 2 | `away_form` | dict | 100.0% | {'team': 'Cagliari', 'last_n': 5, 'total_poin |
-| 3 | `away_team` | str | 100.0% | Cagliari |
-| 4 | `away_xg` | float | 100.0% | 0.81 |
-| 5 | `betting_probabilities` | dict | 100.0% | {'home': 0.743, 'draw': 0.146, 'away': 0.111} |
-| 6 | ~~`betting_recommendation`~~ | — | — | removed 2026-12-05: a typed-in "STRONG BET" label on a 1X2 model that trails the market and places no bet |
-| 7 | `component_predictions` | dict | 100.0% | {'market': {'prob_H': 0.7876, 'prob_D': 0.146 |
-| 8 | `confidence` | float | 100.0% | 0.743 |
-| 9 | `confidence_level` | str | 100.0% | VERY HIGH |
-| 10 | ~~`correction_deltas`~~ | — | — | removed 2026-12-05 with the correction layer |
-| 11 | `date` | str | 100.0% | 2026-04-17 |
-| 12 | ~~`draw_analysis`~~ | — | — | removed 2026-12-05 with the draw adjustments |
-| 13 | `expected_goals` | float | 100.0% | 2.77 |
-| 14 | `formation_analysis` | dict | 100.0% | {'home_formation': '3-5-2', 'away_formation': |
-| 15 | `home_factors` | list | 70.0% | ['big_stadium', 'big_home_favorite', 'home_fa |
-| 16 | `home_form` | dict | 100.0% | {'team': 'Inter', 'last_n': 5, 'total_points' |
-| 17 | `home_team` | str | 100.0% | Inter |
-| 18 | `home_xg` | float | 100.0% | 1.96 |
-| 19 | `injury_adjustments` | dict | 100.0% | {'home_injured': ['Alessandro Bastoni', 'Yann |
-| 20 | `league` | str | 100.0% | serie_a |
-| 21 | `lineup_source` | str | 100.0% | predicted |
-| 22 | `market_anomaly` | dict | 5.0% | {'is_anomalous': True, 'reasons': ['Odds rati |
-| 23 | `market_edge` | float | 100.0% | -0.045 |
-| 24 | `market_implied` | dict | 100.0% | {'home': 0.788, 'draw': 0.146, 'away': 0.066, |
-| 25 | `market_intelligence` | dict | 100.0% | {'sharp_direction': 'neutral', 'divergence':  |
-| 26 | `match` | str | 100.0% | Inter vs Cagliari |
-| 27 | `methods_used` | list | 100.0% | ['market', 'factor', 'xg', 'ml', 'player_xg'] |
-| 28 | `momentum_analysis` | dict | 100.0% | {'home_big_win_recency': 2.04, 'away_big_win_ |
-| 29 | `n_factors` | int | 100.0% | 6 |
-| 30 | `neutral_factors` | list | 5.0% | ['strict_ref'] |
-| 31 | `over_25` | bool | 100.0% | True |
-| 32 | `predicted_outcome` | str | 100.0% | HOME |
-| 33 | `probabilities` | dict | 100.0% | {'home': 0.743, 'draw': 0.146, 'away': 0.111} |
-| 34 | `referee` | str | 100.0% | Daniele Doveri |
-| 35 | `referee_bias` | str | 100.0% | away_favoring |
-| 36 | ~~`sentiment_analysis`~~ | dict | removed 2026-12-05 | the same 0.5 / 0.5 / 0.5 / 0.5 / 0.0 on every row; deleted with the sentiment modules |
-| 37 | ~~`situational_context`~~ | dict | removed 2026-12-05 | fed a table that moved the edge bar by situation; deleted with it |
-| 38 | `strategy` | str | 100.0% | default |
-| 39 | `time` | str | 100.0% | 14:45 |
-| 40 | `venue` | str | 100.0% | Inter Stadium |
-| 41 | `weights_applied` | dict | 100.0% | {'market': 0.2047952047952048, 'ml': 0.604395 |
+| Field | Type | On rows | What it is |
+|-------|------|---------|------------|
+| `away_factors` | list | 12/12 | the same for the away side |
+| `away_form` | dict | 12/12 | the same for the away side |
+| `away_team` | str | 12/12 | canonical club name |
+| `away_xg` | float | 12/12 | the same for the away side |
+| `betting_probabilities` | dict | 12/12 | the same numbers, four places (the betting layer, the grader and the component ledger read this key) |
+| `commence_time` | str | 12/12 | kickoff, UTC |
+| `component_predictions` | dict | 12/12 | every leg that answered, with or without a share: `ml`, `xg` (+ `xg_details`), `player_xg` (+ `player_xg_details`, `lineup_source`), `market` when a price is on file, `over_under_ml` per line |
+| `confidence` | float | 12/12 | the pick's probability |
+| `confidence_level` | str | 12/12 | that probability in bands (`confidence_level`) |
+| `date` | str | 12/12 | the fixture's day (UTC) |
+| `expected_goals` | float | 12/12 | their sum, or None |
+| `formation_analysis` | dict | 12/12 | each side's usual shape and the shape matchup (display) |
+| `home_factors` | list | 12/12 | situation labels (chips on the page; they move no number) |
+| `home_form` | dict | 12/12 | last-five form block (`current_form_calculator`) |
+| `home_team` | str | 12/12 | canonical club name |
+| `home_xg` | float | 12/12 | the xG regressors' number, or None (`served_expected_goals`) |
+| `injury_adjustments` | dict | 12/12 | who is out, per side (a list for the match page; it adjusts nothing) |
+| `league` | str | 12/12 | `serie_a` |
+| `lineup_source` | str | 12/12 | `confirmed` / `predicted`: which eleven the line-up leg priced |
+| `market_edge` | float | 2/12 | model minus price on the pick (display: the 1X2 places no bet) |
+| `market_implied` | dict | 2/12 | the de-vigged 1X2 price, when one is on file |
+| `market_intelligence` | dict | 2/12 | sharp direction, steam and divergence from the market files (display) |
+| `match` | str | 12/12 | `"{home} vs {away}"` |
+| `methods_used` | list | 12/12 | the legs the served number is made of |
+| `ml_drift` | dict | 12/12 | inputs outside the training bands (count and names) |
+| `ml_reasons` | dict | 12/12 | the model's five largest SHAP drivers for the pick |
+| `n_factors` | int | 12/12 | how many labels the two sides carry |
+| `neutral_factors` | list | 12/12 | labels of the match (derby, rain) |
+| `one_x_two_source` | str | 12/12 | `model` (the gated no-odds CatBoost) or `stand_in` (no model on file: the xG models' Poisson) |
+| `predicted_outcome` | str | 12/12 | HOME / DRAW / AWAY: the largest of `probabilities` (`pick_of`) |
+| `probabilities` | dict | 12/12 | the served 1X2, three places |
+| `time` | str | 12/12 | kickoff, local |
+| `venue` | str | 12/12 | the home ground (`features.venue.ground_label`) |
+| `weights_applied` | dict | 12/12 | their shares (`{"ml": 1.0}`) |
 
 ### `data/upcoming/predictions_archive.json`
 
@@ -4921,7 +4910,7 @@ _**The forecast each match was served with at kickoff.** What Track Record, Anal
 - **Key:** `"{match}_{date}"`. One row per match: a fixture whose date moved keeps one row (the grader joins within three days, two rows would be graded twice).
 - **Rule (2026-12-05):** a row is REPLACED by every forecast MADE before the match's `commence_time` and by none made from kickoff on. The clock is the predictions file's own `generated_at`, not the time of the call: for half a day the call sat before each run's write with its own time as the clock, the T-30 run never called it, and the archive held the file of the run before the last (60% archived, 70% served at kickoff). A row on file made at the same time or later is left alone, so a second call on the same file writes nothing. Before that date the first forecast ever archived was kept, so the record graded the number of up to two weeks earlier (predictions look two rounds ahead).
 - **Stamps:** `made_at` when the stored forecast was made (rows from 2026-12-05 evening on), `archived_at` when it was copied here, `first_archived_at` when the match first entered the file.
-- **Fields:** `match`, `home_team`, `away_team`, `date`, `commence_time`, `predicted_outcome`, `confidence`, `confidence_level`, `home_xg`, `away_xg`, `probabilities`, `betting_probabilities`, `one_x_two_source`, `feature_source`, `component_predictions`, `methods_used`, `weights_applied`, the factor labels, `lineup_source`, `lessons_applied`, `lessons_shadow`.
+- **Fields:** `match`, `home_team`, `away_team`, `date`, `commence_time`, `predicted_outcome`, `confidence`, `confidence_level`, `home_xg`, `away_xg`, `probabilities`, `betting_probabilities`, `one_x_two_source`, `component_predictions`, `methods_used`, `weights_applied`, the factor labels, `lineup_source` (`feedback_analyzer.ARCHIVED_FIELDS`; rows archived before 2026-12-06 also hold `feature_source`, which nothing reads).
 - **Reader:** `feedback_analyzer.match_predictions_to_results` (the one grader), `health_check.check_calibration_drift`, `health_check.check_predictions_graded`, `web/app.py::api_system`.
 - The same rule as `data/predictions/component_ledger.json` (`component_ledger.snapshot`), which keeps the per-leg numbers.
 

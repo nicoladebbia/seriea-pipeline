@@ -60,7 +60,7 @@ ARCHIVED_FIELDS: dict = {
     # the number the betting layer reads; the same as `probabilities` since
     # 2026-12-05 (nothing is laid over the model), kept for the older rows
     "betting_probabilities": {},
-    "one_x_two_source": None, "feature_source": None,
+    "one_x_two_source": None,
     "component_predictions": {}, "methods_used": [], "weights_applied": {},
     "home_factors": [], "away_factors": [], "neutral_factors": [], "n_factors": 0,
     "lineup_source": "",

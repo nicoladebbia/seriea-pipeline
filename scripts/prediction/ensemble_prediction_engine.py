@@ -54,19 +54,7 @@ try:
 except ImportError:
     FORMATION_AVAILABLE = False
 
-# Import Phase 4: Enhanced momentum and market intelligence
-try:
-    from features.enhanced_momentum import (
-        compute_big_win_momentum,
-        compute_comeback_momentum,
-        compute_late_goal_trend,
-        compute_momentum_composite,
-    )
-
-    ENHANCED_MOMENTUM_AVAILABLE = True
-except ImportError:
-    ENHANCED_MOMENTUM_AVAILABLE = False
-
+# Market intelligence (display block of the prediction row)
 try:
     from features.market_intelligence import MarketIntelligence
 
@@ -753,111 +741,36 @@ class PlayerXGPredictor:
 
 
 # =============================================================================
-# FEATURE BUILDER - Build features for upcoming matches
+# THE FIXTURE ROWS: the one row a model is fed
 # =============================================================================
 
 
-class _PipelineRow(dict):
-    """A fixture's feature row in which the pipeline's values cannot be replaced.
+class FixtureRows:
+    """The rows the feature pipeline built for the fixtures still to play.
 
-    The pipeline-built row is the row the models were trained on. The rest of
-    ``build_match_features`` was written for the team cache and assigns freely:
-    its own Elo (current_form.json, a second implementation), its own
-    head-to-head, its own five-match form. Measured 2026-12-04 on the 19 served
-    fixtures, that put elo_diff -251.0 where the frame says -262.9 on 19 of 19,
-    ten meetings where the frame counts seven on 15, another form on 7. Putting
-    the pipeline's values back at the end was not enough: every formula in
-    between had already read the replaced ones to fill the keys the row lacks.
-    So an assignment to a key the pipeline row holds does nothing, and a key it
-    does not hold can still be added.
+    A fixture is scored on the row ``features.build.build_upcoming_feature_rows``
+    made for it: the training pipeline run on the unplayed match, which is the
+    row its models are trained on once it is played (health_check holds the two
+    together: check_served_vs_trained, check_engine_row_parity). There is no
+    other row.
+
+    Until 2026-12-06 a second feature builder stood here, 1,150 lines. A
+    fixture the pipeline had no row for was put together from each club's last
+    played match (its PRE-match state, one match stale: 8 of 126 model inputs
+    exact when it was measured on 2026-08-31) and tables of "sensible
+    defaults", and was served under the model's name with a warning. A fixture
+    that did have its row was passed through the same code, and then through a
+    400-line step that added the day's odds as columns and recomputed the
+    interaction columns over the pipeline's own. Measured on the twelve
+    fixtures on file that day: all of it together moved no input of any served
+    model (none reads a price), and the predictions without it are identical
+    to the last digit. So a fixture with no row has no prediction, the
+    predictions file names it (``no_row``) and health_check.check_served_1x2
+    says so.
     """
 
-    def __init__(self, underneath: Dict, pipeline: Dict):
-        super().__init__(underneath)
-        super().update(pipeline)
-        self._pipeline = frozenset(pipeline)
-
-    def __setitem__(self, key, value):
-        if key not in self._pipeline:
-            super().__setitem__(key, value)
-
-    def update(self, other=(), **kwargs):
-        for key, value in dict(other, **kwargs).items():
-            self[key] = value
-
-
-class FeatureBuilder:
-    """Build features for upcoming matches from historical data."""
-
-    def __init__(self, league: str = "serie_a"):
-        self.df = None
-        self.team_features = {}
-        self.league = league
-        self._standings_cache = None
-
-    def load_historical(self) -> bool:
-        """Load historical features data, filtered by league."""
-        try:
-            features_path = DATA_DIR / "features" / "features.parquet"
-            if not features_path.exists():
-                log.error(f"Features file not found: {features_path}")
-                return False
-
-            self.df = pd.read_parquet(features_path)
-
-            # Filter by league if the column exists and we're not Serie A
-            # (Serie A was the only league historically, so some rows may lack the column)
-            if "league" in self.df.columns and self.league:
-                league_mask = self.df["league"] == self.league
-                if league_mask.any():
-                    self.df = self.df[league_mask]
-                    log.info(f"Filtered features to {self.league}: {len(self.df)} rows")
-                else:
-                    log.warning(f"No rows found for league={self.league}, using all data")
-
-            self.df = self.df.sort_values("match_date", ascending=False)
-
-            # Build team feature cache from most recent matches
-            self._build_team_cache()
-            self._load_prebuilt()
-
-            log.info(f"Loaded {len(self.df)} historical matches for features")
-            return True
-
-        except Exception as e:
-            log.error(f"Failed to load historical data: {e}")
-            return False
-
-    # Rows built for unplayed fixtures by the REAL feature pipeline
-    # (features.build.build_upcoming_feature_rows, daily). Keyed by
-    # (home, away, YYYY-MM-DD). Preferred over the team cache below, which is
-    # an approximation: it serves the PRE-match state of a previous game.
-    def _load_prebuilt(self) -> None:
-        self._prebuilt = {}
-        self.last_feature_source = "cache"
-        try:
-            from features.build import upcoming_features_path
-
-            path = upcoming_features_path(self.league or "serie_a")
-            if not path.exists():
-                log.info("No pre-built upcoming feature rows at %s — cache fallback", path.name)
-                return
-            rows = pd.read_parquet(path)
-            self._prebuilt_numeric = frozenset(c for c in rows.columns if rows[c].dtype.kind in "fiub")
-            for _, r in rows.iterrows():
-                key = (str(r["home_team"]), str(r["away_team"]), str(pd.Timestamp(r["match_date"]).date()))
-                self._prebuilt[key] = r
-            log.info(
-                "Loaded %d pre-built upcoming feature rows (%s, %s)",
-                len(self._prebuilt),
-                path.name,
-                pd.Timestamp(path.stat().st_mtime, unit="s").strftime("%Y-%m-%d %H:%M"),
-            )
-        except Exception as e:
-            log.warning("Could not load pre-built upcoming rows: %s", e)
-
-    # identity / target / bookkeeping columns of a feature row — never features
-    _PREBUILT_SKIP = frozenset(
+    # identity, target and bookkeeping columns of a feature row: never inputs
+    _NOT_INPUTS = frozenset(
         {
             "match_id",
             "home_team",
@@ -879,1086 +792,73 @@ class FeatureBuilder:
         }
     )
 
-    def _prebuilt_row(self, home_team: str, away_team: str, match_date) -> Optional[Dict]:
-        if not getattr(self, "_prebuilt", None) or match_date is None:
-            return None
-        try:
-            key = (str(home_team), str(away_team), str(pd.Timestamp(match_date).date()))
-        except (ValueError, TypeError):
-            return None
-        row = self._prebuilt.get(key)
-        if row is None:
-            return None
-        out = {}
-        for k, v in row.items():
-            if k in self._PREBUILT_SKIP or k in self._EXCLUDE_FROM_CACHE:
-                continue
-            if isinstance(v, (bool, np.bool_)):
-                v = float(v)
-            if not isinstance(v, (int, float, np.integer, np.floating)) or pd.isna(v):
-                continue  # identity strings, NaN -> engine fillers / model imputation
-            out[k] = float(v)
-        return out
+    def __init__(self, league: str = "serie_a"):
+        self.league = league
+        self._rows: Dict[tuple, pd.Series] = {}
 
-    def _prebuilt_blanks(self, home_team: str, away_team: str, match_date) -> set:
-        """The inputs the pipeline row holds blank for this fixture.
+    @property
+    def path(self) -> Path:
+        from features.build import upcoming_features_path
 
-        A blank there is "not known for this match" (no earlier meeting, a club
-        with no stadium on file, a manager not yet identified), and it is what
-        the models were trained on for such a match. The engine may not put a
-        number of its own in its place: the latest played match's value, a
-        neutral default.
-        """
-        if not getattr(self, "_prebuilt", None) or match_date is None:
-            return set()
-        try:
-            key = (str(home_team), str(away_team), str(pd.Timestamp(match_date).date()))
-        except (ValueError, TypeError):
-            return set()
-        row = self._prebuilt.get(key)
-        if row is None:
-            return set()
-        numeric = getattr(self, "_prebuilt_numeric", frozenset())
-        return {
-            k for k, v in row.items()
-            if k in numeric and k not in self._PREBUILT_SKIP and k not in self._EXCLUDE_FROM_CACHE and pd.isna(v)
-        }
+        return upcoming_features_path(self.league or "serie_a")
 
-    def _load_standings(self) -> dict:
-        """Load fresh standings for the current league (cached per instance)."""
-        if self._standings_cache is not None:
-            return self._standings_cache
-        self._standings_cache = {}
-        if self.league and self.league != "serie_a":
-            path = DATA_DIR / "upcoming" / f"standings_{self.league}.json"
-        else:
-            path = DATA_DIR / "upcoming" / "standings.json"
+    def load(self) -> bool:
+        """Read the rows on file. False when there is no file or it cannot be read."""
+        self._rows = {}
+        path = self.path
         if not path.exists():
-            return self._standings_cache
+            return False
         try:
-            with open(path) as f:
-                raw = json.load(f)
-            standings = raw.get("standings", {})
-            if isinstance(standings, dict):
-                self._standings_cache = standings
-            elif isinstance(standings, list):
-                for entry in standings:
-                    if isinstance(entry, dict) and entry.get("team"):
-                        self._standings_cache[entry["team"]] = entry
-        except Exception as e:
-            log.debug("Failed to load standings from %s: %s", path, e)
-        return self._standings_cache
+            rows = pd.read_parquet(path)
+        except (OSError, ValueError) as e:  # a damaged parquet is an ArrowInvalid, which is a ValueError
+            log.error("The fixture rows could not be read (%s): %s: %s", path.name, type(e).__name__, e)
+            return False
+        for _, r in rows.iterrows():
+            key = self._key(r["home_team"], r["away_team"], r["match_date"])
+            if key is not None:
+                self._rows[key] = r
+        log.info(
+            "Loaded %d fixture rows (%s, built %s)",
+            len(self._rows),
+            path.name,
+            pd.Timestamp(path.stat().st_mtime, unit="s").strftime("%Y-%m-%d %H:%M"),
+        )
+        return True
 
-    # Non-prefixed columns that the model uses and must be cached from
-    # the most recent match row (they are match-level, not team-level).
-    _MATCH_LEVEL_PREFIXES = (
-        "odds_",
-        "pinnacle_",
-        "market_",
-        "sharp_soft_",
-        "ah_line",
-        "h2h_",
-        # manager_h2h_* is NOT here: it belongs to one pair of managers, the
-        # engine has no later step that recomputes it (it does for h2h_*), and
-        # the newest played row's value is two other men's record. A fallback
-        # row carries none, which the models read as their trainers' blank.
-        "home_prob_",
-        "away_prob_",
-        "draw_prob_",
-        "weather_",
-        "travel_distance",
-        "line_vel_",
-        # League-context features: slowly-moving expanding averages — the
-        # latest played row's value IS the correct value for the next fixture.
-        "league_",
-        "matchweek_avg_goals",
-    )
+    @staticmethod
+    def _key(home_team, away_team, match_date) -> Optional[tuple]:
+        """(home, away, day): the build's own key, so "the rows hold this
+        fixture" means one thing here and in the rule that rebuilds them."""
+        from features.build import fixture_row_key
 
-    # Matchup-specific features that must NOT be cached from a random
-    # previous match — they create huge distribution shifts in interaction
-    # features when stale.  Fresh values come from odds injection or are
-    # computed per-matchup.
-    _EXCLUDE_FROM_CACHE = {
-        "home_prob_best",
-        "draw_prob_best",
-        "away_prob_best",
-        "market_home_prob",
-        "market_draw_prob",
-        "market_away_prob",
-        "pinnacle_home_prob",
-        "pinnacle_draw_prob",
-        "pinnacle_away_prob",
-        "market_goal_total",
-        "market_ou_over_prob",
-        "market_ou_under_prob",
-        "pinnacle_ou_over_prob",
-        "pinnacle_ou_under_prob",
-        "sharp_soft_home_div",
-        "sharp_soft_draw_div",
-        "sharp_soft_away_div",
-        "sharp_soft_ou_div",
-    }
+        return fixture_row_key(home_team, away_team, match_date)
 
-    def _build_team_cache(self):
-        """Cache the most recent features for each team.
+    def holds(self, home_team: str, away_team: str, match_date) -> bool:
+        """Is there a row for this fixture?"""
+        return self._key(home_team, away_team, match_date) in self._rows
 
-        Also caches the single most recent match row for non-prefixed
-        (match-level) features like odds, market probs, etc.
-        Excludes matchup-specific probability features that would be stale.
+    def row_for(self, home_team: str, away_team: str, match_date) -> Optional[pd.DataFrame]:
+        """The fixture's row as a one-row frame of its numbers, or None.
+
+        A column the pipeline holds BLANK for this match ("not known": no
+        earlier meeting, a club with no stadium on file, a manager not yet
+        identified) is left out, and each predictor's ``_prepare_features``
+        writes into it what its own trainer wrote into a blank
+        (``fill_blanks_as_trained``).
         """
-        # Coalesce each team's features over its last N rows instead of taking
-        # only the single most recent row: early-season rows carry scattered
-        # NaNs (std features need history, corners/fouls lag a day, etc.), and
-        # a NaN in the latest row silently dropped the feature from the cache —
-        # measured 2026-08-31: 28/126 ML features lost this way, mean-imputed
-        # at prediction time. A team's own last non-NaN value is the correct
-        # fallback for team-history features (they don't depend on the opponent).
-        _COALESCE_ROWS = 5
-        self._latest_match_features = {}  # match-level features, coalesced below
-
-        for side in ("home", "away"):
-            team_col = f"{side}_team"
-            if team_col not in self.df.columns:
+        row = self._rows.get(self._key(home_team, away_team, match_date))
+        if row is None:
+            return None
+        numbers: Dict[str, float] = {}
+        for name, value in row.items():
+            if name in self._NOT_INPUTS:
                 continue
-            # self.df is sorted match_date descending — head(N) = N most recent
-            recent = self.df.groupby(team_col, sort=False).head(_COALESCE_ROWS)
-            for team, g in recent.groupby(team_col, sort=False):
-                merged: Dict = {}
-                for _, row in g.iterrows():  # newest first — first value wins
-                    for key, val in self._extract_team_features(row, side).items():
-                        merged.setdefault(key, val)
-                self.team_features[f"{team}_{side}"] = merged
-
-        # Cache match-level features, coalescing NaNs over the 10 most recent
-        # rows (a NaN weather/league-context value in the single newest row
-        # used to drop the feature entirely).
-        for _, row in self.df.head(10).iterrows():
-            for col in row.index:
-                if col in self._EXCLUDE_FROM_CACHE or col in self._latest_match_features:
-                    continue
-                if pd.notna(row[col]) and any(col.startswith(p) for p in self._MATCH_LEVEL_PREFIXES):
-                    self._latest_match_features[col] = row[col]
-
-    # Suffixes of team-prefixed columns that are matchup-specific and must
-    # NOT be cached from a previous match (they depend on the opponent).
-    _TEAM_EXCLUDE_SUFFIXES = (
-        "prob_best",
-        "prob_pinnacle",
-        "prob_market",
-        # who manages the club and for how long: the club's last home (or away)
-        # row may be the previous man's, and his tenure, days and "new" flag
-        # came with it (Sassuolo read 148 days in post for a man 27 days in).
-        # A fallback row carries no manager column; the pipeline row has them.
-        "manager",
-    )
-
-    def _extract_team_features(self, row: pd.Series, side: str) -> Dict:
-        """Extract ALL prefixed features for a team from the feature row.
-
-        Dynamically extracts any column starting with the side prefix
-        (home_/away_), including ss_roll_, fb_roll_, and any future features.
-        Excludes matchup-specific features (e.g. prob_best) that depend on
-        the opponent and would be stale from a different match.
-        """
-        prefix = f"{side}_"
-        features = {}
-
-        for col in row.index:
-            if col.startswith(prefix) and pd.notna(row[col]):
-                key = col[len(prefix) :]  # Strip prefix
-                if any(key.startswith(s) or key == s for s in self._TEAM_EXCLUDE_SUFFIXES):
-                    continue
-                features[key] = row[col]
-
-        return features
-
-    def build_match_features(
-        self, home_team: str, away_team: str, form_data: Dict = None, match_date=None
-    ) -> pd.DataFrame:
-        """Build feature row for an upcoming match."""
-        if self.df is None:
-            if not self.load_historical():
-                return None
-
-        features = {}
-
-        # Inject non-prefixed match-level features as fallback defaults.
-        # These include odds_*, market_*, pinnacle_*, h2h_*, etc. that the
-        # model was trained on but the team cache doesn't capture.
-        # They'll be overridden by fresh data (odds injection, H2H computation)
-        # later in the pipeline.
-        if hasattr(self, "_latest_match_features"):
-            features.update(self._latest_match_features)
-
-        # Prefer the pipeline-built row for this exact fixture; the team cache
-        # is the fallback approximation (see _load_prebuilt).
-        prebuilt = self._prebuilt_row(home_team, away_team, match_date)
-        self.last_feature_source = "pipeline" if prebuilt is not None else "cache"
-        if prebuilt is not None:
-            features = _PipelineRow(features, prebuilt)
-            home_cache, away_cache = {}, {}
-        else:
-            home_cache = self.team_features.get(f"{home_team}_home", {})
-            away_cache = self.team_features.get(f"{away_team}_away", {})
-
-        # Build feature row
-        for key, val in home_cache.items():
-            features[f"home_{key}"] = val
-
-        for key, val in away_cache.items():
-            features[f"away_{key}"] = val
-
-        # Calculate derived features (pipeline-built rows already carry these
-        # from the training formulas — only fill what is missing there)
-        home_elo = features.get("home_elo", 1500)
-        away_elo = features.get("away_elo", 1500)
-        home_attack = features.get("home_attack_strength", 1.0)
-        away_defense = features.get("away_defense_strength", 1.0)
-        home_defense = features.get("home_defense_strength", 1.0)
-        away_attack = features.get("away_attack_strength", 1.0)
-        _derived = {
-            "elo_diff": home_elo - away_elo,
-            "home_attack_vs_away_def": home_attack - away_defense,
-            "away_attack_vs_home_def": away_attack - home_defense,
-            # Additional derived features for xG model
-            "attack_strength_diff": home_attack - away_attack,
-            "defense_strength_diff": home_defense - away_defense,
-            "matchup_competitiveness": 1.0 / (1.0 + abs(home_elo - away_elo) / 400.0),
-        }
-        for _k, _v in _derived.items():
-            if prebuilt is None or _k not in features:
-                features[_k] = _v
-
-        # League position diff — prefer fresh standings over stale cached values
-        h_pos = features.get("home_league_pos", 10)
-        a_pos = features.get("away_league_pos", 10)
-        standings = self._load_standings()
-        if standings:
-            h_st = standings.get(home_team)
-            a_st = standings.get(away_team)
-            # Try short-name variants for EPL (e.g., "Man City" vs "Manchester City")
-            if not h_st or not a_st:
-                for st_team, st_data in standings.items():
-                    if not h_st and (st_team in home_team or home_team in st_team):
-                        h_st = st_data
-                    if not a_st and (st_team in away_team or away_team in st_team):
-                        a_st = st_data
-            if h_st and isinstance(h_st, dict) and "position" in h_st:
-                h_pos = h_st["position"]
-                features["home_league_pos"] = h_pos
-            if a_st and isinstance(a_st, dict) and "position" in a_st:
-                a_pos = a_st["position"]
-                features["away_league_pos"] = a_pos
-        # Match training sign convention: away_pos - home_pos (positive = home higher in table)
-        features["league_pos_diff"] = a_pos - h_pos
-
-        # Use form data if available — ONLY override features that are genuinely
-        # fresher than the cached features.parquet values.  Rolling goal averages
-        # (roll_3_*, roll_5_*) are properly computed in features.parquet; overriding
-        # them with scaled approximations degrades accuracy.
-        if form_data:
-            key = f"{home_team} vs {away_team}"
-            matchup = form_data.get("matchups", {}).get(key, {})
-
-            home_form = matchup.get("home_form", {})
-            away_form = matchup.get("away_form", {})
-
-            # Elo is genuinely fresh (updated after every match)
-            if home_form.get("elo"):
-                features["home_elo"] = home_form["elo"]
-            if away_form.get("elo"):
-                features["away_elo"] = away_form["elo"]
-            if "elo" in home_form and "elo" in away_form:
-                features["elo_diff"] = home_form["elo"] - away_form["elo"]
-
-            # Form points over last 5 matches — direct match to training feature
-            if home_form.get("total_points") is not None:
-                features["home_form_points_5"] = home_form["total_points"]
-            if away_form.get("total_points") is not None:
-                features["away_form_points_5"] = away_form["total_points"]
-
-            # Goals per game from fresh form data — DO NOT override roll_5 averages.
-            # roll_5_goals_scored is properly computed in features.parquet with the
-            # exact same distribution the model was trained on. Replacing it with
-            # gpg (a simplified approximation) causes train/predict distribution shift.
-
-        # Get H2H features (with date filtering to prevent temporal leakage)
-        h2h_cutoff = pd.Timestamp(match_date) if match_date else pd.Timestamp.now()
-        h2h_features = self._get_h2h_features(home_team, away_team, match_date=h2h_cutoff)
-        features.update(h2h_features)
-
-        # Add contextual features
-        features.update(self._get_contextual_features(features))
-
-        # Add Understat derived features
-        home_xg = features.get("home_us_team_xg", 1.5)
-        away_xg = features.get("away_us_team_xg", 1.2)
-        home_xa = features.get("home_us_team_xa", 0.4)
-        away_xa = features.get("away_us_team_xa", 0.35)
-        features["us_xg_diff"] = home_xg - away_xg
-        features["us_xa_diff"] = home_xa - away_xa
-
-        # Rest advantage
-        home_rest = features.get("home_rest_days", 7)
-        away_rest = features.get("away_rest_days", 7)
-        features["rest_advantage"] = max(-5, min(5, round(home_rest - away_rest)))
-
-        # Compute SofaScore differential features (ss_diff_*)
-        # These are expected by the ML model but not stored per-side
-        has_ss = False
-        has_ss_xg = False
-        for key in list(home_cache.keys()):
-            if key.startswith("ss_roll_"):
-                h_val = features.get(f"home_{key}")
-                a_val = features.get(f"away_{key}")
-                if h_val is not None and a_val is not None:
-                    features[f"ss_diff_{key}"] = h_val - a_val
-                    has_ss = True
-                    if key == "ss_roll_xg":
-                        has_ss_xg = True
-            elif key == "top2_xg_share":
-                h_val = features.get(f"home_{key}")
-                a_val = features.get(f"away_{key}")
-                if h_val is not None and a_val is not None:
-                    features[f"ss_diff_{key}"] = h_val - a_val
-
-        # Compute Sofascore index differential features (ss_idx_diff_*)
-        for key in list(home_cache.keys()):
-            if key.startswith("ss_idx_"):
-                h_val = features.get(f"home_{key}")
-                a_val = features.get(f"away_{key}")
-                if h_val is not None and a_val is not None:
-                    features[f"ss_idx_diff_{key.replace('ss_idx_', '')}"] = h_val - a_val
-
-        # Compute FBref differential features (fb_diff_*)
-        has_fb = False
-        for key in list(home_cache.keys()):
-            if key.startswith("fb_roll_"):
-                h_val = features.get(f"home_{key}")
-                a_val = features.get(f"away_{key}")
-                if h_val is not None and a_val is not None:
-                    diff_name = f"fb_diff_{key.replace('fb_roll_', '')}"
-                    features[diff_name] = h_val - a_val
-                    has_fb = True
-
-        # Coverage flags
-        features["ss_coverage"] = 1 if has_ss else 0
-        features["ss_xg_coverage"] = 1 if has_ss_xg else 0
-        features["fb_coverage"] = 1 if has_fb else 0
-
-        # --- Fill remaining model-expected features with sensible defaults ---
-
-        # Pinnacle odds: fallback from B365 or Max if not available.
-        # Use float('nan') as final fallback — 0 is invalid for odds and would
-        # corrupt interaction features. Tree models handle NaN natively.
-        _nan = float("nan")
-        if "odds_PSH" not in features or pd.isna(features.get("odds_PSH")):
-            features["odds_PSH"] = features.get("odds_B365H", features.get("odds_MaxH", _nan))
-        if "odds_PSD" not in features or pd.isna(features.get("odds_PSD")):
-            features["odds_PSD"] = features.get("odds_B365D", features.get("odds_AvgD", _nan))
-        if "odds_PSA" not in features or pd.isna(features.get("odds_PSA")):
-            features["odds_PSA"] = features.get("odds_B365A", features.get("odds_MaxA", _nan))
-
-        # Pinnacle closing odds: derive from opening Pinnacle or B365 if missing
-        if "odds_PSCD" not in features or pd.isna(features.get("odds_PSCD")):
-            features["odds_PSCD"] = features.get("odds_PSD", features.get("odds_B365D", _nan))
-        if "odds_PSCA" not in features or pd.isna(features.get("odds_PSCA")):
-            features["odds_PSCA"] = features.get("odds_PSA", features.get("odds_B365A", _nan))
-
-        # SS diff features that are computed as diffs directly (no home_/away_ versions)
-        features.setdefault("ss_diff_ss_roll_mid_rating", 0.0)
-        features.setdefault("ss_diff_ss_roll_mins_concentration", 0.0)
-
-        # Calendar features — use actual match date when available, not prediction runtime
-        ref_date = pd.Timestamp(match_date) if match_date is not None else pd.Timestamp.now()
-        # Midweek = Tue/Wed/Thu (match congestion.py definition: dow.isin([1,2,3]))
-        _is_mid = 1 if ref_date.dayofweek in (1, 2, 3) else 0
-        features.setdefault("is_midweek", _is_mid)
-        features.setdefault("home_is_midweek", _is_mid)
-        features.setdefault("away_is_midweek", _is_mid)
-        features.setdefault("is_mid_season", 1 if ref_date.month in (11, 12, 1, 2) else 0)
-
-        # Weather — seasonal defaults (24% coverage in training, model handles 0)
-        features.setdefault("weather_rain_sum", 0.0)
-        month = ref_date.month
-        # Approximate temperature by month (°C) — from league registry
-        try:
-            from config.leagues import LEAGUE_REGISTRY
-
-            _lcfg = LEAGUE_REGISTRY.get(self.league)
-            _temp = _lcfg.avg_monthly_temps[month - 1] if _lcfg and _lcfg.avg_monthly_temps else 12
-        except Exception:
-            _temp = 12
-        features.setdefault("weather_apparent_temperature_max", _temp)
-        # Wind direction: 0=N, 180=S — use neutral/typical value
-        features.setdefault("weather_wind_direction_10m_dominant", 200)
-
-        # Line velocity features — 0 = no odds movement (65% coverage in training)
-        for lv_col in [
-            "line_vel_pin_home",
-            "line_vel_pin_draw",
-            "line_vel_pin_away",
-            "line_vel_mkt_home",
-            "line_vel_mkt_draw",
-            "line_vel_mkt_away",
-            "line_vel_ou_over",
-            "line_vel_ou_under",
-        ]:
-            features.setdefault(lv_col, 0.0)
-
-        # rolling_goals_diff: home_roll_5_goals_scored - away_roll_5_goals_scored
-        h_gs = features.get("home_roll_5_goals_scored", 1.3)
-        a_gs = features.get("away_roll_5_goals_scored", 1.1)
-        features.setdefault("rolling_goals_diff", h_gs - a_gs)
-
-        # squad_value_ratio: approximate from Elo (Elo correlates with squad value)
-        # Training mean=20.7, range ~0.3-100+. Elo 1500=avg → ratio=1.0 → scaled to ~20
-        h_elo = features.get("home_elo", 1500)
-        a_elo = features.get("away_elo", 1500)
-        elo_ratio = max(0.3, h_elo / max(a_elo, 1000))
-        features.setdefault("squad_value_ratio", elo_ratio * 20.0)
-
-        # PPDA features — compute from team caches or use league average (12.2)
-        h_ppda = features.get("home_ppda", 12.2)
-        a_ppda = features.get("away_ppda", 12.2)
-        h_ppda_a = features.get("home_ppda_allowed", 12.2)
-        a_ppda_a = features.get("away_ppda_allowed", 12.2)
-        features.setdefault("ppda_differential", h_ppda - a_ppda)
-        features.setdefault("ppda_allowed_diff", h_ppda_a - a_ppda_a)
-        h_xg_r5 = features.get("home_roll_5_xg_for", h_gs)
-        a_xg_r5 = features.get("away_roll_5_xg_for", a_gs)
-        features.setdefault("ppda_x_goals", (15 - h_ppda) * h_xg_r5 - (15 - a_ppda) * a_xg_r5)
-
-        # formation_width_mismatch — compute from formation DB if available
-        features.setdefault("formation_width_mismatch", 0.0)
-
-        # ss_diff_ss_roll_def_rating — SofaScore defensive rating differential
-        h_def_r = features.get("home_ss_roll_def_rating", 0)
-        a_def_r = features.get("away_ss_roll_def_rating", 0)
-        features.setdefault("ss_diff_ss_roll_def_rating", (h_def_r or 0) - (a_def_r or 0))
-
-        # --- Additional derived features selected by the new model ---
-
-        # Pinnacle probabilities: derive from Pinnacle odds or fallback to B365
-        psh = features.get("odds_PSH", features.get("odds_B365H", 2.5))
-        psd = features.get("odds_PSD", features.get("odds_B365D", 3.3))
-        psa = features.get("odds_PSA", features.get("odds_B365A", 3.0))
-        pin_total = (1 / psh + 1 / psd + 1 / psa) if psh and psd and psa else 1.0
-        features.setdefault("pinnacle_home_prob", round(1 / psh / pin_total, 4) if psh else 0.33)
-        features.setdefault("pinnacle_away_prob", round(1 / psa / pin_total, 4) if psa else 0.33)
-        features.setdefault("draw_prob_best", round(1 / psd / pin_total, 4) if psd else 0.28)
-
-        # goal_total_vs_xg: market O/U line minus rolling xG total (mirrors build.py Step 18)
-        # market_goal_total isn't available at prediction time (not in parquet).
-        # Training median=2.39, driven by O/U line (~2.5) minus rolling xG (~0.1).
-        # Use training median as default since we can't recompute without O/U data.
-        features.setdefault("goal_total_vs_xg", 2.39)
-
-        # promoted_derby: 0 for most matches (rare — only 0.6% of training data)
-        features.setdefault("promoted_derby", 0)
-
-        # season_phase: 1=early, 2=mid-early, 3=mid, 4=mid-late, 5=late
-        _month_to_phase = {8: 1, 9: 1, 10: 2, 11: 2, 12: 3, 1: 3, 2: 4, 3: 4, 4: 5, 5: 5, 6: 5, 7: 1}
-        features.setdefault("season_phase", _month_to_phase.get(ref_date.month, 3))
-
-        # day_of_week: 0=Mon ... 6=Sun (training mean ~4.9 = Sat/Sun heavy)
-        features.setdefault("day_of_week", ref_date.dayofweek)
-
-        # attack_defense_mismatch: ratio-based (mirrors build.py Step 10)
-        # home_attack/away_defense - away_attack/home_defense
-        features.setdefault(
-            "attack_defense_mismatch",
-            round(home_attack / max(away_defense, 0.1) - away_attack / max(home_defense, 0.1), 3),
-        )
-
-        # rest_x_close_elo: rest advantage × closeness of Elo (interaction)
-        # MUST use binary gate (|elo_diff| < 50) to match training in build.py:1783-1784
-        rest_adv = features.get("rest_advantage", 0) or 0
-        elo_close = 1.0 if abs(features.get("elo_diff", 0) or 0) < 50 else 0.0
-        features.setdefault("rest_x_close_elo", round(rest_adv * elo_close, 4))
-
-        # altitude_diff: home stadium altitude - away stadium altitude (meters)
-        try:
-            from features.venue import get_altitude_difference
-
-            features.setdefault("altitude_diff", get_altitude_difference(home_team, away_team))
-        except Exception as e:
-            log.debug("Altitude diff unavailable: %s", e)
-            features.setdefault("altitude_diff", 0.0)
-
-        # rolling_gd_diff: goal difference differential (home GD - away GD)
-        h_gd = features.get("home_roll_5_goals_scored", 1.3) - features.get("home_roll_5_goals_conceded", 1.1)
-        a_gd = features.get("away_roll_5_goals_scored", 1.1) - features.get("away_roll_5_goals_conceded", 1.3)
-        features.setdefault("rolling_gd_diff", round(h_gd - a_gd, 4))
-
-        # formation_total_advantage: 0 = the pairing has gone as the league has
-        features.setdefault("formation_total_advantage", 0.0)
-
-        # defensive_form_diff: home defensive form - away defensive form
-        h_def_form = features.get("home_roll_5_goals_conceded", 1.1)
-        a_def_form = features.get("away_roll_5_goals_conceded", 1.3)
-        features.setdefault("defensive_form_diff", round(a_def_form - h_def_form, 4))
-
-        # combined_disruption: injury + transfer disruption + manager newness (mirrors build.py:1746-1752)
-        h_inj = float(features.get("home_injury_impact", 0) or 0)
-        a_inj = float(features.get("away_injury_impact", 0) or 0)
-        h_dis = float(features.get("home_squad_disruption", 0) or 0)
-        a_dis = float(features.get("away_squad_disruption", 0) or 0)
-        h_mgr_new = 1.0 if features.get("home_manager_is_new") else 0.0
-        a_mgr_new = 1.0 if features.get("away_manager_is_new") else 0.0
-        features.setdefault(
-            "combined_disruption", round((h_inj - a_inj) + (h_dis - a_dis) + (h_mgr_new - a_mgr_new) * 0.3, 3)
-        )
-
-        # congestion_asymmetry: rest days differential (mirrors creative_factors.py)
-        # Training uses home_rest_days - away_rest_days, NOT congestion_index
-        h_rest = features.get("home_rest_days", 7) or 7
-        a_rest = features.get("away_rest_days", 7) or 7
-        features.setdefault("congestion_asymmetry", round(float(h_rest) - float(a_rest), 0))
-
-        # new_mgr_x_home: matches training formula (is_new_manager * elo_diff * -0.1)
-        h_mgr_new = features.get("home_manager_is_new", 0) or 0
-        features.setdefault("new_mgr_x_home", round(float(h_mgr_new) * features.get("elo_diff", 0) * -0.1, 3))
-
-        # Captain features — 0 = no data / neutral signal (matches training fillna)
-        for cap_col in [
-            "home_captain_played",
-            "away_captain_played",
-            "home_captain_consistency",
-            "away_captain_consistency",
-            "home_captain_effect",
-            "away_captain_effect",
-        ]:
-            features.setdefault(cap_col, 0.0)
-
-        # Card/goal timing features — 0 = no data / neutral signal
-        for ct_col in [
-            "home_ct_early_sub_r5",
-            "home_ct_first_sub_min_r5",
-            "home_ct_goals_first_15_rate",
-            "home_ct_goals_last_15_rate",
-            "home_ct_total_goals_conceded_r5",
-            "home_ct_cards_before_30_r5",
-            "away_ct_cards_before_30_r5",
-            "away_ct_total_goals_scored_r5",
-            "away_ct_conceded_last_15_rate",
-            "away_ct_early_sub_r5",
-            "away_ct_goals_first_15_rate",
-        ]:
-            features.setdefault(ct_col, 0.0)
-
-        # --- Compute matchup-specific derived features (mirrors the exact
-        # training formulas in features/derived.py, goal_features.py, build.py,
-        # league_position.py, lineup_xg.py) — measured 2026-08-31: 23 match-
-        # level model features were absent here and mean-imputed, flattening
-        # every prediction. Fills only keys not already present. ---
-        features.update(self._compute_matchup_derived(features))
-
-        # --- Compute interaction features (mirrors build.py Step 36) ---
-        # A pipeline-built row already has the training-time values; never
-        # overwrite them with the mirror, only fill gaps.
-        _inter = self._compute_interaction_features(features)
-        if prebuilt is not None:
-            for _k, _v in _inter.items():
-                features.setdefault(_k, _v)
-        else:
-            features.update(_inter)
-
-        # A pipeline row's values were never replaceable above (_PipelineRow).
-        # What it holds BLANK stays blank too: whatever was computed in its
-        # place is dropped, and each model reads the absence the way its
-        # trainer filled a blank.
-        if prebuilt is not None:
-            for _k in self._prebuilt_blanks(home_team, away_team, match_date):
-                features.pop(_k, None)
-
-        return pd.DataFrame([dict(features)])
-
-    def _league_context(self) -> Dict:
-        """League/matchweek expanding-average context from played history.
-
-        Mirrors build.py _add_league_draw_features (expanding().mean().shift(1))
-        and creative_factors.py matchweek_avg_goals (per-season expanding):
-        for the NEXT fixture, the expanding value is simply the mean over all
-        played rows (league) / current-season played rows (matchweek).
-        """
-        if getattr(self, "_league_ctx_cache", None) is not None:
-            return self._league_ctx_cache
-        ctx: Dict = {}
-        try:
-            hs = pd.to_numeric(self.df.get("home_score"), errors="coerce")
-            as_ = pd.to_numeric(self.df.get("away_score"), errors="coerce")
-            total = (hs + as_).dropna()
-            if len(total):
-                ctx["league_avg_goals"] = float(total.mean())
-            if "season" in self.df.columns:
-                cur = self.df["season"].max()
-                mask = self.df["season"] == cur
-                cur_total = (hs[mask] + as_[mask]).dropna()
-                if len(cur_total):
-                    ctx["matchweek_avg_goals"] = float(cur_total.mean())
-            if "matchweek" in self.df.columns and "season" in self.df.columns:
-                cur = self.df["season"].max()
-                mw = pd.to_numeric(self.df.loc[self.df["season"] == cur, "matchweek"], errors="coerce").dropna()
-                ctx["next_matchweek"] = float(mw.max()) + 1 if len(mw) else 1.0
-        except Exception as e:
-            log.debug("League context unavailable: %s", e)
-        self._league_ctx_cache = ctx
-        return ctx
-
-    def _compute_matchup_derived(self, f: Dict) -> Dict:
-        """Compute matchup-specific derived features with the training formulas.
-
-        Every formula mirrors its training twin exactly (file:line noted) so
-        there is no train/predict distribution shift — enforced by
-        tests/test_upcoming_feature_parity.py. Only keys absent from `f` are
-        returned: fresher upstream values (odds injection, real weather) win.
-        """
-        import math
-
-        out: Dict = {}
-
-        def put(key, value):
-            if key not in f and value is not None and not (isinstance(value, float) and math.isnan(value)):
-                out[key] = value
-
-        # --- Elo-form blend (features/derived.py _add_elo_enhancements) ---
-        h_elo = f.get("home_elo")
-        h_elo = 1500.0 if h_elo is None or pd.isna(h_elo) else float(h_elo)
-        a_elo = f.get("away_elo")
-        a_elo = 1500.0 if a_elo is None or pd.isna(a_elo) else float(a_elo)
-        h_f5 = f.get("home_form_points_5")
-        h_f5 = 7.5 if h_f5 is None or pd.isna(h_f5) else float(h_f5)
-        a_f5 = f.get("away_form_points_5")
-        a_f5 = 7.5 if a_f5 is None or pd.isna(a_f5) else float(a_f5)
-        h_blend = round(0.75 * h_elo + 0.25 * (1400 + (h_f5 / 15.0) * 200), 1)
-        a_blend = round(0.75 * a_elo + 0.25 * (1400 + (a_f5 / 15.0) * 200), 1)
-        put("elo_form_blend_diff", round(h_blend - a_blend, 1))
-        put("elo_form_disagreement", round((h_blend - h_elo) - (a_blend - a_elo), 1))
-
-        # elo_momentum_diff (derived.py: fillna(0) diff, round 1)
-        h_mom = f.get("home_elo_momentum", 0) or 0
-        a_mom = f.get("away_elo_momentum", 0) or 0
-        put("elo_momentum_diff", round(float(h_mom) - float(a_mom), 1))
-
-        # --- Relative diffs (features/derived.py _add_relative_features:
-        # plain difference, NaN propagates -> only when both sides exist) ---
-        for name, h_key, a_key in [
-            ("momentum_diff", "home_win_streak", "away_win_streak"),
-            ("us_squad_depth_diff", "home_us_squad_depth", "away_us_squad_depth"),
-            ("us_top11_xg90_sum_diff", "home_us_top11_xg90_sum", "away_us_top11_xg90_sum"),
-        ]:
-            hv, av = f.get(h_key), f.get(a_key)
-            if hv is not None and av is not None and pd.notna(hv) and pd.notna(av):
-                put(name, float(hv) - float(av))
-
-        # position_momentum_diff (features/league_position.py: fillna(0) diff)
-        h_pm = f.get("home_position_momentum", 0) or 0
-        a_pm = f.get("away_position_momentum", 0) or 0
-        put("position_momentum_diff", float(h_pm) - float(a_pm))
-
-        # --- Interactions (features/build.py _add_interaction_features) ---
-        atk_diff = f.get("attack_strength_diff", 0) or 0
-        form_diff = (f.get("home_form_points_5", 0) or 0) - (f.get("away_form_points_5", 0) or 0)
-        put("attack_form_alignment", round(float(atk_diff) * form_diff / 10, 3))  # build.py:2437
-        elo_diff = f.get("elo_diff", 0) or 0
-        put("form_elo_signal", round(form_diff * float(elo_diff) / 100, 3))  # build.py:2458
-
-        # --- Draw-convergence (build.py _add_league_draw_features) ---
-        h_atk = f.get("home_attack_strength")
-        a_atk = f.get("away_attack_strength")
-        h_def = f.get("home_defense_strength")
-        a_def = f.get("away_defense_strength")
-        if h_def is not None and a_def is not None and pd.notna(h_def) and pd.notna(a_def):
-            put("both_defenses_strong", min(float(h_def), float(a_def)))
-        if h_atk is not None and a_atk is not None and pd.notna(h_atk) and pd.notna(a_atk):
-            put("both_attacks_weak", min(max(1.0 - max(float(h_atk), float(a_atk)), 0.0), 1.0))
-
-        # defense_mismatch_score (features/goal_features.py:90)
-        _a_atk = 1.0 if a_atk is None or pd.isna(a_atk) else float(a_atk)
-        _h_def = 1.0 if h_def is None or pd.isna(h_def) else float(h_def)
-        put("defense_mismatch_score", round(_a_atk / max(_h_def, 0.1), 3))
-
-        # btts_probability_naive (goal_features.py:123,134 — rates rounded 4, product rounded 4)
-        h_gs = f.get("home_roll_5_goals_scored")
-        h_gs = 1.0 if h_gs is None or pd.isna(h_gs) else float(h_gs)
-        a_gs = f.get("away_roll_5_goals_scored")
-        a_gs = 1.0 if a_gs is None or pd.isna(a_gs) else float(a_gs)
-        h_rate = round(1 - math.exp(-h_gs), 4)
-        a_rate = round(1 - math.exp(-a_gs), 4)
-        put("btts_probability_naive", round(h_rate * a_rate, 4))
-
-        # --- Poisson expectancy (features/derived.py _add_poisson_expectancy) ---
-        try:
-            from scipy.stats import poisson as _poisson
-
-            LEAGUE_AVG_GOALS = 1.35
-            p_h_atk = 1.0 if h_atk is None or pd.isna(h_atk) else float(h_atk)
-            p_a_atk = 1.0 if a_atk is None or pd.isna(a_atk) else float(a_atk)
-            p_h_def = 1.0 if h_def is None or pd.isna(h_def) else float(h_def)
-            p_a_def = 1.0 if a_def is None or pd.isna(a_def) else float(a_def)
-            hxg = min(max(p_h_atk * p_a_def * LEAGUE_AVG_GOALS, 0.1), 5.0)
-            axg = min(max(p_a_atk * p_h_def * LEAGUE_AVG_GOALS, 0.1), 5.0)
-            put("poisson_home_xg", round(hxg, 3))
-            put("poisson_away_xg", round(axg, 3))
-            prob_H = prob_D = prob_A = 0.0
-            for i in range(8):  # max_goals=7, matches training
-                p_i = _poisson.pmf(i, hxg)
-                for j in range(8):
-                    joint = p_i * _poisson.pmf(j, axg)
-                    if i > j:
-                        prob_H += joint
-                    elif i == j:
-                        prob_D += joint
-                    else:
-                        prob_A += joint
-            put("poisson_prob_H", round(prob_H, 4))
-            put("poisson_prob_D", round(prob_D, 4))
-            put("poisson_prob_A", round(prob_A, 4))
-            # goal_features.py:140-158 — uses the ROUNDED xg columns
-            rhxg = out.get("poisson_home_xg", f.get("poisson_home_xg", round(hxg, 3)))
-            raxg = out.get("poisson_away_xg", f.get("poisson_away_xg", round(axg, 3)))
-            total_xg = float(rhxg) + float(raxg)
-            for line in (1.5, 2.5, 3.5):
-                put(f"poisson_over_{str(line).replace('.', '_')}", round(1 - _poisson.cdf(int(line), total_xg), 4))
-            put("poisson_btts", round((1 - _poisson.pmf(0, float(rhxg))) * (1 - _poisson.pmf(0, float(raxg))), 4))
-        except Exception as e:
-            log.debug("Poisson expectancy unavailable: %s", e)
-
-        # --- League context (exact expanding values from played history) ---
-        ctx = self._league_context()
-        if "league_avg_goals" in ctx:
-            out["league_avg_goals"] = ctx["league_avg_goals"]  # exact > carried
-        if "matchweek_avg_goals" in ctx:
-            out["matchweek_avg_goals"] = ctx["matchweek_avg_goals"]
-
-        # is_run_in (build.py:2099: mw >= round(max_mw * 0.79))
-        try:
-            from config.leagues import get_matchweeks
-
-            mw = ctx.get("next_matchweek")
-            if mw is not None:
-                put("is_run_in", int(mw >= round(get_matchweeks(self.league) * 0.79)))
-        except Exception:
-            pass
-
-        # elo_xg_signal (build.py interaction #7: (elo_diff/100) * us_xg_diff)
-        us_xg_diff = f.get("us_xg_diff", 0) or 0
-        put("elo_xg_signal", round((float(elo_diff) / 100) * float(us_xg_diff), 3))
-
-        # Static-era / rare-context flags — 0 is the correct modern default
-        put("is_no_crowd_match", 0)  # COVID-era flag, 0 since 2021
-        put("derby_home_advantage_boost", 0.0)  # non-derby default
-
-        # promoted_vs_established (features/creative_factors.py:256)
-        h_pr, a_pr = f.get("home_is_promoted"), f.get("away_is_promoted")
-        if h_pr is not None and a_pr is not None and pd.notna(h_pr) and pd.notna(a_pr):
-            put("promoted_vs_established", int(bool(h_pr) != bool(a_pr)))
-
-        return out
-
-    def _compute_interaction_features(self, f: Dict) -> Dict:
-        """Compute the same interaction features as build.py _add_interaction_features.
-
-        These are critical — 13 of the model's 103 features are interactions
-        that were previously missing at prediction time.
-        """
-        out = {}
-        elo_diff = f.get("elo_diff", 0) or 0
-
-        # 4. Squad disruption × Elo
-        h_disrupt = f.get("home_squad_disruption", 0) or 0
-        a_disrupt = f.get("away_squad_disruption", 0) or 0
-        out["disruption_x_elo"] = round((h_disrupt - a_disrupt) * elo_diff * -1, 3)
-
-        # 5. Manager tenure × form
-        h_tenure = min(f.get("home_manager_tenure", 1) or 1, 30)
-        a_tenure = min(f.get("away_manager_tenure", 1) or 1, 30)
-        h_pts = f.get("home_roll_5_points", 0) or 0
-        a_pts = f.get("away_roll_5_points", 0) or 0
-        out["tenure_x_form"] = round((h_tenure / 30) * h_pts - (a_tenure / 30) * a_pts, 3)
-
-        # 9. Elo × form
-        form_diff = h_pts - a_pts
-        out["elo_x_form"] = round(elo_diff * form_diff / 10, 3)
-
-        # 13. xG overperformance diff
-        h_goals = f.get("home_roll_5_goals_scored", 0) or 0
-        a_goals = f.get("away_roll_5_goals_scored", 0) or 0
-        h_xg = f.get("home_roll_5_xg_for", 0) or 0
-        a_xg = f.get("away_roll_5_xg_for", 0) or 0
-        out["xg_overperformance_diff"] = round((h_goals - h_xg) - (a_goals - a_xg), 3)
-
-        # 15. PPDA × xG trend (press_attack_signal)
-        h_ppda = f.get("home_ppda", 12) or 12
-        a_ppda = f.get("away_ppda", 12) or 12
-        h_press_attack = (15 - h_ppda) * (h_xg if h_xg else 1)
-        a_press_attack = (15 - a_ppda) * (a_xg if a_xg else 1)
-        out["press_attack_signal"] = round(h_press_attack - a_press_attack, 3)
-
-        # 16. Sharp-soft divergence × Elo
-        sharp_div = f.get("sharp_soft_home_div", 0) or 0
-        out["sharp_soft_x_elo"] = round(sharp_div * elo_diff, 4)
-
-        # 17. Market prob vs Elo-expected prob (market_elo_disagreement)
-        home_elo = f.get("home_elo", 1500) or 1500
-        away_elo = f.get("away_elo", 1500) or 1500
-        elo_expected = 1.0 / (1.0 + 10 ** (-(home_elo - away_elo) / 400))
-        home_prob = f.get("home_prob_best", 0) or f.get("market_home_prob", 0) or 0
-        out["market_elo_disagreement"] = round((home_prob if home_prob else elo_expected) - elo_expected, 4)
-
-        # 19. Asian handicap line × form
-        ah_line = f.get("ah_line_normalized", 0) or 0
-        out["ah_x_form"] = round(ah_line * form_diff / 10, 4)
-
-        # Understat xG trend (from cached features)
-        out["home_us_xg_trend"] = f.get("home_us_xg_trend", 0) or 0
-
-        # Manager H2H matches (from cached features)
-        out["manager_h2h_matches"] = f.get("manager_h2h_matches", 0) or 0
-
-        # --- v2 interaction features (14 new, walk-forward validated) ---
-        # Odds-implied probabilities (importance: 1.77, 1.67, 1.50)
-        b365h = f.get("odds_B365H", 2.5) or 2.5
-        b365d = f.get("odds_B365D", 3.3) or 3.3
-        b365a = f.get("odds_B365A", 3.0) or 3.0
-        inv_sum = 1 / max(b365h, 1.01) + 1 / max(b365d, 1.01) + 1 / max(b365a, 1.01)
-        out.setdefault("implied_draw_prob", round((1 / max(b365d, 1.01)) / inv_sum, 4))
-        out.setdefault("implied_home_prob", round((1 / max(b365h, 1.01)) / inv_sum, 4))
-        out.setdefault("odds_overround", round(inv_sum - 1, 4))
-
-        # Elo × attack interaction (importance: 1.13)
-        atk_diff = f.get("attack_strength_diff", 0) or 0
-        out.setdefault("elo_x_attack", round(elo_diff * atk_diff, 3))
-
-        # Defense × competitiveness (importance: 0.62)
-        def_diff = f.get("defense_strength_diff", 0) or 0
-        comp = f.get("matchup_competitiveness", 0.5) or 0.5
-        out.setdefault("defense_x_competitive", round(def_diff * comp, 3))
-
-        # Comeback rate differential (importance: 0.85)
-        h_comeback = f.get("home_comeback_rate", 0) or 0
-        a_comeback = f.get("away_comeback_rate", 0) or 0
-        out.setdefault("comeback_diff", round(h_comeback - a_comeback, 4))
-
-        # Draw tendency × odds interaction (importance: 2.02)
-        draw_tend = f.get("away_draw_tendency_10", 0.28) or 0.28
-        out.setdefault("draw_tendency_x_odds", round(draw_tend * out.get("implied_draw_prob", 0.28), 4))
-
-        # B365 vs Pinnacle disagreement (importance: 0.99)
-        pin_away = f.get("pinnacle_away_prob", 0.33) or 0.33
-        out.setdefault("b365_pin_disagreement", round(abs(1 / max(b365h, 1.01) - (1 - pin_away)), 4))
-
-        # Goals per shot × defense (importance: 0.67)
-        gps = f.get("home_goals_per_shot_roll_5", 0.1) or 0.1
-        out.setdefault("goals_per_shot_x_def", round(gps * def_diff, 4))
-
-        # Injury × elo (importance: 0.75)
-        inj = (f.get("home_injury_impact", 0) or 0) - (f.get("away_injury_impact", 0) or 0)
-        out.setdefault("injury_x_elo", round(inj * elo_diff, 3))
-
-        # HT lead hold differential (importance: 1.18)
-        h_ht = f.get("home_ht_lead_hold", 0) or 0
-        a_ht = f.get("away_ht_lead_hold", 0) or 0
-        out.setdefault("ht_lead_hold_diff", round(h_ht - a_ht, 4))
-
-        # Formation flexibility differential (importance: 1.55)
-        h_flex = f.get("home_formation_flexibility", 0) or 0
-        a_flex = f.get("away_formation_flexibility", 0) or 0
-        out.setdefault("formation_flex_diff", round(h_flex - a_flex, 4))
-
-        # Elo squared (non-linear elo effect) (importance: 0.28)
-        out.setdefault("elo_diff_sq", round(elo_diff**2 * (1 if elo_diff >= 0 else -1), 1))
-
-        # Congestion differential (importance: 0.09)
-        h_cong = f.get("home_congestion_5", 0) or 0
-        a_cong = f.get("away_congestion_5", 0) or 0
-        out.setdefault("congestion_diff", round(h_cong - a_cong, 4))
-
-        return out
-
-    def _get_h2h_features(self, home_team: str, away_team: str, match_date=None) -> Dict:
-        """Get head-to-head features from historical data.
-
-        Uses date filtering to prevent temporal leakage - only considers
-        matches played BEFORE match_date (mirrors features/h2h.py logic).
-        """
-        defaults = {
-            "h2h_matches_played": 0,
-            "h2h_home_wins": 0,
-            "h2h_away_wins": 0,
-            "h2h_draws": 0,
-            "h2h_draw_rate": None,
-            "h2h_goals_avg": None,
-            "h2h_home_goals_avg": None,
-            "h2h_away_goals_avg": None,
-            "h2h_home_win_rate": None,
-            "h2h_last_result": None,
-            "h2h_goals_diff": None,
-            "h2h_btts_rate": None,
-            "h2h_over25_rate": None,
-        }
-
-        pair_mask = ((self.df["home_team"] == home_team) & (self.df["away_team"] == away_team)) | (
-            (self.df["home_team"] == away_team) & (self.df["away_team"] == home_team)
-        )
-
-        # Filter to only matches BEFORE the target date (prevent temporal leakage)
-        if match_date is not None and "match_date" in self.df.columns:
-            date_mask = self.df["match_date"] < pd.Timestamp(match_date)
-            h2h = self.df[pair_mask & date_mask].sort_values("match_date", ascending=False).head(10)
-        else:
-            h2h = self.df[pair_mask].sort_values("match_date", ascending=False).head(10)
-
-        if len(h2h) == 0:
-            return defaults
-
-        home_wins = 0
-        away_wins = 0
-        draws = 0
-        home_goals_total = 0
-        away_goals_total = 0
-        last_result = None
-        # Track per-match outcomes for recent-5 and weighted calculations
-        match_outcomes = []  # 1=home_win, 0=draw, -1=away_win (most recent first)
-
-        for _, match in h2h.iterrows():
-            hs = match.get("home_score")
-            as_ = match.get("away_score")
-            if pd.isna(hs) or pd.isna(as_):
+            if isinstance(value, (bool, np.bool_)):
+                value = float(value)
+            if not isinstance(value, (int, float, np.integer, np.floating)) or pd.isna(value):
                 continue
-            hs, as_ = int(hs), int(as_)
-
-            if match["home_team"] == home_team:
-                home_goals_total += hs
-                away_goals_total += as_
-                if hs > as_:
-                    home_wins += 1
-                    match_outcomes.append(1)
-                    if last_result is None:
-                        last_result = 1
-                elif hs < as_:
-                    away_wins += 1
-                    match_outcomes.append(-1)
-                    if last_result is None:
-                        last_result = -1
-                else:
-                    draws += 1
-                    match_outcomes.append(0)
-                    if last_result is None:
-                        last_result = 0
-            else:
-                home_goals_total += as_
-                away_goals_total += hs
-                if as_ > hs:
-                    home_wins += 1
-                    match_outcomes.append(1)
-                    if last_result is None:
-                        last_result = 1
-                elif as_ < hs:
-                    away_wins += 1
-                    match_outcomes.append(-1)
-                    if last_result is None:
-                        last_result = -1
-                else:
-                    draws += 1
-                    match_outcomes.append(0)
-                    if last_result is None:
-                        last_result = 0
-
-        played = home_wins + away_wins + draws
-
-        # Recent 5: win rate from only the last 5 H2H matches
-        recent_5 = match_outcomes[:5]
-        recent_5_wins = sum(1 for r in recent_5 if r == 1)
-        recent_5_rate = recent_5_wins / len(recent_5) if recent_5 else None
-
-        # Weighted: exponential decay (most recent matches weighted more)
-        if match_outcomes:
-            weights = [0.9**i for i in range(len(match_outcomes))]
-            weighted_wins = sum(w for w, r in zip(weights, match_outcomes) if r == 1)
-            weighted_rate = weighted_wins / sum(weights)
-        else:
-            weighted_rate = None
-
-        # Compute goal diffs and BTTS/Over2.5 from perspective of home_team
-        goal_diffs = []
-        btts_count = 0
-        over25_count = 0
-        for _, match in h2h.iterrows():
-            hs = match.get("home_score")
-            as_ = match.get("away_score")
-            if pd.isna(hs) or pd.isna(as_):
-                continue
-            hs, as_ = int(hs), int(as_)
-            if match["home_team"] == home_team:
-                goal_diffs.append(hs - as_)
-            else:
-                goal_diffs.append(as_ - hs)
-            if hs > 0 and as_ > 0:
-                btts_count += 1
-            if hs + as_ > 2:
-                over25_count += 1
-
-        scored_matches = len(goal_diffs)
-
-        h2h_home_avg = home_goals_total / played if played > 0 else None
-        h2h_away_avg = away_goals_total / played if played > 0 else None
-
-        return {
-            "h2h_matches_played": played,
-            "h2h_home_wins": home_wins,
-            "h2h_away_wins": away_wins,
-            "h2h_draws": draws,
-            "h2h_draw_rate": round(draws / played, 4) if played > 0 else None,
-            "h2h_goals_avg": round(h2h_home_avg + h2h_away_avg, 4) if h2h_home_avg is not None else None,
-            "h2h_home_goals_avg": h2h_home_avg,
-            "h2h_away_goals_avg": h2h_away_avg,
-            "h2h_home_win_rate": home_wins / played if played > 0 else None,
-            "h2h_last_result": last_result,
-            "h2h_recent_5_win_rate": recent_5_rate,
-            "h2h_weighted_home_win_rate": weighted_rate,
-            "h2h_goals_diff": round(np.mean(goal_diffs), 2) if goal_diffs else None,
-            "h2h_btts_rate": round(btts_count / scored_matches, 3) if scored_matches else None,
-            "h2h_over25_rate": round(over25_count / scored_matches, 3) if scored_matches else None,
-        }
-
-    def _get_contextual_features(self, features: Dict) -> Dict:
-        """Calculate contextual features from base features."""
-        contextual = {}
-
-        # Position gap (using Elo as proxy)
-        home_elo = features.get("home_elo", 1500)
-        away_elo = features.get("away_elo", 1500)
-        contextual["position_gap"] = abs(home_elo - away_elo) / 100
-
-        # Mismatch score
-        contextual["mismatch_score"] = (home_elo - away_elo) / 200
-
-        # Form trends
-        home_form_3 = features.get("home_form_points_3", 4.5)
-        home_form_5 = features.get("home_form_points_5", 7.5)
-        away_form_3 = features.get("away_form_points_3", 4.5)
-        away_form_5 = features.get("away_form_points_5", 7.5)
-
-        contextual["home_form_trend"] = home_form_3 / 3 - home_form_5 / 5 if home_form_5 > 0 else 0
-        contextual["away_form_trend"] = away_form_3 / 3 - away_form_5 / 5 if away_form_5 > 0 else 0
-
-        # Clean sheet signals
-        contextual["home_clean_sheet_signal"] = features.get("home_clean_sheet_rate", 0.3) * (
-            1 - features.get("away_scoring_rate", 0.7)
-        )
-        contextual["away_clean_sheet_signal"] = features.get("away_clean_sheet_rate", 0.25) * (
-            1 - features.get("home_scoring_rate", 0.75)
-        )
-
-        # Recent big win (proxy from goal difference in form)
-        home_gd = features.get("home_roll_3_goals_scored", 4) - features.get("home_roll_3_goals_conceded", 3)
-        away_gd = features.get("away_roll_3_goals_scored", 3) - features.get("away_roll_3_goals_conceded", 4)
-        contextual["home_recent_big_win"] = 1 if home_gd >= 3 else 0
-        contextual["away_recent_big_win"] = 1 if away_gd >= 3 else 0
-
-        return contextual
+            numbers[name] = float(value)
+        return pd.DataFrame([numbers])
 
 
 # =============================================================================
@@ -2087,7 +987,7 @@ class EnsemblePredictor:
         self.xg_predictor = XGPredictor()
         self.ml_classifier = MLClassifier(league=league)
         self.player_xg_predictor = PlayerXGPredictor()
-        self.feature_builder = FeatureBuilder(league=league)
+        self.fixture_rows = FixtureRows(league=league)
         self.formation_db = None
 
         # Phase 4: Market Intelligence
@@ -2188,9 +1088,12 @@ class EnsemblePredictor:
                 log.warning(f"Formation database not available: {e}")
                 self.formation_db = None
 
-        # Load feature data
-        if not self.feature_builder.load_historical():
-            log.warning("Historical features not available - ML/xG predictions limited")
+        # The rows the feature pipeline built for the fixtures: the only row a model is fed
+        if not self.fixture_rows.load():
+            log.warning(
+                "No fixture rows on file (%s): no fixture is scored until the feature build writes them",
+                self.fixture_rows.path.name,
+            )
 
         # Phase 4: Load market intelligence
         if MARKET_INTELLIGENCE_AVAILABLE:
@@ -2201,10 +1104,6 @@ class EnsemblePredictor:
                 log.info("Market intelligence loaded")
             except Exception as e:
                 log.warning(f"Market intelligence not available: {e}")
-
-        # Track other Phase 4 feature availability
-        if ENHANCED_MOMENTUM_AVAILABLE:
-            self.phase4_features.append("enhanced_momentum")
 
         # O/U ML predictor (binary classifier for over/under markets)
         if self.ou_predictor.load_models():
@@ -2217,21 +1116,23 @@ class EnsemblePredictor:
         return self.can_serve_1x2()
 
     def can_serve_1x2(self) -> bool:
-        """A leg that may carry the served 1X2 is loaded: one with a share, or the stand-in."""
-        carriers = {m for m in MIX_LEGS if self.weights.get(m, 0) > 0} | {STAND_IN_LEG}
+        """A leg that may carry the served 1X2 is loaded: the model when it
+        has a share (else any leg with one), or the stand-in (``_mix_weights``)."""
+        with_a_share = {m for m in MIX_LEGS if self.weights.get(m, 0) > 0}
+        carriers = ({"ml"} if "ml" in with_a_share else with_a_share) | {STAND_IN_LEG}
         return bool(carriers & set(self.available_methods))
 
     def predict(
         self,
         match: Dict,
-        form_data: Dict,
         include_components: bool = True,
         confirmed_lineups: Dict = None,
     ) -> Optional[Dict]:
         """The 1X2 for a match, with every leg that answered beside it.
 
         None when no leg that may carry the served number answered (see
-        ``_mix_weights``): the caller skips the match.
+        ``_mix_weights``): the caller skips the match. A fixture the feature
+        build made no row for is one of those (``FixtureRows``).
         """
         # Auto-initialize if not already done
         if not self.available_methods:
@@ -2242,7 +1143,6 @@ class EnsemblePredictor:
 
         predictions = {}
         component_probs = {}
-        feature_source = None
 
         # 1. THE PRICE: recorded beside the legs and graded with them, never
         # mixed into the served number (it has no share in ENSEMBLE_WEIGHTS)
@@ -2252,36 +1152,23 @@ class EnsemblePredictor:
                 predictions["market"] = market_probs
                 component_probs["market"] = market_probs
 
-        # Build features ONCE for both xG and ML (avoid double I/O + inject odds)
-        match_features = None
-        if "xg" in self.available_methods or "ml" in self.available_methods:
-            match_features = self.feature_builder.build_match_features(
-                home, away, form_data, match_date=match.get("date")
+        # The row every model is fed: the one the feature pipeline built for
+        # this fixture (see FixtureRows). Without it there is no prediction,
+        # whatever else could answer: the line-up leg needs no row, and with a
+        # share from a ledger refit it would have served such a fixture alone.
+        match_features = self.fixture_rows.row_for(home, away, match.get("date"))
+        if match_features is None:
+            log.warning(
+                "No fixture row for %s vs %s on %s (%s does not hold it): no prediction",
+                home,
+                away,
+                match.get("date"),
+                self.fixture_rows.path.name,
             )
-            # "pipeline" = the row the feature build made for this fixture;
-            # "cache" = put together from each club's last played row, which
-            # no model was trained on (2026-08-31: 8 of 126 inputs exact). The
-            # number is still the model's; the row carries the source and
-            # health_check.check_served_1x2 names the fixture.
-            feature_source = getattr(self.feature_builder, "last_feature_source", "cache")
-            if match_features is not None:
-                match_features = self._inject_odds_into_features(
-                    match_features, home, away, match_date=match.get("date")
-                )
-                # Formation columns from the database's current state: the same
-                # numbers the feature pipeline writes on the fixture row (state
-                # after every played match), and the right ones when the row came
-                # from the team cache, where they belong to each side's previous
-                # match and its opponent.
-                if self.formation_db is not None:
-                    try:
-                        for feat_name, feat_val in self.formation_db.features_for(home, away).items():
-                            match_features[feat_name] = feat_val
-                    except Exception as e:
-                        log.debug(f"Failed to inject formation features: {e}")
+            return None
 
         # 2. XG-BASED PREDICTION
-        if "xg" in self.available_methods and match_features is not None:
+        if "xg" in self.available_methods:
             xg_result = self.xg_predictor.predict(match_features)
             if xg_result:
                 predictions["xg"] = {
@@ -2297,7 +1184,7 @@ class EnsemblePredictor:
 
         # 3. ML CLASSIFIER PREDICTION
         ml_explain = ml_drift = None
-        if "ml" in self.available_methods and match_features is not None:
+        if "ml" in self.available_methods:
             ml_result = self.ml_classifier.predict(match_features)
             if ml_result:
                 predictions["ml"] = ml_result
@@ -2322,7 +1209,7 @@ class EnsemblePredictor:
                 component_probs["lineup_source"] = player_result.get("lineup_source", "predicted")
 
         # 6. O/U ML PREDICTION (binary CatBoost for over/under markets)
-        if self.ou_predictor.loaded and match_features is not None:
+        if self.ou_predictor.loaded:
             ou_ml_probs = self.ou_predictor.predict_all_lines(match_features)
             if ou_ml_probs:
                 component_probs["over_under_ml"] = ou_ml_probs
@@ -2343,15 +1230,6 @@ class EnsemblePredictor:
         # log-loss (z +0.2; its draw probability alone lost to the base rate),
         # the typed score -0.0019 (z -1.8, on thresholds chosen on half of those
         # seasons). A signal goes into the model's frame and through its gate.
-
-        # Build features dict for calibration (reuse match_features if available)
-        features_dict = {}
-        if match_features is not None:
-            features_dict = match_features.iloc[0].to_dict() if len(match_features) > 0 else {}
-        elif self.feature_builder.df is not None:
-            feature_df = self.feature_builder.build_match_features(home, away, form_data, match_date=match.get("date"))
-            if feature_df is not None:
-                features_dict = feature_df.iloc[0].to_dict() if len(feature_df) > 0 else {}
 
         # The pick. Nothing between the model and here moves a probability:
         # a "calibration pipeline" stood here until 2026-12-05 with a table of
@@ -2402,9 +1280,6 @@ class EnsemblePredictor:
             "one_x_two_source": "model" if "ml" in weights_applied else "stand_in",
             "lineup_source": lineup_source,
         }
-        if feature_source:
-            result["feature_source"] = feature_source
-
         # ML explainability + serving-skew tripwire
         if ml_explain:
             result["ml_reasons"] = ml_explain
@@ -2506,460 +1381,11 @@ class EnsemblePredictor:
             except Exception as e:
                 log.debug(f"Market intelligence failed: {e}")
 
-        # Phase 4: Add enhanced momentum
-        if ENHANCED_MOMENTUM_AVAILABLE and "enhanced_momentum" in self.phase4_features:
-            try:
-                if self.feature_builder.df is not None:
-                    match_date = pd.Timestamp.now()
-                    home_momentum = compute_big_win_momentum(self.feature_builder.df, home, match_date)
-                    away_momentum = compute_big_win_momentum(self.feature_builder.df, away, match_date)
-                    result["momentum_analysis"] = {
-                        "home_big_win_recency": round(home_momentum["big_win_recency"], 2),
-                        "away_big_win_recency": round(away_momentum["big_win_recency"], 2),
-                        "home_dominant_ratio": round(home_momentum["dominant_win_ratio"], 3),
-                        "away_dominant_ratio": round(away_momentum["dominant_win_ratio"], 3),
-                    }
-            except Exception as e:
-                log.debug(f"Enhanced momentum failed: {e}")
-
         # A "sentiment_analysis" block stood here until 2026-12-05: motivation
         # and pressure "factors" from typed tables over the league position
         # and cached headlines nobody fetched. Every row on file carried the
         # same 0.5 / 0.5 / 0.5 / 0.5 / 0.0 and no page drew it.
         return result
-
-    # Mapping from The Odds API bookmaker names → football-data.co.uk column prefixes.
-    # Training data uses: B365, PS (Pinnacle), BW (Betway), BF (Betfair Exchange),
-    # Max (best across all), Avg (market average).
-    _BOOKMAKER_TO_PREFIX = {
-        "Pinnacle": "PS",
-        "888sport": "B365",  # Closest proxy for Bet365 (same parent company)
-        "Bet365": "B365",  # Direct match if available
-        "William Hill": "WH",
-        "Betway": "BW",
-        "Betfair Sportsbook": "BFD",
-        "Betfair": "BFE",  # Betfair Exchange
-        "Ladbrokes": "LB",
-        "Unibet (UK)": "UN",
-        "Coral": "CL",
-    }
-
-    def _inject_odds_into_features(
-        self, features: pd.DataFrame, home: str, away: str, match_date: str | None = None
-    ) -> pd.DataFrame:
-        """Inject current market odds into feature DataFrame.
-
-        Reads per-bookmaker data from odds_bookmakers.json and maps each
-        bookmaker to the correct training column name (B365, PS, BW, BF, Max, Avg).
-        This ensures sharp-soft divergence features work correctly at prediction time.
-        """
-        match_key = f"{home} vs {away}"
-
-        # --- Step 1: Load per-bookmaker odds ---
-        bookmaker_odds = []
-        bk_path = DATA_DIR / "upcoming" / "odds_bookmakers.json"
-        if bk_path.exists():
-            try:
-                with open(bk_path) as f:
-                    bk_data = json.load(f)
-                match_bk = bk_data.get("matches", {}).get(match_key, {})
-                bookmaker_odds = match_bk.get("h2h", [])
-            except Exception as e:
-                log.warning(f"Failed to load bookmaker odds for {match_key}: {e}")
-
-        # Fallback: try odds_full.json (league-aware)
-        if not bookmaker_odds:
-            if self.league == "serie_a":
-                full_path = DATA_DIR / "upcoming" / "odds_full.json"
-            else:
-                full_path = DATA_DIR / "upcoming" / f"odds_full_{self.league}.json"
-            if full_path.exists():
-                try:
-                    with open(full_path) as f:
-                        full_data = json.load(f)
-                    match_full = full_data.get("matches", {}).get(match_key, {})
-                    h2h = match_full.get("h2h", {})
-                    if isinstance(h2h, dict):
-                        bookmaker_odds = h2h.get("all_bookmakers", [])
-                except Exception as e:
-                    log.warning(f"Failed to load fallback odds_full.json for {match_key}: {e}")
-
-        if bookmaker_odds:
-            # Map specific bookmakers to their training column names
-            all_h, all_d, all_a = [], [], []
-            pinnacle_set = False
-
-            for bk in bookmaker_odds:
-                bk_name = bk.get("bookmaker", "")
-                h, d, a = bk.get("home", 0), bk.get("draw", 0), bk.get("away", 0)
-                if not (h > 1 and d > 1 and a > 1):
-                    continue
-
-                all_h.append(h)
-                all_d.append(d)
-                all_a.append(a)
-
-                prefix = self._BOOKMAKER_TO_PREFIX.get(bk_name)
-                if prefix:
-                    features[f"odds_{prefix}H"] = h
-                    features[f"odds_{prefix}D"] = d
-                    features[f"odds_{prefix}A"] = a
-                    if prefix == "PS":
-                        pinnacle_set = True
-
-            # Compute Max (best odds = highest price per outcome)
-            if all_h:
-                features["odds_MaxH"] = round(max(all_h), 2)
-                features["odds_MaxD"] = round(max(all_d), 2)
-                features["odds_MaxA"] = round(max(all_a), 2)
-
-            # Compute Avg (market average)
-            if all_h:
-                features["odds_AvgH"] = round(sum(all_h) / len(all_h), 2)
-                features["odds_AvgD"] = round(sum(all_d) / len(all_d), 2)
-                features["odds_AvgA"] = round(sum(all_a) / len(all_a), 2)
-
-            # If no Pinnacle found, use best available sharp book as proxy
-            if not pinnacle_set and all_h:
-                features["odds_PSH"] = features.get("odds_MaxH", round(max(all_h), 2))
-                features["odds_PSD"] = features.get("odds_MaxD", round(max(all_d), 2))
-                features["odds_PSA"] = features.get("odds_MaxA", round(max(all_a), 2))
-
-            # Pinnacle Closing odds (PSC prefix): model was trained on closing
-            # odds but we only have pre-match odds. Use opening as proxy
-            # (Pinnacle closing ≈ opening for efficient markets).
-            for suffix in ("H", "D", "A"):
-                ps_col = f"odds_PS{suffix}"
-                psc_col = f"odds_PSC{suffix}"
-                if ps_col in features.columns:
-                    ps_val = features[ps_col].iloc[0]
-                    if not pd.isna(ps_val) and float(ps_val) > 1:
-                        features[psc_col] = ps_val
-
-            # If no B365 mapped, use market average as proxy
-            if "odds_B365H" not in features.columns or features["odds_B365H"].iloc[0] == 0:
-                if all_h:
-                    features["odds_B365H"] = round(sum(all_h) / len(all_h), 2)
-                    features["odds_B365D"] = round(sum(all_d) / len(all_d), 2)
-                    features["odds_B365A"] = round(sum(all_a) / len(all_a), 2)
-        else:
-            # Last resort: use simple odds.json (averages only)
-            odds_path = DATA_DIR / "upcoming" / "odds.json"
-            if odds_path.exists():
-                try:
-                    with open(odds_path) as f:
-                        all_odds = json.load(f)
-                    raw_odds = all_odds.get(match_key, {})
-                    if raw_odds:
-                        h = raw_odds.get("home", 0)
-                        d = raw_odds.get("draw", 0)
-                        a = raw_odds.get("away", 0)
-                        if h > 1 and d > 1 and a > 1:
-                            features["odds_B365H"] = h
-                            features["odds_B365D"] = d
-                            features["odds_B365A"] = a
-                            features["odds_AvgH"] = h
-                            features["odds_AvgD"] = d
-                            features["odds_AvgA"] = a
-                            features["odds_PSH"] = h
-                            features["odds_PSD"] = d
-                            features["odds_PSA"] = a
-                            features["odds_MaxH"] = h
-                            features["odds_MaxD"] = d
-                            features["odds_MaxA"] = a
-                except Exception as e:
-                    log.warning(f"Failed to load raw odds fallback: {e}")
-
-        # --- Step 2: Inject vig-free implied probabilities ---
-        # Compute from Pinnacle odds (sharpest) and market average
-        for prefix, prob_prefix in [("PS", "pinnacle"), ("Avg", "market")]:
-            h_col = f"odds_{prefix}H"
-            d_col = f"odds_{prefix}D"
-            a_col = f"odds_{prefix}A"
-            if all(c in features.columns for c in [h_col, d_col, a_col]):
-                h_val = features[h_col].iloc[0] if len(features) else 0
-                d_val = features[d_col].iloc[0] if len(features) else 0
-                a_val = features[a_col].iloc[0] if len(features) else 0
-                if h_val > 1 and d_val > 1 and a_val > 1:
-                    raw_h, raw_d, raw_a = 1 / h_val, 1 / d_val, 1 / a_val
-                    total = raw_h + raw_d + raw_a
-                    if total > 0:
-                        features[f"{prob_prefix}_home_prob"] = round(raw_h / total, 4)
-                        features[f"{prob_prefix}_draw_prob"] = round(raw_d / total, 4)
-                        features[f"{prob_prefix}_away_prob"] = round(raw_a / total, 4)
-
-        # --- Step 2b: Inject Pinnacle line velocity from odds_movement.json ---
-        # line_vel_pin_* = (current - opening) / opening for each outcome
-        om_path = DATA_DIR / "upcoming" / "odds_movement.json"
-        if om_path.exists():
-            try:
-                with open(om_path) as f:
-                    om_data = json.load(f)
-                match_om = om_data.get("matches", {}).get(match_key, {})
-                for outcome, suffix in [("home", "home"), ("draw", "draw"), ("away", "away")]:
-                    vel_col = f"line_vel_pin_{suffix}"
-                    if vel_col not in features.columns or features[vel_col].iloc[0] == 0:
-                        opening = match_om.get(f"opening_{outcome}", 0)
-                        current = match_om.get(f"current_{outcome}", 0)
-                        if opening > 1 and current > 1:
-                            features[vel_col] = round((current - opening) / opening, 6)
-            except Exception as e:
-                log.debug(f"Failed to inject Pinnacle line velocity: {e}")
-
-        # Override with bookmaker_analysis.json if available (more precise)
-        ba_path = DATA_DIR / "upcoming" / "bookmaker_analysis.json"
-        if ba_path.exists():
-            try:
-                with open(ba_path) as f:
-                    ba = json.load(f)
-                match_ba = ba.get("matches", {}).get(match_key, {})
-                sharp = match_ba.get("sharp_consensus", {})
-                mkt = match_ba.get("market_consensus", {})
-
-                if sharp.get("prob_H"):
-                    features["pinnacle_home_prob"] = sharp["prob_H"]
-                    features["pinnacle_draw_prob"] = sharp["prob_D"]
-                    features["pinnacle_away_prob"] = sharp["prob_A"]
-                if mkt.get("prob_H"):
-                    features["market_home_prob"] = mkt["prob_H"]
-                    features["market_draw_prob"] = mkt["prob_D"]
-                    features["market_away_prob"] = mkt["prob_A"]
-            except Exception as e:
-                log.debug(f"Failed to load bookmaker analysis data: {e}")
-
-        # --- Step 3: Compute derived odds features (mirrors odds_features.py) ---
-        # These are computed during training but were missing at prediction time,
-        # causing interaction features (sharp_soft_x_elo, ah_x_form, etc.) to be 0.
-
-        # Pre-step: derive pinnacle_draw_prob from home+away if missing
-        # (must happen BEFORE coalescing *_prob_best, which reads pinnacle_draw_prob)
-        if "pinnacle_draw_prob" not in features.columns or pd.isna(
-            features["pinnacle_draw_prob"].iloc[0] if "pinnacle_draw_prob" in features.columns else None
-        ):
-            if "pinnacle_home_prob" in features.columns and "pinnacle_away_prob" in features.columns:
-                pin_h = features["pinnacle_home_prob"].iloc[0]
-                pin_a = features["pinnacle_away_prob"].iloc[0]
-                if not pd.isna(pin_h) and not pd.isna(pin_a):
-                    features["pinnacle_draw_prob"] = round(max(0, 1.0 - float(pin_h) - float(pin_a)), 4)
-
-        # Best-available probabilities: coalesce Pinnacle → market
-        for outcome in ("home", "draw", "away"):
-            pin_col = f"pinnacle_{outcome}_prob"
-            mkt_col = f"market_{outcome}_prob"
-            best_col = f"{outcome}_prob_best"
-            pin_val = features[pin_col].iloc[0] if pin_col in features.columns else None
-            mkt_val = features[mkt_col].iloc[0] if mkt_col in features.columns else None
-            if pin_val is not None and not pd.isna(pin_val):
-                features[best_col] = pin_val
-            elif mkt_val is not None and not pd.isna(mkt_val):
-                features[best_col] = mkt_val
-
-        # Sharp-soft divergence (Pinnacle - market average)
-        for outcome in ("home", "draw", "away"):
-            pin_col = f"pinnacle_{outcome}_prob"
-            mkt_col = f"market_{outcome}_prob"
-            div_col = f"sharp_soft_{outcome}_div"
-            if pin_col in features.columns and mkt_col in features.columns:
-                pin_v = features[pin_col].iloc[0]
-                mkt_v = features[mkt_col].iloc[0]
-                if not pd.isna(pin_v) and not pd.isna(mkt_v):
-                    features[div_col] = round(pin_v - mkt_v, 4)
-
-        # Asian handicap normalization (from spreads data)
-        if "odds_AHh" in features.columns:
-            ah_val = features["odds_AHh"].iloc[0]
-            if not pd.isna(ah_val):
-                features["ah_line_normalized"] = round(max(-3, min(3, ah_val)), 2)
-                features["ah_line_abs"] = round(abs(ah_val), 2)
-        else:
-            # Try to derive from spreads in odds_bookmakers.json
-            try:
-                bk_path = DATA_DIR / "upcoming" / "odds_bookmakers.json"
-                if bk_path.exists():
-                    with open(bk_path) as f:
-                        bk_data = json.load(f)
-                    match_bk = bk_data.get("matches", {}).get(match_key, {})
-                    # Look for spread data (e.g. spreads_0.75, spreads_1.0)
-                    for spread_key in sorted(match_bk.keys()):
-                        if spread_key.startswith("spreads_"):
-                            entries = match_bk[spread_key]
-                            if entries and isinstance(entries, list):
-                                # Use first entry's home_point as AH line
-                                ah_val = entries[0].get("home_point", 0)
-                                if ah_val != 0:
-                                    features["ah_line_normalized"] = round(max(-3, min(3, ah_val)), 2)
-                                    features["ah_line_abs"] = round(abs(ah_val), 2)
-                                    features["odds_AHh"] = ah_val
-                                    break
-            except Exception as e:
-                log.debug(f"Failed to inject Asian handicap line: {e}")
-
-        # Odds home favourite flag
-        if "home_prob_best" in features.columns and "away_prob_best" in features.columns:
-            hp = features["home_prob_best"].iloc[0]
-            ap = features["away_prob_best"].iloc[0]
-            if not pd.isna(hp) and not pd.isna(ap):
-                features["odds_home_fav"] = float(hp > ap)
-
-        # Odds consistency (agreement between sharp and soft books)
-        if "pinnacle_home_prob" in features.columns and "market_home_prob" in features.columns:
-            pin_h = features["pinnacle_home_prob"].iloc[0]
-            mkt_h = features["market_home_prob"].iloc[0]
-            if not pd.isna(pin_h) and not pd.isna(mkt_h):
-                max_p = max(pin_h, mkt_h, 0.01)
-                features["odds_consistency"] = round(1 - abs(pin_h - mkt_h) / max_p, 4)
-
-        # Re-compute interaction features now that odds-derived inputs are available
-        # _compute_interaction_features expects a dict, so convert row → dict → back
-        if len(features) > 0:
-            row_dict = features.iloc[0].to_dict()
-            interaction_updates = self.feature_builder._compute_interaction_features(row_dict)
-            for k, v in interaction_updates.items():
-                features[k] = v
-
-        # --- Step 4: Compute missing differential & derived features ---
-        # Collect all new columns in a dict, then assign at once to avoid
-        # DataFrame fragmentation (PerformanceWarning from repeated inserts).
-        if len(features) > 0:
-            row = features.iloc[0]
-            new_cols = {}
-
-            # Generic diff: scan home_ss_r5_*/home_ss_shot_r5_* → diff_ss_r5_*/diff_ss_shot_r5_*
-            for prefix, diff_prefix in [("home_ss_r5_", "diff_ss_r5_"), ("home_ss_shot_r5_", "diff_ss_shot_r5_")]:
-                away_prefix = prefix.replace("home_", "away_")
-                for col in list(features.columns):
-                    if not col.startswith(prefix):
-                        continue
-                    suffix = col[len(prefix) :]
-                    diff_col = f"{diff_prefix}{suffix}"
-                    a_col = f"{away_prefix}{suffix}"
-                    if diff_col in features.columns or a_col not in features.columns:
-                        continue
-                    h_val = row.get(col, 0) or 0
-                    a_val = row.get(a_col, 0) or 0
-                    try:
-                        if not pd.isna(h_val) and not pd.isna(a_val):
-                            new_cols[diff_col] = float(h_val) - float(a_val)
-                    except (TypeError, ValueError):
-                        new_cols[diff_col] = 0.0
-
-            # Transfermarkt squad value ratios
-            for metric in ("total", "avg"):
-                ratio_col = f"sv_{metric}_ratio"
-                if ratio_col not in features.columns:
-                    h_val = row.get(f"home_sv_{metric}", 0) or 0
-                    a_val = row.get(f"away_sv_{metric}", 0) or 0
-                    try:
-                        if not pd.isna(h_val) and not pd.isna(a_val):
-                            h_f, a_f = float(h_val), float(a_val)
-                            new_cols[ratio_col] = round(h_f / a_f, 4) if a_f > 0 else 1.0
-                    except (TypeError, ValueError):
-                        new_cols[ratio_col] = 1.0
-
-            # Pinnacle draw prob: derive from home + away if missing
-            if "pinnacle_draw_prob" not in features.columns:
-                pin_h = row.get("pinnacle_home_prob", None)
-                pin_a = row.get("pinnacle_away_prob", None)
-                if pin_h is not None and pin_a is not None:
-                    try:
-                        if not pd.isna(pin_h) and not pd.isna(pin_a):
-                            new_cols["pinnacle_draw_prob"] = round(max(0, 1.0 - float(pin_h) - float(pin_a)), 4)
-                    except (TypeError, ValueError) as e:
-                        log.debug(f"Failed to derive Pinnacle draw prob: {e}")
-
-            # League-level stats — compute from latest features data if available,
-            # otherwise use Serie A historical averages as fallback.
-            # league_avg_goals has CatBoost importance 3.11 (5th highest) —
-            # must be dynamic, not static, to match training (build.py:1909-1915).
-            _league_avg_goals = 2.67  # fallback
-            _league_draw_rate = 0.27
-            _league_home_win_rate = 0.43
-            _fb = getattr(self, "feature_builder", None)
-            _fb_df = getattr(_fb, "df", None) if _fb else None
-            if _fb_df is not None and len(_fb_df) > 0:
-                try:
-                    _latest = _fb_df
-                    if "league_avg_goals" in _latest.columns:
-                        _val = _latest["league_avg_goals"].dropna().iloc[-1] if len(_latest) > 0 else 2.67
-                        _league_avg_goals = round(float(_val), 3)
-                    if "league_draw_rate" in _latest.columns:
-                        _val = _latest["league_draw_rate"].dropna().iloc[-1] if len(_latest) > 0 else 0.27
-                        _league_draw_rate = round(float(_val), 3)
-                    if "league_home_win_rate" in _latest.columns:
-                        _val = _latest["league_home_win_rate"].dropna().iloc[-1] if len(_latest) > 0 else 0.43
-                        _league_home_win_rate = round(float(_val), 3)
-                except Exception as e:
-                    log.debug("League defaults from features failed: %s", e)
-            _LEAGUE_DEFAULTS = {
-                "league_home_win_rate": _league_home_win_rate,
-                "league_draw_rate": _league_draw_rate,
-                "league_avg_goals": _league_avg_goals,
-                "matchweek_avg_goals": _league_avg_goals,
-            }
-            for col, val in _LEAGUE_DEFAULTS.items():
-                if col not in features.columns:
-                    new_cols[col] = val
-
-            # Context features
-            if "form_diff" not in features.columns:
-                h_f = row.get("home_roll_5_points", 0) or 0
-                a_f = row.get("away_roll_5_points", 0) or 0
-                try:
-                    new_cols["form_diff"] = float(h_f) - float(a_f) if not pd.isna(h_f) and not pd.isna(a_f) else 0.0
-                except (TypeError, ValueError):
-                    new_cols["form_diff"] = 0.0
-            if "momentum_diff" not in features.columns:
-                h_m = row.get("home_roll_3_points", 0) or 0
-                a_m = row.get("away_roll_3_points", 0) or 0
-                try:
-                    new_cols["momentum_diff"] = (
-                        float(h_m) - float(a_m) if not pd.isna(h_m) and not pd.isna(a_m) else 0.0
-                    )
-                except (TypeError, ValueError):
-                    new_cols["momentum_diff"] = 0.0
-
-            # Calendar features — use match date, not script run date
-            try:
-                _md = pd.to_datetime(match_date) if match_date else now_local()
-            except Exception:
-                _md = now_local()
-            _CAL_DEFAULTS = {
-                "kickoff_hour": 15,
-                "is_night_match": 0,
-                "is_evening_kickoff": 0,
-                "is_weekend": float(_md.weekday() >= 5),
-                "is_december": float(_md.month == 12),
-                "is_may": float(_md.month == 5),
-                "is_january": float(_md.month == 1),
-                "is_august": float(_md.month == 8),
-                # Training uses matchweek >= 33 (build.py:1443); MW33 ≈ mid-April
-                "is_late_season": float(_md.month == 5 or (_md.month == 4 and _md.day >= 15)),
-                "is_early_kickoff": 0,
-                "is_monday_night": 0,
-            }
-            for col, val in _CAL_DEFAULTS.items():
-                if col not in features.columns:
-                    new_cols[col] = val
-
-            # Formation matchup features
-            if self.formation_db and "formation_matchup_home_rate" not in features.columns:
-                try:
-                    fm = self.formation_db.get_matchup_advantage(
-                        str(row.get("home_team", "")), str(row.get("away_team", ""))
-                    )
-                    new_cols["formation_matchup_home_rate"] = fm.get("matchup_home_win_rate", 0.45)
-                    new_cols["formation_matchup_draw_rate"] = fm.get("matchup_draw_rate", 0.27)
-                except Exception as e:
-                    log.debug("Formation matchup lookup failed: %s", e)
-                    new_cols["formation_matchup_home_rate"] = 0.45
-                    new_cols["formation_matchup_draw_rate"] = 0.27
-
-            # Batch-assign all new columns at once (avoids fragmentation)
-            if new_cols:
-                new_df = pd.DataFrame({k: [v] for k, v in new_cols.items()}, index=features.index)
-                features = pd.concat([features, new_df], axis=1)
-
-        return features
 
     def _load_market_odds(self) -> Dict[str, Dict]:
         """Load bookmaker odds and convert to vig-free implied probabilities.
@@ -3121,8 +1547,11 @@ class EnsemblePredictor:
 
         The weights in use (the model alone unless a ledger refit deployed
         more), kept to the legs with a share that answered for this match and
-        summing to one. When none of them did, the stand-in leg alone. Empty
-        when that did not answer either: no 1X2.
+        summing to one. A leg beside the model has its share of a number the
+        model is in: a refit measures the mix, never one of its legs alone.
+        So when the model has a share and did not answer, the mix is not
+        served; the stand-in leg answers alone, and with no answer from that
+        either there is no 1X2 (empty).
         """
         shares = {
             m: float(self.weights[m])
@@ -3130,7 +1559,7 @@ class EnsemblePredictor:
             if self.weights.get(m, 0) > 0 and m in predictions and not _has_nan(predictions[m])
         }
         total = sum(shares.values())
-        if total > 0:
+        if total > 0 and ("ml" in shares or not self.weights.get("ml", 0) > 0):
             return {m: w / total for m, w in shares.items()}
         if STAND_IN_LEG in predictions and not _has_nan(predictions[STAND_IN_LEG]):
             return {STAND_IN_LEG: 1.0}
@@ -3167,6 +1596,11 @@ class EnsemblePredictor:
 # =============================================================================
 # MAIN PREDICTION PIPELINE
 # =============================================================================
+
+
+# What a prediction run answers in a break of the calendar (see
+# run_ensemble_predictions): the reason, for the caller's own log line.
+IDLE_NO_FIXTURE = "no fixture inside the serving horizon"
 
 
 def _load_league_matches(league: str) -> List[Dict]:
@@ -3273,6 +1707,10 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
     be loaded. A "factor-only" prediction (base rates plus typed lifts) stood
     in for the models until 2026-12-05, under the same file name and the same
     keys, whenever the engine failed to start.
+
+    Returns {"idle": ...} and writes nothing in a break of the calendar (no
+    fixture inside the serving horizon): nothing is wrong, and a caller that
+    reports an empty run asks for ``idle`` first.
     """
     from config.leagues import LEAGUE_REGISTRY
 
@@ -3307,7 +1745,16 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
         )
         matches = [m for m in matches if m.get("league", league) == league]
     if not matches:
-        log.error("No upcoming %s matches found!", league_display)
+        from scripts.utils.match_timing import fixtures_due
+
+        if fixtures_due(league) == 0:
+            # A break in the calendar longer than the horizon (20 December to
+            # 2 January, the March internationals, the summer): no prediction
+            # is owed, and the run says so without an error. A calendar that
+            # cannot be read (None) is not a break.
+            log.info("No %s fixture inside the serving horizon: nothing to predict", league_display)
+            return {"idle": IDLE_NO_FIXTURE}
+        log.error("No upcoming %s matches found, and the calendar does not say it is a break", league_display)
         return {}
     log.info(f"Found {len(matches)} upcoming {league_display} matches")
 
@@ -3359,6 +1806,7 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
     # Generate predictions
     log.info("\n[4/4] Generating ensemble predictions...")
     predictions = []
+    no_row: List[str] = []   # fixtures the feature build made no row for: not scored, named in the file
 
     for match in matches:
         match_name = match.get("match", f"{match.get('home_team', '?')} vs {match.get('away_team', '?')}")
@@ -3379,12 +1827,14 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
 
         # A match the engine cannot score is skipped, not the batch
         try:
-            pred = ensemble.predict(match, form_data, confirmed_lineups=confirmed_lineups)
+            pred = ensemble.predict(match, confirmed_lineups=confirmed_lineups)
         except Exception as e:
             log.error("Ensemble prediction FAILED for %s: %s — skipping match", match_name, e)
             continue
 
         if pred is None:
+            if not ensemble.fixture_rows.holds(match.get("home_team"), match.get("away_team"), match.get("date")):
+                no_row.append(match_name)
             log.warning("No prediction for %s — skipping", match_name)
             continue
 
@@ -3442,6 +1892,17 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
 
         predictions.append(pred)
 
+    if not predictions:
+        # Nothing to serve is not a file: an empty predictions.json would
+        # replace the last real one and read as "no fixtures" downstream.
+        log.error(
+            "No %s prediction written: none of the %d fixtures could be scored%s",
+            league_display,
+            len(matches),
+            f" ({len(no_row)} have no row in {ensemble.fixture_rows.path.name})" if no_row else "",
+        )
+        return {}
+
     # Sort by confidence
     confidence_order = {"VERY HIGH": 0, "HIGH": 1, "MEDIUM-HIGH": 2, "MEDIUM": 3, "LOW": 4}
     predictions.sort(
@@ -3466,6 +1927,11 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
         "methods_available": ensemble.available_methods,
         "weights": dict(ensemble.weights),
         "phase4_features": ensemble.phase4_features,
+        # fixtures listed for this run that the feature build made no row for:
+        # they have no prediction (health_check.check_served_1x2 names them).
+        # A fixture that has its row and that no leg could answer for is not
+        # one of these: it is in the log.
+        "no_row": no_row,
         "predictions": predictions,
         "summary": {
             "total_matches": len(predictions),
@@ -3564,16 +2030,6 @@ def print_ensemble_predictions(output: Dict):
                 edge = market.get(f"{best}_edge", 0)
                 print(f"    VALUE DETECTED: {best.upper()} (edge: {edge:+.1%})")
 
-        # Phase 4: Momentum Analysis
-        momentum = pred.get("momentum_analysis", {})
-        if momentum:
-            print(f"\n  Momentum:")
-            print(
-                f"    Home: Big win recency {momentum.get('home_big_win_recency', 0):.2f} | "
-                f"Away: {momentum.get('away_big_win_recency', 0):.2f}"
-            )
-
-
     # Summary
     summary = output.get("summary", {})
     print("\n" + "=" * 80)
@@ -3585,5 +2041,5 @@ def print_ensemble_predictions(output: Dict):
 
 if __name__ == "__main__":
     output = run_ensemble_predictions()
-    if output:
+    if output.get("predictions"):
         print_ensemble_predictions(output)

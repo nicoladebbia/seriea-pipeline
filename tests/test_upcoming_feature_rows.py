@@ -1,12 +1,12 @@
 """Pipeline-built feature rows for upcoming fixtures (P1, 2026-08-31).
 
-The ML classifiers used to be served from the engine's team cache — the
-pre-match state of each team's PREVIOUS game — which reproduced 8/126 training
-features exactly. These tests pin the new path: fixtures shaped like
-matches.parquet rows (canonical match_id, NaN scores, next matchweek), no
-production step-cache writes from ad-hoc builds, the FeatureBuilder preferring a
-pre-built row and never overwriting its values, and the ML weight scaled down
-whenever a match still falls back to the cache.
+The models used to be served a row the engine put together from each club's
+last played match (the pre-match state of its PREVIOUS game), which reproduced
+8/126 training features exactly. These tests pin the path that replaced it:
+fixtures shaped like matches.parquet rows (canonical match_id, NaN scores,
+their own matchweek), no step cache, and an engine that reads the row the
+pipeline built for a fixture, hands every number of it on untouched, leaves a
+blank out, and has no row of its own for a fixture the pipeline built none for.
 """
 from __future__ import annotations
 
@@ -169,111 +169,95 @@ def _prebuilt_parquet(tmp_path):
     return p
 
 
-def test_feature_builder_prefers_prebuilt_row_and_drops_nan(tmp_path, monkeypatch):
-    p = _prebuilt_parquet(tmp_path)
+def _rows_on(monkeypatch, p):
     monkeypatch.setattr(fb_mod, "upcoming_features_path", lambda league: p)
-    fb = eng.FeatureBuilder(league="serie_a")
-    fb._load_prebuilt()
-
-    row = fb._prebuilt_row("Genoa", "Como", "2026-09-04")
-    assert row is not None
-    assert row["home_elo"] == 1480.0 and row["home_roll_5_points_mean"] == 1.2
-    # identity / target columns never leak into the feature row
-    assert "match_id" not in row and "home_team" not in row and "home_score" not in row
-    # NaN pipeline values are left to the engine's own fillers (referee,
-    # weather, lineups) or to the model's imputation — never served as NaN keys
-    roma = fb._prebuilt_row("Roma", "Lazio", pd.Timestamp("2026-09-05T18:45:00Z"))
-    assert "away_elo" not in roma and roma["home_elo"] == 1610.0
-    # wrong date, swapped sides, unknown pair -> cache fallback
-    assert fb._prebuilt_row("Genoa", "Como", "2026-09-05") is None
-    assert fb._prebuilt_row("Como", "Genoa", "2026-09-04") is None
-    assert fb._prebuilt_row("Genoa", "Como", None) is None
+    return eng.FixtureRows(league="serie_a")
 
 
-def test_feature_builder_without_prebuilt_file_falls_back_quietly(tmp_path, monkeypatch):
-    monkeypatch.setattr(fb_mod, "upcoming_features_path", lambda league: tmp_path / "missing.parquet")
-    fb = eng.FeatureBuilder(league="serie_a")
-    fb._load_prebuilt()
-    assert fb._prebuilt == {} and fb.last_feature_source == "cache"
-    assert fb._prebuilt_row("Genoa", "Como", "2026-09-04") is None
+def test_the_engine_reads_a_fixtures_own_row_and_leaves_a_blank_out(tmp_path, monkeypatch):
+    rows = _rows_on(monkeypatch, _prebuilt_parquet(tmp_path))
+    assert rows.load()
+
+    row = rows.row_for("Genoa", "Como", "2026-09-04")
+    assert len(row) == 1
+    assert row["home_elo"].iloc[0] == 1480.0 and row["home_roll_5_points_mean"].iloc[0] == 1.2
+    # identity and target columns are not inputs
+    assert not {"match_id", "home_team", "home_score", "season", "match_date"} & set(row.columns)
+    # a blank is "not known for this match": left out, and each predictor writes
+    # into it what its own trainer wrote into a blank (fill_blanks_as_trained)
+    roma = rows.row_for("Roma", "Lazio", pd.Timestamp("2026-09-05T18:45:00Z"))
+    assert "away_elo" not in roma.columns and roma["home_elo"].iloc[0] == 1610.0
+    # another day, the sides swapped, no date: not this fixture, and no row is made up for it
+    for home, away, day in (("Genoa", "Como", "2026-09-05"), ("Como", "Genoa", "2026-09-04"),
+                            ("Genoa", "Como", None), ("Genoa", "Como", "not a date")):
+        assert rows.row_for(home, away, day) is None and not rows.holds(home, away, day)
+    assert rows.holds("Genoa", "Como", "2026-09-04")
 
 
-# ------------------------------------------------ fill-only invariant (real data)
-
-_FEATURES_PARQUET = fb_mod.DATA_DIR / "features" / "features_serie_a.parquet"
-
-
-@pytest.mark.skipif(not _FEATURES_PARQUET.exists(), reason="features parquet not present")
-def test_pipeline_values_survive_build_match_features(monkeypatch, tmp_path):
-    """A pre-built row's training-formula values must reach the model untouched:
-    the engine's mirrors (derived, interaction, team cache) only FILL gaps."""
-    fb = eng.FeatureBuilder(league="serie_a")
-    monkeypatch.setattr(fb_mod, "upcoming_features_path", lambda league: tmp_path / "none.parquet")
-    assert fb.load_historical()
-    played = pd.read_parquet(_FEATURES_PARQUET)
-    played = played[played["season"] == played["season"].max()].dropna(subset=["home_elo", "away_elo"])
-    row = played.iloc[-1]
-    home, away, date = row["home_team"], row["away_team"], pd.Timestamp(row["match_date"])
-    fb._prebuilt = {(home, away, str(date.date())): row}
-
-    out = fb.build_match_features(home, away, match_date=date)
-    assert fb.last_feature_source == "pipeline"
-    out = out.iloc[0]
-    owned = [c for c in row.index if pd.notna(row[c]) and c in out.index and (
-        c.startswith(("home_roll_", "away_roll_", "home_elo", "away_elo", "elo_diff",
-                      "home_attack", "away_attack", "home_defense", "away_defense",
-                      "attack_strength_diff", "defense_strength_diff", "matchup_competitiveness"))
-    ) and isinstance(row[c], int | float | np.integer | np.floating)]
-    assert len(owned) >= 30
-    changed = [c for c in owned if not np.isclose(float(out[c]), float(row[c]), equal_nan=True)]
-    assert changed == [], f"engine overwrote pipeline values: {changed[:10]}"
-
-    # and the same fixture WITHOUT a pre-built row reports the cache path
-    fb._prebuilt = {}
-    fb.build_match_features(home, away, match_date=date)
-    assert fb.last_feature_source == "cache"
+def test_with_no_rows_on_file_no_fixture_has_a_row(tmp_path, monkeypatch):
+    rows = _rows_on(monkeypatch, tmp_path / "missing.parquet")
+    assert rows.load() is False
+    assert rows.row_for("Genoa", "Como", "2026-09-04") is None and not rows.holds("Genoa", "Como", "2026-09-04")
 
 
-@pytest.mark.skipif(not _FEATURES_PARQUET.exists(), reason="features parquet not present")
-def test_no_fresher_source_replaces_a_value_the_pipeline_row_has(monkeypatch, tmp_path):
-    """Every value of a pipeline-built row reaches the models, whatever else
-    the engine knows. Measured 2026-12-04 on the 19 served fixtures: the form
-    file's Elo replaced the frame's on 19 of 19 (elo_diff -262.9 -> -251.0),
-    the engine's own head-to-head on 15, its five-match form on 7. The older
-    test above passed all along: it passed no form file and looked only at a
-    list of prefixes."""
-    fb = eng.FeatureBuilder(league="serie_a")
-    monkeypatch.setattr(fb_mod, "upcoming_features_path", lambda league: tmp_path / "none.parquet")
-    assert fb.load_historical()
-    played = pd.read_parquet(_FEATURES_PARQUET)
-    # the frame keeps one of two identical columns, so which of these it has can change
-    contested = [c for c in ("home_elo", "away_elo", "elo_diff", "h2h_matches_played", "home_form_points_5",
-                             "home_league_pos") if c in played.columns]
-    assert {"home_elo", "away_elo", "h2h_matches_played", "home_league_pos"} <= set(contested)
-    played = played[played["season"] == played["season"].max()].dropna(subset=contested)
-    row = played.iloc[-1]
-    home, away, date = row["home_team"], row["away_team"], pd.Timestamp(row["match_date"])
-    fb._prebuilt = {(home, away, str(date.date())): row}
-    # every other source says something else, loudly
-    form = {"matchups": {f"{home} vs {away}": {
-        "home_form": {"elo": float(row["home_elo"]) + 55.0, "total_points": 15},
-        "away_form": {"elo": float(row["away_elo"]) - 55.0, "total_points": 0},
-    }}}
-    fb._standings_cache = {home: {"position": 20}, away: {"position": 1}}
-    monkeypatch.setattr(fb, "_get_h2h_features", lambda *a, **k: {
-        "h2h_matches_played": 99.0, "h2h_home_win_rate": 0.01, "h2h_draw_rate": 0.01,
-        "h2h_weighted_home_win_rate": 0.01, "h2h_goals_avg": 9.0,
-    })
+def test_a_rows_file_that_cannot_be_read_is_an_error_and_no_row(tmp_path, monkeypatch, caplog):
+    p = tmp_path / "upcoming_features_serie_a.parquet"
+    p.write_bytes(b"PAR1 half a file")
+    rows = _rows_on(monkeypatch, p)
+    with caplog.at_level("ERROR"):
+        assert rows.load() is False
+    assert "could not be read" in caplog.text and p.name in caplog.text
+    assert rows.row_for("Genoa", "Como", "2026-09-04") is None
 
-    out = fb.build_match_features(home, away, form_data=form, match_date=date).iloc[0]
 
-    assert fb.last_feature_source == "pipeline"
-    served = fb._prebuilt_row(home, away, date)
-    assert len(served) > 500
-    changed = [c for c, v in served.items() if not np.isclose(float(out[c]), v)]
-    assert changed == [], f"the engine replaced pipeline values: {changed[:10]}"
-    for col in contested:
-        assert out[col] == float(row[col])
+def test_a_reload_forgets_the_rows_of_the_file_before(tmp_path, monkeypatch):
+    p = _prebuilt_parquet(tmp_path)
+    rows = _rows_on(monkeypatch, p)
+    assert rows.load() and rows.holds("Genoa", "Como", "2026-09-04")
+    p.unlink()
+    assert rows.load() is False and not rows.holds("Genoa", "Como", "2026-09-04")
+
+
+def test_a_flag_reaches_the_models_as_a_number(tmp_path, monkeypatch):
+    """A boolean column of the frame (is_derby) is an input like any other."""
+    p = tmp_path / "upcoming_features_serie_a.parquet"
+    pd.DataFrame({
+        "home_team": ["Inter"], "away_team": ["Milan"], "match_date": pd.to_datetime(["2026-12-20"]),
+        "is_derby": [True], "home_elo": [1700.0], "home_manager": ["Somebody"],
+    }).to_parquet(p, index=False)
+    rows = _rows_on(monkeypatch, p)
+    assert rows.load()
+    row = rows.row_for("Inter", "Milan", "2026-12-20")
+    assert row["is_derby"].iloc[0] == 1.0 and row["is_derby"].dtype.kind == "f"
+    assert "home_manager" not in row.columns                 # a name is not a number
+
+
+# ------------------------------------- every number of the row, untouched (real data)
+
+_UPCOMING_PARQUET = fb_mod.DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+
+
+def test_every_number_of_a_served_row_reaches_the_models_as_the_pipeline_wrote_it():
+    """Measured 2026-12-04 on the 19 served fixtures: the form file's Elo replaced
+    the frame's on 19 of 19 (elo_diff -262.9 -> -251.0), the engine's own
+    head-to-head on 15, its five-match form on 7. The code that did it is gone
+    (2026-12-06); this holds the rows on file to that, cell for cell."""
+    if not _UPCOMING_PARQUET.exists():
+        pytest.skip("no fixture rows on file")
+    served = pd.read_parquet(_UPCOMING_PARQUET)
+    if served.empty:
+        pytest.skip("the fixture rows file holds no fixture (a break in the calendar)")
+    rows = eng.FixtureRows(league="serie_a")
+    assert rows.load()
+    numeric = [c for c in served.columns
+               if served[c].dtype.kind in "fiub" and c not in eng.FixtureRows._NOT_INPUTS]
+    assert len(numeric) > 500
+    for _, fixture in served.iterrows():
+        row = rows.row_for(fixture["home_team"], fixture["away_team"], fixture["match_date"])
+        assert row is not None, f"{fixture['home_team']} v {fixture['away_team']}"
+        known = fixture[numeric].dropna()
+        assert set(row.columns) == set(known.index)          # nothing added, no blank filled
+        assert np.array_equal(row.iloc[0][list(known.index)].to_numpy(dtype=float), known.to_numpy(dtype=float))
 
 
 def test_build_upcoming_features_returns_only_the_fixture_rows(monkeypatch):
@@ -346,54 +330,9 @@ def test_adding_rows_never_takes_a_column_away():
         assert kept_on_played <= kept
 
 
-# ── a pipeline row's values cannot be replaced, and its blanks stay blank ──
-
-
-def test_an_assignment_to_a_pipeline_value_does_nothing():
-    row = eng._PipelineRow({"odds_fallback": 2.1, "home_elo": 1.0}, {"home_elo": 1712.0, "elo_diff": -262.9})
-
-    row["home_elo"] = 1700.0
-    row.update({"elo_diff": -251.0, "h2h_matches_played": 10.0})
-    row.update(elo_diff=0.0)
-    assert row.setdefault("home_elo", 1500.0) == 1712.0
-    row["league_pos_diff"] = 4
-
-    assert row == {"odds_fallback": 2.1, "home_elo": 1712.0, "elo_diff": -262.9,
-                   "h2h_matches_played": 10.0, "league_pos_diff": 4}
-    # so a formula that fills a key the row lacks reads the pipeline's inputs, not a replaced one
-    assert row.get("home_elo") - 1500.0 == 212.0
-
-
-@pytest.mark.skipif(not _FEATURES_PARQUET.exists(), reason="features parquet not present")
-def test_what_the_pipeline_row_holds_blank_reaches_the_models_blank(monkeypatch, tmp_path):
-    """A blank in the pipeline row is "not known for this match", and it is what the
-    models were trained on for such a match. The engine used to put a number there:
-    the form file's points, the latest played match's value, a neutral default."""
-    fb = eng.FeatureBuilder(league="serie_a")
-    monkeypatch.setattr(fb_mod, "upcoming_features_path", lambda league: tmp_path / "none.parquet")
-    assert fb.load_historical()
-    played = pd.read_parquet(_FEATURES_PARQUET)
-    played = played[played["season"] == played["season"].max()].dropna(subset=["home_elo", "away_elo"])
-    row = played.iloc[-1].copy()
-    blanked = ["home_form_points_5", "h2h_matches_played", "home_rest_days", "home_stadium_capacity"]
-    assert set(blanked) <= set(row.index)
-    row[blanked] = np.nan
-    home, away, date = row["home_team"], row["away_team"], pd.Timestamp(row["match_date"])
-    fb._prebuilt = {(home, away, str(date.date())): row}
-    fb._prebuilt_numeric = frozenset(c for c in played.columns if played[c].dtype.kind in "fiub")
-    form = {"matchups": {f"{home} vs {away}": {"home_form": {"total_points": 15}, "away_form": {"total_points": 0}}}}
-    monkeypatch.setattr(fb, "_get_h2h_features", lambda *a, **k: {"h2h_matches_played": 99.0})
-
-    out = fb.build_match_features(home, away, form_data=form, match_date=date)
-
-    assert fb.last_feature_source == "pipeline"
-    assert set(blanked) <= fb._prebuilt_blanks(home, away, date)
-    assert not [c for c in blanked if c in out.columns]                  # absent: each model fills it as trained
-    assert "home_team" not in fb._prebuilt_blanks(home, away, date)      # identity strings are not inputs
-    assert out["away_elo"].iloc[0] == float(row["away_elo"])
-
-
 # ---- the served rows follow the frame, whoever rebuilt it -------------------
+
+_fixtures_without_a_row = fb_mod.fixtures_without_a_row   # the rule itself: the `files` fixture stands it down
 
 
 @pytest.fixture
@@ -425,6 +364,9 @@ def files(tmp_path, monkeypatch):
     # the frame here is a file with a date, not a parquet with a signature:
     # whether it is behind its CODE is the tests' to say (default: it is not)
     monkeypatch.setattr(rfp, "_frame_behind_its_code", lambda frame: "")
+    # ... and so is whether the calendar lists a fixture the rows lack (default:
+    # it does not; the files here are dates, and the live calendar is not theirs)
+    monkeypatch.setattr(fb_mod, "fixtures_without_a_row", lambda league="serie_a", now=None: [])
 
     def touch(name: str, hours_ago: float, built_by: str | None = "today") -> None:
         path = paths[name]
@@ -502,6 +444,8 @@ def test_a_build_signs_its_rows_and_hands_the_calendars_matchweek_on(monkeypatch
     def pipeline(fixtures, league="serie_a", historical=None):
         asked.append(fixtures.copy())
         return pd.DataFrame({"match_id": ["2026-12-06_Milan_Parma", "2026-12-11_Udinese_Frosinone"],
+                             "home_team": fixtures["home_team"].to_numpy(),
+                             "away_team": fixtures["away_team"].to_numpy(),
                              "match_date": fixtures["match_date"].to_numpy(), "home_elo": [1600.0, 1500.0]})
 
     monkeypatch.setattr(fb_mod, "build_upcoming_features", pipeline)
@@ -526,6 +470,103 @@ def test_the_served_rows_are_stale_when_a_cup_tie_is_listed_or_played(files):
     assert fb_mod.upcoming_rows_stale("serie_a") == "a cup match has been listed or played since"
     files("rows", hours_ago=0)
     assert fb_mod.upcoming_rows_stale("serie_a") is None
+
+
+def _calendar(monkeypatch, *fixtures):
+    from scripts.utils import match_timing
+
+    listed = [{"home_team": h, "away_team": a, "date": day, "league": league} for h, a, day, league in fixtures]
+    monkeypatch.setattr(match_timing, "_load_sofascore_fixtures", lambda now, **k: list(listed))
+
+
+def _rows_for(tmp_path, *fixtures):
+    path = tmp_path / "features" / "upcoming_features_serie_a.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({
+        "home_team": [h for h, _, _ in fixtures], "away_team": [a for _, a, _ in fixtures],
+        "match_date": pd.to_datetime([day for _, _, day in fixtures]),
+        "built_by": fb_mod.feature_code_signature(),
+    }).to_parquet(path, index=False)
+    return path
+
+
+def test_the_served_rows_are_stale_when_a_fixture_has_come_inside_the_horizon(files, monkeypatch, tmp_path):
+    """The rows are built for the next ten days as of the build, and the
+    horizon moves with the clock. The engine put a row together itself for a
+    fixture that came inside it between two builds; it has none now, so the
+    calendar is a source of the rows like the frame."""
+    monkeypatch.setattr(fb_mod, "fixtures_without_a_row", _fixtures_without_a_row)
+    files("frame", hours_ago=5)
+    _rows_for(tmp_path, ("Inter", "Torino", "2026-12-13"), ("Lazio", "Roma", "2026-12-14"))
+
+    _calendar(monkeypatch, ("Inter", "Torino", "2026-12-13", "serie_a"), ("Lazio", "Roma", "2026-12-14", "serie_a"))
+    assert fb_mod.fixtures_without_a_row() == [] and fb_mod.upcoming_rows_stale("serie_a") is None
+
+    _calendar(monkeypatch, ("Inter", "Torino", "2026-12-13", "serie_a"), ("Lazio", "Roma", "2026-12-14", "serie_a"),
+              ("Milan", "Como", "2026-12-16", "serie_a"))
+    assert fb_mod.fixtures_without_a_row() == ["Milan vs Como"]
+    assert fb_mod.upcoming_rows_stale("serie_a") == "1 fixture(s) inside the horizon have no row (Milan vs Como)"
+
+    # another league's fixture is not this file's to hold
+    _calendar(monkeypatch, ("Inter", "Torino", "2026-12-13", "serie_a"), ("Arsenal", "Chelsea", "2026-12-13", "premier_league"))
+    assert fb_mod.upcoming_rows_stale("serie_a") is None
+    # the same two clubs on another day are another fixture; the return leg is another too
+    _calendar(monkeypatch, ("Inter", "Torino", "2026-12-20", "serie_a"), ("Roma", "Lazio", "2026-12-14", "serie_a"))
+    assert fb_mod.fixtures_without_a_row() == ["Inter vs Torino", "Roma vs Lazio"]
+    # a break in the calendar, or one nobody can read, names nobody
+    _calendar(monkeypatch)
+    assert fb_mod.fixtures_without_a_row() == [] and fb_mod.upcoming_rows_stale("serie_a") is None
+
+
+def test_rows_that_do_not_say_whose_they_are_hold_no_fixture(files, monkeypatch, tmp_path):
+    monkeypatch.setattr(fb_mod, "fixtures_without_a_row", _fixtures_without_a_row)
+    _calendar(monkeypatch, ("Inter", "Torino", "2026-12-13", "serie_a"))
+    assert fb_mod.fixtures_without_a_row() == ["Inter vs Torino"]                      # no file
+    files("rows", hours_ago=1)                                                         # match_id and nothing else
+    assert fb_mod.fixtures_without_a_row() == ["Inter vs Torino"]
+    (tmp_path / "features" / "upcoming_features_serie_a.parquet").write_text("{half a file")
+    assert fb_mod.fixtures_without_a_row() == ["Inter vs Torino"]
+
+
+def test_the_engine_finds_a_row_by_the_key_the_stale_rule_counts_it_by():
+    """One definition: "the rows hold this fixture" cannot mean one thing to
+    the rule that rebuilds them and another to the engine that reads them."""
+    for home, away, day in (("Inter", "Torino", "2026-12-13"), ("Inter", "Torino", pd.Timestamp("2026-12-13T19:45:00Z")),
+                            ("Inter", "Torino", None), ("Inter", "Torino", "soon"), ("Inter", "Torino", pd.NaT)):
+        assert eng.FixtureRows._key(home, away, day) == fb_mod.fixture_row_key(home, away, day)
+    assert fb_mod.fixture_row_key("Inter", "Torino", pd.Timestamp("2026-12-13T19:45:00Z")) == ("Inter", "Torino", "2026-12-13")
+    assert fb_mod.fixture_row_key("Inter", "Torino", None) is None and fb_mod.fixture_row_key("Inter", "Torino", pd.NaT) is None
+
+
+def test_a_fixture_inside_the_horizon_gets_its_row_and_then_its_prediction(files, follow, monkeypatch):
+    """Through the five-minute follow: nothing else is behind, and the fixture
+    is built and predicted without waiting for the rows to turn a day old."""
+    call, done = follow
+    files("frame", hours_ago=6)
+    files("rows", hours_ago=5)
+    files("predictions", hours_ago=4)
+    assert call()["predictions"] == 0 and done == []
+
+    missing = ["Milan vs Como"]
+    monkeypatch.setattr(fb_mod, "fixtures_without_a_row", lambda league="serie_a", now=None: list(missing))
+    real_build = fb_mod.build_upcoming_feature_rows
+
+    def build(leagues=None):
+        missing.clear()                      # the build makes the row
+        return real_build(leagues)
+
+    monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows", build)
+    out = call()
+    assert done == ["rows", "predictions", "goals"] and "error" not in out
+
+    # a fixture the build cannot make a row for is said, and not tried at every tick
+    done.clear()
+    missing.append("Milan vs Como")
+    monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows", real_build)
+    out = call()
+    assert done[0] == "rows" and "Milan vs Como" in out["error"]
+    done.clear()
+    assert "waiting" in call() and "rows" not in done
 
 
 def test_only_stale_rows_are_built_again(files, monkeypatch):
@@ -847,6 +888,42 @@ def test_a_prediction_run_that_writes_nothing_does_not_re_stamp_the_goals_file(f
     assert out["goal_predictions"] == 0 and "goals" not in done
 
 
+def test_an_incremental_run_counts_a_refresh_only_when_the_engine_wrote_predictions(monkeypatch):
+    """The incremental run set `predictions_updated` and made the goals file
+    again whatever the engine handed back: with an engine that scores a
+    fixture on its own row or not at all, "nothing" is an answer it gives."""
+    from scripts.pipeline import run_full_pipeline as rfp
+    from scripts.prediction import ensemble_prediction_engine
+
+    goals: list[str] = []
+    said: list[str] = []
+    monkeypatch.setattr(rfp, "_goal_predictions_follow", lambda context: goals.append(context) or 10)
+    monkeypatch.setattr(rfp.log, "error", lambda *a, **k: said.append("error"))
+    monkeypatch.setattr(rfp.log, "warning", lambda *a, **k: said.append("warning"))
+
+    def engine_answers(result):
+        monkeypatch.setattr(ensemble_prediction_engine, "run_ensemble_predictions", lambda: result)
+        summary: dict = {"errors": [], "predictions_updated": False}
+        return rfp._predict_again(summary, "incremental refresh"), summary
+
+    made, summary = engine_answers({"predictions": [{"match": "Inter vs Torino"}]})
+    assert made == [{"match": "Inter vs Torino"}]
+    assert summary == {"errors": [], "predictions_updated": True} and goals == ["incremental refresh"]
+
+    assert said == []
+
+    # no model loaded, or no fixture with a row: the file on disk is the run before's
+    made, summary = engine_answers({})
+    assert made == [] and summary == {"errors": ["Predictions: the run wrote none"], "predictions_updated": False}
+    assert goals == ["incremental refresh"]                  # the goals file is not made again from it
+    assert said == ["error"]
+
+    # a break in the calendar: nothing is owed and nothing is wrong
+    made, summary = engine_answers({"idle": ensemble_prediction_engine.IDLE_NO_FIXTURE})
+    assert made == [] and summary == {"errors": [], "predictions_updated": False}
+    assert goals == ["incremental refresh"] and said == ["error"]
+
+
 def test_a_rows_build_that_leaves_the_rows_behind_waits_before_it_is_tried_again(files, follow, monkeypatch):
     """A build that raises for a league is caught inside the builder and
     writes nothing: the rows stayed stale and every five-minute tick spent a
@@ -872,6 +949,101 @@ def test_a_rows_build_that_leaves_the_rows_behind_waits_before_it_is_tried_again
     files("frame", hours_ago=0)
     call()
     assert builds == [1, 1, 1]
+
+
+def test_a_step_left_behind_is_forgotten_once_its_file_is_brought_up_by_anybody(files, follow, monkeypatch):
+    """The state file is the retry clock AND what the health check reads. A
+    mark was cleared only by the follow's own successful try: rows a full run
+    built in the meantime left "the fixture rows are behind" on file for good."""
+    import json
+
+    call, done = follow
+    monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows", lambda leagues=None: {})
+    files("rows", hours_ago=5)
+    files("predictions", hours_ago=4)
+    files("frame", hours_ago=1)
+    call()
+    state = tmp_state(files)
+    kept = json.loads(state.read_text())
+    assert set(kept) == {"rows"} and kept["rows"]["why"] == "the frame has been rebuilt since"
+
+    # somebody else (the morning run) builds the rows and the predictions
+    files("rows", hours_ago=0.2)
+    files("predictions", hours_ago=0.1)
+    _later(monkeypatch, 5)
+    out = call()
+    assert "error" not in out and "waiting" not in out
+    assert json.loads(state.read_text()) == {}
+
+
+def test_a_break_in_the_calendar_forgets_what_was_left_behind(files, follow, monkeypatch):
+    """With no fixture inside the horizon nothing is behind: a mark of the
+    last matchweek would be a warning for the whole winter break."""
+    import json
+
+    from scripts.utils import match_timing
+
+    call, done = follow
+    monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows", lambda leagues=None: {})
+    files("rows", hours_ago=5)
+    files("predictions", hours_ago=4)
+    files("frame", hours_ago=1)
+    call()
+    assert "rows" in json.loads(tmp_state(files).read_text())
+    monkeypatch.setattr(match_timing, "fixtures_due", lambda *a, **k: 0)
+    assert call()["idle"]
+    assert json.loads(tmp_state(files).read_text()) == {}
+
+
+def tmp_state(files):
+    """The follow's state file in the `files` fixture's folder."""
+    from scripts.pipeline import run_full_pipeline as rfp
+
+    return rfp._follow_state_path()
+
+
+def test_the_health_check_names_a_served_file_a_rebuild_left_behind(files, follow, monkeypatch):
+    """The engine scores a fixture on its own row or not at all, and a run
+    that can score nothing writes no file: the last predictions.json stays on
+    disk and every check that reads it finds a healthy file. The follow's own
+    record of what it could not bring up is the one place that knows."""
+    from scripts.pipeline import health_check as hc
+    from scripts.pipeline import run_full_pipeline as rfp
+
+    monkeypatch.setattr(hc, "DATA_DIR", rfp.DATA_DIR)
+    assert hc.check_served_follow()["status"] == "OK"          # no state file yet
+
+    call, done = follow
+    monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows", lambda leagues=None: {})
+    files("rows", hours_ago=5)
+    files("predictions", hours_ago=4)
+    files("frame", hours_ago=1)
+    call()                                                     # the real writer of the state the check reads
+    said = hc.check_served_follow()
+    assert said["status"] == "WARNING" and set(said["behind"]) == {"rows"}
+    assert "the fixture rows: the frame has been rebuilt since" in said["detail"]
+
+    # ... and it is quiet again once the rows are up
+    monkeypatch.setattr(fb_mod, "build_upcoming_feature_rows",
+                        lambda leagues=None: files("rows", hours_ago=0) or {"serie_a": 10})
+    _later(monkeypatch, 31)
+    call()
+    assert hc.check_served_follow() == {"status": "OK", "behind": {},
+                                        "detail": "no rebuild has left a served file behind"}
+
+
+def test_a_follow_state_nobody_can_read_is_said_not_taken_for_nothing_behind(files, monkeypatch):
+    from scripts.pipeline import health_check as hc
+    from scripts.pipeline import run_full_pipeline as rfp
+
+    monkeypatch.setattr(hc, "DATA_DIR", rfp.DATA_DIR)
+    state = rfp._follow_state_path()
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text('{"rows": {"basis": 1.0, "tried_at"')      # cut off mid-write
+    said = hc.check_served_follow()
+    assert said["status"] == "WARNING" and "could not be read" in said["detail"]
+    state.write_text("[]")
+    assert hc.check_served_follow()["status"] == "WARNING"
 
 
 def test_the_settlement_ingest_brings_the_served_rows_up_to_the_frame_even_when_it_ingested_nothing(monkeypatch):

@@ -202,36 +202,41 @@ class _Leg:
 
 
 class _Rows:
-    df = None
+    """The fixture rows on file: one row for the fixture, or none."""
 
-    def __init__(self, source):
-        self.last_feature_source = source
+    path = Path("upcoming_features_serie_a.parquet")
 
-    def build_match_features(self, home, away, form_data, match_date=None):
-        return pd.DataFrame([{"home_elo": 1600.0, "away_elo": 1500.0}])
+    def __init__(self, on_file=True):
+        self.on_file = on_file
+        self.asked = []
+
+    def holds(self, home, away, match_date):
+        return self.on_file
+
+    def row_for(self, home, away, match_date):
+        self.asked.append((home, away, match_date))
+        return pd.DataFrame([{"home_elo": 1600.0, "away_elo": 1500.0}]) if self.on_file else None
 
 
 class _NoOverUnder:
     loaded = False
 
 
-def _engine(*, model=MODEL, xg=XG, price=PRICE, source="pipeline", weights=None):
+def _engine(*, model=MODEL, xg=XG, price=PRICE, row=True, weights=None):
     ep = _bare(weights)
     ep.league = "serie_a"
     ep.available_methods = ["xg", "ml", "player_xg"] + (["market"] if price else [])
     ep.phase4_features = []
     ep.market_odds = {"Inter vs Torino": dict(price, overround=4.0, source="test")} if price else {}
-    ep.feature_builder = _Rows(source)
+    ep.fixture_rows = _Rows(row)
     ep.xg_predictor = _Leg(None if xg is None else {**xg, "home_xg": 1.6, "away_xg": 0.9})
     ep.ml_classifier = _Leg(model)
     ep.player_xg_predictor = _Leg(
         {**LINEUP, "home_lineup_xg": 1.5, "away_lineup_xg": 1.0, "lineup_source": "confirmed"}
     )
-    ep.deep_predictor = None
     ep.ou_predictor = _NoOverUnder()
     ep.formation_db = None
     ep.market_intel = None
-    ep._inject_odds_into_features = lambda features, home, away, match_date=None: features
     return ep
 
 
@@ -239,12 +244,12 @@ FIXTURE = {"home_team": "Inter", "away_team": "Torino", "date": "2026-12-13"}
 
 
 def test_a_prediction_is_the_models_number_with_every_leg_beside_it():
-    pred = _engine().predict(FIXTURE, {})
+    pred = _engine().predict(FIXTURE)
     assert pred["probabilities"] == {"home": 0.5, "draw": 0.27, "away": 0.23}
     assert pred["betting_probabilities"] == {"home": 0.5, "draw": 0.27, "away": 0.23}
     assert pred["predicted_outcome"] == "HOME" and pred["confidence"] == pytest.approx(0.5)
     assert pred["weights_applied"] == {"ml": 1.0} and pred["methods_used"] == ["ml"]
-    assert pred["one_x_two_source"] == "model" and pred["feature_source"] == "pipeline"
+    assert pred["one_x_two_source"] == "model"
     legs = pred["component_predictions"]
     assert {"ml", "xg", "player_xg", "market"} <= set(legs) and "factor" not in legs
     # the price is beside the number, not in it
@@ -253,29 +258,54 @@ def test_a_prediction_is_the_models_number_with_every_leg_beside_it():
 
 
 def test_the_number_is_the_same_with_and_without_a_price():
-    priced = _engine().predict(FIXTURE, {})
-    unpriced = _engine(price=None).predict(FIXTURE, {})
+    priced = _engine().predict(FIXTURE)
+    unpriced = _engine(price=None).predict(FIXTURE)
     assert priced["probabilities"] == unpriced["probabilities"]
     assert "market_implied" not in unpriced and "market" not in unpriced["component_predictions"]
 
 
-def test_a_row_from_the_team_cache_says_so_and_keeps_the_models_number():
-    """The model's share was halved on such a row and handed to the typed legs."""
-    pred = _engine(source="cache").predict(FIXTURE, {})
-    assert pred["feature_source"] == "cache"
-    assert pred["weights_applied"] == {"ml": 1.0}
-    assert pred["probabilities"]["home"] == 0.5
+def test_a_fixture_is_scored_on_the_row_built_for_its_own_day():
+    ep = _engine()
+    ep.predict(FIXTURE)
+    assert ep.fixture_rows.asked == [("Inter", "Torino", "2026-12-13")]
+
+
+def test_a_fixture_with_no_row_has_no_prediction(caplog):
+    """Until 2026-12-06 such a fixture was scored on a row put together from
+    each club's last played match (8 of 126 inputs exact when it was measured)
+    and served under the model's name. The line-up leg needs no row and still
+    answers: it has no share, so it serves nothing by itself."""
+    asked = []
+    ep = _engine(row=False)
+    for leg in (ep.ml_classifier, ep.xg_predictor):
+        leg.predict = lambda *a, **k: asked.append(a) or dict(MODEL)
+    with caplog.at_level("WARNING"):
+        assert ep.predict(FIXTURE) is None
+    assert asked == []                                  # no model is run on a row made up for it
+    assert "No fixture row for Inter vs Torino" in caplog.text
+
+
+def test_no_second_row_builder_is_left_in_the_engine():
+    for name in ("FeatureBuilder", "_PipelineRow", "_inject_odds_into_features"):
+        assert not hasattr(eng, name), name
+    for name in ("feature_builder", "_inject_odds_into_features"):
+        assert not hasattr(eng.EnsemblePredictor, name), name
+    source = (ROOT / "scripts" / "prediction" / "ensemble_prediction_engine.py").read_text()
+    code = "\n".join(line.split("#")[0] for line in source.splitlines())
+    for name in ("build_match_features", "_build_team_cache", "team_features", "last_feature_source",
+                 "feature_source", "momentum_analysis"):
+        assert name not in code, name
 
 
 def test_the_stand_in_is_named_on_the_row():
-    pred = _engine(model=None).predict(FIXTURE, {})
+    pred = _engine(model=None).predict(FIXTURE)
     assert pred["one_x_two_source"] == "stand_in"
     assert pred["weights_applied"] == {"xg": 1.0}
     assert pred["probabilities"] == {"home": 0.4, "draw": 0.3, "away": 0.3}
 
 
 def test_with_neither_the_model_nor_the_stand_in_there_is_no_prediction():
-    assert _engine(model=None, xg=None).predict(FIXTURE, {}) is None
+    assert _engine(model=None, xg=None).predict(FIXTURE) is None
 
 
 def test_the_confidence_class_is_the_picks_probability_in_bands():
@@ -394,6 +424,52 @@ def test_a_run_with_no_model_writes_nothing(monkeypatch, tmp_path):
     assert written == []
 
 
+class _Alive:
+    available_methods = ["ml"]
+
+    def __init__(self, league="serie_a"):
+        pass
+
+    def initialize(self):
+        return True
+
+
+def test_a_break_in_the_calendar_is_an_empty_run_with_nothing_wrong(monkeypatch, caplog):
+    """The horizon is ten days and the winter break thirteen: every morning
+    and evening run of the break logged "No upcoming Serie A matches found!"
+    as an ERROR, and a second one for the step that wrote nothing."""
+    import logging
+
+    from scripts.utils import match_timing
+
+    written = []
+    monkeypatch.setattr(eng, "EnsemblePredictor", _Alive)
+    monkeypatch.setattr(eng, "_load_league_matches", lambda league: [])
+    monkeypatch.setattr(eng, "atomic_write_json", lambda *a, **k: written.append(a), raising=False)
+
+    monkeypatch.setattr(match_timing, "fixtures_due", lambda *a, **k: 0)
+    with caplog.at_level(logging.INFO):
+        assert eng.run_ensemble_predictions() == {"idle": eng.IDLE_NO_FIXTURE}
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert "nothing to predict" in caplog.text and written == []
+
+
+@pytest.mark.parametrize("due", [10, None])
+def test_an_empty_fixture_list_outside_a_break_is_an_error(monkeypatch, caplog, due):
+    """Ten fixtures inside the horizon and none loaded, or a calendar nobody
+    can read (None is not 0): the run has nothing to say about a break."""
+    import logging
+
+    from scripts.utils import match_timing
+
+    monkeypatch.setattr(eng, "EnsemblePredictor", _Alive)
+    monkeypatch.setattr(eng, "_load_league_matches", lambda league: [])
+    monkeypatch.setattr(match_timing, "fixtures_due", lambda *a, **k: due)
+    with caplog.at_level(logging.INFO):
+        assert eng.run_ensemble_predictions() == {}
+    assert [r.levelno for r in caplog.records if r.levelno >= logging.WARNING] == [logging.ERROR]
+
+
 # ------------------------------------------------- where a leg earns a share
 
 
@@ -452,27 +528,28 @@ def test_the_advisor_quotes_the_number_on_the_page(monkeypatch):
 # ------------------------------------------------ what the health report says
 
 
-def _predictions_on_file(monkeypatch, tmp_path, rows):
+def _predictions_on_file(monkeypatch, tmp_path, rows, no_row=None):
     from scripts.pipeline import health_check as hc
 
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
     (tmp_path / "upcoming").mkdir()
     if rows is not None:
-        (tmp_path / "upcoming" / "predictions.json").write_text(json.dumps({"predictions": rows}))
+        (tmp_path / "upcoming" / "predictions.json").write_text(
+            json.dumps({"predictions": rows, "no_row": list(no_row or [])}))
     return hc
 
 
-def _served(home, away, source="model", row="pipeline", xg=(1.5, 1.1)):
-    served = {"home_team": home, "away_team": away, "one_x_two_source": source, "feature_source": row}
+def _served(home, away, source="model", xg=(1.5, 1.1)):
+    served = {"home_team": home, "away_team": away, "one_x_two_source": source}
     if xg is not None:
         served["home_xg"], served["away_xg"] = xg
     return served
 
 
-def test_the_health_check_is_quiet_when_every_1x2_is_the_models_on_its_own_row(monkeypatch, tmp_path):
+def test_the_health_check_is_quiet_when_every_fixture_has_the_models_1x2(monkeypatch, tmp_path):
     hc = _predictions_on_file(monkeypatch, tmp_path, [_served("Inter", "Torino"), _served("Milan", "Parma")])
     verdict = hc.check_served_1x2()
-    assert verdict["status"] == "OK" and verdict["stand_in"] == [] and verdict["off_the_row"] == []
+    assert verdict["status"] == "OK" and verdict["stand_in"] == [] and verdict["no_row"] == []
 
 
 def test_the_health_check_names_a_fixture_the_stand_in_answered_for(monkeypatch, tmp_path):
@@ -482,18 +559,27 @@ def test_the_health_check_names_a_fixture_the_stand_in_answered_for(monkeypatch,
     assert "Inter vs Torino" in verdict["detail"] and "1 of 2" in verdict["detail"]
 
 
-def test_the_health_check_names_a_fixture_scored_off_its_own_row(monkeypatch, tmp_path):
-    rows = [_served("Inter", "Torino"), _served("Milan", "Parma", row="cache")]
-    verdict = _predictions_on_file(monkeypatch, tmp_path, rows).check_served_1x2()
-    assert verdict["status"] == "WARNING" and verdict["off_the_row"] == ["Milan vs Parma"]
-    assert verdict["stand_in"] == []
+def test_the_health_check_names_a_fixture_the_run_had_no_row_for(monkeypatch, tmp_path):
+    """Such a fixture has no prediction: it is in no row of the file, only in
+    the header the run wrote. Without the check it is simply not on a page."""
+    rows = [_served("Inter", "Torino")]
+    verdict = _predictions_on_file(monkeypatch, tmp_path, rows, no_row=["Milan vs Parma"]).check_served_1x2()
+    assert verdict["status"] == "WARNING" and verdict["no_row"] == ["Milan vs Parma"]
+    assert verdict["stand_in"] == [] and "Milan vs Parma" in verdict["detail"]
+
+
+def test_a_file_written_before_the_header_named_them_reads_as_none_missing(monkeypatch, tmp_path):
+    hc = _predictions_on_file(monkeypatch, tmp_path, None)
+    (tmp_path / "upcoming" / "predictions.json").write_text(json.dumps({"predictions": [_served("Inter", "Torino")]}))
+    verdict = hc.check_served_1x2()
+    assert verdict["status"] == "OK" and verdict["no_row"] == []
 
 
 def test_a_prediction_that_does_not_say_what_served_it_is_not_taken_for_the_models(monkeypatch, tmp_path):
     rows = [{"home_team": "Inter", "away_team": "Torino"}]
     verdict = _predictions_on_file(monkeypatch, tmp_path, rows).check_served_1x2()
     assert verdict["status"] == "WARNING"
-    assert verdict["stand_in"] == ["Inter vs Torino"] and verdict["off_the_row"] == ["Inter vs Torino"]
+    assert verdict["stand_in"] == ["Inter vs Torino"] and verdict["no_row"] == []
 
 
 def test_the_health_check_names_a_fixture_the_xg_models_gave_nothing_for(monkeypatch, tmp_path):
@@ -503,7 +589,7 @@ def test_the_health_check_names_a_fixture_the_xg_models_gave_nothing_for(monkeyp
     rows = [_served("Inter", "Torino"), _served("Milan", "Parma", xg=None), _served("Roma", "Lecce", xg=(1.4, None))]
     verdict = _predictions_on_file(monkeypatch, tmp_path, rows).check_served_1x2()
     assert verdict["status"] == "WARNING" and verdict["no_xg"] == ["Milan vs Parma", "Roma vs Lecce"]
-    assert verdict["stand_in"] == [] and verdict["off_the_row"] == []
+    assert verdict["stand_in"] == [] and verdict["no_row"] == []
     assert "2 of 3" in verdict["detail"] and "Milan vs Parma" in verdict["detail"]
 
 

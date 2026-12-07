@@ -280,11 +280,12 @@ Telegram rendered. Bot commands: `/today /picks /record /bets /bankroll /live
   against what is on disk. A row that exists with NaN stats is "present" to that diff.
   `heal_from_espn` refills NaN cells from ESPN and stamps `source="espn"` /
   `data_source="espn"`; such rows are stand-ins, replaced when Sofascore answers.
-- **Serving skew**: `ensemble_prediction_engine.FeatureBuilder` used to build upcoming rows
-  from a per-team cache (one match stale, wrong opponent). Now `build_upcoming_features`
-  runs fixtures through the pipeline daily into `data/features/upcoming_features_{league}.
-  parquet` and `_load_prebuilt` serves that row; any fallback to the cache is stamped
-  `last_feature_source` and named by `health_check.check_served_1x2`. The parity
+- **Serving skew**: the engine used to put every upcoming row together from each club's
+  last played match (one match stale, wrong opponent). Now `build_upcoming_features` runs
+  the fixtures through the pipeline into `data/features/upcoming_features_{league}.parquet`
+  and the engine reads that row and nothing else (`FixtureRows`, 2026-12-06): a fixture
+  with no row has no prediction, is named in `predictions.json` (`no_row`) and by
+  `health_check.check_served_1x2`, and makes the rows stale so that it is built. The parity
   test is the exact-match rate per feature between the served row and the training row
   for the same match, after the match is played. A set of standings-derived training
   features still carry same-matchweek values.

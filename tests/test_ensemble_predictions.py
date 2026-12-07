@@ -7,8 +7,11 @@ Validates that:
 3. ML classifier integrates properly
 4. Ensemble combines predictions correctly
 
-These run the real engine over the models and the feature frame on disk; a
-checkout with neither skips them.
+These run the real engine over the models and the fixture rows on disk; a
+checkout with neither skips them. A fixture is scored on the row the feature
+build made for it and on nothing else, so every match used here is one of the
+rows on file (``_fixtures_on_file``): until 2026-12-06 the tests named a match
+by hand and the engine put a row together for it from each club's last one.
 """
 
 import sys
@@ -18,8 +21,6 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
-
-import numpy as np
 
 from config.settings import DATA_DIR
 
@@ -46,6 +47,23 @@ class Results:
 
 
 results = Results()
+
+
+def _fixtures_on_file() -> list[dict]:
+    """The fixtures the feature build has a row for, as the engine is handed them."""
+    import pandas as pd
+
+    path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+    if not path.exists():
+        pytest.skip("no fixture rows on file")
+    rows = pd.read_parquet(path, columns=["home_team", "away_team", "match_date"])
+    if rows.empty:
+        pytest.skip("the fixture rows file holds no fixture (a break in the calendar)")
+    days = pd.to_datetime(rows["match_date"]).dt.strftime("%Y-%m-%d")
+    return [
+        {"home_team": str(home), "away_team": str(away), "date": str(day)}
+        for home, away, day in zip(rows["home_team"], rows["away_team"], days)
+    ]
 
 
 def test_xg_predictor_loads():
@@ -104,42 +122,17 @@ def test_ml_classifier_loads():
         results.add_fail("ML classifier import", str(e)[:80])
 
 
-def test_feature_builder():
-    """Test feature builder creates valid features."""
-    print("\n=== Testing Feature Builder ===")
+def test_the_fixture_rows_load_and_hold_a_row_for_every_fixture_on_file():
+    from scripts.prediction.ensemble_prediction_engine import FixtureRows
 
-    try:
-        from scripts.prediction.ensemble_prediction_engine import FeatureBuilder
-
-        builder = FeatureBuilder()
-        loaded = builder.load_historical()
-
-        if loaded:
-            results.add_pass("Historical data loaded",
-                           f"{len(builder.df)} matches, {len(builder.team_features)} team caches")
-
-            # Test building features for a match
-            features = builder.build_match_features("Inter", "Milan")
-
-            if features is not None and len(features) > 0:
-                results.add_pass("Features built for Inter vs Milan",
-                               f"{len(features.columns)} features")
-
-                # Check key features exist
-                if "elo_diff" in features.columns:
-                    results.add_pass("elo_diff feature exists", f"Value: {features['elo_diff'].iloc[0]:.1f}")
-                else:
-                    results.add_fail("elo_diff feature", "Missing")
-
-                if "home_elo" in features.columns:
-                    results.add_pass("home_elo feature exists", f"Value: {features['home_elo'].iloc[0]:.1f}")
-            else:
-                results.add_fail("Feature building", "No features returned")
-        else:
-            results.add_fail("Historical data load", "Failed to load features.parquet")
-
-    except Exception as e:
-        results.add_fail("Feature builder test", str(e)[:80])
+    fixtures = _fixtures_on_file()
+    rows = FixtureRows()
+    assert rows.load()
+    for fixture in fixtures:
+        row = rows.row_for(fixture["home_team"], fixture["away_team"], fixture["date"])
+        assert row is not None and len(row) == 1, fixture
+        assert len(row.columns) > 500 and {"home_elo", "away_elo"} <= set(row.columns)
+        assert 1000 < row["home_elo"].iloc[0] < 2200
 
 
 def test_ensemble_predictor():
@@ -164,12 +157,8 @@ def test_ensemble_predictor():
                 results.add_fail("Ensemble weights", f"Sum: {total_weight}")
 
             # Test prediction
-            test_match = {
-                "home_team": "Roma",
-                "away_team": "Cagliari",
-                "date": "2026-02-09",
-            }
-            pred = ensemble.predict(test_match, {}, include_components=True)
+            test_match = _fixtures_on_file()[0]
+            pred = ensemble.predict(test_match, include_components=True)
 
             if pred:
                 results.add_pass("Ensemble prediction generated")
@@ -205,57 +194,27 @@ def test_ensemble_predictor():
 
 
 def test_xg_predictions_realistic():
-    """Test that xG predictions are in realistic ranges."""
-    print("\n=== Testing xG Prediction Realism ===")
+    """The regressors' two numbers on every fixture row on file are goals a
+    Serie A side can expect, and not the same number for every match."""
+    from scripts.prediction.ensemble_prediction_engine import FixtureRows, XGPredictor
 
-    try:
-        from scripts.prediction.ensemble_prediction_engine import XGPredictor, FeatureBuilder
+    fixtures = _fixtures_on_file()
+    predictor = XGPredictor()
+    if not predictor.load_models():
+        pytest.skip("no xG models on disk")
+    rows = FixtureRows()
+    assert rows.load()
 
-        predictor = XGPredictor()
-        builder = FeatureBuilder()
-
-        if not predictor.load_models():
-            results.add_fail("xG models not available", "Skip realism test")
-            return
-
-        if not builder.load_historical():
-            results.add_fail("Historical data not available", "Skip realism test")
-            return
-
-        # Test with strong vs weak team
-        features = builder.build_match_features("Inter", "Lecce")
-        if features is None:
-            results.add_fail("Feature building failed", "Inter vs Lecce")
-            return
-
-        result = predictor.predict(features)
-
-        if result:
-            home_xg = result["home_xg"]
-            away_xg = result["away_xg"]
-
-            # xG should be between 0.5 and 4.0 typically
-            if 0.5 <= home_xg <= 4.0:
-                results.add_pass(f"Home xG in range: {home_xg:.2f}")
-            else:
-                results.add_fail("Home xG out of range", f"xG={home_xg}")
-
-            if 0.5 <= away_xg <= 4.0:
-                results.add_pass(f"Away xG in range: {away_xg:.2f}")
-            else:
-                results.add_fail("Away xG out of range", f"xG={away_xg}")
-
-            # Strong home team should have higher xG
-            if home_xg > away_xg:
-                results.add_pass("Strong team has higher xG",
-                               f"Inter {home_xg:.2f} vs Lecce {away_xg:.2f}")
-            else:
-                results.add_fail("xG logic", f"Inter should > Lecce ({home_xg:.2f} vs {away_xg:.2f})")
-        else:
-            results.add_fail("xG prediction failed", "No result returned")
-
-    except Exception as e:
-        results.add_fail("xG realism test", str(e)[:80])
+    numbers = []
+    for fixture in fixtures:
+        result = predictor.predict(rows.row_for(fixture["home_team"], fixture["away_team"], fixture["date"]))
+        assert result, fixture
+        for side in ("home_xg", "away_xg"):
+            assert 0.2 <= result[side] <= 4.0, (fixture, side, result[side])
+        assert abs(result["prob_H"] + result["prob_D"] + result["prob_A"] - 1.0) < 0.001
+        numbers.append((round(result["home_xg"], 3), round(result["away_xg"], 3)))
+    if len(fixtures) >= 4:
+        assert len(set(numbers)) > 1, "every fixture got the same expected goals"
 
 
 def test_the_served_1x2_is_the_models_component():
@@ -273,8 +232,9 @@ def test_the_served_1x2_is_the_models_component():
     assert "ml" in ensemble.available_methods, "the 1X2 model is on disk and did not load"
 
     scored = 0
-    for home, away in (("Roma", "Cagliari"), ("Inter", "Lecce"), ("Juventus", "Lazio")):
-        pred = ensemble.predict({"home_team": home, "away_team": away}, {}, include_components=True)
+    for fixture in _fixtures_on_file()[:3]:
+        home, away = fixture["home_team"], fixture["away_team"]
+        pred = ensemble.predict(fixture, include_components=True)
         assert pred is not None, f"{home} v {away}: no prediction"
         model = pred["component_predictions"]["ml"]
         assert pred["weights_applied"] == {"ml": 1.0} and pred["one_x_two_source"] == "model"
@@ -282,4 +242,4 @@ def test_the_served_1x2_is_the_models_component():
             assert pred["probabilities"][side] == pytest.approx(model[key], abs=0.0006)
             assert pred["betting_probabilities"][side] == pytest.approx(model[key], abs=0.0001)
         scored += 1
-    assert scored == 3
+    assert scored >= 1

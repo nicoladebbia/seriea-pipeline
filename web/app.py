@@ -3212,7 +3212,6 @@ def api_dashboard():
             # Form & momentum
             "home_form": pred.get("home_form", {}),
             "away_form": pred.get("away_form", {}),
-            "momentum_analysis": pred.get("momentum_analysis", {}),
 
             # Key factors
             "home_factors": pred.get("home_factors", []),

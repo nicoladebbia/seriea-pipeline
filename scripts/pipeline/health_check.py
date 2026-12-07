@@ -1972,8 +1972,9 @@ def check_served_vs_trained(models: Dict[str, Path] | None = None, feature_names
 def _measure_engine_row_parity() -> Dict:
     """Every served fixture through the real predictors, next to the trainers' own rows.
 
-    Engine side: ``FeatureBuilder.build_match_features`` and each predictor's
-    ``_prepare_features`` (the matrix its model is actually fed). Trainer side:
+    Engine side: ``FixtureRows.row_for`` (the row ``EnsemblePredictor.predict``
+    hands every model) and each predictor's ``_prepare_features`` (the matrix
+    its model is actually fed). Trainer side:
     the pipeline rows appended to the training frame and run through the
     function that built each model's training matrix. Writes nothing.
     """
@@ -1983,7 +1984,6 @@ def _measure_engine_row_parity() -> Dict:
     from features.build import get_ml_feature_columns
     from ml import data as mld
     from scripts.prediction import ensemble_prediction_engine as eng
-    from scripts.utils.json_utils import load_json_safe
 
     served = pd.read_parquet(DATA_DIR / "features" / "upcoming_features_serie_a.parquet")
     n = len(served)
@@ -1992,16 +1992,14 @@ def _measure_engine_row_parity() -> Dict:
     frame = pd.read_parquet(DATA_DIR / "features" / "features_serie_a.parquet")
     both = pd.concat([frame, served.drop(columns=["built_at"], errors="ignore")], ignore_index=True)
 
-    builder = eng.FeatureBuilder(league="serie_a")
-    if not builder.load_historical():
-        raise RuntimeError("the engine could not load the feature frame")
-    form = load_json_safe(DATA_DIR / "upcoming" / "current_form.json") or None
+    on_file = eng.FixtureRows(league="serie_a")
+    if not on_file.load():
+        raise RuntimeError("the engine could not read the fixture rows")
     rows = []
     for fixture in served.itertuples():
-        row = builder.build_match_features(fixture.home_team, fixture.away_team, form_data=form,
-                                           match_date=fixture.match_date)
-        if row is None or builder.last_feature_source != "pipeline":
-            raise RuntimeError(f"{fixture.home_team} v {fixture.away_team} was not served from its pipeline row")
+        row = on_file.row_for(fixture.home_team, fixture.away_team, fixture.match_date)
+        if row is None:
+            raise RuntimeError(f"the engine finds no row for {fixture.home_team} v {fixture.away_team}")
         rows.append(row)
 
     fed: Dict[str, Tuple[list, list]] = {}       # model -> (its inputs, the matrix it is fed per fixture)
@@ -2051,11 +2049,14 @@ def check_engine_row_parity(measure=None) -> Dict:
     found by hand on 2026-12-04 lived there: the engine putting its own Elo,
     head-to-head and form over the pipeline's; a blank served as the frame's
     median, as 0.0 or as 30,000 where the trainer had written something else.
+    The code that did the first is deleted (2026-12-06: the engine reads the
+    row and adds nothing to it); how a blank is filled is still each
+    predictor's, and is what this measures.
 
     The measurement runs every fixture through the real predictors (about half
     a minute), so it is taken once per build: its result is kept in
     data/monitoring/engine_row_parity.json under the signature of the served
-    file, the frame, the form file, the models and the code, and re-taken when
+    file, the frame, the models and the code, and re-taken when
     any of them changes. A measurement that fails is a WARNING and is not kept.
     """
     import hashlib
@@ -2068,7 +2069,7 @@ def check_engine_row_parity(measure=None) -> Dict:
     if not served.exists() or not frame.exists():
         return {"status": "OK", "detail": "no fixture rows built yet", "models": {}, "fixtures": 0}
     root = Path(__file__).resolve().parents[2]
-    watched = [served, frame, DATA_DIR / "upcoming" / "current_form.json", *_active_models().values(),
+    watched = [served, frame, *_active_models().values(),
                root / "scripts" / "prediction" / "ensemble_prediction_engine.py", root / "ml" / "data.py"]
     stamps = [f"{path}:{path.stat().st_mtime_ns}:{path.stat().st_size}" if path.exists() else f"{path}:absent"
               for path in watched]
@@ -2091,7 +2092,7 @@ def check_engine_row_parity(measure=None) -> Dict:
                  f"{' ...' if len(cols) > 4 else ''})" for name, cols in differ.items()]
         return {"status": "WARNING", "models": differ, "fixtures": n,
                 "detail": f"models fed something other than their trainer's row, on {n} served fixtures — "
-                          + "; ".join(parts) + " — the engine replaced a pipeline value or filled a blank its own way"}
+                          + "; ".join(parts) + " — a predictor filled a blank otherwise than its trainer does"}
     return {"status": "OK", "models": {}, "fixtures": n,
             "detail": f"{len(state.get('models') or {})} model(s) are fed their trainers' rows on {n} served fixtures"}
 
@@ -2474,35 +2475,35 @@ def check_managers_on_file() -> Dict:
 
 
 def check_served_1x2() -> Dict:
-    """Is every 1X2 on file the gated model's, on the row the feature build
-    made for its fixture?
+    """Is every 1X2 on file the gated model's, and does every fixture the
+    run was given have one?
 
-    The served 1X2 is the 1X2 model alone, and two other things can stand
-    behind a number that looks the same on the page. With no model on file, or
-    one that could not be loaded, the xG models' Poisson stands in
-    (``one_x_two_source`` "stand_in"). And a fixture with no served row is
-    scored on a row put together from each club's last played match
-    (``feature_source`` "cache"), which no model was trained on;
-    check_engine_row_parity cannot name it, it walks the served rows. The
-    engine writes both on the prediction, and until 2026-12-05 nothing read
-    either: a model file that failed to load meant sixteen stand-in numbers
-    under a header that said "gated model".
+    The served 1X2 is the 1X2 model alone. With no model on file, or one that
+    could not be loaded, the xG models' Poisson stands in
+    (``one_x_two_source`` "stand_in"): until 2026-12-05 nothing read that, and
+    a model file that failed to load meant sixteen stand-in numbers under a
+    header that said "gated model". And a fixture the feature build made no
+    row for has no prediction at all: the run lists it under ``no_row`` in
+    the file's header (until 2026-12-06 it was scored on a row put together
+    from each club's last played match, which no model was trained on).
+    check_engine_row_parity cannot name such a fixture, it walks the rows.
     """
     path = DATA_DIR / "upcoming" / "predictions.json"
     if not path.exists():
-        return {"status": "OK", "detail": "no predictions on file", "stand_in": [], "off_the_row": [], "no_xg": []}
+        return {"status": "OK", "detail": "no predictions on file", "stand_in": [], "no_row": [], "no_xg": []}
     try:
-        rows = json.loads(path.read_text()).get("predictions") or []
-    except (OSError, ValueError, AttributeError) as e:
+        on_file = json.loads(path.read_text())
+        rows = on_file.get("predictions") or []
+        no_row = sorted(str(name) for name in (on_file.get("no_row") or []))
+    except (OSError, ValueError, AttributeError, TypeError) as e:
         return {"status": "WARNING", "detail": f"predictions.json could not be read: {type(e).__name__}: {e}",
-                "stand_in": [], "off_the_row": [], "no_xg": []}
+                "stand_in": [], "no_row": [], "no_xg": []}
 
     def _name(row: dict) -> str:
         return f"{row.get('home_team')} vs {row.get('away_team')}"
 
     rows = [r for r in rows if isinstance(r, dict)]
     stand_in = sorted(_name(r) for r in rows if r.get("one_x_two_source") != "model")
-    off_the_row = sorted(_name(r) for r in rows if r.get("feature_source") != "pipeline")
     # The xG models' two numbers: the goal row's split, the goal-timing rows and
     # the score-range markets are made from them, and a row without them shows
     # none of those (a typed stand-in filled the fields until 2026-12-06).
@@ -2512,19 +2513,59 @@ def check_served_1x2() -> Dict:
         problems.append(f"{len(stand_in)} of {len(rows)} 1X2 on file are not the gated model's "
                         f"({', '.join(stand_in[:4])}{' ...' if len(stand_in) > 4 else ''}): the model is not on file "
                         "or could not be loaded, and the xG models' Poisson stands in")
-    if off_the_row:
-        problems.append(f"{len(off_the_row)} of {len(rows)} fixtures were scored on a row made from each club's last "
-                        f"match, not the fixture's own ({', '.join(off_the_row[:4])}"
-                        f"{' ...' if len(off_the_row) > 4 else ''}): the served rows do not hold them")
+    if no_row:
+        problems.append(f"{len(no_row)} fixture(s) have no prediction ({', '.join(no_row[:4])}"
+                        f"{' ...' if len(no_row) > 4 else ''}): the feature build made no row for them "
+                        "(upcoming_features_serie_a.parquet), and a fixture is scored on its own row or not at all")
     if no_xg:
         problems.append(f"{len(no_xg)} of {len(rows)} fixtures have no expected goals from the xG models "
                         f"({', '.join(no_xg[:4])}{' ...' if len(no_xg) > 4 else ''}): the regressors are not on file "
                         "or could not be run, and nothing stands in for them")
     if problems:
-        return {"status": "WARNING", "detail": "; ".join(problems), "stand_in": stand_in, "off_the_row": off_the_row,
+        return {"status": "WARNING", "detail": "; ".join(problems), "stand_in": stand_in, "no_row": no_row,
                 "no_xg": no_xg}
-    return {"status": "OK", "stand_in": [], "off_the_row": [], "no_xg": [],
-            "detail": f"all {len(rows)} 1X2 on file are the gated model's, each on its fixture's own row"}
+    return {"status": "OK", "stand_in": [], "no_row": [], "no_xg": [],
+            "detail": f"all {len(rows)} 1X2 on file are the gated model's, and every fixture of the run has one"}
+
+
+def check_served_follow() -> Dict:
+    """Did the last try to bring a served file up to its sources leave it behind?
+
+    ``run_full_pipeline.predictions_follow_the_frame`` (with the settlement
+    job, every five minutes) builds the training frame again for its code, the
+    fixture rows for the frame and the calendar, and the predictions for the
+    rows and the models. A step that leaves its file behind (the build raised,
+    or wrote nothing) is kept in data/pipeline/served_follow_state.json until
+    the file is brought up, and tried again after FOLLOW_RETRY_MIN.
+
+    Until 2026-12-06 that file was the retry clock's alone, and the failure a
+    log line. With an engine that scores a fixture on its own row or not at
+    all, it is the one place that says "the rows cannot be built": the run
+    that can score no fixture writes no predictions.json, the last one stays
+    on disk, and every check that reads it finds a healthy file.
+    """
+    path = DATA_DIR / "pipeline" / "served_follow_state.json"
+    if not path.exists():
+        return {"status": "OK", "detail": "no rebuild has left a served file behind", "behind": {}}
+    try:
+        state = json.loads(path.read_text())
+        if not isinstance(state, dict):
+            raise ValueError(f"holds a {type(state).__name__}, not the steps left behind")
+    except (OSError, ValueError) as e:
+        return {"status": "WARNING", "behind": {},
+                "detail": f"served_follow_state.json could not be read: {type(e).__name__}: {e}"}
+    names = {"frame": "the training frame", "rows": "the fixture rows", "predictions": "the predictions"}
+    behind = {step: entry for step, entry in state.items() if step in names and isinstance(entry, dict)}
+    if not behind:
+        return {"status": "OK", "detail": "no rebuild has left a served file behind", "behind": {}}
+    parts = []
+    for step, entry in behind.items():
+        tried = str(entry.get("tried_at") or "")[:16].replace("T", " ")
+        parts.append(f"{names[step]}: {entry.get('why') or 'no reason kept'}"
+                     f" (last tried {tried + ' UTC' if tried else 'at a time not kept'})")
+    return {"status": "WARNING", "behind": behind,
+            "detail": "the last rebuild left a served file behind its sources, and it is tried again every "
+                      "half hour — " + "; ".join(parts)}
 
 
 def check_goal_timing_gate() -> Dict:
@@ -2797,6 +2838,7 @@ def run_health_check() -> Dict:
         "club_calendars": check_club_calendars(),
         "predictions_graded": check_predictions_graded(),
         "served_1x2": check_served_1x2(),
+        "served_follow": check_served_follow(),
         "goal_timing_gate": check_goal_timing_gate(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
@@ -2944,6 +2986,10 @@ def run_health_check() -> Dict:
     served_1x2 = result.get("served_1x2", {})
     if served_1x2.get("status") == "WARNING":
         issues.append(("WARNING", f"Served 1X2: {served_1x2.get('detail')}"))
+
+    served_follow = result.get("served_follow", {})
+    if served_follow.get("status") == "WARNING":
+        issues.append(("WARNING", f"Served files: {served_follow.get('detail')}"))
 
     timing_gate = result.get("goal_timing_gate", {})
     if timing_gate.get("status") == "WARNING":

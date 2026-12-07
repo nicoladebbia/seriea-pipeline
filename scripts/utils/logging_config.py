@@ -65,9 +65,24 @@ class ColoredFormatter(logging.Formatter):
     RESET = "\033[0m"
 
     def format(self, record):
-        color = self.COLORS.get(record.levelname, self.RESET)
-        record.levelname = f"{color}{record.levelname}{self.RESET}"
-        return super().format(record)
+        # The colour is this handler's line, not the record's: the record is
+        # handed on to every other handler. Written onto it, the level reached
+        # logs/pipeline.log and logs/errors.log as "[\x1b[31mERROR\x1b[0m]",
+        # and a search of either file for "[ERROR]" found nothing.
+        plain = record.levelname
+        color = self.COLORS.get(plain, self.RESET)
+        record.levelname = f"{color}{plain}{self.RESET}"
+        try:
+            return super().format(record)
+        finally:
+            record.levelname = plain
+
+
+def _stdout_is_a_terminal() -> bool:
+    try:
+        return bool(sys.stdout.isatty())
+    except (AttributeError, ValueError):   # replaced or closed stdout
+        return False
 
 
 class JSONFormatter(logging.Formatter):
@@ -128,7 +143,9 @@ def setup_logging(
     if console_output:
         console_handler = logging.StreamHandler(sys.stdout)
         console_handler.setLevel(logging.INFO)
-        console_formatter = ColoredFormatter(
+        # Colour for a person at a terminal. Under launchd stdout is a file
+        # (logs/launchd-*.log): escape codes there are noise in every line.
+        console_formatter = (ColoredFormatter if _stdout_is_a_terminal() else logging.Formatter)(
             "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S"
         )

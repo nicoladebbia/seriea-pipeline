@@ -137,9 +137,10 @@ def step(num: float, name: str):
 
 def _refresh_upcoming_feature_rows(summary: Dict, leagues: list = None,
                                    max_age_hours: float = 24.0) -> None:
-    """Run the real feature pipeline over the upcoming fixtures so the ML
-    classifiers serve pipeline-built rows instead of the engine's team-cache
-    approximation (P1, 2026-08-31 — 8/126 features reproduced exactly).
+    """Run the real feature pipeline over the upcoming fixtures: the rows the
+    engine scores them on. It builds none of its own, so a fixture with no
+    row here has no prediction (2026-12-06; the approximation from each
+    club's last match that used to stand in reproduced 8/126 inputs exactly).
 
     Rebuilds when the frame is newer than the rows, whoever rebuilt it, or the
     rows are older than `max_age_hours` (features.build.upcoming_rows_stale).
@@ -222,6 +223,45 @@ def _goal_predictions_follow(context: str) -> int:
         return 0
 
 
+def _predict_again(summary: Dict, context: str) -> list:
+    """Run the engine over the fixtures on file and hand back what it wrote.
+
+    A run is a refresh (``predictions_updated``, and the goals file made again
+    from it: the O/U gate prices that one) only when it wrote predictions. The
+    engine writes no file when it has nothing to serve (no model loaded, no
+    fixture with a row): the predictions on disk are then the run before's,
+    and counting the run as a refresh re-stamped their goals file as new. That
+    is an error of the run (``summary["errors"]``), except in a break of the
+    calendar, where no prediction is owed (the engine's ``idle``).
+    """
+    from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
+
+    result = run_ensemble_predictions() or {}
+    predictions = list(result.get("predictions") or [])
+    if predictions:
+        summary["predictions_updated"] = True
+        _goal_predictions_follow(context)
+    elif _an_empty_run_is_wrong(result, context):
+        summary.setdefault("errors", []).append("Predictions: the run wrote none")
+    return predictions
+
+
+def _an_empty_run_is_wrong(result: Dict, context: str) -> bool:
+    """Say what an engine run that handed back no prediction means.
+
+    In a break of the calendar (the engine's ``idle``: no fixture inside the
+    serving horizon) nothing is owed and nothing is wrong: an info line, False.
+    Anything else is an error: no model that can serve a 1X2 is loaded, or no
+    fixture the engine could score, and the files on disk are the run before's.
+    """
+    if result.get("idle"):
+        log.info("%s: %s, nothing to predict", context, result["idle"])
+        return False
+    log.error("%s: the prediction run wrote nothing (no model that can serve a 1X2 is loaded, or no "
+              "fixture it could score); the predictions and the goals file on disk are from before it", context)
+    return True
+
+
 # A rebuild that left its file behind (it raised, or wrote nothing) is tried
 # again after this long, not at every tick of the five-minute job that asks.
 FOLLOW_RETRY_MIN = 30
@@ -293,7 +333,15 @@ def predictions_follow_the_frame(leagues: list = None) -> Dict:
     out: Dict = {"upcoming_features_built": {}, "predictions": 0, "goal_predictions": 0}
     _frame_follows_its_code(out)
     why = upcoming_rows_stale()
-    if not why and not _predictions_behind():
+    behind_now = _predictions_behind()
+    # A try that left its file behind is kept (served_follow_state.json) for
+    # the retry clock and for health_check.check_served_follow. It is of a
+    # step that is behind NOW: somebody else may have built the file since.
+    if not why:
+        _follow_mark("rows", None)
+    if not behind_now:
+        _follow_mark("predictions", None)
+    if not why and not behind_now:
         return out
     if fixtures_due() == 0:
         # A break in the calendar longer than the horizon (20 December to 2
@@ -302,6 +350,8 @@ def predictions_follow_the_frame(leagues: list = None) -> Dict:
         # calendar that cannot be read (None) is not a break: carry on, and
         # let the build say what it could not do.
         out["idle"] = "no fixture inside the serving horizon"
+        _follow_mark("rows", None)
+        _follow_mark("predictions", None)
         return out
     if why:
         basis = _newest(upcoming_rows_sources())
@@ -364,6 +414,7 @@ def _frame_follows_its_code(out: Dict) -> None:
 
     why = behind()
     if not why:
+        _follow_mark("frame", None)   # built since, by this job or another
         return
     from features.build import build_features, feature_code_on_disk
 
@@ -812,8 +863,8 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             print(f"  Feature rebuild warning: {e}")
             log.warning(f"Incremental feature rebuild: {e}")
 
-    # Pipeline-built rows for the upcoming fixtures (read by the ensemble's
-    # FeatureBuilder; falls back to its team cache when absent/stale).
+    # Pipeline-built rows for the upcoming fixtures: the rows the engine scores
+    # them on (a fixture with no row has no prediction).
     _refresh_upcoming_feature_rows(summary, leagues)
 
     # ── Step 5: Predict new fixtures (or refresh stale predictions) ──
@@ -840,14 +891,8 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
                     print(f"  Odds refreshed & predictions >3h old — regenerating with fresh odds")
 
                 # Run ensemble predictions (runs for ALL matches but we track which are new)
-                from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
-                result = run_ensemble_predictions()
-                predictions = result.get("predictions", [])
+                predictions = _predict_again(summary, "incremental refresh")
                 print(f"  Generated {len(predictions)} predictions")
-                summary["predictions_updated"] = True
-                # ... and the goals file with them: the O/U gate prices that
-                # one, and it used to wait for the next full run.
-                _goal_predictions_follow("incremental refresh")
 
                 # Track new predictions in summary
                 new_match_keys = set(new_fixtures.keys()) if new_fixtures else set()
@@ -1862,8 +1907,8 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             pass
 
     # Step 10d: pipeline-built feature rows for the upcoming Serie A fixtures —
-    # read by the engine's FeatureBuilder in Step 11 (when absent the row is put
-    # together from the team cache and the prediction says so: feature_source).
+    # the rows the engine scores them on in Step 11 (a fixture with no row has
+    # no prediction, and predictions.json names it: no_row).
     # Serie A only.
     if not snapshot_only:
         _refresh_upcoming_feature_rows({}, ["serie_a"])
@@ -1881,7 +1926,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         print(f"  Generated {len(predictions)} predictions")
         print(f"  Methods: {', '.join(methods)}")
         if not predictions:
-            log.error("Prediction step wrote nothing: no model that can serve a 1X2 is loaded, or no fixtures")
+            _an_empty_run_is_wrong(result, "Prediction step")
     except Exception as e:
         # Nothing stands in for the models: until 2026-12-05 a table of typed
         # "factor lifts" was served under the same file name when this failed.
