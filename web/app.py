@@ -266,6 +266,9 @@ from web.advisor import advisor_bp
 
 app.register_blueprint(advisor_bp)
 app.register_blueprint(__import__("web.system_page", fromlist=["bp"]).bp)  # /api/system/overview
+from web.fanta_page import fanta_bp  # noqa: E402
+
+app.register_blueprint(fanta_bp)
 
 # What a page and the advisor both say about the match record (the advisor
 # cannot import this module, so the builders live in one both can).
@@ -1802,7 +1805,6 @@ def api_fantacalcio_svincolati():
 
 
 @app.route("/fantacalcio")
-@app.route("/fanta")
 @app.route("/asta")
 def fantacalcio_page():
     """Season hub: squad, weekly formation, per-player detail, league rosters.

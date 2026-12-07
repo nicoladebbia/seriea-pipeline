@@ -1,0 +1,989 @@
+{% extends "shell.html" %}
+{#- Fanta: "Who do I play this round?" The owner's fantasy team (Whisky Palermo).
+    Data: the ten /api/fantacalcio/* routes as they are, plus /api/fanta/art
+    (crests and the roster-risk headlines, web/fanta_page.py).
+    Never format with prettier: it breaks the Jinja. -#}
+{% block title %}Fanta · SerieAI{% endblock %}
+{% block head %}
+<style>
+/* START HERE: who to field, and until when */
+.f-head { padding: 48px 0 32px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 40px; align-items: end; }
+.f-kicker { font-size: 13px; color: var(--mist); font-weight: 600; }
+.f-kicker b { color: var(--flood-2); font-weight: 700; }
+.f-head h1 { font-family: var(--display); font-weight: 900; font-size: var(--fs-h1); line-height: .92; margin-top: 10px; text-wrap: balance; max-width: 14ch; }
+.f-lede { margin-top: 16px; font-size: var(--fs-lead); line-height: 1.5; color: var(--flood-2); max-width: 58ch; text-wrap: pretty; }
+.f-lede b { color: var(--flood); font-weight: 600; }
+.f-clock { min-width: 300px; padding: 22px 26px 20px; border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); }
+.f-clock .lab { font-size: 13px; color: var(--mist); }
+.f-clock .big { font-family: var(--display); font-weight: 900; font-size: 68px; line-height: .95; margin-top: 6px; letter-spacing: .005em; }
+.f-clock .big.quiet { font-size: 40px; color: var(--flood-2); }
+.f-clock .at { font-size: 13px; color: var(--flood-2); margin-top: 8px; }
+.f-clock .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.f-head[data-compact] { padding: 28px 0 24px; align-items: center; }
+.f-head[data-compact] h1 { font-size: var(--fs-h2); margin-top: 6px; max-width: none; }
+.f-head[data-compact] .f-lede, .f-head[data-compact] .f-clock .at, .f-head[data-compact] .f-clock .chips { display: none; }
+.f-head[data-compact] .f-clock { display: flex; align-items: baseline; gap: 12px; padding: 12px 18px; min-width: 0; }
+.f-head[data-compact] .f-clock .big { font-size: 30px; margin-top: 0; }
+.f-tag { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: var(--r-pill); font-size: 12px; font-weight: 700; border: 1px solid var(--chalk-2); color: var(--flood-2); white-space: nowrap; }
+.f-tag[data-k="draft"] { border: 1px dashed var(--sodium); color: var(--sodium); }
+.f-tag[data-k="pinned"] { border-color: var(--flood-2); color: var(--flood); }
+.f-tag[data-k="locked"] { color: var(--mist); }
+.f-tag[data-k="warn"] { border-color: rgba(224, 122, 106, .55); color: var(--edge-neg); }
+
+/* tabs: a quiet segmented control, addressable by #round / #market / #league */
+.f-tabbar { display: flex; align-items: center; gap: 16px; margin-bottom: 28px; }
+.f-tabs { display: inline-flex; padding: 4px; gap: 2px; border-radius: var(--r-pill); background: var(--turf); border: 1px solid var(--chalk); }
+.f-tabs button { white-space: nowrap; height: 36px; padding: 0 18px; border: 0; border-radius: var(--r-pill); background: none; font-weight: 600; font-size: 14px; color: var(--mist); cursor: pointer; transition: color .15s ease, background-color .15s ease; }
+.f-tabs button[aria-selected="true"] { background: var(--turf-3); color: var(--flood); }
+@media (hover: hover) and (pointer: fine) { .f-tabs button:hover { color: var(--flood); } }
+.f-tabbar .f-upd { margin-left: auto; font-size: 12px; color: var(--mist); }
+.f-panel[hidden] { display: none; }
+
+/* the night pitch: the signature. Mowing stripes, chalk, one floodlight. */
+.f-pitch { position: relative; border-radius: var(--r-poster); overflow: hidden; isolation: isolate; border: 1px solid var(--chalk);
+  background:
+    radial-gradient(ellipse 70% 90% at 50% -10%, rgba(255, 246, 214, .13), transparent 60%),
+    repeating-linear-gradient(90deg, #142219 0 7.69%, #172a20 7.69% 15.38%);
+  min-height: 560px; display: grid; grid-template-columns: .72fr 1fr 1fr 1fr; padding: 34px 28px; }
+.f-pitch::after { content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; opacity: .14; mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E"); }
+.f-chalk { position: absolute; inset: 14px; z-index: -1; width: calc(100% - 28px); height: calc(100% - 28px); pointer-events: none; }
+.f-chalk path, .f-chalk rect, .f-chalk circle { fill: none; stroke: rgba(236, 232, 218, .2); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.f-chalk.v { display: none; }
+.f-line { display: flex; flex-direction: column; justify-content: space-evenly; align-items: center; gap: 10px; }
+.f-module { position: absolute; right: 26px; bottom: 20px; font-family: var(--display); font-weight: 800; font-size: 26px; color: rgba(236, 232, 218, .34); letter-spacing: .04em; }
+
+/* a player token: crest on a cream plate, the chance he plays as a ring, the expected fantavoto on the art */
+.f-tok { position: relative; display: flex; flex-direction: column; align-items: center; width: 132px; padding: 6px 4px 8px; border: 0; background: none; border-radius: 18px; cursor: pointer; text-align: center; transition: transform .16s var(--ease), background-color .15s ease; }
+.f-tok:active { transform: scale(.97); }
+@media (hover: hover) and (pointer: fine) { .f-tok:hover { background: rgba(12, 20, 17, .38); } }
+.f-ring { --p: 0; --c: var(--flood-2); position: relative; display: grid; place-items: center; width: 92px; height: 92px; border-radius: 50%;
+  background: conic-gradient(var(--c) calc(var(--p) * 1%), rgba(236, 232, 218, .1) 0); }
+.f-ring::before { content: ""; position: absolute; inset: 4px; border-radius: 50%; background: #13221a; }
+.f-ring .n-plate { position: relative; }
+.f-ring[data-low] { --c: var(--edge-neg); }
+.f-exp { position: absolute; left: 50%; bottom: -6px; transform: translateX(-50%); min-width: 46px; padding: 1px 8px 0; border-radius: var(--r-pill); background: var(--night); border: 1px solid var(--chalk-2);
+  font-family: var(--display); font-weight: 900; font-size: 24px; line-height: 1.1; color: var(--flood); }
+.f-vote { position: absolute; top: 0; right: 6px; min-width: 38px; height: 26px; padding: 0 7px; display: grid; place-items: center; border-radius: 9px; font: 800 15px var(--display); letter-spacing: .02em;
+  background: var(--flood); color: var(--night); box-shadow: 0 4px 12px rgba(0, 0, 0, .4); }
+.f-vote[data-k="sv"] { background: var(--turf-3); color: var(--flood-2); }
+.f-vote[data-k="later"] { background: rgba(12, 20, 17, .8); color: var(--flood-2); border: 1px solid var(--chalk-2); font: 700 12px var(--text); }
+.f-nm { margin-top: 14px; font-family: var(--display); font-weight: 800; font-size: 20px; line-height: 1; text-transform: uppercase; letter-spacing: .02em; max-width: 128px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-shadow: 0 1px 10px rgba(0, 0, 0, .5); }
+.f-sub { margin-top: 5px; font-size: 12px; color: var(--flood-2); white-space: nowrap; }
+.f-sub i { font-style: normal; color: var(--mist); }
+.f-flag { color: var(--sodium); font-weight: 700; }
+
+/* the bench: nine league slots in their order, a rail that only moves sideways */
+.f-sec { margin-top: 48px; }
+.f-sec > h2 { font-family: var(--display); font-weight: 800; font-size: var(--fs-h2); line-height: 1; display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+.f-sec > h2 small { font: 400 13px var(--text); color: var(--mist); }
+.f-rail { display: flex; gap: 12px; overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x mandatory; padding: 16px 2px 8px; scrollbar-width: thin; scrollbar-color: var(--turf-3) transparent; }
+.f-bn { scroll-snap-align: start; flex: none; width: 176px; display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; align-items: center; padding: 14px; border-radius: 18px; background: var(--turf); border: 1px solid var(--chalk); text-align: left; cursor: pointer; transition: transform .16s var(--ease), border-color .15s ease; }
+.f-bn:active { transform: scale(.97); }
+@media (hover: hover) and (pointer: fine) { .f-bn:hover { border-color: var(--chalk-2); } }
+.f-bn .slot { grid-column: 1 / -1; display: flex; justify-content: space-between; font-size: 12px; color: var(--mist); font-weight: 700; }
+.f-bn .nm { font-weight: 700; font-size: 14px; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.f-bn .sm { font-size: 12px; color: var(--flood-2); }
+.f-trib { margin-top: 10px; font-size: 13px; color: var(--mist); }
+.f-trib b { color: var(--flood-2); font-weight: 600; }
+
+/* alerts and news side by side */
+.f-two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 40px; }
+.f-list { list-style: none; padding: 0; margin-top: 16px; display: grid; gap: 2px; }
+.f-al { display: grid; grid-template-columns: 22px 1fr; gap: 12px; padding: 14px 0; border-top: 1px solid var(--chalk); line-height: 1.45; }
+.f-al:first-child { border-top: 0; }
+.f-al svg { margin-top: 2px; color: var(--mist); }
+.f-al[data-k="hard"] svg { color: var(--edge-neg); }
+.f-al b { font-weight: 700; }
+.f-al small { display: block; font-size: 12px; color: var(--mist); margin-top: 2px; }
+.f-al a { text-decoration: underline; text-decoration-color: var(--chalk-2); text-underline-offset: 3px; }
+.f-nw { padding: 14px 0; border-top: 1px solid var(--chalk); }
+.f-nw:first-child { border-top: 0; }
+.f-nw a { font-weight: 600; line-height: 1.4; text-wrap: pretty; }
+@media (hover: hover) and (pointer: fine) { .f-nw a:hover { text-decoration: underline; text-underline-offset: 3px; } }
+.f-nw .meta { margin-top: 4px; font-size: 12px; color: var(--mist); }
+.f-nw .meta b { color: var(--flood-2); font-weight: 600; }
+.f-empty { margin-top: 16px; padding: 20px 22px; border-radius: 18px; border: 1px dashed var(--chalk-2); color: var(--flood-2); font-size: 14px; line-height: 1.5; }
+.f-empty b { color: var(--flood); display: block; margin-bottom: 2px; }
+.f-empty[data-kind="error"] { border-color: rgba(224, 122, 106, .5); }
+
+/* quiet folds */
+.f-folds { margin-top: 48px; display: grid; gap: 10px; }
+.f-fold { border-radius: 18px; background: var(--turf); border: 1px solid var(--chalk); }
+.f-fold > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 0 20px; font-weight: 700; font-size: 15px; }
+.f-fold > summary::-webkit-details-marker { display: none; }
+.f-fold > summary small { font-weight: 400; font-size: 13px; color: var(--mist); }
+.f-fold > summary::after { content: ""; margin-left: auto; width: 8px; height: 8px; border-right: 2px solid var(--mist); border-bottom: 2px solid var(--mist); transform: rotate(45deg) translateY(-2px); transition: transform .2s var(--ease); }
+.f-fold[open] > summary::after { transform: rotate(225deg) translateY(-2px); }
+.f-fold > .in { padding: 4px 20px 20px; }
+
+/* tables (squad, ledger, rivals) */
+.f-tw { overflow-x: auto; }
+.f-t { width: 100%; border-collapse: collapse; font-size: 13px; }
+.f-t th { text-align: left; font-weight: 600; font-size: 12px; color: var(--mist); padding: 8px 10px; border-bottom: 1px solid var(--chalk); white-space: nowrap; }
+.f-t td { padding: 10px; border-bottom: 1px solid var(--chalk); white-space: nowrap; vertical-align: middle; color: var(--flood-2); }
+.f-t tr:last-child td { border-bottom: 0; }
+.f-t td.n, .f-t th.n { text-align: right; font-variant-numeric: tabular-nums; }
+.f-t .who { display: flex; align-items: center; gap: 10px; color: var(--flood); font-weight: 600; }
+.f-t .who small { display: block; font-weight: 400; font-size: 12px; color: var(--mist); }
+.f-t tr.me td { color: var(--flood); background: rgba(236, 232, 218, .04); }
+.f-t tr.gap td { color: var(--mist); font-style: italic; }
+.f-t .grp td { padding-top: 18px; font-weight: 700; color: var(--flood); font-size: 12px; }
+.f-fvs { display: inline-flex; gap: 3px; }
+.f-fv { display: inline-grid; place-items: center; min-width: 30px; height: 22px; padding: 0 4px; border-radius: 6px; font-size: 11.5px; font-weight: 700; background: var(--turf-2); color: var(--flood-2); font-variant-numeric: tabular-nums; }
+.f-fv[data-k="hi"] { background: var(--flood); color: var(--night); }
+.f-fv[data-k="lo"] { background: rgba(224, 122, 106, .18); color: var(--edge-neg); }
+.f-fv[data-k="sv"] { background: none; color: var(--mist); border: 1px solid var(--chalk); }
+.f-st { font-size: 12px; font-weight: 700; color: var(--mist); }
+.f-st[data-k="xi"] { color: var(--flood); }
+.f-st[data-k="out"] { color: var(--edge-neg); }
+
+/* the round's ten matches */
+.f-fx { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.f-fxc { display: grid; grid-template-columns: auto auto 1fr; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 14px; background: var(--turf-2); }
+.f-fxc .pl { display: flex; } .f-fxc .pl .n-plate + .n-plate { margin-left: -8px; }
+.f-fxc .t { font-weight: 700; font-size: 13px; line-height: 1.25; }
+.f-fxc .t small { display: block; font-weight: 400; font-size: 12px; color: var(--mist); }
+.f-fxc .mine { grid-column: 1 / -1; font-size: 12px; color: var(--flood-2); }
+.f-fxc[data-done] { opacity: .6; }
+
+/* press mood */
+.f-pulse { display: grid; grid-template-columns: repeat(auto-fill, minmax(176px, 1fr)); gap: 8px; }
+.f-pu { display: flex; align-items: center; gap: 10px; padding: 8px 12px 8px 8px; border-radius: 14px; background: var(--turf-2); font-size: 13px; }
+.f-pu b { margin-left: auto; font-variant-numeric: tabular-nums; }
+.f-pu b[data-k="neg"] { color: var(--edge-neg); }
+
+/* Market */
+.f-roles { max-width: 100%; overflow-x: auto; display: inline-flex; padding: 4px; gap: 2px; border-radius: var(--r-pill); background: var(--turf); border: 1px solid var(--chalk); margin-top: 16px; }
+.f-roles button { white-space: nowrap; height: 32px; padding: 0 14px; border: 0; border-radius: var(--r-pill); background: none; color: var(--mist); font-weight: 600; font-size: 13px; cursor: pointer; }
+.f-roles button[aria-pressed="true"] { background: var(--turf-3); color: var(--flood); }
+.f-fa { list-style: none; padding: 0; margin-top: 14px; display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+.f-fa li { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 14px; align-items: center; padding: 14px 16px; border-radius: 18px; background: var(--turf); border: 1px solid var(--chalk); }
+.f-fa .nm { font-weight: 700; font-size: 15px; }
+.f-fa .nm a { text-decoration: underline; text-decoration-color: transparent; text-underline-offset: 3px; transition: text-decoration-color .15s ease; }
+@media (hover: hover) and (pointer: fine) { .f-fa .nm a:hover { text-decoration-color: var(--chalk-2); } }
+.f-fa .sm { font-size: 12px; color: var(--mist); }
+.f-fa .val { text-align: right; font-family: var(--display); font-weight: 900; font-size: 30px; line-height: 1; }
+.f-fa .val small { display: block; font: 400 11px var(--text); color: var(--mist); }
+.f-fa .up { grid-column: 2 / -1; font-size: 12px; color: var(--flood-2); }
+.f-fa .up b { color: var(--flood); }
+.f-tr { list-style: none; padding: 0; margin-top: 16px; display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 10px; }
+.f-tr li { padding: 16px 18px; border-radius: 18px; background: var(--turf); border: 1px solid var(--chalk); }
+.f-tr .who { font-size: 12px; color: var(--mist); }
+.f-tr .who b { color: var(--flood-2); }
+.f-tr .sw { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 10px; margin-top: 10px; }
+.f-tr .sw > div { min-width: 0; }
+.f-tr .sw .l { font-size: 12px; color: var(--mist); }
+.f-tr .sw .p { font-weight: 700; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.f-tr .sw svg { color: var(--mist); }
+.f-tr .gain { display: flex; gap: 16px; margin-top: 12px; font-size: 13px; color: var(--flood-2); }
+.f-tr .gain b { font-family: var(--display); font-weight: 800; font-size: 22px; color: var(--flood); margin-right: 4px; }
+.f-bars { list-style: none; padding: 0; margin-top: 16px; display: grid; gap: 6px; max-width: 760px; }
+.f-bars li { display: grid; grid-template-columns: 170px 1fr 64px; align-items: center; gap: 12px; font-size: 13px; color: var(--flood-2); }
+.f-bars li .bar { height: 10px; border-radius: 5px; background: var(--turf-2); overflow: hidden; }
+.f-bars li .bar i { display: block; height: 100%; border-radius: 5px; background: var(--mist); }
+.f-bars li.me { color: var(--flood); font-weight: 700; }
+.f-bars li.me .bar i { background: var(--flood); }
+.f-bars li .v { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* League */
+.f-season { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 48px; align-items: end; padding: 28px 30px; border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); margin-top: 16px; }
+.f-season .big { font-family: var(--display); font-weight: 900; font-size: var(--fs-hero); line-height: .82; }
+.f-season .cap { font-size: 14px; color: var(--flood-2); margin-top: 10px; max-width: 34ch; line-height: 1.45; }
+.f-season .cap b { color: var(--flood); }
+.f-spark { width: 100%; height: 150px; display: block; }
+.f-spark .h { fill: rgba(236, 232, 218, .12); } .f-spark .s { fill: var(--flood-2); }
+.f-spark .s.lv { fill: none; stroke: var(--flood-2); stroke-width: 1.5; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; }
+.f-legend i.lv { background: none; border: 1.5px dashed var(--flood-2); }
+.f-spark text { fill: var(--mist); font: 600 11px var(--text); }
+.f-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12px; color: var(--mist); margin-top: 8px; }
+.f-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.f-next { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; margin-top: 16px; }
+.f-nx { padding: 20px 22px; border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); }
+.f-nx .c { font-size: 13px; color: var(--mist); }
+.f-nx .o { font-family: var(--display); font-weight: 900; font-size: 40px; line-height: 1; margin-top: 6px; }
+.f-nx .p { display: flex; gap: 18px; margin-top: 12px; font-size: 13px; color: var(--flood-2); }
+.f-nx .p b { font-family: var(--display); font-weight: 800; font-size: 26px; color: var(--flood); margin-right: 3px; }
+.f-small { font-size: 12px; color: var(--mist); margin-top: 10px; line-height: 1.5; max-width: 80ch; }
+.f-small b { color: var(--flood-2); font-weight: 600; }
+.f-rost { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+.f-rost details { border-radius: 14px; background: var(--turf-2); }
+.f-rost summary { list-style: none; cursor: pointer; display: flex; justify-content: space-between; gap: 10px; padding: 12px 14px; font-weight: 700; font-size: 14px; }
+.f-rost summary::-webkit-details-marker { display: none; }
+.f-rost summary small { font-weight: 400; color: var(--mist); font-size: 12px; }
+.f-rost ol { list-style: none; padding: 0 14px 12px; margin: 0; font-size: 13px; color: var(--flood-2); }
+.f-rost li { display: grid; grid-template-columns: 22px 1fr auto; gap: 8px; padding: 4px 0; border-top: 1px solid var(--chalk); }
+.f-rost li i { font-style: normal; color: var(--mist); font-weight: 700; }
+
+/* the player sheet */
+.f-ps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.f-ps div { padding: 12px 14px; border-radius: 14px; background: var(--turf-2); }
+.f-ps b { display: block; font-family: var(--display); font-weight: 900; font-size: 32px; line-height: 1; }
+.f-ps span { font-size: 12px; color: var(--mist); }
+.f-pl { margin-top: 16px; font-size: 14px; line-height: 1.55; color: var(--flood-2); }
+.f-pl b { color: var(--flood); font-weight: 600; }
+.f-pl a { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--chalk-2); }
+.f-hist { margin-top: 16px; display: flex; align-items: flex-end; gap: 4px; height: 92px; }
+.f-hist i { flex: 1; min-width: 6px; border-radius: 3px 3px 0 0; background: var(--flood-2); }
+.f-hist i[data-k="sv"] { background: none; border-bottom: 2px dashed var(--chalk-2); }
+
+.f-sk-pitch { min-height: 560px; border-radius: var(--r-poster); }
+
+@media (max-width: 1100px) {
+  .f-tok { width: 112px; } .f-ring { width: 80px; height: 80px; }
+  .f-two { grid-template-columns: 1fr; gap: 8px; }
+}
+@media (max-width: 760px) {
+  .f-head { grid-template-columns: 1fr; gap: 20px; padding: 24px 0 24px; }
+  .f-head h1 { font-size: 48px; }
+  .f-lede { font-size: 15px; margin-top: 12px; }
+  .f-lede .pin { display: none; }
+  .f-clock { min-width: 0; padding: 14px 18px; display: grid; grid-template-columns: 1fr auto; align-items: end; column-gap: 12px; }
+  .f-clock .lab { grid-column: 1 / -1; }
+  .f-clock .big { font-size: 46px; }
+  .f-clock .at { grid-column: 1; }
+  .f-clock .chips { grid-column: 2; grid-row: 2 / span 2; margin-top: 0; align-self: center; }
+  .f-tabbar { margin-bottom: 20px; flex-wrap: wrap; gap: 10px; }
+  .f-tabbar .n-btn { height: 34px; padding: 0 14px; font-size: 13px; }
+  .f-tabs { flex: 1 1 100%; } .f-tabs button { flex: 1; padding: 0 8px; }
+  .f-tabbar .f-upd { margin-left: 0; }
+  .f-tabbar .n-btn { margin-left: auto; }
+  /* the pitch stands up: forwards at the top, the keeper at the bottom */
+  .f-pitch { display: flex; flex-direction: column; min-height: 0; padding: 22px 6px 26px; gap: 14px; border-radius: 24px;
+    background:
+      radial-gradient(ellipse 90% 60% at 50% -8%, rgba(255, 246, 214, .13), transparent 60%),
+      repeating-linear-gradient(180deg, #142219 0 8.33%, #172a20 8.33% 16.66%); }
+  .f-chalk.h { display: none; } .f-chalk.v { display: block; }
+  .f-line { flex-direction: row; justify-content: space-evenly; gap: 0; }
+  .f-line[data-r="A"] { order: 1; } .f-line[data-r="C"] { order: 2; } .f-line[data-r="D"] { order: 3; } .f-line[data-r="P"] { order: 4; }
+  .f-tok { width: 72px; padding: 4px 0 6px; }
+  .f-ring { width: 58px; height: 58px; }
+  .f-ring::before { inset: 3px; }
+  .f-ring .n-plate { --size: 46px !important; }
+  .f-exp { font-size: 17px; min-width: 34px; padding: 0 5px; bottom: -7px; }
+  .f-vote { right: -2px; top: -4px; min-width: 30px; height: 21px; font-size: 13px; border-radius: 7px; }
+  .f-vote[data-k="later"] { font-size: 10px; }
+  .f-nm { font-size: 14px; max-width: 72px; margin-top: 11px; }
+  .f-sub { font-size: 10.5px; } .f-sub i { display: none; }
+  .f-module { right: 14px; bottom: 8px; font-size: 18px; }
+  .f-sec { margin-top: 36px; }
+  .f-sec > h2 { font-size: 28px; }
+  .f-season { grid-template-columns: 1fr; gap: 20px; padding: 20px; }
+  .f-season .big { font-size: 88px; }
+  .f-tr, .f-fa { grid-template-columns: 1fr; }
+  .f-roles { display: flex; } .f-roles button { flex: 1; padding: 0 8px; }
+  .f-fold > summary { display: grid; grid-template-columns: 1fr auto; row-gap: 2px; padding: 12px 18px; }
+  .f-fold > summary small { grid-column: 1; grid-row: 2; }
+  .f-fold > summary::after { grid-column: 2; grid-row: 1 / span 2; }
+  .f-bars li { grid-template-columns: 112px 1fr 48px; }
+  .f-ps b { font-size: 26px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .f-tok, .f-bn, .f-fold > summary::after { transition: none; }
+}
+</style>
+{% endblock %}
+
+{% block content %}
+<div id="fanta">
+  <header class="f-head" id="f-head">
+    <div>
+      <p class="f-kicker" id="f-kicker">&nbsp;</p>
+      <h1 id="f-h1">Who you field this round</h1>
+      <p class="f-lede" id="f-lede"><span class="n-skel" style="display:block;height:52px;max-width:540px"></span></p>
+    </div>
+    <div class="f-clock" id="f-clock"><div class="n-skel" style="height:120px"></div></div>
+  </header>
+
+  <div class="f-tabbar">
+    <div class="f-tabs" role="tablist" aria-label="Fanta sections">
+      <button type="button" role="tab" id="t-round" aria-controls="p-round" aria-selected="true" data-tab="round">This round</button>
+      <button type="button" role="tab" id="t-market" aria-controls="p-market" aria-selected="false" tabindex="-1" data-tab="market">Market</button>
+      <button type="button" role="tab" id="t-league" aria-controls="p-league" aria-selected="false" tabindex="-1" data-tab="league">League</button>
+    </div>
+    <span class="f-upd" id="f-upd"></span>
+    <button type="button" class="n-btn" id="f-rebuild">Rebuild advice</button>
+  </div>
+
+  <section class="f-panel" id="p-round" role="tabpanel" aria-labelledby="t-round">
+    <div id="f-pitch"><div class="n-skel f-sk-pitch"></div></div>
+    <div class="f-sec"><h2>Bench <small id="f-bench-sub">in the league's order</small></h2><div id="f-bench"></div></div>
+    <div class="f-sec f-two">
+      <div><h2 style="font-family:var(--display);font-weight:800;font-size:var(--fs-h3)">Risks</h2><div id="f-alerts"></div></div>
+      <div><h2 style="font-family:var(--display);font-weight:800;font-size:var(--fs-h3)">News on your players</h2><div id="f-news"></div></div>
+    </div>
+    <div class="f-folds">
+      <details class="f-fold" id="fold-fx"><summary>The round's matches <small id="f-fx-sub"></small></summary><div class="in" id="f-fx"></div></details>
+      <details class="f-fold" id="fold-squad"><summary>Your whole squad <small id="f-squad-sub"></small></summary><div class="in" id="f-squad"></div></details>
+      <details class="f-fold" id="fold-pulse"><summary>Press mood by club <small id="f-pulse-sub"></small></summary><div class="in" id="f-pulse"></div></details>
+    </div>
+  </section>
+
+  <section class="f-panel" id="p-market" role="tabpanel" aria-labelledby="t-market" hidden>
+    <div class="f-sec" style="margin-top:0"><h2>Free agents <small id="f-fa-sub"></small></h2><div id="f-fa"></div></div>
+    <div class="f-sec"><h2>Trades <small id="f-tr-sub"></small></h2><div id="f-tr"></div></div>
+    <div class="f-sec"><h2>Squad strength <small>each team's best XI, p(plays) × level</small></h2><div id="f-str"></div></div>
+  </section>
+
+  <section class="f-panel" id="p-league" role="tabpanel" aria-labelledby="t-league" hidden>
+    <div class="f-sec" style="margin-top:0"><h2>Your season <small id="f-season-sub"></small></h2><div id="f-season"></div></div>
+    <div class="f-sec"><h2>Next opponent <small id="f-next-sub"></small></h2><div id="f-next"></div></div>
+    <div class="f-sec"><h2>Table</h2><div id="f-table"></div></div>
+    <div class="f-sec"><h2>Forecasts against the votes <small id="f-led-sub"></small></h2><div id="f-led"></div></div>
+    <div class="f-folds">
+      <details class="f-fold"><summary>Every rival this round <small id="f-riv-sub"></small></summary><div class="in" id="f-riv"></div></details>
+      <details class="f-fold"><summary>The league's rosters <small id="f-rost-sub"></small></summary><div class="in" id="f-rost"></div></details>
+    </div>
+  </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+N.shell();
+
+const FEEDS = {
+  trk: "/api/fantacalcio/tracker", adv: "/api/fantacalcio/xi-advisor", league: "/api/fantacalcio/league",
+  news: "/api/fantacalcio/news", led: "/api/fantacalcio/pred-ledger", riv: "/api/fantacalcio/rivals",
+  pulse: "/api/fantacalcio/team-pulse", st: "/api/fantacalcio/standings", tr: "/api/fantacalcio/trades",
+  sv: "/api/fantacalcio/svincolati", art: "/api/fanta/art",
+};
+const FEED_NAME = {
+  trk: "the scores", adv: "the XI advice", league: "the league rosters", news: "the news", led: "the forecast ledger",
+  riv: "the rivals", pulse: "the press mood", st: "the league table", tr: "the trades", sv: "the free agents", art: "the crests and risks",
+};
+const ROLES = ["P", "D", "C", "A"];
+const ROLE = { P: "Goalkeeper", D: "Defender", C: "Midfielder", A: "Forward" };
+const ROLES_PL = { P: "Goalkeepers", D: "Defenders", C: "Midfielders", A: "Forwards" };
+const ROLES_SHORT = { P: "Keepers", D: "Defenders", C: "Midfield", A: "Forwards" };
+// How long a Serie A match lasts, kickoff to whistle, for "has his match been played?"
+const MATCH_MS = 115 * 60000;
+const S = { data: {}, err: {}, loadedAt: null, tab: "round", role: null };
+
+// ------------------------------------------------------------------ pure helpers (tested in node)
+function fmt(x, d) {
+  return N.has(x) && !Number.isNaN(Number(x)) ? Number(x).toFixed(d) : "";
+}
+function pctOf(x) {
+  return N.has(x) ? Math.round(Number(x) * 100) : null;
+}
+function isoOf(sec) {
+  return N.has(sec) ? new Date(Number(sec) * 1000).toISOString() : null;
+}
+// Where a p(plays) came from, in words. An unknown source is named as it is written.
+function ppSource(src) {
+  const L = {
+    titolarita: "probable line-ups, starter share", titolarita2: "probable line-ups, starter share",
+    probabili: "probable line-ups", ballottaggio: "probable line-ups, a two-man battle", ballottaggio2: "probable line-ups, a two-man battle",
+    sosfanta: "SOS Fanta line-ups", official_xi: "official line-up: starts", official_bench: "official line-up: on the bench",
+    official_out: "official line-up: not in the squad", infortunio_sito: "injured (injury list)", infortunio_dubbio: "injured, doubtful (injury list)",
+    squalificato_sito: "suspended", news_risk: "a risk headline", departed: "left the club",
+  };
+  if (!N.has(src)) return "estimate from his minutes";
+  return L[src] || String(src);
+}
+// What the top of the page says: the round's state from the advice alone.
+// open: a draft until it pins; pinned: fixed, moves only for a forced swap; locked: in play.
+function headState(adv, nowMs) {
+  if (!adv || !Array.isArray(adv.xi) || !adv.xi.length) return { k: "none", round: adv && adv.round, why: adv && adv.error };
+  const pin = adv.pin || {};
+  const deadline = N.has(adv.first_kickoff) ? Number(adv.first_kickoff) * 1000 : null;
+  const base = { round: adv.round, deadline, module: adv.module, total: adv.total };
+  if (adv.locked || pin.status === "locked" || (deadline !== null && deadline <= nowMs)) return { ...base, k: "locked" };
+  if (pin.status === "pinned") return { ...base, k: "pinned", pinnedAt: pin.pinned_at || null, swaps: (pin.swaps || []).filter((s) => s && s.in) };
+  return { ...base, k: "open", pinsAt: N.has(pin.pins_at) ? Number(pin.pins_at) * 1000 : null };
+}
+// The fixture of a club in the round, from the round's own list.
+function fixtureOf(team, ctx) {
+  for (const f of (ctx && ctx.fixtures) || []) if (f.home === team || f.away === team) return f;
+  return null;
+}
+// A player's fantavoto in a round, from the tracker's own row for him. No row is no vote, never 0.
+function voteFor(nome, round, trk) {
+  const p = ((trk && trk.players) || []).find((x) => x.nome === nome);
+  const r = p && (p.rounds || []).find((x) => x.round === round);
+  return r && N.has(r.fantavoto) ? { fv: r.fantavoto, voto: r.voto } : null;
+}
+// After the deadline: the vote once his match is over, "sv" when it is over with no vote, else his kickoff.
+function matchState(p, adv, trk, nowMs) {
+  const f = fixtureOf(p.team, adv && adv.round_context);
+  const v = voteFor(p.nome, adv && adv.round, trk);
+  if (v) return { k: "voted", fv: v.fv };
+  if (!f || !N.has(f.ts)) return { k: "unknown" };
+  const ko = f.ts * 1000;
+  if (nowMs >= ko + MATCH_MS) return { k: "sv" };
+  return { k: "later", ko, live: nowMs >= ko };
+}
+// The ledger's rounds in order, with a gap row where rounds are missing. Another season's ledger is nobody's.
+function ledgerRows(led, season) {
+  if (!led || !Array.isArray(led.rounds)) return { state: "none", rows: [] };
+  if (N.has(led.season) && N.has(season) && led.season !== season) return { state: "other_season", rows: [], season: led.season };
+  const rs = led.rounds.filter((r) => N.has(r.round)).slice().sort((a, b) => a.round - b.round);
+  const rows = [];
+  rs.forEach((r, i) => {
+    if (i && r.round - rs[i - 1].round > 1) rows.push({ gap: true, from: rs[i - 1].round + 1, to: r.round - 1 });
+    rows.push({ ...r, status: r.reconciled ? "reconciled" : r.frozen ? "frozen" : "open" });
+  });
+  return { state: rows.length ? "ok" : "none", rows };
+}
+// A feed answered 200 with {"error": "unavailable"}: that is a state, not data.
+function feedState(key) {
+  if (S.err[key]) return { k: "error", msg: S.err[key] };
+  const d = S.data[key];
+  if (!d) return { k: "loading" };
+  if (d.error) return { k: "unavailable", msg: d.error };
+  return { k: "ok" };
+}
+
+// ------------------------------------------------------------------ small builders
+function club(team) {
+  const a = ((S.data.art && S.data.art.clubs) || {})[team] || {};
+  return { name: team || "", crest: a.crest || null };
+}
+function fvKind(fv) {
+  if (!N.has(fv)) return "sv";
+  return fv >= 7.5 ? "hi" : fv < 5.5 ? "lo" : "";
+}
+function fxText(p) {
+  if (!N.has(p.opp)) return "";
+  return (p.home ? "v " : "at ") + p.opp;
+}
+function emptyBox(title, body, kind) {
+  return `<div class="f-empty"${kind ? ` data-kind="${kind}"` : ""}><b>${N.esc(title)}</b>${N.esc(body)}</div>`;
+}
+function feedBox(key, fallbackTitle) {
+  const st = feedState(key);
+  if (st.k === "loading") return `<div class="n-skel" style="height:120px;margin-top:16px"></div>`;
+  if (st.k === "error") return emptyBox(`Couldn't load ${FEED_NAME[key]}.`, ` ${st.msg}. The page retries every minute.`, "error");
+  if (st.k === "unavailable") return emptyBox(fallbackTitle, ` The file behind ${FEED_NAME[key]} is not on disk or could not be read (${st.msg}).`, "error");
+  return "";
+}
+function plink(id, inner) {
+  return N.has(id) ? `<a href="https://www.fantacalcio.it/serie-a/squadre/p/p/${encodeURIComponent(id)}" target="_blank" rel="noopener">${inner}</a>` : inner;
+}
+
+// ------------------------------------------------------------------ START HERE
+function renderHead(now) {
+  const adv = S.data.adv, trk = S.data.trk || {};
+  const team = (S.data.league && S.data.league.my_team) || (S.data.tr && S.data.tr.my_team) || "";
+  const kick = N.$("#f-kicker"), h1 = N.$("#f-h1"), lede = N.$("#f-lede"), clock = N.$("#f-clock");
+  const st = feedState("adv");
+  if (st.k === "error" || st.k === "unavailable") {
+    N.patch(kick, N.esc(team));
+    h1.textContent = "No XI advice on screen.";
+    N.patch(lede, `The advice could not be read (${N.esc(st.msg)}). The page asks again every minute; <b>Rebuild advice</b> builds it now.`);
+    N.patch(clock, `<div class="lab">Deadline</div><div class="big quiet">Unknown</div>`);
+    return;
+  }
+  if (!adv) return;
+  const h = headState(adv, now);
+  N.patch(kick, `${team ? `<b>${N.esc(team)}</b>, ` : ""}${N.has(h.round) ? `Serie A round ${N.esc(h.round)}` : ""}${trk.season ? `, ${N.esc(trk.season)}` : ""}`);
+  const fx = ((adv.round_context && adv.round_context.fixtures) || []).filter((f) => N.has(f.ts)).sort((a, b) => a.ts - b.ts);
+  const first = fx[0], last = fx[fx.length - 1];
+  const exp = N.has(adv.total) ? `<b class="num">${fmt(adv.total, 1)} points</b> expected` : "";
+  const mod = N.has(adv.modifier) && adv.modifier > 0 ? ` with the defence modifier +${fmt(adv.modifier, 1)}` : "";
+  if (h.k === "none") {
+    h1.textContent = "No XI to field yet.";
+    N.patch(lede, N.esc(h.why ? `The advisor has no round to plan: ${h.why}.` : "The advisor has no upcoming round on file."));
+    N.patch(clock, `<div class="lab">Deadline</div><div class="big quiet">None on file</div>`);
+    return;
+  }
+  if (h.k === "locked") {
+    const played = adv.xi.filter((p) => matchState(p, adv, trk, now).k === "voted").length;
+    const allDone = last && now >= last.ts * 1000 + MATCH_MS;
+    h1.textContent = allDone ? `Round ${h.round} is over.` : `Round ${h.round} is in play.`;
+    const lockedAt = h.deadline ? `${N.time.day(h.deadline)}, ${N.time.hm(h.deadline)} ${N.time.zone(h.deadline)}` : "";
+    N.patch(lede, `Your ${N.esc(h.module || "")} XI locked at the first kickoff${lockedAt ? ` (${lockedAt})` : ""}. The advice expected ${exp ? exp.replace(" expected", "") : "no total"}; <b>${played} of ${adv.xi.length}</b> starters have a vote so far. The next round's XI comes once its fixtures are on file.`);
+    let c;
+    if (!allDone && last) {
+      const nextKo = fx.find((f) => f.ts * 1000 > now);
+      c = nextKo
+        ? `<div class="lab">Next kickoff of the round</div><div class="big num" data-until="${isoOf(nextKo.ts)}">${N.time.until(nextKo.ts * 1000, now)}</div>
+           <div class="at">${N.esc(nextKo.home)} v ${N.esc(nextKo.away)}, ${N.time.when(nextKo.ts * 1000, now)} ${N.time.zone(nextKo.ts * 1000)}</div>`
+        : `<div class="lab">The round's last match</div><div class="big quiet">Being played</div><div class="at">${N.esc(last.home)} v ${N.esc(last.away)}</div>`;
+    } else {
+      c = `<div class="lab">Deadline</div><div class="big quiet">Passed</div>`;
+    }
+    N.patch(clock, c + `<div class="chips"><span class="f-tag" data-k="locked">${N.icon("check", 13)}Locked</span></div>`);
+    return;
+  }
+  h1.textContent = "Field this XI.";
+  const firstTxt = first ? `${N.esc(first.home)} v ${N.esc(first.away)}` : "the round's first match";
+  let pinTxt = "";
+  if (h.k === "open") pinTxt = h.pinsAt ? `<span class="pin"> It is a draft until <b>${N.time.day(h.pinsAt)}, ${N.time.hm(h.pinsAt)}</b>, when it is pinned and then moves only if a starter is forced out.</span>` : "";
+  else pinTxt = h.swaps && h.swaps.length ? ` It is pinned; forced changes since: ${h.swaps.map((s) => `${N.esc(s.out)} out, ${N.esc(s.in)} in`).join("; ")}.` : `<span class="pin"> It is pinned and moves only if a starter is forced out.</span>`;
+  N.patch(lede, `${N.esc(h.module || "")} for round ${N.esc(h.round)}, ${exp}${mod}. Line-ups lock when ${firstTxt} kicks off.${pinTxt}`);
+  const dl = h.deadline;
+  N.patch(clock, dl
+    ? `<div class="lab">Locks in</div><div class="big num" data-until="${new Date(dl).toISOString()}">${N.time.until(dl, now)}</div>
+       <div class="at">${N.time.dayLong(dl)}, ${N.time.hm(dl)} ${N.time.zone(dl)}</div>
+       <div class="chips">${h.k === "pinned" ? `<span class="f-tag" data-k="pinned">${N.icon("check", 13)}Pinned</span>` : `<span class="f-tag" data-k="draft">Draft</span>`}</div>`
+    : `<div class="lab">Deadline</div><div class="big quiet">No kickoff on file</div>`);
+}
+
+// ------------------------------------------------------------------ the pitch
+function token(p, adv, trk, now, locked) {
+  const pp = pctOf(p.p_play);
+  const low = pp !== null && pp < 60;
+  let vote = "";
+  if (locked) {
+    const m = matchState(p, adv, trk, now);
+    if (m.k === "voted") vote = `<span class="f-vote num" title="His fantavoto this round">${fmt(m.fv, 1)}</span>`;
+    else if (m.k === "sv") vote = `<span class="f-vote" data-k="sv" title="Match over, no vote (senza voto)">sv</span>`;
+    else if (m.k === "later") vote = `<span class="f-vote" data-k="later" title="${m.live ? "Playing now" : "Kicks off " + N.time.when(m.ko, now)}">${m.live ? "live" : N.time.hm(m.ko)}</span>`;
+  }
+  const flags = [p.diffidato ? "one yellow from a ban" : "", p.congested ? `${p.rest_d} days of rest` : "", N.has(p.rigorista) ? "takes penalties" : ""].filter(Boolean);
+  const label = `${p.nome}, ${p.team}${N.has(p.exp) ? `, expected fantavoto ${fmt(p.exp, 1)}` : ""}${pp !== null ? `, plays ${pp}%` : ""}${flags.length ? ", " + flags.join(", ") : ""}. Open details`;
+  return `<button type="button" class="f-tok" data-player="${N.esc(p.nome)}" aria-label="${N.esc(label)}">
+    <span class="f-ring" style="--p:${pp ?? 0}"${low ? " data-low" : ""}>${N.plate(club(p.team), 72)}${N.has(p.exp) ? `<b class="f-exp num">${fmt(p.exp, 1)}</b>` : ""}</span>
+    ${vote}
+    <span class="f-nm">${N.esc(p.nome)}</span>
+    <span class="f-sub">${pp !== null ? `<span class="num"${low ? ' style="color:var(--edge-neg)"' : ""}>${pp}%</span> ` : ""}<i>${N.esc(fxText(p))}</i>${p.diffidato ? ' <span class="f-flag" title="One more yellow and he misses a round">!</span>' : ""}</span>
+  </button>`;
+}
+function chalk() {
+  return `<svg class="f-chalk h" viewBox="0 0 105 68" preserveAspectRatio="none" aria-hidden="true"><rect x="0" y="0" width="105" height="68"/><path d="M52.5 0v68"/><circle cx="52.5" cy="34" r="9.15"/><rect x="0" y="13.84" width="16.5" height="40.32"/><rect x="0" y="24.84" width="5.5" height="18.32"/><rect x="88.5" y="13.84" width="16.5" height="40.32"/><rect x="99.5" y="24.84" width="5.5" height="18.32"/></svg>
+    <svg class="f-chalk v" viewBox="0 0 68 105" preserveAspectRatio="none" aria-hidden="true"><rect x="0" y="0" width="68" height="105"/><path d="M0 52.5h68"/><circle cx="34" cy="52.5" r="9.15"/><rect x="13.84" y="0" width="40.32" height="16.5"/><rect x="24.84" y="0" width="18.32" height="5.5"/><rect x="13.84" y="88.5" width="40.32" height="16.5"/><rect x="24.84" y="99.5" width="18.32" height="5.5"/></svg>`;
+}
+function renderPitch(now) {
+  const el = N.$("#f-pitch"), adv = S.data.adv;
+  const st = feedState("adv");
+  if (st.k !== "ok") {
+    if (st.k !== "loading") N.patch(el, feedBox("adv", "No XI advice on file."));
+    return;
+  }
+  if (!adv.xi || !adv.xi.length) {
+    N.patch(el, emptyBox("No XI to show.", ` ${adv.error ? adv.error : "No upcoming round on file."}`));
+    return;
+  }
+  const locked = headState(adv, now).k === "locked";
+  const lines = ROLES.map((r) => `<div class="f-line" data-r="${r}">${adv.xi.filter((p) => p.R === r).map((p) => token(p, adv, S.data.trk, now, locked)).join("")}</div>`).join("");
+  N.patch(el, `<div class="f-pitch" role="group" aria-label="Recommended XI, ${N.esc(adv.module || "")}">${chalk()}${lines}<span class="f-module" aria-hidden="true">${N.esc(adv.module || "")}</span></div>
+    <p class="f-small f-key">The number on each crest is his expected fantavoto; the ring is the chance he plays${locked ? "; the tag is his fantavoto this round, or his kickoff" : ""}. Tap a player for the detail.</p>`);
+}
+function benchLabels(bench) {
+  const n = {};
+  return (bench || []).map((p) => { n[p.R] = (n[p.R] || 0) + 1; return p.R + n[p.R]; });
+}
+function renderBench() {
+  const el = N.$("#f-bench"), adv = S.data.adv;
+  el.parentElement.hidden = feedState("adv").k !== "ok";
+  if (feedState("adv").k !== "ok") { N.patch(el, ""); return; }
+  const bench = adv.bench || [];
+  const labels = benchLabels(bench);
+  N.$("#f-bench-sub").textContent = bench.length ? "in the league's order: the first of the same role comes on" : "";
+  const rail = el.querySelector(".f-rail"), left = rail ? rail.scrollLeft : 0;
+  const cards = bench.map((p, i) => {
+    const pp = pctOf(p.p_play);
+    return `<button type="button" class="f-bn" data-player="${N.esc(p.nome)}" aria-label="${N.esc(`Bench ${labels[i]}: ${p.nome}, ${p.team}. Open details`)}">
+      <span class="slot"><span>${labels[i]}</span><span>${N.esc(ROLE[p.R] || p.R)}</span></span>
+      ${N.plate(club(p.team), 40)}
+      <span style="min-width:0"><span class="nm" style="display:block">${N.esc(p.nome)}</span><span class="sm">${pp !== null ? `<span class="num">${pp}%</span> · ` : ""}${N.has(p.exp) ? `<span class="num">${fmt(p.exp, 1)}</span> exp` : ""}</span></span>
+    </button>`;
+  }).join("");
+  const trib = (adv.tribuna || []).map((p) => `<b>${N.esc(p.nome)}</b> (${N.esc(p.R)}, ${N.esc(p.team)})`).join(", ");
+  N.patch(el, (cards ? `<div class="f-rail" role="list">${cards}</div>` : emptyBox("No bench.", " The advice lists no substitutes.")) + (trib ? `<p class="f-trib">In the stands: ${trib}</p>` : ""));
+  const r2 = el.querySelector(".f-rail"); if (r2) r2.scrollLeft = left;
+}
+
+// ------------------------------------------------------------------ risks and news
+function renderAlerts(now) {
+  const el = N.$("#f-alerts"), adv = S.data.adv || {}, art = S.data.art || {};
+  const rows = [];
+  for (const p of adv.xi || []) {
+    const pp = pctOf(p.p_play);
+    if (pp !== null && pp < 60) rows.push({ k: "hard", html: `<b>${N.esc(p.nome)}</b> starts in your XI but plays <b class="num">${pp}%</b><small>Source: ${N.esc(ppSource(p.p_play_src))}</small>` });
+    if (p.diffidato) rows.push({ k: "soft", html: `<b>${N.esc(p.nome)}</b> is one yellow card from a ban<small>Starts in your XI</small>` });
+  }
+  const byWhy = new Map();
+  for (const p of adv.unavailable || []) { const w = p.inj || p.why || ""; if (!byWhy.has(w)) byWhy.set(w, []); byWhy.get(w).push(p); }
+  for (const [why, ps] of byWhy) rows.push({ k: "soft", html: `${ps.length === 1 ? `<b>${N.esc(ps[0].nome)}</b> (${N.esc(ps[0].team || "")}) is` : `<b>${ps.length} players</b> are`} not available${ps.length > 1 ? `: ${ps.map((p) => `${N.esc(p.nome)} (${N.esc(p.team || "")})`).join(", ")}` : ""}<small>${why ? `The advisor: ${N.esc(why)}` : ""}</small>` });
+  const risks = art.risks || {};
+  for (const r of risks.items || []) {
+    rows.push({ k: "hard", html: `<b>${N.esc(r.player)}</b>: ${N.esc(r.category)}<small>${r.link ? `<a href="${N.esc(r.link)}" target="_blank" rel="noopener">${N.esc(r.title)}</a>` : N.esc(r.title)}${r.source ? `, ${N.esc(r.source)}` : ""}${r.published ? `, <span data-age="${N.esc(r.published)}">${N.time.age(Date.parse(r.published), now)}</span> ago` : ""}</small>` });
+  }
+  if (!S.data.adv && !S.data.art) { N.patch(el, `<div class="n-skel" style="height:140px;margin-top:16px"></div>`); return; }
+  let note = "";
+  if (risks.state === "unreadable") note = emptyBox("The news file could not be read.", " Headline risks are missing from this list.", "error");
+  if (S.err.art) note = emptyBox("Couldn't load the headline risks.", ` ${S.err.art}`, "error");
+  N.patch(el, (rows.length
+    ? `<ul class="f-list">${rows.map((r) => `<li class="f-al" data-k="${r.k}">${N.icon(r.k === "hard" ? "alert" : "user", 18)}<span>${r.html}</span></li>`).join("")}</ul>`
+    : emptyBox("No risks on file.", " Every starter is likely to play, nobody is out and no headline flags an injury, a ban or a move.")) + note);
+}
+function renderNews(now) {
+  const el = N.$("#f-news");
+  const box = feedBox("news", "No news file yet.");
+  if (box) { N.patch(el, box); return; }
+  const items = S.data.news.items || [];
+  if (!items.length) { N.patch(el, emptyBox("No headlines on your players.", " The tracker job reads the feeds twice a day and keeps 14 days.")); return; }
+  const one = (it) => {
+    const when = it.published || it.seen_at;
+    return `<li class="f-nw"><a href="${N.esc(it.link)}" target="_blank" rel="noopener">${N.esc(it.title)}</a>
+      <div class="meta">${N.esc(it.source || "")}${when ? `, <span data-age="${N.esc(when)}">${N.time.age(Date.parse(when), now)}</span> ago` : ""}${(it.players || []).length ? `. <b>${it.players.map(N.esc).join(", ")}</b>` : ""}</div></li>`;
+  };
+  const head = items.slice(0, 4), rest = items.slice(4);
+  const open = el.querySelector("details") && el.querySelector("details").open;
+  N.patch(el, `<ul class="f-list">${head.map(one).join("")}</ul>` + (rest.length
+    ? `<details class="f-fold" style="margin-top:8px"${open ? " open" : ""}><summary>${rest.length} more headline${rest.length === 1 ? "" : "s"}</summary><div class="in"><ul class="f-list" style="margin-top:0">${rest.map(one).join("")}</ul></div></details>` : ""));
+}
+
+// ------------------------------------------------------------------ folds of This round
+function renderFixtures(now) {
+  const el = N.$("#f-fx"), adv = S.data.adv;
+  const fx = ((adv && adv.round_context && adv.round_context.fixtures) || []).slice().sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  N.$("#f-fx-sub").textContent = fx.length ? `${fx.length} matches, and who of yours plays in each` : "";
+  if (!fx.length) { N.patch(el, emptyBox("No fixture list for the round.", " The advice carries none.")); return; }
+  const mine = [...(adv.xi || []).map((p) => ({ ...p, s: "XI" })), ...(adv.bench || []).map((p) => ({ ...p, s: "bench" }))];
+  N.patch(el, `<div class="f-fx">${fx.map((f) => {
+    const ko = N.has(f.ts) ? f.ts * 1000 : null;
+    const done = ko !== null && now >= ko + MATCH_MS;
+    const who = mine.filter((p) => p.team === f.home || p.team === f.away);
+    return `<div class="f-fxc"${done ? " data-done" : ""}><span class="pl">${N.plate(club(f.home), 30)}${N.plate(club(f.away), 30)}</span>
+      <span class="t">${N.esc(f.home)} v ${N.esc(f.away)}<small>${ko ? `${N.time.when(ko, now)}${done ? ", played" : ""}` : "No kickoff on file"}</small></span><span></span>
+      ${who.length ? `<span class="mine">${who.map((p) => `${N.esc(p.nome)}${p.s === "bench" ? " (bench)" : ""}`).join(", ")}</span>` : ""}</div>`;
+  }).join("")}</div>`);
+}
+function renderSquad() {
+  const el = N.$("#f-squad"), trk = S.data.trk, adv = S.data.adv || {}, league = S.data.league || {};
+  const box = feedBox("trk", "No score file yet.");
+  if (box) { N.patch(el, box); return; }
+  const mine = ((league.teams || {})[league.my_team] || { roster: [] }).roster || [];
+  const paid = {}; mine.forEach((r) => { paid[r.nome] = r.paid; });
+  const a = {};
+  (adv.xi || []).forEach((p) => { a[p.nome] = { ...p, st: "xi", lab: "XI" }; });
+  const bl = benchLabels(adv.bench);
+  (adv.bench || []).forEach((p, i) => { a[p.nome] = { ...p, st: "bench", lab: `Bench ${bl[i]}` }; });
+  (adv.tribuna || []).forEach((p) => { a[p.nome] = { ...p, st: "stands", lab: "Stands" }; });
+  (adv.unavailable || []).forEach((p) => { a[p.nome] = { ...p, st: "out", lab: "Out" }; });
+  const players = (trk.players || []).slice();
+  mine.forEach((r) => { if (!players.some((p) => p.nome === r.nome)) players.push({ nome: r.nome, R: r.R, team: r.team, rounds: [] }); });
+  const nR = trk.rounds_played || 0;
+  const rounds = Array.from({ length: nR }, (_, i) => i + 1);
+  N.$("#f-squad-sub").textContent = `${players.length} players, ${nR} rounds of votes`;
+  const body = ROLES.map((role) => {
+    const rows = players.filter((p) => p.R === role).sort((x, y) => (y.live_level ?? -1) - (x.live_level ?? -1)).map((p) => {
+      const x = a[p.nome] || {};
+      const pp = pctOf(x.p_play);
+      const chips = rounds.map((r) => { const rr = (p.rounds || []).find((z) => z.round === r); const fv = rr ? rr.fantavoto : null;
+        return `<span class="f-fv" data-k="${fvKind(fv)}" title="Round ${r}${rr && N.has(rr.voto) ? ", voto " + fmt(rr.voto, 1) : ", no vote"}">${N.has(fv) ? fmt(fv, 1) : "sv"}</span>`; }).join("");
+      return `<tr><td><span class="who">${N.plate(club(p.team), 28)}<span>${plink(p.id ?? x.id, N.esc(p.nome))}<small>${N.esc(p.team || "")}</small></span></span></td>
+        <td><span class="f-st" data-k="${x.st || ""}">${N.esc(x.lab || "")}</span></td>
+        <td>${N.esc(fxText(x))}</td>
+        <td class="n">${fmt(x.exp, 2)}</td><td class="n" title="${N.esc(ppSource(x.p_play_src))}">${pp !== null ? pp + "%" : ""}</td>
+        <td class="n" title="${N.has(p.live_level) ? "Live level, prior " + fmt(p.prior_level, 2) : "Pre-season estimate: no vote yet"}">${N.has(p.live_level) ? fmt(p.live_level, 2) : fmt(p.prior_level, 2)}</td>
+        <td class="n">${fmt(p.points, 1)}</td><td class="n">${N.has(paid[p.nome]) ? paid[p.nome] : ""}</td>
+        <td><span class="f-fvs">${chips}</span></td></tr>`;
+    }).join("");
+    return rows ? `<tr class="grp"><td colspan="9">${ROLES_PL[role]}</td></tr>${rows}` : "";
+  }).join("");
+  N.patch(el, `<div class="f-tw"><table class="f-t"><thead><tr><th>Player</th><th>Round ${N.esc(adv.round ?? "")}</th><th>Opponent</th><th class="n">Exp</th><th class="n">Plays</th><th class="n">Level</th><th class="n">Points</th><th class="n">Paid</th><th>Fantavoti by round</th></tr></thead><tbody>${body}</tbody></table></div>`);
+}
+function renderPulse() {
+  const el = N.$("#f-pulse"), pu = S.data.pulse;
+  const box = feedBox("pulse", "No press-mood file yet.");
+  if (box) { N.patch(el, box); return; }
+  const ts = (pu.teams || []).slice().sort((a, b) => (b.pulse ?? -99) - (a.pulse ?? -99));
+  const nb = pu.nb_trained_on || {};
+  const n = N.has(nb.wins) || N.has(nb.losses) ? (nb.wins || 0) + (nb.losses || 0) : null;
+  N.$("#f-pulse-sub").textContent = ts.length ? "headlines of the last 7 days, scored by a model that learns from results" : "";
+  if (!ts.length) { N.patch(el, emptyBox("No press mood yet.", " The tracker job scores the headlines twice a day.")); return; }
+  N.patch(el, `<div class="f-pulse">${ts.map((t) => `<div class="f-pu" title="${N.esc((t.recent || []).map((r) => `[${r.source}] ${r.title}`).join("\n"))}">${N.plate(club(t.team), 28)}<span>${N.esc(t.team)}</span><b data-k="${t.pulse < 0 ? "neg" : ""}">${N.signed(t.pulse, 1)}</b></div>`).join("")}</div>
+    <p class="f-small">${n !== null ? `The model is trained on <b>${n}</b> results` : "Nothing says what the model is trained on"}${N.has(pu.pending_labels) ? `; ${pu.pending_labels} headlines wait for a result to learn from.` : "."} A mood is not measured against the votes: read it as colour, not as a forecast.</p>`);
+}
+
+// ------------------------------------------------------------------ Market
+function renderMarket() {
+  const fa = N.$("#f-fa"), sv = S.data.sv;
+  const box = feedBox("sv", "No free-agent radar yet.");
+  if (box) N.patch(fa, box);
+  else {
+    const picks = sv.picks || {};
+    const roles = ROLES.filter((r) => (picks[r] || []).length);
+    if (!S.role || !roles.includes(S.role)) S.role = roles.find((r) => (picks[r] || []).some((x) => x.upgrade_over)) || roles[0] || null;
+    N.$("#f-fa-sub").textContent = N.has(sv.n_free) ? `${sv.n_free} free in the list; the best per role by p(plays) × level` : "";
+    if (!roles.length) N.patch(fa, emptyBox("No free agents scored yet.", " The tracker job builds the radar twice a day."));
+    else {
+      const list = (picks[S.role] || []).map((x) => {
+        const pp = pctOf(x.p_play);
+        return `<li>${N.plate(club(x.team), 44)}<div style="min-width:0"><div class="nm">${plink(x.id, N.esc(x.nome))}${x.diffidato ? ' <span class="f-flag" title="One more yellow and he misses a round">!</span>' : ""}</div>
+          <div class="sm">${N.esc(x.team)}${pp !== null ? `, plays <span class="num">${pp}%</span>` : ""}${N.has(x.level) ? `, level <span class="num">${fmt(x.level, 2)}</span>` : ""}</div></div>
+          <div class="val num">${fmt(x.score, 2)}<small>value</small></div>
+          ${x.upgrade_over ? `<div class="up">Better than your <b>${N.esc(x.upgrade_over)}</b></div>` : ""}</li>`;
+      }).join("");
+      N.patch(fa, `<div class="f-roles" role="group" aria-label="Role">${roles.map((r) => `<button type="button" data-role="${r}" aria-pressed="${r === S.role}">${ROLES_SHORT[r]} <span class="muted num">${picks[r].length}</span></button>`).join("")}</div><ul class="f-fa">${list}</ul>`);
+    }
+  }
+  const tr = N.$("#f-tr"), str = N.$("#f-str"), t = S.data.tr;
+  const tbox = feedBox("tr", "No trade scan yet.");
+  if (tbox) { N.patch(tr, tbox); N.patch(str, ""); return; }
+  const ws = t.windows || [];
+  N.$("#f-tr-sub").textContent = ws.length ? "swaps where both teams' best XI gets better, which is why they would say yes" : "";
+  const card = (w) => `<li><div class="who">with <b>${N.esc(w.rival)}</b></div>
+      <div class="sw"><div><div class="l">You give, ${N.esc(ROLE[w.give_R] || w.give_R)}</div><div class="p">${N.esc(w.give)}</div><div class="l num">${fmt(w.give_score, 2)}</div></div>${N.icon("right", 18)}
+      <div><div class="l">You get, ${N.esc(ROLE[w.get_R] || w.get_R)}</div><div class="p">${N.esc(w.get)}</div><div class="l num">${fmt(w.get_score, 2)}</div></div></div>
+      <div class="gain"><span><b class="num">${N.signed(w.my_gain, 2)}</b>your XI</span><span><b class="num">${N.signed(w.their_gain, 2)}</b>theirs</span></div></li>`;
+  const wasOpen = tr.querySelector("details") && tr.querySelector("details").open;
+  N.patch(tr, ws.length ? `<ul class="f-tr">${ws.slice(0, 3).map(card).join("")}</ul>` + (ws.length > 3
+      ? `<details class="f-fold" style="margin-top:10px"${wasOpen ? " open" : ""}><summary>${ws.length - 3} more trade${ws.length - 3 === 1 ? "" : "s"} <small>smaller gains for you</small></summary><div class="in"><ul class="f-tr" style="margin-top:0">${ws.slice(3).map(card).join("")}</ul></div></details>` : "")
+    : emptyBox("No trade helps both sides right now.", " The scan runs with the tracker job."));
+  const sts = (t.strengths || []).filter((s) => N.has(s.strength)).slice().sort((a, b) => b.strength - a.strength);
+  if (!sts.length) { N.patch(str, emptyBox("No squad strengths on file.", "")); return; }
+  const lo = Math.min(...sts.map((s) => s.strength)), hi = Math.max(...sts.map((s) => s.strength));
+  N.patch(str, `<ol class="f-bars">${sts.map((s) => `<li class="${s.me ? "me" : ""}"><span>${N.esc(s.team)}${s.me ? " (you)" : ""}</span><span class="bar"><i style="width:${hi > lo ? 18 + 82 * (s.strength - lo) / (hi - lo) : 100}%"></i></span><span class="v">${fmt(s.strength, 1)}</span></li>`).join("")}</ol>
+    <p class="f-small">The bars start at the weakest team's strength, so the gaps read larger than they are.</p>`);
+}
+
+// ------------------------------------------------------------------ League
+// a round whose matches are still being played is not a scored round: its bar is drawn as in play
+// and it is left out of the season's total, its share and its mean (the tracker counts it as played)
+function seasonTotals(trk, adv, nowMs) {
+  const rs = ((trk && trk.rounds) || []).filter((r) => r.settable && N.has(r.settable.total));
+  const fx = (adv && adv.round_context && adv.round_context.fixtures) || [];
+  const lastKo = fx.reduce((m, f) => (N.has(f.ts) ? Math.max(m, f.ts * 1000) : m), -Infinity);
+  const live = adv && N.has(adv.round) && fx.length && lastKo + MATCH_MS > nowMs ? adv.round : null;
+  const done = rs.filter((r) => r.round !== live);
+  if (!done.length) return { live, n: 0, rounds: rs, settable: null, hindsight: null, mean: null };
+  const sum = (k) => done.reduce((a, r) => (r[k] && N.has(r[k].total) ? a + r[k].total : NaN), 0);
+  const settable = sum("settable"), hindsight = sum("hindsight");
+  return { live, n: done.length, rounds: rs, settable, hindsight: Number.isNaN(hindsight) ? null : hindsight, mean: settable / done.length };
+}
+function spark(rounds, live) {
+  const rs = (rounds || []).filter((r) => r.settable && N.has(r.settable.total));
+  if (!rs.length) return "";
+  const max = Math.max(...rs.map((r) => Math.max(r.settable.total, (r.hindsight && r.hindsight.total) || 0)));
+  const w = 100 / rs.length;
+  const bars = rs.map((r, i) => {
+    const hz = r.hindsight && N.has(r.hindsight.total) ? r.hindsight.total : null;
+    const x = i * w + w * 0.18, bw = w * 0.64;
+    const lv = r.round === live;
+    return `${hz !== null && !lv ? `<rect class="h" x="${x}" y="${130 - 120 * hz / max}" width="${bw}" height="${120 * hz / max}" rx="0.6"><title>Round ${r.round}: ${fmt(hz, 1)} with hindsight</title></rect>` : ""}
+      <rect class="s${lv ? " lv" : ""}" x="${x + bw * 0.2}" y="${130 - 120 * r.settable.total / max}" width="${bw * 0.6}" height="${120 * r.settable.total / max}" rx="0.6"><title>Round ${r.round}: ${fmt(r.settable.total, 1)} from the best XI set before it${lv ? ", so far: its matches are still being played" : ""}</title></rect>`;
+  }).join("");
+  return `<svg class="f-spark" viewBox="0 0 100 130" preserveAspectRatio="none" role="img" aria-label="Points per round">${bars}</svg>
+    <div class="f-legend"><span><i style="background:var(--flood-2)"></i>best XI set before the round</span><span><i style="background:rgba(236,232,218,.18)"></i>best XI with hindsight</span>${N.has(live) && rs.some((r) => r.round === live) ? `<span><i class="lv"></i>round ${live} so far</span>` : ""}</div>`;
+}
+function renderLeague(now) {
+  const trk = S.data.trk;
+  const sbox = feedBox("trk", "No score file yet.");
+  const se = N.$("#f-season");
+  if (sbox) N.patch(se, sbox);
+  else {
+    const tot = seasonTotals(trk, S.data.adv, now);
+    const eff = N.has(tot.settable) && tot.hindsight ? (100 * tot.settable) / tot.hindsight : null;
+    N.$("#f-season-sub").textContent = tot.n ? `${tot.n} round${tot.n === 1 ? "" : "s"} scored from the votes${N.has(tot.live) && tot.rounds.some((r) => r.round === tot.live) ? `; round ${tot.live} is still being played and is not counted` : ""}` : "";
+    N.patch(se, N.has(tot.settable) ? `<div class="f-season"><div><div class="big num">${fmt(tot.settable, 1)}</div>
+      <p class="cap">points from the best XI that could be set before each round${N.has(tot.hindsight) ? `, against <b>${fmt(tot.hindsight, 1)}</b> with hindsight${eff !== null ? `: <b>${fmt(eff, 1)}%</b> of the most there was` : ""}` : ""}. <b>${fmt(tot.mean, 1)}</b> a round.</p></div><div>${spark(tot.rounds, tot.live)}</div></div>`
+      : emptyBox("No round scored yet.", " The tracker scores a round once its votes are out."));
+  }
+  // next opponent: the rivals file, with its own age; its numbers are its own run's
+  const riv = S.data.riv, nx = N.$("#f-next");
+  const rbox = feedBox("riv", "No rival matrix yet.");
+  if (rbox) { N.patch(nx, rbox); N.patch(N.$("#f-riv"), rbox); }
+  else {
+    const byTeam = {}; (riv.rivals || []).forEach((r) => { byTeam[r.team] = r; });
+    const me = riv.me || {}, adv = S.data.adv || {};
+    const age = riv.generated_at ? `<span data-age="${N.esc(riv.generated_at)}">${N.time.age(Date.parse(riv.generated_at), now)}</span> ago` : "at an unknown time";
+    N.$("#f-next-sub").textContent = "";
+    const cards = (riv.next_opponents || []).map((n) => {
+      const r = n.opponent && byTeam[n.opponent];
+      return `<div class="f-nx"><div class="c">${N.esc(n.competition)}, league round ${N.esc(n.league_round ?? "")}${n.opponent ? (n.home ? ", at home" : ", away") : ""}</div>
+        <div class="o">${n.opponent ? N.esc(n.opponent) : "Rest round"}</div>
+        ${r ? `<div class="p">${N.has(r.p_win) ? `<span><b class="num">${fmtP(r.p_win)}</b>win</span>` : ""}${N.has(r.p_draw) ? `<span><b class="num">${fmtP(r.p_draw)}</b>draw</span>` : ""}${N.has(r.p_loss) ? `<span><b class="num">${fmtP(r.p_loss)}</b>loss</span>` : ""}</div>
+          <p class="f-small">Their ${N.esc(r.module || "")} expects <b class="num">${fmt(r.total, 1)}</b>${r.module_src === "stimato" ? " (their module is estimated)" : ""}.</p>` : ""}</div>`;
+    }).join("");
+    const mismatch = N.has(me.total) && N.has(adv.total) && Math.abs(me.total - adv.total) >= 0.5;
+    N.patch(nx, (cards ? `<div class="f-next">${cards}</div>` : emptyBox("No next opponent on file.", " The league calendars are not imported, or the season is over.")) +
+      `<p class="f-small">From the rival run of ${age}${N.has(riv.round) ? ` for round ${N.esc(riv.round)}` : ""}, which put your XI at <b class="num">${fmt(me.total, 1)}</b> points${mismatch ? `; the advice on this page now says <b class="num">${fmt(adv.total, 1)}</b>, so these chances are of the older XI` : ""}. A draw here is both teams under the first goal threshold.</p>`);
+    renderRivals(riv, now);
+  }
+  renderTable();
+  renderLedger();
+  renderRosters();
+}
+function fmtP(x) {
+  if (!N.has(x)) return "";
+  const p = x * 100;
+  return p > 0 && p < 1 ? "<1%" : Math.round(p) + "%";
+}
+function renderRivals(riv, now) {
+  const el = N.$("#f-riv"), rs = riv.rivals || [];
+  N.$("#f-riv-sub").textContent = rs.length ? `${rs.length} teams, their predicted XI and how to play them` : "";
+  if (!rs.length) { N.patch(el, emptyBox("No rivals computed.", "")); return; }
+  const next = new Set((riv.next_opponents || []).map((n) => n.opponent).filter(Boolean));
+  const sorted = rs.slice().sort((a, b) => (next.has(b.team) ? 1 : 0) - (next.has(a.team) ? 1 : 0));
+  N.patch(el, `<div class="f-tw"><table class="f-t"><thead><tr><th>Team</th><th>Module</th><th class="n">They expect</th><th class="n">You win</th><th class="n">Draw</th><th>How to play them</th></tr></thead><tbody>${sorted.map((r) => {
+    let adv = "Your standard XI";
+    if (r.alt) adv = `${r.alt.lambda > 0 ? "More risk" : "More solidity"}: ${(r.alt.in || []).map(N.esc).join(", ")} in for ${(r.alt.out || []).map(N.esc).join(", ")}${N.has(r.alt.p_win) ? `, win ${fmtP(r.alt.p_win)}` : ""}`;
+    return `<tr class="${next.has(r.team) ? "me" : ""}"><td>${N.esc(r.team)}${next.has(r.team) ? " (next)" : ""}${r.n_missing ? ` <span class="muted" title="Players not in the list: the total is too low">+${r.n_missing} unknown</span>` : ""}</td><td>${N.esc(r.module || "")}</td><td class="n">${fmt(r.total, 1)}</td><td class="n">${fmtP(r.p_win)}</td><td class="n">${fmtP(r.p_draw)}</td><td>${adv}</td></tr>`;
+  }).join("")}</tbody></table></div><p class="f-small">P(win) is a normal approximation on the two expected totals, with a spread per player measured on two seasons of votes; both totals include the defence modifier.</p>`);
+}
+function renderTable() {
+  const el = N.$("#f-table"), st = S.data.st;
+  const box = feedBox("st", "No league table on file.");
+  if (box) { N.patch(el, box); return; }
+  const comps = Object.entries(st.competitions || {});
+  const played = comps.filter(([, c]) => (c.rounds_played || 0) > 0 && Object.keys(c.tables || {}).length);
+  const my = (S.data.league && S.data.league.my_team) || "";
+  if (!played.length) {
+    N.patch(el, emptyBox("No league round in the calendars yet.", ` ${comps.length ? comps.map(([n]) => n).join(" and ") + ": " : ""}the table is built from the score cells of the league calendars. Export both calendars from the league site after each round and import them; the tracker job reads them.`));
+    return;
+  }
+  N.patch(el, played.map(([n, c]) => Object.entries(c.tables || {}).map(([g, rows]) => `<h3 style="font-weight:700;font-size:15px;margin:16px 0 4px">${N.esc(n)}${g ? `, group ${N.esc(g)}` : ""} <small class="muted" style="font-weight:400">${c.rounds_played} rounds</small></h3>
+    <div class="f-tw"><table class="f-t"><thead><tr><th class="n">#</th><th>Team</th><th class="n">Pts</th><th class="n">P</th><th class="n">W-D-L</th><th class="n">Goals</th><th class="n">Fanta pts</th></tr></thead><tbody>${rows.map((r, i) => `<tr class="${r.team === my ? "me" : ""}"><td class="n">${i + 1}</td><td>${N.esc(r.team)}</td><td class="n">${N.esc(r.pts)}</td><td class="n">${N.esc(r.g)}</td><td class="n">${r.w}-${r.d}-${r.l}</td><td class="n">${r.gf}:${r.gs}</td><td class="n">${fmt(r.fp, 1)}</td></tr>`).join("")}</tbody></table></div>`).join("")).join(""));
+}
+function renderLedger() {
+  const el = N.$("#f-led"), led = S.data.led;
+  const box = feedBox("led", "No forecast ledger yet.");
+  if (box) { N.patch(el, box); return; }
+  const L = ledgerRows(led, S.data.trk && S.data.trk.season);
+  if (L.state === "other_season") { N.patch(el, emptyBox("The ledger on file is another season's.", ` It holds ${L.season}; this season's first forecast is frozen at the next deadline.`)); return; }
+  if (L.state === "none") { N.patch(el, emptyBox("No forecast frozen yet.", " A round's forecast is frozen at its deadline and graded once its votes are out.")); return; }
+  const rec = L.rows.filter((r) => r.status === "reconciled");
+  N.$("#f-led-sub").textContent = `${rec.length} rounds graded`;
+  const STAT = { reconciled: "Graded", frozen: "Frozen, waits for the votes", open: "Open, before the deadline" };
+  const table = `<div class="f-tw"><table class="f-t"><thead><tr><th>Round</th><th>Module</th><th class="n">Forecast</th><th>State</th><th class="n" title="Mean absolute error of the fantavoto">Error</th><th class="n" title="Forecast minus the vote, on average">Bias</th><th class="n" title="Brier score of p(plays)">Plays Brier</th></tr></thead><tbody>${L.rows.map((r) => r.gap
+    ? `<tr class="gap"><td colspan="7">${r.from === r.to ? `Round ${r.from}` : `Rounds ${r.from} to ${r.to}`}: no forecast on file</td></tr>`
+    : `<tr><td>Round ${N.esc(r.round)}</td><td>${N.esc(r.module || "")}</td><td class="n">${fmt(r.predicted_total, 1)}</td><td>${STAT[r.status]}</td><td class="n">${fmt(r.mae_fv, 2)}</td><td class="n">${N.signed(r.bias_fv, 2)}</td><td class="n">${fmt(r.play_brier, 3)}</td></tr>`).join("")}</tbody></table></div>`;
+  const cal = Object.entries(led.calibration || {}).sort((a, b) => (b[1].n || 0) - (a[1].n || 0));
+  const wasOpen = el.querySelector("details") && el.querySelector("details").open;
+  const calHtml = cal.length ? `<details class="f-fold" style="margin-top:14px"${wasOpen ? " open" : ""}><summary>How well p(plays) is calibrated, by source <small>${cal.reduce((s, [, c]) => s + (c.n || 0), 0)} player-rounds</small></summary><div class="in"><div class="f-tw"><table class="f-t"><thead><tr><th>Source</th><th class="n">Player-rounds</th><th class="n">Said</th><th class="n">Played</th><th class="n">Off by</th></tr></thead><tbody>${cal.map(([k, c]) => `<tr><td>${N.esc(ppSource(k))}</td><td class="n">${N.esc(c.n)}</td><td class="n">${fmtP(c.predicted_rate)}</td><td class="n">${fmtP(c.realized_rate)}</td><td class="n">${N.has(c.predicted_rate) && N.has(c.realized_rate) ? N.signed((c.realized_rate - c.predicted_rate) * 100, 0) + " pts" : ""}</td></tr>`).join("")}</tbody></table></div><p class="f-small">A source with a handful of player-rounds says little either way.</p></div></details>` : "";
+  N.patch(el, table + calHtml);
+}
+function renderRosters() {
+  const el = N.$("#f-rost"), lg = S.data.league;
+  const box = feedBox("league", "No league rosters imported.");
+  if (box) { N.patch(el, box); return; }
+  const names = Object.keys(lg.teams || {}).sort((a, b) => (a === lg.my_team ? -1 : b === lg.my_team ? 1 : a.localeCompare(b)));
+  N.$("#f-rost-sub").textContent = names.length ? `${names.length} teams${lg.generated_at ? ", imported " : ""}` : "";
+  if (lg.generated_at) N.$("#f-rost-sub").innerHTML = `${names.length} teams, imported <span data-age="${N.esc(lg.generated_at)}"></span> ago`;
+  const open = new Set(N.$$("details[data-team]", el).filter((d) => d.open).map((d) => d.dataset.team));
+  N.patch(el, names.length ? `<div class="f-rost">${names.map((t) => {
+    const tm = lg.teams[t];
+    const rows = ROLES.flatMap((r) => (tm.roster || []).filter((p) => p.R === r).sort((a, b) => (b.paid || 0) - (a.paid || 0))
+      .map((p) => `<li><i>${r}</i><span>${plink(p.id, N.esc(p.nome))} <span class="muted">${N.esc(p.team)}</span></span><span class="num">${N.esc(p.paid ?? "")}</span></li>`)).join("");
+    const un = (tm.unmatched || []).map((u) => N.esc(u.nome)).join(", ");
+    return `<details data-team="${N.esc(t)}"${open.has(t) ? " open" : ""}><summary>${N.esc(t)}${t === lg.my_team ? " (you)" : ""}<small>${(tm.roster || []).length} players, ${N.esc(tm.spent ?? "")} credits</small></summary><ol>${rows}</ol>${un ? `<p class="f-small" style="padding:0 14px 12px">Not in the list yet: ${un}</p>` : ""}</details>`;
+  }).join("")}</div>` : emptyBox("No rosters imported.", " Import the league export to see every team."));
+}
+
+// ------------------------------------------------------------------ the player sheet
+function findPlayer(nome) {
+  const adv = S.data.adv || {};
+  for (const [list, lab] of [[adv.xi, "Starts in your XI"], [adv.bench, "On your bench"], [adv.tribuna, "In the stands"], [adv.unavailable, "Not available"]]) {
+    const p = (list || []).find((x) => x.nome === nome);
+    if (p) return { p, lab };
+  }
+  return null;
+}
+function openPlayer(nome) {
+  const hit = findPlayer(nome);
+  if (!hit) return;
+  const { p, lab } = hit, now = Date.now();
+  const trkP = ((S.data.trk && S.data.trk.players) || []).find((x) => x.nome === nome) || {};
+  const nR = (S.data.trk && S.data.trk.rounds_played) || 0;
+  const bars = Array.from({ length: nR }, (_, i) => { const rr = (trkP.rounds || []).find((z) => z.round === i + 1);
+    return rr && N.has(rr.fantavoto) ? `<i style="height:${Math.max(6, Math.min(100, (rr.fantavoto / 12) * 100))}%" title="Round ${i + 1}: ${fmt(rr.fantavoto, 1)}"></i>` : `<i data-k="sv" title="Round ${i + 1}: no vote"></i>`; }).join("");
+  const f = fixtureOf(p.team, (S.data.adv || {}).round_context);
+  const notes = [
+    p.diffidato ? "<b>One yellow from a ban.</b>" : "",
+    p.congested ? `Short rest: <b>${N.esc(p.rest_d)} days</b> since ${N.esc(p.last_comp || "his last match")} (measured to change the vote by about nothing; the line-ups already price the rotation).` : "",
+    N.has(p.rigorista) ? "Takes penalties." : "",
+    p.why ? `The advisor: ${N.esc(p.why)}` : "",
+  ].filter(Boolean);
+  N.sheet({
+    icon: "user", title: p.nome, sub: `${p.team}, ${ROLE[p.R] || p.R}. ${lab}`,
+    body: `<div class="f-ps">
+        <div><b class="num">${fmt(p.exp, 1) || "–"}</b><span>expected fantavoto</span></div>
+        <div><b class="num">${N.has(p.p_play) ? pctOf(p.p_play) + "%" : "–"}</b><span>plays</span></div>
+        <div><b class="num">${N.has(p.p_goal) ? fmtP(p.p_goal) : "–"}</b><span>scores${N.has(p.p_assist) ? `, assist ${fmtP(p.p_assist)}` : ""}</span></div>
+      </div>
+      <p class="f-pl">${f && N.has(f.ts) ? `<b>${N.esc(f.home)} v ${N.esc(f.away)}</b>, ${N.time.when(f.ts * 1000, now)} ${N.time.zone(f.ts * 1000)}. ` : N.has(p.opp) ? `${N.esc(fxText(p))}. ` : ""}Chance he plays from ${N.esc(ppSource(p.p_play_src))}.${N.has(p.exp_voto) ? ` Expected voto ${fmt(p.exp_voto, 2)} before bonuses.` : ""}</p>
+      ${notes.length ? `<p class="f-pl">${notes.join(" ")}</p>` : ""}
+      ${nR ? `<div class="f-hist" aria-label="Fantavoto by round">${bars}</div><p class="f-small">Fantavoto by round, 1 to ${nR}${N.has(trkP.live_level) ? `. Live level ${fmt(trkP.live_level, 2)}` : ""}${N.has(trkP.points) ? `, ${fmt(trkP.points, 1)} points` : ""}.</p>` : ""}
+      ${N.has(p.id) ? `<p class="f-pl"><a href="https://www.fantacalcio.it/serie-a/squadre/p/p/${encodeURIComponent(p.id)}" target="_blank" rel="noopener">Open his page on fantacalcio.it</a></p>` : ""}`,
+    actions: [{ label: "Close" }],
+  });
+}
+
+// ------------------------------------------------------------------ tabs, loading, rebuild
+function selectTab(name, focus) {
+  if (!["round", "market", "league"].includes(name)) name = "round";
+  S.tab = name;
+  for (const b of N.$$(".f-tabs [role=tab]")) {
+    const on = b.dataset.tab === name;
+    b.setAttribute("aria-selected", String(on));
+    b.tabIndex = on ? 0 : -1;
+    if (on && focus) b.focus();
+  }
+  for (const p of N.$$(".f-panel")) p.hidden = p.id !== "p-" + name;
+  N.$("#f-head").toggleAttribute("data-compact", name !== "round");
+  if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+}
+function renderAll() {
+  const now = Date.now();
+  renderHead(now); renderPitch(now); renderBench(); renderAlerts(now); renderNews(now);
+  renderFixtures(now); renderSquad(); renderPulse(); renderMarket(); renderLeague(now);
+  const upd = N.$("#f-upd");
+  const adv = S.data.adv;
+  if (adv && adv.generated_at) N.patch(upd, `Advice built <span data-age="${N.esc(adv.generated_at)}">${N.time.age(Date.parse(adv.generated_at), now)}</span> ago`);
+  N.tick();
+}
+async function fetchFeed(key, q) {
+  const r = await fetch(FEEDS[key] + (q || ""), { headers: { Accept: "application/json" } });
+  if (!r.ok) throw new Error(`${FEEDS[key]} answered ${r.status}`);
+  return r.json();
+}
+async function loadAll() {
+  const keys = Object.keys(FEEDS);
+  const out = await Promise.allSettled(keys.map((k) => fetchFeed(k)));
+  out.forEach((o, i) => {
+    const k = keys[i];
+    if (o.status === "fulfilled") { S.data[k] = o.value; delete S.err[k]; }
+    else S.err[k] = (o.reason && o.reason.message) || "failed";
+  });
+  S.loadedAt = Date.now();
+  renderAll();
+}
+async function rebuild() {
+  const btn = N.$("#f-rebuild");
+  btn.disabled = true;
+  const steps = [["trk", "Score the rounds from the live votes"], ["adv", "Rebuild the XI advice"], ["news", "Read the news feeds"]];
+  const w = N.wait({ title: "Rebuilding the advice", sub: "Reads the vote, line-up and news sites. Nothing is sent and your team is not changed.", steps: steps.map((s) => s[1]) });
+  let ok = true;
+  for (let i = 0; i < steps.length; i++) {
+    w.step(i, "running");
+    try { S.data[steps[i][0]] = await fetchFeed(steps[i][0], "?refresh=1"); delete S.err[steps[i][0]]; w.step(i, "done"); }
+    catch (e) { ok = false; w.step(i, "failed", e.message); }
+  }
+  await loadAll();
+  w.finish(ok ? "Done. The page shows the new advice." : "Some steps failed; the page shows what was on file.", ok);
+  btn.disabled = false;
+}
+function startFanta() {
+  const tabs = N.$(".f-tabs");
+  tabs.addEventListener("click", (e) => { const b = e.target.closest("[role=tab]"); if (b) selectTab(b.dataset.tab); });
+  tabs.addEventListener("keydown", (e) => {
+    const order = ["round", "market", "league"], i = order.indexOf(S.tab);
+    if (e.key === "ArrowRight") { e.preventDefault(); selectTab(order[(i + 1) % 3], true); }
+    if (e.key === "ArrowLeft") { e.preventDefault(); selectTab(order[(i + 2) % 3], true); }
+    if (e.key === "Home") { e.preventDefault(); selectTab("round", true); }
+    if (e.key === "End") { e.preventDefault(); selectTab("league", true); }
+  });
+  window.addEventListener("hashchange", () => selectTab(location.hash.slice(1)));
+  selectTab(location.hash.slice(1) || "round");
+  N.$("#fanta").addEventListener("click", (e) => {
+    const t = e.target.closest("[data-player]");
+    if (t) { openPlayer(t.dataset.player); return; }
+    const r = e.target.closest("[data-role]");
+    if (r) { S.role = r.dataset.role; renderMarket(); }
+  });
+  N.$("#f-rebuild").addEventListener("click", rebuild);
+  loadAll();
+  // the N.live rules for ten feeds: re-render from the cache every 30 s, re-fetch every 60 s while visible
+  setInterval(renderAll, 30000);
+  setInterval(() => { if (document.visibilityState === "visible") loadAll(); }, 60000);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && Date.now() - (S.loadedAt || 0) > 30000) loadAll(); });
+}
+startFanta();
+</script>
+{% endblock %}
