@@ -640,67 +640,71 @@ def test_no_second_dashboard_file_is_written_or_read():
     assert "_load_json(DATA_DIR / \"performance_dashboard.json\")" not in inspect.getsource(W)
 
 
-@pytest.mark.parametrize(("gate", "monitor", "said", "not_said"), [
-    (GATE_HALVED, MONITOR_KEYLESS,
-     ["stakes at 50%", "Drawdown 18.7% approaching limit", "every bet is paper", "&lt;no key&gt;", ">2 issues<"],
-     ["LOW", "Football-Data", "<no key>", "All systems healthy"]),
-    ({"allow_betting": False, "reduce_stakes": False, "stake_multiplier": 0, "reason": "Drawdown 26% over the limit"},
-     {**MONITOR_KEYLESS, "issues": [], "checks": {"odds_api_key": {"status": "OK", "detail": "Key valid, 480 of 500"}}},
-     ["betting paused", "Betting paused: Drawdown 26% over the limit", "Key valid, 480 of 500", "dot--green"],
-     ["stakes at", "every bet is paper"]),
-    # a stopped family: betting is "allowed" and the one family that bets has no real stakes
-    ({"allow_betting": True, "reduce_stakes": False, "stake_multiplier": 1.0, "reason": "All checks passed",
-      "stopped": ["O/U (12 bets, -23.4% ROI)"]},
-     {**MONITOR_KEYLESS, "issues": [], "checks": {"odds_api_key": {"status": "OK", "detail": "Key valid, 480 of 500"}}},
-     ["real stakes off: O/U (12 bets, -23.4% ROI)",
-      "Real stakes off on O/U (12 bets, -23.4% ROI): its selections go on paper"],
-     ["no restriction", "All systems healthy"]),
-    (None, None, ["no risk verdict on file", "No monitor report on file", "not checked yet"], ["no restriction"]),
-    ("unreadable", "unreadable",
-     ["risk verdict unreadable", "The risk gate verdict could not be read: risk_state.json is not valid JSON",
-      "The monitor report could not be read: health_status.json has no 'overall_status'"],
-     ["no restriction", "no risk verdict on file", "No monitor report on file"]),
+OK_STATUS = {"level": "ok", "headline": "all clear", "issues": [], "checked_at": "2026-12-07T16:09:00+00:00"}
+WARN_STATUS = {"level": "warning", "headline": "1 issue",
+               "issues": [{"level": "warning", "text": "Last odds fetch 73.5h ago <threshold: 24h>"}],
+               "checked_at": "2026-12-07T16:09:00+00:00"}
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
+@pytest.mark.parametrize(("status", "gate", "gate_problem", "level", "said", "not_said"), [
+    # the verdict says nothing and the gate restricts nothing: the one case that may say so
+    (OK_STATUS, {"allow_betting": True, "reduce_stakes": False, "stake_multiplier": 1.0, "reason": "", "stopped": []}, "",
+     "ok", ["All checks pass."], ["Stakes at", "paused"]),
+    # an issue line: never "All checks pass", the line escaped
+    (WARN_STATUS, None, "", "warning",
+     ["One thing needs a look.", "&lt;threshold: 24h&gt;", "No risk verdict on file yet"],
+     ["All checks pass", "<threshold"]),
+    # a clean report under a halved stake: the lamp is not green and the headline says it
+    (OK_STATUS, GATE_HALVED | {"stopped": []}, "", "warning",
+     ["Checks pass. Stakes are cut.", "Stakes at 50%: Drawdown 18.7% approaching limit", "the dot does not carry it"],
+     ["All checks pass."]),
+    (OK_STATUS, {"allow_betting": False, "reduce_stakes": False, "stake_multiplier": 0,
+                 "reason": "Drawdown 26% over the limit", "stopped": []}, "", "critical",
+     ["Checks pass. Betting is paused.", "Betting paused: Drawdown 26% over the limit"], ["All checks pass."]),
+    (OK_STATUS, {"allow_betting": True, "reduce_stakes": False, "stake_multiplier": 1.0, "reason": "All checks passed",
+                 "stopped": ["O/U (12 bets, -23.4% ROI)"]}, "", "warning",
+     ["Real stakes off on O/U (12 bets, -23.4% ROI)"], ["All checks pass."]),
+    # a gate that could not be read is not "no restriction"
+    (OK_STATUS, None, "risk_state.json is not valid JSON", "warning",
+     ["could not be read: risk_state.json is not valid JSON"], ["All checks pass."]),
+    # unknown is not ok, and no verdict at all is not ok either
+    ({"level": "unknown", "headline": "?", "issues": [], "checked_at": None}, None, "", "unknown",
+     ["Status unknown."], ["All checks pass"]),
+    (None, None, "", "unknown", ["Status unknown.", "api_status answered 500"], ["All checks pass"]),
 ])
-def test_the_system_pages_health_card_draws_what_the_gate_and_the_monitor_said(tmp_path, gate, monitor, said, not_said):
-    """The card is run in node on the payload: `node --check` does not see a
-    call to a helper the page never defined."""
+def test_the_system_pages_verdict_never_says_ok_beside_a_problem(tmp_path, status, gate, gate_problem, level,
+                                                                   said, not_said):
+    """The top of /system is the dot's own verdict (`/api/status`) and the
+    risk gate's own file, run in node: it said "Healthy" while the stakes were
+    halved, and the old card drew "All systems healthy" over issue lines."""
     with W.app.test_client() as client:
         html = client.get("/system").get_data(as_text=True)
     script = "\n".join(block["body"] for block in _inline_scripts(html))
-    problems = {"risk_gate_problem": "", "monitor_problem": ""}
-    if gate == "unreadable":
-        gate, monitor = None, None
-        problems = {"risk_gate_problem": "risk_state.json is not valid JSON",
-                    "monitor_problem": "health_status.json has no 'overall_status'"}
-    served_monitor = None if monitor is None else {
-        "timestamp": monitor["timestamp"], "overall_status": monitor["overall_status"],
-        "issues": [{"level": level, "text": text} for level, text in monitor["issues"]],
-        "odds_api_key": monitor["checks"]["odds_api_key"],
-    }
-    payload = {"data_freshness": {}, "bankroll_health": {"current_bankroll": 1019.19, "drawdown": 0.187},
-               "risk_gate": gate, "monitor": served_monitor, **problems}
+    payload = {"status": status, "risk_gate": gate, "risk_gate_problem": gate_problem,
+               "problems": {} if status else {"status": "api_status answered 500"}}
     program = "\n".join([
-        "const body = { innerHTML: '' };",
-        "const badge = { textContent: '', style: {} };",
-        # the page escapes through the DOM (textContent -> innerHTML): the same thing, spelled out
-        "const element = () => ({ set textContent(v) { this.innerHTML = String(v).replace(/&/g, '&amp;')"
-        ".replace(/</g, '&lt;').replace(/>/g, '&gt;'); } });",
-        "const document = { getElementById: (id) => id === 'hm-badge' ? badge : body, createElement: element };",
-        _function_source(script, "relTime"),
-        _function_source(script, "escHtml"),
-        _function_source(script, "gateLabel"),
-        _function_source(script, "renderHealthMonitor"),
-        f"renderHealthMonitor({json.dumps(payload)});",
-        "process.stdout.write('>' + badge.textContent + '<' + body.innerHTML);",
+        "const N = { esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')"
+        ".replace(/\"/g, '&quot;') };",
+        "const WORDS = ['No', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten'];",
+        "const RANK = { unknown: 0, ok: 1, warning: 2, critical: 3 };",
+        _function_source(script, "heroView"),
+        _function_source(script, "heroHtml"),
+        _function_source(script, "gateLine"),
+        _function_source(script, "heroState"),
+        f"const h = heroState({json.dumps(payload)});",
+        "process.stdout.write(h.level + '|' + h.title + '|' + h.items + '|' + h.money + '|' + h.same);",
     ])
-    path = tmp_path / "health_card.js"
+    path = tmp_path / "hero.js"
     path.write_text(program)
     run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0, run.stderr[:1200]
+    assert run.stdout.split("|")[0] == level, run.stdout
     for text in said:
         assert text in run.stdout, text
     for text in not_said:
         assert text not in run.stdout, text
+    assert 'const WORDS = [' in script and 'const RANK = { unknown: 0, ok: 1, warning: 2, critical: 3 };' in script
 
 
 def test_the_match_clock_card_lists_the_kickoffs_the_scheduler_acts_on(monkeypatch):

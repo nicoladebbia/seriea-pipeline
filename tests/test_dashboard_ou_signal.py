@@ -225,10 +225,10 @@ def test_the_web_process_runs_no_schedule_of_its_own():
     for gone in ("toggleScheduler", "applyPreset", "updateSchedulerConfig", "/api/scheduler/toggle",
                  "/api/scheduler/config", "sched-toggle", "cfg-pipeline-times"):
         assert gone not in page, f"the system page carries {gone} again"
-    # every element the status renderer writes into is still on the page
-    script = page[page.index("async function loadSchedulerStatus()"):]
-    script = script[:script.index("// ── LOG VIEWER")]
+    # every element the page's renderers write into is still on the page
     import re
 
-    for element in set(re.findall(r"getElementById\('([^']+)'\)", script)):
-        assert f'id="{element}"' in page, f"loadSchedulerStatus writes into #{element}, which the page no longer has"
+    elements = set(re.findall(r"N\.\$\('#([\w-]+)'\)", page))
+    assert {"s-jobs", "s-clock", "s-autos"} <= elements
+    for element in elements:
+        assert f'id="{element}"' in page, f"the system page writes into #{element}, which it no longer has"
