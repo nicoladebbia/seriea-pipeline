@@ -1866,10 +1866,6 @@ def run_settle() -> bool:
 
 
 # =============================================================================
-# WEEKLY MONITORING + MODEL RETRAINING
-# =============================================================================
-
-# =============================================================================
 # SCHEDULER MODES
 # =============================================================================
 
@@ -2067,6 +2063,10 @@ def main():
     elif args.mode == "line-movement":
         success = run_line_movement(leagues=active_leagues)
         sys.exit(0 if success else 1)
+    else:
+        # in MODES and with no branch here: a job asking for it would do
+        # nothing and exit 0 at every run
+        parser.error(f"mode {args.mode!r} is accepted and does nothing: give it a branch in main()")
 
 
 if __name__ == "__main__":

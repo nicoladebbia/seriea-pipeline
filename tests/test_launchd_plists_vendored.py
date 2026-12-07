@@ -323,3 +323,28 @@ def test_drift_check_fails_closed_when_launchctl_is_unavailable(tmp_path, machin
     _install(inst, _template(repo, "a"), machine)
     out = check_launchd_plists(repo_dir=repo, installed_dir=inst, launchctl_output=None, machine=machine)
     assert out["status"] == "WARNING" and "launchctl" in out["detail"]
+
+
+def test_every_mode_the_scheduler_accepts_has_a_branch():
+    """The plists are held to `MODES`; nothing held `MODES` to `main()`. A mode
+    added to the tuple and not to the chain was accepted, did nothing and
+    exited 0: a scheduled job that never runs and never fails."""
+    import ast
+
+    from scripts.pipeline import scheduler
+
+    tree = ast.parse(Path(scheduler.__file__).read_text())
+    main = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "main")
+    branched = set()
+    for node in ast.walk(main):
+        if (
+            isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Attribute)
+            and node.left.attr == "mode"
+            and len(node.comparators) == 1
+            and isinstance(node.comparators[0], ast.Constant)
+        ):
+            branched.add(node.comparators[0].value)
+    assert branched == set(scheduler.MODES)
+    # and the chain ends on an error, not on silence
+    assert "parser.error(" in ast.get_source_segment(Path(scheduler.__file__).read_text(), main)

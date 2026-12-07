@@ -13,8 +13,12 @@ the skill tier that engine earned on held-out data:
 
 No tier A is written as a constant: a row is A only while a file says so.
 
-Markets the design (.plans/every-market-design.md) assigns to engines that do
-not exist yet are listed under `not_built`, never served as numbers. Anything
+A market with no engine behind it is not in the payload at all. Until
+2026-12-07 a typed list of them (`not_built`: "Estro finale", corner minutes,
+first scorer and brace, other minute intervals, "O tutte") was drawn under
+every match with the notes of a design file that is no longer in the tree,
+square brackets and all ("FILL: bookmaker definition", "FILL: undefined in
+the brief"). Anything
 an artifact serves as a per-match CONSTANT (team corners: 5.0 / 4.8 on every
 row of extended_markets.json) is listed under `excluded` with the reason.
 
@@ -41,19 +45,6 @@ _PLAYER_MARKET_IT = {
     "goalscorer": ("Giocatore marcatore", "Sì"),
     "assists": ("Assist giocatore", "Sì"),
 }
-
-NOT_BUILT = [
-    {"group": "Principali", "bet_type": "Estro finale", "engine": "goal-process simulator",
-     "note": "[FILL: bookmaker definition]"},
-    {"group": "Minuti", "bet_type": "Minuti xy (other intervals)", "engine": "goal-process simulator",
-     "note": "only 0-15', 76-90', 2H stoppage and the 15' lead are served; other intervals are one label away"},
-    {"group": "Corner", "bet_type": "Corner per intervallo", "engine": "goal-process simulator",
-     "note": "[PLACEHOLDER: corner minutes are not in the catalog]"},
-    {"group": "Giocatori", "bet_type": "Primo marcatore / Doppietta più / Assist", "engine": "player event engine",
-     "note": "scorer share × goal paths; scorer markets measured no-skill, served as tier C when built"},
-    {"group": "O tutte", "bet_type": "O tutte", "engine": "-", "note": "[FILL: undefined in the brief]"},
-]
-
 
 def _pct(p: Any) -> float | None:
     try:
@@ -334,7 +325,6 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
         "markets": rows,
         "players": player_rows,
         "excluded": excluded,
-        "not_built": NOT_BUILT,
         "missing": missing,
     }
 

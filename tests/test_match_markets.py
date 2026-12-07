@@ -2,10 +2,14 @@
 
 Nothing here computes a probability; the tests pin that (a) each row names the
 engine and tier it came from, (b) constants are excluded, not served, (c) the
-unbuilt engines are listed as not_built, and (d) missing artifacts degrade to
-empty groups, never a 500.
+payload names no market that has no engine, and (d) missing artifacts degrade
+to empty groups, never a 500.
 """
-from web.match_markets import NOT_BUILT, build_match_markets
+import re
+from pathlib import Path
+
+import web.match_markets as match_markets
+from web.match_markets import build_match_markets
 
 PRED = {"match": "Fiorentina vs Torino", "league": "serie_a", "home_team": "Fiorentina",
         "away_team": "Torino", "probabilities": {"home": 0.349, "draw": 0.348, "away": 0.303},
@@ -125,14 +129,29 @@ def test_scalar_siblings_in_artifact_cells_are_skipped_not_500():
     assert ("Gol Casa", "Over 0.5") in sel and ("Gol Casa", "Expected") not in sel
 
 
-def test_a_red_card_row_is_the_simulators_measured_one_and_unbuilt_engines_are_listed():
+def test_a_red_card_row_is_the_simulators_measured_one_and_no_unbuilt_market_is_listed():
     sim = [{"group": "Speciali match", "bet_type": "Espulsione", "selection": "Sì", "probability_pct": 21.4,
             "tier": "C", "source": "goal_process"}]
     out = _build(sim=sim)
     assert [(x["tier"], x["source"]) for x in _rows(out, "Espulsione")] == [("C", "goal_process")]
-    assert out["not_built"] is NOT_BUILT
-    assert any(n["bet_type"] == "Estro finale" for n in out["not_built"])
+    assert "not_built" not in out and not hasattr(match_markets, "NOT_BUILT")
+    assert "Estro finale" not in str(out) and "O tutte" not in str(out)
     assert not any("Vince" in r["bet_type"] for r in out["markets"])
+
+
+def test_no_developer_placeholder_is_served():
+    """The match page drew "Not built: O tutte (-): [FILL: undefined in the
+    brief]" under every match: the notes of a design file, typed into the
+    payload. A bracketed note to a developer is not page text."""
+    root = Path(match_markets.__file__).resolve().parents[1]
+    files = [p for folder in ("web", "scripts", "features", "ml", "config", "scraper")
+             for p in (root / folder).rglob("*") if p.suffix in (".py", ".html", ".js")]
+    assert len(files) > 200
+    marker = re.compile(r"\[(FILL|PLACEHOLDER|TODO|TBD)\b[^\]]*\]")
+    found = [f"{p.relative_to(root)}: {m.group(0)}" for p in files for m in marker.finditer(p.read_text(errors="ignore"))]
+    assert found == []
+    page = (root / "web/templates/prediction_detail.html").read_text()
+    assert "not_built" not in page and "Not built" not in page
 
 
 def test_a_player_rows_tier_is_read_from_the_engines_backtest():
@@ -241,7 +260,6 @@ def test_simulator_rows_replace_their_poisson_twins_and_add_new_markets():
     assert {r["selection"] for r in out["markets"] if r["bet_type"] == "1° tempo 1x2"} == {"1", "X", "2"}
     assert any(r["bet_type"] == "Vince o quasi" for r in out["markets"])
     assert not any(e["bet_type"] == "Under/over" for e in out["excluded"])
-    assert not any(n["bet_type"] == "Vince o quasi" for n in out["not_built"])
     assert not any("simulator" in m for m in out["missing"])
 
 

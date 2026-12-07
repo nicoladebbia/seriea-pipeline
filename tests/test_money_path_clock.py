@@ -139,11 +139,10 @@ def _pace(monkeypatch, day: int, used_frac: float, *, year=2026, month=9):
 
 def test_pacing_drops_the_lowest_priority_first_when_ahead_of_schedule(monkeypatch):
     """PRIORITY_TOLERANCE is a floor on slack: extras survive 2% over schedule,
-    props must be exactly on pace, backfill needs 20% UNDER. The bottom drops first."""
+    backfill needs 20% UNDER. The bottom drops first."""
     of = _pace(monkeypatch, day=15, used_frac=0.51)
     # day 15 of 30 = 50% of the month, 51% spent: slack -1%
     assert of.check_budget_pacing(priority=of.PRIORITY_EXTRAS)[0] is True       # tol +2%
-    assert of.check_budget_pacing(priority=of.PRIORITY_PROPS)[0] is False       # tol 0
     assert of.check_budget_pacing(priority=of.PRIORITY_BACKFILL)[0] is False    # needs slack >= +20%
     assert of.check_budget_pacing(priority=of.PRIORITY_BACKFILL, critical=True)[0] is True
     of = _pace(monkeypatch, day=15, used_frac=0.60)

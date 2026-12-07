@@ -1464,11 +1464,10 @@ function renderMarkets(d) {
     }
     html += '</div>';
   }
-  const ex = d.excluded || [], nb = d.not_built || [], miss = d.missing || [];
-  if (ex.length || nb.length || miss.length) {
+  const ex = d.excluded || [], miss = d.missing || [];
+  if (ex.length || miss.length) {
     html += '<div class="text-small text-tertiary" style="margin-top:var(--space-4)">';
     for (const e of ex) html += `<div>Excluded: <b>${sanitizeHTML(e.bet_type)}</b> (${sanitizeHTML(e.selection)}): ${sanitizeHTML(e.reason)}</div>`;
-    for (const n of nb) html += `<div>Not built: <b>${sanitizeHTML(n.bet_type)}</b> (${sanitizeHTML(n.engine)}): ${sanitizeHTML(n.note)}</div>`;
     for (const m of miss) html += `<div>Missing: ${sanitizeHTML(m)}</div>`;
     html += '</div>';
   }

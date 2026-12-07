@@ -398,7 +398,6 @@ def check_quota_budget(critical: bool = False, commit: bool = False, cost: int =
 # Stages drop only when actual pacing exceeds the per-priority drop threshold.
 PRIORITY_CRITICAL    = 1   # T-5m closing line — never drops (critical=True)
 PRIORITY_EXTRAS      = 2   # T-6h / T-3h with extra markets — drops at 95% pacing
-PRIORITY_PROPS       = 3   # Player props (per-event sweep) — drops at 90% pacing
 PRIORITY_T24H        = 4   # T-24h h2h snapshot — drops at 80% pacing
 PRIORITY_T72H        = 5   # T-72h opening line — drops at 70% pacing
 PRIORITY_BACKFILL    = 6   # Historical backfill — drops at 60% pacing
@@ -409,7 +408,6 @@ PRIORITY_DASHBOARD   = 7   # Lean profile's once-a-day bulk call — tolerance: 
 # Critical (1) has no threshold — bypasses controller entirely.
 PRIORITY_TOLERANCE = {
     PRIORITY_EXTRAS:    0.02,   # allow 2% over time-expected pacing — small slack to absorb burst
-    PRIORITY_PROPS:     0.00,   # exactly on pace
     PRIORITY_T24H:     -0.05,   # cut if pacing > time - 5%
     PRIORITY_T72H:     -0.10,
     PRIORITY_BACKFILL: -0.20,
