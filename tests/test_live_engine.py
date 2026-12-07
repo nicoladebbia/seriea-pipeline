@@ -420,3 +420,43 @@ def test_the_live_loop_runs_the_engine_while_armed_and_stops_it_after(monkeypatc
     )
     assert calls[0] is True  # armed on the kickoff window: the engine runs
     assert calls[-1] is False  # stopped after the empty polls: so is the engine
+
+
+def test_the_panel_renders_a_real_state_in_node(tmp_path, monkeypatch, prof):
+    """The page's own engine section, run in node on a file the engine wrote."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    me = _engine(tmp_path, monkeypatch, prof)
+    me.poly = le.find_poly_events(_load("polymarket_events_sea_2026-12-07.json"), "Fiorentina", "Cagliari", KICKOFF)
+    _replay_books(me)
+    me.mids.clear()  # the recording's own clock is not this test's: no jump to hold on
+    me.sources["espn"].update(0, [2, 1], "2H", 86, 0, [0, 0])
+    me.sources["espn"].update(1_000, [2, 1], "2H", 87, 0, [0, 0])
+    live = me.write(5_000, prof, force=True)
+    stopped = dict(live, server_ms=live["server_ms"] - 60_000)
+    html = (Path(__file__).parents[1] / "web" / "templates" / "match_night.html").read_text()
+    start = html.index("// ---------------------------------------------------------------- in-play engine")
+    section = html[start : html.index("let LIVE_DATA = null;")]
+    stub = """
+const out = {};
+const N = {has: v => v !== null && v !== undefined && !(typeof v === 'number' && Number.isNaN(v)),
+  esc: s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';'),
+  $: sel => ({sel, querySelectorAll: () => []}), patch: (el, h) => { out[el.sel] = h; }};
+const document = {querySelectorAll: () => []};
+"""
+    run = f"""{stub}{section}
+const states = {json.dumps([live, stopped])};
+const res = [];
+for (const E of states) {{ ENG_OFFSET = {live["server_ms"]} - Date.now(); ENG = E; renderEngine(); res.push(out['#m-engine']); }}
+console.log(JSON.stringify(res));"""
+    (tmp_path / "p.js").write_text(run)
+    got = json.loads(subprocess.run([node, str(tmp_path / "p.js")], capture_output=True, text=True, check=True).stdout)
+    assert "Live price" in got[0] and "2–1" in got[0] and "Polymarket ask" in got[0]
+    assert "@" in got[0] and "Over 3.5" in got[0] and "Next goal" in got[0]
+    assert "Over 2.5" not in got[0]  # three goals in already: a line that is settled is not listed
+    assert "not running" not in got[0] and "Not a bet" not in got[0] and "Paper" in got[0]
+    assert "The engine is not running" in got[1]
