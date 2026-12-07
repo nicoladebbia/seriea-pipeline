@@ -76,6 +76,28 @@ def get_current_season() -> str:
     return f"{today.year - 1}-{today.year}"
 
 
+# The summer transfer window's first day (month, day).
+SUMMER_WINDOW_OPENS = (6, 1)
+
+
+def transfer_season(today: date | None = None) -> str:
+    """The season the transfer market is working on (e.g. '2027-2028').
+
+    The season being played and, from the day the summer window opens, the one
+    about to start: June's signings belong to it two months before
+    `get_current_season()` turns on 1 August.
+
+    Every `season` default on the transfer path is this. It was the literal
+    "2026-2027" in the launchd job, three dashboard routes and the functions
+    behind them: right for one year, then last season's squads re-read twice a
+    day outside every window, with nothing in a log to say so
+    (tests/test_no_season_literals_in_paths.py fails on the next one).
+    """
+    today = today or date.today()
+    first = today.year if (today.month, today.day) >= SUMMER_WINDOW_OPENS else today.year - 1
+    return f"{first}-{first + 1}"
+
+
 def season_file_suffix(season: str | None = None) -> str:
     """The season as it appears in filenames: "2026_2027" for "2026-2027".
 

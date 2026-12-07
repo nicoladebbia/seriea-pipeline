@@ -16,10 +16,11 @@ Verified specimen 2026-07-14 (cardinal rule — never parse an unverified source
   Fee:    frequently "Undisclosed[nb 1]" — footnote markers stripped; numeric
           fee parsed only when a €/£ value is present.
 
-Wikipedia names each page by the SEASON IT PRECEDES; "summer_2026" actually holds
-the 2025-26 winter + 2026 spring/summer moves. The window is derived from the
-row's own date (Jun-Aug + Sep-early → summer; Dec-Feb → winter), so the page
-title is irrelevant to correctness.
+Wikipedia titles a page by its window (checked on the live pages 2026-12-06):
+"summer 2026" holds May to September 2026, the summer of 2026-27; "winter
+2025–26" holds January and February 2026, the winter of 2025-26. `wiki_pages`
+derives a season's titles; a row's window is still derived from its own date
+(Jun-Aug + Sep-early → summer; Dec-Feb → winter).
 
 This is NEVER read by the model feature layer directly — it enriches the
 Transfermarkt spine via scraper/transfermarkt-side merge. Display + data-quality.
@@ -29,41 +30,45 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import date as _date
 from datetime import datetime
 
 import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 
-from config.settings import DATA_DIR
+from config.settings import DATA_DIR, transfer_season
+from config.team_names import normalize_team
 
 log = logging.getLogger(__name__)
 
 WIKI_DIR = DATA_DIR / "external" / "transfermarkt"  # co-located with TM for the merge
 WIKI_HEADERS = {"User-Agent": "Mozilla/5.0 (seriea-pipeline transfer cross-check)"}
 
-# Serie A page slugs by season. Wikipedia titles the page by the season it
-# precedes; the row date (not the title) decides the window, so both the
-# "summer" and "winter" list pages for a season are valid inputs.
-_WIKI_PAGES = {
-    "2026-2027": [
-        "List_of_Italian_football_transfers_summer_2026",
-        "List_of_Italian_football_transfers_winter_2025%E2%80%9326",
-    ],
-}
+_PAGE = "List_of_Italian_football_transfers"
+_EN_DASH = "%E2%80%93"
 
-# Current (2026-27) Serie A member clubs as Wikipedia renders them (short forms).
-# Used to keep only rows where a Serie A club is the origin or destination.
-# VERIFIED 2026-07-14 against TM's competition page AND Wikipedia's promoted/
-# relegated table: PROMOTED in = Venezia, Frosinone, Monza; RELEGATED out =
-# Cremonese, Hellas Verona, Pisa. Getting this wrong silently drops the promoted
-# clubs' incoming transfers (they sign mostly from Serie B / abroad).
-_SERIE_A_WIKI = {
-    "Milan", "AC Milan", "Inter", "Inter Milan", "Napoli", "Juventus", "Roma",
-    "AS Roma", "Lazio", "Atalanta", "Fiorentina", "Bologna", "Torino", "Udinese",
-    "Genoa", "Como", "Cagliari", "Parma", "Lecce", "Sassuolo",
-    "Venezia", "Frosinone", "Monza",
-}
+
+def wiki_pages(season: str, today: _date | None = None) -> list[str]:
+    """The pages that hold a season's moves, its own windows first.
+
+    The season's summer page; its own winter page from 1 January on (it does
+    not exist before: a 404 on every summer run would be a warning about
+    nothing); and last the winter BEFORE the season, because a summer "end of
+    loan" row is cross-confirmed by the January loan it ends (and never dated
+    by it, see ``enrich_transfers_with_wiki``). Rows are deduplicated keeping
+    the first, so the order is the precedence.
+
+    Until 2026-12-06 this was a table with one key, "2026-2027", holding the
+    summer page and the winter before: any other season had no page, and
+    January 2027's moves would never have been read.
+    """
+    first, second = (int(part) for part in season.split("-")[:2])
+    pages = [f"{_PAGE}_summer_{first}"]
+    if (today or _date.today()) >= _date(second, 1, 1):
+        pages.append(f"{_PAGE}_winter_{first}{_EN_DASH}{second % 100:02d}")
+    pages.append(f"{_PAGE}_winter_{first - 1}{_EN_DASH}{first % 100:02d}")
+    return pages
 
 
 def _clean_fee(text: str) -> tuple[str, float | None]:
@@ -116,8 +121,13 @@ def _parse_date(text: str) -> datetime | None:
     return None
 
 
-def _parse_wiki_page(html: str) -> list[dict]:
+def _parse_wiki_page(html: str, clubs: set[str]) -> list[dict]:
     """Parse one Wikipedia transfer list page → list of Serie A-touching rows.
+
+    ``clubs`` is the season's league under our names; a Wikipedia spelling
+    ("Inter Milan", "Hellas Verona") is one of them through ``normalize_team``.
+    It was a set typed for 2026-27 in Wikipedia's spellings: with last season's
+    clubs in it the promoted sides' signings were dropped, in silence.
 
     Defensive: skips rows whose cell count or header shape doesn't match the
     verified [Date, Name, Moving from, Moving to, Fee] layout, and logs how many
@@ -163,7 +173,7 @@ def _parse_wiki_page(html: str) -> list[dict]:
                 skipped_shape += 1
                 continue
             # keep only Serie A-touching moves
-            if from_club not in _SERIE_A_WIKI and to_club not in _SERIE_A_WIKI:
+            if normalize_team(from_club) not in clubs and normalize_team(to_club) not in clubs:
                 skipped_non_sa += 1
                 continue
             dt = _parse_date(date_txt)
@@ -186,20 +196,23 @@ def _parse_wiki_page(html: str) -> list[dict]:
     return rows_out
 
 
-def scrape_wiki_transfers(season: str = "2026-2027") -> pd.DataFrame:
+def scrape_wiki_transfers(season: str, clubs: set[str] | None) -> pd.DataFrame:
     """Fetch + parse Wikipedia transfer pages for a season → Serie A rows only.
+
+    ``clubs`` is the season's league (``scraper.transfermarkt.
+    current_league_teams``); with none there is nothing to keep a row by and
+    nothing is fetched.
 
     Writes wiki_transfers_{season}.parquet next to the TM files. Returns the df.
     Fail-soft per page: an HTTP error on one page logs and continues (the other
     page may still yield rows); a total failure returns an empty df, never raises.
     """
-    pages = _WIKI_PAGES.get(season)
-    if not pages:
-        log.warning("No Wikipedia page configured for season %s", season)
+    if not clubs:
+        log.warning("Wikipedia transfers for %s not read: the season's clubs are not known", season)
         return pd.DataFrame()
 
     all_rows: list[dict] = []
-    for slug in pages:
+    for slug in wiki_pages(season):
         url = f"https://en.wikipedia.org/wiki/{slug}"
         try:
             resp = requests.get(url, headers=WIKI_HEADERS, timeout=20)
@@ -207,7 +220,7 @@ def scrape_wiki_transfers(season: str = "2026-2027") -> pd.DataFrame:
         except requests.RequestException as e:
             log.warning("Wikipedia fetch failed for %s: %s", slug, e)
             continue
-        all_rows.extend(_parse_wiki_page(resp.text))
+        all_rows.extend(_parse_wiki_page(resp.text, clubs))
 
     df = pd.DataFrame(all_rows)
     if not df.empty:
@@ -230,7 +243,7 @@ def _norm(text: str) -> str:
     return re.sub(r"[^a-z ]", " ", t.lower()).strip()
 
 
-def enrich_transfers_with_wiki(season: str = "2026-2027") -> pd.DataFrame | None:
+def enrich_transfers_with_wiki(season: str) -> pd.DataFrame | None:
     """Attach Wikipedia's exact date + a cross-source confidence flag to the TM file.
 
     The Transfermarkt file stays the spine (it has the money/position detail); this
@@ -298,7 +311,10 @@ def enrich_transfers_with_wiki(season: str = "2026-2027") -> pd.DataFrame | None
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    d = scrape_wiki_transfers("2026-2027")
+    from scraper.transfermarkt import current_league_teams
+
+    _season = transfer_season()
+    d = scrape_wiki_transfers(_season, current_league_teams(_season))
     print(f"\n{len(d)} Serie A transfer rows from Wikipedia")
     if not d.empty:
         print(d.head(10).to_string())

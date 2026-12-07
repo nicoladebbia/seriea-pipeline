@@ -328,7 +328,7 @@ def _drop_future_joined(players: list[dict], season: str) -> None:
 
 
 def scrape_squad_market_values(
-    season: str = "2024-2025",
+    season: str,
     league: str = "serie_a",
     only_teams: set[str] | None = None,
 ) -> pd.DataFrame:
@@ -590,7 +590,7 @@ def _tm_date_iso(text: str) -> Optional[str]:
 
 
 def scrape_transfers(
-    season: str = "2024-2025",
+    season: str,
     league: str = "serie_a",
     only_teams: set[str] | None = None,
     window: str = "both",
@@ -728,7 +728,7 @@ def scrape_transfers(
 
 
 def scrape_rumors(
-    season: str = "2026-2027",
+    season: str,
     league: str = "serie_a",
     only_teams: set[str] | None = None,
     coverage: dict[str, str] | None = None,

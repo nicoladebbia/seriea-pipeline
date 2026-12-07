@@ -33,7 +33,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from config.settings import DATA_DIR, atomic_write_json
+from config.settings import DATA_DIR, atomic_write_json, transfer_season
 
 log = logging.getLogger(__name__)
 
@@ -92,7 +92,7 @@ def _load_json(path: Path, default):
         return default
 
 
-def detect_changes(season: str = "2026-2027") -> list[dict]:
+def detect_changes(season: str) -> list[dict]:
     """Diff the current squads against the saved snapshot; log + return changes.
 
     First run (no snapshot) seeds the snapshot and returns [] — a cold start must
@@ -184,7 +184,7 @@ def detect_changes(season: str = "2026-2027") -> list[dict]:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    ch = detect_changes("2026-2027")
+    ch = detect_changes(transfer_season())
     print(f"\n{len(ch)} changes detected")
     for c in ch[:25]:
         print(f"  [{c['type']:15s}] {c.get('club'):12s} {c.get('player')} — {c.get('detail')}")

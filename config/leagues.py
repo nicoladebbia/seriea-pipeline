@@ -239,77 +239,12 @@ DERBIES: dict[str, dict[frozenset[str], int]] = {
 
 
 # ---------------------------------------------------------------------------
-# C) Promoted Teams Per League Per Season
+# C) Promoted teams: no table
 # ---------------------------------------------------------------------------
-# Tracks which teams were promoted to the top flight each season.
-# Used by creative_factors.py for the "promoted team" feature.
-
-PROMOTED_TEAMS: dict[str, dict[str, set[str]]] = {
-    "serie_a": {
-        "2017-2018": {"Benevento", "SPAL", "Verona"},
-        "2018-2019": {"Parma", "Empoli", "Frosinone"},
-        "2019-2020": {"Brescia", "Lecce", "Verona"},
-        "2020-2021": {"Benevento", "Crotone", "Spezia"},
-        "2021-2022": {"Empoli", "Salernitana", "Venezia"},
-        "2022-2023": {"Cremonese", "Lecce", "Monza"},
-        "2023-2024": {"Cagliari", "Frosinone", "Genoa"},
-        "2024-2025": {"Como", "Parma", "Venezia"},
-        "2025-2026": {"Sassuolo", "Pisa", "Cremonese"},
-        # Measured 2026-08-02 against the live Sofascore 26/27 club list
-        # (unique-tournament seasons[0]) diffed against last season's
-        # player_match_stats table — exactly 3-up-3-down, out: Cremonese, Pisa,
-        # Verona. Not typed from memory.
-        "2026-2027": {"Frosinone", "Monza", "Venezia"},
-    },
-    "premier_league": {
-        "2005-2006": {"Sunderland", "Wigan", "West Ham"},
-        "2006-2007": {"Reading", "Sheffield United", "Watford"},
-        "2007-2008": {"Sunderland", "Birmingham", "Derby"},
-        "2008-2009": {"West Brom", "Stoke", "Hull"},
-        "2009-2010": {"Wolves", "Birmingham", "Burnley"},
-        "2010-2011": {"Newcastle", "West Brom", "Blackpool"},
-        "2011-2012": {"QPR", "Norwich", "Swansea"},
-        "2012-2013": {"Reading", "Southampton", "West Ham"},
-        "2013-2014": {"Cardiff", "Hull", "Crystal Palace"},
-        "2014-2015": {"Leicester", "Burnley", "QPR"},
-        "2015-2016": {"Bournemouth", "Watford", "Norwich"},
-        "2016-2017": {"Burnley", "Middlesbrough", "Hull"},
-        "2017-2018": {"Newcastle", "Brighton", "Huddersfield"},
-        "2018-2019": {"Wolves", "Cardiff", "Fulham"},
-        "2019-2020": {"Norwich", "Sheffield United", "Aston Villa"},
-        "2020-2021": {"Leeds", "West Brom", "Fulham"},
-        "2021-2022": {"Norwich", "Watford", "Brentford"},
-        "2022-2023": {"Fulham", "Bournemouth", "Nottingham Forest"},
-        "2023-2024": {"Burnley", "Sheffield United", "Luton"},
-        "2024-2025": {"Leicester", "Ipswich", "Southampton"},
-        "2025-2026": {"Leeds", "Sheffield United", "Burnley"},
-        # Same measurement as Serie A above; out: Burnley, West Ham, Wolves.
-        # Brentford and Brighton ARE in the 26/27 league (confirmed live) — they
-        # merely have no pre-season friendly rows yet, which is a scrape gap and
-        # must not be read as relegation.
-        "2026-2027": {"Coventry City", "Hull", "Ipswich"},
-    },
-    # ⚠️ la_liga / bundesliga / ligue_1 have NO 2026-2027 entry. That is
-    # deliberate: they are not in ACTIVE_LEAGUES, so nothing measured their
-    # promotions, and inventing three club names from memory is exactly the kind
-    # of plausible-looking fiction this file must not contain. Add them only
-    # from a live source, the way the two above were.
-    "la_liga": {
-        "2023-2024": {"Granada", "Las Palmas", "Alaves"},
-        "2024-2025": {"Leganes", "Valladolid", "Espanyol"},
-        "2025-2026": {"Racing Santander", "Castellon", "Elche"},
-    },
-    "bundesliga": {
-        "2023-2024": {"Heidenheim", "Darmstadt", "FC Koln"},
-        "2024-2025": {"St Pauli", "Holstein Kiel"},
-        "2025-2026": {"Kaiserslautern", "Dusseldorf", "Paderborn"},
-    },
-    "ligue_1": {
-        "2023-2024": {"Le Havre", "Metz", "Clermont"},
-        "2024-2025": {"Auxerre", "Angers", "Saint-Etienne"},
-        "2025-2026": {"Caen", "Lorient", "Bastia"},
-    },
-}
+# Who was promoted is read from the match record (a club that was not in the
+# league the season before: features.creative_factors.new_to_the_league). The
+# table that stood here was typed one line per season and read as "nobody was
+# promoted" in a season nobody had typed.
 
 
 # ---------------------------------------------------------------------------
@@ -337,12 +272,6 @@ def get_derbies(league_key: str) -> dict[frozenset[str], int]:
     return DERBIES.get(league_key, {})
 
 
-def get_promoted_teams(league_key: str, season: str) -> set[str]:
-    """Return the set of promoted teams for a league and season.
-
-    Returns an empty set if no data is available.
-    """
-    return PROMOTED_TEAMS.get(league_key, {}).get(season, set())
 
 
 # ---------------------------------------------------------------------------

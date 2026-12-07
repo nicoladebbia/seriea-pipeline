@@ -1053,9 +1053,9 @@ def api_transfers():
     """
     import pandas as pd
 
-    from config.settings import DATA_DIR
+    from config.settings import DATA_DIR, transfer_season
 
-    season = flask_request.args.get("season", "2026-2027")
+    season = flask_request.args.get("season") or transfer_season()
     tm_dir = DATA_DIR / "external" / "transfermarkt"
     sfx = season.replace("-", "_")
 
@@ -1165,9 +1165,9 @@ def api_rosters():
 
     import pandas as pd
 
-    from config.settings import DATA_DIR
+    from config.settings import DATA_DIR, transfer_season
 
-    season = flask_request.args.get("season", "2026-2027")
+    season = flask_request.args.get("season") or transfer_season()
     tm_dir = DATA_DIR / "external" / "transfermarkt"
     sfx = season.replace("-", "_")
 
@@ -1323,9 +1323,9 @@ def api_transfer_changes():
     """
     import pandas as pd
 
-    from config.settings import DATA_DIR
+    from config.settings import DATA_DIR, transfer_season
 
-    season = flask_request.args.get("season", "2026-2027")
+    season = flask_request.args.get("season") or transfer_season()
     limit = min(int(flask_request.args.get("limit", 100)), 500)
     path = DATA_DIR / "external" / "transfermarkt" / f"transfer_changes_{season.replace('-', '_')}.json"
     if not path.exists():

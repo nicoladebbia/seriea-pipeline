@@ -13,14 +13,20 @@ from datetime import UTC, datetime, timedelta
 import pandas as pd
 import pytest
 
+from scripts.data import rumor_history
 from scripts.data.rumor_history import (
     annotate_status,
     load_history,
     load_scrape_log,
-    record_run,
 )
 
 CLUBS = ["Atalanta", "Inter"]
+
+
+def record_run(rumors, coverage, **kwargs):
+    """The job always says which season it is scraping; so do these tests."""
+    kwargs.setdefault("season", "2026-2027")
+    return rumor_history.record_run(rumors, coverage, **kwargs)
 
 
 def _rumor(team="Atalanta", player="Sebastiano Esposito",

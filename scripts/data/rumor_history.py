@@ -116,7 +116,8 @@ def load_scrape_log(tm_dir: Path | None = None) -> pd.DataFrame:
 def record_run(
     rumors: pd.DataFrame,
     coverage: dict[str, str],
-    season: str = "2026-2027",
+    *,
+    season: str,
     league: str = "serie_a",
     now: datetime | None = None,
     tm_dir: Path | None = None,

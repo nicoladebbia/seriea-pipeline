@@ -1,18 +1,21 @@
 """Serie A transfer-window daily refresh.
 
-Pulls the current 2026-27 window each day so the model's net-squad-delta
-feature and the /transfers dashboard stay current:
-1. Confirmed transfers  -> transfers_2026_2027.parquet   (feeds the model)
-2. Squad market values   -> market_values_2026_2027.parquet (talent weights)
-3. Rumors                -> rumors_2026_2027.parquet       (display-only)
+Pulls the season the market is working on each day (config.settings.
+transfer_season: the one being played, and from 1 June the one about to
+start) so the model's net-squad-delta feature and the /transfers dashboard
+stay current:
+1. Confirmed transfers  -> transfers_<season>.parquet      (feeds the model)
+2. Squad market values   -> market_values_<season>.parquet  (talent weights)
+3. Rumors                -> rumors_<season>.parquet         (display-only)
 
 Fail-soft: a dead/blocked source logs and is skipped; the rest proceed.
 Window-gated: exits instantly outside the transfer window so a stray launchd
 fire off-season costs nothing.
 
-Run: python3 -m scripts.data.refresh_transfers [--season 2026-2027] [--force]
+Run: python3 -m scripts.data.refresh_transfers [--season YYYY-YYYY] [--force]
 Scheduled via ~/Library/LaunchAgents/com.seriea-pipeline.transfer-refresh.plist
-(daily 06:00; RunAtLoad deliberately false — wake-storm lesson in CLAUDE.md).
+(06:00 and 18:00, no arguments; RunAtLoad deliberately false — wake-storm
+lesson in CLAUDE.md).
 """
 
 from __future__ import annotations
@@ -21,6 +24,8 @@ import argparse
 import sys
 from datetime import UTC, date, datetime
 
+from config.settings import SUMMER_WINDOW_OPENS, transfer_season
+
 # Window months, derived from the season -- NOT written as dates. The literals
 # here used to be ("2026-06-01", "2026-09-05") and ("2027-01-01", "2027-02-05"):
 # correct for exactly one season, then silently wrong, and the failure mode is a
@@ -28,7 +33,7 @@ from datetime import UTC, date, datetime
 # the season-in-a-filename trap in CLAUDE.md.
 #   summer: 1 Jun -> 5 Sep of the season's FIRST year (a few days of slack past
 #           deadline day), winter: 1 Jan -> 5 Feb of its SECOND year.
-_SUMMER = ((6, 1), (9, 5))
+_SUMMER = (SUMMER_WINDOW_OPENS, (9, 5))
 _WINTER = ((1, 1), (2, 5))
 
 
@@ -43,8 +48,11 @@ def _window_ranges(season: str) -> list[tuple[date, date]]:
     ]
 
 
-def _in_window(today: date, season: str = "2026-2027") -> bool:
-    return any(lo <= today <= hi for lo, hi in _window_ranges(season))
+def _in_window(today: date, season: str | None = None) -> bool:
+    """Is `today` inside a transfer window of `season` (default: the season
+    `today` falls in)? The default was the literal "2026-2027": no day after
+    5 February 2027 was ever inside it."""
+    return any(lo <= today <= hi for lo, hi in _window_ranges(season or transfer_season(today)))
 
 
 def _log(msg: str) -> None:
@@ -74,13 +82,15 @@ def _run_change_detection(args) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--season", default="2026-2027")
+    ap.add_argument("--season", default=None,
+                    help="default: the season the transfer market is working on")
     ap.add_argument("--league", default="serie_a")
     ap.add_argument("--force", action="store_true",
                     help="run even outside the transfer window")
     args = ap.parse_args()
 
     today = datetime.now(UTC).date()
+    args.season = args.season or transfer_season(today)
     # Outside the window, squad MEMBERSHIP is frozen -- that is what a closed
     # window means -- but market values and contract dates keep moving, and the
     # change detector reports both. Skipping the whole run froze /rosters'
@@ -190,7 +200,7 @@ def main() -> int:
     #    only; display + data-quality, never fed to the model directly.
     try:
         from scraper.wiki_transfers import enrich_transfers_with_wiki, scrape_wiki_transfers
-        wk = scrape_wiki_transfers(season=args.season)
+        wk = scrape_wiki_transfers(season=args.season, clubs=teams)
         _log(f"wikipedia transfers: {len(wk)} rows")
         # 5. Merge Wikipedia's date + confidence flag onto the TM spine.
         enriched = enrich_transfers_with_wiki(season=args.season)

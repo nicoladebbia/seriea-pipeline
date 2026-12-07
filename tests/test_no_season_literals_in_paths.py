@@ -5,6 +5,7 @@ calendar, two fixture filenames in web/app.py frozen on last season, and the
 promoted-teams table in betting_unified that "goes stale every August". This
 guard fails the suite in the exact week the fuse would otherwise burn silently.
 """
+import ast
 import re
 from pathlib import Path
 
@@ -55,3 +56,52 @@ def test_the_betting_path_keeps_no_table_by_season():
     assert "_PROMOTED_TEAMS" not in src
     keyed = [m.group(0) for m in re.finditer(r'"20\d\d-20\d\d"\s*:', src)]
     assert keyed == [], f"betting_unified.py keys a table on a season again: {keyed}"
+
+
+_SEASON = re.compile(r"20\d\d-20\d\d")
+
+
+def _typed_season(node) -> str | None:
+    """The season a node spells out ("2026-2027"), None for anything else."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and _SEASON.fullmatch(node.value):
+        return node.value
+    return None
+
+
+def _typed_season_defaults(rel, path) -> list[str]:
+    """`def f(season="2026-2027")`, `add_argument("--season", default="2026-2027")`
+    and `args.get("season", "2026-2027")`."""
+    found = []
+    for node in ast.walk(ast.parse(path.read_text(errors="replace"))):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            positional = node.args.posonlyargs + node.args.args
+            pairs = list(zip(positional[len(positional) - len(node.args.defaults):], node.args.defaults, strict=True))
+            pairs += [(a, d) for a, d in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True) if d is not None]
+            found += [
+                f"{rel}:{node.lineno}: {node.name}(season={_typed_season(default)!r})"
+                for arg, default in pairs
+                if arg.arg == "season" and _typed_season(default)
+            ]
+        elif isinstance(node, ast.Call) and node.args:
+            first = node.args[0]
+            if isinstance(first, ast.Constant) and first.value in ("season", "--season"):
+                fallbacks = list(node.args[1:]) + [k.value for k in node.keywords if k.arg == "default"]
+                found += [
+                    f"{rel}:{node.lineno}: {first.value!r} falls back to {_typed_season(f)!r}"
+                    for f in fallbacks
+                    if _typed_season(f)
+                ]
+    return found
+
+
+def test_no_season_argument_defaults_to_a_typed_season():
+    """The fourth form of the same fuse. `refresh_transfers --season` (a
+    launchd job that passes none), three dashboard routes and seven functions
+    behind them defaulted to "2026-2027": from the summer of 2027 the job would
+    have re-read last season's squads twice a day, outside every transfer
+    window, and the pages would have shown them. A season that names a fixed
+    point in history (the first season a backtest scores) is not called
+    `season`; the one a caller works on is derived (config.settings:
+    get_current_season, transfer_season) or passed."""
+    offenders = [line for rel, path in _py_files() for line in _typed_season_defaults(rel, path)]
+    assert not offenders, "a `season` that defaults to a typed one:\n  " + "\n  ".join(offenders)

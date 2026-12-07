@@ -21,7 +21,8 @@ Features that capture non-obvious patterns from match context:
      - matchweek_goal_trend    : does this matchweek historically produce more goals?
 
   D. Promoted Team Effect
-     - is_promoted           : team was promoted this season
+     - is_promoted           : the club was not in the league the season before
+                               (read from the frame, see ``new_to_the_league``)
      - promoted_matchup      : promoted vs established, or promoted derby
 
   E. Nothing-to-Play-For Detection
@@ -33,46 +34,93 @@ Features that capture non-obvious patterns from match context:
 from __future__ import annotations
 
 import logging
+import re
 
 import numpy as np
 import pandas as pd
 
-from config.leagues import get_matchweeks, PROMOTED_TEAMS
+from config.leagues import get_matchweeks
 
 log = logging.getLogger(__name__)
 
-# Promoted teams sourced from the central league registry.
-# Build a unified lookup keyed by (league_key, season) for multi-league support.
-# Also keep a flat season->set fallback for backward compat.
-_PROMOTED_BY_LEAGUE: dict[str, dict[str, set[str]]] = PROMOTED_TEAMS
+# Five substitutions: allowed from 2020-21, the permanent rule since 2022-23.
+FIVE_SUBS_FROM = "2020-2021"
 
-# Map league display names / column values to registry keys
-_LEAGUE_KEY_MAP: dict[str, str] = {
-    "serie_a": "serie_a",
-    "Serie A": "serie_a",
-    "premier_league": "premier_league",
-    "Premier League": "premier_league",
-    "la_liga": "la_liga",
-    "La Liga": "la_liga",
-    "bundesliga": "bundesliga",
-    "Bundesliga": "bundesliga",
-    "ligue_1": "ligue_1",
-    "Ligue 1": "ligue_1",
-}
+# A promoted club the frame has never seen is "away for at least as many
+# seasons as the frame holds before this one", up to this many.
+NEVER_SEEN_SEASONS = 10
 
 
-def _get_promoted(league: str | None, season: str) -> set[str]:
-    """Return set of promoted teams for a league+season combo."""
-    if league:
-        key = _LEAGUE_KEY_MAP.get(league, league)
-        result = _PROMOTED_BY_LEAGUE.get(key, {}).get(season, set())
-        if result:
-            return result
-    # Fallback: search all leagues (backward compat for single-league runs)
-    for lg_data in _PROMOTED_BY_LEAGUE.values():
-        if season in lg_data:
-            return lg_data[season]
-    return set()
+def _season_before(season: object) -> str | None:
+    """"2026-2027" -> "2025-2026"; None for anything that is not a season."""
+    years = re.fullmatch(r"(\d{4})-(\d{4})", str(season))
+    if not years:
+        return None
+    return f"{int(years.group(1)) - 1}-{int(years.group(2)) - 1}"
+
+
+def new_to_the_league(df: pd.DataFrame, team_col: str) -> pd.Series:
+    """1.0 for a club that was not in the league the season before, 0.0 for one
+    that was, blank where the frame does not hold the season before.
+
+    Read from the frame itself: every row of a season, played or still to
+    play, names two of its clubs, so a fixture of a new season is served the
+    value its played row will be trained on. Until 2026-12-06 this was a table
+    typed by hand, one line per season from 2017-18: a season nobody had typed
+    read as "nobody was promoted", and so did every season before the table
+    began. For each of the ten seasons it held, the record names the same
+    three clubs (``tests/test_creative_factors.py``).
+
+    The season before must be whole in the frame; the build's always is.
+    """
+    leagues = (df["league"] if "league" in df.columns else pd.Series("", index=df.index)).fillna("")
+    members: dict[tuple[str, str], set[str]] = {}
+    for league, season, home, away in zip(leagues, df["season"], df["home_team"], df["away_team"], strict=True):
+        clubs = members.setdefault((league, season), set())
+        clubs.update(club for club in (home, away) if isinstance(club, str) and club)
+    flags = []
+    for league, season, club in zip(leagues, df["season"], df[team_col], strict=True):
+        before = members.get((league, _season_before(season) or ""))
+        if before is None or not isinstance(club, str) or not club:
+            flags.append(np.nan)
+        else:
+            flags.append(0.0 if club in before else 1.0)
+    return pd.Series(flags, index=df.index, dtype=float)
+
+
+def _seasons_away(df: pd.DataFrame, team_col: str, promoted: pd.Series) -> tuple[list[float], list[float]]:
+    """For a promoted club: the seasons since it was last in the league and
+    whether that was within five. 0 / 0 for a club that stayed, blank where
+    ``promoted`` is."""
+    order = {season: i for i, season in enumerate(sorted(df["season"].dropna().unique()))}
+    seen: dict[str, set[int]] = {}
+    for col in ("home_team", "away_team"):
+        for club, season in zip(df[col], df["season"], strict=True):
+            if isinstance(club, str) and season in order:
+                seen.setdefault(club, set()).add(order[season])
+    since: list[float] = []
+    recently: list[float] = []
+    for club, season, flag in zip(df[team_col], df["season"], promoted, strict=True):
+        if pd.isna(flag):
+            since.append(np.nan)
+            recently.append(np.nan)
+            continue
+        if not flag:
+            since.append(0.0)
+            recently.append(0.0)
+            continue
+        now = order[season]
+        earlier = sorted(i for i in seen.get(club, ()) if i < now)
+        if not earlier:
+            # Not in any season the frame holds before this one: away for at
+            # least that many, which is all the frame can say.
+            since.append(float(min(now, NEVER_SEEN_SEASONS)))
+            recently.append(0.0)
+            continue
+        since.append(float(max(now - earlier[-1] - 1, 1)))
+        recently.append(float(any(now - i <= 5 for i in earlier)))
+    return since, recently
+
 
 # International break matchweeks (approximate: after MW 3,7,10,13 in Serie A)
 _INTL_BREAK_GAP_DAYS = 12  # If gap > 12 days, likely international break
@@ -165,12 +213,9 @@ def add_creative_factors(matches: pd.DataFrame) -> pd.DataFrame:
         added += 1
 
         # Five-substitution rule era (introduced 2020-21, permanent from 2022-23).
-        # Deep squads benefit more — changes fatigue dynamics.
-        _five_sub_seasons = {
-            "2020-2021", "2021-2022", "2022-2023", "2023-2024",
-            "2024-2025", "2025-2026", "2026-2027",
-        }
-        df["five_sub_era"] = df["season"].isin(_five_sub_seasons).astype(int)
+        # Deep squads benefit more — changes fatigue dynamics. A comparison, not
+        # a list of seasons: the list ended at 2026-27.
+        df["five_sub_era"] = (df["season"].fillna("").astype(str) >= FIVE_SUBS_FROM).astype(int)
         added += 1
 
     # VAR era flag (league-specific introduction dates).
@@ -234,75 +279,25 @@ def add_creative_factors(matches: pd.DataFrame) -> pd.DataFrame:
     # ---------------------------------------------------------------
 
     if "season" in df.columns:
-        home_promoted = []
-        away_promoted = []
-        _league_col = df["league"].iloc[0] if "league" in df.columns else None
-        for _, row in df.iterrows():
-            season = row.get("season", "")
-            league_val = row.get("league", _league_col)
-            promoted = _get_promoted(league_val, season)
-            ht = row.get("home_team", "")
-            at = row.get("away_team", "")
-            home_promoted.append(1 if ht in promoted else 0)
-            away_promoted.append(1 if at in promoted else 0)
-
+        home_promoted = new_to_the_league(df, "home_team")
+        away_promoted = new_to_the_league(df, "away_team")
+        both_known = home_promoted.notna() & away_promoted.notna()
         df["home_is_promoted"] = home_promoted
         df["away_is_promoted"] = away_promoted
-        df["promoted_derby"] = (
-            (df["home_is_promoted"] == 1) & (df["away_is_promoted"] == 1)
-        ).astype(int)
-        df["promoted_vs_established"] = (
-            (df["home_is_promoted"] != df["away_is_promoted"])
-        ).astype(int)
+        df["promoted_derby"] = ((home_promoted == 1) & (away_promoted == 1)).astype(float).where(both_known)
+        df["promoted_vs_established"] = (home_promoted != away_promoted).astype(float).where(both_known)
         added += 4
 
-        # Enriched promoted team features: how long since this team was last
-        # in the top flight?  Distinguishes returning giants (Sassuolo, 1 yr)
-        # from long-absent newcomers (Pisa, many years).
-        all_seasons = sorted(df["season"].unique())
-        # Build team→set-of-seasons lookup from the DataFrame itself
-        _team_seasons: dict[str, set[str]] = {}
-        for t in set(df["home_team"].unique()) | set(df["away_team"].unique()):
-            _team_seasons[t] = set(
-                df[(df["home_team"] == t) | (df["away_team"] == t)]["season"].unique()
-            )
-
-        home_since = []
-        away_since = []
-        home_prev = []
-        away_prev = []
-        for _, row in df.iterrows():
-            cur_season = row.get("season", "")
-            for team_col, promoted_val, since_list, prev_list in [
-                ("home_team", row.get("home_is_promoted", 0) if "home_is_promoted" in df.columns else 0, home_since, home_prev),
-                ("away_team", row.get("away_is_promoted", 0) if "away_is_promoted" in df.columns else 0, away_since, away_prev),
-            ]:
-                team = row.get(team_col, "")
-                if not promoted_val or not team:
-                    since_list.append(0)
-                    prev_list.append(0)
-                    continue
-                # Find prior seasons this team appeared in (before current)
-                prior_szns = sorted(
-                    s for s in _team_seasons.get(team, set()) if s < cur_season
-                )
-                if prior_szns:
-                    # Gap = number of seasons between last appearance and current
-                    last_idx = all_seasons.index(prior_szns[-1]) if prior_szns[-1] in all_seasons else -1
-                    cur_idx = all_seasons.index(cur_season) if cur_season in all_seasons else -1
-                    gap = (cur_idx - last_idx - 1) if last_idx >= 0 and cur_idx >= 0 else 0
-                    since_list.append(max(gap, 1))  # at least 1 (they were promoted)
-                    # Previously in league within last 5 seasons?
-                    recent_prior = [s for s in prior_szns if cur_idx - all_seasons.index(s) <= 5] if cur_idx >= 0 else []
-                    prev_list.append(1 if recent_prior else 0)
-                else:
-                    since_list.append(10)  # never seen before in this dataset
-                    prev_list.append(0)
-
+        # How long since a promoted club was last in the top flight: a side
+        # back after one season (Sassuolo) is not one away for many (Pisa).
+        home_since, home_recently = _seasons_away(df, "home_team", home_promoted)
+        away_since, away_recently = _seasons_away(df, "away_team", away_promoted)
+        # In the order the frame has always held them: of two equal columns the
+        # build keeps the earlier, so the order of a frame's columns is not free.
         df["home_seasons_since_topflight"] = home_since
         df["away_seasons_since_topflight"] = away_since
-        df["home_previously_in_league"] = home_prev
-        df["away_previously_in_league"] = away_prev
+        df["home_previously_in_league"] = home_recently
+        df["away_previously_in_league"] = away_recently
         added += 4
 
     # ---------------------------------------------------------------

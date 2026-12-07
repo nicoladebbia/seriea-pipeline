@@ -501,7 +501,7 @@ def _normalize_name(name: str) -> str:
 
 
 def compute_net_squad_delta(
-    season: str = "2026-2027",
+    season: str,
     league: str = "serie_a",
     tm_dir: Path | None = None,
 ) -> dict[str, dict]:

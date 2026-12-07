@@ -48,7 +48,7 @@ import unicodedata
 import pandas as pd
 import requests
 
-from config.settings import DATA_DIR
+from config.settings import DATA_DIR, transfer_season
 from scraper.transfermarkt import TM_HEADERS
 
 log = logging.getLogger(__name__)
@@ -285,7 +285,7 @@ def scrape_all_salaries(
     return pd.concat(frames, ignore_index=True)
 
 
-def save_salaries(season: str = "2026-2027", only_teams: list[str] | None = None) -> pd.DataFrame:
+def save_salaries(season: str, only_teams: list[str] | None = None) -> pd.DataFrame:
     """Scrape + persist to salaries_{season}.parquet. Returns the frame."""
     df = scrape_all_salaries(only_teams=only_teams)
     if df.empty:
@@ -303,7 +303,7 @@ if __name__ == "__main__":
     import argparse
 
     ap = argparse.ArgumentParser(description="Scrape Capology Serie A salary estimates")
-    ap.add_argument("--season", default="2026-2027")
+    ap.add_argument("--season", default=transfer_season())
     ap.add_argument("--team", action="append", help="limit to specific team(s)")
     args = ap.parse_args()
     frame = save_salaries(season=args.season, only_teams=args.team)

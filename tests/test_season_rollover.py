@@ -16,12 +16,12 @@ the helper is broken for its actual job.
 from __future__ import annotations
 
 import datetime as _dt
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
-from config.leagues import PROMOTED_TEAMS
-from config.settings import get_current_season, latest_season_with_results
+from config.settings import get_current_season, latest_season_with_results, transfer_season
 
 
 # --------------------------------------------------------------------------
@@ -46,6 +46,37 @@ def test_current_season_rolls_on_august_first(monkeypatch, today, expected):
 
     monkeypatch.setattr("config.settings.date", _FrozenDate)
     assert get_current_season() == expected
+
+
+# --------------------------------------------------------------------------
+# transfer_season — the season the market works on
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "today,expected",
+    [
+        (_dt.date(2027, 1, 20), "2026-2027"),   # winter window: the season being played
+        (_dt.date(2027, 5, 31), "2026-2027"),   # the day before the summer window
+        (_dt.date(2027, 6, 1), "2027-2028"),    # it opens: the season about to start
+        (_dt.date(2027, 7, 31), "2027-2028"),   # get_current_season() still says 2026-2027
+        (_dt.date(2027, 8, 1), "2027-2028"),
+        (_dt.date(2027, 12, 31), "2027-2028"),
+    ],
+)
+def test_the_transfer_season_turns_when_the_summer_window_opens(today, expected):
+    """Every `season` default on the transfer path was the literal "2026-2027":
+    right for one year, then last season's squads for ever."""
+    assert transfer_season(today) == expected
+
+
+def test_the_transfer_season_is_the_current_one_once_it_has_started(monkeypatch):
+    for day in (_dt.date(2026, 8, 1), _dt.date(2026, 12, 6), _dt.date(2027, 5, 31)):
+        class _FrozenDate(_dt.date):
+            @classmethod
+            def today(cls, _day=day):
+                return _day
+
+        monkeypatch.setattr("config.settings.date", _FrozenDate)
+        assert transfer_season() == get_current_season() == "2026-2027"
 
 
 # --------------------------------------------------------------------------
@@ -118,28 +149,12 @@ def test_season_ordering_is_lexicographic_safe():
 
 
 # --------------------------------------------------------------------------
-# The promoted-club data that has to be refreshed alongside the season
-# --------------------------------------------------------------------------
-@pytest.mark.parametrize("league", ["serie_a", "premier_league"])
-def test_active_leagues_have_promotions_for_the_current_season(league):
-    """A missing entry here silently treats promoted clubs as ordinary ones."""
-    season = get_current_season()
-    assert season in PROMOTED_TEAMS[league], (
-        f"{league} has no PROMOTED_TEAMS entry for {season} — promoted clubs "
-        f"will be scored as if they had league history"
-    )
-    assert len(PROMOTED_TEAMS[league][season]) == 3, "leagues are 3-up-3-down"
-
-
-def test_promoted_clubs_are_not_also_last_seasons_clubs():
-    """Catches the copy-paste failure of duplicating last season's promotions."""
-    for league in ("serie_a", "premier_league"):
-        seasons = sorted(PROMOTED_TEAMS[league])
-        assert PROMOTED_TEAMS[league][seasons[-1]] != PROMOTED_TEAMS[league][seasons[-2]]
-
-
-# --------------------------------------------------------------------------
-# Weather coverage for the clubs that changed division this summer.
+# Who was promoted is not typed any more (features.creative_factors reads it
+# from the frame; tests/test_creative_factors.py). The table that stood in
+# config.leagues had two tests here: one failed on the first suite run after a
+# rollover until somebody typed the new line, which no scheduled job runs.
+#
+# Weather coverage for the clubs of the season being played.
 #
 # AUGUST_RUNBOOK.md lists TEAM_TO_CITY under "promoted teams — BEFORE first
 # pipeline run", with the note "the EPL lesson: missing city = 0 weather rows".
@@ -149,15 +164,21 @@ def test_promoted_clubs_are_not_also_last_seasons_clubs():
 # city yields plausible weather for the wrong place and is invisible.
 # --------------------------------------------------------------------------
 
-def test_every_promoted_club_has_real_weather_coordinates():
+def test_every_club_of_the_season_has_real_weather_coordinates():
+    """Every club of the record's latest season, the promoted ones included."""
     from scraper.weather import TEAM_TO_CITY, VENUE_COORDS
 
-    season = get_current_season()
-    for league in ("serie_a", "premier_league"):
-        for club in PROMOTED_TEAMS[league].get(season, set()):
-            city = TEAM_TO_CITY.get(club)
-            assert city, f"{club} promoted for {season} but absent from TEAM_TO_CITY"
-            assert VENUE_COORDS.get(city), f"{club} -> {city} has no coordinates"
+    record = Path(__file__).resolve().parent.parent / "data" / "parsed" / "matches.parquet"
+    if not record.exists():
+        pytest.skip("no match record on this machine")
+    matches = pd.read_parquet(record, columns=["season", "home_team", "away_team"])
+    latest = matches[matches["season"] == matches["season"].max()]
+    clubs = set(latest["home_team"]) | set(latest["away_team"])
+    assert len(clubs) >= 18, clubs
+    for club in sorted(clubs):
+        city = TEAM_TO_CITY.get(club)
+        assert city, f"{club} plays this season but is absent from TEAM_TO_CITY"
+        assert VENUE_COORDS.get(city), f"{club} -> {city} has no coordinates"
 
 
 def test_english_clubs_are_not_silently_mapped_to_a_distant_city():
