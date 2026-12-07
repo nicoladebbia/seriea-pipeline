@@ -7,29 +7,66 @@ formation and who is banned or listed injured. The pages, the Telegram cards
 and the player-prop engine read that file (a predicted starter is priced
 P(starts) x starter + (1 - P(starts)) x substitute).
 
-Everything comes from the match record (``scripts/data/build_espn_record.py``):
-the matchday squads with who started, in which formation and where
-(``data/external/espn/lineups.parquet``) and the minutes and cards of the
-player table. No other site is opened. The predictor this replaces (2,600
-lines) read one Sofascore JSON per match, which no longer exist: no line-up had
-been predicted since the 2026-12 rebuild, and its start% was overconfident in
-every bucket the one time it was measured (a predicted eleven at 92% started
-74% of the time).
+It reads tables that are already on disk and opens no site itself:
+
+- the match record (``scripts/data/build_espn_record.py``): the league's
+  matchday squads with who started, in which formation and where
+  (``data/external/espn/lineups.parquet``) and the minutes and cards of the
+  player table;
+- the same clubs' sheets OUTSIDE the league (``cup_lineups.parquet``, built
+  by the same job from ESPN's summaries: Coppa Italia, the UEFA cups, the
+  Supercoppa, friendlies). Who was rested on Wednesday, who the manager played
+  in August: the league's own sheets cannot say either;
+- the press's probable line-ups (``data/external/gazzetta/press_lineups.parquet``,
+  ``scripts/data/press_lineups.py``: La Gazzetta's page as captured before
+  each round, every name joined to a player id of the record). The one source
+  that knows what is not in any record yet: a knock in training, a choice the
+  manager announced.
+
+The predictor this replaces (2,600 lines) read one Sofascore JSON per match,
+which no longer exist: no line-up had been predicted since the 2026-12
+rebuild, and its start% was overconfident in every bucket the one time it was
+measured (a predicted eleven at 92% started 74% of the time).
 
 The model
 ---------
-One gradient-boosted classifier on what the record held BEFORE the match
-(``ClubHistory.rows``): how often and how long the man played in the club's
-last ten matches (recent ones weigh more), whether he started the last one and
-the one before, how many squads in a row he has missed, a red card or a caution
-that carries a ban in the last match (``is_ban_count``), the days since it, his
-line. It is fitted at run time on every played match since 2017-18: no
-model file, nothing to go stale, and a fixture is served on the row it will be
-trained on once played (one builder for both).
+One gradient-boosted classifier on what was known BEFORE the match
+(``ClubHistory.rows``, the one row builder for a played match and a fixture):
+
+- habits: how often and how long the man played in the club's last ten league
+  matches and its last thirty (recent ones weigh more), whether he started the
+  last one and the one before, how many squads in a row he has missed, his
+  share of the club's starts at his line, his line;
+- the last match in detail: a red card or a caution that carries a ban
+  (``is_ban_count``), taken off early, came on, the days since;
+- the matches outside the league since the last league match (started,
+  minutes, rested on the bench), the minutes of the last 7 and 14 days in
+  every competition, the days since he last started anywhere;
+- the pre-season, in a season's first weeks: who started the friendlies, the
+  later ones weighing more. A man the club has named only there is a candidate
+  (a new signing has no league sheet at the club).
+
+It is fitted at run time on every played match since 2017-18: no model file,
+nothing to go stale. An input is BLANK where its source is silent (a season
+with no sheet outside the league on file is not a season without a tie), and an
+input blank on every training row is left out of the fit (``StartModel``).
+
+A second model reads the press on top of those inputs (``PRESS_FEATURES``: in
+the page's eleven, on its bench, listed as out, the share of a place two men
+contest, how long before the kickoff the page was read). It is trained at
+several distances from the kickoff and served at the newest capture, and only
+while the backtest says it beats the record's own model on the same
+club-matches (``press.ships`` in the gate file, ``read_press_gate``). Until
+then the page's eleven is listed beside ours in the file and moves nothing. A
+man the page lists as unavailable or banned is left out only while the same
+file says such men do not start and that leaving them out costs no eleven
+(``press.out_rule``).
 
 A club's SECOND upcoming fixture has an unplayed match in front of it. It gets
 its own model (``AFTER``): history up to the last played match, no ban (it is
-served in the match between), marked ``provisional`` in the file.
+served in the match between), marked ``provisional`` in the file. So is an
+eleven with a cup tie still to play before its fixture (``ties_before``): the
+tie's sheet is one of the inputs, and the file is made again once it is played.
 
 Measured, not assumed (``validate``; read ``data/models/lineup/backtest.json``,
 never a number written here): walk-forward, fitted on the seasons before each
@@ -59,7 +96,7 @@ import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -73,6 +110,8 @@ log = logging.getLogger(__name__)
 LINEUPS_PATH = DATA_DIR / "external" / "espn" / "lineups.parquet"
 PLAYER_STATS_PATH = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
 PLAYERS_PATH = DATA_DIR / "external" / "espn" / "players.parquet"
+CUP_LINEUPS_PATH = DATA_DIR / "external" / "espn" / "cup_lineups.parquet"
+PRESS_PATH = DATA_DIR / "external" / "gazzetta" / "press_lineups.parquet"
 INJURIES_DIR = DATA_DIR / "external" / "injuries"
 FIXTURES_PATH = DATA_DIR / "upcoming" / "predictions.json"
 OUT_PATH = DATA_DIR / "upcoming" / "lineup_predictions.json"
@@ -102,6 +141,22 @@ SKILL_GATE = 0.02
 Z_GATE = 2.5
 MIN_GATE_MATCHES = 200
 
+SLOW_WINDOW = 30  # club matches of the slower average
+SLOW_DECAY = 0.93
+CUP_LOOKBACK_DAYS = 70  # how far back a sheet outside the league is read
+CUP_CANDIDATE_DAYS = 45  # a man the club named outside the league this lately is a candidate
+ALL_COMPS_LEAGUE = 6  # league matches merged with the cup ties for "the last days, every competition"
+PRESEASON_GAP_DAYS = 40  # a longer gap since the club's last league match is a summer
+PRESEASON_DAYS = 50  # friendlies this close to the opener are the pre-season
+PRESEASON_DECAY = 0.8
+NO_START_DAYS = 60  # "has not started lately" is capped here
+PRESS_MIN_IDENTIFIED = 9  # of the page's eleven, the men the record can name; fewer and the capture is not used
+PRESS_LEAD_CAP_H = 192.0
+# of a match's captures, the newest in each of these bands of hours before the kickoff is a training row
+PRESS_LEAD_BANDS_H = ((1.5, 18.0), (18.0, 42.0), (42.0, 90.0), (90.0, PRESS_LEAD_CAP_H))
+PRESS_OUT_RULE_MAX = 0.05  # the page's "unavailable" is a rule only while this few of them started
+PRESS_OUT_RULE_MIN_N = 100
+
 NEXT, AFTER = 1, 2  # horizons: the club's next match, and the one after it
 
 _HABITS = [
@@ -123,11 +178,53 @@ _HABITS = [
     "line_m",
     "line_f",
 ]
+# a longer memory than the last ten: the season so far, a slow average, runs
+_MEMORY = [
+    "seas_k",
+    "seas_start",
+    "seas_squad",
+    "slow_start",
+    "slow_squad",
+    "start_when_named",
+    "starts3",
+    "starts5",
+    "streak_start",
+    "streak_bench",
+    "min_when_started",
+]
+# what he did in the club's last league match
+_LAST = ["last_goals", "last_sub_on", "last_unused", "last_off_early", "xg10"]
+# the sheets outside the league (cup, Europe): who played the tie since the last league match
+_CUPS = [
+    "mid_n",
+    "mid_start",
+    "mid_min",
+    "mid_named",
+    "mid_any_start",
+    "min_7d",
+    "min_14d",
+    "starts_all3",
+    "named_all3",
+    "days_since_start",
+    "days_since_played",
+]
+# the friendlies before a season's first matches
+_PRESEASON = ["pre_n", "pre_start", "pre_min", "pre_named", "pre_last_start"]
+# what the press's probable line-up said of him, and how long before the kickoff
+_PRESS = ["pr_xi", "pr_bench", "pr_out", "pr_listed", "pr_share", "pr_lead_h"]
+_RECORD = _HABITS + _MEMORY + _LAST + _CUPS + _PRESEASON
 FEATURES: dict[int, list[str]] = {
-    NEXT: _HABITS + ["red_last", "red_before", "yel_ban"],
+    NEXT: _RECORD + ["red_last", "red_before", "yel_ban"],
     # the ban is served in the match between, and that match is not played yet
-    AFTER: _HABITS,
+    AFTER: _RECORD,
 }
+# the same row with the press beside it: a second model, served only while its own gate passes.
+# Tried 2026-12-07 on the 236 club-matches the gate scored that day (fitted on 200 with a capture):
+# weighting the press rows x5 or x25, or a small model stacked on the record model's number, were not
+# told apart from this one (best +0.085 of the eleven, z 2.2); fitting on the press rows alone was worse
+# (z -2.8). ``eleven_vs_own`` in the gate file is this model's eleven beside the page's own: the number
+# to watch, not a gate.
+PRESS_FEATURES = FEATURES[NEXT] + _PRESS
 
 _LINE_CODE = {"G": 1, "D": 2, "M": 3, "F": 4}
 _CODE_LINE = {v: k for k, v in _LINE_CODE.items()}
@@ -317,6 +414,189 @@ def squads_frame(squads: pd.DataFrame, stats: pd.DataFrame, listed: pd.DataFrame
     return squads.merge(pairs.drop_duplicates(["match_id", "team"]), on=["match_id", "team"], how="left")
 
 
+_CUP_COLS = (
+    "match_id",
+    "season",
+    "date",
+    "competition",
+    "team",
+    "player_id",
+    "player_name",
+    "shirt_number",
+    "role",
+    "position",
+    "minutes",
+)
+
+
+def is_competitive(competition: Any) -> bool:
+    """A cup tie or a European night, as against a friendly or a summer
+    tournament: an eleven is rotated around the first, and the second only
+    says who the club has."""
+    slug = str(competition or "")
+    return slug.startswith(("uefa.", "fifa.")) or slug in ("ita.coppa_italia", "ita.super_cup")
+
+
+def load_cup_sheets(path: Path | None = None, players_path: Path | None = None) -> pd.DataFrame | None:
+    """One row per man per squad of a match outside the league (cup, Europe,
+    friendly), from ``cup_lineups.parquet``. None when the table cannot be
+    read: the cup inputs of every row are then blank, and the log says why."""
+    path, players_path = path or CUP_LINEUPS_PATH, players_path or PLAYERS_PATH
+    if not path.exists():
+        log.warning("line-ups: %s is not on disk: no sheet outside the league is read", path.name)
+        return None
+    try:
+        cups = pd.read_parquet(path)
+    except (OSError, ValueError) as exc:
+        log.warning("line-ups: %s is unreadable (%s): no sheet outside the league is read", path.name, exc)
+        return None
+    missing = [c for c in _CUP_COLS if c not in cups.columns]
+    if missing:
+        log.warning("line-ups: %s has no column %s: no sheet outside the league is read", path.name, ", ".join(missing))
+        return None
+    listed = None
+    if players_path.exists():
+        try:
+            listed = pd.read_parquet(players_path, columns=["player_id", "listed_position"])
+        except (OSError, ValueError, KeyError):
+            listed = None
+    return cup_frame(cups, listed)
+
+
+def cup_frame(cups: pd.DataFrame, listed: pd.DataFrame | None = None) -> pd.DataFrame:
+    cups = cups.loc[cups["player_id"].notna() & cups["team"].notna(), list(_CUP_COLS)].copy()
+    cups["player_id"] = cups["player_id"].astype("int64")
+    cups = cups.drop_duplicates(["match_id", "team", "player_id"])
+    cups["date"] = pd.to_datetime(cups["date"])
+    cups["started"] = (cups["role"] == "starter").astype(float)
+    cups["minutes"] = pd.to_numeric(cups["minutes"], errors="coerce").fillna(0.0)
+    cups["friendly"] = ~cups["competition"].map(is_competitive).astype(bool)
+    if listed is not None and len(listed):
+        profile = listed.drop_duplicates("player_id").set_index("player_id")["listed_position"]
+        cups["listed_position"] = cups["player_id"].map(profile)
+    else:
+        cups["listed_position"] = None
+    return cups
+
+
+@dataclass
+class PressSheet:
+    """What one capture of the press's probable line-ups said of one club's
+    match: each man's role on the page and, where two men were given a share of
+    one place, his share of it."""
+
+    captured_at: pd.Timestamp
+    lead_h: float  # hours from the capture to the kickoff
+    formation: str | None
+    roles: dict[int, tuple[str, float | None]]  # player id -> (starter / bench / out / banned / other, his share)
+    eleven: list[
+        dict[str, Any]
+    ]  # the page's eleven as written: name, number, player_id (None when the record cannot name him)
+
+    @property
+    def identified(self) -> int:
+        return sum(1 for man in self.eleven if man.get("player_id") is not None)
+
+
+class PressIndex:
+    """The press table by match and club (``scripts/data/press_lineups.py``).
+
+    A capture is used only when the record can name at least
+    ``PRESS_MIN_IDENTIFIED`` of its eleven: half an eleven read as a whole one
+    says the other half was dropped."""
+
+    def __init__(self, table: pd.DataFrame) -> None:
+        table = table.sort_values("captured_at", kind="stable").reset_index(drop=True)
+        self._table = table
+        self._at: dict[tuple[int, str], dict[Any, np.ndarray]] = {}
+        for key, idx in table.groupby(["match_id", "team", "captured_at"], sort=False).indices.items():
+            pair: Any = key
+            self._at.setdefault((int(pair[0]), str(pair[1])), {})[pair[2]] = np.asarray(idx)
+        kick = table.drop_duplicates(["match_id", "team"])
+        self._kickoff = {(int(r.match_id), str(r.team)): r.kickoff_utc for r in _each(kick)}
+        self._made: dict[tuple[int, str, Any], PressSheet | None] = {}
+
+    def __len__(self) -> int:
+        return len(self._at)
+
+    @property
+    def club_matches(self) -> list[tuple[int, str]]:
+        return list(self._at)
+
+    def _sheet(self, match_id: int, team: str, stamp: Any) -> PressSheet | None:
+        key = (match_id, team, stamp)
+        if key not in self._made:
+            rows = self._table.iloc[self._at[(match_id, team)][stamp]]
+            roles: dict[int, tuple[str, float | None]] = {}
+            eleven = []
+            for r in _each(rows):
+                pid = None if pd.isna(r.player_id) else int(r.player_id)
+                if r.role == "starter":
+                    eleven.append(
+                        {"name": r.name, "number": None if pd.isna(r.number) else int(r.number), "player_id": pid}
+                    )
+                if pid is not None and pid not in roles:
+                    roles[pid] = (str(r.role), None if pd.isna(r.ballot_pct) else float(r.ballot_pct) / 100.0)
+            sheet = PressSheet(
+                captured_at=pd.Timestamp(stamp),
+                lead_h=float(cast(float, rows["lead_h"].iat[0])),
+                formation=(lambda f: str(f) if isinstance(f, str) and f else None)(rows["formation"].iat[0]),
+                roles=roles,
+                eleven=eleven,
+            )
+            self._made[key] = sheet if len(eleven) == 11 and sheet.identified >= PRESS_MIN_IDENTIFIED else None
+        return self._made[key]
+
+    def sheets(self, match_id: int, team: str) -> list[PressSheet]:
+        """Every usable capture of the club's match, oldest first."""
+        stamps = self._at.get((int(match_id), str(team)), {})
+        made = (self._sheet(int(match_id), str(team), stamp) for stamp in stamps)
+        return [sheet for sheet in made if sheet is not None]
+
+    def latest(self, match_id: int, team: str, before: Any = None) -> PressSheet | None:
+        """The newest usable capture (taken before ``before``, when given)."""
+        usable = [s for s in self.sheets(match_id, team) if before is None or s.captured_at < before]
+        return usable[-1] if usable else None
+
+    def for_training(self, match_id: int, team: str) -> list[PressSheet]:
+        """Of the match's captures, the newest in each band of
+        ``PRESS_LEAD_BANDS_H``, newest first: a fixture is served days ahead on
+        an early capture and on the eve on a late one, and both are trained."""
+        usable = self.sheets(match_id, team)
+        out = []
+        for lo, hi in PRESS_LEAD_BANDS_H:
+            inside = [s for s in usable if lo <= s.lead_h < hi]
+            if inside:
+                out.append(inside[-1])
+        return out
+
+    def for_fixture(self, team: str, day: pd.Timestamp, now: pd.Timestamp | None = None) -> PressSheet | None:
+        """The newest usable capture of the club's fixture on ``day``."""
+        for (match_id, club), kickoff in self._kickoff.items():
+            if club == team and abs((pd.Timestamp(kickoff).tz_convert(None).normalize() - day.normalize()).days) <= 1:
+                return self.latest(match_id, club, before=now)
+        return None
+
+
+def load_press(path: Path | None = None) -> PressIndex | None:
+    """The press table as an index, or None when it is not on disk or cannot
+    be read (the log says which)."""
+    path = path or PRESS_PATH
+    if not path.exists():
+        return None
+    try:
+        table = pd.read_parquet(path)
+    except (OSError, ValueError) as exc:
+        log.warning("line-ups: %s is unreadable (%s): the press is not read", path.name, exc)
+        return None
+    need = ("captured_at", "match_id", "kickoff_utc", "lead_h", "team", "formation", "name", "number", "player_id", "role", "ballot_pct")  # fmt: skip
+    missing = [c for c in need if c not in table.columns]
+    if missing:
+        log.warning("line-ups: %s has no column %s: the press is not read", path.name, ", ".join(missing))
+        return None
+    return PressIndex(table) if len(table) else None
+
+
 @dataclass
 class ClubHistory:
     """One club's squads as matrices, matches down and men across, in date order."""
@@ -336,13 +616,26 @@ class ClubHistory:
     season_yellows: np.ndarray  # the man's running count of those in the season (any club), that match included
     line_before: np.ndarray  # (n + 1) x men: his line as last listed BEFORE that match (his profile's until a sheet gives one)
     slot: np.ndarray  # where he started (ESPN's place), "" when he did not
+    # the club's matches outside the league, in date order (none on file: no rows)
+    cup_days: np.ndarray  # datetime64[D]
+    cup_friendly: np.ndarray  # a friendly or a summer tournament
+    cup_started: np.ndarray  # ties x men
+    cup_named: np.ndarray
+    cup_minutes: np.ndarray
+    cup_seasons: frozenset[str]  # the seasons the sheets on file cover, any club: a row of another has blank cup inputs
 
     def __post_init__(self) -> None:
         self.column: dict[int, int] = {int(p): j for j, p in enumerate(self.players)}
         self.index_of: dict[int, int] = {int(m): i for i, m in enumerate(self.matches["match_id"])}
 
     @classmethod
-    def build(cls, team: str, rows: pd.DataFrame) -> ClubHistory:
+    def build(
+        cls,
+        team: str,
+        rows: pd.DataFrame,
+        cups: pd.DataFrame | None = None,
+        cup_seasons: frozenset[str] = frozenset(),
+    ) -> ClubHistory:
         matches = (
             rows.groupby("match_id", as_index=False)
             .agg(
@@ -355,8 +648,12 @@ class ClubHistory:
             .reset_index(drop=True)
         )
         players = rows["player_id"].unique()
+        if cups is not None and len(cups):
+            # a man the club has named only outside the league so far (a signing in his first friendlies)
+            players = np.concatenate([players, np.setdiff1d(cups["player_id"].unique(), players)])
+        column = {p: j for j, p in enumerate(players)}
         r = rows["match_id"].map({m: i for i, m in enumerate(matches["match_id"])}).to_numpy()
-        c = rows["player_id"].map({p: j for j, p in enumerate(players)}).to_numpy()
+        c = rows["player_id"].map(column).to_numpy()
         n, m = len(matches), len(players)
 
         def grid(values: np.ndarray, dtype: Any = float) -> np.ndarray:
@@ -378,15 +675,46 @@ class ClubHistory:
         slot = np.full((n, m), "", dtype=object)
         slot[r, c] = np.where(rows["started"].to_numpy() > 0, rows["position_detail"].fillna("").to_numpy(), "")
         latest = rows.sort_values("date").drop_duplicates("player_id", keep="last").set_index("player_id")
+        names = {int(r.Index): str(r.player_name) for r in _each(latest)}
+        shirts = {int(r.Index): float(r.shirt_number) for r in _each(latest)}
         if "listed_position" in latest.columns:
             profile = latest["listed_position"].reindex(players).map(_LINE_CODE).fillna(0).to_numpy(int)
             line_before = np.where(line_before > 0, line_before, profile[None, :])
+        cup_days = np.array([], dtype="datetime64[D]")
+        cup_friendly = np.array([], dtype=bool)
+        cup_started = cup_named = cup_minutes = np.zeros((0, m))
+        if cups is not None and len(cups):
+            ties = (
+                cups.groupby("match_id", as_index=False)
+                .agg(date=("date", "first"), friendly=("friendly", "first"))
+                .sort_values(["date", "match_id"])
+                .reset_index(drop=True)
+            )
+            cr = cups["match_id"].map({t: i for i, t in enumerate(ties["match_id"])}).to_numpy()
+            cc = cups["player_id"].map(column).to_numpy()
+            cup_started, cup_named, cup_minutes = (np.zeros((len(ties), m)) for _ in range(3))
+            cup_started[cr, cc] = cups["started"].to_numpy()
+            cup_named[cr, cc] = 1.0
+            cup_minutes[cr, cc] = cups["minutes"].to_numpy()
+            cup_days = ties["date"].to_numpy().astype("datetime64[D]")
+            cup_friendly = ties["friendly"].to_numpy(bool)
+            newest = cups.sort_values("date").drop_duplicates("player_id", keep="last").set_index("player_id")
+            for row in _each(newest):
+                pid = int(row.Index)
+                if pid in names:
+                    continue
+                names[pid] = str(row.player_name)
+                shirts[pid] = float(row.shirt_number) if pd.notna(row.shirt_number) else float("nan")
+            # the line of a man no league sheet has listed: his profile's, else the one his last sheet outside it gave
+            theirs = newest["listed_position"].where(newest["listed_position"].notna(), newest["position"])
+            fallback = theirs.reindex(players).map(_LINE_CODE).fillna(0).to_numpy(int)
+            line_before = np.where(line_before > 0, line_before, fallback[None, :])
         return cls(
             team=team,
             matches=matches,
             players=players,
-            names={int(r.Index): str(r.player_name) for r in _each(latest)},
-            shirts={int(r.Index): float(r.shirt_number) for r in _each(latest)},
+            names=names,
+            shirts=shirts,
             started=grid(rows["started"].to_numpy()),
             in_squad=grid(np.ones(len(rows))),
             minutes=grid(rows["minutes"].to_numpy()),
@@ -397,27 +725,71 @@ class ClubHistory:
             season_yellows=season_yellows,
             line_before=line_before,
             slot=slot,
+            cup_days=cup_days,
+            cup_friendly=cup_friendly,
+            cup_started=cup_started,
+            cup_named=cup_named,
+            cup_minutes=cup_minutes,
+            cup_seasons=cup_seasons,
         )
 
-    def rows(self, hist_end: int, *, season: str, rest_days: float, labels_at: int | None = None) -> pd.DataFrame:
-        """A row per man the club named in its last ``WINDOW`` matches before
-        ``hist_end``, on those matches alone. The match being predicted is
-        ``labels_at`` when it has been played (its sheet is the label and
-        nothing else of it is read) and not in the record at all when served.
-        ``season`` and ``rest_days`` are the fixture's own: its season, and the
-        days from the club's previous fixture to it."""
+    def rows(
+        self,
+        hist_end: int,
+        *,
+        season: str,
+        rest_days: float,
+        labels_at: int | None = None,
+        day: Any = None,
+        known_before: Any = None,
+        press: PressSheet | None = None,
+    ) -> pd.DataFrame:
+        """A row per candidate for the club's fixture on ``day``, built on the
+        club's matches before ``hist_end`` and on nothing later.
+
+        The candidates are the men the club named in its last ``WINDOW`` league
+        matches, the men it named outside the league in the last
+        ``CUP_CANDIDATE_DAYS`` (a signing in his first friendlies), and the men
+        the press names who have been on a sheet of the club's before.
+
+        The match being predicted is ``labels_at`` when it has been played (its
+        sheet is the label and nothing else of it is read) and not in the
+        record at all when served. ``season`` and ``rest_days`` are the
+        fixture's own: its season, and the days from the club's previous
+        fixture to it. A sheet outside the league is read when it is dated
+        before ``known_before`` (the fixture's day by default; for the match
+        after next, the day of the match between, which is not played yet).
+        With no ``day`` the cup inputs are blank; with no ``press`` the press
+        inputs are."""
         lo = max(0, hist_end - WINDOW)
         if hist_end <= lo:
             return pd.DataFrame()
         weights = DECAY ** np.arange(hist_end - 1 - lo, -1, -1.0)
         total = weights.sum()
         named = self.in_squad[lo:hist_end]
-        cand = np.flatnonzero(named.any(axis=0))
+        is_candidate = named.any(axis=0)
+        target = cutoff = None
+        if day is not None:
+            target = np.datetime64(pd.Timestamp(day), "D")
+            cutoff = np.datetime64(pd.Timestamp(known_before), "D") if known_before is not None else target
+            lately = (self.cup_days < cutoff) & (self.cup_days >= target - np.timedelta64(CUP_CANDIDATE_DAYS, "D"))
+            if lately.any():
+                is_candidate = is_candidate | (self.cup_named[lately].sum(axis=0) > 0)
+        if press is not None:
+            seen = self.in_squad[:hist_end].sum(axis=0) > 0
+            if cutoff is not None and len(self.cup_days):
+                seen = seen | (self.cup_named[self.cup_days < cutoff].sum(axis=0) > 0)
+            for pid, (role, _share) in press.roles.items():
+                j = self.column.get(pid)
+                if j is not None and seen[j] and role in ("starter", "bench"):
+                    is_candidate[j] = True
+        cand = np.flatnonzero(is_candidate)
         if not len(cand):
             return pd.DataFrame()
         w = weights[:, None]
         last = hist_end - 1
         seasons = self.matches["season"].to_numpy()
+        started, minutes = self.started, self.minutes
         # A ban is served in the club's next match, and the one earned in the last
         # round is served in the next season's first (34 cautions and 18 red cards
         # since 2017-18, none started the opener: `into_next_season` in the gate
@@ -425,19 +797,30 @@ class ClubHistory:
         # kept the red card's). A club back after a season elsewhere served it there.
         carries = float(seasons[last] == season or _follows(season, seasons[last]))
         line = self.line_before[hist_end, cand]
+        in_window = named[:, cand]
+        ever_named = in_window.any(axis=0)
+        named_weight = (w * in_window).sum(0)
+        this_season = np.flatnonzero(seasons[:hist_end] == season)
+        slow_lo = max(0, hist_end - SLOW_WINDOW)
+        slow = SLOW_DECAY ** np.arange(hist_end - 1 - slow_lo, -1, -1.0)
+        newest_first = started[lo:hist_end, cand][::-1] > 0
+        on_bench = (in_window[::-1] > 0) & ~newest_first
+        when_started = started[lo:hist_end, cand] > 0
+        played_as_starter = np.where(when_started, np.clip(minutes[lo:hist_end, cand], 0, 90), 0.0).sum(0)
+        times_started = when_started.sum(0)
         out = pd.DataFrame(
             {
                 "team": self.team,
                 "player_id": self.players[cand],
-                "ew_start": (w * self.started[lo:hist_end, cand]).sum(0) / total,
-                "ew_squad": (w * named[:, cand]).sum(0) / total,
-                "ew_min": (w * np.clip(self.minutes[lo:hist_end, cand], 0, 90) / 90.0).sum(0) / total,
-                "last_start": self.started[last, cand],
+                "ew_start": (w * started[lo:hist_end, cand]).sum(0) / total,
+                "ew_squad": named_weight / total,
+                "ew_min": (w * np.clip(minutes[lo:hist_end, cand], 0, 90) / 90.0).sum(0) / total,
+                "last_start": started[last, cand],
                 "last_squad": self.in_squad[last, cand],
-                "last_min": np.clip(self.minutes[last, cand], 0, 90) / 90.0,
-                "start2": self.started[last - 1, cand] if last >= 1 else 0.0,
-                # squads in a row he has just missed (every candidate was in one of them)
-                "absent": named[::-1][:, cand].argmax(axis=0).astype(float),
+                "last_min": np.clip(minutes[last, cand], 0, 90) / 90.0,
+                "start2": started[last - 1, cand] if last >= 1 else 0.0,
+                # squads in a row he has just missed: all of them for a man named only outside the league
+                "absent": np.where(ever_named, in_window[::-1].argmax(axis=0), len(in_window)).astype(float),
                 "rest_days": float(min(max(rest_days, 0.0), REST_CAP_DAYS)),
                 "short_rest": float(rest_days <= SHORT_REST_DAYS),
                 "long_gap": float(rest_days > LONG_GAP_DAYS),
@@ -450,20 +833,159 @@ class ClubHistory:
                 "red_last": self.red[last, cand] * carries,
                 "red_before": self.red[last - 1, cand] if last >= 1 else 0.0,
                 "yel_ban": ((self.yellow[last, cand] > 0) & is_ban_count(self.season_yellows[last, cand])) * carries,
+                # the season so far, a slower average, runs
+                "seas_k": float(len(this_season)),
+                "seas_start": started[this_season][:, cand].mean(0) if len(this_season) else np.nan,
+                "seas_squad": self.in_squad[this_season][:, cand].mean(0) if len(this_season) else np.nan,
+                "slow_start": (slow[:, None] * started[slow_lo:hist_end, cand]).sum(0) / slow.sum(),
+                "slow_squad": (slow[:, None] * self.in_squad[slow_lo:hist_end, cand]).sum(0) / slow.sum(),
+                "start_when_named": np.where(
+                    ever_named, (w * started[lo:hist_end, cand]).sum(0) / np.maximum(named_weight, 1e-9), np.nan
+                ),
+                "starts3": started[max(0, hist_end - 3) : hist_end, cand].sum(0),
+                "starts5": started[max(0, hist_end - 5) : hist_end, cand].sum(0),
+                "streak_start": np.where(newest_first.all(0), len(newest_first), (~newest_first).argmax(0)).astype(
+                    float
+                ),
+                "streak_bench": np.where(on_bench.all(0), len(on_bench), (~on_bench).argmax(0)).astype(float),
+                "min_when_started": np.where(
+                    times_started > 0, played_as_starter / np.maximum(times_started, 1) / 90.0, np.nan
+                ),
+                # the club's last league match
+                "last_goals": self.goals[last, cand],
+                "last_sub_on": (
+                    (self.in_squad[last, cand] > 0) & (started[last, cand] == 0) & (minutes[last, cand] > 0)
+                ).astype(float),
+                "last_unused": ((self.in_squad[last, cand] > 0) & (minutes[last, cand] == 0)).astype(float),
+                "last_off_early": ((started[last, cand] > 0) & (minutes[last, cand] < 46)).astype(float),
+                "xg10": self.xg[lo:hist_end, cand].sum(0),
             }
         )
+        for name, values in self._cup_inputs(cand, hist_end, season, target, cutoff).items():
+            out[name] = values
+        for name, values in self._press_inputs(cand, press).items():
+            out[name] = values
         if labels_at is not None:
             out["y"] = self.started[labels_at, cand]
         return out
 
+    def _cup_inputs(
+        self, cand: np.ndarray, hist_end: int, season: str, target: Any, cutoff: Any
+    ) -> dict[str, np.ndarray]:
+        """Who played the club's matches outside the league before ``cutoff``.
 
-def club_histories(squads: pd.DataFrame) -> dict[str, ClubHistory]:
-    return {str(team): ClubHistory.build(str(team), rows) for team, rows in squads.groupby("team")}
+        Blank for a season the sheets on file do not cover: no cup tie and "no
+        sheet on file" are different things. The pre-season inputs are blank
+        outside a summer."""
+        out = {name: np.full(len(cand), np.nan) for name in _CUPS + _PRESEASON}
+        if target is None or season not in self.cup_seasons:
+            return out
+        dates = self.matches["date"].to_numpy().astype("datetime64[D]")
+        last_league = dates[hist_end - 1]
+        read = np.flatnonzero(
+            (self.cup_days < cutoff) & (self.cup_days >= target - np.timedelta64(CUP_LOOKBACK_DAYS, "D"))
+        )
+        ties = read[~self.cup_friendly[read]]
+        tie_days = self.cup_days[ties]
+        tie_start = self.cup_started[ties][:, cand]
+        tie_min = np.clip(self.cup_minutes[ties][:, cand], 0, 120)
+        tie_named = self.cup_named[ties][:, cand]
+        between = np.flatnonzero(tie_days > last_league)
+        out["mid_n"][:] = float(len(between))
+        if len(between):
+            newest = between[-1]
+            out["mid_start"] = tie_start[newest]
+            out["mid_min"] = tie_min[newest] / 90.0
+            out["mid_named"] = tie_named[newest]
+            out["mid_any_start"] = tie_start[between].max(0)
+        # every competition together: the last league matches and the ties, in date order
+        lo = max(0, hist_end - ALL_COMPS_LEAGUE)
+        days = np.concatenate([dates[lo:hist_end], tie_days])
+        order = np.argsort(days, kind="stable")
+        days = days[order]
+        all_start = np.vstack([self.started[lo:hist_end, cand], tie_start])[order]
+        all_min = np.vstack([np.clip(self.minutes[lo:hist_end, cand], 0, 120), tie_min])[order]
+        all_named = np.vstack([self.in_squad[lo:hist_end, cand], tie_named])[order]
+        age = (target - days).astype(int)
+        out["min_7d"] = all_min[age <= 7].sum(0) / 90.0
+        out["min_14d"] = all_min[age <= 14].sum(0) / 90.0
+        out["starts_all3"] = all_start[-3:].sum(0)
+        out["named_all3"] = all_named[-3:].sum(0)
+
+        def days_since(happened: np.ndarray) -> np.ndarray:
+            newest_at = len(age) - 1 - happened[::-1].argmax(0)
+            return np.minimum(np.where(happened.any(0), age[newest_at], NO_START_DAYS), NO_START_DAYS).astype(float)
+
+        out["days_since_start"] = days_since(all_start > 0)
+        out["days_since_played"] = days_since(all_min > 0)
+        if (target - last_league).astype(int) > PRESEASON_GAP_DAYS:
+            summer = read[self.cup_friendly[read] & ((target - self.cup_days[read]).astype(int) <= PRESEASON_DAYS)]
+            out["pre_n"][:] = float(len(summer))
+            if len(summer):
+                weight = PRESEASON_DECAY ** np.arange(len(summer) - 1, -1, -1.0)
+                share = weight[:, None] / weight.sum()
+                out["pre_start"] = (share * self.cup_started[summer][:, cand]).sum(0)
+                out["pre_min"] = (share * np.clip(self.cup_minutes[summer][:, cand], 0, 120)).sum(0) / 90.0
+                out["pre_named"] = (share * self.cup_named[summer][:, cand]).sum(0)
+                out["pre_last_start"] = self.cup_started[summer[-1], cand]
+        return out
+
+    def _press_inputs(self, cand: np.ndarray, press: PressSheet | None) -> dict[str, np.ndarray]:
+        """What the page said of each candidate; blank with no capture."""
+        out = {name: np.full(len(cand), np.nan) for name in _PRESS}
+        if press is None:
+            return out
+        for name in _PRESS:
+            out[name][:] = 0.0
+        out["pr_lead_h"][:] = float(min(max(press.lead_h, 0.0), PRESS_LEAD_CAP_H))
+        for a, pid in enumerate(self.players[cand]):
+            said = press.roles.get(int(pid))
+            if said is None:
+                continue
+            role, share = said
+            out["pr_listed"][a] = 1.0
+            if role == "starter":
+                out["pr_xi"][a] = 1.0
+                out["pr_share"][a] = 1.0 if share is None else share
+            elif role == "bench":
+                out["pr_bench"][a] = 1.0
+                out["pr_share"][a] = 0.0 if share is None else share
+            elif role in ("out", "banned"):
+                out["pr_out"][a] = 1.0
+        return out
 
 
-def training_rows(histories: dict[str, ClubHistory], horizon: int = NEXT, train_from: str = TRAIN_FROM) -> pd.DataFrame:
+def cup_seasons_on_file(cups: pd.DataFrame | None) -> frozenset[str]:
+    return (
+        frozenset(str(s) for s in cups["season"].dropna().unique()) if cups is not None and len(cups) else frozenset()
+    )
+
+
+def club_histories(squads: pd.DataFrame, cups: pd.DataFrame | None = None) -> dict[str, ClubHistory]:
+    """``cups``: the sheets outside the league (``load_cup_sheets``); without
+    them every cup input is blank."""
+    covered = cup_seasons_on_file(cups)
+    theirs = dict(iter(cups.groupby("team"))) if cups is not None and len(cups) else {}
+    return {
+        str(team): ClubHistory.build(str(team), rows, theirs.get(str(team)), covered)
+        for team, rows in squads.groupby("team")
+    }
+
+
+def training_rows(
+    histories: dict[str, ClubHistory],
+    horizon: int = NEXT,
+    train_from: str = TRAIN_FROM,
+    press: PressIndex | None = None,
+) -> pd.DataFrame:
     """Every played club-match from ``train_from`` on as the rows it would have
-    been served on: for ``AFTER``, with the match before it not yet played."""
+    been served on: for ``AFTER``, with the match before it not yet played.
+
+    With ``press`` (the next match only: the page lists one round), a
+    club-match the press was captured for is one set of rows per capture kept
+    (``PressIndex.for_training``), each weighing ``w`` = one over their number;
+    ``capture`` is 0 for the newest, the row the last run before a kickoff
+    serves, and blank for a club-match with no capture."""
     parts = []
     for hist in histories.values():
         dates = hist.matches["date"].to_numpy()
@@ -473,22 +995,53 @@ def training_rows(histories: dict[str, ClubHistory], horizon: int = NEXT, train_
             if seasons[i] < train_from:
                 continue
             rest = (dates[i] - dates[i - 1]) / np.timedelta64(1, "D")
-            rows = hist.rows(i - (horizon - 1), season=seasons[i], rest_days=float(rest), labels_at=i)
-            if len(rows):
-                rows["match_id"], rows["season"] = ids[i], seasons[i]
-                parts.append(rows)
+            sheets: list[PressSheet | None] = [None]
+            if press is not None and horizon == NEXT:
+                sheets = [*press.for_training(int(ids[i]), hist.team)] or [None]
+            for rank, sheet in enumerate(sheets):
+                rows = hist.rows(
+                    i - (horizon - 1),
+                    season=seasons[i],
+                    rest_days=float(rest),
+                    labels_at=i,
+                    day=dates[i],
+                    known_before=dates[i - (horizon - 1)],
+                    press=sheet,
+                )
+                if len(rows):
+                    rows["match_id"], rows["season"] = ids[i], seasons[i]
+                    rows["w"] = 1.0 / len(sheets)
+                    rows["capture"] = float(rank) if sheet is not None else np.nan
+                    parts.append(rows)
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
 
-def fit_start_model(rows: pd.DataFrame, horizon: int = NEXT):
+class StartModel:
+    """The fitted classifier, with the inputs it could be fitted on: one that
+    is blank on every training row (no sheet outside the league on file, say)
+    has nothing to split on and is left out."""
+
+    def __init__(self, model: Any, keep: np.ndarray) -> None:
+        self.model, self.keep = model, keep
+
+    def predict_proba(self, x: np.ndarray) -> np.ndarray:
+        return self.model.predict_proba(x[:, self.keep])
+
+
+def fit_start_model(rows: pd.DataFrame, horizon: int = NEXT, features: list[str] | None = None) -> StartModel:
     from sklearn.ensemble import HistGradientBoostingClassifier
 
-    model = HistGradientBoostingClassifier(max_depth=4, max_iter=300, learning_rate=0.05, random_state=0)
-    return model.fit(rows[FEATURES[horizon]].to_numpy(float), rows["y"].to_numpy(int))
+    x = rows[features or FEATURES[horizon]].to_numpy(float)
+    keep = ~np.isnan(x).all(axis=0)
+    model = HistGradientBoostingClassifier(max_depth=6, max_iter=400, learning_rate=0.04, random_state=0)
+    weight = rows["w"].to_numpy(float) if "w" in rows.columns else None
+    return StartModel(model.fit(x[:, keep], rows["y"].to_numpy(int), sample_weight=weight), keep)
 
 
-def start_probabilities(model, rows: pd.DataFrame, horizon: int = NEXT) -> np.ndarray:
-    return model.predict_proba(rows[FEATURES[horizon]].to_numpy(float))[:, 1]
+def start_probabilities(
+    model, rows: pd.DataFrame, horizon: int = NEXT, features: list[str] | None = None
+) -> np.ndarray:
+    return model.predict_proba(rows[features or FEATURES[horizon]].to_numpy(float))[:, 1]
 
 
 def pick_eleven(rows: pd.DataFrame, prob: str = "p") -> pd.DataFrame:
@@ -565,6 +1118,27 @@ def _clustered_z(diff: np.ndarray, clusters: np.ndarray) -> float | None:
     return float(per.mean() / (sd / math.sqrt(len(per)))) if sd > 0 else None
 
 
+def _elevens_right(test: pd.DataFrame, histories: dict[str, ClubHistory], horizon: int) -> pd.Series:
+    """Of the eleven the predictor would have listed for each club-match, how
+    many started; indexed by (match_id, team)."""
+    right: dict[tuple[int, str], float] = {}
+    for key, club in test.groupby(["match_id", "team"], sort=False):
+        pair: Any = key  # (match_id, team)
+        hist = histories[str(pair[1])]
+        before = hist.index_of[int(pair[0])] - (horizon - 1)  # the last match the row was built on, plus one
+        eleven = choose_eleven(hist, before, club, predict_formation(hist, before)["predicted"])
+        right[(int(pair[0]), str(pair[1]))] = float(club.loc[club["player_id"].isin(list(eleven)), "y"].sum())
+    return pd.Series(right, dtype=float)
+
+
+def _paired_z(diff: pd.Series) -> float | None:
+    """z of a mean difference per club-match."""
+    if len(diff) < 2:
+        return None
+    sd = float(diff.std(ddof=1))
+    return float(diff.mean() / (sd / math.sqrt(len(diff)))) if sd > 0 else None
+
+
 def _score(test: pd.DataFrame, histories: dict[str, ClubHistory], horizon: int) -> dict:
     y = test["y"].to_numpy()
     p = test["p"].to_numpy()
@@ -573,13 +1147,7 @@ def _score(test: pd.DataFrame, histories: dict[str, ClubHistory], horizon: int) 
     brier_base = float(((test["base"].to_numpy() - y) ** 2).mean())
     unit = (test["match_id"].astype(str) + "|" + test["team"]).to_numpy()
     by_match = test.groupby(["match_id", "team"], sort=False)
-    right = []
-    for key, club in by_match:
-        pair: Any = key  # (match_id, team)
-        hist = histories[str(pair[1])]
-        before = hist.index_of[int(pair[0])] - (horizon - 1)  # the last match the row was built on, plus one
-        eleven = choose_eleven(hist, before, club, predict_formation(hist, before)["predicted"])
-        right.append(float(club.loc[club["player_id"].isin(list(eleven)), "y"].sum()))
+    right = _elevens_right(test, histories, horizon).tolist()
     right_last = pd.Series([float(pick_eleven(club, "last_start")["y"].sum()) for _, club in by_match])
     edges = [0.0, 0.02, 0.05, 0.15, 0.3, 0.5, 0.7, 0.85, 0.95, 1.0]
     buckets = []
@@ -653,22 +1221,299 @@ def _measured_bans(histories: dict[str, ClubHistory], train_from: str) -> dict:
     }
 
 
-def _formation_hit_rate(histories: dict[str, ClubHistory], train_from: str) -> dict:
+def _formation_hit_rate(histories: dict[str, ClubHistory], train_from: str, press: PressIndex | None = None) -> dict:
+    """How often the rule names the shape the club lined up in; and, on the
+    club-matches the press was captured for, how often the page did, beside the
+    rule on the same matches."""
     hits = n = 0
+    said = rule_same = page = 0
     for hist in histories.values():
         seasons = hist.matches["season"].to_numpy()
+        ids = hist.matches["match_id"].to_numpy()
         for i in range(5, len(seasons)):
             actual = hist.matches["formation"].iat[i]
             if seasons[i] < train_from or not actual:
                 continue
             n += 1
-            hits += int(predict_formation(hist, i)["predicted"] == actual)
-    return {"n": n, "hit_rate": round(hits / n, 4) if n else None}
+            hit = int(predict_formation(hist, i)["predicted"] == actual)
+            hits += hit
+            sheet = press.latest(int(ids[i]), hist.team) if press is not None else None
+            if sheet is not None and sheet.formation:
+                said += 1
+                rule_same += hit
+                page += int(sheet.formation == actual)
+    out: dict[str, Any] = {"n": n, "hit_rate": round(hits / n, 4) if n else None}
+    if said:
+        out["press"] = {
+            "n": said,
+            "hit_rate": round(page / said, 4),
+            "rule_hit_rate_same_matches": round(rule_same / said, 4),
+        }
+    return out
+
+
+PRESS_MIN_TRAIN_MATCHES = 200  # club-matches with a capture to learn the press from before a season is scored
+PRESS_MIN_BAND_MATCHES = 100  # ... and scored at one distance from the kickoff before that distance has a verdict
+
+
+def _press_own_elevens(
+    histories: dict[str, ClubHistory], press: PressIndex, keys: list[tuple[int, str]]
+) -> tuple[pd.Series, dict[str, list[float]]]:
+    """How the page did by itself on those club-matches, at its newest capture:
+    how many of its eleven started (a man the record cannot name counts as
+    wrong), and whether the men it listed in each role started."""
+    right: dict[tuple[int, str], float] = {}
+    by_role: dict[str, list[float]] = {"starter": [], "bench": [], "out": [], "banned": [], "other": []}
+    for match_id, team in keys:
+        hist = histories.get(team)
+        sheet = press.latest(match_id, team)
+        if hist is None or sheet is None or match_id not in hist.index_of:
+            continue
+        started = _who_started(hist, match_id)
+        right[(match_id, team)] = _page_right(sheet, started)
+        for pid, (role, _share) in sheet.roles.items():
+            by_role.setdefault(role, []).append(float(pid in started))
+    return pd.Series(right, dtype=float), by_role
+
+
+def _who_started(hist: ClubHistory, match_id: int) -> set[int]:
+    return {int(p) for p in hist.players[hist.started[hist.index_of[match_id]] > 0]}
+
+
+def _page_right(sheet: PressSheet, started: set[int]) -> float:
+    """How many of a capture's eleven started (a man the record cannot name counts as wrong)."""
+    return float(sum(1 for man in sheet.eleven if man["player_id"] in started))
+
+
+def _band_of(lead_h: float) -> tuple[float, float] | None:
+    return next((band for band in PRESS_LEAD_BANDS_H if band[0] <= lead_h < band[1]), None)
+
+
+def _press_by_lead(
+    histories: dict[str, ClubHistory], press: PressIndex, captures: pd.DataFrame, record_scored: pd.DataFrame
+) -> dict:
+    """The model that reads the press beside the record's at each distance from
+    the kickoff: every scored club-match on its newest capture INSIDE the band,
+    the row a run at that distance serves. A round's page is up four days out,
+    so most runs before a match read a capture older than its last one; the
+    whole-sample verdict scores the last one alone. A band ``ships`` on the
+    whole's own terms, with ``PRESS_MIN_BAND_MATCHES`` club-matches."""
+    out: dict[str, dict] = {}
+    for lo, hi in PRESS_LEAD_BANDS_H:
+        block: dict[str, Any] = {"lo": lo, "hi": hi, "club_matches": 0, "ships": False}
+        out[f"{lo:g}-{hi:g}h"] = block
+        part = captures[(captures["pr_lead_h"] >= lo) & (captures["pr_lead_h"] < hi)]
+        if not len(part):
+            continue
+        same = record_scored.merge(part[["match_id", "team"]].drop_duplicates(), on=["match_id", "team"])
+        both = part.merge(
+            same[["match_id", "team", "player_id", "p"]].rename(columns={"p": "p_record"}),
+            on=["match_id", "team", "player_id"],
+        )
+        if not len(both):
+            continue
+        y = both["y"].to_numpy()
+        unit = (both["match_id"].astype(str) + "|" + both["team"]).to_numpy()
+        with_press, record = (both["p"].to_numpy() - y) ** 2, (both["p_record"].to_numpy() - y) ** 2
+        z = _clustered_z(record - with_press, unit)
+        right, right_record = _elevens_right(part, histories, NEXT), _elevens_right(same, histories, NEXT)
+        own = []
+        for match_id, team in right.index:
+            sheet = next((s for s in press.for_training(match_id, team) if _band_of(s.lead_h) == (lo, hi)), None)
+            if sheet is not None:
+                own.append(_page_right(sheet, _who_started(histories[team], match_id)))
+        block.update(
+            {
+                "club_matches": len(right),
+                "eleven_right": round(float(right.mean()), 3),
+                "record_model_eleven_right": round(float(right_record.mean()), 3),
+                "own_eleven_right": round(float(np.mean(own)), 3) if own else None,
+                "brier": round(float(with_press.mean()), 4),
+                "record_model_brier": round(float(record.mean()), 4),
+                "z_vs_record_model": round(z, 2) if z is not None else None,
+                "ships": bool(
+                    z is not None
+                    and z >= Z_GATE
+                    and len(right) >= PRESS_MIN_BAND_MATCHES
+                    and float(right.mean()) > float(right_record.mean())
+                ),
+            }
+        )
+    return out
+
+
+def _listed_out_by_lead(histories: dict[str, ClubHistory], press: PressIndex, keys: list[tuple[int, str]]) -> dict:
+    """Whether the men a capture listed as unavailable or banned started, by
+    how long before the kickoff the page was read (the newest capture in each
+    band of ``PRESS_LEAD_BANDS_H``). A list read four days out is not a list
+    read on the eve: each distance holds, or does not, on its own men."""
+    by_band: dict[tuple[float, float], list[float]] = {band: [] for band in PRESS_LEAD_BANDS_H}
+    for match_id, team in keys:
+        hist = histories.get(team)
+        if hist is None or match_id not in hist.index_of:
+            continue
+        started = _who_started(hist, match_id)
+        for sheet in press.for_training(match_id, team):
+            band = _band_of(sheet.lead_h)
+            if band is not None:
+                by_band[band] += [
+                    float(pid in started) for pid, (role, _share) in sheet.roles.items() if role in ("out", "banned")
+                ]
+    return {
+        f"{lo:g}-{hi:g}h": {
+            "lo": lo,
+            "hi": hi,
+            "n": len(men),
+            "started": round(float(np.mean(men)), 4) if men else None,
+            "holds": bool(len(men) >= PRESS_OUT_RULE_MIN_N and float(np.mean(men)) <= PRESS_OUT_RULE_MAX),
+        }
+        for (lo, hi), men in by_band.items()
+    }
+
+
+def _out_rule_elevens(histories: dict[str, ClubHistory], press: PressIndex, record_scored: pd.DataFrame) -> dict:
+    """What the out rule does to the eleven that is served: the record's model
+    with and without the men the page listed as unavailable or banned (at its
+    newest capture), on the scored club-matches that have a capture. The rule
+    fits nothing, so every such club-match is out of sample for it."""
+    gone = []
+    for key in record_scored[["match_id", "team"]].drop_duplicates().itertuples(index=False, name=None):
+        sheet = press.latest(int(key[0]), str(key[1]))
+        if sheet is not None:
+            listed = [pid for pid, (role, _share) in sheet.roles.items() if role in ("out", "banned")]
+            gone.append({"match_id": int(key[0]), "team": str(key[1]), "out": listed})
+    if not gone:
+        return {}
+    captured = record_scored.merge(pd.DataFrame(gone), on=["match_id", "team"])
+    listed_out = np.array([pid in out for pid, out in zip(captured["player_id"], captured["out"])], dtype=bool)
+    asis = _elevens_right(captured, histories, NEXT)
+    ruled = _elevens_right(captured[~listed_out], histories, NEXT)
+    gain = (ruled - asis).dropna()
+    z = _paired_z(gain)
+    return {
+        "club_matches": len(asis),
+        "elevens_changed": int((gain != 0).sum()),
+        "eleven_right": round(float(ruled.mean()), 3),
+        "eleven_right_without_the_rule": round(float(asis.mean()), 3),
+        "eleven_gain": round(float(gain.mean()), 4),
+        "z_eleven": round(z, 2) if z is not None else None,
+    }
+
+
+def _press_backtest(
+    histories: dict[str, ClubHistory],
+    press: PressIndex | None,
+    record_scored: pd.DataFrame | None,
+    train_from: str,
+) -> dict:
+    """The press inputs against the record's own model on the same club-matches.
+
+    Walk-forward like the rest: a season's club-matches that have a capture are
+    predicted by a model fitted on the seasons before it, press inputs
+    included, at their newest capture (the row the last run before a kickoff
+    serves). ``ships`` is what ``generate_lineup_predictions`` reads before it
+    hands a fixture to that model: a paired z >= ``Z_GATE`` on the Brier score
+    over the record's model, more of the eleven right, ``MIN_GATE_MATCHES``
+    club-matches. ``by_lead`` is the same comparison at each distance from the
+    kickoff, every club-match on its newest capture inside that distance: a
+    fixture is handed to the model only at a distance that ships by itself
+    (``press_model_applies``). ``out_rule`` is the page's "unavailable" and "banned" lists
+    held against who started: it holds while such men all but never start
+    (``PRESS_OUT_RULE_MAX`` of at least ``PRESS_OUT_RULE_MIN_N``) and leaving
+    them out does not cost the record's model any of its eleven on the scored
+    club-matches that have a capture. Its own ``by_lead`` holds the rate at
+    each distance from the kickoff: a capture's list is used only at a
+    distance that holds by itself (``out_rule_applies``)."""
+    if press is None or not len(press):
+        return {"ships": False, "reason": "no press capture on file", "club_matches": 0}
+    keys = [k for k in press.club_matches if k[1] in histories and k[0] in histories[k[1]].index_of]
+    own, by_role = _press_own_elevens(histories, press, keys)
+    listed_out = by_role["out"] + by_role["banned"]
+    out_rule = {
+        "n": len(listed_out),
+        "started": round(float(np.mean(listed_out)), 4) if listed_out else None,
+        "holds": bool(len(listed_out) >= PRESS_OUT_RULE_MIN_N and float(np.mean(listed_out)) <= PRESS_OUT_RULE_MAX),
+        "by_lead": _listed_out_by_lead(histories, press, keys),
+    }
+    result: dict[str, Any] = {
+        "ships": False,
+        "source": "gazzetta.it probable line-ups",
+        "club_matches_with_a_capture": len(own),
+        "own_eleven_right": round(float(own.mean()), 3) if len(own) else None,
+        "started_by_role": {
+            role: {"n": len(v), "started": round(float(np.mean(v)), 4)} for role, v in by_role.items() if v
+        },
+        "out_rule": out_rule,
+    }
+    if record_scored is None or not len(record_scored):
+        return result | {"reason": "the record's model has nothing scored to compare with", "club_matches": 0}
+    served = _out_rule_elevens(histories, press, record_scored)
+    if served:
+        out_rule.update(served)
+        out_rule["holds"] = bool(out_rule["holds"] and served["eleven_gain"] >= 0)
+    rows = training_rows(histories, NEXT, train_from, press=press)
+    scored = []
+    for season in sorted(record_scored["season"].unique()):
+        train = rows[rows["season"] < season]
+        test = rows[(rows["season"] == season) & rows["capture"].notna()].copy()  # every capture kept
+        learnt_from = train.loc[train["capture"] == 0, ["match_id", "team"]].drop_duplicates()
+        if not len(test) or len(learnt_from) < PRESS_MIN_TRAIN_MATCHES or train["y"].nunique() < 2:
+            continue
+        model = fit_start_model(train, NEXT, PRESS_FEATURES)
+        test["p"] = start_probabilities(model, test, NEXT, PRESS_FEATURES)
+        test["base"] = float(train["y"].mean())
+        scored.append(test)
+    if not scored:
+        return result | {
+            "reason": f"no season with captures to score after {PRESS_MIN_TRAIN_MATCHES} club-matches to learn from",
+            "club_matches": 0,
+        }
+    captures = pd.concat(scored, ignore_index=True)
+    every = captures[captures["capture"] == 0].reset_index(drop=True)  # the newest: the last run before a kickoff
+    same = record_scored.merge(every[["match_id", "team"]].drop_duplicates(), on=["match_id", "team"])
+    with_press, record = _score(every, histories, NEXT), _score(same, histories, NEXT)
+    both = every.merge(
+        same[["match_id", "team", "player_id", "p"]].rename(columns={"p": "p_record"}),
+        on=["match_id", "team", "player_id"],
+    )
+    y = both["y"].to_numpy()
+    unit = (both["match_id"].astype(str) + "|" + both["team"]).to_numpy()
+    z = _clustered_z((both["p_record"].to_numpy() - y) ** 2 - (both["p"].to_numpy() - y) ** 2, unit)
+    right, right_record = _elevens_right(every, histories, NEXT), _elevens_right(same, histories, NEXT)
+    gain = (right - right_record).dropna()
+    against_page = (right - own.reindex(right.index)).dropna()
+    by_lead = _press_by_lead(histories, press, captures, record_scored)
+    ships = bool(
+        z is not None
+        and z >= Z_GATE
+        and with_press["club_matches"] >= MIN_GATE_MATCHES
+        and with_press["eleven_right"] > record["eleven_right"]
+    )
+    return result | {
+        "ships": ships,
+        "club_matches": with_press["club_matches"],
+        "test_seasons": [str(s) for s in every["season"].unique()],
+        "eleven_right": with_press["eleven_right"],
+        "record_model_eleven_right": record["eleven_right"],
+        "own_eleven_right_same_matches": round(float(own.reindex(right.index).mean()), 3),
+        # the model's eleven against the page's own: not a gate, the number to watch
+        "eleven_vs_own": round(float(against_page.mean()), 3) if len(against_page) else None,
+        "z_eleven_vs_own": (lambda v: round(v, 2) if v is not None else None)(_paired_z(against_page)),
+        "eleven_gain": round(float(gain.mean()), 3) if len(gain) else None,
+        "z_eleven_vs_record_model": (lambda v: round(v, 2) if v is not None else None)(_paired_z(gain)),
+        "brier": with_press["brier"],
+        "record_model_brier": record["brier"],
+        "z_vs_record_model": round(z, 2) if z is not None else None,
+        "by_lead": by_lead,
+        "buckets": with_press["buckets"],
+    }
 
 
 def validate(
     squads: pd.DataFrame | None = None,
     *,
+    cups: pd.DataFrame | None = None,
+    press: PressIndex | None = None,
     test_seasons: tuple[str, ...] | None = None,
     train_from: str = TRAIN_FROM,
     out_path: Path | None = None,
@@ -678,18 +1523,30 @@ def validate(
 
     For each test season the model is fitted on the seasons before it (from
     ``train_from``). ``gate[horizon].passed`` is what ``generate_lineup_predictions``
-    reads before it writes a start probability.
+    reads before it writes a start probability, and ``press.ships`` before it
+    hands a fixture to the model that reads the press. With no ``squads`` the
+    record, the sheets outside the league and the press table are read from
+    disk; with ``squads``, ``cups`` and ``press`` are what the caller passes.
     """
-    squads = load_squads() if squads is None else squads
-    histories = club_histories(squads)
+    if squads is None:
+        squads, cups, press = load_squads(), load_cup_sheets(), load_press()
+    histories = club_histories(squads, cups)
     result: dict[str, Any] = {
         "generated_at": now_utc().isoformat(),
         "train_from": train_from,
         "window": WINDOW,
         "decay": DECAY,
+        "inputs": {
+            "cup_sheets": {
+                "seasons": sorted(cup_seasons_on_file(cups)),
+                "matches": int(cups["match_id"].nunique()) if cups is not None and len(cups) else 0,
+            },
+            "press_club_matches": len(press) if press is not None else 0,
+        },
         "horizons": {},
         "gate": {},
     }
+    record_scored: pd.DataFrame | None = None
     for horizon in (NEXT, AFTER):
         rows = training_rows(histories, horizon, train_from)
         seasons = sorted(rows["season"].unique()) if len(rows) else []
@@ -708,17 +1565,21 @@ def validate(
             result["gate"][str(horizon)] = {"passed": False, "skill": None, "z": None, "reason": "nothing to score"}
             continue
         every = pd.concat(scored, ignore_index=True)
+        if horizon == NEXT:
+            record_scored = every
         total = _score(every, histories, horizon)
         total["test_seasons"] = [str(s) for s in every["season"].unique()]
         total["by_season"] = {
             str(s): {k: v for k, v in _score(g, histories, horizon).items() if k != "buckets"}
             for s, g in every.groupby("season")
         }
-        early = every[every["prev_share"] > 0.5]
-        if len(early):
-            total["first_weeks_of_a_season"] = {
-                k: v for k, v in _score(early, histories, horizon).items() if k != "buckets"
-            }
+        # where the eleven is hardest to call: a season's first weeks, and the league match after a cup tie
+        for name, part in (
+            ("first_weeks_of_a_season", every[every["prev_share"] > 0.5]),
+            ("after_a_cup_tie", every[every["mid_n"] > 0]),
+        ):
+            if len(part):
+                total[name] = {k: v for k, v in _score(part, histories, horizon).items() if k != "buckets"}
         skill, z = total["skill_vs_last_eleven"], total["z_vs_last_eleven"]
         passed = bool(
             skill is not None
@@ -737,8 +1598,9 @@ def validate(
             "club_matches": total["club_matches"],
             "test_seasons": total["test_seasons"],
         }
+    result["press"] = _press_backtest(histories, press, record_scored, train_from)
     result["bans"] = _measured_bans(histories, train_from)
-    result["formation"] = _formation_hit_rate(histories, train_from)
+    result["formation"] = _formation_hit_rate(histories, train_from, press)
     if write:
         out_path = out_path or BACKTEST_PATH
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -759,6 +1621,64 @@ def read_gate(path: Path | None = None) -> dict[int, dict]:
         g = (gate or {}).get(str(horizon))
         out[horizon] = g if isinstance(g, dict) else {"passed": False, "skill": None, "z": None}
     return out
+
+
+def read_press_gate(path: Path | None = None) -> dict:
+    """The backtest file's ``press`` block: ``ships`` (the model that reads
+    the press is served) with ``ships_leads``, the distances from the kickoff,
+    in hours, at which it is; ``out_rule.holds`` (a man the page lists as
+    unavailable is left out) with ``out_rule_leads``. No file, or no block:
+    neither. A block that names no distance applies at none."""
+    try:
+        doc = json.loads((path or BACKTEST_PATH).read_text())
+    except (OSError, ValueError):
+        doc = {}
+    found = doc.get("press") if isinstance(doc, dict) else None
+    block: dict[str, Any] = found if isinstance(found, dict) else {}
+    held = block.get("out_rule")
+    rule: dict[str, Any] = held if isinstance(held, dict) else {}
+
+    def leads(bands: Any, verdict: str) -> list[list[float]]:
+        return [
+            [float(band["lo"]), float(band["hi"])]
+            for band in (bands.values() if isinstance(bands, dict) else [])
+            if isinstance(band, dict) and band.get(verdict) is True and "lo" in band and "hi" in band
+        ]
+
+    return {
+        "ships": bool(block.get("ships")),
+        "ships_leads": leads(block.get("by_lead"), "ships") if block.get("ships") else [],
+        "out_rule": bool(rule.get("holds")),
+        "out_rule_leads": leads(rule.get("by_lead"), "holds"),
+        "eleven_right": block.get("eleven_right"),
+        "record_model_eleven_right": block.get("record_model_eleven_right"),
+        "club_matches": block.get("club_matches"),
+    }
+
+
+def _at_this_distance(leads: Any, sheet: PressSheet) -> bool:
+    """A verdict that names no distances (a caller's own) is taken as given; the file's always names them."""
+    if leads is None:
+        return True
+    return any(float(lo) <= sheet.lead_h < float(hi) for lo, hi in leads)
+
+
+def out_rule_applies(press_gate: dict, sheet: PressSheet | None) -> bool:
+    """Whether a capture's "unavailable" list is used: the rule holds, and it
+    holds at this capture's distance from the kickoff."""
+    if sheet is None or not press_gate.get("out_rule"):
+        return False
+    return _at_this_distance(press_gate.get("out_rule_leads"), sheet)
+
+
+def press_model_applies(press_gate: dict, sheet: PressSheet | None) -> bool:
+    """Whether a fixture is handed to the model that reads the press: it ships,
+    and it ships at this capture's distance from the kickoff. The gate's
+    headline scores each match on its last capture; a run four days out serves
+    the first one."""
+    if sheet is None or not press_gate.get("ships"):
+        return False
+    return _at_this_distance(press_gate.get("ships_leads"), sheet)
 
 
 # =============================================================================
@@ -891,19 +1811,51 @@ def predict_club(
     rest_days: float | None = None,
     write_probabilities: bool = True,
     out: dict[int, dict] | None = None,
+    known_before: pd.Timestamp | None = None,
+    press: PressSheet | None = None,
+    press_in_model: bool = False,
+    press_out_rule: bool = False,
+    ties_before: list[dict] | None = None,
 ) -> dict:
     """The club's predicted eleven for a fixture on ``fixture_day``, from every
-    match it has in the record. ``out``: men left out by the injury list."""
+    match it has in the record. ``out``: men left out by the injury list.
+
+    ``press``: the newest capture of the press's probable line-up for this
+    fixture. It is listed beside the eleven as what it is; it is an input of
+    the eleven only with ``press_in_model`` (``model`` is then the one fitted
+    on ``PRESS_FEATURES``), and the men it lists as unavailable or banned are
+    left out only with ``press_out_rule``. Both are the backtest file's
+    verdicts (``read_press_gate``), never the caller's opinion.
+    ``ties_before``: the club's cup ties still to be played before the fixture
+    (who plays them is not known yet: the eleven is provisional)."""
     n = len(hist.matches)
     season = _season_of(fixture_day)
     last_day: pd.Timestamp = hist.matches["date"].max()
     if rest_days is None:
         rest_days = float((fixture_day - last_day).days)
-    rows = hist.rows(n, season=season, rest_days=rest_days)
+    reads_press = press is not None and press_in_model
+    rows = hist.rows(
+        n,
+        season=season,
+        rest_days=rest_days,
+        day=fixture_day,
+        known_before=known_before,
+        press=press if reads_press else None,
+    )
     if not len(rows):
         return {}
-    rows["p"] = start_probabilities(model, rows, horizon)
-    out = out or {}
+    rows["p"] = start_probabilities(model, rows, horizon, PRESS_FEATURES if reads_press else None)
+    out = dict(out or {})
+    if press is not None and press_out_rule:
+        for pid, (role, _share) in press.roles.items():
+            if role in ("out", "banned") and pid not in out:
+                out[pid] = {
+                    "reason": "Suspension" if role == "banned" else "Unavailable",
+                    "description": "listed by the press",
+                    "type": "suspended" if role == "banned" else "missing",
+                    "expected_return": None,
+                    "source": f"gazzetta {press.captured_at.strftime('%Y-%m-%d')}",
+                }
     rows["out"] = rows["player_id"].isin(list(out))
     last = n - 1
     col = hist.column
@@ -959,11 +1911,10 @@ def predict_club(
     )
     for e in xi:
         e.pop("_slot")
+    # behind them: the men of the last squads, of the cup tie since, and the ones the page puts on the bench
+    around = (rows["absent"] <= 1) | (rows["mid_named"].fillna(0) > 0) | (rows["pr_bench"].fillna(0) > 0)
     behind = rows[
-        ~rows["player_id"].isin(eleven_ids)
-        & ~rows["out"]
-        & ~rows["player_id"].isin(list(banned))
-        & (rows["absent"] <= 1)
+        ~rows["player_id"].isin(eleven_ids) & ~rows["out"] & ~rows["player_id"].isin(list(banned)) & around
     ].nlargest(BENCH_SIZE, "p")
     bench = [entry(r, None) for r in _each(behind)]
 
@@ -981,9 +1932,12 @@ def predict_club(
                 "source": "match record",
             }
         )
+    candidates = set(rows["player_id"])
     for pid, info in out.items():
-        if pid in col and pid in set(rows["player_id"]):
-            unavailable.append({"name": hist.names.get(pid, ""), "player_id": pid, "position": lines.get(pid), **info})
+        # a man the page lists as out is shown even when he has been gone too long to be a candidate
+        if pid in col and (pid in candidates or str(info.get("source", "")).startswith("gazzetta")):
+            line = lines.get(pid) or _CODE_LINE.get(int(hist.line_before[n, col[pid]]))
+            unavailable.append({"name": hist.names.get(pid, ""), "player_id": pid, "position": line, **info})
 
     season_cards = {}
     for r in _each(rows):
@@ -1015,6 +1969,26 @@ def predict_club(
             {"out": hist.names.get(pid, ""), "in": names_in[i] if i < len(names_in) else None, "reason": why}
         )
 
+    said = None
+    if press is not None:
+
+        def written(man: dict) -> str:
+            name = str(man.get("name") or "")
+            return hist.names.get(man["player_id"], name) if man["player_id"] is not None else name.title()
+
+        said = {
+            "source": "gazzetta.it",
+            "captured_at": press.captured_at.isoformat(),
+            "hours_before_kickoff": round(float(press.lead_h), 1),
+            "formation": press.formation,
+            "eleven": [
+                {"name": written(man), "player_id": man["player_id"], "in_predicted": man["player_id"] in eleven_ids}
+                for man in press.eleven
+            ],
+            "same_as_predicted": sum(1 for man in press.eleven if man["player_id"] in eleven_ids),
+            "in_the_model": bool(reads_press),
+            "out_rule": bool(press_out_rule),
+        }
     return {
         "team": hist.team,
         "formation": formation,
@@ -1025,7 +1999,10 @@ def predict_club(
         "suspension_risk": at_risk,
         "yellow_cards": season_cards,
         "horizon": horizon,
-        "provisional": horizon != NEXT,
+        # the match between is not played yet, or a cup tie is: who plays it is an input of this eleven
+        "provisional": horizon != NEXT or bool(ties_before),
+        "ties_before": list(ties_before or []),
+        "press": said,
         "record_through": last_day.strftime("%Y-%m-%d"),
     }
 
@@ -1056,6 +2033,29 @@ def _fixtures(path: Path) -> list[dict]:
     return sorted(out, key=lambda f: f["day"])
 
 
+def ties_to_play(today: pd.Timestamp | None = None) -> dict[str, list[dict]]:
+    """{club: [{"date", "competition"}]} of the matches each club's calendar
+    lists as still to play from today on, every competition, the league's own
+    included (the caller knows those). A calendar that cannot be read is no
+    tie, and the log says so."""
+    from config.settings import get_current_season
+    from scripts.data.build_espn_record import club_matches
+
+    today = today if today is not None else pd.Timestamp(now_utc().date())
+    try:
+        calendars = club_matches(get_current_season())
+    except (OSError, ValueError) as exc:
+        log.warning("line-ups: the club calendars are unreadable (%s): no cup tie to play is named", exc)
+        return {}
+    out: dict[str, list[dict]] = {}
+    for club, block in calendars.items():
+        for match in block.get("matches") or []:
+            day = pd.Timestamp(match["ts"], unit="s", tz="UTC").tz_convert("Europe/Rome").tz_localize(None).normalize()
+            if not match.get("played") and day >= today:
+                out.setdefault(club, []).append({"date": day.strftime("%Y-%m-%d"), "competition": match["competition"]})
+    return out
+
+
 def _is_played(hist: ClubHistory | None, opponent: str, day: pd.Timestamp) -> bool:
     if hist is None:
         return False
@@ -1084,7 +2084,15 @@ def is_stale(
     # and the day's injury list: a man listed out this morning is not in the eleven
     if sources is None:
         injury_list, _taken = newest_injury_list()
-        sources = (LINEUPS_PATH, PLAYER_STATS_PATH, FIXTURES_PATH, BACKTEST_PATH, *([injury_list] if injury_list else []))
+        sources = (
+            LINEUPS_PATH,
+            PLAYER_STATS_PATH,
+            FIXTURES_PATH,
+            BACKTEST_PATH,
+            CUP_LINEUPS_PATH,  # a cup tie played since: who was rested for it
+            PRESS_PATH,  # a new capture of the press's probable line-ups
+            *([injury_list] if injury_list else []),
+        )
     for source in sources:
         try:
             if source.stat().st_mtime > written:
@@ -1100,20 +2108,38 @@ def generate_lineup_predictions(
     out_path: Path | None = None,
     archive_dir: Path | None = None,
     squads: pd.DataFrame | None = None,
+    cups: pd.DataFrame | None = None,
+    press: PressIndex | None = None,
     gate: dict[int, dict] | None = None,
+    press_gate: dict | None = None,
+    ties: dict[str, list[dict]] | None = None,
     today: pd.Timestamp | None = None,
 ) -> dict:
     """Predict every club's next eleven (and, provisionally, the one after) and
     write the file. A fixture the record already holds keeps the entry it had:
-    what was predicted for a played match is not rewritten after it."""
+    what was predicted for a played match is not rewritten after it.
+
+    With no ``squads`` everything is read from disk (the record, the sheets
+    outside the league, the press table, the cup ties still to play); with
+    ``squads``, the other inputs are what the caller passes."""
     fixtures_path, out_path = fixtures_path or FIXTURES_PATH, out_path or OUT_PATH
     fixtures = _fixtures(fixtures_path)
     if not fixtures:
         log.info("lineup predictions: no upcoming fixture on file")
         return {}
-    squads = load_squads() if squads is None else squads
-    histories = club_histories(squads)
+    from_disk = squads is None
+    if squads is None:
+        squads, cups, press = load_squads(), load_cup_sheets(), load_press()
+        ties = ties_to_play() if ties is None else ties
+    ties = ties or {}
+    histories = club_histories(squads, cups)
     gate = read_gate() if gate is None else gate
+    if press_gate is None:
+        # the file's verdict when everything is read from disk; a caller that hands the inputs over hands this too
+        press_gate = read_press_gate() if from_disk else {"ships": False, "out_rule": False}
+    now = pd.Timestamp(now_utc())
+    if today is not None:
+        now = pd.Timestamp(today).tz_localize("UTC") + pd.Timedelta(1, "D")
     try:
         before = json.loads(out_path.read_text()).get("matches") or {}
     except (OSError, ValueError, AttributeError):
@@ -1125,6 +2151,11 @@ def generate_lineup_predictions(
         if horizon not in models:
             models[horizon] = fit_start_model(training_rows(histories, horizon), horizon)
         return models[horizon]
+
+    def press_model():
+        if 0 not in models:
+            models[0] = fit_start_model(training_rows(histories, NEXT, press=press), NEXT, PRESS_FEATURES)
+        return models[0]
 
     ahead: dict[str, list[pd.Timestamp]] = {}  # club -> the days of its unplayed fixtures so far
     teams: dict[str, dict] = {}
@@ -1150,14 +2181,32 @@ def generate_lineup_predictions(
             if horizon > AFTER or (earlier and (fx["day"] - earlier[-1]).days <= 0):
                 sides[side] = {}  # two unplayed matches before it: nothing is said yet
                 continue
+            sheet = press.for_fixture(team, fx["day"], now) if press is not None and horizon == NEXT else None
+            reads_press = press_model_applies(press_gate, sheet)
+            # a calendar entry dated on or before the last sheet on file is a match already played, whatever
+            # the calendar says of it until it is listed again: its sheet is an input, not a tie to wait for
+            on_file = max(
+                [hist.matches["date"].max(), *([pd.Timestamp(hist.cup_days.max())] if len(hist.cup_days) else [])]
+            ).strftime("%Y-%m-%d")
+            between = [
+                tie
+                for tie in ties.get(team, [])
+                if on_file < tie["date"] < fx["day"].strftime("%Y-%m-%d")
+                and tie["date"] not in {d.strftime("%Y-%m-%d") for d in earlier}
+            ]
             lineup = predict_club(
                 hist,
-                model_for(horizon),
+                press_model() if reads_press else model_for(horizon),
                 fixture_day=fx["day"],
                 horizon=horizon,
                 rest_days=float((fx["day"] - earlier[-1]).days) if earlier else None,
                 write_probabilities=bool(gate.get(horizon, {}).get("passed")),
                 out=listed_out(team, fx["day"], hist.names, today=today),
+                known_before=earlier[-1] if earlier else None,
+                press=sheet,
+                press_in_model=reads_press,
+                press_out_rule=out_rule_applies(press_gate, sheet),
+                ties_before=between,
             )
             sides[side] = lineup
             if horizon == NEXT and lineup:
@@ -1177,6 +2226,11 @@ def generate_lineup_predictions(
         "generated_at": now_utc().isoformat(),
         "source": "match record",
         "gate": {str(h): gate.get(h, {}) for h in (NEXT, AFTER)},
+        "press_gate": press_gate,
+        "inputs": {
+            "cup_sheets": bool(cups is not None and len(cups)),
+            "press_club_matches": len(press) if press is not None else 0,
+        },
         "match_count": len(matches),
         "team_count": len(teams),
         "matches": matches,

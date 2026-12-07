@@ -2754,6 +2754,75 @@ def check_predictions_graded(now: datetime | None = None) -> Dict:
 
 LINEUP_PREDICTIONS_MAX_AGE_H = 26  # the morning and the evening run each rewrite the file
 LINEUP_GATE_MAX_AGE_DAYS = 10  # the weekly job re-takes the backtest
+CUP_SHEET_MAX_LAG_H = 36  # a cup tie's team sheet is fetched by the next matchday ingest
+PRESS_MAX_AGE_H = 14  # the morning and the evening run each ask the press's page
+PRESS_FIXTURE_DAYS = 3  # the page is rewritten for a round in the days before it
+
+
+def _cup_sheets_behind(now: datetime) -> list[str]:
+    """What is wrong with the team sheets outside the league that the line-up
+    predictor reads (who played the cup tie before a league match, who the
+    club fielded in its pre-season): no table, or a tie played with no sheet."""
+    from config.settings import get_current_season
+    from scraper import espn_archive as ea
+    from scripts.prediction import lineup_predictor as lp
+
+    if not lp.CUP_LINEUPS_PATH.exists():
+        return [
+            "no table of the team sheets outside the league on file (cup_lineups.parquet): who played a cup tie "
+            "or a pre-season friendly is not read (python -m scripts.data.build_espn_record)"
+        ]
+    season = get_current_season()
+    late = []
+    for event_id, event in ea.cup_events([season]).items():
+        kickoff = event.get("kickoff")
+        if not event.get("completed") or kickoff is None:
+            continue
+        if (now - kickoff).total_seconds() / 3600 > CUP_SHEET_MAX_LAG_H and not ea.cup_summary_path(
+            season, event_id
+        ).exists():
+            late.append(event_id)
+    if late:
+        return [
+            f"{len(late)} match(es) outside the league played more than {CUP_SHEET_MAX_LAG_H}h ago with no team "
+            f"sheet on file (ESPN event {', '.join(sorted(late)[:3])}): who was rested for them is not read "
+            "(python -m scraper.espn_archive --cups)"
+        ]
+    return []
+
+
+def _press_behind(now: datetime, coming: list[dict]) -> tuple[list[str], Dict]:
+    """Is the press's probable line-ups page being read while something served
+    depends on it? Nothing does until the backtest says so (``press.ships``,
+    ``press.out_rule``): then a fixture inside ``PRESS_FIXTURE_DAYS`` with the
+    page not read for ``PRESS_MAX_AGE_H`` is said, with the last attempt's
+    outcome. "Read" is the last time it gave line-ups the parser could read
+    (``answered_at``): a page whose layout changed is fetched every two hours
+    and has not answered since."""
+    from scraper import gazzetta_probabili as gz
+    from scripts.prediction import lineup_predictor as lp
+    from scripts.utils.match_timing import to_utc
+
+    gate = lp.read_press_gate()
+    info: Dict = {"in_the_model": gate["ships"], "out_rule": gate["out_rule"]}
+    if not (gate["ships"] or gate["out_rule"]):
+        return [], info
+    state = gz.live_state()
+    answered = to_utc(state.get("answered_at")) if state.get("answered_at") else None
+    age_h = (now - answered).total_seconds() / 3600 if answered is not None else None
+    info["read_hours_ago"] = round(age_h, 1) if age_h is not None else None
+    soon = any(0 <= (fx["day"].date() - now.date()).days <= PRESS_FIXTURE_DAYS for fx in coming)
+    if soon and (age_h is None or age_h > PRESS_MAX_AGE_H):
+        when = f"{age_h:.0f}h ago" if age_h is not None else "never"
+        outcome = state.get("outcome") or "none"
+        if outcome == "unparsed":
+            outcome = "unparsed, the page holds line-ups the parser cannot read: has its layout changed?"
+        return [
+            f"the press's probable line-ups were last read {when} (limit {PRESS_MAX_AGE_H}h, last attempt: "
+            f"{outcome}) with a fixture inside {PRESS_FIXTURE_DAYS} days: the predicted "
+            "elevens do not have the page's latest eleven or its list of unavailable players"
+        ], info
+    return [], info
 
 
 def check_lineup_predictions(now: datetime | None = None) -> Dict:
@@ -2771,7 +2840,11 @@ def check_lineup_predictions(now: datetime | None = None) -> Dict:
     - a club's next fixture has no eleven of eleven (named);
     - the predictor's backtest is not on file, did not pass, or was last taken
       more than ``LINEUP_GATE_MAX_AGE_DAYS`` ago: without a passed gate the
-      eleven is listed with no start probability and priced as starters.
+      eleven is listed with no start probability and priced as starters;
+    - the team sheets outside the league are not on file, or a cup tie was
+      played with no sheet fetched (``_cup_sheets_behind``);
+    - the press's page is an input of what is served and has not been read
+      lately with a fixture close (``_press_behind``).
     """
     now = now or now_utc()
     out: Dict = {"status": "OK", "clubs": [], "detail": ""}
@@ -2859,6 +2932,11 @@ def check_lineup_predictions(now: datetime | None = None) -> Dict:
                     f"the injury list on file was taken {list_age} days ago (limit {lp.INJURY_MAX_AGE_DAYS}): "
                     "nobody is left out of a predicted eleven for injury"
                 )
+
+        # the two sources beside the league's own sheets
+        problems.extend(_cup_sheets_behind(now))
+        press_problems, out["press"] = _press_behind(now, coming)
+        problems.extend(press_problems)
 
         if problems:
             out["status"] = "WARNING"

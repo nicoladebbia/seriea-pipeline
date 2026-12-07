@@ -177,11 +177,14 @@ class ByHabit:
     """Stands in for the fitted model: a man's start probability is how often he
     started lately, and a man who only sat on the bench has a small one."""
 
-    def __init__(self, horizon: int = lp.NEXT) -> None:
-        self.cols = lp.FEATURES[horizon]
+    def __init__(self, horizon: int = lp.NEXT, features: list[str] | None = None) -> None:
+        self.cols = features or lp.FEATURES[horizon]
 
     def predict_proba(self, x: np.ndarray) -> np.ndarray:
         p = np.maximum(x[:, self.cols.index("ew_start")], 0.05 * x[:, self.cols.index("ew_squad")])
+        if "pr_xi" in self.cols:  # the model that reads the press: the page's eleven, then habit
+            xi, bench = x[:, self.cols.index("pr_xi")], x[:, self.cols.index("pr_bench")]
+            p = np.where(xi == 1, 0.9 + 0.05 * p, np.where(bench == 1, 0.1 * p, 0.5 * p))
         return np.column_stack([1 - p, p])
 
 
@@ -709,7 +712,7 @@ def world(tmp_path, monkeypatch):
 def quick_model(monkeypatch):
     """The fit is the backtest's business (above); what the file does with a
     probability does not need three hundred trees."""
-    monkeypatch.setattr(lp, "fit_start_model", lambda rows, horizon=lp.NEXT: ByHabit(horizon))
+    monkeypatch.setattr(lp, "fit_start_model", lambda rows, horizon=lp.NEXT, features=None: ByHabit(horizon, features))
 
 
 OPEN = {lp.NEXT: {"passed": True, "skill": 0.39, "z": 47.0}, lp.AFTER: {"passed": True, "skill": 0.37, "z": 55.0}}
@@ -826,6 +829,13 @@ def checked(world, tmp_path, monkeypatch):
     monkeypatch.setattr(lp, "FIXTURES_PATH", world["fixtures"])
     monkeypatch.setattr(lp, "OUT_PATH", world["out"])
     monkeypatch.setattr(lp, "BACKTEST_PATH", gate)
+    # the sheets outside the league: a table on file and an archive with no tie in it
+    from scraper import espn_archive as ea
+
+    cup_table = tmp_path / "cup_lineups.parquet"
+    cup_table.write_bytes(b"")
+    monkeypatch.setattr(lp, "CUP_LINEUPS_PATH", cup_table)
+    monkeypatch.setattr(ea, "ARCHIVE_DIR", tmp_path / "espn-archive")
     return hc, gate
 
 
@@ -923,7 +933,7 @@ def test_an_injury_list_too_old_for_the_predictor_is_said(world, checked, quick_
 def test_a_new_days_injury_list_makes_the_file_stale(tmp_path, monkeypatch):
     """The file is rewritten when the day's list lands, not up to twelve hours later."""
     monkeypatch.setattr(lp, "INJURIES_DIR", tmp_path / "injuries")
-    for name in ("LINEUPS_PATH", "PLAYER_STATS_PATH", "FIXTURES_PATH", "BACKTEST_PATH"):
+    for name in ("LINEUPS_PATH", "PLAYER_STATS_PATH", "FIXTURES_PATH", "BACKTEST_PATH", "CUP_LINEUPS_PATH", "PRESS_PATH"):
         monkeypatch.setattr(lp, name, tmp_path / f"{name}.absent")
     out = tmp_path / "lineups.json"
     out.write_text("{}")
@@ -956,16 +966,42 @@ def test_the_report_reads_the_lineup_check(monkeypatch):
 def test_the_pipeline_predicts_line_ups_only_when_the_file_is_behind(monkeypatch):
     from scripts.pipeline import run_full_pipeline as pipeline
 
+    from scripts.data import press_lineups
+
     calls: list[str] = []
+    monkeypatch.setattr(press_lineups, "refresh", lambda: calls.append("press") or {"fetched": None})
     monkeypatch.setattr(lp, "is_stale", lambda *a, **k: False)
     monkeypatch.setattr(lp, "generate_lineup_predictions", lambda **k: calls.append("run") or {"match_count": 3})
     summary: dict = {"errors": []}
     pipeline._refresh_lineup_predictions(summary)
-    assert calls == [] and "lineup_predictions_updated" not in summary
+    assert calls == ["press"] and "lineup_predictions_updated" not in summary
 
+    # the press's page is asked first: a new capture is a source of the file
     monkeypatch.setattr(lp, "is_stale", lambda *a, **k: True)
     pipeline._refresh_lineup_predictions(summary)
-    assert calls == ["run"] and summary["lineup_predictions_updated"] is True and summary["errors"] == []
+    assert calls == ["press", "press", "run"]
+    assert summary["lineup_predictions_updated"] is True and summary["errors"] == []
+
+
+def test_a_press_page_that_refuses_or_a_press_step_that_breaks_does_not_stop_the_line_ups(monkeypatch):
+    from scripts.data import press_lineups
+    from scripts.pipeline import run_full_pipeline as pipeline
+
+    calls: list[str] = []
+    monkeypatch.setattr(lp, "is_stale", lambda *a, **k: True)
+    monkeypatch.setattr(lp, "generate_lineup_predictions", lambda **k: calls.append("run") or {"match_count": 3})
+    monkeypatch.setattr(press_lineups, "refresh", lambda: {"fetch_error": "HTTP 403 on the live page"})
+    summary: dict = {"errors": []}
+    pipeline._refresh_lineup_predictions(summary)
+    assert summary["errors"] == ["Press line-ups: HTTP 403 on the live page"] and calls == ["run"]
+
+    def broken():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(press_lineups, "refresh", broken)
+    summary = {"errors": []}
+    pipeline._refresh_lineup_predictions(summary)
+    assert calls == ["run", "run"] and summary["lineup_predictions_updated"] is True
 
 
 def test_a_line_up_run_that_fails_is_in_the_summary_and_does_not_stop_the_pipeline(monkeypatch):
@@ -974,6 +1010,9 @@ def test_a_line_up_run_that_fails_is_in_the_summary_and_does_not_stop_the_pipeli
     def broken(**_k):
         raise lp.LineupRecordUnusable("lineups.parquet has no column role")
 
+    from scripts.data import press_lineups
+
+    monkeypatch.setattr(press_lineups, "refresh", lambda: {})
     monkeypatch.setattr(lp, "is_stale", lambda *a, **k: True)
     monkeypatch.setattr(lp, "generate_lineup_predictions", broken)
     summary: dict = {"errors": []}
@@ -1020,3 +1059,22 @@ def test_the_weekly_job_re_takes_the_gate_and_says_what_it_measured(monkeypatch)
     failed = rwd.step_lineup_gate()
     assert not failed.ok and failed.detail == "no season of the record could be scored"
     assert ("lineup_gate", rwd.step_lineup_gate) in rwd.STEPS
+
+    # the press's own verdict is said beside the record's, once there is one
+    measured["horizons"]["1"] = {"n": 84595, "eleven_right": 8.6, "last_eleven_right": 8.225}
+    measured["press"] = {
+        "ships": False, "club_matches": 240, "eleven_right": 9.01, "record_model_eleven_right": 8.74,
+        "z_vs_record_model": 2.1,
+    }  # fmt: skip
+    assert rwd.step_lineup_gate().detail.endswith(
+        "; with the press: 9.01 of 11 right against 8.74 for the record's model on 240 club-matches, z 2.1, NOT in use"
+    )
+    # in use means at the distances from the kickoff that passed by themselves, and the line names them
+    measured["press"]["ships"] = True
+    assert rwd.step_lineup_gate().detail.endswith("z 2.1, in use at no distance from the kickoff")
+    measured["press"]["by_lead"] = {
+        "1.5-18h": {"lo": 1.5, "hi": 18.0, "ships": True},
+        "18-42h": {"lo": 18.0, "hi": 42.0, "ships": True},
+        "90-192h": {"lo": 90.0, "hi": 192.0, "ships": False},
+    }
+    assert rwd.step_lineup_gate().detail.endswith("z 2.1, in use at 1.5-18h, 18-42h before a kickoff")

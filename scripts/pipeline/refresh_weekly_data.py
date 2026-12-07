@@ -171,6 +171,17 @@ def step_lineup_gate() -> StepResult:
         )
     if not said:
         return StepResult(False, "no season of the record could be scored")
+    press = result.get("press") or {}
+    if press.get("club_matches"):
+        # the model that reads the press is served only at the distances from the kickoff that ship by themselves
+        by_lead = press.get("by_lead")
+        leads = [name for name, band in (by_lead if isinstance(by_lead, dict) else {}).items() if band.get("ships")]
+        used = f"in use at {', '.join(leads)} before a kickoff" if leads else "in use at no distance from the kickoff"
+        said.append(
+            f"with the press: {press['eleven_right']} of 11 right against {press['record_model_eleven_right']} for "
+            f"the record's model on {press['club_matches']} club-matches, z {press.get('z_vs_record_model')}, "
+            f"{used if press.get('ships') else 'NOT in use'}"
+        )
     return StepResult(True, "; ".join(said))
 
 

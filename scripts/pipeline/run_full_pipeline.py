@@ -568,6 +568,18 @@ def _refresh_lineup_predictions(summary: dict) -> None:
     AFTER the prediction step: the fixture list it reads is that step's output,
     and a round added in this run had no eleven until the next one."""
     try:
+        # the press's probable line-ups first: a new capture is a source of the file below
+        from scripts.data import press_lineups
+
+        press = press_lineups.refresh()
+        if press.get("fetch_error"):
+            summary.setdefault("errors", []).append(f"Press line-ups: {press['fetch_error']}")
+        elif press.get("fetched"):
+            print(f"    Press line-ups: new capture {press['fetched']}")
+    except Exception as e:
+        print(f"    Press line-ups warning: {e}")
+        log.warning("Press line-ups failed: %s: %s", type(e).__name__, e)
+    try:
         from scripts.prediction import lineup_predictor
 
         if not lineup_predictor.is_stale():
