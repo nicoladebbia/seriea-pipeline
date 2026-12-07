@@ -1,0 +1,2204 @@
+{
+ "snapshot_at": "2026-12-07T15:28:17+00:00",
+ "sources": [
+  "/api/dashboard",
+  "/api/betting",
+  "/api/standings/serie_a",
+  "/api/predictions/context",
+  "/api/market-record",
+  "/api/match-clock",
+  "/api/data-freshness",
+  "/api/open-bets",
+  "/api/match-markets/venezia-vs-sassuolo"
+ ],
+ "stamps": {
+  "predictions": "2026-12-07T13:00:12.401845+00:00",
+  "odds": "2026-12-04T14:39:27+00:00",
+  "odds_source": "football-data.co.uk",
+  "slip": "2026-12-06T19:10:15.399730+00:00",
+  "candidates": "2026-12-07T13:00:24.273986+00:00"
+ },
+ "bankroll": {
+  "current_balance": 1019.19,
+  "initial_balance": 1000.0,
+  "peak_balance": 1253.62,
+  "drawdown": 0.187,
+  "settled_bets": 191,
+  "wins": 104,
+  "losses": 84,
+  "pushes": 2,
+  "roi": 0.81,
+  "roi_se_pp": 10.2,
+  "clv_pct": 4.95,
+  "clv_se_pp": 0.83,
+  "clv_n": 174,
+  "total_stake": 2359.34,
+  "net_profit": 19.19
+ },
+ "risk": {
+  "drawdown_msg": "Drawdown 18.7% approaching limit 25.0%. Stakes reduced by 50%.",
+  "allow": true
+ },
+ "rules": {
+  "O/U Over 1.5": {
+   "enabled": true,
+   "evidence": "paper: there is no price history to measure the model against; paper record 0/50 settled",
+   "max_edge": 7.0,
+   "min_edge": 5.0,
+   "money": "paper",
+   "shrinkage": 0.6
+  },
+  "O/U Over 2.5": {
+   "enabled": true,
+   "evidence": "paper: the model does not beat the market price out of fold; paper record 0/50 settled",
+   "max_edge": 10.0,
+   "min_edge": 7.0,
+   "money": "paper",
+   "shrinkage": 1.0
+  }
+ },
+ "incumbents": [
+  {
+   "market": "O/U 1.5",
+   "real_stakes": false,
+   "reason": "paper: there is no price history to measure the model against; paper record 0/50 settled",
+   "real": {
+    "clv_move_z": 0.0,
+    "clv_z": 13.87,
+    "mean_clv_move_pct": null,
+    "mean_clv_pct": 2.75,
+    "n": 51,
+    "n_clv": 49,
+    "n_clv_move": 0,
+    "profit": 31.76,
+    "roi_pct": 2.6,
+    "won": 37,
+    "z": 0.29
+   },
+   "since_live": 0
+  },
+  {
+   "market": "O/U 2.5",
+   "real_stakes": false,
+   "reason": "paper: the model does not beat the market price out of fold; paper record 0/50 settled",
+   "real": {
+    "clv_move_z": 0.0,
+    "clv_z": 14.07,
+    "mean_clv_move_pct": null,
+    "mean_clv_pct": 4.57,
+    "n": 45,
+    "n_clv": 40,
+    "n_clv_move": 0,
+    "profit": 32.19,
+    "roi_pct": 1.9,
+    "won": 20,
+    "z": 0.11
+   },
+   "since_live": 0
+  }
+ ],
+ "open_bets": {
+  "count": 0,
+  "total_stake": 0
+ },
+ "freshness": {
+  "ok": true,
+  "severity": "ok",
+  "played": 138
+ },
+ "matchweek": 14,
+ "season": "2026-2027",
+ "standings": [
+  {
+   "position": 1,
+   "team": "Lazio",
+   "points": 36,
+   "played": 14,
+   "gd": 20,
+   "form_last5": "WDWWD"
+  },
+  {
+   "position": 2,
+   "team": "Roma",
+   "points": 33,
+   "played": 14,
+   "gd": 28,
+   "form_last5": "WWWWL"
+  },
+  {
+   "position": 3,
+   "team": "Inter",
+   "points": 33,
+   "played": 14,
+   "gd": 19,
+   "form_last5": "LWDWD"
+  },
+  {
+   "position": 4,
+   "team": "Milan",
+   "points": 33,
+   "played": 14,
+   "gd": 16,
+   "form_last5": "WWWWW"
+  },
+  {
+   "position": 5,
+   "team": "Como",
+   "points": 29,
+   "played": 14,
+   "gd": 11,
+   "form_last5": "WLWWL"
+  },
+  {
+   "position": 6,
+   "team": "Frosinone",
+   "points": 24,
+   "played": 14,
+   "gd": 8,
+   "form_last5": "WLLWD"
+  },
+  {
+   "position": 7,
+   "team": "Juventus",
+   "points": 24,
+   "played": 14,
+   "gd": 8,
+   "form_last5": "WDWLW"
+  },
+  {
+   "position": 8,
+   "team": "Bologna",
+   "points": 22,
+   "played": 14,
+   "gd": 3,
+   "form_last5": "WWDDW"
+  },
+  {
+   "position": 9,
+   "team": "Napoli",
+   "points": 19,
+   "played": 14,
+   "gd": 4,
+   "form_last5": "LDWDL"
+  },
+  {
+   "position": 10,
+   "team": "Atalanta",
+   "points": 19,
+   "played": 14,
+   "gd": -2,
+   "form_last5": "LWDWD"
+  },
+  {
+   "position": 11,
+   "team": "Genoa",
+   "points": 17,
+   "played": 14,
+   "gd": -7,
+   "form_last5": "WLWLD"
+  },
+  {
+   "position": 12,
+   "team": "Cagliari",
+   "points": 16,
+   "played": 13,
+   "gd": -8,
+   "form_last5": "LLWLL"
+  },
+  {
+   "position": 13,
+   "team": "Torino",
+   "points": 15,
+   "played": 14,
+   "gd": -4,
+   "form_last5": "LDLLD"
+  },
+  {
+   "position": 14,
+   "team": "Monza",
+   "points": 13,
+   "played": 14,
+   "gd": -7,
+   "form_last5": "LLWLW"
+  },
+  {
+   "position": 15,
+   "team": "Lecce",
+   "points": 13,
+   "played": 14,
+   "gd": -13,
+   "form_last5": "LDLLW"
+  },
+  {
+   "position": 16,
+   "team": "Fiorentina",
+   "points": 9,
+   "played": 13,
+   "gd": -12,
+   "form_last5": "DWDLL"
+  },
+  {
+   "position": 17,
+   "team": "Sassuolo",
+   "points": 9,
+   "played": 13,
+   "gd": -15,
+   "form_last5": "LLLLD"
+  },
+  {
+   "position": 18,
+   "team": "Udinese",
+   "points": 9,
+   "played": 14,
+   "gd": -16,
+   "form_last5": "LLDWL"
+  },
+  {
+   "position": 19,
+   "team": "Parma",
+   "points": 8,
+   "played": 14,
+   "gd": -16,
+   "form_last5": "WLLLL"
+  },
+  {
+   "position": 20,
+   "team": "Venezia",
+   "points": 7,
+   "played": 13,
+   "gd": -17,
+   "form_last5": "LLWLD"
+  }
+ ],
+ "fixtures": [
+  {
+   "home": "Venezia",
+   "away": "Sassuolo",
+   "kickoff_utc": "2026-12-07T17:30:00Z",
+   "slug": "venezia-vs-sassuolo",
+   "venue": "Stadio Penzo, Venice",
+   "weather": [
+    "cold"
+   ],
+   "temp": 6.4,
+   "xg": [
+    1.04,
+    1.35
+   ],
+   "p1x2": {
+    "away": 0.311,
+    "draw": 0.207,
+    "home": 0.482
+   },
+   "ou_model": {
+    "1.5": 0.6852,
+    "2.5": 0.4927
+   },
+   "expected_goals": 2.65,
+   "ou": {
+    "line": 2.5,
+    "model_over": 0.493,
+    "market_over": 0.541,
+    "raw_edge_pct": -4.8,
+    "verdict": "no_edge",
+    "selection": "Over 2.5",
+    "edge_pct": -5.45,
+    "min_edge": 7.0,
+    "max_edge": 10.0,
+    "best_odds": 1.84,
+    "reason": "below_min_edge"
+   },
+   "pick": {
+    "label": "LEAN",
+    "reason": "model 51.3% vs market 46.7% (best of market, 3 books); edge inside the credible band, paper stake",
+    "selection": "Under 2.5",
+    "bet_type": "Under/over",
+    "odds": 2.14,
+    "edge_pct": 9.8,
+    "tier": "B",
+    "probability_pct": 51.3,
+    "implied_pct": 46.7,
+    "price_source": "football-data.co.uk",
+    "priced_at": "2026-12-04T14:39:27+00:00"
+   },
+   "lineup_source": "predicted",
+   "injured": {
+    "home": [
+     "Thierry Correia"
+    ],
+    "away": [
+     "Stefano Turati",
+     "Fedde Leysen",
+     "Daniel Boloca",
+     "Ismaël Koné",
+     "Vasilije Adžić"
+    ]
+   },
+   "h2h": {
+    "away_goals_avg": 3.5,
+    "away_wins": 2,
+    "draws": 0,
+    "home_goals_avg": 1.0,
+    "home_wins": 0,
+    "last_result": "away_win",
+    "last_score": "1-4",
+    "total_meetings": 2
+   },
+   "std_home": {
+    "position": 20,
+    "points": 7,
+    "played": 13,
+    "wins": 2,
+    "draws": 1,
+    "losses": 10,
+    "gf": 8,
+    "ga": 25,
+    "gd": -17,
+    "form_last5": "LLWLD"
+   },
+   "std_away": {
+    "position": 17,
+    "points": 9,
+    "played": 13,
+    "wins": 2,
+    "draws": 3,
+    "losses": 8,
+    "gf": 16,
+    "ga": 31,
+    "gd": -15,
+    "form_last5": "LLLLD"
+   },
+   "clock": "upcoming"
+  },
+  {
+   "home": "Fiorentina",
+   "away": "Cagliari",
+   "kickoff_utc": "2026-12-07T19:45:00Z",
+   "slug": "fiorentina-vs-cagliari",
+   "venue": "Artemio Franchi, Florence",
+   "weather": [
+    "cold"
+   ],
+   "temp": 2.8,
+   "xg": [
+    1.51,
+    0.97
+   ],
+   "p1x2": {
+    "away": 0.235,
+    "draw": 0.283,
+    "home": 0.483
+   },
+   "ou_model": {
+    "1.5": 0.7217,
+    "2.5": 0.5178
+   },
+   "expected_goals": 2.75,
+   "ou": {
+    "line": 2.5,
+    "model_over": 0.518,
+    "market_over": 0.549,
+    "raw_edge_pct": -3.1,
+    "verdict": "no_edge",
+    "selection": "Over 2.5",
+    "edge_pct": -3.25,
+    "min_edge": 7.0,
+    "max_edge": 10.0,
+    "best_odds": 1.79,
+    "reason": "below_min_edge"
+   },
+   "pick": {
+    "label": "LEAN",
+    "reason": "model 48.3% vs market 46.7% (best of market, 3 books); edge inside the credible band, paper stake",
+    "selection": "Under 2.5",
+    "bet_type": "Under/over",
+    "odds": 2.14,
+    "edge_pct": 3.4,
+    "tier": "B",
+    "probability_pct": 48.3,
+    "implied_pct": 46.7,
+    "price_source": "football-data.co.uk",
+    "priced_at": "2026-12-04T14:39:27+00:00"
+   },
+   "lineup_source": "predicted",
+   "injured": {
+    "home": [
+     "Viery",
+     "Marin Pongračić"
+    ],
+    "away": [
+     "Joseph Liteta",
+     "Mattia Felici"
+    ]
+   },
+   "h2h": {
+    "away_goals_avg": 0.95,
+    "away_wins": 9,
+    "draws": 10,
+    "home_goals_avg": 1.5,
+    "home_wins": 19,
+    "last_result": "away_win",
+    "last_score": "1-2",
+    "total_meetings": 38
+   },
+   "std_home": {
+    "position": 16,
+    "points": 9,
+    "played": 13,
+    "wins": 2,
+    "draws": 3,
+    "losses": 8,
+    "gf": 17,
+    "ga": 29,
+    "gd": -12,
+    "form_last5": "DWDLL"
+   },
+   "std_away": {
+    "position": 12,
+    "points": 16,
+    "played": 13,
+    "wins": 5,
+    "draws": 1,
+    "losses": 7,
+    "gf": 10,
+    "ga": 18,
+    "gd": -8,
+    "form_last5": "LLWLL"
+   },
+   "clock": "upcoming"
+  },
+  {
+   "home": "Udinese",
+   "away": "Frosinone",
+   "kickoff_utc": "2026-12-11T19:45:00Z",
+   "slug": "udinese-vs-frosinone",
+   "venue": "Dacia Arena, Udine",
+   "weather": [
+    "cold"
+   ],
+   "temp": 5.6,
+   "xg": [
+    1.23,
+    1.3
+   ],
+   "p1x2": {
+    "away": 0.51,
+    "draw": 0.197,
+    "home": 0.293
+   },
+   "ou_model": {
+    "1.5": 0.7092,
+    "2.5": 0.4848
+   },
+   "expected_goals": 2.61,
+   "ou": {
+    "line": null,
+    "model_over": null,
+    "market_over": null,
+    "raw_edge_pct": null,
+    "verdict": "no_odds",
+    "selection": null,
+    "edge_pct": null,
+    "min_edge": null,
+    "max_edge": null,
+    "best_odds": null,
+    "reason": null
+   },
+   "pick": {
+    "label": "NO_EDGE",
+    "reason": "no market price for any row (per-event odds not fetched yet or no lineup)",
+    "selection": null,
+    "bet_type": null,
+    "odds": null,
+    "edge_pct": null,
+    "tier": null,
+    "probability_pct": null,
+    "implied_pct": null,
+    "price_source": null,
+    "priced_at": null
+   },
+   "lineup_source": "predicted",
+   "injured": {
+    "home": [
+     "Nicolò Bertola",
+     "Enzo Ebosse",
+     "Alessandro Zanoli",
+     "Jakub Piotrowski",
+     "Keinan Davis",
+     "Idrissa Gueye"
+    ],
+    "away": [
+     "Giorgi Kvernadze",
+     "Daniel Bîrligea"
+    ]
+   },
+   "h2h": {
+    "away_goals_avg": 0.67,
+    "away_wins": 1,
+    "draws": 2,
+    "home_goals_avg": 1.0,
+    "home_wins": 3,
+    "last_result": "home_win",
+    "last_score": "1-0",
+    "total_meetings": 6
+   },
+   "std_home": {
+    "position": 18,
+    "points": 9,
+    "played": 14,
+    "wins": 2,
+    "draws": 3,
+    "losses": 9,
+    "gf": 14,
+    "ga": 30,
+    "gd": -16,
+    "form_last5": "LLDWL"
+   },
+   "std_away": {
+    "position": 6,
+    "points": 24,
+    "played": 14,
+    "wins": 7,
+    "draws": 3,
+    "losses": 4,
+    "gf": 32,
+    "ga": 24,
+    "gd": 8,
+    "form_last5": "WLLWD"
+   },
+   "clock": "upcoming"
+  },
+  {
+   "home": "Cagliari",
+   "away": "Venezia",
+   "kickoff_utc": "2026-12-12T14:00:00Z",
+   "slug": "cagliari-vs-venezia",
+   "venue": "Unipol Domus, Cagliari",
+   "weather": [],
+   "temp": 15.9,
+   "xg": [
+    1.24,
+    0.85
+   ],
+   "p1x2": {
+    "away": 0.21,
+    "draw": 0.28,
+    "home": 0.511
+   },
+   "ou_model": {
+    "1.5": 0.7146,
+    "2.5": 0.5002
+   },
+   "expected_goals": 2.67,
+   "ou": {
+    "line": null,
+    "model_over": null,
+    "market_over": null,
+    "raw_edge_pct": null,
+    "verdict": "no_odds",
+    "selection": null,
+    "edge_pct": null,
+    "min_edge": null,
+    "max_edge": null,
+    "best_odds": null,
+    "reason": null
+   },
+   "pick": {
+    "label": "NO_EDGE",
+    "reason": "no market price for any row (per-event odds not fetched yet or no lineup)",
+    "selection": null,
+    "bet_type": null,
+    "odds": null,
+    "edge_pct": null,
+    "tier": null,
+    "probability_pct": null,
+    "implied_pct": null,
+    "price_source": null,
+    "priced_at": null
+   },
+   "lineup_source": "predicted",
+   "injured": {
+    "home": [
+     "Joseph Liteta",
+     "Mattia Felici"
+    ],
+    "away": [
+     "Thierry Correia"
+    ]
+   },
+   "h2h": {
+    "away_goals_avg": 0.75,
+    "away_wins": 1,
+    "draws": 2,
+    "home_goals_avg": 1.25,
+    "home_wins": 1,
+    "last_result": "home_win",
+    "last_score": "3-0",
+    "total_meetings": 4
+   },
+   "std_home": {
+    "position": 12,
+    "points": 16,
+    "played": 13,
+    "wins": 5,
+    "draws": 1,
+    "losses": 7,
+    "gf": 10,
+    "ga": 18,
+    "gd": -8,
+    "form_last5": "LLWLL"
+   },
+   "std_away": {
+    "position": 20,
+    "points": 7,
+    "played": 13,
+    "wins": 2,
+    "draws": 1,
+    "losses": 10,
+    "gf": 8,
+    "ga": 25,
+    "gd": -17,
+    "form_last5": "LLWLD"
+   },
+   "clock": "upcoming"
+  },
+  {
+   "home": "Lecce",
+   "away": "Sassuolo",
+   "kickoff_utc": "2026-12-12T17:00:00Z",
+   "slug": "lecce-vs-sassuolo",
+   "venue": "Via del Mare, Lecce",
+   "weather": [],
+   "temp": 10.7,
+   "xg": [
+    1.12,
+    1.12
+   ],
+   "p1x2": {
+    "away": 0.247,
+    "draw": 0.301,
+    "home": 0.452
+   },
+   "ou_model": {
+    "1.5": 0.7129,
+    "2.5": 0.4907
+   },
+   "expected_goals": 2.64,
+   "ou": {
+    "line": null,
+    "model_over": null,
+    "market_over": null,
+    "raw_edge_pct": null,
+    "verdict": "no_odds",
+    "selection": null,
+    "edge_pct": null,
+    "min_edge": null,
+    "max_edge": null,
+    "best_odds": null,
+    "reason": null
+   },
+   "pick": {
+    "label": "NO_EDGE",
+    "reason": "no market price for any row (per-event odds not fetched yet or no lineup)",
+    "selection": null,
+    "bet_type": null,
+    "odds": null,
+    "edge_pct": null,
+    "tier": null,
+    "probability_pct": null,
+    "implied_pct": null,
+    "price_source": null,
+    "priced_at": null
+   },
+   "lineup_source": "predicted",
+   "injured": {
+    "home": [
+     "Tiago Gabriel",
+     "Ivan Ilić",
+     "Medon Berisha",
+     "Mohamed Kaba",
+     "Omri Gandelman",
+     "Santiago Pierotti"
+    ],
+    "away": [
+     "Stefano Turati",
+     "Fedde Leysen",
+     "Daniel Boloca",
+     "Ismaël Koné",
+     "Vasilije Adžić"
+    ]
+   },
+   "h2h": {
+    "away_goals_avg": 1.38,
+    "away_wins": 3,
+    "draws": 3,
+    "home_goals_avg": 1.38,
+    "home_wins": 2,
+    "last_result": "home_win",
+    "last_score": "3-2",
+    "total_meetings": 8
+   },
+   "std_home": {
+    "position": 15,
+    "points": 13,
+    "played": 14,
+    "wins": 4,
+    "draws": 1,
+    "losses": 9,
+    "gf": 14,
+    "ga": 27,
+    "gd": -13,
+    "form_last5": "LDLLW"
+   },
+   "std_away": {
+    "position": 17,
+    "points": 9,
+    "played": 13,
+    "wins": 2,
+    "draws": 3,
+    "losses": 8,
+    "gf": 16,
+    "ga": 31,
+    "gd": -15,
+    "form_last5": "LLLLD"
+   },
+   "clock": "upcoming"
+  },
+  {
+   "home": "Como",
+   "away": "Bologna",
+   "kickoff_utc": "2026-12-12T19:45:00Z",
+   "slug": "como-vs-bologna",
+   "venue": "Stadio Sinigaglia, Como",
+   "weather": [
+    "cold"
+   ],
+   "temp": 5.4,
+   "xg": [
+    1.71,
+    1.07
+   ],
+   "p1x2": {
+    "away": 0.154,
+    "draw": 0.254,
+    "home": 0.591
+   },
+   "ou_model": {
+    "1.5": 0.7443,
+    "2.5": 0.5251
+   },
+   "expected_goals": 2.78,
+   "ou": {
+    "line": null,
+    "model_over": null,
+    "market_over": null,
+    "raw_edge_pct": null,
+    "verdict": "no_odds",
+    "selection": null,
+    "edge_pct": null,
+    "min_edge": null,
+    "max_edge": null,
+    "best_odds": null,
+    "reason": null
+   },
+   "pick": {
+    "label": "NO_EDGE",
+    "reason": "no market price for any row (per-event odds not fetched yet or no lineup)",
+    "selection": null,
+    "bet_type": null,
+    "odds": null,
+    "edge_pct": null,
+    "tier": null,
+    "probability_pct": null,
+    "implied_pct": null,
+    "price_source": null,
+    "priced_at": null
+   },
+   "lineup_source": "predicted",
+   "injured": {
+    "home": [
+     "Luis Milla",
+     "Jesús Rodríguez",
+     "Moise Kean"
+    ],
+    "away": [
+     "Ukko Happonen",
+     "Emil Holm",
+     "Oussama El Azzouzi",
+     "Jay Enem"
+    ]
+   },
+   "h2h": {
+    "away_goals_avg": 1.5,
+    "away_wins": 2,
+    "draws": 2,
+    "home_goals_avg": 0.75,
+    "home_wins": 0,
+    "last_result": "draw",
+    "last_score": "1-1",
+    "total_meetings": 4
+   },
+   "std_home": {
+    "position": 5,
+    "points": 29,
+    "played": 14,
+    "wins": 9,
+    "draws": 2,
+    "losses": 3,
+    "gf": 23,
+    "ga": 12,
+    "gd": 11,
+    "form_last5": "WLWWL"
+   },
+   "std_away": {
+    "position": 8,
+    "points": 22,
+    "played": 14,
+    "wins": 6,
+    "draws": 4,
+    "losses": 4,
+    "gf": 18,
+    "ga": 15,
+    "gd": 3,
+    "form_last5": "WWDDW"
+   },
+   "clock": "upcoming"
+  },
+  {
+   "home": "Lazio",
+   "away": "Roma",
+   "kickoff_utc": "2026-12-13T11:30:00Z",
+   "slug": "lazio-vs-roma",
+   "venue": "Stadio Olimpico, Rome",
+   "weather": null,
+   "temp": null,
+   "xg": [
+    0.95,
+    1.56
+   ],
+   "p1x2": {
+    "away": 0.311,
+    "draw": 0.355,
+    "home": 0.334
+   },
+   "ou_model": {
+    "1.5": 0.7596,
+    "2.5": 0.4851
+   },
+   "expected_goals": 2.61,
+   "ou": {
+    "line": null,
+    "model_over": null,
+    "market_over": null,
+    "raw_edge_pct": null,
+    "verdict": "no_odds",
+    "selection": null,
+    "edge_pct": null,
+    "min_edge": null,
+    "max_edge": null,
+    "best_odds": null,
+    "reason": null
+   },
+   "pick": {
+    "label": "NO_EDGE",
+    "reason": "no market price for any row (per-event odds not fetched yet or no lineup)",
+    "selection": null,
+    "bet_type": null,
+    "odds": null,
+    "edge_pct": null,
+    "tier": null,
+    "probability_pct": null,
+    "implied_pct": null,
+    "price_source": null,
+    "priced_at": null
+   },
+   "lineup_source": "predicted",
+   "injured": {
+    "home": [
+     "Alessio Furlanetto",
+     "Josip Šutalo",
+     "Nuno Tavares",
+     "Adam Marusic",
+     "Kenneth Taylor"
+    ],
+    "away": [
+     "Devyne Rensch",
+     "Lorenzo Pellegrini"
+    ]
+   },
+   "h2h": {
+    "away_goals_avg": 1.4,
+    "away_wins": 20,
+    "draws": 10,
+    "home_goals_avg": 1.07,
+    "home_wins": 12,
+    "last_result": "away_win",
+    "last_score": "0-2",
+    "total_meetings": 42
+   },
+   "std_home": {
+    "position": 1,
+    "points": 36,
+    "played": 14,
+    "wins": 11,
+    "draws": 3,
+    "losses": 0,
+    "gf": 32,
+    "ga": 12,
+    "gd": 20,
+    "form_last5": "WDWWD"
+   },
+   "std_away": {
+    "position": 2,
+    "points": 33,
+    "played": 14,
+    "wins": 10,
+    "draws": 3,
+    "losses": 1,
+    "gf": 40,
+    "ga": 12,
+    "gd": 28,
+    "form_last5": "WWWWL"
+   },
+   "clock": "upcoming"
+  },
+  {
+   "home": "Inter",
+   "away": "Torino",
+   "kickoff_utc": "2026-12-13T14:00:00Z",
+   "slug": "inter-vs-torino",
+   "venue": "San Siro, Milan",
+   "weather": null,
+   "temp": null,
+   "xg": [
+    2.29,
+    0.66
+   ],
+   "p1x2": {
+    "away": 0.066,
+    "draw": 0.126,
+    "home": 0.807
+   },
+   "ou_model": {
+    "1.5": 0.7312,
+    "2.5": 0.5359
+   },
+   "expected_goals": 2.82,
+   "ou": {
+    "line": null,
+    "model_over": null,
+    "market_over": null,
+    "raw_edge_pct": null,
+    "verdict": "no_odds",
+    "selection": null,
+    "edge_pct": null,
+    "min_edge": null,
+    "max_edge": null,
+    "best_odds": null,
+    "reason": null
+   },
+   "pick": {
+    "label": "NO_EDGE",
+    "reason": "no market price for any row (per-event odds not fetched yet or no lineup)",
+    "selection": null,
+    "bet_type": null,
+    "odds": null,
+    "edge_pct": null,
+    "tier": null,
+    "probability_pct": null,
+    "implied_pct": null,
+    "price_source": null,
+    "priced_at": null
+   },
+   "lineup_source": "predicted",
+   "injured": {
+    "home": [
+     "Alessandro Bastoni",
+     "Yann Bisseck",
+     "Hakan Çalhanoğlu"
+    ],
+    "away": [
+     "Ardian Ismajli",
+     "Alessio Cacciamani"
+    ]
+   },
+   "h2h": {
+    "away_goals_avg": 0.82,
+    "away_wins": 4,
+    "draws": 9,
+    "home_goals_avg": 1.91,
+    "home_wins": 21,
+    "last_result": "draw",
+    "last_score": "2-2",
+    "total_meetings": 34
+   },
+   "std_home": {
+    "position": 3,
+    "points": 33,
+    "played": 14,
+    "wins": 10,
+    "draws": 3,
+    "losses": 1,
+    "gf": 40,
+    "ga": 21,
+    "gd": 19,
+    "form_last5": "LWDWD"
+   },
+   "std_away": {
+    "position": 13,
+    "points": 15,
+    "played": 14,
+    "wins": 4,
+    "draws": 3,
+    "losses": 7,
+    "gf": 18,
+    "ga": 22,
+    "gd": -4,
+    "form_last5": "LDLLD"
+   },
+   "clock": "upcoming"
+  },
+  {
+   "home": "Parma",
+   "away": "Fiorentina",
+   "kickoff_utc": "2026-12-13T17:00:00Z",
+   "slug": "parma-vs-fiorentina",
+   "venue": "Stadio Tardini, Parma",
+   "weather": null,
+   "temp": null,
+   "xg": [
+    0.95,
+    1.69
+   ],
+   "p1x2": {
+    "away": 0.468,
+    "draw": 0.306,
+    "home": 0.225
+   },
+   "ou_model": {
+    "1.5": 0.722,
+    "2.5": 0.5068
+   },
+   "expected_goals": 2.7,
+   "ou": {
+    "line": null,
+    "model_over": null,
+    "market_over": null,
+    "raw_edge_pct": null,
+    "verdict": "no_odds",
+    "selection": null,
+    "edge_pct": null,
+    "min_edge": null,
+    "max_edge": null,
+    "best_odds": null,
+    "reason": null
+   },
+   "pick": {
+    "label": "NO_EDGE",
+    "reason": "no market price for any row (per-event odds not fetched yet or no lineup)",
+    "selection": null,
+    "bet_type": null,
+    "odds": null,
+    "edge_pct": null,
+    "tier": null,
+    "probability_pct": null,
+    "implied_pct": null,
+    "price_source": null,
+    "priced_at": null
+   },
+   "lineup_source": "predicted",
+   "injured": {
+    "home": [
+     "Sascha Britschgi"
+    ],
+    "away": [
+     "Viery",
+     "Marin Pongračić"
+    ]
+   },
+   "h2h": {
+    "away_goals_avg": 1.5,
+    "away_wins": 10,
+    "draws": 12,
+    "home_goals_avg": 1.04,
+    "home_wins": 6,
+    "last_result": "draw",
+    "last_score": "0-0",
+    "total_meetings": 28
+   },
+   "std_home": {
+    "position": 19,
+    "points": 8,
+    "played": 14,
+    "wins": 2,
+    "draws": 2,
+    "losses": 10,
+    "gf": 10,
+    "ga": 26,
+    "gd": -16,
+    "form_last5": "WLLLL"
+   },
+   "std_away": {
+    "position": 16,
+    "points": 9,
+    "played": 13,
+    "wins": 2,
+    "draws": 3,
+    "losses": 8,
+    "gf": 17,
+    "ga": 29,
+    "gd": -12,
+    "form_last5": "DWDLL"
+   },
+   "clock": "upcoming"
+  },
+  {
+   "home": "Napoli",
+   "away": "Milan",
+   "kickoff_utc": "2026-12-13T19:45:00Z",
+   "slug": "napoli-vs-milan",
+   "venue": "Diego Armando Maradona, Naples",
+   "weather": null,
+   "temp": null,
+   "xg": [
+    1.34,
+    1.14
+   ],
+   "p1x2": {
+    "away": 0.332,
+    "draw": 0.215,
+    "home": 0.453
+   },
+   "ou_model": {
+    "1.5": 0.7521,
+    "2.5": 0.5228
+   },
+   "expected_goals": 2.77,
+   "ou": {
+    "line": null,
+    "model_over": null,
+    "market_over": null,
+    "raw_edge_pct": null,
+    "verdict": "no_odds",
+    "selection": null,
+    "edge_pct": null,
+    "min_edge": null,
+    "max_edge": null,
+    "best_odds": null,
+    "reason": null
+   },
+   "pick": {
+    "label": "NO_EDGE",
+    "reason": "no market price for any row (per-event odds not fetched yet or no lineup)",
+    "selection": null,
+    "bet_type": null,
+    "odds": null,
+    "edge_pct": null,
+    "tier": null,
+    "probability_pct": null,
+    "implied_pct": null,
+    "price_source": null,
+    "priced_at": null
+   },
+   "lineup_source": "predicted",
+   "injured": {
+    "home": [
+     "Alex Meret",
+     "Alessandro Buongiorno",
+     "Stanislav Lobotka",
+     "Antonio Vergara",
+     "Kevin De Bruyne",
+     "Alisson Santos"
+    ],
+    "away": [
+     "Pietro Terracciano",
+     "Mario Gila",
+     "Matteo Gabbia",
+     "Adrien Rabiot",
+     "Ruben Loftus-Cheek",
+     "Alexis Saelemaekers",
+     "Samuel Chukwueze"
+    ]
+   },
+   "h2h": {
+    "away_goals_avg": 1.26,
+    "away_wins": 10,
+    "draws": 12,
+    "home_goals_avg": 1.45,
+    "home_wins": 16,
+    "last_result": "home_win",
+    "last_score": "1-0",
+    "total_meetings": 38
+   },
+   "std_home": {
+    "position": 9,
+    "points": 19,
+    "played": 14,
+    "wins": 5,
+    "draws": 4,
+    "losses": 5,
+    "gf": 19,
+    "ga": 15,
+    "gd": 4,
+    "form_last5": "LDWDL"
+   },
+   "std_away": {
+    "position": 4,
+    "points": 33,
+    "played": 14,
+    "wins": 10,
+    "draws": 3,
+    "losses": 1,
+    "gf": 30,
+    "ga": 14,
+    "gd": 16,
+    "form_last5": "WWWWW"
+   },
+   "clock": "upcoming"
+  },
+  {
+   "home": "Atalanta",
+   "away": "Genoa",
+   "kickoff_utc": "2026-12-14T17:30:00Z",
+   "slug": "atalanta-vs-genoa",
+   "venue": "Gewiss Stadium, Bergamo",
+   "weather": null,
+   "temp": null,
+   "xg": [
+    1.85,
+    0.93
+   ],
+   "p1x2": {
+    "away": 0.227,
+    "draw": 0.297,
+    "home": 0.476
+   },
+   "ou_model": {
+    "1.5": 0.7287,
+    "2.5": 0.5398
+   },
+   "expected_goals": 2.84,
+   "ou": {
+    "line": null,
+    "model_over": null,
+    "market_over": null,
+    "raw_edge_pct": null,
+    "verdict": "no_odds",
+    "selection": null,
+    "edge_pct": null,
+    "min_edge": null,
+    "max_edge": null,
+    "best_odds": null,
+    "reason": null
+   },
+   "pick": {
+    "label": "NO_EDGE",
+    "reason": "no market price for any row (per-event odds not fetched yet or no lineup)",
+    "selection": null,
+    "bet_type": null,
+    "odds": null,
+    "edge_pct": null,
+    "tier": null,
+    "probability_pct": null,
+    "implied_pct": null,
+    "price_source": null,
+    "priced_at": null
+   },
+   "lineup_source": "predicted",
+   "injured": {
+    "home": [
+     "Marco Carnesecchi",
+     "Isak Hien",
+     "Giacomo Raspadori"
+    ],
+    "away": [
+     "Leo Østigård",
+     "Sebastian Otoa",
+     "Tommaso Baldanzi",
+     "Lorenzo Colombo",
+     "Joi Nuredini"
+    ]
+   },
+   "h2h": {
+    "away_goals_avg": 1.12,
+    "away_wins": 7,
+    "draws": 12,
+    "home_goals_avg": 1.62,
+    "home_wins": 15,
+    "last_result": "draw",
+    "last_score": "0-0",
+    "total_meetings": 34
+   },
+   "std_home": {
+    "position": 10,
+    "points": 19,
+    "played": 14,
+    "wins": 5,
+    "draws": 4,
+    "losses": 5,
+    "gf": 25,
+    "ga": 27,
+    "gd": -2,
+    "form_last5": "LWDWD"
+   },
+   "std_away": {
+    "position": 11,
+    "points": 17,
+    "played": 14,
+    "wins": 5,
+    "draws": 2,
+    "losses": 7,
+    "gf": 15,
+    "ga": 22,
+    "gd": -7,
+    "form_last5": "WLWLD"
+   },
+   "clock": "upcoming"
+  },
+  {
+   "home": "Juventus",
+   "away": "Monza",
+   "kickoff_utc": "2026-12-14T19:45:00Z",
+   "slug": "juventus-vs-monza",
+   "venue": "Allianz Stadium, Turin",
+   "weather": null,
+   "temp": null,
+   "xg": [
+    1.96,
+    0.77
+   ],
+   "p1x2": {
+    "away": 0.074,
+    "draw": 0.104,
+    "home": 0.822
+   },
+   "ou_model": {
+    "1.5": 0.7448,
+    "2.5": 0.5367
+   },
+   "expected_goals": 2.83,
+   "ou": {
+    "line": null,
+    "model_over": null,
+    "market_over": null,
+    "raw_edge_pct": null,
+    "verdict": "no_odds",
+    "selection": null,
+    "edge_pct": null,
+    "min_edge": null,
+    "max_edge": null,
+    "best_odds": null,
+    "reason": null
+   },
+   "pick": {
+    "label": "NO_EDGE",
+    "reason": "no market price for any row (per-event odds not fetched yet or no lineup)",
+    "selection": null,
+    "bet_type": null,
+    "odds": null,
+    "edge_pct": null,
+    "tier": null,
+    "probability_pct": null,
+    "implied_pct": null,
+    "price_source": null,
+    "priced_at": null
+   },
+   "lineup_source": "predicted",
+   "injured": {
+    "home": [
+     "Kamil Grabara",
+     "Juan Cabal",
+     "Manuel Locatelli",
+     "Khéphren Thuram",
+     "Kenan Yıldız"
+    ],
+    "away": [
+     "Ebenezer Akinsanmiro",
+     "Cyril Ngonge"
+    ]
+   },
+   "h2h": {
+    "away_goals_avg": 0.83,
+    "away_wins": 2,
+    "draws": 0,
+    "home_goals_avg": 1.33,
+    "home_wins": 4,
+    "last_result": "home_win",
+    "last_score": "2-0",
+    "total_meetings": 6
+   },
+   "std_home": {
+    "position": 7,
+    "points": 24,
+    "played": 14,
+    "wins": 7,
+    "draws": 3,
+    "losses": 4,
+    "gf": 23,
+    "ga": 15,
+    "gd": 8,
+    "form_last5": "WDWLW"
+   },
+   "std_away": {
+    "position": 14,
+    "points": 13,
+    "played": 14,
+    "wins": 4,
+    "draws": 1,
+    "losses": 9,
+    "gf": 22,
+    "ga": 29,
+    "gd": -7,
+    "form_last5": "LLWLW"
+   },
+   "clock": "upcoming"
+  }
+ ],
+ "match": {
+  "key": "Venezia vs Sassuolo",
+  "engine_bet": {
+   "best_bookmaker": "",
+   "best_odds": 1.84,
+   "edge_pct": -5.45,
+   "gap_pp": 12.45,
+   "market": "O/U 2.5",
+   "max_edge": 10.0,
+   "min_edge": 7.0,
+   "reason": "below_min_edge",
+   "selection": "Over 2.5",
+   "stake_amount": null,
+   "status": "no_edge"
+  },
+  "counts": {
+   "A": 16,
+   "B": 414,
+   "C": 147
+  },
+  "tiers": {
+   "A": "skill above base rate on held-out data",
+   "B": "priceable; expect about base rate",
+   "C": "base rate only"
+  },
+  "excluded": [
+   {
+    "bet_type": "Cartellini",
+    "reason": "no model: the trained one scored at or under the base rate (2026-05-06)",
+    "selection": "tutti"
+   },
+   {
+    "bet_type": "Corner",
+    "reason": "no model: the trained one scored at or under the base rate (2026-05-06)",
+    "selection": "tutti"
+   }
+  ],
+  "match_page_pick": {
+   "label": "LEAN",
+   "selection": "1",
+   "bet_type": "1x2 finale",
+   "edge": 9.9
+  },
+  "paper_angles": [
+   {
+    "bet_type": "1x2 finale",
+    "selection": "1",
+    "p": 48.2,
+    "implied": 43.9,
+    "odds": 2.28,
+    "edge": 9.9,
+    "tier": "A",
+    "source": "1x2_model"
+   },
+   {
+    "bet_type": "1x2 finale",
+    "selection": "2",
+    "p": 31.1,
+    "implied": 29.0,
+    "odds": 3.45,
+    "edge": 7.3,
+    "tier": "A",
+    "source": "1x2_model"
+   },
+   {
+    "bet_type": "Under/over",
+    "selection": "Under 2.5",
+    "p": 50.7,
+    "implied": 46.7,
+    "odds": 2.14,
+    "edge": 8.5,
+    "tier": "B",
+    "source": "ou_blend"
+   }
+  ],
+  "tierA": [
+   {
+    "bet_type": "1x2 finale",
+    "selection": "1",
+    "p": 48.2,
+    "tier": "A",
+    "group": "Principali"
+   },
+   {
+    "bet_type": "1x2 finale",
+    "selection": "X",
+    "p": 20.7,
+    "tier": "A",
+    "group": "Principali"
+   },
+   {
+    "bet_type": "1x2 finale",
+    "selection": "2",
+    "p": 31.1,
+    "tier": "A",
+    "group": "Principali"
+   },
+   {
+    "bet_type": "Vince o quasi",
+    "selection": "Casa 1x sì",
+    "p": 46.0,
+    "tier": "A",
+    "group": "Principali"
+   },
+   {
+    "bet_type": "Vince o quasi",
+    "selection": "Casa 2x sì",
+    "p": 31.1,
+    "tier": "A",
+    "group": "Principali"
+   },
+   {
+    "bet_type": "Vince o quasi",
+    "selection": "Ospite 1x sì",
+    "p": 59.4,
+    "tier": "A",
+    "group": "Principali"
+   },
+   {
+    "bet_type": "Vince o quasi",
+    "selection": "Ospite 2x sì",
+    "p": 46.7,
+    "tier": "A",
+    "group": "Principali"
+   },
+   {
+    "bet_type": "1° tempo 1x2",
+    "selection": "1",
+    "p": 24.2,
+    "tier": "A",
+    "group": "Tempi"
+   },
+   {
+    "bet_type": "1° tempo 1x2",
+    "selection": "2",
+    "p": 34.1,
+    "tier": "A",
+    "group": "Tempi"
+   },
+   {
+    "bet_type": "Doppia chance 1° tempo",
+    "selection": "1X",
+    "p": 66.0,
+    "tier": "A",
+    "group": "Tempi"
+   },
+   {
+    "bet_type": "Doppia chance 1° tempo",
+    "selection": "X2",
+    "p": 75.8,
+    "tier": "A",
+    "group": "Tempi"
+   },
+   {
+    "bet_type": "Prima squadra a segnare",
+    "selection": "Casa",
+    "p": 40.8,
+    "tier": "A",
+    "group": "Goal"
+   },
+   {
+    "bet_type": "Prima squadra a segnare",
+    "selection": "Ospite",
+    "p": 52.2,
+    "tier": "A",
+    "group": "Goal"
+   },
+   {
+    "bet_type": "Primo tempo / Finale",
+    "selection": "H/H",
+    "p": 16.8,
+    "tier": "A",
+    "group": "Tempi"
+   },
+   {
+    "bet_type": "Primo tempo / Finale",
+    "selection": "D/H",
+    "p": 11.0,
+    "tier": "A",
+    "group": "Tempi"
+   },
+   {
+    "bet_type": "Primo tempo / Finale",
+    "selection": "A/A",
+    "p": 27.5,
+    "tier": "A",
+    "group": "Tempi"
+   }
+  ],
+  "ou_ladder": [
+   {
+    "sel": "Over 0.5",
+    "p": 92.9,
+    "bet_line": false,
+    "tier": "B",
+    "odds": null,
+    "implied": null
+   },
+   {
+    "sel": "Under 0.5",
+    "p": 7.1,
+    "bet_line": false,
+    "tier": "B",
+    "odds": null,
+    "implied": null
+   },
+   {
+    "sel": "Over 1.5",
+    "p": 68.5,
+    "bet_line": true,
+    "tier": "B",
+    "odds": null,
+    "implied": null
+   },
+   {
+    "sel": "Under 1.5",
+    "p": 31.5,
+    "bet_line": false,
+    "tier": "B",
+    "odds": null,
+    "implied": null
+   },
+   {
+    "sel": "Over 2.5",
+    "p": 49.3,
+    "bet_line": true,
+    "tier": "B",
+    "odds": 1.84,
+    "implied": 54.3
+   },
+   {
+    "sel": "Under 2.5",
+    "p": 50.7,
+    "bet_line": false,
+    "tier": "B",
+    "odds": 2.14,
+    "implied": 46.7
+   },
+   {
+    "sel": "Over 3.5",
+    "p": 27.4,
+    "bet_line": false,
+    "tier": "B",
+    "odds": null,
+    "implied": null
+   },
+   {
+    "sel": "Under 3.5",
+    "p": 72.6,
+    "bet_line": false,
+    "tier": "B",
+    "odds": null,
+    "implied": null
+   },
+   {
+    "sel": "Over 4.5",
+    "p": 12.9,
+    "bet_line": false,
+    "tier": "B",
+    "odds": null,
+    "implied": null
+   },
+   {
+    "sel": "Under 4.5",
+    "p": 87.1,
+    "bet_line": false,
+    "tier": "B",
+    "odds": null,
+    "implied": null
+   },
+   {
+    "sel": "Over 5.5",
+    "p": 5.3,
+    "bet_line": null,
+    "tier": "B",
+    "odds": null,
+    "implied": null
+   },
+   {
+    "sel": "Under 5.5",
+    "p": 94.7,
+    "bet_line": null,
+    "tier": "B",
+    "odds": null,
+    "implied": null
+   },
+   {
+    "sel": "Over 6.5",
+    "p": 2.0,
+    "bet_line": null,
+    "tier": "B",
+    "odds": null,
+    "implied": null
+   },
+   {
+    "sel": "Under 6.5",
+    "p": 98.0,
+    "bet_line": null,
+    "tier": "B",
+    "odds": null,
+    "implied": null
+   }
+  ],
+  "scores": [
+   {
+    "sel": "1-1",
+    "p": 12.9
+   },
+   {
+    "sel": "0-1",
+    "p": 12.4
+   },
+   {
+    "sel": "1-0",
+    "p": 9.5
+   },
+   {
+    "sel": "0-0",
+    "p": 9.2
+   },
+   {
+    "sel": "1-2",
+    "p": 8.7
+   },
+   {
+    "sel": "0-2",
+    "p": 8.3
+   },
+   {
+    "sel": "2-1",
+    "p": 6.7
+   },
+   {
+    "sel": "2-0",
+    "p": 5.0
+   },
+   {
+    "sel": "2-2",
+    "p": 4.5
+   }
+  ],
+  "players": [
+   {
+    "player": "Domenico Berardi",
+    "team": "Sassuolo",
+    "market": "Tiri totali del giocatore",
+    "sel": "Over 0.5",
+    "p": 88.8,
+    "tier": "B",
+    "start": 90.1,
+    "xi": "certain"
+   },
+   {
+    "player": "Akor Adams",
+    "team": "Venezia",
+    "market": "Tiri totali del giocatore",
+    "sel": "Over 0.5",
+    "p": 85.5,
+    "tier": "B",
+    "start": 81.4,
+    "xi": "likely"
+   },
+   {
+    "player": "Armand Laurienté",
+    "team": "Sassuolo",
+    "market": "Tiri totali del giocatore",
+    "sel": "Over 0.5",
+    "p": 80.7,
+    "tier": "B",
+    "start": 83.1,
+    "xi": "likely"
+   },
+   {
+    "player": "John Yeboah",
+    "team": "Venezia",
+    "market": "Tiri totali del giocatore",
+    "sel": "Over 0.5",
+    "p": 71.2,
+    "tier": "B",
+    "start": 60.3,
+    "xi": "rotation"
+   },
+   {
+    "player": "Domenico Berardi",
+    "team": "Sassuolo",
+    "market": "Tiri totali del giocatore",
+    "sel": "Over 1.5",
+    "p": 71.1,
+    "tier": "B",
+    "start": 90.1,
+    "xi": "certain"
+   },
+   {
+    "player": "Kieron Bowie",
+    "team": "Sassuolo",
+    "market": "Tiri totali del giocatore",
+    "sel": "Over 0.5",
+    "p": 67.5,
+    "tier": "B",
+    "start": 47.0,
+    "xi": "rotation"
+   },
+   {
+    "player": "Akor Adams",
+    "team": "Venezia",
+    "market": "Tiri totali del giocatore",
+    "sel": "Over 1.5",
+    "p": 64.5,
+    "tier": "B",
+    "start": 81.4,
+    "xi": "likely"
+   },
+   {
+    "player": "Kristian Thorstvedt",
+    "team": "Sassuolo",
+    "market": "Tiri totali del giocatore",
+    "sel": "Over 0.5",
+    "p": 63.4,
+    "tier": "B",
+    "start": 84.5,
+    "xi": "likely"
+   },
+   {
+    "player": "Sebastiano Esposito",
+    "team": "Sassuolo",
+    "market": "Tiri totali del giocatore",
+    "sel": "Over 0.5",
+    "p": 60.6,
+    "tier": "B",
+    "start": 53.1,
+    "xi": "rotation"
+   },
+   {
+    "player": "Armand Laurienté",
+    "team": "Sassuolo",
+    "market": "Tiri totali del giocatore",
+    "sel": "Over 1.5",
+    "p": 53.2,
+    "tier": "B",
+    "start": 83.1,
+    "xi": "likely"
+   }
+  ],
+  "xi_home": [
+   {
+    "n": "Filip Stankovic",
+    "pos": "GK",
+    "pct": 94.9,
+    "num": 1
+   },
+   {
+    "n": "Redouane Halhal",
+    "pos": "RCB",
+    "pct": 90.9,
+    "num": 25
+   },
+   {
+    "n": "Matías Moreno",
+    "pos": "CB",
+    "pct": 84.8,
+    "num": 2
+   },
+   {
+    "n": "Juan Jesus",
+    "pos": "LCB",
+    "pct": 91.9,
+    "num": 15
+   },
+   {
+    "n": "Gianluca Busio",
+    "pos": "LCM",
+    "pct": 46.2,
+    "num": 6
+   },
+   {
+    "n": "Ridgeciano Haps",
+    "pos": "LWB",
+    "pct": 75.0,
+    "num": 5
+   },
+   {
+    "n": "Enrique Perez",
+    "pos": "RCM",
+    "pct": 82.0,
+    "num": 71
+   },
+   {
+    "n": "Antoine Hainaut",
+    "pos": "RWB",
+    "pct": 90.2,
+    "num": 18
+   },
+   {
+    "n": "Simon Sohm",
+    "pos": "CAM",
+    "pct": 88.1,
+    "num": 19
+   },
+   {
+    "n": "John Yeboah",
+    "pos": "RS",
+    "pct": 60.3,
+    "num": 10
+   },
+   {
+    "n": "Akor Adams",
+    "pos": "LS",
+    "pct": 81.4,
+    "num": 45
+   }
+  ],
+  "xi_away": [
+   {
+    "n": "Arijanet Muric",
+    "pos": "GK",
+    "pct": 82.1,
+    "num": 49
+   },
+   {
+    "n": "Josh Doig",
+    "pos": "LB",
+    "pct": 60.4,
+    "num": 3
+   },
+   {
+    "n": "Sebastian Walukiewicz",
+    "pos": "RB",
+    "pct": 80.6,
+    "num": 6
+   },
+   {
+    "n": "Jay Idzes",
+    "pos": "RCB",
+    "pct": 88.3,
+    "num": 21
+   },
+   {
+    "n": "Duje Caleta-Car",
+    "pos": "LCB",
+    "pct": 72.5,
+    "num": 15
+   },
+   {
+    "n": "Kristian Thorstvedt",
+    "pos": "LCM",
+    "pct": 84.5,
+    "num": 42
+   },
+   {
+    "n": "Nemanja Matic",
+    "pos": "CM",
+    "pct": 83.0,
+    "num": 18
+   },
+   {
+    "n": "Sulemana",
+    "pos": "RCM",
+    "pct": 57.2,
+    "num": 55
+   },
+   {
+    "n": "Domenico Berardi",
+    "pos": "RW",
+    "pct": 90.1,
+    "num": 10
+   },
+   {
+    "n": "Armand Laurienté",
+    "pos": "LW",
+    "pct": 83.1,
+    "num": 45
+   },
+   {
+    "n": "Sebastiano Esposito",
+    "pos": "ST",
+    "pct": 53.1,
+    "num": 94
+   }
+  ],
+  "formation_home": "3-5-2",
+  "formation_away": "4-3-3",
+  "formation_home_n": "10 of last 10",
+  "formation_away_n": "4 of last 10",
+  "unavailable": {
+   "home": [
+    "Thierry Correia"
+   ],
+   "away": [
+    "Stefano Turati",
+    "Fedde Leysen",
+    "Vasilije Adzic"
+   ]
+  },
+  "books": {
+   "bookmakers_total": 8,
+   "divergence": 0.0052,
+   "divergence_detail": {
+    "away": -0.0052,
+    "draw": 0.0049,
+    "home": 0.0004
+   },
+   "has_sharp_data": true,
+   "league": "serie_a",
+   "market_consensus": {
+    "prob_A": 0.2927,
+    "prob_D": 0.2747,
+    "prob_H": 0.4326
+   },
+   "match": "Venezia vs Sassuolo",
+   "mid_count": 0,
+   "sharp_consensus": {
+    "prob_A": 0.2869,
+    "prob_D": 0.2789,
+    "prob_H": 0.4342,
+    "source_count": 1
+   },
+   "sharp_count": 1,
+   "soft_consensus": {
+    "prob_A": 0.2922,
+    "prob_D": 0.274,
+    "prob_H": 0.4338,
+    "source_count": 4
+   },
+   "soft_count": 4,
+   "unknown_count": 3
+  },
+  "odds_move": {
+   "away_movement": 0.0,
+   "current_away": 3.23,
+   "current_draw": 3.44,
+   "current_home": 2.18,
+   "draw_movement": 0.0,
+   "home_movement": 0.0,
+   "hours_tracked": 45.9,
+   "match": "Venezia vs Sassuolo",
+   "opening_away": 3.23,
+   "opening_draw": 3.44,
+   "opening_home": 2.18,
+   "snapshots_count": 14
+  },
+  "market_implied": {
+   "away": 0.287,
+   "draw": 0.279,
+   "home": 0.434,
+   "overround": 2.0,
+   "source": "sharp_consensus"
+  },
+  "odds_h2h": {
+   "home": 2.18,
+   "draw": 3.44,
+   "away": 3.23,
+   "n": 8
+  },
+  "drivers": [
+   {
+    "feature": "es_mix_xg_diff_5",
+    "shap": 0.1887,
+    "value": 0.4554
+   },
+   {
+    "feature": "away_es_sot_against_5",
+    "shap": 0.1594,
+    "value": 7.2
+   },
+   {
+    "feature": "elo_diff",
+    "shap": -0.1296,
+    "value": -69.401
+   },
+   {
+    "feature": "home_losing_at_ht_rate",
+    "shap": -0.1029,
+    "value": 0.36
+   },
+   {
+    "feature": "home_xg_conceded_share_penalty_roll_5",
+    "shap": 0.0869,
+    "value": 0.1843
+   }
+  ],
+  "legs": {
+   "ml": {
+    "prob_A": 0.3106392106724187,
+    "prob_D": 0.2071591910486364,
+    "prob_H": 0.48220159827894504
+   },
+   "xg": {
+    "prob_A": 0.43615683411044837,
+    "prob_D": 0.2733895887877768,
+    "prob_H": 0.2904535771017748
+   },
+   "player_xg": {
+    "prob_A": 0.3663553756538053,
+    "prob_D": 0.24106071450537314,
+    "prob_H": 0.3925839098408216
+   },
+   "market": {
+    "prob_A": 0.2869,
+    "prob_D": 0.2789,
+    "prob_H": 0.4342
+   }
+  },
+  "form": {
+   "home": {
+    "away_form_status": "cold",
+    "away_matches": 4,
+    "away_points": 0,
+    "draws": 1,
+    "elo": 1334.8900583508466,
+    "form_status": "cold",
+    "goals_conceded": 8,
+    "goals_scored": 2,
+    "gpg": 0.4,
+    "home_form_status": "normal",
+    "home_matches": 5,
+    "home_points": 7,
+    "last_n": 5,
+    "losses": 3,
+    "ppg": 0.8,
+    "team": "Venezia",
+    "total_matches": 5,
+    "total_points": 4,
+    "wins": 1
+   },
+   "away": {
+    "away_form_status": "cold",
+    "away_matches": 4,
+    "away_points": 0,
+    "draws": 1,
+    "elo": 1405.2594280638627,
+    "form_status": "cold",
+    "goals_conceded": 15,
+    "goals_scored": 4,
+    "gpg": 0.8,
+    "home_form_status": "cold",
+    "home_matches": 5,
+    "home_points": 2,
+    "last_n": 5,
+    "losses": 4,
+    "ppg": 0.2,
+    "team": "Sassuolo",
+    "total_matches": 5,
+    "total_points": 1,
+    "wins": 0
+   }
+  }
+ }
+}
