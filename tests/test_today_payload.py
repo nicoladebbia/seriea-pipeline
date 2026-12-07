@@ -371,3 +371,23 @@ def test_the_old_dashboard_stays_reachable_and_today_is_the_front_page():
         front = client.get("/")
     assert old.status_code == 200 and "dashboard" in old.get_data(as_text=True).lower()
     assert front.status_code == 200 and 'id="today"' in front.get_data(as_text=True)
+
+
+def test_the_new_pages_know_every_status_the_endpoint_can_send():
+    """Today names every verdict _ou_signal can send, in the shared helper, and
+    the shell is the page's base. A status the helper does not know falls to
+    "not scanned yet", which would hide a real verdict."""
+    from pathlib import Path
+
+    import web.app as wa
+
+    root = Path(wa.__file__).parent
+    js = (root / "static" / "js" / "notturna.js").read_text()
+    for status in ("selected", "candidate", "near_miss", "no_edge", "gated", "no_odds", "no_model", "none"):
+        assert f"case '{status}':" in js or f'case "{status}":' in js, status
+    page = (root / "templates" / "today.html").read_text()
+    assert '{% extends "shell.html" %}' in page
+    assert "N.verdict(" in page
+    # the 1X2 never reaches Today: no 1X2 probability or pick is read by the page
+    for word in ("home_win", "away_win", "prob_home", "prob_draw", "one_x_two"):
+        assert word not in page.lower(), word
