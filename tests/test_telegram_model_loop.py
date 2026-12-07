@@ -39,7 +39,7 @@ from pathlib import Path
 import pytest
 
 SONNET_QUESTION = "Analyze Inter against Torino for me, please"
-HAIKU_QUESTION = "Who is top?"
+HAIKU_QUESTION = "Standings?"  # a bare lookup: the whole message is the phrase
 
 
 def _blocks(content: object) -> list[dict]:
@@ -755,3 +755,180 @@ def test_the_stand_in_refuses_what_the_api_refuses() -> None:
     thought = {"role": "assistant", "content": [_thinking("sig-1"), _call("toolu_1")]}
     assert "signature" in (_refusal([question, thought, result], set()) or "")
     assert _refusal([question, thought, result], {"sig-1"}) is None
+
+
+# ---------------------------------------------------------------------------
+# Which model a question goes to, and a bet nobody's engine made
+# ---------------------------------------------------------------------------
+# 2026-12-07, "How is inter doing ?": the router's two phrase lists were matched
+# as substrings and anything in neither went to the smaller model, which wrote
+# that Inter "lucked into a point after conceding 2.01 xG vs their own 2.86" and
+# closed on "take Under on totals" for a club whose away matches averaged 4.4
+# goals, from the club's table row alone. A question is the larger model's now
+# unless it is a quick lookup, and a bet put to the reader in an answer that
+# read no verdict of the engine's is said to be nobody's.
+
+THE_ANSWER_OF_2026_12_07 = (
+    "<b>The story:</b> Inter are elite at home and inconsistent away. That 4-4 draw at Frosinone is a "
+    "warning sign — they're not as tight defensively on the road. If you're eyeing their away matches, "
+    "wait for a retreat fixture or take Under on totals."
+)
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "How is inter doing ?",
+        "how did Torino do last week",  # "no" is in Torino
+        "what do you know about Genoa",  # ... and in Genoa and "know"
+        "which of these two is in better shape",  # "hi" is in "which"
+        "can Lautaro deliver against a low block",  # "live" is in "deliver"
+        "tell me about this team's scorers",
+        "is there no way Milan catch them before the break, given the table",  # a lookup word in a long question
+        # the first repair (whole words in a short message, a floor of 15 characters) still sent these to the smaller one
+        "How is Inter?",
+        "How is Napoli?",
+        "How is Inter doing in the table?",
+        "How are Inter's results lately?",
+        "Who will score for Inter?",
+        "what are the odds Inter win?",
+        "Is there no value in Inter v Torino?",
+        "hi, how is Lautaro doing?",
+        "Who is top?",
+        "what time does milan play",
+    ],
+)
+def test_a_question_goes_to_the_larger_model(question: str) -> None:
+    from scripts.pipeline import telegram_bot
+
+    assert telegram_bot._select_model(question) == telegram_bot._MODEL_SONNET
+
+
+@pytest.mark.parametrize("small_talk", ["thanks", "yes", "Hi!", "Thank you.", "ok", "standings", "Who plays today?", "odds?"])
+def test_a_message_that_is_only_a_greeting_or_a_bare_lookup_goes_to_the_smaller_model(small_talk: str) -> None:
+    from scripts.pipeline import telegram_bot
+
+    assert telegram_bot._select_model(small_talk) == telegram_bot._MODEL_HAIKU
+
+
+def test_a_yes_after_a_long_answer_stays_with_the_model_that_wrote_it(bot) -> None:  # noqa: ANN001
+    from scripts.pipeline import telegram_bot as tb
+
+    bot.conversation.add_user_message("break down Inter v Torino")
+    bot.conversation.add_assistant_message("x" * 501)
+    assert tb._select_model("yes", bot.conversation) == tb._MODEL_SONNET
+    bot.conversation.add_user_message("thanks")
+    bot.conversation.add_assistant_message("Any time.")
+    assert tb._select_model("yes", bot.conversation) == tb._MODEL_HAIKU
+
+
+def test_a_bet_put_to_the_reader_with_no_verdict_of_the_engines_is_said_to_be_nobodys() -> None:
+    from scripts.pipeline import telegram_bot as tb
+
+    checked = tb._fact_check_response(THE_ANSWER_OF_2026_12_07, ["{}"], True, False)
+    assert checked.startswith(THE_ANSWER_OF_2026_12_07) and checked.endswith(tb._NOT_THE_ENGINES_BET)
+    # the same words with the engine's verdict in hand are the model reporting it
+    assert tb._fact_check_response(THE_ANSWER_OF_2026_12_07, ["{}"], True, True) == THE_ANSWER_OF_2026_12_07
+
+
+@pytest.mark.parametrize(
+    "advice",
+    [
+        "Back the Over 2.5 here.",
+        "I'd lean Under.",
+        "Take BTTS at that price",
+        "prendi l'Under 2.5",
+        "go with the handicap",
+        # the first cut of the pattern missed these
+        "I'd back Inter to win.",
+        "Take Lautaro to score.",
+        "Under 2.5 is the play here.",
+        "I'd go Over 2.5.",
+        "The bet: Over 2.5 at 1.90.",
+        "Back the draw at that price.",
+    ],
+)
+def test_advice_is_found_in_the_words_a_tip_is_written_in(advice: str) -> None:
+    from scripts.pipeline import telegram_bot as tb
+
+    assert tb._fact_check_response(advice, ["{}"], True, False).endswith(tb._NOT_THE_ENGINES_BET)
+
+
+@pytest.mark.parametrize(
+    "football",
+    [
+        "Inter take over at the top of the table.",
+        "They play over the top a lot.",
+        "Thuram has 9 goals from 6.5 xG: he is over his xG by two and a half.",
+        "Away they have conceded 14 in 7, two a match.",
+        "They go with a back three; the handicap of a short bench shows late.",
+        # ... and it read these as tips: a verb and a market anywhere in one clause
+        "When they play away, over 2.5 landed in 4 of their last 5.",
+        "Lautaro is back from injury and Under 2.5 has hit in 3 of 4.",
+        "Inter take on Torino on Saturday, and over 2.5 came in both meetings last season.",
+        "They play with a high line, and their totals are the league's highest.",
+        "Conte will take over in January.",
+        "Over 2.5 goals were scored in 9 of their 14 matches.",
+        "They are back to winning ways and should go on to win the group.",
+    ],
+)
+def test_football_is_not_read_as_a_tip(football: str) -> None:
+    from scripts.pipeline import telegram_bot as tb
+
+    assert tb._fact_check_response(football, ["{}"], True, False) == football
+
+
+def test_the_note_reaches_the_chat_through_the_loop_by_the_tools_that_ran(bot) -> None:  # noqa: ANN001
+    """End to end: the reply is checked against the tool answers the
+    conversation holds."""
+    bot.api.say(_call("toolu_1"), stop="tool_use")
+    bot.api.say(_text("Inter are top. Take Under on totals."))
+    reply = _ask(bot, SONNET_QUESTION)
+    assert bot.tools_run == [("get_standings", {})]
+    assert reply.startswith("Inter are top. Take Under on totals.")
+    assert "not a bet of the engine's" in reply
+    # what the conversation keeps is the model's own words, without the note
+    assert bot.conversation.get_messages()[-1]["content"] == "Inter are top. Take Under on totals."
+
+
+def _verdict_tool(bot, monkeypatch, answer: str) -> None:  # noqa: ANN001
+    """A stand-in for a tool that carries the engine's verdicts, answering `answer`."""
+    from scripts.pipeline import telegram_bot as tb
+
+    monkeypatch.setitem(tb._TG_TOOL_HANDLERS, "get_value_bets", lambda args: answer)
+
+
+def test_a_bet_reported_from_the_engines_slate_carries_no_note_and_neither_does_the_follow_up(bot, monkeypatch) -> None:  # noqa: ANN001
+    """The verdict is in hand for the question that read it and for the one
+    after ("so should I take it?" is answered from the slate already read: the
+    first version looked at the tools of one turn and put the note under the
+    engine's own bet)."""
+    _verdict_tool(bot, monkeypatch, json.dumps({"today_bets": [{"match": "Inter vs Torino", "selection": "Over 2.5"}]}))
+    bot.api.say(_call("toolu_1", name="get_value_bets"), stop="tool_use")
+    bot.api.say(_text("The slip has one: take Over 2.5 in Inter v Torino."))
+    assert "not a bet of the engine's" not in _ask(bot, "what should I bet today, anything on the slip?")
+
+    bot.api.say(_text("Yes: take Over 2.5, it is the slip's bet."))
+    assert "not a bet of the engine's" not in _ask(bot, "so should I take it or leave it this time?")
+
+
+def test_a_verdict_tool_that_answered_with_an_error_put_nothing_in_hand(bot, monkeypatch) -> None:  # noqa: ANN001
+    _verdict_tool(bot, monkeypatch, json.dumps({"error": "No prediction found for Inter vs Torino."}))
+    bot.api.say(_call("toolu_1", name="get_value_bets"), stop="tool_use")
+    bot.api.say(_text("Nothing on file, but I'd go Over 2.5."))
+    assert "not a bet of the engine's" in _ask(bot, "what should I bet on Inter against Torino?")
+
+
+def test_the_record_and_the_journals_edits_hold_no_verdict_on_a_bet_to_take() -> None:
+    from scripts.pipeline import telegram_bot as tb
+
+    assert not {"get_betting_performance", "manage_bets", "get_team_detail"} & tb._ENGINE_VERDICT_TOOLS
+    assert tb._ENGINE_VERDICT_TOOLS <= set(tb._TG_TOOL_HANDLERS), "a tool named here is one the bot can call"
+
+
+def test_the_telegram_rules_ask_for_no_tip_and_no_insight() -> None:
+    from scripts.pipeline import telegram_bot as tb
+
+    rules = tb._TELEGRAM_SYSTEM_ADDON
+    assert "When recommending a bet" not in rules and "INSIGHT" not in rules
+    assert "Rule 7" in rules, "the Telegram rules point at the prompt's rule on what a bet is"

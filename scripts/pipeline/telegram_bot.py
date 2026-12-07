@@ -19,10 +19,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from typing import NamedTuple
@@ -446,46 +448,6 @@ def _button(text: str, callback_data: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Persistent reply keyboard (bottom buttons)
-# ---------------------------------------------------------------------------
-
-# Map button labels → slash commands
-_REPLY_BUTTON_MAP: dict[str, str] = {
-    "💰 Bets": "/bets",
-    "📊 Bankroll": "/bankroll",
-    "⚽ Today": "/today",
-    "🔴 Live": "/live",
-    "🎯 Match": "/match",
-    "📋 Summary": "/summary",
-    "📰 Digest": "/digest",
-    "⚽ XI": "/xi",
-    "🆚 Sfide": "/sfide",
-    "🎯 Picks": "/picks",
-    "📊 Record": "/record",
-    "📸 Formazioni": "/formazioni",
-}
-
-
-def _reply_keyboard() -> dict:
-    """Button grid, COLLAPSED by default (Nicola 2026-06-12: the old
-    persistent 9-button grid ate half the screen; full removal killed the
-    toggle too). one_time_keyboard + not persistent = the grid hides after
-    use and lives behind the keyboard toggle icon in the input bar — pops
-    up only when summoned. Slash commands also sit in the left ☰ menu.
-    2026-09-03: WC-era buttons replaced by the Serie A + fantacalcio set."""
-    return {
-        "keyboard": [
-            [{"text": "📸 Formazioni"}, {"text": "⚽ XI"}, {"text": "🆚 Sfide"}],
-            [{"text": "🎯 Picks"}, {"text": "⚽ Today"}, {"text": "💰 Bets"}],
-        ],
-        "resize_keyboard": True,
-        "one_time_keyboard": True,
-        "is_persistent": False,
-    }
-
-
-# WC-season command menu — populates Telegram's ☰ menu button at input-left.
-# ---------------------------------------------------------------------------
 # Command registry — ONE definition, three consumers
 # ---------------------------------------------------------------------------
 # Until 2026-09-07 the router handled ~27 commands, `_MENU_COMMANDS` registered
@@ -579,6 +541,117 @@ def _register_commands(token: str):
         log.warning("Failed to register command menu")
 
 
+# ---------------------------------------------------------------------------
+# The keyboard under the typing field
+# ---------------------------------------------------------------------------
+# Until 2026-12-07 this was six buttons typed by hand beside the registry (two
+# with the same icon, "Bets" under the icon the menu gives the bankroll), the
+# three fantacalcio ones on top, and the grid was sent again with EVERY answer.
+# A client opens a keyboard it is sent: the grid came up under each answer,
+# hid itself when a button was tapped (one_time_keyboard) and came up again
+# with the reply, on a phone where the answer is what is being read.
+#
+# Now: a button IS its command (the icon the menu shows for it and the
+# command's own name, so what is tapped is what could be typed), one row is the
+# match day and one is fantacalcio, in the order they are used, and the chat is
+# sent the keyboard once per layout. After that it stays where the person left
+# it: open, or put away with the keyboard icon. /start and /help send it again.
+
+_KEYBOARD_ROWS: tuple[tuple[str, ...], ...] = (
+    ("today", "picks", "bets", "live"),  # the match day: what is on, the angles, the money, the scores
+    ("xi", "sfide", "formazioni"),  # fantacalcio
+)
+# The one button in colour, the place to start (Bot API `style`: "primary" blue,
+# "success" green, "danger" red; a client that does not know it draws the button plain).
+_KEYBOARD_STYLES: dict[str, str] = {"today": "primary"}
+# Shown in the typing field while the keyboard is up (Telegram takes 1 to 64 characters):
+# the buttons are the commands, and this says the other thing the bot does.
+_KEYBOARD_PLACEHOLDER = "Ask about a team, a player or a match"
+_KEYBOARD_STATE_FILE = PROJECT_ROOT / "data" / ".telegram_keyboard.json"
+
+
+def _button_label(command: str) -> str:
+    """A button's text: the icon the menu shows for the command, and its name."""
+    row = next(c for c in _COMMANDS if c["command"] == command)
+    icon = row["menu"].split(" ", 1)[0]
+    return f"{icon} {command.upper() if len(command) <= 2 else command.capitalize()}"
+
+
+def _command_of_button(text: str) -> str | None:
+    """The slash command a tapped button stands for; None for anything else.
+
+    A button sends its text as a message: an icon, a space, a command's name
+    with a capital. Read that way a button of ANY layout is its command, also
+    one of a keyboard this code no longer sends and a phone still shows (the
+    table of labels this replaces knew the labels of one layout: the tap of an
+    older button went to the model as a question, at the price of one).
+
+    The icon must be a pictograph and the name must be written as a button
+    writes it: "- clear" or "? help" typed into the chat is a message, and the
+    first reading of this took any mark before a command's name for a tap
+    ("- clear" emptied the conversation).
+    """
+    icon, _, name = text.strip().partition(" ")
+    name = name.strip()
+    if not icon or not name or " " in name or not name[0].isupper():
+        return None
+    if any(ch.isalnum() for ch in icon) or not any(unicodedata.category(ch) == "So" for ch in icon):
+        return None
+    return f"/{name.lower()}" if name.lower() in ALL_COMMAND_NAMES else None
+
+
+def _reply_keyboard() -> dict:
+    """The keyboard as Telegram takes it. It stays up when a button is tapped
+    (no one_time_keyboard: a row that hides and comes back moves the chat twice
+    per tap) and it is not forced open (is_persistent off: the keyboard icon
+    puts it away)."""
+    rows = []
+    for commands in _KEYBOARD_ROWS:
+        row = []
+        for command in commands:
+            button = {"text": _button_label(command)}
+            if command in _KEYBOARD_STYLES:
+                button["style"] = _KEYBOARD_STYLES[command]
+            row.append(button)
+        rows.append(row)
+    return {
+        "keyboard": rows,
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+        "is_persistent": False,
+        "input_field_placeholder": _KEYBOARD_PLACEHOLDER,
+    }
+
+
+def _keyboard_layout(markup: dict) -> str:
+    """A layout's name on file: the markup itself, so any change to it is a new layout."""
+    return json.dumps(markup, sort_keys=True, ensure_ascii=False)
+
+
+def _keyboard_to_send(chat_id: str, *, asked_for: bool = False) -> dict | None:
+    """The keyboard, when this chat has not been sent this layout (or asked for
+    it); None when it has. A file that cannot be read sends it: once too often
+    is a keyboard that opens, never is a chat with last month's buttons."""
+    markup = _reply_keyboard()
+    if asked_for:
+        return markup
+    try:
+        sent = json.loads(_KEYBOARD_STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return markup
+    if isinstance(sent, dict) and sent.get(str(chat_id)) == _keyboard_layout(markup):
+        return None
+    return markup
+
+
+def _keyboard_was_sent(chat_id: str, markup: dict) -> None:
+    """Keep that the chat holds this layout. Called only for a message Telegram took."""
+    try:
+        atomic_write_json(_KEYBOARD_STATE_FILE, {str(chat_id): _keyboard_layout(markup)}, indent=None)
+    except OSError as e:
+        log.warning("Keyboard layout not kept (%s): the next answer sends the keyboard again", e)
+
+
 def _edit_message(token: str, chat_id: str, message_id: int, text: str,
                   reply_markup: dict = None) -> bool:
     """Edit an existing message (keeps chat clean after button presses)."""
@@ -607,8 +680,8 @@ from web.advisor import (
     _number,
     model_call_cost,
     _tool_get_bankroll_status,
+    _engine_verdicts,
     _tool_get_live_matches,
-    _tool_get_value_bets,
 )
 
 # Telegram-specific system prompt extension
@@ -616,14 +689,15 @@ _TELEGRAM_SYSTEM_ADDON = """
 
 ## TELEGRAM-SPECIFIC RULES
 You are responding on Telegram (mobile phone). Adjust accordingly:
-- Keep responses SHORT. The user is on a small screen. Max 15-20 lines.
+- Keep responses SHORT. The user is on a small screen: 80 to 120 words unless a breakdown is asked for.
 - NO tables — they don't render on Telegram. Use compact key: value lines.
 - NO long disclaimers. The user is experienced. Get to the point.
 - Use line breaks for readability. Dense paragraphs are hard on mobile.
 - Reference slash commands when relevant: "type /picks to see the best angle for each match"
 - The user already receives notifications about goals, settlements, value bets.
-  Don't repeat what they've already seen — add the INSIGHT they didn't get.
-- When recommending a bet, end with a clear verdict in one line.
+  Don't repeat a card they have already received.
+- When the question is about a bet, end with the engine's verdict on it in one line (Rule 7).
+  When it is about a team or a player, end on the football: no bet is suggested.
 - Format with Telegram HTML: <b>bold</b>, <i>italic</i>, <code>code</code>.
   Do NOT use Markdown formatting (*bold*, _italic_). Use HTML tags only.
 
@@ -733,53 +807,54 @@ def _build_telegram_prompt() -> str:
 _MODEL_SONNET = "claude-sonnet-5"
 _MODEL_HAIKU = "claude-haiku-4-5-20251001"
 
-_SONNET_PATTERNS = {
-    "analyz", "breakdown", "break down", "deep dive", "full analysis",
-    "should i bet", "worth betting", "place all", "parlay", "accumulator",
-    "strategy", "allocat", "bankroll review",
-    "compare", "who will win", "who is better", "best player",
-    "end of season", "who finishes", "predict the", "projection",
-    "injury impact", "form analysis", "why is",
-    "all matches", "this weekend", "best bets today",
-}
+# A typed message is the larger model's unless the WHOLE of it is a greeting, an
+# acknowledgement or a bare lookup. Until 2026-12-07 it was the smaller model's
+# unless a phrase from a list was in it, both lists matched as substrings: "How
+# is Inter doing?" matched neither and went to the smaller model, which read two
+# xG numbers the wrong way round ("lucked into a point" for the side that had
+# created more); "no" was in "Torino" and "Genoa", "hi" in "which". The first
+# repair kept the lists as whole words inside a short message and a floor of 15
+# characters: "How is Inter?" (13), "How are Inter's results lately?" ("results")
+# and "hi, how is Lautaro doing?" ("hi") still went to the smaller one. A word
+# of a question is a word of the question; only a message that IS the phrase is
+# small talk. The price of the difference is about four cents a question, inside
+# the day's budget.
+_SMALL_TALK = frozenset({
+    # greetings and acknowledgements
+    "hi", "hello", "hey", "ciao", "thanks", "thank you", "grazie", "ok", "okay", "yes", "no", "si", "sì",
+    "great", "perfect", "good", "nice", "cool",
+    # a bare lookup: the tool's answer is the whole answer
+    "score", "scores", "result", "results", "standings", "table", "classifica",
+    "bankroll", "balance", "roi", "odds", "live", "my bets", "pending bets",
+    "who plays", "who plays today", "what time", "kickoff", "kick off",
+    # a word about a bet the conversation is already holding
+    "place it", "place the bet", "settle", "cancel",
+})
+_NOT_A_WORD = re.compile(r"[^\w\s']+")
 
-_HAIKU_PATTERNS = {
-    "who plays", "today's match", "what time", "kickoff",
-    "score", "result", "standings", "table",
-    "bankroll", "balance", "roi",
-    "odds", "what are the odds",
-    "place it", "place the bet", "yes", "no",
-    "settle", "pending bets", "my bets",
-    "live", "cancel",
-    "hello", "hi", "hey", "thanks", "thank you",
-}
+
+def _is_small_talk(message: str) -> bool:
+    """Is the whole message one of the phrases above (punctuation and case aside)?"""
+    return " ".join(_NOT_A_WORD.sub(" ", message.lower()).split()) in _SMALL_TALK
 
 
 def _select_model(message: str, conversation: ConversationManager | None = None) -> str:
-    """Select model based on message content and conversation context."""
-    msg_lower = message.lower().strip()
+    """The model a typed message goes to: the smaller one for a greeting, an
+    acknowledgement or a bare lookup, the larger one for everything else."""
+    if not _is_small_talk(message):
+        return _MODEL_SONNET
 
-    # If in an ongoing deep conversation, stay on Sonnet
+    # A short follow-up to a long answer stays with the model that wrote it
     if conversation:
         recent = conversation.get_messages()
-        # If the last assistant message was from a Sonnet-level analysis,
-        # follow-up questions should also use Sonnet for coherence
-        if len(recent) >= 2 and len(msg_lower) < 30:
-            last_assistant = next((m for m in reversed(recent) if m["role"] == "assistant"), None)
-            if last_assistant and isinstance(last_assistant.get("content"), str):
-                if len(last_assistant["content"]) > 500:
-                    return _MODEL_SONNET
-
-    if len(msg_lower) < 15:
-        return _MODEL_HAIKU
-    for pattern in _SONNET_PATTERNS:
-        if pattern in msg_lower:
+        last_assistant = next((m for m in reversed(recent) if m["role"] == "assistant"), None)
+        if (
+            len(recent) >= 2
+            and last_assistant
+            and isinstance(last_assistant.get("content"), str)
+            and len(last_assistant["content"]) > 500
+        ):
             return _MODEL_SONNET
-    for pattern in _HAIKU_PATTERNS:
-        if pattern in msg_lower:
-            return _MODEL_HAIKU
-    if len(msg_lower) > 80 or ("?" in msg_lower and len(msg_lower) > 40):
-        return _MODEL_SONNET
     return _MODEL_HAIKU
 
 
@@ -1095,7 +1170,8 @@ def _reply_of(turn: _Turn, conversation: ConversationManager, *, model: str,
         _said_after_tools(conversation, out_of_rounds)
         if not said:
             return out_of_rounds
-        checked = _fact_check_response(turn.text, turn.tool_results, turn.used_tools)
+        checked = _fact_check_response(
+            turn.text, turn.tool_results, turn.used_tools, _engine_verdict_in_hand(conversation))
         return f"{_md_to_html(checked)}\n\n<i>{out_of_rounds}</i>"
     if not said:
         log.warning("The model's turn ended with no text (stop_reason=%s, model=%s)",
@@ -1103,8 +1179,10 @@ def _reply_of(turn: _Turn, conversation: ConversationManager, *, model: str,
         return _said_after_tools(
             conversation, _NO_TEXT_REPLY.get(turn.stop_reason or "", _NO_TEXT_DEFAULT))
 
+    # asked before the answer is stored: the tool exchanges of this question are already in
+    verdict_in_hand = _engine_verdict_in_hand(conversation)
     conversation.add_assistant_message(turn.text)
-    html = _md_to_html(_fact_check_response(turn.text, turn.tool_results, turn.used_tools))
+    html = _md_to_html(_fact_check_response(turn.text, turn.tool_results, turn.used_tools, verdict_in_hand))
     if turn.stop_reason == "max_tokens":
         log.warning("The model's answer was cut at its length limit (model=%s)", model)
         html += _CUT_SHORT_NOTE
@@ -1180,8 +1258,65 @@ def _call_claude(user_message: str, conversation: ConversationManager,
 _last_tool_results: list[str] = []
 
 
+# The tools whose answer holds a verdict of the engine's on a bet to take
+# (web.advisor `_engine_verdicts`; a parlay is built from the slip's own bets and
+# a placement reads the slip). The record and the journal's edits hold none.
+_ENGINE_VERDICT_TOOLS = frozenset({"get_value_bets", "get_match_prediction", "place_bet", "build_parlay"})
+
+# A bet put to the reader. This is a hint under an answer, so it is cut to fire
+# on the words a tip is written in and on little else (the first cut took a verb
+# and a market anywhere in one clause: "When they play away, over 2.5 landed in
+# 4 of their last 5" and "Lautaro is back from injury and Under 2.5 has hit" were
+# tips, "I'd back Inter to win" and "Under 2.5 is the play here" were not).
+_MARKET = (
+    r"(?:(?:the\s+|an?\s+|l['\u2019]\s*)?(?:(?-i:Over|Under)\b|(?:over|under)(?=\s*(?:\d|on\b|goals?\b|gol\b|totals?\b)))"
+    r"|the\s+(?:over|under|draw|home\s+win|away\s+win)\b"
+    r"|(?:the\s+)?(?:btts|both\s+teams\s+to\s+score|draw\s+no\s+bet|double\s+chance|handicap)\b)"
+)
+_TAKE = (
+    r"(?:take|back|bet\s+on|lean(?:ing)?(?:\s+(?:to|towards?|on))?|go(?:\s+(?:with|for))?|get\s+on|punt\s+on|play"
+    r"|prendi|gioca|punta\s+su|vai\s+(?:con|di))"
+)
+_BET_ADVICE = re.compile(
+    # the verb, then the market at once: "take Under on totals", "I'd go Over 2.5", "back the draw"
+    rf"\b{_TAKE}\s+{_MARKET}"
+    # a side or a man to do something: "I'd back Inter to win", "take Lautaro to score"
+    r"|\b(?:back|take|bet\s+on)\s+(?-i:[A-Z][\w'\u2019.-]*(?:\s+[A-Z][\w'\u2019.-]*)?)\s+to\s+(?:win|score|draw)\b"
+    # the market first: "Under 2.5 is the play here"
+    r"|\b(?:over|under)\s*\d(?:[.,]\d+)?\s+is\s+(?:the|my)\s+(?:play|bet|pick|call)\b"
+    # "The bet: Over 2.5 at 1.90", "my pick is BTTS"
+    rf"|\b(?:the|my)\s+(?:bet|play|pick)(?:\s+here)?\s*(?::|is)\s*{_MARKET}",
+    re.IGNORECASE,
+)
+_NOT_THE_ENGINES_BET = (
+    "\u26a0\ufe0f <i>That is not a bet of the engine's: nothing it priced was read for this answer. "
+    "Its slip is /bets, its paper angles are /picks.</i>"
+)
+
+
+def _engine_verdict_in_hand(conversation: ConversationManager) -> bool:
+    """Does the conversation, as the model is sent it, hold an answer of a tool
+    that carries the engine's verdicts? The question being answered and the ones
+    before it both count ("so should I take the second one?" is answered from
+    the slate the question before read); an answer that is an error holds none."""
+    wanted: set[str] = set()
+    for entry in conversation.get_messages():
+        content = entry.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use" and block.get("name") in _ENGINE_VERDICT_TOOLS:
+                wanted.add(str(block.get("id")))
+            elif block.get("type") == "tool_result" and str(block.get("tool_use_id")) in wanted:
+                if not block.get("is_error") and not str(block.get("content") or "").lstrip().startswith('{"error"'):
+                    return True
+    return False
+
+
 def _fact_check_response(response_text: str, tool_results: list[str],
-                         used_tools: bool) -> str:
+                         used_tools: bool, engine_verdict_in_hand: bool = False) -> str:
     """Post-process Claude's response to catch fabrication.
 
     1. If Claude answered a data question without calling any tools, flag it.
@@ -1189,8 +1324,14 @@ def _fact_check_response(response_text: str, tool_results: list[str],
        appear in any tool output. If a probability is off by >10pp from
        any tool number, append a warning.
     3. Detect "recovery parlay" / "chase" language and append a warning.
+    4. A bet put to the reader in an answer that read no verdict of the
+       engine's (2026-12-07: "take Under on totals" at the end of a question
+       about how a club was doing, from the club's table row alone).
     """
     warnings = []
+
+    if not engine_verdict_in_hand and _BET_ADVICE.search(response_text):
+        warnings.append(_NOT_THE_ENGINES_BET)
 
     # Check 1: Did Claude skip tools on a data question?
     data_keywords = ["probability", "chance", "edge", "ppg", "form",
@@ -1225,7 +1366,6 @@ def _fact_check_response(response_text: str, tool_results: list[str],
         )
 
     # Check 3: Extract percentages and cross-reference with tool output
-    import re
     cited_pcts = re.findall(r'(\d{2,3})%', response_text)
     if cited_pcts and tool_results:
         all_tool_text = " ".join(tool_results)
@@ -1347,66 +1487,103 @@ def _handle_start() -> str:
     return tg.build()
 
 
-def _handle_bets() -> str:
-    """Handle /bets — value bets with clear formatting, grouped by league."""
-    from scripts.pipeline.notify import TgMsg, _html_escape
+_BET_MARKET_NAMES = {
+    "h2h": "Match Result", "1X2": "Match Result",
+    "totals": "Goals", "O/U": "Goals",
+    "double_chance": "Double Chance", "DC": "Double Chance",
+    "spreads": "Handicap", "AH": "Handicap",
+    "btts": "Both Teams Score", "draw_no_bet": "Draw No Bet",
+}
 
-    MKT_NAMES = {
-        "h2h": "Match Result", "1X2": "Match Result",
-        "totals": "Goals", "O/U": "Goals",
-        "double_chance": "Double Chance", "DC": "Double Chance",
-        "spreads": "Handicap", "AH": "Handicap",
-        "btts": "Both Teams Score", "draw_no_bet": "Draw No Bet",
-    }
 
-    LEAGUE_HEADERS = {
-        "serie_a": "Serie A",
-        "premier_league": "Premier League",
-        "la_liga": "La Liga",
-        "bundesliga": "Bundesliga",
-        "ligue_1": "Ligue 1",
-    }
+def _slip_age(written_at: object, now: datetime) -> str:
+    """"3h ago" for the slip's own stamp; "" when it carries none that can be read."""
+    try:
+        at = datetime.fromisoformat(str(written_at or "").replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    minutes = int((now - (at if at.tzinfo else at.replace(tzinfo=UTC))).total_seconds() // 60)
+    if minutes < 0:
+        return ""
+    return f"{minutes} min ago" if minutes < 90 else f"{minutes // 60}h ago"
+
+
+def _open_bets_line() -> str:
+    """The journal's open bets, in one line; "" with none. The journal is the
+    record of a bet: one whose match has started is no longer on the slip's list
+    of bets to take, and it is counted here."""
+    from scripts.betting.bet_journal import JournalUnreadable, get_pending_bets
 
     try:
-        result = json.loads(_tool_get_value_bets({}))
-        bets = result.get("bets", [])
-        if not bets:
-            return "\U0001f4ad No value bets right now. Market is efficient today."
+        pending = get_pending_bets(include_superseded=False, strict=True)
+    except JournalUnreadable as e:
+        log.error("/bets: the journal cannot be read: %s", e)
+        return "\u26a0\ufe0f Open bets: the journal cannot be read."
+    if not pending:
+        return ""
+    staked = sum(float(bet.get("stake") or 0) for bet in pending)
+    return f"\U0001f4d2 Open on the journal: <b>{len(pending)}</b> (\u20ac{staked:.2f} staked) \u00b7 /live"
 
-        # Check if multiple leagues are present
-        leagues_in_bets = set(_resolve_league(b) for b in bets)
-        multi_league = len(leagues_in_bets) > 1
 
-        tg = TgMsg()
-        tg.raw(f"\U0001f4b0 <b>Value Bets</b> ({len(bets)} picks)")
+def _handle_bets() -> str:
+    """/bets: the betting engine's slip as the chat's tools read it
+    (`web.advisor._engine_verdicts`, one reader for the card and the chat).
+
+    Its real selections still to be played; what it kept on paper, with the
+    reason; and with nothing selected, what it priced and refused. Until
+    2026-12-07 the card read a key of the tool's answer and said "No value bets
+    right now. Market is efficient today." for a slip with nothing selected, for
+    no slip at all and (for one afternoon) for a slip with a real bet on it.
+    """
+    from scripts.pipeline.notify import TgMsg, _html_escape
+
+    try:
+        slate = _engine_verdicts()
+    except Exception as e:
+        log.exception("/bets failed")
+        return f"Failed to load bets: {_html_escape(str(e))}"
+
+    tg = TgMsg()
+    now = now_local()
+    real, paper = slate["real"], slate["paper"]
+    count = f" ({len(real)} bet{'' if len(real) == 1 else 's'})" if real else ""
+    tg.raw(f"\U0001f3ab <b>Slip</b>{count}")
+    tg.blank()
+
+    if "slip" in slate:
+        tg.raw("No slip on file: the engine has not priced the slate yet.")
+        tg.blank()
+    elif real:
+        today = now.strftime("%Y-%m-%d")
+        for bet in sorted(real, key=lambda row: str(row.get("date") or "")):
+            _format_bet_line(tg, bet, _html_escape, today=today)
+    else:
+        tg.raw("No bet to take right now.")
+        refused, near = slate["rejected_count"], slate["near_miss_count"]
+        if refused:
+            tg.raw(
+                f"The engine priced {refused} line{'' if refused == 1 else 's'} and took none: "
+                f"{near} close to its bar, {refused - near} with no edge."
+            )
         tg.blank()
 
-        if multi_league:
-            # Group bets by league
-            bets_by_league = {}
-            for b in bets:
-                league = _resolve_league(b)
-                bets_by_league.setdefault(league, []).append(b)
+    if paper:
+        tg.raw(f"\U0001f4dd <b>On paper</b> ({len(paper)}), no money on {'it' if len(paper) == 1 else 'them'}:")
+        for bet in paper:
+            odds = f" @ {bet['odds']}" if bet.get("odds") else ""
+            tg.raw(f"   {_html_escape(str(bet.get('match') or '?'))}: "
+                   f"<b>{_html_escape(str(bet.get('selection') or '?'))}</b>{odds}")
+            if bet.get("paper_reason"):
+                tg.raw(f"   <i>{_html_escape(str(bet['paper_reason']))}</i>")
+        tg.blank()
 
-            for league, league_bets in bets_by_league.items():
-                header = LEAGUE_HEADERS.get(league, league.replace("_", " ").title())
-                tg.raw(f"\U0001f3c6 <b>{_html_escape(header)}</b>")
-                tg.blank()
-
-                for b in league_bets:
-                    _format_bet_line(tg, b, MKT_NAMES, _html_escape)
-        else:
-            for b in bets:
-                _format_bet_line(tg, b, MKT_NAMES, _html_escape)
-
-        # Removed: Handicap/Goals/BTTS raw predictions were showing disabled markets.
-        # Only show bets from unified_bet_slip (already filtered by market_rules).
-
-        tg.italic("Ask me about any pick for deeper analysis.")
-        return tg.build()
-    except Exception as e:
-        log.warning("/bets failed: %s", e)
-        return f"Failed to load bets: {e}"
+    open_bets = _open_bets_line()
+    if open_bets:
+        tg.raw(open_bets)
+    age = _slip_age(slate.get("slip_written_at"), now)
+    if age:
+        tg.italic(f"Slip written {age}. The engine commits a bet 30 minutes before its kickoff.")
+    return tg.build()
 
 
 _BOOKMAKER_DISPLAY = {
@@ -1436,23 +1613,30 @@ def _resolve_league(item: dict) -> str:
         return "serie_a"
 
 
-def _format_bet_line(tg, b: dict, mkt_names: dict, escape_fn):
-    """Format a single bet line for Telegram output."""
-    edge = b.get("edge_pct", 0)
-    market_raw = b.get("market", "?")
-    market = mkt_names.get(market_raw, market_raw)
-    stake = b.get("stake", b.get("stake_amount", 0))
-    odds = b.get("odds", b.get("best_odds", 0))
-    bm_raw = b.get("bookmaker", b.get("best_bookmaker", ""))
+def _format_bet_line(tg, b: dict, escape_fn, *, today: str = "") -> None:
+    """One real selection of the slip. A number the row does not hold is left
+    out, never shown as 0."""
+    market_raw = str(b.get("market") or "?")
+    market = _BET_MARKET_NAMES.get(market_raw, market_raw)
+    odds = b.get("odds") or b.get("best_odds")
+    bm_raw = b.get("bookmaker") or b.get("best_bookmaker") or ""
     bm = _BOOKMAKER_DISPLAY.get(bm_raw, bm_raw)
+    edge = b.get("edge_pct")
+    stake = b.get("stake") or b.get("stake_amount")
+    day = str(b.get("date") or "")[:10]
+    when = "" if not day else " \u00b7 today" if day == today else f" \u00b7 {day}"
 
-    tg.raw(f"\u26bd <b>{escape_fn(b.get('match', '?'))}</b>")
-    tg.raw(f"   {escape_fn(market)}: <b>{escape_fn(b.get('selection', '?'))}</b>")
-    tg.raw(f"   Odds: <b>{odds}</b>"
-           + (f" ({escape_fn(bm)})" if bm else "")
-           + f"  |  Edge: <b>{edge:+.1f}%</b>")
+    tg.raw(f"\u26bd <b>{escape_fn(str(b.get('match') or '?'))}</b>{when}")
+    tg.raw(f"   {escape_fn(market)}: <b>{escape_fn(str(b.get('selection') or '?'))}</b>")
+    numbers = []
+    if odds:
+        numbers.append(f"Odds: <b>{odds}</b>" + (f" ({escape_fn(bm)})" if bm else ""))
+    if isinstance(edge, int | float):
+        numbers.append(f"Edge: <b>{edge:+.1f}%</b>")
+    if numbers:
+        tg.raw("   " + "  |  ".join(numbers))
     if stake:
-        tg.raw(f"   Stake: \u20ac{stake:.2f}")
+        tg.raw(f"   Stake: \u20ac{float(stake):.2f}" + (f" ({escape_fn(str(b['stake_note']))})" if b.get("stake_note") else ""))
     tg.blank()
 
 
@@ -3224,10 +3408,10 @@ def run_bot():
                 cmd = text.split()[0].lower() if text.startswith("/") else None
                 response_text = None
 
-                # Map persistent reply keyboard button taps to commands
-                if not cmd and text in _REPLY_BUTTON_MAP:
-                    text = _REPLY_BUTTON_MAP[text]
-                    cmd = text.split()[0].lower()
+                # A tapped button arrives as its text: it is the command it names
+                if not cmd and _command_of_button(text):
+                    text = _command_of_button(text)
+                    cmd = text
 
                 if cmd == "/start":
                     response_text = _handle_start()
@@ -3300,10 +3484,13 @@ def run_bot():
                     finally:
                         typing.stop()
 
-                # Send response (always attach persistent keyboard)
+                # Send the response; the keyboard goes with it only when this chat
+                # does not hold the layout yet, or asked to see it again
                 if response_text:
-                    success = _tg_send_message(token, chat_id, response_text,
-                                               reply_markup=_reply_keyboard())
+                    keyboard = _keyboard_to_send(chat_id, asked_for=cmd in ("/start", "/help"))
+                    success = _tg_send_message(token, chat_id, response_text, reply_markup=keyboard)
+                    if success and keyboard:
+                        _keyboard_was_sent(chat_id, keyboard)
                     if success:
                         log.info("Response sent (%d chars)", len(response_text))
                     else:

@@ -1027,3 +1027,320 @@ def test_the_prediction_tool_reads_no_books_block_of_its_own():
     import inspect
 
     assert "bookmaker_analysis" not in inspect.getsource(advisor._tool_get_match_prediction)
+
+
+# ---------------------------------------------------------------------------
+# A bet in an answer is the engine's (2026-12-07)
+# ---------------------------------------------------------------------------
+# Asked "How is inter doing ?" the Telegram chat closed on "take Under on
+# totals" for a club whose away matches averaged 4.4 goals. The prompt asked
+# for it: a verdict on every question, a "hidden insights mandate" ("the model
+# gives 60%, I'd price it closer to 50%"), edge thresholds of its own ("under
+# 3% skip, above 6% clear value"), "Under is more likely. Check Under line for
+# value", "BTTS No is the play". And the tools handed over the slip's real
+# selections alone: on a day with none, which is most days, the model held no
+# verdict of the engine's and wrote its own.
+
+from datetime import datetime, timezone  # noqa: E402
+
+VERDICTS_NOW = datetime(2026, 12, 7, 16, 0, tzinfo=timezone.utc)
+
+
+def _slip_row(match: str, day: str, **over) -> dict:
+    row = {"match": match, "date": day, "market": "O/U 2.5", "selection": "Over 2.5", "model_prob": 0.61,
+           "edge_pct": 8.2, "best_odds": 1.95, "best_bookmaker": "Pinnacle", "stake_pct": 0.47, "stake_amount": 4.8,
+           "stake_note": "ladder x0.5 · drawdown x0.5", "paper_reason": "", "kickoff": f"{day}T19:45:00+00:00"}
+    return {**row, **over}
+
+
+def _refused(match: str, day: str, edge: float) -> dict:
+    return {"match": match, "date": day, "market": "O/U 2.5", "selection": "Over 2.5", "model_prob": 0.517,
+            "edge_pct": edge, "min_edge": 7.0, "max_edge": 10.0, "gap_pp": max(0.0, 7.0 - edge), "reason": "below_min_edge"}
+
+
+def _pick_row(match: str, day: str, label: str, *, source: str = "the-odds-api.com",
+              priced_at: str = "2026-12-07T15:30:00+00:00", slip: dict | None = None,
+              candidates: dict | None = None) -> dict:
+    """A line of picks.json as the pick engine writes it: `build_match_pick` on
+    one priced row, then the day and kickoff `build_picks` stamps on the line.
+    (Typed by hand, the row had a price stamp on a VALUE pick, which the writer
+    never puts there: the reader called the engine's own bet a price nobody can take.)"""
+    from scripts.betting import picks as pick_engine
+
+    home, away = match.split(" vs ")
+    model_pct = 40.0 if label == "NO_EDGE" else 51.3  # against 2.14: under the price, or 9.8% over it
+    rows = [{"group": "g", "bet_type": "Under/over", "selection": "Under 2.5", "probability_pct": model_pct,
+             "tier": "B", "source": "s"}]
+    book = {("totals", "under", 2.5, None): {"odds": 2.14, "book": "Pinnacle", "avg": 2.1, "n_books": 9,
+                                             "source": source, "priced_at": priced_at}}
+    line = pick_engine.build_match_pick(match, rows, book, slip=slip or {}, candidates=candidates or {}, band=(4.5, 10.0))
+    assert line["label"] == label, line
+    line.update({"date": day, "kickoff_utc": f"{day}T19:45:00+00:00", "league": "serie_a",
+                 "home_team": home, "away_team": away})
+    return line
+
+
+@pytest.fixture
+def engine_files(tmp_path, monkeypatch):
+    """A slip and a picks file as the engines write them, at a fixed hour."""
+    monkeypatch.setattr(advisor, "UPCOMING_DIR", tmp_path)
+    monkeypatch.setattr(advisor, "_season_clubs", lambda: ["Inter", "Torino", "Fiorentina", "Cagliari", "Milan", "Parma"])
+    monkeypatch.setattr(advisor, "now_utc", lambda: VERDICTS_NOW)
+    monkeypatch.setattr(advisor, "now_local", lambda: VERDICTS_NOW)
+
+    def write(slip: dict | None = None, picks: list[dict] | None = None, picks_at: str = "2026-12-07T15:40:00+00:00"):
+        if slip is not None:
+            (tmp_path / "unified_bet_slip.json").write_text(json.dumps({"generated_at": "2026-12-07T15:45:00+00:00", **slip}))
+        if picks is not None:
+            (tmp_path / "picks.json").write_text(json.dumps({"generated_at": picks_at, "picks": picks}))
+
+    return write
+
+
+def _bets() -> dict:
+    return json.loads(advisor._tool_get_value_bets({}))
+
+
+def test_the_chat_is_handed_what_the_engine_decided_whatever_it_was(engine_files):
+    engine_files(
+        slip={
+            "selected_bets": [_slip_row("Inter vs Torino", "2026-12-07")],
+            "paper_bets": [_slip_row("Fiorentina vs Cagliari", "2026-12-08", market="O/U 1.5", selection="Over 1.5",
+                                     paper_reason="no price evidence yet for O/U 1.5")],
+            "near_misses": [_refused("Milan vs Parma", "2026-12-08", 3.1), _refused("Cagliari vs Milan", "2026-12-08", -3.25),
+                            _refused("Parma vs Inter", "2026-12-06", 5.0)],
+        },
+        picks=[_pick_row("Fiorentina vs Cagliari", "2026-12-08", "LEAN")],
+    )
+    out = _bets()
+    assert [(b["match"], b["odds"], b["bookmaker"], b["stake_note"]) for b in out["today_bets"]] == [
+        ("Inter vs Torino", 1.95, "Pinnacle", "ladder x0.5 · drawdown x0.5")]
+    assert out["future_bets"] == [] and out["total_bets"] == 1
+    assert [(b["match"], b["selection"], b["paper_reason"]) for b in out["paper_bets"]] == [
+        ("Fiorentina vs Cagliari", "Over 1.5", "no price evidence yet for O/U 1.5")]
+    # a rejection is a near miss only at a positive edge: the gate's own number, as on the dashboard's pill
+    assert [(r["match"], r["edge_pct"], r["min_edge"], r["verdict"]) for r in out["rejected"]] == [
+        ("Milan vs Parma", 3.1, 7.0, "near_miss"), ("Cagliari vs Milan", -3.25, 7.0, "no_edge")]
+    assert out["rejected_count"] == 2, "yesterday's match is not on the slate"
+    assert out["near_miss_count"] == 1
+    assert [(a["match"], a["label"], a["selection"], a["money"], a["takeable_price"]) for a in out["paper_angles"]] == [
+        ("Fiorentina vs Cagliari", "LEAN", "Under 2.5", "paper", True)]
+    assert "not a bet" in out["_note"]
+
+
+def test_a_day_with_nothing_selected_still_has_the_engines_answer(engine_files):
+    """The slip of 2026-12-07: no bet, two lines priced and refused under the price."""
+    engine_files(slip={"selected_bets": [], "paper_bets": [], "near_misses": [
+        _refused("Fiorentina vs Cagliari", "2026-12-07", -3.25), _refused("Milan vs Parma", "2026-12-07", -5.45)]})
+    out = _bets()
+    assert out["today_bets"] == [] and out["paper_bets"] == []
+    assert {r["verdict"] for r in out["rejected"]} == {"no_edge"} and out["rejected_count"] == 2
+    assert out["paper_angles"] == [] and out["paper_angles_file"] == "no_file"
+
+
+def test_the_dashboard_and_the_chat_call_a_rejection_the_same_thing():
+    from scripts.betting.betting_unified import rejection_kind
+    from web import app as dashboard
+
+    for edge, kind in ((3.1, "near_miss"), (0.0, "no_edge"), (-20.9, "no_edge"), (None, "near_miss")):
+        entry = {"market": "O/U 2.5", "selection": "Over 2.5", "edge_pct": edge}
+        assert rejection_kind(entry) == kind
+        pill = dashboard._ou_signal("A vs B", "serie_a", {"over_2_5": 0.5}, [], None, entry, True)
+        assert pill["bet"]["status"] == kind
+
+
+def test_a_paper_angle_says_when_its_price_is_nobodys_to_take(engine_files):
+    engine_files(slip={}, picks=[
+        _pick_row("Inter vs Torino", "2026-12-08", "LEAN"),
+        _pick_row("Fiorentina vs Cagliari", "2026-12-08", "LEAN", source="football-data.co.uk",
+                  priced_at="2026-12-04T14:39:27+00:00"),
+        _pick_row("Milan vs Parma", "2026-12-08", "NO_EDGE"),
+        _pick_row("Parma vs Inter", "2026-12-06", "LEAN"),
+    ])
+    angles = {a["match"]: a for a in _bets()["paper_angles"]}
+    assert sorted(angles) == ["Fiorentina vs Cagliari", "Inter vs Torino"], "no NO_EDGE line and no played match on the slate"
+    assert angles["Inter vs Torino"]["takeable_price"] is True
+    assert angles["Fiorentina vs Cagliari"]["takeable_price"] is False
+
+
+def test_the_engines_own_bet_is_never_called_a_price_nobody_can_take(engine_files):
+    """A VALUE line is the betting engine's verdict copied into the pick file,
+    with no price stamp of its own. Read like a LEAN it came out as
+    `takeable_price: false` beside the real bet, and the prompt says of that
+    "the price is indicative: nobody can take it now"."""
+    selected = _slip_row("Inter vs Torino", "2026-12-08")
+    morning = {"candidates": [_slip_row("Milan vs Parma", "2026-12-08", market="O/U 1.5", selection="Over 1.5")]}
+    engine_files(slip={"selected_bets": [selected], "paper_bets": [], "near_misses": []}, picks=[
+        _pick_row("Inter vs Torino", "2026-12-08", "VALUE", slip={"selected_bets": [selected]}),
+        _pick_row("Milan vs Parma", "2026-12-08", "VALUE", candidates=morning),
+    ])
+    out = _bets()
+    on_slip, candidate = out["paper_angles"]
+    assert (on_slip["label"], on_slip["stage"], on_slip["selection"], on_slip["odds"]) == ("VALUE", "selected", "Over 2.5", 1.95)
+    assert on_slip["money"].startswith("real") and "takeable_price" not in on_slip
+    # the pick engine's own angle rides beside it, on paper, with its own price stamp
+    beside = on_slip["paper_angle_beside_it"]
+    assert (beside["selection"], beside["money"], beside["takeable_price"]) == ("Under 2.5", "paper", True)
+    # a morning candidate is not on the slip and stakes nothing yet
+    assert (candidate["stage"], candidate["selection"]) == ("candidate", "Over 1.5")
+    assert candidate["money"].startswith("none yet") and "takeable_price" not in candidate
+    assert [bet["match"] for bet in out["today_bets"] + out["future_bets"]] == ["Inter vs Torino"]
+
+
+def test_a_row_nobody_can_date_is_no_fixtures(engine_files, tmp_path):
+    engine_files(slip={"selected_bets": [_slip_row("Inter vs Torino", "")], "paper_bets": [], "near_misses": []}, picks=[])
+    (tmp_path / "predictions.json").write_text(json.dumps({"predictions": [{
+        "match": "Inter vs Torino", "home_team": "Inter", "away_team": "Torino", "date": "2026-12-13",
+        "probabilities": {"home": 0.62, "draw": 0.22, "away": 0.16}}]}))
+    engine = json.loads(advisor._tool_get_match_prediction({"home_team": "Inter", "away_team": "Torino"}))["engine"]
+    assert engine["real"] == [], "the same two clubs meet every season: a bet with no day is not this match's"
+
+
+@pytest.mark.parametrize(("picks_at", "state"), [("2026-12-04T10:00:00+00:00", "stale"), ("", "stale")])
+def test_an_old_picks_file_is_no_angle(engine_files, picks_at, state):
+    engine_files(slip={}, picks=[_pick_row("Inter vs Torino", "2026-12-08", "LEAN")], picks_at=picks_at)
+    out = _bets()
+    assert out["paper_angles"] == [] and out["paper_angles_file"] == state
+
+
+def test_with_no_slip_on_file_the_answer_says_so(engine_files):
+    out = _bets()
+    assert out["today_bets"] == [] and "no slip on file" in out["slip"]
+
+
+def test_a_matchs_verdict_is_the_fixtures_own_and_reaches_the_prediction_tool(engine_files, tmp_path):
+    engine_files(
+        slip={
+            "selected_bets": [_slip_row("Inter vs Torino", "2026-12-13"), _slip_row("Torino vs Inter", "2026-12-13"),
+                              _slip_row("Inter vs Torino", "2027-12-12")],
+            "paper_bets": [],
+            "near_misses": [_refused("Inter vs Torino", "2026-12-13", -2.0), _refused("Milan vs Parma", "2026-12-13", 3.0)],
+        },
+        picks=[_pick_row("Inter vs Torino", "2026-12-13", "NO_EDGE"), _pick_row("Milan vs Parma", "2026-12-13", "LEAN")],
+    )
+    (tmp_path / "predictions.json").write_text(json.dumps({"predictions": [{
+        "match": "Inter vs Torino", "home_team": "Inter", "away_team": "Torino", "date": "2026-12-13",
+        "probabilities": {"home": 0.62, "draw": 0.22, "away": 0.16}, "one_x_two_source": "model"}]}))
+    out = json.loads(advisor._tool_get_match_prediction({"home_team": "Inter", "away_team": "Torino"}))
+    engine = out["engine"]
+    assert [(b["match"], b["date"]) for b in engine["real"]] == [("Inter vs Torino", "2026-12-13")], (
+        "not the return match, and not the same two clubs a season on"
+    )
+    assert [(r["match"], r["verdict"]) for r in engine["rejected"]] == [("Inter vs Torino", "no_edge")]
+    assert [(a["match"], a["label"]) for a in engine["paper_angles"]] == [("Inter vs Torino", "NO_EDGE")]
+    assert "value_bets" not in out
+    assert "slip" not in engine
+
+    # a match the slip holds nothing on says so, in words
+    (tmp_path / "unified_bet_slip.json").write_text(json.dumps({"generated_at": "x", "selected_bets": [], "near_misses": []}))
+    engine = json.loads(advisor._tool_get_match_prediction({"home_team": "Inter", "away_team": "Torino"}))["engine"]
+    assert engine["real"] == [] and "holds nothing on this match" in engine["slip"]
+
+
+def test_the_prompt_names_only_the_engines_fields_as_bets(engine_files, tmp_path):
+    """Every field Rule 7 points at is one the tools return, and nothing the
+    prompt says invites a bet of the model's own."""
+    engine_files(slip={"selected_bets": [], "paper_bets": [], "near_misses": []}, picks=[])
+    prompt = advisor._build_system_prompt()
+    rule = prompt[prompt.index("### Rule 7"):prompt.index("## PERSONALITY")]
+    slate = _bets()
+    (tmp_path / "predictions.json").write_text(json.dumps({"predictions": [{
+        "match": "Inter vs Torino", "home_team": "Inter", "away_team": "Torino", "date": "2026-12-13",
+        "probabilities": {"home": 0.62, "draw": 0.22, "away": 0.16}}]}))
+    match = json.loads(advisor._tool_get_match_prediction({"home_team": "Inter", "away_team": "Torino"}))
+    for name in re.findall(r"`([a-z_.]+)`", rule):
+        if name.startswith("engine."):
+            assert name.split(".", 1)[1] in match["engine"], name
+        elif name in ("verdict", "min_edge", "paper_reason", "takeable_price", "label", "stage", "money"):
+            continue  # a field of a row: asserted on real rows by the tests above
+        else:
+            assert name in slate, name
+
+    for stale in (
+        "Hidden Insights", "hidden insight", "What Most People Miss", "Challenge the model", "I'd price it",
+        "Under is more likely", "Check Under line", "If you can find odds above", "Clear value. Kelly",
+        "Marginal value, small stake", "Give a clear VERDICT on every", "Say \"I'd back this\"",
+        "Best anytime goalscorer bet", "Hot teams", "Cold teams", "the model doesn't weight these enough",
+    ):
+        assert stale not in prompt, stale
+    # what replaced them: the direction of a comparison is checked, and a football question gets no tip
+    assert "xg_for above xg_against" in prompt and "A question about a team or a player" in prompt
+    tools = {tool["name"]: tool["description"] for tool in advisor.TOOL_DEFINITIONS}
+    assert "paper_angles" in tools["get_value_bets"] and "`engine`" in tools["get_match_prediction"]
+
+
+def test_the_team_tool_hands_over_the_form_counts_without_the_files_labels(record, tmp_path):
+    """Handed `home_form_status: "hot"`, the chat wrote "home form is tagged hot"."""
+    (advisor.UPCOMING_DIR / "current_form.json").write_text(json.dumps({"teams": {"Inter": {
+        "team": "Inter", "last_n": 5, "total_points": 8, "total_matches": 5, "home_points": 12, "home_matches": 4,
+        "form_status": "normal", "home_form_status": "hot", "away_form_status": "normal"}}}))
+    form = json.loads(advisor._tool_get_team_detail({"team": "Inter"}))["form"]
+    assert (form["total_points"], form["home_points"], form["home_matches"]) == (8, 12, 4)
+    assert not [key for key in form if key.endswith("form_status")] and "hot" not in json.dumps(form)
+    assert "different set" in form["_note"]
+
+
+# ---- the /bets card reads the same verdicts ---------------------------------
+# For one afternoon the card read a key the tool no longer returned and said "No
+# value bets right now. Market is efficient today." over a slip with a real bet
+# on it: the command the keyboard's Bets button sends, and the one the note
+# under a made-up tip points at. No test had ever called it.
+
+
+@pytest.fixture
+def bets_card(engine_files, tmp_path, monkeypatch):
+    from scripts.betting import bet_journal
+    from scripts.pipeline import telegram_bot
+
+    monkeypatch.setattr(bet_journal, "JOURNAL_PATH", tmp_path / "bet_journal.json")
+    monkeypatch.setattr(telegram_bot, "now_local", lambda: VERDICTS_NOW)
+
+    def card(slip: dict | None = None, journal: dict | None = None) -> str:
+        engine_files(slip=slip)
+        if journal is not None:
+            (tmp_path / "bet_journal.json").write_text(json.dumps({"bets": journal, "metadata": {}}))
+        return telegram_bot._handle_bets()
+
+    return card
+
+
+def test_the_bets_card_lists_the_slips_real_bet(bets_card):
+    card = bets_card(slip={"selected_bets": [_slip_row("Inter vs Torino", "2026-12-07"),
+                                             _slip_row("Milan vs Parma", "2026-12-08", edge_pct=None, stake_amount=None)],
+                           "paper_bets": [], "near_misses": [_refused("Fiorentina vs Cagliari", "2026-12-08", -3.0)]})
+    assert "<b>Slip</b> (2 bets)" in card and "No bet to take" not in card
+    first, second = card.index("Inter vs Torino"), card.index("Milan vs Parma")
+    assert first < second, "today's bet first"
+    today_block = card[first:second]
+    for shown in ("today", "Over 2.5", "Odds: <b>1.95</b> (Pinnacle)", "Edge: <b>+8.2%</b>", "Stake: \u20ac4.80", "ladder x0.5"):
+        assert shown in today_block, shown
+    # a number the row does not hold is left out, never a 0
+    later = card[second:]
+    assert "2026-12-08" in later and "Edge" not in later and "Stake" not in later and "0.0" not in later
+    assert "Slip written 15 min ago" in card
+
+
+def test_the_bets_card_says_what_the_engine_did_on_a_day_with_no_bet(bets_card):
+    card = bets_card(slip={"selected_bets": [], "near_misses": [
+        _refused("Fiorentina vs Cagliari", "2026-12-07", 3.1), _refused("Milan vs Parma", "2026-12-07", -5.45)],
+        "paper_bets": [_slip_row("Inter vs Torino", "2026-12-08", paper_reason="no price evidence yet for O/U 2.5")]})
+    assert "No bet to take right now." in card
+    assert "priced 2 lines and took none: 1 close to its bar, 1 with no edge" in card
+    assert "<b>On paper</b> (1)" in card and "no price evidence yet for O/U 2.5" in card
+    assert "Market is efficient" not in card
+
+
+def test_the_bets_card_tells_no_slip_from_an_empty_one_and_counts_the_journals_open_bets(bets_card):
+    assert "No slip on file" in bets_card()
+    open_bet = {"bet_id": "b1", "status": "pending", "match": "Inter vs Torino", "date": "2026-12-07", "stake": 10.0}
+    settled = {"bet_id": "b0", "status": "won", "match": "Genoa vs Torino", "date": "2026-12-06", "stake": 12.0}
+    card = bets_card(slip={"selected_bets": [], "paper_bets": [], "near_misses": []}, journal={"b1": open_bet, "b0": settled})
+    assert "No bet to take right now." in card and "priced" not in card
+    assert "Open on the journal: <b>1</b> (\u20ac10.00 staked)" in card
+
+
+def test_the_bets_card_says_when_the_journal_cannot_be_read(bets_card, tmp_path):
+    (tmp_path / "bet_journal.json").write_text('{"bets": {"b1": {"status": "pend')
+    card = bets_card(slip={"selected_bets": [], "paper_bets": [], "near_misses": []})
+    assert "the journal cannot be read" in card
+

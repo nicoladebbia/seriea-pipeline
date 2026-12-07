@@ -195,3 +195,167 @@ def test_only_the_chat_id_missing_is_named_alone(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger=bot.log.name):
         assert bot.wait_for_credentials() is None
     assert any(r.getMessage().startswith("TELEGRAM_CHAT_ID not set in .env") for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# The keyboard under the typing field
+# ---------------------------------------------------------------------------
+# Until 2026-12-07 the six buttons were a table typed beside the registry (two
+# under the same icon, "Bets" under the icon the menu gives the bankroll) and
+# the grid went out with EVERY answer: it opened under each one, hid when a
+# button was tapped and opened again with the reply. A button is its command
+# now, and the chat is sent the keyboard once per layout.
+
+TELEGRAM_BUTTON_STYLES = {"primary", "success", "danger"}  # Bot API, KeyboardButton.style
+
+
+def _buttons() -> list[dict]:
+    return [button for row in TB._reply_keyboard()["keyboard"] for button in row]
+
+
+def test_every_button_is_a_registered_command_under_the_menus_own_icon():
+    menu_icon = {c["command"]: c["menu"].split(" ", 1)[0] for c in TB._COMMANDS if c["menu"]}
+    on_keyboard = [command for row in TB._KEYBOARD_ROWS for command in row]
+    assert len(on_keyboard) == len(set(on_keyboard)), "a command sits on the keyboard once"
+    assert [b["text"] for b in _buttons()] == [TB._button_label(c) for c in on_keyboard]
+    for command in on_keyboard:
+        assert command in menu_icon, f"/{command} is on the keyboard and has no menu line to take its icon from"
+        icon, name = TB._button_label(command).split(" ")
+        assert icon == menu_icon[command] and name.lower() == command
+    icons = [b["text"].split(" ")[0] for b in _buttons()]
+    assert len(icons) == len(set(icons)), f"two buttons under one icon: {icons}"
+
+
+def test_the_keyboard_is_one_telegram_takes():
+    markup = TB._reply_keyboard()
+    assert 1 <= len(markup["input_field_placeholder"]) <= 64
+    assert all(1 <= len(row) <= 4 for row in markup["keyboard"]) and len(markup["keyboard"]) <= 2
+    assert all(b.get("style", "primary") in TELEGRAM_BUTTON_STYLES for b in _buttons())
+    assert sum("style" in b for b in _buttons()) <= 1, "one button in colour: the place to start"
+    # it neither hides at a tap (and comes back with the reply) nor is forced open
+    assert markup["one_time_keyboard"] is False and markup["is_persistent"] is False
+    assert markup["resize_keyboard"] is True
+
+
+@pytest.mark.parametrize(
+    ("tapped", "command"),
+    [
+        ("📅 Today", "/today"),
+        ("⚽ XI", "/xi"),
+        ("📸 Formazioni", "/formazioni"),
+        # buttons of the layouts before this one: a phone shows them until the new keyboard arrives
+        ("💰 Bets", "/bets"),
+        ("⚽ Today", "/today"),
+        ("📊 Bankroll", "/bankroll"),
+        ("🎯 Match", "/match"),
+        ("📋 Summary", "/summary"),
+        ("📊 Record", "/record"),
+    ],
+)
+def test_a_tapped_button_is_its_command_whichever_layout_it_came_from(tapped, command):
+    assert TB._command_of_button(tapped) == command
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "How is inter doing ?",
+        "Live",  # a word, not a button: the model answers it
+        "⚽ is Inter good",
+        "🎰 Parlays",  # no such command
+        "1 today",
+        "⚽",
+        "",
+        # a mark and a command's name, typed: the first reading took any of these for a tap
+        "- clear",  # ... and emptied the conversation
+        "? help",
+        "→ match",
+        "• live",
+        "⚽ live",  # a button writes its name with a capital
+    ],
+)
+def test_a_typed_message_is_not_a_button(typed):
+    assert TB._command_of_button(typed) is None
+
+
+def test_every_button_reaches_a_branch_of_the_router():
+    router = _router_commands()
+    for button in _buttons():
+        assert (TB._command_of_button(button["text"]) or "").lstrip("/") in router
+
+
+@pytest.fixture
+def keyboard_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(TB, "_KEYBOARD_STATE_FILE", tmp_path / "keyboard.json")
+    return tmp_path / "keyboard.json"
+
+
+def test_a_chat_is_sent_the_keyboard_once_per_layout(keyboard_file, monkeypatch):
+    first = TB._keyboard_to_send("77")
+    assert first == TB._reply_keyboard(), "a chat that never had it is sent it"
+    assert TB._keyboard_to_send("77") == first, "not kept until Telegram took the message"
+    TB._keyboard_was_sent("77", first)
+    assert TB._keyboard_to_send("77") is None, "sent again, it would open under every answer"
+    assert TB._keyboard_to_send("77", asked_for=True) == first, "/start and /help bring it back"
+    assert TB._keyboard_to_send("78") == first, "another chat has not been sent it"
+
+    # a change to a button, a row or the hint is another layout
+    monkeypatch.setattr(TB, "_KEYBOARD_PLACEHOLDER", "Ask anything")
+    changed = TB._keyboard_to_send("77")
+    assert changed is not None and changed["input_field_placeholder"] == "Ask anything"
+
+
+@pytest.mark.parametrize("content", ["{not json", "[]", '{"77": "another layout"}'])
+def test_a_state_file_that_cannot_vouch_for_the_layout_sends_the_keyboard(keyboard_file, content):
+    keyboard_file.write_text(content)
+    assert TB._keyboard_to_send("77") == TB._reply_keyboard()
+
+
+def test_a_state_file_that_cannot_be_written_costs_no_answer(keyboard_file, monkeypatch, caplog):
+    def refused(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(TB, "atomic_write_json", refused)
+    TB._keyboard_was_sent("77", TB._reply_keyboard())
+    assert "Keyboard layout not kept" in caplog.text
+    assert TB._keyboard_to_send("77") is not None
+
+
+def test_the_loop_sends_the_keyboard_with_the_first_answer_and_not_with_the_next(tmp_path, monkeypatch):
+    """Driven through `run_bot` against a stand-in Telegram: the keyboard goes
+    with the first answer, not with the second, again when asked for (/help),
+    and a message Telegram refused does not count as the chat having it."""
+    from tests import test_service_code as loop
+
+    monkeypatch.setattr(TB, "_RESTART_OFFSET_FILE", tmp_path / "restart_offset.json")
+    monkeypatch.setattr(TB, "_KEYBOARD_STATE_FILE", tmp_path / "keyboard.json")
+    monkeypatch.setattr(TB, "_code_checked_at", 0.0)
+    monkeypatch.setattr(TB, "_said_behind", "")
+    monkeypatch.setattr(TB, "_handle_record", lambda: "the record")
+    typed = ["/record", "/record", "/record", "/help", "📊 Record"]
+    telegram = loop._Telegram(TB, monkeypatch, queued=list(range(501, 501 + len(typed))), latest=500)
+    telegram.end_after_polls = 1
+
+    def updates(token, method, params=None, timeout=None):
+        handed = telegram.request(token, method, params, timeout)
+        for update in handed:
+            if "message" in update:
+                update["message"]["text"] = typed[update["update_id"] - 501]
+        return handed
+
+    sent: list[tuple[str, dict | None]] = []
+    took = iter([False, True, True, True, True])  # Telegram refuses the first message
+
+    def send(token, chat, text, reply_markup=None, **kw):
+        sent.append((text, reply_markup))
+        return next(took)
+
+    monkeypatch.setattr(TB, "_tg_request", updates)
+    monkeypatch.setattr(TB, "_tg_send_message", send)
+    telegram.run()
+
+    keyboard = TB._reply_keyboard()
+    assert [text for text, _ in sent] == ["the record", "the record", "the record", TB._handle_help(), "the record"]
+    assert [markup for _, markup in sent] == [keyboard, keyboard, None, keyboard, None], (
+        "refused, sent, not again, asked for with /help, not again (and the tapped button ran its command)"
+    )

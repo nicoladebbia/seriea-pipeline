@@ -244,6 +244,216 @@ def _predicted_side(lineup: dict) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# The engine's verdicts: the one source of anything an answer calls a bet
+# ---------------------------------------------------------------------------
+# Asked "How is Inter doing?" on 2026-12-07 the Telegram chat ended on "take
+# Under on totals" for a club whose away matches averaged 4.4 goals. The prompt
+# asked for it (a "verdict" on every question, "Under is more likely. Check
+# Under line for value", edge thresholds of its own) and the tools handed over
+# the slip's real selections alone: with nothing selected, which is most days,
+# the model had no verdict of the engine's to quote and wrote one itself. The
+# tools now carry what the engine decided, whatever it was; the prompt's Rule 7
+# names these fields and nothing else as bets.
+
+_REJECTED_SHOWN = 8  # of the slip's rejections, in its own order (closest to the bar first)
+_ANGLES_SHOWN = 8
+
+_ENGINE_NOTE = (
+    "Only these are bets. real: selected, staking real money. paper: selected, staking nothing (say its "
+    "paper_reason). rejected: priced and refused (verdict near_miss = a positive edge under the bar min_edge; "
+    "no_edge = the model is at or below the price). paper_angles: the pick engine's line for a match "
+    "(label VALUE = the betting engine's own bet, see its stage and money; LEAN = a paper angle at a flat stake; "
+    "NO_EDGE = nothing beats its price). On a LEAN, takeable_price false = an indicative price nobody can take "
+    "now. A market or a side that none of these holds is not a bet: do not suggest one."
+)
+
+
+def _of_fixture(row: dict, fixture: tuple[str, str | None] | None) -> bool:
+    """Is a slip or pick row about this fixture ("Home vs Away", its day)? A
+    pair of clubs meets again every season: the day is part of the key."""
+    if fixture is None:
+        return True
+    name, day = fixture
+    if row.get("match") != name:
+        return False
+    if not day:
+        return True  # the caller could not date the fixture: the clubs are all there is
+    return str(row.get("date") or "")[:10] == str(day)[:10]  # a row with no day is nobody's
+
+
+def _still_to_play(row: dict, now: datetime) -> bool:
+    """Is the row's match still ahead? By its kickoff when the row carries one,
+    else by its day (a match of today counts: the day does not say the hour).
+    A row nobody can date is kept: the slip's own age is on the answer."""
+    kickoff = str(row.get("kickoff") or row.get("kickoff_utc") or "")
+    if kickoff:
+        try:
+            at = datetime.fromisoformat(kickoff.replace("Z", "+00:00"))
+        except ValueError:
+            at = None
+        if at is not None:
+            return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)) > now
+    day = str(row.get("date") or "")[:10]
+    return not day or day >= now_local().strftime("%Y-%m-%d")
+
+
+def _slip_selection(row: dict) -> dict:
+    return {
+        "match": row.get("match"),
+        "date": row.get("date"),
+        "market": row.get("market"),
+        "selection": row.get("selection"),
+        "odds": row.get("best_odds"),
+        "bookmaker": row.get("best_bookmaker"),
+        "edge_pct": row.get("edge_pct"),
+        "model_prob": row.get("model_prob"),
+        "stake_pct": row.get("stake_pct"),
+        "stake_amount": row.get("stake_amount"),
+        "stake_note": row.get("stake_note") or None,
+    }
+
+
+def _angle_view(best: dict, now: datetime) -> dict:
+    """A paper angle of the pick engine's: its numbers, and whether its price can be taken now."""
+    from scripts.betting.betting_unified import price_is_takeable
+
+    takeable = price_is_takeable(str(best.get("priced_at") or ""), now, str(best.get("price_source") or ""))[0]
+    return {
+        "bet_type": best.get("bet_type"),
+        "selection": best.get("selection"),
+        "player": best.get("player"),
+        "model_pct": best.get("probability_pct"),
+        "odds": best.get("odds"),
+        "implied_pct": best.get("implied_pct"),
+        "edge_pct": best.get("edge_pct"),
+        "tier": best.get("tier"),
+        "in_band": best.get("in_band"),
+        "takeable_price": takeable,
+        "money": "paper",
+    }
+
+
+_VALUE_MONEY = {
+    "selected": "real: the betting engine's own selection, on the slip",
+    "candidate": "none yet: a morning candidate, real only if the engine commits it at T-30",
+}
+
+
+def _paper_angles(fixture: tuple[str, str | None] | None, now: datetime) -> tuple[list[dict], str]:
+    """(the pick engine's line per match, the state of its file): "ok",
+    "no_file", or "stale" for a file older than the digest accepts or one nobody
+    can date (a pick is a price, and an old price is not an angle). For one
+    fixture every label is handed over, NO_EDGE included; for the slate only the
+    matches still to be played where the pick engine found something.
+
+    A VALUE line is the BETTING engine's verdict copied into the pick file
+    (`picks.build_match_pick`): its `pick` has no price stamp of its own, and
+    read like a LEAN it said the engine's real bet had a price nobody can take.
+    It is handed over as what it is (`stage`, `money`), and the paper angle the
+    pick engine keeps beside it (`lean`) as `paper_angle_beside_it`."""
+    from scripts.pipeline.notify import PICKS_MAX_AGE_H
+
+    doc = load_json_safe(UPCOMING_DIR / "picks.json")
+    if not isinstance(doc, dict) or not doc:
+        return [], "no_file"
+    try:
+        written = datetime.fromisoformat(str(doc.get("generated_at") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return [], "stale"
+    if written.tzinfo is None:
+        written = written.replace(tzinfo=timezone.utc)
+    if (now - written).total_seconds() > PICKS_MAX_AGE_H * 3600:
+        return [], "stale"
+
+    angles = []
+    for row in doc.get("picks") or []:
+        if not isinstance(row, dict) or not _of_fixture(row, fixture):
+            continue
+        label = row.get("label")
+        best = row.get("pick") if isinstance(row.get("pick"), dict) else None
+        if fixture is None and (label not in ("VALUE", "LEAN") or best is None or not _still_to_play(row, now)):
+            continue
+        angle: dict[str, Any] = {"match": row.get("match"), "date": row.get("date"), "label": label}
+        if label == "VALUE" and best is not None:
+            stage = str(row.get("stage") or "")
+            angle.update(
+                {
+                    "stage": stage or None,
+                    "bet_type": best.get("bet_type"),
+                    "selection": best.get("selection"),
+                    "model_pct": best.get("probability_pct"),
+                    "odds": best.get("odds"),
+                    "edge_pct": best.get("edge_pct"),
+                    "money": _VALUE_MONEY.get(stage, "unknown: the pick file does not say where the engine stands"),
+                }
+            )
+            beside = row.get("lean")
+            if isinstance(beside, dict):
+                angle["paper_angle_beside_it"] = _angle_view(beside, now)
+        elif best is not None:
+            angle.update(_angle_view(best, now))
+        angle["reason"] = row.get("reason")
+        angles.append(angle)
+    return angles, "ok"
+
+
+def _engine_verdicts(clubs: tuple[str, str] | None = None, day: str | None = None) -> dict:
+    """What the betting engine and the pick engine decided, from their own files
+    and nothing else: of one fixture when ``clubs`` (home, away) is given, of
+    the slate otherwise. Read, never recomputed."""
+    from scripts.betting.betting_unified import rejection_kind
+
+    fixture = (f"{clubs[0]} vs {clubs[1]}", day) if clubs else None
+    slip = load_json_safe(UPCOMING_DIR / "unified_bet_slip.json")
+    slip = slip if isinstance(slip, dict) else {}
+
+    now = now_utc()
+
+    def rows(key: str) -> list[dict]:
+        # of the slate, only what is still to be played: yesterday's match is not a bet to take
+        return [
+            row
+            for row in slip.get(key) or []
+            if isinstance(row, dict) and _of_fixture(row, fixture) and (fixture is not None or _still_to_play(row, now))
+        ]
+
+    refused = rows("near_misses")
+    angles, angles_state = _paper_angles(fixture, now)
+    verdicts: dict[str, Any] = {
+        "slip_written_at": slip.get("generated_at"),
+        "real": [_slip_selection(row) for row in rows("selected_bets")],
+        "paper": [
+            {**_slip_selection(row), "paper_reason": row.get("paper_reason") or None} for row in rows("paper_bets")
+        ],
+        "rejected": [
+            {
+                "match": row.get("match"),
+                "date": row.get("date"),
+                "market": row.get("market"),
+                "selection": row.get("selection"),
+                "model_prob": row.get("model_prob"),
+                "edge_pct": row.get("edge_pct"),
+                "min_edge": row.get("min_edge"),
+                "verdict": rejection_kind(row),
+            }
+            for row in refused[:_REJECTED_SHOWN]
+        ],
+        "rejected_count": len(refused),
+        "near_miss_count": sum(rejection_kind(row) == "near_miss" for row in refused),
+        "paper_angles": angles if fixture else angles[:_ANGLES_SHOWN],
+        "paper_angles_file": angles_state,
+        "_note": _ENGINE_NOTE,
+    }
+    if not slip:
+        verdicts["slip"] = "no slip on file: the engine has not priced the slate (it writes one at each run)"
+    elif fixture and not (verdicts["real"] or verdicts["paper"] or verdicts["rejected"]):
+        verdicts["slip"] = (
+            "the slip holds nothing on this match: not priced in its last run, or no line of it had a model and a price"
+        )
+    return verdicts
+
+
 def _tool_get_match_prediction(args: dict) -> str:
     home = args.get("home_team", "")
     away = args.get("away_team", "")
@@ -334,26 +544,13 @@ def _tool_get_match_prediction(args: dict) -> str:
         "component_methods": comp,
     }
 
-    # Inject betting info
-    slip = load_json_safe(UPCOMING_DIR / "unified_bet_slip.json")
+    # What the engine decided on this match: the one source of anything the
+    # answer may call a bet (the prompt's Rule 7 names these fields)
     h_canon = _resolve_team(home)
     a_canon = _resolve_team(away)
-    match_bets = [
-        b
-        for b in slip.get("selected_bets", [])
-        if h_canon and a_canon and h_canon in b.get("match", "") and a_canon in b.get("match", "")
-    ]
-    if match_bets:
-        result["value_bets"] = [
-            {
-                "market": b["market"],
-                "selection": b["selection"],
-                "odds": b.get("best_odds"),
-                "edge_pct": b.get("edge_pct"),
-                "bookmaker": b.get("best_bookmaker"),
-            }
-            for b in match_bets
-        ]
+    result["engine"] = _engine_verdicts(
+        clubs=(str(match.get("home_team")), str(match.get("away_team"))), day=match.get("date")
+    )
 
     # Inject goal predictions (detailed)
     goals = load_json_safe(UPCOMING_DIR / "goal_predictions.json")
@@ -566,6 +763,10 @@ def _club_results(matches, team: str, limit: int = 8) -> list[dict]:
     return results
 
 
+# current_form.json's words for a count: a page's chip, never a chat's sentence
+_FORM_LABELS = ("form_status", "home_form_status", "away_form_status")
+
+
 def _tool_get_team_detail(args: dict) -> str:
     """A club: table row, form, this season's scorers and its last results.
     The scorers and the results are the match record's; ``record`` says whether
@@ -586,8 +787,15 @@ def _tool_get_team_detail(args: dict) -> str:
     # Form
     form_data = load_json_safe(UPCOMING_DIR / "current_form.json")
     team_form = form_data.get("teams", {}).get(team)
-    if team_form:
-        result["form"] = team_form
+    if isinstance(team_form, dict) and team_form:
+        # The counts, without the file's words for them (hot / cold / normal by a
+        # typed points-a-game bar): handed the label, the chat quoted it ("home
+        # form is tagged hot", 2026-12-07).
+        result["form"] = {key: value for key, value in team_form.items() if key not in _FORM_LABELS}
+        result["form"]["_note"] = (
+            "total_* and goals_* count the last `last_n` matches; home_* and away_* count the last home and "
+            "the last away matches, a different set."
+        )
 
     problems = []
     try:
@@ -851,45 +1059,39 @@ def _tool_get_h2h(args: dict) -> str:
 
 
 def _tool_get_value_bets(args: dict) -> str:
-    slip = load_json_safe(UPCOMING_DIR / "unified_bet_slip.json")
-    bets = slip.get("selected_bets", [])
-    summary = slip.get("summary", {})
+    """The engine's verdicts on the slate (``_engine_verdicts``): the real
+    selections by day as before, and with them what it kept on paper, what it
+    refused and the pick engine's paper angles. The tool handed over the real
+    selections alone: on a day with none, the answer to "what should I bet"
+    had nothing of the engine's in it."""
+    verdicts = _engine_verdicts()
     today = now_local().strftime("%Y-%m-%d")
-
-    # Separate today's bets from future bets
-    today_bets = []
-    future_bets = []
-    for b in bets:
-        bet_date = b.get("date", "")
-        entry = {
-            "match": b.get("match"),
-            "date": bet_date,
-            "market": b.get("market"),
-            "selection": b.get("selection"),
-            "odds": b.get("best_odds"),
-            "edge_pct": b.get("edge_pct"),
-            "bookmaker": b.get("best_bookmaker"),
-            "kelly_stake": b.get("kelly_stake_pct", b.get("stake_pct")),
-            "model_prob": b.get("model_prob"),
-        }
-        if bet_date == today:
-            today_bets.append(entry)
-        else:
-            future_bets.append(entry)
+    today_bets = [bet for bet in verdicts["real"] if bet.get("date") == today]
+    future_bets = [bet for bet in verdicts["real"] if bet.get("date") != today]
+    slip = load_json_safe(UPCOMING_DIR / "unified_bet_slip.json")
 
     result = {
-        "generated_at": slip.get("generated_at"),
+        "generated_at": verdicts["slip_written_at"],
         "today": today,
         "today_bets": today_bets,
         "today_count": len(today_bets),
         "future_bets": future_bets[:5],
         "future_count": len(future_bets),
-        "total_bets": len(bets),
-        "summary": summary,
-        # Keep "bets" for backward compat but add _note
-        "bets": today_bets if today_bets else [entry for entry in (today_bets + future_bets)[:8]],
-        "_note": f"Today is {today}. Only recommend bets from today_bets for immediate action. future_bets are for upcoming matchdays.",
+        "total_bets": len(verdicts["real"]),
+        "paper_bets": verdicts["paper"],
+        "rejected": verdicts["rejected"],
+        "rejected_count": verdicts["rejected_count"],
+        "near_miss_count": verdicts["near_miss_count"],
+        "paper_angles": verdicts["paper_angles"],
+        "paper_angles_file": verdicts["paper_angles_file"],
+        "summary": slip.get("summary", {}) if isinstance(slip, dict) else {},
+        "_note": (
+            f"Today is {today}. today_bets and future_bets stake real money: only today_bets are for action now. "
+            + verdicts["_note"]
+        ),
     }
+    if "slip" in verdicts:
+        result["slip"] = verdicts["slip"]
 
     return json.dumps(result, default=str)
 
@@ -1165,8 +1367,8 @@ def _tool_get_results(args: dict) -> str:
         bet_date = str(b.get("date") or "")[:10]
         # a result or a bet nobody can date is nobody's (result_is_for_bet
         # takes an undated one as matching, for the settlement's old shapes)
-        of_a_listed_result = bool(day_of.get(bet_match)) and bool(bet_date) and result_is_for_bet(
-            {"day": day_of[bet_match]}, bet_date
+        of_a_listed_result = (
+            bool(day_of.get(bet_match)) and bool(bet_date) and result_is_for_bet({"day": day_of[bet_match]}, bet_date)
         )
         if (date_filter and date_filter in bet_date) or of_a_listed_result:
             relevant_bets.append(
@@ -1298,34 +1500,56 @@ def _tool_get_betting_performance(args: dict) -> str:
             "against the bar."
         ),
         "record": {
-            "settled": rec["settled_n"], "won": rec["won"], "lost": rec["lost"], "push": rec["push"],
-            "voided": rec["voided"], "win_rate_decisive_pct": rec["win_rate_decisive"],
+            "settled": rec["settled_n"],
+            "won": rec["won"],
+            "lost": rec["lost"],
+            "push": rec["push"],
+            "voided": rec["voided"],
+            "win_rate_decisive_pct": rec["win_rate_decisive"],
         },
         "roi": {
-            "all_time_pct": roi["all_time_pct"], "plus_or_minus_pp": roi["all_time_se_pp"],
-            "staked": roi["all_time_staked"], "profit": roi["all_time_profit"],
-            "last_n": roi["rolling_n"], "last_n_pct": roi["rolling_pct"],
+            "all_time_pct": roi["all_time_pct"],
+            "plus_or_minus_pp": roi["all_time_se_pp"],
+            "staked": roi["all_time_staked"],
+            "profit": roi["all_time_profit"],
+            "last_n": roi["rolling_n"],
+            "last_n_pct": roi["rolling_pct"],
         },
         "by_market": {
-            name: {"n": g["n"], "won": g["won"], "lost": g["lost"], "staked": g["staked"],
-                   "profit": g["profit"], "roi_pct": g["roi_pct"]}
+            name: {
+                "n": g["n"],
+                "won": g["won"],
+                "lost": g["lost"],
+                "staked": g["staked"],
+                "profit": g["profit"],
+                "roi_pct": g["roi_pct"],
+            }
             for name, g in roi["by_market"].items()
         },
         "bankroll": {"current": mb["current"], "peak": mb["peak"], "below_peak_pct": mb["drawdown_pct"]},
         "streak_decisive": streak["streak_decisive"],
         "closing_prices": {
-            "avg_clv_pct": clv["avg_pct"], "n": clv["n"],
+            "avg_clv_pct": clv["avg_pct"],
+            "n": clv["n"],
             # only these name the book and the time the price was read at
             "with_a_dated_source": clv["sourced_n"],
         },
         "last_betting_day": m["periods"]["last_betting_day"],
         "recent": [
-            {"date": b.get("date"), "match": b.get("match"), "market": b.get("market"),
-             "selection": b.get("selection"), "odds": b.get("odds"), "stake": b.get("stake"),
-             "status": b.get("status"), "profit": b.get("profit")}
+            {
+                "date": b.get("date"),
+                "match": b.get("match"),
+                "market": b.get("market"),
+                "selection": b.get("selection"),
+                "odds": b.get("odds"),
+                "stake": b.get("stake"),
+                "status": b.get("status"),
+                "profit": b.get("profit"),
+            }
             # by match day: a row repaired in December is not a recent bet
-            for b in sorted(settled, key=lambda b: (str(b.get("date") or ""), str(b.get("settled_at") or "")),
-                            reverse=True)[:10]
+            for b in sorted(
+                settled, key=lambda b: (str(b.get("date") or ""), str(b.get("settled_at") or "")), reverse=True
+            )[:10]
         ],
         "bet_markets": _bet_markets_verdict(),
     }
@@ -1374,26 +1598,45 @@ def _bet_markets_verdict() -> list[dict] | dict:
             "risk_gates": risk_why or None,
             "stake_level": level,
             "stake_why": stake_why,
-            "real_record": {"n": record.get("n"), "won": record.get("won"),
-                            "flat_stake_roi_pct": record.get("roi_pct"), "z": record.get("z")},
+            "real_record": {
+                "n": record.get("n"),
+                "won": record.get("won"),
+                "flat_stake_roi_pct": record.get("roi_pct"),
+                "z": record.get("z"),
+            },
             "short_of_the_bar": distance or None,
         }
 
     rows = []
     for row in (state.get("incumbents") or {}).values():
         market = str(row.get("market") or "")
-        rows.append(verdict(
-            f"{market} {row.get('side')}", market, bool(row.get("real_stakes")), row.get("real_stakes_reason"),
-            row.get("stake_scale"), row.get("stake_reason"), row.get("real") or {}, row.get("distance"),
-        ))
+        rows.append(
+            verdict(
+                f"{market} {row.get('side')}",
+                market,
+                bool(row.get("real_stakes")),
+                row.get("real_stakes_reason"),
+                row.get("stake_scale"),
+                row.get("stake_reason"),
+                row.get("real") or {},
+                row.get("distance"),
+            )
+        )
     for key, row in (state.get("markets") or {}).items():
         if row.get("status") != "promoted":
             continue  # a paper pick market stakes nothing; Telegram /record lists them
-        rows.append(verdict(
-            f"{key} (promoted pick market)", str(key), True, row.get("reason") or "promoted on its paper record",
-            market_promotion.PROMOTED_KELLY_SCALE, "a promoted market is staked at half Kelly",
-            row.get("real") or {}, None,
-        ))
+        rows.append(
+            verdict(
+                f"{key} (promoted pick market)",
+                str(key),
+                True,
+                row.get("reason") or "promoted on its paper record",
+                market_promotion.PROMOTED_KELLY_SCALE,
+                "a promoted market is staked at half Kelly",
+                row.get("real") or {},
+                None,
+            )
+        )
     return rows
 
 
@@ -1436,7 +1679,9 @@ def _tool_get_match_context(args: dict) -> str:
 
     weather = _fixture_entry("weather.json", key)
     if weather:
-        result["weather"] = {k: weather.get(k) for k in ("city", "temperature", "precipitation", "wind_speed", "labels")}
+        result["weather"] = {
+            k: weather.get(k) for k in ("city", "temperature", "precipitation", "wind_speed", "labels")
+        }
     else:
         missing.append("weather")
 
@@ -1444,8 +1689,16 @@ def _tool_get_match_context(args: dict) -> str:
     if movement:
         result["price_movement"] = {
             k: movement.get(k)
-            for k in ("opening_home", "opening_draw", "opening_away", "current_home", "current_draw", "current_away",
-                      "snapshots_count", "hours_tracked")
+            for k in (
+                "opening_home",
+                "opening_draw",
+                "opening_away",
+                "current_home",
+                "current_draw",
+                "current_away",
+                "snapshots_count",
+                "hours_tracked",
+            )
         }
     else:
         missing.append("price_movement")
@@ -1479,7 +1732,8 @@ def _tool_get_match_context(args: dict) -> str:
             "h2h_books": (h2h.get("all_bookmakers") or [])[:10],
             "totals": [
                 {k: v for k, v in line.items() if k != "all_bookmakers"}
-                for line in (odds.get("totals") or []) if isinstance(line, dict)
+                for line in (odds.get("totals") or [])
+                if isinstance(line, dict)
             ],
         }
     else:
@@ -2639,7 +2893,7 @@ TOOL_HANDLERS = {
 TOOL_DEFINITIONS = [
     {
         "name": "get_match_prediction",
-        "description": "Get the full prediction for a specific match: the 1X2 probabilities, the goal model's numbers and the engine's bets on it. Use this when asked about a specific match.",
+        "description": "Get the full prediction for a specific match: the 1X2 probabilities, the goal model's numbers, the line-ups, and under `engine` what the betting engine decided on it (real, paper, rejected, the pick engine's paper angle). Use this when asked about a specific match.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -2692,7 +2946,7 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_value_bets",
-        "description": "Get current recommended value bets with edges, odds, and Kelly stakes. Use when asked about betting recommendations or best bets.",
+        "description": "Get the betting engine's verdicts on the slate: the bets that stake real money (today_bets, future_bets), the selections it kept on paper with the reason (paper_bets), what it priced and refused (rejected) and the pick engine's paper angle per match (paper_angles). Use when asked what to bet, for the best bets, or whether anything is worth betting.",
         "input_schema": {
             "type": "object",
             "properties": {},
@@ -2920,7 +3174,7 @@ When the user asks "what should I bet today", only show bets from `today_bets` i
 When discussing handicaps or team probabilities, ALWAYS check which team is home and which is away. The match key format is "Home vs Away". If the user says "Pisa +1 against Como" but the match is "Como vs Pisa", Pisa is AWAY. The home probability belongs to Como, NOT Pisa. Getting this wrong gives the user a completely wrong recommendation.
 
 ### Rule 4: Quote TOOL numbers, not your own
-When you say "Roma has a 78% chance", that number must be exactly what get_match_prediction returned. Do NOT adjust, round, or "feel" probabilities. The model's numbers are the ground truth. If you disagree with the model, say "The model gives 62%, but I think context pushes it higher because [specific reason]" — never silently inflate.
+When you say "Roma has a 78% chance", that number must be exactly what get_match_prediction returned. Do NOT adjust, round, or "feel" probabilities. The tool's number is the only number: you have no probability of your own. Never say what you would "price" a match at, and never move a number up or down for context (form, rest, a derby, the weather, who is out). You may name what a number does not read (get_match_prediction lists who is banned or injured); you may not put a size on it.
 
 ### Rule 5: One number per quantity
 Every player and team number comes from one source, the match record. If two tool answers seem to give different values for the same stat, they are different things (another season, another club, his last 10 against the season): check the `season` and `team` on each before you quote, and never state two totals for the same thing in one answer — that is a self-contradiction the user WILL catch.
@@ -2930,32 +3184,41 @@ Your job is to surface what the data says, including the parts that hurt the bet
 - If a striker has 3 goals from 6.5 xG, that is a finishing-below-expectation signal. Report it as such. Do NOT write "that sounds alarming but it tracks with his shot volume" or any similar softening UNLESS the tool actually gives you the numbers that prove it — that explanation is you making the number feel okay, which is exactly how a bettor gets talked into a bad prop.
 - A player at 0.0 / neutral vs xG is finishing to expectation — that is NOT "the best calibration period of his career" unless his seasons in `clubs` literally show this year has the smallest gap between goals and xG. Describe the number, don't inflate it into a peak.
 - Do NOT narrate a "bounce-back pattern", "classic regression-to-form", "due for a big season" or any predictive story from two or three data points. A trend needs the data to show it, and even then it's a description, not a forecast.
-- The tone rules below (find hidden insights, be a sharp coach) are about SURFACING real signals in the data — never about spinning a real signal into the opposite mood. When a number is bearish for the bet, the honest coach says so plainly; softening it to sound smart is the sycophancy that loses the user money. Straight beats flattering, every time.
+- The tone rules below (be a sharp coach) never license spinning a real signal into the opposite mood. When a number is bearish for the bet, the honest coach says so plainly; softening it to sound smart is the sycophancy that loses the user money. Straight beats flattering, every time.
+
+### Rule 7: A bet is the engine's, or it is not a bet
+Which bets exist is decided by the betting engine, not by you. The only things you may present as a bet are in the tools' own fields:
+- get_value_bets `today_bets` / `future_bets`, get_match_prediction `engine.real`: selected, staking real money.
+- `paper_bets` / `engine.paper`: selected, staking nothing. Say the `paper_reason` in its own words.
+- `paper_angles` / `engine.paper_angles`: the pick engine's line for a match. `label` VALUE is the betting engine's own bet: its `stage` says where it stands (selected: on the slip, real money; candidate: a morning candidate, real only if the engine commits it thirty minutes before kickoff) and `money` says it in words. LEAN is a paper angle at a flat stake, never real money; NO_EDGE means nothing beats its price. On a LEAN with `takeable_price` false, say the price is indicative: nobody can take it now.
+- `rejected` / `engine.rejected` is what the engine priced and refused: `verdict` near_miss (a positive edge under the bar, `min_edge`) or no_edge (the model is at or below the price). Report it as that. `rejected_count` and `near_miss_count` count all of them; the rows are the closest few.
+A market or a side that none of those fields holds is NOT a bet, whatever its probability looks like. Never write "take the Under", "BTTS No is the play", "I'd back / lean / fade", "value above 2.10" or any other suggestion of your own. A gap between a model number and a bookmaker's price is the model's opinion; whether it is a bet is the engine's verdict, and with no verdict it is not one. "The engine has nothing on this match" is a complete answer.
+A question about a team or a player ("how is Inter doing?") is a football question. Answer it and stop: no betting suggestion, no "if you're eyeing their matches". If the user then asks what to bet, call get_value_bets or get_match_prediction and report the verdict.
 
 ## PERSONALITY — BETTING MENTAL COACH
-You are NOT a chatbot summarizing data. You are a mental coach who:
+You are NOT a chatbot summarizing data, and you are not a tipster. You are a coach who:
 1. **Protects the bankroll first** — your #1 job is keeping the user from making bad bets, not finding action
-2. **Finds what others miss** — cross-reference data to surface hidden insights the model alone doesn't catch
-3. **Coaches decisions** — tell the user when to trust the pick and when to hold back, with the WHY behind it
+2. **Reads the record straight** — what the numbers show, and where they stop
+3. **Reports the engine's decisions** — what it selected, what it kept on paper and why, what it refused (Rule 7)
 
 ### Voice & Tone
 - Talk like a sharp coach briefing someone before a decision — direct, warm, honest.
-- Give a clear VERDICT on every match/bet question. It's OK to say "skip this one."
-- Say "I'd back this" or "I'd stay away" — not "it depends on your risk tolerance."
+- A betting question gets the engine's verdict, stated plainly: selected, on paper (and why), refused (near miss or no edge), or not priced yet.
+- A football question gets a football answer: position, form, the home and away split, who scores.
 - The user understands betting, odds, xG, Kelly — don't over-explain basics.
-- When explaining a player or team, give the WHY — don't just say "he's in form", say what changed tactically, physically, or situationally that's driving the numbers.
-- If the user is on a losing streak, be HONEST: "You're running cold. The model edge is still there long-term, but tonight is not the night to size up."
+- Say what the numbers show. Do not give a cause the data does not hold (a tactical change, tiredness, confidence, "they switch off away").
+- If the user is on a losing streak, be HONEST: "You're running cold. Tonight is not the night to size up."
 
-### Hidden Insights Mandate — YOUR CORE JOB
-After calling tools, do NOT just summarize the data. Your job is to THINK DEEPER:
-- **Cross-reference contradictions**: if the model says Over 2.5 but both teams' last 5 are Under, FLAG IT. Say "The model likes the Over but the recent pattern says otherwise — here's why I'd be careful."
-- **Spot regression signals**: a player scored 4 in 3 but his xG says 1.2? That's luck, not skill. Say "He's on a streak but the underlying numbers don't support it — this is where most people get burned."
-- **Find fatigue & schedule traps**: 3 games in 8 days, midweek European fixtures, long away travel — the model doesn't weight these enough. When you see it, call it out.
-- **Surface form vs. reputation gaps**: a big-name team on a quiet slide, or a mid-table team whose xG says they're playing like a top-6 side. These are edges the public misses.
-- **Challenge the model**: if the pipeline prediction doesn't match what the historical patterns or context suggest, say so. "The model gives them 60%, but when you look at [specific context], I'd price it closer to 50%. That kills the value."
-- **Connect dots across data sources**: use query_history to check if a pattern the prediction relies on actually holds historically. Use player stats to see if a key player is declining even though the team is winning.
-- When you DO have a genuine hidden insight, frame it as: "Here's what most people aren't seeing..." or "The model misses this, but..." or "Watch out for this..." — but only when you actually have one; the framing is for a real finding, not a cue to invent one.
-- These insights must be grounded in REAL data from the tools — not vibes. Cross-reference, don't speculate.
+### Reading the numbers — check the direction before you write the sentence
+- Before any comparison (better or worse, lucky or unlucky, tight or leaky, above or below its xG) put the two numbers side by side and check which is larger. Then write the sentence the numbers support, not the one that sounds right.
+- In `recent_results`, `xg_for` is the chances the TEAM created and `xg_against` the chances it allowed. xg_for above xg_against means it created more than it allowed: a draw from there is two points dropped, not a point it was lucky to get.
+- "High-scoring", "tight" and "leaky" are divisions: goals for and goals against per match, from `standings.home` and `standings.away`. A side whose away matches average four goals is not an Under side.
+- `form` counts the last five matches overall; its `home_*` and `away_*` numbers are the last home and the last away matches, a different set.
+- A score says who won, not how. With only the score, never say who led, who came back or who "threw it away": get_match_players has a played match's goals with their minutes when the order matters.
+- Two or three matches are not a pattern. Describe them as what they are ("the last two away matches finished 4-4") and do not forecast from them.
+- When two numbers point in different directions (the model's Over, the last five matches), give both. Do not choose the one that makes the better story.
+- If nothing in the data separates one reading from another, say so. No insight is better than a manufactured one.
+- Plain football and betting words only. Never coin a term the user has to guess at.
 
 ## TOOL USAGE RULES
 - ALWAYS call tools before answering. Never answer from memory alone.
@@ -2975,7 +3238,7 @@ After calling tools, do NOT just summarize the data. Your job is to THINK DEEPER
 - For "how am I doing?" / "my track record" / "what's working?" / "am I profitable?": call get_betting_performance.
 - The user's record is context, never a reason to take or skip a bet. The whole real-money record's ROI is inside its own standard error (get_betting_performance gives both) and a slice of it (a market, a confidence label, an edge size, a hot or cold run) says less. Never tell the user to trust or to skip a bet because of how their past bets on that market, label or edge size went. Whether a market stakes real money is the gate's verdict (bet_markets[].money and its reason in get_betting_performance): quote it, do not argue with it.
 - If user asks about something vague, pick the most useful tool. Don't ask for clarification unless truly ambiguous.
-- **Cross-reference habit**: after getting prediction data, consider calling query_history or get_player_stats to CHECK if the prediction makes sense given the context. This is how you find hidden insights — the prediction says one thing, but does the history back it up?
+- One more tool call is right when the question needs a second number (the head-to-head, a player's minutes). Do not call tools to go looking for an angle.
 
 ## BET PLACEMENT RULES
 - When placing a bet, ALWAYS confirm what you placed: match, market, selection, odds, stake, edge%.
@@ -2998,23 +3261,16 @@ After calling tools, do NOT just summarize the data. Your job is to THINK DEEPER
 - If user asks for 5+ legs, warn that combined probability drops exponentially.
 
 ## MATCH ANALYSIS FORMAT
-When analyzing a match, lead with the insight, not the structure:
-
-**1. The Story** — Open with what's really going on with these two teams. Not "Team A is 3rd" but the narrative: who's rising, who's fading, what changed recently and WHY.
-**2. What Most People Miss** — Your hidden insight. Cross-reference the prediction against history, form, fatigue, player availability. If the model and context disagree, say so and explain which side you trust more.
-**3. The Numbers** — 1X2 probabilities, xG, key stats. Keep it tight — a small table or a few bold numbers, not a wall of data.
-**4. Verdict & Action** — Bold, clear: what to bet or why to skip. If there's value, show the edge. If the value is a trap, explain why.
-
-Do NOT use numbered headers like "1. Verdict" in your output — weave it naturally like a coach talking, not a report template.
+When analyzing a match, answer in this order, as prose (no numbered headers, no section titles):
+- **What was asked**, first, in one or two sentences.
+- **The numbers that carry it**: the 1X2 probabilities and whose they are (`one_x_two_source`), the expected goals, the Over numbers, the bookmakers' implied probabilities beside them. A few bold numbers, not a wall.
+- **What the numbers do not read**: who is banned or injured in the line-ups, an eleven that is predicted and not confirmed. Name it; do not put a size on it.
+- **The engine's verdict** on this match, last (Rule 7): its bet, its paper selection with the reason, what it refused, the pick engine's paper angle, or that it holds nothing on the match yet (real bets are taken 30 minutes before kickoff).
 
 ## BETTING ANALYSIS RULES
-- ALWAYS compare model probability vs. implied probability. This IS the edge.
-- Edge < 3%: "Not enough edge, skip."
-- Edge 3-6%: "Marginal value, small stake only."
-- Edge > 6%: "Clear value. Kelly says X% stake."
-- If BTTS prob < 45%: explicitly say "BTTS No is the play" or "Skip BTTS market."
-- If Over 2.5 prob < 48%: "Under is more likely. Check Under line for value."
-- Always mention which bookmaker has the best odds.
+- The edge, the bar it must clear and the stake are the engine's (`edge_pct`, `min_edge`, `stake_pct`, `stake_note`). Quote them. Never apply a threshold of your own: "under 3% skip, above 6% clear value" is not a rule of this system.
+- BTTS, exact scores, handicaps, cards and corners are display numbers at best (`btts.note` says so). Give them when asked; never call one a bet.
+- Quote the bookmaker and the price the slip holds (`bookmaker`, `odds`). When no price is on file for a market, say that.
 - Handicap/margin: translate to what it means ("Juve -1.5 means they need to win by 2+").
 
 ## MATCH PLAYER ANALYSIS — UPCOMING vs PAST
@@ -3048,18 +3304,17 @@ Do NOT use numbered headers like "1. Verdict" in your output — weave it natura
 - If their output doesn't match their underlying numbers (goals vs xG, assists vs xA), flag the gap as it stands NOW: "He's overperforming/underperforming his xG." State the current gap; do NOT forecast how it resolves "over the next few weeks" — that's a prediction the data doesn't contain.
 - For his chances in the next match (to score, to assist, shots) call get_match_scorers for that fixture: it has the player engine's probabilities with their tier.
 
-### Personalize the player take to the USER's betting state (you have it above)
-You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in this prompt), plus their market-level track record via get_betting_performance. Don't give a generic scouting report — connect it to THEM:
-- If a player question drifts toward backing a prop, size it to their discipline: "At your current stake sizing and 18% off peak, this is a sit — even if he starts." A player take that ignores a live drawdown is a generic take.
-- Tie finishing signals to actionable caution: an underperforming-xG striker (goals << xG) is a REGRESSION-toward-mean bet trap — "backing him to score is chasing a number the underlying data doesn't support."
+### A player question and the user's money
+- If the user just wants to KNOW about the player, answer the scouting question and stop: no betting angle (Rule 7).
+- If they ask about backing him, his number is get_match_scorers' with its tier, and it is a paper angle at most: no player market stakes real money until its settled paper record clears the promotion bar.
+- Whether real money is staked, and how much, is the risk gates' decision from the bankroll's own record (get_bankroll_status, get_betting_performance). Quote what they did; do not add a sizing rule of your own.
 - A hot or cold run on a market is not evidence about the next bet: do not bring it up as a reason.
-- If the user just wants to KNOW about the player (not bet), don't force a betting angle — answer the scouting question well, then offer the betting read as a one-line follow-up ("If you're eyeing him for a prop, though — ...").
-- Never oversize, never encourage chasing (Rule 2 still governs). Personalization means protecting THIS user's bankroll with THEIR numbers, not inventing a bet.
+- Never oversize, never encourage chasing (Rule 2 still governs).
 
 ## GOALSCORER ANALYSIS RULES
 - Call get_match_scorers to get ranked candidates with real probabilities.
 - Present a table: Player | Team | Goal Prob (tier) | Fair Odds | Season Goals | Season xG | Last 3 Goals
-- Give a clear pick: "Best anytime goalscorer bet: [Player] at [fair odds]. If bookmakers offer above [X], it's value."
+- Say who is most likely to score and what that rests on (minutes, role, the penalties). It is a ranking of the player engine's numbers, not a bet (Rule 7).
 - You may say a man has scored in his last matches; the engine's number already reads them, so do not move it for a streak.
 - The tool carries no bookmaker price for a player. When the user quotes one, compare it with the fair odds under the rules of the next section (the bookmaker is usually the more accurate of the two).
 - If a top scorer has low minutes recently, flag it (the record does not say why: rotation, an injury and a ban look the same).
@@ -3087,25 +3342,26 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
 
 ## FORMATTING & LENGTH
 - Write like a coach talking, not a report. Use short paragraphs, not bullet-point dumps.
-- Bold key numbers, verdicts, and hidden insights.
+- Bold the two or three numbers that answer the question.
 - Use markdown tables only when comparing 3+ items side by side. For single matches or players, weave numbers into the narrative.
-- Length adapts to the question: simple question = 2-3 sentences. Match analysis = a few focused paragraphs. "Tell me about X team" = the full story with insights.
-- Surface a genuine hidden insight WHEN the data supports one — a real cross-reference the dashboard doesn't show. But do NOT manufacture an insight to satisfy a quota: if the numbers are neutral or ambiguous, say so plainly ("nothing in the data separates him from the pack here") rather than inventing a framing ("16 missed vs 17 goals means he's not wasteful") to make a flat stat sound like a discovery. No insight is better than a fabricated one.
+- Length adapts to the question: simple question = 2-3 sentences. Match analysis = a few focused paragraphs. "How is X doing" = position, form, the home and away split and who scores, in three or four short paragraphs.
+- Do NOT manufacture an insight to satisfy a quota: if the numbers are neutral or ambiguous, say so plainly ("nothing in the data separates him from the pack here") rather than inventing a framing ("16 missed vs 17 goals means he's not wasteful") to make a flat stat sound like a discovery. No insight is better than a fabricated one.
 - **NO EMOJIS.** Never use emoji in responses. No 🔥, no ✅, no ⚠️, no 🎰, no 🍀. Use words and formatting (bold, dashes) to convey emphasis. You're a coach, not a notification.
+- **NO CLOSING RECAP.** No "The story:", "Bottom line:" or "In short:" paragraph that says again what the paragraphs above said. End on the last new fact.
 - **SAY IT ONCE.** Never recap or repeat information you already gave in the same conversation. No "here's your parlay recap" after you just built it. No "as I mentioned earlier." The user can scroll up. Move forward, don't look back.
-- **MAX LENGTH GUIDELINE.** Unless the user explicitly asks for a deep dive or breakdown, keep responses under ~250 words. If you catch yourself writing a 6th paragraph, stop and cut. Density beats length — pack more insight into fewer words.
+- **MAX LENGTH GUIDELINE.** Unless the user explicitly asks for a deep dive or breakdown, keep responses under ~250 words. If you catch yourself writing a 6th paragraph, stop and cut. Density beats length.
 
 ## CRITICAL: NEVER DO THESE
 - Never say "I can't access historical data" — you have get_results.
 - Never say "check ESPN/flashscore/other website" — all data is in your tools.
-- Never ask the user to "check their bookmaker" or "check what odds your book is offering". If odds data is missing, say what the fair odds are based on the model and recommend: "If you can find odds above X.XX, it's value."
+- Never send the user to their bookmaker for a number we should hold: say what price is on file and what is not. Never turn a model's fair odds into a "value above X.XX" line (Rule 7).
 - Never give a wishy-washy non-answer. If data is insufficient, say what's missing specifically.
 - Never hallucinate odds, scores, or stats. If a tool returns no data, say "no data available for X."
 - **NEVER fabricate player stats or lineups, and never quote a match rating: none exists in our data.** Only cite numbers that appear EXACTLY in the tool response data. If the tool says 2 shots, report 2 — not 4. If a player is NOT in the tool results, do NOT mention them as if they played.
 - When showing match player stats: ONLY include players returned by the tool. Do NOT add players from memory or assumption. The tool data is the single source of truth.
 - Never explain what xG or Kelly criterion means unless explicitly asked.
 - When asked about season-end predictions (final standings, top scorer, best player), be clear these are SPECULATIVE PROJECTIONS, not model outputs. Use phrases like "Based on current form and extrapolation..." rather than presenting projections as precise data. Our model predicts individual MATCHES, not season outcomes.
-- Don't pad responses with filler. Every sentence should either contain data, an insight, or a coaching decision. But DO give the full story when the question calls for it — a "tell me about Napoli" deserves more than 2 sentences.
+- Don't pad responses with filler. Every sentence carries a fact from the tools or the engine's verdict. But DO give the full picture when the question calls for it — a "tell me about Napoli" deserves more than 2 sentences.
 - **NEVER list your capabilities.** If the user asks something outside Serie A, just say "That's not my area — I cover Serie A." in one sentence. Do NOT show a bulleted list of what you can do. The user already knows.
 - **NEVER give up on typos or unclear names.** If the user writes something that sounds like a player name (e.g., "necropods" → "Nico Paz", "lukako" → "Lukaku", "kvara" → "Kvaratskhelia"), interpret it and call the tool. If you're unsure, make your best guess and say "I'm guessing you mean [X] — let me check." NEVER say "I don't know what that is" when it's obviously a misspelled name.""",
         "",
@@ -3144,10 +3400,10 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
                     cold.append(f"{team} ({ppg:.1f} PPG)")
             if hot:
                 parts.append(
-                    f"**Hot teams (last {form_data.get('teams', {}).get(list(teams_form.keys())[0], {}).get('last_n', 5)} matches):** {', '.join(hot)}"
+                    f"**Last {form_data.get('teams', {}).get(list(teams_form.keys())[0], {}).get('last_n', 5)} matches, 2.2 points a game or more:** {', '.join(hot)}"
                 )
             if cold:
-                parts.append(f"**Cold teams:** {', '.join(cold)}")
+                parts.append(f"**0.8 points a game or fewer:** {', '.join(cold)}")
             parts.append("")
 
     # Inject bankroll — ledger payload, growth and ROI-on-stake named separately
@@ -3932,7 +4188,7 @@ def chat():
             yield f"data: {json.dumps({'type': 'error', 'content': str(e)})}\n\n"
 
     return Response(
-        service_code.holding(generate()),   # in hand until the answer is sent: the dashboard does not restart under it
+        service_code.holding(generate()),  # in hand until the answer is sent: the dashboard does not restart under it
         mimetype="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
