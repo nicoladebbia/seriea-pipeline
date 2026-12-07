@@ -70,13 +70,16 @@ def test_the_snapshot_is_dated_by_the_file_not_by_the_download(fixtures_file):
 
 
 def test_with_no_api_answer_the_slate_is_priced_from_the_fixtures_file_at_its_own_age(fixtures_file, no_api):
+    # the clock of this call, not of the module's import: NOW is taken when pytest
+    # collects, and a busy run reaches this test more than a minute later
+    asked = datetime.now(UTC)
     matches = OF.fetch_and_save_odds(league="serie_a")
     assert list(matches) == ["Udinese vs Lazio"]
 
     saved = json.loads((no_api / "upcoming" / "odds_full.json").read_text())
     assert saved["source"] == FD.SOURCE
     assert datetime.fromisoformat(saved["priced_at"]) == FILE_DATE
-    assert datetime.fromisoformat(saved["fetched_at"]) - NOW < timedelta(minutes=1)
+    assert asked <= datetime.fromisoformat(saved["fetched_at"]) <= datetime.now(UTC)
 
     row = saved["matches"]["Udinese vs Lazio"]
     assert row["source"] == FD.SOURCE and row["priced_at"] == saved["priced_at"], "the engine reads a merge of rows"
