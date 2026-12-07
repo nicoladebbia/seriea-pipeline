@@ -265,6 +265,7 @@ from web import today as _today  # noqa: E402
 from web.advisor import advisor_bp
 
 app.register_blueprint(advisor_bp)
+app.register_blueprint(__import__("web.system_page", fromlist=["bp"]).bp)  # /api/system/overview
 
 # What a page and the advisor both say about the match record (the advisor
 # cannot import this module, so the builders live in one both can).
