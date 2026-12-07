@@ -876,3 +876,15 @@
     }
   };
 })();
+
+/* =====================================================================
+ * League (wave 2, docs/redesign/architecture.md "League")
+ * The club and player pages live under /league now: every link the shared
+ * components draw (⌘K results included) opens them.
+ * ===================================================================== */
+(function () {
+  "use strict";
+  N.url.club = (name) => `/league/${encodeURIComponent(name)}`;
+  N.url.player = (team, name) =>
+    `/league/${encodeURIComponent(team)}/${encodeURIComponent(name)}`;
+})();
