@@ -266,6 +266,10 @@ function verdictText(d) {
     ? ` The prices on file are <span data-age="${N.esc(prices.priced_at)}"></span> old (${N.esc(prices.source || 'unknown source')}), so none of them <b>can be taken</b>.`
     : ' There are no prices on file.';
   const pause = m.risk && m.risk.allow_betting === false ? ` Real stakes are off: ${N.esc(m.risk.reason || 'the risk gates are closed')}.` : '';
+  // a journal that cannot be read is not "nothing staked": what is on the table is not known
+  if (d.open_bets === null) {
+    return {head: 'The bet journal could not be read.', body: `What is staked is not known, so nothing here can say it is zero.${pause}`};
+  }
   if (open.count) {
     const head = `${eur(open.total_stake)} on ${open.count === 1 ? 'one bet' : `${open.count} bets`}.`;
     const first = (open.bets || [])[0] || {};
@@ -316,6 +320,7 @@ function ticket(b, i, kind) {
 }
 
 function tableBlock(d) {
+  if (d.open_bets === null) return `<div class="m-empty" role="listitem"><b>The bet journal could not be read.</b><span>What is on the table is not known; the reason is above.</span></div>`;
   const open = d.open_bets || {}, bets = open.bets || [], cands = open.candidates || [];
   const rows = bets.map((b, i) => ticket(b, i, 'bet')).concat(cands.map((c, i) => ticket(c, i, 'candidate')));
   if (rows.length) return rows.join('');

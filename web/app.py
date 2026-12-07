@@ -253,7 +253,7 @@ from web.advisor import advisor_bp
 
 app.register_blueprint(advisor_bp)
 app.register_blueprint(__import__("web.system_page", fromlist=["bp"]).bp)  # /api/system/overview
-from web.fanta_page import fanta_bp  # noqa: E402
+from web.fanta_page import clean_news_links, fanta_bp  # noqa: E402
 
 app.register_blueprint(fanta_bp)
 app.register_blueprint(__import__("web.match_page", fromlist=["match_page_bp"]).match_page_bp)  # /match/<slug>
@@ -668,21 +668,29 @@ def _get_standings(league: str) -> dict:
     return payload
 
 
-_LEDGER_METRICS_CACHE: dict = {"at": 0.0, "payload": None}
+# One slot per ``include_alerts``: the alert-free numbers a page reads and the
+# numbers with the risk gates' alerts are different payloads, and a slot of one
+# must never answer for the other.
+_LEDGER_METRICS_CACHE: dict = {}
 
 
-def _get_ledger_metrics(max_age_sec: float = 15.0):
+def _get_ledger_metrics(max_age_sec: float = 15.0, include_alerts: bool = False):
     """The one money/performance computation: scripts.betting.ledger.get_metrics().
 
     Cached briefly so one page load (several API calls) computes once.
     Returns None only if the ledger has never been readable in this process.
+
+    ``include_alerts`` is False for every page: the alerts re-take the risk
+    gates (``read_gates``), which REWRITES data/betting/risk_state.json, and a
+    GET (the System page polls every minute) must write nothing. The verdict a
+    page shows is the file the engine last wrote (``today.read_gate_file``).
     """
     now = _time.time()
-    cache = _LEDGER_METRICS_CACHE
+    cache = _LEDGER_METRICS_CACHE.setdefault(bool(include_alerts), {"at": 0.0, "payload": None})
     if cache["payload"] is not None and now - cache["at"] < max_age_sec:
         return cache["payload"]
     try:
-        payload = betting_ledger.get_metrics()
+        payload = betting_ledger.get_metrics(include_alerts=include_alerts)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         log.error(f"ledger.get_metrics() failed: {e}")
         return cache["payload"]
@@ -1122,6 +1130,10 @@ def api_today():
         history_problem = None
     except (OSError, ValueError) as e:
         history, history_problem = [], f"the bet journal could not be read ({type(e).__name__})"
+    # null, with the reason, for a journal that cannot be read: the page says so
+    # instead of counting no bets
+    _open, _open_problem = _today.read_open_bets(_open_bets_payload)
+    _open_summary = _today.open_bets_summary(_open) if _open is not None else None
     return jsonify(
         {
             "generated_at": now.isoformat(),
@@ -1129,7 +1141,8 @@ def api_today():
             "fixtures": fixtures,
             "next_kickoff": _today.next_kickoff(fixtures, now),
             "money_state": money,
-            "open_bets": _today.open_bets_summary(_open_bets_payload()),
+            "open_bets": _open_summary,
+            "open_bets_problem": _open_problem,
             "paper_angles": _today.paper_angles(_load_json(UPCOMING_DIR / "picks.json", default={}), _match_slug, now),
             "last_settled": _today.last_settled(history),
             "last_settled_problem": history_problem,
@@ -1587,12 +1600,12 @@ def api_fantacalcio_news():
         try:
             from scripts.fantacalcio.news import fetch_news, roster_for_news
 
-            return jsonify(fetch_news(roster_for_news()))
+            return jsonify(clean_news_links(fetch_news(roster_for_news())))
         except Exception as e:
             app.logger.warning("fantacalcio news refresh failed: %s", e)
     try:
         with open(path, encoding="utf-8") as fh:
-            return jsonify(json.load(fh))
+            return jsonify(clean_news_links(json.load(fh)))
     except (OSError, ValueError):
         return jsonify({"items": [], "error": "unavailable"})
 
@@ -5309,12 +5322,13 @@ def api_refresh_snapshot_status():
 # ---------------------------------------------------------------------------
 
 _extra_markets_running = False
+_extra_markets_result: dict = {}  # how the last sweep ended; {} before the first
 
 
 @app.route("/api/refresh/extra-markets", methods=["POST"])
 def api_refresh_extra_markets():
     """Trigger per-event extra markets fetch (btts, dnb, double chance, etc.)."""
-    global _extra_markets_running
+    global _extra_markets_running, _extra_markets_result
     if _extra_markets_running:
         return jsonify({"ok": False, "message": "Extra markets already running"})
     from scripts.data.odds_fetcher import MONTHLY_LIMIT, PER_EVENT_MARKETS, REGIONS, is_lean
@@ -5334,7 +5348,7 @@ def api_refresh_extra_markets():
         )
 
     def _run():
-        global _extra_markets_running
+        global _extra_markets_running, _extra_markets_result
         _extra_markets_running = True
         try:
             from scripts.data.odds_fetcher import (
@@ -5348,14 +5362,28 @@ def api_refresh_extra_markets():
                 processed = process_extra_markets(raw)
                 save_extra_markets(processed)
                 log.info(f"Extra markets complete: {len(processed)} matches")
+                _extra_markets_result = {"ok": True, "matches": len(processed)}
+            else:
+                _extra_markets_result = {"ok": False, "error": "the fetch returned no per-match prices"}
         except Exception as e:
             log.error(f"Extra markets failed: {e}")
+            _extra_markets_result = {"ok": False, "error": str(e)}
         finally:
             _extra_markets_running = False
 
+    # set before the thread starts (a second click must not start a second sweep)
     _extra_markets_running = True
+    _extra_markets_result = {}
     threading.Thread(target=_run, daemon=True).start()
     return jsonify({"ok": True, "message": "Extra markets fetch started"})
+
+
+@app.route("/api/refresh/extra-markets/status")
+def api_refresh_extra_markets_status():
+    """Whether the extra-markets sweep is running and how the last one ended.
+    The System page followed /api/refresh/status (the full pipeline's flag) for
+    this job, so it reported "done" the moment the sweep started."""
+    return jsonify({"running": _extra_markets_running, "result": _extra_markets_result})
 
 
 # ---------------------------------------------------------------------------
@@ -6301,11 +6329,16 @@ def _open_bet_row(b: dict, bankroll: float, now: datetime) -> dict:
     }
 
 
-def _open_bets_payload() -> dict:
+def _open_bets_payload(strict: bool = False) -> dict:
     """Every pending entry in the REAL journal (engine slip + promoted
     mirrors; paper picks live in picks_journal and are not money) with the
     reason each exists, plus the slip's selected bets not yet journaled
-    (candidates that commit at T-30)."""
+    (candidates that commit at T-30).
+
+    ``strict``: raise ``bet_journal.JournalUnreadable`` for a journal that
+    cannot be parsed instead of answering "no bets". A page that SAYS what is
+    staked asks strictly (``today.read_open_bets``): a damaged journal read as
+    empty told Today "Nothing staked" over real open bets."""
     from scripts.betting.bet_journal import get_pending_bets
 
     info: dict = {}
@@ -6328,7 +6361,7 @@ def _open_bets_payload() -> dict:
                 kickoffs.setdefault(mk, row["commence_time"])
     pending = [
         dict(b, match_kickoff_at=b.get("match_kickoff_at") or kickoffs.get(b.get("match") or ""))
-        for b in get_pending_bets(include_superseded=False)
+        for b in get_pending_bets(include_superseded=False, strict=strict)
     ]
     rows = sorted(
         (_open_bet_row(b, bankroll, now) for b in pending),
@@ -8127,11 +8160,17 @@ def api_notifications_test():
 
 @app.route("/api/notifications/status")
 def api_notifications_status():
-    """Return configuration status for each notification channel."""
+    """Return configuration status for each notification channel.
+
+    Configuration only, so the page may poll it: ``?check=1`` (the person's
+    "Check Telegram" button, or the test card they sent) also asks Telegram's
+    ``getMe``, which is another site and is never part of a poll.
+    """
     try:
         from scripts.pipeline.notify import notify_status
 
-        return jsonify({"ok": True, "channels": notify_status()})
+        check = flask_request.args.get("check") == "1"
+        return jsonify({"ok": True, "channels": notify_status(check_connection=check)})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
@@ -8147,6 +8186,37 @@ def api_notifications_preferences_get():
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
+_NOTIFICATION_CHANNELS = ("macos", "telegram")
+
+
+def _notification_preferences_error(data: dict) -> str:
+    """Why a preferences update is refused ("" when it is fine): a category that
+    is not one of ``notify.VALID_CATEGORIES``, a channel that is not one of the
+    two, or a shape that is not {category: {channel: on/off}}."""
+    from scripts.pipeline.notify import VALID_CATEGORIES
+
+    cats = data.get("categories")
+    if cats is not None:
+        if not isinstance(cats, dict):
+            return "categories must be an object"
+        for cat, ch_map in cats.items():
+            if cat not in VALID_CATEGORIES:
+                return f"unknown notification category {str(cat)[:40]!r}"
+            if not isinstance(ch_map, dict):
+                return f"the settings of {cat!r} must be an object"
+            for ch, v in ch_map.items():
+                if ch not in _NOTIFICATION_CHANNELS or not isinstance(v, bool):
+                    return f"{cat!r}: {str(ch)[:40]!r} is not a channel with an on/off value"
+    chans = data.get("channels")
+    if chans is not None:
+        if not isinstance(chans, dict):
+            return "channels must be an object"
+        for ch, v in chans.items():
+            if ch not in _NOTIFICATION_CHANNELS or not isinstance(v, bool):
+                return f"{str(ch)[:40]!r} is not a channel with an on/off value"
+    return ""
+
+
 @app.route("/api/notifications/preferences", methods=["POST"])
 def api_notifications_preferences_set():
     """Update notification preferences."""
@@ -8154,16 +8224,19 @@ def api_notifications_preferences_set():
         from scripts.pipeline.notify import load_preferences, save_preferences
 
         data = flask_request.get_json(silent=True) or {}
+        # The kinds a card can have are the code's (VALID_CATEGORIES), the channels are
+        # two: a name outside them is refused, never written into the file the page
+        # then draws a row from.
+        wrong = _notification_preferences_error(data)
+        if wrong:
+            return jsonify({"ok": False, "error": wrong}), 400
         # Merge incoming data with existing preferences
         prefs = load_preferences()
         if "channels" in data:
-            prefs["channels"].update(data["channels"])
+            prefs["channels"].update({ch: bool(v) for ch, v in data["channels"].items()})
         if "categories" in data:
             for cat, ch_map in data["categories"].items():
-                if cat in prefs["categories"]:
-                    prefs["categories"][cat].update(ch_map)
-                else:
-                    prefs["categories"][cat] = ch_map
+                prefs["categories"].setdefault(cat, {}).update({ch: bool(v) for ch, v in ch_map.items()})
         if "quiet_hours" in data:
             prefs.setdefault("quiet_hours", {}).update(data["quiet_hours"])
         if "mute_all" in data:

@@ -262,7 +262,7 @@ def test_the_money_endpoint_composes_the_readers_and_writes_nothing(tmp_path, mo
         "_dashboard_payload",
         lambda: {"matches": [], "odds_source": "football-data.co.uk", "odds_fetched_at": "2026-12-04T14:39:27+00:00"},
     )
-    monkeypatch.setattr(W, "_open_bets_payload", lambda: {"count": 0, "bets": [], "candidates": []})
+    monkeypatch.setattr(W, "_open_bets_payload", lambda strict=False: {"count": 0, "bets": [], "candidates": []})
     monkeypatch.setattr(W, "_status_verdict", lambda: {"level": "ok", "headline": "All checks pass", "issues": []})
     monkeypatch.setattr(W, "api_track_record", lambda: W.jsonify({"markets": [{"market": "1X2", "n": 7}]}))
     (tmp_path / "risk_state.json").write_text(json.dumps(GATES_CUT))
@@ -280,6 +280,27 @@ def test_the_money_endpoint_composes_the_readers_and_writes_nothing(tmp_path, mo
     assert d["stake_level"]["applied"] is None and d["stake_level"]["would_be"] == 0.25
     assert d["record"]["roi_pct"] is None and d["curve"] == [] and d["history"] == []
     assert {r["label"] for r in d["money_state"]["lines"]} == {"Over 1.5"}
+
+
+def test_a_journal_that_cannot_be_read_is_not_an_empty_table(tmp_path, monkeypatch, ledger_in_tmp):
+    """Money said "Nothing on the table" for a damaged journal (the plain reader
+    answers "no bets"). open_bets is null and the problem is named."""
+    from scripts.betting import bet_journal
+
+    path = ledger_in_tmp / "bet_journal.json"
+    path.write_text('{"metadata": {"initial_bankroll": 1000.0}, "bets": {"a": {"status": "pen')
+    monkeypatch.setattr(bet_journal, "JOURNAL_PATH", path)
+    _promotion_state(tmp_path, monkeypatch, {"ou_over_1_5": _incumbent("O/U 1.5", False)})
+    monkeypatch.setattr(W, "_dashboard_payload", lambda: {"matches": []})
+    monkeypatch.setattr(W, "_status_verdict", lambda: {"level": "ok", "headline": "All checks pass", "issues": []})
+    monkeypatch.setattr(W, "api_track_record", lambda: W.jsonify({"markets": []}))
+    (tmp_path / "risk_state.json").write_text(json.dumps(GATES_CUT))
+    monkeypatch.setattr(W, "BETTING_DIR", tmp_path)
+    with W.app.test_client() as client:
+        d = client.get("/api/money").get_json()
+    assert d["open_bets"] is None
+    assert d["problems"]["open_bets"].startswith("the bet journal could not be read")
+    assert d["record"]["roi_pct"] is None, "the rest of the page is still built"
 
 
 @pytest.mark.parametrize("route", ["/money"])

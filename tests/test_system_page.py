@@ -129,3 +129,184 @@ def test_a_risk_gate_that_could_not_be_read_is_named_not_dropped(monkeypatch):
 def test_the_instants_are_utc():
     out = SP.local_stamp_to_utc("2026-12-07 09:00", UTC)
     assert out == "2026-12-07T09:00:00+00:00"
+
+
+def test_a_get_of_the_system_routes_writes_nothing_and_re_takes_no_gate(tmp_path, monkeypatch, ledger_in_tmp):
+    """The page polls /api/system every minute. Its bankroll block is the ledger's
+    metrics, and with the alerts those re-take the risk gates (read_gates), which
+    REWRITE data/betting/risk_state.json: the file the page then reads as "the
+    engine's verdict" had been stamped by a GET."""
+    import json
+    import os
+
+    from scripts.betting import risk_controls
+
+    def no_retake(*a, **k):
+        raise AssertionError("a GET of the System page re-took the risk gates (which rewrites risk_state.json)")
+
+    monkeypatch.setattr(risk_controls, "read_gates", no_retake)
+    monkeypatch.setattr(risk_controls, "check_risk_gates", no_retake)
+    monkeypatch.setattr(risk_controls, "_save_risk_state", no_retake)
+    renamed: list[str] = []
+    real_replace, real_rename = os.replace, os.rename
+    monkeypatch.setattr(os, "replace", lambda a, b, *x, **k: renamed.append(str(b)) or real_replace(a, b, *x, **k))
+    monkeypatch.setattr(os, "rename", lambda a, b, *x, **k: renamed.append(str(b)) or real_rename(a, b, *x, **k))
+
+    gate_file = tmp_path / "risk_state.json"
+    gate_file.write_text(json.dumps({"allow_betting": True, "reduce_stakes": True, "stake_multiplier": 0.5}))
+    monkeypatch.setattr(W, "BETTING_DIR", tmp_path)
+    (ledger_in_tmp / "bet_journal.json").write_text(json.dumps({"metadata": {"initial_bankroll": 1000.0}, "bets": {}}))
+
+    def tree():
+        return {str(f): (f.stat().st_mtime_ns, f.stat().st_size) for f in tmp_path.rglob("*") if f.is_file()}
+
+    before = tree()
+    with W.app.test_client() as client:
+        system = client.get("/api/system")
+        overview = client.get("/api/system/overview")
+    assert system.status_code == 200 and overview.status_code == 200
+    assert system.get_json()["risk_gate"]["stake_multiplier"] == 0.5, "the gate is the file the engine wrote"
+    assert tree() == before, "a GET changed, added or removed a file"
+    assert renamed == [], f"a GET moved a file into place: {renamed}"
+
+
+def test_the_ledger_metrics_a_page_reads_are_kept_apart_from_the_ones_with_alerts(monkeypatch):
+    seen = []
+
+    def fake(journal=None, now=None, include_alerts=True):
+        seen.append(include_alerts)
+        return {"alerts": ["risk"] if include_alerts else []}
+
+    monkeypatch.setattr(W.betting_ledger, "get_metrics", fake)
+    W._LEDGER_METRICS_CACHE.clear()
+    try:
+        assert W._get_ledger_metrics() == {"alerts": []}
+        assert W._get_ledger_metrics(include_alerts=True) == {"alerts": ["risk"]}
+        assert W._get_ledger_metrics() == {"alerts": []}
+        assert seen == [False, True], "each payload is computed once and never answers for the other"
+    finally:
+        W._LEDGER_METRICS_CACHE.clear()
+
+
+# ---------------------------------------------------------------------------
+# the notification controls
+# ---------------------------------------------------------------------------
+
+
+def test_the_status_the_page_polls_asks_telegram_nothing(monkeypatch, tmp_path):
+    """/api/notifications/status is polled every minute and used to call
+    Telegram's getMe each time: another site opened by a poll. It reads the
+    configuration; ?check=1 (the person's button) is what asks."""
+    from scripts.pipeline import notify as N
+
+    calls: list[str] = []
+
+    class _Reply:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b'{"ok": true, "result": {"username": "serieai_bot"}}'
+
+    def urlopen(req, timeout=None):
+        calls.append(req.full_url.rsplit("/", 1)[-1])
+        return _Reply()
+
+    monkeypatch.setattr(N, "_telegram_configured", lambda: True)
+    monkeypatch.setattr(N, "_load_env_key", lambda name: "123:abc")
+    monkeypatch.setattr(N, "_HISTORY_PATH", tmp_path / "history.jsonl")
+    monkeypatch.setattr(N.urllib.request, "urlopen", urlopen)
+    with W.app.test_client() as client:
+        polled = client.get("/api/notifications/status").get_json()
+        assert calls == [], "a poll opened another site"
+        tg = polled["channels"]["telegram"]
+        assert tg["configured"] is True and tg["connection"] == "not_checked" and "bot_username" not in tg
+        checked = client.get("/api/notifications/status?check=1").get_json()
+    assert calls == ["getMe"]
+    assert checked["channels"]["telegram"]["connection"] == "ok"
+    assert checked["channels"]["telegram"]["bot_username"] == "serieai_bot"
+
+
+def test_a_preferences_update_names_only_the_kinds_and_channels_there_are(monkeypatch, tmp_path):
+    from scripts.pipeline import notify as N
+
+    path = tmp_path / "prefs.json"
+    monkeypatch.setattr(N, "_PREFS_PATH", path)
+    hostile = "x');alert(document.cookie);('"
+    with W.app.test_client() as client:
+        for body in (
+            {"categories": {hostile: {"macos": True}}},
+            {"categories": {"live": {"fax": True}}},
+            {"categories": {"live": {"macos": "yes"}}},
+            {"categories": {"live": "all"}},
+            {"categories": ["live"]},
+            {"channels": {"carrier-pigeon": True}},
+        ):
+            refused = client.post("/api/notifications/preferences", json=body)
+            assert refused.status_code == 400 and refused.get_json()["ok"] is False, body
+        assert not path.exists(), "a refused update writes nothing"
+        done = client.post("/api/notifications/preferences", json={"categories": {"live": {"telegram": False}}})
+        assert done.status_code == 200 and done.get_json()["ok"] is True
+        saved = client.get("/api/notifications/preferences").get_json()["preferences"]
+    assert saved["categories"]["live"] == {"macos": True, "telegram": False}
+    assert set(saved["categories"]) == set(N.VALID_CATEGORIES)
+
+
+# ---------------------------------------------------------------------------
+# the extra-markets job has a status of its own
+# ---------------------------------------------------------------------------
+
+
+class _InlineThread:
+    def __init__(self, target=None, **kwargs):
+        self._target = target
+
+    def start(self):
+        self._target()
+
+
+def _extra_markets_world(monkeypatch, *, raw, boom=None):
+    from types import SimpleNamespace
+
+    from scripts.data import odds_fetcher
+
+    def fetch(use_cache=False):
+        if boom:
+            raise RuntimeError(boom)
+        return raw
+
+    monkeypatch.setattr(odds_fetcher, "is_lean", lambda: False)
+    monkeypatch.setattr(odds_fetcher, "fetch_extra_markets_per_event", fetch)
+    monkeypatch.setattr(odds_fetcher, "process_extra_markets", lambda r: {k: {} for k in r})
+    monkeypatch.setattr(odds_fetcher, "save_extra_markets", lambda p: None)
+    monkeypatch.setattr(W, "threading", SimpleNamespace(Thread=_InlineThread))
+    monkeypatch.setattr(W, "_extra_markets_running", False)
+    monkeypatch.setattr(W, "_extra_markets_result", {})
+
+
+def test_the_extra_markets_status_is_the_sweeps_own_flag_and_result(monkeypatch):
+    _extra_markets_world(monkeypatch, raw={"a": 1, "b": 2})
+    with W.app.test_client() as client:
+        assert client.get("/api/refresh/extra-markets/status").get_json() == {"running": False, "result": {}}
+        assert client.post("/api/refresh/extra-markets").get_json()["ok"] is True
+        assert client.get("/api/refresh/extra-markets/status").get_json() == {
+            "running": False,
+            "result": {"ok": True, "matches": 2},
+        }
+        monkeypatch.setattr(W, "_extra_markets_running", True)
+        assert client.get("/api/refresh/extra-markets/status").get_json()["running"] is True
+
+
+def test_an_extra_markets_sweep_that_fails_or_returns_nothing_says_so(monkeypatch):
+    _extra_markets_world(monkeypatch, raw={})
+    with W.app.test_client() as client:
+        client.post("/api/refresh/extra-markets")
+        empty = client.get("/api/refresh/extra-markets/status").get_json()
+        assert empty["running"] is False and empty["result"]["ok"] is False and empty["result"]["error"]
+        _extra_markets_world(monkeypatch, raw=None, boom="quota exhausted")
+        client.post("/api/refresh/extra-markets")
+        broke = client.get("/api/refresh/extra-markets/status").get_json()
+    assert broke["result"] == {"ok": False, "error": "quota exhausted"}

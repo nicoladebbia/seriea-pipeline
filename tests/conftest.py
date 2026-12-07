@@ -586,7 +586,7 @@ def ledger_in_tmp(tmp_path, monkeypatch):
         # (/api/betting said 1000.0 beside the live journal's balance).
         web = sys.modules.get("web.app")
         if web is not None:
-            web._LEDGER_METRICS_CACHE.update(at=0.0, payload=None)
+            web._LEDGER_METRICS_CACHE.clear()
 
     _forget_cached_metrics()
     yield tmp_path

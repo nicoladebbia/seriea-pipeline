@@ -157,6 +157,15 @@ Integrity rules carried over (each has a test; a page reads the payload, never a
 - **Live, not a screenshot:** every age and countdown is re-derived on a tick (`N.live`: render every 30s from the
   cached payload, re-fetch every 60s while visible and on focus); a re-sort is held while the cursor is in the table.
 - **One reader per datum:** pages call the engine's functions in-process, open no other site, and a GET writes nothing.
+  Metrics a page reads are `include_alerts=False` (`_get_ledger_metrics`, own cache slot: the alerts re-take the gates and
+  rewrite `risk_state.json`); the gate shown is the file's (`today.read_gate_file`). A poll asks no other site either:
+  `/api/notifications/status` is configuration only, Telegram's `getMe` only with `?check=1` (the "Check Telegram" button).
+- **A journal that cannot be read is not "nothing staked":** Today and Money read open bets strictly
+  (`today.read_open_bets`: `open_bets` null + a problem string) and say "the bet journal could not be read".
+- **Text that is not ours is data:** the advisor's markdown (`markdown()` in `notturna.js`: raw HTML shown as text, a
+  link only for http(s) / mailto / relative via `N.safeUrl`, an image never loads) and a feed's headline link
+  (`N.webUrl` client side, `fanta_page.web_link` server side: http(s) only). A name from a file or the server goes into
+  a `data-` attribute and is read by one listener, never into an inline handler string.
 - Tests: `test_today_payload.py`, `test_money_page.py`, `test_match_page.py`, `test_dashboard_ou_signal.py` (verdict
   tiers, gating), `test_page_scripts_parse.py` (every inline script parses and renders in node).
 

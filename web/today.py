@@ -329,6 +329,23 @@ def last_settled(history: list[dict]) -> list[dict]:
     return out
 
 
+def read_open_bets(reader) -> tuple[dict | None, str]:
+    """(payload, problem): the real journal's open bets read STRICTLY.
+
+    ``reader(strict=True)`` raises ``JournalUnreadable`` for a journal that is on
+    disk and cannot be parsed; that is (None, why), never an empty list. The
+    plain reader answers "no bets" for a damaged file, which put "Nothing
+    staked" on the page over bets that were open."""
+    from scripts.betting.bet_journal import JournalUnreadable
+
+    try:
+        return reader(strict=True), ""
+    except JournalUnreadable as e:
+        said = str(e)
+        detail = said[said.find("(") + 1 : said.rfind(")")] if "(" in said and ")" in said else said
+        return None, f"the bet journal could not be read ({detail})"
+
+
 def open_bets_summary(payload: dict) -> dict:
     bets = payload.get("bets") or []
     return {

@@ -347,7 +347,7 @@ def test_the_today_endpoint_composes_the_readers_and_writes_nothing(monkeypatch,
         },
     )
     monkeypatch.setattr(W, "_match_clock_payload", lambda: {"matches": {}})
-    monkeypatch.setattr(W, "_open_bets_payload", lambda: {"count": 0, "bets": [], "candidates": []})
+    monkeypatch.setattr(W, "_open_bets_payload", lambda strict=False: {"count": 0, "bets": [], "candidates": []})
     monkeypatch.setattr(W, "_status_verdict", lambda: {"level": "ok", "headline": "All checks pass", "issues": []})
     gate_file = tmp_path / "risk_state.json"
     gate_file.write_text(json.dumps({"allow_betting": True, "reduce_stakes": True, "stake_multiplier": 0.5}))
@@ -363,6 +363,45 @@ def test_the_today_endpoint_composes_the_readers_and_writes_nothing(monkeypatch,
     assert "probabilities" not in json.dumps(d) and "predicted_outcome" not in json.dumps(d)
     for a in d["paper_angles"]:
         assert "1x2" not in (a["bet_type"] or "").lower()
+
+
+def _today_over_a_journal(monkeypatch, tmp_path, journal_text):
+    from scripts.betting import bet_journal
+
+    path = tmp_path / "bet_journal.json"
+    path.write_text(journal_text)
+    monkeypatch.setattr(bet_journal, "JOURNAL_PATH", path)
+    monkeypatch.setattr(crests, "art", lambda club: {"crest": None, "color": None})
+    monkeypatch.setattr(W, "_dashboard_payload", lambda: {"matches": [_row("Venezia", "Sassuolo")]})
+    monkeypatch.setattr(W, "_match_clock_payload", lambda: {"matches": {}})
+    monkeypatch.setattr(W, "_status_verdict", lambda: {"level": "ok", "headline": "All checks pass", "issues": []})
+    monkeypatch.setattr(W, "BETTING_DIR", tmp_path)
+    (tmp_path / "risk_state.json").write_text(json.dumps({"allow_betting": True}))
+    with W.app.test_client() as client:
+        return client.get("/api/today").get_json()
+
+
+def test_a_journal_that_cannot_be_read_is_not_nothing_staked(monkeypatch, tmp_path):
+    """The plain reader answers "no bets" for a damaged journal, so Today said
+    "Nothing staked" over bets that were open. The page is told open_bets is
+    null, with the reason, and says so."""
+    d = _today_over_a_journal(monkeypatch, tmp_path, '{"metadata": {}, "bets": {"2026-12-07_a": {"status": "pend')
+    assert d["open_bets"] is None
+    assert d["open_bets_problem"].startswith("the bet journal could not be read")
+    assert "bet_journal.json" in d["open_bets_problem"]
+
+
+def test_a_journal_that_can_be_read_gives_the_count_and_no_problem(monkeypatch, tmp_path):
+    bet = {
+        "bet_id": "2026-12-07_a", "status": "pending", "match": "Venezia vs Sassuolo", "date": "2026-12-07",
+        "market": "O/U 2.5", "selection": "Over 2.5", "odds": 1.9, "stake": 10.0, "league": "serie_a",
+        "pipeline_status": "current",
+    }
+    d = _today_over_a_journal(monkeypatch, tmp_path, json.dumps({"metadata": {}, "bets": {bet["bet_id"]: bet}}))
+    assert d["open_bets_problem"] == ""
+    assert d["open_bets"]["count"] == 1 and d["open_bets"]["bets"][0]["selection"] == "Over 2.5"
+    empty = _today_over_a_journal(monkeypatch, tmp_path, json.dumps({"metadata": {}, "bets": {}}))
+    assert empty["open_bets"]["count"] == 0 and empty["open_bets_problem"] == ""
 
 
 def test_today_is_the_front_page_and_the_old_dashboard_is_gone():

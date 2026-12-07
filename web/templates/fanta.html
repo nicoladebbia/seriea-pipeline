@@ -600,7 +600,7 @@ function renderAlerts(now) {
   for (const [why, ps] of byWhy) rows.push({ k: "soft", html: `${ps.length === 1 ? `<b>${N.esc(ps[0].nome)}</b> (${N.esc(ps[0].team || "")}) is` : `<b>${ps.length} players</b> are`} not available${ps.length > 1 ? `: ${ps.map((p) => `${N.esc(p.nome)} (${N.esc(p.team || "")})`).join(", ")}` : ""}<small>${why ? `The advisor: ${N.esc(why)}` : ""}</small>` });
   const risks = art.risks || {};
   for (const r of risks.items || []) {
-    rows.push({ k: "hard", html: `<b>${N.esc(r.player)}</b>: ${N.esc(r.category)}<small>${r.link ? `<a href="${N.esc(r.link)}" target="_blank" rel="noopener">${N.esc(r.title)}</a>` : N.esc(r.title)}${r.source ? `, ${N.esc(r.source)}` : ""}${r.published ? `, <span data-age="${N.esc(r.published)}">${N.time.age(Date.parse(r.published), now)}</span> ago` : ""}</small>` });
+    rows.push({ k: "hard", html: `<b>${N.esc(r.player)}</b>: ${N.esc(r.category)}<small>${N.webUrl(r.link) ? `<a href="${N.esc(N.webUrl(r.link))}" target="_blank" rel="noopener noreferrer">${N.esc(r.title)}</a>` : N.esc(r.title)}${r.source ? `, ${N.esc(r.source)}` : ""}${r.published ? `, <span data-age="${N.esc(r.published)}">${N.time.age(Date.parse(r.published), now)}</span> ago` : ""}</small>` });
   }
   if (!S.data.adv && !S.data.art) { N.patch(el, `<div class="n-skel" style="height:140px;margin-top:16px"></div>`); return; }
   let note = "";
@@ -618,7 +618,8 @@ function renderNews(now) {
   if (!items.length) { N.patch(el, emptyBox("No headlines on your players.", " The tracker job reads the feeds twice a day and keeps 14 days.")); return; }
   const one = (it) => {
     const when = it.published || it.seen_at;
-    return `<li class="f-nw"><a href="${N.esc(it.link)}" target="_blank" rel="noopener">${N.esc(it.title)}</a>
+    const url = N.webUrl(it.link);  // a feed's link is its own text: https? only, else the title alone
+    return `<li class="f-nw">${url ? `<a href="${N.esc(url)}" target="_blank" rel="noopener noreferrer">${N.esc(it.title)}</a>` : `<span style="font-weight:600">${N.esc(it.title)}</span>`}
       <div class="meta">${N.esc(it.source || "")}${when ? `, <span data-age="${N.esc(when)}">${N.time.age(Date.parse(when), now)}</span> ago` : ""}${(it.players || []).length ? `. <b>${it.players.map(N.esc).join(", ")}</b>` : ""}</div></li>`;
   };
   const head = items.slice(0, 4), rest = items.slice(4);

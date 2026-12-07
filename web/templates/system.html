@@ -332,6 +332,7 @@ select.s-input { appearance: none; -webkit-appearance: none; padding-right: 36px
       <p class="s-say" id="s-notif-say">Reading the channels…</p>
       <dl class="s-chan" id="s-chan"></dl>
       <div class="s-btns">
+        <button type="button" class="n-btn" id="s-check">Check Telegram</button>
         <button type="button" class="n-btn" id="s-test" onclick="sendTestNotification(this)">Send a test card</button>
         <button type="button" class="n-btn" id="s-digest" onclick="sendDigestNow(this)">Send the digest now</button>
       </div>
@@ -561,12 +562,14 @@ const ACTIONS = [
       return { running: !!s.running, steps: mem.seen, note: s.total ? `step ${s.step || 0} of ${s.total}, the run's own estimate` : '',
         ok: !s.error, msg: s.error ? `Failed: ${s.error}` : 'The pipeline run finished.' };
     } },
-  { key: 'extra', title: 'Extra markets', cost: 'extra_markets', url: '/api/refresh/extra-markets', status: '/api/refresh/status',
+  { key: 'extra', title: 'Extra markets', cost: 'extra_markets', url: '/api/refresh/extra-markets', status: '/api/refresh/extra-markets/status',
     what: 'Both teams to score, draw no bet, alternate lines, for every upcoming match.',
-    read: (s, mem) => {
-      mem.seen = mem.seen || [];
-      if (s.message && mem.seen[mem.seen.length - 1] !== s.message) mem.seen.push(s.message);
-      return { running: !!s.running, steps: mem.seen, ok: !s.error, msg: s.error ? `Failed: ${s.error}` : 'Every extra market fetched.' };
+    // its own job's flag and result: /api/refresh/status is the full pipeline's, which is not running
+    read: (s) => {
+      const ok = !!(s.result && s.result.ok);
+      return { running: !!s.running, steps: ['Fetching each match\u2019s extra markets'], ok,
+        msg: s.running ? '' : ok ? `Done: the extra markets of ${s.result.matches} matches are kept.`
+          : `Failed: ${(s.result && s.result.error) || 'no reason given'}` };
     } },
   { key: 'record', title: 'Match record', cost: null, url: '/api/match-record/refresh', status: '/api/match-record/status',
     what: 'Ask ESPN for the matches that are new and parse them into the record. Free.',
@@ -975,16 +978,35 @@ const NOTIF_CATEGORY_DESCRIPTIONS = {
   alert: 'Stale data, drawdown, critical errors',
 };
 
-async function loadNotifications() {
+// What the last "Check Telegram" found. The page's own minute poll reads the configuration
+// only (/api/notifications/status) and never asks Telegram anything: this page opens no other site
+// by itself. A check is the person's button, or the test card they sent.
+let TG_CHECK = null;
+
+async function loadNotifications(check) {
+  const asked = check === true;
   const [st, pr, stats, hist] = await Promise.all([
-    getJSON('/api/notifications/status').catch((e) => ({ ok: false, error: e.message })),
+    getJSON('/api/notifications/status' + (asked ? '?check=1' : '')).catch((e) => ({ ok: false, error: e.message })),
     getJSON('/api/notifications/preferences').catch((e) => ({ ok: false, error: e.message })),
     getJSON('/api/notifications/stats').catch(() => ({ ok: false })),
     getJSON('/api/notifications/history?limit=20').catch(() => ({ ok: false })),
   ]);
+  if (asked && st && st.ok) TG_CHECK = { ...((st.channels || {}).telegram || {}), at: new Date().toISOString() };
   renderChannels(st, pr);
   renderPrefs(pr);
   renderNotifHistory(hist, stats);
+}
+
+function telegramCheckLine() {
+  if (!TG_CHECK) return 'Connection not checked. Press Check Telegram to ask it.';
+  const said = { ok: 'Connection ok', error: 'Telegram answered but refused the token', unreachable: 'Telegram could not be reached' }[TG_CHECK.connection] || 'Connection not checked';
+  return `${N.esc(said)}, checked <span data-ago="${N.esc(TG_CHECK.at)}"></span>`;
+}
+
+async function checkTelegram(btn) {
+  btn.disabled = true;
+  try { await loadNotifications(true); } finally { btn.disabled = false; }
+  tickAgo();
 }
 
 function renderChannels(st, pr) {
@@ -998,7 +1020,7 @@ function renderChannels(st, pr) {
   const mac = ch.macos || {};
   const row = (name, c, extra) => `<div><dt>${name}</dt><dd>${N.esc(c.configured ? (c.detail || 'Set up') : (c.detail || 'Not set up'))}${extra}</dd></div>`;
   N.patch(N.$('#s-chan'),
-    row('Telegram', tg, `${tg.bot_username ? ` <small>@${N.esc(tg.bot_username)}</small>` : ''}${tg.last_send ? `<br><small>Last card <span data-ago="${N.esc(tg.last_send)}"></span>, ${N.esc(whenIt(tg.last_send))}</small>` : ''}`) +
+    row('Telegram', tg, `${TG_CHECK && TG_CHECK.bot_username ? ` <small>@${N.esc(TG_CHECK.bot_username)}</small>` : ''}${tg.configured ? `<br><small>${telegramCheckLine()}</small>` : ''}${tg.last_send ? `<br><small>Last card <span data-ago="${N.esc(tg.last_send)}"></span>, ${N.esc(whenIt(tg.last_send))}</small>` : ''}`) +
     row('This Mac', mac, ''));
 }
 
@@ -1018,8 +1040,8 @@ function renderPrefs(pr) {
   const body = N.$('#s-cats');
   if (body.contains(active)) return;
   N.patch(body, Object.entries(cats).map(([cat, chs]) => `<tr><td>${N.esc(cat.replace(/^./, (c) => c.toUpperCase()))}<small>${N.esc(NOTIF_CATEGORY_DESCRIPTIONS[cat] || '')}</small></td>
-    <td><input type="checkbox" role="switch" class="s-switch" aria-label="${N.esc(cat)} on this Mac"${chs.macos ? ' checked' : ''} onchange="updateNotifPref('${N.esc(cat)}','macos',this.checked)"></td>
-    <td><input type="checkbox" role="switch" class="s-switch" aria-label="${N.esc(cat)} on Telegram"${chs.telegram ? ' checked' : ''} onchange="updateNotifPref('${N.esc(cat)}','telegram',this.checked)"></td></tr>`).join(''));
+    <td><input type="checkbox" role="switch" class="s-switch" data-cat="${N.esc(cat)}" data-channel="macos" aria-label="${N.esc(cat)} on this Mac"${chs.macos ? ' checked' : ''}></td>
+    <td><input type="checkbox" role="switch" class="s-switch" data-cat="${N.esc(cat)}" data-channel="telegram" aria-label="${N.esc(cat)} on Telegram"${chs.telegram ? ' checked' : ''}></td></tr>`).join(''));
 }
 
 function setNotifSaved(text, error) {
@@ -1104,7 +1126,7 @@ async function sendTestNotification(btn) {
   h.finish(verdict.label === 'Sent!' ? 'Every channel took the card.' : verdict.label === 'Partly sent' ? 'Some channels did not take the card.' : 'No channel took the card.', verdict.color === 'green',
     !data || !data.ok ? 'fail' : verdict.color === 'green' ? 'ok' : 'part');
   h.body.querySelector('.s-wait-note').insertAdjacentHTML('afterend', list);
-  setTimeout(loadNotifications, 1000);
+  setTimeout(() => loadNotifications(true), 1000);  // the card just went to Telegram: asking it is no extra visit
 }
 
 async function sendDigestNow(btn) {
@@ -1165,7 +1187,7 @@ function renderLogTabs() {
   N.patch(box, _logFiles.map((l) => {
     const m = l.last_entry && l.last_entry.match(/(\d{2}:\d{2})/);
     const hint = l.size === 0 ? 'empty' : (m ? m[1] : l.size_human);
-    return `<button type="button" class="n-chip" aria-pressed="${l.key === _currentLog}"${l.size === 0 ? ' data-empty' : ''} title="${N.esc(l.desc || '')}" onclick="switchLog('${N.esc(l.key)}')">${N.esc(l.label)} <small>${N.esc(hint)}</small></button>`;
+    return `<button type="button" class="n-chip" aria-pressed="${l.key === _currentLog}"${l.size === 0 ? ' data-empty' : ''} title="${N.esc(l.desc || '')}" data-log="${N.esc(l.key)}">${N.esc(l.label)} <small>${N.esc(hint)}</small></button>`;
   }).join(''));
   box.scrollLeft = keep;
 }
@@ -1291,9 +1313,20 @@ function systemError(e, had) {
 const page = N.live({ url: '/api/system/overview', render: renderSystem, onError: systemError });
 setInterval(tickAgo, 1000);
 loadNotifications();
-setInterval(() => { if (document.visibilityState === 'visible') loadNotifications(); }, 60000);
+setInterval(() => { if (document.visibilityState === 'visible') loadNotifications(false); }, 60000);
 
 for (const c of N.$$('.s-fold .chev')) c.innerHTML = N.icon('right');
+// Names that come from a file or the server (a notification kind, a log key) travel in
+// data- attributes and are read back here: put in a handler string they are code.
+N.$('#s-cats').addEventListener('change', (e) => {
+  const box = e.target.closest('input[data-cat]');
+  if (box) updateNotifPref(box.dataset.cat, box.dataset.channel, box.checked);
+});
+N.$('#s-logtabs').addEventListener('click', (e) => {
+  const tab = e.target.closest('button[data-log]');
+  if (tab) switchLog(tab.dataset.log);
+});
+N.$('#s-check').addEventListener('click', (e) => checkTelegram(e.currentTarget));
 N.$('#f-data').addEventListener('toggle', function () { if (this.open) loadDataFiles(); });
 N.$('#f-logs').addEventListener('toggle', function () {
   if (this.open) { loadLogList(); _logTimer = setInterval(loadLogContent, 15000); }

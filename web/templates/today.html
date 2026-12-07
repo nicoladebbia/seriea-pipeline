@@ -189,6 +189,10 @@ function moneySentence(d) {
     ? ` The only prices on file are <span data-age="${N.esc(prices.priced_at)}"></span> old (${N.esc(prices.source || 'unknown source')}, ${N.esc(N.time.day(Date.parse(prices.priced_at)))}), so none of them <b>can be taken</b>.`
     : ' There are no prices on file yet.';
   const pause = m.risk && m.risk.allow_betting === false ? ` Betting is paused: ${N.esc(m.risk.reason || 'the risk gates are closed')}.` : '';
+  // a journal that cannot be read is not "nothing staked": what is on the table is not known
+  if (d.open_bets === null) {
+    return {head: 'The bet journal could not be read.', body: `What is staked is not known. ${N.esc(d.open_bets_problem || '')}.${pause}`};
+  }
   if (open.count) {
     const first = (open.bets || [])[0] || {};
     const ko = N.time.ms(first.kickoff_at);

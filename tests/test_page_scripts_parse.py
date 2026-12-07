@@ -273,7 +273,7 @@ def _journal_of(tmp_path, monkeypatch, bets: list[dict]):
     path = tmp_path / "bet_journal.json"
     path.write_text(json.dumps({"metadata": {"initial_bankroll": 1000.0}, "bets": rows}))
     monkeypatch.setattr(ledger, "JOURNAL_PATH", path)
-    monkeypatch.setitem(app_module._LEDGER_METRICS_CACHE, "payload", None)
+    monkeypatch.setattr(app_module, "_LEDGER_METRICS_CACHE", {})  # restored at teardown: no tmp journal left in it
     return path
 
 
@@ -647,3 +647,205 @@ def test_the_test_notification_button_says_sent_only_when_every_channel_took_the
     assert partly["lines"][1] == "Telegram: " + N._TEST_OUTCOMES["not_configured"]
     assert muted["label"] == "Not sent" and muted["color"] == "red"
     assert failed == {"label": "Failed", "color": "red", "lines": ["boom"]}
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
+def test_today_and_money_say_the_journal_could_not_be_read_instead_of_nothing_staked(tmp_path):
+    """open_bets is null (with its reason) when the bet journal cannot be read:
+    neither page may then say "Nothing staked", "No real-money bet today", "No
+    real money is on" or "Nothing on the table", which are statements about a
+    journal that was read."""
+    with W.app.test_client() as client:
+        today_html = client.get("/").get_data(as_text=True)
+        money_html = client.get("/money").get_data(as_text=True)
+    today_js = "\n".join(b["body"] for b in _inline_scripts(today_html))
+    money_js = "\n".join(b["body"] for b in _inline_scripts(money_html))
+    gates_open = {"any_real": True, "lines": [{"label": "Over 2.5", "money": "real"}], "prices": {}, "risk": None}
+    payload = {"money_state": gates_open, "open_bets": None, "open_bets_problem": "the bet journal could not be read (x)",
+               "problems": {"open_bets": "the bet journal could not be read (x)"}, "next_kickoff": None}
+    program = "\n".join([
+        "const N = { esc: (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;') };",
+        "const eur = (v) => String(v);",
+        _function_source(today_js, "moneySentence"),
+        _function_source(money_js, "verdictText"),
+        _function_source(money_js, "tableBlock"),
+        f"const d = {json.dumps(payload)};",
+        "const open_payload = {...d, open_bets: {count: 0, bets: [], candidates: []}};",
+        "process.stdout.write(JSON.stringify({today: moneySentence(d), money: verdictText(d), table: tableBlock(d),"
+        " todayOk: moneySentence(open_payload).head}));",
+    ])
+    path = tmp_path / "journal_unreadable.js"
+    path.write_text(program)
+    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    out = json.loads(run.stdout)
+    for said in (out["today"]["head"], out["money"]["head"]):
+        assert said == "The bet journal could not be read."
+    assert "What is staked is not known" in out["today"]["body"] + out["money"]["body"]
+    assert "Nothing on the table" not in out["table"] and "could not be read" in out["table"]
+    assert out["todayOk"] == "Nothing staked yet.", "a journal that WAS read and holds no bet still says so"
+
+
+def _notturna_markdown_program(root, answers: list[str]) -> str:
+    """The shared script's own safeUrl() and markdown(), run in node over the
+    real marked bundle the shell loads."""
+    script = (root / "static" / "js" / "notturna.js").read_text()
+    return "\n".join([
+        f"const marked = require({json.dumps(str(root / 'static' / 'js' / 'marked.min.js'))});",
+        "const window = { marked };",
+        "const N = { esc: (s) => String(s ?? '').replace(/[&<>\"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'})[c]) };",
+        _function_source(script, "safeUrl"),
+        _function_source(script, "markdown"),
+        f"process.stdout.write(JSON.stringify({json.dumps(answers)}.map(markdown)));",
+    ])
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
+def test_an_advisor_answer_cannot_carry_a_script_or_a_link_that_runs_one(tmp_path):
+    """The answer is the model's text, set as HTML in the Sheet. A markdown link
+    to javascript: (or data:, vbscript:, "java\\tscript:") ran code on a click, a
+    raw tag was passed through, and an image would open another site on its own."""
+    from pathlib import Path
+
+    root = Path(W.__file__).parent
+    answers = [
+        "[click](javascript:alert(1))",
+        "[click](JaVaScRiPt:alert(1))",
+        "[click](java\tscript:alert(1))",
+        "[click](  javascript:alert(1))",
+        "[click](data:text/html;base64,PHNjcmlwdD4=)",
+        "[click](vbscript:msgbox(1))",
+        "<javascript:alert(1)>",
+        "[ref][1]\n\n[1]: javascript:alert(2)",
+        "[x](//evil.example/a)",
+        "<script>alert(1)</script> and <img src=x onerror=alert(1)>",
+        "![tracker](https://evil.example/pixel.png?q=secret)",
+        '[t](https://ok.example/a "ti\\"tle")',
+        "[m](mailto:a@b.example) [r](/match/venezia-vs-sassuolo) [h](#top) [p](page?x=1)",
+        "```\n<b>kept as text</b>\n```",
+        "plain **bold** line one\nline two",
+    ]
+    path = tmp_path / "advisor_markdown.js"
+    path.write_text(_notturna_markdown_program(root, answers))
+    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    out = json.loads(run.stdout)
+    for i in range(0, 8):
+        assert "href" not in out[i] and "javascript" not in out[i].split("<")[0], (answers[i], out[i])
+        assert "<a " not in out[i], (answers[i], out[i])
+    assert "click" in out[0], "the text of a refused link is still shown"
+    assert "<a " not in out[8], "a protocol-relative address is another site"
+    assert "<script" not in out[9] and "<img" not in out[9] and "&lt;script&gt;" in out[9]
+    assert "<img" not in out[10] and 'href="https://evil.example/pixel.png?q=secret"' in out[10]
+    assert 'href="https://ok.example/a"' in out[11] and 'rel="noopener noreferrer"' in out[11]
+    assert 'href="mailto:a@b.example"' in out[12] and 'href="/match/venezia-vs-sassuolo"' in out[12]
+    assert 'href="#top"' in out[12] and 'href="page?x=1"' in out[12]
+    assert "&lt;b&gt;kept as text&lt;/b&gt;" in out[13]
+    assert "<strong>bold</strong>" in out[14] and "<br>" in out[14]
+
+
+def _system_script() -> str:
+    with W.app.test_client() as client:
+        html = client.get("/system").get_data(as_text=True)
+    return "\n".join(b["body"] for b in _inline_scripts(html))
+
+
+_ESC = ("N.esc = (s) => String(s ?? '').replace(/[&<>\"']/g, "
+        "(c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'})[c]);")
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
+def test_a_name_from_the_server_never_becomes_code_in_a_handler_attribute(tmp_path):
+    """A notification kind and a log key were put inside onchange="f('...')" /
+    onclick="f('...')" through N.esc: the browser decodes &#39; back to ' before
+    the handler runs, so a name with a quote was code. They travel in data-
+    attributes now and one listener on the container reads them."""
+    script = _system_script()
+    hostile = "x');alert(document.cookie);('"
+    program = "\n".join([
+        "const N = {}; " + _ESC,
+        "let painted = [];",
+        "N.patch = (el, html) => painted.push(html);",
+        "const els = {};",
+        "N.$ = (sel) => (els[sel] = els[sel] || {contains: () => false, disabled: false, checked: false, value: '', scrollLeft: 0});",
+        "const document = {activeElement: null};",
+        "const NOTIF_CATEGORY_DESCRIPTIONS = {};",
+        "function setNotifSaved() {}",
+        "let _currentLog = 'pipeline';",
+        f"const _logFiles = [{{key: {json.dumps(hostile)}, label: 'L', size: 5, size_human: '5 B', desc: 'd', last_entry: null}}];",
+        _function_source(script, "renderPrefs"),
+        _function_source(script, "renderLogTabs"),
+        f"renderPrefs({{ok: true, preferences: {{categories: {{{json.dumps(hostile)}: {{macos: true, telegram: false}}}}}}}});",
+        "renderLogTabs();",
+        "process.stdout.write(JSON.stringify(painted));",
+    ])
+    path = tmp_path / "handlers.js"
+    path.write_text(program)
+    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    cats, logs = json.loads(run.stdout)
+    for html in (cats, logs):
+        # N.esc turned the quote into &#39;, so no raw "');" is left to close a handler string
+        assert "onchange=" not in html and "onclick=" not in html and "');alert" not in html
+    assert 'data-cat="x&#39;);alert(document.cookie);(&#39;" data-channel="macos"' in cats
+    assert 'data-cat="x&#39;);alert(document.cookie);(&#39;" data-channel="telegram"' in cats
+    assert 'data-log="x&#39;);alert(document.cookie);(&#39;"' in logs
+    # the listeners that read them are on the containers that stay
+    assert re.search(r"N\.\$\('#s-cats'\)\.addEventListener\('change'.*?dataset\.cat, box\.dataset\.channel, box\.checked", script, re.S)
+    assert re.search(r"N\.\$\('#s-logtabs'\)\.addEventListener\('click'.*?switchLog\(tab\.dataset\.log\)", script, re.S)
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
+def test_the_minute_poll_never_asks_telegram_and_a_check_is_a_button(tmp_path):
+    script = _system_script()
+    program = "\n".join([
+        "const urls = [];",
+        "const getJSON = async (u) => { urls.push(u); return {ok: true, channels: {telegram: {configured: true, connection: 'ok', bot_username: 'b'}}}; };",
+        "function renderChannels() {} function renderPrefs() {} function renderNotifHistory() {}",
+        "async " + _function_source(script, "loadNotifications"),
+        "let TG_CHECK = null;",
+        "(async () => {",
+        "  await loadNotifications(); await loadNotifications(false); await loadNotifications(true);",
+        "  process.stdout.write(JSON.stringify(urls.filter((u) => u.includes('/status'))));",
+        "})();",
+    ])
+    path = tmp_path / "poll.js"
+    path.write_text(program)
+    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    assert json.loads(run.stdout) == [
+        "/api/notifications/status", "/api/notifications/status", "/api/notifications/status?check=1"]
+    # what repeats on a timer says no (false), and the card the person sent may ask
+    assert "setInterval(() => { if (document.visibilityState === 'visible') loadNotifications(false); }, 60000);" in script
+    assert "setTimeout(() => loadNotifications(true), 1000)" in _function_source(script, "sendTestNotification")
+    assert "id=\"s-check\"" in W.app.test_client().get("/system").get_data(as_text=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
+def test_the_extra_markets_action_follows_its_own_job_and_reports_its_result(tmp_path):
+    """It followed /api/refresh/status, the full pipeline's flag: not running, so
+    the sheet said "Every extra market fetched." the moment the sweep started."""
+    script = _system_script()
+    block = re.search(r"^const ACTIONS = \[.*?^\];", script, re.S | re.M).group(0)
+    program = "\n".join([
+        "const N = {has: (x) => x !== null && x !== undefined && x !== ''};",
+        block,
+        "const a = ACTIONS.find((x) => x.key === 'extra');",
+        "const out = {status: a.status, url: a.url,",
+        "  running: a.read({running: true, result: {}}, {}),",
+        "  done: a.read({running: false, result: {ok: true, matches: 12}}, {}),",
+        "  failed: a.read({running: false, result: {ok: false, error: 'quota exhausted'}}, {}),",
+        "  none: a.read({running: false, result: {}}, {})};",
+        "process.stdout.write(JSON.stringify(out));",
+    ])
+    path = tmp_path / "extra.js"
+    path.write_text(program)
+    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    out = json.loads(run.stdout)
+    assert out["status"] == "/api/refresh/extra-markets/status" and out["url"] == "/api/refresh/extra-markets"
+    assert out["running"]["running"] is True and out["running"]["msg"] == ""
+    assert out["done"]["running"] is False and out["done"]["ok"] is True and "12 matches" in out["done"]["msg"]
+    assert out["failed"]["ok"] is False and out["failed"]["msg"] == "Failed: quota exhausted"
+    assert out["none"]["ok"] is False and out["none"]["msg"].startswith("Failed:")
+    assert "/api/refresh/extra-markets/status" in {r.rule for r in W.app.url_map.iter_rules()}

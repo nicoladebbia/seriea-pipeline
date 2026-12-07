@@ -96,6 +96,8 @@ The Sheet is the only overlay. Never use `alert`, `confirm` or `prompt`. It is a
 - `N.command()` opens ⌘K (also bound to ⌘K / Ctrl-K). It searches matches (`/api/today`), clubs (`/api/teams/overview`) and players (`/api/players`). All three load on the first open only. A query that is not a name can go to the advisor.
 - `N.ask(question)` streams `/api/chat` into a Sheet. It handles the `text`, `tool_use`, `data_note`, `error` and `done` events. Lines are buffered across chunks, and the session id is kept in `sessionStorage`. A 4xx or 5xx error body (no key, budget) is shown in the Sheet. This replaced the floating chat bubble, which is deleted with the old pages.
 
+- `N.safeUrl(href)` returns the address when it is http(s), mailto or relative, else null; `N.webUrl(href)` only for `https?://`. Use them for any link built from text we did not write (the advisor's answer, an RSS item). Never put such a value in an inline handler string: use a `data-` attribute and one listener.
+
 ## Tokens
 
 The tokens are in `:root` of `notturna.css`. Change a value there, never in a page.

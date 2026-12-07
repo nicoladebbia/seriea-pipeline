@@ -333,6 +333,12 @@ def api_money():
     if problem:
         problems["model_record"] = f"the model record could not be built ({problem})"
 
+    # null, with the reason, for a journal that cannot be read: what is on the
+    # table is then not known, which is not "nothing"
+    open_bets, problem = today.read_open_bets(W._open_bets_payload)
+    if problem:
+        problems["open_bets"] = problem
+
     return jsonify(
         {
             "generated_at": now.isoformat(),
@@ -340,7 +346,7 @@ def api_money():
             "money_state": money,
             "stake_level": stake_level(verdicts, incumbents, gates),
             "next_kickoff": today.next_kickoff(fixtures, now),
-            "open_bets": W._open_bets_payload(),
+            "open_bets": open_bets,
             "bankroll": bank,
             "curve": curve(history, bank.get("initial")),
             "record": record_view(metrics),

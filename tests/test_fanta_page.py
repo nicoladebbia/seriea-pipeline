@@ -236,3 +236,108 @@ process.stdout.write(JSON.stringify({{
     assert out["during"]["live"] == 15 and out["during"]["n"] == 1
     assert out["during"]["settable"] == 60.0 and out["during"]["mean"] == 60.0
     assert out["after"]["live"] is None and out["after"]["n"] == 2 and out["after"]["settable"] == 80.0
+
+
+# ---------------------------------------------------------------------------
+# a headline's link is a feed's text: an http(s) address or no link at all
+# ---------------------------------------------------------------------------
+
+BAD_LINKS = [
+    "javascript:alert(1)",
+    "JaVaScRiPt:alert(1)",
+    "  javascript:alert(1)",
+    "data:text/html,<script>1</script>",
+    "vbscript:x",
+    "/relative/path",
+    "//evil.example/x",
+    "https:///no-host",
+    "https://a.example/ b",
+    "",
+    None,
+    42,
+]
+
+
+def test_a_headline_link_reaches_the_page_only_as_an_http_address():
+    assert F.web_link("https://www.gazzetta.it/a?b=1#c") == "https://www.gazzetta.it/a?b=1#c"
+    assert F.web_link("  http://x/1  ") == "http://x/1"
+    for bad in BAD_LINKS:
+        assert F.web_link(bad) is None, bad
+    payload = {"items": [{"title": "t", "link": "javascript:alert(1)"}, {"title": "u", "link": "https://x/1"}, "odd"]}
+    out = F.clean_news_links(payload)
+    assert [i["link"] for i in out["items"][:2]] == [None, "https://x/1"] and out["items"][2] == "odd"
+    assert payload["items"][0]["link"] == "javascript:alert(1)", "the cache payload is copied, not changed"
+    assert F.clean_news_links({"error": "unavailable"}) == {"error": "unavailable"}
+
+
+def test_the_risk_list_and_the_news_route_drop_a_link_that_is_not_http(tmp_path, monkeypatch):
+    fanta = tmp_path / "fantacalcio"
+    fanta.mkdir()
+    news = {
+        "generated_at": "2026-12-07T10:00:00+00:00",
+        "items": [
+            {
+                "title": "Simeone, lesione al flessore: salta il Milan",
+                "desc": "",
+                "players": ["Simeone"],
+                "link": "javascript:alert(document.cookie)",
+                "source": "Tuttosport",
+            },
+            {"title": "Altro", "players": ["Adams A."], "link": "https://x/ok", "source": "Tuttosport"},
+        ],
+    }
+    (fanta / "news.json").write_text(json.dumps(news))
+    monkeypatch.setattr(F, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(W, "DATA_DIR", tmp_path)
+    monkeypatch.setattr("web.crests.art", lambda n: {"crest": None, "color": None})
+    with W.app.test_client() as client:
+        risks = client.get("/api/fanta/art").get_json()["risks"]["items"]
+        feed = client.get("/api/fantacalcio/news").get_json()["items"]
+    assert risks and all(r["link"] is None for r in risks)
+    assert [i["link"] for i in feed] == [None, "https://x/ok"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_page_makes_a_link_of_a_headline_only_for_an_http_address(tmp_path):
+    """renderNews and renderAlerts run in node on a feed that carries a
+    javascript: link: the title is shown, no <a href> is made of it."""
+    from pathlib import Path
+
+    with W.app.test_client() as client:
+        html = client.get("/fanta").get_data(as_text=True)
+    script = "\n".join(block["body"] for block in _inline_scripts(html))
+    shared = (Path(W.__file__).parent / "static" / "js" / "notturna.js").read_text()
+    items = [{"title": f"T{i}", "link": link, "source": "Gazzetta"} for i, link in enumerate(BAD_LINKS[:6])]
+    items.append({"title": "Good", "link": "https://www.gazzetta.it/a?b=1&c=2", "source": "Gazzetta"})
+    risks = [{"player": "Simeone", "category": "infortunio", "title": "Risk", "link": "javascript:alert(1)"},
+             {"player": "Adams", "category": "ban", "title": "Ok", "link": "https://x/ok"}]
+    program = "\n".join([
+        "const N = {};",
+        "N.esc = (s) => String(s ?? '').replace(/[&<>\"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'})[c]);",
+        _function_source(shared, "webUrl"),
+        "N.webUrl = webUrl;",
+        "N.has = (x) => x !== null && x !== undefined && x !== '';",
+        "N.time = {age: () => '1h'};",
+        f"const S = {{data: {{news: {{items: {json.dumps(items)}}}, adv: {{xi: [], unavailable: []}}, "
+        f"art: {{risks: {{items: {json.dumps(risks)}}}}}}}, err: {{}}}};",
+        "let painted = [];",
+        "N.patch = (el, html) => painted.push(html);",
+        "N.$ = () => ({querySelector: () => null});",
+        "N.icon = () => '';",
+        "function pctOf() { return null; }",
+        "function ppSource() { return ''; }",
+        _function_source(script, "emptyBox"),
+        "function feedBox() { return ''; }",
+        _function_source(script, "renderAlerts"),
+        _function_source(script, "renderNews"),
+        "renderNews(Date.now()); renderAlerts(Date.now());",
+        "process.stdout.write(JSON.stringify(painted));",
+    ])
+    (tmp_path / "news.js").write_text(program)
+    run = subprocess.run([NODE, str(tmp_path / "news.js")], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1500]
+    news, alerts = json.loads(run.stdout)
+    assert news.count("<a ") == 1 and 'href="https://www.gazzetta.it/a?b=1&amp;c=2"' in news
+    assert "T0" in news and "T5" in news, "a headline with no usable link is still listed"
+    assert alerts.count("<a ") == 1 and 'href="https://x/ok"' in alerts and "Risk" in alerts
+    assert "javascript:" not in news + alerts

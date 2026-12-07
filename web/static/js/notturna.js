@@ -722,11 +722,56 @@
     }
     return id;
   }
+  // The address a link may carry: http(s), mailto and relative ones. Anything else
+  // (javascript:, data:, vbscript:, file:) is null, so the text is shown and no link
+  // is made. Whitespace and control characters are dropped before the scheme is read:
+  // a browser ignores them inside one ("java\tscript:"). Text the model wrote is
+  // data, never a place the page may be sent to run code.
+  function safeUrl(href) {
+    const h = String(href ?? "").trim();
+    // eslint-disable-next-line no-control-regex
+    const flat = h.replace(/[\u0000-\u0020\u007f-\u009f]/g, "");
+    if (!flat) return null;
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(flat);
+    if (scheme) return /^(?:https?|mailto)$/i.test(scheme[1]) ? h : null;
+    // no scheme: relative, unless it is "//host" (or "/\host"), another site
+    return /^[\\/]{2}|^\\/.test(flat) ? null : h;
+  }
+  N.safeUrl = safeUrl;
+  // An address from a feed or a file, for a link that opens another site: http(s) only,
+  // else null and the caller shows the text. (Relative and mailto: addresses are not
+  // something a feed's link may be.)
+  function webUrl(href) {
+    const h = String(href ?? "").trim();
+    return /^https?:\/\/[^\s\u0000-\u001f\u007f-\u009f]+$/i.test(h) ? h : null;
+  }
+  N.webUrl = webUrl;
   function markdown(text) {
-    const safe = String(text).replace(/</g, "&lt;");
-    return window.marked && window.marked.parse
-      ? window.marked.parse(safe, { breaks: true })
-      : N.esc(text).replace(/\n/g, "<br>");
+    if (!(window.marked && window.marked.Marked))
+      return N.esc(text).replace(/\n/g, "<br>");
+    const parser = new window.marked.Marked({
+      breaks: true,
+      renderer: {
+        // raw HTML in an answer is shown as text, never parsed
+        html: ({ text: raw }) => N.esc(raw),
+        link({ href, title, tokens }) {
+          const url = safeUrl(href);
+          const inner = this.parser.parseInline(tokens);
+          if (!url) return inner;
+          const external = /^https?:/i.test(url);
+          return `<a href="${N.esc(url)}"${title ? ` title="${N.esc(title)}"` : ""}${external ? ' target="_blank" rel="noopener noreferrer"' : ""}>${inner}</a>`;
+        },
+        // an <img> opens another site by itself: the alt text, and a link to it when the address is safe
+        image({ href, text: alt }) {
+          const url = safeUrl(href);
+          const label = N.esc(alt || "image");
+          return url
+            ? `<a href="${N.esc(url)}"${/^https?:/i.test(url) ? ' target="_blank" rel="noopener noreferrer"' : ""}>${label}</a>`
+            : label;
+        },
+      },
+    });
+    return parser.parse(String(text));
   }
   N.ask = function (question) {
     const ctl = new AbortController();

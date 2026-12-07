@@ -952,8 +952,14 @@ def send_test(message: str) -> dict:
     return out
 
 
-def notify_status() -> dict:
-    """Return configuration status for each notification channel."""
+def notify_status(check_connection: bool = False) -> dict:
+    """Return configuration status for each notification channel.
+
+    Configuration only (is a token and a chat id set, when did a card last go)
+    unless ``check_connection``: that asks Telegram's ``getMe``, another site, and
+    is the person's button on the System page. The page polls this every minute
+    and a poll opens no site (the dashboard's rule), so the default never does.
+    """
     tg_info: dict = {
         "configured": _telegram_configured(),
         "detail": (
@@ -962,22 +968,25 @@ def notify_status() -> dict:
         ),
     }
 
-    # Enrich Telegram status with bot username via getMe
     if _telegram_configured():
-        try:
-            token = _load_env_key("TELEGRAM_BOT_TOKEN")
-            url = f"https://api.telegram.org/bot{token}/getMe"
-            req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                if data.get("ok"):
-                    bot = data.get("result", {})
-                    tg_info["bot_username"] = bot.get("username", "")
-                    tg_info["connection"] = "ok"
-                else:
-                    tg_info["connection"] = "error"
-        except Exception:
-            tg_info["connection"] = "unreachable"
+        if check_connection:
+            # the bot's username and whether Telegram answers, via getMe
+            try:
+                token = _load_env_key("TELEGRAM_BOT_TOKEN")
+                url = f"https://api.telegram.org/bot{token}/getMe"
+                req = urllib.request.Request(url, method="GET")
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    if data.get("ok"):
+                        bot = data.get("result", {})
+                        tg_info["bot_username"] = bot.get("username", "")
+                        tg_info["connection"] = "ok"
+                    else:
+                        tg_info["connection"] = "error"
+            except Exception:
+                tg_info["connection"] = "unreachable"
+        else:
+            tg_info["connection"] = "not_checked"
 
         # Find last successful Telegram send from history
         try:
