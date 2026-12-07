@@ -125,7 +125,7 @@ def check_data_freshness() -> Dict:
     files = {
         "features.parquet": DATA_DIR / "features" / "features.parquet",
         "fixtures": _freshest_fixture_source(),
-        "odds_data": DATA_DIR / "upcoming" / "odds.json",
+        "odds_data": DATA_DIR / "upcoming" / "odds_full.json",  # the file the engine prices from
         "predictions": DATA_DIR / "upcoming" / "predictions.json",
         "results": DATA_DIR / "upcoming" / "results.json",
         "unified_report": DATA_DIR / "upcoming" / "unified_bet_slip.json",  # live slip (key kept)
@@ -135,9 +135,12 @@ def check_data_freshness() -> Dict:
     for name, path in files.items():
         age_hours, age_str = _file_age(path)
         status = "OK"
+        note = None
 
         if age_hours < 0:
             status = "MISSING"
+        elif name == "odds_data" and (keyless := _keyless_odds_verdict(path)) is not None:
+            status, note = keyless
         elif name == "features.parquet" and age_hours > MAX_FEATURES_AGE_DAYS * 24:
             status = "STALE"
         elif name == "fixtures" and age_hours > 48:
@@ -145,7 +148,7 @@ def check_data_freshness() -> Dict:
         elif name == "odds_data" and age_hours > MAX_ODDS_AGE_HOURS:
             status = "STALE"
         elif name == "predictions" and age_hours > MAX_PREDICTIONS_AGE_HOURS:
-            status = "STALE"
+            status, note = _predictions_owed()
 
         checks[name] = {
             "path": str(path),
@@ -154,8 +157,50 @@ def check_data_freshness() -> Dict:
             "age_hours": round(age_hours, 1),
             "status": status,
         }
+        if note:
+            checks[name]["note"] = note
 
     return checks
+
+
+def _predictions_owed() -> Tuple[str, str | None]:
+    """``(status, note)`` for a predictions file older than its limit.
+
+    The engine writes no file when the calendar lists no fixture inside the
+    serving horizon (``match_timing.fixtures_due`` is 0): 20 December to
+    2 January leaves 54 such hours, the March internationals 90, and the file
+    of the last round was called stale after 48. A break owes no prediction.
+    A calendar that cannot be read (None) is not a break: stale, as before.
+    """
+    from scripts.utils import match_timing
+
+    try:
+        due = match_timing.fixtures_due()
+    except Exception as e:  # noqa: BLE001 - a calendar this check cannot ask is not a break, and the line says why
+        return "STALE", f"and the calendar could not be asked whether a fixture is due: {type(e).__name__}: {e}"
+    if due == 0:
+        return "OK", (f"no fixture inside the {match_timing.UPCOMING_HORIZON_DAYS}-day horizon: "
+                      "no prediction is owed until one is")
+    return "STALE", None
+
+
+def _keyless_odds_verdict(path: Path) -> Tuple[str, str] | None:
+    """``(status, note)`` for an odds file priced from the free fixtures file; None for any other.
+
+    football-data.co.uk publishes its file twice a week and the keyless refresh
+    rightly leaves the odds alone in between. This check aged the file by a
+    clock of its own (48h): "Data file stale: odds_data (2.0d ago)" from every
+    Sunday evening until Tuesday, beside a validator and a system page that
+    said the prices were the newest there are. The rule is theirs
+    (``data_validator.odds_file_age``): what goes stale is the asking. A paid
+    feed's file keeps this check's clock.
+    """
+    from scripts.utils.data_validator import odds_file_age
+
+    verdict = odds_file_age(path.name, now_utc())
+    if not verdict or verdict.get("rule") != "source":
+        return None
+    return ("OK" if verdict["fresh"] else "STALE"), str(verdict["note"])
 
 
 def _labeled_matches_since_model(models: Dict[str, Path]) -> Dict[str, int | None]:
@@ -2857,7 +2902,7 @@ def run_health_check() -> Dict:
         if check["status"] == "MISSING":
             issues.append(("WARNING", f"Data file missing: {name}"))
         elif check["status"] == "STALE":
-            issues.append(("WARNING", f"Data file stale: {name} ({check['age']})"))
+            issues.append(("WARNING", f"Data file stale: {name} ({check.get('note') or check['age']})"))
 
     # Model issues
     for name, check in result["model_freshness"].items():

@@ -134,6 +134,102 @@ def test_a_sub_check_with_no_issue_list_and_one_that_could_not_run_are_both_said
     assert len(said) == 4
 
 
+def _odds_on_file(tmp_path, monkeypatch, now, source, sampled_h_ago, asked_h_ago):
+    """An odds file of `source` under a data folder of the test's own, and the free site's asking clock."""
+    import os
+    from datetime import timedelta
+
+    from scripts.data import fd_fixture_odds
+    from scripts.utils import data_validator as dv
+
+    upcoming = tmp_path / "upcoming"
+    upcoming.mkdir(exist_ok=True)
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(dv, "UPCOMING_DIR", upcoming)
+    monkeypatch.setattr(hc, "now_utc", lambda: now)
+    sampled = now - timedelta(hours=sampled_h_ago)
+    for name in ("odds.json", "odds_full.json"):
+        (upcoming / name).write_text(json.dumps({"source": source, "priced_at": sampled.isoformat(), "matches": {}}))
+        os.utime(upcoming / name, (sampled.timestamp(), sampled.timestamp()))
+    monkeypatch.setattr(
+        fd_fixture_odds,
+        "source_state",
+        lambda cache_path=None: {
+            "asked_at": (now - timedelta(hours=asked_h_ago)).isoformat(),
+            "last_modified": sampled.isoformat(),
+        },
+    )
+
+
+def test_keyless_odds_are_aged_by_the_asking_in_the_health_report_too(tmp_path, monkeypatch):
+    """Sunday evening: the free file is Friday's and the site was asked half an hour ago.
+
+    The health check kept a third clock (48h on the file's date): "Data file
+    stale: odds_data (2.0d ago)" from every Sunday evening until Tuesday,
+    beside a validator and a system page that said the prices were the newest
+    there are. One rule: `data_validator.odds_file_age`.
+    """
+    from scripts.data import fd_fixture_odds
+
+    now = datetime(2026, 12, 7, 2, 0, tzinfo=UTC)
+    _odds_on_file(tmp_path, monkeypatch, now, fd_fixture_odds.SOURCE, sampled_h_ago=59, asked_h_ago=0.5)
+    odds = hc.check_data_freshness()["odds_data"]
+    assert odds["status"] == "OK", odds
+    assert "newest it has published" in odds["note"]
+
+    # nobody has asked the site for two days: that is what goes stale, and the report says which
+    _odds_on_file(tmp_path, monkeypatch, now, fd_fixture_odds.SOURCE, sampled_h_ago=59, asked_h_ago=50)
+    odds = hc.check_data_freshness()["odds_data"]
+    assert odds["status"] == "STALE" and "last asked" in odds["note"]
+    _all_quiet(monkeypatch)
+    monkeypatch.setattr(hc, "check_data_freshness", lambda: {"odds_data": odds})
+    lines = [line for _, line in hc.run_health_check()["issues"]]
+    assert len(lines) == 1 and "last asked" in lines[0], lines
+
+
+def test_a_paid_feeds_odds_keep_this_checks_own_clock(tmp_path, monkeypatch):
+    """The validator holds a paid feed's file to 12h; this check to 48h, as before: no new line on a normal day."""
+    now = datetime(2026, 12, 7, 2, 0, tzinfo=UTC)
+    _odds_on_file(tmp_path, monkeypatch, now, "the-odds-api.com", sampled_h_ago=20, asked_h_ago=0.5)
+    assert hc.check_data_freshness()["odds_data"]["status"] == "OK"
+    _odds_on_file(tmp_path, monkeypatch, now, "the-odds-api.com", sampled_h_ago=50, asked_h_ago=0.5)
+    odds = hc.check_data_freshness()["odds_data"]
+    assert odds["status"] == "STALE" and odds["age"] == "2.1d ago"
+
+
+@pytest.mark.parametrize(
+    "due, status",
+    [(0, "OK"), (3, "STALE"), (None, "STALE")],
+    ids=["a break in the calendar", "fixtures to play", "a calendar that cannot be read"],
+)
+def test_predictions_are_stale_only_when_a_fixture_is_owed_one(tmp_path, monkeypatch, due, status):
+    """20 December to 2 January is thirteen days and the horizon is ten.
+
+    For 54 hours no fixture is inside the horizon, the engine writes no file
+    (rightly: `match_timing.fixtures_due` is 0) and this check called the last
+    one stale after 48; four days of it in the March internationals. A break
+    owes no prediction. A calendar that cannot be read is not a break.
+    """
+    import os
+    from datetime import timedelta
+
+    from scripts.utils import match_timing
+
+    now = datetime(2026, 12, 22, 18, 0, tzinfo=UTC)
+    upcoming = tmp_path / "upcoming"
+    upcoming.mkdir()
+    made = (now - timedelta(hours=60)).timestamp()
+    (upcoming / "predictions.json").write_text(json.dumps({"predictions": []}))
+    os.utime(upcoming / "predictions.json", (made, made))
+    monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(hc, "now_utc", lambda: now)
+    monkeypatch.setattr(match_timing, "fixtures_due", lambda *a, **k: due)
+    predictions = hc.check_data_freshness()["predictions"]
+    assert predictions["status"] == status, predictions
+    if due == 0:
+        assert "no fixture" in predictions["note"]
+
+
 def test_the_managers_check_is_read(monkeypatch):
     _all_quiet(monkeypatch)
     monkeypatch.setattr(

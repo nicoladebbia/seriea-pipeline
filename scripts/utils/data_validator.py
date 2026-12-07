@@ -277,7 +277,9 @@ def _keyless_odds_age(fname: str, now: datetime, max_age_h: int) -> tuple[str, s
 
 def odds_file_age(fname: str = "odds_full.json", now: datetime | None = None) -> dict | None:
     """How the odds file's age reads, by the rule ``_check_staleness`` applies;
-    None when there is no file. ``{"fresh", "note", "last_updated"}``.
+    None when there is no file. ``{"fresh", "note", "last_updated", "rule"}``:
+    ``rule`` is "source" for a file aged by the asking (the free fixtures
+    file's prices) and "clock" for one aged by its date.
 
     One rule for the validator and the pages: the system page aged the file by
     a 4h clock of its own and said "1 source stale" on every keyless day,
@@ -290,10 +292,11 @@ def odds_file_age(fname: str = "odds_full.json", now: datetime | None = None) ->
     mtime = datetime.fromtimestamp(fpath.stat().st_mtime, tz=UTC)
     keyless = _keyless_odds_age(fname, now, limit)
     if keyless is not None:
-        return {"fresh": keyless[0] == "info", "note": keyless[1], "last_updated": mtime.isoformat()}
+        return {"fresh": keyless[0] == "info", "note": keyless[1], "last_updated": mtime.isoformat(),
+                "rule": "source"}
     age_h = (now - mtime).total_seconds() / 3600
     return {"fresh": age_h <= limit, "note": f"{fname}: {age_h:.1f}h old (limit {limit}h)",
-            "last_updated": mtime.isoformat()}
+            "last_updated": mtime.isoformat(), "rule": "clock"}
 
 
 def _check_staleness(issues: dict[str, list]) -> None:
