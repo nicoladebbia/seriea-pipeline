@@ -1323,7 +1323,7 @@ def _tool_get_betting_performance(args: dict) -> str:
     return json.dumps(result, default=str)
 
 
-def _bet_markets_verdict() -> list[dict] | dict:
+def _bet_markets_verdict(gates: dict | None = None) -> list[dict] | dict:
     """Each market that can stake real money, as a bet placed NOW would be
     taken: the engine's lines and every pick market the promotion gate has
     promoted (``market_promotion``'s state file, the one /betting's Market
@@ -1337,6 +1337,11 @@ def _bet_markets_verdict() -> list[dict] | dict:
     real money while every selection on it went to paper, and it listed the
     engine's two lines only, never a promoted pick market. ``stake_level`` is
     the ladder's scale times the risk cut, the multiplier a stake carries.
+
+    ``gates``: the risk verdict to ask. None (the chat) takes them as they
+    stand (``read_gates``, which rewrites ``risk_state.json``); a page polled
+    every minute hands in the verdict file the engine last wrote, so a GET
+    writes nothing (``web.today.read_gate_file``).
     """
     from scripts.betting import market_promotion
     from scripts.betting.risk_controls import money_verdict, read_gates
@@ -1348,7 +1353,8 @@ def _bet_markets_verdict() -> list[dict] | dict:
         state = json.loads(path.read_text())
     except (OSError, ValueError) as e:
         return {"state": "unreadable", "note": f"{path.name}: {e}"}
-    gates = read_gates()
+    if gates is None:
+        gates = read_gates()
 
     def verdict(label, market, promoted, promoted_why, ladder, ladder_why, record, distance):
         risk_real, risk_cut, risk_why = money_verdict(gates, market)

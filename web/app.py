@@ -260,6 +260,8 @@ except ImportError:
     pass
 
 # AI Advisor Blueprint
+from web import crests as _crests  # noqa: E402
+from web import today as _today  # noqa: E402
 from web.advisor import advisor_bp
 
 app.register_blueprint(advisor_bp)
@@ -1004,10 +1006,20 @@ def _ou_signal(
             bet = {"status": "no_model"}
         line, model_over, market_over = None, 0.0, 0.0
     elif not priced:
+        # No price at a bettable line: the served O/U number is still the
+        # model's, and the page shows it as "model only, no price yet". The
+        # line is the slip's when it names one, else the 2.5 line when its
+        # model answered, else 1.5. The verdict stays no_odds: nothing here
+        # is a gap to a price.
         if bet["status"] == "none":
             bet = {"status": "no_odds"}
-        line = slip_line
-        model_over = goal_pred.get(f"over_{str(line).replace('.', '_')}", 0) if line else 0.0
+        if slip_line is not None:
+            line = slip_line
+        elif goal_pred.get("over_2_5"):
+            line = 2.5
+        else:
+            line = 1.5
+        model_over = goal_pred.get(f"over_{str(line).replace('.', '_')}") or 0.0
         market_over = 0.0
     else:
         if slip_line in priced:
@@ -1072,8 +1084,78 @@ def _compute_market_edge(pred: dict, odds_data: dict) -> float:
 
 
 @app.route("/")
+def today_page():
+    """Today: START HERE. The redesign's first page (docs/redesign/foundation.md)."""
+    return render_template("today.html", section="today")
+
+
+@app.route("/old")
 def dashboard():
+    """The pre-redesign dashboard, kept reachable until its sections are rebuilt."""
     return render_template("dashboard.html", active_page="dashboard")
+
+
+def _status_verdict() -> dict:
+    """The one status verdict: the top bar's dot on every page and /system read it."""
+    monitor, problem = _verdict_file(DATA_DIR / "monitoring" / "health_status.json", "overall_status")
+    return _today.status_verdict(monitor, problem, _data_freshness_payload())
+
+
+@app.route("/api/status")
+def api_status():
+    """The top bar's payload: the status verdict and the next Serie A kickoff."""
+    fixtures = _today.fixture_rows(_dashboard_payload(), {}, {}, _match_slug)
+    return jsonify({"status": _status_verdict(), "next_kickoff": _today.next_kickoff(fixtures), "tz": "Europe/Rome"})
+
+
+@app.route("/api/today")
+def api_today():
+    """Today's one payload (architecture G1/G6): composed from the readers the
+    other pages use, no logic of its own. See web/today.py for each part."""
+    from scripts.betting.ledger import get_history_view
+    from web.advisor import _bet_markets_verdict
+
+    now = datetime.now(UTC)
+    dashboard = _dashboard_payload()
+    clock = _match_clock_payload()
+    standings = (_get_standings("serie_a") or {}).get("standings") or {}
+    standings = standings if isinstance(standings, dict) else {}
+    fixtures = _today.fixture_rows(dashboard, clock, standings, _match_slug)
+    gates, gates_problem = _today.read_gate_file(BETTING_DIR / "risk_state.json")
+    money = _today.money_state(
+        _bet_markets_verdict(gates),
+        gates,
+        gates_problem,
+        dashboard.get("odds_source") or "",
+        dashboard.get("odds_fetched_at") or "",
+        now,
+    )
+    try:
+        history = get_history_view()
+        history_problem = None
+    except (OSError, ValueError) as e:
+        history, history_problem = [], f"the bet journal could not be read ({type(e).__name__})"
+    return jsonify(
+        {
+            "generated_at": now.isoformat(),
+            "tz": "Europe/Rome",
+            "fixtures": fixtures,
+            "next_kickoff": _today.next_kickoff(fixtures, now),
+            "money_state": money,
+            "open_bets": _today.open_bets_summary(_open_bets_payload()),
+            "paper_angles": _today.paper_angles(_load_json(UPCOMING_DIR / "picks.json", default={}), _match_slug, now),
+            "last_settled": _today.last_settled(history),
+            "last_settled_problem": history_problem,
+            "status": _status_verdict(),
+            "stamps": {
+                "predictions": dashboard.get("predictions_generated_at") or None,
+                "odds": dashboard.get("odds_fetched_at") or None,
+                "odds_source": dashboard.get("odds_source") or None,
+                "slip": dashboard.get("slip_generated_at") or None,
+                "candidates": dashboard.get("candidates_generated_at") or None,
+            },
+        }
+    )
 
 
 @app.route("/favicon.ico")
@@ -2662,8 +2744,7 @@ def _match_record_age_hours() -> float | None:
     return round((datetime.now(UTC) - mtime).total_seconds() / 3600, 1)
 
 
-@app.route("/api/data-freshness")
-def api_data_freshness():
+def _data_freshness_payload() -> dict:
     """Is the table the dashboard serves behind the fixture calendar?
 
     Drives the global staleness banner (``base.html`` shows it when ``ok`` is
@@ -2725,7 +2806,12 @@ def api_data_freshness():
         )
     else:
         out.update(ok=True, severity="ok", message="ok")
-    return jsonify(out)
+    return out
+
+
+@app.route("/api/data-freshness")
+def api_data_freshness():
+    return jsonify(_data_freshness_payload())
 
 
 @app.route("/standings")
@@ -3292,8 +3378,7 @@ def _kicks_off_around_now(match: dict, within_hours: float = 36.0) -> bool:
     return abs((kickoff - now).total_seconds()) <= within_hours * 3600
 
 
-@app.route("/api/dashboard")
-def api_dashboard():
+def _dashboard_payload() -> dict:
     league_filter = _get_league_filter()
 
     # Load all data sources
@@ -3446,6 +3531,9 @@ def api_dashboard():
             "match": match_key,
             "home_team": home,
             "away_team": away,
+            # each club's crest as its ESPN calendar gives it (None when no calendar is on file)
+            "home_crest": _crests.crest(home),
+            "away_crest": _crests.crest(away),
             "league": pred.get("league", "serie_a"),
             "status": match_status,
             "date": pred.get("date", pred.get("match_date", "")),
@@ -3583,26 +3671,29 @@ def api_dashboard():
         odds_source = odds_full.get("source", "")
     extended_raw = _load_json(UPCOMING_DIR / "extended_markets.json")
 
-    return jsonify(
-        {
-            "generated_at": predictions_raw.get("generated_at", ""),
-            "model_version": predictions_raw.get("model_version", ""),
-            "match_count": len(upcoming),
-            "matches": upcoming,
-            "all_matches": matches,  # includes completed — used by prediction detail page
-            "odds_fetched_at": odds_fetched_at,
-            "odds_source": odds_source,
-            "slip_generated_at": slip_generated_at,
-            "candidates_generated_at": candidates_generated_at,
-            "predictions_generated_at": (
-                predictions_raw.get("generated_at", "") if isinstance(predictions_raw, dict) else ""
-            )
-            or _mtime_iso(UPCOMING_DIR / "predictions.json"),
-            "extended_markets_at": extended_raw.get("generated_at", "") if isinstance(extended_raw, dict) else "",
-            "league_filter": league_filter,
-            "active_leagues": _active_leagues_info(),
-        }
-    )
+    return {
+        "generated_at": predictions_raw.get("generated_at", ""),
+        "model_version": predictions_raw.get("model_version", ""),
+        "match_count": len(upcoming),
+        "matches": upcoming,
+        "all_matches": matches,  # includes completed — used by prediction detail page
+        "odds_fetched_at": odds_fetched_at,
+        "odds_source": odds_source,
+        "slip_generated_at": slip_generated_at,
+        "candidates_generated_at": candidates_generated_at,
+        "predictions_generated_at": (
+            predictions_raw.get("generated_at", "") if isinstance(predictions_raw, dict) else ""
+        )
+        or _mtime_iso(UPCOMING_DIR / "predictions.json"),
+        "extended_markets_at": extended_raw.get("generated_at", "") if isinstance(extended_raw, dict) else "",
+        "league_filter": league_filter,
+        "active_leagues": _active_leagues_info(),
+    }
+
+
+@app.route("/api/dashboard")
+def api_dashboard():
+    return jsonify(_dashboard_payload())
 
 
 # ---------------------------------------------------------------------------
@@ -4647,6 +4738,8 @@ def api_system():
 
     return jsonify(
         {
+            # the one verdict the top bar's status dot shows on every page
+            "status": _status_verdict(),
             "last_run": run_state.get("last_run") or None,
             "last_run_status": run_state.get("last_run_status") or None,
             "bankroll_health": bankroll_health,
@@ -5299,8 +5392,7 @@ def _format_countdown(secs: float) -> str:
     return f"in {secs}s"
 
 
-@app.route("/api/match-clock")
-def api_match_clock():
+def _match_clock_payload() -> dict:
     """Real-time match status for all upcoming/live/completed-today matches.
     Reads local files only — no external API calls. Designed for 30s polling."""
     now = datetime.now(UTC)
@@ -5474,13 +5566,16 @@ def api_match_clock():
                 "bet_tracking": [],
             }
 
-    return jsonify(
-        {
-            "ts": now.isoformat(),
-            **_live_status_fields(),
-            "matches": matches,
-        }
-    )
+    return {
+        "ts": now.isoformat(),
+        **_live_status_fields(),
+        "matches": matches,
+    }
+
+
+@app.route("/api/match-clock")
+def api_match_clock():
+    return jsonify(_match_clock_payload())
 
 
 # ---------------------------------------------------------------------------
@@ -6636,8 +6731,7 @@ def _open_bet_row(b: dict, bankroll: float, now: datetime) -> dict:
     }
 
 
-@app.route("/api/open-bets")
-def api_open_bets():
+def _open_bets_payload() -> dict:
     """Every pending entry in the REAL journal (engine slip + promoted
     mirrors; paper picks live in picks_journal and are not money) with the
     reason each exists, plus the slip's selected bets not yet journaled
@@ -6693,20 +6787,23 @@ def api_open_bets():
                 "stake_note": b.get("stake_note"),
             }
         )
-    return jsonify(
-        {
-            "generated_at": now.isoformat(),
-            "bankroll": bankroll,
-            "pending_stakes": float(info.get("pending_stakes") or 0) or round(sum(r["stake"] for r in rows), 2),
-            "count": len(rows),
-            "total_stake": round(sum(r["stake"] for r in rows), 2),
-            "total_to_win": round(sum(r["to_win"] or 0 for r in rows), 2),
-            "early_count": sum(1 for r in rows if r["early"]),
-            "bets": rows,
-            "candidates": candidates,
-            "slip_generated_at": slip.get("generated_at"),
-        }
-    )
+    return {
+        "generated_at": now.isoformat(),
+        "bankroll": bankroll,
+        "pending_stakes": float(info.get("pending_stakes") or 0) or round(sum(r["stake"] for r in rows), 2),
+        "count": len(rows),
+        "total_stake": round(sum(r["stake"] for r in rows), 2),
+        "total_to_win": round(sum(r["to_win"] or 0 for r in rows), 2),
+        "early_count": sum(1 for r in rows if r["early"]),
+        "bets": rows,
+        "candidates": candidates,
+        "slip_generated_at": slip.get("generated_at"),
+    }
+
+
+@app.route("/api/open-bets")
+def api_open_bets():
+    return jsonify(_open_bets_payload())
 
 
 # ---------------------------------------------------------------------------
@@ -7167,6 +7264,8 @@ def api_teams_overview():
         teams.append(
             {
                 "team": team,
+                # the club's own crest and colour from its ESPN calendar (None when none is on file)
+                **_crests.art(team),
                 "standing": standing,
                 "stats": stats,
                 "upcoming": upcoming,
