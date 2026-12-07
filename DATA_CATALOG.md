@@ -369,11 +369,16 @@ block (`es_*`, step 38) is the player/team step for the record that exists.
   choice the manager announced). No key. The live page answers a plain client; the Internet Archive holds its captures
   of earlier rounds.
 - **Raw:** `snapshots/{utc stamp}.html.gz`, one file per capture, never rewritten. The live page is asked by the
-  pipeline's line-up step (`press_lineups.refresh`), at most once in `LIVE_MIN_GAP_H` (2h, `live_state.json`); an
-  unchanged page writes no file; a refusal is reported and never retried in the same run; a page that carries
-  line-ups the parser cannot read (`outcome: unparsed`: the layout moved) has not answered, and one specimen of it is
-  kept. The archive's captures are fetched by a hand-started, resumable backfill
-  (`python -m scraper.gazzetta_probabili --backfill`: newest round first, one capture per round before any second one,
+  pipeline's line-up step (`press_lineups.refresh`: the two daily runs and, with a kickoff ahead, every cycle of the
+  15-minute match clock), at most once in `LIVE_MIN_GAP_H` (2h, `live_state.json`) and hourly on the eve of a
+  kickoff (`LIVE_EVE_GAP_H`; `kickoff_on_its_eve`: a league kickoff 90 minutes to 18 hours ahead). An unchanged
+  page writes no file until the newest capture is `KEEP_UNCHANGED_H` (6h) old, one hour on an eve: a capture's
+  `lead_h` is when the page was READ, and the distance a fixture is served at is its newest capture's. A refusal is
+  reported and never retried in the same run; a page up with no line-ups in it (between two rounds) is
+  `no_lineups` and has not answered; a page that carries line-ups the parser cannot read (`outcome: unparsed`: the
+  layout moved) has not answered either, and one specimen of it is kept. The archive's captures are fetched by a hand-started, resumable backfill
+  (`python -m scraper.gazzetta_probabili --backfill`: this season's rounds, then last season's, then this season's
+  match-eve captures beside the rounds of two seasons ago (`capture_order`); one capture per round before any second one,
   30 s between requests; a 429 is waited out for 300 s or the server's `Retry-After`, whichever is longer, and the pace
   is slower afterwards; five captures in a row that could not be had, or one 403, end the run).
   `wayback_index.json` is the archive's own list of captures.
@@ -383,11 +388,35 @@ block (`es_*`, step 38) is the player/team step for the record that exists.
   after it, inside 8 days and at least 90 minutes before the kickoff (later than that the official sheets are out). A
   name is a man when the club's squad AS IT STOOD BEFORE THE CAPTURE'S DAY (this season's sheets up to then, any
   competition, then last season's squad) holds one man written that way; the shirt number settles two (a number he
-  had worn before that day); anything else is blank, never a guess (99% of the men listed have an id on 2026-12-07). A man whose first sheet for the club is the
+  had worn before that day); a short word with a full stop is the start of a first name ("Esposito Se."); of two
+  men who fit, the one whose name holds the page's word whole is the man ("Obert" is Adam Obert, not five letters
+  of Roberto Gagliardini); anything else is blank, never a guess (99% of the men listed have an id on 2026-12-07). A man whose first sheet for the club is the
   capture's own match has no id in it: a played match is read with what a run on the capture's day could read.
 - **Who reads it:** the line-up predictor (`lineup_predictor.load_press`), which uses a capture only when at least
   nine of its eleven have an id. What it may do with it is decided by `data/models/lineup/backtest.json` → `press`.
 - **Not a feature source.** No column of the frame is built from it and no model that prices a match reads it.
+
+### `data/external/desks/` (two more desks' probable line-ups, kept for a measurement)
+
+- **Source:** fantacalcio.it's and SosFanta's probable line-ups pages, each with a start % per man
+  (`scripts/fantacalcio/probabili.py`, fetched for the fantacalcio advisor, whose caches `data/fantacalcio/probabili.json`
+  and `sosfanta.json` hold the LAST reading only).
+- **Raw:** `<desk>/{utc stamp}.json.gz` (`fantacalcio`, `sosfanta`): the parser's own output for one reading, named by
+  when the page was read (`keep_reading`). A page that says the same is kept again after 6h. The archive starts
+  2026-12-07; the press step asks both desks (`press_lineups.read_desks`: a reading on file stands six hours, one hour
+  on the eve of a kickoff).
+- **`<desk>_asked.json`:** when the desk's page was last asked and how it went (`asked_at`, `outcome`: ok / http
+  <status> / unparsed / error <type>, `refused`), written at every request. A feed serves its last reading on any
+  failure, so the step (every 15 minutes with a kickoff ahead) paces itself on this file: two hours after a failure,
+  six after a refusal.
+- **Joined, not stored:** `press_lineups.desk_table(desk)` builds the press table's columns plus `start_pct` from the
+  readings at call time (the pair the page puts a club in is held to the calendar: a match the page still shows after
+  it was played has no row; names by the press table's rule, with no shirt number to settle two men).
+- **Who reads it:** the line-up gate alone (`lineup_predictor.desks_record` → `data/models/lineup/backtest.json` →
+  `desks`: each desk's own eleven against the team sheets on the club-matches played since its archive began, by
+  distance from the kickoff, with the press's own eleven on the same club-matches). **Nothing served reads a desk**: it
+  becomes a model input through `ClubHistory.rows` and a walk-forward of its own, once its readings span enough
+  played club-matches to fit on.
 
 ### Prices for the fixtures
 
@@ -425,8 +454,8 @@ starts nothing by the clock.
 | Job | When | What it refreshes |
 |---|---|---|
 | `settlement` | every 5 min | ingests finished matches (`build_espn_record.refresh`), settles the journals, then the follow: frame → fixture rows → `predictions.json` → `goal_predictions.json`, each only when behind its sources |
-| `morning`, `evening` | 08:00, 20:00 | the full run: ingest (the cup and friendly sheets with it), the day's injury list, the press's probable line-ups (one request to the live page, at most every 2h), the predicted elevens, prices, predictions, candidates (no journal write) |
-| `pre-kickoff-monitor` | every 15 min | per fixture: odds stages, team sheets, and the T-30 run that journals the bets |
+| `morning`, `evening` | 08:00, 20:00 | the full run: ingest (the cup and friendly sheets with it), the day's injury list, the press's probable line-ups (one request to the live page, at most every 2h), the line-up gate again when the press table has grown past it (`lineup_predictor.gate_behind_the_press`), the predicted elevens, prices, predictions, candidates (no journal write) |
+| `pre-kickoff-monitor` | every 15 min | per fixture: odds stages, team sheets, and the T-30 run that journals the bets; then, with a kickoff ahead, the press's page (2h, hourly on an eve), the two other desks' readings, and the predicted elevens when they are behind a source (`scheduler._lineups_follow_their_sources`) |
 | `live-loop` | always on | live scores and events from ESPN during a match window (`data/live/{date}.json`) |
 | `transfer-refresh` | 06:00, 18:00 | Transfermarkt squads, manager history, change detection (section 3) |
 | `weekly-data-refresh` | Monday 05:00 | the table below |
@@ -447,7 +476,7 @@ starts nothing by the clock.
 | 3 | `weather` | `scraper.weather.fetch_weather_for_matches(played matches)` | `data/external/weather.parquet` (measured weather; this job is its only writer, the archive is ~5 days behind) |
 | 4 | `id_mapping` | `health_check._mapping_coverage` | a check: every match of the record is in the mapping |
 | 5 | `player_floors` | `player_predictions.validate()` + `validate_halves()` on one priors frame (~5 s, no network) | `data/models/player_floors/backtest.json`, `halves_backtest.json` |
-| 6 | `lineup_gate` | `lineup_predictor.validate()` (walk-forward on the league's sheets, the sheets outside the league and the press captures on disk; ~2 min, no network) | `data/models/lineup/backtest.json` (the record model's gate per horizon, and `press`: whether the model that reads the press is served and whether its "unavailable" list is used) |
+| 6 | `lineup_gate` | `lineup_predictor.validate()` (walk-forward on the league's sheets, the sheets outside the league and the press captures on disk; ~2 min, no network) | `data/models/lineup/backtest.json` (the record model's gate per horizon, `press`: whether the model that reads the press is served and whether its "unavailable" list is used, and `desks`: the two other desks' own elevens against the sheets, to watch) |
 | 7 | `who_makes_more` | `comparative_markets.validate()` (walk-forward, ~2 s, no network) | `data/models/comparative/backtest.json` |
 | 8 | `goal_timing` | `goal_process.retake()` (profile and red-card multipliers on every season of the record, rare-event table, the gate walk-forward on the served row; ~2 min, no network) | `data/models/goal_process/profile.json`, `rare_events.json`, `backtest.json` |
 
@@ -808,7 +837,7 @@ that module.
 
 <!-- audit:begin (python -m scripts.diagnostics.data_catalog_audit rewrites everything down to audit:end) -->
 
-*Taken 2026-12-07 14:45 from the files on disk: 270 files in 163 entries. Generated: change the data or `DESCRIPTIONS` in `scripts/diagnostics/data_catalog_audit.py` and run it again; an edit here is lost at the next run.*
+*Taken 2026-12-07 17:29 from the files on disk: 272 files in 165 entries. Generated: change the data or `DESCRIPTIONS` in `scripts/diagnostics/data_catalog_audit.py` and run it again; an edit here is lost at the next run.*
 
 *Filled % = not null and not an empty string. Distinct counts the filled values. A family of dated or per-season files is one entry, audited on its newest member. "Named in code by" is a text search for the file's name: where to look first, not a proof of who writes it. A name several files share is narrowed to the modules that also name the file's own folder.*
 
@@ -818,15 +847,15 @@ that module.
 
 **The match table.** One row per Serie A match since 2005-06 (results from football-data.co.uk's spine, stats from ESPN 2010-11 on, xG from our shot model). Every row is `source="espn"`; `result` says who won. An unplayed fixture is not in it.
 
-- **Size:** 505.1 KB · **Written:** 2026-12-07 14:41
+- **Size:** 505.1 KB · **Written:** 2026-12-07 17:27
 - **Named in code by:** `cli.py`, `config/settings.py`, `features/base.py`, `features/build.py`, `features/formation_analysis.py`, `features/shot_level_xg.py`, `scraper/gazzetta_probabili.py`, `scraper/historical.py` (+22 more) (1 other file has this name: of the 34 modules that name it, those that also name `parsed`)
-- **Rows:** 8,119 · **Columns:** 76
+- **Rows:** 8,120 · **Columns:** 76
 - **`match_date`:** 2005-08-27 → 2026-12-07
 - **Seasons:** 22 (2005-2006 → 2026-2027)
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
-| 1 | `match_id` | object | 100.0% | 8,119 | '2005-08-27_Fiorentina_Sampdo… | — | — |
+| 1 | `match_id` | object | 100.0% | 8,120 | '2005-08-27_Fiorentina_Sampdo… | — | — |
 | 2 | `season` | object | 100.0% | 22 | '2005-2006' | — | — |
 | 3 | `league` | object | 100.0% | 1 | 'serie_a' | — | — |
 | 4 | `league_name` | object | 100.0% | 1 | 'Serie A' | — | — |
@@ -858,13 +887,13 @@ that module.
 | 30 | `home_shots_on_target_count` | float64 | 99.8% | 18 | median 5 | 0 | 18 |
 | 31 | `away_shots_on_target_total` | float64 | 99.8% | 34 | median 11 | 0 | 34 |
 | 32 | `away_shots_on_target_count` | float64 | 99.8% | 17 | median 4 | 0 | 16 |
-| 33 | `home_shots_on_target` | float64 | 99.8% | 210 | median 36.36 | 0 | 100 |
+| 33 | `home_shots_on_target` | float64 | 99.8% | 211 | median 36.36 | 0 | 100 |
 | 34 | `away_shots_on_target` | float64 | 99.7% | 168 | median 35.71 | 0 | 250 |
 | 35 | `home_ht_score` | float64 | 100.0% | 6 | median 0 | 0 | 5 |
 | 36 | `away_ht_score` | float64 | 100.0% | 6 | median 0 | 0 | 5 |
-| 37 | `home_xg` | float64 | 67.2% | 4,934 | median 1.357 | 0.0203 | 6.789 |
-| 38 | `away_xg` | float64 | 67.2% | 4,852 | median 1.08 | 0 | 6.368 |
-| 39 | `home_possession` | float64 | 75.3% | 524 | median 50.5 | 19.7 | 81.8 |
+| 37 | `home_xg` | float64 | 67.2% | 4,935 | median 1.358 | 0.0203 | 6.789 |
+| 38 | `away_xg` | float64 | 67.2% | 4,853 | median 1.08 | 0 | 6.368 |
+| 39 | `home_possession` | float64 | 75.3% | 524 | median 50.55 | 19.7 | 81.8 |
 | 40 | `away_possession` | float64 | 75.3% | 524 | median 49.5 | 18.2 | 80.3 |
 | 41 | `home_passing_accuracy` | float64 | 75.3% | 350 | median 81.4 | 47.9 | 93.8 |
 | 42 | `away_passing_accuracy` | float64 | 75.3% | 357 | median 80.9 | 46.2 | 94.6 |
@@ -907,7 +936,7 @@ that module.
 
 Which club-season has a calendar on file: a club-season not in it gets blank cup columns, never 0.
 
-- **Size:** 15.7 KB · **Written:** 2026-12-07 14:41
+- **Size:** 15.7 KB · **Written:** 2026-12-07 17:27
 - **Named in code by:** `features/european_congestion.py`, `scripts/data/build_espn_record.py`, `scripts/pipeline/health_check.py`
 - **Top level:** a dict of 1 keys
 
@@ -975,21 +1004,21 @@ The matches the goal timeline covers (a match with no goal is a row here and non
 
 Canonical `{date}_{home}_{away}` id against the source's numeric id.
 
-- **Size:** 154.5 KB · **Written:** 2026-12-07 14:30
+- **Size:** 154.5 KB · **Written:** 2026-12-07 16:49
 - **Named in code by:** `features/shot_level_xg.py`, `features/situational_xg.py`, `scraper/sofascore_events.py`, `scripts/data/build_espn_record.py`, `scripts/data/write_shot_level_xg.py`, `scripts/models/goal_process.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/refresh_weekly_data.py`
-- **Rows:** 8,119 · **Columns:** 7
+- **Rows:** 8,120 · **Columns:** 7
 - **`match_date`:** 2005-08-27 → 2026-12-07
 - **Seasons:** 22 (2005-2006 → 2026-2027)
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
-| 1 | `match_id` | object | 100.0% | 8,119 | '2005-08-27_Fiorentina_Sampdo… | — | — |
+| 1 | `match_id` | object | 100.0% | 8,120 | '2005-08-27_Fiorentina_Sampdo… | — | — |
 | 2 | `match_date` | datetime64[ns] | 100.0% | 2,162 | — | 2005-08-27 | 2026-12-07 |
 | 3 | `home_team` | object | 100.0% | 45 | 'Fiorentina' | — | — |
 | 4 | `away_team` | object | 100.0% | 45 | 'Sampdoria' | — | — |
 | 5 | `season` | object | 100.0% | 22 | '2005-2006' | — | — |
 | 6 | `league` | object | 100.0% | 1 | 'serie_a' | — | — |
-| 7 | `sofascore_id` | object | 76.6% | 6,219 | '304673' | — | — |
+| 7 | `sofascore_id` | object | 76.6% | 6,220 | '304673' | — | — |
 
 ## Audit: `data/external/`
 
@@ -1021,28 +1050,56 @@ Measured weather per played match (Open-Meteo archive).
 
 Forecast weather for the fixtures still to play.
 
-- **Size:** 12.8 KB · **Written:** 2026-12-07 14:31
+- **Size:** 12.8 KB · **Written:** 2026-12-07 16:50
 - **Named in code by:** `features/build.py`, `scraper/weather.py`
 - **Rows:** 19 · **Columns:** 16
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
 | 1 | `match_id` | object | 100.0% | 19 | '2026-12-05_Monza_Como' | — | — |
-| 2 | `weather_temperature_2m_max` | float64 | 100.0% | 17 | median 10.9 | 4.2 | 16.4 |
-| 3 | `weather_temperature_2m_min` | float64 | 100.0% | 16 | median 0.8 | -2.8 | 10.1 |
-| 4 | `weather_temperature_2m_mean` | float64 | 100.0% | 19 | median 5.7 | 1.4 | 13.3 |
-| 5 | `weather_apparent_temperature_max` | float64 | 100.0% | 18 | median 8 | 1.7 | 13.2 |
-| 6 | `weather_apparent_temperature_min` | float64 | 100.0% | 18 | median -2.6 | -5.6 | 8.8 |
+| 2 | `weather_temperature_2m_max` | float64 | 100.0% | 16 | median 9.4 | 4.2 | 16.2 |
+| 3 | `weather_temperature_2m_min` | float64 | 100.0% | 18 | median 0.8 | -2.8 | 10.1 |
+| 4 | `weather_temperature_2m_mean` | float64 | 100.0% | 19 | median 5.6 | 1.4 | 12.9 |
+| 5 | `weather_apparent_temperature_max` | float64 | 100.0% | 18 | median 7.4 | 1.7 | 13.2 |
+| 6 | `weather_apparent_temperature_min` | float64 | 100.0% | 18 | median -2.6 | -5.6 | 8.5 |
 | 7 | `weather_precipitation_sum` | float64 | 100.0% | 2 | median 0 | 0 | 0.1 |
-| 8 | `weather_rain_sum` | float64 | 100.0% | 1 | median 0 | 0 | 0 |
+| 8 | `weather_rain_sum` | float64 | 100.0% | 2 | median 0 | 0 | 0.5 |
 | 9 | `weather_snowfall_sum` | float64 | 100.0% | 1 | median 0 | 0 | 0 |
 | 10 | `weather_wind_speed_10m_max` | float64 | 100.0% | 18 | median 6.8 | 3.6 | 29.1 |
-| 11 | `weather_wind_gusts_10m_max` | float64 | 100.0% | 16 | median 15.8 | 9 | 58.9 |
+| 11 | `weather_wind_gusts_10m_max` | float64 | 100.0% | 18 | median 15.8 | 9 | 56.9 |
 | 12 | `weather_wind_direction_10m_dominant` | float64 | 100.0% | 17 | median 41 | 12 | 355 |
 | 13 | `weather_relative_humidity_2m_mean` | float64 | 100.0% | 16 | median 78 | 50 | 97 |
 | 14 | `is_forecast` | bool | 100.0% | 1 | true 100% | — | — |
-| 15 | `forecast_fetched_at` | object | 100.0% | 9 | '2026-12-05T03:45:11.665893+0… | — | — |
+| 15 | `forecast_fetched_at` | object | 100.0% | 10 | '2026-12-05T03:45:11.665893+0… | — | — |
 | 16 | `forecast_for` | object | 100.0% | 7 | '2026-12-05' | — | — |
+
+### `data/external/desks/fantacalcio_asked.json`
+
+When fantacalcio.it's probable line-ups page was last asked and how it went (`asked_at`, `outcome`, `refused`), written at every request (`scripts/fantacalcio/probabili.py::_asked`); the press step waits 2h after a failure and 6h after a refusal (`press_lineups.read_desks`).
+
+- **Size:** 83 B · **Written:** 2026-12-07 17:29
+- **Named in code by:** nothing by this name (a name put together at run time is not found by a text search; ask before deleting)
+- **Top level:** a dict of 3 keys
+
+| Key | Holds | Detail |
+|---|---|---|
+| `'asked_at'` | str | `'2026-12-07T22:29:47.590342+00:00'` |
+| `'outcome'` | str | `'ok'` |
+| `'refused'` | bool | `False` |
+
+### `data/external/desks/sosfanta_asked.json`
+
+The same for SosFanta's page.
+
+- **Size:** 83 B · **Written:** 2026-12-07 17:29
+- **Named in code by:** nothing by this name (a name put together at run time is not found by a text search; ask before deleting)
+- **Top level:** a dict of 3 keys
+
+| Key | Holds | Detail |
+|---|---|---|
+| `'asked_at'` | str | `'2026-12-07T22:29:47.950674+00:00'` |
+| `'outcome'` | str | `'ok'` |
+| `'refused'` | bool | `False` |
 
 ### `data/external/espn/cup_lineups.parquet`
 
@@ -1078,23 +1135,23 @@ Who started and who was on the bench in a Serie A club's matches OUTSIDE the lea
 
 Who started and who sat on the bench, one row per athlete per match (`espn_record.roster_entries`: one row per athlete, a side over eleven settled on the summary's own evidence).
 
-- **Size:** 1.4 MB · **Written:** 2026-12-07 14:30
+- **Size:** 1.4 MB · **Written:** 2026-12-07 16:49
 - **Named in code by:** `features/formation_analysis.py`, `scraper/espn_archive.py`, `scripts/data/build_espn_record.py`, `scripts/data/press_lineups.py`, `scripts/pipeline/health_check.py`, `scripts/prediction/lineup_predictor.py`, `web/app.py`
-- **Rows:** 273,781 · **Columns:** 14
+- **Rows:** 273,829 · **Columns:** 14
 - **`date`:** 2010-08-28 → 2026-12-07
 - **Seasons:** 17 (2010-2011 → 2026-2027)
-- **`source`:** espn 273,781
+- **`source`:** espn 273,829
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
-| 1 | `match_id` | int64 | 100.0% | 6,217 | median 5.226e+05 | 3.046e+05 | 4.019e+08 |
+| 1 | `match_id` | int64 | 100.0% | 6,218 | median 5.226e+05 | 3.046e+05 | 4.019e+08 |
 | 2 | `season` | object | 100.0% | 17 | '2010-2011' | — | — |
 | 3 | `date` | object | 100.0% | 1,798 | '2010-08-28' | — | — |
 | 4 | `team` | object | 100.0% | 41 | 'Udinese' | — | — |
 | 5 | `is_home` | bool | 100.0% | 2 | true 50% | — | — |
 | 6 | `formation` | object | 99.7% | 22 | '3-4-2-1' | — | — |
-| 7 | `player_id` | int64 | 100.0% | 4,349 | median 1.617e+05 | 2663 | 5.335e+06 |
-| 8 | `player_name` | object | 100.0% | 4,331 | 'Samir Handanovic' | — | — |
+| 7 | `player_id` | int64 | 100.0% | 4,350 | median 1.617e+05 | 2663 | 5.335e+06 |
+| 8 | `player_name` | object | 100.0% | 4,332 | 'Samir Handanovic' | — | — |
 | 9 | `shirt_number` | float64 | 100.0% | 99 | median 19 | 1 | 99 |
 | 10 | `role` | object | 100.0% | 2 | 'starter' | — | — |
 | 11 | `position` | object | 94.1% | 4 | 'G' | — | — |
@@ -1106,17 +1163,17 @@ Who started and who sat on the bench, one row per athlete per match (`espn_recor
 
 The ESPN record's own match rows as parsed from the raw archive, before they are laid over the spine into `parsed/matches.parquet`.
 
-- **Size:** 521.1 KB · **Written:** 2026-12-07 14:30
-- **Named in code by:** `cli.py`, `config/settings.py`, `features/build.py`, `features/espn_features.py`, `features/formation_analysis.py`, `scraper/gazzetta_probabili.py`, `scraper/historical.py`, `scripts/analysis/feedback_analyzer.py` (+11 more) (1 other file has this name: of the 34 modules that name it, those that also name `espn`)
-- **Rows:** 6,219 · **Columns:** 64
+- **Size:** 521.2 KB · **Written:** 2026-12-07 16:49
+- **Named in code by:** `cli.py`, `config/settings.py`, `features/build.py`, `features/espn_features.py`, `features/formation_analysis.py`, `scraper/gazzetta_probabili.py`, `scraper/historical.py`, `scripts/analysis/feedback_analyzer.py` (+12 more) (1 other file has this name: of the 34 modules that name it, those that also name `espn`)
+- **Rows:** 6,220 · **Columns:** 64
 - **`date`:** 2010-08-28 → 2026-12-07
 - **Seasons:** 17 (2010-2011 → 2026-2027)
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
-| 1 | `event_id` | int64 | 100.0% | 6,219 | median 5.225e+05 | 3.046e+05 | 4.019e+08 |
+| 1 | `event_id` | int64 | 100.0% | 6,220 | median 5.225e+05 | 3.046e+05 | 4.019e+08 |
 | 2 | `season` | object | 100.0% | 17 | '2010-2011' | — | — |
-| 3 | `kickoff_utc` | datetime64[ns, UTC] | 100.0% | 4,164 | — | 2010-08-28 | 2026-12-07 |
+| 3 | `kickoff_utc` | datetime64[ns, UTC] | 100.0% | 4,165 | — | 2010-08-28 | 2026-12-07 |
 | 4 | `date` | object | 100.0% | 1,798 | '2010-08-28' | — | — |
 | 5 | `home_team` | object | 100.0% | 41 | 'Udinese' | — | — |
 | 6 | `away_team` | object | 100.0% | 41 | 'Genoa' | — | — |
@@ -1131,7 +1188,7 @@ The ESPN record's own match rows as parsed from the raw archive, before they are
 | 15 | `away_formation` | object | 99.7% | 21 | '3-4-3' | — | — |
 | 16 | `home_ht_score` | float64 | 100.0% | 6 | median 0 | 0 | 5 |
 | 17 | `away_ht_score` | float64 | 100.0% | 6 | median 0 | 0 | 5 |
-| 18 | `home_possession` | float64 | 98.3% | 524 | median 50.5 | 19.7 | 81.8 |
+| 18 | `home_possession` | float64 | 98.3% | 524 | median 50.55 | 19.7 | 81.8 |
 | 19 | `home_shots` | float64 | 98.3% | 42 | median 14 | 1 | 47 |
 | 20 | `home_shots_on_target` | float64 | 98.3% | 18 | median 4 | 0 | 18 |
 | 21 | `home_blocked_shots` | float64 | 98.3% | 18 | median 3 | 0 | 18 |
@@ -1175,38 +1232,38 @@ The ESPN record's own match rows as parsed from the raw archive, before they are
 | 59 | `away_clearances` | float64 | 98.3% | 63 | median 20 | 0 | 62 |
 | 60 | `away_penalty_goals` | float64 | 98.3% | 4 | median 0 | 0 | 3 |
 | 61 | `away_penalty_shots` | float64 | 98.3% | 4 | median 0 | 0 | 3 |
-| 62 | `source_mtime` | float64 | 100.0% | 6,219 | median 1.796e+09 | 1.796e+09 | 1.797e+09 |
-| 63 | `home_xg` | float64 | 87.7% | 4,934 | median 1.357 | 0.0203 | 6.789 |
-| 64 | `away_xg` | float64 | 87.7% | 4,852 | median 1.08 | 0 | 6.368 |
+| 62 | `source_mtime` | float64 | 100.0% | 6,220 | median 1.796e+09 | 1.796e+09 | 1.797e+09 |
+| 63 | `home_xg` | float64 | 87.7% | 4,935 | median 1.358 | 0.0203 | 6.789 |
+| 64 | `away_xg` | float64 | 87.7% | 4,853 | median 1.08 | 0 | 6.368 |
 
 ### `data/external/espn/players.parquet`
 
 The player directory of the record: one row per ESPN athlete id (name, position, date of birth, height, nationality where ESPN holds them).
 
-- **Size:** 251.4 KB · **Written:** 2026-12-07 14:41
+- **Size:** 251.4 KB · **Written:** 2026-12-07 17:27
 - **Named in code by:** `config/settings.py`, `features/espn_features.py`, `scripts/data/build_espn_record.py`, `scripts/data/build_player_metadata.py`, `scripts/fantacalcio/backtest.py`, `scripts/fantacalcio/build_auction_board.py`, `scripts/fantacalcio/build_auction_page.py`, `scripts/prediction/lineup_predictor.py` (+1 more)
-- **Rows:** 4,349 · **Columns:** 25
+- **Rows:** 4,350 · **Columns:** 25
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
-| 1 | `player_id` | int64 | 100.0% | 4,349 | median 2.108e+05 | 2663 | 5.335e+06 |
+| 1 | `player_id` | int64 | 100.0% | 4,350 | median 2.108e+05 | 2663 | 5.335e+06 |
 | 2 | `player_name` | object | 100.0% | 4,331 | 'Javier Zanetti' | — | — |
-| 3 | `first_date` | object | 100.0% | 1,008 | '2010-08-30' | — | — |
+| 3 | `first_date` | object | 100.0% | 1,009 | '2010-08-30' | — | — |
 | 4 | `last_date` | object | 100.0% | 938 | '2014-05-18' | — | — |
 | 5 | `last_team` | object | 100.0% | 41 | 'Inter' | — | — |
 | 6 | `clubs` | int64 | 100.0% | 9 | median 1 | 1 | 9 |
-| 7 | `squads` | int64 | 100.0% | 371 | median 30 | 1 | 603 |
+| 7 | `squads` | int64 | 100.0% | 370 | median 30 | 1 | 603 |
 | 8 | `appearances` | float64 | 72.5% | 309 | median 27 | 1 | 464 |
 | 9 | `starts` | float64 | 72.5% | 270 | median 16 | 0 | 462 |
-| 10 | `minutes` | float64 | 72.5% | 2,250 | median 1496 | 1 | 4.131e+04 |
+| 10 | `minutes` | float64 | 72.5% | 2,253 | median 1496 | 1 | 4.131e+04 |
 | 11 | `goals` | float64 | 72.5% | 88 | median 1 | 0 | 201 |
 | 12 | `assists` | float64 | 72.5% | 63 | median 1 | 0 | 83 |
 | 13 | `shots` | float64 | 72.5% | 350 | median 13 | 0 | 1120 |
 | 14 | `shots_on_target` | float64 | 72.5% | 181 | median 4 | 0 | 465 |
 | 15 | `yellow_cards` | float64 | 72.5% | 79 | median 3 | 0 | 92 |
 | 16 | `red_cards` | float64 | 72.5% | 10 | median 0 | 0 | 9 |
-| 17 | `xg` | float64 | 66.5% | 2,286 | median 1.004 | 0 | 163.4 |
-| 18 | `xa` | float64 | 66.5% | 2,270 | median 0.7801 | 0 | 73.59 |
+| 17 | `xg` | float64 | 66.5% | 2,286 | median 1.008 | 0 | 163.4 |
+| 18 | `xa` | float64 | 66.5% | 2,271 | median 0.7801 | 0 | 73.59 |
 | 19 | `position` | object | 100.0% | 4 | 'M' | — | — |
 | 20 | `date_of_birth` | object | 98.9% | 3,427 | '1973-08-10' | — | — |
 | 21 | `height_cm` | float64 | 89.2% | 20 | median 182.9 | 81.3 | 205.7 |
@@ -1219,76 +1276,76 @@ The player directory of the record: one row per ESPN athlete id (name, position,
 
 When the live page was last asked and what came back (new, unchanged, refused, unreachable, no_lineups), and when it last answered: the 2h gap between requests and the health check read it.
 
-- **Size:** 117 B · **Written:** 2026-12-07 13:47
+- **Size:** 124 B · **Written:** 2026-12-07 16:48
 - **Named in code by:** `scraper/gazzetta_probabili.py`
 - **Top level:** a dict of 3 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'asked_at'` | str | `'2026-12-07T18:47:26.240322+00:00'` |
-| `'outcome'` | str | `'new'` |
+| `'asked_at'` | str | `'2026-12-07T21:48:18.801051+00:00'` |
+| `'outcome'` | str | `'no_lineups'` |
 | `'answered_at'` | str | `'2026-12-07T18:47:26.240322+00:00'` |
 
 ### `data/external/gazzetta/press_lineups.parquet`
 
 The same rows joined to the record: the fixture each capture was written for (`match_id`, `kickoff_utc`, `lead_h` = hours before kickoff) and each name's `player_id` (surname and shirt number against the club's squads; blank when the record cannot say who he is). `scripts/data/press_lineups.py`. The line-up predictor's press inputs.
 
-- **Size:** 126.1 KB · **Written:** 2026-12-07 14:42
+- **Size:** 177.0 KB · **Written:** 2026-12-07 17:28
 - **Named in code by:** `scripts/data/press_lineups.py`, `scripts/prediction/lineup_predictor.py`
-- **Rows:** 22,635 · **Columns:** 16
-- **Seasons:** 2 (2025-2026 → 2026-2027)
+- **Rows:** 32,116 · **Columns:** 16
+- **Seasons:** 3 (2024-2025 → 2026-2027)
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
-| 1 | `captured_at` | datetime64[ns, UTC] | 100.0% | 46 | — | 2025-10-23 | 2026-12-03 |
-| 2 | `match_id` | int64 | 100.0% | 285 | median 4.019e+08 | 7.369e+05 | 4.019e+08 |
-| 3 | `season` | object | 100.0% | 2 | '2025-2026' | — | — |
-| 4 | `kickoff_utc` | datetime64[ns, UTC] | 100.0% | 246 | — | 2025-10-24 | 2026-12-07 |
-| 5 | `lead_h` | float64 | 100.0% | 363 | median 50.66 | 1.861 | 160.5 |
-| 6 | `team` | object | 100.0% | 23 | 'Milan' | — | — |
+| 1 | `captured_at` | datetime64[ns, UTC] | 100.0% | 65 | — | 2025-04-04 | 2026-12-03 |
+| 2 | `match_id` | int64 | 100.0% | 405 | median 4.019e+08 | 7.124e+05 | 4.019e+08 |
+| 3 | `season` | object | 100.0% | 3 | '2024-2025' | — | — |
+| 4 | `kickoff_utc` | datetime64[ns, UTC] | 100.0% | 330 | — | 2025-04-04 | 2026-12-07 |
+| 5 | `lead_h` | float64 | 100.0% | 494 | median 47.26 | 1.556 | 160.5 |
+| 6 | `team` | object | 100.0% | 24 | 'Genoa' | — | — |
 | 7 | `is_home` | bool | 100.0% | 2 | true 50% | — | — |
-| 8 | `formation` | object | 100.0% | 13 | '3-5-2' | — | — |
-| 9 | `coach` | object | 100.0% | 43 | 'Allegri' | — | — |
-| 10 | `name` | object | 100.0% | 1,070 | 'Maignan' | — | — |
-| 11 | `number` | float64 | 84.6% | 97 | median 21 | 1 | 99 |
-| 12 | `player_id` | Int64 | 98.5% | 925 | median 2.834e+05 | 6729 | 5.331e+06 |
+| 8 | `formation` | object | 100.0% | 13 | '4-2-3-1' | — | — |
+| 9 | `coach` | object | 100.0% | 53 | 'Vieira' | — | — |
+| 10 | `name` | object | 100.0% | 1,287 | 'Leali' | — | — |
+| 11 | `number` | float64 | 84.6% | 98 | median 20 | 1 | 99 |
+| 12 | `player_id` | Int64 | 98.3% | 1,115 | median 2.779e+05 | 6729 | 5.331e+06 |
 | 13 | `role` | object | 100.0% | 5 | 'starter' | — | — |
-| 14 | `note` | object | 13.8% | 108 | "rientra all'11ª giornata" | — | — |
+| 14 | `note` | object | 13.3% | 144 | 'da valutare' | — | — |
 | 15 | `warned` | bool | 100.0% | 2 | true 3% | — | — |
-| 16 | `ballot_pct` | float64 | 9.5% | 13 | median 45 | 15 | 80 |
+| 16 | `ballot_pct` | float64 | 9.9% | 13 | median 45 | 15 | 80 |
 
 ### `data/external/gazzetta/probabili.parquet`
 
 The press's probable line-ups as parsed from the captures: one row per man per club per match per capture (role: starter, bench, out, banned, other; the shirt number; the share of a contested place). Names as the paper writes them, no ids (`scraper.gazzetta_probabili.build_table`, incremental: a capture is parsed once).
 
-- **Size:** 104.7 KB · **Written:** 2026-12-07 14:42
+- **Size:** 138.5 KB · **Written:** 2026-12-07 17:28
 - **Named in code by:** `scraper/gazzetta_probabili.py`, `scripts/data/press_lineups.py`
-- **Rows:** 23,054 · **Columns:** 16
+- **Rows:** 32,682 · **Columns:** 16
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
-| 1 | `captured_at` | datetime64[ns, UTC] | 100.0% | 48 | — | 2025-10-23 | 2026-12-07 |
-| 2 | `home` | object | 100.0% | 23 | 'Cremonese' | — | — |
-| 3 | `away` | object | 100.0% | 23 | 'Atalanta' | — | — |
-| 4 | `when` | object | 100.0% | 245 | 'Sabato 25/10 Ore: 20:45' | — | — |
-| 5 | `updated` | object | 100.0% | 319 | 'Ultimo aggiornamento: 23 ott… | — | — |
-| 6 | `team` | object | 100.0% | 23 | 'Atalanta' | — | — |
+| 1 | `captured_at` | datetime64[ns, UTC] | 100.0% | 68 | — | 2025-04-04 | 2026-12-07 |
+| 2 | `home` | object | 100.0% | 24 | 'Atalanta' | — | — |
+| 3 | `away` | object | 100.0% | 24 | 'Lazio' | — | — |
+| 4 | `when` | object | 100.0% | 332 | 'Domenica 6/4 Ore: 18:00' | — | — |
+| 5 | `updated` | object | 100.0% | 462 | 'Ultimo aggiornamento: 3 apri… | — | — |
+| 6 | `team` | object | 100.0% | 24 | 'Atalanta' | — | — |
 | 7 | `is_home` | bool | 100.0% | 2 | true 50% | — | — |
 | 8 | `formation` | object | 100.0% | 13 | '3-4-1-2' | — | — |
-| 9 | `coach` | object | 100.0% | 43 | 'Juric' | — | — |
-| 10 | `name` | object | 100.0% | 1,073 | 'Carnesecchi' | — | — |
-| 11 | `number` | float64 | 84.5% | 97 | median 21 | 1 | 99 |
+| 9 | `coach` | object | 100.0% | 53 | 'Gasperini' | — | — |
+| 10 | `name` | object | 100.0% | 1,291 | 'Carnesecchi' | — | — |
+| 11 | `number` | float64 | 84.5% | 98 | median 20 | 1 | 99 |
 | 12 | `role` | object | 100.0% | 5 | 'starter' | — | — |
-| 13 | `note` | object | 13.7% | 108 | 'da valutare' | — | — |
+| 13 | `note` | object | 13.3% | 144 | 'rientra alla 35ª' | — | — |
 | 14 | `warned` | bool | 100.0% | 2 | true 3% | — | — |
-| 15 | `ballot_pct` | float64 | 9.6% | 13 | median 45 | 15 | 80 |
-| 16 | `ballot_with` | object | 9.6% | 542 | 'Vitik' | — | — |
+| 15 | `ballot_pct` | float64 | 10.0% | 13 | median 45 | 15 | 80 |
+| 16 | `ballot_with` | object | 10.0% | 670 | 'Brescianini' | — | — |
 
 ### `data/external/gazzetta/wayback_index.json`
 
 The Internet Archive's list of captures of the page (stamp, status, digest): what the backfill still has to ask for.
 
-- **Size:** 347.2 KB · **Written:** 2026-12-07 14:35
+- **Size:** 347.2 KB · **Written:** 2026-12-07 16:32
 - **Named in code by:** `scraper/gazzetta_probabili.py`
 - **Top level:** a list of 2,454
 - **A record's fields:** `timestamp`, `original`, `digest`
@@ -1341,16 +1398,16 @@ football-data.co.uk's season file: results and closing prices from several books
 
 One row per shot with its coordinates (2012-13 on) and our shot model's xG (`data/models/shot_xg/`). `match_id` is a STRING here and an int in the other tables.
 
-- **Size:** 3.1 MB · **Written:** 2026-12-07 14:30
+- **Size:** 3.1 MB · **Written:** 2026-12-07 16:49
 - **Named in code by:** `features/_utils.py`, `features/build.py`, `features/espn_features.py`, `features/shot_level_xg.py`, `scripts/betting/player_predictions.py`, `scripts/data/build_espn_record.py`, `scripts/data/write_shot_level_xg.py`, `scripts/models/goal_process.py` (+2 more)
-- **Rows:** 140,820 · **Columns:** 37
+- **Rows:** 140,852 · **Columns:** 37
 - **Seasons:** 15 (2012-2013 → 2026-2027)
-- **`source`:** espn 140,820
+- **`source`:** espn 140,852
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
 | 1 | `season` | object | 100.0% | 15 | '2012-2013' | — | — |
-| 2 | `match_id` | object | 100.0% | 5,455 | '352087' | — | — |
+| 2 | `match_id` | object | 100.0% | 5,456 | '352087' | — | — |
 | 3 | `is_home` | bool | 100.0% | 2 | true 55% | — | — |
 | 4 | `player_id` | float64 | 99.9% | 2,335 | median 1.648e+05 | 2663 | 3.123e+06 |
 | 5 | `player_name` | object | 100.0% | 2,409 | 'Manuel Pasqual' | — | — |
@@ -1362,12 +1419,12 @@ One row per shot with its coordinates (2012-13 on) and our shot model's xG (`dat
 | 11 | `situation` | object | 100.0% | 7 | 'assisted' | — | — |
 | 12 | `body_part` | object | 100.0% | 4 | 'right-foot' | — | — |
 | 13 | `shot_type` | object | 100.0% | 5 | 'miss' | — | — |
-| 14 | `xg` | float64 | 100.0% | 6,606 | median 0.0597 | 0.0001 | 0.9789 |
+| 14 | `xg` | float64 | 100.0% | 6,607 | median 0.0597 | 0.0001 | 0.9789 |
 | 15 | `xgot` | object | 0.0% | 0 | — | — | — |
 | 16 | `is_goal` | int64 | 100.0% | 2 | median 0 | 0 | 1 |
 | 17 | `time` | int64 | 100.0% | 90 | median 50 | 1 | 90 |
-| 18 | `distance` | float64 | 96.8% | 20,956 | median 19.77 | 0.583 | 81.18 |
-| 19 | `angle` | float64 | 96.8% | 33,447 | median 32.71 | 0 | 90 |
+| 18 | `distance` | float64 | 96.8% | 20,958 | median 19.77 | 0.583 | 81.18 |
+| 19 | `angle` | float64 | 96.8% | 33,457 | median 32.71 | 0 | 90 |
 | 20 | `is_header` | int64 | 100.0% | 2 | median 0 | 0 | 1 |
 | 21 | `is_right` | int64 | 100.0% | 2 | median 0 | 0 | 1 |
 | 22 | `is_left` | int64 | 100.0% | 2 | median 0 | 0 | 1 |
@@ -1375,7 +1432,7 @@ One row per shot with its coordinates (2012-13 on) and our shot model's xG (`dat
 | 24 | `is_freekick` | int64 | 100.0% | 2 | median 0 | 0 | 1 |
 | 25 | `is_set_piece` | int64 | 100.0% | 2 | median 0 | 0 | 1 |
 | 26 | `is_fast_break` | int64 | 100.0% | 2 | median 0 | 0 | 1 |
-| 27 | `xg_predicted` | float64 | 100.0% | 6,606 | median 0.0597 | 0.0001 | 0.9789 |
+| 27 | `xg_predicted` | float64 | 100.0% | 6,607 | median 0.0597 | 0.0001 | 0.9789 |
 | 28 | `source` | object | 100.0% | 1 | 'espn' | — | — |
 | 29 | `minute` | int64 | 100.0% | 90 | median 50 | 1 | 90 |
 | 30 | `added_time` | int64 | 100.0% | 16 | median 0 | 0 | 15 |
@@ -1392,7 +1449,7 @@ One row per shot with its coordinates (2012-13 on) and our shot model's xG (`dat
 The season calendar as ESPN lists it (old path), one file per season: every fixture with its kickoff, status and `roundInfo.round`. The prediction run and the fixture rows list their fixtures from the current one.
 
 - **Family:** 17 files, `fixtures_2010_2011.json` → `fixtures_2026_2027.json` (2.0 MB in all); audited: `fixtures_2026_2027.json`
-- **Size:** 111.9 KB · **Written:** 2026-12-07 14:41
+- **Size:** 112.0 KB · **Written:** 2026-12-07 17:27
 - **Named in code by:** `features/build.py`, `scripts/data/build_espn_record.py`, `scripts/data/live_monitor.py`, `scripts/data/matchday_updater.py`, `scripts/data/press_lineups.py`, `scripts/data/scrape_sofascore.py`, `scripts/fantacalcio/xi_advisor.py`, `scripts/pipeline/health_check.py` (+5 more)
 - **Top level:** a list of 380
 - **A record's fields:** `id`, `homeTeam`, `awayTeam`, `startTimestamp`, `status`, `homeScore`, `awayScore`, `roundInfo`, `venue`, `source`
@@ -1401,14 +1458,14 @@ The season calendar as ESPN lists it (old path), one file per season: every fixt
 
 The event timeline (old path, ESPN rows): goals, cards, substitutions with their minute; `card_type: yellowRed` for a second yellow.
 
-- **Size:** 784.0 KB · **Written:** 2026-12-07 14:30
+- **Size:** 784.2 KB · **Written:** 2026-12-07 16:49
 - **Named in code by:** `features/card_timing.py`, `scraper/sofascore_events.py`, `scripts/data/build_espn_record.py`, `scripts/data/live_espn.py`, `scripts/data/matchday_updater.py`, `scripts/models/goal_process.py`, `scripts/pipeline/health_check.py`, `web/advisor.py` (+1 more)
-- **Rows:** 88,779 · **Columns:** 15
-- **`source`:** espn 88,779
+- **Rows:** 88,796 · **Columns:** 15
+- **`source`:** espn 88,796
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
-| 1 | `match_id` | int64 | 100.0% | 6,217 | median 5.542e+05 | 3.046e+05 | 4.019e+08 |
+| 1 | `match_id` | int64 | 100.0% | 6,218 | median 5.542e+05 | 3.046e+05 | 4.019e+08 |
 | 2 | `incident_type` | object | 100.0% | 3 | 'substitution' | — | — |
 | 3 | `incident_class` | object | 100.0% | 6 | 'regular' | — | — |
 | 4 | `minute` | int64 | 100.0% | 90 | median 66 | 1 | 90 |
@@ -1428,17 +1485,17 @@ The event timeline (old path, ESPN rows): goals, cards, substitutions with their
 
 Per-team per-match stats (old path, ESPN rows): possession, shots, corners, fouls, cards, offsides, saves.
 
-- **Size:** 650.6 KB · **Written:** 2026-12-07 14:30
+- **Size:** 650.7 KB · **Written:** 2026-12-07 16:49
 - **Named in code by:** `scripts/data/build_espn_record.py`, `web/app.py`
-- **Rows:** 34,244 · **Columns:** 37
+- **Rows:** 34,250 · **Columns:** 37
 - **`date`:** 2010-08-28 → 2026-12-07
 - **Seasons:** 17 (2010-2011 → 2026-2027)
-- **`source`:** espn 34,244
+- **`source`:** espn 34,250
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
 | 1 | `season` | object | 100.0% | 17 | '2010-2011' | — | — |
-| 2 | `match_id` | int64 | 100.0% | 6,212 | median 5.228e+05 | 3.046e+05 | 4.019e+08 |
+| 2 | `match_id` | int64 | 100.0% | 6,213 | median 5.228e+05 | 3.046e+05 | 4.019e+08 |
 | 3 | `date` | object | 100.0% | 1,795 | '2010-08-28' | — | — |
 | 4 | `round` | Int64 | 100.0% | 38 | median 19 | 1 | 38 |
 | 5 | `home_team` | object | 100.0% | 41 | 'Udinese' | — | — |
@@ -1472,24 +1529,24 @@ Per-team per-match stats (old path, ESPN rows): possession, shots, corners, foul
 | 33 | `clearances` | float64 | 35.7% | 63 | median 18 | 0 | 62 |
 | 34 | `penalty_goals` | float64 | 35.7% | 5 | median 0 | 0 | 4 |
 | 35 | `penalty_shots` | float64 | 35.7% | 4 | median 0 | 0 | 3 |
-| 36 | `xg` | float64 | 95.6% | 16,550 | median 0.728 | 0 | 6.789 |
+| 36 | `xg` | float64 | 95.6% | 16,551 | median 0.728 | 0 | 6.789 |
 | 37 | `source` | object | 100.0% | 1 | 'espn' | — | — |
 
 ### `data/external/sofascore/player_match_stats.parquet`
 
 **The player table** (old path, ESPN rows): one row per player per match with what ESPN counts (minutes, goals, assists, shots, shots on target, fouls, cards, saves; `second_yellow`). No passes, tackles, duels or ratings: ESPN has none.
 
-- **Size:** 2.0 MB · **Written:** 2026-12-07 14:30
+- **Size:** 2.0 MB · **Written:** 2026-12-07 16:49
 - **Named in code by:** `features/_utils.py`, `features/build.py`, `features/espn_features.py`, `features/player_xg_model.py`, `features/referee.py`, `features/suspensions.py`, `features/transfer_impact_analysis.py`, `scripts/analysis/player_history.py` (+10 more)
-- **Rows:** 181,443 · **Columns:** 35
+- **Rows:** 181,474 · **Columns:** 35
 - **`date`:** 2010-08-28 → 2026-12-07
 - **Seasons:** 17 (2010-2011 → 2026-2027)
-- **`source`:** espn 181,443
+- **`source`:** espn 181,474
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
 | 1 | `season` | object | 100.0% | 17 | '2010-2011' | — | — |
-| 2 | `match_id` | int64 | 100.0% | 6,217 | median 5.227e+05 | 3.046e+05 | 4.019e+08 |
+| 2 | `match_id` | int64 | 100.0% | 6,218 | median 5.227e+05 | 3.046e+05 | 4.019e+08 |
 | 3 | `date` | object | 100.0% | 1,798 | '2010-08-28' | — | — |
 | 4 | `round` | Int64 | 100.0% | 38 | median 19 | 1 | 38 |
 | 5 | `home_team` | object | 100.0% | 41 | 'Udinese' | — | — |
@@ -1520,25 +1577,25 @@ Per-team per-match stats (old path, ESPN rows): possession, shots, corners, foul
 | 30 | `own_goals` | float64 | 99.9% | 2 | median 0 | 0 | 1 |
 | 31 | `goals_conceded` | float64 | 6.8% | 9 | median 1 | 0 | 8 |
 | 32 | `shots_faced` | float64 | 6.8% | 34 | median 0 | 0 | 43 |
-| 33 | `xg` | float64 | 87.8% | 9,380 | median 0 | 0 | 4.089 |
-| 34 | `xa` | float64 | 88.4% | 7,261 | median 0 | 0 | 2.45 |
+| 33 | `xg` | float64 | 87.8% | 9,382 | median 0 | 0 | 4.089 |
+| 34 | `xa` | float64 | 88.4% | 7,263 | median 0 | 0 | 2.45 |
 | 35 | `source` | object | 100.0% | 1 | 'espn' | — | — |
 
 ### `data/external/sofascore/shotmap_stats.parquet`
 
 Per-team per-match shot aggregates built from the shot rows (counts, xG, situations).
 
-- **Size:** 380.4 KB · **Written:** 2026-12-07 14:30
+- **Size:** 380.4 KB · **Written:** 2026-12-07 16:49
 - **Named in code by:** `features/shot_level_xg.py`, `scripts/data/build_espn_record.py`, `scripts/data/write_shot_level_xg.py`
-- **Rows:** 10,910 · **Columns:** 31
+- **Rows:** 10,912 · **Columns:** 31
 - **`date`:** 2012-08-25 → 2026-12-07
 - **Seasons:** 15 (2012-2013 → 2026-2027)
-- **`source`:** espn 10,910
+- **`source`:** espn 10,912
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
 | 1 | `season` | object | 100.0% | 15 | '2012-2013' | — | — |
-| 2 | `match_id` | int64 | 100.0% | 5,455 | median 5.543e+05 | 3.517e+05 | 4.019e+08 |
+| 2 | `match_id` | int64 | 100.0% | 5,456 | median 5.543e+05 | 3.517e+05 | 4.019e+08 |
 | 3 | `date` | object | 100.0% | 1,618 | '2013-05-19' | — | — |
 | 4 | `round` | object | 0.0% | 0 | — | — | — |
 | 5 | `home_team` | object | 100.0% | 39 | 'Siena' | — | — |
@@ -1557,10 +1614,10 @@ Per-team per-match shot aggregates built from the shot rows (counts, xG, situati
 | 18 | `shots_set_piece` | int64 | 100.0% | 13 | median 2 | 0 | 12 |
 | 19 | `shots_counter` | int64 | 100.0% | 6 | median 0 | 0 | 5 |
 | 20 | `shots_penalty` | int64 | 100.0% | 4 | median 0 | 0 | 3 |
-| 21 | `total_xg` | float64 | 100.0% | 8,816 | median 1.211 | 0 | 6.789 |
+| 21 | `total_xg` | float64 | 100.0% | 8,818 | median 1.211 | 0 | 6.789 |
 | 22 | `total_xgot` | float64 | 100.0% | 1 | median 0 | 0 | 0 |
 | 23 | `avg_shot_xg` | float64 | 100.0% | 2,038 | median 0.0955 | 0 | 0.7768 |
-| 24 | `max_shot_xg` | float64 | 100.0% | 4,983 | median 0.3281 | 0 | 0.9789 |
+| 24 | `max_shot_xg` | float64 | 100.0% | 4,984 | median 0.3281 | 0 | 0.9789 |
 | 25 | `goals_from_shots` | int64 | 100.0% | 10 | median 1 | 0 | 9 |
 | 26 | `big_chance_shots` | object | 0.0% | 0 | — | — | — |
 | 27 | `avg_shot_distance` | float64 | 99.9% | 1,571 | median 19.91 | 7.39 | 35.43 |
@@ -1693,15 +1750,15 @@ Arrivals and departures with fees, one file per season.
 
 **The training frame.** One row per played match, every column a value known before kickoff (`python cli.py features`, 38 steps). Signed with the feature code that built it.
 
-- **Size:** 19.5 MB · **Written:** 2026-12-07 14:31
+- **Size:** 19.5 MB · **Written:** 2026-12-07 16:50
 - **Named in code by:** `features/build.py`, `ml/feature_selection.py`, `scraper/weather.py`, `scripts/fantacalcio/xi_advisor.py`, `scripts/models/goal_process.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/run_full_pipeline.py`, `storage/paths.py`
-- **Rows:** 8,119 · **Columns:** 963
+- **Rows:** 8,120 · **Columns:** 963
 - **`match_date`:** 2005-08-27 → 2026-12-07
 - **Seasons:** 22 (2005-2006 → 2026-2027)
 
 | # | Column | Dtype | Filled % | Distinct | Sample | Min | Max |
 |---|---|---|---|---|---|---|---|
-| 1 | `match_id` | object | 100.0% | 8,119 | '2005-08-27_Fiorentina_Sampdo… | — | — |
+| 1 | `match_id` | object | 100.0% | 8,120 | '2005-08-27_Fiorentina_Sampdo… | — | — |
 | 2 | `season` | object | 100.0% | 22 | '2005-2006' | — | — |
 | 3 | `league` | object | 100.0% | 1 | 'serie_a' | — | — |
 | 4 | `match_date` | datetime64[ns] | 100.0% | 2,162 | — | 2005-08-27 | 2026-12-07 |
@@ -1730,13 +1787,13 @@ Arrivals and departures with fees, one file per season.
 | 27 | `home_shots_on_target_count` | float64 | 99.8% | 18 | median 5 | 0 | 18 |
 | 28 | `away_shots_on_target_total` | float64 | 99.8% | 34 | median 11 | 0 | 34 |
 | 29 | `away_shots_on_target_count` | float64 | 99.8% | 17 | median 4 | 0 | 16 |
-| 30 | `home_shots_on_target` | float64 | 99.8% | 210 | median 36.36 | 0 | 100 |
+| 30 | `home_shots_on_target` | float64 | 99.8% | 211 | median 36.36 | 0 | 100 |
 | 31 | `away_shots_on_target` | float64 | 99.7% | 168 | median 35.71 | 0 | 250 |
 | 32 | `home_ht_score` | float64 | 100.0% | 6 | median 0 | 0 | 5 |
 | 33 | `away_ht_score` | float64 | 100.0% | 6 | median 0 | 0 | 5 |
-| 34 | `home_xg` | float64 | 67.2% | 4,934 | median 1.357 | 0.0203 | 6.789 |
-| 35 | `away_xg` | float64 | 67.2% | 4,852 | median 1.08 | 0 | 6.368 |
-| 36 | `home_possession` | float64 | 75.3% | 524 | median 50.5 | 19.7 | 81.8 |
+| 34 | `home_xg` | float64 | 67.2% | 4,935 | median 1.358 | 0.0203 | 6.789 |
+| 35 | `away_xg` | float64 | 67.2% | 4,853 | median 1.08 | 0 | 6.368 |
+| 36 | `home_possession` | float64 | 75.3% | 524 | median 50.55 | 19.7 | 81.8 |
 | 37 | `away_possession` | float64 | 75.3% | 524 | median 49.5 | 18.2 | 80.3 |
 | 38 | `home_passing_accuracy` | float64 | 75.3% | 350 | median 81.4 | 47.9 | 93.8 |
 | 39 | `away_passing_accuracy` | float64 | 75.3% | 357 | median 80.9 | 46.2 | 94.6 |
@@ -1762,8 +1819,8 @@ Arrivals and departures with fees, one file per season.
 | 59 | `result` | object | 100.0% | 3 | 'H' | — | — |
 | 60 | `home_roll_3_goals_scored` | float64 | 97.3% | 21 | median 1.333 | 0 | 6 |
 | 61 | `home_roll_3_goals_conceded` | float64 | 97.3% | 20 | median 1.333 | 0 | 5 |
-| 62 | `home_roll_3_xg_for` | float64 | 65.4% | 5,167 | median 1.243 | 0.0581 | 4.368 |
-| 63 | `home_roll_3_xg_against` | float64 | 65.4% | 5,170 | median 1.313 | 0.1101 | 5.176 |
+| 62 | `home_roll_3_xg_for` | float64 | 65.4% | 5,168 | median 1.243 | 0.0581 | 4.368 |
+| 63 | `home_roll_3_xg_against` | float64 | 65.4% | 5,171 | median 1.313 | 0.1101 | 5.176 |
 | 64 | `home_roll_3_possession` | float64 | 74.2% | 1,900 | median 49.8 | 19.7 | 80.3 |
 | 65 | `home_roll_3_passing_accuracy` | float64 | 74.2% | 1,355 | median 80.53 | 55.1 | 93.95 |
 | 66 | `home_roll_3_shots_on_target` | float64 | 97.3% | 49 | median 4.333 | 0 | 15 |
@@ -1778,9 +1835,9 @@ Arrivals and departures with fees, one file per season.
 | 75 | `home_roll_3_win_rate` | float64 | 97.3% | 5 | median 0.3333 | 0 | 1 |
 | 76 | `home_roll_5_goals_scored` | float64 | 97.3% | 41 | median 1.2 | 0 | 6 |
 | 77 | `home_roll_5_goals_conceded` | float64 | 97.3% | 42 | median 1.333 | 0 | 5 |
-| 78 | `home_roll_5_xg_for` | float64 | 65.4% | 5,184 | median 1.263 | 0.0581 | 4.368 |
-| 79 | `home_roll_5_xg_against` | float64 | 65.4% | 5,196 | median 1.315 | 0.1101 | 5.176 |
-| 80 | `home_roll_5_possession` | float64 | 74.3% | 2,476 | median 49.76 | 19.7 | 80.3 |
+| 78 | `home_roll_5_xg_for` | float64 | 65.4% | 5,185 | median 1.263 | 0.0581 | 4.368 |
+| 79 | `home_roll_5_xg_against` | float64 | 65.4% | 5,197 | median 1.315 | 0.1101 | 5.176 |
+| 80 | `home_roll_5_possession` | float64 | 74.3% | 2,477 | median 49.76 | 19.7 | 80.3 |
 | 81 | `home_roll_5_passing_accuracy` | float64 | 74.2% | 2,013 | median 80.42 | 55.1 | 91.9 |
 | 82 | `home_roll_5_shots_on_target` | float64 | 97.3% | 94 | median 4.4 | 0 | 15 |
 | 83 | `home_roll_5_tackles` | float64 | 74.3% | 202 | median 16.8 | 0 | 36 |
@@ -1794,9 +1851,9 @@ Arrivals and departures with fees, one file per season.
 | 91 | `home_roll_5_win_rate` | float64 | 97.3% | 11 | median 0.4 | 0 | 1 |
 | 92 | `home_roll_10_goals_scored` | float64 | 97.3% | 102 | median 1.25 | 0 | 6 |
 | 93 | `home_roll_10_goals_conceded` | float64 | 97.3% | 97 | median 1.3 | 0 | 5 |
-| 94 | `home_roll_10_xg_for` | float64 | 65.4% | 5,256 | median 1.274 | 0.0581 | 4.368 |
-| 95 | `home_roll_10_xg_against` | float64 | 65.4% | 5,257 | median 1.315 | 0.1101 | 5.176 |
-| 96 | `home_roll_10_possession` | float64 | 74.3% | 3,692 | median 49.75 | 19.7 | 80.3 |
+| 94 | `home_roll_10_xg_for` | float64 | 65.4% | 5,257 | median 1.274 | 0.0581 | 4.368 |
+| 95 | `home_roll_10_xg_against` | float64 | 65.4% | 5,258 | median 1.316 | 0.1101 | 5.176 |
+| 96 | `home_roll_10_possession` | float64 | 74.3% | 3,693 | median 49.75 | 19.7 | 80.3 |
 | 97 | `home_roll_10_passing_accuracy` | float64 | 74.3% | 3,144 | median 80.34 | 55.1 | 91.9 |
 | 98 | `home_roll_10_shots_on_target` | float64 | 97.3% | 228 | median 4.3 | 0 | 15 |
 | 99 | `home_roll_10_tackles` | float64 | 74.3% | 459 | median 16.8 | 0 | 36 |
@@ -1811,50 +1868,50 @@ Arrivals and departures with fees, one file per season.
 | 108 | `home_roll_5_goals_scored_std` | float64 | 91.9% | 310 | median 1 | 0 | 3.786 |
 | 109 | `home_roll_5_goals_conceded_std` | float64 | 91.9% | 312 | median 1 | 0 | 3.367 |
 | 110 | `home_roll_5_shots_on_target_std` | float64 | 91.9% | 990 | median 2.074 | 0 | 6.058 |
-| 111 | `home_roll_5_xg_for_std` | float64 | 61.7% | 5,010 | median 0.6189 | 0.02906 | 2.588 |
+| 111 | `home_roll_5_xg_for_std` | float64 | 61.7% | 5,011 | median 0.619 | 0.02906 | 2.588 |
 | 112 | `home_roll_5_points_std` | float64 | 91.9% | 135 | median 1.304 | 0 | 1.732 |
 | 113 | `home_roll_10_goals_scored_std` | float64 | 91.9% | 921 | median 1.033 | 0 | 3.786 |
 | 114 | `home_roll_10_goals_conceded_std` | float64 | 91.9% | 909 | median 1.059 | 0 | 3.367 |
 | 115 | `home_roll_10_shots_on_target_std` | float64 | 91.9% | 2,429 | median 2.163 | 0 | 5.568 |
-| 116 | `home_roll_10_xg_for_std` | float64 | 61.7% | 5,010 | median 0.6506 | 0.02906 | 2.106 |
+| 116 | `home_roll_10_xg_for_std` | float64 | 61.7% | 5,011 | median 0.6508 | 0.02906 | 2.106 |
 | 117 | `home_roll_10_points_std` | float64 | 91.9% | 398 | median 1.252 | 0 | 1.732 |
 | 118 | `home_goals_scored_trend` | float64 | 97.3% | 373 | median 0 | -1.867 | 2.167 |
 | 119 | `home_goals_conceded_trend` | float64 | 97.3% | 364 | median 0 | -1.667 | 2.2 |
 | 120 | `home_shots_on_target_trend` | float64 | 97.3% | 697 | median 0 | -4.875 | 4.433 |
-| 121 | `home_xg_for_trend` | float64 | 65.4% | 4,855 | median 0 | -1.289 | 1.691 |
+| 121 | `home_xg_for_trend` | float64 | 65.4% | 4,856 | median 0 | -1.289 | 1.691 |
 | 122 | `home_points_trend` | float64 | 97.3% | 337 | median 0 | -1.9 | 1.9 |
 | 123 | `home_venue_roll_3_goals_scored` | float64 | 99.4% | 19 | median 1.333 | 0 | 5 |
 | 124 | `home_venue_roll_3_goals_conceded` | float64 | 99.4% | 18 | median 1 | 0 | 5.5 |
-| 125 | `home_venue_roll_3_xg_for` | float64 | 66.8% | 5,356 | median 1.412 | 0.1101 | 3.854 |
-| 126 | `home_venue_roll_3_xg_against` | float64 | 66.8% | 5,332 | median 1.167 | 0.0581 | 3.991 |
+| 125 | `home_venue_roll_3_xg_for` | float64 | 66.8% | 5,357 | median 1.412 | 0.1101 | 3.854 |
+| 126 | `home_venue_roll_3_xg_against` | float64 | 66.8% | 5,333 | median 1.168 | 0.0581 | 3.991 |
 | 127 | `home_venue_roll_3_points` | float64 | 99.4% | 11 | median 1.667 | 0 | 3 |
 | 128 | `home_venue_roll_3_clean_sheet` | float64 | 99.4% | 5 | median 0.3333 | 0 | 1 |
 | 129 | `home_venue_roll_5_goals_scored` | float64 | 99.4% | 37 | median 1.4 | 0 | 4.6 |
 | 130 | `home_venue_roll_5_goals_conceded` | float64 | 99.4% | 36 | median 1.2 | 0 | 5.5 |
-| 131 | `home_venue_roll_5_xg_for` | float64 | 66.8% | 5,298 | median 1.42 | 0.1101 | 3.293 |
-| 132 | `home_venue_roll_5_xg_against` | float64 | 66.8% | 5,302 | median 1.18 | 0.0581 | 3.991 |
+| 131 | `home_venue_roll_5_xg_for` | float64 | 66.8% | 5,299 | median 1.421 | 0.1101 | 3.293 |
+| 132 | `home_venue_roll_5_xg_against` | float64 | 66.8% | 5,303 | median 1.18 | 0.0581 | 3.991 |
 | 133 | `home_venue_roll_5_points` | float64 | 99.4% | 28 | median 1.6 | 0 | 3 |
 | 134 | `home_venue_roll_5_clean_sheet` | float64 | 99.4% | 11 | median 0.4 | 0 | 1 |
 | 135 | `home_venue_roll_10_goals_scored` | float64 | 99.4% | 88 | median 1.4 | 0 | 3.4 |
 | 136 | `home_venue_roll_10_goals_conceded` | float64 | 99.4% | 86 | median 1.1 | 0 | 5.5 |
-| 137 | `home_venue_roll_10_xg_for` | float64 | 66.8% | 5,352 | median 1.428 | 0.1101 | 3.053 |
-| 138 | `home_venue_roll_10_xg_against` | float64 | 66.8% | 5,336 | median 1.179 | 0.0581 | 3.991 |
+| 137 | `home_venue_roll_10_xg_for` | float64 | 66.8% | 5,353 | median 1.428 | 0.1101 | 3.053 |
+| 138 | `home_venue_roll_10_xg_against` | float64 | 66.8% | 5,337 | median 1.179 | 0.0581 | 3.991 |
 | 139 | `home_venue_roll_10_points` | float64 | 99.4% | 78 | median 1.6 | 0 | 3 |
 | 140 | `home_venue_roll_10_clean_sheet` | float64 | 99.4% | 30 | median 0.3 | 0 | 1 |
-| 141 | `home_xg_diff_roll_3` | float64 | 67.0% | 5,415 | median -0.02403 | -2.326 | 2.989 |
-| 142 | `home_xg_against_diff_roll_3` | float64 | 67.0% | 5,423 | median 0.004267 | -2.791 | 3.51 |
-| 143 | `home_xg_diff_roll_5` | float64 | 67.0% | 5,425 | median -0.00386 | -1.859 | 1.831 |
-| 144 | `home_xg_against_diff_roll_5` | float64 | 67.0% | 5,424 | median 0.00782 | -1.952 | 3.51 |
-| 145 | `home_xg_diff_roll_10` | float64 | 67.0% | 5,429 | median 0.00274 | -1.313 | 1.77 |
-| 146 | `home_xg_against_diff_roll_10` | float64 | 67.0% | 5,435 | median 0.01537 | -1.606 | 3.51 |
-| 147 | `home_xg_for_cumulative` | float64 | 65.4% | 5,294 | median 1.271 | 0.0581 | 4.368 |
-| 148 | `home_xg_against_cumulative` | float64 | 65.4% | 5,297 | median 1.311 | 0.1101 | 5.176 |
-| 149 | `home_goals_minus_xg_cumulative` | float64 | 65.4% | 5,291 | median 0.0828 | -21.83 | 30.47 |
-| 150 | `home_goals_conceded_minus_xga_cumulative` | float64 | 65.4% | 5,294 | median 0.2901 | -17.41 | 24.95 |
-| 151 | `home_attack_strength` | float64 | 100.0% | 6,671 | median 0.963 | 0 | 4.848 |
-| 152 | `home_defense_strength` | float64 | 100.0% | 6,573 | median 1 | 0 | 4.848 |
-| 153 | `home_xg_attack_strength` | float64 | 100.0% | 5,311 | median 1 | 0.05912 | 3.194 |
-| 154 | `home_xg_defense_strength` | float64 | 100.0% | 5,311 | median 1 | 0.1101 | 4.194 |
+| 141 | `home_xg_diff_roll_3` | float64 | 67.0% | 5,416 | median -0.02425 | -2.326 | 2.989 |
+| 142 | `home_xg_against_diff_roll_3` | float64 | 67.0% | 5,424 | median 0.0046 | -2.791 | 3.51 |
+| 143 | `home_xg_diff_roll_5` | float64 | 67.0% | 5,426 | median -0.00395 | -1.859 | 1.831 |
+| 144 | `home_xg_against_diff_roll_5` | float64 | 67.0% | 5,425 | median 0.00785 | -1.952 | 3.51 |
+| 145 | `home_xg_diff_roll_10` | float64 | 67.0% | 5,430 | median 0.002725 | -1.313 | 1.77 |
+| 146 | `home_xg_against_diff_roll_10` | float64 | 67.0% | 5,436 | median 0.01539 | -1.606 | 3.51 |
+| 147 | `home_xg_for_cumulative` | float64 | 65.4% | 5,295 | median 1.271 | 0.0581 | 4.368 |
+| 148 | `home_xg_against_cumulative` | float64 | 65.4% | 5,298 | median 1.312 | 0.1101 | 5.176 |
+| 149 | `home_goals_minus_xg_cumulative` | float64 | 65.4% | 5,292 | median 0.0807 | -21.83 | 30.47 |
+| 150 | `home_goals_conceded_minus_xga_cumulative` | float64 | 65.4% | 5,295 | median 0.2906 | -17.41 | 24.95 |
+| 151 | `home_attack_strength` | float64 | 100.0% | 6,672 | median 0.963 | 0 | 4.848 |
+| 152 | `home_defense_strength` | float64 | 100.0% | 6,574 | median 1 | 0 | 4.848 |
+| 153 | `home_xg_attack_strength` | float64 | 100.0% | 5,312 | median 1 | 0.05912 | 3.194 |
+| 154 | `home_xg_defense_strength` | float64 | 100.0% | 5,312 | median 1 | 0.1101 | 4.194 |
 | 155 | `home_rest_days` | float64 | 97.3% | 19 | median 7 | 3 | 21 |
 | 156 | `home_is_congested` | bool | 100.0% | 2 | true 10% | — | — |
 | 157 | `home_win_streak` | float64 | 99.8% | 17 | median 0 | 0 | 17 |
@@ -1865,29 +1922,29 @@ Arrivals and departures with fees, one file per season.
 | 162 | `home_clean_sheet_streak` | float64 | 99.8% | 11 | median 0 | 0 | 10 |
 | 163 | `home_form_points_3` | float64 | 99.8% | 9 | median 4 | 0 | 9 |
 | 164 | `home_form_points_5` | float64 | 99.8% | 15 | median 7 | 0 | 15 |
-| 165 | `home_adj_attack_5` | float64 | 97.3% | 7,331 | median 1.269 | 0 | 24.92 |
-| 166 | `home_adj_defense_5` | float64 | 97.3% | 7,327 | median 1.325 | 0 | 16.18 |
-| 167 | `home_adj_attack_10` | float64 | 97.3% | 7,397 | median 1.278 | 0 | 23.73 |
-| 168 | `home_adj_defense_10` | float64 | 97.3% | 7,391 | median 1.333 | 0 | 16.18 |
-| 169 | `home_opp_difficulty_roll_5` | float64 | 99.8% | 8,067 | median 0.9975 | 0.396 | 3.167 |
-| 170 | `home_form_overperformance` | float64 | 99.8% | 7,640 | median 5.966 | -1.776 | 15 |
+| 165 | `home_adj_attack_5` | float64 | 97.3% | 7,332 | median 1.269 | 0 | 24.92 |
+| 166 | `home_adj_defense_5` | float64 | 97.3% | 7,328 | median 1.325 | 0 | 16.18 |
+| 167 | `home_adj_attack_10` | float64 | 97.3% | 7,398 | median 1.278 | 0 | 23.73 |
+| 168 | `home_adj_defense_10` | float64 | 97.3% | 7,392 | median 1.333 | 0 | 16.18 |
+| 169 | `home_opp_difficulty_roll_5` | float64 | 99.8% | 8,068 | median 0.9975 | 0.396 | 3.167 |
+| 170 | `home_form_overperformance` | float64 | 99.8% | 7,641 | median 5.966 | -1.776 | 15 |
 | 171 | `home_gd_roll_3` | float64 | 99.8% | 32 | median 0 | -4 | 4.333 |
 | 172 | `home_gd_roll_5` | float64 | 99.8% | 50 | median 0 | -3 | 3.2 |
 | 173 | `home_gd_per_match` | float64 | 97.3% | 1,239 | median -0.07143 | -5 | 5 |
-| 174 | `home_goals_per_shot_roll_5` | float64 | 99.5% | 6,555 | median 0.1086 | 0 | 0.375 |
-| 175 | `home_xg_overperformance_roll_5` | float64 | 66.8% | 5,406 | median -0.00372 | -1.859 | 1.831 |
+| 174 | `home_goals_per_shot_roll_5` | float64 | 99.5% | 6,556 | median 0.1085 | 0 | 0.375 |
+| 175 | `home_xg_overperformance_roll_5` | float64 | 66.8% | 5,407 | median -0.00374 | -1.859 | 1.831 |
 | 176 | `home_momentum_gradient` | float64 | 98.6% | 101 | median -1.622e-16 | -0.9 | 0.9 |
-| 177 | `home_ewma_form` | float64 | 99.2% | 8,033 | median 1.283 | 0 | 3 |
+| 177 | `home_ewma_form` | float64 | 99.2% | 8,034 | median 1.283 | 0 | 3 |
 | 178 | `home_last3_vs_prev3` | float64 | 98.6% | 19 | median 0 | -9 | 9 |
-| 179 | `home_adj_xg_attack_5` | float64 | 66.7% | 5,415 | median 1.363 | 0.3759 | 11.09 |
-| 180 | `home_adj_xg_defense_5` | float64 | 66.7% | 5,415 | median 1.404 | 0.2404 | 7.033 |
-| 181 | `home_adj_xg_balance_5` | float64 | 66.6% | 5,407 | median -0.06455 | -5.745 | 9.856 |
+| 179 | `home_adj_xg_attack_5` | float64 | 66.7% | 5,416 | median 1.363 | 0.3759 | 11.09 |
+| 180 | `home_adj_xg_defense_5` | float64 | 66.7% | 5,416 | median 1.404 | 0.2404 | 7.033 |
+| 181 | `home_adj_xg_balance_5` | float64 | 66.6% | 5,408 | median -0.06444 | -5.745 | 9.856 |
 | 182 | `away_roll_3_goals_scored` | float64 | 97.3% | 22 | median 1.333 | 0 | 5.333 |
 | 183 | `away_roll_3_goals_conceded` | float64 | 97.3% | 21 | median 1.333 | 0 | 5 |
-| 184 | `away_roll_3_xg_for` | float64 | 65.4% | 5,185 | median 1.314 | 0.1101 | 5.176 |
-| 185 | `away_roll_3_xg_against` | float64 | 65.4% | 5,173 | median 1.262 | 0.0581 | 4.13 |
+| 184 | `away_roll_3_xg_for` | float64 | 65.4% | 5,186 | median 1.314 | 0.1101 | 5.176 |
+| 185 | `away_roll_3_xg_against` | float64 | 65.4% | 5,174 | median 1.262 | 0.0581 | 4.13 |
 | 186 | `away_roll_3_possession` | float64 | 74.2% | 1,912 | median 49.97 | 23.55 | 74.6 |
-| 187 | `away_roll_3_passing_accuracy` | float64 | 74.2% | 1,337 | median 80.63 | 53.4 | 92.2 |
+| 187 | `away_roll_3_passing_accuracy` | float64 | 74.2% | 1,337 | median 80.62 | 53.4 | 92.2 |
 | 188 | `away_roll_3_shots_on_target` | float64 | 97.3% | 48 | median 4.333 | 0 | 13 |
 | 189 | `away_roll_3_tackles` | float64 | 74.2% | 101 | median 17 | 1.5 | 36 |
 | 190 | `away_roll_3_interceptions` | float64 | 48.1% | 77 | median 8 | 0 | 31 |
@@ -1900,9 +1957,9 @@ Arrivals and departures with fees, one file per season.
 | 197 | `away_roll_3_win_rate` | float64 | 97.3% | 5 | median 0.3333 | 0 | 1 |
 | 198 | `away_roll_5_goals_scored` | float64 | 97.3% | 45 | median 1.2 | 0 | 5 |
 | 199 | `away_roll_5_goals_conceded` | float64 | 97.3% | 40 | median 1.2 | 0 | 5 |
-| 200 | `away_roll_5_xg_for` | float64 | 65.4% | 5,188 | median 1.299 | 0.1101 | 5.176 |
-| 201 | `away_roll_5_xg_against` | float64 | 65.4% | 5,199 | median 1.286 | 0.0581 | 3.634 |
-| 202 | `away_roll_5_possession` | float64 | 74.2% | 2,444 | median 49.84 | 23.55 | 74.6 |
+| 200 | `away_roll_5_xg_for` | float64 | 65.4% | 5,189 | median 1.299 | 0.1101 | 5.176 |
+| 201 | `away_roll_5_xg_against` | float64 | 65.4% | 5,200 | median 1.286 | 0.0581 | 3.634 |
+| 202 | `away_roll_5_possession` | float64 | 74.2% | 2,445 | median 49.83 | 23.55 | 74.6 |
 | 203 | `away_roll_5_passing_accuracy` | float64 | 74.2% | 2,021 | median 80.45 | 53.4 | 92.2 |
 | 204 | `away_roll_5_shots_on_target` | float64 | 97.3% | 96 | median 4.4 | 0 | 13 |
 | 205 | `away_roll_5_tackles` | float64 | 74.2% | 209 | median 16.8 | 1.5 | 36 |
@@ -1916,8 +1973,8 @@ Arrivals and departures with fees, one file per season.
 | 213 | `away_roll_5_win_rate` | float64 | 97.3% | 11 | median 0.4 | 0 | 1 |
 | 214 | `away_roll_10_goals_scored` | float64 | 97.3% | 110 | median 1.3 | 0 | 5 |
 | 215 | `away_roll_10_goals_conceded` | float64 | 97.3% | 96 | median 1.3 | 0 | 5 |
-| 216 | `away_roll_10_xg_for` | float64 | 65.4% | 5,248 | median 1.293 | 0.1101 | 5.176 |
-| 217 | `away_roll_10_xg_against` | float64 | 65.4% | 5,240 | median 1.294 | 0.0581 | 3.634 |
+| 216 | `away_roll_10_xg_for` | float64 | 65.4% | 5,249 | median 1.293 | 0.1101 | 5.176 |
+| 217 | `away_roll_10_xg_against` | float64 | 65.4% | 5,241 | median 1.294 | 0.0581 | 3.634 |
 | 218 | `away_roll_10_possession` | float64 | 74.3% | 3,686 | median 49.7 | 23.55 | 74.6 |
 | 219 | `away_roll_10_passing_accuracy` | float64 | 74.3% | 3,153 | median 80.38 | 53.4 | 92.2 |
 | 220 | `away_roll_10_shots_on_target` | float64 | 97.3% | 224 | median 4.4 | 0 | 13 |
@@ -1933,50 +1990,50 @@ Arrivals and departures with fees, one file per season.
 | 230 | `away_roll_5_goals_scored_std` | float64 | 91.9% | 308 | median 1 | 0 | 3.215 |
 | 231 | `away_roll_5_goals_conceded_std` | float64 | 91.9% | 299 | median 1 | 0 | 3.786 |
 | 232 | `away_roll_5_shots_on_target_std` | float64 | 91.8% | 1,000 | median 2.074 | 0 | 6.658 |
-| 233 | `away_roll_5_xg_for_std` | float64 | 61.7% | 5,008 | median 0.6242 | 0.04482 | 2.541 |
+| 233 | `away_roll_5_xg_for_std` | float64 | 61.7% | 5,009 | median 0.6242 | 0.04482 | 2.541 |
 | 234 | `away_roll_5_points_std` | float64 | 91.9% | 132 | median 1.304 | 0 | 1.732 |
 | 235 | `away_roll_10_goals_scored_std` | float64 | 91.9% | 911 | median 1.054 | 0 | 3.215 |
 | 236 | `away_roll_10_goals_conceded_std` | float64 | 91.9% | 891 | median 1.059 | 0 | 3.786 |
 | 237 | `away_roll_10_shots_on_target_std` | float64 | 91.9% | 2,426 | median 2.173 | 0 | 6.658 |
-| 238 | `away_roll_10_xg_for_std` | float64 | 61.7% | 5,008 | median 0.6575 | 0.04482 | 2.192 |
-| 239 | `away_roll_10_points_std` | float64 | 91.9% | 387 | median 1.256 | 0 | 1.732 |
+| 238 | `away_roll_10_xg_for_std` | float64 | 61.7% | 5,009 | median 0.6575 | 0.04482 | 2.192 |
+| 239 | `away_roll_10_points_std` | float64 | 91.9% | 387 | median 1.258 | 0 | 1.732 |
 | 240 | `away_goals_scored_trend` | float64 | 97.3% | 373 | median 0 | -2.067 | 2.733 |
 | 241 | `away_goals_conceded_trend` | float64 | 97.3% | 359 | median 0 | -2.067 | 2.5 |
 | 242 | `away_shots_on_target_trend` | float64 | 97.3% | 712 | median 0 | -3.9 | 4.833 |
-| 243 | `away_xg_for_trend` | float64 | 65.4% | 4,850 | median 0 | -1.38 | 1.427 |
+| 243 | `away_xg_for_trend` | float64 | 65.4% | 4,851 | median 0 | -1.38 | 1.427 |
 | 244 | `away_points_trend` | float64 | 97.3% | 343 | median 0 | -1.867 | 1.9 |
 | 245 | `away_venue_roll_3_goals_scored` | float64 | 99.4% | 20 | median 1 | 0 | 5.333 |
 | 246 | `away_venue_roll_3_goals_conceded` | float64 | 99.4% | 20 | median 1.333 | 0 | 5 |
-| 247 | `away_venue_roll_3_xg_for` | float64 | 66.8% | 5,340 | median 1.155 | 0.0581 | 3.991 |
-| 248 | `away_venue_roll_3_xg_against` | float64 | 66.8% | 5,342 | median 1.417 | 0.141 | 3.761 |
+| 247 | `away_venue_roll_3_xg_for` | float64 | 66.8% | 5,341 | median 1.155 | 0.0581 | 3.991 |
+| 248 | `away_venue_roll_3_xg_against` | float64 | 66.8% | 5,343 | median 1.418 | 0.141 | 3.761 |
 | 249 | `away_venue_roll_3_points` | float64 | 99.4% | 11 | median 1 | 0 | 3 |
 | 250 | `away_venue_roll_3_clean_sheet` | float64 | 99.4% | 5 | median 0.3333 | 0 | 1 |
 | 251 | `away_venue_roll_5_goals_scored` | float64 | 99.4% | 34 | median 1.2 | 0 | 5 |
 | 252 | `away_venue_roll_5_goals_conceded` | float64 | 99.4% | 41 | median 1.4 | 0 | 5 |
-| 253 | `away_venue_roll_5_xg_for` | float64 | 66.8% | 5,309 | median 1.162 | 0.0581 | 3.991 |
-| 254 | `away_venue_roll_5_xg_against` | float64 | 66.8% | 5,332 | median 1.433 | 0.141 | 3.586 |
+| 253 | `away_venue_roll_5_xg_for` | float64 | 66.8% | 5,310 | median 1.163 | 0.0581 | 3.991 |
+| 254 | `away_venue_roll_5_xg_against` | float64 | 66.8% | 5,333 | median 1.433 | 0.141 | 3.586 |
 | 255 | `away_venue_roll_5_points` | float64 | 99.4% | 25 | median 1 | 0 | 3 |
 | 256 | `away_venue_roll_5_clean_sheet` | float64 | 99.4% | 11 | median 0.2 | 0 | 1 |
 | 257 | `away_venue_roll_10_goals_scored` | float64 | 99.4% | 76 | median 1.1 | 0 | 5 |
 | 258 | `away_venue_roll_10_goals_conceded` | float64 | 99.4% | 85 | median 1.5 | 0 | 5 |
-| 259 | `away_venue_roll_10_xg_for` | float64 | 66.8% | 5,344 | median 1.169 | 0.0581 | 3.991 |
-| 260 | `away_venue_roll_10_xg_against` | float64 | 66.8% | 5,337 | median 1.437 | 0.141 | 3.586 |
+| 259 | `away_venue_roll_10_xg_for` | float64 | 66.8% | 5,345 | median 1.169 | 0.0581 | 3.991 |
+| 260 | `away_venue_roll_10_xg_against` | float64 | 66.8% | 5,338 | median 1.437 | 0.141 | 3.586 |
 | 261 | `away_venue_roll_10_points` | float64 | 99.4% | 73 | median 1.1 | 0 | 3 |
 | 262 | `away_venue_roll_10_clean_sheet` | float64 | 99.4% | 24 | median 0.2 | 0 | 1 |
-| 263 | `away_xg_diff_roll_3` | float64 | 67.0% | 5,405 | median -0.006 | -2.666 | 3.092 |
-| 264 | `away_xg_against_diff_roll_3` | float64 | 67.0% | 5,417 | median -0.006067 | -2.536 | 2.543 |
-| 265 | `away_xg_diff_roll_5` | float64 | 67.0% | 5,413 | median 0.00596 | -2.485 | 1.913 |
-| 266 | `away_xg_against_diff_roll_5` | float64 | 67.0% | 5,424 | median 0.00878 | -1.801 | 2.097 |
-| 267 | `away_xg_diff_roll_10` | float64 | 67.0% | 5,427 | median 0.00552 | -1.606 | 1.578 |
-| 268 | `away_xg_against_diff_roll_10` | float64 | 67.0% | 5,425 | median 0.01257 | -1.55 | 2.097 |
-| 269 | `away_xg_for_cumulative` | float64 | 65.4% | 5,290 | median 1.283 | 0.1101 | 5.176 |
-| 270 | `away_xg_against_cumulative` | float64 | 65.4% | 5,292 | median 1.298 | 0.0581 | 3.634 |
-| 271 | `away_goals_minus_xg_cumulative` | float64 | 65.4% | 5,294 | median 0.117 | -23.07 | 30.69 |
-| 272 | `away_goals_conceded_minus_xga_cumulative` | float64 | 65.4% | 5,281 | median 0.2419 | -17.55 | 24.76 |
-| 273 | `away_attack_strength` | float64 | 100.0% | 6,700 | median 0.972 | 0 | 5.333 |
-| 274 | `away_defense_strength` | float64 | 100.0% | 6,588 | median 0.9983 | 0 | 3.684 |
-| 275 | `away_xg_attack_strength` | float64 | 100.0% | 5,309 | median 1 | 0.1101 | 4.194 |
-| 276 | `away_xg_defense_strength` | float64 | 100.0% | 5,308 | median 1 | 0.05287 | 2.956 |
+| 263 | `away_xg_diff_roll_3` | float64 | 67.0% | 5,406 | median -0.006467 | -2.666 | 3.092 |
+| 264 | `away_xg_against_diff_roll_3` | float64 | 67.0% | 5,418 | median -0.0061 | -2.536 | 2.543 |
+| 265 | `away_xg_diff_roll_5` | float64 | 67.0% | 5,414 | median 0.00592 | -2.485 | 1.913 |
+| 266 | `away_xg_against_diff_roll_5` | float64 | 67.0% | 5,425 | median 0.00866 | -1.801 | 2.097 |
+| 267 | `away_xg_diff_roll_10` | float64 | 67.0% | 5,428 | median 0.00547 | -1.606 | 1.578 |
+| 268 | `away_xg_against_diff_roll_10` | float64 | 67.0% | 5,426 | median 0.0122 | -1.55 | 2.097 |
+| 269 | `away_xg_for_cumulative` | float64 | 65.4% | 5,291 | median 1.283 | 0.1101 | 5.176 |
+| 270 | `away_xg_against_cumulative` | float64 | 65.4% | 5,293 | median 1.298 | 0.0581 | 3.634 |
+| 271 | `away_goals_minus_xg_cumulative` | float64 | 65.4% | 5,295 | median 0.1169 | -23.07 | 30.69 |
+| 272 | `away_goals_conceded_minus_xga_cumulative` | float64 | 65.4% | 5,282 | median 0.241 | -17.55 | 24.76 |
+| 273 | `away_attack_strength` | float64 | 100.0% | 6,701 | median 0.972 | 0 | 5.333 |
+| 274 | `away_defense_strength` | float64 | 100.0% | 6,589 | median 0.9982 | 0 | 3.684 |
+| 275 | `away_xg_attack_strength` | float64 | 100.0% | 5,310 | median 1 | 0.1101 | 4.194 |
+| 276 | `away_xg_defense_strength` | float64 | 100.0% | 5,309 | median 1 | 0.05287 | 2.956 |
 | 277 | `away_rest_days` | float64 | 97.3% | 19 | median 7 | 3 | 21 |
 | 278 | `away_is_congested` | bool | 100.0% | 2 | true 10% | — | — |
 | 279 | `away_win_streak` | float64 | 99.7% | 17 | median 0 | 0 | 16 |
@@ -1987,23 +2044,23 @@ Arrivals and departures with fees, one file per season.
 | 284 | `away_clean_sheet_streak` | float64 | 99.7% | 11 | median 0 | 0 | 10 |
 | 285 | `away_form_points_3` | float64 | 99.7% | 9 | median 4 | 0 | 9 |
 | 286 | `away_form_points_5` | float64 | 99.7% | 15 | median 7 | 0 | 15 |
-| 287 | `away_adj_attack_5` | float64 | 97.3% | 7,333 | median 1.277 | 0 | 22.88 |
-| 288 | `away_adj_defense_5` | float64 | 97.3% | 7,334 | median 1.283 | 0 | 20.6 |
-| 289 | `away_adj_attack_10` | float64 | 97.3% | 7,366 | median 1.282 | 0 | 26.74 |
-| 290 | `away_adj_defense_10` | float64 | 97.3% | 7,385 | median 1.315 | 0 | 20.6 |
-| 291 | `away_opp_difficulty_roll_5` | float64 | 99.7% | 8,064 | median 0.9989 | 0.3143 | 2.238 |
+| 287 | `away_adj_attack_5` | float64 | 97.3% | 7,334 | median 1.277 | 0 | 22.88 |
+| 288 | `away_adj_defense_5` | float64 | 97.3% | 7,335 | median 1.284 | 0 | 20.6 |
+| 289 | `away_adj_attack_10` | float64 | 97.3% | 7,367 | median 1.282 | 0 | 26.74 |
+| 290 | `away_adj_defense_10` | float64 | 97.3% | 7,386 | median 1.315 | 0 | 20.6 |
+| 291 | `away_opp_difficulty_roll_5` | float64 | 99.7% | 8,065 | median 0.9989 | 0.3143 | 2.238 |
 | 292 | `away_form_overperformance` | float64 | 99.7% | 7,616 | median 6.274 | -1.462 | 15 |
 | 293 | `away_gd_roll_3` | float64 | 99.7% | 30 | median 0 | -4.333 | 4 |
 | 294 | `away_gd_roll_5` | float64 | 99.7% | 53 | median 0 | -3.5 | 3.6 |
 | 295 | `away_gd_per_match` | float64 | 97.3% | 1,242 | median -0.02857 | -4 | 4 |
 | 296 | `away_goals_per_shot_roll_5` | float64 | 99.4% | 6,633 | median 0.11 | 0 | 0.3699 |
-| 297 | `away_xg_overperformance_roll_5` | float64 | 66.7% | 5,393 | median 0.00626 | -2.485 | 1.913 |
+| 297 | `away_xg_overperformance_roll_5` | float64 | 66.7% | 5,394 | median 0.006 | -2.485 | 1.913 |
 | 298 | `away_momentum_gradient` | float64 | 98.6% | 101 | median -8.108e-17 | -0.9 | 0.9 |
-| 299 | `away_ewma_form` | float64 | 99.1% | 8,023 | median 1.376 | 0 | 3 |
+| 299 | `away_ewma_form` | float64 | 99.1% | 8,024 | median 1.375 | 0 | 3 |
 | 300 | `away_last3_vs_prev3` | float64 | 98.6% | 19 | median 0 | -9 | 9 |
-| 301 | `away_adj_xg_attack_5` | float64 | 66.6% | 5,409 | median 1.392 | 0.3528 | 11.1 |
-| 302 | `away_adj_xg_defense_5` | float64 | 66.6% | 5,407 | median 1.378 | 0.2475 | 7.386 |
-| 303 | `away_adj_xg_balance_5` | float64 | 66.5% | 5,402 | median -0.007032 | -6.36 | 9.837 |
+| 301 | `away_adj_xg_attack_5` | float64 | 66.6% | 5,410 | median 1.392 | 0.3528 | 11.1 |
+| 302 | `away_adj_xg_defense_5` | float64 | 66.6% | 5,408 | median 1.377 | 0.2475 | 7.386 |
+| 303 | `away_adj_xg_balance_5` | float64 | 66.5% | 5,403 | median -0.006658 | -6.36 | 9.837 |
 | 304 | `h2h_matches_played` | int64 | 100.0% | 8 | median 7 | 0 | 7 |
 | 305 | `h2h_home_wins` | float64 | 91.2% | 8 | median 2 | 0 | 7 |
 | 306 | `h2h_away_wins` | float64 | 91.2% | 8 | median 2 | 0 | 7 |
@@ -2014,12 +2071,12 @@ Arrivals and departures with fees, one file per season.
 | 311 | `h2h_away_goals_avg` | float64 | 91.2% | 77 | median 1.286 | 0 | 7 |
 | 312 | `h2h_home_win_rate` | float64 | 91.2% | 19 | median 0.2857 | 0 | 1 |
 | 313 | `h2h_last_result` | float64 | 91.2% | 3 | median 0 | -1 | 1 |
-| 314 | `h2h_weighted_home_win_rate` | float64 | 91.2% | 3,734 | median 0.3134 | 0 | 1 |
+| 314 | `h2h_weighted_home_win_rate` | float64 | 91.2% | 3,735 | median 0.3135 | 0 | 1 |
 | 315 | `h2h_recent_5_win_rate` | float64 | 91.2% | 11 | median 0.4 | 0 | 1 |
 | 316 | `h2h_recent_3_total_goals` | float64 | 91.2% | 31 | median 2.67 | 0 | 8 |
-| 317 | `home_elo` | float64 | 100.0% | 8,073 | median 1480 | 1251 | 1810 |
-| 318 | `away_elo` | float64 | 100.0% | 8,067 | median 1479 | 1255 | 1811 |
-| 319 | `elo_diff` | float64 | 100.0% | 8,102 | median -0.08678 | -494.5 | 456.5 |
+| 317 | `home_elo` | float64 | 100.0% | 8,074 | median 1480 | 1251 | 1810 |
+| 318 | `away_elo` | float64 | 100.0% | 8,068 | median 1479 | 1255 | 1811 |
+| 319 | `elo_diff` | float64 | 100.0% | 8,103 | median -0.0998 | -494.5 | 456.5 |
 | 320 | `ref_avg_yellows` | float64 | 28.2% | 320 | median 4.21 | 1 | 13 |
 | 321 | `ref_avg_reds` | float64 | 28.2% | 310 | median 0.182 | 0 | 2 |
 | 322 | `ref_avg_fouls` | float64 | 28.2% | 178 | median 26.4 | 13 | 49 |
@@ -2070,10 +2127,10 @@ Arrivals and departures with fees, one file per season.
 | 367 | `away_seasons_since_topflight` | float64 | 95.3% | 10 | median 0 | 0 | 10 |
 | 368 | `home_previously_in_league` | float64 | 95.3% | 2 | median 0 | 0 | 1 |
 | 369 | `away_previously_in_league` | float64 | 95.3% | 2 | median 0 | 0 | 1 |
-| 370 | `home_ct_first_card_min_r5` | float64 | 74.4% | 365 | median 44.5 | 9.4 | 90 |
+| 370 | `home_ct_first_card_min_r5` | float64 | 74.4% | 365 | median 44.6 | 9.4 | 90 |
 | 371 | `home_ct_cards_before_30_r5` | float64 | 74.4% | 16 | median 0.4 | 0 | 1.8 |
 | 372 | `home_ct_cards_after_75_r5` | float64 | 74.4% | 21 | median 0.6 | 0 | 2.6 |
-| 373 | `home_ct_card_timing_spread_r5` | float64 | 74.4% | 5,295 | median 11.77 | 0 | 29.52 |
+| 373 | `home_ct_card_timing_spread_r5` | float64 | 74.4% | 5,296 | median 11.77 | 0 | 29.52 |
 | 374 | `home_ct_first_goal_min_r5` | float64 | 74.4% | 409 | median 54.2 | 7 | 90 |
 | 375 | `home_ct_goals_first_15_r5` | float64 | 74.4% | 10 | median 0.2 | 0 | 1.2 |
 | 376 | `home_ct_goals_last_15_r5` | float64 | 74.4% | 13 | median 0.2 | 0 | 1.4 |
@@ -2088,7 +2145,7 @@ Arrivals and departures with fees, one file per season.
 | 385 | `away_ct_first_card_min_r5` | float64 | 74.3% | 360 | median 45.4 | 13.2 | 90 |
 | 386 | `away_ct_cards_before_30_r5` | float64 | 74.3% | 15 | median 0.4 | 0 | 1.8 |
 | 387 | `away_ct_cards_after_75_r5` | float64 | 74.3% | 20 | median 0.6 | 0 | 2.6 |
-| 388 | `away_ct_card_timing_spread_r5` | float64 | 74.3% | 5,287 | median 11.55 | 0 | 28.07 |
+| 388 | `away_ct_card_timing_spread_r5` | float64 | 74.3% | 5,288 | median 11.55 | 0 | 28.07 |
 | 389 | `away_ct_first_goal_min_r5` | float64 | 74.3% | 400 | median 53.6 | 8.2 | 90 |
 | 390 | `away_ct_goals_first_15_r5` | float64 | 74.3% | 10 | median 0.2 | 0 | 1.2 |
 | 391 | `away_ct_goals_last_15_r5` | float64 | 74.3% | 13 | median 0.2 | 0 | 1.4 |
@@ -2155,14 +2212,14 @@ Arrivals and departures with fees, one file per season.
 | 452 | `away_formation_defenders` | float64 | 76.3% | 3 | median 4 | 3 | 5 |
 | 453 | `home_formation_forwards` | float64 | 76.4% | 3 | median 2 | 1 | 3 |
 | 454 | `away_formation_forwards` | float64 | 76.3% | 4 | median 2 | 0 | 3 |
-| 455 | `home_formation_flexibility` | float64 | 75.4% | 2,763 | median 0.685 | 0 | 1 |
-| 456 | `away_formation_flexibility` | float64 | 75.3% | 2,755 | median 0.6853 | 0 | 1 |
+| 455 | `home_formation_flexibility` | float64 | 75.4% | 2,764 | median 0.685 | 0 | 1 |
+| 456 | `away_formation_flexibility` | float64 | 75.3% | 2,756 | median 0.6853 | 0 | 1 |
 | 457 | `home_formation_changed_recently` | float64 | 75.9% | 2 | median 1 | 0 | 1 |
 | 458 | `away_formation_changed_recently` | float64 | 75.8% | 2 | median 1 | 0 | 1 |
-| 459 | `formation_matchup_n` | float64 | 76.2% | 271 | median 25 | 0 | 288 |
-| 460 | `formation_matchup_home_rate` | float64 | 76.2% | 5,768 | median 0.4552 | 0.2596 | 0.6221 |
-| 461 | `formation_matchup_draw_rate` | float64 | 76.2% | 5,755 | median 0.2555 | 0.1103 | 0.4358 |
-| 462 | `formation_total_advantage` | float64 | 76.2% | 5,578 | median 0 | -0.1829 | 0.1617 |
+| 459 | `formation_matchup_n` | float64 | 76.2% | 272 | median 25 | 0 | 291 |
+| 460 | `formation_matchup_home_rate` | float64 | 76.2% | 5,769 | median 0.4552 | 0.2596 | 0.6221 |
+| 461 | `formation_matchup_draw_rate` | float64 | 76.2% | 5,756 | median 0.2555 | 0.1103 | 0.4358 |
+| 462 | `formation_total_advantage` | float64 | 76.2% | 5,579 | median 0 | -0.1829 | 0.1617 |
 | 463 | `home_expected_formation` | object | 76.4% | 20 | '4-1-2-1-2' | — | — |
 | 464 | `away_expected_formation` | object | 76.3% | 20 | '4-1-2-1-2' | — | — |
 | 465 | `home_ht_scoring_pct_roll_5` | float64 | 99.1% | 248 | median 0.4333 | 0 | 1 |
@@ -2175,46 +2232,46 @@ Arrivals and departures with fees, one file per season.
 | 472 | `away_relegation_gap` | float64 | 100.0% | 925 | median 0.2559 | -0.95 | 2.05 |
 | 473 | `form_diff` | float64 | 99.6% | 31 | median 0 | -15 | 15 |
 | 474 | `momentum_diff` | float64 | 99.6% | 30 | median 0 | -16 | 17 |
-| 475 | `attack_strength_diff` | float64 | 100.0% | 7,171 | median 0 | -5.333 | 3.879 |
-| 476 | `defense_strength_diff` | float64 | 100.0% | 7,081 | median 0 | -2.857 | 3.879 |
+| 475 | `attack_strength_diff` | float64 | 100.0% | 7,172 | median 0 | -5.333 | 3.879 |
+| 476 | `defense_strength_diff` | float64 | 100.0% | 7,082 | median 0 | -2.857 | 3.879 |
 | 477 | `rolling_gd_diff` | float64 | 99.6% | 157 | median 0 | -5.4 | 4.9 |
 | 478 | `rolling_goals_diff` | float64 | 97.2% | 147 | median 0 | -4 | 4.5 |
-| 479 | `rolling_xg_diff` | float64 | 65.3% | 5,267 | median -0.03668 | -4.585 | 2.932 |
-| 480 | `elo_diff_log` | float64 | 100.0% | 4,712 | median -0.083 | -6.206 | 6.126 |
+| 479 | `rolling_xg_diff` | float64 | 65.3% | 5,268 | median -0.03638 | -4.585 | 2.932 |
+| 480 | `elo_diff_log` | float64 | 100.0% | 4,712 | median -0.095 | -6.206 | 6.126 |
 | 481 | `attack_strength_diff_log` | float64 | 100.0% | 5,550 | median 0 | -1.846 | 1.585 |
 | 482 | `home_adj_attack_5_sqrt` | float64 | 100.0% | 5,535 | median 1.113 | 0 | 4.992 |
 | 483 | `home_adj_attack_10_sqrt` | float64 | 100.0% | 5,407 | median 1.119 | 0 | 4.872 |
-| 484 | `away_adj_attack_5_sqrt` | float64 | 100.0% | 5,514 | median 1.117 | 0 | 4.783 |
-| 485 | `away_adj_attack_10_sqrt` | float64 | 100.0% | 5,357 | median 1.121 | 0 | 5.171 |
+| 484 | `away_adj_attack_5_sqrt` | float64 | 100.0% | 5,515 | median 1.117 | 0 | 4.783 |
+| 485 | `away_adj_attack_10_sqrt` | float64 | 100.0% | 5,358 | median 1.121 | 0 | 5.171 |
 | 486 | `home_form_points_5_sq` | float64 | 100.0% | 15 | median 0.2178 | 0 | 1 |
 | 487 | `away_form_points_5_sq` | float64 | 100.0% | 15 | median 0.2178 | 0 | 1 |
 | 488 | `home_elo_momentum` | float64 | 94.5% | 1,931 | median -1.7 | -276 | 177.4 |
 | 489 | `away_elo_momentum` | float64 | 94.5% | 1,959 | median -1.3 | -260.6 | 165.5 |
-| 490 | `elo_momentum_diff` | float64 | 100.0% | 2,536 | median 0 | -259 | 294.3 |
+| 490 | `elo_momentum_diff` | float64 | 100.0% | 2,537 | median 0 | -259 | 294.3 |
 | 491 | `elo_form_blend_diff` | float64 | 100.0% | 3,768 | median -0.4 | -404.2 | 369 |
 | 492 | `elo_form_disagreement` | float64 | 100.0% | 1,270 | median -1.1 | -97.4 | 90.3 |
 | 493 | `poisson_home_xg` | float64 | 100.0% | 2,353 | median 1.242 | 0.1 | 5 |
 | 494 | `poisson_away_xg` | float64 | 100.0% | 2,412 | median 1.27 | 0.1 | 5 |
-| 495 | `poisson_prob_H` | float64 | 100.0% | 4,978 | median 0.3594 | 0.0008 | 0.9319 |
+| 495 | `poisson_prob_H` | float64 | 100.0% | 4,979 | median 0.3594 | 0.0008 | 0.9319 |
 | 496 | `poisson_prob_D` | float64 | 100.0% | 2,512 | median 0.2402 | 0.0095 | 0.8269 |
 | 497 | `poisson_prob_A` | float64 | 100.0% | 5,013 | median 0.3708 | 0.0008 | 0.9321 |
 | 498 | `is_derby` | int64 | 100.0% | 2 | median 0 | 0 | 1 |
 | 499 | `derby_intensity` | int64 | 100.0% | 4 | median 0 | 0 | 3 |
 | 500 | `derby_home_advantage_boost` | float64 | 100.0% | 3 | median 0 | -0.05 | 0 |
-| 501 | `total_xg_expected` | float64 | 100.0% | 2,609 | median 2.653 | 0.2 | 9.656 |
+| 501 | `total_xg_expected` | float64 | 100.0% | 2,609 | median 2.652 | 0.2 | 9.656 |
 | 502 | `combined_goals_per_game` | float64 | 100.0% | 80 | median 1.3 | 0 | 4.167 |
 | 503 | `combined_goals_conceded` | float64 | 100.0% | 74 | median 1.3 | 0 | 3.5 |
 | 504 | `attack_mismatch_score` | float64 | 100.0% | 1,413 | median 1 | 0 | 33.33 |
-| 505 | `defense_mismatch_score` | float64 | 100.0% | 1,425 | median 1 | 0 | 53.33 |
+| 505 | `defense_mismatch_score` | float64 | 100.0% | 1,426 | median 1 | 0 | 53.33 |
 | 506 | `scoring_variance` | float64 | 100.0% | 474 | median 1 | 0 | 2.866 |
 | 507 | `home_scoring_rate_5` | float64 | 100.0% | 41 | median 0.6988 | 0 | 0.9975 |
 | 508 | `home_conceding_rate_5` | float64 | 100.0% | 12 | median 0.8 | 0 | 1 |
 | 509 | `away_scoring_rate_5` | float64 | 100.0% | 45 | median 0.6988 | 0 | 0.9933 |
 | 510 | `away_conceding_rate_5` | float64 | 100.0% | 12 | median 0.8 | 0 | 1 |
 | 511 | `btts_probability_naive` | float64 | 100.0% | 289 | median 0.4597 | 0 | 0.9688 |
-| 512 | `poisson_over_1_5` | float64 | 100.0% | 2,581 | median 0.7427 | 0.0175 | 0.9993 |
-| 513 | `poisson_over_2_5` | float64 | 100.0% | 2,608 | median 0.4948 | 0.0011 | 0.9963 |
-| 514 | `poisson_over_3_5` | float64 | 100.0% | 2,604 | median 0.2756 | 0.0001 | 0.9867 |
+| 512 | `poisson_over_1_5` | float64 | 100.0% | 2,581 | median 0.7426 | 0.0175 | 0.9993 |
+| 513 | `poisson_over_2_5` | float64 | 100.0% | 2,608 | median 0.4947 | 0.0011 | 0.9963 |
+| 514 | `poisson_over_3_5` | float64 | 100.0% | 2,604 | median 0.2755 | 0.0001 | 0.9867 |
 | 515 | `poisson_btts` | float64 | 100.0% | 3,899 | median 0.4736 | 0.0091 | 0.9838 |
 | 516 | `h2h_goals_vs_avg` | float64 | 91.2% | 90 | median 0.974 | 0 | 2.996 |
 | 517 | `clean_sheet_matchup` | float64 | 100.0% | 27 | median 0.3 | 0 | 1 |
@@ -2226,11 +2283,11 @@ Arrivals and departures with fees, one file per season.
 | 523 | `home_draw_tendency_5` | float64 | 99.4% | 11 | median 0.2 | 0 | 1 |
 | 524 | `away_draw_tendency_10` | float64 | 99.4% | 26 | median 0.3 | 0 | 1 |
 | 525 | `away_draw_tendency_5` | float64 | 99.4% | 11 | median 0.2 | 0 | 1 |
-| 526 | `matchup_competitiveness` | float64 | 100.0% | 8,102 | median 0.814 | 0.4472 | 1 |
-| 527 | `both_defenses_strong` | float64 | 100.0% | 6,359 | median 0.8425 | 0 | 2.4 |
-| 528 | `both_attacks_weak` | float64 | 100.0% | 1,989 | median 0 | 0 | 1 |
+| 526 | `matchup_competitiveness` | float64 | 100.0% | 8,103 | median 0.814 | 0.4472 | 1 |
+| 527 | `both_defenses_strong` | float64 | 100.0% | 6,360 | median 0.8425 | 0 | 2.4 |
+| 528 | `both_attacks_weak` | float64 | 100.0% | 1,990 | median 0 | 0 | 1 |
 | 529 | `combined_draw_tendency` | float64 | 100.0% | 119 | median 0.25 | 0 | 1 |
-| 530 | `defense_similarity` | float64 | 100.0% | 6,512 | median 0.7816 | 0.205 | 1 |
+| 530 | `defense_similarity` | float64 | 100.0% | 6,513 | median 0.7816 | 0.205 | 1 |
 | 531 | `low_scoring_signal` | float64 | 100.0% | 94 | median 1.3 | 0 | 3.5 |
 | 532 | `travel_distance_km` | float64 | 100.0% | 545 | median 323.1 | 0 | 1047 |
 | 533 | `altitude_diff` | int64 | 100.0% | 425 | median 0 | -325 | 325 |
@@ -2254,7 +2311,7 @@ Arrivals and departures with fees, one file per season.
 | 551 | `odds_AHh` | float64 | 34.3% | 20 | median -0.25 | -2.5 | 2.25 |
 | 552 | `odds_Avg_lt_2.5` | float64 | 34.3% | 191 | median 1.96 | 1.41 | 3.79 |
 | 553 | `odds_Avg_gt_2.5` | float64 | 34.3% | 148 | median 1.85 | 1.26 | 2.86 |
-| 554 | `odds_AvgA` | float64 | 34.4% | 825 | median 3.2 | 1.17 | 25.09 |
+| 554 | `odds_AvgA` | float64 | 34.3% | 825 | median 3.2 | 1.17 | 25.09 |
 | 555 | `odds_AvgAHA` | float64 | 34.3% | 54 | median 1.91 | 1.29 | 5.37 |
 | 556 | `odds_AvgAHH` | float64 | 34.3% | 49 | median 1.92 | 1.7 | 3.61 |
 | 557 | `odds_AvgC_lt_2.5` | float64 | 34.4% | 208 | median 1.95 | 1.36 | 5.04 |
@@ -2262,15 +2319,15 @@ Arrivals and departures with fees, one file per season.
 | 559 | `odds_AvgCA` | float64 | 34.4% | 845 | median 3.245 | 1.14 | 24.67 |
 | 560 | `odds_AvgCD` | float64 | 34.4% | 408 | median 3.59 | 1.72 | 11.6 |
 | 561 | `odds_AvgCH` | float64 | 34.4% | 588 | median 2.315 | 1.08 | 20.76 |
-| 562 | `odds_AvgD` | float64 | 34.4% | 390 | median 3.64 | 2.74 | 10.06 |
-| 563 | `odds_AvgH` | float64 | 34.4% | 571 | median 2.31 | 1.1 | 16.81 |
+| 562 | `odds_AvgD` | float64 | 34.3% | 390 | median 3.64 | 2.74 | 10.06 |
+| 563 | `odds_AvgH` | float64 | 34.3% | 571 | median 2.31 | 1.1 | 16.81 |
 | 564 | `odds_B365_lt_2.5` | float64 | 34.3% | 71 | median 2 | 1.4 | 4 |
 | 565 | `odds_B365_gt_2.5` | float64 | 34.3% | 66 | median 1.9 | 1.25 | 3 |
 | 566 | `odds_B365A` | float64 | 99.8% | 125 | median 3.5 | 1.1 | 34 |
 | 567 | `odds_B365AHA` | float64 | 34.3% | 47 | median 1.95 | 1.27 | 2.17 |
 | 568 | `odds_B365AHH` | float64 | 34.3% | 47 | median 1.95 | 1.7 | 3.55 |
-| 569 | `odds_B365C_lt_2.5` | float64 | 34.4% | 73 | median 1.98 | 1.36 | 5 |
-| 570 | `odds_B365C_gt_2.5` | float64 | 34.4% | 76 | median 1.9 | 1.16 | 3.2 |
+| 569 | `odds_B365C_lt_2.5` | float64 | 34.3% | 73 | median 1.98 | 1.36 | 5 |
+| 570 | `odds_B365C_gt_2.5` | float64 | 34.3% | 76 | median 1.9 | 1.16 | 3.2 |
 | 571 | `odds_B365CA` | float64 | 34.4% | 106 | median 3.25 | 1.14 | 26 |
 | 572 | `odds_B365CAHA` | float64 | 34.4% | 51 | median 1.95 | 1.65 | 2.25 |
 | 573 | `odds_B365CAHH` | float64 | 34.4% | 50 | median 1.95 | 1.63 | 2.2 |
@@ -2280,7 +2337,7 @@ Arrivals and departures with fees, one file per season.
 | 577 | `odds_B365H` | float64 | 99.8% | 125 | median 2.2 | 1.06 | 21 |
 | 578 | `odds_Max_lt_2.5` | float64 | 34.3% | 173 | median 2.035 | 1.45 | 4.1 |
 | 579 | `odds_Max_gt_2.5` | float64 | 34.3% | 149 | median 1.91 | 1.29 | 3.04 |
-| 580 | `odds_MaxA` | float64 | 34.4% | 476 | median 3.35 | 1.2 | 34 |
+| 580 | `odds_MaxA` | float64 | 34.3% | 476 | median 3.35 | 1.2 | 34 |
 | 581 | `odds_MaxAHA` | float64 | 34.3% | 54 | median 1.98 | 1.33 | 22 |
 | 582 | `odds_MaxAHH` | float64 | 34.3% | 53 | median 1.98 | 1.73 | 3.75 |
 | 583 | `odds_MaxC_lt_2.5` | float64 | 34.4% | 199 | median 2.05 | 1.4 | 5.61 |
@@ -2288,8 +2345,8 @@ Arrivals and departures with fees, one file per season.
 | 585 | `odds_MaxCA` | float64 | 34.4% | 622 | median 3.44 | 1.17 | 34 |
 | 586 | `odds_MaxCD` | float64 | 34.4% | 350 | median 3.75 | 1.75 | 14.3 |
 | 587 | `odds_MaxCH` | float64 | 34.4% | 532 | median 2.43 | 1.12 | 29 |
-| 588 | `odds_MaxD` | float64 | 34.4% | 297 | median 3.83 | 2.87 | 11 |
-| 589 | `odds_MaxH` | float64 | 34.4% | 420 | median 2.4 | 1.13 | 19.62 |
+| 588 | `odds_MaxD` | float64 | 34.3% | 297 | median 3.83 | 2.87 | 11 |
+| 589 | `odds_MaxH` | float64 | 34.3% | 420 | median 2.4 | 1.13 | 19.62 |
 | 590 | `odds_P_lt_2.5` | float64 | 30.5% | 191 | median 2.02 | 1.41 | 3.86 |
 | 591 | `odds_P_gt_2.5` | float64 | 30.5% | 151 | median 1.88 | 1.28 | 3.04 |
 | 592 | `odds_PAHA` | float64 | 30.5% | 50 | median 1.95 | 1.33 | 2.21 |
@@ -2308,10 +2365,10 @@ Arrivals and departures with fees, one file per season.
 | 605 | `pinnacle_draw_prob` | float64 | 63.2% | 5,031 | median 0.2658 | 0.05158 | 0.4433 |
 | 606 | `pinnacle_away_prob` | float64 | 63.2% | 5,067 | median 0.2793 | 0.0239 | 0.8418 |
 | 607 | `pinnacle_overround` | float64 | 63.2% | 4,999 | median 1.024 | 1.016 | 1.06 |
-| 608 | `market_home_prob` | float64 | 34.4% | 2,770 | median 0.4118 | 0.05711 | 0.8672 |
-| 609 | `market_draw_prob` | float64 | 34.4% | 2,770 | median 0.2617 | 0.09482 | 0.3421 |
-| 610 | `market_away_prob` | float64 | 34.4% | 2,773 | median 0.2981 | 0.03802 | 0.8206 |
-| 611 | `market_overround` | float64 | 34.4% | 2,761 | median 1.048 | 0.9939 | 1.08 |
+| 608 | `market_home_prob` | float64 | 34.3% | 2,770 | median 0.4118 | 0.05711 | 0.8672 |
+| 609 | `market_draw_prob` | float64 | 34.3% | 2,770 | median 0.2617 | 0.09482 | 0.3421 |
+| 610 | `market_away_prob` | float64 | 34.3% | 2,773 | median 0.2981 | 0.03802 | 0.8206 |
+| 611 | `market_overround` | float64 | 34.3% | 2,761 | median 1.048 | 0.9939 | 1.08 |
 | 612 | `pinnacle_ou_over_prob` | float64 | 30.5% | 664 | median 0.5179 | 0.3169 | 0.751 |
 | 613 | `pinnacle_ou_under_prob` | float64 | 30.5% | 664 | median 0.4821 | 0.249 | 0.6831 |
 | 614 | `pinnacle_ou_overround` | float64 | 30.5% | 455 | median 1.031 | 1.022 | 1.064 |
@@ -2335,9 +2392,9 @@ Arrivals and departures with fees, one file per season.
 | 632 | `line_vel_pin_home` | float64 | 63.1% | 1,256 | median -0.0023 | -0.1239 | 0.1442 |
 | 633 | `line_vel_pin_draw` | float64 | 63.1% | 721 | median 0.0018 | -0.0674 | 0.0812 |
 | 634 | `line_vel_pin_away` | float64 | 63.1% | 1,217 | median -0.0012 | -0.165 | 0.1593 |
-| 635 | `line_vel_mkt_home` | float64 | 34.4% | 996 | median -0.0029 | -0.1175 | 0.1393 |
-| 636 | `line_vel_mkt_draw` | float64 | 34.4% | 577 | median 0.0031 | -0.0761 | 0.2756 |
-| 637 | `line_vel_mkt_away` | float64 | 34.4% | 976 | median -0.0015 | -0.1838 | 0.1728 |
+| 635 | `line_vel_mkt_home` | float64 | 34.3% | 996 | median -0.0029 | -0.1175 | 0.1393 |
+| 636 | `line_vel_mkt_draw` | float64 | 34.3% | 577 | median 0.0031 | -0.0761 | 0.2756 |
+| 637 | `line_vel_mkt_away` | float64 | 34.3% | 976 | median -0.0015 | -0.1838 | 0.1728 |
 | 638 | `line_vel_ou_over` | float64 | 30.5% | 995 | median -0.00405 | -0.1309 | 0.1098 |
 | 639 | `line_vel_ou_under` | float64 | 30.5% | 1,005 | median 0.00245 | -0.109 | 0.1276 |
 | 640 | `ah_line_movement` | float64 | 34.3% | 8 | median 0 | -0.75 | 1.5 |
@@ -2354,8 +2411,8 @@ Arrivals and departures with fees, one file per season.
 | 651 | `away_max_player_value` | float64 | 99.9% | 87 | median 1.5e+07 | 1.1e+06 | 1.2e+08 |
 | 652 | `away_squad_size` | float64 | 100.0% | 51 | median 39 | 21 | 88 |
 | 653 | `away_squad_avg_age` | float64 | 100.0% | 1,118 | median 25.13 | 21.55 | 29.29 |
-| 654 | `squad_value_diff` | float64 | 99.7% | 6,865 | median 4.5e+05 | -8.231e+08 | 8.341e+08 |
-| 655 | `squad_value_ratio` | float64 | 99.7% | 8,087 | median 1.004 | 0.04343 | 24.36 |
+| 654 | `squad_value_diff` | float64 | 99.7% | 6,866 | median 4.75e+05 | -8.231e+08 | 8.341e+08 |
+| 655 | `squad_value_ratio` | float64 | 99.7% | 8,088 | median 1.004 | 0.04343 | 24.36 |
 | 656 | `home_transfer_spend` | float64 | 100.0% | 694 | median 2.455e+07 | 0 | 2.653e+08 |
 | 657 | `home_transfer_income` | float64 | 100.0% | 652 | median 2.063e+07 | 0 | 2.082e+08 |
 | 658 | `home_transfers_in` | float64 | 100.0% | 38 | median 15 | 4 | 109 |
@@ -2369,24 +2426,24 @@ Arrivals and departures with fees, one file per season.
 | 666 | `home_jan_arrivals` | int64 | 100.0% | 25 | median 0 | 0 | 56 |
 | 667 | `home_jan_spend` | int64 | 100.0% | 209 | median 0 | 0 | 1.058e+08 |
 | 668 | `home_squad_disruption` | float64 | 100.0% | 24 | median 0 | 0 | 1 |
-| 669 | `home_net_squad_delta` | float64 | 100.0% | 438 | median -0.1273 | -3.575 | 2.775 |
+| 669 | `home_net_squad_delta` | float64 | 100.0% | 438 | median -0.1282 | -3.575 | 2.775 |
 | 670 | `away_jan_arrivals` | int64 | 100.0% | 25 | median 0 | 0 | 56 |
 | 671 | `away_jan_spend` | int64 | 100.0% | 209 | median 0 | 0 | 1.058e+08 |
 | 672 | `away_squad_disruption` | float64 | 100.0% | 24 | median 0 | 0 | 1 |
 | 673 | `away_net_squad_delta` | float64 | 100.0% | 438 | median -0.1291 | -3.575 | 2.775 |
-| 674 | `net_squad_delta_diff` | float64 | 100.0% | 7,818 | median 0.0004 | -5.962 | 5.962 |
-| 675 | `elo_x_form` | float64 | 100.0% | 6,378 | median 3.085 | -41.09 | 116.7 |
+| 674 | `net_squad_delta_diff` | float64 | 100.0% | 7,819 | median 0.00025 | -5.962 | 5.962 |
+| 675 | `elo_x_form` | float64 | 100.0% | 6,379 | median 3.083 | -41.09 | 116.7 |
 | 676 | `attack_defense_mismatch` | float64 | 100.0% | 2,283 | median 0 | -53.33 | 32.73 |
 | 677 | `league_pos_diff` | float64 | 100.0% | 39 | median -1 | -19 | 19 |
 | 678 | `rest_x_close_elo` | float64 | 100.0% | 20 | median 0 | -18 | 8 |
 | 679 | `xg_overperformance_diff` | float64 | 100.0% | 2,432 | median 0 | -4 | 3.88 |
 | 680 | `defensive_form_diff` | float64 | 100.0% | 75 | median 0 | -5 | 4 |
 | 681 | `attack_form_alignment` | float64 | 100.0% | 1,274 | median 0.049 | -1.32 | 4.421 |
-| 682 | `h2h_competitiveness_signal` | float64 | 100.0% | 867 | median -0.116 | -0.5 | 0.499 |
-| 683 | `form_elo_signal` | float64 | 100.0% | 5,910 | median 1.708 | -14.64 | 58.34 |
+| 682 | `h2h_competitiveness_signal` | float64 | 100.0% | 867 | median -0.1155 | -0.5 | 0.499 |
+| 683 | `form_elo_signal` | float64 | 100.0% | 5,911 | median 1.707 | -14.64 | 58.34 |
 | 684 | `sharp_soft_x_elo` | float64 | 100.0% | 2,275 | median 0 | -3.041 | 5.341 |
 | 685 | `market_elo_disagreement` | float64 | 100.0% | 2,329 | median -0.0185 | -0.3855 | 0.2691 |
-| 686 | `goal_total_vs_xg` | float64 | 100.0% | 3,089 | median -0.185 | -6.153 | 2.84 |
+| 686 | `goal_total_vs_xg` | float64 | 100.0% | 3,089 | median -0.186 | -6.153 | 2.84 |
 | 687 | `ah_x_form` | float64 | 100.0% | 120 | median 0 | -0.63 | 0.3 |
 | 688 | `draw_convergence_x_competitiveness` | float64 | 100.0% | 3,229 | median 0.2022 | 0 | 0.8566 |
 | 689 | `is_early_kickoff` | int64 | 100.0% | 2 | median 0 | 0 | 1 |
@@ -2404,70 +2461,70 @@ Arrivals and departures with fees, one file per season.
 | 701 | `is_may` | int64 | 100.0% | 2 | median 0 | 0 | 1 |
 | 702 | `home_travel_fatigue` | float64 | 97.3% | 2,605 | median 48.79 | 0 | 349 |
 | 703 | `away_travel_fatigue` | float64 | 97.3% | 2,554 | median 48.93 | 0 | 349 |
-| 704 | `home_shot_shot_xg_mean_roll_5` | float64 | 67.0% | 5,438 | median 0.1016 | 0.01452 | 0.2679 |
-| 705 | `away_shot_shot_xg_mean_roll_5` | float64 | 66.8% | 5,427 | median 0.1024 | 0.02753 | 0.2507 |
-| 706 | `home_shot_shot_dist_mean_roll_5` | float64 | 67.0% | 5,439 | median 19.97 | 14.52 | 29.48 |
-| 707 | `away_shot_shot_dist_mean_roll_5` | float64 | 66.8% | 5,427 | median 19.94 | 14.44 | 29.97 |
+| 704 | `home_shot_shot_xg_mean_roll_5` | float64 | 67.0% | 5,439 | median 0.1016 | 0.01452 | 0.2679 |
+| 705 | `away_shot_shot_xg_mean_roll_5` | float64 | 66.8% | 5,428 | median 0.1024 | 0.02753 | 0.2507 |
+| 706 | `home_shot_shot_dist_mean_roll_5` | float64 | 67.0% | 5,440 | median 19.97 | 14.52 | 29.48 |
+| 707 | `away_shot_shot_dist_mean_roll_5` | float64 | 66.8% | 5,428 | median 19.94 | 14.44 | 29.97 |
 | 708 | `home_shot_openplay_xg_roll_5` | float64 | 67.0% | 5,313 | median 0.9117 | 0.0344 | 2.356 |
-| 709 | `away_shot_openplay_xg_roll_5` | float64 | 66.8% | 5,314 | median 0.9292 | 0.1101 | 2.576 |
-| 710 | `home_shot_setpiece_xg_roll_5` | float64 | 67.0% | 5,233 | median 0.2247 | 0 | 0.9373 |
-| 711 | `away_shot_setpiece_xg_roll_5` | float64 | 66.8% | 5,191 | median 0.2327 | 0 | 1.005 |
-| 712 | `home_shot_counter_xg_roll_5` | float64 | 67.0% | 2,233 | median 0.04872 | 0 | 0.7793 |
-| 713 | `away_shot_counter_xg_roll_5` | float64 | 66.8% | 2,199 | median 0.04912 | 0 | 0.7793 |
+| 709 | `away_shot_openplay_xg_roll_5` | float64 | 66.8% | 5,315 | median 0.9295 | 0.1101 | 2.576 |
+| 710 | `home_shot_setpiece_xg_roll_5` | float64 | 67.0% | 5,234 | median 0.2247 | 0 | 0.9373 |
+| 711 | `away_shot_setpiece_xg_roll_5` | float64 | 66.8% | 5,192 | median 0.2326 | 0 | 1.005 |
+| 712 | `home_shot_counter_xg_roll_5` | float64 | 67.0% | 2,234 | median 0.04872 | 0 | 0.7793 |
+| 713 | `away_shot_counter_xg_roll_5` | float64 | 66.8% | 2,200 | median 0.04922 | 0 | 0.7793 |
 | 714 | `home_shot_penalty_xg_roll_5` | float64 | 67.0% | 151 | median 0.1554 | 0 | 0.9338 |
 | 715 | `away_shot_penalty_xg_roll_5` | float64 | 66.8% | 157 | median 0.1554 | 0 | 0.9338 |
-| 716 | `home_shot_bigchance_rate_roll_5` | float64 | 67.0% | 3,673 | median 0.06247 | 0 | 0.3333 |
-| 717 | `away_shot_bigchance_rate_roll_5` | float64 | 66.8% | 3,743 | median 0.06324 | 0 | 0.3 |
-| 718 | `home_shot_close_rate_roll_5` | float64 | 67.0% | 5,163 | median 0.274 | 0 | 0.6 |
-| 719 | `away_shot_close_rate_roll_5` | float64 | 66.8% | 5,170 | median 0.2759 | 0 | 0.6667 |
-| 720 | `home_shot_shot_xg_mean_roll_10` | float64 | 67.0% | 5,439 | median 0.1028 | 0.01452 | 0.2026 |
-| 721 | `away_shot_shot_xg_mean_roll_10` | float64 | 66.8% | 5,427 | median 0.103 | 0.02753 | 0.1998 |
-| 722 | `home_shot_shot_dist_mean_roll_10` | float64 | 67.0% | 5,439 | median 19.99 | 14.95 | 29.48 |
-| 723 | `away_shot_shot_dist_mean_roll_10` | float64 | 66.8% | 5,427 | median 19.98 | 15.26 | 29.97 |
-| 724 | `home_shot_openplay_xg_roll_10` | float64 | 67.0% | 5,367 | median 0.9129 | 0.0344 | 2.17 |
-| 725 | `away_shot_openplay_xg_roll_10` | float64 | 66.8% | 5,338 | median 0.924 | 0.1101 | 2.18 |
-| 726 | `home_shot_setpiece_xg_roll_10` | float64 | 67.0% | 5,192 | median 0.2364 | 0 | 0.7944 |
-| 727 | `away_shot_setpiece_xg_roll_10` | float64 | 66.8% | 5,176 | median 0.2395 | 0 | 1.005 |
-| 728 | `home_shot_counter_xg_roll_10` | float64 | 67.0% | 2,637 | median 0.06095 | 0 | 0.51 |
-| 729 | `away_shot_counter_xg_roll_10` | float64 | 66.8% | 2,636 | median 0.06033 | 0 | 0.4704 |
-| 730 | `home_shot_penalty_xg_roll_10` | float64 | 67.0% | 384 | median 0.09748 | 0 | 0.7807 |
+| 716 | `home_shot_bigchance_rate_roll_5` | float64 | 67.0% | 3,674 | median 0.06247 | 0 | 0.3333 |
+| 717 | `away_shot_bigchance_rate_roll_5` | float64 | 66.8% | 3,744 | median 0.06324 | 0 | 0.3 |
+| 718 | `home_shot_close_rate_roll_5` | float64 | 67.0% | 5,164 | median 0.274 | 0 | 0.6 |
+| 719 | `away_shot_close_rate_roll_5` | float64 | 66.8% | 5,171 | median 0.2758 | 0 | 0.6667 |
+| 720 | `home_shot_shot_xg_mean_roll_10` | float64 | 67.0% | 5,440 | median 0.1028 | 0.01452 | 0.2026 |
+| 721 | `away_shot_shot_xg_mean_roll_10` | float64 | 66.8% | 5,428 | median 0.103 | 0.02753 | 0.1998 |
+| 722 | `home_shot_shot_dist_mean_roll_10` | float64 | 67.0% | 5,440 | median 19.99 | 14.95 | 29.48 |
+| 723 | `away_shot_shot_dist_mean_roll_10` | float64 | 66.8% | 5,428 | median 19.98 | 15.26 | 29.97 |
+| 724 | `home_shot_openplay_xg_roll_10` | float64 | 67.0% | 5,368 | median 0.9129 | 0.0344 | 2.17 |
+| 725 | `away_shot_openplay_xg_roll_10` | float64 | 66.8% | 5,339 | median 0.9239 | 0.1101 | 2.18 |
+| 726 | `home_shot_setpiece_xg_roll_10` | float64 | 67.0% | 5,193 | median 0.2364 | 0 | 0.7944 |
+| 727 | `away_shot_setpiece_xg_roll_10` | float64 | 66.8% | 5,177 | median 0.2394 | 0 | 1.005 |
+| 728 | `home_shot_counter_xg_roll_10` | float64 | 67.0% | 2,638 | median 0.06103 | 0 | 0.51 |
+| 729 | `away_shot_counter_xg_roll_10` | float64 | 66.8% | 2,637 | median 0.06033 | 0 | 0.4704 |
+| 730 | `home_shot_penalty_xg_roll_10` | float64 | 67.0% | 384 | median 0.09741 | 0 | 0.7807 |
 | 731 | `away_shot_penalty_xg_roll_10` | float64 | 66.8% | 385 | median 0.1548 | 0 | 0.7788 |
-| 732 | `home_shot_bigchance_rate_roll_10` | float64 | 67.0% | 4,761 | median 0.06437 | 0 | 0.25 |
-| 733 | `away_shot_bigchance_rate_roll_10` | float64 | 66.8% | 4,736 | median 0.0649 | 0 | 0.2056 |
-| 734 | `home_shot_close_rate_roll_10` | float64 | 67.0% | 5,391 | median 0.2746 | 0 | 0.6 |
-| 735 | `away_shot_close_rate_roll_10` | float64 | 66.8% | 5,382 | median 0.2753 | 0 | 0.6667 |
-| 736 | `home_xg_share_openplay_roll_5` | float64 | 67.0% | 5,431 | median 0.7258 | 0.2683 | 1 |
-| 737 | `away_xg_share_openplay_roll_5` | float64 | 66.8% | 5,420 | median 0.7231 | 0.2966 | 1 |
-| 738 | `home_xg_conceded_share_openplay_roll_5` | float64 | 67.0% | 5,435 | median 0.7253 | 0.2913 | 1 |
-| 739 | `away_xg_conceded_share_openplay_roll_5` | float64 | 66.8% | 5,414 | median 0.7254 | 0.2831 | 1 |
-| 740 | `home_xg_share_setpiece_roll_5` | float64 | 67.0% | 5,424 | median 0.1749 | 0 | 0.5985 |
-| 741 | `away_xg_share_setpiece_roll_5` | float64 | 66.8% | 5,414 | median 0.176 | 0 | 0.6284 |
-| 742 | `home_xg_conceded_share_setpiece_roll_5` | float64 | 67.0% | 5,430 | median 0.1763 | 0 | 0.7087 |
-| 743 | `away_xg_conceded_share_setpiece_roll_5` | float64 | 66.8% | 5,405 | median 0.1738 | 0 | 0.6773 |
-| 744 | `home_xg_share_counter_roll_5` | float64 | 67.0% | 3,338 | median 0.03814 | 0 | 0.5068 |
-| 745 | `away_xg_share_counter_roll_5` | float64 | 66.8% | 3,335 | median 0.0372 | 0 | 0.4294 |
-| 746 | `home_xg_conceded_share_counter_roll_5` | float64 | 67.0% | 3,345 | median 0.03824 | 0 | 0.4888 |
-| 747 | `away_xg_conceded_share_counter_roll_5` | float64 | 66.8% | 3,293 | median 0.03827 | 0 | 0.4872 |
-| 748 | `home_xg_share_penalty_roll_5` | float64 | 67.0% | 3,001 | median 0.08876 | 0 | 0.6646 |
-| 749 | `away_xg_share_penalty_roll_5` | float64 | 66.8% | 3,009 | median 0.08835 | 0 | 0.5295 |
-| 750 | `home_xg_conceded_share_penalty_roll_5` | float64 | 67.0% | 3,082 | median 0.09126 | 0 | 0.5663 |
-| 751 | `away_xg_conceded_share_penalty_roll_5` | float64 | 66.8% | 3,036 | median 0.09123 | 0 | 0.7169 |
-| 752 | `home_xg_share_openplay_roll_10` | float64 | 67.0% | 5,433 | median 0.7202 | 0.2873 | 1 |
-| 753 | `away_xg_share_openplay_roll_10` | float64 | 66.8% | 5,420 | median 0.7203 | 0.303 | 1 |
-| 754 | `home_xg_conceded_share_openplay_roll_10` | float64 | 67.0% | 5,436 | median 0.7206 | 0.2958 | 1 |
-| 755 | `away_xg_conceded_share_openplay_roll_10` | float64 | 66.8% | 5,419 | median 0.7198 | 0.2831 | 1 |
-| 756 | `home_xg_share_setpiece_roll_10` | float64 | 67.0% | 5,433 | median 0.1807 | 0 | 0.4825 |
-| 757 | `away_xg_share_setpiece_roll_10` | float64 | 66.8% | 5,420 | median 0.1824 | 0 | 0.552 |
-| 758 | `home_xg_conceded_share_setpiece_roll_10` | float64 | 67.0% | 5,433 | median 0.181 | 0 | 0.5941 |
-| 759 | `away_xg_conceded_share_setpiece_roll_10` | float64 | 66.8% | 5,415 | median 0.1796 | 0 | 0.578 |
-| 760 | `home_xg_share_counter_roll_10` | float64 | 67.0% | 4,415 | median 0.04682 | 0 | 0.5068 |
-| 761 | `away_xg_share_counter_roll_10` | float64 | 66.8% | 4,406 | median 0.04638 | 0 | 0.3755 |
-| 762 | `home_xg_conceded_share_counter_roll_10` | float64 | 67.0% | 4,427 | median 0.0487 | 0 | 0.3219 |
-| 763 | `away_xg_conceded_share_counter_roll_10` | float64 | 66.8% | 4,411 | median 0.04921 | 0 | 0.3195 |
-| 764 | `home_xg_share_penalty_roll_10` | float64 | 67.0% | 4,238 | median 0.08738 | 0 | 0.5525 |
-| 765 | `away_xg_share_penalty_roll_10` | float64 | 66.8% | 4,238 | median 0.08787 | 0 | 0.4699 |
-| 766 | `home_xg_conceded_share_penalty_roll_10` | float64 | 67.0% | 4,309 | median 0.08948 | 0 | 0.5237 |
-| 767 | `away_xg_conceded_share_penalty_roll_10` | float64 | 66.8% | 4,275 | median 0.08905 | 0 | 0.7169 |
+| 732 | `home_shot_bigchance_rate_roll_10` | float64 | 67.0% | 4,762 | median 0.06437 | 0 | 0.25 |
+| 733 | `away_shot_bigchance_rate_roll_10` | float64 | 66.8% | 4,737 | median 0.0649 | 0 | 0.2056 |
+| 734 | `home_shot_close_rate_roll_10` | float64 | 67.0% | 5,392 | median 0.2746 | 0 | 0.6 |
+| 735 | `away_shot_close_rate_roll_10` | float64 | 66.8% | 5,383 | median 0.2753 | 0 | 0.6667 |
+| 736 | `home_xg_share_openplay_roll_5` | float64 | 67.0% | 5,432 | median 0.7259 | 0.2683 | 1 |
+| 737 | `away_xg_share_openplay_roll_5` | float64 | 66.8% | 5,421 | median 0.7232 | 0.2966 | 1 |
+| 738 | `home_xg_conceded_share_openplay_roll_5` | float64 | 67.0% | 5,436 | median 0.7254 | 0.2913 | 1 |
+| 739 | `away_xg_conceded_share_openplay_roll_5` | float64 | 66.8% | 5,415 | median 0.7254 | 0.2831 | 1 |
+| 740 | `home_xg_share_setpiece_roll_5` | float64 | 67.0% | 5,425 | median 0.1749 | 0 | 0.5985 |
+| 741 | `away_xg_share_setpiece_roll_5` | float64 | 66.8% | 5,415 | median 0.176 | 0 | 0.6284 |
+| 742 | `home_xg_conceded_share_setpiece_roll_5` | float64 | 67.0% | 5,431 | median 0.1763 | 0 | 0.7087 |
+| 743 | `away_xg_conceded_share_setpiece_roll_5` | float64 | 66.8% | 5,406 | median 0.1738 | 0 | 0.6773 |
+| 744 | `home_xg_share_counter_roll_5` | float64 | 67.0% | 3,339 | median 0.03815 | 0 | 0.5068 |
+| 745 | `away_xg_share_counter_roll_5` | float64 | 66.8% | 3,336 | median 0.03724 | 0 | 0.4294 |
+| 746 | `home_xg_conceded_share_counter_roll_5` | float64 | 67.0% | 3,346 | median 0.03825 | 0 | 0.4888 |
+| 747 | `away_xg_conceded_share_counter_roll_5` | float64 | 66.8% | 3,294 | median 0.03828 | 0 | 0.4872 |
+| 748 | `home_xg_share_penalty_roll_5` | float64 | 67.0% | 3,001 | median 0.08875 | 0 | 0.6646 |
+| 749 | `away_xg_share_penalty_roll_5` | float64 | 66.8% | 3,010 | median 0.08835 | 0 | 0.5295 |
+| 750 | `home_xg_conceded_share_penalty_roll_5` | float64 | 67.0% | 3,083 | median 0.09127 | 0 | 0.5663 |
+| 751 | `away_xg_conceded_share_penalty_roll_5` | float64 | 66.8% | 3,036 | median 0.09122 | 0 | 0.7169 |
+| 752 | `home_xg_share_openplay_roll_10` | float64 | 67.0% | 5,434 | median 0.7202 | 0.2873 | 1 |
+| 753 | `away_xg_share_openplay_roll_10` | float64 | 66.8% | 5,421 | median 0.7203 | 0.303 | 1 |
+| 754 | `home_xg_conceded_share_openplay_roll_10` | float64 | 67.0% | 5,437 | median 0.7206 | 0.2958 | 1 |
+| 755 | `away_xg_conceded_share_openplay_roll_10` | float64 | 66.8% | 5,420 | median 0.7198 | 0.2831 | 1 |
+| 756 | `home_xg_share_setpiece_roll_10` | float64 | 67.0% | 5,434 | median 0.1807 | 0 | 0.4825 |
+| 757 | `away_xg_share_setpiece_roll_10` | float64 | 66.8% | 5,421 | median 0.1824 | 0 | 0.552 |
+| 758 | `home_xg_conceded_share_setpiece_roll_10` | float64 | 67.0% | 5,434 | median 0.1809 | 0 | 0.5941 |
+| 759 | `away_xg_conceded_share_setpiece_roll_10` | float64 | 66.8% | 5,416 | median 0.1797 | 0 | 0.578 |
+| 760 | `home_xg_share_counter_roll_10` | float64 | 67.0% | 4,416 | median 0.04683 | 0 | 0.5068 |
+| 761 | `away_xg_share_counter_roll_10` | float64 | 66.8% | 4,407 | median 0.04638 | 0 | 0.3755 |
+| 762 | `home_xg_conceded_share_counter_roll_10` | float64 | 67.0% | 4,428 | median 0.04873 | 0 | 0.3219 |
+| 763 | `away_xg_conceded_share_counter_roll_10` | float64 | 66.8% | 4,412 | median 0.04924 | 0 | 0.3195 |
+| 764 | `home_xg_share_penalty_roll_10` | float64 | 67.0% | 4,238 | median 0.08734 | 0 | 0.5525 |
+| 765 | `away_xg_share_penalty_roll_10` | float64 | 66.8% | 4,239 | median 0.08789 | 0 | 0.4699 |
+| 766 | `home_xg_conceded_share_penalty_roll_10` | float64 | 67.0% | 4,310 | median 0.08949 | 0 | 0.5237 |
+| 767 | `away_xg_conceded_share_penalty_roll_10` | float64 | 66.8% | 4,276 | median 0.089 | 0 | 0.7169 |
 | 768 | `home_european_matches_last_7d` | float64 | 76.6% | 2 | median 0 | 0 | 1 |
 | 769 | `home_european_matches_last_14d` | float64 | 76.6% | 3 | median 0 | 0 | 2 |
 | 770 | `home_coppa_matches_last_7d` | float64 | 76.6% | 2 | median 0 | 0 | 1 |
@@ -2482,20 +2539,20 @@ Arrivals and departures with fees, one file per season.
 | 779 | `away_days_since_european` | float64 | 24.0% | 179 | median 17 | 3 | 339 |
 | 780 | `away_total_congestion_7_including_cups` | float64 | 76.6% | 3 | median 1 | 0 | 2 |
 | 781 | `away_total_congestion_14_including_cups` | float64 | 76.6% | 5 | median 2 | 0 | 4 |
-| 782 | `home_es_xg_5` | float64 | 66.1% | 5,270 | median 1.282 | 0.3305 | 3.227 |
-| 783 | `home_es_xg_against_5` | float64 | 66.1% | 5,281 | median 1.32 | 0.2647 | 3.504 |
-| 784 | `home_es_xg_15` | float64 | 65.0% | 5,232 | median 1.299 | 0.4871 | 2.635 |
-| 785 | `home_es_xg_against_15` | float64 | 65.0% | 5,226 | median 1.314 | 0.4736 | 2.5 |
-| 786 | `home_es_npxg_5` | float64 | 66.1% | 5,259 | median 1.148 | 0.2352 | 3.173 |
-| 787 | `home_es_npxg_against_5` | float64 | 66.1% | 5,239 | median 1.18 | 0.2551 | 3.348 |
-| 788 | `home_es_npxg_15` | float64 | 65.0% | 5,227 | median 1.162 | 0.4567 | 2.505 |
-| 789 | `home_es_npxg_against_15` | float64 | 65.0% | 5,219 | median 1.174 | 0.447 | 2.345 |
-| 790 | `home_es_shots_5` | float64 | 74.9% | 161 | median 12.8 | 4.2 | 24 |
-| 791 | `home_es_shots_against_5` | float64 | 74.9% | 165 | median 13 | 5.2 | 27.2 |
+| 782 | `home_es_xg_5` | float64 | 66.1% | 5,271 | median 1.282 | 0.3305 | 3.227 |
+| 783 | `home_es_xg_against_5` | float64 | 66.1% | 5,282 | median 1.32 | 0.2647 | 3.504 |
+| 784 | `home_es_xg_15` | float64 | 65.0% | 5,233 | median 1.299 | 0.4871 | 2.635 |
+| 785 | `home_es_xg_against_15` | float64 | 65.0% | 5,227 | median 1.314 | 0.4736 | 2.5 |
+| 786 | `home_es_npxg_5` | float64 | 66.1% | 5,260 | median 1.148 | 0.2352 | 3.173 |
+| 787 | `home_es_npxg_against_5` | float64 | 66.1% | 5,240 | median 1.18 | 0.2551 | 3.348 |
+| 788 | `home_es_npxg_15` | float64 | 65.0% | 5,228 | median 1.162 | 0.4567 | 2.505 |
+| 789 | `home_es_npxg_against_15` | float64 | 65.0% | 5,220 | median 1.174 | 0.447 | 2.345 |
+| 790 | `home_es_shots_5` | float64 | 75.0% | 161 | median 12.8 | 4.2 | 24 |
+| 791 | `home_es_shots_against_5` | float64 | 75.0% | 165 | median 13 | 5.2 | 27.2 |
 | 792 | `home_es_shots_15` | float64 | 73.7% | 541 | median 12.93 | 6 | 21.73 |
 | 793 | `home_es_shots_against_15` | float64 | 73.7% | 534 | median 13.07 | 6.333 | 23 |
-| 794 | `home_es_sot_5` | float64 | 74.9% | 76 | median 4.2 | 0.8 | 10 |
-| 795 | `home_es_sot_against_5` | float64 | 74.9% | 78 | median 4.4 | 0.8 | 9.8 |
+| 794 | `home_es_sot_5` | float64 | 75.0% | 76 | median 4.2 | 0.8 | 10 |
+| 795 | `home_es_sot_against_5` | float64 | 75.0% | 78 | median 4.4 | 0.8 | 9.8 |
 | 796 | `home_es_sot_15` | float64 | 73.7% | 286 | median 4.25 | 1.533 | 8.4 |
 | 797 | `home_es_sot_against_15` | float64 | 73.7% | 279 | median 4.333 | 1.533 | 8 |
 | 798 | `home_es_clear_5` | float64 | 66.1% | 25 | median 0.6 | 0 | 3 |
@@ -2506,44 +2563,44 @@ Arrivals and departures with fees, one file per season.
 | 803 | `home_es_box_shots_against_5` | float64 | 66.1% | 112 | median 7 | 1.4 | 16.6 |
 | 804 | `home_es_box_shots_15` | float64 | 65.0% | 324 | median 6.867 | 2.714 | 14.07 |
 | 805 | `home_es_box_shots_against_15` | float64 | 65.0% | 338 | median 6.933 | 2.4 | 13.8 |
-| 806 | `home_es_xg_per_shot_5` | float64 | 66.1% | 5,370 | median 0.09239 | 0.04018 | 0.1901 |
-| 807 | `home_es_xg_per_shot_against_5` | float64 | 66.1% | 5,370 | median 0.09311 | 0.03541 | 0.1963 |
-| 808 | `home_es_xg_per_shot_15` | float64 | 65.0% | 5,275 | median 0.0936 | 0.05187 | 0.1432 |
-| 809 | `home_es_xg_per_shot_against_15` | float64 | 65.0% | 5,275 | median 0.09315 | 0.0532 | 0.151 |
+| 806 | `home_es_xg_per_shot_5` | float64 | 66.1% | 5,371 | median 0.09239 | 0.04018 | 0.1901 |
+| 807 | `home_es_xg_per_shot_against_5` | float64 | 66.1% | 5,371 | median 0.09311 | 0.03541 | 0.1963 |
+| 808 | `home_es_xg_per_shot_15` | float64 | 65.0% | 5,276 | median 0.09359 | 0.05187 | 0.1432 |
+| 809 | `home_es_xg_per_shot_against_15` | float64 | 65.0% | 5,276 | median 0.09315 | 0.0532 | 0.151 |
 | 810 | `home_es_corners_15` | float64 | 73.7% | 302 | median 5.067 | 1.571 | 9.2 |
 | 811 | `home_es_corners_against_15` | float64 | 73.7% | 308 | median 5.067 | 2.067 | 8.8 |
-| 812 | `home_es_setpiece_xg_15` | float64 | 65.0% | 5,092 | median 0.2407 | 0.011 | 0.6761 |
-| 813 | `home_es_setpiece_xg_against_15` | float64 | 65.0% | 5,071 | median 0.2393 | 0.02844 | 0.654 |
-| 814 | `home_es_fastbreak_xg_15` | float64 | 65.0% | 2,761 | median 0.06363 | 0 | 0.4285 |
-| 815 | `home_es_fastbreak_xg_against_15` | float64 | 65.0% | 2,768 | median 0.0673 | 0 | 0.4172 |
-| 816 | `home_es_xg_1h_15` | float64 | 65.0% | 5,188 | median 0.5743 | 0.1524 | 1.298 |
-| 817 | `home_es_xg_1h_against_15` | float64 | 65.0% | 5,188 | median 0.5816 | 0.1739 | 1.675 |
-| 818 | `home_es_xg_2h_15` | float64 | 65.0% | 5,194 | median 0.7239 | 0.1728 | 1.586 |
-| 819 | `home_es_xg_2h_against_15` | float64 | 65.0% | 5,211 | median 0.7286 | 0.2068 | 1.587 |
-| 820 | `home_es_possession_15` | float64 | 73.7% | 4,206 | median 49.85 | 33.2 | 65.17 |
-| 821 | `home_es_pass_acc_15` | float64 | 73.7% | 5,980 | median 0.8029 | 0.6288 | 0.9013 |
-| 822 | `home_es_long_share_15` | float64 | 73.7% | 5,980 | median 0.132 | 0.06377 | 0.2591 |
-| 823 | `home_es_cross_share_15` | float64 | 73.7% | 5,980 | median 0.0446 | 0.0212 | 0.09619 |
-| 824 | `home_es_passes_per_def_action_15` | float64 | 46.6% | 3,755 | median 12.43 | 6.749 | 23.36 |
+| 812 | `home_es_setpiece_xg_15` | float64 | 65.0% | 5,093 | median 0.2407 | 0.011 | 0.6761 |
+| 813 | `home_es_setpiece_xg_against_15` | float64 | 65.0% | 5,072 | median 0.2393 | 0.02844 | 0.654 |
+| 814 | `home_es_fastbreak_xg_15` | float64 | 65.0% | 2,762 | median 0.06365 | 0 | 0.4285 |
+| 815 | `home_es_fastbreak_xg_against_15` | float64 | 65.0% | 2,769 | median 0.0673 | 0 | 0.4172 |
+| 816 | `home_es_xg_1h_15` | float64 | 65.0% | 5,189 | median 0.5743 | 0.1524 | 1.298 |
+| 817 | `home_es_xg_1h_against_15` | float64 | 65.0% | 5,189 | median 0.5816 | 0.1739 | 1.675 |
+| 818 | `home_es_xg_2h_15` | float64 | 65.0% | 5,195 | median 0.7239 | 0.1728 | 1.586 |
+| 819 | `home_es_xg_2h_against_15` | float64 | 65.0% | 5,212 | median 0.7286 | 0.2068 | 1.587 |
+| 820 | `home_es_possession_15` | float64 | 73.7% | 4,207 | median 49.85 | 33.2 | 65.17 |
+| 821 | `home_es_pass_acc_15` | float64 | 73.7% | 5,981 | median 0.8029 | 0.6288 | 0.9013 |
+| 822 | `home_es_long_share_15` | float64 | 73.7% | 5,981 | median 0.132 | 0.06377 | 0.2591 |
+| 823 | `home_es_cross_share_15` | float64 | 73.7% | 5,981 | median 0.0446 | 0.0212 | 0.09619 |
+| 824 | `home_es_passes_per_def_action_15` | float64 | 46.6% | 3,756 | median 12.43 | 6.749 | 23.36 |
 | 825 | `home_es_fouls_15` | float64 | 73.7% | 460 | median 13.73 | 8 | 21.14 |
-| 826 | `home_es_yellow_cards_15` | float64 | 73.7% | 154 | median 2.148 | 0.8 | 3.857 |
+| 826 | `home_es_yellow_cards_15` | float64 | 73.7% | 154 | median 2.143 | 0.8 | 3.857 |
 | 827 | `home_es_offsides_15` | float64 | 73.7% | 236 | median 2 | 0.3571 | 5.857 |
 | 828 | `home_es_saves_15` | float64 | 73.7% | 238 | median 3 | 1.133 | 6.714 |
 | 829 | `home_es_interceptions_15` | float64 | 46.6% | 450 | median 8.2 | 0 | 16.75 |
 | 830 | `home_es_clearances_15` | float64 | 73.7% | 816 | median 18.93 | 8.4 | 40.47 |
-| 831 | `home_es_tackles_won_rate_15` | float64 | 73.7% | 5,965 | median 0.6634 | 0.4485 | 0.8619 |
-| 832 | `home_es_header_xg_15` | float64 | 65.0% | 5,089 | median 0.21 | 0.01794 | 0.6236 |
-| 833 | `home_es_goals_minus_xg_15` | float64 | 65.0% | 5,261 | median 0.01191 | -1.003 | 1.253 |
-| 834 | `home_es_conceded_minus_xga_15` | float64 | 65.0% | 5,257 | median 0.01105 | -1.115 | 1.341 |
+| 831 | `home_es_tackles_won_rate_15` | float64 | 73.7% | 5,966 | median 0.6633 | 0.4485 | 0.8619 |
+| 832 | `home_es_header_xg_15` | float64 | 65.0% | 5,090 | median 0.21 | 0.01794 | 0.6236 |
+| 833 | `home_es_goals_minus_xg_15` | float64 | 65.0% | 5,262 | median 0.01171 | -1.003 | 1.253 |
+| 834 | `home_es_conceded_minus_xga_15` | float64 | 65.0% | 5,258 | median 0.01111 | -1.115 | 1.341 |
 | 835 | `home_es_sub_goal_inv_15` | float64 | 74.1% | 58 | median 0.2667 | 0 | 1.133 |
-| 836 | `away_es_xg_5` | float64 | 66.0% | 5,281 | median 1.316 | 0.3642 | 3.355 |
-| 837 | `away_es_xg_against_5` | float64 | 66.0% | 5,270 | median 1.294 | 0.2115 | 3.479 |
-| 838 | `away_es_xg_15` | float64 | 64.9% | 5,229 | median 1.307 | 0.5282 | 2.714 |
-| 839 | `away_es_xg_against_15` | float64 | 64.9% | 5,232 | median 1.308 | 0.4627 | 2.492 |
-| 840 | `away_es_npxg_5` | float64 | 66.0% | 5,264 | median 1.18 | 0.3552 | 3.273 |
-| 841 | `away_es_npxg_against_5` | float64 | 66.0% | 5,252 | median 1.159 | 0.2115 | 3.323 |
-| 842 | `away_es_npxg_15` | float64 | 64.9% | 5,223 | median 1.166 | 0.4622 | 2.506 |
-| 843 | `away_es_npxg_against_15` | float64 | 64.9% | 5,223 | median 1.166 | 0.435 | 2.233 |
+| 836 | `away_es_xg_5` | float64 | 66.0% | 5,282 | median 1.316 | 0.3642 | 3.355 |
+| 837 | `away_es_xg_against_5` | float64 | 66.0% | 5,271 | median 1.294 | 0.2115 | 3.479 |
+| 838 | `away_es_xg_15` | float64 | 64.9% | 5,230 | median 1.307 | 0.5282 | 2.714 |
+| 839 | `away_es_xg_against_15` | float64 | 64.9% | 5,233 | median 1.308 | 0.4627 | 2.492 |
+| 840 | `away_es_npxg_5` | float64 | 66.0% | 5,265 | median 1.18 | 0.3552 | 3.273 |
+| 841 | `away_es_npxg_against_5` | float64 | 66.0% | 5,253 | median 1.159 | 0.2115 | 3.323 |
+| 842 | `away_es_npxg_15` | float64 | 64.9% | 5,224 | median 1.167 | 0.4622 | 2.506 |
+| 843 | `away_es_npxg_against_15` | float64 | 64.9% | 5,224 | median 1.166 | 0.435 | 2.233 |
 | 844 | `away_es_shots_5` | float64 | 74.8% | 157 | median 13 | 4.6 | 25.25 |
 | 845 | `away_es_shots_against_5` | float64 | 74.8% | 163 | median 12.8 | 4.2 | 26.8 |
 | 846 | `away_es_shots_15` | float64 | 73.6% | 528 | median 13 | 6.467 | 21.67 |
@@ -2560,74 +2617,74 @@ Arrivals and departures with fees, one file per season.
 | 857 | `away_es_box_shots_against_5` | float64 | 66.0% | 108 | median 6.8 | 1 | 17.4 |
 | 858 | `away_es_box_shots_15` | float64 | 64.9% | 318 | median 6.933 | 2.867 | 14 |
 | 859 | `away_es_box_shots_against_15` | float64 | 64.9% | 316 | median 6.867 | 2.267 | 14 |
-| 860 | `away_es_xg_per_shot_5` | float64 | 66.0% | 5,361 | median 0.09284 | 0.04398 | 0.1823 |
-| 861 | `away_es_xg_per_shot_against_5` | float64 | 66.0% | 5,362 | median 0.09279 | 0.03604 | 0.1765 |
-| 862 | `away_es_xg_per_shot_15` | float64 | 64.9% | 5,269 | median 0.09363 | 0.05451 | 0.1396 |
-| 863 | `away_es_xg_per_shot_against_15` | float64 | 64.9% | 5,269 | median 0.09328 | 0.05328 | 0.1551 |
+| 860 | `away_es_xg_per_shot_5` | float64 | 66.0% | 5,362 | median 0.09284 | 0.04398 | 0.1823 |
+| 861 | `away_es_xg_per_shot_against_5` | float64 | 66.0% | 5,363 | median 0.0928 | 0.03604 | 0.1765 |
+| 862 | `away_es_xg_per_shot_15` | float64 | 64.9% | 5,270 | median 0.09364 | 0.05451 | 0.1396 |
+| 863 | `away_es_xg_per_shot_against_15` | float64 | 64.9% | 5,270 | median 0.09328 | 0.05328 | 0.1551 |
 | 864 | `away_es_corners_15` | float64 | 73.6% | 293 | median 5.067 | 1.75 | 9.5 |
 | 865 | `away_es_corners_against_15` | float64 | 73.6% | 308 | median 5.067 | 2.133 | 8.875 |
 | 866 | `away_es_setpiece_xg_15` | float64 | 64.9% | 5,067 | median 0.2418 | 0.01471 | 0.6763 |
-| 867 | `away_es_setpiece_xg_against_15` | float64 | 64.9% | 5,064 | median 0.2369 | 0.0205 | 0.672 |
-| 868 | `away_es_fastbreak_xg_15` | float64 | 64.9% | 2,787 | median 0.0638 | 0 | 0.459 |
-| 869 | `away_es_fastbreak_xg_against_15` | float64 | 64.9% | 2,762 | median 0.06643 | 0 | 0.3956 |
-| 870 | `away_es_xg_1h_15` | float64 | 64.9% | 5,169 | median 0.5773 | 0.1465 | 1.314 |
-| 871 | `away_es_xg_1h_against_15` | float64 | 64.9% | 5,170 | median 0.5776 | 0.197 | 1.522 |
+| 867 | `away_es_setpiece_xg_against_15` | float64 | 64.9% | 5,065 | median 0.2369 | 0.0205 | 0.672 |
+| 868 | `away_es_fastbreak_xg_15` | float64 | 64.9% | 2,788 | median 0.06387 | 0 | 0.459 |
+| 869 | `away_es_fastbreak_xg_against_15` | float64 | 64.9% | 2,763 | median 0.06644 | 0 | 0.3956 |
+| 870 | `away_es_xg_1h_15` | float64 | 64.9% | 5,170 | median 0.5773 | 0.1465 | 1.314 |
+| 871 | `away_es_xg_1h_against_15` | float64 | 64.9% | 5,171 | median 0.5777 | 0.197 | 1.522 |
 | 872 | `away_es_xg_2h_15` | float64 | 64.9% | 5,186 | median 0.7291 | 0.1846 | 1.605 |
-| 873 | `away_es_xg_2h_against_15` | float64 | 64.9% | 5,200 | median 0.7255 | 0.2059 | 1.512 |
+| 873 | `away_es_xg_2h_against_15` | float64 | 64.9% | 5,201 | median 0.7256 | 0.2059 | 1.512 |
 | 874 | `away_es_possession_15` | float64 | 73.6% | 4,205 | median 49.91 | 33.08 | 65.87 |
-| 875 | `away_es_pass_acc_15` | float64 | 73.6% | 5,974 | median 0.8034 | 0.6253 | 0.9025 |
-| 876 | `away_es_long_share_15` | float64 | 73.6% | 5,974 | median 0.1318 | 0.06046 | 0.2596 |
-| 877 | `away_es_cross_share_15` | float64 | 73.6% | 5,974 | median 0.04488 | 0.02103 | 0.09646 |
-| 878 | `away_es_passes_per_def_action_15` | float64 | 46.6% | 3,762 | median 12.43 | 6.851 | 22.48 |
+| 875 | `away_es_pass_acc_15` | float64 | 73.6% | 5,975 | median 0.8034 | 0.6253 | 0.9025 |
+| 876 | `away_es_long_share_15` | float64 | 73.6% | 5,975 | median 0.1318 | 0.06046 | 0.2596 |
+| 877 | `away_es_cross_share_15` | float64 | 73.6% | 5,975 | median 0.04487 | 0.02103 | 0.09646 |
+| 878 | `away_es_passes_per_def_action_15` | float64 | 46.6% | 3,763 | median 12.43 | 6.851 | 22.48 |
 | 879 | `away_es_fouls_15` | float64 | 73.6% | 471 | median 13.73 | 7.667 | 21.5 |
 | 880 | `away_es_yellow_cards_15` | float64 | 73.6% | 153 | median 2.143 | 0.8 | 3.833 |
 | 881 | `away_es_offsides_15` | float64 | 73.6% | 230 | median 2 | 0.3333 | 5.714 |
 | 882 | `away_es_saves_15` | float64 | 73.6% | 229 | median 3 | 1.133 | 6.667 |
 | 883 | `away_es_interceptions_15` | float64 | 46.6% | 448 | median 8.143 | 0 | 17.29 |
 | 884 | `away_es_clearances_15` | float64 | 73.6% | 807 | median 18.8 | 8.067 | 41.13 |
-| 885 | `away_es_tackles_won_rate_15` | float64 | 73.6% | 5,964 | median 0.6638 | 0.4609 | 0.857 |
-| 886 | `away_es_header_xg_15` | float64 | 64.9% | 5,072 | median 0.213 | 0.01095 | 0.621 |
-| 887 | `away_es_goals_minus_xg_15` | float64 | 64.9% | 5,253 | median 0.01479 | -1.053 | 1.281 |
-| 888 | `away_es_conceded_minus_xga_15` | float64 | 64.9% | 5,254 | median 0.007553 | -0.8969 | 1.191 |
+| 885 | `away_es_tackles_won_rate_15` | float64 | 73.6% | 5,965 | median 0.6638 | 0.4609 | 0.857 |
+| 886 | `away_es_header_xg_15` | float64 | 64.9% | 5,073 | median 0.213 | 0.01095 | 0.621 |
+| 887 | `away_es_goals_minus_xg_15` | float64 | 64.9% | 5,254 | median 0.01474 | -1.053 | 1.281 |
+| 888 | `away_es_conceded_minus_xga_15` | float64 | 64.9% | 5,255 | median 0.00753 | -0.8969 | 1.191 |
 | 889 | `away_es_sub_goal_inv_15` | float64 | 74.0% | 59 | median 0.2667 | 0 | 1.167 |
-| 890 | `home_es_rt_att` | float64 | 65.5% | 5,306 | median 0.01449 | -0.4767 | 0.9626 |
-| 891 | `home_es_rt_def` | float64 | 65.5% | 5,306 | median 0.0161 | -0.6303 | 0.9136 |
-| 892 | `away_es_rt_att` | float64 | 65.5% | 5,306 | median 0.01671 | -0.4658 | 0.947 |
-| 893 | `away_es_rt_def` | float64 | 65.5% | 5,306 | median 0.01499 | -0.6279 | 0.835 |
-| 894 | `es_rt_exp_xg_home` | float64 | 65.5% | 5,308 | median 1.451 | 0.5244 | 2.821 |
-| 895 | `es_rt_exp_xg_away` | float64 | 65.5% | 5,305 | median 1.17 | 0.2 | 2.673 |
-| 896 | `es_rt_exp_xg_total` | float64 | 65.5% | 5,308 | median 2.671 | 1.558 | 3.837 |
-| 897 | `es_rt_exp_xg_diff` | float64 | 65.5% | 5,308 | median 0.2884 | -1.509 | 2.167 |
-| 898 | `home_es_sq_xg90` | float64 | 66.5% | 5,401 | median 1.306 | 0 | 2.992 |
-| 899 | `home_es_sq_xa90` | float64 | 66.5% | 5,401 | median 0.8842 | 0.03864 | 1.782 |
-| 900 | `home_es_sq_shots90` | float64 | 75.8% | 6,153 | median 12.87 | 4.348 | 20.87 |
-| 901 | `home_es_sq_sot90` | float64 | 75.8% | 6,153 | median 4.181 | 0.9454 | 8.024 |
-| 902 | `home_es_sq_top_xg90` | float64 | 66.5% | 5,290 | median 0.411 | 0 | 1.502 |
+| 890 | `home_es_rt_att` | float64 | 65.5% | 5,307 | median 0.01452 | -0.4767 | 0.9626 |
+| 891 | `home_es_rt_def` | float64 | 65.5% | 5,307 | median 0.01611 | -0.6303 | 0.9136 |
+| 892 | `away_es_rt_att` | float64 | 65.5% | 5,307 | median 0.01665 | -0.4658 | 0.947 |
+| 893 | `away_es_rt_def` | float64 | 65.5% | 5,307 | median 0.01507 | -0.6279 | 0.835 |
+| 894 | `es_rt_exp_xg_home` | float64 | 65.5% | 5,309 | median 1.451 | 0.5244 | 2.821 |
+| 895 | `es_rt_exp_xg_away` | float64 | 65.5% | 5,306 | median 1.17 | 0.2 | 2.673 |
+| 896 | `es_rt_exp_xg_total` | float64 | 65.5% | 5,309 | median 2.671 | 1.558 | 3.837 |
+| 897 | `es_rt_exp_xg_diff` | float64 | 65.5% | 5,309 | median 0.2886 | -1.509 | 2.167 |
+| 898 | `home_es_sq_xg90` | float64 | 66.5% | 5,402 | median 1.306 | 0 | 2.992 |
+| 899 | `home_es_sq_xa90` | float64 | 66.5% | 5,402 | median 0.8844 | 0.03864 | 1.782 |
+| 900 | `home_es_sq_shots90` | float64 | 75.8% | 6,154 | median 12.87 | 4.348 | 20.87 |
+| 901 | `home_es_sq_sot90` | float64 | 75.8% | 6,154 | median 4.181 | 0.9454 | 8.024 |
+| 902 | `home_es_sq_top_xg90` | float64 | 66.5% | 5,291 | median 0.4109 | 0 | 1.502 |
 | 903 | `home_es_sq_coverage` | float64 | 75.8% | 3,015 | median 0.9885 | 0 | 1 |
-| 904 | `home_es_sq_experience` | float64 | 75.8% | 6,153 | median 77.86 | 1.7 | 199.7 |
+| 904 | `home_es_sq_experience` | float64 | 75.8% | 6,154 | median 77.82 | 1.7 | 199.7 |
 | 905 | `home_es_sq_rotation` | float64 | 75.8% | 21 | median 18 | 11 | 31 |
 | 906 | `home_es_sq_continuity` | float64 | 75.8% | 15 | median 0.7273 | 0.09091 | 1 |
-| 907 | `home_es_sq_gk_prevented` | float64 | 62.7% | 5,081 | median 0.01228 | -1.324 | 1.168 |
-| 908 | `home_es_sq_age` | float64 | 75.8% | 6,154 | median 27.44 | 23.64 | 32.72 |
-| 909 | `away_es_sq_xg90` | float64 | 66.5% | 5,394 | median 1.312 | 0 | 2.914 |
-| 910 | `away_es_sq_xa90` | float64 | 66.5% | 5,396 | median 0.8839 | 0.1271 | 2.241 |
-| 911 | `away_es_sq_shots90` | float64 | 75.7% | 6,146 | median 12.96 | 1.833 | 21.42 |
-| 912 | `away_es_sq_sot90` | float64 | 75.7% | 6,145 | median 4.202 | 0.7421 | 8.058 |
-| 913 | `away_es_sq_top_xg90` | float64 | 66.4% | 5,246 | median 0.4121 | 0 | 1.502 |
-| 914 | `away_es_sq_coverage` | float64 | 75.7% | 3,000 | median 0.9883 | 0 | 1 |
-| 915 | `away_es_sq_experience` | float64 | 75.7% | 6,146 | median 78.13 | 1.647 | 200.4 |
+| 907 | `home_es_sq_gk_prevented` | float64 | 62.7% | 5,082 | median 0.01222 | -1.324 | 1.168 |
+| 908 | `home_es_sq_age` | float64 | 75.8% | 6,155 | median 27.44 | 23.64 | 32.72 |
+| 909 | `away_es_sq_xg90` | float64 | 66.5% | 5,395 | median 1.312 | 0 | 2.914 |
+| 910 | `away_es_sq_xa90` | float64 | 66.5% | 5,397 | median 0.8839 | 0.1271 | 2.241 |
+| 911 | `away_es_sq_shots90` | float64 | 75.7% | 6,147 | median 12.96 | 1.833 | 21.42 |
+| 912 | `away_es_sq_sot90` | float64 | 75.7% | 6,146 | median 4.201 | 0.7421 | 8.058 |
+| 913 | `away_es_sq_top_xg90` | float64 | 66.4% | 5,247 | median 0.4121 | 0 | 1.502 |
+| 914 | `away_es_sq_coverage` | float64 | 75.7% | 3,001 | median 0.9883 | 0 | 1 |
+| 915 | `away_es_sq_experience` | float64 | 75.7% | 6,147 | median 78.13 | 1.647 | 200.4 |
 | 916 | `away_es_sq_rotation` | float64 | 75.7% | 21 | median 18 | 11 | 31 |
 | 917 | `away_es_sq_continuity` | float64 | 75.7% | 16 | median 0.7273 | 0 | 1 |
-| 918 | `away_es_sq_gk_prevented` | float64 | 62.6% | 5,079 | median 0.008564 | -1.004 | 1.225 |
-| 919 | `away_es_sq_age` | float64 | 75.7% | 6,147 | median 27.44 | 23.54 | 32.68 |
-| 920 | `es_mix_xg_home_5` | float64 | 65.4% | 5,242 | median 1.309 | 0.5014 | 2.775 |
-| 921 | `es_mix_xg_away_5` | float64 | 65.4% | 5,245 | median 1.332 | 0.5242 | 2.67 |
-| 922 | `es_mix_xg_total_5` | float64 | 65.4% | 5,244 | median 2.673 | 1.479 | 4.233 |
-| 923 | `es_mix_xg_diff_5` | float64 | 65.4% | 5,284 | median -0.0252 | -1.738 | 1.82 |
-| 924 | `es_mix_npxg_home_5` | float64 | 65.4% | 5,235 | median 1.175 | 0.4538 | 2.539 |
-| 925 | `es_mix_npxg_away_5` | float64 | 65.4% | 5,237 | median 1.198 | 0.4759 | 2.437 |
-| 926 | `es_mix_npxg_total_5` | float64 | 65.4% | 5,254 | median 2.404 | 1.351 | 3.889 |
-| 927 | `es_mix_npxg_diff_5` | float64 | 65.4% | 5,285 | median -0.02676 | -1.521 | 1.664 |
+| 918 | `away_es_sq_gk_prevented` | float64 | 62.6% | 5,080 | median 0.008642 | -1.004 | 1.225 |
+| 919 | `away_es_sq_age` | float64 | 75.7% | 6,148 | median 27.44 | 23.54 | 32.68 |
+| 920 | `es_mix_xg_home_5` | float64 | 65.4% | 5,243 | median 1.309 | 0.5014 | 2.775 |
+| 921 | `es_mix_xg_away_5` | float64 | 65.4% | 5,246 | median 1.332 | 0.5242 | 2.67 |
+| 922 | `es_mix_xg_total_5` | float64 | 65.4% | 5,245 | median 2.673 | 1.479 | 4.233 |
+| 923 | `es_mix_xg_diff_5` | float64 | 65.4% | 5,285 | median -0.02512 | -1.738 | 1.82 |
+| 924 | `es_mix_npxg_home_5` | float64 | 65.4% | 5,236 | median 1.175 | 0.4538 | 2.539 |
+| 925 | `es_mix_npxg_away_5` | float64 | 65.4% | 5,238 | median 1.198 | 0.4759 | 2.437 |
+| 926 | `es_mix_npxg_total_5` | float64 | 65.4% | 5,255 | median 2.404 | 1.351 | 3.889 |
+| 927 | `es_mix_npxg_diff_5` | float64 | 65.4% | 5,286 | median -0.0267 | -1.521 | 1.664 |
 | 928 | `es_mix_shots_home_5` | float64 | 73.6% | 454 | median 13 | 6 | 22.7 |
 | 929 | `es_mix_shots_away_5` | float64 | 73.6% | 468 | median 13.2 | 6.2 | 21.9 |
 | 930 | `es_mix_shots_total_5` | float64 | 73.6% | 578 | median 26.2 | 17.93 | 35.4 |
@@ -2636,42 +2693,42 @@ Arrivals and departures with fees, one file per season.
 | 933 | `es_mix_clear_away_5` | float64 | 65.4% | 80 | median 0.7 | 0 | 2.2 |
 | 934 | `es_mix_clear_total_5` | float64 | 65.4% | 125 | median 1.3 | 0.2 | 3.2 |
 | 935 | `es_mix_clear_diff_5` | float64 | 65.4% | 212 | median 0 | -1.7 | 1.8 |
-| 936 | `es_mix_xg_home_15` | float64 | 63.5% | 5,133 | median 1.322 | 0.6028 | 2.353 |
-| 937 | `es_mix_xg_away_15` | float64 | 63.5% | 5,119 | median 1.329 | 0.618 | 2.409 |
-| 938 | `es_mix_xg_total_15` | float64 | 63.5% | 5,132 | median 2.673 | 1.746 | 3.941 |
-| 939 | `es_mix_xg_diff_15` | float64 | 63.5% | 5,149 | median -0.008538 | -1.182 | 1.382 |
-| 940 | `es_mix_npxg_home_15` | float64 | 63.5% | 5,118 | median 1.191 | 0.5768 | 2.069 |
-| 941 | `es_mix_npxg_away_15` | float64 | 63.5% | 5,117 | median 1.193 | 0.5395 | 2.215 |
-| 942 | `es_mix_npxg_total_15` | float64 | 63.5% | 5,136 | median 2.407 | 1.587 | 3.691 |
-| 943 | `es_mix_npxg_diff_15` | float64 | 63.5% | 5,144 | median -0.008237 | -1.089 | 1.227 |
+| 936 | `es_mix_xg_home_15` | float64 | 63.5% | 5,134 | median 1.322 | 0.6028 | 2.353 |
+| 937 | `es_mix_xg_away_15` | float64 | 63.5% | 5,120 | median 1.329 | 0.618 | 2.409 |
+| 938 | `es_mix_xg_total_15` | float64 | 63.5% | 5,133 | median 2.673 | 1.746 | 3.941 |
+| 939 | `es_mix_xg_diff_15` | float64 | 63.5% | 5,150 | median -0.008497 | -1.182 | 1.382 |
+| 940 | `es_mix_npxg_home_15` | float64 | 63.5% | 5,119 | median 1.191 | 0.5768 | 2.069 |
+| 941 | `es_mix_npxg_away_15` | float64 | 63.5% | 5,118 | median 1.193 | 0.5395 | 2.215 |
+| 942 | `es_mix_npxg_total_15` | float64 | 63.5% | 5,137 | median 2.407 | 1.587 | 3.691 |
+| 943 | `es_mix_npxg_diff_15` | float64 | 63.5% | 5,145 | median -0.007947 | -1.089 | 1.227 |
 | 944 | `es_mix_shots_home_15` | float64 | 71.7% | 1,659 | median 13 | 7.967 | 19.4 |
-| 945 | `es_mix_shots_away_15` | float64 | 71.6% | 1,665 | median 13.1 | 7.933 | 19.67 |
-| 946 | `es_mix_shots_total_15` | float64 | 71.6% | 1,741 | median 26.17 | 20.17 | 33.64 |
-| 947 | `es_mix_shots_diff_15` | float64 | 71.6% | 2,441 | median -0.1 | -9.4 | 9.667 |
+| 945 | `es_mix_shots_away_15` | float64 | 71.7% | 1,665 | median 13.1 | 7.933 | 19.67 |
+| 946 | `es_mix_shots_total_15` | float64 | 71.7% | 1,741 | median 26.17 | 20.17 | 33.64 |
+| 947 | `es_mix_shots_diff_15` | float64 | 71.7% | 2,441 | median -0.1 | -9.4 | 9.667 |
 | 948 | `es_mix_clear_home_15` | float64 | 63.5% | 371 | median 0.6667 | 0.1333 | 1.633 |
 | 949 | `es_mix_clear_away_15` | float64 | 63.5% | 374 | median 0.6667 | 0.1333 | 1.842 |
 | 950 | `es_mix_clear_total_15` | float64 | 63.5% | 444 | median 1.333 | 0.4667 | 2.733 |
 | 951 | `es_mix_clear_diff_15` | float64 | 63.5% | 615 | median 0 | -1.3 | 1.233 |
-| 952 | `es_sq_xg90_diff` | float64 | 66.0% | 5,359 | median -0.01112 | -2.128 | 1.826 |
-| 953 | `es_sq_xg90_sum` | float64 | 66.0% | 5,359 | median 2.663 | 0.165 | 4.366 |
-| 954 | `es_sq_xa90_diff` | float64 | 66.0% | 5,359 | median -0.004773 | -1.367 | 1.052 |
-| 955 | `es_sq_xa90_sum` | float64 | 66.0% | 5,359 | median 1.813 | 0.3334 | 3.586 |
-| 956 | `es_sq_shots90_diff` | float64 | 75.2% | 6,107 | median -0.03595 | -11.14 | 10.67 |
-| 957 | `es_sq_shots90_sum` | float64 | 75.2% | 6,107 | median 26.07 | 9.396 | 39.17 |
-| 958 | `es_sq_experience_diff` | float64 | 75.2% | 6,107 | median -0.1285 | -162.1 | 167.7 |
-| 959 | `es_sq_experience_sum` | float64 | 75.2% | 6,106 | median 160.5 | 3.591 | 360.3 |
-| 960 | `es_sq_gk_prevented_diff` | float64 | 59.2% | 4,808 | median -0.00678 | -1.79 | 1.259 |
-| 961 | `es_sq_gk_prevented_sum` | float64 | 59.2% | 4,809 | median 0.00946 | -1.654 | 1.407 |
-| 962 | `es_sq_age_diff` | float64 | 75.2% | 6,107 | median -0.032 | -6.544 | 7.276 |
-| 963 | `es_sq_age_sum` | float64 | 75.2% | 6,107 | median 54.92 | 48.82 | 62.34 |
+| 952 | `es_sq_xg90_diff` | float64 | 66.0% | 5,360 | median -0.01107 | -2.128 | 1.826 |
+| 953 | `es_sq_xg90_sum` | float64 | 66.0% | 5,360 | median 2.663 | 0.165 | 4.366 |
+| 954 | `es_sq_xa90_diff` | float64 | 66.0% | 5,360 | median -0.004768 | -1.367 | 1.052 |
+| 955 | `es_sq_xa90_sum` | float64 | 66.0% | 5,360 | median 1.814 | 0.3334 | 3.586 |
+| 956 | `es_sq_shots90_diff` | float64 | 75.2% | 6,108 | median -0.0359 | -11.14 | 10.67 |
+| 957 | `es_sq_shots90_sum` | float64 | 75.2% | 6,108 | median 26.07 | 9.396 | 39.17 |
+| 958 | `es_sq_experience_diff` | float64 | 75.2% | 6,108 | median -0.1288 | -162.1 | 167.7 |
+| 959 | `es_sq_experience_sum` | float64 | 75.2% | 6,107 | median 160.5 | 3.591 | 360.3 |
+| 960 | `es_sq_gk_prevented_diff` | float64 | 59.2% | 4,809 | median -0.006807 | -1.79 | 1.259 |
+| 961 | `es_sq_gk_prevented_sum` | float64 | 59.2% | 4,810 | median 0.00947 | -1.654 | 1.407 |
+| 962 | `es_sq_age_diff` | float64 | 75.2% | 6,108 | median -0.03177 | -6.544 | 7.276 |
+| 963 | `es_sq_age_sum` | float64 | 75.2% | 6,108 | median 54.92 | 48.82 | 62.34 |
 
 ### `data/features/features.parquet`
 
 The same frame under its all-leagues name (Serie A is the one league).
 
-- **Size:** 19.5 MB · **Written:** 2026-12-07 14:31
+- **Size:** 19.5 MB · **Written:** 2026-12-07 16:50
 - **Named in code by:** `features/build.py`, `ml/data.py`, `scripts/data/matchday_updater.py`, `scripts/models/retrain_no_odds_catboost.py`, `scripts/models/train_epl.py`, `scripts/models/train_league.py`, `scripts/models/train_xg.py`, `scripts/pipeline/health_check.py` (+7 more)
-- **Rows:** 8,119 · **Columns:** 963
+- **Rows:** 8,120 · **Columns:** 963
 - **`match_date`:** 2005-08-27 → 2026-12-07
 - **Seasons:** 22 (2005-2006 → 2026-2027)
 - **Columns:** the 963 of `data/features/features_serie_a.parquet`. The table is not repeated; what differs:
@@ -2681,25 +2738,25 @@ The same frame under its all-leagues name (Serie A is the one league).
 
 Per-player bio from the record's player directory (see the notes above the audit).
 
-- **Size:** 756.6 KB · **Written:** 2026-12-07 14:31
+- **Size:** 756.7 KB · **Written:** 2026-12-07 16:50
 - **Named in code by:** `scripts/data/build_player_metadata.py`, `scripts/data/matchday_updater.py`, `web/advisor.py`, `web/app.py`, `web/match_record.py`
-- **Top level:** a map of 4,349 records (e.g. `'2663'`, `'3368'`, `'4605'`)
+- **Top level:** a map of 4,350 records (e.g. `'2663'`, `'3368'`, `'4605'`)
 - **A record's fields:** `name`, `position`, `nationality`, `team`, `date_of_birth`, `age`, `height`
 
 ### `data/features/player_xg_profiles.json`
 
 Per-player xG per 90 from the record, written by the line-up xG leg (`features/player_xg_model.py`).
 
-- **Size:** 1.8 MB · **Written:** 2026-12-07 14:32
+- **Size:** 1.8 MB · **Written:** 2026-12-07 16:51
 - **Named in code by:** `features/player_xg_model.py`, `scraper/lineup_fetcher.py`, `web/app.py`
-- **Top level:** a map of 5,317 records (e.g. `'Samir Handanovic\|Udinese'`, `'Juan\|Roma'`, `'Philippe Mexes\|Roma'`)
+- **Top level:** a map of 5,318 records (e.g. `'Samir Handanovic\|Udinese'`, `'Juan\|Roma'`, `'Philippe Mexes\|Roma'`)
 - **A record's fields:** `player_name`, `team`, `position`, `matches_played`, `total_minutes`, `total_xg`, `total_xa`, `xg_per_90`, `xa_per_90`, `xg_xa_per_90`, `recent_form_xg`, `recent_form_xa`
 
 ### `data/features/served_rows_serie_a.parquet`
 
 The last row each fixture was served, kept 45 days: `check_served_vs_trained` compares it with the training row once the match is played.
 
-- **Size:** 694.4 KB · **Written:** 2026-12-07 14:32
+- **Size:** 693.9 KB · **Written:** 2026-12-07 16:51
 - **Named in code by:** `features/build.py`, `scripts/pipeline/health_check.py`
 - **Rows:** 19 · **Columns:** 967
 - **`match_date`:** 2026-12-05 → 2026-12-14
@@ -2713,15 +2770,15 @@ The last row each fixture was served, kept 45 days: `check_served_vs_trained` co
 
 **The fixture rows.** The same pipeline run on the unplayed fixtures of the next ten days: the row each model is fed. A fixture with no row here has no prediction.
 
-- **Size:** 660.6 KB · **Written:** 2026-12-07 14:32
+- **Size:** 656.3 KB · **Written:** 2026-12-07 16:51
 - **Named in code by:** `features/build.py`, `scraper/weather.py`, `scripts/pipeline/health_check.py`
-- **Rows:** 11 · **Columns:** 965
-- **`match_date`:** 2026-12-07 → 2026-12-14
+- **Rows:** 10 · **Columns:** 965
+- **`match_date`:** 2026-12-11 → 2026-12-14
 - **Seasons:** 1 (2026-2027 → 2026-2027)
 - **Columns:** the 963 of `data/features/features_serie_a.parquet`, 2 of its own. The table is not repeated; what differs:
 - **Only here:** `built_at`, `built_by`
 - **Blank on every row here, filled there (158):** `kickoff_time`, `home_score`, `away_score`, `venue`, `attendance`, `referee`, `home_formation`, `away_formation`, `home_fouls`, `away_fouls`, `home_corners`, `away_corners`, `home_yellow_cards`, `away_yellow_cards`, `home_red_cards`, `away_red_cards`, `home_shots_on_target_total`, `home_shots_on_target_count`, `away_shots_on_target_total`, `away_shots_on_target_count`, `home_shots_on_target`, `away_shots_on_target`, `home_ht_score`, `away_ht_score`, `home_xg`, `away_xg`, `home_possession`, `away_possession`, `home_passing_accuracy`, `away_passing_accuracy`, `home_saves`, `away_saves`, `home_crosses`, `away_crosses`, `home_tackles`, `away_tackles`, `home_interceptions`, `away_interceptions`, `home_clearances`, `away_clearances`, `home_offsides`, `away_offsides`, `home_long_balls`, `away_long_balls`, `home_passing_accuracy_count`, `home_passing_accuracy_total`, `away_passing_accuracy_count`, `away_passing_accuracy_total`, `data_source`, `ref_avg_yellows`, `ref_avg_reds`, `ref_avg_fouls`, `ref_matches_officiated`, `ref_strictness_score`, `ref_home_bias`, `ref_home_cards_bias`, `ref_avg_total_goals`, `ref_strictness_trend`, `ref_big_match_cards`, `ref_home_team_cards`, `ref_away_team_cards`, `ref_vs_home_team_bias`, `ref_vs_away_team_bias`, `ref_last_match_reds`, `ref_last_match_cards`, `ref_regression_signal`, `odds_AHCh`, `odds_AHh`, `odds_Avg_lt_2.5`, `odds_Avg_gt_2.5`, `odds_AvgA`, `odds_AvgAHA`, `odds_AvgAHH`, `odds_AvgC_lt_2.5`, `odds_AvgC_gt_2.5`, `odds_AvgCA`, `odds_AvgCD`, `odds_AvgCH`, `odds_AvgD`, `odds_AvgH` (+78 more)
-- **Filled at least 5 points differently (3):** `away_days_since_european` 18% (there 24%), `home_days_since_european` 45% (there 24%), `manager_h2h_home_winrate` 73% (there 62%)
+- **Filled at least 5 points differently (2):** `home_days_since_european` 50% (there 24%), `manager_h2h_home_winrate` 70% (there 62%)
 
 ## Audit: `data/upcoming/`
 
@@ -2754,7 +2811,7 @@ Per-match comparison of the books (the sharp books' de-vigged 1X2 beside the rec
 
 ### `data/upcoming/confirmed_lineups.json`
 
-Team sheets fetched before kickoff, each with `confirmed_at`.
+Team sheets fetched before kickoff, each with `confirmed_at`; a sheet is its match's for 12h (`lineup_fetcher.fresh_sheets`, `official_side`: the club page's official eleven).
 
 - **Size:** 3.6 KB · **Written:** 2026-12-07 14:14
 - **Named in code by:** `scraper/espn_lineups.py`, `scraper/footballdata_lineups.py`, `scraper/lineup_fetcher.py`, `scripts/analysis/player_history.py`, `scripts/betting/player_predictions.py`, `scripts/fantacalcio/lineup_check.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/scheduler.py` (+3 more)
@@ -2770,13 +2827,13 @@ Team sheets fetched before kickoff, each with `confirmed_at`.
 
 Each club's current form as the prediction run computed it, for the pages.
 
-- **Size:** 24.3 KB · **Written:** 2026-12-07 14:32
+- **Size:** 24.4 KB · **Written:** 2026-12-07 16:51
 - **Named in code by:** `scripts/prediction/generate_epl_supplementary.py`, `scripts/utils/data_validator.py`, `web/advisor.py`, `web/app.py`
 - **Top level:** a dict of 3 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'calculated_at'` | str | `'2026-12-07T19:32:30.469680+00:00'` |
+| `'calculated_at'` | str | `'2026-12-07T21:51:19.736207+00:00'` |
 | `'teams'` | dict[20] | records with `team`, `last_n`, `total_points`, `total_matches`, `goals_scored`, `goals_conceded`, `wins`, `draws`, `losses`, `ppg`, `gpg`, `home_points`, `home_matches`, `away_points` (+5 more) |
 | `'matchups'` | dict[11] | records with `home_team`, `away_team`, `home_form`, `away_form`, `head_to_head`, `elo_diff`, `factors` |
 
@@ -2799,15 +2856,15 @@ Display rows for markets no model was scored on (both teams to score and the lik
 
 **The served goal row**: the O/U models' Over 1.5 / 2.5 and the Poisson ladder built on them. The file the betting engine prices.
 
-- **Size:** 6.4 KB · **Written:** 2026-12-07 14:32
+- **Size:** 5.8 KB · **Written:** 2026-12-07 16:51
 - **Named in code by:** `scripts/betting/betting_unified.py`, `scripts/models/over_under_model.py`, `scripts/pipeline/run_full_pipeline.py`, `scripts/prediction/component_ledger.py`, `web/advisor.py`, `web/app.py`, `web/match_markets.py`
 - **Top level:** a dict of 3 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'generated_at'` | str | `'2026-12-07T19:32:32.081279+00:00'` |
+| `'generated_at'` | str | `'2026-12-07T21:51:31.064767+00:00'` |
 | `'model'` | str | `'ou_models_poisson_ladder'` |
-| `'predictions'` | list[11] | records with `match`, `date`, `league`, `expected_home_goals`, `expected_away_goals`, `expected_total_goals`, `over_0_5`, `over_1_5`, `over_2_5`, `over_3_5`, `over_4_5`, `total_from_line`, `ou_ml`, `ou_poisson` (+1 more) |
+| `'predictions'` | list[10] | records with `match`, `date`, `league`, `expected_home_goals`, `expected_away_goals`, `expected_total_goals`, `over_0_5`, `over_1_5`, `over_2_5`, `over_3_5`, `over_4_5`, `total_from_line`, `ou_ml`, `ou_poisson` (+1 more) |
 
 ### `data/upcoming/h2h_upcoming.json`
 
@@ -2843,20 +2900,20 @@ What each team-sheet source answered at the last fetch (ESPN, football-data.org,
 
 The predicted elevens (see the notes above the audit).
 
-- **Size:** 559.9 KB · **Written:** 2026-12-07 14:44
+- **Size:** 525.8 KB · **Written:** 2026-12-07 17:04
 - **Named in code by:** `scripts/betting/player_predictions.py`, `scripts/pipeline/health_check.py`, `scripts/prediction/generate_epl_supplementary.py`, `scripts/prediction/lineup_predictor.py`, `scripts/utils/data_validator.py`, `web/advisor.py`, `web/app.py`
 - **Top level:** a dict of 9 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'generated_at'` | str | `'2026-12-07T19:44:58.592574+00:00'` |
+| `'generated_at'` | str | `'2026-12-07T22:04:26.552485+00:00'` |
 | `'source'` | str | `'match record'` |
 | `'gate'` | dict[2] | keys `'1'`, `'2'` |
 | `'press_gate'` | dict[8] | keys `'ships'`, `'ships_leads'`, `'measured_by_lead'`, `'out_rule'`, `'out_rule_leads'`, `'eleven_right'`, `'record_model_eleven_right'`, `'club_matches'` |
 | `'inputs'` | dict[2] | keys `'cup_sheets'`, `'press_club_matches'` |
-| `'match_count'` | int | `11` |
+| `'match_count'` | int | `10` |
 | `'team_count'` | int | `20` |
-| `'matches'` | dict[11] | records with `match`, `home_team`, `away_team`, `date`, `home_lineup`, `away_lineup` |
+| `'matches'` | dict[10] | records with `match`, `home_team`, `away_team`, `date`, `home_lineup`, `away_lineup` |
 | `'teams'` | dict[20] | records with `team`, `formation`, `predicted_xi`, `bench`, `unavailable`, `changes`, `suspension_risk`, `yellow_cards`, `horizon`, `provisional`, `ties_before`, `press`, `record_through` |
 
 ### `data/upcoming/manual_matches.json`
@@ -2976,27 +3033,27 @@ The pick engine's line per match (VALUE copied from the slip, LEAN, NO EDGE).
 
 **The served 1X2 and xG**, one row per fixture; the engine is its one writer. Header: what stands behind each 1X2, fixtures with no row.
 
-- **Size:** 49.7 KB · **Written:** 2026-12-07 14:32
+- **Size:** 45.3 KB · **Written:** 2026-12-07 16:51
 - **Named in code by:** `config/leagues.py`, `scripts/analysis/feedback_analyzer.py`, `scripts/betting/betting_unified.py`, `scripts/betting/extended_markets.py`, `scripts/betting/picks.py`, `scripts/betting/player_predictions.py`, `scripts/fantacalcio/xi_advisor.py`, `scripts/models/__init__.py` (+19 more)
 - **Top level:** a dict of 9 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'generated_at'` | str | `'2026-12-07T19:32:32.061414+00:00'` |
+| `'generated_at'` | str | `'2026-12-07T21:51:31.044205+00:00'` |
 | `'league'` | str | `'serie_a'` |
 | `'model_version'` | str | `'v5.0-gated-model'` |
 | `'one_x_two_sources'` | dict[1] | keys `'model'` |
 | `'methods_available'` | list[4] | ['xg', 'ml', 'player_xg', 'market'] |
 | `'weights'` | dict[3] | keys `'ml'`, `'xg'`, `'player_xg'` |
 | `'no_row'` | list[0] | empty |
-| `'predictions'` | list[11] | records with `match`, `home_team`, `away_team`, `predicted_outcome`, `probabilities`, `betting_probabilities`, `confidence`, `methods_used`, `weights_applied`, `one_x_two_source`, `lineup_source`, `ml_reasons`, `ml_drift`, `component_predictions` (+19 more) |
+| `'predictions'` | list[10] | records with `match`, `home_team`, `away_team`, `predicted_outcome`, `probabilities`, `betting_probabilities`, `confidence`, `methods_used`, `weights_applied`, `one_x_two_source`, `lineup_source`, `ml_reasons`, `ml_drift`, `component_predictions` (+19 more) |
 | `'summary'` | dict[3] | keys `'total_matches'`, `'high_confidence'`, `'medium_confidence'` |
 
 ### `data/upcoming/predictions_archive.json`
 
 The forecast each match was served with at kickoff: what the grader reads.
 
-- **Size:** 35.8 KB · **Written:** 2026-12-07 14:32
+- **Size:** 35.8 KB · **Written:** 2026-12-07 16:51
 - **Named in code by:** `scripts/analysis/feedback_analyzer.py`, `scripts/betting/inplay.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/run_full_pipeline.py`, `web/app.py`
 - **Top level:** a map of 19 records (e.g. `'Inter vs Torino_2026-12-13'`, `'Juventus vs Monza_2026-12-14'`, `'Milan vs Parma_2026-12-06'`)
 - **A record's fields:** `match`, `home_team`, `away_team`, `commence_time`, `predicted_outcome`, `confidence_level`, `confidence`, `home_xg`, `away_xg`, `probabilities`, `betting_probabilities`, `one_x_two_source`, `component_predictions`, `methods_used`, `weights_applied`, `home_factors`, `away_factors`, `neutral_factors`, `n_factors`, `lineup_source`, `date`, `made_at`, `archived_at`, `first_archived_at`
@@ -3005,26 +3062,26 @@ The forecast each match was served with at kickoff: what the grader reads.
 
 The latest results fetch (settlement reads it).
 
-- **Size:** 2.4 KB · **Written:** 2026-12-07 14:40
+- **Size:** 2.7 KB · **Written:** 2026-12-07 17:27
 - **Named in code by:** `ml/ensemble.py`, `scripts/analysis/feedback_analyzer.py`, `scripts/data/matchday_updater.py`, `scripts/data/results_fetcher.py`, `scripts/models/validate_league_deployment.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/run_full_pipeline.py`, `scripts/pipeline/scheduler.py` (+2 more)
 - **Top level:** a dict of 2 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'fetched_at'` | str | `'2026-12-07T19:40:57.592349+00:00'` |
-| `'results'` | dict[7] | records with `match`, `home_team`, `away_team`, `home_score`, `away_score`, `result`, `total_goals`, `btts`, `commence_time`, `day`, `completed` |
+| `'fetched_at'` | str | `'2026-12-07T22:27:13.411707+00:00'` |
+| `'results'` | dict[8] | records with `match`, `home_team`, `away_team`, `home_score`, `away_score`, `result`, `total_goals`, `btts`, `commence_time`, `day`, `completed` |
 
 ### `data/upcoming/standings.json`
 
 The league table computed from the match record.
 
-- **Size:** 11.1 KB · **Written:** 2026-12-07 14:41
+- **Size:** 11.1 KB · **Written:** 2026-12-07 17:27
 - **Named in code by:** `scripts/data/matchday_updater.py`, `scripts/fantacalcio/tracker.py`, `scripts/pipeline/run_full_pipeline.py`, `scripts/prediction/standings_generator.py`, `scripts/utils/data_validator.py`, `web/advisor.py`, `web/app.py`
 - **Top level:** a dict of 4 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'generated_at'` | str | `'2026-12-07T19:41:06.090634+00:00'` |
+| `'generated_at'` | str | `'2026-12-07T22:27:22.390303+00:00'` |
 | `'season'` | str | `'2026-2027'` |
 | `'team_count'` | int | `20` |
 | `'standings'` | dict[20] | records with `position`, `team`, `played`, `wins`, `draws`, `losses`, `gf`, `ga`, `gd`, `points`, `form_last5`, `home`, `away` |
@@ -3052,14 +3109,14 @@ The engine's slip at the last T-30 run: selected bets, near misses, what was fil
 
 The forecast per fixture as the prediction run fetched it.
 
-- **Size:** 1.9 KB · **Written:** 2026-12-07 14:32
+- **Size:** 1.1 KB · **Written:** 2026-12-07 16:51
 - **Named in code by:** `scripts/pipeline/run_full_pipeline.py`, `scripts/prediction/generate_epl_supplementary.py`, `scripts/prediction/weather_integration.py`, `scripts/utils/data_validator.py`, `web/advisor.py`, `web/app.py`
 - **Top level:** a dict of 2 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'fetched_at'` | str | `'2026-12-07T19:32:31.424831+00:00'` |
-| `'matches'` | dict[5] | records with `temperature`, `precipitation`, `wind_speed`, `weather_code`, `city`, `source`, `conditions`, `labels` |
+| `'fetched_at'` | str | `'2026-12-07T21:51:30.409908+00:00'` |
+| `'matches'` | dict[3] | records with `temperature`, `precipitation`, `wind_speed`, `weather_code`, `city`, `source`, `conditions`, `labels` |
 
 ## Audit: `data/predictions/`
 
@@ -3067,7 +3124,7 @@ The forecast per fixture as the prediction run fetched it.
 
 Every leg's own number per match, graded: the record a leg must earn a share on.
 
-- **Size:** 30.0 KB · **Written:** 2026-12-07 14:40
+- **Size:** 30.8 KB · **Written:** 2026-12-07 17:27
 - **Named in code by:** `scripts/prediction/component_ledger.py`, `web/match_page.py`
 - **Top level:** a dict of 3 keys
 
@@ -3075,7 +3132,7 @@ Every leg's own number per match, graded: the record a leg must earn a share on.
 |---|---|---|
 | `'matches'` | dict[19] | records with `date`, `home`, `away`, `kickoff_ts`, `snapshot_at`, `frozen_at`, `components`, `weights_applied`, `ensemble`, `ml_reasons`, `ml_drift`, `settled_at`, `outcome`, `grades` (+3 more) |
 | `'alarm_state'` | dict[0] | keys  |
-| `'updated_at'` | str | `'2026-12-07T19:40:57.379777+00:00'` |
+| `'updated_at'` | str | `'2026-12-07T22:27:13.167440+00:00'` |
 
 ## Audit: `data/betting/`
 
@@ -3083,7 +3140,7 @@ Every leg's own number per match, graded: the record a leg must earn a share on.
 
 Snapshot of the balance, rebuilt from the journal (`ledger.rebuild_caches`).
 
-- **Size:** 244 B · **Written:** 2026-12-07 14:40
+- **Size:** 244 B · **Written:** 2026-12-07 17:27
 - **Named in code by:** `scripts/betting/auto_settle.py`, `scripts/betting/bankroll_loader.py`, `scripts/betting/bet_journal.py`, `scripts/betting/ledger.py`, `scripts/data/results_fetcher.py`, `scripts/pipeline/monitor.py`, `scripts/pipeline/run_full_pipeline.py`, `scripts/pipeline/scheduler.py`
 - **Top level:** a dict of 8 keys
 
@@ -3096,7 +3153,7 @@ Snapshot of the balance, rebuilt from the journal (`ledger.rebuild_caches`).
 | `'lowest_balance'` | float | `946.08` |
 | `'pending_bets'` | int | `0` |
 | `'pending_stakes'` | int | `0` |
-| `'updated_at'` | str | `'2026-12-07T19:40:57.595658+00:00'` |
+| `'updated_at'` | str | `'2026-12-07T22:27:13.418847+00:00'` |
 
 ### `data/betting/bet_journal.json`
 
@@ -3115,13 +3172,13 @@ Snapshot of the balance, rebuilt from the journal (`ledger.rebuild_caches`).
 
 Calibration-drift alerts `auto_settle` writes and the health check reads.
 
-- **Size:** 287 B · **Written:** 2026-12-07 14:40
+- **Size:** 287 B · **Written:** 2026-12-07 17:27
 - **Named in code by:** `scripts/betting/auto_settle.py`, `scripts/pipeline/health_check.py`
 - **Top level:** a dict of 4 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'checked_at'` | str | `'2026-12-07T19:40:57.982815+00:00'` |
+| `'checked_at'` | str | `'2026-12-07T22:27:13.451484+00:00'` |
 | `'alerts'` | list[1] | records with `level`, `metric`, `message` |
 | `'has_critical'` | bool | `False` |
 | `'has_warning'` | bool | `False` |
@@ -3130,7 +3187,7 @@ Calibration-drift alerts `auto_settle` writes and the health check reads.
 
 Snapshot of the settled bets, rebuilt from the journal. No reader opens it; kept as a courtesy copy.
 
-- **Size:** 97.8 KB · **Written:** 2026-12-07 14:40
+- **Size:** 97.8 KB · **Written:** 2026-12-07 17:27
 - **Named in code by:** `ml/feature_selection.py`, `scripts/betting/auto_settle.py`, `scripts/betting/bet_journal.py`, `scripts/betting/betting_unified.py`, `scripts/betting/ledger.py`, `scripts/data/results_fetcher.py`, `scripts/pipeline/monitor.py`, `scripts/pipeline/notify.py` (+5 more)
 - **Top level:** a list of 191
 - **A record's fields:** `id`, `match`, `date`, `market`, `selection`, `odds`, `stake`, `status`, `profit`, `result`, `settled_at`, `match_kickoff_at`, `confidence`, `value_pct`, `league`, `closing_odds`, `clv_pct`, `closing_source`
@@ -3152,14 +3209,14 @@ The in-play paper engine's picks.
 
 The promotion gate's state: per market, paper or real and at what stake, with the reason.
 
-- **Size:** 12.9 KB · **Written:** 2026-12-07 14:30
+- **Size:** 12.9 KB · **Written:** 2026-12-07 16:48
 - **Named in code by:** `scripts/betting/market_promotion.py`, `scripts/diagnostics/print_model_status.py`, `web/app.py`
 - **Top level:** a dict of 5 keys
 
 | Key | Holds | Detail |
 |---|---|---|
 | `'markets'` | dict[12] | records with `status`, `since`, `record_from`, `paper`, `real`, `distance`, `paper_indicative` |
-| `'updated_at'` | str | `'2026-12-07T19:30:43.282068+00:00'` |
+| `'updated_at'` | str | `'2026-12-07T21:48:54.799073+00:00'` |
 | `'bar'` | dict[5] | keys `'min_settled'`, `'min_roi_pct'`, `'min_z'`, `'min_clv_pct'`, `'min_clv_n'` |
 | `'demotion_bar'` | dict[3] | keys `'min_real_bets'`, `'max_roi_pct'`, `'max_z'` |
 | `'incumbents'` | dict[2] | keys `'ou_over_1_5'`, `'ou_over_2_5'` |
@@ -3181,7 +3238,7 @@ The engine's paper bets (a market on paper, a price nobody can take, real stakes
 
 The pick engine's paper record, per market: what the promotion gate scores.
 
-- **Size:** 193.3 KB · **Written:** 2026-12-07 14:30
+- **Size:** 193.4 KB · **Written:** 2026-12-07 16:48
 - **Named in code by:** `scripts/betting/picks.py`, `scripts/pipeline/health_check.py`
 - **Top level:** a dict of 2 keys
 
@@ -3255,7 +3312,7 @@ Which matchweek was last retrained.
 The who-makes-more rows' gate.
 
 - **Size:** 1.9 KB · **Written:** 2026-12-07 05:04
-- **Named in code by:** `scripts/prediction/comparative_markets.py`, `web/advisor.py`, `web/app.py` (4 other files have this name: of the 9 modules that name it, those that also name `comparative`)
+- **Named in code by:** `scripts/prediction/comparative_markets.py`, `web/advisor.py`, `web/app.py` (4 other files have this name: of the 10 modules that name it, those that also name `comparative`)
 - **Top level:** a dict of 7 keys
 
 | Key | Holds | Detail |
@@ -3273,7 +3330,7 @@ The who-makes-more rows' gate.
 The goal-timing simulator's gate, of the models it names.
 
 - **Size:** 9.2 KB · **Written:** 2026-12-07 05:08
-- **Named in code by:** `scripts/betting/inplay.py`, `scripts/models/goal_process.py`, `scripts/pipeline/health_check.py`, `web/app.py`, `web/match_markets.py` (4 other files have this name: of the 9 modules that name it, those that also name `goal_process`)
+- **Named in code by:** `scripts/betting/inplay.py`, `scripts/data/live_engine.py`, `scripts/models/goal_process.py`, `scripts/pipeline/health_check.py`, `web/app.py`, `web/match_markets.py` (4 other files have this name: of the 10 modules that name it, those that also name `goal_process`)
 - **Top level:** a dict of 11 keys
 
 | Key | Holds | Detail |
@@ -3294,9 +3351,9 @@ The goal-timing simulator's gate, of the models it names.
 
 The league's goal hazard by minute and score state, and the red-card multipliers.
 
-- **Size:** 2.6 KB · **Written:** 2026-12-07 05:04
+- **Size:** 3.3 KB · **Written:** 2026-12-07 17:06
 - **Named in code by:** `scripts/models/goal_process.py`
-- **Top level:** a dict of 6 keys
+- **Top level:** a dict of 7 keys
 
 | Key | Holds | Detail |
 |---|---|---|
@@ -3306,6 +3363,7 @@ The league's goal hazard by minute and score state, and the red-card multipliers
 | `'fitted_on'` | null | `None` |
 | `'n_matches'` | int | `6216` |
 | `'red_mult'` | dict[6] | keys `'short'`, `'opp'`, `'n_matches'`, `'goals_after'`, `'measured_on'`, `'league'` |
+| `'stoppage'` | dict[4] | keys `'measured_on'`, `'seasons'`, `'1h'`, `'2h'` |
 
 ### `data/models/goal_process/rare_events.json`
 
@@ -3327,13 +3385,13 @@ Base rates of rare events (own goal, red card, penalty, VAR) and the measured-de
 
 The in-play paper engine's verdict against the in-play market.
 
-- **Size:** 4.6 KB · **Written:** 2026-12-07 14:40
-- **Named in code by:** `scripts/betting/inplay.py`, `web/app.py` (4 other files have this name: of the 9 modules that name it, those that also name `inplay`)
+- **Size:** 4.6 KB · **Written:** 2026-12-07 17:27
+- **Named in code by:** `scripts/betting/inplay.py`, `scripts/data/live_engine.py`, `web/app.py` (4 other files have this name: of the 10 modules that name it, those that also name `inplay`)
 - **Top level:** a dict of 22 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'generated_at'` | str | `'2026-12-07T19:40:57.965854+00:00'` |
+| `'generated_at'` | str | `'2026-12-07T22:27:13.436770+00:00'` |
 | `'files'` | int | `3` |
 | `'matches'` | int | `0` |
 | `'matches_without_baseline'` | int | `0` |
@@ -3358,22 +3416,23 @@ The in-play paper engine's verdict against the in-play market.
 
 ### `data/models/lineup/backtest.json`
 
-The line-up predictor's gate.
+The line-up predictor's gate: the record model per horizon, `press` (the model that reads the press, by distance from the kickoff, and the out rule), `desks` (two other desks' own elevens against the sheets: numbers to watch), `inputs.press_played_readings` (what `gate_behind_the_press` holds the press table to).
 
-- **Size:** 15.2 KB · **Written:** 2026-12-07 14:44
-- **Named in code by:** `scripts/betting/player_predictions.py`, `scripts/pipeline/health_check.py`, `scripts/prediction/lineup_predictor.py`, `web/advisor.py`, `web/app.py`, `web/match_markets.py` (4 other files have this name: of the 9 modules that name it, those that also name `lineup`)
-- **Top level:** a dict of 10 keys
+- **Size:** 15.8 KB · **Written:** 2026-12-07 17:03
+- **Named in code by:** `scripts/betting/player_predictions.py`, `scripts/pipeline/health_check.py`, `scripts/prediction/lineup_predictor.py`, `web/advisor.py`, `web/app.py`, `web/match_markets.py` (4 other files have this name: of the 10 modules that name it, those that also name `lineup`)
+- **Top level:** a dict of 11 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'generated_at'` | str | `'2026-12-07T19:42:43.407469+00:00'` |
+| `'generated_at'` | str | `'2026-12-07T22:01:55.843102+00:00'` |
 | `'train_from'` | str | `'2017-2018'` |
 | `'window'` | int | `10` |
 | `'decay'` | float | `0.75` |
-| `'inputs'` | dict[2] | keys `'cup_sheets'`, `'press_club_matches'` |
+| `'inputs'` | dict[3] | keys `'cup_sheets'`, `'press_club_matches'`, `'press_played_readings'` |
 | `'horizons'` | dict[2] | keys `'1'`, `'2'` |
 | `'gate'` | dict[2] | keys `'1'`, `'2'` |
 | `'press'` | dict[20] | keys `'ships'`, `'source'`, `'club_matches_with_a_capture'`, `'own_eleven_right'`, `'started_by_role'`, `'out_rule'`, `'club_matches'`, `'test_seasons'` … |
+| `'desks'` | dict[2] | keys `'fantacalcio'`, `'sosfanta'` |
 | `'bans'` | dict[4] | keys `'red_card'`, `'into_next_season'`, `'yellow_count'`, `'ban_counts'` |
 | `'formation'` | dict[3] | keys `'n'`, `'hit_rate'`, `'press'` |
 
@@ -3382,7 +3441,7 @@ The line-up predictor's gate.
 The player-prop engine's gate per market and role.
 
 - **Size:** 9.6 KB · **Written:** 2026-12-07 05:00
-- **Named in code by:** `scripts/betting/player_predictions.py`, `web/advisor.py`, `web/app.py`, `web/match_markets.py` (4 other files have this name: of the 9 modules that name it, those that also name `player_floors`)
+- **Named in code by:** `scripts/betting/player_predictions.py`, `web/advisor.py`, `web/app.py`, `web/match_markets.py` (4 other files have this name: of the 10 modules that name it, those that also name `player_floors`)
 - **Top level:** a dict of 7 keys
 
 | Key | Holds | Detail |
@@ -3461,14 +3520,14 @@ The served 1X2 model's record: features, walk-forward, release gate, the class b
 
 Quantiles of the served rows' inputs, rewritten by every prediction run (not a model file: a release is not read from it).
 
-- **Size:** 1.9 KB · **Written:** 2026-12-07 14:32
+- **Size:** 1.9 KB · **Written:** 2026-12-07 16:51
 - **Named in code by:** `scripts/prediction/ensemble_prediction_engine.py`
 - **Top level:** a dict of 4 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'source_mtime'` | float | `1796671887.740871` |
-| `'built_at'` | str | `'2026-12-07T19:32:31.599406+00:00'` |
+| `'source_mtime'` | float | `1796680205.0591767` |
+| `'built_at'` | str | `'2026-12-07T21:51:30.567916+00:00'` |
 | `'n_features'` | int | `33` |
 | `'quantiles'` | dict[33] | keys `'elo_diff'`, `'matchup_competitiveness'`, `'home_venue_roll_3_points'`, `'away_es_long_share_15'`, `'away_es_xg_15'`, `'h2h_goals_vs_avg'`, `'es_mix_xg_diff_5'`, `'home_gd_per_match'` … |
 
@@ -3767,7 +3826,7 @@ Which day's wrap-up card was last sent.
 
 Which pre-kickoff stages ran for which match (the 15-minute monitor's memory).
 
-- **Size:** 7.3 KB · **Written:** 2026-12-07 14:30
+- **Size:** 7.6 KB · **Written:** 2026-12-07 17:17
 - **Named in code by:** `scripts/pipeline/scheduler.py`, `web/app.py`
 - **Top level:** a dict of 3 keys
 
@@ -3775,7 +3834,7 @@ Which pre-kickoff stages ran for which match (the 15-minute monitor's memory).
 |---|---|---|
 | `'processed'` | dict[9] | records with `date`, `stages` |
 | `'missed_alerts'` | dict[1] | keys `'Monza vs Como'` |
-| `'last_check'` | str | `'2026-12-07T19:30:11.153629+00:00'` |
+| `'last_check'` | str | `'2026-12-07T22:17:45.728375+00:00'` |
 
 ### `data/pipeline/proof_of_edge_state.json`
 
@@ -3835,22 +3894,22 @@ The web chat's spend, one row a day (requests, tokens, estimated USD); `web.advi
 
 Whether each predictor was fed its trainer's row on the served fixtures.
 
-- **Size:** 384 B · **Written:** 2026-12-07 14:40
+- **Size:** 384 B · **Written:** 2026-12-07 17:11
 - **Named in code by:** `scripts/pipeline/health_check.py`
 - **Top level:** a dict of 4 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'key'` | str | `'a0e606ff7c791ec6ac1dc7df2d233119'` |
-| `'measured_at'` | str | `'2026-12-07T19:40:13+00:00'` |
-| `'fixtures'` | int | `11` |
+| `'key'` | str | `'51f5766ee2d997394bac9841f2a1c900'` |
+| `'measured_at'` | str | `'2026-12-07T22:11:41+00:00'` |
+| `'fixtures'` | int | `10` |
 | `'models'` | dict[4] | records with `inputs`, `differ` |
 
 ### `data/monitoring/health_state.json`
 
 The health card's dedup state: which issues were already announced.
 
-- **Size:** 237 B · **Written:** 2026-12-07 14:41
+- **Size:** 145 B · **Written:** 2026-12-07 17:12
 - **Named in code by:** `scripts/pipeline/notify.py`
 - **Top level:** a dict of 5 keys
 
@@ -3859,20 +3918,20 @@ The health card's dedup state: which issues were already announced.
 | `'overall_status'` | str | `'HEALTHY'` |
 | `'odds_status'` | str | `'OK'` |
 | `'issue_keys'` | dict[0] | keys  |
-| `'recently_resolved'` | dict[1] | keys `'WARNING\|[odds_fetch] Last od…` |
-| `'updated'` | str | `'2026-12-07T14:41:24-05:00'` |
+| `'recently_resolved'` | dict[0] | keys  |
+| `'updated'` | str | `'2026-12-07T17:12:38-05:00'` |
 
 ### `data/monitoring/health_status.json`
 
 The last health report.
 
-- **Size:** 2.1 KB · **Written:** 2026-12-07 14:41
+- **Size:** 2.1 KB · **Written:** 2026-12-07 17:12
 - **Named in code by:** `scripts/betting/ledger.py`, `scripts/pipeline/monitor.py`, `scripts/pipeline/notify.py`, `web/app.py`, `web/today.py`
 - **Top level:** a dict of 4 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'timestamp'` | str | `'2026-12-07T19:40:11.523747+00:00'` |
+| `'timestamp'` | str | `'2026-12-07T22:11:38.254314+00:00'` |
 | `'overall_status'` | str | `'HEALTHY'` |
 | `'checks'` | dict[13] | records with `status`, `detail`, `issues` |
 | `'issues'` | list[0] | empty |
@@ -3908,22 +3967,22 @@ What the launchd installer last installed and retired.
 
 The live loop's heartbeat.
 
-- **Size:** 319 B · **Written:** 2026-12-07 14:45
+- **Size:** 307 B · **Written:** 2026-12-07 17:29
 - **Named in code by:** `scripts/data/live_monitor.py`, `scripts/pipeline/health_check.py`, `web/app.py`
 - **Top level:** a dict of 13 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'active'` | bool | `True` |
+| `'active'` | bool | `False` |
 | `'interval'` | int | `120` |
-| `'next_at'` | float | `1796672780.97327` |
+| `'next_at'` | float | `0.0` |
 | `'fast_interval'` | int | `3` |
 | `'fast_at'` | float | `0.0` |
 | `'fast_refreshed'` | int | `0` |
 | `'has_live'` | bool | `False` |
-| `'stopped_at'` | float | `1796672208.087677` |
-| `'polls'` | int | `3` |
-| `'heartbeat'` | float | `1796672739.9733682` |
+| `'stopped_at'` | float | `1796680257.2507148` |
+| `'polls'` | int | `67` |
+| `'heartbeat'` | float | `1796682576.67134` |
 | `'pid'` | int | `88469` |
 | `'live_prices'` | bool | `False` |
 | `'live_prices_note'` | str | `'no live prices on the lean Odds API profile'` |
@@ -3946,16 +4005,16 @@ Each scheduled job's last run and outcome, as the cards read it.
 
 A played day rebuilt as fixtures and compared with its training rows: the columns a fixture is served differently.
 
-- **Size:** 301 B · **Written:** 2026-12-07 14:41
+- **Size:** 301 B · **Written:** 2026-12-07 17:12
 - **Named in code by:** `ml/feature_selection.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/weekly_retrain.py`
 - **Top level:** a dict of 9 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'key'` | str | `'b0fd8728582b:2026-12-06:1796671887467564912:20414934'` |
+| `'key'` | str | `'b0fd8728582b:2026-12-06:1796680204752857913:20417850'` |
 | `'built_by'` | str | `'b0fd8728582b'` |
-| `'frame'` | list[2] | [1796671887467564912, 20414934] |
-| `'measured_at'` | str | `'2026-12-07T19:41:23+00:00'` |
+| `'frame'` | list[2] | [1796680204752857913, 20417850] |
+| `'measured_at'` | str | `'2026-12-07T22:12:37+00:00'` |
 | `'day'` | str | `'2026-12-06'` |
 | `'matches'` | int | `4` |
 | `'columns'` | int | `866` |
@@ -4048,7 +4107,7 @@ The monitor's alert log.
 
 Whether the live loop runs the code on disk.
 
-- **Size:** 321 B · **Written:** 2026-12-07 14:45
+- **Size:** 517 B · **Written:** 2026-12-07 17:28
 - **Named in code by:** nothing by this name (a name put together at run time is not found by a text search; ask before deleting)
 - **Top level:** a dict of 11 keys
 
@@ -4057,20 +4116,20 @@ Whether the live loop runs the code on disk.
 | `'service'` | str | `'live-loop'` |
 | `'pid'` | int | `88469` |
 | `'started_at'` | float | `1796672237.3` |
-| `'checked_at'` | float | `1796672723.0` |
-| `'behind'` | list[0] | empty |
-| `'behind_since'` | null | `None` |
+| `'checked_at'` | float | `1796682531.9` |
+| `'behind'` | list[5] | ['scripts/betting/inplay.py', 'scripts/data/live_monitor.py', 'script… |
+| `'behind_since'` | float | `1796679386.3` |
 | `'restarts_by_itself'` | bool | `True` |
 | `'ended'` | dict[3] | keys `'at'`, `'pid'`, `'for'` |
 | `'not_cured'` | bool | `False` |
 | `'import_error'` | null | `None` |
-| `'uncommitted'` | null | `None` |
+| `'uncommitted'` | list[1] | ['scripts/pipeline/scheduler.py'] |
 
 ### `data/monitoring/service_code/telegram-bot.json`
 
 Whether the Telegram bot runs the code on disk.
 
-- **Size:** 364 B · **Written:** 2026-12-07 14:45
+- **Size:** 435 B · **Written:** 2026-12-07 17:29
 - **Named in code by:** nothing by this name (a name put together at run time is not found by a text search; ask before deleting)
 - **Top level:** a dict of 11 keys
 
@@ -4079,36 +4138,36 @@ Whether the Telegram bot runs the code on disk.
 | `'service'` | str | `'telegram-bot'` |
 | `'pid'` | int | `75185` |
 | `'started_at'` | float | `1796664005.7` |
-| `'checked_at'` | float | `1796672731.1` |
-| `'behind'` | list[0] | empty |
-| `'behind_since'` | null | `None` |
+| `'checked_at'` | float | `1796682582.6` |
+| `'behind'` | list[2] | ['scripts/utils/service_code.py', 'web/advisor.py'] |
+| `'behind_since'` | float | `1796679726.0` |
 | `'restarts_by_itself'` | bool | `True` |
 | `'ended'` | dict[3] | keys `'at'`, `'pid'`, `'for'` |
 | `'not_cured'` | bool | `False` |
 | `'import_error'` | null | `None` |
-| `'uncommitted'` | null | `None` |
+| `'uncommitted'` | list[1] | ['web/advisor.py'] |
 
 ### `data/monitoring/service_code/web-dashboard.json`
 
 Whether the dashboard runs the code on disk (`scripts/utils/service_code.py`).
 
-- **Size:** 493 B · **Written:** 2026-12-07 14:45
+- **Size:** 605 B · **Written:** 2026-12-07 17:28
 - **Named in code by:** nothing by this name (a name put together at run time is not found by a text search; ask before deleting)
 - **Top level:** a dict of 11 keys
 
 | Key | Holds | Detail |
 |---|---|---|
 | `'service'` | str | `'web-dashboard'` |
-| `'pid'` | int | `87393` |
-| `'started_at'` | float | `1796671701.4` |
-| `'checked_at'` | float | `1796672726.0` |
-| `'behind'` | list[1] | ['web/league_page.py'] |
-| `'behind_since'` | float | `1796672364.4` |
+| `'pid'` | int | `89526` |
+| `'started_at'` | float | `1796672967.5` |
+| `'checked_at'` | float | `1796682537.3` |
+| `'behind'` | list[8] | ['scraper/lineup_fetcher.py', 'scripts/data/live_monitor.py', 'script… |
+| `'behind_since'` | float | `1796679589.2` |
 | `'restarts_by_itself'` | bool | `True` |
 | `'ended'` | dict[3] | keys `'at'`, `'pid'`, `'for'` |
 | `'not_cured'` | bool | `False` |
 | `'import_error'` | null | `None` |
-| `'uncommitted'` | list[1] | ['web/league_page.py'] |
+| `'uncommitted'` | list[4] | ['scraper/lineup_fetcher.py', 'web/advisor.py', 'web/app.py', 'web/le… |
 
 ## Audit: `data/live/`
 
@@ -4116,17 +4175,17 @@ Whether the dashboard runs the code on disk (`scripts/utils/service_code.py`).
 
 The live monitor's day: scores, events and stats per match as ESPN reported them.
 
-- **Family:** 3 files, `2026-12-05.json` → `2026-12-07.json` (600.0 KB in all); audited: `2026-12-07.json`
-- **Size:** 61.2 KB · **Written:** 2026-12-07 14:44
-- **Named in code by:** `config/settings.py`, `scripts/betting/inplay.py`, `scripts/data/backfill_historical_odds.py`, `scripts/data/live_monitor.py`, `scripts/fantacalcio/xi_advisor.py`, `scripts/pipeline/notify.py`, `scripts/pipeline/telegram_bot.py`, `scripts/utils/match_timing.py` (+6 more)
+- **Family:** 3 files, `2026-12-05.json` → `2026-12-07.json` (675.6 KB in all); audited: `2026-12-07.json`
+- **Size:** 136.9 KB · **Written:** 2026-12-07 16:50
+- **Named in code by:** `config/settings.py`, `scripts/betting/inplay.py`, `scripts/data/backfill_historical_odds.py`, `scripts/data/live_engine.py`, `scripts/data/live_monitor.py`, `scripts/fantacalcio/xi_advisor.py`, `scripts/pipeline/notify.py`, `scripts/pipeline/telegram_bot.py` (+7 more)
 - **Top level:** a dict of 6 keys
 
 | Key | Holds | Detail |
 |---|---|---|
 | `'date'` | str | `'2026-12-07'` |
-| `'polls'` | int | `70` |
+| `'polls'` | int | `134` |
 | `'api_calls'` | int | `0` |
-| `'matches'` | dict[1] | keys `'Venezia vs Sassuolo'` |
+| `'matches'` | dict[2] | keys `'Venezia vs Sassuolo'`, `'Fiorentina vs Cagliari'` |
 | `'bet_tracking'` | list[0] | empty |
 | `'live_prices_note'` | str | `'no live prices on the lean Odds API profile'` |
 
@@ -4137,20 +4196,20 @@ The live monitor's day: scores, events and stats per match as ESPN reported them
 The day's last predicted elevens, kept so what was said before a match stays on file.
 
 - **Family:** 3 files, `predictions_20261205.json` → `predictions_20261207.json` (1.5 MB in all); audited: `predictions_20261207.json`
-- **Size:** 454.2 KB · **Written:** 2026-12-07 14:44
+- **Size:** 427.1 KB · **Written:** 2026-12-07 17:04
 - **Named in code by:** `cli.py`, `config/leagues.py`, `scripts/analysis/feedback_analyzer.py`, `scripts/betting/betting_unified.py`, `scripts/betting/extended_markets.py`, `scripts/betting/inplay.py`, `scripts/betting/picks.py`, `scripts/data/build_espn_record.py` (+18 more)
 - **Top level:** a dict of 9 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'generated_at'` | str | `'2026-12-07T19:44:58.592574+00:00'` |
+| `'generated_at'` | str | `'2026-12-07T22:04:26.552485+00:00'` |
 | `'source'` | str | `'match record'` |
 | `'gate'` | dict[2] | keys `'1'`, `'2'` |
 | `'press_gate'` | dict[8] | keys `'ships'`, `'ships_leads'`, `'measured_by_lead'`, `'out_rule'`, `'out_rule_leads'`, `'eleven_right'`, `'record_model_eleven_right'`, `'club_matches'` |
 | `'inputs'` | dict[2] | keys `'cup_sheets'`, `'press_club_matches'` |
-| `'match_count'` | int | `11` |
+| `'match_count'` | int | `10` |
 | `'team_count'` | int | `20` |
-| `'matches'` | dict[11] | records with `match`, `home_team`, `away_team`, `date`, `home_lineup`, `away_lineup` |
+| `'matches'` | dict[10] | records with `match`, `home_team`, `away_team`, `date`, `home_lineup`, `away_lineup` |
 | `'teams'` | dict[20] | records with `team`, `formation`, `predicted_xi`, `bench`, `unavailable`, `changes`, `suspension_risk`, `yellow_cards`, `horizon`, `provisional`, `ties_before`, `press`, `record_through` |
 
 ## Audit: `data/feedback/`
@@ -4345,16 +4404,16 @@ The advisor's predicted votes against the published ones.
 
 Probable line-ups scraped for the round (`probabili.py`).
 
-- **Size:** 45.4 KB · **Written:** 2026-12-07 09:15
+- **Size:** 45.1 KB · **Written:** 2026-12-07 17:29
 - **Named in code by:** `scripts/fantacalcio/import_rosters.py`, `scripts/fantacalcio/probabili.py`, `scripts/pipeline/monitor.py`
 - **Top level:** a dict of 4 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'fetched_at'` | str | `'2026-12-07T14:15:33.350536+00:00'` |
+| `'fetched_at'` | str | `'2026-12-07T22:29:47.588217+00:00'` |
 | `'matchweek'` | int | `14` |
 | `'teams'` | dict[20] | records with `formation`, `starters`, `reserves` |
-| `'ballots'` | dict[18] | keys `'6890'`, `'7253'`, `'5695'`, `'5481'`, `'5851'`, `'7329'`, `'4463'`, `'7347'` … |
+| `'ballots'` | dict[0] | keys  |
 
 ### `data/fantacalcio/rigoristi.json`
 
@@ -4443,15 +4502,15 @@ The anytime-scorer prices as fetched.
 
 The SOS Fanta source's listing for the round.
 
-- **Size:** 24.8 KB · **Written:** 2026-12-07 09:15
+- **Size:** 28.7 KB · **Written:** 2026-12-07 17:29
 - **Named in code by:** `scripts/fantacalcio/probabili.py`
 - **Top level:** a dict of 3 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'fetched_at'` | str | `'2026-12-07T14:15:36.222040+00:00'` |
+| `'fetched_at'` | str | `'2026-12-07T22:29:47.946609+00:00'` |
 | `'matches'` | list[10] | records with `home`, `away`, `kickoff` |
-| `'teams'` | dict[20] | records with `formation`, `kickoff`, `players`, `out`, `doubt` |
+| `'teams'` | dict[20] | records with `formation`, `kickoff`, `players`, `starters`, `out`, `doubt` |
 
 ### `data/fantacalcio/svincolati.json`
 
@@ -4607,7 +4666,7 @@ A line-up choice pinned by hand over the advisor's.
 
 The results fetcher's cache of ESPN's scoreboard.
 
-- **Size:** 3.3 KB · **Written:** 2026-12-07 14:30
+- **Size:** 3.7 KB · **Written:** 2026-12-07 16:48
 - **Named in code by:** `scripts/data/results_fetcher.py`
 - **Top level:** a dict of 1 keys
 
@@ -4695,31 +4754,31 @@ Which keyboard layout the Telegram chat was last sent: the keyboard goes out onc
 
 The Odds API's credit ledger: real credits by day and month (from the response headers), the last calls, what is left on the plan (`scripts/data/odds_fetcher.track_api_call`). The plan's stops read it; nothing else writes it.
 
-- **Size:** 28.7 KB · **Written:** 2026-12-07 14:40
+- **Size:** 37.9 KB · **Written:** 2026-12-07 17:29
 - **Named in code by:** `scripts/data/odds_fetcher.py`, `scripts/pipeline/monitor.py`, `web/advisor.py`
 - **Top level:** a dict of 11 keys
 
 | Key | Holds | Detail |
 |---|---|---|
 | `'total_calls'` | int | `12` |
-| `'request_count'` | int | `151` |
+| `'request_count'` | int | `202` |
 | `'daily_calls'` | dict[1] | keys `'2026-12-07'` |
 | `'monthly_calls'` | dict[1] | keys `'2026-12'` |
 | `'undercount_events'` | int | `0` |
-| `'last_call'` | str | `'2026-12-07T19:40:20.350371+00:00'` |
+| `'last_call'` | str | `'2026-12-07T22:29:16.577728+00:00'` |
 | `'remaining_credits'` | int | `488` |
-| `'history'` | list[151] | records with `timestamp`, `endpoint`, `credits_used`, `estimated`, `remaining` |
-| `'remaining_at'` | str | `'2026-12-07T19:40:20.350371+00:00'` |
+| `'history'` | list[200] | records with `timestamp`, `endpoint`, `credits_used`, `estimated`, `remaining` |
+| `'remaining_at'` | str | `'2026-12-07T22:29:16.577728+00:00'` |
 | `'api_used'` | int | `12` |
-| `'api_used_at'` | str | `'2026-12-07T19:40:20.350371+00:00'` |
+| `'api_used_at'` | str | `'2026-12-07T22:29:16.577728+00:00'` |
 
 ### `data/notification_history.jsonl`
 
 Every notification sent (the macOS body, not the Telegram HTML).
 
-- **Size:** 21.7 KB · **Written:** 2026-12-07 14:30
+- **Size:** 23.0 KB · **Written:** 2026-12-07 16:44
 - **Named in code by:** `scripts/pipeline/notify.py`
-- **Lines:** 74
+- **Lines:** 79
 - **The last line's fields:** `timestamp`, `title`, `message`, `level`, `category`, `channels`
 
 ### `data/notification_preferences.json`
@@ -4768,12 +4827,14 @@ The pipeline's running state: what was predicted and settled, last fetches, the 
 |---|---|---|---|---|
 | `data/betting/archive/` | 26 | 1.2 MB | `parlay_stats.json` (2026-12-06) | kept copies of what a deleted or replaced writer left |
 | `data/betting/legacy/` | 5 | 43.9 KB | `bet_history.json` (2026-02-13) | kept copies of what a deleted or replaced writer left |
-| `data/external/espn/athletes/` | 4,349 | 4.3 MB | `281364.json.gz` (2026-12-04) | the raw archive: one profile per player of the record |
+| `data/external/desks/fantacalcio/` | 2 | 14.1 KB | `20261207215316.json.gz` (2026-12-07) | fantacalcio.it's probable line-ups, one gzip per reading named by the UTC time it was read (the parser's own output: a card per club with its eleven, the bench and a start % per man); kept from 2026-12-07 for the line-up predictor's measurement; `scripts/fantacalcio/probabili.py::keep_reading` |
+| `data/external/desks/sosfanta/` | 1 | 5.9 KB | `20261207215316.json.gz` (2026-12-07) | SosFanta's probable line-ups, one gzip per reading (matches, each club's eleven under `starters`, a start % per name, who is out or doubtful); same writer and reader as the folder beside it |
+| `data/external/espn/athletes/` | 4,350 | 4.3 MB | `3097232.json.gz` (2026-12-07) | the raw archive: one profile per player of the record |
 | `data/external/espn/cups/` | 2,109 | 37.4 MB | `304509.json.gz` (2026-12-07) | the raw archive: one gzip per match of a Serie A club OUTSIDE the league (Coppa Italia, UEFA cups, Supercoppa, friendlies), per season; `scraper/espn_archive.py --cups` |
 | `data/external/espn/schedules/` | 340 | 4.9 MB | `4057.json.gz` (2026-12-06) | the raw archive: each club's calendar across all competitions, per season |
 | `data/external/espn/scoreboards/` | 1,833 | 8.3 MB | `20261207.json.gz` (2026-12-07) | the raw archive: one gzip per match day (fixtures, scores, status); `scraper/espn_archive.py` |
-| `data/external/espn/summaries/` | 6,220 | 144.2 MB | `401875011.json.gz` (2026-12-07) | the raw archive: one gzip per match (boxscore, rosters, key events, shots, officials) |
-| `data/external/gazzetta/snapshots/` | 50 | 1.7 MB | `20260206103515.html.gz` (2026-12-07) | La Gazzetta's probable line-ups page as captured, one gzip per capture named by its UTC stamp: the live page (asked by the pipeline's line-up step, at most every 2h) and the Internet Archive's copies of earlier rounds; `scraper/gazzetta_probabili.py` |
+| `data/external/espn/summaries/` | 6,221 | 144.3 MB | `401875107.json.gz` (2026-12-07) | the raw archive: one gzip per match (boxscore, rosters, key events, shots, officials) |
+| `data/external/gazzetta/snapshots/` | 70 | 2.4 MB | `20250404034719.html.gz` (2026-12-07) | La Gazzetta's probable line-ups page as captured, one gzip per capture named by its UTC stamp: the live page (asked by the pipeline's line-up step, at most every 2h) and the Internet Archive's copies of earlier rounds; `scraper/gazzetta_probabili.py` |
 | `data/fantacalcio/voti/` | 61 | 762.2 KB | `round_2026_27_14.parquet` (2026-12-06) | published fantavoti, one file per round |
 | `data/feedback/archive/` | 8 | 245.7 KB | `lessons.json` (2026-12-05) | kept copies of what a deleted or replaced writer left |
 | `data/models/universal/archive/` | 135 | 15.1 MB | `feature_quantiles.json` (2026-12-06) | the served models as they stood before each retrain (`weekly_retrain`; what `--rollback` restores), and the last files of deleted models |
