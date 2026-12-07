@@ -368,6 +368,12 @@ last `odds_movement.json`. Verified: reproduces that file **exactly** (85/85
 fields, 5 matches) and all **17/17** logged summaries, through the real
 entrypoint, with live data md5-confirmed untouched.
 
+_Superseded 2026-12-07: there is nothing left to confirm. The two thresholds, the `is_line_move` /
+`is_steam_move` / `direction` labels and their reader (`features/market_intelligence.py`) are deleted:
+`odds_movement.json` holds each 1X2 price at its first capture inside the 48h window and now, and no move is
+classified (measured on 2,789 priced matches, a move says nothing about the result beyond the price it moved
+to). Only the window is still in the code. The paragraphs below describe the labels that are gone._
+
 ⚠️ **The one thing NOT pinned — confirm on a live run.** The 48h window is
 uniquely identified (24h/36h/72h are refuted; it also reproduces the stored
 `snapshots_count`/`hours_tracked` exactly). The **thresholds are not**: sweeping
