@@ -63,6 +63,7 @@ PLAYER_DIR_PATH = ARCHIVE_DIR / "players.parquet"
 EUROPEAN_PATH = DATA_DIR / "parsed" / "european_matches.json"
 COPPA_PATH = DATA_DIR / "parsed" / "coppa_italia_matches.json"
 CALENDARS_PATH = DATA_DIR / "parsed" / "club_calendars.json"
+CUP_LINEUPS_PATH = ARCHIVE_DIR / "cup_lineups.parquet"
 MAPPING_PATH = DATA_DIR / "parsed" / "match_id_mapping.parquet"
 MAPPING_COLUMNS = ["match_id", "match_date", "home_team", "away_team", "season", "league", "sofascore_id"]
 # ESPN competition slug -> which congestion file the match belongs to. The
@@ -593,6 +594,163 @@ def write_cup_matches(root: Path | None = None) -> dict[str, int]:
 
 
 # ---------------------------------------------------------------------------
+# team sheets outside the league (who played the cup tie before a league match)
+# ---------------------------------------------------------------------------
+
+CUP_LINEUP_COLUMNS = [
+    "match_id",
+    "season",
+    "date",
+    "kickoff_utc",
+    "competition",
+    "team",
+    "opponent",
+    "is_home",
+    "formation",
+    "player_id",
+    "player_name",
+    "shirt_number",
+    "role",
+    "position",
+    "position_detail",
+    "minutes",
+    "source_mtime",
+]
+
+
+def _cup_match(summary: dict[str, Any]) -> tuple[er.EspnMatch, str] | None:
+    """(the match, its competition's slug) of a summary outside the league,
+    read from the summary's own header; None when it names no two sides."""
+    from datetime import UTC, datetime
+
+    from config.team_names import normalize_team
+
+    header = summary.get("header") or {}
+    comp = (header.get("competitions") or [{}])[0]
+    sides = {c.get("homeAway"): c for c in comp.get("competitors") or []}
+    home, away = sides.get("home"), sides.get("away")
+    archive = summary.get("_archive") or {}
+    event_id = er._int(header.get("id") or archive.get("event_id"))
+    try:
+        kickoff = datetime.fromisoformat(str(comp.get("date")).replace("Z", "+00:00")).astimezone(UTC)
+    except ValueError:
+        return None
+    if not home or not away or event_id is None:
+        return None
+    match = er.EspnMatch(
+        event_id=event_id,
+        season=str(archive.get("season") or ""),
+        kickoff=kickoff,
+        home_team=normalize_team((home.get("team") or {}).get("displayName") or ""),
+        away_team=normalize_team((away.get("team") or {}).get("displayName") or ""),
+        home_espn_id=str((home.get("team") or {}).get("id") or ""),
+        away_espn_id=str((away.get("team") or {}).get("id") or ""),
+        home_score=er._int(home.get("score")),
+        away_score=er._int(away.get("score")),
+        status="finished",
+        venue=None,
+    )
+    slug = str(archive.get("slug") or (header.get("league") or {}).get("slug") or "")
+    return match, slug
+
+
+def cup_lineup_rows(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    """One row per man per squad of a match outside the league: who started,
+    who was on the bench, for how long he played. ``minutes`` is 0 for a man
+    who did not come on and blank where the feed names no substitution for a
+    man who did. A side the feed lists with fewer than eleven starters has no
+    rows: half a sheet read as a whole one says nine men were rested."""
+    found = _cup_match(summary)
+    if found is None:
+        return []
+    match, slug = found
+    played, sheets = er.squad_rows(summary, match)
+    minutes = {(row["team"], row["player_id"]): row["minutes"] for row in played}
+    starters: dict[str, int] = defaultdict(int)
+    for row in sheets:
+        starters[row["team"]] += row["role"] == "starter"
+    out = []
+    for row in sheets:
+        if starters[row["team"]] < er.ELEVEN or row["player_id"] is None:
+            continue
+        key = (row["team"], row["player_id"])
+        out.append(
+            {
+                "match_id": row["match_id"],
+                "season": row["season"],
+                "date": row["date"],
+                "kickoff_utc": match.kickoff,
+                "competition": slug,
+                "team": row["team"],
+                "opponent": match.away_team if row["is_home"] else match.home_team,
+                "is_home": row["is_home"],
+                "formation": row["formation"],
+                "player_id": row["player_id"],
+                "player_name": row["player_name"],
+                "shirt_number": row["shirt_number"],
+                "role": row["role"],
+                "position": row["position"],
+                "position_detail": row["position_detail"],
+                "minutes": minutes[key] if key in minutes else 0,
+            }
+        )
+    return out
+
+
+def write_cup_lineups(root: Path | None = None, out_path: Path | None = None, full: bool = False) -> dict[str, int]:
+    """``cup_lineups.parquet`` from the summaries under ``cups/``: only a file
+    newer than the rows it produced is parsed (``source_mtime``)."""
+    base = (root or ARCHIVE_DIR) / "cups"
+    out_path = out_path or CUP_LINEUPS_PATH
+    held = None
+    if out_path.exists() and not full:
+        try:
+            held = pd.read_parquet(out_path)
+        except (OSError, ValueError) as exc:
+            log.warning("cup line-ups: %s is unreadable (%s): every summary is parsed again", out_path.name, exc)
+    known: dict[int, float] = {}
+    if held is not None and len(held):
+        newest = held.groupby("match_id")["source_mtime"].max()
+        known = dict(zip(newest.index.astype("int64").tolist(), newest.astype(float).tolist()))
+    stats = {"summaries": 0, "parsed_now": 0, "no_sheet": 0}
+    fresh: list[dict[str, Any]] = []
+    replaced: set[int] = set()
+    for file in sorted(base.glob("*/*.json.gz")) if base.exists() else []:
+        stats["summaries"] += 1
+        mtime = file.stat().st_mtime
+        event_id = er._int(file.name.split(".")[0])
+        if event_id is not None and event_id in known and mtime <= known[event_id]:
+            continue
+        try:
+            rows = cup_lineup_rows(read_gz(file))
+        except (OSError, ValueError) as exc:
+            log.warning("unreadable cup summary %s: %s", file.name, exc)
+            continue
+        stats["parsed_now"] += 1
+        if not rows:
+            stats["no_sheet"] += 1
+            # a marker row, so that a summary with no sheet is not parsed at every run
+            rows = [dict.fromkeys(CUP_LINEUP_COLUMNS) | {"match_id": event_id}] if event_id is not None else []
+        for row in rows:
+            row["source_mtime"] = mtime
+        if event_id is not None:
+            replaced.add(event_id)
+        fresh.extend(rows)
+    if not stats["parsed_now"]:
+        return stats | {"rows": int(held["player_id"].notna().sum()) if held is not None else 0}
+    table = pd.DataFrame(fresh, columns=CUP_LINEUP_COLUMNS)
+    if held is not None and len(held):
+        table = pd.concat([held[~held["match_id"].isin(replaced)], table], ignore_index=True)
+    table["kickoff_utc"] = pd.to_datetime(table["kickoff_utc"], utc=True)
+    for col in ("player_id", "shirt_number", "minutes"):
+        table[col] = pd.to_numeric(table[col], errors="coerce")
+    table["is_home"] = table["is_home"].astype("boolean")
+    table = table.sort_values(["kickoff_utc", "match_id", "team"], kind="stable").reset_index(drop=True)
+    atomic_write_parquet(out_path, table)
+    return stats | {"rows": int(table["player_id"].notna().sum())}
+
+
+# ---------------------------------------------------------------------------
 # player directory
 # ---------------------------------------------------------------------------
 
@@ -1068,6 +1226,7 @@ def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
     if not directory.empty:
         atomic_write_parquet(PLAYER_DIR_PATH, directory)
     cups = write_cup_matches(root)
+    cup_sheets = write_cup_lineups(root, full=full)
     fixtures = write_fixtures(calendar, half_times)
     ground_truth = update_matches(index, shots_ready) if not index.empty else {}
     id_mapping = write_match_id_mapping(calendar)
@@ -1079,6 +1238,7 @@ def build(full: bool = False, root: Path | None = None) -> dict[str, Any]:
         "parsed_now": len(replaced),
         "rows": {name: int(len(frame)) for name, frame in frames.items()},
         "cup_matches": cups,
+        "cup_lineups": cup_sheets,
         "players_known": int(len(directory)),
         "players_with_profile": int(directory["has_profile"].sum()) if not directory.empty else 0,
         "matches_parquet": ground_truth,
@@ -1138,6 +1298,8 @@ def _refresh(season: str | None, root: Path | None, client: Any) -> dict[str, An
     try:
         out["archive"] = ea.archive_season(client, season, root=root)
         out["schedules"] = ea.archive_schedules(client, [season], root=root)
+        # who played the cup tie, the European night or the friendly before the next league match
+        out["cup_summaries"] = ea.archive_cup_summaries(client, [season], root=root)
     except (ea.EspnRefused, ea.EspnUnavailable) as exc:
         out["fetch_error"] = f"{type(exc).__name__}: {exc}"
         log.warning("ESPN fetch stopped (%s): building from what is on disk", out["fetch_error"])

@@ -913,3 +913,123 @@ def test_main_runs_the_profiles_or_the_calendars_when_asked_and_reports_how_it_w
     assert ea.main() == 2
     monkeypatch.setattr(ea, "archive_schedules", _down)
     assert ea.main() == 1
+
+
+# ---------------------------------------------------------------------------
+# the team sheets outside the league
+# ---------------------------------------------------------------------------
+
+
+def _calendar_event(event_id: str, slug: str, when: str, completed: bool = True) -> dict:
+    return {
+        "id": event_id,
+        "date": when,
+        "league": {"slug": slug},
+        "competitions": [{"status": {"type": {"completed": completed}}}],
+    }
+
+
+class _Summaries(_Scripted):
+    """``all/summary?event=`` answered per event id."""
+
+    def get(self, url: str, params: dict | None = None, timeout: float | None = None) -> _Response:
+        assert url == f"{ea.BASE_URL}/all/summary" and timeout == ea.TIMEOUT_S
+        event = (params or {})["event"]
+        self.urls.append((url, dict(params or {})))
+        answer = self.answers.get(event, 404)
+        return _Response(answer) if isinstance(answer, int) else _Response(200, copy.deepcopy(answer))
+
+
+def _two_calendars(root: Path) -> None:
+    """Two clubs' calendars of one season: a league match each, the cup tie they
+    played against each other, one European night and a friendly still to play."""
+    season = NEW["season"]
+    tie = _calendar_event("9001", "ita.coppa_italia", "2026-12-01T20:00Z")
+    ea.write_gz(
+        ea.schedule_path(season, "110", root),
+        {
+            "events": [
+                _calendar_event("1", "ita.1", "2026-11-28T14:00Z"),
+                tie,
+                _calendar_event("9002", "uefa.champions", "2026-11-25T20:00Z"),
+            ]
+        },
+    )
+    ea.write_gz(
+        ea.schedule_path(season, "111", root),
+        {"events": [tie, _calendar_event("9003", "club.friendly", "2026-12-20T15:00Z", completed=False)]},
+    )
+
+
+def test_a_match_outside_the_league_is_listed_once_whoever_s_calendar_names_it(tmp_path):
+    _two_calendars(tmp_path)
+    events = ea.cup_events([NEW["season"]], tmp_path)
+    assert set(events) == {"9001", "9002", "9003"}  # the league match is the season archive's
+    assert events["9001"] == {
+        "season": NEW["season"],
+        "slug": "ita.coppa_italia",
+        "kickoff": datetime(2026, 12, 1, 20, 0, tzinfo=UTC),
+        "completed": True,
+    }
+    assert events["9003"]["completed"] is False
+    assert ea.cup_events(["2019-2020"], tmp_path) == {}
+    # a calendar that cannot be read is skipped, the other still counts
+    ea.schedule_path(NEW["season"], "110", tmp_path).write_bytes(b"not gzip")
+    assert set(ea.cup_events([NEW["season"]], tmp_path)) == {"9001", "9003"}
+
+
+def test_a_finished_cup_tie_s_summary_is_fetched_once_and_one_taken_inside_the_window_once_more(tmp_path):
+    _two_calendars(tmp_path)
+    summary = _fixture_summary(NEW) | {"news": {"articles": ["x"]}, "videos": [{"id": 1}]}
+    session = _Summaries({"9001": summary})  # ESPN has no summary for the European night
+    client = ea.EspnClient(interval_s=0, session=session)  # type: ignore[arg-type]
+    soon_after = datetime(2026, 12, 1, 23, 0, tzinfo=UTC)  # three hours after the tie: inside the settle window
+
+    first = ea.archive_cup_summaries(client, [NEW["season"]], root=tmp_path, now=soon_after)
+    assert first == {"listed": 3, "finished": 2, "fetched": 1, "missing": 1}
+    saved = ea.read_gz(ea.cup_summary_path(NEW["season"], "9001", tmp_path))
+    assert saved["_archive"]["slug"] == "ita.coppa_italia" and saved["_archive"]["event_id"] == "9001"
+    assert saved["_archive"]["season"] == NEW["season"] and "news" not in saved and "videos" not in saved
+    assert saved["rosters"] == summary["rosters"]
+    assert not ea.cup_summary_path(NEW["season"], "9003", tmp_path).exists()  # not played: not asked for
+    assert [params["event"] for _url, params in session.urls] == ["9002", "9001"]
+    # the match ESPN has no summary of leaves an empty one, dated: it is not asked for at every run for good
+    nothing = ea.read_gz(ea.cup_summary_path(NEW["season"], "9002", tmp_path))
+    assert nothing["_archive"]["missing"] is True and set(nothing) == {"_archive"}
+
+    # the copy on disk says when it was taken: stamp it inside the window, as a run that night would have
+    saved["_archive"]["fetched_at"] = soon_after.isoformat()
+    ea.write_gz(ea.cup_summary_path(NEW["season"], "9001", tmp_path), saved)
+    session.urls.clear()
+    same_night = ea.archive_cup_summaries(client, [NEW["season"]], root=tmp_path, now=soon_after + timedelta(hours=2))
+    assert same_night["fetched"] == 0 and same_night["missing"] == 0 and session.urls == []
+
+    # the window over: fetched once more (the feed corrects a sheet after the match), and then left alone
+    next_day = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
+    again = ea.archive_cup_summaries(client, [NEW["season"]], root=tmp_path, now=next_day)
+    assert again["fetched"] == 1 and again["missing"] == 0 and [p["event"] for _u, p in session.urls] == ["9001"]
+    session.urls.clear()
+    later = ea.archive_cup_summaries(client, [NEW["season"]], root=tmp_path, now=next_day + timedelta(days=3))
+    assert later["fetched"] == 0 and later["missing"] == 0 and session.urls == []
+
+    # the empty one keeps to the same rule: one taken the night of its match is asked for once more, and that is all
+    nothing["_archive"]["fetched_at"] = "2026-11-25T23:00:00+00:00"
+    ea.write_gz(ea.cup_summary_path(NEW["season"], "9002", tmp_path), nothing)
+    once = ea.archive_cup_summaries(client, [NEW["season"]], root=tmp_path, now=next_day + timedelta(days=4))
+    assert once["missing"] == 1 and once["fetched"] == 0 and [p["event"] for _u, p in session.urls] == ["9002"]
+    session.urls.clear()
+    after = ea.archive_cup_summaries(client, [NEW["season"]], root=tmp_path, now=next_day + timedelta(days=5))
+    assert after["missing"] == 0 and session.urls == []
+
+
+def test_the_command_line_fetches_the_cup_summaries_and_says_when_espn_refuses(monkeypatch):
+    called: list = []
+    monkeypatch.setattr("sys.argv", ["espn_archive", "--cups", "--from", NEW["season"]])
+    monkeypatch.setattr(ea, "archive_cup_summaries", lambda client, seasons: called.append(seasons) or {})
+    assert ea.main() == 0 and called == [[NEW["season"]]]
+
+    def _refused(client, seasons):
+        raise ea.EspnRefused("403")
+
+    monkeypatch.setattr(ea, "archive_cup_summaries", _refused)
+    assert ea.main() == 2

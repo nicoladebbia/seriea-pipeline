@@ -24,6 +24,7 @@ Layout under ``data/external/espn/``::
     summaries/{season}/{event_id}.json.gz     one per finished match
     athletes/{player_id}.json.gz              one per player: birth date, height, weight, country
     schedules/{season}/{team_id}.json.gz      one per club per season: every match in EVERY competition
+    cups/{season}/{event_id}.json.gz          one per finished match OUTSIDE the league (cups, Europe, friendlies)
 
 Etiquette, because this is somebody else's server: one request at a time, a
 fixed pause between requests, and a 403 / 429 ends the run on the spot (a retry
@@ -38,6 +39,7 @@ Usage::
     python -m scraper.espn_archive --season 2019-2020   # one season
     python -m scraper.espn_archive --athletes           # profiles of every player in lineups.parquet
     python -m scraper.espn_archive --schedules --from 2010-2011   # all-competition club calendars
+    python -m scraper.espn_archive --cups --from 2010-2011        # the team sheets of the matches in them
 """
 
 from __future__ import annotations
@@ -111,6 +113,10 @@ def summary_path(season: str, event_id: str, root: Path | None = None) -> Path:
 
 def schedule_path(season: str, team_id: int | str, root: Path | None = None) -> Path:
     return (root or ARCHIVE_DIR) / "schedules" / season / f"{team_id}.json.gz"
+
+
+def cup_summary_path(season: str, event_id: str, root: Path | None = None) -> Path:
+    return (root or ARCHIVE_DIR) / "cups" / season / f"{event_id}.json.gz"
 
 
 def athlete_path(player_id: int | str, root: Path | None = None) -> Path:
@@ -448,6 +454,77 @@ def archive_schedules(
     return stats
 
 
+def cup_events(seasons: list[str], root: Path | None = None) -> dict[str, dict[str, Any]]:
+    """{event id: {"season", "slug", "kickoff", "completed"}}: every match outside
+    the league that a club calendar on file lists, once (a tie between two
+    Serie A clubs is in both calendars)."""
+    out: dict[str, dict[str, Any]] = {}
+    for season in seasons:
+        base = (root or ARCHIVE_DIR) / "schedules" / season
+        for file in sorted(base.glob("*.json.gz")) if base.exists() else []:
+            try:
+                payload = read_gz(file)
+            except (OSError, ValueError) as exc:
+                log.warning("unreadable schedule %s: %s", file.name, exc)
+                continue
+            for event in payload.get("events") or []:
+                slug = str((event.get("league") or {}).get("slug") or "")
+                event_id = str(event.get("id") or "")
+                if not event_id or not slug or slug in LEAGUE_SLUGS.values():
+                    continue
+                status = (((event.get("competitions") or [{}])[0].get("status")) or {}).get("type") or {}
+                held = out.get(event_id)
+                if held is None or (status.get("completed") and not held["completed"]):
+                    out[event_id] = {
+                        "season": season,
+                        "slug": slug,
+                        "kickoff": _event_kickoff(event),
+                        "completed": bool(status.get("completed")),
+                    }
+    return out
+
+
+def archive_cup_summaries(
+    client: EspnClient, seasons: list[str], root: Path | None = None, now: datetime | None = None
+) -> dict[str, int]:
+    """The summary of every finished match outside the league in the club
+    calendars on file: who started a cup tie, a European night or a friendly.
+
+    ``soccer/all/summary?event=`` answers for any competition (specimen
+    2026-12-07, Supercoppa 758975: both squads with formation and starters).
+    The league's own matches are ``archive_season``'s; the same settle rule
+    applies (a copy taken inside the window is fetched once more after it),
+    also to a match ESPN has no summary of (``_archive.missing``)."""
+    now = now or datetime.now(UTC)
+    stats = {"listed": 0, "finished": 0, "fetched": 0, "missing": 0}
+    events = cup_events(seasons, root)
+    stats["listed"] = len(events)
+    for event_id, event in sorted(events.items(), key=lambda kv: (kv[1]["season"], kv[0]), reverse=True):
+        if not event["completed"]:
+            continue
+        stats["finished"] += 1
+        target = cup_summary_path(event["season"], event_id, root)
+        if not _summary_needs_fetch(target, event["kickoff"], now):
+            continue
+        summary = client.get("all/summary", {"event": event_id})
+        # ESPN holds no summary of some matches (a friendly, an early round). An empty one is kept, dated
+        # like any other: with no file the match was asked for again at every run for the rest of the season
+        missing = summary is None
+        summary = summary or {}
+        for key in DROPPED_KEYS:
+            summary.pop(key, None)
+        summary["_archive"] = {
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "season": event["season"],
+            "event_id": event_id,
+            "slug": event["slug"],
+            **({"missing": True} if missing else {}),
+        }
+        write_gz(target, summary)
+        stats["missing" if missing else "fetched"] += 1
+    return stats
+
+
 def _roster_player_ids(root: Path | None = None) -> list[int]:
     """Every player id in the line-up table the record builder writes."""
     import pandas as pd
@@ -465,6 +542,7 @@ def main() -> int:
     parser.add_argument("--interval", type=float, default=REQUEST_INTERVAL_S, help="seconds between requests")
     parser.add_argument("--athletes", action="store_true", help="fetch the profile of every player in lineups.parquet")
     parser.add_argument("--schedules", action="store_true", help="fetch every club's all-competition calendar")
+    parser.add_argument("--cups", action="store_true", help="fetch the summary of every match outside the league")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -491,6 +569,17 @@ def main() -> int:
         seasons = seasons_between(args.first, current)
     else:
         seasons = [current]
+    if args.cups:
+        try:
+            counts = archive_cup_summaries(EspnClient(interval_s=args.interval), seasons)
+        except EspnRefused as exc:
+            log.error("ESPN refused the request, run stopped: %s", exc)
+            return 2
+        except EspnUnavailable as exc:
+            log.error("ESPN unavailable, run stopped: %s", exc)
+            return 1
+        log.info("ESPN cup summaries done: %s", counts)
+        return 0
     if args.schedules:
         try:
             counts = archive_schedules(EspnClient(interval_s=args.interval), seasons)

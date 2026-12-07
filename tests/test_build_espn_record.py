@@ -245,6 +245,7 @@ def world(tmp_path, monkeypatch) -> Iterator[World]:
     monkeypatch.setattr(br, "EUROPEAN_PATH", tmp_path / "parsed" / "european_matches.json")
     monkeypatch.setattr(br, "COPPA_PATH", tmp_path / "parsed" / "coppa_italia_matches.json")
     monkeypatch.setattr(br, "CALENDARS_PATH", tmp_path / "parsed" / "club_calendars.json")
+    monkeypatch.setattr(br, "CUP_LINEUPS_PATH", root / "cup_lineups.parquet")
     monkeypatch.setattr(br, "MAPPING_PATH", tmp_path / "parsed" / "match_id_mapping.parquet")
     monkeypatch.setattr(br, "ARCHIVE_DIR", unused)
     monkeypatch.setattr(ea, "ARCHIVE_DIR", unused)
@@ -1764,3 +1765,95 @@ def test_main_refresh_fails_when_the_fetch_did_and_succeeds_when_it_did_not(worl
     assert br.main() == 1
     monkeypatch.setattr(br, "refresh", lambda: {"record": {}, "fetch_error": None})
     assert br.main() == 1
+
+
+# ---------------------------------------------------------------------------
+# the team sheets outside the league
+# ---------------------------------------------------------------------------
+
+
+def _cup_summary(event_id: int, slug: str = "uefa.champions") -> dict:
+    """The 2026-27 specimen filed as a match outside the league."""
+    summary = _fixture_summary(NEW)
+    summary["header"]["id"] = str(event_id)
+    summary["_archive"] = {"season": NEW["season"], "event_id": str(event_id), "slug": slug}
+    return summary
+
+
+def test_a_match_outside_the_league_is_a_sheet_per_side_with_the_minutes_each_man_played():
+    rows = pd.DataFrame(br.cup_lineup_rows(_cup_summary(9001)))
+    league = _parsed(NEW)
+    assert set(rows["match_id"]) == {9001} and set(rows["competition"]) == {"uefa.champions"}
+    assert rows["team"].nunique() == 2 and set(rows["season"]) == {NEW["season"]}
+    for _team, side in rows.groupby("team"):
+        assert (side["role"] == "starter").sum() == 11
+        assert side["is_home"].nunique() == 1 and side["opponent"].nunique() == 1
+        assert side["player_id"].is_unique
+    # the same men, roles and minutes the league parser reads from the same summary
+    sheet = pd.DataFrame(league["lineups"])
+    assert sorted(rows["player_id"]) == sorted(sheet["player_id"])
+    played = pd.DataFrame(league["players"]).set_index("player_id")["minutes"]
+    on = rows[rows["player_id"].isin(played.index)].set_index("player_id")["minutes"]
+    assert (on == played.reindex(on.index)).all()
+    # a man named on the bench who never came on played 0 minutes, not "unknown"
+    unused = rows[~rows["player_id"].isin(played.index)]
+    assert len(unused) and (unused["role"] == "sub").all() and (unused["minutes"] == 0).all()
+
+
+def test_a_side_listed_with_fewer_than_eleven_starters_has_no_sheet():
+    summary = _cup_summary(9002)
+    home = next(r for r in summary["rosters"] if r["homeAway"] == "home")
+    dropped = 0
+    for man in home["roster"]:
+        if man.get("starter") and dropped < 2:
+            man["starter"] = False
+            man["subbedIn"] = False
+            dropped += 1
+    rows = pd.DataFrame(br.cup_lineup_rows(summary))
+    assert rows["team"].nunique() == 1 and (rows["is_home"] == False).all()  # noqa: E712
+    # a summary that names no two sides, or no date, is nobody's sheet
+    assert br.cup_lineup_rows({"header": {"id": "1", "competitions": [{"date": "not a date"}]}}) == []
+    assert br.cup_lineup_rows({}) == []
+
+
+def test_the_cup_table_parses_a_summary_once_and_replaces_its_rows_when_the_file_changes(world):
+    out = br.CUP_LINEUPS_PATH
+    ea.write_gz(ea.cup_summary_path(NEW["season"], "9001", world.root), _cup_summary(9001))
+    empty = _cup_summary(9003, "club.friendly")
+    empty["rosters"] = []
+    ea.write_gz(ea.cup_summary_path(NEW["season"], "9003", world.root), empty)
+
+    first = br.write_cup_lineups(world.root)
+    assert first["summaries"] == 2 and first["parsed_now"] == 2 and first["no_sheet"] == 1
+    table = pd.read_parquet(out)
+    assert list(table.columns) == br.CUP_LINEUP_COLUMNS
+    assert first["rows"] == int(table["player_id"].notna().sum()) > 22
+    assert table.loc[table["match_id"] == 9003, "player_id"].isna().all()  # the marker of a summary with no sheet
+
+    stamp = out.stat().st_mtime_ns
+    second = br.write_cup_lineups(world.root)
+    assert second["parsed_now"] == 0 and second["rows"] == first["rows"] and out.stat().st_mtime_ns == stamp
+
+    # the feed corrects the sheet: the file is rewritten, its rows are replaced, not added
+    corrected = _cup_summary(9001)
+    away = next(r for r in corrected["rosters"] if r["homeAway"] == "away")
+    away["roster"] = [man for man in away["roster"] if man.get("starter")]
+    path = ea.cup_summary_path(NEW["season"], "9001", world.root)
+    ea.write_gz(path, corrected)
+    later = out.stat().st_mtime + 5
+    os.utime(path, (later, later))
+    third = br.write_cup_lineups(world.root)
+    assert third["parsed_now"] == 1
+    again = pd.read_parquet(out)
+    assert len(again[again["match_id"] == 9001]) == len(table[table["match_id"] == 9001]) - (
+        len(table[(table["match_id"] == 9001) & (table["is_home"] == False) & (table["role"] == "sub")])  # noqa: E712
+    )
+    assert again.groupby(["match_id", "team"])["player_id"].apply(lambda s: s.dropna().is_unique).all()
+
+
+def test_the_build_writes_the_cup_sheets_and_a_full_build_parses_every_one_again(world):
+    ea.write_gz(ea.cup_summary_path(NEW["season"], "9001", world.root), _cup_summary(9001))
+    report = world.build()
+    assert report["cup_lineups"]["parsed_now"] == 1 and br.CUP_LINEUPS_PATH.exists()
+    assert world.build()["cup_lineups"]["parsed_now"] == 0
+    assert world.build(full=True)["cup_lineups"]["parsed_now"] == 1
