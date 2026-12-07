@@ -1174,6 +1174,103 @@ def refresh_live_fast() -> Dict:
     return {"has_live_matches": True, "refreshed": refreshed, "live": len(live)}
 
 
+def _track_bets(matchday: Dict, now: datetime) -> List[tuple]:
+    """Bring ``bet_tracking`` up to this poll: every journal bet on a tracked
+    match has a row updated EVERY poll (status, score, live commentary), not
+    only when decided (2026-08-31). Feeds /live "Your Bets". Returns the bets
+    this poll decided, as (match, selection, status)."""
+    active_bets = _load_active_bets()
+    bet_updates = []
+    norm_map = None
+    try:
+        from scripts.betting.live_bet_context import (
+            _check_winning,
+            _fuzzy_match_key,
+            _generate_commentary,
+            on_this_fixture,
+        )
+        norm_map = {_fuzzy_match_key(k): k for k in matchday["matches"]}
+    except ImportError as e:
+        log.warning("live_bet_context unavailable (%s) — bet tracking skipped", e)
+
+    if norm_map is not None:
+        _drop_rows_of_other_fixtures(matchday, norm_map, _fuzzy_match_key, on_this_fixture)
+
+    for bet in (active_bets if norm_map is not None else []):
+        match_name = bet.get("match", "")
+        mk_resolved = norm_map.get(_fuzzy_match_key(match_name))
+        if not mk_resolved:
+            continue
+        match_entry = matchday["matches"][mk_resolved]
+        if not on_this_fixture(bet, mk_resolved, _fixture_day(match_entry)):
+            continue  # a row of another season's meeting of the same two clubs
+
+        last_snap = match_entry["snapshots"][-1] if match_entry["snapshots"] else None
+        if not last_snap:
+            continue
+
+        hs, aws = last_snap["score"]
+        minute = last_snap.get("min")
+        completed = match_entry["status"] == "completed"
+
+        new_status = check_bet_settlement(bet, hs, aws, minute, completed) or "open"
+        market = bet.get("market", "")
+        selection = bet.get("selection", "")
+        commentary = _generate_commentary(
+            market, selection, hs, aws, minute,
+            player_stats=match_entry.get("live_player_stats"))
+        is_winning = _check_winning(market, selection, hs, aws)
+
+        placed_odds = bet.get("odds", 0)
+        placed_stake = bet.get("stake", 0)
+        if new_status == "half_won":
+            profit = round(placed_stake / 2 * (placed_odds - 1), 2)
+        elif new_status == "half_lost":
+            profit = round(-placed_stake / 2, 2)
+        elif "won" in new_status:
+            profit = round(placed_stake * (placed_odds - 1), 2)
+        elif "lost" in new_status:
+            profit = -placed_stake
+        else:  # open / push
+            profit = 0.0
+
+        existing = None
+        for bt in matchday["bet_tracking"]:
+            if (bt.get("match") in (mk_resolved, match_name) and
+                    bt.get("market") == market and
+                    bt.get("selection") == selection):
+                existing = bt
+                break
+        if existing is None:
+            existing = {
+                "match": mk_resolved,
+                "market": market,
+                "selection": selection,
+                "placed_odds": placed_odds,
+                "placed_stake": placed_stake,
+                "status": "open",
+            }
+            matchday["bet_tracking"].append(existing)
+
+        prev_status = existing.get("status", "open")
+        existing.update({
+            "match": mk_resolved,
+            "status": new_status,
+            "score": [hs, aws],
+            "minute": minute,
+            "commentary": commentary,
+            "is_winning": is_winning,
+            "potential_profit": profit,
+            "updated_at": now.isoformat(),
+        })
+        if new_status != "open" and prev_status != new_status:
+            existing.setdefault("decided_at_minute", minute)
+            existing.setdefault("decided_at_ts", now.isoformat())
+            existing["score_when_decided"] = [hs, aws]
+            bet_updates.append((mk_resolved, selection, new_status))
+    return bet_updates
+
+
 def poll_once() -> Dict:
     """Execute one poll cycle: fetch scores + odds + ESPN events/stats.
 
@@ -1705,108 +1802,24 @@ def poll_once() -> Dict:
     except Exception as e:
         log.warning("Reconciliation check failed (non-blocking): %s", e)
 
-    # ── Track bets — continuous (2026-08-31): every journal bet on a
-    #    tracked match gets an entry updated EVERY poll (status, score,
-    #    live commentary), not only when decided. Feeds /live "Your Bets".
-    active_bets = _load_active_bets()
-    bet_updates = []
-    norm_map = None
+    # ── Track bets, settle the in-play paper picks, save ──
+    # The save is in a ``finally``: the cards this poll sent are latched on the
+    # matchday in memory (_kickoff_notified, _ht_notified, _ft_notified) and
+    # reach the disk only here. A tracker that raised lost the save, so every
+    # later poll loaded the matchday of before the cards and sent them again,
+    # for as long as it went on raising (found by the review of 2026-12-07 on
+    # a journal that parsed into the wrong shape). The error still ends the
+    # poll: the loop logs it.
     try:
-        from scripts.betting.live_bet_context import (
-            _check_winning,
-            _fuzzy_match_key,
-            _generate_commentary,
-            on_this_fixture,
-        )
-        norm_map = {_fuzzy_match_key(k): k for k in matchday["matches"]}
-    except ImportError as e:
-        log.warning("live_bet_context unavailable (%s) — bet tracking skipped", e)
+        bet_updates = _track_bets(matchday, now)
 
-    if norm_map is not None:
-        _drop_rows_of_other_fixtures(matchday, norm_map, _fuzzy_match_key, on_this_fixture)
-
-    for bet in (active_bets if norm_map is not None else []):
-        match_name = bet.get("match", "")
-        mk_resolved = norm_map.get(_fuzzy_match_key(match_name))
-        if not mk_resolved:
-            continue
-        match_entry = matchday["matches"][mk_resolved]
-        if not on_this_fixture(bet, mk_resolved, _fixture_day(match_entry)):
-            continue  # a row of another season's meeting of the same two clubs
-
-        last_snap = match_entry["snapshots"][-1] if match_entry["snapshots"] else None
-        if not last_snap:
-            continue
-
-        hs, aws = last_snap["score"]
-        minute = last_snap.get("min")
-        completed = match_entry["status"] == "completed"
-
-        new_status = check_bet_settlement(bet, hs, aws, minute, completed) or "open"
-        market = bet.get("market", "")
-        selection = bet.get("selection", "")
-        commentary = _generate_commentary(
-            market, selection, hs, aws, minute,
-            player_stats=match_entry.get("live_player_stats"))
-        is_winning = _check_winning(market, selection, hs, aws)
-
-        placed_odds = bet.get("odds", 0)
-        placed_stake = bet.get("stake", 0)
-        if new_status == "half_won":
-            profit = round(placed_stake / 2 * (placed_odds - 1), 2)
-        elif new_status == "half_lost":
-            profit = round(-placed_stake / 2, 2)
-        elif "won" in new_status:
-            profit = round(placed_stake * (placed_odds - 1), 2)
-        elif "lost" in new_status:
-            profit = -placed_stake
-        else:  # open / push
-            profit = 0.0
-
-        existing = None
-        for bt in matchday["bet_tracking"]:
-            if (bt.get("match") in (mk_resolved, match_name) and
-                    bt.get("market") == market and
-                    bt.get("selection") == selection):
-                existing = bt
-                break
-        if existing is None:
-            existing = {
-                "match": mk_resolved,
-                "market": market,
-                "selection": selection,
-                "placed_odds": placed_odds,
-                "placed_stake": placed_stake,
-                "status": "open",
-            }
-            matchday["bet_tracking"].append(existing)
-
-        prev_status = existing.get("status", "open")
-        existing.update({
-            "match": mk_resolved,
-            "status": new_status,
-            "score": [hs, aws],
-            "minute": minute,
-            "commentary": commentary,
-            "is_winning": is_winning,
-            "potential_profit": profit,
-            "updated_at": now.isoformat(),
-        })
-        if new_status != "open" and prev_status != new_status:
-            existing.setdefault("decided_at_minute", minute)
-            existing.setdefault("decided_at_ts", now.isoformat())
-            existing["score_when_decided"] = [hs, aws]
-            bet_updates.append((mk_resolved, selection, new_status))
-
-    # ── In-play paper picks: settle the ones whose match finished ──
-    try:
-        from scripts.betting import inplay
-        inplay.settle_for_matchday(matchday)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("in-play settlement failed: %s", exc)
-
-    # ── Save ──
-    save_matchday(matchday)
+        try:
+            from scripts.betting import inplay
+            inplay.settle_for_matchday(matchday)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("in-play settlement failed: %s", exc)
+    finally:
+        save_matchday(matchday)
 
     # ── Print Summary ──
     print(f"\n{'='*70}")

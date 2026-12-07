@@ -1105,8 +1105,13 @@ def _tool_get_results(args: dict) -> str:
         results_list = []
 
     # Filter by date if provided
+    def day_of_result(r: dict) -> str:
+        # `day` is the field the results writer keys a result's date on (and the
+        # one result_is_for_bet reads); the kickoff stamp can be blank
+        return str(r.get("day") or r.get("commence_time") or r.get("date") or "")[:10]
+
     if date_filter:
-        results_list = [r for r in results_list if date_filter in (r.get("commence_time", "") or r.get("date", ""))]
+        results_list = [r for r in results_list if date_filter in day_of_result(r)]
 
     formatted = []
     for r in results_list:
@@ -1117,7 +1122,7 @@ def _tool_get_results(args: dict) -> str:
                 "away_team": r.get("away_team"),
                 "score": f"{r.get('home_score', '?')}-{r.get('away_score', '?')}",
                 "result": r.get("result"),
-                "date": (r.get("commence_time", "") or r.get("date", ""))[:10],
+                "date": day_of_result(r),
                 "total_goals": r.get("total_goals"),
                 "btts": r.get("btts"),
             }

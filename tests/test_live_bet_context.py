@@ -8,6 +8,7 @@ for every real bet. These tests pin the real shapes.
 """
 
 import json
+from datetime import UTC, datetime
 
 import pytest
 
@@ -143,7 +144,15 @@ def test_a_tracked_row_with_no_bet_of_this_fixture_behind_it_is_dropped(tmp_path
     assert matchday["bet_tracking"] == [decided, riding]
 
 
-@pytest.mark.parametrize("damage", ['{"metadata": {}, "bets": {"mine": {"bet_id": "mine", "match": "Mil', "[]", ""])
+@pytest.mark.parametrize("damage", [
+    '{"metadata": {}, "bets": {"mine": {"bet_id": "mine", "match": "Mil',  # cut off mid-write
+    "[]",
+    "",
+    # it parses, and it is not a journal: a hand edit that leaves the wrong shape
+    '{"metadata": {}, "bets": []}',
+    '{"metadata": {}, "bets": {"mine": null}}',
+    '{"metadata": [], "bets": {}}',
+])
 def test_a_journal_nobody_can_read_drops_no_tracked_row(tmp_path, monkeypatch, damage):
     """Through the journal's OWN reader, on a file as a cut-off write leaves it.
 
@@ -171,10 +180,58 @@ def test_a_journal_nobody_can_read_drops_no_tracked_row(tmp_path, monkeypatch, d
     assert live_monitor._drop_rows_of_other_fixtures(matchday, norm_map, _fuzzy_match_key, on_this_fixture) == 0
     assert matchday["bet_tracking"] == rows
 
+    # the whole tracker, as the poll calls it: no row lost, nothing raised
+    assert live_monitor._track_bets(matchday, datetime.now(UTC)) == []
+    assert matchday["bet_tracking"] == rows
+    # and a writer does not save over the file
+    with pytest.raises(bet_journal.JournalUnreadable):
+        bet_journal._save_journal(bet_journal._load_journal())
+    assert journal.read_text() == damage
+
     # no journal at all is an empty one: nothing stands behind the row
     journal.unlink()
     assert live_monitor._drop_rows_of_other_fixtures(matchday, norm_map, _fuzzy_match_key, on_this_fixture) == 1
     assert matchday["bet_tracking"] == []
+
+
+def test_a_poll_whose_bet_tracker_raises_still_keeps_what_it_did(monkeypatch):
+    """The cards a poll sends are latched on the matchday in memory and reach
+    the disk at the poll's save. A tracker that raised skipped the save: the
+    next poll loaded the matchday of before the cards and sent the full-time
+    card again, and again at every poll while it went on raising."""
+    from scripts.data import live_monitor as LM
+    from scripts.pipeline import notify as N
+
+    on_disk = {"date": "2026-12-06", "polls": 0, "api_calls": 0, "bet_tracking": [],
+               "matches": {"Milan vs Parma": {"status": "completed", "final_score": [1, 0], "snapshots": [],
+                                              "league": "serie_a", "commence_time": KICKOFF}}}
+    sent: list[dict] = []
+
+    def save(matchday):
+        on_disk.clear()
+        on_disk.update(json.loads(json.dumps(matchday)))
+
+    monkeypatch.setattr(LM, "get_odds_api_key", lambda: "test-key")
+    monkeypatch.setattr(LM, "load_matchday", lambda *a, **k: json.loads(json.dumps(on_disk)))
+    monkeypatch.setattr(LM, "save_matchday", save)
+    monkeypatch.setattr(LM, "fetch_live_scores_all_leagues", lambda *a, **k: [])
+    monkeypatch.setattr(LM, "fetch_live_odds_all_leagues", lambda *a, **k: [])
+    monkeypatch.setattr(LM, "espn_scores_all_leagues", lambda now: ([], True))
+    monkeypatch.setattr(LM, "_fetch_footballdata_scores", lambda *a, **k: {})
+    monkeypatch.setattr(LM, "_leagues_with_active_matches", lambda *a, **k: set())
+    monkeypatch.setattr(LM, "_get_bet_context", lambda *a, **k: {"has_bets": False, "bets": []})
+    monkeypatch.setattr(LM, "_goal_ping_mode", lambda: "serie_a")
+    monkeypatch.setattr(N, "notify_full_time", lambda **kw: sent.append(kw) or {})
+
+    def broken(matchday, now):
+        raise RuntimeError("the tracker met something it cannot handle")
+
+    monkeypatch.setattr(LM, "_track_bets", broken)
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="cannot handle"):  # the poll still fails, and the loop logs it
+            LM.poll_once()
+    assert len(sent) == 1, "the full-time card went out once, not at every poll"
+    assert on_disk["matches"]["Milan vs Parma"]["_ft_notified"] is True
 
 
 def test_the_live_loop_asks_for_the_fixture_wherever_it_asks_for_bets():
@@ -193,7 +250,8 @@ def test_the_live_loop_asks_for_the_fixture_wherever_it_asks_for_bets():
     assert all("match_day=_fixture_day(" in block[:400] for block in blocks)
     assert "on_this_fixture(bet, mk_resolved, _fixture_day(match_entry))" in source
     assert "_drop_rows_of_other_fixtures(matchday, norm_map, _fuzzy_match_key" in inspect.getsource(
-        live_monitor.poll_once)
+        live_monitor._track_bets)
+    assert "_track_bets(matchday, now)" in inspect.getsource(live_monitor.poll_once)
     assert not hasattr(live_bet_context, "_find_match_bets")
     assert not hasattr(live_bet_context, "_load_match_bets_including_settled")
 

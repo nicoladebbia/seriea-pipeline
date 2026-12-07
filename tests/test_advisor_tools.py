@@ -880,6 +880,15 @@ def test_a_result_carries_the_bets_of_its_own_match_not_of_last_seasons(money):
     money([_bet("eve", "2026-12-05", "won"), _bet("gen", "2026-12-06", "won", match="Genoa vs Torino")])
     assert [b["match"] for b in json.loads(advisor._tool_get_results({}))["settled_bets"]] == ["Milan vs Parma"]
 
+    # a result the record wrote with its day and no kickoff time is dated by the day
+    results["Genoa vs Torino"].update(day="2026-12-06", commence_time="")
+    (advisor.UPCOMING_DIR / "results.json").write_text(json.dumps({"fetched_at": "x", "results": results}))
+    out = json.loads(advisor._tool_get_results({}))
+    assert {r["match"]: r["date"] for r in out["results"]}["Genoa vs Torino"] == "2026-12-06"
+    assert sorted(b["match"] for b in out["settled_bets"]) == ["Genoa vs Torino", "Milan vs Parma"]
+    assert [r["match"] for r in json.loads(advisor._tool_get_results({"date": "2026-12-06"}))["results"]] == [
+        "Milan vs Parma", "Genoa vs Torino"]
+
     # asked for a day: that day's bets, by the MATCH's day
     money([_bet("last", "2026-02-22", "won"), _bet("late", "2026-09-12", "won", settled_at="2026-12-06T03:00:00+00:00")])
     assert json.loads(advisor._tool_get_results({"date": "2026-12-06"}))["settled_bets"] == []

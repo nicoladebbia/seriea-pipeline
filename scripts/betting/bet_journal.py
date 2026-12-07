@@ -123,10 +123,32 @@ def journal_lock(journal_path: Path | None = None):
 # =============================================================================
 
 
+def _check_journal_shape(data) -> None:
+    """ValueError for a file that parses and is not a journal.
+
+    Every reader walks ``journal["bets"].values()`` and asks each row for its
+    fields. A hand edit that leaves ``"bets": []`` or a row of ``null`` is as
+    damaged as one that leaves a comma out, and until 2026-12-07 it was not
+    marked: the readers raised AttributeError one by one (the live loop lost
+    every poll to it, and sent its cards again at each), and a writer that
+    got past them would have saved over it."""
+    if not isinstance(data, dict):
+        raise ValueError(f"holds a {type(data).__name__}, not a journal")
+    bets = data.get("bets", {})
+    if not isinstance(bets, dict):
+        raise ValueError(f"its bets are a {type(bets).__name__}, not rows keyed by bet id")
+    odd = next((key for key, row in bets.items() if not isinstance(row, dict)), None)
+    if odd is not None:
+        raise ValueError(f"bet {odd!r} is a {type(bets[odd]).__name__}, not a row")
+    if not isinstance(data.get("metadata", {}), dict):
+        raise ValueError(f"its metadata is a {type(data['metadata']).__name__}")
+
+
 def _load_journal(journal_path: Path | None = None) -> Dict:
     """Load the journal file. Returns dict with 'metadata' and 'bets' keys.
 
-    No file is an empty journal. A file that is on disk and cannot be parsed
+    No file is an empty journal. A file that is on disk and cannot be parsed,
+    or parses into something that is not a journal (_check_journal_shape),
     is an empty journal too, for a reader, with a WARNING, and it is MARKED
     (``metadata.unreadable``): _save_journal refuses a marked journal. Without
     the mark the next add_bet read "no bets", added its one and saved: the
@@ -145,8 +167,7 @@ def _load_journal(journal_path: Path | None = None) -> Dict:
     try:
         with open(journal_path) as f:
             data = json.load(f)
-        if not isinstance(data, dict):
-            raise ValueError(f"holds a {type(data).__name__}, not a journal")
+        _check_journal_shape(data)
     except (ValueError, OSError) as e:
         log.warning("Failed to load journal %s: %s", journal_path.name, e)
         fresh["metadata"]["unreadable"] = f"{journal_path.name}: {type(e).__name__}: {e}"
