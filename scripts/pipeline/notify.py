@@ -44,7 +44,7 @@ from scripts.utils.match_timing import now_local, now_utc, to_utc
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 
-from config.settings import atomic_write_json
+from config.settings import atomic_write_json, env_value
 
 log = logging.getLogger("notify")
 
@@ -361,25 +361,9 @@ def _sending_suppressed() -> bool:
 
 
 def _load_env_key(name: str) -> str:
-    """A key from the environment, else from the .env file.
-
-    A name that is IN the environment is the answer, also when it is empty: the
-    rule of every other reader of `.env` (existing env wins). The file was read
-    for an empty one, so a test run with the credentials blanked still saw the
-    machine's own (tests/conftest.py).
-    """
-    if name in os.environ:
-        return os.environ[name]
-    env_file = PROJECT_ROOT / ".env"
-    if env_file.exists():
-        with open(env_file) as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, _, v = line.partition("=")
-                    if k.strip() == name:
-                        return v.strip()
-    return ""
+    """A key from the environment, else from the .env file as it stands now
+    (`config.settings.env_value`: the one rule, never the file in a test)."""
+    return env_value(name)
 
 
 # ---------------------------------------------------------------------------

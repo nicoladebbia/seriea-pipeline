@@ -36,7 +36,7 @@ from typing import Dict, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from config.leagues import ACTIVE_LEAGUES, infer_league
-from config.settings import DATA_DIR, atomic_write_json
+from config.settings import DATA_DIR, atomic_write_json, env_value
 from config.team_names import normalize_team
 from scripts.utils import service_code
 
@@ -666,18 +666,9 @@ from scraper.footballdata_lineups import _normalize_fd_team  # noqa: E402
 
 
 def _get_footballdata_key() -> str:
-    """FOOTBALLDATA_KEY from the environment, else from the .env file. A name that is
-    IN the environment is the answer, also when it is empty (notify._load_env_key)."""
-    if "FOOTBALLDATA_KEY" in os.environ:
-        return os.environ["FOOTBALLDATA_KEY"]
-    key = ""
-    env_path = Path(__file__).parent.parent.parent / ".env"
-    if env_path.exists():
-        for line in env_path.read_text().splitlines():
-            line = line.strip()
-            if line.startswith("FOOTBALLDATA_KEY="):
-                key = line.split("=", 1)[1].strip()
-    return key
+    """FOOTBALLDATA_KEY from the environment, else from the .env file as it stands now
+    (`config.settings.env_value`: the one rule, never the file in a test)."""
+    return env_value("FOOTBALLDATA_KEY")
 
 
 def _fetch_footballdata_scores() -> Dict[str, Dict]:

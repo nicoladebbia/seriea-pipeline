@@ -82,14 +82,15 @@ _LEAGUE_KELLY_DEFAULTS = dict(LEAGUE_KELLY_FRACTIONS)
 def _load_league_kelly_fraction(league: str, default: float = KELLY_FRACTION) -> float:
     """Return Kelly fraction for *league*. Read order:
 
-      1. Per-league deployment_state.json[kelly_fraction] (if present)
-      2. _LEAGUE_KELLY_DEFAULTS[league]
-      3. caller's default
+    1. Per-league deployment_state.json[kelly_fraction] (if present)
+    2. _LEAGUE_KELLY_DEFAULTS[league]
+    3. caller's default
     """
     try:
         state_path = MODELS_DIR / league / "deployment_state.json"
         if state_path.exists():
             import json
+
             state = json.loads(state_path.read_text())
             kf = state.get("kelly_fraction")
             if kf is not None:
@@ -141,29 +142,29 @@ class BettingConfig:
     # from zero: 3-5 points -3.6% (198 bets), 5-7 -0.7% (163), 7-10 -10.5%
     # (221), 10+ +9.5% (198). The bands stay as the owner's settings; they are
     # not evidence of an edge, and nothing else is keyed on a bucket any more.
-    min_edge_pct: float = 3.0        # Lowered from 4.0 — 3-5% is the best bucket
-    max_edge_pct: float = 7.0        # Lowered from 8.0 — 7-10% edges = -1% ROI
-    max_edge_draw_pct: float = 6.0   # Tightened from 7.0
-    strong_edge_pct: float = 4.5     # "Strong" value threshold
-    elite_edge_pct: float = 6.0      # "Elite" value threshold
+    min_edge_pct: float = 3.0  # Lowered from 4.0 — 3-5% is the best bucket
+    max_edge_pct: float = 7.0  # Lowered from 8.0 — 7-10% edges = -1% ROI
+    max_edge_draw_pct: float = 6.0  # Tightened from 7.0
+    strong_edge_pct: float = 4.5  # "Strong" value threshold
+    elite_edge_pct: float = 6.0  # "Elite" value threshold
 
     # -- Stake limits (% of bankroll) --
-    min_stake_pct: float = 0.5       # Don't place bets smaller than this
+    min_stake_pct: float = 0.5  # Don't place bets smaller than this
     max_stake_pct: float = MAX_STAKE_PCT  # Maximum single bet (pro standard: 2-3%)
-    max_match_exposure_pct: float = 8.0   # Max total exposure on one match
+    max_match_exposure_pct: float = 8.0  # Max total exposure on one match
     max_daily_exposure_pct: float = 35.0  # Max total exposure for the day
     max_portfolio_exposure_pct: float = 50.0  # Max TOTAL outstanding exposure (including journal pending bets)
 
     # -- Portfolio limits --
-    max_bets_per_match: int = 1      # 1 bet per match — eliminates correlated losses (was 2)
-    max_total_bets: int = 20         # Max total bets per round
-    max_draw_family_bets: int = 2    # Max draw bets per round — was 3, reduced to manage variance
-                                     # (31.7% WR means 6-bet avg losing streaks; cap at 2 to diversify)
+    max_bets_per_match: int = 1  # 1 bet per match — eliminates correlated losses (was 2)
+    max_total_bets: int = 20  # Max total bets per round
+    max_draw_family_bets: int = 2  # Max draw bets per round — was 3, reduced to manage variance
+    # (31.7% WR means 6-bet avg losing streaks; cap at 2 to diversify)
     draw_stake_multiplier: float = 0.80  # Reduce draw stakes by 20% vs Kelly recommendation (variance protection)
 
     # -- Odds limits --
-    min_odds: float = 1.25           # Don't bet below this (too low value)
-    max_odds: float = 4.0            # Don't bet above this (live audit: all 5 bets >4.0 lost -€130)
+    min_odds: float = 1.25  # Don't bet below this (too low value)
+    max_odds: float = 4.0  # Don't bet above this (live audit: all 5 bets >4.0 lost -€130)
 
     # -- Confidence adjustments --
     model_confidence_weight: float = 0.7  # How much we trust model vs market
@@ -175,14 +176,16 @@ class BettingConfig:
     monte_carlo_sims: int = 10000
 
     # -- Odds sanity ranges (from betting_engine + advanced_betting_engine) --
-    odds_sanity: Dict = field(default_factory=lambda: {
-        "h2h":     {"min": 1.05, "max": 25.0},
-        "totals":  {"min": 1.05, "max": 6.0},
-        "spreads": {"min": 1.05, "max": 6.0},
-        "btts":    {"min": 1.10, "max": 8.0},
-        "corners": {"min": 1.10, "max": 10.0},
-        "cards":   {"min": 1.10, "max": 10.0},
-    })
+    odds_sanity: Dict = field(
+        default_factory=lambda: {
+            "h2h": {"min": 1.05, "max": 25.0},
+            "totals": {"min": 1.05, "max": 6.0},
+            "spreads": {"min": 1.05, "max": 6.0},
+            "btts": {"min": 1.10, "max": 8.0},
+            "corners": {"min": 1.10, "max": 10.0},
+            "cards": {"min": 1.10, "max": 10.0},
+        }
+    )
 
     # -- Maximum credible value edge (data error above this) --
     max_credible_value_pct: float = 50.0
@@ -204,25 +207,36 @@ class BettingConfig:
     # the edge is taken (1.0 = the model's own number, 0.6 = 60% model).
     # line_min_edge / line_max_edge / line_shrinkage: the same, for one line.
     # BettingConfig.band_of is the one reader of all of them.
-    market_rules: Dict = field(default_factory=lambda: {
-        "1X2":        {"enabled": False, "min_edge_pct": 6.0,  "max_edge_pct": 8.0, "edge_shrinkage": 0.6},
-        "1X2_Away":   {"enabled": False, "min_edge_pct": 7.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
-        "1X2_Draw":   {"enabled": False, "min_edge_pct": 5.0,  "max_edge_pct": 8.0, "edge_shrinkage": 0.6},
-        "O/U_Over":   {"enabled": True,  "min_edge_pct": 5.0,  "max_edge_pct": 7.0,
-                       "allowed_lines": [1.5, 2.5], "kelly_fraction": KELLY_FRACTION,
-                       "line_shrinkage": {1.5: 0.6},
-                       "line_min_edge": {2.5: 7.0},
-                       # the market-wide max of 7 met the 2.5 line's min of 7:
-                       # an empty band until 2026-09-01
-                       "line_max_edge": {2.5: 10.0}},
-        "O/U_Under":  {"enabled": False, "min_edge_pct": 6.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
-        "DC":         {"enabled": False, "min_edge_pct": 4.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
-        "DNB":        {"enabled": False, "min_edge_pct": 5.0,  "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
-    })
+    market_rules: Dict = field(
+        default_factory=lambda: {
+            "1X2": {"enabled": False, "min_edge_pct": 6.0, "max_edge_pct": 8.0, "edge_shrinkage": 0.6},
+            "1X2_Away": {"enabled": False, "min_edge_pct": 7.0, "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
+            "1X2_Draw": {"enabled": False, "min_edge_pct": 5.0, "max_edge_pct": 8.0, "edge_shrinkage": 0.6},
+            "O/U_Over": {
+                "enabled": True,
+                "min_edge_pct": 5.0,
+                "max_edge_pct": 7.0,
+                "allowed_lines": [1.5, 2.5],
+                "kelly_fraction": KELLY_FRACTION,
+                "line_shrinkage": {1.5: 0.6},
+                "line_min_edge": {2.5: 7.0},
+                # the market-wide max of 7 met the 2.5 line's min of 7:
+                # an empty band until 2026-09-01
+                "line_max_edge": {2.5: 10.0},
+            },
+            "O/U_Under": {"enabled": False, "min_edge_pct": 6.0, "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
+            "DC": {"enabled": False, "min_edge_pct": 4.0, "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
+            "DNB": {"enabled": False, "min_edge_pct": 5.0, "max_edge_pct": 7.0, "edge_shrinkage": 0.6},
+        }
+    )
 
-    def band_of(self, market_cat: str, market: str,
-                min_edge_override: float | None = None,
-                max_edge_override: float | None = None) -> tuple[float, float, float]:
+    def band_of(
+        self,
+        market_cat: str,
+        market: str,
+        min_edge_override: float | None = None,
+        max_edge_override: float | None = None,
+    ) -> tuple[float, float, float]:
         """(min edge, max edge, shrinkage) a bet of this category on this
         market string is held to. The bet builder and the /betting page's
         market table both read it: the page used to print a band typed in
@@ -261,6 +275,7 @@ class BettingConfig:
         # Draw stake multiplier: derived from league draw rate in registry
         try:
             from config.leagues import LEAGUE_REGISTRY
+
             _lcfg = LEAGUE_REGISTRY.get(league_lower)
             cfg.draw_stake_multiplier = min(0.90, max(0.50, _lcfg.draw_rate * 2.85)) if _lcfg else 0.70
         except Exception:
@@ -288,6 +303,7 @@ class BettingConfig:
         else:
             try:
                 from scripts.betting.bankroll_loader import get_effective_bankroll
+
                 cfg.bankroll = get_effective_bankroll()
             except Exception as e:
                 log.critical("BANKROLL LOAD FAILED: %s — REFUSING TO BET", e)
@@ -298,6 +314,7 @@ class BettingConfig:
                 # quiet hours.
                 try:
                     from scripts.pipeline.notify import notify
+
                     notify(
                         f"Bankroll load failed: {e}. Betting engine ABORTED — no bets this run.",
                         title="CRITICAL: Bankroll Error",
@@ -318,21 +335,22 @@ class ValueBet:
     """A single identified value bet with all metadata.
     (Preserved from ultimate_betting_system.ValueBet)
     """
+
     match: str
     date: str
-    market: str                  # "1X2", "O/U 2.5", "AH -1", "BTTS", "DC", "DNB"
-    selection: str               # "Home", "Draw", "Over 2.5", etc.
-    model_prob: float            # Our calibrated probability
-    sharp_implied_prob: float    # Pinnacle/sharp implied probability (overround removed)
-    edge_pct: float              # (model_prob - sharp_implied) / sharp_implied * 100
-    raw_edge: float              # model_prob - sharp_implied
+    market: str  # "1X2", "O/U 2.5", "AH -1", "BTTS", "DC", "DNB"
+    selection: str  # "Home", "Draw", "Over 2.5", etc.
+    model_prob: float  # Our calibrated probability
+    sharp_implied_prob: float  # Pinnacle/sharp implied probability (overround removed)
+    edge_pct: float  # (model_prob - sharp_implied) / sharp_implied * 100
+    raw_edge: float  # model_prob - sharp_implied
 
     # Odds
-    best_odds: float             # Best available odds across all bookmakers
-    best_bookmaker: str          # Which bookmaker offers best odds
-    avg_odds: float              # Market average odds
-    pinnacle_odds: float         # Pinnacle odds (benchmark)
-    odds_count: int              # How many bookmakers offer this
+    best_odds: float  # Best available odds across all bookmakers
+    best_bookmaker: str  # Which bookmaker offers best odds
+    avg_odds: float  # Market average odds
+    pinnacle_odds: float  # Pinnacle odds (benchmark)
+    odds_count: int  # How many bookmakers offer this
 
     # The sharp book's own price at entry, and its name. CLV-only: the movement
     # leg needs the SAME book at both ends of the subtraction.
@@ -340,41 +358,42 @@ class ValueBet:
     entry_sharp_book: str = ""
 
     # Staking
-    kelly_raw: float = 0.0       # Raw Kelly fraction
-    kelly_adj: float = 0.0       # Adjusted Kelly (fractional + caps)
-    stake_pct: float = 0.0       # Final stake as % of bankroll
-    stake_amount: float = 0.0    # Final stake in currency
+    kelly_raw: float = 0.0  # Raw Kelly fraction
+    kelly_adj: float = 0.0  # Adjusted Kelly (fractional + caps)
+    stake_pct: float = 0.0  # Final stake as % of bankroll
+    stake_amount: float = 0.0  # Final stake in currency
 
     # Expected value
-    ev_per_unit: float = 0.0     # Expected value per unit bet
-    expected_profit: float = 0.0 # Expected profit on this bet
+    ev_per_unit: float = 0.0  # Expected value per unit bet
+    expected_profit: float = 0.0  # Expected profit on this bet
 
     # Confidence
-    confidence_tier: str = ""    # "ELITE", "STRONG", "STANDARD"
+    confidence_tier: str = ""  # "ELITE", "STRONG", "STANDARD"
     model_confidence: float = 0.0  # Original model confidence
 
     # League
-    league: str = "serie_a"      # "serie_a", "premier_league", etc.
+    league: str = "serie_a"  # "serie_a", "premier_league", etc.
 
     # Portfolio
-    match_group: str = ""        # For correlation tracking
-    is_selected: bool = False    # Final portfolio selection
+    match_group: str = ""  # For correlation tracking
+    is_selected: bool = False  # Final portfolio selection
 
-    stake_scale: float = 1.0     # share of the full stake: the incumbent ladder (market_promotion) x the risk gates' cut
-    stake_note: str = ""         # why the multiplier is what it is (each of the two that is under 1)
-    risk_scale: float = 1.0      # the risk gates' cut alone (risk_controls.money_verdict), applied by apply_risk_cut
-    risk_note: str = ""          # the gates' reason, "" when they are open
+    stake_scale: float = 1.0  # share of the full stake: the incumbent ladder (market_promotion) x the risk gates' cut
+    stake_note: str = ""  # why the multiplier is what it is (each of the two that is under 1)
+    risk_scale: float = 1.0  # the risk gates' cut alone (risk_controls.money_verdict), applied by apply_risk_cut
+    risk_note: str = ""  # the gates' reason, "" when they are open
     risk_cut_applied: bool = False  # the stake already carries risk_scale (apply_risk_cut runs once per bet)
-    paper: bool = False          # journaled on paper, never real: rung zero (price_evidence) or the risk gates
-    paper_reason: str = ""       # what stands between this selection and real money
-    kickoff: str = ""            # the priced event's commence_time (UTC ISO); "" when the odds carry none
-    price_source: str = ""       # who quoted the price (odds row `source`)
-    priced_at: str = ""          # when the source sampled it (odds row `priced_at`); "" = cannot be aged
+    paper: bool = False  # journaled on paper, never real: rung zero (price_evidence) or the risk gates
+    paper_reason: str = ""  # what stands between this selection and real money
+    kickoff: str = ""  # the priced event's commence_time (UTC ISO); "" when the odds carry none
+    price_source: str = ""  # who quoted the price (odds row `source`)
+    priced_at: str = ""  # when the source sampled it (odds row `priced_at`); "" = cannot be aged
 
 
 @dataclass
 class BetSlip:
     """Final output: actionable bet slip."""
+
     bets: List[ValueBet] = field(default_factory=list)
     total_stake: float = 0.0
     total_ev: float = 0.0
@@ -429,9 +448,12 @@ def load_predictions() -> List[Dict]:
 
         # League gate: skip predictions from unvalidated leagues
         if not _league_betting_enabled(league_key):
-            log.warning("SKIPPING %s — league '%s' not validated for betting "
-                        "(no deployment_state.json with betting_enabled=true)",
-                        fname, league_key)
+            log.warning(
+                "SKIPPING %s — league '%s' not validated for betting "
+                "(no deployment_state.json with betting_enabled=true)",
+                fname,
+                league_key,
+            )
             continue
 
         try:
@@ -490,8 +512,13 @@ def load_simple_odds() -> Dict:
             continue
         if odds_file.name.startswith("odds_extra_markets"):
             continue
-        if odds_file.name in ("odds_totals.json", "odds_spreads.json", "odds_btts.json",
-                              "odds_dnb.json", "odds_movement.json"):
+        if odds_file.name in (
+            "odds_totals.json",
+            "odds_spreads.json",
+            "odds_btts.json",
+            "odds_dnb.json",
+            "odds_movement.json",
+        ):
             continue
         if odds_file.exists():
             try:
@@ -534,10 +561,14 @@ def _gate_aux_predictions(rows, allowed: set, label: str, league: str | None = N
     kept = [r for r in rows if _ok(r)]
     dropped = [r.get("match") if isinstance(r, dict) else r for r in rows if not _ok(r)]
     if dropped:
-        log.warning("  %s predictions: dropped %d/%d rows with no gated prediction "
-                    "(league gated or stale): %s%s", label, len(dropped), len(rows),
-                    ", ".join(str(m) for m in dropped[:5]),
-                    " ..." if len(dropped) > 5 else "")
+        log.warning(
+            "  %s predictions: dropped %d/%d rows with no gated prediction (league gated or stale): %s%s",
+            label,
+            len(dropped),
+            len(rows),
+            ", ".join(str(m) for m in dropped[:5]),
+            " ..." if len(dropped) > 5 else "",
+        )
     return kept
 
 
@@ -588,46 +619,45 @@ def run_paper_track() -> int:
             continue
         for pred in preds:
             pred.setdefault("league", league_key)
-        preds = [q for q in preds
-                 if q.get("date", "9999-99-99")[:10] >= today_str]
+        preds = [q for q in preds if q.get("date", "9999-99-99")[:10] >= today_str]
         if not preds:
             continue
 
         allowed = {q.get("match") for q in preds if q.get("match")}
         pred_by_match = {q["match"]: q for q in preds if q.get("match")}
-        goal_preds = _gate_aux_predictions(
-            load_goal_predictions(), allowed, f"paper:{league_key}", league=league_key)
+        goal_preds = _gate_aux_predictions(load_goal_predictions(), allowed, f"paper:{league_key}", league=league_key)
         if not goal_preds:
             continue
 
         engine = UnifiedBettingEngine()
-        bets = engine.scan_ou_market(goal_preds, load_odds_full(),
-                                     pred_by_match=pred_by_match)
+        bets = engine.scan_ou_market(goal_preds, load_odds_full(), pred_by_match=pred_by_match)
         for bet in bets:
-            bet_id = journal_add_bet({
-                "match": bet.match,
-                "date": bet.date,
-                "market": bet.market,
-                "selection": bet.selection,
-                "model_prob": bet.model_prob,
-                "sharp_implied_prob": bet.sharp_implied_prob,
-                "edge_pct": bet.edge_pct,
-                "odds": bet.best_odds,
-                "bookmaker": bet.best_bookmaker,
-                "avg_odds": bet.avg_odds,
-                "pinnacle_odds": bet.pinnacle_odds,
-                "entry_sharp_odds": getattr(bet, "entry_sharp_odds", None),
-                "entry_sharp_book": getattr(bet, "entry_sharp_book", ""),
-                "stake": PAPER_STAKE,
-                "confidence": bet.confidence_tier,
-                "league": league_key,
-                "pipeline_status": "paper",
-            }, journal_path=PAPER_JOURNAL_PATH)
+            bet_id = journal_add_bet(
+                {
+                    "match": bet.match,
+                    "date": bet.date,
+                    "market": bet.market,
+                    "selection": bet.selection,
+                    "model_prob": bet.model_prob,
+                    "sharp_implied_prob": bet.sharp_implied_prob,
+                    "edge_pct": bet.edge_pct,
+                    "odds": bet.best_odds,
+                    "bookmaker": bet.best_bookmaker,
+                    "avg_odds": bet.avg_odds,
+                    "pinnacle_odds": bet.pinnacle_odds,
+                    "entry_sharp_odds": getattr(bet, "entry_sharp_odds", None),
+                    "entry_sharp_book": getattr(bet, "entry_sharp_book", ""),
+                    "stake": PAPER_STAKE,
+                    "confidence": bet.confidence_tier,
+                    "league": league_key,
+                    "pipeline_status": "paper",
+                },
+                journal_path=PAPER_JOURNAL_PATH,
+            )
             if bet_id:
                 n_journaled += 1
         if bets:
-            log.info("Paper track (%s): journaled %d candidate(s)",
-                     league_key, len(bets))
+            log.info("Paper track (%s): journaled %d candidate(s)", league_key, len(bets))
     return n_journaled
 
 
@@ -650,6 +680,19 @@ PRICE_MAX_AGE_H = JOURNAL_WINDOW_H
 # fixtures file names two totals books and a market average, and its exchange
 # price is before commission. Good enough to look at, never to stake on.
 LIVE_PRICE_SOURCES = frozenset({"the-odds-api.com"})
+
+
+def rejection_kind(entry: dict) -> str:
+    """What a row of the slip's ``near_misses`` is: "near_miss" (a positive edge
+    the bar refused) or "no_edge" (the model at or below the price).
+
+    The slip files every rejection made after an edge was computed under
+    ``near_misses``, so that "0 bets" can be audited. The dashboard's pill and the
+    chat's tools both say which of the two a row is, by the gate's own ``edge_pct``:
+    one rule here, so that a row is never NEAR on one and "no edge" on the other.
+    """
+    edge = entry.get("edge_pct")
+    return "no_edge" if isinstance(edge, int | float) and edge <= 0 else "near_miss"
 
 
 def price_age_hours(priced_at: str, now: datetime) -> float | None:
@@ -731,9 +774,14 @@ def standing_tickets(candidates: List["ValueBet"]) -> List[dict]:
     return rows
 
 
-def journal_real_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
-                      kickoffs: Dict[str, str] | None = None, now: datetime | None = None,
-                      held: List["ValueBet"] | None = None) -> Dict:
+def journal_real_bets(
+    bets: List["ValueBet"],
+    placed_at: str | None = None,
+    *,
+    kickoffs: Dict[str, str] | None = None,
+    now: datetime | None = None,
+    held: List["ValueBet"] | None = None,
+) -> Dict:
     """THE writer of an engine bet in the real journal. Returns ``recorded``
     (how many the journal accepted from THIS run), ``theirs`` (already on the
     journal as somebody else's entry, left as placed), ``blocked`` (offered
@@ -784,11 +832,17 @@ def journal_real_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
     waiting = [b for b in bets if not _in_journal_window(b.kickoff, now)]
     undated = [b for b in waiting if not (b.kickoff and to_utc(b.kickoff))]
     if undated:
-        log.warning("Journal: %d selected bet(s) carry no kickoff time and are not journaled: %s",
-                    len(undated), "; ".join(f"{b.match} {b.selection}" for b in undated[:4]))
+        log.warning(
+            "Journal: %d selected bet(s) carry no kickoff time and are not journaled: %s",
+            len(undated),
+            "; ".join(f"{b.match} {b.selection}" for b in undated[:4]),
+        )
     if len(waiting) > len(undated):
-        log.info("Journal: %d selection(s) outside their %gh kickoff window, not journaled by this run",
-                 len(waiting) - len(undated), JOURNAL_WINDOW_H)
+        log.info(
+            "Journal: %d selection(s) outside their %gh kickoff window, not journaled by this run",
+            len(waiting) - len(undated),
+            JOURNAL_WINDOW_H,
+        )
 
     on_file = _load_journal().get("bets", {})
 
@@ -804,9 +858,17 @@ def journal_real_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
         stake = bet.stake_amount
         own_id = _generate_bet_id(bet.date, bet.match, bet.market, bet.selection)
         theirs = on_file.get(own_id)
-        if isinstance(theirs, dict) and theirs.get("status") == "pending" and theirs.get("pipeline_status") != "current":
-            log.info("Journal: %s %s is on the journal as somebody else's entry (%s), left as placed",
-                     bet.match, bet.selection, theirs.get("pipeline_status") or "no writer named")
+        if (
+            isinstance(theirs, dict)
+            and theirs.get("status") == "pending"
+            and theirs.get("pipeline_status") != "current"
+        ):
+            log.info(
+                "Journal: %s %s is on the journal as somebody else's entry (%s), left as placed",
+                bet.match,
+                bet.selection,
+                theirs.get("pipeline_status") or "no writer named",
+            )
             # not "recorded": that count is what the store accepted from this
             # run, and this run wrote nothing
             not_ours += 1
@@ -816,19 +878,33 @@ def journal_real_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
             ticketed_at = 1.0 if row.get("risk_scale") is None else float(row["risk_scale"])
             if ticketed_at != bet.risk_scale:
                 stake = round(bet.stake_amount * ticketed_at / bet.risk_scale, 2)
-                log.info("Journal: %s %s keeps the stake level it was ticketed at (x%g, the gates say x%g now)",
-                         bet.match, bet.selection, ticketed_at, bet.risk_scale)
+                log.info(
+                    "Journal: %s %s keeps the stake level it was ticketed at (x%g, the gates say x%g now)",
+                    bet.match,
+                    bet.selection,
+                    ticketed_at,
+                    bet.risk_scale,
+                )
         entry = {
-            "match": bet.match, "date": bet.date, "market": bet.market, "selection": bet.selection,
-            "model_prob": bet.model_prob, "sharp_implied_prob": bet.sharp_implied_prob,
-            "edge_pct": bet.edge_pct, "odds": bet.best_odds, "bookmaker": bet.best_bookmaker,
-            "avg_odds": bet.avg_odds, "pinnacle_odds": bet.pinnacle_odds,
+            "match": bet.match,
+            "date": bet.date,
+            "market": bet.market,
+            "selection": bet.selection,
+            "model_prob": bet.model_prob,
+            "sharp_implied_prob": bet.sharp_implied_prob,
+            "edge_pct": bet.edge_pct,
+            "odds": bet.best_odds,
+            "bookmaker": bet.best_bookmaker,
+            "avg_odds": bet.avg_odds,
+            "pinnacle_odds": bet.pinnacle_odds,
             # The named sharp book's own price at entry: the stake ladder's
             # movement leg is this against the same book's close. Until
             # 2026-12-05 only a hand run passed it on; every bet the T-30 run
             # journaled had none, so no movement was ever on file.
-            "entry_sharp_odds": bet.entry_sharp_odds, "entry_sharp_book": bet.entry_sharp_book,
-            "stake": stake, "confidence": bet.confidence_tier,
+            "entry_sharp_odds": bet.entry_sharp_odds,
+            "entry_sharp_book": bet.entry_sharp_book,
+            "stake": stake,
+            "confidence": bet.confidence_tier,
             "league": getattr(bet, "league", "serie_a") or "serie_a",
             "pipeline_status": "current",
             # the risk gates' cut in the stake (kept by the row from its first
@@ -851,27 +927,47 @@ def journal_real_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
     on_paper = {_generate_bet_id(b.date, b.match, b.market, b.selection): b for b in (held or [])}
     kept = [bet_id for bet_id in on_paper if _ticketed(bet_id) is not None]
     if kept:
-        log.warning("Journal: %d bet(s) already on the journal stand although this run would not stake them: %s",
-                    len(kept), "; ".join(f"{bet_id} ({on_paper[bet_id].paper_reason})" for bet_id in kept[:4]))
+        log.warning(
+            "Journal: %d bet(s) already on the journal stand although this run would not stake them: %s",
+            len(kept),
+            "; ".join(f"{bet_id} ({on_paper[bet_id].paper_reason})" for bet_id in kept[:4]),
+        )
     priced_now = {m: ko for m, ko in (kickoffs or {}).items() if _in_journal_window(ko, now)}
     if priced_now:
         keep = {_generate_bet_id(b.date, b.match, b.market, b.selection) for b in due} | set(on_paper)
         gone = [
-            (bet_id, None) for bet_id, row in _load_journal().get("bets", {}).items()
-            if isinstance(row, dict) and row.get("status") == "pending"
-            and row.get("pipeline_status") == "current" and bet_id not in keep
+            (bet_id, None)
+            for bet_id, row in _load_journal().get("bets", {}).items()
+            if isinstance(row, dict)
+            and row.get("status") == "pending"
+            and row.get("pipeline_status") == "current"
+            and bet_id not in keep
             and _same_match_day(row.get("date"), priced_now.get(row.get("match"), ""))
         ]
         withdrawn = ledger.supersede_many(gone, reason="no longer selected before kickoff")
         if withdrawn:
-            log.info("Journal: %d pending bet(s) withdrawn (no longer selected before kickoff): %s",
-                     withdrawn, "; ".join(bet_id for bet_id, _ in gone[:4]))
-    return {"recorded": recorded, "theirs": not_ours, "blocked": blocked, "waiting": len(waiting),
-            "withdrawn": withdrawn, "held": len(kept)}
+            log.info(
+                "Journal: %d pending bet(s) withdrawn (no longer selected before kickoff): %s",
+                withdrawn,
+                "; ".join(bet_id for bet_id, _ in gone[:4]),
+            )
+    return {
+        "recorded": recorded,
+        "theirs": not_ours,
+        "blocked": blocked,
+        "waiting": len(waiting),
+        "withdrawn": withdrawn,
+        "held": len(kept),
+    }
 
 
-def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
-                       kickoffs: Dict[str, str] | None = None, now: datetime | None = None) -> int:
+def journal_paper_bets(
+    bets: List["ValueBet"],
+    placed_at: str | None = None,
+    *,
+    kickoffs: Dict[str, str] | None = None,
+    now: datetime | None = None,
+) -> int:
     """Flat-stake PAPER entries for selections the engine made on a market
     that has not earned real stakes. Same journal and shape as the gated-league
     paper track, so one grader settles both and market_promotion reads one
@@ -906,27 +1002,39 @@ def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
     due = [b for b in bets if _in_journal_window(b.kickoff, now)]
     early = len(bets) - len(due)
     if early:
-        log.info("Paper journal: %d selection(s) outside their %gh kickoff window, not journaled yet",
-                 early, JOURNAL_WINDOW_H)
+        log.info(
+            "Paper journal: %d selection(s) outside their %gh kickoff window, not journaled yet",
+            early,
+            JOURNAL_WINDOW_H,
+        )
 
     n = 0
     for bet in due:
         price_age = price_age_hours(bet.priced_at, now)
         entry = {
-            "match": bet.match, "date": bet.date, "market": bet.market, "selection": bet.selection,
-            "model_prob": bet.model_prob, "sharp_implied_prob": bet.sharp_implied_prob,
-            "edge_pct": bet.edge_pct, "odds": bet.best_odds, "bookmaker": bet.best_bookmaker,
-            "avg_odds": bet.avg_odds, "pinnacle_odds": bet.pinnacle_odds,
+            "match": bet.match,
+            "date": bet.date,
+            "market": bet.market,
+            "selection": bet.selection,
+            "model_prob": bet.model_prob,
+            "sharp_implied_prob": bet.sharp_implied_prob,
+            "edge_pct": bet.edge_pct,
+            "odds": bet.best_odds,
+            "bookmaker": bet.best_bookmaker,
+            "avg_odds": bet.avg_odds,
+            "pinnacle_odds": bet.pinnacle_odds,
             "entry_sharp_odds": getattr(bet, "entry_sharp_odds", None),
             "entry_sharp_book": getattr(bet, "entry_sharp_book", ""),
-            "stake": PAPER_STAKE, "confidence": bet.confidence_tier,
+            "stake": PAPER_STAKE,
+            "confidence": bet.confidence_tier,
             "league": getattr(bet, "league", "serie_a") or "serie_a",
             "pipeline_status": "paper",
             # what the price was, so the gate can tell a record built on prices
             # a bet could be taken at from one built on a days-old file
             # (market_promotion.counts_toward_price_evidence)
             "extra": {
-                "price_source": bet.price_source, "priced_at": bet.priced_at,
+                "price_source": bet.price_source,
+                "priced_at": bet.priced_at,
                 "price_age_h": None if price_age is None else round(price_age, 2),
                 "takeable_price": price_is_takeable(bet.priced_at, now, bet.price_source)[0],
                 # why it is not real money: an unearned market, a price nobody
@@ -949,20 +1057,30 @@ def journal_paper_bets(bets: List["ValueBet"], placed_at: str | None = None, *,
         with journal_lock(PAPER_JOURNAL_PATH):
             journal = _load_journal(PAPER_JOURNAL_PATH)
             dropped = [
-                bet_id for bet_id, row in journal["bets"].items()
-                if isinstance(row, dict) and row.get("status") == "pending" and row.get("match") in live
-                and row.get("pipeline_status") == "paper" and (row.get("league") or "serie_a") in ACTIVE_LEAGUES
+                bet_id
+                for bet_id, row in journal["bets"].items()
+                if isinstance(row, dict)
+                and row.get("status") == "pending"
+                and row.get("match") in live
+                and row.get("pipeline_status") == "paper"
+                and (row.get("league") or "serie_a") in ACTIVE_LEAGUES
                 and bet_id not in keep
             ]
             for bet_id in dropped:
                 journal["bets"][bet_id].update(
-                    status="voided", profit=0.0, settled_at=now.isoformat(),
-                    void_reason="dropped by the engine before kickoff")
+                    status="voided",
+                    profit=0.0,
+                    settled_at=now.isoformat(),
+                    void_reason="dropped by the engine before kickoff",
+                )
             if dropped:
                 _save_journal(journal, PAPER_JOURNAL_PATH)
         if dropped:
-            log.info("Paper journal: %d pending selection(s) withdrawn (no longer selected): %s",
-                     len(dropped), "; ".join(dropped[:4]))
+            log.info(
+                "Paper journal: %d pending selection(s) withdrawn (no longer selected): %s",
+                len(dropped),
+                "; ".join(dropped[:4]),
+            )
     return n
 
 
@@ -1093,9 +1211,14 @@ def calculate_kelly(model_prob: float, odds: float, fraction: float = 0.25) -> f
     Returns 0 for any invalid input (NaN, inf, out of range).
     """
     # Reject NaN/inf/invalid inputs
-    if (not isinstance(model_prob, (int, float)) or not isinstance(odds, (int, float))
-            or math.isnan(model_prob) or math.isnan(odds)
-            or math.isinf(model_prob) or math.isinf(odds)):
+    if (
+        not isinstance(model_prob, (int, float))
+        or not isinstance(odds, (int, float))
+        or math.isnan(model_prob)
+        or math.isnan(odds)
+        or math.isinf(model_prob)
+        or math.isinf(odds)
+    ):
         return 0
 
     if odds <= 1 or model_prob <= 0 or model_prob >= 1:
@@ -1157,13 +1280,20 @@ class UnifiedBettingEngine:
         top = self.top_near_misses(n)
         if not top:
             return
-        log.info("  Near misses (%d rejected after edge calc; closest %d):",
-                 len(self.near_misses), len(top))
+        log.info("  Near misses (%d rejected after edge calc; closest %d):", len(self.near_misses), len(top))
         for m in top:
-            log.info("    %-32s %-10s %-10s edge %+.1f%% band [%.1f, %.1f] odds %.2f (pin %s) -> %s",
-                     m["match"][:32], m["market"], str(m["selection"])[:10], m["edge_pct"],
-                     m["min_edge"], m["max_edge"], m["best_odds"],
-                     m["pinnacle_odds"] if m["pinnacle_odds"] else "-", m["reason"])
+            log.info(
+                "    %-32s %-10s %-10s edge %+.1f%% band [%.1f, %.1f] odds %.2f (pin %s) -> %s",
+                m["match"][:32],
+                m["market"],
+                str(m["selection"])[:10],
+                m["edge_pct"],
+                m["min_edge"],
+                m["max_edge"],
+                m["best_odds"],
+                m["pinnacle_odds"] if m["pinnacle_odds"] else "-",
+                m["reason"],
+            )
 
     @staticmethod
     def _get_betting_probs(pred: Dict) -> Dict:
@@ -1215,10 +1345,25 @@ class UnifiedBettingEngine:
             return "Cards"
         return "1X2"  # fallback
 
-    def _make_bet(self, match, date, market, selection, model_p, sharp_p,
-                  best_o, best_bk, avg_o, pin_o, count, confidence=0,
-                  max_edge_override=None, min_edge_override=None,
-                  pred=None, entry_sharp=(None, "")) -> ValueBet | None:
+    def _make_bet(
+        self,
+        match,
+        date,
+        market,
+        selection,
+        model_p,
+        sharp_p,
+        best_o,
+        best_bk,
+        avg_o,
+        pin_o,
+        count,
+        confidence=0,
+        max_edge_override=None,
+        min_edge_override=None,
+        pred=None,
+        entry_sharp=(None, ""),
+    ) -> ValueBet | None:
         """Shared bet construction with mandatory +EV gate.
         Returns None if the bet is not +EV at best available odds.
         Uses per-market edge thresholds from BettingConfig.market_rules. The
@@ -1252,12 +1397,15 @@ class UnifiedBettingEngine:
         # raised line minimum can meet the market-wide cap and leave an EMPTY
         # band: O/U 2.5 sat at [7.0, 7.0] and every candidate was rejected (a
         # +8.3% edge died as above_max_edge on 2026-09-01).
-        min_edge, max_edge, shrinkage = cfg.band_of(
-            market_cat, market, min_edge_override, max_edge_override)
+        min_edge, max_edge, shrinkage = cfg.band_of(market_cat, market, min_edge_override, max_edge_override)
 
         # Validate inputs — reject NaN/inf before any calculation
-        if (any(math.isnan(v) or math.isinf(v) for v in [model_p, sharp_p, best_o] if isinstance(v, float))
-                or model_p <= 0 or model_p >= 1 or sharp_p <= 0):
+        if (
+            any(math.isnan(v) or math.isinf(v) for v in [model_p, sharp_p, best_o] if isinstance(v, float))
+            or model_p <= 0
+            or model_p >= 1
+            or sharp_p <= 0
+        ):
             return None
 
         # Edge shrinkage: the model is blended toward the de-vigged price
@@ -1279,15 +1427,24 @@ class UnifiedBettingEngine:
                 gap = edge_pct - max_edge
             else:
                 gap = 0.0
-            self.near_misses.append({
-                "match": match, "date": date, "market": market, "selection": selection,
-                "model_prob": round(float(model_p), 4), "sharp_prob": round(float(sharp_p), 4),
-                "effective_model_prob": round(float(effective_model_p), 4),
-                "edge_pct": round(edge_pct, 2), "min_edge": round(min_edge, 2),
-                "max_edge": round(max_edge, 2), "gap_pp": round(gap, 2),
-                "best_odds": float(best_o), "pinnacle_odds": float(pin_o) if pin_o else None,
-                "reason": reason,
-            })
+            self.near_misses.append(
+                {
+                    "match": match,
+                    "date": date,
+                    "market": market,
+                    "selection": selection,
+                    "model_prob": round(float(model_p), 4),
+                    "sharp_prob": round(float(sharp_p), 4),
+                    "effective_model_prob": round(float(effective_model_p), 4),
+                    "edge_pct": round(edge_pct, 2),
+                    "min_edge": round(min_edge, 2),
+                    "max_edge": round(max_edge, 2),
+                    "gap_pp": round(gap, 2),
+                    "best_odds": float(best_o),
+                    "pinnacle_odds": float(pin_o) if pin_o else None,
+                    "reason": reason,
+                }
+            )
             return None
 
         # From here the bar is the market's (and the line's) own band and the
@@ -1376,6 +1533,7 @@ class UnifiedBettingEngine:
             _bet_league = pred.get("league", "serie_a") if pred else "serie_a"
             try:
                 from config.leagues import LEAGUE_REGISTRY
+
                 _lcfg = LEAGUE_REGISTRY.get(_bet_league)
                 # Scale: draw_rate 0.28 → mult 0.80, draw_rate 0.22 → mult 0.65
                 _draw_mult = min(0.90, max(0.50, _lcfg.draw_rate * 2.85)) if _lcfg else cfg.draw_stake_multiplier
@@ -1383,29 +1541,43 @@ class UnifiedBettingEngine:
                 _draw_mult = cfg.draw_stake_multiplier
             stake_pct *= _draw_mult
 
-        tier = ("ELITE" if edge_pct >= cfg.elite_edge_pct else
-                "STRONG" if edge_pct >= cfg.strong_edge_pct else "STANDARD")
+        tier = (
+            "ELITE" if edge_pct >= cfg.elite_edge_pct else "STRONG" if edge_pct >= cfg.strong_edge_pct else "STANDARD"
+        )
 
         # Extract league from prediction context
         _league = pred.get("league", "serie_a") if pred else "serie_a"
 
         return ValueBet(
-            match=match, date=date, market=market, selection=selection,
-            model_prob=round(model_p, 4), sharp_implied_prob=round(sharp_p, 4),
-            edge_pct=round(edge_pct, 2), raw_edge=round(raw_edge, 4),
-            best_odds=best_o, best_bookmaker=best_bk, avg_odds=round(avg_o, 2),
-            pinnacle_odds=pin_o, odds_count=count,
-            entry_sharp_odds=entry_sharp[0], entry_sharp_book=entry_sharp[1],
-            kelly_raw=round(kelly_raw, 4), kelly_adj=round(kelly_adj, 4),
+            match=match,
+            date=date,
+            market=market,
+            selection=selection,
+            model_prob=round(model_p, 4),
+            sharp_implied_prob=round(sharp_p, 4),
+            edge_pct=round(edge_pct, 2),
+            raw_edge=round(raw_edge, 4),
+            best_odds=best_o,
+            best_bookmaker=best_bk,
+            avg_odds=round(avg_o, 2),
+            pinnacle_odds=pin_o,
+            odds_count=count,
+            entry_sharp_odds=entry_sharp[0],
+            entry_sharp_book=entry_sharp[1],
+            kelly_raw=round(kelly_raw, 4),
+            kelly_adj=round(kelly_adj, 4),
             stake_pct=round(stake_pct, 2),
             stake_amount=round(cfg.bankroll * stake_pct / 100, 2),
             ev_per_unit=round(ev, 4),
             expected_profit=round(cfg.bankroll * stake_pct / 100 * ev, 2),
-            confidence_tier=tier, model_confidence=confidence,
+            confidence_tier=tier,
+            model_confidence=confidence,
             league=_league,
             match_group=match,
-            stake_scale=_scale, stake_note=_scale_why,
-            risk_scale=_risk_mult, risk_note=_risk_why,
+            stake_scale=_scale,
+            stake_note=_scale_why,
+            risk_scale=_risk_mult,
+            risk_note=_risk_why,
             paper=not (_real and _risk_real),
             paper_reason="; ".join(why for why in ("" if _real else _real_why, "" if _risk_real else _risk_why) if why),
         )
@@ -1498,16 +1670,17 @@ class UnifiedBettingEngine:
         scale, why = incumbent_stake_scale(market, selection, st)
         if scale < 1.0:
             seen = self.__dict__.setdefault("_incumbent_scale_logged", set())
-            if (market, selection) not in seen:            # once per market per run, not per candidate
+            if (market, selection) not in seen:  # once per market per run, not per candidate
                 seen.add((market, selection))
-                log.info("Incumbent stake x%.2f (of %.2f) on %s %s: %s", scale, PROMOTED_KELLY_SCALE, market, selection, why)
+                log.info(
+                    "Incumbent stake x%.2f (of %.2f) on %s %s: %s", scale, PROMOTED_KELLY_SCALE, market, selection, why
+                )
         return (scale, why) if scale < 1.0 else (1.0, why)
 
     # -----------------------------------------------------------------
     # MARKET SCANNERS
     # -----------------------------------------------------------------
-    def scan_1x2_market(self, predictions: List[Dict],
-                        odds_full: Dict) -> List[ValueBet]:
+    def scan_1x2_market(self, predictions: List[Dict], odds_full: Dict) -> List[ValueBet]:
         """1X2 value bets, for whichever of the three rules is on. None is:
         the 1X2 model trails the de-vigged price on its own walk-forward
         (CLAUDE.md, "The served 1X2 is the gate's model alone")."""
@@ -1540,9 +1713,9 @@ class UnifiedBettingEngine:
 
             # Scan all three 1X2 outcomes based on market rules
             outcomes = [
-                ("1X2",       "Home", probs.get("home", 0), true_probs[0], "home", pin_h, None),
-                ("1X2_Away",  "Away", probs.get("away", 0), true_probs[2], "away", pin_a, None),
-                ("1X2_Draw",  "Draw", probs.get("draw", 0), true_probs[1], "draw", pin_d, self.cfg.max_edge_draw_pct),
+                ("1X2", "Home", probs.get("home", 0), true_probs[0], "home", pin_h, None),
+                ("1X2_Away", "Away", probs.get("away", 0), true_probs[2], "away", pin_a, None),
+                ("1X2_Draw", "Draw", probs.get("draw", 0), true_probs[1], "draw", pin_d, self.cfg.max_edge_draw_pct),
             ]
 
             for market_cat, selection, model_p, sharp_p, bk_key, pin_odds, max_edge_ovr in outcomes:
@@ -1554,18 +1727,26 @@ class UnifiedBettingEngine:
 
                 best_o, best_bk, avg_o, count = find_best_odds(bookmakers, bk_key)
                 bet = self._make_bet(
-                    match, date, "1X2", selection, model_p, sharp_p,
-                    best_o, best_bk, avg_o, pin_odds, count,
+                    match,
+                    date,
+                    "1X2",
+                    selection,
+                    model_p,
+                    sharp_p,
+                    best_o,
+                    best_bk,
+                    avg_o,
+                    pin_odds,
+                    count,
                     confidence=pred.get("confidence", 0),
                     max_edge_override=max_edge_ovr,
-                    pred=pred)
+                    pred=pred,
+                )
                 if bet:
                     bets.append(bet)
         return bets
 
-    def scan_ou_market(self, goal_preds: List[Dict],
-                       odds_full: Dict,
-                       pred_by_match: Dict = None) -> List[ValueBet]:
+    def scan_ou_market(self, goal_preds: List[Dict], odds_full: Dict, pred_by_match: Dict = None) -> List[ValueBet]:
         """Scan Over/Under markets for value.
 
         When `pred_by_match` is given it is the set of matches that passed the
@@ -1638,10 +1819,12 @@ class UnifiedBettingEngine:
                 true_probs = remove_overround([pin_over, pin_under])
 
                 match_pred = pred_by_match.get(match)
-                for side_idx, (sel_name, sel_key, model_p, allowed_lines, lme) in enumerate([
-                    (f"Over {line}", "over", model_over, allowed_lines_over, line_min_edge_over),
-                    (f"Under {line}", "under", model_under, allowed_lines_under, line_min_edge_under),
-                ]):
+                for side_idx, (sel_name, sel_key, model_p, allowed_lines, lme) in enumerate(
+                    [
+                        (f"Over {line}", "over", model_over, allowed_lines_over, line_min_edge_over),
+                        (f"Under {line}", "under", model_under, allowed_lines_under, line_min_edge_under),
+                    ]
+                ):
                     # Skip lines not in allowed list (CLV-driven line filtering)
                     if allowed_lines is not None and line not in allowed_lines:
                         continue
@@ -1660,18 +1843,26 @@ class UnifiedBettingEngine:
                     # sharp_bookmakers (a stub name is in no sharp set, so a cache
                     # written before that key existed simply yields no tag)
                     bet = self._make_bet(
-                        match, date, f"O/U {line}", sel_name, model_p,
-                        true_probs[side_idx], best_o, best_bk, avg_o, pin_o,
-                        count, min_edge_override=line_edge, pred=match_pred,
-                        entry_sharp=sharp_entry_price(
-                            total.get("sharp_bookmakers") or bookmakers, sel_key))
+                        match,
+                        date,
+                        f"O/U {line}",
+                        sel_name,
+                        model_p,
+                        true_probs[side_idx],
+                        best_o,
+                        best_bk,
+                        avg_o,
+                        pin_o,
+                        count,
+                        min_edge_override=line_edge,
+                        pred=match_pred,
+                        entry_sharp=sharp_entry_price(total.get("sharp_bookmakers") or bookmakers, sel_key),
+                    )
                     if bet:
                         bets.append(bet)
         return bets
 
-    def scan_dc_market(self, predictions: List[Dict],
-                       odds_full: Dict,
-                       extra_odds: Dict = None) -> List[ValueBet]:
+    def scan_dc_market(self, predictions: List[Dict], odds_full: Dict, extra_odds: Dict = None) -> List[ValueBet]:
         """Double chance (the market is off): the served 1X2's two outcomes
         added, against a real double-chance price. Until 2026-12-06 the sum
         was mixed 40 / 60 with the Poisson of the two xG numbers, a weight
@@ -1698,7 +1889,7 @@ class UnifiedBettingEngine:
             pin_h = get_pinnacle_odds(bookmakers, "home")
             pin_d = get_pinnacle_odds(bookmakers, "draw")
             pin_a = get_pinnacle_odds(bookmakers, "away")
-            if not all(o and o > 1 for o in (pin_h, pin_d, pin_a)):   # no sharp book on the match
+            if not all(o and o > 1 for o in (pin_h, pin_d, pin_a)):  # no sharp book on the match
                 continue
             true_1x2 = remove_overround([pin_h, pin_d, pin_a])
 
@@ -1716,16 +1907,24 @@ class UnifiedBettingEngine:
                 avg_o = dc_data.get("avg", 0)
                 if best_o > 1:
                     bet = self._make_bet(
-                        match, date, "DC", dc_name, model_p, sharp_p,
-                        best_o, "DC bookmaker (real)", avg_o, avg_o,
+                        match,
+                        date,
+                        "DC",
+                        dc_name,
+                        model_p,
+                        sharp_p,
+                        best_o,
+                        "DC bookmaker (real)",
+                        avg_o,
+                        avg_o,
                         dc_data.get("bookmakers_count", 0),
-                        confidence=pred.get("confidence", 0))
+                        confidence=pred.get("confidence", 0),
+                    )
                     if bet:
                         bets.append(bet)
         return bets
 
-    def scan_dnb_market(self, predictions: List[Dict],
-                        extra_odds: Dict) -> List[ValueBet]:
+    def scan_dnb_market(self, predictions: List[Dict], extra_odds: Dict) -> List[ValueBet]:
         """Scan Draw-No-Bet market using real bookmaker odds."""
         bets = []
         pred_by_match = {p["match"]: p for p in predictions}
@@ -1761,17 +1960,28 @@ class UnifiedBettingEngine:
                 continue
             true_probs = remove_overround([avg_home, avg_away])
 
-            for side_idx, (sel_name, model_p, best_o) in enumerate([
-                ("DNB Home", dnb_home_prob, best_home),
-                ("DNB Away", dnb_away_prob, best_away),
-            ]):
+            for side_idx, (sel_name, model_p, best_o) in enumerate(
+                [
+                    ("DNB Home", dnb_home_prob, best_home),
+                    ("DNB Away", dnb_away_prob, best_away),
+                ]
+            ):
                 if best_o <= 1 or model_p <= 0:
                     continue
                 avg_o = [avg_home, avg_away][side_idx]
                 bet = self._make_bet(
-                    match_key, date, "DNB", sel_name, model_p,
-                    true_probs[side_idx], best_o, "DNB book",
-                    avg_o, avg_o, n_books)
+                    match_key,
+                    date,
+                    "DNB",
+                    sel_name,
+                    model_p,
+                    true_probs[side_idx],
+                    best_o,
+                    "DNB book",
+                    avg_o,
+                    avg_o,
+                    n_books,
+                )
                 if bet:
                     bets.append(bet)
         return bets
@@ -1812,7 +2022,7 @@ class UnifiedBettingEngine:
 
             from scripts.betting import bet_journal as _bj
 
-            journal_path = _bj.JOURNAL_PATH   # the journal's own path: one definition
+            journal_path = _bj.JOURNAL_PATH  # the journal's own path: one definition
             if not journal_path.exists():
                 return 0.0
             with open(journal_path) as f:
@@ -1824,8 +2034,7 @@ class UnifiedBettingEngine:
             total_pending = sum(
                 v.get("stake", 0) or 0
                 for v in bets.values()
-                if isinstance(v, dict) and v.get("status") == "pending"
-                and v.get("match", "") not in current_matches
+                if isinstance(v, dict) and v.get("status") == "pending" and v.get("match", "") not in current_matches
             )
             if self.cfg.bankroll > 0:
                 return (total_pending / self.cfg.bankroll) * 100
@@ -1865,9 +2074,11 @@ class UnifiedBettingEngine:
         portfolio_room = max(0.0, cfg.max_portfolio_exposure_pct - existing_exposure_pct)
         effective_daily_cap = min(cfg.max_daily_exposure_pct, portfolio_room)
         if existing_exposure_pct > 0:
-            print(f"  Portfolio guard: {existing_exposure_pct:.1f}% already pending in journal "
-                  f"(excl {len(current_matches)} current matches), "
-                  f"room for {portfolio_room:.1f}% more (cap {cfg.max_portfolio_exposure_pct}%)")
+            print(
+                f"  Portfolio guard: {existing_exposure_pct:.1f}% already pending in journal "
+                f"(excl {len(current_matches)} current matches), "
+                f"room for {portfolio_room:.1f}% more (cap {cfg.max_portfolio_exposure_pct}%)"
+            )
 
         selected = []
         match_count = {}
@@ -1906,7 +2117,8 @@ class UnifiedBettingEngine:
             m = str(row.get("match") or "")
             match_count[m] = match_count.get(m, 0) + 1
             match_selections.setdefault(m, set()).add(
-                (str(row.get("market") or ""), (str(row.get("selection") or "").split() or [""])[0]))
+                (str(row.get("market") or ""), (str(row.get("selection") or "").split() or [""])[0])
+            )
             # its stake: only for a match among the candidates (any other
             # pending row is in existing_exposure_pct already)
             if cfg.bankroll > 0 and m in current_matches:
@@ -1952,9 +2164,7 @@ class UnifiedBettingEngine:
             if bet.market == "1X2" and "DRAW" in bet.selection.upper():
                 if any(mk == "DNB" for mk, _ in existing):
                     return False
-            if bet.market == "DNB" and any(
-                mk == "1X2" and "DRAW" in sel.upper() for mk, sel in existing
-            ):
+            if bet.market == "DNB" and any(mk == "1X2" and "DRAW" in sel.upper() for mk, sel in existing):
                 return False
             return True
 
@@ -1993,8 +2203,7 @@ class UnifiedBettingEngine:
 
             # Market concentration cap
             mtype = self._market_group(bet.market)
-            current_count = sum(1 for s in selected
-                                if self._market_group(s.market) == mtype)
+            current_count = sum(1 for s in selected if self._market_group(s.market) == mtype)
             if current_count >= max_per_market:
                 continue
 
@@ -2050,10 +2259,14 @@ class UnifiedBettingEngine:
         Over 2.5 on the same match."""
         standing = standing_tickets(all_bets)
         if standing:
-            log.info("  %d ticket(s) on the journal stand whatever this run selects and keep their match's slot: %s",
-                     len(standing), "; ".join(
-                         f"{r.get('match')} {r.get('selection')} ({r.get('pipeline_status') or 'placed by hand'})"
-                         for r in standing[:4]))
+            log.info(
+                "  %d ticket(s) on the journal stand whatever this run selects and keep their match's slot: %s",
+                len(standing),
+                "; ".join(
+                    f"{r.get('match')} {r.get('selection')} ({r.get('pipeline_status') or 'placed by hand'})"
+                    for r in standing[:4]
+                ),
+            )
         real = self.optimize_portfolio([b for b in all_bets if not b.paper], held=standing)
         paper = self.optimize_portfolio([b for b in all_bets if b.paper])
         return real, paper
@@ -2121,8 +2334,11 @@ class UnifiedBettingEngine:
         paper = [b for b in selected if b.paper]
         selected = [b for b in selected if not b.paper]
         if paper:
-            log.warning("  %d selection(s) on PAPER, not staked: %s", len(paper),
-                        "; ".join(f"{b.match} {b.selection} ({b.paper_reason})" for b in paper[:3]))
+            log.warning(
+                "  %d selection(s) on PAPER, not staked: %s",
+                len(paper),
+                "; ".join(f"{b.match} {b.selection} ({b.paper_reason})" for b in paper[:3]),
+            )
         return BetSlip(
             bets=selected,
             total_stake=round(sum(b.stake_amount for b in selected), 2),
@@ -2147,6 +2363,7 @@ class UnifiedBettingEngine:
         # Use real-time bankroll instead of static initial
         try:
             from scripts.betting.bankroll_loader import get_effective_bankroll
+
             live_bankroll = get_effective_bankroll()
             if live_bankroll > 0:
                 cfg.bankroll = live_bankroll
@@ -2156,8 +2373,12 @@ class UnifiedBettingEngine:
 
         log.info("=" * 70)
         log.info("UNIFIED BETTING ENGINE v1.0 -- Consolidated Professional-Grade")
-        log.info("Bankroll: %.0f | Kelly: %.0f%% | Min Edge: %.0f%%",
-                 cfg.bankroll, cfg.kelly_fraction * 100, cfg.min_edge_pct)
+        log.info(
+            "Bankroll: %.0f | Kelly: %.0f%% | Min Edge: %.0f%%",
+            cfg.bankroll,
+            cfg.kelly_fraction * 100,
+            cfg.min_edge_pct,
+        )
         log.info("=" * 70)
         # Read at the head of every run, slate or no slate: the pages show
         # this run's verdict (risk_state.json), and the log says the stake
@@ -2174,13 +2395,9 @@ class UnifiedBettingEngine:
         # -- Filter out past matches (prevent betting on already-played games) --
         today_str = now_local().strftime("%Y-%m-%d")
         pre_filter = len(predictions)
-        predictions = [
-            p for p in predictions
-            if p.get("date", "9999-99-99")[:10] >= today_str
-        ]
+        predictions = [p for p in predictions if p.get("date", "9999-99-99")[:10] >= today_str]
         if pre_filter > len(predictions):
-            log.warning("  Filtered out %d past matches (date < %s)",
-                        pre_filter - len(predictions), today_str)
+            log.warning("  Filtered out %d past matches (date < %s)", pre_filter - len(predictions), today_str)
 
         # Auxiliary prediction files carry BOTH leagues — gate them to the
         # matches that passed the per-league gate above AND to this run's
@@ -2189,20 +2406,21 @@ class UnifiedBettingEngine:
         _leagues = {p.get("league") for p in predictions if p.get("league")}
         _league = next(iter(_leagues)) if len(_leagues) == 1 else None
         if len(_leagues) > 1:
-            log.warning("  Gated predictions name %d leagues (%s): row-level league "
-                        "check disabled for this run", len(_leagues), sorted(_leagues))
+            log.warning(
+                "  Gated predictions name %d leagues (%s): row-level league check disabled for this run",
+                len(_leagues),
+                sorted(_leagues),
+            )
         goal_preds = _gate_aux_predictions(goal_preds, _allowed, "goal", league=_league)
 
         log.info("  Predictions:    %d matches", len(predictions))
         log.info("  Odds (40+ bk):  %d matches", len(odds_full))
         log.info("  Goal preds:     %d matches", len(goal_preds))
-        log.info("  Extra odds:     %d matches (BTTS, DC, alt totals, DNB)",
-                 len(extra_odds))
+        log.info("  Extra odds:     %d matches (BTTS, DC, alt totals, DNB)", len(extra_odds))
 
         if not predictions or not odds_full:
             log.error("Missing critical data. Run prediction pipeline first.")
-            empty_slip = BetSlip(generated_at=now_utc().isoformat(),
-                                 bankroll=cfg.bankroll)
+            empty_slip = BetSlip(generated_at=now_utc().isoformat(), bankroll=cfg.bankroll)
             return empty_slip, []
 
         # -- Merge alternate totals from extra_odds into odds_full --
@@ -2244,9 +2462,7 @@ class UnifiedBettingEngine:
                         "best_over": best_over,
                         "best_under": best_under,
                         "bookmakers_count": bk_count,
-                        "all_bookmakers": [
-                            {"bookmaker": "Alt totals book", "over": best_over, "under": best_under}
-                        ],
+                        "all_bookmakers": [{"bookmaker": "Alt totals book", "over": best_over, "under": best_under}],
                         # The real per-book prices, for the entry-side CLV tag only.
                         # Nothing that prices a bet reads this key — putting them in
                         # all_bookmakers would make get_pinnacle_odds find Pinnacle
@@ -2281,9 +2497,12 @@ class UnifiedBettingEngine:
         if _1x2_home_on or _1x2_away_on or _1x2_draw_on:
             bets_1x2 = self.scan_1x2_market(predictions, odds_full)
             enabled_parts = []
-            if _1x2_home_on: enabled_parts.append("Home")
-            if _1x2_away_on: enabled_parts.append("Away")
-            if _1x2_draw_on: enabled_parts.append("Draw")
+            if _1x2_home_on:
+                enabled_parts.append("Home")
+            if _1x2_away_on:
+                enabled_parts.append("Away")
+            if _1x2_draw_on:
+                enabled_parts.append("Draw")
             log.info("  1X2:      %d value bets (%s enabled)", len(bets_1x2), "+".join(enabled_parts))
             all_bets.extend(bets_1x2)
         else:
@@ -2295,20 +2514,19 @@ class UnifiedBettingEngine:
             bets_ou = self.scan_ou_market(goal_preds, odds_full, pred_by_match)
             n_over = sum(1 for b in bets_ou if "Over" in b.selection)
             n_under = sum(1 for b in bets_ou if "Under" in b.selection)
-            log.info("  O/U Over: %d value bets (min_edge=%.0f%%)%s",
-                     n_over,
-                     mr.get("O/U_Over", {}).get("min_edge_pct", cfg.min_edge_pct),
-                     "" if ou_over_on else " DISABLED")
-            log.info("  O/U Undr: %d value bets%s",
-                     n_under,
-                     "" if ou_under_on else " DISABLED")
+            log.info(
+                "  O/U Over: %d value bets (min_edge=%.0f%%)%s",
+                n_over,
+                mr.get("O/U_Over", {}).get("min_edge_pct", cfg.min_edge_pct),
+                "" if ou_over_on else " DISABLED",
+            )
+            log.info("  O/U Undr: %d value bets%s", n_under, "" if ou_under_on else " DISABLED")
             all_bets.extend(bets_ou)
         else:
             log.info("  O/U:      DISABLED (both Over and Under)")
 
         if mr.get("DC", {}).get("enabled", False):
-            bets_dc = self.scan_dc_market(predictions, odds_full,
-                                          extra_odds=extra_odds)
+            bets_dc = self.scan_dc_market(predictions, odds_full, extra_odds=extra_odds)
             log.info("  DC:       %d value bets", len(bets_dc))
             all_bets.extend(bets_dc)
         else:
@@ -2332,15 +2550,21 @@ class UnifiedBettingEngine:
         # had scored it, and the journal's handicap rows are a market string
         # with no rule: a market with no rule is off.
 
-        log.info("\n  TOTAL: %d value bets across %d market types",
-                 len(all_bets), len(set(b.market for b in all_bets)) if all_bets else 0)
+        log.info(
+            "\n  TOTAL: %d value bets across %d market types",
+            len(all_bets),
+            len(set(b.market for b in all_bets)) if all_bets else 0,
+        )
         if self.no_model_lines:
             _nm_matches = sorted({m for m, _ in self.no_model_lines})
             log.warning(
                 "  O/U NOT PRICED on %d match(es), %d line(s): no promoted O/U model behind the "
                 "probability (Poisson-only total). First: %s. Train with "
                 "`python -m scripts.models.train_over_under --lines 1.5 2.5`, then run the daily pipeline.",
-                len(_nm_matches), len(self.no_model_lines), ", ".join(_nm_matches[:3]))
+                len(_nm_matches),
+                len(self.no_model_lines),
+                ", ".join(_nm_matches[:3]),
+            )
 
         # No market-movement rule stands between the edge and the slip. Until
         # 2026-12-07 a bet with a side (1X2, double chance, draw no bet: all
@@ -2354,16 +2578,22 @@ class UnifiedBettingEngine:
         self._log_near_misses()
 
         # the priced event's kickoff, for the paper journal's own-match window
-        self.kickoffs = {m: str(row.get("commence_time") or "") for m, row in odds_full.items()
-                         if isinstance(row, dict)}
+        self.kickoffs = {
+            m: str(row.get("commence_time") or "") for m, row in odds_full.items() if isinstance(row, dict)
+        }
         self.stamp_prices(all_bets, odds_full)
 
         # -- Portfolio optimization --
         log.info("\nOptimizing portfolio...")
         selected_real, selected_paper = self.select_books(all_bets)
         selected = selected_real + selected_paper
-        log.info("  Selected: %d bets from %d candidates (%d real, %d paper)",
-                 len(selected), len(all_bets), len(selected_real), len(selected_paper))
+        log.info(
+            "  Selected: %d bets from %d candidates (%d real, %d paper)",
+            len(selected),
+            len(all_bets),
+            len(selected_real),
+            len(selected_paper),
+        )
         self.selected = selected
 
         # The risk gates' cut, on every candidate (the slip's totals, the
@@ -2397,15 +2627,16 @@ def track_record_line() -> str:
     roi = metrics.get("roi") or {}
     if not record.get("settled_n"):
         return ""
-    line = (f"TRACK RECORD: {record.get('won', 0)}W/{record.get('lost', 0)}L of "
-            f"{record['settled_n']} settled | ROI: {roi.get('all_time_pct', 0.0):+.1f}% | "
-            f"P/L: {roi.get('all_time_profit', 0.0):+.2f}")
+    line = (
+        f"TRACK RECORD: {record.get('won', 0)}W/{record.get('lost', 0)}L of "
+        f"{record['settled_n']} settled | ROI: {roi.get('all_time_pct', 0.0):+.1f}% | "
+        f"P/L: {roi.get('all_time_profit', 0.0):+.2f}"
+    )
     pending = (metrics.get("bankroll") or {}).get("pending_n", 0)
     return f"{line} | {pending} pending" if pending else line
 
 
-def print_bet_slip(engine: UnifiedBettingEngine, slip: BetSlip,
-                   all_value_bets: List[ValueBet]):
+def print_bet_slip(engine: UnifiedBettingEngine, slip: BetSlip, all_value_bets: List[ValueBet]):
     """Print beautiful, actionable bet slip to console."""
     print("\n" + "=" * 95)
     print("  UNIFIED BETTING ENGINE v1.0 -- Consolidated Professional-Grade")
@@ -2438,28 +2669,28 @@ def print_bet_slip(engine: UnifiedBettingEngine, slip: BetSlip,
         day_ev = sum(b.expected_profit for b in bets_on_day)
 
         print(f"\n  {'=' * 93}")
-        print(f"  |  {date}  --  {len(bets_on_day)} bet(s), "
-              f"{day_stake:.0f} staked, {day_ev:+.0f} expected")
+        print(f"  |  {date}  --  {len(bets_on_day)} bet(s), {day_stake:.0f} staked, {day_ev:+.0f} expected")
         print(f"  {'=' * 93}")
 
         for bet in sorted(bets_on_day, key=lambda b: b.ev_per_unit, reverse=True):
             num += 1
             potential = bet.stake_amount * (bet.best_odds - 1)
 
-            tier_icon = {"ELITE": "[E]", "STRONG": "[S]", "STANDARD": "[.]"}.get(
-                bet.confidence_tier, "[.]")
+            tier_icon = {"ELITE": "[E]", "STRONG": "[S]", "STANDARD": "[.]"}.get(bet.confidence_tier, "[.]")
 
             print(f"\n  {tier_icon} BET #{num}: {bet.match}")
             print(f"     {bet.market} -> {bet.selection}")
             print(f"     {'=' * 63}")
-            print(f"     Model: {bet.model_prob:.1%}  vs  Market: {bet.sharp_implied_prob:.1%}"
-                  f"  ->  Edge: {bet.raw_edge:+.1%}")
-            print(f"     Odds:  {bet.best_odds:.2f} @ {bet.best_bookmaker}"
-                  f"  (Pinnacle: {bet.pinnacle_odds:.2f}, {bet.odds_count} books)")
-            print(f"     Stake: {bet.stake_amount:.2f} ({bet.stake_pct:.1f}%)"
-                  f"  |  Kelly: {bet.kelly_adj:.2%}")
-            print(f"     EV: {bet.ev_per_unit:+.2%}/unit  |  "
-                  f"Win: +{potential:.0f}  |  Lose: -{bet.stake_amount:.0f}")
+            print(
+                f"     Model: {bet.model_prob:.1%}  vs  Market: {bet.sharp_implied_prob:.1%}"
+                f"  ->  Edge: {bet.raw_edge:+.1%}"
+            )
+            print(
+                f"     Odds:  {bet.best_odds:.2f} @ {bet.best_bookmaker}"
+                f"  (Pinnacle: {bet.pinnacle_odds:.2f}, {bet.odds_count} books)"
+            )
+            print(f"     Stake: {bet.stake_amount:.2f} ({bet.stake_pct:.1f}%)  |  Kelly: {bet.kelly_adj:.2%}")
+            print(f"     EV: {bet.ev_per_unit:+.2%}/unit  |  Win: +{potential:.0f}  |  Lose: -{bet.stake_amount:.0f}")
 
     # Portfolio Summary
     n = len(slip.bets)
@@ -2468,8 +2699,7 @@ def print_bet_slip(engine: UnifiedBettingEngine, slip: BetSlip,
     print(f"  {'=' * 91}")
     print(f"  Bets: {n} across {slip.n_matches} matches")
     print(f"  Stake: {slip.total_stake:.0f} ({slip.exposure_pct:.1f}% of bankroll)")
-    print(f"  Expected P/L: {slip.total_ev:+.0f} "
-          f"(ROI: {slip.total_ev / max(slip.total_stake, 1) * 100:+.1f}%)")
+    print(f"  Expected P/L: {slip.total_ev:+.0f} (ROI: {slip.total_ev / max(slip.total_stake, 1) * 100:+.1f}%)")
 
     max_loss = slip.total_stake
     best_case = sum(b.stake_amount * (b.best_odds - 1) for b in slip.bets)
@@ -2513,9 +2743,9 @@ def print_monte_carlo(mc: Dict):
 # =============================================================================
 # 7. JSON OUTPUT / SAVE
 # =============================================================================
-def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
-                  dry_run: bool = False,
-                  near_misses: List[Dict] = None) -> Path | None:
+def save_bet_slip(
+    slip: BetSlip, all_value: List[ValueBet], dry_run: bool = False, near_misses: List[Dict] = None
+) -> Path | None:
     """Save bet slip to JSON for tracking."""
     output = {
         "generated_at": slip.generated_at,
@@ -2524,8 +2754,7 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
             "total_bets": len(slip.bets),
             "total_stake": slip.total_stake,
             "expected_profit": slip.total_ev,
-            "expected_roi_pct": round(
-                slip.total_ev / max(slip.total_stake, 1) * 100, 2),
+            "expected_roi_pct": round(slip.total_ev / max(slip.total_stake, 1) * 100, 2),
             "exposure_pct": slip.exposure_pct,
             "matches_covered": slip.n_matches,
         },
@@ -2539,18 +2768,19 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
     }
 
     if dry_run:
-        log.info("DRY RUN: would save bet slip to %s",
-                 UPCOMING / "unified_bet_slip.json")
+        log.info("DRY RUN: would save bet slip to %s", UPCOMING / "unified_bet_slip.json")
         # Pick engine: refresh the per-match line (VALUE / LEAN / NO EDGE) from
         # the candidates file; nothing is journaled on the morning path.
         try:
             from scripts.betting.picks import build_picks
+
             build_picks("serie_a", journal=False)
         except Exception as e:
             log.warning("Pick engine (dry) failed: %s", e)
         return None
 
     from config.settings import atomic_write_json
+
     path = UPCOMING / "unified_bet_slip.json"
     atomic_write_json(path, output)
     log.info("Saved bet slip to %s", path)
@@ -2561,10 +2791,12 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
     # from the pipeline runner until the same night).
     kickoffs: Dict[str, str] = {}
     try:
-        kickoffs = {m: str(row.get("commence_time") or "")
-                    for m, row in load_odds_full().items() if isinstance(row, dict)}
-        outcome = journal_real_bets(slip.bets, placed_at=slip.generated_at, kickoffs=kickoffs,
-                                    held=[b for b in all_value if b.paper])
+        kickoffs = {
+            m: str(row.get("commence_time") or "") for m, row in load_odds_full().items() if isinstance(row, dict)
+        }
+        outcome = journal_real_bets(
+            slip.bets, placed_at=slip.generated_at, kickoffs=kickoffs, held=[b for b in all_value if b.paper]
+        )
         blocked = outcome["blocked"]
         offered = outcome["recorded"] + outcome["theirs"] + len(blocked)
         if blocked:
@@ -2575,22 +2807,34 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
             # nobody reads at 20:15. Push it.
             try:
                 from scripts.pipeline.notify import notify_journal_rejected
+
                 notify_journal_rejected(blocked, offered)
             except Exception as notify_err:
                 log.error("Journal-rejection alert could not be sent: %s", notify_err)
-        log.info("Journal: recorded %d of %d bet(s) due now (%d already placed by somebody else, "
-                 "%d selected for a later kickoff, %d withdrawn)",
-                 outcome["recorded"], offered, outcome["theirs"], outcome["waiting"], outcome["withdrawn"])
+        log.info(
+            "Journal: recorded %d of %d bet(s) due now (%d already placed by somebody else, "
+            "%d selected for a later kickoff, %d withdrawn)",
+            outcome["recorded"],
+            offered,
+            outcome["theirs"],
+            outcome["waiting"],
+            outcome["withdrawn"],
+        )
     except Exception as e:
         # The slip is on file and the journal is not: the bets of this run are
         # on no record. This was a debug line.
-        log.error("Journal: the write FAILED, %d selected bet(s) are on no record: %s: %s",
-                  len(slip.bets), type(e).__name__, e, exc_info=True)
+        log.error(
+            "Journal: the write FAILED, %d selected bet(s) are on no record: %s: %s",
+            len(slip.bets),
+            type(e).__name__,
+            e,
+            exc_info=True,
+        )
         if slip.bets:
             try:
                 from scripts.pipeline.notify import notify_journal_rejected
-                notify_journal_rejected(
-                    [f"the journal write failed: {type(e).__name__}: {e}"], len(slip.bets))
+
+                notify_journal_rejected([f"the journal write failed: {type(e).__name__}: {e}"], len(slip.bets))
             except Exception as notify_err:
                 log.error("Journal-failure alert could not be sent: %s", notify_err)
 
@@ -2618,6 +2862,7 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
     # timing as the real bets (scripts/betting/picks.py).
     try:
         from scripts.betting.picks import build_picks
+
         build_picks("serie_a", journal=True)
     except Exception as e:
         log.warning("Pick engine failed: %s", e)
@@ -2629,6 +2874,7 @@ def save_bet_slip(slip: BetSlip, all_value: List[ValueBet],
 # BACKWARD-COMPATIBLE WRAPPERS
 # (for callers that used advanced_betting_engine / betting_engine)
 # =============================================================================
+
 
 def generate_unified_report(bankroll: float = None) -> Dict:
     """Backward-compatible wrapper matching advanced_betting_engine.generate_unified_report().
@@ -2642,25 +2888,24 @@ def generate_unified_report(bankroll: float = None) -> Dict:
     engine = UnifiedBettingEngine(cfg)
     slip, all_bets = engine.run()
     bets_data = []
-    for b in (slip.bets if slip else []):
-        bets_data.append({
-            "match": b.match,
-            "date": b.date,
-            "market": b.market,
-            "selection": b.selection,
-            "model_prob": b.model_prob,
-            "best_odds": b.best_odds,
-            "best_bookmaker": b.best_bookmaker,
-            "edge_pct": b.edge_pct,
-            "ev_per_unit": b.ev_per_unit,
-            "stake_amount": b.stake_amount,
-            "confidence": b.confidence_tier,
-        })
+    for b in slip.bets if slip else []:
+        bets_data.append(
+            {
+                "match": b.match,
+                "date": b.date,
+                "market": b.market,
+                "selection": b.selection,
+                "model_prob": b.model_prob,
+                "best_odds": b.best_odds,
+                "best_bookmaker": b.best_bookmaker,
+                "edge_pct": b.edge_pct,
+                "ev_per_unit": b.ev_per_unit,
+                "stake_amount": b.stake_amount,
+                "confidence": b.confidence_tier,
+            }
+        )
     total_stake = sum(b.get("stake_amount", 0) for b in bets_data)
-    total_potential = sum(
-        b.get("stake_amount", 0) * (b.get("best_odds", 1) - 1)
-        for b in bets_data
-    )
+    total_potential = sum(b.get("stake_amount", 0) * (b.get("best_odds", 1) - 1) for b in bets_data)
     return {
         "summary": {
             "total_bets": len(bets_data),
@@ -2708,37 +2953,52 @@ Examples:
   python scripts/betting_unified.py --track-record     # The journal's settled record
   python scripts/betting_unified.py --json             # JSON output only
   python scripts/betting_unified.py --dry-run          # No file writes
-        """)
+        """,
+    )
 
-    parser.add_argument("--bankroll", type=float, default=0,
-                        help="Bankroll amount (default: 0 = auto-load from journal)")
+    parser.add_argument(
+        "--bankroll", type=float, default=0, help="Bankroll amount (default: 0 = auto-load from journal)"
+    )
     # No default of its own on any of these: a flag that is not given leaves the
     # scheduled run's configuration (BettingConfig, config/settings.py) as it
     # is. Until 2026-12-06 each carried one (edge 2.0-12.0 against the engine's
     # 3.0-7.0, "Kelly fraction (default: 0.10)" beside a default of 0.15), so a
     # hand run priced and journaled under other settings than the T-30 run.
-    parser.add_argument("--min-edge", type=float, default=None,
-                        help="Minimum edge %% for a market with no band of its own (default: the engine's)")
-    parser.add_argument("--max-edge", type=float, default=None,
-                        help="Maximum edge %% for a market with no band of its own (default: the engine's)")
-    parser.add_argument("--kelly", type=float, default=None,
-                        help=f"Kelly fraction (default: config/settings.py, {KELLY_FRACTION})")
-    parser.add_argument("--max-stake", type=float, default=None,
-                        help=f"Max stake %% of bankroll (default: config/settings.py, {MAX_STAKE_PCT})")
-    parser.add_argument("--staking", choices=["kelly", "proportional"], default=None,
-                        help="Staking mode: kelly (edge-scaled) or proportional (flat %%) (default: the engine's)")
-    parser.add_argument("--prop-pct", type=float, default=None,
-                        help="Proportional stake %% of bankroll (default: the engine's)")
-    parser.add_argument("--max-bets", type=int, default=None,
-                        help="Max total bets (default: the engine's)")
-    parser.add_argument("--json", action="store_true",
-                        help="Output JSON only (no pretty print)")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="No file writes")
-    parser.add_argument("--track-record", action="store_true",
-                        help="Show the journal's settled record")
-    parser.add_argument("--no-monte-carlo", action="store_true",
-                        help="Skip Monte Carlo simulation")
+    parser.add_argument(
+        "--min-edge",
+        type=float,
+        default=None,
+        help="Minimum edge %% for a market with no band of its own (default: the engine's)",
+    )
+    parser.add_argument(
+        "--max-edge",
+        type=float,
+        default=None,
+        help="Maximum edge %% for a market with no band of its own (default: the engine's)",
+    )
+    parser.add_argument(
+        "--kelly", type=float, default=None, help=f"Kelly fraction (default: config/settings.py, {KELLY_FRACTION})"
+    )
+    parser.add_argument(
+        "--max-stake",
+        type=float,
+        default=None,
+        help=f"Max stake %% of bankroll (default: config/settings.py, {MAX_STAKE_PCT})",
+    )
+    parser.add_argument(
+        "--staking",
+        choices=["kelly", "proportional"],
+        default=None,
+        help="Staking mode: kelly (edge-scaled) or proportional (flat %%) (default: the engine's)",
+    )
+    parser.add_argument(
+        "--prop-pct", type=float, default=None, help="Proportional stake %% of bankroll (default: the engine's)"
+    )
+    parser.add_argument("--max-bets", type=int, default=None, help="Max total bets (default: the engine's)")
+    parser.add_argument("--json", action="store_true", help="Output JSON only (no pretty print)")
+    parser.add_argument("--dry-run", action="store_true", help="No file writes")
+    parser.add_argument("--track-record", action="store_true", help="Show the journal's settled record")
+    parser.add_argument("--no-monte-carlo", action="store_true", help="Skip Monte Carlo simulation")
 
     args = parser.parse_args()
 
@@ -2751,10 +3011,15 @@ Examples:
     cfg = BettingConfig.from_config(
         bankroll_override=args.bankroll if args.bankroll > 0 else None,
     )
-    for flag, field_name in (("kelly", "kelly_fraction"), ("staking", "staking_mode"),
-                             ("prop_pct", "proportional_stake_pct"), ("min_edge", "min_edge_pct"),
-                             ("max_edge", "max_edge_pct"), ("max_stake", "max_stake_pct"),
-                             ("max_bets", "max_total_bets")):
+    for flag, field_name in (
+        ("kelly", "kelly_fraction"),
+        ("staking", "staking_mode"),
+        ("prop_pct", "proportional_stake_pct"),
+        ("min_edge", "min_edge_pct"),
+        ("max_edge", "max_edge_pct"),
+        ("max_stake", "max_stake_pct"),
+        ("max_bets", "max_total_bets"),
+    ):
         given = getattr(args, flag)
         if given is not None:
             setattr(cfg, field_name, given)
@@ -2770,8 +3035,7 @@ Examples:
         if not cfg.dry_run:
             save_bet_slip(slip, all_bets, near_misses=engine.top_near_misses(40))
         if args.json:
-            print(json.dumps({"bets": [], "message": "No value bets found"},
-                             indent=2))
+            print(json.dumps({"bets": [], "message": "No value bets found"}, indent=2))
         else:
             print("\nNo value bets found. Market is efficient today.")
         return 0
@@ -2806,12 +3070,13 @@ Examples:
         # Value bets NOT selected (for reference)
         rejected = [b for b in all_bets if not b.is_selected]
         if rejected:
-            print(f"\n  {len(rejected)} additional value bets found but not selected "
-                  f"(portfolio limits):")
+            print(f"\n  {len(rejected)} additional value bets found but not selected (portfolio limits):")
             for b in rejected[:5]:
-                print(f"     - {b.match} | {b.market} {b.selection} | "
-                      f"edge={b.edge_pct:.1f}% | EV={b.ev_per_unit:+.4f} | "
-                      f"odds={b.best_odds:.2f}")
+                print(
+                    f"     - {b.match} | {b.market} {b.selection} | "
+                    f"edge={b.edge_pct:.1f}% | EV={b.ev_per_unit:+.4f} | "
+                    f"odds={b.best_odds:.2f}"
+                )
             if len(rejected) > 5:
                 print(f"     ... and {len(rejected) - 5} more")
 

@@ -2160,14 +2160,14 @@ def test_opponent_xi_tool_is_registered_and_dispatches(monkeypatch):
                         "module": "3-4-3", "bench": ["C"]}
 
 
-def test_reply_keyboard_has_formazioni_and_all_buttons_mapped():
+def test_the_opponent_lineup_flow_has_its_button():
+    """Sending the opponent's screenshot starts from a button under the typing
+    field (the keyboard itself is tested in test_telegram_commands.py)."""
     import scripts.pipeline.telegram_bot as tb
 
-    kb = tb._reply_keyboard()
-    labels = [b["text"] for row in kb["keyboard"] for b in row]
+    labels = [b["text"] for row in tb._reply_keyboard()["keyboard"] for b in row]
     assert "📸 Formazioni" in labels
-    for lb in labels:
-        assert tb._REPLY_BUTTON_MAP[lb].startswith("/")
+    assert tb._command_of_button("📸 Formazioni") == "/formazioni"
 
 
 # ── Monte Carlo H2H ──────────────────────────────────────────────────────

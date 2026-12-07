@@ -22,13 +22,20 @@ if str(PROJECT_ROOT) not in sys.path:
 # a test, which pytest's per-test variable also does but only while a test runs.
 os.environ.setdefault("NOTIFY_DISABLED", "1")
 
-# No test may see this machine's credentials. Every reader of `.env` lets a name that
+# This is a test run, said in a way every child of it inherits, whatever the child was
+# started with or without (config.settings.TEST_RUN_ENV: spelled out here, because no
+# project module may be imported before the credentials below are blanked).
+os.environ["SERIEA_TEST_RUN"] = "1"
+
+# No test may see this machine's credentials. Every loader of `.env` lets a name that
 # is already in the environment win (config.settings._load_dotenv_once, python-dotenv's
-# load_dotenv, and the three functions that open the file themselves), so a name set to
-# "" here, before any project module is imported, is "" for the whole run and in every
-# child a test starts. Found 2026-12-07, the day the keys came back: with ODDS_API_KEY
-# in `.env`, two scheduler tests asked the Odds API for its event list (refused by the
-# network guard below: a red suite), after passing for months on a machine with no key.
+# load_dotenv), so a name set to "" here, before any project module is imported, is ""
+# for the whole run and in every child a test starts. The one reader that opens the
+# file at call time for an empty name (config.settings.env_value: notify, the bot, the
+# live loop) never opens it in a test process or in a child of one (the line above).
+# Found 2026-12-07, the day the keys came back: with ODDS_API_KEY in `.env`, two
+# scheduler tests asked the Odds API for its event list (refused by the network guard
+# below: a red suite), after passing for months on a machine with no key.
 # A test that needs a key sets one (monkeypatch.setenv, or the module's constant).
 _CREDENTIAL_NAME = re.compile(r"(_KEY|_TOKEN|_SECRET|_PASSWORD|_CHAT_ID)$")
 
@@ -815,4 +822,4 @@ def _service_code_state_isolated(tmp_path, monkeypatch):
     # nor is git asked about the repository the tests run in: its answer is
     # whatever somebody has not committed today
     monkeypatch.setattr(_svc, "uncommitted", lambda files, root=None: [])
-    yield real    # a test of the two checks themselves asks for this fixture
+    yield real  # a test of the two checks themselves asks for this fixture

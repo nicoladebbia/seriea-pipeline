@@ -78,6 +78,8 @@ _FAMILY = (
     (re.compile(r"\d{4}-\d{2}-\d{2}"), "{date}"),
     (re.compile(r"(?<![\dT])\d{8}(?!\d)"), "{yyyymmdd}"),
     (re.compile(r"(?<=I1_)\d{4}"), "{yyzz}"),
+    # the Odds API response cache: the name ends on a hash of the league, the markets and the regions
+    (re.compile(r"(?<=_)[0-9a-f]{12}(?=\.json$)"), "{key}"),
 )
 
 # Audited first in their folder: the table a later one with the same columns
@@ -196,6 +198,7 @@ DESCRIPTIONS: dict[str, str] = {
     "lineup_history/predictions_{yyyymmdd}.json": "The day's last predicted elevens, kept so what was said before a match stays on file.",
     # --- upcoming: what the runs leave for the pages and the engine
     "upcoming/odds.json": "The 1X2 prices per match in the old flat shape (`odds_full.json` is the file with `source` and `priced_at`).",
+    "upcoming/odds_extra_markets.json": "The per-event markets the Odds API sells one match at a time (alternate totals, where the 1.5 line lives; both teams to score, double chance, draw no bet), with `fetched_at` and a per-match `captured` stamp. Written only by a run with a key (`odds_fetcher`); the pick engine's price book and the O/U 1.5 scan read it.",
     "upcoming/odds_totals.json": "The totals lines per match in the old flat shape.",
     "upcoming/odds_bookmakers.json": "Per-book 1X2 prices, the input of the bookmaker comparison.",
     "upcoming/odds_movement.json": "Each 1X2 price at its first capture and now (`scripts/data/odds_tracker.py`): prices, no label.",
@@ -237,13 +240,17 @@ DESCRIPTIONS: dict[str, str] = {
     "monitoring/ingest_chain_status.json": "The old fallback ingest chain's last status (FotMob / ESPN stand-ins); not written since the rebuild.",
     "monitoring/sofascore_cooldown.json": "The Sofascore client's parked-until stamp (API tier). Only the unused second-league path can ask.",
     "monitoring/sofascore_cooldown_www.json": "The same for the www tier.",
-    "monitoring/tg_ai_usage.json": "The Telegram bot's AI-call counter.",
+    "monitoring/tg_ai_usage.json": "The Telegram bot's model usage today: questions asked and USD spent (`_ai_day`; limits TG_AI_DAILY_CALLS and TG_AI_DAILY_USD).",
     "monitoring/chat_usage.json": "The web chat's spend, one row a day (requests, tokens, estimated USD); `web.advisor.chat_budget` reads today's row against CHAT_DAILY_USD.",
     "monitoring/service_code/live-loop.json": "Whether the live loop runs the code on disk.",
     "monitoring/service_code/telegram-bot.json": "Whether the Telegram bot runs the code on disk.",
     "cache/espn_results.json": "The results fetcher's cache of ESPN's scoreboard.",
     "cache/odds/fd_fixtures.json": "football-data.co.uk's free fixtures file as last downloaded, with its `Last-Modified`.",
+    "cache/odds_h2h+totals_{key}.json": "The Odds API's last answer for the bulk markets (1X2, totals), kept `CACHE_DURATION_MINUTES` so a second run inside the hour spends no credit (`odds_fetcher._get_cache_path`; one file per league and market list).",
+    "cache/odds_lean_state.json": "What the lean odds profile has already spent on today: the day of the one bulk call and the captures taken per kickoff slot (`odds_fetcher.LEAN_STATE_FILE`).",
     ".pipeline_recovery_dedup.json": "The monitor's memory of recoveries already announced.",
+    ".telegram_conversation.json": "The Telegram chat's last twenty entries (questions, tool calls and results, answers), kept so a restart does not lose the thread; /clear empties it.",
+    ".telegram_keyboard.json": "Which keyboard layout the Telegram chat was last sent: the keyboard goes out once per layout, and again on /start or /help.",
     # --- fantacalcio
     "fantacalcio/my_team.json": "The owner's fantacalcio squad.",
     "fantacalcio/league_rosters.json": "Every squad of the fantacalcio league (`import_rosters.py`).",

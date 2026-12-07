@@ -461,7 +461,8 @@ def test_no_parlay_generator_scans_the_slate(tmp_path, monkeypatch, ledger_in_tm
     from scripts.pipeline import telegram_bot as tb
 
     assert "parlays" not in tb.ALL_COMMAND_NAMES
-    assert "/parlays" not in tb._REPLY_BUTTON_MAP.values()
+    assert tb._command_of_button("🎰 Parlays") is None
+    assert "parlays" not in [c for row in tb._KEYBOARD_ROWS for c in row]
     assert not hasattr(tb, "_handle_parlays")
     assert "/parlays" not in tb._handle_start() and "/parlays" not in tb._TELEGRAM_SYSTEM_ADDON
 

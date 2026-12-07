@@ -525,6 +525,7 @@ def bot(tmp_path, monkeypatch):
     import scripts.pipeline.telegram_bot as bot_module
 
     monkeypatch.setattr(bot_module, "_RESTART_OFFSET_FILE", tmp_path / "restart_offset.json")
+    monkeypatch.setattr(bot_module, "_KEYBOARD_STATE_FILE", tmp_path / "keyboard.json")
     monkeypatch.setattr(bot_module, "_code_checked_at", 0.0)
     monkeypatch.setattr(bot_module, "_said_behind", "")
     monkeypatch.setattr(svc, "ending", lambda name, behind, now=None: svc.END)

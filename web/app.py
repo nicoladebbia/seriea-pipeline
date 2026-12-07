@@ -979,9 +979,9 @@ def _ou_signal(
 
     entry = slip_selected or candidate or slip_near
     if entry:
-        status = "selected" if slip_selected else "candidate" if candidate else "near_miss"
-        if status == "near_miss" and isinstance(entry.get("edge_pct"), int | float) and entry["edge_pct"] <= 0:
-            status = "no_edge"
+        from scripts.betting.betting_unified import rejection_kind
+
+        status = "selected" if slip_selected else "candidate" if candidate else rejection_kind(entry)
         bet = {
             "status": status,
             "selection": entry.get("selection", ""),

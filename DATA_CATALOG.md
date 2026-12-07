@@ -777,7 +777,7 @@ that module.
 
 <!-- audit:begin (python -m scripts.diagnostics.data_catalog_audit rewrites everything down to audit:end) -->
 
-*Taken 2026-12-07 10:29 from the files on disk: 259 files in 153 entries. Generated: change the data or `DESCRIPTIONS` in `scripts/diagnostics/data_catalog_audit.py` and run it again; an edit here is lost at the next run.*
+*Taken 2026-12-07 12:02 from the files on disk: 263 files in 157 entries. Generated: change the data or `DESCRIPTIONS` in `scripts/diagnostics/data_catalog_audit.py` and run it again; an edit here is lost at the next run.*
 
 *Filled % = not null and not an empty string. Distinct counts the filled values. A family of dated or per-season files is one entry, audited on its newest member. "Named in code by" is a text search for the file's name: where to look first, not a proof of who writes it. A name several files share is narrowed to the modules that also name the file's own folder.*
 
@@ -787,7 +787,7 @@ that module.
 
 **The match table.** One row per Serie A match since 2005-06 (results from football-data.co.uk's spine, stats from ESPN 2010-11 on, xG from our shot model). Every row is `source="espn"`; `result` says who won. An unplayed fixture is not in it.
 
-- **Size:** 505.0 KB · **Written:** 2026-12-07 10:25
+- **Size:** 505.0 KB · **Written:** 2026-12-07 11:57
 - **Named in code by:** `cli.py`, `config/settings.py`, `features/base.py`, `features/build.py`, `features/formation_analysis.py`, `features/shot_level_xg.py`, `scraper/historical.py`, `scraper/transfermarkt.py` (+20 more) (1 other file has this name: of the 32 modules that name it, those that also name `parsed`)
 - **Rows:** 8,118 · **Columns:** 76
 - **`match_date`:** 2005-08-27 → 2026-12-06
@@ -876,7 +876,7 @@ that module.
 
 Which club-season has a calendar on file: a club-season not in it gets blank cup columns, never 0.
 
-- **Size:** 15.7 KB · **Written:** 2026-12-07 10:25
+- **Size:** 15.7 KB · **Written:** 2026-12-07 11:57
 - **Named in code by:** `features/european_congestion.py`, `scripts/data/build_espn_record.py`, `scripts/pipeline/health_check.py`
 - **Top level:** a dict of 1 keys
 
@@ -1122,7 +1122,7 @@ The ESPN record's own match rows as parsed from the raw archive, before they are
 
 The player directory of the record: one row per ESPN athlete id (name, position, date of birth, height, nationality where ESPN holds them).
 
-- **Size:** 251.4 KB · **Written:** 2026-12-07 10:25
+- **Size:** 251.4 KB · **Written:** 2026-12-07 11:57
 - **Named in code by:** `config/settings.py`, `features/espn_features.py`, `scripts/data/build_espn_record.py`, `scripts/data/build_player_metadata.py`, `scripts/fantacalcio/backtest.py`, `scripts/fantacalcio/build_auction_board.py`, `scripts/fantacalcio/build_auction_page.py`, `scripts/prediction/lineup_predictor.py` (+1 more)
 - **Rows:** 4,349 · **Columns:** 25
 
@@ -1253,7 +1253,7 @@ One row per shot with its coordinates (2012-13 on) and our shot model's xG (`dat
 The season calendar as ESPN lists it (old path), one file per season: every fixture with its kickoff, status and `roundInfo.round`. The prediction run and the fixture rows list their fixtures from the current one.
 
 - **Family:** 17 files, `fixtures_2010_2011.json` → `fixtures_2026_2027.json` (2.0 MB in all); audited: `fixtures_2026_2027.json`
-- **Size:** 111.9 KB · **Written:** 2026-12-07 10:25
+- **Size:** 111.9 KB · **Written:** 2026-12-07 11:57
 - **Named in code by:** `features/build.py`, `scripts/data/build_espn_record.py`, `scripts/data/live_monitor.py`, `scripts/data/matchday_updater.py`, `scripts/data/scrape_sofascore.py`, `scripts/fantacalcio/xi_advisor.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/run_full_pipeline.py` (+4 more)
 - **Top level:** a list of 380
 - **A record's fields:** `id`, `homeTeam`, `awayTeam`, `startTimestamp`, `status`, `homeScore`, `awayScore`, `roundInfo`, `venue`, `source`
@@ -2551,7 +2551,7 @@ Per-player bio from the record's player directory (see the notes above the audit
 
 Per-player xG per 90 from the record, written by the line-up xG leg (`features/player_xg_model.py`).
 
-- **Size:** 1.7 MB · **Written:** 2026-12-07 08:00
+- **Size:** 1.7 MB · **Written:** 2026-12-07 11:59
 - **Named in code by:** `features/player_xg_model.py`, `scraper/lineup_fetcher.py`, `web/app.py`
 - **Top level:** a map of 5,316 records (e.g. `'Samir Handanovic\|Udinese'`, `'Juan\|Roma'`, `'Philippe Mexes\|Roma'`)
 - **A record's fields:** `player_name`, `team`, `position`, `matches_played`, `total_minutes`, `total_xg`, `total_xa`, `xg_per_90`, `xa_per_90`, `xg_xa_per_90`, `recent_form_xg`, `recent_form_xa`
@@ -2603,41 +2603,41 @@ The morning / evening run's candidates (no journal write).
 
 Per-match comparison of the books (the sharp books' de-vigged 1X2 beside the recreational books', and their largest gap): display.
 
-- **Size:** 7.0 KB · **Written:** 2026-12-07 08:00
+- **Size:** 17.0 KB · **Written:** 2026-12-07 12:00
 - **Named in code by:** `features/bookmaker_analysis.py`, `scripts/data/odds_tracker.py`, `scripts/pipeline/run_full_pipeline.py`, `scripts/prediction/ensemble_prediction_engine.py`, `scripts/prediction/generate_epl_supplementary.py`, `scripts/utils/data_validator.py`, `web/advisor.py`, `web/app.py`
 - **Top level:** a dict of 3 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'analyzed_at'` | str | `'2026-12-07T13:00:06.939732+00:00'` |
-| `'matches'` | dict[9] | records with `match`, `bookmakers_total`, `sharp_consensus`, `soft_consensus`, `market_consensus`, `divergence`, `has_sharp_data`, `sharp_count`, `soft_count`, `mid_count`, `unknown_count`, `divergence_detail`, `league` |
+| `'analyzed_at'` | str | `'2026-12-07T17:00:07.159141+00:00'` |
+| `'matches'` | dict[22] | records with `match`, `bookmakers_total`, `sharp_consensus`, `soft_consensus`, `market_consensus`, `divergence`, `has_sharp_data`, `sharp_count`, `soft_count`, `mid_count`, `unknown_count`, `divergence_detail`, `league` |
 | `'summary'` | dict[2] | keys `'total_matches'`, `'with_sharp_data'` |
 
 ### `data/upcoming/confirmed_lineups.json`
 
 Team sheets fetched before kickoff, each with `confirmed_at`.
 
-- **Size:** 6.9 KB · **Written:** 2026-12-06 14:10
+- **Size:** 1.9 KB · **Written:** 2026-12-07 11:59
 - **Named in code by:** `scraper/espn_lineups.py`, `scraper/footballdata_lineups.py`, `scraper/lineup_fetcher.py`, `scripts/analysis/player_history.py`, `scripts/betting/player_predictions.py`, `scripts/fantacalcio/lineup_check.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/scheduler.py` (+3 more)
 - **Top level:** a dict of 3 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'fetched_at'` | str | `'2026-12-06T19:10:09.847235+00:00'` |
+| `'fetched_at'` | str | `'2026-12-07T16:59:07.960915+00:00'` |
 | `'sources'` | list[1] | ['espn'] |
-| `'matches'` | dict[4] | records with `home_team`, `away_team`, `home_lineup`, `away_lineup`, `home_bench`, `away_bench`, `home_formation`, `away_formation`, `lineup_source`, `source_api`, `espn_event_id`, `league`, `confirmed_at` |
+| `'matches'` | dict[1] | keys `'Venezia vs Sassuolo'` |
 
 ### `data/upcoming/current_form.json`
 
 Each club's current form as the prediction run computed it, for the pages.
 
-- **Size:** 25.7 KB · **Written:** 2026-12-07 08:00
+- **Size:** 25.7 KB · **Written:** 2026-12-07 11:59
 - **Named in code by:** `scripts/prediction/generate_epl_supplementary.py`, `scripts/utils/data_validator.py`, `web/advisor.py`, `web/app.py`
 - **Top level:** a dict of 3 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'calculated_at'` | str | `'2026-12-07T13:00:10.787931+00:00'` |
+| `'calculated_at'` | str | `'2026-12-07T16:59:11.652210+00:00'` |
 | `'teams'` | dict[20] | records with `team`, `last_n`, `total_points`, `total_matches`, `goals_scored`, `goals_conceded`, `wins`, `draws`, `losses`, `ppg`, `gpg`, `home_points`, `home_matches`, `away_points` (+5 more) |
 | `'matchups'` | dict[12] | records with `home_team`, `away_team`, `home_form`, `away_form`, `head_to_head`, `elo_diff`, `factors` |
 
@@ -2688,17 +2688,17 @@ Head-to-head history of each upcoming pair, for the pages.
 
 What each team-sheet source answered at the last fetch (ESPN, football-data.org, API-Football).
 
-- **Size:** 409 B · **Written:** 2026-12-07 08:00
+- **Size:** 453 B · **Written:** 2026-12-07 11:59
 - **Named in code by:** `scraper/lineup_fetcher.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/scheduler.py`
 - **Top level:** a dict of 5 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'checked_at'` | str | `'2026-12-07T13:00:05.358356+00:00'` |
-| `'n_matches'` | int | `9` |
-| `'confirmed'` | list[0] | empty |
+| `'checked_at'` | str | `'2026-12-07T16:59:07.959923+00:00'` |
+| `'n_matches'` | int | `22` |
+| `'confirmed'` | list[1] | ['Venezia vs Sassuolo'] |
 | `'sources'` | dict[3] | records with `n` |
-| `'reason'` | str | `'ESPN: XI non ancora pubblicata · football-data.org: FOOTBALLDATA_KEY…` |
+| `'reason'` | null | `None` |
 
 ### `data/upcoming/lineup_predictions.json`
 
@@ -2738,107 +2738,124 @@ Fixtures typed in by hand; empty in normal running.
 
 The 1X2 prices per match in the old flat shape (`odds_full.json` is the file with `source` and `priced_at`).
 
-- **Size:** 746 B · **Written:** 2026-12-04 20:21
+- **Size:** 1.8 KB · **Written:** 2026-12-07 11:58
 - **Named in code by:** `scripts/betting/betting_unified.py`, `scripts/betting/clv_capture.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/run_full_pipeline.py`, `scripts/prediction/ensemble_prediction_engine.py`
-- **Top level:** a map of 9 records (e.g. `'Monza vs Como'`, `'Frosinone vs Inter'`, `'Napoli vs Lecce'`)
+- **Top level:** a map of 22 records (e.g. `'Venezia vs Sassuolo'`, `'Fiorentina vs Cagliari'`, `'Udinese vs Frosinone'`)
 - **A record's fields:** `home`, `draw`, `away`
 
 ### `data/upcoming/odds_bookmakers.json`
 
 Per-book 1X2 prices, the input of the bookmaker comparison.
 
-- **Size:** 12.8 KB · **Written:** 2026-12-04 20:21
+- **Size:** 83.5 KB · **Written:** 2026-12-07 11:58
 - **Named in code by:** `features/bookmaker_analysis.py`, `scripts/data/odds_tracker.py`, `scripts/pipeline/run_full_pipeline.py`, `web/app.py`
 - **Top level:** a dict of 2 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'fetched_at'` | str | `'2026-12-05T01:21:16.938626+00:00'` |
-| `'matches'` | dict[9] | records with `h2h`, `totals_2.5` |
+| `'fetched_at'` | str | `'2026-12-07T16:58:53.806926+00:00'` |
+| `'matches'` | dict[22] | records with `h2h`, `totals_2.5` |
+
+### `data/upcoming/odds_extra_markets.json`
+
+The per-event markets the Odds API sells one match at a time (alternate totals, where the 1.5 line lives; both teams to score, double chance, draw no bet), with `fetched_at` and a per-match `captured` stamp. Written only by a run with a key (`odds_fetcher`); the pick engine's price book and the O/U 1.5 scan read it.
+
+- **Size:** 8.5 KB · **Written:** 2026-12-07 11:58
+- **Named in code by:** `scripts/betting/betting_unified.py`, `scripts/betting/clv_capture.py`, `scripts/betting/picks.py`, `scripts/data/odds_tracker.py`
+- **Top level:** a dict of 6 keys
+
+| Key | Holds | Detail |
+|---|---|---|
+| `'fetched_at'` | str | `'2026-12-07T16:58:59.937367+00:00'` |
+| `'source'` | str | `'the-odds-api.com (per-event endpoint)'` |
+| `'markets'` | list[1] | ['alternate_totals'] |
+| `'match_count'` | int | `1` |
+| `'matches'` | dict[1] | keys `'Venezia vs Sassuolo'` |
+| `'captured'` | dict[1] | keys `'Venezia vs Sassuolo'` |
 
 ### `data/upcoming/odds_full.json`
 
 The prices on file (1X2, totals) with `source` and `priced_at` per row.
 
-- **Size:** 20.3 KB · **Written:** 2026-12-04 20:21
+- **Size:** 112.7 KB · **Written:** 2026-12-07 11:58
 - **Named in code by:** `scraper/footballdata_lineups.py`, `scraper/lineup_fetcher.py`, `scripts/betting/betting_unified.py`, `scripts/betting/clv_capture.py`, `scripts/betting/picks.py`, `scripts/data/live_monitor.py`, `scripts/data/odds_tracker.py`, `scripts/fantacalcio/xi_advisor.py` (+9 more)
 - **Top level:** a dict of 6 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'fetched_at'` | str | `'2026-12-05T01:21:16.935516+00:00'` |
-| `'priced_at'` | str | `'2026-12-04T14:39:27+00:00'` |
-| `'source'` | str | `'football-data.co.uk'` |
+| `'fetched_at'` | str | `'2026-12-07T16:58:53.801440+00:00'` |
+| `'priced_at'` | str | `'2026-12-07T16:58:53.797967+00:00'` |
+| `'source'` | str | `'the-odds-api.com'` |
 | `'league'` | str | `'serie_a'` |
 | `'markets'` | list[3] | ['h2h', 'totals', 'spreads'] |
-| `'matches'` | dict[9] | records with `home_team`, `away_team`, `commence_time`, `h2h`, `totals`, `spreads`, `match_window`, `source`, `priced_at` |
+| `'matches'` | dict[22] | records with `home_team`, `away_team`, `commence_time`, `h2h`, `totals`, `spreads`, `match_window`, `source`, `priced_at` |
 
 ### `data/upcoming/odds_movement.json`
 
 Each 1X2 price at its first capture and now (`scripts/data/odds_tracker.py`): prices, no label.
 
-- **Size:** 889 B · **Written:** 2026-12-07 08:00
+- **Size:** 8.2 KB · **Written:** 2026-12-07 12:00
 - **Named in code by:** `scripts/betting/betting_unified.py`, `scripts/data/odds_tracker.py`, `scripts/pipeline/run_full_pipeline.py`, `scripts/utils/data_validator.py`, `web/advisor.py`, `web/app.py`
 - **Top level:** a dict of 3 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'analyzed_at'` | str | `'2026-12-07T08:00:06.948544-05:00'` |
-| `'matches'` | dict[2] | keys `'Venezia vs Sassuolo'`, `'Fiorentina vs Cagliari'` |
+| `'analyzed_at'` | str | `'2026-12-07T12:00:07.173375-05:00'` |
+| `'matches'` | dict[22] | records with `match`, `current_home`, `current_draw`, `current_away`, `opening_home`, `opening_draw`, `opening_away`, `home_movement`, `draw_movement`, `away_movement`, `snapshots_count`, `hours_tracked` |
 | `'summary'` | dict[1] | keys `'total_matches'` |
 
 ### `data/upcoming/odds_totals.json`
 
 The totals lines per match in the old flat shape.
 
-- **Size:** 6.0 KB · **Written:** 2026-12-04 20:21
+- **Size:** 41.4 KB · **Written:** 2026-12-07 11:58
 - **Named in code by:** `scripts/betting/betting_unified.py`, `scripts/pipeline/run_full_pipeline.py`
-- **Top level:** a map of 9 records (e.g. `'Monza vs Como'`, `'Frosinone vs Inter'`, `'Napoli vs Lecce'`)
+- **Top level:** a map of 22 records (e.g. `'Venezia vs Sassuolo'`, `'Fiorentina vs Cagliari'`, `'Udinese vs Frosinone'`)
 - **A record's fields:** `home_team`, `away_team`, `totals`
 
 ### `data/upcoming/picks.json`
 
 The pick engine's line per match (VALUE copied from the slip, LEAN, NO EDGE).
 
-- **Size:** 12.2 KB · **Written:** 2026-12-06 14:10
-- **Named in code by:** `scripts/betting/picks.py`, `scripts/pipeline/notify.py`, `scripts/pipeline/telegram_bot.py`, `web/app.py`, `web/templates/prediction_detail.html`
+- **Size:** 28.5 KB · **Written:** 2026-12-07 11:59
+- **Named in code by:** `scripts/betting/picks.py`, `scripts/pipeline/notify.py`, `scripts/pipeline/telegram_bot.py`, `web/advisor.py`, `web/app.py`, `web/templates/prediction_detail.html`
 - **Top level:** a dict of 7 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'generated_at'` | str | `'2026-12-06T19:10:15.414666+00:00'` |
+| `'generated_at'` | str | `'2026-12-07T16:59:13.576640+00:00'` |
 | `'league'` | str | `'serie_a'` |
 | `'band'` | list[2] | [3.0, 7.0] |
 | `'overconfidence_cap'` | float | `12.0` |
 | `'counts'` | dict[3] | keys `'VALUE'`, `'LEAN'`, `'NO_EDGE'` |
-| `'n_journaled'` | int | `1` |
-| `'picks'` | list[13] | records with `match`, `n_rows`, `n_priced`, `n_positive`, `n_overconfident`, `n_longshot_edges`, `alternatives`, `exotic`, `n_exotic_positive`, `label`, `pick`, `reason`, `lineup_state`, `date` (+7 more) |
+| `'n_journaled'` | int | `3` |
+| `'picks'` | list[12] | records with `match`, `n_rows`, `n_priced`, `n_positive`, `n_overconfident`, `n_longshot_edges`, `alternatives`, `exotic`, `n_exotic_positive`, `label`, `pick`, `reason`, `lineup_state`, `date` (+7 more) |
 
 ### `data/upcoming/predictions.json`
 
 **The served 1X2 and xG**, one row per fixture; the engine is its one writer. Header: what stands behind each 1X2, fixtures with no row.
 
-- **Size:** 51.0 KB · **Written:** 2026-12-07 08:00
+- **Size:** 54.3 KB · **Written:** 2026-12-07 11:59
 - **Named in code by:** `config/leagues.py`, `scripts/analysis/feedback_analyzer.py`, `scripts/betting/betting_unified.py`, `scripts/betting/extended_markets.py`, `scripts/betting/picks.py`, `scripts/betting/player_predictions.py`, `scripts/fantacalcio/xi_advisor.py`, `scripts/models/__init__.py` (+19 more)
 - **Top level:** a dict of 9 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'generated_at'` | str | `'2026-12-07T13:00:12.401845+00:00'` |
+| `'generated_at'` | str | `'2026-12-07T16:59:13.511330+00:00'` |
 | `'league'` | str | `'serie_a'` |
 | `'model_version'` | str | `'v5.0-gated-model'` |
 | `'one_x_two_sources'` | dict[1] | keys `'model'` |
 | `'methods_available'` | list[4] | ['xg', 'ml', 'player_xg', 'market'] |
 | `'weights'` | dict[3] | keys `'ml'`, `'xg'`, `'player_xg'` |
 | `'no_row'` | list[0] | empty |
-| `'predictions'` | list[12] | records with `match`, `home_team`, `away_team`, `predicted_outcome`, `probabilities`, `betting_probabilities`, `confidence`, `methods_used`, `weights_applied`, `one_x_two_source`, `lineup_source`, `ml_reasons`, `ml_drift`, `component_predictions` (+17 more) |
+| `'predictions'` | list[12] | records with `match`, `home_team`, `away_team`, `predicted_outcome`, `probabilities`, `betting_probabilities`, `confidence`, `methods_used`, `weights_applied`, `one_x_two_source`, `lineup_source`, `ml_reasons`, `ml_drift`, `component_predictions` (+19 more) |
 | `'summary'` | dict[3] | keys `'total_matches'`, `'high_confidence'`, `'medium_confidence'` |
 
 ### `data/upcoming/predictions_archive.json`
 
 The forecast each match was served with at kickoff: what the grader reads.
 
-- **Size:** 34.8 KB · **Written:** 2026-12-07 08:00
+- **Size:** 36.2 KB · **Written:** 2026-12-07 11:59
 - **Named in code by:** `scripts/analysis/feedback_analyzer.py`, `scripts/betting/inplay.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/run_full_pipeline.py`, `web/app.py`
 - **Top level:** a map of 19 records (e.g. `'Inter vs Torino_2026-12-13'`, `'Juventus vs Monza_2026-12-14'`, `'Milan vs Parma_2026-12-06'`)
 - **A record's fields:** `match`, `home_team`, `away_team`, `commence_time`, `predicted_outcome`, `confidence_level`, `confidence`, `home_xg`, `away_xg`, `probabilities`, `betting_probabilities`, `one_x_two_source`, `component_predictions`, `methods_used`, `weights_applied`, `home_factors`, `away_factors`, `neutral_factors`, `n_factors`, `lineup_source`, `date`, `made_at`, `archived_at`, `first_archived_at`
@@ -2847,26 +2864,26 @@ The forecast each match was served with at kickoff: what the grader reads.
 
 The latest results fetch (settlement reads it).
 
-- **Size:** 2.1 KB · **Written:** 2026-12-07 10:25
+- **Size:** 2.1 KB · **Written:** 2026-12-07 11:57
 - **Named in code by:** `ml/ensemble.py`, `scripts/analysis/feedback_analyzer.py`, `scripts/data/matchday_updater.py`, `scripts/data/results_fetcher.py`, `scripts/models/validate_league_deployment.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/run_full_pipeline.py`, `scripts/pipeline/scheduler.py` (+2 more)
 - **Top level:** a dict of 2 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'fetched_at'` | str | `'2026-12-07T15:25:03.829286+00:00'` |
+| `'fetched_at'` | str | `'2026-12-07T16:57:15.150567+00:00'` |
 | `'results'` | dict[6] | records with `match`, `home_team`, `away_team`, `home_score`, `away_score`, `result`, `total_goals`, `btts`, `commence_time`, `day`, `completed` |
 
 ### `data/upcoming/standings.json`
 
 The league table computed from the match record.
 
-- **Size:** 11.1 KB · **Written:** 2026-12-07 10:25
+- **Size:** 11.1 KB · **Written:** 2026-12-07 11:57
 - **Named in code by:** `scripts/data/matchday_updater.py`, `scripts/fantacalcio/tracker.py`, `scripts/pipeline/run_full_pipeline.py`, `scripts/prediction/standings_generator.py`, `scripts/utils/data_validator.py`, `web/advisor.py`, `web/app.py`
 - **Top level:** a dict of 4 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'generated_at'` | str | `'2026-12-07T15:25:08.741464+00:00'` |
+| `'generated_at'` | str | `'2026-12-07T16:57:20.648652+00:00'` |
 | `'season'` | str | `'2026-2027'` |
 | `'team_count'` | int | `20` |
 | `'standings'` | dict[20] | records with `position`, `team`, `played`, `wins`, `draws`, `losses`, `gf`, `ga`, `gd`, `points`, `form_last5`, `home`, `away` |
@@ -2875,32 +2892,32 @@ The league table computed from the match record.
 
 The engine's slip at the last T-30 run: selected bets, near misses, what was filtered and why.
 
-- **Size:** 1.6 KB · **Written:** 2026-12-06 14:10
+- **Size:** 4.7 KB · **Written:** 2026-12-07 11:59
 - **Named in code by:** `scripts/betting/betting_unified.py`, `scripts/betting/picks.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/notify.py`, `scripts/pipeline/run_full_pipeline.py`, `scripts/pipeline/scheduler.py`, `scripts/prediction/ensemble_prediction_engine.py`, `scripts/prediction/predict_league.py` (+3 more)
 - **Top level:** a dict of 8 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'generated_at'` | str | `'2026-12-06T19:10:15.399730+00:00'` |
+| `'generated_at'` | str | `'2026-12-07T16:59:13.555309+00:00'` |
 | `'bankroll'` | float | `1019.19` |
 | `'summary'` | dict[6] | keys `'total_bets'`, `'total_stake'`, `'expected_profit'`, `'expected_roi_pct'`, `'exposure_pct'`, `'matches_covered'` |
 | `'selected_bets'` | list[0] | empty |
 | `'paper_bets'` | list[0] | empty |
 | `'all_value_bets_found'` | int | `0` |
 | `'rejected_bets'` | list[0] | empty |
-| `'near_misses'` | list[3] | records with `match`, `date`, `market`, `selection`, `model_prob`, `sharp_prob`, `effective_model_prob`, `edge_pct`, `min_edge`, `max_edge`, `gap_pp`, `best_odds`, `pinnacle_odds`, `reason` |
+| `'near_misses'` | list[11] | records with `match`, `date`, `market`, `selection`, `model_prob`, `sharp_prob`, `effective_model_prob`, `edge_pct`, `min_edge`, `max_edge`, `gap_pp`, `best_odds`, `pinnacle_odds`, `reason` |
 
 ### `data/upcoming/weather.json`
 
 The forecast per fixture as the prediction run fetched it.
 
-- **Size:** 2.2 KB · **Written:** 2026-12-07 08:00
+- **Size:** 2.2 KB · **Written:** 2026-12-07 11:59
 - **Named in code by:** `scripts/pipeline/run_full_pipeline.py`, `scripts/prediction/generate_epl_supplementary.py`, `scripts/prediction/weather_integration.py`, `scripts/utils/data_validator.py`, `web/advisor.py`, `web/app.py`
 - **Top level:** a dict of 2 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'fetched_at'` | str | `'2026-12-07T13:00:11.785008+00:00'` |
+| `'fetched_at'` | str | `'2026-12-07T16:59:12.899228+00:00'` |
 | `'matches'` | dict[6] | records with `temperature`, `precipitation`, `wind_speed`, `weather_code`, `city`, `source`, `conditions`, `labels` |
 
 ## Audit: `data/predictions/`
@@ -2909,7 +2926,7 @@ The forecast per fixture as the prediction run fetched it.
 
 Every leg's own number per match, graded: the record a leg must earn a share on.
 
-- **Size:** 28.6 KB · **Written:** 2026-12-07 10:28
+- **Size:** 28.6 KB · **Written:** 2026-12-07 11:58
 - **Named in code by:** `scripts/prediction/component_ledger.py`
 - **Top level:** a dict of 3 keys
 
@@ -2917,7 +2934,7 @@ Every leg's own number per match, graded: the record a leg must earn a share on.
 |---|---|---|
 | `'matches'` | dict[19] | records with `date`, `home`, `away`, `kickoff_ts`, `snapshot_at`, `frozen_at`, `components`, `weights_applied`, `ensemble`, `ml_reasons`, `ml_drift`, `settled_at`, `outcome`, `grades` (+3 more) |
 | `'alarm_state'` | dict[0] | keys  |
-| `'updated_at'` | str | `'2026-12-07T15:28:24.230285+00:00'` |
+| `'updated_at'` | str | `'2026-12-07T16:58:44.334888+00:00'` |
 
 ## Audit: `data/betting/`
 
@@ -2925,7 +2942,7 @@ Every leg's own number per match, graded: the record a leg must earn a share on.
 
 Snapshot of the balance, rebuilt from the journal (`ledger.rebuild_caches`).
 
-- **Size:** 244 B · **Written:** 2026-12-07 10:25
+- **Size:** 244 B · **Written:** 2026-12-07 11:57
 - **Named in code by:** `scripts/betting/auto_settle.py`, `scripts/betting/bankroll_loader.py`, `scripts/betting/bet_journal.py`, `scripts/betting/ledger.py`, `scripts/data/results_fetcher.py`, `scripts/pipeline/monitor.py`, `scripts/pipeline/run_full_pipeline.py`, `scripts/pipeline/scheduler.py` (+1 more)
 - **Top level:** a dict of 8 keys
 
@@ -2938,7 +2955,7 @@ Snapshot of the balance, rebuilt from the journal (`ledger.rebuild_caches`).
 | `'lowest_balance'` | float | `946.08` |
 | `'pending_bets'` | int | `0` |
 | `'pending_stakes'` | int | `0` |
-| `'updated_at'` | str | `'2026-12-07T15:25:03.832369+00:00'` |
+| `'updated_at'` | str | `'2026-12-07T16:57:15.154683+00:00'` |
 
 ### `data/betting/bet_journal.json`
 
@@ -2957,13 +2974,13 @@ Snapshot of the balance, rebuilt from the journal (`ledger.rebuild_caches`).
 
 Calibration-drift alerts `auto_settle` writes and the health check reads.
 
-- **Size:** 287 B · **Written:** 2026-12-07 10:25
+- **Size:** 287 B · **Written:** 2026-12-07 11:57
 - **Named in code by:** `scripts/betting/auto_settle.py`, `scripts/pipeline/health_check.py`
 - **Top level:** a dict of 4 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'checked_at'` | str | `'2026-12-07T15:25:03.847681+00:00'` |
+| `'checked_at'` | str | `'2026-12-07T16:57:15.175152+00:00'` |
 | `'alerts'` | list[1] | records with `level`, `metric`, `message` |
 | `'has_critical'` | bool | `False` |
 | `'has_warning'` | bool | `False` |
@@ -2972,7 +2989,7 @@ Calibration-drift alerts `auto_settle` writes and the health check reads.
 
 Snapshot of the settled bets, rebuilt from the journal. No reader opens it; kept as a courtesy copy.
 
-- **Size:** 97.8 KB · **Written:** 2026-12-07 10:25
+- **Size:** 97.8 KB · **Written:** 2026-12-07 11:57
 - **Named in code by:** `ml/feature_selection.py`, `scripts/betting/auto_settle.py`, `scripts/betting/bet_journal.py`, `scripts/betting/betting_unified.py`, `scripts/betting/ledger.py`, `scripts/data/results_fetcher.py`, `scripts/pipeline/monitor.py`, `scripts/pipeline/notify.py` (+6 more)
 - **Top level:** a list of 191
 - **A record's fields:** `id`, `match`, `date`, `market`, `selection`, `odds`, `stake`, `status`, `profit`, `result`, `settled_at`, `match_kickoff_at`, `confidence`, `value_pct`, `league`, `closing_odds`, `clv_pct`, `closing_source`
@@ -3023,20 +3040,20 @@ The engine's paper bets (a market on paper, a price nobody can take, real stakes
 
 The pick engine's paper record, per market: what the promotion gate scores.
 
-- **Size:** 188.8 KB · **Written:** 2026-12-06 16:48
+- **Size:** 193.1 KB · **Written:** 2026-12-07 11:59
 - **Named in code by:** `scripts/betting/picks.py`, `scripts/pipeline/health_check.py`
 - **Top level:** a dict of 2 keys
 
 | Key | Holds | Detail |
 |---|---|---|
 | `'metadata'` | dict[4] | keys `'created_at'`, `'version'`, `'updated_at'`, `'total_bets'` |
-| `'bets'` | dict[138] | records with `bet_id`, `match`, `date`, `league`, `market`, `selection`, `model_prob`, `sharp_implied_prob`, `edge_pct`, `odds`, `bookmaker`, `avg_odds`, `pinnacle_odds`, `stake` (+16 more) |
+| `'bets'` | dict[141] | records with `bet_id`, `match`, `date`, `league`, `market`, `selection`, `model_prob`, `sharp_implied_prob`, `edge_pct`, `odds`, `bookmaker`, `avg_odds`, `pinnacle_odds`, `stake` (+16 more) |
 
 ### `data/betting/risk_state.json`
 
 The risk gates' last verdict (drawdown, losing run, floor, stopped families).
 
-- **Size:** 2.0 KB · **Written:** 2026-12-07 10:27
+- **Size:** 2.0 KB · **Written:** 2026-12-07 11:59
 - **Named in code by:** `scripts/betting/betting_unified.py`, `scripts/betting/risk_controls.py`, `web/app.py`
 - **Top level:** a dict of 8 keys
 
@@ -3048,7 +3065,7 @@ The risk gates' last verdict (drawdown, losing run, floor, stopped families).
 | `'stress_multiplier'` | float | `0.5` |
 | `'reason'` | str | `'Drawdown 18.7% approaching limit 25.0%. Stakes reduced by 50%.'` |
 | `'checks'` | dict[4] | records with `current_pnl`, `peak_pnl`, `max_drawdown`, `max_drawdown_pct`, `current_drawdown_pct`, `status`, `message` |
-| `'timestamp'` | str | `'2026-12-07T15:27:40.620062+00:00'` |
+| `'timestamp'` | str | `'2026-12-07T16:59:13.549829+00:00'` |
 | `'n_settled'` | int | `191` |
 
 ## Audit: `data/models/`
@@ -3169,13 +3186,13 @@ Base rates of rare events (own goal, red card, penalty, VAR) and the measured-de
 
 The in-play paper engine's verdict against the in-play market.
 
-- **Size:** 4.4 KB · **Written:** 2026-12-07 10:25
+- **Size:** 4.4 KB · **Written:** 2026-12-07 11:57
 - **Named in code by:** `scripts/betting/inplay.py`, `web/app.py` (4 other files have this name: of the 9 modules that name it, those that also name `inplay`)
 - **Top level:** a dict of 22 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'generated_at'` | str | `'2026-12-07T15:25:03.840856+00:00'` |
+| `'generated_at'` | str | `'2026-12-07T16:57:15.166016+00:00'` |
 | `'files'` | int | `2` |
 | `'matches'` | int | `0` |
 | `'matches_without_baseline'` | int | `0` |
@@ -3607,7 +3624,7 @@ Which day's wrap-up card was last sent.
 
 Which pre-kickoff stages ran for which match (the 15-minute monitor's memory).
 
-- **Size:** 5.9 KB · **Written:** 2026-12-07 10:28
+- **Size:** 6.2 KB · **Written:** 2026-12-07 11:58
 - **Named in code by:** `scripts/pipeline/scheduler.py`, `web/app.py`
 - **Top level:** a dict of 3 keys
 
@@ -3615,7 +3632,7 @@ Which pre-kickoff stages ran for which match (the 15-minute monitor's memory).
 |---|---|---|
 | `'processed'` | dict[9] | records with `date`, `stages` |
 | `'missed_alerts'` | dict[1] | keys `'Monza vs Como'` |
-| `'last_check'` | str | `'2026-12-07T15:28:24.049105+00:00'` |
+| `'last_check'` | str | `'2026-12-07T16:58:44.141326+00:00'` |
 
 ### `data/pipeline/proof_of_edge_state.json`
 
@@ -3646,14 +3663,14 @@ The newest settlement the risk announcement has seen, and the verdict it announc
 
 Which T-30 tickets were sent.
 
-- **Size:** 156 B · **Written:** 2026-12-06 14:10
+- **Size:** 86 B · **Written:** 2026-12-07 11:59
 - **Named in code by:** `scripts/betting/ledger.py`, `scripts/pipeline/run_full_pipeline.py`, `scripts/pipeline/telegram_bot.py`
 - **Top level:** a dict of 3 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'date'` | str | `'2026-12-06'` |
-| `'matches'` | list[4] | ['Genoa vs Torino', 'Juventus vs Udinese', 'Lazio vs Atalanta', 'Mila… |
+| `'date'` | str | `'2026-12-07'` |
+| `'matches'` | list[1] | ['Venezia vs Sassuolo'] |
 | `'bets'` | dict[0] | keys  |
 
 ## Audit: `data/monitoring/`
@@ -3690,7 +3707,7 @@ Whether each predictor was fed its trainer's row on the served fixtures.
 
 The health card's dedup state: which issues were already announced.
 
-- **Size:** 703 B · **Written:** 2026-12-07 10:09
+- **Size:** 703 B · **Written:** 2026-12-07 11:39
 - **Named in code by:** `scripts/pipeline/notify.py`
 - **Top level:** a dict of 5 keys
 
@@ -3700,22 +3717,22 @@ The health card's dedup state: which issues were already announced.
 | `'odds_status'` | str | `'OK'` |
 | `'issue_keys'` | dict[1] | keys `'WARNING\|[odds_fetch] Last od…` |
 | `'recently_resolved'` | dict[1] | keys `"WARNING\|[odds_api] ODDS_API_…` |
-| `'updated'` | str | `'2026-12-07T10:09:42-05:00'` |
+| `'updated'` | str | `'2026-12-07T11:39:54-05:00'` |
 
 ### `data/monitoring/health_status.json`
 
 The last health report.
 
-- **Size:** 2.2 KB · **Written:** 2026-12-07 10:09
+- **Size:** 2.2 KB · **Written:** 2026-12-07 11:39
 - **Named in code by:** `scripts/betting/ledger.py`, `scripts/pipeline/monitor.py`, `scripts/pipeline/notify.py`, `web/app.py`
 - **Top level:** a dict of 4 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'timestamp'` | str | `'2026-12-07T15:09:38.894042+00:00'` |
+| `'timestamp'` | str | `'2026-12-07T16:39:50.329471+00:00'` |
 | `'overall_status'` | str | `'WARNING'` |
 | `'checks'` | dict[13] | records with `status`, `detail`, `issues` |
-| `'issues'` | list[1] | [['WARNING', '[odds_fetch] Last odds fetch 72.5h ago (threshold: 24h)… |
+| `'issues'` | list[1] | [['WARNING', '[odds_fetch] Last odds fetch 74.0h ago (threshold: 24h)… |
 
 ### `data/monitoring/ingest_chain_status.json`
 
@@ -3748,7 +3765,7 @@ What the launchd installer last installed and retired.
 
 The live loop's heartbeat.
 
-- **Size:** 307 B · **Written:** 2026-12-07 10:29
+- **Size:** 306 B · **Written:** 2026-12-07 12:02
 - **Named in code by:** `scripts/data/live_monitor.py`, `scripts/pipeline/health_check.py`, `web/app.py`
 - **Top level:** a dict of 13 keys
 
@@ -3763,8 +3780,8 @@ The live loop's heartbeat.
 | `'has_live'` | bool | `False` |
 | `'stopped_at'` | float | `1796593558.507318` |
 | `'polls'` | int | `0` |
-| `'heartbeat'` | float | `1796657366.1896892` |
-| `'pid'` | int | `40949` |
+| `'heartbeat'` | float | `1796662934.540291` |
+| `'pid'` | int | `54887` |
 | `'live_prices'` | bool | `False` |
 | `'live_prices_note'` | str | `'no live prices on the lean Odds API profile'` |
 
@@ -3863,16 +3880,17 @@ Heartbeat of the daily off-disk backup (`scripts/utils/state_backup.py`).
 
 ### `data/monitoring/tg_ai_usage.json`
 
-The Telegram bot's AI-call counter.
+The Telegram bot's model usage today: questions asked and USD spent (`_ai_day`; limits TG_AI_DAILY_CALLS and TG_AI_DAILY_USD).
 
-- **Size:** 40 B · **Written:** 2026-09-17 23:03
+- **Size:** 58 B · **Written:** 2026-12-07 11:42
 - **Named in code by:** `scripts/pipeline/telegram_bot.py`
-- **Top level:** a dict of 2 keys
+- **Top level:** a dict of 3 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'date'` | str | `'2026-09-17'` |
-| `'calls'` | int | `4` |
+| `'date'` | str | `'2026-12-07'` |
+| `'calls'` | int | `2` |
+| `'usd'` | float | `0.07729` |
 
 ### `data/monitoring/alerts/alerts.json`
 
@@ -3887,16 +3905,16 @@ The monitor's alert log.
 
 Whether the live loop runs the code on disk.
 
-- **Size:** 323 B · **Written:** 2026-12-07 10:29
+- **Size:** 361 B · **Written:** 2026-12-07 12:01
 - **Named in code by:** nothing by this name (a name put together at run time is not found by a text search; ask before deleting)
 - **Top level:** a dict of 11 keys
 
 | Key | Holds | Detail |
 |---|---|---|
 | `'service'` | str | `'live-loop'` |
-| `'pid'` | int | `40949` |
-| `'started_at'` | float | `1796657286.0` |
-| `'checked_at'` | float | `1796657347.2` |
+| `'pid'` | int | `54887` |
+| `'started_at'` | float | `1796660304.8` |
+| `'checked_at'` | float | `1796662909.1` |
 | `'behind'` | list[0] | empty |
 | `'behind_since'` | null | `None` |
 | `'restarts_by_itself'` | bool | `True` |
@@ -3909,45 +3927,45 @@ Whether the live loop runs the code on disk.
 
 Whether the Telegram bot runs the code on disk.
 
-- **Size:** 364 B · **Written:** 2026-12-07 10:28
+- **Size:** 558 B · **Written:** 2026-12-07 12:01
 - **Named in code by:** nothing by this name (a name put together at run time is not found by a text search; ask before deleting)
 - **Top level:** a dict of 11 keys
 
 | Key | Holds | Detail |
 |---|---|---|
 | `'service'` | str | `'telegram-bot'` |
-| `'pid'` | int | `40827` |
-| `'started_at'` | float | `1796657268.1` |
-| `'checked_at'` | float | `1796657330.8` |
-| `'behind'` | list[0] | empty |
-| `'behind_since'` | null | `None` |
+| `'pid'` | int | `55260` |
+| `'started_at'` | float | `1796660384.3` |
+| `'checked_at'` | float | `1796662903.1` |
+| `'behind'` | list[2] | ['scripts/pipeline/telegram_bot.py', 'web/advisor.py'] |
+| `'behind_since'` | float | `1796661439.9` |
 | `'restarts_by_itself'` | bool | `True` |
 | `'ended'` | dict[3] | keys `'at'`, `'pid'`, `'for'` |
 | `'not_cured'` | bool | `False` |
 | `'import_error'` | null | `None` |
-| `'uncommitted'` | null | `None` |
+| `'uncommitted'` | list[2] | ['scripts/pipeline/telegram_bot.py', 'web/advisor.py'] |
 
 ### `data/monitoring/service_code/web-dashboard.json`
 
 Whether the dashboard runs the code on disk (`scripts/utils/service_code.py`).
 
-- **Size:** 407 B · **Written:** 2026-12-07 10:28
+- **Size:** 511 B · **Written:** 2026-12-07 12:02
 - **Named in code by:** nothing by this name (a name put together at run time is not found by a text search; ask before deleting)
 - **Top level:** a dict of 11 keys
 
 | Key | Holds | Detail |
 |---|---|---|
 | `'service'` | str | `'web-dashboard'` |
-| `'pid'` | int | `40822` |
-| `'started_at'` | float | `1796657265.1` |
-| `'checked_at'` | float | `1796657327.1` |
-| `'behind'` | list[0] | empty |
-| `'behind_since'` | null | `None` |
+| `'pid'` | int | `55391` |
+| `'started_at'` | float | `1796660404.9` |
+| `'checked_at'` | float | `1796662933.2` |
+| `'behind'` | list[2] | ['web/advisor.py', 'web/app.py'] |
+| `'behind_since'` | float | `1796661429.0` |
 | `'restarts_by_itself'` | bool | `True` |
 | `'ended'` | dict[3] | keys `'at'`, `'pid'`, `'for'` |
 | `'not_cured'` | bool | `False` |
 | `'import_error'` | null | `None` |
-| `'uncommitted'` | null | `None` |
+| `'uncommitted'` | list[2] | ['web/advisor.py', 'web/app.py'] |
 
 ## Audit: `data/live/`
 
@@ -4452,6 +4470,33 @@ The results fetcher's cache of ESPN's scoreboard.
 |---|---|---|
 | `'days'` | dict[2] | keys `'serie_a\|2026-12-05'`, `'serie_a\|2026-12-06'` |
 
+### `data/cache/odds_h2h+totals_b9f62f1e95c8.json`
+
+The Odds API's last answer for the bulk markets (1X2, totals), kept `CACHE_DURATION_MINUTES` so a second run inside the hour spends no credit (`odds_fetcher._get_cache_path`; one file per league and market list).
+
+- **Size:** 166.5 KB · **Written:** 2026-12-07 11:58
+- **Named in code by:** nothing by this name (a name put together at run time is not found by a text search; ask before deleting)
+- **Top level:** a dict of 3 keys
+
+| Key | Holds | Detail |
+|---|---|---|
+| `'cached_at'` | str | `'2026-12-07T16:58:53.780605+00:00'` |
+| `'market'` | str | `'h2h,totals'` |
+| `'data'` | list[22] | records with `id`, `sport_key`, `sport_title`, `commence_time`, `home_team`, `away_team`, `bookmakers` |
+
+### `data/cache/odds_lean_state.json`
+
+What the lean odds profile has already spent on today: the day of the one bulk call and the captures taken per kickoff slot (`odds_fetcher.LEAN_STATE_FILE`).
+
+- **Size:** 224 B · **Written:** 2026-12-07 11:58
+- **Named in code by:** `scripts/data/odds_fetcher.py`
+- **Top level:** a dict of 2 keys
+
+| Key | Holds | Detail |
+|---|---|---|
+| `'bulk_day'` | dict[1] | keys `'serie_a'` |
+| `'capture'` | dict[1] | keys `'serie_a'` |
+
 ### `data/cache/odds/fd_fixtures.json`
 
 football-data.co.uk's free fixtures file as last downloaded, with its `Last-Modified`.
@@ -4480,35 +4525,44 @@ The monitor's memory of recoveries already announced.
 |---|---|---|
 | `'last_attempt'` | str | `'2026-12-05T03:26:19.059868+00:00'` |
 
+### `data/.telegram_conversation.json`
+
+The Telegram chat's last twenty entries (questions, tool calls and results, answers), kept so a restart does not lose the thread; /clear empties it.
+
+- **Size:** 5.3 KB · **Written:** 2026-12-07 11:22
+- **Named in code by:** `scripts/pipeline/telegram_bot.py`
+- **Top level:** a list of 4
+- **A record's fields:** `role`, `content`
+
 ### `data/api_usage.json`
 
 The Odds API's credit ledger: real credits by day and month (from the response headers), the last calls, what is left on the plan (`scripts/data/odds_fetcher.track_api_call`). The plan's stops read it; nothing else writes it.
 
-- **Size:** 1.1 KB · **Written:** 2026-12-07 10:29
+- **Size:** 20.1 KB · **Written:** 2026-12-07 12:01
 - **Named in code by:** `scripts/data/odds_fetcher.py`, `scripts/pipeline/monitor.py`, `web/advisor.py`
 - **Top level:** a dict of 11 keys
 
 | Key | Holds | Detail |
 |---|---|---|
-| `'total_calls'` | int | `0` |
-| `'request_count'` | int | `4` |
+| `'total_calls'` | int | `3` |
+| `'request_count'` | int | `105` |
 | `'daily_calls'` | dict[1] | keys `'2026-12-07'` |
 | `'monthly_calls'` | dict[1] | keys `'2026-12'` |
 | `'undercount_events'` | int | `0` |
-| `'last_call'` | str | `'2026-12-07T15:29:07.157225+00:00'` |
-| `'remaining_credits'` | int | `500` |
-| `'history'` | list[4] | records with `timestamp`, `endpoint`, `credits_used`, `estimated`, `remaining` |
-| `'remaining_at'` | str | `'2026-12-07T15:29:07.157225+00:00'` |
-| `'api_used'` | int | `0` |
-| `'api_used_at'` | str | `'2026-12-07T15:29:07.157225+00:00'` |
+| `'last_call'` | str | `'2026-12-07T17:01:49.110537+00:00'` |
+| `'remaining_credits'` | int | `497` |
+| `'history'` | list[105] | records with `timestamp`, `endpoint`, `credits_used`, `estimated`, `remaining` |
+| `'remaining_at'` | str | `'2026-12-07T17:01:49.110537+00:00'` |
+| `'api_used'` | int | `3` |
+| `'api_used_at'` | str | `'2026-12-07T17:01:49.110537+00:00'` |
 
 ### `data/notification_history.jsonl`
 
 Every notification sent (the macOS body, not the Telegram HTML).
 
-- **Size:** 19.5 KB · **Written:** 2026-12-07 10:09
+- **Size:** 20.0 KB · **Written:** 2026-12-07 11:59
 - **Named in code by:** `scripts/pipeline/notify.py`
-- **Lines:** 65
+- **Lines:** 67
 - **The last line's fields:** `timestamp`, `title`, `message`, `level`, `category`, `channels`
 
 ### `data/notification_preferences.json`
@@ -4531,14 +4585,14 @@ The notification settings a person chose on /system (channels, categories, quiet
 
 The pipeline's running state: what was predicted and settled, last fetches, the live loop's requests.
 
-- **Size:** 7.9 KB · **Written:** 2026-12-07 08:00
+- **Size:** 7.9 KB · **Written:** 2026-12-07 11:58
 - **Named in code by:** `scraper/sofascore_client.py`, `scripts/betting/inplay.py`, `scripts/data/live_monitor.py`, `scripts/data/odds_fetcher.py`, `scripts/pipeline/health_check.py`, `scripts/pipeline/monitor.py`, `scripts/pipeline/notify.py`, `scripts/pipeline/pipeline_state.py` (+3 more)
 - **Top level:** a dict of 13 keys
 
 | Key | Holds | Detail |
 |---|---|---|
 | `'last_run'` | str | `'2026-12-07T13:00:24.558711+00:00'` |
-| `'last_odds_fetch'` | str | `'2026-12-04T14:39:27+00:00'` |
+| `'last_odds_fetch'` | str | `'2026-12-07T16:58:53.811125+00:00'` |
 | `'last_results_fetch'` | str | `'2026-12-07T12:12:21.205737+00:00'` |
 | `'last_features_rebuild'` | null | `None` |
 | `'predicted_matches'` | list[154] | ['Atalanta vs Bologna_2026-05-17', 'Atalanta vs Cagliari_2026-09-12',… |
@@ -4549,7 +4603,7 @@ The pipeline's running state: what was predicted and settled, last fetches, the 
 | `'sofascore_api_blocked_until'` | float | `1788736336.2500217` |
 | `'live_fast_interval'` | int | `3` |
 | `'inplay_pings'` | str | `'off'` |
-| `'last_odds_source'` | str | `'football-data.co.uk'` |
+| `'last_odds_source'` | str | `'the-odds-api.com'` |
 
 ## Audit: folders counted, not walked
 
@@ -4565,7 +4619,7 @@ The pipeline's running state: what was predicted and settled, last fetches, the 
 | `data/feedback/archive/` | 8 | 245.7 KB | `lessons.json` (2026-12-05) | kept copies of what a deleted or replaced writer left |
 | `data/models/universal/archive/` | 135 | 15.1 MB | `feature_quantiles.json` (2026-12-06) | the served models as they stood before each retrain (`weekly_retrain`; what `--rollback` restores), and the last files of deleted models |
 | `data/monitoring/archive/` | 30 | 2.2 MB | `cycle_20260831_060019.json` (2026-08-31) | kept copies of what a deleted or replaced writer left |
-| `data/odds_snapshots/` | 38 | 255.0 KB | `bookmakers_20261207_080006.json` (2026-12-07) | tagged odds captures (opening, T-6h, T-3h, closing), one file per capture |
+| `data/odds_snapshots/` | 44 | 442.7 KB | `extra_20261207_120007.json` (2026-12-07) | tagged odds captures (opening, T-6h, T-3h, closing), one file per capture |
 | `data/upcoming/archive/` | 11 | 865.5 KB | `market_intelligence.json` (2026-12-06) | kept copies of what a deleted or replaced writer left |
 
 ## Audit: model files
@@ -4594,7 +4648,7 @@ The pipeline's running state: what was predicted and settled, last fetches, the 
 | `data/models/universal/catboost_no_odds.cbm.bak` | 646.3 KB | 2026-12-06 12:28 |
 | `data/parsed/matches.parquet.pre-xg-follow-20261206` | 504.7 KB | 2026-12-06 18:02 |
 
-*Not audited (locks, logs, spreadsheets and the like): 1 `.html`, 1 `.last_health_alert`, 5 `.lock`, 1 `.log`, 1 `.pid`, 5 `.xlsx`.*
+*Not audited (locks, logs, spreadsheets and the like): 1 `.html`, 1 `.last_health_alert`, 6 `.lock`, 1 `.log`, 1 `.pid`, 5 `.xlsx`.*
 
 <!-- audit:end -->
 
@@ -4690,6 +4744,7 @@ three-defender shapes on total points *including* the modifier.
 | `data/monitoring/live_loop_status.json` | `scripts/data/live_monitor.py --loop` (the `com.seriea-pipeline.live-loop` launchd job) on every state change and every 15s | `web/app.py` (`/api/live`, scheduler status), `health_check.check_live_loop` | `active`, `interval`, `next_at`, `fast_interval`, `fast_at`, `has_live`, `stopped_at`, `polls`, `heartbeat` (epoch), `pid`. A heartbeat older than 180s reads as a dead loop (`alive: false`, `active` forced false). |
 | `data/monitoring/service_code/<job>.json` (`web-dashboard`, `live-loop`, `telegram-bot`) | each always-on process, about once a minute (`scripts/utils/service_code.report`) | `health_check.check_services_run_the_code_on_disk` | `pid`, `started_at` (epoch, from the process table), `checked_at`, `behind` (the process's own modules that changed on disk since it began), `behind_since`, `restarts_by_itself` (launchd runs it), `ended` (`{at, pid, for: {file: mtime}}`: what the last process to end itself ended for), `not_cured` (this process is behind those very files: it does not end again), `import_error` (`{at, for, error}`: the code on disk did not import when the service was about to end, so it stays up), `uncommitted` (the changed files git holds an uncommitted change for: the service waits for the commit). A service behind and idle ends itself and is started on the code on disk once the change is committed, so `behind` is normally empty outside a work session; WARNING when it stays behind 3h with nothing uncommitted, waits for a commit for 24h, is behind and was started by hand, carries `not_cured` or `import_error`, or `checked_at` is older than 15 min. |
 | `data/.telegram_restart_offset.json` | `scripts/pipeline/telegram_bot.py` when its loop ends cleanly (new code on disk, a stop signal) | the bot's next start, once (the file is removed when read) | `{offset, at}`: the bot's place in Telegram's update queue. Read only when under 300s old; with none, the bot skips the queue as before (a command is never run twice). |
+| `data/.telegram_keyboard.json` | `scripts/pipeline/telegram_bot._keyboard_was_sent`, after a message that carried the keyboard was taken by Telegram | `telegram_bot._keyboard_to_send`, before every answer | `{<chat id>: <the layout as sent>}`: which keyboard layout the chat holds. The keyboard goes out once per layout (sent with every answer it opened under each one); a file that is missing or cannot be read sends it again, and so do /start and /help. |
 | `data/monitoring/sofascore_cooldown.json` | `scraper/sofascore_client.py` on the first 401/403/429 from `api.sofascore.com` | every Sofascore caller through `sofascore_client.get_json`; `matchday_updater` (ingest skip) | `{tier, set_at, until_ts, minutes, reason}`; 60 min; never extended by a second denial. |
 | `data/monitoring/sofascore_cooldown_www.json` | same client, `www.sofascore.com` tier (HTML pages and the `/api/v1` proxy) | nobody since 2026-12-05 (the standings scraper and the dashboard's match-page scrape were its only writers' callers; both deleted) | same shape; the two tiers are denied independently (the API-only "challenge" shape leaves www answering). |
 | `data/betting/history.json` | `scripts/betting/ledger.rebuild_caches()` | nobody on the web since 2026-09-06 (`ledger.get_history_view()` derives the same view from `bet_journal.json`) | courtesy snapshot for humans; never a source of truth. |
