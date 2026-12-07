@@ -914,3 +914,5 @@ img {
     scroll-behavior: auto !important;
   }
 }
+
+button, a, .n-chip { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }

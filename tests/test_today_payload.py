@@ -391,3 +391,35 @@ def test_the_new_pages_know_every_status_the_endpoint_can_send():
     # the 1X2 never reaches Today: no 1X2 probability or pick is read by the page
     for word in ("home_win", "away_win", "prob_home", "prob_draw", "one_x_two"):
         assert word not in page.lower(), word
+
+
+def test_a_match_in_play_reaches_the_page_as_live_with_its_score(monkeypatch):
+    """The page keys on status 'live' / 'half_time' and reads clock.score as
+    [home, away]: the match clock's own words (web/app.py::_match_clock_payload).
+    Any other spelling would leave a countdown frozen at 0 on a match in play."""
+    monkeypatch.setattr(crests, "art", lambda club: {"crest": None, "color": None})
+    dash = {"matches": [_row("Venezia", "Sassuolo"), _row("Inter", "Torino")]}
+    clock = {"matches": {
+        "Venezia vs Sassuolo": {"status": "live", "clock": "63'", "minute": 63, "period": "2H", "score": [1, 0]},
+        "Inter vs Torino": {"status": "half_time", "clock": "HT", "minute": None, "period": "HT", "score": [0, 0]},
+    }}
+    rows = {r["match"]: r for r in today.fixture_rows(dash, clock, {}, W._match_slug)}
+    assert rows["Venezia vs Sassuolo"]["status"] == "live"
+    assert rows["Venezia vs Sassuolo"]["clock"] == {"clock": "63'", "minute": 63, "period": "2H", "score": [1, 0]}
+    assert rows["Inter vs Torino"]["status"] == "half_time"
+    from pathlib import Path
+
+    page = (Path(W.__file__).parent / "templates" / "today.html").read_text()
+    assert "f.status === 'live' || f.status === 'half_time'" in page
+
+
+def test_every_link_today_draws_opens_a_page():
+    """Posters, rail cards, ribbon marks and ⌘K open N.url.match(slug)."""
+    import re
+    from pathlib import Path
+
+    js = (Path(W.__file__).parent / "static" / "js" / "notturna.js").read_text()
+    m = re.search(r"match: \(slug\) => `([^$]+)\$\{", js)
+    assert m, "N.url.match not found"
+    rule = [r.rule for r in W.app.url_map.iter_rules() if r.rule.startswith(m.group(1))]
+    assert rule and rule[0].count("<") == 1, (m.group(1), rule)

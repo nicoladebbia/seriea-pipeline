@@ -45,7 +45,8 @@
 
   // Where things live. The next wave changes these in one place.
   N.url = {
-    match: (slug) => `/match/${encodeURIComponent(slug)}`,
+    // the match page is /prediction/<slug> until the next wave builds /match/<slug>
+    match: (slug) => `/prediction/${encodeURIComponent(slug)}`,
     club: (name) => `/team/${encodeURIComponent(name)}`,
     player: (team, name) =>
       `/player/${encodeURIComponent(team)}/${encodeURIComponent(name)}`,

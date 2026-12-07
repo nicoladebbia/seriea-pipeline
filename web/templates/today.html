@@ -286,7 +286,7 @@ function weekLayout(fixtures, width, now) {
 function weekRibbon(fixtures, el) {
   const now = Date.now();
   const L = weekLayout(fixtures, el.clientWidth || 1200, now);
-  if (!L) return '';
+  if (!L) return {html: '', nowX: null};
   const lanes = [];
   const marks = fixtures.map(f => {
     const ko = N.time.ms(f.kickoff_utc);
@@ -306,8 +306,7 @@ function weekRibbon(fixtures, el) {
     return `<div class="${cls}" style="left:${d.x.toFixed(1)}px;width:${d.w.toFixed(1)}px" ${d.n ? '' : 'title="No Serie A"'}>${N.esc(d.n ? label : label.split(' ')[0].slice(0, 2))}</div>`;
   }).join('');
   const height = 48 + Math.max(2, lanes.length) * LANE_H;
-  const nowX = L.X(now);
-  return `<div class="t-track" style="width:${L.width.toFixed(0)}px;--h:${height}px">${days}${marks}<div class="t-now" style="left:${nowX.toFixed(1)}px"><span>Now</span></div></div>`;
+  return {html: `<div class="t-track" style="width:${L.width.toFixed(0)}px;--h:${height}px">${days}${marks}<div class="t-now"><span>Now</span></div></div>`, nowX: L.X(now)};
 }
 
 // ---------------------------------------------------------------- quiet chips + sheets
@@ -354,9 +353,12 @@ function renderToday(d) {
   const ribbon = N.$('#t-ribbon');
   const firstRibbon = !ribbon._html || ribbon._html.indexOf('t-track') < 0;
   ribbon.hidden = !fixtures.length;
-  if (N.patch(ribbon, weekRibbon(fixtures, ribbon)) && firstRibbon) {
-    const nowEl = ribbon.querySelector('.t-now');
-    if (nowEl && nowEl.offsetLeft > ribbon.clientWidth * .6) ribbon.scrollLeft = nowEl.offsetLeft - ribbon.clientWidth * .25;
+  const wk = weekRibbon(fixtures, ribbon), keepWeek = ribbon.scrollLeft;
+  if (N.patch(ribbon, wk.html)) ribbon.scrollLeft = keepWeek;  // a re-render never moves the ribbon
+  const nowEl = ribbon.querySelector('.t-now');
+  if (nowEl && wk.nowX !== null) {
+    nowEl.style.left = `${wk.nowX.toFixed(1)}px`;
+    if (firstRibbon && wk.nowX > ribbon.clientWidth * .6) ribbon.scrollLeft = wk.nowX - ribbon.clientWidth * .25;
   }
 
   const rest = fixtures.filter(f => f !== hero);

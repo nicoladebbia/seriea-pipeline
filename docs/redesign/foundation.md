@@ -127,6 +127,10 @@ The tokens are in `:root` of `notturna.css`. Change a value there, never in a pa
 - Real versus paper comes from `money_state.lines[].money`, through `web.advisor._bet_markets_verdict(gates)` with the risk gates read from `risk_state.json`. A GET never runs a gate that writes.
 - `/api/today` composes the existing payload functions: `_dashboard_payload`, `_match_clock_payload`, `_open_bets_payload` and `_data_freshness_payload`, plus the standings. Reuse those functions for Money and League rather than reading the files again.
 
+## Open
+
+- `/match/<slug>` does not exist yet: `N.url.match` opens `/prediction/<slug>` (tested in `test_every_link_today_draws_opens_a_page`). Change that one line when the match page lands.
+
 ## What to reuse next
 
 - **Money:** the `t-line` card pattern for each line, `N.priceStamp` for each bet, and `N.confirm` for anything that changes the journal.
