@@ -6,12 +6,12 @@ Notturna is the look for every page: a Serie A night under floodlights. This fil
 
 | File                            | What it is                                                                                                                                |
 | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `web/templates/shell.html`      | The one base template for redesigned pages. It holds the 56px top bar, the iPhone tab bar, the fonts and the shared script.               |
+| `web/templates/shell.html`      | The one base template, for every page. It holds the 56px top bar, the iPhone tab bar, the fonts and the shared script.               |
 | `web/static/css/notturna.css`   | The tokens, the shell and every shared component. Page-only CSS goes in the page's `{% block head %}`.                                    |
 | `web/static/js/notturna.js`     | The global `N`: time in Italy time, the live loop, the components as HTML builders, the Sheet, ⌘K and the advisor.                        |
 | `web/static/fonts/*.woff2`      | Big Shoulders Display (700–900) and Manrope (400–700), self-hosted and variable. Neither font has → ← ⌘, so use `N.icon('left'/'right')`. |
 | `web/today.py`, `web/crests.py` | The `/api/today` composition, and the crest and kit colour per club from the ESPN calendars.                                              |
-| `web/templates/today.html`      | Today (`/`). The old dashboard is at `/old`.                                                                                              |
+| `web/templates/today.html`      | Today (`/`). The old dashboard is gone: `/old` redirects here.                                                                            |
 
 **Never edit `shell.html` or `today.html` with a tool that runs prettier: it breaks the Jinja.** Change them with a Python replace and check `git diff --stat` afterwards. The CSS and JS files can be formatted.
 
@@ -29,7 +29,7 @@ N.live({url: '/api/…', render: renderLeague, onError: (e, had) => …});
 </script>{% endblock %}
 ```
 
-- The route passes `section` (`today`, `money`, `league` or `fanta`) so the nav marks the page. The four links live in the `nav` list at the top of `shell.html`. Money, League and Fanta point at the old pages until the next wave builds them.
+- The route passes `section` (`today`, `money`, `league` or `fanta`) so the nav marks the page. The four links live in the `nav` list at the top of `shell.html`: Today `/`, Money `/money`, League `/league`, Fanta `/fanta`. The match page and System have no entry (a fixture and the status dot open them).
 - If a page's own payload carries `status` and `next_kickoff` (as `/api/today` does), call `N.shell({ownStatus: true})` and `N.setStatus(status, next)` in the render. That saves the second fetch.
 - `tests/test_page_scripts_parse.py` runs `node --check` on every inline script. It also needs top-level `function name(` declarations in a page it cuts, so keep page logic as top-level functions.
 
@@ -94,7 +94,7 @@ The Sheet is the only overlay. Never use `alert`, `confirm` or `prompt`. It is a
 - `await N.confirm({title, body, confirm, danger})` returns true or false.
 - `N.wait({title, steps:[…]})` returns a handle for long waits. It shows the real step names and an elapsed clock. Use `w.step(i, 'running'|'done'|'failed', note)` for each step and `w.finish(msg, ok)` at the end.
 - `N.command()` opens ⌘K (also bound to ⌘K / Ctrl-K). It searches matches (`/api/today`), clubs (`/api/teams/overview`) and players (`/api/players`). All three load on the first open only. A query that is not a name can go to the advisor.
-- `N.ask(question)` streams `/api/chat` into a Sheet. It handles the `text`, `tool_use`, `data_note`, `error` and `done` events. Lines are buffered across chunks, and the session id is kept in `sessionStorage`. A 4xx or 5xx error body (no key, budget) is shown in the Sheet. This replaces the floating chat bubble on redesigned pages; the old pages keep theirs.
+- `N.ask(question)` streams `/api/chat` into a Sheet. It handles the `text`, `tool_use`, `data_note`, `error` and `done` events. Lines are buffered across chunks, and the session id is kept in `sessionStorage`. A 4xx or 5xx error body (no key, budget) is shown in the Sheet. This replaced the floating chat bubble, which is deleted with the old pages.
 
 ## Tokens
 
@@ -127,9 +127,10 @@ The tokens are in `:root` of `notturna.css`. Change a value there, never in a pa
 - Real versus paper comes from `money_state.lines[].money`, through `web.advisor._bet_markets_verdict(gates)` with the risk gates read from `risk_state.json`. A GET never runs a gate that writes.
 - `/api/today` composes the existing payload functions: `_dashboard_payload`, `_match_clock_payload`, `_open_bets_payload` and `_data_freshness_payload`, plus the standings. Reuse those functions for Money and League rather than reading the files again.
 
-## Open
+## Links and old URLs
 
-- `/match/<slug>` does not exist yet: `N.url.match` opens `/prediction/<slug>` (tested in `test_every_link_today_draws_opens_a_page`). Change that one line when the match page lands.
+- `N.url` is the one place a shared component gets a link: `match` opens `/match/<slug>` (`web/match_page.py`), `club` and `player` open `/league/<club>` and `/league/<club>/<player>`, `system` opens `/system`.
+- Every pre-redesign URL answers a 301 to its page (`web/app.py::REDIRECTS`, the map in `architecture.md` §2); `tests/test_redirects.py` holds it. The old templates, scripts and the floating chat bubble are deleted.
 
 ## What to reuse next
 

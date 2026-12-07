@@ -43,13 +43,13 @@
     return false;
   };
 
-  // Where things live. The next wave changes these in one place.
+  // Where things live: every link a shared component draws goes through here.
   N.url = {
     // one page per fixture, before, during and after (web/match_page.py)
     match: (slug) => `/match/${encodeURIComponent(slug)}`,
-    club: (name) => `/team/${encodeURIComponent(name)}`,
+    club: (name) => `/league/${encodeURIComponent(name)}`,
     player: (team, name) =>
-      `/player/${encodeURIComponent(team)}/${encodeURIComponent(name)}`,
+      `/league/${encodeURIComponent(team)}/${encodeURIComponent(name)}`,
     system: () => "/system",
   };
 
@@ -875,16 +875,4 @@
       });
     }
   };
-})();
-
-/* =====================================================================
- * League (wave 2, docs/redesign/architecture.md "League")
- * The club and player pages live under /league now: every link the shared
- * components draw (⌘K results included) opens them.
- * ===================================================================== */
-(function () {
-  "use strict";
-  N.url.club = (name) => `/league/${encodeURIComponent(name)}`;
-  N.url.player = (team, name) =>
-    `/league/${encodeURIComponent(team)}/${encodeURIComponent(name)}`;
 })();
