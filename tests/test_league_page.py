@@ -166,7 +166,9 @@ def test_the_press_eleven_and_the_ties_before_the_match_reach_the_page_as_the_fi
     assert out["provisional"] is True
     assert out["ties_before"] == [{"date": "2026-12-09", "competition": "Champions League"}]
     assert out["press"] == {
-        "too_early": False,
+        "served_at": [],
+        "not_at_this_distance": False,
+        "hours_before_kickoff": 26.0,
         "measured": None,  # this eleven was not made by the model that reads the page
         "source": "gazzetta.it",
         "captured_at": "2026-12-04T17:45:00+00:00",
@@ -182,16 +184,28 @@ def test_the_press_eleven_and_the_ties_before_the_match_reach_the_page_as_the_fi
     for nothing in (None, "gazzetta", {"eleven": []}, {"eleven": [{"player_id": 1}]}):
         assert L.predicted_xi(_lineup(True) | {"press": nothing})["press"] is None
 
-    # what reading the page is worth is the file's own walk-forward, and only beside an eleven that model made
-    gate = {"ships": True, "club_matches": 236, "eleven_right": 8.928, "record_model_eleven_right": 8.602}
-    read = L.predicted_xi(lineup | {"press": PRESS | {"in_the_model": True}, "press_measured": gate})["press"]
-    assert read["measured"] == {"club_matches": 236, "eleven_right": 8.928, "record_model_eleven_right": 8.602}
-    beside = L.predicted_xi(lineup | {"press_measured": gate})["press"]
-    # the model is in use and did not make this eleven: the page was read too far from the kickoff
-    assert beside["measured"] is None and beside["too_early"] is True and read["too_early"] is False
-    assert L.predicted_xi(lineup | {"press_measured": gate | {"ships": False}})["press"]["too_early"] is False
-    unscored = {"ships": True, "club_matches": 0, "eleven_right": None}
-    assert L.predicted_xi(lineup | {"press": PRESS | {"in_the_model": True}, "press_measured": unscored})["press"]["measured"] is None
+    # what reading the page is worth is what the predictor measured AT THIS CAPTURE'S DISTANCE from the kickoff
+    # (it wrote it into the club's own block), never the gate's headline, which scores each match on its last
+    # capture; and only beside an eleven that model made
+    gate = {
+        "ships": True, "ships_leads": [[18.0, 42.0], [42.0, 90.0]],
+        "club_matches": 236, "eleven_right": 9.013, "record_model_eleven_right": 8.602,
+    }  # fmt: skip
+    at_26h = {"hours": [18.0, 42.0], "club_matches": 122, "eleven_right": 8.885, "record_model_eleven_right": 8.508}
+    made = PRESS | {"in_the_model": True, "measured": at_26h}
+    read = L.predicted_xi(lineup | {"press": made, "press_measured": gate})["press"]
+    assert read["measured"] == {"club_matches": 122, "eleven_right": 8.885, "record_model_eleven_right": 8.508}
+    assert read["served_at"] == [[18.0, 42.0], [42.0, 90.0]] and read["not_at_this_distance"] is False
+    # the model is in use and did not make this eleven: the page was read at another distance, nearer or farther
+    beside = L.predicted_xi(lineup | {"press": PRESS | {"measured": at_26h}, "press_measured": gate})["press"]
+    assert beside["measured"] is None and beside["not_at_this_distance"] is True
+    # in use at no distance, or not at all: nothing is said about distances
+    for nowhere in (gate | {"ships_leads": []}, gate | {"ships": False}, gate | {"ships_leads": "18-42h"}, None):
+        view = L.predicted_xi(lineup | {"press_measured": nowhere})["press"]
+        assert view["not_at_this_distance"] is False and view["served_at"] == []
+    # an eleven the model made with no measurement written beside it quotes none (never the headline's)
+    bare = L.predicted_xi(lineup | {"press": PRESS | {"in_the_model": True}, "press_measured": gate})["press"]
+    assert bare["measured"] is None
 
 
 def test_the_next_match_carries_the_ou_model_and_nothing_of_the_1x2():

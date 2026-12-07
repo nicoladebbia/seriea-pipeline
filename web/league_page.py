@@ -333,21 +333,32 @@ def _xi_player(p: dict, gate_passed: bool) -> dict:
 def _press_view(press: Any, measured: Any = None) -> dict | None:
     """The press's probable eleven beside the predictor's: how many of the men
     are the same, who is not, and whether anything served reads the page (the
-    predictor's file says so; it is never decided here). ``measured`` is the
-    file's own walk-forward of the model that reads the page, shown only when
-    this eleven was made by that model; ``too_early`` says that model is in
-    use and did not make this one (it is served only at the distances from the
-    kickoff its backtest passed at)."""
+    predictor's file says so; it is never decided here). ``measured`` is what
+    the model that reads the page measured AT THIS CAPTURE'S DISTANCE from the
+    kickoff (the predictor wrote it into the club's own block), shown only
+    when this eleven was made by that model. ``served_at`` are the distances,
+    in hours before a kickoff, at which that model is served (the file's
+    ``press_gate``), and ``not_at_this_distance`` says it is in use and did
+    not make this eleven: the page was read at another distance, nearer or
+    farther."""
     if not isinstance(press, dict):
         return None
     eleven = [m for m in press.get("eleven") or [] if isinstance(m, dict) and m.get("name")]
     if not eleven:
         return None
     verdict = measured if isinstance(measured, dict) else {}
-    gate = verdict if press.get("in_the_model") else {}
+    own = press.get("measured")
+    gate = own if isinstance(own, dict) and press.get("in_the_model") else {}
+    leads = verdict.get("ships_leads") if verdict.get("ships") else None
+    served_at = [
+        [float(band[0]), float(band[1])]
+        for band in (leads if isinstance(leads, list) else [])
+        if isinstance(band, list | tuple) and len(band) == 2 and _num(band[0]) is not None and _num(band[1]) is not None
+    ]
     return {
-        # the model that reads the page is in use, and not on a page read this far from the kickoff
-        "too_early": bool(verdict.get("ships")) and not press.get("in_the_model"),
+        "served_at": served_at,
+        "not_at_this_distance": bool(served_at) and not press.get("in_the_model"),
+        "hours_before_kickoff": _num(press.get("hours_before_kickoff")),
         "measured": {
             "club_matches": _int(gate.get("club_matches")),
             "eleven_right": _num(gate.get("eleven_right")),

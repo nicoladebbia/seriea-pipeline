@@ -184,10 +184,12 @@ def _alike_cached(press_name: str, full_name: str) -> float:
 
 
 def squad_lists(lineups: pd.DataFrame, cups: pd.DataFrame | None = None) -> dict[tuple[str, str], pd.DataFrame]:
-    """{(club, season): player_id, player_name, numbers, first_named} for
-    every man the club named in a squad of that season, any competition.
-    ``first_named`` is the day of his first sheet for the club that season
-    (blank when the sheets carry no ``date``: then every man is known)."""
+    """{(club, season): player_id, player_name, numbers, number_days,
+    first_named} for every man the club named in a squad of that season, any
+    competition. ``first_named`` is the day of his first sheet for the club
+    that season (blank when the sheets carry no ``date``: then every man is
+    known); ``number_days`` is each shirt number he wore with the first day
+    he wore it, so that a capture is read with the numbers of its day."""
     cols = ["team", "season", "player_id", "player_name", "shirt_number"]
 
     def dated(frame: pd.DataFrame) -> pd.DataFrame:
@@ -207,11 +209,28 @@ def squad_lists(lineups: pd.DataFrame, cups: pd.DataFrame | None = None) -> dict
     named = pd.concat(frames, ignore_index=True).dropna(subset=["player_id"])
     named["player_id"] = named["player_id"].astype("int64")
     out: dict[tuple[str, str], pd.DataFrame] = {}
+
+    def first_day(days: pd.Series) -> str | None:
+        return min((d for d in days if isinstance(d, str)), default=None)
+
     for key, rows in named.groupby(["team", "season"], sort=False):
         men = rows.groupby("player_id").agg(
             player_name=("player_name", "last"),
             numbers=("shirt_number", lambda s: frozenset(int(n) for n in s.dropna().unique())),
-            first_named=("day", lambda s: min((d for d in s if isinstance(d, str)), default=None)),
+            first_named=("day", first_day),
+        )
+        worn: dict[int, list[tuple[int, str | None]]] = {}
+        numbered = rows.dropna(subset=["shirt_number"])
+        for pid, number, day in zip(numbered["player_id"], numbered["shirt_number"], numbered["day"]):
+            held = worn.setdefault(int(pid), [])
+            at = next((i for i, (n, _d) in enumerate(held) if n == int(number)), None)
+            text = day if isinstance(day, str) else None
+            if at is None:
+                held.append((int(number), text))
+            elif text is not None and (held[at][1] is None or text < str(held[at][1])):
+                held[at] = (int(number), text)
+        men["number_days"] = pd.Series(
+            [tuple(worn.get(int(pid), ())) for pid in men.index], index=men.index, dtype=object
         )
         men["first_named"] = pd.to_datetime(men["first_named"], errors="coerce")
         pair: Any = key
@@ -228,14 +247,26 @@ def known_by(
     squads: dict[tuple[str, str], pd.DataFrame], team: str, season: str, day: Any
 ) -> dict[tuple[str, str], pd.DataFrame]:
     """The club's squads as a run on ``day`` could read them: this season's
-    men first named BEFORE that day (the capture's own match is not among the
-    sheets it can be read with), and last season's squad whole."""
+    men first named BEFORE that day, each with the shirt numbers he had worn
+    before it (the capture's own match is not among the sheets it can be read
+    with), and last season's squad whole."""
     view: dict[tuple[str, str], pd.DataFrame] = {}
     men = squads.get((team, season))
     if men is not None and len(men):
         if "first_named" in men.columns and day is not None and not pd.isna(day):
             first = pd.to_datetime(men["first_named"], errors="coerce")
             men = men[(first.isna() | (first < pd.Timestamp(day))).to_numpy()]
+            if "number_days" in men.columns:
+                cut = pd.Timestamp(day).strftime("%Y-%m-%d")
+                men = men.copy()
+                men["numbers"] = pd.Series(
+                    [
+                        frozenset(n for n, worn_from in pairs if worn_from is None or worn_from < cut)
+                        for pairs in men["number_days"]
+                    ],
+                    index=men.index,
+                    dtype=object,
+                )
         view[(team, season)] = men
     last = (team, _season_beside(season, -1))
     if squads.get(last) is not None:

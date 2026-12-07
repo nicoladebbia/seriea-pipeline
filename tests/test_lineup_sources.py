@@ -580,8 +580,15 @@ def test_the_model_that_reads_the_press_ships_when_it_beats_the_records_own_on_t
     rule = press["out_rule"]
     assert (rule["n"], rule["started"], rule["holds"]) == (72, 0.0, True)
     # ... at the distance the page was read from (20 hours out), and at no other
-    assert rule["by_lead"]["18-42h"] == {"lo": 18.0, "hi": 42.0, "n": 72, "started": 0.0, "holds": True}
-    assert rule["by_lead"]["90-192h"] == {"lo": 90.0, "hi": 192.0, "n": 0, "started": None, "holds": False}
+    # (both legs are asked of each distance: do its men start, does leaving them out cost the eleven)
+    assert rule["by_lead"]["18-42h"] == {
+        "lo": 18.0, "hi": 42.0, "n": 72, "started": 0.0, "holds": True,
+        "club_matches": 48, "eleven_gain": 0.0, "z_eleven": None,
+    }  # fmt: skip
+    assert rule["by_lead"]["90-192h"] == {
+        "lo": 90.0, "hi": 192.0, "n": 0, "started": None, "holds": False,
+        "club_matches": 0, "eleven_gain": None, "z_eleven": None,
+    }  # fmt: skip
     assert rule["club_matches"] == 48 and rule["elevens_changed"] == 0 and rule["eleven_gain"] == 0.0
     assert rule["eleven_right"] == rule["eleven_right_without_the_rule"] == press["record_model_eleven_right"]
     assert result["inputs"]["press_club_matches"] == 72 and result["inputs"]["cup_sheets"]["matches"] == 0
@@ -592,6 +599,13 @@ def test_the_model_that_reads_the_press_ships_when_it_beats_the_records_own_on_t
     assert gate["ships"] is True and gate["out_rule"] is True and gate["club_matches"] == 48
     assert gate["out_rule_leads"] == [[18.0, 42.0]] and gate["ships_leads"] == [[18.0, 42.0]]
     assert gate["eleven_right"] == press["eleven_right"]
+    # what the model measured at each distance it is served at: the numbers a page may quote there
+    assert gate["measured_by_lead"] == [
+        {
+            "lo": 18.0, "hi": 42.0, "club_matches": 48, "eleven_right": here["eleven_right"],
+            "record_model_eleven_right": here["record_model_eleven_right"],
+        }
+    ]  # fmt: skip
 
 
 def test_each_distance_from_the_kickoff_is_scored_on_the_capture_a_run_at_that_distance_serves(
@@ -677,25 +691,46 @@ def test_the_out_rule_is_scored_on_the_eleven_it_would_serve(flips, small_floors
     harmless = lp._press_backtest(histories, _the_page(played, since="2026", out=[13]), scored, "2024-2025")["out_rule"]
     assert harmless["started"] == 0.0 and harmless["elevens_changed"] == 0 and harmless["eleven_gain"] == 0.0
 
+    # ... and the same question is asked of the list read at each distance (this page is read 20 hours out)
+    assert (wrong["by_lead"]["18-42h"]["club_matches"], wrong["by_lead"]["18-42h"]["eleven_gain"]) == (24, -1.0)
+    assert wrong["by_lead"]["18-42h"]["holds"] is False
+    assert harmless["by_lead"]["18-42h"]["eleven_gain"] == 0.0 and harmless["by_lead"]["90-192h"]["club_matches"] == 0
+
     # enough men listed and none started, but the eleven is worse with the rule than without: it does not hold
     def costly(_histories, _press, _scored):
         return {"club_matches": 24, "elevens_changed": 5, "eleven_right": 8.0, "eleven_right_without_the_rule": 8.1,
-                "eleven_gain": -0.1, "z_eleven": -1.2}  # fmt: skip
+                "eleven_gain": -0.1, "z_eleven": -1.2, "by_lead": {}}  # fmt: skip
+
+    # the newest list costs nothing, the list read at this distance does: the rule holds, and not at this distance
+    def costly_this_far(_histories, _press, _scored):
+        return {"club_matches": 24, "elevens_changed": 0, "eleven_right": 8.1, "eleven_right_without_the_rule": 8.1,
+                "eleven_gain": 0.0, "z_eleven": None,
+                "by_lead": {"18-42h": {"club_matches": 24, "eleven_gain": -0.2, "z_eleven": -1.0}}}  # fmt: skip
 
     original = lp._out_rule_elevens
-    lp._out_rule_elevens = costly
+    page = _the_page(played, since="2026", out=[13, 99])
     try:
-        page = _the_page(played, since="2026", out=[13, 99])
+        lp._out_rule_elevens = costly
         held = lp._press_backtest(histories, page, scored, "2024-2025")["out_rule"]
+        lp._out_rule_elevens = costly_this_far
+        split = lp._press_backtest(histories, page, scored, "2024-2025")["out_rule"]
     finally:
         lp._out_rule_elevens = original
     assert held["n"] >= 30 and held["started"] == 0.0 and held["eleven_gain"] == -0.1 and held["holds"] is False
+    # a distance whose own list was not asked the second question does not hold either
+    assert held["by_lead"]["18-42h"]["started"] == 0.0 and held["by_lead"]["18-42h"]["holds"] is False
+    assert split["holds"] is True
+    assert split["by_lead"]["18-42h"]["eleven_gain"] == -0.2 and split["by_lead"]["18-42h"]["holds"] is False
+    # with the real measurement the same page holds at the distance it was read from
+    real = lp._press_backtest(histories, page, scored, "2024-2025")["out_rule"]
+    assert real["holds"] is True and real["by_lead"]["18-42h"]["holds"] is True
+    assert real["by_lead"]["18-42h"]["club_matches"] == 24 and real["by_lead"]["18-42h"]["eleven_gain"] == 0.0
 
 
 def test_no_file_or_no_press_block_is_neither_verdict(tmp_path):
     closed = {
-        "ships": False, "ships_leads": [], "out_rule": False, "out_rule_leads": [], "eleven_right": None,
-        "record_model_eleven_right": None, "club_matches": None,
+        "ships": False, "ships_leads": [], "measured_by_lead": [], "out_rule": False, "out_rule_leads": [],
+        "eleven_right": None, "record_model_eleven_right": None, "club_matches": None,
     }  # fmt: skip
     assert lp.read_press_gate(tmp_path / "missing.json") == closed
     (tmp_path / "old.json").write_text(json.dumps({"gate": {"1": {"passed": True}}}))  # a file from before the press
@@ -707,10 +742,12 @@ def test_no_file_or_no_press_block_is_neither_verdict(tmp_path):
     (tmp_path / "before.json").write_text(json.dumps({"press": before}))
     read = lp.read_press_gate(tmp_path / "before.json")
     assert read["ships"] is True and read["ships_leads"] == [] and read["out_rule_leads"] == []
+    assert read["measured_by_lead"] == []
     # ... and a distance that ships under a whole that does not is not served either
     held = {"ships": False, "by_lead": {"18-42h": {"lo": 18.0, "hi": 42.0, "ships": True}}}
     (tmp_path / "held.json").write_text(json.dumps({"press": held}))
     assert lp.read_press_gate(tmp_path / "held.json")["ships_leads"] == []
+    assert lp.read_press_gate(tmp_path / "held.json")["measured_by_lead"] == []
 
 
 # --- the press in the file -----------------------------------------------------------------
@@ -804,11 +841,22 @@ def test_the_model_that_reads_the_page_is_served_only_at_a_distance_that_ships(w
     assert sorted(m["player_id"] for m in inter["predicted_xi"]) == ELEVEN  # the record's own model
     assert inter["press"]["in_the_model"] is False and inter["press"]["same_as_predicted"] == 9
 
-    this_far = {"ships": True, "ships_leads": [[18.0, 42.0]], "out_rule": False}
+    at_this_distance = {"lo": 18.0, "hi": 42.0, "club_matches": 122, "eleven_right": 8.885,
+                        "record_model_eleven_right": 8.508}  # fmt: skip
+    on_the_eve = {"lo": 1.5, "hi": 18.0, "club_matches": 90, "eleven_right": 9.111, "record_model_eleven_right": 8.611}
+    this_far = {"ships": True, "ships_leads": [[18.0, 42.0]], "out_rule": False,
+                "measured_by_lead": [on_the_eve, at_this_distance], "eleven_right": 9.013}  # fmt: skip
     assert lp.press_model_applies(this_far, sheet) is True
     inter = _generate(world, press=page, press_gate=this_far)["teams"]["Inter"]
     assert sorted(m["player_id"] for m in inter["predicted_xi"]) == sorted(PAGE_XI)
     assert inter["press"]["in_the_model"] is True
+    # beside an eleven that model made: what it measured at THIS distance, never the headline's 9.013
+    quoted = {"hours": [18.0, 42.0], "club_matches": 122, "eleven_right": 8.885, "record_model_eleven_right": 8.508}
+    assert inter["press"]["measured"] == quoted == lp.press_measured_at(this_far, sheet)
+    assert lp.press_measured_at(eve_only, sheet) is None and lp.press_measured_at(this_far, None) is None
+    # an eleven the record's model made quotes nothing, whatever the gate holds for the distance
+    beside = _generate(world, press=page, press_gate=eve_only | {"measured_by_lead": [at_this_distance]})
+    assert beside["teams"]["Inter"]["press"]["measured"] is None
 
     assert lp.press_model_applies({"ships": True, "ships_leads": []}, sheet) is False
     assert lp.press_model_applies({"ships": False, "ships_leads": [[18.0, 42.0]]}, sheet) is False

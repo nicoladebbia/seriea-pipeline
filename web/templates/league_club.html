@@ -267,14 +267,19 @@ function pressHtml(lp) {
   const theirs = pr.theirs_not_ours || [];
   const diff = theirs.length ? ` It has ${theirs.map(n => `<b>${N.esc(n)}</b>`).join(', ')} where we do not.` : '';
   const pm = pr.measured;
+  // the model that reads the page is served only at the distances from the kickoff its backtest passed at
+  const at = (pr.served_at || []).map(b => `${N.esc(b[0])} to ${N.esc(b[1])}`).join(' and ');
+  const elsewhere = pr.not_at_this_distance && at
+    ? ` at this distance from the kickoff${N.has(pr.hours_before_kickoff) ? ` (read ${Math.round(pr.hours_before_kickoff)}h before it)` : ''}: the model reads the page ${at} hours before a kickoff, where its backtest passed`
+    : '';
   const role = pr.in_the_model
     ? (pm && N.has(pm.eleven_right) && N.has(pm.record_model_eleven_right)
-      ? `The model reads this page. Measured on ${N.esc(pm.club_matches ?? '')} club matches it got ${pm.eleven_right.toFixed(1)} of the eleven right with it, against ${pm.record_model_eleven_right.toFixed(1)} without.`
-      : 'The model reads this page: the backtest says it gets more of the eleven right with it.')
+      ? `The model reads this page. Measured on ${N.esc(pm.club_matches ?? '')} club matches at this distance from the kickoff it got ${pm.eleven_right.toFixed(1)} of the eleven right with it, against ${pm.record_model_eleven_right.toFixed(1)} without.`
+      : 'The model reads this page: at this distance from the kickoff the backtest says it gets more of the eleven right with it.')
     : pr.out_rule
-      ? `A man the page lists as out is left out; its eleven is shown beside ours and moves nothing else${pr.too_early ? ' this far from the kickoff: the model reads the page closer to the match' : ''}.`
-      : pr.too_early
-        ? 'Shown beside ours. Read this far from the kickoff it moves nothing: the model reads the page closer to the match, where the backtest has it ahead.'
+      ? `A man the page lists as out is left out; its eleven is shown beside ours and moves nothing else${elsewhere}.`
+      : elsewhere
+        ? `Shown beside ours. It moves nothing${elsewhere}.`
         : 'Shown beside ours. It moves nothing until the backtest says the page helps.';
   return `<div class="c-card"><h3>The press</h3>
     <p><b class="num">${N.esc(pr.same)} of ${N.esc(pr.of)}</b> the same as ${N.esc(pr.source || 'the press')}'s probable eleven${pr.formation ? ` (${N.esc(pr.formation)})` : ''}.${diff}</p>

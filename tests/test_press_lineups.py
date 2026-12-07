@@ -200,6 +200,48 @@ def test_a_capture_knows_the_men_the_club_had_named_before_its_day_and_no_others
     assert named("2026-12-05T23:30:00Z")["Acquisto"] == 55 and named("2026-12-05T21:30:00Z")["Acquisto"] is None
 
 
+def test_a_shirt_number_settles_two_men_only_if_it_was_worn_before_the_capture():
+    """The number is read as of the capture's day like the man himself: one a
+    man took later says nothing about a page written before he wore it."""
+    cols = ["team", "season", "date", "player_id", "player_name", "shirt_number"]
+    lineups = pd.DataFrame(
+        [
+            ("Inter", "2026-2027", "2026-08-22", 10, "Lautaro Martínez", 10),
+            ("Inter", "2026-2027", "2026-08-22", 13, "Josep Martínez", 1),
+            ("Inter", "2026-2027", "2026-09-12", 13, "Josep Martínez", 1),
+            ("Inter", "2026-2027", "2026-12-05", 13, "Josep Martínez", 13),  # 13 from the 5th of December
+        ],
+        columns=cols,
+    )
+    squads = pl.squad_lists(lineups)
+    men = squads[("Inter", "2026-2027")].set_index("player_id")
+    assert men.loc[13, "numbers"] == frozenset({1, 13})
+    assert sorted(men.loc[13, "number_days"]) == [(1, "2026-08-22"), (13, "2026-12-05")]
+
+    def numbers_on(day: str) -> frozenset:
+        view = pl.known_by(squads, "Inter", "2026-2027", pd.Timestamp(day))
+        return view[("Inter", "2026-2027")].set_index("player_id").loc[13, "numbers"]
+
+    assert numbers_on("2026-12-04") == frozenset({1}) and numbers_on("2026-12-05") == frozenset({1})
+    assert numbers_on("2026-12-06") == frozenset({1, 13})
+    assert men.loc[13, "numbers"] == frozenset({1, 13})  # the squad list itself is not cut by a view of it
+
+    def who(captured: str, number: int) -> object:
+        table = _capture(captured, names=("Martinez",))
+        table["number"] = [number]
+        out = pl.attach_players(table.assign(match_id=2, season="2026-2027"), squads)
+        return None if pd.isna(out["player_id"].iloc[0]) else int(out["player_id"].iloc[0])
+
+    # two men are written "Martinez": the number tells them apart, as worn before the page's day
+    assert who("2026-12-04T18:00:00Z", 1) == 13 and who("2026-12-04T18:00:00Z", 10) == 10
+    assert who("2026-12-04T18:00:00Z", 13) is None  # nobody had worn 13 yet
+    assert who("2026-12-11T18:00:00Z", 13) == 13
+    # sheets with no day on them cut nothing
+    undated = pl.squad_lists(lineups.drop(columns="date"))
+    view = pl.known_by(undated, "Inter", "2026-2027", pd.Timestamp("2026-08-01"))
+    assert view[("Inter", "2026-2027")].set_index("player_id").loc[13, "numbers"] == frozenset({1, 13})
+
+
 def test_a_man_the_page_lists_twice_keeps_the_row_that_says_most():
     squads = _squads()
     table = _capture("2026-12-04T18:00:00Z", names=("Martinez L.", "Thuram", "Nobody Known"))

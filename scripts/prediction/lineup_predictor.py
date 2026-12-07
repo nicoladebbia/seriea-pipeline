@@ -1371,14 +1371,14 @@ def _listed_out_by_lead(histories: dict[str, ClubHistory], press: PressIndex, ke
     }
 
 
-def _out_rule_elevens(histories: dict[str, ClubHistory], press: PressIndex, record_scored: pd.DataFrame) -> dict:
-    """What the out rule does to the eleven that is served: the record's model
-    with and without the men the page listed as unavailable or banned (at its
-    newest capture), on the scored club-matches that have a capture. The rule
-    fits nothing, so every such club-match is out of sample for it."""
+def _out_rule_leg(histories: dict[str, ClubHistory], record_scored: pd.DataFrame, sheet_of: Any) -> dict:
+    """The record's model's eleven with and without the men a capture listed
+    as unavailable or banned, on the scored club-matches ``sheet_of`` has a
+    capture for. The rule fits nothing, so every such club-match is out of
+    sample for it."""
     gone = []
     for key in record_scored[["match_id", "team"]].drop_duplicates().itertuples(index=False, name=None):
-        sheet = press.latest(int(key[0]), str(key[1]))
+        sheet = sheet_of(int(key[0]), str(key[1]))
         if sheet is not None:
             listed = [pid for pid, (role, _share) in sheet.roles.items() if role in ("out", "banned")]
             gone.append({"match_id": int(key[0]), "team": str(key[1]), "out": listed})
@@ -1397,6 +1397,29 @@ def _out_rule_elevens(histories: dict[str, ClubHistory], press: PressIndex, reco
         "eleven_right_without_the_rule": round(float(asis.mean()), 3),
         "eleven_gain": round(float(gain.mean()), 4),
         "z_eleven": round(z, 2) if z is not None else None,
+    }
+
+
+def _out_rule_elevens(histories: dict[str, ClubHistory], press: PressIndex, record_scored: pd.DataFrame) -> dict:
+    """What the out rule does to the eleven that is served: at a match's
+    newest capture, and (``by_lead``) at its newest capture inside each
+    distance from the kickoff, the list a run at that distance reads. A list
+    read four days out names men who are back by the match: whether leaving
+    them out costs the eleven is asked of each distance's own list."""
+    whole = _out_rule_leg(histories, record_scored, press.latest)
+    if not whole:
+        return {}
+
+    def in_band(band: tuple[float, float]) -> Any:
+        return lambda match_id, team: next(
+            (sheet for sheet in press.for_training(match_id, team) if _band_of(sheet.lead_h) == band), None
+        )
+
+    return whole | {
+        "by_lead": {
+            f"{lo:g}-{hi:g}h": _out_rule_leg(histories, record_scored, in_band((lo, hi)))
+            for lo, hi in PRESS_LEAD_BANDS_H
+        }
     }
 
 
@@ -1421,19 +1444,21 @@ def _press_backtest(
     held against who started: it holds while such men all but never start
     (``PRESS_OUT_RULE_MAX`` of at least ``PRESS_OUT_RULE_MIN_N``) and leaving
     them out does not cost the record's model any of its eleven on the scored
-    club-matches that have a capture. Its own ``by_lead`` holds the rate at
-    each distance from the kickoff: a capture's list is used only at a
-    distance that holds by itself (``out_rule_applies``)."""
+    club-matches that have a capture. Its own ``by_lead`` holds both at each
+    distance from the kickoff, on the list a run at that distance reads: a
+    capture's list is used only at a distance that holds by itself
+    (``out_rule_applies``)."""
     if press is None or not len(press):
         return {"ships": False, "reason": "no press capture on file", "club_matches": 0}
     keys = [k for k in press.club_matches if k[1] in histories and k[0] in histories[k[1]].index_of]
     own, by_role = _press_own_elevens(histories, press, keys)
     listed_out = by_role["out"] + by_role["banned"]
-    out_rule = {
+    out_by_lead = _listed_out_by_lead(histories, press, keys)
+    out_rule: dict[str, Any] = {
         "n": len(listed_out),
         "started": round(float(np.mean(listed_out)), 4) if listed_out else None,
         "holds": bool(len(listed_out) >= PRESS_OUT_RULE_MIN_N and float(np.mean(listed_out)) <= PRESS_OUT_RULE_MAX),
-        "by_lead": _listed_out_by_lead(histories, press, keys),
+        "by_lead": out_by_lead,
     }
     result: dict[str, Any] = {
         "ships": False,
@@ -1449,8 +1474,17 @@ def _press_backtest(
         return result | {"reason": "the record's model has nothing scored to compare with", "club_matches": 0}
     served = _out_rule_elevens(histories, press, record_scored)
     if served:
+        legs = served.pop("by_lead")
         out_rule.update(served)
         out_rule["holds"] = bool(out_rule["holds"] and served["eleven_gain"] >= 0)
+        # each distance holds on both legs of its own list: its men do not start, and leaving them out
+        # does not cost the eleven (a distance with no scored club-match has not been asked: it does not hold)
+        for name, band in out_by_lead.items():
+            leg = legs.get(name) or {}
+            band["club_matches"] = leg.get("club_matches", 0)
+            band["eleven_gain"] = leg.get("eleven_gain")
+            band["z_eleven"] = leg.get("z_eleven")
+            band["holds"] = bool(band["holds"] and leg.get("eleven_gain") is not None and leg["eleven_gain"] >= 0)
     rows = training_rows(histories, NEXT, train_from, press=press)
     scored = []
     for season in sorted(record_scored["season"].unique()):
@@ -1627,8 +1661,11 @@ def read_press_gate(path: Path | None = None) -> dict:
     """The backtest file's ``press`` block: ``ships`` (the model that reads
     the press is served) with ``ships_leads``, the distances from the kickoff,
     in hours, at which it is; ``out_rule.holds`` (a man the page lists as
-    unavailable is left out) with ``out_rule_leads``. No file, or no block:
-    neither. A block that names no distance applies at none."""
+    unavailable is left out) with ``out_rule_leads``. ``measured_by_lead`` is
+    what the model measured at each distance it is served at (the headline
+    numbers beside it score every match on its LAST capture, most of them on
+    the eve). No file, or no block: neither. A block that names no distance
+    applies at none."""
     try:
         doc = json.loads((path or BACKTEST_PATH).read_text())
     except (OSError, ValueError):
@@ -1645,9 +1682,21 @@ def read_press_gate(path: Path | None = None) -> dict:
             if isinstance(band, dict) and band.get(verdict) is True and "lo" in band and "hi" in band
         ]
 
+    by_lead = block.get("by_lead") if block.get("ships") else None
     return {
         "ships": bool(block.get("ships")),
-        "ships_leads": leads(block.get("by_lead"), "ships") if block.get("ships") else [],
+        "ships_leads": leads(by_lead, "ships"),
+        "measured_by_lead": [
+            {
+                "lo": float(band["lo"]),
+                "hi": float(band["hi"]),
+                "club_matches": band.get("club_matches"),
+                "eleven_right": band.get("eleven_right"),
+                "record_model_eleven_right": band.get("record_model_eleven_right"),
+            }
+            for band in (by_lead.values() if isinstance(by_lead, dict) else [])
+            if isinstance(band, dict) and band.get("ships") is True and "lo" in band and "hi" in band
+        ],
         "out_rule": bool(rule.get("holds")),
         "out_rule_leads": leads(rule.get("by_lead"), "holds"),
         "eleven_right": block.get("eleven_right"),
@@ -1679,6 +1728,23 @@ def press_model_applies(press_gate: dict, sheet: PressSheet | None) -> bool:
     if sheet is None or not press_gate.get("ships"):
         return False
     return _at_this_distance(press_gate.get("ships_leads"), sheet)
+
+
+def press_measured_at(press_gate: dict, sheet: PressSheet | None) -> dict | None:
+    """What the model that reads the press measured at this capture's distance
+    from the kickoff: the numbers a page may quote beside an eleven that model
+    made. None when the gate holds no measurement at this distance."""
+    if sheet is None:
+        return None
+    for band in press_gate.get("measured_by_lead") or []:
+        if float(band["lo"]) <= sheet.lead_h < float(band["hi"]):
+            return {
+                "hours": [float(band["lo"]), float(band["hi"])],
+                "club_matches": band.get("club_matches"),
+                "eleven_right": band.get("eleven_right"),
+                "record_model_eleven_right": band.get("record_model_eleven_right"),
+            }
+    return None
 
 
 # =============================================================================
@@ -1815,6 +1881,7 @@ def predict_club(
     press: PressSheet | None = None,
     press_in_model: bool = False,
     press_out_rule: bool = False,
+    press_measured: dict | None = None,
     ties_before: list[dict] | None = None,
 ) -> dict:
     """The club's predicted eleven for a fixture on ``fixture_day``, from every
@@ -1825,7 +1892,9 @@ def predict_club(
     the eleven only with ``press_in_model`` (``model`` is then the one fitted
     on ``PRESS_FEATURES``), and the men it lists as unavailable or banned are
     left out only with ``press_out_rule``. Both are the backtest file's
-    verdicts (``read_press_gate``), never the caller's opinion.
+    verdicts (``read_press_gate``), never the caller's opinion;
+    ``press_measured`` is what that file measured at this capture's distance
+    from the kickoff, written beside an eleven the press model made.
     ``ties_before``: the club's cup ties still to be played before the fixture
     (who plays them is not known yet: the eleven is provisional)."""
     n = len(hist.matches)
@@ -1987,6 +2056,7 @@ def predict_club(
             ],
             "same_as_predicted": sum(1 for man in press.eleven if man["player_id"] in eleven_ids),
             "in_the_model": bool(reads_press),
+            "measured": press_measured if reads_press else None,
             "out_rule": bool(press_out_rule),
         }
     return {
@@ -2206,6 +2276,7 @@ def generate_lineup_predictions(
                 press=sheet,
                 press_in_model=reads_press,
                 press_out_rule=out_rule_applies(press_gate, sheet),
+                press_measured=press_measured_at(press_gate, sheet),
                 ties_before=between,
             )
             sides[side] = lineup

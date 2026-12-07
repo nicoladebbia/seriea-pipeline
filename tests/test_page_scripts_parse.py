@@ -865,21 +865,24 @@ def test_the_club_page_lists_the_press_eleven_as_text_and_says_why_an_eleven_is_
     script = "\n".join(block["body"] for block in _inline_scripts(html))
     shown = L.predicted_xi(_lineup(True) | {"press": PRESS, "provisional": True,
                                             "ties_before": [{"date": "2026-12-09", "competition": "Champions League"}]})
-    gate = {"ships": True, "club_matches": 236, "eleven_right": 8.928, "record_model_eleven_right": 8.602}
+    gate = {"ships": True, "ships_leads": [[18.0, 42.0], [42.0, 90.0]], "club_matches": 236,
+            "eleven_right": 9.013, "record_model_eleven_right": 8.602}
+    at_26h = {"hours": [18.0, 42.0], "club_matches": 122, "eleven_right": 8.885, "record_model_eleven_right": 8.508}
     read = L.predicted_xi(_lineup(True) | {"press": PRESS | {"in_the_model": True, "same_as_predicted": 1,
-                                                             "eleven": PRESS["eleven"][:1]},
+                                                             "eleven": PRESS["eleven"][:1], "measured": at_26h},
                                            "press_measured": gate, "provisional": True})
+    # the same page read on the eve, a distance the model is not served at
+    eve = L.predicted_xi(_lineup(True) | {"press": PRESS | {"hours_before_kickoff": 9.4}, "press_measured": gate})
     program = "\n".join([
         "const N = { esc: (s) => String(s ?? '').replace(/[&<>\"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'})[c]),"
         " has: (v) => v !== null && v !== undefined && !Number.isNaN(v),"
         " time: { day: (t) => new Date(t).toISOString().slice(0, 10), age: (t) => 'some time' } };",
         _function_source(script, "whyProvisional"),
         _function_source(script, "pressHtml"),
-        f"const shown = {json.dumps(shown)}, read = {json.dumps(read)};",
-        "const early = {...shown, press: {...shown.press, too_early: true}};",
-        "const beside = {...early, press: {...early.press, out_rule: false}};",
+        f"const shown = {json.dumps(shown)}, read = {json.dumps(read)}, eve = {json.dumps(eve)};",
+        "const beside = {...eve, press: {...eve.press, out_rule: false}};",
         "process.stdout.write(JSON.stringify({card: pressHtml(shown), why: whyProvisional(shown), read: pressHtml(read),"
-        " early: pressHtml(early), beside: pressHtml(beside),"
+        " eve: pressHtml(eve), beside: pressHtml(beside),"
         " far: whyProvisional(read), none: pressHtml({...shown, press: null}), settled: whyProvisional({provisional: false})}));",
     ])
     path = tmp_path / "press_card.js"
@@ -889,14 +892,19 @@ def test_the_club_page_lists_the_press_eleven_as_text_and_says_why_an_eleven_is_
     out = json.loads(run.stdout)
     assert "1 of 3" in out["card"] and "gazzetta.it" in out["card"] and "(3-5-2)" in out["card"]
     assert "&lt;b&gt;Taremi&lt;/b&gt;" in out["card"] and "<b>Taremi</b>" not in out["card"]  # the paper's text is text
-    assert "A man the page lists as out is left out" in out["card"] and "closer to the match" not in out["card"]
-    # the model that reads the page is in use, and this page was read too far from the kickoff for it
-    assert "moves nothing else this far from the kickoff: the model reads the page closer to the match." in out["early"]
-    assert "Read this far from the kickoff it moves nothing" in out["beside"]
+    assert "A man the page lists as out is left out" in out["card"] and "hours before a kickoff" not in out["card"]
+    # the model that reads the page is in use, and not at the distance this page was read from: the card names
+    # the distances it IS served at and claims neither "closer" nor "farther" (on the eve it is farther)
+    where = ("at this distance from the kickoff (read 9h before it): the model reads the page 18 to 42 and"
+             " 42 to 90 hours before a kickoff, where its backtest passed.")
+    assert f"moves nothing else {where}" in out["eve"]
+    assert f"Shown beside ours. It moves nothing {where}" in out["beside"]
+    assert "closer to the match" not in out["eve"] + out["beside"]
     assert 'data-age="2026-12-04T17:45:00+00:00"' in out["card"]  # the age is re-derived on the tick
     assert "1 of 1" in out["read"] and "where we do not" not in out["read"]
-    assert ("The model reads this page. Measured on 236 club matches it got 8.9 of the eleven right with it,"
-            " against 8.6 without.") in out["read"]
+    # the measurement quoted is the one taken at this distance, not the gate's headline
+    assert ("The model reads this page. Measured on 122 club matches at this distance from the kickoff it got 8.9"
+            " of the eleven right with it, against 8.5 without.") in out["read"]
     assert out["why"] == (" The club plays Champions League on 2026-12-09 first, so the eleven is provisional"
                           " until that is played.")
     assert out["far"] == " This fixture is two rounds out, so the eleven is provisional."
