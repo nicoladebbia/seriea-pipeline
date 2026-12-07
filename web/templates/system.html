@@ -1,1902 +1,1076 @@
-{% extends "base.html" %}
-{% from "components/stat_card.html" import stat_card %}
-
-{% block title %}Pipeline — SerieAI{% endblock %}
-{% block page_title %}Pipeline{% endblock %}
-
-{% block header_actions %}
-  <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-    <div id="pipe-clock" style="font-family:var(--font-mono);font-size:13px;color:var(--text-secondary);"></div>
-    <button id="btn-smart-refresh" onclick="runSmartRefresh(this)" class="btn btn--accent btn--sm">
-      <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
-      <span>Smart Refresh</span>
-    </button>
-    <button id="btn-settle-header" onclick="runSettle(this)" class="btn btn--secondary btn--sm">
-      <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
-      <span>Settle Bets</span>
-    </button>
-  </div>
-{% endblock %}
-
+{% extends "shell.html" %}
+{% block title %}System · SerieAI{% endblock %}
+{#- System: "is anything broken?". Reached from the status dot. The verdict at the top is
+    /api/status's, the one the dot shows: this page never grades anything itself.
+    Never format this file with prettier (it breaks the Jinja). -#}
 {% block head %}
 <style>
-  /* ── Pipeline Page Styles ───────────────────────────── */
+/* the verdict: the top bar's dot, opened into a floodlight */
+.s-hero { position: relative; display: grid; grid-template-columns: 132px minmax(0, 1fr); gap: 40px; align-items: start;
+  padding: 64px 0 8px; }
+.s-hero::before { content: ""; position: absolute; left: -220px; top: -180px; width: 720px; height: 620px; pointer-events: none;
+  background: radial-gradient(closest-side, var(--glow, rgba(142,156,147,.10)), transparent 72%); z-index: -1; }
+.s-hero[data-level="ok"] { --lamp: var(--real); --glow: rgba(95,211,148,.13); }
+.s-hero[data-level="warning"] { --lamp: var(--sodium); --glow: rgba(242,169,59,.16); }
+.s-hero[data-level="critical"] { --lamp: var(--edge-neg); --glow: rgba(224,122,106,.18); }
+.s-hero[data-level="unknown"] { --lamp: transparent; }
+.s-lamp { width: 112px; height: 112px; border-radius: 50%; margin-top: 18px; background: var(--lamp);
+  background-image: radial-gradient(circle at 50% 38%, rgba(255,250,235,.55), transparent 46%);
+  box-shadow: 0 0 0 14px color-mix(in srgb, var(--lamp) 14%, transparent), 0 0 90px color-mix(in srgb, var(--lamp) 45%, transparent);
+  transition: background-color .4s ease, box-shadow .4s ease; }
+.s-hero[data-level="unknown"] .s-lamp { border: 3px solid var(--mist); box-shadow: none; }
+.s-when { color: var(--mist); font-size: 14px; }
+.s-when b { color: var(--flood-2); font-weight: 600; }
+.s-hero h1 { font-family: var(--display); font-weight: 800; font-size: var(--fs-h1); line-height: .94; letter-spacing: .005em;
+  margin: 10px 0 22px; text-wrap: balance; max-width: 24ch; }
+.s-issues { list-style: none; padding: 0; display: grid; gap: 12px; max-width: 62ch; }
+.s-issues li { display: grid; grid-template-columns: 14px 1fr; gap: 12px; font-size: var(--fs-lead); line-height: 1.45; color: var(--flood); text-wrap: pretty; }
+.s-issues li::before { content: ""; width: 9px; height: 9px; border-radius: 50%; margin-top: 9px; background: var(--sodium); }
+.s-issues li[data-level="critical"]::before { background: var(--edge-neg); }
+.s-issues li.quiet { color: var(--flood-2); }
+.s-issues li.quiet::before { background: transparent; border: 1.5px solid var(--mist); }
+.s-money { margin-top: 22px; max-width: 62ch; }
+.s-money:empty { display: none; }
+.s-money h2 { font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--mist); margin-bottom: 8px; }
+.s-same { margin-top: 22px; color: var(--mist); font-size: 13px; max-width: 62ch; }
+.s-behind { margin-top: 16px; }
 
-  /* Status bar stat cards (horizontal row) */
-  .pipe-status-bar {
-    display:grid; grid-template-columns:repeat(6,1fr); gap:var(--space-3);
-    margin-bottom:var(--space-6);
-  }
-  @media (max-width:1024px) { .pipe-status-bar { grid-template-columns:repeat(3,1fr); } }
-  @media (max-width:640px) { .pipe-status-bar { grid-template-columns:repeat(2,1fr); } }
+/* sections */
+.s-sec { margin-top: 72px; }
+.s-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 20px; }
+.s-head h2 { font-family: var(--display); font-weight: 800; font-size: var(--fs-h2); line-height: 1; letter-spacing: .01em; }
+.s-head p { color: var(--mist); font-size: 14px; max-width: 70ch; }
+.s-head .s-right { margin-left: auto; }
 
-  .ds-stat {
-    background:var(--bg-card,var(--bg-secondary)); border:1px solid var(--border-subtle);
-    border-radius:var(--radius-md); padding:var(--space-3) var(--space-4);
-  }
-  .ds-stat__sub {
-    font-size:11px; color:var(--text-tertiary); margin-top:2px;
-  }
+/* actions: rows, not cards */
+.s-actions { display: grid; grid-template-columns: 1fr 1fr; column-gap: 48px; border-top: 1px solid var(--chalk); }
+.s-act { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 20px; align-items: center; padding: 20px 0;
+  border-bottom: 1px solid var(--chalk); }
+.s-act h3 { font-size: 16px; font-weight: 700; color: var(--flood); }
+.s-act p { grid-column: 1; font-size: 13px; color: var(--flood-2); line-height: 1.45; max-width: 52ch; }
+.s-act .s-cost { grid-column: 1; font-size: 12px; color: var(--mist); }
+.s-act .n-btn { grid-column: 2; grid-row: 1 / span 3; min-width: 96px; color: var(--flood); }
+.s-act[data-running] .n-btn { border-color: var(--sodium); color: var(--sodium); }
+.s-act[data-running] h3::after { content: " · running"; color: var(--sodium); font-weight: 600; }
+.s-credits { font-size: 13px; color: var(--flood-2); }
+.s-credits b { color: var(--flood); font-weight: 700; }
+.s-bar { display: inline-block; vertical-align: middle; width: 88px; height: 4px; border-radius: 4px; background: var(--chalk); margin-left: 10px; overflow: hidden; }
+.s-bar i { display: block; height: 100%; background: var(--flood-2); border-radius: 4px; }
 
-  /* Quick action cards grid */
-  .pipe-actions {
-    display:grid; grid-template-columns:repeat(3,1fr); gap:var(--space-3);
-    margin-bottom:var(--space-6);
-  }
-  @media (max-width:768px) { .pipe-actions { grid-template-columns:repeat(2,1fr); } }
+/* the match clock: each kickoff on its own track, the scheduler's three stages placed at their minutes */
+.s-next { font-size: var(--fs-lead); color: var(--flood); margin-bottom: 18px; line-height: 1.45; max-width: 70ch; }
+.s-next .num { color: var(--sodium); font-weight: 700; }
+.s-clock { display: grid; border-top: 1px solid var(--chalk); }
+.s-ko { display: grid; grid-template-columns: minmax(180px, 300px) minmax(0, 1fr); gap: 24px; align-items: center; padding: 16px 0;
+  border-bottom: 1px solid var(--chalk); }
+.s-ko .who { font-weight: 700; font-size: 15px; }
+.s-ko .when { font-size: 13px; color: var(--mist); margin-top: 2px; }
+.s-ko .when .num { color: var(--flood-2); }
+.s-ko[data-status="live"] .when, .s-ko[data-status="live"] .when .num { color: var(--edge-neg); font-weight: 600; }
+.s-track { position: relative; height: 46px; }
+.s-track::before { content: ""; position: absolute; left: 0; right: 0; top: 14px; height: 2px; background: var(--chalk); border-radius: 2px; }
+.s-stage { position: absolute; top: 0; transform: translateX(-50%); display: grid; justify-items: center; gap: 6px; font-size: 12px; color: var(--mist); white-space: nowrap; }
+.s-stage i { width: 12px; height: 12px; margin-top: 9px; border-radius: 50%; background: var(--night); border: 2px solid var(--chalk-2); }
+.s-stage b { font-weight: 600; color: var(--flood-2); }
+.s-stage[data-at="past"] i { background: var(--mist); border-color: var(--mist); }
+.s-stage[data-at="past"] b { color: var(--mist); font-weight: 500; }
+.s-stage[data-at="next"] i { border-color: var(--sodium); background: var(--sodium); box-shadow: 0 0 0 4px var(--sodium-soft); }
+.s-stage[data-at="next"] b { color: var(--sodium); }
+.s-stage.ko i { width: 4px; height: 20px; margin-top: 5px; border-radius: 2px; border: 0; background: var(--flood); }
+.s-now { position: absolute; top: 4px; width: 2px; height: 22px; margin-left: -1px; background: var(--sodium); border-radius: 2px; }
+.s-legend { margin-top: 12px; font-size: 12px; color: var(--mist); }
+.s-more { margin-top: 16px; }
 
-  .pipe-action {
-    background:var(--bg-card,var(--bg-secondary)); border:1px solid var(--border-subtle);
-    border-radius:var(--radius-md); padding:var(--space-4);
-    cursor:pointer; transition:all 0.15s; position:relative;
-    text-align:left; width:100%; font:inherit; color:inherit;
-  }
-  .pipe-action:hover { border-color:#3f3f46; background:var(--bg-tertiary); }
-  .pipe-action:disabled, .pipe-action[disabled] {
-    opacity:0.6; cursor:not-allowed; pointer-events:none;
-  }
-  .pipe-action__header { display:flex; align-items:center; gap:var(--space-2); margin-bottom:var(--space-2); }
-  .pipe-action__icon {
-    width:32px; height:32px; border-radius:var(--radius-sm);
-    display:flex; align-items:center; justify-content:center; flex-shrink:0;
-  }
-  .pipe-action__title { font-size:13px; font-weight:600; color:var(--text-primary); }
-  .pipe-action__cost { font-size:10px; color:var(--text-tertiary); font-family:var(--font-mono); }
-  .pipe-action__desc { font-size:11px; color:var(--text-tertiary); line-height:1.4; }
-  .pipe-action__spinner {
-    position:absolute; top:var(--space-3); right:var(--space-3);
-    display:none;
-  }
-  .pipe-action--running .pipe-action__spinner { display:block; }
-  .pipe-action--running { opacity:0.7; }
+/* panels: the live loop, notifications */
+.s-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; align-items: start; }
+.s-panel { background: var(--turf); border: 1px solid var(--chalk); border-radius: var(--r-card); padding: 28px; }
+.s-panel > h2 { font-family: var(--display); font-weight: 800; font-size: var(--fs-h3); line-height: 1; margin-bottom: 8px; }
+.s-panel > .s-say { font-size: 15px; color: var(--flood); line-height: 1.5; text-wrap: pretty; }
+.s-panel > .s-say small { display: block; color: var(--mist); font-size: 13px; margin-top: 4px; }
+.s-btns { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0 4px; }
+.s-btns .n-btn { color: var(--flood); }
+.s-field { padding: 16px 0; border-top: 1px solid var(--chalk); display: grid; gap: 10px; }
+.s-field:first-of-type { margin-top: 16px; }
+.s-field > .lab { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; font-size: 14px; font-weight: 600; color: var(--flood); }
+.s-field > .lab small { font-weight: 500; font-size: 12px; color: var(--mist); text-align: right; }
+.s-field > p { font-size: 12px; color: var(--mist); line-height: 1.45; }
+.s-saved { font-size: 12px; color: var(--mist); min-height: 16px; }
+.s-saved[data-kind="error"] { color: var(--edge-neg); }
 
-  /* Section cards (expandable) */
-  .pipe-section {
-    background:var(--bg-card,var(--bg-secondary)); border:1px solid var(--border-subtle);
-    border-radius:var(--radius-md); margin-bottom:var(--space-4);
-    overflow:hidden;
-  }
-  .pipe-section summary {
-    display:flex; align-items:center; justify-content:space-between;
-    padding:var(--space-4); cursor:pointer; user-select:none;
-    list-style:none;
-  }
-  .pipe-section summary::-webkit-details-marker { display:none; }
-  .pipe-section summary::after {
-    content:''; width:16px; height:16px; flex-shrink:0;
-    background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' stroke='%2371717a' viewBox='0 0 24 24'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M19 9l-7 7-7-7'/%3E%3C/svg%3E");
-    background-size:contain; transition:transform 0.2s;
-  }
-  .pipe-section[open] summary::after { transform:rotate(180deg); }
-  .pipe-section__title { font-size:14px; font-weight:600; color:var(--text-primary); }
-  .pipe-section__badge {
-    font-size:10px; padding:2px 8px; border-radius:var(--radius-sm);
-    font-weight:600; margin-left:var(--space-2);
-  }
-  .pipe-section__body { padding:0 var(--space-4) var(--space-4); }
+/* segmented choice: native radios */
+.s-seg { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 4px; border-radius: var(--r-pill); background: var(--night); border: 1px solid var(--chalk); }
+.s-seg label { position: relative; }
+.s-seg input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.s-seg span { display: inline-flex; align-items: center; min-height: 36px; padding: 0 14px; border-radius: var(--r-pill); font-size: 13px; font-weight: 600;
+  color: var(--flood-2); transition: background-color .15s ease, color .15s ease; }
+.s-seg input:checked + span { background: var(--flood); color: var(--night); }
+.s-seg input:focus-visible + span { outline: 2px solid var(--sodium); outline-offset: 2px; }
+@media (hover: hover) and (pointer: fine) { .s-seg input:not(:checked):hover + span { color: var(--flood); background: var(--turf-2); } }
 
-  /* Dashboard-style compact table — uses ds-data-table from design-system */
-  .ds-data-table .mono { font-family:var(--font-mono); font-size:11px; }
+/* switches: native checkboxes */
+.s-switch { appearance: none; -webkit-appearance: none; flex: none; width: 44px; height: 26px; border-radius: 13px; background: var(--night);
+  border: 1px solid var(--chalk-2); position: relative; cursor: pointer; transition: background-color .18s ease, border-color .18s ease; margin: 0; }
+.s-switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--mist);
+  transition: transform .2s var(--ease), background-color .18s ease; }
+.s-switch:checked { background: var(--flood); border-color: var(--flood); }
+.s-switch:checked::after { transform: translateX(18px); background: var(--night); }
+.s-switch:focus-visible { outline: 2px solid var(--sodium); outline-offset: 3px; }
+.s-switch[disabled] { opacity: .45; cursor: default; }
+.s-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 44px; }
+.s-row span { font-size: 14px; color: var(--flood); }
+.s-row span small { display: block; font-size: 12px; color: var(--mist); }
 
-  /* Status dots */
-  .dot { width:8px; height:8px; border-radius:50%; display:inline-block; flex-shrink:0; }
-  .dot--green { background:var(--green); }
-  .dot--amber { background:var(--amber); }
-  .dot--red { background:var(--red); }
-  .dot--gray { background:var(--text-tertiary); }
+.s-chan { display: grid; gap: 10px; margin-top: 16px; }
+.s-chan div { display: grid; grid-template-columns: 110px 1fr; gap: 12px; font-size: 14px; }
+.s-chan dt { color: var(--mist); }
+.s-chan dd { margin: 0; color: var(--flood); }
+.s-chan dd small { color: var(--mist); font-size: 12px; }
 
+.s-cats { width: 100%; border-collapse: collapse; font-size: 14px; }
+.s-cats th { font-size: 12px; font-weight: 600; color: var(--mist); text-align: center; padding: 0 0 8px; }
+.s-cats th:first-child { text-align: left; }
+.s-cats td { padding: 8px 0; border-top: 1px solid var(--chalk); vertical-align: middle; }
+.s-cats td:not(:first-child) { text-align: center; width: 76px; }
+.s-cats td small { display: block; color: var(--mist); font-size: 12px; }
+.s-input { color-scheme: dark; height: 40px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--chalk-2); background: var(--night);
+  color: var(--flood); font: 600 14px var(--text); }
+.s-input:focus-visible { outline: 2px solid var(--sodium); outline-offset: 2px; }
+select.s-input { appearance: none; -webkit-appearance: none; padding-right: 36px; cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23c9c6b8' stroke-width='2.5'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 14px center; }
+.s-qh { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 13px; color: var(--mist); }
 
-  /* Progress bar */
-  .pipe-progress { height:6px; background:var(--bg-tertiary); border-radius:3px; overflow:hidden; }
-  .pipe-progress__fill { height:100%; border-radius:3px; transition:width 0.3s; }
+/* jobs */
+.s-jobs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 40px; border-top: 1px solid var(--chalk); }
+.s-job { display: grid; grid-template-columns: 10px minmax(0,1fr) auto; gap: 12px; align-items: baseline; padding: 14px 0; border-bottom: 1px solid var(--chalk); }
+.s-job i { width: 8px; height: 8px; border-radius: 50%; background: var(--flood-2); transform: translateY(-1px); }
+.s-job[data-loaded="no"] i { background: transparent; border: 1.5px solid var(--mist); }
+.s-job b { font-weight: 600; font-size: 14px; overflow-wrap: anywhere; }
+.s-job b small { display: block; font-weight: 500; font-size: 12px; color: var(--mist); }
+.s-job span { font-size: 12px; color: var(--mist); text-align: right; white-space: nowrap; }
+.s-job span .num { color: var(--flood-2); }
+.s-run { margin-top: 18px; font-size: 14px; color: var(--flood-2); }
+.s-run b { color: var(--flood); }
 
-  /* Log viewer */
-  .pipe-log {
-    font-family:var(--font-mono); font-size:11px; line-height:1.6;
-    background:var(--bg-primary); border:1px solid var(--border-subtle);
-    border-radius:var(--radius-sm); padding:var(--space-3);
-    max-height:400px; overflow-y:auto; color:var(--text-secondary);
-  }
-  .pipe-log .log-ts { color:var(--text-tertiary); }
-  .pipe-log .log-err { color:var(--red); }
-  .pipe-log .log-warn { color:var(--amber); }
-  .pipe-log .log-ok { color:var(--green); }
+/* folds */
+.s-folds { margin-top: 72px; border-top: 1px solid var(--chalk); }
+.s-fold { border-bottom: 1px solid var(--chalk); }
+.s-fold > summary { list-style: none; display: flex; align-items: center; gap: 16px; min-height: 76px; cursor: pointer; padding: 8px 0; }
+.s-fold > summary::-webkit-details-marker { display: none; }
+.s-fold > summary h2 { font-family: var(--display); font-weight: 800; font-size: var(--fs-h3); line-height: 1; }
+.s-fold > summary p { color: var(--mist); font-size: 13px; }
+.s-fold > summary .chev { margin-left: auto; width: 40px; height: 40px; border-radius: 50%; border: 1px solid var(--chalk-2); display: grid; place-items: center;
+  flex: none; transition: transform .2s var(--ease); color: var(--flood-2); }
+.s-fold[open] > summary .chev { transform: rotate(90deg); }
+.s-fold > summary:focus-visible { outline: 2px solid var(--sodium); outline-offset: 4px; border-radius: 8px; }
+.s-fold-body { padding: 4px 0 32px; }
 
-  /* Cold start placeholder */
-  .pipe-empty {
-    text-align:center; padding:var(--space-8) var(--space-4);
-    color:var(--text-tertiary); font-size:13px;
-  }
-  .pipe-empty__icon { font-size:24px; margin-bottom:var(--space-2); opacity:0.5; }
+.s-list { display: grid; }
+.s-list > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 24px; padding: 14px 0; border-top: 1px solid var(--chalk); align-items: center; }
+.s-list > div:first-child { border-top: 0; }
+.s-list b { font-size: 14px; font-weight: 600; }
+.s-list p { grid-column: 1; font-size: 13px; color: var(--mist); line-height: 1.45; max-width: 80ch; overflow-wrap: anywhere; }
+.s-list .side { grid-column: 2; grid-row: 1 / span 2; font-size: 13px; color: var(--flood-2); text-align: right; white-space: nowrap; }
+.s-list .side .n-btn { color: var(--flood); height: 36px; padding: 0 14px; font-size: 13px; }
 
-  /* Toggle buttons for log viewer */
-  .pipe-tab {
-    font-size:11px; font-weight:600; padding:var(--space-1) var(--space-3);
-    border-radius:var(--radius-sm); border:1px solid var(--border-subtle);
-    background:transparent; color:var(--text-tertiary); cursor:pointer; transition:all 0.15s;
-  }
-  .pipe-tab.active { background:var(--accent-muted); border-color:var(--accent); color:var(--accent); }
+.s-notes { display: grid; }
+.s-notes button { all: unset; display: grid; grid-template-columns: 64px minmax(0,1fr) auto; gap: 16px; padding: 12px 0; border-top: 1px solid var(--chalk);
+  cursor: pointer; font-size: 13px; }
+.s-notes button:focus-visible { outline: 2px solid var(--sodium); outline-offset: 2px; border-radius: 6px; }
+.s-notes .t { color: var(--mist); }
+.s-notes .m b { display: block; color: var(--flood); font-weight: 600; font-size: 14px; }
+.s-notes .m span { color: var(--flood-2); display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+.s-notes button[aria-expanded="true"] .m span { -webkit-line-clamp: unset; white-space: pre-wrap; }
+.s-notes .c { color: var(--mist); font-size: 12px; white-space: nowrap; }
+.s-notes .day { font-size: 13px; font-weight: 700; color: var(--flood-2); padding: 18px 0 6px; }
+.s-notes [data-level="error"] .m b, .s-notes [data-level="critical"] .m b { color: var(--edge-neg); }
+.s-notes [data-level="warning"] .m b { color: var(--sodium); }
+
+/* logs */
+.s-logbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; }
+.s-logtabs { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; padding-bottom: 4px; margin-bottom: 14px; overscroll-behavior-x: contain; }
+.s-logtabs::-webkit-scrollbar { display: none; }
+.s-logtabs .n-chip { flex: none; }
+.s-logtabs .n-chip[aria-pressed="true"] { background: var(--flood); color: var(--night); border-color: var(--flood); }
+.s-logtabs .n-chip[aria-pressed="true"] small { color: var(--night); }
+.s-logtabs .n-chip small { color: var(--mist); font-weight: 500; }
+.s-logtabs .n-chip[data-empty] { opacity: .5; }
+.s-log { background: var(--night); border: 1px solid var(--chalk); border-radius: 16px; padding: 16px; max-height: 520px; overflow: auto;
+  font: 12px/1.6 ui-monospace, "SF Mono", Menlo, monospace; color: var(--flood-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.s-log .e { color: var(--edge-neg); }
+.s-log .w { color: var(--sodium); }
+.s-log .ts { color: var(--mist); }
+.s-log mark { background: var(--sodium); color: var(--night); border-radius: 2px; }
+.s-loginfo { font-size: 12px; color: var(--mist); margin-bottom: 10px; min-height: 16px; }
+
+/* the wait sheet */
+.s-wait-top { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 18px; }
+.s-wait-msg { margin-top: 16px; font-size: 15px; line-height: 1.45; }
+.s-wait-note { margin-top: 10px; font-size: 12px; color: var(--mist); }
+.s-ask p + p { margin-top: 10px; }
+.s-ask .cost { color: var(--mist); font-size: 13px; }
+.s-chanres { list-style: none; padding: 0; display: grid; gap: 10px; margin-top: 6px; }
+.s-chanres li { display: grid; grid-template-columns: 20px 1fr; gap: 8px; font-size: 14px; }
+.s-chanres li i { width: 10px; height: 10px; border-radius: 50%; margin-top: 6px; background: var(--edge-neg); }
+.s-chanres li[data-sent="true"] i { background: var(--real); }
+.s-chanres li small { display: block; color: var(--mist); font-size: 12px; }
+
+.s-skel-hero { height: 220px; margin-top: 64px; }
+.s-skel-rows { height: 260px; }
+
+@media (max-width: 1100px) {
+  .s-jobs { grid-template-columns: 1fr 1fr; }
+  .s-pair { grid-template-columns: 1fr; }
+}
+@media (max-width: 760px) {
+  .s-hero { grid-template-columns: 1fr; gap: 18px; padding-top: 32px; }
+  .s-hero::before { left: -200px; top: -200px; width: 560px; height: 520px; }
+  .s-lamp { width: 56px; height: 56px; margin-top: 0; box-shadow: 0 0 0 8px color-mix(in srgb, var(--lamp) 14%, transparent), 0 0 48px color-mix(in srgb, var(--lamp) 45%, transparent); }
+  .s-hero h1 { font-size: 48px; margin: 8px 0 16px; }
+  .s-issues li { font-size: 16px; }
+  .s-sec { margin-top: 48px; }
+  .s-head h2 { font-size: 30px; }
+  .s-head .s-right { margin-left: 0; }
+  .s-actions { grid-template-columns: 1fr; }
+  .s-act .n-btn { min-width: 76px; }
+  .s-bar { display: none; }
+  .s-seg span { padding: 0 11px; }
+  .s-ko { grid-template-columns: 1fr; gap: 10px; }
+  .s-panel { padding: 20px 18px; border-radius: 20px; }
+  .s-jobs { grid-template-columns: 1fr; }
+  .s-chan div { grid-template-columns: 90px 1fr; }
+  .s-notes button { grid-template-columns: 48px minmax(0,1fr); }
+  .s-notes .c { display: none; }
+  .s-list > div { grid-template-columns: 1fr; }
+  .s-list .side { grid-column: 1; grid-row: auto; text-align: left; white-space: normal; }
+  .s-fold > summary h2 { font-size: 24px; }
+  .s-fold > summary p { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .s-lamp, .s-switch, .s-switch::after, .s-fold > summary .chev { transition: none; }
+}
 </style>
 {% endblock %}
 
 {% block content %}
-<!-- Loading State -->
-<div id="loading" style="text-align:center;padding:80px 16px;color:var(--text-tertiary);">Loading pipeline data...</div>
-
-<!-- Main Content (hidden until loaded) -->
-<div id="pipe-content" class="hidden">
-
-  <!-- ═══ SECTION 1: STATUS BAR ═══ -->
-  <div class="pipe-status-bar">
-    <div class="ds-stat">
-      <div class="ds-stat__label">Pipeline Status</div>
-      <div class="ds-stat__value" id="ps-status">--</div>
-      <div class="ds-stat__sub" id="ps-status-sub"></div>
+<div id="system" aria-busy="true">
+  <section class="s-hero" id="s-hero" data-level="unknown" aria-labelledby="s-h1">
+    <div class="s-lamp" aria-hidden="true"></div>
+    <div>
+      <p class="s-when" id="s-when">Reading the health report…</p>
+      <h1 id="s-h1">Checking.</h1>
+      <ul class="s-issues" id="s-issues"></ul>
+      <div class="s-money" id="s-money"></div>
+      <p class="s-same" id="s-same">This is the verdict the dot in the top bar shows: the monitor's health report and the league-table check, read as they are.</p>
+      <div class="s-behind" id="s-behind" role="status"></div>
     </div>
-    <div class="ds-stat">
-      <div class="ds-stat__label">Last Run</div>
-      <div class="ds-stat__value" id="ps-lastrun">--</div>
-      <div class="ds-stat__sub" id="ps-lastrun-sub" title=""></div>
+  </section>
+
+  <section class="s-sec" aria-labelledby="s-act-h">
+    <div class="s-head"><h2 id="s-act-h">Actions</h2><p class="s-credits" id="s-credits"></p></div>
+    <div class="s-actions" id="s-actions">
+      <div class="s-act" data-action="smart"><h3>Smart refresh</h3><p>New results, bets settled, prices on disk analysed again, unseen fixtures predicted. Buys odds only on the full plan.</p>
+        <div class="s-cost" data-cost="smart_refresh"></div>
+        <button type="button" class="n-btn" onclick="runAction('smart')">Run</button></div>
+      <div class="s-act" data-action="settle"><h3>Settle bets</h3><p>Fetch the scores of finished matches and settle the bets on them. Nothing else.</p>
+        <div class="s-cost" data-cost="settle"></div>
+        <button type="button" class="n-btn" onclick="runAction('settle')">Run</button></div>
+      <div class="s-act" data-action="snapshot"><h3>Odds snapshot</h3><p>Keep a dated copy of the prices on disk and take each price's movement again. No request.</p>
+        <div class="s-cost" data-cost="snapshot"></div>
+        <button type="button" class="n-btn" onclick="runAction('snapshot')">Run</button></div>
+      <div class="s-act" data-action="pipeline"><h3>Full pipeline run</h3><p>The whole run: odds, features, predictions, the bet slip, grading. Takes several minutes.</p>
+        <div class="s-cost" data-cost="pipeline"></div>
+        <button type="button" class="n-btn" onclick="runAction('pipeline')">Run</button></div>
+      <div class="s-act" data-action="extra"><h3>Extra markets</h3><p>Both teams to score, draw no bet, alternate lines, for every upcoming match.</p>
+        <div class="s-cost" data-cost="extra_markets"></div>
+        <button type="button" class="n-btn" onclick="runAction('extra')">Run</button></div>
+      <div class="s-act" data-action="record"><h3>Match record</h3><p>Ask ESPN for the matches that are new and parse them into the record. Free.</p>
+        <div class="s-cost">no credits</div>
+        <button type="button" class="n-btn" onclick="runAction('record')">Run</button></div>
     </div>
-    <div class="ds-stat">
-      <div class="ds-stat__label">API Credits</div>
-      <div class="ds-stat__value" id="ps-credits">--</div>
-      <div class="ds-stat__sub" id="ps-credits-sub">
-        <div class="pipe-progress" style="width:100px;margin-top:4px;">
-          <div id="ps-credits-bar" class="pipe-progress__fill" style="width:0%;background:var(--accent);"></div>
-        </div>
+  </section>
+
+  <section class="s-sec" aria-labelledby="s-clock-h">
+    <div class="s-head"><h2 id="s-clock-h">The match clock</h2><p id="s-clock-sub">The kickoffs the scheduler acts on, and when it acts. Italy time.</p></div>
+    <p class="s-next" id="s-next"></p>
+    <div class="s-clock" id="s-clock"><div class="n-skel s-skel-rows"></div></div>
+    <div class="s-more" id="s-more"></div>
+    <p class="s-legend" id="s-legend"></p>
+  </section>
+
+  <div class="s-sec s-pair">
+    <section class="s-panel" id="s-live" aria-labelledby="s-live-h">
+      <h2 id="s-live-h">Live loop</h2>
+      <p class="s-say" id="s-live-say">Reading the loop's status…</p>
+      <div class="s-btns">
+        <button type="button" class="n-btn" id="s-poll" onclick="pollLiveNow(this)">Poll now</button>
+        <button type="button" class="n-btn" id="s-loop" onclick="toggleLoop(this)" disabled>Start the loop</button>
       </div>
-    </div>
-    <div class="ds-stat">
-      <div class="ds-stat__label">Bankroll</div>
-      <div class="ds-stat__value" id="ps-bankroll">--</div>
-      <div class="ds-stat__sub" id="ps-bankroll-sub"><a href="/" style="color:var(--accent);font-size:10px;">Dashboard &rarr;</a></div>
-    </div>
-    <div class="ds-stat">
-      <div class="ds-stat__label">Settled</div>
-      <div class="ds-stat__value" id="ps-settled">--</div>
-      <div class="ds-stat__sub" id="ps-settled-sub"></div>
-    </div>
-    <div class="ds-stat">
-      <div class="ds-stat__label">Next Match</div>
-      <div class="ds-stat__value" id="ps-nextmatch" style="font-size:14px;">--</div>
-      <div class="ds-stat__sub" id="ps-nextmatch-sub"></div>
-    </div>
+      <p class="s-cost-live" style="font-size:12px;color:var(--mist)">Poll now: <span data-cost="live_poll"></span></p>
+      <div class="s-field">
+        <div class="lab" id="s-int-l">Prices, poll every</div>
+        <div class="s-seg" role="radiogroup" aria-labelledby="s-int-l" data-group="interval" data-key="interval"></div>
+      </div>
+      <div class="s-field">
+        <div class="lab" id="s-fast-l">Score and minute, read every <small>ESPN, no credits</small></div>
+        <div class="s-seg" role="radiogroup" aria-labelledby="s-fast-l" data-group="fast_interval" data-key="fast_interval"></div>
+      </div>
+      <div class="s-field">
+        <div class="lab" id="s-goal-l">Goal pings on Telegram</div>
+        <div class="s-seg" role="radiogroup" aria-labelledby="s-goal-l" data-group="goal_pings" data-key="goal_pings"></div>
+      </div>
+      <div class="s-field">
+        <div class="lab" id="s-ip-l">In-play paper picks</div>
+        <div class="s-seg" role="radiogroup" aria-labelledby="s-ip-l" data-group="inplay_pings" data-key="inplay_pings"></div>
+        <p id="s-ip-note"></p>
+      </div>
+      <p class="s-saved" id="s-live-saved" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="s-panel" id="s-notif" aria-labelledby="s-notif-h">
+      <h2 id="s-notif-h">Notifications</h2>
+      <p class="s-say" id="s-notif-say">Reading the channels…</p>
+      <dl class="s-chan" id="s-chan"></dl>
+      <div class="s-btns">
+        <button type="button" class="n-btn" id="s-test" onclick="sendTestNotification(this)">Send a test card</button>
+        <button type="button" class="n-btn" id="s-digest" onclick="sendDigestNow(this)">Send the digest now</button>
+      </div>
+      <div class="s-field">
+        <label class="s-row" for="s-mute"><span>Mute everything<small>Nothing is sent on any channel</small></span>
+          <input type="checkbox" role="switch" class="s-switch" id="s-mute" onchange="updateMuteAll(this.checked)" disabled></label>
+      </div>
+      <div class="s-field">
+        <label class="s-row" for="s-qh"><span>Quiet hours<small>A live card for a match with a bet still comes through</small></span>
+          <input type="checkbox" role="switch" class="s-switch" id="s-qh" onchange="updateQuietHours()" disabled></label>
+        <div class="s-qh"><label for="s-qh-start">From</label><input type="time" class="s-input num" id="s-qh-start" onchange="updateQuietHours()">
+          <label for="s-qh-end">to</label><input type="time" class="s-input num" id="s-qh-end" onchange="updateQuietHours()"><span>on this Mac's clock</span></div>
+      </div>
+      <div class="s-field">
+        <div class="lab">What goes where</div>
+        <table class="s-cats"><thead><tr><th scope="col">Kind</th><th scope="col">This Mac</th><th scope="col">Telegram</th></tr></thead>
+          <tbody id="s-cats"></tbody></table>
+      </div>
+      <div class="s-field">
+        <label class="lab" for="s-sound">Sound on this Mac</label>
+        <select class="s-input" id="s-sound" onchange="updateSound(this.value)" style="justify-self:start">
+          <option value="Basso">Basso</option><option value="Glass">Glass</option><option value="Ping">Ping</option><option value="Pop">Pop</option>
+          <option value="Purr">Purr</option><option value="Sosumi">Sosumi</option><option value="Tink">Tink</option>
+        </select>
+      </div>
+      <p class="s-saved" id="s-notif-saved" role="status" aria-live="polite"></p>
+    </section>
   </div>
 
-  <!-- ═══ SECTION 2: QUICK ACTIONS ═══ -->
-  <div class="pipe-actions" id="quick-actions-grid">
-    <!-- Odds Snapshot -->
-    <button type="button" class="pipe-action" id="act-snapshot" onclick="runAction('/api/refresh/snapshot','act-snapshot','Odds Snapshot')">
-      <div class="pipe-action__spinner"><svg class="animate-spin" width="16" height="16" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg></div>
-      <div class="pipe-action__header">
-        <div class="pipe-action__icon" style="background:rgba(74,222,128,0.1);">
-          <svg width="16" height="16" fill="none" stroke="var(--green)" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
-        </div>
-        <div>
-          <div class="pipe-action__title">Odds Snapshot</div>
-          <div class="pipe-action__cost" data-cost="snapshot">--</div>
-        </div>
+  <section class="s-sec" aria-labelledby="s-jobs-h">
+    <div class="s-head"><h2 id="s-jobs-h">Scheduled jobs</h2><p id="s-jobs-sub">launchd runs these. This page starts none of them on a clock.</p></div>
+    <div class="s-jobs" id="s-jobs"><div class="n-skel s-skel-rows"></div></div>
+    <p class="s-run" id="s-run"></p>
+  </section>
+
+  <div class="s-folds">
+    <details class="s-fold" id="f-autos">
+      <summary><h2>Automations</h2><p id="f-autos-sub">The steps that ride inside the jobs</p><span class="chev" aria-hidden="true"></span></summary>
+      <div class="s-fold-body"><div class="s-list" id="s-autos"></div></div>
+    </details>
+    <details class="s-fold" id="f-data">
+      <summary><h2>Data files</h2><p>How old each file is, and the button that refreshes it</p><span class="chev" aria-hidden="true"></span></summary>
+      <div class="s-fold-body">
+        <p class="s-legend" style="margin:0 0 8px">Whether an age is a problem is the health report's call, at the top of the page.</p>
+        <div class="s-list" id="s-data"></div>
       </div>
-      <div class="pipe-action__desc">Keep a dated copy of the prices on disk and take each price's movement again. No request.</div>
-    </button>
-
-    <!-- Full Pipeline -->
-    <button type="button" class="pipe-action" id="act-pipeline" onclick="runAction('/api/refresh','act-pipeline','Full Pipeline')">
-      <div class="pipe-action__spinner"><svg class="animate-spin" width="16" height="16" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg></div>
-      <div class="pipe-action__header">
-        <div class="pipe-action__icon" style="background:rgba(129,140,248,0.1);">
-          <svg width="16" height="16" fill="none" stroke="var(--accent)" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
-        </div>
-        <div>
-          <div class="pipe-action__title">Full Pipeline</div>
-          <div class="pipe-action__cost" data-cost="pipeline">--</div>
-        </div>
+    </details>
+    <details class="s-fold" id="f-notes">
+      <summary><h2>Notification history</h2><p id="f-notes-sub">The last 20 cards</p><span class="chev" aria-hidden="true"></span></summary>
+      <div class="s-fold-body">
+        <div class="s-logbar"><span class="s-credits" id="s-notes-stats"></span><button type="button" class="n-btn" style="margin-left:auto;color:var(--flood)" onclick="clearNotifHistory(this)">Clear the history</button></div>
+        <div class="s-notes" id="s-notes"></div>
       </div>
-      <div class="pipe-action__desc">The whole run: odds, features, predictions, the bet slip, grading.</div>
-    </button>
-
-    <!-- Extra Markets -->
-    <button type="button" class="pipe-action" id="act-extra" onclick="runAction('/api/refresh/extra-markets','act-extra','Extra Markets')">
-      <div class="pipe-action__spinner"><svg class="animate-spin" width="16" height="16" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg></div>
-      <div class="pipe-action__header">
-        <div class="pipe-action__icon" style="background:rgba(168,85,247,0.1);">
-          <svg width="16" height="16" fill="none" stroke="#a855f7" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"/></svg>
-        </div>
-        <div>
-          <div class="pipe-action__title">Extra Markets</div>
-          <div class="pipe-action__cost" data-cost="extra_markets">--</div>
-        </div>
-      </div>
-      <div class="pipe-action__desc">BTTS, DNB, O/U, alt lines for all upcoming matches.</div>
-    </button>
-
-    <!-- Poll Live -->
-    <button type="button" class="pipe-action" id="act-live" onclick="runAction('/api/live/trigger','act-live','Poll Live')">
-      <div class="pipe-action__spinner"><svg class="animate-spin" width="16" height="16" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg></div>
-      <div class="pipe-action__header">
-        <div class="pipe-action__icon" style="background:rgba(52,211,153,0.1);">
-          <svg width="16" height="16" fill="none" stroke="var(--emerald)" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"/></svg>
-        </div>
-        <div>
-          <div class="pipe-action__title">Poll Live</div>
-          <div class="pipe-action__cost" data-cost="live_poll">--</div>
-        </div>
-      </div>
-      <div class="pipe-action__desc">Check live scores, update in-play predictions.</div>
-    </button>
-
-    <!-- Settle Bets -->
-    <button type="button" class="pipe-action" id="act-settle" onclick="runSettle(this)">
-      <div class="pipe-action__spinner"><svg class="animate-spin" width="16" height="16" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg></div>
-      <div class="pipe-action__header">
-        <div class="pipe-action__icon" style="background:rgba(251,191,36,0.1);">
-          <svg width="16" height="16" fill="none" stroke="var(--amber)" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
-        </div>
-        <div>
-          <div class="pipe-action__title">Settle Bets</div>
-          <div class="pipe-action__cost" data-cost="settle">--</div>
-        </div>
-      </div>
-      <div class="pipe-action__desc">Check results and settle pending bets in bankroll.</div>
-    </button>
-
-    <!-- Smart Refresh -->
-    <button type="button" class="pipe-action" id="act-smart" onclick="runSmartRefresh(this)">
-      <div class="pipe-action__spinner"><svg class="animate-spin" width="16" height="16" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path></svg></div>
-      <div class="pipe-action__header">
-        <div class="pipe-action__icon" style="background:rgba(129,140,248,0.1);">
-          <svg width="16" height="16" fill="none" stroke="var(--accent)" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"/></svg>
-        </div>
-        <div>
-          <div class="pipe-action__title">Smart Refresh</div>
-          <div class="pipe-action__cost" data-cost="smart_refresh">--</div>
-        </div>
-      </div>
-      <div class="pipe-action__desc">Only refresh stale data sources. Buys odds only on the full plan.</div>
-    </button>
-  </div>
-
-  <!-- Action status line -->
-  <div id="action-status" class="hidden" style="margin:-12px 0 16px;padding:var(--space-3) var(--space-4);background:var(--bg-card,var(--bg-secondary));border:1px solid var(--border-subtle);border-radius:var(--radius-md);">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
-      <span id="action-status-label" style="font-size:12px;font-weight:600;color:var(--text-primary);"></span>
-      <span id="action-status-step" style="font-size:11px;font-family:var(--font-mono);color:var(--text-tertiary);"></span>
-    </div>
-    <div style="height:6px;background:var(--bg-tertiary);border-radius:3px;overflow:hidden;margin-bottom:6px;">
-      <div id="action-progress-bar" style="height:100%;background:var(--accent);border-radius:3px;transition:width 0.4s ease;width:0%;"></div>
-    </div>
-    <div id="action-steps-log" style="font-size:11px;font-family:var(--font-mono);color:var(--text-tertiary);max-height:120px;overflow-y:auto;line-height:1.6;"></div>
-  </div>
-
-  <!-- ═══ SECTION 3: SCHEDULING ═══ -->
-  <div class="pipe-section" style="margin-bottom:var(--space-4);">
-    <!-- launchd is the one schedule: its jobs, what rides inside them, the match clock -->
-    <div style="padding:var(--space-4);">
-      <div style="display:flex;align-items:center;gap:var(--space-3);margin-bottom:var(--space-3);">
-        <span class="pipe-section__title">Scheduling</span>
-        <span style="font-size:11px;color:var(--text-tertiary);font-weight:600;">launchd jobs</span>
-      </div>
-      <!-- Launchd jobs always visible (compact) -->
-      <div id="sched-launchd-jobs" style="display:grid;gap:4px;font-size:11px;margin-bottom:var(--space-3);"></div>
-      <!-- In-process automations (ride inside other jobs, no launchd row) -->
-      <div style="font-size:9px;text-transform:uppercase;color:var(--text-tertiary);letter-spacing:0.5px;margin-bottom:4px;">In-Process Automations</div>
-      <div id="sched-automations" style="display:grid;gap:4px;font-size:11px;margin-bottom:var(--space-3);"></div>
-      <!-- Match day windows always visible -->
-      <div id="sched-match-windows" style="margin-bottom:var(--space-3);"></div>
-    </div>
-  </div>
-
-  <!-- ═══ SECTION 4: DATA HEALTH ═══ -->
-  <details class="pipe-section" id="section-data-health">
-    <summary>
-      <div style="display:flex;align-items:center;gap:var(--space-2);">
-        <span class="pipe-section__title">Data Health</span>
-        <span id="dh-badge" class="pipe-section__badge" style="background:var(--bg-tertiary);color:var(--text-tertiary);">Loading</span>
-      </div>
-    </summary>
-    <div class="pipe-section__body" id="data-health-body">
-      <div class="pipe-empty"><div class="pipe-empty__icon">&#128202;</div>Awaiting first pipeline run</div>
-    </div>
-  </details>
-
-  <!-- ═══ SECTION 5: PIPELINE HISTORY ═══ -->
-  <details class="pipe-section" id="section-history">
-    <summary>
-      <div style="display:flex;align-items:center;gap:var(--space-2);">
-        <span class="pipe-section__title">Pipeline History</span>
-        <span id="ph-badge" class="pipe-section__badge" style="background:var(--bg-tertiary);color:var(--text-tertiary);">--</span>
-      </div>
-    </summary>
-    <div class="pipe-section__body" id="history-body">
-      <div class="pipe-empty"><div class="pipe-empty__icon">&#128337;</div>Awaiting first pipeline run</div>
-    </div>
-  </details>
-
-  <!-- ═══ SECTION 6: HEALTH MONITOR ═══ -->
-  <details class="pipe-section" id="section-health-monitor">
-    <summary>
-      <div style="display:flex;align-items:center;gap:var(--space-2);">
-        <span class="pipe-section__title">Health Monitor</span>
-        <span id="hm-badge" class="pipe-section__badge" style="background:var(--bg-tertiary);color:var(--text-tertiary);">--</span>
-      </div>
-    </summary>
-    <div class="pipe-section__body" id="health-monitor-body">
-      <div class="pipe-empty"><div class="pipe-empty__icon">&#128153;</div>Awaiting health check data</div>
-    </div>
-  </details>
-
-  <!-- ═══ SECTION 6.5: NOTIFICATIONS ═══ -->
-  <details class="pipe-section" id="section-notifications">
-    <summary>
-      <div style="display:flex;align-items:center;gap:var(--space-2);">
-        <span class="pipe-section__title">Notifications</span>
-        <span id="notif-badge" class="pipe-section__badge" style="background:var(--bg-tertiary);color:var(--text-tertiary);">--</span>
-      </div>
-    </summary>
-    <div class="pipe-section__body" id="notifications-body">
-
-      <!-- Channel Status + Actions row -->
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-3);margin-bottom:var(--space-4);">
-        <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-          <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Channels</div>
-          <div id="notif-channels" style="display:flex;flex-direction:column;gap:4px;">
-            <div style="display:flex;align-items:center;gap:6px;font-size:11px;">
-              <span class="dot dot--green"></span>
-              <span style="color:var(--text-secondary);">macOS — Always on</span>
-            </div>
-            <div id="notif-telegram-status" style="display:flex;flex-direction:column;gap:2px;">
-              <div style="display:flex;align-items:center;gap:6px;font-size:11px;">
-                <span class="dot dot--gray"></span>
-                <span style="color:var(--text-secondary);">Telegram — Checking...</span>
-              </div>
-              <div id="notif-telegram-detail" style="font-size:10px;color:var(--text-tertiary);padding-left:14px;"></div>
-            </div>
+    </details>
+    <details class="s-fold" id="f-logs">
+      <summary><h2>Logs</h2><p id="f-logs-sub">Every log file, newest line first</p><span class="chev" aria-hidden="true"></span></summary>
+      <div class="s-fold-body">
+        <div class="s-logtabs" id="s-logtabs" role="group" aria-label="Log file"></div>
+        <div class="s-logbar">
+          <input class="s-input" id="log-search" type="search" placeholder="Search this log" aria-label="Search this log" oninput="debouncedLogSearch()" style="flex:1;min-width:160px;max-width:320px">
+          <div class="s-seg" role="radiogroup" aria-label="Level">
+            <label><input type="radio" name="log-level" value="" checked onchange="loadLogContent()"><span>All</span></label>
+            <label><input type="radio" name="log-level" value="error" onchange="loadLogContent()"><span>Errors</span></label>
+            <label><input type="radio" name="log-level" value="warning" onchange="loadLogContent()"><span>Warnings</span></label>
           </div>
-        </div>
-        <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);display:flex;flex-direction:column;justify-content:space-between;">
-          <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Actions</div>
-          <div style="display:flex;gap:var(--space-2);flex-wrap:wrap;">
-            <button onclick="sendTestNotification(this)" class="btn btn--secondary btn--sm" style="font-size:11px;padding:4px 12px;">
-              Test Notification
-            </button>
-            <button onclick="sendDigestNow(this)" class="btn btn--secondary btn--sm" style="font-size:11px;padding:4px 12px;">
-              Send Digest Now
-            </button>
-          </div>
-          <!-- Mute All Toggle -->
-          <div style="display:flex;align-items:center;gap:var(--space-2);margin-top:var(--space-2);">
-            <label style="font-size:11px;color:var(--text-secondary);display:flex;align-items:center;gap:6px;cursor:pointer;">
-              <input type="checkbox" id="notif-mute-all" onchange="updateMuteAll(this.checked)" style="cursor:pointer;">
-              Mute All Notifications
-            </label>
-          </div>
-        </div>
-      </div>
-
-      <!-- Category Preferences -->
-      <div style="margin-bottom:var(--space-4);">
-        <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Category Preferences</div>
-        <table class="ds-data-table" id="notif-prefs-table">
-          <thead>
-            <tr>
-              <th>Category</th>
-              <th style="text-align:center;">macOS</th>
-              <th style="text-align:center;">Telegram</th>
-              <th>Description</th>
-            </tr>
-          </thead>
-          <tbody id="notif-prefs-body">
-            <!-- Populated by JS -->
-          </tbody>
-        </table>
-      </div>
-
-      <!-- Quiet Hours + Sound -->
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-3);margin-bottom:var(--space-4);">
-        <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-          <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Quiet Hours</div>
-          <div style="font-size:10px;color:var(--text-tertiary);margin-bottom:var(--space-2);">During quiet hours, only <strong>alert</strong> and <strong>live</strong> categories send Telegram. macOS always sends.</div>
-          <div style="display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;">
-            <label style="font-size:11px;color:var(--text-secondary);display:flex;align-items:center;gap:6px;cursor:pointer;">
-              <input type="checkbox" id="notif-qh-enabled" onchange="updateQuietHours()" style="cursor:pointer;">
-              Enabled
-            </label>
-            <input type="time" id="notif-qh-start" value="23:00" onchange="updateQuietHours()" style="font-size:11px;background:var(--bg-secondary);color:var(--text-primary);border:1px solid var(--border);border-radius:var(--radius-sm);padding:2px 6px;">
-            <span style="font-size:11px;color:var(--text-tertiary);">to</span>
-            <input type="time" id="notif-qh-end" value="07:00" onchange="updateQuietHours()" style="font-size:11px;background:var(--bg-secondary);color:var(--text-primary);border:1px solid var(--border);border-radius:var(--radius-sm);padding:2px 6px;">
-          </div>
-        </div>
-        <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-          <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">macOS Sound</div>
-          <select id="notif-sound" onchange="updateSound(this.value)" style="font-size:11px;background:var(--bg-secondary);color:var(--text-primary);border:1px solid var(--border);border-radius:var(--radius-sm);padding:4px 8px;cursor:pointer;">
-            <option value="Basso">Basso (default)</option>
-            <option value="Glass">Glass</option>
-            <option value="Ping">Ping</option>
-            <option value="Pop">Pop</option>
-            <option value="Purr">Purr</option>
-            <option value="Sosumi">Sosumi</option>
-            <option value="Tink">Tink</option>
+          <select class="s-input" id="log-lines" aria-label="Lines" onchange="loadLogContent()">
+            <option value="100" selected>100 lines</option><option value="200">200 lines</option><option value="500">500 lines</option>
+            <option value="1000">1,000 lines</option><option value="5000">All (5,000)</option>
           </select>
         </div>
-      </div>
-
-      <!-- Notification Stats -->
-      <div style="margin-bottom:var(--space-4);">
-        <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Statistics</div>
-        <div id="notif-stats" style="display:grid;grid-template-columns:repeat(4, 1fr);gap:var(--space-2);">
-          <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-2);text-align:center;">
-            <div style="font-size:18px;font-weight:700;color:var(--text-primary);" id="notif-stat-today">--</div>
-            <div style="font-size:10px;color:var(--text-tertiary);">Today</div>
-          </div>
-          <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-2);text-align:center;">
-            <div style="font-size:18px;font-weight:700;color:var(--text-primary);" id="notif-stat-week">--</div>
-            <div style="font-size:10px;color:var(--text-tertiary);">This Week</div>
-          </div>
-          <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-2);">
-            <div style="font-size:10px;color:var(--text-tertiary);margin-bottom:2px;">By Category</div>
-            <div id="notif-stat-categories" style="font-size:10px;color:var(--text-secondary);">--</div>
-          </div>
-          <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-2);">
-            <div style="font-size:10px;color:var(--text-tertiary);margin-bottom:2px;">By Channel</div>
-            <div id="notif-stat-channels" style="font-size:10px;color:var(--text-secondary);">--</div>
-          </div>
+        <div class="s-logbar">
+          <button type="button" class="n-chip" onclick="copyLogs('recent')">Copy the last 24h</button>
+          <button type="button" class="n-chip" onclick="copyLogs('errors')">Copy unique errors</button>
+          <button type="button" class="n-chip" onclick="copyLogs('all')">Copy what is shown</button>
+          <button type="button" class="n-chip" onclick="clearCurrentLog()" style="margin-left:auto">Clear this log</button>
+          <button type="button" class="n-chip" onclick="clearAllLogs()">Clear every log</button>
         </div>
+        <p class="s-loginfo" id="log-info" role="status" aria-live="polite"></p>
+        <div class="s-log" id="log-content" tabindex="0" aria-label="Log lines">Open a log above.</div>
       </div>
-
-      <!-- Recent History -->
-      <div>
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:var(--space-2);">
-          <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);font-weight:600;">Recent Notifications</div>
-          <button onclick="clearNotifHistory(this)" class="btn btn--secondary btn--sm" style="font-size:10px;padding:2px 8px;color:var(--red);">
-            Clear History
-          </button>
-        </div>
-        <div id="notif-history" style="max-height:400px;overflow-y:auto;">
-          <div style="font-size:11px;color:var(--text-tertiary);padding:var(--space-3);text-align:center;">Loading...</div>
-        </div>
-      </div>
-
-    </div>
-  </details>
-
-  <!-- ═══ SECTION 7: MODEL & FEEDBACK ═══ -->
-  <details class="pipe-section" id="section-model">
-    <summary>
-      <div style="display:flex;align-items:center;gap:var(--space-2);">
-        <span class="pipe-section__title">Model &amp; Feedback</span>
-        <span id="mf-badge" class="pipe-section__badge" style="background:var(--bg-tertiary);color:var(--text-tertiary);">--</span>
-      </div>
-    </summary>
-    <div class="pipe-section__body" id="model-body">
-      <div class="pipe-empty"><div class="pipe-empty__icon">&#129302;</div>Awaiting model data</div>
-    </div>
-  </details>
-
-  <!-- ═══ SECTION 8: LOGS ═══ -->
-  <details class="pipe-section" id="section-logs">
-    <summary>
-      <div style="display:flex;align-items:center;gap:var(--space-2);">
-        <span class="pipe-section__title">Logs</span>
-        <span id="logs-badge" class="pipe-section__badge" style="background:var(--bg-tertiary);color:var(--text-tertiary);">--</span>
-      </div>
-    </summary>
-    <div class="pipe-section__body" id="logs-body">
-      <!-- Log file tabs (populated dynamically) -->
-      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:var(--space-3);" id="log-tabs"></div>
-      <!-- Controls row -->
-      <div style="display:flex;align-items:center;gap:var(--space-3);margin-bottom:var(--space-3);flex-wrap:wrap;">
-        <input id="log-search" type="text" placeholder="Search logs..." oninput="debouncedLogSearch()" class="input" style="flex:1;font-size:11px;background:var(--bg-tertiary);border-color:var(--border-subtle);padding:4px 8px;max-width:250px;min-width:120px;">
-        <select id="log-level-filter" onchange="loadLogContent()" class="input" style="font-size:11px;background:var(--bg-tertiary);border-color:var(--border-subtle);padding:4px 8px;">
-          <option value="">All levels</option>
-          <option value="error">Errors only</option>
-          <option value="warning">Warnings only</option>
-        </select>
-        <select id="log-lines" onchange="loadLogContent()" class="input" style="font-size:11px;background:var(--bg-tertiary);border-color:var(--border-subtle);padding:4px 8px;">
-          <option value="50">50 lines</option>
-          <option value="100" selected>100 lines</option>
-          <option value="200">200 lines</option>
-          <option value="500">500 lines</option>
-          <option value="1000">1000 lines</option>
-          <option value="5000">All (5000)</option>
-        </select>
-        <div style="display:flex;gap:4px;margin-left:auto;">
-          <button onclick="copyLogs('recent')" title="Copy last 24h of logs" style="font-size:10px;font-weight:600;padding:3px 10px;border-radius:4px;cursor:pointer;background:var(--accent-muted);color:var(--accent);border:1px solid var(--accent);transition:all 0.15s;">
-            Copy Recent
-          </button>
-          <button onclick="copyLogs('errors')" title="Copy unique errors only (deduplicated, newest first)" style="font-size:10px;font-weight:600;padding:3px 10px;border-radius:4px;cursor:pointer;background:rgba(248,113,113,0.1);color:var(--red);border:1px solid rgba(248,113,113,0.3);transition:all 0.15s;">
-            Copy Errors
-          </button>
-          <button onclick="clearCurrentLog()" title="Clear this log file" style="font-size:10px;font-weight:600;padding:3px 10px;border-radius:4px;cursor:pointer;background:rgba(248,113,113,0.08);color:var(--red);border:1px solid rgba(248,113,113,0.2);transition:all 0.15s;">
-            Clear Log
-          </button>
-          <button onclick="clearAllLogs()" title="Clear ALL log files" style="font-size:10px;font-weight:600;padding:3px 10px;border-radius:4px;cursor:pointer;background:rgba(248,113,113,0.08);color:var(--red);border:1px solid rgba(248,113,113,0.2);transition:all 0.15s;">
-            Clear All
-          </button>
-          <button onclick="copyLogs('all')" title="Copy everything visible" style="font-size:10px;font-weight:600;padding:3px 10px;border-radius:4px;cursor:pointer;background:var(--bg-tertiary);color:var(--text-tertiary);border:1px solid var(--border-subtle);transition:all 0.15s;">
-            Copy All
-          </button>
-        </div>
-      </div>
-      <div style="display:flex;align-items:center;gap:var(--space-3);margin-bottom:var(--space-2);">
-        <span id="log-info" style="font-size:10px;color:var(--text-tertiary);font-family:var(--font-mono);"></span>
-        <span id="log-copy-status" style="font-size:10px;color:var(--green);font-weight:600;display:none;"></span>
-      </div>
-      <div id="log-content" class="pipe-log">
-        <div style="color:var(--text-tertiary);">Select a log file above...</div>
-      </div>
-    </div>
-  </details>
+    </details>
+  </div>
 </div>
 {% endblock %}
 
 {% block scripts %}
 <script>
-// ═══════════════════════════════════════════════════════════════════════
-// PIPELINE PAGE — Complete rewrite
-// ═══════════════════════════════════════════════════════════════════════
+N.shell({ ownStatus: true });
 
-// ── Utility Functions ──────────────────────────────────
-function relTime(ts) {
-  if (!ts) return 'N/A';
-  const ms = Date.now() - new Date(ts).getTime();
-  const mins = Math.floor(ms / 60000);
-  if (mins < 1) return 'just now';
-  if (mins < 60) return mins + 'm ago';
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return hrs + 'h ago';
-  const days = Math.floor(hrs / 24);
-  return days + 'd ago';
+let SYS = null;          // the last /api/system/overview
+const RUNNING = {};      // action key -> {sheet, t0}
+
+// ── helpers ─────────────────────────────────────────────────────────
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function getJSON(url, opts) {
+  const r = await fetch(url, opts);
+  let body = null;
+  try { body = await r.json(); } catch (e) { body = null; }
+  if (!r.ok && !(body && typeof body === 'object')) throw new Error(`${url} answered ${r.status}`);
+  return body || {};
 }
 
-function fmtNum(n) {
-  if (n == null) return '--';
-  return Number(n).toLocaleString();
+function postJSON(url, payload) {
+  return getJSON(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}) });
 }
 
-function eurFmt(n) {
-  if (n == null) return '--';
-  return '\u20ac' + Number(n).toFixed(2);
+// "8 min ago" / "just now": the shared age, worded for a sentence
+function agoText(t, now) {
+  const a = N.time.age(t, now);
+  return a === 'just now' ? a : a + ' ago';
 }
 
-function dotClass(ageHours) {
-  if (ageHours == null) return 'dot--gray';
-  if (ageHours < 6) return 'dot--green';
-  if (ageHours < 12) return 'dot--amber';
-  return 'dot--red';
+// Italy time for an instant: "Today 18:00" or "Sat 12 Dec 18:00"
+function whenIt(iso) {
+  const t = N.time.ms(iso);
+  if (Number.isNaN(t)) return '';
+  return N.time.when(t).replace(' · ', ' ');
 }
 
-// The risk gate's own verdict (data.risk_gate, written by the engine). The page
-// used to grade the drawdown itself on two typed thresholds (10% / 15%) and
-// said "LOW risk" while the gate had the stakes halved.
-function gateLabel(gate, problem) {
-  if (!gate && problem) return { text: 'risk verdict unreadable', color: 'var(--amber)' };
-  if (!gate) return { text: 'no risk verdict on file', color: 'var(--text-tertiary)' };
-  if (!gate.allow_betting) return { text: 'betting paused', color: 'var(--red)' };
-  // a stopped family first: its real stakes are off, whatever the level is
-  const stopped = gate.stopped || [];
-  if (stopped.length) return { text: 'real stakes off: ' + stopped.join(', '), color: 'var(--red)' };
-  if (gate.reduce_stakes) {
-    const pct = Math.round((gate.stake_multiplier == null ? 1 : gate.stake_multiplier) * 100);
-    return { text: 'stakes at ' + pct + '%', color: 'var(--amber)' };
+const WORDS = ['No', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten'];
+
+// ── the verdict ─────────────────────────────────────────────────────
+// What the top of the page says, from /api/status's verdict alone. "All checks
+// pass" is said only when the verdict is ok AND carries no issue line.
+function heroView(status, problem) {
+  if (!status) {
+    return { level: 'unknown', title: 'Status unknown.', issues: [{ level: 'warning', text: problem || 'The status could not be read.' }] };
   }
-  return { text: 'no restriction', color: 'var(--green)' };
+  const issues = (status.issues || []).filter((i) => i && i.text);
+  const level = ['ok', 'warning', 'critical', 'unknown'].includes(status.level) ? status.level : 'unknown';
+  let title;
+  if (level === 'unknown') title = 'Status unknown.';
+  else if (level === 'critical') title = issues.length > 1 ? `Something is broken, and ${WORDS[Math.min(issues.length - 1, 10)].toLowerCase()} more.` : 'Something is broken.';
+  else if (level === 'warning') {
+    const n = Math.max(issues.length, 1);
+    title = n === 1 ? 'One thing needs a look.' : `${n <= 10 ? WORDS[n] : n} things need a look.`;
+  } else title = issues.length ? 'The report has notes.' : 'All checks pass.';
+  return { level, title, issues };
 }
 
-// ── ACTION HANDLERS ──────────────────────────────────────
-// ── Progress Panel helpers ──
-function showProgress(label, step, total, message, stepsDone) {
-  const panel = document.getElementById('action-status');
-  panel.classList.remove('hidden');
-  document.getElementById('action-status-label').textContent = label;
-  const pct = total > 0 ? Math.round((step / total) * 100) : 0;
-  document.getElementById('action-status-step').textContent = `Step ${step}/${total} (${pct}%)`;
-  document.getElementById('action-progress-bar').style.width = pct + '%';
-  if (message) {
-    const logEl = document.getElementById('action-steps-log');
-    // Build log from steps done
-    if (stepsDone && stepsDone.length) {
-      logEl.innerHTML = stepsDone.map((s, i) => {
-        const done = i < stepsDone.length - 1 || step >= total;
-        const icon = done ? '<span style="color:var(--green)">&#10003;</span>' : '<span style="color:var(--accent)">&#9679;</span>';
-        return `${icon} ${s}`;
-      }).join('<br>');
-      logEl.scrollTop = logEl.scrollHeight;
-    } else {
-      logEl.innerHTML = `<span style="color:var(--accent)">&#9679;</span> ${message}`;
-    }
-  }
+// The risk gate's own verdict, as a line, or null when it restricts nothing.
+// It is read from the gate's file; this page never decides a stake.
+function gateLine(gate, problem) {
+  if (problem) return { level: 'warning', text: `The risk gate's verdict could not be read: ${problem}. Nothing here says the stakes are whole.` };
+  if (!gate) return { level: 'quiet', text: 'No risk verdict on file yet: the betting engine writes one at its next run.' };
+  if (!gate.allow_betting) return { level: 'critical', text: `Betting paused: ${gate.reason || 'no reason given'}. Every selection goes on paper.` };
+  const lines = [];
+  if ((gate.stopped || []).length) lines.push(`Real stakes off on ${gate.stopped.join(', ')}: its selections go on paper.`);
+  if (gate.reduce_stakes) lines.push(`Stakes at ${Math.round((gate.stake_multiplier ?? 1) * 100)}%: ${gate.reason || 'no reason given'}`);
+  return lines.length ? { level: 'warning', text: lines.join(' ') } : null;
 }
 
-function finishProgress(label, success, message) {
-  const pct = success ? 100 : 0;
-  document.getElementById('action-status-label').textContent = label;
-  document.getElementById('action-status-step').textContent = success ? 'Done' : 'Failed';
-  document.getElementById('action-progress-bar').style.width = pct + '%';
-  document.getElementById('action-progress-bar').style.background = success ? 'var(--green)' : 'var(--red)';
-  if (message) {
-    const logEl = document.getElementById('action-steps-log');
-    logEl.innerHTML += `<br><span style="color:${success ? 'var(--green)' : 'var(--red)'};font-weight:600;">${message}</span>`;
-  }
-  // Reset bar color after 5s
-  setTimeout(() => {
-    document.getElementById('action-progress-bar').style.background = 'var(--accent)';
-  }, 5000);
+const RANK = { unknown: 0, ok: 1, warning: 2, critical: 3 };
+
+function heroHtml(status, problem) {
+  const v = heroView(status, problem);
+  const items = v.issues.length
+    ? v.issues.map((i) => `<li data-level="${i.level === 'critical' ? 'critical' : 'warning'}">${N.esc(i.text)}</li>`).join('')
+    : '<li class="quiet">The monitor\'s last report found nothing wrong, and every played match is in the league table.</li>';
+  return { level: v.level, title: v.title, items };
 }
 
-async function runAction(url, elId, label) {
-  const card = document.getElementById(elId);
-  if (!card || card.classList.contains('pipe-action--running')) return;
-  card.classList.add('pipe-action--running');
-  card.setAttribute('disabled', '');
-  showProgress(label, 0, 1, 'Starting...', []);
-
-  try {
-    const res = await fetch(url, { method: 'POST' });
-    const data = await res.json();
-
-    // A route that declines to spend says why; show it instead of polling a job that never started.
-    if (data.refused) {
-      finishProgress(label, false, data.message || 'Refused');
-      finishAction(card);
-      return;
-    }
-
-    if (url.includes('/refresh/snapshot')) { pollSnapshotStatus(card, label); return; }
-    if (url.includes('/refresh/extra-markets')) { pollExtraMarketsStatus(card, label); return; }
-    if (url.includes('/api/refresh') && !url.includes('extra') && !url.includes('snapshot') && !url.includes('smart')) {
-      pollPipelineStatus(card, label); return;
-    }
-
-    // Simple actions (poll live)
-    showProgress(label, 1, 1, '', ['Running...']);
-    finishProgress(label, data.ok || data.status === 'started',
-      data.ok ? 'Completed' : (data.error || JSON.stringify(data)));
-    finishAction(card);
-  } catch (e) {
-    finishProgress(label, false, e.message);
-    finishAction(card);
-  }
+// The top of the page: the verdict, and the risk gate beside it. A gate that cuts
+// the stakes never sits under "All checks pass" or a green lamp.
+function heroState(d) {
+  const h = heroHtml(d.status, (d.problems || {}).status);
+  const g = gateLine(d.risk_gate, d.risk_gate_problem);
+  const gl = g && g.level !== 'quiet' ? g.level : null;
+  let level = h.level, title = h.title;
+  if (gl && h.level !== 'unknown' && RANK[gl] > RANK[h.level]) level = gl;
+  if (gl && h.level === 'ok') title = g.level === 'critical' ? 'Checks pass. Betting is paused.' : 'Checks pass. Stakes are cut.';
+  const money = g ? `<h2>The risk gate</h2><ul class="s-issues"><li${g.level === 'quiet' ? ' class="quiet"' : ` data-level="${g.level}"`}>${N.esc(g.text)}</li></ul>` : '';
+  const same = gl
+    ? 'The dot in the top bar shows the health report and the league-table check. The risk gate is its own verdict, read from its own file: the dot does not carry it.'
+    : 'This is the verdict the dot in the top bar shows: the monitor\'s health report and the league-table check, read as they are.';
+  return { level, title, items: h.items, money, same };
 }
 
-function finishAction(card) {
-  card.classList.remove('pipe-action--running');
-  card.removeAttribute('disabled');
-  loadCredits();
+function renderHero(d) {
+  const hero = N.$('#s-hero');
+  const h = heroState(d);
+  hero.dataset.level = h.level;
+  N.patch(N.$('#s-money'), h.money);
+  N.patch(N.$('#s-same'), N.esc(h.same));
+  N.patch(N.$('#s-h1'), N.esc(h.title));
+  N.patch(N.$('#s-issues'), h.items);
+  const at = d.status && d.status.checked_at;
+  N.patch(N.$('#s-when'), at
+    ? `Health report taken <b data-ago="${N.esc(at)}"></b>, ${N.esc(whenIt(at))} ${N.esc(N.time.zone(N.time.ms(at)))}`
+    : 'No time on the health report');
 }
 
-async function pollSnapshotStatus(card, label) {
-  try {
-    const s = await fetch('/api/refresh/snapshot/status').then(r => r.json());
-    if (s.running) {
-      showProgress(label, 1, 2, 'Keeping the prices on file...', ['Keeping the prices on file...']);
-      setTimeout(() => pollSnapshotStatus(card, label), 2000); return;
-    }
-    const ok = s.result?.ok;
-    finishProgress(label, ok,
-      ok ? `Done: prices of ${s.result.matches} matches kept, ${s.result.tracked || 0} with a price history`
-         : `Failed: ${s.result?.error || 'unknown'}`);
-    finishAction(card);
-  } catch { setTimeout(() => pollSnapshotStatus(card, label), 3000); }
-}
-
-async function pollExtraMarketsStatus(card, label) {
-  try {
-    const s = await fetch('/api/refresh/status').then(r => r.json());
-    if (s.running) {
-      const step = s.step || 1;
-      showProgress(label, step, s.total || 10, s.message || 'Fetching markets...',
-        [`Fetching extra markets... ${s.step || ''}`]);
-      setTimeout(() => pollExtraMarketsStatus(card, label), 5000); return;
-    }
-    finishProgress(label, !s.error, s.error ? `Failed: ${s.error}` : 'All extra markets fetched');
-    finishAction(card);
-  } catch { setTimeout(() => pollExtraMarketsStatus(card, label), 5000); }
-}
-
-async function pollPipelineStatus(card, label) {
-  try {
-    const s = await fetch('/api/refresh/status').then(r => r.json());
-    if (s.running) {
-      const step = s.step || 0;
-      const total = s.total || 28;
-      showProgress(label, step, total, s.message || 'Running pipeline...',
-        s.steps_done || [`Step ${step}/${total}: ${s.message || 'Processing...'}`]);
-      setTimeout(() => pollPipelineStatus(card, label), 3000); return;
-    }
-    finishProgress(label, !s.error, s.error ? `Failed: ${s.error}` : 'Pipeline completed');
-    finishAction(card);
-    loadSystemData();
-  } catch { setTimeout(() => pollPipelineStatus(card, label), 3000); }
-}
-
-async function runSmartRefresh(triggerEl) {
-  const card = document.getElementById('act-smart');
-  if (card && card.classList.contains('pipe-action--running')) return;
-  if (card) { card.classList.add('pipe-action--running'); card.setAttribute('disabled',''); }
-  const hdrBtn = document.getElementById('btn-smart-refresh');
-  if (hdrBtn) hdrBtn.disabled = true;
-  showProgress('Smart Refresh', 0, 6, 'Starting...', []);
-
-  try {
-    await fetch('/api/refresh/smart', { method: 'POST' });
-    const poll = async () => {
-      try {
-        const s = await fetch('/api/refresh/smart/status').then(r => r.json());
-        if (s.running) {
-          const p = s.progress || {};
-          showProgress('Smart Refresh', p.step || 0, p.total || 6, p.message || 'Running...',
-            p.steps_done || []);
-          setTimeout(poll, 2000); return;
-        }
-        const ok = s.status !== 'error';
-        finishProgress('Smart Refresh', ok,
-          ok ? `Done — ${(s.new_results || []).length} results, ${(s.new_predictions || []).length} predictions`
-             : `Failed: ${s.error || 'unknown'}`);
-        if (card) finishAction(card);
-        if (hdrBtn) hdrBtn.disabled = false;
-        loadSystemData();
-      } catch { setTimeout(poll, 3000); }
-    };
-    setTimeout(poll, 1500);
-  } catch (e) {
-    finishProgress('Smart Refresh', false, e.message);
-    if (card) finishAction(card);
-    if (hdrBtn) hdrBtn.disabled = false;
-  }
-}
-
-async function runSettle(triggerEl) {
-  const card = document.getElementById('act-settle');
-  if (card && card.classList.contains('pipe-action--running')) return;
-  if (card) { card.classList.add('pipe-action--running'); card.setAttribute('disabled',''); }
-  const hdrBtn = document.getElementById('btn-settle-header');
-  if (hdrBtn) hdrBtn.disabled = true;
-  showProgress('Settle Bets', 0, 4, 'Starting...', []);
-
-  try {
-    await fetch('/api/settle', { method: 'POST' });
-    const poll = async () => {
-      try {
-        const s = await fetch('/api/settle/status').then(r => r.json());
-        if (s.running) {
-          const p = s.progress || {};
-          showProgress('Settle Bets', p.step || 0, p.total || 4, p.message || 'Settling...',
-            p.steps_done || []);
-          setTimeout(poll, 2000); return;
-        }
-        const r = s;
-        const ok = r.status !== 'error';
-        finishProgress('Settle Bets', ok,
-          ok ? `Settled ${r.settled || 0} bets (${r.won || 0}W / ${r.lost || 0}L)`
-             : `Failed: ${r.error || 'unknown'}`);
-        if (card) finishAction(card);
-        if (hdrBtn) hdrBtn.disabled = false;
-        loadSystemData();
-      } catch { setTimeout(poll, 3000); }
-    };
-    setTimeout(poll, 1500);
-  } catch (e) {
-    finishProgress('Settle Bets', false, e.message);
-    if (card) finishAction(card);
-    if (hdrBtn) hdrBtn.disabled = false;
-  }
-}
-
-
-// ── STATUS BAR ──────────────────────────────────────────
-function renderStatusBar(data) {
-  const freshness = data.data_freshness || {};
-  const bh = data.bankroll_health || {};
-
-  // Pipeline Status
-  const staleCount = Object.values(freshness).filter(v => {
-    if (typeof v === 'object' && v !== null) return v.fresh === false;
-    if (typeof v === 'string') return ((Date.now() - new Date(v).getTime()) / 3600000) > 12;
-    return false;
-  }).length;
-  const psEl = document.getElementById('ps-status');
-  const psSubEl = document.getElementById('ps-status-sub');
-  if (staleCount === 0 && Object.keys(freshness).length > 0) {
-    psEl.textContent = 'Healthy';
-    psEl.style.color = 'var(--green)';
-    psSubEl.textContent = 'All data fresh';
-  } else if (staleCount > 0) {
-    psEl.textContent = 'Stale';
-    psEl.style.color = 'var(--amber)';
-    psSubEl.textContent = staleCount + ' source' + (staleCount !== 1 ? 's' : '') + ' stale';
-  } else {
-    psEl.textContent = 'Unknown';
-    psEl.style.color = 'var(--text-tertiary)';
-    psSubEl.textContent = 'No data yet';
-  }
-
-  // Last Run
-  const genAt = data.last_run;
-  const lrEl = document.getElementById('ps-lastrun');
-  const lrSubEl = document.getElementById('ps-lastrun-sub');
-  if (genAt) {
-    lrEl.textContent = relTime(genAt);
-    lrSubEl.textContent = new Date(genAt).toLocaleString();
-    lrSubEl.title = genAt;
-  } else {
-    lrEl.textContent = '--';
-    lrSubEl.textContent = 'No runs yet';
-  }
-
-  // Bankroll
-  const bankroll = bh.current_bankroll || bh.current_balance;
-  const brEl = document.getElementById('ps-bankroll');
-  const brSubEl = document.getElementById('ps-bankroll-sub');
-  if (bankroll) {
-    brEl.textContent = eurFmt(bankroll);
-    const gate = gateLabel(data.risk_gate, data.risk_gate_problem);
-    brSubEl.innerHTML = `<span style="color:${gate.color};font-size:10px;">${gate.text}</span> <a href="/" style="color:var(--accent);font-size:10px;margin-left:4px;">Dashboard &rarr;</a>`;
-  }
-
-  // Settled
-  const wins = bh.wins || 0;
-  const losses = bh.losses || 0;
-  const pushes = bh.pushes || 0;
-  document.getElementById('ps-settled').textContent = `${wins}W / ${losses}L`;
-  document.getElementById('ps-settled-sub').textContent = pushes ? `${pushes} pushes` : `${wins + losses} total`;
-
-  // Next Match
-  loadNextMatch();
-}
-
-async function loadNextMatch() {
-  try {
-    const data = await fetch('/api/dashboard').then(r => r.json());
-    const upcoming = (data.matches || []).filter(m => m.status !== 'completed' && m.commence_time);
-    const nmEl = document.getElementById('ps-nextmatch');
-    const nmSubEl = document.getElementById('ps-nextmatch-sub');
-    if (upcoming.length) {
-      const next = upcoming[0];
-      nmEl.textContent = `${next.home_team} vs ${next.away_team}`;
-      nmEl.style.fontSize = '12px';
-      window._nextMatchCT = next.commence_time;
-      nmSubEl.textContent = timeUntil(next.commence_time);
-    } else {
-      nmEl.textContent = 'None';
-      nmSubEl.textContent = 'No upcoming';
-    }
-  } catch { /* silent */ }
-}
-
-
-// ── CREDITS ──────────────────────────────────────────────
-// The configured Odds API plan and what each action bills on it, from
-// /api/credits. Nothing on this page carries a plan size or a cost of its own.
+// ── actions ─────────────────────────────────────────────────────────
+// Every button asks first in a Sheet, then follows the job with its real steps and a clock.
+const ACTIONS = [
+  { key: 'smart', title: 'Smart refresh', cost: 'smart_refresh', url: '/api/refresh/smart', status: '/api/refresh/smart/status',
+    what: 'New results, bets settled, prices on disk analysed again, unseen fixtures predicted. Buys odds only on the full plan.',
+    read: (s) => {
+      const p = s.progress || {};
+      const ok = s.status !== 'error';
+      return { running: !!s.running, steps: p.steps_done || [], note: p.total ? `step ${p.step || 0} of ${p.total}` : '',
+        ok, msg: ok ? `Done: ${(s.new_results || []).length} new results, ${(s.new_predictions || []).length} new predictions.` : `Failed: ${s.error || 'no reason given'}` };
+    } },
+  { key: 'settle', title: 'Settle bets', cost: 'settle', url: '/api/settle', status: '/api/settle/status',
+    what: 'Fetch the scores of finished matches and settle the bets on them. Nothing else.',
+    read: (s) => {
+      const p = s.progress || {};
+      const ok = s.status !== 'error';
+      const count = N.has(s.settled) ? `${s.settled} bets settled${N.has(s.won) ? ` (${s.won} won, ${s.lost || 0} lost)` : ''}.` : 'Finished.';
+      return { running: !!s.running, steps: p.steps_done || [], note: p.total ? `step ${p.step || 0} of ${p.total}` : '',
+        ok, msg: ok ? count : `Failed: ${s.error || 'no reason given'}` };
+    } },
+  { key: 'snapshot', title: 'Odds snapshot', cost: 'snapshot', url: '/api/refresh/snapshot', status: '/api/refresh/snapshot/status',
+    what: 'Keep a dated copy of the prices on disk and take each price\'s movement again. No request.',
+    read: (s) => {
+      const ok = !!(s.result && s.result.ok);
+      return { running: !!s.running, steps: ['Keeping the prices on file'], ok,
+        msg: s.running ? '' : ok ? `Done: prices of ${s.result.matches} matches kept, ${s.result.tracked || 0} with a price history.`
+          : `Failed: ${(s.result && s.result.error) || 'no reason given'}` };
+    } },
+  { key: 'pipeline', title: 'Full pipeline run', cost: 'pipeline', url: '/api/refresh', status: '/api/refresh/status',
+    what: 'The whole run: odds, features, predictions, the bet slip, grading. Takes several minutes.',
+    read: (s, mem) => {
+      mem.seen = mem.seen || [];
+      if (s.message && mem.seen[mem.seen.length - 1] !== s.message) mem.seen.push(s.message);
+      return { running: !!s.running, steps: mem.seen, note: s.total ? `step ${s.step || 0} of ${s.total}, the run's own estimate` : '',
+        ok: !s.error, msg: s.error ? `Failed: ${s.error}` : 'The pipeline run finished.' };
+    } },
+  { key: 'extra', title: 'Extra markets', cost: 'extra_markets', url: '/api/refresh/extra-markets', status: '/api/refresh/status',
+    what: 'Both teams to score, draw no bet, alternate lines, for every upcoming match.',
+    read: (s, mem) => {
+      mem.seen = mem.seen || [];
+      if (s.message && mem.seen[mem.seen.length - 1] !== s.message) mem.seen.push(s.message);
+      return { running: !!s.running, steps: mem.seen, ok: !s.error, msg: s.error ? `Failed: ${s.error}` : 'Every extra market fetched.' };
+    } },
+  { key: 'record', title: 'Match record', cost: null, url: '/api/match-record/refresh', status: '/api/match-record/status',
+    what: 'Ask ESPN for the matches that are new and parse them into the record. Free.',
+    read: (s) => {
+      const m = (s.status && s.status.message) || '';
+      return { running: !!s.running, steps: ['Fetching from ESPN and parsing'], ok: /^Complete/.test(m), msg: m === 'Complete' ? 'The match record is up to date.' : (m || 'Finished.') };
+    } },
+];
 
 function costLabel(n) {
   return n > 0 ? `up to ${n} credits` : 'no credits';
 }
 
-async function loadCredits() {
-  try {
-    const data = await fetch('/api/credits').then(r => r.json());
-    if (data.error || !data.monthly_limit) return;
-    const costs = data.action_costs || {};
-    document.querySelectorAll('[data-cost]').forEach(el => {
-      const n = costs[el.dataset.cost];
-      if (n !== undefined) el.textContent = costLabel(n);
-    });
-    if (data.key_set === false) {
-      // No key: no credits to count. The card said "500 · 0 of 500 used".
-      document.getElementById('ps-credits').textContent = 'No key';
-      document.getElementById('ps-credits-sub').innerHTML =
-        '<span style="font-size:10px;color:var(--text-tertiary);">no Odds API key &middot; free prices, paper only</span>';
-      return;
-    }
-    const limit = data.monthly_limit;
-    // The API's own counter is the truth once a response has carried it this
-    // month; until then, what this machine tracked.
-    const remaining = (data.api_remaining ?? (limit - (data.monthly || 0)));
-    const used = Math.max(0, limit - remaining);
-    const pct = (used / limit) * 100;
-    const color = data.status === 'hard_stop' || pct > 90 ? 'var(--red)'
-      : data.status === 'soft_stop' || pct > 70 ? 'var(--amber)' : 'var(--accent)';
-
-    document.getElementById('ps-credits').textContent = fmtNum(remaining);
-    const subEl = document.getElementById('ps-credits-sub');
-    subEl.innerHTML = `<span style="font-size:10px;color:var(--text-tertiary);">${fmtNum(used)} of ${fmtNum(limit)} used &middot; ${data.profile} plan</span>
-      <div class="pipe-progress" style="width:100px;margin-top:4px;">
-        <div id="ps-credits-bar" class="pipe-progress__fill" style="width:${Math.min(pct,100)}%;background:${color};"></div>
-      </div>`;
-  } catch { /* silent */ }
+// The rows are in the markup; each tick says which job runs and what each costs.
+function renderActions() {
+  const clock = (SYS && SYS.clock) || {};
+  for (const row of N.$$('#s-actions .s-act')) {
+    const k = row.dataset.action;
+    const running = !!(RUNNING[k] || (k === 'pipeline' && clock.pipeline_running) || (k === 'snapshot' && clock.snapshot_running));
+    row.toggleAttribute('data-running', running);
+    row.querySelector('.n-btn').textContent = running ? 'Follow' : 'Run';
+  }
 }
 
+function renderCredits(c, problem) {
+  const el = N.$('#s-credits');
+  if (!c) { N.patch(el, problem ? `The credit count could not be read: ${N.esc(problem)}` : ''); return; }
+  if (c.error || !c.monthly_limit) { N.patch(el, `The credit count could not be read${c.error ? ': ' + N.esc(c.error) : ''}`); return; }
+  const data = c;
+  if (data.key_set === false) {
+    for (const slot of N.$$('[data-cost]')) slot.textContent = 'no credits: no key';
+    N.patch(el, '<b>No Odds API key.</b> Prices come from the free file, so every bet is paper.');
+    return;
+  }
+  const limit = data.monthly_limit;
+  // the API's own counter once a response has carried it this month; until then, what this machine counted
+  const remaining = data.api_remaining ?? (limit - (data.monthly || 0));
+  const used = Math.max(0, limit - remaining);
+  const pct = Math.min(100, (used / limit) * 100);
+  for (const slot of N.$$('[data-cost]')) {
+    const n = (data.action_costs || {})[slot.dataset.cost];
+    slot.textContent = N.has(n) ? costLabel(n) : '';
+  }
+  N.patch(el, `Odds API, ${N.esc(data.profile || '')} plan: <b class="num">${remaining.toLocaleString('en-GB')}</b> of ${limit.toLocaleString('en-GB')} credits left this month<span class="s-bar" aria-hidden="true"><i style="width:${pct}%"></i></span>`);
+}
 
-// ── DATA HEALTH ──────────────────────────────────────────
-// Map data source keys to their refresh endpoints and descriptions
-// What the Refresh button of a stale source does. WHEN a source is stale is the
-// server's verdict (data_freshness[*].fresh): this map held a second set of limits
-// (odds red after 4h) that overrode it.
+// a confirmation with a few lines of body
+function ask({ title, lines, confirm, danger = false, icon = 'alert' }) {
+  return new Promise((resolve) => {
+    let answered = false;
+    N.sheet({
+      icon, title,
+      body: `<div class="s-ask">${lines.map((l) => `<p${l.cls ? ` class="${l.cls}"` : ''}>${N.esc(l.text || l)}</p>`).join('')}</div>`,
+      actions: [
+        { label: 'Cancel', onClick: (h) => { answered = true; resolve(false); h.close(); } },
+        { label: confirm, kind: danger ? 'danger' : 'primary', onClick: (h) => { answered = true; resolve(true); h.close(); } },
+      ],
+      onClose: () => { if (!answered) resolve(false); },
+    });
+  });
+}
+
+// The wait: the job's own step names, an elapsed clock, the result.
+function jobSheet(title, sub, t0) {
+  const h = N.sheet({
+    icon: 'clock', title, sub,
+    body: `<div class="s-wait-top"><span class="muted">Elapsed</span><span class="n-clock num" aria-live="off">0:00</span></div>
+      <ol class="n-steps"></ol><p class="s-wait-note"></p><p class="s-wait-msg" role="status" aria-live="polite"></p>`,
+    actions: [{ label: 'Hide' }],
+  });
+  const clock = h.body.querySelector('.n-clock');
+  const tickClock = () => {
+    const s = Math.floor((Date.now() - t0) / 1000);
+    clock.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  };
+  tickClock();
+  const timer = setInterval(tickClock, 1000);
+  h.el.addEventListener('close', () => clearInterval(timer));
+  return Object.assign(h, {
+    steps(list, running) {
+      N.patch(h.body.querySelector('.n-steps'), list.map((s, i) => {
+        const state = i < list.length - 1 || !running ? 'done' : 'running';
+        return `<li data-state="${state}"><i></i><span>${N.esc(String(s).replace(/\.\.\.$|…$/, ''))}</span><small></small></li>`;
+      }).join(''));
+    },
+    note(text) { h.body.querySelector('.s-wait-note').textContent = text || ''; },
+    // tone: 'ok' | 'part' | 'fail'; the last step failed only when the job did
+    finish(msg, ok, tone) {
+      clearInterval(timer);
+      tone = tone || (ok ? 'ok' : 'fail');
+      const last = h.body.querySelector('.n-steps li:last-child');
+      if (last) last.dataset.state = tone === 'fail' ? 'failed' : 'done';
+      const p = h.body.querySelector('.s-wait-msg');
+      p.textContent = msg;
+      p.style.color = tone === 'ok' ? 'var(--real)' : tone === 'part' ? 'var(--sodium)' : 'var(--edge-neg)';
+      h.setActions([{ label: 'Close', kind: 'primary' }]);
+    },
+  });
+}
+
+async function runAction(key) {
+  const a = ACTIONS.find((x) => x.key === key);
+  if (!a) return;
+  if (RUNNING[key]) { followAction(a); return; }  // a job already followed: show it again
+  const costs = (SYS && SYS.credits && SYS.credits.action_costs) || {};
+  const cost = a.cost && N.has(costs[a.cost]) ? `It costs ${costLabel(costs[a.cost])} of the Odds API plan.` : (a.cost ? '' : 'It costs no credits.');
+  const yes = await ask({ title: `Run ${a.title.toLowerCase()}?`, icon: 'spark', confirm: `Run ${a.title.toLowerCase()}`,
+    lines: [a.what, ...(cost ? [{ text: cost, cls: 'cost' }] : [])] });
+  if (!yes) return;
+  let data;
+  try {
+    data = await postJSON(a.url);
+  } catch (e) {
+    const h = jobSheet(a.title, 'Could not start', Date.now());
+    h.finish(`The request failed: ${e.message}`, false);
+    return;
+  }
+  // a route that declines to spend says why: show it instead of following a job that never started
+  if (data.refused) {
+    const h = jobSheet(a.title, 'Not started', Date.now());
+    h.finish(data.message || 'Refused', false);
+    return;
+  }
+  if (data.ok === false && !/already running|included/i.test(data.message || '')) {
+    const h = jobSheet(a.title, 'Not started', Date.now());
+    h.finish(data.message || data.error || 'The server did not start it', false);
+    return;
+  }
+  followAction(a, data.ok === false ? data.message : '');
+}
+
+async function followAction(a, attachNote) {
+  const run = RUNNING[a.key] || { t0: Date.now(), mem: {} };
+  const fresh = !RUNNING[a.key];
+  RUNNING[a.key] = run;
+  run.sheet = jobSheet(a.title, attachNote ? attachNote : 'Started from this page', run.t0);
+  if (run.last) { run.sheet.steps(run.last.steps, true); run.sheet.note(run.last.note); }
+  renderActions();
+  if (!fresh) return;     // the loop below is already following it
+  for (;;) {
+    await sleep(2000);
+    let s;
+    try { s = await getJSON(a.status); }
+    catch (e) { run.sheet.note(`The progress could not be read (${e.message}); asking again.`); continue; }
+    const v = a.read(s, run.mem);
+    run.last = v;
+    run.sheet.steps(v.steps, v.running);
+    run.sheet.note(v.note || '');
+    if (!v.running) { run.sheet.finish(v.msg, v.ok); break; }
+  }
+  delete RUNNING[a.key];
+  renderActions();
+  if (page) page.reload();
+  if (N.$('#f-data').open) loadDataFiles();
+}
+
+// ── the match clock ─────────────────────────────────────────────────
+let CLOCK_ALL = false;   // the clock shows the next 48 hours until asked for the rest
+const STAGE_NAMES = { lineups: 'Line-ups', bets: 'Bets', settle: 'Settle' };
+const TRACK_FROM = -65, TRACK_TO = 130;   // minutes around kickoff the track spans
+
+function stagePos(min) { return ((min - TRACK_FROM) / (TRACK_TO - TRACK_FROM)) * 100; }
+
+function nextStage(windows, now) {
+  let best = null;
+  for (const w of windows) {
+    for (const [k, iso] of Object.entries(w.stages_utc || {})) {
+      const t = N.time.ms(iso);
+      if (!Number.isNaN(t) && t > now && (!best || t < best.t)) best = { t, k, w };
+    }
+  }
+  return best;
+}
+
+function renderClock(c, problem) {
+  const box = N.$('#s-clock'), next = N.$('#s-next'), legend = N.$('#s-legend');
+  if (!c) { N.patch(box, `<div class="n-state" data-kind="error"><b>The match clock could not be read.</b>${N.esc(problem || '')}</div>`); N.patch(next, ''); return; }
+  if (c.match_clock_error) {
+    N.patch(box, `<div class="n-state" data-kind="error"><b>The match clock could not be read.</b>${N.esc(c.match_clock_error)}</div>`);
+    N.patch(next, ''); N.patch(legend, '');
+    return;
+  }
+  const now = Date.now();
+  const windows = c.match_windows || [];
+  const offs = c.stage_offsets || {};
+  if (!windows.length) {
+    N.patch(box, '<div class="n-state"><b>No kickoff in the next 7 days.</b>The scheduler has nothing to act on until the calendar lists one.</div>');
+    N.patch(next, ''); N.patch(legend, ''); N.patch(N.$('#s-more'), '');
+    return;
+  }
+  const horizon = now + 48 * 3600000;
+  const near = windows.filter((w) => N.time.ms(w.kickoff_utc) <= horizon);
+  const shown = CLOCK_ALL || near.length === 0 ? windows : near;
+  const rest = windows.length - shown.length;
+  N.patch(N.$('#s-more'), rest > 0
+    ? `<button type="button" class="n-chip" onclick="CLOCK_ALL = true; renderClock(SYS.clock)">Show ${rest} later kickoff${rest === 1 ? '' : 's'}, to ${N.esc(whenIt(windows[windows.length - 1].kickoff_utc))}</button>`
+    : (CLOCK_ALL && near.length && near.length < windows.length ? '<button type="button" class="n-chip" onclick="CLOCK_ALL = false; renderClock(SYS.clock)">Show the next 48 hours only</button>' : ''));
+  const nx = nextStage(windows, now);
+  N.patch(next, nx
+    ? `Next, the ${N.esc(STAGE_NAMES[nx.k].toLowerCase())} step for ${N.esc(nx.w.match.replace(' vs ', ' v '))} at ${N.esc(N.time.hm(nx.t))}, in <span class="num" data-until="${new Date(nx.t).toISOString()}"></span>.`
+    : 'Every stage of the listed kickoffs has passed.');
+  N.patch(box, shown.map((w) => {
+    const ko = N.time.ms(w.kickoff_utc);
+    const marks = Object.entries(w.stages_utc || {}).map(([k, iso]) => {
+      const t = N.time.ms(iso);
+      const at = t <= now ? 'past' : (nx && nx.w === w && nx.k === k ? 'next' : 'later');
+      return `<div class="s-stage" data-at="${at}" style="left:${stagePos(offs[k]).toFixed(2)}%"><i></i><b class="num">${N.esc(N.time.hm(t))}</b></div>`;
+    }).join('');
+    const nowMin = (now - ko) / 60000;
+    const needle = nowMin >= TRACK_FROM && nowMin <= TRACK_TO ? `<div class="s-now" style="left:${stagePos(nowMin).toFixed(2)}%" title="Now"></div>` : '';
+    const label = `${w.match.replace(' vs ', ' v ')}: line-ups ${N.time.hm(N.time.ms(w.stages_utc.lineups))}, bets ${N.time.hm(N.time.ms(w.stages_utc.bets))}, settle ${N.time.hm(N.time.ms(w.stages_utc.settle))}`;
+    const state = w.status === 'live' ? 'Under way' : w.status === 'settling' ? 'Settling' : `in <span class="num" data-until="${N.esc(w.kickoff_utc)}"></span>`;
+    return `<div class="s-ko" data-status="${N.esc(w.status)}">
+      <div><div class="who">${N.esc(w.match.replace(' vs ', ' v '))}</div>
+        <div class="when"><span class="num">${N.esc(whenIt(w.kickoff_utc))}</span> · ${state}</div></div>
+      <div class="s-track" role="img" aria-label="${N.esc(label)}">${marks}
+        <div class="s-stage ko" style="left:${stagePos(0).toFixed(2)}%"><i></i><b class="num">KO</b></div>${needle}</div></div>`;
+  }).join(''));
+  const lab = (k) => `${STAGE_NAMES[k]} ${offs[k] < 0 ? 'T' + offs[k] : 'T+' + offs[k]}`;
+  N.patch(legend, `On each track: ${['lineups', 'bets', 'settle'].filter((k) => k in offs).map(lab).join(', ')} minutes from kickoff (KO). The amber step is the next thing the scheduler does; the amber line is now.`);
+}
+
+// ── the live loop (moved from /live) ────────────────────────────────
+const LIVE_CHOICES = {
+  interval: [[30, '30s'], [60, '1 min'], [120, '2 min'], [300, '5 min']],
+  fast_interval: [[3, '3s'], [5, '5s'], [10, '10s'], [15, '15s'], [30, '30s'], [60, '1 min']],
+  goal_pings: [['serie_a', 'Serie A + bets'], ['all', 'Every goal'], ['bets', 'Bet games only']],
+  inplay_pings: [['off', 'Paper, quiet'], ['on', 'Paper + ping']],
+};
+const LIVE_FIELD = { interval: 'auto_poll_interval', fast_interval: 'live_fast_interval', goal_pings: 'live_goal_pings', inplay_pings: 'inplay_pings' };
+
+function secLabel(v) { return v >= 60 ? `${Math.round(v / 60)} min` : `${v}s`; }
+
+function renderLiveChoices(live) {
+  for (const seg of N.$$('#s-live .s-seg[data-group]')) {
+    const g = seg.dataset.group;
+    if (seg.contains(document.activeElement) && seg._built) continue;  // never under a finger
+    const current = live ? live[LIVE_FIELD[g]] : null;
+    let opts = LIVE_CHOICES[g].slice();
+    // the server's own value, even when it is not one of the usual choices
+    if (N.has(current) && !opts.some(([v]) => String(v) === String(current)))
+      opts = [...opts, [current, typeof current === 'number' ? secLabel(current) : String(current)]];
+    N.patch(seg, opts.map(([v, l]) => `<label><input type="radio" name="lp-${g}" value="${N.esc(v)}"${String(v) === String(current) ? ' checked' : ''}${live ? '' : ' disabled'} onchange="setLive('${g}', this.value)"><span>${N.esc(l)}</span></label>`).join(''));
+    seg._built = true;
+    for (const inp of seg.querySelectorAll('input')) inp.checked = String(inp.value) === String(current);
+  }
+}
+
+function liveSentence(live, problem) {
+  if (!live) return `The loop's status could not be read${problem ? ': ' + N.esc(problem) : ''}.`;
+  const hb = live.live_loop_heartbeat_age_s;
+  const beat = N.has(hb) ? `last heartbeat ${hb < 60 ? hb + 's' : Math.round(hb / 60) + ' min'} ago` : 'no heartbeat on file';
+  const alive = live.live_loop_alive ? `The loop process is running, ${beat}.` : `The loop process is not answering: ${beat}.`;
+  const armed = live.auto_poll_active
+    ? `It is polling${N.has(live.auto_poll_interval) ? ' every ' + secLabel(live.auto_poll_interval) : ''}.`
+    : 'It is waiting for the next kickoff window (from five minutes before kickoff).';
+  const prices = live.live_prices === false ? `<small>${N.esc((live.live_prices_note || 'No live prices on this plan').replace(/\.$/, ''))}. Scores and minutes come from ESPN.</small>` : '';
+  return `${alive} ${armed}${prices}`;
+}
+
+function renderLive(live, problem) {
+  N.patch(N.$('#s-live-say'), liveSentence(live, problem));
+  const loop = N.$('#s-loop');
+  loop.disabled = !live;
+  loop.textContent = live && live.auto_poll_active ? 'Stop the loop' : 'Start the loop';
+  renderLiveChoices(live);
+  const bt = live && live.inplay_backtest;
+  N.patch(N.$('#s-ip-note'), bt
+    ? (N.has(bt.skill_vs_inplay_market_1x2)
+      ? `Backtest: skill ${(bt.skill_vs_inplay_market_1x2 * 100).toFixed(1)} points against the in-play market on ${bt.priced_snapshots} snapshots, ${bt.passes_gate ? 'passes' : 'fails'} its gate. Picks stay paper either way.`
+      : `No backtest skill yet (${bt.matches || 0} matches measured). Picks stay paper either way.`)
+    : 'Picks stay paper either way.');
+}
+
+async function setLive(group, value) {
+  const saved = N.$('#s-live-saved');
+  const num = group === 'interval' || group === 'fast_interval';
+  saved.dataset.kind = '';
+  saved.textContent = 'Saving…';
+  try {
+    const d = await postJSON('/api/live/config', { [group]: num ? parseInt(value, 10) : value });
+    if (!d.ok) throw new Error(d.error || 'not saved');
+    saved.textContent = 'Saved. The loop reads it on its next tick.';
+  } catch (e) {
+    saved.dataset.kind = 'error';
+    saved.textContent = `Not saved: ${e.message}`;
+  }
+  if (page) page.reload();
+}
+
+async function toggleLoop(btn) {
+  const live = SYS && SYS.live;
+  if (!live) return;
+  const action = live.auto_poll_active ? 'stop' : 'start';
+  const yes = await ask({
+    title: action === 'start' ? 'Start the live loop now?' : 'Stop the live loop?',
+    icon: 'ball', confirm: action === 'start' ? 'Start polling' : 'Stop polling', danger: action === 'stop',
+    lines: action === 'start'
+      ? ['The loop starts polling scores and prices now, outside its usual kickoff window.', { text: 'Each price poll costs ' + costLabel(((SYS.credits || {}).action_costs || {}).live_poll || 0) + '.', cls: 'cost' }]
+      : ['The loop stops polling until the next kickoff window opens it again. Goal cards stop until then.'],
+  });
+  if (!yes) return;
+  const h = jobSheet(action === 'start' ? 'Starting the live loop' : 'Stopping the live loop', 'The loop picks the request up on its next tick', Date.now());
+  h.steps(['Asking the loop process'], true);
+  try {
+    const d = await postJSON('/api/live/auto-poll', { action });
+    if (!d.ok) throw new Error(d.error || 'refused');
+    h.steps(['Asking the loop process', 'Waiting for its next tick'], true);
+    for (let i = 0; i < 45; i++) {
+      await sleep(2000);
+      const o = await getJSON('/api/system/overview');
+      if (o.live && !!o.live.auto_poll_active === (action === 'start')) { h.finish(action === 'start' ? 'The loop is polling.' : 'The loop stopped polling.', true); if (page) page.reload(); return; }
+    }
+    h.finish('The request is on file; the loop has not taken it up in 90 seconds. Its heartbeat is in the panel.', false);
+  } catch (e) {
+    h.finish(`Not done: ${e.message}`, false);
+  }
+  if (page) page.reload();
+}
+
+async function pollLiveNow(btn) {
+  const cost = ((SYS && SYS.credits && SYS.credits.action_costs) || {}).live_poll;
+  const yes = await ask({ title: 'Poll live scores now?', icon: 'ball', confirm: 'Poll now',
+    lines: ['One poll of today\'s matches: scores, events and, on the full plan, prices. If a match is live, the loop keeps going.',
+      ...(N.has(cost) ? [{ text: `It costs ${costLabel(cost)}.`, cls: 'cost' }] : [])] });
+  if (!yes) return;
+  const h = jobSheet('Live poll', 'One poll, now', Date.now());
+  h.steps(['Asking for today\'s live scores'], true);
+  try {
+    const d = await postJSON('/api/live/trigger');
+    if (!d.ok) throw new Error(d.error || 'the poll failed');
+    const r = d.result || {};
+    h.finish(r.has_live_matches ? 'A match is live: the loop keeps polling.' : 'No match is live right now.', true);
+  } catch (e) {
+    h.finish(`The poll failed: ${e.message}`, false);
+  }
+  if (page) page.reload();
+}
+
+// ── jobs and automations ────────────────────────────────────────────
+function renderJobs(c, problem, run) {
+  const box = N.$('#s-jobs');
+  if (!c) { N.patch(box, `<div class="n-state" data-kind="error"><b>The jobs could not be read.</b>${N.esc(problem || '')}</div>`); return; }
+  const jobs = c.launchd_jobs || [];
+  N.patch(box, jobs.length ? jobs.map((j) => {
+    const t = N.time.ms(j.last_run_utc);
+    const last = Number.isNaN(t) ? 'never ran' : `<span class="num">${N.esc(whenIt(j.last_run_utc))}</span>`;
+    return `<div class="s-job" data-loaded="${j.loaded ? 'yes' : 'no'}"><i aria-hidden="true"></i>
+      <b>${N.esc(j.name)}<small>${j.loaded ? 'Loaded in launchd' : 'Not loaded in launchd'}</small></b>
+      <span>${last}${Number.isNaN(t) ? '' : `<br><span data-ago="${N.esc(j.last_run_utc)}"></span>`}</span></div>`;
+  }).join('') : '<div class="n-state"><b>No launchd job found.</b>Install them with <code>python -m scripts.pipeline.install_launchd</code>.</div>');
+  const sub = jobs.length ? `${jobs.filter((j) => j.loaded).length} of ${jobs.length} loaded. launchd runs them; this page starts none on a clock.` : '';
+  N.patch(N.$('#s-jobs-sub'), N.esc(sub));
+  N.patch(N.$('#s-run'), run && run.at
+    ? `Last full pipeline run: <b>${N.esc(whenIt(run.at))}</b>, <span data-ago="${N.esc(run.at)}"></span>${run.status ? `, ${N.esc(run.status)}` : ''}.`
+    : run && run.problem ? N.esc(run.problem) : 'No full pipeline run on file.');
+  const autos = c.automations || [];
+  N.patch(N.$('#f-autos-sub'), `${autos.length} steps that ride inside the jobs`);
+  N.patch(N.$('#s-autos'), autos.length ? autos.map((a) => {
+    const t = N.time.ms(a.last_utc);
+    return `<div><b>${N.esc(a.name)}</b><p>On ${N.esc(a.rides_on)}: ${N.esc(a.trigger)}${a.detail ? `. ${N.esc(a.detail)}` : ''}</p>
+      <div class="side">${N.esc(a.state || '')}${Number.isNaN(t) ? '' : `<br><span class="muted num">${N.esc(whenIt(a.last_utc))}</span>`}</div></div>`;
+  }).join('') : '<div class="n-state">No automation state on file.</div>');
+}
+
+// ── data files (read when the fold opens) ───────────────────────────
+// What the Refresh button of a file does. WHEN a file is a problem is the health report's call.
 const DATA_REFRESH_MAP = {
   // the incremental refresh is what asks for new prices; the snapshot route only keeps a copy of the ones on disk
-  odds:            { url: '/api/refresh/smart',    method: 'POST', label: 'Refresh Odds' },
-  predictions:     { url: '/api/refresh/smart',    method: 'POST', label: 'Refresh Predictions' },
-  features:        { url: '/api/refresh/smart',    method: 'POST', label: 'Rebuild Features' },
-  results:         { url: '/api/settle',           method: 'POST', label: 'Fetch Results' },
-  injuries:        { url: '/api/refresh',          method: 'POST', label: 'Fetch Injuries' },
-  lineups:         { url: '/api/refresh',          method: 'POST', label: 'Fetch Lineups' },
-  standings:       { url: '/api/refresh/smart',    method: 'POST', label: 'Refresh Standings' },
-  match_record:    { url: '/api/match-record/refresh', method: 'POST', label: 'Refresh match record' },
-  live:            { url: '/api/live/trigger',     method: 'POST', label: 'Poll Live' },
-  player_stats:    { url: '/api/refresh',          method: 'POST', label: 'Refresh Players' },
+  odds: { action: 'smart', url: '/api/refresh/smart' },
+  predictions: { action: 'smart', url: '/api/refresh/smart' },
+  features: { action: 'smart', url: '/api/refresh/smart' },
+  standings: { action: 'smart', url: '/api/refresh/smart' },
+  results: { action: 'settle', url: '/api/settle' },
+  injuries: { action: 'pipeline', url: '/api/refresh' },
+  lineups: { action: 'pipeline', url: '/api/refresh' },
+  player_stats: { action: 'pipeline', url: '/api/refresh' },
+  match_record: { action: 'record', url: '/api/match-record/refresh' },
 };
 
-async function refreshDataSource(key, btnEl) {
-  const cfg = DATA_REFRESH_MAP[key];
-  if (!cfg) return;
-  btnEl.disabled = true;
-  btnEl.textContent = 'Fetching...';
-  btnEl.style.opacity = '0.6';
-  try {
-    const res = await fetch(cfg.url, { method: cfg.method });
-    const data = await res.json();
-    btnEl.textContent = data.ok || data.status === 'started' ? 'Started' : (data.error || 'Done');
-    btnEl.style.background = 'var(--green-muted)';
-    btnEl.style.color = 'var(--green)';
-    btnEl.style.borderColor = 'var(--green)';
-    // Reload data health after a delay
-    setTimeout(() => { loadSystemData(); }, 5000);
-  } catch (e) {
-    btnEl.textContent = 'Error';
-    btnEl.style.color = 'var(--red)';
-  }
-  setTimeout(() => { btnEl.disabled = false; btnEl.style.opacity = '1'; }, 3000);
+async function loadDataFiles() {
+  const box = N.$('#s-data');
+  if (!box._html) N.patch(box, '<div class="n-skel" style="height:180px"></div>');
+  let d;
+  try { d = await getJSON('/api/system'); }
+  catch (e) { N.patch(box, `<div class="n-state" data-kind="error"><b>The file ages could not be read.</b>${N.esc(e.message)}</div>`); return; }
+  const rows = Object.entries(d.data_freshness || {}).filter(([, v]) => v && typeof v === 'object');
+  N.patch(box, rows.length ? rows.map(([key, v]) => {
+    const at = v.last_updated || v.last_rebuilt || v.date || '';
+    const cfg = DATA_REFRESH_MAP[key];
+    const a = cfg && ACTIONS.find((x) => x.key === cfg.action);
+    const when = at && !Number.isNaN(N.time.ms(at)) ? `<span class="num">${N.esc(whenIt(at))}</span>, <span data-ago="${N.esc(at)}"></span>` : 'no date on file';
+    return `<div><b>${N.esc(key.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()))}</b>
+      <p>${when}${v.count || v.rows ? ` · ${N.esc(v.count || v.rows)} rows` : ''}${v.note ? `<br>${N.esc(v.note)}` : ''}</p>
+      <div class="side">${a ? `<button type="button" class="n-btn" onclick="runAction('${a.key}')">${N.esc(a.title)}</button>` : ''}</div></div>`;
+  }).join('') : '<div class="n-state">No file ages on file.</div>');
+  N.tick(); tickAgo();
 }
 
-function renderDataHealth(freshness) {
-  const body = document.getElementById('data-health-body');
-  const badge = document.getElementById('dh-badge');
-
-  if (!freshness || !Object.keys(freshness).length) {
-    badge.textContent = 'No data';
-    return;
-  }
-
-  const items = [];
-  for (const [key, val] of Object.entries(freshness)) {
-    if (typeof val === 'object' && val !== null) {
-      let age = val.age_hours != null ? val.age_hours : null;
-      // Compute age from various date fields
-      if (age == null) {
-        const dateStr = val.last_updated || val.last_rebuilt || val.date || '';
-        if (dateStr) age = (Date.now() - new Date(dateStr).getTime()) / 3600000;
-      }
-      if (age == null && val.age_days != null) age = val.age_days * 24;
-      items.push({
-        key, name: key.replace(/_/g, ' '), fresh: val.fresh !== false, age,
-        detail: val.last_updated || val.last_rebuilt || val.date || '',
-        extra: val.count || val.rows || '', note: val.note || ''
-      });
-    } else if (typeof val === 'string' && val) {
-      const age = (Date.now() - new Date(val).getTime()) / 3600000;
-      items.push({ key, name: key.replace(/_/g, ' '), fresh: age < 24, age, detail: val, extra: '' });
-    }
-  }
-
-  const freshCount = items.filter(i => i.fresh).length;
-  const staleCount = items.filter(i => !i.fresh).length;
-  badge.textContent = staleCount > 0 ? `${staleCount} stale` : `${freshCount} fresh`;
-  badge.style.background = staleCount > 0 ? 'var(--red-muted)' : 'var(--green-muted)';
-  badge.style.color = staleCount > 0 ? 'var(--red)' : 'var(--green)';
-
-  body.innerHTML = `<table class="ds-data-table">
-    <thead><tr><th>Source</th><th>Last Updated</th><th>Age</th><th style="text-align:center">Status</th><th style="text-align:right">Action</th></tr></thead>
-    <tbody>${items.map(item => {
-      const ageStr = item.age != null ? (item.age < 1 ? '<1h' : item.age < 24 ? Math.floor(item.age) + 'h' : Math.floor(item.age / 24) + 'd') : '--';
-      const cfg = DATA_REFRESH_MAP[item.key] || {};
-      const dc = item.fresh ? 'dot--green' : 'dot--red';
-
-      let actionHtml = '';
-      if (cfg.url && !item.fresh) {
-        actionHtml = `<button onclick="refreshDataSource('${item.key}', this)" style="
-          font-size:10px; font-weight:600; padding:2px 10px; border-radius:4px; cursor:pointer;
-          background:rgba(248,113,113,0.1); color:var(--red); border:1px solid rgba(248,113,113,0.3);
-          transition:all 0.15s; white-space:nowrap;
-        ">${cfg.label || 'Refresh'}</button>`;
-      }
-
-      return `<tr>
-        <td style="color:var(--text-primary);"><span style="text-transform:capitalize;">${item.name}</span>${item.extra ? ' <span style="color:var(--text-tertiary);font-size:10px;">('+item.extra+')</span>' : ''}${item.note ? '<div style="color:var(--text-tertiary);font-size:10px;margin-top:2px;">' + escHtml(item.note) + '</div>' : ''}</td>
-        <td class="mono" style="color:var(--text-secondary);">${item.detail ? relTime(item.detail) : '--'}</td>
-        <td class="mono" style="color:${dc === 'dot--red' ? 'var(--red)' : dc === 'dot--amber' ? 'var(--amber)' : 'var(--text-secondary)'}; font-weight:${dc !== 'dot--green' ? '600' : '400'};">${ageStr}</td>
-        <td style="text-align:center;"><span class="dot ${dc}"></span></td>
-        <td style="text-align:right;">${actionHtml}</td>
-      </tr>`;
-    }).join('')}</tbody>
-  </table>`;
-}
-
-
-// ── PIPELINE HISTORY ──────────────────────────────────────
-function renderPipelineHistory(data) {
-  const body = document.getElementById('history-body');
-  const badge = document.getElementById('ph-badge');
-
-  // Try to extract history from deployment_state.history or pipeline_runs
-  const hist = (data.deployment_state?.history || []).slice().reverse().slice(0, 10);
-  const archive = data.prediction_archive || [];
-
-  if (!hist.length && !archive.length) {
-    badge.textContent = '0 runs';
-    return;
-  }
-
-  if (hist.length) {
-    badge.textContent = hist.length + ' events';
-    body.innerHTML = `<table class="ds-data-table">
-      <thead><tr><th>Timestamp</th><th>Action</th><th>Details</th></tr></thead>
-      <tbody>${hist.map(h => {
-        const ts = h.timestamp ? new Date(h.timestamp).toLocaleString() : '--';
-        return `<tr>
-          <td class="mono" style="color:var(--text-secondary);">${ts}</td>
-          <td style="color:var(--text-primary);text-transform:capitalize;">${(h.action || '').replace(/_/g, ' ')}</td>
-          <td style="color:var(--text-tertiary);font-size:11px;">${h.reason || ''}</td>
-        </tr>`;
-      }).join('')}</tbody>
-    </table>`;
-  } else {
-    badge.textContent = archive.length + ' predictions';
-    body.innerHTML = `<table class="ds-data-table">
-      <thead><tr><th>Date</th><th>Match</th><th>Prediction</th><th>Result</th><th style="text-align:center">Correct</th></tr></thead>
-      <tbody>${archive.slice(0, 10).map(p => {
-        const correctIcon = p.actual_result
-          ? (p.correct ? '<span style="color:var(--green);">&#10003;</span>' : '<span style="color:var(--red);">&#10007;</span>')
-          : '<span style="color:var(--text-tertiary);">--</span>';
-        return `<tr>
-          <td class="mono" style="color:var(--text-secondary);">${p.date || '--'}</td>
-          <td style="color:var(--text-primary);">${p.match || '--'}</td>
-          <td style="color:var(--text-secondary);">${p.predicted_outcome || '--'}</td>
-          <td style="color:var(--text-secondary);">${p.actual_result || 'Pending'}</td>
-          <td style="text-align:center;">${correctIcon}</td>
-        </tr>`;
-      }).join('')}</tbody>
-    </table>`;
-  }
-}
-
-
-// ── HEALTH MONITOR ──────────────────────────────────────
-function renderHealthMonitor(data) {
-  const body = document.getElementById('health-monitor-body');
-  const badge = document.getElementById('hm-badge');
-
-  const freshness = data.data_freshness || {};
-  const bh = data.bankroll_health || {};
-  const gate = data.risk_gate;
-  const mon = data.monitor;
-
-  const staleKeys = Object.entries(freshness).filter(([, v]) => {
-    if (typeof v === 'object' && v !== null) return v.fresh === false;
-    if (typeof v === 'string') return ((Date.now() - new Date(v).getTime()) / 3600000) > 12;
-    return false;
-  }).map(([k]) => k.replace(/_/g, ' '));
-
-  // What the monitor itself reported, then what this page can see from the
-  // files: nothing here is a verdict of the page's own.
-  const issues = [];
-  // "nothing there yet" and "could not read it" are two different things to be told
-  if (!mon && data.monitor_problem) issues.push({ text: 'The monitor report could not be read: ' + data.monitor_problem, critical: false });
-  else if (!mon) issues.push({ text: 'No monitor report on file', critical: false });
-  else mon.issues.forEach(i => issues.push({ text: i.text, critical: i.level === 'CRITICAL' }));
-  if (!gate && data.risk_gate_problem) issues.push({ text: 'The risk gate verdict could not be read: ' + data.risk_gate_problem, critical: false });
-  if (staleKeys.length) issues.push({ text: `Stale data: ${staleKeys.join(', ')}`, critical: false });
-  if (gate && !gate.allow_betting) issues.push({ text: 'Betting paused: ' + (gate.reason || 'risk gate'), critical: true });
-  else if (gate && gate.reduce_stakes) issues.push({ text: gate.reason || 'Stakes reduced by the risk gate', critical: false });
-  if (gate && gate.allow_betting) (gate.stopped || []).forEach(rec => issues.push({ text: 'Real stakes off on ' + rec + ': its selections go on paper', critical: true }));
-
-  const anyCritical = issues.some(i => i.critical);
-  badge.textContent = issues.length ? issues.length + (issues.length === 1 ? ' issue' : ' issues') : 'OK';
-  badge.style.background = anyCritical ? 'var(--red-muted)' : issues.length ? 'var(--amber-muted)' : 'var(--green-muted)';
-  badge.style.color = anyCritical ? 'var(--red)' : issues.length ? 'var(--amber)' : 'var(--green)';
-
-  let html = '<div style="display:grid;grid-template-columns:1fr 2fr;gap:var(--space-3);">';
-
-  // The Odds API key, as the monitor found it
-  const key = mon && mon.odds_api_key;
-  const keyDot = !key ? 'dot--gray' : key.status === 'OK' ? 'dot--green' : key.status === 'CRITICAL' ? 'dot--red' : 'dot--amber';
-  const keyText = !key ? 'not checked yet'
-    : key.keyless ? 'No key: prices from the free file, every bet is paper'
-    : (key.detail || key.status || '');
-  html += `<div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-    <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Odds API key</div>
-    <div style="display:flex;align-items:flex-start;gap:6px;font-size:11px;">
-      <span class="dot ${keyDot}" style="margin-top:4px;flex-shrink:0;"></span>
-      <span style="color:var(--text-secondary);">${escHtml(keyText)}</span>
-    </div>
-    <div style="font-size:10px;color:var(--text-tertiary);margin-top:var(--space-2);">${mon && mon.timestamp ? 'monitor ran ' + relTime(mon.timestamp) : 'no monitor run on file'}</div>
-  </div>`;
-
-  // Alerts
-  html += `<div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-    <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Alerts</div>
-    ${issues.length
-      ? issues.map(i => `<div style="font-size:11px;color:${i.critical ? 'var(--red)' : 'var(--amber)'};display:flex;align-items:flex-start;gap:6px;margin-bottom:4px;"><span class="dot ${i.critical ? 'dot--red' : 'dot--amber'}" style="margin-top:4px;flex-shrink:0;"></span><span>${escHtml(i.text)}</span></div>`).join('')
-      : '<div style="font-size:11px;color:var(--green);display:flex;align-items:center;gap:4px;"><span class="dot dot--green"></span>Nothing reported</div>'
-    }
-  </div>`;
-
-  html += '</div>';
-
-  // Bankroll: the drawdown (ledger) and what the risk gate did about it
-  if (bh.current_bankroll) {
-    const dd = bh.drawdown || 0;
-    const g = gateLabel(gate, data.risk_gate_problem);
-    html += `<div style="margin-top:var(--space-3);background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-      <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Bankroll risk</div>
-      <div style="display:flex;align-items:center;gap:var(--space-4);flex-wrap:wrap;">
-        <div style="font-size:11px;color:var(--text-secondary);">Drawdown: <span class="mono" style="font-weight:600;color:var(--text-primary);">${(dd*100).toFixed(1)}%</span></div>
-        <div style="font-size:11px;color:var(--text-secondary);">Risk gate: <span style="color:${g.color};font-weight:600;">${g.text}</span></div>
-      </div>
-      ${gate && gate.reason ? `<div style="font-size:11px;color:var(--text-tertiary);margin-top:var(--space-2);">${escHtml(gate.reason)}</div>` : ''}
-    </div>`;
-  }
-
-  body.innerHTML = html;
-}
-
-
-// ── MODEL & FEEDBACK ──────────────────────────────────────
-function renderModelFeedback(data) {
-  const body = document.getElementById('model-body');
-  const badge = document.getElementById('mf-badge');
-  // deployment_state is now a dict of per-league states: {serie_a: {...}, premier_league: {...}}
-  const dsRaw = data.deployment_state || {};
-  const fl = data.feedback_loop || {};
-
-  // Support both old format (single object) and new format (per-league dict)
-  const leagues = dsRaw.metrics ? {'universal': dsRaw} : dsRaw;
-  const leagueKeys = Object.keys(leagues);
-
-  if (leagueKeys.length === 0 && !fl.overall) {
-    badge.textContent = 'No data';
-    return;
-  }
-
-  badge.textContent = `${leagueKeys.length} league${leagueKeys.length > 1 ? 's' : ''} active`;
-  badge.style.background = 'var(--accent-muted)';
-  badge.style.color = 'var(--accent)';
-
-  const ov = fl.overall || {};
-  let html = '';
-
-  // Per-league deployment cards
-  for (const [lk, ds] of Object.entries(leagues)) {
-    const m = ds.metrics || {};
-    const ec = ds.ensemble_config || {};
-    const leagueName = lk === 'serie_a' ? 'Serie A' : lk === 'premier_league' ? 'Premier League' : lk;
-    const enabled = ds.betting_enabled;
-    const statusColor = enabled ? 'var(--green)' : 'var(--amber)';
-    const statusText = enabled ? 'BETTING ON' : 'DISABLED';
-    const validStatus = ds.validation_status || 'unknown';
-
-    html += `<div style="margin-bottom:var(--space-4);padding:var(--space-3);background:var(--bg-secondary);border:1px solid var(--border-subtle);border-radius:var(--radius-md);">`;
-    html += `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--space-3);">
-      <span style="font-size:14px;font-weight:700;color:var(--text-primary);">${leagueName}</span>
-      <span style="font-size:10px;padding:2px 8px;border-radius:var(--radius-sm);font-weight:700;background:${statusColor}20;color:${statusColor};">${statusText}</span>
-    </div>`;
-
-    html += `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:var(--space-3);">
-    <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-      <div style="font-size:10px;color:var(--text-tertiary);text-transform:uppercase;">Model</div>
-      <div style="font-size:13px;font-weight:600;color:var(--text-primary);font-family:var(--font-mono);margin-top:2px;">${ds.current_model || '--'}</div>
-    </div>
-    <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-      <div style="font-size:10px;color:var(--text-tertiary);text-transform:uppercase;">Accuracy</div>
-      <div style="font-size:18px;font-weight:700;font-family:var(--font-mono);margin-top:2px;color:${(m.accuracy||0) >= 0.5 ? 'var(--green)' : 'var(--amber)'};">${m.accuracy ? (m.accuracy*100).toFixed(1)+'%' : '--'}</div>
-    </div>
-    <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-      <div style="font-size:10px;color:var(--text-tertiary);text-transform:uppercase;">Log Loss</div>
-      <div style="font-size:18px;font-weight:700;font-family:var(--font-mono);margin-top:2px;color:var(--text-primary);">${m.log_loss ? m.log_loss.toFixed(4) : '--'}</div>
-    </div>
-    <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-      <div style="font-size:10px;color:var(--text-tertiary);text-transform:uppercase;">Kelly ROI</div>
-      <div style="font-size:18px;font-weight:700;font-family:var(--font-mono);margin-top:2px;color:${(m.kelly_roi||0) >= 3 ? 'var(--green)' : 'var(--amber)'};">${m.kelly_roi ? m.kelly_roi.toFixed(1)+'%' : '--'}</div>
-    </div>`;
-    html += `</div></div>`;
-  }
-
-  // Legacy single-model section (for backward compat with old deployment state format)
-  const ds = leagueKeys.length === 1 ? Object.values(leagues)[0] : (leagues['serie_a'] || Object.values(leagues)[0] || {});
-  const m = ds.metrics || {};
-  const ec = ds.ensemble_config || {};
-
-  html += `<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:var(--space-3);margin-bottom:var(--space-4);margin-top:var(--space-4);">
-    <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-      <div style="font-size:10px;color:var(--text-tertiary);text-transform:uppercase;">Version</div>
-      <div style="font-size:13px;font-weight:600;color:var(--text-primary);margin-top:2px;">${ds.model_version || '--'}</div>
-    </div>
-  </div>`;
-
-  // Ensemble weights
-  if (ec.weights && Object.keys(ec.weights).length) {
-    html += `<div style="margin-bottom:var(--space-4);">
-      <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Ensemble Weights</div>
-      <div style="display:flex;flex-wrap:wrap;gap:var(--space-2);">
-        ${Object.entries(ec.weights).map(([k, v]) =>
-          `<span style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:4px 10px;font-size:11px;"><span style="color:var(--text-tertiary);">${k}:</span> <span style="color:var(--text-primary);font-family:var(--font-mono);font-weight:600;">${(v*100).toFixed(1)}%</span></span>`
-        ).join('')}
-      </div>
-    </div>`;
-  }
-
-  // Feedback overview
-  if (ov.accuracy != null) {
-    const accPct = (ov.accuracy * 100).toFixed(1);
-    html += `<div style="margin-bottom:var(--space-4);">
-      <div style="font-size:10px;text-transform:uppercase;color:var(--text-tertiary);margin-bottom:var(--space-2);font-weight:600;">Feedback Loop (${ov.n_settled || 0} settled)</div>
-      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:var(--space-3);">
-        <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-          <div style="font-size:10px;color:var(--text-tertiary);">Live Accuracy</div>
-          <div style="font-size:18px;font-weight:700;font-family:var(--font-mono);color:${ov.accuracy >= 0.5 ? 'var(--green)' : 'var(--amber)'};">${accPct}%</div>
-        </div>
-        <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-          <div style="font-size:10px;color:var(--text-tertiary);">Mean Brier</div>
-          <div style="font-size:18px;font-weight:700;font-family:var(--font-mono);color:var(--text-primary);">${ov.mean_brier != null ? ov.mean_brier.toFixed(4) : '--'}</div>
-        </div>
-        <div style="background:var(--bg-tertiary);border-radius:var(--radius-sm);padding:var(--space-3);">
-          <div style="font-size:10px;color:var(--text-tertiary);">Reliability</div>
-          <div style="font-size:13px;font-weight:600;color:var(--text-primary);margin-top:4px;">${ov.reliability || '--'}</div>
-        </div>
-      </div>
-    </div>`;
-  }
-
-  body.innerHTML = html;
-}
-
-
-// ── SCHEDULER (launchd's: this page reports it, it runs nothing) ──
-async function loadSchedulerStatus() {
-  try {
-    const data = await fetch('/api/scheduler/status').then(r => r.json());
-
-    // ── Launchd jobs ──
-    const jobsEl = document.getElementById('sched-launchd-jobs');
-    const jobs = data.launchd_jobs || [];
-    if (jobs.length) {
-      jobsEl.innerHTML = jobs.map(j => {
-        const dot = j.loaded
-          ? '<span style="color:var(--green);">&#9679;</span>'
-          : '<span style="color:var(--red);">&#9679;</span>';
-        const ago = j.last_run ? j.last_run : 'never';
-        return `<div style="display:flex;align-items:center;justify-content:space-between;padding:4px 8px;background:var(--bg-tertiary);border-radius:var(--radius-sm);">
-          <span>${dot} <span style="font-weight:500;color:var(--text-primary);">${j.name}</span></span>
-          <span style="font-family:var(--font-mono);color:var(--text-tertiary);font-size:10px;">${j.loaded ? 'ACTIVE' : 'OFF'} &middot; last: ${ago}</span>
-        </div>`;
-      }).join('');
-    } else {
-      jobsEl.innerHTML = '<div style="font-size:10px;color:var(--text-tertiary);">No launchd jobs detected. Run: <code>python -m scripts.pipeline.launchd_setup --install</code></div>';
-    }
-
-    // ── In-process automations ──
-    const autoEl = document.getElementById('sched-automations');
-    const autos = data.automations || [];
-    if (autoEl && autos.length) {
-      const stateColor = (s) => {
-        if (['fired','live','ok','holding','graded','learning','ready','in window'].includes(s)) return 'var(--green)';
-        if (['error','critical','alerted'].includes(s)) return 'var(--red)';
-        if (['warning','accumulating','snapshotted'].includes(s)) return 'var(--amber)';
-        return 'var(--text-tertiary)';
-      };
-      autoEl.innerHTML = autos.map(a => {
-        const dot = `<span style="color:${stateColor(a.state)};">&#9679;</span>`;
-        const last = a.last ? ` &middot; last: ${a.last}` : '';
-        const det = a.detail ? ` &middot; ${a.detail}` : '';
-        return `<div style="display:flex;align-items:center;justify-content:space-between;padding:4px 8px;background:var(--bg-tertiary);border-radius:var(--radius-sm);gap:8px;">
-          <span style="min-width:0;">${dot} <span style="font-weight:500;color:var(--text-primary);">${a.name}</span>
-            <span style="color:var(--text-tertiary);font-size:10px;">&nbsp;on ${a.rides_on}</span>
-            <div style="font-size:9px;color:var(--text-tertiary);margin-left:14px;">${a.trigger}</div></span>
-          <span style="font-family:var(--font-mono);color:var(--text-tertiary);font-size:10px;white-space:nowrap;text-align:right;">${(a.state || '').toUpperCase()}${last}${det}</span>
-        </div>`;
-      }).join('');
-    } else if (autoEl) {
-      autoEl.innerHTML = '<div style="font-size:10px;color:var(--text-tertiary);">No in-process automation state found</div>';
-    }
-
-    // ── The match clock: the kickoffs the scheduler acts on, at its own offsets ──
-    const mwEl = document.getElementById('sched-match-windows');
-    const windows = data.match_windows || [];
-    const stages = data.match_clock_stages || {};
-    if (data.match_clock_error) {
-      mwEl.innerHTML = `<div style="font-size:10px;color:var(--red);">The match clock could not be read: ${escHtml(data.match_clock_error)}</div>`;
-    } else if (windows.length) {
-      const cell = (v) => v == null ? '' : v;
-      const rows = windows.slice(0, 10).map(w => {
-        const statusColor = w.status === 'live' ? 'var(--green)' : w.status === 'settling' ? 'var(--amber)' : 'var(--text-tertiary)';
-        const statusLabel = w.status === 'live' ? 'LIVE' : w.status === 'settling' ? 'SETTLING' : w.kickoff;
-        return `<tr style="font-size:11px;">
-          <td style="padding:3px 6px;color:var(--text-secondary);white-space:nowrap;">${escHtml(w.date)}</td>
-          <td style="padding:3px 6px;color:var(--text-primary);font-weight:500;">${escHtml(w.match)}</td>
-          <td style="padding:3px 6px;font-family:var(--font-mono);color:${statusColor};font-weight:600;font-size:10px;">${statusLabel}</td>
-          <td style="padding:3px 6px;font-family:var(--font-mono);color:var(--text-tertiary);font-size:10px;">${cell(w.lineups_at)}</td>
-          <td style="padding:3px 6px;font-family:var(--font-mono);color:var(--accent);font-size:10px;">${cell(w.predict_at)}</td>
-          <td style="padding:3px 6px;font-family:var(--font-mono);color:var(--amber);font-size:10px;">${cell(w.settle_at)}</td>
-        </tr>`;
-      });
-      const head = (label, stage) => `${label}${stages[stage] ? ' · ' + stages[stage] : ''}`;
-      mwEl.innerHTML = `<div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;">
-        <thead><tr style="font-size:9px;text-transform:uppercase;color:var(--text-tertiary);letter-spacing:0.5px;">
-          <th style="padding:3px 6px;text-align:left;">Date</th>
-          <th style="padding:3px 6px;text-align:left;">Match</th>
-          <th style="padding:3px 6px;text-align:left;">Kickoff</th>
-          <th style="padding:3px 6px;text-align:left;">${head('Lineups', 'lineup_fetch')}</th>
-          <th style="padding:3px 6px;text-align:left;">${head('Bets', 'prediction_update')}</th>
-          <th style="padding:3px 6px;text-align:left;">${head('Settle', 'settlement_check')}</th>
-        </tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
-    } else {
-      mwEl.innerHTML = '<div style="font-size:10px;color:var(--text-tertiary);">No kickoff in the next 7 days</div>';
-    }
-  } catch (e) { console.error('Scheduler status:', e); }
-}
-
-
-// ── LOG VIEWER ──────────────────────────────────────────────
-let _currentLog = 'pipeline';
-let _logRefreshInterval = null;
-let _logSearchTimeout = null;
-let _logFiles = [];
-
-function escHtml(s) {
-  const d = document.createElement('div');
-  d.textContent = s;
-  return d.innerHTML;
-}
-
-function debouncedLogSearch() {
-  clearTimeout(_logSearchTimeout);
-  _logSearchTimeout = setTimeout(loadLogContent, 300);
-}
-
-async function loadLogList() {
-  try {
-    const data = await fetch('/api/logs').then(r => r.json());
-    _logFiles = (data.logs || []).filter(l => l.exists);
-    const nonEmpty = _logFiles.filter(l => l.size > 0);
-    const badge = document.getElementById('logs-badge');
-    badge.textContent = nonEmpty.length + ' active';
-
-    const tabsEl = document.getElementById('log-tabs');
-    tabsEl.innerHTML = _logFiles.map(l => {
-      const active = l.key === _currentLog ? 'active' : '';
-      const isEmpty = l.size === 0;
-      // Extract time from last_entry (e.g. "2026-03-20 12:30:29,028...")
-      let timeHint = '';
-      if (l.last_entry) {
-        const m = l.last_entry.match(/(\d{2}:\d{2})/);
-        if (m) timeHint = m[1];
-      }
-      const sizeLabel = isEmpty ? 'empty' : l.size_human;
-      const dimStyle = isEmpty ? 'opacity:0.35;' : '';
-      return `<div class="pipe-tab ${active}" data-log="${l.key}" onclick="switchLog('${l.key}')" title="${l.desc}${l.last_entry ? '\nLatest: ' + l.last_entry : ''}" style="${dimStyle}">
-        ${l.label} <span style="font-size:9px;opacity:0.6;">${timeHint || sizeLabel}</span>
-      </div>`;
-    }).join('');
-
-    // Auto-load the first non-empty tab
-    if (_logFiles.length && !_logFiles.find(l => l.key === _currentLog && l.size > 0)) {
-      const firstActive = nonEmpty[0];
-      if (firstActive) _currentLog = firstActive.key;
-    }
-    loadLogContent();
-  } catch (e) { console.error('Log list:', e); }
-}
-
-async function clearCurrentLog() {
-  if (!confirm('Clear ' + _currentLog + ' log?')) return;
-  try {
-    await fetch('/api/logs/clear', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({log: _currentLog}),
-    });
-    loadLogList();
-  } catch (e) { console.error('Clear log:', e); }
-}
-
-async function clearAllLogs() {
-  if (!confirm('Clear ALL log files? This cannot be undone.')) return;
-  try {
-    await fetch('/api/logs/clear', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({log: 'all'}),
-    });
-    loadLogList();
-  } catch (e) { console.error('Clear all:', e); }
-}
-
-function switchLog(key) {
-  _currentLog = key;
-  // Update active tab
-  document.querySelectorAll('#log-tabs .pipe-tab').forEach(t => {
-    t.classList.toggle('active', t.dataset.log === key);
-  });
-  loadLogContent();
-}
-
-async function loadLogContent() {
-  const content = document.getElementById('log-content');
-  const infoEl = document.getElementById('log-info');
-  const lines = document.getElementById('log-lines').value;
-  const search = document.getElementById('log-search').value;
-  const level = document.getElementById('log-level-filter').value;
-
-  content.innerHTML = '<div style="color:var(--text-tertiary);">Loading...</div>';
-
-  try {
-    const params = new URLSearchParams({ log: _currentLog, lines });
-    if (search) params.set('search', search);
-    if (level) params.set('level', level);
-
-    const data = await fetch('/api/logs?' + params).then(r => r.json());
-
-    if (data.error) {
-      content.innerHTML = `<div class="log-err">${escHtml(data.error)}</div>`;
-      return;
-    }
-
-    const logLines = data.lines || [];
-    _rawLogLines = logLines; // Store raw lines for copy
-    infoEl.textContent = `${logLines.length} of ${data.total || '?'} lines | ${data.label || _currentLog}`;
-
-    if (!logLines.length) {
-      content.innerHTML = '<div style="color:var(--text-tertiary);">No matching log entries.</div>';
-      return;
-    }
-
-    // Preserve scroll position within the log panel during auto-refresh
-    const prevScroll = content.scrollTop;
-    const wasScrolledToTop = prevScroll < 20;
-
-    content.innerHTML = logLines.map(line => {
-      const lower = line.toLowerCase();
-      let cls = '';
-      if (lower.includes('error') || lower.includes('traceback') || lower.includes('exception') || lower.includes('failed')) cls = 'log-err';
-      else if (lower.includes('warn')) cls = 'log-warn';
-      else if (lower.includes('success') || lower.includes('done') || lower.includes('completed') || lower.includes('settled')) cls = 'log-ok';
-
-      // Highlight search term
-      let html = escHtml(line);
-      if (search) {
-        const re = new RegExp('(' + search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi');
-        html = html.replace(re, '<mark style="background:var(--amber);color:#000;padding:0 2px;border-radius:2px;">$1</mark>');
-      }
-
-      // Highlight timestamp at start of line
-      html = html.replace(/^(\d{4}-\d{2}-\d{2}[\sT]\d{2}:\d{2}:\d{2}[,.]?\d*)/, '<span class="log-ts">$1</span>');
-      // Highlight [LEVEL] markers
-      html = html.replace(/\[(ERROR|CRITICAL)\]/gi, '<span style="color:var(--red);font-weight:600;">[$1]</span>');
-      html = html.replace(/\[(WARNING|WARN)\]/gi, '<span style="color:var(--amber);font-weight:600;">[$1]</span>');
-      html = html.replace(/\[(INFO)\]/gi, '<span style="color:var(--accent);">[$1]</span>');
-
-      return `<div class="${cls}">${html}</div>`;
-    }).join('');
-
-    // Restore scroll position (don't jump to top on auto-refresh)
-    if (!wasScrolledToTop && prevScroll > 0) {
-      content.scrollTop = prevScroll;
-    }
-  } catch (e) {
-    content.innerHTML = `<div class="log-err">Failed to load: ${escHtml(e.message)}</div>`;
-  }
-}
-
-// Store raw log lines for copy (without HTML formatting)
-let _rawLogLines = [];
-
-async function copyLogs(mode) {
-  let lines = [];
-
-  if (mode === 'errors') {
-    // Filter to only error/warning lines
-    const errorLines = _rawLogLines.filter(l => {
-      const lower = l.toLowerCase();
-      return lower.includes('error') || lower.includes('traceback') || lower.includes('exception')
-          || lower.includes('failed') || lower.includes('warn') || lower.includes('critical');
-    });
-    if (!errorLines.length) {
-      _showCopyStatus('No errors found in current view');
-      return;
-    }
-    // Deduplicate: strip timestamps, keep only unique error messages, newest first
-    // Lines are already newest-first from the API
-    const seen = new Set();
-    for (const line of errorLines) {
-      // Strip the timestamp prefix to compare the actual error message
-      const msgOnly = line.replace(/^\d{4}-\d{2}-\d{2}[\sT]\d{2}:\d{2}:\d{2}[,.]?\d*\s*(\[.*?\]\s*)?/, '').trim();
-      // Normalize: strip module path variations like "scraper.injuries.scrape_team:329"
-      const normalized = msgOnly.replace(/:\d+$/, '').replace(/\s+/g, ' ');
-      if (!seen.has(normalized)) {
-        seen.add(normalized);
-        lines.push(line); // Keep the full line with timestamp (newest occurrence)
-      }
-    }
-  } else if (mode === 'recent') {
-    // Last 24h of logs only — lines are newest-first, find cutoff
-    const cutoff = new Date(Date.now() - 24 * 3600 * 1000).toISOString().slice(0, 10);
-    for (const line of _rawLogLines) {
-      const dateMatch = line.match(/^(\d{4}-\d{2}-\d{2})/);
-      if (dateMatch && dateMatch[1] < cutoff) break; // Stop at old lines
-      lines.push(line);
-    }
-    if (!lines.length) lines = _rawLogLines.slice(0, 50); // Fallback to latest 50
-  } else {
-    lines = _rawLogLines;
-  }
-
-  if (!lines.length) {
-    _showCopyStatus('No logs to copy');
-    return;
-  }
-
-  const textToCopy = lines.join('\n');
-  try {
-    await navigator.clipboard.writeText(textToCopy);
-  } catch (e) {
-    const ta = document.createElement('textarea');
-    ta.value = textToCopy;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand('copy');
-    document.body.removeChild(ta);
-  }
-  _showCopyStatus(`Copied ${lines.length} lines to clipboard`);
-}
-
-function _showCopyStatus(msg) {
-  const el = document.getElementById('log-copy-status');
-  if (!el) return;
-  el.textContent = msg;
-  el.style.display = 'inline';
-  setTimeout(() => { el.style.display = 'none'; }, 3000);
-}
-
-// Auto-refresh logs when section is expanded
-const logsSection = document.getElementById('section-logs');
-if (logsSection) {
-  logsSection.addEventListener('toggle', function() {
-    if (this.open) {
-      loadLogList();
-      _logRefreshInterval = setInterval(loadLogContent, 15000);
-    } else {
-      if (_logRefreshInterval) { clearInterval(_logRefreshInterval); _logRefreshInterval = null; }
-    }
-  });
-}
-
-
-// ── LIVE POLLING REFRESH ──────────────────────────────────
-// Removed: was polling /api/live every 10s and discarding the result.
-// The system page doesn't display live data. Dashboard handles its own polling.
-
-
-// ── MAIN LOAD ──────────────────────────────────────────────
-let _systemData = null;
-
-// ── NOTIFICATIONS ──────────────────────────────────────────
+// ── notifications ───────────────────────────────────────────────────
 const NOTIF_CATEGORY_DESCRIPTIONS = {
   system: 'Pipeline runs, health checks, API errors',
-  betting: 'Bet settlements, P&L updates, new value bets',
-  live: 'Goal alerts, red cards, match results',
-  retrain: 'Model retraining, promotion, rollback',
-  alert: 'Stale data, drawdown warnings, critical errors',
+  betting: 'Settlements, stakes, the market record',
+  live: 'Goals, red cards, full time',
+  retrain: 'Model retraining, release, rollback',
+  alert: 'Stale data, drawdown, critical errors',
 };
-
-const NOTIF_LEVEL_ICONS = {
-  info: '<svg width="12" height="12" fill="none" stroke="var(--accent)" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" stroke-width="2"/><path stroke-width="2" d="M12 16v-4m0-4h.01"/></svg>',
-  success: '<svg width="12" height="12" fill="none" stroke="var(--green)" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>',
-  warning: '<svg width="12" height="12" fill="none" stroke="var(--amber)" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4.5c-.77-.833-2.694-.833-3.464 0L3.34 16.5c-.77.833.192 2.5 1.732 2.5z"/></svg>',
-  error: '<svg width="12" height="12" fill="none" stroke="var(--red)" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>',
-  critical: '<svg width="12" height="12" fill="none" stroke="var(--red)" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>',
-};
-
-const NOTIF_LEVEL_BG = {
-  info: 'transparent',
-  success: 'rgba(34,197,94,0.04)',
-  warning: 'rgba(234,179,8,0.06)',
-  error: 'rgba(239,68,68,0.06)',
-  critical: 'rgba(239,68,68,0.08)',
-};
-
-function _notifDateLabel(isoStr) {
-  const d = new Date(isoStr);
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const entry = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  const diff = Math.floor((today - entry) / 86400000);
-  if (diff === 0) return 'Today';
-  if (diff === 1) return 'Yesterday';
-  if (diff < 7) return d.toLocaleDateString('en-US', { weekday: 'long' });
-  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-}
 
 async function loadNotifications() {
-  const badge = document.getElementById('notif-badge');
-
-  // Load channel status
-  try {
-    const statusRes = await fetch('/api/notifications/status');
-    if (!statusRes.ok) throw new Error(`HTTP ${statusRes.status}`);
-    const statusData = await statusRes.json();
-    const tgEl = document.getElementById('notif-telegram-status');
-    const tgDetail = document.getElementById('notif-telegram-detail');
-    if (statusData.ok && statusData.channels?.telegram) {
-      const tg = statusData.channels.telegram;
-      const dotClass = tg.configured ? (tg.connection === 'ok' ? 'dot--green' : 'dot--amber') : 'dot--gray';
-      let label = `Telegram \u2014 ${tg.detail}`;
-      if (tg.bot_username) label = `Telegram \u2014 @${tg.bot_username}`;
-      tgEl.querySelector('div').innerHTML = `<span class="dot ${dotClass}"></span>
-        <span style="color:var(--text-secondary);">${label}</span>`;
-
-      // Detail line: connection + last send
-      let detailParts = [];
-      if (tg.connection) detailParts.push(`Connection: ${tg.connection}`);
-      if (tg.last_send) detailParts.push(`Last send: ${relTime(tg.last_send)}`);
-      if (tgDetail) tgDetail.textContent = detailParts.join(' | ');
-    }
-  } catch (e) { console.error('Notification status:', e); }
-
-  // Load preferences
-  try {
-    const prefsRes = await fetch('/api/notifications/preferences');
-    if (!prefsRes.ok) throw new Error(`HTTP ${prefsRes.status}`);
-    const prefsData = await prefsRes.json();
-    if (prefsData.ok) {
-      renderNotifPreferences(prefsData.preferences);
-      // Populate quiet hours, mute all, sound
-      const p = prefsData.preferences;
-      const qh = p.quiet_hours || {};
-      const qhEnabled = document.getElementById('notif-qh-enabled');
-      const qhStart = document.getElementById('notif-qh-start');
-      const qhEnd = document.getElementById('notif-qh-end');
-      const muteAll = document.getElementById('notif-mute-all');
-      const soundSel = document.getElementById('notif-sound');
-      if (qhEnabled) qhEnabled.checked = !!qh.enabled;
-      if (qhStart) qhStart.value = qh.start || '23:00';
-      if (qhEnd) qhEnd.value = qh.end || '07:00';
-      if (muteAll) muteAll.checked = !!p.mute_all;
-      if (soundSel) soundSel.value = p.sound || 'Basso';
-    }
-  } catch (e) { console.error('Notification prefs:', e); }
-
-  // Load stats
-  try {
-    const statsData = await fetch('/api/notifications/stats').then(r => r.json());
-    if (statsData.ok) {
-      const s = statsData.stats;
-      const todayEl = document.getElementById('notif-stat-today');
-      const weekEl = document.getElementById('notif-stat-week');
-      const catEl = document.getElementById('notif-stat-categories');
-      const chEl = document.getElementById('notif-stat-channels');
-      if (todayEl) todayEl.textContent = s.today || 0;
-      if (weekEl) weekEl.textContent = s.this_week || 0;
-      if (catEl) {
-        const cats = s.by_category || {};
-        catEl.innerHTML = Object.keys(cats).length > 0
-          ? Object.entries(cats).map(([k,v]) => `<span style="text-transform:capitalize;">${k}</span>: ${v}`).join('<br>')
-          : 'No data';
-      }
-      if (chEl) {
-        const chs = s.by_channel || {};
-        chEl.innerHTML = Object.keys(chs).length > 0
-          ? Object.entries(chs).map(([k,v]) => `${k === 'macos' ? 'macOS' : 'Telegram'}: ${v}`).join('<br>')
-          : 'No data';
-      }
-    }
-  } catch (e) { console.error('Notification stats:', e); }
-
-  // Load history (20 entries, grouped by date)
-  try {
-    const histData = await fetch('/api/notifications/history?limit=20').then(r => r.json());
-    if (histData.ok) {
-      renderNotifHistory(histData.history);
-      badge.textContent = histData.count > 0 ? histData.count + ' recent' : 'No history';
-      badge.style.background = 'var(--accent-muted)';
-      badge.style.color = 'var(--accent)';
-    }
-  } catch (e) { console.error('Notification history:', e); }
+  const [st, pr, stats, hist] = await Promise.all([
+    getJSON('/api/notifications/status').catch((e) => ({ ok: false, error: e.message })),
+    getJSON('/api/notifications/preferences').catch((e) => ({ ok: false, error: e.message })),
+    getJSON('/api/notifications/stats').catch(() => ({ ok: false })),
+    getJSON('/api/notifications/history?limit=20').catch(() => ({ ok: false })),
+  ]);
+  renderChannels(st, pr);
+  renderPrefs(pr);
+  renderNotifHistory(hist, stats);
 }
 
-function renderNotifPreferences(prefs) {
-  const tbody = document.getElementById('notif-prefs-body');
-  if (!tbody) return;
-  const cats = prefs.categories || {};
-  let html = '';
-  for (const [cat, channels] of Object.entries(cats)) {
-    const desc = NOTIF_CATEGORY_DESCRIPTIONS[cat] || '';
-    html += `<tr>
-      <td style="color:var(--text-primary);text-transform:capitalize;font-weight:600;">${cat}</td>
-      <td style="text-align:center;">
-        <input type="checkbox" ${channels.macos ? 'checked' : ''} onchange="updateNotifPref('${cat}','macos',this.checked)" style="cursor:pointer;">
-      </td>
-      <td style="text-align:center;">
-        <input type="checkbox" ${channels.telegram ? 'checked' : ''} onchange="updateNotifPref('${cat}','telegram',this.checked)" style="cursor:pointer;">
-      </td>
-      <td style="color:var(--text-tertiary);font-size:11px;">${desc}</td>
-    </tr>`;
-  }
-  tbody.innerHTML = html;
+function renderChannels(st, pr) {
+  const say = N.$('#s-notif-say');
+  if (!st || !st.ok) { N.patch(say, `The channels could not be read${st && st.error ? ': ' + N.esc(st.error) : ''}.`); N.patch(N.$('#s-chan'), ''); return; }
+  const ch = st.channels || {};
+  const prefs = (pr && pr.ok && pr.preferences) || null;
+  const muted = prefs && prefs.mute_all;
+  N.patch(say, muted ? 'Everything is muted: no card goes out on any channel.' : 'Cards go to the channels below. The test card shows what each one does with it.');
+  const tg = ch.telegram || {};
+  const mac = ch.macos || {};
+  const row = (name, c, extra) => `<div><dt>${name}</dt><dd>${N.esc(c.configured ? (c.detail || 'Set up') : (c.detail || 'Not set up'))}${extra}</dd></div>`;
+  N.patch(N.$('#s-chan'),
+    row('Telegram', tg, `${tg.bot_username ? ` <small>@${N.esc(tg.bot_username)}</small>` : ''}${tg.last_send ? `<br><small>Last card <span data-ago="${N.esc(tg.last_send)}"></span>, ${N.esc(whenIt(tg.last_send))}</small>` : ''}`) +
+    row('This Mac', mac, ''));
 }
 
-function renderNotifHistory(history) {
-  const el = document.getElementById('notif-history');
-  if (!el) return;
-  if (!history || history.length === 0) {
-    el.innerHTML = '<div style="font-size:11px;color:var(--text-tertiary);padding:var(--space-3);text-align:center;">No notifications yet</div>';
-    return;
-  }
-
-  // Group by date
-  const groups = {};
-  for (const n of history) {
-    const label = n.timestamp ? _notifDateLabel(n.timestamp) : 'Unknown';
-    if (!groups[label]) groups[label] = [];
-    groups[label].push(n);
-  }
-
-  let html = '';
-  for (const [dateLabel, entries] of Object.entries(groups)) {
-    html += `<div style="font-size:10px;font-weight:600;color:var(--text-tertiary);text-transform:uppercase;padding:var(--space-2) 0 var(--space-1) 0;border-bottom:1px solid var(--border);margin-top:var(--space-2);">${dateLabel}</div>`;
-    html += '<table class="ds-data-table" style="margin-bottom:0;"><thead><tr><th>Time</th><th style="text-align:center">Level</th><th>Title</th><th>Message</th><th>Channels</th></tr></thead><tbody>';
-    for (const n of entries) {
-      const ts = n.timestamp ? relTime(n.timestamp) : '--';
-      const icon = NOTIF_LEVEL_ICONS[n.level] || NOTIF_LEVEL_ICONS.info;
-      const bg = NOTIF_LEVEL_BG[n.level] || 'transparent';
-      const chList = [];
-      if (n.channels?.macos) chList.push('macOS');
-      if (n.channels?.telegram) chList.push('TG');
-      const safeMsg = (n.message || '').replace(/"/g, '&quot;').replace(/</g, '&lt;');
-      const shortMsg = (n.message || '--').length > 80 ? (n.message || '').substring(0, 80) + '...' : (n.message || '--');
-      html += `<tr style="background:${bg};cursor:pointer;" onclick="this.querySelector('.notif-full-msg').style.display=this.querySelector('.notif-full-msg').style.display==='none'?'block':'none'">
-        <td class="mono" style="color:var(--text-secondary);white-space:nowrap;">${ts}</td>
-        <td style="text-align:center;" title="${n.level}">${icon}</td>
-        <td style="color:var(--text-primary);font-weight:600;font-size:11px;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${n.title || '--'}</td>
-        <td style="color:var(--text-secondary);font-size:11px;max-width:300px;">
-          <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${shortMsg.replace(/</g, '&lt;')}</div>
-          <div class="notif-full-msg" style="display:none;white-space:pre-wrap;padding-top:4px;color:var(--text-primary);font-size:11px;border-top:1px solid var(--border);margin-top:4px;">${safeMsg}</div>
-        </td>
-        <td style="font-size:10px;color:var(--text-tertiary);white-space:nowrap;">${chList.join(', ') || 'none'}</td>
-      </tr>`;
-    }
-    html += '</tbody></table>';
-  }
-  el.innerHTML = html;
+function renderPrefs(pr) {
+  const ok = pr && pr.ok;
+  const p = (ok && pr.preferences) || {};
+  for (const id of ['#s-mute', '#s-qh']) N.$(id).disabled = !ok;
+  if (!ok) { setNotifSaved(`The preferences could not be read${pr && pr.error ? ': ' + pr.error : ''}.`, true); return; }
+  const active = document.activeElement;
+  const qh = p.quiet_hours || {};
+  if (active !== N.$('#s-mute')) N.$('#s-mute').checked = !!p.mute_all;
+  if (active !== N.$('#s-qh')) N.$('#s-qh').checked = !!qh.enabled;
+  if (active !== N.$('#s-qh-start')) N.$('#s-qh-start').value = qh.start || '';
+  if (active !== N.$('#s-qh-end')) N.$('#s-qh-end').value = qh.end || '';
+  if (active !== N.$('#s-sound')) N.$('#s-sound').value = p.sound || 'Basso';
+  const cats = p.categories || {};
+  const body = N.$('#s-cats');
+  if (body.contains(active)) return;
+  N.patch(body, Object.entries(cats).map(([cat, chs]) => `<tr><td>${N.esc(cat.replace(/^./, (c) => c.toUpperCase()))}<small>${N.esc(NOTIF_CATEGORY_DESCRIPTIONS[cat] || '')}</small></td>
+    <td><input type="checkbox" role="switch" class="s-switch" aria-label="${N.esc(cat)} on this Mac"${chs.macos ? ' checked' : ''} onchange="updateNotifPref('${N.esc(cat)}','macos',this.checked)"></td>
+    <td><input type="checkbox" role="switch" class="s-switch" aria-label="${N.esc(cat)} on Telegram"${chs.telegram ? ' checked' : ''} onchange="updateNotifPref('${N.esc(cat)}','telegram',this.checked)"></td></tr>`).join(''));
 }
 
-async function updateNotifPref(category, channel, enabled) {
+function setNotifSaved(text, error) {
+  const el = N.$('#s-notif-saved');
+  el.dataset.kind = error ? 'error' : '';
+  el.textContent = text;
+}
+
+async function savePrefs(payload) {
+  setNotifSaved('Saving…');
   try {
-    const body = { categories: {} };
-    body.categories[category] = {};
-    body.categories[category][channel] = enabled;
-    await fetch('/api/notifications/preferences', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-  } catch (e) { console.error('Update notification pref:', e); }
-}
-
-async function updateQuietHours() {
-  try {
-    const enabled = document.getElementById('notif-qh-enabled').checked;
-    const start = document.getElementById('notif-qh-start').value;
-    const end = document.getElementById('notif-qh-end').value;
-    await fetch('/api/notifications/preferences', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ quiet_hours: { enabled, start, end } }),
-    });
-  } catch (e) { console.error('Update quiet hours:', e); }
-}
-
-async function updateMuteAll(enabled) {
-  try {
-    await fetch('/api/notifications/preferences', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mute_all: enabled }),
-    });
-  } catch (e) { console.error('Update mute all:', e); }
-}
-
-async function updateSound(sound) {
-  try {
-    await fetch('/api/notifications/preferences', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sound }),
-    });
-  } catch (e) { console.error('Update sound:', e); }
-}
-
-async function clearNotifHistory(btn) {
-  if (!confirm('Clear all notification history?')) return;
-  const origText = btn.textContent;
-  btn.textContent = 'Clearing...';
-  btn.disabled = true;
-  try {
-    await fetch('/api/notifications/history', { method: 'DELETE' });
-    btn.textContent = 'Cleared!';
-    setTimeout(() => { btn.textContent = origText; btn.disabled = false; }, 1500);
-    setTimeout(loadNotifications, 500);
+    const d = await postJSON('/api/notifications/preferences', payload);
+    if (!d.ok) throw new Error(d.error || 'not saved');
+    setNotifSaved('Saved.');
+    renderPrefs(d);
   } catch (e) {
-    btn.textContent = 'Error';
-    setTimeout(() => { btn.textContent = origText; btn.disabled = false; }, 2000);
+    setNotifSaved(`Not saved: ${e.message}`, true);
+    loadNotifications();
   }
 }
 
-async function sendDigestNow(btn) {
-  const origText = btn.textContent;
-  btn.textContent = 'Sending...';
-  btn.disabled = true;
-  try {
-    const res = await fetch('/api/notifications/digest', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-    });
-    const data = await res.json();
-    btn.textContent = data.ok ? 'Sent!' : 'Failed';
-    setTimeout(() => { btn.textContent = origText; btn.disabled = false; }, 2000);
-    setTimeout(loadNotifications, 1000);
-  } catch (e) {
-    btn.textContent = 'Error';
-    setTimeout(() => { btn.textContent = origText; btn.disabled = false; }, 2000);
-  }
+function updateNotifPref(category, channel, enabled) { return savePrefs({ categories: { [category]: { [channel]: enabled } } }); }
+function updateQuietHours() {
+  return savePrefs({ quiet_hours: { enabled: N.$('#s-qh').checked, start: N.$('#s-qh-start').value, end: N.$('#s-qh-end').value } });
+}
+function updateMuteAll(enabled) { return savePrefs({ mute_all: enabled }); }
+function updateSound(sound) { return savePrefs({ sound }); }
+
+function renderNotifHistory(hist, stats) {
+  const s = stats && stats.ok ? stats.stats : null;
+  N.patch(N.$('#s-notes-stats'), s ? `<b class="num">${s.today || 0}</b> today, <b class="num">${s.this_week || 0}</b> this week` : '');
+  const box = N.$('#s-notes');
+  if (!hist || !hist.ok) { N.patch(box, '<div class="n-state" data-kind="error"><b>The history could not be read.</b></div>'); return; }
+  const list = hist.history || [];
+  N.patch(N.$('#f-notes-sub'), list.length ? `The last ${list.length} cards` : 'No card sent yet');
+  if (!list.length) { N.patch(box, '<div class="n-state">No card sent yet.</div>'); return; }
+  let day = '';
+  N.patch(box, list.map((n, i) => {
+    const t = N.time.ms(n.timestamp);
+    const k = Number.isNaN(t) ? '' : N.time.dayKey(t);
+    const head = k !== day ? `<div class="day">${N.esc(Number.isNaN(t) ? 'Undated' : (k === N.time.dayKey(Date.now()) ? 'Today' : N.time.day(t)))}</div>` : '';
+    day = k;
+    const chans = [n.channels && n.channels.macos ? 'Mac' : '', n.channels && n.channels.telegram ? 'Telegram' : ''].filter(Boolean).join(', ') || 'not sent';
+    return `${head}<button type="button" aria-expanded="false" data-level="${N.esc(n.level || 'info')}" onclick="this.setAttribute('aria-expanded', this.getAttribute('aria-expanded') !== 'true')">
+      <span class="t num">${Number.isNaN(t) ? '' : N.esc(N.time.hm(t))}</span>
+      <span class="m"><b>${N.esc(n.title || 'Untitled')}</b><span>${N.esc(n.message || '')}</span></span><span class="c">${N.esc(chans)}</span></button>`;
+  }).join(''));
 }
 
-async function sendTestNotification(btn) {
-  const origText = btn.textContent;
-  btn.textContent = 'Sending...';
-  btn.disabled = true;
-  try {
-    const res = await fetch('/api/notifications/test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: 'Test notification from Pipeline dashboard' }),
-    });
-    const data = await res.json();
-    const verdict = testNotificationVerdict(data);
-    btn.textContent = verdict.label;
-    showToast('Test notification', verdict.lines, verdict.color);
-    setTimeout(() => { btn.textContent = origText; btn.disabled = false; }, 2000);
-    // Reload history to show the test
-    setTimeout(loadNotifications, 1000);
-  } catch (e) {
-    btn.textContent = 'Error';
-    setTimeout(() => { btn.textContent = origText; btn.disabled = false; }, 2000);
-  }
-}
-
-// What the test button says. "Sent!" only when every channel took the card:
-// the endpoint's `ok` means the test ran, not that anything arrived.
+// What a test card did, per channel: "Sent!" only when every channel took it.
+// The endpoint's `ok` means the test ran, not that anything arrived.
 function testNotificationVerdict(data) {
   if (!data || !data.ok) {
     return { label: 'Failed', color: 'red', lines: [(data && data.error) || 'The test could not be run'] };
@@ -1909,108 +1083,221 @@ function testNotificationVerdict(data) {
   return { label: sent ? 'Partly sent' : 'Not sent', color: sent ? 'amber' : 'red', lines };
 }
 
+async function sendTestNotification(btn) {
+  const yes = await ask({ title: 'Send a test card?', icon: 'chat', confirm: 'Send the test card',
+    lines: ['One card goes to every channel that is set up, now. Quiet hours do not hold it back; muting does.'] });
+  if (!yes) return;
+  const h = jobSheet('Test card', 'Every channel, now', Date.now());
+  h.steps(['Sending to each channel'], true);
+  let data;
+  try {
+    const r = await fetch('/api/notifications/test', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'Test card from the System page' }) });
+    data = await r.json();
+  } catch (e) { data = { ok: false, error: e.message }; }
+  const verdict = testNotificationVerdict(data);
+  const names = { macos: 'This Mac', telegram: 'Telegram' };
+  const chans = Object.entries((data && data.channels) || {});
+  const list = chans.length
+    ? `<ul class="s-chanres">${chans.map(([ch, r]) => `<li data-sent="${!!r.sent}"><i></i><span>${N.esc(names[ch] || ch)}: ${r.sent ? 'sent' : 'not sent'}${(r.detail || r.why) && (r.detail || r.why) !== 'sent' ? `<small>${N.esc(r.detail || r.why)}</small>` : ''}</span></li>`).join('')}</ul>`
+    : `<p>${N.esc(verdict.lines.join(' '))}</p>`;
+  h.finish(verdict.label === 'Sent!' ? 'Every channel took the card.' : verdict.label === 'Partly sent' ? 'Some channels did not take the card.' : 'No channel took the card.', verdict.color === 'green',
+    !data || !data.ok ? 'fail' : verdict.color === 'green' ? 'ok' : 'part');
+  h.body.querySelector('.s-wait-note').insertAdjacentHTML('afterend', list);
+  setTimeout(loadNotifications, 1000);
+}
 
 async function sendDigestNow(btn) {
-  const origText = btn.textContent;
-  btn.textContent = 'Sending...';
-  btn.disabled = true;
+  const yes = await ask({ title: 'Send the digest now?', icon: 'chat', confirm: 'Send the digest',
+    lines: ['The daily digest goes out now, as it does at 09:00.'] });
+  if (!yes) return;
+  const h = jobSheet('Digest', 'Now', Date.now());
+  h.steps(['Building and sending the digest'], true);
   try {
-    const res = await fetch('/api/notifications/digest', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-    });
-    const data = await res.json();
-    btn.textContent = data.ok ? 'Sent!' : 'Failed';
-    setTimeout(() => { btn.textContent = origText; btn.disabled = false; }, 2000);
-    setTimeout(loadNotifications, 1000);
+    const d = await postJSON('/api/notifications/digest');
+    h.finish(d.ok ? 'The digest went out.' : `Not sent: ${d.error || d.message || 'no reason given'}`, !!d.ok);
+  } catch (e) { h.finish(`Not sent: ${e.message}`, false); }
+  setTimeout(loadNotifications, 1000);
+}
+
+async function clearNotifHistory(btn) {
+  const yes = await ask({ title: 'Clear the notification history?', confirm: 'Clear the history', danger: true,
+    lines: ['The list of sent cards is deleted. The cards already sent stay where they arrived.'] });
+  if (!yes) return;
+  try {
+    const r = await fetch('/api/notifications/history', { method: 'DELETE' });
+    if (!r.ok) throw new Error(`answered ${r.status}`);
   } catch (e) {
-    btn.textContent = 'Error';
-    setTimeout(() => { btn.textContent = origText; btn.disabled = false; }, 2000);
+    N.sheet({ icon: 'alert', title: 'The history was not cleared', body: `<p>${N.esc(e.message)}</p>`, actions: [{ label: 'Close', kind: 'primary' }] });
   }
+  loadNotifications();
 }
 
+// ── logs (read while the fold is open) ──────────────────────────────
+let _currentLog = 'pipeline';
+let _logFiles = [];
+let _rawLogLines = [];
+let _logTimer = null;
+let _logSearchTimeout = null;
 
-function _savePageState() {
-  // Save which <details> sections are open and current scroll position
-  const state = { scroll: window.scrollY, open: {} };
-  document.querySelectorAll('details.pipe-section').forEach(d => {
-    if (d.id) state.open[d.id] = d.open;
-  });
-  // Save log viewer scroll position
-  const logEl = document.getElementById('log-content');
-  if (logEl) state.logScroll = logEl.scrollTop;
-  return state;
+function debouncedLogSearch() {
+  clearTimeout(_logSearchTimeout);
+  _logSearchTimeout = setTimeout(loadLogContent, 300);
 }
 
-function _restorePageState(state) {
-  if (!state) return;
-  // Restore <details> open/closed state
-  for (const [id, isOpen] of Object.entries(state.open || {})) {
-    const el = document.getElementById(id);
-    if (el) el.open = isOpen;
-  }
-  // Restore page scroll
-  if (state.scroll) window.scrollTo({ top: state.scroll });
-  // Restore log scroll
-  if (state.logScroll) {
-    const logEl = document.getElementById('log-content');
-    if (logEl) logEl.scrollTop = state.logScroll;
-  }
-}
-
-async function loadSystemData() {
+async function loadLogList() {
   try {
-    const pageState = _savePageState();
-
-    const data = await fetch('/api/system').then(r => r.json());
-    _systemData = data;
-
-    document.getElementById('loading').classList.add('hidden');
-    document.getElementById('pipe-content').classList.remove('hidden');
-
-    renderStatusBar(data);
-    renderDataHealth(data.data_freshness);
-    renderPipelineHistory(data);
-    renderHealthMonitor(data);
-    renderModelFeedback(data);
-
-    // Restore scroll position and expanded sections after render
-    requestAnimationFrame(() => _restorePageState(pageState));
-  } catch (err) {
-    document.getElementById('loading').innerHTML =
-      '<span style="color:var(--red);">Failed to load pipeline data: ' + err.message + '</span>';
+    const data = await getJSON('/api/logs');
+    _logFiles = (data.logs || []).filter((l) => l.exists);
+    const nonEmpty = _logFiles.filter((l) => l.size > 0);
+    N.patch(N.$('#f-logs-sub'), `${nonEmpty.length} files with lines, newest line first`);
+    if (!_logFiles.some((l) => l.key === _currentLog && l.size > 0) && nonEmpty[0]) _currentLog = nonEmpty[0].key;
+    renderLogTabs();
+    loadLogContent();
+  } catch (e) {
+    N.patch(N.$('#s-logtabs'), `<div class="n-state" data-kind="error"><b>The log list could not be read.</b>${N.esc(e.message)}</div>`);
   }
 }
 
-// ── INIT ──────────────────────────────────────────────────
-loadSystemData();
-loadCredits();
-loadSchedulerStatus();
+function renderLogTabs() {
+  const box = N.$('#s-logtabs');
+  const keep = box.scrollLeft;
+  N.patch(box, _logFiles.map((l) => {
+    const m = l.last_entry && l.last_entry.match(/(\d{2}:\d{2})/);
+    const hint = l.size === 0 ? 'empty' : (m ? m[1] : l.size_human);
+    return `<button type="button" class="n-chip" aria-pressed="${l.key === _currentLog}"${l.size === 0 ? ' data-empty' : ''} title="${N.esc(l.desc || '')}" onclick="switchLog('${N.esc(l.key)}')">${N.esc(l.label)} <small>${N.esc(hint)}</small></button>`;
+  }).join(''));
+  box.scrollLeft = keep;
+}
+
+function switchLog(key) {
+  _currentLog = key;
+  renderLogTabs();
+  loadLogContent();
+}
+
+function logLevel() {
+  const el = document.querySelector('input[name="log-level"]:checked');
+  return el ? el.value : '';
+}
+
+async function loadLogContent() {
+  const content = N.$('#log-content');
+  const info = N.$('#log-info');
+  const search = N.$('#log-search').value;
+  const level = logLevel();
+  const params = new URLSearchParams({ log: _currentLog, lines: N.$('#log-lines').value });
+  if (search) params.set('search', search);
+  if (level) params.set('level', level);
+  try {
+    const data = await getJSON('/api/logs?' + params);
+    if (data.error) { N.patch(content, `<span class="e">${N.esc(data.error)}</span>`); return; }
+    const lines = data.lines || [];
+    _rawLogLines = lines;
+    info.textContent = `${lines.length} of ${data.total ?? '?'} lines, ${data.label || _currentLog}. Times are this Mac's clock.`;
+    if (!lines.length) { N.patch(content, 'No line matches.'); return; }
+    const keep = content.scrollTop;
+    const re = search ? new RegExp('(' + search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi') : null;
+    N.patch(content, lines.map((line) => {
+      const low = line.toLowerCase();
+      const cls = /error|traceback|exception|failed|critical/.test(low) ? 'e' : low.includes('warn') ? 'w' : '';
+      let html = N.esc(line);
+      if (re) html = html.replace(re, '<mark>$1</mark>');
+      html = html.replace(/^(\d{4}-\d{2}-\d{2}[\sT]\d{2}:\d{2}:\d{2}[,.]?\d*)/, '<span class="ts">$1</span>');
+      return `<div${cls ? ` class="${cls}"` : ''}>${html}</div>`;
+    }).join(''));
+    content.scrollTop = keep;
+  } catch (e) {
+    N.patch(content, `<span class="e">The log could not be read: ${N.esc(e.message)}</span>`);
+  }
+}
+
+async function copyLogs(mode) {
+  let lines = [];
+  if (mode === 'errors') {
+    const seen = new Set();
+    for (const line of _rawLogLines) {
+      if (!/error|traceback|exception|failed|warn|critical/i.test(line)) continue;
+      const msg = line.replace(/^\d{4}-\d{2}-\d{2}[\sT]\d{2}:\d{2}:\d{2}[,.]?\d*\s*(\[.*?\]\s*)?/, '').trim().replace(/:\d+$/, '').replace(/\s+/g, ' ');
+      if (!seen.has(msg)) { seen.add(msg); lines.push(line); }
+    }
+  } else if (mode === 'recent') {
+    const cutoff = new Date(Date.now() - 24 * 3600 * 1000).toISOString().slice(0, 10);
+    for (const line of _rawLogLines) {
+      const m = line.match(/^(\d{4}-\d{2}-\d{2})/);
+      if (m && m[1] < cutoff) break;
+      lines.push(line);
+    }
+  } else lines = _rawLogLines;
+  const info = N.$('#log-info');
+  if (!lines.length) { info.textContent = mode === 'errors' ? 'No error in the lines shown.' : 'Nothing to copy.'; return; }
+  try {
+    await navigator.clipboard.writeText(lines.join('\n'));
+    info.textContent = `Copied ${lines.length} lines.`;
+  } catch (e) {
+    info.textContent = `The clipboard refused the copy: ${e.message}`;
+  }
+}
+
+async function clearLogs(which) {
+  const all = which === 'all';
+  const yes = await ask({ title: all ? 'Clear every log file?' : `Clear the ${which} log?`, confirm: all ? 'Clear every log' : 'Clear this log', danger: true,
+    lines: [all ? 'Every log file is emptied. This cannot be undone.' : 'This log file is emptied. This cannot be undone.'] });
+  if (!yes) return;
+  try { await postJSON('/api/logs/clear', { log: which }); }
+  catch (e) { N.$('#log-info').textContent = `Not cleared: ${e.message}`; }
+  loadLogList();
+}
+function clearCurrentLog() { return clearLogs(_currentLog); }
+function clearAllLogs() { return clearLogs('all'); }
+
+// ── the page ────────────────────────────────────────────────────────
+function tickAgo() {
+  const now = Date.now();
+  for (const el of N.$$('[data-ago]')) {
+    const t = N.time.ms(el.dataset.ago);
+    if (!Number.isNaN(t)) el.textContent = agoText(t, now);
+  }
+}
+
+function renderSystem(d) {
+  SYS = d;
+  N.setStatus(d.status || { level: 'unknown', headline: (d.problems || {}).status || 'the status could not be read' }, d.next_kickoff);
+  const p = d.problems || {};
+  renderHero(d);
+  N.patch(N.$('#s-behind'), '');
+  renderCredits(d.credits, p.credits);
+  renderActions();
+  renderClock(d.clock, p.clock);
+  renderLive(d.live, p.live);
+  renderJobs(d.clock, p.clock, d.last_run);
+  N.$('#system').removeAttribute('aria-busy');
+  tickAgo();
+}
+
+function systemError(e, had) {
+  if (had) {
+    N.patch(N.$('#s-behind'), `<div class="n-state" data-kind="error"><b>This page could not refresh.</b>${N.esc(e.message)}. What is shown was read <span data-ago="${N.esc(had.generated_at)}"></span>.</div>`);
+    tickAgo();
+    return;
+  }
+  N.setStatus({ level: 'unknown', headline: 'the status could not be read' }, null);
+  N.$('#s-hero').dataset.level = 'unknown';
+  N.patch(N.$('#s-h1'), 'Status unknown.');
+  N.patch(N.$('#s-when'), '');
+  N.patch(N.$('#s-issues'), `<li>The System page could not be read: ${N.esc(e.message)}.</li>`);
+}
+
+const page = N.live({ url: '/api/system/overview', render: renderSystem, onError: systemError });
+setInterval(tickAgo, 1000);
 loadNotifications();
+setInterval(() => { if (document.visibilityState === 'visible') loadNotifications(); }, 60000);
 
-// Clock
-(function() {
-  function tick() {
-    const el = document.getElementById('pipe-clock');
-    if (el) el.textContent = new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
-  }
-  tick(); setInterval(tick, 1000);
-})();
-
-// Next match countdown
-setInterval(() => {
-  if (window._nextMatchCT) {
-    const el = document.getElementById('ps-nextmatch-sub');
-    if (el) el.textContent = timeUntil(window._nextMatchCT);
-  }
-}, 30000);
-
-// Periodic refresh
-setInterval(() => {
-  loadSchedulerStatus();
-  loadCredits();
-}, 30000);
-
-// Live polling removed — system page doesn't need it
+for (const c of N.$$('.s-fold .chev')) c.innerHTML = N.icon('right');
+N.$('#f-data').addEventListener('toggle', function () { if (this.open) loadDataFiles(); });
+N.$('#f-logs').addEventListener('toggle', function () {
+  if (this.open) { loadLogList(); _logTimer = setInterval(loadLogContent, 15000); }
+  else if (_logTimer) { clearInterval(_logTimer); _logTimer = null; }
+});
 </script>
 {% endblock %}
