@@ -95,7 +95,7 @@ def test_the_art_endpoint_reads_the_fanta_folder(tmp_path, monkeypatch):
 # the page's own functions, run in node
 # ---------------------------------------------------------------------------
 
-FUNCTIONS = ["headState", "fixtureOf", "voteFor", "matchState", "ledgerRows", "ppSource", "fmt"]
+FUNCTIONS = ["seasonTotals", "headState", "fixtureOf", "voteFor", "matchState", "ledgerRows", "ppSource", "fmt"]
 
 
 def _run(tmp_path, body: str):
@@ -214,3 +214,25 @@ process.stdout.write(JSON.stringify({{
         "estimate from his minutes",
         "brand_new",
     ]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_a_round_still_being_played_is_not_counted_in_the_season(tmp_path):
+    trk = {
+        "rounds": [
+            {"round": 14, "settable": {"total": 60.0}, "hindsight": {"total": 70.0}},
+            {"round": 15, "settable": {"total": 20.0}, "hindsight": {"total": 25.0}},
+        ]
+    }
+    out = _run(
+        tmp_path,
+        f"""
+const adv = {json.dumps(ADV)}, trk = {json.dumps(trk)};
+process.stdout.write(JSON.stringify({{
+  during: seasonTotals(trk, adv, 2_100_000 * 1000),
+  after: seasonTotals(trk, adv, 2_100_000 * 1000 + MATCH_MS + 1),
+}}));""",
+    )
+    assert out["during"]["live"] == 15 and out["during"]["n"] == 1
+    assert out["during"]["settable"] == 60.0 and out["during"]["mean"] == 60.0
+    assert out["after"]["live"] is None and out["after"]["n"] == 2 and out["after"]["settable"] == 80.0

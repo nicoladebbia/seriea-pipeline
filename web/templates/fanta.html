@@ -193,6 +193,8 @@
 .f-season .cap b { color: var(--flood); }
 .f-spark { width: 100%; height: 150px; display: block; }
 .f-spark .h { fill: rgba(236, 232, 218, .12); } .f-spark .s { fill: var(--flood-2); }
+.f-spark .s.lv { fill: none; stroke: var(--flood-2); stroke-width: 1.5; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; }
+.f-legend i.lv { background: none; border: 1.5px dashed var(--flood-2); }
 .f-spark text { fill: var(--mist); font: 600 11px var(--text); }
 .f-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12px; color: var(--mist); margin-top: 8px; }
 .f-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
@@ -565,6 +567,7 @@ function benchLabels(bench) {
 }
 function renderBench() {
   const el = N.$("#f-bench"), adv = S.data.adv;
+  el.parentElement.hidden = feedState("adv").k !== "ok";
   if (feedState("adv").k !== "ok") { N.patch(el, ""); return; }
   const bench = adv.bench || [];
   const labels = benchLabels(bench);
@@ -731,7 +734,20 @@ function renderMarket() {
 }
 
 // ------------------------------------------------------------------ League
-function spark(rounds) {
+// a round whose matches are still being played is not a scored round: its bar is drawn as in play
+// and it is left out of the season's total, its share and its mean (the tracker counts it as played)
+function seasonTotals(trk, adv, nowMs) {
+  const rs = ((trk && trk.rounds) || []).filter((r) => r.settable && N.has(r.settable.total));
+  const fx = (adv && adv.round_context && adv.round_context.fixtures) || [];
+  const lastKo = fx.reduce((m, f) => (N.has(f.ts) ? Math.max(m, f.ts * 1000) : m), -Infinity);
+  const live = adv && N.has(adv.round) && fx.length && lastKo + MATCH_MS > nowMs ? adv.round : null;
+  const done = rs.filter((r) => r.round !== live);
+  if (!done.length) return { live, n: 0, rounds: rs, settable: null, hindsight: null, mean: null };
+  const sum = (k) => done.reduce((a, r) => (r[k] && N.has(r[k].total) ? a + r[k].total : NaN), 0);
+  const settable = sum("settable"), hindsight = sum("hindsight");
+  return { live, n: done.length, rounds: rs, settable, hindsight: Number.isNaN(hindsight) ? null : hindsight, mean: settable / done.length };
+}
+function spark(rounds, live) {
   const rs = (rounds || []).filter((r) => r.settable && N.has(r.settable.total));
   if (!rs.length) return "";
   const max = Math.max(...rs.map((r) => Math.max(r.settable.total, (r.hindsight && r.hindsight.total) || 0)));
@@ -739,11 +755,12 @@ function spark(rounds) {
   const bars = rs.map((r, i) => {
     const hz = r.hindsight && N.has(r.hindsight.total) ? r.hindsight.total : null;
     const x = i * w + w * 0.18, bw = w * 0.64;
-    return `${hz !== null ? `<rect class="h" x="${x}" y="${130 - 120 * hz / max}" width="${bw}" height="${120 * hz / max}" rx="0.6"><title>Round ${r.round}: ${fmt(hz, 1)} with hindsight</title></rect>` : ""}
-      <rect class="s" x="${x + bw * 0.2}" y="${130 - 120 * r.settable.total / max}" width="${bw * 0.6}" height="${120 * r.settable.total / max}" rx="0.6"><title>Round ${r.round}: ${fmt(r.settable.total, 1)} from the best XI set before it</title></rect>`;
+    const lv = r.round === live;
+    return `${hz !== null && !lv ? `<rect class="h" x="${x}" y="${130 - 120 * hz / max}" width="${bw}" height="${120 * hz / max}" rx="0.6"><title>Round ${r.round}: ${fmt(hz, 1)} with hindsight</title></rect>` : ""}
+      <rect class="s${lv ? " lv" : ""}" x="${x + bw * 0.2}" y="${130 - 120 * r.settable.total / max}" width="${bw * 0.6}" height="${120 * r.settable.total / max}" rx="0.6"><title>Round ${r.round}: ${fmt(r.settable.total, 1)} from the best XI set before it${lv ? ", so far: its matches are still being played" : ""}</title></rect>`;
   }).join("");
   return `<svg class="f-spark" viewBox="0 0 100 130" preserveAspectRatio="none" role="img" aria-label="Points per round">${bars}</svg>
-    <div class="f-legend"><span><i style="background:var(--flood-2)"></i>best XI set before the round</span><span><i style="background:rgba(236,232,218,.18)"></i>best XI with hindsight</span><span>rounds 1 to ${rs[rs.length - 1].round}</span></div>`;
+    <div class="f-legend"><span><i style="background:var(--flood-2)"></i>best XI set before the round</span><span><i style="background:rgba(236,232,218,.18)"></i>best XI with hindsight</span>${N.has(live) && rs.some((r) => r.round === live) ? `<span><i class="lv"></i>round ${live} so far</span>` : ""}</div>`;
 }
 function renderLeague(now) {
   const trk = S.data.trk;
@@ -751,11 +768,11 @@ function renderLeague(now) {
   const se = N.$("#f-season");
   if (sbox) N.patch(se, sbox);
   else {
-    const tot = trk.totals || {};
+    const tot = seasonTotals(trk, S.data.adv, now);
     const eff = N.has(tot.settable) && tot.hindsight ? (100 * tot.settable) / tot.hindsight : null;
-    N.$("#f-season-sub").textContent = N.has(trk.rounds_played) ? `${trk.rounds_played} rounds scored from the live votes` : "";
+    N.$("#f-season-sub").textContent = tot.n ? `${tot.n} round${tot.n === 1 ? "" : "s"} scored from the votes${N.has(tot.live) && tot.rounds.some((r) => r.round === tot.live) ? `; round ${tot.live} is still being played and is not counted` : ""}` : "";
     N.patch(se, N.has(tot.settable) ? `<div class="f-season"><div><div class="big num">${fmt(tot.settable, 1)}</div>
-      <p class="cap">points from the best XI that could be set before each round${N.has(tot.hindsight) ? `, against <b>${fmt(tot.hindsight, 1)}</b> with hindsight${eff !== null ? `: <b>${fmt(eff, 1)}%</b> of the most there was` : ""}` : ""}.${trk.average && N.has(trk.average.settable) ? ` <b>${fmt(trk.average.settable, 1)}</b> a round.` : ""}</p></div><div>${spark(trk.rounds)}</div></div>`
+      <p class="cap">points from the best XI that could be set before each round${N.has(tot.hindsight) ? `, against <b>${fmt(tot.hindsight, 1)}</b> with hindsight${eff !== null ? `: <b>${fmt(eff, 1)}%</b> of the most there was` : ""}` : ""}. <b>${fmt(tot.mean, 1)}</b> a round.</p></div><div>${spark(tot.rounds, tot.live)}</div></div>`
       : emptyBox("No round scored yet.", " The tracker scores a round once its votes are out."));
   }
   // next opponent: the rivals file, with its own age; its numbers are its own run's
