@@ -99,6 +99,9 @@
 .m-opt .bar { grid-column: 1 / -1; height: 4px; border-radius: 9px; background: rgba(236, 232, 218, .08); position: relative; overflow: hidden; }
 .m-opt .bar i { position: absolute; inset: 0 auto 0 0; border-radius: 9px; background: var(--flood-2); }
 .m-opt small { color: var(--mist); font-weight: 500; }
+.m-more { all: unset; cursor: pointer; display: block; margin-top: 14px; font-size: 13px; font-weight: 600; color: var(--sodium); border-radius: 999px; padding: 6px 0; }
+.m-more:hover { text-decoration: underline; } .m-more:focus-visible { outline: 2px solid var(--sodium); outline-offset: 3px; }
+.m-sheet-rows { display: grid; gap: 2px; }
 .m-tile .foot { margin-top: 12px; font-size: 12px; color: var(--mist); }
 
 /* line-ups pitch */
@@ -532,13 +535,18 @@ function renderMeasured(d) {
   const sub = fams.length
     ? `Only rows that beat the base rate on held-out matches (tier A${N.has(m.n_all) ? `, ${m.n_rows} of ${m.n_all} rows` : ''}). Display, no bet.`
     : 'No row for this match beat the base rate on held-out matches. Every row is still in the search below.';
-  const tile = (g) => {
-    const rows = g.rows.map(r => `<div class="m-opt"><span title="${N.esc(r.selection || r.label)}">${N.esc(r.label)}${N.has(r.expected) ? ` <small>~${N.esc(r.expected)}</small>` : ''}</span><b>${pctTxt(r.p)}%</b><div class="bar"><i style="width:${Math.max(0, Math.min(100, r.p)).toFixed(1)}%"></i></div></div>`).join('');
+  const TILE_ROWS = 4;  // a tile shows its four likeliest rows; the rest open in a sheet
+  const optRow = (r) => `<div class="m-opt"><span title="${N.esc(r.selection || r.label)}">${N.esc(r.label)}${N.has(r.expected) ? ` <small>~${N.esc(r.expected)}</small>` : ''}</span><b>${pctTxt(r.p)}%</b><div class="bar"><i style="width:${Math.max(0, Math.min(100, r.p)).toFixed(1)}%"></i></div></div>`;
+  const tile = (g, gi) => {
+    const sorted = g.rows.length > TILE_ROWS ? [...g.rows].sort((a, b) => (b.p ?? -1) - (a.p ?? -1)) : g.rows;
+    const extra = sorted.length - TILE_ROWS;
+    const rows = sorted.slice(0, TILE_ROWS).map(optRow).join('')
+      + (extra > 0 ? `<button type="button" class="m-more" data-fam="${gi}">All ${sorted.length} ${N.esc(g.family)}</button>` : '');
     const foot = g.source === 'comparative' && N.has(g.n) ? `<div class="foot">Scored on ${N.esc(g.n)} matches, walk-forward.</div>` : '';
     return `<div class="m-tile"><div class="h"><span title="${N.esc(g.bet_type)}">${N.esc(g.family)}</span>${N.tierChip(g.tier, g.desc)}</div>${rows}${foot}</div>`;
   };
   N.patch(el, `<section class="m-sec" aria-labelledby="m-meas-h"><div class="m-sec-h"><h3 id="m-meas-h">Measured markets</h3><span class="sub">${N.esc(sub)}</span></div>
-    ${fams.length ? `<div class="m-tiles">${fams.map(tile).join('')}</div>` : ''}</section>`);
+    ${fams.length ? `<div class="m-tiles">${fams.map((g, i) => tile(g, i)).join('')}</div>` : ''}</section>`);
 }
 
 // ---------------------------------------------------------------- line-ups
@@ -729,6 +737,15 @@ function onMatchError(e, had) {
     : `<div class="n-state" data-kind="error" style="margin-top:24px"><b>The match did not load</b>${N.esc(e.message)}. It is tried again every minute.</div>`);
 }
 document.addEventListener('click', (e) => {
+  const more = e.target.closest('[data-fam]');
+  if (more && PAGE.data && PAGE.data.measured) {
+    const g = (PAGE.data.measured.families || [])[+more.dataset.fam];
+    if (!g) return;
+    const rows = [...g.rows].sort((a, b) => (b.p ?? -1) - (a.p ?? -1));
+    N.sheet({icon: 'spark', title: g.family, sub: `${rows.length} rows, likeliest first · tier ${N.esc(g.tier || '')} · display, no bet`,
+      body: `<div class="m-sheet-rows">${rows.map(r => `<div class="m-opt"><span title="${N.esc(r.selection || r.label)}">${N.esc(r.label)}</span><b>${pctTxt(r.p)}%</b><div class="bar"><i style="width:${Math.max(0, Math.min(100, r.p ?? 0)).toFixed(1)}%"></i></div></div>`).join('')}</div>`});
+    return;
+  }
   const b = e.target.closest('[data-period]');
   if (!b) return;
   window.M_PERIOD = b.dataset.period;
