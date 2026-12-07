@@ -1947,12 +1947,18 @@ def _after_a_new_settlement() -> bool:
 
 
 def run_settle() -> bool:
-    """Run post-match auto-settlement: fetch results, settle bets, track P&L.
+    """The settlement job's tick: settle what has a result, then ingest, then
+    bring the served files up to date (``run_post_matchday_ingest``).
 
-    After settlement, triggers post-matchday data ingest (Sofascore stats +
-    feature rebuild) so the pipeline always has fresh data for the next run.
-
-    Only runs on match days. Uses scripts.betting.auto_settle orchestrator.
+    Every tick, match day or not. A gate stood here ("not a match day and no
+    pending bets: skip") that returned before the ingest and the follow, and
+    it was never taken: twelve superseded rows of last spring were counted as
+    pending, so the job has run whole every five minutes since. Everything
+    that relies on that tick (a released model, a rollback or a change under
+    features/ followed within five minutes, also in a calendar break; a paper
+    pick graded the day after, when its player stats land) relied on those
+    twelve rows. Settlement with nothing owed asks nobody: ``fetch_scores``
+    makes a request only for a journaled match past its whistle with no result.
     """
     _maybe_proof_of_edge()
 
@@ -1964,22 +1970,8 @@ def run_settle() -> bool:
     except Exception as e:
         log.debug("component ledger run skipped: %s", e)
 
-    # Check for pending bets even on non-match days (late finishes, postponed games)
-    has_pending = False
-    try:
-        from scripts.betting.bet_journal import get_pending_bets
-        pending = get_pending_bets()
-        has_pending = len(pending) > 0
-    except Exception:
-        pass
-
-    if not is_match_day() and not has_pending:
-        _after_a_new_settlement()  # one settled by another path since the last tick
-        log.info("Not a match day and no pending bets — skipping settlement")
-        return True
-
     log.info("=" * 60)
-    log.info("RUNNING POST-MATCH SETTLEMENT%s", " (pending bets from previous matchday)" if not is_match_day() else "")
+    log.info("RUNNING POST-MATCH SETTLEMENT")
     log.info("=" * 60)
 
     try:

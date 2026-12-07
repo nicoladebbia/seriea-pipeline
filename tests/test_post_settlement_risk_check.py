@@ -183,13 +183,14 @@ def settle_job(monkeypatch, tmp_path):
     import scripts.betting.bet_journal as bet_journal
     import scripts.prediction.component_ledger as component_ledger
 
-    state = {"newest": "", "settled": 0, "risk": 0, "match_day": True, "streak": 1, "streak_cards": []}
+    state = {"newest": "", "settled": 0, "risk": 0, "match_day": True, "streak": 1, "streak_cards": [], "ingests": 0}
     monkeypatch.setattr(scheduler, "_RISK_CHECK_MARKER", tmp_path / "risk_check_state.json")
     monkeypatch.setattr(scheduler, "_newest_settlement", lambda: state["newest"])
     monkeypatch.setattr(scheduler, "_maybe_proof_of_edge", lambda: None)
     monkeypatch.setattr(scheduler, "is_match_day", lambda *a, **k: state["match_day"])
     monkeypatch.setattr(scheduler, "_post_settlement_wrap", lambda result: None)
-    monkeypatch.setattr(scheduler, "run_post_matchday_ingest", lambda: {})
+    monkeypatch.setattr(scheduler, "run_post_matchday_ingest",
+                        lambda: state.__setitem__("ingests", state["ingests"] + 1) or {})
     monkeypatch.setattr(scheduler, "_post_settlement_risk_check",
                         lambda previous=None: state.__setitem__("risk", state["risk"] + 1) or {})
     monkeypatch.setattr(component_ledger, "run", lambda: {})
@@ -227,10 +228,31 @@ def test_a_settlement_made_by_another_path_is_checked_too(settle_job):
     assert scheduler.run_settle() is True
     assert state["risk"] == 1 and state["streak_cards"] == [5]  # once per settlement
 
-    # and on a day with no match and nothing pending, where the job stops early
+    # and on a day with no match and nothing pending
     state.update(match_day=False, newest="2026-12-06T10:00:00+00:00")
     assert scheduler.run_settle() is True
     assert state["risk"] == 2
+
+
+def test_the_settlement_tick_is_whole_on_a_day_with_no_match_and_nothing_pending(settle_job, monkeypatch):
+    """The job returned before its ingest and the follow on such a day, and the
+    branch was never taken: twelve superseded rows of last spring counted as
+    pending bets. Everything keyed on "the settlement job's next tick" (a
+    released model or a change under features/ followed within five minutes,
+    also in a calendar break; a paper pick graded when its stats land the day
+    after) held only while those rows stayed in the journal."""
+    import scripts.betting.auto_settle as auto_settle
+
+    state = settle_job
+    settles = []
+    monkeypatch.setattr(
+        auto_settle, "run",
+        lambda days_from=3: settles.append(days_from) or {"settlement": {"settled": 0, "profit": 0.0}, "alerts": []},
+    )
+    state.update(match_day=False)  # the fixture's journal holds no pending bet
+    assert scheduler.run_settle() is True
+    assert settles == [3], "a paper pick waiting for its player stats is graded on a day with no match too"
+    assert state["ingests"] == 1, "the ingest and the follow did not run"
 
 
 def test_the_newest_settlement_is_read_from_the_journal_in_utc(monkeypatch):

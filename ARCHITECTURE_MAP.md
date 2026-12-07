@@ -821,7 +821,7 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 
 #### 🟢 `scripts/betting/inplay.py` — grade A · keep (added 2026-09-05)
 - **What:** the in-play PAPER engine. Fair 1X2 (and totals, display only) for every live Odds API snapshot from `goal_process.simulate_from_state` (score + minute + red cards on the board — `red_mult` in profile.json is MEASURED by `goal_process --measure-red` — pre-match-market baseline via `market_profile`, closing-snapshot and archived-xG fallbacks), edge vs the de-vigged in-play average, one paper pick per selection per match after a score change (`EDGE_MIN` 5%, `FAIR_MIN` 10%, `MAX_MINUTE` 85, 1X2 only — the totals lines in a snapshot are pre-match lines carried along), flat-stake journal `data/betting/inplay_journal.json`, settle at the whistle with CLV vs the NEXT snapshot, `--backtest` over `data/live/*.json` → `data/models/inplay/backtest.json`. Money never moves here.
-- **Talks to:** Imports: goal_process.py (`simulate_from_state`, `market_profile`, `market_probs`), bet_journal.py (`add_bet`, `settle_bet`), betting_unified.py (`PAPER_STAKE`), notify.py (ping, `inplay_pings` state key, default off); Imported by: live_monitor.py (`poll_once` → `on_snapshot` per live snapshot, `settle_for_matchday` before save), web/app.py (`api_live` exposes `inplay_pings` + the backtest verdict; `api_live_config` sets the mode).
+- **Talks to:** Imports: goal_process.py (`simulate_from_state`, `market_profile`, `market_probs`), bet_journal.py (`add_bet`, `settle_bet`), live_bet_context.py (`on_this_fixture`: a pick is settled on its own match's day only), betting_unified.py (`PAPER_STAKE`), notify.py (ping, `inplay_pings` state key, default off); Imported by: live_monitor.py (`poll_once` → `on_snapshot` per live snapshot, `settle_for_matchday` before save), web/app.py (`api_live` exposes `inplay_pings` + the backtest verdict; `api_live_config` sets the mode).
 - **To change the rule:** the constants at the top; re-run `python3 -m scripts.betting.inplay --backtest` and read the gate before touching pings.
 
 #### 🟢 `scripts/betting/betting_unified.py` — grade A · keep
@@ -850,8 +850,8 @@ Legend — Liveness: 🟢 live · 🔧 one-shot · 🧪 test · ⚫ dead. Verdic
 - **Quality signals:** 598 LOC; comprehensive invariant verification (ledger ↔ bankroll ↔ history); atomic write patterns; settles via bet_journal; detect duplicate keys and stale commence_time bugs; production-grade validation but marked one_shot due to zero importers
 
 #### 🟢 `scripts/betting/live_bet_context.py` — grade B · keep
-- **Does:** Live bet context builder: loads the journal's bets on a match (pending, or settled at full time) and generates narrative commentary on each from the score and minute.
-- **Talks to:** Imports: config/team_names.py, scripts/betting/bet_journal.py, scripts/utils/parsing.py; Imported by: scripts/pipeline/scheduler.py
+- **Does:** Live bet context builder: the journal's bets on THIS fixture (`on_this_fixture`: the two clubs and the match's day, the closing-price capture's rule; pending, or settled at full time; never a superseded row) with narrative commentary on each from the score and minute.
+- **Talks to:** Imports: config/team_names.py, scripts/betting/bet_journal.py (`get_pending_bets`, `get_settled_bets`), scripts/betting/clv_capture.py (`is_the_bets_fixture`), scripts/utils/match_timing.py, scripts/utils/parsing.py; Imported by: scripts/data/live_monitor.py (the three cards and the bet tracker), scripts/betting/inplay.py (`settle_for_matchday`), scripts/pipeline/scheduler.py
 - **Quality signals:** 473 LOC; contextual bet commentary generation; fuzzy match handling; used by scheduler for live updates; moderate complexity, well-structured
 
 #### 🟢 `scripts/betting/picks.py` — grade B · keep

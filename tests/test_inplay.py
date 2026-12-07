@@ -262,6 +262,27 @@ def test_settle_grades_1x2_and_takes_clv_from_the_next_snapshot(journal, monkeyp
     assert inplay.settle_for_matchday(matchday, journal_path=journal) == 0  # idempotent
 
 
+def test_a_pick_left_pending_is_not_graded_on_next_seasons_meeting(journal, monkeypatch, prof):
+    """The matchday is keyed by the two clubs. A pick the loop never settled
+    (it was down at full time) met the same key again a season later and was
+    graded on that match's score, into the record the in-play gate reads."""
+    monkeypatch.setattr(inplay, "ping_mode", lambda: "off")
+    e = _entry()
+    e["snapshots"] += [_snap(5, (0, 0), 1.7, 3.8, 5.0, ts="t0"), _snap(60, (0, 1), 6.0, 5.0, 1.5, ts="t1")]
+    rec = inplay.on_snapshot("AS Roma vs Atalanta BC", e, e["snapshots"][-1], prof=prof, journal_path=journal, n=2000)
+    assert rec
+    placed_on = next(iter(json.loads(journal.read_text())["bets"].values()))["date"]
+
+    year = int(placed_on[:4]) + 1
+    next_season = dict(_entry(), status="completed", final_score=[1, 1], commence_time=f"{year}{placed_on[4:]}T19:45:00Z")
+    assert inplay.settle_for_matchday({"matches": {"AS Roma vs Atalanta BC": next_season}}, journal_path=journal) == 0
+    assert next(iter(json.loads(journal.read_text())["bets"].values()))["status"] == "pending"
+
+    # its own match still settles it
+    e["status"], e["final_score"] = "completed", [1, 1]
+    assert inplay.settle_for_matchday({"matches": {"AS Roma vs Atalanta BC": e}}, journal_path=journal) == 1
+
+
 def test_grade_handles_totals_push_and_void():
     assert inplay._grade({"market": "inplay_ou", "side": "over", "line": 2.0}, (1, 1)) == "push"
     assert inplay._grade({"market": "inplay_ou", "side": "under", "line": 2.5}, (1, 1)) == "won"

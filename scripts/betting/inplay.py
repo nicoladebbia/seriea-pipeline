@@ -558,6 +558,7 @@ def _next_price(entry: dict, placed_ts: str, pick: dict) -> float | None:
 def settle_for_matchday(matchday: dict, *, journal_path: Path | None = None) -> int:
     """Settle every pending in-play paper pick whose match is completed."""
     from scripts.betting.bet_journal import _load_journal, settle_bet
+    from scripts.betting.live_bet_context import on_this_fixture
     path = journal_path or INPLAY_JOURNAL_PATH
     journal = _load_journal(path)
     settled = 0
@@ -566,6 +567,11 @@ def settle_for_matchday(matchday: dict, *, journal_path: Path | None = None) -> 
             continue
         entry = (matchday.get("matches") or {}).get(bet.get("match"))
         if not entry or entry.get("status") != "completed" or not entry.get("final_score"):
+            continue
+        # The matchday is keyed by the two clubs, and they meet again next
+        # season: a pick left pending (the loop was down at full time) would be
+        # graded on that match's score, into the record the in-play gate reads.
+        if not on_this_fixture(bet, bet.get("match") or "", entry.get("commence_time") or None):
             continue
         final = tuple(int(x) for x in entry["final_score"])
         status = _grade(bet, final)

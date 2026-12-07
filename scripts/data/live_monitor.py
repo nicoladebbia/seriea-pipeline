@@ -469,13 +469,59 @@ def save_matchday(data: Dict):
 
 
 def _load_active_bets() -> List[Dict]:
-    """Load pending bets from the bet journal (single source of truth)."""
+    """The journal's open bets. A superseded row is not one (withdrawn before
+    kickoff, no stake, never settled): the cards and /live "Your Bets" read
+    the same rows the ledger will settle."""
     try:
         from scripts.betting.bet_journal import get_pending_bets
-        return get_pending_bets()
+        return get_pending_bets(include_superseded=False)
     except Exception as e:
         log.warning("Failed to load pending bets from journal: %s", e)
         return []
+
+
+def _settled_bets() -> List[Dict]:
+    """The journal's settled bets: a tracked row stays on /live after the
+    settlement job has graded the bet it follows."""
+    from scripts.betting.bet_journal import get_settled_bets
+
+    return get_settled_bets()
+
+
+def _drop_rows_of_other_fixtures(matchday: Dict, norm_map: Dict, active_bets: List[Dict],
+                                 fuzzy_key, on_this_fixture) -> int:
+    """Keep in ``bet_tracking`` only the rows a journal bet ON THIS FIXTURE
+    stands behind (open, or settled since kickoff).
+
+    The list was append-only: a row written for last season's bet on the same
+    two clubs (the weekend of 5-6 December 2026: three matches) stayed on
+    /live, in the chat's live answer and on Telegram /live for the rest of the
+    day, whatever the loop learnt afterwards, and so did the row of a bet the
+    engine withdrew before kickoff. A journal that cannot be read drops
+    nothing: the rows on file are the last thing known.
+    """
+    rows = matchday.get("bet_tracking") or []
+    if not rows:
+        return 0
+    try:
+        journal_rows = list(active_bets) + _settled_bets()
+    except Exception as exc:  # noqa: BLE001 - an unreadable journal is not "no bets"
+        log.warning("Bet tracking left as it is: the journal could not be read (%s)", exc)
+        return 0
+    backed = set()
+    for bet in journal_rows:
+        mk = norm_map.get(fuzzy_key(bet.get("match", "")))
+        if mk and on_this_fixture(bet, mk, _fixture_day(matchday["matches"][mk])):
+            backed.add((mk, bet.get("market", ""), bet.get("selection", "")))
+    kept = [
+        row for row in rows
+        if (norm_map.get(fuzzy_key(row.get("match", ""))), row.get("market", ""), row.get("selection", "")) in backed
+    ]
+    dropped = len(rows) - len(kept)
+    if dropped:
+        log.info("Bet tracking: %d row(s) dropped, no bet of this fixture behind them", dropped)
+        matchday["bet_tracking"] = kept
+    return dropped
 
 
 def _pre_match_key(home: str, away: str) -> str:
@@ -731,16 +777,24 @@ def _make_event_key(event: Dict) -> str:
     return f"{etype}:{minute}:{player}"
 
 
+def _fixture_day(match_data: Dict | None) -> str | None:
+    """A tracked match's kickoff as its entry holds it, for telling this
+    meeting of two clubs from last season's (``live_bet_context.on_this_fixture``).
+    None when the entry does not say (a score from the backup feed): the bet
+    context then takes the match for one of today's."""
+    return (match_data or {}).get("commence_time") or None
+
+
 def _get_bet_context(match_key: str, home_score: int = 0, away_score: int = 0,
                      minute: int = None,
-                     player_stats: dict = None) -> Dict | None:
+                     player_stats: dict = None, match_day: str | None = None) -> Dict | None:
     """Get bet context for a match, or None if unavailable."""
     try:
         from scripts.betting.live_bet_context import get_match_bet_context
         return get_match_bet_context(match_key, home_score, away_score, minute,
-                                     player_stats=player_stats)
+                                     player_stats=player_stats, match_day=match_day)
     except Exception as e:
-        log.debug("Failed to get bet context for %s: %s", match_key, e)
+        log.warning("Failed to get bet context for %s: %s", match_key, e)
         return None
 
 
@@ -857,7 +911,8 @@ def _send_live_event_notifications(match_key: str, match_data: Dict,
     elif new_other_events:
         latest_minute = max(e.get("minute", 0) for e in new_other_events)
     bet_ctx = _get_bet_context(match_key, h_score, a_score, latest_minute,
-                               player_stats=match_data.get("live_player_stats"))
+                               player_stats=match_data.get("live_player_stats"),
+                               match_day=_fixture_day(match_data))
 
     # Goal/red-card pings: "all" (every tracked match — Nicola's 2026-09-05
     # ask, now that the events arrive via ESPN within seconds) or "bets"
@@ -1491,7 +1546,8 @@ def poll_once() -> Dict:
                     # Bet-games only (2026-08-31): fires ONLY when a journal
                     # bet rides on this match, and ONLY while the feed's events
                     # are absent (the rich path owns the ping otherwise).
-                    bet_ctx = _get_bet_context(mk, home_score, away_score, minute)
+                    bet_ctx = _get_bet_context(mk, home_score, away_score, minute,
+                                               match_day=_fixture_day(match_entry))
                     if (bet_ctx and bet_ctx.get("has_bets")
                             and not match_entry.get("live_events")):
                         try:
@@ -1611,7 +1667,7 @@ def poll_once() -> Dict:
             fs = mdata.get("final_score") or (mdata["snapshots"][-1]["score"] if mdata.get("snapshots") else None)
             if fs:
                 # Get full bet context with final score for P&L
-                bet_ctx = _get_bet_context(mk, fs[0], fs[1], 90)
+                bet_ctx = _get_bet_context(mk, fs[0], fs[1], 90, match_day=_fixture_day(mdata))
                 # Same gate as the goal path — the FT card had none at all, so a
                 # gated-league match still posted a result card. Latch the flag
                 # either way: a suppressed card must not be retried every cycle.
@@ -1654,10 +1710,14 @@ def poll_once() -> Dict:
             _check_winning,
             _fuzzy_match_key,
             _generate_commentary,
+            on_this_fixture,
         )
         norm_map = {_fuzzy_match_key(k): k for k in matchday["matches"]}
     except ImportError as e:
         log.warning("live_bet_context unavailable (%s) — bet tracking skipped", e)
+
+    if norm_map is not None:
+        _drop_rows_of_other_fixtures(matchday, norm_map, active_bets, _fuzzy_match_key, on_this_fixture)
 
     for bet in (active_bets if norm_map is not None else []):
         match_name = bet.get("match", "")
@@ -1665,6 +1725,8 @@ def poll_once() -> Dict:
         if not mk_resolved:
             continue
         match_entry = matchday["matches"][mk_resolved]
+        if not on_this_fixture(bet, mk_resolved, _fixture_day(match_entry)):
+            continue  # a row of another season's meeting of the same two clubs
 
         last_snap = match_entry["snapshots"][-1] if match_entry["snapshots"] else None
         if not last_snap:
