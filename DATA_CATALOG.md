@@ -169,6 +169,7 @@ hand and never adds a pairing already on file).
 | possession, passes and passing accuracy, saves, crosses, tackles, interceptions, clearances, offsides, long balls, formations, attendance, referee | ESPN (`build_espn_record.update_matches`) | filled where empty (from 2010-11); on a row ESPN appended itself, corrected whenever the summary is |
 | `home_xg`, `away_xg` | our shot model on ESPN's shots (`scripts/models/shot_xg.py`), 2012-13 → | **follows the ESPN index on every row, at every build** (see below) |
 | `result` (H / D / A) | derived from the score on every write (`match_results`) | None for a row with no score |
+| `venue` | a table typed by home club (`scraper/historical.TEAM_VENUES`: today's stadium name and the club's town) | **not where the match was played.** Blank for the seven clubs the table does not hold (Pisa's 2025-26 among them). Its one reader is the weather fetch, for the town. The ESPN index (`data/external/espn/matches.parquet`, `venue` and `city`) holds each match's own ground from 2010-11: 41 home matches were played in another city (Cagliari in Trieste 11 times, Spezia in Cesena 5), and its 2011-12 season is unreliable (a city on 22% of rows; Fiorentina's home filed under Siena's ground of the same name). Not joined: a fixture row would need the same place. |
 
 Fill (all seasons): result 100%, half-time score 100%, fouls / corners 99.9%, possession 75%, formation 76%,
 xG 67% (100% from 2012-13), attendance 67%, referee 30% (ESPN names one for 2010-11, 2016-17 in part, 2022-23 to
@@ -312,7 +313,7 @@ block (`es_*`, step 38) is the player/team step for the record that exists.
 - `weather_forecast.parquet`: the forecast for the fixtures still to play (`fetch_forecast_weather_for_fixtures`), merged over the archive when the fixture rows are built.
 - **Weather is forecast when served and measured when trained, by design.** No archive on disk = no weather columns
   and a build WARNING (there is no typical-weather stand-in).
-- The city is the home club's (`TEAM_TO_CITY`). A fetch that times out writes no row (a row of blanks once counted as cached for ever).
+- The place is the home club's (`scraper.weather.match_places`, one rule for a played match and a fixture): its town in `TEAM_TO_CITY`, and for a club with no line there its ground in `features.venue.SERIE_A_STADIUMS`, the table `health_check.check_stadiums_on_file` asks for. A club with neither is named in a WARNING and gets no row. Sassuolo's weather is its town's, 23 km from the ground in Reggio Emilia; Carpi's 15 km from Modena. A fetch that times out writes no row (a row of blanks once counted as cached for ever).
 
 ### `data/external/odds/I1_{yyzz}.csv` (football-data.co.uk season files)
 

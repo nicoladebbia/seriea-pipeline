@@ -162,11 +162,16 @@ def test_season_ordering_is_lexicographic_safe():
 # London (~290 km away, different coast) as a deliberate degrade because the
 # coord table had no Hull entry. A missing city yields a visible NaN; a wrong
 # city yields plausible weather for the wrong place and is invisible.
+#
+# Since 2026-12-06 a club with no city line is asked for at its ground
+# (features.venue, the table health_check.check_stadiums_on_file asks for), so
+# this test is the second guard, not the only one: it failed on the first
+# suite run after a rollover, which no scheduled job runs.
 # --------------------------------------------------------------------------
 
 def test_every_club_of_the_season_has_real_weather_coordinates():
     """Every club of the record's latest season, the promoted ones included."""
-    from scraper.weather import TEAM_TO_CITY, VENUE_COORDS
+    from scraper.weather import _extract_city_from_team, _get_coords
 
     record = Path(__file__).resolve().parent.parent / "data" / "parsed" / "matches.parquet"
     if not record.exists():
@@ -176,9 +181,12 @@ def test_every_club_of_the_season_has_real_weather_coordinates():
     clubs = set(latest["home_team"]) | set(latest["away_team"])
     assert len(clubs) >= 18, clubs
     for club in sorted(clubs):
-        city = TEAM_TO_CITY.get(club)
-        assert city, f"{club} plays this season but is absent from TEAM_TO_CITY"
-        assert VENUE_COORDS.get(city), f"{club} -> {city} has no coordinates"
+        place = _extract_city_from_team(club)
+        assert place, f"{club} plays this season and has neither a city line (scraper.weather) nor a ground (features.venue)"
+        coords = _get_coords(place)
+        assert coords, f"{club} -> {place} has no coordinates"
+        # in Italy, not a default: a wrong place is invisible
+        assert 35.0 < coords[0] < 47.5 and 6.0 < coords[1] < 19.0, f"{club} -> {place} at {coords}"
 
 
 def test_english_clubs_are_not_silently_mapped_to_a_distant_city():

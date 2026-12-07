@@ -20,6 +20,7 @@ import pandas as pd
 import requests
 
 from config.settings import DATA_DIR, atomic_write_parquet
+from features import venue as _venue
 
 log = logging.getLogger(__name__)
 
@@ -233,20 +234,63 @@ TEAM_TO_CITY: dict[str, str] = {
 }
 
 
+# A club with no city line in TEAM_TO_CITY is asked for at its ground: a place
+# key of this form, answered from the stadium table (features.venue).
+GROUND_PREFIX = "ground:"
+
+
 def _extract_city_from_team(home_team: str | None) -> str | None:
-    """Fallback: map home_team → city. Used when venue column is NaN."""
+    """The place a club's home matches are asked for when the row's venue names none.
+
+    Its city line here, else its ground in the stadium table
+    (``features.venue``). That table is the one a promoted club must be added
+    to and the one a health check asks for (``check_stadiums_on_file``); the
+    city table here was guarded by a test alone, which no scheduled job runs,
+    and a club missing from it got no weather with one WARNING in a fetch log
+    (no line at all on the fixture path). A city already on file is kept: the
+    ground is the stand-in for a missing line, never a second opinion.
+    """
     if not home_team or pd.isna(home_team):
         return None
     if home_team in VENUE_COORDS:
         return home_team
-    return TEAM_TO_CITY.get(home_team)
+    city = TEAM_TO_CITY.get(home_team)
+    if city:
+        return city
+    return f"{GROUND_PREFIX}{home_team}" if home_team in _venue.ALL_STADIUMS else None
 
 
 def _get_coords(city: str | None) -> tuple[float, float] | None:
-    """Look up coordinates for a city."""
-    if not city:
+    """Coordinates of a place: a city of VENUE_COORDS, or a club's ground (``ground:<club>``)."""
+    if not isinstance(city, str) or not city:
         return None
+    if city.startswith(GROUND_PREFIX):
+        ground = _venue.ALL_STADIUMS.get(city[len(GROUND_PREFIX):])
+        return (float(ground["lat"]), float(ground["lon"])) if ground else None
     return VENUE_COORDS.get(city)
+
+
+def match_places(frame: pd.DataFrame) -> pd.Series:
+    """Where each match's weather is asked for: a key ``_get_coords`` answers, None for nowhere on file.
+
+    The venue's city ("Stadio Olimpico, Roma" -> "Roma") when its coordinates
+    are on file, else the home club's place. One rule for a played match and a
+    fixture: the two paths each had their own copy.
+    """
+    def place(venue, home) -> str | None:
+        city = _extract_city(venue)
+        return city if _get_coords(city) is not None else _extract_city_from_team(home)
+
+    venues = frame["venue"] if "venue" in frame.columns else [None] * len(frame)
+    homes = frame["home_team"] if "home_team" in frame.columns else [None] * len(frame)
+    return pd.Series([place(v, h) for v, h in zip(venues, homes)], index=frame.index, dtype=object)
+
+
+def _nowhere_on_file(frame: pd.DataFrame, unresolved: pd.Series) -> dict[str, int]:
+    """The home clubs of the matches no place could be found for, with how many."""
+    if "home_team" not in frame.columns:
+        return {"<no home team>": int(unresolved.sum())}
+    return frame.loc[unresolved, "home_team"].fillna("<no home team>").astype(str).value_counts().to_dict()
 
 
 # ── Fetch policy ─────────────────────────────────────────────────────────
@@ -521,25 +565,15 @@ def fetch_weather_for_matches(matches: pd.DataFrame) -> pd.DataFrame:
         log.info("All weather data already cached (%d matches)", len(cached))
         return cached
 
-    # City: venue column ("Stadio Olimpico, Roma" → "Roma"), then home_team → city
-    # for matches without a venue (e.g. Sofascore-sourced rows).
-    if "venue" in needed.columns:
-        needed["_city"] = needed["venue"].apply(_extract_city)
-    else:
-        needed["_city"] = None
-    if "home_team" in needed.columns:
-        missing_mask = needed["_city"].isna()
-        needed.loc[missing_mask, "_city"] = needed.loc[missing_mask, "home_team"].apply(
-            _extract_city_from_team
-        )
+    needed["_city"] = match_places(needed)
     needed["_date"] = pd.to_datetime(needed["match_date"], errors="coerce").dt.date
 
-    unresolved = needed["_city"].map(lambda c: _get_coords(c) is None) | needed["_date"].isna()
+    unresolved = needed["_city"].isna() | needed["_date"].isna()
     stats["unresolved_city"] = int(unresolved.sum())
     if stats["unresolved_city"]:
-        bad = needed.loc[unresolved, "_city"].fillna("<none>").value_counts().to_dict()
-        log.warning("Weather: %d matches have no usable city/coordinates/date: %s",
-                    stats["unresolved_city"], bad)
+        log.warning("Weather: %d matches have no place on file (no coordinates for the venue's city, no city "
+                    "or ground for the home club) or no date; by home club: %s",
+                    stats["unresolved_city"], _nowhere_on_file(needed, unresolved))
     needed = needed[~unresolved]
 
     cutoff = datetime.now(timezone.utc).date() - timedelta(days=ARCHIVE_LAG_DAYS)
@@ -686,12 +720,12 @@ def fetch_forecast_weather_for_fixtures(
     stats["already_archived"] = int(archived.sum())
     fx = fx[~archived]
 
-    fx["_city"] = fx["venue"].apply(_extract_city) if "venue" in fx.columns else None
-    if "home_team" in fx.columns:
-        miss = fx["_city"].isna()
-        fx.loc[miss, "_city"] = fx.loc[miss, "home_team"].apply(_extract_city_from_team)
-    unresolved = fx["_city"].map(lambda c: _get_coords(c) is None)
+    fx["_city"] = match_places(fx)
+    unresolved = fx["_city"].isna()
     stats["unresolved_city"] = int(unresolved.sum())
+    if stats["unresolved_city"]:
+        log.warning("Forecast weather: %d fixtures have no place on file (no city or ground for the home "
+                    "club): %s", stats["unresolved_city"], _nowhere_on_file(fx, unresolved))
     fx = fx[~unresolved]
 
     pacer = _Pacer()

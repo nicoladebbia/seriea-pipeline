@@ -301,6 +301,74 @@ def test_a_fixture_gets_forecast_weather_under_its_canonical_id(api):
     assert not api["cache"].exists(), "a forecast must never be written into the archive file"
 
 
+def _promoted(monkeypatch):
+    """A club the stadium table holds and this module has no city line for."""
+    from features import venue
+
+    assert "Juve Stabia" not in wx.TEAM_TO_CITY and "Castellammare di Stabia" not in wx.VENUE_COORDS
+    monkeypatch.setitem(
+        venue.ALL_STADIUMS,
+        "Juve Stabia",
+        venue._ground("Stadio Romeo Menti", "Castellammare di Stabia", 7642, 6, 40.7005, 14.483),
+    )
+    return (40.7005, 14.483)
+
+
+def test_a_club_with_no_city_line_is_asked_for_at_its_ground(api, monkeypatch):
+    """A promoted club needed a line in two tables kept by hand, and only one was checked.
+
+    The stadium table (features.venue) is asked for by a health check the day a
+    club has a fixture; the city table here was guarded by a test alone, which
+    no scheduled job runs. A club with no city line is asked for at its ground:
+    played matches and fixtures, the same place.
+    """
+    ground = _promoted(monkeypatch)
+    played = _matches(
+        [
+            ("m1", "2026-09-01", None, "Juve Stabia"),  # no venue on the row
+            (
+                "m2",
+                "2026-09-08",
+                "Stadio Romeo Menti, Castellammare di Stabia",
+                "Juve Stabia",
+            ),  # a city with no coordinates here
+        ]
+    )
+    out = wx.fetch_weather_for_matches(played)
+    assert set(out["match_id"]) == {"m1", "m2"}
+    assert wx.LAST_RUN_STATS["unresolved_city"] == 0
+    assert {(c["latitude"], c["longitude"]) for c in api["calls"]} == {ground}
+
+    api["calls"].clear()
+    served = wx.fetch_forecast_weather_for_fixtures(_fixtures([("Juve Stabia", "Inter", "2026-12-08")]), now=NOW)
+    assert list(served["match_id"]) == ["2026-12-08_Juve Stabia_Inter"]
+    assert {(c["latitude"], c["longitude"]) for c in api["calls"]} == {ground}
+
+
+def test_a_city_on_file_is_kept_where_the_ground_is_elsewhere(api):
+    """The ground is the stand-in for a missing line, never a second opinion on an old one:
+    weather already on file for a club's town is not asked for again somewhere else."""
+    played = _matches([("m1", "2026-09-01", None, "Sassuolo")])
+    wx.fetch_weather_for_matches(played)
+    assert (api["calls"][0]["latitude"], api["calls"][0]["longitude"]) == wx.VENUE_COORDS["Sassuolo"]
+
+
+def test_a_club_with_no_place_on_file_is_named_in_both_paths(api, caplog):
+    """The fixture path dropped such a club in silence; the played path named a city of "<none>"."""
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        out = wx.fetch_weather_for_matches(_matches([("m1", "2026-09-01", None, "Nowhere FC")]))
+    assert out.empty and wx.LAST_RUN_STATS["unresolved_city"] == 1
+    assert "Nowhere FC" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        served = wx.fetch_forecast_weather_for_fixtures(_fixtures([("Nowhere FC", "Inter", "2026-12-08")]), now=NOW)
+    assert served.empty and wx.LAST_FORECAST_STATS["unresolved_city"] == 1
+    assert "Nowhere FC" in caplog.text
+    assert api["calls"] == [], "nowhere to ask for: no request"
+
+
 def test_fixtures_outside_the_horizon_or_already_played_get_no_row(api):
     pd.DataFrame({"match_id": ["2026-12-05_Roma_Lazio"],
                   **{c: [1.0] for c in wx.WEATHER_COLUMNS}}).to_parquet(api["cache"], index=False)
