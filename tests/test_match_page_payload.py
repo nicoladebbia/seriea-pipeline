@@ -290,3 +290,67 @@ def test_the_match_link_every_page_draws_opens_this_page():
     js = (Path(W.__file__).parent / "static" / "js" / "notturna.js").read_text()
     assert "match: (slug) => `/match/${encodeURIComponent(slug)}`" in js
     assert "/match/<match_slug>" in {r.rule for r in W.app.url_map.iter_rules()}
+
+
+def test_a_fixture_is_served_from_the_readers_and_a_get_writes_nothing(tmp_path, monkeypatch):
+    """The money row is the gate's O/U verdict, the headline is picks.json's
+    (never the per-request pick of /api/match-markets), the measured list
+    holds no 1X2, and serving the page re-takes no gate and writes no file."""
+    from scripts.betting import risk_controls
+    from web import crests
+
+    def no_retake(*a, **k):
+        raise AssertionError("a GET of the match page re-took the risk gates")
+
+    monkeypatch.setattr(risk_controls, "read_gates", no_retake)
+    monkeypatch.setattr(risk_controls, "check_risk_gates", no_retake)
+    monkeypatch.setattr(crests, "art", lambda club: {"crest": None, "color": None})
+    row = {
+        "match": "Venezia vs Sassuolo",
+        "home_team": "Venezia",
+        "away_team": "Sassuolo",
+        "league": "serie_a",
+        "commence_time": "2026-12-07T17:30:00Z",
+        "probabilities": {"home": 0.48, "draw": 0.21, "away": 0.31},
+        "ou": {"line": 2.5, "model_over": 0.493, "market_over": 0.541, "bet": {"status": "no_edge", "edge_pct": -5.45}},
+        "component_methods": {"over_under_ml": {"1.5": 0.69, "2.5": 0.493}},
+    }
+    monkeypatch.setattr(W, "_dashboard_payload", lambda: {"matches": [row]})
+    monkeypatch.setattr(W, "_match_clock_payload", lambda: {"matches": {}})
+    monkeypatch.setattr(W, "_get_standings", lambda league: {"standings": {}})
+    monkeypatch.setattr(W, "_comparative_rows", lambda h, a, d: [])
+    markets = {
+        "markets": [
+            {"bet_type": "1x2 finale", "selection": "1", "probability_pct": 48.0, "tier": "A", "source": "ensemble"},
+            {"bet_type": "Under/over", "selection": "Over 2.5", "probability_pct": 49.3, "tier": "B", "source": "ou_blend"},
+            {"bet_type": "Vince o quasi", "selection": "Casa 1x", "probability_pct": 46.0, "tier": "A"},
+        ],
+        "pick": {"label": "VALUE", "selection": "a per-request pick"},
+        "tiers": {"A": "measured"},
+        "counts": {"markets": 3},
+    }
+    monkeypatch.setitem(W.app.view_functions, "api_match_markets", lambda slug: W.jsonify(markets))
+    (tmp_path / "upcoming").mkdir()
+    (tmp_path / "upcoming" / "picks.json").write_text(json.dumps({"generated_at": "2026-12-07T12:00:00+00:00", **PICKS}))
+    (tmp_path / "parsed").mkdir()
+    monkeypatch.setattr(W, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(W, "UPCOMING_DIR", tmp_path / "upcoming")
+    monkeypatch.setattr(W, "BETTING_DIR", tmp_path)
+    import scripts.betting.bet_journal as BJ
+    import scripts.betting.picks as P
+
+    monkeypatch.setattr(BJ, "JOURNAL_PATH", tmp_path / "bet_journal.json")
+    monkeypatch.setattr(P, "PICKS_JOURNAL_PATH", tmp_path / "picks_journal.json")
+    M._RECORD_CACHE.update({"key": None, "rows": []})
+    before = {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")}
+    d = W.app.test_client().get("/api/match-page/venezia-vs-sassuolo").get_json()
+    assert {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*")} == before
+    assert d["state"] == "pre" and d["date"] == "2026-12-07"
+    assert d["money"]["ou"]["line"] == 2.5 and d["money"]["bet"]["status"] == "no_edge"
+    assert "probabilities" not in json.dumps(d["money"]) and "1x2" not in json.dumps(d["money"]).lower()
+    assert d["pick"]["selection"] == "Under 2.5" and "per-request" not in json.dumps(d)
+    assert [f["family"] for f in d["measured"]["families"]] == ["Win or almost"]
+    assert [r["line"] for r in d["goals"]["ladder"]] == [2.5]
+    assert d["paper_angles"][-1]["kind"] == "1x2"
+    assert d["one_x_two"]["home"] == 0.48 and d["picks_generated_at"] == "2026-12-07T12:00:00+00:00"
+    M._RECORD_CACHE.update({"key": None, "rows": []})

@@ -203,7 +203,10 @@
   .m-poster .m-side .n-plate { --size: 112px !important; }
   .m-poster > * { min-width: 0; }
   .m-facts { max-width: 100%; }
-  .m-books b { font-size: 16px; }
+  .m-books { grid-template-columns: 1fr; }
+  .m-books div { display: flex; justify-content: space-between; align-items: baseline; }
+  .m-books b { font-size: 18px; margin-top: 0; }
+  .m-ang > :last-child { justify-self: start; }
   .m-fold { padding: 0 18px; }
   .m-fold summary { flex-wrap: wrap; padding: 14px 0; gap: 4px 12px; }
   .m-fold summary .s { flex-basis: 100%; order: 3; }
@@ -250,7 +253,7 @@
 <div id="m-model"></div>
 <details class="m-fold" id="m-paper" hidden><summary>Paper angles: the pick engine’s practice book, no money <span class="s" id="m-paper-sub"></span></summary><div id="m-angles"></div><p class="foot" id="m-paper-foot"></p></details>
 <div id="m-search-wrap" hidden>
-  <label class="m-search"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="m-q" type="search" autocomplete="off" spellcheck="false" placeholder="Search every market: “primo tempo”, a player, “multi goal”" aria-label="Search every market for this match"></label>
+  <label class="m-search"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="m-q" name="q" type="search" autocomplete="off" spellcheck="false" placeholder="Search every market: “primo tempo”, a player, “multi goal”…" aria-label="Search every market for this match"></label>
   <div class="m-res" id="m-res" aria-live="polite"></div>
 </div>
 <div class="m-problems" id="m-problems"></div>
@@ -337,7 +340,7 @@ function renderHero(d) {
   if (d.h2h && N.has(d.h2h.total_meetings)) facts.push(`Head to head ${d.h2h.home_wins}-${d.h2h.draws}-${d.h2h.away_wins}${d.h2h.last_score ? `, last ${d.h2h.last_score}` : ''}`);
   const side = (c) => `<div class="m-side">${N.plate(c, 200, `${c.name} crest`)}<div class="m-club"><a href="${N.url.club(c.name)}">${N.esc(c.name)}</a></div>
     <div class="m-meta num">${N.esc(ordinalPos(c))}</div>${d.state === 'post' ? '' : formChips(c.form)}</div>`;
-  N.patch(N.$('#m-hero'), `<section class="m-poster" aria-label="${N.esc(f.home.name)} v ${N.esc(f.away.name)}">
+  N.patch(N.$('#m-hero'), `<h1 class="sr-only">${N.esc(f.home.name)} v ${N.esc(f.away.name)}</h1><section class="m-poster" aria-label="${N.esc(f.home.name)} v ${N.esc(f.away.name)}">
     <div class="m-kit" style="${kitBg(f)}"></div><div class="m-grain"></div><div class="m-ghost" aria-hidden="true">${N.esc(f.home.name)} ${N.esc(f.away.name)}</div>
     ${side(f.home)}
     <div class="m-mid">${mid}<div class="m-facts">${facts.map(x => `<span class="m-fact">${N.esc(x)}</span>`).join('')}</div></div>
@@ -391,7 +394,8 @@ function renderMoney(d) {
     return N.has(p2) ? `<div class="m-mini"><span class="big num">${N.pct(p2)}%</span><span class="cap">${N.esc(l.label)}, the model’s number. The engine’s verdict above is for Over ${N.esc(ou.line)}.</span></div>` : '';
   }).join('');
   const bets = (d.bets || []).filter(b => b.money === 'real');
-  const betsBlock = bets.length ? `<div class="m-bets"><div class="m-kicker">On this match</div>${bets.map(betRow).join('')}</div>` : '';
+  const unread = (d.problems || []).some(p => /bet_journal/.test(p));
+  const betsBlock = unread ? '<p class="m-note">The record of real bets could not be read.</p>' : bets.length ? `<div class="m-bets"><div class="m-kicker">On this match</div>${bets.map(betRow).join('')}</div>` : '';
   N.patch(el, `<section class="m-money" aria-labelledby="m-money-h">
     <div class="m-money-main">
       <div class="m-kicker">${N.pill(v, 'sm')}<span>The engine’s verdict${stamp ? ` · age <span data-age="${N.esc(stamp)}"></span>` : ''}</span></div>
@@ -456,9 +460,11 @@ function renderAfter(d) {
     head = `<div class="m-review">${said}${ox}</div>`;
   }
   const real = (d.bets || []).filter(b => b.money === 'real'), paper = (d.bets || []).filter(b => b.money !== 'real');
+  const unread = (d.problems || []).some(p => /bet_journal/.test(p));
   const verdict = real.length ? `<div class="m-bets" style="margin-top:18px">${real.map(betRow).join('')}</div>`
+    : unread ? '<p>The record of real bets could not be read, so whether money was on this match is not known.</p>'
     : '<p>No real-money bet was placed on this match. The engine’s verdict at T-30 is not kept once the next run rewrites the slip, so it is not shown.</p>';
-  const paperLine = paper.length ? `<div class="m-bets" style="margin-top:14px"><div class="m-kicker">The practice book (paper, no money)</div>${paper.map(betRow).join('')}</div>` : '';
+  const paperLine = paper.length ? `<p class="m-note">${paper.length} paper angle${paper.length === 1 ? ' was' : 's were'} journaled on this match: see the practice book below.</p>` : '';
   const total = r ? `${r.total_goals} goal${r.total_goals === 1 ? '' : 's'}.` : '';
   N.patch(N.$('#m-money'), `<section class="m-money" aria-labelledby="m-after-h"><div class="m-money-main">
       <div class="m-kicker">How it went</div><h2 id="m-after-h">${N.esc(total) || 'Full time'}</h2>
@@ -607,20 +613,35 @@ function renderModel(d) {
 }
 
 // ---------------------------------------------------------------- the practice book (G5 + architecture §5)
+function betKind(b) {
+  const m = String(b.market || '').toLowerCase();
+  return m === 'h2h' || m.includes('1x2') ? 2 : (/o\/u|over|under|totals/.test(m) ? 0 : 1);
+}
+function journaledRow(b) {
+  const isX = betKind(b) === 2;
+  const res = b.status === 'won' ? '<span class="m-res-won">Won</span>' : b.status === 'lost' ? '<span class="m-res-lost">Lost</span>' : N.esc(b.status === 'pending' ? 'Not settled yet' : (b.status || ''));
+  return `<div class="m-ang" data-kind="${isX ? '1x2' : 'ou'}"><span><b>${N.esc(isX ? sideName(b.selection) : (b.selection || ''))}</b><span class="x">${isX ? '1X2 · paper, display model' : N.esc(b.market || '')} · journaled</span></span>
+    <span class="num">${N.has(b.odds) ? `@ ${N.esc(b.odds)}` : ''}${N.has(b.stake) ? ` · ${N.euro(b.stake)} of paper` : ''}</span><span class="num">${res}${N.has(b.profit) && b.status !== 'pending' ? ` · ${N.euro(b.profit)}` : ''}</span>${N.money('paper')}</div>`;
+}
 function renderPaper(d) {
-  const det = N.$('#m-paper'), list = d.paper_angles || [];
-  if (d.state === 'post' || (!list.length && !d.pick)) { det.hidden = true; return; }
+  const det = N.$('#m-paper');
+  const list = d.state === 'post' ? [] : (d.paper_angles || []);
+  const booked = (d.bets || []).filter(b => b.money !== 'real').slice().sort((x, y) => betKind(x) - betKind(y));
+  const pk = d.state === 'post' ? null : d.pick;
+  if (!list.length && !pk && !booked.length) { det.hidden = true; return; }
   det.hidden = false;
-  const pk = d.pick;
-  N.patch(N.$('#m-paper-sub'), `${list.length} angle${list.length === 1 ? '' : 's'}${pk && pk.label ? ` · its line: ${N.esc(pk.label)}${pk.selection ? ` ${N.esc(pk.selection)}` : ''}` : ''}`);
+  const pkName = pk && pk.selection ? (pk.kind === '1x2' ? `${sideName(pk.selection)} (1X2 · display model)` : pk.selection) : '';
+  const counts = [list.length ? `${list.length} angle${list.length === 1 ? '' : 's'}` : '', booked.length ? `${booked.length} journaled` : ''].filter(Boolean).join(', ');
+  N.patch(N.$('#m-paper-sub'), `${N.esc(counts)}${pk && pk.label ? ` · its line: ${N.esc(pk.label)}${pkName ? ` ${N.esc(pkName)}` : ''}` : ''}`);
   const row = (a) => {
     const name = a.player ? `${a.player} ${a.selection || ''}` : (a.kind === '1x2' ? sideName(a.selection) : (a.selection || ''));
     const price = N.has(a.odds) ? `@ ${N.esc(a.odds)}${a.priced_at ? ` · priced ${N.esc(N.time.day(N.time.ms(a.priced_at)))}` : ''} · ${a.takeable ? '<span class="n-price-ok">can be taken</span>' : `<span title="${N.esc(a.why_not || '')}">can’t be taken</span>`}` : 'No price';
     return `<div class="m-ang" data-kind="${N.esc(a.kind)}"><span><b>${N.esc(name)}</b><span class="x">${N.esc(a.label)}${a.role === 'headline' ? ' · the pick engine’s line' : ''}</span></span>
       <span class="num">model ${pctTxt(a.probability_pct, 1)}%${N.has(a.implied_pct) ? ` vs price ${pctTxt(a.implied_pct, 1)}%` : ''}</span><span class="num">${price}</span>${N.money('paper')}</div>`;
   };
-  N.patch(N.$('#m-angles'), list.map(row).join('') || '<p class="foot">No angle of this match is inside the pick engine’s band.</p>');
-  N.patch(N.$('#m-paper-foot'), `${pk && pk.reason ? `The pick engine: “${N.esc(pk.reason)}”. ` : ''}Each angle is journaled at a flat €10 of paper at T-30. A market earns real stakes only by its settled paper record.${d.picks_generated_at ? ` picks.json age: <span data-age="${N.esc(d.picks_generated_at)}"></span>.` : ''}`);
+  const empty = d.state === 'post' ? '' : '<p class="foot">No angle of this match is inside the pick engine’s band.</p>';
+  N.patch(N.$('#m-angles'), (list.map(row).join('') || empty) + booked.map(journaledRow).join(''));
+  N.patch(N.$('#m-paper-foot'), `${pk && pk.reason ? `The pick engine: “${N.esc(pk.reason)}”. ` : ''}Each angle is journaled at a flat €10 of paper at T-30. A market earns real stakes only by its settled paper record.${d.picks_generated_at && d.state !== 'post' ? ` picks.json age: <span data-age="${N.esc(d.picks_generated_at)}"></span>.` : ''}`);
 }
 
 // ---------------------------------------------------------------- search over every row (loaded on first use)

@@ -747,7 +747,9 @@ def _pre_match(W, dashboard: dict, row: dict, slug: str, home: str, away: str, d
     counts = markets_payload.get("counts") or {}
     families = measured_families(markets, players, comparative, home, away, tiers)
 
-    entry = picks_entry(W._load_json(W.UPCOMING_DIR / "picks.json", default={}), home, away, day)
+    picks_file = W._load_json(W.UPCOMING_DIR / "picks.json", default={})
+    picks_file = picks_file if isinstance(picks_file, dict) else {}
+    entry = picks_entry(picks_file, home, away, day)
     weather = row.get("weather") or {}
     return {
         "money": {
@@ -782,9 +784,7 @@ def _pre_match(W, dashboard: dict, row: dict, slug: str, home: str, away: str, d
         },
         "pick": headline_pick(entry),
         "paper_angles": paper_angles(entry, now),
-        "picks_generated_at": None
-        if entry is None
-        else W._load_json(W.UPCOMING_DIR / "picks.json", default={}).get("generated_at"),
+        "picks_generated_at": None if entry is None else picks_file.get("generated_at"),
         "one_x_two": one_x_two(row, markets),
         "prices": prices(row),
         "lineups": lineups(row),
