@@ -1,0 +1,718 @@
+{% extends "shell.html" %}
+{#- Match: "What does the engine say about this match, and why?" One page per fixture:
+    before (the money row, the goal picture, what was measured), during (score, minute,
+    events, this fixture's bets) and after (the result, how the bet lines and the models did).
+    Data: /api/match-page/<slug> (web/match_page.py), /api/live/match/<slug> while live,
+    the record's /api/match/<date>/<home>/<away> once played, /api/match-markets/<slug>
+    on the first search only. Never format this file with prettier (it breaks the Jinja). -#}
+{% block title %}Match · SerieAI{% endblock %}
+{% block head %}
+<style>
+.m-back { display: inline-flex; align-items: center; gap: 6px; margin-top: 20px; font-size: 13px; font-weight: 600; color: var(--mist); border-radius: var(--r-pill); padding: 6px 10px 6px 4px; }
+.m-back:hover { color: var(--flood); }
+
+/* the poster: two kits split on the diagonal, the crests on cream plates */
+.m-poster { position: relative; margin-top: 12px; min-height: 560px; padding: 56px 56px 120px; border-radius: var(--r-poster); overflow: hidden; isolation: isolate;
+  display: grid; grid-template-columns: 1fr minmax(300px, auto) 1fr; align-items: center; border: 1px solid var(--chalk); }
+.m-kit { position: absolute; inset: 0; z-index: -2; }
+.m-kit::after { content: ""; position: absolute; inset: 0; background:
+  radial-gradient(ellipse 55% 70% at 50% -8%, rgba(255, 250, 230, .24), transparent 60%),
+  linear-gradient(180deg, rgba(12, 20, 17, .1), rgba(12, 20, 17, .9) 94%); }
+.m-grain { position: absolute; inset: 0; z-index: -1; opacity: .16; mix-blend-mode: overlay; pointer-events: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E"); }
+.m-ghost { position: absolute; z-index: -1; left: -1%; bottom: 40px; font-family: var(--display); font-weight: 900; font-size: 300px; line-height: .8; white-space: nowrap;
+  color: transparent; -webkit-text-stroke: 1px rgba(236, 232, 218, .11); text-transform: uppercase; pointer-events: none; }
+.m-side { display: flex; flex-direction: column; align-items: center; gap: 14px; text-align: center; }
+.m-club { font-family: var(--display); font-weight: 800; font-size: 46px; line-height: 1; letter-spacing: .02em; text-transform: uppercase; text-shadow: 0 2px 20px rgba(0, 0, 0, .4); }
+.m-club a:hover { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 6px; }
+.m-meta { font-size: 13px; color: var(--flood-2); min-height: 1.3em; }
+.m-form { display: flex; gap: 4px; justify-content: center; min-height: 22px; }
+.m-form i { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; font: 700 11px var(--text); font-style: normal; background: rgba(236, 232, 218, .14); }
+.m-form i[data-r="W"] { background: var(--real); color: var(--night); }
+.m-form i[data-r="L"] { background: rgba(224, 122, 106, .85); color: var(--night); }
+.m-mid { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; padding: 0 24px; }
+.m-when { font-size: 14px; color: var(--flood-2); }
+.m-cd { font-family: var(--display); font-weight: 800; font-size: 76px; line-height: 1; }
+.m-score { font-family: var(--display); font-weight: 900; font-size: var(--fs-hero); line-height: .86; letter-spacing: .01em; }
+.m-score span { color: var(--flood-2); margin: 0 .12em; }
+.m-live { display: inline-flex; align-items: center; gap: 8px; font-weight: 800; font-size: 14px; color: var(--edge-neg); }
+.m-live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--edge-neg); animation: m-pulse 1.6s ease-in-out infinite; }
+@keyframes m-pulse { 50% { opacity: .35; } }
+.m-facts { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-top: 10px; max-width: 380px; }
+.m-fact { font-size: 12px; padding: 5px 11px; border-radius: var(--r-pill); border: 1px solid var(--chalk-2); color: var(--flood-2); background: rgba(12, 20, 17, .28); }
+.m-skel-poster { height: 560px; margin-top: 12px; border-radius: var(--r-poster); }
+
+/* the money card, over the foot of the poster */
+.m-money { position: relative; z-index: 2; margin: -76px 40px 0; display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); border-radius: 26px;
+  background: var(--turf); border: 1px solid var(--chalk-2); box-shadow: 0 30px 80px rgba(0, 0, 0, .45); }
+.m-money-main { padding: 30px 34px; }
+.m-kicker { font-size: 13px; color: var(--mist); font-weight: 600; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.m-money h2 { font-family: var(--display); font-weight: 800; font-size: 52px; line-height: 1; margin-top: 8px; text-wrap: balance; }
+.m-money p { margin-top: 12px; color: var(--flood-2); font-size: 15px; line-height: 1.55; max-width: 58ch; text-wrap: pretty; }
+.m-money p i { color: var(--flood); }
+.m-vs { margin-top: 22px; display: grid; gap: 10px; }
+.m-vrow { display: grid; grid-template-columns: 132px 1fr 60px; align-items: center; gap: 14px; font-size: 13px; color: var(--flood-2); }
+.m-vrow b { text-align: right; color: var(--flood); }
+.m-track { position: relative; height: 12px; border-radius: 99px; background: rgba(236, 232, 218, .08); overflow: hidden; }
+.m-fill { position: absolute; inset: 0 auto 0 0; border-radius: 99px; }
+.m-note { font-size: 12px; color: var(--mist); margin-top: 12px; line-height: 1.5; }
+.m-money-side { padding: 30px 34px; border-left: 1px solid var(--chalk); display: grid; gap: 18px; align-content: start; }
+.m-line { display: grid; gap: 6px; }
+.m-line .h { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+.m-line .w { font-size: 13px; color: var(--flood-2); line-height: 1.5; }
+.m-mini { display: flex; align-items: baseline; gap: 12px; }
+.m-mini .big { font-family: var(--display); font-weight: 800; font-size: 44px; line-height: 1; }
+.m-mini .cap { font-size: 13px; color: var(--flood-2); line-height: 1.45; }
+.m-bets { display: grid; gap: 8px; }
+.m-bet { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; font-size: 13px; color: var(--flood-2); }
+.m-bet b { color: var(--flood); }
+.m-res-won { color: var(--real); font-weight: 700; }
+.m-res-lost { color: var(--edge-neg); font-weight: 700; }
+
+/* sections */
+.m-sec { margin-top: var(--s8); }
+.m-sec-h { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 22px; }
+.m-sec-h h3 { font-family: var(--display); font-weight: 800; font-size: var(--fs-h2); line-height: 1; letter-spacing: .01em; }
+.m-sec-h .sub { color: var(--mist); font-size: 14px; max-width: 70ch; }
+.m-sec-h .r { margin-left: auto; display: flex; gap: 8px; }
+
+/* the goal picture */
+.m-ladder { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; }
+.m-rung { position: relative; height: 250px; border-radius: 20px; background: var(--turf); border: 1px solid var(--chalk); overflow: hidden; padding: 18px; display: flex; flex-direction: column; }
+.m-rung .lvl { position: absolute; left: 0; right: 0; bottom: 0; background: linear-gradient(180deg, rgba(236, 232, 218, .14), rgba(236, 232, 218, .03)); border-top: 2px solid var(--chalk-2); }
+.m-rung[data-bet="1"] .lvl { background: linear-gradient(180deg, rgba(242, 169, 59, .3), rgba(242, 169, 59, .08)); border-top-color: var(--sodium); }
+.m-rung .t { position: relative; font-weight: 700; font-size: 14px; display: flex; justify-content: space-between; align-items: start; gap: 8px; }
+.m-rung .t small { display: block; font-weight: 500; color: var(--mist); font-size: 12px; margin-top: 2px; }
+.m-rung[data-bet="1"] .t small { color: var(--sodium); }
+.m-rung .p { position: relative; margin-top: auto; font-family: var(--display); font-weight: 900; font-size: 64px; line-height: .85; }
+.m-rung .p sup { font-size: 28px; vertical-align: top; margin-left: 2px; }
+.m-xg { display: flex; flex-wrap: wrap; gap: 12px 32px; margin-top: 18px; font-size: 14px; color: var(--flood-2); align-items: baseline; }
+.m-xg b { font-family: var(--display); font-size: 30px; color: var(--flood); font-weight: 800; margin-right: 6px; }
+
+/* measured markets: one card per bet type, a flat grid (no card inside another) */
+.m-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(272px, 1fr)); gap: 14px; align-items: start; }
+.m-tile { border-radius: 20px; background: var(--turf); border: 1px solid var(--chalk); padding: 18px 20px 20px; }
+.m-tile .h { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 13px; color: var(--mist); font-weight: 600; }
+.m-opt { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; margin-top: 13px; font-size: 14px; }
+.m-opt span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-opt b { font-variant-numeric: tabular-nums; }
+.m-opt .bar { grid-column: 1 / -1; height: 4px; border-radius: 9px; background: rgba(236, 232, 218, .08); position: relative; overflow: hidden; }
+.m-opt .bar i { position: absolute; inset: 0 auto 0 0; border-radius: 9px; background: var(--flood-2); }
+.m-opt small { color: var(--mist); font-weight: 500; }
+.m-tile .foot { margin-top: 12px; font-size: 12px; color: var(--mist); }
+
+/* line-ups pitch */
+.m-pitch { position: relative; height: 540px; border-radius: 28px; overflow: hidden; border: 1px solid var(--chalk);
+  background: repeating-linear-gradient(90deg, #14261d 0 8.33%, #172b21 8.33% 16.66%); }
+.m-pitch svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.m-pl { position: absolute; left: var(--x); top: var(--y); transform: translate(-50%, -50%); display: flex; flex-direction: column; align-items: center; gap: 3px; width: 112px; text-align: center; }
+.m-pl .n { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; font: 800 13px var(--text); color: var(--night); box-shadow: 0 0 0 3px rgba(12, 20, 17, .6); }
+.m-pl[data-side="home"] .n { background: #f0a35a; }
+.m-pl[data-side="away"] .n { background: var(--real); }
+.m-pl .nm { font-size: 12px; font-weight: 600; text-shadow: 0 1px 6px #000; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-pl .sp { font-size: 11px; color: var(--flood-2); }
+.m-pl[data-low="1"] .n { outline: 2px dashed var(--sodium); outline-offset: 2px; }
+.m-pitch-head { position: absolute; top: 16px; left: 20px; right: 20px; display: flex; justify-content: space-between; font-family: var(--display); font-weight: 800; font-size: 22px; pointer-events: none; }
+.m-pitch-cap { display: flex; justify-content: space-between; gap: 16px; margin-top: 14px; font-size: 13px; color: var(--mist); line-height: 1.5; }
+.m-pitch-cap span:last-child { text-align: right; }
+.m-lists { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+.m-list { border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); padding: 20px 22px; }
+.m-list h4 { font-size: 15px; font-weight: 700; display: flex; justify-content: space-between; gap: 8px; }
+.m-list h4 span { color: var(--mist); font-weight: 500; }
+.m-list ol { list-style: none; padding: 0; margin-top: 12px; display: grid; gap: 7px; font-size: 14px; }
+.m-list li { display: grid; grid-template-columns: 28px 1fr auto; gap: 10px; align-items: baseline; }
+.m-list li .no { color: var(--mist); font-variant-numeric: tabular-nums; text-align: right; }
+.m-list li .x { color: var(--mist); font-size: 12px; }
+.m-list .sub { margin-top: 14px; font-size: 12px; color: var(--mist); }
+
+/* panels */
+.m-two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+.m-panel { border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); padding: 22px 24px; }
+.m-panel h4 { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+.m-panel .sub { font-size: 13px; color: var(--mist); margin-top: 4px; line-height: 1.5; }
+.m-hda { display: flex; height: 40px; border-radius: 12px; overflow: hidden; margin-top: 18px; font: 700 13px var(--text); }
+.m-hda div { display: flex; align-items: center; padding: 0 12px; color: var(--night); white-space: nowrap; overflow: hidden; min-width: 0; }
+.m-legs { margin-top: 16px; display: grid; gap: 9px; font-size: 13px; }
+.m-legs div { display: grid; grid-template-columns: 150px 1fr 96px; gap: 12px; align-items: center; color: var(--flood-2); }
+.m-legs div em { font-style: normal; color: var(--mist); text-align: right; font-variant-numeric: tabular-nums; font-size: 12px; }
+.m-minibar { display: flex; height: 8px; border-radius: 9px; overflow: hidden; }
+.m-minibar i { display: block; height: 100%; }
+.m-books { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 16px; }
+.m-books div { border-radius: 14px; background: var(--turf-2); padding: 12px 14px; font-size: 12px; color: var(--mist); }
+.m-books b { display: block; font-size: 20px; color: var(--flood); margin-top: 4px; font-family: var(--display); font-weight: 800; }
+
+/* the practice book, folded */
+.m-fold { margin-top: var(--s8); border-radius: var(--r-card); border: 1px dashed rgba(242, 169, 59, .45); padding: 0 24px; }
+.m-fold summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 12px; min-height: 64px; font-weight: 700; border-radius: var(--r-card); }
+.m-fold summary::-webkit-details-marker { display: none; }
+.m-fold summary .s { color: var(--mist); font-weight: 500; font-size: 13px; }
+.m-fold summary::after { content: "Show"; margin-left: auto; font-size: 13px; color: var(--sodium); }
+.m-fold[open] summary::after { content: "Hide"; }
+.m-ang { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, .9fr) minmax(0, 1.5fr) auto; gap: 16px; padding: 14px 0; border-top: 1px solid var(--chalk); font-size: 14px; align-items: center; }
+.m-ang .x { display: block; color: var(--mist); font-size: 12px; margin-top: 2px; }
+.m-ang[data-kind="1x2"] .x { color: var(--sodium); }
+.m-fold .foot { padding: 12px 0 18px; font-size: 12px; color: var(--mist); line-height: 1.5; }
+
+/* live and after */
+.m-events { list-style: none; padding: 0; display: grid; gap: 0; border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); overflow: hidden; }
+.m-events li { display: grid; grid-template-columns: 1fr 64px 1fr; gap: 12px; align-items: center; padding: 11px 20px; border-top: 1px solid var(--chalk); font-size: 14px; }
+.m-events li:first-child { border-top: 0; }
+.m-events .mn { text-align: center; font-weight: 800; font-variant-numeric: tabular-nums; color: var(--flood-2); }
+.m-events .h { text-align: right; }
+.m-events .k { color: var(--mist); font-size: 12px; }
+.m-events li[data-t="goal"] .mn { color: var(--sodium); }
+.m-ev-card { display: inline-block; width: 10px; height: 14px; border-radius: 2px; vertical-align: -2px; margin: 0 6px; }
+.m-stats { border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); padding: 8px 22px 18px; }
+.m-stat { display: grid; grid-template-columns: 64px 1fr 64px; gap: 12px; align-items: center; padding: 10px 0 0; font-size: 13px; }
+.m-stat .l { grid-column: 1 / -1; text-align: center; color: var(--mist); font-size: 12px; margin-bottom: -4px; }
+.m-stat b { font-variant-numeric: tabular-nums; }
+.m-stat b:last-of-type { text-align: right; }
+.m-split { display: flex; height: 6px; border-radius: 9px; overflow: hidden; background: rgba(236, 232, 218, .08); }
+.m-split i:first-child { background: #f0a35a; }
+.m-split i:last-child { background: var(--real); margin-left: auto; }
+.m-tabs { display: inline-flex; gap: 4px; padding: 4px; border-radius: var(--r-pill); background: var(--turf); border: 1px solid var(--chalk); }
+.m-tabs button { border: 0; background: none; color: var(--mist); font: 600 13px var(--text); padding: 7px 14px; border-radius: var(--r-pill); cursor: pointer; }
+.m-tabs button[aria-pressed="true"] { background: var(--turf-3); color: var(--flood); }
+.m-review { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
+.m-review div { border-radius: 16px; background: var(--turf-2); padding: 14px 16px; font-size: 13px; color: var(--flood-2); line-height: 1.45; }
+.m-review b { display: block; font-family: var(--display); font-weight: 800; font-size: 26px; color: var(--flood); line-height: 1.05; margin-bottom: 4px; }
+
+/* every market: a search, never a wall */
+.m-search { margin-top: var(--s8); display: flex; align-items: center; gap: 12px; height: 56px; border-radius: var(--r-pill); background: var(--turf); border: 1px solid var(--chalk); padding: 0 22px; color: var(--mist); }
+.m-search:focus-within { border-color: var(--sodium); }
+.m-search input { flex: 1; min-width: 0; background: none; border: 0; color: var(--flood); font: 15px var(--text); outline: none; }
+.m-search input::placeholder { color: var(--mist); }
+.m-res { margin-top: 10px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.m-res div { font-size: 13px; padding: 10px 14px; border-radius: 12px; background: var(--turf); display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.m-res div span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-res div em { font-style: normal; color: var(--mist); }
+.m-res-note { grid-column: 1 / -1; font-size: 12px; color: var(--mist); padding: 4px 2px; }
+.m-asof { margin-top: 48px; font-size: 12px; color: var(--mist); line-height: 1.6; }
+.m-problems { margin-top: 18px; }
+
+@media (max-width: 1100px) {
+  .m-poster { padding: 48px 32px 120px; }
+  .m-money { margin: -76px 16px 0; }
+  .m-ladder { grid-template-columns: repeat(5, minmax(160px, 1fr)); overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x mandatory; scrollbar-width: none; }
+  .m-rung { scroll-snap-align: start; }
+}
+@media (max-width: 760px) {
+  .m-poster { grid-template-columns: 1fr 1fr; min-height: 0; padding: 24px 14px 100px; row-gap: 16px; border-radius: 24px; align-items: start; }
+  .m-mid { grid-column: 1 / -1; grid-row: 1; padding: 0; }
+  .m-club { font-size: 26px; }
+  .m-poster .m-side .n-plate { --size: 112px !important; }
+  .m-poster > * { min-width: 0; }
+  .m-facts { max-width: 100%; }
+  .m-books b { font-size: 16px; }
+  .m-fold { padding: 0 18px; }
+  .m-fold summary { flex-wrap: wrap; padding: 14px 0; gap: 4px 12px; }
+  .m-fold summary .s { flex-basis: 100%; order: 3; }
+  .m-cd { font-size: 52px; }
+  .m-score { font-size: 84px; }
+  .m-ghost { font-size: 140px; bottom: 30px; }
+  .m-skel-poster { height: 460px; }
+  .m-money { margin: -64px 4px 0; grid-template-columns: 1fr; }
+  .m-money-side { border-left: 0; border-top: 1px solid var(--chalk); }
+  .m-money-main, .m-money-side { padding: 22px 20px; }
+  .m-money h2 { font-size: 38px; }
+  .m-vrow { grid-template-columns: 96px 1fr 52px; }
+  .m-sec-h h3 { font-size: 28px; }
+  .m-ladder { grid-template-columns: repeat(5, 62%); gap: 10px; }
+  .m-rung { height: 200px; }
+  .m-two, .m-lists, .m-res, .m-review { grid-template-columns: 1fr; }
+  .m-tiles { grid-template-columns: 1fr; }
+  .m-pitch { height: 760px; }
+  .m-pitch svg { display: none; }
+  .m-pitch-head { font-size: 18px; flex-direction: column; justify-content: space-between; top: 12px; bottom: 12px; }
+  .m-pitch-head span:last-child { align-self: flex-start; }
+  .m-pl { left: var(--my); top: var(--mx); width: 76px; }
+  .m-pl .nm { font-size: 11px; }
+  .m-pitch-cap { flex-direction: column; }
+  .m-pitch-cap span:last-child { text-align: left; }
+  .m-legs div { grid-template-columns: 112px 1fr; }
+  .m-legs div em { display: none; }
+  .m-ang { grid-template-columns: 1fr auto; }
+  .m-ang > :nth-child(2), .m-ang > :nth-child(3) { grid-column: 1 / -1; }
+  .m-events li { grid-template-columns: 1fr 48px 1fr; padding: 10px 12px; font-size: 13px; }
+}
+@media (prefers-reduced-motion: reduce) { .m-live::before { animation: none; } }
+</style>
+{% endblock %}
+{% block content %}
+<a class="m-back" href="/"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>Today</a>
+<div id="m-hero"><div class="n-skel m-skel-poster"></div></div>
+<div id="m-money"></div>
+<div id="m-live"></div>
+<div id="m-after"></div>
+<div id="m-goals"></div>
+<div id="m-measured"></div>
+<div id="m-lineups"></div>
+<div id="m-model"></div>
+<details class="m-fold" id="m-paper" hidden><summary>Paper angles: the pick engine’s practice book, no money <span class="s" id="m-paper-sub"></span></summary><div id="m-angles"></div><p class="foot" id="m-paper-foot"></p></details>
+<div id="m-search-wrap" hidden>
+  <label class="m-search"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="m-q" type="search" autocomplete="off" spellcheck="false" placeholder="Search every market: “primo tempo”, a player, “multi goal”" aria-label="Search every market for this match"></label>
+  <div class="m-res" id="m-res" aria-live="polite"></div>
+</div>
+<div class="m-problems" id="m-problems"></div>
+<p class="m-asof" id="m-asof"></p>
+{% endblock %}
+{% block scripts %}
+<script>
+const SLUG = {{ match_slug|tojson }};
+const QUERY_DATE = new URLSearchParams(location.search).get('date');
+const API = `/api/match-page/${encodeURIComponent(SLUG)}${QUERY_DATE ? `?date=${encodeURIComponent(QUERY_DATE)}` : ''}`;
+N.shell();
+
+// ---------------------------------------------------------------- small helpers
+function ordinalPos(c) {
+  const bits = [];
+  if (N.has(c.position)) bits.push(N.ordinal(c.position));
+  if (N.has(c.points)) bits.push(`${c.points} pts`);
+  if (N.has(c.gd)) bits.push(`GD ${c.gd > 0 ? '+' : c.gd < 0 ? '−' : ''}${Math.abs(c.gd)}`);
+  return bits.join(' · ');
+}
+function formChips(s) {
+  return `<div class="m-form" aria-label="${s ? `Last five: ${N.esc(s)}` : ''}">${[...(s || '')].map(r => `<i data-r="${N.esc(r)}">${N.esc(r)}</i>`).join('')}</div>`;
+}
+function kitBg(f) {
+  return `background:linear-gradient(112deg,${N.kit(f.home.color)} 0 49.6%,${N.kit(f.away.color, '#33463c')} 50.4% 100%)`;
+}
+function scoreText(s) {
+  if (!Array.isArray(s) || s.length < 2 || !N.has(s[0]) || !N.has(s[1])) return '';
+  return `${s[0]}<span>–</span>${s[1]}`;
+}
+let SIDES = {};
+function sideName(sel) { return ({'1': SIDES.home, 'X': 'Draw', '2': SIDES.away})[String(sel)] || String(sel || ''); }
+function pctTxt(p, d = 0) { return N.has(p) ? (+p).toFixed(d) : ''; }
+function reasonWords(r) {
+  const words = {below_min_edge: 'below the minimum edge', above_max_edge: 'above the band the engine trusts', no_odds: 'no price', thin_market: 'too few books on the line'};
+  return r ? (words[r] || String(r).replace(/_/g, ' ')) : '';
+}
+function verdictHead(v, bet, line) {
+  const sel = bet.selection || (N.has(line) ? `Over ${line}` : 'The bet line');
+  switch (v.k) {
+    case 'selected': return `${sel}: bet`;
+    case 'candidate': return `${sel}: candidate`;
+    case 'near': return `${sel}: near, no bet`;
+    case 'noedge': return `${sel}: no bet`;
+    case 'noprice': return 'No price yet';
+    case 'nomodel': return 'No model answered';
+    case 'gated': return 'Betting is off';
+    case 'nosignal': return 'No signal';
+    default: return 'Not scanned yet';
+  }
+}
+function verdictStamp(d) {
+  const st = (d.money && d.money.stamps) || {};
+  const status = ((d.money || {}).bet || {}).status;
+  return status === 'candidate' ? st.candidates : st.slip;
+}
+
+// ---------------------------------------------------------------- the poster
+function renderHero(d) {
+  const f = d.fixture, ko = N.time.ms(f.kickoff_utc), clock = d.clock || {};
+  let mid;
+  if (d.state === 'live') {
+    const score = scoreText((d._live && d._live.score) || clock.score);
+    mid = `<div class="m-live">${clock.status === 'half_time' ? 'Half time' : `Live ${N.esc(clock.clock || '')}`}</div>
+      <div class="m-score num">${score || '<span class="m-cd">Live</span>'}</div>
+      ${score ? '' : '<div class="m-when">The score is not in yet</div>'}`;
+  } else if (d.state === 'post') {
+    const r = d.result || {};
+    const score = scoreText(r.score || clock.score);
+    const ht = r.ht && N.has(r.ht[0]) ? ` · half time ${r.ht[0]}–${r.ht[1]}` : '';
+    mid = `<div class="m-when">${Number.isNaN(ko) ? N.esc(d.date) : `${N.esc(N.time.dayLong(ko))}`}${N.has(r.matchweek) ? ` · matchweek ${N.esc(r.matchweek)}` : ''}</div>
+      <div class="m-score num">${score || '–'}</div><div class="m-when">Full time${ht}</div>`;
+  } else {
+    const passed = !Number.isNaN(ko) && ko <= Date.now();
+    mid = Number.isNaN(ko) ? `<div class="m-when">${N.esc(d.date)} · kickoff time not on file</div>`
+      : `<div class="m-when">${N.esc(N.time.dayLong(ko))} · ${N.esc(N.time.hm(ko))} ${N.esc(N.time.zone(ko))}</div>
+        ${passed ? '<div class="m-cd">Kickoff</div><div class="m-when">Waiting for the live feed</div>'
+          : `<div class="m-cd num" data-until="${N.esc(f.kickoff_utc)}" title="${N.esc(N.time.local(ko))} your time"></div>`}`;
+  }
+  const facts = [];
+  if (f.venue) facts.push(f.venue);
+  if (d.weather && (d.weather.labels || []).length) facts.push(`${d.weather.labels.map(w => w[0].toUpperCase() + w.slice(1)).join(', ')}${N.has(d.weather.temperature) ? `, ${Math.round(d.weather.temperature)}°C` : ''}`);
+  if (d.lineups && d.state !== 'post') facts.push(d.lineups.state === 'confirmed' ? 'Line-ups confirmed' : 'Line-ups predicted');
+  if (d.h2h && N.has(d.h2h.total_meetings)) facts.push(`Head to head ${d.h2h.home_wins}-${d.h2h.draws}-${d.h2h.away_wins}${d.h2h.last_score ? `, last ${d.h2h.last_score}` : ''}`);
+  const side = (c) => `<div class="m-side">${N.plate(c, 200, `${c.name} crest`)}<div class="m-club"><a href="${N.url.club(c.name)}">${N.esc(c.name)}</a></div>
+    <div class="m-meta num">${N.esc(ordinalPos(c))}</div>${d.state === 'post' ? '' : formChips(c.form)}</div>`;
+  N.patch(N.$('#m-hero'), `<section class="m-poster" aria-label="${N.esc(f.home.name)} v ${N.esc(f.away.name)}">
+    <div class="m-kit" style="${kitBg(f)}"></div><div class="m-grain"></div><div class="m-ghost" aria-hidden="true">${N.esc(f.home.name)} ${N.esc(f.away.name)}</div>
+    ${side(f.home)}
+    <div class="m-mid">${mid}<div class="m-facts">${facts.map(x => `<span class="m-fact">${N.esc(x)}</span>`).join('')}</div></div>
+    ${side(f.away)}</section>`);
+  document.title = `${f.home.name} v ${f.away.name} · SerieAI`;
+}
+
+// ---------------------------------------------------------------- the money card (before and during)
+function lineBlock(l) {
+  const why = String(l.why || '').replace(/^paper:\s*/, '');
+  const stake = l.money === 'real' && N.has(l.stake_level) ? ` Stake level ×${N.esc(l.stake_level)}.` : '';
+  return `<div class="m-line"><div class="h">${N.esc(l.label)} ${N.money(l.money)}</div><div class="w">${N.esc(why ? why[0].toUpperCase() + why.slice(1) : '')}.${stake}</div></div>`;
+}
+function betRow(b) {
+  const res = b.status === 'won' ? '<span class="m-res-won">Won</span>' : b.status === 'lost' ? '<span class="m-res-lost">Lost</span>' : `<span>${N.esc(b.status || '')}</span>`;
+  const isX = String(b.market || '').toLowerCase() === 'h2h';
+  const label = isX ? '1X2 · paper, display model' : (b.market || '');
+  return `<div class="m-bet">${N.money(b.money)}<b>${N.esc(isX ? sideName(b.selection) : (b.selection || ''))}</b><span>${N.esc(label)}</span>${N.has(b.odds) ? `<span class="num">@ ${N.esc(b.odds)}</span>` : ''}${N.has(b.stake) ? `<span class="num">${N.euro(b.stake)}</span>` : ''}${res}${N.has(b.profit) && b.status !== 'pending' ? `<span class="num">${N.euro(b.profit)}</span>` : ''}</div>`;
+}
+function renderMoney(d) {
+  const el = N.$('#m-money');
+  if (!d.money) { if (d.state !== 'post') N.patch(el, ''); return; }
+  const m = d.money, ou = m.ou || {}, bet = m.bet || {};
+  const ko = N.time.ms(d.fixture.kickoff_utc), v = N.verdict({line: ou.line, bet}, ko);
+  const stamp = verdictStamp(d);
+  const edgeTxt = N.has(bet.edge_pct) ? `${N.signed(bet.edge_pct)}%` : '';
+  let p;
+  if (v.k === 'noedge' || v.k === 'near') {
+    p = `The model is ${edgeTxt} against the price after shrinkage. A bet needs ${N.has(bet.min_edge) ? `+${N.esc(bet.min_edge)}%` : 'the band'}${N.has(bet.max_edge) ? ` to +${N.esc(bet.max_edge)}%` : ''}.${bet.reason ? ` The engine’s own words: <i>${N.esc(reasonWords(bet.reason))}</i>.` : ''}`;
+  } else if (v.k === 'selected') {
+    p = `The engine selected ${N.esc(bet.selection || '')}${N.has(bet.best_odds) ? ` at ${N.esc(bet.best_odds)}` : ''}${edgeTxt ? `, an edge of ${edgeTxt}` : ''}${N.has(bet.stake_amount) ? `, stake ${N.euro(bet.stake_amount)}` : ''}.`;
+  } else if (v.k === 'candidate') {
+    p = `The morning run would bet ${N.esc(bet.selection || '')}${edgeTxt ? ` at an edge of ${edgeTxt}` : ''}. It commits only at T-30, against fresh prices.`;
+  } else if (v.k === 'noprice') {
+    p = 'No totals price with three or more books on a bet line is on file for this match yet, so the engine has nothing to price it against. The model’s number is below.';
+  } else if (v.k === 'unscanned') {
+    p = 'The engine prices a match at T-30. Until then this is the model’s number alone.';
+  } else {
+    p = N.esc(v.title || '');
+  }
+  const bars = N.has(ou.model_over) ? `<div class="m-vs">
+      <div class="m-vrow"><span>Model, Over ${N.esc(ou.line)}</span><div class="m-track"><div class="m-fill" style="width:${N.pct(ou.model_over, 1)}%;background:var(--flood)"></div></div><b class="num">${N.pct(ou.model_over, 1)}%</b></div>
+      ${N.has(ou.market_over) ? `<div class="m-vrow"><span>Market, de-vigged</span><div class="m-track"><div class="m-fill" style="width:${N.pct(ou.market_over, 1)}%;background:var(--mist)"></div></div><b class="num">${N.pct(ou.market_over, 1)}%</b></div>` : ''}
+    </div>${N.has(ou.market_over) ? `<p class="m-note">These two are the gate’s input, before shrinkage and the band. The verdict above is its decision.</p>` : ''}` : '';
+  const lines = (m.lines || []);
+  const thisLine = lines.find(l => N.has(ou.line) && l.label === `Over ${ou.line}`);
+  const others = lines.filter(l => l !== thisLine);
+  const otherModels = others.map(l => {
+    const k = l.label.replace('Over ', '');
+    const p2 = (m.models || {})[k];
+    return N.has(p2) ? `<div class="m-mini"><span class="big num">${N.pct(p2)}%</span><span class="cap">${N.esc(l.label)}, the model’s number. The engine’s verdict above is for Over ${N.esc(ou.line)}.</span></div>` : '';
+  }).join('');
+  const bets = (d.bets || []).filter(b => b.money === 'real');
+  const betsBlock = bets.length ? `<div class="m-bets"><div class="m-kicker">On this match</div>${bets.map(betRow).join('')}</div>` : '';
+  N.patch(el, `<section class="m-money" aria-labelledby="m-money-h">
+    <div class="m-money-main">
+      <div class="m-kicker">${N.pill(v, 'sm')}<span>The engine’s verdict${stamp ? ` · age <span data-age="${N.esc(stamp)}"></span>` : ''}</span></div>
+      <h2 id="m-money-h">${N.esc(verdictHead(v, bet, ou.line))}</h2>
+      <p>${p}</p>${bars}
+    </div>
+    <div class="m-money-side">
+      <div>${N.priceStamp(m.price)}</div>
+      ${thisLine ? lineBlock(thisLine) : ''}
+      ${betsBlock}
+      ${otherModels}
+      ${others.map(lineBlock).join('')}
+      ${m.risk && m.risk.allow_betting === false ? `<p class="m-note">Betting is paused: ${N.esc(m.risk.reason || 'the risk gates are closed')}.</p>` : ''}
+    </div></section>`);
+}
+
+// ---------------------------------------------------------------- live
+function eventRow(e, home, away) {
+  const mn = `${N.has(e.minute) ? e.minute : ''}${e.added_time ? `+${e.added_time}` : ''}’`;
+  let txt = '', kind = e.type;
+  if (e.type === 'goal') txt = `${N.icon('ball', 14)} <b>${N.esc(e.player || 'Goal')}</b>${e.assist ? ` <span class="k">${N.esc(e.assist)}</span>` : ''}${e.goal_type && e.goal_type !== 'regular' ? ` <span class="k">${N.esc(String(e.goal_type).replace(/[-_]/g, ' '))}</span>` : ''}`;
+  else if (e.type === 'card') txt = `<i class="m-ev-card" style="background:${e.card_type === 'red' ? 'var(--edge-neg)' : '#e8c547'}"></i>${N.esc(e.player || '')}`;
+  else if (e.type === 'substitution') txt = `${N.esc(e.player_in || '')} <span class="k">for ${N.esc(e.player_out || '')}</span>`;
+  else return '';
+  const left = e.is_home === true ? txt : '', right = e.is_home === false ? txt : '';
+  return `<li data-t="${N.esc(kind)}"><span class="h">${left}</span><span class="mn">${mn}</span><span>${right}</span></li>`;
+}
+function statRows(rows) {
+  return rows.map(r => {
+    const h = +r.h || 0, a = +r.a || 0, tot = h + a;
+    const hs = tot ? (h / tot) * 100 : 50;
+    return `<div class="m-stat"><span class="l">${N.esc(r.label)}</span><b>${N.esc(r.hd)}</b><div class="m-split"><i style="width:${hs.toFixed(1)}%"></i><i style="width:${(100 - hs).toFixed(1)}%"></i></div><b>${N.esc(r.ad)}</b></div>`;
+  }).join('');
+}
+const LIVE_STAT_NAMES = {possession: 'Possession %', shots: 'Shots', shots_on_target: 'Shots on target', corners: 'Corners', fouls: 'Fouls', saves: 'Saves', yellow_cards: 'Yellow cards', red_cards: 'Red cards'};
+function renderLive(d) {
+  const el = N.$('#m-live');
+  if (d.state !== 'live') { N.patch(el, ''); return; }
+  const L = d._live || {};
+  const events = (L.events || []).slice().sort((x, y) => (y.minute || 0) - (x.minute || 0) || (y.added_time || 0) - (x.added_time || 0));
+  const st = L.statistics || {};
+  const rows = Object.keys(LIVE_STAT_NAMES).filter(k => st[k] && N.has(st[k].home)).map(k => ({label: LIVE_STAT_NAMES[k], h: st[k].home, a: st[k].away, hd: st[k].home, ad: st[k].away}));
+  const src = L.live_source ? `${N.esc(L.live_source)}${L.live_fetched_at ? ` · age <span data-age="${N.esc(L.live_fetched_at)}"></span>` : ''}` : '';
+  const evHtml = events.map(e => eventRow(e, d.fixture.home.name, d.fixture.away.name)).join('');
+  N.patch(el, `<section class="m-sec" aria-labelledby="m-live-h"><div class="m-sec-h"><h3 id="m-live-h">In play</h3><span class="sub">${src ? `From ${src}.` : (L._error ? 'The live feed did not answer; the last score on file is shown.' : 'Waiting for the live feed.')}</span></div>
+    <div class="m-two">
+      <div>${evHtml ? `<ol class="m-events">${evHtml}</ol>` : '<div class="n-state"><b>No events yet</b>Goals, cards and changes appear here as the feed sends them.</div>'}</div>
+      <div>${rows.length ? `<div class="m-stats">${statRows(rows)}</div>` : '<div class="n-state"><b>No team stats yet</b>The feed sends them a few minutes in.</div>'}</div>
+    </div></section>`);
+}
+
+// ---------------------------------------------------------------- after the whistle
+const RECORD_STAT_KEYS = ['xg', 'possession', 'total_shots', 'shots_on_target', 'corners', 'fouls', 'gk_saves', 'yellow_cards', 'red_cards'];
+function renderAfter(d) {
+  const el = N.$('#m-after');
+  if (d.state !== 'post') { N.patch(el, ''); return; }
+  const f = d.fixture, r = d.review, rec = d._record;
+  let head = '';
+  if (r) {
+    const said = (r.lines || []).map(l => `<div><b>Over ${N.esc(l.line)} ${l.over_landed ? 'landed' : 'did not land'}</b>${N.has(l.model_over) ? `The model said ${N.pct(l.model_over)}% at kickoff.` : 'No model number was frozen for this line.'}</div>`).join('');
+    const ox = r.one_x_two && N.has(r.one_x_two.home) ? `<div><b>${r.outcome === 'H' ? N.esc(f.home.name) + ' won' : r.outcome === 'A' ? N.esc(f.away.name) + ' won' : 'A draw'}</b>The 1X2 model (display, no bet) said ${N.pct(r.one_x_two.home)} / ${N.pct(r.one_x_two.draw)} / ${N.pct(r.one_x_two.away)}.</div>` : '';
+    head = `<div class="m-review">${said}${ox}</div>`;
+  }
+  const real = (d.bets || []).filter(b => b.money === 'real'), paper = (d.bets || []).filter(b => b.money !== 'real');
+  const verdict = real.length ? `<div class="m-bets" style="margin-top:18px">${real.map(betRow).join('')}</div>`
+    : '<p>No real-money bet was placed on this match. The engine’s verdict at T-30 is not kept once the next run rewrites the slip, so it is not shown.</p>';
+  const paperLine = paper.length ? `<div class="m-bets" style="margin-top:14px"><div class="m-kicker">The practice book (paper, no money)</div>${paper.map(betRow).join('')}</div>` : '';
+  const total = r ? `${r.total_goals} goal${r.total_goals === 1 ? '' : 's'}.` : '';
+  N.patch(N.$('#m-money'), `<section class="m-money" aria-labelledby="m-after-h"><div class="m-money-main">
+      <div class="m-kicker">How it went</div><h2 id="m-after-h">${N.esc(total) || 'Full time'}</h2>
+      ${head}${r && !r.on_file ? '<p class="m-note">The models’ numbers at kickoff are not on file for this match.</p>' : ''}
+    </div><div class="m-money-side"><div class="m-kicker">The engine</div>${verdict}${paperLine}</div></section>`);
+  let body = '<div class="n-skel" style="height:320px;border-radius:22px"></div>';
+  if (rec && rec._error) body = `<div class="n-state" data-kind="error"><b>The match record did not answer</b>${N.esc(rec._error)}</div>`;
+  else if (rec) {
+    const period = window.M_PERIOD || 'ALL';
+    const ts = ((rec.team_stats || {})[period] || []).filter(s => RECORD_STAT_KEYS.includes(s.key));
+    const rows = ts.map(s => ({label: s.label, h: s.home, a: s.away, hd: s.home_display, ad: s.away_display}));
+    const ev = rec.events || {};
+    const events = [
+      ...(ev.goals || []).map(e => ({...e, type: 'goal', goal_type: e.type})),
+      ...(ev.cards || []).map(e => ({...e, type: 'card'})),
+      ...(ev.substitutions || []).map(e => ({...e, type: 'substitution'})),
+    ].sort((x, y) => (x.minute || 0) - (y.minute || 0) || (x.added_time || 0) - (y.added_time || 0));
+    const tabs = ['ALL', '1ST', '2ND'].filter(k => (rec.team_stats || {})[k]);
+    const names = {ALL: 'Match', '1ST': 'First half', '2ND': 'Second half'};
+    body = `<div class="m-two">
+      <div>${events.length ? `<ol class="m-events">${events.map(e => eventRow(e)).join('')}</ol>` : '<div class="n-state"><b>No events on file</b>The record holds no goals, cards or changes for this match.</div>'}</div>
+      <div>${tabs.length > 1 ? `<div class="m-tabs" role="group" aria-label="Which part of the match">${tabs.map(k => `<button type="button" data-period="${k}" aria-pressed="${k === period}">${names[k]}</button>`).join('')}</div>` : ''}
+        ${rows.length ? `<div class="m-stats" style="margin-top:12px">${statRows(rows)}</div>` : '<div class="n-state"><b>No team stats on file</b></div>'}</div>
+    </div>${recordLineups(rec, f)}`;
+  }
+  N.patch(el, `<section class="m-sec" aria-labelledby="m-rec-h"><div class="m-sec-h"><h3 id="m-rec-h">The match</h3><span class="sub">From the match record (ESPN).</span></div>${body}</section>`);
+}
+function recordLineups(rec, f) {
+  const lu = rec.lineups || {};
+  if (!lu.home && !lu.away) return '';
+  const col = (side, name) => {
+    const s = lu[side] || {};
+    const xi = (s.starters || []).map(p => `<li><span class="no">${N.esc(p.shirt_number ?? '')}</span><span>${N.esc(p.name)}</span><span class="x num">${N.has(p.minutes) && p.minutes < 90 ? `off ${p.minutes}’` : ''}</span></li>`).join('');
+    const subs = (s.bench || []).filter(p => N.has(p.minutes) && p.minutes > 0).map(p => `${N.esc(p.name)} (${p.minutes}’)`).join(', ');
+    return `<div class="m-list"><h4>${N.esc(name)} <span>${N.esc(s.formation || '')}</span></h4><ol>${xi}</ol>${subs ? `<p class="sub">On from the bench: ${subs}</p>` : ''}</div>`;
+  };
+  return `<div class="m-sec-h" style="margin-top:40px"><h3 style="font-size:var(--fs-h3)">Line-ups</h3></div><div class="m-lists">${col('home', f.home.name)}${col('away', f.away.name)}</div>`;
+}
+
+// ---------------------------------------------------------------- the goal picture
+function renderGoals(d) {
+  const el = N.$('#m-goals'), g = d.goals;
+  if (!g || d.state === 'post' || !(g.ladder || []).length) { N.patch(el, ''); return; }
+  const rungs = g.ladder.map(r => `<div class="m-rung" data-bet="${r.bet_line ? 1 : 0}" role="listitem" aria-label="Over ${r.line}: ${pctTxt(r.p)} percent">
+      <div class="lvl" style="height:${Math.max(0, Math.min(100, r.p)).toFixed(1)}%"></div>
+      <div class="t"><span>Over ${N.esc(r.line)}<small>${r.bet_line ? 'bet line' : 'display'}</small></span>${N.tierChip(r.tier, (d.measured && d.measured.tiers || {})[r.tier])}</div>
+      <div class="p num">${pctTxt(r.p)}<sup>%</sup></div></div>`).join('');
+  const xg = [
+    N.has(g.expected_total) ? `<span><b class="num">${N.esc(g.expected_total)}</b>expected goals</span>` : '',
+    N.has(g.home_xg) ? `<span><b class="num">${N.esc(g.home_xg)}</b>${N.esc(d.fixture.home.name)} xG</span>` : '',
+    N.has(g.away_xg) ? `<span><b class="num">${N.esc(g.away_xg)}</b>${N.esc(d.fixture.away.name)} xG</span>` : '',
+  ].join('');
+  const rail = el.querySelector('.m-ladder'), keep = rail ? rail.scrollLeft : 0;
+  N.patch(el, `<section class="m-sec" aria-labelledby="m-goals-h"><div class="m-sec-h"><h3 id="m-goals-h">The goal picture</h3><span class="sub">The O/U model’s chance of each total. The two bet lines are in amber.</span></div>
+    <div class="m-ladder" role="list">${rungs}</div><div class="m-xg">${xg}</div></section>`);
+  const r2 = el.querySelector('.m-ladder');
+  if (r2 && keep) r2.scrollLeft = keep;
+}
+
+// ---------------------------------------------------------------- measured markets (one list: G4)
+function renderMeasured(d) {
+  const el = N.$('#m-measured'), m = d.measured;
+  if (!m || d.state === 'post') { N.patch(el, ''); return; }
+  const fams = m.families || [];
+  const sub = fams.length
+    ? `Only rows that beat the base rate on held-out matches (tier A${N.has(m.n_all) ? `, ${m.n_rows} of ${m.n_all} rows` : ''}). Display, no bet.`
+    : 'No row for this match beat the base rate on held-out matches. Every row is still in the search below.';
+  const tile = (g) => {
+    const rows = g.rows.map(r => `<div class="m-opt"><span title="${N.esc(r.selection || r.label)}">${N.esc(r.label)}${N.has(r.expected) ? ` <small>~${N.esc(r.expected)}</small>` : ''}</span><b>${pctTxt(r.p)}%</b><div class="bar"><i style="width:${Math.max(0, Math.min(100, r.p)).toFixed(1)}%"></i></div></div>`).join('');
+    const foot = g.source === 'comparative' && N.has(g.n) ? `<div class="foot">Scored on ${N.esc(g.n)} matches, walk-forward.</div>` : '';
+    return `<div class="m-tile"><div class="h"><span title="${N.esc(g.bet_type)}">${N.esc(g.family)}</span>${N.tierChip(g.tier, g.desc)}</div>${rows}${foot}</div>`;
+  };
+  N.patch(el, `<section class="m-sec" aria-labelledby="m-meas-h"><div class="m-sec-h"><h3 id="m-meas-h">Measured markets</h3><span class="sub">${N.esc(sub)}</span></div>
+    ${fams.length ? `<div class="m-tiles">${fams.map(tile).join('')}</div>` : ''}</section>`);
+}
+
+// ---------------------------------------------------------------- line-ups
+// Where each slot stands on a pitch drawn left to right: x = depth (0 = own goal line, 50 = halfway), y = across (0 = top).
+const SLOT = {GK:[5,50], RB:[19,15], RCB:[16,32], CB:[15,50], LCB:[16,68], LB:[19,85], RWB:[28,10], LWB:[28,90],
+  RDM:[24,36], CDM:[24,50], DM:[24,50], LDM:[24,64], RCM:[31,32], CM:[30,50], LCM:[31,68], RM:[33,12], LM:[33,88],
+  RAM:[38,22], CAM:[38,50], LAM:[38,78], AM:[38,50], RW:[42,16], LW:[42,84], RS:[45,38], LS:[45,62], ST:[46,50], CF:[46,50], SS:[42,50]};
+const LETTER = {G:[5,50], D:[17,50], M:[31,50], F:[45,50]};
+function placeSide(xi, side) {
+  const used = new Map();
+  return xi.map(p => {
+    let [x, y] = SLOT[p.pos] || LETTER[String(p.pos || '').slice(0, 1)] || [30, 50];
+    const k = `${x},${y}`, n = used.get(k) || 0;
+    used.set(k, n + 1);
+    if (n) y = Math.max(8, Math.min(92, y + (n % 2 ? 14 : -14) * Math.ceil(n / 2)));
+    const X = side === 'home' ? x : 100 - x, Y = side === 'home' ? y : 100 - y;
+    const surname = String(p.name || '').split(' ').slice(-1)[0];
+    const low = N.has(p.start_pct) && p.start_pct < 70;
+    return `<div class="m-pl" data-side="${side}" data-low="${low ? 1 : 0}" style="--x:${X}%;--y:${Y}%;--mx:${X}%;--my:${Y}%" title="${N.esc(p.name)}${N.has(p.start_pct) ? `, starts ${Math.round(p.start_pct)}%` : ''}">
+      <span class="n">${N.esc(p.num ?? '')}</span><span class="nm">${N.esc(surname)}</span>${N.has(p.start_pct) ? `<span class="sp num">${Math.round(p.start_pct)}%</span>` : ''}</div>`;
+  }).join('');
+}
+function renderLineups(d) {
+  const el = N.$('#m-lineups'), lu = d.lineups;
+  if (!lu || d.state === 'post') { N.patch(el, ''); return; }
+  const f = d.fixture, H = lu.home || {}, A = lu.away || {};
+  let body, sub;
+  if (lu.state === 'confirmed') {
+    sub = 'Confirmed team sheets.';
+    const col = (s, name) => `<div class="m-list"><h4>${N.esc(name)} <span>${N.esc(s.formation || '')}</span></h4><ol>${(s.xi || []).map((p, i) => `<li><span class="no">${i + 1}</span><span>${N.esc(p.name)}</span><span></span></li>`).join('')}</ol>${(s.bench || []).length ? `<p class="sub">Bench: ${(s.bench || []).map(N.esc).join(', ')}</p>` : ''}</div>`;
+    body = `<div class="m-lists">${col(H, f.home.name)}${col(A, f.away.name)}</div>`;
+  } else {
+    const anyPct = [...(H.xi || []), ...(A.xi || [])].some(p => N.has(p.start_pct));
+    sub = anyPct ? 'Predicted by the line-up model. The number is its start %; a dashed ring is under 70%.' : 'Predicted by the line-up model. Its start % is not on file (its gate has not passed), so none is shown.';
+    const cap = (s) => [s.formation && s.formation_count ? `${s.formation} in ${s.formation_count}` : (s.formation || ''), s.provisional ? 'provisional' : '', (s.out || []).length ? `out: ${s.out.join(', ')}` : ''].filter(Boolean).join(' · ');
+    body = `<div class="m-pitch" role="img" aria-label="Predicted line-ups: ${N.esc(f.home.name)} ${N.esc(H.formation || '')}, ${N.esc(f.away.name)} ${N.esc(A.formation || '')}">
+      <svg viewBox="0 0 1000 540" preserveAspectRatio="none" aria-hidden="true" fill="none" stroke="rgba(236,232,218,.22)" stroke-width="2"><rect x="20" y="20" width="960" height="500" rx="4"/><line x1="500" y1="20" x2="500" y2="520"/><circle cx="500" cy="270" r="70"/><rect x="20" y="160" width="120" height="220"/><rect x="860" y="160" width="120" height="220"/></svg>
+      <div class="m-pitch-head"><span>${N.esc(f.home.name)} ${N.esc(H.formation || '')}</span><span>${N.esc(A.formation || '')} ${N.esc(f.away.name)}</span></div>
+      ${placeSide(H.xi || [], 'home')}${placeSide(A.xi || [], 'away')}</div>
+      <div class="m-pitch-cap"><span>${N.esc(cap(H))}</span><span>${N.esc(cap(A))}</span></div>`;
+  }
+  N.patch(el, `<section class="m-sec" aria-labelledby="m-lu-h"><div class="m-sec-h"><h3 id="m-lu-h">Line-ups</h3><span class="sub">${N.esc(sub)}</span></div>${body}</section>`);
+}
+
+// ---------------------------------------------------------------- the 1X2 (display) and prices
+const LEG_NAMES = {ml: '1X2 model (served)', xg: 'xG models', player_xg: 'Line-up xG', market: 'The price'};
+function renderModel(d) {
+  const el = N.$('#m-model'), x = d.one_x_two, pr = d.prices, f = d.fixture;
+  if ((!x && !pr) || d.state === 'post') { N.patch(el, ''); return; }
+  let left = '';
+  if (x && N.has(x.home)) {
+    const legs = Object.entries(x.legs || {}).filter(([k]) => LEG_NAMES[k]).map(([k, v]) => `<div><span>${LEG_NAMES[k]}</span><span class="m-minibar" aria-hidden="true"><i style="width:${(v.prob_H * 100).toFixed(1)}%;background:#f0a35a"></i><i style="width:${(v.prob_D * 100).toFixed(1)}%;background:var(--flood-2)"></i><i style="width:${(v.prob_A * 100).toFixed(1)}%;background:var(--real)"></i></span><em>${N.pct(v.prob_H)} / ${N.pct(v.prob_D)} / ${N.pct(v.prob_A)}</em></div>`).join('');
+    left = `<div class="m-panel"><h4>1X2 model · display, no bet ${N.tierChip(x.tier, x.tier === 'A' ? 'Measured above the base rate on its gate folds; it still trails the price' : '')}</h4>
+      <p class="sub">The 1X2 trails the price and places no bet. Its legs are graded beside it, not mixed in.</p>
+      <div class="m-hda" role="img" aria-label="${N.esc(f.home.name)} ${N.pct(x.home)}%, draw ${N.pct(x.draw)}%, ${N.esc(f.away.name)} ${N.pct(x.away)}%">
+        <div style="width:${N.pct(x.home, 1)}%;background:#f0a35a">${N.esc(f.home.name)} ${N.pct(x.home)}%</div><div style="width:${N.pct(x.draw, 1)}%;background:var(--flood-2)">${N.pct(x.draw)}%</div><div style="width:${N.pct(x.away, 1)}%;background:var(--real);justify-content:flex-end">${N.pct(x.away)}% ${N.esc(f.away.name)}</div></div>
+      <div class="m-legs">${legs}</div></div>`;
+  }
+  let right = '';
+  if (pr) {
+    const b = pr.best || {}, mv = pr.movement || {};
+    const best = N.has(b.home) ? `Best 1X2 prices ${N.esc(b.home)} / ${N.esc(b.draw)} / ${N.esc(b.away)}${N.has(pr.n_books) ? ` across ${N.esc(pr.n_books)} books` : ''}.` : '';
+    const moved = N.has(mv.snapshots_count) ? (mv.opening_home === mv.current_home && mv.opening_draw === mv.current_draw && mv.opening_away === mv.current_away
+      ? ` Unchanged across ${N.esc(mv.snapshots_count)} captures in ${Math.round(mv.hours_tracked || 0)}h.`
+      : ` From ${N.esc(mv.opening_home)} / ${N.esc(mv.opening_draw)} / ${N.esc(mv.opening_away)} to ${N.esc(mv.current_home)} / ${N.esc(mv.current_draw)} / ${N.esc(mv.current_away)} across ${N.esc(mv.snapshots_count)} captures.`) : '';
+    const names = {sharp_consensus: 'Sharp books', soft_consensus: 'Recreational', market_consensus: 'Market'};
+    const books = Object.entries(pr.consensus || {}).map(([k, c]) => `<div>${names[k] || N.esc(k)}<b class="num">${N.pct(c.prob_H)} / ${N.pct(c.prob_D)} / ${N.pct(c.prob_A)}</b></div>`).join('');
+    right = `<div class="m-panel"><h4>Prices</h4><p class="sub">${best}${moved}</p>${books ? `<div class="m-books">${books}</div>` : ''}
+      <p class="sub" style="margin-top:14px">Each book's 1X2 with its margin taken off. A move or a gap between books is not a signal: measured, it says nothing beyond the price itself.</p></div>`;
+  }
+  N.patch(el, `<section class="m-sec m-two" aria-label="The 1X2 model and the prices">${left}${right}</section>`);
+}
+
+// ---------------------------------------------------------------- the practice book (G5 + architecture §5)
+function renderPaper(d) {
+  const det = N.$('#m-paper'), list = d.paper_angles || [];
+  if (d.state === 'post' || (!list.length && !d.pick)) { det.hidden = true; return; }
+  det.hidden = false;
+  const pk = d.pick;
+  N.patch(N.$('#m-paper-sub'), `${list.length} angle${list.length === 1 ? '' : 's'}${pk && pk.label ? ` · its line: ${N.esc(pk.label)}${pk.selection ? ` ${N.esc(pk.selection)}` : ''}` : ''}`);
+  const row = (a) => {
+    const name = a.player ? `${a.player} ${a.selection || ''}` : (a.kind === '1x2' ? sideName(a.selection) : (a.selection || ''));
+    const price = N.has(a.odds) ? `@ ${N.esc(a.odds)}${a.priced_at ? ` · priced ${N.esc(N.time.day(N.time.ms(a.priced_at)))}` : ''} · ${a.takeable ? '<span class="n-price-ok">can be taken</span>' : `<span title="${N.esc(a.why_not || '')}">can’t be taken</span>`}` : 'No price';
+    return `<div class="m-ang" data-kind="${N.esc(a.kind)}"><span><b>${N.esc(name)}</b><span class="x">${N.esc(a.label)}${a.role === 'headline' ? ' · the pick engine’s line' : ''}</span></span>
+      <span class="num">model ${pctTxt(a.probability_pct, 1)}%${N.has(a.implied_pct) ? ` vs price ${pctTxt(a.implied_pct, 1)}%` : ''}</span><span class="num">${price}</span>${N.money('paper')}</div>`;
+  };
+  N.patch(N.$('#m-angles'), list.map(row).join('') || '<p class="foot">No angle of this match is inside the pick engine’s band.</p>');
+  N.patch(N.$('#m-paper-foot'), `${pk && pk.reason ? `The pick engine: “${N.esc(pk.reason)}”. ` : ''}Each angle is journaled at a flat €10 of paper at T-30. A market earns real stakes only by its settled paper record.${d.picks_generated_at ? ` picks.json age: <span data-age="${N.esc(d.picks_generated_at)}"></span>.` : ''}`);
+}
+
+// ---------------------------------------------------------------- search over every row (loaded on first use)
+let ALL_ROWS = null, ALL_LOADING = false;
+function rowsFromMarkets(p) {
+  const out = [];
+  for (const r of p.markets || []) out.push({n: r.selection, g: r.bet_type, p: r.probability_pct, t: r.tier, x: /^1x2 finale$/.test(r.bet_type) ? '1X2 · display' : ''});
+  for (const r of p.players || []) out.push({n: `${r.player} ${r.selection}`, g: r.bet_type, p: r.probability_pct, t: r.tier, x: r.team || ''});
+  return out.filter(r => N.has(r.p));
+}
+async function loadAllRows(url) {
+  if (ALL_ROWS || ALL_LOADING) return;
+  ALL_LOADING = true;
+  N.patch(N.$('#m-res'), '<p class="m-res-note">Loading every row…</p>');
+  try {
+    const r = await fetch(url, {headers: {Accept: 'application/json'}});
+    if (!r.ok) throw new Error(`${url} answered ${r.status}`);
+    ALL_ROWS = rowsFromMarkets(await r.json());
+    showResults(N.$('#m-q').value);
+  } catch (e) {
+    N.patch(N.$('#m-res'), `<p class="m-res-note">The rows could not be loaded: ${N.esc(e.message)}.</p>`);
+  } finally { ALL_LOADING = false; }
+}
+function showResults(q) {
+  if (!ALL_ROWS) return;
+  const s = String(q || '').trim().toLowerCase();
+  if (!s) { N.patch(N.$('#m-res'), `<p class="m-res-note">${ALL_ROWS.length} rows. Type to search them.</p>`); return; }
+  const hits = ALL_ROWS.filter(r => `${r.n} ${r.g} ${r.x}`.toLowerCase().includes(s));
+  N.patch(N.$('#m-res'), (hits.slice(0, 24).map(r => `<div><span>${N.esc(r.n)} <em>${N.esc(r.g)}${r.x ? ` · ${N.esc(r.x)}` : ''}</em></span><span>${N.tierChip(r.t)} <b class="num">${pctTxt(r.p, 1)}%</b></span></div>`).join('')
+    || '<p class="m-res-note">No row matches.</p>') + (hits.length > 24 ? `<p class="m-res-note">${hits.length - 24} more: type more to narrow it.</p>` : ''));
+}
+function renderSearch(d) {
+  const wrap = N.$('#m-search-wrap');
+  wrap.hidden = !(d.markets_url && d.state !== 'post');
+  if (wrap.hidden || wrap.dataset.wired) return;
+  wrap.dataset.wired = '1';
+  const q = N.$('#m-q');
+  q.addEventListener('focus', () => loadAllRows(d.markets_url), {once: true});
+  q.addEventListener('input', () => showResults(q.value));
+}
+
+// ---------------------------------------------------------------- the page
+function renderFoot(d) {
+  const probs = (d.problems || []).map(p => `<div class="n-state" data-kind="error"><b>Part of this page is missing</b>${N.esc(p)}</div>`).join('');
+  N.patch(N.$('#m-problems'), probs);
+  const st = (d.money && d.money.stamps) || {};
+  N.patch(N.$('#m-asof'), `Times are Italy time.${st.predictions ? ` Predictions file age: <span data-age="${N.esc(st.predictions)}"></span>.` : ''} This page re-reads every minute.`);
+}
+let LIVE_DATA = null;
+function renderMatch(d) {
+  if (LIVE_DATA) d._live = LIVE_DATA;
+  if (RECORD && !RECORD._loading) d._record = RECORD;
+  SIDES = {home: d.fixture.home.name, away: d.fixture.away.name};
+  if (d.canonical && location.pathname + location.search !== d.canonical) history.replaceState(null, '', d.canonical);
+  renderHero(d); renderMoney(d); renderLive(d); renderAfter(d); renderGoals(d); renderMeasured(d); renderLineups(d); renderModel(d); renderPaper(d); renderSearch(d); renderFoot(d);
+  if (d.state === 'live') watchLive(d);
+  if (d.state === 'post') loadRecord(d);
+}
+let LIVE_WATCH = null;
+function watchLive(d) {
+  if (LIVE_WATCH) return;
+  LIVE_WATCH = N.live({url: `/api/live/match/${encodeURIComponent(SLUG)}`, fetchEvery: 30000,
+    render: (L) => { LIVE_DATA = L.found ? L : {}; const cur = PAGE.data; if (cur) { cur._live = LIVE_DATA; renderHero(cur); renderLive(cur); } },
+    onError: () => { LIVE_DATA = {...(LIVE_DATA || {}), _error: true}; const cur = PAGE.data; if (cur) { cur._live = LIVE_DATA; renderLive(cur); } }});
+}
+let RECORD = null;
+async function loadRecord(d) {
+  if (RECORD || !d.result || !d.result.record_url) { if (RECORD) { d._record = RECORD; renderAfter(d); } return; }
+  RECORD = {_loading: true};
+  try {
+    const r = await fetch(d.result.record_url, {headers: {Accept: 'application/json'}});
+    if (!r.ok) throw new Error(`${d.result.record_url} answered ${r.status}`);
+    RECORD = await r.json();
+  } catch (e) { RECORD = {_error: e.message}; }
+  d._record = RECORD; renderAfter(d);
+}
+function onMatchError(e, had) {
+  if (had) {
+    N.patch(N.$('#m-problems'), `<div class="n-state" data-kind="error"><b>This page is behind</b>The last refresh failed (${N.esc(e.message)}). Age of what you see: <span data-age="${N.esc(had.generated_at)}"></span>.</div>`);
+    return;
+  }
+  const notFound = /answered 404/.test(e.message);
+  N.patch(N.$('#m-hero'), notFound
+    ? `<div class="n-state" style="margin-top:24px"><b>No match of this pair on file</b>“${N.esc(SLUG.replace(/-vs-/, ' v ').replace(/-/g, ' '))}” is not a fixture still to play, and the match record holds no meeting${QUERY_DATE ? ` on ${N.esc(QUERY_DATE)}` : ''}. Open a match from <a href="/" style="text-decoration:underline">Today</a>.</div>`
+    : `<div class="n-state" data-kind="error" style="margin-top:24px"><b>The match did not load</b>${N.esc(e.message)}. It is tried again every minute.</div>`);
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-period]');
+  if (!b) return;
+  window.M_PERIOD = b.dataset.period;
+  if (PAGE.data) renderAfter(PAGE.data);
+});
+const PAGE = N.live({url: API, render: renderMatch, onError: onMatchError});
+</script>
+{% endblock %}
