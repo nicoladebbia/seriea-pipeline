@@ -24,7 +24,6 @@ this list and the code disagree.
 13    Head-to-head records
 14    Extended markets
 19    The goal rows (the O/U models' numbers)
-22    Player prop odds
 24    The betting engine: bet candidates (morning / evening); the commit is the T-30 run's
 28    Results and auto-settle (a bet's closing price is the pre-kickoff cycle's)
 29    Feedback analysis (the grader's report)
@@ -2070,34 +2069,12 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # "recommended" bets beside the engine's. Corners and cards had measured
     # skill <= 0 on a held-out season, both teams to score z +0.01 against the
     # base rate. The step numbers that are left keep their old labels.
-
-    # =========================================================================
-    # Step 22d: Player Prop Odds & Value Scanner
-    # =========================================================================
-    step(22, "Fetching Player Prop Odds & Scanning for Value")
-    try:
-        from scripts.betting.player_prop_odds import (
-            fetch_player_prop_odds,
-            save_player_prop_odds,
-            save_value_bets,
-            scan_for_value,
-        )
-        props = fetch_player_prop_odds(use_cache=quick)
-        if props:
-            save_player_prop_odds(props)
-            value_bets = scan_for_value(props)
-            if value_bets:
-                save_value_bets(value_bets)
-                print(f"  Fetched player props for {len(props)} matches")
-                print(f"  Found {len(value_bets)} player prop value bets (avg edge: "
-                      f"{sum(v['edge_pct'] for v in value_bets)/len(value_bets):+.1f}%)")
-            else:
-                print(f"  Fetched player props for {len(props)} matches — no value bets found")
-        else:
-            print("  No player prop odds available")
-    except Exception as e:
-        print(f"  Player prop odds warning: {e}")
-        log.warning(f"Player prop odds error: {e}")
+    #
+    # The player-prop scanner that kept the number 22 went on 2026-12-06: its
+    # own fetch of the prices the pick engine already buys, a name matcher that
+    # ended on "same surname", an edge on the raw best price and a ledger of
+    # its "value bets" that hit 18% where the model said 36% (88 settled, ROI
+    # -55%). A player prop is a row of the pick engine (scripts/betting/picks.py).
 
     # =========================================================================
     # Step 24: The betting engine (ONE run of it: until 2026-12-06 a "step 23"

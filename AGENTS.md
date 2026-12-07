@@ -115,7 +115,7 @@ evening plists have `RunAtLoad: true`: a Mac wake or `launchctl reload` fires bo
 which is why odds fetches are cache-gated (§3).
 
 **Match clock** (`scheduler.py:MATCH_CLOCK_STAGES`, driven by the pre-kickoff monitor,
-`StartInterval 900`): `odds_T72h`, `odds_T24h`, `odds_T6h`, `odds_T3h`, `player_props_T60`,
+`StartInterval 900`): `odds_T72h`, `odds_T24h`, `odds_T6h`, `odds_T3h`,
 `lineup_fetch` (T-55, retried every cycle to T-5), `prediction_update` (T-30: re-predict on
 the XI, commit bets, build picks), `fill_nudge_T10`, `odds_T5m` (closing snapshot,
 `use_cache=False`), `fill_verify_close`, `settlement_check` (T+120). The monitor spawns

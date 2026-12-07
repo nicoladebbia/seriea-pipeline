@@ -31,7 +31,6 @@ from config.settings import (
 from config.leagues import LEAGUE_REGISTRY
 from config.team_names import strip_accents
 from scripts.utils import service_code
-from scripts.utils.parsing import extract_line
 from scripts.betting import ledger as betting_ledger
 
 _BASE = Path(__file__).parent.parent  # project root
@@ -3329,11 +3328,6 @@ def api_dashboard():
     except Exception:
         pass  # Non-critical — fall back to wall-clock status
 
-    # Alerts
-    alerts_raw = _load_json(BETTING_DIR / "alerts.json", default=[])
-    alerts = [a.get("bet", {}) | {"alert_type": a.get("type", "")} for a in alerts_raw if isinstance(a, dict)]
-    alerts = _filter_by_league(alerts, league_filter)
-
     # Steam moves summary
     steam_moves = [
         {"match": k, **{sk: v.get(sk) for sk in ("direction", "is_steam_move", "snapshots_count", "hours_tracked")}}
@@ -3358,7 +3352,6 @@ def api_dashboard():
         "match_count": len(upcoming),
         "matches": upcoming,
         "all_matches": matches,  # includes completed — used by prediction detail page
-        "alerts": alerts,
         "steam_moves": steam_moves,
         "odds_fetched_at": odds_fetched_at,
         "odds_source": odds_source,
@@ -3561,7 +3554,6 @@ def api_betting():
     lineup_preds_raw2 = _load_json(UPCOMING_DIR / "lineup_predictions.json")
     epl_injuries_raw2 = _load_json(UPCOMING_DIR / "injuries_premier_league.json")
     risk_state = _load_json(BETTING_DIR / "risk_state.json")
-    player_prop_vb = _load_json(UPCOMING_DIR / "player_prop_value_bets.json")
     ultimate_slip = _load_json(UPCOMING_DIR / "unified_bet_slip.json")  # rejected_bets consumer
     odds_fetched_at = ((odds_full.get("priced_at") or odds_full.get("fetched_at", ""))
                        if isinstance(odds_full, dict) else "")  # the price's age, as on the dashboard
@@ -3875,8 +3867,6 @@ def api_betting():
         "market_rules": _market_rules_view(),
         # Risk management state
         "risk_state": risk_state if isinstance(risk_state, dict) else {},
-        # Player prop value bets
-        "player_prop_value_bets": player_prop_vb.get("bets", []) if isinstance(player_prop_vb, dict) else [],
         # Rejected bets (with reasons)
         "rejected_bets": ultimate_slip.get("rejected_bets", []) if isinstance(ultimate_slip, dict) else [],
         # League filter metadata
@@ -4825,373 +4815,6 @@ def api_live_match(match_slug):
     }
 
     return jsonify(result)
-
-
-@app.route("/api/live/props/<match_slug>")
-def api_live_props(match_slug):
-    """Live player prop evaluation for a match.
-
-    Cross-references Sofascore per-player live stats against player_prop_value_bets.json
-    to determine HIT / OPEN / LOST status for each prop bet.
-    """
-    import re
-    from config.team_names import normalize_team as _nt
-
-    today = _today_utc()
-    live_path = LIVE_DIR / f"{today}.json"
-    live_data = _load_json(live_path, default=None)
-
-    if not live_data:
-        return jsonify({"found": False, "match_slug": match_slug, "props": []})
-
-    def _to_slug(s):
-        return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
-
-    # Find match in live data
-    target = None
-    target_key = None
-    for mk, md in live_data.get("matches", {}).items():
-        if _to_slug(mk) == match_slug:
-            target = md
-            target_key = mk
-            break
-        home = _nt(md.get("home_team", ""))
-        away = _nt(md.get("away_team", ""))
-        if _to_slug(f"{home} vs {away}") == match_slug:
-            target = md
-            target_key = mk
-            break
-
-    if not target:
-        return jsonify({"found": False, "match_slug": match_slug, "props": []})
-
-    # Get live player stats and events
-    player_stats = target.get("live_player_stats", {})
-    live_events = target.get("live_events", [])
-    match_status = target.get("status", "")
-    snapshots = target.get("snapshots", [])
-    last_snap = snapshots[-1] if snapshots else {}
-    is_completed = match_status == "completed"
-
-    # Build event lookup: lowercase player name -> list of events
-    stat_lookup = {}
-    for side in ("home", "away"):
-        for p in player_stats.get(side, []):
-            name = p.get("name", "")
-            if name:
-                stat_lookup[name.lower()] = p
-                stat_lookup[strip_accents(name).lower()] = p
-                # Also index by short name and surname
-                short = p.get("short_name", "")
-                if short:
-                    stat_lookup[short.lower()] = p
-                    stat_lookup[strip_accents(short).lower()] = p
-                parts = name.split()
-                if len(parts) > 1:
-                    stat_lookup[parts[-1].lower()] = p
-                    stat_lookup[strip_accents(parts[-1]).lower()] = p
-
-    # Build event lookup: lowercase player name -> list of relevant events
-    event_lookup = {}
-    for ev in live_events:
-        ev_type = ev.get("type", "")
-        minute = ev.get("minute", "")
-        added = ev.get("added_time", 0)
-        min_str = f"{minute}'" if not added else f"{minute}+{added}'"
-
-        if ev_type == "goal":
-            scorer = ev.get("player", "")
-            assister = ev.get("assist", "")
-            goal_type = ev.get("goal_type", "regular")
-            if scorer:
-                key = strip_accents(scorer).lower()
-                event_lookup.setdefault(key, []).append(f"Scored {min_str}" + (f" ({goal_type})" if goal_type != "regular" else ""))
-            if assister:
-                key = strip_accents(assister).lower()
-                event_lookup.setdefault(key, []).append(f"Assist {min_str}")
-        elif ev_type == "card":
-            player = ev.get("player", "")
-            card_type = ev.get("card_type", "yellow")
-            if player:
-                key = strip_accents(player).lower()
-                label = {"yellowRed": "Second yellow"}.get(card_type, f"{card_type.capitalize()} card")
-                event_lookup.setdefault(key, []).append(f"{label} {min_str}")
-
-    def _get_live_evidence(player_name, market, pstats_data, result):
-        """Build human-readable live evidence string."""
-        # Check event lookup for this player (try multiple name forms)
-        name_keys = [strip_accents(player_name).lower()]
-        parts = player_name.split()
-        if len(parts) > 1:
-            name_keys.append(strip_accents(parts[-1]).lower())
-
-        player_events = []
-        for nk in name_keys:
-            player_events.extend(event_lookup.get(nk, []))
-        # Deduplicate while preserving order
-        seen = set()
-        unique_events = []
-        for e in player_events:
-            if e not in seen:
-                seen.add(e)
-                unique_events.append(e)
-
-        market_lower = market.lower()
-        status = result.get("status", "open") if result else "no_data"
-        actual = result.get("actual") if result else None
-        line = result.get("line") if result else None
-
-        # For goalscorer props, prioritize event-based evidence
-        if "goal" in market_lower:
-            goal_evs = [e for e in unique_events if e.startswith("Scored")]
-            if goal_evs:
-                return "; ".join(goal_evs)
-            if actual is not None and actual == 0:
-                return "No goals yet" if not is_completed else "No goals"
-
-        # For assist props
-        if "assist" in market_lower:
-            assist_evs = [e for e in unique_events if e.startswith("Assist")]
-            if assist_evs:
-                return "; ".join(assist_evs)
-            if actual is not None:
-                return f"{actual} assist(s)" if actual > 0 else ("No assists yet" if not is_completed else "No assists")
-
-        # For card props
-        if "card" in market_lower or "booked" in market_lower:
-            card_evs = [e for e in unique_events if "card" in e.lower()]
-            if card_evs:
-                return "; ".join(card_evs)
-            if actual is not None:
-                return f"{actual} card(s)" if actual > 0 else ("Not carded yet" if not is_completed else "Not carded")
-
-        # For shot props
-        if "shot" in market_lower:
-            stat_key = "shots_on_target" if ("sot" in market_lower or "target" in market_lower) else "shots"
-            label = "SOT" if stat_key == "shots_on_target" else "shots"
-            if pstats_data and actual is not None:
-                return f"{actual} {label}" + (f" (line {line})" if line else "")
-
-        # For tackle/foul/cross/key pass props with numeric stats
-        if actual is not None and line is not None:
-            return f"{actual} (line {line})"
-
-        if not pstats_data:
-            return "No live stats available"
-
-        return None
-
-    # Load prop value bets
-    prop_vb = _load_json(UPCOMING_DIR / "player_prop_value_bets.json")
-    all_bets = prop_vb.get("bets", []) if isinstance(prop_vb, dict) else []
-
-    # Filter bets for this match (try normalized key match)
-    norm_target = None
-    if target_key:
-        parts = target_key.split(" vs ", 1)
-        if len(parts) == 2:
-            norm_target = f"{_nt(parts[0].strip())} vs {_nt(parts[1].strip())}"
-
-    match_bets = []
-    for b in all_bets:
-        bm = b.get("match", "")
-        if bm == target_key or bm == norm_target:
-            match_bets.append(b)
-        elif norm_target:
-            bm_parts = bm.split(" vs ", 1)
-            if len(bm_parts) == 2:
-                bm_norm = f"{_nt(bm_parts[0].strip())} vs {_nt(bm_parts[1].strip())}"
-                if bm_norm == norm_target:
-                    match_bets.append(b)
-
-    # Evaluate each prop bet against live stats
-    evaluated = []
-    for bet in match_bets:
-        player_name = bet.get("player", "")
-        market = bet.get("market", "")
-
-        # Find player's live stats (with accent-stripped fallback)
-        pstats = stat_lookup.get(player_name.lower())
-        if not pstats:
-            pstats = stat_lookup.get(strip_accents(player_name).lower())
-        if not pstats:
-            # Try surname match
-            parts = player_name.split()
-            if len(parts) > 1:
-                pstats = stat_lookup.get(parts[-1].lower())
-                if not pstats:
-                    pstats = stat_lookup.get(strip_accents(parts[-1]).lower())
-
-        result_status = "no_data"
-        actual_value = None
-
-        if pstats:
-            result_status = "open"
-            actual_value = _evaluate_prop(market, pstats, is_completed)
-            if actual_value is not None:
-                result_status = actual_value.get("status", "open")
-
-        # Build live evidence string from events and stats
-        live_evidence = _get_live_evidence(player_name, market, pstats, actual_value)
-
-        evaluated.append({
-            "player": player_name,
-            "market": market,
-            "selection": bet.get("selection", "Yes"),
-            "odds": bet.get("best_odds"),
-            "status": result_status,
-            "live_evidence": live_evidence,
-            "actual": actual_value.get("actual") if actual_value else None,
-            "line": actual_value.get("line") if actual_value else None,
-            "edge_pct": bet.get("edge_pct"),
-            "tier": bet.get("tier"),
-            "best_bookmaker": bet.get("best_bookmaker"),
-        })
-
-    return jsonify({
-        "found": True,
-        "match": target_key,
-        "match_slug": match_slug,
-        "match_status": match_status,
-        "is_completed": is_completed,
-        "minute": last_snap.get("min"),
-        "score": last_snap.get("score", [0, 0]),
-        "props": evaluated,
-        "player_count": sum(len(player_stats.get(s, [])) for s in ("home", "away")),
-    })
-
-
-def _evaluate_prop(market: str, pstats: dict, is_completed: bool) -> dict:
-    """Evaluate a single prop bet against live player stats.
-
-    Returns {"status": "hit"|"lost"|"open"|"winning"|"losing", "actual": value, "line": line}
-    """
-    market_lower = market.lower()
-
-    # Anytime Goalscorer
-    if "anytime" in market_lower and "goal" in market_lower:
-        goals = pstats.get("goals", 0)
-        return {
-            "status": "hit" if goals >= 1 else ("lost" if is_completed else "open"),
-            "actual": goals,
-            "line": 0.5,
-        }
-
-    # 2+ Goals
-    if ("2+" in market_lower or "two" in market_lower) and "goal" in market_lower:
-        goals = pstats.get("goals", 0)
-        return {
-            "status": "hit" if goals >= 2 else ("lost" if is_completed else ("winning" if goals >= 1 else "open")),
-            "actual": goals,
-            "line": 1.5,
-        }
-
-    # First / Last Goalscorer — can't evaluate precisely, treat as anytime
-    if ("first" in market_lower or "last" in market_lower) and "goal" in market_lower:
-        goals = pstats.get("goals", 0)
-        return {
-            "status": "open",  # Can't determine first/last from stats alone
-            "actual": goals,
-            "line": None,
-        }
-
-    # Shots On Target Over X.5 (check before general shots — "sot" must match first)
-    if ("sot" in market_lower or ("shot" in market_lower and "target" in market_lower)):
-        sot = pstats.get("shots_on_target", 0)
-        line = extract_line(market_lower, default=0.5)
-        if sot > line:
-            return {"status": "hit", "actual": sot, "line": line}
-        return {
-            "status": "lost" if is_completed else "open",
-            "actual": sot,
-            "line": line,
-        }
-
-    # Shots Over X.5 (general — not "on target")
-    if "shot" in market_lower and "target" not in market_lower:
-        shots = pstats.get("shots", 0)
-        line = extract_line(market_lower, default=0.5)
-        if shots > line:
-            return {"status": "hit", "actual": shots, "line": line}
-        return {
-            "status": "lost" if is_completed else "open",
-            "actual": shots,
-            "line": line,
-        }
-
-    # Tackles Over X.5
-    if "tackle" in market_lower:
-        tackles = pstats.get("tackles", 0)
-        line = extract_line(market_lower, default=0.5)
-        if tackles > line:
-            return {"status": "hit", "actual": tackles, "line": line}
-        return {
-            "status": "lost" if is_completed else "open",
-            "actual": tackles,
-            "line": line,
-        }
-
-    # Fouls Over X.5
-    if "foul" in market_lower:
-        fouls = pstats.get("fouls_committed", 0)
-        line = extract_line(market_lower, default=0.5)
-        if fouls > line:
-            return {"status": "hit", "actual": fouls, "line": line}
-        return {
-            "status": "lost" if is_completed else "open",
-            "actual": fouls,
-            "line": line,
-        }
-
-    # To Be Carded
-    if "card" in market_lower or "booked" in market_lower:
-        yellows = pstats.get("yellow_cards", 0)
-        reds = pstats.get("red_cards", 0)
-        cards = yellows + reds
-        return {
-            "status": "hit" if cards >= 1 else ("lost" if is_completed else "open"),
-            "actual": cards,
-            "line": 0.5,
-        }
-
-    # Assists
-    if "assist" in market_lower:
-        assists = pstats.get("assists", 0)
-        line = extract_line(market_lower, default=0.5)
-        if assists > line:
-            return {"status": "hit", "actual": assists, "line": line}
-        return {
-            "status": "lost" if is_completed else "open",
-            "actual": assists,
-            "line": line,
-        }
-
-    # Key Passes
-    if "key" in market_lower and "pass" in market_lower:
-        kp = pstats.get("key_passes", 0)
-        line = extract_line(market_lower, default=0.5)
-        if kp > line:
-            return {"status": "hit", "actual": kp, "line": line}
-        return {
-            "status": "lost" if is_completed else "open",
-            "actual": kp,
-            "line": line,
-        }
-
-    # Crosses
-    if "cross" in market_lower:
-        crosses = pstats.get("crosses", 0)
-        line = extract_line(market_lower, default=0.5)
-        if crosses > line:
-            return {"status": "hit", "actual": crosses, "line": line}
-        return {
-            "status": "lost" if is_completed else "open",
-            "actual": crosses,
-            "line": line,
-        }
-
-    return {"status": "open", "actual": None, "line": None}
-
 
 
 # ---------------------------------------------------------------------------
@@ -6268,40 +5891,23 @@ def api_settle():
         global _settle_running, _settle_result, _settle_progress
         _settle_running = True
         try:
-            _settle_progress.update({"step": 1, "total": 4, "message": "Fetching scores from Odds API..."})
+            _settle_progress.update({"step": 1, "total": 3, "message": "Fetching scores..."})
             _settle_progress["steps_done"].append("Fetching scores...")
             from scripts.data.results_fetcher import fetch_and_settle
             summary = fetch_and_settle()
             _settle_progress.update({"step": 2, "message": f"Settled {summary.get('settled', 0)} bets"})
             _settle_progress["steps_done"].append(f"Settled {summary.get('settled', 0)} bets")
 
-            # Also settle player props
-            _settle_progress.update({"step": 3, "message": "Settling player props..."})
-            _settle_progress["steps_done"].append("Settling player props...")
-            prop_summary = {}
-            try:
-                from scripts.betting.prop_tracker import settle_props
-                prop_summary = settle_props()
-                if prop_summary.get("total_settled", 0) > 0:
-                    log.info("Settled %d player props (%.1f%% hit rate, %.1f%% ROI)",
-                             prop_summary["total_settled"],
-                             prop_summary.get("hit_rate", 0),
-                             prop_summary.get("roi_pct", 0))
-            except Exception as e:
-                log.warning(f"Prop settlement failed: {e}")
-                prop_summary = {"error": str(e)}
-
             # Mark bets as settled (advisor can pick this up immediately)
             _settle_result = {
                 "status": "done",
                 **summary,
-                "prop_settlement": prop_summary,
                 "finished_at": now_utc().isoformat(),
                 "matchday_update": {"status": "starting"},
             }
 
             # Ingest new match data and regenerate standings + features
-            _settle_progress.update({"step": 4, "message": "Rebuilding standings & features..."})
+            _settle_progress.update({"step": 3, "message": "Rebuilding standings & features..."})
             _settle_progress["steps_done"].append("Rebuilding standings & features...")
             matchday_summary = {}
             try:
@@ -6320,7 +5926,6 @@ def api_settle():
             _settle_result = {
                 "status": "done",
                 **summary,
-                "prop_settlement": prop_summary,
                 "matchday_update": matchday_summary,
                 "finished_at": now_utc().isoformat(),
             }
@@ -6368,38 +5973,6 @@ def api_settle_status():
     result["running"] = _settle_running
     result["progress"] = dict(_settle_progress)
     return jsonify(result)
-
-
-@app.route("/api/props/performance")
-def api_props_performance():
-    """Return prop betting performance stats (hit rates, ROI by market/tier/edge)."""
-    perf_path = DATA_DIR / "betting" / "prop_performance.json"
-    ledger_path = DATA_DIR / "betting" / "prop_ledger.json"
-
-    perf = _load_json(perf_path, default={})
-    ledger = _load_json(ledger_path, default=[])
-
-    # Add recent entries for display
-    recent = sorted(ledger, key=lambda e: e.get("settled_at", ""), reverse=True)[:50]
-
-    return jsonify({
-        "performance": perf,
-        "recent_entries": recent,
-        "total_entries": len(ledger),
-    })
-
-
-@app.route("/api/props/kelly-pnl")
-def api_props_kelly_pnl():
-    """Hypothetical Kelly P&L: what if we'd bet quarter-Kelly on all value props."""
-    try:
-        from scripts.betting.prop_tracker import get_hypothetical_kelly_pnl
-        bankroll = float(flask_request.args.get("bankroll", 1000))
-        result = get_hypothetical_kelly_pnl(bankroll=bankroll)
-        return jsonify(result)
-    except Exception as e:
-        log.warning(f"Kelly P&L calculation failed: {e}")
-        return jsonify({"error": str(e)}), 500
 
 
 @app.route("/api/market-record")

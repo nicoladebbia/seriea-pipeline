@@ -205,7 +205,6 @@ ignore = [
 "scripts/pipeline/scheduler.py" = ["S607"]
 "scripts/pipeline/telegram_bot.py" = ["F601", "S310"]   # "get_match_context" keyed twice
 "scripts/prediction/comparative_markets.py" = ["F811"]
-"scripts/utils/ledger.py" = ["UP024"]
 "tests/test_fetch_upcoming_matches.py" = ["S105"]
 "tests/test_secret_redaction.py" = ["S105"]
 "web/app.py" = ["E401", "E731", "S104", "S607"]
@@ -343,8 +342,6 @@ module = [
     "scripts.betting.market_promotion",
     "scripts.betting.picks",
     "scripts.betting.player_predictions",
-    "scripts.betting.player_prop_odds",
-    "scripts.betting.prop_tracker",
     "scripts.betting.risk_controls",
     "scripts.data.build_player_metadata",
     "scripts.data.live_espn",

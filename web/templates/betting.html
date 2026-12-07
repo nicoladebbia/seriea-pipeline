@@ -393,10 +393,6 @@ function vbLeagueFilter(league, btn) {
   }
   renderMatchesGrid();
 }
-let playerPropVBets = [];
-let livePropCache = {};
-let propPerformance = null;
-let kellyPnl = null;
 let marketRecordData = null;   // /api/market-record payload (gate + stake ladder), also feeds the stats row
 
 // ---- Real-money gate card (/api/market-record) --------------------------------
@@ -888,12 +884,11 @@ function expandMatch(mk) {
 }
 
 // ============================================================
-// MATCH DETAIL (5 tabs)
+// MATCH DETAIL (4 tabs)
 // ============================================================
 const TABS = [
   ['overview', 'Overview'],
   ['markets', 'Markets'],
-  ['props', 'Props'],
   ['squads', 'Squads'],
   ['bets', 'Bets'],
 ];
@@ -913,20 +908,6 @@ function renderMatchDetail(mk) {
   for (const [key, label] of TABS) {
     let badge = '';
     if (key === 'bets') { const c = (m.bets||[]).filter(b => (b.value_pct||0) > 0).length; if (c) badge = ` (${c})`; }
-    if (key === 'props') {
-      const matchKey2 = `${m.home_team} vs ${m.away_team}`;
-      const c = playerPropVBets.filter(p => p.match === matchKey2 || p.match === mk).length;
-      if (c) {
-        const lp = livePropCache[mk];
-        if (lp && lp.props) {
-          const hits = lp.props.filter(p => p.live_status === 'hit').length;
-          const lost = lp.props.filter(p => p.live_status === 'lost').length;
-          badge = (hits || lost) ? ` (${hits}/${c})` : ` (${c})`;
-        } else {
-          badge = ` (${c})`;
-        }
-      }
-    }
     html += `<button onclick="event.stopPropagation();switchTab('${esc(mk)}','${key}')" class="tab-pill ${tab===key?'active':''}">${label}${badge}</button>`;
   }
   html += `</div><div style="padding:var(--space-2) var(--space-3) var(--space-4);">`;
@@ -934,7 +915,6 @@ function renderMatchDetail(mk) {
   switch(tab) {
     case 'overview': html += renderTabOverview(m, mk); break;
     case 'markets': html += renderTabMarkets(m, mk); break;
-    case 'props': html += renderTabProps(m, mk); break;
     case 'squads': html += renderTabSquads(m, mk); break;
     case 'bets': html += renderTabBets(m, mk); break;
   }
@@ -1088,144 +1068,6 @@ function renderTabOverview(m) {
     }
   }
 
-  return html;
-}
-
-// ---- Tab: Player Props ----
-function renderTabProps(m, mk) {
-  const matchKey = `${m.home_team} vs ${m.away_team}`;
-  const props = playerPropVBets.filter(p => p.match === matchKey || p.match === mk);
-  const ci = clockData[mk];
-  const isLive = ci && (ci.status === 'live' || ci.status === 'half_time');
-  const isCompleted = ci && ci.status === 'completed';
-  const hasLiveData = !!livePropCache[mk];
-
-  if (!props.length) {
-    return `<div style="text-align:center;padding:var(--space-6) 0;"><div style="font-size:13px;color:var(--text-tertiary);margin-bottom:4px;">No player prop value bets for this match</div>
-    <div style="font-size:10px;color:var(--text-tertiary);">Player prop odds may not be available from bookmakers yet</div></div>`;
-  }
-
-  const liveEvals = {};
-  if (hasLiveData) {
-    for (const ep of livePropCache[mk].props || []) {
-      const key = `${(ep.player||'').toLowerCase()}|${(ep.market||'').toLowerCase()}`;
-      liveEvals[key] = ep;
-    }
-  }
-
-  props.sort((a, b) => (b.edge_pct || 0) - (a.edge_pct || 0));
-  const avgEdge = props.reduce((s, p) => s + (p.edge_pct || 0), 0) / props.length;
-  const topTier = props.filter(p => p.tier === 'A' || p.tier === 'B').length;
-
-  let hitCount = 0, lostCount = 0, openCount = 0;
-  if (hasLiveData) {
-    for (const p of props) {
-      const key = `${(p.player||'').toLowerCase()}|${(p.market||'').toLowerCase()}`;
-      const ev = liveEvals[key];
-      if (ev) { if (ev.live_status === 'hit') hitCount++; else if (ev.live_status === 'lost') lostCount++; else openCount++; }
-      else openCount++;
-    }
-  }
-
-  let html = '';
-
-  if (propPerformance && propPerformance.total_bets > 0) {
-    const pp = propPerformance;
-    const roiCol = pp.roi_pct > 0 ? 'var(--green)' : pp.roi_pct < -10 ? 'var(--red)' : 'var(--amber)';
-    html += `<div class="vb-inner-card vb-flex-between" style="margin-bottom:var(--space-3);font-size:10px;">
-      <span style="color:var(--text-tertiary);">Prop Track Record:</span>
-      <span style="color:var(--text-secondary);">${pp.total_bets} settled</span>
-      <span style="color:var(--text-secondary);">${pp.hit_rate}% hit rate</span>
-      <span style="color:${roiCol};font-weight:700;">${pp.roi_pct > 0 ? '+' : ''}${pp.roi_pct}% ROI</span>
-    </div>`;
-  }
-
-  if (kellyPnl && kellyPnl.bet_count > 0) {
-    const kp = kellyPnl;
-    const pnlCol = kp.total_pnl >= 0 ? 'var(--green)' : 'var(--red)';
-    const pnlSign = kp.total_pnl >= 0 ? '+' : '';
-    html += `<div class="vb-inner-card vb-flex-between" style="margin-bottom:var(--space-3);font-size:10px;border-color:rgba(129,140,248,0.2);">
-      <span style="color:var(--accent);font-weight:600;">Kelly Sim (quarter-K):</span>
-      <span style="color:var(--text-secondary);">${kp.bet_count} bets</span>
-      <span style="color:var(--text-secondary);">${kp.hit_rate}% hit</span>
-      <span style="color:var(--text-secondary);">\u20ac${kp.total_staked} staked</span>
-      <span style="color:${pnlCol};font-weight:700;">${pnlSign}\u20ac${kp.total_pnl} (${pnlSign}${kp.roi_pct}%)</span>
-    </div>`;
-  }
-
-  html += `<div class="vb-inner-card" style="margin-bottom:var(--space-4);border-color:rgba(74,222,128,0.2);">
-    <div class="vb-flex-between">
-      <div class="vb-flex" style="gap:var(--space-3);">
-        <span style="font-size:14px;font-weight:700;color:var(--green);">${props.length} Player Prop Value Bets</span>
-        <span style="font-size:10px;color:var(--text-tertiary);">Avg edge: +${avgEdge.toFixed(1)}%</span>
-        ${topTier ? `<span class="vb-badge vb-badge--value">${topTier} Tier A/B</span>` : ''}
-      </div>
-      ${(isLive || isCompleted) && hasLiveData ? `
-      <div class="vb-flex" style="gap:var(--space-2);">
-        ${hitCount ? `<span class="vb-badge vb-badge--won">${hitCount} HIT</span>` : ''}
-        ${lostCount ? `<span class="vb-badge vb-badge--lost">${lostCount} LOST</span>` : ''}
-        ${openCount && !isCompleted ? `<span class="vb-badge vb-badge--open">${openCount} OPEN</span>` : ''}
-      </div>` : ''}
-    </div>
-  </div>`;
-
-  const byPlayer = {};
-  for (const p of props) { const key = p.player || 'Unknown'; if (!byPlayer[key]) byPlayer[key] = []; byPlayer[key].push(p); }
-
-  html += `<div class="vb-space-y">`;
-  for (const [player, bets] of Object.entries(byPlayer)) {
-    const topBet = bets[0];
-    const tierCol = { A: 'var(--green)', B: 'var(--emerald)', C: 'var(--amber)', D: 'var(--text-tertiary)' }[topBet.tier] || 'var(--text-tertiary)';
-
-    let playerStatus = '';
-    if (hasLiveData) {
-      const playerHits = bets.filter(b => { const key = `${(b.player||'').toLowerCase()}|${(b.market||'').toLowerCase()}`; return liveEvals[key] && liveEvals[key].live_status === 'hit'; }).length;
-      const playerLost = bets.filter(b => { const key = `${(b.player||'').toLowerCase()}|${(b.market||'').toLowerCase()}`; return liveEvals[key] && liveEvals[key].live_status === 'lost'; }).length;
-      if (playerHits > 0) playerStatus = `<span class="vb-badge vb-badge--won" style="margin-left:var(--space-2);">${playerHits} HIT</span>`;
-      else if (playerLost === bets.length && isCompleted) playerStatus = `<span class="vb-badge vb-badge--lost" style="margin-left:var(--space-2);">LOST</span>`;
-    }
-
-    html += `<div class="vb-inner-card">
-      <div class="vb-flex-between" style="margin-bottom:var(--space-2);">
-        <div class="vb-flex" style="gap:var(--space-2);">
-          <span style="font-size:12px;font-weight:700;color:var(--text-primary);">${player}</span>
-          <span style="font-size:10px;color:var(--text-tertiary);">${topBet.team || ''}</span>
-          <span style="font-size:10px;color:var(--text-tertiary);">${topBet.position || ''}</span>
-          ${playerStatus}
-        </div>
-        <span class="vb-badge" style="color:${tierCol};background:${tierCol}15;">Tier ${topBet.tier}</span>
-      </div>`;
-    for (const b of bets) {
-      const edgeCol = b.edge_pct > 20 ? 'var(--green)' : b.edge_pct > 10 ? 'var(--emerald)' : 'var(--amber)';
-      const evKey = `${(b.player||'').toLowerCase()}|${(b.market||'').toLowerCase()}`;
-      const ev = liveEvals[evKey];
-      let liveBadge = '', actualStr = '';
-      if (ev && ev.live_status !== 'no_data' && ev.live_status !== 'open') {
-        const statusCfg = { 'hit': { cls: 'vb-badge--won', label: 'HIT' }, 'lost': { cls: 'vb-badge--lost', label: 'LOST' }, 'winning': { cls: 'vb-badge--value', label: 'WINNING' }, 'losing': { cls: 'vb-badge--lost', label: 'LOSING' } }[ev.live_status] || { cls: '', label: ev.live_status.toUpperCase() };
-        liveBadge = `<span class="vb-badge ${statusCfg.cls}">${statusCfg.label}</span>`;
-        if (ev.actual !== null && ev.actual !== undefined) actualStr = `<span style="font-size:10px;color:var(--text-tertiary);margin-left:4px;">Actual: <span style="color:var(--text-primary);font-weight:700;">${ev.actual}</span>${ev.line !== null ? ` / ${ev.line}` : ''}</span>`;
-      } else if ((isLive || isCompleted) && hasLiveData) {
-        liveBadge = `<span class="vb-badge vb-badge--open">OPEN</span>`;
-        if (ev && ev.actual !== null && ev.actual !== undefined) actualStr = `<span style="font-size:10px;color:var(--text-tertiary);margin-left:4px;">Current: <span style="color:var(--text-primary);">${ev.actual}</span></span>`;
-      }
-      html += `<div class="vb-flex-between" style="padding:6px 0;border-bottom:1px solid var(--border-subtle);">
-        <div class="vb-flex" style="gap:var(--space-2);font-size:12px;">
-          <span style="color:var(--text-secondary);">${b.market || 'Anytime Goalscorer'}</span>
-          ${liveBadge}${actualStr}
-        </div>
-        <div class="vb-flex" style="gap:var(--space-3);font-size:12px;">
-          <span style="color:var(--text-tertiary);">Model: <span class="vb-mono" style="color:var(--text-primary);">${(b.model_prob * 100).toFixed(0)}%</span></span>
-          <span style="color:var(--text-tertiary);">Implied: <span class="vb-mono" style="color:var(--text-tertiary);">${(b.implied_prob * 100).toFixed(0)}%</span></span>
-          <span class="vb-mono" style="font-weight:700;color:var(--text-primary);">${b.best_odds.toFixed(2)}</span>
-          <span class="vb-mono" style="color:${edgeCol};font-weight:700;">+${b.edge_pct.toFixed(1)}%</span>
-          <span style="font-size:10px;color:var(--text-tertiary);">${b.best_bookmaker || ''}</span>
-          ${b.kelly_fraction > 0.03 ? `<span style="font-size:10px;color:var(--emerald);">K:${(b.kelly_fraction*100).toFixed(1)}%</span>` : ''}
-        </div>
-      </div>`;
-    }
-    html += `</div>`;
-  }
-  html += `</div>`;
   return html;
 }
 
@@ -1974,12 +1816,9 @@ async function loadBetting() {
 
     allMatches = data.matches || {};
     bestBets = data.best_bets || [];
-    playerPropVBets = data.player_prop_value_bets || [];
     rejectedBets = data.rejected_bets || [];
     window._rejectedBets = data.rejected_bets || [];
 
-    fetch('/api/props/performance').then(r => r.json()).then(d => { propPerformance = d.performance || null; }).catch(() => {});
-    fetch('/api/props/kelly-pnl').then(r => r.json()).then(d => { if (!d.error) kellyPnl = d; }).catch(() => {});
     loadMarketRecord();
     riskState = data.risk_state || {};
     marketRules = data.market_rules || {};
@@ -2228,30 +2067,8 @@ async function pollMatchClock() {
 
     updateMatchClocks();
     renderLiveBanner();
-    pollLiveProps();
   } catch(e) {
     console.warn('Match clock poll failed:', e);
-  }
-}
-
-async function pollLiveProps() {
-  const liveMatches = Object.entries(clockData).filter(([mk, info]) =>
-    info.status === 'live' || info.status === 'half_time' || info.status === 'completed'
-  );
-  if (!liveMatches.length) return;
-  for (const [mk, info] of liveMatches) {
-    const slug = mk.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-    try {
-      const res = await fetch(`/api/live/props/${slug}`);
-      const data = await res.json();
-      if (data.found && data.props && data.props.length > 0) {
-        livePropCache[mk] = data;
-        if (activeTab[mk] === 'props') {
-          const detail = document.getElementById('detail-' + esc(mk));
-          if (detail) detail.innerHTML = renderMatchDetail(mk);
-        }
-      }
-    } catch(e) {}
   }
 }
 

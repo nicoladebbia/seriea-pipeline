@@ -470,6 +470,76 @@ def test_no_parlay_generator_scans_the_slate(tmp_path, monkeypatch, ledger_in_tm
     assert not hasattr(lbc, "PARLAY_REPORT_PATH") and not hasattr(lbc, "_load_parlay_map")
 
 
+def test_no_second_scanner_prices_player_props(tmp_path, monkeypatch, ledger_in_tmp):
+    """Beside the pick engine stood a second scanner of player props
+    (`player_prop_odds.py`: its own fetch of the same prices in two regions,
+    eight credits a match) with rules of its own: a name matcher that ended on
+    "same surname", an edge against the raw best price, tiers A / B / C typed
+    from the edge size, a multiplier on the model's number from twenty settled
+    rows, and a Kelly fraction; and a tracker (`prop_tracker.py`) with a ledger
+    of its "value bets", shown on /betting as a Props tab with a hypothetical
+    Kelly P&L. Its own ledger, 88 settled: the model said 35.6%, the price
+    30.8%, they hit 18.2%; one unit each, ROI -54.8% (z -4.8). A player prop is
+    a row of the pick engine, on paper until its market clears the promotion
+    bar. Deleted the same day, for the same reason: `pnl_history.json`, a row
+    of the journal's totals appended at every settling run and read by the chat
+    under two keys the rows never had, and the dashboard's reader of
+    `data/betting/alerts.json`, a file nothing writes."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    for gone in ("scripts/betting/player_prop_odds.py", "scripts/betting/prop_tracker.py", "scripts/utils/ledger.py"):
+        assert not (root / gone).exists(), gone
+
+    named = re.compile(
+        r"player_prop_odds|prop_tracker|player_prop_value_bets|prop_ledger|prop_performance|player_props_T60"
+        r"|pnl_history|[\"']alerts\.json[\"']|bookmaker_goalscorer_odds"
+    )
+    offenders = []
+    for folder in ("scripts", "web", "features", "ml", "config", "scraper"):
+        for path in (root / folder).rglob("*.py"):
+            code = "\n".join(line.split("#", 1)[0] for line in path.read_text().splitlines())
+            # prose may say what stood here; code may not open it
+            code = re.sub(r'"""(?:.|\n)*?"""', "", code)
+            if named.search(code):
+                offenders.append(str(path.relative_to(root)))
+    assert offenders == []
+    page = (root / "web" / "templates" / "betting.html").read_text()
+    for drawn in ("renderTabProps", "/api/props", "live/props", "playerPropVBets", "kellyPnl"):
+        assert drawn not in page, drawn
+
+    # the betting page's payload and the routes: nothing, whatever is still on disk
+    import web.app as W
+
+    upcoming, betting = tmp_path / "upcoming", tmp_path / "betting"
+    upcoming.mkdir()
+    betting.mkdir()
+    (upcoming / "player_prop_value_bets.json").write_text(json.dumps({"bets": [
+        {"match": "Inter vs Torino", "player": "Lautaro Martinez", "market": "Anytime Goalscorer", "model_prob": 0.52,
+         "best_odds": 2.4, "edge_pct": 24.8, "kelly_fraction": 0.1, "tier": "C"}]}))
+    (betting / "prop_performance.json").write_text(json.dumps({"total_bets": 88, "roi_pct": -54.8}))
+    (upcoming / "unified_bet_slip.json").write_text(json.dumps(
+        {"generated_at": "2026-12-12T18:00:00+00:00", "selected_bets": [_slip_bet("Inter vs Torino", 1.9, 0.6, 7.5)]}))
+    monkeypatch.setattr(W, "UPCOMING_DIR", upcoming)
+    monkeypatch.setattr(W, "BETTING_DIR", betting)
+    with W.app.test_client() as client:
+        payload = client.get("/api/betting").get_json()
+        assert "player_prop_value_bets" not in payload and "kelly_fraction" not in json.dumps(payload)
+        assert {"bets", "matches", "market_rules"} <= set(payload)
+        for url in ("/api/props/performance", "/api/props/kelly-pnl", "/api/live/props/inter-torino"):
+            assert client.get(url).status_code == 404, url
+        (betting / "alerts.json").write_text(json.dumps([{"type": "value", "bet": {"match": "Inter vs Torino"}}]))
+        dashboard = client.get("/api/dashboard").get_json()
+        assert "alerts" not in dashboard and "matches" in dashboard
+
+    # the match clock buys player prices once, for the pick engine (the odds stages' pick markets)
+    from scripts.pipeline import scheduler
+
+    assert {stage.get("kind") for stage in scheduler.MATCH_CLOCK_STAGES} <= {None, "odds"}
+    assert not hasattr(scheduler, "_dispatch_player_props_stage")
+
+
 def test_the_advisor_combines_only_bets_of_the_engines_own_slip(tmp_path, monkeypatch, ledger_in_tmp):
     """What stays: a person asks the chat to combine bets, and the tool does the
     arithmetic on the slip's selected bets. With nothing selected it has nothing

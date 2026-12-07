@@ -482,7 +482,6 @@ def _save_pre_kickoff_state(state: Dict):
 # (except lineup_fetch which retries if lineups weren't confirmed)
 #
 # kind="odds"          → dispatched via _dispatch_odds_stage (odds_fetcher.fetch_tagged_snapshot)
-# kind="player_props"  → dispatched via _dispatch_player_props_stage (requires confirmed lineups)
 # kind missing         → existing in-code dispatch (lineup_fetch / prediction_update / settlement_check)
 LINEUP_ALERT_MIN = 25   # sheets drop ~T-60..T-50; only a match still without one at
                         # T-25 (after two retries) is worth a Telegram line
@@ -508,11 +507,6 @@ MATCH_CLOCK_STAGES = [
     {"name": "odds_T5m",  "minutes_before":        5, "window": (0, 15),
      "description": "Closing-line bulk (CRITICAL — bypasses soft quota cap)",
      "kind": "odds", "include_extra_markets": False, "critical": True, "priority": 1},
-
-    # --- Player props: only after confirmed_lineups.json has the match ---
-    {"name": "player_props_T60", "minutes_before": 60, "window": (40, 70),
-     "description": "Player-prop odds snapshot (lineup-gated)",
-     "kind": "player_props", "critical": False, "retry_if_empty": True, "priority": 3},
 
     # --- Existing match-day stages (unchanged) ---
     {
@@ -569,8 +563,8 @@ def active_match_clock_stages() -> List[Dict]:
 
     full: every stage in MATCH_CLOCK_STAGES.
     lean: a stage that spends credits survives only when it is critical. That is
-    a rule, not a list of names: the opening / T-24h / T-6h / T-3h snapshots and
-    the player-prop stage drop out, the closing capture stays, and a spending
+    a rule, not a list of names: the opening / T-24h / T-6h / T-3h snapshots
+    drop out, the closing capture stays, and a spending
     stage added later is off on lean until someone marks it critical. The stages
     that spend nothing (lineups, the T-30 run, settlement, fill checks) always
     run; the T-30 run buys its own prices through odds_fetcher.fetch_commit_odds.
@@ -578,7 +572,7 @@ def active_match_clock_stages() -> List[Dict]:
     if not _lean_profile():
         return list(MATCH_CLOCK_STAGES)
     return [s for s in MATCH_CLOCK_STAGES
-            if s.get("kind") not in ("odds", "player_props") or s.get("critical")]
+            if s.get("kind") != "odds" or s.get("critical")]
 
 
 def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
@@ -675,72 +669,6 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
             fetch_pick_markets(hours_ahead=stage["minutes_before"] / 60 + 1.0)
         except Exception as e:
             log.warning("odds stage %s: pick markets fetch failed — %s", stage["name"], e)
-    return ok_all
-
-
-def _dispatch_player_props_stage(stage: Dict, matches: List[Dict]) -> bool:
-    """Fire player-prop odds fetch, but only for matches whose lineups have posted."""
-    if not matches:
-        return True
-    try:
-        lineups_path = DATA_DIR / "upcoming" / "confirmed_lineups.json"
-        confirmed = set()
-        if lineups_path.exists():
-            with open(lineups_path) as f:
-                lineups_data = json.load(f)
-            for mk, mdata in lineups_data.get("matches", {}).items():
-                home_xi = mdata.get("home_lineup", [])
-                away_xi = mdata.get("away_lineup", [])
-                if (isinstance(home_xi, list) and isinstance(away_xi, list)
-                        and len(home_xi) >= 7 and len(away_xi) >= 7):
-                    confirmed.add(mk)
-    except Exception as e:
-        log.warning("player_props stage: lineup read failed — %s", e)
-        confirmed = set()
-
-    gated = [m for m in matches if m["match"] in confirmed]
-    skipped = [m["match"] for m in matches if m["match"] not in confirmed]
-    if skipped:
-        log.info("player_props stage: deferring %d match(es) — lineups not confirmed: %s",
-                 len(skipped), ", ".join(skipped))
-    if not gated:
-        return False  # returning False keeps retry_if_empty alive
-
-    # Budget pacing: drop player-props if monthly spend is ahead of schedule.
-    try:
-        from scripts.data.odds_fetcher import check_budget_pacing
-        priority = int(stage.get("priority", 3))
-        ok_pacing, pacing_msg = check_budget_pacing(priority=priority, critical=False)
-        if not ok_pacing:
-            log.info("player_props stage SKIPPED by budget controller: %s", pacing_msg)
-            return True
-    except Exception as e:
-        log.debug("player_props stage: pacing check unavailable — %s", e)
-
-    try:
-        from scripts.betting.player_prop_odds import fetch_player_prop_odds
-    except Exception as e:
-        log.warning("player_props stage: module unavailable — %s", e)
-        return False
-
-    by_league: Dict[str, List[Dict]] = {}
-    for m in gated:
-        by_league.setdefault(m.get("league") or "serie_a", []).append(m)
-
-    ok_all = True
-    for league, mlist in by_league.items():
-        try:
-            fetch_player_prop_odds(league=league, use_cache=False)
-            log.info("player_props[%s]: fetched for %d match(es)", league, len(mlist))
-        except TypeError:
-            try:
-                fetch_player_prop_odds()
-            except Exception as e:
-                log.warning("player_props[%s]: legacy fallback failed — %s", league, e)
-                ok_all = False
-        except Exception as e:
-            log.warning("player_props[%s]: fetch failed — %s", league, e)
-            ok_all = False
     return ok_all
 
 
@@ -1018,9 +946,9 @@ def _horizon_matches(kickoffs: list[dict], now: datetime) -> list[dict]:
 
 
 def _dispatch_spending_stages(actions_needed: dict[str, list[dict]], processed: dict, state: dict) -> None:
-    """Dispatch the kind=odds and kind=player_props stages that are due — every
-    stage of the match clock that can spend Odds API credits, except the T-30
-    run (a child process that buys its prices itself)."""
+    """Dispatch the kind=odds stages that are due — every stage of the match
+    clock that can spend Odds API credits, except the T-30 run (a child process
+    that buys its prices itself)."""
     for stage in MATCH_CLOCK_STAGES:
         kind = stage.get("kind")
         matches = actions_needed.get(str(stage["name"]), [])
@@ -1028,8 +956,6 @@ def _dispatch_spending_stages(actions_needed: dict[str, list[dict]], processed: 
             continue
         if kind == "odds":
             ok = _dispatch_odds_stage(stage, matches)
-        elif kind == "player_props":
-            ok = _dispatch_player_props_stage(stage, matches)
         else:
             continue  # in-code stages handle themselves
         if not ok and stage.get("retry_if_empty"):
@@ -1290,15 +1216,6 @@ def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
                 log.info("Settlement check completed for: %s", matches_str)
         except Exception as e:
             log.warning("Settlement check failed: %s", e)
-        # Player prop outcomes settle on the same clock (forward sample for the
-        # Player_Props betting gate — predictions are useless evidence unsettled)
-        try:
-            from scripts.betting.prop_tracker import settle_props
-            prop_result = settle_props()
-            if prop_result.get("total_settled", 0):
-                log.info("Prop settlement: %s props settled", prop_result["total_settled"])
-        except Exception as e:
-            log.warning("Prop settlement failed (non-fatal): %s", e)
 
     # Stage 4: T-10 unconfirmed-fill nudge (two-tier ledger).
     # Only ticketed bets count -- the T-30 marker maps ticket numbers to

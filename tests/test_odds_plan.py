@@ -644,7 +644,7 @@ LEAN_STAGES = [
     "fill_nudge_T10",
     "fill_verify_close",
 ]
-SPENDING_OFF_ON_LEAN = ["odds_T72h", "odds_T24h", "odds_T6h", "odds_T3h", "player_props_T60"]
+SPENDING_OFF_ON_LEAN = ["odds_T72h", "odds_T24h", "odds_T6h", "odds_T3h"]
 
 
 def _stages_fired_over_a_week(kickoff: datetime) -> set[str]:
@@ -1427,13 +1427,9 @@ def test_a_failed_morning_call_releases_the_day(world):
 
 def test_every_disabled_job_exits_without_a_request(world, monkeypatch, caplog):
     """Zero credits AND zero requests — the free listings included."""
-    import scripts.betting.player_prop_odds as props
-
     kickoff = datetime(2027, 1, 9, 14, 0, tzinfo=UTC)
     _one_slot(world, kickoff)
     world.clock.now = kickoff - timedelta(hours=3)
-    monkeypatch.setattr(props, "requests", world.api)
-    monkeypatch.setattr(props, "get_odds_api_key", lambda: "test-key")
 
     jobs = {
         "T-72h / T-24h / T-6h / T-3h snapshot": lambda: of.fetch_tagged_snapshot(
@@ -1443,7 +1439,6 @@ def test_every_disabled_job_exits_without_a_request(world, monkeypatch, caplog):
         "extras sweep": lambda: of.fetch_extra_markets_per_event(use_cache=False),
         "pick markets": lambda: of.fetch_pick_markets(hours_ahead=6.5),
         "scorer props": of.fetch_anytime_scorer_odds,
-        "player props": lambda: props.fetch_player_prop_odds(use_cache=False),
         "hourly line movement": sched.run_line_movement,
     }
     for name, job in jobs.items():
@@ -1860,8 +1855,6 @@ def _run_calendar(world, start: datetime, end: datetime, *, tick_minute: int = 7
     child process). Every job that is off on lean is still invoked on its own
     schedule, so a request from any of them shows up under its name.
     """
-    import scripts.betting.player_prop_odds as props
-
     api = world.api
     processed: dict = {}
     state: dict = {"processed": processed}
@@ -1872,7 +1865,6 @@ def _run_calendar(world, start: datetime, end: datetime, *, tick_minute: int = 7
         of.fetch_and_save_odds(use_cache=True)
         api.context = "sweeps"
         of.fetch_extra_markets_per_event(use_cache=True)
-        props.fetch_player_prop_odds()
         of.fetch_anytime_scorer_odds()
         of.fetch_snapshot()
 

@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""AUTO-SETTLE ORCHESTRATOR — Fetch results, settle bets, track P&L, alert on drift.
+"""AUTO-SETTLE ORCHESTRATOR — Fetch results, settle bets, alert on drift.
 
-Single entry point for daily post-match processing. Designed for cron or manual use.
+The settlement job's entry point (scheduler.run_settle, every five minutes).
 
 What it does:
-  1. Fetches completed match scores via Odds API
-  2. Auto-settles pending bets in the journal
-  3. Appends settlement snapshot to P&L time-series (pnl_history.json)
-  4. Computes rolling performance metrics (ROI, win rate, CLV)
-  5. Compares rolling ROI against backtest baselines
-  6. Generates a daily report with alert flags
+  1. Fetches the results of journaled matches that are due (ESPN)
+  2. Settles the pending bets in the journal and brings bankroll.json after it
+  3. Computes rolling performance metrics since go-live (ROI, win rate, CLV)
+  4. Checks them for drift and writes drift_alerts.json (the health check reads it)
+  5. Prints a report
+
+It keeps no record of its own. Until 2026-12-06 every settling run appended a
+row to pnl_history.json (the journal's totals as they stood): a second count
+of the bets, read by the chat's bankroll tool under two keys the rows never
+had. A day's P&L is the ledger's (`get_metrics()["periods"]`).
 
 Usage:
     python -m scripts.betting.auto_settle              # Fetch & settle & report
@@ -20,7 +24,6 @@ Usage:
 API cost: none. Results come from ESPN (results_fetcher), not the Odds API.
 """
 
-import json
 import logging
 import math
 import sys
@@ -39,7 +42,6 @@ log = logging.getLogger(__name__)
 
 # ─── Paths ───
 BETTING_DIR = DATA_DIR / "betting"
-PNL_HISTORY_FILE = BETTING_DIR / "pnl_history.json"
 DRIFT_ALERTS_FILE = BETTING_DIR / "drift_alerts.json"
 
 # ─── Drift check ───
@@ -56,64 +58,6 @@ DRIFT_ALERTS_FILE = BETTING_DIR / "drift_alerts.json"
 MIN_BETS_FOR_ALERT = 20      # below this the record says nothing either way
 ROLLING_WINDOW = 50          # the last N settled bets since go-live
 DRIFT_Z_CRITICAL = -2.0      # ROI below break-even and this far outside noise
-
-
-# =============================================================================
-# P&L HISTORY
-# =============================================================================
-
-def _load_pnl_history() -> List[Dict]:
-    """Load P&L time-series."""
-    if PNL_HISTORY_FILE.exists():
-        try:
-            with open(PNL_HISTORY_FILE) as f:
-                return json.load(f)
-        except Exception as e:
-            log.warning("Failed to load P&L history: %s", e)
-    return []
-
-
-def _save_pnl_history(history: List[Dict]):
-    """Save P&L time-series."""
-    from config.settings import atomic_write_json
-    atomic_write_json(PNL_HISTORY_FILE, history)
-
-
-def append_pnl_snapshot(settlement_summary: Dict, stats: Dict) -> Dict:
-    """Append a snapshot to the P&L time-series after settlement.
-
-    Each snapshot records the state of the betting system at a point in time,
-    enabling cumulative P&L charts and performance tracking.
-    """
-    history = _load_pnl_history()
-
-    snapshot = {
-        "timestamp": now_utc().isoformat(),
-        "date": now_local().strftime("%Y-%m-%d"),
-        # Settlement details
-        "settled_this_run": settlement_summary.get("settled", 0),
-        "won_this_run": settlement_summary.get("won", 0),
-        "lost_this_run": settlement_summary.get("lost", 0),
-        "push_this_run": settlement_summary.get("push", 0),
-        "profit_this_run": settlement_summary.get("profit", 0.0),
-        # Cumulative state
-        "total_bets": stats.get("total_bets", 0),
-        "total_settled": stats.get("settled", 0),
-        "total_pending": stats.get("pending", 0),
-        "total_won": stats.get("won", 0),
-        "total_lost": stats.get("lost", 0),
-        "total_pushes": stats.get("pushes", 0),
-        "total_staked": stats.get("total_staked", 0.0),
-        "cumulative_profit": stats.get("total_profit", 0.0),
-        "roi_pct": stats.get("roi_pct", 0.0),
-        "clv_avg_pct": stats.get("clv_avg_pct", 0.0),
-        # Balance
-        "balance": settlement_summary.get("new_balance", 0.0),
-    }
-
-    history.append(snapshot)
-    _save_pnl_history(history)
-    return snapshot
 
 
 # =============================================================================
@@ -341,7 +285,6 @@ def print_daily_report(
     settlement_summary: Dict | None,
     rolling: Dict,
     alerts: List[Dict],
-    pnl_snapshot: Dict | None = None,
 ):
     """Print a concise daily report to stdout."""
     print()
@@ -411,17 +354,6 @@ def print_daily_report(
             if a["metric"] != "sample_size":
                 print(f"    [OK] {a['message']}")
 
-    # P&L trend (from history)
-    pnl_history = _load_pnl_history()
-    if len(pnl_history) >= 3:
-        recent_3 = pnl_history[-3:]
-        profits = [s.get("profit_this_run", 0) for s in recent_3]
-        dates = [s.get("date", "?") for s in recent_3]
-        print(f"\n  RECENT RUNS:")
-        for d, p in zip(dates, profits):
-            emoji = "+" if p >= 0 else ""
-            print(f"    {d}: {emoji}${p:.2f}")
-
     print()
     print("=" * 60)
 
@@ -446,7 +378,6 @@ def run(
         Dict with settlement_summary, rolling_metrics, drift_alerts
     """
     settlement_summary = None
-    pnl_snapshot = None
 
     # ── Step 1: Settle ──
     if not report_only:
@@ -531,25 +462,14 @@ def run(
             log.error("Settlement failed: %s", e)
             settlement_summary = {"settled": 0, "error": str(e)}
 
-    # ── Step 2: Track P&L ──
-    try:
-        from scripts.betting.bet_journal import get_journal_stats
-        stats = get_journal_stats()
-
-        if settlement_summary and settlement_summary.get("settled", 0) > 0 and not dry_run:
-            pnl_snapshot = append_pnl_snapshot(settlement_summary, stats)
-            log.info("P&L snapshot saved (cumulative: $%.2f, ROI: %.1f%%)",
-                     stats.get("total_profit", 0), stats.get("roi_pct", 0))
-            # Update bankroll.json from journal (derived, not source of truth)
-            try:
-                from scripts.betting.bankroll_loader import compute_current_bankroll, update_bankroll_json
-                balance_info = compute_current_bankroll()
-                update_bankroll_json(balance_info)
-            except Exception as e:
-                log.warning("Failed to update bankroll.json: %s", e)
-    except Exception as e:
-        log.warning("P&L tracking failed: %s", e)
-        stats = {}
+    # ── Step 2: bankroll.json follows the journal (derived, not a source) ──
+    if settlement_summary and settlement_summary.get("settled", 0) > 0 and not dry_run:
+        try:
+            from scripts.betting.bankroll_loader import compute_current_bankroll, update_bankroll_json
+            balance_info = compute_current_bankroll()
+            update_bankroll_json(balance_info)
+        except Exception as e:
+            log.warning("Failed to update bankroll.json: %s", e)
 
     # (No "Step 2b". Until 2026-12-05 a parlay tracker settled the generator's
     # listed picks here, in a file of its own: 836 of its 873 rows were
@@ -571,13 +491,12 @@ def run(
     _save_drift_alerts(alerts)
 
     # ── Step 5: Report ──
-    print_daily_report(settlement_summary, rolling, alerts, pnl_snapshot)
+    print_daily_report(settlement_summary, rolling, alerts)
 
     return {
         "settlement": settlement_summary,
         "rolling": rolling,
         "alerts": alerts,
-        "pnl_snapshot": pnl_snapshot,
     }
 
 

@@ -211,11 +211,7 @@ DESCRIPTIONS: dict[str, str] = {
     "external/injuries/.last_attempt.json": "When the day's injury list was last asked for (a list that cannot be taken is asked again after `SCRAPE_RETRY_HOURS`).",
     "external/transfermarkt/squad_snapshot_{season}.json": "The squads as last seen, the basis `transfer_change_detector` diffs a new listing against.",
     # --- betting: derived or operational
-    "betting/alerts.json": "The ledger's open alerts.",
     "betting/drift_alerts.json": "Calibration-drift alerts `auto_settle` writes and the health check reads.",
-    "betting/pnl_history.json": "One row per settlement day (balance, P&L).",
-    "betting/prop_ledger.json": "The player-prop tracker's record (paper), last written in September.",
-    "betting/prop_performance.json": "The player-prop tracker's summary.",
     "betting/clv_analysis_report.json": "Output of the hand-run `scripts/analysis/clv_analysis.py`.",
     # --- models: the rest
     "models/deployment_state.json": "Which leagues may bet (`_league_betting_enabled`); Serie A is always on.",

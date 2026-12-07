@@ -31,7 +31,6 @@ advisor_bp = Blueprint("advisor", __name__)
 # Paths
 # ---------------------------------------------------------------------------
 from config.settings import (
-    BETTING_DIR,
     DATA_DIR,
     LIVE_DIR,
     PARLAY_KELLY_FRACTION,
@@ -1208,19 +1207,15 @@ def _tool_get_bankroll_status(args: dict) -> str:
         "alerts": m["alerts"],
     }
 
-    # P&L history (recent daily snapshots) — a display log, not a metric source
-    pnl = load_json_safe(BETTING_DIR / "pnl_history.json", default=[])
-    if isinstance(pnl, list) and pnl:
-        result["pnl_history"] = [
-            {
-                "date": p.get("date"),
-                "settled": p.get("settled_this_run"),
-                "profit": p.get("profit_this_run"),
-                "total_bets": p.get("total_bets"),
-                "bankroll": p.get("bankroll_after", p.get("current_bankroll")),
-            }
-            for p in pnl[-10:]  # last 10 snapshots
-        ]
+    # The last week by match day, from the same ledger payload (days with a
+    # settled bet only). Until 2026-12-06 this was the last ten rows of
+    # pnl_history.json, a snapshot file the settlement job appended to: a
+    # second count, with a "bankroll" read under two keys the rows never had.
+    result["last_7_days"] = [
+        {"date": day["date"], "settled": day["n"], "won": day["won"], "lost": day["lost"], "profit": day["pnl"]}
+        for day in m["periods"]["last_7_days"]["per_day"]
+        if day["n"]
+    ]
 
     # CLV — per-bet clv_pct from the payload (the one CLV definition)
     if m["clv"]["n"]:
@@ -1520,13 +1515,6 @@ def _tool_get_match_scorers(args: dict) -> str:
         result[f"{side}_scorers"] = rows[:8]
         scorers.extend(rows[:8])
     result["top_scorer_overall"] = max(scorers, key=lambda r: r["goal_prob"])["name"] if scorers else None
-
-    # A bookmaker's anytime-scorer prices, when a keyed fetch wrote them
-    prop_odds = load_json_safe(UPCOMING_DIR / "player_prop_odds.json")
-    for match_key, odds_data in prop_odds.get("matches", {}).items():
-        if h in match_key and a in match_key:
-            result["bookmaker_goalscorer_odds"] = odds_data.get("anytime_goalscorer", odds_data.get("odds", {}))
-            break
 
     return json.dumps(result, default=str)
 
@@ -2668,7 +2656,7 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_match_scorers",
-        "description": "Get ranked goalscorer candidates for a match, from the measured player engine. Returns, per side, the men expected to play (line-up basis: confirmed, predicted or recent) with: the probability to score, to assist, to take 2+ shots and to have a shot on target, each with its measured tier (A/B/C), the fair odds of a goal, start probability, projected minutes and this season's totals in the match record (matches, minutes, goals, assists, xG, shots, goals and shots in the last 3). Bookmaker goalscorer odds when a price was fetched. Use when asked 'who will score', 'goalscorer picks', 'who to watch', or player prop bets for a specific match.",
+        "description": "Get ranked goalscorer candidates for a match, from the measured player engine. Returns, per side, the men expected to play (line-up basis: confirmed, predicted or recent) with: the probability to score, to assist, to take 2+ shots and to have a shot on target, each with its measured tier (A/B/C), the fair odds of a goal, start probability, projected minutes and this season's totals in the match record (matches, minutes, goals, assists, xG, shots, goals and shots in the last 3). Use when asked 'who will score', 'goalscorer picks', 'who to watch', or player prop bets for a specific match.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -2696,7 +2684,7 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "settle_bets",
-        "description": "Trigger bet settlement: fetches latest match results from the Odds API, settles all completed bets, updates bankroll, and settles player props and fair odds. Use when user says 'settle my bets', 'update results', 'check if my bets won', or 'refresh results'.",
+        "description": "Trigger bet settlement: fetches the latest results, settles the completed bets on the journal and brings the table up to date. Use when user says 'settle my bets', 'update results', 'check if my bets won', or 'refresh results'.",
         "input_schema": {
             "type": "object",
             "properties": {},
@@ -2979,7 +2967,7 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
 - Present a table: Player | Team | Goal Prob (tier) | Fair Odds | Season Goals | Season xG | Last 3 Goals
 - Give a clear pick: "Best anytime goalscorer bet: [Player] at [fair odds]. If bookmakers offer above [X], it's value."
 - You may say a man has scored in his last matches; the engine's number already reads them, so do not move it for a streak.
-- Compare fair odds with the bookmaker's when available, under the rules of the next section (the bookmaker is usually the more accurate of the two).
+- The tool carries no bookmaker price for a player. When the user quotes one, compare it with the fair odds under the rules of the next section (the bookmaker is usually the more accurate of the two).
 - If a top scorer has low minutes recently, flag it (the record does not say why: rotation, an injury and a ban look the same).
 - Don't just list — rank and opine. "Lautaro is the obvious pick but overpriced. Better value on [secondary striker]."
 

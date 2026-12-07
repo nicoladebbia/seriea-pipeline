@@ -42,7 +42,7 @@ def test_prediction_update_fires_at_t30_and_only_once():
     fired, processed = _due([_match(30)])
     assert "Inter vs Milan" in fired["prediction_update"]
     assert "Inter vs Milan" in fired["lineup_fetch"]          # 5..58 window, retried each cycle
-    assert "odds_T5m" not in fired and "player_props_T60" not in fired
+    assert "odds_T5m" not in fired
     marker = processed["Inter vs Milan"]["stages"]["prediction_update"]
     assert marker["minutes_until_kickoff"] == 30 and marker["triggered_at"] == NOW.isoformat()
     # the mutation the markers exist to survive: the same tick evaluated again
