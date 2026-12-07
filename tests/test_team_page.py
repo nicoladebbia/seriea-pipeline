@@ -140,20 +140,25 @@ def test_the_predicted_eleven_comes_with_what_its_start_probability_is_worth(clu
             "club_matches": 2544}
     lineup = {"team": "Inter", "formation": {"predicted": "3-5-2", "confidence": 0.8, "based_on_matches": 10},
               "predicted_xi": [{"name": "Marcus Thuram", "position_label": "RS", "start_pct": 85.5}]}
+    press_gate = {"ships": True, "out_rule": True, "club_matches": 236, "eleven_right": 8.9,
+                  "record_model_eleven_right": 8.6}
     (tmp_path / "upcoming" / "lineup_predictions.json").write_text(
-        json.dumps({"gate": {"1": gate, "2": {"passed": False}}, "teams": {"Inter": lineup}})
+        json.dumps({"gate": {"1": gate, "2": {"passed": False}}, "press_gate": press_gate,
+                    "teams": {"Inter": lineup}})
     )
     W._json_cache.clear()
     with W.app.test_client() as client:
         said = client.get("/api/team/Inter").get_json()["lineup_prediction"]
         assert said["measured"] == gate and said["predicted_xi"] == lineup["predicted_xi"]
+        assert said["press_measured"] == press_gate  # what reading the press is worth, from the same file
         assert "lineup_prediction" not in client.get("/api/team/Atalanta").get_json()
 
     # a file written before the gate was: the eleven is shown, nothing is claimed for its numbers
     (tmp_path / "upcoming" / "lineup_predictions.json").write_text(json.dumps({"teams": {"Inter": lineup}}))
     W._json_cache.clear()  # the page reads a file at most once a minute
     with W.app.test_client() as client:
-        assert client.get("/api/team/Inter").get_json()["lineup_prediction"]["measured"] is None
+        said = client.get("/api/team/Inter").get_json()["lineup_prediction"]
+        assert said["measured"] is None and said["press_measured"] is None
 
 
 

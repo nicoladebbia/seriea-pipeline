@@ -250,19 +250,50 @@ function pitchHtml(d) {
     <div class="c-meta">${shape}</div>
     <div class="c-rows">${groups.map(g => `<div class="c-row">${g.map(token).join('')}</div>`).join('')}</div></div>`;
 }
+// Why an eleven may still change: a match outside the league comes first (its
+// sheet is read the moment it is played), or the fixture is two rounds out.
+function whyProvisional(lp) {
+  if (!lp.provisional) return '';
+  const ties = (lp.ties_before || []).filter(t => t.date);
+  if (!ties.length) return ' This fixture is two rounds out, so the eleven is provisional.';
+  const said = ties.map(t => `${N.esc(t.competition || 'a match outside the league')} on ${N.esc(N.time.day(Date.parse(t.date)))}`).join(' and ');
+  return ` The club plays ${said} first, so the eleven is provisional until ${ties.length > 1 ? 'those are' : 'that is'} played.`;
+}
+// The newspaper's probable eleven beside ours. The names are the paper's text:
+// escaped, never markup. Whether the model reads the page is the file's word.
+function pressHtml(lp) {
+  const pr = lp.press;
+  if (!pr || !N.has(pr.same) || !pr.of) return '';
+  const theirs = pr.theirs_not_ours || [];
+  const diff = theirs.length ? ` It has ${theirs.map(n => `<b>${N.esc(n)}</b>`).join(', ')} where we do not.` : '';
+  const pm = pr.measured;
+  const role = pr.in_the_model
+    ? (pm && N.has(pm.eleven_right) && N.has(pm.record_model_eleven_right)
+      ? `The model reads this page. Measured on ${N.esc(pm.club_matches ?? '')} club matches it got ${pm.eleven_right.toFixed(1)} of the eleven right with it, against ${pm.record_model_eleven_right.toFixed(1)} without.`
+      : 'The model reads this page: the backtest says it gets more of the eleven right with it.')
+    : pr.out_rule
+      ? `A man the page lists as out is left out; its eleven is shown beside ours and moves nothing else${pr.too_early ? ' this far from the kickoff: the model reads the page closer to the match' : ''}.`
+      : pr.too_early
+        ? 'Shown beside ours. Read this far from the kickoff it moves nothing: the model reads the page closer to the match, where the backtest has it ahead.'
+        : 'Shown beside ours. It moves nothing until the backtest says the page helps.';
+  return `<div class="c-card"><h3>The press</h3>
+    <p><b class="num">${N.esc(pr.same)} of ${N.esc(pr.of)}</b> the same as ${N.esc(pr.source || 'the press')}'s probable eleven${pr.formation ? ` (${N.esc(pr.formation)})` : ''}.${diff}</p>
+    <p class="c-note">${role}${pr.captured_at ? ` Read <span data-age="${N.esc(pr.captured_at)}">${N.esc(N.time.age(Date.parse(pr.captured_at)))}</span> ago.` : ''}</p></div>`;
+}
 function sideHtml(d) {
   const lp = d.lineup;
   if (!lp) return '';
   const m = lp.measured || {};
   const gate = lp.gate_passed
-    ? `<p>The start % is the line-up model's. Measured on ${N.esc(m.club_matches ?? '')} club matches it got ${N.has(m.eleven_right) ? m.eleven_right.toFixed(1) : ''} of the eleven right, against ${N.has(m.last_eleven_right) ? m.last_eleven_right.toFixed(1) : ''} for "the last eleven again".${lp.provisional ? ' This fixture is two rounds out, so the eleven is provisional.' : ''}</p>`
-    : '<p>The line-up model has not passed its gate, so no start % is shown: each man sits where he most often played.</p>';
+    ? `<p>The start % is the line-up model's. Measured on ${N.esc(m.club_matches ?? '')} club matches it got ${N.has(m.eleven_right) ? m.eleven_right.toFixed(1) : ''} of the eleven right, against ${N.has(m.last_eleven_right) ? m.last_eleven_right.toFixed(1) : ''} for "the last eleven again".${whyProvisional(lp)}</p>`
+    : `<p>The line-up model has not passed its gate, so no start % is shown: each man sits where he most often played.${whyProvisional(lp)}</p>`;
   const out = (lp.unavailable || []).map(u => `<div class="c-li"><b>${N.esc(u.name)}</b><span>${N.esc(u.description || u.reason || '')}${u.expected_return ? `, back ${N.esc(N.time.day(Date.parse(u.expected_return)).replace(/^\w+ /, ''))}` : ''}</span></div>`).join('');
   const risk = (lp.suspension_risk || []).map(s => `<div class="c-li"><b>${N.esc(s.name)}</b><span>${N.esc(s.yellows ?? '')} yellows, one from a ban</span></div>`).join('');
   const bench = (lp.bench || []).map(p => `<a href="${playerHref(p.name)}">${N.esc(p.name)}${N.has(p.start_pct) ? ` <span class="num muted">${Math.round(p.start_pct)}%</span>` : ''}</a>`).join('');
   const src = (lp.unavailable || [])[0] && lp.unavailable[0].source;
   return `<div class="c-side">
     <div class="c-card"><h3>How the eleven is picked</h3>${gate}</div>
+    ${pressHtml(lp)}
     <div class="c-card"><h3>Out</h3>${out || '<p>Nobody on the injury list.</p>'}${src ? `<p class="c-note">Injury list: ${N.esc(src)}.</p>` : ''}</div>
     ${risk ? `<div class="c-card"><h3>One booking from a ban</h3>${risk}</div>` : ''}
     ${bench ? `<div class="c-card"><h3>Bench</h3><div class="c-bench">${bench}</div></div>` : ''}

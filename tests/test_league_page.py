@@ -139,6 +139,61 @@ def test_a_start_percentage_is_shown_only_while_the_line_up_gate_passes():
     assert L.predicted_xi({}) is None
 
 
+PRESS = {
+    "source": "gazzetta.it",
+    "captured_at": "2026-12-04T17:45:00+00:00",
+    "hours_before_kickoff": 26.0,
+    "formation": "3-5-2",
+    "same_as_predicted": 1,
+    "in_the_model": False,
+    "out_rule": True,
+    "eleven": [
+        {"name": "Thuram", "player_id": 9, "in_predicted": True},
+        {"name": "<b>Taremi</b>", "player_id": None, "in_predicted": False},
+        {"name": "Frattesi", "player_id": 16, "in_predicted": False},
+        {"player_id": 3, "in_predicted": False},  # a row with no name is no man of the page's eleven
+    ],
+}
+
+
+def test_the_press_eleven_and_the_ties_before_the_match_reach_the_page_as_the_file_wrote_them():
+    lineup = _lineup(True) | {
+        "provisional": True,
+        "ties_before": [{"date": "2026-12-09", "competition": "Champions League"}, "not a tie"],
+        "press": PRESS,
+    }
+    out = L.predicted_xi(lineup)
+    assert out["provisional"] is True
+    assert out["ties_before"] == [{"date": "2026-12-09", "competition": "Champions League"}]
+    assert out["press"] == {
+        "too_early": False,
+        "measured": None,  # this eleven was not made by the model that reads the page
+        "source": "gazzetta.it",
+        "captured_at": "2026-12-04T17:45:00+00:00",
+        "formation": "3-5-2",
+        "same": 1,
+        "of": 3,
+        "theirs_not_ours": ["<b>Taremi</b>", "Frattesi"],
+        "in_the_model": False,  # the predictor's file says whether anything served reads the page
+        "out_rule": True,
+    }
+    plain = L.predicted_xi(_lineup(True))
+    assert plain["press"] is None and plain["ties_before"] == [] and plain["provisional"] is False
+    for nothing in (None, "gazzetta", {"eleven": []}, {"eleven": [{"player_id": 1}]}):
+        assert L.predicted_xi(_lineup(True) | {"press": nothing})["press"] is None
+
+    # what reading the page is worth is the file's own walk-forward, and only beside an eleven that model made
+    gate = {"ships": True, "club_matches": 236, "eleven_right": 8.928, "record_model_eleven_right": 8.602}
+    read = L.predicted_xi(lineup | {"press": PRESS | {"in_the_model": True}, "press_measured": gate})["press"]
+    assert read["measured"] == {"club_matches": 236, "eleven_right": 8.928, "record_model_eleven_right": 8.602}
+    beside = L.predicted_xi(lineup | {"press_measured": gate})["press"]
+    # the model is in use and did not make this eleven: the page was read too far from the kickoff
+    assert beside["measured"] is None and beside["too_early"] is True and read["too_early"] is False
+    assert L.predicted_xi(lineup | {"press_measured": gate | {"ships": False}})["press"]["too_early"] is False
+    unscored = {"ships": True, "club_matches": 0, "eleven_right": None}
+    assert L.predicted_xi(lineup | {"press": PRESS | {"in_the_model": True}, "press_measured": unscored})["press"]["measured"] is None
+
+
 def test_the_next_match_carries_the_ou_model_and_nothing_of_the_1x2():
     up = {"match": "Inter vs Torino", "is_home": True, "over_2_5": 0.54, "home_win_prob": 0.7, "predicted_outcome": "H"}
     n = L.next_match("Inter", up, ART)

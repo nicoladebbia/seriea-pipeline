@@ -849,3 +849,55 @@ def test_the_extra_markets_action_follows_its_own_job_and_reports_its_result(tmp
     assert out["failed"]["ok"] is False and out["failed"]["msg"] == "Failed: quota exhausted"
     assert out["none"]["ok"] is False and out["none"]["msg"].startswith("Failed:")
     assert "/api/refresh/extra-markets/status" in {r.rule for r in W.app.url_map.iter_rules()}
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
+def test_the_club_page_lists_the_press_eleven_as_text_and_says_why_an_eleven_is_provisional(tmp_path):
+    """The press card is drawn from the line-up file's own block: how many of
+    the eleven are the same, who is not (the paper's words, escaped), and
+    whether anything served reads the page. A provisional eleven names the
+    match that comes first, or says the fixture is two rounds out."""
+    from tests.test_league_page import PRESS, _lineup
+    from web import league_page as L
+
+    with W.app.test_client() as client:
+        html = client.get("/league/Inter", follow_redirects=True).get_data(as_text=True)
+    script = "\n".join(block["body"] for block in _inline_scripts(html))
+    shown = L.predicted_xi(_lineup(True) | {"press": PRESS, "provisional": True,
+                                            "ties_before": [{"date": "2026-12-09", "competition": "Champions League"}]})
+    gate = {"ships": True, "club_matches": 236, "eleven_right": 8.928, "record_model_eleven_right": 8.602}
+    read = L.predicted_xi(_lineup(True) | {"press": PRESS | {"in_the_model": True, "same_as_predicted": 1,
+                                                             "eleven": PRESS["eleven"][:1]},
+                                           "press_measured": gate, "provisional": True})
+    program = "\n".join([
+        "const N = { esc: (s) => String(s ?? '').replace(/[&<>\"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'})[c]),"
+        " has: (v) => v !== null && v !== undefined && !Number.isNaN(v),"
+        " time: { day: (t) => new Date(t).toISOString().slice(0, 10), age: (t) => 'some time' } };",
+        _function_source(script, "whyProvisional"),
+        _function_source(script, "pressHtml"),
+        f"const shown = {json.dumps(shown)}, read = {json.dumps(read)};",
+        "const early = {...shown, press: {...shown.press, too_early: true}};",
+        "const beside = {...early, press: {...early.press, out_rule: false}};",
+        "process.stdout.write(JSON.stringify({card: pressHtml(shown), why: whyProvisional(shown), read: pressHtml(read),"
+        " early: pressHtml(early), beside: pressHtml(beside),"
+        " far: whyProvisional(read), none: pressHtml({...shown, press: null}), settled: whyProvisional({provisional: false})}));",
+    ])
+    path = tmp_path / "press_card.js"
+    path.write_text(program)
+    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    out = json.loads(run.stdout)
+    assert "1 of 3" in out["card"] and "gazzetta.it" in out["card"] and "(3-5-2)" in out["card"]
+    assert "&lt;b&gt;Taremi&lt;/b&gt;" in out["card"] and "<b>Taremi</b>" not in out["card"]  # the paper's text is text
+    assert "A man the page lists as out is left out" in out["card"] and "closer to the match" not in out["card"]
+    # the model that reads the page is in use, and this page was read too far from the kickoff for it
+    assert "moves nothing else this far from the kickoff: the model reads the page closer to the match." in out["early"]
+    assert "Read this far from the kickoff it moves nothing" in out["beside"]
+    assert 'data-age="2026-12-04T17:45:00+00:00"' in out["card"]  # the age is re-derived on the tick
+    assert "1 of 1" in out["read"] and "where we do not" not in out["read"]
+    assert ("The model reads this page. Measured on 236 club matches it got 8.9 of the eleven right with it,"
+            " against 8.6 without.") in out["read"]
+    assert out["why"] == (" The club plays Champions League on 2026-12-09 first, so the eleven is provisional"
+                          " until that is played.")
+    assert out["far"] == " This fixture is two rounds out, so the eleven is provisional."
+    assert out["none"] == "" and out["settled"] == ""

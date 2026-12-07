@@ -330,12 +330,50 @@ def _xi_player(p: dict, gate_passed: bool) -> dict:
     }
 
 
+def _press_view(press: Any, measured: Any = None) -> dict | None:
+    """The press's probable eleven beside the predictor's: how many of the men
+    are the same, who is not, and whether anything served reads the page (the
+    predictor's file says so; it is never decided here). ``measured`` is the
+    file's own walk-forward of the model that reads the page, shown only when
+    this eleven was made by that model; ``too_early`` says that model is in
+    use and did not make this one (it is served only at the distances from the
+    kickoff its backtest passed at)."""
+    if not isinstance(press, dict):
+        return None
+    eleven = [m for m in press.get("eleven") or [] if isinstance(m, dict) and m.get("name")]
+    if not eleven:
+        return None
+    verdict = measured if isinstance(measured, dict) else {}
+    gate = verdict if press.get("in_the_model") else {}
+    return {
+        # the model that reads the page is in use, and not on a page read this far from the kickoff
+        "too_early": bool(verdict.get("ships")) and not press.get("in_the_model"),
+        "measured": {
+            "club_matches": _int(gate.get("club_matches")),
+            "eleven_right": _num(gate.get("eleven_right")),
+            "record_model_eleven_right": _num(gate.get("record_model_eleven_right")),
+        }
+        if gate.get("eleven_right") is not None
+        else None,
+        "source": press.get("source") or None,
+        "captured_at": press.get("captured_at") or None,
+        "formation": press.get("formation") or None,
+        "same": _int(press.get("same_as_predicted")),
+        "of": len(eleven),
+        "theirs_not_ours": [str(m["name"]) for m in eleven if m.get("in_predicted") is False],
+        "in_the_model": bool(press.get("in_the_model")),
+        "out_rule": bool(press.get("out_rule")),
+    }
+
+
 def predicted_xi(lp: dict) -> dict | None:
     """The line-up predictor's eleven for the club's next match.
 
     ``start_pct`` reaches the page only while the predictor's gate passed
     (``measured.passed``); the formation is a count of the club's last matches,
-    never a percentage."""
+    never a percentage. ``ties_before`` are the club's matches outside the
+    league still to play before this one (the eleven is provisional until they
+    are played) and ``press`` the newspaper's probable eleven beside ours."""
     if not lp or not lp.get("predicted_xi"):
         return None
     measured = lp.get("measured") or {}
@@ -360,6 +398,12 @@ def predicted_xi(lp: dict) -> dict | None:
         if measured
         else None,
         "provisional": bool(lp.get("provisional")),
+        "ties_before": [
+            {"date": t.get("date") or None, "competition": t.get("competition") or None}
+            for t in lp.get("ties_before") or []
+            if isinstance(t, dict)
+        ],
+        "press": _press_view(lp.get("press"), lp.get("press_measured")),
         "record_through": lp.get("record_through") or None,
         "xi": [_xi_player(p, passed) for p in lp.get("predicted_xi") or []],
         "bench": [_xi_player(p, passed) for p in (lp.get("bench") or [])[:7]],

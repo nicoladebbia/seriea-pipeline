@@ -7258,7 +7258,13 @@ def api_team(team_name):
         # what the start % is worth: the predictor's own walk-forward gate for
         # a club's next match, as it stood when the file was written
         gate = (lineup_preds.get("gate") or {}).get("1") if isinstance(lineup_preds, dict) else None
-        data["lineup_prediction"] = {**team_lineup, "measured": gate if isinstance(gate, dict) else None}
+        # ... and what reading the press is worth, from the same file (its `press_gate` block)
+        press_gate = lineup_preds.get("press_gate") if isinstance(lineup_preds, dict) else None
+        data["lineup_prediction"] = {
+            **team_lineup,
+            "measured": gate if isinstance(gate, dict) else None,
+            "press_measured": press_gate if isinstance(press_gate, dict) else None,
+        }
 
     if not data.get("league"):
         try:
