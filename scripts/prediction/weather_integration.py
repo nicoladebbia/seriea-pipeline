@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""WEATHER INTEGRATION - Real Weather Data for Predictions
+"""The forecast at each fixture's ground, for the pages and the chat.
 
-Fetches weather forecasts for match venues using:
-1. Open-Meteo API (free, no key required)
-2. Manual fallback for historical patterns
-
-Weather factors affect:
-- Goals: Rain +0.20 goals, Wind -0.22 goals
-- Home win: Rain +3.2%
-- Cards: Cold +5%
+Open-Meteo (free, no key) at the stadium's coordinates and the kickoff hour,
+written to data/upcoming/weather.json: temperature, rain, wind, and the
+labels "rain" / "wind" / "cold" (`weather_labels`). A label names the
+conditions; it moves no number. The typed adjustments this module carried
+until 2026-12-07 (rain +0.20 goals and +3.2% home win, wind -0.22 goals,
+cold +5% cards) had no measurement behind them and no reader that served
+them. The weather a model reads is the frame's `weather_*` columns.
 """
 
 import json
@@ -199,39 +198,17 @@ def classify_weather(weather: Dict) -> Dict:
     }
 
 
-def get_weather_impact(weather: Dict) -> Dict:
-    """Calculate prediction adjustments based on weather.
+def weather_labels(weather: Dict) -> list:
+    """What the forecast is called: "rain", "wind", "cold". A label, no number.
 
-    Based on validated analysis:
-    - Rain: +0.20 goals, +3.2% home win
-    - Wind: -0.22 goals
-    - Cold: +5% cards
+    Until 2026-12-07 each label came with typed adjustments ("rain: +0.20
+    goals, +3.2% home win", "wind: -0.22 goals", "cold: +5% cards", under
+    "based on validated analysis") written into weather.json as ``impact``.
+    Nothing applied them and nothing on file had measured them; what the
+    weather is worth is for the models that read the weather columns to say.
     """
-    if not weather or not weather.get("conditions"):
-        return {"goals_adj": 0, "home_win_adj": 0, "cards_adj": 0, "factors": []}
-
-    cond = weather["conditions"]
-    impacts = {
-        "goals_adj": 0,
-        "home_win_adj": 0,
-        "cards_adj": 0,
-        "factors": []
-    }
-
-    if cond.get("is_rainy"):
-        impacts["goals_adj"] += 0.20
-        impacts["home_win_adj"] += 0.032  # +3.2%
-        impacts["factors"].append("rain")
-
-    if cond.get("is_windy"):
-        impacts["goals_adj"] -= 0.22
-        impacts["factors"].append("wind")
-
-    if cond.get("is_cold"):
-        impacts["cards_adj"] += 0.05  # +5%
-        impacts["factors"].append("cold")
-
-    return impacts
+    cond = (weather or {}).get("conditions") or {}
+    return [label for flag, label in (("is_rainy", "rain"), ("is_windy", "wind"), ("is_cold", "cold")) if cond.get(flag)]
 
 
 def fetch_all_match_weather(matches_file: str = None) -> Dict:
@@ -291,7 +268,7 @@ def fetch_all_match_weather(matches_file: str = None) -> Dict:
         weather = get_weather_forecast(home, date, time)
 
         if weather:
-            weather["impact"] = get_weather_impact(weather)
+            weather["labels"] = weather_labels(weather)
             weather_data[key] = weather
 
     # Save weather data
@@ -319,8 +296,5 @@ if __name__ == "__main__":
         print(f"  Rain: {data.get('precipitation')}mm")
         print(f"  Wind: {data.get('wind_speed')} km/h")
 
-        impact = data.get("impact", {})
-        if impact.get("factors"):
-            print(f"  Factors: {', '.join(impact['factors'])}")
-            print(f"  Goals adj: {impact['goals_adj']:+.2f}")
-            print(f"  Home win adj: {impact['home_win_adj']:+.1%}")
+        if data.get("labels"):
+            print(f"  Labels: {', '.join(data['labels'])}")

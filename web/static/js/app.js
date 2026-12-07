@@ -188,10 +188,6 @@ function windowBadge(w) {
   return `<span class="badge ${cls}">${w}</span>`;
 }
 
-function steamBadge(detected) {
-  return detected ? '<span class="badge badge--red">STEAM</span>' : '';
-}
-
 // --- Probability Bar HTML ---
 function probBarHTML(probs) {
   const h = pct(probs.home), d = pct(probs.draw), a = pct(probs.away);
@@ -340,7 +336,7 @@ async function pollSmartRefresh() {
       if (data.status === 'completed') {
         const lines = [];
         if (data.odds_updated) lines.push('Odds updated');
-        if (data.market_analysis_updated) lines.push('Market intelligence refreshed');
+        if (data.market_analysis_updated) lines.push('Price comparison refreshed');
         if (data.predictions_updated) lines.push('Predictions refreshed');
         if (data.lineup_predictions_updated) lines.push('Lineup predictions refreshed');
         if (data.new_results && data.new_results.length) {

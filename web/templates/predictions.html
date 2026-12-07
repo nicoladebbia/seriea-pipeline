@@ -297,9 +297,6 @@ function renderCompactRow(m) {
   const edges = getMatchEdges(m);
   const bestEdge = Math.max(edges.home||0, edges.draw||0, edges.away||0);
   const hasValue = bestEdge > 3;
-  const mi = m.market_intelligence || {};
-  const om = m.odds_movement || {};
-  const hasSteam = mi.steam_detected || om.is_steam_move;
   const standings = _ctx.standings || {};
   const hPos = standings[m.home_team]?.position;
   const aPos = standings[m.away_team]?.position;
@@ -310,7 +307,6 @@ function renderCompactRow(m) {
   let badges = '';
   badges += (LEAGUE_BADGE_MAP[m.league || 'serie_a'] || '') + ' ';
   if (m.lineup_source === 'confirmed') badges += '<span class="badge badge--outline-green" style="font-size:8px;padding:1px 4px">XI</span> ';
-  if (hasSteam) badges += '<span class="badge badge--red" style="font-size:8px;padding:1px 4px">STEAM</span> ';
   if (hasValue) badges += `<span class="badge badge--green" style="font-size:8px;padding:1px 4px">+${bestEdge.toFixed(0)}%</span> `;
 
   // Probability bar segments
@@ -544,7 +540,7 @@ async function loadPredictions() {
       freshEl.innerHTML = `
         <span style="color:#9ca3af">${dashData.match_count} matches</span>
         <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dot(dashData.predictions_generated_at)}"></span><span style="color:#9ca3af">Preds:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(dashData.predictions_generated_at)}</span></span>
-        <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dot(dashData.market_intelligence_at)}"></span><span style="color:#9ca3af">Market:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(dashData.market_intelligence_at)}</span></span>
+        <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dot(dashData.odds_fetched_at)}"></span><span style="color:#9ca3af">Odds:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(dashData.odds_fetched_at)}</span></span>
       `;
     }
 

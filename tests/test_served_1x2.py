@@ -226,7 +226,6 @@ def _engine(*, model=MODEL, xg=XG, price=PRICE, row=True, weights=None):
     ep = _bare(weights)
     ep.league = "serie_a"
     ep.available_methods = ["xg", "ml", "player_xg"] + (["market"] if price else [])
-    ep.phase4_features = []
     ep.market_odds = {"Inter vs Torino": dict(price, overround=4.0, source="test")} if price else {}
     ep.fixture_rows = _Rows(row)
     ep.xg_predictor = _Leg(None if xg is None else {**xg, "home_xg": 1.6, "away_xg": 0.9})
@@ -236,7 +235,6 @@ def _engine(*, model=MODEL, xg=XG, price=PRICE, row=True, weights=None):
     )
     ep.ou_predictor = _NoOverUnder()
     ep.formation_db = None
-    ep.market_intel = None
     return ep
 
 
@@ -357,13 +355,15 @@ def test_nothing_typed_is_left_to_serve_a_1x2():
 
 def test_a_label_carries_no_number():
     form = {"matchups": {"Inter vs Milan": {"factors": ["big_stadium", "home_favorite", "hot_away", "derby"]}}}
-    weather = {"Inter vs Milan": {"impact": {"factors": ["rain"]}}}
+    # the weather file's own entry: `labels`, written by weather_integration.weather_labels
+    weather = {"Inter vs Milan": {"temperature": 9.0, "precipitation": 8.0, "labels": ["rain"]}}
     out = predict_unified.identify_all_factors({"home_team": "Inter", "away_team": "Milan"}, form, weather)
     assert out["home_factors"] == ["big_stadium", "home_favorite"]
     assert out["away_factors"] == ["hot_away"]
     assert out["neutral_factors"] == ["derby", "rain"]
     assert (out["n_home_factors"], out["n_away_factors"]) == (2, 1)
     assert not [k for k in out if "lift" in k]
+    assert "weather" not in out, "the labels' block carried the typed goal and win adjustments"
     bare = predict_unified.identify_all_factors({"home_team": "Inter", "away_team": "Milan"}, {}, {})
     assert bare["home_factors"] == bare["away_factors"] == bare["neutral_factors"] == []
 

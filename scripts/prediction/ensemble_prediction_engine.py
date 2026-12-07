@@ -54,14 +54,6 @@ try:
 except ImportError:
     FORMATION_AVAILABLE = False
 
-# Market intelligence (display block of the prediction row)
-try:
-    from features.market_intelligence import MarketIntelligence
-
-    MARKET_INTELLIGENCE_AVAILABLE = True
-except ImportError:
-    MARKET_INTELLIGENCE_AVAILABLE = False
-
 # Fixture-source primitives. Imported from match_timing (not re-exported via
 # predict_unified) so this stays available even if the try/except import block
 # below falls through to its fallback branch.
@@ -990,9 +982,6 @@ class EnsemblePredictor:
         self.fixture_rows = FixtureRows(league=league)
         self.formation_db = None
 
-        # Phase 4: Market Intelligence
-        self.market_intel = None
-
         # O/U ML predictor (binary CatBoost for over/under markets)
         self.ou_predictor = OverUnderPredictor()
 
@@ -1001,7 +990,6 @@ class EnsemblePredictor:
 
         # Track which methods are available
         self.available_methods = []
-        self.phase4_features = []  # Track Phase 4 feature availability
 
     @staticmethod
     def _load_ledger_weights() -> Optional[Dict[str, float]]:
@@ -1095,16 +1083,6 @@ class EnsemblePredictor:
                 self.fixture_rows.path.name,
             )
 
-        # Phase 4: Load market intelligence
-        if MARKET_INTELLIGENCE_AVAILABLE:
-            try:
-                self.market_intel = MarketIntelligence()
-                self.market_intel.load()
-                self.phase4_features.append("market_intel")
-                log.info("Market intelligence loaded")
-            except Exception as e:
-                log.warning(f"Market intelligence not available: {e}")
-
         # O/U ML predictor (binary classifier for over/under markets)
         if self.ou_predictor.load_models():
             log.info("O/U ML predictor loaded (%d lines)", len(self.ou_predictor.models))
@@ -1112,7 +1090,6 @@ class EnsemblePredictor:
             log.info("O/U ML predictor not available — will use Poisson-only for O/U")
 
         log.info(f"Ensemble initialized with methods: {self.available_methods}")
-        log.info(f"Phase 4 features: {self.phase4_features}")
         return self.can_serve_1x2()
 
     def can_serve_1x2(self) -> bool:
@@ -1329,23 +1306,6 @@ class EnsemblePredictor:
         except Exception as e:
             log.warning(f"Failed to detect market anomaly for {home} vs {away}: {e}")
 
-        # Add market intelligence from aggregated signals
-        try:
-            from features.market_intelligence import get_match_intelligence
-
-            intel = get_match_intelligence(f"{home} vs {away}")
-            if intel and intel.get("signals_available", 0) > 0:
-                result["market_intelligence"] = {
-                    "sharp_direction": intel.get("sharp_direction", "neutral"),
-                    "divergence": intel.get("divergence", 0),
-                    "steam_detected": intel.get("steam_detected", False),
-                    "offensive_dominance": intel.get("offensive_dominance"),
-                    "market_confidence": intel.get("market_confidence", 0.5),
-                    "composite_score": intel.get("composite_score", 0),
-                }
-        except Exception as e:
-            log.debug(f"Market intelligence not available for {home} vs {away}: {e}")
-
         # Add formation analysis if available
         if self.formation_db:
             try:
@@ -1359,28 +1319,13 @@ class EnsemblePredictor:
             except Exception as e:
                 log.debug(f"Failed to add formation analysis for {home} vs {away}: {e}")
 
-        # Phase 4: Add market intelligence
-        if self.market_intel and "market_intel" in self.phase4_features:
-            try:
-                model_probs = {
-                    "home": ensemble_probs["prob_H"],
-                    "draw": ensemble_probs["prob_D"],
-                    "away": ensemble_probs["prob_A"],
-                }
-                market_data = self.market_intel.analyze_match(home, away, model_probs)
-                if market_data.get("market_available"):
-                    result["market_intelligence"] = {
-                        "sharp_score": round(market_data.get("sharp_score", 0), 3),
-                        "movement_magnitude": round(market_data.get("movement_magnitude", 0), 2),
-                        "market_confidence": round(market_data.get("market_confidence", 0.5), 3),
-                        "has_value": market_data.get("has_value", 0),
-                        "best_bet": market_data.get("best_bet", "none"),
-                        "home_edge": round(market_data.get("home_edge", 0), 3),
-                        "away_edge": round(market_data.get("away_edge", 0), 3),
-                    }
-            except Exception as e:
-                log.debug(f"Market intelligence failed: {e}")
-
+        # Two "market_intelligence" blocks stood here until 2026-12-07. The
+        # first copied a typed 0-1 score of the day's prices onto the row
+        # (features/market_intelligence.py: 1.0 for "the favourite is short and
+        # Over is likely", which is half of all priced matches). The second
+        # called that module with three arguments it has never taken: a
+        # TypeError on every fixture of every run, caught and logged at debug.
+        # The prices a page shows are the odds files' own.
         # A "sentiment_analysis" block stood here until 2026-12-05: motivation
         # and pressure "factors" from typed tables over the league position
         # and cached headlines nobody fetched. Every row on file carried the
@@ -1926,7 +1871,6 @@ def run_ensemble_predictions(league: str = "serie_a") -> Dict:
         "one_x_two_sources": dict(Counter(str(p.get("one_x_two_source")) for p in predictions)),
         "methods_available": ensemble.available_methods,
         "weights": dict(ensemble.weights),
-        "phase4_features": ensemble.phase4_features,
         # fixtures listed for this run that the feature build made no row for:
         # they have no prediction (health_check.check_served_1x2 names them).
         # A fixture that has its row and that no leg could answer for is not
@@ -1985,8 +1929,6 @@ def print_ensemble_predictions(output: Dict):
     print(f"Generated: {output.get('generated_at', 'Unknown')}")
     print(f"Model: {output.get('model_version', 'Unknown')}")
     print(f"Methods: {', '.join(output.get('methods_available', []))}")
-    if output.get("phase4_features"):
-        print(f"Phase 4: {', '.join(output.get('phase4_features', []))}")
 
     predictions = output.get("predictions", [])
 
@@ -2016,19 +1958,6 @@ def print_ensemble_predictions(output: Dict):
             print(f"\n  Home factors: {', '.join(pred['home_factors'])}")
         if pred.get("away_factors"):
             print(f"  Away factors: {', '.join(pred['away_factors'])}")
-
-        # Phase 4: Market Intelligence
-        market = pred.get("market_intelligence", {})
-        if market:
-            print(f"\n  Market Intelligence:")
-            print(
-                f"    Sharp score: {market.get('sharp_score', 0):+.3f} | "
-                f"Movement: {market.get('movement_magnitude', 0):.1f}%"
-            )
-            if market.get("has_value"):
-                best = market.get("best_bet", "home")
-                edge = market.get(f"{best}_edge", 0)
-                print(f"    VALUE DETECTED: {best.upper()} (edge: {edge:+.1%})")
 
     # Summary
     summary = output.get("summary", {})

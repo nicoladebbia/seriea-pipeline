@@ -8,13 +8,13 @@
 - xG-Poisson CV accuracy: 50% -> 53.1%
 
 ### Phase 2: Market Intelligence
-- Sharp/soft bookmaker classification
-- Cross-market correlation analysis
-- Odds movement tracking and steam detection
+- Sharp/soft bookmaker classification (kept as numbers: the books side by side; the "sharp direction" label was deleted 2026-12-07)
+- Cross-market correlation analysis (deleted 2026-12-07: its signals said what the price says)
+- Odds movement tracking and steam detection (the two prices are kept; the steam label and the entry timer were deleted 2026-12-07)
 
 ### Phase 4: Enhanced Momentum & Weather
 - Big win momentum, comeback tracking, late goal trends
-- Enhanced weather features (precipitation, wind, temperature)
+- Enhanced weather features (precipitation, wind, temperature) (the typed weather adjustments to goals, home win and cards were deleted 2026-12-07; the page shows the forecast and its labels)
 - 8 new interaction features
 
 ### Phase 5: Deep Learning

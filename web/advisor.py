@@ -411,21 +411,6 @@ def _tool_get_match_prediction(args: dict) -> str:
                     }
                 break
 
-    # Inject bookmaker analysis (sharp vs soft consensus)
-    bk = load_json_safe(UPCOMING_DIR / "bookmaker_analysis.json")
-    bk_matches = bk.get("matches", [])
-    if isinstance(bk_matches, list):
-        for m in bk_matches:
-            if h_canon in m.get("match", "") and a_canon in m.get("match", ""):
-                result["bookmaker_analysis"] = {
-                    "sharp_consensus": m.get("sharp_consensus"),
-                    "soft_consensus": m.get("soft_consensus"),
-                    "divergence": m.get("divergence"),
-                    "sharp_direction": m.get("sharp_direction"),
-                    "outliers": m.get("outliers"),
-                }
-                break
-
     return json.dumps(result, default=str)
 
 
@@ -1340,7 +1325,32 @@ def _bet_markets_verdict() -> list[dict] | dict:
     return rows
 
 
+def _fixture_entry(name: str, key: str) -> dict | None:
+    """One fixture's entry of a per-match file under data/upcoming
+    (``{"matches": {"Home vs Away": {...}}}``), or None.
+
+    The key is the fixture's own, home side first: "the two names appear in the
+    key" answered for the return match too. Until 2026-12-07 the weather and
+    the price movement were looked for among the file's TOP-LEVEL keys
+    ("fetched_at", "matches") and the books under a key the odds file does not
+    have, so the tool that promised them returned none of the three.
+    """
+    data = load_json_safe(UPCOMING_DIR / name)
+    matches = data.get("matches") if isinstance(data, dict) else None
+    entry = matches.get(key) if isinstance(matches, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
 def _tool_get_match_context(args: dict) -> str:
+    """What is on file around a fixture besides the prediction: the forecast
+    at the ground, how the 1X2 price moved, the books side by side, the prices.
+
+    Facts as the files hold them, and nothing typed over them. A "cross-market
+    signals" block stood here (thresholds over the day's raw prices: "offensive
+    dominance", strength 1.0); it fired on half of all priced matches and said
+    what the price says (2,788 matches: Over landed 58.8% where the price said
+    57.8%, z +0.7), and it was the only thing this tool ever returned.
+    """
     home = args.get("home_team", "")
     away = args.get("away_team", "")
     h = _resolve_team(home)
@@ -1348,61 +1358,73 @@ def _tool_get_match_context(args: dict) -> str:
     if not h or not a:
         return json.dumps({"error": f"Could not resolve teams: {home}, {away}"})
 
+    key = f"{h} vs {a}"
     result: dict[str, Any] = {"home_team": h, "away_team": a}
+    missing: list[str] = []
 
-    # Weather
-    weather = load_json_safe(UPCOMING_DIR / "weather.json")
-    if isinstance(weather, dict):
-        for match_key, w_info in weather.items():
-            if h in str(match_key) and a in str(match_key):
-                result["weather"] = w_info
-                break
-    elif isinstance(weather, list):
-        for w in weather:
-            if w.get("home_team") == h and w.get("away_team") == a:
-                result["weather"] = w
-                break
+    weather = _fixture_entry("weather.json", key)
+    if weather:
+        result["weather"] = {k: weather.get(k) for k in ("city", "temperature", "precipitation", "wind_speed", "labels")}
+    else:
+        missing.append("weather")
 
-    # Odds movement
-    odds_mv = load_json_safe(UPCOMING_DIR / "odds_movement.json")
-    if isinstance(odds_mv, dict):
-        for match_key, mv_info in odds_mv.items():
-            if h in str(match_key) and a in str(match_key):
-                result["odds_movement"] = mv_info
-                break
-    elif isinstance(odds_mv, list):
-        for mv in odds_mv:
-            if mv.get("home_team") == h and mv.get("away_team") == a:
-                result["odds_movement"] = mv
-                break
+    movement = _fixture_entry("odds_movement.json", key)
+    if movement:
+        result["price_movement"] = {
+            k: movement.get(k)
+            for k in ("opening_home", "opening_draw", "opening_away", "current_home", "current_draw", "current_away",
+                      "snapshots_count", "hours_tracked")
+        }
+    else:
+        missing.append("price_movement")
 
-    # Cross-market signals narrative
-    cms = load_json_safe(UPCOMING_DIR / "cross_market_signals.json")
-    cms_matches = cms.get("matches", {})
-    if isinstance(cms_matches, dict):
-        for key, m in cms_matches.items():
-            if isinstance(m, dict) and h in key and a in key:
-                result["cross_market_signals"] = m
-                break
-    elif isinstance(cms_matches, list):
-        for m in cms_matches:
-            if isinstance(m, dict) and m.get("home_team") == h and m.get("away_team") == a:
-                result["cross_market_signals"] = m
-                break
+    books = _fixture_entry("bookmaker_analysis.json", key)
+    if books:
+        result["books"] = {
+            "bookmakers_total": books.get("bookmakers_total"),
+            "sharp_consensus": books.get("sharp_consensus"),
+            "soft_consensus": books.get("soft_consensus"),
+            "market_consensus": books.get("market_consensus"),
+            "gap": books.get("divergence"),
+        }
+    else:
+        missing.append("books")
 
-    # Full odds from all bookmakers
-    odds_full = load_json_safe(UPCOMING_DIR / "odds_full.json")
-    for match_key, odds_data in odds_full.get("matches", {}).items():
-        if h in match_key and a in match_key:
-            # Compact: just best odds per outcome + bookmaker list
-            bookmakers = odds_data.get("bookmakers", odds_data.get("odds", {}))
-            if isinstance(bookmakers, dict):
-                result["odds_all_bookmakers"] = bookmakers
-            elif isinstance(bookmakers, list):
-                result["odds_all_bookmakers"] = bookmakers[:10]  # cap to avoid token bloat
-            break
+    odds = _fixture_entry("odds_full.json", key)
+    if odds:
+        from scripts.betting.betting_unified import price_is_takeable
 
+        source, priced_at = str(odds.get("source") or ""), str(odds.get("priced_at") or "")
+        takeable, why_not = price_is_takeable(priced_at, now_utc(), source)
+        h2h = odds.get("h2h") if isinstance(odds.get("h2h"), dict) else {}
+        result["prices"] = {
+            "commence_time": odds.get("commence_time"),
+            "source": source or None,
+            "priced_at": priced_at or None,
+            "takeable": takeable,
+            "why_not_takeable": why_not or None,
+            "h2h": {k: v for k, v in h2h.items() if k != "all_bookmakers"},
+            "h2h_books": (h2h.get("all_bookmakers") or [])[:10],
+            "totals": [
+                {k: v for k, v in line.items() if k != "all_bookmakers"}
+                for line in (odds.get("totals") or []) if isinstance(line, dict)
+            ],
+        }
+    else:
+        missing.append("prices")
+
+    result["missing"] = missing
+    result["note"] = _CONTEXT_NOTE
     return json.dumps(result, default=str)
+
+
+_CONTEXT_NOTE = (
+    "Facts on file, no verdict. price_movement is the 1X2 price at its first capture and now; a move tells "
+    "nothing about the result beyond the price it moved to (measured on 2,789 priced matches), so do not read "
+    "it as 'sharp money'. books.gap is the largest difference between the sharp book's de-vigged probability "
+    "and the others'. prices.takeable false = a published sample nobody can bet at now: say so when you quote "
+    "a price. missing lists what is not on file for this fixture."
+)
 
 
 _PLAYER_GATE = DATA_DIR / "models" / "player_floors" / "backtest.json"
@@ -2631,7 +2653,7 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_match_context",
-        "description": "Get contextual intelligence for a match: weather, odds movement, injuries, cross-market signals. Use alongside get_match_prediction for deep analysis. It names no referee: nobody does before a match.",
+        "description": "What is on file around a fixture besides the prediction: the weather forecast at the ground, how the 1X2 price moved since its first capture, the books side by side (sharp, soft and market consensus), and the prices with their source and age. Facts, no verdict; `missing` lists what is not on file. Home side first: the return match is another fixture. It names no referee: nobody does before a match.",
         "input_schema": {
             "type": "object",
             "properties": {

@@ -475,13 +475,13 @@
     </div>
   </div>
 
-  <!-- 6. Market Intelligence + Key Factors -->
+  <!-- 6. Prices + Key Factors -->
   <div class="pd-grid">
     <div class="pd-card" id="sec-market">
       <div class="pd-card__header">
         <span class="pd-card__title">
           <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6"/></svg>
-          Market Intelligence
+          Prices
         </span>
       </div>
       <div class="pd-card__body" id="body-market"></div>
@@ -497,18 +497,9 @@
     </div>
   </div>
 
-  <!-- 7. Cross-Market + Conditions -->
+  <!-- 7. Conditions -->
   <div class="pd-grid">
-    <div class="pd-card" id="sec-cross-market">
-      <div class="pd-card__header">
-        <span class="pd-card__title">
-          <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M4 6h16M4 12h16M4 18h16"/></svg>
-          Cross-Market Signals
-        </span>
-      </div>
-      <div class="pd-card__body" id="body-cross-market"></div>
-    </div>
-    <div class="pd-card" id="sec-conditions">
+    <div class="pd-card pd-card--full" id="sec-conditions">
       <div class="pd-card__header">
         <span class="pd-card__title">
           <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M3 15a4 4 0 004 4h9a5 5 0 10-.1-9.999 5.002 5.002 0 00-9.9 2.999"/></svg>
@@ -631,8 +622,6 @@ function renderHero(m, ctx) {
   const aPts = standings[m.away_team]?.points;
   const hForm = standings[m.home_team]?.form_last5;
   const aForm = standings[m.away_team]?.form_last5;
-  const mi = m.market_intelligence||{}, om = m.odds_movement||{};
-  const hasSteam = mi.steam_detected || om.is_steam_move;
   const isCompleted = m.status === 'completed';
   const actualScore = m.actual_score;
   const actualResult = m.actual_result;
@@ -655,7 +644,6 @@ function renderHero(m, ctx) {
           ? `<span class="badge ${predCorrect ? 'badge--green' : 'badge--red'}">${predCorrect ? 'CORRECT' : 'WRONG'}</span>
              <span class="text-small text-tertiary">Predicted: ${m.predicted_outcome || '?'} | Actual: ${actualResult || '?'}</span>`
           : `${m.lineup_source==='confirmed'?'<span class="badge badge--outline-green">CONFIRMED XI</span>':''}
-             ${hasSteam?'<span class="badge badge--red">STEAM MOVE</span>':''}
              ${confBadge(m.confidence_level)}`
         }
       </div>
@@ -856,10 +844,8 @@ function renderValueBets(m, slipBets) {
 // ═══════════════════════════════════════════════════════════════
 function renderKeyStats(m) {
   const p = m.probabilities || {};
-  const cm = m.cross_market || {};
   const totals = m.odds?.totals || [];
   const h2h = m.odds?.h2h || {};
-  const mi = m.market_intelligence || {};
 
   let items = [];
 
@@ -883,16 +869,6 @@ function renderKeyStats(m) {
   // Confidence
   if (m.confidence != null) {
     items.push({ label: 'Confidence', value: (m.confidence * 100).toFixed(0) + '%' });
-  }
-
-  // Sharp direction
-  if (mi.sharp_direction) {
-    items.push({ label: 'Sharp Money', value: mi.sharp_direction, col: 'text-accent' });
-  }
-
-  // Steam
-  if (mi.steam_detected || (m.odds_movement || {}).is_steam_move) {
-    items.push({ label: 'Steam Move', value: 'DETECTED', col: 'text-red' });
   }
 
   if (!items.length) return '<div class="text-small text-tertiary">No stats data</div>';
@@ -1124,32 +1100,40 @@ function renderFactors(m) {
 
 
 // ═══════════════════════════════════════════════════════════════
-// RENDER: Market Intelligence
+// RENDER: Prices (how the 1X2 price moved, the books side by side)
 // ═══════════════════════════════════════════════════════════════
-function renderMarketIntel(m) {
-  const mi = m.market_intelligence||{}, om = m.odds_movement||{};
-  if (!mi.sharp_direction && !om.current_home && !mi.composite_score) return '<div class="text-small text-tertiary">No market intelligence data</div>';
+// Numbers and no verdict. Until 2026-12-07 this card was "Market Intelligence":
+// "Sharp Money", "Steam", and a 0-1 "Confidence" typed from the day's prices.
+function renderPrices(m) {
+  const om = m.odds_movement||{}, ba = m.bookmaker_analysis||{};
+  const pct = v => v == null ? '-' : (v*100).toFixed(1)+'%';
+  let html = '';
 
-  let html = '<div class="dp-intel-grid">';
-  if (mi.sharp_direction) html += `<div class="dp-intel-item"><span class="text-label">Sharp Money</span><span class="text-small font-medium mt-1">${arrowIcon(mi.sharp_direction)} ${mi.sharp_direction}</span></div>`;
-  html += `<div class="dp-intel-item"><span class="text-label">Steam</span><span class="text-small mt-1">${mi.steam_detected||om.is_steam_move?'<span class="badge badge--red">DETECTED</span>':'<span class="text-tertiary">None</span>'}</span></div>`;
-  if (mi.divergence) html += `<div class="dp-intel-item"><span class="text-label">Sharp-Soft Gap</span><span class="text-mono text-small mt-1">${(mi.divergence*100).toFixed(1)}%</span></div>`;
-  if (mi.composite_score!=null) html += `<div class="dp-intel-item"><span class="text-label">Confidence</span><span class="text-mono text-small mt-1">${mi.composite_score.toFixed(2)}</span></div>`;
-  html += '</div>';
-
-  // Odds movement
   if (om.current_home || om.opening_home) {
-    html += '<div class="dp-odds-move mt-3" style="margin-top:var(--space-3)">';
+    const span = om.snapshots_count ? ` (${om.snapshots_count} captures over ${om.hours_tracked}h)` : '';
+    html += `<div class="text-label mb-2">1X2 price, first capture \u2192 now${span}</div>`;
+    html += '<div class="dp-odds-move">';
     for (const [side,label,col] of [['home','H','--green'],['draw','D','--amber'],['away','A','--red']]) {
       const cur=om['current_'+side], open=om['opening_'+side], mov=om[side+'_movement'];
       const arrow=mov>0?'\u25B2':mov<0?'\u25BC':'';
-      const movCol=mov>0?'text-green':mov<0?'text-red':'';
-      html += `<div class="dp-odds-move__item"><span class="text-label">${label}</span><div class="flex items-center gap-1"><span class="text-tertiary" style="font-size:11px">${oddsFmt(open)}</span><span class="text-tertiary">\u2192</span><span class="text-mono font-medium" style="font-size:12px;color:var(${col})">${oddsFmt(cur)}</span>${arrow?`<span class="${movCol}" style="font-size:10px">${arrow}</span>`:''}</div></div>`;
+      html += `<div class="dp-odds-move__item"><span class="text-label">${label}</span><div class="flex items-center gap-1"><span class="text-tertiary" style="font-size:11px">${oddsFmt(open)}</span><span class="text-tertiary">\u2192</span><span class="text-mono font-medium" style="font-size:12px;color:var(${col})">${oddsFmt(cur)}</span>${arrow?`<span class="text-tertiary" style="font-size:10px">${arrow}</span>`:''}</div></div>`;
     }
     html += '</div>';
   }
 
-  return html;
+  const sc = ba.sharp_consensus, so = ba.soft_consensus;
+  if (sc || so) {
+    html += `<div class="text-label mb-2"${html ? ' style="margin-top:var(--space-3)"' : ''}>The books side by side (1X2, margin removed)</div><div class="dp-intel-grid">`;
+    for (const [label, c] of [['Sharp books', sc], ['Recreational books', so]]) {
+      if (!c) continue;
+      html += `<div class="dp-intel-item"><span class="text-label">${label} (${c.source_count})</span><span class="text-mono text-small mt-1">${pct(c.prob_H)} / ${pct(c.prob_D)} / ${pct(c.prob_A)}</span></div>`;
+    }
+    if (sc && so && ba.divergence != null) html += `<div class="dp-intel-item"><span class="text-label">Largest gap</span><span class="text-mono text-small mt-1">${(ba.divergence*100).toFixed(1)} pts</span></div>`;
+    html += '</div>';
+  }
+
+  if (!html) return '<div class="text-small text-tertiary">No price history or per-book prices on file for this match</div>';
+  return html + '<div class="text-small text-tertiary" style="margin-top:var(--space-3)">Shown as they are. A move, or a gap between books, is not a signal: measured, it says nothing about the result beyond the price itself.</div>';
 }
 
 
@@ -1219,47 +1203,7 @@ function renderInjuries(m) {
 
 
 // ═══════════════════════════════════════════════════════════════
-// RENDER: Cross-Market Signals
-// ═══════════════════════════════════════════════════════════════
-function renderCrossMarket(m) {
-  const cm = m.cross_market || {};
-  if (!cm.offensive_dominance && !cm.defensive_signal && !cm.handicap_consistency && !cm.btts_totals) return '<div class="text-small text-tertiary">No cross-market signal data</div>';
-
-  let html = '';
-  if (cm.has_anomaly || cm.signals_count > 0) {
-    html += `<div class="flex items-center gap-2 mb-3"><span class="badge badge--amber">ANOMALY DETECTED</span><span class="text-small text-tertiary">${cm.signals_count} signal${cm.signals_count !== 1 ? 's' : ''}</span></div>`;
-  } else {
-    html += `<div class="flex items-center gap-2 mb-3"><span class="badge badge--green">ALL CLEAR</span><span class="text-small text-tertiary">No cross-market anomalies</span></div>`;
-  }
-
-  html += '<div class="dp-intel-grid">';
-  if (cm.offensive_dominance) {
-    const od = cm.offensive_dominance;
-    html += `<div class="dp-intel-item"><span class="text-label">Offensive Dominance</span><span class="text-small mt-1">${od.detected ? `<span class="badge badge--green">${od.side}</span> str: ${(od.strength*100).toFixed(0)}%` : '<span class="text-tertiary">Not detected</span>'}</span></div>`;
-  }
-  if (cm.defensive_signal) {
-    const ds = cm.defensive_signal;
-    html += `<div class="dp-intel-item"><span class="text-label">Defensive Signal</span><span class="text-small mt-1">${ds.detected ? `<span class="badge badge--amber">Active</span> ${(ds.strength*100).toFixed(0)}%` : '<span class="text-tertiary">None</span>'}</span></div>`;
-  }
-  if (cm.handicap_consistency) {
-    const hc = cm.handicap_consistency;
-    html += `<div class="dp-intel-item"><span class="text-label">Handicap Consistency</span><span class="text-small mt-1">${hc.consistent ? '<span class="text-green">Consistent</span>' : `<span class="badge badge--red">${hc.inconsistency_type||'Inconsistent'}</span>`}</span></div>`;
-  }
-  if (cm.btts_totals) {
-    const bt = cm.btts_totals;
-    html += `<div class="dp-intel-item"><span class="text-label">BTTS/Totals</span><span class="text-small mt-1">${bt.agreement ? '<span class="text-green">Agreement</span>' : `<span class="badge badge--amber">${bt.anomaly_type||'Anomaly'}</span>`}</span></div>`;
-  }
-  html += '</div>';
-
-  const reasons = [cm.offensive_dominance?.reasoning, cm.defensive_signal?.reasoning, cm.handicap_consistency?.reasoning, cm.btts_totals?.reasoning].filter(Boolean);
-  if (reasons.length) html += `<div class="text-small text-tertiary mt-2" style="font-style:italic;margin-top:var(--space-2)">${reasons.join(' | ')}</div>`;
-
-  return html;
-}
-
-
-// ═══════════════════════════════════════════════════════════════
-// RENDER: Conditions (Weather + Referee)
+// RENDER: Conditions (the forecast at the ground)
 // ═══════════════════════════════════════════════════════════════
 function renderConditions(m) {
   const w = m.weather||{};
@@ -1845,9 +1789,8 @@ async function loadMatchDetail() {
     document.getElementById('body-context').innerHTML = renderLeagueContext(match, ctxData);
     document.getElementById('body-lineups').innerHTML = renderLineups(match);
     document.getElementById('body-injuries').innerHTML = renderInjuries(match);
-    document.getElementById('body-market').innerHTML = renderMarketIntel(match);
+    document.getElementById('body-market').innerHTML = renderPrices(match);
     document.getElementById('body-factors').innerHTML = renderFactors(match);
-    document.getElementById('body-cross-market').innerHTML = renderCrossMarket(match);
     document.getElementById('body-conditions').innerHTML = renderConditions(match);
     document.getElementById('body-betting').innerHTML = renderBetting(match);
 

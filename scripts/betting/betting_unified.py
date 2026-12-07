@@ -14,10 +14,9 @@ Architecture:
   2. EDGE LAYER      — Model prob vs sharp implied prob, proper overround removal
   3. ODDS LAYER      — Best odds hunting across all bookmakers per selection
   4. STAKE LAYER     — Fractional Kelly (1/4) with caps and variance reduction
-  5. INTELLIGENCE    — Steam moves, sharp/soft divergence, odds movement
-  6. PORTFOLIO       — Correlation handling, max exposure, two-pass diversification
-  7. MONTE CARLO     — Variance simulation with blended probabilities
-  8. OUTPUT          — Professional bet slips with full transparency
+  5. PORTFOLIO       — Correlation handling, max exposure, two-pass diversification
+  6. MONTE CARLO     — Variance simulation with blended probabilities
+  7. OUTPUT          — Professional bet slips with full transparency
 
 Usage:
     python scripts/betting_unified.py                          # Full run
@@ -116,7 +115,6 @@ class BettingConfig:
     #   Sizes proportional to edge: bigger bets on better opportunities, smaller on
     #   thin edges. Safe because overconfident edges are blocked upstream:
     #   - max_edge_pct=8% caps model overconfidence (live: >10% = 38% WR, -EUR133)
-    #   - Intelligence filter kills bets opposed by sharp money
     #   - Per-market min_edge thresholds ensure genuine value
     # "proportional": flat % per bet (simple fallback)
     staking_mode: str = "kelly"
@@ -362,8 +360,6 @@ class ValueBet:
     match_group: str = ""        # For correlation tracking
     is_selected: bool = False    # Final portfolio selection
 
-    # Entry timing (populated by EntryTimingAnalyzer)
-    entry_timing: dict = field(default_factory=dict)
     stake_scale: float = 1.0     # share of the full stake: the incumbent ladder (market_promotion) x the risk gates' cut
     stake_note: str = ""         # why the multiplier is what it is (each of the two that is under 1)
     risk_scale: float = 1.0      # the risk gates' cut alone (risk_controls.money_verdict), applied by apply_risk_cut
@@ -989,26 +985,6 @@ def load_extra_market_odds() -> Dict:
     return all_extra
 
 
-def load_odds_movement() -> Dict:
-    """Load odds movement data (steam moves, line movements)."""
-    p = UPCOMING / "odds_movement.json"
-    if not p.exists():
-        return {}
-    with open(p) as f:
-        data = json.load(f)
-    return data.get("matches", {})
-
-
-def load_bookmaker_analysis() -> Dict:
-    """Load sharp/soft bookmaker divergence analysis."""
-    p = UPCOMING / "bookmaker_analysis.json"
-    if not p.exists():
-        return {}
-    with open(p) as f:
-        data = json.load(f)
-    return data.get("matches", {})
-
-
 # =============================================================================
 # 4. EDGE LAYER -- True probability calculation + edge detection
 # =============================================================================
@@ -1151,22 +1127,12 @@ def calculate_ev(model_prob: float, odds: float) -> float:
     return model_prob * (odds - 1) - (1 - model_prob)
 
 
-def estimate_odds(probability: float) -> float:
-    """Estimate decimal odds from probability (adds ~10% bookmaker margin).
-    (From betting_engine.estimate_odds)
-    """
-    if probability <= 0 or probability >= 1:
-        return 2.0
-    fair_odds = 1 / probability
-    return round(fair_odds * 0.90, 2)
-
-
 # =============================================================================
 # 5. UNIFIED BETTING ENGINE CLASS
 # =============================================================================
 class UnifiedBettingEngine:
     """Unified betting engine consolidating all market scanners, portfolio
-    optimization, intelligence filters, and output.
+    optimization, and output.
 
     Primary logic preserved from ultimate_betting_system.py (the most
     sophisticated), with unique features merged from the other engines.
@@ -1449,9 +1415,8 @@ class UnifiedBettingEngine:
         many were cut.
 
         Called after the books are selected. In ``_make_bet`` (the first
-        version) the cut stake was what the later rules were asked of: a bet
-        penalised by the intelligence filters is dropped under 0.3% of the
-        bankroll, and the exposure caps count stake, so half stakes kept a
+        version) the cut stake was what the later rules were asked of: the
+        stake floor and the exposure caps count stake, so half stakes kept a
         different slate from full ones."""
         cut = 0
         for bet in bets:
@@ -1810,143 +1775,6 @@ class UnifiedBettingEngine:
                 if bet:
                     bets.append(bet)
         return bets
-
-    # -----------------------------------------------------------------
-    # INTELLIGENCE LAYER (steam moves + sharp/soft divergence)
-    # -----------------------------------------------------------------
-    @staticmethod
-    def _bet_to_side(bet: ValueBet) -> str:
-        """Map a bet's selection to 'home', 'draw', or 'away'."""
-        sel = bet.selection.lower()
-        if bet.market == "1X2":
-            if "home" in sel:
-                return "home"
-            elif "draw" in sel:
-                return "draw"
-            else:
-                return "away"
-        elif bet.market == "DC":
-            if "1x" in sel:
-                return "home"
-            elif "x2" in sel:
-                return "away"
-            else:
-                return "home"
-        elif "ah" in bet.market.lower() or bet.market.upper().startswith("DNB"):
-            return "home" if "home" in sel else "away"
-        return "neutral"
-
-    def apply_intelligence_filters(self, all_bets: List[ValueBet],
-                                   odds_movement: Dict,
-                                   bookmaker_analysis: Dict) -> List[ValueBet]:
-        """Apply market intelligence to adjust bet confidence and filter bad bets.
-
-        Two signals, for a bet with a side:
-        1. STEAM MOVES: If sharp money moves against our bet -> penalize heavily
-        2. SHARP/SOFT DIVERGENCE: If sharps agree with us -> boost; disagree -> penalize
-
-        A "CLV kill-switch" stood first until 2026-12-05 (no bets on a market
-        whose last 50 closing-line values averaged below zero). It read a
-        second store (clv_history.json) whose closing prices were looked up by
-        club names alone, on a number that is the entry spread restated (0 of
-        50 below zero on O/U 1.5, 2 of 46 on O/U 2.5: it never fired), and a
-        market it blocked could place no bet to move its own window. The
-        record that decides a market's money is market_promotion's.
-        """
-        filtered = []
-
-        for bet in all_bets:
-            match = bet.match
-            penalty = 1.0
-            intel_notes = []
-            # Steam and sharp/soft divergence are read off the 1X2 price and
-            # say which SIDE the money is on. A totals bet has no side
-            # ("neutral"), and until 2026-12-05 it went through the same
-            # branches: any steam move on the match was "with" it (stake
-            # x1.15), a neutral sharp book "agreed" (x1.10) and a sharp lean
-            # to either club "disagreed" (x0.70).
-            has_side = self._bet_to_side(bet) != "neutral"
-
-            # -- STEAM MOVE CHECK --
-            movement = odds_movement.get(match, {}) if has_side else {}
-            if movement:
-                is_steam = movement.get("is_steam_move", False)
-                is_line_move = movement.get("is_line_move", False)
-                direction = movement.get("direction", "stable")
-
-                if is_steam or is_line_move:
-                    our_side = self._bet_to_side(bet)
-                    move_against = False
-                    if our_side == "home" and "home_drifting" in direction:
-                        move_against = True
-                    elif our_side == "away" and "away_drifting" in direction:
-                        move_against = True
-                    elif our_side == "draw" and "away_strengthening" in direction:
-                        move_against = True
-
-                    if move_against:
-                        if is_steam:
-                            # Hard reject: steam moves against = sharp money
-                            # says we're wrong. Live data: -EUR217 in 2-day
-                            # steam crash. Don't fade sharp money.
-                            intel_notes.append("STEAM_AGAINST_REJECTED")
-                            penalty = 0  # Will be caught by penalty <= 0.2 check below
-                        else:
-                            penalty *= 0.5
-                            intel_notes.append("LINE_MOVE_AGAINST")
-                    elif not move_against and is_steam:
-                        penalty *= 1.15
-                        intel_notes.append("STEAM_WITH")
-
-            # -- SHARP/SOFT DIVERGENCE CHECK --
-            ba = bookmaker_analysis.get(match, {}) if has_side else {}
-            if ba and ba.get("has_sharp_data"):
-                divergence = ba.get("divergence", 0)
-                sharp_dir = ba.get("sharp_direction", "neutral")
-                our_side = self._bet_to_side(bet)
-
-                if divergence > 0.02:
-                    if sharp_dir == our_side:
-                        penalty *= 1.10
-                        intel_notes.append("SHARP_AGREES")
-                    elif sharp_dir != "neutral" and sharp_dir != our_side:
-                        penalty *= 0.7
-                        intel_notes.append("SHARP_DISAGREES")
-
-                sharp_probs = ba.get("sharp_consensus", {})
-                if sharp_probs:
-                    sharp_p_for_side = sharp_probs.get(
-                        f"prob_{our_side[0].upper()}", 0)
-                    if sharp_p_for_side > 0:
-                        model_vs_sharp = bet.model_prob - sharp_p_for_side
-                        if model_vs_sharp > 0.08:
-                            intel_notes.append("MODEL_MUCH_HIGHER_THAN_SHARP")
-                        elif model_vs_sharp < -0.05:
-                            penalty *= 0.5
-                            intel_notes.append("MODEL_BELOW_SHARP")
-
-            # Apply penalty
-            if penalty <= 0.2:
-                continue
-            if penalty != 1.0:
-                if self.cfg.staking_mode == "proportional":
-                    # Proportional: flat sizing, don't scale by penalty.
-                    # Kill threshold: if combined penalties drop below 0.5, remove entirely.
-                    if penalty < 0.5:
-                        continue
-                else:
-                    # Kelly staking: scale stake by penalty
-                    bet.stake_pct = round(bet.stake_pct * penalty, 2)
-                    bet.stake_amount = round(bet.stake_amount * penalty, 2)
-                    bet.expected_profit = round(bet.expected_profit * penalty, 2)
-                    if bet.stake_pct < 0.3:
-                        continue
-
-            bet._intel_notes = intel_notes       # type: ignore
-            bet._intel_penalty = round(penalty, 2)  # type: ignore
-            filtered.append(bet)
-
-        return filtered
 
     # -----------------------------------------------------------------
     # PORTFOLIO OPTIMIZATION (two-pass diversity + selection)
@@ -2342,8 +2170,6 @@ class UnifiedBettingEngine:
         odds_full = load_odds_full()
         goal_preds = load_goal_predictions()
         extra_odds = load_extra_market_odds()
-        movement = load_odds_movement()
-        bk_analysis = load_bookmaker_analysis()
 
         # -- Filter out past matches (prevent betting on already-played games) --
         today_str = now_local().strftime("%Y-%m-%d")
@@ -2372,8 +2198,6 @@ class UnifiedBettingEngine:
         log.info("  Goal preds:     %d matches", len(goal_preds))
         log.info("  Extra odds:     %d matches (BTTS, DC, alt totals, DNB)",
                  len(extra_odds))
-        log.info("  Odds movement:  %d matches (steam/line moves)", len(movement))
-        log.info("  Sharp/soft:     %d matches (bookmaker analysis)", len(bk_analysis))
 
         if not predictions or not odds_full:
             log.error("Missing critical data. Run prediction pipeline first.")
@@ -2518,19 +2342,14 @@ class UnifiedBettingEngine:
                 "`python -m scripts.models.train_over_under --lines 1.5 2.5`, then run the daily pipeline.",
                 len(_nm_matches), len(self.no_model_lines), ", ".join(_nm_matches[:3]))
 
-        # -- Apply intelligence filters --
-        pre_intel = len(all_bets)
-        if movement or bk_analysis:
-            log.info("\nApplying market intelligence filters...")
-            all_bets = self.apply_intelligence_filters(
-                all_bets, movement, bk_analysis)
-            removed = pre_intel - len(all_bets)
-            adjusted = sum(1 for b in all_bets
-                           if hasattr(b, '_intel_penalty') and b._intel_penalty != 1.0)
-            log.info("  Removed: %d bets (sharp money against)", removed)
-            log.info("  Adjusted: %d bets (stake modified)", adjusted)
-            log.info("  Remaining: %d value bets", len(all_bets))
-
+        # No market-movement rule stands between the edge and the slip. Until
+        # 2026-12-07 a bet with a side (1X2, double chance, draw no bet: all
+        # off) was refused on a "steam" move against it and scaled x1.15 /
+        # x1.10 / x0.7 / x0.5 on the side the sharp book leaned to. Measured on
+        # every priced match since 2019-20 (2,789): a move of two points or
+        # more says nothing about the result against the price it moved TO
+        # (|z| <= 1.5 in all four directions), and Pinnacle is level with the
+        # market average (log-loss z -0.5; two points apart on 0.2% of matches).
         self.all_bets = all_bets
         self._log_near_misses()
 
@@ -2554,47 +2373,6 @@ class UnifiedBettingEngine:
         # -- Generate bet slip --
         slip = self.generate_bet_slip(selected)
         self.slip = slip
-
-        # -- Entry timing: AVOID = hard block, WAIT = keep but flag --
-        try:
-            from scripts.betting.entry_timer import EntryTimingAnalyzer
-            analyzer = EntryTimingAnalyzer()
-            if analyzer.load_snapshots() > 0:
-                to_remove = []
-                for bet in selected:
-                    sel = bet.selection.lower()
-                    if "home" in sel or "1x" in sel:
-                        outcome = "home"
-                    elif "draw" in sel:
-                        outcome = "draw"
-                    elif "away" in sel or "x2" in sel:
-                        outcome = "away"
-                    else:
-                        continue
-                    rec = analyzer.recommend_entry(
-                        bet.match, outcome, model_prob=bet.model_prob,
-                    )
-                    bet.entry_timing = rec
-                    if rec.get("action") == "AVOID":
-                        log.info("  TIMING BLOCK: %s %s — AVOID (%s)",
-                                 bet.match, bet.selection, rec.get("reason", ""))
-                        to_remove.append(bet)
-                    elif rec.get("action") == "WAIT":
-                        log.info("  TIMING: %s %s — WAIT (%s)",
-                                 bet.match, bet.selection, rec.get("reason", ""))
-                # Remove AVOID bets from selected
-                if to_remove:
-                    selected = [b for b in selected if b not in to_remove]
-                    log.info("Removed %d bets flagged AVOID by entry timer", len(to_remove))
-                    # Rebuild slip. Until 2026-12-05 this built BetSlip with two
-                    # keywords the dataclass does not have; the TypeError landed in
-                    # the debug-level except below and the AVOID bet stayed on the slip.
-                    # `selected` still holds the paper selections (the slip splits
-                    # them): adding slip.paper_bets again listed each one twice.
-                    slip = self.generate_bet_slip(selected)
-                    self.slip = slip
-        except Exception as e:
-            log.debug("Entry timing enrichment skipped: %s", e)
 
         return slip, all_bets
 
@@ -2682,21 +2460,6 @@ def print_bet_slip(engine: UnifiedBettingEngine, slip: BetSlip,
                   f"  |  Kelly: {bet.kelly_adj:.2%}")
             print(f"     EV: {bet.ev_per_unit:+.2%}/unit  |  "
                   f"Win: +{potential:.0f}  |  Lose: -{bet.stake_amount:.0f}")
-
-            intel = getattr(bet, '_intel_notes', [])
-            penalty = getattr(bet, '_intel_penalty', 1.0)
-            if intel:
-                notes_str = " ".join(intel)
-                adj_str = f" (stake x{penalty})" if penalty != 1.0 else ""
-                print(f"     Intel: {notes_str}{adj_str}")
-
-            # Entry timing recommendation
-            timing = getattr(bet, 'entry_timing', {})
-            if timing and timing.get("action"):
-                action = timing["action"]
-                emoji = {"ENTER_NOW": "\u2705", "WAIT": "\u26a0\ufe0f", "AVOID": "\u274c"}.get(action, "")
-                conf = timing.get("confidence", 0)
-                print(f"     Timing: {emoji} {action} ({conf:.0%}) — {timing.get('reason', '')[:80]}")
 
     # Portfolio Summary
     n = len(slip.bets)

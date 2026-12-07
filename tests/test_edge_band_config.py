@@ -160,28 +160,6 @@ def test_the_stake_is_the_kelly_fraction_under_the_cap_with_no_bucket_multiplier
         assert bet.stake_pct == round(min(bet.kelly_adj * 100, cap), 2)
 
 
-def test_a_totals_bet_is_not_scaled_by_the_side_the_money_is_on(monkeypatch):
-    """Steam and sharp/soft divergence are read off the 1X2 price. A totals
-    bet has no side and went through the same branches: any steam move was
-    "with" it (x1.15), a sharp lean to either club "disagreed" (x0.70)."""
-    engine = UnifiedBettingEngine()
-    bet = _on(engine, SATURDAY)
-    before = (bet.stake_pct, bet.stake_amount)
-    steam = {"Inter vs Milan": {"is_steam_move": True, "is_line_move": True, "direction": "home_drifting"}}
-    sharp = {"Inter vs Milan": {"has_sharp_data": True, "divergence": 0.05, "sharp_direction": "away",
-                                "sharp_consensus": {"prob_H": 0.30, "prob_D": 0.28, "prob_A": 0.42}}}
-    (kept,) = engine.apply_intelligence_filters([bet], steam, sharp)
-    assert (kept.stake_pct, kept.stake_amount) == before
-    assert kept._intel_notes == [] and kept._intel_penalty == 1.0
-
-    # a bet WITH a side still answers to them: steam against the home win refuses it
-    engine.cfg.market_rules["1X2"] = dict(engine.cfg.market_rules["1X2"], enabled=True)
-    # 1X2 is shrunk to 0.6: (0.56 - 0.44) * 0.6 = 7.2 points, inside its [6, 8]
-    home = engine._make_bet("Inter vs Milan", SATURDAY, "1X2", "Home", 0.56, 0.44, 2.20, "Pinnacle", 2.20, 2.15, 5)
-    assert home is not None, engine.near_misses
-    assert engine.apply_intelligence_filters([home], steam, {}) == []
-
-
 def test_of_two_lines_on_a_match_the_one_with_more_expected_profit_is_kept(tmp_path, monkeypatch):
     """The order was a 0-100 "confidence score" typed from the same buckets
     (30 points for an edge of 3-5, 25 for odds of 2.00-2.50)."""
@@ -284,19 +262,3 @@ def test_the_open_bets_band_is_the_same_reader():
     assert _ou_line_band("O/U 2.5", "Over 2.5")["max_edge_pct"] == 10.0
 
 
-def test_a_draw_no_bet_has_a_side():
-    """It fell through to "neutral" with the totals: harmless while every bet
-    went through the steam branches, a skipped check once only a bet with a
-    side does. Off today; this is for the day it is not."""
-    from scripts.betting.betting_unified import ValueBet
-
-    def side(market, selection):
-        bet = UnifiedBettingEngine()._make_bet(
-            "Inter vs Milan", SATURDAY, "O/U 2.5", "Over 2.5", 0.483, 0.40, 2.45, "Pinnacle", 2.45, 2.40, 5,
-            min_edge_override=7.0)
-        assert isinstance(bet, ValueBet)
-        bet.market, bet.selection = market, selection
-        return UnifiedBettingEngine._bet_to_side(bet)
-
-    assert side("DNB", "DNB Home") == "home" and side("DNB", "DNB Away") == "away"
-    assert side("O/U 2.5", "Over 2.5") == "neutral"

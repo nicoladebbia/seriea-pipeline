@@ -91,7 +91,6 @@
   .vb-badge--won   { background:var(--green-muted); color:var(--green); }
   .vb-badge--lost  { background:var(--red-muted); color:var(--red); }
   .vb-badge--open  { background:var(--amber-muted); color:var(--amber); }
-  .vb-badge--steam { background:var(--red-muted); color:var(--red); animation:pulse 2s infinite; }
   .vb-badge--conf-high { background:var(--green-muted); color:var(--green); }
   .vb-badge--conf-med  { background:var(--amber-muted); color:var(--amber); }
   .vb-badge--conf-low  { background:rgba(113,113,122,0.1); color:var(--text-tertiary); }
@@ -828,7 +827,6 @@ function renderMatchesGrid() {
         ${(() => {
           const valueBets = (m.bets || []).filter(b => b.value_pct > 0);
           const bestEdge = valueBets.length ? Math.max(...valueBets.map(b => b.value_pct || b.edge_pct || 0)) : 0;
-          const steamDetected = m.market_intelligence?.steam_detected || false;
           return `<div class="card-right" style="min-width:110px;text-align:right;">
             ${valueBets.length > 0 ? `
               <div style="font-size:11px;font-weight:700;color:var(--green);">
@@ -837,9 +835,7 @@ function renderMatchesGrid() {
               <div style="margin-top:3px;height:4px;border-radius:2px;background:var(--bg-tertiary);overflow:hidden;">
                 <div style="height:100%;width:${Math.min(bestEdge*10,100)}%;background:var(--green);border-radius:2px;"></div>
               </div>
-              ${steamDetected ? '<span style="font-size:8px;color:var(--red);font-weight:700;">🔥 STEAM</span>' : ''}
             ` : '<div style="font-size:10px;color:var(--text-tertiary);">no value</div>'}
-            ${m.odds_movement?.is_steam_move ? '<span style="font-size:9px;color:var(--red);font-weight:700;">🔥</span>' : m.odds_movement?.direction?.includes('strengthening') ? '<span style="font-size:8px;color:var(--text-tertiary);">📈 ' + m.odds_movement.direction.replace('_strengthening','').replace('_',' ') + '</span>' : ''}
             <div id="bets-badge-${esc(mk)}" style="margin-top:4px;"></div>
           </div>`;
         })()}
@@ -1074,33 +1070,23 @@ function renderTabOverview(m) {
 // ---- Tab 2: Markets ----
 function renderTabMarkets(m, mk) {
   let html = '';
+  // The prices as they are: no "moving toward" line, no divergence badge, no market
+  // score. A move, or a gap between books, says nothing about the result beyond
+  // the price itself (measured on every priced match since 2019-20).
   const om = m.odds_movement || {};
   const ba = m.bookmaker_analysis || {};
-  const cm = m.cross_market || {};
 
   const curH = om.current_home || 0, curD = om.current_draw || 0, curA = om.current_away || 0;
-  const openH = om.opening_home || 0, openA = om.opening_away || 0;
   if (curH || curA) {
     const fav = curH < curA ? m.home_team : curA < curH ? m.away_team : 'Neither';
     const favOdds = Math.min(curH || 99, curA || 99);
     const favProb = favOdds > 0 ? (1/favOdds*100).toFixed(0) : '?';
-    let drift = '';
-    if (openH && openA) {
-      const hShift = curH - openH, aShift = curA - openA;
-      if (Math.abs(hShift) > 0.05 || Math.abs(aShift) > 0.05) {
-        const toward = hShift < -0.05 ? m.home_team : aShift < -0.05 ? m.away_team : '';
-        if (toward) drift = `<span style="color:var(--emerald);font-size:10px;margin-left:var(--space-2);">Odds drifting toward ${toward}</span>`;
-      }
-    }
-    const divBadge = (ba.divergence||0) > 3
-      ? `<span class="vb-badge vb-badge--steam" style="margin-left:var(--space-2);">Sharp/Soft divergence ${(ba.divergence).toFixed(1)}%</span>` : '';
 
     html += `<div class="vb-inner-card" style="margin-bottom:var(--space-4);">
       <div class="vb-flex" style="flex-wrap:wrap;gap:4px;">
         <span style="font-size:12px;color:var(--text-tertiary);">Market favourite:</span>
         <span style="font-size:14px;font-weight:700;color:var(--text-primary);">${fav}</span>
         <span style="font-size:12px;color:var(--text-tertiary);">@${favOdds.toFixed(2)} (${favProb}% implied)</span>
-        ${drift}${divBadge}
       </div>
     </div>`;
   }
@@ -1113,14 +1099,13 @@ function renderTabMarkets(m, mk) {
       const cur = om['current_'+key] || 0;
       const open = om['opening_'+key] || 0;
       const shift = cur - open;
-      const shorten = shift < -0.05 ? 'var(--green)' : shift > 0.05 ? 'var(--red)' : 'var(--text-tertiary)';
-      const arrow = shift < -0.05 ? '\u2193' : shift > 0.05 ? '\u2191' : '\u2194';
+      const arrow = shift < -0.005 ? '\u2193' : shift > 0.005 ? '\u2191' : '\u2194';
       const implP = cur > 0 ? (1/cur*100).toFixed(0) : '?';
       html += `<div class="vb-inner-card" style="text-align:center;">
         <div style="font-size:10px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${team}</div>
         <div class="vb-mono" style="font-size:18px;font-weight:700;color:var(--text-primary);">${cur.toFixed(2)}</div>
         <div style="font-size:10px;color:var(--text-tertiary);">${implP}% implied</div>
-        ${open ? `<div style="font-size:10px;color:${shorten};">${arrow} was ${open.toFixed(2)}</div>` : ''}
+        ${open ? `<div style="font-size:10px;color:var(--text-tertiary);">${arrow} was ${open.toFixed(2)}</div>` : ''}
       </div>`;
     }
     html += `</div></div>`;
@@ -1133,7 +1118,7 @@ function renderTabMarkets(m, mk) {
     html += `<div style="margin-bottom:var(--space-4);"><div style="font-size:10px;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-tertiary);margin-bottom:var(--space-2);">Sharp vs Recreational Bookmakers</div>
     <div class="vb-grid-2">
       <div class="vb-inner-card" style="border-color:rgba(34,211,238,0.2);">
-        <div style="font-size:10px;color:var(--emerald);font-weight:600;margin-bottom:var(--space-2);">SHARP (${ba.sharp_count || 0} books)</div>
+        <div style="font-size:10px;color:var(--emerald);font-weight:600;margin-bottom:var(--space-2);">SHARP (${sc.source_count ?? ba.sharp_count ?? 0} books)</div>
         <div style="font-size:9px;color:var(--text-tertiary);margin-bottom:4px;">Professional bookmakers</div>`;
     for (const [k, lbl, col] of [['home','H','var(--accent)'],['draw','D','var(--amber)'],['away','A','var(--red)']]) {
       const p = ((sc[k]||sc['prob_'+lbl.charAt(0)]||0)*100);
@@ -1145,7 +1130,7 @@ function renderTabMarkets(m, mk) {
     }
     html += `</div>
       <div class="vb-inner-card">
-        <div style="font-size:10px;color:var(--text-secondary);font-weight:600;margin-bottom:var(--space-2);">RECREATIONAL (${(ba.bookmakers_total||0) - (ba.sharp_count||0)} books)</div>
+        <div style="font-size:10px;color:var(--text-secondary);font-weight:600;margin-bottom:var(--space-2);">RECREATIONAL (${so.source_count ?? ba.soft_count ?? 0} books)</div>
         <div style="font-size:9px;color:var(--text-tertiary);margin-bottom:4px;">General public bookmakers</div>`;
     for (const [k, lbl, col] of [['home','H','var(--accent)'],['draw','D','var(--amber)'],['away','A','var(--red)']]) {
       const p = ((so[k]||so['prob_'+lbl.charAt(0)]||0)*100);
@@ -1156,26 +1141,6 @@ function renderTabMarkets(m, mk) {
       </div>`;
     }
     html += `</div></div></div>`;
-  }
-
-  // Cross-market signals
-  if (cm.signals_count) {
-    html += `<div class="vb-inner-card" style="margin-bottom:var(--space-4);">
-      <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-tertiary);margin-bottom:var(--space-2);">Cross-Market Signals</div>
-      <div class="vb-flex" style="flex-wrap:wrap;gap:var(--space-2);">`;
-    if (cm.offensive_dominance) {
-      const od = cm.offensive_dominance;
-      const odLbl = od > 0.3 ? 'Strong home attack signal' : od < -0.3 ? 'Strong away attack signal' : 'Balanced attack';
-      const odCol = od > 0.3 ? 'var(--accent)' : od < -0.3 ? 'var(--red)' : 'var(--text-tertiary)';
-      html += `<span style="font-size:10px;background:var(--bg-primary);color:${odCol};padding:4px 8px;border-radius:var(--radius-sm);">${odLbl}</span>`;
-    }
-    if (cm.defensive_signal) {
-      const ds = cm.defensive_signal;
-      const dsLbl = ds > 0.3 ? 'Tight defensive match' : ds < -0.3 ? 'Open/attacking match' : 'Normal defensive profile';
-      html += `<span style="font-size:10px;background:var(--bg-primary);color:var(--text-secondary);padding:4px 8px;border-radius:var(--radius-sm);">${dsLbl}</span>`;
-    }
-    if (cm.has_anomaly) html += `<span style="font-size:10px;background:var(--amber-muted);color:var(--amber);padding:4px 8px;border-radius:var(--radius-sm);font-weight:500;">Market anomaly detected</span>`;
-    html += `</div></div>`;
   }
 
   // Per-bookmaker odds
@@ -1228,52 +1193,6 @@ function renderTabMarkets(m, mk) {
       </tr>`;
     }
     html += `</tbody></table></div></details>`;
-  }
-
-  // Market Intelligence
-  const mi2 = m.market_intelligence || {};
-  if (mi2.composite_score !== undefined) {
-    const score = mi2.composite_score || 0;
-    const pct2 = Math.abs(score) * 100;
-    let verdict, verdictCol;
-    if (score >= 0.7) { verdict = 'Very strong market signal'; verdictCol = 'var(--green)'; }
-    else if (score >= 0.4) { verdict = 'Moderate market signal'; verdictCol = 'var(--emerald)'; }
-    else if (score >= 0.2) { verdict = 'Weak market signal'; verdictCol = 'var(--amber)'; }
-    else { verdict = 'No clear market signal'; verdictCol = 'var(--text-tertiary)'; }
-    const dir = mi2.sharp_direction || mi2.movement_direction || '';
-    const dirText = dir ? ` \u2014 Market leans <span style="font-weight:600;color:var(--text-primary);">${dir}</span>` : '';
-    html += `<div class="vb-inner-card" style="margin-bottom:var(--space-4);">
-      <div class="vb-flex-between" style="margin-bottom:var(--space-2);">
-        <span style="font-size:12px;font-weight:600;color:${verdictCol};">${verdict}</span>
-        ${mi2.steam_detected ? '<span class="vb-badge vb-badge--steam">STEAM MOVE</span>' : ''}
-      </div>
-      <div class="vb-flex" style="gap:var(--space-3);margin-bottom:var(--space-2);">
-        <div class="vb-mono" style="font-size:28px;font-weight:700;color:${verdictCol};">${pct2.toFixed(0)}</div>
-        <div style="flex:1;">
-          <div style="width:100%;background:var(--bg-primary);border-radius:4px;height:10px;">
-            <div style="height:10px;border-radius:4px;transition:width 0.3s;width:${pct2}%;background:${score >= 0.4 ? 'var(--green)' : score >= 0.2 ? 'var(--amber)' : 'var(--text-tertiary)'};"></div>
-          </div>
-        </div>
-      </div>
-      <div style="font-size:12px;color:var(--text-tertiary);">${dirText}</div>
-    </div>`;
-    const components = mi2.score_components || {};
-    const compEntries = Object.entries(components).filter(([k, v]) => v !== 0 && v !== null);
-    if (compEntries.length) {
-      const compLabels = { 'sharp_soft_divergence': 'Sharp vs recreational disagree', 'line_move': 'Odds moved since opening', 'steam_move': 'Rapid odds shift (steam)', 'cross_market': 'Cross-market signals aligned', 'offensive_dominance': 'Attack/defense market signals', 'handicap_inconsistency': 'HC odds inconsistent with 1X2' };
-      html += `<details style="margin-bottom:var(--space-4);"><summary style="font-size:12px;color:var(--text-tertiary);cursor:pointer;padding:4px 0;">Signal breakdown</summary><div class="vb-space-y" style="margin-top:4px;">`;
-      for (const [k, v] of compEntries) {
-        const label = compLabels[k] || k.replace(/_/g, ' ');
-        const absV = Math.abs(v);
-        const col = absV > 0.3 ? 'var(--green)' : absV > 0.1 ? 'var(--amber)' : 'var(--text-tertiary)';
-        html += `<div class="vb-flex" style="gap:var(--space-2);">
-          <div style="flex:1;font-size:12px;color:var(--text-secondary);">${label}</div>
-          <div style="width:80px;background:var(--bg-primary);border-radius:3px;height:6px;"><div style="height:6px;border-radius:3px;background:var(--emerald);opacity:0.6;width:${(absV*100).toFixed(0)}%;"></div></div>
-          <span class="vb-mono" style="font-size:10px;color:${col};width:32px;text-align:right;">${(absV*100).toFixed(0)}</span>
-        </div>`;
-      }
-      html += `</div></details>`;
-    }
   }
 
   // Extended Markets
@@ -1736,13 +1655,11 @@ function renderTabBets(m) {
           <span style="font-size:14px;font-weight:700;color:var(--text-primary);">${bet.selection || bet.bet || ''}</span>
         </div>
         <span class="vb-mono" style="font-size:20px;font-weight:700;color:var(--text-primary);">${(bet.odds||0).toFixed(2)}</span>
-        ${bet.entry_timing?.action ? `<span class="vb-badge${bet.entry_timing.action === 'ENTER_NOW' ? ' vb-badge--value' : ''}" style="font-size:9px;margin-left:6px;">${bet.entry_timing.action === 'ENTER_NOW' ? '⚡ NOW' : '⏳ WAIT'}</span>` : ''}
       </div>
       ${probBar(bet.our_probability || 0, impliedProb, bet.selection || bet.bet || '')}
       <div style="margin:6px 0;padding:6px 8px;background:var(--bg-primary);border-radius:var(--radius-sm);font-size:10px;line-height:1.6;">
         ${m.home_form_last5 ? `<div style="color:var(--text-secondary);">📊 ${m.home_team||''}: ${m.home_form_last5} · ${m.away_team||''}: ${m.away_form_last5}</div>` : ''}
         ${m.h2h ? `<div style="color:var(--text-secondary);">⚔️ H2H: ${m.h2h.home_wins||0}W-${m.h2h.draws||0}D-${m.h2h.away_wins||0}L · avg ${((m.h2h.home_goals_avg||0)+(m.h2h.away_goals_avg||0)).toFixed(1)} goals</div>` : ''}
-        ${m.market_intelligence?.sharp_direction && m.market_intelligence.sharp_direction !== 'neutral' ? `<div style="color:${m.market_intelligence.steam_detected ? 'var(--red)' : 'var(--text-secondary)'};">${m.market_intelligence.steam_detected ? '🔥' : '📈'} Sharp: ${m.market_intelligence.sharp_direction}${m.market_intelligence.steam_detected ? ' (STEAM)' : ''}</div>` : ''}
       </div>
       <div class="vb-grid-4" style="margin-top:var(--space-2);text-align:center;">
         <div><div style="font-size:10px;color:var(--text-tertiary);">Stake</div><div class="vb-mono" style="font-size:14px;">\u20ac${(bet.stake||0).toFixed(1)}</div></div>

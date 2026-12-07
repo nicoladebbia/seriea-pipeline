@@ -42,13 +42,11 @@
   /* Badge overrides for compact view */
   .dash-badge { font-size:9px; padding:1px 6px; border-radius:3px; font-weight:600; }
   .dash-badge--value { background:rgba(74,222,128,0.15); color:var(--green); }
-  .dash-badge--steam { background:rgba(248,113,113,0.15); color:var(--red); }
 
   /* Stale-data guard: when odds > 24h old, mute edge + flag columns and strike
-     through the value/steam badges so the table reads as not-actionable. The
+     through the value badge so the table reads as not-actionable. The
      attribute is toggled from the stale-banner logic in the scripts block. */
-  #matches-container[data-stale="1"] .dash-badge--value,
-  #matches-container[data-stale="1"] .dash-badge--steam {
+  #matches-container[data-stale="1"] .dash-badge--value {
     text-decoration: line-through;
     opacity: 0.4;
   }
@@ -355,16 +353,13 @@ function renderMatchRow(m, idx) {
   if (!m.commence_time && m.date && m.time) {
     m.commence_time = m.date + 'T' + m.time + ':00Z';
   }
-  const mi = m.market_intelligence || {};
-  const om = m.odds_movement || {};
-  const hasSteam = mi.steam_detected || om.is_steam_move;
-
-  // Badges — only the ones that carry betting information stay on the main row
+  // Badges — only the ones that carry betting information stay on the main row.
+  // No price-movement badge: it flagged a 1X2 price that had moved 0.15 odds points, and a
+  // move says nothing about the result beyond the price it moved to (2,789 matches).
   const leagueBadge = LEAGUE_BADGE_MAP[m.league || 'serie_a'] || '';
   let rowBadges = '';
   if (m.lineup_source === 'confirmed') rowBadges += '<span class="dash-badge dash-badge--confirmed">XI</span> ';
   if (m._lineup_impact_badge) rowBadges += m._lineup_impact_badge + ' ';
-  if (hasSteam) rowBadges += '<span class="dash-badge dash-badge--steam">STEAM</span> ';
 
   const matchRaw = m.match || `${m.home_team} vs ${m.away_team}`;
 
@@ -647,7 +642,7 @@ function renderDashboard(data) {
     // Quick strip reads the SAME ages/thresholds as the header dots (was a third clock with a 12h bar)
     (() => {
       const qf = document.getElementById('quick-freshness'); if (!qf) return;
-      const ages = [['odds', _minsAgo(data.odds_fetched_at)], ['preds', _minsAgo(data.predictions_generated_at)], ['market', _minsAgo(data.market_intelligence_at)]].filter(a => a[1] != null);
+      const ages = [['odds', _minsAgo(data.odds_fetched_at)], ['preds', _minsAgo(data.predictions_generated_at)]].filter(a => a[1] != null);
       if (!ages.length) { qf.innerHTML = '<span style="color:var(--text-tertiary)">freshness unknown</span>'; return; }
       const worst = ages.reduce((w, a) => a[1] > w[1] ? a : w);
       const col = worst[1] < 60 ? 'var(--green)' : worst[1] < 360 ? 'var(--amber)' : 'var(--red)';
@@ -679,7 +674,6 @@ function renderDashboard(data) {
         <span style="color:#9ca3af">${data.match_count} matches</span>
         <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dotColor(data.odds_fetched_at)}"></span><span style="color:#9ca3af">Odds${data.odds_source === 'football-data.co.uk' ? ' (free price file)' : ''}:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(data.odds_fetched_at)}</span></span>
         <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dotColor(data.predictions_generated_at)}"></span><span style="color:#9ca3af">Preds:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(data.predictions_generated_at)}</span></span>
-        <span style="display:inline-flex;align-items:center;gap:3px"><span style="width:6px;height:6px;border-radius:50%;background:${dotColor(data.market_intelligence_at)}"></span><span style="color:#9ca3af">Market:</span><span style="color:#e5e7eb;font-family:monospace">${fmtAge(data.market_intelligence_at)}</span></span>
       `;
 
       // Show prominent stale-data banner only when data is meaningfully stale
@@ -688,14 +682,12 @@ function renderDashboard(data) {
         const fmtMins = (m) => { const h = Math.floor(m/60), r = m%60; return h > 0 ? (r > 0 ? `${h}h ${r}m` : `${h}h`) : `${m}min`; };
         const oddsAge = data.odds_fetched_at ? Math.round((Date.now() - new Date(data.odds_fetched_at).getTime()) / 60000) : null;
         const predsAge = data.predictions_generated_at ? Math.round((Date.now() - new Date(data.predictions_generated_at).getTime()) / 60000) : null;
-        const marketAge = data.market_intelligence_at ? Math.round((Date.now() - new Date(data.market_intelligence_at).getTime()) / 60000) : null;
 
         const staleThreshold = 180;       // 3h = banner appears (soft warn)
         const doNotBetThreshold = 1440;   // 24h = edges become fiction, mark container + harden banner
         const staleParts = [];
         if (oddsAge && oddsAge > staleThreshold) staleParts.push(`Odds ${fmtMins(oddsAge)} old`);
         if (predsAge && predsAge > staleThreshold) staleParts.push(`Predictions ${fmtMins(predsAge)} old`);
-        if (marketAge && marketAge > staleThreshold) staleParts.push(`Market intel ${fmtMins(marketAge)} old`);
 
         const matchesContainer = document.getElementById('matches-container');
         const doNotBet = (oddsAge && oddsAge > doNotBetThreshold) || (predsAge && predsAge > doNotBetThreshold);

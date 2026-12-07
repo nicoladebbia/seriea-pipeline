@@ -125,8 +125,7 @@ def identify_all_factors(match: Dict, form_data: Dict, weather_data: Dict) -> Di
         elif f == "derby":
             neutral_factors.append(f)
 
-    weather_impact = weather_data.get(key, {}).get("impact", {})
-    neutral_factors.extend(weather_impact.get("factors", []))
+    neutral_factors.extend(weather_data.get(key, {}).get("labels", []))
 
     return {
         "home_factors": home_factors,
@@ -134,5 +133,4 @@ def identify_all_factors(match: Dict, form_data: Dict, weather_data: Dict) -> Di
         "neutral_factors": neutral_factors,
         "n_home_factors": len(home_factors),
         "n_away_factors": len(away_factors),
-        "weather": weather_impact,
     }

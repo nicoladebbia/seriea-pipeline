@@ -43,7 +43,6 @@ FRESHNESS_LIMITS = {
     "odds_movement.json": 12,
     "current_form.json": 48,
     "standings.json": 48,
-    "market_intelligence.json": 24,
     "lineup_predictions.json": 48,
     "weather.json": 48,
     "bookmaker_analysis.json": 24,
@@ -381,7 +380,6 @@ def _check_cross_coverage(issues: dict[str, list]) -> None:
     supplementary = {
         "weather.json": "info",
         "current_form.json": "warning",
-        "market_intelligence.json": "info",
     }
     soon = (now_utc() + timedelta(days=1)).strftime("%Y-%m-%d")
 

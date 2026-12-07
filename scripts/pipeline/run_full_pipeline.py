@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """FULL BETTING PIPELINE RUNNER
 
-The scheduled run: odds, market intelligence, predictions, the goal rows, the
+The scheduled run: odds, the books' prices side by side, predictions, the goal rows, the
 betting engine, settlement and the feedback steps.
 
 A step's number is its NAME in the log and the docs, not its position: deleted
@@ -15,8 +15,6 @@ this list and the code disagree.
  4    Save per-bookmaker data
  5    Bookmaker analysis (sharp / soft divergence)
  6    Track odds movement
- 7    Cross-market analysis
- 8    Market intelligence aggregation
  9    Fetch confirmed lineups
 10    Fetch injury data
 11    Ensemble predictions
@@ -117,7 +115,7 @@ def step(num: float, name: str):
 
     ``num`` is the step's NAME, not its position: the docs and the log
     history say "Step 24" for the betting engine, and steps deleted since
-    (3, 15 to 18, 20, 21, 27, 30) left gaps. The header used to read
+    (3, 7, 8, 15 to 18, 20, 21, 27, 30) left gaps. The header used to read
     "[19/31]", a count of steps that no run had.
     """
     # Log duration of previous step
@@ -480,12 +478,41 @@ def _is_data_stale(filepath: Path, max_age_hours: float) -> bool:
         return True
 
 
-def _run_market_analysis(odds: dict, summary: dict):
-    """Run bookmaker analysis, odds tracking, cross-market, and market intelligence.
+def _take_price_movement(odds: dict | None) -> dict:
+    """Keep a dated copy of the 1X2 prices in hand and take each price's
+    movement again (odds_movement.json). Returns the movement per match.
 
-    These are all LOCAL computations on already-fetched odds data — zero API credits.
-    They produce the bookmaker_analysis.json, odds_movement.json, cross_market_signals.json,
-    and market_intelligence.json files that the dashboard reads.
+    The one place the runs do it: the incremental chain, the parallel full run
+    and the sequential one each carried a copy, and each left the movement
+    file alone when it held no price. With no 1X2 price in hand the tracker
+    reads the odds file itself, and writes an empty file when that holds none
+    either: the movement on disk is always that of the prices on disk. No copy
+    of the prices is kept by a run that holds none.
+    """
+    from scripts.data.odds_tracker import analyze_movements, save_snapshot
+
+    simple_odds = {}
+    for mk, md in (odds or {}).items():
+        h2h = md.get("h2h")
+        if h2h:
+            simple_odds[mk] = {"home": h2h["home"], "draw": h2h["draw"], "away": h2h["away"]}
+    if simple_odds:
+        save_snapshot(simple_odds)
+    return analyze_movements(simple_odds or None)
+
+
+def _run_market_analysis(odds: dict, summary: dict):
+    """The books' prices side by side, and how each price moved between captures.
+
+    LOCAL arithmetic on the odds already fetched (no API credit):
+    bookmaker_analysis.json and odds_movement.json, which the pages read.
+
+    Two more steps stood here until 2026-12-07: "cross-market signals" (typed
+    thresholds over the day's raw prices: "offensive dominance" fired on half
+    of all priced matches, "defensive signal" on 40%) and a 0-1 "market
+    intelligence" score averaged from them. Measured on every priced match
+    since 2019-20 (2,788): Over landed 58.8% where the price said 57.8%
+    (z +0.7), Under 55.2% against 55.2%. They said what the price says.
     """
     # Bookmaker analysis (sharp vs soft consensus)
     print(f"    Bookmaker analysis...")
@@ -505,48 +532,12 @@ def _run_market_analysis(odds: dict, summary: dict):
     # Odds movement tracking
     print(f"    Odds movement...")
     try:
-        from scripts.data.odds_tracker import analyze_movements, save_snapshot
-        if odds:
-            simple_odds = {}
-            for mk, md in odds.items():
-                h2h = md.get("h2h")
-                if h2h:
-                    simple_odds[mk] = {"home": h2h["home"], "draw": h2h["draw"], "away": h2h["away"]}
-            if simple_odds:
-                save_snapshot(simple_odds)
-                movements = analyze_movements(simple_odds)
-                n_steam = sum(1 for m in movements.values() if m.get("is_steam_move"))
-                print(f"      {len(movements)} matches tracked{f', {n_steam} STEAM' if n_steam else ''}")
-                summary["odds_movement_updated"] = True
+        movements = _take_price_movement(odds)
+        print(f"      {len(movements)} matches tracked")
+        summary["odds_movement_updated"] = True
     except Exception as e:
         print(f"      Odds movement warning: {e}")
-        log.debug(f"Incremental odds movement: {e}")
-
-    # Cross-market analysis
-    print(f"    Cross-market signals...")
-    try:
-        from features.cross_market_analysis import run_cross_market_analysis
-        cm = run_cross_market_analysis()
-        if cm:
-            anomalies = sum(1 for r in cm.values() if r.get("has_anomaly"))
-            print(f"      {len(cm)} matches{f', {anomalies} anomalies' if anomalies else ''}")
-            summary["cross_market_updated"] = True
-    except Exception as e:
-        print(f"      Cross-market warning: {e}")
-        log.debug(f"Incremental cross-market: {e}")
-
-    # Market intelligence aggregation
-    print(f"    Market intelligence...")
-    try:
-        from features.market_intelligence import run_market_intelligence
-        mi = run_market_intelligence()
-        if mi:
-            actionable = sum(1 for r in mi.values() if r.get("composite_score", 0) > 0.3)
-            print(f"      {len(mi)} matches{f', {actionable} actionable' if actionable else ''}")
-            summary["market_intelligence_updated"] = True
-    except Exception as e:
-        print(f"      Market intelligence warning: {e}")
-        log.debug(f"Incremental market intelligence: {e}")
+        log.warning(f"Odds movement not taken: {e}")
 
     # Re-merge EPL data into shared files (Serie A steps above overwrite them)
     print(f"    EPL market data merge...")
@@ -557,23 +548,13 @@ def _run_market_analysis(odds: dict, summary: dict):
             _merge_matches,
             _save_json,
             generate_epl_bookmaker_analysis,
-            generate_epl_cross_market_signals,
-            generate_epl_market_intelligence,
             get_epl_predictions,
         )
         if get_epl_predictions():
             bk = generate_epl_bookmaker_analysis()
-            cm = generate_epl_cross_market_signals()
-            mi_epl = generate_epl_market_intelligence(bk, cm)
-            for fname, data, ts_key in [
-                ("bookmaker_analysis.json", bk, "analyzed_at"),
-                ("cross_market_signals.json", cm, "analyzed_at"),
-                ("market_intelligence.json", mi_epl, "analyzed_at"),
-            ]:
-                existing = _load_json(UPCOMING_DIR / fname)
-                merged = _merge_matches(existing, data, ts_key)
-                _save_json(UPCOMING_DIR / fname, merged)
-            print(f"      {len(mi_epl)} EPL matches merged")
+            existing = _load_json(UPCOMING_DIR / "bookmaker_analysis.json")
+            _save_json(UPCOMING_DIR / "bookmaker_analysis.json", _merge_matches(existing, bk, "analyzed_at"))
+            print(f"      {len(bk)} EPL matches merged")
         else:
             print(f"      No EPL predictions, skipping")
     except Exception as e:
@@ -616,7 +597,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     4. Run predictions for new/unseen fixtures
     5. Archive predictions, update pipeline state
 
-    Market analysis (bookmaker, cross-market, intelligence) and supplementary
+    Market analysis (the books side by side, price movement) and supplementary
     data (lineups) are LOCAL computations on
     already-fetched data — zero additional API credits.
 
@@ -814,15 +795,20 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             pass
 
     # ── Step 3: Market analysis chain (if odds refreshed or analysis stale) ──
-    market_intel_path = DATA_DIR / "upcoming" / "market_intelligence.json"
-    market_stale = _is_data_stale(market_intel_path, max_age_hours=6.0)
+    # One rule, the dashboard loop's: the odds file is newer than what is
+    # derived from it (odds_tracker.market_analysis_lag). A six-hour clock
+    # stood here: with the same odds on disk it took the same comparison
+    # again and kept one more copy of the same prices.
+    from scripts.data.odds_tracker import market_analysis_lag
 
-    if odds_were_refreshed or market_stale:
+    market_behind = market_analysis_lag() is not None
+
+    if odds_were_refreshed or market_behind:
         print(f"\n[3/6] Running market analysis chain (0 API credits)...")
         if odds_were_refreshed:
             print(f"  Triggered by: fresh odds fetched")
         else:
-            print(f"  Triggered by: market data >6h stale")
+            print(f"  Triggered by: the odds on disk are newer than their comparison")
         _run_market_analysis(odds, summary)
         summary["market_analysis_updated"] = True
     else:
@@ -1360,15 +1346,12 @@ def _run_parallel_data_collection(quick: bool = False):
 
     Group A (sequential chain): Steps 1->2->4->5->6 (odds chain)
     Group B (independent): Steps 3, 9, 10
-    Group C (waits for Group A odds analysis): Steps 7->8
 
-    Returns:
-        Tuple of (odds, market_intel_results) for downstream use.
+    Returns the odds.
     """
     # Shared state (thread-safe via GIL for simple assignments)
     shared = {
         "odds": {},
-        "market_intel_results": {},
         "timings": {},  # per-group timing
     }
 
@@ -1386,10 +1369,6 @@ def _run_parallel_data_collection(quick: bool = False):
             print(f"\n[step {num}] {name}...")
             log.info(f"Starting step {num}: {name}")
 
-    # Synchronization events
-    odds_ready = threading.Event()        # Set after Step 1 (odds fetched)
-    odds_analysis_ready = threading.Event()  # Set after Step 6 (analysis done)
-
     # ---- Group A: Odds chain (Steps 1->2->4->5->6) ----
     def group_a():
         t0 = time.time()
@@ -1404,7 +1383,6 @@ def _run_parallel_data_collection(quick: bool = False):
         except Exception as e:
             ts_print(f"  Odds fetch warning: {e}")
             log.warning(f"Odds fetch error: {e}")
-        odds_ready.set()
 
         odds = shared["odds"]
 
@@ -1450,10 +1428,7 @@ def _run_parallel_data_collection(quick: bool = False):
             ba_results = run_bookmaker_analysis()
             if ba_results:
                 sharp_count = sum(1 for m in ba_results.values() if m.get("has_sharp_data"))
-                actionable = sum(1 for m in ba_results.values() if m.get("divergence_actionable"))
                 ts_print(f"  Analyzed {len(ba_results)} matches ({sharp_count} with sharp data)")
-                if actionable > 0:
-                    ts_print(f"  {actionable} matches with actionable sharp-soft divergence (>3%)")
             else:
                 ts_print(f"  No bookmaker data for analysis")
         except Exception as e:
@@ -1463,32 +1438,12 @@ def _run_parallel_data_collection(quick: bool = False):
         # Step 6: Track odds movement
         ts_step(6, "Tracking Odds Movement")
         try:
-            from scripts.data.odds_tracker import analyze_movements, save_snapshot
-            if odds:
-                simple_odds = {}
-                for mk, md in odds.items():
-                    h2h = md.get("h2h")
-                    if h2h:
-                        simple_odds[mk] = {"home": h2h["home"], "draw": h2h["draw"], "away": h2h["away"]}
-                if simple_odds:
-                    save_snapshot(simple_odds)
-                    movements = analyze_movements(simple_odds)
-                    n_moves = sum(1 for m in movements.values() if m.get("is_line_move"))
-                    n_steam = sum(1 for m in movements.values() if m.get("is_steam_move"))
-                    ts_print(f"  Saved odds snapshot & analyzed {len(movements)} matches")
-                    if n_steam > 0:
-                        ts_print(f"  {n_steam} STEAM MOVES detected (sharp money!)")
-                    elif n_moves > 0:
-                        ts_print(f"  {n_moves} notable line movements detected")
-                    else:
-                        ts_print(f"  No significant line movements")
-            else:
-                ts_print(f"  No odds data to track")
+            movements = _take_price_movement(odds)
+            ts_print(f"  {len(movements)} matches have a price history")
         except Exception as e:
             ts_print(f"  Odds tracking warning: {e}")
             log.warning(f"Odds tracking error: {e}")
 
-        odds_analysis_ready.set()
         shared["timings"]["group_a"] = time.time() - t0
 
     # ---- Group B: Independent steps (9, 10) ----
@@ -1525,57 +1480,11 @@ def _run_parallel_data_collection(quick: bool = False):
             log.warning(f"Injury data error: {e}")
         shared["timings"]["group_b"] = time.time() - t0
 
-    # ---- Group C: Cross-market + market intel (waits for Group A) ----
-    def group_c():
-        t0 = time.time()
-        odds_analysis_ready.wait(timeout=120)
-
-        # Step 7: Cross-market analysis
-        ts_step(7, "Running Cross-Market Analysis")
-        try:
-            from features.cross_market_analysis import run_cross_market_analysis
-            cm_results = run_cross_market_analysis()
-            if cm_results:
-                off = sum(1 for r in cm_results.values() if r.get("offensive_dominance", {}).get("detected"))
-                dfs = sum(1 for r in cm_results.values() if r.get("defensive_signal", {}).get("detected"))
-                ts_print(f"  Analyzed {len(cm_results)} matches")
-                if off > 0:
-                    ts_print(f"  {off} offensive dominance signals")
-                if dfs > 0:
-                    ts_print(f"  {dfs} defensive signals")
-            else:
-                ts_print(f"  No odds data for cross-market analysis")
-        except Exception as e:
-            ts_print(f"  Cross-market analysis warning: {e}")
-            log.warning(f"Cross-market analysis error: {e}")
-
-        # Step 8: Market intelligence
-        ts_step(8, "Aggregating Market Intelligence")
-        try:
-            from features.market_intelligence import run_market_intelligence
-            shared["market_intel_results"] = run_market_intelligence()
-            mi = shared["market_intel_results"]
-            if mi:
-                actionable = sum(1 for r in mi.values() if r.get("composite_score", 0) > 0.3)
-                steam = sum(1 for r in mi.values() if r.get("steam_detected"))
-                ts_print(f"  Aggregated intelligence for {len(mi)} matches")
-                if actionable > 0:
-                    ts_print(f"  {actionable} matches with actionable signals")
-                if steam > 0:
-                    ts_print(f"  {steam} steam moves detected")
-            else:
-                ts_print(f"  No data for market intelligence aggregation")
-        except Exception as e:
-            ts_print(f"  Market intelligence warning: {e}")
-            log.warning(f"Market intelligence error: {e}")
-        shared["timings"]["group_c"] = time.time() - t0
-
     # Execute groups in parallel
-    with ThreadPoolExecutor(max_workers=3) as executor:
+    with ThreadPoolExecutor(max_workers=2) as executor:
         futures = {
             executor.submit(group_a): "Group A (odds chain)",
             executor.submit(group_b): "Group B (lineups/injuries)",
-            executor.submit(group_c): "Group C (cross-market/intel)",
         }
         for future in as_completed(futures):
             group_name = futures[future]
@@ -1589,13 +1498,12 @@ def _run_parallel_data_collection(quick: bool = False):
     timings = shared["timings"]
     if timings:
         ts_print(f"  Timing: Group A {timings.get('group_a', 0):.1f}s, "
-                 f"Group B {timings.get('group_b', 0):.1f}s, "
-                 f"Group C {timings.get('group_c', 0):.1f}s")
+                 f"Group B {timings.get('group_b', 0):.1f}s")
 
     # Data quality gates — abort early if critical data is missing
     _validate_data_gate("odds", shared["odds"], min_threshold=1, required=True)
 
-    return shared["odds"], shared["market_intel_results"]
+    return shared["odds"]
 
 
 _pipeline_lock_fd = None
@@ -1632,7 +1540,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
 
     odds = {}
     predictions = []
-    market_intel_results = {}
     report = None
 
     # =========================================================================
@@ -1641,7 +1548,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     if not no_parallel and not snapshot_only:
         banner("PARALLEL DATA COLLECTION (Steps 1-10)")
         dc_start = time.time()
-        odds, market_intel_results = _run_parallel_data_collection(quick=quick)
+        odds = _run_parallel_data_collection(quick=quick)
         dc_elapsed = time.time() - dc_start
         print(f"\n  Data collection completed in {dc_elapsed:.1f}s (parallel)")
 
@@ -1757,10 +1664,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             ba_results = run_bookmaker_analysis()
             if ba_results:
                 sharp_count = sum(1 for m in ba_results.values() if m.get("has_sharp_data"))
-                actionable = sum(1 for m in ba_results.values() if m.get("divergence_actionable"))
                 print(f"  Analyzed {len(ba_results)} matches ({sharp_count} with sharp data)")
-                if actionable > 0:
-                    print(f"  {actionable} matches with actionable sharp-soft divergence (>3%)")
             else:
                 print(f"  No bookmaker data for analysis")
         except Exception as e:
@@ -1769,27 +1673,8 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
 
         step(6, "Tracking Odds Movement")
         try:
-            from scripts.data.odds_tracker import analyze_movements, save_snapshot
-            if odds:
-                simple_odds = {}
-                for mk, md in odds.items():
-                    h2h = md.get("h2h")
-                    if h2h:
-                        simple_odds[mk] = {"home": h2h["home"], "draw": h2h["draw"], "away": h2h["away"]}
-                if simple_odds:
-                    save_snapshot(simple_odds)
-                    movements = analyze_movements(simple_odds)
-                    n_moves = sum(1 for m in movements.values() if m.get("is_line_move"))
-                    n_steam = sum(1 for m in movements.values() if m.get("is_steam_move"))
-                    print(f"  Saved odds snapshot & analyzed {len(movements)} matches")
-                    if n_steam > 0:
-                        print(f"  {n_steam} STEAM MOVES detected (sharp money!)")
-                    elif n_moves > 0:
-                        print(f"  {n_moves} notable line movements detected")
-                    else:
-                        print(f"  No significant line movements")
-            else:
-                print(f"  No odds data to track")
+            movements = _take_price_movement(odds)
+            print(f"  {len(movements)} matches have a price history")
         except Exception as e:
             print(f"  Odds tracking warning: {e}")
             log.warning(f"Odds tracking error: {e}")
@@ -1801,42 +1686,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"\n  Elapsed: {elapsed:.1f}s | Steps: 1-6 | Matches: {len(odds)}")
             print(f"  Run 3-4x daily (48h before matchday) for temporal depth")
             return None
-
-        step(7, "Running Cross-Market Analysis")
-        try:
-            from features.cross_market_analysis import run_cross_market_analysis
-            cm_results = run_cross_market_analysis()
-            if cm_results:
-                off = sum(1 for r in cm_results.values() if r.get("offensive_dominance", {}).get("detected"))
-                dfs = sum(1 for r in cm_results.values() if r.get("defensive_signal", {}).get("detected"))
-                print(f"  Analyzed {len(cm_results)} matches")
-                if off > 0:
-                    print(f"  {off} offensive dominance signals")
-                if dfs > 0:
-                    print(f"  {dfs} defensive signals")
-            else:
-                print(f"  No odds data for cross-market analysis")
-        except Exception as e:
-            print(f"  Cross-market analysis warning: {e}")
-            log.warning(f"Cross-market analysis error: {e}")
-
-        step(8, "Aggregating Market Intelligence")
-        try:
-            from features.market_intelligence import run_market_intelligence
-            market_intel_results = run_market_intelligence()
-            if market_intel_results:
-                actionable = sum(1 for r in market_intel_results.values() if r.get("composite_score", 0) > 0.3)
-                steam = sum(1 for r in market_intel_results.values() if r.get("steam_detected"))
-                print(f"  Aggregated intelligence for {len(market_intel_results)} matches")
-                if actionable > 0:
-                    print(f"  {actionable} matches with actionable signals")
-                if steam > 0:
-                    print(f"  {steam} steam moves detected")
-            else:
-                print(f"  No data for market intelligence aggregation")
-        except Exception as e:
-            print(f"  Market intelligence warning: {e}")
-            log.warning(f"Market intelligence error: {e}")
 
         step(9, "Fetching Confirmed Lineups")
         try:
@@ -2258,8 +2107,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         "data/upcoming/odds_bookmakers.json",
         "data/upcoming/bookmaker_analysis.json",
         "data/upcoming/odds_movement.json",
-        "data/upcoming/cross_market_signals.json",
-        "data/upcoming/market_intelligence.json",
         "data/upcoming/predictions.json",
         "data/upcoming/goal_predictions.json",
         "data/upcoming/standings.json",

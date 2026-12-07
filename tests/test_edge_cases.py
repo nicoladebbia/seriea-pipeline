@@ -69,23 +69,9 @@ def test_extreme_values():
 
 
 def test_weather_missing_data():
-    """Test weather integration with missing data."""
-    print("\n=== Testing Weather Missing Data ===")
+    """A forecast that is missing, or holds no conditions, has no label."""
+    from scripts.prediction.weather_integration import weather_labels
 
-    from scripts.prediction.weather_integration import get_weather_impact
-
-    # Empty weather dict
-    empty_result = get_weather_impact({})
-
-    if empty_result.get("goals_adj", None) == 0:
-        results.add_pass("Empty weather returns 0 adjustment")
-    else:
-        results.add_fail("Empty weather returns 0 adjustment", f"Got: {empty_result}")
-
-    # None weather
-    none_result = get_weather_impact(None)
-
-    if none_result.get("goals_adj", None) == 0:
-        results.add_pass("None weather returns 0 adjustment")
-    else:
-        results.add_fail("None weather returns 0 adjustment", f"Got: {none_result}")
+    assert weather_labels({}) == []
+    assert weather_labels(None) == []
+    assert weather_labels({"temperature": 3.0}) == []

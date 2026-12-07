@@ -181,7 +181,7 @@ def test_importing_the_web_app_in_a_test_starts_no_background_writer():
     import web.app as appmod
 
     assert appmod._in_test_process() is True
-    assert appmod._intel_maint_thread is None
+    assert appmod._market_maint_thread is None
 
 
 def test_the_web_process_runs_no_settlement_loop():

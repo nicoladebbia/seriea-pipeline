@@ -30,59 +30,24 @@ class Results:
 results = Results()
 
 
-def test_weather_impacts_goal_predictions():
-    """Test that weather data actually affects goal predictions."""
-    print("\n=== Testing Weather Impact on Goals ===")
+def test_the_forecast_is_a_label_and_moves_no_number():
+    """Until 2026-12-07 this was "weather impacts goal predictions": it read a
+    typed table ("rain: +0.20 goals, +3.2% home win", "wind: -0.22 goals",
+    "cold: +5% cards") and asserted the table against itself. No prediction
+    ever read those numbers and nothing had measured them. The forecast is
+    named (rain, wind, cold) and that is all."""
+    from scripts.prediction import weather_integration as wi
 
-    from scripts.prediction.weather_integration import get_weather_impact, classify_weather
+    def labels(temperature: float, precipitation: float, wind_speed: float) -> list:
+        forecast: dict = {"temperature": temperature, "precipitation": precipitation, "wind_speed": wind_speed}
+        forecast["conditions"] = wi.classify_weather(forecast)
+        return wi.weather_labels(forecast)
 
-    # Test 1: Rain should increase goals (per the code: rain +0.20 goals)
-    rain_weather = {
-        "temperature": 10,
-        "precipitation": 10.0,  # Heavy rain (>5mm triggers is_rainy)
-        "wind_speed": 3.0,
-    }
-    rain_weather["conditions"] = classify_weather(rain_weather)
-    rain_impact = get_weather_impact(rain_weather)
-    rain_goals_adj = rain_impact.get("goals_adj", 0)
-
-    # Test 2: Clear weather should have no adjustment
-    clear_weather = {
-        "temperature": 20,
-        "precipitation": 0.0,
-        "wind_speed": 2.0,
-    }
-    clear_weather["conditions"] = classify_weather(clear_weather)
-    clear_impact = get_weather_impact(clear_weather)
-    clear_goals_adj = clear_impact.get("goals_adj", 0)
-
-    # Rain should have positive goals adjustment per the code (+0.20)
-    if rain_goals_adj > clear_goals_adj:
-        results.add_pass("Rain affects goal prediction",
-                        f"Rain: {rain_goals_adj:+.2f}, Clear: {clear_goals_adj:+.2f}")
-    elif rain_goals_adj == clear_goals_adj == 0:
-        results.add_fail("Rain affects goal prediction",
-                        f"Weather not affecting goals: both = {rain_goals_adj}")
-    else:
-        results.add_fail("Rain affects goal prediction",
-                        f"Rain ({rain_goals_adj:+.2f}) should differ from Clear ({clear_goals_adj:+.2f})")
-
-    # Test 3: Wind should reduce goals (-0.22 per the code)
-    windy_weather = {
-        "temperature": 15,
-        "precipitation": 0.0,
-        "wind_speed": 35.0,  # Very windy (>30 triggers is_windy)
-    }
-    windy_weather["conditions"] = classify_weather(windy_weather)
-    windy_impact = get_weather_impact(windy_weather)
-    windy_goals_adj = windy_impact.get("goals_adj", 0)
-
-    if windy_goals_adj < clear_goals_adj:
-        results.add_pass("High wind reduces goal prediction",
-                        f"Windy: {windy_goals_adj:+.2f}, Clear: {clear_goals_adj:+.2f}")
-    else:
-        results.add_fail("High wind reduces goal prediction",
-                        f"Wind ({windy_goals_adj:+.2f}) should be < Clear ({clear_goals_adj:+.2f})")
+    assert labels(15, 10.0, 3.0) == ["rain"]
+    assert labels(20, 0.0, 2.0) == []
+    assert labels(15, 0.0, 35.0) == ["wind"]
+    assert labels(2, 10.0, 35.0) == ["rain", "wind", "cold"]
+    assert not hasattr(wi, "get_weather_impact")
 
 
 def test_form_impacts_predictions():

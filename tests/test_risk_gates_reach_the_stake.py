@@ -360,7 +360,7 @@ def test_the_cut_is_applied_once_after_the_slate_is_chosen(record, real_money):
     assert built.stake_amount == pytest.approx(full.stake_amount / 2, abs=0.006)
 
     run = inspect.getsource(UnifiedBettingEngine.run)
-    assert run.index("self.apply_intelligence_filters(") < run.index("self.select_books(") \
+    assert run.index("self.stamp_prices(") < run.index("self.select_books(") \
         < run.index("self.apply_risk_cut(") < run.index("self.generate_bet_slip(")
 
 

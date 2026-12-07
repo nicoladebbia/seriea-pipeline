@@ -3063,9 +3063,7 @@ def api_dashboard():
             odds_full.setdefault("matches", {})
             if isinstance(odds_full["matches"], dict):
                 odds_full["matches"].update(epl_matches)
-    market_intel = _load_json(UPCOMING_DIR / "market_intelligence.json")
     bookmaker_raw = _load_json(UPCOMING_DIR / "bookmaker_analysis.json")
-    cross_market = _load_json(UPCOMING_DIR / "cross_market_signals.json")
     odds_movement = _load_json(UPCOMING_DIR / "odds_movement.json")
     weather_raw = _load_json(UPCOMING_DIR / "weather.json")
     lineups_raw = _load_json(UPCOMING_DIR / "confirmed_lineups.json")
@@ -3142,9 +3140,7 @@ def api_dashboard():
                 len(pred_teams), list(pred_teams)[:3],
                 len(odds_teams), list(odds_teams)[:3],
             )
-    intel_matches = market_intel.get("matches", {}) if isinstance(market_intel, dict) else {}
     book_matches = bookmaker_raw.get("matches", {}) if isinstance(bookmaker_raw, dict) else {}
-    cross_matches = cross_market.get("matches", {}) if isinstance(cross_market, dict) else {}
     move_matches = odds_movement.get("matches", {}) if isinstance(odds_movement, dict) else {}
     weather_matches = weather_raw.get("matches", {}) if isinstance(weather_raw, dict) else {}
     lineup_matches = lineups_raw.get("matches", {}) if isinstance(lineups_raw, dict) else {}
@@ -3242,17 +3238,11 @@ def api_dashboard():
                 "spreads": odds_data.get("spreads", []),
             },
 
-            # Market intelligence
-            "market_intelligence": intel_matches.get(match_key, {}),
-
-            # Bookmaker analysis
+            # The books side by side (sharp, soft, market consensus)
             "bookmaker_analysis": book_matches.get(match_key, {}),
 
-            # Odds movement
+            # How the 1X2 price moved between captures
             "odds_movement": move_matches.get(match_key, {}),
-
-            # Cross-market signals
-            "cross_market": cross_matches.get(match_key, {}),
 
             # Weather
             "weather": weather_matches.get(match_key, {}),
@@ -3328,13 +3318,6 @@ def api_dashboard():
     except Exception:
         pass  # Non-critical — fall back to wall-clock status
 
-    # Steam moves summary
-    steam_moves = [
-        {"match": k, **{sk: v.get(sk) for sk in ("direction", "is_steam_move", "snapshots_count", "hours_tracked")}}
-        for k, v in move_matches.items()
-        if isinstance(v, dict) and v.get("is_steam_move")
-    ]
-
     # Freshness timestamps (match betting page style)
     # The age every clock on the page shows is the PRICE's (`priced_at`), not
     # the download's: the free fixtures file is fetched now and priced days ago.
@@ -3344,7 +3327,6 @@ def api_dashboard():
                            or odds_full.get("fetched_at", odds_full.get("generated_at", "")))
         odds_source = odds_full.get("source", "")
     extended_raw = _load_json(UPCOMING_DIR / "extended_markets.json")
-    market_intel_at = (market_intel.get("generated_at", "") or market_intel.get("analyzed_at", "")) if isinstance(market_intel, dict) else ""
 
     return jsonify({
         "generated_at": predictions_raw.get("generated_at", ""),
@@ -3352,14 +3334,12 @@ def api_dashboard():
         "match_count": len(upcoming),
         "matches": upcoming,
         "all_matches": matches,  # includes completed — used by prediction detail page
-        "steam_moves": steam_moves,
         "odds_fetched_at": odds_fetched_at,
         "odds_source": odds_source,
         "slip_generated_at": slip_generated_at,
         "candidates_generated_at": candidates_generated_at,
         "predictions_generated_at": (predictions_raw.get("generated_at", "") if isinstance(predictions_raw, dict) else "") or _mtime_iso(UPCOMING_DIR / "predictions.json"),
         "extended_markets_at": extended_raw.get("generated_at", "") if isinstance(extended_raw, dict) else "",
-        "market_intelligence_at": market_intel_at,
         "league_filter": league_filter,
         "active_leagues": _active_leagues_info(),
     })
@@ -3541,8 +3521,6 @@ def api_betting():
     # Step 2: additional data sources
     odds_movement_raw = _load_json(UPCOMING_DIR / "odds_movement.json")
     bookmaker_raw = _load_json(UPCOMING_DIR / "bookmaker_analysis.json")
-    market_intel_raw = _load_json(UPCOMING_DIR / "market_intelligence.json")
-    cross_market_raw = _load_json(UPCOMING_DIR / "cross_market_signals.json")
     goal_preds_raw = _load_json(UPCOMING_DIR / "goal_predictions.json")
     weather_raw = _load_json(UPCOMING_DIR / "weather.json")
     form_raw = _load_all_leagues_json("current_form.json", "teams")
@@ -3567,8 +3545,6 @@ def api_betting():
 
     odds_move_matches = odds_movement_raw.get("matches", {}) if isinstance(odds_movement_raw, dict) else {}
     book_matches = bookmaker_raw.get("matches", {}) if isinstance(bookmaker_raw, dict) else {}
-    intel_matches = market_intel_raw.get("matches", {}) if isinstance(market_intel_raw, dict) else {}
-    cross_matches = cross_market_raw.get("matches", {}) if isinstance(cross_market_raw, dict) else {}
     weather_matches = weather_raw.get("matches", {}) if isinstance(weather_raw, dict) else {}
     form_matchups = form_raw.get("matchups", {}) if isinstance(form_raw, dict) else {}
     odds_bk_matches = odds_bk_raw.get("matches", {}) if isinstance(odds_bk_raw, dict) else {}
@@ -3730,12 +3706,6 @@ def api_betting():
 
             # Bookmaker analysis
             "bookmaker_analysis": book_matches.get(match_key, {}),
-
-            # Market intelligence
-            "market_intelligence": intel_matches.get(match_key, {}),
-
-            # Cross-market signals
-            "cross_market": cross_matches.get(match_key, {}),
 
             # Extended markets
             "extended_markets": ext_matches.get(match_key, {}),
@@ -4404,7 +4374,7 @@ def api_health():
     data_files = {
         "predictions": UPCOMING_DIR / "predictions.json",
         "odds_full": UPCOMING_DIR / "odds_full.json",
-        "market_intelligence": UPCOMING_DIR / "market_intelligence.json",
+        "bookmaker_analysis": UPCOMING_DIR / "bookmaker_analysis.json",
         # key kept for API compatibility; the live bet artifact is the slip
         "unified_report": UPCOMING_DIR / "unified_bet_slip.json",
         "bankroll": BETTING_DIR / "bankroll.json",
@@ -5215,7 +5185,6 @@ def api_refresh_status():
                     (1, UPCOMING_DIR / "odds_full.json", "Fetching odds..."),
                     (3, UPCOMING_DIR / "odds_bookmakers.json", "Bookmaker analysis..."),
                     (5, UPCOMING_DIR / "odds_movement.json", "Odds movement..."),
-                    (7, UPCOMING_DIR / "market_intelligence.json", "Market intelligence..."),
                     (9, UPCOMING_DIR / "predictions.json", "Running predictions..."),
                     (12, UPCOMING_DIR / "standings.json", "Generating standings..."),
                     (14, UPCOMING_DIR / "extended_markets.json", "Extended markets..."),
@@ -5241,25 +5210,30 @@ def api_refresh_status():
 # ---------------------------------------------------------------------------
 
 _snapshot_running = False
+_snapshot_result: dict = {}   # how the last snapshot ended; {} before the first
 
 @app.route("/api/refresh/snapshot", methods=["POST"])
 def api_refresh_snapshot():
-    """Trigger a snapshot-only refresh: bulk odds + movement analysis."""
+    """Keep a dated copy of the prices on disk and take the price movement
+    again. Local arithmetic: nothing is fetched."""
     global _snapshot_running
     if _snapshot_running:
         return jsonify({"ok": False, "message": "Snapshot already running"})
 
     def _run():
-        global _snapshot_running
+        global _snapshot_running, _snapshot_result
         _snapshot_running = True
         try:
             from scripts.data.odds_tracker import run_single_snapshot
             result = run_single_snapshot()
             log.info(f"Snapshot complete: {result}")
-
-            # Odds snapshots are routine — log only (builder was a no-op; removed 2026-08-27)
+            if result.get("matches"):
+                _snapshot_result = {"ok": True, **result}
+            else:
+                _snapshot_result = {"ok": False, "error": "no 1X2 prices on disk to keep"}
         except Exception as e:
             log.error(f"Snapshot failed: {e}")
+            _snapshot_result = {"ok": False, "error": str(e)}
         finally:
             _snapshot_running = False
 
@@ -5270,7 +5244,10 @@ def api_refresh_snapshot():
 
 @app.route("/api/refresh/snapshot/status")
 def api_refresh_snapshot_status():
-    return jsonify({"running": _snapshot_running})
+    """Whether a snapshot is running and how the last one ended. The page
+    reads `result`; the route answered `running` alone until 2026-12-07, so
+    every snapshot, good or bad, was reported as "Failed: unknown"."""
+    return jsonify({"running": _snapshot_running, "result": _snapshot_result})
 
 
 # ---------------------------------------------------------------------------
@@ -5749,9 +5726,9 @@ _settle_progress = {"step": 0, "total": 3, "message": "Idle", "steps_done": []}
 def api_refresh_smart():
     """Trigger an incremental pipeline refresh in background.
 
-    Fetches new results, refreshes odds if stale (>4h), runs market analysis
-    chain (bookmaker, cross-market, intelligence), refreshes player/lineup data
-    if stale, and predicts unseen fixtures. Results are free (ESPN); the odds
+    Fetches new results, refreshes odds if stale (>4h), runs the market
+    analysis (the books side by side, how each price moved), refreshes
+    player/lineup data if stale, and predicts unseen fixtures. Results are free (ESPN); the odds
     refresh bills only on the full Odds API profile — on lean it serves the
     odds on disk and the result carries `odds_note` saying so.
     """
@@ -6174,63 +6151,67 @@ def api_open_bets():
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# Background Market-Intel Maintenance
+# Background market-analysis maintenance
 # ---------------------------------------------------------------------------
 # The pre-kickoff monitor refreshes odds_full.json all day, but the local
-# market-analysis chain (bookmaker → movement → cross-market → intelligence)
-# only ran inside the 2×/day full pipeline — so "Market intel Xh old" climbed
-# every afternoon while the odds it derives from were fresh. This loop
-# recomputes the chain (0 API credits, pure local computation) whenever
-# odds_full.json is newer than market_intelligence.json. Checks on boot first,
-# so a restart also self-heals a stale chain immediately.
+# market-analysis chain (the books side by side, then how each price moved)
+# only ran inside the 2×/day full pipeline — so the match page and /betting
+# showed the books and the movement of the morning's prices beside the
+# afternoon's odds. This loop recomputes the chain (0 API credits, pure local
+# computation) whenever odds_full.json is newer than one of the chain's two
+# files (odds_tracker.market_analysis_lag, the incremental run's rule too).
+# Checks on boot first, so a restart also
+# self-heals a stale chain immediately.
 # ---------------------------------------------------------------------------
 
-_intel_maint_thread = None
-_intel_maint_active = False
-INTEL_MAINT_INTERVAL = 600  # 10 minutes between mtime checks
+_market_maint_thread = None
+_market_maint_active = False
+MARKET_MAINT_INTERVAL = 600  # 10 minutes between mtime checks
 
 
-def _intel_maintenance_loop():
+def _market_maintenance_loop():
     """Recompute the local market-analysis chain when odds outrun it."""
-    global _intel_maint_active
+    global _market_maint_active
     import time as _time
-    _intel_maint_active = True
-    log.info("Market-intel maintenance started (every %ds)", INTEL_MAINT_INTERVAL)
-    while _intel_maint_active:
+    _market_maint_active = True
+    log.info("Market-analysis maintenance started (every %ds)", MARKET_MAINT_INTERVAL)
+    tried_for = None   # the odds file's mtime the chain was last run on
+    while _market_maint_active:
         try:
             if not (_smart_refresh_running or _pipeline_running or _settle_running):
+                from scripts.data.odds_tracker import market_analysis_lag
+
                 odds_path = UPCOMING_DIR / "odds_full.json"
-                intel_path = UPCOMING_DIR / "market_intelligence.json"
-                if odds_path.exists():
-                    odds_m = odds_path.stat().st_mtime
-                    intel_m = intel_path.stat().st_mtime if intel_path.exists() else 0.0
-                    # 60s epsilon: the chain's own write bumps intel past odds,
-                    # so this is naturally idempotent — one recompute per odds refresh.
-                    if odds_m - intel_m > 60:
-                        raw = _load_json(odds_path) or {}
-                        odds = raw.get("matches", raw) if isinstance(raw, dict) else {}
-                        if odds:
-                            from scripts.pipeline.run_full_pipeline import _run_market_analysis
-                            with service_code.in_hand():   # its files are not cut by a restart for new code
-                                _run_market_analysis(odds, {})
-                            log.info(
-                                "Market-intel maintenance: chain recomputed for %d matches "
-                                "(odds were %.0f min newer than intel)",
-                                len(odds), (odds_m - intel_m) / 60,
-                            )
+                lag = market_analysis_lag(UPCOMING_DIR)
+                odds_m = odds_path.stat().st_mtime if lag is not None else None
+                # One run per odds refresh: a file the chain cannot write (no
+                # per-book prices on disk) would otherwise have it run, and
+                # keep an odds snapshot, every ten minutes.
+                if lag is not None and odds_m != tried_for:
+                    tried_for = odds_m
+                    raw = _load_json(odds_path) or {}
+                    odds = raw.get("matches", raw) if isinstance(raw, dict) else {}
+                    if odds:
+                        from scripts.pipeline.run_full_pipeline import _run_market_analysis
+                        with service_code.in_hand():   # its files are not cut by a restart for new code
+                            _run_market_analysis(odds, {})
+                        log.info(
+                            "Market-analysis maintenance: chain recomputed for %d matches "
+                            "(odds were %.0f min newer than it)", len(odds), lag / 60,
+                        )
         except Exception as e:
-            log.warning(f"Market-intel maintenance failed: {e}")
-        _time.sleep(INTEL_MAINT_INTERVAL)
+            log.warning(f"Market-analysis maintenance failed: {e}")
+        _time.sleep(MARKET_MAINT_INTERVAL)
 
 
-def start_intel_maintenance():
-    """Start the background market-intel maintenance thread."""
-    global _intel_maint_thread, _intel_maint_active
-    if _intel_maint_thread and _intel_maint_thread.is_alive():
+def start_market_maintenance():
+    """Start the background market-analysis maintenance thread."""
+    global _market_maint_thread, _market_maint_active
+    if _market_maint_thread and _market_maint_thread.is_alive():
         return
-    _intel_maint_active = True
-    _intel_maint_thread = threading.Thread(target=_intel_maintenance_loop, daemon=True)
-    _intel_maint_thread.start()
+    _market_maint_active = True
+    _market_maint_thread = threading.Thread(target=_market_maintenance_loop, daemon=True)
+    _market_maint_thread.start()
 
 
 # ---------------------------------------------------------------------------
@@ -6314,16 +6295,16 @@ def api_alerts_check():
 
 def _in_test_process() -> bool:
     """True inside pytest. Importing this module used to start both background
-    writers in the TEST process, on the real tree: the market-intel loop acts
+    writers in the TEST process, on the real tree: the market-analysis loop acts
     on its first tick, so the day data/upcoming/odds_full.json existed every
-    suite that imported web.app rewrote market_intelligence.json, the bookmaker
-    analysis and an odds snapshot (the conftest tripwire refused them and
+    suite that imported web.app rewrote the bookmaker analysis, the price
+    movement and an odds snapshot (the conftest tripwire refused them and
     failed whichever test happened to be running)."""
     return "pytest" in sys.modules or bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
 
 def _starts_background_work() -> bool:
-    """Loading this module starts the market-intel thread: in the server
+    """Loading this module starts the market-analysis thread: in the server
     process (not the debug reloader's parent), never under pytest, and never
     in the interpreter that only checks that the code on disk imports
     (service_code.import_error): its thread would recompute the analysis
@@ -6333,7 +6314,7 @@ def _starts_background_work() -> bool:
 
 
 if _starts_background_work():
-    start_intel_maintenance()
+    start_market_maintenance()
 
     # The live loop is its own launchd process (com.seriea-pipeline.live-loop); nothing to arm here.
 
@@ -8565,53 +8546,6 @@ def api_player_history(match_key):
 
         return jsonify({"match": match_key, "home_vs_former": [], "away_vs_former": [],
                        "note": "No confirmed lineups yet — check closer to kickoff"})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
-@app.route("/api/odds-timeline/<match_key>")
-def api_odds_timeline(match_key):
-    """Odds movement timeline for a specific match.
-
-    Returns historical odds snapshots showing how odds moved from
-    opening to current. Enables visual charting on the frontend.
-    """
-    try:
-        from scripts.betting.entry_timer import EntryTimingAnalyzer
-        analyzer = EntryTimingAnalyzer()
-        analyzer.load_snapshots()
-
-        tl = analyzer.timelines.get(match_key)
-        if not tl:
-            # Try fuzzy match
-            for mk in analyzer.timelines:
-                if match_key.replace("-", " ").lower() in mk.lower():
-                    tl = analyzer.timelines[mk]
-                    break
-
-        if not tl or tl.n_snapshots < 2:
-            return jsonify({"error": f"No timeline for {match_key}", "match": match_key})
-
-        # Build timeline for all outcomes
-        timeline = {"match": match_key, "snapshots": tl.n_snapshots, "outcomes": {}}
-        for outcome in ["home", "draw", "away"]:
-            velocity_data = tl.compute_velocity(outcome)
-            timeline["outcomes"][outcome] = [{
-                "ts": v["ts"],
-                "sharp_prob": v["sharp_prob"],
-                "market_prob": v["market_prob"],
-                "best_odds": v["best_odds"],
-                "best_bookmaker": v["best_bookmaker"],
-                "divergence": v["divergence"],
-                "velocity": v["velocity"],
-                "hours_to_kick": v["hours_to_kick"],
-            } for v in velocity_data]
-
-        # Add summary
-        summary = analyzer.get_match_summary(match_key)
-        timeline["summary"] = summary.get("outcomes", {})
-
-        return jsonify(timeline)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 

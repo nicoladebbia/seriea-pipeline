@@ -198,7 +198,7 @@
           <div class="pipe-action__cost" data-cost="snapshot">--</div>
         </div>
       </div>
-      <div class="pipe-action__desc">Snapshot the odds already on disk and detect steam moves. No request.</div>
+      <div class="pipe-action__desc">Keep a dated copy of the prices on disk and take each price's movement again. No request.</div>
     </button>
 
     <!-- Full Pipeline -->
@@ -689,12 +689,12 @@ async function pollSnapshotStatus(card, label) {
   try {
     const s = await fetch('/api/refresh/snapshot/status').then(r => r.json());
     if (s.running) {
-      showProgress(label, 1, 2, 'Fetching odds from bookmakers...', ['Fetching odds...']);
+      showProgress(label, 1, 2, 'Keeping the prices on file...', ['Keeping the prices on file...']);
       setTimeout(() => pollSnapshotStatus(card, label), 2000); return;
     }
     const ok = s.result?.ok;
     finishProgress(label, ok,
-      ok ? `Done: ${s.result.matches} matches, ${s.result.steam_moves || 0} steam moves`
+      ok ? `Done: prices of ${s.result.matches} matches kept, ${s.result.tracked || 0} with a price history`
          : `Failed: ${s.result?.error || 'unknown'}`);
     finishAction(card);
   } catch { setTimeout(() => pollSnapshotStatus(card, label), 3000); }
@@ -934,7 +934,8 @@ async function loadCredits() {
 // server's verdict (data_freshness[*].fresh): this map held a second set of limits
 // (odds red after 4h) that overrode it.
 const DATA_REFRESH_MAP = {
-  odds:            { url: '/api/refresh/snapshot', method: 'POST', label: 'Fetch Odds' },
+  // the incremental refresh is what asks for new prices; the snapshot route only keeps a copy of the ones on disk
+  odds:            { url: '/api/refresh/smart',    method: 'POST', label: 'Refresh Odds' },
   predictions:     { url: '/api/refresh/smart',    method: 'POST', label: 'Refresh Predictions' },
   features:        { url: '/api/refresh/smart',    method: 'POST', label: 'Rebuild Features' },
   results:         { url: '/api/settle',           method: 'POST', label: 'Fetch Results' },

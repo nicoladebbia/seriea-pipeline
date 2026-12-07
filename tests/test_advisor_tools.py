@@ -827,3 +827,95 @@ def test_no_second_count_of_the_journal_is_a_page_a_card_or_a_prompt():
         assert typed not in source, typed
     schema = next(tool for tool in advisor.TOOL_DEFINITIONS if tool["name"] == "get_betting_performance")
     assert schema["input_schema"]["properties"] == {} and "ledger" in schema["description"]
+
+
+# ---------------------------------------------------------------------------
+# The match-context tool: the files' own match lists, and no typed signal
+# ---------------------------------------------------------------------------
+#
+# Until 2026-12-07 get_match_context looked for the fixture among the TOP-LEVEL
+# keys of weather.json and odds_movement.json ("fetched_at", "matches"), and for
+# the books under a key the odds file does not have: it never returned weather,
+# movement or a price. What it did return was `cross_market_signals`, typed
+# thresholds over the day's raw prices ("offensive dominance", strength 1.0),
+# which fired on half of all priced matches and said what the price says.
+
+
+@pytest.fixture
+def context_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(advisor, "UPCOMING_DIR", tmp_path)
+    monkeypatch.setattr(advisor, "_season_clubs", lambda: ["Inter", "Milan", "Torino", "Genoa"])
+    key = "Inter vs Milan"
+    files = {
+        "weather.json": {"fetched_at": "2026-12-07T08:00:00+00:00", "matches": {key: {
+            "city": "Milan", "temperature": 4.1, "precipitation": 0.0, "wind_speed": 6.0,
+            "conditions": {"is_cold": True}, "labels": ["cold"]}}},
+        "odds_movement.json": {"analyzed_at": "2026-12-07T08:00:00+00:00", "summary": {}, "matches": {key: {
+            "match": key, "opening_home": 1.80, "current_home": 1.72, "opening_draw": 3.60, "current_draw": 3.70,
+            "opening_away": 4.60, "current_away": 5.00, "direction": "home_strengthening",
+            "is_line_move": True, "is_steam_move": False, "snapshots_count": 9, "hours_tracked": 40.0}}},
+        "bookmaker_analysis.json": {"analyzed_at": "2026-12-07T08:00:00+00:00", "matches": {key: {
+            "match": key, "bookmakers_total": 8, "sharp_direction": "home", "divergence": 0.012,
+            "sharp_consensus": {"prob_H": 0.56, "prob_D": 0.26, "prob_A": 0.18, "source_count": 1},
+            "soft_consensus": {"prob_H": 0.55, "prob_D": 0.26, "prob_A": 0.19, "source_count": 4},
+            "market_consensus": {"prob_H": 0.55, "prob_D": 0.26, "prob_A": 0.19}}}},
+        "odds_full.json": {"source": "football-data.co.uk", "priced_at": "2026-12-04T14:39:27+00:00", "matches": {key: {
+            "home_team": "Inter", "away_team": "Milan", "commence_time": "2026-12-13T19:45:00Z",
+            "source": "football-data.co.uk", "priced_at": "2026-12-04T14:39:27+00:00",
+            "h2h": {"home": 1.72, "draw": 3.70, "away": 5.00, "best_home": 1.76, "best_draw": 3.80, "best_away": 5.20,
+                    "bookmakers_count": 8, "all_bookmakers": [{"bookmaker": "Bet365", "home": 1.70, "draw": 3.75, "away": 5.0}]},
+            "totals": [{"line": 2.5, "over": 1.80, "under": 2.05, "best_over": 1.84, "best_under": 2.10,
+                        "bookmakers_count": 3, "all_bookmakers": [{"bookmaker": "Bet365", "over": 1.8, "under": 2.05}]}]}}},
+        # the reverse fixture is a different match: it must never answer for this one
+        "cross_market_signals.json": {"matches": {key: {"offensive_dominance": {"detected": True, "strength": 1.0}}}},
+    }
+    for name, body in files.items():
+        (tmp_path / name).write_text(json.dumps(body))
+    return tmp_path
+
+
+def _context(home: str, away: str) -> dict:
+    return json.loads(advisor._tool_get_match_context({"home_team": home, "away_team": away}))
+
+
+def test_the_match_context_is_the_fixtures_own_entry_of_each_file(context_files):
+    out = _context("Inter", "Milan")
+    assert out["weather"] == {"city": "Milan", "temperature": 4.1, "precipitation": 0.0, "wind_speed": 6.0,
+                              "labels": ["cold"]}
+    move = out["price_movement"]
+    assert (move["opening_home"], move["current_home"], move["hours_tracked"]) == (1.80, 1.72, 40.0)
+    assert out["books"]["sharp_consensus"]["prob_H"] == 0.56 and out["books"]["gap"] == 0.012
+    prices = out["prices"]
+    assert prices["source"] == "football-data.co.uk" and prices["priced_at"] == "2026-12-04T14:39:27+00:00"
+    assert prices["takeable"] is False, "a free file's price of three days ago is nobody's to take"
+    assert prices["h2h"]["best_home"] == 1.76 and prices["totals"][0]["line"] == 2.5
+    assert out["missing"] == []
+
+
+def test_the_match_context_carries_no_typed_signal(context_files):
+    said = json.dumps(_context("Inter", "Milan"))
+    for typed in ("cross_market", "offensive_dominance", "composite_score", "market_confidence", "sharp_direction",
+                  "is_steam_move", "is_line_move", "goals_adj", "impact"):
+        assert typed not in said, typed
+    source = Path(advisor.__file__).read_text()
+    assert "cross_market_signals" not in source and "market_intelligence" not in source
+
+
+def test_a_fixture_is_not_answered_with_its_return_match(context_files):
+    out = _context("Milan", "Inter")
+    assert sorted(out["missing"]) == ["books", "price_movement", "prices", "weather"]
+    assert not {"weather", "price_movement", "books", "prices"} & set(out)
+
+
+def test_a_fixture_with_nothing_on_file_says_what_is_missing(context_files):
+    out = _context("Torino", "Genoa")
+    assert out["home_team"] == "Torino" and sorted(out["missing"]) == ["books", "price_movement", "prices", "weather"]
+
+
+def test_the_prediction_tool_reads_no_books_block_of_its_own():
+    """get_match_prediction looked for the fixture in a LIST of matches; the
+    file holds a dict, so the block never appeared. The books are the context
+    tool's."""
+    import inspect
+
+    assert "bookmaker_analysis" not in inspect.getsource(advisor._tool_get_match_prediction)
