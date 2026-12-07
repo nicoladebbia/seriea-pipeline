@@ -189,6 +189,7 @@ DESCRIPTIONS: dict[str, str] = {
     "monitoring/live_loop_status.json": "The live loop's heartbeat.",
     "monitoring/service_code/web-dashboard.json": "Whether the dashboard runs the code on disk (`scripts/utils/service_code.py`).",
     "notification_history.jsonl": "Every notification sent (the macOS body, not the Telegram HTML).",
+    "notification_preferences.json": "The notification settings a person chose on /system (channels, categories, quiet hours, mute); the code's defaults when absent.",
     "feedback/analysis.json": "The grader's report: served predictions against results.",
     "live/{date}.json": "The live monitor's day: scores, events and stats per match as ESPN reported them.",
     "lineup_history/predictions_{yyyymmdd}.json": "The day's last predicted elevens, kept so what was said before a match stays on file.",

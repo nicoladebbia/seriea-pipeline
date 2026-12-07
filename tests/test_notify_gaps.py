@@ -630,3 +630,122 @@ def test_the_digest_lists_the_engines_slip_and_never_a_slip_of_another_file(tmp_
 
     source = Path(notify.__file__).read_text()
     assert 'DATA_DIR / "betting" / "betting_slip.json"' not in source
+
+
+# ---------------------------------------------------------------------------
+# The test card a person asks for (2026-12-07)
+# ---------------------------------------------------------------------------
+
+def _send_test(monkeypatch, tmp_path, *, prefs=None, env="x", telegram=True, macos=True):
+    """`send_test` on stand-in transports: (what it answered, the channels it tried)."""
+    tried: list[str] = []
+    monkeypatch.setattr(N, "_sending_suppressed", lambda: False)
+    monkeypatch.setattr(N, "_PREFS_PATH", tmp_path / "prefs.json")
+    monkeypatch.setattr(N, "_HISTORY_PATH", tmp_path / "history.jsonl")
+    if prefs is not None:
+        (tmp_path / "prefs.json").write_text(json.dumps(prefs))
+    monkeypatch.setattr(N, "_load_env_key", lambda k: env if str(k).startswith("TELEGRAM_") else "")
+    monkeypatch.setattr(N, "_notify_macos", lambda message, title: tried.append("macos") or macos)
+
+    def _telegram(message, title, level="info", **kwargs):
+        tried.append("telegram")
+        return telegram
+
+    monkeypatch.setattr(N, "_notify_telegram", _telegram)
+    return N.send_test("hello"), tried
+
+
+def test_a_test_card_reaches_telegram_on_the_default_preferences(monkeypatch, tmp_path):
+    """The test was an ordinary `notify()` in the `system` category, which is
+    off on Telegram by default: with a working token the command line said "the
+    message failed to send, check your token" and nothing had been tried."""
+    answer, tried = _send_test(monkeypatch, tmp_path)
+
+    assert not N._should_send("telegram", "system"), "the category the test used to be sent under"
+    assert tried == ["macos", "telegram"]
+    assert answer["telegram"] == {"configured": True, "sent": True, "why": "sent", "detail": "sent"}
+    assert answer["macos"]["sent"]
+    row = json.loads((tmp_path / "history.jsonl").read_text().splitlines()[-1])
+    assert row["title"] == N.TEST_TITLE and row["channels"] == {"macos": True, "telegram": True}
+
+
+@pytest.mark.parametrize("setup, why, tried", [
+    ({"env": ""}, "not_configured", ["macos"]),
+    ({"prefs": {"mute_all": True}}, "muted", []),
+    ({"prefs": {"channels": {"telegram": False}}}, "channel_off", ["macos"]),
+    ({"telegram": False}, "failed", ["macos", "telegram"]),
+    # the person is at the screen: quiet hours and the category switches are not asked
+    ({"prefs": {"quiet_hours": {"enabled": True, "start": "00:00", "end": "23:59"},
+                "categories": {"system": {"telegram": False}, "alert": {"telegram": False}}}},
+     "sent", ["macos", "telegram"]),
+])
+def test_a_test_card_that_did_not_go_says_why(monkeypatch, tmp_path, setup, why, tried):
+    answer, was_tried = _send_test(monkeypatch, tmp_path, **setup)
+
+    assert answer["telegram"]["why"] == why and answer["telegram"]["sent"] == (why == "sent")
+    assert answer["telegram"]["detail"] == N._TEST_OUTCOMES[why]
+    assert answer["telegram"]["configured"] == (why != "not_configured")
+    assert was_tried == tried
+
+
+def test_a_refused_test_card_carries_telegrams_own_words(monkeypatch, tmp_path, _no_real_notifications):
+    """A wrong token and a wrong chat id are told apart by what Telegram said,
+    and the answer never holds the request (its URL is the token)."""
+    import io
+    import time
+    import urllib.error
+    import urllib.request
+
+    real_telegram, _ = _no_real_notifications
+    token = "1234567890:AAH-the-token-that-must-not-be-shown"  # noqa: S105 (a stand-in, not a credential)
+
+    def _refuse(req, timeout=None):
+        body = json.dumps({"ok": False, "error_code": 400, "description": "Bad Request: chat not found"})
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", None, io.BytesIO(body.encode()))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _refuse)
+    monkeypatch.setattr(time, "sleep", lambda *a, **k: None)
+    monkeypatch.setattr(N, "_sending_suppressed", lambda: False)
+    monkeypatch.setattr(N, "_PREFS_PATH", tmp_path / "prefs.json")
+    monkeypatch.setattr(N, "_HISTORY_PATH", tmp_path / "history.jsonl")
+    monkeypatch.setattr(N, "_load_env_key", lambda k: token if str(k).startswith("TELEGRAM_") else "")
+    monkeypatch.setattr(N, "_notify_macos", lambda message, title: True)
+    monkeypatch.setattr(N, "_notify_telegram", real_telegram)
+
+    answer = N.send_test("hello")
+
+    assert answer["telegram"]["why"] == "failed" and not answer["telegram"]["sent"]
+    assert answer["telegram"]["detail"] == "the send failed: Telegram answered 400: Bad Request: chat not found"
+    assert token not in json.dumps(answer)
+
+
+def test_nothing_is_sent_and_nothing_recorded_under_the_test_guard(monkeypatch, tmp_path):
+    """Under pytest (or NOTIFY_DISABLED) the test card is suppressed like every other."""
+    monkeypatch.setattr(N, "_HISTORY_PATH", tmp_path / "history.jsonl")
+    monkeypatch.setattr(N, "_load_env_key", lambda k: "x")
+
+    answer = N.send_test("hello")       # the conftest tripwire fails this test on any send
+
+    assert {r["why"] for r in answer.values()} == {"suppressed"}
+    assert not (tmp_path / "history.jsonl").exists()
+
+
+@pytest.mark.parametrize("channels, code", [
+    ({"macos": ("sent", True), "telegram": ("sent", True)}, 0),
+    ({"macos": ("sent", True), "telegram": ("failed", True)}, 1),
+    ({"macos": ("sent", True), "telegram": ("channel_off", True)}, 1),
+    # a channel that was never set up is not a failed test of the ones that are
+    ({"macos": ("sent", True), "telegram": ("not_configured", False)}, 0),
+])
+def test_the_command_lines_exit_code_is_the_tests_verdict(monkeypatch, capsys, channels, code):
+    answer = {ch: {"configured": configured, "sent": why == "sent", "why": why, "detail": N._TEST_OUTCOMES[why]}
+              for ch, (why, configured) in channels.items()}
+    monkeypatch.setattr(N, "send_test", lambda message: answer)
+    monkeypatch.setattr(N, "notify_status", lambda: {})
+    monkeypatch.setattr("sys.argv", ["notify.py", "--test"])
+
+    assert N._test() == code
+    printed = capsys.readouterr().out
+    for ch, (why, _) in channels.items():
+        assert f"{ch}: {N._TEST_OUTCOMES[why]}" in printed
+    assert "check your" not in printed.lower()

@@ -1883,7 +1883,9 @@ async function sendTestNotification(btn) {
       body: JSON.stringify({ message: 'Test notification from Pipeline dashboard' }),
     });
     const data = await res.json();
-    btn.textContent = data.ok ? 'Sent!' : 'Failed';
+    const verdict = testNotificationVerdict(data);
+    btn.textContent = verdict.label;
+    showToast('Test notification', verdict.lines, verdict.color);
     setTimeout(() => { btn.textContent = origText; btn.disabled = false; }, 2000);
     // Reload history to show the test
     setTimeout(loadNotifications, 1000);
@@ -1891,6 +1893,20 @@ async function sendTestNotification(btn) {
     btn.textContent = 'Error';
     setTimeout(() => { btn.textContent = origText; btn.disabled = false; }, 2000);
   }
+}
+
+// What the test button says. "Sent!" only when every channel took the card:
+// the endpoint's `ok` means the test ran, not that anything arrived.
+function testNotificationVerdict(data) {
+  if (!data || !data.ok) {
+    return { label: 'Failed', color: 'red', lines: [(data && data.error) || 'The test could not be run'] };
+  }
+  const names = { macos: 'This Mac', telegram: 'Telegram' };
+  const channels = Object.entries(data.channels || {});
+  const lines = channels.map(([ch, r]) => (names[ch] || ch) + ': ' + (r.detail || (r.sent ? 'sent' : 'not sent')));
+  const sent = channels.filter(([, r]) => r.sent).length;
+  if (sent > 0 && sent === channels.length) return { label: 'Sent!', color: 'green', lines };
+  return { label: sent ? 'Partly sent' : 'Not sent', color: sent ? 'amber' : 'red', lines };
 }
 
 

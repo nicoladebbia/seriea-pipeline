@@ -32,6 +32,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -650,6 +651,21 @@ def _telegram_configured() -> bool:
     return bool(_load_env_key("TELEGRAM_BOT_TOKEN") and _load_env_key("TELEGRAM_CHAT_ID"))
 
 
+# Why the last Telegram send failed, as one phrase; "" when nothing failed.
+# Telegram's own words (401 Unauthorized, 400 chat not found), never the request:
+# the URL holds the token.
+_LAST_TELEGRAM_FAILURE = ""
+
+
+def _telegram_refusal(code: int, body: str) -> str:
+    """What Telegram said when it refused a send."""
+    try:
+        said = json.loads(body).get("description", "")
+    except (ValueError, AttributeError):
+        said = ""
+    return f"Telegram answered {code}" + (f": {said}" if said else "")
+
+
 def _notify_telegram(message: str, title: str, level: str = "info",
                      priority: str = PRIORITY_NORMAL,
                      html: bool = False,
@@ -667,6 +683,7 @@ def _notify_telegram(message: str, title: str, level: str = "info",
 
     Silently skips if TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID are not set.
     """
+    global _LAST_TELEGRAM_FAILURE
     if _sending_suppressed():
         return False
     token = _load_env_key("TELEGRAM_BOT_TOKEN")
@@ -674,6 +691,7 @@ def _notify_telegram(message: str, title: str, level: str = "info",
 
     if not token or not chat_id:
         return False
+    _LAST_TELEGRAM_FAILURE = ""
 
     emoji = _LEVEL_EMOJI.get(level, _LEVEL_EMOJI["info"])
 
@@ -737,6 +755,7 @@ def _notify_telegram(message: str, title: str, level: str = "info",
                         chunk_ok = True
                         break
                     log.warning("Telegram returned HTTP %d (attempt %d)", resp.status, attempt + 1)
+                    _LAST_TELEGRAM_FAILURE = f"Telegram answered {resp.status}"
             except urllib.error.HTTPError as e:
                 body = ""
                 try:
@@ -744,13 +763,16 @@ def _notify_telegram(message: str, title: str, level: str = "info",
                 except Exception:
                     pass
                 log.warning("Telegram HTTP error %d (attempt %d): %s", e.code, attempt + 1, body)
+                _LAST_TELEGRAM_FAILURE = _telegram_refusal(e.code, body)
                 if e.code == 429:
                     _time.sleep(5)
                     continue
             except urllib.error.URLError as e:
                 log.warning("Telegram connection error (attempt %d): %s", attempt + 1, e.reason)
+                _LAST_TELEGRAM_FAILURE = f"Telegram could not be reached ({e.reason})"
             except Exception as e:
                 log.warning("Telegram notification failed (attempt %d): %s", attempt + 1, e)
+                _LAST_TELEGRAM_FAILURE = f"the send raised {type(e).__name__}"
 
             if attempt < 2:
                 _time.sleep(2 ** attempt)
@@ -855,6 +877,74 @@ def notify(message: str, title: str = "SerieAI", level: str = "info",
         pass
 
     return results
+
+
+TEST_TITLE = "SerieAI Test"
+
+# Why a test card did or did not go out on a channel, in a person's words.
+_TEST_OUTCOMES = {
+    "sent": "sent",
+    "not_configured": "not set up: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID go in .env",
+    "muted": "not sent: every notification is muted in the notification settings",
+    "channel_off": "not sent: this channel is switched off in the notification settings",
+    "failed": "the send failed: the log has the reason",
+    "suppressed": "not sent: sending is switched off in this process (NOTIFY_DISABLED, or a test run)",
+}
+
+
+def send_test(message: str) -> dict:
+    """One card on every channel, for a person asking whether a card can arrive.
+
+    Per channel: ``configured``, ``sent``, ``why`` (a key of ``_TEST_OUTCOMES``)
+    and ``detail`` (the sentence; for a refused Telegram send, Telegram's words).
+
+    Until 2026-12-07 the test was an ordinary ``notify()`` in the ``system``
+    category, which is off on Telegram by default: on a default install it could
+    not reach Telegram at all. The command line then said "the message failed to
+    send, check your token" over a token that worked, and the dashboard's button
+    said "Sent!" whatever came back. A test asks no category and no quiet hours
+    (the person is at the screen). The global mute and a channel switched off
+    are the person's own settings: they hold, and are given as the reason.
+    """
+    global _LAST_TELEGRAM_FAILURE
+    _LAST_TELEGRAM_FAILURE = ""     # the reason given below is this send's, never an earlier card's
+    suppressed = _sending_suppressed()
+    prefs = load_preferences()
+    configured = {"macos": True, "telegram": _telegram_configured()}
+    senders = {
+        "macos": lambda: _notify_macos(message, TEST_TITLE),
+        "telegram": lambda: _notify_telegram(message, TEST_TITLE, "info", priority=PRIORITY_NORMAL),
+    }
+    out: dict = {}
+    for channel, send in senders.items():
+        detail = ""
+        if suppressed:
+            why = "suppressed"
+        elif not configured[channel]:
+            why = "not_configured"
+        elif prefs.get("mute_all", False):
+            why = "muted"
+        elif not prefs.get("channels", {}).get(channel, True):
+            why = "channel_off"
+        elif send():
+            why = "sent"
+        else:
+            why = "failed"
+            if channel == "telegram" and _LAST_TELEGRAM_FAILURE:
+                detail = f"the send failed: {_LAST_TELEGRAM_FAILURE}"
+        out[channel] = {
+            "configured": configured[channel],
+            "sent": why == "sent",
+            "why": why,
+            "detail": detail or _TEST_OUTCOMES[why],
+        }
+    if not suppressed:
+        try:
+            _record_history(TEST_TITLE, message, "info", "system",
+                            {channel: result["sent"] for channel, result in out.items()})
+        except Exception as exc:
+            log.warning("The test card is not in the notification history: %s", exc)
+    return out
 
 
 def notify_status() -> dict:
@@ -2602,8 +2692,11 @@ def notify_daily_digest() -> dict:
 # CLI: test mode
 # ---------------------------------------------------------------------------
 
-def _test():
-    """Send a test notification on all channels and print results."""
+def _test() -> int:
+    """Send a test notification on all channels and print results.
+
+    The exit code is 1 when a channel that is set up did not take the card.
+    """
     import argparse
 
     parser = argparse.ArgumentParser(description="Test notification channels")
@@ -2624,7 +2717,7 @@ def _test():
         for channel, ok in results.items():
             icon = "OK" if ok else "SKIP"
             print(f"  [{icon}] {channel}")
-        return
+        return 0
 
     print("Notification channel status:")
     status = notify_status()
@@ -2634,25 +2727,20 @@ def _test():
     print()
 
     print(f"Sending test notification: \"{args.message}\"")
-    results = notify(args.message, title="SerieAI Test", level="info")
+    results = send_test(args.message)
     print()
     print("Results:")
-    for channel, ok in results.items():
-        icon = "OK" if ok else "SKIP"
-        print(f"  [{icon}] {channel}")
+    for channel, result in results.items():
+        icon = "OK" if result["sent"] else "--"
+        print(f"  [{icon}] {channel}: {result['detail']}")
 
-    if results.get("telegram"):
-        print("\nTelegram message sent -- check your Telegram app.")
-    elif _telegram_configured():
-        print("\nTelegram is configured but the message failed to send.")
-        print("Check your TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env")
-    else:
-        print("\nTelegram not configured. To enable:")
-        print("  1. Create a bot via @BotFather on Telegram")
-        print("  2. Get your chat ID via @userinfobot")
-        print("  3. Add to .env:")
-        print("     TELEGRAM_BOT_TOKEN=your_bot_token")
-        print("     TELEGRAM_CHAT_ID=your_chat_id")
+    if results["telegram"]["why"] == "not_configured":
+        print("\nTo set Telegram up:")
+        print("  1. In Telegram: @BotFather > /mybots (or /newbot) > API Token")
+        print("  2. Put it in .env as TELEGRAM_BOT_TOKEN=..., then send your bot any message")
+        print("  3. TELEGRAM_CHAT_ID=... is your own id (@userinfobot shows it)")
+    # a channel that is set up and did not take the card is a failed test
+    return 0 if all(r["sent"] for r in results.values() if r["configured"]) else 1
 
 
 # ---------------------------------------------------------------------------
@@ -3292,4 +3380,4 @@ def notify_scheduler_failure(name: str, error: str, attempt: int | None = None,
 
 
 if __name__ == "__main__":
-    _test()
+    sys.exit(_test())

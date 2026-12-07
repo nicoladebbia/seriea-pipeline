@@ -1129,6 +1129,21 @@ CORRECTNESS and found four defects, all now closed. Read this before adding a ca
   (`<class 'ValueError'>`, `<Response [403]>`) in a failure card, not a team name.
   `test_the_bytes_we_post_are_html_telegram_accepts` is the offline proxy for that probe
   (Telegram's tag whitelist + balance); re-run the live probe after touching the escaping.
+- **A test card goes through `notify.send_test`, and "sent" is per channel (2026-12-07).**
+  The command line (`python scripts/pipeline/notify.py --test`) and the /system button
+  both sent an ordinary `notify()` in the `system` category, which is off on Telegram by
+  default: with a working token the test could not reach Telegram, the command line said
+  "the message failed to send, check your token", and the button said "Sent!" on the
+  endpoint's `ok` whatever came back. `send_test` asks no category and no quiet hours (the
+  person is at the screen), keeps the global mute and a switched-off channel, and answers
+  per channel `sent` / `why` / `detail`; a refused send carries Telegram's own words
+  (`_LAST_TELEGRAM_FAILURE`: 401 Unauthorized = the token, 400 chat not found = the chat
+  id; never the request, whose URL is the token). The command line exits 1 when a channel
+  that is set up did not take the card. Found the day the credentials came back: `.env`
+  did not exist on this machine, and `.env.example` held placeholder words that every
+  reader takes for a key (its values are empty now). The quiet hours of 2026-08-27 live in
+  `data/notification_preferences.json` (the code's default is off): the file was gone with
+  the rebuild and was written again that day, 23:00 to 07:00.
 - Tests: `tests/test_notify_gaps.py`, `tests/test_live_ping_gate.py`,
   `tests/test_telegram_commands.py`, plus the existing `tests/test_notify_dedup.py`.
 

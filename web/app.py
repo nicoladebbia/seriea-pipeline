@@ -8411,23 +8411,18 @@ def api_player_detail(team_name, player_name):
 
 @app.route("/api/notifications/test", methods=["POST"])
 def api_notifications_test():
-    """Send a test notification on all configured channels."""
+    """Send a test card on every channel; per channel, whether it went and why not.
+
+    ``ok`` says the test ran, not that a card arrived: the page reads
+    ``channels[*].sent`` (its button said "Sent!" on ``ok`` alone while the test
+    could not reach Telegram at all, see ``notify.send_test``).
+    """
     try:
-        from scripts.pipeline.notify import notify, notify_status
+        from scripts.pipeline.notify import send_test
 
         data = flask_request.get_json(silent=True) or {}
         message = data.get("message", "Test notification from SerieAI dashboard")
-
-        status = notify_status()
-        results = notify(message, title="SerieAI Test", level="info")
-
-        return jsonify({
-            "ok": True,
-            "channels": {
-                ch: {"configured": status[ch]["configured"], "sent": results.get(ch, False)}
-                for ch in status
-            },
-        })
+        return jsonify({"ok": True, "channels": send_test(message)})
     except Exception as e:
         log.error("Notification test failed: %s", e)
         return jsonify({"ok": False, "error": str(e)}), 500

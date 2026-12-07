@@ -807,3 +807,49 @@ def test_the_betting_page_keeps_no_second_list_of_the_open_bets():
     assert '"placed_bets"' not in source and "_get_placed_bets" not in source
     assert "open_bets" in {rule.endpoint for rule in W.app.url_map.iter_rules()} or any(
         rule.rule == "/open-bets" for rule in W.app.url_map.iter_rules())
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed: nothing to run the page's script with")
+def test_the_test_notification_button_says_sent_only_when_every_channel_took_the_card(tmp_path, monkeypatch):
+    """The button read the endpoint's `ok` (the test ran) as "Sent!" while the
+    test could not reach Telegram at all. The page's own verdict function is
+    run on what the endpoint answers."""
+    from scripts.pipeline import notify as N
+
+    def answer(**why_by_channel):
+        channels = {ch: {"configured": why != "not_configured", "sent": why == "sent", "why": why,
+                         "detail": N._TEST_OUTCOMES[why]} for ch, why in why_by_channel.items()}
+        monkeypatch.setattr(N, "send_test", lambda message: channels)
+        with W.app.test_client() as client:
+            return client.post("/api/notifications/test", json={"message": "hello"}).get_json()
+
+    payloads = [
+        answer(macos="sent", telegram="sent"),
+        answer(macos="sent", telegram="not_configured"),
+        answer(macos="muted", telegram="muted"),
+        {"ok": False, "error": "boom"},
+    ]
+    assert payloads[0] == {"ok": True, "channels": {
+        "macos": {"configured": True, "sent": True, "why": "sent", "detail": "sent"},
+        "telegram": {"configured": True, "sent": True, "why": "sent", "detail": "sent"}}}
+
+    with W.app.test_client() as client:
+        html = client.get("/system").get_data(as_text=True)
+    script = "\n".join(block["body"] for block in _inline_scripts(html))
+    assert "testNotificationVerdict(data)" in _function_source(script, "sendTestNotification")
+    program = "\n".join([
+        _function_source(script, "testNotificationVerdict"),
+        f"const out = {json.dumps(payloads)}.map(testNotificationVerdict);",
+        "process.stdout.write(JSON.stringify(out));",
+    ])
+    path = tmp_path / "test_button.js"
+    path.write_text(program)
+    run = subprocess.run([NODE, str(path)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr[:1200]
+    sent, partly, muted, failed = json.loads(run.stdout)
+
+    assert sent == {"label": "Sent!", "color": "green", "lines": ["This Mac: sent", "Telegram: sent"]}
+    assert partly["label"] == "Partly sent" and partly["color"] == "amber"
+    assert partly["lines"][1] == "Telegram: " + N._TEST_OUTCOMES["not_configured"]
+    assert muted["label"] == "Not sent" and muted["color"] == "red"
+    assert failed == {"label": "Failed", "color": "red", "lines": ["boom"]}
