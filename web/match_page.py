@@ -796,3 +796,99 @@ def _pre_match(W, dashboard: dict, row: dict, slug: str, home: str, away: str, d
         ),
         "markets_url": f"/api/match-markets/{slug}" if markets else None,
     }
+
+
+# ------------------------------------------------------------ live engine ----
+# The in-play engine (scripts/data/live_engine.py, inside the live loop's
+# process) writes one file per fixture, many times a second while it moves.
+# The page holds one stream per match: this process looks at the file every
+# STREAM_LOOK_S and sends it the moment it changed. The stream is not counted
+# as a request in hand (its request context ends when the view returns), so a
+# restart for new code is never held up by an open page: the stream ends at
+# its next look (``service_code.closing``) or after STREAM_MAX_S, and the
+# browser's EventSource reconnects by itself (``retry`` below).
+
+STREAM_LOOK_S = 0.05
+STREAM_MAX_S = 300.0
+STREAM_PING_S = 2.0  # the server's clock, sent this often: a page tells a stopped engine from a quiet match by it
+
+
+def _engine_args() -> tuple[str, str, str] | None:
+    home, away, day = (request.args.get(k, "") for k in ("home", "away", "date"))
+    if not (home and away and _parse_day(day)):
+        return None
+    return home, away, day
+
+
+@match_page_bp.route("/api/live/engine")
+def api_live_engine():
+    """The engine's file for one fixture (?home=&away=&date=), read as it is."""
+    from scripts.data import live_engine
+
+    args = _engine_args()
+    if args is None:
+        return jsonify({"error": "home, away and date (YYYY-MM-DD) are required"}), 400
+    import time as _time
+
+    state = live_engine.read_state(args[2], args[0], args[1])
+    return jsonify({"found": state is not None, "state": state, "now_ms": int(_time.time() * 1000)})
+
+
+def engine_stream(path: Path, *, now=None, wall=None, sleep=None, closing=None, max_s: float = STREAM_MAX_S):
+    """Server-sent events of one engine file: every new version of it as
+    ``{"now_ms": <this server's clock>, "state": <the file>}``, and the
+    server's clock alone (``event: now``) every STREAM_PING_S, until max_s or
+    the process closes. The engine writes at least once a second while it
+    runs, so a page whose newest state is seconds behind the server's clock
+    is looking at an engine that stopped (the file's own stamp cannot say:
+    a dead engine's last file reads as fresh when it is sent). Pure in its
+    collaborators (tests drive it)."""
+    import time as _time
+
+    from scripts.utils import service_code
+
+    now = now or _time.monotonic
+    wall = wall or (lambda: int(_time.time() * 1000))
+    sleep = sleep or _time.sleep
+    closing = closing or service_code.closing
+    start = now()
+    last_sig = None
+    last_sent = start
+    yield "retry: 500\n\n"
+    while now() - start < max_s and not closing():
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if sig is not None and sig != last_sig:
+            try:
+                body = path.read_text()
+            except OSError:
+                body = ""
+            if body:
+                last_sig = sig
+                last_sent = now()
+                yield f'data: {{"now_ms": {wall()}, "state": {body}}}\n\n'
+                continue
+        if now() - last_sent >= STREAM_PING_S:
+            last_sent = now()
+            yield f"event: now\ndata: {wall()}\n\n"
+        sleep(STREAM_LOOK_S)
+
+
+@match_page_bp.route("/api/live/engine/stream")
+def api_live_engine_stream():
+    from flask import Response
+
+    from scripts.data import live_engine
+
+    args = _engine_args()
+    if args is None:
+        return jsonify({"error": "home, away and date (YYYY-MM-DD) are required"}), 400
+    path = live_engine.state_path(args[2], args[0], args[1])
+    return Response(
+        engine_stream(path),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+    )

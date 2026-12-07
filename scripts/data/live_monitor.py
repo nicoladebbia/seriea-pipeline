@@ -2385,7 +2385,7 @@ def _last_stop_on_file() -> float:
 
 
 def run_live_loop(*, sleep=time.sleep, clock=time.time, max_ticks: int | None = None,
-                  code_behind=None, restarts=None, ending=None) -> LiveLoopState:
+                  code_behind=None, restarts=None, ending=None, engine=None) -> LiveLoopState:
     """The process entry: tick every second, write the status file on every
     state change and every LIVE_LOOP_HEARTBEAT_SEC.
 
@@ -2395,7 +2395,11 @@ def run_live_loop(*, sleep=time.sleep, clock=time.time, max_ticks: int | None = 
     (KeepAlive) starts it on the code on disk. While it is polling it goes on,
     and ends at the first idle minute. It stays up when ``service_code.ending``
     says so (files still being written or not committed, code that does not
-    import, a restart that cured nothing). Started by hand it only says so."""
+    import, a restart that cured nothing). Started by hand it only says so.
+
+    ``engine`` (``live_engine.LiveEngine``; the process entry passes one, a
+    test none) runs while the loop is armed: the score feeds, the exchanges'
+    books and the exact fair price, per match, in a thread of its own."""
     code_behind = code_behind or (lambda: service_code.report("live-loop"))
     restarts = restarts or service_code.restarts_by_itself
     ending = ending or (lambda behind: service_code.ending("live-loop", behind))
@@ -2414,6 +2418,11 @@ def run_live_loop(*, sleep=time.sleep, clock=time.time, max_ticks: int | None = 
             live_loop_step(st, now)
         except Exception as e:  # noqa: BLE001 - the loop must outlive any one tick
             log.error("Live loop tick failed: %s", e)
+        if engine is not None:
+            try:
+                engine.control(st.active)
+            except Exception as e:  # noqa: BLE001 - nor any trouble of the in-play engine
+                log.error("Live engine control failed: %s", e)
         snap = st.snapshot()
         if snap != prev or now - st.last_heartbeat >= LIVE_LOOP_HEARTBEAT_SEC:
             try:
@@ -2442,6 +2451,8 @@ def run_live_loop(*, sleep=time.sleep, clock=time.time, max_ticks: int | None = 
                 if state == service_code.END:
                     log.info("Live loop ending to be started again on the code on disk (changed since it "
                              "started: %s)", service_code.named(behind))
+                    if engine is not None:
+                        engine.control(False)
                     return st
             level = service_code.said_how(state) if state else None
             if state != said and level is not None:
@@ -2473,7 +2484,9 @@ def main():
 
     if args.loop:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-        run_live_loop()
+        from scripts.data.live_engine import LiveEngine
+
+        run_live_loop(engine=LiveEngine())
     elif args.history:
         show_history(args.history)
     elif args.status:

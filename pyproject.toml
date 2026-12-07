@@ -49,6 +49,7 @@ dependencies = [
     # fetching / parsing
     "requests>=2.34",
     "curl-cffi>=0.17",          # Sofascore / ESPN / FotMob clients (browser TLS fingerprint)
+    "websockets>=17.4",         # scripts/data/live_engine.py: Polymarket's order-book and sports sockets
     "beautifulsoup4>=4.15",
     "lxml>=6.2",                # BeautifulSoup(..., "lxml") and pandas.read_html
     "openpyxl>=3.1",            # pandas.read_excel in scripts/fantacalcio/import_rosters.py

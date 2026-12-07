@@ -64,6 +64,8 @@ COLLAPSED: dict[str, str] = {
     "fantacalcio/voti": "published fantavoti, one file per round",
     "models/universal/archive": "the served models as they stood before each retrain (`weekly_retrain`; what `--rollback` restores), and the last files of deleted models",
     "monitoring/reports": "one health report per run of the monitor",
+    "monitoring/live_engine": "the in-play engine's state per fixture (`<day>_<home>_<away>.json`): the fused score / clock / reds with each feed's time, our exact fair 1X2 / totals / next goal, Polymarket's and Kalshi's bid / ask / size; rewritten many times a second while a match is on and streamed to the match page; `scripts/data/live_engine.py`",
+    "live/engine": "the in-play engine's history, one JSON line per state change and at least every 5 s, per fixture per day: score and clock per feed, the fair price, both exchanges' prices and the jump that holds the fair price (the record an in-play gate on exchange prices will be measured on); `scripts/data/live_engine.py`",
     "odds_snapshots": "tagged odds captures (opening, T-6h, T-3h, closing), one file per capture",
 }
 # ... and any folder with one of these names, wherever it is.

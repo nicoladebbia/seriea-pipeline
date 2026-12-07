@@ -1296,6 +1296,56 @@ def check_live_loop(status: dict | None = None, window_open: bool | None = None)
                                                  "launchctl list | grep live-loop)"}
 
 
+LIVE_ENGINE_SILENT_S = 30  # the engine rewrites a followed match's file at least once a second
+LIVE_ENGINE_UNFOLLOWED_S = 300  # armed this long with no file written: the engine follows nothing
+
+
+def check_live_engine(now: float | None = None, loop: dict | None = None, state_dir=None) -> dict:
+    """The in-play engine (``scripts/data/live_engine.py``) runs inside the
+    live loop while it is armed and writes one file per followed match. Its
+    feed errors went only to the log; the page shows its last file. Named
+    here: an armed loop with no file written for LIVE_ENGINE_UNFOLLOWED_S (no
+    match found on ESPN's scoreboard, or the engine did not start), a match
+    still on whose file stopped moving, and a match on the pitch the engine
+    gives no number for (no baseline, every score feed quiet)."""
+    import json as _json
+    import time as _time
+
+    from scripts.data import live_engine
+    from scripts.data.live_monitor import read_live_loop_status
+
+    now = _time.time() if now is None else now
+    st = loop if loop is not None else read_live_loop_status()
+    folder = state_dir if state_dir is not None else live_engine.STATE_DIR
+    armed = bool(st.get("alive") and st.get("active"))
+    files = sorted(folder.glob("*.json")) if folder.exists() else []
+    recent = [f for f in files if now - f.stat().st_mtime < 6 * 3600]
+    problems = []
+    for f in recent:
+        try:
+            d = _json.loads(f.read_text())
+        except (OSError, ValueError):
+            problems.append(f"{f.name} cannot be read")
+            continue
+        if d.get("fair_status") == "over":
+            continue
+        age = now - f.stat().st_mtime
+        name = f"{d.get('home')} v {d.get('away')}"
+        if armed and age > LIVE_ENGINE_SILENT_S:
+            problems.append(f"{name}: the engine's file is {age:.0f}s old with the live loop armed (the engine stopped)")
+        elif not armed:
+            continue
+        elif d.get("fair_status") in ("no_baseline", "stale"):
+            problems.append(f"{name}: no live number ({d.get('fair_status')}: {d.get('fair_note')})")
+    newest = max((f.stat().st_mtime for f in files), default=None)
+    # the loop arms at T-5 and the engine follows a match from T-10: a file is written within seconds of arming
+    if armed and (newest is None or now - newest > LIVE_ENGINE_UNFOLLOWED_S):
+        problems.append("the live loop is armed and the in-play engine has written no match for 5 minutes")
+    if problems:
+        return {"status": "WARNING", "detail": "; ".join(problems)}
+    return {"status": "OK", "detail": f"{len(recent)} match file(s) of the last 6h" + (", armed" if armed else "")}
+
+
 SERVICE_SILENT_MAX_S = 15 * 60     # a service says which code it runs about once a minute
 SERVICE_BEHIND_MAX_H = 3.0         # longer than a matchday's live window: it never found an idle minute
 SERVICE_UNCOMMITTED_MAX_H = 24.0   # a change left uncommitted this long is not work in hand, it was forgotten
@@ -2993,6 +3043,7 @@ def run_health_check() -> Dict:
         "referee_coverage": check_referee_coverage(),
         "launchd_plists": check_launchd_plists(),
         "live_loop": check_live_loop(),
+        "live_engine": check_live_engine(),
         "services_code": check_services_run_the_code_on_disk(),
         "match_record_completeness": check_match_record_completeness(),
         "log_sizes": check_log_sizes(),
@@ -3100,6 +3151,9 @@ def run_health_check() -> Dict:
     loop = result.get("live_loop", {})
     if loop.get("status") in ("WARNING", "CRITICAL"):
         issues.append((loop["status"], f"Live loop: {loop.get('detail')}"))
+    engine = result.get("live_engine", {})
+    if engine.get("status") in ("WARNING", "CRITICAL"):
+        issues.append(("WARNING", f"In-play engine: {engine.get('detail')}"))
     services = result.get("services_code", {})
     if services.get("status") == "WARNING":
         issues.append(("WARNING", f"Always-on processes: {services.get('detail')}"))

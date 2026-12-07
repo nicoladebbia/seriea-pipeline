@@ -514,6 +514,13 @@ def close_if_idle() -> bool:
         return True
 
 
+def closing() -> bool:
+    """True once ``close_if_idle`` has shut the door: a long-lived answer that
+    is not counted in hand (a live stream) ends at its next look, and its
+    reader reconnects to the next process."""
+    return _closing
+
+
 def begin_unless_closing() -> bool:
     """Count one piece of work in hand; False (and nothing counted) when the
     process is already closing."""

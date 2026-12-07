@@ -18,13 +18,14 @@ What the engine does
   Model xG is deliberately not used here: the backtest asks whether the
   CONDITIONING beats the books' repricing, not whether our xG does.
 - ``fair_for_snapshot``: 1X2 + every totals line the snapshot quotes, from
-  ``goal_process.simulate_from_state``, red cards through the measured
-  ``red_mult`` in the profile.
+  ``goal_process.exact_from_state`` (the simulator's process, computed
+  exactly since 2026-12-07), red cards through the measured ``red_mult`` in
+  the profile.
 - ``edges``: fair − de-vigged average market, per selection.
 - ``best_pick`` after a state change: the first priced snapshot after the
-  score changed, best 1X2 edge that clears the snapshot's own overround plus
-  the simulator's 95% Monte Carlo interval (no hand-set edge / probability /
-  minute thresholds), one pick per selection per match; an edge above the
+  score changed, best 1X2 edge that clears the snapshot's own overround (the
+  fair price is exact: no Monte Carlo interval on top since 2026-12-07; no
+  hand-set edge / probability / minute thresholds), one pick per selection per match; an edge above the
   journal cap is counted but never journaled (the same 12% cap the pick
   engine uses). The fair price is first shrunk toward the market by the
   walk-forward weight the backtest fitted (``shrink.w_latest``), if any.
@@ -65,14 +66,16 @@ PING_MODES = ("on", "off")
 PICK_MARKETS = ("inplay_1x2",)
 # No hand-set thresholds (2026-09-05). A pick must clear two things the data
 # itself provides: the book's margin on THAT snapshot (its overround, the
-# price of betting into it) and the simulator's own Monte Carlo uncertainty
-# on the fair probability (a 95% interval from the number of paths). Late
+# price of betting into it) and, until 2026-12-07, the simulator's Monte Carlo
+# uncertainty (a 95% interval from the number of paths: the fair price is
+# exact now, ``EXACT``, and that term is 0). Late
 # states need no minute cut-off: as the fair price goes to 0/1 the edge
 # vanishes and the interval does the rest. The 12% journal cap is the
 # system-wide rule shared with every other paper market.
 MAX_EDGE_JOURNAL = 12.0  # bet_journal.MAX_EDGE_PCT — above it the pick is counted, not journaled
 MC_Z = 1.96              # 95% Monte Carlo interval on a simulated probability
-N_SIMS_LIVE = 6000
+N_SIMS_LIVE = 6000       # the baseline's k is still solved on simulated paths (once per match)
+EXACT = 0                # a fair price from ``exact_from_state``: no Monte Carlo interval on top of the margin
 N_SIMS_BACKTEST = 3000
 # The minute up to which a 0-0 in-play snapshot can stand in for a missing
 # pre-match line is MEASURED, not set: ``measure_baseline_window`` (run inside
@@ -310,22 +313,35 @@ def baseline_for_entry(entry: dict, prof: dict | None = None, n: int = N_SIMS_LI
     return base
 
 
+def snapshot_period(snap: dict) -> str:
+    """1H / HT / 2H for a snapshot: the ESPN clock says half time in words;
+    otherwise the minute decides (a snapshot of the old Odds API path has no
+    clock and its 45' is read as the first half, as the simulator read it)."""
+    if str(snap.get("clock") or "").upper() == "HT":
+        return "HT"
+    return "1H" if int(snap.get("min") or 0) <= 45 else "2H"
+
+
 def fair_for_snapshot(base: dict, snap: dict, prof: dict | None = None, n: int = N_SIMS_LIVE,
                       seed: int = 0, red: tuple[int, int] = (0, 0)) -> dict:
-    """Fair probabilities for the state the snapshot describes (score, minute, red cards)."""
+    """Fair probabilities for the state the snapshot describes (score, minute,
+    red cards), computed exactly (``goal_process.exact_from_state``): the same
+    process the simulator samples, with no Monte Carlo noise, so two snapshots
+    of one state get one number. ``n`` / ``seed`` are kept for the callers and
+    no longer move anything."""
     minute = int(snap.get("min") or 0)
     score = tuple(int(x) for x in (snap.get("score") or [0, 0]))
-    paths = gp.simulate_from_state(base["xg_h"], base["xg_a"], minute, score, prof, k=base["k"], n=n, seed=seed, red=red,
-                                   added_time=int(snap.get("added_time") or 0))
-    pr = gp.market_probs(paths)
-    total = paths["home_final"] + paths["away_final"]
+    lines = tuple(sorted({float(x) for x in _totals_book(snap)} | {2.5}))
+    ex = gp.exact_from_state(base["xg_h"], base["xg_a"], score, prof, k=base["k"], red=red,
+                             period=snapshot_period(snap), minute=minute,
+                             added_time=int(snap.get("added_time") or 0), lines=lines)
     totals = {}
     for line in _totals_book(snap):
-        over = float((total > line).mean())
+        over = ex["totals"][str(float(line))]
         totals[str(line)] = {"over": round(over, 4), "under": round(1.0 - over, 4)}
     return {"minute": minute, "score": list(score), "red": list(red),
-            "1x2": {"home": round(pr["home_win"], 4), "draw": round(pr["draw"], 4), "away": round(pr["away_win"], 4)},
-            "totals": totals, "red_cards_modelled": bool(paths.get("red_cards_modelled"))}
+            "1x2": {k: round(v, 4) for k, v in ex["1x2"].items()},
+            "totals": totals, "red_cards_modelled": ex["red_cards_modelled"], "exact": True}
 
 
 def shrink_weight(fair_probs: np.ndarray, market_probs: np.ndarray, outcomes: np.ndarray) -> float | None:
@@ -388,8 +404,11 @@ def overround(snap: dict) -> float | None:
         return None
 
 
-def mc_se(p: float, n: int) -> float:
-    """Standard error of a simulated probability from n paths."""
+def mc_se(p: float, n: int | None) -> float:
+    """Standard error of a simulated probability from n paths; 0 for an exact
+    probability (n None or 0, ``EXACT``)."""
+    if not n:
+        return 0.0
     return float(np.sqrt(max(p * (1.0 - p), 0.0) / max(int(n), 1)))
 
 
@@ -483,7 +502,7 @@ def on_snapshot(mk: str, entry: dict, snap: dict, *, prof: dict | None = None,
             break
     if not state_changed(prev, snap):
         return None
-    pick = best_pick(rows, snap, n)
+    pick = best_pick(rows, snap, EXACT)
     if not pick:
         return None
     taken = entry.setdefault("inplay_picks", [])
@@ -723,7 +742,7 @@ def backtest(files: list[str] | None = None, n: int = N_SIMS_BACKTEST, write: bo
                 for rule in ("state_change", "any_snapshot"):
                     if rule == "state_change" and not state_changed(prev, snap):
                         continue
-                    pick = best_pick(rows, snap, n)
+                    pick = best_pick(rows, snap, EXACT)
                     if not pick or pick["selection"] in seen[rule]:
                         continue
                     seen[rule].add(pick["selection"])
@@ -772,7 +791,7 @@ def backtest(files: list[str] | None = None, n: int = N_SIMS_BACKTEST, write: bo
         "snapshots_by_minute": {k: len(v["fair"]) for k, v in sorted(by_min.items())},
         "picks": {rule: _summarise(rows) for rule, rows in picks.items()},
         "picks_over_cap": {rule: sum(r["over_cap"] for r in rows) for rule, rows in picks.items()},
-        "rule": {"edge_floor": "snapshot overround + 1.96 x Monte Carlo SE of the fair probability (no hand-set numbers)",
+        "rule": {"edge_floor": "snapshot overround; the fair probability is exact (goal_process.exact_from_state), no hand-set numbers",
                  "minute_cutoff": None, "baseline": baseline, "red_cards_modelled": bool((prof.get("red_mult") or {}).get("short")),
                  "red_mult": prof.get("red_mult"),
                  "pick_markets": list(PICK_MARKETS), "totals_feed": "pre-match lines carried in-play — never picked"},
