@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,8 +51,15 @@ from scripts.utils.json_utils import load_json_safe
 USAGE_FILE = DATA_DIR / "monitoring" / "chat_usage.json"
 
 # The web chat's budget for one day, in USD (CHAT_DAILY_USD in .env). A question costs
-# 3 to 9 cents; the Telegram bot has its own cap, in calls a day (TG_AI_DAILY_CALLS).
+# 3 to 9 cents; the Telegram bot has its own (TG_AI_DAILY_USD, TG_AI_DAILY_CALLS).
 CHAT_DAILY_USD_DEFAULT = 2.0
+
+# One process (the dashboard) writes the usage file, from as many threads as it has chats.
+_USAGE_LOCK = threading.Lock()
+# The day's spend as THIS process counted it, {day: USD}: the budget's second source.
+# The file is the first, and a file that cannot be written reads as nothing spent: a
+# budget that reads nothing never closes.
+_SPENT_HERE: dict[str, float] = {}
 
 # ---------------------------------------------------------------------------
 # Data helpers
@@ -3581,75 +3590,146 @@ def _compress_history(history: list) -> list:
 _PRICING = {
     _MODEL_SONNET: (3.0, 15.0, 0.30, 3.75),  # Sonnet 4.6
     _MODEL_HAIKU: (1.0, 5.0, 0.10, 1.25),  # Haiku 4.5
+    # The Telegram bot's Sonnet (it prices its calls with `model_call_cost`): $2 / $10
+    # per MTok, cache reads 0.1x input, 5-minute cache writes 1.25x (the API reference
+    # as it stood on 2026-11-03).
+    "claude-sonnet-5": (2.0, 10.0, 0.20, 2.50),
 }
 # Unknown model → assume the more expensive tier so cost is never silently understated.
 _PRICING_DEFAULT = _PRICING[_MODEL_SONNET]
 
 
-def _track_usage(usage: dict, model: str = _MODEL_SONNET):
-    """Add a call to today's row of the chat's usage file, priced by the model that ran.
+def _tokens(usage: dict, key: str) -> int:
+    """A token count from the SDK's usage. A count the response leaves out is None there
+    (`Usage.cache_read_input_tokens: Optional[int] = None`), and None is no tokens."""
+    return int(usage.get(key) or 0)
+
+
+def _number(value: object) -> float:
+    """A count read back from the usage file; anything that is not one (a hand edit) is 0."""
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+    return number if math.isfinite(number) else 0.0
+
+
+def _usage_counts(usage: dict) -> dict[str, int]:
+    """The four token counts a call is priced on, under the usage file's names."""
+    return {
+        "input_tokens": _tokens(usage, "input_tokens"),
+        "output_tokens": _tokens(usage, "output_tokens"),
+        "cache_read_tokens": _tokens(usage, "cache_read_input_tokens"),
+        "cache_creation_tokens": _tokens(usage, "cache_creation_input_tokens"),
+    }
+
+
+def model_call_cost(usage: dict, model: str) -> float:
+    """USD of one model call from the SDK's usage counts, priced by the model that ran.
+
+    The one price list of both chats (the web chat's tracker below, the Telegram bot's
+    daily budget). A model with no line is priced as the dearer tier, never as free.
+    """
+    counts = _usage_counts(usage)
+    in_p, out_p, cr_p, cw_p = _PRICING.get(model, _PRICING_DEFAULT)
+    return (
+        counts["input_tokens"] * in_p
+        + counts["output_tokens"] * out_p
+        + counts["cache_read_tokens"] * cr_p
+        + counts["cache_creation_tokens"] * cw_p
+    ) / 1_000_000
+
+
+def _usage_on_file() -> dict:
+    """The usage file as the tracker writes it; {"daily": {}} when there is none yet.
+
+    A file that is there and cannot be OPENED raises OSError and is left as it is (the
+    caller then counts in the process only). Read as "another shape" it was started
+    again: one call written over every earlier row, and the day's budget reopened by
+    whatever was spent before this process started. A file that opens and holds
+    something else (not JSON, bytes that are not text, another shape) is started again:
+    left as it was, every later call failed on it and the day read as nothing spent.
+    """
+    try:
+        data = json.loads(USAGE_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"daily": {}}
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and isinstance(data.get("daily"), dict):
+        return data
+    log.warning("%s is not the usage tracker's file (not JSON, or another shape): started again", USAGE_FILE.name)
+    return {"daily": {}}
+
+
+def _track_usage(usage: dict, model: str = _MODEL_SONNET) -> None:
+    """Add a call to today's spend, priced by the model that ran, and never raise.
 
     `model` MUST be the model ID that produced `usage` — the streaming answer loop
     and the spin-critic run on different tiers, so passing the wrong one mis-prices
-    the request. Unknown model IDs fall back to Sonnet pricing (never understate)."""
+    the request. Unknown model IDs fall back to Sonnet pricing (never understate).
+
+    The spend is counted in the process first and on the file second: `chat_budget`
+    reads the larger, so a file that cannot be written does not open the budget.
+    Until 2026-12-07 a count the response left out (None in the SDK's `Usage`) raised
+    inside a broad `except`, nothing was written, and the budget read 0.00 for good.
+    """
     try:
-        data = load_json_safe(USAGE_FILE, default={"daily": {}, "total": {}})
+        counts = _usage_counts(usage)
+        cost = model_call_cost(usage, model)
         today = now_local().strftime("%Y-%m-%d")
 
-        day = data.setdefault("daily", {}).setdefault(
-            today,
-            {
-                "requests": 0,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "cache_read_tokens": 0,
-                "cache_creation_tokens": 0,
-                "estimated_cost": 0.0,
-            },
-        )
-        day["requests"] += 1
-        day["input_tokens"] += usage.get("input_tokens", 0)
-        day["output_tokens"] += usage.get("output_tokens", 0)
-        day["cache_read_tokens"] += usage.get("cache_read_input_tokens", 0)
-        day["cache_creation_tokens"] += usage.get("cache_creation_input_tokens", 0)
-
-        in_p, out_p, cr_p, cw_p = _PRICING.get(model, _PRICING_DEFAULT)
-        cost = (
-            usage.get("input_tokens", 0) * in_p / 1_000_000
-            + usage.get("output_tokens", 0) * out_p / 1_000_000
-            + usage.get("cache_read_input_tokens", 0) * cr_p / 1_000_000
-            + usage.get("cache_creation_input_tokens", 0) * cw_p / 1_000_000
-        )
-        day["estimated_cost"] = round(day["estimated_cost"] + cost, 6)
-
-        USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(USAGE_FILE, data, indent=2)
-    except Exception as e:
-        log.warning("Failed to track usage: %s", e)
+        with _USAGE_LOCK:
+            spent_here = _SPENT_HERE.get(today, 0.0) + cost
+            _SPENT_HERE.clear()
+            _SPENT_HERE[today] = spent_here
+            try:
+                data = _usage_on_file()
+                day = data["daily"].get(today)
+                if not isinstance(day, dict):
+                    day = data["daily"][today] = {}
+                day["requests"] = int(_number(day.get("requests"))) + 1
+                for key, tokens in counts.items():
+                    day[key] = int(_number(day.get(key))) + tokens
+                day["estimated_cost"] = round(_number(day.get("estimated_cost")) + cost, 6)
+                USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(USAGE_FILE, data, indent=2)
+            except OSError as e:
+                log.warning(
+                    "The chat's usage file could not be read or written (%s): "
+                    "today's spend is counted in this process only",
+                    e,
+                )
+    except Exception:
+        # our own bug, not the disk: an answer is not lost to it, and it is not a warning
+        log.exception("The chat's spend was not counted (a bug in the tracker)")
 
 
 def chat_budget() -> dict[str, float]:
     """Today's chat spend against the day's budget: {"spent": ..., "limit": ...} in USD.
 
-    The usage file's one reader. The limit is CHAT_DAILY_USD (a number; anything else
-    is the default, said in the log). A usage file that cannot be read counts as
-    nothing spent: the next tracked call writes it again.
+    The usage file's one reader. The limit is CHAT_DAILY_USD (a number of dollars;
+    anything else, "nan" and "inf" included, is the default, said in the log). The
+    spend is the larger of the file's row for today and what this process counted:
+    a file that cannot be read is nothing spent ON FILE, never nothing spent.
     """
     raw = (os.environ.get("CHAT_DAILY_USD") or "").strip()
     limit = CHAT_DAILY_USD_DEFAULT
     if raw:
         try:
-            limit = float(raw)
+            typed = float(raw)
         except ValueError:
-            log.warning("CHAT_DAILY_USD is not a number (%r): the default, %.2f, applies", raw, limit)
+            typed = math.nan
+        if math.isfinite(typed):
+            limit = typed
+        else:
+            log.warning("CHAT_DAILY_USD is not a number of dollars (%r): the default, %.2f, applies", raw, limit)
+    today = now_local().strftime("%Y-%m-%d")
     data = load_json_safe(USAGE_FILE, default={})
     daily = data.get("daily") if isinstance(data, dict) else None
-    day = daily.get(now_local().strftime("%Y-%m-%d")) if isinstance(daily, dict) else None
-    try:
-        spent = float((day or {}).get("estimated_cost") or 0.0)
-    except (TypeError, ValueError, AttributeError):
-        spent = 0.0
-    return {"spent": spent, "limit": limit}
+    day = daily.get(today) if isinstance(daily, dict) else None
+    on_file = _number(day.get("estimated_cost")) if isinstance(day, dict) else 0.0
+    return {"spent": max(on_file, _SPENT_HERE.get(today, 0.0)), "limit": limit}
 
 
 # ---------------------------------------------------------------------------

@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from typing import NamedTuple
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -35,7 +36,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from config.settings import atomic_write_json, in_test_process
+from config.settings import atomic_write_json, env_value, in_test_process
 from scripts.utils import service_code
 from scripts.utils.match_timing import now_local, timedelta
 
@@ -64,26 +65,10 @@ log.addHandler(_ch)
 # Environment helpers
 # ---------------------------------------------------------------------------
 
-def _load_env() -> dict[str, str]:
-    """Load all env vars from .env file."""
-    env = {}
-    env_file = PROJECT_ROOT / ".env"
-    if env_file.exists():
-        with open(env_file) as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, _, v = line.partition("=")
-                    env[k.strip()] = v.strip()
-    return env
-
-
 def _get_env(name: str) -> str:
-    """A name from the environment, else from the .env file. A name that is IN
-    the environment is the answer, also when it is empty (notify._load_env_key)."""
-    if name in os.environ:
-        return os.environ[name]
-    return _load_env().get(name, "")
+    """A name from the environment, else from the .env file as it stands now
+    (`config.settings.env_value`: the one rule, never the file in a test)."""
+    return env_value(name)
 
 
 # ---------------------------------------------------------------------------
@@ -318,14 +303,34 @@ class ConversationManager:
     def get_messages(self) -> list[dict]:
         return list(self._history)
 
+    def ends_on_tool_results(self) -> bool:
+        """The last entry is a tool round's results: a question that was not answered."""
+        last = self._history[-1] if self._history else {}
+        return last.get("role") == "user" and isinstance(last.get("content"), list)
+
     def clear(self):
         self._history.clear()
         # Preserve league_filter across clear
         self._save()
 
     def _trim(self):
-        if len(self._history) > MAX_CONVERSATION_MESSAGES:
-            self._history[:] = self._history[-MAX_CONVERSATION_MESSAGES:]
+        """Keep the last MAX_CONVERSATION_MESSAGES, opening on a question.
+
+        A tool exchange is two entries (the model's calls, their results), so a plain
+        cut to the last N can open the window on a tool result whose call was cut
+        away, and the API refuses that conversation whole ("unexpected `tool_use_id`
+        found in `tool_result` blocks", asked of it 2026-12-07): the question in hand
+        was answered "Something went wrong" until the window moved on. The window
+        opens on the first question typed inside it; with none, it is left as cut.
+        """
+        if len(self._history) <= MAX_CONVERSATION_MESSAGES:
+            return
+        kept = self._history[-MAX_CONVERSATION_MESSAGES:]
+        for i, entry in enumerate(kept):
+            if entry.get("role") == "user" and isinstance(entry.get("content"), str):
+                kept = kept[i:]
+                break
+        self._history[:] = kept
 
     def _save(self):
         try:
@@ -599,6 +604,8 @@ from web.advisor import (
     TOOL_DEFINITIONS,
     TOOL_HANDLERS,
     _build_system_prompt,
+    _number,
+    model_call_cost,
     _tool_get_bankroll_status,
     _tool_get_live_matches,
     _tool_get_value_bets,
@@ -817,27 +824,318 @@ _AI_USAGE_FILE = PROJECT_ROOT / "data" / "monitoring" / "tg_ai_usage.json"
 _AI_DAILY_CALLS = int(os.environ.get("TG_AI_DAILY_CALLS", "300"))
 
 
-def _ai_budget_ok() -> bool:
-    """Daily call cap on the bot's Claude usage — a runaway loop or a
-    flooded chat must not run an unbounded API bill. 300 calls/day is far
-    above any human usage; env TG_AI_DAILY_CALLS overrides."""
+# The day's budget in dollars (TG_AI_DAILY_USD), beside the count of questions. A count
+# is not a budget: one question is up to MAX_TOOL_ROUNDS requests, each with the whole
+# prompt in and up to `_MAX_TOKENS` out. The web chat's default (CHAT_DAILY_USD).
+_AI_DAILY_USD_DEFAULT = 2.0
+# Today's row as THIS process counted it: the budget's second source (`_ai_day`).
+_AI_COUNTED_HERE: dict = {}
+_AI_USAGE_LOCK = threading.Lock()
+
+
+def _ai_daily_usd() -> float:
+    """The day's limit in dollars: TG_AI_DAILY_USD, read when asked (a number of
+    dollars; anything else, "nan" and "inf" included, is the default, said in the log)."""
+    import math
+
+    raw = env_value("TG_AI_DAILY_USD").strip()
+    if not raw:
+        return _AI_DAILY_USD_DEFAULT
+    try:
+        typed = float(raw)
+    except ValueError:
+        typed = math.nan
+    if math.isfinite(typed):
+        return typed
+    log.warning("TG_AI_DAILY_USD is not a number of dollars (%r): the default, %.2f, applies",
+                raw, _AI_DAILY_USD_DEFAULT)
+    return _AI_DAILY_USD_DEFAULT
+
+
+def _ai_day() -> dict:
+    """Today's row of the bot's model usage, {"date", "calls", "usd"}: for each count the
+    larger of the file's and what this process counted. A file that cannot be read or
+    written is not "nothing spent": a budget that reads nothing never closes."""
     from datetime import date
+
     today = date.today().isoformat()
     try:
-        st = json.loads(_AI_USAGE_FILE.read_text())
+        on_file = json.loads(_AI_USAGE_FILE.read_text())
     except (OSError, ValueError):
-        st = {}
-    if st.get("date") != today:
-        st = {"date": today, "calls": 0}
-    if st["calls"] >= _AI_DAILY_CALLS:
-        return False
-    st["calls"] += 1
+        on_file = None
+    rows = [row for row in (on_file, _AI_COUNTED_HERE)
+            if isinstance(row, dict) and row.get("date") == today]
+    return {
+        "date": today,
+        "calls": max((int(_number(row.get("calls"))) for row in rows), default=0),
+        "usd": max((_number(row.get("usd")) for row in rows), default=0.0),
+    }
+
+
+def _ai_day_add(calls: int = 0, usd: float = 0.0) -> None:
+    """Add to today's row: in the process first, on the file second."""
+    with _AI_USAGE_LOCK:
+        day = _ai_day()
+        day["calls"] += calls
+        day["usd"] = round(day["usd"] + usd, 6)
+        _AI_COUNTED_HERE.clear()
+        _AI_COUNTED_HERE.update(day)
+        try:
+            _AI_USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(_AI_USAGE_FILE, day)
+        except OSError as e:
+            log.warning("The bot's usage file could not be written (%s): "
+                        "today's count is kept in this process only", e)
+
+
+def _ai_budget_refusal() -> str | None:
+    """What the chat is told when the day's budget is spent; None, and the question is
+    counted, when it is not.
+
+    Two limits, both per day: questions (TG_AI_DAILY_CALLS, 300: a runaway loop or a
+    flooded chat) and dollars (TG_AI_DAILY_USD). The dollars are asked before a
+    question, not between its rounds: a day ends at most one question over its limit.
+    """
+    day = _ai_day()
+    if day["calls"] >= _AI_DAILY_CALLS:
+        return (f"Limite giornaliero AI raggiunto ({_AI_DAILY_CALLS} chiamate). "
+                "Riparte a mezzanotte.")
+    limit = _ai_daily_usd()
+    if day["usd"] >= limit:
+        return (f"Limite giornaliero AI raggiunto (spesi ${day['usd']:.2f} su ${limit:.2f}). "
+                "Riparte a mezzanotte; TG_AI_DAILY_USD in .env lo alza.")
+    _ai_day_add(calls=1)
+    return None
+
+
+def _count_ai_spend(response, model: str) -> None:
+    """Add one model call's cost to today's row, priced by the model that ran. Never
+    raises: an answer is not lost to the counter, and a bug in it is an ERROR."""
     try:
-        _AI_USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(_AI_USAGE_FILE, st)
-    except OSError:
-        pass
-    return True
+        usage = getattr(response, "usage", None)
+        _ai_day_add(usd=model_call_cost(usage.to_dict() if usage is not None else {}, model))
+    except Exception:
+        log.exception("The bot's spend was not counted (a bug in the counter)")
+
+
+# The cap on one reply of the model, thinking included. A request with no `thinking`
+# field runs adaptive thinking on the Sonnet the bot names, and thinking is spent from
+# this cap: sized for a model that did not think (it was 4,096), the documented symptom
+# is an answer cut short, or a reply that is all thinking and no text. A cap costs
+# nothing until it is used. Haiku 4.5 does not think unless asked.
+_MAX_TOKENS = {_MODEL_SONNET: 16000, _MODEL_HAIKU: 2048}
+
+# What the chat is told when the model's turn ended with no text, by the API's reason.
+_NO_TEXT_REPLY = {
+    "max_tokens": ("The answer ran into its length limit before any of it was written. "
+                   "Ask again, or ask for less at once."),
+    "refusal": "The model declined to answer that one.",
+}
+_NO_TEXT_DEFAULT = "The model came back with an empty answer. Ask again."
+_CUT_SHORT_NOTE = "\n\n<i>(cut short: the answer reached its length limit)</i>"
+
+
+class _Turn(NamedTuple):
+    """How one question to the model ended."""
+
+    text: str  # the text of the model's last reply
+    stop_reason: str | None  # the API's own word for why that reply ended
+    out_of_rounds: bool  # the model was still calling tools after MAX_TOOL_ROUNDS
+    tool_results: list[str]
+    used_tools: bool
+
+
+_THINKING_BLOCKS = ("thinking", "redacted_thinking")
+
+
+def _turn_as_sent_back(content: list) -> list[dict]:
+    """The model's turn as it goes back to the API with the tool results: every block
+    it wrote, in its order and as it wrote it, thinking blocks included.
+
+    The loop rebuilt the turn from its text and its tool calls alone. On a model that
+    thinks, that leaves out the thinking block the API's tool loop hands back with the
+    results, and the model goes on after each tool call without the reasoning that led
+    to it. `to_dict(mode="json")` is the SDK's own request form of a block, and plain
+    JSON. A text block with nothing in it is left out: the API refuses one ("text
+    content blocks must be non-empty", asked of it 2026-12-07).
+    """
+    blocks: list[dict] = []
+    for block in content:
+        as_sent = block.to_dict(mode="json")
+        if as_sent.get("type") == "text" and not str(as_sent.get("text") or "").strip():
+            continue
+        blocks.append(as_sent)
+    return blocks
+
+
+def _ask_with_tools(client, conversation: ConversationManager, token: str, chat_id: str, *,
+                    model: str, status_msg_id: int | None = None,
+                    user_content: list | None = None, log_label: str = "Tool call") -> _Turn:
+    """One question to the model: ask, run the tools it calls, ask again with the results.
+
+    The one loop of the bot's two questions (free text, a photo); the question is the
+    conversation's last entry. `user_content` is what the API is sent in place of the
+    question's stored text on EVERY round: the photo. The photo had a loop of its own,
+    which read the conversation again after the first tool call, and the conversation
+    holds the text "[Photo sent] ..." alone: an answer that followed a tool call was
+    written without the picture.
+
+    While the question is being answered the model is sent its own turns whole
+    (`_turn_as_sent_back`). The conversation keeps them as it always has, text and
+    tool calls. A thinking block carries a signature, and the API checks it on every
+    request, also one that asks for no thinking (a made-up signature was refused by
+    both models, 2026-12-07: "Invalid `signature` in `thinking` block"). The next
+    question may go to the other model, and whether that model takes the first one's
+    blocks was not tried: a refusal would fail every question until the block left
+    the window, so they are not kept past the question they belong to.
+
+    Raises what the SDK raises. The status message is deleted however the turn ends.
+    """
+    system = [{
+        "type": "text",
+        "text": _build_telegram_prompt(),
+        "cache_control": {"type": "ephemeral"},
+    }]
+    # (the entry the conversation holds, what the API is sent in its place this turn)
+    sent_instead: list[tuple[dict, dict]] = []
+    if user_content is not None:
+        sent_instead.append((conversation.get_messages()[-1], {"role": "user", "content": user_content}))
+
+    def as_sent(entry: dict) -> dict:
+        return next((sent for kept, sent in sent_instead if entry is kept), entry)
+
+    tool_results_seen: list[str] = []
+    used_tools = False
+    text = ""
+    try:
+        for _round in range(MAX_TOOL_ROUNDS):
+            response = client.messages.create(
+                model=model,
+                max_tokens=_MAX_TOKENS.get(model, _MAX_TOKENS[_MODEL_SONNET]),
+                system=system,
+                tools=_TG_TOOLS,
+                messages=[as_sent(entry) for entry in conversation.get_messages()],
+            )
+            _count_ai_spend(response, model)
+            text = "".join(block.text for block in response.content if block.type == "text")
+            calls = [block for block in response.content if block.type == "tool_use"]
+
+            # Anything but "the model wants its tools run" ends the turn; a tool call
+            # the length limit cut in two is not run.
+            if response.stop_reason != "tool_use" or not calls:
+                return _Turn(text, response.stop_reason, False, tool_results_seen, used_tools)
+
+            results = []
+            for call in calls:
+                args = call.input if isinstance(call.input, dict) else {}
+                log.info("%s: %s(%s)", log_label, call.name, json.dumps(args)[:100])
+
+                status_text = _TOOL_STATUS.get(call.name, f"Working on {call.name}")
+                hint = args.get("match") or args.get("team") or ""
+                if hint:
+                    status_text += f": {hint}"
+                status_text = f"\u23f3 <i>{status_text}...</i>"
+                if status_msg_id:
+                    _edit_message_status(token, chat_id, status_msg_id, status_text)
+                else:
+                    status_msg_id = _send_status(token, chat_id, status_text)
+
+                result = {"type": "tool_result", "tool_use_id": call.id}
+                handler = _TG_TOOL_HANDLERS.get(call.name)
+                if handler is None:
+                    result["content"] = json.dumps({"error": f"Unknown tool: {call.name}"})
+                    result["is_error"] = True
+                else:
+                    try:
+                        result["content"] = _truncate_tool_result(handler(call.input))
+                        used_tools = True
+                        tool_results_seen.append(result["content"])
+                    except Exception as e:
+                        # a tool that raises is our bug: the model is told, the log has the traceback
+                        log.exception("Tool %s failed", call.name)
+                        result["content"] = json.dumps({"error": str(e)})
+                        result["is_error"] = True
+                results.append(result)
+
+            whole = _turn_as_sent_back(response.content)
+            conversation.add_tool_exchange(
+                [block for block in whole if block.get("type") not in _THINKING_BLOCKS], results)
+            sent_instead.append((conversation.get_messages()[-2], {"role": "assistant", "content": whole}))
+        return _Turn(text, None, True, tool_results_seen, used_tools)
+    finally:
+        _delete_message(token, chat_id, status_msg_id)
+
+
+def _said_after_tools(conversation: ConversationManager, said: str) -> str:
+    """`said`, kept as the model's turn when the conversation ends on tool results.
+
+    A question can end with no answer after a tool round was stored: the rounds ran
+    out, the API failed mid-question, the last reply had no text. The conversation
+    then ends on tool results, and the next question would follow them inside one user
+    turn, behind a model turn that is a tool call with its thinking block taken out.
+    A token count takes that shape; whether the model's own endpoint does was not
+    tried (asking costs money). What the chat was told closes the question instead,
+    which is the shape of every answered one.
+    """
+    if conversation.ends_on_tool_results():
+        conversation.add_assistant_message(said)
+    return said
+
+
+def _reply_of(turn: _Turn, conversation: ConversationManager, *, model: str,
+              out_of_rounds: str) -> str:
+    """The HTML the chat is sent for a turn, and what the conversation keeps of it.
+
+    A turn that ended with no text is said in words. The caller sends only a reply with
+    something in it, so a reply the length limit or a refusal left empty met the
+    question with silence, and an empty assistant message was kept in the conversation.
+    """
+    said = turn.text.strip()
+    if turn.out_of_rounds:
+        _said_after_tools(conversation, out_of_rounds)
+        if not said:
+            return out_of_rounds
+        checked = _fact_check_response(turn.text, turn.tool_results, turn.used_tools)
+        return f"{_md_to_html(checked)}\n\n<i>{out_of_rounds}</i>"
+    if not said:
+        log.warning("The model's turn ended with no text (stop_reason=%s, model=%s)",
+                    turn.stop_reason, model)
+        return _said_after_tools(
+            conversation, _NO_TEXT_REPLY.get(turn.stop_reason or "", _NO_TEXT_DEFAULT))
+
+    conversation.add_assistant_message(turn.text)
+    html = _md_to_html(_fact_check_response(turn.text, turn.tool_results, turn.used_tools))
+    if turn.stop_reason == "max_tokens":
+        log.warning("The model's answer was cut at its length limit (model=%s)", model)
+        html += _CUT_SHORT_NOTE
+    return html
+
+
+def _api_error_reply(error: Exception) -> str | None:
+    """What the chat is told for an error the API answered with; None for any other."""
+    import anthropic
+
+    if isinstance(error, anthropic.NotFoundError):
+        return "AI model temporarily unavailable. Try again in a moment."
+    if isinstance(error, anthropic.RateLimitError):
+        return "Too many requests. Wait a minute and try again."
+    if isinstance(error, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
+        return "The Anthropic key was refused. Check ANTHROPIC_API_KEY in .env."
+    if isinstance(error, anthropic.APIStatusError) and error.status_code == 529:
+        return "AI is overloaded right now. Try again in 30 seconds."
+    return None
+
+
+def _log_api_error(what: str, error: Exception) -> None:
+    """An API that did not answer (no connection, a timeout, a rate limit, a 5xx) is a
+    WARNING: nothing here is wrong. An answer that refuses OUR request or our key (400,
+    401, 403, 404) is an ERROR: it is ours to mend."""
+    import anthropic
+
+    no_answer = isinstance(error, (anthropic.APIConnectionError, anthropic.RateLimitError)) or (
+        isinstance(error, anthropic.APIStatusError) and error.status_code >= 500
+    )
+    log.log(logging.WARNING if no_answer else logging.ERROR, "%s: %s", what, error)
 
 
 def _call_claude(user_message: str, conversation: ConversationManager,
@@ -853,129 +1151,25 @@ def _call_claude(user_message: str, conversation: ConversationManager,
     if not api_key:
         return "ANTHROPIC_API_KEY not configured."
 
-    if not _ai_budget_ok():
-        return ("Limite giornaliero AI raggiunto "
-                f"({_AI_DAILY_CALLS} chiamate). Riparte a mezzanotte.")
+    refusal = _ai_budget_refusal()
+    if refusal:
+        return refusal
 
     client = anthropic.Anthropic(api_key=api_key)
-    system_prompt = _build_telegram_prompt()
-
     conversation.add_user_message(user_message)
-    messages = conversation.get_messages()
-
     model = _select_model(user_message, conversation)
-    max_tokens = 4096 if model == _MODEL_SONNET else 2048
 
-    # Track if we've sent a status message (to edit/delete later)
-    status_msg_id = None
-    # Track tool usage for fact-checking
-    all_tool_results: list[str] = []
-    used_any_tools = False
-
-    for round_num in range(MAX_TOOL_ROUNDS):
-        try:
-            response = client.messages.create(
-                model=model,
-                max_tokens=max_tokens,
-                system=[{
-                    "type": "text",
-                    "text": system_prompt,
-                    "cache_control": {"type": "ephemeral"},
-                }],
-                tools=_TG_TOOLS,
-                messages=messages,
-            )
-        except anthropic.APIError as e:
-            log.error("Claude API error: %s", e)
-            _delete_message(token, chat_id, status_msg_id)
-            if "404" in str(e) or "not_found" in str(e):
-                return "AI model temporarily unavailable. Try again in a moment."
-            if "overloaded" in str(e).lower() or "529" in str(e):
-                return "AI is overloaded right now. Try again in 30 seconds."
-            if "rate_limit" in str(e).lower() or "429" in str(e):
-                return "Too many requests. Wait a minute and try again."
-            return "Something went wrong with the AI. Try again."
-        except Exception as e:
-            log.error("Claude call failed: %s", e)
-            _delete_message(token, chat_id, status_msg_id)
-            return "Something went wrong. Try again."
-
-        full_text = ""
-        tool_uses = []
-
-        for block in response.content:
-            if block.type == "text":
-                full_text += block.text
-            elif block.type == "tool_use":
-                tool_uses.append({
-                    "id": block.id,
-                    "name": block.name,
-                    "input": block.input,
-                })
-
-        # If no tool use, we're done — fact-check before sending
-        if response.stop_reason != "tool_use" or not tool_uses:
-            conversation.add_assistant_message(full_text)
-            _delete_message(token, chat_id, status_msg_id)
-            checked = _fact_check_response(full_text, all_tool_results, used_any_tools)
-            return _md_to_html(checked)
-
-        # Execute tools — send status message showing what we're doing
-        assistant_content = []
-        if full_text:
-            assistant_content.append({"type": "text", "text": full_text})
-        for tu in tool_uses:
-            assistant_content.append({
-                "type": "tool_use",
-                "id": tu["id"],
-                "name": tu["name"],
-                "input": tu["input"],
-            })
-
-        tool_results = []
-        for tu in tool_uses:
-            tool_name = tu["name"]
-            log.info("Tool call: %s(%s)", tool_name, json.dumps(tu["input"])[:100])
-
-            # Send/update status message
-            status_text = _TOOL_STATUS.get(tool_name, f"Working on {tool_name}")
-            match_hint = tu["input"].get("match", tu["input"].get("team", ""))
-            if match_hint:
-                status_text += f": {match_hint}"
-            status_text = f"\u23f3 <i>{status_text}...</i>"
-
-            if status_msg_id:
-                _edit_message_status(token, chat_id, status_msg_id, status_text)
-            else:
-                status_msg_id = _send_status(token, chat_id, status_text)
-
-            handler = _TG_TOOL_HANDLERS.get(tool_name)
-            if handler:
-                try:
-                    result_str = handler(tu["input"])
-                    result_str = _truncate_tool_result(result_str)
-                    used_any_tools = True
-                    all_tool_results.append(result_str)
-                except Exception as e:
-                    log.warning("Tool %s failed: %s", tool_name, e)
-                    result_str = json.dumps({"error": str(e)})
-            else:
-                result_str = json.dumps({"error": f"Unknown tool: {tool_name}"})
-
-            tool_results.append({
-                "type": "tool_result",
-                "tool_use_id": tu["id"],
-                "content": result_str,
-            })
-
-        conversation.add_tool_exchange(assistant_content, tool_results)
-        messages = conversation.get_messages()
-
-    _delete_message(token, chat_id, status_msg_id)
-    if full_text:
-        checked = _fact_check_response(full_text, all_tool_results, used_any_tools)
-        return _md_to_html(checked)
-    return "I ran out of processing rounds. Try a simpler question."
+    try:
+        turn = _ask_with_tools(client, conversation, token, chat_id, model=model)
+    except anthropic.APIError as e:
+        _log_api_error("Claude API error", e)
+        return _said_after_tools(
+            conversation, _api_error_reply(e) or "Something went wrong with the AI. Try again.")
+    except Exception:
+        log.exception("Claude call failed")
+        return _said_after_tools(conversation, "Something went wrong. Try again.")
+    return _reply_of(turn, conversation, model=model,
+                     out_of_rounds="I ran out of processing rounds. Try a simpler question.")
 
 
 # ---------------------------------------------------------------------------
@@ -2667,8 +2861,8 @@ def _call_claude_with_image(user_text: str, photo: dict,
                             token: str, chat_id: str) -> str:
     """Call Claude with an image (vision) + text. Returns HTML-formatted response.
 
-    Uses the same system prompt and tools as regular calls, but includes
-    the image in the user message content.
+    The same loop, prompt and tools as a text question (`_ask_with_tools`), with the
+    image in the question on every round.
     """
     import anthropic
 
@@ -2676,14 +2870,14 @@ def _call_claude_with_image(user_text: str, photo: dict,
     if not api_key:
         return "ANTHROPIC_API_KEY not configured."
 
-    if not _ai_budget_ok():
-        return ("Limite giornaliero AI raggiunto "
-                f"({_AI_DAILY_CALLS} chiamate). Riparte a mezzanotte.")
+    refusal = _ai_budget_refusal()
+    if refusal:
+        return refusal
 
     client = anthropic.Anthropic(api_key=api_key)
-    system_prompt = _build_telegram_prompt()
 
-    # Build multimodal user message: image + text
+    # The question as the API is sent it: image + text. The conversation keeps the
+    # text alone (a photo is not written into the conversation file).
     user_content = [
         {
             "type": "image",
@@ -2698,119 +2892,28 @@ def _call_claude_with_image(user_text: str, photo: dict,
             "text": user_text,
         },
     ]
-
     conversation.add_user_message(f"[Photo sent] {user_text}")
-    messages = conversation.get_messages()
-
-    # Replace the last message's content with the multimodal version
-    # (conversation stores text-only, but we send multimodal to Claude)
-    api_messages = list(messages)
-    if api_messages and api_messages[-1]["role"] == "user":
-        api_messages[-1] = {"role": "user", "content": user_content}
 
     # Always use Sonnet for vision (Haiku's vision is weaker)
     model = _MODEL_SONNET
     status_msg_id = _send_status(token, chat_id,
                                   "\u23f3 <i>Analyzing image...</i>")
-    all_tool_results = []
-    used_any_tools = False
-
     try:
-        for round_num in range(MAX_TOOL_ROUNDS):
-            try:
-                response = client.messages.create(
-                    model=model,
-                    max_tokens=4096,
-                    system=[{
-                        "type": "text",
-                        "text": system_prompt,
-                        "cache_control": {"type": "ephemeral"},
-                    }],
-                    tools=_TG_TOOLS,
-                    messages=api_messages,
-                )
-            except anthropic.APIError as e:
-                log.error("Claude vision API error: %s", e)
-                _delete_message(token, chat_id, status_msg_id)
-                return "Something went wrong analyzing the image. Try again."
-            except Exception as e:
-                log.error("Claude vision call failed: %s", e)
-                _delete_message(token, chat_id, status_msg_id)
-                return "Something went wrong. Try again."
+        turn = _ask_with_tools(client, conversation, token, chat_id, model=model,
+                               status_msg_id=status_msg_id, user_content=user_content,
+                               log_label="Vision tool call")
+    except anthropic.APIError as e:
+        _log_api_error("Claude vision API error", e)
+        return _said_after_tools(
+            conversation, _api_error_reply(e) or "Something went wrong analyzing the image. Try again.")
+    except Exception:
+        log.exception("Vision processing failed")
+        return _said_after_tools(conversation, "Failed to process the image. Try again.")
 
-            full_text = ""
-            tool_uses = []
-            for block in response.content:
-                if block.type == "text":
-                    full_text += block.text
-                elif block.type == "tool_use":
-                    tool_uses.append({
-                        "id": block.id,
-                        "name": block.name,
-                        "input": block.input,
-                    })
-
-            if response.stop_reason != "tool_use" or not tool_uses:
-                conversation.add_assistant_message(full_text)
-                _delete_message(token, chat_id, status_msg_id)
-                _record_observed_module(full_text)
-                checked = _fact_check_response(full_text, all_tool_results, used_any_tools)
-                return _md_to_html(checked)
-
-            # Execute tools
-            assistant_content = []
-            if full_text:
-                assistant_content.append({"type": "text", "text": full_text})
-            for tu in tool_uses:
-                assistant_content.append({
-                    "type": "tool_use",
-                    "id": tu["id"],
-                    "name": tu["name"],
-                    "input": tu["input"],
-                })
-
-            tool_results = []
-            for tu in tool_uses:
-                tool_name = tu["name"]
-                log.info("Vision tool call: %s(%s)", tool_name, json.dumps(tu["input"])[:100])
-
-                status_text = _TOOL_STATUS.get(tool_name, f"Working on {tool_name}")
-                _edit_message_status(token, chat_id, status_msg_id,
-                                     f"\u23f3 <i>{status_text}...</i>")
-
-                handler = _TG_TOOL_HANDLERS.get(tool_name)
-                if handler:
-                    try:
-                        result_str = handler(tu["input"])
-                        result_str = _truncate_tool_result(result_str)
-                        used_any_tools = True
-                        all_tool_results.append(result_str)
-                    except Exception as e:
-                        log.warning("Tool %s failed: %s", tool_name, e)
-                        result_str = json.dumps({"error": str(e)})
-                else:
-                    result_str = json.dumps({"error": f"Unknown tool: {tool_name}"})
-
-                tool_results.append({
-                    "type": "tool_result",
-                    "tool_use_id": tu["id"],
-                    "content": result_str,
-                })
-
-            # Add to conversation and continue
-            conversation.add_tool_exchange(assistant_content, tool_results)
-            api_messages = conversation.get_messages()
-
-        _delete_message(token, chat_id, status_msg_id)
-        if full_text:
-            checked = _fact_check_response(full_text, all_tool_results, used_any_tools)
-            return _md_to_html(checked)
-        return "Couldn't fully analyze the image. Try asking a specific question about it."
-
-    except Exception as e:
-        log.error("Vision processing failed: %s", e)
-        _delete_message(token, chat_id, status_msg_id)
-        return "Failed to process the image. Try again."
+    if not turn.out_of_rounds and turn.text.strip():
+        _record_observed_module(turn.text)
+    return _reply_of(turn, conversation, model=model,
+                     out_of_rounds="Couldn't fully analyze the image. Try asking a specific question about it.")
 
 
 # ---------------------------------------------------------------------------

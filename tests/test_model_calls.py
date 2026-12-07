@@ -39,9 +39,10 @@ CODE_DIRS = ("web", "scripts", "ml", "features", "scraper", "config", "pipeline"
 MODEL_METHODS = ("create", "stream", "parse", "count_tokens")
 SAMPLING = {"temperature", "top_p", "top_k"}
 
-# The chat's streamed answer and its fact-check (web/advisor.py), the bot's free text
-# and its photo question (scripts/pipeline/telegram_bot.py).
-KNOWN_CALLS = 4
+# The chat's streamed answer and its fact-check (web/advisor.py), and the bot's one
+# loop for a typed question and a photo (scripts/pipeline/telegram_bot.py: it was two
+# loops, and the photo's lost the picture after its first tool call).
+KNOWN_CALLS = 3
 
 
 def _model_calls() -> list[tuple[str, int, str, ast.Call]]:
@@ -134,11 +135,12 @@ class _StandInMessages:
         self.calls.append(kwargs)
         if self.raises is not None:
             raise self.raises
+        from anthropic.types import Usage
+
+        # the SDK's own type: the cache counts it was not given are None, not 0
         return types.SimpleNamespace(
             content=[types.SimpleNamespace(type="text", text=self.reply)],
-            usage=types.SimpleNamespace(
-                input_tokens=1200, output_tokens=40, cache_read_input_tokens=0, cache_creation_input_tokens=0
-            ),
+            usage=Usage(input_tokens=1200, output_tokens=40),
         )
 
 
@@ -151,6 +153,7 @@ def critic(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     messages = _StandInMessages()
     monkeypatch.setattr(anthropic, "Anthropic", lambda **_: types.SimpleNamespace(messages=messages))
     monkeypatch.setattr(advisor, "USAGE_FILE", tmp_path / "api_usage.json")
+    monkeypatch.setattr(advisor, "_SPENT_HERE", {})
     return advisor, messages
 
 
@@ -212,7 +215,6 @@ def test_an_api_that_does_not_answer_is_a_warning_and_a_bug_in_the_check_is_an_e
     assert record.exc_info is not None and "a bug in the check" in record.getMessage()
 
 
-
 # ---------------------------------------------------------------------------
 # The chat's spend: its own file, read as the day's budget
 # ---------------------------------------------------------------------------
@@ -243,6 +245,7 @@ def test_the_chat_says_so_past_its_daily_budget_and_asks_no_model(
     asked: list[dict] = []
     monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: asked.append(kw))
     monkeypatch.setattr(advisor, "USAGE_FILE", tmp_path / "chat_usage.json")
+    monkeypatch.setattr(advisor, "_SPENT_HERE", {})
     monkeypatch.setenv("ANTHROPIC_API_KEY", "a-key")
     monkeypatch.delenv("CHAT_DAILY_USD", raising=False)
     app = Flask(__name__)
@@ -263,6 +266,7 @@ def test_the_budget_is_todays_row_against_the_limit_in_the_environment(
     from web import advisor
 
     monkeypatch.setattr(advisor, "USAGE_FILE", tmp_path / "chat_usage.json")
+    monkeypatch.setattr(advisor, "_SPENT_HERE", {})
     monkeypatch.delenv("CHAT_DAILY_USD", raising=False)
 
     # no file yet: nothing spent, the default limit
@@ -283,6 +287,168 @@ def test_the_budget_is_todays_row_against_the_limit_in_the_environment(
         assert advisor.chat_budget()["limit"] == advisor.CHAT_DAILY_USD_DEFAULT
     assert any("CHAT_DAILY_USD is not a number" in r.getMessage() for r in caplog.records)
 
-    # a file that is not the tracker's shape counts as nothing spent, and raises nothing
+    # "nan" and "inf" parse as numbers, and a budget of either never closes
+    for not_a_budget in ("nan", "inf", "-inf"):
+        monkeypatch.setenv("CHAT_DAILY_USD", not_a_budget)
+        assert advisor.chat_budget()["limit"] == advisor.CHAT_DAILY_USD_DEFAULT, not_a_budget
+    monkeypatch.delenv("CHAT_DAILY_USD")
+
+    # a file that is not the tracker's shape, or not text at all, counts as nothing
+    # spent and raises nothing (bytes that are not UTF-8 took /api/chat down with a 500)
     advisor.USAGE_FILE.write_text("[1, 2, 3]")
     assert advisor.chat_budget()["spent"] == 0.0
+    advisor.USAGE_FILE.write_text(json.dumps({"daily": {"today": "not a row"}}))
+    assert advisor.chat_budget()["spent"] == 0.0
+    advisor.USAGE_FILE.write_bytes(b"\xff\xfe\x00 not text")
+    assert advisor.chat_budget()["spent"] == 0.0
+
+
+# The review of the budget (2026-12-07) found it could not close: the SDK's `Usage`
+# holds None for a cache count the response leaves out, `+= None` raised inside the
+# tracker's broad `except`, nothing was written, and the one number the budget reads
+# stayed 0.00. The stand-in above had typed the two counts as 0.
+
+
+def _tracked(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):  # noqa: ANN202
+    pytest.importorskip("anthropic")
+    from web import advisor
+
+    monkeypatch.setattr(advisor, "USAGE_FILE", tmp_path / "chat_usage.json")
+    monkeypatch.setattr(advisor, "_SPENT_HERE", {})
+    monkeypatch.delenv("CHAT_DAILY_USD", raising=False)
+    return advisor
+
+
+def test_a_call_whose_usage_leaves_the_cache_counts_out_is_still_counted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from anthropic.types import Usage
+
+    advisor = _tracked(monkeypatch, tmp_path)
+    usage = Usage(input_tokens=120_000, output_tokens=4_000)
+    assert usage.cache_read_input_tokens is None, "the SDK now defaults the count: this test needs another None"
+
+    advisor._track_usage(usage.__dict__, model=advisor._MODEL_SONNET)
+    advisor._track_usage(usage.__dict__, model=advisor._MODEL_SONNET)
+
+    (day,) = json.loads(advisor.USAGE_FILE.read_text())["daily"].values()
+    assert day["requests"] == 2 and day["input_tokens"] == 240_000 and day["cache_read_tokens"] == 0
+    in_p, out_p, _, _ = advisor._PRICING[advisor._MODEL_SONNET]
+    cost = 2 * (120_000 * in_p + 4_000 * out_p) / 1_000_000
+    assert day["estimated_cost"] == pytest.approx(cost)
+    assert advisor.chat_budget()["spent"] == pytest.approx(cost)
+
+
+def test_the_budget_does_not_open_when_the_usage_file_cannot_be_written(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    advisor = _tracked(monkeypatch, tmp_path)
+
+    def disk_full(*_args, **_kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(advisor, "atomic_write_json", disk_full)
+    with caplog.at_level(logging.WARNING, logger="web.advisor"):
+        advisor._track_usage({"input_tokens": 1_000_000, "output_tokens": 0}, model=advisor._MODEL_SONNET)
+    assert not advisor.USAGE_FILE.exists()
+    assert any("could not be read or written" in r.getMessage() for r in caplog.records)
+
+    in_p = advisor._PRICING[advisor._MODEL_SONNET][0]
+    budget = advisor.chat_budget()
+    assert budget["spent"] == pytest.approx(in_p), "nothing on file read as nothing spent"
+    assert budget["spent"] >= budget["limit"], "this spend is past the default budget: the chat must refuse"
+
+    # the file's own row wins when it is the larger (another process's start, a restart)
+    _usage_of_today(advisor.USAGE_FILE, in_p + 5.0)
+    assert advisor.chat_budget()["spent"] == pytest.approx(in_p + 5.0)
+
+
+def test_a_usage_file_of_another_shape_is_started_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    advisor = _tracked(monkeypatch, tmp_path)
+    usage = {"input_tokens": 1_000, "output_tokens": 100}
+
+    for not_the_trackers in ("[1, 2, 3]", '{"daily": []}', "{ cut off"):
+        advisor.USAGE_FILE.write_text(not_the_trackers)
+        with caplog.at_level(logging.WARNING, logger="web.advisor"):
+            advisor._track_usage(usage, model=advisor._MODEL_HAIKU)
+        (day,) = json.loads(advisor.USAGE_FILE.read_text())["daily"].values()
+        assert day["requests"] == 1 and day["input_tokens"] == 1_000, not_the_trackers
+    assert any("started again" in r.getMessage() for r in caplog.records)
+
+    # a row somebody edited by hand is counted from what can be read of it
+    from scripts.utils.match_timing import now_local
+
+    today = now_local().strftime("%Y-%m-%d")
+    advisor.USAGE_FILE.write_text(json.dumps({"daily": {today: {"requests": "three", "estimated_cost": "1.50"}}}))
+    advisor._track_usage(usage, model=advisor._MODEL_HAIKU)
+    day = json.loads(advisor.USAGE_FILE.read_text())["daily"][today]
+    assert day["requests"] == 1 and day["estimated_cost"] > 1.50
+
+
+def test_a_usage_file_that_cannot_be_opened_is_left_as_it_is(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Read as "another shape", a file the tracker could not OPEN was started again:
+    one call written over every earlier row of it."""
+    advisor = _tracked(monkeypatch, tmp_path)
+    usage_file = advisor.USAGE_FILE
+    _usage_of_today(usage_file, 1.25)
+    before = usage_file.read_text()
+    read_text = Path.read_text
+
+    def no_permission(self: Path, *args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        if self == usage_file:
+            raise PermissionError(13, "Permission denied")
+        return read_text(self, *args, **kwargs)
+
+    with monkeypatch.context() as unreadable, caplog.at_level(logging.WARNING, logger="web.advisor"):
+        unreadable.setattr(Path, "read_text", no_permission)
+        advisor._track_usage({"input_tokens": 1_000_000, "output_tokens": 0}, model=advisor._MODEL_HAIKU)
+
+    assert usage_file.read_text() == before, "a file that could not be read was written over"
+    assert any("could not be read or written" in r.getMessage() for r in caplog.records)
+    assert not any("started again" in r.getMessage() for r in caplog.records)
+    # the call is counted all the same: the budget reads the larger of the file and the process
+    in_p = advisor._PRICING[advisor._MODEL_HAIKU][0]
+    monkeypatch.setattr(advisor, "_SPENT_HERE", {day: spent + 1.0 for day, spent in advisor._SPENT_HERE.items()})
+    assert advisor.chat_budget()["spent"] == pytest.approx(in_p + 1.0)
+
+
+def test_every_model_a_chat_names_has_its_own_price() -> None:
+    """The Telegram bot's Sonnet had no line: priced at all, it would have been at the
+    web chat's dearer one. A model with no line is priced as the dearer tier, never free."""
+    from scripts.pipeline import telegram_bot
+    from web import advisor
+
+    named = {
+        advisor._MODEL_SONNET,
+        advisor._MODEL_HAIKU,
+        advisor._CRITIC_MODEL,
+        telegram_bot._MODEL_SONNET,
+        telegram_bot._MODEL_HAIKU,
+    }
+    assert named <= set(advisor._PRICING), f"no price for {sorted(named - set(advisor._PRICING))}"
+
+    usage = {"input_tokens": 1_000_000, "output_tokens": 100_000, "cache_read_input_tokens": None}
+    assert advisor.model_call_cost(usage, "claude-sonnet-5") == pytest.approx(2.0 + 1.0)
+    assert advisor.model_call_cost(usage, "a-model-nobody-priced") == pytest.approx(
+        advisor.model_call_cost(usage, advisor._MODEL_SONNET)
+    )
+    assert advisor.model_call_cost({}, advisor._MODEL_HAIKU) == 0.0
+    cached = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 1_000_000}
+    written = {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 1_000_000}
+    for model, (in_p, _out_p, read_p, write_p) in advisor._PRICING.items():
+        assert advisor.model_call_cost(cached, model) == pytest.approx(read_p) and read_p < in_p, model
+        assert advisor.model_call_cost(written, model) == pytest.approx(write_p) and write_p > in_p, model
+
+
+def test_a_bug_in_the_tracker_is_an_error_and_loses_no_answer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    advisor = _tracked(monkeypatch, tmp_path)
+    with caplog.at_level(logging.WARNING, logger="web.advisor"):
+        advisor._track_usage({"input_tokens": "many"}, model=advisor._MODEL_SONNET)  # raises nothing
+    (record,) = [r for r in caplog.records if r.name == "web.advisor"]
+    assert record.levelno == logging.ERROR and record.exc_info is not None

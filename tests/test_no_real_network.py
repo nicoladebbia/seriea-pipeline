@@ -71,36 +71,86 @@ def test_no_test_sees_this_machines_credentials():
         name for name in CREDENTIAL_NAMES if notify._load_env_key(name) or telegram_bot._get_env(name)
     )
     assert not through_a_file_reader, f"read from this machine's .env: {through_a_file_reader}"
-    assert not live_monitor._get_footballdata_key(), "FOOTBALLDATA_KEY read from this machine's .env"
-    assert not odds_fetcher.API_KEY, "the odds fetcher was imported holding this machine's key"
+    # A message does not hide the value: `assert not reader(), "..."` still prints what
+    # the reader returned when it fails, and that is the key. Ask for a bool first.
+    football_data_key_read = bool(live_monitor._get_footballdata_key())
+    assert not football_data_key_read, "FOOTBALLDATA_KEY read from this machine's .env"
+    odds_key_held = bool(odds_fetcher.API_KEY)
+    assert not odds_key_held, "the odds fetcher was imported holding this machine's key"
 
 
-def test_a_name_in_the_environment_is_the_answer_and_the_file_is_read_without_one(monkeypatch, tmp_path):
-    """The rule the blanking stands on, for the readers that open `.env` themselves:
-    a name that is IN the environment wins, also when it is empty; with no such name
-    the file is still read (launchd hands a job no credentials)."""
+def test_a_key_typed_in_later_is_found_and_a_test_never_reads_the_file(monkeypatch, tmp_path):
+    """`config.settings.env_value`, the one rule of the three readers a long-lived
+    process asks (notify, the bot, the live loop): a value in the environment wins;
+    with none, or an EMPTY one, the file is read as it stands now; never in a test.
+
+    For one day an empty name in the environment was the answer. python-dotenv leaves
+    exactly that for `NAME=` with nothing typed after it, so a dashboard started on a
+    `.env` of empty assignments said "not configured" for a token filled in later."""
+    import config.settings as settings
     from scripts.data import live_monitor
     from scripts.pipeline import notify, telegram_bot
 
-    (tmp_path / ".env").write_text(
-        "# comment\nTELEGRAM_BOT_TOKEN=from-the-file\nFOOTBALLDATA_KEY=from-the-file\n"
-    )
-    monkeypatch.setattr(notify, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(telegram_bot, "PROJECT_ROOT", tmp_path)
+    env_file = tmp_path / ".env"
+    env_file.write_text("# comment\nTELEGRAM_BOT_TOKEN=\nexport FOOTBALLDATA_KEY=\"from-the-file\"\n")
+    monkeypatch.setattr(settings, "ENV_FILE", env_file)
 
+    # in a test process: the name the suite blanked stays blank, and so does no name
+    monkeypatch.setenv("FOOTBALLDATA_KEY", "")
+    assert live_monitor._get_footballdata_key() == ""
+    monkeypatch.delenv("FOOTBALLDATA_KEY")
+    assert live_monitor._get_footballdata_key() == ""
+    assert settings.env_value("FOOTBALLDATA_KEY") == ""
+
+    # what a service is: not a test (the file is the one in tmp_path from here on)
+    monkeypatch.setattr(settings, "in_test_process", lambda: False)
+    assert live_monitor._get_footballdata_key() == "from-the-file"
+    monkeypatch.setenv("FOOTBALLDATA_KEY", "")
+    assert live_monitor._get_footballdata_key() == "from-the-file"
+    monkeypatch.setenv("FOOTBALLDATA_KEY", "from-the-environment")
+    assert live_monitor._get_footballdata_key() == "from-the-environment"
+
+    # the dashboard's case: started on `TELEGRAM_BOT_TOKEN=`, the token typed in afterwards
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
     assert notify._load_env_key("TELEGRAM_BOT_TOKEN") == ""
     assert telegram_bot._get_env("TELEGRAM_BOT_TOKEN") == ""
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "from-the-environment")
-    assert notify._load_env_key("TELEGRAM_BOT_TOKEN") == "from-the-environment"
-    assert telegram_bot._get_env("TELEGRAM_BOT_TOKEN") == "from-the-environment"
-    monkeypatch.delenv("TELEGRAM_BOT_TOKEN")
-    assert notify._load_env_key("TELEGRAM_BOT_TOKEN") == "from-the-file"
-    assert telegram_bot._get_env("TELEGRAM_BOT_TOKEN") == "from-the-file"
+    env_file.write_text("TELEGRAM_BOT_TOKEN=an-old-one\nTELEGRAM_BOT_TOKEN='typed-in-later'\n")
+    assert notify._load_env_key("TELEGRAM_BOT_TOKEN") == "typed-in-later"
+    assert telegram_bot._get_env("TELEGRAM_BOT_TOKEN") == "typed-in-later"
 
-    # the live monitor's reader finds the repository from its own path: only the
-    # environment half can be shown without the machine's file
-    monkeypatch.setenv("FOOTBALLDATA_KEY", "")
-    assert live_monitor._get_footballdata_key() == ""
-    monkeypatch.setenv("FOOTBALLDATA_KEY", "from-the-environment")
-    assert live_monitor._get_footballdata_key() == "from-the-environment"
+    # no file at all is no key, not an error
+    env_file.unlink()
+    assert notify._load_env_key("TELEGRAM_BOT_TOKEN") == ""
+
+
+def test_a_child_of_the_suite_is_a_test_process_whatever_it_was_started_without():
+    """`env_value` reads `.env` for a name that is empty in the environment, except in a
+    test process. A child knows it is one by PYTEST_CURRENT_TEST, which is not in a
+    child started outside a test body, or by a test that took it out of the environment
+    it hands on: that child was a service with every name blanked, and was handed this
+    machine's keys from the file. The run's own marker is set by conftest.py before any
+    project module is imported, and every child inherits it."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import config.settings as settings
+
+    env = {name: value for name, value in os.environ.items() if name != "PYTEST_CURRENT_TEST"}
+    assert env.get(settings.TEST_RUN_ENV), "tests/conftest.py no longer marks the run"
+    child = subprocess.run(  # noqa: S603 (this interpreter, a line of our own)
+        [
+            sys.executable,
+            "-c",
+            "import sys; from config.settings import in_test_process; "
+            "assert 'pytest' not in sys.modules; print(in_test_process())",
+        ],
+        env=env,
+        cwd=Path(settings.__file__).resolve().parent.parent,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert child.stdout.strip() == "True", child.stderr[-400:]

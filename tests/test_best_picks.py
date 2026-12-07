@@ -7,6 +7,7 @@ Until 2026-12-05 the betting engine carried a second ranking of its own
 line of the goal ladder, each one called "validated") and the daily digest
 quoted it. It is deleted; the digest reads the pick engine's file.
 """
+
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,8 +24,16 @@ def _doc(*picks, generated_at="2026-12-05T19:00:00+00:00"):
 
 
 def _pick(match, label="LEAN", date="2026-12-06", in_band=True, **best):
-    row = {"bet_type": "1x2 finale", "selection": "X", "odds": 4.8, "edge_pct": 9.0, "in_band": in_band,
-           "price_source": "the-odds-api.com", "priced_at": "2026-12-05T19:00:00+00:00", **best}
+    row = {
+        "bet_type": "1x2 finale",
+        "selection": "X",
+        "odds": 4.8,
+        "edge_pct": 9.0,
+        "in_band": in_band,
+        "price_source": "the-odds-api.com",
+        "priced_at": "2026-12-05T19:00:00+00:00",
+        **best,
+    }
     return {"match": match, "date": date, "label": label, "pick": row}
 
 
@@ -35,32 +44,49 @@ def _value_pick(match, date="2026-12-06", **verdict):
     every real bet)."""
     from scripts.betting import picks
 
-    bet = {"match": match, "market": "O/U 1.5", "selection": "Over 1.5", "best_odds": 1.41,
-           "best_bookmaker": "Bet365", "edge_pct": 6.5, "model_prob": 0.79, "stake_amount": 12.0, **verdict}
+    bet = {
+        "match": match,
+        "market": "O/U 1.5",
+        "selection": "Over 1.5",
+        "best_odds": 1.41,
+        "best_bookmaker": "Bet365",
+        "edge_pct": 6.5,
+        "model_prob": 0.79,
+        "stake_amount": 12.0,
+        **verdict,
+    }
     line = picks.build_match_pick(match, [], {}, slip={"selected_bets": [bet]}, candidates={}, band=(3.0, 12.0))
     assert line["label"] == "VALUE" and "in_band" not in line["pick"]
     return {**line, "date": date}
 
 
 def test_the_digest_quotes_the_pick_engines_headline_for_the_day():
-    lines = pick_headlines(_doc(
-        _pick("Juventus vs Udinese"),
-        _value_pick("Lazio vs Atalanta"),
-        _pick("Inter vs Torino", date="2026-12-13"),                     # another day
-    ), "2026-12-06", now=_NOW)
+    lines = pick_headlines(
+        _doc(
+            _pick("Juventus vs Udinese"),
+            _value_pick("Lazio vs Atalanta"),
+            _pick("Inter vs Torino", date="2026-12-13"),  # another day
+        ),
+        "2026-12-06",
+        now=_NOW,
+    )
     assert lines[0].startswith("  <b>") and "/picks" in lines[0]
     assert lines[1:] == [
         "    • Juventus vs Udinese: 1x2 finale X @ 4.8 (edge +9.0%) · paper",
-        "    • Lazio vs Atalanta: O/U 1.5 Over 1.5 @ 1.41 (edge +6.5%)",   # the engine's own bet: not paper
+        "    • Lazio vs Atalanta: O/U 1.5 Over 1.5 @ 1.41 (edge +6.5%)",  # the engine's own bet: not paper
     ]
 
 
 def test_an_angle_below_the_band_or_with_no_pick_is_not_quoted():
     doc = _doc(
-        _pick("Lazio vs Atalanta", in_band=False),                       # +2.9%: under the band
+        _pick("Lazio vs Atalanta", in_band=False),  # +2.9%: under the band
         {"match": "Napoli vs Lecce", "date": "2026-12-06", "label": "NO_EDGE", "pick": None},
-        {"match": "Como vs Parma", "date": "2026-12-06", "label": "NO_EDGE",
-         "pick": {"bet_type": "1x2 finale", "selection": "1", "odds": 1.5, "edge_pct": -4.0, "in_band": True}},
+        {
+            "match": "Como vs Parma",
+            "date": "2026-12-06",
+            "label": "NO_EDGE",
+            "pick": {"bet_type": "1x2 finale", "selection": "1", "odds": 1.5, "edge_pct": -4.0, "in_band": True},
+        },
     )
     assert pick_headlines(doc, "2026-12-06", now=_NOW) == []
 
@@ -68,18 +94,32 @@ def test_an_angle_below_the_band_or_with_no_pick_is_not_quoted():
 def test_an_old_or_undated_file_is_no_angle():
     fresh = _doc(_pick("Juventus vs Udinese"))
     assert len(pick_headlines(fresh, "2026-12-06", now=_NOW)) == 2
-    assert pick_headlines(_doc(_pick("Juventus vs Udinese"), generated_at="2026-12-03T19:00:00+00:00"),
-                          "2026-12-06", now=_NOW) == []
+    assert (
+        pick_headlines(
+            _doc(_pick("Juventus vs Udinese"), generated_at="2026-12-03T19:00:00+00:00"), "2026-12-06", now=_NOW
+        )
+        == []
+    )
     assert pick_headlines(_doc(_pick("Juventus vs Udinese"), generated_at=""), "2026-12-06", now=_NOW) == []
     for junk in (None, [], {}, {"picks": "x", "generated_at": "2026-12-05T19:00:00+00:00"}):
         assert pick_headlines(junk, "2026-12-06", now=_NOW) == []
 
 
 def test_a_player_angle_names_the_player_and_markup_is_escaped():
-    lines = pick_headlines(_doc(
-        _pick("A <b> vs B", bet_type="Tiri in porta", selection="Over 0.5", player="M'Bala Nzola", odds=1.9,
-              edge_pct=5.0),
-    ), "2026-12-06", now=_NOW)
+    lines = pick_headlines(
+        _doc(
+            _pick(
+                "A <b> vs B",
+                bet_type="Tiri in porta",
+                selection="Over 0.5",
+                player="M'Bala Nzola",
+                odds=1.9,
+                edge_pct=5.0,
+            ),
+        ),
+        "2026-12-06",
+        now=_NOW,
+    )
     # Telegram's HTML wants < > & escaped; an apostrophe goes through as it is
     assert lines[1] == "    • A &lt;b&gt; vs B: M'Bala Nzola Tiri in porta Over 0.5 @ 1.9 (edge +5.0%) · paper"
 
@@ -88,13 +128,20 @@ def test_a_paper_angle_on_a_price_nobody_can_take_says_so():
     """With no Odds API key the slate is priced from the free fixtures file, a
     sample a day or more old: the line still shows the angle, and says the
     price is not one to take (the gate's rule, `price_is_takeable`)."""
-    lines = pick_headlines(_doc(
-        _pick("Juventus vs Udinese", price_source="football-data.co.uk", priced_at="2026-12-04T14:39:27+00:00"),
-        _pick("Como vs Parma", priced_at=None),                          # nobody dated it
-        _pick("Lazio vs Atalanta"),                                      # live feed, an hour old
-    ), "2026-12-06", now=_NOW)
+    lines = pick_headlines(
+        _doc(
+            _pick("Juventus vs Udinese", price_source="football-data.co.uk", priced_at="2026-12-04T14:39:27+00:00"),
+            _pick("Como vs Parma", priced_at=None),  # nobody dated it
+            _pick("Lazio vs Atalanta"),  # live feed, an hour old
+        ),
+        "2026-12-06",
+        now=_NOW,
+    )
     assert [ln.rsplit(" · ", 1)[1] for ln in lines[1:]] == [
-        "paper, indicative price", "paper, indicative price", "paper"]
+        "paper, indicative price",
+        "paper, indicative price",
+        "paper",
+    ]
 
 
 def test_the_list_is_capped_and_keeps_the_engines_order():
@@ -127,30 +174,76 @@ def test_handle_picks_renders_every_label_and_tolerates_missing(tmp_path, monkey
     assert "picks.json" in tb._handle_picks()
     up = tmp_path / "data" / "upcoming"
     up.mkdir(parents=True)
-    doc = {"generated_at": "2026-09-05T12:00:00+00:00",
-           "counts": {"VALUE": 1, "LEAN": 1, "NO_EDGE": 1},
-           "picks": [
-               {"match": "A vs B", "home_team": "Lazio", "away_team": "Milan", "date": "2026-09-05",
-                "kickoff_utc": "2026-09-12T16:00:00+00:00", "label": "VALUE", "stage": "selected",
-                "pick": {"bet_type": "O/U 1.5", "selection": "Over 1.5", "odds": 1.41, "edge_pct": 6.5,
-                         "tier": "engine"},
+    doc = {
+        "generated_at": "2026-09-05T12:00:00+00:00",
+        "counts": {"VALUE": 1, "LEAN": 1, "NO_EDGE": 1},
+        "picks": [
+            {
+                "match": "A vs B",
+                "home_team": "Lazio",
+                "away_team": "Milan",
+                "date": "2026-09-05",
+                "kickoff_utc": "2026-09-12T16:00:00+00:00",
+                "label": "VALUE",
+                "stage": "selected",
+                "pick": {
+                    "bet_type": "O/U 1.5",
+                    "selection": "Over 1.5",
+                    "odds": 1.41,
+                    "edge_pct": 6.5,
+                    "tier": "engine",
+                },
                 "lean": {"bet_type": "Doppia chance", "selection": "X2", "odds": 1.4, "edge_pct": 9.6, "tier": "B"},
-                "reason": "r"},
-               {"match": "C vs D", "home_team": "Genoa", "away_team": "Frosinone", "date": "2026-09-06",
+                "reason": "r",
+            },
+            {
+                "match": "C vs D",
+                "home_team": "Genoa",
+                "away_team": "Frosinone",
+                "date": "2026-09-06",
                 "label": "LEAN",
-                "pick": {"bet_type": "1x2 finale", "selection": "1", "odds": 2.9, "edge_pct": 4.4, "tier": "A",
-                         "engine_note": "engine rejected it: below_min_edge at +1.8% (band 7.0-10.0%)"},
-                "alternatives": [{"bet_type": "Under/over", "selection": "Over 2.5", "odds": 1.9, "edge_pct": 2.0,
-                                  "tier": "B"}],
-                "exotic": [{"bet_type": "Assist giocatore", "player": "Federico Dimarco", "selection": "Sì",
-                            "odds": 4.5, "edge_pct": 3.5, "tier": "C", "n_books": 1}],
-                "reason": "r"},
-               {"match": "E vs F", "home_team": "Como", "away_team": "Parma", "date": "2026-09-06",
-                "label": "NO_EDGE", "pick": None,
-                "most_probable": {"bet_type": "1x2 finale", "selection": "1", "odds": 1.5, "edge_pct": -4.0,
-                                  "tier": "A"},
-                "reason": "r"},
-           ]}
+                "pick": {
+                    "bet_type": "1x2 finale",
+                    "selection": "1",
+                    "odds": 2.9,
+                    "edge_pct": 4.4,
+                    "tier": "A",
+                    "engine_note": "engine rejected it: below_min_edge at +1.8% (band 7.0-10.0%)",
+                },
+                "alternatives": [
+                    {"bet_type": "Under/over", "selection": "Over 2.5", "odds": 1.9, "edge_pct": 2.0, "tier": "B"}
+                ],
+                "exotic": [
+                    {
+                        "bet_type": "Assist giocatore",
+                        "player": "Federico Dimarco",
+                        "selection": "Sì",
+                        "odds": 4.5,
+                        "edge_pct": 3.5,
+                        "tier": "C",
+                        "n_books": 1,
+                    }
+                ],
+                "reason": "r",
+            },
+            {
+                "match": "E vs F",
+                "home_team": "Como",
+                "away_team": "Parma",
+                "date": "2026-09-06",
+                "label": "NO_EDGE",
+                "pick": None,
+                "most_probable": {
+                    "bet_type": "1x2 finale",
+                    "selection": "1",
+                    "odds": 1.5,
+                    "edge_pct": -4.0,
+                    "tier": "A",
+                },
+                "reason": "r",
+            },
+        ],
+    }
     (up / "picks.json").write_text(json.dumps(doc))
     out = tb._handle_picks()
     assert "<b>LAZIO – MILAN</b> · sab 12/09 18:00" in out
@@ -166,7 +259,7 @@ def test_handle_picks_renders_every_label_and_tolerates_missing(tmp_path, monkey
     # no edge anywhere: no real, no paper, the most probable shown as a non-bet
     assert "💰 <i>nessuna vera</i>\n📝 <i>nessuna carta</i>\n➖ Como vince @1.50 · -4.0% ✓ <i>il più probabile" in out
     assert "💰 1 con puntata vera · 📝 4 scommesse carta su 2 partite" in out
-    assert "carta €10" in out and "tasso base" in out          # the legend
+    assert "carta €10" in out and "tasso base" in out  # the legend
     assert out.count("<b>Over") == 1 and out.count("<b>Genoa") == 1  # only the best bet is bold
 
 
@@ -180,8 +273,14 @@ def test_the_picks_card_says_when_its_paper_prices_cannot_be_taken():
     import scripts.pipeline.telegram_bot as tb
 
     now = datetime(2026, 12, 5, 16, 30, tzinfo=UTC)
-    live = {"bet_type": "1x2 finale", "selection": "1", "odds": 2.0, "edge_pct": 4.0,
-            "price_source": "the-odds-api.com", "priced_at": "2026-12-05T16:05:00+00:00"}
+    live = {
+        "bet_type": "1x2 finale",
+        "selection": "1",
+        "odds": 2.0,
+        "edge_pct": 4.0,
+        "price_source": "the-odds-api.com",
+        "priced_at": "2026-12-05T16:05:00+00:00",
+    }
     sample = dict(live, price_source="football-data.co.uk", priced_at="2026-12-04T14:39:27+00:00")
     assert tb._paper_price_note([live, dict(live)], now) == ""
     assert tb._paper_price_note([], now) == ""
@@ -205,14 +304,19 @@ def test_ai_budget_gate_caps_and_rolls_over(tmp_path, monkeypatch):
 
     f = tmp_path / "tg_ai_usage.json"
     monkeypatch.setattr(tb, "_AI_USAGE_FILE", f)
+    monkeypatch.setattr(tb, "_AI_COUNTED_HERE", {})
     monkeypatch.setattr(tb, "_AI_DAILY_CALLS", 2)
-    assert tb._ai_budget_ok() and tb._ai_budget_ok()
-    assert not tb._ai_budget_ok()          # third call blocked
+    monkeypatch.delenv("TG_AI_DAILY_USD", raising=False)
+    assert tb._ai_budget_refusal() is None and tb._ai_budget_refusal() is None
+    assert "2 chiamate" in (tb._ai_budget_refusal() or "")  # third question blocked
     st = json.loads(f.read_text())
     assert st["calls"] == 2 and st["date"] == date.today().isoformat()
-    # yesterday's counter resets
-    f.write_text(json.dumps({"date": "2020-01-01", "calls": 99}))
-    assert tb._ai_budget_ok()
+    # a row of another day is not today's, on the file or in the process
+    yesterday = {"date": "2020-01-01", "calls": 99, "usd": 50.0}
+    f.write_text(json.dumps(yesterday))
+    monkeypatch.setattr(tb, "_AI_COUNTED_HERE", dict(yesterday))
+    assert tb._ai_budget_refusal() is None
+    assert json.loads(f.read_text()) == {"date": date.today().isoformat(), "calls": 1, "usd": 0.0}
 
 
 def test_send_message_keeps_formatting_on_a_network_blip(monkeypatch):
@@ -254,23 +358,57 @@ def test_handle_picks_never_lists_the_value_bet_or_the_lean_twice(tmp_path, monk
     monkeypatch.setattr(tb, "PROJECT_ROOT", tmp_path)
     up = tmp_path / "data" / "upcoming"
     up.mkdir(parents=True)
-    x2 = {"bet_type": "Doppia chance", "selection": "X2", "odds": 1.4, "edge_pct": 9.6, "tier": "B",
-          "probability_pct": 78.0, "implied_pct": 71.4, "n_books": 3}
-    doc = {"generated_at": "2026-09-05T12:00:00+00:00", "counts": {"VALUE": 1, "LEAN": 0, "NO_EDGE": 0},
-           "picks": [{"match": "Lazio vs Milan", "home_team": "Lazio", "away_team": "Milan", "date": "2026-09-12",
-                      "label": "VALUE", "stage": "selected",
-                      "pick": {"bet_type": "O/U 1.5", "selection": "Over 1.5", "odds": 1.41, "edge_pct": 6.5,
-                               "tier": "engine", "probability_pct": 78.0},
-                      "lean": x2,
-                      "alternatives": [{"bet_type": "Under/over", "selection": "Over 1.5", "odds": 1.41,
-                                        "edge_pct": 10.0, "tier": "B", "probability_pct": 78.0,
-                                        "implied_pct": 70.9, "n_books": 3}, x2],
-                      "reason": "r"}]}
+    x2 = {
+        "bet_type": "Doppia chance",
+        "selection": "X2",
+        "odds": 1.4,
+        "edge_pct": 9.6,
+        "tier": "B",
+        "probability_pct": 78.0,
+        "implied_pct": 71.4,
+        "n_books": 3,
+    }
+    doc = {
+        "generated_at": "2026-09-05T12:00:00+00:00",
+        "counts": {"VALUE": 1, "LEAN": 0, "NO_EDGE": 0},
+        "picks": [
+            {
+                "match": "Lazio vs Milan",
+                "home_team": "Lazio",
+                "away_team": "Milan",
+                "date": "2026-09-12",
+                "label": "VALUE",
+                "stage": "selected",
+                "pick": {
+                    "bet_type": "O/U 1.5",
+                    "selection": "Over 1.5",
+                    "odds": 1.41,
+                    "edge_pct": 6.5,
+                    "tier": "engine",
+                    "probability_pct": 78.0,
+                },
+                "lean": x2,
+                "alternatives": [
+                    {
+                        "bet_type": "Under/over",
+                        "selection": "Over 1.5",
+                        "odds": 1.41,
+                        "edge_pct": 10.0,
+                        "tier": "B",
+                        "probability_pct": 78.0,
+                        "implied_pct": 70.9,
+                        "n_books": 3,
+                    },
+                    x2,
+                ],
+                "reason": "r",
+            }
+        ],
+    }
     (up / "picks.json").write_text(json.dumps(doc))
     out = tb._handle_picks()
     assert out.count("@1.41") == 1 and out.count("@1.40") == 1
     assert not [ln for ln in out.splitlines() if ln.startswith("▫️")]
-
 
 
 def test_handle_picks_one_bet_per_family_and_at_most_four_lines(tmp_path, monkeypatch):
@@ -288,27 +426,49 @@ def test_handle_picks_one_bet_per_family_and_at_most_four_lines(tmp_path, monkey
     up.mkdir(parents=True)
 
     def row(bt, sel, odds, edge, player=None, tier="B", lineup="predicted", start_pct=71.7):
-        return {"bet_type": bt, "selection": sel, "odds": odds, "edge_pct": edge, "player": player, "tier": tier,
-                "lineup": lineup if player else None, "start_pct": start_pct if player else None}
+        return {
+            "bet_type": bt,
+            "selection": sel,
+            "odds": odds,
+            "edge_pct": edge,
+            "player": player,
+            "tier": tier,
+            "lineup": lineup if player else None,
+            "start_pct": start_pct if player else None,
+        }
 
-    doc = {"generated_at": "2026-09-05T12:00:00+00:00", "counts": {"VALUE": 0, "LEAN": 2, "NO_EDGE": 0},
-           "picks": [
-               {"match": "Bologna vs Sassuolo", "home_team": "Bologna", "away_team": "Sassuolo",
-                "date": "2026-09-06", "label": "LEAN",
+    doc = {
+        "generated_at": "2026-09-05T12:00:00+00:00",
+        "counts": {"VALUE": 0, "LEAN": 2, "NO_EDGE": 0},
+        "picks": [
+            {
+                "match": "Bologna vs Sassuolo",
+                "home_team": "Bologna",
+                "away_team": "Sassuolo",
+                "date": "2026-09-06",
+                "label": "LEAN",
                 "pick": row("Tiri in porta", "Over 1.5", 5.0, 10.5, "Armand Laurienté", "A", lineup="confirmed"),
-                "alternatives": [row("Under/over", "Under 3.5", 1.49, 4.9), row("Under/over", "Under 4.5", 1.15, 3.2),
-                                 row("1x2 finale", "1", 2.9, 4.4, None, "A"), row("Doppia chance", "X2", 1.5, 2.0),
-                                 row("Goal", "No", 2.24, 6.8)],
-                "exotic": [row("Tiri in porta", "Over 0.5", 1.83, 7.2, "Armand Laurienté", "A"),
-                           row("Tiri totali del giocatore", "Over 0.5", 2.8, 3.0, "Nikola Drobnic", "A")],
+                "alternatives": [
+                    row("Under/over", "Under 3.5", 1.49, 4.9),
+                    row("Under/over", "Under 4.5", 1.15, 3.2),
+                    row("1x2 finale", "1", 2.9, 4.4, None, "A"),
+                    row("Doppia chance", "X2", 1.5, 2.0),
+                    row("Goal", "No", 2.24, 6.8),
+                ],
+                "exotic": [
+                    row("Tiri in porta", "Over 0.5", 1.83, 7.2, "Armand Laurienté", "A"),
+                    row("Tiri totali del giocatore", "Over 0.5", 2.8, 3.0, "Nikola Drobnic", "A"),
+                ],
                 "exotic_fallback": row("Tiri totali del giocatore", "Over 0.5", 1.11, -4.7, "Antonio Raimondo", "A"),
-                "reason": "r"},
-           ]}
+                "reason": "r",
+            },
+        ],
+    }
     (up / "picks.json").write_text(json.dumps(doc))
     out = tb._handle_picks()
     card = [ln for ln in out.splitlines() if ln[:1] in "💰📝▫️🎲➖" and "@" in ln]
     assert card == [
-        "📝 <b>Laurienté over 1.5 tiri in porta @5.00 · +10.5% ✓</b>",   # official sheet: no XI marker
+        "📝 <b>Laurienté over 1.5 tiri in porta @5.00 · +10.5% ✓</b>",  # official sheet: no XI marker
         "📝 Under 3.5 gol @1.49 · +4.9%",
         "📝 Bologna vince @2.90 · +4.4% ✓",
         "📝 Gol entrambe: no @2.24 · +6.8%",
@@ -331,10 +491,21 @@ def test_first_half_families_read_in_italian_and_dedup_with_the_ht_result():
     HT double chance is the same family as the HT 1x2 — one per card."""
     import scripts.pipeline.telegram_bot as tb
 
-    assert tb._human_bet({"bet_type": "Goal 1° tempo", "selection": "No"}, "Roma", "Atalanta") == "1° tempo gol entrambe: no"
-    assert tb._human_bet({"bet_type": "Doppia chance 1° tempo", "selection": "X2"}, "Roma", "Atalanta") == "1° tempo Atalanta o pari"
-    assert tb._human_bet({"bet_type": "Doppia chance 1° tempo", "selection": "12"}, "Roma", "Atalanta") == "1° tempo non pari"
-    assert tb._bet_family({"bet_type": "Doppia chance 1° tempo", "selection": "X2"}) == \
-        tb._bet_family({"bet_type": "1° tempo 1x2", "selection": "2"})
-    assert tb._bet_family({"bet_type": "Goal 1° tempo", "selection": "No"}) != \
-        tb._bet_family({"bet_type": "Goal", "selection": "No"})
+    assert (
+        tb._human_bet({"bet_type": "Goal 1° tempo", "selection": "No"}, "Roma", "Atalanta")
+        == "1° tempo gol entrambe: no"
+    )
+    assert (
+        tb._human_bet({"bet_type": "Doppia chance 1° tempo", "selection": "X2"}, "Roma", "Atalanta")
+        == "1° tempo Atalanta o pari"
+    )
+    assert (
+        tb._human_bet({"bet_type": "Doppia chance 1° tempo", "selection": "12"}, "Roma", "Atalanta")
+        == "1° tempo non pari"
+    )
+    assert tb._bet_family({"bet_type": "Doppia chance 1° tempo", "selection": "X2"}) == tb._bet_family(
+        {"bet_type": "1° tempo 1x2", "selection": "2"}
+    )
+    assert tb._bet_family({"bet_type": "Goal 1° tempo", "selection": "No"}) != tb._bet_family(
+        {"bet_type": "Goal", "selection": "No"}
+    )

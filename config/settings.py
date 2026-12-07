@@ -16,6 +16,13 @@ from datetime import date
 from pathlib import Path
 
 
+# Set by tests/conftest.py before any project module is imported, and inherited by every
+# child a test starts: PYTEST_CURRENT_TEST is not in a child started outside a test
+# body, or by a test that took it out of the environment, and `env_value` hands such a
+# child this machine's keys (the suite blanks the names; the file still holds them).
+TEST_RUN_ENV = "SERIEA_TEST_RUN"
+
+
 def in_test_process() -> bool:
     """True inside a pytest run: while a test body runs AND while pytest collects.
 
@@ -27,7 +34,54 @@ def in_test_process() -> bool:
     logs/*.log, so anything a test logged through them landed in the live
     log. No production module imports pytest.
     """
-    return bool(os.environ.get("PYTEST_CURRENT_TEST")) or "pytest" in sys.modules
+    return (
+        bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        or "pytest" in sys.modules
+        or bool(os.environ.get(TEST_RUN_ENV))
+    )
+
+
+# The file this machine's credentials are typed into (gitignored).
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+
+
+def _env_file_values() -> dict[str, str]:
+    """NAME -> value for every assignment in `.env` as it stands now (the last one of a
+    name wins, quotes dropped, malformed lines skipped); {} with no file."""
+    try:
+        text = ENV_FILE.read_text()
+    except OSError:
+        return {}
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip().removeprefix("export ").strip()
+        if key:
+            values[key] = val.strip().strip("'\"")
+    return values
+
+
+def env_value(name: str) -> str:
+    """A credential by name, for a process that may outlive an edit of `.env`.
+
+    A value in the environment wins. With none, or an EMPTY one (what python-dotenv
+    leaves in the environment for `NAME=` with nothing typed after it yet), the file
+    is read as it stands NOW: a key typed in while the dashboard, the bot or the live
+    loop is running is found without a restart. For one day (2026-12-07) an empty
+    name in the environment was the answer, so a dashboard started on a `.env` of
+    empty assignments said "not configured" for a token filled in afterwards.
+
+    Never the file in a test process (`in_test_process`; a child a test starts
+    inherits PYTEST_CURRENT_TEST): the suite blanks every credential name so that no
+    test sees this machine's keys, and the file would hand them straight back.
+    """
+    value = os.environ.get(name, "")
+    if value or in_test_process():
+        return value
+    return _env_file_values().get(name, "")
 
 
 def _load_dotenv_once() -> None:
@@ -41,18 +95,8 @@ def _load_dotenv_once() -> None:
     File-based keys (config/api_keys.json) never noticed because they don't use
     env. Stdlib parse, no python-dotenv dependency; malformed lines skipped.
     """
-    env_path = Path(__file__).resolve().parent.parent / ".env"
-    try:
-        text = env_path.read_text()
-    except OSError:
-        return
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        key, val = key.strip(), val.strip().strip("'\"")
-        if key and val and key not in os.environ:
+    for key, val in _env_file_values().items():
+        if val and key not in os.environ:
             os.environ[key] = val
 
 

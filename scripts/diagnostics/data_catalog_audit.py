@@ -237,7 +237,7 @@ DESCRIPTIONS: dict[str, str] = {
     "monitoring/ingest_chain_status.json": "The old fallback ingest chain's last status (FotMob / ESPN stand-ins); not written since the rebuild.",
     "monitoring/sofascore_cooldown.json": "The Sofascore client's parked-until stamp (API tier). Only the unused second-league path can ask.",
     "monitoring/sofascore_cooldown_www.json": "The same for the www tier.",
-    "monitoring/tg_ai_usage.json": "The Telegram bot's AI-call counter.",
+    "monitoring/tg_ai_usage.json": "The Telegram bot's model usage today: questions asked and USD spent (`_ai_day`; limits TG_AI_DAILY_CALLS and TG_AI_DAILY_USD).",
     "monitoring/chat_usage.json": "The web chat's spend, one row a day (requests, tokens, estimated USD); `web.advisor.chat_budget` reads today's row against CHAT_DAILY_USD.",
     "monitoring/service_code/live-loop.json": "Whether the live loop runs the code on disk.",
     "monitoring/service_code/telegram-bot.json": "Whether the Telegram bot runs the code on disk.",
