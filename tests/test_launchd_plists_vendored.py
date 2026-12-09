@@ -81,7 +81,9 @@ def test_the_retired_jobs_have_no_template_and_no_stray_copy():
         d for d in ROOT.iterdir() if d.is_dir() and not d.name.startswith(".") and d.name not in {"data", "logs"}
     ]
     strays = [
-        p.relative_to(ROOT).as_posix() for d in code_dirs for p in d.rglob("*.plist") if REPO_PLISTS not in p.parents
+        # a launchd job's file is named for its label; an app bundle's Info.plist (mac/) is not a job
+        p.relative_to(ROOT).as_posix() for d in code_dirs for p in d.rglob("com.seriea-pipeline.*.plist")
+        if REPO_PLISTS not in p.parents
     ]
     assert strays == []
 
