@@ -191,6 +191,7 @@ DESCRIPTIONS: dict[str, str] = {
     "external/desks/sosfanta_asked.json": "The same for SosFanta's page.",
     "models/lineup/backtest.json": "The line-up predictor's gate: the record model per horizon, `press` (the model that reads the press, by distance from the kickoff, and the out rule), `desks` (two other desks' own elevens against the sheets: numbers to watch), `inputs.press_played_readings` (what `gate_behind_the_press` holds the press table to).",
     "models/comparative/backtest.json": "The who-makes-more rows' gate.",
+    "models/count_totals/backtest.json": "The corners and yellow-cards lines' gate (count_totals.validate, the weekly job's step 9).",
     "models/inplay/backtest.json": "The in-play paper engine's verdict against the in-play market.",
     "models/shot_xg/model.json": "Our shot xG model.",
     # --- state
