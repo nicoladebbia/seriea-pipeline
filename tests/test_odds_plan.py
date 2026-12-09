@@ -518,6 +518,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(of, "LEAN_STATE_FILE", data / "cache" / "odds_lean_state.json")
     monkeypatch.setattr(of, "PICK_MARKETS_FILE", data / "upcoming" / "pick_markets_raw.json")
     monkeypatch.setattr(of, "PICK_SNAPSHOT_DIR", data / "odds_snapshots")
+    monkeypatch.setattr(of, "PICK_SNAPSHOT_DIR", data / "odds_snapshots")
     monkeypatch.setattr(of, "SCORER_ODDS_FILE", data / "fantacalcio" / "scorer_odds_raw.json")
     monkeypatch.setattr(sched, "PRE_KICKOFF_STATE_FILE", data / "pipeline" / "pre_kickoff_state.json")
     monkeypatch.setattr(of, "API_KEY", "test-key")
@@ -1436,7 +1437,6 @@ def test_every_disabled_job_exits_without_a_request(world, monkeypatch, caplog):
         ),
         "odds snapshot": of.fetch_snapshot,
         "extras sweep": lambda: of.fetch_extra_markets_per_event(use_cache=False),
-        "pick markets": lambda: of.fetch_pick_markets(hours_ahead=6.5),
         "scorer props": of.fetch_anytime_scorer_odds,
         "hourly line movement": sched.run_line_movement,
     }
@@ -1793,8 +1793,8 @@ ROUNDS = (
 )
 MONTH_START = datetime(2027, 1, 1, 0, 0, tzinfo=NY).astimezone(UTC)
 MONTH_END = datetime(2027, 2, 1, 0, 0, tzinfo=NY).astimezone(UTC)
-PAID_CONTEXTS = {"morning", "wake", "T-30", "closing"}
-OFF_CONTEXTS = {"evening", "line-movement", "sweeps", "pick-markets", "T-30 re-fire"}
+PAID_CONTEXTS = {"morning", "wake", "T-30", "closing", "pick-markets"}
+OFF_CONTEXTS = {"evening", "line-movement", "sweeps", "T-30 re-fire"}
 
 
 def _calendar(rounds=ROUNDS) -> tuple[dict[str, list[dict]], dict[datetime, list[dict]]]:
@@ -1967,7 +1967,9 @@ def test_a_month_on_the_free_plan_fits_in_the_allowance(world, tick_minute):
 
     # 2. Only the three lean purposes spent, only on the two request shapes, one region, Serie A.
     assert {c["context"] for c in api.paid()} <= PAID_CONTEXTS
-    assert {(c["kind"], c["markets"]) for c in api.paid()} == {("bulk", "h2h,totals"), ("event", "alternate_totals")}
+    picks_csv = ",".join(of.LEAN_PICK_MARKETS)
+    assert {(c["kind"], c["markets"]) for c in api.paid()} == {
+        ("bulk", "h2h,totals"), ("event", "alternate_totals"), ("event", picks_csv)}
     assert {c["regions"] for c in api.paid()} == {"eu"}
     assert {c["sport"] for c in api.calls} == {SERIE_A_KEY}, "a request was made for a league that is not active"
     assert not [c for c in api.calls if c["kind"] == "scores"], "results cost credits again"
@@ -1993,6 +1995,16 @@ def test_a_month_on_the_free_plan_fits_in_the_allowance(world, tick_minute):
             assert sum(c["cost"] for c in calls) == settings.lean_capture_cost(len(slot))
     money_path = sum(settings.lean_capture_cost(len(slot)) for slot in slots.values())
     assert sum(c["cost"] for c in api.paid("T-30")) == sum(c["cost"] for c in api.paid("closing")) == money_path
+
+    # 4b. Pick markets: bought only for a slot inside its T-30 commit window, once per event, and
+    #     only out of what the month's money path does not need (the money path above is whole).
+    picks = api.paid("pick-markets")
+    assert picks, "the free plan bought no pick market in a whole month"
+    assert len({c["event"] for c in picks}) == len(picks), "an event's pick markets were bought twice"
+    for call in picks:
+        kickoff = next(k for k in slots if call["event"] in {e["id"] for e in slots[k]})
+        assert timedelta(0) < kickoff - call["at"] <= timedelta(minutes=settings.LEAN_COMMIT_SLOT_MINUTES)
+        assert call["cost"] == len(of.LEAN_PICK_MARKETS)
 
     # 5. Every commit had fresh prices for its slot, the O/U 1.5 line included.
     assert len(log["commits"]) == len(slots) == len(log["closings"])

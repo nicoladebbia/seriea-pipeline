@@ -22,6 +22,7 @@ import gzip
 import hashlib
 import json
 import logging
+import math
 import sys
 import time
 from contextlib import contextmanager
@@ -1243,13 +1244,28 @@ PICK_EVENT_MARKETS = (
     "correct_score",
     "player_goal_scorer_anytime", "player_shots_on_target", "player_shots", "player_assists",
 )
+# The lean (free-plan) list, bought for the events of a T-30 commit slot only,
+# and only out of what the month's money path does not need
+# (lean_pick_allowance). Every key has a consumer in picks.price_key_for_row.
+# Chosen for what the paper record can use: the markets whose served row is
+# measured (first-half result and double chance, HT/FT, a starter's shots and
+# shots on target, the scorer) and the full-time markets the bulk request does
+# not carry (both teams to score, draw no bet, the Asian handicap lines).
+# Specimen 2026-12-09, Udinese v Frosinone, region eu: btts 5 books,
+# alternate_spreads 3, draw_no_bet 3, three credits for the three markets.
+LEAN_PICK_MARKETS = (
+    "h2h_h1", "double_chance_h1", "halftime_fulltime",
+    "btts", "draw_no_bet", "alternate_spreads",
+    "player_goal_scorer_anytime", "player_shots_on_target", "player_shots",
+)
 PICK_MARKETS_FILE = DATA_DIR / "upcoming" / "pick_markets_raw.json"
 PICK_REFRESH_MIN = 45.0
 PICK_SNAPSHOT_DIR = DATA_DIR / "odds_snapshots"
 
 
 def _archive_pick_markets(store: dict, fetched_ids: list, now: datetime,
-                          league: str, snapshot_dir: Path = PICK_SNAPSHOT_DIR) -> Path | None:
+                          league: str, snapshot_dir: Path | None = None,
+                          markets: tuple = PICK_EVENT_MARKETS) -> Path | None:
     """Append-only copy of the per-event prices fetched THIS cycle, next to the
     bulk snapshots (``pick_markets_<ts>.json.gz``). PICK_MARKETS_FILE is a
     merge-written cache that every refresh overwrites, so without this the
@@ -1260,13 +1276,64 @@ def _archive_pick_markets(store: dict, fetched_ids: list, now: datetime,
     events = {eid: store["events"][eid] for eid in fetched_ids if eid in store.get("events", {})}
     if not events:
         return None
+    snapshot_dir = snapshot_dir or PICK_SNAPSHOT_DIR  # read at call time: a test points it elsewhere
     snapshot_dir.mkdir(parents=True, exist_ok=True)
     path = snapshot_dir / f"pick_markets_{now.strftime('%Y%m%d_%H%M%S')}.json.gz"
     payload = {"timestamp": now.isoformat(), "league": league,
-               "markets": list(PICK_EVENT_MARKETS), "events": events}
+               "markets": list(markets), "events": events}
     with gzip.open(path, "wt", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False)
     return path
+
+
+def _month_fixtures_left(league: str, now: datetime) -> tuple[int, int] | None:
+    """(fixtures, match days) of ``league`` the season calendar lists from now
+    to the end of this UTC month (the allowance resets on the first, UTC), or
+    None when no calendar of the league can be read."""
+    from scripts.utils.match_timing import _load_sofascore_fixtures, _sofascore_fixture_files
+    files = [(p, lg) for p, lg in _sofascore_fixture_files() if lg == league and p.exists()]
+    if not files:
+        return None
+    rows = _load_sofascore_fixtures(now, files=files, horizon_days=None)
+    this_month = [r for r in rows
+                  if (ko := to_utc(r.get("commence_time"))) is not None and (ko.year, ko.month) == (now.year, now.month)]
+    return len(this_month), len({r.get("date") for r in this_month})
+
+
+# A fifth of the plan is never spent on pick markets: the margin the free-plan
+# acceptance test (tests/test_odds_plan.py, a six-round month) holds the whole
+# month to, for a re-fired T-30, a wake storm, a slot bigger than the calendar said.
+LEAN_PICK_MARGIN_FRACTION = 0.2
+
+
+def lean_pick_allowance(league: str = "serie_a", now: datetime | None = None) -> tuple[int | None, str]:
+    """Credits the lean profile may spend on pick markets now, and why.
+
+    What is left of the month's allowance once the money path of every fixture
+    the calendar still lists this month is paid for: a T-30 and a closing
+    capture per fixture (each priced as if its slot held it alone: an upper
+    bound), the dashboard call on each of its match days, and the hard stop.
+    The pacing controller is not asked: lean spend lands in matchweek lumps,
+    so "ahead of the calendar" is the normal state the day after a round,
+    while this reserve is exactly what the rest of the month still owes.
+    None (buy nothing) when the remaining credits or the calendar are unknown:
+    a reserve that cannot be counted is not a surplus.
+    """
+    now = now or now_utc()
+    usage = _load_usage()
+    remaining = _known_remaining(usage)
+    if remaining is None:
+        return None, "the credits left this month are not known yet (no response read this month)"
+    left = _month_fixtures_left(league, now)
+    if left is None:
+        return None, f"no {league} calendar can be read, so the month's money path cannot be reserved"
+    n_fix, n_days = left
+    margin = math.ceil(LEAN_PICK_MARGIN_FRACTION * MONTHLY_LIMIT)
+    reserve = (n_fix * 2 * _plan.lean_capture_cost(1) + n_days * _plan.lean_capture_cost(0)
+               + HARD_STOP_REMAINING + margin)
+    allowance = remaining - reserve
+    return allowance, (f"{remaining} credits left, {reserve} reserved: the money path of {n_fix} fixture(s) "
+                       f"on {n_days} day(s) still to play this month, the hard stop and a {margin}-credit margin")
 
 
 def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
@@ -1280,8 +1347,15 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
     each window pays. Budget: len(PICK_EVENT_MARKETS) credits per event,
     gated by check_budget_pacing(PRIORITY_EXTRAS) — never critical."""
     sport_key = _resolve_sport_key(league)
-    if lean_blocks("pick markets") or not _league_is_active(league, "pick markets"):
+    if not _league_is_active(league, "pick markets"):
         return {}
+    lean = is_lean()
+    markets = LEAN_PICK_MARKETS if lean else PICK_EVENT_MARKETS
+    if lean:
+        # the free plan buys a slot's markets at its T-30 commit capture only:
+        # a pick is journaled there, on a price at most PRICE_MAX_AGE_H old, so
+        # a price bought hours earlier is never evidence
+        hours_ahead = min(hours_ahead, _plan.LEAN_COMMIT_SLOT_MINUTES / 60.0)
     if not check_api_key() or not HAS_REQUESTS:
         return {}
     store: dict = {"events": {}}
@@ -1290,10 +1364,18 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
         store.setdefault("events", {})
     except (OSError, ValueError):
         pass
-    ok, msg = check_budget_pacing(PRIORITY_EXTRAS)
-    if not ok:
-        log.warning(f"Pick markets: budget pacing blocked the fetch: {msg}")
-        return store
+    if lean:
+        allowance, why = lean_pick_allowance(league)
+        event_cost = len(markets) * len(REGIONS.split(","))
+        if allowance is None or allowance < event_cost:
+            log.info("Pick markets: not bought on the lean profile — %s (one event costs %d)",
+                     why if allowance is None else f"{why}: {allowance} spare", event_cost)
+            return store
+    else:
+        ok, msg = check_budget_pacing(PRIORITY_EXTRAS)
+        if not ok:
+            log.warning(f"Pick markets: budget pacing blocked the fetch: {msg}")
+            return store
     try:
         resp = requests.get(f"{API_BASE_URL}/sports/{sport_key}/events",
                             params={"apiKey": API_KEY}, timeout=30)
@@ -1308,10 +1390,16 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
         return store
     now = datetime.now(timezone.utc)  # noqa: UP017 — module style
     due = _scorer_events_due(events, store, now, hours_ahead, refresh_min)
-    markets_csv = ",".join(PICK_EVENT_MARKETS)
+    markets_csv = ",".join(markets)
     fetched_ids: list = []
     for ev in due:
         eid = ev["id"]
+        if lean:
+            allowance, why = lean_pick_allowance(league)
+            if allowance is None or allowance < event_cost:
+                log.info("Pick markets: stopped before %s vs %s — %s", ev.get("home_team"), ev.get("away_team"),
+                         why if allowance is None else f"{why}: {allowance} spare, one event costs {event_cost}")
+                break
         ok, msg = check_rate_limit()
         if not ok:
             log.warning(f"Pick markets: rate limit after {eid}: {msg}")
@@ -1324,7 +1412,7 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
                 timeout=30)
             r.raise_for_status()
             data = r.json()
-            _track_response(r, len(PICK_EVENT_MARKETS) * len(REGIONS.split(",")),
+            _track_response(r, len(markets) * len(REGIONS.split(",")),
                             f"pick_markets_{sport_key}")
         except Exception as e:
             log.warning(f"Pick markets fetch failed for {eid}: {e}")
@@ -1360,7 +1448,7 @@ def fetch_pick_markets(hours_ahead: float = 6.5, league: str = "serie_a",
         PICK_MARKETS_FILE.write_text(
             json.dumps(store, indent=1, ensure_ascii=False))
         try:
-            _archive_pick_markets(store, fetched_ids, now, league)
+            _archive_pick_markets(store, fetched_ids, now, league, markets=markets)
         except OSError as e:  # the cache write is the load-bearing one
             log.warning(f"Pick markets: snapshot archive failed: {e}")
     return store
