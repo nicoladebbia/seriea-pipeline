@@ -101,10 +101,11 @@ def test_over_under_uses_the_ou_blend_and_flags_the_bet_lines():
     assert all(x["tier"] == "B" for x in r.values())
 
 
-def test_cards_and_corners_have_no_model_and_no_row():
+def test_cards_and_corners_come_from_their_measured_engine_only():
     """Both had typed tables behind them (referee strictness, club discipline, a
     per-match corner constant). An artifact that still carries their keys gives
-    no row either: the builder does not read them."""
+    no row: the builder reads corners and cards from count_totals alone (the
+    lines its walk-forward passed), and says so when that engine gave nothing."""
     stale = {**EXT, "team_corners": {"home_over_4_5": {"prob": 0.5595}},
              "team_cards": {"home_over_1_5": {"prob": 0.6356}},
              "booking_points": {"over_40.5": {"prob": 0.6792}},
@@ -112,7 +113,13 @@ def test_cards_and_corners_have_no_model_and_no_row():
     out = _build(ext=stale)
     served = {r["bet_type"] for r in out["markets"]}
     assert not any(("artellini" in b) or ("Corner" in b) or b in ("Espulsione", "Rigore") for b in served)
-    assert {e["bet_type"] for e in out["excluded"]} >= {"Cartellini", "Corner"}
+    assert "Corner / Cartellini" in {e["bet_type"] for e in out["excluded"]}
+    counts = {"rows": [{"group": "Corner", "bet_type": "Corner Casa", "selection": "Over 4.5",
+                        "probability_pct": 55.7, "tier": "A", "source": "count_totals", "skill": 0.03}],
+              "excluded": [{"bet_type": "Corner totali", "selection": "Over/Under 9.5", "reason": "skill +0.009"}]}
+    out = _build(ext=stale, counts=counts)
+    assert [r["bet_type"] for r in out["markets"] if "Corner" in r["bet_type"]] == ["Corner Casa"]
+    assert {"bet_type": "Corner totali", "selection": "Over/Under 9.5", "reason": "skill +0.009"} in out["excluded"]
 
 
 def test_both_teams_to_score_is_the_score_matrix_row_not_a_typed_table():

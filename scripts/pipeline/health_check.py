@@ -2738,6 +2738,41 @@ def check_goal_timing_gate() -> Dict:
     return {"status": "WARNING", "detail": f"{said}; {retake}", "gate_status": state["status"]}
 
 
+COUNT_TOTALS_GATE_MAX_AGE_DAYS = 14  # the weekly job takes it every Monday; two missed Mondays is a job not running
+
+
+def check_count_totals_gate(now: datetime | None = None) -> Dict:
+    """Is the corners / cards gate on file and recent?
+
+    A corners or cards over / under row is on the match page only while
+    ``data/models/count_totals/backtest.json`` says its line passed its
+    walk-forward. With no file nothing is shown; a file the weekly job has not
+    taken again for two weeks is a verdict on a record that has moved on.
+    """
+    from scripts.prediction import count_totals as ct
+    path = ct.BACKTEST_PATH
+    if not path.exists():
+        return {"status": "WARNING", "detail": "no corners / cards gate on file: no such row is shown; "
+                                               "take it: python -m scripts.prediction.count_totals"}
+    try:
+        data = json.loads(path.read_text())
+        gate = data["gate"]
+        taken = datetime.fromisoformat(str(data["generated_at"]))
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return {"status": "WARNING", "detail": f"the corners / cards gate cannot be read ({type(e).__name__}): "
+                                               "no such row is shown"}
+    now = now or datetime.now(UTC)
+    if taken.tzinfo is None:
+        taken = taken.replace(tzinfo=UTC)
+    age = (now - taken).total_seconds() / 86400
+    passed = sum(1 for g in gate.values() if isinstance(g, dict) and g.get("passed"))
+    detail = f"{passed} of {len(gate)} lines pass, taken {age:.0f} day(s) ago"
+    if age > COUNT_TOTALS_GATE_MAX_AGE_DAYS:
+        return {"status": "WARNING", "detail": f"{detail}: the weekly job has not taken it again "
+                                               f"for over {COUNT_TOTALS_GATE_MAX_AGE_DAYS} days"}
+    return {"status": "OK", "detail": detail}
+
+
 GRADE_GRACE_HOURS = 36  # the match's own day plus the overnight ingest; the archive dates a match, it does not time it
 
 
@@ -3080,6 +3115,7 @@ def run_health_check() -> Dict:
         "served_1x2": check_served_1x2(),
         "served_follow": check_served_follow(),
         "goal_timing_gate": check_goal_timing_gate(),
+        "count_totals_gate": check_count_totals_gate(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
         "calibration_drift": check_calibration_drift(),
@@ -3241,6 +3277,10 @@ def run_health_check() -> Dict:
     timing_gate = result.get("goal_timing_gate", {})
     if timing_gate.get("status") == "WARNING":
         issues.append(("WARNING", f"Goal-timing gate: {timing_gate.get('detail')}"))
+
+    counts_gate = result.get("count_totals_gate", {})
+    if counts_gate.get("status") == "WARNING":
+        issues.append(("WARNING", f"Corners / cards gate: {counts_gate.get('detail')}"))
 
     crew = result.get("managers_on_file", {})
     if crew.get("status") == "WARNING":

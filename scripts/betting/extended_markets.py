@@ -447,6 +447,33 @@ def compute_european_handicap(home_xg: float, away_xg: float) -> dict:
     return handicaps
 
 
+#: Asian handicap lines, the home side's handicap. Whole and half lines only:
+#: a quarter line is half a stake on each of its neighbours, which a reader can
+#: work out from the two rows beside it.
+ASIAN_LINES = (-2.5, -2.0, -1.5, -1.0, -0.5, 0.5, 1.0, 1.5, 2.0, 2.5)
+
+
+def compute_asian_handicap(home_xg: float, away_xg: float) -> dict:
+    """Asian handicap on the same score matrix as the rows around it.
+
+    For each home handicap ``L``: the home side's bet wins when
+    ``home - away + L > 0``, is refunded at 0 (whole lines only) and loses
+    below. The away side's bet at ``-L`` is the mirror. Each cell carries
+    ``prob`` (the bet wins) and ``push`` (the stake comes back); the rest loses.
+    """
+    mat = score_matrix(home_xg, away_xg, max_goals=8)
+    out = {}
+    for line in ASIAN_LINES:
+        win = sum(v for (h, a), v in mat.items() if h - a + line > 0)
+        push = sum(v for (h, a), v in mat.items() if h - a + line == 0)
+        lose = sum(v for (h, a), v in mat.items() if h - a + line < 0)
+        out[f"{line:+.1f}"] = {
+            "home": {"prob": round(win, 4), "push": round(push, 4)},
+            "away": {"prob": round(lose, 4), "push": round(push, 4)},
+        }
+    return out
+
+
 def generate_extended_markets():
     """Load predictions from ALL leagues and compute extended markets for each match."""
     # Load predictions from all league files
@@ -511,6 +538,7 @@ def generate_extended_markets():
             "second_half_result": compute_second_half_result(home_xg, away_xg),
             "btts": compute_btts(home_xg, away_xg),
             "european_handicap": compute_european_handicap(home_xg, away_xg),
+            "asian_handicap": compute_asian_handicap(home_xg, away_xg),
         }
 
     output = {
@@ -521,6 +549,7 @@ def generate_extended_markets():
             "multi_goal", "htft", "win_to_nil", "goal_both_halves",
             "odd_even", "winning_margin", "team_to_score_first",
             "race_to_goals", "second_half_result", "btts", "european_handicap",
+            "asian_handicap",
         ],
         "matches": matches,
     }

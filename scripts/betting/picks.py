@@ -62,7 +62,7 @@ _TIER_RANK = {"A": 0, "B": 1, "C": 2}
 # "Insolite": every priced family outside the mainstream match markets. Shown
 # per match in their own slot so a player prop or a first-half angle is visible
 # even when a plain 1x2 / totals row wins the headline.
-_MAIN_BET_TYPES = {"1x2 finale", "Under/over", "Doppia chance", "Goal"}
+_MAIN_BET_TYPES = {"1x2 finale", "Under/over", "Doppia chance", "Goal", "Draw no bet", "Handicap asiatico"}
 
 # ---------------------------------------------------------------------------
 # Model row -> price key. A row with no entry here is shown but never priced
@@ -96,11 +96,28 @@ def _ou_parts(selection: str) -> tuple[str, float] | None:
         return None
 
 
+def _ah_parts(selection: str) -> tuple[str, float] | None:
+    """('home' | 'away', the side's own handicap) of an Asian handicap row
+    ("Casa -1.5", "Ospite +0.5"), or None."""
+    parts = (selection or "").split()
+    if len(parts) != 2 or parts[0] not in ("Casa", "Ospite"):
+        return None
+    try:
+        return ("home" if parts[0] == "Casa" else "away"), float(parts[1])
+    except ValueError:
+        return None
+
+
 def price_key_for_row(row: dict) -> tuple | None:
     """The price-book key a model row is priced against, or None."""
     bt, sel = row.get("bet_type"), row.get("selection")
     if bt == "1x2 finale" and sel in _H2H_SEL:
         return ("h2h", _H2H_SEL[sel], None, None)
+    if bt == "Draw no bet" and sel in ("1", "2"):
+        return ("draw_no_bet", _H2H_SEL[sel], None, None)
+    if bt == "Handicap asiatico":
+        ah = _ah_parts(sel)
+        return ("spreads", ah[0], ah[1], None) if ah else None
     if bt == "1° tempo 1x2" and sel in _H2H_SEL:
         return ("h2h_h1", _H2H_SEL[sel], None, None)
     if bt == "Under/over":
@@ -247,6 +264,13 @@ def _unstamped_price_book(odds_match: dict | None, extra_match: dict | None,
             book[("btts", sel, None, None)] = {"odds": float(o), "book": "best of market",
                                                "avg": bt.get(sel), "n_books": int(bt.get("bookmakers_count") or 1),
                                                "_from": "extras"}
+    dnb = xm.get("draw_no_bet") or {}
+    for sel in ("home", "away"):
+        o = dnb.get(f"best_{sel}")
+        if o:
+            book[("draw_no_bet", sel, None, None)] = {"odds": float(o), "book": "best of market",
+                                                      "avg": dnb.get(sel), "n_books": int(dnb.get("bookmakers_count") or 1),
+                                                      "_from": "extras"}
     for sel, d in (xm.get("double_chance") or {}).items():
         o = (d or {}).get("best")
         if o:
@@ -273,10 +297,15 @@ def _unstamped_price_book(odds_match: dict | None, extra_match: dict | None,
                         key = (mk, side_of[name], None, None)
                     elif mk == "totals_h1" and name in ("Over", "Under") and point is not None:
                         key = (mk, name.lower(), float(point), None)
-                    elif mk == "btts_h1" and name in ("Yes", "No"):
+                    elif mk in ("btts", "btts_h1") and name in ("Yes", "No"):
                         key = (mk, name.lower(), None, None)
-                    elif mk == "double_chance_h1" and name in dc_of:
+                    elif mk in ("double_chance", "double_chance_h1") and name in dc_of:
                         key = (mk, dc_of[name], None, None)
+                    elif mk == "draw_no_bet" and name in (home_raw, away_raw):
+                        key = (mk, side_of[name], None, None)
+                    elif mk in ("spreads", "alternate_spreads") and name in (home_raw, away_raw) and point is not None:
+                        # one book key for the main line and the alternates: the line is in the key
+                        key = ("spreads", side_of[name], float(point), None)
                     elif mk == "halftime_fulltime" and name and "/" in name:
                         a, b = name.split("/", 1)
                         if a in letter_of and b in letter_of:
@@ -336,9 +365,12 @@ def annotate_rows(rows: list[dict], book: dict[tuple, dict]) -> int:
         p = (r.get("probability_pct") or 0) / 100.0
         if p <= 0:
             continue
+        # a refund (draw no bet, a whole Asian line) returns the stake: the
+        # expected return is p x odds + push, not p x odds
+        push = (r.get("push_pct") or 0) / 100.0
         r.update({"market_key": mk, "odds": e["odds"], "book": e["book"], "n_books": e["n_books"],
                   "implied_pct": round(100.0 / e["odds"], 1),
-                  "edge_pct": round((p * e["odds"] - 1) * 100, 1),
+                  "edge_pct": round((p * e["odds"] + push - 1) * 100, 1),
                   "price_source": e.get("source"), "priced_at": e.get("priced_at")})
         n += 1
     return n
@@ -409,6 +441,7 @@ def attach_prices(match_key: str, payload: dict, league: str = "serie_a") -> dic
         bankroll, pending = 0.0, 0.0
 
     rows = payload["markets"] + payload["players"]
+    stamp_money(rows, promo_state)
     priced = rank_candidates(price_rows(rows, book), band)
     payload["pick"] = build_match_pick(match_key, rows, book, slip=slip, candidates=candidates,
                                        band=band, priced=priced)
@@ -425,6 +458,36 @@ def attach_prices(match_key: str, payload: dict, league: str = "serie_a") -> dic
         for k in ("journaled_bet_id", "prices_fetched_at"):
             payload["pick"][k] = stored.get(k)
     return payload
+
+
+def row_money(row: dict, promo_state: dict | None) -> str | None:
+    """Whose money a row's bet would be, as the gates stand: ``display`` (the
+    1X2, never a bet), ``engine`` (an O/U bet line: the betting engine and its
+    stake gate decide, shown in the match's money block), ``real`` (a market
+    the promotion gate has promoted), ``paper`` (a priced row of any other
+    market: the pick engine's practice book), None (no price: nothing to take)."""
+    if row.get("bet_type") == "1x2 finale":
+        return "display"
+    if row.get("bet_type") == "Under/over" and row.get("bet_line") and str(row.get("selection", "")).startswith("Over"):
+        return "engine"
+    mk = row.get("market_key")
+    if not mk:
+        return None
+    status = (((promo_state or {}).get("markets") or {}).get(mk) or {}).get("status")
+    return "real" if status == "promoted" else "paper"
+
+
+def stamp_money(rows: list[dict], promo_state: dict | None, now: datetime | None = None) -> None:
+    """IN PLACE: ``money`` (``row_money``) on every row, and on a priced row
+    ``takeable`` / ``why_not`` (``price_is_takeable``: the same rule that keeps
+    an old or sampled price out of the record that promotes a market)."""
+    from scripts.betting.betting_unified import price_is_takeable
+    now = now or datetime.now(UTC)
+    for r in rows:
+        if r.get("odds") is not None:
+            ok, why = price_is_takeable(str(r.get("priced_at") or ""), now, str(r.get("price_source") or ""))
+            r["takeable"], r["why_not"] = ok, (why or None)
+        r["money"] = row_money(r, promo_state)
 
 
 def _sel_text(c: dict) -> str:
@@ -476,8 +539,8 @@ def _engine_note(match_key: str, c: dict, slip: dict) -> str | None:
 
 def _pick_view(c: dict) -> dict:
     return {k: c.get(k) for k in ("group", "bet_type", "selection", "player", "team", "tier", "source",
-                                  "probability_pct", "odds", "book", "n_books", "implied_pct", "edge_pct",
-                                  "in_band", "thin", "market_key", "engine_note", "price_source", "priced_at",
+                                  "probability_pct", "push_pct", "odds", "book", "n_books", "implied_pct",
+                                  "edge_pct", "in_band", "thin", "market_key", "engine_note", "price_source", "priced_at",
                                   "lineup", "xi_status", "start_pct", "start_prob")}
 
 
@@ -948,7 +1011,10 @@ def journal_lean(match_key: str, date: str, lean: dict, league: str, *, placed_a
     the full-time 1x2 was blocked as a duplicate of the first-half one)."""
     from scripts.betting.bet_journal import add_bet
     from scripts.betting.betting_unified import PAPER_STAKE, price_is_takeable
-    ou = _ou_parts(lean.get("selection") or "") if lean.get("market_key") != "player_assists" else ("over", 0.5)
+    mk = lean.get("market_key")
+    ou = (("over", 0.5) if mk == "player_assists" else
+          _ah_parts(lean.get("selection") or "") if mk == "spreads" else
+          _ou_parts(lean.get("selection") or ""))
     # The record written here is what promotes a market to real stakes, so each
     # entry says what its price was. With no Odds API capture the slate is
     # priced from the free fixtures file ("best of market" over a sample a day
@@ -1008,6 +1074,16 @@ def _grade(bet: dict, res: dict | None, h1: tuple[int, int] | None,
         return _ou(ft[0] + ft[1])
     if mk == "double_chance" and ft:
         return "won" if _wdl(ft) in {"1X": "HD", "X2": "DA", "12": "HA"}.get(sel, "") else "lost"
+    if mk == "draw_no_bet" and ft:
+        res_ = _wdl(ft)
+        return "push" if res_ == "D" else ("won" if res_ == sym.get(sel) else "lost")
+    if mk == "spreads" and ft:
+        ah = _ah_parts(sel)
+        if ah is None:
+            return None
+        side, line = ah
+        diff = (ft[0] - ft[1] if side == "home" else ft[1] - ft[0]) + line
+        return "push" if diff == 0 else ("won" if diff > 0 else "lost")
     if mk == "btts" and ft:
         return "won" if (ft[0] > 0 and ft[1] > 0) == (sel == "Sì") else "lost"
     if mk == "correct_score" and ft:

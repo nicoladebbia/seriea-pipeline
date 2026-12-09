@@ -172,7 +172,7 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
                         players: dict | None, kickoff_utc: str | None = None,
                         league: str | None = None, sim: list[dict[str, Any]] | None = None,
                         halves_gate: dict | None = None, floors_gate: dict | None = None,
-                        one_x_two_gate: dict | None = None) -> dict[str, Any]:
+                        one_x_two_gate: dict | None = None, counts: dict | None = None) -> dict[str, Any]:
     """Assemble the per-match market list. Every input is an already-loaded dict
     (or None when the artifact has no row for this match). `sim` is the
     goal-process simulator's row list (scripts/models/goal_process.served_rows):
@@ -196,6 +196,14 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
         tier, skill, source = _one_x_two_tier(pred, one_x_two_gate)
         for sel, key in (("1", "home"), ("X", "draw"), ("2", "away")):
             add(_row("Principali", "1x2 finale", sel, probs.get(key), tier, source, skill=skill))
+        # Draw no bet: the same served 1X2, the draw refunded. `probability_pct`
+        # is the bet winning, `push_pct` the stake coming back (the pick engine
+        # prices the pair: edge = p x odds + push - 1). Tier B whatever the 1X2's:
+        # the release gate scored the three-way forecast, not a side with the
+        # draw refunded, and a tier A here would rank it above measured rows.
+        for sel, key in (("1", "home"), ("2", "away")):
+            add(_row("Principali", "Draw no bet", sel, probs.get(key), "B", source,
+                     push_pct=_pct(probs.get("draw"))))
     else:
         missing.append("predictions.json row")
 
@@ -242,6 +250,21 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
     bt = ext.get("btts") or {}
     for sel, key in (("Sì", "yes"), ("No", "no")):
         add(_row("Goal", "Goal", sel, (bt.get(key) or {}).get("prob"), TIER_B, "poisson"))
+    # Handicaps: the same score matrix (tier B). European: a 3-way result with
+    # the goals added to the home side; Asian: two ways, a whole line refunds.
+    for hkey, cell in (ext.get("european_handicap") or {}).items():
+        h = hkey.replace("home_", "")
+        for sel, key in (("1", "home"), ("X", "draw"), ("2", "away")):
+            add(_row("Handicap", "Handicap europeo", f"{sel} ({h})", _p(cell.get(key)), TIER_B, "poisson"))
+    for line_s, cell in (ext.get("asian_handicap") or {}).items():
+        try:
+            line = float(line_s)
+        except ValueError:
+            continue
+        for side, label, own in (("home", "Casa", line), ("away", "Ospite", -line)):
+            c = cell.get(side) or {}
+            add(_row("Handicap", "Handicap asiatico", f"{label} {own:+.1f}", c.get("prob"), TIER_B, "poisson",
+                     push_pct=_pct(c.get("push"))))
     gbh = ext.get("goal_both_halves") or {}
     for sel, key in (("Sì", "goal_both_halves_yes"), ("No", "goal_both_halves_no")):
         add(_row("Goal", "Gol in entrambi i tempi", sel, (gbh.get(key) or {}).get("prob"), TIER_B, "poisson"))
@@ -262,14 +285,17 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
     for c in ext.get("htft") or []:
         add(_row("Tempi", "Primo tempo / Finale", c.get("combo", "?"), c.get("prob"), TIER_B, "poisson"))
 
-    # ---- Sanzioni and corners: no model, no row --------------------------------
-    # Cards and corners had typed tables behind them (referee "strictness", club
-    # discipline, a per-match corner constant); the trained models scored at or
-    # under the base rate (2026-05-06). Red card and penalty are the simulator's
-    # measured rare-event rows (group "Speciali match"), nothing else.
-    for bet_type in ("Cartellini", "Corner"):
-        excluded.append({"bet_type": bet_type, "selection": "tutti",
-                         "reason": "no model: the trained one scored at or under the base rate (2026-05-06)"})
+    # ---- Corner and cards over/under (scripts/prediction/count_totals.py) -------
+    # Only the lines whose walk-forward passed are rows (tier A, from the file);
+    # every other line is in `excluded` with the file's own numbers. Red card
+    # and penalty are the simulator's rare-event rows (group "Speciali match").
+    if counts is None:
+        excluded.append({"bet_type": "Corner / Cartellini", "selection": "tutti",
+                         "reason": "the corners and cards rows could not be built for this match"})
+    else:
+        for r in counts.get("rows") or []:
+            add(dict(r))
+        excluded.extend(counts.get("excluded") or [])
 
     # ---- Giocatori (floor engine; tier from its backtest, see _player_tier) ------
     player_rows: list[dict[str, Any]] = []
@@ -371,6 +397,15 @@ def assemble_market_inputs(match_key: str, *, pred: dict, load_json, league: str
         except Exception as e:  # noqa: BLE001 - a simulator failure must not 404 the page
             import logging
             logging.getLogger(__name__).warning("goal_process rows unavailable for %s: %s", match_key, e)
+    counts = None
+    try:
+        from scripts.prediction.count_totals import served_rows as count_rows
+        day = pred.get("date") or (odds.get("commence_time") or "")[:10]
+        if day and pred.get("home_team") and pred.get("away_team"):
+            counts = count_rows(pred["home_team"], pred["away_team"], day[:10])
+    except Exception as e:  # noqa: BLE001 - a family of rows must not 404 the page
+        import logging
+        logging.getLogger(__name__).warning("count_totals rows unavailable for %s: %s", match_key, e)
     floors_dir = Path(DATA_DIR) / "models" / "player_floors"
     halves_gate = (load_json(floors_dir / "halves_backtest.json", {}) or {}).get("gate") or {}
     floors_gate = (load_json(floors_dir / "backtest.json", {}) or {}).get("gate") or {}
@@ -379,4 +414,5 @@ def assemble_market_inputs(match_key: str, *, pred: dict, load_json, league: str
                       or {}).get("release_gate") or {}
     return {"pred": pred, "goal_pred": goal, "ext": ext, "players": players, "sim": sim_rows,
             "halves_gate": halves_gate, "floors_gate": floors_gate, "one_x_two_gate": one_x_two_gate,
+            "counts": counts,
             "kickoff_utc": odds.get("commence_time"), "league": league}

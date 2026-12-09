@@ -30,6 +30,10 @@ plus the one table nothing else writes:
                      table, and the gate on the row a page is served. The
                      matchweek retrain takes the gate after a release; nothing
                      else writes the other three
+  9. count_totals    corners and cards over / under scored again, walk-forward
+                     (``count_totals.validate``): the gate file the match page
+                     reads before it shows one of those lines. Nothing else
+                     writes it
 
 No Odds API call. Each step is independent: one failing does not stop the
 others, and the exit code is 1 when any of them failed.
@@ -204,6 +208,19 @@ def step_who_makes_more() -> StepResult:
     )
 
 
+def step_count_totals() -> StepResult:
+    """Walk-forward score of the corners / cards over-under lines. A line that
+    does not pass is a measurement (not shown), not a failed step."""
+    from scripts.prediction import count_totals
+
+    result = count_totals.validate()
+    scored = {mid: gate for mid, gate in result["gate"].items() if gate.get("n")}
+    if not scored:
+        return StepResult(False, "no match of the record could be scored")
+    shown = [mid for mid, gate in scored.items() if gate["passed"]]
+    return StepResult(True, f"{len(shown)} of {len(scored)} lines shown: {', '.join(shown) or 'none'}")
+
+
 def step_goal_timing() -> StepResult:
     """The simulator's profile, red-card multipliers, rare-event table and
     gate. A market that does not pass is a measurement; a gate that could not
@@ -234,6 +251,7 @@ STEPS: tuple[tuple[str, Callable[[], StepResult]], ...] = (
     ("lineup_gate", step_lineup_gate),
     ("who_makes_more", step_who_makes_more),
     ("goal_timing", step_goal_timing),
+    ("count_totals", step_count_totals),
 )
 
 
