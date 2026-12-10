@@ -223,6 +223,17 @@ def add_card_timing_features(matches: pd.DataFrame) -> pd.DataFrame:
         log.warning("No timing patterns computed")
         return df
 
+    # An unplayed fixture has no incidents, so it had no row for the shifted
+    # window to land on and every ct_ column came back empty on exactly the rows
+    # that get served (then 0.0, see below). Same cause and same cure as the
+    # shot features: a stat-less row that sits last in its team's history.
+    from features.shot_level_xg import fixture_team_rows
+
+    fixtures = fixture_team_rows(df, set(patterns["match_id"].astype(str)))
+    if len(fixtures):
+        placeholders = fixtures[["match_id", "team", "is_home"]].assign(date=fixtures["match_date"])
+        patterns = pd.concat([patterns, placeholders], ignore_index=True)
+
     # Step 2: Rolling averages
     rolled = _apply_rolling(patterns)
     if rolled.empty:
@@ -242,7 +253,7 @@ def add_card_timing_features(matches: pd.DataFrame) -> pd.DataFrame:
     ct_added = [c for c in df.columns if "_ct_" in c]
     log.info("Added %d card/goal timing features total", len(ct_added))
 
-    # Fill NaN with 0 for pre-Sofascore matches (no data = neutral signal)
-    df[ct_added] = df[ct_added].fillna(0)
-
+    # A match with no incident history stays NaN. Until 2026-12 it was filled
+    # with 0 as a "neutral signal", which reads as a first card in minute 0 and
+    # no goals in five matches: every fixture was served that row.
     return df

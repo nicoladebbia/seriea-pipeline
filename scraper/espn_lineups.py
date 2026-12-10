@@ -1,11 +1,12 @@
-"""ESPN confirmed lineups for club leagues (backup lineup source, no key).
+"""ESPN confirmed lineups for club leagues (the first lineup source, no key).
 
-Second link in the lineup chain (scraper/lineup_fetcher.py): Sofascore first,
-then ESPN, then football-data.org, then API-Football. Built 2026-09-05 when the
-first link answered 403 "challenge" on every endpoint from this network and the
+First link in the lineup chain (scraper/lineup_fetcher.py), ahead of
+football-data.org and API-Football. Built 2026-09-05 as the backup when
+Sofascore answered 403 "challenge" on every endpoint from this network and the
 two paid-tier backups turned out structurally dead (football-data.org's free
 tier carries no lineup field at all; API-Football's free plan refuses the
-season). The same ESPN JSON already backs the World Cup page
+season); first since 2026-12-05, when the Sofascore link was removed. The same
+ESPN JSON already backs the World Cup page
 (scripts/worldcup/sofascore_fetch._espn_lineups): `summary?event=<id>` carries
 `rosters[*].roster[*]` with `starter` flags, `formation`, and the bench, and
 ESPN fills it only once the official XI drops (~1h pre-kickoff, verified
@@ -65,16 +66,23 @@ def _get(url: str, params: dict, timeout: float = 15.0) -> dict | None:
 
 
 def parse_summary_rosters(summary: dict) -> dict[str, dict[str, Any]]:
-    """{canonical team -> {xi, bench, formation}} from a summary payload;
-    a side with fewer than MIN_XI starters is dropped (roster not released)."""
+    """{canonical team -> {xi, bench, formation, slots}} from a summary payload;
+    a side with fewer than MIN_XI starters is dropped (roster not released).
+
+    ``slots``: ESPN's own place for each starter ("CD-L", "AM-R", "F"), in the
+    order of ``xi``. The starters are NOT listed in the order of the shape: in
+    a 4-2-3-1 the striker comes before two of the three behind him, so a man's
+    line is read from his slot, never from where he stands in the list."""
     out: dict[str, dict[str, Any]] = {}
     for r in summary.get("rosters") or []:
         team = normalize_team((r.get("team") or {}).get("displayName") or "")
         players = r.get("roster") or []
-        xi = [p["athlete"]["displayName"] for p in players if p.get("starter") and p.get("athlete")]
+        starters = [p for p in players if p.get("starter") and p.get("athlete")]
+        xi = [p["athlete"]["displayName"] for p in starters]
+        slots = [(p.get("position") or {}).get("abbreviation") or None for p in starters]
         bench = [p["athlete"]["displayName"] for p in players if not p.get("starter") and p.get("athlete")]
         if team and len(xi) >= MIN_XI:
-            out[team] = {"xi": xi, "bench": bench, "formation": r.get("formation") or ""}
+            out[team] = {"xi": xi, "bench": bench, "formation": r.get("formation") or "", "slots": slots}
     return out
 
 
@@ -123,6 +131,7 @@ def fetch_lineups_espn(odds_data: dict | None, league: str = "serie_a", now: dat
                 "home_lineup": home["xi"], "away_lineup": away["xi"],
                 "home_bench": home["bench"], "away_bench": away["bench"],
                 "home_formation": home["formation"], "away_formation": away["formation"],
+                "home_slots": home["slots"], "away_slots": away["slots"],
                 "lineup_source": "confirmed", "source_api": "espn", "espn_event_id": ev.get("id"),
             }
             log.info("Confirmed lineup (ESPN): %s (%s vs %s)", mk, home["formation"], away["formation"])

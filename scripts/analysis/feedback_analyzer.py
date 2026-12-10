@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""FEEDBACK ANALYZER - Post-Settlement Analysis
+"""FEEDBACK ANALYZER - the prediction archive and its grader
 
-Reads predictions_archive.json + matches.parquet, computes per-method Brier scores,
-factor effectiveness, intelligence adjustment effectiveness, and xG accuracy.
+archive_predictions() keeps, per match, the forecast it was served with at
+kickoff (predictions_archive.json); the prediction engine calls it right
+after it writes predictions.json. The rest reads that archive against
+matches.parquet: per-method Brier scores, factor effectiveness, xG accuracy.
 
 Outputs: data/feedback/analysis.json
 
@@ -11,7 +13,7 @@ Run standalone: python3 -m scripts.feedback_analyzer
 
 import json
 import logging
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from scripts.utils.match_timing import now_utc
 from pathlib import Path
@@ -26,6 +28,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 log = logging.getLogger(__name__)
 
 ARCHIVE_PATH = DATA_DIR / "upcoming" / "predictions_archive.json"
+PREDICTIONS_PATH = DATA_DIR / "upcoming" / "predictions.json"
 MATCHES_PATH = DATA_DIR / "parsed" / "matches.parquet"
 FEEDBACK_DIR = DATA_DIR / "feedback"
 ANALYSIS_PATH = FEEDBACK_DIR / "analysis.json"
@@ -45,6 +48,213 @@ class _NumpySafeEncoder(json.JSONEncoder):
         return super().default(obj)
 
 
+# What the archive keeps of a prediction row, with the value written when the
+# row does not carry the key. The readers below treat these as "not recorded"
+# (an empty dict has no pick). Expected goals are None when the xG models gave
+# nothing for the match (the engine writes the key either way since
+# 2026-12-06); rows archived before that hold 0 for the same thing.
+ARCHIVED_FIELDS: dict = {
+    "match": "", "home_team": "", "away_team": "", "commence_time": None,
+    "predicted_outcome": "", "confidence_level": "", "confidence": 0,
+    "home_xg": None, "away_xg": None, "probabilities": {},
+    # the number the betting layer reads; the same as `probabilities` since
+    # 2026-12-05 (nothing is laid over the model), kept for the older rows
+    "betting_probabilities": {},
+    "one_x_two_source": None,
+    "component_predictions": {}, "methods_used": [], "weights_applied": {},
+    "home_factors": [], "away_factors": [], "neutral_factors": [], "n_factors": 0,
+    "lineup_source": "",
+}
+# A Serie A pair meets once at each ground in a season: an archived row for
+# the same pair within this many days of a fixture still to play is that
+# fixture under its old date (a kickoff moved after it was archived).
+MOVED_FIXTURE_DAYS = 30
+
+
+def _kickoff_of(pred: dict) -> datetime | None:
+    raw = pred.get("commence_time")
+    if not raw:
+        return None
+    try:
+        ko = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return ko if ko.tzinfo else ko.replace(tzinfo=UTC)
+
+
+def _day(value) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value or "")[:10]).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _when(value) -> datetime | None:
+    try:
+        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+
+
+def _made_at(payload, from_file: bool, now: datetime) -> datetime:
+    """When a predictions file was made: its own ``generated_at``; for a file
+    on disk that does not say, when it was last written; else now."""
+    made = _when(payload.get("generated_at")) if isinstance(payload, dict) else None
+    if made is None and from_file:
+        try:
+            made = datetime.fromtimestamp(PREDICTIONS_PATH.stat().st_mtime, tz=UTC)
+        except OSError:
+            made = None
+    return made or now
+
+
+def archive_predictions(now: datetime | None = None, served: dict | None = None) -> int:
+    """Keep the forecast each match was SERVED WITH AT KICKOFF. Returns rows written.
+
+    Called by the prediction engine right after it writes predictions.json
+    (``served`` is that payload; with none the file on disk is read). A
+    match's row is replaced by every forecast MADE before its kickoff and by
+    none made from kickoff on: what the grader reads is the last number
+    anybody could have acted on, and never one made with the match under way.
+
+    The clock is the file's own ``generated_at``, not the time of this call.
+    For half a day on 2026-12-05 the rule was "replace until kickoff" with the
+    call's time as the clock, and the call sat BEFORE each run's write: the
+    archive held the file of the run before the last. Saturday evening's file
+    says 60%, Sunday's 07:00 run archives it and writes 65%, the T-30 run
+    writes 70% on the confirmed line-ups and archives nothing (it never
+    called), the next run after kickoff finds the match started: 60% in the
+    archive, stamped 07:00, beside 70% in the component ledger, which reads
+    the current file at every tick. Archiving after the write, keyed on when
+    the forecast was made, cannot miss a writer or take a late file.
+
+    Until 2026-12-05 the FIRST forecast ever archived for a match was kept
+    and every later one dropped. Predictions look two rounds ahead, so the
+    Track Record, the calibration check and the learning loop graded the
+    number of up to two weeks before the match, built before the round in
+    between had been played; and on the day the served 1X2 became the gated
+    model alone, all sixteen fixtures on file stayed archived as the typed
+    blend of that morning (Inter v Torino 66% in the archive, 84% served).
+
+    ``made_at`` is when the forecast was made, ``archived_at`` when it was
+    copied here, ``first_archived_at`` when this match first got a row. A row
+    on file made at the same time or later is left alone, so a second call
+    on the same file writes nothing.
+
+    A row with no kickoff time: one dated before the day the forecast was
+    made is never taken, one already on file is left as it is (nothing says
+    whether the match has started), a new one is added. A fixture whose date
+    moved keeps one row.
+    """
+    now = now or now_utc()
+    from_file = served is None
+    preds = load_json_safe(PREDICTIONS_PATH, default=[]) if from_file else served
+    predictions = preds if isinstance(preds, list) else (preds or {}).get("predictions", [])
+    if not predictions:
+        return 0
+    made = _made_at(preds, from_file, now)
+
+    archive = load_json_safe(ARCHIVE_PATH, default={})
+    if not isinstance(archive, dict):
+        archive = {}
+
+    written = 0
+    for pred in predictions:
+        if not isinstance(pred, dict):
+            continue
+        match = pred.get("match", "")
+        match_date = str(pred.get("date") or "")[:10]
+        if not match:
+            continue
+        key = f"{match}_{match_date}" if match_date else match
+        kickoff = _kickoff_of(pred)
+        on_file = archive.get(key)
+        day = _day(match_date)
+        pair = (pred.get("home_team"), pred.get("away_team"))
+        if kickoff is None:
+            if on_file is not None or (day is not None and day.date() < made.date()):
+                continue
+        elif made >= kickoff:
+            continue
+        else:
+            if isinstance(on_file, dict):
+                # a row written before rows carried `made_at` was copied from the
+                # file that was current at its `archived_at`: a file made at or
+                # before that moment is that same file
+                on_file_made = _when(on_file.get("made_at")) or _when(on_file.get("archived_at"))
+                if on_file_made is not None and on_file_made >= made:
+                    continue
+            if day is not None and all(pair):
+                # Made before this kickoff, so any other row of this pair near it
+                # is this fixture under the date it had before it was moved: one
+                # match, one row, or the grader's +-3 day join counts it twice.
+                for other_key, other in list(archive.items()):
+                    if other_key == key or not isinstance(other, dict):
+                        continue
+                    if (other.get("home_team"), other.get("away_team")) != pair:
+                        continue
+                    other_day = _day(other.get("date"))
+                    if other_day is not None and abs(other_day - day) <= timedelta(days=MOVED_FIXTURE_DAYS):
+                        on_file = on_file or other
+                        del archive[other_key]
+
+        stamp = now.isoformat()
+        row = {field: pred.get(field, absent) for field, absent in ARCHIVED_FIELDS.items()}
+        row["date"] = match_date
+        row["made_at"] = made.isoformat()
+        row["archived_at"] = stamp
+        row["first_archived_at"] = (on_file or {}).get("first_archived_at") or (on_file or {}).get("archived_at") or stamp
+        archive[key] = row
+        written += 1
+
+    if written:
+        atomic_write_json(ARCHIVE_PATH, archive, indent=2, default=str)
+        log.info("Archived %d forecasts made %s, before their kickoff (%d on file)",
+                 written, made.strftime("%Y-%m-%d %H:%M"), len(archive))
+    return written
+
+
+# What the grader reads from the match table. The grade is the SCORE: a row
+# is played when it has both, and who won is read off them. `result` is not
+# in this list on purpose (see read_grading_table).
+GRADER_COLUMNS = ("match_date", "home_team", "away_team", "home_score", "away_score", "league")
+
+
+class GradingUnavailable(RuntimeError):
+    """The match table cannot be graded against: absent, unreadable, or
+    without a column the grader reads. Not the same thing as "nothing has
+    been played yet", and never reported as that."""
+
+
+def read_grading_table():
+    """The played rows of the match table, or GradingUnavailable saying why not.
+
+    Twice a table the grader could not use was reported as an empty record.
+    2026-09-07: 141 played rows had a score and no ``result``; the grader
+    filtered on ``result.notna()`` and dropped them. 2026-12-05: the table
+    rebuilt from the ESPN record had no ``result`` column at all; the read
+    failed inside ``except Exception: return []`` and Track Record, Analytics
+    and the learning loop all said "no archived prediction joined a result"
+    over a table of 8,112 played matches. So the grader no longer reads
+    ``result`` (it never used the value, only the filter) and a table it
+    cannot read is an exception its callers name, not an empty list."""
+    import pandas as pd
+    import pyarrow.parquet as pq
+
+    if not MATCHES_PATH.exists():
+        raise GradingUnavailable(f"{MATCHES_PATH.name} is missing")
+    try:
+        have = set(pq.read_schema(MATCHES_PATH).names)
+    except Exception as e:  # noqa: BLE001 - any unreadable file is the same answer
+        raise GradingUnavailable(f"{MATCHES_PATH.name} cannot be read: {e}") from e
+    missing = [c for c in GRADER_COLUMNS if c not in have]
+    if missing:
+        raise GradingUnavailable(f"{MATCHES_PATH.name} has no {', '.join(missing)} column")
+    m = pd.read_parquet(MATCHES_PATH, columns=list(GRADER_COLUMNS))
+    return m[m["home_score"].notna() & m["away_score"].notna()]
+
+
 def match_predictions_to_results(league: str | None = "serie_a"):
     """Join archive entries with settled results from matches.parquet.
 
@@ -53,9 +263,11 @@ def match_predictions_to_results(league: str | None = "serie_a"):
     analyzer graded 2 matches ever and every downstream gate sat in
     cold_start forever. matches.parquet holds every settled result.
 
-    Archive entries are first-write-wins pre-kickoff snapshots (verified
-    2026-09-05: 0 of 216 archived after their match date), so grades are
-    ex-ante — of the EARLIEST forecast vintage, not the T-30 refresh.
+    An archive entry is the last forecast MADE before its match kicked off
+    (`archive_predictions`; `made_at` on the row), so grades are ex-ante and
+    of the number served at kickoff. Rows archived before 2026-12-05 are the
+    FIRST forecast ever made for their match (first-write-wins until then;
+    verified 2026-09-05: 0 of 216 archived after their match date).
 
     Join key: (date, normalized home, normalized away), with a ±3-day
     fallback. Measured 2026-09-07 over the whole archive: 185 entries land on
@@ -66,22 +278,19 @@ def match_predictions_to_results(league: str | None = "serie_a"):
     pair even within ±30 days. Each row is tagged with its league;
     `league` filters (default serie_a, the production earner) — pass None
     for all leagues.
+
+    Returns [] when nothing is archived or nothing archived has been played.
+    Raises GradingUnavailable when the match table cannot be graded against.
     """
     archive = load_json_safe(ARCHIVE_PATH)
     if not archive or not isinstance(archive, dict):
         return []
-    try:
-        import pandas as pd
-        from datetime import timedelta
-        from config.team_names import normalize_team
-        m = pd.read_parquet(MATCHES_PATH,
-                            columns=["match_date", "home_team", "away_team",
-                                     "home_score", "away_score", "result",
-                                     "league"])
-    except Exception as e:
-        log.warning("Could not read matches.parquet for settlement: %s", e)
-        return []
-    m = m[m["result"].notna() & m["home_score"].notna()]
+    from datetime import timedelta
+
+    import pandas as pd
+
+    from config.team_names import normalize_team
+    m = read_grading_table()
 
     def _nt(name):
         return normalize_team(name or "") or (name or "")
@@ -125,6 +334,7 @@ def match_predictions_to_results(league: str | None = "serie_a"):
             actual = "DRAW"
 
         matched.append({
+            "archive_key": _key,
             "match": pred.get("match", f"{h} vs {a}"),
             "league": row.league,
             "predicted_outcome": pred.get("predicted_outcome", ""),
@@ -135,20 +345,17 @@ def match_predictions_to_results(league: str | None = "serie_a"):
             "home_score": home_score,
             "away_score": away_score,
             "total_goals": home_score + away_score,
-            "home_xg": pred.get("home_xg", 0),
-            "away_xg": pred.get("away_xg", 0),
+            "home_xg": pred.get("home_xg"),
+            "away_xg": pred.get("away_xg"),
             "component_predictions": pred.get("component_predictions", {}),
             "methods_used": pred.get("methods_used", []),
             "weights_applied": pred.get("weights_applied", {}),
-            "intelligence_adjustments": pred.get("intelligence_adjustments", []),
             "home_factors": pred.get("home_factors", []),
             "away_factors": pred.get("away_factors", []),
             "neutral_factors": pred.get("neutral_factors", []),
             "n_factors": pred.get("n_factors", 0),
             "lineup_source": pred.get("lineup_source", ""),
             "date": pred.get("date", ""),
-            "lessons_applied": pred.get("lessons_applied", []),
-            "lessons_shadow": pred.get("lessons_shadow"),
         })
 
     return matched
@@ -294,79 +501,6 @@ def compute_method_brier_scores(matched: list) -> dict:
     return result
 
 
-def compute_intelligence_effectiveness(matched: list) -> dict:
-    """For each adjustment source, compare Brier with vs without the adjustment."""
-    sources = {}
-
-    for m in matched:
-        adjustments = m.get("intelligence_adjustments", [])
-        if not adjustments:
-            continue
-
-        actual = m["actual_outcome"]
-        probs = m.get("probabilities", {})
-        post_brier = brier_score(probs, actual)
-
-        for adj in adjustments:
-            source = adj.get("source", "unknown")
-            home_shift = adj.get("home_shift", 0)
-            draw_shift = adj.get("draw_shift", 0)
-            away_shift = adj.get("away_shift", 0)
-
-            # Reconstruct pre-adjustment probabilities
-            pre_probs = {
-                "home": probs.get("home", 0) - home_shift,
-                "draw": probs.get("draw", 0) - draw_shift,
-                "away": probs.get("away", 0) - away_shift,
-            }
-            # Re-normalize
-            total = sum(pre_probs.values())
-            if total > 0:
-                pre_probs = {k: v / total for k, v in pre_probs.items()}
-
-            pre_brier = brier_score(pre_probs, actual)
-
-            if source not in sources:
-                sources[source] = {"helped": 0, "hurt": 0, "neutral": 0, "total": 0,
-                                   "brier_improvement_sum": 0.0}
-
-            improvement = pre_brier - post_brier  # positive = adjustment helped
-            sources[source]["total"] += 1
-            sources[source]["brier_improvement_sum"] += improvement
-
-            if improvement > 0.005:
-                sources[source]["helped"] += 1
-            elif improvement < -0.005:
-                sources[source]["hurt"] += 1
-            else:
-                sources[source]["neutral"] += 1
-
-    result = {}
-    for source, data in sources.items():
-        n = data["total"]
-        mean_improvement = round(data["brier_improvement_sum"] / n, 4) if n > 0 else 0
-        helped_pct = round(data["helped"] / n, 4) if n > 0 else 0
-
-        if mean_improvement > 0.005:
-            verdict = "beneficial"
-        elif mean_improvement < -0.005:
-            verdict = "detrimental"
-        else:
-            verdict = "neutral"
-
-        result[source] = {
-            "total_applications": n,
-            "helped": data["helped"],
-            "hurt": data["hurt"],
-            "neutral": data["neutral"],
-            "helped_pct": helped_pct,
-            "mean_brier_improvement": mean_improvement,
-            "verdict": verdict,
-        }
-
-    return result
-
-
 def compute_factor_effectiveness(matched: list) -> dict:
     """Per-factor accuracy with CIs, significance tests, and FDR correction."""
     from ml.statistical_validation import (
@@ -440,7 +574,14 @@ def compute_factor_effectiveness(matched: list) -> dict:
 
 
 def compute_xg_accuracy(matched: list) -> dict:
-    """Mean xG prediction error, home/away bias detection."""
+    """Mean xG prediction error, home/away bias detection.
+
+    A match the xG models gave nothing for carries None (0 on rows archived
+    before 2026-12-06) and is left out: the engine writes the key either way,
+    and the first settled row of that kind raised here on ``None > 0``, inside
+    the pipeline step's ``except``: the report on file would have stopped
+    being rewritten, with no error anywhere a person looks.
+    """
     if not matched:
         return {"status": "no_data"}
 
@@ -448,8 +589,8 @@ def compute_xg_accuracy(matched: list) -> dict:
     away_errors = []
 
     for m in matched:
-        pred_home_xg = m.get("home_xg", 0)
-        pred_away_xg = m.get("away_xg", 0)
+        pred_home_xg = m.get("home_xg") or 0
+        pred_away_xg = m.get("away_xg") or 0
         actual_home = m.get("home_score", 0)
         actual_away = m.get("away_score", 0)
 
@@ -525,7 +666,6 @@ def run_feedback_analysis() -> dict:
 
     overall = compute_overall_metrics(matched)
     method_brier = compute_method_brier_scores(matched)
-    intelligence = compute_intelligence_effectiveness(matched)
     factors = compute_factor_effectiveness(matched)
     xg_accuracy = compute_xg_accuracy(matched)
     factor_count = compute_factor_count_accuracy(matched)
@@ -535,7 +675,6 @@ def run_feedback_analysis() -> dict:
         "n_settled": len(matched),
         "overall": overall,
         "method_brier_scores": method_brier,
-        "intelligence_effectiveness": intelligence,
         "factor_effectiveness": factors,
         "factor_count_accuracy": factor_count,
         "xg_accuracy": xg_accuracy,

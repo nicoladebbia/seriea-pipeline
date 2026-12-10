@@ -64,7 +64,13 @@ def _is_shot_quality_feature(col: str) -> bool:
     return "_shot_" in col and "quality" not in col.lower() or "_avg_xg_per_shot" in col
 
 def _is_manager_feature(col: str) -> bool:
-    return "manager_tenure" in col or "manager_new" in col or "manager_changed" in col
+    return "manager_" in col and col.endswith(("_tenure", "_is_new", "_changed", "_days", "_h2h_matches",
+                                               "_h2h_home_winrate"))
+
+
+#: Manager columns with no neutral zero: 0 days is "appointed today" and a 0.0
+#: head-to-head win rate is "lost every meeting". A blank is the fit rows' median.
+_MANAGER_MEDIAN_SUFFIXES = ("_manager_days", "manager_h2h_home_winrate")
 
 def _is_market_feature(col: str) -> bool:
     return any(kw in col for kw in ("squad_value", "transfer_", "net_spend", "market_value"))
@@ -106,7 +112,7 @@ def _smart_impute(df: pd.DataFrame, cols: list[str], fit_mask: pd.Series | None 
       - xG trends:       0.0  (no over/under-performance = neutral)
       - Referee:         per-column median (league-average tendency)
       - Player agg / GK / Shot quality: per-season median
-      - Manager:         0 tenure, 0 flags (unknown = no data)
+      - Manager:         0 tenure, 0 flags, 0 meetings; median days in charge and head-to-head win rate
       - Market/transfer: per-season median
       - Odds:            NOT imputed (genuinely missing for some seasons)
       - Everything else: 0.0  (safe neutral for tree-based models)
@@ -151,7 +157,7 @@ def _smart_impute(df: pd.DataFrame, cols: list[str], fit_mask: pd.Series | None 
             X[col] = X[col].fillna(fit_df[col].median())
 
         elif _is_manager_feature(col):
-            X[col] = X[col].fillna(0.0)
+            X[col] = X[col].fillna(fit_df[col].median() if col.endswith(_MANAGER_MEDIAN_SUFFIXES) else 0.0)
 
         elif _is_advanced_player_feature(col) or _is_advanced_shot_feature(col):
             # Advanced ratio features: per-season median (only exist for FBref seasons)
@@ -199,6 +205,53 @@ def _smart_impute(df: pd.DataFrame, cols: list[str], fit_mask: pd.Series | None 
             X[col] = X[col].fillna(0.0)
 
     return X
+
+
+def impute_by_name(df: pd.DataFrame, features: list[str]) -> pd.DataFrame:
+    """The xG regressors' imputer (``scripts.models.train_xg``): a blank by the column's name."""
+    df = df.copy()
+    for col in features:
+        if df[col].isna().any():
+            if "elo" in col:
+                df[col] = df[col].ffill().fillna(1500.0)
+            elif "h2h_" in col and "rate" in col:
+                df[col] = df[col].fillna(1 / 3)
+            else:
+                df[col] = df[col].fillna(0.0)
+    return df
+
+
+def blank_fill_values(df: pd.DataFrame, cols: list[str], impute=None) -> dict[str, float]:
+    """Per input: the number a blank has to be served as, which is what its trainer made of one.
+
+    No model trained through ``DataLoader`` or ``train_xg`` ever saw a
+    blank: the imputer wrote a number first (0.0 for a rolling stat, 1/3 for a
+    head-to-head rate, a season's median for a squad value). Serving had three
+    rules of its own (the frame's median for the 1X2 classifier, 0.0 or the
+    blank itself for the O/U models, a table of "sensible defaults" for the xG
+    regressors), so the same blank meant one thing in training and another
+    when a bet was priced. Here the trainer's own function (``impute``,
+    default ``_smart_impute``) is run over the frame plus one all-blank row of
+    the newest season, and that row is read back.
+
+    An input that is never blank in the frame has no trained meaning for a
+    blank; it gets the frame's median, the value that says least. An input the
+    imputer leaves blank (prices) is absent from the result and stays blank.
+    """
+    cols = [c for c in dict.fromkeys(cols) if c in df.columns and df[c].dtype.kind in "fiub"]
+    if not cols or df.empty:
+        return {}
+    frame = df[cols].astype("float64")
+    blank: dict = {c: np.nan for c in cols}
+    if SEASON_COL in df.columns:
+        frame[SEASON_COL] = df[SEASON_COL].to_numpy()
+        blank[SEASON_COL] = sorted(df[SEASON_COL].dropna().unique())[-1]
+    probe = pd.concat([frame, pd.DataFrame([blank])], ignore_index=True)
+    filled = (impute or _smart_impute)(probe, cols).iloc[-1]
+    ever_blank = frame[cols].isna().any()
+    medians = frame[cols].median()
+    values = {c: (filled[c] if ever_blank[c] else medians[c]) for c in cols}
+    return {c: float(v) for c, v in values.items() if pd.notna(v)}
 
 
 def _add_availability_flags(df: pd.DataFrame, ml_cols: list[str]) -> list[str]:

@@ -37,19 +37,19 @@ if str(PROJECT_ROOT) not in sys.path:
 class TestUnifiedImports:
     """Verify that all unified scripts import cleanly and expose expected APIs."""
 
-    def test_train_unified_imports(self):
-        """train_unified.py imports without error."""
-        from scripts.models.train_unified import TrainConfig, UnifiedTrainer
+    def test_train_xg_imports(self):
+        """train_xg.py (the xG regressors' trainer) imports without error."""
+        from scripts.models.train_xg import XGConfig, evaluate_gate, train_xg
 
-        assert TrainConfig is not None
-        assert UnifiedTrainer is not None
+        assert XGConfig is not None
+        assert callable(train_xg) and callable(evaluate_gate)
 
     def test_predict_unified_imports(self):
-        """predict_unified.py imports without error."""
-        from scripts.prediction.predict_unified import PredictionConfig, UnifiedPredictor
+        """predict_unified.py is the fixture loader and the label function, no predictor."""
+        from scripts.prediction.predict_unified import identify_all_factors, load_upcoming_matches
 
-        assert PredictionConfig is not None
-        assert UnifiedPredictor is not None
+        assert callable(load_upcoming_matches)
+        assert callable(identify_all_factors)
 
     def test_betting_unified_imports(self):
         """betting_unified.py imports without error."""
@@ -65,29 +65,19 @@ class TestUnifiedImports:
         assert ValueBet is not None
         assert BetSlip is not None
 
-    def test_backtest_unified_imports(self):
-        """backtest_unified.py imports without error."""
-        from scripts.analysis.backtest_unified import BacktestConfig, BacktestEngine
+    def test_the_full_run_prices_the_slate_once(self):
+        """One engine run per full run. A "step 23" ran the whole engine first, on
+        the default bankroll, to print a count (every engine warning twice in the
+        log); it carried the engine's own accumulator generator with it."""
+        import scripts.betting.betting_unified as bu
+        from scripts.pipeline import run_full_pipeline as rfp
 
-        assert BacktestConfig is not None
-        assert BacktestEngine is not None
-
-    def test_optimize_unified_imports(self):
-        """optimize_unified.py imports without error."""
-        from scripts.models.optimize_unified import OptimizeConfig, UnifiedOptimizer
-
-        assert OptimizeConfig is not None
-        assert UnifiedOptimizer is not None
-
-    def test_backward_compat_wrappers(self):
-        """Backward-compatible wrapper functions exist and are callable."""
-        from scripts.models.train_unified import load_and_prepare_data
-        from scripts.prediction.predict_unified import run_predictions
-        from scripts.betting.betting_unified import generate_betting_slip
-
-        assert callable(load_and_prepare_data)
-        assert callable(run_predictions)
-        assert callable(generate_betting_slip)
+        assert not hasattr(bu, "generate_betting_slip")
+        assert not hasattr(bu, "AccumulatorBet")
+        assert not hasattr(bu.UnifiedBettingEngine, "generate_accumulators")
+        source = Path(rfp.__file__).read_text()
+        assert "step(23," not in source
+        assert source.count("engine.run()") + source.count("generate_unified_report(bankroll)") == 3
 
     def test_feature_build_imports(self):
         """features/build.py core classes import without error."""
@@ -351,17 +341,15 @@ class TestFeaturePipeline:
         overlap = forbidden & set(ml_cols)
         assert len(overlap) == 0, f"ML columns include forbidden cols: {overlap}"
 
-    def test_signing_integration_is_withheld_but_its_siblings_are_not(self, features_df):
-        """The INTEGRATION_CURVES output is excluded from training; the rest of
-        the transfer module is not.
+    def test_signing_integration_is_gone_and_squad_disruption_is_offered(self, features_df):
+        """`signing_integration` is no longer built; its sibling still trains.
 
-        Measured 2026-08-01: `signing_integration` takes 3 distinct values over
-        7,980 matches (93.3% identical) and ranks 62/68 in all three live Serie A
-        models at 0.0-0.1% importance. Its sibling `squad_disruption` ranks
-        10/68, 24/68 and 19/68 in those same models -- so a blanket exclusion of
-        the transfer features would throw away a genuinely useful one.
-
-        This pins the DISTINCTION, which a careless cleanup would collapse.
+        Measured 2026-08-01: `signing_integration` took 3 distinct values over
+        7,980 matches (93.3% identical) and ranked 62/68 in the live models. The
+        2026-12 rebuild removed the column and the curve behind it.
+        `squad_disruption` ranked 10/68, 24/68 and 19/68 in those same models,
+        so a blanket removal of the transfer features would throw a useful one
+        away. This pins the distinction.
         """
         from features.build import get_ml_feature_columns
 
@@ -369,9 +357,7 @@ class TestFeaturePipeline:
         present = set(features_df.columns)
 
         for side in ("home", "away"):
-            col = f"{side}_signing_integration"
-            if col in present:
-                assert col not in ml_cols, f"{col} must not be offered to training"
+            assert f"{side}_signing_integration" not in present
             sib = f"{side}_squad_disruption"
             if sib in present:
                 assert sib in ml_cols, (
@@ -386,58 +372,33 @@ class TestFeaturePipeline:
 class TestTrainingPipeline:
     """Tests for the unified training pipeline."""
 
-    def test_train_config_defaults(self):
-        """TrainConfig has sensible defaults."""
-        from scripts.models.train_unified import TrainConfig
+    def test_xg_config_defaults(self):
+        """XGConfig has sensible defaults."""
+        from scripts.models.train_xg import XGConfig
 
-        cfg = TrainConfig()
-        assert cfg.mode == "hybrid"
+        cfg = XGConfig()
         assert cfg.random_seed == 42
         assert cfg.n_cv_splits == 5
         assert cfg.top_k_features > 0
         assert 0.0 < cfg.corr_threshold <= 1.0
         assert 0.0 < cfg.nan_threshold <= 1.0
         assert cfg.final_train_ratio > 0.5
-        assert cfg.xg_iterations > 0
-        assert cfg.cls_iterations > 0
+        assert cfg.iterations > 0
 
-    def test_training_modes_available(self):
-        """All 7 training modes are recognized as valid identifiers."""
-        expected_modes = {
-            "hybrid", "classifier_only", "xg_only",
-            "fast", "with_odds", "deep", "optimized",
-        }
-        from scripts.models.train_unified import TrainConfig
+    def test_the_trainer_has_one_job(self):
+        """The seven-mode trainer is gone: six of its modes wrote a model file no
+        gate had scored (``fast`` wrote the served 1X2 model's own file)."""
+        import scripts.models.train_xg as trainer
 
-        # Each mode should be settable without error
-        for mode in expected_modes:
-            cfg = TrainConfig(mode=mode)
-            assert cfg.mode == mode
-
-    def test_train_config_fast_overrides(self):
-        """Fast mode has separate iteration/learning-rate settings."""
-        from scripts.models.train_unified import TrainConfig
-
-        cfg = TrainConfig(mode="fast")
-        assert cfg.fast_iterations > 0
-        assert cfg.fast_learning_rate > 0
-        assert cfg.fast_iterations < cfg.cls_iterations, (
-            "Fast mode should use fewer iterations than default classifier"
-        )
-
-    def test_trainer_initialization(self, tmp_path):
-        """UnifiedTrainer initializes and creates model directory."""
-        from scripts.models.train_unified import TrainConfig, UnifiedTrainer
-
-        cfg = TrainConfig(mode="fast", model_dir=str(tmp_path / "models"))
-        trainer = UnifiedTrainer(cfg)
-
-        assert trainer.cfg.mode == "fast"
-        assert trainer._model_dir.exists()
+        assert not (PROJECT_ROOT / "scripts" / "models" / "train_unified.py").exists()
+        for gone in ("UnifiedTrainer", "TrainConfig", "_train_fast", "_train_hybrid", "_train_with_odds"):
+            assert not hasattr(trainer, gone)
+        source = (PROJECT_ROOT / "scripts" / "models" / "train_xg.py").read_text()
+        assert '"--mode"' not in source, "the trainer takes no mode"
 
     def test_feature_discovery(self, features_df):
         """Feature discovery identifies usable numeric pre-match columns."""
-        from scripts.models.train_unified import discover_features
+        from scripts.models.train_xg import discover_features
 
         usable = discover_features(features_df)
         assert len(usable) > 20, f"Expected >20 usable features, got {len(usable)}"
@@ -450,7 +411,8 @@ class TestTrainingPipeline:
 
     def test_correlation_pruning(self, features_df):
         """Correlation pruning removes redundant features."""
-        from scripts.models.train_unified import discover_features, correlation_pruning
+        from ml.feature_selection import correlation_pruning
+        from scripts.models.train_xg import discover_features
 
         usable = discover_features(features_df)
         if len(usable) < 3:
@@ -465,7 +427,7 @@ class TestTrainingPipeline:
 
     def test_time_series_split(self, full_features_df):
         """Walk-forward time series split produces valid train/test indices."""
-        from scripts.models.train_unified import time_series_split
+        from scripts.models.train_xg import time_series_split
 
         df = full_features_df
         if "season" not in df.columns:
@@ -489,7 +451,7 @@ class TestTrainingPipeline:
 
     def test_poisson_win_prob(self):
         """Poisson win probability utility produces valid distributions."""
-        from scripts.models.train_unified import poisson_win_prob
+        from ml.poisson import poisson_win_prob
 
         probs = poisson_win_prob(1.5, 1.0)
 
@@ -518,99 +480,6 @@ class TestTrainingPipeline:
 class TestPredictionPipeline:
     """Tests for the unified prediction pipeline."""
 
-    def test_prediction_config_defaults(self):
-        """PredictionConfig has sensible defaults."""
-        from scripts.prediction.predict_unified import PredictionConfig
-
-        cfg = PredictionConfig()
-        assert cfg.mode == "ensemble"
-        assert cfg.bankroll > 0
-        assert 0.0 < cfg.kelly_fraction <= 1.0
-        assert cfg.output_format in ("text", "json")
-        assert cfg.strategy in ("default", "volume", "selective", "ml_heavy", "xg_dominant")
-
-    def test_all_prediction_modes(self):
-        """All 5 prediction modes can create a PredictionConfig without error."""
-        from scripts.prediction.predict_unified import PredictionConfig
-
-        modes = ["ensemble", "factor", "xg", "ml", "market"]
-        for mode in modes:
-            cfg = PredictionConfig(mode=mode)
-            assert cfg.mode == mode
-
-    def test_predictor_instantiation(self):
-        """UnifiedPredictor can be instantiated in each mode."""
-        from scripts.prediction.predict_unified import PredictionConfig, UnifiedPredictor
-
-        for mode in ["ensemble", "factor", "xg", "ml", "market"]:
-            cfg = PredictionConfig(mode=mode)
-            predictor = UnifiedPredictor(cfg)
-            assert predictor.config.mode == mode
-            assert predictor.initialized is False
-
-    def test_factor_predict_produces_valid_probabilities(self):
-        """Factor-based prediction produces valid probabilities summing to ~1.0."""
-        from scripts.prediction.predict_unified import factor_predict, BASE_RATES
-
-        match = {"home_team": "Inter", "away_team": "Milan"}
-        factors = {
-            "home_factors": ["home_favorite", "big_stadium"],
-            "away_factors": [],
-            "neutral_factors": ["derby"],
-            "n_home_factors": 2,
-            "n_away_factors": 0,
-            "home_lift": 0.15,
-            "away_lift": 0.0,
-            "weather": {},
-        }
-        form_data = {"matchups": {}}
-
-        result = factor_predict(match, factors, form_data)
-
-        # Probabilities must exist
-        assert "probabilities" in result
-        probs = result["probabilities"]
-        assert "home" in probs
-        assert "draw" in probs
-        assert "away" in probs
-
-        # Each probability between 0 and 1
-        for key, val in probs.items():
-            assert 0.0 <= val <= 1.0, f"Probability {key}={val} out of [0,1]"
-
-        # Sum close to 1
-        total = probs["home"] + probs["draw"] + probs["away"]
-        assert abs(total - 1.0) < 0.02, f"Probabilities sum to {total}"
-
-    def test_factor_predict_with_market_anchor(self):
-        """Factor prediction with market_probs anchor uses dampened lifts."""
-        from scripts.prediction.predict_unified import factor_predict
-
-        match = {"home_team": "Roma", "away_team": "Cagliari"}
-        factors = {
-            "home_factors": ["home_favorite"],
-            "away_factors": [],
-            "neutral_factors": [],
-            "n_home_factors": 1,
-            "n_away_factors": 0,
-            "home_lift": 0.12,
-            "away_lift": 0.0,
-            "weather": {},
-        }
-        form_data = {"matchups": {}}
-        market_probs = {"prob_H": 0.55, "prob_D": 0.25, "prob_A": 0.20}
-
-        result = factor_predict(match, factors, form_data, market_probs=market_probs)
-
-        probs = result["probabilities"]
-        total = probs["home"] + probs["draw"] + probs["away"]
-        assert abs(total - 1.0) < 0.02
-
-        # Market-anchored prediction should be close to market
-        assert abs(probs["home"] - 0.55) < 0.15, (
-            "Market-anchored prediction should be within 15pp of market"
-        )
-
     def test_prediction_output_format(self, sample_prediction):
         """Predictions have required keys: probabilities, confidence, factors."""
         required_keys = {"match", "probabilities", "confidence"}
@@ -619,29 +488,15 @@ class TestPredictionPipeline:
         probs = sample_prediction["probabilities"]
         assert {"home", "draw", "away"} == set(probs.keys())
 
-    def test_base_rates_valid(self):
-        """BASE_RATES represent a valid probability distribution."""
-        from scripts.prediction.predict_unified import BASE_RATES
-
-        assert "home_win" in BASE_RATES
-        assert "draw" in BASE_RATES
-        assert "away_win" in BASE_RATES
-
-        total = BASE_RATES["home_win"] + BASE_RATES["draw"] + BASE_RATES["away_win"]
-        assert abs(total - 1.0) < 0.01, f"BASE_RATES 1X2 sum to {total}"
-
     def test_ensemble_weights_valid(self):
-        """ENSEMBLE_WEIGHTS sum to 1.0 and contain expected methods."""
-        from scripts.prediction.predict_unified import ENSEMBLE_WEIGHTS
+        """The weights in use sum to one and are the model's alone."""
+        from scripts.prediction.ensemble_prediction_engine import ENSEMBLE_WEIGHTS
 
-        total = sum(ENSEMBLE_WEIGHTS.values())
-        assert abs(total - 1.0) < 0.01, f"ENSEMBLE_WEIGHTS sum to {total}"
-
-        expected_methods = {"factor", "xg", "ml"}
-        assert expected_methods.issubset(set(ENSEMBLE_WEIGHTS.keys()))
+        assert abs(sum(ENSEMBLE_WEIGHTS.values()) - 1.0) < 1e-9
+        assert ENSEMBLE_WEIGHTS["ml"] == 1.0
 
     def test_identify_all_factors(self):
-        """Factor identification produces a structured output dict."""
+        """The labels of a match come back by side, with no number attached."""
         from scripts.prediction.predict_unified import identify_all_factors
 
         match = {
@@ -656,32 +511,13 @@ class TestPredictionPipeline:
                 },
             },
         }
-        weather_data = {}
 
-        result = identify_all_factors(match, form_data, weather_data)
+        result = identify_all_factors(match, form_data, {})
 
-        assert "home_factors" in result
-        assert "away_factors" in result
-        assert "neutral_factors" in result
-        assert "home_lift" in result
-        assert "away_lift" in result
-        assert isinstance(result["home_factors"], list)
-        assert isinstance(result["home_lift"], (int, float))
-
-    def test_stacking_bonuses(self):
-        """STACKING_BONUSES are defined for factor counts 1-5."""
-        from scripts.prediction.predict_unified import STACKING_BONUSES
-
-        for n in [1, 2, 3, 4, 5]:
-            assert n in STACKING_BONUSES
-            assert STACKING_BONUSES[n] > 0
-
-        # Bonuses should increase monotonically
-        for n in [2, 3, 4, 5]:
-            assert STACKING_BONUSES[n] > STACKING_BONUSES[n - 1], (
-                f"Stacking bonus {n}={STACKING_BONUSES[n]} should be > "
-                f"{n-1}={STACKING_BONUSES[n-1]}"
-            )
+        assert result["home_factors"] == ["home_favorite", "big_stadium"]
+        assert result["away_factors"] == [] and result["neutral_factors"] == []
+        assert result["n_home_factors"] == 2 and result["n_away_factors"] == 0
+        assert "home_lift" not in result and "away_lift" not in result
 
 
 # ============================================================================
@@ -857,96 +693,18 @@ class TestBettingPipeline:
         assert engine2.cfg.bankroll == 500
         assert engine2.cfg.kelly_fraction == 0.10
 
-    def test_market_priority_ordering(self):
-        """Market priorities are correctly defined for portfolio optimization."""
-        from scripts.betting.betting_unified import MARKET_PRIORITY
-
-        assert MARKET_PRIORITY["1X2"] >= MARKET_PRIORITY["O/U"]
-        assert MARKET_PRIORITY["O/U"] >= MARKET_PRIORITY["AH"]
-        assert len(MARKET_PRIORITY) >= 4
-
-    def test_confidence_rank_mapping(self):
-        """Confidence rank mapping covers all expected tiers."""
-        from scripts.betting.betting_unified import CONFIDENCE_RANK
-
-        assert CONFIDENCE_RANK["VERY_HIGH"] == 5
-        assert CONFIDENCE_RANK["HIGH"] == 4
-        assert CONFIDENCE_RANK["MEDIUM"] == 2
-        assert CONFIDENCE_RANK["LOW"] == 1
-
-    def test_stake_allocation_reasonable(self):
-        """Stake allocation percentages are within safe bounds."""
-        from scripts.betting.betting_unified import STAKE_ALLOCATION
-
-        for tier, pct in STAKE_ALLOCATION.items():
-            assert 0.0 < pct <= 0.05, (
-                f"Stake allocation for {tier}={pct} exceeds 5% cap"
-            )
-
 
 # ============================================================================
-# 6. BACKTEST PIPELINE TESTS
+# 6. SCORING RULES
 # ============================================================================
 
 @pytest.mark.integration
-class TestBacktestPipeline:
-    """Tests for the unified backtesting framework."""
-
-    def test_backtest_config_defaults(self):
-        """BacktestConfig has sensible defaults."""
-        from scripts.analysis.backtest_unified import BacktestConfig
-
-        cfg = BacktestConfig()
-        assert cfg.mode == "accuracy"
-        assert cfg.bankroll > 0
-        assert 0.0 < cfg.kelly_fraction <= 1.0
-        assert cfg.min_edge > 0
-        assert cfg.min_train_seasons >= 3
-        assert len(cfg.seasons) >= 1
-        assert len(cfg.metrics) >= 3
-
-    def test_backtest_all_modes_valid(self):
-        """All backtest modes can be specified in config."""
-        from scripts.analysis.backtest_unified import BacktestConfig
-
-        modes = ["accuracy", "betting", "value", "ml-walkforward", "all"]
-        for mode in modes:
-            cfg = BacktestConfig(mode=mode)
-            assert cfg.mode == mode
-
-    def test_backtest_engine_instantiation(self):
-        """BacktestEngine can be instantiated with default config."""
-        from scripts.analysis.backtest_unified import BacktestConfig, BacktestEngine
-
-        cfg = BacktestConfig()
-        engine = BacktestEngine(cfg)
-        assert engine.df is None
-        assert engine.results == {}
-
-    def test_backtest_loads_data(self):
-        """Backtest engine loads features.parquet correctly."""
-        from scripts.analysis.backtest_unified import BacktestConfig, BacktestEngine
-
-        cfg = BacktestConfig()
-        engine = BacktestEngine(cfg)
-        loaded = engine.load_data()
-
-        if not loaded:
-            pytest.skip("features.parquet not available for backtest data load test")
-
-        assert engine.df is not None
-        assert len(engine.df) > 0
-        assert "result" in engine.df.columns
-        assert "match_date" in engine.df.columns
-        assert "season" in engine.df.columns
-
-        # Result column should only contain valid values
-        valid = {"H", "D", "A"}
-        assert set(engine.df["result"].unique()).issubset(valid)
+class TestScoringRules:
+    """The scoring rules every gate reads (ml/evaluation.py) and the Poisson 1X2."""
 
     def test_ranked_probability_score(self):
         """Ranked probability score is computed correctly for known inputs."""
-        from scripts.analysis.backtest_unified import ranked_probability_score
+        from ml.evaluation import ranked_probability_score
 
         # Perfect prediction: H predicted as [1, 0, 0], actual = H (0)
         y_true = np.array([0])
@@ -966,7 +724,7 @@ class TestBacktestPipeline:
 
     def test_multiclass_brier_score(self):
         """Multiclass Brier score is computed correctly."""
-        from scripts.analysis.backtest_unified import _multiclass_brier
+        from ml.evaluation import _multiclass_brier
 
         # Perfect predictions
         y_true = np.array([0, 1, 2])
@@ -987,62 +745,8 @@ class TestBacktestPipeline:
         brier_bad = _multiclass_brier(y_true, y_proba_bad)
         assert brier_bad > brier, "Bad predictions should have higher Brier score"
 
-    def test_predict_factor_based(self):
-        """Factor-based backtest prediction produces valid probabilities."""
-        from scripts.analysis.backtest_unified import predict_factor_based
-
-        row = pd.Series({
-            "elo_diff": 100.0,
-            "home_attack_strength": 1.3,
-            "home_defense_strength": 0.8,
-            "away_attack_strength": 1.0,
-            "away_defense_strength": 1.1,
-            "h2h_home_win_rate": 0.55,
-        })
-
-        result = predict_factor_based(row)
-        assert "prob_H" in result
-        assert "prob_D" in result
-        assert "prob_A" in result
-
-        total = result["prob_H"] + result["prob_D"] + result["prob_A"]
-        assert abs(total - 1.0) < 0.01, f"Factor probs sum to {total}"
-
-        for key in ["prob_H", "prob_D", "prob_A"]:
-            assert 0 <= result[key] <= 1
-
-    def test_predict_xg_poisson(self):
-        """xG Poisson backtest prediction works with valid features."""
-        from scripts.analysis.backtest_unified import predict_xg_poisson
-
-        row = pd.Series({
-            "home_xg_attack_strength": 1.5,
-            "home_xg_defense_strength": 0.8,
-            "away_xg_attack_strength": 1.0,
-            "away_xg_defense_strength": 1.2,
-        })
-
-        result = predict_xg_poisson(row)
-        if result is not None:
-            total = result["prob_H"] + result["prob_D"] + result["prob_A"]
-            assert abs(total - 1.0) < 0.01
-
-    def test_predict_xg_poisson_missing_data(self):
-        """xG Poisson returns None when features are missing."""
-        from scripts.analysis.backtest_unified import predict_xg_poisson
-
-        row = pd.Series({
-            "home_xg_attack_strength": np.nan,
-            "home_xg_defense_strength": 0.8,
-            "away_xg_attack_strength": 1.0,
-            "away_xg_defense_strength": 1.2,
-        })
-
-        result = predict_xg_poisson(row)
-        assert result is None
-
     def test_poisson_1x2_from_xg(self):
-        """Poisson 1X2 conversion in optimize_unified produces valid arrays."""
+        """The Poisson 1X2 conversion produces valid arrays."""
         from ml.poisson import poisson_1x2
 
         probs = poisson_1x2(1.5, 1.0, min_xg=0.3)
@@ -1127,25 +831,6 @@ class TestEndToEnd:
             f"Away win rate {counts.get('A', 0):.1%} outside [15%, 45%]"
         )
 
-    def test_feature_to_prediction_pipeline(self, features_df):
-        """Features can be passed through prediction logic without errors."""
-        from scripts.analysis.backtest_unified import predict_factor_based
-
-        # Run factor predictions on each row
-        results = []
-        for _, row in features_df.head(20).iterrows():
-            pred = predict_factor_based(row)
-            results.append(pred)
-
-        assert len(results) == 20
-
-        # All should produce valid probabilities
-        for pred in results:
-            total = pred["prob_H"] + pred["prob_D"] + pred["prob_A"]
-            assert abs(total - 1.0) < 0.02
-            for key in ["prob_H", "prob_D", "prob_A"]:
-                assert 0 <= pred[key] <= 1
-
     def test_prediction_to_betting_pipeline(self):
         """Predictions can flow into betting value calculations."""
         from scripts.betting.betting_unified import (
@@ -1184,10 +869,7 @@ class TestEndToEnd:
 
     def test_full_metrics_pipeline(self):
         """Full metrics calculation pipeline works on synthetic data."""
-        from scripts.analysis.backtest_unified import (
-            ranked_probability_score,
-            _multiclass_brier,
-        )
+        from ml.evaluation import _multiclass_brier, ranked_probability_score
 
         np.random.seed(42)
         n = 100
@@ -1225,45 +907,12 @@ class TestEndToEnd:
 
 
 # ============================================================================
-# 8. OPTIMIZE PIPELINE TESTS
+# 8. POISSON BATCH TESTS
 # ============================================================================
 
 @pytest.mark.integration
-class TestOptimizePipeline:
-    """Tests for the unified optimization framework."""
-
-    def test_optimize_config_defaults(self):
-        """OptimizeConfig has sensible defaults."""
-        from scripts.models.optimize_unified import OptimizeConfig
-
-        cfg = OptimizeConfig()
-        assert cfg.target == "ensemble-weights"
-        assert cfg.n_trials > 0
-        assert cfg.metric in ("log_loss", "accuracy", "rps", "brier")
-        assert cfg.grid_step > 0
-        assert cfg.min_train_seasons >= 3
-        assert len(cfg.test_seasons) >= 1
-
-    def test_optimize_all_targets_valid(self):
-        """All optimization targets are recognizable."""
-        from scripts.models.optimize_unified import OptimizeConfig
-
-        targets = [
-            "ensemble-weights", "model-hyperparams", "betting-params",
-            "features", "all-markets", "all",
-        ]
-        for target in targets:
-            cfg = OptimizeConfig(target=target)
-            assert cfg.target == target
-
-    def test_optimizer_instantiation(self):
-        """UnifiedOptimizer can be instantiated."""
-        from scripts.models.optimize_unified import OptimizeConfig, UnifiedOptimizer
-
-        cfg = OptimizeConfig(target="ensemble-weights")
-        optimizer = UnifiedOptimizer(cfg)
-        assert optimizer.df is None
-        assert optimizer.results == {}
+class TestPoissonBatch:
+    """The vectorised Poisson 1X2 agrees with the scalar one."""
 
     def test_poisson_batch_conversion(self):
         """Batch Poisson conversion produces consistent results."""
@@ -1293,58 +942,6 @@ class TestOptimizePipeline:
 @pytest.mark.integration
 class TestCrossModuleConsistency:
     """Tests ensuring consistency between related modules."""
-
-    def test_label_map_consistency(self):
-        """LABEL_MAP is consistent between train and backtest modules."""
-        from scripts.analysis.backtest_unified import LABEL_MAP as BT_MAP
-        from ml.config import LABEL_MAP as ML_MAP
-
-        assert BT_MAP == ML_MAP, (
-            f"LABEL_MAP mismatch: backtest={BT_MAP}, ml.config={ML_MAP}"
-        )
-
-    def test_base_rates_sum_to_one(self):
-        """Base rates in prediction and backtest modules are valid distributions."""
-        from scripts.prediction.predict_unified import BASE_RATES as PRED_RATES
-        from scripts.analysis.backtest_unified import BASE_RATES as BT_RATES
-
-        pred_total = PRED_RATES["home_win"] + PRED_RATES["draw"] + PRED_RATES["away_win"]
-        assert abs(pred_total - 1.0) < 0.01, (
-            f"predict_unified BASE_RATES sum to {pred_total}"
-        )
-
-        bt_total = BT_RATES["H"] + BT_RATES["D"] + BT_RATES["A"]
-        assert abs(bt_total - 1.0) < 0.01, (
-            f"backtest_unified BASE_RATES sum to {bt_total}"
-        )
-
-    def test_ensemble_weights_consistency(self):
-        """ENSEMBLE_WEIGHTS and ENSEMBLE_WEIGHTS_WITH_DEEP have matching keys."""
-        from scripts.prediction.predict_unified import (
-            ENSEMBLE_WEIGHTS,
-            ENSEMBLE_WEIGHTS_WITH_DEEP,
-        )
-
-        # WITH_DEEP should be a superset of ENSEMBLE_WEIGHTS keys
-        base_keys = set(ENSEMBLE_WEIGHTS.keys())
-        deep_keys = set(ENSEMBLE_WEIGHTS_WITH_DEEP.keys())
-        assert base_keys.issubset(deep_keys), (
-            f"Keys in ENSEMBLE_WEIGHTS but not WITH_DEEP: {base_keys - deep_keys}"
-        )
-
-        # Both should sum to ~1.0
-        assert abs(sum(ENSEMBLE_WEIGHTS.values()) - 1.0) < 0.01
-        assert abs(sum(ENSEMBLE_WEIGHTS_WITH_DEEP.values()) - 1.0) < 0.01
-
-    def test_fallback_weights_all_valid(self):
-        """All fallback weight sets sum to 1.0."""
-        from scripts.prediction.predict_unified import FALLBACK_WEIGHTS
-
-        for name, weights in FALLBACK_WEIGHTS.items():
-            total = sum(weights.values())
-            assert abs(total - 1.0) < 0.01, (
-                f"Fallback weights '{name}' sum to {total}"
-            )
 
     def test_kelly_fraction_consistent(self):
         """Kelly fraction defaults match between prediction and betting configs."""
@@ -1378,7 +975,7 @@ class TestMathematicalCorrectness:
 
     def test_poisson_convergence(self):
         """Poisson probabilities converge as max_goals increases."""
-        from scripts.models.train_unified import poisson_win_prob
+        from ml.poisson import poisson_win_prob
 
         probs_5 = poisson_win_prob(1.5, 1.0, max_goals=5)
         probs_10 = poisson_win_prob(1.5, 1.0, max_goals=10)
@@ -1449,7 +1046,7 @@ class TestMathematicalCorrectness:
 
     def test_rps_is_ordinal_aware(self):
         """RPS penalizes distance more than pure Brier score for ordinal data."""
-        from scripts.analysis.backtest_unified import ranked_probability_score, _multiclass_brier
+        from ml.evaluation import _multiclass_brier, ranked_probability_score
 
         y_true = np.array([0])  # actual = Home (0)
 

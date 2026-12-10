@@ -17,6 +17,16 @@ import pytest
 NOW = datetime(2026, 9, 13, 16, 15, tzinfo=UTC)
 
 
+
+@pytest.fixture(autouse=True)
+def _ladder_pinned_at_the_go_live_these_records_were_written_for(monkeypatch):
+    """The bets below are dated September 2026, after the Serie A go-live of
+    2026-08-27. The go-live moved to 2026-12-05 when every model was retrained
+    on the rebuilt record; the ladder arithmetic these tests pin did not."""
+    import scripts.betting.market_promotion as _mp
+    monkeypatch.setattr(_mp, "INCUMBENT_LIVE_FROM", "2026-08-27T00:00:00+00:00")
+
+
 def _match(minutes_to_kickoff: int, key: str = "Inter vs Milan", date: str = "2026-09-13"):
     return {"match": key, "kickoff_utc": NOW + timedelta(minutes=minutes_to_kickoff), "date": date,
             "home_team": "Inter", "away_team": "Milan", "league": "serie_a"}
@@ -32,7 +42,7 @@ def test_prediction_update_fires_at_t30_and_only_once():
     fired, processed = _due([_match(30)])
     assert "Inter vs Milan" in fired["prediction_update"]
     assert "Inter vs Milan" in fired["lineup_fetch"]          # 5..58 window, retried each cycle
-    assert "odds_T5m" not in fired and "player_props_T60" not in fired
+    assert "odds_T5m" not in fired
     marker = processed["Inter vs Milan"]["stages"]["prediction_update"]
     assert marker["minutes_until_kickoff"] == 30 and marker["triggered_at"] == NOW.isoformat()
     # the mutation the markers exist to survive: the same tick evaluated again
@@ -129,11 +139,10 @@ def _pace(monkeypatch, day: int, used_frac: float, *, year=2026, month=9):
 
 def test_pacing_drops_the_lowest_priority_first_when_ahead_of_schedule(monkeypatch):
     """PRIORITY_TOLERANCE is a floor on slack: extras survive 2% over schedule,
-    props must be exactly on pace, backfill needs 20% UNDER. The bottom drops first."""
+    backfill needs 20% UNDER. The bottom drops first."""
     of = _pace(monkeypatch, day=15, used_frac=0.51)
     # day 15 of 30 = 50% of the month, 51% spent: slack -1%
     assert of.check_budget_pacing(priority=of.PRIORITY_EXTRAS)[0] is True       # tol +2%
-    assert of.check_budget_pacing(priority=of.PRIORITY_PROPS)[0] is False       # tol 0
     assert of.check_budget_pacing(priority=of.PRIORITY_BACKFILL)[0] is False    # needs slack >= +20%
     assert of.check_budget_pacing(priority=of.PRIORITY_BACKFILL, critical=True)[0] is True
     of = _pace(monkeypatch, day=15, used_frac=0.60)

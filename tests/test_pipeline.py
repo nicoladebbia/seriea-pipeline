@@ -1,258 +1,171 @@
-#!/usr/bin/env python3
-"""Basic Tests for Serie A Prediction Pipeline
+"""The pipeline end to end, at smoke-test depth: its modules import, every
+dashboard page answers, and a prediction run gives one well-formed line per
+fixture.
 
-Validates key components and ensures no regressions.
-
-Run with: python tests/test_pipeline.py
-Or: python -m pytest tests/test_pipeline.py -v
+Until 2026-12-05 this file and six like it recorded a failed check in a list
+and printed it; nothing asserted, so pytest reported 62 passes over 22 failed
+checks (three routes deleted long ago, a scheduler path that never existed, a
+results file no trainer writes). A check here fails the test.
 """
 
-import sys
+import importlib
 from pathlib import Path
-
-# Add project root to path
-PROJECT_ROOT = Path(__file__).parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-
 import json
-import os
 from datetime import datetime
 
+import pytest
 
-class Results:
-    """Track test results."""
-    def __init__(self):
-        self.passed = 0
-        self.failed = 0
-        self.errors = []
+from config.settings import DATA_DIR
 
-    def add_pass(self, test_name: str):
-        self.passed += 1
-        print(f"  [PASS] {test_name}")
+PIPELINE_MODULES = [
+    "config.settings",
+    "scripts.data.odds_fetcher",
+    "scripts.models.over_under_model",
+    "scripts.prediction.weather_integration",
+    "scripts.prediction.current_form_calculator",
+    "scripts.pipeline.scheduler",
+    "web.app",
+]
 
-    def add_fail(self, test_name: str, error: str):
-        self.failed += 1
-        self.errors.append((test_name, error))
-        print(f"  [FAIL] {test_name}: {error}")
-
-    def summary(self):
-        total = self.passed + self.failed
-        print(f"\n{'=' * 60}")
-        print(f"RESULTS: {self.passed}/{total} tests passed")
-        if self.errors:
-            print(f"\nFailed tests:")
-            for name, error in self.errors:
-                print(f"  - {name}: {error}")
-        return self.failed == 0
-
-
-results = Results()
+# Every page the app renders: the four sections, the League tabs and System. The match
+# page, the club page and the player page take an argument and are tested in their own files;
+# every pre-redesign URL is a redirect (tests/test_redirects.py).
+DASHBOARD_PAGES = [
+    "/",
+    "/money",
+    "/league",
+    "/league/results",
+    "/league/window",
+    "/fanta",
+    "/system",
+]
 
 
-def test_imports():
-    """Test that all main modules can be imported."""
-    print("\n=== Testing Imports ===")
-
-    modules = [
-        ("config.settings", "Configuration"),
-        ("scripts.data.odds_fetcher", "Odds Fetcher"),
-        ("scripts.prediction.sentiment_analyzer", "Sentiment Analyzer"),
-        ("scripts.analysis.player_analyzer", "Player Analyzer"),
-        ("scripts.models.over_under_model", "Over/Under Model"),
-        ("scripts.models.handicap_model", "Handicap Model"),
-        ("scripts.models.cards_model", "Cards Model"),
-        ("scripts.models.btts_corners_model", "BTTS/Corners Model"),
-        ("scripts.betting.italian_market_standards", "Italian Market Standards"),
-        ("scripts.prediction.weather_integration", "Weather Integration"),
-        ("scripts.prediction.referee_integration", "Referee Integration"),
-        ("scripts.prediction.ai_reasoning", "AI Reasoning"),
-        ("web.app", "Web App"),
-    ]
-
-    for module_name, display_name in modules:
-        try:
-            __import__(module_name)
-            results.add_pass(f"Import {display_name}")
-        except Exception as e:
-            results.add_fail(f"Import {display_name}", str(e)[:80])
+@pytest.mark.parametrize("module", PIPELINE_MODULES)
+def test_a_module_the_pipeline_runs_imports(module):
+    """A renamed helper took the Telegram bot down for eight days on an
+    ImportError nobody saw (CLAUDE.md, 2026-05-01)."""
+    importlib.import_module(module)
 
 
-def test_api_keys_not_hardcoded():
-    """Test that API keys are not hardcoded in source files."""
-    print("\n=== Testing API Key Security ===")
+@pytest.fixture(scope="module")
+def client():
+    from web.app import app
 
-    # Check for hardcoded API keys in Python files
-    scripts_dir = PROJECT_ROOT / "scripts"
-    hardcoded_keys = []
-
-    for py_file in scripts_dir.glob("*.py"):
-        content = py_file.read_text()
-        # Check for patterns that look like hardcoded keys
-        if "sk-proj-" in content and '""' not in content.split("sk-proj-")[0][-20:]:
-            hardcoded_keys.append((py_file.name, "OpenAI key"))
-        if "pplx-" in content and len(content.split("pplx-")[1].split('"')[0]) > 20:
-            # Check if it's in a string (hardcoded) vs just documentation
-            if '= "pplx-' in content:
-                pass  # Skip - might be in os.environ fallback
-
-    # Verify .env exists
-    env_file = PROJECT_ROOT / ".env"
-    if env_file.exists():
-        results.add_pass("Environment file exists")
-    else:
-        results.add_fail("Environment file", ".env not found")
-
-    # Verify .env.example exists
-    env_example = PROJECT_ROOT / ".env.example"
-    if env_example.exists():
-        results.add_pass("Environment example file exists")
-    else:
-        results.add_fail("Environment example", ".env.example not found")
+    return app.test_client()
 
 
-def test_italian_market_standards():
-    """Test Italian market line conversions."""
-    print("\n=== Testing Italian Market Standards ===")
-
-    from scripts.betting.italian_market_standards import normalize_line_to_italian
-
-    # Test over/under conversions
-    ou_tests = [
-        (2.5, "totals", 2.5),   # Standard line unchanged
-        (2.75, "totals", 3.5),  # Asian line rounded up
-        (3.0, "totals", 3.5),   # Round up for conservative
-        (2.25, "totals", 2.5),  # Round to nearest standard
-    ]
-
-    for original, market, expected in ou_tests:
-        result = normalize_line_to_italian(original, market)
-        if result == expected:
-            results.add_pass(f"O/U {original} -> {result}")
-        else:
-            results.add_fail(f"O/U {original}", f"Expected {expected}, got {result}")
-
-    # Test handicap conversions (should round toward zero)
-    hc_tests = [
-        (-1.5, "handicap", -1),   # Round toward zero
-        (-2.5, "handicap", -2),
-        (1.5, "handicap", 1),     # Round toward zero
-        (-1.0, "handicap", -1),   # Integer unchanged
-    ]
-
-    for original, market, expected in hc_tests:
-        result = normalize_line_to_italian(original, market)
-        if result == expected:
-            results.add_pass(f"HC {original} -> {result}")
-        else:
-            results.add_fail(f"HC {original}", f"Expected {expected}, got {result}")
+@pytest.mark.parametrize("page", DASHBOARD_PAGES)
+def test_a_dashboard_page_answers(client, page):
+    response = client.get(page)
+    assert response.status_code == 200, f"{page} answered {response.status_code}"
+    assert b"</html>" in response.data, f"{page} did not render a whole page"
 
 
-def test_prediction_engine():
-    """Test the prediction engine produces valid output."""
-    print("\n=== Testing Prediction Engine ===")
+def test_the_page_list_is_every_page_the_app_serves():
+    """A new page gets its line above; a deleted one loses it. A redirect is not a page."""
+    from web.app import app
+    from web.redirects import REDIRECTS
 
-    try:
-        from scripts.prediction.predict_unified import run_predictions
-
-        result = run_predictions()
-
-        if result:
-            results.add_pass("Prediction engine runs")
-        else:
-            results.add_fail("Prediction engine", "Returned empty result")
-
-        predictions = result.get("predictions", [])
-        if predictions:
-            results.add_pass(f"Generated {len(predictions)} predictions")
-
-            # Validate prediction structure
-            p = predictions[0]
-            required_fields = ["match", "predicted_outcome", "probabilities"]
-            for field in required_fields:
-                if field in p:
-                    results.add_pass(f"Prediction has '{field}' field")
-                else:
-                    results.add_fail("Prediction structure", f"Missing '{field}'")
-        else:
-            results.add_fail("Predictions", "No predictions generated")
-
-    except Exception as e:
-        results.add_fail("Prediction engine", str(e)[:80])
+    served = {
+        rule.rule
+        for rule in app.url_map.iter_rules()
+        if "GET" in rule.methods
+        and not rule.arguments
+        and not rule.rule.startswith(("/api/", "/static", "/favicon.ico"))  # the icon is a file, not a page
+        and rule.rule not in REDIRECTS
+    }
+    assert served == set(DASHBOARD_PAGES)
 
 
-def test_web_routes():
-    """Test web app routes respond correctly."""
-    print("\n=== Testing Web Routes ===")
+def test_a_prediction_run_gives_one_well_formed_line_per_fixture(engine_artifacts_in_tmp, monkeypatch):
+    """The real engine over the fixtures on disk; only its writes and its
+    forecast request are moved."""
+    from scripts.prediction import ensemble_prediction_engine, predict_unified, weather_integration
 
-    try:
-        from web.app import app
+    if not (DATA_DIR / "features" / "features_serie_a.parquet").exists():
+        pytest.skip("no feature frame on disk")
+    fixtures = predict_unified.load_upcoming_matches()
+    if not fixtures:
+        pytest.skip("no fixture is waiting to be predicted")
+    monkeypatch.setattr(weather_integration, "get_weather_forecast", lambda *args, **kwargs: None)
 
-        with app.test_client() as client:
-            routes = [
-                ("/", 200, "Home page"),
-                ("/upcoming", 200, "Upcoming page"),
-                ("/betting", 200, "Betting page"),
-                ("/three-tier", 200, "Three-tier page"),
-                ("/analytics", 200, "Analytics page"),
-                ("/api/tiers/all", 200, "Tiers API"),
-            ]
+    written = ensemble_prediction_engine.run_ensemble_predictions()
+    predictions = written.get("predictions") or []
 
-            for route, expected_code, name in routes:
-                response = client.get(route)
-                if response.status_code == expected_code:
-                    results.add_pass(f"Route {name}: {route}")
-                else:
-                    results.add_fail(f"Route {name}",
-                                   f"Expected {expected_code}, got {response.status_code}")
+    assert predictions, f"{len(fixtures)} fixtures on disk and no prediction came back"
+    sources = written["one_x_two_sources"]
+    assert set(sources) <= {"model", "stand_in"} and sum(sources.values()) == len(predictions), sources
+    for prediction in predictions:
+        match = prediction.get("match")
+        assert match and " vs " in match
+        assert prediction.get("predicted_outcome"), match
+        # the 1X2 on the row is the model's (or its named stand-in), never a blend with the price
+        assert set(prediction["weights_applied"]) <= {"ml", "xg", "player_xg"}, (match, prediction["weights_applied"])
+        assert prediction["one_x_two_source"] in ("model", "stand_in"), match
+        assert prediction["confidence_level"] == ensemble_prediction_engine.confidence_level(prediction["confidence"])
+        probabilities = prediction["probabilities"]
+        values = [probabilities[side] for side in ("home", "draw", "away")]
+        assert all(0.0 <= value <= 1.0 for value in values), (match, probabilities)
+        assert sum(values) == pytest.approx(1.0, abs=0.01), (match, probabilities)
+    assert len({prediction["match"] for prediction in predictions}) == len(predictions), "a fixture was predicted twice"
 
-    except Exception as e:
-        results.add_fail("Web routes", str(e)[:80])
-
-
-def test_data_files():
-    """Test that required data files exist and are valid JSON."""
-    print("\n=== Testing Data Files ===")
-
-    data_dir = PROJECT_ROOT / "data"
-    upcoming_dir = data_dir / "upcoming"
-    betting_dir = data_dir / "betting"
-
-    required_files = [
-        ("registry.json", data_dir),
-        ("predictions.json", upcoming_dir),
-    ]
-
-    for filename, directory in required_files:
-        filepath = directory / filename
-        if filepath.exists():
-            try:
-                with open(filepath) as f:
-                    data = json.load(f)
-                results.add_pass(f"Data file: {filename}")
-            except json.JSONDecodeError:
-                results.add_fail(f"Data file: {filename}", "Invalid JSON")
-        else:
-            # Not a hard failure - files may not exist yet
-            results.add_pass(f"Data file: {filename} (optional, not present)")
+    # ... and the run handed the file it wrote to the prediction archive: every
+    # fixture still to be played has the forecast of THIS run on file. (Three
+    # runs archived before they wrote and the T-30 run not at all, so the
+    # forecast on the confirmed line-ups was never the one kept.)
+    made = datetime.fromisoformat(written["generated_at"])
+    to_play = [p for p in predictions if p.get("commence_time")
+               and datetime.fromisoformat(p["commence_time"].replace("Z", "+00:00")) > made]
+    if to_play:
+        archive = json.loads((engine_artifacts_in_tmp / "upcoming" / "predictions_archive.json").read_text())
+        for prediction in to_play:
+            row = archive[f"{prediction['match']}_{str(prediction['date'])[:10]}"]
+            assert row["made_at"] == written["generated_at"], prediction["match"]
+            assert row["probabilities"] == pytest.approx(prediction["probabilities"]), prediction["match"]
 
 
-def main():
-    """Run all tests."""
-    print("=" * 60)
-    print("SERIE A PREDICTION PIPELINE - TEST SUITE")
-    print(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print("=" * 60)
+def test_the_runners_own_step_list_is_the_steps_the_full_run_has():
+    """The header listed thirty steps of a "32-Step Intelligence Pipeline":
+    eight of them deleted months before (match stats, the handicap, cards and
+    corners models, the AI narrative, Italian market standards, the dashboard
+    file), under a count no run ever had."""
+    import ast
+    import re
 
-    test_imports()
-    test_api_keys_not_hardcoded()
-    test_italian_market_standards()
-    test_prediction_engine()
-    test_web_routes()
-    test_data_files()
+    from scripts.pipeline import run_full_pipeline
 
-    success = results.summary()
-    return 0 if success else 1
+    listed = re.findall(r"^ ?(\d+(?:\.\d+)?)  +\S", run_full_pipeline.__doc__, re.M)
+    tree = ast.parse(Path(run_full_pipeline.__file__).read_text())
+    full_run = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "run_pipeline")
+    called = {
+        str(call.args[0].value)
+        for call in ast.walk(full_run)
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "step"
+        and call.args and isinstance(call.args[0], ast.Constant)
+    }
+    assert len(called) > 15, called
+    assert set(listed) == called, (sorted(set(listed) - called), sorted(called - set(listed)))
+    assert "32" not in run_full_pipeline.__doc__.split("\n")[0]
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def test_no_narrative_is_written_about_a_bet():
+    """Step 26 asked GPT-4o-mini to explain "WHY this bet has value" with
+    "Italian context: derby importance, fan pressure, referee tendencies" from
+    a prompt that held the model's three probabilities and two xG numbers; with
+    no key it wrote a typed text into the slip instead ("this difference
+    represents genuine value", "Confidence Level: HIGH") that no page read. The
+    cache the betting page read was empty: nothing had been shown since the
+    rebuild. A reason nobody measured is not printed beside a stake."""
+    import importlib.util
+    import inspect
+
+    import web.app
+    from scripts.pipeline import run_full_pipeline
+
+    assert importlib.util.find_spec("scripts.prediction.ai_reasoning") is None
+    assert "ai_reasoning" not in inspect.getsource(run_full_pipeline)
+    assert "ai_reasoning" not in inspect.getsource(web.app)
+    for template in (Path(web.app.__file__).parent / "templates").glob("*.html"):
+        page = template.read_text()
+        assert "ai_reasoning" not in page and "AI Detailed Analysis" not in page, template.name

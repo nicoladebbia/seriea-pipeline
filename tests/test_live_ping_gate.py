@@ -102,13 +102,14 @@ def test_state_trouble_does_not_silence_serie_a(monkeypatch):
 
 
 def test_all_modes_are_offered_by_the_web_config():
-    """The /live dropdown and the endpoint validate against GOAL_PING_MODES —
-    a mode missing from the constant is unreachable from the UI."""
+    """The live-loop controls on /system and the endpoint validate against
+    GOAL_PING_MODES — a mode missing from the constant is unreachable from the UI."""
     assert set(LM.GOAL_PING_MODES) == {"all", "serie_a", "bets"}
     from pathlib import Path
-    html = Path("web/templates/live.html").read_text(encoding="utf-8")
+    html = Path("web/templates/system.html").read_text(encoding="utf-8")
+    options = html[html.index("goal_pings: [["):].split("]],", 1)[0]
     for mode in LM.GOAL_PING_MODES:
-        assert f'value="{mode}"' in html, f"/live cannot select goal-ping mode {mode}"
+        assert f"['{mode}'," in options, f"/system cannot select goal-ping mode {mode}"
 
 
 def test_the_full_time_card_is_gated_and_latches_the_flag():
@@ -227,6 +228,9 @@ def _drive_poll(monkeypatch, *, match_key, match_data, has_bets, mode="serie_a")
     monkeypatch.setattr(LM, "save_matchday", lambda d: saved.append(d))
     monkeypatch.setattr(LM, "fetch_live_scores_all_leagues", lambda *a, **k: [])
     monkeypatch.setattr(LM, "fetch_live_odds_all_leagues", lambda *a, **k: [])
+    # The lean Odds API profile reads its scores from ESPN instead: stub that
+    # edge too, so the harness reaches no network on either profile.
+    monkeypatch.setattr(LM, "espn_scores_all_leagues", lambda now: ([], True))
     monkeypatch.setattr(LM, "_fetch_footballdata_scores", lambda *a, **k: {})
     monkeypatch.setattr(LM, "_leagues_with_active_matches", lambda *a, **k: set())
     monkeypatch.setattr(LM, "_load_active_bets", lambda: [])

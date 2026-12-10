@@ -18,7 +18,7 @@ Usage:
 from __future__ import annotations
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -35,17 +35,14 @@ _BASE = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = _BASE / "data"
 UPCOMING_DIR = DATA_DIR / "upcoming"
 
-# Maximum age in hours before data is considered stale
+# Maximum age in hours before data is considered stale. The per-league files
+# (predictions*, odds_full*) are added for the ACTIVE leagues by
+# `_freshness_limits()`; an inactive league's leftovers are not checked at all.
+PER_LEAGUE_FRESHNESS = {"predictions": 24, "odds_full": 12}
 FRESHNESS_LIMITS = {
-    "predictions.json": 24,
-    "predictions_premier_league.json": 24,
-    "odds_full.json": 12,
-    "odds_full_premier_league.json": 12,
     "odds_movement.json": 12,
     "current_form.json": 48,
     "standings.json": 48,
-    "market_intelligence.json": 24,
-    "sentiment_analysis.json": 48,
     "lineup_predictions.json": 48,
     "weather.json": 48,
     "bookmaker_analysis.json": 24,
@@ -107,6 +104,24 @@ def _extract_match_keys(data: Any) -> set[str]:
     return keys
 
 
+def _league_files(stem: str) -> list[str]:
+    """`<stem>.json` for Serie A plus a `_<league>` sibling per other ACTIVE league."""
+    from config.leagues import active_league_files
+
+    return active_league_files(stem)
+
+
+def _freshness_limits() -> dict[str, int]:
+    """FRESHNESS_LIMITS plus the per-league files of the ACTIVE leagues."""
+    limits = {
+        fname: hours
+        for stem, hours in PER_LEAGUE_FRESHNESS.items()
+        for fname in _league_files(stem)
+    }
+    limits.update(FRESHNESS_LIMITS)
+    return limits
+
+
 def _classify_league(match_keys: set[str]) -> dict[str, set[str]]:
     """Classify match keys into leagues using team name registry."""
     try:
@@ -116,9 +131,10 @@ def _classify_league(match_keys: set[str]) -> dict[str, set[str]]:
     except ImportError:
         return {"unknown": match_keys}
 
-    from config.leagues import ACTIVE_LEAGUES
-    result: dict[str, set[str]] = {lg: set() for lg in ACTIVE_LEAGUES}
-    result["unknown"] = set()
+    # Every league the registry below can recognise, active or not: naming an
+    # inactive league IS the finding ("odds_full.json is premier_league"), and
+    # keying this on ACTIVE_LEAGUES alone raised KeyError on its first EPL key.
+    result: dict[str, set[str]] = {"serie_a": set(), "premier_league": set(), "unknown": set()}
     for mk in match_keys:
         parts = mk.split(" vs ")
         if len(parts) != 2:
@@ -139,7 +155,12 @@ def _classify_league(match_keys: set[str]) -> dict[str, set[str]]:
 # ---------------------------------------------------------------------------
 
 def _check_league_consistency(issues: dict[str, list]) -> None:
-    """Check that odds_full.json matches the same league as predictions.json."""
+    """Check that odds_full.json matches the same league as predictions.json.
+
+    Only the league: how many of the predicted matches the odds file prices is
+    `_check_cross_coverage`'s question, held to what the source lists. A second
+    count here ("Only 6/16 prediction matches found") was a WARNING on every
+    keyless run, over the round the free file does not price."""
     preds = load_json_safe(UPCOMING_DIR / "predictions.json")
     odds = load_json_safe(UPCOMING_DIR / "odds_full.json")
 
@@ -165,15 +186,11 @@ def _check_league_consistency(issues: dict[str, list]) -> None:
                 f"predictions.json and odds_full.json have 0 overlapping match keys "
                 f"despite both being {pred_main}. Check team name normalization."
             )
-    elif len(overlap) < len(pred_keys) * 0.5:
-        issues["warning"].append(
-            f"Only {len(overlap)}/{len(pred_keys)} prediction matches found in odds_full.json."
-        )
 
 
 def _check_probability_integrity(issues: dict[str, list]) -> None:
     """Check all predictions have valid probabilities."""
-    for fname in ["predictions.json", "predictions_premier_league.json"]:
+    for fname in _league_files("predictions"):
         data = load_json_safe(UPCOMING_DIR / fname)
         if not data:
             continue
@@ -199,7 +216,7 @@ def _check_probability_integrity(issues: dict[str, list]) -> None:
 
 def _check_odds_sanity(issues: dict[str, list]) -> None:
     """Check odds are in valid range."""
-    for fname in ["odds_full.json", "odds_full_premier_league.json"]:
+    for fname in _league_files("odds_full"):
         data = load_json_safe(UPCOMING_DIR / fname)
         matches = data.get("matches", {}) if isinstance(data, dict) else {}
         if not isinstance(matches, dict):
@@ -218,15 +235,84 @@ def _check_odds_sanity(issues: dict[str, list]) -> None:
                         issues["warning"].append(f"{fname}: {mk} odds.{label} = {val} (>100, suspicious)")
 
 
+def _keyless_odds_age(fname: str, now: datetime, max_age_h: int) -> tuple[str, str] | None:
+    """``(level, line)`` for an odds file priced from the free fixtures file;
+    None for any other file, which is aged by the clock.
+
+    A price is as fresh as its source can make it. football-data.co.uk
+    publishes its fixtures file twice a week; between two of them the odds file
+    cannot change, and the keyless refresh rightly leaves it alone. Aged by the
+    clock it was "odds_full.json: 14.3h old (limit 12h)", CRITICAL, on every
+    run from the second morning on (2026-12-05, twice before noon), over prices
+    that were the newest in existence and that nobody can bet at anyway. What
+    can go stale is the ASKING: the site not asked for ``max_age_h`` hours, or a
+    newer file published than the one the odds on disk came from."""
+    from scripts.data.fd_fixture_odds import SOURCE, source_state
+    from scripts.utils.match_timing import to_utc
+
+    data = load_json_safe(UPCOMING_DIR / fname)
+    if not isinstance(data, dict) or data.get("source") != SOURCE:
+        return None
+    priced = to_utc(data.get("priced_at")) if data.get("priced_at") else None
+    if priced is None:
+        return None  # undated prices are aged by the clock: unknown fails closed
+    sampled_h = (now - priced).total_seconds() / 3600
+    state = source_state()
+    asked = to_utc(state["asked_at"]) if state else None
+    if asked is None:
+        return "warning", (f"{fname}: prices sampled {sampled_h:.0f}h ago by {SOURCE}, and there is no record that "
+                           f"the site has been asked for a newer file")
+    asked_h = (now - asked).total_seconds() / 3600
+    if asked_h > max_age_h:
+        return "warning", (f"{fname}: {SOURCE} was last asked for prices {asked_h:.1f}h ago (limit {max_age_h}h); "
+                           f"the ones on disk were sampled {sampled_h:.0f}h ago")
+    published = to_utc(state["last_modified"]) if state and state.get("last_modified") else None
+    if published is not None and published > priced:
+        return "warning", (f"{fname}: {SOURCE} published prices at {published:%Y-%m-%d %H:%M} UTC and the ones on "
+                           f"disk are from {priced:%Y-%m-%d %H:%M} UTC")
+    return "info", (f"{fname}: prices sampled {sampled_h:.0f}h ago by {SOURCE}, the newest it has published "
+                    f"(asked {asked_h:.1f}h ago); paper prices")
+
+
+def odds_file_age(fname: str = "odds_full.json", now: datetime | None = None) -> dict | None:
+    """How the odds file's age reads, by the rule ``_check_staleness`` applies;
+    None when there is no file. ``{"fresh", "note", "last_updated", "rule"}``:
+    ``rule`` is "source" for a file aged by the asking (the free fixtures
+    file's prices) and "clock" for one aged by its date.
+
+    One rule for the validator and the pages: the system page aged the file by
+    a 4h clock of its own and said "1 source stale" on every keyless day,
+    beside a validator that had stopped saying so (see _keyless_odds_age)."""
+    now = now or now_utc()
+    fpath = UPCOMING_DIR / fname
+    if not fpath.exists():
+        return None
+    limit = _freshness_limits().get(fname, 12)
+    mtime = datetime.fromtimestamp(fpath.stat().st_mtime, tz=UTC)
+    keyless = _keyless_odds_age(fname, now, limit)
+    if keyless is not None:
+        return {"fresh": keyless[0] == "info", "note": keyless[1], "last_updated": mtime.isoformat(),
+                "rule": "source"}
+    age_h = (now - mtime).total_seconds() / 3600
+    return {"fresh": age_h <= limit, "note": f"{fname}: {age_h:.1f}h old (limit {limit}h)",
+            "last_updated": mtime.isoformat(), "rule": "clock"}
+
+
 def _check_staleness(issues: dict[str, list]) -> None:
     """Check critical files are not too old."""
     now = now_utc()
-    for fname, max_age_h in FRESHNESS_LIMITS.items():
+    for fname, max_age_h in _freshness_limits().items():
         fpath = UPCOMING_DIR / fname
         if not fpath.exists():
             if fname in ("predictions.json", "odds_full.json"):
                 issues["critical"].append(f"{fname}: FILE MISSING")
             continue
+
+        if fname.startswith("odds_full"):
+            keyless = _keyless_odds_age(fname, now, max_age_h)
+            if keyless is not None:
+                issues[keyless[0]].append(keyless[1])
+                continue
 
         mtime = datetime.fromtimestamp(fpath.stat().st_mtime, tz=UTC)
         age_h = (now - mtime).total_seconds() / 3600
@@ -237,7 +323,7 @@ def _check_staleness(issues: dict[str, list]) -> None:
 
 def _check_field_completeness(issues: dict[str, list]) -> None:
     """Check predictions have all required fields."""
-    for fname in ["predictions.json", "predictions_premier_league.json"]:
+    for fname in _league_files("predictions"):
         data = load_json_safe(UPCOMING_DIR / fname)
         if not data:
             continue
@@ -252,6 +338,26 @@ def _check_field_completeness(issues: dict[str, list]) -> None:
                     issues["warning"].append(f"{fname}: {mk} missing field '{field}'")
 
 
+def _priced_through(odds: Any) -> str | None:
+    """The day of the last kickoff the odds file prices (YYYY-MM-DD), None when it prices nothing dated."""
+    matches = odds.get("matches") if isinstance(odds, dict) else None
+    if not isinstance(matches, dict):
+        return None
+    days = [str(m.get("commence_time") or "")[:10] for m in matches.values() if isinstance(m, dict)]
+    days = [d for d in days if len(d) == 10]
+    return max(days) if days else None
+
+
+def _prediction_days(preds: Any) -> dict[str, str]:
+    """match -> the day it is played, "" when the prediction carries no date."""
+    rows = preds.get("predictions", preds) if isinstance(preds, dict) else preds
+    return {
+        p["match"]: str(p.get("date") or "")[:10]
+        for p in (rows if isinstance(rows, list) else [])
+        if isinstance(p, dict) and p.get("match")
+    }
+
+
 def _check_cross_coverage(issues: dict[str, list]) -> None:
     """Check supplementary files cover all prediction matches — per league.
 
@@ -259,17 +365,23 @@ def _check_cross_coverage(issues: dict[str, list]) -> None:
     Serie A odds file alone is how the Aug-24 league-contamination bug showed
     up as a permanent (and misread) "missing 18/32" warning. Each prediction
     file is checked against ITS league's odds file.
+
+    A price can only be missing where the source publishes one. The predictions
+    look ten days ahead (two rounds); football-data's free file lists the next
+    round only, and a book lists a round about a week out. Counting the second
+    round as "missing" made this a standing CRITICAL on every keyless run
+    (2026-12-04: "missing 10/19", every one of the ten a week away, all nine
+    matches of the weekend priced). So the odds file is held to the matches up
+    to the last day it prices, and to anything played today or tomorrow whatever
+    it prices. An undated prediction is expected to be priced (fail closed), and
+    so is everything when the file prices nothing dated.
     """
-    league_pairs = [
-        ("predictions.json", "odds_full.json"),
-        ("predictions_premier_league.json", "odds_full_premier_league.json"),
-    ]
+    league_pairs = list(zip(_league_files("predictions"), _league_files("odds_full")))
     supplementary = {
         "weather.json": "info",
         "current_form.json": "warning",
-        "market_intelligence.json": "info",
-        "sentiment_analysis.json": "info",
     }
+    soon = (now_utc() + timedelta(days=1)).strftime("%Y-%m-%d")
 
     for pred_fname, odds_fname in league_pairs:
         preds = load_json_safe(UPCOMING_DIR / pred_fname)
@@ -285,16 +397,31 @@ def _check_cross_coverage(issues: dict[str, list]) -> None:
             data = load_json_safe(UPCOMING_DIR / fname)
             file_keys = _extract_match_keys(data)
             missing = pred_keys - file_keys
-            if missing and len(missing) > len(pred_keys) * 0.25:
+            expected = pred_keys
+            if fname == odds_fname:
+                through, days = _priced_through(data), _prediction_days(preds)
+                later = {k for k in missing if through and days.get(k, "") > max(through, soon)}
+                if later:
+                    missing, expected = missing - later, pred_keys - later
+                    issues["info"].append(
+                        f"{fname}: {len(later)} {pred_fname} matches are played after {through}, "
+                        f"the last day the source prices"
+                    )
+            if missing and len(missing) > len(expected) * 0.25:
                 issues[level].append(
-                    f"{fname}: missing {len(missing)}/{len(pred_keys)} "
+                    f"{fname}: missing {len(missing)}/{len(expected)} "
                     f"{pred_fname} matches"
+                )
+            elif missing and fname == odds_fname:
+                issues["warning"].append(
+                    f"{fname}: no price for {', '.join(sorted(missing))} "
+                    f"({len(missing)}/{len(expected)} {pred_fname} matches the source should list)"
                 )
 
 
 def _check_odds_league_tag(issues: dict[str, list]) -> None:
     """Ensure odds files have explicit league tags to prevent future mix-ups."""
-    for fname in ["odds_full.json", "odds_full_premier_league.json"]:
+    for fname in _league_files("odds_full"):
         data = load_json_safe(UPCOMING_DIR / fname)
         if isinstance(data, dict) and data.get("matches"):
             league = data.get("league", "")

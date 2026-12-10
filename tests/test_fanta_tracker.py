@@ -333,6 +333,13 @@ def test_probabili_parse_reads_teams_pids_and_ballots():
     assert data["ballots"] == {1000: 40, 1001: 99}
 
 
+def test_a_name_the_page_writes_with_an_entity_is_text():
+    """fantacalcio.it writes an accent as an entity (seen 2026-12-07: "Cal&#xF2;",
+    "N&#x27;Dri"): kept as written, the name was matched to nobody."""
+    data = prob_parse(_page().replace("<span>S3</span>", "<span>Cal&#xF2;</span>", 1))
+    assert data["teams"]["Team0"]["starters"][3]["nome"] == "Calò"
+
+
 def test_probabili_schema_break_returns_none_not_empty():
     """2 cards is a broken page, not a quiet week — cache fallback, never {}."""
     assert prob_parse(_page(n_teams=2)) is None
@@ -422,6 +429,9 @@ def test_sosfanta_parse_teams_ballots_and_status():
         {"nome": "Boh", "status": "indisponibile", "note": ""}]
     # away side of match 0 has none of Casa0's sections bleeding in
     assert "Panchinaro" not in d["teams"]["Ospite0"]["players"]
+    # the eleven is the names under "Titolari", in the page's order: ``players`` mixes them with the bench
+    assert t["starters"] == [f"H0n{j}" for j in range(11)] and "Panchinaro" not in t["starters"]
+    assert d["teams"]["Ospite0"]["starters"] == [f"A0n{j}" for j in range(11)]
 
 
 def _rig_card(name, base_pid):
@@ -671,7 +681,7 @@ def test_rival_roster_uses_priors_and_skips_unknown_ids():
 
 import scripts.fantacalcio.team_pulse as tp  # noqa: E402
 from scripts.fantacalcio.import_rosters import parse_calendar_xlsx  # noqa: E402
-from scripts.fantacalcio.xi_advisor import _congestion_from_events  # noqa: E402
+import scripts.fantacalcio.xi_advisor as xa  # noqa: E402
 
 CAL_TEAMS = {"Alpha FC", "Beta United", "Gamma Club", "Delta Town"}
 
@@ -712,22 +722,69 @@ def test_calendar_parser_reads_both_halves_and_survives_scores(tmp_path):
     assert all(f["girone"] == "A" for f in r1["fixtures"])
 
 
-def test_congestion_picks_latest_finished_before_kickoff():
+def test_rest_is_counted_from_the_last_match_before_the_kickoff_played_or_to_play():
     now = 1_800_000_000
-    evs = [
-        {"startTimestamp": now - 9 * 86400, "status": {"type": "finished"},
-         "tournament": {"name": "Serie A"}},
-        {"startTimestamp": now - 3 * 86400, "status": {"type": "finished"},
-         "tournament": {"name": "Coppa Italia"}},
-        {"startTimestamp": now + 86400, "status": {"type": "notstarted"},
-         "tournament": {"name": "Serie A"}},
+    played = [
+        {"ts": now - 9 * 86400, "competition": "Serie A", "played": True},
+        {"ts": now - 3 * 86400, "competition": "Coppa Italia", "played": False},   # Wednesday's tie, asked on Monday
+        {"ts": now + 86400, "competition": "Serie A", "played": False},     # after the fixture: not rest before it
     ]
-    c = _congestion_from_events(evs, next_ts=now)
-    assert c["last_comp"] == "Coppa Italia"
+    c = xa._rest_before(played, next_ts=now)
+    assert c["last_comp"] == "Coppa Italia" and c["last_ts"] == now - 3 * 86400
     assert c["rest_d"] == pytest.approx(3.0) and c["congested"] is True
-    c2 = _congestion_from_events(evs[:1], next_ts=now)
-    assert c2["congested"] is False
-    assert _congestion_from_events([evs[2]], next_ts=now) is None
+    assert xa._rest_before(played[:1], next_ts=now)["congested"] is False
+    assert xa._rest_before([played[2]], next_ts=now) is None
+
+
+def test_club_rest_is_read_from_the_calendars_on_file_and_asks_nobody(monkeypatch, caplog):
+    """The rest context came from one Sofascore request per club. It is the
+    match record's club calendars now; a calendar not listed lately says
+    nothing (a cup match played since would not be in it)."""
+    import scripts.data.build_espn_record as br
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+    kickoff = (now + timedelta(days=1)).timestamp()
+    fresh = (now - timedelta(hours=20)).isoformat()
+    asked = []
+
+    def calendars(season, root=None):
+        asked.append(season)
+        return {
+            "Inter": {"listed": fresh, "matches": [
+                {"ts": kickoff - 8 * 86400, "competition": "Serie A"},
+                {"ts": kickoff - 3 * 86400, "competition": "UEFA Champions League"}]},
+            "Milan": {"listed": fresh, "matches": [{"ts": kickoff - 7 * 86400, "competition": "Serie A"}]},
+            "Roma": {"listed": (now - timedelta(hours=72)).isoformat(),
+                     "matches": [{"ts": kickoff - 7 * 86400, "competition": "Serie A"}]},
+            "Lazio": {"listed": None, "matches": [{"ts": kickoff - 7 * 86400, "competition": "Serie A"}]},
+            "Como": {"listed": fresh, "matches": []},
+        }
+
+    monkeypatch.setattr(br, "club_matches", calendars)
+    fixtures = {club: {"opp": "x", "home": 1, "ts": kickoff}
+                for club in ("Inter", "Milan", "Roma", "Lazio", "Como", "Pisa")}
+    fixtures["Genoa"] = {"opp": "x", "home": 0, "ts": None}
+
+    with caplog.at_level("WARNING"):
+        out = xa._club_congestion(fixtures, now=now)
+
+    assert len(asked) == 1
+    assert set(out) == {"Inter", "Milan"}       # no calendar, an old one, an undated one, no match yet: nothing said
+    assert out["Inter"] == {"last_ts": kickoff - 3 * 86400, "last_comp": "UEFA Champions League",
+                            "rest_d": 3.0, "congested": True}
+    assert out["Milan"]["rest_d"] == 7.0 and out["Milan"]["congested"] is False
+    assert "Lazio, Roma" in caplog.text and "48h" in caplog.text
+
+    # a record that cannot be read costs the advice its context, not the advice
+    def unreadable(season, root=None):
+        raise OSError("archive gone")
+
+    monkeypatch.setattr(br, "club_matches", unreadable)
+    assert xa._club_congestion(fixtures, now=now) == {}
+    # and the module that used to be asked is not imported by this path at all
+    import inspect
+    assert "sofascore" not in inspect.getsource(xa._club_congestion).replace("Sofascore for every", "")
 
 
 def test_lexicon_signs():
@@ -802,6 +859,19 @@ def test_fifth_yellow_in_latest_round_bans_next():
     # 4 yellows = diffidato, no ban
     d4 = _discipline_from_frames(frames[:4])
     assert d4[7]["diffidato"] and not d4[7]["banned_next"]
+
+
+def test_the_ban_ladder_is_the_rulebooks_not_every_fifth_caution():
+    """5, 10, 14, 17, 19, then every caution (the line-up predictor's ladder,
+    measured on the match record). "Every fifth" announced no ban after a 14th
+    caution, announced one after a 15th that carries none, and did not flag a
+    man on 13 as one caution from a ban."""
+    def after(n):
+        return _discipline_from_frames([(r, _cards_df([(7, -0.5, True)])) for r in range(1, n + 1)])[7]
+
+    assert [n for n in range(1, 23) if after(n)["banned_next"]] == [5, 10, 14, 17, 19, 20, 21, 22]
+    assert [n for n in range(1, 23) if after(n)["diffidato"]] == [4, 9, 13, 16, 18, 19, 20, 21, 22]
+    assert "14°" in after(14)["why"] and after(15)["why"] is None
 
 
 def test_red_in_latest_round_bans_even_first_appearance():
@@ -1410,7 +1480,7 @@ def test_pois_cdf_and_team_lambda_solver():
 
 def test_scorer_edges_zero_sum_and_name_ladder(tmp_path, monkeypatch):
     """Full chain on a synthetic raw file: market full names -> board
-    surnames + understat nicknames via the folded ladder; shares zero-sum
+    surnames + the match record's names via the folded ladder; shares zero-sum
     per club; the hot-market newcomer gets the positive edge."""
     import json
     import math
@@ -1419,7 +1489,7 @@ def test_scorer_edges_zero_sum_and_name_ladder(tmp_path, monkeypatch):
 
     import scripts.fantacalcio.xi_advisor as xa
     (tmp_path / "data" / "upcoming").mkdir(parents=True)
-    (tmp_path / "data" / "parsed").mkdir(parents=True)
+    (tmp_path / "data" / "external" / "sofascore").mkdir(parents=True)
     (tmp_path / "data" / "fantacalcio").mkdir(parents=True)
     lam_h, lam_a = 1.2, 1.2
     p_under = xa._pois_cdf(2, lam_h + lam_a)
@@ -1451,18 +1521,24 @@ def test_scorer_edges_zero_sum_and_name_ladder(tmp_path, monkeypatch):
          "status": "DEPARTED"}]}
     (tmp_path / "data" / "fantacalcio" / "auction_board.json").write_text(
         json.dumps(board))
-    pd.DataFrame([
-        {"league": "ITA-Serie A", "season": "2025-2026", "team": "Genoa",
-         "player": "Tasos Vecchio", "matches": 38, "goals": 19},
-        {"league": "ITA-Serie A", "season": "2026-2027", "team": "Genoa",
-         "player": "Tasos Vecchio", "matches": 2, "goals": 1},
-        {"league": "ITA-Serie A", "season": "2026-2027", "team": "Genoa",
-         "player": "Nico Nuovo", "matches": 2, "goals": 0},
-        {"league": "ITA-Serie A", "season": "2025-2026", "team": "Genoa",
-         "player": "Luca Gregario", "matches": 38, "goals": 2},
-        {"league": "ITA-Serie A", "season": "2025-2026", "team": "Como",
-         "player": "Carlos Ospite", "matches": 30, "goals": 9},
-    ]).to_parquet(tmp_path / "data" / "parsed" / "understat_players.parquet")
+    # the match record: one row per player per match he was in the squad for
+    played = [
+        ("2025-2026", "Genoa", "Tasos Vecchio", 38, 19),
+        ("2026-2027", "Genoa", "Tasos Vecchio", 2, 1),
+        ("2026-2027", "Genoa", "Nico Nuovo", 2, 0),
+        ("2025-2026", "Genoa", "Luca Gregario", 38, 2),
+        ("2025-2026", "Como", "Carlos Ospite", 30, 9),
+        ("2023-2024", "Genoa", "Nico Nuovo", 30, 30),       # three seasons back: not his record now
+        ("2025-2026", "Lecce", "Luca Gregario", 10, 10),    # another club's goals are not Genoa's
+    ]
+    record = [
+        {"season": season, "team": team, "player_name": player, "minutes": 90.0, "goals": float(i < goals)}
+        for season, team, player, matches, goals in played for i in range(matches)
+    ]
+    # on the bench all match: in the table, and not a match played
+    record += [{"season": "2026-2027", "team": "Genoa", "player_name": "Nico Nuovo", "minutes": m, "goals": 0.0}
+               for m in (0.0, None)]
+    pd.DataFrame(record).to_parquet(tmp_path / "data" / "external" / "sofascore" / "player_match_stats.parquet")
     monkeypatch.setattr(xa, "ROOT", tmp_path)
     monkeypatch.setattr(xa, "SCORER_RAW",
                         tmp_path / "data" / "fantacalcio" / "raw.json")
@@ -1481,9 +1557,42 @@ def test_scorer_edges_zero_sum_and_name_ladder(tmp_path, monkeypatch):
     assert by[1]["edge"] < -0.05
     assert abs(by[2]["edge"]) < abs(by[1]["edge"])
     assert by[1]["n_app"] == 40                       # nickname matched, pooled
+    assert by[2]["n_app"] == 2 and by[3]["n_app"] == 38  # this club, these two seasons, minutes played
     # Como's single priced player IS the whole share -> edge exactly 0
     assert by[4]["edge"] == 0.0
     assert 5 not in by                                # departed never priced
+
+
+def test_a_scorer_edge_is_of_one_match_and_gone_once_it_is_played(tmp_path, monkeypatch):
+    """The edges file is kept until the next price is fetched. Read whole, the
+    price of a match of 4 September was on the row of every player it named
+    until a newer one arrived: three months later, with no Odds API key, it
+    still tilted the advice and took the penalty premium off."""
+    import json
+    from datetime import UTC, datetime
+
+    import scripts.fantacalcio.xi_advisor as xa
+
+    monkeypatch.setattr(xa, "SCORER_EDGES", tmp_path / "edges.json")
+    assert xa._scorer_by_pid() == {}                  # no file
+    xa.SCORER_EDGES.write_text(json.dumps({
+        "built_at": "2026-12-05T17:00:00+00:00",
+        "matches": [
+            {"home": "Genoa", "away": "Como", "commence": "2026-09-04T18:45:00Z"},
+            {"home": "AC Milan", "away": "Parma", "commence": "2026-12-05T19:45:00Z"},
+            {"home": "Lecce", "away": "Pisa", "commence": "not a date"},
+        ],
+        "by_pid": {
+            "1": {"nome": "Vecchio", "team": "Genoa", "edge": -0.09, "lam_mkt": 0.2, "lam_own": 0.3},
+            "2": {"nome": "Leao", "team": "Milan", "edge": 0.05, "lam_mkt": 0.4, "lam_own": 0.35},
+            "3": {"nome": "Krstovic", "team": "Lecce", "edge": 0.02, "lam_mkt": 0.3, "lam_own": 0.3},
+        },
+    }))
+    before = datetime(2026, 12, 5, 19, 0, tzinfo=UTC)
+    assert set(xa._scorer_by_pid(now=before)) == {2}       # tonight's match only, the club spelled either way
+    assert xa._scorer_by_pid(now=before)[2]["edge"] == 0.05
+    assert set(xa._scorer_by_pid(now=datetime(2026, 12, 5, 22, 30, tzinfo=UTC))) == {2}   # still being played
+    assert xa._scorer_by_pid(now=datetime(2026, 12, 5, 22, 46, tzinfo=UTC)) == {}        # played
 
 
 def test_apply_scorer_tilt_replaces_rig_bonus():
@@ -2061,14 +2170,14 @@ def test_opponent_xi_tool_is_registered_and_dispatches(monkeypatch):
                         "module": "3-4-3", "bench": ["C"]}
 
 
-def test_reply_keyboard_has_formazioni_and_all_buttons_mapped():
+def test_the_opponent_lineup_flow_has_its_button():
+    """Sending the opponent's screenshot starts from a button under the typing
+    field (the keyboard itself is tested in test_telegram_commands.py)."""
     import scripts.pipeline.telegram_bot as tb
 
-    kb = tb._reply_keyboard()
-    labels = [b["text"] for row in kb["keyboard"] for b in row]
+    labels = [b["text"] for row in tb._reply_keyboard()["keyboard"] for b in row]
     assert "📸 Formazioni" in labels
-    for lb in labels:
-        assert tb._REPLY_BUTTON_MAP[lb].startswith("/")
+    assert tb._command_of_button("📸 Formazioni") == "/formazioni"
 
 
 # ── Monte Carlo H2H ──────────────────────────────────────────────────────
@@ -2720,7 +2829,6 @@ def test_post_lock_snapshot_freezes_instead_of_overwriting(tmp_path, monkeypatch
 # still to play (which dropped Douvikas as "no fixture this round").
 from pathlib import Path as _Path  # noqa: E402
 
-import scripts.fantacalcio.xi_advisor as xa  # noqa: E402
 
 
 def _frozen_r3_entry(lock=1_000_000.0):
@@ -2947,8 +3055,7 @@ def test_round_context_joins_hub_cards_and_my_exposure(monkeypatch, tmp_path):
         {"league": "serie_a", "home_team": "Genoa", "away_team": "Como",
          "betting_probabilities": {"home": 0.12, "draw": 0.30, "away": 0.58},
          "home_xg": 0.9, "away_xg": 1.8, "confidence": 0.58,
-         "market_implied": {"home": 0.17},
-         "draw_analysis": {"draw_score": 0.26}},
+         "market_implied": {"home": 0.17}},
         {"league": "premier_league", "home_team": "Inter",   # foreign league:
          "away_team": "Napoli",                              # must be ignored
          "betting_probabilities": {"home": 0.9, "draw": 0.05, "away": 0.05}},
@@ -3084,3 +3191,253 @@ def test_pinned_module_that_cannot_be_filled_returns_none():
     pin = {"module": "5-3-2", "xi": [], "bench": []}
     assert _pinned_advice(pin, squad, FIX, ELO, {}) is None
     assert _pinned_advice({"module": "junk"}, squad, FIX, ELO, {}) is None
+
+
+# ---------------------------------------------------------------------------
+# The season is the calendar's (2026-12-06). It was the literal "2026-27" in
+# the tracker and the forecast ledger: from August 2027 the tracker would have
+# scored last season's rounds again, and the ledger (keyed by round number)
+# would have refused every round it already held and handed the advisor last
+# year's eleven as the forecast in play.
+# ---------------------------------------------------------------------------
+
+import json  # noqa: E402
+
+import scripts.fantacalcio.live_scores as ls_season  # noqa: E402
+
+
+def _season(monkeypatch, season):
+    monkeypatch.setattr(ls_season, "get_current_season", lambda: season)
+
+
+def test_the_fantacalcio_season_is_the_one_being_played(monkeypatch):
+    _season(monkeypatch, "2027-2028")
+    assert ls_season.fanta_season() == "2027-28"
+    _season(monkeypatch, "2099-2100")
+    assert ls_season.fanta_season() == "2099-00"
+
+
+def test_the_tracker_scores_the_season_being_played_when_told_none(monkeypatch, tmp_path):
+    import scripts.fantacalcio.tracker as tr
+
+    _season(monkeypatch, "2027-2028")
+    voti = tmp_path / "data" / "fantacalcio" / "voti"
+    voti.mkdir(parents=True)
+    monkeypatch.setattr(tr, "ROOT", tmp_path)
+    for tag, cards in (("2026_27", 1), ("2027_28", 0)):
+        pd.DataFrame({"pid": [7], "cards": [cards], "played": [True]}).to_parquet(
+            voti / f"round_{tag}_01.parquet", index=False
+        )
+    seen: list[str] = []
+    real = pd.read_parquet
+    monkeypatch.setattr(pd, "read_parquet", lambda f, **k: seen.append(_Path(f).name) or real(f, **k))
+    tr.discipline_status()
+    assert seen == ["round_2027_28_01.parquet"], "last season's cards are not this season's"
+
+
+def test_a_ledger_of_another_season_is_not_this_seasons(monkeypatch, tmp_path):
+    _patch(monkeypatch, tmp_path)
+    _season(monkeypatch, "2026-2027")
+    assert pl.snapshot(_adv(60.0), now_ts=KICK - 1000) == "updated"
+    assert pl.snapshot(_adv(60.0), now_ts=KICK + 10) == "frozen"
+    assert pl.frozen_entry(3) is not None
+
+    # the next season: round 3 comes round again, a year later
+    _season(monkeypatch, "2027-2028")
+    assert pl._load() == {"season": "2027-28", "rounds": {}}
+    assert pl.frozen_entry(3) is None, "last year's eleven is not the forecast in play"
+    assert pl.exp_bias() == {}
+    later = KICK + 365 * 86400
+    adv = dict(_adv(64.0), first_kickoff=later)
+    assert pl.snapshot(adv, now_ts=later - 1000) == "updated", "the round was refused: its number was on file"
+    led = json.loads((tmp_path / "pred_ledger.json").read_text())
+    assert led["season"] == "2027-28" and led["rounds"]["3"]["predicted_total"] == 64.0
+    # last season's record is kept, under its own name
+    kept = json.loads((tmp_path / "archive" / "pred_ledger_2026_27.json").read_text())
+    assert kept["season"] == "2026-27" and kept["rounds"]["3"]["frozen_at"]
+    assert pl._round_parquet(3).name == "round_2027_28_03.parquet"
+
+
+def test_a_ledger_that_names_no_season_is_read_as_it_always_was(monkeypatch, tmp_path):
+    _patch(monkeypatch, tmp_path)
+    _season(monkeypatch, "2026-2027")
+    (tmp_path / "pred_ledger.json").write_text(json.dumps({"rounds": {"1": {"reconciled_at": None}}}))
+    assert list(pl._load()["rounds"]) == ["1"]
+
+
+def test_a_ledger_loaded_before_the_season_turned_is_not_saved_after_it(monkeypatch, tmp_path, caplog):
+    """Found by review, 2026-12-06. A process loads the 2026-27 ledger, the
+    season turns, another process writes the 2027-28 one, the first saves: the
+    new season's file went to the archive as "last season's", the old rounds
+    became the live file, and one save later they were written over the
+    archive of the season they came from."""
+    import logging
+
+    _patch(monkeypatch, tmp_path)
+    _season(monkeypatch, "2026-2027")
+    assert pl.snapshot(_adv(60.0), now_ts=KICK - 1000) == "updated"
+    stale = pl._load()  # in the hands of a process that started before 1 August
+
+    _season(monkeypatch, "2027-2028")
+    later = KICK + 365 * 86400
+    assert pl.snapshot(dict(_adv(64.0), first_kickoff=later), now_ts=later - 1000) == "updated"
+    live = (tmp_path / "pred_ledger.json").read_text()
+    archive = tmp_path / "archive" / "pred_ledger_2026_27.json"
+    kept = archive.read_text()
+
+    with caplog.at_level(logging.WARNING, logger=pl.log.name):
+        assert pl._save(stale) is False
+    assert "not saved" in caplog.text and "2027-28" in caplog.text
+    assert (tmp_path / "pred_ledger.json").read_text() == live, "the new season's ledger was moved aside"
+    assert archive.read_text() == kept
+    assert sorted(f.name for f in (tmp_path / "archive").iterdir()) == ["pred_ledger_2026_27.json"]
+
+
+def test_an_archive_on_file_is_never_written_over(monkeypatch, tmp_path):
+    """The archive is the only copy of a finished season: a second file of the
+    same season set aside later gets a name of its own."""
+    _patch(monkeypatch, tmp_path)
+    (tmp_path / "archive").mkdir()
+    first = json.dumps({"season": "2026-27", "rounds": {str(n): {} for n in range(1, 39)}})
+    (tmp_path / "archive" / "pred_ledger_2026_27.json").write_text(first)
+    (tmp_path / "pred_ledger.json").write_text(json.dumps({"season": "2026-27", "rounds": {"38": {}}}))
+
+    _season(monkeypatch, "2027-2028")
+    assert pl._save(pl._load()) is True
+    assert (tmp_path / "archive" / "pred_ledger_2026_27.json").read_text() == first
+    others = [f for f in (tmp_path / "archive").iterdir() if f.name != "pred_ledger_2026_27.json"]
+    assert len(others) == 1 and others[0].name.startswith("pred_ledger_2026_27_")
+    assert json.loads(others[0].read_text())["rounds"] == {"38": {}}
+    assert json.loads((tmp_path / "pred_ledger.json").read_text())["season"] == "2027-28"
+
+
+def test_a_ledger_that_cannot_be_parsed_is_kept_and_said(monkeypatch, tmp_path, caplog):
+    """It was read as "no forecast yet", and the next save wrote an empty
+    ledger over it. The file is set aside first; a reader outside the module
+    is told it could not be read, which is not "nothing stored"."""
+    import logging
+
+    _patch(monkeypatch, tmp_path)
+    _season(monkeypatch, "2026-2027")
+    assert pl.season_rounds() == {}, "no file: nothing stored yet"
+    cut_off = '{"season": "2026-27", "rounds": {"3": {"frozen_at": "2026-09'
+    (tmp_path / "pred_ledger.json").write_text(cut_off)
+    with pytest.raises(pl.LedgerUnreadable, match="pred_ledger.json"):
+        pl.season_rounds()
+    with caplog.at_level(logging.WARNING, logger=pl.log.name):
+        assert pl.frozen_entry(3) is None
+        assert pl.snapshot(_adv(60.0), now_ts=KICK - 1000) == "updated"
+    assert "unreadable" in caplog.text
+    assert (tmp_path / "archive" / "pred_ledger_unreadable.json").read_text() == cut_off
+    assert list(pl.season_rounds()) == ["3"]
+
+    # a list where the ledger should be is not a ledger either
+    (tmp_path / "pred_ledger.json").write_text("[]")
+    with pytest.raises(pl.LedgerUnreadable, match="not a ledger"):
+        pl.season_rounds()
+
+
+def test_the_readers_outside_the_ledger_ask_for_this_seasons_rounds(monkeypatch, tmp_path):
+    """The round digest, the system page and the scorer check opened the file
+    themselves and read round N of whatever season it held."""
+    _patch(monkeypatch, tmp_path)
+    _season(monkeypatch, "2026-2027")
+    assert pl.snapshot(_adv(60.0), now_ts=KICK - 1000) == "updated"
+    assert list(pl.season_rounds()) == ["3"]
+    _season(monkeypatch, "2027-2028")
+    assert pl.season_rounds() == {}, "round 3 of last season is not round 3 of this one"
+
+    root = _Path(__file__).resolve().parent.parent
+    for module in ("scripts/fantacalcio/tracker.py", "scripts/fantacalcio/scorer_check.py", "web/app.py"):
+        source = (root / module).read_text()
+        assert "season_rounds" in source, module
+        opened = [line for line in source.splitlines() if "pred_ledger.json" in line and not line.lstrip().startswith("#")]
+        assert not [line for line in opened if "read_text" in line or "_load_json" in line or "LEDGER" in line], module
+
+
+def _scorer_chain_on_file(monkeypatch, tmp_path, *, commence, fetched_at, log_line):
+    """The four things the scorer check reads, as the chain writes them."""
+    import scripts.fantacalcio.scorer_check as sc
+
+    _patch(monkeypatch, tmp_path)
+    _season(monkeypatch, "2026-2027")
+    monkeypatch.setattr(sc, "RAW", tmp_path / "scorer_odds_raw.json")
+    monkeypatch.setattr(sc, "EDGES", tmp_path / "scorer_edges.json")
+    monkeypatch.setattr(sc, "SCHED_LOG", tmp_path / "pre-kickoff.log")
+    event = {"home": "Milan", "away": "Lecce", "commence": commence, "fetched_at": fetched_at, "prices": {"a": 2.5}}
+    sc.RAW.write_text(json.dumps({"events": {"e1": event}}))
+    sc.EDGES.write_text(json.dumps({"by_pid": {str(n): {} for n in range(20)}, "built_at": fetched_at}))
+    sc.SCHED_LOG.write_text(f"2026-12-06 13:53:55,802 [INFO] {log_line}\n")
+    adv = _adv(60.0)
+    adv["xi"][0]["scorer_edge"] = 0.04
+    assert pl.snapshot(adv, now_ts=KICK - 1000) == "updated"
+    return sc
+
+
+def test_the_scorer_check_is_of_the_round_just_played(monkeypatch, tmp_path):
+    """It judged the newest fetch on file whatever its age and any scheduler
+    line at all: on 2026-12-06 it said "TUTTO OK" over a fetch of 20 September
+    and a log whose last word was "no scorer odds fetched yet"."""
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 6, 22, 0, tzinfo=UTC)
+    ran = dict(commence="2026-12-06T19:45:00Z", fetched_at="2026-12-06T18:50:00+00:00")
+    sc = _scorer_chain_on_file(monkeypatch, tmp_path, **ran, log_line="Fanta scorer props: 1 event, 43 players priced")
+    ok, body = sc.run_check(now=now)
+    assert ok, body
+    assert "T-55min" in body and "ledger G3: 1 righe" in body
+
+    # the scheduler's own line says nothing was fetched
+    sc.SCHED_LOG.write_text("2026-12-06 13:53:55,802 [INFO] Fanta scorer props: no scorer odds fetched yet\n")
+    ok, body = sc.run_check(now=now)
+    assert not ok and "FAIL scheduler: no scorer odds fetched yet" in body
+    sc.SCHED_LOG.write_text("2026-12-06 13:53:55,802 [WARNING] Fanta scorer props failed (betting unaffected): boom\n")
+    ok, body = sc.run_check(now=now)
+    assert not ok and "FAIL scheduler: failed" in body
+
+    # a fetch of eleven weeks ago is not this round's, however well timed it was
+    old = dict(commence="2026-09-20T18:45:00Z", fetched_at="2026-09-20T17:50:00+00:00")
+    sc = _scorer_chain_on_file(monkeypatch, tmp_path, **old, log_line="Fanta scorer props: 1 event, 43 players priced")
+    ok, body = sc.run_check(now=now)
+    assert not ok and "FAIL Milan-Lecce: ultimo fetch di 77 giorni fa" in body
+
+    # and last season's tilted rows are not this season's
+    _season(monkeypatch, "2027-2028")
+    ok, body = sc.run_check(now=now)
+    assert "FAIL ledger: nessuno snapshot in questa stagione" in body
+
+
+def test_the_advisors_history_follows_the_round_files(monkeypatch, tmp_path):
+    """Kept for the life of the process, in a dashboard and a bot that run for
+    days: a round published after they started was in nobody's live level."""
+    import scripts.fantacalcio.xi_advisor as xa
+
+    _season(monkeypatch, "2026-2027")
+    monkeypatch.setattr(xa, "VOTI_DIR", tmp_path)
+    monkeypatch.setattr(xa, "_HISTORY", None)
+    monkeypatch.setattr(xa, "_HISTORY_OF", None)
+
+    def round_file(tag, rnd, fv):
+        pd.DataFrame(
+            {"pid": [7], "role": ["A"], "voto": [6.0], "fantavoto": [fv], "played": [True]}
+        ).to_parquet(tmp_path / f"round_{tag}_{rnd:02d}.parquet", index=False)
+
+    round_file("2025_26", 38, 5.0)
+    round_file("2026_27", 1, 7.0)
+    first = xa._history()
+    assert first["live"][7] == {"n": 1, "fv": 7.0, "voto": 6.0} and first["rounds_elapsed"] == 1
+    assert first["prev"][7]["fv"] == 5.0
+    assert xa._history() is first, "nothing changed: one read"
+
+    round_file("2026_27", 2, 9.0)
+    second = xa._history()
+    assert second["live"][7]["n"] == 2 and second["live"][7]["fv"] == 8.0
+    assert second["rounds_elapsed"] == 2
+
+    # the season turns: this season's rounds become the last one's
+    _season(monkeypatch, "2027-2028")
+    third = xa._history()
+    assert third["live"] == {} and third["rounds_elapsed"] == 0
+    assert third["prev"][7]["n"] == 2
+    monkeypatch.setattr(xa, "get_current_season", lambda: "2027-2028")
+    assert xa._record_seasons() == ["2026-2027", "2027-2028"]

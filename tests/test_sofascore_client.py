@@ -3,6 +3,7 @@ errors are retried, 404 is an answer, and the two tiers are independent
 (reliability phase 10, 2026-09-06)."""
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -138,3 +139,46 @@ def test_looks_denied_reads_the_catalogued_shapes():
     assert sc.looks_denied(RuntimeError("HTTP 403: challenge"))
     assert sc.looks_denied(RuntimeError("429 Too Many Requests"))
     assert not sc.looks_denied(RuntimeError("curl (7) Failed to connect"))
+
+
+def test_each_denial_in_a_row_doubles_the_parking_up_to_a_day():
+    """Refused again the minute the parking ends = 24 questions a day for as
+    long as the refusal stands. This machine has been refused since the rebuild."""
+    now = datetime.now(UTC).timestamp()
+    seen = []
+    for _ in range(7):
+        s = _Session(_Resp(403))
+        assert sc.get_json(API, session=s) is None and len(s.calls) == 1
+        state = json.loads(sc.cooldown_path("api").read_text())
+        seen.append(state["minutes"])
+        # let this parking run out: the file stays, the clock moves past it
+        state["until_ts"] = now - 1
+        sc.cooldown_path("api").write_text(json.dumps(state))
+    assert seen == [60, 120, 240, 480, 960, 1440, 1440]
+    assert sc.COOLDOWN_MAX_MINUTES == 1440
+
+
+def test_an_answer_ends_the_run_of_denials():
+    now = datetime.now(UTC).timestamp()
+    for _ in range(3):
+        sc.get_json(API, session=_Session(_Resp(403)))
+        state = json.loads(sc.cooldown_path("api").read_text())
+        state["until_ts"] = now - 1
+        sc.cooldown_path("api").write_text(json.dumps(state))
+    assert json.loads(sc.cooldown_path("api").read_text())["strikes"] == 3
+    assert sc.get_json(API, session=_Session(_Resp(200, {"ok": True}))) == {"ok": True}
+    assert not sc.cooldown_path("api").exists()
+    sc.get_json(API, session=_Session(_Resp(403)))
+    assert json.loads(sc.cooldown_path("api").read_text())["minutes"] == sc.COOLDOWN_MINUTES
+
+
+def test_the_tiers_count_their_denials_apart():
+    now = datetime.now(UTC).timestamp()
+    sc.get_json(API, session=_Session(_Resp(403)))
+    state = json.loads(sc.cooldown_path("api").read_text())
+    state["until_ts"] = now - 1
+    sc.cooldown_path("api").write_text(json.dumps(state))
+    sc.get_json(API, session=_Session(_Resp(403)))
+    sc.get_json(WWW, session=_Session(_Resp(403)))
+    assert json.loads(sc.cooldown_path("api").read_text())["minutes"] == 120
+    assert json.loads(sc.cooldown_path("www").read_text())["minutes"] == 60

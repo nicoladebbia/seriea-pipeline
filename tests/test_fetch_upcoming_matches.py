@@ -22,6 +22,12 @@ from scripts.data import fetch_upcoming_matches as fum
 FIXTURE = Path(__file__).parent / "fixtures" / "odds_api" / "event_envelope.json"
 
 
+@pytest.fixture(autouse=True)
+def _a_key_is_configured(monkeypatch):
+    """The fetch asks nothing without a key; these tests are about the fetch."""
+    monkeypatch.setattr(fum, "API_KEY", "test-key")
+
+
 @pytest.fixture
 def real_event():
     """A genuine Odds API event envelope this repo fetched and cached."""
@@ -238,3 +244,47 @@ def test_redact_handles_an_unknown_key_shape():
     got = fum._redact("...events?apiKey=deadbeefdeadbeef&regions=eu")
     assert "deadbeef" not in got
     assert "regions=eu" in got
+
+
+def test_no_key_means_no_request_and_no_error(monkeypatch, caplog):
+    """Running without an Odds API key is a supported state. The listing was
+    asked anyway, with an empty ``apiKey``: a 401 logged as ERROR by every
+    morning and evening run."""
+    monkeypatch.setattr(fum, "API_KEY", "")
+    monkeypatch.setattr(fum.requests, "get", lambda *a, **k: pytest.fail("asked the Odds API with no key"))
+    monkeypatch.setattr(fum, "check_rate_limit", lambda *a, **k: (True, ""))
+    with caplog.at_level("WARNING"):
+        assert fum._fetch_league_events("serie_a") == ([], False)
+        assert fum.get_upcoming_matches(["serie_a"], with_status=True) == ([], False)
+    assert caplog.records == []
+
+
+def test_the_daily_run_lists_fixtures_only_when_it_can_and_must(real_event, tmp_path, monkeypatch):
+    """`scheduler.refresh_odds_api_fixture_list`: nothing asked with no key or
+    with a file under a day old; a listing that comes back empty writes nothing
+    and claims nothing (the run logged "Fixtures refreshed" either way)."""
+    import os
+    import time
+
+    from scripts.data import odds_fetcher as of
+    from scripts.pipeline import scheduler as sched
+
+    out = tmp_path / "matches.json"
+    monkeypatch.setattr(fum, "OUTPUT_PATH", out)
+    asked = []
+    listing = [fum._event_to_match(real_event, "serie_a")]
+    monkeypatch.setattr(fum, "get_upcoming_matches", lambda *a, **k: asked.append(1) or list(listing))
+
+    monkeypatch.setattr(of, "API_KEY", "")
+    assert sched.refresh_odds_api_fixture_list() is None and asked == [] and not out.exists()
+
+    monkeypatch.setattr(of, "API_KEY", "test-key")
+    assert sched.refresh_odds_api_fixture_list() == 1 and asked == [1] and out.exists()
+    assert sched.refresh_odds_api_fixture_list() is None and asked == [1], "a fresh file is left alone"
+
+    old = time.time() - 30 * 3600
+    os.utime(out, (old, old))
+    listing.clear()                                   # the API lists nothing
+    before = out.read_text()
+    assert sched.refresh_odds_api_fixture_list() is None and asked == [1, 1]
+    assert out.read_text() == before, "an empty listing does not replace the file"

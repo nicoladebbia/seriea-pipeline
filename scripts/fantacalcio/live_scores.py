@@ -30,11 +30,25 @@ from pathlib import Path
 
 import pandas as pd
 
+from config.settings import get_current_season
+
 ROOT = Path(__file__).resolve().parents[2]
 CACHE = ROOT / "data" / "fantacalcio" / "voti"
 URL = "https://www.fantacalcio.it/voti-fantacalcio-serie-a/{season}/{rnd}"
 
 LIST_DEFAULT = 0          # 0 = Fantacalcio Italia, 1 = Statistico, 2 = Gazzetta
+
+
+def fanta_season() -> str:
+    """The season being played as fantacalcio.it writes it: "2026-27".
+
+    Read from the calendar at every call. It was the literal "2026-27" in the
+    tracker and the forecast ledger: from August 2027 the tracker would have
+    scored last season's rounds again and the advisor read last season's round
+    files as "this season's form", with nothing to say so.
+    """
+    first, second = get_current_season().split("-")
+    return f"{first}-{second[-2:]}"
 
 # Verified by reconciliation, not by reading the rules page. See module docstring.
 BONUS = {

@@ -32,13 +32,16 @@ import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 
-from config.settings import DATA_DIR
-from scraper.transfermarkt import TM_HEADERS
+from config.settings import DATA_DIR, atomic_write_json, atomic_write_parquet
+from scraper.transfermarkt import LEAGUE_TEAMS_TM, SERIE_A_TEAMS_TM, TM_HEADERS
 
 log = logging.getLogger(__name__)
 
 INJURIES_DIR = DATA_DIR / "external" / "injuries"
-INJURIES_DIR.mkdir(parents=True, exist_ok=True)
+# A day's list that could not be taken is asked for again after this long, not
+# by every run in between (the morning, evening and incremental runs all ask).
+SCRAPE_RETRY_HOURS = 6
+ATTEMPT_FILE = ".last_attempt.json"
 
 # Transfermarkt base URL
 TM_BASE = "https://www.transfermarkt.com"
@@ -59,61 +62,12 @@ ESPN_HEADERS = {
     "Referer": "https://www.espn.com/soccer/",
 }
 
-# Serie A team IDs on Transfermarkt (team_name -> (slug, verein_id))
-SERIE_A_TEAMS_TM: dict[str, tuple[str, int]] = {
-    "Atalanta": ("atalanta-bc", 800),
-    "Bologna": ("fc-bologna", 1025),
-    "Cagliari": ("cagliari-calcio", 1390),
-    "Como": ("como-1907", 1047),
-    "Cremonese": ("us-cremonese", 3898),
-    "Empoli": ("fc-empoli", 749),
-    "Fiorentina": ("acf-fiorentina", 430),
-    "Genoa": ("genoa-cfc", 252),
-    "Inter": ("inter-milan", 46),
-    "Juventus": ("juventus-fc", 506),
-    "Lazio": ("ss-lazio", 398),
-    "Lecce": ("us-lecce", 1005),
-    "Milan": ("ac-milan", 5),
-    "Napoli": ("ssc-napoli", 6195),
-    "Parma": ("parma-calcio-1913", 130),
-    "Pisa": ("ac-pisa-1909", 1029),
-    "Roma": ("as-roma", 12),
-    "Sassuolo": ("us-sassuolo-calcio", 6574),
-    "Torino": ("torino-fc", 416),
-    "Udinese": ("udinese-calcio", 410),
-    "Verona": ("hellas-verona", 276),
-}
-
-# Premier League team IDs on Transfermarkt (team_name -> (slug, verein_id))
-EPL_TEAMS_TM: dict[str, tuple[str, int]] = {
-    "Arsenal": ("arsenal-fc", 11),
-    "Aston Villa": ("aston-villa", 405),
-    "Bournemouth": ("afc-bournemouth", 989),
-    "Brentford": ("brentford-fc", 1148),
-    "Brighton": ("brighton-amp-hove-albion", 1237),
-    "Chelsea": ("chelsea-fc", 631),
-    "Crystal Palace": ("crystal-palace", 873),
-    "Everton": ("everton-fc", 29),
-    "Fulham": ("fulham-fc", 931),
-    "Ipswich Town": ("ipswich-town", 677),
-    "Leicester City": ("leicester-city", 1003),
-    "Liverpool": ("liverpool-fc", 31),
-    "Manchester City": ("manchester-city", 281),
-    "Manchester United": ("manchester-united", 985),
-    "Newcastle United": ("newcastle-united", 762),
-    "Nottingham Forest": ("nottingham-forest", 703),
-    "Southampton": ("southampton-fc", 180),
-    "Sunderland": ("sunderland-afc", 289),
-    "Tottenham Hotspur": ("tottenham-hotspur", 148),
-    "West Ham United": ("west-ham-united", 379),
-    "Wolverhampton Wanderers": ("wolverhampton-wanderers", 543),
-}
-
-# League -> TM mapping registry
-LEAGUE_TEAMS_TM: dict[str, dict[str, tuple[str, int]]] = {
-    "serie_a": SERIE_A_TEAMS_TM,
-    "premier_league": EPL_TEAMS_TM,
-}
+# The Transfermarkt ids are scraper.transfermarkt's (team -> (slug, verein id)),
+# every Serie A club since 2005-06, checked against the league's own pages.
+# This module kept a second table of 24 clubs until 2026-12-06: the fix of
+# 2026-12-04 (Cremonese is 2239, Pisa 4172) landed on the other one alone, so
+# the injury list of either club would have been asked of somebody else's page
+# the season they came back up.
 
 # ESPN team IDs for Serie A (corrected — no duplicates)
 SERIE_A_TEAMS_ESPN: dict[str, int] = {
@@ -382,6 +336,48 @@ def scrape_team_injuries_espn(team: str) -> list[PlayerInjury]:
         return []
 
 
+def clubs_this_season(league: str = "serie_a") -> set[str]:
+    """This season's clubs, from the calendar and the match table
+    (``match_timing.clubs_of_season``); empty when neither holds the season.
+
+    It read the match table alone, which has no row of a season until its first
+    match: for three weeks of every August the whole id table was scraped, the
+    relegated clubs included, and a promoted club with no id was named by
+    nobody."""
+    from scripts.utils.match_timing import clubs_of_season
+
+    return clubs_of_season(league=league)
+
+
+def teams_to_scrape(league: str = "serie_a") -> list[str]:
+    """The clubs playing this season that have a Transfermarkt id on file.
+
+    The id table is kept by hand and outlives a season: in 2026-27 it still
+    listed four relegated clubs (scraped for nobody) and lacked Frosinone, Monza
+    and Venezia (never scraped, so their absentees were never listed). A club
+    in the league with no id is named in a WARNING here and by
+    ``health_check.check_transfermarkt_ids_on_file``; with no season on file
+    the whole table is asked for, and the log says so.
+    """
+    table = LEAGUE_TEAMS_TM.get(league, SERIE_A_TEAMS_TM)
+    playing = clubs_this_season(league)
+    if not playing:
+        log.warning(
+            "Injuries: the season's clubs are not on file (no calendar, no played match): "
+            "asking for every club in the id table (%d)",
+            len(table),
+        )
+        return list(table)
+    unknown = sorted(playing - set(table))
+    if unknown:
+        log.warning(
+            "Injuries: no Transfermarkt id on file for %s - not scraped "
+            "(add the club to scraper.transfermarkt.SERIE_A_TEAMS_TM)",
+            ", ".join(unknown),
+        )
+    return [team for team in table if team in playing]
+
+
 def scrape_all_injuries(delay: float = 2.5, league: str = "serie_a") -> pd.DataFrame:
     """Scrape injury data for all teams in a given league.
 
@@ -397,7 +393,7 @@ def scrape_all_injuries(delay: float = 2.5, league: str = "serie_a") -> pd.DataF
         DataFrame with all current injuries
     """
     tm_mapping = LEAGUE_TEAMS_TM.get(league, SERIE_A_TEAMS_TM)
-    current_teams = list(tm_mapping.keys())
+    current_teams = teams_to_scrape(league)
 
     # Override rate limiter interval if caller passed a custom delay
     _tm_limiter._min_interval = max(delay, 2.0)
@@ -470,24 +466,61 @@ def scrape_all_injuries(delay: float = 2.5, league: str = "serie_a") -> pd.DataF
     # Save to cache (league-specific filename for non-Serie A)
     suffix = f"_{league}" if league != "serie_a" else ""
     cache_path = INJURIES_DIR / f"injuries{suffix}_{date.today().isoformat()}.parquet"
-    df.to_parquet(cache_path, index=False)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)  # here, not at import
+    atomic_write_parquet(cache_path, df, index=False)
     log.info(f"Saved {len(df)} injuries to {cache_path}")
 
     return df
 
 
-def get_current_injuries(auto_scrape: bool = False, league: str = "serie_a") -> pd.DataFrame:
-    """Get the most recent injury data from cache.
+def _attempted_recently(league: str) -> bool:
+    """Was the day's list asked for in the last ``SCRAPE_RETRY_HOURS``?"""
+    try:
+        import json
 
-    Checks for cached data from today or recent days.
-    Does NOT auto-scrape to avoid blocking web requests.
+        asked = json.loads((INJURIES_DIR / ATTEMPT_FILE).read_text()).get(league)
+        last = datetime.fromisoformat(asked)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return (now_utc() - last).total_seconds() < SCRAPE_RETRY_HOURS * 3600
+
+
+def _mark_attempt(league: str) -> None:
+    path = INJURIES_DIR / ATTEMPT_FILE
+    try:
+        import json
+
+        state = json.loads(path.read_text())
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, ValueError):
+        state = {}
+    state[league] = now_utc().isoformat()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(path, state)
+
+
+def get_current_injuries(auto_scrape: bool = False, league: str = "serie_a") -> pd.DataFrame:
+    """The day's injury list: today's snapshot, taken now when there is none
+    and ``auto_scrape`` allows it, else the newest of the last seven days.
+
+    A snapshot is a DAY's list. Until 2026-12-05 one was taken only when no
+    file of the last seven days existed, so the list was refreshed once a week:
+    the line-up predictor drops a list more than two days old, and for four
+    days of seven nobody was left out of an eleven for injury (and the archive
+    that is to bring the injury columns back grew one file a week).
+
+    A reader on a request path passes ``auto_scrape=False`` and never waits on
+    Transfermarkt. A day's list that could not be taken is asked for again
+    after ``SCRAPE_RETRY_HOURS``, not by every run in between.
 
     Args:
-        auto_scrape: If True, scrape fresh data when no cache exists (slow)
+        auto_scrape: take today's snapshot when it is not on file (slow: one
+            page per club)
         league: League key — "serie_a" or "premier_league".
 
     Returns:
-        DataFrame with current injuries (may be empty if no cache)
+        DataFrame with current injuries (may be empty if nothing is on file)
     """
     suffix = f"_{league}" if league != "serie_a" else ""
 
@@ -497,7 +530,16 @@ def get_current_injuries(auto_scrape: bool = False, league: str = "serie_a") -> 
         log.debug(f"Loading cached injuries from {today_cache}")
         return pd.read_parquet(today_cache)
 
-    # Check for recent cache — warn if stale, reject if too old
+    if auto_scrape and not _attempted_recently(league):
+        _mark_attempt(league)
+        log.info(f"No {league} injury list for today on file, taking it")
+        fresh = scrape_all_injuries(league=league)
+        if not fresh.empty:
+            return fresh
+        log.warning("Injuries: today's list could not be taken (no club page gave a row); "
+                    "the newest list on file is used, asked again in %dh", SCRAPE_RETRY_HOURS)
+
+    # The newest list of the last week — warn if stale, reject if too old
     for days_ago in range(1, 8):
         old_date = date.today() - timedelta(days=days_ago)
         old_cache = INJURIES_DIR / f"injuries{suffix}_{old_date.isoformat()}.parquet"
@@ -506,17 +548,12 @@ def get_current_injuries(auto_scrape: bool = False, league: str = "serie_a") -> 
                 log.warning("Injury cache is %d days old — data may be stale", days_ago)
             if days_ago >= 7:
                 log.warning("Injury cache is %d days old — too stale, returning empty", days_ago)
-                break  # fall through to auto_scrape or empty return
+                break
             log.debug(f"Loading cached injuries from {old_cache} ({days_ago}d old)")
             return pd.read_parquet(old_cache)
 
-    # No recent cache - only scrape if explicitly requested
-    if auto_scrape:
-        log.info(f"No recent {league} injury data found, scraping fresh data")
-        return scrape_all_injuries(league=league)
-    else:
-        log.debug(f"No {league} injury cache available, returning empty DataFrame")
-        return pd.DataFrame()
+    log.debug(f"No {league} injury list on file, returning empty DataFrame")
+    return pd.DataFrame()
 
 
 def get_injured_players(team: str, match_date: Optional[date] = None) -> list[str]:

@@ -59,7 +59,9 @@ def build_team_match_log(matches: pd.DataFrame | None = None) -> pd.DataFrame:
     # Derived columns
     log["result"] = log.apply(_result, axis=1)
     log["points"] = log["result"].map({"W": 3, "D": 1, "L": 0})
-    log["clean_sheet"] = (log["goals_conceded"] == 0).astype(int)
+    # An unplayed fixture row has no clean sheet to count: (NaN == 0) is False,
+    # which read as "conceded" in every rolling clean-sheet rate after it.
+    log["clean_sheet"] = (log["goals_conceded"] == 0).astype(float).where(log["goals_conceded"].notna())
 
     # Sort chronologically per team
     log["match_date"] = pd.to_datetime(log["match_date"], errors="coerce")

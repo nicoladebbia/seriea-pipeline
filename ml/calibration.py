@@ -492,6 +492,266 @@ class AutoCalibrator:
         return self
 
 
+# ---------------------------------------------------------------------------
+# Class-bias correction: what the 1X2 model is served through
+# ---------------------------------------------------------------------------
+# The 1X2 trainer weights the classes so that draws are found (draw recall), and
+# the raw model's probabilities carry that weighting: measured walk-forward on
+# 2026-12-05 over 1,274 matches it said home 32.3% / draw 35.1% / away 32.5%
+# where the matches went 41.0 / 26.9 / 32.1. Until that day the engine served it
+# through three isotonic curves fitted on ONE season (380 matches), a step
+# function with a bottom step of exactly 0: an away win at 0.000 in three of that
+# week's sixteen fixtures, a 0 on some outcome in 96 of the 1,274 walk-forward
+# matches (the outcome happened in 16), log-loss 1.386 against 1.001 raw (z +3.8).
+# The release gate scored the raw model, so neither number was what was served.
+#
+# The correction here is two numbers: a constant added to the draw's and the
+# away win's log-probability (the home win is the reference), fitted on earlier
+# folds only. Same matches: log-loss 0.980 (z -3.4 against raw), better in every
+# fold, accuracy 51.3% -> 53.5%, and a probability can never become 0 or 1.
+# The trainer measures it again at every retrain and ships it only while it
+# beats the raw model by CLASS_BIAS_Z on the walk-forward.
+CLASS_BIAS_Z = 2.5
+CLASS_BIAS_MIN_FIT = 200  # matches behind a fitted bias, and behind the verdict on it (one gate fold)
+
+
+def apply_class_bias(proba, bias) -> np.ndarray:
+    """softmax(log p + bias). ``proba`` is one row or many, classes H, D, A."""
+    p = np.clip(np.asarray(proba, dtype=float), 1e-12, 1.0)
+    z = np.log(p) + np.asarray(bias, dtype=float)
+    z = z - z.max(axis=-1, keepdims=True)
+    e = np.exp(z)
+    return e / e.sum(axis=-1, keepdims=True)
+
+
+def _match_log_loss(y: np.ndarray, proba: np.ndarray) -> np.ndarray:
+    p = np.clip(np.asarray(proba, dtype=float), 1e-15, 1.0)
+    return -np.log(p[np.arange(len(y)), np.asarray(y, dtype=int)])
+
+
+def fit_class_bias(y, proba) -> list[float]:
+    """[0, b_draw, b_away] minimising the multinomial log-loss of
+    ``apply_class_bias(proba, bias)`` against ``y`` (0 = H, 1 = D, 2 = A)."""
+    from scipy.optimize import minimize
+
+    y = np.asarray(y, dtype=int)
+    proba = np.asarray(proba, dtype=float)
+    hit = np.eye(N_CLASSES)[y]
+
+    def loss(theta):
+        q = apply_class_bias(proba, [0.0, theta[0], theta[1]])
+        return float(_match_log_loss(y, q).mean()), (q - hit)[:, 1:].mean(axis=0)
+
+    fitted = minimize(loss, x0=np.zeros(2), jac=True, method="BFGS")
+    return [0.0, round(float(fitted.x[0]), 4), round(float(fitted.x[1]), 4)]
+
+
+def _paired(diff: np.ndarray) -> tuple[float, float | None]:
+    """(mean, z) of per-match differences; no z on fewer than two or on no spread."""
+    spread = float(diff.std(ddof=1)) if len(diff) > 1 else 0.0
+    return float(diff.mean()), (float(diff.mean() / (spread / np.sqrt(len(diff)))) if spread > 0 else None)
+
+
+def class_bias_walk_forward(folds: list[dict]) -> dict:
+    """Score the class-bias correction walk-forward and say whether it ships.
+
+    ``folds``: the trainer's out-of-fold predictions in time order, each
+    ``{"y": ints, "proba": raw model, "market": de-vigged price or None}``.
+    A fold is corrected with the bias fitted on the folds BEFORE it (at least
+    CLASS_BIAS_MIN_FIT matches), and the corrected and raw log-loss are compared
+    match by match on those same rows. The bias that ships is fitted on every
+    fold. ``ships`` is False (the engine serves the raw model) unless the
+    correction is better by CLASS_BIAS_Z on at least CLASS_BIAS_MIN_FIT scored
+    matches: the ten matches of a season that has just started decide nothing.
+    """
+    raw, served, labels, prices = [], [], [], []
+    for k in range(1, len(folds)):
+        y_fit = np.concatenate([np.asarray(f["y"], dtype=int) for f in folds[:k]])
+        if len(y_fit) < CLASS_BIAS_MIN_FIT:
+            continue
+        bias = fit_class_bias(y_fit, np.vstack([f["proba"] for f in folds[:k]]))
+        fold = folds[k]
+        proba = np.asarray(fold["proba"], dtype=float)
+        raw.append(proba)
+        served.append(apply_class_bias(proba, bias))
+        labels.append(np.asarray(fold["y"], dtype=int))
+        market = fold.get("market")
+        prices.append(np.full(proba.shape, np.nan) if market is None else np.asarray(market, dtype=float))
+
+    out: dict = {"method": "class_bias", "bias": None, "ships": False, "bar_z": CLASS_BIAS_Z}
+    if not labels:
+        out["reason"] = f"no fold has {CLASS_BIAS_MIN_FIT} out-of-fold matches before it: nothing to measure a correction on"
+        return out
+
+    y = np.concatenate(labels)
+    raw_ll, served_ll = _match_log_loss(y, np.vstack(raw)), _match_log_loss(y, np.vstack(served))
+    diff, z = _paired(served_ll - raw_ll)
+    out["walk_forward"] = {
+        "n": int(len(y)),
+        "folds": len(labels),
+        "log_loss_raw": round(float(raw_ll.mean()), 4),
+        "log_loss_served": round(float(served_ll.mean()), 4),
+        "served_vs_raw": round(diff, 4),
+        "served_vs_raw_z": None if z is None else round(z, 2),
+        "accuracy_raw": round(float((np.vstack(raw).argmax(axis=1) == y).mean()), 4),
+        "accuracy_served": round(float((np.vstack(served).argmax(axis=1) == y).mean()), 4),
+    }
+    price = np.vstack(prices)
+    priced = np.isfinite(price).all(axis=1)
+    if priced.sum() >= CLASS_BIAS_MIN_FIT:
+        market_ll = _match_log_loss(y[priced], price[priced])
+        gap, gap_z = _paired(served_ll[priced] - market_ll)
+        out["walk_forward"]["vs_market"] = {
+            "n": int(priced.sum()),
+            "log_loss_served": round(float(served_ll[priced].mean()), 4),
+            "log_loss_market": round(float(market_ll.mean()), 4),
+            "served_vs_market": round(gap, 4),
+            "served_vs_market_z": None if gap_z is None else round(gap_z, 2),
+        }
+
+    all_y = np.concatenate([np.asarray(f["y"], dtype=int) for f in folds])
+    out["bias"] = fit_class_bias(all_y, np.vstack([f["proba"] for f in folds]))
+    out["n_fit"] = int(len(all_y))
+    if len(y) < CLASS_BIAS_MIN_FIT:
+        out["reason"] = (
+            f"scored on {len(y)} walk-forward matches, under the {CLASS_BIAS_MIN_FIT} a verdict needs: "
+            "the raw model is served"
+        )
+        return out
+    out["ships"] = bool(z is not None and z <= -CLASS_BIAS_Z)
+    out["reason"] = (
+        f"better than the raw model on {len(y)} walk-forward matches (z {z:+.2f})"
+        if out["ships"]
+        else f"not better than the raw model by z {CLASS_BIAS_Z} on {len(y)} walk-forward matches "
+        f"(z {'n/a' if z is None else format(z, '+.2f')}): the raw model is served"
+    )
+    return out
+
+
+def served_class_bias(metadata: dict | None) -> list[float] | None:
+    """The bias the engine applies: the metadata's, and only while it ships."""
+    block = (metadata or {}).get("calibration") or {}
+    bias = block.get("bias")
+    if block.get("method") == "class_bias" and block.get("ships") and isinstance(bias, list) and len(bias) == N_CLASSES:
+        return [float(b) for b in bias]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# The xG regressors' goal shift
+# ---------------------------------------------------------------------------
+# The engine took 0.09 off every home xG and 0.04 off every away xG, constants
+# "cross-validated on 2022-2025" on regressors that read the bookmaker's prices
+# and have since been replaced. Measured 2026-12-05 on the present regressors'
+# own 1,654 walk-forward matches: they do run high (home +0.145, away +0.063
+# goals), and a shift fitted on EARLIER folds only improves the Poisson deviance
+# by 0.018 a match, z -2.38 on 1,274 matches: short of the bar every other
+# correction here must clear, and worse in the season being played (3.08 goals
+# a match after 2.43). So the shift is measured by the trainer at every retrain,
+# written beside the models, and applied only while it ships; the constants are
+# gone. A lasting bias belongs in the regressors' frame, through their gate.
+GOAL_SHIFT_Z = 2.5
+GOAL_SHIFT_MIN_FIT = 200  # matches behind a fitted shift, and behind the verdict on it
+XG_FLOOR = 0.3            # the engine's own clip: an expected-goals number is never below it
+XG_CEIL = 4.0
+
+
+def poisson_deviance(goals, expected) -> np.ndarray:
+    """Per-row Poisson deviance of ``goals`` under the mean ``expected``."""
+    y = np.asarray(goals, dtype=float)
+    mu = np.clip(np.asarray(expected, dtype=float), 1e-6, None)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        term = np.where(y > 0, y * np.log(y / mu), 0.0)
+    return 2.0 * (term - (y - mu))
+
+
+def apply_goal_shift(expected, shift: float) -> np.ndarray:
+    """The engine's arithmetic: clip to [XG_FLOOR, XG_CEIL], take the shift off, floor again."""
+    clipped = np.clip(np.asarray(expected, dtype=float), XG_FLOOR, XG_CEIL)
+    return np.maximum(XG_FLOOR, clipped - float(shift))
+
+
+def goal_shift_walk_forward(folds: list[dict]) -> dict:
+    """Score a constant shift of the regressors' output walk-forward; say whether it ships.
+
+    ``folds``: out-of-fold predictions in time order, each ``{"pred_home",
+    "pred_away", "home_goals", "away_goals"}`` (arrays). A fold is shifted by
+    the mean error (predicted minus scored) of the folds BEFORE it, at least
+    GOAL_SHIFT_MIN_FIT matches, and the shifted and raw deviance are compared
+    match by match. ``shift`` is fitted on every fold; ``ships`` is False (the
+    engine serves the regressors as they are) unless the shift is better by
+    GOAL_SHIFT_Z on at least GOAL_SHIFT_MIN_FIT scored matches.
+    """
+    out: dict = {"method": "goal_shift", "shift": None, "ships": False, "bar_z": GOAL_SHIFT_Z}
+    if not folds:
+        out["reason"] = "no out-of-fold predictions: nothing to measure a shift on"
+        return out
+
+    def col(parts: list[dict], key: str) -> np.ndarray:
+        return np.concatenate([np.asarray(f[key], dtype=float) for f in parts])
+
+    raw, served = [], []
+    for k in range(1, len(folds)):
+        before = folds[:k]
+        if len(col(before, "home_goals")) < GOAL_SHIFT_MIN_FIT:
+            continue
+        shift_home = float((col(before, "pred_home") - col(before, "home_goals")).mean())
+        shift_away = float((col(before, "pred_away") - col(before, "away_goals")).mean())
+        fold = folds[k]
+        raw.append(
+            poisson_deviance(fold["home_goals"], apply_goal_shift(fold["pred_home"], 0.0))
+            + poisson_deviance(fold["away_goals"], apply_goal_shift(fold["pred_away"], 0.0))
+        )
+        served.append(
+            poisson_deviance(fold["home_goals"], apply_goal_shift(fold["pred_home"], shift_home))
+            + poisson_deviance(fold["away_goals"], apply_goal_shift(fold["pred_away"], shift_away))
+        )
+
+    out["shift"] = [
+        round(float((col(folds, "pred_home") - col(folds, "home_goals")).mean()), 4),
+        round(float((col(folds, "pred_away") - col(folds, "away_goals")).mean()), 4),
+    ]
+    out["n_fit"] = int(len(col(folds, "home_goals")))
+    if not raw:
+        out["reason"] = f"no fold has {GOAL_SHIFT_MIN_FIT} out-of-fold matches before it: the regressors are served as they are"
+        return out
+
+    raw_dev, served_dev = np.concatenate(raw), np.concatenate(served)
+    diff, z = _paired(served_dev - raw_dev)
+    out["walk_forward"] = {
+        "n": int(len(raw_dev)),
+        "folds": len(raw),
+        "deviance_raw": round(float(raw_dev.mean()), 4),
+        "deviance_served": round(float(served_dev.mean()), 4),
+        "served_vs_raw": round(diff, 4),
+        "served_vs_raw_z": None if z is None else round(z, 2),
+    }
+    if len(raw_dev) < GOAL_SHIFT_MIN_FIT:
+        out["reason"] = (
+            f"scored on {len(raw_dev)} walk-forward matches, under the {GOAL_SHIFT_MIN_FIT} a verdict needs: "
+            "the regressors are served as they are"
+        )
+        return out
+    out["ships"] = bool(z is not None and z <= -GOAL_SHIFT_Z)
+    out["reason"] = (
+        f"better than the regressors as they are on {len(raw_dev)} walk-forward matches (z {z:+.2f})"
+        if out["ships"]
+        else f"not better than the regressors as they are by z {GOAL_SHIFT_Z} on {len(raw_dev)} walk-forward matches "
+        f"(z {'n/a' if z is None else format(z, '+.2f')}): they are served as they are"
+    )
+    return out
+
+
+def served_goal_shift(metadata: dict | None) -> tuple[float, float]:
+    """(home, away) goals the engine takes off the regressors' output: the
+    metadata's shift, and only while it ships; otherwise nothing."""
+    block = (metadata or {}).get("calibration") or {}
+    shift = block.get("shift")
+    if block.get("method") == "goal_shift" and block.get("ships") and isinstance(shift, list) and len(shift) == 2:
+        return float(shift[0]), float(shift[1])
+    return 0.0, 0.0
+
+
 def fit_calibrator_from_cv(
     X: pd.DataFrame,
     y: pd.Series,

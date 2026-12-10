@@ -6,7 +6,7 @@ There are two models to ask about, and they are not equally important.
 
 | | Files | Bets money? | Written by |
 |---|---|---|---|
-| **O/U classifiers (PRIMARY)** | `data/models/universal/over_under/ou_1_5_catboost_metadata.json`, `ou_2_5_catboost_metadata.json` | **Yes** — O/U Over + Alt O/U are the only enabled markets | `scripts/models/train_over_under.py` (weekly via `weekly_retrain` as an auxiliary model — self-gated vs the incumbent, runs whether or not the 1X2 ensemble is promoted — or via the scheduler) |
+| **O/U classifiers (PRIMARY)** | `data/models/universal/over_under/ou_1_5_catboost_metadata.json`, `ou_2_5_catboost_metadata.json` | **Yes** — O/U Over (lines 1.5 / 2.5) is the only enabled market, on paper until its price evidence passes | `scripts/models/train_over_under.py` (weekly via `weekly_retrain` as an auxiliary model — self-gated vs the incumbent, runs whether or not the 1X2 ensemble is promoted — or via the scheduler) |
 | 1X2 CatBoost (secondary) | `data/models/universal/catboost_no_odds_metadata.json` | No — feeds dashboard, Telegram, fantacalcio | `scripts/models/retrain_no_odds_catboost.py` |
 
 Neither file is ever edited by hand. Markdown numbers go stale within hours of a retrain — JSON metadata does not.
@@ -20,6 +20,17 @@ python3 scripts/diagnostics/print_model_status.py
 It prints the O/U section first (per line: holdout vs naive, calibration gap, the last
 promotion decision, realised CLV/ROI on settled O/U bets from the journal), then the 1X2
 section. Quote from that output.
+
+Three lines of each O/U block answer the questions that matter before any number:
+
+- **Money** — whether the line stakes real money or paper, and why (`data/betting/market_promotion.json`).
+  A line is on paper until the trainer's benchmark says it beats the market price or its settled paper
+  record clears the promotion bar. No evaluated state reads as paper, never as real.
+- **vs market** — the model's out-of-fold log-loss against the de-vigged pre-match price on the same
+  matches (`market_benchmark` in the metadata). "Beats naive" is not an edge; this line is the bar.
+- **Last retrain: HELD** — printed when the most recent retrain was turned away by the gate. The served
+  file keeps saying PROMOTED with the date of the older retrain; the refusal sits in
+  `over_under/candidate/` and this line shows both on the same holdout.
 
 ## O/U metadata fields
 

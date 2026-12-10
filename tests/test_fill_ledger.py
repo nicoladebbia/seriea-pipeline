@@ -30,8 +30,11 @@ import scripts.pipeline.notify as N  # noqa: E402
 
 
 @pytest.fixture
-def journal(monkeypatch):
-    """Synthetic in-memory journal; writes captured, disk untouched."""
+def journal(monkeypatch, tmp_path):
+    """Synthetic in-memory journal; writes captured, disk untouched. The
+    journal PATH moves too: the fill functions take the journal lock, and the
+    lock file lives next to whatever JOURNAL_PATH names."""
+    monkeypatch.setattr(J, "JOURNAL_PATH", tmp_path / "bet_journal.json")
     fake = {"metadata": {}, "bets": {
         "B1": {"bet_id": "B1", "status": "pending", "odds": 1.92, "stake": 25.0,
                "match": "Milan vs Venezia", "date": "2026-08-28"},

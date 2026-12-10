@@ -77,7 +77,9 @@ def test_price_book_maps_every_specimen_naming_convention():
     assert book[("btts", "yes", None, None)]["odds"] == 1.85
     assert book[("double_chance", "1X", None, None)]["odds"] == 1.3
     # team names -> sides; best across books; Draw kept
-    assert book[("h2h_h1", "away", None, None)] == {"odds": 4.51, "book": "Pinnacle", "avg": 4.38, "n_books": 2}
+    assert book[("h2h_h1", "away", None, None)] == {
+        "odds": 4.51, "book": "Pinnacle", "avg": 4.38, "n_books": 2,
+        "source": "the-odds-api.com", "priced_at": EVENT["fetched_at"]}
     assert book[("h2h_h1", "draw", None, None)]["odds"] == 2.17
     assert book[("totals_h1", "over", 0.5, None)]["odds"] == 1.46       # .5 and 1.0 lines are distinct keys
     assert book[("totals_h1", "over", 1.0, None)]["odds"] == 2.13
@@ -86,11 +88,14 @@ def test_price_book_maps_every_specimen_naming_convention():
     assert book[("correct_score", "1-0", None, None)]["odds"] == 7.68
     assert book[("correct_score", "0-2", None, None)]["odds"] == 19.01
     assert book[("player_goal_scorer_anytime", "yes", None, "goncalo matias ramos")] == \
-        {"odds": 3.5, "book": "William Hill", "avg": 3.4, "n_books": 2}
+        {"odds": 3.5, "book": "William Hill", "avg": 3.4, "n_books": 2,
+         "source": "the-odds-api.com", "priced_at": EVENT["fetched_at"]}
     assert book[("player_shots", "over", 1.5, "francisco conceicao")]["odds"] == 1.36
     assert book[("player_assists", "over", 0.5, "francisco conceicao")]["odds"] == 3.75
     # first-half BTTS / double chance: 'Yes'/'No' and '<Home> or Draw' naming, best across books
-    assert book[("btts_h1", "yes", None, None)] == {"odds": 4.57, "book": "Pinnacle", "avg": 4.335, "n_books": 2}
+    assert book[("btts_h1", "yes", None, None)] == {
+        "odds": 4.57, "book": "Pinnacle", "avg": 4.335, "n_books": 2,
+        "source": "the-odds-api.com", "priced_at": EVENT["fetched_at"]}
     assert book[("btts_h1", "no", None, None)]["odds"] == 1.22
     assert book[("double_chance_h1", "1X", None, None)]["odds"] == 1.19
     assert book[("double_chance_h1", "X2", None, None)]["odds"] == 1.67
@@ -240,7 +245,65 @@ def test_journal_lean_keeps_two_players_apart_and_carries_extra(tmp_path, monkey
     assert b["market"] == "player_shots" and b["selection"] == "Gonçalo Ramos Over 0.5"
     assert b["stake"] == 10.0 and b["pipeline_status"] == "pick:lean"
     assert b["extra"] == {"bet_type": "Tiri totali del giocatore", "player": "Gonçalo Ramos", "team": "Milan",
-                          "source": "player_floors", "tier": "A", "side": "over", "line": 0.5, "lineup": None, "start_pct": None}
+                          "source": "player_floors", "tier": "A", "side": "over", "line": 0.5, "lineup": None, "start_pct": None,
+                          # a candidate with no price stamp: kept, settled, and not a price a bet could be taken at
+                          "takeable_price": False, "price_source": None, "priced_at": None}
+
+
+def test_every_price_says_who_published_it_and_when():
+    """The bulk row holds its own stamp, the extras file one for the file, a
+    per-event capture is the Odds API's at its fetch time."""
+    odds = dict(ODDS, source="football-data.co.uk", priced_at="2026-09-04T14:39:27+00:00")
+    stamp = P._extra_stamp({"source": "the-odds-api.com (per-event endpoint)", "fetched_at": "2026-09-06T18:10:00+00:00"})
+    assert stamp == {"source": "the-odds-api.com", "priced_at": "2026-09-06T18:10:00+00:00"}
+    # a lean capture keeps another slot's rows: a kept match is dated by when ITS
+    # lines were bought, never by the later capture; a match in this capture by
+    # the read time (the writer stamps `captured` with the clock, the file with the read)
+    merged = {"source": "the-odds-api.com (per-event endpoint)", "fetched_at": "2026-09-06T18:10:00+00:00",
+              "captured": {"Roma vs Lazio": "2026-09-06T17:25:00+00:00", "Juventus vs AC Milan": "2026-09-06T18:12:00+00:00"}}
+    assert P._extra_stamp(merged, "Roma vs Lazio")["priced_at"] == "2026-09-06T17:25:00+00:00"
+    assert P._extra_stamp(merged, "Juventus vs AC Milan")["priced_at"] == "2026-09-06T18:10:00+00:00"
+    assert P._extra_stamp(merged, "Genoa vs Torino")["priced_at"] == "2026-09-06T18:10:00+00:00"
+    assert P._extra_stamp({}, "Roma vs Lazio") == {"source": None, "priced_at": None}
+    book = P.build_price_book(odds, EXTRA, EVENT, extra_stamp=stamp)
+    assert all("_from" not in e and "source" in e and "priced_at" in e for e in book.values())
+    bulk, extras, event = book[("h2h", "home", None, None)], book[("btts", "yes", None, None)], book[("h2h_h1", "away", None, None)]
+    assert (bulk["source"], bulk["priced_at"]) == ("football-data.co.uk", "2026-09-04T14:39:27+00:00")
+    assert (extras["source"], extras["priced_at"]) == ("the-odds-api.com", "2026-09-06T18:10:00+00:00")
+    assert (event["source"], event["priced_at"]) == ("the-odds-api.com", EVENT["fetched_at"])
+    assert book[("totals", "over", 4.5, None)]["source"] == "the-odds-api.com"     # an alternate line is the extras file's
+    assert book[("totals", "over", 2.5, None)]["source"] == "football-data.co.uk"
+    # no stamp anywhere: the price is kept and carries none
+    bare = P.build_price_book(ODDS, EXTRA, None)
+    assert bare[("btts", "yes", None, None)]["source"] is None and bare[("btts", "yes", None, None)]["priced_at"] is None
+
+    rows = [_row("1x2 finale", "1", 50.0)]
+    P.annotate_rows(rows, book)
+    assert rows[0]["price_source"] == "football-data.co.uk" and rows[0]["priced_at"] == "2026-09-04T14:39:27+00:00"
+    assert P._pick_view(rows[0])["price_source"] == "football-data.co.uk"
+
+
+def test_a_paper_pick_records_whether_its_price_could_have_been_taken(tmp_path, monkeypatch):
+    """With no Odds API key the slate is priced from the free fixtures file,
+    sampled a day or more before: a paper pick on it is settled like any other
+    and must say what its price was."""
+    monkeypatch.setattr(P, "PICKS_JOURNAL_PATH", tmp_path / "picks_journal.json")
+    from scripts.betting.bet_journal import _load_journal
+
+    now = datetime(2026, 12, 5, 16, 30, tzinfo=UTC)
+    lean = {"market_key": "h2h", "bet_type": "1x2 finale", "selection": "2", "probability_pct": 66.0,
+            "edge_pct": 0.3, "odds": 1.52, "book": "best of market", "tier": "A", "source": "ensemble"}
+    cases = {
+        "Frosinone vs Inter": ("football-data.co.uk", "2026-12-04T14:39:27+00:00", False),   # a published sample, 26h old
+        "Napoli vs Lecce": ("the-odds-api.com", "2026-12-05T16:05:00+00:00", True),          # a live capture, 25 min old
+        "Genoa vs Torino": ("the-odds-api.com", "2026-12-04T09:00:00+00:00", False),         # live source, stale
+        "Milan vs Parma": ("the-odds-api.com", None, False),                                 # undated: fail closed
+    }
+    for match, (source, priced_at, _) in cases.items():
+        P.journal_lean(match, "2026-12-05", dict(lean, price_source=source, priced_at=priced_at), "serie_a", placed_at=now)
+    bets = _load_journal(P.PICKS_JOURNAL_PATH)["bets"].values()
+    assert {b["match"]: b["extra"]["takeable_price"] for b in bets} == {m: want for m, (_, _, want) in cases.items()}
+    assert all(b["extra"]["price_source"] == cases[b["match"]][0] for b in bets)
 
 
 # ---- grading -------------------------------------------------------------------
@@ -536,13 +599,13 @@ def test_slate_prices_player_rows_too(monkeypatch, tmp_path):
                           "home_team": "A", "away_team": "B"}]}
         if getattr(path, "name", "") == "predictions.json" else default))
     monkeypatch.setattr(mm, "assemble_market_inputs", lambda *a, **k: {"pred": {}, "goal_pred": None, "ext": None,
-                                                                        "btts": None, "players": None, "sim": None,
+                                                                        "players": None, "sim": None,
                                                                         "halves_gate": None, "kickoff_utc": None,
                                                                         "league": "serie_a"})
     monkeypatch.setattr(mm, "build_match_markets", lambda *a, **k: {
         "markets": [], "players": [{"group": "Giocatori", "bet_type": "Assist giocatore", "selection": "Sì",
                                     "player": "Federico Dimarco", "probability_pct": 23.0, "tier": "C", "source": "s"}]})
-    monkeypatch.setattr(P, "build_price_book", lambda *a: {
+    monkeypatch.setattr(P, "build_price_book", lambda *a, **k: {
         ("player_assists", "over", 0.5, "federico dimarco"): {"odds": 4.5, "book": "WH", "avg": 4.5, "n_books": 1}})
     out = P.build_picks("serie_a", journal=False)
     (line,) = out["picks"]
@@ -566,11 +629,11 @@ def test_slate_drops_a_match_that_has_kicked_off(monkeypatch, tmp_path):
                                        "Bologna vs Sassuolo": {"commence_time": "2026-09-06T16:00:00Z"}}},
     }.get(getattr(path, "name", ""), default))
     monkeypatch.setattr(mm, "assemble_market_inputs", lambda *a, **k: {"pred": {}, "goal_pred": None, "ext": None,
-                                                                        "btts": None, "players": None, "sim": None,
+                                                                        "players": None, "sim": None,
                                                                         "halves_gate": None, "kickoff_utc": None,
                                                                         "league": "serie_a"})
     monkeypatch.setattr(mm, "build_match_markets", lambda *a, **k: {"markets": [], "players": []})
-    monkeypatch.setattr(P, "build_price_book", lambda *a: {})
+    monkeypatch.setattr(P, "build_price_book", lambda *a, **k: {})
     out = P.build_picks("serie_a", journal=False, now=now)
     assert [p["match"] for p in out["picks"]] == ["Bologna vs Sassuolo"]
 
@@ -613,7 +676,7 @@ def test_player_rows_come_from_the_official_sheet_when_it_exists(monkeypatch, tm
     # names come back in the pms spelling, resolved by accent-folded match
     assert away["Éderson"]["lineup"] == "confirmed" and away["Éderson"]["is_starter"] and away["Éderson"]["player_id"] == 2
     assert away["Mario Pašalić"]["is_starter"] is False and away["Mario Pašalić"]["start_pct"] == 0.0
-    assert away["Atalanta 3"]["player_id"] is None and away["Atalanta 3"]["position"] == "M"
+    assert away["Atalanta 3"]["player_id"] is None and away["Atalanta 3"]["position"] is None
 
     # a partial sheet (fewer than MIN_CONFIRMED_XI names) is not an XI: fall back
     conf.write_text(json.dumps({"matches": {"Roma vs Atalanta": {"home_lineup": ["Paulo Dybala"], "away_lineup": ["Éderson"]}}}))
@@ -622,37 +685,38 @@ def test_player_rows_come_from_the_official_sheet_when_it_exists(monkeypatch, tm
 
 
 def test_uncertain_starter_is_priced_as_a_start_sub_mixture(monkeypatch):
-    """A predicted-XI starter at 72% is priced 0.72 × P(starts) + 0.28 × P(sub,
-    20'), not at full minutes; a certain starter, a confirmed starter and a
-    bench entry are untouched."""
+    """A man of a predicted squad is priced P(starts) × starter + the rest ×
+    substitute (20'): a starter at 72% and a bench man at 30% alike. A starter
+    at 100%, a bench man at 0% and a confirmed sheet are priced as listed."""
     import pandas as pd
 
     import scripts.betting.player_predictions as pp
     calls = []
 
-    def fake_predict(*, player_name, is_starter=True, proj_minutes=None, **kw):
-        calls.append((player_name, is_starter, proj_minutes))
+    def fake_predict(*, player_name, is_starter=True, **kw):
+        calls.append((player_name, is_starter))
         p = 0.6 if is_starter else 0.2
         one = {"label": "x", "prob": p, "odds_implied": round(1 / p, 2), "source": "player",
                "calibrated": False, "expected": 2.0 if is_starter else 0.5,
                "split": {"1h": p / 2, "2h": p / 2, "both": None, "exp_1h": 1.0, "exp_2h": 1.0, "timing": "measured"}}
-        return {"player_name": player_name, "proj_minutes": 80.0 if is_starter else proj_minutes,
+        return {"player_name": player_name, "proj_minutes": 80.0 if is_starter else pp.SUB_MINUTES,
                 "markets": {k: dict(one, split=dict(one["split"])) for k in pp.TARGETS}}
     monkeypatch.setattr(pp, "predict_player_markets", fake_predict)
-    monkeypatch.setattr(pp, "start_calibration", lambda: [(0.0, 0.0), (1.0, 1.0)])   # identity: arithmetic only
     monkeypatch.setattr(pp, "_get_floor_calibration", lambda pms: None)
-    monkeypatch.setattr(pp, "_get_dispersion", lambda pms: None)
-    monkeypatch.setattr(pp, "_get_possession", lambda pms, league: (None, None))
     pms = pd.DataFrame({"player_name": [], "player_id": [], "position": [], "date": []})
     away = [
-        {"player_name": "Mario Pašalić", "player_id": 1, "position": "M", "is_starter": True, "proj_minutes": 75.0,
+        {"player_name": "Mario Pašalić", "player_id": 1, "position": "M", "is_starter": True,
          "lineup": "predicted", "xi_status": "likely", "start_pct": 72.0},
-        {"player_name": "Éderson", "player_id": 2, "position": "M", "is_starter": True, "proj_minutes": 80.0,
+        {"player_name": "Éderson", "player_id": 2, "position": "M", "is_starter": True,
          "lineup": "predicted", "xi_status": "certain", "start_pct": 100.0},
-        {"player_name": "Ademola Lookman", "player_id": 3, "position": "F", "is_starter": True, "proj_minutes": None,
+        {"player_name": "Ademola Lookman", "player_id": 3, "position": "F", "is_starter": True,
          "lineup": "confirmed", "xi_status": "confirmed", "start_pct": 100.0},
-        {"player_name": "Nicolò Zaniolo", "player_id": 4, "position": "F", "is_starter": False, "proj_minutes": 12.0,
-         "lineup": "predicted", "xi_status": None, "start_pct": 30.0},
+        {"player_name": "Nicolò Zaniolo", "player_id": 4, "position": "F", "is_starter": False,
+         "lineup": "predicted", "xi_status": "rotation", "start_pct": 30.0},
+        {"player_name": "Marco Sportiello", "player_id": 5, "position": "G", "is_starter": False,
+         "lineup": "predicted", "xi_status": "rotation", "start_pct": 0.0},
+        {"player_name": "Marten de Roon", "player_id": 6, "position": "M", "is_starter": False,
+         "lineup": "confirmed", "xi_status": "confirmed", "start_pct": 0.0},
     ]
     out = pp.predict_match_players("Roma", "Atalanta", [], away, pms=pms, base_rates={})
     by = {p["player_name"]: p for p in out["away_players"]}
@@ -662,11 +726,19 @@ def test_uncertain_starter_is_priced_as_a_start_sub_mixture(monkeypatch):
     assert m["split"]["1h"] == round(0.72 * 0.3 + 0.28 * 0.1, 4) and m["split"]["timing"] == "measured"
     assert by["Mario Pašalić"]["start_mix"] == 0.72 and by["Mario Pašalić"]["proj_minutes"] == round(0.72 * 80 + 0.28 * 20, 1)
     assert by["Mario Pašalić"]["lineup"] == "predicted" and by["Mario Pašalić"]["start_pct"] == 72.0
-    for name in ("Éderson", "Ademola Lookman", "Nicolò Zaniolo"):
-        assert "start_mix" not in by[name]          # identity map: a 100% starter is not mixed
-    assert by["Éderson"]["markets"]["shots_o15"]["prob"] == 0.6 and by["Nicolò Zaniolo"]["markets"]["shots_o15"]["prob"] == 0.2
-    # exactly one extra (sub-branch) call, for the uncertain starter only
-    assert [c for c in calls if c[1] is False and c[2] == pp.SUB_FALLBACK_MINUTES] == [("Mario Pašalić", False, 20.0)]
+    # the bench man who starts three times in ten: the same rule, from the other side
+    z = by["Nicolò Zaniolo"]
+    assert z["markets"]["shots_o15"]["prob"] == round(0.3 * 0.6 + 0.7 * 0.2, 4) == 0.32
+    assert z["start_mix"] == 0.3 and z["proj_minutes"] == round(0.3 * 80 + 0.7 * 20, 1)
+    for name in ("Éderson", "Ademola Lookman", "Marco Sportiello", "Marten de Roon"):
+        assert "start_mix" not in by[name]          # 100%, 0% and a confirmed sheet: priced as listed
+    assert by["Éderson"]["markets"]["shots_o15"]["prob"] == 0.6
+    assert by["Marco Sportiello"]["markets"]["shots_o15"]["prob"] == 0.2
+    assert by["Marten de Roon"]["markets"]["shots_o15"]["prob"] == 0.2
+    # one extra call for each man who was mixed, in the branch he is not listed in
+    assert [c for c in calls if c[0] == "Mario Pašalić"] == [("Mario Pašalić", True), ("Mario Pašalić", False)]
+    assert [c for c in calls if c[0] == "Nicolò Zaniolo"] == [("Nicolò Zaniolo", False), ("Nicolò Zaniolo", True)]
+    assert len(calls) == 8
 
 
 def test_player_who_never_entered_is_void_not_pending(tmp_path, monkeypatch):
@@ -716,75 +788,45 @@ def test_player_who_never_entered_is_void_not_pending(tmp_path, monkeypatch):
     assert by["Gianluca Scamacca Over 0.5"]["status"] == "won"
 
 
-def test_calibrated_start_prob_interpolates_and_clips():
-    import scripts.betting.player_predictions as pp
-    knots = [(0.0, 0.10), (0.5, 0.30), (0.72, 0.43), (1.0, 0.83)]
-    assert pp.calibrated_start_prob(72.0, knots) == 0.43
-    assert round(pp.calibrated_start_prob(61.0, knots), 4) == round(0.30 + 0.13 * (0.11 / 0.22), 4)
-    assert pp.calibrated_start_prob(100.0, knots) == 0.83 and pp.calibrated_start_prob(150.0, knots) == 0.83
-    assert pp.calibrated_start_prob(0.0, knots) == 0.10
-    assert pp.calibrated_start_prob(72.0, []) == 0.72 and pp.calibrated_start_prob(72.0, None) in (0.72,) or True
-
-
-def test_every_predicted_starter_is_mixed_through_the_measured_calibration(monkeypatch):
-    """A 'certain' 100% starter really starts ~83% of the time (measured): he is
-    mixed too. The card shows the calibrated probability the price used."""
+def test_a_predicted_starter_is_mixed_at_the_predictors_own_start_probability(monkeypatch):
+    """The line-up predictor's start% is measured on the record (what it calls
+    90% starts 91%), so the price is mixed at that number. The predictor it
+    replaced was overconfident in every bucket and went through an isotonic map
+    fitted on an archive of its own predictions; that map is gone with it."""
     import pandas as pd
 
     import scripts.betting.player_predictions as pp
 
-    def fake_predict(*, player_name, is_starter=True, proj_minutes=None, **kw):
+    def fake_predict(*, player_name, is_starter=True, **kw):
         p = 0.6 if is_starter else 0.2
         one = {"label": "x", "prob": p, "odds_implied": 1.67, "source": "player", "calibrated": False,
                "expected": 2.0 if is_starter else 0.5, "split": None}
-        return {"player_name": player_name, "proj_minutes": 80.0 if is_starter else proj_minutes,
-                "markets": {k: dict(one) for k in pp.TARGETS}}
+        return {"player_name": player_name, "role": pp.STARTER if is_starter else pp.SUB,
+                "proj_minutes": 80.0 if is_starter else pp.SUB_MINUTES, "markets": {k: dict(one) for k in pp.TARGETS}}
     monkeypatch.setattr(pp, "predict_player_markets", fake_predict)
-    monkeypatch.setattr(pp, "start_calibration", lambda: [(0.0, 0.1), (0.72, 0.43), (1.0, 0.83)])
     monkeypatch.setattr(pp, "_get_floor_calibration", lambda pms: None)
-    monkeypatch.setattr(pp, "_get_dispersion", lambda pms: None)
-    monkeypatch.setattr(pp, "_get_possession", lambda pms, league: (None, None))
-    away = [{"player_name": "Mario Pašalić", "player_id": 1, "position": "M", "is_starter": True, "proj_minutes": 75.0,
+    away = [{"player_name": "Mario Pašalić", "player_id": 1, "position": "M", "is_starter": True,
              "lineup": "predicted", "xi_status": "likely", "start_pct": 72.0},
-            {"player_name": "Éderson", "player_id": 2, "position": "M", "is_starter": True, "proj_minutes": 80.0,
-             "lineup": "predicted", "xi_status": "certain", "start_pct": 100.0}]
+            # the predictor's gate has not passed: the eleven is listed with no probability
+            {"player_name": "Éderson", "player_id": 2, "position": "M", "is_starter": True,
+             "lineup": "predicted", "xi_status": None, "start_pct": None}]
     out = pp.predict_match_players("Roma", "Atalanta", [], away, pms=pd.DataFrame(), base_rates={})
     by = {p["player_name"]: p for p in out["away_players"]}
-    assert by["Mario Pašalić"]["start_prob"] == 0.43
-    assert by["Mario Pašalić"]["markets"]["shots_o15"]["prob"] == round(0.43 * 0.6 + 0.57 * 0.2, 4)
-    assert by["Éderson"]["start_prob"] == 0.83 and by["Éderson"]["markets"]["shots_o15"]["prob"] == round(0.83 * 0.6 + 0.17 * 0.2, 4)
+    assert by["Mario Pašalić"]["start_prob"] == 0.72 and by["Mario Pašalić"]["role"] == pp.MIXED
+    assert by["Mario Pašalić"]["markets"]["shots_o15"]["prob"] == round(0.72 * 0.6 + 0.28 * 0.2, 4)
+    # nothing claimed for him: priced as a starter, like the last eleven
+    assert by["Éderson"]["start_prob"] is None and by["Éderson"]["role"] == pp.STARTER
+    assert by["Éderson"]["markets"]["shots_o15"]["prob"] == 0.6
 
 
-def test_measure_start_calibration_joins_archives_to_the_next_fixture(tmp_path, monkeypatch):
-    """Refit path: archive (no dates, home/away only) -> next played fixture between
-    the clubs -> start% vs is_starter; unknown names dropped; too few rows -> no table."""
-    import json
-
-    import pandas as pd
-
+def test_a_predicted_side_lists_no_probability_the_predictor_did_not_write():
     import scripts.betting.player_predictions as pp
-    monkeypatch.setattr(pp, "_START_CALIBRATION_PATH", tmp_path / "start_calibration.json")
-    arch = tmp_path / "lineup_history"
-    arch.mkdir()
-
-    def xi(names_pct):
-        return {"predicted_xi": [{"name": n, "start_pct": s} for n, s in names_pct], "bench": []}
-    doc = {"matches": {"Roma vs Atalanta": {"home_team": "Roma", "away_team": "Atalanta",
-                                            "home_lineup": xi([("Paulo Dybala", 95.0), ("Ghost Player", 90.0)]),
-                                            "away_lineup": xi([("Mario Pasalic", 72.0), ("Éderson", 95.0)])}}}
-    (arch / "predictions_20260905_080000.json").write_text(json.dumps(doc))
-    (arch / "predictions_20260820_080000.json").write_text(json.dumps(doc))   # >10 days before: ignored
-    pms = pd.DataFrame({
-        "date": ["2026-09-05"] * 3, "team": ["Roma", "Atalanta", "Atalanta"], "opponent": ["Atalanta", "Roma", "Roma"],
-        "is_home": [True, False, False], "player_name": ["Paulo Dybala", "Éderson", "Mario Pašalić"],
-        "is_starter": [True, True, False]})
-    res = pp.measure_start_calibration(arch, pms, min_rows=3)
-    assert res["n"] == 3 and res["knots"] and (tmp_path / "start_calibration.json").exists()
-    assert res["brier_calibrated"] <= res["brier_raw"]
-    table = json.loads((tmp_path / "start_calibration.json").read_text())
-    assert table["knots"][-1][0] == 1.0 and 0.0 <= table["knots"][-1][1] <= 1.0
-    thin = pp.measure_start_calibration(arch, pms, min_rows=50, write=False)
-    assert thin["knots"] is None and "3 joined rows" in thin["reason"]
+    side = {"predicted_xi": [{"name": "A", "player_id": 1, "position": "F", "status": "likely", "start_pct": 81.5},
+                             {"name": "B", "player_id": 2, "position": "D", "status": None, "start_pct": None}],
+            "bench": [{"name": "C", "player_id": 3, "position": "M", "status": "rotation", "start_pct": 22.0}]}
+    rows = pp.lineup_entries(side)
+    assert [(r["player_name"], r["is_starter"], r["start_pct"]) for r in rows] == [("A", True, 81.5), ("B", True, None), ("C", False, 22.0)]
+    assert {r["lineup"] for r in rows} == {"predicted"}
 
 
 def test_t30_journals_every_in_band_angle_not_just_the_headline(monkeypatch, tmp_path):
@@ -802,7 +844,7 @@ def test_t30_journals_every_in_band_angle_not_just_the_headline(monkeypatch, tmp
         "odds_full.json": {"matches": {"Bologna vs Sassuolo": {"commence_time": "2026-09-06T16:00:00Z"}}},
     }.get(getattr(path, "name", ""), default))
     monkeypatch.setattr(mm, "assemble_market_inputs", lambda *a, **k: {"pred": {}, "goal_pred": None, "ext": None,
-                                                                        "btts": None, "players": None, "sim": None,
+                                                                        "players": None, "sim": None,
                                                                         "halves_gate": None, "kickoff_utc": None,
                                                                         "league": "serie_a"})
     monkeypatch.setattr(mm, "build_match_markets", lambda *a, **k: {
@@ -814,7 +856,7 @@ def test_t30_journals_every_in_band_angle_not_just_the_headline(monkeypatch, tmp
                      "probability_pct": 23.0, "tier": "C", "source": "s"},                                  # +3.5 exotic
                     {"group": "Giocatori", "bet_type": "Tiri totali del giocatore", "selection": "Over 0.5",
                      "player": "Federico Dimarco", "probability_pct": 80.0, "tier": "A", "source": "s"}]})  # -3.3
-    monkeypatch.setattr(P, "build_price_book", lambda *a: {
+    monkeypatch.setattr(P, "build_price_book", lambda *a, **k: {
         ("h2h", "home", None, None): {"odds": 2.0, "book": "b", "avg": 2.0, "n_books": 10},
         ("totals", "over", 2.5, None): {"odds": 2.0, "book": "b", "avg": 2.0, "n_books": 10},
         ("btts", "yes", None, None): {"odds": 1.95, "book": "b", "avg": 1.95, "n_books": 10},

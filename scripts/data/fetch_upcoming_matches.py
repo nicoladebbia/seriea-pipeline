@@ -127,7 +127,17 @@ def _fetch_league_events(league: str) -> tuple[list[dict[str, Any]], bool]:
     """
     sport_key = _resolve_sport_key(league)
 
-    ok, msg = check_rate_limit()
+    # No key, no request. Running without one is a supported state (said once
+    # per process by odds_fetcher.check_api_key; the season calendar is the
+    # fixture list): until 2026-12-05 this asked anyway, with `apiKey=` empty,
+    # and every morning and evening run logged the 401 as an ERROR.
+    if not API_KEY:
+        return [], False
+
+    # The listing is free, so only an empty allowance stops it (critical tier):
+    # as a routine call it was refused below the soft stop, and the fixture
+    # list then went stale for the rest of the month over a request that costs 0.
+    ok, msg = check_rate_limit(critical=True)
     if not ok:
         log.error("Rate limit: %s", msg)
         return [], False

@@ -1,10 +1,11 @@
-"""Import historical match data from football-data.co.uk CSVs.
+"""Start the match table from football-data.co.uk's season files.
 
-football-data.co.uk provides match results, shots, fouls, cards, corners,
-and betting odds for all top European leagues. This module converts that data
-into our matches.parquet schema so it can be used by the feature pipeline.
-
-Supports: Serie A, Premier League, La Liga, Bundesliga, Ligue 1.
+football-data.co.uk publishes results, shots, fouls, cards and corners for
+every Serie A season since 2005-06. ``import_all_historical`` writes them into
+``data/parsed/matches.parquet`` for a folder that has no match table (or lacks
+whole seasons); the ESPN record (``scripts.data.build_espn_record``) fills the
+rest and adds every match played since. It is run by hand
+(``python cli.py import-historical``), never by a scheduled job.
 
 Columns available from football-data.co.uk:
   Date, Time, HomeTeam, AwayTeam, FTHG, FTAG, FTR,
@@ -27,7 +28,7 @@ import time
 
 import pandas as pd
 
-from config.settings import DATA_DIR, DEFAULT_LEAGUE, LEAGUES, SEASONS
+from config.settings import DEFAULT_LEAGUE, LEAGUES, SEASONS, atomic_write_parquet, get_current_season
 from config.team_names import normalize_team
 from scraper.odds import download_odds
 from storage.paths import parsed_path
@@ -154,6 +155,9 @@ def import_historical_season(
         log.warning("No data available for %s %s", league_name, season)
         return pd.DataFrame()
 
+    # A line with no clubs or no date is not a match (the files end in blank lines)
+    raw = raw.dropna(subset=["HomeTeam", "AwayTeam", "Date"]).copy()
+
     # Normalize team names
     raw["home_team"] = raw["HomeTeam"].apply(normalize_team)
     raw["away_team"] = raw["AwayTeam"].apply(normalize_team)
@@ -162,7 +166,10 @@ def import_historical_season(
     raw["match_date"] = pd.to_datetime(
         raw["Date"], format="mixed", dayfirst=True, errors="coerce"
     )
-    raw = raw.sort_values("match_date").reset_index(drop=True)
+    raw = raw.dropna(subset=["match_date"]).sort_values("match_date").reset_index(drop=True)
+    if raw.empty:
+        log.warning("No dated match in the %s %s file", league_name, season)
+        return pd.DataFrame()
 
     # Compute matchweek: count each team's matches chronologically
     team_match_count: dict[str, int] = {}
@@ -277,89 +284,81 @@ def import_historical_season(
     return matches
 
 
-def import_all_historical(
-    seasons: list[str] | None = None,
-    leagues: list[str] | None = None,
-    delay: float = 1.0,
-) -> pd.DataFrame:
-    """Import historical data for multiple seasons and leagues.
+def _seasons_on_the_site() -> list[str]:
+    """Every season from the first on record through the one being played."""
+    first, last = int(SEASONS[0][:4]), int(get_current_season()[:4])
+    return [f"{year}-{year + 1}" for year in range(first, last + 1)]
 
-    Merges with existing matches.parquet, avoiding duplicates.
 
-    Args:
-        seasons: list of season strings. Defaults to SEASONS[:-1].
-        leagues: list of league keys. Defaults to all LEAGUES.
-        delay: seconds between downloads to be polite to server.
+def _table_lock():
+    """The match table has one writer at a time: the lock the ESPN record's
+    refresh holds (three scheduled jobs write the same file)."""
+    from scripts.data.build_espn_record import refresh_lock
+
+    return refresh_lock()
+
+
+def import_all_historical(seasons: list[str] | None = None, delay: float = 1.0) -> dict:
+    """Add football-data.co.uk's Serie A matches that are not on file to the match table.
+
+    For a folder with no match table, or one missing whole seasons. A match
+    already on file is never touched and never added again: the same pairing
+    of the same season is that match, whatever day each feed gives it
+    (football-data has Roma v Inter on 2012-02-04, ESPN on the 5th; the key
+    ``build_espn_record.update_matches`` uses). Serie A only: the table is one
+    league's, and until 2026-12-06 this function's default was every league in
+    ``config.settings.LEAGUES``.
+
+    ``seasons`` defaults to every season through the one being played (no
+    list to keep up to date). Returns ``rows`` in the table afterwards,
+    ``added``, ``on_file`` (matches of the files that were already there),
+    ``seasons`` read, and ``unreadable``: season -> why it gave nothing. A
+    table on disk that cannot be read raises: it is not started over.
     """
-    if seasons is None:
-        # Import all seasons except the latest (which we may have from FBref)
-        seasons = SEASONS[:-1]
+    from scripts.data.build_espn_record import match_results
 
-    if leagues is None:
-        leagues = list(LEAGUES.keys())
-
-    # Load existing matches
+    seasons = seasons or _seasons_on_the_site()
     matches_path = parsed_path("matches")
-    if matches_path.exists():
-        existing = pd.read_parquet(matches_path)
-        existing_ids = set(existing["match_id"])
-        log.info("Existing matches: %d", len(existing))
-    else:
-        existing = pd.DataFrame()
-        existing_ids = set()
+    report: dict = {"rows": 0, "added": 0, "on_file": 0, "seasons": 0, "unreadable": {}}
 
-    all_new = []
-    for league in leagues:
-        league_code, league_name = LEAGUES[league]
-        log.info("--- Importing %s ---", league_name)
+    read: list[pd.DataFrame] = []
+    for season in seasons:
+        df = import_historical_season(season, league=DEFAULT_LEAGUE)
+        time.sleep(delay)  # the site is asked only for a season not on disk; be polite when it is
+        if df.empty:
+            report["unreadable"][season] = "no file for the season"
+            continue
+        report["seasons"] += 1
+        read.append(df)
 
-        for season in seasons:
-            df = import_historical_season(season, league=league)
-            if df.empty:
-                continue
-            # Remove any duplicates with existing data
-            new_only = df[~df["match_id"].isin(existing_ids)]
-            if len(new_only) > 0:
-                all_new.append(new_only)
-                log.info("  %s %s: %d new matches", league_name, season, len(new_only))
-            else:
-                log.info("  %s %s: already imported", league_name, season)
+    with _table_lock():
+        existing = pd.read_parquet(matches_path) if matches_path.exists() else pd.DataFrame()
+        report["rows"] = len(existing)
+        if not read:
+            return report
+        found = pd.concat(read, ignore_index=True)
+        if existing.empty:
+            new = found
+        else:
+            ids = set(existing["match_id"])
+            pairings = set(zip(existing["season"].astype(str), existing["home_team"], existing["away_team"], strict=True))
+            held = found["match_id"].isin(ids) | pd.Series(
+                [key in pairings for key in zip(found["season"], found["home_team"], found["away_team"], strict=True)],
+                index=found.index,
+            )
+            new = found[~held]
+        report["on_file"] = len(found) - len(new)
+        if new.empty:
+            log.info("Every match of the %d season file(s) is on file: nothing written", report["seasons"])
+            return report
 
-            # Be polite to the server
-            time.sleep(delay)
-
-    if not all_new:
-        log.info("No new historical matches to import")
-        return existing
-
-    new_df = pd.concat(all_new, ignore_index=True)
-
-    # Merge with existing
-    if not existing.empty:
-        # Add league/data_source to existing if missing
-        if "data_source" not in existing.columns:
-            existing["data_source"] = "fbref"
-        if "league" not in existing.columns:
-            existing["league"] = "serie_a"
-        if "league_name" not in existing.columns:
-            existing["league_name"] = "Serie A"
-        result = pd.concat([existing, new_df], ignore_index=True)
-    else:
-        result = new_df
-
-    # Sort by date
-    result["_sort_date"] = pd.to_datetime(result["match_date"], errors="coerce")
-    result = result.sort_values("_sort_date").reset_index(drop=True)
-    result.drop(columns=["_sort_date"], inplace=True)
-
-    # Save
-    result.to_parquet(matches_path, index=False)
-    log.info(
-        "Matches table: %d total (%d new from %d leagues) saved to %s",
-        len(result),
-        len(new_df),
-        len(leagues),
-        matches_path,
-    )
-
-    return result
+        # a column the season files leave empty takes the table's own type
+        result = new if existing.empty else pd.concat([existing, new.dropna(axis=1, how="all")], ignore_index=True)
+        result["match_date"] = pd.to_datetime(result["match_date"], errors="coerce")
+        result = result.sort_values(["match_date", "match_id"]).reset_index(drop=True)
+        result["result"] = match_results(result)
+        atomic_write_parquet(matches_path, result)
+        report["rows"], report["added"] = len(result), len(new)
+    log.info("Match table: %d rows (%d added from %d season file(s)) at %s",
+             report["rows"], report["added"], report["seasons"], matches_path)
+    return report

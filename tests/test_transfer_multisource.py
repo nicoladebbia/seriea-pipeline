@@ -17,7 +17,13 @@ import pandas as pd
 import pytest
 
 from scraper.transfermarkt import _parse_transfers_page
-from scraper.wiki_transfers import _clean_fee, _derive_window, _parse_date, _parse_wiki_page
+from scraper.wiki_transfers import _clean_fee, _derive_window, _parse_date, _parse_wiki_page, wiki_pages
+
+# The league of 2026-27 as the Transfermarkt competition page names it.
+SERIE_A_2026 = {
+    "Atalanta", "Bologna", "Cagliari", "Como", "Fiorentina", "Frosinone", "Genoa", "Inter", "Juventus", "Lazio",
+    "Lecce", "Milan", "Monza", "Napoli", "Parma", "Roma", "Sassuolo", "Torino", "Udinese", "Venezia",
+}
 
 
 # --- 1 & 2: TM parser (synthetic HTML matching the verified /plus/1 layout) ---
@@ -88,7 +94,7 @@ _WIKI_HTML = """
 def test_wiki_rowspan_date_carry() -> None:
     # The 2nd row has only 4 cells (its date is rowspan-merged from the row above).
     # It must be KEPT with the inherited date (both rows touch a Serie A club).
-    rows = _parse_wiki_page(_WIKI_HTML)
+    rows = _parse_wiki_page(_WIKI_HTML, SERIE_A_2026)
     names = {r["player_name"] for r in rows}
     assert "Manor Solomon" in names
     assert "Second Signing" in names  # the 4-cell inherited-date row (→ Bologna)
@@ -107,10 +113,53 @@ def test_wiki_keeps_promoted_clubs() -> None:
     <tr><td>4 July 2026</td><td>Relegated Move</td><td>Cremonese</td><td>Bari</td><td>Free</td></tr>
     </table>
     """
-    rows = _parse_wiki_page(html)
+    rows = _parse_wiki_page(html, SERIE_A_2026)
     names = {r["player_name"] for r in rows}
     assert "New Signing" in names        # → Venezia (promoted, in the league)
     assert "Relegated Move" not in names  # Cremonese→Bari, both now Serie B
+
+
+def test_wiki_clubs_are_the_seasons_own_under_any_spelling() -> None:
+    """The club set was typed for 2026-27 in Wikipedia's spellings: the next
+    season's promoted clubs would have lost their signings with no error."""
+    html = """
+    <table class="wikitable">
+    <tr><th>Date</th><th>Name</th><th>Moving from</th><th>Moving to</th><th>Fee</th></tr>
+    <tr><td>3 July 2027</td><td>To A Promoted Club</td><td>Ajax</td><td>Palermo</td><td>€2m</td></tr>
+    <tr><td>4 July 2027</td><td>Long Spelling</td><td>Ajax</td><td>Inter Milan</td><td>Free</td></tr>
+    <tr><td>4 July 2027</td><td>Hellas</td><td>Hellas Verona</td><td>Ajax</td><td>Free</td></tr>
+    <tr><td>5 July 2027</td><td>Second Team</td><td>Ajax</td><td>Milan Futuro</td><td>Free</td></tr>
+    <tr><td>5 July 2027</td><td>Went Down</td><td>Ajax</td><td>Venezia</td><td>Free</td></tr>
+    </table>
+    """
+    next_season = (SERIE_A_2026 - {"Venezia", "Monza", "Frosinone"}) | {"Palermo", "Verona", "Bari"}
+    names = {r["player_name"] for r in _parse_wiki_page(html, next_season)}
+    assert names == {"To A Promoted Club", "Long Spelling", "Hellas"}
+
+
+def test_wiki_pages_are_the_seasons_own_windows_first() -> None:
+    """One season's two titles were typed; any other season had no page. And
+    the winter page typed for 2026-27 was the winter BEFORE it (January 2026),
+    so January 2027's moves would never have been read. Titles checked on the
+    live pages 2026-12-06: "summer 2026" is May to September 2026, "winter
+    2025–26" January and February 2026."""
+    from datetime import date
+
+    dash = "%E2%80%93"
+    summer = "List_of_Italian_football_transfers_summer_2026"
+    own_winter = f"List_of_Italian_football_transfers_winter_2026{dash}27"
+    winter_before = f"List_of_Italian_football_transfers_winter_2025{dash}26"
+    # Before its January the season's own winter page does not exist (404).
+    assert wiki_pages("2026-2027", date(2026, 7, 14)) == [summer, winter_before]
+    assert wiki_pages("2026-2027", date(2026, 12, 31)) == [summer, winter_before]
+    assert wiki_pages("2026-2027", date(2027, 1, 1)) == [summer, own_winter, winter_before]
+    assert wiki_pages("2031-2032", date(2032, 1, 10)) == [
+        "List_of_Italian_football_transfers_summer_2031",
+        f"List_of_Italian_football_transfers_winter_2031{dash}32",
+        f"List_of_Italian_football_transfers_winter_2030{dash}31",
+    ]
+    # A century's last season: two digits, zero-padded.
+    assert wiki_pages("2099-2100", date(2100, 1, 10))[1].endswith(f"winter_2099{dash}00")
 
 
 def test_wiki_clean_fee() -> None:

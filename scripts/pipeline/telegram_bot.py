@@ -19,12 +19,15 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
+from typing import NamedTuple
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -35,11 +38,11 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from config.settings import atomic_write_json
+from config.settings import atomic_write_json, env_value, in_test_process
+from scripts.utils import service_code
 from scripts.utils.match_timing import now_local, timedelta
 
 LOG_DIR = PROJECT_ROOT / "logs"
-LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -48,10 +51,12 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 log = logging.getLogger("telegram-bot")
 log.setLevel(logging.INFO)
 
-# File handler
-_fh = logging.FileHandler(LOG_DIR / "telegram-bot.log")
-_fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-log.addHandler(_fh)
+# File handler (never in a test process: importing the bot must not open the live log)
+if not in_test_process():
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    _fh = logging.FileHandler(LOG_DIR / "telegram-bot.log")
+    _fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(_fh)
 
 # Console handler (for interactive use)
 _ch = logging.StreamHandler()
@@ -62,26 +67,10 @@ log.addHandler(_ch)
 # Environment helpers
 # ---------------------------------------------------------------------------
 
-def _load_env() -> dict[str, str]:
-    """Load all env vars from .env file."""
-    env = {}
-    env_file = PROJECT_ROOT / ".env"
-    if env_file.exists():
-        with open(env_file) as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, _, v = line.partition("=")
-                    env[k.strip()] = v.strip()
-    return env
-
-
 def _get_env(name: str) -> str:
-    """Get env var from os.environ or .env file."""
-    val = os.environ.get(name)
-    if val:
-        return val
-    return _load_env().get(name, "")
+    """A name from the environment, else from the .env file as it stands now
+    (`config.settings.env_value`: the one rule, never the file in a test)."""
+    return env_value(name)
 
 
 # ---------------------------------------------------------------------------
@@ -316,14 +305,34 @@ class ConversationManager:
     def get_messages(self) -> list[dict]:
         return list(self._history)
 
+    def ends_on_tool_results(self) -> bool:
+        """The last entry is a tool round's results: a question that was not answered."""
+        last = self._history[-1] if self._history else {}
+        return last.get("role") == "user" and isinstance(last.get("content"), list)
+
     def clear(self):
         self._history.clear()
         # Preserve league_filter across clear
         self._save()
 
     def _trim(self):
-        if len(self._history) > MAX_CONVERSATION_MESSAGES:
-            self._history[:] = self._history[-MAX_CONVERSATION_MESSAGES:]
+        """Keep the last MAX_CONVERSATION_MESSAGES, opening on a question.
+
+        A tool exchange is two entries (the model's calls, their results), so a plain
+        cut to the last N can open the window on a tool result whose call was cut
+        away, and the API refuses that conversation whole ("unexpected `tool_use_id`
+        found in `tool_result` blocks", asked of it 2026-12-07): the question in hand
+        was answered "Something went wrong" until the window moved on. The window
+        opens on the first question typed inside it; with none, it is left as cut.
+        """
+        if len(self._history) <= MAX_CONVERSATION_MESSAGES:
+            return
+        kept = self._history[-MAX_CONVERSATION_MESSAGES:]
+        for i, entry in enumerate(kept):
+            if entry.get("role") == "user" and isinstance(entry.get("content"), str):
+                kept = kept[i:]
+                break
+        self._history[:] = kept
 
     def _save(self):
         try:
@@ -344,7 +353,12 @@ class ConversationManager:
             if _LEAGUE_PREFS_FILE.exists():
                 with open(_LEAGUE_PREFS_FILE) as f:
                     data = json.load(f)
-                self._league_filter = data.get("league_filter")
+                saved = data.get("league_filter")
+                # A filter saved while another league was active would empty
+                # /today and /bets for good: /league can no longer name it.
+                from config.leagues import ACTIVE_LEAGUES
+
+                self._league_filter = saved if saved in ACTIVE_LEAGUES else None
         except Exception as e:
             log.debug("Failed to load league pref: %s", e)
 
@@ -434,47 +448,6 @@ def _button(text: str, callback_data: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Persistent reply keyboard (bottom buttons)
-# ---------------------------------------------------------------------------
-
-# Map button labels → slash commands
-_REPLY_BUTTON_MAP: dict[str, str] = {
-    "💰 Bets": "/bets",
-    "📊 Bankroll": "/bankroll",
-    "⚽ Today": "/today",
-    "🔴 Live": "/live",
-    "🎯 Match": "/match",
-    "🏆 Parlays": "/parlays",
-    "📋 Summary": "/summary",
-    "📰 Digest": "/digest",
-    "⚽ XI": "/xi",
-    "🆚 Sfide": "/sfide",
-    "🎯 Picks": "/picks",
-    "📊 Record": "/record",
-    "📸 Formazioni": "/formazioni",
-}
-
-
-def _reply_keyboard() -> dict:
-    """Button grid, COLLAPSED by default (Nicola 2026-06-12: the old
-    persistent 9-button grid ate half the screen; full removal killed the
-    toggle too). one_time_keyboard + not persistent = the grid hides after
-    use and lives behind the keyboard toggle icon in the input bar — pops
-    up only when summoned. Slash commands also sit in the left ☰ menu.
-    2026-09-03: WC-era buttons replaced by the Serie A + fantacalcio set."""
-    return {
-        "keyboard": [
-            [{"text": "📸 Formazioni"}, {"text": "⚽ XI"}, {"text": "🆚 Sfide"}],
-            [{"text": "🎯 Picks"}, {"text": "⚽ Today"}, {"text": "💰 Bets"}],
-        ],
-        "resize_keyboard": True,
-        "one_time_keyboard": True,
-        "is_persistent": False,
-    }
-
-
-# WC-season command menu — populates Telegram's ☰ menu button at input-left.
-# ---------------------------------------------------------------------------
 # Command registry — ONE definition, three consumers
 # ---------------------------------------------------------------------------
 # Until 2026-09-07 the router handled ~27 commands, `_MENU_COMMANDS` registered
@@ -533,11 +506,9 @@ _COMMANDS: list[dict] = [
     {"command": "digest", "menu": "📰 Riassunto del giorno",
      "help": "riassunto del giorno",
      "group": _GROUP_BETTING, "in_menu": True},
-    {"command": "parlays", "menu": "", "help": "multiple (guardrail: max 3 legs)",
-     "group": _GROUP_BETTING, "in_menu": False},
     {"command": "fill", "menu": "", "help": "conferma una giocata (/fill 2 1.95)",
      "group": _GROUP_BETTING, "in_menu": False},
-    {"command": "league", "menu": "", "help": "filtro per lega (EPL, Serie A)",
+    {"command": "league", "menu": "", "help": "filtro per lega (solo con più leghe attive)",
      "group": _GROUP_BETTING, "in_menu": False},
     {"command": "summary", "menu": "", "help": "riepilogo settimanale a bottoni",
      "group": _GROUP_BETTING, "in_menu": False},
@@ -570,6 +541,117 @@ def _register_commands(token: str):
         log.warning("Failed to register command menu")
 
 
+# ---------------------------------------------------------------------------
+# The keyboard under the typing field
+# ---------------------------------------------------------------------------
+# Until 2026-12-07 this was six buttons typed by hand beside the registry (two
+# with the same icon, "Bets" under the icon the menu gives the bankroll), the
+# three fantacalcio ones on top, and the grid was sent again with EVERY answer.
+# A client opens a keyboard it is sent: the grid came up under each answer,
+# hid itself when a button was tapped (one_time_keyboard) and came up again
+# with the reply, on a phone where the answer is what is being read.
+#
+# Now: a button IS its command (the icon the menu shows for it and the
+# command's own name, so what is tapped is what could be typed), one row is the
+# match day and one is fantacalcio, in the order they are used, and the chat is
+# sent the keyboard once per layout. After that it stays where the person left
+# it: open, or put away with the keyboard icon. /start and /help send it again.
+
+_KEYBOARD_ROWS: tuple[tuple[str, ...], ...] = (
+    ("today", "picks", "bets", "live"),  # the match day: what is on, the angles, the money, the scores
+    ("xi", "sfide", "formazioni"),  # fantacalcio
+)
+# The one button in colour, the place to start (Bot API `style`: "primary" blue,
+# "success" green, "danger" red; a client that does not know it draws the button plain).
+_KEYBOARD_STYLES: dict[str, str] = {"today": "primary"}
+# Shown in the typing field while the keyboard is up (Telegram takes 1 to 64 characters):
+# the buttons are the commands, and this says the other thing the bot does.
+_KEYBOARD_PLACEHOLDER = "Ask about a team, a player or a match"
+_KEYBOARD_STATE_FILE = PROJECT_ROOT / "data" / ".telegram_keyboard.json"
+
+
+def _button_label(command: str) -> str:
+    """A button's text: the icon the menu shows for the command, and its name."""
+    row = next(c for c in _COMMANDS if c["command"] == command)
+    icon = row["menu"].split(" ", 1)[0]
+    return f"{icon} {command.upper() if len(command) <= 2 else command.capitalize()}"
+
+
+def _command_of_button(text: str) -> str | None:
+    """The slash command a tapped button stands for; None for anything else.
+
+    A button sends its text as a message: an icon, a space, a command's name
+    with a capital. Read that way a button of ANY layout is its command, also
+    one of a keyboard this code no longer sends and a phone still shows (the
+    table of labels this replaces knew the labels of one layout: the tap of an
+    older button went to the model as a question, at the price of one).
+
+    The icon must be a pictograph and the name must be written as a button
+    writes it: "- clear" or "? help" typed into the chat is a message, and the
+    first reading of this took any mark before a command's name for a tap
+    ("- clear" emptied the conversation).
+    """
+    icon, _, name = text.strip().partition(" ")
+    name = name.strip()
+    if not icon or not name or " " in name or not name[0].isupper():
+        return None
+    if any(ch.isalnum() for ch in icon) or not any(unicodedata.category(ch) == "So" for ch in icon):
+        return None
+    return f"/{name.lower()}" if name.lower() in ALL_COMMAND_NAMES else None
+
+
+def _reply_keyboard() -> dict:
+    """The keyboard as Telegram takes it. It stays up when a button is tapped
+    (no one_time_keyboard: a row that hides and comes back moves the chat twice
+    per tap) and it is not forced open (is_persistent off: the keyboard icon
+    puts it away)."""
+    rows = []
+    for commands in _KEYBOARD_ROWS:
+        row = []
+        for command in commands:
+            button = {"text": _button_label(command)}
+            if command in _KEYBOARD_STYLES:
+                button["style"] = _KEYBOARD_STYLES[command]
+            row.append(button)
+        rows.append(row)
+    return {
+        "keyboard": rows,
+        "resize_keyboard": True,
+        "one_time_keyboard": False,
+        "is_persistent": False,
+        "input_field_placeholder": _KEYBOARD_PLACEHOLDER,
+    }
+
+
+def _keyboard_layout(markup: dict) -> str:
+    """A layout's name on file: the markup itself, so any change to it is a new layout."""
+    return json.dumps(markup, sort_keys=True, ensure_ascii=False)
+
+
+def _keyboard_to_send(chat_id: str, *, asked_for: bool = False) -> dict | None:
+    """The keyboard, when this chat has not been sent this layout (or asked for
+    it); None when it has. A file that cannot be read sends it: once too often
+    is a keyboard that opens, never is a chat with last month's buttons."""
+    markup = _reply_keyboard()
+    if asked_for:
+        return markup
+    try:
+        sent = json.loads(_KEYBOARD_STATE_FILE.read_text())
+    except (OSError, ValueError):
+        return markup
+    if isinstance(sent, dict) and sent.get(str(chat_id)) == _keyboard_layout(markup):
+        return None
+    return markup
+
+
+def _keyboard_was_sent(chat_id: str, markup: dict) -> None:
+    """Keep that the chat holds this layout. Called only for a message Telegram took."""
+    try:
+        atomic_write_json(_KEYBOARD_STATE_FILE, {str(chat_id): _keyboard_layout(markup)}, indent=None)
+    except OSError as e:
+        log.warning("Keyboard layout not kept (%s): the next answer sends the keyboard again", e)
+
+
 def _edit_message(token: str, chat_id: str, message_id: int, text: str,
                   reply_markup: dict = None) -> bool:
     """Edit an existing message (keeps chat clean after button presses)."""
@@ -595,9 +677,11 @@ from web.advisor import (
     TOOL_DEFINITIONS,
     TOOL_HANDLERS,
     _build_system_prompt,
+    _number,
+    model_call_cost,
     _tool_get_bankroll_status,
+    _engine_verdicts,
     _tool_get_live_matches,
-    _tool_get_value_bets,
 )
 
 # Telegram-specific system prompt extension
@@ -605,14 +689,15 @@ _TELEGRAM_SYSTEM_ADDON = """
 
 ## TELEGRAM-SPECIFIC RULES
 You are responding on Telegram (mobile phone). Adjust accordingly:
-- Keep responses SHORT. The user is on a small screen. Max 15-20 lines.
+- Keep responses SHORT. The user is on a small screen: 80 to 120 words unless a breakdown is asked for.
 - NO tables — they don't render on Telegram. Use compact key: value lines.
 - NO long disclaimers. The user is experienced. Get to the point.
 - Use line breaks for readability. Dense paragraphs are hard on mobile.
-- Reference slash commands when relevant: "type /parlays to see today's picks"
+- Reference slash commands when relevant: "type /picks to see the best angle for each match"
 - The user already receives notifications about goals, settlements, value bets.
-  Don't repeat what they've already seen — add the INSIGHT they didn't get.
-- When recommending a bet, end with a clear verdict in one line.
+  Don't repeat a card they have already received.
+- When the question is about a bet, end with the engine's verdict on it in one line (Rule 7).
+  When it is about a team or a player, end on the football: no bet is suggested.
 - Format with Telegram HTML: <b>bold</b>, <i>italic</i>, <code>code</code>.
   Do NOT use Markdown formatting (*bold*, _italic_). Use HTML tags only.
 
@@ -722,53 +807,54 @@ def _build_telegram_prompt() -> str:
 _MODEL_SONNET = "claude-sonnet-5"
 _MODEL_HAIKU = "claude-haiku-4-5-20251001"
 
-_SONNET_PATTERNS = {
-    "analyz", "breakdown", "break down", "deep dive", "full analysis",
-    "should i bet", "worth betting", "place all", "parlay", "accumulator",
-    "strategy", "allocat", "bankroll review",
-    "compare", "who will win", "who is better", "best player",
-    "end of season", "who finishes", "predict the", "projection",
-    "injury impact", "form analysis", "why is",
-    "all matches", "this weekend", "best bets today",
-}
+# A typed message is the larger model's unless the WHOLE of it is a greeting, an
+# acknowledgement or a bare lookup. Until 2026-12-07 it was the smaller model's
+# unless a phrase from a list was in it, both lists matched as substrings: "How
+# is Inter doing?" matched neither and went to the smaller model, which read two
+# xG numbers the wrong way round ("lucked into a point" for the side that had
+# created more); "no" was in "Torino" and "Genoa", "hi" in "which". The first
+# repair kept the lists as whole words inside a short message and a floor of 15
+# characters: "How is Inter?" (13), "How are Inter's results lately?" ("results")
+# and "hi, how is Lautaro doing?" ("hi") still went to the smaller one. A word
+# of a question is a word of the question; only a message that IS the phrase is
+# small talk. The price of the difference is about four cents a question, inside
+# the day's budget.
+_SMALL_TALK = frozenset({
+    # greetings and acknowledgements
+    "hi", "hello", "hey", "ciao", "thanks", "thank you", "grazie", "ok", "okay", "yes", "no", "si", "sì",
+    "great", "perfect", "good", "nice", "cool",
+    # a bare lookup: the tool's answer is the whole answer
+    "score", "scores", "result", "results", "standings", "table", "classifica",
+    "bankroll", "balance", "roi", "odds", "live", "my bets", "pending bets",
+    "who plays", "who plays today", "what time", "kickoff", "kick off",
+    # a word about a bet the conversation is already holding
+    "place it", "place the bet", "settle", "cancel",
+})
+_NOT_A_WORD = re.compile(r"[^\w\s']+")
 
-_HAIKU_PATTERNS = {
-    "who plays", "today's match", "what time", "kickoff",
-    "score", "result", "standings", "table",
-    "bankroll", "balance", "roi",
-    "odds", "what are the odds",
-    "place it", "place the bet", "yes", "no",
-    "settle", "pending bets", "my bets",
-    "live", "cancel",
-    "hello", "hi", "hey", "thanks", "thank you",
-}
+
+def _is_small_talk(message: str) -> bool:
+    """Is the whole message one of the phrases above (punctuation and case aside)?"""
+    return " ".join(_NOT_A_WORD.sub(" ", message.lower()).split()) in _SMALL_TALK
 
 
 def _select_model(message: str, conversation: ConversationManager | None = None) -> str:
-    """Select model based on message content and conversation context."""
-    msg_lower = message.lower().strip()
+    """The model a typed message goes to: the smaller one for a greeting, an
+    acknowledgement or a bare lookup, the larger one for everything else."""
+    if not _is_small_talk(message):
+        return _MODEL_SONNET
 
-    # If in an ongoing deep conversation, stay on Sonnet
+    # A short follow-up to a long answer stays with the model that wrote it
     if conversation:
         recent = conversation.get_messages()
-        # If the last assistant message was from a Sonnet-level analysis,
-        # follow-up questions should also use Sonnet for coherence
-        if len(recent) >= 2 and len(msg_lower) < 30:
-            last_assistant = next((m for m in reversed(recent) if m["role"] == "assistant"), None)
-            if last_assistant and isinstance(last_assistant.get("content"), str):
-                if len(last_assistant["content"]) > 500:
-                    return _MODEL_SONNET
-
-    if len(msg_lower) < 15:
-        return _MODEL_HAIKU
-    for pattern in _SONNET_PATTERNS:
-        if pattern in msg_lower:
+        last_assistant = next((m for m in reversed(recent) if m["role"] == "assistant"), None)
+        if (
+            len(recent) >= 2
+            and last_assistant
+            and isinstance(last_assistant.get("content"), str)
+            and len(last_assistant["content"]) > 500
+        ):
             return _MODEL_SONNET
-    for pattern in _HAIKU_PATTERNS:
-        if pattern in msg_lower:
-            return _MODEL_HAIKU
-    if len(msg_lower) > 80 or ("?" in msg_lower and len(msg_lower) > 40):
-        return _MODEL_SONNET
     return _MODEL_HAIKU
 
 
@@ -813,27 +899,321 @@ _AI_USAGE_FILE = PROJECT_ROOT / "data" / "monitoring" / "tg_ai_usage.json"
 _AI_DAILY_CALLS = int(os.environ.get("TG_AI_DAILY_CALLS", "300"))
 
 
-def _ai_budget_ok() -> bool:
-    """Daily call cap on the bot's Claude usage — a runaway loop or a
-    flooded chat must not run an unbounded API bill. 300 calls/day is far
-    above any human usage; env TG_AI_DAILY_CALLS overrides."""
+# The day's budget in dollars (TG_AI_DAILY_USD), beside the count of questions. A count
+# is not a budget: one question is up to MAX_TOOL_ROUNDS requests, each with the whole
+# prompt in and up to `_MAX_TOKENS` out. The web chat's default (CHAT_DAILY_USD).
+_AI_DAILY_USD_DEFAULT = 2.0
+# Today's row as THIS process counted it: the budget's second source (`_ai_day`).
+_AI_COUNTED_HERE: dict = {}
+_AI_USAGE_LOCK = threading.Lock()
+
+
+def _ai_daily_usd() -> float:
+    """The day's limit in dollars: TG_AI_DAILY_USD, read when asked (a number of
+    dollars; anything else, "nan" and "inf" included, is the default, said in the log)."""
+    import math
+
+    raw = env_value("TG_AI_DAILY_USD").strip()
+    if not raw:
+        return _AI_DAILY_USD_DEFAULT
+    try:
+        typed = float(raw)
+    except ValueError:
+        typed = math.nan
+    if math.isfinite(typed):
+        return typed
+    log.warning("TG_AI_DAILY_USD is not a number of dollars (%r): the default, %.2f, applies",
+                raw, _AI_DAILY_USD_DEFAULT)
+    return _AI_DAILY_USD_DEFAULT
+
+
+def _ai_day() -> dict:
+    """Today's row of the bot's model usage, {"date", "calls", "usd"}: for each count the
+    larger of the file's and what this process counted. A file that cannot be read or
+    written is not "nothing spent": a budget that reads nothing never closes."""
     from datetime import date
+
     today = date.today().isoformat()
     try:
-        st = json.loads(_AI_USAGE_FILE.read_text())
+        on_file = json.loads(_AI_USAGE_FILE.read_text())
     except (OSError, ValueError):
-        st = {}
-    if st.get("date") != today:
-        st = {"date": today, "calls": 0}
-    if st["calls"] >= _AI_DAILY_CALLS:
-        return False
-    st["calls"] += 1
+        on_file = None
+    rows = [row for row in (on_file, _AI_COUNTED_HERE)
+            if isinstance(row, dict) and row.get("date") == today]
+    return {
+        "date": today,
+        "calls": max((int(_number(row.get("calls"))) for row in rows), default=0),
+        "usd": max((_number(row.get("usd")) for row in rows), default=0.0),
+    }
+
+
+def _ai_day_add(calls: int = 0, usd: float = 0.0) -> None:
+    """Add to today's row: in the process first, on the file second."""
+    with _AI_USAGE_LOCK:
+        day = _ai_day()
+        day["calls"] += calls
+        day["usd"] = round(day["usd"] + usd, 6)
+        _AI_COUNTED_HERE.clear()
+        _AI_COUNTED_HERE.update(day)
+        try:
+            _AI_USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(_AI_USAGE_FILE, day)
+        except OSError as e:
+            log.warning("The bot's usage file could not be written (%s): "
+                        "today's count is kept in this process only", e)
+
+
+def _ai_budget_refusal() -> str | None:
+    """What the chat is told when the day's budget is spent; None, and the question is
+    counted, when it is not.
+
+    Two limits, both per day: questions (TG_AI_DAILY_CALLS, 300: a runaway loop or a
+    flooded chat) and dollars (TG_AI_DAILY_USD). The dollars are asked before a
+    question, not between its rounds: a day ends at most one question over its limit.
+    """
+    day = _ai_day()
+    if day["calls"] >= _AI_DAILY_CALLS:
+        return (f"Limite giornaliero AI raggiunto ({_AI_DAILY_CALLS} chiamate). "
+                "Riparte a mezzanotte.")
+    limit = _ai_daily_usd()
+    if day["usd"] >= limit:
+        return (f"Limite giornaliero AI raggiunto (spesi ${day['usd']:.2f} su ${limit:.2f}). "
+                "Riparte a mezzanotte; TG_AI_DAILY_USD in .env lo alza.")
+    _ai_day_add(calls=1)
+    return None
+
+
+def _count_ai_spend(response, model: str) -> None:
+    """Add one model call's cost to today's row, priced by the model that ran. Never
+    raises: an answer is not lost to the counter, and a bug in it is an ERROR."""
     try:
-        _AI_USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(_AI_USAGE_FILE, st)
-    except OSError:
-        pass
-    return True
+        usage = getattr(response, "usage", None)
+        _ai_day_add(usd=model_call_cost(usage.to_dict() if usage is not None else {}, model))
+    except Exception:
+        log.exception("The bot's spend was not counted (a bug in the counter)")
+
+
+# The cap on one reply of the model, thinking included. A request with no `thinking`
+# field runs adaptive thinking on the Sonnet the bot names, and thinking is spent from
+# this cap: sized for a model that did not think (it was 4,096), the documented symptom
+# is an answer cut short, or a reply that is all thinking and no text. A cap costs
+# nothing until it is used. Haiku 4.5 does not think unless asked.
+_MAX_TOKENS = {_MODEL_SONNET: 16000, _MODEL_HAIKU: 2048}
+
+# What the chat is told when the model's turn ended with no text, by the API's reason.
+_NO_TEXT_REPLY = {
+    "max_tokens": ("The answer ran into its length limit before any of it was written. "
+                   "Ask again, or ask for less at once."),
+    "refusal": "The model declined to answer that one.",
+}
+_NO_TEXT_DEFAULT = "The model came back with an empty answer. Ask again."
+_CUT_SHORT_NOTE = "\n\n<i>(cut short: the answer reached its length limit)</i>"
+
+
+class _Turn(NamedTuple):
+    """How one question to the model ended."""
+
+    text: str  # the text of the model's last reply
+    stop_reason: str | None  # the API's own word for why that reply ended
+    out_of_rounds: bool  # the model was still calling tools after MAX_TOOL_ROUNDS
+    tool_results: list[str]
+    used_tools: bool
+
+
+_THINKING_BLOCKS = ("thinking", "redacted_thinking")
+
+
+def _turn_as_sent_back(content: list) -> list[dict]:
+    """The model's turn as it goes back to the API with the tool results: every block
+    it wrote, in its order and as it wrote it, thinking blocks included.
+
+    The loop rebuilt the turn from its text and its tool calls alone. On a model that
+    thinks, that leaves out the thinking block the API's tool loop hands back with the
+    results, and the model goes on after each tool call without the reasoning that led
+    to it. `to_dict(mode="json")` is the SDK's own request form of a block, and plain
+    JSON. A text block with nothing in it is left out: the API refuses one ("text
+    content blocks must be non-empty", asked of it 2026-12-07).
+    """
+    blocks: list[dict] = []
+    for block in content:
+        as_sent = block.to_dict(mode="json")
+        if as_sent.get("type") == "text" and not str(as_sent.get("text") or "").strip():
+            continue
+        blocks.append(as_sent)
+    return blocks
+
+
+def _ask_with_tools(client, conversation: ConversationManager, token: str, chat_id: str, *,
+                    model: str, status_msg_id: int | None = None,
+                    user_content: list | None = None, log_label: str = "Tool call") -> _Turn:
+    """One question to the model: ask, run the tools it calls, ask again with the results.
+
+    The one loop of the bot's two questions (free text, a photo); the question is the
+    conversation's last entry. `user_content` is what the API is sent in place of the
+    question's stored text on EVERY round: the photo. The photo had a loop of its own,
+    which read the conversation again after the first tool call, and the conversation
+    holds the text "[Photo sent] ..." alone: an answer that followed a tool call was
+    written without the picture.
+
+    While the question is being answered the model is sent its own turns whole
+    (`_turn_as_sent_back`). The conversation keeps them as it always has, text and
+    tool calls. A thinking block carries a signature, and the API checks it on every
+    request, also one that asks for no thinking (a made-up signature was refused by
+    both models, 2026-12-07: "Invalid `signature` in `thinking` block"). The next
+    question may go to the other model, and whether that model takes the first one's
+    blocks was not tried: a refusal would fail every question until the block left
+    the window, so they are not kept past the question they belong to.
+
+    Raises what the SDK raises. The status message is deleted however the turn ends.
+    """
+    system = [{
+        "type": "text",
+        "text": _build_telegram_prompt(),
+        "cache_control": {"type": "ephemeral"},
+    }]
+    # (the entry the conversation holds, what the API is sent in its place this turn)
+    sent_instead: list[tuple[dict, dict]] = []
+    if user_content is not None:
+        sent_instead.append((conversation.get_messages()[-1], {"role": "user", "content": user_content}))
+
+    def as_sent(entry: dict) -> dict:
+        return next((sent for kept, sent in sent_instead if entry is kept), entry)
+
+    tool_results_seen: list[str] = []
+    used_tools = False
+    text = ""
+    try:
+        for _round in range(MAX_TOOL_ROUNDS):
+            response = client.messages.create(
+                model=model,
+                max_tokens=_MAX_TOKENS.get(model, _MAX_TOKENS[_MODEL_SONNET]),
+                system=system,
+                tools=_TG_TOOLS,
+                messages=[as_sent(entry) for entry in conversation.get_messages()],
+            )
+            _count_ai_spend(response, model)
+            text = "".join(block.text for block in response.content if block.type == "text")
+            calls = [block for block in response.content if block.type == "tool_use"]
+
+            # Anything but "the model wants its tools run" ends the turn; a tool call
+            # the length limit cut in two is not run.
+            if response.stop_reason != "tool_use" or not calls:
+                return _Turn(text, response.stop_reason, False, tool_results_seen, used_tools)
+
+            results = []
+            for call in calls:
+                args = call.input if isinstance(call.input, dict) else {}
+                log.info("%s: %s(%s)", log_label, call.name, json.dumps(args)[:100])
+
+                status_text = _TOOL_STATUS.get(call.name, f"Working on {call.name}")
+                hint = args.get("match") or args.get("team") or ""
+                if hint:
+                    status_text += f": {hint}"
+                status_text = f"\u23f3 <i>{status_text}...</i>"
+                if status_msg_id:
+                    _edit_message_status(token, chat_id, status_msg_id, status_text)
+                else:
+                    status_msg_id = _send_status(token, chat_id, status_text)
+
+                result = {"type": "tool_result", "tool_use_id": call.id}
+                handler = _TG_TOOL_HANDLERS.get(call.name)
+                if handler is None:
+                    result["content"] = json.dumps({"error": f"Unknown tool: {call.name}"})
+                    result["is_error"] = True
+                else:
+                    try:
+                        result["content"] = _truncate_tool_result(handler(call.input))
+                        used_tools = True
+                        tool_results_seen.append(result["content"])
+                    except Exception as e:
+                        # a tool that raises is our bug: the model is told, the log has the traceback
+                        log.exception("Tool %s failed", call.name)
+                        result["content"] = json.dumps({"error": str(e)})
+                        result["is_error"] = True
+                results.append(result)
+
+            whole = _turn_as_sent_back(response.content)
+            conversation.add_tool_exchange(
+                [block for block in whole if block.get("type") not in _THINKING_BLOCKS], results)
+            sent_instead.append((conversation.get_messages()[-2], {"role": "assistant", "content": whole}))
+        return _Turn(text, None, True, tool_results_seen, used_tools)
+    finally:
+        _delete_message(token, chat_id, status_msg_id)
+
+
+def _said_after_tools(conversation: ConversationManager, said: str) -> str:
+    """`said`, kept as the model's turn when the conversation ends on tool results.
+
+    A question can end with no answer after a tool round was stored: the rounds ran
+    out, the API failed mid-question, the last reply had no text. The conversation
+    then ends on tool results, and the next question would follow them inside one user
+    turn, behind a model turn that is a tool call with its thinking block taken out.
+    A token count takes that shape; whether the model's own endpoint does was not
+    tried (asking costs money). What the chat was told closes the question instead,
+    which is the shape of every answered one.
+    """
+    if conversation.ends_on_tool_results():
+        conversation.add_assistant_message(said)
+    return said
+
+
+def _reply_of(turn: _Turn, conversation: ConversationManager, *, model: str,
+              out_of_rounds: str) -> str:
+    """The HTML the chat is sent for a turn, and what the conversation keeps of it.
+
+    A turn that ended with no text is said in words. The caller sends only a reply with
+    something in it, so a reply the length limit or a refusal left empty met the
+    question with silence, and an empty assistant message was kept in the conversation.
+    """
+    said = turn.text.strip()
+    if turn.out_of_rounds:
+        _said_after_tools(conversation, out_of_rounds)
+        if not said:
+            return out_of_rounds
+        checked = _fact_check_response(
+            turn.text, turn.tool_results, turn.used_tools, _engine_verdict_in_hand(conversation))
+        return f"{_md_to_html(checked)}\n\n<i>{out_of_rounds}</i>"
+    if not said:
+        log.warning("The model's turn ended with no text (stop_reason=%s, model=%s)",
+                    turn.stop_reason, model)
+        return _said_after_tools(
+            conversation, _NO_TEXT_REPLY.get(turn.stop_reason or "", _NO_TEXT_DEFAULT))
+
+    # asked before the answer is stored: the tool exchanges of this question are already in
+    verdict_in_hand = _engine_verdict_in_hand(conversation)
+    conversation.add_assistant_message(turn.text)
+    html = _md_to_html(_fact_check_response(turn.text, turn.tool_results, turn.used_tools, verdict_in_hand))
+    if turn.stop_reason == "max_tokens":
+        log.warning("The model's answer was cut at its length limit (model=%s)", model)
+        html += _CUT_SHORT_NOTE
+    return html
+
+
+def _api_error_reply(error: Exception) -> str | None:
+    """What the chat is told for an error the API answered with; None for any other."""
+    import anthropic
+
+    if isinstance(error, anthropic.NotFoundError):
+        return "AI model temporarily unavailable. Try again in a moment."
+    if isinstance(error, anthropic.RateLimitError):
+        return "Too many requests. Wait a minute and try again."
+    if isinstance(error, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
+        return "The Anthropic key was refused. Check ANTHROPIC_API_KEY in .env."
+    if isinstance(error, anthropic.APIStatusError) and error.status_code == 529:
+        return "AI is overloaded right now. Try again in 30 seconds."
+    return None
+
+
+def _log_api_error(what: str, error: Exception) -> None:
+    """An API that did not answer (no connection, a timeout, a rate limit, a 5xx) is a
+    WARNING: nothing here is wrong. An answer that refuses OUR request or our key (400,
+    401, 403, 404) is an ERROR: it is ours to mend."""
+    import anthropic
+
+    no_answer = isinstance(error, (anthropic.APIConnectionError, anthropic.RateLimitError)) or (
+        isinstance(error, anthropic.APIStatusError) and error.status_code >= 500
+    )
+    log.log(logging.WARNING if no_answer else logging.ERROR, "%s: %s", what, error)
 
 
 def _call_claude(user_message: str, conversation: ConversationManager,
@@ -849,129 +1229,25 @@ def _call_claude(user_message: str, conversation: ConversationManager,
     if not api_key:
         return "ANTHROPIC_API_KEY not configured."
 
-    if not _ai_budget_ok():
-        return ("Limite giornaliero AI raggiunto "
-                f"({_AI_DAILY_CALLS} chiamate). Riparte a mezzanotte.")
+    refusal = _ai_budget_refusal()
+    if refusal:
+        return refusal
 
     client = anthropic.Anthropic(api_key=api_key)
-    system_prompt = _build_telegram_prompt()
-
     conversation.add_user_message(user_message)
-    messages = conversation.get_messages()
-
     model = _select_model(user_message, conversation)
-    max_tokens = 4096 if model == _MODEL_SONNET else 2048
 
-    # Track if we've sent a status message (to edit/delete later)
-    status_msg_id = None
-    # Track tool usage for fact-checking
-    all_tool_results: list[str] = []
-    used_any_tools = False
-
-    for round_num in range(MAX_TOOL_ROUNDS):
-        try:
-            response = client.messages.create(
-                model=model,
-                max_tokens=max_tokens,
-                system=[{
-                    "type": "text",
-                    "text": system_prompt,
-                    "cache_control": {"type": "ephemeral"},
-                }],
-                tools=_TG_TOOLS,
-                messages=messages,
-            )
-        except anthropic.APIError as e:
-            log.error("Claude API error: %s", e)
-            _delete_message(token, chat_id, status_msg_id)
-            if "404" in str(e) or "not_found" in str(e):
-                return "AI model temporarily unavailable. Try again in a moment."
-            if "overloaded" in str(e).lower() or "529" in str(e):
-                return "AI is overloaded right now. Try again in 30 seconds."
-            if "rate_limit" in str(e).lower() or "429" in str(e):
-                return "Too many requests. Wait a minute and try again."
-            return "Something went wrong with the AI. Try again."
-        except Exception as e:
-            log.error("Claude call failed: %s", e)
-            _delete_message(token, chat_id, status_msg_id)
-            return "Something went wrong. Try again."
-
-        full_text = ""
-        tool_uses = []
-
-        for block in response.content:
-            if block.type == "text":
-                full_text += block.text
-            elif block.type == "tool_use":
-                tool_uses.append({
-                    "id": block.id,
-                    "name": block.name,
-                    "input": block.input,
-                })
-
-        # If no tool use, we're done — fact-check before sending
-        if response.stop_reason != "tool_use" or not tool_uses:
-            conversation.add_assistant_message(full_text)
-            _delete_message(token, chat_id, status_msg_id)
-            checked = _fact_check_response(full_text, all_tool_results, used_any_tools)
-            return _md_to_html(checked)
-
-        # Execute tools — send status message showing what we're doing
-        assistant_content = []
-        if full_text:
-            assistant_content.append({"type": "text", "text": full_text})
-        for tu in tool_uses:
-            assistant_content.append({
-                "type": "tool_use",
-                "id": tu["id"],
-                "name": tu["name"],
-                "input": tu["input"],
-            })
-
-        tool_results = []
-        for tu in tool_uses:
-            tool_name = tu["name"]
-            log.info("Tool call: %s(%s)", tool_name, json.dumps(tu["input"])[:100])
-
-            # Send/update status message
-            status_text = _TOOL_STATUS.get(tool_name, f"Working on {tool_name}")
-            match_hint = tu["input"].get("match", tu["input"].get("team", ""))
-            if match_hint:
-                status_text += f": {match_hint}"
-            status_text = f"\u23f3 <i>{status_text}...</i>"
-
-            if status_msg_id:
-                _edit_message_status(token, chat_id, status_msg_id, status_text)
-            else:
-                status_msg_id = _send_status(token, chat_id, status_text)
-
-            handler = _TG_TOOL_HANDLERS.get(tool_name)
-            if handler:
-                try:
-                    result_str = handler(tu["input"])
-                    result_str = _truncate_tool_result(result_str)
-                    used_any_tools = True
-                    all_tool_results.append(result_str)
-                except Exception as e:
-                    log.warning("Tool %s failed: %s", tool_name, e)
-                    result_str = json.dumps({"error": str(e)})
-            else:
-                result_str = json.dumps({"error": f"Unknown tool: {tool_name}"})
-
-            tool_results.append({
-                "type": "tool_result",
-                "tool_use_id": tu["id"],
-                "content": result_str,
-            })
-
-        conversation.add_tool_exchange(assistant_content, tool_results)
-        messages = conversation.get_messages()
-
-    _delete_message(token, chat_id, status_msg_id)
-    if full_text:
-        checked = _fact_check_response(full_text, all_tool_results, used_any_tools)
-        return _md_to_html(checked)
-    return "I ran out of processing rounds. Try a simpler question."
+    try:
+        turn = _ask_with_tools(client, conversation, token, chat_id, model=model)
+    except anthropic.APIError as e:
+        _log_api_error("Claude API error", e)
+        return _said_after_tools(
+            conversation, _api_error_reply(e) or "Something went wrong with the AI. Try again.")
+    except Exception:
+        log.exception("Claude call failed")
+        return _said_after_tools(conversation, "Something went wrong. Try again.")
+    return _reply_of(turn, conversation, model=model,
+                     out_of_rounds="I ran out of processing rounds. Try a simpler question.")
 
 
 # ---------------------------------------------------------------------------
@@ -982,8 +1258,65 @@ def _call_claude(user_message: str, conversation: ConversationManager,
 _last_tool_results: list[str] = []
 
 
+# The tools whose answer holds a verdict of the engine's on a bet to take
+# (web.advisor `_engine_verdicts`; a parlay is built from the slip's own bets and
+# a placement reads the slip). The record and the journal's edits hold none.
+_ENGINE_VERDICT_TOOLS = frozenset({"get_value_bets", "get_match_prediction", "place_bet", "build_parlay"})
+
+# A bet put to the reader. This is a hint under an answer, so it is cut to fire
+# on the words a tip is written in and on little else (the first cut took a verb
+# and a market anywhere in one clause: "When they play away, over 2.5 landed in
+# 4 of their last 5" and "Lautaro is back from injury and Under 2.5 has hit" were
+# tips, "I'd back Inter to win" and "Under 2.5 is the play here" were not).
+_MARKET = (
+    r"(?:(?:the\s+|an?\s+|l['\u2019]\s*)?(?:(?-i:Over|Under)\b|(?:over|under)(?=\s*(?:\d|on\b|goals?\b|gol\b|totals?\b)))"
+    r"|the\s+(?:over|under|draw|home\s+win|away\s+win)\b"
+    r"|(?:the\s+)?(?:btts|both\s+teams\s+to\s+score|draw\s+no\s+bet|double\s+chance|handicap)\b)"
+)
+_TAKE = (
+    r"(?:take|back|bet\s+on|lean(?:ing)?(?:\s+(?:to|towards?|on))?|go(?:\s+(?:with|for))?|get\s+on|punt\s+on|play"
+    r"|prendi|gioca|punta\s+su|vai\s+(?:con|di))"
+)
+_BET_ADVICE = re.compile(
+    # the verb, then the market at once: "take Under on totals", "I'd go Over 2.5", "back the draw"
+    rf"\b{_TAKE}\s+{_MARKET}"
+    # a side or a man to do something: "I'd back Inter to win", "take Lautaro to score"
+    r"|\b(?:back|take|bet\s+on)\s+(?-i:[A-Z][\w'\u2019.-]*(?:\s+[A-Z][\w'\u2019.-]*)?)\s+to\s+(?:win|score|draw)\b"
+    # the market first: "Under 2.5 is the play here"
+    r"|\b(?:over|under)\s*\d(?:[.,]\d+)?\s+is\s+(?:the|my)\s+(?:play|bet|pick|call)\b"
+    # "The bet: Over 2.5 at 1.90", "my pick is BTTS"
+    rf"|\b(?:the|my)\s+(?:bet|play|pick)(?:\s+here)?\s*(?::|is)\s*{_MARKET}",
+    re.IGNORECASE,
+)
+_NOT_THE_ENGINES_BET = (
+    "\u26a0\ufe0f <i>That is not a bet of the engine's: nothing it priced was read for this answer. "
+    "Its slip is /bets, its paper angles are /picks.</i>"
+)
+
+
+def _engine_verdict_in_hand(conversation: ConversationManager) -> bool:
+    """Does the conversation, as the model is sent it, hold an answer of a tool
+    that carries the engine's verdicts? The question being answered and the ones
+    before it both count ("so should I take the second one?" is answered from
+    the slate the question before read); an answer that is an error holds none."""
+    wanted: set[str] = set()
+    for entry in conversation.get_messages():
+        content = entry.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use" and block.get("name") in _ENGINE_VERDICT_TOOLS:
+                wanted.add(str(block.get("id")))
+            elif block.get("type") == "tool_result" and str(block.get("tool_use_id")) in wanted:
+                if not block.get("is_error") and not str(block.get("content") or "").lstrip().startswith('{"error"'):
+                    return True
+    return False
+
+
 def _fact_check_response(response_text: str, tool_results: list[str],
-                         used_tools: bool) -> str:
+                         used_tools: bool, engine_verdict_in_hand: bool = False) -> str:
     """Post-process Claude's response to catch fabrication.
 
     1. If Claude answered a data question without calling any tools, flag it.
@@ -991,8 +1324,14 @@ def _fact_check_response(response_text: str, tool_results: list[str],
        appear in any tool output. If a probability is off by >10pp from
        any tool number, append a warning.
     3. Detect "recovery parlay" / "chase" language and append a warning.
+    4. A bet put to the reader in an answer that read no verdict of the
+       engine's (2026-12-07: "take Under on totals" at the end of a question
+       about how a club was doing, from the club's table row alone).
     """
     warnings = []
+
+    if not engine_verdict_in_hand and _BET_ADVICE.search(response_text):
+        warnings.append(_NOT_THE_ENGINES_BET)
 
     # Check 1: Did Claude skip tools on a data question?
     data_keywords = ["probability", "chance", "edge", "ppg", "form",
@@ -1027,7 +1366,6 @@ def _fact_check_response(response_text: str, tool_results: list[str],
         )
 
     # Check 3: Extract percentages and cross-reference with tool output
-    import re
     cited_pcts = re.findall(r'(\d{2,3})%', response_text)
     if cited_pcts and tool_results:
         all_tool_text = " ".join(tool_results)
@@ -1135,11 +1473,13 @@ def _handle_start() -> str:
     tg.blank()
     tg.raw("<b>Commands:</b>")
     tg.raw("  /bets \u2014 value bets in the slip")
-    tg.raw("  /parlays \u2014 top parlay picks")
     tg.raw("  /bankroll \u2014 balance, ROI, streak")
     tg.raw("  /today \u2014 today's matches")
     tg.raw("  /live \u2014 live scores + your bets")
-    tg.raw("  /league \u2014 filter by league")
+    from config.leagues import ACTIVE_LEAGUES
+
+    if len(ACTIVE_LEAGUES) > 1:  # one league = nothing to filter
+        tg.raw("  /league \u2014 filter by league")
     tg.raw("  /digest \u2014 daily summary")
     tg.raw("  /help \u2014 all commands")
     tg.blank()
@@ -1147,66 +1487,103 @@ def _handle_start() -> str:
     return tg.build()
 
 
-def _handle_bets() -> str:
-    """Handle /bets — value bets with clear formatting, grouped by league."""
-    from scripts.pipeline.notify import TgMsg, _html_escape
+_BET_MARKET_NAMES = {
+    "h2h": "Match Result", "1X2": "Match Result",
+    "totals": "Goals", "O/U": "Goals",
+    "double_chance": "Double Chance", "DC": "Double Chance",
+    "spreads": "Handicap", "AH": "Handicap",
+    "btts": "Both Teams Score", "draw_no_bet": "Draw No Bet",
+}
 
-    MKT_NAMES = {
-        "h2h": "Match Result", "1X2": "Match Result",
-        "totals": "Goals", "O/U": "Goals",
-        "double_chance": "Double Chance", "DC": "Double Chance",
-        "spreads": "Handicap", "AH": "Handicap",
-        "btts": "Both Teams Score", "draw_no_bet": "Draw No Bet",
-    }
 
-    LEAGUE_HEADERS = {
-        "serie_a": "Serie A",
-        "premier_league": "Premier League",
-        "la_liga": "La Liga",
-        "bundesliga": "Bundesliga",
-        "ligue_1": "Ligue 1",
-    }
+def _slip_age(written_at: object, now: datetime) -> str:
+    """"3h ago" for the slip's own stamp; "" when it carries none that can be read."""
+    try:
+        at = datetime.fromisoformat(str(written_at or "").replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    minutes = int((now - (at if at.tzinfo else at.replace(tzinfo=UTC))).total_seconds() // 60)
+    if minutes < 0:
+        return ""
+    return f"{minutes} min ago" if minutes < 90 else f"{minutes // 60}h ago"
+
+
+def _open_bets_line() -> str:
+    """The journal's open bets, in one line; "" with none. The journal is the
+    record of a bet: one whose match has started is no longer on the slip's list
+    of bets to take, and it is counted here."""
+    from scripts.betting.bet_journal import JournalUnreadable, get_pending_bets
 
     try:
-        result = json.loads(_tool_get_value_bets({}))
-        bets = result.get("bets", [])
-        if not bets:
-            return "\U0001f4ad No value bets right now. Market is efficient today."
+        pending = get_pending_bets(include_superseded=False, strict=True)
+    except JournalUnreadable as e:
+        log.error("/bets: the journal cannot be read: %s", e)
+        return "\u26a0\ufe0f Open bets: the journal cannot be read."
+    if not pending:
+        return ""
+    staked = sum(float(bet.get("stake") or 0) for bet in pending)
+    return f"\U0001f4d2 Open on the journal: <b>{len(pending)}</b> (\u20ac{staked:.2f} staked) \u00b7 /live"
 
-        # Check if multiple leagues are present
-        leagues_in_bets = set(_resolve_league(b) for b in bets)
-        multi_league = len(leagues_in_bets) > 1
 
-        tg = TgMsg()
-        tg.raw(f"\U0001f4b0 <b>Value Bets</b> ({len(bets)} picks)")
+def _handle_bets() -> str:
+    """/bets: the betting engine's slip as the chat's tools read it
+    (`web.advisor._engine_verdicts`, one reader for the card and the chat).
+
+    Its real selections still to be played; what it kept on paper, with the
+    reason; and with nothing selected, what it priced and refused. Until
+    2026-12-07 the card read a key of the tool's answer and said "No value bets
+    right now. Market is efficient today." for a slip with nothing selected, for
+    no slip at all and (for one afternoon) for a slip with a real bet on it.
+    """
+    from scripts.pipeline.notify import TgMsg, _html_escape
+
+    try:
+        slate = _engine_verdicts()
+    except Exception as e:
+        log.exception("/bets failed")
+        return f"Failed to load bets: {_html_escape(str(e))}"
+
+    tg = TgMsg()
+    now = now_local()
+    real, paper = slate["real"], slate["paper"]
+    count = f" ({len(real)} bet{'' if len(real) == 1 else 's'})" if real else ""
+    tg.raw(f"\U0001f3ab <b>Slip</b>{count}")
+    tg.blank()
+
+    if "slip" in slate:
+        tg.raw("No slip on file: the engine has not priced the slate yet.")
+        tg.blank()
+    elif real:
+        today = now.strftime("%Y-%m-%d")
+        for bet in sorted(real, key=lambda row: str(row.get("date") or "")):
+            _format_bet_line(tg, bet, _html_escape, today=today)
+    else:
+        tg.raw("No bet to take right now.")
+        refused, near = slate["rejected_count"], slate["near_miss_count"]
+        if refused:
+            tg.raw(
+                f"The engine priced {refused} line{'' if refused == 1 else 's'} and took none: "
+                f"{near} close to its bar, {refused - near} with no edge."
+            )
         tg.blank()
 
-        if multi_league:
-            # Group bets by league
-            bets_by_league = {}
-            for b in bets:
-                league = _resolve_league(b)
-                bets_by_league.setdefault(league, []).append(b)
+    if paper:
+        tg.raw(f"\U0001f4dd <b>On paper</b> ({len(paper)}), no money on {'it' if len(paper) == 1 else 'them'}:")
+        for bet in paper:
+            odds = f" @ {bet['odds']}" if bet.get("odds") else ""
+            tg.raw(f"   {_html_escape(str(bet.get('match') or '?'))}: "
+                   f"<b>{_html_escape(str(bet.get('selection') or '?'))}</b>{odds}")
+            if bet.get("paper_reason"):
+                tg.raw(f"   <i>{_html_escape(str(bet['paper_reason']))}</i>")
+        tg.blank()
 
-            for league, league_bets in bets_by_league.items():
-                header = LEAGUE_HEADERS.get(league, league.replace("_", " ").title())
-                tg.raw(f"\U0001f3c6 <b>{_html_escape(header)}</b>")
-                tg.blank()
-
-                for b in league_bets:
-                    _format_bet_line(tg, b, MKT_NAMES, _html_escape)
-        else:
-            for b in bets:
-                _format_bet_line(tg, b, MKT_NAMES, _html_escape)
-
-        # Removed: Handicap/Goals/BTTS raw predictions were showing disabled markets.
-        # Only show bets from unified_bet_slip (already filtered by market_rules).
-
-        tg.italic("Ask me about any pick for deeper analysis.")
-        return tg.build()
-    except Exception as e:
-        log.warning("/bets failed: %s", e)
-        return f"Failed to load bets: {e}"
+    open_bets = _open_bets_line()
+    if open_bets:
+        tg.raw(open_bets)
+    age = _slip_age(slate.get("slip_written_at"), now)
+    if age:
+        tg.italic(f"Slip written {age}. The engine commits a bet 30 minutes before its kickoff.")
+    return tg.build()
 
 
 _BOOKMAKER_DISPLAY = {
@@ -1236,23 +1613,30 @@ def _resolve_league(item: dict) -> str:
         return "serie_a"
 
 
-def _format_bet_line(tg, b: dict, mkt_names: dict, escape_fn):
-    """Format a single bet line for Telegram output."""
-    edge = b.get("edge_pct", 0)
-    market_raw = b.get("market", "?")
-    market = mkt_names.get(market_raw, market_raw)
-    stake = b.get("stake", b.get("stake_amount", 0))
-    odds = b.get("odds", b.get("best_odds", 0))
-    bm_raw = b.get("bookmaker", b.get("best_bookmaker", ""))
+def _format_bet_line(tg, b: dict, escape_fn, *, today: str = "") -> None:
+    """One real selection of the slip. A number the row does not hold is left
+    out, never shown as 0."""
+    market_raw = str(b.get("market") or "?")
+    market = _BET_MARKET_NAMES.get(market_raw, market_raw)
+    odds = b.get("odds") or b.get("best_odds")
+    bm_raw = b.get("bookmaker") or b.get("best_bookmaker") or ""
     bm = _BOOKMAKER_DISPLAY.get(bm_raw, bm_raw)
+    edge = b.get("edge_pct")
+    stake = b.get("stake") or b.get("stake_amount")
+    day = str(b.get("date") or "")[:10]
+    when = "" if not day else " \u00b7 today" if day == today else f" \u00b7 {day}"
 
-    tg.raw(f"\u26bd <b>{escape_fn(b.get('match', '?'))}</b>")
-    tg.raw(f"   {escape_fn(market)}: <b>{escape_fn(b.get('selection', '?'))}</b>")
-    tg.raw(f"   Odds: <b>{odds}</b>"
-           + (f" ({escape_fn(bm)})" if bm else "")
-           + f"  |  Edge: <b>{edge:+.1f}%</b>")
+    tg.raw(f"\u26bd <b>{escape_fn(str(b.get('match') or '?'))}</b>{when}")
+    tg.raw(f"   {escape_fn(market)}: <b>{escape_fn(str(b.get('selection') or '?'))}</b>")
+    numbers = []
+    if odds:
+        numbers.append(f"Odds: <b>{odds}</b>" + (f" ({escape_fn(bm)})" if bm else ""))
+    if isinstance(edge, int | float):
+        numbers.append(f"Edge: <b>{edge:+.1f}%</b>")
+    if numbers:
+        tg.raw("   " + "  |  ".join(numbers))
     if stake:
-        tg.raw(f"   Stake: \u20ac{stake:.2f}")
+        tg.raw(f"   Stake: \u20ac{float(stake):.2f}" + (f" ({escape_fn(str(b['stake_note']))})" if b.get("stake_note") else ""))
     tg.blank()
 
 
@@ -1336,26 +1720,6 @@ def _handle_bankroll() -> str:
                        f"{wr:.0f}% WR ({stats['total']} bets), "
                        f"{sign}\u20ac{profit:.2f}")
 
-        # Post-improvement tracking
-        try:
-            from scripts.betting.benchmark_tracker import get_benchmark_report
-            bench = get_benchmark_report()
-            after = bench.get("after", {})
-            progress = bench.get("progress_pct", 0)
-            if after.get("count", 0) > 0 or progress > 0:
-                tg.blank()
-                tg.raw("<b>Since Improvements (Apr 10):</b>")
-                if after["count"] > 0:
-                    tg.raw(f"   Record: {after['wins']}W-{after['losses']}L"
-                           f" ({after['win_rate']:.0f}% WR)")
-                    tg.raw(f"   P&L: {'+'if after['total_profit']>=0 else ''}"
-                           f"\u20ac{after['total_profit']:.2f}"
-                           f" ({after['roi_pct']:+.1f}% ROI)")
-                tg.raw(f"   Progress: {after['count']}/{bench.get('target_bets', 50)} "
-                       f"bets ({progress:.0f}%)")
-        except Exception:
-            pass
-
         return tg.build()
     except Exception as e:
         log.warning("/bankroll failed: %s", e)
@@ -1420,114 +1784,12 @@ def _handle_live() -> str:
         return f"Failed to load live matches: {e}"
 
 
-def _handle_parlays() -> str:
-    """Handle /parlays — today's top parlay picks."""
-    from scripts.pipeline.notify import TgMsg, _html_escape
-
-    # Human-readable category names
-    CAT_NAMES = {
-        "banker_combos": "\U0001f3e6 Safe Combo",
-        "draw_specials": "\U0001f3af Draw Parlay",
-        "safe_doubles": "\U0001f91d Safe Double",
-        "value_trebles": "\U0001f4b0 Value Treble",
-        "sharp_specials": "\U0001f9e0 Sharp Pick",
-        "long_shots": "\U0001f680 Long Shot",
-        "same_game": "\u26bd Same Game",
-    }
-
-    # Human-readable market names
-    MKT_NAMES = {
-        "double_chance": "Double Chance",
-        "btts": "Both Teams Score",
-        "draw_no_bet": "Draw No Bet",
-        "h2h": "Match Result",
-        "totals": "Goals",
-        "spreads": "Handicap",
-    }
-
-    # Translate internal "why" reasons to clear language
-    def _humanize_why(reasons: list) -> str:
-        result = []
-        for r in reasons[:2]:
-            r = r.replace("DC anchor", "Double Chance anchor")
-            r = r.replace("hist WR", "historical win rate")
-            r = r.replace("high-prob legs", "high-probability legs")
-            r = r.replace(">70%", "over 70% each")
-            result.append(r)
-        return " | ".join(result)
-
-    try:
-        from config.settings import DATA_DIR
-        report_path = DATA_DIR / "betting" / "parlay_report.json"
-        if not report_path.exists():
-            return "No parlay report available. Run the pipeline first."
-
-        with open(report_path) as f:
-            report = json.load(f)
-
-        top_picks = report.get("top_picks", [])
-        if not top_picks:
-            return "No top picks selected. Check the dashboard for all parlays."
-
-        tg = TgMsg()
-        tg.raw("\U0001f3af <b>Top Parlay Picks</b>")
-        tg.blank()
-
-        rank_emojis = ["\U0001f947", "\U0001f948", "\U0001f949"]
-        for idx, pick in enumerate(top_picks[:3]):
-            p = pick.get("parlay", {})
-            cat_raw = pick.get("category", "")
-            cat_name = CAT_NAMES.get(cat_raw, cat_raw.replace("_", " ").title())
-            combined = p.get("combined_odds", 0)
-            hp = p.get("hit_probability", {})
-            hit_pct = hp.get("median", hp.get("copula_adjusted", 0))
-            if hit_pct <= 1:
-                hit_pct *= 100
-            stake = p.get("stake", 0)
-            n_legs = p.get("n_legs", len(p.get("legs", [])))
-
-            rank_emoji = rank_emojis[idx] if idx < 3 else ""
-            tg.raw(f"{rank_emoji} <b>{_html_escape(cat_name)}</b>")
-            tg.raw(f"   Combined odds: <b>{combined:.2f}</b>  |  {n_legs} legs")
-            tg.blank()
-
-            for leg in p.get("legs", []):
-                mkt = leg.get("market", "")
-                mkt_name = MKT_NAMES.get(mkt, mkt.replace("_", " ").title())
-                match = leg.get("match", "?")
-                sel = leg.get("selection", "?")
-                odds = leg.get("odds", 0)
-                tg.raw(f"   \u2022 {_html_escape(match)}")
-                tg.raw(f"     {_html_escape(mkt_name)}: <b>{_html_escape(sel)}</b> @{odds:.2f}")
-
-            tg.blank()
-            tg.raw(f"   \U0001f4b5 Stake: <b>\u20ac{stake:.2f}</b>  |  "
-                   f"\U0001f3b2 Hit chance: <b>{hit_pct:.0f}%</b>")
-
-            if stake > 0 and combined > 1:
-                potential_win = stake * combined - stake
-                tg.raw(f"   \U0001f4b0 Win: <b>\u20ac{potential_win:.2f}</b>  |  "
-                       f"Lose: \u20ac{stake:.2f}")
-
-            why = pick.get("why", [])
-            if why:
-                tg.raw(f"   <i>\U0001f4a1 {_html_escape(_humanize_why(why))}</i>")
-            tg.blank()
-            tg.raw("\u2500" * 20)
-            tg.blank()
-
-        tg.italic("Ask me about any pick for deeper analysis.")
-        return tg.build()
-    except Exception as e:
-        log.warning("/parlays failed: %s", e)
-        return f"Failed to load parlays: {e}"
-
-
 def _handle_player_lookup(query: str) -> str:
     """Look up a player's team history, nationality, and market value."""
     from scripts.pipeline.notify import TgMsg, _html_escape
 
     try:
+        from config.settings import get_current_season
         from scripts.analysis.player_history import build_player_history, get_player_profile
         history = build_player_history()
 
@@ -1538,23 +1800,22 @@ def _handle_player_lookup(query: str) -> str:
         matches = [(name, teams) for name, teams in history.items()
                    if query_lower in name.lower()]
 
-        # Also search in market values for single-team players
+        # A squad player with no match in the record yet: the two newest
+        # squad pages on disk (the seasons are the folder's, not a list here).
         if not matches:
-            from pathlib import Path as _P
-
             import pandas as pd
-            for season in ["2025_2026", "2024_2025"]:
-                mv_path = _P("data/external/transfermarkt") / f"market_values_{season}.parquet"
-                if mv_path.exists():
-                    mv = pd.read_parquet(mv_path)
-                    found = mv[mv["player_name"].str.lower().str.contains(query_lower, na=False)]
-                    for _, row in found.iterrows():
-                        pname = row["player_name"]
-                        if not any(m[0] == pname for m in matches):
-                            matches.append((pname, [{"team": row["team"], "seasons": [season.replace("_","-")],
-                                                     "total_matches": 0, "first_season": "", "last_season": ""}]))
-                    if matches:
-                        break
+
+            from scripts.analysis.player_history import transfermarkt_files
+            for season, mv_path in transfermarkt_files("market_values")[:2]:
+                mv = pd.read_parquet(mv_path)
+                found = mv[mv["player_name"].str.lower().str.contains(query_lower, na=False, regex=False)]
+                for _, row in found.iterrows():
+                    pname = row["player_name"]
+                    if not any(m[0] == pname for m in matches):
+                        matches.append((pname, [{"team": row["team"], "seasons": [season],
+                                                 "total_matches": 0, "first_season": season, "last_season": season}]))
+                if matches:
+                    break
 
         if not matches:
             return f"No player found matching \"{query}\". Try a last name like <code>/player Belotti</code>"
@@ -1606,10 +1867,13 @@ def _handle_player_lookup(query: str) -> str:
                     flag = FLAG_MAP.get(nat, "\U0001f30d")
                     info_parts.append(f"{flag} {nat}")
                 if mv:
+                    # a value from a squad page of seasons ago is dated: it is not today's
+                    mv_season = profile.get("market_value_season")
+                    dated = f" ({mv_season})" if mv_season and mv_season != get_current_season() else ""
                     if mv >= 1_000_000:
-                        info_parts.append(f"Value: \u20ac{mv/1_000_000:.1f}M")
+                        info_parts.append(f"Value: \u20ac{mv/1_000_000:.1f}M{dated}")
                     else:
-                        info_parts.append(f"Value: \u20ac{mv/1_000:.0f}K")
+                        info_parts.append(f"Value: \u20ac{mv/1_000:.0f}K{dated}")
                 if fee:
                     if fee >= 1_000_000:
                         info_parts.append(f"Fee: \u20ac{fee/1_000_000:.1f}M")
@@ -1620,11 +1884,13 @@ def _handle_player_lookup(query: str) -> str:
             tg.blank()
             tg.raw("   <b>Career:</b>")
 
-            for i, t in enumerate(reversed(teams)):
+            # ``teams`` is most recent first: the marker is his latest club's.
+            # (It was put on the first of the REVERSED list: his oldest club.)
+            for i, t in enumerate(teams):
                 if i == 0:
-                    marker = "\u25b6\ufe0f"  # Current team
+                    marker = "\u25b6\ufe0f"  # Latest club
                 else:
-                    marker = "\u25aa\ufe0f"  # Past team
+                    marker = "\u25aa\ufe0f"  # Earlier club
                 seasons = ", ".join(t["seasons"][-3:])
                 if len(t["seasons"]) > 3:
                     seasons = f"{t['seasons'][0]}...{t['seasons'][-1]}"
@@ -1794,14 +2060,8 @@ def _handle_week_detail(week_key: str) -> str:
     return tg.build()
 
 
-def _handle_today(token: str | None = None, chat_id: str | None = None) -> str:
-    """Handle /today — today's matches with predictions, grouped by league.
-
-    If `token` and `chat_id` are provided, also generate one Excel-style PNG
-    per Serie A match with walkforward intelligence and send it as a photo
-    attachment after the text digest. Silently degrades if Pillow is missing
-    or if a per-match render fails.
-    """
+def _handle_today() -> str:
+    """Handle /today — today's matches with predictions, grouped by league."""
     from scripts.pipeline.notify import TgMsg, _html_escape
 
     CONF_EMOJI = {
@@ -1849,32 +2109,6 @@ def _handle_today(token: str | None = None, chat_id: str | None = None) -> str:
                     pass
 
         today_matches = [p for p in all_preds if p.get("date", "").startswith(today)]
-
-        # Load supplementary intelligence files (corners, cards, scorers, reasoning).
-        # Indexed by (match, date) so per-match lookup is O(1). Missing files
-        # degrade gracefully — only the available fields render.
-        def _load_index(name: str) -> dict:
-            path = DATA_DIR / "upcoming" / name
-            if not path.exists():
-                return {}
-            try:
-                d = json.load(open(path))
-            except Exception:
-                return {}
-            preds = d.get("predictions", []) if isinstance(d, dict) else d
-            return {(p.get("match", ""), p.get("date", "")): p
-                    for p in preds if isinstance(p, dict)}
-        # corners_idx + cards_idx loads removed 2026-05-06 — backtest showed
-        # those models had skill score ≤ 0. See CLAUDE.md.
-        # scorers JSON often lacks a date — index by match name only as a
-        # second-tier lookup (covers stale-snapshot cases gracefully).
-        _scorers_raw = json.load(open(DATA_DIR / "upcoming" / "scorers_predictions.json")) \
-            if (DATA_DIR / "upcoming" / "scorers_predictions.json").exists() else {}
-        _scorers_list = (_scorers_raw.get("predictions", [])
-                         if isinstance(_scorers_raw, dict) else _scorers_raw) or []
-        scorers_idx = {p.get("match"): p for p in _scorers_list
-                       if isinstance(p, dict) and p.get("match")}
-        reasoning_idx = _load_index("match_reasoning.json")
 
         if not today_matches:
             future = sorted([p for p in all_preds if p.get("date", "") > today],
@@ -1935,39 +2169,10 @@ def _handle_today(token: str | None = None, chat_id: str | None = None) -> str:
                     if prediction:
                         tg.raw(f"   Prediction: <b>{_html_escape(prediction)}</b>")
 
-                # Match-intelligence bundle (scorers + reasoning only).
-                # Corners + cards walkforward predictions were dropped 2026-05-04
-                # after held-out 2024-25 backtest showed skill score ≤ 0 and
-                # AUC ≈ 0.51-0.60 for all six lines (8.5/9.5/10.5 corners,
-                # 3.5/4.5/5.5 cards). Predictions were base-rate ± noise,
-                # not worth showing in a "betting intelligence" feed.
-                key = (m.get("match", ""), m.get("date", ""))
-                sc = scorers_idx.get(m.get("match", "")) or {}
-                rs = reasoning_idx.get(key) or {}
-
-                home_top = sc.get("home_top_scorers") or []
-                away_top = sc.get("away_top_scorers") or []
-                if home_top:
-                    best = home_top[0]
-                    tg.raw(f"   Top home scorer: <b>{_html_escape(best['player'])}</b> ({best['goal_prob']:.0%})")
-                if away_top:
-                    best = away_top[0]
-                    tg.raw(f"   Top away scorer: <b>{_html_escape(best['player'])}</b> ({best['goal_prob']:.0%})")
-
-                if rs.get("reasoning"):
-                    tg.italic(f"   {_html_escape(rs['reasoning'])}")
-
                 tg.blank()
 
         tg.italic("Tap /match to analyze any match in detail.")
-        digest_text = tg.build()
-
-        # PNG attachment path (corners/cards intel image) was removed
-        # 2026-05-04 — those models had skill score ≤ 0 on held-out 2024-25
-        # backtest, so the image had nothing real to show. Scorers + AI
-        # reasoning are in the text digest above.
-
-        return digest_text
+        return tg.build()
     except Exception as e:
         log.warning("/today failed: %s", e)
         return f"Failed to load matches: {e}"
@@ -2065,8 +2270,7 @@ def _handle_formazioni() -> str:
 
 _IT_DAYS = ("lun", "mar", "mer", "gio", "ven", "sab", "dom")
 _TIER_MARK = {"A": " ✓", "C": " ~"}   # B (label, not measured) gets no mark
-_ENGINE_REASON_IT = {"veto_factor": "veto fattori", "below_min_edge": "edge sotto banda",
-                     "above_max_edge": "edge sopra banda", "odds_dead_zone": "quota in zona morta"}
+_ENGINE_REASON_IT = {"below_min_edge": "edge sotto banda", "above_max_edge": "edge sopra banda"}
 
 
 def _human_bet(pk: dict, home: str, away: str) -> str:
@@ -2268,6 +2472,9 @@ def _handle_picks(max_matches: int = 20) -> str:
                "grassetto = la migliore · ➖ niente da giocare\n"
                "✓ backtest superato · ~ solo tasso base · % = edge sulla quota · "
                "XI prob. = giocatore atteso, formazione non ufficiale</i>")
+    price_note = _paper_price_note([a for x in paper_all for a in x])
+    if price_note:
+        out.append(price_note)
     try:
         from scripts.betting.picks import picks_record
         rec = picks_record("serie_a")
@@ -2280,6 +2487,27 @@ def _handle_picks(max_matches: int = 20) -> str:
     except Exception:  # noqa: BLE001 - the record is a footer, never a failure
         pass
     return "\n".join(out) + _fanta_age_note(doc.get("generated_at"))
+
+
+def _paper_price_note(paper: list[dict], now: datetime | None = None) -> str:
+    """One line under the cards when paper bets sit on a price nobody could
+    take when the card is read: the gate's own rule (price_is_takeable), asked
+    again at every render because a price ages. With no Odds API key the slate
+    is priced from the free fixtures file, sampled a day or more before; those
+    picks are settled like any other and promote nothing (market_promotion
+    .pick_counts_as_evidence). Silent when every price can be taken."""
+    from scripts.betting.betting_unified import LIVE_PRICE_SOURCES, price_is_takeable
+    from scripts.utils.match_timing import now_utc
+    at = now or now_utc()
+    off = [a for a in paper
+           if not price_is_takeable(str(a.get("priced_at") or ""), at, str(a.get("price_source") or ""))[0]]
+    if not off:
+        return ""
+    samples = sorted({str(a["price_source"]) for a in off
+                      if a.get("price_source") and a["price_source"] not in LIVE_PRICE_SOURCES})
+    why = f"campione pubblicato da {', '.join(samples)}" if samples else "quota vecchia o senza orario"
+    return (f"\n<i>ℹ️ {len(off)} di {len(paper)} quote carta non si possono prendere adesso ({why}): "
+            "la carta si chiude lo stesso, ma non conta per promuovere un mercato (/record).</i>")
 
 
 def _paper_bets(p: dict, lean: dict | None) -> list[dict]:
@@ -2348,10 +2576,18 @@ def _handle_league(args: str, conversation: ConversationManager) -> str:
         resolved = _ALIASES.get(arg)
         if not resolved:
             return (f"Unknown league '<b>{_html_escape(arg)}</b>'. "
-                    f"Try: epl, serie_a, la_liga, bundesliga, ligue_1")
+                    f"Try: {', '.join(ACTIVE_KEYS)}, all")
         cfg = LEAGUE_REGISTRY.get(resolved)
         if not cfg:
             return f"League config not found for '{arg}'."
+        if resolved not in ACTIVE_KEYS:
+            # Filtering to a league nobody runs empties /bets and /today with
+            # nothing on the card saying why.
+            active_names = ", ".join(
+                LEAGUE_REGISTRY[k].name for k in ACTIVE_KEYS if k in LEAGUE_REGISTRY
+            )
+            return (f"<b>{_html_escape(cfg.name)}</b> is not active right now. "
+                    f"Active: {_html_escape(active_names)}.")
         conversation.set_league_filter(resolved)
         return (f"\U0001f3c6 League filter set to <b>{_html_escape(cfg.name)}</b>.\n"
                 f"Commands like /bets, /today will show {_html_escape(cfg.name)} only.\n"
@@ -2409,8 +2645,10 @@ def _handle_league(args: str, conversation: ConversationManager) -> str:
 
     tg.blank()
     tg.raw("<b>Set filter:</b>")
-    tg.raw("  /league epl \u2014 Premier League only")
-    tg.raw("  /league serie_a \u2014 Serie A only")
+    for key in ACTIVE_KEYS:  # only what can actually be filtered to
+        cfg = LEAGUE_REGISTRY.get(key)
+        if cfg:
+            tg.raw(f"  /league {key} \u2014 {_html_escape(cfg.name)} only")
     tg.raw("  /league all \u2014 show all leagues")
 
     return tg.build()
@@ -2669,67 +2907,6 @@ def _handle_callback_query(token: str, chat_id: str, callback_query: dict,
         }, timeout=5)
         return _handle_week_detail(week_key)
 
-    if data == "view:all_bets":
-        _tg_request(token, "answerCallbackQuery", {
-            "callback_query_id": query_id, "text": "Loading bets..."
-        }, timeout=5)
-        # Respond directly with merged bet list from ALL sources (instant)
-        try:
-            import json as _json
-            from pathlib import Path as _Path
-            _data = _Path(__file__).parent.parent.parent / "data"
-
-            all_bets = []
-            seen = set()
-
-            # Source 1: Pipeline unified report (has O/U, DC, 1X2)
-            report_path = _data / "upcoming" / "unified_bet_slip.json"
-            if report_path.exists():
-                report = _json.load(open(report_path))
-                for b in report.get("selected_bets", []):
-                    key = f"{b.get('match','')}_{b.get('selection','')}"
-                    if key not in seen:
-                        seen.add(key)
-                        all_bets.append({
-                            "match": b.get("match", "?"),
-                            "sel": b.get("selection", "?"),
-                            "market": b.get("market", "?"),
-                            "odds": b.get("best_odds", b.get("odds", 0)),
-                            "edge": b.get("edge_pct", 0),
-                            "source": "pipeline",
-                        })
-
-            # Source 2: Edge monitor (may find newer draws)
-            scan_path = _data / "betting" / "edge_scan_latest.json"
-            if scan_path.exists():
-                scan = _json.load(open(scan_path))
-                for b in scan.get("value_bets", []):
-                    key = f"{b.get('match','')}_{b.get('selection','')}"
-                    if key not in seen:
-                        seen.add(key)
-                        all_bets.append({
-                            "match": b.get("match", "?"),
-                            "sel": b.get("selection", "?"),
-                            "market": b.get("market", "?"),
-                            "odds": b.get("best_odds", 0),
-                            "edge": b.get("edge_pct", 0),
-                            "source": "scan",
-                        })
-
-            if not all_bets:
-                return "\U0001f4ad No value bets right now — market is efficient today."
-
-            all_bets.sort(key=lambda x: x["edge"], reverse=True)
-
-            lines = [f"\U0001f3af <b>All Value Bets ({len(all_bets)})</b>\n"]
-            for i, b in enumerate(all_bets[:10], 1):
-                emoji = "\U0001f534" if "Draw" in b["sel"] else "\u26bd" if "Over" in b["sel"] else "\U0001f7e2"
-                lines.append(f"{i}. {emoji} <b>{b['match']}</b>")
-                lines.append(f"   {b['market']} {b['sel']} @{b['odds']:.2f} | edge {b['edge']:+.1f}%\n")
-            return "\n".join(lines)
-        except Exception as e:
-            return f"Failed to load bets: {e}"
-
     # Default: answer the callback to remove loading spinner (unrecognized action)
     _tg_request(token, "answerCallbackQuery", {"callback_query_id": query_id}, timeout=5)
     return None
@@ -2868,8 +3045,8 @@ def _call_claude_with_image(user_text: str, photo: dict,
                             token: str, chat_id: str) -> str:
     """Call Claude with an image (vision) + text. Returns HTML-formatted response.
 
-    Uses the same system prompt and tools as regular calls, but includes
-    the image in the user message content.
+    The same loop, prompt and tools as a text question (`_ask_with_tools`), with the
+    image in the question on every round.
     """
     import anthropic
 
@@ -2877,14 +3054,14 @@ def _call_claude_with_image(user_text: str, photo: dict,
     if not api_key:
         return "ANTHROPIC_API_KEY not configured."
 
-    if not _ai_budget_ok():
-        return ("Limite giornaliero AI raggiunto "
-                f"({_AI_DAILY_CALLS} chiamate). Riparte a mezzanotte.")
+    refusal = _ai_budget_refusal()
+    if refusal:
+        return refusal
 
     client = anthropic.Anthropic(api_key=api_key)
-    system_prompt = _build_telegram_prompt()
 
-    # Build multimodal user message: image + text
+    # The question as the API is sent it: image + text. The conversation keeps the
+    # text alone (a photo is not written into the conversation file).
     user_content = [
         {
             "type": "image",
@@ -2899,119 +3076,28 @@ def _call_claude_with_image(user_text: str, photo: dict,
             "text": user_text,
         },
     ]
-
     conversation.add_user_message(f"[Photo sent] {user_text}")
-    messages = conversation.get_messages()
-
-    # Replace the last message's content with the multimodal version
-    # (conversation stores text-only, but we send multimodal to Claude)
-    api_messages = list(messages)
-    if api_messages and api_messages[-1]["role"] == "user":
-        api_messages[-1] = {"role": "user", "content": user_content}
 
     # Always use Sonnet for vision (Haiku's vision is weaker)
     model = _MODEL_SONNET
     status_msg_id = _send_status(token, chat_id,
                                   "\u23f3 <i>Analyzing image...</i>")
-    all_tool_results = []
-    used_any_tools = False
-
     try:
-        for round_num in range(MAX_TOOL_ROUNDS):
-            try:
-                response = client.messages.create(
-                    model=model,
-                    max_tokens=4096,
-                    system=[{
-                        "type": "text",
-                        "text": system_prompt,
-                        "cache_control": {"type": "ephemeral"},
-                    }],
-                    tools=_TG_TOOLS,
-                    messages=api_messages,
-                )
-            except anthropic.APIError as e:
-                log.error("Claude vision API error: %s", e)
-                _delete_message(token, chat_id, status_msg_id)
-                return "Something went wrong analyzing the image. Try again."
-            except Exception as e:
-                log.error("Claude vision call failed: %s", e)
-                _delete_message(token, chat_id, status_msg_id)
-                return "Something went wrong. Try again."
+        turn = _ask_with_tools(client, conversation, token, chat_id, model=model,
+                               status_msg_id=status_msg_id, user_content=user_content,
+                               log_label="Vision tool call")
+    except anthropic.APIError as e:
+        _log_api_error("Claude vision API error", e)
+        return _said_after_tools(
+            conversation, _api_error_reply(e) or "Something went wrong analyzing the image. Try again.")
+    except Exception:
+        log.exception("Vision processing failed")
+        return _said_after_tools(conversation, "Failed to process the image. Try again.")
 
-            full_text = ""
-            tool_uses = []
-            for block in response.content:
-                if block.type == "text":
-                    full_text += block.text
-                elif block.type == "tool_use":
-                    tool_uses.append({
-                        "id": block.id,
-                        "name": block.name,
-                        "input": block.input,
-                    })
-
-            if response.stop_reason != "tool_use" or not tool_uses:
-                conversation.add_assistant_message(full_text)
-                _delete_message(token, chat_id, status_msg_id)
-                _record_observed_module(full_text)
-                checked = _fact_check_response(full_text, all_tool_results, used_any_tools)
-                return _md_to_html(checked)
-
-            # Execute tools
-            assistant_content = []
-            if full_text:
-                assistant_content.append({"type": "text", "text": full_text})
-            for tu in tool_uses:
-                assistant_content.append({
-                    "type": "tool_use",
-                    "id": tu["id"],
-                    "name": tu["name"],
-                    "input": tu["input"],
-                })
-
-            tool_results = []
-            for tu in tool_uses:
-                tool_name = tu["name"]
-                log.info("Vision tool call: %s(%s)", tool_name, json.dumps(tu["input"])[:100])
-
-                status_text = _TOOL_STATUS.get(tool_name, f"Working on {tool_name}")
-                _edit_message_status(token, chat_id, status_msg_id,
-                                     f"\u23f3 <i>{status_text}...</i>")
-
-                handler = _TG_TOOL_HANDLERS.get(tool_name)
-                if handler:
-                    try:
-                        result_str = handler(tu["input"])
-                        result_str = _truncate_tool_result(result_str)
-                        used_any_tools = True
-                        all_tool_results.append(result_str)
-                    except Exception as e:
-                        log.warning("Tool %s failed: %s", tool_name, e)
-                        result_str = json.dumps({"error": str(e)})
-                else:
-                    result_str = json.dumps({"error": f"Unknown tool: {tool_name}"})
-
-                tool_results.append({
-                    "type": "tool_result",
-                    "tool_use_id": tu["id"],
-                    "content": result_str,
-                })
-
-            # Add to conversation and continue
-            conversation.add_tool_exchange(assistant_content, tool_results)
-            api_messages = conversation.get_messages()
-
-        _delete_message(token, chat_id, status_msg_id)
-        if full_text:
-            checked = _fact_check_response(full_text, all_tool_results, used_any_tools)
-            return _md_to_html(checked)
-        return "Couldn't fully analyze the image. Try asking a specific question about it."
-
-    except Exception as e:
-        log.error("Vision processing failed: %s", e)
-        _delete_message(token, chat_id, status_msg_id)
-        return "Failed to process the image. Try again."
+    if not turn.out_of_rounds and turn.text.strip():
+        _record_observed_module(turn.text)
+    return _reply_of(turn, conversation, model=model,
+                     out_of_rounds="Couldn't fully analyze the image. Try asking a specific question about it.")
 
 
 # ---------------------------------------------------------------------------
@@ -3062,6 +3148,123 @@ def _release_lock():
         pass
 
 
+# ---------------------------------------------------------------------------
+# The bot runs the code on disk
+# ---------------------------------------------------------------------------
+# A KeepAlive process runs the code it was started with. Between two polls,
+# with no message in hand, the bot asks which of its modules changed on disk
+# since it began (service_code.report) and, when launchd is there to start it
+# again, ends. The conversation is on disk already; the place in Telegram's
+# queue is handed to the next process, so a message sent while the bot is
+# down for those seconds is answered and none is answered twice. A bot that
+# starts with no handover (a crash, a reboot, a first start) skips the queue
+# as it always did: a command that took an action is never run a second time.
+
+_RESTART_OFFSET_FILE = PROJECT_ROOT / "data" / ".telegram_restart_offset.json"
+RESTART_HANDOVER_S = 300   # a handover older than this is a bot that was down, not restarting
+
+_code_checked_at = 0.0
+_said_behind = ""
+
+
+def _ends_for_new_code(now: float | None = None) -> bool:
+    """True when the bot should end so that launchd starts it on the code on
+    disk. Asked between polls; looks at most once every CHECK_EVERY_S. It stays
+    up when ``service_code.ending`` says so: files still being written or not
+    committed, code on disk that does not import, a restart that cured nothing."""
+    global _code_checked_at, _said_behind
+    now = time.time() if now is None else now
+    if now - _code_checked_at < service_code.CHECK_EVERY_S:
+        return False
+    _code_checked_at = now
+    try:
+        behind = service_code.report("telegram-bot", now=now)
+        if not behind:
+            _said_behind = ""
+            return False
+        state = service_code.ending("telegram-bot", behind, now=now) if service_code.restarts_by_itself() \
+            else "by_hand"
+    except Exception as e:  # noqa: BLE001 - a check of the code never stops the bot
+        log.warning("Could not check the bot's code against the disk: %s", e)
+        return False
+    if state == service_code.END:
+        log.info("Bot ending to be started again on the code on disk (changed since it started: %s)",
+                 service_code.named(behind))
+        return True
+    level = service_code.said_how(state)
+    if state != _said_behind and level is not None:
+        # one line per state that lasts, not one a minute
+        log.log(level, "The bot runs code older than the disk (%s): %s", service_code.named(behind),
+                "it was not started by launchd, restart it by hand" if state == "by_hand"
+                else service_code.why_it_stays("telegram-bot", state))
+    _said_behind = state
+    return False
+
+
+def _hand_over_offset(offset: int, now: float | None = None) -> None:
+    """Leave the next process this one's place in Telegram's queue."""
+    try:
+        atomic_write_json(_RESTART_OFFSET_FILE, {"offset": int(offset), "at": time.time() if now is None else now},
+                          indent=None)
+    except OSError as e:
+        log.warning("Queue position not handed over (%s): messages sent during the restart are skipped", e)
+
+
+def _handed_over_offset(now: float | None = None) -> int | None:
+    """The offset the previous process left, once: the file is removed when it
+    is read. None with no file, a file that cannot be read, or one older than
+    RESTART_HANDOVER_S."""
+    now = time.time() if now is None else now
+    try:
+        data = json.loads(_RESTART_OFFSET_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            _RESTART_OFFSET_FILE.unlink()
+        except OSError:
+            pass
+    try:
+        offset, at = int(data["offset"]), float(data["at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return offset if offset >= 0 and 0 <= now - at <= RESTART_HANDOVER_S else None
+
+
+CREDENTIALS_RECHECK_S = 60
+
+
+def wait_for_credentials(recheck_s: float = CREDENTIALS_RECHECK_S) -> tuple[str, str] | None:
+    """(token, chat id) once both are in the environment or .env; None when the
+    bot is stopped first.
+
+    The bot is a KeepAlive launchd job. Until 2026-12-05 a missing token was
+    ``sys.exit(1)``: launchd restarted it every minute for as long as .env
+    lacked the line (1,440 ERROR lines a day and a job the health check names
+    as failing). It waits instead, says once what is missing, and starts by
+    itself the minute the two lines are there: no reinstall, no kickstart.
+    """
+    said = False
+    while _running:
+        token, chat_id = _get_env("TELEGRAM_BOT_TOKEN"), _get_env("TELEGRAM_CHAT_ID")
+        if token and chat_id:
+            return token, chat_id
+        if _ends_for_new_code():        # idle is still a process on old code
+            return None
+        if not said:
+            missing = [name for name, value in (("TELEGRAM_BOT_TOKEN", token), ("TELEGRAM_CHAT_ID", chat_id))
+                       if not value]
+            log.warning("%s not set in .env: the bot is idle and looks again every %ds",
+                        " and ".join(missing), int(recheck_s))
+            said = True
+        waited = 0.0
+        while _running and waited < recheck_s:      # in short steps: a stop must not wait a minute
+            step = min(1.0, recheck_s - waited)
+            time.sleep(step)
+            waited += step
+    return None
+
+
 def run_bot():
     """Main bot loop — long-polls Telegram for messages."""
     global _running
@@ -3074,25 +3277,23 @@ def run_bot():
     signal.signal(signal.SIGINT, _signal_handler)
     signal.signal(signal.SIGTERM, _signal_handler)
 
-    token = _get_env("TELEGRAM_BOT_TOKEN")
-    chat_id = _get_env("TELEGRAM_CHAT_ID")
+    credentials = wait_for_credentials()
+    if credentials is None:          # stopped while waiting
+        _release_lock()
+        return
+    token, chat_id = credentials
     api_key = _get_env("ANTHROPIC_API_KEY")
-
-    if not token:
-        log.error("TELEGRAM_BOT_TOKEN not set in .env")
-        sys.exit(1)
-    if not chat_id:
-        log.error("TELEGRAM_CHAT_ID not set in .env")
-        sys.exit(1)
-    if not api_key:
-        log.error("ANTHROPIC_API_KEY not set in .env")
-        sys.exit(1)
 
     log.info("SerieAI Telegram bot starting...")
     log.info("Authorized chat ID: %s", chat_id)
 
-    # Set ANTHROPIC_API_KEY in environment for the anthropic SDK
-    os.environ["ANTHROPIC_API_KEY"] = api_key
+    if api_key:
+        # Set ANTHROPIC_API_KEY in environment for the anthropic SDK
+        os.environ["ANTHROPIC_API_KEY"] = api_key
+    else:
+        # The commands read local files and need no model; only free-text
+        # questions do, and _call_claude answers those with "not configured".
+        log.warning("ANTHROPIC_API_KEY not set: commands work, free-text questions do not")
 
     # Register slash commands with Telegram (appears in / menu)
     _register_commands(token)
@@ -3103,12 +3304,19 @@ def run_bot():
     # Track the last update_id to avoid processing old messages
     offset = 0
 
-    # On startup, get current update_id to skip any queued messages
-    log.info("Clearing old messages...")
-    result = _tg_request(token, "getUpdates", {"timeout": 0, "limit": 1, "offset": -1})
-    if result and len(result) > 0:
-        offset = result[-1]["update_id"] + 1
-        log.info("Starting from update_id %d", offset)
+    handed = _handed_over_offset()
+    if handed is not None:
+        # A bot that ended a moment ago to be started on new code left its
+        # place: everything before it was handled, nothing after it was.
+        offset = handed
+        log.info("Resuming from update_id %d, handed over by the process before this one", offset)
+    else:
+        # On startup, get current update_id to skip any queued messages
+        log.info("Clearing old messages...")
+        result = _tg_request(token, "getUpdates", {"timeout": 0, "limit": 1, "offset": -1})
+        if result and len(result) > 0:
+            offset = result[-1]["update_id"] + 1
+            log.info("Starting from update_id %d", offset)
 
     log.info("Bot is running. Listening for messages...")
 
@@ -3117,6 +3325,8 @@ def run_bot():
     max_backoff = 60
 
     while _running:
+        if _ends_for_new_code():
+            break
         try:
             updates = _tg_request(token, "getUpdates", {
                 "offset": offset,
@@ -3198,19 +3408,16 @@ def run_bot():
                 cmd = text.split()[0].lower() if text.startswith("/") else None
                 response_text = None
 
-                # Map persistent reply keyboard button taps to commands
-                if not cmd and text in _REPLY_BUTTON_MAP:
-                    text = _REPLY_BUTTON_MAP[text]
-                    cmd = text.split()[0].lower()
+                # A tapped button arrives as its text: it is the command it names
+                if not cmd and _command_of_button(text):
+                    text = _command_of_button(text)
+                    cmd = text
 
                 if cmd == "/start":
                     response_text = _handle_start()
                 elif cmd == "/bets":
                     _tg_send_typing(token, chat_id)
                     response_text = _handle_bets()
-                elif cmd == "/parlays":
-                    _tg_send_typing(token, chat_id)
-                    response_text = _handle_parlays()
                 elif cmd == "/bankroll":
                     _tg_send_typing(token, chat_id)
                     response_text = _handle_bankroll()
@@ -3218,7 +3425,7 @@ def run_bot():
                     response_text = _handle_fill_command(text)
                 elif cmd == "/today" or cmd == "/matches":
                     _tg_send_typing(token, chat_id)
-                    response_text = _handle_today(token=token, chat_id=chat_id)
+                    response_text = _handle_today()
                 elif cmd == "/match":
                     if _handle_match(token, chat_id):
                         continue  # Match selector sent via inline keyboard
@@ -3277,10 +3484,13 @@ def run_bot():
                     finally:
                         typing.stop()
 
-                # Send response (always attach persistent keyboard)
+                # Send the response; the keyboard goes with it only when this chat
+                # does not hold the layout yet, or asked to see it again
                 if response_text:
-                    success = _tg_send_message(token, chat_id, response_text,
-                                               reply_markup=_reply_keyboard())
+                    keyboard = _keyboard_to_send(chat_id, asked_for=cmd in ("/start", "/help"))
+                    success = _tg_send_message(token, chat_id, response_text, reply_markup=keyboard)
+                    if success and keyboard:
+                        _keyboard_was_sent(chat_id, keyboard)
                     if success:
                         log.info("Response sent (%d chars)", len(response_text))
                     else:
@@ -3293,6 +3503,9 @@ def run_bot():
             time.sleep(backoff)
             backoff = min(backoff * 2, max_backoff)
 
+    # However the loop ended (new code, a stop signal): every update before
+    # `offset` was handled, none after it was.
+    _hand_over_offset(offset)
     _release_lock()
     log.info("Bot stopped.")
 

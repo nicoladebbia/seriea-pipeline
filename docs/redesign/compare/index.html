@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SerieAI redesign: pick a direction</title>
+    <meta
+      name="claude:search"
+      content="A side-by-side comparison of three visual directions for a Serie A betting dashboard redesign: Notturna (dark, artwork first), Programma (light, calm, editorial) and Tabellone (dense scoreboard). Each shows a home page and a match page as full screenshots. Tabs switch between directions and pages, like a design review board."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;800&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      /* VOICE: a design review, calm and decisive
+   IDEA: a pin-up board where three proposals hang side by side
+   PICTURE: the mockups themselves, large
+   COLOUR and TYPE: pitch-night ink, one chalk accent per direction; Schibsted Grotesk
+   LAYOUT: question first, three choice tabs, the selected direction full width */
+      :root {
+        color-scheme: light dark;
+        --bg: light-dark(#f1f3ee, #0d1411);
+        --card: light-dark(#fff, #16201b);
+        --ink: light-dark(#0f1d17, #ece8da);
+        --ink2: light-dark(#4a5a52, #9aa79f);
+        --line: light-dark(#dce2db, #26332c);
+        --acc: #f2a93b;
+      }
+      :root[data-theme="light"] {
+        color-scheme: light;
+      }
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+        min-width: 0;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font:
+          16px/1.55 "Schibsted Grotesk",
+          system-ui,
+          sans-serif;
+        overflow-x: clip;
+      }
+      .band {
+        padding: clamp(28px, 4vw, 56px) max(5vw, 16px);
+        max-width: 1340px;
+        margin: 0 auto;
+      }
+      h1 {
+        font-size: clamp(32px, 5vw, 52px);
+        line-height: 1.05;
+        margin: 0 0 12px;
+        text-wrap: balance;
+        font-weight: 800;
+      }
+      .lead {
+        color: var(--ink2);
+        max-width: 68ch;
+        margin: 0;
+      }
+      .picks {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 14px;
+        margin-top: 28px;
+      }
+      .pick {
+        all: unset;
+        cursor: pointer;
+        background: var(--card);
+        border: 2px solid var(--line);
+        border-radius: 18px;
+        padding: 16px 18px;
+        display: block;
+        min-height: 44px;
+      }
+      .pick:focus-visible {
+        outline: 3px solid var(--acc);
+        outline-offset: 2px;
+      }
+      .pick[aria-selected="true"] {
+        border-color: var(--c);
+      }
+      .pick b {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 20px;
+      }
+      .pick b i {
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: var(--c);
+        flex: none;
+      }
+      .pick span {
+        display: block;
+        color: var(--ink2);
+        font-size: 14px;
+        margin-top: 6px;
+      }
+      .bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        margin: 28px 0 16px;
+      }
+      .seg {
+        all: unset;
+        cursor: pointer;
+        padding: 10px 18px;
+        border-radius: 999px;
+        border: 1px solid var(--line);
+        font-weight: 600;
+        min-height: 24px;
+      }
+      .seg[aria-pressed="true"] {
+        background: var(--ink);
+        color: var(--bg);
+        border-color: var(--ink);
+      }
+      .seg:focus-visible {
+        outline: 3px solid var(--acc);
+      }
+      .why {
+        background: var(--card);
+        border-radius: 18px;
+        padding: 18px 20px;
+        border: 1px solid var(--line);
+      }
+      .why h2 {
+        font-size: 22px;
+        margin: 0 0 6px;
+      }
+      .why p {
+        margin: 6px 0;
+        color: var(--ink2);
+      }
+      .why p strong {
+        color: var(--ink);
+      }
+      .shot {
+        margin-top: 16px;
+        border-radius: 18px;
+        overflow: hidden;
+        border: 1px solid var(--line);
+        background: #000;
+      }
+      .shot img {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+      .note {
+        color: var(--ink2);
+        font-size: 14px;
+        margin-top: 20px;
+      }
+      @media (max-width: 700px) {
+        .picks {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="band">
+      <h1>Pick one look for the new SerieAI</h1>
+      <p class="lead">
+        Three directions from the design team, each built on the same real data
+        (snapshot of Monday 7 December, 16:28). All three share the new
+        structure: <strong>Today, Money, League, Fanta</strong>, one page per
+        match, and search or ask from a single bar. Tap a direction, then switch
+        between its home and match page.
+      </p>
+
+      <div
+        class="picks"
+        role="tablist"
+        aria-label="Directions"
+        id="picks"
+      ></div>
+
+      <div class="bar" role="group" aria-label="Page">
+        <button class="seg" data-p="home" aria-pressed="true">
+          Home (Today)
+        </button>
+        <button class="seg" data-p="match" aria-pressed="false">
+          Match page
+        </button>
+      </div>
+
+      <section class="why" id="why"></section>
+      <div class="shot"><img id="img" alt="" /></div>
+      <p class="note">
+        These are still pictures of the mockups at Mac size. The real pages will
+        be live: countdowns, prices and verdicts update by themselves. Reply in
+        the chat with the one you want, or mix ("Programma, but with Notturna's
+        posters").
+      </p>
+    </main>
+    <script>
+      {
+        const D = [
+          {
+            id: "notturna",
+            name: "Notturna",
+            c: "#2fa36b",
+            tag: "Dark, night match, artwork first",
+            idea: "Every fixture is a poster split in the two clubs' kit colours, with big crests and the Over % printed on the art like a rating. Rails slide sideways only. Closest to your streaming hub.",
+            good: "The most striking; makes you want to browse.",
+            risk: "Less scannable: with 12 matches you scroll a rail rather than read a list.",
+          },
+          {
+            id: "programma",
+            name: "Programma",
+            c: "#1f5fe0",
+            tag: "Light, calm, editorial",
+            idea: "The verdict is written as a headline in plain words, each match is one quiet row, and a week ribbon places every fixture at its real kickoff time with a moving Now line.",
+            good: "Calmest and clearest; reads well on the iPhone.",
+            risk: "Less spectacle; crests are smaller.",
+          },
+          {
+            id: "tabellone",
+            name: "Tabellone",
+            c: "#ffb000",
+            tag: "Dense scoreboard / trading desk",
+            idea: "All 12 matches on one screen, prices in amber and the model in cyan, and an edge ruler that shows at a glance how far each match is from the engine's bet band. Bankroll always in a side column.",
+            good: "Most information per glance; best on the big Mac screen.",
+            risk: "Busiest; the least 'calm'.",
+          },
+        ];
+        let cur = D[0],
+          page = "home";
+        const picks = document.getElementById("picks"),
+          why = document.getElementById("why"),
+          img = document.getElementById("img");
+        picks.innerHTML = D.map(
+          (d) =>
+            `<button class="pick" role="tab" data-id="${d.id}" style="--c:${d.c}"><b><i></i>${d.name}</b><span>${d.tag}</span></button>`,
+        ).join("");
+        function draw() {
+          for (const b of picks.children)
+            b.setAttribute("aria-selected", b.dataset.id === cur.id);
+          for (const b of document.querySelectorAll(".seg"))
+            b.setAttribute("aria-pressed", b.dataset.p === page);
+          why.innerHTML = `<h2>${cur.name}</h2><p>${cur.idea}</p><p><strong>Good:</strong> ${cur.good} &nbsp; <strong>Risk:</strong> ${cur.risk}</p>`;
+          img.src = `${cur.id}-${page}.jpg`;
+          img.alt = `${cur.name}, ${page === "home" ? "home page" : "match page"}`;
+          try {
+            location.hash = cur.id;
+          } catch (e) {}
+        }
+        picks.addEventListener("click", (e) => {
+          const b = e.target.closest(".pick");
+          if (b) {
+            cur = D.find((d) => d.id === b.dataset.id);
+            draw();
+          }
+        });
+        document.querySelector(".bar").addEventListener("click", (e) => {
+          const b = e.target.closest(".seg");
+          if (b) {
+            page = b.dataset.p;
+            draw();
+          }
+        });
+        const h = location.hash.slice(1);
+        if (D.some((d) => d.id === h)) cur = D.find((d) => d.id === h);
+        draw();
+      }
+    </script>
+  </body>
+</html>

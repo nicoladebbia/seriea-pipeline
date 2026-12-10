@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
-"""BOOKMAKER ANALYSIS - Sharp vs Soft Bookmaker Classification & Divergence
+"""The books side by side: the 1X2 price of each group of bookmakers, de-vigged.
 
-Analyzes per-bookmaker odds to detect:
-- Sharp bookmaker consensus (Pinnacle, BetCRIS, Matchbook)
-- Soft bookmaker consensus (bet365, William Hill, Unibet, etc.)
-- Sharp-soft divergence (>3% = actionable signal)
-- Outlier bookmakers (>5% from consensus)
+Per match: the sharp books' mean probability (Pinnacle, BetCRIS, Matchbook, the
+exchanges), the recreational books', every book's, and the largest gap between
+the first two (`divergence`, with the gap per outcome beside it).
+
+Numbers and no verdict (2026-12-07). The entry also said which way "the sharps
+lean" (a gap above 2 points), called a gap above 3 points "actionable" and
+listed the books more than 5 points from the consensus. Measured on the 2,477
+matches since 2019-20 with Pinnacle's closing price and the market average:
+the two are the same forecast (log-loss 0.9634 against 0.9635, z -0.5), the
+largest gap on any outcome is half a point at the median and above 2 points on
+0.2% of matches, and where Pinnacle stood more than a point above the average
+(139 outcomes) that outcome landed 2 points above the average's price, z +0.5.
+The labels' readers (a typed "market intelligence" score and a stake
+multiplier) were deleted the same day.
 
 Reads: data/upcoming/odds_bookmakers.json (per-bookmaker prices)
 Writes: data/upcoming/bookmaker_analysis.json
@@ -96,25 +105,29 @@ class BookmakerAnalyzer:
     def __init__(self):
         self.bookmaker_data = {}  # match -> {h2h: [{bookmaker, home, draw, away}]}
         self.analysis = {}  # match -> analysis result
+        self.unreadable = False  # the price file is on disk and could not be read
 
     def load(self, path: Path = None) -> bool:
         """Load per-bookmaker odds data."""
         if path is None:
             path = DATA_DIR / "upcoming" / "odds_bookmakers.json"
 
+        self.unreadable = False
         if not path.exists():
-            log.warning(f"No bookmaker data at {path}")
+            log.info(f"No per-book prices at {path}")
             return False
 
         try:
             with open(path) as f:
                 data = json.load(f)
-            self.bookmaker_data = data.get("matches", {})
-            log.info(f"Loaded bookmaker data for {len(self.bookmaker_data)} matches")
-            return bool(self.bookmaker_data)
-        except Exception as e:
-            log.error(f"Failed to load bookmaker data: {e}")
+            self.bookmaker_data = data.get("matches") or {}
+        except (OSError, ValueError, AttributeError) as e:
+            # on disk and not usable: say so, and say it is not "no prices"
+            self.unreadable = True
+            log.error(f"Per-book prices at {path} cannot be read: {e}")
             return False
+        log.info(f"Loaded bookmaker data for {len(self.bookmaker_data)} matches")
+        return bool(self.bookmaker_data)
 
     def classify_bookmakers(self, bookmakers: List[Dict]) -> Dict[str, List[Dict]]:
         """Split bookmaker entries into sharp/mid/soft/unknown tiers."""
@@ -223,62 +236,20 @@ class BookmakerAnalyzer:
     def compute_sharp_soft_divergence(
         self, sharp: Dict[str, float], soft: Dict[str, float]
     ) -> Dict[str, float]:
-        """Compute implied probability difference between sharp and soft consensus.
-
-        Positive divergence on a side = sharps think that side is more likely.
-        >3% divergence is actionable.
-        """
+        """The sharp books' probability minus the recreational books', per outcome,
+        and the largest of the three in absolute value."""
         div_H = sharp["prob_H"] - soft["prob_H"]
         div_D = sharp["prob_D"] - soft["prob_D"]
         div_A = sharp["prob_A"] - soft["prob_A"]
 
         max_div = max(abs(div_H), abs(div_D), abs(div_A))
 
-        # Determine sharp direction
-        if div_H > 0.02:
-            direction = "home"
-        elif div_A > 0.02:
-            direction = "away"
-        elif div_D > 0.02:
-            direction = "draw"
-        else:
-            direction = "neutral"
-
         return {
             "home_divergence": round(div_H, 4),
             "draw_divergence": round(div_D, 4),
             "away_divergence": round(div_A, 4),
             "max_divergence": round(max_div, 4),
-            "is_actionable": max_div > 0.03,
-            "sharp_direction": direction,
         }
-
-    def detect_outlier_bookmakers(
-        self, bookmakers: List[Dict], consensus: Dict[str, float]
-    ) -> List[Dict]:
-        """Find bookmakers >5% from consensus (>10% = extreme)."""
-        outliers = []
-        for entry in bookmakers:
-            probs = _to_vig_free(entry.get("home", 0), entry.get("draw", 0), entry.get("away", 0))
-            if not probs:
-                continue
-
-            dev_H = abs(probs["prob_H"] - consensus["prob_H"])
-            dev_D = abs(probs["prob_D"] - consensus["prob_D"])
-            dev_A = abs(probs["prob_A"] - consensus["prob_A"])
-            max_dev = max(dev_H, dev_D, dev_A)
-
-            if max_dev > 0.05:
-                outliers.append({
-                    "bookmaker": entry["bookmaker"],
-                    "max_deviation": round(max_dev, 4),
-                    "is_extreme": max_dev > 0.10,
-                    "home_dev": round(dev_H, 4),
-                    "draw_dev": round(dev_D, 4),
-                    "away_dev": round(dev_A, 4),
-                })
-
-        return sorted(outliers, key=lambda x: x["max_deviation"], reverse=True)
 
     def analyze_match(self, match_key: str) -> Dict:
         """Run full bookmaker analysis for a match."""
@@ -292,8 +263,6 @@ class BookmakerAnalyzer:
             "soft_consensus": None,
             "market_consensus": None,
             "divergence": None,
-            "sharp_direction": "neutral",
-            "outliers": [],
             "has_sharp_data": False,
         }
 
@@ -345,13 +314,6 @@ class BookmakerAnalyzer:
                 "draw": round(div["draw_divergence"], 4),
                 "away": round(div["away_divergence"], 4),
             }
-            result["sharp_direction"] = div["sharp_direction"]
-            result["divergence_actionable"] = div["is_actionable"]
-
-        # Outliers
-        consensus = market or sharp or soft
-        if consensus:
-            result["outliers"] = self.detect_outlier_bookmakers(h2h_bookmakers, consensus)
 
         return result
 
@@ -380,10 +342,6 @@ class BookmakerAnalyzer:
             "summary": {
                 "total_matches": len(self.analysis),
                 "with_sharp_data": sum(1 for m in self.analysis.values() if m.get("has_sharp_data")),
-                "actionable_divergence": sum(
-                    1 for m in self.analysis.values()
-                    if m.get("divergence_actionable")
-                ),
             },
         }
 
@@ -393,10 +351,21 @@ class BookmakerAnalyzer:
 
 
 def run_bookmaker_analysis() -> Dict:
-    """Run bookmaker analysis pipeline. Returns analysis dict."""
+    """Put the books side by side and write the file. Returns the analysis.
+
+    No per-book prices on file is a result too, and it is written (an empty
+    `matches`): until 2026-12-07 the run returned without writing, so the file
+    went on showing the books of an earlier price list beside today's odds, and
+    every rule that asks "is the comparison behind the odds?" (the dashboard's
+    loop, the incremental run) was told yes again at every look. A price file
+    that is on disk and cannot be read is another thing: the comparison on file
+    is left as it is and the ERROR above names the file.
+    """
     analyzer = BookmakerAnalyzer()
     if not analyzer.load():
-        log.warning("No bookmaker data available for analysis")
+        if not analyzer.unreadable:
+            analyzer.analysis = {}
+            analyzer.save()
         return {}
 
     results = analyzer.analyze_all()
@@ -410,6 +379,4 @@ if __name__ == "__main__":
     if results:
         for match, data in results.items():
             div = data.get("divergence", 0) or 0
-            direction = data.get("sharp_direction", "neutral")
-            flag = " ***" if data.get("divergence_actionable") else ""
-            print(f"  {match}: sharp={direction} div={div:.3f}{flag}")
+            print(f"  {match}: {data.get('bookmakers_total', 0)} books, largest sharp-recreational gap {div:.3f}")

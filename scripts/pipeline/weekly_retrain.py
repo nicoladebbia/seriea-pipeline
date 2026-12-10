@@ -1,33 +1,40 @@
 #!/usr/bin/env python3
-"""Automated model retraining triggered by matchweek completion.
+"""The matchweek retrain: the three served models, each through its own gate.
 
-Runs after the last match of each Serie A matchweek is played and settled.
-Auto-detects: quick retrain normally, full Optuna retrain on last week of month.
+Runs Tuesday 04:00 (launchd ``matchweek-retrain``) and does nothing until a
+matchweek has completed since the last retrain. Then: rebuild the feature
+frame, build a played day again as fixtures on it (a column a fixture is
+served differently is no trainer's candidate input: ``_replay_the_frame``),
+keep a copy of the models on file, and retrain
+
+  1X2   catboost_no_odds    scripts.models.retrain_no_odds_catboost
+  xG    xg_home / xg_away   scripts.models.train_xg
+  O/U   ou_1_5 / ou_2_5     scripts.models.train_over_under
+
+Each trainer scores its candidate walk-forward and replaces the model on file
+only when its own gate passes; a candidate that is HELD is a verdict, not a
+failure. The predictions are refreshed once, after all three, when anything
+was released. The matchweek is recorded as retrained when every trainer ran
+to a verdict; a trainer that crashed leaves it open for the next run.
+
+Until 2026-12-05 the job first trained a three-model blend (XGBoost, LightGBM,
+CatBoost; an Optuna search of 2-3 hours whenever no tuned parameters were on
+file, which was always since the rebuild) that nothing has loaded since the
+served 1X2 became the gated model alone, called the three models above
+"auxiliary", and recorded the matchweek as retrained only when that blend was
+"promoted".
 
 Modes:
-  (default)   Auto: quick or full based on calendar
-  --quick     Force quick retrain (~15-20 min)
-  --full      Force full Optuna retrain (~2-3 hours)
-  --check     Just check if a matchweek completed — don't retrain
-  --dry-run   Train + compare, but promote nothing and stamp no state.
-              NOT read-only: it still rebuilds features_*.parquet and trains
-              real models, so it costs the same time as the real run. What it
-              guarantees is that production models and the retrain gate are
-              left exactly as they were.
-
-Safety:
-  - Archives current models before promoting new ones
-  - Compares new vs old on walk-forward CV log_loss
-  - Only promotes if new model's log_loss is within tolerance
-  - Tracks metrics history for trend analysis
-  - Sends macOS notification on success/failure
-
-Usage:
-    python -m scripts.pipeline.weekly_retrain              # Auto (triggered by settlement)
-    python -m scripts.pipeline.weekly_retrain --check      # Check if matchweek done
-    python -m scripts.pipeline.weekly_retrain --quick      # Force quick retrain
-    python -m scripts.pipeline.weekly_retrain --full       # Force full retrain
-    python -m scripts.pipeline.weekly_retrain --dry-run    # Compare only, don't promote
+  (default)   retrain if a matchweek has completed since the last one
+  --force     retrain now, whatever the matchweek
+  --check     say whether a retrain is due; train nothing
+  --dry-run   rebuild the frame, train and gate; release nothing and leave
+              the matchweek open. NOT read-only: the frame is rebuilt, the
+              replay of it is kept, the O/U trainer writes its candidate
+              folder and the retrain log gets its lines, marked "dry run".
+              As slow as a real run.
+  --rollback [VERSION]   put back the copy kept before the last retrain
+  --history   the retrain log
 """
 
 from __future__ import annotations
@@ -35,7 +42,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
+import re
 import shutil
 import subprocess
 import sys
@@ -49,8 +56,6 @@ PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from config.settings import MODELS_DIR, atomic_write_json, latest_season_with_results
-from ml.evaluation import MIN_GATE_TEST_MATCHES
-from storage.paths import features_path
 
 log = logging.getLogger("weekly_retrain")
 
@@ -59,6 +64,15 @@ PARSED_DIR = DATA_DIR / "parsed"
 METRICS_HISTORY = DATA_DIR / "models" / "retrain_history.jsonl"
 RETRAIN_STATE = DATA_DIR / "models" / "retrain_state.json"
 ARCHIVE_DIR = MODELS_DIR / "universal" / "archive"
+# The copies this job makes are named by their timestamp alone. Anything else in
+# the folder was put there by hand (the models kept when a model was deleted,
+# the snapshots taken before a data change) and is never pruned or restored
+# from by default.
+_OWN_ARCHIVE = re.compile(r"^\d{8}T\d{6}$")
+ARCHIVE_KEEP = 3
+# The 1X2 trainer's exit code for "the gate held the candidate" (its own
+# EXIT_HELD): a verdict. Any other non-zero code is a crash.
+NO_ODDS_EXIT_HELD = 3
 
 MATCHES_PER_MATCHWEEK = 10  # Serie A: 20 teams = 10 matches per round
 
@@ -192,150 +206,63 @@ def _notify(message: str, title: str = "Serie A Retrain"):
     _unified_notify(message, title=title, level=level)
 
 
-def _refresh_predictions():
-    """Re-run predictions for upcoming matches using the freshly trained model.
+def _predictions_follow() -> dict:
+    """Bring the fixture rows and both prediction files up to the frame this
+    job rebuilt and the models it released (or put back).
 
-    This is critical: after retraining, the predictions for the next matchweek
-    must be regenerated so they use the new model, not the old one.
-    """
-    log.info("Refreshing predictions with new model...")
-    try:
-        from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
-        result = run_ensemble_predictions(use_ensemble=True)
-        n = result.get("n_predictions", 0)
-        log.info("Predictions refreshed: %d matches predicted with new model", n)
-        return True
-    except Exception as e:
-        log.error("Prediction refresh failed: %s", e)
-        # Non-fatal — the morning pipeline run will catch this
-        return False
-
-
-def _refresh_goal_predictions() -> bool:
-    """Regenerate goal_predictions.json — the file scan_ou_market prices.
-
-    The engine refresh above rewrites predictions.json only; goal_predictions.json
-    is pipeline Step 19's output. Without this, a promoted O/U classifier serves
-    the betting layer only after the next morning pipeline.
+    ``run_full_pipeline.predictions_follow_the_frame`` is the one path: keyed
+    on the files, so the settlement job does the same within five minutes if
+    this call cannot. Until 2026-12-06 the retrain ran the engine itself: on
+    the fixture rows of before the frame it had just rebuilt, logging a count
+    it read from a key the engine does not return ("0 matches predicted with
+    new model" over thirteen), and counting an engine that wrote nothing as a
+    refresh, after which the goals file was made again from the old numbers.
     """
     try:
-        from scripts.models.over_under_model import refresh_from_predictions
-        n = refresh_from_predictions()
-        log.info("goal_predictions.json refreshed: %d matches", n)
-        return True
-    except Exception as e:
-        log.error("goal_predictions refresh failed: %s", e)
-        return False
+        from scripts.pipeline.run_full_pipeline import predictions_follow_the_frame
+
+        return predictions_follow_the_frame()
+    except Exception as e:  # noqa: BLE001 - reported on the result; the settlement job asks again within minutes
+        log.error("Predictions could not follow the models: %s", e, exc_info=True)
+        return {"error": f"{type(e).__name__}: {e}"}
 
 
-def _load_current_cv_metrics() -> dict | None:
-    """Load CV results from current production ensemble."""
-    cv_path = MODELS_DIR / "universal" / "ensemble" / "cv_results.json"
-    if not cv_path.exists():
-        return None
-    try:
-        with open(cv_path) as f:
-            folds = json.load(f)
-        if not folds:
-            return None
-
-        # Recompute the baseline on the CURRENT measurement basis. This number
-        # is about to be subtracted from a freshly-trained one, and a stored
-        # file can predate the min_test_matches guard — in which case it still
-        # contains a fold of a dozen matches from the start of a season, while
-        # the new run no longer generates one. Averaging the two differently
-        # reports a change of basis as a change of model quality: on the real
-        # 2026-08-25 Serie A folds that phantom is 0.9756 -> 0.9640, a 0.0116
-        # "improvement" nobody earned (debugging.md #9). Folds carry n_test, so
-        # the honest fix is to drop the same folds the trainers now drop rather
-        # than to warn about the mismatch. Legacy files without n_test are read
-        # as-is; there is nothing better to do with them.
-        usable = [f for f in folds if f.get("n_test", MIN_GATE_TEST_MATCHES) >= MIN_GATE_TEST_MATCHES]
-        if not usable:
-            log.warning(
-                "Every stored CV fold is under %d test matches — using them all as "
-                "the promotion baseline, which cannot support a comparison.",
-                MIN_GATE_TEST_MATCHES,
-            )
-            usable = folds
-        elif len(usable) != len(folds):
-            log.info(
-                "Promotion baseline: ignoring %d stored fold(s) under %d test "
-                "matches so the comparison shares the new run's basis.",
-                len(folds) - len(usable), MIN_GATE_TEST_MATCHES,
-            )
-
-        keys = ["ensemble_accuracy", "ensemble_log_loss", "ensemble_brier",
-                "ensemble_rps", "ensemble_ece", "ensemble_kelly_roi"]
-        avgs = {}
-        for k in keys:
-            vals = [f[k] for f in usable if k in f]
-            avgs[k] = sum(vals) / len(vals) if vals else None
-        return avgs
-    except Exception as e:
-        log.warning("Failed to load current CV metrics: %s", e)
-        return None
-
-
-def _load_tuned_params() -> dict | None:
-    """Load previously tuned hyperparameters from training report."""
-    report_path = MODELS_DIR / "universal" / "training_report.json"
-    if not report_path.exists():
-        return None
-    try:
-        with open(report_path) as f:
-            report = json.load(f)
-        return report.get("tuned_params")
-    except Exception:
-        return None
-
-
-def _load_selected_features() -> list[str] | None:
-    """Load previously selected feature names from training report."""
-    report_path = MODELS_DIR / "universal" / "training_report.json"
-    if not report_path.exists():
-        return None
-    try:
-        with open(report_path) as f:
-            report = json.load(f)
-        return report.get("selected_features")
-    except Exception:
-        return None
+def _own_archives() -> list[Path]:
+    """The copies this job made, oldest first."""
+    if not ARCHIVE_DIR.exists():
+        return []
+    return sorted(d for d in ARCHIVE_DIR.iterdir() if d.is_dir() and _OWN_ARCHIVE.match(d.name))
 
 
 def _archive_current_models():
-    """Copy current production models to timestamped archive."""
-    ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
-    ts = now_local().strftime("%Y%m%dT%H%M%S")
-    archive_path = ARCHIVE_DIR / ts
+    """Copy the models on file to a timestamped folder; keep the last ARCHIVE_KEEP.
 
+    Only this job's own copies are pruned. The old loop kept "the most recent
+    archive" by sorting every folder name and deleting all but the last: with
+    the hand-named folders that live beside them (``draw_detector_removed_...``
+    sorts after any timestamp) it would have deleted the copy it had just made
+    and every snapshot but one.
+    """
     src = MODELS_DIR / "universal"
     if not src.exists():
-        log.warning("No current models to archive")
+        log.warning("No models on file to keep a copy of")
         return None
-
-    # Copy model files (not the archive dir itself)
+    archive_path = ARCHIVE_DIR / now_local().strftime("%Y%m%dT%H%M%S")
     archive_path.mkdir(parents=True, exist_ok=True)
     for item in src.iterdir():
-        if item.name == "archive" or item.name == "challenger":
-            continue
         if item.is_file():
             shutil.copy2(item, archive_path / item.name)
-        elif item.is_dir() and item.name == "ensemble":
-            shutil.copytree(item, archive_path / "ensemble", dirs_exist_ok=True)
+        elif item.is_dir() and item.name == "over_under":
+            # the live pair and their metadata; not the trainer's own prev/ and candidate/
+            (archive_path / "over_under").mkdir(exist_ok=True)
+            for f in item.iterdir():
+                if f.is_file():
+                    shutil.copy2(f, archive_path / "over_under" / f.name)
+    log.info("Kept a copy of the models on file in %s", archive_path)
 
-    log.info("Archived current models to %s", archive_path)
-
-    # Keep only the most recent archive (last known-good rollback model).
-    # If a retrain goes bad, fix features and retrain — don't preserve old
-    # artifacts as crutches.
-    archives = sorted(ARCHIVE_DIR.iterdir())
-    while len(archives) > 1:
-        old = archives.pop(0)
-        if old.is_dir():
-            shutil.rmtree(old)
-            log.info("Removed old archive: %s", old.name)
-
+    for old in _own_archives()[:-ARCHIVE_KEEP]:
+        shutil.rmtree(old)
+        log.info("Removed old copy: %s", old.name)
     return archive_path
 
 
@@ -349,8 +276,8 @@ def _append_metrics_history(entry: dict):
 def _retrain_ou_classifiers(dry_run: bool = False) -> dict:
     """Retrain the O/U binary classifiers for the active lines (1.5, 2.5).
 
-    These are the models behind the ONLY enabled betting markets (O/U Over,
-    Alt O/U) and they are self-gated: the trainer scores each candidate against
+    These are the models behind the ONLY enabled betting market (O/U Over,
+    lines 1.5 and 2.5) and they are self-gated: the trainer scores each candidate against
     the incumbent on a shared holdout, sends a refused candidate to
     over_under/candidate/ and never overwrites _latest on a loss. So this runs
     with the other auxiliary models, NOT inside the ensemble's promote branch —
@@ -374,8 +301,7 @@ def _retrain_ou_classifiers(dry_run: bool = False) -> dict:
         from scripts.models.train_over_under import train_over_under
         log.info("Retraining O/U classifiers (lines 1.5, 2.5)%s...",
                  " [DRY RUN]" if dry_run else "")
-        report = train_over_under(lines=[1.5, 2.5], top_k=60, n_tune_trials=0,
-                                  dry_run=dry_run)
+        report = train_over_under(lines=[1.5, 2.5], top_k=60, dry_run=dry_run)
         for line, info in report.get("lines", {}).items():
             cv = info.get("cv_metrics", {})
             promoted = bool(info.get("promoted"))
@@ -413,17 +339,25 @@ def _retrain_ou_classifiers(dry_run: bool = False) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Auxiliary model retraining (catboost_no_odds + xG regressors)
+# The 1X2 model and the xG regressors
 # ---------------------------------------------------------------------------
 
-def retrain_no_odds(dry_run: bool = False) -> dict:
-    """Retrain catboost_no_odds.cbm using the existing feature set.
+def _gate_lines(stderr: str) -> str:
+    """The reasons the 1X2 trainer logged for holding its candidate."""
+    reasons = [line.split("\u2717", 1)[1].strip() for line in (stderr or "").splitlines() if "\u2717" in line]
+    return "; ".join(reasons) or "held by the release gate"
 
-    This is the PRIMARY production model (60.5% ensemble weight).
-    Uses the dedicated retrain script which validates against rejection thresholds.
+
+def retrain_no_odds(dry_run: bool = False) -> dict:
+    """Retrain catboost_no_odds.cbm, the served 1X2 model, through its release gate.
+
+    A subprocess (three seeds, up to 40 minutes). Exit 0: the candidate passed
+    and was released (or, in a dry run, would have been). Exit
+    NO_ODDS_EXIT_HELD: the gate held it and the model on file stands. Anything
+    else is a crash and is reported as ``error``.
     """
-    result = {"model": "catboost_no_odds", "promoted": False}
-    log.info("Retraining catboost_no_odds...")
+    result: dict = {"model": "catboost_no_odds", "promoted": False}
+    log.info("Retraining the 1X2 model (catboost_no_odds)...")
 
     try:
         cmd = [
@@ -441,87 +375,59 @@ def retrain_no_odds(dry_run: bool = False) -> dict:
         )
         result["returncode"] = proc.returncode
         if proc.returncode == 0:
-            result["promoted"] = True
-            log.info("catboost_no_odds retrained successfully")
+            result["promoted"] = not dry_run
+            result["reason"] = "passed the release gate"
+            if dry_run:
+                result["would_promote"] = True
+            log.info("1X2 model: %s", "DRY RUN, would be released" if dry_run else "released")
+        elif proc.returncode == NO_ODDS_EXIT_HELD:
+            result["held"] = True
+            result["reason"] = _gate_lines(proc.stderr)
+            log.warning("1X2 model HELD by its gate (the model on file stands): %s", result["reason"])
         else:
-            log.warning("catboost_no_odds retrain failed: %s", proc.stderr[-500:] if proc.stderr else "unknown")
-            result["error"] = proc.stderr[-300:] if proc.stderr else "exit code non-zero"
+            log.error("1X2 retrain failed (exit %d): %s", proc.returncode, proc.stderr[-500:] if proc.stderr else "no output")
+            result["error"] = proc.stderr[-300:] if proc.stderr else f"exit code {proc.returncode}"
 
     except subprocess.TimeoutExpired:
-        log.error("catboost_no_odds retrain timed out (40 min)")
+        log.error("1X2 retrain timed out (40 min)")
         result["error"] = "timeout"
-    except Exception as e:
-        log.error("catboost_no_odds retrain error: %s", e)
-        result["error"] = str(e)
+    except Exception as e:  # noqa: BLE001 - recorded as this model's error; the other models still retrain
+        log.error("1X2 retrain error: %s", e)
+        result["error"] = f"{type(e).__name__}: {e}"
 
-    return result
-
-
-def retrain_draw_detector(dry_run: bool = False) -> dict:
-    """Retrain draw_detector.cbm + calibrator + ablation test."""
-    result = {"model": "draw_detector", "promoted": False}
-    log.info("Retraining draw detector...")
-
-    try:
-        cmd = [sys.executable, str(PROJECT_ROOT / "scripts" / "models" / "retrain_draw_detector.py")]
-        if dry_run:
-            cmd.append("--dry-run")
-
-        proc = subprocess.run(
-            cmd, cwd=str(PROJECT_ROOT),
-            capture_output=True, text=True, timeout=600,
-        )
-        result["returncode"] = proc.returncode
-        if proc.returncode == 0:
-            result["promoted"] = True
-            log.info("draw_detector retrained successfully")
-        else:
-            log.warning("draw_detector retrain issue: %s", proc.stderr[-500:] if proc.stderr else "unknown")
-            result["error"] = proc.stderr[-300:] if proc.stderr else "exit code non-zero"
-
-    except subprocess.TimeoutExpired:
-        log.error("draw_detector retrain timed out (10 min)")
-        result["error"] = "timeout"
-    except Exception as e:
-        log.error("draw_detector retrain error: %s", e)
-        result["error"] = str(e)
-
+    _append_metrics_history({
+        "model": "catboost_no_odds", "mode": "1x2", "timestamp": datetime.now(timezone.utc).isoformat(),
+        "promoted": result["promoted"], "held": bool(result.get("held")),
+        "comparison": result.get("reason"), "error": result.get("error"), "dry_run": dry_run,
+    })
     return result
 
 
 def retrain_xg_models(dry_run: bool = False) -> dict:
-    """Retrain xg_home.cbm and xg_away.cbm (xG regressors for Poisson predictions).
-
-    Uses train_unified.py in xg_only mode.
-    """
-    result = {"model": "xg_home/xg_away", "promoted": False}
-    log.info("Retraining xG models (xg_home + xg_away)...")
-
+    """Retrain xg_home.cbm / xg_away.cbm through their release gate (scripts.models.train_xg)."""
+    result: dict = {"model": "xg_home/xg_away", "promoted": False}
+    log.info("Retraining the xG regressors%s...", " [DRY RUN]" if dry_run else "")
     try:
-        cmd = [sys.executable, str(PROJECT_ROOT / "scripts" / "models" / "train_unified.py"),
-               "--mode", "xg_only"]
-        if dry_run:
-            cmd.append("--dry-run")
+        from scripts.models.train_xg import train_xg
 
-        proc = subprocess.run(
-            cmd, cwd=str(PROJECT_ROOT),
-            capture_output=True, text=True, timeout=600,
-        )
-        result["returncode"] = proc.returncode
-        if proc.returncode == 0:
-            result["promoted"] = True
-            log.info("xG models retrained successfully")
-        else:
-            log.warning("xG retrain failed: %s", proc.stderr[-500:] if proc.stderr else "unknown")
-            result["error"] = proc.stderr[-300:] if proc.stderr else "exit code non-zero"
-
-    except subprocess.TimeoutExpired:
-        log.error("xG retrain timed out (10 min)")
-        result["error"] = "timeout"
-    except Exception as e:
-        log.error("xG retrain error: %s", e)
-        result["error"] = str(e)
-
+        report = train_xg(dry_run=dry_run)
+    except Exception as e:  # noqa: BLE001 - recorded as this model's error; the other models still retrain
+        log.error("xG retrain error: %s", e, exc_info=True)
+        result["error"] = f"{type(e).__name__}: {e}"
+        report = None
+    if report is not None:
+        result["promoted"] = bool(report["promoted"])
+        result["reason"] = report["reason"]
+        if report["held"]:
+            result["held"] = True
+        elif dry_run:
+            result["would_promote"] = True
+    _append_metrics_history({
+        "model": "xg", "mode": "xg", "timestamp": datetime.now(timezone.utc).isoformat(),
+        "promoted": result["promoted"], "held": bool(result.get("held")),
+        "comparison": result.get("reason"), "error": result.get("error"), "dry_run": dry_run,
+        "gate": (report or {}).get("gate"),
+    })
     return result
 
 
@@ -544,375 +450,38 @@ def rebuild_features() -> bool:
         return False
 
 
-# ---------------------------------------------------------------------------
-# Quick retrain: reuse hyperparams + features, retrain + ensemble
-# ---------------------------------------------------------------------------
+def _replay_the_frame() -> dict:
+    """Replay the last played day as fixtures on the frame just rebuilt, so
+    that no trainer selects a column a fixture is served differently.
 
-def quick_retrain(dry_run: bool = False) -> dict:
-    """Retrain models with existing hyperparams and feature set.
+    ``health_check.check_served_replay`` keeps what it finds in the file
+    ``ml.feature_selection.unserved_columns`` reads; taken here the trainers
+    read a replay of the frame they are about to fit. The retrain of
+    2026-12-06 ran before any such replay existed and selected the points pace
+    for O/U 2.5 and both xG regressors while every fixture of a round already
+    begun was served it a matchweek out.
 
-    Steps:
-        1. Rebuild features.parquet
-        2. Load tuned hyperparams and selected features from last train_optimized
-        3. Train universal models with those params
-        4. Rebuild ensemble with walk-forward CV
-        5. Compare new vs current CV metrics
-        6. Promote if not worse (log_loss within tolerance)
+    ``gap`` says why no replay of THIS frame is on file afterwards ("" when
+    there is one): the replay raised, found no played day to replay, or met a
+    frame its own build could not sign. ``run_retrain`` trains nothing then.
+    The first version logged it and went on, "the trainers' own gates still
+    stand": a gate scores a model on the training frame and cannot see a
+    column a fixture is served differently, which is the one thing the replay
+    is for.
     """
-    result = {
-        "mode": "quick",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "promoted": False,
-    }
-
-    # Step 1: Rebuild features
-    if not rebuild_features():
-        result["error"] = "Feature rebuild failed"
-        _notify("Feature rebuild failed", "Retrain FAILED")
-        _append_metrics_history(result)
-        return result
-
-    # Step 2: Load existing params and features
-    tuned_params = _load_tuned_params()
-    selected_features = _load_selected_features()
-
-    if not tuned_params:
-        log.warning("No tuned params found — falling back to full retrain")
-        return full_retrain(dry_run=dry_run)
-
-    if not selected_features:
-        log.warning("No selected features found — falling back to full retrain")
-        return full_retrain(dry_run=dry_run)
-
-    log.info("Using %d tuned features and existing hyperparams", len(selected_features))
-
-    # Step 3: Load current metrics for comparison
-    current_metrics = _load_current_cv_metrics()
-    if current_metrics:
-        log.info(
-            "Current model: acc=%.4f  ll=%.4f  brier=%.4f",
-            current_metrics.get("ensemble_accuracy", 0),
-            current_metrics.get("ensemble_log_loss", 0),
-            current_metrics.get("ensemble_brier", 0),
-        )
-    result["current_metrics"] = current_metrics
-
-    # Step 4: Train + ensemble with existing params
-    log.info("Training models with existing hyperparams...")
-    t0 = time.time()
+    from ml.feature_selection import replay_gap
 
     try:
-        from ml.data import DataLoader
-        from ml.ensemble import WeightedAverageEnsemble, evaluate_ensemble_cv
-        from ml.training import train_universal
+        from scripts.pipeline.health_check import check_served_replay
 
-        # Load data (respects min_train_season=2017-2018 from ValidationConfig)
-        log.info("Loading data...")
-        fp = str(features_path())
-        loader = DataLoader(fp)
-        X, y, _ = loader.get_universal_dataset()
-
-        # Filter to selected features + meta
-        keep = [c for c in selected_features if c in X.columns]
-        meta = [c for c in X.columns if c.startswith("_")]
-        X = X[keep + [c for c in meta if c not in keep]]
-        log.info("Data: %d rows, %d features", len(X), len(keep))
-
-        # Train individual models with tuned params + selected features
-        train_results = train_universal(
-            validate=True,
-            params=tuned_params,
-            feature_names_override=keep,
-        )
-
-        # Build ensemble on the same filtered dataset
-        log.info("Building ensemble...")
-        ens = WeightedAverageEnsemble(model_configs=tuned_params)
-        ens.fit(X, y, feature_names=keep)
-
-        # Evaluate ensemble
-        cv_results = evaluate_ensemble_cv(
-            X, y, keep, model_configs=tuned_params,
-        )
-
-        elapsed = time.time() - t0
-        log.info("Training completed in %.1f seconds", elapsed)
-        result["training_time_seconds"] = round(elapsed, 1)
-
-    except Exception as e:
-        log.error("Training failed: %s", e)
-        result["error"] = str(e)
-        _notify(f"Training failed: {e}", "Retrain FAILED")
-        _append_metrics_history(result)
-        return result
-
-    # Step 5: Extract new metrics
-    if isinstance(cv_results, pd.DataFrame) and not cv_results.empty:
-        new_metrics = {
-            "ensemble_accuracy": cv_results["ensemble_accuracy"].mean(),
-            "ensemble_log_loss": cv_results["ensemble_log_loss"].mean(),
-            "ensemble_brier": cv_results["ensemble_brier"].mean(),
-        }
-        for k in ["ensemble_rps", "ensemble_ece", "ensemble_kelly_roi"]:
-            if k in cv_results.columns:
-                new_metrics[k] = cv_results[k].mean()
-    else:
-        new_metrics = {}
-        log.warning("No CV results from ensemble evaluation")
-
-    result["new_metrics"] = new_metrics
-    log.info(
-        "New model: acc=%.4f  ll=%.4f  brier=%.4f",
-        new_metrics.get("ensemble_accuracy", 0),
-        new_metrics.get("ensemble_log_loss", 0),
-        new_metrics.get("ensemble_brier", 0),
-    )
-
-    # Step 6: Compare and decide
-    TOLERANCE = 0.02  # Allow up to 0.02 worse log_loss
-    promote = True
-    reason = "no current model to compare"
-
-    if current_metrics and new_metrics:
-        old_ll = current_metrics.get("ensemble_log_loss", 999)
-        new_ll = new_metrics.get("ensemble_log_loss", 999)
-        diff = new_ll - old_ll
-
-        if diff > TOLERANCE:
-            promote = False
-            reason = f"new model worse by {diff:.4f} log_loss (tolerance: {TOLERANCE})"
-        elif diff < -0.005:
-            reason = f"new model BETTER by {abs(diff):.4f} log_loss"
-        else:
-            reason = f"new model within tolerance (diff: {diff:+.4f})"
-
-    result["comparison"] = reason
-    log.info("Decision: %s", reason)
-
-    if dry_run:
-        log.info("DRY RUN — skipping promotion")
-        result["promoted"] = False
-        result["dry_run"] = True
-        _append_metrics_history(result)
-        return result
-
-    if promote:
-        log.info("Promoting new models...")
-        archive_path = _archive_current_models()
-        result["archive_path"] = str(archive_path) if archive_path else None
-
-        # Save ensemble (overwrites _latest files)
-        try:
-            ens.save("universal")
-
-            # Save CV results
-            cv_path = MODELS_DIR / "universal" / "ensemble" / "cv_results.json"
-            if isinstance(cv_results, pd.DataFrame):
-                cv_results.to_json(cv_path, orient="records", indent=2)
-
-            result["promoted"] = True
-
-            # The O/U classifiers and the prediction refresh are NOT here: the
-            # caller runs them after every retrain step, promoted or not
-            # (_retrain_auxiliary_models / _refresh_after_retrain).
-            log.info("Quick retrain complete. LL: %.4f (%s)", new_metrics.get('ensemble_log_loss', 0), reason)
-            try:
-                from scripts.pipeline.notify import notify_retrain
-                notify_retrain(
-                    mode="quick",
-                    matchweek=result.get("matchweek", 0),
-                    promoted=True,
-                    old_ll=current_metrics.get("ensemble_log_loss", 0) if current_metrics else 0,
-                    new_ll=new_metrics.get("ensemble_log_loss", 0),
-                    reason=reason,
-                )
-            except Exception:
-                _notify("Quick retrain complete. Ensemble promoted.", "Retrain SUCCESS")
-
-        except Exception as e:
-            log.error("Model promotion failed: %s", e)
-            result["error"] = f"Promotion failed: {e}"
-            _notify(f"Promotion failed: {e}", "Retrain FAILED")
-    else:
-        # Partially true here, unlike in full_retrain, and worth being precise
-        # about: ens.save("universal") above IS withheld, so the ensemble stays
-        # as it was. But train_universal already overwrote
-        # universal/{catboost,lightgbm,xgboost}_latest.* before this gate ran.
-        # On the scheduled path auto_retrain archives universal/ beforehand, so
-        # rollback() can restore them; invoked directly, there is no archive.
-        log.warning(
-            "NOT promoting the ensemble — %s. The individual universal/*_latest "
-            "models were already overwritten during training; rollback() restores "
-            "them from the pre-retrain archive.",
-            reason,
-        )
-        _notify(f"Retrain skipped: {reason}", "Retrain SKIPPED")
-
-    _append_metrics_history(result)
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Full retrain: Optuna + feature selection + ensemble
-# ---------------------------------------------------------------------------
-
-def full_retrain(dry_run: bool = False) -> dict:
-    """Full optimized retrain with Optuna tuning and feature re-selection.
-
-    NOT a deployment gate, despite the shape of the code below. train_optimized()
-    writes each league's models to *_latest as it goes (ml/training.py ->
-    save_model -> ml/persistence.py:43), so by the time the comparison runs the
-    new models are ALREADY SERVING. A failed comparison skips the O/U retrain and
-    the prediction refresh and warns; it cannot un-deploy anything. Archival is
-    done by the caller (the dispatcher), not here.
-
-    The comparison also covers only the LAST league in ACTIVE_LEAGUES — see the
-    caveat at the new_metrics read below.
-    """
-    result = {
-        "mode": "full",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "promoted": False,
-    }
-
-    # Rebuild features first
-    if not rebuild_features():
-        result["error"] = "Feature rebuild failed"
-        _notify("Feature rebuild failed", "Full Retrain FAILED")
-        _append_metrics_history(result)
-        return result
-
-    # Load current metrics for comparison
-    current_metrics = _load_current_cv_metrics()
-    result["current_metrics"] = current_metrics
-
-    log.info("Starting full optimized training (this will take 2-3 hours)...")
-    t0 = time.time()
-
-    try:
-        # Train both leagues with all improvements (exclude_odds, per-league)
-        from config.leagues import ACTIVE_LEAGUES
-        from ml.training import train_optimized
-        trained: list[str] = []
-        for _league in ACTIVE_LEAGUES:
-            log.info("Training %s...", _league)
-            try:
-                train_optimized(league=_league, exclude_odds=True)
-                trained.append(_league)
-                log.info("%s training complete", _league)
-            except Exception as _le:
-                log.error("%s training failed: %s — continuing with other leagues", _league, _le)
-
-        elapsed = time.time() - t0
-        log.info("Full training completed in %.1f seconds (%.1f min)", elapsed, elapsed / 60)
-        result["training_time_seconds"] = round(elapsed, 1)
-
-    except Exception as e:
-        log.error("Full training failed: %s", e)
-        result["error"] = str(e)
-        _notify(f"Full retrain failed: {e}", "Full Retrain FAILED")
-        _append_metrics_history(result)
-        return result
-
-    # Extract new metrics from CV results.
-    #
-    # CAVEAT, load-bearing: evaluate_ensemble_cv writes to a single hardcoded path
-    # (ml/ensemble.py:675 -> MODELS_DIR / "universal" / "ensemble"), so each league
-    # in the loop above OVERWRITES the previous league's cv_results.json. Both the
-    # current_metrics read (before the loop) and this one therefore describe
-    # whichever league ran LAST — not the two leagues together, and not
-    # necessarily Serie A, which is the production earner. Name the league in the
-    # log so nobody reads these numbers as Serie A's.
-    new_metrics = _load_current_cv_metrics()  # train_optimized saves these
-    result["new_metrics"] = new_metrics
-    metrics_league = trained[-1] if trained else "unknown"
-    result["metrics_league"] = metrics_league
-
-    if new_metrics:
-        log.info(
-            "New model [%s only]: acc=%.4f  ll=%.4f  brier=%.4f",
-            metrics_league,
-            new_metrics.get("ensemble_accuracy", 0),
-            new_metrics.get("ensemble_log_loss", 0),
-            new_metrics.get("ensemble_brier", 0),
-        )
-        if len(trained) > 1:
-            log.warning(
-                "%d leagues were retrained (%s) but only %s is measured above — "
-                "the other leagues' CV results were overwritten before they could "
-                "be read.",
-                len(trained), ", ".join(trained), metrics_league,
-            )
-
-    # Compare — full retrain always promotes unless catastrophically worse
-    TOLERANCE = 0.05  # More lenient for full retrain (new features/params)
-    promote = True
-    reason = "full retrain — promoting by default"
-
-    if current_metrics and new_metrics:
-        old_ll = current_metrics.get("ensemble_log_loss", 999)
-        new_ll = new_metrics.get("ensemble_log_loss", 999)
-        diff = new_ll - old_ll
-
-        if diff > TOLERANCE:
-            promote = False
-            reason = f"catastrophically worse: +{diff:.4f} log_loss"
-        elif diff < -0.005:
-            reason = f"improved by {abs(diff):.4f} log_loss"
-        else:
-            reason = f"within tolerance ({diff:+.4f})"
-
-    result["comparison"] = reason
-
-    if dry_run:
-        log.info("DRY RUN — skipping promotion")
-        result["dry_run"] = True
-        _append_metrics_history(result)
-        return result
-
-    if promote:
-        # train_optimized already saves models to _latest
-        result["promoted"] = True
-
-        # The O/U classifiers and the prediction refresh are NOT here: the
-        # caller runs them after every retrain step, promoted or not
-        # (_retrain_auxiliary_models / _refresh_after_retrain).
-        msg = (
-            f"Full retrain complete. "
-            f"LL: {new_metrics.get('ensemble_log_loss', 0):.4f} "
-            f"({reason})."
-        )
-        log.info(msg)
-        _notify(msg, "Full Retrain SUCCESS")
-    else:
-        # Not a rejection. train_optimized already wrote every league's models to
-        # *_latest above, so nothing here un-deploys them; the O/U classifiers
-        # and the prediction refresh run in the caller regardless of this
-        # decision. Reporting this as "REJECTED" told a human the bad model had
-        # been held back when it was already serving.
-        log.error(
-            "Comparison FAILED for %s (%s) — but the new models are ALREADY LIVE "
-            "at *_latest: train_optimized saves before this check runs. Roll back "
-            "manually if the new model must not serve.",
-            metrics_league, reason,
-        )
-        result["models_live_despite_failed_comparison"] = True
-        _notify(
-            f"Full retrain comparison FAILED ({reason}). Models are ALREADY LIVE "
-            f"— manual rollback required.",
-            "Full Retrain — LIVE BUT UNVALIDATED",
-        )
-
-    # Save new features and params
-    # train_results was assigned earlier in quick_retrain but full_retrain has its
-    # own training path; pull the feature count from selected_features when available.
-    try:
-        sel = _load_selected_features() or []
-        result["n_features"] = len(sel) if sel else None
-    except Exception:
-        result["n_features"] = None
-    _append_metrics_history(result)
-    return result
+        replay = check_served_replay()
+    except Exception as e:  # noqa: BLE001 - reported; run_retrain holds on the gap
+        log.error("The served replay could not run: %s", e, exc_info=True)
+        replay = {"status": "WARNING", "detail": f"could not run: {type(e).__name__}: {e}", "differs": {}}
+    replay["gap"] = replay_gap()
+    (log.warning if replay.get("status") == "WARNING" or replay["gap"] else log.info)(
+        "Served replay: %s%s", replay.get("detail"), f" [{replay['gap']}]" if replay["gap"] else "")
+    return replay
 
 
 # ---------------------------------------------------------------------------
@@ -920,115 +489,279 @@ def full_retrain(dry_run: bool = False) -> dict:
 # ---------------------------------------------------------------------------
 
 def rollback(version: str | None = None) -> bool:
-    """Restore models from archive.
+    """Put a kept copy of the models back.
 
-    If version is None, restores the most recent archive.
+    With no ``version``: the newest copy THIS JOB made (timestamp-named). A
+    hand-named folder is restored only when asked for by name: the newest
+    folder by name used to be taken, which among the hand-named ones is the
+    draw detector deleted on 2026-12-05.
     """
-    if not ARCHIVE_DIR.exists():
-        log.error("No archive directory found")
-        return False
-
-    archives = sorted(ARCHIVE_DIR.iterdir())
-    if not archives:
-        log.error("No archives available")
-        return False
-
     if version:
         target = ARCHIVE_DIR / version
-        if not target.exists():
-            log.error("Archive %s not found", version)
+        if not target.is_dir():
+            log.error("No kept copy called %s in %s", version, ARCHIVE_DIR)
             return False
     else:
-        target = archives[-1]
+        own = _own_archives()
+        if not own:
+            log.error("No copy kept by a retrain in %s", ARCHIVE_DIR)
+            return False
+        target = own[-1]
 
     dest = MODELS_DIR / "universal"
-    log.info("Rolling back to archive: %s", target.name)
-
-    # Copy archived files back
+    log.info("Rolling back to the copy kept in %s", target.name)
+    # What is on file now is kept first, under a name no retrain prunes or
+    # restores by itself: the rollback removes files, and can be undone.
+    replaced = ARCHIVE_DIR / f"{now_local().strftime('%Y%m%dT%H%M%S')}_before_rollback"
+    for folder in (dest, dest / "over_under"):
+        for f in (sorted(folder.iterdir()) if folder.is_dir() else []):
+            if f.is_file():
+                (replaced / f.relative_to(dest)).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, replaced / f.relative_to(dest))
+    # shutil.copy, not copy2: a file put back is a release as of now. With its
+    # old date kept, the predictions made by the model it replaces look newer
+    # than it and nothing makes them again.
     for item in target.iterdir():
         dest_item = dest / item.name
         if item.is_file():
-            shutil.copy2(item, dest_item)
+            shutil.copy(item, dest_item)
         elif item.is_dir():
-            if dest_item.exists():
-                shutil.rmtree(dest_item)
-            shutil.copytree(item, dest_item)
+            dest_item.mkdir(parents=True, exist_ok=True)
+            for f in item.iterdir():
+                if f.is_file():
+                    shutil.copy(f, dest_item / f.name)
+    # ... and a file the copy does not hold was not there when it was made:
+    # it goes. Left in place, the out-of-fold predictions of regressors
+    # released after the copy stood beside the regressors of before it, and
+    # the next xG gate scored its candidate against a model no longer on file.
+    # The same two levels the copy is made of (_archive_current_models), and
+    # only for a copy this job made: a hand-named folder may hold three files
+    # of one deleted model, and says nothing about the rest.
+    removed = []
+    whole = bool(_OWN_ARCHIVE.match(target.name))
+    for folder, kept in ((dest, target), (dest / "over_under", target / "over_under")):
+        if not whole or not kept.is_dir():
+            continue   # a copy with no such folder says nothing about it
+        for f in (sorted(folder.iterdir()) if folder.is_dir() else []):
+            if f.is_file() and not (kept / f.name).exists():
+                f.unlink()
+                removed.append(str(f.relative_to(dest)))
+    if removed:
+        log.info("Removed %d file(s) the copy does not hold (kept in %s): %s", len(removed), replaced.name, ", ".join(removed))
 
     log.info("Rollback complete from %s", target.name)
+    served = _predictions_follow()
+    if served.get("error") or served.get("waiting"):
+        log.warning("Predictions not made again on the restored models yet: %s", served.get("error") or served.get("waiting"))
+    else:
+        log.info("Predictions made again on the restored models: %d", served.get("predictions", 0))
+    # The simulator's gate is of the models that were on file a moment ago.
+    taken, said = _goal_timing_gate_again()
+    (log.info if taken else log.warning)("Goal-timing gate on the restored models: %s", said)
     _notify(f"Rolled back to {target.name}", "Model Rollback")
     return True
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# The retrain
 # ---------------------------------------------------------------------------
 
-def _is_last_week_of_month() -> bool:
-    """Check if today is in the last 7 days of the month."""
-    import calendar
-    today = now_utc()
-    _, last_day = calendar.monthrange(today.year, today.month)
-    return today.day > last_day - 7
-# ---------------------------------------------------------------------------
-# Everything that runs AFTER the ensemble decision, promoted or not
-# ---------------------------------------------------------------------------
-
-def _retrain_auxiliary_models(dry_run: bool = False) -> dict:
-    """Retrain every model that is NOT gated by the ensemble comparison.
-
-    catboost_no_odds (the ML leg), the xG regressors, the draw detector and the
-    O/U classifiers behind the only enabled betting markets. Each carries its
-    own promotion gate, so none of them waits on the 1X2 decision.
-    """
-    log.info("Retraining auxiliary models (catboost_no_odds + xG + draw detector + O/U)...")
-    aux = {
+def retrain_models(dry_run: bool = False) -> dict:
+    """The three served models, each through its own gate. Per model:
+    ``promoted``, or ``held`` with the gate's ``reason``, or ``error``."""
+    log.info("Retraining the served models (1X2, xG, O/U)...")
+    models = {
         "no_odds": retrain_no_odds(dry_run=dry_run),
         "xg": retrain_xg_models(dry_run=dry_run),
-        "draw_detector": retrain_draw_detector(dry_run=dry_run),
         "over_under": _retrain_ou_classifiers(dry_run=dry_run),
     }
-    ok = sum(1 for r in aux.values() if r.get("promoted"))
-    fail = sum(1 for r in aux.values() if r.get("error"))
-    log.info("Auxiliary models: %d promoted, %d failed", ok, fail)
-    return aux
+    # Each model's own verdict: the count this replaced said "3 released" on
+    # the morning O/U 1.5 was held (a model group with one line promoted).
+    log.info("Served models: %s", verdict_line({"models": models}))
+    return models
 
 
 def _refresh_after_retrain(result: dict, dry_run: bool = False) -> list:
-    """Re-run predictions ONCE, after every retrain step, if anything new is serving.
+    """Make the predictions again ONCE, after every trainer, if a new model is serving.
 
-    The refresh used to live inside the ensemble's promote branch — before
-    catboost_no_odds and the O/U classifiers had been retrained, so the slate it
-    produced was made with the models that were about to be replaced, and an O/U
-    promotion under a held ensemble never reached goal_predictions.json until
-    the next morning pipeline (the engine writes predictions.json only, so the
-    O/U file is regenerated here too). Returns the models that triggered it.
+    Returns the models whose release was followed by new predictions.
+    ``result["served"]`` is what the follow did; ``predictions_refresh_failed``
+    when it left the predictions behind (it says why, and waits before it is
+    tried on the same files again). A break in the calendar is not a failure:
+    there is no fixture to predict.
     """
     if dry_run:
         return []
-    changed = ["ensemble"] if result.get("promoted") else []
-    changed += [name for name, r in result.get("auxiliary_models", {}).items()
-                if r.get("promoted")]
+    changed = [name for name, r in result.get("models", {}).items() if r.get("promoted")]
     if not changed:
-        log.info("Nothing promoted — predictions not refreshed")
+        log.info("Nothing released: predictions not refreshed")
         return []
-    log.info("Refreshing predictions after promotion of: %s", ", ".join(changed))
-    if not _refresh_predictions():
+    log.info("Refreshing predictions after the release of: %s", ", ".join(changed))
+    served = _predictions_follow()
+    result["served"] = served
+    left_behind = served.get("error") or served.get("waiting")
+    if left_behind:
         result["predictions_refresh_failed"] = True
+        log.warning("Predictions not refreshed after the release: %s", left_behind)
         return []
-    _refresh_goal_predictions()
+    if not served.get("predictions"):
+        log.info("No prediction to make again (%s)", served.get("idle") or "none on file is behind")
+        return []
+    log.info(
+        "Predictions refreshed on the new models: %d (1X2), %d (goals), from %d rebuilt fixture rows",
+        served["predictions"], served.get("goal_predictions", 0),
+        sum((served.get("upcoming_features_built") or {}).values()),
+    )
     result["predictions_refreshed_for"] = changed
     return changed
 
 
+def _take_goal_timing_gate() -> dict:
+    """The goal-timing simulator's gate on the models now in use."""
+    from scripts.models import goal_process
+
+    return goal_process.backtest()
+
+
+def _goal_timing_gate_again() -> tuple[bool, str]:
+    """Take the simulator's gate on the models now on file: (taken, what it
+    said). A gate that cannot be taken is said, never raised: the models stand
+    whatever the simulator's rows are worth."""
+    try:
+        gate = _take_goal_timing_gate()
+    except Exception as e:  # noqa: BLE001 - said in the result and the log; the caller's work stands
+        return False, f"could not be taken: {type(e).__name__}: {e}"
+    if gate.get("unmeasured"):
+        return False, f"not measured: {gate['unmeasured']}"
+    verdicts = gate.get("gate") or {}
+    return True, (f"{sum(1 for v in verdicts.values() if v.get('passed'))} of {len(verdicts)} markets pass "
+                  f"on {gate.get('n_matches')} matches")
+
+
+def _gates_follow_the_release(result: dict, dry_run: bool = False) -> None:
+    """A gate that is OF a released model is taken again.
+
+    The goal-timing simulator's rows are built from the xG regressors and the
+    O/U lines in use, and its gate file names the models it was taken on: after
+    either is released the file measures a row nobody is served, and every
+    simulator row is shown unmeasured (``goal_process.gate_state``) until the
+    gate is taken on the new ones. About two minutes. A gate that cannot be
+    taken is said and is not a failed retrain. ``rollback`` takes it too: a
+    model put back is a release.
+    """
+    if dry_run:
+        return
+    released = [name for name in ("xg", "over_under") if ((result.get("models") or {}).get(name) or {}).get("promoted")]
+    if not released:
+        return
+    taken, said = _goal_timing_gate_again()
+    result["goal_timing_gate"] = said
+    if taken:
+        log.info("Goal-timing gate taken again after the release of %s: %s", ", ".join(released), said)
+    else:
+        log.warning("Goal-timing gate %s", said)
+
+
+def run_retrain(dry_run: bool = False) -> dict:
+    """Rebuild the frame, keep a copy of the models, retrain the three, refresh.
+
+    ``completed`` is True when every trainer ran to a verdict (released or
+    held). ``promoted`` is True when at least one model was released.
+
+    A dry run is a verdict on the frame a real run would train on, so it
+    builds that frame and takes its replay like a real one: both files say
+    what is true of the data either way. It releases no model, keeps no copy,
+    makes no prediction again, takes no gate again and stamps no matchweek;
+    its O/U candidates stay under over_under/candidate/ (which no loader
+    reads) and its lines in the retrain log are marked ``dry_run``.
+    """
+    result: dict = {
+        "mode": "matchweek",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "dry_run": dry_run,
+        "promoted": False,
+        "completed": False,
+    }
+    t0 = time.time()
+    if not rebuild_features():
+        result["error"] = "feature rebuild failed"
+        _notify("The feature rebuild failed: no model was retrained.", "Retrain FAILED")
+        _append_metrics_history(result)
+        return result
+    replay = _replay_the_frame()
+    result["served_replay"] = {"status": replay.get("status"), "detail": replay.get("detail"),
+                               "left_out": sorted(replay.get("differs") or {}), "gap": replay.get("gap") or ""}
+    if replay.get("gap"):
+        # Held, not failed over: nothing on file says which columns of this
+        # frame a fixture is served differently, so no trainer selects from it.
+        # The models in use stay; the matchweek is still owed its retrain.
+        result["error"] = (f"no replay of the rebuilt frame ({replay['gap']}; the replay said: {replay.get('detail')}): "
+                           "no model was retrained, the ones in use stay")
+        log.error("Retrain held: %s", result["error"])
+        _append_metrics_history(result)
+        return result
+    if not dry_run:
+        archive_path = _archive_current_models()
+        result["archive_path"] = str(archive_path) if archive_path else None
+
+    result["models"] = retrain_models(dry_run=dry_run)
+    errors = {name: r["error"] for name, r in result["models"].items() if r.get("error")}
+    result["promoted"] = any(r.get("promoted") for r in result["models"].values())
+    result["completed"] = not errors
+    if errors:
+        result["error"] = "; ".join(f"{name}: {err}" for name, err in errors.items())
+    _refresh_after_retrain(result, dry_run=dry_run)
+    _gates_follow_the_release(result, dry_run=dry_run)
+    result["training_time_seconds"] = round(time.time() - t0, 1)
+    _append_metrics_history({k: v for k, v in result.items() if k != "models"} | {
+        "comparison": verdict_line(result),
+    })
+    return result
+
+
+def verdict_line(result: dict) -> str:
+    """One line for the history and the summary: each model's verdict."""
+    names = {"no_odds": "1X2", "xg": "xG", "over_under": "O/U"}
+    parts = []
+    for key, label in names.items():
+        r = (result.get("models") or {}).get(key)
+        if r is None:
+            continue
+        if r.get("error"):
+            verdict = "FAILED"
+        elif key == "over_under" and r.get("lines"):
+            verdict = ", ".join(f"{line} {v}" for line, v in r["lines"].items())
+        elif r.get("promoted"):
+            verdict = "released"
+        elif r.get("would_promote"):
+            verdict = "would be released"
+        elif r.get("held"):
+            verdict = "held"
+        else:
+            verdict = "unchanged"
+        parts.append(f"{label} {verdict}")
+    return "; ".join(parts) or result.get("error", "nothing trained")
+
+
+def _stamp_retrained(status: dict, result: dict) -> None:
+    state = _load_retrain_state()
+    state["last_retrained_matchweek"] = status["current_matchweek"]
+    state["last_retrained_season"] = status.get("season")
+    state["last_retrained_at"] = datetime.now(timezone.utc).isoformat()
+    state["last_mode"] = result.get("mode", "matchweek")
+    state["last_verdict"] = verdict_line(result)
+    _save_retrain_state(state)
+
 
 def auto_retrain(dry_run: bool = False, force: bool = False) -> dict:
-    """Smart retrain triggered by matchweek completion.
+    """Retrain when a matchweek has completed since the last retrain (or ``force``).
 
-    1. Checks if a matchweek just completed (all 10 matches played)
-    2. If yes and not already retrained for this matchweek → retrain
-    3. Quick retrain normally, full Optuna on last week of month
-
-    Called by the nightly settlement job or the periodic health monitor.
+    The matchweek is recorded as retrained when every trainer ran to a verdict:
+    a held candidate is a completed retrain (the next one is due when the next
+    matchweek is), a crashed trainer is not (the next run tries again). A dry
+    run records nothing: it used to stamp the state, so previewing with
+    --dry-run closed the gate and the real Tuesday retrain then logged "already
+    retrained" and did nothing.
     """
     status = get_matchweek_status()
 
@@ -1049,7 +782,7 @@ def auto_retrain(dry_run: bool = False, force: bool = False) -> dict:
             reason = f"already retrained for MW {status['completed_matchweeks']}"
         else:
             reason = f"MW {status['completed_matchweeks'] + 1} in progress ({status['matches_in_progress']}/{MATCHES_PER_MATCHWEEK})"
-        log.info("No retrain needed — %s", reason)
+        log.info("No retrain needed: %s", reason)
         return {
             "mode": "auto",
             "action": "skipped",
@@ -1058,110 +791,72 @@ def auto_retrain(dry_run: bool = False, force: bool = False) -> dict:
         }
 
     mw = status["current_matchweek"]
-    log.info("Matchweek %d complete — triggering retrain", mw)
+    log.info("Matchweek %d complete: retraining", mw)
 
-    # Send matchweek summary (all bets + results + P&L)
-    try:
-        from scripts.pipeline.notify import notify_matchweek_summary
-        notify_matchweek_summary(matchweek=mw)
-        log.info("Matchweek %d summary sent", mw)
-    except Exception as e:
-        log.debug("Matchweek summary failed: %s", e)
+    # The matchweek's bets, results and P&L, before the models move. Not on a
+    # dry run: a preview sent the week's card again, to the same chat.
+    if not dry_run:
+        try:
+            from scripts.pipeline.notify import notify_matchweek_summary
+            notify_matchweek_summary(matchweek=mw)
+            log.info("Matchweek %d summary sent", mw)
+        except Exception as e:  # noqa: BLE001 - a card that cannot be sent never stops a retrain
+            log.debug("Matchweek summary failed: %s", e)
 
-    _notify(f"MW {mw} complete. Starting retrain...", "Retrain Triggered")
-
-    # Archive current models before retraining
-    _archive_current_models()
-
-    # Choose mode: full on last week of month, quick otherwise
-    if _is_last_week_of_month():
-        log.info("Last week of the month — running FULL retrain with Optuna")
-        result = full_retrain(dry_run=dry_run)
-    else:
-        log.info("Normal matchweek — running QUICK retrain")
-        result = quick_retrain(dry_run=dry_run)
-
-    # The auxiliary models (catboost_no_odds, xG, draw detector, O/U classifiers)
-    # are production models with their own gates — they retrain whether or not
-    # the ensemble was promoted. Then ONE prediction refresh, after everything.
-    result["auxiliary_models"] = _retrain_auxiliary_models(dry_run=dry_run)
-    _refresh_after_retrain(result, dry_run=dry_run)
-
-    # Record that we retrained for this matchweek.
-    #
-    # NOT `or dry_run`. A dry run deliberately returns promoted=False and
-    # promotes nothing — but it used to stamp the state anyway, so previewing
-    # with --dry-run silently CLOSED the gate and the real Tuesday retrain then
-    # logged "already retrained" and did nothing. A simulation must never mutate
-    # the state that gates the real run. (Sibling of the season-rollover bug:
-    # both let a write nobody intended suppress the job forever.)
-    if result.get("promoted") and not dry_run:
-        state = _load_retrain_state()
-        state["last_retrained_matchweek"] = mw
-        state["last_retrained_season"] = status.get("season")
-        state["last_retrained_at"] = datetime.now(timezone.utc).isoformat()
-        state["last_mode"] = result.get("mode", "auto")
-        _save_retrain_state(state)
-
+    result = run_retrain(dry_run=dry_run)
     result["matchweek"] = mw
+
+    if result.get("completed") and not dry_run:
+        _stamp_retrained(status, result)
+
+    try:
+        from scripts.pipeline.notify import notify_retrain
+        notify_retrain(matchweek=mw, models=result.get("models") or {}, error=result.get("error"), dry_run=dry_run)
+    except Exception as e:  # noqa: BLE001 - a card that cannot be sent never fails a retrain
+        log.debug("Retrain card failed: %s", e)
     return result
 
 
-def forced_retrain(mode: str, dry_run: bool = False) -> dict:
-    """A manual `--quick` / `--full` retrain: the whole sequence, not just the ensemble.
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 
-    Shared by `weekly_retrain --quick/--full` and `cli.py ml retrain --quick/--full`.
-    The CLI used to call quick_retrain()/full_retrain() directly, which was fine
-    while those ran the O/U retrain and the prediction refresh inside their
-    promote branch; once that moved out to the caller (2026-09-05) a direct call
-    silently skipped both. One entry point, so the two cannot diverge again.
-    """
-    if mode not in ("quick", "full"):
-        raise ValueError(f"mode must be 'quick' or 'full', got {mode!r}")
-    _archive_current_models()
-    result = full_retrain(dry_run=dry_run) if mode == "full" else quick_retrain(dry_run=dry_run)
-    # Auxiliary models (incl. the O/U classifiers) retrain regardless of the
-    # ensemble decision, then one prediction refresh after everything.
-    result["auxiliary_models"] = _retrain_auxiliary_models(dry_run=dry_run)
-    _refresh_after_retrain(result, dry_run=dry_run)
-    # A forced retrain has to close the gate too. auto_retrain stamps the
-    # state, but this path bypasses it entirely — so before the season fix
-    # a manual --quick left needs_retrain true and the scheduled job simply
-    # ran again. That was invisible while the gate was stuck shut.
-    if result.get("promoted") and not dry_run:
-        _status = get_matchweek_status()
-        if "error" not in _status:
-            _state = _load_retrain_state()
-            _state["last_retrained_matchweek"] = _status["current_matchweek"]
-            _state["last_retrained_season"] = _status.get("season")
-            _state["last_retrained_at"] = datetime.now(timezone.utc).isoformat()
-            _state["last_mode"] = result.get("mode", "forced")
-            _save_retrain_state(_state)
-    return result
+def print_history() -> None:
+    """The retrain log: one line per trainer verdict and per run."""
+    if not METRICS_HISTORY.exists():
+        print("No retrain history yet.")
+        return
+    print(f"{'Date':<22} {'Model':<10} {'Released':<10} Verdict")
+    print("-" * 90)
+    with open(METRICS_HISTORY) as f:
+        for line in f:
+            entry = json.loads(line)
+            ts = (entry.get("timestamp") or "?")[:19]
+            model = str(entry.get("mode") or entry.get("model") or "?")
+            released = "YES" if entry.get("promoted") else ("dry run" if entry.get("dry_run") else "NO")
+            verdict = str(entry.get("comparison") or entry.get("reason") or entry.get("error") or "?")
+            print(f"{ts:<22} {model:<10} {released:<10} {verdict[:110]}")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Automated model retraining triggered by matchweek completion"
+        description="The matchweek retrain: the three served models, each through its own gate"
     )
-    parser.add_argument("--full", action="store_true",
-                        help="Force full Optuna retrain (2-3 hours)")
-    parser.add_argument("--quick", action="store_true",
-                        help="Force quick retrain (~15-20 min)")
     parser.add_argument("--check", action="store_true",
-                        help="Just check matchweek status, don't retrain")
+                        help="Say whether a retrain is due; train nothing")
     parser.add_argument("--force", action="store_true",
-                        help="Force retrain even if matchweek not complete")
+                        help="Retrain now, whatever the matchweek")
     parser.add_argument("--dry-run", action="store_true",
-                        help="Train + compare; promote nothing, stamp no state. "
-                             "Still rebuilds features and trains — not read-only.")
+                        help="Train and gate; release nothing, leave the matchweek open. Not read-only: "
+                             "the frame is rebuilt and replayed (served_replay.json is of the new frame), the "
+                             "O/U candidates are kept under over_under/candidate/ and the retrain log gets "
+                             "lines marked 'dry run'.")
     parser.add_argument("--rollback", nargs="?", const="latest", metavar="VERSION",
-                        help="Rollback to archived model version")
+                        help="Put back the copy of the models kept before the last retrain")
     parser.add_argument("--history", action="store_true",
-                        help="Show retrain history")
+                        help="Show the retrain log")
     args = parser.parse_args()
 
-    # Setup logging
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -1173,28 +868,10 @@ def main():
 
     if args.rollback:
         version = None if args.rollback == "latest" else args.rollback
-        success = rollback(version)
-        sys.exit(0 if success else 1)
+        sys.exit(0 if rollback(version) else 1)
 
     if args.history:
-        if not METRICS_HISTORY.exists():
-            print("No retrain history yet.")
-            sys.exit(0)
-        print(f"{'Date':<22} {'Mode':<8} {'MW':<5} {'Promoted':<10} {'LL Old':<10} {'LL New':<10} {'Reason'}")
-        print("-" * 90)
-        with open(METRICS_HISTORY) as f:
-            for line in f:
-                entry = json.loads(line)
-                ts = entry.get("timestamp", "?")[:19]
-                mode = entry.get("mode", "?")
-                mw = str(entry.get("matchweek", "?"))
-                promoted = "YES" if entry.get("promoted") else "NO"
-                old_ll = entry.get("current_metrics") or {}
-                new_ll = entry.get("new_metrics") or {}
-                old = f"{old_ll.get('ensemble_log_loss', 0):.4f}" if old_ll else "N/A"
-                new = f"{new_ll.get('ensemble_log_loss', 0):.4f}" if new_ll else "N/A"
-                reason = entry.get("comparison", entry.get("error", "?"))[:30]
-                print(f"{ts:<22} {mode:<8} {mw:<5} {promoted:<10} {old:<10} {new:<10} {reason}")
+        print_history()
         sys.exit(0)
 
     if args.check:
@@ -1210,49 +887,27 @@ def main():
         print(f"Needs retrain: {'YES' if status['needs_retrain'] else 'NO'}")
         sys.exit(0)
 
-    # For forced quick/full, archive first then run directly
-    if args.full or args.quick:
-        result = forced_retrain("full" if args.full else "quick", dry_run=args.dry_run)
-    else:
-        # Auto mode: check matchweek completion, then quick or full based on calendar
-        result = auto_retrain(dry_run=args.dry_run, force=args.force)
-        if result.get("action") == "skipped":
-            print(f"Skipped: {result.get('reason', 'matchweek not complete')}")
-            sys.exit(0)
+    result = auto_retrain(dry_run=args.dry_run, force=args.force)
+    if result.get("action") == "skipped":
+        print(f"Skipped: {result.get('reason', 'matchweek not complete')}")
+        sys.exit(0)
 
-    # Print summary
     print(f"\n{'=' * 60}")
-    print(f"RETRAIN RESULT: {'PROMOTED' if result.get('promoted') else 'NOT PROMOTED'}")
-    print(f"Mode: {result.get('mode')}")
-    print(f"Reason: {result.get('comparison', result.get('error', '?'))}")
+    print(f"RETRAIN: {verdict_line(result)}")
+    for name, r in (result.get("models") or {}).items():
+        why = r.get("error") or r.get("reason")
+        if why:
+            print(f"  {name}: {why}")
     if result.get("training_time_seconds"):
-        print(f"Training time: {result['training_time_seconds']:.0f}s ({result['training_time_seconds']/60:.1f}m)")
-    if result.get("new_metrics"):
-        m = result["new_metrics"]
-        print(f"New metrics: acc={m.get('ensemble_accuracy', 0):.4f}  ll={m.get('ensemble_log_loss', 0):.4f}")
-    ou = (result.get("auxiliary_models") or {}).get("over_under") or {}
-    if ou:
-        ou_lines = ", ".join(f"{k} {v}" for k, v in ou.get("lines", {}).items())
-        print(f"O/U classifiers: {ou_lines or ou.get('error', '?')}")
+        print(f"Time: {result['training_time_seconds'] / 60:.1f} min")
     if result.get("predictions_refreshed_for"):
         print(f"Predictions refreshed for: {', '.join(result['predictions_refreshed_for'])}")
     print(f"{'=' * 60}")
 
-    # Hard teardown: the in-process ensemble training (train_universal) spins up
-    # joblib/catboost worker pools whose atexit join can hang the interpreter after
-    # main() returns — a wedged launchd job (runbook 8b defect #3). Everything durable
-    # (state, metrics history, model .cbm files) is already persisted in-body before
-    # this point, and no atexit handler is registered in the retrain modules, so a hard
-    # exit here skips nothing essential. os._exit bypasses the pool-join teardown while
-    # preserving the exit code, so a failed/not-promoted retrain still reports 1.
-    exit_code = 0 if result.get("promoted") or result.get("dry_run") else 1
-    sys.stdout.flush()
-    sys.stderr.flush()
-    logging.shutdown()
-    os._exit(exit_code)
+    # The job fails only when a trainer could not reach a verdict (or the
+    # matchweek could not be read): a held candidate is the gate working.
+    sys.exit(0 if result.get("completed") else 1)
 
 
 if __name__ == "__main__":
-    # Need pandas for evaluate_ensemble_cv return type check
-    import pandas as pd
     main()

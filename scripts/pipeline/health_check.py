@@ -19,13 +19,13 @@ Exit codes: 0=HEALTHY, 1=WARNING, 2=CRITICAL
 
 import json
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from config.settings import DATA_DIR, MODELS_DIR, get_current_season
-from scripts.utils.match_timing import now_local, now_utc
+from scripts.utils.match_timing import now_utc
 
 # ─── Staleness thresholds ───
 MAX_FEATURES_AGE_DAYS = 7       # Features should be rebuilt weekly
@@ -75,6 +75,24 @@ def _iso_age_days(stamp: str) -> float | None:
     return (datetime.now(UTC) - dt).total_seconds() / 86400
 
 
+def _is_inactive_league(league: object) -> bool:
+    """A registry league that is not in ACTIVE_LEAGUES.
+
+    The checks that group a parquet by its own ``league`` column (feature
+    regressions, mapping coverage, unresulted matches) skip these: the rows of a
+    league nobody runs stop changing the day it is switched off, so whatever was
+    wrong with them then would be reported unchanged on every cycle forever. An
+    inactive league is absent from the report -- not green, not red.
+
+    Anything that is NOT a registry key ("(none)", "_all", a label nobody
+    recognises) is not inactive and keeps being reported: an unknown league in
+    the data is a finding, not noise.
+    """
+    from config.leagues import ACTIVE_LEAGUES, LEAGUE_REGISTRY
+
+    return league in LEAGUE_REGISTRY and league not in ACTIVE_LEAGUES
+
+
 def _freshest_fixture_source() -> Path:
     """The newest file that can actually tell us about upcoming matches.
 
@@ -85,12 +103,14 @@ def _freshest_fixture_source() -> Path:
     the Odds API — were hours old. Being blind to upcoming matches is the
     condition worth alerting on, not one source of them being cold.
     """
+    from config.leagues import active_league_files
+
     season = get_current_season().replace("-", "_")
     sofa = DATA_DIR / "external" / "sofascore"
-    candidates = [
-        DATA_DIR / "upcoming" / "matches.json",
-        sofa / f"fixtures_{season}.json",
-        sofa / f"fixtures_{season}_premier_league.json",
+    # Active leagues only: an inactive league's season file can be the newest
+    # file on disk and would then vouch for fixtures nobody is predicting.
+    candidates = [DATA_DIR / "upcoming" / "matches.json"] + [
+        sofa / fname for fname in active_league_files(f"fixtures_{season}")
     ]
     existing = [c for c in candidates if c.exists()]
     if not existing:
@@ -105,7 +125,7 @@ def check_data_freshness() -> Dict:
     files = {
         "features.parquet": DATA_DIR / "features" / "features.parquet",
         "fixtures": _freshest_fixture_source(),
-        "odds_data": DATA_DIR / "upcoming" / "odds.json",
+        "odds_data": DATA_DIR / "upcoming" / "odds_full.json",  # the file the engine prices from
         "predictions": DATA_DIR / "upcoming" / "predictions.json",
         "results": DATA_DIR / "upcoming" / "results.json",
         "unified_report": DATA_DIR / "upcoming" / "unified_bet_slip.json",  # live slip (key kept)
@@ -115,9 +135,12 @@ def check_data_freshness() -> Dict:
     for name, path in files.items():
         age_hours, age_str = _file_age(path)
         status = "OK"
+        note = None
 
         if age_hours < 0:
             status = "MISSING"
+        elif name == "odds_data" and (keyless := _keyless_odds_verdict(path)) is not None:
+            status, note = keyless
         elif name == "features.parquet" and age_hours > MAX_FEATURES_AGE_DAYS * 24:
             status = "STALE"
         elif name == "fixtures" and age_hours > 48:
@@ -125,7 +148,7 @@ def check_data_freshness() -> Dict:
         elif name == "odds_data" and age_hours > MAX_ODDS_AGE_HOURS:
             status = "STALE"
         elif name == "predictions" and age_hours > MAX_PREDICTIONS_AGE_HOURS:
-            status = "STALE"
+            status, note = _predictions_owed()
 
         checks[name] = {
             "path": str(path),
@@ -134,12 +157,54 @@ def check_data_freshness() -> Dict:
             "age_hours": round(age_hours, 1),
             "status": status,
         }
+        if note:
+            checks[name]["note"] = note
 
     return checks
 
 
-def _labeled_matches_since_model() -> Dict[str, int | None]:
-    """How many matches with a RESULT postdate each model's training run.
+def _predictions_owed() -> Tuple[str, str | None]:
+    """``(status, note)`` for a predictions file older than its limit.
+
+    The engine writes no file when the calendar lists no fixture inside the
+    serving horizon (``match_timing.fixtures_due`` is 0): 20 December to
+    2 January leaves 54 such hours, the March internationals 90, and the file
+    of the last round was called stale after 48. A break owes no prediction.
+    A calendar that cannot be read (None) is not a break: stale, as before.
+    """
+    from scripts.utils import match_timing
+
+    try:
+        due = match_timing.fixtures_due()
+    except Exception as e:  # noqa: BLE001 - a calendar this check cannot ask is not a break, and the line says why
+        return "STALE", f"and the calendar could not be asked whether a fixture is due: {type(e).__name__}: {e}"
+    if due == 0:
+        return "OK", (f"no fixture inside the {match_timing.UPCOMING_HORIZON_DAYS}-day horizon: "
+                      "no prediction is owed until one is")
+    return "STALE", None
+
+
+def _keyless_odds_verdict(path: Path) -> Tuple[str, str] | None:
+    """``(status, note)`` for an odds file priced from the free fixtures file; None for any other.
+
+    football-data.co.uk publishes its file twice a week and the keyless refresh
+    rightly leaves the odds alone in between. This check aged the file by a
+    clock of its own (48h): "Data file stale: odds_data (2.0d ago)" from every
+    Sunday evening until Tuesday, beside a validator and a system page that
+    said the prices were the newest there are. The rule is theirs
+    (``data_validator.odds_file_age``): what goes stale is the asking. A paid
+    feed's file keeps this check's clock.
+    """
+    from scripts.utils.data_validator import odds_file_age
+
+    verdict = odds_file_age(path.name, now_utc())
+    if not verdict or verdict.get("rule") != "source":
+        return None
+    return ("OK" if verdict["fresh"] else "STALE"), str(verdict["note"])
+
+
+def _labeled_matches_since_model(models: Dict[str, Path]) -> Dict[str, int | None]:
+    """How many matches with a RESULT postdate each monitored model's training run.
 
     Uses the model file's mtime as the training instant — the same signal the
     age check already trusts, and the only one available: six of the seven
@@ -160,15 +225,13 @@ def _labeled_matches_since_model() -> Dict[str, int | None]:
       catalogue; convert with an explicit ``timezone.utc`` and keep BOTH sides
       naive-UTC. Do not make one of them aware without doing the other.
 
-    The count is deliberately league-agnostic: these are the ``universal``
-    models, trained across Serie A and the Premier League together (roughly
-    7,990 / 7,909 rows), so a matchweek of either league is genuinely unseen
-    training data for them.
+    ``models`` is name -> file, the same mapping the caller reports on: the
+    O/U models live in a subfolder, so a scan of one directory misses the
+    models that place bets.
     """
     import pandas as pd  # local, matching this module's lazy-import convention
 
     out: Dict[str, int | None] = {}
-    universal_dir = MODELS_DIR / "universal"
     matches_path = DATA_DIR / "parsed" / "matches.parquet"
     if not matches_path.exists():
         return out
@@ -186,9 +249,7 @@ def _labeled_matches_since_model() -> Dict[str, int | None]:
         # unreadable parquet fails loud instead of passing silently as healthy.
         return out
 
-    for path in universal_dir.glob("*"):
-        if not path.is_file():
-            continue
+    for name, path in models.items():
         try:
             trained_on = pd.Timestamp(
                 datetime.fromtimestamp(path.stat().st_mtime, UTC)
@@ -196,8 +257,24 @@ def _labeled_matches_since_model() -> Dict[str, int | None]:
             ).normalize()
         except OSError:
             continue
-        out[path.stem] = int((played["match_date"] > trained_on).sum())
+        out[name] = int((played["match_date"] > trained_on).sum())
     return out
+
+
+def _active_models() -> Dict[str, Path]:
+    """The models the 2026-12 rebuild trains and serving loads
+    (weekly_retrain._retrain_auxiliary_models). The O/U pair comes first: they
+    are the only models behind a bet. The pre-rebuild list also named
+    catboost_latest / lightgbm_latest / xgboost_latest, which nothing trains or
+    loads any more: three CRITICALs on every cycle."""
+    universal_dir = MODELS_DIR / "universal"
+    return {
+        "ou_1_5": universal_dir / "over_under" / "ou_1_5_catboost_latest.cbm",
+        "ou_2_5": universal_dir / "over_under" / "ou_2_5_catboost_latest.cbm",
+        "catboost_no_odds": universal_dir / "catboost_no_odds.cbm",
+        "xg_home": universal_dir / "xg_home.cbm",
+        "xg_away": universal_dir / "xg_away.cbm",
+    }
 
 
 def check_model_freshness() -> Dict:
@@ -207,21 +284,8 @@ def check_model_freshness() -> Dict:
     Stale artifacts live in data/models/archive/ and are not monitored.
     """
     checks = {}
-
-    universal_dir = MODELS_DIR / "universal"
-
-    # Active production models — these are the only ones that matter
-    active_models = {
-        "catboost_no_odds": universal_dir / "catboost_no_odds.cbm",
-        "catboost_latest": universal_dir / "catboost_latest.cbm",
-        "xg_home": universal_dir / "xg_home.cbm",
-        "xg_away": universal_dir / "xg_away.cbm",
-        "draw_detector": universal_dir / "draw_detector.cbm",
-        "lightgbm_latest": universal_dir / "lightgbm_latest.txt",
-        "xgboost_latest": universal_dir / "xgboost_latest.json",
-    }
-
-    unseen = _labeled_matches_since_model()
+    active_models = _active_models()
+    unseen = _labeled_matches_since_model(active_models)
 
     for name, path in active_models.items():
         age_hours, age_str = _file_age(path)
@@ -438,40 +502,16 @@ def check_data_quality() -> Dict:
             df = pd.read_parquet(features_path)
             row_count = len(df)
 
-            # Known-sparse column families: advanced-event rollups only exist
-            # post-2017, so computing NaN rate over full history is misleading.
-            # Exclude from both the avg-NaN and the sparse-col check.
+            # Known-sparse column families: computing a NaN rate over the full
+            # history is misleading for them. Pruned 2026-12-05 to the families
+            # the frame still carries: the FBref / Sofascore rollups listed here
+            # before (adv_roll5, tagg_roll5, gk_roll5, fh, squad rotation, key
+            # players, cards / corners rolls) left with their steps.
             SPARSE_PREFIXES = (
-                "adv_roll5_", "home_adv_roll5_", "away_adv_roll5_",
-                "tagg_roll5_", "home_tagg_roll5_", "away_tagg_roll5_",
-                # Squad-rotation / lineup-availability features: only populated for
-                # matches with confirmed lineup data (recent seasons only). Across
-                # 20 seasons of history they read >90% NaN by design.
-                "home_squad_rotation", "away_squad_rotation",
-                "home_key_players", "away_key_players",
-                "home_top_scorer", "away_top_scorer",
-                "squad_disruption", "suspended_count",
-                # Cards/corners rollups: FBref stopped populating these post-Feb 2026
-                # and pre-2017 data lacks them. Per-league feature build handles it;
-                # the combined parquet is sparse by construction.
-                "home_cards", "away_cards", "home_corners_roll",
-                "away_corners_roll", "home_yellow_cards_roll",
-                "away_yellow_cards_roll",
-                # First-half rollups: only populated for matches with Sofascore
-                # half-by-half stats (recent seasons / specific leagues). >90% NaN
-                # across full history by design.
-                "home_fh_", "away_fh_",
                 # xG-share-by-zone rollups (open-play, penalty, counter, set-piece):
-                # only populated for Sofascore-shotmap matches (post-2017). Sparse
-                # by design across the full historical window.
+                # only populated for matches with shot coordinates (2013-14 on).
                 "home_xg_share_", "away_xg_share_",
                 "home_xg_conceded_share_", "away_xg_conceded_share_",
-                # Goalkeeper rollups: FBref GK tables only exist from 2024-25.
-                # Measured 2026-08-24 on features_serie_a: 100% NaN for every
-                # season through 2023-24, then 12.5% (2024-25) and 0.5%
-                # (2025-26). Sparse across full history by construction, not a
-                # regression — the underlying data did not exist.
-                "home_gk_roll5_", "away_gk_roll5_",
             )
             dense_cols = [c for c in df.columns if not c.startswith(SPARSE_PREFIXES)]
             nan_rate = float(df[dense_cols].isna().mean().mean()) if dense_cols else 0.0
@@ -526,6 +566,8 @@ def check_data_quality() -> Dict:
                 # per (column, league) pair.
                 windows = []
                 for league in lg.dropna().unique():
+                    if _is_inactive_league(league):
+                        continue
                     in_lg = lg == league
                     prev_i, cur_i = in_lg & prev_mask, in_lg & cur_mask
                     if int(prev_i.sum()) < 20 or int(cur_i.sum()) < 5:
@@ -634,56 +676,6 @@ def check_data_quality() -> Dict:
     except Exception as e:
         checks["feature_id_keying"] = {"status": "ERROR", "error": str(e)}
 
-    # --- Parsed-input keying guard -------------------------------------------
-    # feature_id_keying above is BLIND to this class: feature-table ids come from
-    # matches.parquet so they are always canonical, yet the per-player parsed
-    # inputs can be hash-keyed and silently drop out of the canonical join that
-    # builds those features. That is exactly what happened 2026-07-17 —
-    # player_stats + goalkeeper_stats were 100% FBref-hash-keyed for the current
-    # season, so player_impact / team_aggregates / advanced_player / gk_quality
-    # went null for the whole season with NO loud signal. This guard reads the
-    # inputs directly and classifies by membership in matches.parquet (ground
-    # truth), NEVER by id shape (an FBref hash can be all-digits).
-    try:
-        import pandas as pd
-        matches_path = DATA_DIR / "parsed" / "matches.parquet"
-        if matches_path.exists():
-            mdf = pd.read_parquet(matches_path, columns=["match_id", "season"])
-            cur = str(mdf["season"].dropna().astype(str).max())
-            canon = set(mdf.loc[mdf["season"] == cur, "match_id"].astype(str))
-            per_file = {}
-            issues = []
-            levels = []
-            for fname in ("player_stats.parquet", "goalkeeper_stats.parquet"):
-                fpath = DATA_DIR / "parsed" / fname
-                if not fpath.exists():
-                    continue
-                pdf = pd.read_parquet(fpath, columns=["match_id", "season"])
-                ids = set(pdf.loc[pdf["season"] == cur, "match_id"].astype(str))
-                if not ids:
-                    continue
-                orphans = ids - canon
-                per_file[fname] = {"current_ids": len(ids), "orphan_ids": len(orphans)}
-                if orphans:
-                    # >1 matchweek mis-keyed = the writer regressed to html_path.stem
-                    # (FBref {hash}.html); the whole current season joins to nothing.
-                    lvl = "CRITICAL" if len(orphans) > 10 else "WARNING"
-                    levels.append(lvl)
-                    issues.append(
-                        f"{fname}: {len(orphans)}/{len(ids)} current-season match_id(s) "
-                        f"absent from matches.parquet — hash-keyed input, canonical joins "
-                        f"(player_impact/gk_quality/team_aggregates) silently empty: "
-                        f"{', '.join(sorted(orphans)[:3])}"
-                    )
-            checks["parsed_input_keying"] = {
-                "status": "CRITICAL" if "CRITICAL" in levels else ("WARNING" if levels else "OK"),
-                "current_season": cur,
-                "per_file": per_file,
-                "issues": issues,
-            }
-    except Exception as e:
-        checks["parsed_input_keying"] = {"status": "ERROR", "error": str(e)}
-
     # Check predictions probability sums
     preds_path = DATA_DIR / "upcoming" / "predictions.json"
     if preds_path.exists():
@@ -713,40 +705,60 @@ def check_data_quality() -> Dict:
         except Exception as e:
             checks["prediction_probs"] = {"status": "ERROR", "error": str(e)}
 
-    # Check predictions-odds consistency
-    odds_path = DATA_DIR / "upcoming" / "odds.json"
-    if preds_path.exists() and odds_path.exists():
-        try:
-            with open(odds_path) as f:
-                odds = json.load(f)
-            # Re-load predictions to avoid NameError if probability check failed
-            with open(preds_path) as f:
-                _preds_for_consistency = json.load(f)
-            odds_matches = set(odds.keys()) if isinstance(odds, dict) else set()
-            pred_matches = set()
-            pred_list = _preds_for_consistency.get("predictions", []) if isinstance(_preds_for_consistency, dict) else _preds_for_consistency
-            for p in pred_list:
-                if isinstance(p, dict) and p.get("match"):
-                    pred_matches.add(p["match"])
-            missing_odds = pred_matches - odds_matches
-            if missing_odds:
-                checks["data_consistency"] = {
-                    "status": "WARNING",
-                    "predictions_count": len(pred_matches),
-                    "odds_count": len(odds_matches),
-                    "missing_odds_for": len(missing_odds),
-                    "examples": list(missing_odds)[:3],
-                }
-            else:
-                checks["data_consistency"] = {
-                    "status": "OK",
-                    "predictions_count": len(pred_matches),
-                    "odds_count": len(odds_matches),
-                }
-        except Exception as e:
-            checks["data_consistency"] = {"status": "ERROR", "error": str(e)}
+    # Predictions against prices is the validator's question
+    # (data_validator._check_cross_coverage, read at every pipeline run). A
+    # second version lived here: the slate against odds.json name by name, every
+    # prediction expected to be priced, two rounds ahead, when the free file
+    # prices one. It said WARNING on every keyless run ("missing odds for 10")
+    # and nobody saw it, because it carried no `issues` list. Deleted 2026-12-05.
 
     return checks
+
+
+def _mapping_coverage(mapping_path: Path, index_path: Path) -> Dict:
+    """Finished matches of the ESPN record that the id mapping does not hold.
+
+    The record's tables are keyed on ESPN's event id, the features on the
+    canonical match id, and ``match_id_mapping.parquet`` is the only join
+    (``sofascore_id`` = the event id). A match missing from it has shots,
+    incidents and half-time stats on disk that every reader inner-joins away,
+    with no error anywhere.
+
+    The check that stood here until 2026-12-05 warned only when NO row had an
+    id. That day the file held ids for 2,281 of the record's 6,209 matches
+    (it predated the archive's extension back to 2010-11) and the check said
+    OK, while 64 shot-quality columns were blank before 2020-21.
+    """
+    if not mapping_path.exists():
+        return {"status": "MISSING", "issues": ["match_id_mapping.parquet missing"]}
+    try:
+        import pandas as pd
+
+        mapping = pd.read_parquet(mapping_path)
+        mapped = set(mapping["sofascore_id"].dropna().astype(str)) if "sofascore_id" in mapping.columns else set()
+        out: Dict = {"status": "OK", "issues": [], "rows": int(len(mapping)), "with_event_id": len(mapped)}
+        if not index_path.exists():
+            if not mapped:
+                out["status"] = "WARNING"
+                out["issues"].append("no row of match_id_mapping.parquet carries an event id: no shot, "
+                                     "incident or half-time stat reaches a feature")
+            return out
+        index = pd.read_parquet(index_path, columns=["event_id", "season"])
+        stranded = index[~index["event_id"].astype(str).isin(mapped)]
+        out["record_matches"] = int(len(index))
+        out["stranded"] = int(len(stranded))
+        if len(stranded):
+            seasons = sorted(stranded["season"].astype(str).unique())
+            span = seasons[0] if len(seasons) == 1 else f"{seasons[0]} to {seasons[-1]}"
+            out["status"] = "WARNING"
+            out["issues"].append(
+                f"{len(stranded)} of {len(index)} matches of the ESPN record ({span}) are not in "
+                "match_id_mapping.parquet: their shots, incidents and half-time stats reach no feature "
+                "(python -m scripts.data.build_espn_record rebuilds it and says why a match has no row)"
+            )
+        return out
+    except Exception as e:  # noqa: BLE001 - a health check reports, it never raises
+        return {"status": "ERROR", "error": str(e), "issues": []}
 
 
 def check_silent_failures() -> Dict:
@@ -755,7 +767,6 @@ def check_silent_failures() -> Dict:
     pipeline rotted. Each assertion here corresponds to a real failure observed:
 
       - mapping sofascore_id 0 per league   -> EPL features silently dropped
-      - understat_id 0 (secondary canary)   -> builder read wrong columns
       - odds-gate timestamp unparseable      -> tz bug, swallowed, wake-storm burn
       - past-dated matches with null result  -> results pipeline silently stalled
       - predictions not varying across slate  -> model fell back to constants
@@ -766,38 +777,10 @@ def check_silent_failures() -> Dict:
     """
     checks: Dict = {}
 
-    # --- 1. Cross-source mapping coverage (the load-bearing key is sofascore_id) ---
-    mapping_path = DATA_DIR / "parsed" / "match_id_mapping.parquet"
-    if mapping_path.exists():
-        try:
-            import pandas as pd
-            mp = pd.read_parquet(mapping_path)
-            issues = []
-            status = "OK"
-            detail = {}
-            leagues = mp["league"].unique() if "league" in mp.columns else ["(none)"]
-            for lg in leagues:
-                sub = mp[mp["league"] == lg] if "league" in mp.columns else mp
-                sofa = int(sub["sofascore_id"].notna().sum()) if "sofascore_id" in sub else 0
-                detail[f"{lg}_sofascore_id"] = sofa
-                # sofascore_id is what the 5 feature builders inner-join on; 0 = stranded.
-                if sofa == 0:
-                    status = "WARNING"
-                    issues.append(
-                        f"{lg}: sofascore_id is 0 — Sofascore-derived features (shot xG, "
-                        f"first-half, missing players) will silently drop on the inner join"
-                    )
-            # understat_id is a secondary canary (nothing joins on it yet, but 0 means
-            # the builder's understat discovery broke — the 2026-05-31 bug).
-            if "understat_id" in mp.columns and int(mp["understat_id"].notna().sum()) == 0:
-                if status == "OK":
-                    status = "WARNING"
-                issues.append("understat_id is 0 across all rows — mapping builder understat discovery may be broken")
-            checks["mapping_coverage"] = {"status": status, "issues": issues, **detail}
-        except Exception as e:
-            checks["mapping_coverage"] = {"status": "ERROR", "error": str(e), "issues": []}
-    else:
-        checks["mapping_coverage"] = {"status": "MISSING", "issues": ["match_id_mapping.parquet missing"]}
+    # --- 1. Every match of the record reaches the features (the join is sofascore_id) ---
+    checks["mapping_coverage"] = _mapping_coverage(
+        DATA_DIR / "parsed" / "match_id_mapping.parquet", DATA_DIR / "external" / "espn" / "matches.parquet"
+    )
 
     # --- 2. Odds-gate timestamp must PARSE and COMPARE (the swallowed tz bug) ---
     # The tz regression made needs_odds_refresh() raise TypeError internally,
@@ -836,13 +819,18 @@ def check_silent_failures() -> Dict:
         try:
             import pandas as pd
             m = pd.read_parquet(matches_path)
-            m["match_date"] = pd.to_datetime(m["match_date"], errors="coerce")
-            now = now_utc()
+            # match_date is a naive date (midnight); the clock is aware. Compare
+            # naive-UTC to naive-UTC, and give a match its own day plus the
+            # overnight ingest before calling it unresulted.
+            m["match_date"] = pd.to_datetime(m["match_date"], errors="coerce", utc=True).dt.tz_localize(None)
+            now = pd.Timestamp(now_utc().replace(tzinfo=None)) - pd.Timedelta(36, unit="h")
             issues = []
             status = "OK"
             detail = {}
             leagues = m["league"].unique() if "league" in m.columns else ["(none)"]
             for lg in leagues:
+                if _is_inactive_league(lg):
+                    continue
                 sub = m[m["league"] == lg] if "league" in m.columns else m
                 past_no_result = sub[
                     (sub["match_date"] < now) & (sub["home_score"].isna())
@@ -981,13 +969,12 @@ def check_calibration_drift() -> Dict:
     window whose newest entry is over CALIB_MAX_AGE_DAYS old — an ECE computed
     entirely on last season is not live drift no matter how it is thresholded.
 
-    Grades the MONEY PATH, not the display layer (isolated 2026-06-11):
-    display "probabilities" carry a deliberate draw-boost + temperature
-    sharpening (ECE ~0.11 by design, accuracy/draw-recall trade) while the
-    raw blend the betting system prices with sat at ~0.06. Preference order:
-    archived betting_probabilities -> raw blend reconstructed from
-    component_predictions with ENSEMBLE_WEIGHTS -> display (last resort,
-    labeled). display_ece is reported informationally either way.
+    Grades the archived ``betting_probabilities`` (the number the betting
+    layer reads), else the displayed ``probabilities``. The two are the same
+    number since 2026-12-05 (the served 1X2 is the model's, nothing laid over
+    it); on older archive rows the display carried a draw boost and a
+    temperature (ECE ~0.11 by design) and is labelled when it is all a row
+    has. display_ece is reported informationally either way.
     """
     CALIB_WINDOW = 100
     CALIB_MIN_N = 60
@@ -1015,29 +1002,10 @@ def check_calibration_drift() -> Dict:
         res = {r["key"]: (int(r["home_score"]), int(r["away_score"]))
                for _, r in m.iterrows()}
 
-        # ENSEMBLE_WEIGHTS mirror (scripts/prediction/ensemble_prediction_engine.py)
-        # for reconstructing the raw money-path blend from archived components.
-        weights = {"factor": 0.035, "xg": 0.124, "ml": 0.605,
-                   "player_xg": 0.032, "market": 0.205}
-
         def _money_probs(p: dict) -> tuple[dict | None, str]:
             bp = p.get("betting_probabilities") or {}
             if bp.get("home"):
                 return bp, "betting_probabilities"
-            cp = p.get("component_predictions") or {}
-            acc, wsum = [0.0, 0.0, 0.0], 0.0
-            for name, w in weights.items():
-                c = cp.get(name) or {}
-                if "prob_H" in c:
-                    s = float(c["prob_H"]) + float(c["prob_D"]) + float(c["prob_A"])
-                    if s > 0:
-                        acc[0] += w * float(c["prob_H"]) / s
-                        acc[1] += w * float(c["prob_D"]) / s
-                        acc[2] += w * float(c["prob_A"]) / s
-                        wsum += w
-            if wsum >= 0.5:
-                return ({"home": acc[0] / wsum, "draw": acc[1] / wsum,
-                         "away": acc[2] / wsum}, "raw_blend")
             disp = p.get("probabilities") or {}
             return (disp or None), "display"
 
@@ -1047,17 +1015,18 @@ def check_calibration_drift() -> Dict:
                 continue
             hs, as_ = res[k]
             act = "home" if hs > as_ else ("away" if as_ > hs else "draw")
+            # the window is the latest forecasts: when each was MADE (rows from
+            # before 2026-12-05 only say when they were copied to the archive)
+            made = p.get("made_at") or p.get("archived_at", "")
             money, layer = _money_probs(p)
             if money:
                 call = max(money, key=money.get)
-                graded.append((p.get("archived_at", ""), float(money[call]),
-                               int(call == act)))
+                graded.append((made, float(money[call]), int(call == act)))
                 layers[layer] = layers.get(layer, 0) + 1
             disp = p.get("probabilities") or {}
             if disp:
                 dcall = max(disp, key=disp.get)
-                graded_disp.append((p.get("archived_at", ""), float(disp[dcall]),
-                                    int(dcall == act)))
+                graded_disp.append((made, float(disp[dcall]), int(dcall == act)))
         graded.sort()
         window = [(g[1], g[2]) for g in graded[-CALIB_WINDOW:]]
         out["n"] = len(window)
@@ -1106,9 +1075,8 @@ def check_calibration_drift() -> Dict:
 
 
 LINEUP_PROBE_HOURS = 30.0      # a matchday is "near" when a Serie A kickoff is inside this
-LINEUP_DUE_MIN = 25.0          # a sheet is DUE when kickoff is this close: sources publish
-                               # ~T-60..T-50 and the stage retries every 15 min, so T-45 was
-                               # a false alarm on every match
+# a sheet is DUE when kickoff is this close: one definition, the fetcher's own
+from scraper.lineup_fetcher import SHEET_DUE_MIN as LINEUP_DUE_MIN  # noqa: E402
 
 
 def _upcoming_serie_a_kickoffs(now: datetime) -> List[Tuple[str, datetime]]:
@@ -1168,16 +1136,22 @@ def check_lineup_sources(now: datetime | None = None, probe=None) -> Dict:
         rep = json.loads((DATA_DIR / "upcoming" / "lineup_chain_status.json").read_text())
     except (OSError, ValueError):
         rep = {}
-    try:
-        sheets = set(json.loads((DATA_DIR / "upcoming" / "confirmed_lineups.json").read_text()).get("matches", {}))
-    except (OSError, ValueError):
-        sheets = set()
+    from scraper.lineup_fetcher import fresh_sheets
+
+    # the sheets on file, not the last run's alone: a later run for another
+    # kickoff does not return this match's sheet again
+    sheets = set(fresh_sheets(DATA_DIR / "upcoming" / "confirmed_lineups.json", now))
     sheets |= set(rep.get("confirmed") or [])
     due = [mk for mk, dt in near if (dt - now).total_seconds() <= LINEUP_DUE_MIN * 60 and mk not in sheets]
     if due:
         out["missing_sheets"] = due
         out["status"] = "CRITICAL"
-        why = rep.get("reason") or "nessun run del fetcher registrato"
+        if rep.get("reason"):
+            why = rep["reason"]
+        elif rep.get("checked_at"):
+            why = f"the last fetch run, {str(rep['checked_at'])[:16]}Z, had sheets for other matches only"
+        else:
+            why = "no fetch run on file"
         out["reason"] = (out["reason"] + " · " if out["reason"] else "") + \
             f"no team sheet for {', '.join(due)} ({why})"
     return out
@@ -1322,54 +1296,205 @@ def check_live_loop(status: dict | None = None, window_open: bool | None = None)
                                                  "launchctl list | grep live-loop)"}
 
 
-def check_launchd_plists(repo_dir: Path | None = None, installed_dir: Path | None = None,
-                         launchctl_output: str | None = "") -> Dict:
-    """Installed launchd jobs vs the vendored copies in config/launchd/.
+LIVE_ENGINE_SILENT_S = 30  # the engine rewrites a followed match's file at least once a second
+LIVE_ENGINE_UNFOLLOWED_S = 300  # armed this long with no file written: the engine follows nothing
 
-    The 21 plists are the pipeline's entry points, and until 2026-09-06 only three
-    of them lived in the repo — a stripped or lost installed copy could not be
-    regenerated (CLAUDE.md: "All launchd plists look stripped"). Every repo plist
-    must be installed, be XML (not a bare array), and match the repo byte for byte;
-    and `launchctl list` must not show a last exit other than 0 / running.
-    launchctl_output="" means "run launchctl here"; None means it was unavailable
-    (fail closed: WARNING, never a silent OK).
-    """
-    import subprocess
-    repo_dir = Path(repo_dir) if repo_dir else Path(__file__).resolve().parents[2] / "config" / "launchd"
-    installed_dir = Path(installed_dir) if installed_dir else Path.home() / "Library" / "LaunchAgents"
-    problems: list[str] = []
-    repo_files = sorted(repo_dir.glob("com.seriea-pipeline.*.plist"))
-    if not repo_files:
-        return {"status": "WARNING", "detail": f"no vendored plists under {repo_dir}", "problems": []}
-    for f in repo_files:
-        short = f.stem.replace("com.seriea-pipeline.", "")
-        inst = installed_dir / f.name
-        if not inst.exists():
-            problems.append(f"{short}: not installed")
-            continue
-        body = inst.read_bytes()
-        if not body.lstrip().startswith(b"<"):
-            problems.append(f"{short}: stripped (not XML)")
-            continue
-        if body != f.read_bytes():
-            problems.append(f"{short}: differs from repo")
-    if launchctl_output == "":
+
+def check_live_engine(now: float | None = None, loop: dict | None = None, state_dir=None) -> dict:
+    """The in-play engine (``scripts/data/live_engine.py``) runs inside the
+    live loop while it is armed and writes one file per followed match. Its
+    feed errors went only to the log; the page shows its last file. Named
+    here: an armed loop with no file written for LIVE_ENGINE_UNFOLLOWED_S (no
+    match found on ESPN's scoreboard, or the engine did not start), a match
+    still on whose file stopped moving, and a match on the pitch the engine
+    gives no number for (no baseline, every score feed quiet)."""
+    import json as _json
+    import time as _time
+
+    from scripts.data import live_engine
+    from scripts.data.live_monitor import read_live_loop_status
+
+    now = _time.time() if now is None else now
+    st = loop if loop is not None else read_live_loop_status()
+    folder = state_dir if state_dir is not None else live_engine.STATE_DIR
+    armed = bool(st.get("alive") and st.get("active"))
+    files = sorted(folder.glob("*.json")) if folder.exists() else []
+    recent = [f for f in files if now - f.stat().st_mtime < 6 * 3600]
+    problems = []
+    for f in recent:
         try:
-            launchctl_output = subprocess.run(["/bin/launchctl", "list"], capture_output=True, text=True,
-                                              timeout=10).stdout
-        except Exception as e:  # noqa: BLE001 - unavailable launchctl is itself the finding
-            launchctl_output = None
-            problems.append(f"launchctl list failed: {type(e).__name__}")
-    if launchctl_output is None:
-        if not any(p.startswith("launchctl") for p in problems):
-            problems.append("launchctl list unavailable")
+            d = _json.loads(f.read_text())
+        except (OSError, ValueError):
+            problems.append(f"{f.name} cannot be read")
+            continue
+        if d.get("fair_status") == "over":
+            continue
+        age = now - f.stat().st_mtime
+        name = f"{d.get('home')} v {d.get('away')}"
+        if armed and age > LIVE_ENGINE_SILENT_S:
+            problems.append(f"{name}: the engine's file is {age:.0f}s old with the live loop armed (the engine stopped)")
+        elif not armed:
+            continue
+        elif d.get("fair_status") in ("no_baseline", "stale"):
+            problems.append(f"{name}: no live number ({d.get('fair_status')}: {d.get('fair_note')})")
+    newest = max((f.stat().st_mtime for f in files), default=None)
+    # the loop arms at T-5 and the engine follows a match from T-10: a file is written within seconds of arming
+    if armed and (newest is None or now - newest > LIVE_ENGINE_UNFOLLOWED_S):
+        problems.append("the live loop is armed and the in-play engine has written no match for 5 minutes")
+    if problems:
+        return {"status": "WARNING", "detail": "; ".join(problems)}
+    return {"status": "OK", "detail": f"{len(recent)} match file(s) of the last 6h" + (", armed" if armed else "")}
+
+
+SERVICE_SILENT_MAX_S = 15 * 60     # a service says which code it runs about once a minute
+SERVICE_BEHIND_MAX_H = 3.0         # longer than a matchday's live window: it never found an idle minute
+SERVICE_UNCOMMITTED_MAX_H = 24.0   # a change left uncommitted this long is not work in hand, it was forgotten
+
+
+def check_services_run_the_code_on_disk(now: float | None = None) -> Dict:
+    """The processes launchd keeps alive (dashboard, live loop, Telegram bot)
+    run the code they were started with; a scheduled job reads it at every run.
+
+    Each says about once a minute which of its modules changed on disk since
+    it began (``scripts.utils.service_code``) and ends itself, to be started
+    again, at the first minute with nothing in hand. So "behind" is normally a
+    state of a minute. This names the cases where it is not: a service behind
+    for SERVICE_BEHIND_MAX_H, one started by hand (nobody restarts it), one
+    that stays up because the code on disk does not import (a new process
+    could not start on it) or because a restart cured nothing, one waiting for
+    a change to be committed for SERVICE_UNCOMMITTED_MAX_H (work in hand is
+    not restarted onto; a change nobody committed for a day was forgotten),
+    and one that has stopped saying anything (not running, stuck, or started
+    before it could say). Until 2026-12-06 nothing looked: the live loop asked Sofascore
+    for a day after the fix that stopped it was on disk.
+    """
+    import time as _time
+
+    from scripts.utils import service_code
+
+    now = _time.time() if now is None else now
+    problems, waiting = [], []
+    for name, what in service_code.SERVICES.items():
+        restart = f"launchctl kickstart -k gui/$(id -u)/{service_code.JOB_PREFIX}{name}"
+        state = service_code.read_state(name)
+        if state is None:
+            problems.append(f"{what} has never said which code it runs (not running, or started before it could say: {restart})")
+            continue
+        try:
+            silent = now - float(state.get("checked_at") or 0.0)
+            since = float(state.get("behind_since") or now)
+        except (TypeError, ValueError):
+            problems.append(f"{what}: what it last said about its code cannot be read")
+            continue
+        if silent > SERVICE_SILENT_MAX_S:
+            problems.append(f"{what} last said which code it runs {silent / 60:.0f} min ago "
+                            f"(pid {state.get('pid')}): not running, or stuck")
+            continue
+        behind = [str(f) for f in (state.get("behind") or [])]
+        if not behind:
+            continue
+        files = service_code.named(behind)
+        hours = max(0.0, now - since) / 3600
+        if not state.get("restarts_by_itself"):
+            problems.append(f"{what} (pid {state.get('pid')}) runs code older than the disk ({files}) "
+                            "and was started by hand: restart it")
+        elif isinstance(state.get("import_error"), dict):
+            problems.append(f"{what} (pid {state.get('pid')}) runs code older than the disk ({files}) and stays up on "
+                            f"it: the code on disk does not import ({state['import_error'].get('error')}). "
+                            "It tries again when the files change")
+        elif state.get("not_cured"):
+            problems.append(f"{what} (pid {state.get('pid')}) ended itself for {files} and is behind the same files "
+                            "after the restart: it does not end again. Is the file there, and the Mac's clock right?")
+        elif state.get("uncommitted"):
+            pending = service_code.named([str(f) for f in state["uncommitted"]])
+            if hours > SERVICE_UNCOMMITTED_MAX_H:
+                problems.append(f"{what} (pid {state.get('pid')}) has run code older than the disk for {hours:.0f}h: "
+                                f"{pending} holds a change that is not committed. It restarts by itself once it is "
+                                f"(or: {restart})")
+            else:
+                waiting.append(f"{what} is behind the disk and restarts once {pending} is committed")
+        elif hours > SERVICE_BEHIND_MAX_H:
+            problems.append(f"{what} (pid {state.get('pid')}) has run code older than the disk for {hours:.1f}h "
+                            f"({files}) and found no idle minute to restart in: {restart}")
+        else:
+            waiting.append(f"{what} is behind the disk ({files}) and restarts at its first idle minute")
+    if problems:
+        return {"status": "WARNING", "detail": "; ".join(problems), "waiting": waiting}
+    return {"status": "OK", "waiting": waiting,
+            "detail": "; ".join(waiting) or f"{len(service_code.SERVICES)} services run the code on disk"}
+
+
+def _launchctl_read(argv):
+    """Run one read-only launchctl query. A launchctl that cannot be run is a
+    failed query (exit 127), which the caller reads as "could not ask"."""
+    import subprocess
+
+    try:
+        return subprocess.run(list(argv), capture_output=True, text=True, timeout=10, check=False)  # noqa: S603
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(list(argv), 127, "", f"{type(e).__name__}: {e}")
+
+
+def check_launchd_plists(repo_dir: Path | None = None, installed_dir: Path | None = None,
+                         launchctl_output: str | None = "", machine=None) -> Dict:
+    """Installed launchd jobs vs the templates in config/launchd/, RENDERED for this machine.
+
+    The plists are the pipeline's entry points. The vendored files are templates
+    (``__PYTHON__`` / ``__REPO__``), so "identical to the repo" is no longer a byte
+    comparison with the file in config/launchd/: every template is rendered for
+    this machine by ``scripts.utils.install_launchd`` — the same code that
+    installs it — and the installed copy must equal THAT, be XML (not a bare
+    array: CLAUDE.md, "All launchd plists look stripped"), and be loaded. A
+    retired job that is still installed or loaded is named too, and a job's
+    last exit must be 0 / running.
+
+    Loaded state is read per label from ``gui/<uid>`` (``launchctl print``), the
+    domain the installer loads into — not ``launchctl list``, which answers for
+    the caller's own session and shows none of these jobs over SSH.
+    launchctl_output="" means "ask launchd here"; a string is a listing the
+    caller already has (``pid<TAB>last exit<TAB>label`` per loaded job); None
+    means launchd could not be asked (fail closed: WARNING, never a silent OK).
+    """
+    import os
+
+    from scripts.utils import install_launchd as il
+
+    repo_dir = Path(repo_dir) if repo_dir else il.TEMPLATE_DIR
+    installed_dir = Path(installed_dir) if installed_dir else Path.home() / "Library" / "LaunchAgents"
+    # .installed(): the interpreter the last install recorded, so a --python
+    # install is not drift and a hand-edited interpreter is.
+    machine = machine or il.Machine.installed()
+    problems: list[str] = []
+    templates = il.template_paths(repo_dir)
+    if not templates:
+        return {"status": "WARNING", "detail": f"no vendored plists under {repo_dir}", "problems": []}
+    if launchctl_output == "":
+        labels = [t.stem for t in templates] + [il.full_label(n) for n in il.RETIRED_JOBS]
+        listing = il.launchctl_listing(_launchctl_read, os.getuid(), labels)
     else:
-        for line in launchctl_output.splitlines():
-            parts = line.split("\t")
-            if len(parts) < 3 or not parts[2].startswith("com.seriea-pipeline."):
-                continue
-            pid, status, label = parts[0], parts[1], parts[2]
-            short = label.replace("com.seriea-pipeline.", "")
+        listing = il.parse_listing(launchctl_output)
+    for template in templates:
+        short = il.short_name(template.stem)
+        try:
+            st = il.job_status(template, machine, installed_dir, listing)
+        except il.TemplateError as e:
+            problems.append(f"{short}: template unusable ({e})")
+            continue
+        if not st.installed:
+            problems.append(f"{short}: not installed")
+        elif st.stripped:
+            problems.append(f"{short}: stripped (not XML)")
+        elif not st.matches:
+            problems.append(f"{short}: differs from the rendered template")
+        elif st.loaded is False:
+            problems.append(f"{short}: installed but not loaded")
+    for label in il.retired_still_installed(installed_dir, listing):
+        problems.append(f"{il.short_name(label)}: retired job still installed or loaded")
+    if listing is None:
+        problems.append("launchctl could not be asked which jobs are loaded")
+    else:
+        for label, (pid, status) in listing.items():
+            short = il.short_name(label)
             # health-monitor exits 1 to encode WARNING (by design, see its log);
             # -9 / -15 are a running or restarted job.
             if short == "health-monitor" or pid != "-":
@@ -1377,16 +1502,27 @@ def check_launchd_plists(repo_dir: Path | None = None, installed_dir: Path | Non
             if status not in ("0", "-", "-9", "-15"):
                 problems.append(f"{short}: last exit {status}")
     if problems:
-        return {"status": "WARNING", "detail": "; ".join(problems), "problems": problems}
-    return {"status": "OK", "detail": f"{len(repo_files)} plists installed and identical to config/launchd", "problems": []}
+        return {"status": "WARNING", "detail": "; ".join(problems), "problems": problems,
+                "fix": "python scripts/utils/install_launchd.py   (--status to inspect, --dry-run to preview)"}
+    return {"status": "OK", "problems": [],
+            "detail": f"{len(templates)} jobs installed, loaded and identical to the rendered config/launchd templates"}
+
+REFEREE_SOURCE_SILENT_DAYS = 21  # three matchweeks with no referee named anywhere = the source stopped
+
 
 def check_referee_coverage(now: datetime | None = None) -> Dict:
     """Does every Serie A match finished more than STATS_GRACE_HOURS ago carry a
-    referee in matches.parquet? The 1X2 ensemble reads three ref_* features;
-    from 2026-08-23 to 2026-09-05 every row of the season had "" (the Sofascore
-    fixture list names no referee, worldfootball had not published the season)
-    and no check looked. ESPN fills it after the match (matchday_updater
-    backfill_referees). WARNING: a display-model input, not a money input."""
+    referee in matches.parquet? From 2026-08-23 to 2026-09-05 every row of the
+    season had "" (the Sofascore fixture list names no referee, worldfootball
+    had not published the season) and no check looked. ESPN fills it after the
+    match (matchday_updater backfill_referees).
+
+    A gap is a WARNING while the source still names referees: some matches
+    named and others not is an ingest that missed. When the source has named
+    NONE for REFEREE_SOURCE_SILENT_DAYS (ESPN stopped in October 2026) it is a
+    watch, stated in the detail and not alarmed on: no model trains on a ref_*
+    column any more (ml.feature_selection.unserved_columns), and a warning that
+    cannot clear trains its reader to skip the list it sits in."""
     now = now or datetime.now(UTC)
     try:
         played = _serie_a_fixtures_kicked_off(now, STATS_GRACE_HOURS * 3600, 7 * 86400)
@@ -1407,6 +1543,18 @@ def check_referee_coverage(now: datetime | None = None) -> Dict:
              if isinstance(r, str) and r.strip()}
     missing = [f"{h} vs {a} ({d})" for d, h, a in played
                if (d, normalize_team(h or ""), normalize_team(a or "")) not in named]
+    last_named = max((d for d, _h, _a in named), default="")
+    if missing and len(missing) == len(played):
+        try:
+            silent_days = (now.date() - datetime.strptime(last_named, "%Y-%m-%d").date()).days if last_named else None
+        except ValueError:
+            silent_days = None
+        if silent_days is None or silent_days >= REFEREE_SOURCE_SILENT_DAYS:
+            since = f"since {last_named}" if last_named else "for any Serie A match on record"
+            return {"status": "OK", "watch": True, "missing": missing,
+                    "detail": f"watch, not gating: the match record's source has named no Serie A referee {since} "
+                              f"({len(missing)} recent match(es) unnamed). Training excludes ref_* columns; "
+                              "a model still reading one is named by the served-input check."}
     if missing:
         return {"status": "WARNING", "missing": missing,
                 "detail": f"{len(missing)} of {len(played)} finished Serie A match(es) have no referee in "
@@ -1416,12 +1564,12 @@ def check_referee_coverage(now: datetime | None = None) -> Dict:
 
 
 def check_player_stats_coverage(now: datetime | None = None) -> Dict:
-    """Did the Sofascore player stats land for every Serie A match that finished
-    more than STATS_GRACE_HOURS ago? Player-prop paper picks grade from
-    player_match_stats.parquet; when the Sofascore API is challenged (2026-09-05)
-    the ingestion fails silently and the record that gates real stakes never
-    accrues. Fixture kickoffs come from the cached fixture file (known weeks
-    ahead), so this check does not itself depend on Sofascore being up."""
+    """Did the player stats land for every Serie A match that finished more
+    than STATS_GRACE_HOURS ago? Player-prop paper picks grade from
+    player_match_stats.parquet; when the ingest fails silently the record that
+    gates real stakes never accrues. Fixture kickoffs come from the cached
+    fixture file (known weeks ahead), so this check does not itself depend on
+    the source being up."""
     now = now or datetime.now(UTC)
     try:
         played = _serie_a_fixtures_kicked_off(now, STATS_GRACE_HOURS * 3600, 7 * 86400)
@@ -1439,23 +1587,35 @@ def check_player_stats_coverage(now: datetime | None = None) -> Dict:
     except Exception as e:  # noqa: BLE001
         return {"status": "CRITICAL", "detail": f"player_match_stats unreadable: {e}"}
     # Per MATCH, not per date (until 2026-09-06 one ingested match on a three-match
-    # day made the other two look covered). A stand-in row (fotmob / espn, from
-    # match_record_chain) grades props, so it counts — and is named.
-    src_by_match = df.groupby(df["match_id"].astype(str))["source"].agg(
-        lambda s: "sofascore" if s.isna().any() or (s.astype(object) == "sofascore").any() else str(s.iloc[0]))
+    # day made the other two look covered). A stand-in row (from
+    # match_record_chain) grades props, so it counts — and is named. The record
+    # itself is ESPN since the 2026-12 rebuild (espn_record.SOURCE): until
+    # 2026-12-05 every match of the week was named here as a stand-in "replaced
+    # when Sofascore answers", a WARNING that could never clear.
+    from scripts.data.espn_record import SOURCE as RECORD_SOURCE
+
+    record_sources = {"sofascore", RECORD_SOURCE}
+
+    def _match_source(s) -> str:
+        named = set(s.dropna().astype(str))
+        if s.isna().any() or "sofascore" in named:
+            return "sofascore"
+        return RECORD_SOURCE if RECORD_SOURCE in named else str(s.iloc[0])
+
+    src_by_match = df.groupby(df["match_id"].astype(str))["source"].agg(_match_source)
     played_ids = _serie_a_fixtures_kicked_off(now, STATS_GRACE_HOURS * 3600, 7 * 86400, with_id=True)
     missing = [f"{d} {h} v {a}" for d, h, a, mid in played_ids if str(mid) not in src_by_match.index]
     stand_ins = [f"{d} {h} v {a} ({src_by_match[str(mid)]})" for d, h, a, mid in played_ids
-                 if str(mid) in src_by_match.index and src_by_match[str(mid)] != "sofascore"]
+                 if str(mid) in src_by_match.index and src_by_match[str(mid)] not in record_sources]
     if missing:
         return {"status": "CRITICAL", "missing": missing, "stand_ins": stand_ins,
                 "detail": f"{len(missing)} finished Serie A match(es) with no player stats on disk ({'; '.join(missing)}) — "
-                          "player-prop picks cannot be graded; Sofascore ingestion is failing and the record chain "
-                          "found no other source (see data/monitoring/ingest_chain_status.json)"}
+                          "player-prop picks cannot be graded; the match record did not take them "
+                          "(python -m scripts.data.build_espn_record --refresh prints why)"}
     if stand_ins:
         return {"status": "WARNING", "stand_ins": stand_ins,
                 "detail": f"player stats present for every finished Serie A match; {len(stand_ins)} from a stand-in "
-                          f"source, replaced when Sofascore answers: {'; '.join(stand_ins)}"}
+                          f"source, replaced when the match record lands: {'; '.join(stand_ins)}"}
     return {"status": "OK", "detail": f"player stats cover every Serie A match finished >{STATS_GRACE_HOURS:.0f}h ago"}
 
 
@@ -1574,107 +1734,1353 @@ def check_feature_model_alignment() -> Dict:
     return result
 
 
-def check_preseason_coverage() -> Dict:
-    """Which clubs will face matchweek 1 with NO pre-season signal.
+SERVED_INPUT_TRAIN_FILL = 0.5   # "filled in training": at least half of the recent played rows
+SERVED_INPUT_SEASONS = 2        # recent played seasons the training fill is read from
+SERVED_CONSTANT_MIN_ROWS = 8    # fewer served fixtures than this cannot show "always the same value"
+SERVED_CONSTANT_RARE = 0.05     # ...and the value must be this rare among the played rows
 
-    This is a prediction-QUALITY check, not a failure check. The pre-season
-    friendly signal is worth +11.0pp of XI accuracy at matchweek 1 (measured over
-    the two seasons with coverage: 60.6% with it against 49.6% without). A club
-    with no friendly rows silently falls back to a league table a whole summer
-    stale — the exact regime the signal exists to repair.
 
-    Nothing is broken when this fires. Coverage depends on whether Sofascore
-    lists a club's friendlies at all, and on whether they were PLAYED: measured
-    2026-08-02, Brighton's only listed friendly was CANCELED (zero players on
-    both sides, correctly refused by the writer) and Brentford had none listed.
-    Both are real-world facts, not scrape bugs. The point of surfacing them is
-    that the consequence — two clubs predicted from a stale table on opening day
-    — is otherwise completely invisible.
+def check_served_inputs(models: Dict[str, Path] | None = None, feature_names=None) -> Dict:
+    """Does any model read an input the served fixture rows never carry?
 
-    Only meaningful before the league table catches up, so it reports OK once the
-    current season has played matches.
+    The models are served ``upcoming_features_<league>.parquet`` (the feature
+    pipeline run on unplayed matches). An input filled on played rows and
+    empty on every served row is a model reading a value it will not see
+    again: found three times in the 2026-12 rebuild (shot families, the xG
+    regressors reading prices, a draw detector on 100 odds columns fed zeros),
+    each time by hand. Per model: the inputs whose fill is 0 on the served rows
+    and >= SERVED_INPUT_TRAIN_FILL on the newest played seasons, and the inputs
+    the served file lacks while the training frame has them. An input in
+    neither file is computed by the engine at prediction time and is not this
+    check's business. ``feature_names(path) -> list`` reads a model's own list
+    (the .cbm, not a metadata file that can drift from it).
+
+    The same thing in disguise: an input that is one value on every served row
+    while that value is rare among the played rows. ``market_elo_disagreement``
+    was 0.0 on all 19 fixtures (no price: market minus Elo of itself) and never
+    0.0 in training; a filled column passes a fill-rate check.
     """
-    out: Dict = {"status": "OK", "season": None, "leagues": {}}
+    import pandas as pd
+    import pyarrow.parquet as pq
+
+    served_path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+    train_path = DATA_DIR / "features" / "features_serie_a.parquet"
+    if not served_path.exists() or not train_path.exists():
+        return {"status": "OK", "detail": "no served fixture rows to compare (file not built yet)", "models": {}}
+    if feature_names is None:
+        def feature_names(path: Path) -> list:
+            from catboost import CatBoost
+            model = CatBoost()
+            model.load_model(str(path))
+            return list(model.feature_names_)
+    try:
+        served_cols = set(pq.read_schema(served_path).names)
+        train_cols = set(pq.read_schema(train_path).names)
+        lists = {}
+        for name, path in (models or _active_models()).items():
+            if path.exists():
+                lists[name] = feature_names(path)
+        wanted = sorted({f for names in lists.values() for f in names})
+        served = pd.read_parquet(served_path, columns=[c for c in wanted if c in served_cols])
+        if served.empty:
+            return {"status": "OK", "detail": "no upcoming fixture is being served", "models": {}}
+        train = pd.read_parquet(train_path, columns=["season", "match_date"] + [c for c in wanted if c in train_cols])
+        newest = sorted(train["season"].dropna().unique())[-SERVED_INPUT_SEASONS:]
+        recent = train[train["season"].isin(newest)]
+        train_fill = recent.notna().mean()
+        served_fill = served.notna().mean()
+        frozen = set()
+        if len(served) >= SERVED_CONSTANT_MIN_ROWS:
+            for col in served.columns:
+                values = served[col].dropna().unique()
+                if len(values) != 1 or served[col].isna().any() or col not in recent.columns:
+                    continue
+                played = recent[col].dropna()
+                if not len(played) or float((played == values[0]).mean()) >= SERVED_CONSTANT_RARE:
+                    continue
+                # a league-level input (league_avg_goals) is one value per
+                # matchday by construction: the same on every played row of a date
+                per_day = recent.groupby("match_date")[col].agg(["nunique", "size"])
+                per_day = per_day[per_day["size"] >= 3]
+                if len(per_day) and float((per_day["nunique"] <= 1).mean()) >= 0.9:
+                    continue
+                frozen.add(col)
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"served-input check failed: {type(e).__name__}: {e}", "models": {}}
+    per_model: Dict[str, List[str]] = {}
+    for name, names in lists.items():
+        blank = [
+            f for f in names
+            if f in frozen or (
+                f in train_cols and float(train_fill.get(f, 0.0)) >= SERVED_INPUT_TRAIN_FILL
+                and (f not in served_cols or float(served_fill.get(f, 0.0)) == 0.0))
+        ]
+        if blank:
+            per_model[name] = blank
+    if per_model:
+        parts = [f"{name}: {len(cols)} ({', '.join(cols[:4])}{' ...' if len(cols) > 4 else ''})"
+                 for name, cols in per_model.items()]
+        return {"status": "WARNING", "models": per_model,
+                "detail": "model inputs filled in training and blank (or one fixed value) on every served fixture — "
+                          + "; ".join(parts)
+                          + " — fill them for fixtures or retrain without them (ml.feature_selection.unserved_columns)"}
+    return {"status": "OK", "models": {},
+            "detail": f"every input of {len(lists)} model(s) that is filled in training is carried by the served fixtures"}
+
+
+SERVED_TRAINED_MIN_MATCHES = 5     # fewer played matches with a same-day served row: nothing to say yet
+SERVED_TRAINED_SHARE = 0.2         # an input that differs on at least this share of them is named
+SERVED_TRAINED_FORECAST = ("weather_",)   # served from a forecast, trained on the measured day: differs by design
+SERVED_TRAINED_BLIND_DAYS = 21     # this long with played matches on file and none comparable: said
+
+
+# A frame of earlier feature code is built again by the settlement job's follow
+# (run_full_pipeline._frame_follows_its_code) within minutes of the change, and
+# again FOLLOW_RETRY_MIN after a build that failed. Past this many hours since
+# the code last changed, nothing is rebuilding it.
+FRAME_BEHIND_CODE_MAX_H = 3.0
+
+
+def _feature_code_age_hours() -> float:
+    """Hours since a module under features/ was last written. The bytes, not
+    the signature: a comment moves it, which only makes the wait longer.
+    Infinite when it cannot be read: not knowing is no reason to stay quiet."""
+    try:
+        import features
+
+        root = Path(features.__file__).resolve().parent
+        changed = max(p.stat().st_mtime for p in root.rglob("*.py"))
+    except (OSError, ValueError, TypeError):
+        return float("inf")
+    return max(0.0, (now_utc().timestamp() - changed) / 3600.0)
+
+
+def _frame_of_earlier_code(built_by: str | None, what_waits: str) -> Dict:
+    """Verdict for a check that needs a frame today's feature code built and
+    found one it did not: OK while the rebuild is due, WARNING once it is late.
+
+    Both checks that wait for the frame (the served replay, served-vs-trained)
+    said OK here for as long as it lasted, and "the daily run builds it again":
+    no scheduled run did (2026-12-06), so after a change under features/ they
+    were silent until the next result was ingested, two weeks in a winter break.
+    """
+    from features.build import feature_code_signature
+
+    whose = "earlier feature code" if built_by else "code nobody signed"
+    said = (f"the frame on file was built by {whose} ({built_by or 'no signature'}, "
+            f"today's is {feature_code_signature()})")
+    hours = _feature_code_age_hours()
+    if hours < FRAME_BEHIND_CODE_MAX_H:
+        return {"status": "OK",
+                "detail": f"{said}: {what_waits} once the settlement job has built it again (within minutes)"}
+    late = "an unknown time" if hours == float("inf") else f"{hours:.0f}h"
+    return {"status": "WARNING",
+            "detail": f"{said} and the feature code last changed {late} ago: {what_waits} only on a frame of "
+                      "today's code, and the settlement job's follow has not built one "
+                      "(`served.frame_error` in its log; `python cli.py features` builds it by hand)"}
+
+
+def _served_trained_blind_days(compared: bool) -> float:
+    """Days since ``check_served_vs_trained`` last had enough comparable
+    matches; 0 when it has them now (``compared``), or on the first call.
+
+    Kept in data/monitoring/served_vs_trained.json: ``compared_at``, the last
+    run that compared, or failing that ``blind_since``, the first run that
+    could not. A state that cannot be written counts as today."""
+    from config.settings import atomic_write_json
+    from scripts.utils.json_utils import load_json_safe
+
+    path = DATA_DIR / "monitoring" / "served_vs_trained.json"
+    now = now_utc()
+    state = load_json_safe(path) or {}
+    if compared:
+        state = {"compared_at": now.isoformat(timespec="seconds")}
+    elif not (state.get("compared_at") or state.get("blind_since")):
+        state = {"blind_since": now.isoformat(timespec="seconds")}
+    else:
+        try:
+            since = datetime.fromisoformat(state.get("compared_at") or state["blind_since"])
+        except ValueError:
+            since = now
+        return max(0.0, (now - since).total_seconds() / 86400.0)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(path, state)
+    except OSError:
+        pass
+    return 0.0
+
+
+def check_served_vs_trained(models: Dict[str, Path] | None = None, feature_names=None) -> Dict:
+    """Was each played match shown to the models as the row it is now trained on?
+
+    ``features.build.archive_served_rows`` keeps the last row every fixture was
+    served as. Once the match is in the training frame the two rows are put
+    side by side, model input by model input: a value that differs is an input
+    that means one thing in training and another when a bet is priced. Found
+    by hand four times on 2026-12-04, by rebuilding two played matchweeks as
+    fixtures: ``capacity_ratio`` (the match's own attendance in training, 0.0
+    on every fixture, in both O/U models), a league table that read results of
+    the match's own day, a training frame one merge older than the code that
+    serves, and an engine replacing the frame's Elo and head-to-head with its
+    own. A fill-rate check sees none of them: every one was a filled column.
+
+    Only rows built on the same results are compared: a row served before an
+    earlier result had landed (a build the evening before, an ingest ESPN
+    refused) legitimately lacks it, and would name the league table as skew.
+    ``known_results`` on the served row is the number of played matches dated
+    before the match's day when the row was built; the frame gives the same
+    count now. Rows that knew fewer are counted as ``served_early``, rows
+    archived before the count existed as ``uncounted``; neither is compared.
+    Nor is a row built by earlier feature code (``built_by`` is not today's
+    ``features.build.feature_code_signature``; ``earlier_code``): such a row
+    differs wherever the code was since fixed and went on naming the fixed
+    input for the 45 days it is kept. The frame is held to the same signature
+    (``frame_built_by``); the signature is of what the code does, not of its
+    bytes, so a comment or a formatter pass leaves every row comparable. What
+    is left: a row is never built again once its match is played, so changes
+    under features/ that come faster than rounds are played leave nothing to
+    compare. SERVED_TRAINED_BLIND_DAYS with SERVED_TRAINED_MIN_MATCHES played
+    matches on file and none compared is a WARNING (``blind_days``), whatever
+    left them out: earlier code, rows that did not follow the results, both.
+    Inputs that differ on SERVED_TRAINED_SHARE of at least
+    SERVED_TRAINED_MIN_MATCHES matches are named per model.
+
+    Fixture rows being served with no archive beside them, or an archive older
+    than the served file, is a WARNING: the comparison is not being fed.
+    """
+    import numpy as np
+    import pandas as pd
+    import pyarrow.parquet as pq
+
+    served_path = DATA_DIR / "features" / "served_rows_serie_a.parquet"
+    upcoming_path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+    train_path = DATA_DIR / "features" / "features_serie_a.parquet"
+    if not train_path.exists() or not (served_path.exists() or upcoming_path.exists()):
+        return {"status": "OK", "detail": "no fixture rows built yet, nothing served to compare",
+                "models": {}, "matches": 0}
+    try:
+        last_served = pd.to_datetime(
+            pd.read_parquet(upcoming_path, columns=["built_at"])["built_at"], utc=True).max() if upcoming_path.exists() else None
+        last_kept = pd.to_datetime(
+            pd.read_parquet(served_path, columns=["built_at"])["built_at"], utc=True).max() if served_path.exists() else None
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"served-vs-trained check failed: {type(e).__name__}: {e}",
+                "models": {}, "matches": 0}
+    if last_served is not None and (last_kept is None or last_kept < last_served):
+        return {"status": "WARNING", "models": {}, "matches": 0,
+                "detail": "fixture rows are being served but not kept for comparison "
+                          f"(served {last_served:%Y-%m-%d %H:%M}Z, kept "
+                          f"{'never' if last_kept is None else format(last_kept, '%Y-%m-%d %H:%M') + 'Z'}) — "
+                          "features.build.archive_served_rows is failing; see the build log"}
+    if feature_names is None:
+        def feature_names(path: Path) -> list:
+            from catboost import CatBoost
+            model = CatBoost()
+            model.load_model(str(path))
+            return list(model.feature_names_)
+    try:
+        lists = {name: feature_names(path) for name, path in (models or _active_models()).items() if path.exists()}
+        wanted = sorted({f for names in lists.values() for f in names
+                         if not f.startswith(SERVED_TRAINED_FORECAST)})
+        served_cols = set(pq.read_schema(served_path).names)
+        train_cols = set(pq.read_schema(train_path).names)
+        shared = [c for c in wanted if c in served_cols and c in train_cols]
+        from features.build import feature_code_signature, frame_built_by, results_known_before
+
+        frame_code = frame_built_by(train_path)
+        if frame_code != feature_code_signature():
+            # the other side of the comparison: a training row of earlier code
+            # differs from a served row of today's wherever the code changed
+            return {**_frame_of_earlier_code(frame_code, "its rows are compared with the served ones"),
+                    "models": {}, "matches": 0, "blind_days": _served_trained_blind_days(compared=False)}
+        counted, signed = "known_results" in served_cols, "built_by" in served_cols
+        served = pd.read_parquet(
+            served_path, columns=["match_id", "match_date", *(["known_results"] if counted else []),
+                                  *(["built_by"] if signed else []), *shared])
+        train = pd.read_parquet(train_path, columns=["match_id", "match_date", "home_score", *shared])
+        train = train[train["home_score"].notna()].drop_duplicates("match_id").set_index("match_id")
+        served = served[served["match_id"].isin(train.index)].drop_duplicates("match_id", keep="last")
+        todays = (served["built_by"] == feature_code_signature()).to_numpy() if signed else np.zeros(len(served), dtype=bool)
+        earlier_code = int((~todays).sum())
+        served = served[todays]
+        knew = pd.to_numeric(served["known_results"], errors="coerce") if counted else pd.Series(np.nan, index=served.index)
+        knows = results_known_before(served["match_date"], train["match_date"])
+        same = (knew == knows).to_numpy()
+        uncounted, served_early = int(knew.isna().sum()), int((knew.notna() & ~same).sum())
+        served = served[same].set_index("match_id")
+        n = len(served)
+        left_out = (f"{served_early} served before an earlier result had landed, {uncounted} kept before results "
+                    f"were counted, {earlier_code} built by earlier feature code")
+        blind_days = _served_trained_blind_days(compared=n >= SERVED_TRAINED_MIN_MATCHES)
+        if n < SERVED_TRAINED_MIN_MATCHES:
+            few = {"models": {}, "matches": n, "served_early": served_early, "uncounted": uncounted,
+                   "earlier_code": earlier_code, "blind_days": blind_days}
+            detail = (f"{n} played match(es) served on the results they are trained on, "
+                      f"{SERVED_TRAINED_MIN_MATCHES} needed ({left_out}; not compared)")
+            on_file = n + served_early + uncounted + earlier_code
+            if blind_days >= SERVED_TRAINED_BLIND_DAYS and on_file >= SERVED_TRAINED_MIN_MATCHES:
+                # Played matches on file and none comparable, for weeks: "OK, not compared" said so
+                # to nobody. Whatever left them out: the first version asked for five rows of
+                # EARLIER CODE, so rows that never followed the results (or three of each kind)
+                # stayed quiet. Fewer than five played matches on file is a break in the calendar.
+                why = max((
+                    (earlier_code, "the feature code has changed faster than rounds are played (a row is "
+                                   "never built again once its match is played)"),
+                    (served_early, "the fixture rows are not following the results (each was last built "
+                                   "before an earlier result had landed; `served.error` in the settlement job's log)"),
+                    (uncounted, "the rows on file were kept before results were counted"),
+                    (n, "too few of them were served on the results they are trained on"),
+                ), key=lambda kind: kind[0])[1]   # the first of a tie: the order above
+                return {"status": "WARNING", **few,
+                        "detail": f"no played match has been compared with its training row for {blind_days:.0f} days: "
+                                  + detail + f" — {why}; the replay covers inputs built from the results table only"}
+            return {"status": "OK", **few, "detail": detail}
+        trained = train.reindex(served.index)
+        differs: Dict[str, int] = {}
+        for col in shared:
+            a = pd.to_numeric(served[col], errors="coerce").to_numpy(dtype=float)
+            b = pd.to_numeric(trained[col], errors="coerce").to_numpy(dtype=float)
+            same = (np.isnan(a) & np.isnan(b)) | np.isclose(a, b, rtol=1e-6, atol=1e-9)
+            if (~same).sum() >= max(1, int(np.ceil(SERVED_TRAINED_SHARE * n))):
+                differs[col] = int((~same).sum())
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"served-vs-trained check failed: {type(e).__name__}: {e}",
+                "models": {}, "matches": 0}
+    per_model = {name: sorted((f for f in names if f in differs), key=lambda f: -differs[f])
+                 for name, names in lists.items()}
+    per_model = {name: cols for name, cols in per_model.items() if cols}
+    if per_model:
+        parts = [f"{name}: {len(cols)} ({', '.join(f'{c} {differs[c]}/{n}' for c in cols[:4])}"
+                 f"{' ...' if len(cols) > 4 else ''})" for name, cols in per_model.items()]
+        return {"status": "WARNING", "models": per_model, "matches": n, "served_early": served_early,
+                "uncounted": uncounted, "earlier_code": earlier_code, "differs": differs,
+                "detail": f"model inputs served as one value and trained on another, on {n} played matches — "
+                          + "; ".join(parts)
+                          + " — the input reads something the fixture row cannot know, or the two rows are built differently"}
+    return {"status": "OK", "models": {}, "matches": n, "served_early": served_early, "uncounted": uncounted,
+            "earlier_code": earlier_code,
+            "detail": f"{n} played matches were served the rows they are trained on ({len(shared)} inputs of "
+                      f"{len(lists)} model(s); {left_out}; not compared)"}
+
+
+def _measure_engine_row_parity() -> Dict:
+    """Every served fixture through the real predictors, next to the trainers' own rows.
+
+    Engine side: ``FixtureRows.row_for`` (the row ``EnsemblePredictor.predict``
+    hands every model) and each predictor's ``_prepare_features`` (the matrix
+    its model is actually fed). Trainer side:
+    the pipeline rows appended to the training frame and run through the
+    function that built each model's training matrix. Writes nothing.
+    """
+    import numpy as np
+    import pandas as pd
+
+    from features.build import get_ml_feature_columns
+    from ml import data as mld
+    from scripts.prediction import ensemble_prediction_engine as eng
+
+    served = pd.read_parquet(DATA_DIR / "features" / "upcoming_features_serie_a.parquet")
+    n = len(served)
+    if not n:
+        return {"fixtures": 0, "models": {}}
+    frame = pd.read_parquet(DATA_DIR / "features" / "features_serie_a.parquet")
+    both = pd.concat([frame, served.drop(columns=["built_at"], errors="ignore")], ignore_index=True)
+
+    on_file = eng.FixtureRows(league="serie_a")
+    if not on_file.load():
+        raise RuntimeError("the engine could not read the fixture rows")
+    rows = []
+    for fixture in served.itertuples():
+        row = on_file.row_for(fixture.home_team, fixture.away_team, fixture.match_date)
+        if row is None:
+            raise RuntimeError(f"the engine finds no row for {fixture.home_team} v {fixture.away_team}")
+        rows.append(row)
+
+    fed: Dict[str, Tuple[list, list]] = {}       # model -> (its inputs, the matrix it is fed per fixture)
+    over_under = eng.OverUnderPredictor()
+    over_under.load_models()
+    for line in sorted(over_under.models):
+        names = list(over_under.feature_names[line])
+        fed[f"ou_{str(line).replace('.', '_')}"] = (names, [over_under._prepare_features(r, line) for r in rows])
+    classifier = eng.MLClassifier()
+    if classifier.load_model():
+        fed["catboost_no_odds"] = (list(classifier.feature_names), [classifier._prepare_features(r) for r in rows])
+    xg = eng.XGPredictor()
+    if xg.load_models():
+        fed["xg"] = (list(xg.feature_names), [xg._prepare_features(r) for r in rows])
+
+    def tail(df: "pd.DataFrame", names: list) -> "pd.DataFrame":
+        return df.tail(n).reset_index(drop=True).reindex(columns=names)
+
+    loader_inputs = [c for name in fed if name.startswith(("ou_", "catboost")) for c in fed[name][0]]
+    mld._add_availability_flags(both, get_ml_feature_columns(both))
+    by_loader = mld._smart_impute(both, [c for c in dict.fromkeys(loader_inputs) if c in both.columns])
+    trained: Dict[str, "pd.DataFrame"] = {}
+    for name, (names, _) in fed.items():
+        if name == "xg":
+            present = [c for c in names if c in both.columns]
+            trained[name] = tail(mld.impute_by_name(both, present), names).fillna(0)
+        else:
+            trained[name] = tail(by_loader, names)
+
+    models: Dict[str, Dict] = {}
+    for name, (names, matrices) in fed.items():
+        engine_side = np.vstack([m[names].to_numpy(dtype=float) for m in matrices])
+        trainer_side = trained[name].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+        same = (np.isnan(engine_side) & np.isnan(trainer_side)) | np.isclose(engine_side, trainer_side,
+                                                                              rtol=1e-6, atol=1e-9)
+        off = (~same).sum(axis=0)
+        models[name] = {"inputs": len(names), "differ": {c: int(k) for c, k in zip(names, off) if k}}
+    return {"fixtures": n, "models": models}
+
+
+def check_engine_row_parity(measure=None) -> Dict:
+    """Is each model fed, on every served fixture, the inputs its own trainer would build?
+
+    ``check_served_vs_trained`` compares the pipeline's fixture row with the
+    training row once the match is played. This is the other half: what the
+    engine does to that row on the way to the models. Three of the four skews
+    found by hand on 2026-12-04 lived there: the engine putting its own Elo,
+    head-to-head and form over the pipeline's; a blank served as the frame's
+    median, as 0.0 or as 30,000 where the trainer had written something else.
+    The code that did the first is deleted (2026-12-06: the engine reads the
+    row and adds nothing to it); how a blank is filled is still each
+    predictor's, and is what this measures.
+
+    The measurement runs every fixture through the real predictors (about half
+    a minute), so it is taken once per build: its result is kept in
+    data/monitoring/engine_row_parity.json under the signature of the served
+    file, the frame, the models and the code, and re-taken when
+    any of them changes. A measurement that fails is a WARNING and is not kept.
+    """
+    import hashlib
+
+    from config.settings import atomic_write_json
+    from scripts.utils.json_utils import load_json_safe
+
+    served = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+    frame = DATA_DIR / "features" / "features_serie_a.parquet"
+    if not served.exists() or not frame.exists():
+        return {"status": "OK", "detail": "no fixture rows built yet", "models": {}, "fixtures": 0}
+    root = Path(__file__).resolve().parents[2]
+    watched = [served, frame, *_active_models().values(),
+               root / "scripts" / "prediction" / "ensemble_prediction_engine.py", root / "ml" / "data.py"]
+    stamps = [f"{path}:{path.stat().st_mtime_ns}:{path.stat().st_size}" if path.exists() else f"{path}:absent"
+              for path in watched]
+    key = hashlib.md5("|".join(stamps).encode()).hexdigest()
+    state_path = DATA_DIR / "monitoring" / "engine_row_parity.json"
+    state = load_json_safe(state_path) or {}
+    if state.get("key") != key:
+        try:
+            measured = (measure or _measure_engine_row_parity)()
+        except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+            return {"status": "WARNING", "detail": f"engine-row check failed: {type(e).__name__}: {e}",
+                    "models": {}, "fixtures": 0}
+        state = {"key": key, "measured_at": now_utc().isoformat(timespec="seconds"), **measured}
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(state_path, state)
+    n = int(state.get("fixtures") or 0)
+    differ = {name: m["differ"] for name, m in (state.get("models") or {}).items() if m.get("differ")}
+    if differ:
+        parts = [f"{name}: {len(cols)} ({', '.join(f'{c} {k}/{n}' for c, k in list(cols.items())[:4])}"
+                 f"{' ...' if len(cols) > 4 else ''})" for name, cols in differ.items()]
+        return {"status": "WARNING", "models": differ, "fixtures": n,
+                "detail": f"models fed something other than their trainer's row, on {n} served fixtures — "
+                          + "; ".join(parts) + " — a predictor filled a blank otherwise than its trainer does"}
+    return {"status": "OK", "models": {}, "fixtures": n,
+            "detail": f"{len(state.get('models') or {})} model(s) are fed their trainers' rows on {n} served fixtures"}
+
+
+SERVED_REPLAY_NAMED = 6   # how many differing columns the report names in full
+SERVED_REPLAY_WINDOW_DAYS = 8   # the replayed day is the busiest of this many days up to the last played one
+
+
+def columns_built_differently(served, trained, columns: list) -> Dict[str, int]:
+    """{column: rows it differs on} between two frames of the same matches in
+    the same order: the fixture build and the training frame.
+
+    A column the fixture rows do not have at all differs on every row. Two
+    blanks are the same value, a blank beside a number is not; numbers are the
+    same within float noise (rtol 1e-6); a value that is not a number is a
+    blank on its side."""
+    import numpy as np
+    import pandas as pd
+
+    differs: Dict[str, int] = {}
+    for col in columns:
+        if col not in served.columns:
+            differs[col] = len(trained)
+            continue
+        a = pd.to_numeric(served[col], errors="coerce").to_numpy(dtype=float)
+        b = pd.to_numeric(trained[col], errors="coerce").to_numpy(dtype=float)
+        same = (np.isnan(a) & np.isnan(b)) | np.isclose(a, b, rtol=1e-6, atol=1e-9)
+        if not same.all():
+            differs[col] = int((~same).sum())
+    return differs
+
+
+def _calendar_matchweeks(day) -> Dict[Tuple[str, str], int]:
+    """{(home, away): the calendar's matchweek} for the fixtures of ``day``.
+
+    A fixture is served on the calendar's own count
+    (``match_timing._load_sofascore_fixtures``), so a replay must be too: until
+    2026-12-06 it handed the pipeline no matchweek, every replayed fixture took
+    the fallback (the home side's n-th match in the played table), and "no
+    column differs" said nothing about the number production serves. {} when
+    the calendar cannot say (another season's day): the fallback, as served."""
+    from scripts.utils.match_timing import _load_sofascore_fixtures
+
+    start = datetime.combine(day.date(), datetime.min.time(), tzinfo=UTC) - timedelta(hours=6)
+    rows = _load_sofascore_fixtures(start, horizon_days=2)
+    return {(r["home_team"], r["away_team"]): r["matchweek"] for r in rows
+            if r.get("league") == "serie_a" and r.get("matchweek")}
+
+
+def _replay_played_day(day=None) -> Dict:
+    """The played matches of one day built again as fixtures, on the results
+    dated before that day, next to the rows the frame trains on.
+
+    ``day``: default the last day with a played match. Every numeric ML-safe
+    column is compared (a model may select any of them at its next retrain).
+    Returns ``day``, ``matches`` (compared), ``columns`` (compared) and
+    ``differs`` {column: matches it differs on}. A day the frame does not hold
+    yet compares nothing (``matches`` 0).
+    """
+    import pandas as pd
+
+    from features.build import _load_historical_matches, build_upcoming_features, get_ml_feature_columns
+    from ml import feature_selection
+
+    played = _load_historical_matches("serie_a")
+    played = played[played["home_score"].notna()]
+    days = pd.to_datetime(played["match_date"]).dt.normalize()
+    day = pd.Timestamp(day).normalize() if day is not None else days.max()
+    todays = played[days == day]
+    out: Dict = {"day": str(day.date()), "matches": 0, "columns": 0, "differs": {}}
+    if todays.empty:
+        return out
+    frame = pd.read_parquet(feature_selection.SERVED_REPLAY_FRAME)
+    trained = frame[frame["home_score"].notna()].drop_duplicates("match_id").set_index("match_id")
+    fixtures = todays[["home_team", "away_team", "match_date", "season"]].copy()
+    weeks = _calendar_matchweeks(day)
+    fixtures["matchweek"] = [weeks.get(pair) for pair in zip(fixtures["home_team"], fixtures["away_team"])]
+    out["calendar_matchweeks"] = int(fixtures["matchweek"].notna().sum())
+    served = build_upcoming_features(fixtures, league="serie_a", historical=played[days < day])
+    served = served.drop_duplicates("match_id").set_index("match_id")
+    both = [m for m in served.index if m in trained.index]
+    if not both:
+        return out
+    columns = [c for c in get_ml_feature_columns(frame) if pd.api.types.is_numeric_dtype(frame[c])]
+    differs = columns_built_differently(served.loc[both], trained.loc[both], columns)
+    out.update(matches=len(both), columns=len(columns), differs=differs)
+    return out
+
+
+def _day_to_replay() -> str | None:
+    """Which played day the replay builds again: the one with the most matches
+    among the SERVED_REPLAY_WINDOW_DAYS up to the last played day, the earlier
+    of two that tie. None with no played match on file.
+
+    Not simply the last one. The more matches, the more clubs and situations;
+    a day inside a round is the one a fixture of "the round after the last one
+    played" is wrong on (the round's first day is right by accident); and a day
+    with results AFTER it is the only kind on which a training value that
+    reads a later result differs from the fixture's (on the last played day
+    there is no later result to read).
+    """
+    import pandas as pd
+
+    path = DATA_DIR / "parsed" / "matches.parquet"
+    if not path.exists():
+        return None
+    table = pd.read_parquet(path, columns=["match_date", "home_score"])
+    days = pd.to_datetime(table.loc[table["home_score"].notna(), "match_date"]).dt.normalize()
+    if days.empty:
+        return None
+    recent = days[days >= days.max() - timedelta(days=SERVED_REPLAY_WINDOW_DAYS - 1)]
+    counts = recent.value_counts()
+    return str(counts[counts == counts.max()].index.min().date())
+
+
+def check_served_replay(measure=None, feature_names=None) -> Dict:
+    """Does the fixture pipeline build a match the way the training frame holds it?
+
+    ``check_served_vs_trained`` answers with the rows that WERE served, once
+    their matches are played: real, and days late. This check asks now: a
+    recent played day (``_day_to_replay``: the busiest of the last eight) is
+    built again as fixtures on the results dated before it
+    (``_replay_played_day``, the 2026-12-04 exercise done by the machine) and
+    every ML-safe column is put next to the training row. It cannot see an
+    input that leaks through a table other than the results (the kept served
+    rows can); it does see every way the two builds differ, on the day the
+    code or the frame changes, before a model selects the column.
+
+    Found the day it was written: a fixture of a round already begun was
+    served a matchweek too high (points / 15 where the frame trains on points
+    / 14), and that morning's retrain had selected the points pace for O/U 2.5
+    and both xG regressors.
+
+    About 45 seconds, so it is kept in data/monitoring/served_replay.json and
+    taken again when the played day, the feature code or the frame changes.
+    Only on a frame today's code built (``features.build.frame_built_by``):
+    fixture rows of today's code beside a frame of the code before differ
+    wherever the code was changed, and the first version took that replay and
+    filed every fixed column under today's signature. The trainers read the
+    same file: a column named here is not a candidate input
+    (``ml.feature_selection.unserved_columns``, which counts a replay only of
+    the frame on file), and the matchweek retrain takes the replay on the frame
+    it has just rebuilt. Each replayed fixture carries the calendar's matchweek,
+    as a served one does (``calendar_matchweeks`` in the file says how many).
+    """
+    from config.settings import atomic_write_json
+    from features.build import feature_code_signature, frame_built_by, runs_the_code_on_disk
+    from ml import feature_selection
+    from scripts.utils.json_utils import load_json_safe
+
+    frame = feature_selection.SERVED_REPLAY_FRAME        # the frame the trainers fit: one definition
+    try:
+        day = _day_to_replay()
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"served-replay check failed: {type(e).__name__}: {e}", "differs": {}}
+    if day is None or not frame.exists():
+        return {"status": "OK", "detail": "no played match or no frame on file yet", "differs": {}}
+    signature = feature_code_signature()
+    if not runs_the_code_on_disk():
+        # a dashboard started before an edit: its replay would be the old code's, kept under the old signature
+        return {"status": "OK", "differs": {}, "matches": 0,
+                "detail": "this process loaded the feature code before it was last changed: nothing replayed here"}
+    built_by = frame_built_by(frame)
+    if built_by != signature:
+        # Fixture rows of today's code beside a frame the code of before built
+        # differ wherever the code was changed: every fixed column would be
+        # named, under today's signature, and the trainers read the list.
+        return {**_frame_of_earlier_code(built_by, "a played day is replayed on it"), "differs": {}, "matches": 0}
+    identity = feature_selection.frame_identity(frame)
+    key = f"{signature}:{day}:{identity[0]}:{identity[1]}"
+    state_path = feature_selection.SERVED_REPLAY_PATH   # the file the trainers read: one definition
+    state = load_json_safe(state_path) or {}
+    if state.get("key") != key:
+        try:
+            measured = (measure or _replay_played_day)(day)
+        except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+            return {"status": "WARNING", "detail": f"served-replay check failed: {type(e).__name__}: {e}", "differs": {}}
+        if not measured.get("matches"):
+            # the frame is a build behind the match table: asked again next time, nothing kept
+            return {"status": "OK", "differs": {}, "matches": 0,
+                    "detail": f"the frame does not hold the matches of {day} yet: nothing replayed"}
+        state = {"key": key, "built_by": signature, "frame": identity,
+                 "measured_at": now_utc().isoformat(timespec="seconds"), **measured}
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(state_path, state)
+    differs: Dict[str, int] = dict(state.get("differs") or {})
+    n, compared = int(state.get("matches") or 0), int(state.get("columns") or 0)
+    if not differs:
+        return {"status": "OK", "differs": {}, "matches": n, "day": state.get("day"),
+                "detail": f"{n} match(es) of {state.get('day')} built again as fixtures: all {compared} model-eligible "
+                          "columns are the training frame's"}
+    if feature_names is None:
+        def feature_names(path: Path) -> list:
+            from catboost import CatBoost
+            model = CatBoost()
+            model.load_model(str(path))
+            return list(model.feature_names_)
+    reading: Dict[str, list] = {}
+    for name, path in _active_models().items():
+        try:
+            cols = [c for c in feature_names(path) if c in differs] if path.exists() else []
+        except Exception:  # noqa: BLE001 - the columns are named either way; which model reads them is a detail
+            cols = []
+        if cols:
+            reading[name] = cols
+    named = sorted(differs, key=lambda c: (-differs[c], c))
+    detail = (f"{len(differs)} of {compared} model-eligible columns are built differently for a fixture than in the "
+              f"training frame, on {n} match(es) of {state.get('day')} built again as fixtures: "
+              + ", ".join(f"{c} {differs[c]}/{n}" for c in named[:SERVED_REPLAY_NAMED])
+              + (" ..." if len(named) > SERVED_REPLAY_NAMED else ""))
+    if reading:
+        detail += " — read by " + "; ".join(f"{name} ({', '.join(cols[:4])}{' ...' if len(cols) > 4 else ''})"
+                                            for name, cols in reading.items())
+    else:
+        detail += " — no model on file reads one; none can be selected at the next retrain"
+    return {"status": "WARNING", "differs": differs, "matches": n, "day": state.get("day"), "models": reading,
+            "detail": detail}
+
+
+def _season_clubs() -> set[str]:
+    """This season's Serie A clubs as the calendar and the match table name
+    them; empty when neither holds the season (``match_timing.clubs_of_season``)."""
+    from scripts.utils.match_timing import clubs_of_season
+
+    return clubs_of_season()
+
+
+def check_stadiums_on_file() -> Dict:
+    """Does every club of the season, and every club with a fixture coming,
+    have a ground in the stadium table?
+
+    ``features.venue`` builds travel distance, altitude difference and stadium
+    capacity from a table kept by hand. A club it does not hold gets blanks
+    (and got 0.0 km until 2026-12-04: 23 clubs, 35% of all Serie A rows read
+    "the away side did not travel"). The table needs a line the day a club is
+    promoted; this names the club instead of waiting for someone to notice.
+
+    The season's clubs are asked as well as the fixture rows' (2026-12-06):
+    the rows look ten days ahead, so a promoted club was named ten days before
+    its first match. The calendar names it the day it is listed, in the first
+    days of August.
+    """
+    served_path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
     try:
         import pandas as pd
 
-        from config.leagues import ACTIVE_LEAGUES
-        from scraper.sofascore_friendlies import (
-            _in_friendly_window,
-            current_friendly_season,
-            load_club_roster,
+        from features.venue import clubs_without_a_stadium
+
+        season = sorted(_season_clubs())
+        if not season and not served_path.exists():
+            return {"status": "OK", "detail": "no fixture rows built yet", "clubs": []}
+        asked = pd.DataFrame({"home_team": season, "away_team": season}, dtype=object)
+        if served_path.exists():
+            asked = pd.concat([asked, pd.read_parquet(served_path, columns=["home_team", "away_team"])])
+        clubs = clubs_without_a_stadium(asked)
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"stadium check failed: {type(e).__name__}: {e}", "clubs": []}
+    if clubs:
+        return {"status": "WARNING", "clubs": clubs,
+                "detail": f"no stadium on file for {', '.join(clubs)}: travel distance, altitude and capacity are "
+                          "blank on their fixtures (add the ground to features.venue.SERIE_A_STADIUMS)"}
+    return {"status": "OK", "clubs": [], "detail": "every club of the season has its ground on file"}
+
+
+def check_transfermarkt_ids_on_file() -> Dict:
+    """Does every club of the season have its Transfermarkt id?
+
+    The injury list, the squad values and the transfers are asked of
+    Transfermarkt by a club id from a table kept by hand
+    (``scraper.transfermarkt.SERIE_A_TEAMS_TM``). A club that is not in it is
+    asked for nowhere: nobody of its squad is left out of a predicted eleven
+    for injury and its squad has no value. In 2026-27 three promoted clubs
+    went without for months, and the only trace was a WARNING in the injury
+    fetch's own log.
+    """
+    try:
+        from scraper.transfermarkt import SERIE_A_TEAMS_TM
+
+        season = _season_clubs()
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"Transfermarkt id check failed: {type(e).__name__}: {e}", "clubs": []}
+    if not season:
+        return {"status": "OK", "clubs": [], "detail": "the season's clubs are not on file yet"}
+    clubs = sorted(season - set(SERIE_A_TEAMS_TM))
+    if clubs:
+        return {"status": "WARNING", "clubs": clubs,
+                "detail": f"no Transfermarkt id on file for {', '.join(clubs)}: no injury list, squad values or "
+                          "transfers are fetched for them (add the club to scraper.transfermarkt.SERIE_A_TEAMS_TM)"}
+    return {"status": "OK", "clubs": [], "detail": "every club of the season has its Transfermarkt id on file"}
+
+
+CLUB_CALENDAR_MAX_AGE_DAYS = 3  # the matchday ingest lists the season's calendars again once a day
+
+
+def check_club_calendars() -> Dict:
+    """Is every club's all-competition calendar on file: listed lately for the
+    clubs with a fixture coming, and present for every season the models train on?
+
+    The cup columns (European and Coppa Italia matches in the last 7 / 14 days,
+    total congestion including cups) are counted from ESPN's club calendars.
+    Until 2026-12-05 only the current season's had ever been fetched, so every
+    earlier row said "no cup match": real when served, zero when trained, in
+    the 1X2 model and O/U 1.5. A club whose calendar is not
+    on file is blank now; this says when that is happening, and when a calendar
+    has stopped being listed (a cup match played since is then not counted).
+    """
+    served_path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+    if not served_path.exists():
+        return {"status": "OK", "detail": "no fixture rows built yet", "clubs": []}
+    try:
+        import pandas as pd
+
+        from config.settings import get_current_season
+        from features.european_congestion import load_calendars
+        from ml.config import ValidationConfig
+        from scripts.utils.match_timing import to_utc
+
+        calendars = load_calendars(DATA_DIR / "parsed" / "club_calendars.json")
+        served = pd.read_parquet(served_path, columns=["home_team", "away_team"])
+        coming = sorted({str(club) for side in ("home_team", "away_team") for club in served[side].dropna()})
+        season = get_current_season()
+        listed = calendars.get(season, {})
+        absent = [club for club in coming if club not in listed]
+        old = []
+        for club in coming:
+            if club in listed:
+                when = to_utc(listed[club])
+                if when is None or (now_utc() - when).total_seconds() > CLUB_CALENDAR_MAX_AGE_DAYS * 86400:
+                    old.append(club)
+        first = ValidationConfig().min_train_season
+        played = pd.read_parquet(DATA_DIR / "parsed" / "matches.parquet", columns=["season", "home_team", "away_team"])
+        played = played[played["season"].astype(str) >= first]
+        gaps: dict[str, int] = {}
+        for past, rows in played.groupby(played["season"].astype(str)):
+            if past == season:
+                continue  # the clubs with a fixture coming are named above
+            clubs = set(rows["home_team"]) | set(rows["away_team"])
+            missing = len(clubs - set(calendars.get(str(past), {})))
+            if missing:
+                gaps[str(past)] = missing
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"club calendar check failed: {type(e).__name__}: {e}", "clubs": []}
+    problems = []
+    if not calendars:
+        problems.append("no list of club calendars on file: the cup congestion columns are not built "
+                        "(python -m scripts.data.build_espn_record --refresh writes it)")
+    else:
+        if absent:
+            problems.append(f"no {season} calendar on file for {', '.join(absent)}: their cup columns are blank")
+        if old:
+            problems.append(f"the calendar of {', '.join(old)} was last listed more than {CLUB_CALENDAR_MAX_AGE_DAYS} "
+                            "days ago: a cup match played since is not counted")
+        if gaps:
+            problems.append("no calendar for " + ", ".join(f"{n} club(s) of {s}" for s, n in sorted(gaps.items()))
+                            + f": the cup columns are blank there in training (python -m scraper.espn_archive "
+                              f"--schedules --from {min(gaps)})")
+    if problems:
+        return {"status": "WARNING", "clubs": absent + old, "seasons": gaps, "detail": "; ".join(problems)}
+    return {"status": "OK", "clubs": [], "seasons": {},
+            "detail": f"every club's calendar is on file from {first} on, and listed in the last "
+                      f"{CLUB_CALENDAR_MAX_AGE_DAYS} days for the {len(coming)} clubs with a fixture coming"}
+
+
+MANAGER_HISTORY_MAX_AGE_DAYS = 3  # the transfer-refresh job confirms it twice a day
+
+
+def check_managers_on_file() -> Dict:
+    """Is somebody on file as managing every club with a fixture coming, from a
+    history that is still being checked against its source?
+
+    The manager columns (time in charge, new-manager flags, the two managers'
+    record against each other) come from who was in charge on the day, read
+    from the dated history the transfer-refresh job keeps. Until 2026-12-05
+    that was a table typed into ``config/managers.py``: three promoted clubs
+    had no line and none of the nine changes of 2026 was in it, so 12 of 20
+    clubs were served and trained under the wrong man with nothing saying so.
+    This names a club nobody manages on its match day, a history that is not
+    on disk, and one that has stopped being confirmed against its source (with
+    what the last refresh could not settle).
+    """
+    served_path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+    if not served_path.exists():
+        return {"status": "OK", "detail": "no fixture rows built yet", "clubs": []}
+    try:
+        import pandas as pd
+
+        from config.managers import (
+            clubs_without_a_manager,
+            manager_history_file,
+            manager_history_status,
+            manager_open_ends,
         )
+        from scripts.utils.match_timing import to_utc
 
-        today = now_local().date()
-        if not _in_friendly_window(today):
-            out["detail"] = "outside the friendly window — nothing to cover"
+        clubs = clubs_without_a_manager(pd.read_parquet(served_path, columns=["home_team", "away_team", "match_date"]))
+        on_disk = manager_history_file().exists()
+        last_run = manager_history_status()
+        confirmed_at = to_utc(last_run.get("confirmed_at"))
+        age_days = (now_utc() - confirmed_at).total_seconds() / 86400 if confirmed_at else None
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"manager check failed: {type(e).__name__}: {e}", "clubs": []}
+    # what the last refresh could not settle, in its own words
+    open_ends = manager_open_ends(last_run)
+    if last_run.get("error"):
+        open_ends.append(str(last_run["error"]))
+    why = f" (last refresh: {'; '.join(open_ends)})" if open_ends else ""
+    problems = []
+    if not on_disk:
+        problems.append("no manager history on disk: every manager column is blank "
+                        "(python -m scripts.data.refresh_transfers builds it)")
+    else:
+        if clubs:
+            problems.append(f"nobody on file as managing {', '.join(clubs)} on their match day: their manager "
+                            "columns are blank")
+        if age_days is None:
+            problems.append(f"the manager history has never been confirmed against Transfermarkt{why}")
+        elif age_days > MANAGER_HISTORY_MAX_AGE_DAYS:
+            problems.append(f"the manager history was last confirmed against Transfermarkt {age_days:.0f} days ago: "
+                            f"a change since then is not in the frame{why}")
+    if problems:
+        return {"status": "WARNING", "clubs": clubs, "history_age_days": age_days, "detail": "; ".join(problems)}
+    return {"status": "OK", "clubs": [], "history_age_days": age_days,
+            "detail": "every club with a fixture coming has its manager on file, from a history confirmed "
+                      f"{age_days * 24:.0f}h ago"}
+
+
+def check_served_1x2() -> Dict:
+    """Is every 1X2 on file the gated model's, and does every fixture the
+    run was given have one?
+
+    The served 1X2 is the 1X2 model alone. With no model on file, or one that
+    could not be loaded, the xG models' Poisson stands in
+    (``one_x_two_source`` "stand_in"): until 2026-12-05 nothing read that, and
+    a model file that failed to load meant sixteen stand-in numbers under a
+    header that said "gated model". And a fixture the feature build made no
+    row for has no prediction at all: the run lists it under ``no_row`` in
+    the file's header (until 2026-12-06 it was scored on a row put together
+    from each club's last played match, which no model was trained on).
+    check_engine_row_parity cannot name such a fixture, it walks the rows.
+    """
+    path = DATA_DIR / "upcoming" / "predictions.json"
+    if not path.exists():
+        return {"status": "OK", "detail": "no predictions on file", "stand_in": [], "no_row": [], "no_xg": []}
+    try:
+        on_file = json.loads(path.read_text())
+        rows = on_file.get("predictions") or []
+        no_row = sorted(str(name) for name in (on_file.get("no_row") or []))
+    except (OSError, ValueError, AttributeError, TypeError) as e:
+        return {"status": "WARNING", "detail": f"predictions.json could not be read: {type(e).__name__}: {e}",
+                "stand_in": [], "no_row": [], "no_xg": []}
+
+    def _name(row: dict) -> str:
+        return f"{row.get('home_team')} vs {row.get('away_team')}"
+
+    rows = [r for r in rows if isinstance(r, dict)]
+    stand_in = sorted(_name(r) for r in rows if r.get("one_x_two_source") != "model")
+    # The xG models' two numbers: the goal row's split, the goal-timing rows and
+    # the score-range markets are made from them, and a row without them shows
+    # none of those (a typed stand-in filled the fields until 2026-12-06).
+    no_xg = sorted(_name(r) for r in rows if r.get("home_xg") is None or r.get("away_xg") is None)
+    problems = []
+    if stand_in:
+        problems.append(f"{len(stand_in)} of {len(rows)} 1X2 on file are not the gated model's "
+                        f"({', '.join(stand_in[:4])}{' ...' if len(stand_in) > 4 else ''}): the model is not on file "
+                        "or could not be loaded, and the xG models' Poisson stands in")
+    if no_row:
+        problems.append(f"{len(no_row)} fixture(s) have no prediction ({', '.join(no_row[:4])}"
+                        f"{' ...' if len(no_row) > 4 else ''}): the feature build made no row for them "
+                        "(upcoming_features_serie_a.parquet), and a fixture is scored on its own row or not at all")
+    if no_xg:
+        problems.append(f"{len(no_xg)} of {len(rows)} fixtures have no expected goals from the xG models "
+                        f"({', '.join(no_xg[:4])}{' ...' if len(no_xg) > 4 else ''}): the regressors are not on file "
+                        "or could not be run, and nothing stands in for them")
+    if problems:
+        return {"status": "WARNING", "detail": "; ".join(problems), "stand_in": stand_in, "no_row": no_row,
+                "no_xg": no_xg}
+    return {"status": "OK", "stand_in": [], "no_row": [], "no_xg": [],
+            "detail": f"all {len(rows)} 1X2 on file are the gated model's, and every fixture of the run has one"}
+
+
+def check_served_follow() -> Dict:
+    """Did the last try to bring a served file up to its sources leave it behind?
+
+    ``run_full_pipeline.predictions_follow_the_frame`` (with the settlement
+    job, every five minutes) builds the training frame again for its code, the
+    fixture rows for the frame and the calendar, and the predictions for the
+    rows and the models. A step that leaves its file behind (the build raised,
+    or wrote nothing) is kept in data/pipeline/served_follow_state.json until
+    the file is brought up, and tried again after FOLLOW_RETRY_MIN.
+
+    Until 2026-12-06 that file was the retry clock's alone, and the failure a
+    log line. With an engine that scores a fixture on its own row or not at
+    all, it is the one place that says "the rows cannot be built": the run
+    that can score no fixture writes no predictions.json, the last one stays
+    on disk, and every check that reads it finds a healthy file.
+    """
+    path = DATA_DIR / "pipeline" / "served_follow_state.json"
+    if not path.exists():
+        return {"status": "OK", "detail": "no rebuild has left a served file behind", "behind": {}}
+    try:
+        state = json.loads(path.read_text())
+        if not isinstance(state, dict):
+            raise ValueError(f"holds a {type(state).__name__}, not the steps left behind")
+    except (OSError, ValueError) as e:
+        return {"status": "WARNING", "behind": {},
+                "detail": f"served_follow_state.json could not be read: {type(e).__name__}: {e}"}
+    names = {"frame": "the training frame", "rows": "the fixture rows", "predictions": "the predictions"}
+    behind = {step: entry for step, entry in state.items() if step in names and isinstance(entry, dict)}
+    if not behind:
+        return {"status": "OK", "detail": "no rebuild has left a served file behind", "behind": {}}
+    parts = []
+    for step, entry in behind.items():
+        tried = str(entry.get("tried_at") or "")[:16].replace("T", " ")
+        parts.append(f"{names[step]}: {entry.get('why') or 'no reason kept'}"
+                     f" (last tried {tried + ' UTC' if tried else 'at a time not kept'})")
+    return {"status": "WARNING", "behind": behind,
+            "detail": "the last rebuild left a served file behind its sources, and it is tried again every "
+                      "half hour — " + "; ".join(parts)}
+
+
+def check_goal_timing_gate() -> Dict:
+    """Does the goal-timing simulator's gate speak for the rows being served?
+
+    The simulator's rows (Vince o quasi, first half, first team to score, ...)
+    are tier A where ``data/models/goal_process/backtest.json`` says the served
+    row passed its walk-forward. That file is OF the models the row is built
+    from (the xG regressors, the O/U lines in use): after one of them is
+    released again it measures a row nobody is served, and every simulator row
+    is shown with no tier until the gate is taken again. The matchweek retrain
+    takes it after a release and the weekly job every Monday; a trainer run by
+    hand, or a model released before its out-of-fold file was kept, is what
+    this names.
+    """
+    try:
+        from scripts.models import goal_process as gp
+        state = gp.gate_state()
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so, it does not pass
+        return {"status": "WARNING", "detail": f"the gate could not be read: {type(e).__name__}: {e}"}
+    if state["status"] == "ok":
+        return {"status": "OK", "detail": f"{state['detail']}, taken {str(state.get('taken_at') or '?')[:10]}"}
+    retake = "take it again: python -m scripts.models.goal_process --backtest"
+    said = {
+        "no_file": "no gate on file: every goal-timing row is shown unmeasured",
+        "unreadable": state["detail"],
+        "unmeasured": f"the served row could not be scored ({state['detail']}): every goal-timing row is shown unmeasured",
+        "other_models": f"{state['detail']}: every goal-timing row is shown unmeasured",
+    }[state["status"]]
+    return {"status": "WARNING", "detail": f"{said}; {retake}", "gate_status": state["status"]}
+
+
+COUNT_TOTALS_GATE_MAX_AGE_DAYS = 14  # the weekly job takes it every Monday; two missed Mondays is a job not running
+
+
+def check_count_totals_gate(now: datetime | None = None) -> Dict:
+    """Is the corners / cards gate on file and recent?
+
+    A corners or cards over / under row is on the match page only while
+    ``data/models/count_totals/backtest.json`` says its line passed its
+    walk-forward. With no file nothing is shown; a file the weekly job has not
+    taken again for two weeks is a verdict on a record that has moved on.
+    """
+    from scripts.prediction import count_totals as ct
+    path = ct.BACKTEST_PATH
+    if not path.exists():
+        return {"status": "WARNING", "detail": "no corners / cards gate on file: no such row is shown; "
+                                               "take it: python -m scripts.prediction.count_totals"}
+    try:
+        data = json.loads(path.read_text())
+        gate = data["gate"]
+        taken = datetime.fromisoformat(str(data["generated_at"]))
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return {"status": "WARNING", "detail": f"the corners / cards gate cannot be read ({type(e).__name__}): "
+                                               "no such row is shown"}
+    now = now or datetime.now(UTC)
+    if taken.tzinfo is None:
+        taken = taken.replace(tzinfo=UTC)
+    age = (now - taken).total_seconds() / 86400
+    passed = sum(1 for g in gate.values() if isinstance(g, dict) and g.get("passed"))
+    detail = f"{passed} of {len(gate)} lines pass, taken {age:.0f} day(s) ago"
+    if age > COUNT_TOTALS_GATE_MAX_AGE_DAYS:
+        return {"status": "WARNING", "detail": f"{detail}: the weekly job has not taken it again "
+                                               f"for over {COUNT_TOTALS_GATE_MAX_AGE_DAYS} days"}
+    return {"status": "OK", "detail": detail}
+
+
+GRADE_GRACE_HOURS = 36  # the match's own day plus the overnight ingest; the archive dates a match, it does not time it
+
+
+def check_predictions_graded(now: datetime | None = None) -> Dict:
+    """Has every prediction archived for a match that should have been played
+    by now been graded?
+
+    The grader's empty list used to mean three things: nothing archived,
+    nothing played yet, and a match table it could not read. From the 2026-12
+    rebuild until 2026-12-05 it was the third (the rebuilt table had no
+    ``result`` column, the read failed inside a broad ``except``), and Track
+    Record, Analytics, the learning loop and calibration drift all reported an
+    empty record over 8,112 played matches. The grader raises now; this is the
+    standing question about what the reader is shown.
+
+    CRITICAL: the match table cannot be graded against (the grader's reason).
+    WARNING: a prediction archived for a match dated more than
+    GRADE_GRACE_HOURS ago has no grade, named. A postponed fixture is the
+    benign case and still worth its line: the archive holds a prediction for a
+    day the match was not played on, and nothing else will ever say so."""
+
+    now = now or now_utc()
+    out: Dict = {"status": "OK", "archived": 0, "graded": 0, "ungraded": [], "detail": ""}
+    try:
+        from scripts.analysis import feedback_analyzer as fa
+        from scripts.utils.json_utils import load_json_safe
+
+        archive = load_json_safe(fa.ARCHIVE_PATH)
+        if not archive or not isinstance(archive, dict):
+            out["detail"] = "no prediction archived yet"
             return out
-
-        # NOT get_current_season(): that rolls on 1 August, the window opens on
-        # 1 June, so through June and July the calendar helper names the season
-        # that just ended and would open the previous season's parquet.
-        season = current_friendly_season(today)
-        out["season"] = season
-        fpath = (DATA_DIR / "external" / "sofascore"
-                 / f"friendlies_{season.replace('-', '_')}.parquet")
-        if not fpath.exists():
+        entries = {key: entry for key, entry in archive.items() if isinstance(entry, dict)}
+        out["archived"] = len(entries)
+        try:
+            graded = fa.match_predictions_to_results(league=None)
+        except fa.GradingUnavailable as exc:
+            out["status"] = "CRITICAL"
+            out["detail"] = f"no prediction can be graded: {exc}"
+            return out
+        done = {row.get("archive_key") for row in graded}
+        out["graded"] = len(done)
+        cutoff = (now - timedelta(hours=GRADE_GRACE_HOURS)).date().isoformat()
+        late = sorted(
+            (str(entry.get("date"))[:10], entry.get("match") or f"{entry.get('home_team')} vs {entry.get('away_team')}")
+            for key, entry in entries.items()
+            if key not in done and str(entry.get("date") or "")[:10] and str(entry.get("date"))[:10] < cutoff
+        )
+        if late:
             out["status"] = "WARNING"
-            out["detail"] = f"no friendlies parquet for {season} — nobody has any signal"
-            return out
-
-        # Once real league matches exist the stale-table problem is over and the
-        # signal has faded by design (PRESEASON_FADE_MATCHES).
-        mpath = DATA_DIR / "parsed" / "matches.parquet"
-        if mpath.exists():
-            m = pd.read_parquet(mpath, columns=["season", "home_score"])
-            played = m[(m["season"] == season) & (m["home_score"].notna())]
-            if len(played) >= 20:
-                out["detail"] = f"{season} under way ({len(played)} played) — signal retired"
-                return out
-
-        fr = pd.read_parquet(fpath, columns=["club", "club_league", "is_our_club"])
-        fr = fr[fr["is_our_club"]]
-
-        # Read the roster the daily scrape persisted; never ask Sofascore from
-        # here. This monitor runs every 30 minutes, so a live lookup would be
-        # ~190 requests a day for three months against a source we get banned
-        # from — to re-fetch a list that changes once a year.
-        roster = load_club_roster()
-        if not roster:
-            out["status"] = "UNKNOWN"
-            out["detail"] = ("club roster missing, stale or stamped to another "
-                             "season — run scraper.sofascore_friendlies")
-            return out
-
-        for league in ACTIVE_LEAGUES:
-            expected = set(roster.get(league, ()))
-            have = set(fr[fr["club_league"] == league]["club"])
-            # `load_club_roster` returns {} rather than a partial answer, but a
-            # league key can still be short if that league 403'd during the
-            # scrape — fetch_club_ids logs and CONTINUES, it does not raise. An
-            # unguarded empty `expected` makes `expected - have` empty too, and
-            # the check would report perfect coverage precisely when Sofascore
-            # was blocking us. Guard on cardinality, never on the exception.
-            if len(expected) < 18:
-                out["status"] = "UNKNOWN"
-                out["leagues"][league] = {
-                    "clubs": len(expected),
-                    "detail": "club list came back short — coverage not computable",
-                }
-                continue
-            missing = sorted(expected - have)
-            out["leagues"][league] = {
-                "clubs": len(expected),
-                "with_friendlies": len(expected) - len(missing),
-                "without_friendlies": missing,
-            }
-            if missing and out["status"] == "OK":
-                out["status"] = "WARNING"
+            out["ungraded"] = [f"{match} ({day})" for day, match in late]
+            shown = ", ".join(out["ungraded"][-5:])
+            more = f" and {len(late) - 5} older" if len(late) > 5 else ""
+            out["detail"] = (f"{len(late)} archived prediction(s) for a match dated before {cutoff} have no grade: "
+                             f"{shown}{more} (postponed, or the match never reached the table)")
+        else:
+            waiting = len(entries) - len(done)
+            out["detail"] = f"{len(done)} of {len(entries)} archived prediction(s) graded, {waiting} not played yet"
         return out
     except Exception as exc:  # noqa: BLE001
         out["status"] = "UNKNOWN"
         out["detail"] = f"{type(exc).__name__}: {exc}"
         return out
+
+
+LINEUP_PREDICTIONS_MAX_AGE_H = 26  # the morning and the evening run each rewrite the file
+LINEUP_GATE_MAX_AGE_DAYS = 10  # the weekly job re-takes the backtest
+CUP_SHEET_MAX_LAG_H = 36  # a cup tie's team sheet is fetched by the next matchday ingest
+# the match clock asks the press's page every two hours with a kickoff ahead (hourly on its eve), the two daily
+# runs whenever; a page up and empty between two rounds has not answered (gazzetta_probabili.fetch_live)
+PRESS_MAX_AGE_H = 14
+PRESS_FIXTURE_DAYS = 3  # the page is rewritten for a round in the days before it
+# From a round's last kickoff until the paper writes the next one the page is up with no line-ups in it
+# (seen 2026-12-07, two hours after the round's last match). Asked and answered that way, it is the paper
+# with nothing to say yet, and it is said as a problem only this near a fixture: every capture on file
+# from inside two days of a round's first kickoff holds line-ups (53 of them on 2026-12-07; how many days
+# before a round the page is written, the archive's captures do not say).
+PRESS_EMPTY_FIXTURE_DAYS = 1
+
+
+def _cup_sheets_behind(now: datetime) -> list[str]:
+    """What is wrong with the team sheets outside the league that the line-up
+    predictor reads (who played the cup tie before a league match, who the
+    club fielded in its pre-season): no table, or a tie played with no sheet."""
+    from config.settings import get_current_season
+    from scraper import espn_archive as ea
+    from scripts.prediction import lineup_predictor as lp
+
+    if not lp.CUP_LINEUPS_PATH.exists():
+        return [
+            "no table of the team sheets outside the league on file (cup_lineups.parquet): who played a cup tie "
+            "or a pre-season friendly is not read (python -m scripts.data.build_espn_record)"
+        ]
+    season = get_current_season()
+    late = []
+    for event_id, event in ea.cup_events([season]).items():
+        kickoff = event.get("kickoff")
+        if not event.get("completed") or kickoff is None:
+            continue
+        if (now - kickoff).total_seconds() / 3600 > CUP_SHEET_MAX_LAG_H and not ea.cup_summary_path(
+            season, event_id
+        ).exists():
+            late.append(event_id)
+    if late:
+        return [
+            f"{len(late)} match(es) outside the league played more than {CUP_SHEET_MAX_LAG_H}h ago with no team "
+            f"sheet on file (ESPN event {', '.join(sorted(late)[:3])}): who was rested for them is not read "
+            "(python -m scraper.espn_archive --cups)"
+        ]
+    return []
+
+
+def _press_behind(now: datetime, coming: list[dict]) -> tuple[list[str], Dict]:
+    """Is the press's probable line-ups page being read while something served
+    depends on it? Nothing does until the backtest says so (``press.ships``,
+    ``press.out_rule``): then a fixture inside ``PRESS_FIXTURE_DAYS`` with the
+    page not read for ``PRESS_MAX_AGE_H`` is said, with the last attempt's
+    outcome. "Read" is the last time it gave line-ups the parser could read
+    (``answered_at``): a page whose layout changed is fetched every two hours
+    and has not answered since. A page that is up with no line-ups in it
+    (``no_lineups``, the paper between two rounds) is said only with a fixture
+    inside ``PRESS_EMPTY_FIXTURE_DAYS``, and only while the page is still being
+    asked: a reader that stopped asking is behind whatever it last saw."""
+    from scraper import gazzetta_probabili as gz
+    from scripts.prediction import lineup_predictor as lp
+    from scripts.utils.match_timing import to_utc
+
+    gate = lp.read_press_gate()
+    info: Dict = {"in_the_model": gate["ships"], "out_rule": gate["out_rule"]}
+    if not (gate["ships"] or gate["out_rule"]):
+        return [], info
+    state = gz.live_state()
+    answered = to_utc(state.get("answered_at")) if state.get("answered_at") else None
+    age_h = (now - answered).total_seconds() / 3600 if answered is not None else None
+    info["read_hours_ago"] = round(age_h, 1) if age_h is not None else None
+    days = [(fx["day"].date() - now.date()).days for fx in coming]
+    soon = any(0 <= d <= PRESS_FIXTURE_DAYS for d in days)
+    outcome = state.get("outcome") or "none"
+    asked = to_utc(state.get("asked_at")) if state.get("asked_at") else None
+    being_asked = asked is not None and (now - asked).total_seconds() <= PRESS_MAX_AGE_H * 3600
+    info["page_empty"] = outcome == "no_lineups"
+    between_rounds = (
+        outcome == "no_lineups" and being_asked and not any(0 <= d <= PRESS_EMPTY_FIXTURE_DAYS for d in days)
+    )
+    if soon and (age_h is None or age_h > PRESS_MAX_AGE_H) and not between_rounds:
+        when = f"{age_h:.0f}h ago" if age_h is not None else "never"
+        if outcome == "unparsed":
+            outcome = "unparsed, the page holds line-ups the parser cannot read: has its layout changed?"
+        elif outcome == "no_lineups":
+            outcome = "no_lineups, the page is up with no line-ups in it"
+        return [
+            f"the press's probable line-ups were last read {when} (limit {PRESS_MAX_AGE_H}h, last attempt: "
+            f"{outcome}) with a fixture inside {PRESS_FIXTURE_DAYS} days: the predicted "
+            "elevens do not have the page's latest eleven or its list of unavailable players"
+        ], info
+    return [], info
+
+
+def check_lineup_predictions(now: datetime | None = None) -> Dict:
+    """Does every club with a fixture coming have a predicted eleven on file,
+    written lately, with a start probability a backtest stands behind?
+
+    The pages, the Telegram cards and the player-prop engine read
+    ``lineup_predictions.json``. From the 2026-12 rebuild until 2026-12-05 the
+    file was not written at all (the predictor read one Sofascore JSON per
+    match) and nothing said so: a missing file is "no line-up data" on a page
+    and the last eleven in the prop engine. WARNING, each with its reason:
+
+    - fixtures are coming and the file is absent, unreadable or older than
+      ``LINEUP_PREDICTIONS_MAX_AGE_H``;
+    - a club's next fixture has no eleven of eleven (named);
+    - the predictor's backtest is not on file, did not pass, or was last taken
+      more than ``LINEUP_GATE_MAX_AGE_DAYS`` ago: without a passed gate the
+      eleven is listed with no start probability and priced as starters;
+    - the team sheets outside the league are not on file, or a cup tie was
+      played with no sheet fetched (``_cup_sheets_behind``);
+    - the press's page is an input of what is served and has not been read
+      lately with a fixture close (``_press_behind``).
+    """
+    now = now or now_utc()
+    out: Dict = {"status": "OK", "clubs": [], "detail": ""}
+    try:
+        from scripts.prediction import lineup_predictor as lp
+        from scripts.utils.json_utils import load_json_safe
+        from scripts.utils.match_timing import to_utc
+
+        today = now.date().isoformat()
+        coming = [fx for fx in lp._fixtures(lp.FIXTURES_PATH) if fx["day"].strftime("%Y-%m-%d") >= today]
+        if not coming:
+            out["detail"] = "no fixture coming"
+            return out
+        problems: list[str] = []
+
+        doc = load_json_safe(lp.OUT_PATH)
+        matches = doc.get("matches") if isinstance(doc, dict) else None
+        written = to_utc(doc.get("generated_at")) if isinstance(doc, dict) else None
+        if not isinstance(matches, dict) or written is None:
+            problems.append(
+                f"no predicted line-ups on file for {len(coming)} fixture(s) coming: the pages show none and a "
+                "player is priced on his club's last eleven (python -m scripts.prediction.lineup_predictor)"
+            )
+        else:
+            age_h = (now - written).total_seconds() / 3600
+            out["age_hours"] = round(age_h, 1)
+            if age_h > LINEUP_PREDICTIONS_MAX_AGE_H:
+                problems.append(
+                    f"the predicted line-ups were last written {age_h:.0f}h ago (limit "
+                    f"{LINEUP_PREDICTIONS_MAX_AGE_H}h): matches played and players listed out since are not in them"
+                )
+            seen: set[str] = set()
+            for fx in coming:
+                entry = matches.get(fx["match"])
+                for side in ("home", "away"):
+                    club = fx[f"{side}_team"]
+                    if club in seen:
+                        continue
+                    seen.add(club)
+                    if entry is None and fx["day"].strftime("%Y-%m-%d") == today:
+                        continue  # match day: played and never predicted cannot be told from here, the sheet rules
+                    eleven = ((entry or {}).get(f"{side}_lineup") or {}).get("predicted_xi") or []
+                    if len(eleven) != 11:
+                        out["clubs"].append(club)
+            out["clubs"].sort()
+            if out["clubs"]:
+                problems.append(
+                    f"no predicted eleven for {', '.join(out['clubs'])} in their next fixture "
+                    "(no match in the record, or fewer than eleven men to pick from)"
+                )
+
+        gate_doc = load_json_safe(lp.BACKTEST_PATH)
+        gate = lp.read_gate().get(lp.NEXT, {})
+        taken = to_utc(gate_doc.get("generated_at")) if isinstance(gate_doc, dict) else None
+        out["gate"] = {"passed": bool(gate.get("passed")), "skill": gate.get("skill"), "z": gate.get("z")}
+        if taken is None:
+            problems.append(
+                "the line-up predictor has no backtest on file: no start probability is written and a predicted "
+                "starter is priced as a starter (python -m scripts.prediction.lineup_predictor --validate)"
+            )
+        elif not gate.get("passed"):
+            problems.append(
+                f"the line-up predictor did not pass its backtest (skill {gate.get('skill')} against the last "
+                f"eleven, z {gate.get('z')}): no start probability is written"
+            )
+        elif (now - taken).total_seconds() / 86400 > LINEUP_GATE_MAX_AGE_DAYS:
+            problems.append(
+                f"the line-up predictor's backtest was last taken {(now - taken).total_seconds() / 86400:.0f} days "
+                "ago: the weekly job's lineup_gate step is not re-taking it"
+            )
+
+        # The injury list is a day's list, and the predictor drops one older than
+        # its limit: then nobody is left out of an eleven for injury, silently.
+        _injury_file, injuries_taken = lp.newest_injury_list()
+        if injuries_taken is None:
+            problems.append(
+                "no injury list on file: nobody is left out of a predicted eleven for injury "
+                "(the day's list is taken by the first pipeline run of the day, scraper.injuries)"
+            )
+        else:
+            list_age = (now.date() - injuries_taken.date()).days
+            out["injury_list_age_days"] = list_age
+            if list_age > lp.INJURY_MAX_AGE_DAYS:
+                problems.append(
+                    f"the injury list on file was taken {list_age} days ago (limit {lp.INJURY_MAX_AGE_DAYS}): "
+                    "nobody is left out of a predicted eleven for injury"
+                )
+
+        # the two sources beside the league's own sheets
+        problems.extend(_cup_sheets_behind(now))
+        press_problems, out["press"] = _press_behind(now, coming)
+        problems.extend(press_problems)
+
+        if problems:
+            out["status"] = "WARNING"
+            out["detail"] = "; ".join(problems)
+        else:
+            out["detail"] = (
+                f"{len(coming)} fixture(s) coming, an eleven for every club's next one, written "
+                f"{out.get('age_hours', 0):.0f}h ago"
+            )
+        return out
+    except Exception as exc:  # noqa: BLE001
+        out["status"] = "UNKNOWN"
+        out["detail"] = f"{type(exc).__name__}: {exc}"
+        return out
+
+
+def _sub_check_issues(group: str, checks: Dict) -> list[tuple[str, str]]:
+    """Every sub-check that has something to say, said.
+
+    The report used to read a sub-check's `issues` list and nothing else, so a
+    WARNING that carried none was dropped (probabilities that do not sum to
+    one; predictions against odds, on every keyless run) and so was a
+    sub-check that raised inside itself (ERROR). The first says what it holds;
+    the second says it did not run."""
+    said: list[tuple[str, str]] = []
+    for name, data in checks.items():
+        if not isinstance(data, dict):
+            continue
+        status = data.get("status")
+        if status in ("WARNING", "CRITICAL"):
+            lines = data.get("issues") or [
+                ", ".join(f"{key}={value}" for key, value in data.items() if key not in ("status", "issues"))[:300]
+                or "no detail given"
+            ]
+            said.extend((status, f"{group} ({name}): {line}") for line in lines)
+        elif status in ("ERROR", "UNKNOWN"):
+            why = data.get("error") or data.get("detail") or "no reason given"
+            said.append(("WARNING", f"{group} ({name}): the check could not run: {why}"))
+    return said
 
 
 def run_health_check() -> Dict:
@@ -1692,14 +3098,29 @@ def run_health_check() -> Dict:
         "referee_coverage": check_referee_coverage(),
         "launchd_plists": check_launchd_plists(),
         "live_loop": check_live_loop(),
+        "live_engine": check_live_engine(),
+        "services_code": check_services_run_the_code_on_disk(),
         "match_record_completeness": check_match_record_completeness(),
         "log_sizes": check_log_sizes(),
         "feature_model_alignment": check_feature_model_alignment(),
+        "served_inputs": check_served_inputs(),
+        "served_vs_trained": check_served_vs_trained(),
+        "engine_row_parity": check_engine_row_parity(),
+        "served_replay": check_served_replay(),
+        "stadiums_on_file": check_stadiums_on_file(),
+        "transfermarkt_ids": check_transfermarkt_ids_on_file(),
+        "managers_on_file": check_managers_on_file(),
+        "club_calendars": check_club_calendars(),
+        "predictions_graded": check_predictions_graded(),
+        "served_1x2": check_served_1x2(),
+        "served_follow": check_served_follow(),
+        "goal_timing_gate": check_goal_timing_gate(),
+        "count_totals_gate": check_count_totals_gate(),
         "model_freshness": check_model_freshness(),
         "model_consistency": check_model_metadata_consistency(),
         "calibration_drift": check_calibration_drift(),
         "betting_health": check_betting_health(),
-        "preseason_coverage": check_preseason_coverage(),
+        "lineup_predictions": check_lineup_predictions(),
         "system_integrity": check_system_integrity(),
         "issues": [],
     }
@@ -1712,7 +3133,7 @@ def run_health_check() -> Dict:
         if check["status"] == "MISSING":
             issues.append(("WARNING", f"Data file missing: {name}"))
         elif check["status"] == "STALE":
-            issues.append(("WARNING", f"Data file stale: {name} ({check['age']})"))
+            issues.append(("WARNING", f"Data file stale: {name} ({check.get('note') or check['age']})"))
 
     # Model issues
     for name, check in result["model_freshness"].items():
@@ -1739,25 +3160,10 @@ def run_health_check() -> Dict:
         for a in drift_alerts:
             issues.append(("WARNING", a["message"]))
 
-    # Pre-season XI coverage. WARNING, never CRITICAL: nothing is broken when a
-    # club has no friendlies (Sofascore may not list them, or they may have been
-    # canceled). What the line buys is visibility — otherwise those clubs quietly
-    # fall back to a summer-stale table on opening day, ~11pp worse at MW1.
-    pre = result.get("preseason_coverage", {})
-    if pre.get("status") == "WARNING":
-        for league, det in pre.get("leagues", {}).items():
-            gap = det.get("without_friendlies") or []
-            if gap:
-                issues.append(("WARNING",
-                               f"No pre-season friendlies for {len(gap)} {league} "
-                               f"club(s): {', '.join(gap)} — MW1 XI falls back to "
-                               f"the stale league table"))
-        if not pre.get("leagues"):
-            issues.append(("WARNING", f"Pre-season coverage: {pre.get('detail')}"))
-    elif pre.get("status") == "UNKNOWN":
-        issues.append(("WARNING",
-                       f"Pre-season coverage not computable: "
-                       f"{pre.get('detail') or 'club list unavailable'}"))
+    # Predicted line-ups: the file the pages and the prop engine read
+    lineups = result.get("lineup_predictions", {})
+    if lineups.get("status") == "WARNING":
+        issues.append(("WARNING", f"Predicted line-ups: {lineups.get('detail')}"))
 
     # Live calibration drift (rolling ECE on archived 1X2 predictions)
     calib = result.get("calibration_drift", {}).get("calibration_1x2", {})
@@ -1792,6 +3198,21 @@ def run_health_check() -> Dict:
     mr = result.get("match_record_completeness", {})
     if mr.get("status") == "WARNING":
         issues.append(("WARNING", f"Match record: {mr.get('detail')}"))
+    # Both were computed and never read: a job that is not installed, or a
+    # dead live loop, left the overall status HEALTHY.
+    jobs = result.get("launchd_plists", {})
+    if jobs.get("status") == "WARNING":
+        fix = f" — fix: {jobs['fix']}" if jobs.get("fix") else ""
+        issues.append(("WARNING", f"Scheduled jobs: {jobs.get('detail')}{fix}"))
+    loop = result.get("live_loop", {})
+    if loop.get("status") in ("WARNING", "CRITICAL"):
+        issues.append((loop["status"], f"Live loop: {loop.get('detail')}"))
+    engine = result.get("live_engine", {})
+    if engine.get("status") in ("WARNING", "CRITICAL"):
+        issues.append(("WARNING", f"In-play engine: {engine.get('detail')}"))
+    services = result.get("services_code", {})
+    if services.get("status") == "WARNING":
+        issues.append(("WARNING", f"Always-on processes: {services.get('detail')}"))
 
     disk = result.get("disk_space", {})
     if disk.get("status") == "CRITICAL":
@@ -1817,20 +3238,73 @@ def run_health_check() -> Dict:
         else:
             issues.append(("WARNING", f"Feature-model mismatch: {iss}"))
 
-    # Data quality issues
-    dq = result.get("data_quality", {})
-    for check_name, check_data in dq.items():
-        if isinstance(check_data, dict) and check_data.get("status") in ("WARNING", "CRITICAL"):
-            for iss in check_data.get("issues", []):
-                issues.append((check_data["status"], f"Data quality ({check_name}): {iss}"))
+    si = result.get("served_inputs", {})
+    if si.get("status") == "WARNING":
+        issues.append(("WARNING", f"Served inputs: {si.get('detail')}"))
 
-    # Silent-failure issues (the classes the 2026-05-31 diagnostic found —
-    # things that left every other check GREEN while the pipeline rotted).
-    sf = result.get("silent_failures", {})
-    for check_name, check_data in sf.items():
-        if isinstance(check_data, dict) and check_data.get("status") in ("WARNING", "CRITICAL"):
-            for iss in check_data.get("issues", []):
-                issues.append((check_data["status"], f"Silent failure ({check_name}): {iss}"))
+    st = result.get("served_vs_trained", {})
+    if st.get("status") == "WARNING":
+        issues.append(("WARNING", f"Served vs trained: {st.get('detail')}"))
+
+    parity = result.get("engine_row_parity", {})
+    if parity.get("status") == "WARNING":
+        issues.append(("WARNING", f"Engine row: {parity.get('detail')}"))
+
+    replay = result.get("served_replay", {})
+    if replay.get("status") == "WARNING":
+        issues.append(("WARNING", f"Served replay: {replay.get('detail')}"))
+
+    grounds = result.get("stadiums_on_file", {})
+    if grounds.get("status") == "WARNING":
+        issues.append(("WARNING", f"Stadiums: {grounds.get('detail')}"))
+
+    tm_ids = result.get("transfermarkt_ids", {})
+    if tm_ids.get("status") == "WARNING":
+        issues.append(("WARNING", f"Transfermarkt ids: {tm_ids.get('detail')}"))
+
+    grading = result.get("predictions_graded", {})
+    if grading.get("status") in ("WARNING", "CRITICAL"):
+        issues.append((grading["status"], f"Prediction grading: {grading.get('detail')}"))
+
+    served_1x2 = result.get("served_1x2", {})
+    if served_1x2.get("status") == "WARNING":
+        issues.append(("WARNING", f"Served 1X2: {served_1x2.get('detail')}"))
+
+    served_follow = result.get("served_follow", {})
+    if served_follow.get("status") == "WARNING":
+        issues.append(("WARNING", f"Served files: {served_follow.get('detail')}"))
+
+    timing_gate = result.get("goal_timing_gate", {})
+    if timing_gate.get("status") == "WARNING":
+        issues.append(("WARNING", f"Goal-timing gate: {timing_gate.get('detail')}"))
+
+    counts_gate = result.get("count_totals_gate", {})
+    if counts_gate.get("status") == "WARNING":
+        issues.append(("WARNING", f"Corners / cards gate: {counts_gate.get('detail')}"))
+
+    crew = result.get("managers_on_file", {})
+    if crew.get("status") == "WARNING":
+        issues.append(("WARNING", f"Managers: {crew.get('detail')}"))
+
+    calendars = result.get("club_calendars", {})
+    if calendars.get("status") == "WARNING":
+        issues.append(("WARNING", f"Club calendars: {calendars.get('detail')}"))
+
+    # Data quality issues, and the silent-failure classes the 2026-05-31
+    # diagnostic found (things that left every other check GREEN while the
+    # pipeline rotted).
+    issues.extend(_sub_check_issues("Data quality", result.get("data_quality", {})))
+    issues.extend(_sub_check_issues("Silent failure", result.get("silent_failures", {})))
+
+    # A check that did not run is not a check that passed. One that raised
+    # inside itself came back ERROR / UNKNOWN and nothing here read it.
+    for name, check in result.items():
+        if not isinstance(check, dict) or check.get("status") not in ("ERROR", "UNKNOWN"):
+            continue
+        if name == "feature_model_alignment" and check.get("issues"):
+            continue  # said above, as a mismatch line
+        why = check.get("error") or check.get("detail") or check.get("reason") or "no reason given"
+        issues.append(("WARNING", f"Health check {name} could not run: {why}"))
 
     result["issues"] = issues
 

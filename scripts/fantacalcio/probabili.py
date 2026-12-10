@@ -15,13 +15,18 @@ probabili status vs who actually got a voto and fit them properly.
 """
 from __future__ import annotations
 
+import gzip
 import json
+import logging
+import os
 import re
 from datetime import UTC, datetime
 from html import unescape
 from pathlib import Path
 
-from config.settings import atomic_write_json
+from config.settings import atomic_write_json, unique_tmp_path
+
+log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[2]
 CACHE = ROOT / "data" / "fantacalcio" / "probabili.json"
@@ -111,8 +116,9 @@ def _players_in(block: str) -> list[dict]:
         tail = block[m.end():ms[j + 1].start() if j + 1 < len(ms)
                      else len(block)]
         pm = _PCT.search(tail)
+        # the page writes an accent as an entity ("Cal&#xF2;"): the name is text
         row = {"pid": int(m.group(2)), "slug": m.group(1),
-               "nome": sp.group(1).strip()}
+               "nome": unescape(sp.group(1)).strip()}
         if pm:
             row["pct"] = int(pm.group(1))
         out.append(row)
@@ -233,8 +239,10 @@ def parse_sosfanta(html: str) -> dict | None:
         tm = _SF_TIME.search(block)
         kick = tm.group(1) if tm else None
         matches.append({"home": pair[0], "away": pair[1], "kickoff": kick})
+        # ``starters``: the names under "Titolari", the desk's eleven as it
+        # lists it (``players`` mixes them with the bench and the ballots)
         sides = [{"formation": forms[i], "kickoff": kick, "players": {},
-                  "out": [], "doubt": []} for i in (0, 1)]
+                  "starters": [], "out": [], "doubt": []} for i in (0, 1)]
         secs = list(_SF_H3.finditer(block))
         for si, sm in enumerate(secs):
             chunk = block[sm.end():secs[si + 1].start() if si + 1 < len(secs)
@@ -245,6 +253,8 @@ def parse_sosfanta(html: str) -> dict | None:
                     for pct, nome in _SF_PLAYER.findall(ul):
                         side["players"].setdefault(
                             unescape(nome).strip(), int(pct))
+                        if sm.group(1) == "Titolari":
+                            side["starters"].append(unescape(nome).strip())
                         n_pct += 1
                 elif sm.group(1) == "Ballottaggi":
                     for p1, p2, names in _SF_BALLOT.findall(ul):
@@ -289,12 +299,85 @@ def feed_age_h(data: dict | None) -> float | None:
         return None
 
 
+# Every reading of the two probable line-ups desks is kept, dated (2026-12-07).
+# The caches above hold the LAST reading: what a desk said before a match was
+# written over by what it said before the next, so nobody could measure how
+# often its eleven is the eleven, or whether three desks read together are
+# worth more than one (the line-up predictor reads La Gazzetta's alone, whose
+# history the Internet Archive holds). One gzipped parse per reading under
+# ``data/external/desks/<desk>/``; ``scripts.data.press_lineups.desk_table``
+# joins them to the record and the predictor's gate scores them
+# (``lineup_predictor.desks_record``: numbers to watch, nothing served reads
+# a desk until a walk-forward has measured it).
+DESKS_DIR = ROOT / "data" / "external" / "desks"
+DESK_KEEP_UNCHANGED_H = 6.0   # a page that says the same is kept again after this: a reading is WHEN it was read
+
+
+def keep_reading(desk: str, data: dict, root: Path | None = None) -> Path | None:
+    """Keep one reading of a desk's page under the time it was read. Returns
+    the file written; None when the reading cannot be dated, or says what the
+    newest kept one says and that one is under ``DESK_KEEP_UNCHANGED_H`` old."""
+    try:
+        read_at = datetime.fromisoformat(data["fetched_at"]).astimezone(UTC)
+    except (KeyError, TypeError, ValueError):
+        return None
+    folder = (root or DESKS_DIR) / desk
+    held = sorted(folder.glob("*.json.gz"))
+    if held:
+        try:
+            last = json.loads(gzip.decompress(held[-1].read_bytes()))
+            age_h = (read_at - datetime.fromisoformat(last["fetched_at"])).total_seconds() / 3600
+            # through JSON, as the kept one went: a key that was an int is text in both
+            if last.get("teams") == json.loads(json.dumps(data.get("teams"))) and age_h < DESK_KEEP_UNCHANGED_H:
+                return None
+        except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError):
+            pass  # a newest file nobody can read stands for no reading: this one is kept
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"{read_at:%Y%m%d%H%M%S}.json.gz"
+    tmp = unique_tmp_path(target)
+    tmp.write_bytes(gzip.compress(json.dumps(data, ensure_ascii=False).encode("utf-8")))
+    os.replace(tmp, target)
+    return target
+
+
+REFUSED_STATUS = (401, 403, 429)
+
+
+def _asked(desk: str, outcome: str, refused: bool = False, root: Path | None = None) -> None:
+    """Write down that a desk's page was asked and how it went. A feed serves
+    its last reading on any failure and that reading's ``fetched_at`` does not
+    move, so with nothing else on file a step that runs every 15 minutes asked
+    a desk that had refused four times an hour until it answered."""
+    try:
+        target = (root or DESKS_DIR) / f"{desk}_asked.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = unique_tmp_path(target)
+        tmp.write_text(json.dumps(
+            {"asked_at": datetime.now(UTC).isoformat(), "outcome": outcome, "refused": refused}))
+        os.replace(tmp, target)
+    except OSError as exc:
+        log.warning("probabili: the %s desk's asked-state could not be written (%s)", desk, exc)
+
+
+def desk_asked(desk: str, root: Path | None = None) -> dict | None:
+    """When a desk's page was last asked and how it went (``asked_at``,
+    ``outcome``: "ok", "http <status>", "unparsed", "error <type>";
+    ``refused``); None when nobody wrote it down or it cannot be read."""
+    try:
+        state = json.loads(((root or DESKS_DIR) / f"{desk}_asked.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return state if isinstance(state, dict) else None
+
+
 def _cached_feed(url: str, cache: Path, parse_fn,
-                 refresh: bool = False) -> dict | None:
+                 refresh: bool = False, desk: str | None = None) -> dict | None:
     """One cached-fetch contract for every feed in this module: 6h TTL, and
     on ANY failure (network, 403, schema break) the last good cache is
     served — the pages disappear for hours around deadline sometimes, and
-    stale-but-real beats empty. feed_age_h is how consumers show staleness."""
+    stale-but-real beats empty. feed_age_h is how consumers show staleness.
+    With ``desk`` every fetched reading is also kept, dated (``keep_reading``),
+    and every request leaves its outcome on file (``desk_asked``)."""
     cached = None
     try:
         cached = json.loads(cache.read_text())
@@ -317,18 +400,31 @@ def _cached_feed(url: str, cache: Path, parse_fn,
             if data is not None:
                 cache.parent.mkdir(parents=True, exist_ok=True)
                 atomic_write_json(cache, data, indent=1, ensure_ascii=False)
+                if desk:
+                    _asked(desk, "ok")
+                    try:
+                        keep_reading(desk, data)
+                    except Exception as exc:  # noqa: BLE001 - the archive never costs the reading
+                        log.warning("probabili: the %s reading could not be kept (%s: %s)",
+                                    desk, type(exc).__name__, exc)
                 return data
-    except Exception:
-        pass
+            if desk:
+                _asked(desk, "unparsed")
+        elif desk:
+            _asked(desk, f"http {r.status_code}", refused=r.status_code in REFUSED_STATUS)
+    except Exception as exc:  # noqa: BLE001 - the last good reading is served, whatever went wrong
+        if desk:
+            _asked(desk, f"error {type(exc).__name__}")
     return cached
 
 
 def fetch_probabili(refresh: bool = False) -> dict | None:
-    return _cached_feed(URL, CACHE, parse, refresh)
+    return _cached_feed(URL, CACHE, parse, refresh, desk="fantacalcio")
 
 
 def fetch_sosfanta(refresh: bool = False) -> dict | None:
-    return _cached_feed(SOSFANTA_URL, SOSFANTA_CACHE, parse_sosfanta, refresh)
+    return _cached_feed(SOSFANTA_URL, SOSFANTA_CACHE, parse_sosfanta, refresh,
+                        desk="sosfanta")
 
 
 def fetch_rigoristi(refresh: bool = False) -> dict | None:

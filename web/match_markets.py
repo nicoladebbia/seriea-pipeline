@@ -4,13 +4,21 @@ Assembly only: nothing here computes a probability. Each row is read from an
 artifact an existing engine wrote, and carries the engine that wrote it and
 the skill tier that engine earned on held-out data:
 
-  A  skill above base rate demonstrated (1X2 ensemble; player floor lines)
-  B  priceable, expect about base rate (Poisson-derived goal/card markets,
-     the O/U blend on lines other than the bet ones)
+  A  skill above base rate demonstrated on held-out data, read from the file
+     the engine's own walk-forward wrote (the 1X2 model's release gate, the
+     goal-timing simulator's gate, the player floors' backtest)
+  B  priceable, expect about base rate (Poisson-derived goal markets, the
+     O/U rows, anything whose gate did not pass or is not on file)
   C  base rate only (red card, penalty, anytime scorer)
 
-Markets the design (.plans/every-market-design.md) assigns to engines that do
-not exist yet are listed under `not_built`, never served as numbers. Anything
+No tier A is written as a constant: a row is A only while a file says so.
+
+A market with no engine behind it is not in the payload at all. Until
+2026-12-07 a typed list of them (`not_built`: "Estro finale", corner minutes,
+first scorer and brace, other minute intervals, "O tutte") was drawn under
+every match with the notes of a design file that is no longer in the tree,
+square brackets and all ("FILL: bookmaker definition", "FILL: undefined in
+the brief"). Anything
 an artifact serves as a per-match CONSTANT (team corners: 5.0 / 4.8 on every
 row of extended_markets.json) is listed under `excluded` with the reason.
 
@@ -22,8 +30,9 @@ from typing import Any
 
 TIER_A, TIER_B, TIER_C = "A", "B", "C"
 
-# Player floor markets: validated leak-free vs base rate (player_predictions.validate,
-# 2026-06-04 / 06-11). goalscorer is served by the same engine but measured no-skill.
+# Player floor markets: the Italian name of every market the floor engine prices
+# (scripts.betting.player_predictions.TARGETS; a test holds the two key sets
+# equal). The tier of a row is measured, not declared: see _player_tier.
 _PLAYER_MARKET_IT = {
     "shots_o05": ("Tiri totali del giocatore", "Over 0.5"),
     "shots_o15": ("Tiri totali del giocatore", "Over 1.5"),
@@ -33,34 +42,9 @@ _PLAYER_MARKET_IT = {
     "fouls_o05": ("Falli commessi giocatore", "Over 0.5"),
     "fouls_o15": ("Falli commessi giocatore", "Over 1.5"),
     "fouled_o05": ("Falli subiti giocatore", "Over 0.5"),
-    "tackles_o05": ("Contrasti giocatore", "Over 0.5"),
-    "tackles_o15": ("Contrasti giocatore", "Over 1.5"),
-    "tackles_o25": ("Contrasti giocatore", "Over 2.5"),
-    "passes_o195": ("Passaggi riusciti giocatore", "Over 19.5"),
-    "passes_o295": ("Passaggi riusciti giocatore", "Over 29.5"),
-    "passes_o395": ("Passaggi riusciti giocatore", "Over 39.5"),
-    "duels_o25": ("Duelli vinti giocatore", "Over 2.5"),
-    "duels_o45": ("Duelli vinti giocatore", "Over 4.5"),
-    "intercepts_o05": ("Intercetti giocatore", "Over 0.5"),
-    "intercepts_o15": ("Intercetti giocatore", "Over 1.5"),
     "goalscorer": ("Giocatore marcatore", "Sì"),
     "assists": ("Assist giocatore", "Sì"),
 }
-# Rate-engine rows that never passed a floor backtest: declared, not measured.
-_PLAYER_TIER_C = {"goalscorer", "assists"}
-
-NOT_BUILT = [
-    {"group": "Principali", "bet_type": "Estro finale", "engine": "goal-process simulator",
-     "note": "[FILL: bookmaker definition]"},
-    {"group": "Minuti", "bet_type": "Minuti xy (other intervals)", "engine": "goal-process simulator",
-     "note": "only 0-15', 76-90', 2H stoppage and the 15' lead are served; other intervals are one label away"},
-    {"group": "Corner", "bet_type": "Corner per intervallo", "engine": "goal-process simulator",
-     "note": "[PLACEHOLDER: corner minutes are not in the catalog]"},
-    {"group": "Giocatori", "bet_type": "Primo marcatore / Doppietta più / Assist", "engine": "player event engine",
-     "note": "scorer share × goal paths; scorer markets measured no-skill, served as tier C when built"},
-    {"group": "O tutte", "bet_type": "O tutte", "engine": "-", "note": "[FILL: undefined in the brief]"},
-]
-
 
 def _pct(p: Any) -> float | None:
     try:
@@ -110,24 +94,85 @@ def _reasoning(pred: dict, goal_pred: dict) -> list[str]:
     return out
 
 
-def _split_row(split: dict | None, halves_gate: dict, key: str) -> dict | None:
+def _one_x_two_tier(pred: dict, release_gate: dict | None) -> tuple[str, float | None, str]:
+    """(tier, measured skill, source) of the 1x2 finale rows.
+
+    Tier A needs both halves of the claim: the number on the row is the gated
+    model's (``one_x_two_source`` "model"; the xG models' Poisson standing in
+    for a model that is not on file has no gate of its own), and that model's
+    release record says it beat the base rate on its gate folds (``vs_base_rate``,
+    or the same fields of a record written in baseline mode before that key
+    existed). Until 2026-12-06 every 1x2 row was tier A by a constant, a
+    stand-in's included.
+    """
+    source = "1x2_model" if pred.get("one_x_two_source") == "model" else "stand_in"
+    gate = release_gate or {}
+    base = gate.get("vs_base_rate")
+    if not isinstance(base, dict) and gate.get("mode") == "baseline":
+        base = {"skill": gate.get("skill_vs_naive"), "z": gate.get("vs_naive_z"),
+                "min_skill": gate.get("min_skill"), "min_z": gate.get("min_z")}
+    if source != "1x2_model" or not isinstance(base, dict):
+        return TIER_B, None, source
+    try:
+        skill, z = float(base["skill"]), float(base["z"])
+        passed = skill >= float(base["min_skill"]) and z >= float(base["min_z"])
+    except (KeyError, TypeError, ValueError):
+        return TIER_B, None, source
+    return (TIER_A if passed else TIER_B), skill, source
+
+
+def _player_tier(key: str, market: dict, role: str | None, floors_gate: dict | None) -> tuple[str, float | None]:
+    """(tier, measured skill) of one player row, from the floor engine's own
+    walk-forward backtest (data/models/player_floors/backtest.json, written by
+    player_predictions.validate, read at request time):
+
+      A  the market passed its gate in this role (skill against the base rate of
+         the player's position, on held-out seasons)
+      B  measured in this role and short of the gate
+      C  the row is the position's base rate (a player with no rate of his own),
+         or nothing was measured: no file, or the market is not in it
+
+    Until 2026-12-05 every floor row was tier A by a constant, on a validation
+    run in June against a player table that no longer exists."""
+    if market.get("source") == "position_base":
+        return TIER_C, None
+    if role == "mixed":
+        # A predicted starter's price is a blend of the two roles by his start
+        # probability. Each role was scored at its own minutes; the blend was
+        # not, so it is B at best and carries no skill of its own. (It took the
+        # starter's tier A and skill, with a substitute leg that had failed.)
+        legs = [((floors_gate or {}).get(r) or {}).get(key) for r in ("starter", "sub")]
+        return (TIER_B if all(isinstance(g, dict) for g in legs) else TIER_C), None
+    g = ((floors_gate or {}).get(role or "starter") or {}).get(key)
+    if not isinstance(g, dict):
+        return TIER_C, None
+    return (TIER_A if g.get("passed") else TIER_B), g.get("skill")
+
+
+def _split_row(split: dict | None, halves_gate: dict, key: str, role: str | None = None) -> dict | None:
     """Per-half probabilities with their own tier: A only where the per-half
     backtest (data/models/player_floors/halves_backtest.json) passed for this
-    market; a flat timing share is tier C by construction (declared, not measured)."""
+    market; a flat timing share is tier C by construction (declared, not measured).
+
+    That backtest is of STARTERS (validate_halves scores a starter's 45/rest
+    split). A substitute's split is the second half alone and a predicted
+    starter's is a blend of the two: neither was scored, both are C."""
     if not split:
         return None
-    g = (halves_gate or {}).get(key) or {}
-    tier = "C" if split.get("timing") == "flat" else ("A" if g.get("passed") else "B")
+    g = (halves_gate or {}).get(key)
+    measured = isinstance(g, dict) and split.get("timing") != "flat" and (role or "starter") == "starter"
+    tier = ("A" if g.get("passed") else "B") if measured else "C"
     return {"1h_pct": _pct(split["1h"]), "2h_pct": _pct(split["2h"]),
             "both_pct": _pct(split["both"]) if split.get("both") is not None else None,
-            "timing": split.get("timing"), "tier": tier, "skill": g.get("skill")}
+            "timing": split.get("timing"), "tier": tier, "skill": g.get("skill") if measured else None}  # type: ignore[union-attr]
 
 
 def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | None,
-                        ext: dict | None, btts: dict | None, engine_bet: dict | None,
+                        ext: dict | None, engine_bet: dict | None,
                         players: dict | None, kickoff_utc: str | None = None,
                         league: str | None = None, sim: list[dict[str, Any]] | None = None,
-                        halves_gate: dict | None = None) -> dict[str, Any]:
+                        halves_gate: dict | None = None, floors_gate: dict | None = None,
+                        one_x_two_gate: dict | None = None, counts: dict | None = None) -> dict[str, Any]:
     """Assemble the per-match market list. Every input is an already-loaded dict
     (or None when the artifact has no row for this match). `sim` is the
     goal-process simulator's row list (scripts/models/goal_process.served_rows):
@@ -137,7 +182,6 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
     pred = pred or {}
     goal_pred = goal_pred or {}
     ext = ext or {}
-    btts = btts or {}
     rows: list[dict[str, Any]] = []
     excluded: list[dict[str, str]] = []
     missing: list[str] = []
@@ -146,11 +190,20 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
         if r:
             rows.append(r)
 
-    # ---- Principali: 1x2 finale (ensemble, tier A) ----------------------------
+    # ---- Principali: 1x2 finale (the served 1X2; tier from its release gate) ---
     probs = pred.get("probabilities") or {}
     if probs:
+        tier, skill, source = _one_x_two_tier(pred, one_x_two_gate)
         for sel, key in (("1", "home"), ("X", "draw"), ("2", "away")):
-            add(_row("Principali", "1x2 finale", sel, probs.get(key), TIER_A, "ensemble"))
+            add(_row("Principali", "1x2 finale", sel, probs.get(key), tier, source, skill=skill))
+        # Draw no bet: the same served 1X2, the draw refunded. `probability_pct`
+        # is the bet winning, `push_pct` the stake coming back (the pick engine
+        # prices the pair: edge = p x odds + push - 1). Tier B whatever the 1X2's:
+        # the release gate scored the three-way forecast, not a side with the
+        # draw refunded, and a tier A here would rank it above measured rows.
+        for sel, key in (("1", "home"), ("2", "away")):
+            add(_row("Principali", "Draw no bet", sel, probs.get(key), "B", source,
+                     push_pct=_pct(probs.get("draw"))))
     else:
         missing.append("predictions.json row")
 
@@ -192,9 +245,26 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
     for sel, key in (("Casa vince senza subire", "home_win_to_nil"), ("Ospite vince senza subire", "away_win_to_nil"),
                      ("Casa porta inviolata", "home_clean_sheet"), ("Ospite porta inviolata", "away_clean_sheet")):
         add(_row("Casa/ospite", "Vince a zero / Porta inviolata", sel, (wtn.get(key) or {}).get("prob"), TIER_B, "poisson"))
-    if btts.get("btts_yes") is not None:
-        add(_row("Goal", "Goal", "Sì", btts.get("btts_yes"), TIER_B, "btts_model"))
-        add(_row("Goal", "Goal", "No", btts.get("btts_no", 1 - float(btts["btts_yes"])), TIER_B, "btts_model"))
+    # Both teams to score: the same score matrix as the rows around it (it was a
+    # typed table of club scoring rates; scored at the base rate, hence tier B).
+    bt = ext.get("btts") or {}
+    for sel, key in (("Sì", "yes"), ("No", "no")):
+        add(_row("Goal", "Goal", sel, (bt.get(key) or {}).get("prob"), TIER_B, "poisson"))
+    # Handicaps: the same score matrix (tier B). European: a 3-way result with
+    # the goals added to the home side; Asian: two ways, a whole line refunds.
+    for hkey, cell in (ext.get("european_handicap") or {}).items():
+        h = hkey.replace("home_", "")
+        for sel, key in (("1", "home"), ("X", "draw"), ("2", "away")):
+            add(_row("Handicap", "Handicap europeo", f"{sel} ({h})", _p(cell.get(key)), TIER_B, "poisson"))
+    for line_s, cell in (ext.get("asian_handicap") or {}).items():
+        try:
+            line = float(line_s)
+        except ValueError:
+            continue
+        for side, label, own in (("home", "Casa", line), ("away", "Ospite", -line)):
+            c = cell.get(side) or {}
+            add(_row("Handicap", "Handicap asiatico", f"{label} {own:+.1f}", c.get("prob"), TIER_B, "poisson",
+                     push_pct=_pct(c.get("push"))))
     gbh = ext.get("goal_both_halves") or {}
     for sel, key in (("Sì", "goal_both_halves_yes"), ("No", "goal_both_halves_no")):
         add(_row("Goal", "Gol in entrambi i tempi", sel, (gbh.get(key) or {}).get("prob"), TIER_B, "poisson"))
@@ -215,36 +285,19 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
     for c in ext.get("htft") or []:
         add(_row("Tempi", "Primo tempo / Finale", c.get("combo", "?"), c.get("prob"), TIER_B, "poisson"))
 
-    # ---- Sanzioni (cards: skill ≤ 0 measured 2026-05-06 → tier B, base-rate grade) --
-    tc = ext.get("team_cards") or {}
-    for side, label in (("home", "Casa"), ("away", "Ospite")):
-        for k, v in tc.items():
-            if k.startswith(f"{side}_over_"):
-                add(_row("Sanzioni", f"Cartellini {label}", "Over " + k.split("_over_")[1].replace("_", "."),
-                         _p(v), TIER_B, "cards_poisson"))
-    for k, v in (ext.get("booking_points") or {}).items():
-        add(_row("Sanzioni", "Punti cartellini", k.replace("_", " ").capitalize(), _p(v), TIER_B, "cards_poisson"))
-    cbh = ext.get("cards_by_half") or {}
-    for half, label in (("first_half", "1° tempo"), ("second_half", "2° tempo")):
-        for k, v in (cbh.get(half) or {}).items():
-            if k.startswith("over_"):
-                add(_row("Sanzioni", f"Cartellini {label}", "Over " + k[5:].replace("_", "."), _p(v), TIER_B, "cards_poisson"))
+    # ---- Corner and cards over/under (scripts/prediction/count_totals.py) -------
+    # Only the lines whose walk-forward passed are rows (tier A, from the file);
+    # every other line is in `excluded` with the file's own numbers. Red card
+    # and penalty are the simulator's rare-event rows (group "Speciali match").
+    if counts is None:
+        excluded.append({"bet_type": "Corner / Cartellini", "selection": "tutti",
+                         "reason": "the corners and cards rows could not be built for this match"})
+    else:
+        for r in counts.get("rows") or []:
+            add(dict(r))
+        excluded.extend(counts.get("excluded") or [])
 
-    # ---- Corner: constant in the artifact → excluded, never served -----------
-    tcorn = ext.get("team_corners") or {}
-    if tcorn:
-        excluded.append({"bet_type": "Corner", "selection": "tutti",
-                         "reason": f"extended_markets.json serves a per-match CONSTANT (home {tcorn.get('home_expected')}, away {tcorn.get('away_expected')} on every row); corners model skill ≤ 0 (2026-05-06)"})
-
-    # ---- Speciali match (tier C: base rate) ------------------------------------
-    rc = ext.get("red_card") or {}
-    for sel, key in (("Sì", "yes"), ("No", "no")):
-        add(_row("Speciali match", "Espulsione", sel, (rc.get(key) or {}).get("prob"), TIER_C, "base_rate"))
-    pen = ext.get("penalty_in_match") or {}
-    for sel, key in (("Sì", "penalty_yes"), ("No", "penalty_no")):
-        add(_row("Speciali match", "Rigore", sel, (pen.get(key) or {}).get("prob"), TIER_C, "base_rate"))
-
-    # ---- Giocatori (floor engine: tier A; goalscorer tier C) -------------------
+    # ---- Giocatori (floor engine; tier from its backtest, see _player_tier) ------
     player_rows: list[dict[str, Any]] = []
     for side in ("home", "away"):
         for pl in ((players or {}).get(f"{side}_players") or []):
@@ -252,7 +305,7 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
                 it = _PLAYER_MARKET_IT.get(key)
                 if not it or m.get("prob") is None:
                     continue
-                tier = TIER_C if key in _PLAYER_TIER_C else TIER_A
+                tier, skill = _player_tier(key, m, pl.get("role"), floors_gate)
                 player_rows.append({
                     "group": "Giocatori", "bet_type": it[0], "selection": it[1],
                     "player": pl.get("player_name"), "team": pl.get("team") or (pred.get(f"{side}_team") or side),
@@ -260,12 +313,14 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
                     # confirmed | predicted | recent — the basis of the XI this row assumes
                     "lineup": pl.get("lineup"), "xi_status": pl.get("xi_status"), "start_pct": pl.get("start_pct"),
                     "start_prob": pl.get("start_prob"),   # calibrated P(starts) used by the price
-                    "probability_pct": _pct(m["prob"]), "tier": tier, "source": "player_floors",
+                    "role": pl.get("role"),               # starter | sub | mixed: what the price is given
+                    "probability_pct": _pct(m["prob"]), "tier": tier, "skill": skill, "source": "player_floors",
+                    "basis": m.get("source"),             # player (his own rate) | position_base
                     "interval": "90'",
                     # E3 (2026-09-05): share of the side's expected count for this stat,
                     # and the per-half split (None on the position-base fallback)
                     "contribution_pct": m.get("contribution_pct"),
-                    "split": _split_row(m.get("split"), halves_gate, key),
+                    "split": _split_row(m.get("split"), halves_gate, key, pl.get("role")),
                 })
     if players is None:
         missing.append("player floors (no lineup or engine)" if (league or pred.get("league", "serie_a")) == "serie_a"
@@ -281,8 +336,8 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
                        + ("" if (league or pred.get("league", "serie_a")) == "serie_a" else " (profile and gate are Serie A only)"))
 
     n_tier = {t: sum(1 for r in rows if r["tier"] == t) for t in (TIER_A, TIER_B, TIER_C)}
-    n_tier[TIER_A] += sum(1 for r in player_rows if r["tier"] == TIER_A)
-    n_tier[TIER_C] += sum(1 for r in player_rows if r["tier"] == TIER_C)
+    for t in n_tier:
+        n_tier[t] += sum(1 for r in player_rows if r["tier"] == t)
     return {
         "match": match_key,
         "league": league or pred.get("league"),
@@ -296,7 +351,6 @@ def build_match_markets(match_key: str, *, pred: dict | None, goal_pred: dict | 
         "markets": rows,
         "players": player_rows,
         "excluded": excluded,
-        "not_built": NOT_BUILT,
         "missing": missing,
     }
 
@@ -320,8 +374,6 @@ def assemble_market_inputs(match_key: str, *, pred: dict, load_json, league: str
     league = league or pred.get("league", "serie_a")
     goal = next((g for g in _rows(load_json(UPCOMING_DIR / "goal_predictions.json", []))
                  if g.get("match") == match_key), None)
-    btts = next((b for b in _rows(load_json(UPCOMING_DIR / "btts_predictions.json", []))
-                 if b.get("match") == match_key), None)
     ext_raw = load_json(UPCOMING_DIR / "extended_markets.json", {})
     ext = (ext_raw.get("matches", {}) if isinstance(ext_raw, dict) else {}).get(match_key)
     odds_file = "odds_full.json" if league == "serie_a" else f"odds_full_{league}.json"
@@ -329,7 +381,8 @@ def assemble_market_inputs(match_key: str, *, pred: dict, load_json, league: str
     odds = ((odds_raw.get("matches", {}) if isinstance(odds_raw, dict) else {}).get(match_key)) or {}
     try:
         from scripts.betting.player_predictions import match_player_floors
-        players = match_player_floors(match_key, pred.get("home_team", ""), pred.get("away_team", ""), league)
+        players = match_player_floors(match_key, pred.get("home_team", ""), pred.get("away_team", ""), league,
+                                      date=pred.get("date"))
     except Exception as exc:  # noqa: BLE001 - the floor engine must never take the page down
         import logging
         logging.getLogger(__name__).warning("match-markets: player floors failed for %s: %s", match_key, exc)
@@ -344,6 +397,22 @@ def assemble_market_inputs(match_key: str, *, pred: dict, load_json, league: str
         except Exception as e:  # noqa: BLE001 - a simulator failure must not 404 the page
             import logging
             logging.getLogger(__name__).warning("goal_process rows unavailable for %s: %s", match_key, e)
-    halves_gate = (load_json(Path(DATA_DIR) / "models" / "player_floors" / "halves_backtest.json", {}) or {}).get("gate") or {}
-    return {"pred": pred, "goal_pred": goal, "ext": ext, "btts": btts, "players": players, "sim": sim_rows,
-            "halves_gate": halves_gate, "kickoff_utc": odds.get("commence_time"), "league": league}
+    counts = None
+    try:
+        from scripts.prediction.count_totals import served_rows as count_rows
+        day = pred.get("date") or (odds.get("commence_time") or "")[:10]
+        if day and pred.get("home_team") and pred.get("away_team"):
+            counts = count_rows(pred["home_team"], pred["away_team"], day[:10])
+    except Exception as e:  # noqa: BLE001 - a family of rows must not 404 the page
+        import logging
+        logging.getLogger(__name__).warning("count_totals rows unavailable for %s: %s", match_key, e)
+    floors_dir = Path(DATA_DIR) / "models" / "player_floors"
+    halves_gate = (load_json(floors_dir / "halves_backtest.json", {}) or {}).get("gate") or {}
+    floors_gate = (load_json(floors_dir / "backtest.json", {}) or {}).get("gate") or {}
+    # the 1X2 model's release record (retrain_no_odds_catboost.evaluate_gate)
+    one_x_two_gate = (load_json(Path(DATA_DIR) / "models" / "universal" / "catboost_no_odds_metadata.json", {})
+                      or {}).get("release_gate") or {}
+    return {"pred": pred, "goal_pred": goal, "ext": ext, "players": players, "sim": sim_rows,
+            "halves_gate": halves_gate, "floors_gate": floors_gate, "one_x_two_gate": one_x_two_gate,
+            "counts": counts,
+            "kickoff_utc": odds.get("commence_time"), "league": league}

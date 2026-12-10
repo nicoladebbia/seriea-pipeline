@@ -1,47 +1,38 @@
 #!/usr/bin/env python3
-"""FULL BETTING PIPELINE RUNNER - 32-Step Intelligence Pipeline
+"""FULL BETTING PIPELINE RUNNER
 
-Runs the complete betting AI pipeline with all models and intelligence systems.
+The scheduled run: odds, the books' prices side by side, predictions, the goal rows, the
+betting engine, settlement and the feedback steps.
 
-Pipeline Steps:
- 1. Fetch multi-market odds
- 2. Sync matches from Odds API
- 3. Refresh squad rosters (API-Football / Football-Data.org)
- 4. Save per-bookmaker data
- 5. Bookmaker analysis (sharp/soft divergence)
- 6. Track odds movement (enhanced with per-bookmaker snapshots)
- 7. Cross-market correlation analysis
- 8. Market intelligence aggregation
- 9. Fetch confirmed lineups (pre-kickoff)
-10. Fetch injury data
-11. Ensemble predictions (enhanced with confirmed lineups)
-11b. Formation predictions (SofaScore position-based)
-11c. Match stats predictions (shots, cards, possession, fouls)
-12. Generate current standings
-13. Generate H2H records
-14. Extended markets (double chance, team totals, exact score, etc.)
-15. Player props (goalscorer predictions)
-16. Sentiment analysis (Perplexity AI)
-17. Player analysis
-18. Intelligence adjustments (enhanced with market intel)
-19. Over/Under model
-20. Handicap model
-21. Cards model
-22. BTTS & Corners model
-23. Betting engine
-24. Advanced multi-market engine
-25. Parlay generator (correlation-adjusted multi-leg bets)
-26. AI reasoning for bets (GPT-4o-mini)
-27. Italian market standards
-28. Results, auto-settle & CLV tracking
-29. Feedback analysis & weight optimization
-30. Performance dashboard
+A step's number is its NAME in the log and the docs, not its position: deleted
+steps left gaps, and no run has all of them. The steps of the full run
+(`run_pipeline`), in the order they run. `tests/test_pipeline.py` fails when
+this list and the code disagree.
+
+ 1    Fetch multi-market odds
+ 2    Sync matches from the Odds API
+ 2.5  Refresh historical odds (CSV -> matches.parquet)
+ 4    Save per-bookmaker data
+ 5    Bookmaker analysis (sharp / soft divergence)
+ 6    Track odds movement
+ 9    Fetch confirmed lineups
+10    Fetch injury data
+11    Ensemble predictions
+12    Current standings
+13    Head-to-head records
+14    Extended markets
+19    The goal rows (the O/U models' numbers)
+24    The betting engine: bet candidates (morning / evening); the commit is the T-30 run's
+28    Results and auto-settle (a bet's closing price is the pre-kickoff cycle's)
+29    Feedback analysis (the grader's report)
+
+The T-30 run (`run_pre_kickoff`) has five steps of its own, numbered 1 to 5.
 
 Usage:
     python scripts/run_full_pipeline.py                 # Full run
     python scripts/run_full_pipeline.py --quick         # Skip API calls (use cache)
     python scripts/run_full_pipeline.py --bankroll 2000 # Custom bankroll
-    python scripts/run_full_pipeline.py --snapshot-only # Only fetch + snapshot (Steps 1-6, ~6 credits)
+    python scripts/run_full_pipeline.py --snapshot-only # Only fetch + snapshot (Steps 1-6, one odds fetch)
     python scripts/run_full_pipeline.py --pre-kickoff   # Pre-kickoff mode (~25s, confirmed lineups)
     python scripts/run_full_pipeline.py --live-monitor  # Live monitor loop (every 15 min)
     python scripts/run_full_pipeline.py --live-once     # Single live poll (2 API calls)
@@ -79,20 +70,6 @@ from scripts.utils.logging_config import (
 log = PipelineLogger("pipeline")
 
 
-def _get_json_encoder():
-    """Get numpy-safe JSON encoder."""
-    import numpy as np
-
-    class _Encoder(json.JSONEncoder):
-        def default(self, obj):
-            if isinstance(obj, (np.bool_, np.generic)):
-                return obj.item()
-            if isinstance(obj, np.ndarray):
-                return obj.tolist()
-            return super().default(obj)
-    return _Encoder
-
-
 def _validate_data_gate(name: str, data, min_threshold: int, required: bool = True) -> bool:
     """Check data completeness after a pipeline step.
 
@@ -121,166 +98,6 @@ def _validate_data_gate(name: str, data, min_threshold: int, required: bool = Tr
     return True
 
 
-def _update_placed_bets_log(settlement: dict):
-    """Update the persistent bet log with settlement results."""
-    log_path = DATA_DIR / "betting" / "placed_bets_log.json"
-    if not log_path.exists():
-        return
-
-    try:
-        with open(log_path) as f:
-            bet_log = json.load(f)
-    except json.JSONDecodeError as e:
-        log.warning("Corrupt bet log JSON at %s: %s", log_path, e)
-        return
-    except OSError as e:
-        log.warning("Cannot read bet log at %s: %s", log_path, e)
-        return
-
-    # Load history to cross-reference settled bets
-    history_path = DATA_DIR / "betting" / "history.json"
-    settled_keys = set()
-    if history_path.exists():
-        try:
-            with open(history_path) as f:
-                history = json.load(f)
-            hist_list = (history if isinstance(history, list)
-                         else history.get("settled_bets", history.get("bets", [])))
-            for h in hist_list:
-                key = (h.get("match", ""), h.get("market", ""), h.get("selection", ""))
-                settled_keys.add((key, h.get("status", "")))
-        except Exception as e:
-            log.warning(f"Failed to load bet history for settlement: {e}")
-
-    updated = 0
-    for bet in bet_log:
-        if bet.get("status") != "pending":
-            continue
-        key = (bet.get("match", ""), bet.get("market", ""), bet.get("selection", ""))
-        for skey, status in settled_keys:
-            if skey == key and status in ("won", "lost"):
-                bet["status"] = status
-                bet["settled_at"] = now_utc().isoformat()
-                updated += 1
-                break
-
-    if updated > 0:
-        atomic_write_json(log_path, bet_log, indent=2)
-
-
-def _archive_bets(bets: list, generated_at: str):
-    """Archive recommended bets to a persistent log.
-
-    The unified_report.json gets overwritten each pipeline run, so bets
-    must be saved to a durable log for settlement tracking.
-    Appends only new bets (deduped by match+market+selection).
-    """
-    archive_path = DATA_DIR / "betting" / "placed_bets_log.json"
-    archive_path.parent.mkdir(parents=True, exist_ok=True)
-
-    existing = []
-    if archive_path.exists():
-        try:
-            with open(archive_path) as f:
-                existing = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            existing = []
-
-    # Index existing bets by key for fast lookup
-    existing_by_key = {}
-    for i, b in enumerate(existing):
-        key = (b.get("match", ""), b.get("market", ""), b.get("selection", ""), b.get("date", ""))
-        existing_by_key[key] = i
-
-    new_count = 0
-    updated_count = 0
-    for bet in bets:
-        key = (bet.get("match", ""), bet.get("market", ""), bet.get("selection", ""), bet.get("date", ""))
-        if key not in existing_by_key:
-            bet_record = {**bet, "recorded_at": generated_at, "status": "pending"}
-            existing.append(bet_record)
-            existing_by_key[key] = len(existing) - 1
-            new_count += 1
-        else:
-            # Update odds/stake if changed (only for pending bets)
-            idx = existing_by_key[key]
-            old = existing[idx]
-            if old.get("status") == "pending":
-                old_odds = old.get("odds", old.get("fair_odds", 0))
-                new_odds = bet.get("odds", bet.get("fair_odds", 0))
-                if old_odds != new_odds:
-                    old["odds"] = new_odds
-                    old["stake"] = bet.get("stake", old.get("stake"))
-                    old["updated_at"] = generated_at
-                    updated_count += 1
-
-    changed = new_count + updated_count
-    if changed > 0:
-        atomic_write_json(archive_path, existing, indent=2)
-        parts = []
-        if new_count:
-            parts.append(f"{new_count} new")
-        if updated_count:
-            parts.append(f"{updated_count} updated")
-        print(f"  Archived {' + '.join(parts)} bets to persistent log ({len(existing)} total)")
-
-    # Also write to unified journal + mark stale bets from previous runs
-    try:
-        from scripts.betting import ledger as _ledger
-        from scripts.betting.bet_journal import _generate_bet_id, _load_journal
-        from scripts.betting.bet_journal import add_bet as journal_add_bet
-
-        # Compute logical-key -> new_bet_id for the supersede backlink
-        current_bet_ids: set = set()
-        logical_key_to_new_id: dict = {}
-        for bet in bets:
-            bid = _generate_bet_id(bet.get("date", ""), bet.get("match", ""),
-                                   bet.get("market", ""), bet.get("selection", ""))
-            current_bet_ids.add(bid)
-            logical_key = (bet.get("date", ""), bet.get("match", ""),
-                           bet.get("market", ""), bet.get("selection", ""))
-            logical_key_to_new_id[logical_key] = bid
-
-        # Read-only snapshot to build the supersede list; the actual mutation
-        # is delegated to ledger.supersede_many which owns the lock + rebuild.
-        journal_snapshot = _load_journal()
-        current_bet_dates = {bet.get("date", "") for bet in bets if bet.get("date")}
-        replacements: list = []
-        for bid, b in journal_snapshot.get("bets", {}).items():
-            if (isinstance(b, dict) and b.get("status") == "pending"
-                    and bid not in current_bet_ids
-                    and b.get("date", "") in current_bet_dates):
-                lk = (b.get("date", ""), b.get("match", ""),
-                      b.get("market", ""), b.get("selection", ""))
-                replacements.append((bid, logical_key_to_new_id.get(lk)))
-
-        stale_count = _ledger.supersede_many(
-            replacements, reason="replaced_by_newer_pipeline_output"
-        )
-
-        journal_count = 0
-        for bet in bets:
-            journal_add_bet({
-                "match": bet.get("match", ""),
-                "date": bet.get("date", ""),
-                "market": bet.get("market", ""),
-                "selection": bet.get("selection", ""),
-                "model_prob": bet.get("model_prob", bet.get("our_probability")),
-                "edge_pct": bet.get("edge_pct", bet.get("value_pct")),
-                "odds": bet.get("best_odds", bet.get("odds")),
-                "stake": bet.get("stake_amount", bet.get("stake")),
-                "confidence": bet.get("confidence_tier", bet.get("confidence")),
-                "factors": bet.get("factors"),
-                "placed_at": generated_at,
-                "pipeline_status": "current",
-            })
-            journal_count += 1
-        if journal_count:
-            print(f"  Journal: recorded {journal_count} bets ({stale_count} old marked stale)")
-    except Exception as e:
-        pass  # Don't break pipeline if journal fails
-
-
 def banner(text: str):
     """Print a banner."""
     width = 70
@@ -293,8 +110,14 @@ import time as _time
 
 _step_times = {}
 
-def step(num: int, total: int, name: str):
-    """Print step indicator with timing of previous step."""
+def step(num: float, name: str):
+    """Print a step's header and log how long the previous one took.
+
+    ``num`` is the step's NAME, not its position: the docs and the log
+    history say "Step 24" for the betting engine, and steps deleted since
+    (3, 7, 8, 15 to 18, 20, 21, 27, 30) left gaps. The header used to read
+    "[19/31]", a count of steps that no run had.
+    """
     # Log duration of previous step
     if _step_times:
         prev_name, prev_start = _step_times.get("_last", ("", 0))
@@ -305,35 +128,332 @@ def step(num: int, total: int, name: str):
             elif elapsed > 5:
                 log.info(f"Step '{prev_name}' took {elapsed:.1f}s")
     _step_times["_last"] = (name, _time.time())
-    print(f"\n[{num}/{total}] {name}...")
-    log.info(f"Starting step {num}/{total}: {name}")
+    print(f"\n[step {num}] {name}...")
+    log.info(f"Starting step {num}: {name}")
 
 
 def _refresh_upcoming_feature_rows(summary: Dict, leagues: list = None,
                                    max_age_hours: float = 24.0) -> None:
-    """Run the real feature pipeline over the upcoming fixtures so the ML
-    classifiers serve pipeline-built rows instead of the engine's team-cache
-    approximation (P1, 2026-08-31 — 8/126 features reproduced exactly).
+    """Run the real feature pipeline over the upcoming fixtures: the rows the
+    engine scores them on. It builds none of its own, so a fixture with no
+    row here has no prediction (2026-12-06; the approximation from each
+    club's last match that used to stand in reproduced 8/126 inputs exactly).
 
-    Rebuilds when the historical features were just rebuilt or the upcoming
-    file is older than `max_age_hours`. Takes ~10 min per league, so it must
-    never sit on the T-30 pre-kickoff path: that run only reads the file.
+    Rebuilds when the frame is newer than the rows, whoever rebuilt it, or the
+    rows are older than `max_age_hours` (features.build.upcoming_rows_stale).
+    About a minute per league, and never on the T-30 pre-kickoff path: that
+    run only reads the file.
     """
     try:
-        from features.build import build_upcoming_feature_rows, upcoming_features_path
+        from features.build import refresh_upcoming_feature_rows
         leagues = list(leagues or ["serie_a"])
-        stale = bool(summary.get("features_rebuilt")) or any(
-            _is_data_stale(upcoming_features_path(lg), max_age_hours) for lg in leagues
-        )
-        if not stale:
+        written = refresh_upcoming_feature_rows(leagues=leagues, max_age_hours=max_age_hours)
+        if not written:
             return
-        print(f"  Building pipeline feature rows for upcoming fixtures ({', '.join(leagues)})...")
-        written = build_upcoming_feature_rows(leagues=leagues)
-        print(f"  Upcoming feature rows: {written or 'none written'}")
+        print(f"  Pipeline feature rows for upcoming fixtures rebuilt: {written}")
         summary["upcoming_features_built"] = written
     except Exception as e:
         print(f"  Upcoming feature rows warning: {e}")
         log.warning(f"Upcoming feature rows: {e}")
+
+
+def served_model_files() -> list:
+    """What a prediction is computed with, beside the fixture rows: the served
+    models and the metadata their serving corrections are read from (the 1X2
+    class bias, the xG goal shift). Each trainer replaces its files only when
+    its gate passes, so a newer file here is a release."""
+    universal = DATA_DIR / "models" / "universal"
+    return [
+        universal / "catboost_no_odds.cbm",
+        universal / "catboost_no_odds_metadata.json",
+        universal / "xg_home.cbm",
+        universal / "xg_away.cbm",
+        universal / "xg_metadata.json",
+        universal / "over_under" / "ou_1_5_catboost_latest.cbm",
+        universal / "over_under" / "ou_2_5_catboost_latest.cbm",
+    ]
+
+
+def _prediction_sources(league: str = "serie_a") -> list:
+    from features.build import upcoming_features_path
+
+    return [upcoming_features_path(league), *served_model_files()]
+
+
+def _predictions_behind(league: str = "serie_a") -> str | None:
+    """Why the predictions on file must be made again, or None while they stand.
+
+    They are made from the served fixture rows and the served models, so they
+    are behind the moment either is rewritten: the rows were built again (a
+    result, or a source refresh), or a trainer released a model. Until
+    2026-12-06 only the rows counted, and the matchweek retrain ran the engine
+    itself after a release: on the rows of before the frame it had just
+    rebuilt, with a log line that read a key the engine does not return
+    ("0 matches predicted with new model" over thirteen), and counting an
+    engine that wrote nothing as a refresh.
+    """
+    try:
+        from features.build import upcoming_features_path
+
+        rows, predictions = upcoming_features_path(league), DATA_DIR / "upcoming" / "predictions.json"
+        if not (rows.exists() and predictions.exists()):
+            return None
+        made = predictions.stat().st_mtime
+        if rows.stat().st_mtime > made:
+            return "the fixture rows have been rebuilt since"
+        released = [p.name for p in served_model_files() if p.exists() and p.stat().st_mtime > made]
+        if released:
+            return f"a model has been released since ({', '.join(released)})"
+    except OSError:
+        return None
+    return None
+
+
+def _goal_predictions_follow(context: str) -> int:
+    """goal_predictions.json (the file the O/U gate prices) made again from the
+    predictions just written. The engine writes predictions.json only."""
+    try:
+        from scripts.models.over_under_model import refresh_from_predictions
+        return refresh_from_predictions()
+    except Exception as e:  # noqa: BLE001 - reported; the 1X2 file is already written
+        log.warning("%s: goal predictions not refreshed: %s", context, e)
+        return 0
+
+
+def _predict_again(summary: Dict, context: str) -> list:
+    """Run the engine over the fixtures on file and hand back what it wrote.
+
+    A run is a refresh (``predictions_updated``, and the goals file made again
+    from it: the O/U gate prices that one) only when it wrote predictions. The
+    engine writes no file when it has nothing to serve (no model loaded, no
+    fixture with a row): the predictions on disk are then the run before's,
+    and counting the run as a refresh re-stamped their goals file as new. That
+    is an error of the run (``summary["errors"]``), except in a break of the
+    calendar, where no prediction is owed (the engine's ``idle``).
+    """
+    from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
+
+    result = run_ensemble_predictions() or {}
+    predictions = list(result.get("predictions") or [])
+    if predictions:
+        summary["predictions_updated"] = True
+        _goal_predictions_follow(context)
+    elif _an_empty_run_is_wrong(result, context):
+        summary.setdefault("errors", []).append("Predictions: the run wrote none")
+    return predictions
+
+
+def _an_empty_run_is_wrong(result: Dict, context: str) -> bool:
+    """Say what an engine run that handed back no prediction means.
+
+    In a break of the calendar (the engine's ``idle``: no fixture inside the
+    serving horizon) nothing is owed and nothing is wrong: an info line, False.
+    Anything else is an error: no model that can serve a 1X2 is loaded, or no
+    fixture the engine could score, and the files on disk are the run before's.
+    """
+    if result.get("idle"):
+        log.info("%s: %s, nothing to predict", context, result["idle"])
+        return False
+    log.error("%s: the prediction run wrote nothing (no model that can serve a 1X2 is loaded, or no "
+              "fixture it could score); the predictions and the goals file on disk are from before it", context)
+    return True
+
+
+# A rebuild that left its file behind (it raised, or wrote nothing) is tried
+# again after this long, not at every tick of the five-minute job that asks.
+FOLLOW_RETRY_MIN = 30
+
+
+def _follow_state_path() -> Path:
+    return DATA_DIR / "pipeline" / "served_follow_state.json"
+
+
+def _follow_left_behind(step: str, basis: float | str) -> bool:
+    """Was ``step`` tried on this very input (``basis``: the newest mtime of
+    what it reads) less than FOLLOW_RETRY_MIN ago, and its file left behind?"""
+    try:
+        entry = json.loads(_follow_state_path().read_text()).get(step) or {}
+        tried = datetime.fromisoformat(entry["tried_at"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return entry.get("basis") == basis and (now_utc() - tried) < timedelta(minutes=FOLLOW_RETRY_MIN)
+
+
+def _follow_mark(step: str, basis: float | str | None, why: str = "") -> None:
+    """Record a try that left its file behind, or (basis None) forget one."""
+    path = _follow_state_path()
+    try:
+        state = json.loads(path.read_text())
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, ValueError):
+        state = {}
+    if basis is None:
+        if step not in state:
+            return
+        state.pop(step)
+    else:
+        state[step] = {"basis": basis, "tried_at": now_utc().isoformat(), "why": why}
+    atomic_write_json(path, state, indent=2)
+
+
+def _newest(paths: list) -> float:
+    return max((p.stat().st_mtime for p in paths if p.exists()), default=0.0)
+
+
+def predictions_follow_the_frame(leagues: list = None) -> Dict:
+    """Bring what a rebuilt frame or a released model leaves behind up to it:
+    the served fixture rows, then the predictions made from them and from the
+    served models (1X2 and goals).
+
+    Keyed on the files, never on the caller: the rows are built again when the
+    frame (or a cup list) is newer than they are, the predictions when the rows
+    or a served model are newer than they are, whoever rebuilt or released
+    either. The settlement job calls this after every ingest (it is the first
+    to see a final whistle and rebuilds the frame) and the matchweek retrain
+    after a release; a call with nothing behind costs a few stat() calls.
+    Never on the T-30 path.
+
+    A step that leaves its file behind is named in ``error`` and waits
+    FOLLOW_RETRY_MIN before it is tried on the same input again (``waiting``):
+    the job runs every five minutes, and a rows build is a minute of work and a
+    weather forecast per fixture.
+
+    Before any of it, the frame itself follows its CODE
+    (``_frame_follows_its_code``; ``frame_rebuilt`` / ``frame_error`` /
+    ``frame_waiting`` in the result): the feature modules are a source of the
+    frame like any table.
+    """
+    from features.build import upcoming_rows_sources, upcoming_rows_stale
+    from scripts.utils.match_timing import fixtures_due
+
+    out: Dict = {"upcoming_features_built": {}, "predictions": 0, "goal_predictions": 0}
+    _frame_follows_its_code(out)
+    why = upcoming_rows_stale()
+    behind_now = _predictions_behind()
+    # A try that left its file behind is kept (served_follow_state.json) for
+    # the retry clock and for health_check.check_served_follow. It is of a
+    # step that is behind NOW: somebody else may have built the file since.
+    if not why:
+        _follow_mark("rows", None)
+    if not behind_now:
+        _follow_mark("predictions", None)
+    if not why and not behind_now:
+        return out
+    if fixtures_due() == 0:
+        # A break in the calendar longer than the horizon (20 December to 2
+        # January, the March internationals, the summer): there is no fixture
+        # to build a row or a prediction for, and nothing is behind. A
+        # calendar that cannot be read (None) is not a break: carry on, and
+        # let the build say what it could not do.
+        out["idle"] = "no fixture inside the serving horizon"
+        _follow_mark("rows", None)
+        _follow_mark("predictions", None)
+        return out
+    if why:
+        basis = _newest(upcoming_rows_sources())
+        if _follow_left_behind("rows", basis):
+            out["waiting"] = f"fixture rows ({why}): the last rebuild left them behind, tried again in {FOLLOW_RETRY_MIN} min at most"
+        else:
+            _refresh_upcoming_feature_rows(out, leagues)
+            still = upcoming_rows_stale()
+            _follow_mark("rows", basis if still else None, still or "")
+            if still:
+                out["error"] = f"fixture rows still behind after a rebuild: {still}"
+                log.warning("Served rows not brought up to the frame: %s", still)
+    behind = _predictions_behind()
+    if not behind:
+        return out
+    sources_at = _newest(_prediction_sources())
+    if _follow_left_behind("predictions", sources_at):
+        out.setdefault("waiting", f"predictions ({behind}): the last run wrote none, tried again in {FOLLOW_RETRY_MIN} min at most")
+        return out
+    failure = ""
+    try:
+        from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
+        out["predictions"] = len(run_ensemble_predictions().get("predictions", []))
+    except Exception as e:  # noqa: BLE001 - reported; tried again after FOLLOW_RETRY_MIN
+        failure = f"{type(e).__name__}: {e}"
+    if _predictions_behind():
+        # raised, or returned without writing: the goals file is made FROM
+        # predictions.json, and refreshing it now would re-stamp the old one.
+        failure = failure or "the prediction run wrote no predictions.json"
+        _follow_mark("predictions", sources_at, failure)
+        log.warning("predictions not refreshed (%s): %s", behind, failure)
+        out["error"] = failure
+        return out
+    _follow_mark("predictions", None)
+    out["goal_predictions"] = _goal_predictions_follow(behind)
+    log.info("Predictions follow their sources (%s): %d fixture rows, %d predictions, %d goal predictions",
+             behind, sum(out["upcoming_features_built"].values()), out["predictions"], out["goal_predictions"])
+    return out
+
+
+def _frame_follows_its_code(out: Dict) -> None:
+    """Build the training frame again when the feature code has changed since
+    it was built, so that what waits for a frame of today's code is not left
+    waiting: the served replay, the served-vs-trained check, and the fixture
+    rows, which are built by the code on disk and would stand beside a frame of
+    the code before it.
+
+    Until 2026-12-06 only the incremental run did this, and no scheduled job
+    is an incremental run: after a change under features/ the frame was built
+    again by the next result ingested or the next matchweek retrain, which in
+    the winter break is two weeks away, and both checks said OK the whole time.
+    This runs with the settlement job, every five minutes, whatever the
+    calendar holds. A build that leaves the frame behind waits FOLLOW_RETRY_MIN
+    before it is tried on the same code again.
+    """
+    frames = [DATA_DIR / "features" / name for name in ("features_serie_a.parquet", "features.parquet")]
+
+    def behind() -> str:
+        return next((w for w in (_frame_behind_its_code(f) for f in frames if f.exists()) if w), "")
+
+    why = behind()
+    if not why:
+        _follow_mark("frame", None)   # built since, by this job or another
+        return
+    from features.build import build_features, feature_code_on_disk
+
+    code = feature_code_on_disk()
+    if _follow_left_behind("frame", code):
+        out["frame_waiting"] = (f"the training frame ({why}): the last rebuild left it behind, "
+                                f"tried again in {FOLLOW_RETRY_MIN} min at most")
+        return
+    failure = ""
+    try:
+        build_features()
+    except Exception as e:  # noqa: BLE001 - reported; tried again after FOLLOW_RETRY_MIN
+        failure = f"{type(e).__name__}: {e}"
+    still = behind()
+    _follow_mark("frame", code if still else None, failure or still)
+    if still:
+        out["frame_error"] = f"the training frame is still {still} after a rebuild" + (f" ({failure})" if failure else "")
+        log.warning("Training frame not brought up to its feature code: %s", out["frame_error"])
+        return
+    out["frame_rebuilt"] = why
+    log.info("Training frame built again for its code (it was %s)", why)
+
+
+def _frame_behind_its_code(frame: Path) -> str:
+    """Why the training frame must be built again for its CODE, or "".
+
+    The feature modules are a source of the frame like any table. A frame of
+    earlier code is what the served replay and the served-vs-trained check
+    refuse to compare (fixture rows of today's code differ from it wherever
+    the code changed), so both wait for this rebuild. Never in a process that
+    itself loaded the code before the change: it would build the old frame."""
+    try:
+        from features.build import feature_code_on_disk, frame_built_by, runs_the_code_on_disk
+
+        if not runs_the_code_on_disk():
+            return ""
+        built_by = frame_built_by(frame)
+        if built_by != feature_code_on_disk():
+            return f"built by {'earlier feature code' if built_by else 'code nobody signed'}"
+    except Exception as e:  # noqa: BLE001 - the clock rule still rebuilds it within a day
+        log.warning("Could not read which code built the frame: %s", e)
+    return ""
 
 
 def _is_data_stale(filepath: Path, max_age_hours: float) -> bool:
@@ -358,12 +478,41 @@ def _is_data_stale(filepath: Path, max_age_hours: float) -> bool:
         return True
 
 
-def _run_market_analysis(odds: dict, summary: dict):
-    """Run bookmaker analysis, odds tracking, cross-market, and market intelligence.
+def _take_price_movement(odds: dict | None) -> dict:
+    """Keep a dated copy of the 1X2 prices in hand and take each price's
+    movement again (odds_movement.json). Returns the movement per match.
 
-    These are all LOCAL computations on already-fetched odds data — zero API credits.
-    They produce the bookmaker_analysis.json, odds_movement.json, cross_market_signals.json,
-    and market_intelligence.json files that the dashboard reads.
+    The one place the runs do it: the incremental chain, the parallel full run
+    and the sequential one each carried a copy, and each left the movement
+    file alone when it held no price. With no 1X2 price in hand the tracker
+    reads the odds file itself, and writes an empty file when that holds none
+    either: the movement on disk is always that of the prices on disk. No copy
+    of the prices is kept by a run that holds none.
+    """
+    from scripts.data.odds_tracker import analyze_movements, save_snapshot
+
+    simple_odds = {}
+    for mk, md in (odds or {}).items():
+        h2h = md.get("h2h")
+        if h2h:
+            simple_odds[mk] = {"home": h2h["home"], "draw": h2h["draw"], "away": h2h["away"]}
+    if simple_odds:
+        save_snapshot(simple_odds)
+    return analyze_movements(simple_odds or None)
+
+
+def _run_market_analysis(odds: dict, summary: dict):
+    """The books' prices side by side, and how each price moved between captures.
+
+    LOCAL arithmetic on the odds already fetched (no API credit):
+    bookmaker_analysis.json and odds_movement.json, which the pages read.
+
+    Two more steps stood here until 2026-12-07: "cross-market signals" (typed
+    thresholds over the day's raw prices: "offensive dominance" fired on half
+    of all priced matches, "defensive signal" on 40%) and a 0-1 "market
+    intelligence" score averaged from them. Measured on every priced match
+    since 2019-20 (2,788): Over landed 58.8% where the price said 57.8%
+    (z +0.7), Under 55.2% against 55.2%. They said what the price says.
     """
     # Bookmaker analysis (sharp vs soft consensus)
     print(f"    Bookmaker analysis...")
@@ -383,48 +532,12 @@ def _run_market_analysis(odds: dict, summary: dict):
     # Odds movement tracking
     print(f"    Odds movement...")
     try:
-        from scripts.data.odds_tracker import analyze_movements, save_snapshot
-        if odds:
-            simple_odds = {}
-            for mk, md in odds.items():
-                h2h = md.get("h2h")
-                if h2h:
-                    simple_odds[mk] = {"home": h2h["home"], "draw": h2h["draw"], "away": h2h["away"]}
-            if simple_odds:
-                save_snapshot(simple_odds)
-                movements = analyze_movements(simple_odds)
-                n_steam = sum(1 for m in movements.values() if m.get("is_steam_move"))
-                print(f"      {len(movements)} matches tracked{f', {n_steam} STEAM' if n_steam else ''}")
-                summary["odds_movement_updated"] = True
+        movements = _take_price_movement(odds)
+        print(f"      {len(movements)} matches tracked")
+        summary["odds_movement_updated"] = True
     except Exception as e:
         print(f"      Odds movement warning: {e}")
-        log.debug(f"Incremental odds movement: {e}")
-
-    # Cross-market analysis
-    print(f"    Cross-market signals...")
-    try:
-        from features.cross_market_analysis import run_cross_market_analysis
-        cm = run_cross_market_analysis()
-        if cm:
-            anomalies = sum(1 for r in cm.values() if r.get("has_anomaly"))
-            print(f"      {len(cm)} matches{f', {anomalies} anomalies' if anomalies else ''}")
-            summary["cross_market_updated"] = True
-    except Exception as e:
-        print(f"      Cross-market warning: {e}")
-        log.debug(f"Incremental cross-market: {e}")
-
-    # Market intelligence aggregation
-    print(f"    Market intelligence...")
-    try:
-        from features.market_intelligence import run_market_intelligence
-        mi = run_market_intelligence()
-        if mi:
-            actionable = sum(1 for r in mi.values() if r.get("composite_score", 0) > 0.3)
-            print(f"      {len(mi)} matches{f', {actionable} actionable' if actionable else ''}")
-            summary["market_intelligence_updated"] = True
-    except Exception as e:
-        print(f"      Market intelligence warning: {e}")
-        log.debug(f"Incremental market intelligence: {e}")
+        log.warning(f"Odds movement not taken: {e}")
 
     # Re-merge EPL data into shared files (Serie A steps above overwrite them)
     print(f"    EPL market data merge...")
@@ -435,23 +548,13 @@ def _run_market_analysis(odds: dict, summary: dict):
             _merge_matches,
             _save_json,
             generate_epl_bookmaker_analysis,
-            generate_epl_cross_market_signals,
-            generate_epl_market_intelligence,
             get_epl_predictions,
         )
         if get_epl_predictions():
             bk = generate_epl_bookmaker_analysis()
-            cm = generate_epl_cross_market_signals()
-            mi_epl = generate_epl_market_intelligence(bk, cm)
-            for fname, data, ts_key in [
-                ("bookmaker_analysis.json", bk, "analyzed_at"),
-                ("cross_market_signals.json", cm, "analyzed_at"),
-                ("market_intelligence.json", mi_epl, "analyzed_at"),
-            ]:
-                existing = _load_json(UPCOMING_DIR / fname)
-                merged = _merge_matches(existing, data, ts_key)
-                _save_json(UPCOMING_DIR / fname, merged)
-            print(f"      {len(mi_epl)} EPL matches merged")
+            existing = _load_json(UPCOMING_DIR / "bookmaker_analysis.json")
+            _save_json(UPCOMING_DIR / "bookmaker_analysis.json", _merge_matches(existing, bk, "analyzed_at"))
+            print(f"      {len(bk)} EPL matches merged")
         else:
             print(f"      No EPL predictions, skipping")
     except Exception as e:
@@ -459,62 +562,79 @@ def _run_market_analysis(odds: dict, summary: dict):
         log.debug(f"EPL market merge: {e}")
 
 
-def _run_supplementary_analysis(summary: dict):
-    """Run player analysis, lineup predictions, and sentiment — local computations."""
+def refresh_lineup_predictions(summary: dict, *, retake_gate: bool = False) -> None:
+    """Predicted line-ups, when the file is behind the record's squads, the
+    fixture list, the press or the day's injury list (``lineup_predictor.is_stale``).
+    Runs AFTER the prediction step: the fixture list it reads is that step's
+    output, and a round added in this run had no eleven until the next one.
 
-    # Player analysis
-    print(f"    Player analysis...")
+    Called by the two daily runs and, since 2026-12-07, at the end of every
+    match-clock cycle with a kickoff ahead (``scheduler._lineups_follow_their_sources``):
+    the press's page was read twice a day, so one rewritten at noon reached the
+    elevens at 20:00, after the afternoon's kickoffs. ``retake_gate`` (the daily
+    runs only: the walk-forward takes minutes) takes the predictor's gate again
+    when the press table has grown past what it measured
+    (``lineup_predictor.gate_behind_the_press``)."""
     try:
-        from scripts.analysis.player_analyzer import analyze_all_upcoming_matches as analyze_players
-        results = analyze_players()
-        if results:
-            print(f"      {len(results)} matches analyzed")
-            summary["player_analysis_updated"] = True
-    except Exception as e:
-        print(f"      Player analysis warning: {e}")
-        log.debug(f"Incremental player analysis: {e}")
+        # the press's probable line-ups first: a new capture is a source of the file below
+        from scripts.data import press_lineups
 
-    # Lineup predictions
-    print(f"    Lineup predictions...")
-    try:
-        from scripts.prediction.lineup_predictor import generate_lineup_predictions
-        lp = generate_lineup_predictions()
-        if lp:
-            print(f"      {lp.get('match_count', 0)} matches, {lp.get('team_count', 0)} teams")
-            summary["lineup_predictions_updated"] = True
+        press = press_lineups.refresh()
+        if press.get("fetch_error"):
+            summary.setdefault("errors", []).append(f"Press line-ups: {press['fetch_error']}")
+        elif press.get("fetched"):
+            print(f"    Press line-ups: new capture {press['fetched']}")
     except Exception as e:
-        print(f"      Lineup predictions warning: {e}")
-        log.debug(f"Incremental lineup predictions: {e}")
-
-    # Sentiment analysis — DISABLED 2026-05-06 unless RUN_SENTIMENT=1.
-    # See cost audit comment at Step 16 ($73/mo Groq compound-beta).
-    if os.environ.get("RUN_SENTIMENT") == "1":
-        print(f"    Sentiment...")
+        print(f"    Press line-ups warning: {e}")
+        log.warning("Press line-ups failed: %s: %s", type(e).__name__, e)
+    if retake_gate:
         try:
-            from scripts.prediction.sentiment_analyzer import analyze_all_upcoming_matches as analyze_sentiment
-            results = analyze_sentiment()
-            if results:
-                print(f"      {len(results)} matches")
-                summary["sentiment_updated"] = True
+            from scripts.prediction import lineup_predictor
+
+            behind = lineup_predictor.gate_behind_the_press()
+            if behind:
+                print(
+                    f"    Line-up gate: the press table holds {behind['on_file']} readings of played club-matches, "
+                    f"the gate measured {behind['measured_on']}: taken again"
+                )
+                lineup_predictor.validate()
+                summary["lineup_gate_retaken"] = True
         except Exception as e:
-            print(f"      Sentiment warning: {e}")
-            log.debug(f"Incremental sentiment: {e}")
-    else:
-        print(f"    Sentiment SKIPPED (RUN_SENTIMENT≠1)")
+            print(f"    Line-up gate warning: {e}")
+            summary.setdefault("errors", []).append(f"Line-up gate: {e}")
+            log.warning("Line-up gate could not be taken again: %s: %s", type(e).__name__, e)
+    try:
+        from scripts.prediction import lineup_predictor
+
+        if not lineup_predictor.is_stale():
+            print("    Lineup predictions are up to date with the record")
+            return
+        lp = lineup_predictor.generate_lineup_predictions()
+        if lp:
+            print(f"    Lineup predictions: {lp.get('match_count', 0)} matches, {lp.get('team_count', 0)} clubs")
+            summary["lineup_predictions_updated"] = True
+        else:
+            print("    Lineup predictions: no upcoming fixture on file")
+    except Exception as e:
+        print(f"    Lineup predictions warning: {e}")
+        summary.setdefault("errors", []).append(f"Lineup predictions: {e}")
+        log.warning("Lineup predictions failed: %s: %s", type(e).__name__, e)
 
 
 def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     """Run an incremental pipeline refresh.
 
     Refreshes everything needed for accurate predictions:
-    1. Fetch results from Odds API /scores — settle newly completed matches
+    1. Fetch results (ESPN, 0 credits) — settle newly completed matches
     2. If odds are stale (>4h), fetch fresh odds + run market analysis chain
+       (full Odds API profile only: on lean an on-demand refresh never buys
+       odds, it serves the ones on disk and says so in the summary)
     3. If market/supplementary data is stale (>6h), refresh that too
     4. Run predictions for new/unseen fixtures
     5. Archive predictions, update pipeline state
 
-    Market analysis (bookmaker, cross-market, intelligence) and supplementary
-    data (player analysis, lineups, sentiment) are LOCAL computations on
+    Market analysis (the books side by side, price movement) and supplementary
+    data (lineups) are LOCAL computations on
     already-fetched data — zero additional API credits.
 
     Returns a summary dict suitable for the web UI.
@@ -557,8 +677,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     try:
         from scripts.data.results_fetcher import fetch_scores, parse_scores, save_results, settle_bets
 
-        raw_scores = fetch_scores(days_from=3)
-        summary["credits_used"] += 2
+        raw_scores = fetch_scores(days_from=3)  # ESPN: no credits
 
         if raw_scores:
             all_results = parse_scores(raw_scores)
@@ -571,31 +690,17 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             if new_results:
                 save_results(all_results)
 
-                # Load existing predictions to check accuracy
-                preds_archive = {}
-                archive_path = DATA_DIR / "upcoming" / "predictions_archive.json"
-                if archive_path.exists():
-                    try:
-                        with open(archive_path) as f:
-                            preds_archive = json.load(f)
-                    except Exception:
-                        pass
-
+                # The results this run took in. Whether a prediction was right
+                # is the grader's to say (feedback_analyzer, on the match
+                # table): until 2026-12-07 each entry also carried a grade of
+                # its own, read from the first archived prediction that named
+                # the same two clubs, whatever its date, which no page read.
                 for match_key, result in new_results.items():
-                    result_entry = {
+                    summary["new_results"].append({
                         "match": match_key,
                         "score": f"{result['home_score']}-{result['away_score']}",
                         "result": result["result"],
-                    }
-                    # Check our prediction accuracy
-                    for archive_key, pred in preds_archive.items():
-                        if pred.get("match") == match_key:
-                            result_entry["our_prediction"] = pred.get("predicted_outcome", "")
-                            result_entry["correct"] = (
-                                pred.get("predicted_outcome", "").upper() == result["result"]
-                            )
-                            break
-                    summary["new_results"].append(result_entry)
+                    })
 
                 # Settle bets against new results
                 settlement = settle_bets(new_results)
@@ -648,13 +753,30 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
     odds = {}
     odds_were_refreshed = False
     print(f"\n[2/6] Checking odds freshness...")
-    if needs_odds_refresh(state, max_age_hours=4.0):
+    from scripts.data.odds_fetcher import get_usage_summary, is_lean
+
+    def _credits_billed() -> int:
+        # The tracker's running sum, not monthly_used: that figure changes source
+        # (own sum to the API's x-requests-used) on a month's first response, and
+        # a before/after difference across the switch is not a spend.
+        return int(get_usage_summary().get("credits_tracked") or 0)
+
+    odds_stale = needs_odds_refresh(state, max_age_hours=4.0)
+    if odds_stale and is_lean():
+        # An on-demand refresh never spends on the lean plan: the month's credits
+        # are reserved for the T-30 and closing captures (and one morning call).
+        summary["odds_note"] = ("Lean Odds API profile: a refresh does not buy odds. Prices on disk are "
+                                "served; fresh ones arrive with the morning run, the T-30 capture and "
+                                "the closing capture.")
+        print(f"  {summary['odds_note']}")
+    if odds_stale and not is_lean():
         print(f"  Odds are stale, fetching fresh...")
         try:
             from scripts.data.odds_fetcher import fetch_and_save_odds
 
+            used_before = _credits_billed()
             odds = fetch_and_save_odds(use_cache=False)
-            summary["credits_used"] += 2
+            summary["credits_used"] += _credits_billed() - used_before  # what the API billed
             odds_were_refreshed = True
             summary["odds_updated"] = True
             print(f"  Fetched odds for {len(odds)} matches")
@@ -664,7 +786,7 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             summary["errors"].append(f"Odds: {e}")
             log.warning(f"Incremental odds error: {e}")
     else:
-        print(f"  Odds are fresh, using cached data")
+        print(f"  Using the odds on disk")
         # Load cached odds
         odds_path = DATA_DIR / "upcoming" / "odds_full.json"
         if odds_path.exists():
@@ -684,8 +806,9 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             for league in extra_leagues:
                 display = LEAGUE_DISPLAY_NAMES.get(league, league)
                 try:
+                    used_before = _credits_billed()
                     league_odds = fetch_league_odds(league, use_cache=False)
-                    summary["credits_used"] += 2
+                    summary["credits_used"] += _credits_billed() - used_before
                     print(f"  {display}: fetched odds for {len(league_odds)} matches")
                 except Exception as e:
                     print(f"  {display}: odds fetch error: {e}")
@@ -694,55 +817,50 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             pass
 
     # ── Step 3: Market analysis chain (if odds refreshed or analysis stale) ──
-    market_intel_path = DATA_DIR / "upcoming" / "market_intelligence.json"
-    market_stale = _is_data_stale(market_intel_path, max_age_hours=6.0)
+    # One rule, the dashboard loop's: the odds file is newer than what is
+    # derived from it (odds_tracker.market_analysis_lag). A six-hour clock
+    # stood here: with the same odds on disk it took the same comparison
+    # again and kept one more copy of the same prices.
+    from scripts.data.odds_tracker import market_analysis_lag
 
-    if odds_were_refreshed or market_stale:
+    market_behind = market_analysis_lag() is not None
+
+    if odds_were_refreshed or market_behind:
         print(f"\n[3/6] Running market analysis chain (0 API credits)...")
         if odds_were_refreshed:
             print(f"  Triggered by: fresh odds fetched")
         else:
-            print(f"  Triggered by: market data >6h stale")
+            print(f"  Triggered by: the odds on disk are newer than their comparison")
         _run_market_analysis(odds, summary)
         summary["market_analysis_updated"] = True
     else:
         print(f"\n[3/6] Market analysis is fresh, skipping")
 
-    # ── Step 4: Supplementary analysis (if data stale) ──
-    player_path = DATA_DIR / "upcoming" / "player_analysis.json"
-    lineup_path = DATA_DIR / "upcoming" / "lineup_predictions.json"
-    supplementary_stale = (
-        _is_data_stale(player_path, max_age_hours=12.0) or
-        _is_data_stale(lineup_path, max_age_hours=12.0)
-    )
+    # ── Step 4: The day's injury list ──
+    # Taken once a day by whichever run comes first (Transfermarkt, one page per
+    # club, no key). Until 2026-12-05 this step tested the age of a file nothing
+    # writes (upcoming/injuries.json), so it ran every time, and then failed on
+    # `if injuries:` (a DataFrame has no truth value): a WARNING on every run.
+    try:
+        from scraper import injuries as injury_lists
 
-    if supplementary_stale or odds_were_refreshed:
-        print(f"\n[4/6] Refreshing supplementary analysis (0 API credits)...")
-        _run_supplementary_analysis(summary)
-    else:
-        print(f"\n[4/6] Supplementary analysis is fresh, skipping")
-
-    # ── Step 4b: Auto-refresh stale data sources ──
-    # Injuries: refresh if >48h stale (uses Football-Data API, 0 credits)
-    injuries_path = DATA_DIR / "upcoming" / "injuries.json"
-    if _is_data_stale(injuries_path, max_age_hours=48.0):
-        print(f"\n[4b/6] Auto-refreshing stale injuries (>48h old)...")
-        try:
-            from scraper.injuries import get_current_injuries
-            injuries = get_current_injuries(auto_scrape=True)
-            if injuries:
-                print(f"  Refreshed injuries for {len(injuries)} teams")
-                summary["injuries_refreshed"] = True
-        except Exception as e:
-            print(f"  Injury refresh warning: {e}")
-            log.warning(f"Incremental injury refresh: {e}")
+        todays = injury_lists.INJURIES_DIR / f"injuries_{injury_lists.date.today().isoformat()}.parquet"
+        had_today = todays.exists()
+        listed = injury_lists.get_current_injuries(auto_scrape=True)
+        if not had_today and todays.exists():
+            print(f"\n[4/6] Today's injury list taken: {len(listed)} players out")
+            summary["injuries_refreshed"] = True
+    except Exception as e:
+        print(f"  Injury refresh warning: {e}")
+        log.warning(f"Incremental injury refresh: {e}")
 
     # Features: rebuild daily (local computation, 0 credits) so rolling windows
     # stay fresh — was 72h, dropped to 24h after finding that 3-day stale rolling
     # windows were a measurable accuracy tax on upcoming-match predictions.
     features_path = DATA_DIR / "features" / "features.parquet"
-    if _is_data_stale(features_path, max_age_hours=24.0):
-        print(f"  Auto-rebuilding stale features (>24h old)...")
+    why_rebuild = "more than 24h old" if _is_data_stale(features_path, max_age_hours=24.0) else _frame_behind_its_code(features_path)
+    if why_rebuild:
+        print(f"  Auto-rebuilding the features ({why_rebuild})...")
         try:
             from features.build import build_features
             build_features()
@@ -752,8 +870,8 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             print(f"  Feature rebuild warning: {e}")
             log.warning(f"Incremental feature rebuild: {e}")
 
-    # Pipeline-built rows for the upcoming fixtures (read by the ensemble's
-    # FeatureBuilder; falls back to its team cache when absent/stale).
+    # Pipeline-built rows for the upcoming fixtures: the rows the engine scores
+    # them on (a fixture with no row has no prediction).
     _refresh_upcoming_feature_rows(summary, leagues)
 
     # ── Step 5: Predict new fixtures (or refresh stale predictions) ──
@@ -767,25 +885,21 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
             predictions_stale = _is_data_stale(
                 DATA_DIR / "upcoming" / "predictions.json", max_age_hours=3.0
             )
-            should_regenerate = bool(new_fixtures) or (odds_were_refreshed and predictions_stale)
+            # ... or the served rows have been rebuilt since (a result landed,
+            # here or in the settlement job): the predictions on file are from
+            # before it.
+            behind = _predictions_behind()
+            should_regenerate = bool(new_fixtures) or (odds_were_refreshed and predictions_stale) or bool(behind)
 
             if should_regenerate:
-                if not new_fixtures:
+                if behind:
+                    print(f"  Predictions are behind ({behind}): regenerating")
+                elif not new_fixtures:
                     print(f"  Odds refreshed & predictions >3h old — regenerating with fresh odds")
 
-                # Archive existing predictions first
-                try:
-                    from scripts.analysis.performance_dashboard import archive_predictions
-                    archive_predictions()
-                except Exception:
-                    pass
-
                 # Run ensemble predictions (runs for ALL matches but we track which are new)
-                from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
-                result = run_ensemble_predictions(use_ensemble=True)
-                predictions = result.get("predictions", [])
+                predictions = _predict_again(summary, "incremental refresh")
                 print(f"  Generated {len(predictions)} predictions")
-                summary["predictions_updated"] = True
 
                 # Track new predictions in summary
                 new_match_keys = set(new_fixtures.keys()) if new_fixtures else set()
@@ -800,14 +914,6 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
                             "draw_prob": pred.get("probabilities", {}).get("draw", 0),
                             "away_prob": pred.get("probabilities", {}).get("away", 0),
                         })
-
-                # Run betting engine on fresh predictions
-                try:
-                    from scripts.betting.betting_unified import BetSlip, record_bets
-                    from scripts.betting.betting_unified import load_predictions as load_betting_preds
-                    log.info("Betting recommendations generated via predict_unified pipeline step")
-                except ImportError:
-                    pass
 
                 # Mark all current fixtures as predicted
                 pred_keys = [p.get("match", "") for p in predictions]
@@ -842,17 +948,14 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
         except ImportError:
             pass
 
-    # ── Step 6: Update state and generate dashboard ──
-    print(f"\n[6/6] Updating state & dashboard...")
+    # ── Step 5c: Predicted line-ups for the fixtures now on file ──
+    print(f"\n[5c/6] Predicted line-ups...")
+    refresh_lineup_predictions(summary, retake_gate=True)
+
+    # ── Step 6: Update state ──
+    print(f"\n[6/6] Updating state...")
     state = update_timestamp(state, "last_run")
     save_state(state)
-
-    try:
-        from scripts.analysis.performance_dashboard import generate_dashboard
-        generate_dashboard()
-        print(f"  Dashboard regenerated")
-    except Exception as e:
-        print(f"  Dashboard warning: {e}")
 
     elapsed = _time.time() - start_time
     summary["status"] = "completed"
@@ -860,13 +963,12 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
 
     banner("INCREMENTAL REFRESH COMPLETE")
     print(f"\n  Elapsed: {elapsed:.1f}s")
-    print(f"  Credits used: ~{summary['credits_used']} (API) + local analysis")
+    print(f"  Credits used: {summary['credits_used']} (API, as billed) + local analysis")
     print(f"  New results: {len(summary['new_results'])}")
     print(f"  New predictions: {len(summary['new_predictions'])}")
     refreshed = []
     if summary["odds_updated"]: refreshed.append("odds")
     if summary["market_analysis_updated"]: refreshed.append("market")
-    if summary.get("player_analysis_updated"): refreshed.append("players")
     if summary.get("lineup_predictions_updated"): refreshed.append("lineups")
     if refreshed:
         print(f"  Refreshed: {', '.join(refreshed)}")
@@ -877,33 +979,6 @@ def run_incremental(bankroll: float = 1000.0, leagues: list = None) -> Dict:
         print(f"  Errors: {len(summary['errors'])}")
 
     return summary
-
-
-def _nag_vpn_for_betfair() -> None:
-    """Telegram nag when Betfair is unreachable at T-30 — at most once per day.
-
-    On the campus network Betfair only resolves with the VPN up; the exchange
-    snapshot is the CLV close, so a missed one is worth a push. The daily
-    marker file keeps a multi-match evening from repeating the nag.
-    """
-    try:
-        from datetime import date
-        marker = Path("data/pipeline/betfair_vpn_nag.txt")
-        today = date.today().isoformat()
-        if marker.exists() and marker.read_text().strip() == today:
-            return
-        from scripts.pipeline.notify import notify
-        notify(
-            "Hey — I really need you to turn the VPN ON on this computer. "
-            "Betfair is not reachable, so the exchange snapshot (CLV close) "
-            "is being skipped for tonight's matches.",
-            title="Turn the VPN on — Betfair unreachable",
-            level="warning", category="alert", priority="urgent",
-        )
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(today)
-    except Exception as e:  # noqa: BLE001 — a nag must never break pre-kickoff
-        log.debug("VPN nag failed: %s", e)
 
 
 _T30_MARKER = Path("data/pipeline/t30_ticket_state.json")
@@ -939,51 +1014,63 @@ def _t30_mark(matches, bets: dict | None = None) -> None:
 
 
 def _min_acceptable_odds(bet: dict) -> float | None:
-    """Odds at which this bet's edge falls to its market's selection bar —
-    below it, the bet the engine committed is no longer value and should not
-    be placed. Inverts the engine's own formula (edge = model_prob*odds - 1)
-    using the journaled model_prob and the market_rules bar (line-aware,
-    e.g. O/U 2.5 gates at 7.0 while the class base is 5.0). Uses the BASE
-    bar, not the confidence-adjusted one — slightly conservative for HIGH
-    bets, which is the safe direction for a manual fill.
+    """The lowest price worth filling this bet at by hand: where its expected
+    value at the journaled model probability (model_prob * odds - 1) falls to
+    the market's minimum edge (BettingConfig.band_of, line-aware: O/U 2.5 asks
+    7.0, 1.5 asks 5.0).
+
+    This is stricter than the engine, on purpose: the engine takes a price
+    with any positive expected value once the edge against the de-vigged
+    market is in band, and a price that has moved since the ticket was sent
+    is the one thing the reader of the ticket can see and the engine could not.
     """
-    import re as _re
     try:
         p = float(bet.get("model_prob") or 0)
         if p <= 0:
             return None
         from scripts.betting.betting_unified import BettingConfig
-        rules = BettingConfig.for_league(str(bet.get("league") or "serie_a")).market_rules
+        cfg = BettingConfig.for_league(str(bet.get("league") or "serie_a"))
         market = str(bet.get("market") or "")
         sel = str(bet.get("selection") or "").upper()
         mu = market.upper()
-        if mu.startswith(("O/U", "ALT", "OVER", "UNDER")):
-            cls = "O/U_Under" if "UNDER" in sel else "O/U_Over"
-        elif mu.startswith("1X2"):
+        if mu.startswith("1X2"):
             cls = "1X2_Draw" if "DRAW" in sel else ("1X2_Away" if "AWAY" in sel else "1X2")
         else:
-            cls = "O/U_Over"
-        mc = rules.get(cls, {})
-        eff = float(mc.get("min_edge_pct", 5.0))
-        m = _re.search(r"(\d+(?:\.\d+)?)", market)
-        if m:
-            line = float(m.group(1))
-            lm = mc.get("line_min_edge") or {}
-            if line in lm:
-                eff = float(lm[line])
+            cls = "O/U_Under" if "UNDER" in sel else "O/U_Over"
+        rule = cfg.market_rules.get(cls, {})
+        try:
+            line: float | None = float(market.split()[-1])
+        except (ValueError, IndexError):
+            line = None
+        eff, _, _ = cfg.band_of(cls, market, (rule.get("line_min_edge") or {}).get(line))
         return round((1.0 + eff / 100.0) / p, 2)
     except Exception as e:
         log.debug("min-odds floor unavailable: %s", e)
         return None
 
 
-def _send_t30_ticket(pre_ids: set, imminent: list, odds_map: dict, confirmed: dict) -> None:
+def _paper_lines(paper: list | None) -> dict[str, list[str]]:
+    """The engine's paper selections per match, one line each with the reason
+    the selection is not real money (for the no-action notice)."""
+    lines: dict[str, list[str]] = {}
+    for bet in paper or []:
+        match = getattr(bet, "match", "")
+        if not match:
+            continue
+        reason = getattr(bet, "paper_reason", "") or "on paper"
+        lines.setdefault(match, []).append(f"{getattr(bet, 'selection', '?')} @ {getattr(bet, 'best_odds', 0):.2f}: {reason}")
+    return lines
+
+
+def _send_t30_ticket(pre_ids: set, imminent: list, odds_map: dict, confirmed: dict, paper: list | None = None) -> None:
     """Step 5c: the ORDER TICKET — or the no-action notice — at commit time.
 
     A ticket fires when Step 5 journaled new bets (diff vs pre_ids), covering
     every match in the window in one message. The no-action notice fires once
     per match per day when an imminent match produced no bets — silence being
-    indistinguishable from a dead chain. Never raises into the pipeline.
+    indistinguishable from a dead chain. ``paper`` is the slip's paper
+    selections: the notice names them with their reason. Never raises into
+    the pipeline.
     """
     try:
         from scripts.betting.bet_journal import get_pending_bets
@@ -1014,7 +1101,7 @@ def _send_t30_ticket(pre_ids: set, imminent: list, odds_map: dict, confirmed: di
                  if m not in pending_matches and m not in state_matches]
         if quiet:
             from scripts.pipeline.notify import notify_no_action
-            notify_no_action(quiet)
+            notify_no_action(quiet, on_paper=_paper_lines(paper))
             print(f"  No-action notice sent for {len(quiet)} match(es)")
             _t30_mark(quiet)
     except Exception as e:
@@ -1112,14 +1199,14 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     """Run a focused pre-kickoff pipeline for imminent matches.
 
     Quick 5-step flow (~25 seconds):
-    1. Quick odds refresh (use cache if recent)
+    1. The commit prices (odds_fetcher.fetch_commit_odds: the multi-market
+       fetch on the full Odds API profile, the kickoff-slot capture on lean)
     2. Classify match windows, filter live
     3. Fetch confirmed lineups for imminent matches
     4. Regenerate ensemble predictions (with confirmed lineups)
     5. Regenerate betting recommendations
     """
     start_time = time.time()
-    total = 5
 
     banner("PRE-KICKOFF PIPELINE - 5 STEPS")
     print(f"\n  Start Time: {now_local().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -1127,14 +1214,19 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     print(f"  Bankroll: ${bankroll:.2f}")
 
     # Step 1: Quick odds refresh
-    step(1, total, "Quick Odds Refresh")
+    step(1, "Quick Odds Refresh")
     odds = {}
+    odds_problem = None
     try:
-        from scripts.data.odds_fetcher import fetch_and_save_odds
-        odds = fetch_and_save_odds(use_cache=True)
+        from scripts.data.odds_fetcher import fetch_commit_odds
+        odds, odds_problem = fetch_commit_odds()
         print(f"  Loaded odds for {len(odds)} matches")
+        if odds_problem:
+            print(f"  NO FRESH COMMIT PRICES: {odds_problem}")
     except Exception as e:
-        print(f"  Odds warning: {e}")
+        # A raise is not "no odds today": the commit prices are unknown.
+        odds_problem = f"the commit-price fetch raised {type(e).__name__}: {e}"
+        print(f"  NO FRESH COMMIT PRICES: {odds_problem}")
     # Per-event pick markets (first half, HT/FT, player props) for events inside
     # 6.5h; 45-min refresh gate inside, so repeated T-30 cycles cost nothing.
     try:
@@ -1145,7 +1237,7 @@ def run_pre_kickoff(bankroll: float = 1000.0):
         print(f"  Pick markets warning: {e}")
 
     # Step 2: Classify match windows
-    step(2, total, "Classifying Match Windows")
+    step(2, "Classifying Match Windows")
     imminent = []
     approaching = []
     try:
@@ -1163,6 +1255,14 @@ def run_pre_kickoff(bankroll: float = 1000.0):
             for m in imminent:
                 print(f"    >> {m}")
         if not imminent and not approaching:
+            if odds_problem:
+                # Nothing to classify AND the capture failed: the run was fired
+                # for a kickoff it could not price. That is not "nothing to update".
+                print(f"  ABORTED: no commit prices ({odds_problem})")
+                _notify_t30_failure("aborted at Step 1", f"no commit prices ({odds_problem})")
+                elapsed = time.time() - start_time
+                banner(f"PRE-KICKOFF ABORTED ({elapsed:.1f}s)")
+                return None
             print(f"  No matches approaching kickoff - nothing to update")
             elapsed = time.time() - start_time
             banner(f"PRE-KICKOFF COMPLETE ({elapsed:.1f}s)")
@@ -1171,7 +1271,7 @@ def run_pre_kickoff(bankroll: float = 1000.0):
         print(f"  Window classification warning: {e}")
 
     # Step 3: Fetch confirmed lineups
-    step(3, total, "Fetching Confirmed Lineups")
+    step(3, "Fetching Confirmed Lineups")
     confirmed = {}
     try:
         from scraper.lineup_fetcher import fetch_and_save_lineups
@@ -1186,12 +1286,12 @@ def run_pre_kickoff(bankroll: float = 1000.0):
         print(f"  Lineup fetch: {e}")
 
     # Step 4: Regenerate predictions
-    step(4, total, "Regenerating Ensemble Predictions")
+    step(4, "Regenerating Ensemble Predictions")
     predictions = []
     step4_error = None
     try:
         from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
-        result = run_ensemble_predictions(use_ensemble=True)
+        result = run_ensemble_predictions()
         predictions = result.get("predictions", [])
         confirmed_count = sum(1 for p in predictions if p.get("lineup_source") == "confirmed")
         print(f"  Generated {len(predictions)} predictions")
@@ -1205,6 +1305,12 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     # that cover every imminent Serie A match. A failed Step 4 used to fall
     # through here and bet on yesterday's predictions.json.
     reason = _verify_t30_inputs(start_time, imminent, approaching, odds)
+    if odds_problem and _t30_serie_a_keys(list(imminent) + list(approaching), odds):
+        # Commit-price contract. The slot capture is the ONLY fresh price the lean
+        # profile buys before a commit; when it did not land, what is on disk is
+        # the morning call at best (hours old, no O/U 1.5 line for this slot), and
+        # a bet journaled on it records a price nobody could take.
+        reason = f"no fresh commit prices ({odds_problem})" + (f"; {reason}" if reason else "")
     if step4_error:
         reason = f"Step 4 raised ({step4_error})" + (f"; {reason}" if reason else "")
     if reason:
@@ -1215,11 +1321,11 @@ def run_pre_kickoff(bankroll: float = 1000.0):
         return None
 
     # Step 5: Regenerate betting recommendations
-    step(5, total, "Regenerating Betting Recommendations")
+    step(5, "Regenerating Betting Recommendations")
     # Snapshot pending bet ids BEFORE the engine runs — the diff after Step 5
     # is exactly the set of bets THIS run committed, and drives the order
-    # ticket in Step 5c regardless of which path journaled them
-    # (save_report/save_bet_slip or _archive_bets).
+    # ticket in Step 5c. save_report journals them (betting_unified
+    # .journal_real_bets: only a match inside its own kickoff window).
     try:
         from scripts.betting.bet_journal import get_pending_bets as _gpb
         _pre_ids = {b.get("bet_id") for b in _gpb(include_superseded=False)}
@@ -1233,9 +1339,6 @@ def run_pre_kickoff(bankroll: float = 1000.0):
         save_report(report)
         print(f"  Generated {report['summary']['total_bets']} optimized bets")
         print(f"  Total stake: ${report['summary']['total_stake']:.2f}")
-
-        if report.get("bets"):
-            _archive_bets(report["bets"], report.get("generated_at", ""))
     except Exception as e:
         engine_failed = True
         print(f"  Betting engine FAILED: {e}")
@@ -1247,28 +1350,8 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     # and carried no book / floor price / payout. An engine failure sends the
     # failure card above instead: a "no action" notice would claim a choice.
     if not engine_failed:
-        _send_t30_ticket(_pre_ids, imminent, odds, confirmed)
-
-    # Step 5b: Betfair exchange snapshot at T-30 — the exchange close is the
-    # sharpest public line, so this is the CLV benchmark captured at the moment
-    # bets commit, plus the dashboard price-comparison refresh. Data layer
-    # only; degrades to a clean skip (no creds / expired token / network down)
-    # and must never block the pre-kickoff flow. On campus, Betfair is only
-    # reachable with the VPN up — 0 markets at T-30 (matches are imminent by
-    # definition here) means unreachable, so nag via Telegram, once per day.
-    try:
-        from scripts.betting.betfair_to_comparison import main as _betfair_bridge
-        from scripts.data.betfair_feed import fetch_match_odds
-        n_bf = fetch_match_odds()
-        if n_bf > 0:
-            _betfair_bridge()
-            print(f"  Betfair exchange snapshot refreshed ({n_bf} markets)")
-        else:
-            print(f"  Betfair snapshot skipped (unreachable or no session)")
-            _nag_vpn_for_betfair()
-    except Exception as e:
-        print(f"  Betfair snapshot skipped: {e}")
-        _nag_vpn_for_betfair()
+        _slip = (report or {}).get("_slip")
+        _send_t30_ticket(_pre_ids, imminent, odds, confirmed, paper=getattr(_slip, "paper_bets", None))
 
     elapsed = time.time() - start_time
     banner(f"PRE-KICKOFF COMPLETE ({elapsed:.1f}s)")
@@ -1280,20 +1363,17 @@ def run_pre_kickoff(bankroll: float = 1000.0):
     return report
 
 
-def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
+def _run_parallel_data_collection(quick: bool = False):
     """Run Steps 1-10 using parallel thread groups for faster data collection.
 
     Group A (sequential chain): Steps 1->2->4->5->6 (odds chain)
     Group B (independent): Steps 3, 9, 10
-    Group C (waits for Group A odds analysis): Steps 7->8
 
-    Returns:
-        Tuple of (odds, market_intel_results) for downstream use.
+    Returns the odds.
     """
     # Shared state (thread-safe via GIL for simple assignments)
     shared = {
         "odds": {},
-        "market_intel_results": {},
         "timings": {},  # per-group timing
     }
 
@@ -1305,21 +1385,17 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
         with _print_lock:
             print(*args, **kwargs)
 
-    def ts_step(num, total, name):
-        """Thread-safe step indicator."""
+    def ts_step(num, name):
+        """Thread-safe step indicator (``num`` is the step's name, see ``step``)."""
         with _print_lock:
-            print(f"\n[{num}/{total}] {name}...")
-            log.info(f"Starting step {num}/{total}: {name}")
-
-    # Synchronization events
-    odds_ready = threading.Event()        # Set after Step 1 (odds fetched)
-    odds_analysis_ready = threading.Event()  # Set after Step 6 (analysis done)
+            print(f"\n[step {num}] {name}...")
+            log.info(f"Starting step {num}: {name}")
 
     # ---- Group A: Odds chain (Steps 1->2->4->5->6) ----
     def group_a():
         t0 = time.time()
         # Step 1: Fetch odds
-        ts_step(1, total_steps, "Fetching Multi-Market Odds")
+        ts_step(1, "Fetching Multi-Market Odds")
         try:
             from scripts.data.odds_fetcher import fetch_and_save_odds, get_usage_summary
             shared["odds"] = fetch_and_save_odds(use_cache=True)
@@ -1329,12 +1405,11 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
         except Exception as e:
             ts_print(f"  Odds fetch warning: {e}")
             log.warning(f"Odds fetch error: {e}")
-        odds_ready.set()
 
         odds = shared["odds"]
 
         # Step 2: Sync matches
-        ts_step(2, total_steps, "Syncing Matches from Odds API")
+        ts_step(2, "Syncing Matches from Odds API")
         try:
             from scripts.data.odds_fetcher import sync_matches_from_odds
             if odds:
@@ -1347,7 +1422,7 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
             log.warning(f"Match sync error: {e}")
 
         # Step 4: Validate per-bookmaker data
-        ts_step(4, total_steps, "Saving Per-Bookmaker Data")
+        ts_step(4, "Saving Per-Bookmaker Data")
         try:
             bm_path = DATA_DIR / "upcoming" / "odds_bookmakers.json"
             if bm_path.exists():
@@ -1369,16 +1444,13 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
             log.warning(f"Per-bookmaker data error: {e}")
 
         # Step 5: Bookmaker analysis
-        ts_step(5, total_steps, "Running Bookmaker Analysis (Sharp/Soft)")
+        ts_step(5, "Running Bookmaker Analysis (Sharp/Soft)")
         try:
             from features.bookmaker_analysis import run_bookmaker_analysis
             ba_results = run_bookmaker_analysis()
             if ba_results:
                 sharp_count = sum(1 for m in ba_results.values() if m.get("has_sharp_data"))
-                actionable = sum(1 for m in ba_results.values() if m.get("divergence_actionable"))
                 ts_print(f"  Analyzed {len(ba_results)} matches ({sharp_count} with sharp data)")
-                if actionable > 0:
-                    ts_print(f"  {actionable} matches with actionable sharp-soft divergence (>3%)")
             else:
                 ts_print(f"  No bookmaker data for analysis")
         except Exception as e:
@@ -1386,54 +1458,21 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
             log.warning(f"Bookmaker analysis error: {e}")
 
         # Step 6: Track odds movement
-        ts_step(6, total_steps, "Tracking Odds Movement")
+        ts_step(6, "Tracking Odds Movement")
         try:
-            from scripts.data.odds_tracker import analyze_movements, save_snapshot
-            if odds:
-                simple_odds = {}
-                for mk, md in odds.items():
-                    h2h = md.get("h2h")
-                    if h2h:
-                        simple_odds[mk] = {"home": h2h["home"], "draw": h2h["draw"], "away": h2h["away"]}
-                if simple_odds:
-                    save_snapshot(simple_odds)
-                    movements = analyze_movements(simple_odds)
-                    n_moves = sum(1 for m in movements.values() if m.get("is_line_move"))
-                    n_steam = sum(1 for m in movements.values() if m.get("is_steam_move"))
-                    ts_print(f"  Saved odds snapshot & analyzed {len(movements)} matches")
-                    if n_steam > 0:
-                        ts_print(f"  {n_steam} STEAM MOVES detected (sharp money!)")
-                    elif n_moves > 0:
-                        ts_print(f"  {n_moves} notable line movements detected")
-                    else:
-                        ts_print(f"  No significant line movements")
-            else:
-                ts_print(f"  No odds data to track")
+            movements = _take_price_movement(odds)
+            ts_print(f"  {len(movements)} matches have a price history")
         except Exception as e:
             ts_print(f"  Odds tracking warning: {e}")
             log.warning(f"Odds tracking error: {e}")
 
-        odds_analysis_ready.set()
         shared["timings"]["group_a"] = time.time() - t0
 
-    # ---- Group B: Independent steps (3, 9, 10) ----
+    # ---- Group B: Independent steps (9, 10) ----
     def group_b():
         t0 = time.time()
-        # Step 3: Refresh squads
-        ts_step(3, total_steps, "Refreshing Squad Data")
-        try:
-            from scraper.squad_fetcher import fetch_and_save_squads
-            squad_data = fetch_and_save_squads()
-            teams_count = len(squad_data.get("teams", {}))
-            total_players = sum(len(t.get("players", [])) for t in squad_data.get("teams", {}).values())
-            source = squad_data.get("source", "unknown")
-            ts_print(f"  Squad data: {teams_count} teams, {total_players} players (source: {source})")
-        except Exception as e:
-            ts_print(f"  Squad refresh warning: {e}")
-            log.warning(f"Squad refresh error: {e}")
-
         # Step 9: Fetch lineups
-        ts_step(9, total_steps, "Fetching Confirmed Lineups")
+        ts_step(9, "Fetching Confirmed Lineups")
         try:
             from scraper.lineup_fetcher import fetch_and_save_lineups
             confirmed = fetch_and_save_lineups()
@@ -1448,71 +1487,26 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
             log.debug(f"Lineup fetch: {e}")
 
         # Step 10: Fetch injuries
-        ts_step(10, total_steps, "Fetching Injury Data")
+        ts_step(10, "Fetching Injury Data")
         try:
             from scraper.injuries import get_current_injuries
-            injuries_df = get_current_injuries(auto_scrape=not quick)
+            # the day's list: taken here when no run has taken it yet today
+            injuries_df = get_current_injuries(auto_scrape=True)
             if not injuries_df.empty:
                 n_teams = injuries_df["team"].nunique() if "team" in injuries_df.columns else 0
                 ts_print(f"  Loaded {len(injuries_df)} injuries across {n_teams} teams")
             else:
-                ts_print(f"  No injury data available (run with --full to scrape)")
+                ts_print(f"  No injury data available")
         except Exception as e:
             ts_print(f"  Injury data warning: {e}")
             log.warning(f"Injury data error: {e}")
         shared["timings"]["group_b"] = time.time() - t0
 
-    # ---- Group C: Cross-market + market intel (waits for Group A) ----
-    def group_c():
-        t0 = time.time()
-        odds_analysis_ready.wait(timeout=120)
-
-        # Step 7: Cross-market analysis
-        ts_step(7, total_steps, "Running Cross-Market Analysis")
-        try:
-            from features.cross_market_analysis import run_cross_market_analysis
-            cm_results = run_cross_market_analysis()
-            if cm_results:
-                off = sum(1 for r in cm_results.values() if r.get("offensive_dominance", {}).get("detected"))
-                dfs = sum(1 for r in cm_results.values() if r.get("defensive_signal", {}).get("detected"))
-                ts_print(f"  Analyzed {len(cm_results)} matches")
-                if off > 0:
-                    ts_print(f"  {off} offensive dominance signals")
-                if dfs > 0:
-                    ts_print(f"  {dfs} defensive signals")
-            else:
-                ts_print(f"  No odds data for cross-market analysis")
-        except Exception as e:
-            ts_print(f"  Cross-market analysis warning: {e}")
-            log.warning(f"Cross-market analysis error: {e}")
-
-        # Step 8: Market intelligence
-        ts_step(8, total_steps, "Aggregating Market Intelligence")
-        try:
-            from features.market_intelligence import run_market_intelligence
-            shared["market_intel_results"] = run_market_intelligence()
-            mi = shared["market_intel_results"]
-            if mi:
-                actionable = sum(1 for r in mi.values() if r.get("composite_score", 0) > 0.3)
-                steam = sum(1 for r in mi.values() if r.get("steam_detected"))
-                ts_print(f"  Aggregated intelligence for {len(mi)} matches")
-                if actionable > 0:
-                    ts_print(f"  {actionable} matches with actionable signals")
-                if steam > 0:
-                    ts_print(f"  {steam} steam moves detected")
-            else:
-                ts_print(f"  No data for market intelligence aggregation")
-        except Exception as e:
-            ts_print(f"  Market intelligence warning: {e}")
-            log.warning(f"Market intelligence error: {e}")
-        shared["timings"]["group_c"] = time.time() - t0
-
     # Execute groups in parallel
-    with ThreadPoolExecutor(max_workers=3) as executor:
+    with ThreadPoolExecutor(max_workers=2) as executor:
         futures = {
             executor.submit(group_a): "Group A (odds chain)",
-            executor.submit(group_b): "Group B (squads/lineups/injuries)",
-            executor.submit(group_c): "Group C (cross-market/intel)",
+            executor.submit(group_b): "Group B (lineups/injuries)",
         }
         for future in as_completed(futures):
             group_name = futures[future]
@@ -1526,19 +1520,18 @@ def _run_parallel_data_collection(quick: bool = False, total_steps: int = 32):
     timings = shared["timings"]
     if timings:
         ts_print(f"  Timing: Group A {timings.get('group_a', 0):.1f}s, "
-                 f"Group B {timings.get('group_b', 0):.1f}s, "
-                 f"Group C {timings.get('group_c', 0):.1f}s")
+                 f"Group B {timings.get('group_b', 0):.1f}s")
 
     # Data quality gates — abort early if critical data is missing
     _validate_data_gate("odds", shared["odds"], min_threshold=1, required=True)
 
-    return shared["odds"], shared["market_intel_results"]
+    return shared["odds"]
 
 
 _pipeline_lock_fd = None
 
 def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: bool = False,
-                 no_parallel: bool = False, run_challenger: bool = False,
+                 no_parallel: bool = False,
                  leagues: list = None):
     """Run the complete betting pipeline."""
     global _pipeline_lock_fd
@@ -1560,28 +1553,15 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
 
     start_time = time.time()
 
-    total_steps = 6 if snapshot_only else 33
     mode_label = "Snapshot-only" if snapshot_only else ("Quick (cached)" if quick else "Full (fresh data)")
 
-    banner(f"FULL BETTING PIPELINE - {total_steps} STEPS")
+    banner("FULL BETTING PIPELINE")
     print(f"\n  Start Time: {now_local().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"  Mode: {mode_label}")
     print(f"  Bankroll: ${bankroll:.2f}")
 
-    # Archive previous predictions before they get overwritten
-    try:
-        from scripts.analysis.performance_dashboard import archive_predictions
-        n = archive_predictions()
-        if n:
-            print(f"  Archived {n} previous predictions for tracking")
-    except Exception as e:
-        log.debug(f"Prediction archive skipped: {e}")
-
     odds = {}
     predictions = []
-    sentiment_results = []
-    player_results = []
-    market_intel_results = {}
     report = None
 
     # =========================================================================
@@ -1590,9 +1570,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     if not no_parallel and not snapshot_only:
         banner("PARALLEL DATA COLLECTION (Steps 1-10)")
         dc_start = time.time()
-        odds, market_intel_results = _run_parallel_data_collection(
-            quick=quick, total_steps=total_steps,
-        )
+        odds = _run_parallel_data_collection(quick=quick)
         dc_elapsed = time.time() - dc_start
         print(f"\n  Data collection completed in {dc_elapsed:.1f}s (parallel)")
 
@@ -1605,7 +1583,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             return None
     else:
         # Sequential mode (original behavior, also used for snapshot_only)
-        step(1, total_steps, "Fetching Multi-Market Odds")
+        step(1, "Fetching Multi-Market Odds")
         try:
             from scripts.data.odds_fetcher import fetch_and_save_odds, get_usage_summary
 
@@ -1632,7 +1610,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print("  ABORTING: No odds data — cannot generate bet recommendations")
             return None
 
-        step(2, total_steps, "Syncing Matches from Odds API")
+        step(2, "Syncing Matches from Odds API")
         try:
             from scripts.data.odds_fetcher import sync_matches_from_odds
             if odds:
@@ -1649,7 +1627,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         # Odds API historical endpoint runs weekly (Mondays) to keep CSVs fresh,
         # then import_seriea_odds.py merges any new CSV rows into matches.parquet.
         # The merge is idempotent so safe to run daily even when no new CSV data.
-        step(2.5, total_steps, "Refreshing Historical Odds (CSV → matches.parquet)")
+        step(2.5, "Refreshing Historical Odds (CSV → matches.parquet)")
         try:
             import datetime as _dt
             import subprocess as _sp
@@ -1681,19 +1659,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Historical odds refresh warning: {e}")
             log.warning(f"Historical odds refresh error: {e}")
 
-        step(3, total_steps, "Refreshing Squad Data")
-        try:
-            from scraper.squad_fetcher import fetch_and_save_squads
-            squad_data = fetch_and_save_squads()
-            teams_count = len(squad_data.get("teams", {}))
-            total_players = sum(len(t.get("players", [])) for t in squad_data.get("teams", {}).values())
-            source = squad_data.get("source", "unknown")
-            print(f"  Squad data: {teams_count} teams, {total_players} players (source: {source})")
-        except Exception as e:
-            print(f"  Squad refresh warning: {e}")
-            log.warning(f"Squad refresh error: {e}")
-
-        step(4, total_steps, "Saving Per-Bookmaker Data")
+        step(4, "Saving Per-Bookmaker Data")
         try:
             bm_path = DATA_DIR / "upcoming" / "odds_bookmakers.json"
             if bm_path.exists():
@@ -1714,45 +1680,23 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Per-bookmaker data warning: {e}")
             log.warning(f"Per-bookmaker data error: {e}")
 
-        step(5, total_steps, "Running Bookmaker Analysis (Sharp/Soft)")
+        step(5, "Running Bookmaker Analysis (Sharp/Soft)")
         try:
             from features.bookmaker_analysis import run_bookmaker_analysis
             ba_results = run_bookmaker_analysis()
             if ba_results:
                 sharp_count = sum(1 for m in ba_results.values() if m.get("has_sharp_data"))
-                actionable = sum(1 for m in ba_results.values() if m.get("divergence_actionable"))
                 print(f"  Analyzed {len(ba_results)} matches ({sharp_count} with sharp data)")
-                if actionable > 0:
-                    print(f"  {actionable} matches with actionable sharp-soft divergence (>3%)")
             else:
                 print(f"  No bookmaker data for analysis")
         except Exception as e:
             print(f"  Bookmaker analysis warning: {e}")
             log.warning(f"Bookmaker analysis error: {e}")
 
-        step(6, total_steps, "Tracking Odds Movement")
+        step(6, "Tracking Odds Movement")
         try:
-            from scripts.data.odds_tracker import analyze_movements, save_snapshot
-            if odds:
-                simple_odds = {}
-                for mk, md in odds.items():
-                    h2h = md.get("h2h")
-                    if h2h:
-                        simple_odds[mk] = {"home": h2h["home"], "draw": h2h["draw"], "away": h2h["away"]}
-                if simple_odds:
-                    save_snapshot(simple_odds)
-                    movements = analyze_movements(simple_odds)
-                    n_moves = sum(1 for m in movements.values() if m.get("is_line_move"))
-                    n_steam = sum(1 for m in movements.values() if m.get("is_steam_move"))
-                    print(f"  Saved odds snapshot & analyzed {len(movements)} matches")
-                    if n_steam > 0:
-                        print(f"  {n_steam} STEAM MOVES detected (sharp money!)")
-                    elif n_moves > 0:
-                        print(f"  {n_moves} notable line movements detected")
-                    else:
-                        print(f"  No significant line movements")
-            else:
-                print(f"  No odds data to track")
+            movements = _take_price_movement(odds)
+            print(f"  {len(movements)} matches have a price history")
         except Exception as e:
             print(f"  Odds tracking warning: {e}")
             log.warning(f"Odds tracking error: {e}")
@@ -1765,43 +1709,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Run 3-4x daily (48h before matchday) for temporal depth")
             return None
 
-        step(7, total_steps, "Running Cross-Market Analysis")
-        try:
-            from features.cross_market_analysis import run_cross_market_analysis
-            cm_results = run_cross_market_analysis()
-            if cm_results:
-                off = sum(1 for r in cm_results.values() if r.get("offensive_dominance", {}).get("detected"))
-                dfs = sum(1 for r in cm_results.values() if r.get("defensive_signal", {}).get("detected"))
-                print(f"  Analyzed {len(cm_results)} matches")
-                if off > 0:
-                    print(f"  {off} offensive dominance signals")
-                if dfs > 0:
-                    print(f"  {dfs} defensive signals")
-            else:
-                print(f"  No odds data for cross-market analysis")
-        except Exception as e:
-            print(f"  Cross-market analysis warning: {e}")
-            log.warning(f"Cross-market analysis error: {e}")
-
-        step(8, total_steps, "Aggregating Market Intelligence")
-        try:
-            from features.market_intelligence import run_market_intelligence
-            market_intel_results = run_market_intelligence()
-            if market_intel_results:
-                actionable = sum(1 for r in market_intel_results.values() if r.get("composite_score", 0) > 0.3)
-                steam = sum(1 for r in market_intel_results.values() if r.get("steam_detected"))
-                print(f"  Aggregated intelligence for {len(market_intel_results)} matches")
-                if actionable > 0:
-                    print(f"  {actionable} matches with actionable signals")
-                if steam > 0:
-                    print(f"  {steam} steam moves detected")
-            else:
-                print(f"  No data for market intelligence aggregation")
-        except Exception as e:
-            print(f"  Market intelligence warning: {e}")
-            log.warning(f"Market intelligence error: {e}")
-
-        step(9, total_steps, "Fetching Confirmed Lineups")
+        step(9, "Fetching Confirmed Lineups")
         try:
             from scraper.lineup_fetcher import fetch_and_save_lineups
             confirmed = fetch_and_save_lineups()
@@ -1815,12 +1723,11 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Lineup fetch info: {e}")
             log.debug(f"Lineup fetch: {e}")
 
-        step(10, total_steps, "Fetching Injury Data")
+        step(10, "Fetching Injury Data")
         try:
             from scraper.injuries import get_current_injuries
-            # Always try to scrape if data is >48h old
-            _inj_stale = _is_data_stale(DATA_DIR / "external" / "injuries", 48)
-            injuries_df = get_current_injuries(auto_scrape=_inj_stale or not quick)
+            # the day's list: taken here when no run has taken it yet today
+            injuries_df = get_current_injuries(auto_scrape=True)
             if not injuries_df.empty:
                 n_teams = injuries_df["team"].nunique() if "team" in injuries_df.columns else 0
                 print(f"  Loaded {len(injuries_df)} injuries across {n_teams} teams")
@@ -1830,85 +1737,25 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  Injury data warning: {e}")
             log.warning(f"Injury data error: {e}")
 
-        # Auto-refresh Sofascore if >3 days stale (runs as subprocess — takes 10-20 min)
-        try:
-            _ss_dir = DATA_DIR / "external" / "sofascore"
-            _ss_files = list(_ss_dir.glob("*.parquet")) if _ss_dir.exists() else []
-            _ss_age = max(((now_utc().timestamp() - f.stat().st_mtime) / 3600 for f in _ss_files), default=999)
-            if _ss_age > 72:  # >3 days
-                print(f"  Sofascore data stale ({_ss_age:.0f}h) — starting background refresh...")
-                import subprocess as _sp
-                _sp.Popen(
-                    # Scrape target → calendar season, derived not hardcoded.
-                    [sys.executable, "-m", "scripts.data.scrape_sofascore",
-                     "--season", get_current_season()],
-                    cwd=str(PROJECT_ROOT),
-                    stdout=_sp.DEVNULL, stderr=_sp.DEVNULL,
-                )
-                print(f"  Sofascore refresh started in background")
-        except Exception as e:
-            print(f"  Sofascore refresh skipped: {e}")
+        # No scrape is started from here. Until 2026-12-05 this step launched
+        # scripts.data.scrape_sofascore whenever the tables under
+        # data/external/sofascore/ were three days old (every international
+        # break) and fetched Understat on every run its file was missing. Both
+        # sources refuse this machine; the tables are the ESPN record's, kept
+        # current by the matchday ingest (build_espn_record.refresh), and a
+        # Sofascore scrape that answered would have written its rows over them.
 
-        # Auto-refresh Understat if >5 days stale
-        try:
-            _us_path = DATA_DIR / "parsed" / "understat_players.parquet"
-            _us_age = (now_utc().timestamp() - _us_path.stat().st_mtime) / 3600 if _us_path.exists() else 999
-            if _us_age > 120:  # >5 days
-                print(f"  Understat data stale ({_us_age:.0f}h) — refreshing...")
-                from scraper.understat_scraper import scrape_understat_xg
-                _us_df = scrape_understat_xg()
-                if _us_df is not None and len(_us_df) > 0:
-                    # Drop columns that can't serialize to Parquet (empty struct types)
-                    for _col in _us_df.columns:
-                        try:
-                            _us_df[[_col]].to_parquet("/dev/null")
-                        except Exception:
-                            _us_df = _us_df.drop(columns=[_col])
-                    _us_df.to_parquet(str(_us_path), index=False)
-                    print(f"  Understat refreshed ({len(_us_df)} rows)")
-                else:
-                    print(f"  Understat scraper returned no data")
-        except Exception as e:
-            print(f"  Understat refresh skipped: {e}")
+    # No weather step here. Until 2026-12-05 "Step 10a" read
+    # data/upcoming/fixtures.json (a file nothing writes) and, had it existed,
+    # would have written the whole TRAINING weather cache over
+    # data/upcoming/weather.json as a list of records. That file is the
+    # forecast per fixture ({"fetched_at", "matches": {"Home vs Away": ...}}),
+    # written by weather_integration.fetch_all_match_weather when the
+    # predictions are made.
 
-    # =========================================================================
-    # Step 10a: Fetch Weather Data for Upcoming Matches
-    # =========================================================================
-    try:
-        import pandas as _pd
-
-        from scraper.weather import fetch_weather_for_matches
-        _fixtures_path = DATA_DIR / "upcoming" / "fixtures.json"
-        if _fixtures_path.exists():
-            import json as _json
-            with open(_fixtures_path) as _f:
-                _fix = _json.load(_f)
-            if _fix:
-                _match_df = _pd.DataFrame(_fix) if isinstance(_fix, list) else _pd.DataFrame()
-                if not _match_df.empty:
-                    _weather = fetch_weather_for_matches(_match_df)
-                    if _weather is not None and not _weather.empty:
-                        _weather.to_json(DATA_DIR / "upcoming" / "weather.json", orient="records", indent=2)
-                        print(f"  Weather: fetched for {len(_weather)} matches")
-    except Exception as e:
-        print(f"  Weather data warning: {e}")
-        log.warning(f"Weather fetch error: {e}")
-
-    # =========================================================================
-    # Step 10b: Refresh Referee Assignments
-    # =========================================================================
-    try:
-        from scripts.prediction.referee_integration import load_referee_assignments
-        _refs = load_referee_assignments()
-        if _refs:
-            import json as _json
-            _ref_path = DATA_DIR / "upcoming" / "referees.json"
-            from config.settings import atomic_write_json as _awj
-            _awj(_ref_path, _refs)
-            print(f"  Referees: {len(_refs)} assignments loaded")
-    except Exception as e:
-        print(f"  Referee data warning: {e}")
-        log.warning(f"Referee fetch error: {e}")
+    # No referee step here. "Step 10b" read data/upcoming/referees.json (a
+    # list somebody was to type in by hand; no file since the rebuild) and
+    # wrote it back to the same path. Nobody names the referee before a match.
 
     # =========================================================================
     # Step 10c: Fetch Odds for Extra Leagues
@@ -1930,98 +1777,59 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             pass
 
     # Step 10d: pipeline-built feature rows for the upcoming Serie A fixtures —
-    # read by the ensemble FeatureBuilder in Step 11 (team-cache fallback, with
-    # the ML weight scaled down, when absent). Serie A only: it is the betting
-    # league and each league costs ~10 min; gated by 24h staleness.
+    # the rows the engine scores them on in Step 11 (a fixture with no row has
+    # no prediction, and predictions.json names it: no_row).
+    # Serie A only.
     if not snapshot_only:
         _refresh_upcoming_feature_rows({}, ["serie_a"])
 
     # =========================================================================
-    # Step 11: Generate Ensemble Predictions (Enhanced with injury adjustments)
+    # Step 11: Predictions (the 1X2 model, with every leg beside it)
     # =========================================================================
-    step(11, total_steps, "Generating Ensemble Predictions")
+    step(11, "Generating Ensemble Predictions")
     try:
         from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
 
-        result = run_ensemble_predictions(use_ensemble=True)
+        result = run_ensemble_predictions()
         predictions = result.get("predictions", [])
-        methods = result.get("methods_available", ["factor"])
-        print(f"  Generated {len(predictions)} ensemble predictions")
+        methods = result.get("methods_available", [])
+        print(f"  Generated {len(predictions)} predictions")
         print(f"  Methods: {', '.join(methods)}")
-        # Report injury adjustments
-        injury_adj_count = sum(1 for p in predictions if p.get("injury_adjustments"))
-        if injury_adj_count > 0:
-            print(f"  {injury_adj_count} predictions with injury xG adjustments")
+        if not predictions:
+            _an_empty_run_is_wrong(result, "Prediction step")
     except Exception as e:
-        print(f"  Ensemble failed, falling back to factor-only: {e}")
-        log.warning(f"Ensemble error: {e}, falling back")
-        try:
-            from scripts.prediction.predict_unified import run_predictions
-            result = run_predictions()
-            predictions = result.get("predictions", [])
-            print(f"  Generated {len(predictions)} factor-only predictions (fallback)")
-        except Exception as e2:
-            print(f"  Prediction error: {e2}")
-            log.warning(f"Prediction error: {e2}")
+        # Nothing stands in for the models: until 2026-12-05 a table of typed
+        # "factor lifts" was served under the same file name when this failed.
+        predictions = []
+        print(f"  Prediction error: {e}")
+        log.error(f"Prediction step failed, no predictions written: {e}")
 
-    # =========================================================================
-    # Step 11b: Formation Predictions
-    # =========================================================================
-    step(11, total_steps, "Predicting Formations (SofaScore)")
-    try:
-        from scripts.prediction.formation_predictor import add_formation_predictions
-        predictions = add_formation_predictions(predictions)
-        formed = sum(1 for p in predictions if p.get("predicted_home_formation"))
-        print(f"  Added formation predictions for {formed} matches")
-    except Exception as e:
-        print(f"  Formation prediction warning: {e}")
-        log.warning(f"Formation prediction error: {e}")
+    # Step 11c ("predicted match stats": a club's last five matches averaged
+    # into shots, corners, cards, fouls and possession, written onto the row as
+    # `predicted_stats`) was deleted on 2026-12-05. It had raised on every full
+    # run since the rebuild (it asked the player table for pass and touch
+    # columns ESPN does not have), no page drew its numbers, and nothing had
+    # scored them (corners and cards as rolling rates measured skill <= 0).
 
-    # =========================================================================
-    # Step 11c: Predicted Match Stats
-    # =========================================================================
-    step(11, total_steps, "Predicting Match Stats (shots, cards, possession)")
-    try:
-        from scripts.prediction.match_stats_predictor import add_match_stats_predictions
-        predictions = add_match_stats_predictions(predictions)
-        has_stats = sum(1 for p in predictions if p.get("predicted_stats"))
-        print(f"  Added predicted stats for {has_stats} matches")
-    except Exception as e:
-        print(f"  Match stats prediction warning: {e}")
-        log.warning(f"Match stats prediction error: {e}")
+    # The engine's file is the file. Until 2026-12-05 a block here read
+    # predictions.json back and wrote it again "preserving the wrapper", for
+    # enrichment steps that are gone. Its `json.load` raised UnboundLocalError
+    # on every full run (an `import json` 200 lines further down made the name
+    # local to this whole function), the `except` beside it built a bare
+    # {"predictions": [...]}, and the header the engine had just written (model
+    # version, what stands behind each 1X2, the weights) was lost each time.
+    # tests/test_names_bound_before_use.py reads the tree for that shape.
 
-    # Save enriched predictions back to predictions.json (preserving wrapper dict)
-    if predictions:
-        preds_path = DATA_DIR / "upcoming" / "predictions.json"
-        preds_path.parent.mkdir(parents=True, exist_ok=True)
-        # Re-read the original wrapper dict to preserve metadata
-        try:
-            with open(preds_path) as f:
-                wrapper = json.load(f)
-            if isinstance(wrapper, dict):
-                wrapper["predictions"] = predictions
-            else:
-                wrapper = {"predictions": predictions}
-        except Exception:
-            wrapper = {"predictions": predictions}
-        # A bare wrapper self-perpetuates (bare in -> bare out), and the dashboard
-        # then shows "Preds: N/A" forever. The predictions in memory are from THIS
-        # run, so stamping now is honest whenever the engine's stamp was lost.
-        wrapper.setdefault("generated_at", now_utc().isoformat())
-        # Preserve league field through enrichment (infer from team names when missing)
-        from config.leagues import infer_league as _infer_league
-        for _p in predictions:
-            _p.setdefault("league", _infer_league(_p.get("home_team"), _p.get("away_team")))
-        from config.settings import atomic_write_json as _awj
-        _awj(preds_path, wrapper, cls=_get_json_encoder())
-        print(f"  Saved enriched predictions ({len(predictions)} matches)")
+    # Step 11c-2: predicted line-ups for the fixtures just written (the
+    # incremental path's step 5c; the full run never predicted an eleven)
+    refresh_lineup_predictions({}, retake_gate=True)
 
     # =========================================================================
     # Step 11d: Multi-League Predictions (non-Serie-A leagues)
     # =========================================================================
     extra_leagues = [l for l in (leagues or []) if l != "serie_a"]
     if extra_leagues:
-        step(11, total_steps, f"Multi-League Predictions ({', '.join(extra_leagues)})")
+        step(11, f"Multi-League Predictions ({', '.join(extra_leagues)})")
         try:
             from scripts.prediction.predict_league import LEAGUE_DISPLAY_NAMES, run_predictions_for_league
             for league in extra_leagues:
@@ -2040,7 +1848,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 12: Generate Current Standings
     # =========================================================================
-    step(12, total_steps, "Generating Current Standings")
+    step(12, "Generating Current Standings")
     try:
         from scripts.prediction.standings_generator import generate_current_standings
         standings = generate_current_standings()
@@ -2052,7 +1860,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 13: Generate H2H for Upcoming Matches
     # =========================================================================
-    step(13, total_steps, "Generating H2H Records")
+    step(13, "Generating H2H Records")
     try:
         from scripts.prediction.h2h_generator import generate_h2h_for_upcoming
         h2h = generate_h2h_for_upcoming()
@@ -2072,7 +1880,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     # Step 14: Extended Markets (Double Chance, Team Totals, etc.)
     # =========================================================================
-    step(14, total_steps, "Generating Extended Markets")
+    step(14, "Generating Extended Markets")
     try:
         from scripts.betting.extended_markets import generate_extended_markets
         ext = generate_extended_markets()
@@ -2081,134 +1889,22 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         print(f"  Extended markets warning: {e}")
         log.warning(f"Extended markets error: {e}")
 
-    # =========================================================================
-    # Step 15: Player Props (Goalscorer Predictions)
-    # =========================================================================
-    step(15, total_steps, "Generating Player Props")
-    try:
-        from scripts.betting.player_props import generate_player_props
-        pp = generate_player_props()
-        total_players = sum(len(m["players"]) for m in pp.get("matches", {}).values())
-        print(f"  Generated player props for {pp.get('match_count', 0)} matches ({total_players} players)")
-    except Exception as e:
-        print(f"  Player props warning: {e}")
-        log.warning(f"Player props error: {e}")
+    # Step 16 (web "sentiment" through Gemini / Groq searches, $73 a month until
+    # it was switched off in May) was deleted on 2026-12-05 with its two
+    # modules: off behind RUN_SENTIMENT for seven months, never measured, and
+    # one environment variable from moving a parlay's leg score by typed points.
+    # Steps 17 (a 0-100 "squad strength" from typed formulas) and 18 (that score,
+    # sentiment and the market signals moving the 1X2 by up to 15 points after
+    # calibration) were deleted on 2026-12-05: nothing had measured either, the
+    # release gate scores the model without them, and only this path applied
+    # them (the incremental refresh served the model's own number).
 
     # =========================================================================
-    # Step 16: Sentiment Analysis — DISABLED 2026-05-06
-    #
-    # Cost audit: Groq compound-beta sentiment was the single biggest line
-    # item on the Groq bill ($73 of $114 in last 30 days). The model makes
-    # 5-15 web-search-augmented calls per match × 41 matches × 3 builds/day,
-    # and the output ("Edge: home/away/neutral") is a soft signal not used
-    # by any betting decision in this codebase.
-    #
-    # Set RUN_SENTIMENT=1 to re-enable. Before doing so, prove the signal
-    # is worth its cost: backtest sentiment_edge as a binary feature against
-    # 1X2 outcomes, require skill score > 0.02 over 200+ matches.
-    # =========================================================================
-    if os.environ.get("RUN_SENTIMENT") == "1":
-        step(16, total_steps, "Running Sentiment Analysis (opt-in)")
-        try:
-            from scripts.prediction.sentiment_analyzer import analyze_all_upcoming_matches
-            sentiment_results = analyze_all_upcoming_matches()
-            home_edge = sum(1 for s in sentiment_results if s.sentiment_edge == "home")
-            away_edge = sum(1 for s in sentiment_results if s.sentiment_edge == "away")
-            contrarian = sum(1 for s in sentiment_results if s.contrarian_opportunity)
-            print(f"  Analyzed sentiment for {len(sentiment_results)} matches")
-            print(f"  Edge: {home_edge} home, {away_edge} away")
-            if contrarian > 0:
-                print(f"  {contrarian} contrarian opportunities detected!")
-        except Exception as e:
-            print(f"  Sentiment analysis warning: {e}")
-            log.warning(f"Sentiment analysis error: {e}")
-    else:
-        print(f"[16/{total_steps}] Sentiment analysis SKIPPED (RUN_SENTIMENT≠1, see CLAUDE.md cost audit)")
-
-    # =========================================================================
-    # Step 17: Player Analysis
-    # =========================================================================
-    step(17, total_steps, "Running Player Analysis")
-    try:
-        from scripts.analysis.player_analyzer import analyze_all_upcoming_matches as analyze_players
-
-        player_results = analyze_players()
-        home_adv = sum(1 for p in player_results if p.home_strength > p.away_strength)
-        away_adv = sum(1 for p in player_results if p.away_strength > p.home_strength)
-        print(f"  Analyzed players for {len(player_results)} matches")
-        print(f"  Squad advantage: {home_adv} home, {away_adv} away")
-    except Exception as e:
-        print(f"  Player analysis warning: {e}")
-        log.warning(f"Player analysis error: {e}")
-
-    # =========================================================================
-    # Step 18: Apply Intelligence Adjustments (Enhanced with market intel)
-    # =========================================================================
-    step(18, total_steps, "Applying Intelligence Adjustments")
-    try:
-        from scripts.prediction.intelligence_integrator import apply_all_intelligence
-
-        pred_path = DATA_DIR / "upcoming" / "predictions.json"
-        with open(pred_path) as f:
-            pred_data = json.load(f)
-
-        # Build lookup maps by match name
-        sentiment_map = {s.match: s for s in sentiment_results}
-        player_map = {p.match: p for p in player_results}
-
-        adjusted_count = 0
-        market_intel_count = 0
-        for pred in pred_data.get("predictions", []):
-            match_name = pred.get("match", "")
-            sentiment = sentiment_map.get(match_name)
-            player = player_map.get(match_name)
-            intel = market_intel_results.get(match_name)
-
-            if sentiment or player or intel:
-                apply_all_intelligence(
-                    pred,
-                    sentiment=sentiment,
-                    player_analysis=player,
-                    market_intel=intel,
-                )
-                adjusted_count += 1
-                if intel:
-                    market_intel_count += 1
-
-        pred_data["intelligence_applied"] = True
-        pred_data["intelligence_sources"] = []
-        if sentiment_results:
-            pred_data["intelligence_sources"].append("web_search_sentiment")
-        if player_results:
-            pred_data["intelligence_sources"].append("player_analysis")
-        if market_intel_count > 0:
-            pred_data["intelligence_sources"].append("market_intelligence")
-
-        # Preserve league field through enrichment (file-level league wins, then team inference)
-        from config.leagues import infer_league as _infer_league
-        _file_lg = pred_data.get("league")
-        for _p in pred_data.get("predictions", []):
-            _p.setdefault("league", _file_lg or _infer_league(_p.get("home_team"), _p.get("away_team")))
-        from config.settings import atomic_write_json as _awj2
-        _awj2(pred_path, pred_data, cls=_get_json_encoder())
-
-        print(f"  Applied intelligence to {adjusted_count}/{len(pred_data.get('predictions', []))} predictions")
-        if sentiment_results:
-            print(f"  Perplexity sentiment: {len(sentiment_results)} matches")
-        if player_results:
-            print(f"  Player analysis: {len(player_results)} matches")
-        if market_intel_count > 0:
-            print(f"  Market intelligence: {market_intel_count} matches")
-    except Exception as e:
-        print(f"  Intelligence integration warning: {e}")
-        log.warning(f"Intelligence integration error: {e}")
-
-    # =========================================================================
-    # Step 18b: EPL Supplementary Data (bookmaker, cross-market, sentiment,
-    #           weather, referees — mirrors Serie A supplementary data)
+    # Step 18b: EPL Supplementary Data (bookmaker, cross-market,
+    #           weather — mirrors Serie A supplementary data)
     # =========================================================================
     if extra_leagues and "premier_league" in extra_leagues:
-        print(f"\n  Generating EPL supplementary data (bookmaker, cross-market, sentiment, weather, referees)...")
+        print("\n  Generating EPL supplementary data (bookmaker, cross-market, weather)...")
         try:
             from scripts.prediction.generate_epl_supplementary import generate_all_epl_supplementary
             generate_all_epl_supplementary()
@@ -2217,9 +1913,9 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             log.warning(f"EPL supplementary data error: {e}")
 
     # =========================================================================
-    # Step 19: Over/Under model
+    # Step 19: the goal rows (goal_predictions.json: the file the O/U gate prices)
     # =========================================================================
-    step(19, total_steps, "Running Over/Under Model")
+    step(19, "Writing the goal rows")
     try:
         from scripts.models.over_under_model import (
             generate_over_under_predictions,
@@ -2230,190 +1926,30 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         # ML O/U probabilities from the ensemble predictions (step 11) — same
         # extractor weekly_retrain uses to refresh this file after a promotion
         ml_ou_probs = ml_probs_from_predictions(predictions)
-        if ml_ou_probs:
-            print(f"  ML O/U probs available for {len(ml_ou_probs)} matches")
-
-        goal_preds, ou_bets = generate_over_under_predictions(ml_ou_probs=ml_ou_probs)
-        save_over_under_predictions(goal_preds, ou_bets)
-        recommended_ou = [b for b in ou_bets if b.recommendation == "BET"]
-        print(f"  Generated {len(goal_preds)} goal predictions")
-        print(f"  Found {len(recommended_ou)} recommended O/U bets")
+        goal_preds = generate_over_under_predictions(ml_ou_probs=ml_ou_probs)
+        save_over_under_predictions(goal_preds)
+        print(f"  {len(goal_preds)} goal rows, {len(ml_ou_probs)} with an O/U model behind them")
     except Exception as e:
-        print(f"  O/U model warning: {e}")
-        log.warning(f"O/U model error: {e}")
+        print(f"  Goal rows warning: {e}")
+        log.warning(f"Goal rows error: {e}")
+
+    # Steps 20-22 (handicap, cards, BTTS & corners "models", the CatBoost
+    # "market predictions" and the walk-forward corners / cards overlay) were
+    # deleted on 2026-12-05 with the second O/U recommender that lived in step
+    # 19: typed team tables and factor lists, each writing its own list of
+    # "recommended" bets beside the engine's. Corners and cards had measured
+    # skill <= 0 on a held-out season, both teams to score z +0.01 against the
+    # base rate. The step numbers that are left keep their old labels.
+    #
+    # The player-prop scanner that kept the number 22 went on 2026-12-06: its
+    # own fetch of the prices the pick engine already buys, a name matcher that
+    # ended on "same surname", an edge on the raw best price and a ledger of
+    # its "value bets" that hit 18% where the model said 36% (88 settled, ROI
+    # -55%). A player prop is a row of the pick engine (scripts/betting/picks.py).
 
     # =========================================================================
-    # Step 20: Handicap model
-    # =========================================================================
-    step(20, total_steps, "Running Handicap Model")
-    try:
-        from scripts.models.handicap_model import generate_handicap_predictions, save_handicap_predictions
-
-        margin_preds, hc_bets = generate_handicap_predictions()
-        save_handicap_predictions(margin_preds, hc_bets)
-        recommended_hc = [b for b in hc_bets if b.recommendation == "BET"]
-        print(f"  Generated {len(margin_preds)} margin predictions")
-        print(f"  Found {len(recommended_hc)} recommended handicap bets")
-    except Exception as e:
-        print(f"  Handicap model warning: {e}")
-        log.warning(f"Handicap model error: {e}")
-
-    # =========================================================================
-    # Step 21: Cards model
-    # =========================================================================
-    step(21, total_steps, "Running Cards Model")
-    try:
-        from scripts.models.cards_model import generate_cards_predictions, save_cards_predictions
-
-        cards_preds, cards_bets = generate_cards_predictions()
-        save_cards_predictions(cards_preds, cards_bets)
-        recommended_cards = [b for b in cards_bets if b.recommendation == "BET"]
-        print(f"  Generated {len(cards_preds)} cards predictions")
-        print(f"  Found {len(recommended_cards)} recommended cards bets")
-    except Exception as e:
-        print(f"  Cards model warning: {e}")
-        log.warning(f"Cards model error: {e}")
-
-    # =========================================================================
-    # Step 22: BTTS & Corners model
-    # =========================================================================
-    step(22, total_steps, "Running BTTS & Corners Model")
-    try:
-        from scripts.models.btts_corners_model import generate_all_predictions, save_predictions
-
-        btts_preds, corners_preds, bc_bets = generate_all_predictions()
-        save_predictions(btts_preds, corners_preds, bc_bets)
-        recommended_bc = [b for b in bc_bets if b.recommendation == "BET"]
-        print(f"  Generated {len(btts_preds)} BTTS, {len(corners_preds)} corners predictions")
-        print(f"  Found {len(recommended_bc)} recommended BTTS/corners bets")
-    except Exception as e:
-        print(f"  BTTS/Corners model warning: {e}")
-        log.warning(f"BTTS/Corners model error: {e}")
-
-    # =========================================================================
-    # Step 22b: ML Market Predictions (CatBoost) was REMOVED 2026-05-31.
-    # ml_market_predictions.generate_ml_predictions() loaded a nonexistent
-    # `prod_1x2.cbm`, silently fell back to a 1X2 blend that was 55% raw
-    # Pinnacle market odds + 45% constant-xG (1.4/1.15) Poisson — contaminating
-    # its output with the very odds this project excludes as inputs.
-    #   - ml_predictions.json: its sole writer was this step, and NOTHING reads
-    #     it downstream (verified) — now an unwritten, unread file. Safe.
-    #   - cards/corners/btts_predictions.json: this step only MERGED ML rows
-    #     into them ("%d ML + %d preserved"). Their real writers survive — Step
-    #     22a save_predictions (btts_corners_model.py) + cards_model.py — so
-    #     readers (web/advisor, generate_unified_report, …) still get those
-    #     files, minus the odds-contaminated ML overlay. That removal is the goal.
-    # scripts/models/ml_market_predictions.py + comprehensive_markets.py are kept
-    # on disk for reference; re-wire only after a real prod_1x2.cbm exists and
-    # passes a held-out backtest (skill_score > 0.02). See CLAUDE.md.
-    # =========================================================================
-
-    # =========================================================================
-    # Step 22b-2 (Walkforward overlay for SA corners + cards) was REMOVED
-    # 2026-05-06 after held-out 2024-25 backtest showed those models had
-    # skill score ≤ 0. See CLAUDE.md "Match Intelligence shows corners/cards"
-    # symptom block. The walkforward script (predict_walkforward_markets.py)
-    # is kept on disk for future re-enablement once models actually beat
-    # base rate on a held-out fold.
-    # =========================================================================
-
-    # =========================================================================
-    # Step 22c: Player-Level Predictions (CatBoost per-player markets)
-    # =========================================================================
-    step(22, total_steps, "Running Player-Level Predictions")
-    try:
-        import json as _json
-
-        from scripts.betting.player_predictions import build_player_features, load_player_data, predict_player_markets
-
-        pms = load_player_data()
-        pms = build_player_features(pms)
-
-        # Get upcoming lineups from Sofascore data
-        lineups_path = DATA_DIR / "upcoming" / "lineups.json"
-        player_preds_all = {}
-
-        if lineups_path.exists():
-            with open(lineups_path) as f:
-                lineups = _json.load(f)
-
-            for match_key, match_data in lineups.items():
-                match_preds = {"home_players": [], "away_players": []}
-                for side, is_home in [("home", True), ("away", False)]:
-                    players = match_data.get(f"{side}_lineup", [])
-                    for p in players:
-                        pred = predict_player_markets(
-                            player_name=p.get("player_name", ""),
-                            player_id=p.get("player_id", 0),
-                            team=match_data.get(f"{side}_team", ""),
-                            opponent=match_data.get(f"{'away' if is_home else 'home'}_team", ""),
-                            position=p.get("position", "M"),
-                            is_home=is_home,
-                            pms=pms,
-                        )
-                        if pred and pred.get("markets"):
-                            match_preds[f"{side}_players"].append(pred)
-                player_preds_all[match_key] = match_preds
-
-            out_path = DATA_DIR / "upcoming" / "player_predictions.json"
-            from config.settings import atomic_write_json as _awj3
-            _awj3(out_path, player_preds_all)
-            total_players = sum(
-                len(m.get("home_players", [])) + len(m.get("away_players", []))
-                for m in player_preds_all.values()
-            )
-            print(f"  Generated player predictions for {total_players} players across {len(player_preds_all)} matches")
-        else:
-            # Fallback: use latest Sofascore data for current season starters
-            print("  No lineups.json found — skipping player predictions (run lineup scraper first)")
-    except Exception as e:
-        print(f"  Player predictions warning: {e}")
-        log.warning(f"Player predictions error: {e}")
-
-    # =========================================================================
-    # Step 22d: Player Prop Odds & Value Scanner
-    # =========================================================================
-    step(22, total_steps, "Fetching Player Prop Odds & Scanning for Value")
-    try:
-        from scripts.betting.player_prop_odds import (
-            fetch_player_prop_odds,
-            save_player_prop_odds,
-            save_value_bets,
-            scan_for_value,
-        )
-        props = fetch_player_prop_odds(use_cache=quick)
-        if props:
-            save_player_prop_odds(props)
-            value_bets = scan_for_value(props)
-            if value_bets:
-                save_value_bets(value_bets)
-                print(f"  Fetched player props for {len(props)} matches")
-                print(f"  Found {len(value_bets)} player prop value bets (avg edge: "
-                      f"{sum(v['edge_pct'] for v in value_bets)/len(value_bets):+.1f}%)")
-            else:
-                print(f"  Fetched player props for {len(props)} matches — no value bets found")
-        else:
-            print("  No player prop odds available")
-    except Exception as e:
-        print(f"  Player prop odds warning: {e}")
-        log.warning(f"Player prop odds error: {e}")
-
-    # =========================================================================
-    # Step 23: Betting Engine
-    # =========================================================================
-    step(23, total_steps, "Running Betting Engine")
-    try:
-        from scripts.betting.betting_unified import generate_betting_slip
-
-        slip = generate_betting_slip(include_parlays=False)
-        if slip:
-            print(f"  Generated betting slip with {slip['summary']['recommended_bets']} bets")
-    except Exception as e:
-        print(f"  Betting engine warning: {e}")
-        log.warning(f"Betting engine error: {e}")
-
-    # =========================================================================
-    # Step 24: Advanced Betting Engine
+    # Step 24: The betting engine (ONE run of it: until 2026-12-06 a "step 23"
+    # ran the whole engine first, on the default bankroll, to print a count)
     # When BETTING_DRY_RUN_FROM_MORNING=true, this step generates CANDIDATES
     # only — no journal write, no archive. Bets commit at T-30 via
     # run_pre_kickoff() so they price against fresh odds + confirmed lineups.
@@ -2422,7 +1958,7 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     # =========================================================================
     candidate_only = os.environ.get("BETTING_DRY_RUN_FROM_MORNING", "false").lower() in ("1", "true", "yes")
     step_label = "Generating Bet Candidates (T-30 will commit)" if candidate_only else "Running Advanced Multi-Market Engine"
-    step(24, total_steps, step_label)
+    step(24, step_label)
     try:
         from scripts.betting.betting_unified import (
             BettingConfig,
@@ -2442,7 +1978,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  If committed: ${total_stake:.2f} total stake")
 
             # Persist candidates so the T-30 stage can re-evaluate them
-            import json
             candidates_payload = {
                 "generated_at": now_utc().isoformat(),
                 "candidates": [
@@ -2459,134 +1994,32 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             cand_path = Path("data/upcoming/betting_candidates.json")
             cand_path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_json(cand_path, candidates_payload, indent=2, default=str)
-            report = None  # downstream parlay/etc steps treat as no-op
+            report = None  # candidates only: the summary below has no report to print
         else:
             report = generate_unified_report(bankroll)
             save_report(report)
             print(f"  Generated unified report with {report['summary']['total_bets']} optimized bets")
             print(f"  Total stake: ${report['summary']['total_stake']:.2f}")
             print(f"  Potential profit: ${report['summary']['total_potential_profit']:.2f}")
-
-            # Archive bets to persistent log so they survive report overwrites
-            if report.get("bets"):
-                _archive_bets(report["bets"], report.get("generated_at", ""))
     except Exception as e:
         print(f"  Advanced engine warning: {e}")
         log.warning(f"Advanced engine error: {e}")
         report = None
 
-    # =========================================================================
-    # Step 25: Parlay Generator
-    # =========================================================================
-    step(25, total_steps, "Generating Parlay Recommendations")
-    try:
-        from scripts.betting.parlay_generator import generate_parlay_report
-        parlay_report = generate_parlay_report(bankroll=bankroll)
-        regenerated = parlay_report.get("regenerated", True)
-        top_picks = parlay_report.get("top_picks", [])
-        if regenerated:
-            print(f"  Generated {parlay_report['total_parlays']} parlays from {parlay_report['total_legs_available']} value legs")
-            if top_picks:
-                print(f"  Top {len(top_picks)} picks selected")
-        else:
-            print(f"  Cached: {parlay_report['total_parlays']} parlays (inputs unchanged)")
-
-        # No Telegram push for parlays (2026-08-27, user decision): a twice-daily
-        # "N parlay picks ready" nudge worked against the Jun-15 parlay guardrail.
-        # Parlays stay computed and visible via /parlays and the dashboard.
-    except Exception as e:
-        print(f"  Parlay generator warning: {e}")
-        log.warning(f"Parlay generator error: {e}")
+    # Step 25 (a parlay generator: a second scan of the slate with "value legs"
+    # of its own, a typed leg score and a Monte Carlo "hit probability" that
+    # sized a Kelly stake) was deleted on 2026-12-05. Graded on the match
+    # record, its 103 listed parlays said 48.2% and won 36.9%, and the stake
+    # grew with the number of legs, where the probability was most wrong.
 
     # =========================================================================
-    # Step 25b: CLV Tracking (Closing Line Value)
+    # Step 28: Fetch Results & Auto-Settle
     # =========================================================================
-    step(25, total_steps, "CLV Tracking — Recording Placements & Computing CLV")
-    try:
-        from scripts.betting.clv_tracker import get_clv_summary, record_bet_placement, track_clv_from_slip
-        n_recorded = record_bet_placement()
-        if n_recorded:
-            print(f"  Recorded {n_recorded} new bet placements")
-        clv_result = track_clv_from_slip()
-        if clv_result.get("new_tracked", 0) > 0:
-            print(f"  Tracked CLV for {clv_result['new_tracked']} bets")
-        summary = get_clv_summary()
-        if summary["total_tracked"] > 0:
-            print(f"  Running CLV: {summary['running_clv_pct']:+.2f}% "
-                  f"({summary['positive_clv_count']}/{summary['total_tracked']} positive)")
-        else:
-            print(f"  No CLV data yet (will populate after matchday)")
-    except Exception as e:
-        print(f"  CLV tracking warning: {e}")
-        log.warning(f"CLV tracking error: {e}")
-
-    # =========================================================================
-    # Step 26: AI Reasoning for Bets (GPT-4o-mini)
-    # =========================================================================
-    step(26, total_steps, "Generating AI Reasoning (GPT-4o-mini)")
-    try:
-        from scripts.prediction.ai_reasoning import generate_bet_reasoning
-
-        if report and report.get("bets"):
-            match_contexts = {}
-            for pred in predictions:
-                match_name = pred.get("match", "")
-                match_contexts[match_name] = {
-                    "probabilities": pred.get("probabilities", {}),
-                    "home_xg": pred.get("home_xg"),
-                    "away_xg": pred.get("away_xg"),
-                    "confidence_level": pred.get("confidence_level", "MEDIUM"),
-                    "intelligence_adjustments": pred.get("intelligence_adjustments", []),
-                    "market_intelligence": pred.get("market_intelligence", {}),
-                }
-                for s in sentiment_results:
-                    if s.match == match_name:
-                        match_contexts[match_name]["home_sentiment"] = s.home_composite
-                        match_contexts[match_name]["away_sentiment"] = s.away_composite
-                        match_contexts[match_name]["sentiment_reasoning"] = s.reasoning[:500]
-
-            reasoning_count = 0
-            for bet in report["bets"]:
-                match_name = bet.get("match", "")
-                context = match_contexts.get(match_name)
-                try:
-                    reasoning = generate_bet_reasoning(bet, context)
-                    bet["ai_reasoning"] = reasoning.get("analysis", "")
-                    bet["ai_confidence"] = reasoning.get("confidence_level", "MEDIUM")
-                    reasoning_count += 1
-                except Exception as re:
-                    log.debug(f"Reasoning failed for {match_name}: {re}")
-
-            if reasoning_count > 0:
-                from scripts.betting.betting_unified import save_report as resave
-                resave(report)
-
-            print(f"  Generated AI reasoning for {reasoning_count}/{len(report['bets'])} bets")
-        else:
-            print(f"  No bets to analyze")
-    except Exception as e:
-        print(f"  AI reasoning warning: {e}")
-        log.warning(f"AI reasoning error: {e}")
-
-    # =========================================================================
-    # Step 27: Apply Italian Market Standards
-    # =========================================================================
-    step(27, total_steps, "Applying Italian Market Standards")
-    try:
-        from scripts.betting.italian_market_standards import apply_all_italian_standards
-
-        results = apply_all_italian_standards()
-        total_converted = sum(r.get("filtered_bets", 0) for r in results.values())
-        print(f"  Applied Italian standards to {len(results)} files")
-        print(f"  {total_converted} bets formatted for SISAL/Italian markets")
-    except Exception as e:
-        print(f"  Italian standards warning: {e}")
-        log.warning(f"Italian standards error: {e}")
-
-    # =========================================================================
-    # Step 28: Fetch Results, Auto-Settle & CLV Tracking
-    # =========================================================================
-    step(28, total_steps, "Fetching Results, Auto-Settling & CLV Tracking")
+    # A bet's closing price is written once, before kickoff, by clv_capture
+    # (the pre-kickoff cycle). A second writer ran here until 2026-12-05: it
+    # looked every settled bet up in the newest odds snapshot by club names
+    # alone and gave a February bet the price of December's fixture.
+    step(28, "Fetching Results & Auto-Settling")
     try:
         from scripts.data.results_fetcher import fetch_and_settle, get_roi_summary
 
@@ -2596,9 +2029,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
                   f"{settlement['won']}W {settlement['lost']}L")
             print(f"  P&L: {'+'if settlement['profit'] > 0 else ''}${settlement['profit']:.2f}")
             print(f"  Balance: ${settlement['new_balance']:.2f}")
-
-            # Mark settled bets in persistent log too
-            _update_placed_bets_log(settlement)
         else:
             print(f"  No pending bets to settle (matches not yet completed)")
 
@@ -2609,49 +2039,20 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
                   f"ROI: {roi['roi']:+.1f}%, "
                   f"Balance: ${roi['current_balance']:.2f}")
 
-        # Show persistent bet log stats
-        log_path = DATA_DIR / "betting" / "placed_bets_log.json"
-        if log_path.exists():
-            with open(log_path) as f:
-                bet_log = json.load(f)
-            pending = sum(1 for b in bet_log if b.get("status") == "pending")
-            settled = sum(1 for b in bet_log if b.get("status") in ("won", "lost"))
-            if pending > 0 or settled > 0:
-                print(f"  Bet log: {len(bet_log)} total, {pending} pending, {settled} settled")
-
-        # CLV tracking
-        try:
-            from scripts.betting.clv_tracker import get_clv_summary, track_clv_for_settled_bets
-
-            history_path = DATA_DIR / "betting" / "history.json"
-            if history_path.exists():
-                with open(history_path) as f:
-                    history = json.load(f)
-                hist_list = (history if isinstance(history, list)
-                             else history.get("settled_bets", history.get("bets", [])))
-                settled_bets = [
-                    b for b in hist_list
-                    if isinstance(b, dict) and b.get("status") in ("won", "lost")
-                ]
-                if settled_bets:
-                    clv_result = track_clv_for_settled_bets(settled_bets)
-                    if clv_result.get("total_tracked", 0) > 0:
-                        print(f"  CLV: {clv_result['running_clv_pct']:+.2f}% "
-                              f"(positive rate: {clv_result['positive_rate']:.0%})")
-        except Exception as clv_e:
-            log.debug(f"CLV tracking: {clv_e}")
-
     except Exception as e:
         print(f"  Results fetcher warning: {e}")
         log.warning(f"Results fetcher error: {e}")
 
     # =========================================================================
-    # Step 29: Feedback Analysis & Weight Optimization
+    # Step 29: Feedback analysis (every archived prediction against its result)
     # =========================================================================
-    step(29, total_steps, "Feedback Analysis & Weight Optimization")
+    # An inverse-Brier "weight optimizer" ran after it until 2026-12-05: it
+    # proposed new blend weights and multipliers for the typed factor lifts,
+    # could never deploy either (advisory since September), and the blend and
+    # the lifts it tuned are gone. A leg's share is the component ledger's.
+    step(29, "Feedback Analysis")
     try:
         from scripts.analysis.feedback_analyzer import run_feedback_analysis
-        from scripts.models.weight_optimizer import run_weight_optimization
 
         fb_analysis = run_feedback_analysis()
         n_settled = fb_analysis.get("n_settled", 0)
@@ -2668,109 +2069,9 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
                 best = min(method_brier.items(), key=lambda x: x[1]["mean_brier"])
                 print(f"  Best method: {best[0]} (Brier: {best[1]['mean_brier']:.4f})")
 
-            # Intelligence effectiveness
-            intel = fb_analysis.get("intelligence_effectiveness", {})
-            for source, data in intel.items():
-                print(f"  Intelligence [{source}]: {data['verdict']} "
-                      f"(helped {data['helped']}/{data['total_applications']})")
-
-        # Run weight optimization
-        opt_result = run_weight_optimization()
-        weights_info = opt_result.get("weights", {})
-        print(f"  Weight status: {weights_info.get('status', 'unknown')}")
-
-        # Factor adjustments
-        factor_info = opt_result.get("factor_adjustments", {})
-        n_adjusted = sum(1 for d in factor_info.get("details", {}).values()
-                         if d.get("action") in ("decay", "boost"))
-        if n_adjusted:
-            print(f"  Factor adjustments: {n_adjusted} factors modified")
-
-        # Calibration
-        cal_info = opt_result.get("calibration", {})
-        cal_status = cal_info.get("status", "unknown")
-        if cal_status == "active":
-            print(f"  Calibration: {cal_info.get('bias', 'unknown')} "
-                  f"(error: {cal_info.get('mean_calibration_error', 0):.3f})")
-        else:
-            print(f"  Calibration: {cal_status}")
-
     except Exception as e:
         print(f"  Feedback analysis warning: {e}")
         log.warning(f"Feedback analysis error: {e}")
-
-    # =========================================================================
-    # Step 29b: Learning Loop (Parallel Analysis Agents)
-    # =========================================================================
-    step(29, total_steps, "Learning Loop (Prediction Audit + Drift + ROI)")
-    try:
-        from scripts.pipeline.learning_loop import run_learning_loop
-        ll_result = run_learning_loop()
-        agents_ok = sum(1 for v in ll_result.values() if v.get("status") == "ok")
-        print(f"  Learning loop: {agents_ok}/3 agents completed successfully")
-        for agent, data in ll_result.items():
-            if data.get("status") == "ok":
-                print(f"    {agent}: {data.get('summary', 'done')}")
-            else:
-                print(f"    {agent}: {data.get('error', 'failed')}")
-    except Exception as e:
-        print(f"  Learning loop warning: {e}")
-        log.warning(f"Learning loop error: {e}")
-
-    # =========================================================================
-    # Step 30: Performance Dashboard
-    # =========================================================================
-    step(30, total_steps, "Performance Dashboard")
-    try:
-        from scripts.analysis.performance_dashboard import generate_dashboard
-        dashboard = generate_dashboard()
-        pa = dashboard.get("prediction_accuracy", {})
-        bp = dashboard.get("betting_performance", {})
-        print(f"  Verified predictions: {pa.get('total_verified', 0)} "
-              f"(accuracy: {pa.get('accuracy', 0):.1%})")
-        print(f"  Betting P&L: ${bp.get('profit', 0):+.2f} "
-              f"(ROI: {bp.get('roi', 0):+.1%})")
-        fd = dashboard.get("feature_drift", {})
-        print(f"  Feature health: {fd.get('healthy', 0)}/{fd.get('total_checked', 0)}")
-    except Exception as e:
-        print(f"  Dashboard warning: {e}")
-        log.warning(f"Dashboard error: {e}")
-
-    # =========================================================================
-    # Step 31 (optional): Model Challenger
-    # =========================================================================
-    if run_challenger:
-        step(31, total_steps, "Model Challenger (Retrain + Validate + Swap)")
-        try:
-            from scripts.models.model_challenger import run_model_challenger
-            ch_result = run_model_challenger()
-            decision = ch_result.get("decision", "unknown")
-            print(f"  Challenger decision: {decision}")
-            if decision == "swap":
-                print(f"  New model metrics: {ch_result.get('new_metrics', {})}")
-            elif decision == "keep":
-                print(f"  Current model still better. Reason: {ch_result.get('reason', '')}")
-        except Exception as e:
-            print(f"  Model challenger warning: {e}")
-            log.warning(f"Model challenger error: {e}")
-
-    # =========================================================================
-    # Step 32: Generate Unified Report
-    # =========================================================================
-    step(32, total_steps, "Unified Report (consolidate all match intelligence)")
-    try:
-        from scripts.prediction.generate_unified_report import generate_unified_report
-        ur = generate_unified_report()
-        match_count = len(ur.get("matches", {}))
-        print(f"  Consolidated {match_count} matches into unified_report.json")
-        avg_sources = sum(
-            m.get("_data_sources", 0)
-            for m in ur.get("matches", {}).values()
-        ) / max(match_count, 1)
-        print(f"  Average data sources per match: {avg_sources:.1f}")
-    except Exception as e:
-        print(f"  Unified report warning: {e}")
-        log.warning(f"Unified report error: {e}")
 
     # =========================================================================
     # Final Summary
@@ -2820,7 +2121,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
     output_files = [
         "data/quality_report.json",
         "data/quality/correlation_report.json",
-        "data/squads/current_squads.json",
         "data/upcoming/odds.json",
         "data/upcoming/odds_totals.json",
         "data/upcoming/odds_spreads.json",
@@ -2829,37 +2129,17 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
         "data/upcoming/odds_bookmakers.json",
         "data/upcoming/bookmaker_analysis.json",
         "data/upcoming/odds_movement.json",
-        "data/upcoming/cross_market_signals.json",
-        "data/upcoming/market_intelligence.json",
         "data/upcoming/predictions.json",
-        "data/upcoming/sentiment_analysis.json",
-        "data/upcoming/player_analysis.json",
         "data/upcoming/goal_predictions.json",
-        "data/upcoming/margin_predictions.json",
-        "data/upcoming/cards_predictions.json",
-        "data/upcoming/btts_predictions.json",
-        "data/upcoming/corners_predictions.json",
-        "data/upcoming/over_under_bets.json",
-        "data/upcoming/handicap_bets.json",
-        "data/upcoming/cards_bets.json",
-        "data/upcoming/btts_corners_bets.json",
         "data/upcoming/standings.json",
         "data/upcoming/h2h_upcoming.json",
         "data/upcoming/extended_markets.json",
-        "data/upcoming/unified_report.json",
-        "data/upcoming/player_props.json",
         "data/upcoming/results.json",
-        "data/betting/betting_slip.json",
         "data/upcoming/unified_bet_slip.json",
         "data/betting/history.json",
         "data/betting/bankroll.json",
-        "data/betting/clv_history.json",
         "data/upcoming/predictions_archive.json",
         "data/feedback/analysis.json",
-        "data/feedback/optimized_weights.json",
-        "data/feedback/factor_adjustments.json",
-        "data/feedback/calibration_curve.json",
-        "data/performance_dashboard.json",
     ]
 
     base_path = Path(__file__).parent.parent.parent
@@ -2871,15 +2151,6 @@ def run_pipeline(quick: bool = False, bankroll: float = 1000.0, snapshot_only: b
             print(f"  {f} ({size:,} bytes)")
         else:
             print(f"  {f} (not found)")
-
-    print("\n" + "=" * 70)
-    print(" NEXT STEPS")
-    print("=" * 70)
-    print("\n  1. Review the betting recommendations above")
-    print("  2. Compare with bookmaker odds for value")
-    print("  3. Place bets with recommended stakes")
-    print("  4. Track results with: python3 scripts/analysis/performance_tracker.py")
-    print("  5. Run --snapshot-only 3-4x daily for temporal depth")
 
     # Post-pipeline data validation — catch issues before they reach users
     try:
@@ -2953,21 +2224,20 @@ def main():
     parser.add_argument("--bankroll", type=float, default=0,
                        help="Bankroll amount (default: 0 = auto-load from journal)")
     parser.add_argument("--snapshot-only", action="store_true",
-                       help="Only run Steps 1-6 (fetch + snapshot + squads, ~6 credits)")
+                       help="Only run Steps 1-6 (fetch + snapshot, one odds fetch)")
     parser.add_argument("--pre-kickoff", action="store_true",
                        help="Pre-kickoff mode: fetch lineups + quick predictions (~25s)")
     parser.add_argument("--live-monitor", action="store_true",
                        help="Live match monitor: poll scores + odds every 15 min")
     parser.add_argument("--live-once", action="store_true",
-                       help="Live monitor: single poll (2 API calls)")
+                       help="Live monitor: single poll (2 Odds API calls per live league; none on lean)")
     parser.add_argument("--live-status", action="store_true",
                        help="Show current live monitoring status")
     parser.add_argument("--no-parallel", action="store_true",
                        help="Disable parallel data collection (debug mode)")
-    parser.add_argument("--challenger", action="store_true",
-                       help="Run model challenger after pipeline (retrain + validate + swap)")
     parser.add_argument("--incremental", action="store_true",
-                       help="Incremental refresh: only new results, fresh odds if stale, new predictions (~4 credits)")
+                       help="Incremental refresh: only new results, fresh odds if stale "
+                            "(full Odds API profile only), new predictions")
     from config.leagues import ACTIVE_LEAGUES as _AL
     _default_leagues = ",".join(_AL)
     parser.add_argument("--leagues", type=str, default=_default_leagues,
@@ -2989,7 +2259,8 @@ def main():
         leagues = ["serie_a"]
 
     if args.live_monitor or args.live_once:
-        # In-play polling burns ~24 Odds-API credits/matchday and is only worth
+        # In-play polling bills 5 Odds-API credits a poll per league in play on
+        # the full profile (scores 2 + odds 3; nothing on lean) and is only worth
         # it if betting LIVE. Gated off by default (LIVE_MONITORING=1 to enable)
         # so it can't silently resume when the Odds API key is renewed.
         if os.environ.get("LIVE_MONITORING", "0") != "1":
@@ -3013,7 +2284,6 @@ def main():
             quick=args.quick, bankroll=args.bankroll,
             snapshot_only=args.snapshot_only,
             no_parallel=args.no_parallel,
-            run_challenger=args.challenger,
             leagues=leagues,
         )
 

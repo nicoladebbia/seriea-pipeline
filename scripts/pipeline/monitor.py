@@ -8,11 +8,9 @@ instead of after 16 days.
 Checks:
   1. All existing health_check checks (data freshness, models, betting, system)
   2. Odds API key alive? (GET /v4/sports/ — costs 0 requests)
-  3. Gemini + Groq API keys alive? (minimal ping requests)
-  3. Perplexity API key alive? (tiny chat completion)
-  4. Last successful pipeline run age (from pipeline_state.json)
-  5. Last successful odds fetch age (from api_usage.json)
-  6. Pending bets past match time (placed_bets.json entries > 3h old)
+  3. Last successful pipeline run age (from pipeline_state.json)
+  4. Last successful odds fetch age (from api_usage.json)
+  5. Pending bets past match time (journal entries > 3h past kickoff)
 
 Outputs:
   - data/monitoring/health_status.json  (always written)
@@ -31,13 +29,13 @@ import json
 import logging
 import os
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Dict
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from config.settings import DATA_DIR, PROJECT_ROOT, atomic_write_json
+from config.settings import DATA_DIR, PROJECT_ROOT, atomic_write_json, in_test_process
 from scripts.pipeline.health_check import run_health_check
 from scripts.utils.json_utils import load_json_safe
 from scripts.utils.match_timing import now_local, now_utc
@@ -50,21 +48,25 @@ STATUS_FILE = DATA_DIR / "monitoring" / "health_status.json"
 # ─── Thresholds ───
 MAX_PIPELINE_RUN_AGE_HOURS = 36      # Pipeline should run at least daily
 MAX_ODDS_FETCH_AGE_HOURS = 24        # Odds fetched at least once per day
+# football-data.co.uk refreshes fixtures.csv on Tuesdays and Fridays: the longest
+# gap between two files is Friday to Tuesday, four days, plus half a day of slack.
+FREE_FILE_MAX_AGE_HOURS = 4 * 24 + 12
 PENDING_BET_STALE_HOURS = 3          # Bets older than 3h should be settled
 
 # ─── Logging ───
-LOG_DIR.mkdir(parents=True, exist_ok=True)
-
 log = logging.getLogger("monitor")
 log.setLevel(logging.INFO)
 log.propagate = False
 
 if not log.handlers:
-    _file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
-    _file_handler.setFormatter(logging.Formatter(
-        "%(asctime)s [%(levelname)s] %(message)s"
-    ))
-    log.addHandler(_file_handler)
+    # No file in a test process: importing the monitor must not open the live log.
+    if not in_test_process():
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        _file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
+        _file_handler.setFormatter(logging.Formatter(
+            "%(asctime)s [%(levelname)s] %(message)s"
+        ))
+        log.addHandler(_file_handler)
 
     _console_handler = logging.StreamHandler()
     _console_handler.setFormatter(logging.Formatter(
@@ -113,7 +115,14 @@ def check_odds_api_key() -> Dict:
 
     key = _load_env_key("ODDS_API_KEY")
     if not key:
-        return {"status": "CRITICAL", "detail": "ODDS_API_KEY not set"}
+        # A WARNING with its consequence, not CRITICAL: running without a key is
+        # a mode the system is built for (odds_fetcher prices the slate from the
+        # free football-data.co.uk file), and a permanent CRITICAL hides the next
+        # real one. A key that is SET and refused stays CRITICAL below.
+        return {"status": "WARNING", "keyless": True,
+                "detail": ("ODDS_API_KEY not set: prices come from football-data.co.uk's free file "
+                           "(refreshed Tue/Fri, no 1.5 line), which nobody can bet at, so every bet is "
+                           "PAPER and no market can earn real stakes until a key is in .env")}
 
     url = f"https://api.the-odds-api.com/v4/sports/?apiKey={key}"
     try:
@@ -125,15 +134,19 @@ def check_odds_api_key() -> Dict:
                     remaining_int = int(remaining)
                 except (TypeError, ValueError):
                     remaining_int = None
+                from config.settings import ODDS_API_MONTHLY_CREDITS, ODDS_API_SOFT_STOP
                 if remaining_int is not None and remaining_int <= 0:
                     status = "CRITICAL"
-                    detail = f"Odds API quota EXHAUSTED ({remaining} requests remaining)"
-                elif remaining_int is not None and remaining_int < 50:
+                    detail = (f"Odds API quota EXHAUSTED ({remaining} of "
+                              f"{ODDS_API_MONTHLY_CREDITS} credits remaining)")
+                elif remaining_int is not None and remaining_int < ODDS_API_SOFT_STOP:
                     status = "WARNING"
-                    detail = f"Odds API quota low ({remaining} requests remaining)"
+                    detail = (f"Odds API quota low ({remaining} of {ODDS_API_MONTHLY_CREDITS} credits "
+                              f"remaining, soft stop {ODDS_API_SOFT_STOP}: only the T-30 and closing "
+                              f"captures still run)")
                 else:
                     status = "OK"
-                    detail = f"Key valid, {remaining} requests remaining"
+                    detail = f"Key valid, {remaining} of {ODDS_API_MONTHLY_CREDITS} credits remaining"
                 return {
                     "status": status,
                     "detail": detail,
@@ -146,83 +159,6 @@ def check_odds_api_key() -> Dict:
         return {"status": "WARNING", "detail": f"HTTP {e.code}: {e.reason}"}
     except Exception as e:
         return {"status": "WARNING", "detail": f"Connection failed: {e}"}
-
-
-def check_gemini_api_key() -> Dict:
-    """Validate the Google Gemini API key with a minimal request."""
-    key = _load_env_key("GOOGLE_GEMINI_KEY")
-    if not key:
-        return {"status": "WARNING", "detail": "GOOGLE_GEMINI_KEY not set (optional)"}
-
-    try:
-        from google import genai
-        client = genai.Client(api_key=key)
-        from google.genai import types as genai_types
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents="Say OK.",
-            config=genai_types.GenerateContentConfig(
-                max_output_tokens=10,
-                thinking_config=genai_types.ThinkingConfig(thinking_budget=0),
-            ),
-        )
-        if response.text is not None:
-            return {"status": "OK", "detail": "Gemini key valid"}
-        return {"status": "WARNING", "detail": "Gemini returned empty response"}
-    except Exception as e:
-        err = str(e)
-        if "401" in err or "403" in err or "INVALID" in err.upper() or "API_KEY" in err.upper():
-            return {"status": "CRITICAL", "detail": f"Gemini key INVALID: {err[:80]}"}
-        if "429" in err:
-            return {"status": "OK", "detail": "Gemini key valid (rate limited)"}
-        # Google-side availability, not our key. A 503 UNAVAILABLE / "model is
-        # overloaded" means Google authenticated us and then declined to serve --
-        # exactly as much proof the key works as a 429. Reporting it as WARNING
-        # pinned a permanent yellow banner on /analytics for a condition nobody
-        # here can act on, which is the failure mode the weekly-refresh fix
-        # (efac03d) named: a step that cannot succeed must be a watch, not a gate.
-        upper = err.upper()
-        if any(code in err for code in ("500", "502", "503", "504")) or \
-                "UNAVAILABLE" in upper or "OVERLOADED" in upper:
-            return {"status": "OK", "detail": f"Gemini key valid (service busy: {err[:60]})"}
-        return {"status": "WARNING", "detail": f"Gemini check failed: {err[:80]}"}
-
-
-def check_groq_api_key() -> Dict:
-    """Validate the Groq API key with a minimal request.
-
-    Gated on RUN_SENTIMENT: sentiment has been default-OFF since 2026-05-06
-    and nothing else calls Groq, so a key problem for a disabled feature must
-    not page — it was the channel's only CRITICAL on go-live morning, over a
-    feature that cannot run. Flipping RUN_SENTIMENT=1 re-arms the probe.
-    """
-    if os.environ.get("RUN_SENTIMENT", "").lower() not in ("1", "true", "yes"):
-        return {"status": "OK",
-                "detail": "sentiment disabled (RUN_SENTIMENT unset) — key not probed"}
-    key = _load_env_key("GROQ_API_KEY")
-    if not key:
-        return {"status": "WARNING", "detail": "GROQ_API_KEY not set (optional)"}
-
-    try:
-        from groq import Groq
-        client = Groq(api_key=key)
-        # List models rather than completing against a named one. The old probe
-        # hardcoded llama-3.3-70b-versatile, which Groq decommissioned — the
-        # check then reported a 404 every 30 minutes about a PERFECTLY VALID
-        # key, because it was asking a question that rots. A key is valid if the
-        # provider will talk to it; that is what this asks. It also costs no
-        # tokens, which matters for a check on a 30-minute timer.
-        models = getattr(client.models.list(), "data", None) or []
-        if models:
-            return {"status": "OK", "detail": f"Groq key valid ({len(models)} models)"}
-        return {"status": "WARNING", "detail": "Groq key valid but no models listed"}
-    except Exception as e:
-        err = str(e)
-        if "401" in err or "403" in err:
-            return {"status": "CRITICAL", "detail": f"Groq key INVALID: {err[:80]}"}
-        if "429" in err:
-            return {"status": "OK", "detail": "Groq key valid (rate limited)"}
-        return {"status": "WARNING", "detail": f"Groq check failed: {err[:80]}"}
 
 
 def check_pipeline_staleness() -> Dict:
@@ -251,6 +187,50 @@ def check_pipeline_staleness() -> Dict:
     }
 
 
+def _lean_odds_not_due() -> str | None:
+    """Why no odds fetch is owed right now on the lean Odds API profile, or None
+    when one is owed (always None on the full profile, which fetches every day).
+
+    Lean buys odds only on a morning run with a kickoff inside
+    LEAN_DASHBOARD_LOOKAHEAD_HOURS — of a league it buys prices for
+    (odds_fetcher.buys_prices_for: active AND bet) — then at T-30 and at the close. A quiet
+    midweek is days without a fetch BY DESIGN, so the once-a-day threshold
+    would sit in the health channel as a permanent false alarm. A fetch is owed
+    from the first morning run that had the next kickoff inside the lookahead.
+    A calendar that cannot name the next kickoff is "unknown", and unknown
+    falls through to the threshold (fail closed).
+    """
+    try:
+        from config.settings import DAILY_RUN_HOURS, LEAN_DASHBOARD_LOOKAHEAD_HOURS
+        from scripts.data.odds_fetcher import buys_prices_for, is_lean
+        from scripts.utils.match_timing import _load_sofascore_fixtures, to_utc
+    except ImportError as e:
+        log.warning("lean odds-due check unavailable: %s", e)
+        return None
+    if not is_lean():
+        return None
+    try:
+        fixtures = _load_sofascore_fixtures(now_utc(), horizon_days=None)
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        log.warning("lean odds-due check: fixture calendar unreadable: %s", e)
+        return None
+    # An active league whose betting is gated has kickoffs and no fetch owed.
+    bought = {league: buys_prices_for(league) for league in {str(f.get("league") or "") for f in fixtures}}
+    kickoffs = [to_utc(f.get("commence_time")) for f in fixtures if bought[str(f.get("league") or "")]]
+    upcoming = [k for k in kickoffs if k is not None]
+    if not upcoming:
+        return None
+    next_kickoff = min(upcoming)
+    local_now = now_local()
+    last_morning = local_now.replace(hour=DAILY_RUN_HOURS["morning"], minute=0, second=0, microsecond=0)
+    if last_morning > local_now:
+        last_morning -= timedelta(days=1)
+    if next_kickoff - last_morning <= timedelta(hours=LEAN_DASHBOARD_LOOKAHEAD_HOURS):
+        return None
+    return (f"lean Odds API profile: no fetch is owed — the next kickoff ({next_kickoff:%Y-%m-%d %H:%M} UTC) was "
+            f"more than {LEAN_DASHBOARD_LOOKAHEAD_HOURS}h away at the last morning run")
+
+
 def check_odds_fetch_staleness() -> Dict:
     """Check when odds were last fetched, using both pipeline_state and api_usage."""
     state = load_json_safe(DATA_DIR / "pipeline_state.json")
@@ -273,7 +253,32 @@ def check_odds_fetch_staleness() -> Dict:
     if age < 0:
         return {"status": "WARNING", "detail": "No odds fetch recorded", "last_fetch": None}
 
+    # Without a key the prices are the free file's and `last_odds_fetch` is the
+    # moment the SITE sampled them: held to the site's cadence, not to "once a
+    # day" (a warning every Saturday-to-Monday that nothing here can clear).
+    # With a key set, the free file as last source means the API is failing,
+    # and the daily threshold below says so.
+    from scripts.data.fd_fixture_odds import SOURCE as _FREE_FILE
+    if state.get("last_odds_source") == _FREE_FILE and not _load_env_key("ODDS_API_KEY"):
+        stale = age > FREE_FILE_MAX_AGE_HOURS
+        return {
+            "status": "WARNING" if stale else "OK",
+            "detail": (f"No Odds API key: prices are {_FREE_FILE}'s free file, sampled {age:.1f}h ago "
+                       + (f"(older than its Tue/Fri refresh allows: threshold {FREE_FILE_MAX_AGE_HOURS}h)"
+                          if stale else "(the site refreshes it Tue/Fri; paper only)")),
+            "last_fetch": last_fetch,
+            "age_hours": round(age, 1),
+        }
+
     if age > MAX_ODDS_FETCH_AGE_HOURS:
+        not_due = _lean_odds_not_due()
+        if not_due:
+            return {
+                "status": "OK",
+                "detail": f"Last fetch {age:.1f}h ago; {not_due}",
+                "last_fetch": last_fetch,
+                "age_hours": round(age, 1),
+            }
         return {
             "status": "WARNING",
             "detail": f"Last odds fetch {age:.1f}h ago (threshold: {MAX_ODDS_FETCH_AGE_HOURS}h)",
@@ -292,8 +297,7 @@ def check_odds_fetch_staleness() -> Dict:
 def check_pending_bets() -> Dict:
     """Check for placed bets whose matches should have finished (>3h past kickoff).
 
-    Uses bet_journal.json (source of truth for bet status) instead of
-    placed_bets.json (which is a CLV tracking log that persists after settlement).
+    Read from bet_journal.json: the one record of a bet and its status.
     """
     # Use journal for actual pending status
     journal = load_json_safe(DATA_DIR / "betting" / "bet_journal.json")
@@ -542,47 +546,6 @@ def run_monitor() -> Dict:
         result["issues"].append(("WARNING", f"[odds_api] {odds_api['detail']}"))
     log.info(f"  Odds API: {odds_api['status']} — {odds_api['detail']}")
 
-    # 3. Web Search API keys (Gemini primary, Groq fallback)
-    log.info("Checking Gemini API key...")
-    gemini = check_gemini_api_key()
-    result["checks"]["gemini_api_key"] = gemini
-    if gemini["status"] == "CRITICAL":
-        result["issues"].append(("CRITICAL", f"[gemini] {gemini['detail']}"))
-    elif gemini["status"] == "WARNING":
-        result["issues"].append(("WARNING", f"[gemini] {gemini['detail']}"))
-    log.info(f"  Gemini: {gemini['status']} — {gemini['detail']}")
-
-    log.info("Checking Groq API key...")
-    groq_check = check_groq_api_key()
-    result["checks"]["groq_api_key"] = groq_check
-    if groq_check["status"] == "CRITICAL":
-        result["issues"].append(("CRITICAL", f"[groq] {groq_check['detail']}"))
-    elif groq_check["status"] == "WARNING":
-        result["issues"].append(("WARNING", f"[groq] {groq_check['detail']}"))
-    log.info(f"  Groq: {groq_check['status']} — {groq_check['detail']}")
-
-    # 3b. API usage limits
-    log.info("Checking API usage limits...")
-    try:
-        from scripts.prediction.sentiment_analyzer import _usage_tracker
-        usage = _usage_tracker.get_status()
-        result["checks"]["api_usage"] = usage
-        for provider, info in usage.items():
-            pct = info.get("pct_used", 0)
-            remaining = info.get("remaining", 0)
-            period = info.get("period", "?")
-            if pct >= 95:
-                result["issues"].append(("CRITICAL",
-                    f"[api_usage] {provider} {period} limit EXHAUSTED: "
-                    f"{info['used']}/{info['limit']} ({pct}%) — sentiment will use fallback"))
-            elif pct >= 80:
-                result["issues"].append(("WARNING",
-                    f"[api_usage] {provider} {period} usage high: "
-                    f"{info['used']}/{info['limit']} ({pct}%), {remaining} remaining"))
-            log.info(f"  {provider}: {info['used']}/{info['limit']} {period} ({pct}% used)")
-    except Exception as e:
-        log.debug(f"API usage check skipped: {e}")
-
     # 4. Pipeline staleness
     log.info("Checking pipeline staleness...")
     pipeline = check_pipeline_staleness()
@@ -724,6 +687,8 @@ def print_monitor_result(result: Dict):
     print("=" * 60)
 
     for name, check in result["checks"].items():
+        if "status" not in check:
+            continue  # a raw table, not a check
         check_status = check.get("status", "?")
         detail = check.get("detail", "")
         check_icon = {"OK": "[OK]", "HEALTHY": "[OK]", "WARNING": "[!!]", "CRITICAL": "[XX]"}.get(

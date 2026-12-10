@@ -1,17 +1,87 @@
 """
 Module: config/settings.py
-Purpose: Global configuration constants for FBref scraping, HTTP requests, seasons, paths, and league parameters
+Purpose: Global configuration constants: paths, seasons, league parameters, staking, the browser headers a scraper sends
 Inputs:  None (static configuration)
-Outputs: Constants for FBREF_BASE_URL, DATA_DIR, SEASONS, REQUEST_DELAY_SECONDS, HEADERS, etc.
-Called by: All modules needing path resolution, HTTP config, or season lists
+Outputs: Constants such as DATA_DIR, SEASONS, HEADERS, KELLY_FRACTION, and the path / season helpers
+Called by: All modules needing path resolution, season lists or the shared settings
 Depends on: stdlib only (base layer — nothing in this repo may be imported here)
 """
 
 import logging
+import math
 import os
 import re
+import sys
 from datetime import date
 from pathlib import Path
+
+
+# Set by tests/conftest.py before any project module is imported, and inherited by every
+# child a test starts: PYTEST_CURRENT_TEST is not in a child started outside a test
+# body, or by a test that took it out of the environment, and `env_value` hands such a
+# child this machine's keys (the suite blanks the names; the file still holds them).
+TEST_RUN_ENV = "SERIEA_TEST_RUN"
+
+
+def in_test_process() -> bool:
+    """True inside a pytest run: while a test body runs AND while pytest collects.
+
+    PYTEST_CURRENT_TEST exists only while a test runs (a child spawned by a
+    test inherits it); `pytest` in sys.modules also covers the imports pytest
+    makes during collection. A module that opens a log file at import asks
+    this first: until 2026-12-04 importing scheduler / monitor / telegram_bot
+    / logging_config from a test created and held open the real
+    logs/*.log, so anything a test logged through them landed in the live
+    log. No production module imports pytest.
+    """
+    return (
+        bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        or "pytest" in sys.modules
+        or bool(os.environ.get(TEST_RUN_ENV))
+    )
+
+
+# The file this machine's credentials are typed into (gitignored).
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+
+
+def _env_file_values() -> dict[str, str]:
+    """NAME -> value for every assignment in `.env` as it stands now (the last one of a
+    name wins, quotes dropped, malformed lines skipped); {} with no file."""
+    try:
+        text = ENV_FILE.read_text()
+    except OSError:
+        return {}
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip().removeprefix("export ").strip()
+        if key:
+            values[key] = val.strip().strip("'\"")
+    return values
+
+
+def env_value(name: str) -> str:
+    """A credential by name, for a process that may outlive an edit of `.env`.
+
+    A value in the environment wins. With none, or an EMPTY one (what python-dotenv
+    leaves in the environment for `NAME=` with nothing typed after it yet), the file
+    is read as it stands NOW: a key typed in while the dashboard, the bot or the live
+    loop is running is found without a restart. For one day (2026-12-07) an empty
+    name in the environment was the answer, so a dashboard started on a `.env` of
+    empty assignments said "not configured" for a token filled in afterwards.
+
+    Never the file in a test process (`in_test_process`; a child a test starts
+    inherits PYTEST_CURRENT_TEST): the suite blanks every credential name so that no
+    test sees this machine's keys, and the file would hand them straight back.
+    """
+    value = os.environ.get(name, "")
+    if value or in_test_process():
+        return value
+    return _env_file_values().get(name, "")
 
 
 def _load_dotenv_once() -> None:
@@ -25,18 +95,8 @@ def _load_dotenv_once() -> None:
     File-based keys (config/api_keys.json) never noticed because they don't use
     env. Stdlib parse, no python-dotenv dependency; malformed lines skipped.
     """
-    env_path = Path(__file__).resolve().parent.parent / ".env"
-    try:
-        text = env_path.read_text()
-    except OSError:
-        return
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        key, val = key.strip(), val.strip().strip("'\"")
-        if key and val and key not in os.environ:
+    for key, val in _env_file_values().items():
+        if val and key not in os.environ:
             os.environ[key] = val
 
 
@@ -60,6 +120,28 @@ def get_current_season() -> str:
     return f"{today.year - 1}-{today.year}"
 
 
+# The summer transfer window's first day (month, day).
+SUMMER_WINDOW_OPENS = (6, 1)
+
+
+def transfer_season(today: date | None = None) -> str:
+    """The season the transfer market is working on (e.g. '2027-2028').
+
+    The season being played and, from the day the summer window opens, the one
+    about to start: June's signings belong to it two months before
+    `get_current_season()` turns on 1 August.
+
+    Every `season` default on the transfer path is this. It was the literal
+    "2026-2027" in the launchd job, three dashboard routes and the functions
+    behind them: right for one year, then last season's squads re-read twice a
+    day outside every window, with nothing in a log to say so
+    (tests/test_no_season_literals_in_paths.py fails on the next one).
+    """
+    today = today or date.today()
+    first = today.year if (today.month, today.day) >= SUMMER_WINDOW_OPENS else today.year - 1
+    return f"{first}-{first + 1}"
+
+
 def season_file_suffix(season: str | None = None) -> str:
     """The season as it appears in filenames: "2026_2027" for "2026-2027".
 
@@ -71,8 +153,7 @@ def season_file_suffix(season: str | None = None) -> str:
     return (season or get_current_season()).replace("-", "_")
 
 
-def latest_season_with_results(df, season_col: str = "season",
-                               result_col: str = "home_score"):
+def latest_season_with_results(df, season_col: str = "season", result_col: str = "home_score"):
     """Return the latest season that actually has PLAYED matches, or None.
 
     The counterpart to `get_current_season()`, and the correct choice for every
@@ -128,13 +209,17 @@ class SecretRedactingFilter(logging.Filter):
         never told about
     """
 
-    _PARAM_RE = re.compile(
-        r"(?i)\b(apikey|api_key|token|access_token|auth|key)=([^&\s\"']+)"
-    )
+    _PARAM_RE = re.compile(r"(?i)\b(apikey|api_key|token|access_token|auth|key)=([^&\s\"']+)")
     _SECRET_ENV_VARS = (
-        "ODDS_API_KEY", "OPENAI_API_KEY", "PERPLEXITY_API_KEY",
-        "APIFOOTBALL_KEY", "FOOTBALLDATA_KEY", "ANTHROPIC_API_KEY",
-        "TELEGRAM_BOT_TOKEN", "GOOGLE_GEMINI_KEY", "GROQ_API_KEY",
+        "ODDS_API_KEY",
+        "OPENAI_API_KEY",
+        "PERPLEXITY_API_KEY",
+        "APIFOOTBALL_KEY",
+        "FOOTBALLDATA_KEY",
+        "ANTHROPIC_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "GOOGLE_GEMINI_KEY",
+        "GROQ_API_KEY",
         "FLASK_SECRET_KEY",
     )
     # Short values would turn every log line into <redacted> soup.
@@ -219,6 +304,7 @@ def install_secret_redaction(logger: "logging.Logger | None" = None) -> None:
                 # nothing is lost except the secret.
                 if record.exc_info:
                     import traceback as _tb
+
                     ei = record.exc_info
                     if isinstance(ei, BaseException):
                         ei = (type(ei), ei, ei.__traceback__)
@@ -245,16 +331,8 @@ def install_secret_redaction(logger: "logging.Logger | None" = None) -> None:
             handler.addFilter(SecretRedactingFilter())
 
 
-# FBref
-FBREF_BASE_URL = "https://fbref.com"
-SERIE_A_COMP_ID = 11
-
-# HTTP
-REQUEST_DELAY_SECONDS = 12  # Conservative for historical backfill (revert to 6 after)
-REQUEST_TIMEOUT = 30
-MAX_RETRIES = 5
-BACKOFF_FACTOR = 2  # exponential: 4s, 8s, 16s, 32s, 64s
-MAX_BACKOFF = 60
+# HTTP: the browser headers a scraper sends (Transfermarkt). Each client keeps
+# its own pacing and retry rule beside its requests.
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -313,24 +391,21 @@ ROLLING_WINDOW = 5  # Default single rolling window for feature engineering
 # Paths (relative to project root)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
-RAW_HTML_DIR = DATA_DIR / "raw" / "html"
-RAW_FIXTURES_DIR = DATA_DIR / "raw" / "fixtures"
 PARSED_DIR = DATA_DIR / "parsed"
 FEATURES_DIR = DATA_DIR / "features"
 MODELS_DIR = DATA_DIR / "models"
 UPCOMING_DIR = DATA_DIR / "upcoming"
 BETTING_DIR = DATA_DIR / "betting"
-BANKROLL_DIR = DATA_DIR / "bankroll"
 LIVE_DIR = DATA_DIR / "live"
-REGISTRY_PATH = DATA_DIR / "registry.json"
 
 # ---------------------------------------------------------------------------
 # Staking — ONE definition (2026-09-06). Until then twelve files each carried
 # their own kelly literal: production was 0.15 while five modules said 0.10
 # "synced with production" and the parlay code disagreed with itself (0.05 in
-# the generator, 0.10 in the advisor). Every module that sizes a bet, backtests
-# a stake or reports the fraction imports these; a lowercase `kelly_fraction =
-# 0.xx` literal anywhere else fails tests/test_staking_config.py.
+# a generator deleted on 2026-12-05, 0.10 in the advisor). Every module that
+# sizes a bet, backtests a stake or reports the fraction imports these; a
+# lowercase `kelly_fraction = 0.xx` literal anywhere else fails
+# tests/test_staking_config.py.
 # Nicola's 2026-09-05 decision: Kelly 0.15, cap 2.5% on singles — the ceiling
 # the incumbent ladder in market_promotion.py unlocks, not today's stake.
 # ---------------------------------------------------------------------------
@@ -338,15 +413,172 @@ KELLY_FRACTION = 0.15
 MAX_STAKE_PCT = 2.5
 LEAGUE_KELLY_FRACTIONS = {
     "serie_a": KELLY_FRACTION,  # live production. 0.05 Apr–Sep 2026 (EUR 5–10 a bet); 3x on
-                                # 2026-09-05 on the settled O/U record (1.5: +10.5% ROI n=47,
-                                # CLV +2.4; 2.5: CLV +4.8) — worst drawdown so far -5.4%.
-    "premier_league": 0.12,     # one notch tighter (0.8x SA) — pending 50+ EPL settled bets
+    # 2026-09-05 on the settled O/U record (1.5: +10.5% ROI n=47,
+    # CLV +2.4; 2.5: CLV +4.8) — worst drawdown so far -5.4%.
+    "premier_league": 0.12,  # one notch tighter (0.8x SA) — pending 50+ EPL settled bets
 }
-PARLAY_KELLY_FRACTION = 0.05  # multi-leg: edge estimation is noisier than on singles
+# The chat advisor's build_parlay tool (a person combining bets of the engine's
+# own slip) is the one reader: edge estimation is noisier on a multiple.
+PARLAY_KELLY_FRACTION = 0.05
 
-# Existing data (from old project)
-OLD_PROJECT_ROOT = PROJECT_ROOT.parent
-OLD_HTML_DIR = OLD_PROJECT_ROOT / "season_2024_2025"
+# ---------------------------------------------------------------------------
+# The Odds API plan — ONE definition (2026-12-04). The plan size is the only
+# setting: the stops, the daily guide, the pacing tolerance and the stage
+# profile all derive from ODDS_API_MONTHLY_CREDITS. Until then the paid plan was
+# written into the fetcher, the web app, two templates and a docstring, and the
+# stops were absolute numbers that only made sense on that plan. A plan literal
+# anywhere else fails tests/test_odds_plan.py.
+#
+# Billing, from the-odds-api.com usage guide (read 2026-12-04):
+#   bulk  /sports/{sport}/odds        = markets SPECIFIED x regions
+#                                       (free when no events come back)
+#   event /events/{id}/odds           = unique markets RETURNED x regions
+#   /sports, /sports/{sport}/events   = free
+#   /scores                           = 2 with daysFrom, else 1 (no longer called:
+#                                       results come from ESPN, see results_fetcher)
+# ---------------------------------------------------------------------------
+ODDS_API_FREE_PLAN_CREDITS = 500
+
+
+def _env_int(name: str, default: int) -> int:
+    """An integer setting from the environment; a blank or malformed value falls
+    back to the default with a warning instead of crashing every import."""
+    raw = (os.environ.get(name) or "").strip().replace("_", "").replace(",", "")
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logging.getLogger(__name__).warning("%s=%r is not an integer; using %d", name, raw, default)
+        return default
+    if value <= 0:
+        logging.getLogger(__name__).warning("%s=%r must be positive; using %d", name, raw, default)
+        return default
+    return value
+
+
+ODDS_API_MONTHLY_CREDITS = _env_int("ODDS_API_MONTHLY_CREDITS", ODDS_API_FREE_PLAN_CREDITS)
+
+# One region. Every cost below is (markets x regions); a second region doubles all of it.
+ODDS_API_REGIONS = "eu"
+_ODDS_API_N_REGIONS = len(ODDS_API_REGIONS.split(","))
+
+# The lean money path, per capture: ONE bulk request for h2h + totals (O/U 2.5 is
+# a bulk `totals` line) and `alternate_totals` (the O/U 1.5 line) for the events
+# of the kickoff slot only.
+LEAN_BULK_MARKETS = ("h2h", "totals")
+LEAN_EVENT_MARKET = "alternate_totals"
+SERIE_A_MATCHES_PER_ROUND = 10
+
+
+def lean_capture_cost(n_events: int) -> int:
+    """Credits one lean capture bills: the bulk request plus one event market per event."""
+    return (len(LEAN_BULK_MARKETS) + n_events) * _ODDS_API_N_REGIONS
+
+
+# A whole round kicking off together (the last matchday): the dearest single capture.
+ODDS_API_SLOT_CAPTURE_MAX = lean_capture_cost(SERIE_A_MATCHES_PER_ROUND)
+# A round with every match in its own slot, T-30 capture + closing capture each:
+# the dearest money path a round can have.
+ODDS_API_ROUND_MONEY_PATH_MAX = SERIE_A_MATCHES_PER_ROUND * 2 * lean_capture_cost(1)
+
+# Stops are a FRACTION of the plan with an absolute FLOOR. The fractions are the
+# ones the paid plan ran on (hard 0.5%, soft 2%, daily guide 5% of the monthly
+# allowance), so a paid plan gets exactly its old thresholds back. The floors are
+# what the money path itself costs, so a small plan cannot derive a stop that is
+# smaller than the thing it protects:
+#   hard  >= one closing capture of a full slot. A T-30 capture must leave this
+#            much, so the close of the slot it just committed is always payable.
+#   soft  >= one round of money path. Below it only T-30 and closing captures run.
+#   daily >= a morning call plus a whole round's money path on one day.
+# Every call must leave its tier's floor intact (remaining - cost >= floor); a
+# closing capture's floor is zero, so it is the last thing the allowance starves.
+_HARD_STOP_FRACTION = 0.005
+_SOFT_STOP_FRACTION = 0.02
+_DAILY_GUIDE_FRACTION = 0.05
+
+
+def _fraction_with_floor(allowance: int, fraction: float, floor: int) -> int:
+    return max(math.ceil(allowance * fraction), floor)
+
+
+def odds_api_hard_stop(allowance: int) -> int:
+    return _fraction_with_floor(allowance, _HARD_STOP_FRACTION, ODDS_API_SLOT_CAPTURE_MAX)
+
+
+def odds_api_soft_stop(allowance: int) -> int:
+    return _fraction_with_floor(allowance, _SOFT_STOP_FRACTION, ODDS_API_ROUND_MONEY_PATH_MAX)
+
+
+def odds_api_daily_guide(allowance: int) -> int:
+    return _fraction_with_floor(allowance, _DAILY_GUIDE_FRACTION, lean_capture_cost(0) + ODDS_API_ROUND_MONEY_PATH_MAX)
+
+
+ODDS_API_HARD_STOP = odds_api_hard_stop(ODDS_API_MONTHLY_CREDITS)
+ODDS_API_SOFT_STOP = odds_api_soft_stop(ODDS_API_MONTHLY_CREDITS)
+ODDS_API_DAILY_GUIDE = odds_api_daily_guide(ODDS_API_MONTHLY_CREDITS)
+
+# Stage profile. `full` is the whole match-clock schedule (opening / T-24h / T-6h /
+# T-3h snapshots, the extras sweep, pick markets, props, hourly line movement,
+# in-play odds); `lean` is the money path only. The full schedule was
+# measured at up to 11,000 credits per Serie A matchweek and a month holds up to
+# six rounds (five weekends and a midweek), so a plan must carry that to run it.
+# The published plans are 500 / 20K / 100K / 5M / 15M credits a month: this line
+# puts the first two on lean and the rest on full. ODDS_API_PROFILE=lean|full
+# overrides it (a paid plan can still be run lean; forcing full on a small plan
+# leaves the pacing controller to drop stages).
+FULL_SCHEDULE_CREDITS_PER_ROUND = 11_000
+ROUNDS_PER_MONTH_MAX = 6
+ODDS_API_FULL_PROFILE_MIN_CREDITS = FULL_SCHEDULE_CREDITS_PER_ROUND * ROUNDS_PER_MONTH_MAX
+ODDS_API_PROFILES = ("lean", "full")
+
+
+def odds_api_profile(allowance: int, override: str | None = None) -> str:
+    """The stage profile for a plan size; an explicit override wins when it names one."""
+    choice = (override or "").strip().lower()
+    if choice in ODDS_API_PROFILES:
+        return choice
+    if choice:
+        logging.getLogger(__name__).warning(
+            "ODDS_API_PROFILE=%r is not one of %s; deriving it from the plan size", override, ODDS_API_PROFILES
+        )
+    return "full" if allowance >= ODDS_API_FULL_PROFILE_MIN_CREDITS else "lean"
+
+
+ODDS_API_PROFILE = odds_api_profile(ODDS_API_MONTHLY_CREDITS, os.environ.get("ODDS_API_PROFILE"))
+
+# Lean timing. The pre-kickoff monitor ticks every 15 minutes (launchd
+# StartInterval 900). A capture prices the events kicking off inside the firing
+# stage's window plus one tick of slack: the T-30 stage fires 45..10 minutes out,
+# the closing stage 15..0 minutes out. tests/test_odds_plan.py pins both to the
+# scheduler's own stage windows. Serie A slots are at least two hours apart, so
+# neither window can reach into the next slot.
+MATCH_CLOCK_TICK_MINUTES = 15
+LEAN_COMMIT_SLOT_MINUTES = 45 + MATCH_CLOCK_TICK_MINUTES
+LEAN_CLOSING_SLOT_MINUTES = 15 + MATCH_CLOCK_TICK_MINUTES
+# What one round can cost on lean: its money path plus the dashboard call on each
+# morning a Friday-to-Monday round can touch (the Thursday before included, through
+# the lookahead below). Spend arrives in these lumps, so the pacing controller lets
+# the dashboard call run while the month is at most one round ahead of the calendar.
+LEAN_ROUND_CREDITS_MAX = ODDS_API_ROUND_MONEY_PATH_MAX + 5 * lean_capture_cost(0)
+# The dashboard call runs once a local day and only with a kickoff this close. The
+# runs are 24h apart; the 15:00 CET slot starts 25h after the previous morning run
+# and one hour after its own, so a 24h window would first price it at T-60. Half a
+# cadence on top covers every kickoff of the following day.
+LEAN_DASHBOARD_LOOKAHEAD_HOURS = 24 + 12
+
+# The pipeline runs twice a day (launchd com.seriea-pipeline.morning / .evening,
+# local time; tests/test_odds_plan.py reads the two plists against these hours).
+# A run belongs to the scheduled time it is nearer to, so the boundary is their
+# midpoint. On lean only a MORNING run may buy the day's dashboard call: twelve
+# hours later nothing has moved that the T-30 capture will not reprice anyway.
+DAILY_RUN_HOURS = {"morning": 8, "evening": 20}
+
+
+def daily_run_slot(local_hour: int) -> str:
+    """'morning' or 'evening' for a pipeline run starting at this local hour."""
+    midpoint = (DAILY_RUN_HOURS["morning"] + DAILY_RUN_HOURS["evening"]) // 2
+    return "morning" if local_hour < midpoint else "evening"
 
 
 # ---------------------------------------------------------------------------
@@ -357,7 +589,7 @@ import json as _json
 import tempfile as _tempfile
 
 
-def atomic_write_json(path: Path, data, indent: int = 2, cls=None, encoding: str = "utf-8", **dump_kwargs):
+def atomic_write_json(path: Path, data, indent: int | None = 2, cls=None, encoding: str = "utf-8", **dump_kwargs):
     """Write JSON atomically: write to temp file, then rename.
 
     The ONLY way JSON state files are written in this repo (guard:
@@ -386,8 +618,27 @@ def atomic_write_json(path: Path, data, indent: int = 2, cls=None, encoding: str
         raise
 
 
+def unique_tmp_path(path: Path) -> Path:
+    """A temp name beside ``path`` that no other writer shares.
+
+    A fixed ``<name>.tmp`` is atomic against a crash and not against a second
+    writer: two launchd jobs rebuilt the ESPN record in the same second on
+    2026-12-05 (the weekly data job and the settlement ingest), one renamed the
+    shared temp file into place and the other's rename found nothing
+    (``No such file or directory: 'players.parquet.tmp'``). The same interleave
+    can rename a file the other process is still writing. Same directory, so
+    the rename stays on one filesystem; dot-prefixed, so no ``*.parquet`` glob
+    reads a leftover from a killed run.
+    """
+    import os as _os
+    import uuid as _uuid
+
+    path = Path(path)
+    return path.with_name(f".{path.name}.{_os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp")
+
+
 def atomic_write_parquet(path: Path, df, **kwargs):
-    """Write parquet atomically: write to temp file, then rename."""
+    """Write parquet atomically: write to a temp file of its own, then rename."""
     import pandas as _pd
 
     # Safety net: normalize match_date to datetime before every write
@@ -398,10 +649,10 @@ def atomic_write_parquet(path: Path, df, **kwargs):
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".parquet.tmp")
+    tmp = unique_tmp_path(path)
     try:
         df.to_parquet(tmp, **kwargs)
-        tmp.rename(path)
+        tmp.replace(path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise

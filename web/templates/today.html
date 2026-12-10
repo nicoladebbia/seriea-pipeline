@@ -1,0 +1,425 @@
+{% extends "shell.html" %}
+{#- Today: START HERE. "Is there anything I should do, and when?"
+    Data: /api/today only (web/today.py). Never format with prettier. -#}
+{% block title %}Today · SerieAI{% endblock %}
+{% block head %}
+<style>
+/* START HERE: the money sentence */
+.t-verdict { padding: 56px 0 40px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 32px; align-items: end; min-height: 300px; }
+.t-verdict h1 { font-family: var(--display); font-weight: 900; font-size: var(--fs-h1); line-height: .92; letter-spacing: -.005em; text-wrap: balance; max-width: 15ch; }
+.t-verdict p { margin-top: 18px; font-size: var(--fs-lead); line-height: 1.5; color: var(--flood-2); max-width: 60ch; text-wrap: pretty; }
+.t-verdict p b { color: var(--flood); font-weight: 600; }
+.t-lines { display: flex; gap: 12px; }
+.t-line { padding: 16px 18px; border-radius: 18px; background: var(--turf); border: 1px solid var(--chalk); width: 212px; }
+.t-line .m { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 700; font-size: 15px; }
+.t-line .w { font-size: 12px; color: var(--mist); margin-top: 10px; line-height: 1.45; }
+.t-line .w b { color: var(--flood-2); font-weight: 600; }
+
+/* the next kickoff: a kit-duotone poster with the model's Over on the art */
+.t-poster { position: relative; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; height: 600px; padding: 0 72px 130px;
+  border-radius: var(--r-poster); overflow: hidden; isolation: isolate; border: 1px solid var(--chalk); }
+.t-kit { position: absolute; inset: 0; z-index: -2; }
+.t-kit::after { content: ""; position: absolute; inset: 0; background:
+  radial-gradient(ellipse 60% 70% at 50% 0%, rgba(255, 250, 230, .2), transparent 60%),
+  linear-gradient(180deg, rgba(12, 20, 17, .12), rgba(12, 20, 17, .93) 92%); }
+.t-grain { position: absolute; inset: 0; z-index: -1; opacity: .16; mix-blend-mode: overlay; pointer-events: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E"); }
+.t-side { display: flex; flex-direction: column; align-items: center; gap: 16px; text-align: center; }
+.t-side .n-plate { transition: transform .3s var(--ease); }
+.t-club { font-family: var(--display); font-weight: 800; font-size: 46px; line-height: 1; letter-spacing: .02em; text-transform: uppercase; text-shadow: 0 2px 20px rgba(0, 0, 0, .4); }
+.t-pos { font-size: 13px; color: var(--flood-2); min-height: 1.2em; }
+.t-mid { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 0 32px; text-align: center; }
+.t-when { font-size: 14px; color: var(--flood-2); }
+.t-cd { font-family: var(--display); font-weight: 800; font-size: 68px; line-height: 1; }
+.t-live { display: inline-flex; align-items: center; gap: 8px; font-weight: 800; color: var(--edge-neg); font-size: 14px; }
+.t-live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--edge-neg); animation: t-pulse 1.6s ease-in-out infinite; }
+@keyframes t-pulse { 50% { opacity: .35; } }
+.t-rating { position: absolute; left: 56px; bottom: 44px; display: flex; align-items: flex-end; gap: 16px; }
+.t-rating .big { font-family: var(--display); font-weight: 900; font-size: var(--fs-hero); line-height: .8; }
+.t-rating .big sup { font-size: 46px; vertical-align: top; margin-left: 2px; }
+.t-rating .cap { font-size: 14px; line-height: 1.45; color: var(--flood-2); padding-bottom: 6px; }
+.t-rating .cap b { display: block; color: var(--flood); font-size: 16px; }
+.t-poster > .n-pill { position: absolute; right: 56px; bottom: 54px; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+@media (hover: hover) and (pointer: fine) { .t-poster:hover .t-side .n-plate { transform: translateY(-3px); } }
+
+/* section heads */
+.t-sec { display: flex; align-items: baseline; gap: 16px; margin: 72px 0 20px; }
+.t-sec h2 { font-family: var(--display); font-weight: 800; font-size: var(--fs-h2); letter-spacing: .01em; line-height: 1; }
+.t-sec .sub { color: var(--mist); font-size: 14px; }
+.t-arrows { margin-left: auto; display: flex; gap: 8px; }
+
+/* the week: every fixture at its real kickoff time, quiet days folded to a sliver */
+.t-ribbon { position: relative; border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk);
+  overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none; }
+.t-ribbon::-webkit-scrollbar { display: none; }
+.t-track { position: relative; height: var(--h, 208px); }
+.t-day { position: absolute; top: 0; bottom: 0; border-left: 1px solid var(--chalk); padding: 14px 12px; font-size: 12px; font-weight: 700; color: var(--mist); white-space: nowrap; }
+.t-day:first-child { border-left: 0; }
+.t-day.is-today { color: var(--sodium); }
+.t-day.is-quiet { padding: 14px 0; text-align: center; background: repeating-linear-gradient(90deg, transparent 0 3px, rgba(236, 232, 218, .035) 3px 4px); }
+.t-day.is-weekend:not(.is-quiet) { background: rgba(236, 232, 218, .025); }
+.t-fx { position: absolute; display: flex; flex-direction: column; align-items: center; gap: 4px; transform: translateX(-50%);
+  padding: 6px; border-radius: 14px; transition: background-color .15s ease; }
+@media (hover: hover) and (pointer: fine) { .t-fx:hover { background: var(--turf-3); } }
+.t-fx .cc { display: flex; }
+.t-fx .cc .n-plate + .n-plate { margin-left: -8px; }
+.t-fx .tm { font-size: 12px; font-weight: 700; color: var(--flood-2); }
+.t-fx .vd { width: 6px; height: 6px; border-radius: 50%; background: var(--chalk-2); }
+.t-fx .vd[data-k="selected"], .t-fx .vd[data-k="candidate"] { background: var(--real); }
+.t-fx .vd[data-k="near"] { background: var(--sodium); }
+.t-fx .vd[data-k="noedge"] { background: var(--flood); }
+.t-fx.is-live .tm { color: var(--edge-neg); }
+.t-now { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--sodium); pointer-events: none; transition: left .6s var(--ease-move); }
+.t-now span { position: absolute; top: 12px; left: 7px; font-size: 11px; font-weight: 800; color: var(--sodium); }
+.t-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 12px; font-size: 12px; color: var(--mist); }
+.t-legend i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 6px; vertical-align: middle; background: var(--chalk-2); }
+
+/* this week: the poster rail, sideways only, fixed height */
+.t-rail { display: grid; grid-auto-flow: column; grid-auto-columns: 252px; gap: 16px; height: 376px; padding-bottom: 16px;
+  overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scroll-snap-type: x mandatory; scrollbar-width: none; }
+.t-rail::-webkit-scrollbar { display: none; }
+.t-card { position: relative; height: 360px; display: flex; flex-direction: column; padding: 18px; border-radius: var(--r-card);
+  overflow: hidden; isolation: isolate; scroll-snap-align: start; border: 1px solid var(--chalk); transition: border-color .15s ease; }
+.t-card .t-kit::after { background: linear-gradient(180deg, rgba(12, 20, 17, .62), rgba(12, 20, 17, .18) 26%, rgba(12, 20, 17, .94) 78%); }
+.t-card .top, .t-card .names { text-shadow: 0 1px 12px rgba(0, 0, 0, .55); }
+@media (hover: hover) and (pointer: fine) { .t-card:hover { border-color: var(--chalk-2); } }
+.t-card .top { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--flood-2); }
+.t-card .top .today { color: var(--sodium); font-weight: 700; }
+.t-card .crests { display: flex; margin-top: 22px; }
+.t-card .crests .n-plate + .n-plate { margin-left: -14px; }
+.t-card .names { margin-top: 16px; font-family: var(--display); font-weight: 800; font-size: 25px; line-height: 1; text-transform: uppercase; }
+.t-card .names span { display: block; color: var(--flood-2); font-weight: 700; }
+.t-card .fig { margin-top: auto; display: flex; align-items: flex-end; gap: 10px; min-height: 52px; }
+.t-card .fig .big { font-family: var(--display); font-weight: 900; font-size: 64px; line-height: .8; }
+.t-card .fig .cap { font-size: 12px; color: var(--flood-2); line-height: 1.35; padding-bottom: 3px; }
+.t-card .n-pill { margin-top: 14px; align-self: flex-start; }
+
+/* quiet chips */
+.t-quiet { margin-top: 40px; display: flex; flex-wrap: wrap; gap: 12px; }
+.t-quiet .n-chip span { color: var(--mist); font-weight: 500; }
+.t-asof { margin-top: 48px; font-size: 12px; line-height: 1.7; color: var(--mist); max-width: 90ch; }
+.t-prow { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 16px; padding: 14px 0; border-top: 1px solid var(--chalk); }
+.t-prow:first-of-type { border-top: 0; padding-top: 4px; }
+.t-prow .what { color: var(--flood); font-weight: 600; }
+.t-prow .what small { display: block; color: var(--mist); font-weight: 500; font-size: 12px; margin-top: 2px; }
+
+/* loading placeholders reserve the real heights: nothing jumps when the data lands */
+.t-skel-h1 { height: 150px; max-width: 560px; }
+.t-skel-poster { height: 600px; border-radius: var(--r-poster); }
+.t-skel-ribbon { height: 208px; }
+.t-skel-card { height: 360px; }
+
+@media (max-width: 1100px) {
+  .t-verdict { grid-template-columns: 1fr; align-items: start; }
+  .t-poster { padding: 0 40px 130px; }
+  .t-club { font-size: 36px; }
+}
+@media (max-width: 760px) {
+  .t-verdict { padding: 28px 0 24px; gap: 20px; min-height: 0; }
+  .t-verdict h1 { font-size: 48px; }
+  .t-verdict p { font-size: 15px; margin-top: 12px; }
+  .t-lines { flex-direction: column; }
+  .t-line { width: auto; }
+  .t-poster { height: auto; min-height: 540px; grid-template-columns: 1fr 1fr; align-items: start; row-gap: 18px;
+    padding: 28px 16px 160px; border-radius: 24px; }
+  .t-poster .t-mid { grid-column: 1 / -1; grid-row: 1; padding: 0; }
+  .t-poster .t-side .n-plate { --size: 112px !important; }
+  .t-club { font-size: 26px; }
+  .t-cd { font-size: 46px; }
+  .t-rating { left: 20px; bottom: 82px; }
+  .t-rating .big { font-size: 88px; }
+  .t-rating .big sup { font-size: 34px; }
+  .t-poster > .n-pill { left: 20px; right: auto; bottom: 24px; }
+  .t-sec { margin-top: 48px; flex-wrap: wrap; gap: 4px 12px; }
+  .t-sec h2 { font-size: 28px; }
+  .t-sec .sub { flex-basis: 100%; }
+  .t-arrows { display: none; }
+  .t-rail { grid-auto-columns: 76%; }
+  .t-quiet .n-chip { border-radius: 18px; padding: 10px 16px; line-height: 1.4; }
+  .t-skel-poster { height: 540px; }
+}
+@media (prefers-reduced-motion: reduce) { .t-live::before { animation: none; } }
+</style>
+{% endblock %}
+
+{% block content %}
+<div id="today" aria-busy="true">
+  <section class="t-verdict" aria-labelledby="t-h">
+    <div>
+      <h1 id="t-h"><span class="n-skel t-skel-h1" style="display:block"></span><span class="sr-only">Loading today</span></h1>
+      <p id="t-body"></p>
+    </div>
+    <div class="t-lines" id="t-lines"></div>
+  </section>
+  <div id="t-hero"><div class="n-skel t-skel-poster"></div></div>
+
+  <div class="t-sec"><h2 id="t-week-h">The week</h2><span class="sub" id="t-week-sub"></span></div>
+  <div class="t-ribbon" id="t-ribbon" tabindex="0" role="group" aria-labelledby="t-week-h"><div class="n-skel t-skel-ribbon"></div></div>
+  <div class="t-legend" aria-hidden="true">
+    <span><i style="background:var(--real)"></i>bet or candidate</span><span><i style="background:var(--sodium)"></i>near the bar</span>
+    <span><i style="background:var(--flood)"></i>priced, no edge</span><span><i></i>not priced yet</span>
+  </div>
+
+  <div class="t-sec"><h2 id="t-rail-h">This week</h2><span class="sub" id="t-rail-sub"></span>
+    <div class="t-arrows">
+      <button class="n-round" type="button" id="t-prev" aria-label="Scroll the fixtures back">{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>'|safe }}</button>
+      <button class="n-round" type="button" id="t-next" aria-label="Scroll the fixtures on">{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'|safe }}</button>
+    </div>
+  </div>
+  <div class="t-rail" id="t-rail" tabindex="0" role="list" aria-labelledby="t-rail-h">
+    <div class="n-skel t-skel-card"></div><div class="n-skel t-skel-card"></div><div class="n-skel t-skel-card"></div><div class="n-skel t-skel-card"></div><div class="n-skel t-skel-card"></div>
+  </div>
+
+  <div class="t-quiet" id="t-quiet"></div>
+  <p class="t-asof" id="t-asof"></p>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+N.shell({ownStatus: true});
+
+// ---------------------------------------------------------------- the money sentence
+// Built from money_state's parts (the gates' own words); nothing here decides a verdict.
+function moneySentence(d) {
+  const m = d.money_state || {}, open = d.open_bets || {}, prices = m.prices || {};
+  const lines = m.lines || [];
+  const paperLines = lines.filter(l => l.money !== 'real').map(l => l.label);
+  const pricesNote = prices.takeable ? '' : prices.priced_at
+    ? ` The only prices on file are <span data-age="${N.esc(prices.priced_at)}"></span> old (${N.esc(prices.source || 'unknown source')}, ${N.esc(N.time.day(Date.parse(prices.priced_at)))}), so none of them <b>can be taken</b>.`
+    : ' There are no prices on file yet.';
+  const pause = m.risk && m.risk.allow_betting === false ? ` Betting is paused: ${N.esc(m.risk.reason || 'the risk gates are closed')}.` : '';
+  // a journal that cannot be read is not "nothing staked": what is on the table is not known
+  if (d.open_bets === null) {
+    return {head: 'The bet journal could not be read.', body: `What is staked is not known. ${N.esc(d.open_bets_problem || '')}.${pause}`};
+  }
+  if (open.count) {
+    const first = (open.bets || [])[0] || {};
+    const ko = N.time.ms(first.kickoff_at);
+    const head = open.count === 1 ? '1 bet on the table.' : `${open.count} bets on the table.`;
+    const body = `${N.esc(first.selection || '')} ${N.esc(first.match || '')}${N.has(first.odds) ? ` at ${N.esc(first.odds)}` : ''}${N.has(first.stake) ? `, ${N.euro(first.stake)}` : ''}${!Number.isNaN(ko) ? `. Kicks off in <span data-until="${N.esc(first.kickoff_at)}"></span>.` : '.'}${open.count > 1 ? ` ${open.count - 1} more on Money.` : ''}`;
+    return {head, body: body + pause};
+  }
+  if (m.any_real) {
+    const real = lines.filter(l => l.money === 'real').map(l => l.label).join(' and ');
+    return {head: 'Nothing staked yet.', body: `${N.esc(real)} can stake <b>real money</b>; the engine commits at T-30 when a match clears its bar.${pricesNote}${pause}`};
+  }
+  const which = paperLines.length === 2 ? `Both bet lines, ${paperLines.join(' and ')}, are` : paperLines.length ? `${N.esc(paperLines.join(' and '))} is` : 'Every bet line is';
+  return {head: 'No real-money bet today.', body: `${which} <b>on paper</b>.${pricesNote}${pause}`};
+}
+
+function lineCard(l) {
+  const why = String(l.why || '').replace(/^paper:\s*/, '');
+  const stake = l.money === 'real' && N.has(l.stake_level) ? `<div class="w">Stake level <b>×${N.esc(l.stake_level)}</b>${l.stake_why ? `: ${N.esc(l.stake_why)}` : ''}</div>` : '';
+  return `<div class="t-line"><div class="m">${N.esc(l.label)} ${N.money(l.money)}</div><div class="w">${N.esc(why)}</div>${stake}</div>`;
+}
+
+// ---------------------------------------------------------------- posters
+function kitBackground(f, angle = 112) {
+  return `background:linear-gradient(${angle}deg,${N.kit(f.home.color)} 0 49.6%,${N.kit(f.away.color, '#33463c')} 50.4% 100%)`;
+}
+function isLive(f) { return f.status === 'live' || f.status === 'half_time'; }
+function overFigure(f) {
+  const ou = f.ou || {};
+  if (!N.has(ou.model_over)) return null;
+  return {p: N.pct(ou.model_over), line: ou.line, cap: ou.model_only ? 'model only, no price yet' : `market ${N.pct(ou.market_over)}%`};
+}
+function standing(c) { return N.has(c.position) ? `${N.ordinal(c.position)}${N.has(c.points) ? ` · ${c.points} pts` : ''}` : ''; }
+
+function heroPoster(f) {
+  const ko = N.time.ms(f.kickoff_utc), v = N.verdict(f.ou, ko), o = overFigure(f);
+  const clock = f.clock || {};
+  const mid = isLive(f)
+    ? `<div class="t-live">${f.status === 'half_time' ? 'Half time' : `Live ${N.esc(clock.clock || '')}`}</div>
+       <div class="t-cd num">${N.has(clock.score) ? N.esc(Array.isArray(clock.score) ? clock.score.join('–') : clock.score) : 'Live'}</div>`
+    : `<div class="t-when">Next kickoff · ${N.esc(N.time.day(ko))} · ${N.esc(N.time.hm(ko))} ${N.esc(N.time.zone(ko))}</div>
+       <div class="t-cd num" data-until="${N.esc(f.kickoff_utc)}" title="${N.esc(N.time.local(ko))} your time"></div>`;
+  return `<a class="t-poster" href="${N.url.match(f.slug)}" aria-label="${N.esc(f.home.name)} v ${N.esc(f.away.name)}: open the match">
+    <div class="t-kit" style="${kitBackground(f)}"></div><div class="t-grain"></div>
+    <div class="t-side">${N.plate(f.home, 210)}<div class="t-club">${N.esc(f.home.name)}</div><div class="t-pos">${standing(f.home)}</div></div>
+    <div class="t-mid">${mid}<div class="t-when">${N.esc(f.venue || '')}</div></div>
+    <div class="t-side">${N.plate(f.away, 210)}<div class="t-club">${N.esc(f.away.name)}</div><div class="t-pos">${standing(f.away)}</div></div>
+    ${o ? `<div class="t-rating"><div class="big num">${o.p}<sup>%</sup></div><div class="cap"><b>Over ${N.esc(o.line)}, the model</b>${N.esc(o.cap)}</div></div>` : ''}
+    ${N.pill(v, 'lg')}</a>`;
+}
+
+function railCard(f) {
+  const ko = N.time.ms(f.kickoff_utc), v = N.verdict(f.ou, ko), o = overFigure(f);
+  const today = !Number.isNaN(ko) && N.time.dayKey(ko) === N.time.dayKey(Date.now());
+  const when = isLive(f) ? `<span class="today">Live ${N.esc((f.clock || {}).clock || '')}</span>`
+    : `<span class="${today ? 'today' : ''}">${N.esc(N.time.when(ko))}</span>`;
+  const pos = N.has(f.home.position) && N.has(f.away.position) ? `${N.ordinal(f.home.position)} v ${N.ordinal(f.away.position)}` : '';
+  const edge = v.k === 'noedge' || v.k === 'near' ? {...v, detail: N.has(f.ou.bet.edge_pct) ? `${N.signed(f.ou.bet.edge_pct)}%` : ''} : {...v, detail: ''};
+  return `<a class="t-card" role="listitem" href="${N.url.match(f.slug)}" aria-label="${N.esc(f.home.name)} v ${N.esc(f.away.name)}, ${N.esc(N.time.when(ko))}, ${N.esc(v.label)}">
+    <div class="t-kit" style="${kitBackground(f, 118)}"></div>
+    <div class="top">${when}<span>${pos}</span></div>
+    <div class="crests">${N.plate(f.home, 92)}${N.plate(f.away, 92)}</div>
+    <div class="names">${N.esc(f.home.name)}<span>${N.esc(f.away.name)}</span></div>
+    <div class="fig">${o ? `<div class="big num">${o.p}</div><div class="cap">% Over ${N.esc(o.line)}<br>${N.esc(o.cap)}</div>` : '<div class="cap">No O/U model number for this match</div>'}</div>
+    ${N.pill(edge, 'sm')}</a>`;
+}
+
+// ---------------------------------------------------------------- the week ribbon
+// Days from today (Rome midnight) to the last listed fixture; days with no Serie A
+// fold to a sliver, match days share the width, 11:00 to 23:30 Italy time across each.
+const QUIET_W = 44, MIN_DAY_W = 300, H0 = 11, H1 = 23.5, LANE_H = 80, MARK_W = 72;
+function weekLayout(fixtures, width, now) {
+  const kos = fixtures.map(f => N.time.ms(f.kickoff_utc)).filter(t => !Number.isNaN(t));
+  if (!kos.length) return null;
+  const start = N.time.romeMidnight(Math.min(now, ...kos));
+  const lastDay = N.time.romeMidnight(Math.max(...kos));
+  const days = [];
+  for (let t = start; t <= lastDay && days.length < 14; t = N.time.romeMidnight(t + 30 * 3600000)) {
+    const key = N.time.dayKey(t);
+    days.push({t, key, n: kos.filter(k => N.time.dayKey(k) === key).length});
+  }
+  const quiet = days.filter(d => !d.n).length, busy = days.length - quiet;
+  const dayW = Math.max(MIN_DAY_W, (width - quiet * QUIET_W) / Math.max(1, busy));
+  let x = 0;
+  for (const d of days) { d.x = x; d.w = d.n ? dayW : QUIET_W; x += d.w; }
+  const X = t => {
+    const key = N.time.dayKey(t);
+    const d = days.find(dd => dd.key === key) || (t < days[0].t ? days[0] : days[days.length - 1]);
+    if (!d.n) return d.x + d.w / 2;
+    const h = N.time.romeHour(t);
+    return d.x + 36 + Math.min(1, Math.max(0, (h - H0) / (H1 - H0))) * (d.w - 72);
+  };
+  return {days, width: x, X};
+}
+
+function weekRibbon(fixtures, el) {
+  const now = Date.now();
+  const L = weekLayout(fixtures, el.clientWidth || 1200, now);
+  if (!L) return {html: '', nowX: null};
+  const lanes = [];
+  const marks = fixtures.map(f => {
+    const ko = N.time.ms(f.kickoff_utc);
+    if (Number.isNaN(ko)) return '';
+    const x = L.X(ko);
+    let lane = lanes.findIndex(last => x - last >= MARK_W);
+    if (lane < 0) { lane = lanes.length; lanes.push(x); } else lanes[lane] = x;
+    const v = N.verdict(f.ou, ko, now);
+    return `<a class="t-fx${isLive(f) ? ' is-live' : ''}" href="${N.url.match(f.slug)}" style="left:${x.toFixed(1)}px;bottom:${12 + lane * LANE_H}px"
+      aria-label="${N.esc(f.home.name)} v ${N.esc(f.away.name)}, ${N.esc(N.time.when(ko))}, ${N.esc(v.label)}" title="${N.esc(f.home.name)} v ${N.esc(f.away.name)} · ${N.esc(v.label)}">
+      <span class="cc">${N.plate(f.home, 30)}${N.plate(f.away, 30)}</span><span class="tm num">${isLive(f) ? 'Live' : N.esc(N.time.hm(ko))}</span><i class="vd" data-k="${v.k}"></i></a>`;
+  }).join('');
+  const today = N.time.dayKey(now);
+  const days = L.days.map(d => {
+    const wd = new Date(d.t + 12 * 3600000).getUTCDay(), label = N.time.weekday(d.t + 12 * 3600000);
+    const cls = ['t-day', d.n ? '' : 'is-quiet', d.key === today ? 'is-today' : '', wd === 0 || wd === 6 ? 'is-weekend' : ''].filter(Boolean).join(' ');
+    return `<div class="${cls}" style="left:${d.x.toFixed(1)}px;width:${d.w.toFixed(1)}px" ${d.n ? '' : 'title="No Serie A"'}>${N.esc(d.n ? label : label.split(' ')[0].slice(0, 2))}</div>`;
+  }).join('');
+  const height = 48 + Math.max(2, lanes.length) * LANE_H;
+  return {html: `<div class="t-track" style="width:${L.width.toFixed(0)}px;--h:${height}px">${days}${marks}<div class="t-now"><span>Now</span></div></div>`, nowX: L.X(now)};
+}
+
+// ---------------------------------------------------------------- quiet chips + sheets
+function paperSheet(angles) {
+  const rows = angles.map(a => `<div class="t-prow"><div class="what">${N.esc(a.player ? `${a.player} ${a.selection}` : a.selection)} <small>${N.esc(a.match)} · ${N.esc(a.bet_type || '')} · model ${N.esc(a.probability_pct)}% v ${N.esc(a.implied_pct)}% implied</small></div>
+    <div>${N.money('paper')}</div><div style="grid-column:1/-1">${N.priceStamp({odds: a.odds, source: a.price_source, priced_at: a.priced_at, takeable: a.takeable, why_not: a.why_not})}</div></div>`).join('');
+  N.sheet({icon: 'spark', title: 'Paper angles', sub: 'The pick engine’s practice book: no money',
+    body: `<p style="margin-bottom:16px">In-band angles the pick engine journals on paper at €10, so a market can earn real stakes by its record. None of them is a bet. The 1X2 is never listed here.</p>${rows || '<p>No paper angle for a match still to play.</p>'}`,
+    actions: [{label: 'Close', kind: 'primary'}]});
+  N.tick();
+}
+
+function quietChips(d) {
+  const angles = d.paper_angles || [];
+  const chips = [`<button class="n-chip" type="button" id="t-paper" ${angles.length ? '' : 'aria-disabled="true"'}>Paper angles <b class="num">${angles.length}</b></button>`];
+  for (const s of d.last_settled || []) {
+    const t = N.time.ms(s.date);
+    chips.push(`<span class="n-chip" aria-disabled="true">Last ${N.esc(s.selection)}: ${N.esc(String(s.match || '').replace(' vs ', ' v '))}, ${N.esc(s.status)}${N.has(s.profit) ? ` <b class="num" style="white-space:nowrap;font-weight:600">${N.esc(N.signed(s.profit, 2).replace(/^([+−])/, '$1€'))}</b>` : ''} <span>${Number.isNaN(t) ? '' : N.esc(N.time.day(t))}</span></span>`);
+  }
+  if (d.last_settled_problem) chips.push(`<span class="n-chip" aria-disabled="true">${N.esc(d.last_settled_problem)}</span>`);
+  return chips.join('');
+}
+
+// ---------------------------------------------------------------- render
+let lastData = null;
+function renderToday(d) {
+  lastData = d;
+  const root = N.$('#today');
+  root.setAttribute('aria-busy', 'false');
+  N.setStatus(d.status, d.next_kickoff);
+  const ms = moneySentence(d);
+  N.patch(N.$('#t-h'), N.esc(ms.head));
+  N.patch(N.$('#t-body'), ms.body);
+  N.patch(N.$('#t-lines'), ((d.money_state || {}).lines || []).map(lineCard).join(''));
+
+  const fixtures = d.fixtures || [];
+  const live = fixtures.find(isLive);
+  const now = Date.now();
+  const hero = live || fixtures.find(f => N.time.ms(f.kickoff_utc) > now) || fixtures[0];
+  N.patch(N.$('#t-hero'), hero ? heroPoster(hero)
+    : '<div class="n-state"><b>No Serie A fixture in the next ten days</b>The calendar lists nothing to price. This page fills again when the next round is listed.</div>');
+
+  N.patch(N.$('#t-week-sub'), fixtures.length ? `Every fixture at its kickoff time, ${N.esc(N.time.zone(now))}. Days with no Serie A fold away; the amber line is now.` : '');
+  const ribbon = N.$('#t-ribbon');
+  const firstRibbon = !ribbon._html || ribbon._html.indexOf('t-track') < 0;
+  ribbon.hidden = !fixtures.length;
+  const wk = weekRibbon(fixtures, ribbon), keepWeek = ribbon.scrollLeft;
+  if (N.patch(ribbon, wk.html)) ribbon.scrollLeft = keepWeek;  // a re-render never moves the ribbon
+  const nowEl = ribbon.querySelector('.t-now');
+  if (nowEl && wk.nowX !== null) {
+    nowEl.style.left = `${wk.nowX.toFixed(1)}px`;
+    if (firstRibbon && wk.nowX > ribbon.clientWidth * .6) ribbon.scrollLeft = wk.nowX - ribbon.clientWidth * .25;
+  }
+
+  const rest = fixtures.filter(f => f !== hero);
+  N.patch(N.$('#t-rail-sub'), rest.length ? `${rest.length} more ${rest.length === 1 ? 'fixture' : 'fixtures'} · the number is the O/U model’s Over at the bet line` : '');
+  const rail = N.$('#t-rail');
+  const keep = rail.scrollLeft;
+  if (N.patch(rail, rest.map(railCard).join('') || '<div class="n-state" style="grid-column:1/-1">Nothing else is listed this week.</div>')) rail.scrollLeft = keep;
+  railButtons();
+
+  N.patch(N.$('#t-quiet'), quietChips(d));
+  const s = d.stamps || {};
+  N.patch(N.$('#t-asof'), `Times are Italy time (${N.esc(N.time.zone(now))}); hover a countdown for yours. `
+    + (s.predictions ? `Predictions <span data-age="${N.esc(s.predictions)}"></span> old. ` : '')
+    + (s.odds ? `Prices <span data-age="${N.esc(s.odds)}"></span> old (${N.esc(s.odds_source || 'unknown source')}). ` : 'No prices on file. ')
+    + (s.slip ? `Last bet slip <span data-age="${N.esc(s.slip)}"></span> old. ` : '')
+    + 'The page re-reads every minute while it is open.');
+}
+
+function renderError(e, had) {
+  if (had) {  // keep what is on screen, say it is behind
+    N.patch(N.$('#t-asof'), `Could not refresh (${N.esc(e.message)}); showing what was loaded <span data-age="${N.esc(new Date().toISOString())}"></span> ago. Retrying every minute.`);
+    return;
+  }
+  N.$('#today').setAttribute('aria-busy', 'false');
+  N.patch(N.$('#t-h'), 'Today could not be loaded.');
+  N.patch(N.$('#t-body'), `${N.esc(e.message)}. The page tries again every minute; System shows what is wrong.`);
+  N.patch(N.$('#t-hero'), '<div class="n-state" data-kind="error"><b>No data</b>/api/today did not answer.</div>');
+  N.setStatus({level: 'unknown', headline: 'Today could not be loaded'}, null);
+}
+
+// ---------------------------------------------------------------- rail controls: sideways only
+function railStep() { const c = N.$('#t-rail .t-card'); return c ? (c.getBoundingClientRect().width + 16) * 2 : 536; }
+function railButtons() {
+  const rail = N.$('#t-rail');
+  N.$('#t-prev').disabled = rail.scrollLeft <= 2;
+  N.$('#t-next').disabled = rail.scrollLeft + rail.clientWidth >= rail.scrollWidth - 2;
+}
+function scrollRail(dir) {
+  const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  N.$('#t-rail').scrollBy({left: dir * railStep(), behavior: smooth ? 'smooth' : 'auto'});
+}
+
+N.$('#t-prev').addEventListener('click', () => scrollRail(-1));
+N.$('#t-next').addEventListener('click', () => scrollRail(1));
+N.$('#t-rail').addEventListener('scroll', railButtons, {passive: true});
+N.$('#t-rail').addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); scrollRail(e.key === 'ArrowRight' ? 1 : -1); }
+});
+N.$('#t-ribbon').addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); e.currentTarget.scrollBy({left: e.key === 'ArrowRight' ? 240 : -240}); }
+});
+N.$('#t-quiet').addEventListener('click', e => {
+  if (e.target.closest('#t-paper') && lastData && (lastData.paper_angles || []).length) paperSheet(lastData.paper_angles);
+});
+let resizeTimer = null;
+window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (lastData) renderToday(lastData); }, 150); });
+
+N.live({url: '/api/today', render: renderToday, onError: renderError});
+</script>
+{% endblock %}

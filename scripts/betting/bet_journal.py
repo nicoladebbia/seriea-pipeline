@@ -18,16 +18,15 @@ Usage:
     python scripts/bet_journal.py settled       # List settled bets
     python scripts/bet_journal.py stats         # P&L summary
     python scripts/bet_journal.py report        # Full weekly report
-    python scripts/bet_journal.py migrate       # One-time migration from legacy
     python scripts/bet_journal.py settle        # Fetch results + auto-settle
 """
 
 import contextlib
 import fcntl
+import inspect
 import json
 import logging
-import shutil
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
 from typing import Dict, List
@@ -47,6 +46,7 @@ def _canon_settle_status(s: str) -> str:
     """Normalize 'void' -> 'voided' so the journal has one spelling on disk."""
     return "voided" if s == "void" else s
 
+
 # Resolve paths relative to project root
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _PROJECT_ROOT = _SCRIPT_DIR.parent.parent
@@ -59,46 +59,57 @@ JOURNAL_PATH = DATA_DIR / "betting" / "bet_journal.json"
 # JOURNAL_PATH only, so paper entries can never contaminate real P&L.
 PAPER_JOURNAL_PATH = DATA_DIR / "betting" / "paper_journal.json"
 
-# Legacy file paths for migration
-LEGACY_FILES = {
-    "placed_bets_log": DATA_DIR / "betting" / "placed_bets_log.json",
-    "placed_bets": DATA_DIR / "betting" / "placed_bets.json",
-    "bet_history": DATA_DIR / "upcoming" / "bet_history.json",
-    "history": DATA_DIR / "betting" / "history.json",
-    "clv_history": DATA_DIR / "betting" / "clv_history.json",
-}
-
 
 # =============================================================================
 # FILE LOCKING — prevents race conditions between pipeline and auto_settle
 # =============================================================================
 
-_JOURNAL_LOCK_PATH = DATA_DIR / "betting" / ".journal.lock"
+_JOURNAL_LOCK_NAME = ".journal.lock"
+
+
+def _journal_lock_path(journal_path: Path | None = None) -> Path:
+    """The lock sits NEXT TO the journal it guards, resolved at call time.
+
+    It used to be one constant under data/betting/, so a caller that pointed
+    the journal somewhere else (every test does) still opened -- and so
+    rewrote -- the live `.journal.lock`: 40 tests touched it in one suite run.
+    Every real journal (bet, paper, picks, in-play) lives in data/betting/, so
+    in production this is still the single `data/betting/.journal.lock` and
+    the four of them keep sharing it.
+    """
+    return (journal_path or JOURNAL_PATH).parent / _JOURNAL_LOCK_NAME
 
 
 def _with_journal_lock(func):
-    """Decorator: acquire advisory file lock before journal read/write."""
+    """Decorator: acquire advisory file lock before journal read/write.
+
+    The lock follows the wrapped function's own `journal_path` argument when
+    it takes one (positional or keyword), else the default journal.
+    """
+    params = list(inspect.signature(func).parameters)
+    path_idx = params.index("journal_path") if "journal_path" in params else None
+
     @wraps(func)
     def wrapper(*args, **kwargs):
-        _JOURNAL_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(_JOURNAL_LOCK_PATH, "w") as lock_fd:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            try:
-                return func(*args, **kwargs)
-            finally:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        journal_path = kwargs.get("journal_path")
+        if journal_path is None and path_idx is not None and len(args) > path_idx:
+            journal_path = args[path_idx]
+        with journal_lock(journal_path):
+            return func(*args, **kwargs)
+
     return wrapper
 
 
-
 @contextlib.contextmanager
-def journal_lock():
+def journal_lock(journal_path: Path | None = None):
     """Context-manager form of the journal lock. Use from external modules
     (e.g. scripts.betting.ledger) that need to hold the lock across multiple
-    journal reads/writes without per-function-decorator granularity.
+    journal reads/writes without per-function-decorator granularity. Pass the
+    journal being guarded when it is not this module's JOURNAL_PATH.
     """
-    _JOURNAL_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    lock_fd = open(_JOURNAL_LOCK_PATH, "w")
+    lock_path = _journal_lock_path(journal_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = open(lock_path, "w")
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         yield
@@ -111,33 +122,89 @@ def journal_lock():
 # JOURNAL I/O
 # =============================================================================
 
+
+def _check_journal_shape(data) -> None:
+    """ValueError for a file that parses and is not a journal.
+
+    Every reader walks ``journal["bets"].values()`` and asks each row for its
+    fields. A hand edit that leaves ``"bets": []`` or a row of ``null`` is as
+    damaged as one that leaves a comma out, and until 2026-12-07 it was not
+    marked: the readers raised AttributeError one by one (the live loop lost
+    every poll to it, and sent its cards again at each), and a writer that
+    got past them would have saved over it."""
+    if not isinstance(data, dict):
+        raise ValueError(f"holds a {type(data).__name__}, not a journal")
+    bets = data.get("bets", {})
+    if not isinstance(bets, dict):
+        raise ValueError(f"its bets are a {type(bets).__name__}, not rows keyed by bet id")
+    odd = next((key for key, row in bets.items() if not isinstance(row, dict)), None)
+    if odd is not None:
+        raise ValueError(f"bet {odd!r} is a {type(bets[odd]).__name__}, not a row")
+    if not isinstance(data.get("metadata", {}), dict):
+        raise ValueError(f"its metadata is a {type(data['metadata']).__name__}")
+
+
 def _load_journal(journal_path: Path | None = None) -> Dict:
-    """Load the journal file. Returns dict with 'metadata' and 'bets' keys."""
+    """Load the journal file. Returns dict with 'metadata' and 'bets' keys.
+
+    No file is an empty journal. A file that is on disk and cannot be parsed,
+    or parses into something that is not a journal (_check_journal_shape),
+    is an empty journal too, for a reader, with a WARNING, and it is MARKED
+    (``metadata.unreadable``): _save_journal refuses a marked journal. Without
+    the mark the next add_bet read "no bets", added its one and saved: the
+    damaged file, every settled bet in it, replaced by a journal of one row
+    (a hand edit that leaves a comma out is enough to damage it)."""
     journal_path = journal_path or JOURNAL_PATH
-    if journal_path.exists():
-        try:
-            with open(journal_path) as f:
-                data = json.load(f)
-            # Ensure required structure
-            if "bets" not in data:
-                data["bets"] = {}
-            if "metadata" not in data:
-                data["metadata"] = {}
-            return data
-        except (json.JSONDecodeError, OSError) as e:
-            log.warning("Failed to load journal: %s", e)
-    return {
+    fresh: Dict = {
         "metadata": {
             "created_at": now_utc().isoformat(),
             "version": 1,
         },
         "bets": {},
     }
+    if not journal_path.exists():
+        return fresh
+    try:
+        with open(journal_path) as f:
+            data = json.load(f)
+        _check_journal_shape(data)
+    except (ValueError, OSError) as e:
+        log.warning("Failed to load journal %s: %s", journal_path.name, e)
+        fresh["metadata"]["unreadable"] = f"{journal_path.name}: {type(e).__name__}: {e}"
+        return fresh
+    # Ensure required structure
+    if "bets" not in data:
+        data["bets"] = {}
+    if "metadata" not in data:
+        data["metadata"] = {}
+    return data
+
+
+class JournalUnreadable(ValueError):
+    """The journal file is on disk and cannot be parsed."""
+
+
+def _load_journal_strict(journal_path: Path | None = None) -> Dict:
+    """The journal, or JournalUnreadable for a file that cannot be parsed.
+
+    For a reader that would DROP or REPLACE something on "no bets": the live
+    loop cut ``bet_tracking`` to the rows a journal bet stood behind, and a
+    damaged journal answered "no bets" like an empty one, so every row on
+    /live went with it (2026-12-07)."""
+    journal = _load_journal(journal_path)
+    unreadable = (journal.get("metadata") or {}).get("unreadable")
+    if unreadable:
+        raise JournalUnreadable(f"the journal on disk could not be read ({unreadable})")
+    return journal
 
 
 def _save_journal(journal: Dict, journal_path: Path | None = None):
-    """Save journal to disk atomically."""
+    """Save journal to disk atomically. Refuses a journal that was handed out
+    for a file that could not be read (see _load_journal)."""
     journal_path = journal_path or JOURNAL_PATH
+    unreadable = (journal.get("metadata") or {}).get("unreadable")
+    if unreadable:
+        raise JournalUnreadable(f"the journal on disk could not be read ({unreadable}); it is not written over")
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     journal["metadata"]["updated_at"] = now_utc().isoformat()
     journal["metadata"]["total_bets"] = len(journal["bets"])
@@ -156,6 +223,7 @@ def get_clv_lookup() -> Dict[str, float]:
     """
     journal = _load_journal()
     from collections import defaultdict
+
     market_clvs: Dict[str, list] = defaultdict(list)
 
     for bet in journal["bets"].values():
@@ -225,7 +293,7 @@ def closing_book(bet: Dict) -> str | None:
     """
     src = bet.get("closing_source") or ""
     if src.endswith("]") and "[" in src:
-        book = src[src.rindex("[") + 1:-1]
+        book = src[src.rindex("[") + 1 : -1]
         return book if book in SHARP_CLOSING_BOOKS else None
     return None
 
@@ -274,6 +342,7 @@ def _compute_clv(bet: Dict) -> None:
         return
 
 
+@_with_journal_lock
 def backfill_clv() -> Dict:
     """Backfill CLV for all settled bets that have the required data.
 
@@ -309,10 +378,10 @@ def backfill_clv() -> Dict:
         _save_journal(journal)
         log.info("Backfilled CLV for %d settled bets", updated)
 
-    return {"updated": updated, "total_settled": sum(
-        1 for b in journal["bets"].values()
-        if b.get("status") in ("won", "lost", "push")
-    )}
+    return {
+        "updated": updated,
+        "total_settled": sum(1 for b in journal["bets"].values() if b.get("status") in ("won", "lost", "push")),
+    }
 
 
 def _generate_bet_id(date: str, match: str, market: str, selection: str) -> str:
@@ -359,12 +428,17 @@ def _get_git_sha() -> str | None:
         return _GIT_SHA_CACHE or None
     try:
         import subprocess
-        sha = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=str(_PROJECT_ROOT),
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-        ).decode().strip()
+
+        sha = (
+            subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=str(_PROJECT_ROOT),
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            .decode()
+            .strip()
+        )
         _GIT_SHA_CACHE = sha
         return sha
     except Exception:
@@ -420,10 +494,27 @@ def _stamp_model_version(entry: Dict) -> None:
         entry.setdefault("git_sha", sha)
 
 
+def ticketed_risk_scale(
+    date: str, match: str, market: str, selection: str, journal_path: Path | None = None
+) -> float | None:
+    """The risk gates' cut a PENDING row of this bet was ticketed at; None when
+    no pending row is on file, or it carries none (written before 2026-12-06,
+    or at a stake a person typed).
+
+    A bet on the journal was ticketed and somebody may have placed it: a cut
+    that began or ended since does not halve or double it. Every writer of
+    real money that may meet its own earlier row asks here.
+
+    A read, like get_pending_bets: the journal is replaced whole by a rename,
+    so it takes no lock (and can be asked by a caller that holds it)."""
+    row = (_load_journal(journal_path).get("bets") or {}).get(_generate_bet_id(date, match, market, selection))
+    if not isinstance(row, dict) or row.get("status") != "pending" or row.get("risk_scale") is None:
+        return None
+    return float(row["risk_scale"])
+
 
 @_with_journal_lock
-def add_bet(bet_data: Dict, journal_path: Path | None = None, *,
-            dedup_by_market: bool = False) -> str:
+def add_bet(bet_data: Dict, journal_path: Path | None = None, *, dedup_by_market: bool = False) -> str:
     """Add a bet to the journal. Returns bet_id.
 
     Deduplicates by bet_id. If a bet with the same ID already exists
@@ -446,7 +537,9 @@ def add_bet(bet_data: Dict, journal_path: Path | None = None, *,
     if edge is not None and abs(edge) > MAX_EDGE_PCT:
         log.warning(
             "Rejected bet %s: edge %.1f%% exceeds cap %.1f%%",
-            bet_data.get("match", "unknown"), edge, MAX_EDGE_PCT,
+            bet_data.get("match", "unknown"),
+            edge,
+            MAX_EDGE_PCT,
         )
         return ""
 
@@ -479,13 +572,14 @@ def add_bet(bet_data: Dict, journal_path: Path | None = None, *,
         market_norm = str(bet_data.get("market", "")).strip()
         date_norm = str(bet_data.get("date", ""))[:10]
         for existing_id, existing_bet in journal["bets"].items():
-            if (existing_bet.get("match", "").strip() == match_norm and
-                str(existing_bet.get("date", ""))[:10] == date_norm and
-                existing_bet.get("selection", "").strip().upper() == sel_norm and
-                (not dedup_by_market or str(existing_bet.get("market", "")).strip() == market_norm) and
-                existing_bet.get("status") not in ("superseded",)):
-                log.warning("Duplicate blocked: %s %s already exists as %s",
-                           match_norm, sel_norm, existing_id)
+            if (
+                existing_bet.get("match", "").strip() == match_norm
+                and str(existing_bet.get("date", ""))[:10] == date_norm
+                and existing_bet.get("selection", "").strip().upper() == sel_norm
+                and (not dedup_by_market or str(existing_bet.get("market", "")).strip() == market_norm)
+                and existing_bet.get("status") not in ("superseded",)
+            ):
+                log.warning("Duplicate blocked: %s %s already exists as %s", match_norm, sel_norm, existing_id)
                 return existing_id
 
     if bet_id in journal["bets"]:
@@ -493,12 +587,31 @@ def add_bet(bet_data: Dict, journal_path: Path | None = None, *,
         # Update pending bet with latest pipeline data.
         # Always update odds/stake from pipeline re-runs — staking config
         # changes (e.g., Kelly → proportional) must propagate to journal.
-        for key in ("model_prob", "edge_pct", "avg_odds",
-                     "pinnacle_odds", "bookmaker", "confidence", "factors",
-                     "sharp_implied_prob", "pipeline_status",
-                     "league", "odds", "stake"):
+        for key in (
+            "model_prob",
+            "edge_pct",
+            "avg_odds",
+            "pinnacle_odds",
+            "bookmaker",
+            "confidence",
+            "factors",
+            "sharp_implied_prob",
+            "pipeline_status",
+            "league",
+            "odds",
+            "stake",
+        ):
             if key in bet_data and bet_data[key] is not None:
                 existing[key] = bet_data[key]
+        # The sharp book's entry price is read off the same snapshot as the
+        # price the bet is re-priced at: the pair is rewritten together, a
+        # blank included (a stale sharp quote beside a fresh price would read
+        # as a line that moved), with the time it was taken. A caller that
+        # does not carry the field leaves the row's own alone.
+        if "entry_sharp_odds" in bet_data:
+            existing["entry_sharp_odds"] = bet_data.get("entry_sharp_odds")
+            existing["entry_sharp_book"] = bet_data.get("entry_sharp_book") or ""
+            existing["entry_priced_at"] = bet_data.get("placed_at") or now_utc().isoformat()
         existing["updated_at"] = now_utc().isoformat()
         log.debug("Updated pending bet %s", bet_id)
     else:
@@ -522,6 +635,10 @@ def add_bet(bet_data: Dict, journal_path: Path | None = None, *,
             "entry_sharp_odds": bet_data.get("entry_sharp_odds"),
             "entry_sharp_book": bet_data.get("entry_sharp_book") or "",
             "stake": bet_data.get("stake"),
+            # the risk gates' cut inside that stake when the bet was ticketed
+            # (risk_controls.money_verdict). Written once: a later run does
+            # not refresh it, and journal_real_bets keeps the row at this level
+            "risk_scale": bet_data.get("risk_scale"),
             "confidence": bet_data.get("confidence"),
             "factors": bet_data.get("factors"),
             "status": "pending",
@@ -547,8 +664,10 @@ def add_bet(bet_data: Dict, journal_path: Path | None = None, *,
     return bet_id
 
 
-def get_pending_bets(match_date: str = None, include_superseded: bool = True,
-                     journal_path: Path | None = None) -> List[Dict]:
+def get_pending_bets(
+    match_date: str = None, include_superseded: bool = True, journal_path: Path | None = None,
+    strict: bool = False,
+) -> List[Dict]:
     """Get all unsettled bets, optionally filtered by match date.
 
     Args:
@@ -556,8 +675,10 @@ def get_pending_bets(match_date: str = None, include_superseded: bool = True,
         include_superseded: If True, also return superseded bets (pipeline
             re-ran and generated different bets, but originals may have
             already been placed by the user).
+        strict: raise JournalUnreadable for a journal that cannot be parsed
+            (the default answers "no bets" with a WARNING).
     """
-    journal = _load_journal(journal_path)
+    journal = _load_journal_strict(journal_path) if strict else _load_journal(journal_path)
     settleable = {"pending", "superseded"} if include_superseded else {"pending"}
     pending = []
     for bet in journal["bets"].values():
@@ -569,9 +690,10 @@ def get_pending_bets(match_date: str = None, include_superseded: bool = True,
     return sorted(pending, key=lambda b: (b.get("date") or "", b.get("match") or ""))
 
 
-def get_settled_bets(journal_path: Path | None = None) -> List[Dict]:
-    """Get all settled bets (won/lost/push/void)."""
-    journal = _load_journal(journal_path)
+def get_settled_bets(journal_path: Path | None = None, strict: bool = False) -> List[Dict]:
+    """Get all settled bets (won/lost/push/void). ``strict``: raise
+    JournalUnreadable for a journal that cannot be parsed."""
+    journal = _load_journal_strict(journal_path) if strict else _load_journal(journal_path)
     settled = []
     for bet in journal["bets"].values():
         if bet.get("status") in _SETTLED_STATUSES:
@@ -580,6 +702,23 @@ def get_settled_bets(journal_path: Path | None = None) -> List[Dict]:
     # `or ""` coalesces to a sortable empty string instead of raising
     # TypeError when sorting against str-typed entries.
     return sorted(settled, key=lambda b: b.get("settled_at") or "")
+
+
+def result_is_for_bet(result: Dict, bet_date) -> bool:
+    """Does this final belong to a bet dated ``bet_date``?
+
+    Results are keyed "Home vs Away", and that pairing is played again every
+    season: the day has to agree too. One day of slack, because a journal
+    written in another timezone can date an evening kickoff a day off. A result
+    or a bet with no readable day on it is taken as matching (shapes written
+    before 2026-12-05 carry none).
+    """
+    day = str(result.get("day") or result.get("commence_time") or "")[:10]
+    try:
+        gap = abs((datetime.fromisoformat(day) - datetime.fromisoformat(str(bet_date or "")[:10])).days)
+    except ValueError:
+        return True
+    return gap <= 1
 
 
 def settle_paper_bets(results: Dict[str, Dict]) -> Dict:
@@ -593,18 +732,16 @@ def settle_paper_bets(results: Dict[str, Dict]) -> Dict:
     enumerate the same market set — 2026-08-31 lesson).
     """
     pending = get_pending_bets(journal_path=PAPER_JOURNAL_PATH)
-    summary = {"settled": 0, "won": 0, "push": 0, "voided": 0,
-               "pending": len(pending)}
+    summary = {"settled": 0, "won": 0, "push": 0, "voided": 0, "pending": len(pending)}
     for bet in pending:
         match = bet.get("match", "")
         res = results.get(match)
         if res is None:
             for rk, rv in results.items():
-                if (rk == match.replace(" vs ", " - ")
-                        or rk.replace(" - ", " vs ") == match):
+                if rk == match.replace(" vs ", " - ") or rk.replace(" - ", " vs ") == match:
                     res = rv
                     break
-        if res is None:
+        if res is None or not result_is_for_bet(res, bet.get("date")):
             continue
 
         status = (res.get("status") or "").lower()
@@ -639,23 +776,27 @@ def settle_paper_bets(results: Dict[str, Dict]) -> Dict:
                 elif sel in ("AWAY", "2"):
                     outcome = "won" if as_ > hs else "lost"
             if outcome is None:
-                log.warning("Paper settle: unknown market %r on %s — left "
-                            "pending", bet.get("market"), match)
+                log.warning("Paper settle: unknown market %r on %s — left pending", bet.get("market"), match)
                 continue
 
         stake = float(bet.get("stake") or 0)
         odds = float(bet.get("odds") or 0)
         if outcome == "won" and odds <= 1.0:
-            log.warning("Paper settle: bet %s has no usable odds (%r) — left "
-                        "pending", bet.get("bet_id"), bet.get("odds"))
+            log.warning(
+                "Paper settle: bet %s has no usable odds (%r) — left pending", bet.get("bet_id"), bet.get("odds")
+            )
             continue
-        profit = {"won": round(stake * (odds - 1), 2),
-                  "lost": -stake}.get(outcome, 0.0)
+        profit = {"won": round(stake * (odds - 1), 2), "lost": -stake}.get(outcome, 0.0)
         # Results dicts carry "commence_time" (results_fetcher.parse_scores),
         # never "kickoff_at" — same key the real settler reads.
-        if settle_bet(bet.get("bet_id", ""), outcome, result_score=score_str,
-                      profit=profit, match_kickoff_at=res.get("commence_time") or None,
-                      journal_path=PAPER_JOURNAL_PATH):
+        if settle_bet(
+            bet.get("bet_id", ""),
+            outcome,
+            result_score=score_str,
+            profit=profit,
+            match_kickoff_at=res.get("commence_time") or None,
+            journal_path=PAPER_JOURNAL_PATH,
+        ):
             summary["settled"] += 1
             summary["pending"] -= 1
             if outcome == "won":
@@ -665,8 +806,9 @@ def settle_paper_bets(results: Dict[str, Dict]) -> Dict:
             elif outcome == "void":
                 summary["voided"] += 1
     if summary["settled"]:
-        log.info("Paper settle: %(settled)d settled (%(won)d W, %(push)d P, "
-                 "%(voided)d V), %(pending)d pending", summary)
+        log.info(
+            "Paper settle: %(settled)d settled (%(won)d W, %(push)d P, %(voided)d V), %(pending)d pending", summary
+        )
     return summary
 
 
@@ -674,16 +816,14 @@ def get_paper_track_stats(league: str = None) -> Dict:
     """The gated-league deployment bar, measured: settled count, W/L, flat
     ROI, mean CLV — read from the paper journal only."""
     settled = get_settled_bets(journal_path=PAPER_JOURNAL_PATH)
-    pending = get_pending_bets(journal_path=PAPER_JOURNAL_PATH,
-                               include_superseded=False)
+    pending = get_pending_bets(journal_path=PAPER_JOURNAL_PATH, include_superseded=False)
     if league:
         settled = [b for b in settled if b.get("league") == league]
         pending = [b for b in pending if b.get("league") == league]
     wl = [b for b in settled if b.get("status") in ("won", "lost")]
     staked = sum(float(b.get("stake") or 0) for b in wl)
     profit = sum(float(b.get("profit") or 0) for b in settled)
-    clvs = [float(b["clv_pct"]) for b in settled
-            if b.get("clv_pct") is not None]
+    clvs = [float(b["clv_pct"]) for b in settled if b.get("clv_pct") is not None]
     return {
         "league": league or "all",
         "n_settled": len(settled),
@@ -698,11 +838,15 @@ def get_paper_track_stats(league: str = None) -> Dict:
 
 
 @_with_journal_lock
-def settle_bet(bet_id: str, status: str, result_score: str = None,
-               profit: float = None,
-               match_kickoff_at: str | None = None,
-               journal_path: Path | None = None,
-               closing_odds: float | None = None) -> bool:
+def settle_bet(
+    bet_id: str,
+    status: str,
+    result_score: str = None,
+    profit: float = None,
+    match_kickoff_at: str | None = None,
+    journal_path: Path | None = None,
+    closing_odds: float | None = None,
+) -> bool:
     """Mark a bet as won/lost/push/void.
 
     Args:
@@ -735,12 +879,10 @@ def settle_bet(bet_id: str, status: str, result_score: str = None,
         if replacement_id:
             replacement = journal["bets"].get(replacement_id)
             if replacement is None:
-                log.warning("Bet %s superseded_by %s but replacement not found in journal",
-                            bet_id, replacement_id)
+                log.warning("Bet %s superseded_by %s but replacement not found in journal", bet_id, replacement_id)
                 # Allow settling — replacement may have been deleted
             elif replacement.get("status") in _SETTLED_STATUSES:
-                log.debug("Bet %s superseded by %s (already settled) — skipping",
-                          bet_id, replacement_id)
+                log.debug("Bet %s superseded by %s (already settled) — skipping", bet_id, replacement_id)
                 return False
         elif not replacement_id:
             log.warning("Bet %s is superseded but has no superseded_by field", bet_id)
@@ -756,18 +898,18 @@ def settle_bet(bet_id: str, status: str, result_score: str = None,
     if match_kickoff_at:
         bet["match_kickoff_at"] = match_kickoff_at
     if closing_odds and float(closing_odds) > 1.0 and not bet.get("closing_odds"):
-        bet["closing_odds"] = float(closing_odds)   # the grader knows the last price; the journal did not
+        bet["closing_odds"] = float(closing_odds)  # the grader knows the last price; the journal did not
 
     # Compute CLV (Closing Line Value) from stored data
     # CLV = placed_implied_prob - sharp_implied_prob (positive = we got better odds than sharp market)
     _compute_clv(bet)
 
     _save_journal(journal, journal_path)
-    log.info("Settled %s as %s (profit: %s, clv: %s%%)",
-             bet_id, status, profit, bet.get("clv_pct"))
+    log.info("Settled %s as %s (profit: %s, clv: %s%%)", bet_id, status, profit, bet.get("clv_pct"))
     return True
 
 
+@_with_journal_lock
 def repair_settlements(dry_run: bool = True) -> Dict:
     """Re-derive correct outcomes from stored result_score and fix wrong statuses.
 
@@ -916,8 +1058,8 @@ def repair_settlements(dry_run: bool = True) -> Dict:
     return stats
 
 
-def update_clv(bet_id: str, closing_odds: float, clv_pct: float = None,
-               closing_source: str | None = None) -> bool:
+@_with_journal_lock
+def update_clv(bet_id: str, closing_odds: float, clv_pct: float = None, closing_source: str | None = None) -> bool:
     """Store the closing price for a bet and derive its CLV numbers.
 
     `closing_source` names where the price came from (`clv_capture` tags the
@@ -931,9 +1073,10 @@ def update_clv(bet_id: str, closing_odds: float, clv_pct: float = None,
         return False
 
     bet = journal["bets"][bet_id]
-    # `clv_tracker` also writes closing prices, from settlement-time snapshots and
-    # with no book behind them. A tagged price captured before kickoff is strictly
-    # better evidence than an untagged one read after the match, so it stands.
+    # A tagged price captured before kickoff is strictly better evidence than an
+    # untagged one, so it stands. (The untagged writer was `clv_tracker`, which
+    # read settlement-time snapshots by club names alone; deleted 2026-12-05.
+    # `clv_capture` is the one caller left and it always names its source.)
     if bet.get("closing_odds") is not None and bet.get("closing_source") and not closing_source:
         log.debug("Keeping tagged closing price for %s over an untagged rewrite", bet_id)
         return True
@@ -963,6 +1106,7 @@ def update_clv(bet_id: str, closing_odds: float, clv_pct: float = None,
 # STATISTICS
 # =============================================================================
 
+
 def get_journal_stats() -> Dict:
     """Aggregate P&L, ROI, CLV, by-market breakdown."""
     journal = _load_journal()
@@ -991,8 +1135,7 @@ def get_journal_stats() -> Dict:
     for b in settled:
         m = b.get("market", "unknown")
         if m not in by_market:
-            by_market[m] = {"bets": 0, "wins": 0, "losses": 0, "pushes": 0,
-                            "profit": 0.0, "staked": 0.0}
+            by_market[m] = {"bets": 0, "wins": 0, "losses": 0, "pushes": 0, "profit": 0.0, "staked": 0.0}
         by_market[m]["bets"] += 1
         by_market[m]["profit"] += b.get("profit", 0) or 0
         by_market[m]["staked"] += b.get("stake", 0) or 0
@@ -1007,9 +1150,9 @@ def get_journal_stats() -> Dict:
     # read this key (it was read for months before it existed; see 2026-08-28).
     _today = now_local().strftime("%Y-%m-%d")
     settled_today = [
-        b for b in settled
-        if (b.get("date") or "").startswith(_today)
-        or (str(b.get("settled_at") or ""))[:10] == _today
+        b
+        for b in settled
+        if (b.get("date") or "").startswith(_today) or (str(b.get("settled_at") or ""))[:10] == _today
     ]
 
     # Trailing W/L streak over decisive results (pushes/voids neither
@@ -1068,8 +1211,7 @@ FILL_STATUSES = ("placed", "missed", "unverified")
 
 
 @_with_journal_lock
-def mark_bet_fill(bet_id: str, fill_status: str,
-                  filled_odds: float | None = None) -> dict:
+def mark_bet_fill(bet_id: str, fill_status: str, filled_odds: float | None = None) -> dict:
     """Annotate an existing journal row with its real-world fill state.
 
     fill_status: "placed" (bet was placed at the book; filled_odds records the
@@ -1085,8 +1227,7 @@ def mark_bet_fill(bet_id: str, fill_status: str,
     if bet is None:
         return {"ok": False, "error": f"no such bet: {bet_id}"}
     if fill_status == "unverified" and bet.get("fill_status") in ("placed", "missed"):
-        return {"ok": True, "bet_id": bet_id, "fill_status": bet["fill_status"],
-                "note": "explicit answer stands"}
+        return {"ok": True, "bet_id": bet_id, "fill_status": bet["fill_status"], "note": "explicit answer stands"}
     bet["fill_status"] = fill_status
     if fill_status == "placed":
         try:
@@ -1099,10 +1240,13 @@ def mark_bet_fill(bet_id: str, fill_status: str,
         bet.pop("filled_odds", None)
     bet["fill_updated_at"] = now_utc().isoformat()
     _save_journal(journal)
-    log.info("Fill recorded: %s -> %s%s", bet_id, fill_status,
-             f" @ {bet.get('filled_odds')}" if bet.get("filled_odds") else "")
-    return {"ok": True, "bet_id": bet_id, "fill_status": fill_status,
-            "filled_odds": bet.get("filled_odds")}
+    log.info(
+        "Fill recorded: %s -> %s%s",
+        bet_id,
+        fill_status,
+        f" @ {bet.get('filled_odds')}" if bet.get("filled_odds") else "",
+    )
+    return {"ok": True, "bet_id": bet_id, "fill_status": fill_status, "filled_odds": bet.get("filled_odds")}
 
 
 @_with_journal_lock
@@ -1129,300 +1273,9 @@ def sweep_unverified_fills(bet_ids) -> int:
 
 
 # =============================================================================
-# MIGRATION FROM LEGACY FILES
-# =============================================================================
-
-def migrate_from_legacy() -> Dict:
-    """One-time import from 5 legacy files.
-
-    Reads placed_bets_log.json, placed_bets.json, bet_history.json,
-    history.json, and clv_history.json. Deduplicates by (date, match,
-    market, selection). Merges settlement and CLV data.
-
-    Backs up legacy files to data/betting/legacy/ first.
-    """
-    journal = _load_journal()
-    stats = {"sources_read": 0, "total_imported": 0, "duplicates_merged": 0,
-             "settlements_applied": 0, "clv_applied": 0, "errors": []}
-
-    # Intermediate store: dedup_key -> best record
-    merged: Dict[str, Dict] = {}
-
-    def _dedup_key(date: str, match: str, market: str, selection: str) -> str:
-        return _generate_bet_id(date, match, market, selection)
-
-    def _richness(rec: Dict) -> int:
-        """Count non-None fields — prefer richer records."""
-        return sum(1 for v in rec.values() if v is not None)
-
-    # --- Source 1: placed_bets_log.json (14 records) ---
-    path = LEGACY_FILES["placed_bets_log"]
-    if path.exists():
-        try:
-            with open(path) as f:
-                data = json.load(f)
-            for b in data:
-                key = _dedup_key(b.get("date", ""), b.get("match", ""),
-                                 b.get("market", ""), b.get("selection", ""))
-                rec = {
-                    "match": b.get("match", ""),
-                    "date": b.get("date", ""),
-                    "market": _normalize_market(b.get("market", "")),
-                    "selection": b.get("selection", ""),
-                    "model_prob": b.get("our_probability"),
-                    "edge_pct": b.get("value_pct"),
-                    "odds": b.get("odds"),
-                    "stake": b.get("stake"),
-                    "confidence": b.get("confidence"),
-                    "factors": b.get("factors"),
-                    "placed_at": b.get("recorded_at"),
-                    "status": b.get("status", "pending"),
-                }
-                if key not in merged or _richness(rec) > _richness(merged[key]):
-                    merged[key] = rec
-                else:
-                    stats["duplicates_merged"] += 1
-            stats["sources_read"] += 1
-            log.info("Read %d bets from placed_bets_log.json", len(data))
-        except Exception as e:
-            stats["errors"].append(f"placed_bets_log: {e}")
-
-    # --- Source 2: placed_bets.json (37 records) ---
-    path = LEGACY_FILES["placed_bets"]
-    if path.exists():
-        try:
-            with open(path) as f:
-                data = json.load(f)
-            bets_list = data.get("bets", []) if isinstance(data, dict) else data
-            for b in bets_list:
-                key = _dedup_key(b.get("date", ""), b.get("match", ""),
-                                 b.get("market", ""), b.get("selection", ""))
-                rec = {
-                    "match": b.get("match", ""),
-                    "date": b.get("date", ""),
-                    "market": _normalize_market(b.get("market", "")),
-                    "selection": b.get("selection", ""),
-                    "model_prob": b.get("model_prob"),
-                    "sharp_implied_prob": b.get("sharp_implied_prob"),
-                    "edge_pct": b.get("edge_pct"),
-                    "odds": b.get("best_odds"),
-                    "bookmaker": b.get("best_bookmaker"),
-                    "avg_odds": b.get("avg_odds"),
-                    "pinnacle_odds": b.get("pinnacle_odds"),
-                    "stake": b.get("stake_amount"),
-                    "placed_at": b.get("placed_at"),
-                    "status": "pending",
-                }
-                if key not in merged or _richness(rec) > _richness(merged[key]):
-                    old = merged.get(key)
-                    merged[key] = rec
-                    # Preserve fields from previous source that this one lacks
-                    if old:
-                        stats["duplicates_merged"] += 1
-                        for k in ("confidence", "factors"):
-                            if rec.get(k) is None and old.get(k) is not None:
-                                rec[k] = old[k]
-                else:
-                    # Keep richer existing, but overlay any new fields
-                    existing = merged[key]
-                    for k, v in rec.items():
-                        if v is not None and existing.get(k) is None:
-                            existing[k] = v
-                    stats["duplicates_merged"] += 1
-            stats["sources_read"] += 1
-            log.info("Read %d bets from placed_bets.json", len(bets_list))
-        except Exception as e:
-            stats["errors"].append(f"placed_bets: {e}")
-
-    # --- Source 3: bet_history.json (37 records, in data/upcoming/) ---
-    path = LEGACY_FILES["bet_history"]
-    if path.exists():
-        try:
-            with open(path) as f:
-                data = json.load(f)
-            bets_list = data if isinstance(data, list) else data.get("bets", [])
-            for b in bets_list:
-                key = _dedup_key(b.get("date", ""), b.get("match", ""),
-                                 b.get("market", ""), b.get("selection", ""))
-                rec = {
-                    "match": b.get("match", ""),
-                    "date": b.get("date", ""),
-                    "market": _normalize_market(b.get("market", "")),
-                    "selection": b.get("selection", ""),
-                    "model_prob": b.get("model_prob"),
-                    "edge_pct": b.get("edge_pct"),
-                    "odds": b.get("best_odds"),
-                    "bookmaker": b.get("best_bookmaker"),
-                    "stake": b.get("stake"),
-                    "placed_at": b.get("placed_at"),
-                    "status": "pending",
-                }
-                if key not in merged or _richness(rec) > _richness(merged[key]):
-                    old = merged.get(key)
-                    merged[key] = rec
-                    if old:
-                        stats["duplicates_merged"] += 1
-                        for k in ("confidence", "factors", "avg_odds",
-                                   "pinnacle_odds", "sharp_implied_prob", "bookmaker"):
-                            if rec.get(k) is None and old.get(k) is not None:
-                                rec[k] = old[k]
-                else:
-                    existing = merged[key]
-                    for k, v in rec.items():
-                        if v is not None and existing.get(k) is None:
-                            existing[k] = v
-                    stats["duplicates_merged"] += 1
-            stats["sources_read"] += 1
-            log.info("Read %d bets from bet_history.json", len(bets_list))
-        except Exception as e:
-            stats["errors"].append(f"bet_history: {e}")
-
-    # --- Source 4: history.json (3 settled records) ---
-    path = LEGACY_FILES["history"]
-    if path.exists():
-        try:
-            with open(path) as f:
-                data = json.load(f)
-            for b in data:
-                key = _dedup_key(b.get("date", ""), b.get("match", ""),
-                                 b.get("market", ""), b.get("selection", ""))
-                if key in merged:
-                    rec = merged[key]
-                    rec["status"] = b.get("status", rec.get("status", "pending"))
-                    rec["profit"] = b.get("profit")
-                    rec["result_score"] = b.get("result")
-                    rec["settled_at"] = b.get("settled_at")
-                    if rec.get("odds") is None:
-                        rec["odds"] = b.get("odds")
-                    if rec.get("stake") is None:
-                        rec["stake"] = b.get("stake")
-                    stats["settlements_applied"] += 1
-                else:
-                    # Bet only in history — add it
-                    merged[key] = {
-                        "match": b.get("match", ""),
-                        "date": b.get("date", ""),
-                        "market": _normalize_market(b.get("market", "")),
-                        "selection": b.get("selection", ""),
-                        "odds": b.get("odds"),
-                        "stake": b.get("stake"),
-                        "status": b.get("status", "lost"),
-                        "profit": b.get("profit"),
-                        "result_score": b.get("result"),
-                        "settled_at": b.get("settled_at"),
-                    }
-                    stats["settlements_applied"] += 1
-            stats["sources_read"] += 1
-            log.info("Read %d settlements from history.json", len(data))
-        except Exception as e:
-            stats["errors"].append(f"history: {e}")
-
-    # --- Source 5: clv_history.json (11 records) ---
-    path = LEGACY_FILES["clv_history"]
-    if path.exists():
-        try:
-            with open(path) as f:
-                data = json.load(f)
-            clv_bets = data.get("bets", []) if isinstance(data, dict) else data
-            for b in clv_bets:
-                # CLV records don't have date — match by (match, market, selection)
-                # Try all keys to find matching bet
-                found = False
-                for key, rec in merged.items():
-                    if (rec.get("match") == b.get("match") and
-                            rec.get("selection") == b.get("selection") and
-                            _normalize_market(rec.get("market", "")).upper() ==
-                            _normalize_market(b.get("market", "")).upper()):
-                        rec["closing_odds"] = b.get("closing_odds")
-                        rec["clv_pct"] = b.get("clv_pct")
-                        stats["clv_applied"] += 1
-                        found = True
-                        break
-                if not found:
-                    log.debug("CLV record unmatched: %s %s %s",
-                              b.get("match"), b.get("market"), b.get("selection"))
-            stats["sources_read"] += 1
-            log.info("Applied %d CLV records from clv_history.json",
-                     stats["clv_applied"])
-        except Exception as e:
-            stats["errors"].append(f"clv_history: {e}")
-
-    # Write all merged bets to journal
-    for key, rec in merged.items():
-        bet_id = key
-        # Don't overwrite already-settled journal bets
-        if bet_id in journal["bets"] and \
-                journal["bets"][bet_id].get("status") != "pending":
-            continue
-
-        entry = {
-            "bet_id": bet_id,
-            "match": rec.get("match", ""),
-            "date": rec.get("date", ""),
-            "market": rec.get("market", ""),
-            "selection": rec.get("selection", ""),
-            "model_prob": rec.get("model_prob"),
-            "sharp_implied_prob": rec.get("sharp_implied_prob"),
-            "edge_pct": rec.get("edge_pct"),
-            "odds": rec.get("odds"),
-            "bookmaker": rec.get("bookmaker"),
-            "avg_odds": rec.get("avg_odds"),
-            "pinnacle_odds": rec.get("pinnacle_odds"),
-            "stake": rec.get("stake"),
-            "confidence": rec.get("confidence"),
-            "factors": rec.get("factors"),
-            "status": rec.get("status", "pending"),
-            "result_score": rec.get("result_score"),
-            "profit": rec.get("profit"),
-            "closing_odds": rec.get("closing_odds"),
-            "clv_pct": rec.get("clv_pct"),
-            "placed_at": rec.get("placed_at"),
-            "settled_at": rec.get("settled_at"),
-        }
-        journal["bets"][bet_id] = entry
-
-    stats["total_imported"] = len(journal["bets"])
-
-    # Backup legacy files
-    _backup_legacy_files()
-
-    _save_journal(journal)
-    return stats
-
-
-def _normalize_market(market: str) -> str:
-    """Normalize market names across legacy sources.
-
-    Legacy sources use: 'h2h', '1X2', 'totals', 'O/U 2.5', 'spreads', etc.
-    Normalize to consistent format.
-    """
-    m = market.strip()
-    m_upper = m.upper()
-    if m_upper in ("H2H", "1X2", "MONEYLINE"):
-        return "1X2"
-    if m_upper in ("TOTALS", "OU", "OVER/UNDER") or m_upper.startswith("O/U"):
-        return m if m_upper.startswith("O/U") else "O/U 2.5"
-    if m_upper in ("SPREADS", "HANDICAP", "AH"):
-        return "spreads"
-    return m
-
-
-def _backup_legacy_files():
-    """Copy legacy files to data/betting/legacy/ for safety."""
-    backup_dir = DATA_DIR / "betting" / "legacy"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-
-    for name, path in LEGACY_FILES.items():
-        if path.exists():
-            dest = backup_dir / path.name
-            if not dest.exists():
-                shutil.copy2(path, dest)
-                log.info("Backed up %s to %s", path.name, dest)
-
-
-# =============================================================================
 # WEEKLY REPORT
 # =============================================================================
+
 
 def generate_report(days: int = 7) -> str:
     """Generate a comprehensive weekly report.
@@ -1493,13 +1346,13 @@ def generate_report(days: int = 7) -> str:
     lines.append(f"WEEKLY BETTING REPORT ({start_str} - {end_str})")
     lines.append("\u2501" * 50)
     lines.append("")
-    lines.append(f"BANKROLL:  ${initial_balance:,.2f} \u2192 ${current_balance:,.2f} "
-                 f"({'+' if net_change >= 0 else ''}{net_change:,.2f}, "
-                 f"{'+' if net_pct >= 0 else ''}{net_pct:.1f}%)")
-    lines.append(f"RECORD:    {len(wins)}W-{len(losses)}L-{len(pushes)}P "
-                 f"({win_rate:.0f}% win rate)")
-    lines.append(f"STAKED:    ${total_staked:,.2f} | "
-                 f"ROI: {'+' if roi >= 0 else ''}{roi:.1f}%")
+    lines.append(
+        f"BANKROLL:  ${initial_balance:,.2f} \u2192 ${current_balance:,.2f} "
+        f"({'+' if net_change >= 0 else ''}{net_change:,.2f}, "
+        f"{'+' if net_pct >= 0 else ''}{net_pct:.1f}%)"
+    )
+    lines.append(f"RECORD:    {len(wins)}W-{len(losses)}L-{len(pushes)}P ({win_rate:.0f}% win rate)")
+    lines.append(f"STAKED:    ${total_staked:,.2f} | ROI: {'+' if roi >= 0 else ''}{roi:.1f}%")
     lines.append(f"PENDING:   {len(all_pending)} bets")
 
     # By market
@@ -1509,8 +1362,7 @@ def generate_report(days: int = 7) -> str:
     for b in period_settled:
         m = b.get("market", "unknown")
         if m not in by_market:
-            by_market[m] = {"bets": 0, "wins": 0, "losses": 0, "pushes": 0,
-                            "profit": 0.0, "staked": 0.0}
+            by_market[m] = {"bets": 0, "wins": 0, "losses": 0, "pushes": 0, "profit": 0.0, "staked": 0.0}
         by_market[m]["bets"] += 1
         by_market[m]["profit"] += b.get("profit", 0) or 0
         by_market[m]["staked"] += b.get("stake", 0) or 0
@@ -1526,9 +1378,11 @@ def generate_report(days: int = 7) -> str:
         rec = f"{s['wins']}W-{s['losses']}L"
         if s["pushes"]:
             rec += f"-{s['pushes']}P"
-        lines.append(f"  {m:<12} {s['bets']} {'bet' if s['bets'] == 1 else 'bets':<5} "
-                     f"{rec:<10} {'+' if s['profit'] >= 0 else ''}${s['profit']:,.2f}  "
-                     f"{'+' if m_roi >= 0 else ''}{m_roi:.1f}% ROI")
+        lines.append(
+            f"  {m:<12} {s['bets']} {'bet' if s['bets'] == 1 else 'bets':<5} "
+            f"{rec:<10} {'+' if s['profit'] >= 0 else ''}${s['profit']:,.2f}  "
+            f"{'+' if m_roi >= 0 else ''}{m_roi:.1f}% ROI"
+        )
 
     # By confidence
     lines.append("")
@@ -1546,9 +1400,11 @@ def generate_report(days: int = 7) -> str:
         if c in by_conf:
             s = by_conf[c]
             c_roi = (s["profit"] / s["staked"] * 100) if s["staked"] > 0 else 0.0
-            lines.append(f"  {c:<14} {s['bets']} {'bet' if s['bets'] == 1 else 'bets':<5} "
-                         f"{'+' if s['profit'] >= 0 else ''}${s['profit']:,.2f}  "
-                         f"{'+' if c_roi >= 0 else ''}{c_roi:.0f}% ROI")
+            lines.append(
+                f"  {c:<14} {s['bets']} {'bet' if s['bets'] == 1 else 'bets':<5} "
+                f"{'+' if s['profit'] >= 0 else ''}${s['profit']:,.2f}  "
+                f"{'+' if c_roi >= 0 else ''}{c_roi:.0f}% ROI"
+            )
 
     # By edge bucket
     lines.append("")
@@ -1569,8 +1425,9 @@ def generate_report(days: int = 7) -> str:
         if n == 0:
             lines.append(f"  {bucket:<8} 0 bets")
         else:
-            lines.append(f"  {bucket:<8} {n} {'bet' if n == 1 else 'bets':<5} "
-                         f"{'+' if profit >= 0 else ''}${profit:,.2f}")
+            lines.append(
+                f"  {bucket:<8} {n} {'bet' if n == 1 else 'bets':<5} {'+' if profit >= 0 else ''}${profit:,.2f}"
+            )
 
     # CLV summary
     clv_bets = [b for b in bets if b.get("clv_pct") is not None]
@@ -1588,6 +1445,7 @@ def generate_report(days: int = 7) -> str:
 # CLI
 # =============================================================================
 
+
 def _print_bets_table(bets: List[Dict], title: str):
     """Print a table of bets."""
     print(f"\n{title} ({len(bets)} bets)")
@@ -1596,9 +1454,8 @@ def _print_bets_table(bets: List[Dict], title: str):
         print("  (none)")
         return
 
-    print(f"  {'Date':<12} {'Match':<28} {'Market':<10} {'Selection':<18} "
-          f"{'Odds':>6} {'Stake':>7} {'Status':<6}")
-    print(f"  {'-'*12} {'-'*28} {'-'*10} {'-'*18} {'-'*6} {'-'*7} {'-'*6}")
+    print(f"  {'Date':<12} {'Match':<28} {'Market':<10} {'Selection':<18} {'Odds':>6} {'Stake':>7} {'Status':<6}")
+    print(f"  {'-' * 12} {'-' * 28} {'-' * 10} {'-' * 18} {'-' * 6} {'-' * 7} {'-' * 6}")
     for b in bets:
         status = b.get("status", "?")
         profit_str = ""
@@ -1606,9 +1463,11 @@ def _print_bets_table(bets: List[Dict], title: str):
             profit_str = f" ({'+' if b['profit'] >= 0 else ''}{b['profit']:.2f})"
         odds_str = f"{b.get('odds', 0):.2f}" if b.get("odds") else "?"
         stake_str = f"${b.get('stake', 0):.0f}" if b.get("stake") else "?"
-        print(f"  {b.get('date', '?'):<12} {b.get('match', '?'):<28} "
-              f"{b.get('market', '?'):<10} {b.get('selection', '?'):<18} "
-              f"{odds_str:>6} {stake_str:>7} {status:<6}{profit_str}")
+        print(
+            f"  {b.get('date', '?'):<12} {b.get('match', '?'):<28} "
+            f"{b.get('market', '?'):<10} {b.get('selection', '?'):<18} "
+            f"{odds_str:>6} {stake_str:>7} {status:<6}{profit_str}"
+        )
 
 
 def main():
@@ -1618,12 +1477,14 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     parser = argparse.ArgumentParser(description="Bet Journal")
-    parser.add_argument("command", nargs="?", default="stats",
-                        choices=["pending", "settled", "stats", "report",
-                                 "migrate", "settle"],
-                        help="Command to run")
-    parser.add_argument("--days", type=int, default=7,
-                        help="Days for report period (default: 7)")
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default="stats",
+        choices=["pending", "settled", "stats", "report", "settle"],
+        help="Command to run",
+    )
+    parser.add_argument("--days", type=int, default=7, help="Days for report period (default: 7)")
     args = parser.parse_args()
 
     if args.command == "pending":
@@ -1636,48 +1497,33 @@ def main():
 
     elif args.command == "stats":
         stats = get_journal_stats()
-        print(f"\n{'='*50}")
+        print(f"\n{'=' * 50}")
         print("BET JOURNAL STATS")
-        print(f"{'='*50}")
+        print(f"{'=' * 50}")
         print(f"  Total bets:    {stats.get('total_bets', 0)}")
         print(f"  Pending:       {stats.get('pending', 0)}")
-        print(f"  Settled:       {stats.get('settled', 0)} "
-              f"({stats.get('won', 0)}W-{stats.get('lost', 0)}L-"
-              f"{stats.get('pushes', 0)}P)")
+        print(
+            f"  Settled:       {stats.get('settled', 0)} "
+            f"({stats.get('won', 0)}W-{stats.get('lost', 0)}L-"
+            f"{stats.get('pushes', 0)}P)"
+        )
         print(f"  Total staked:  ${stats.get('total_staked', 0):,.2f}")
         print(f"  Total profit:  ${stats.get('total_profit', 0):+,.2f}")
         print(f"  ROI:           {stats.get('roi_pct', 0):+.2f}%")
         if stats.get("clv_total"):
-            print(f"  CLV:           {stats.get('clv_avg_pct', 0):+.2f}% avg "
-                  f"({stats.get('clv_positive', 0)}/{stats.get('clv_total', 0)} positive)")
+            print(
+                f"  CLV:           {stats.get('clv_avg_pct', 0):+.2f}% avg "
+                f"({stats.get('clv_positive', 0)}/{stats.get('clv_total', 0)} positive)"
+            )
 
     elif args.command == "report":
         print(generate_report(days=args.days))
-
-    elif args.command == "migrate":
-        print("\nMigrating from legacy files...")
-        result = migrate_from_legacy()
-        print(f"\nMigration complete:")
-        print(f"  Sources read:       {result['sources_read']}")
-        print(f"  Total imported:     {result['total_imported']}")
-        print(f"  Duplicates merged:  {result['duplicates_merged']}")
-        print(f"  Settlements applied: {result['settlements_applied']}")
-        print(f"  CLV records applied: {result['clv_applied']}")
-        if result["errors"]:
-            print(f"  Errors: {result['errors']}")
-        print(f"\nJournal saved to: {JOURNAL_PATH}")
-
-        # Show quick stats
-        stats = get_journal_stats()
-        print(f"\nPost-migration stats:")
-        print(f"  Total bets: {stats['total_bets']} "
-              f"({stats['pending']} pending, {stats['settled']} settled)")
-        print(f"  P&L: ${stats['total_profit']:+,.2f} | ROI: {stats['roi_pct']:+.2f}%")
 
     elif args.command == "settle":
         print("\nFetching results and settling bets...")
         try:
             from scripts.data.results_fetcher import fetch_and_settle
+
             summary = fetch_and_settle()
             print(f"\nSettlement complete:")
             print(f"  Settled: {summary.get('settled', 0)}")

@@ -51,10 +51,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 JOURNAL_PATH = DATA_DIR / "betting" / "bet_journal.json"
 BANKROLL_PATH = DATA_DIR / "betting" / "bankroll.json"
 HISTORY_PATH = DATA_DIR / "betting" / "history.json"
-_LEDGER_LOCK_PATH = DATA_DIR / "betting" / ".ledger.lock"
-# Legacy snapshot written by features/bankroll_manager.py — NOT a ledger cache,
-# but readers still open it, so verify_invariants() checks it until retired.
-STATE_JSON_PATH = DATA_DIR / "bankroll" / "state.json"
+_LEDGER_LOCK_NAME = ".ledger.lock"
 # External alert sources consumed by get_metrics()
 HEALTH_STATUS_PATH = DATA_DIR / "monitoring" / "health_status.json"
 CANDIDATES_PATH = DATA_DIR / "upcoming" / "betting_candidates.json"
@@ -84,9 +81,15 @@ def _atomic_write(path: Path, data: Any) -> None:
 def _ledger_lock() -> Iterator[None]:
     """Process-level advisory lock. Serializes concurrent ledger writes
     (e.g. launchd settlement + dashboard auto-settle firing together).
+
+    Lives next to the journal this ledger is derived from, resolved at call
+    time: data/betting/.ledger.lock in production, exactly as before, and a
+    caller that points JOURNAL_PATH elsewhere (tests) takes the lock with it
+    instead of rewriting the live one.
     """
-    _LEDGER_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    lock_file = open(_LEDGER_LOCK_PATH, "w")
+    lock_path = JOURNAL_PATH.parent / _LEDGER_LOCK_NAME
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_file = open(lock_path, "w")
     try:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         yield
@@ -251,6 +254,11 @@ def get_history_view() -> list[dict]:
             "match_kickoff_at": b.get("match_kickoff_at"),
             "confidence": b.get("confidence", "MEDIUM"),
             "value_pct": b.get("edge_pct") or b.get("value_pct") or 0,
+            "league": b.get("league"),
+            # the bet's own closing price (clv_capture); None when none was captured
+            "closing_odds": b.get("closing_odds"),
+            "clv_pct": b.get("clv_pct"),
+            "closing_source": b.get("closing_source"),
         })
     return view
 
@@ -318,17 +326,27 @@ def _group(rows: list[dict], key: str) -> dict:
 
 
 def _risk_gate_alerts(metrics: dict) -> list[dict]:
-    """Risk gates as alerts. Lazy import: risk_controls -> bankroll_loader -> ledger."""
+    """Risk gates as alerts: a pause, and each market family the gates have
+    stopped (its real stakes are off while "betting allowed" stays true).
+    Lazy import: risk_controls -> bankroll_loader -> ledger.
+
+    Read as the engine reads them (``read_gates``): gates that cannot be read
+    are a pause there, and until 2026-12-06 a WARNING "unavailable" here."""
     try:
-        from scripts.betting.risk_controls import check_risk_gates
-        gates = check_risk_gates(bankroll=metrics["bankroll"]["current"])
+        from scripts.betting.risk_controls import read_gates, stopped_families
+        gates = read_gates()
+        stopped = stopped_families(gates)
     except (ImportError, OSError, ValueError, KeyError, TypeError) as e:
         # never let an alert source take the payload down
         return [{"level": "WARNING", "source": "risk", "message": f"risk gates unavailable: {e}"}]
-    if gates.get("allow_betting", True):
-        return []
-    return [{"level": "CRITICAL", "source": "risk",
-             "message": f"BETTING PAUSED — {gates.get('reason') or 'risk gate tripped'}"}]
+    alerts = []
+    if not gates.get("allow_betting", True):
+        alerts.append({"level": "CRITICAL", "source": "risk",
+                       "message": f"BETTING PAUSED — {gates.get('reason') or 'risk gate tripped'}"})
+    alerts += [{"level": "CRITICAL", "source": "risk",
+                "message": f"REAL STAKES OFF on {record}: its selections go on paper"}
+               for _family, record in sorted(stopped.items())]
+    return alerts
 
 
 def _health_alerts() -> list[dict]:
@@ -546,6 +564,12 @@ def get_metrics(
         "avg_pct": round(sum(clv_vals) / len(clv_vals), 2) if clv_vals else None,
         "se_pp": clv_se,
         "positive_rate": round(sum(1 for v in clv_vals if v > 0) / len(clv_vals) * 100, 2) if clv_vals else None,
+        "positive_n": sum(1 for v in clv_vals if v > 0),
+        "negative_n": sum(1 for v in clv_vals if v < 0),
+        # closes that say where and when they were read (clv_capture, before
+        # kickoff). The rest were written at settlement by a tracker deleted
+        # 2026-12-05 that named no source: a price of unknown vintage.
+        "sourced_n": sum(1 for b in clv_rows if str(b.get("closing_source") or "").strip()),
         "by_market": {},
     }
     for mk in {str(b.get("market")) for b in clv_rows}:
@@ -604,7 +628,7 @@ def ensure_initial_bankroll_metadata(default: float = DEFAULT_INITIAL_BANKROLL) 
     """Persist initial_bankroll into journal metadata if absent. Returns True
     if it wrote. Idempotent; never overwrites an existing value."""
     from scripts.betting.bet_journal import journal_lock
-    with journal_lock(), _ledger_lock():
+    with journal_lock(JOURNAL_PATH), _ledger_lock():
         j = _read_journal()
         md = j.setdefault("metadata", {})
         if md.get("initial_bankroll") is not None:
@@ -628,7 +652,7 @@ def rebuild_caches() -> dict:
     Safe to call repeatedly; idempotent. Returns a summary dict.
     """
     from scripts.betting.bet_journal import journal_lock
-    with journal_lock(), _ledger_lock():
+    with journal_lock(JOURNAL_PATH), _ledger_lock():
         j = _read_journal()
         initial = float(j.get("metadata", {}).get("initial_bankroll", 1000.0))
         settled = _settled_chronological(j)
@@ -657,19 +681,6 @@ def rebuild_caches() -> dict:
             "updated_at": now_utc().isoformat(),
         }
         _atomic_write(BANKROLL_PATH, bankroll)
-
-        # state.json: legacy snapshot some readers still hold (Phase 3 retires
-        # it). Refreshed here so the ledger is its ONLY writer.
-        if STATE_JSON_PATH.exists():
-            try:
-                st = json.loads(STATE_JSON_PATH.read_text())
-            except (OSError, ValueError):
-                st = {}
-            st["current_bankroll"] = current
-            st["peak_bankroll"] = round(peak, 2)
-            st["initial_bankroll"] = round(initial, 2)
-            st["last_updated"] = now_utc().isoformat()
-            _atomic_write(STATE_JSON_PATH, st)
 
         history = get_history_view()
         _atomic_write(HISTORY_PATH, history)
@@ -722,7 +733,7 @@ def supersede_bet(bet_id: str, new_bet_id: str | None = None) -> bool:
     -> ledger_lock (inner).
     """
     from scripts.betting.bet_journal import journal_lock
-    with journal_lock():
+    with journal_lock(JOURNAL_PATH):
         j = _read_journal()
         bets = j.get("bets", {})
         if not isinstance(bets, dict) or bet_id not in bets:
@@ -760,7 +771,7 @@ def supersede_many(
     marked = 0
     now_iso = now_utc().isoformat()
     from scripts.betting.bet_journal import journal_lock
-    with journal_lock():
+    with journal_lock(JOURNAL_PATH):
         j = _read_journal()
         bets = j.get("bets", {})
         if not isinstance(bets, dict):
@@ -943,21 +954,6 @@ def verify_invariants() -> dict:
                 f"history.json has {len(dups)} duplicate logical keys "
                 f"(superseded bets leaking into history?)"
             )
-
-    # Legacy snapshot bankroll/state.json — not a ledger cache, but still read by
-    # web/app.py, web/advisor.py, parlay_generator, learning_loop (2026-08-28 it
-    # said 1015.35 / 1278.06 against journal 1024.17 / 1253.62 and nobody noticed).
-    if STATE_JSON_PATH.exists():
-        try:
-            st = json.loads(STATE_JSON_PATH.read_text())
-        except (OSError, ValueError) as e:
-            violations.append(f"bankroll/state.json unreadable: {e}")
-            st = {}
-        for key, truth in (("current_bankroll", journal_current), ("peak_bankroll", journal_peak)):
-            if key in st and round(float(st.get(key) or 0), 2) != truth:
-                violations.append(
-                    f"bankroll/state.json {key} ({st.get(key)}) != journal-derived ({truth})"
-                )
 
     # initial_bankroll must be recorded, not defaulted
     if (j.get("metadata", {}) or {}).get("initial_bankroll") is None:

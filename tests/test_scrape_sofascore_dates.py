@@ -5,7 +5,7 @@ stats parquets are joined back to it on that date. ``startTimestamp`` is a UTC
 epoch, so the conversion must pin UTC explicitly: a bare
 ``datetime.fromtimestamp()`` is naive-LOCAL, which made the date a function of
 the machine's timezone. Every other consumer in the repo already converts with
-an explicit UTC (``build_match_id_mapping``, ``matchday_updater``,
+an explicit UTC (``matchday_updater``,
 ``worldcup/sofascore_fetch``); these three were the outliers.
 """
 

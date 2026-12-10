@@ -140,6 +140,44 @@ def test_no_action_notice_names_matches(sent):
     assert "Milan vs Venezia" in a[0]
 
 
+def test_no_action_notice_says_when_a_selection_went_to_paper_and_why(sent):
+    """"Nothing cleared the bar" was said of a match the engine had selected a
+    bet on and kept on paper: an unearned market, a price nobody can take, a
+    risk pause. A paused book and a quiet slate read the same."""
+    N.notify_no_action(
+        ["Milan vs Venezia", "Roma vs Lecce"],
+        on_paper={"Roma vs Lecce": ["Over 2.5 @ 2.45: risk pause: Drawdown 26.9% exceeds limit 25.0%."],
+                  "Inter vs Torino": ["Over 1.5 @ 1.30: paper"]})          # not an imminent match: not this notice's
+    a, k = sent[0]
+    html = k["tg_html"]
+    assert a[0] == "T-30 ran for Milan vs Venezia, Roma vs Lecce: no real bets, 1 selection(s) on paper."
+    assert "Nothing cleared the bar" not in html and "No real money on these" in html
+    assert "Over 2.5 @ 2.45: risk pause: Drawdown 26.9% exceeds limit 25.0%." in html
+    assert "Inter vs Torino" not in html
+
+
+def test_the_t30_step_hands_the_notice_the_slips_paper_selections(monkeypatch):
+    import types
+
+    import scripts.betting.bet_journal as bet_journal
+    import scripts.pipeline.run_full_pipeline as rfp
+
+    seen = {}
+    monkeypatch.setattr(bet_journal, "get_pending_bets", lambda include_superseded=False: [])
+    monkeypatch.setattr(rfp, "_t30_state", lambda: {"matches": [], "bets": {}})
+    monkeypatch.setattr(rfp, "_t30_mark", lambda matches, bets=None: seen.setdefault("marked", list(matches)))
+    monkeypatch.setattr(N, "notify_no_action", lambda matches, on_paper=None: seen.update(matches=matches, on_paper=on_paper))
+    paper = [types.SimpleNamespace(match="Roma vs Lecce", selection="Over 2.5", best_odds=2.45,
+                                   paper_reason="risk pause: Drawdown 26.9% exceeds limit 25.0%."),
+             types.SimpleNamespace(match="Roma vs Lecce", selection="Over 1.5", best_odds=1.3, paper_reason="")]
+
+    rfp._send_t30_ticket(set(), ["Roma vs Lecce"], {}, {}, paper=paper)
+
+    assert seen["matches"] == ["Roma vs Lecce"] and seen["marked"] == ["Roma vs Lecce"]
+    assert seen["on_paper"] == {"Roma vs Lecce": ["Over 2.5 @ 2.45: risk pause: Drawdown 26.9% exceeds limit 25.0%.",
+                                                  "Over 1.5 @ 1.30: on paper"]}
+
+
 # ---------------------------------------------------------------------------
 # Min acceptable price — inversion of the engine's own edge formula
 # ---------------------------------------------------------------------------

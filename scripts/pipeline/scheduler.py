@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""
-Module: scripts/scheduler.py
-Purpose: Automated betting pipeline scheduler with match-day detection, adaptive scheduling, and retry logic
-Inputs:  data/upcoming/predictions.json (for match-day detection), SCHEDULE_CONFIG (cron-like timing rules)
-Outputs: Triggers pipeline runs via subprocess, logs to logs/scheduler.log, optional Slack/email notifications
-Called by: systemd/cron (daemon mode), manual CLI invocation (once mode)
-Depends on: config.settings (DATA_DIR, PROJECT_ROOT)
+"""The entry points launchd runs: `scheduler.py <mode>`, one mode per job.
+
+launchd is the one schedule (config/launchd/, scripts/utils/install_launchd.py):
+this module decides nothing by the clock except what the match clock holds
+(MATCH_CLOCK_STAGES, asked every 15 minutes by the pre-kickoff monitor). Until
+2026-12-06 it also carried a schedule of its own: a `daemon` mode (APScheduler,
+a package the project does not install) and a `cron-setup` printer, both built
+on a table of "typical" kickoff times (12:30, 15:00, 18:00, 20:45) with a
+commit one hour before each and one settlement at 23:30. Nothing ran either;
+started by hand, the daemon would have run every job a second time beside
+launchd, and journaled bets at T-60 of a kickoff nobody had read.
+
+Inputs:  the fixture calendar and predictions (match-day detection), pipeline_state.json
+Outputs: pipeline runs (subprocess), logs/scheduler.log, Telegram cards
 """
 
 import argparse
 import json
 import logging
 import os
-import signal
 import subprocess
 import sys
 from datetime import UTC, datetime, timezone
@@ -25,15 +31,14 @@ from scripts.utils.match_timing import now_local, now_utc, timedelta
 
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from config.settings import DATA_DIR, PROJECT_ROOT, atomic_write_json
-
-# Try to import APScheduler (optional)
-try:
-    from apscheduler.schedulers.blocking import BlockingScheduler
-    from apscheduler.triggers.cron import CronTrigger
-    HAS_APSCHEDULER = True
-except ImportError:
-    HAS_APSCHEDULER = False
+from config.settings import (
+    DAILY_RUN_HOURS,
+    DATA_DIR,
+    PROJECT_ROOT,
+    atomic_write_json,
+    daily_run_slot,
+    in_test_process,
+)
 
 # =============================================================================
 # CONFIGURATION
@@ -50,44 +55,6 @@ from scripts.utils.match_timing import _entry_kickoff, _load_sofascore_fixtures
 #: MATCH_CLOCK_LOOKAHEAD_HOURS), so 14 days is slack, not a constraint.
 SOFA_FIXTURE_HORIZON_DAYS = 14
 
-# Schedule configuration (24h format, Italian timezone for Serie A)
-SCHEDULE_CONFIG = {
-    # Daily runs (regardless of match day)
-    "daily_runs": [
-        {"hour": 8, "minute": 0, "description": "Morning data refresh"},
-        {"hour": 20, "minute": 0, "description": "Evening odds update"},
-    ],
-
-    # Additional runs on match days (when matches are scheduled)
-    "match_day_runs": [
-        {"hours_before_match": 3, "description": "Pre-match analysis"},
-        {"hours_before_match": 1, "description": "Final pre-match update"},
-    ],
-
-    # Typical match times by league (for match day detection fallback)
-    # Times in local timezone: Italy (CET/CEST) for Serie A, UK (GMT/BST) for EPL
-    "typical_match_times": [
-        # Serie A
-        {"hour": 12, "minute": 30},  # Early kickoff
-        {"hour": 15, "minute": 0},   # Afternoon
-        {"hour": 18, "minute": 0},   # Early evening
-        {"hour": 20, "minute": 45},  # Prime time
-    ],
-
-    # EPL-specific typical kickoff times (GMT — Saturday + some midweek)
-    "epl_match_times": [
-        {"hour": 12, "minute": 30},  # Early kickoff (BT Sport)
-        {"hour": 15, "minute": 0},   # 3pm blackout traditional slots
-        {"hour": 17, "minute": 30},  # Late afternoon (Sky)
-        {"hour": 20, "minute": 0},   # Evening (midweek / Monday night)
-    ],
-
-    # Post-match settlement (runs after last match of the day finishes)
-    "settlement_runs": [
-        {"hour": 23, "minute": 30, "description": "Post-match auto-settlement"},
-    ],
-}
-
 # Retry configuration
 MAX_RETRIES = 3
 RETRY_DELAY_MINUTES = 5
@@ -98,19 +65,22 @@ LOG_BACKUP_COUNT = 3          # Keep 3 rotated backups (.1, .2, .3)
 
 # Logging setup
 LOG_FILE = PROJECT_ROOT / "logs" / "scheduler.log"
-LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 
 from logging.handlers import RotatingFileHandler
+
+# The file handler opens scheduler.log the moment it is built, whether or not
+# basicConfig goes on to install it — so a test process builds none.
+_log_handlers: list[logging.Handler] = [logging.StreamHandler()]
+if not in_test_process():
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _log_handlers.insert(0, RotatingFileHandler(
+        LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT
+    ))
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        RotatingFileHandler(
-            LOG_FILE, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUP_COUNT
-        ),
-        logging.StreamHandler()
-    ]
+    handlers=_log_handlers,
 )
 log = logging.getLogger(__name__)
 
@@ -206,44 +176,6 @@ def get_today_matches(leagues: List[str] = None) -> List[Dict]:
     return [m for m in matches if m.get("date", "") == today_str]
 
 
-def get_next_match_time() -> datetime | None:
-    """Get the time of the next match (if today).
-
-    Checks both Serie A and EPL typical match times from schedule config.
-    """
-    today_matches = get_today_matches()
-    if not today_matches:
-        return None
-
-    now = now_utc()
-
-    # Collect all typical match times (Serie A + EPL)
-    all_match_times = list(SCHEDULE_CONFIG["typical_match_times"])
-    all_match_times.extend(SCHEDULE_CONFIG.get("epl_match_times", []))
-
-    # Deduplicate and sort by time
-    seen = set()
-    unique_times = []
-    for mt in all_match_times:
-        key = (mt["hour"], mt["minute"])
-        if key not in seen:
-            seen.add(key)
-            unique_times.append(mt)
-    unique_times.sort(key=lambda t: (t["hour"], t["minute"]))
-
-    # Find next upcoming match time
-    for match_time in unique_times:
-        match_dt = now.replace(
-            hour=match_time["hour"],
-            minute=match_time["minute"],
-            second=0
-        )
-        if match_dt > now:
-            return match_dt
-
-    return None
-
-
 def _utc_now() -> datetime:
     """UTC-aware now — single source of truth for current time."""
     return datetime.now(timezone.utc)
@@ -262,7 +194,15 @@ def _to_italy_date(utc_dt: datetime) -> str:
     return italy_dt.strftime("%Y-%m-%d")
 
 
-def get_kickoff_times() -> List[Dict]:
+def _league_runs(league: str | None) -> bool:
+    """True for a kickoff the match clock may act on: a league in
+    config.leagues.ACTIVE_LEAGUES, or a row that carries no league tag (the
+    manual_matches / results rows, which are Serie A by construction)."""
+    from config.leagues import ACTIVE_LEAGUES as _active
+    return not league or league in _active
+
+
+def get_kickoff_times(ask_events: bool = True) -> List[Dict]:
     """Get actual kickoff times from data files.
 
     Reads commence_time from manual_matches.json and odds API cache.
@@ -270,6 +210,9 @@ def get_kickoff_times() -> List[Dict]:
 
     All times are UTC-aware. The 'date' field is the Italy date (CET/CEST)
     for grouping purposes. Time comparisons must use kickoff_utc vs _utc_now().
+
+    ``ask_events=False`` reads the files only: a page that shows the match
+    clock must not make the scheduler's request on every load.
     """
     results = []
     seen = set()
@@ -314,6 +257,11 @@ def get_kickoff_times() -> List[Dict]:
         ):
             ko = _entry_kickoff(entry)
             if ko is None or ko > hi:
+                continue
+            if not _league_runs(entry.get("league")):
+                # The fixture files exist for every league ever scraped. A kickoff
+                # of a league that is not active must not reach the match clock:
+                # every stage it fired was dispatched, and billed, as Serie A.
                 continue
             home, away = entry["home_team"], entry["away_team"]
             sk = _seen_key(home, away)
@@ -374,7 +322,7 @@ def get_kickoff_times() -> List[Dict]:
     # scheduler tick; failures are non-fatal.
     try:
         from scripts.data.odds_fetcher import discover_kickoffs_via_events
-        for ev in discover_kickoffs_via_events():
+        for ev in (discover_kickoffs_via_events() if ask_events else []):
             key = ev.get("match", "")
             sk = _seen_key(ev.get("home_team", ""), ev.get("away_team", ""), key)
             if sk in seen:
@@ -456,14 +404,16 @@ def _save_pre_kickoff_state(state: Dict):
 # (except lineup_fetch which retries if lineups weren't confirmed)
 #
 # kind="odds"          → dispatched via _dispatch_odds_stage (odds_fetcher.fetch_tagged_snapshot)
-# kind="player_props"  → dispatched via _dispatch_player_props_stage (requires confirmed lineups)
 # kind missing         → existing in-code dispatch (lineup_fetch / prediction_update / settlement_check)
 LINEUP_ALERT_MIN = 25   # sheets drop ~T-60..T-50; only a match still without one at
                         # T-25 (after two retries) is worth a Telegram line
 MATCH_CLOCK_STAGES = [
-    # --- Odds snapshots: bulk per league, cheap (1 credit per market, eu region) ---
+    # --- Odds snapshots: bulk per league, 3 credits each (h2h + totals + spreads, one
+    # region), plus the per-event extras sweep (6 credits a match) where
+    # include_extra_markets is set ---
     # `priority` field gates dispatch through `check_budget_pacing` so spend self-balances
     # to MONTHLY_LIMIT regardless of how many leagues are active. Lower number = higher priority.
+    # Which of these run is decided by the Odds API profile: active_match_clock_stages().
     {"name": "odds_T72h", "minutes_before": 72*60, "window": (70*60, 74*60),
      "description": "Opening-line bulk snapshot",
      "kind": "odds", "include_extra_markets": False, "critical": False, "priority": 5},
@@ -479,11 +429,6 @@ MATCH_CLOCK_STAGES = [
     {"name": "odds_T5m",  "minutes_before":        5, "window": (0, 15),
      "description": "Closing-line bulk (CRITICAL — bypasses soft quota cap)",
      "kind": "odds", "include_extra_markets": False, "critical": True, "priority": 1},
-
-    # --- Player props: only after confirmed_lineups.json has the match ---
-    {"name": "player_props_T60", "minutes_before": 60, "window": (40, 70),
-     "description": "Player-prop odds snapshot (lineup-gated)",
-     "kind": "player_props", "critical": False, "retry_if_empty": True, "priority": 3},
 
     # --- Existing match-day stages (unchanged) ---
     {
@@ -530,6 +475,28 @@ MATCH_CLOCK_STAGES = [
 MATCH_CLOCK_LOOKAHEAD_HOURS = 80
 
 
+def _lean_profile() -> bool:
+    from scripts.data.odds_fetcher import is_lean
+    return is_lean()
+
+
+def active_match_clock_stages() -> List[Dict]:
+    """The stages the match clock runs on the configured Odds API profile.
+
+    full: every stage in MATCH_CLOCK_STAGES.
+    lean: a stage that spends credits survives only when it is critical. That is
+    a rule, not a list of names: the opening / T-24h / T-6h / T-3h snapshots
+    drop out, the closing capture stays, and a spending
+    stage added later is off on lean until someone marks it critical. The stages
+    that spend nothing (lineups, the T-30 run, settlement, fill checks) always
+    run; the T-30 run buys its own prices through odds_fetcher.fetch_commit_odds.
+    """
+    if not _lean_profile():
+        return list(MATCH_CLOCK_STAGES)
+    return [s for s in MATCH_CLOCK_STAGES
+            if s.get("kind") != "odds" or s.get("critical")]
+
+
 def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
     """Fire an odds-snapshot stage for one or more matches. Returns True on success."""
     if not matches:
@@ -541,10 +508,31 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
         leagues_to_fetch = set(ACTIVE_LEAGUES)
 
     try:
-        from scripts.data.odds_fetcher import check_budget_pacing, fetch_tagged_snapshot
+        from scripts.data.odds_fetcher import buys_prices_for, check_budget_pacing, fetch_tagged_snapshot
     except Exception as e:
         log.warning("odds stage %s: odds_fetcher unavailable — %s", stage["name"], e)
         return False
+
+    # A league no price is bought for (not active, or betting-gated on the lean
+    # profile) is not a capture that failed: it is not asked at all.
+    named = {str(league) for league in leagues_to_fetch}
+    asked = {league for league in named if buys_prices_for(league)}
+    if not asked:
+        log.info("odds stage %s: no request — no price is bought for %s on this profile",
+                 stage["name"], ", ".join(sorted(named)))
+        return True
+
+    # No key is a supported state, not a capture that failed. Nothing can be
+    # asked, the slate is priced on paper from the free fixtures file, and the
+    # health monitor carries the one standing line about it. Until 2026-12-05
+    # the closing stage wrote "the closing capture did NOT land" at ERROR for
+    # every kickoff of a keyless day: an alarm for the state the day is in.
+    from scripts.data import odds_fetcher as _odds
+    if not _odds.API_KEY:
+        log.info("odds stage %s: no request — there is no Odds API key; %s stay(s) on paper prices%s",
+                 stage["name"], ", ".join(str(m.get("match")) for m in matches),
+                 " and get no closing price" if stage.get("critical") else "")
+        return True
 
     # Adaptive budget pacing: drop low-priority stages if monthly spend is ahead of schedule.
     # Critical stages (T-5m closing line) bypass via critical=True.
@@ -557,9 +545,10 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
         return True  # Returning True so retry_if_empty doesn't fire forever
 
     ok_all = True
-    for league in sorted(leagues_to_fetch):
+    landed = []
+    for league in sorted(asked):
         try:
-            fetch_tagged_snapshot(
+            snapshot = fetch_tagged_snapshot(
                 league=league,
                 include_extra_markets=bool(stage.get("include_extra_markets")),
                 critical=is_critical,
@@ -569,7 +558,32 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
             log.warning("odds stage %s: fetch failed for %s — %s",
                         stage["name"], league, e)
             ok_all = False
-    if stage.get("include_extra_markets") and "serie_a" in leagues_to_fetch:
+            continue
+        if snapshot:
+            landed.append(league)
+    if is_critical and not landed:
+        # No capture, no close: the prices on disk are the ones the bets were
+        # made on, and reading them into the journal here would call an entry
+        # price a closing price. The window is one tick wide, so there is no
+        # retry — the bets on this slot stay without a same-book close and the
+        # stake gate does not count them.
+        log.error("odds stage %s: the closing capture did NOT land for %s — no closing price is written for "
+                  "the bets on %s", stage["name"], ", ".join(sorted(asked)),
+                  ", ".join(str(m.get("match")) for m in matches))
+        ok_all = False
+    elif is_critical:
+        # The closing capture is bought to be the close of the bets on this slot.
+        # Until 2026-12 nothing read it into the journal with its book: the only
+        # tagged close a bet ever got was the T-30 run's own snapshot, i.e. its
+        # entry price, and the movement the stake ladder gates on was zero.
+        try:
+            from scripts.betting.clv_capture import capture_clv
+            clv = capture_clv(from_cache=True)
+            log.info("odds stage %s: closing prices written to %d pending bet(s)",
+                     stage["name"], clv.get("captured", 0))
+        except Exception as e:  # noqa: BLE001 - CLV bookkeeping must not fail the stage
+            log.warning("odds stage %s: closing-line capture failed — %s", stage["name"], e)
+    if stage.get("include_extra_markets") and "serie_a" in asked:
         # Pick markets ride the T-6h / T-3h extra-market stages (same pacing
         # priority); the fetcher's own 45-min gate dedups repeats.
         try:
@@ -580,92 +594,30 @@ def _dispatch_odds_stage(stage: Dict, matches: List[Dict]) -> bool:
     return ok_all
 
 
-def _dispatch_player_props_stage(stage: Dict, matches: List[Dict]) -> bool:
-    """Fire player-prop odds fetch, but only for matches whose lineups have posted."""
-    if not matches:
-        return True
-    try:
-        lineups_path = DATA_DIR / "upcoming" / "confirmed_lineups.json"
-        confirmed = set()
-        if lineups_path.exists():
-            with open(lineups_path) as f:
-                lineups_data = json.load(f)
-            for mk, mdata in lineups_data.get("matches", {}).items():
-                home_xi = mdata.get("home_lineup", [])
-                away_xi = mdata.get("away_lineup", [])
-                if (isinstance(home_xi, list) and isinstance(away_xi, list)
-                        and len(home_xi) >= 7 and len(away_xi) >= 7):
-                    confirmed.add(mk)
-    except Exception as e:
-        log.warning("player_props stage: lineup read failed — %s", e)
-        confirmed = set()
-
-    gated = [m for m in matches if m["match"] in confirmed]
-    skipped = [m["match"] for m in matches if m["match"] not in confirmed]
-    if skipped:
-        log.info("player_props stage: deferring %d match(es) — lineups not confirmed: %s",
-                 len(skipped), ", ".join(skipped))
-    if not gated:
-        return False  # returning False keeps retry_if_empty alive
-
-    # Budget pacing: drop player-props if monthly spend is ahead of schedule.
-    try:
-        from scripts.data.odds_fetcher import check_budget_pacing
-        priority = int(stage.get("priority", 3))
-        ok_pacing, pacing_msg = check_budget_pacing(priority=priority, critical=False)
-        if not ok_pacing:
-            log.info("player_props stage SKIPPED by budget controller: %s", pacing_msg)
-            return True
-    except Exception as e:
-        log.debug("player_props stage: pacing check unavailable — %s", e)
-
-    try:
-        from scripts.betting.player_prop_odds import fetch_player_prop_odds
-    except Exception as e:
-        log.warning("player_props stage: module unavailable — %s", e)
-        return False
-
-    by_league: Dict[str, List[Dict]] = {}
-    for m in gated:
-        by_league.setdefault(m.get("league") or "serie_a", []).append(m)
-
-    ok_all = True
-    for league, mlist in by_league.items():
-        try:
-            fetch_player_prop_odds(league=league, use_cache=False)
-            log.info("player_props[%s]: fetched for %d match(es)", league, len(mlist))
-        except TypeError:
-            try:
-                fetch_player_prop_odds()
-            except Exception as e:
-                log.warning("player_props[%s]: legacy fallback failed — %s", league, e)
-                ok_all = False
-        except Exception as e:
-            log.warning("player_props[%s]: fetch failed — %s", league, e)
-            ok_all = False
-    return ok_all
-
-
 def run_line_movement(leagues: list = None) -> bool:
     """Hourly line-movement snapshot during match-day windows.
 
-    Cheap bulk h2h+totals snapshot for each active league — but ONLY if any
-    match is within a 72h look-ahead window. Otherwise exits at 0 credits.
+    Bulk h2h+totals+spreads snapshot (3 credits) for each active league — but
+    ONLY if any match is within a 72h look-ahead window. Otherwise exits at 0 credits.
 
     Output: timestamped snapshot file via odds_tracker; feeds the line_vel_*
     feature family. Use to compute intra-day line velocity outside of the
     match-clock T-X stages.
 
-    Launchd cadence: every 60 min.
+    Launchd cadence: every 60 min. Off on the lean Odds API profile: the job
+    stays installed and exits here with one INFO line and no request.
     """
     if leagues is None:
         leagues = ACTIVE_LEAGUES
 
     try:
-        from scripts.data.odds_fetcher import fetch_tagged_snapshot
+        from scripts.data.odds_fetcher import fetch_tagged_snapshot, lean_blocks
     except Exception as e:
         log.error("line_movement: odds_fetcher unavailable — %s", e)
         return False
+
+    if lean_blocks("line-movement snapshot"):
+        return True
 
     now = _utc_now()
     kickoffs = get_kickoff_times()
@@ -675,8 +627,14 @@ def run_line_movement(leagues: list = None) -> bool:
     for k in kickoffs:
         if 0 <= (k["kickoff_utc"] - now).total_seconds() <= horizon.total_seconds():
             lg = k.get("league")
-            # Fallback: if league wasn't tagged (manual_matches.json entries), assume SA
-            relevant_leagues.add(lg if lg in leagues else "serie_a")
+            if not lg:
+                # Untagged row (manual_matches.json entries): Serie A by construction.
+                relevant_leagues.add("serie_a")
+            elif lg in leagues:
+                relevant_leagues.add(lg)
+            # A kickoff tagged with any other league is ignored. It used to be
+            # relabelled "serie_a" here, so a Premier League fixture inside 72h
+            # bought a Serie A snapshot every hour.
 
     relevant_leagues &= set(leagues)
     if not relevant_leagues:
@@ -707,7 +665,9 @@ def run_refresh(bankroll: float = 0, leagues: list = None) -> bool:
     run_incremental() which only fetches fresh data when stale (>4h for odds,
     >6h for market data) and only predicts unseen fixtures.
 
-    API cost: 2-4 credits per run (~20 credits/day for 7 runs).
+    API cost: nothing while the odds are under 4h old; a refresh is the full
+    multi-market fetch (3 bulk credits + the extras sweep). On the lean Odds API
+    profile it spends nothing: odds are served from disk.
     Duration: 30-90 seconds typical.
     """
     log.info("=" * 60)
@@ -844,8 +804,11 @@ def _stages_due(horizon_matches: list[dict], processed: dict, now: datetime,
     markers that stop them firing twice. Pure in `now`: the money path's
     T-30 decision, testable at any frozen clock (tests/test_money_path_clock.py).
     Returns (stage_name -> matches to dispatch, updated processed markers)."""
-    # actions_needed maps stage_name → list of match dicts (full objects, for dispatch)
+    # actions_needed maps stage_name → list of match dicts (full objects, for dispatch).
+    # Every stage name is a key (the dispatchers index it); only the stages of the
+    # configured profile can fire, and a stage that is off is never marked done.
     actions_needed: dict[str, list[dict]] = {s["name"]: [] for s in MATCH_CLOCK_STAGES}
+    stages = active_match_clock_stages()
 
     for match in horizon_matches:
         match_key = match["match"]
@@ -860,7 +823,7 @@ def _stages_due(horizon_matches: list[dict], processed: dict, now: datetime,
             match_state = {"date": match_date, "stages": {}}
         stages_done = match_state.get("stages", {})
 
-        for stage in MATCH_CLOCK_STAGES:
+        for stage in stages:
             stage_name = stage["name"]
 
             # Check if already done — but allow retry for stages that support it
@@ -890,6 +853,42 @@ def _stages_due(horizon_matches: list[dict], processed: dict, now: datetime,
         match_state["stages"] = stages_done
         processed[match_key] = match_state
     return actions_needed, processed
+
+
+def _horizon_matches(kickoffs: list[dict], now: datetime) -> list[dict]:
+    """The kickoffs the match clock looks at: any match kicking off within
+    LOOKAHEAD hours AND any match that kicked off up to 3h ago (so
+    settlement_check still fires)."""
+    lookahead = timedelta(hours=MATCH_CLOCK_LOOKAHEAD_HOURS)
+    settlement_tail = timedelta(hours=3)
+    return [
+        k for k in kickoffs
+        if (now - settlement_tail) <= k["kickoff_utc"] <= (now + lookahead)
+    ]
+
+
+def _dispatch_spending_stages(actions_needed: dict[str, list[dict]], processed: dict, state: dict) -> None:
+    """Dispatch the kind=odds stages that are due — every stage of the match
+    clock that can spend Odds API credits, except the T-30 run (a child process
+    that buys its prices itself)."""
+    for stage in MATCH_CLOCK_STAGES:
+        kind = stage.get("kind")
+        matches = actions_needed.get(str(stage["name"]), [])
+        if not matches:
+            continue
+        if kind == "odds":
+            ok = _dispatch_odds_stage(stage, matches)
+        else:
+            continue  # in-code stages handle themselves
+        if not ok and stage.get("retry_if_empty"):
+            # Mark for retry on next tick
+            for m in matches:
+                pkey = m["match"]
+                ps = processed.get(pkey, {}).setdefault("stages", {})
+                if stage["name"] in ps:
+                    ps[stage["name"]]["needs_retry"] = True
+            state["processed"] = processed
+            _save_pre_kickoff_state(state)
 
 
 def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
@@ -951,14 +950,7 @@ def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
     except Exception as e:
         log.warning("awake hold failed: %s", e)
 
-    # Widened horizon: include any match kicking off within LOOKAHEAD hours AND
-    # any match that kicked off up to 3h ago (so settlement_check still fires).
-    lookahead = timedelta(hours=MATCH_CLOCK_LOOKAHEAD_HOURS)
-    settlement_tail = timedelta(hours=3)
-    horizon_matches = [
-        k for k in kickoffs
-        if (now - settlement_tail) <= k["kickoff_utc"] <= (now + lookahead)
-    ]
+    horizon_matches = _horizon_matches(kickoffs, now)
 
     if not horizon_matches:
         log.info("Match clock: no matches in +%dh / -3h window (Italy date: %s)",
@@ -983,27 +975,7 @@ def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
     # Execute actions
     success = True
 
-    # --- Dispatch kind=odds and kind=player_props stages via the new dispatchers ---
-    for stage in MATCH_CLOCK_STAGES:
-        kind = stage.get("kind")
-        matches = actions_needed.get(stage["name"], [])
-        if not matches:
-            continue
-        if kind == "odds":
-            ok = _dispatch_odds_stage(stage, matches)
-        elif kind == "player_props":
-            ok = _dispatch_player_props_stage(stage, matches)
-        else:
-            continue  # in-code stages below handle themselves
-        if not ok and stage.get("retry_if_empty"):
-            # Mark for retry on next tick
-            for m in matches:
-                pkey = m["match"]
-                ps = processed.get(pkey, {}).setdefault("stages", {})
-                if stage["name"] in ps:
-                    ps[stage["name"]]["needs_retry"] = True
-            state["processed"] = processed
-            _save_pre_kickoff_state(state)
+    _dispatch_spending_stages(actions_needed, processed, state)
 
     # The legacy stage dispatchers below key off the dict's "match" string — rebuild
     # a flat-key view so we don't have to rewrite the three downstream blocks.
@@ -1057,8 +1029,11 @@ def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
                 # dashboard material; the order ticket carries an "XI ✓" flag
                 # per match instead.
                 if confirmed_matches:
-                    log.info("Lineups confirmed for %s (no notification — ticket carries the flag)",
-                             ", ".join(confirmed_matches))
+                    # the file also holds earlier kickoffs' sheets: name the ones asked for
+                    _asked = [mk for mk in actions_needed["lineup_fetch"] if mk in confirmed_matches]
+                    if _asked:
+                        log.info("Lineups confirmed for %s (no notification — ticket carries the flag)",
+                                 ", ".join(_asked))
                     # Fantacalcio T-60: official XIs are the biggest p_play
                     # update of the week — rebuild the advice and push a diff
                     # while the league deadline (first kickoff) is still open.
@@ -1163,15 +1138,6 @@ def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
                 log.info("Settlement check completed for: %s", matches_str)
         except Exception as e:
             log.warning("Settlement check failed: %s", e)
-        # Player prop outcomes settle on the same clock (forward sample for the
-        # Player_Props betting gate — predictions are useless evidence unsettled)
-        try:
-            from scripts.betting.prop_tracker import settle_props
-            prop_result = settle_props()
-            if prop_result.get("total_settled", 0):
-                log.info("Prop settlement: %s props settled", prop_result["total_settled"])
-        except Exception as e:
-            log.warning("Prop settlement failed (non-fatal): %s", e)
 
     # Stage 4: T-10 unconfirmed-fill nudge (two-tier ledger).
     # Only ticketed bets count -- the T-30 marker maps ticket numbers to
@@ -1224,7 +1190,7 @@ def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
             match_key = match["match"]
             mins = (match["kickoff_utc"] - now).total_seconds() / 60
             ms = processed.get(match_key, {}).get("stages", {})
-            remaining = [s["name"] for s in MATCH_CLOCK_STAGES if s["name"] not in ms]
+            remaining = [s["name"] for s in active_match_clock_stages() if s["name"] not in ms]
             if remaining and mins > -180:
                 pending.append(f"  {match_key}: {mins:+.0f}min — pending: {', '.join(remaining)}")
         if pending:
@@ -1232,15 +1198,77 @@ def run_pre_kickoff_monitor(bankroll: float = 0) -> bool:
         else:
             log.info("Match clock: all stages complete for today's matches")
 
+    _lineups_follow_their_sources(horizon_matches, now)
+
     return success
+
+
+def _lineups_follow_their_sources(horizon_matches: list[dict], now: datetime) -> dict | None:
+    """The press's page is read and the predicted elevens are made again when
+    one of their sources moved, at every cycle with a kickoff still ahead.
+
+    Until 2026-12-07 that was the morning and the evening run alone: a page
+    rewritten at noon on a match day reached the elevens at 20:00, after the
+    afternoon's kickoffs, and the page was never read on a kickoff's eve at
+    the distance the predictor is measured at. The page itself is asked at
+    most every two hours (hourly on a kickoff's eve: ``press_lineups.refresh``)
+    and the elevens are made only when a source is newer than the file
+    (``lineup_predictor.is_stale``): a cycle with nothing behind costs a few
+    stat() calls. LAST in the cycle and fully guarded: fitting the models takes
+    a minute or two, and the T-30 commit never waits for it. The gate is not
+    taken here (the daily runs do: ``retake_gate``). Returns the step's
+    summary, None when no kickoff is ahead or the step could not run."""
+    if not any(m["kickoff_utc"] > now for m in horizon_matches):
+        return None
+    try:
+        from scripts.pipeline.run_full_pipeline import refresh_lineup_predictions
+
+        summary: dict = {}
+        refresh_lineup_predictions(summary)
+        if summary.get("lineup_predictions_updated"):
+            log.info("Match clock: predicted elevens made again (a source moved)")
+        for problem in summary.get("errors") or []:
+            log.warning("Match clock: %s", problem)
+        return summary
+    except Exception as e:  # noqa: BLE001 - the clock's own stages are done; this never fails the cycle
+        log.warning("Match clock: line-up refresh failed: %s: %s", type(e).__name__, e)
+        return None
 
 
 # =============================================================================
 # PIPELINE EXECUTION
 # =============================================================================
 
+def refresh_odds_api_fixture_list(max_age_h: float = 24.0) -> int | None:
+    """Re-list ``data/upcoming/matches.json`` from the Odds API when it is
+    missing or older than ``max_age_h``. Returns how many matches were written,
+    None when nothing was asked (fresh file, or no key) or nothing came back.
+
+    Until 2026-12-05 the daily run asked whatever the state: with no key the
+    request went out with an empty ``apiKey`` (a 401 logged as ERROR twice a
+    day), the file never existed so it was "999h old" at every run, and
+    "Fixtures refreshed" was logged after a refresh that wrote nothing.
+    """
+    import os
+
+    from scripts.data import fetch_upcoming_matches as fum
+    from scripts.data.odds_fetcher import check_api_key
+
+    if fum.OUTPUT_PATH.exists():
+        age_h = (now_utc() - datetime.fromtimestamp(os.path.getmtime(fum.OUTPUT_PATH), tz=UTC)).total_seconds() / 3600
+        if age_h <= max_age_h:
+            return None
+    if not check_api_key():
+        return None
+    matches = fum.get_upcoming_matches()
+    if not matches:
+        return None
+    fum.save_upcoming_matches(matches)
+    return len(matches)
+
+
 def run_pipeline(bankroll: float = 0, quick: bool = False, leagues: list = None) -> bool:
-    """Execute the betting pipeline with health check + risk controls gates.
+    """Execute the full pipeline after a health check (which stops nothing).
 
     Args:
         bankroll: Bankroll amount (0 = auto-load from journal).
@@ -1262,23 +1290,15 @@ def run_pipeline(bankroll: float = 0, quick: bool = False, leagues: list = None)
     log.info("STARTING SCHEDULED PIPELINE RUN (leagues: %s)", ", ".join(leagues))
     log.info("=" * 60)
 
-    # Refresh fixtures if stale (>24h) — pipeline needs fresh fixture list
+    # The Odds API's own fixture list (matches.json), a day old at most. It is
+    # the THIRD source of fixtures (the season calendar leads) and exists only
+    # with a key: without one nothing is asked and nothing is said here.
     try:
-        import os
-        _fixtures_path = DATA_DIR / "upcoming" / "matches.json"
-        _fixtures_age_h = 999
-        if _fixtures_path.exists():
-            _fixtures_age_h = (now_utc() - datetime.fromtimestamp(os.path.getmtime(_fixtures_path), tz=UTC)).total_seconds() / 3600
-        if _fixtures_age_h > 24:
-            log.info("Fixtures are %.0fh old — refreshing...", _fixtures_age_h)
-            from scripts.data.fetch_upcoming_matches import get_upcoming_matches, save_upcoming_matches
-            matches = get_upcoming_matches()
-            if matches:
-                save_upcoming_matches(matches)
-                log.info("Refreshed %d upcoming matches", len(matches))
-            log.info("Fixtures refreshed")
+        refreshed = refresh_odds_api_fixture_list()
+        if refreshed is not None:
+            log.info("Odds API fixture list refreshed: %d upcoming matches", refreshed)
     except Exception as e:
-        log.warning("Fixture refresh failed: %s — continuing with stale data", e)
+        log.warning("Odds API fixture list refresh failed: %s (the season calendar is the fixture list)", e)
 
     # Health check gate — abort on critical system issues
     try:
@@ -1297,12 +1317,14 @@ def run_pipeline(bankroll: float = 0, quick: bool = False, leagues: list = None)
             _last_alert = _alert_cache_path.read_text().strip() if _alert_cache_path.exists() else ""
             if _alert_key != _last_alert:
                 send_notification(
-                    "\n".join(critical_msgs) + "\n\nPipeline will run predictions but skip betting.",
+                    # the sentence that stood here ("...but skip betting") was not
+                    # true: nothing reads this status before a bet. The engine's
+                    # own checks (price, model, risk gates) judge each bet.
+                    "\n".join(critical_msgs) + "\n\nThe run goes on; this report stops no bet by itself.",
                     title="HEALTH WARNING: Issues Detected"
                 )
                 _alert_cache_path.write_text(_alert_key)
             # Don't abort — still run predictions and odds updates.
-            # The risk gate below will handle betting pause separately.
         elif status == "WARNING":
             warning_msgs = [msg for lvl, msg in issues if lvl == "WARNING"]
             log.warning("HEALTH CHECK WARNING: %s", "; ".join(warning_msgs))
@@ -1311,24 +1333,12 @@ def run_pipeline(bankroll: float = 0, quick: bool = False, leagues: list = None)
     except Exception as e:
         log.warning("Health check failed: %s — proceeding anyway", e)
 
-    # Risk controls gate — check before running
-    try:
-        from scripts.betting.risk_controls import check_risk_gates
-        gates = check_risk_gates(bankroll=bankroll)
-        if not gates["allow_betting"]:
-            log.warning("RISK GATE BLOCKED: %s", gates["reason"])
-            send_notification(
-                f"Betting paused: {gates['reason']}",
-                title="RISK CONTROL: Betting Paused"
-            )
-            return True  # Not a pipeline failure, just a risk pause
-        if gates["reduce_stakes"]:
-            log.warning("RISK: Stakes reduced to %.0f%%", gates["stake_multiplier"] * 100)
-            # Adjust bankroll to reduce stakes
-            bankroll = bankroll * gates["stake_multiplier"]
-            log.info("Effective bankroll reduced to %.0f for this run", bankroll)
-    except Exception as e:
-        log.warning("Risk controls check failed: %s — proceeding with caution", e)
+    # No risk gate here. The betting engine reads the gates where a stake is
+    # made (risk_controls.money_verdict): this run places no bet, and until
+    # 2026-12-06 the gate stood here alone. A pause returned before the
+    # pipeline ran (no data, no predictions) while the T-30 run went on
+    # journaling real bets, and the "reduced" bankroll it passed down was
+    # overwritten by the engine with the live one.
 
     cmd = [
         sys.executable,
@@ -1556,6 +1566,16 @@ def run_post_matchday_ingest() -> dict:
             # 2026-08-27). The error path below still notifies.
             log.info("Ingested %d/%d new matches", fetched, new_matches)
 
+        # A rebuilt frame leaves the served fixture rows, and the predictions
+        # made from them, a result behind. Keyed on the files (is the frame
+        # newer than the rows?), so it also catches a frame somebody else
+        # rebuilt; nothing to do costs three stat() calls.
+        try:
+            from scripts.pipeline.run_full_pipeline import predictions_follow_the_frame
+            result["served"] = predictions_follow_the_frame()
+        except Exception as e:  # noqa: BLE001 - the ingest itself succeeded
+            log.warning("Served rows not brought up to the frame: %s", e)
+
         return result
 
     except Exception as e:
@@ -1638,13 +1658,180 @@ def _maybe_proof_of_edge() -> None:
         log.debug("Proof-of-edge check failed: %s", e)
 
 
+def _stake_level(gates: dict | None) -> float:
+    """The share of a full stake the gates leave to real money: 0 on a pause."""
+    if not gates:
+        return 1.0
+    if not gates.get("allow_betting", True):
+        return 0.0
+    multiplier = gates.get("stake_multiplier")
+    return float(multiplier) if gates.get("reduce_stakes") and multiplier is not None else 1.0
+
+
+def _stopped(verdict: dict | None) -> dict[str, str]:
+    """Family -> its record for each market family a verdict stops: the gates'
+    own answer, or the copy the marker keeps of it (``stopped``)."""
+    if not verdict:
+        return {}
+    kept = verdict.get("stopped")
+    if isinstance(kept, dict):
+        return {str(family): str(record) for family, record in kept.items()}
+    from scripts.betting.risk_controls import stopped_families
+
+    return stopped_families(verdict)
+
+
+def _risk_verdict_to_keep(gates: dict) -> dict:
+    """What the marker keeps of a verdict: everything the next check compares."""
+    return {"allow_betting": bool(gates.get("allow_betting", True)), "reduce_stakes": bool(gates.get("reduce_stakes")),
+            "stake_multiplier": gates.get("stake_multiplier"), "stopped": _stopped(gates)}
+
+
+def _post_settlement_risk_check(previous: dict | None = None) -> dict:
+    """Run the risk gates and push a card for what CHANGED since the last
+    check (``previous``: the verdict kept in the marker): real stakes paused,
+    a new stake level, a market family stopped or back. Never raises.
+
+    The engine applies the verdict (risk_controls.money_verdict); this is the
+    announcement. A cut or its end halves or doubles the money on the next
+    slip, the same reason the promotion gate announces its flips. A state
+    that stands sends nothing: bets already open go on settling during a
+    pause, and each of them used to send the pause card again.
+
+    The gates are read as the engine reads them (``read_gates``): a journal
+    that cannot be read is a pause there, so it is announced as one here.
+    """
+    try:
+        from scripts.betting.risk_controls import read_gates
+        gates = read_gates()
+    except Exception as e:  # noqa: BLE001 - settlement already happened; say so and go on
+        log.error("Post-settlement risk check failed: %s", e)
+        return {}
+    level, was = _stake_level(gates), _stake_level(previous)
+    if level == 0.0:
+        log.warning("RISK GATE: %s", gates.get("reason"))
+        if was != 0.0:
+            send_notification(
+                f"Post-settlement risk check: {gates.get('reason')}\n\n"
+                "Real stakes are off; selections go on paper. The pause is read from the real journal: "
+                "it lifts when bets already open bring the record back, or a limit in config/bankroll.yaml is changed.",
+                title="RISK CONTROL: Betting Paused"
+            )
+    elif level != was:
+        log.warning("RISK GATE: stake level x%g (was x%g): %s", level, was, gates.get("reason"))
+        send_notification(
+            f"Stakes are at x{level:g} of the usual size (were x{was:g}): {gates.get('reason')}",
+            title="RISK CONTROL: Stakes back to full" if level >= 1.0 else f"RISK CONTROL: Stakes x{level:g}"
+        )
+    # A stopped family is a verdict of its own: the stake level above does not
+    # move with it, so until 2026-12-06 O/U (the one family that bets) could
+    # lose its real stakes with no card, no alert and "betting allowed" on the page.
+    stopped, were_stopped = _stopped(gates), _stopped(previous)
+    for family in sorted(set(stopped) - set(were_stopped)):
+        log.warning("RISK GATE: real stakes off on %s", stopped[family])
+        send_notification(
+            f"Real stakes are off on {stopped[family]}: its selections go on paper, no other market is cut. "
+            "The stop is read from the family's whole real record: it lifts when bets already open bring "
+            "the record back, or its limit in config/bankroll.yaml is changed.",
+            title=f"RISK CONTROL: {family} stopped"
+        )
+    for family in sorted(set(were_stopped) - set(stopped)):
+        log.warning("RISK GATE: %s is back on real stakes", family)
+        send_notification(
+            f"{family} is back on real stakes (it was stopped: {were_stopped[family]}).",
+            title=f"RISK CONTROL: {family} back on"
+        )
+    return gates
+
+
+_RISK_CHECK_MARKER = DATA_DIR / "pipeline" / "risk_check_state.json"
+
+
+def _newest_settlement() -> str:
+    """When the newest settled entry of the real journal was settled (UTC ISO),
+    "" when there is none or it carries no stamp."""
+    from scripts.betting.bet_journal import get_settled_bets
+    from scripts.utils.match_timing import to_utc
+
+    stamps = [to_utc(b.get("settled_at")) for b in get_settled_bets()]
+    newest = max((t for t in stamps if t is not None), default=None)
+    return newest.isoformat() if newest is not None else ""
+
+
+def _settlement_awaiting_risk_check() -> str:
+    """The newest settlement's stamp when the risk gates have not been checked
+    since it, else "". Whoever settled it: this job, the dashboard's button or
+    a pipeline run. Never raises (an unreadable journal is "nothing new")."""
+    try:
+        newest = _newest_settlement()
+    except Exception as e:  # noqa: BLE001 - a settlement tick must not die on the read
+        log.warning("risk check: the journal's newest settlement could not be read: %s", e)
+        return ""
+    seen = str(_risk_check_marker().get("settled_at") or "")
+    return newest if newest and newest > seen else ""
+
+
+def _risk_check_marker() -> dict:
+    """What the last risk check left: the settlement it saw and its verdict."""
+    try:
+        marker = json.loads(_RISK_CHECK_MARKER.read_text())
+    except (OSError, ValueError):
+        return {}
+    return marker if isinstance(marker, dict) else {}
+
+
+def _after_a_new_settlement() -> bool:
+    """The loss-streak card and the risk gates, once per settlement that the
+    real journal holds and they have not seen.
+
+    Until 2026-12-05 both ran only when THIS job's own call settled something.
+    Two other paths settle the same journal (the dashboard's "Fetch Results"
+    button, which an open betting page presses by itself a minute after the
+    whistle, and until that day a five-minute loop inside the web process):
+    whichever got there first decided whether a drawdown that pauses betting
+    was announced. The journal says what was settled; this reads the journal.
+    """
+    newest = _settlement_awaiting_risk_check()
+    if not newest:
+        return False
+    try:
+        from scripts.betting.bet_journal import get_journal_stats
+        from scripts.pipeline.notify import notify_loss_streak
+
+        stats = get_journal_stats()
+        streak = stats.get("current_streak", 0)
+        if streak < -4:  # 5+ consecutive losses (raised from 3 to reduce noise)
+            notify_loss_streak(abs(streak), total_loss=abs(stats.get("streak_loss", 0)),
+                               recent_bets=stats.get("recent_losses", []))
+    except Exception as e:  # noqa: BLE001
+        log.debug("Post-settlement notification extras failed: %s", e)
+    previous = _risk_check_marker().get("verdict")
+    gates = _post_settlement_risk_check(previous if isinstance(previous, dict) else None)
+    # a check that could not run keeps the last verdict: the next one still
+    # compares with what was last announced
+    verdict = _risk_verdict_to_keep(gates) if gates else previous
+    try:
+        _RISK_CHECK_MARKER.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(_RISK_CHECK_MARKER, {"settled_at": newest, "checked_at": now_utc().isoformat(),
+                                               "verdict": verdict})
+    except OSError as e:
+        log.warning("risk check marker not written (%s): the gates are checked again next tick", e)
+    return True
+
+
 def run_settle() -> bool:
-    """Run post-match auto-settlement: fetch results, settle bets, track P&L.
+    """The settlement job's tick: settle what has a result, then ingest, then
+    bring the served files up to date (``run_post_matchday_ingest``).
 
-    After settlement, triggers post-matchday data ingest (Sofascore stats +
-    feature rebuild) so the pipeline always has fresh data for the next run.
-
-    Only runs on match days. Uses scripts.betting.auto_settle orchestrator.
+    Every tick, match day or not. A gate stood here ("not a match day and no
+    pending bets: skip") that returned before the ingest and the follow, and
+    it was never taken: twelve superseded rows of last spring were counted as
+    pending, so the job has run whole every five minutes since. Everything
+    that relies on that tick (a released model, a rollback or a change under
+    features/ followed within five minutes, also in a calendar break; a paper
+    pick graded the day after, when its player stats land) relied on those
+    twelve rows. Settlement with nothing owed asks nobody: ``fetch_scores``
+    makes a request only for a journaled match past its whistle with no result.
     """
     _maybe_proof_of_edge()
 
@@ -1656,21 +1843,8 @@ def run_settle() -> bool:
     except Exception as e:
         log.debug("component ledger run skipped: %s", e)
 
-    # Check for pending bets even on non-match days (late finishes, postponed games)
-    has_pending = False
-    try:
-        from scripts.betting.bet_journal import get_pending_bets
-        pending = get_pending_bets()
-        has_pending = len(pending) > 0
-    except Exception:
-        pass
-
-    if not is_match_day() and not has_pending:
-        log.info("Not a match day and no pending bets — skipping settlement")
-        return True
-
     log.info("=" * 60)
-    log.info("RUNNING POST-MATCH SETTLEMENT%s", " (pending bets from previous matchday)" if not is_match_day() else "")
+    log.info("RUNNING POST-MATCH SETTLEMENT")
     log.info("=" * 60)
 
     try:
@@ -1702,49 +1876,11 @@ def run_settle() -> bool:
                 title="CRITICAL: Betting Drift Alert"
             )
 
-        # Post-settlement: loss streak check (per-bet notifications removed —
-        # batch notify_settlement() already shows each bet with full details)
-        if settled > 0:
-            try:
-                from scripts.betting.bet_journal import get_journal_stats
-                from scripts.pipeline.notify import notify_loss_streak
-
-                stats = get_journal_stats()
-                streak = stats.get("current_streak", 0)
-                if streak < -4:  # 5+ consecutive losses (raised from 3 to reduce noise)
-                    streak_loss = stats.get("streak_loss", 0)
-                    recent = stats.get("recent_losses", [])
-                    try:
-                        notify_loss_streak(abs(streak), total_loss=abs(streak_loss),
-                                           recent_bets=recent)
-                    except Exception:
-                        pass
-            except Exception as e:
-                log.debug("Post-settlement notification extras failed: %s", e)
-
-            # bankroll.json / history.json / state.json are regenerated by
-            # ledger.rebuild_caches() inside the settle flow (auto_settle ->
-            # update_bankroll_json). No out-of-band sync here — one writer.
-
-        # Run post-settlement reconciliation
-        if settled > 0:
-            try:
-                from scripts.analysis.live_reconciliation import run as run_reconciliation
-                recon = run_reconciliation()
-                live_roi = recon.get("market_comparison", {})
-                log.info("Post-settlement reconciliation complete")
-
-                # Run risk controls check after settlement
-                from scripts.betting.risk_controls import check_risk_gates
-                gates = check_risk_gates()
-                if not gates["allow_betting"]:
-                    send_notification(
-                        f"Post-settlement risk check: {gates['reason']}",
-                        title="RISK CONTROL: Betting Paused"
-                    )
-                    log.warning("RISK GATE: %s", gates["reason"])
-            except Exception as e:
-                log.warning("Post-settlement analysis failed: %s", e)
+        # After a settlement, whoever made it: the loss-streak card and the risk
+        # gates (a drawdown or a losing streak that pauses betting is announced
+        # when it happens). bankroll.json / history.json are
+        # regenerated by ledger.rebuild_caches() inside the settle flow: one writer.
+        _after_a_new_settlement()
 
         log.info("Settlement complete: %d bets settled", settled)
 
@@ -1752,53 +1888,6 @@ def run_settle() -> bool:
         log.error("Settlement failed: %s", e)
         send_notification(f"Settlement failed: {e}", title="Betting Pipeline Settlement ERROR")
         return False
-
-    # --- Update rolling correction layer with settled results ---
-    if settled > 0:
-        try:
-            from ml.correction_layer import CorrectionLayer, read_ledger
-            from storage.paths import features_path
-
-            layer = CorrectionLayer()
-            layer.load()
-
-            if layer.active:
-                ledger = read_ledger()
-                watermark = layer.rolling.processed_count
-
-                # Only process NEW ledger entries (skip already-incorporated ones)
-                new_entries = ledger[watermark:]
-                if new_entries:
-                    # Read actual results from features.parquet
-                    feat_df = pd.read_parquet(str(features_path()),
-                                             columns=["home_team", "match_date", "result"])
-                    feat_df["match_date"] = pd.to_datetime(feat_df["match_date"])
-                    feat_df["_key"] = (feat_df["home_team"] + "_" +
-                                       feat_df["match_date"].dt.strftime("%Y-%m-%d"))
-                    results_map = dict(zip(feat_df["_key"], feat_df["result"]))
-
-                    updated = 0
-                    for entry in new_entries:
-                        key = entry.get("home_team", "") + "_" + entry.get("match_date", "")[:10]
-                        actual = results_map.get(key)
-                        if actual and actual in ("H", "D", "A"):
-                            layer.update_rolling(
-                                entry["prob_H"], entry["prob_D"], entry["prob_A"],
-                                actual, entry.get("match_date"),
-                            )
-                            updated += 1
-
-                    # Advance watermark to total ledger length
-                    layer.rolling.processed_count = len(ledger)
-                    if updated > 0:
-                        layer.save_rolling()
-                        log.info("Rolling correction updated with %d new settled matches "
-                                 "(watermark %d → %d)", updated, watermark, len(ledger))
-                    else:
-                        # Still save to advance watermark even if no matches settled yet
-                        layer.save_rolling()
-        except Exception as e:
-            log.warning("Rolling correction update failed (non-fatal): %s", e)
 
     # --- Post-matchday data ingest (Sofascore stats + features rebuild) ---
     # Runs after settlement so the morning pipeline has fresh data.
@@ -1811,250 +1900,8 @@ def run_settle() -> bool:
 
 
 # =============================================================================
-# WEEKLY MONITORING + MODEL RETRAINING
-# =============================================================================
-
-def run_weekly_monitoring() -> bool:
-    """Weekly CLV trend check.
-
-    Runs Monday 06:00 via the weekly-monitor plist. The former drift /
-    calibration / retrain cycle (monitoring/ package) was removed 2026-09-04:
-    its retrainer was a placeholder that trained nothing and its validator
-    scored random predictions. Real retraining is scripts/pipeline/weekly_retrain.py.
-    """
-    import time as _t
-    log.info("=" * 60)
-    log.info("WEEKLY CLV TREND CHECK")
-    log.info("=" * 60)
-
-    t0 = _t.time()
-    details: dict = {}
-    status = "ok"
-    error_msg = None
-
-    try:
-        from scripts.analysis.clv_analysis import analyze_trends
-        trends = analyze_trends(window_weeks=2)
-        if trends.get("periods") and len(trends["periods"]) >= 2:
-            latest_clv = trends["periods"][-1]["avg_clv"]
-            prev_clv = trends["periods"][-2]["avg_clv"]
-            details["CLV (latest)"] = f"{latest_clv:.2f}%"
-            if prev_clv - latest_clv > 1.5:
-                from scripts.pipeline.notify import notify_clv_degradation
-                notify_clv_degradation(latest_clv, prev_clv, period="2 weeks")
-                log.warning("CLV degradation: %.2f%% -> %.2f%%", prev_clv, latest_clv)
-                status = "warn"
-        else:
-            details["CLV"] = "not enough settled periods"
-
-        success = True
-
-    except Exception as e:
-        log.error("Weekly monitoring failed: %s", e)
-        status = "fail"
-        error_msg = str(e)
-        success = False
-
-    elapsed = _t.time() - t0
-    try:
-        from scripts.pipeline.notify import notify_scheduler_run
-        notify_scheduler_run(
-            name="weekly-monitor",
-            status=status,
-            duration_sec=elapsed,
-            details=details,
-            error=error_msg,
-        )
-    except Exception as e:
-        log.debug("Notify failed: %s", e)
-
-    return success
-
-
-def run_model_retrain() -> bool:
-    """Force model retraining with walk-forward validation.
-
-    Called monthly by launchd or on-demand. Retrains all models using latest
-    data and validates via walk-forward CV before promoting.
-    """
-    import time as _t
-    log.info("=" * 60)
-    log.info("MODEL RETRAINING")
-    log.info("=" * 60)
-
-    t0 = _t.time()
-    status = "fail"
-    details: dict = {}
-    error_msg = None
-    success = False
-
-    try:
-        cmd = [
-            sys.executable,
-            str(PROJECT_ROOT / "scripts" / "models" / "train_unified.py"),
-            "--exclude-odds",
-        ]
-
-        result = subprocess.run(
-            cmd,
-            cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-            timeout=1800,  # 30 minute timeout
-        )
-
-        if result.returncode == 0:
-            log.info("Model retraining completed successfully")
-            details["Ensemble retrain"] = "promoted"
-
-            try:
-                from scripts.models.train_over_under import train_over_under
-                log.info("Retraining O/U classifiers...")
-                ou_report = train_over_under(lines=[1.5, 2.5], top_k=60, n_tune_trials=0)
-                # The trainer gates promotion vs the incumbent; say what happened.
-                ou_summary = ", ".join(
-                    f"{ln} {'promoted' if info.get('promoted') else 'held'}"
-                    for ln, info in ou_report.get("lines", {}).items()
-                ) or "no lines trained"
-                log.info("O/U classifiers: %s", ou_summary)
-                details["O/U classifiers"] = ou_summary
-            except Exception as ou_e:
-                log.error("O/U retrain failed (non-fatal): %s", ou_e)
-                details["O/U classifiers"] = f"failed: {ou_e}"
-                status = "warn"
-
-            if status != "warn":
-                status = "success"
-            success = True
-        else:
-            tail = result.stderr[-500:]
-            log.error("Model retraining failed: %s", tail)
-            error_msg = tail
-            success = False
-
-    except subprocess.TimeoutExpired:
-        log.error("Model retraining timed out (30 min)")
-        error_msg = "Timed out after 30 minutes"
-        success = False
-    except Exception as e:
-        log.error("Model retraining error: %s", e)
-        error_msg = str(e)
-        success = False
-
-    elapsed = _t.time() - t0
-    try:
-        from scripts.pipeline.notify import notify_scheduler_run
-        notify_scheduler_run(
-            name="monthly-retrain",
-            status=status if success else "fail",
-            duration_sec=elapsed,
-            details=details,
-            error=error_msg,
-        )
-    except Exception as e:
-        log.debug("Notify failed: %s", e)
-
-    return success
-
-
-# =============================================================================
 # SCHEDULER MODES
 # =============================================================================
-
-def run_daemon(bankroll: float = 0, leagues: list = None):
-    """Run as daemon with APScheduler.
-
-    Args:
-        bankroll: Bankroll amount.
-        leagues: Active leagues to run. Defaults to ACTIVE_LEAGUES.
-    """
-    if leagues is None:
-        leagues = ACTIVE_LEAGUES
-
-    if not HAS_APSCHEDULER:
-        log.error("APScheduler not installed. Run: pip install apscheduler")
-        sys.exit(1)
-
-    scheduler = BlockingScheduler()
-
-    # Add daily runs (full pipeline for all active leagues)
-    for run in SCHEDULE_CONFIG["daily_runs"]:
-        scheduler.add_job(
-            lambda: run_pipeline(bankroll, leagues=leagues),
-            CronTrigger(hour=run["hour"], minute=run["minute"]),
-            id=f"daily_{run['hour']}_{run['minute']}",
-            name=run["description"]
-        )
-        log.info(f"Scheduled: {run['description']} at {run['hour']:02d}:{run['minute']:02d}")
-
-    # Add pre-kickoff runs for typical Serie A match times.
-    # Runs 1h before each typical kickoff to fetch confirmed lineups.
-    # Skips automatically on non-match days.
-    for mt in SCHEDULE_CONFIG["typical_match_times"]:
-        pre_h = mt["hour"] - 1
-        pre_m = mt["minute"]
-        if pre_h < 0:
-            pre_h = 23
-        scheduler.add_job(
-            lambda: run_pre_kickoff(bankroll),
-            CronTrigger(hour=pre_h, minute=pre_m),
-            id=f"pre_kickoff_{mt['hour']}_{mt['minute']}",
-            name=f"Pre-kickoff for {mt['hour']:02d}:{mt['minute']:02d} matches"
-        )
-        log.info(f"Scheduled: Pre-kickoff at {pre_h:02d}:{pre_m:02d} "
-                 f"(for {mt['hour']:02d}:{mt['minute']:02d} kickoff)")
-
-    # Add EPL pre-kickoff runs (if premier_league is active)
-    if "premier_league" in leagues:
-        for mt in SCHEDULE_CONFIG.get("epl_match_times", []):
-            pre_h = mt["hour"] - 1
-            pre_m = mt["minute"]
-            if pre_h < 0:
-                pre_h = 23
-            job_id = f"epl_pre_kickoff_{mt['hour']}_{mt['minute']}"
-            # Avoid duplicate job IDs if Serie A and EPL share a time slot
-            if scheduler.get_job(job_id) is None:
-                scheduler.add_job(
-                    lambda: run_pre_kickoff(bankroll),
-                    CronTrigger(hour=pre_h, minute=pre_m),
-                    id=job_id,
-                    name=f"EPL Pre-kickoff for {mt['hour']:02d}:{mt['minute']:02d} matches"
-                )
-                log.info(f"Scheduled: EPL Pre-kickoff at {pre_h:02d}:{pre_m:02d} "
-                         f"(for {mt['hour']:02d}:{mt['minute']:02d} kickoff)")
-
-    # Add post-match settlement runs
-    for run in SCHEDULE_CONFIG.get("settlement_runs", []):
-        scheduler.add_job(
-            run_settle,
-            CronTrigger(hour=run["hour"], minute=run["minute"]),
-            id=f"settle_{run['hour']}_{run['minute']}",
-            name=run["description"]
-        )
-        log.info(f"Scheduled: {run['description']} at {run['hour']:02d}:{run['minute']:02d}")
-
-    # Graceful shutdown
-    def shutdown(signum, frame):
-        log.info("Shutting down scheduler...")
-        scheduler.shutdown()
-        sys.exit(0)
-
-    signal.signal(signal.SIGINT, shutdown)
-    signal.signal(signal.SIGTERM, shutdown)
-
-    log.info("=" * 60)
-    log.info("SCHEDULER STARTED")
-    log.info("=" * 60)
-    log.info(f"Bankroll: ${bankroll}")
-    log.info(f"Active leagues: {', '.join(leagues)}")
-    log.info(f"Match day: {'Yes' if is_match_day(leagues=leagues) else 'No'}")
-    log.info("Press Ctrl+C to stop")
-
-    try:
-        scheduler.start()
-    except (KeyboardInterrupt, SystemExit):
-        log.info("Scheduler stopped")
-
 
 def run_once(bankroll: float = 0, quick: bool = False, leagues: list = None):
     """Single pipeline run — morning or evening.
@@ -2080,14 +1927,9 @@ def run_once(bankroll: float = 0, quick: bool = False, leagues: list = None):
     except Exception as e:
         log.debug("component ledger run skipped: %s", e)
 
-    # Infer which schedule this is (morning vs evening) from wall-clock hour
-    hour = now_local().hour
-    if 5 <= hour < 14:
-        sched_name = "morning"
-    elif 17 <= hour < 23:
-        sched_name = "evening"
-    else:
-        sched_name = "morning" if hour < 5 else "evening"
+    # Infer which schedule this is (morning vs evening) from wall-clock hour —
+    # the same boundary the lean odds profile uses to tell the two runs apart.
+    sched_name = daily_run_slot(now_local().hour)
 
     try:
         from scripts.pipeline.notify import notify_scheduler_run
@@ -2101,67 +1943,6 @@ def run_once(bankroll: float = 0, quick: bool = False, leagues: list = None):
         log.error("Scheduler notification failed: %s", e)
 
     sys.exit(0 if success else 1)
-
-
-def show_cron_setup(bankroll: float = 100.0):
-    """Print cron entries for manual cron setup."""
-    script_path = Path(__file__).resolve()
-    pipeline_path = PROJECT_ROOT / "scripts" / "pipeline" / "run_full_pipeline.py"
-    python_path = sys.executable
-    log_path = PROJECT_ROOT / "logs" / "cron.log"
-
-    print("=" * 60)
-    print("CRON SETUP FOR BETTING PIPELINE")
-    print("=" * 60)
-    print()
-    print("Add these lines to your crontab (crontab -e):")
-    print()
-
-    print("# --- Daily runs (full pipeline) ---")
-    for run in SCHEDULE_CONFIG["daily_runs"]:
-        cron_line = f"{run['minute']} {run['hour']} * * * {python_path} {script_path} once --bankroll {bankroll}"
-        print(f"# {run['description']}")
-        print(cron_line)
-        print()
-
-    print("# --- Pre-kickoff runs (confirmed lineups + re-prediction) ---")
-    print("# Runs 1h before each typical kickoff. Fetches confirmed lineups")
-    print("# from API-Football and re-runs predictions with 40% lineup xG weight.")
-    print("# Backtest: O/U Over ROI jumps from +4.6% to +25.2% with confirmed lineups.")
-    print("# Requires: APIFOOTBALL_KEY env variable set.")
-    for mt in SCHEDULE_CONFIG["typical_match_times"]:
-        pre_h = mt["hour"] - 1
-        pre_m = mt["minute"]
-        if pre_h < 0:
-            pre_h = 23
-        cron_line = (
-            f"{pre_m} {pre_h} * * * "
-            f"cd {PROJECT_ROOT} && {python_path} {pipeline_path} --pre-kickoff "
-            f"--bankroll {bankroll} >> {log_path} 2>&1"
-        )
-        print(f"# Pre-kickoff for {mt['hour']:02d}:{mt['minute']:02d} matches")
-        print(cron_line)
-        print()
-
-    print("# --- Post-match settlement (auto-settle + reconciliation + risk check) ---")
-    for run in SCHEDULE_CONFIG.get("settlement_runs", []):
-        cron_line = (
-            f"{run['minute']} {run['hour']} * * * "
-            f"cd {PROJECT_ROOT} && {python_path} {script_path} settle "
-            f">> {log_path} 2>&1"
-        )
-        print(f"# {run['description']}")
-        print(cron_line)
-        print()
-
-    print("# --- Manual one-off ---")
-    print(f"# Full pipeline:  {python_path} {script_path} once --bankroll {bankroll}")
-    print(f"# Pre-kickoff:    {python_path} {script_path} pre-kickoff --bankroll {bankroll}")
-    print(f"# Settlement:     {python_path} {script_path} settle")
-    print(f"# Risk check:     {python_path} -m scripts.betting.risk_controls --bankroll {bankroll}")
-    print(f"# Health check:   {python_path} {script_path} health")
-    print(f"# Status:         {python_path} {script_path} status")
-    print()
 
 
 def show_status():
@@ -2205,7 +1986,7 @@ def show_status():
         if stats.get("total_bets", 0) > 0:
             print(f"Betting: {stats['total_bets']} total ({stats['pending']} pending, "
                   f"{stats['settled']} settled)")
-            print(f"P&L: ${stats['total_profit']:+,.2f} | ROI: {stats['roi_pct']:+.1f}%")
+            print(f"P&L: EUR {stats['total_profit']:+,.2f} | ROI: {stats['roi_pct']:+.1f}%")
         print()
     except Exception:
         pass
@@ -2230,17 +2011,26 @@ def show_status():
     except Exception:
         pass
 
-    # Next scheduled run (if daemon mode)
-    print("Scheduled runs (daily):")
-    for run in SCHEDULE_CONFIG["daily_runs"]:
-        print(f"  - {run['hour']:02d}:{run['minute']:02d} - {run['description']}")
-    for run in SCHEDULE_CONFIG.get("settlement_runs", []):
-        print(f"  - {run['hour']:02d}:{run['minute']:02d} - {run['description']}")
+    # The schedule is launchd's: the two daily runs are named here, the rest
+    # (settlement every five minutes, the match clock, the weekly jobs) is read
+    # from the installed jobs.
+    print("Daily runs (launchd):")
+    for slot, hour in DAILY_RUN_HOURS.items():
+        print(f"  - {hour:02d}:00 - {slot}")
+    print("Every job and its last exit: python -m scripts.utils.install_launchd --status")
 
 
 # =============================================================================
 # MAIN
 # =============================================================================
+
+#: What `scheduler.py <mode>` accepts. Four are a launchd job's (`once` is the
+#: morning and the evening run, `settle`, `pre-kickoff-monitor`,
+#: `line-movement`); the rest are a person's, run by hand. A job asking for a
+#: mode that is not here exits 2 at every run
+#: (tests/test_launchd_plists_vendored.py holds the two together).
+MODES = ("once", "refresh", "pre-kickoff", "pre-kickoff-monitor", "settle", "health", "status", "line-movement")
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -2251,10 +2041,8 @@ def main():
 
     parser.add_argument(
         "mode",
-        choices=["daemon", "once", "refresh", "pre-kickoff", "pre-kickoff-monitor",
-                 "settle", "health", "monitor", "retrain", "cron-setup", "status",
-                 "line-movement"],
-        help="Run mode (monitor: weekly drift/calibration check, retrain: force model retraining)"
+        choices=MODES,
+        help="Run mode, one per launchd job (the retrain is scripts.pipeline.weekly_retrain)"
     )
     parser.add_argument(
         "--bankroll",
@@ -2286,9 +2074,7 @@ def main():
     # Rotate launchd logs on every invocation (keeps them under 500KB)
     rotate_launchd_logs()
 
-    if args.mode == "daemon":
-        run_daemon(args.bankroll, leagues=active_leagues)
-    elif args.mode == "once":
+    if args.mode == "once":
         run_once(args.bankroll, args.quick, leagues=active_leagues)
     elif args.mode == "refresh":
         run_refresh(args.bankroll, leagues=active_leagues)
@@ -2306,19 +2092,15 @@ def main():
         result = run_health_check()
         print_health_check(result)
         sys.exit(0 if result["overall_status"] == "HEALTHY" else 1)
-    elif args.mode == "monitor":
-        success = run_weekly_monitoring()
-        sys.exit(0 if success else 1)
-    elif args.mode == "retrain":
-        success = run_model_retrain()
-        sys.exit(0 if success else 1)
-    elif args.mode == "cron-setup":
-        show_cron_setup(args.bankroll)
     elif args.mode == "status":
         show_status()
     elif args.mode == "line-movement":
         success = run_line_movement(leagues=active_leagues)
         sys.exit(0 if success else 1)
+    else:
+        # in MODES and with no branch here: a job asking for it would do
+        # nothing and exit 0 at every run
+        parser.error(f"mode {args.mode!r} is accepted and does nothing: give it a branch in main()")
 
 
 if __name__ == "__main__":

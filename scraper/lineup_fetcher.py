@@ -4,9 +4,13 @@
 Fetches real confirmed starting XIs ~60-90 minutes before kickoff.
 
 Sources (tried in order):
-  1. Sofascore (primary — free, no key, uses existing infra)
-  2. football-data.org (backup — free key from football-data.org/client/register)
+  1. ESPN (free, no key: the one source that carries the sheet from this machine)
+  2. football-data.org (needs FOOTBALLDATA_KEY; the free tier has no lineup field)
   3. API-Football (legacy — free tier only covers 2022-2024)
+
+Sofascore was the first link until 2026-12-05. It refuses this machine, and
+since the rebuild every match id on file is ESPN's: the request it made on
+every run was for another match's sheet.
 
 Environment variables:
   FOOTBALLDATA_KEY  — football-data.org API key (optional, backup)
@@ -28,6 +32,132 @@ from config.settings import DATA_DIR, atomic_write_json
 from config.team_names import normalize_team as _canonical_normalize
 
 LINEUP_CHAIN_FILE = DATA_DIR / "upcoming" / "lineup_chain_status.json"
+CONFIRMED_PATH = DATA_DIR / "upcoming" / "confirmed_lineups.json"
+# A team sheet belongs to one match: half a day after it was confirmed it is history.
+SHEET_KEEP_HOURS = 12.0
+# A sheet is DUE when kickoff is this close: sources publish ~T-60..T-50 and the
+# stage retries every 15 min, so T-45 was a false alarm on every match.
+SHEET_DUE_MIN = 25.0
+# ... and stays due while the match is played.
+SHEET_DUE_AFTER_KICKOFF_H = 3.0
+
+
+def _stamp(value: object) -> Optional[datetime]:
+    try:
+        when = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def fresh_sheets(path: Path, now: Optional[datetime] = None) -> Dict[str, dict]:
+    """The team sheets on file confirmed in the last ``SHEET_KEEP_HOURS``.
+
+    A sheet is dated by its own ``confirmed_at``, or by the file's
+    ``fetched_at`` when it was written before sheets carried one. A sheet
+    nobody can date is not counted: it cannot be told from last week's.
+    """
+    now = now or datetime.now(UTC)
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("matches"), dict):
+        return {}
+    written = _stamp(data.get("fetched_at"))
+    out: Dict[str, dict] = {}
+    for match_key, sheet in data["matches"].items():
+        if not isinstance(sheet, dict):
+            continue
+        when = _stamp(sheet.get("confirmed_at")) or written
+        if when is not None and 0 <= (now - when).total_seconds() <= SHEET_KEEP_HOURS * 3600:
+            out[match_key] = sheet
+    return out
+
+
+def official_side(team: str, path: Optional[Path] = None, now: Optional[datetime] = None) -> Optional[dict]:
+    """The club's eleven from a team sheet on file that is still its match's
+    (``fresh_sheets``): the official one, as the source published it.
+
+    ``match`` ("Home vs Away"), ``is_home``, ``opponent``, ``formation``,
+    ``eleven`` (eleven names, in the source's order), ``slots`` (the source's
+    own place for each of them, in the same order; None when the sheet does
+    not carry one per man), ``bench``, ``confirmed_at``, ``source``. None with
+    no fresh sheet naming the club, or
+    a side that is not eleven names: a roster a source has half released is a
+    list of men, not a team sheet. The one reader for a page or a tool that
+    shows "the official eleven": a sheet of another day is never answered,
+    which a lookup by the two clubs' names alone does (the file keeps a sheet
+    until a later run replaces it, and the same two clubs meet again)."""
+    want = _canonical_normalize(team)
+    for match_key, sheet in fresh_sheets(path or CONFIRMED_PATH, now).items():
+        home = _canonical_normalize(str(sheet.get("home_team") or ""))
+        away = _canonical_normalize(str(sheet.get("away_team") or ""))
+        if want not in (home, away):
+            continue
+        side = "home" if want == home else "away"
+        eleven = sheet.get(f"{side}_lineup")
+        if not isinstance(eleven, list) or len(eleven) != 11 or not all(isinstance(n, str) and n for n in eleven):
+            return None
+        bench = sheet.get(f"{side}_bench")
+        slots = sheet.get(f"{side}_slots")
+        return {
+            "match": match_key,
+            "is_home": side == "home",
+            "opponent": away if side == "home" else home,
+            "formation": sheet.get(f"{side}_formation") or None,
+            "eleven": list(eleven),
+            "slots": list(slots) if isinstance(slots, list) and len(slots) == len(eleven) else None,
+            "bench": [n for n in bench if isinstance(n, str) and n] if isinstance(bench, list) else [],
+            "confirmed_at": sheet.get("confirmed_at") or None,
+            "source": sheet.get("source_api") or None,
+        }
+    return None
+
+
+def merge_sheets(new: Dict[str, dict], on_file: Dict[str, dict], now: datetime) -> Dict[str, dict]:
+    """This run's sheets, plus the fresh ones on file it did not return.
+
+    Every run used to replace the file with what it had just fetched. A run
+    for the 18:00 kickoff no longer gets the 15:00 match's sheet back from the
+    source, so that sheet disappeared from the file while its match was being
+    played, and the health report said "no team sheet" for a match whose sheet
+    had been delivered on time (Frosinone v Inter, 2026-12-05). ``confirmed_at``
+    is when a match's sheet was first seen.
+    """
+    merged: Dict[str, dict] = {}
+    for match_key, sheet in on_file.items():
+        if match_key not in new:
+            merged[match_key] = sheet
+    for match_key, sheet in new.items():
+        if isinstance(sheet, dict):
+            first_seen = (on_file.get(match_key) or {}).get("confirmed_at")
+            sheet["confirmed_at"] = first_seen or now.isoformat()
+        merged[match_key] = sheet
+    return merged
+
+
+def sheets_due(matches: Dict, have, now: Optional[datetime] = None) -> List[str]:
+    """The matches whose team sheet should be on file by now and is not.
+
+    A fetch run with no sheet is the normal state of every run but the last
+    before a kickoff: the evening run asked for nine fixtures of a round whose
+    first match was nine hours away and logged a WARNING naming three sources
+    that had done nothing wrong. Only a match inside SHEET_DUE_MIN of kickoff
+    (or being played) with no sheet is something to say out loud. A match with
+    no readable kickoff time cannot be called due."""
+    now = now or datetime.now(UTC)
+    due = []
+    for mk, info in (matches or {}).items():
+        if mk in have:
+            continue
+        kickoff = _stamp((info or {}).get("commence_time"))
+        if kickoff is None:
+            continue
+        to_kickoff = (kickoff - now).total_seconds()
+        if -SHEET_DUE_AFTER_KICKOFF_H * 3600 <= to_kickoff <= SHEET_DUE_MIN * 60:
+            due.append(mk)
+    return sorted(due)
 
 
 def lineup_chain_reason(chain: Dict[str, dict]) -> str:
@@ -35,14 +165,6 @@ def lineup_chain_reason(chain: Dict[str, dict]) -> str:
     Telegram next to 'formazioni non disponibili', so the reader knows whether
     to wait (a transient) or act (a missing key, a dead plan)."""
     parts = []
-    ss = chain.get("sofascore") or {}
-    st = ss.get("last_failure_status")
-    if ss.get("error"):
-        parts.append(f"Sofascore: errore ({ss['error'][:60]})")
-    elif st:
-        parts.append(f"Sofascore: HTTP {st}" + (" (challenge/ban)" if st == 403 else ""))
-    elif not ss.get("n"):
-        parts.append("Sofascore: nessuna formazione pubblicata")
     es = chain.get("espn") or {}
     if es.get("error"):
         parts.append(f"ESPN: errore ({es['error'][:60]})")
@@ -395,10 +517,9 @@ def fetch_and_save_lineups(odds_data: Dict = None,
     """Main entry point: fetch lineups via multi-source cascade and save.
 
     Cascade order:
-      1. Sofascore (primary — free, no key, uses curl_cffi infra)
-      2. ESPN (free, no key — the backup that actually carries XIs; 2026-09-05)
-      3. football-data.org (needs FOOTBALLDATA_KEY; the FREE tier has NO lineup field)
-      4. API-Football (legacy — needs APIFOOTBALL_KEY, free plan only 2022-2024)
+      1. ESPN (free, no key)
+      2. football-data.org (needs FOOTBALLDATA_KEY; the FREE tier has NO lineup field)
+      3. API-Football (legacy — needs APIFOOTBALL_KEY, free plan only 2022-2024)
 
     Args:
         odds_data: Odds data dict (matches with commence_time).
@@ -439,38 +560,20 @@ def fetch_and_save_lineups(odds_data: Dict = None,
     _t0 = _time.monotonic()
     # Why each source did or did not deliver — written to LINEUP_CHAIN_FILE every
     # run so the scheduler (which runs this in a subprocess and captures its
-    # output) can say WHY a match has no team sheet. On 2026-09-05 all three
-    # sources were dead (Sofascore 403 challenge, no FOOTBALLDATA_KEY, API-Football
-    # free plan without the season) and the only trace was "Lineup NOT confirmed".
-    chain: Dict[str, dict] = {"sofascore": {}, "espn": {}, "football_data": {}, "api_football": {}}
+    # output) can say WHY a match has no team sheet. On 2026-09-05 every source
+    # was dead (Sofascore 403 challenge, no FOOTBALLDATA_KEY, API-Football free
+    # plan without the season) and the only trace was "Lineup NOT confirmed".
+    chain: Dict[str, dict] = {"espn": {}, "football_data": {}, "api_football": {}}
 
     def _remaining() -> float:
         return max(0.0, deadline_sec - (_time.monotonic() - _t0)) if deadline_sec else 0.0
 
-    # ── Source 1: Sofascore (primary) ──────────────────────────────────
-    try:
-        from scraper.sofascore_lineups import fetch_all_lineups as ss_fetch
-        # Leave ~30s of the budget for the fallback sources
-        ss_budget = max(30.0, deadline_sec - 30.0) if deadline_sec else 0.0
-        ss_result = ss_fetch(odds_data, deadline_sec=ss_budget)
-        if ss_result:
-            confirmed.update(ss_result)
-            log.info("Sofascore: %d confirmed lineups", len(ss_result))
-        try:
-            from scraper import sofascore_events as _ss_events
-            chain["sofascore"] = {"n": len(ss_result or {}),
-                                  "last_failure_status": getattr(_ss_events, "_LAST_FAILURE_STATUS", None)}
-        except Exception:  # noqa: BLE001 - diagnostics only
-            chain["sofascore"] = {"n": len(ss_result or {})}
-    except Exception as e:
-        log.warning("Sofascore lineup fetch failed: %s", e)
-        chain["sofascore"] = {"n": 0, "error": str(e)[:200]}
-
-    # ── Source 2: ESPN (key-free, the only backup that actually carries XIs) ──
+    # ── Source 1: ESPN (key-free, the one source that carries the sheet) ──
     try:
         from scraper.espn_lineups import fetch_lineups_espn
-        remaining_for_espn = {k: v for k, v in odds_data.items() if k not in confirmed}
-        es_result = fetch_lineups_espn(remaining_for_espn, deadline_sec=_remaining()) if remaining_for_espn else {}
+        # Leave ~30s of the budget for the sources behind it
+        espn_budget = max(30.0, deadline_sec - 30.0) if deadline_sec else 0.0
+        es_result = fetch_lineups_espn(odds_data, deadline_sec=espn_budget)
         chain["espn"] = {"n": len(es_result or {})}
         if es_result:
             confirmed.update(es_result)
@@ -479,19 +582,35 @@ def fetch_and_save_lineups(odds_data: Dict = None,
         log.warning("ESPN lineup fetch failed: %s", e)
         chain["espn"] = {"n": 0, "error": str(e)[:200]}
 
-    # ── Source 3: football-data.org (backup for missed matches) ───────
+    # ── Source 2: football-data.org (backup for missed matches) ───────
+    # Asked only for a match inside the lineup window that has no sheet yet:
+    # until 2026-12-05 it was asked on every run, whatever the first source
+    # had delivered (an empty dict means "every match" to that fetcher).
+    from scripts.utils.match_timing import classify_match_window
+
+    def _still_missing() -> Dict:
+        return {
+            k: v for k, v in odds_data.items()
+            if k not in confirmed
+            and (v or {}).get("commence_time")
+            and classify_match_window(v["commence_time"]) in ("imminent", "approaching")
+        }
+
     try:
+        chain["football_data"] = {"key_set": bool(os.environ.get("FOOTBALLDATA_KEY"))}
+        missing = _still_missing()
+        if not missing:
+            raise LookupError("no match in the lineup window without a sheet")
         if deadline_sec and _remaining() < 10:
             raise TimeoutError(f"budget spent ({deadline_sec:.0f}s) — skipping backup source")
         from scraper.footballdata_lineups import fetch_lineups_footballdata as fd_fetch
-        chain["football_data"] = {"key_set": bool(os.environ.get("FOOTBALLDATA_KEY"))}
-        fd_result = fd_fetch(odds_data, deadline_sec=_remaining())
+        fd_result = fd_fetch(missing, deadline_sec=_remaining())
         chain["football_data"]["n"] = len(fd_result or {})
         from scraper import footballdata_lineups as _fd_mod
         if getattr(_fd_mod, "NO_LINEUP_FIELD_SEEN", False):
             chain["football_data"]["no_lineup_field"] = True
         if fd_result:
-            # Only add matches not already confirmed by Sofascore
+            # Only add matches the source before it did not confirm
             added = 0
             for match_key, lineup in fd_result.items():
                 if match_key not in confirmed:
@@ -499,11 +618,13 @@ def fetch_and_save_lineups(odds_data: Dict = None,
                     added += 1
             if added:
                 log.info("football-data.org: added %d lineups (backup)", added)
+    except LookupError as e:
+        chain["football_data"]["skipped"] = str(e)
     except Exception as e:
         log.warning("football-data.org lineup fetch failed: %s", e)
         chain["football_data"]["error"] = str(e)[:200]
 
-    # ── Source 4: API-Football (legacy fallback) ──────────────────────
+    # ── Source 3: API-Football (legacy fallback) ──────────────────────
     # Only try if we still have missing matches, budget remains and the key exists
     fetcher = LineupFetcher()
     chain["api_football"] = {"key_set": fetcher.available}
@@ -549,16 +670,25 @@ def fetch_and_save_lineups(odds_data: Dict = None,
         atomic_write_json(LINEUP_CHAIN_FILE, report, indent=2, ensure_ascii=False)
     except OSError as e:
         log.warning("Could not write %s: %s", LINEUP_CHAIN_FILE, e)
-    if not confirmed:
-        log.warning("No lineup source produced a team sheet for %d match(es) — %s",
-                    len(odds_data), report["reason"])
+    # A sheet an earlier run delivered is on file, not owed. This run is asked
+    # only for the matches still to kick off, so on 2026-12-06 the run before
+    # the 18:00 kickoff said "No lineup source produced a team sheet for Lazio
+    # vs Atalanta": a match in its second half, priced on its sheet at T-40.
+    output_path = DATA_DIR / "upcoming" / "confirmed_lineups.json"
+    saved_at = datetime.now(UTC)
+    on_file = fresh_sheets(output_path, saved_at)
+    due = sheets_due(odds_data, {*confirmed, *on_file}, saved_at)
+    if due:
+        log.warning("No lineup source produced a team sheet for %s — %s",
+                    ", ".join(due), report["reason"] or lineup_chain_reason(chain))
+    elif not confirmed:
+        log.info("No team sheet yet for %d match(es): none is inside %.0f min of kickoff",
+                 len(odds_data), SHEET_DUE_MIN)
 
     # ── Save merged results ───────────────────────────────────────────
     if confirmed:
         from config.leagues import infer_league
-        output_dir = DATA_DIR / "upcoming"
-        output_dir.mkdir(parents=True, exist_ok=True)
-        output_path = output_dir / "confirmed_lineups.json"
+        output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Tag each lineup with league
         for lineup in confirmed.values():
@@ -567,17 +697,20 @@ def fetch_and_save_lineups(odds_data: Dict = None,
                     lineup.get("home_team"), lineup.get("away_team")
                 )
 
+        # Earlier matches' sheets stay on file while they are fresh (merge_sheets)
+        kept = merge_sheets(confirmed, on_file, saved_at)
+
         # Determine primary source for metadata
         sources = set()
-        for lineup in confirmed.values():
+        for lineup in kept.values():
             sources.add(lineup.get("source_api", "unknown"))
 
         atomic_write_json(output_path, {
-            "fetched_at": datetime.now(UTC).isoformat(),
+            "fetched_at": saved_at.isoformat(),
             "sources": sorted(sources),
-            "matches": confirmed,
+            "matches": kept,
         }, indent=2)
-        log.info("Saved %d confirmed lineups to %s (sources: %s)",
-                 len(confirmed), output_path, ", ".join(sorted(sources)))
+        log.info("Saved %d confirmed lineups to %s (%d from this run; sources: %s)",
+                 len(kept), output_path, len(confirmed), ", ".join(sorted(sources)))
 
     return confirmed

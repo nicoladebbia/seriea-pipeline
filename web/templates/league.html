@@ -1,0 +1,530 @@
+{% extends "shell.html" %}
+{#- League: "Where does everyone stand?" Table (default), Results, Window.
+    Data: /api/league/table, /api/league/results, /api/league/window (web/league_page.py).
+    Never format with prettier: it breaks the Jinja. -#}
+{% block title %}League · SerieAI{% endblock %}
+{% block head %}
+<style>
+/* the page head: the league, where the season is, the three tabs */
+.lg-head { padding: 48px 0 28px; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 20px 40px; }
+.lg-head h1 { font-family: var(--display); font-weight: 900; font-size: var(--fs-h1); line-height: .86; letter-spacing: -.005em; }
+.lg-head .lg-sub { margin-top: 12px; font-size: var(--fs-lead); color: var(--flood-2); min-height: 1.5em; max-width: 52ch; text-wrap: pretty; }
+.lg-head .lg-sub b { color: var(--flood); font-weight: 600; }
+.lg-tabs { margin-left: auto; display: inline-flex; padding: 4px; gap: 2px; border-radius: var(--r-pill); background: var(--turf); border: 1px solid var(--chalk); }
+.lg-tabs a { height: 40px; padding: 0 20px; display: inline-flex; align-items: center; border-radius: var(--r-pill); font-weight: 700; font-size: 14px; color: var(--mist); transition: color .15s ease, background-color .15s ease; }
+.lg-tabs a[aria-current="page"] { background: var(--flood); color: var(--night); }
+@media (hover: hover) and (pointer: fine) { .lg-tabs a:not([aria-current]):hover { color: var(--flood); } }
+.lg-panel[hidden] { display: none; }
+
+/* ------------------------------------------------------------ Table: the ladder */
+.lg-tools { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+.lg-tools .note { font-size: 13px; color: var(--mist); }
+.lg-tools .n-chip { margin-left: auto; }
+.lg-tools .n-chip[aria-pressed="true"] { border-color: var(--flood-2); color: var(--flood); }
+.lg-scroll { border-radius: var(--r-card); border: 1px solid var(--chalk); background: var(--turf); overflow-x: auto; overscroll-behavior-x: contain; }
+table.lg-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.lg-table th { position: sticky; top: 0; text-align: right; font-weight: 600; font-size: 12px; color: var(--mist); padding: 14px 12px 10px; white-space: nowrap; background: var(--turf); }
+.lg-table th.l, .lg-table td.l { text-align: left; }
+.lg-table td { text-align: right; padding: 0 12px; height: 60px; border-top: 1px solid var(--chalk); white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--flood-2); }
+.lg-table tr.club { position: relative; transition: background-color .15s ease; }
+.lg-table tr.club td.club { background: linear-gradient(90deg, color-mix(in srgb, var(--kit) 42%, transparent) 0, color-mix(in srgb, var(--kit) 12%, transparent) 120px, transparent 260px); }
+@media (hover: hover) and (pointer: fine) { .lg-table tr.club:hover { background: var(--turf-2); } }
+.lg-table td.pos { width: 52px; text-align: center; font-family: var(--display); font-weight: 800; font-size: 20px; color: var(--flood-2); }
+.lg-table td.club { min-width: 220px; width: 34%; }
+.lg-table td.club a { display: flex; align-items: center; gap: 14px; color: var(--flood); font-weight: 700; font-size: 15px; }
+.lg-table td.club a::after { content: ""; position: absolute; inset: 0; }
+.lg-table td.pts { font-family: var(--display); font-weight: 900; font-size: 30px; color: var(--flood); width: 72px; padding-right: 20px; }
+.lg-table td.gd.pos-gd { color: var(--flood); }
+.lg-table td.next a, .lg-table td.next { position: relative; z-index: 1; }
+.lg-next { display: inline-flex; align-items: center; gap: 8px; color: var(--flood-2); font-size: 13px; padding: 6px 8px; margin: -6px -8px; border-radius: 10px; }
+.lg-next .ha { font-size: 11px; font-weight: 800; color: var(--mist); width: 12px; }
+@media (hover: hover) and (pointer: fine) { .lg-next:hover { background: var(--turf-3); color: var(--flood); } }
+.lg-form { display: inline-flex; gap: 4px; vertical-align: middle; }
+.lg-form i { width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center; font-style: normal; font-size: 10px; font-weight: 800; color: var(--night); background: var(--chalk-2); }
+.lg-form i[data-r="W"] { background: var(--real); }
+.lg-form i[data-r="D"] { background: var(--flood-2); }
+.lg-form i[data-r="L"] { background: var(--edge-neg); }
+.lg-table tr.zone td { height: 30px; padding: 0 18px; text-align: left; font-size: 12px; color: var(--mist); border-top: 1px dashed var(--chalk-2); background: transparent; }
+.lg-table tr.zone[data-zone="rel"] td { color: var(--edge-neg); }
+.lg-table .adv { display: none; }
+.lg-adv .lg-table .adv { display: table-cell; }
+.lg-adv .lg-table .basic-only { display: none; }
+.lg-table th.adv-start, .lg-table td.adv-start { border-left: 1px solid var(--chalk); }
+.lg-delta { font-size: 12px; margin-left: 6px; color: var(--mist); }
+.lg-foot { margin-top: 14px; font-size: 12px; color: var(--mist); line-height: 1.7; max-width: 100ch; }
+
+/* ------------------------------------------------------------ Results: the matchweek rail */
+.lg-rail-wrap { display: flex; align-items: center; gap: 10px; }
+.lg-rail { flex: 1; min-width: 0; display: grid; grid-auto-flow: column; grid-auto-columns: 86px; gap: 8px; height: 104px; padding: 4px 2px;
+  overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scroll-snap-type: x proximity; scrollbar-width: none; }
+.lg-rail::-webkit-scrollbar { display: none; }
+.lg-mw { scroll-snap-align: center; display: flex; flex-direction: column; justify-content: space-between; height: 96px; padding: 10px 10px 12px; border-radius: 16px;
+  border: 1px solid var(--chalk); background: var(--turf); text-align: left; cursor: pointer; color: var(--flood-2); transition: border-color .15s ease, transform .16s var(--ease); }
+.lg-mw:active { transform: scale(.97); }
+@media (hover: hover) and (pointer: fine) { .lg-mw:hover { border-color: var(--chalk-2); } }
+.lg-mw b { font-family: var(--display); font-weight: 900; font-size: 34px; line-height: .9; color: var(--flood); }
+.lg-mw small { font-size: 11px; color: var(--mist); white-space: nowrap; }
+.lg-mw .pips { display: grid; grid-template-columns: repeat(10, 1fr); gap: 2px; }
+.lg-mw .pips i { height: 3px; border-radius: 2px; background: var(--chalk); }
+.lg-mw .pips i.on { background: var(--flood-2); }
+.lg-mw[data-state="future"] b { color: var(--mist); }
+.lg-mw[aria-pressed="true"] { border-color: var(--sodium); background: var(--turf-2); box-shadow: inset 0 0 0 1px var(--sodium); }
+.lg-mw[aria-pressed="true"] small { color: var(--sodium); }
+.lg-round-h { display: flex; align-items: baseline; gap: 14px; margin: 36px 0 16px; }
+.lg-round-h h2 { font-family: var(--display); font-weight: 800; font-size: var(--fs-h2); line-height: 1; }
+.lg-round-h span { color: var(--mist); font-size: 14px; }
+.lg-games { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-height: 980px; align-content: start; }
+.lg-game { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 16px; min-height: 176px; padding: 20px 22px;
+  border-radius: var(--r-card); border: 1px solid var(--chalk); background: var(--turf); overflow: hidden; isolation: isolate; transition: border-color .15s ease; }
+.lg-game::before { content: ""; position: absolute; inset: 0; z-index: -1; opacity: .5;
+  background: linear-gradient(100deg, color-mix(in srgb, var(--hk) 40%, transparent), transparent 38%, transparent 62%, color-mix(in srgb, var(--ak) 40%, transparent)); }
+@media (hover: hover) and (pointer: fine) { .lg-game:hover { border-color: var(--chalk-2); } }
+.lg-game .side { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; min-width: 0; }
+.lg-game .side .nm { font-family: var(--display); font-weight: 800; font-size: 22px; line-height: 1; text-transform: uppercase; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lg-game .mid { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 120px; }
+.lg-game .score { font-family: var(--display); font-weight: 900; font-size: 58px; line-height: .85; letter-spacing: .01em; color: var(--flood); }
+.lg-game .score span { color: var(--mist); font-weight: 700; margin: 0 4px; }
+.lg-game .xg { font-size: 12px; color: var(--mist); }
+.lg-game .ko { font-family: var(--display); font-weight: 800; font-size: 34px; line-height: 1; }
+.lg-game .day { font-size: 12px; color: var(--flood-2); }
+.lg-game .tag { font-size: 12px; font-weight: 700; color: var(--sodium); }
+.lg-game .tag.live { color: var(--edge-neg); }
+.lg-game .goals { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr 1fr; gap: 2px 24px; font-size: 12px; color: var(--flood-2); border-top: 1px solid var(--chalk); padding-top: 10px; min-height: 26px; }
+.lg-game .goals .a { text-align: right; }
+.lg-game > a.cover { position: absolute; inset: 0; z-index: 1; border-radius: inherit; }
+
+/* ------------------------------------------------------------ Window */
+.lg-win-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; margin-bottom: 18px; }
+.lg-win-h h2 { font-family: var(--display); font-weight: 800; font-size: var(--fs-h2); line-height: 1; }
+.lg-win-h span { color: var(--mist); font-size: 14px; }
+.lg-top { list-style: none; padding: 0; border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); }
+.lg-top li { display: grid; grid-template-columns: 44px minmax(0, 1.2fr) minmax(0, 1.5fr) 130px; align-items: center; gap: 16px; padding: 14px 22px; border-top: 1px solid var(--chalk); }
+.lg-top li:first-child { border-top: 0; }
+.lg-top .rk { font-family: var(--display); font-weight: 800; font-size: 22px; color: var(--mist); }
+.lg-top .who b { display: block; font-weight: 700; color: var(--flood); font-size: 15px; }
+.lg-top .who small, .lg-mv .who small { color: var(--mist); font-size: 12px; }
+.lg-route { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--flood-2); min-width: 0; }
+.lg-route .c { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.lg-route .c span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lg-route .c.sa span { color: var(--flood); font-weight: 600; }
+.lg-route svg { flex: none; color: var(--mist); }
+.lg-dot { width: 28px; height: 28px; flex: none; border-radius: 50%; border: 1px dashed var(--chalk-2); }
+.lg-top .fee { text-align: right; font-family: var(--display); font-weight: 900; font-size: 34px; line-height: 1; color: var(--flood); }
+/* the three biggest: posters in the Serie A club's kit, the fee on the art */
+.lg-pod { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+.lg-pc { position: relative; display: flex; flex-direction: column; min-height: 300px; padding: 22px 24px; border-radius: var(--r-card); overflow: hidden; isolation: isolate; border: 1px solid var(--chalk); }
+.lg-pc::before { content: ""; position: absolute; inset: 0; z-index: -2; background: linear-gradient(150deg, var(--kit) 0%, color-mix(in srgb, var(--kit) 50%, var(--night)) 45%, var(--night) 100%); }
+.lg-pc::after { content: ""; position: absolute; inset: 0; z-index: -1; background: radial-gradient(ellipse 70% 60% at 85% 0%, rgba(255, 250, 230, .16), transparent 60%), linear-gradient(180deg, transparent 30%, rgba(12, 20, 17, .7)); }
+.lg-pc .rk { font-size: 13px; font-weight: 700; color: var(--flood-2); }
+.lg-pc .fee { margin-top: auto; font-family: var(--display); font-weight: 900; font-size: 84px; line-height: .82; text-shadow: 0 2px 24px rgba(0, 0, 0, .35); }
+.lg-pc .nm { margin-top: 14px; font-family: var(--display); font-weight: 800; font-size: 28px; line-height: 1; text-transform: uppercase; }
+.lg-pc .nm small { display: block; margin-top: 6px; font-family: var(--text); font-weight: 500; font-size: 12px; text-transform: none; color: var(--flood-2); }
+.lg-pc .lg-route { margin-top: 16px; }
+.lg-pc .lg-crest { position: absolute; top: 18px; right: 18px; }
+.lg-search { margin-top: 56px; }
+.lg-field { position: relative; display: flex; align-items: center; }
+.lg-field svg { position: absolute; left: 18px; color: var(--mist); pointer-events: none; }
+.lg-field input { width: 100%; height: 56px; padding: 0 20px 0 50px; border-radius: 18px; border: 1px solid var(--chalk); background: var(--night); color: var(--flood); font: 500 16px var(--text); }
+.lg-field input::placeholder { color: var(--mist); }
+.lg-field input:focus-visible { outline: 2px solid var(--sodium); outline-offset: 2px; }
+.lg-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 6px; }
+.lg-filters .n-chip { min-height: 36px; }
+.lg-filters .n-chip[aria-pressed="true"] { background: var(--flood); color: var(--night); border-color: var(--flood); }
+.lg-count { font-size: 13px; color: var(--mist); margin: 10px 0; min-height: 1.4em; }
+.lg-moves { border-radius: var(--r-card); border: 1px solid var(--chalk); background: var(--turf); }
+.lg-mv { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.6fr) 120px 110px; align-items: center; gap: 14px; padding: 12px 20px; border-top: 1px solid var(--chalk); font-size: 13px; }
+.lg-mv:first-child { border-top: 0; }
+.lg-mv .who b { display: block; font-weight: 600; color: var(--flood); font-size: 14px; }
+.lg-mv .kind { color: var(--flood-2); }
+.lg-mv .amt { text-align: right; font-weight: 700; color: var(--flood); font-variant-numeric: tabular-nums; }
+.lg-more { margin-top: 14px; }
+.lg-more[hidden] { display: none; }
+
+.lg-skel-table { height: 1290px; border-radius: var(--r-card); }
+.lg-skel-rail { height: 96px; }
+.lg-skel-game { height: 176px; border-radius: var(--r-card); }
+.lg-skel-top { height: 860px; border-radius: var(--r-card); }
+
+@media (max-width: 1100px) {
+  .lg-top li { grid-template-columns: 36px minmax(0, 1fr) 110px; }
+  .lg-top .lg-route { grid-column: 2 / 3; grid-row: 2; }
+  .lg-top .fee { grid-row: 1 / 3; grid-column: 3; }
+}
+@media (max-width: 760px) {
+  .lg-head { padding: 28px 0 20px; }
+  .lg-head h1 { font-size: 56px; }
+  .lg-head .lg-sub { font-size: 15px; }
+  .lg-tabs { margin-left: 0; width: 100%; }
+  .lg-tabs a { flex: 1; justify-content: center; padding: 0 8px; }
+  .lg-table td.club { min-width: 0; width: auto; }
+  .lg-table tr.club td.club { background: linear-gradient(90deg, color-mix(in srgb, var(--kit) 40%, transparent), transparent 92%); }
+  .lg-table td.club a { gap: 10px; font-size: 14px; }
+  .lg-table td.club a .full { display: none; }
+  .lg-table .wide { display: none; }
+  .lg-adv .lg-table .wide { display: table-cell; }
+  .lg-adv .lg-table td.club, .lg-adv .lg-table th.club { position: sticky; left: 0; z-index: 2; background-color: var(--turf); }
+  .lg-table td { padding: 0 8px; height: 56px; }
+  .lg-table td.pos { width: 34px; font-size: 18px; }
+  .lg-table td.pts { font-size: 26px; padding-right: 14px; width: 56px; }
+  .lg-tools { flex-wrap: wrap; }
+  .lg-rail-wrap .n-round { display: none; }
+  .lg-games { grid-template-columns: 1fr; min-height: 1900px; }
+  .lg-game { padding: 16px; gap: 8px; min-height: 164px; }
+  .lg-game .side .nm { font-size: 17px; }
+  .lg-game .side .n-plate { --size: 48px !important; }
+  .lg-game .score { font-size: 46px; }
+  .lg-game .mid { min-width: 96px; }
+  .lg-pod { grid-template-columns: 1fr; }
+  .lg-pc { min-height: 240px; }
+  .lg-pc .fee { font-size: 68px; }
+  .lg-top li { padding: 12px 16px; gap: 10px; }
+  .lg-top .fee { font-size: 26px; grid-row: 1; }
+  .lg-top .lg-route { grid-column: 2 / 4; }
+  .lg-mv { grid-template-columns: minmax(0, 1fr) auto; padding: 12px 16px; }
+  .lg-mv .lg-route { grid-column: 1 / -1; grid-row: 2; }
+  .lg-mv .kind { grid-column: 1; grid-row: 3; font-size: 12px; color: var(--mist); }
+  .lg-mv .amt { grid-column: 2; grid-row: 1; }
+}
+@media (prefers-reduced-motion: reduce) { .lg-rail { scroll-behavior: auto; } }
+</style>
+{% endblock %}
+
+{% block content %}
+<div id="league">
+  <header class="lg-head">
+    <div>
+      <h1>Serie A</h1>
+      <p class="lg-sub" id="lg-sub" aria-live="polite"></p>
+    </div>
+    <nav class="lg-tabs" aria-label="League views">
+      <a href="/league" data-tab="table"{% if tab == "table" %} aria-current="page"{% endif %}>Table</a>
+      <a href="/league/results" data-tab="results"{% if tab == "results" %} aria-current="page"{% endif %}>Results</a>
+      <a href="/league/window" data-tab="window"{% if tab == "window" %} aria-current="page"{% endif %}>Window</a>
+    </nav>
+  </header>
+
+  <section class="lg-panel" id="lg-table" aria-label="League table"{% if tab != "table" %} hidden{% endif %}>
+    <div class="lg-tools">
+      <span class="note" id="lg-table-note"></span>
+      <button class="n-chip" type="button" id="lg-adv" aria-pressed="false" aria-controls="lg-table-box">Advanced columns</button>
+    </div>
+    <div class="lg-scroll" id="lg-table-box"><div class="n-skel lg-skel-table"></div></div>
+    <p class="lg-foot" id="lg-table-foot"></p>
+  </section>
+
+  <section class="lg-panel" id="lg-results" aria-label="Results by matchweek"{% if tab != "results" %} hidden{% endif %}>
+    <div class="lg-rail-wrap">
+      <button class="n-round" type="button" id="lg-mw-prev" aria-label="Previous matchweek">{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>'|safe }}</button>
+      <div class="lg-rail" id="lg-rail" role="group" aria-label="Matchweeks"><div class="n-skel lg-skel-rail" style="width:1400px"></div></div>
+      <button class="n-round" type="button" id="lg-mw-next" aria-label="Next matchweek">{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'|safe }}</button>
+    </div>
+    <div class="lg-round-h"><h2 id="lg-round-t">Matchweek</h2><span id="lg-round-s"></span></div>
+    <div class="lg-games" id="lg-games"><div class="n-skel lg-skel-game"></div><div class="n-skel lg-skel-game"></div><div class="n-skel lg-skel-game"></div><div class="n-skel lg-skel-game"></div></div>
+  </section>
+
+  <section class="lg-panel" id="lg-window" aria-label="Transfer window"{% if tab != "window" %} hidden{% endif %}>
+    <div class="lg-win-h"><h2>The biggest moves</h2><span id="lg-win-sub"></span></div>
+    <div class="lg-pod" id="lg-pod"><div class="n-skel" style="height:300px;border-radius:var(--r-card)"></div><div class="n-skel" style="height:300px;border-radius:var(--r-card)"></div><div class="n-skel" style="height:300px;border-radius:var(--r-card)"></div></div>
+    <ol class="lg-top" id="lg-top" start="4"><li class="n-skel lg-skel-top" style="display:block"></li></ol>
+    <div class="lg-search">
+      <div class="lg-win-h"><h2 id="lg-search-h">Every move</h2><span>Search a player or a club. Results update as you type.</span></div>
+      <label class="lg-field">
+        <span class="sr-only">Search transfers</span>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input type="search" id="lg-q" placeholder="Player or club, e.g. Højlund or Napoli" autocomplete="off" spellcheck="false" enterkeyhint="search">
+      </label>
+      <div class="lg-filters" id="lg-kinds" role="group" aria-label="Kind of move"></div>
+      <p class="lg-count" id="lg-count" aria-live="polite"></p>
+      <div class="lg-moves" id="lg-moves"></div>
+      <button class="n-btn lg-more" type="button" id="lg-more" hidden>Show 40 more</button>
+    </div>
+  </section>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+N.shell();
+const LG = {tab: {{ tab|tojson }}, live: {}, adv: localStorage.getItem('lg-adv') === '1', round: null, railDone: false,
+  kind: 'all', q: '', shown: 40, window: null};
+
+// ---------------------------------------------------------------- shared bits
+function fold(s) { return String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/ø/g, 'o').replace(/ł/g, 'l').replace(/ı/g, 'i').toLowerCase().replace(/\s+/g, ' '); }
+function clubHref(name) { return `/league/${encodeURIComponent(name)}`; }
+function signedNum(x, d) { return N.has(x) ? (x > 0 ? '+' : x < 0 ? '−' : '') + Math.abs(x).toFixed(d) : ''; }
+function feeText(eur) {
+  if (!N.has(eur)) return '';
+  return eur >= 1e6 ? `€${(eur / 1e6).toFixed(eur >= 1e7 ? 1 : 2).replace(/\.0+$/, '')}m` : `€${Math.round(eur / 1e3)}k`;
+}
+function kitStyle(hex, name) { return `--${name}:${N.kit(hex)}`; }
+function failBox(e, what) {
+  return `<div class="n-state" data-kind="error" role="alert"><b>${N.esc(what)} could not be loaded.</b> ${N.esc(e && e.message || '')}. The page tries again every minute.</div>`;
+}
+
+// ---------------------------------------------------------------- Table
+function formPips(form) {
+  if (!N.has(form)) return '';
+  return `<span class="lg-form" aria-label="Last five: ${N.esc(form.split('').join(' '))}">${form.split('').map(r => `<i data-r="${N.esc(r)}">${N.esc(r)}</i>`).join('')}</span>`;
+}
+function nextCell(nx) {
+  if (!nx) return '<span class="muted" title="No fixture on file">–</span>';
+  const t = N.time.ms(nx.kickoff_utc);
+  const when = Number.isNaN(t) ? (nx.date || '') : `${N.time.weekday(t)}, ${N.time.hm(t)}`;
+  return `<a class="lg-next" href="${N.url.match(nx.slug)}" title="${N.esc((nx.is_home ? 'Home to ' : 'Away at ') + nx.opponent)}${Number.isNaN(t) ? '' : ', ' + N.esc(N.time.when(t)) + ' Italy time'}">
+    <span class="ha">${nx.is_home ? 'H' : 'A'}</span>${N.plate({name: nx.opponent, crest: nx.opponent_crest}, 26)}<span class="num">${N.esc(when)}</span></a>`;
+}
+function zoneRow(z, span) { return `<tr class="zone" data-zone="${N.esc(z.key)}"><td colspan="${span}">${N.esc(z.label)}</td></tr>`; }
+function renderTable(d) {
+  const rows = d.rows || [];
+  const box = N.$('#lg-table-box');
+  box.classList.toggle('lg-adv', LG.adv);
+  N.$('#lg-table').classList.toggle('lg-adv', LG.adv);
+  if (!rows.length) { N.patch(box, '<div class="n-state">No table on file for this season yet.</div>'); return; }
+  const cols = 16;
+  const zones = d.zones || [];
+  let body = '';
+  rows.forEach((r, i) => {
+    const below = zones.find(z => z.from !== 1 && z.from === r.position);
+    if (below) body += zoneRow({key: below.key, label: `Below: ${below.label.toLowerCase()}`}, cols);
+    const xpd = N.has(r.pts_diff) ? `<span class="lg-delta" title="Points minus expected points">${signedNum(r.pts_diff, 1)}</span>` : '';
+    const ppg = s => s && N.has(s.ppg) ? s.ppg.toFixed(2) : '';
+    body += `<tr class="club" style="${kitStyle(r.color, 'kit')}">
+      <td class="pos num">${N.esc(r.position ?? '')}</td>
+      <td class="club l"><a href="${clubHref(r.team)}">${N.plate({name: r.team, crest: r.crest}, 36)}<span>${N.esc(r.team)}</span></a></td>
+      <td class="num">${N.esc(r.played ?? '')}</td>
+      <td class="adv adv-start num">${N.esc(r.won ?? '')}</td><td class="adv num">${N.esc(r.drawn ?? '')}</td><td class="adv num">${N.esc(r.lost ?? '')}</td>
+      <td class="adv num">${N.esc(r.gf ?? '')}</td><td class="adv num">${N.esc(r.ga ?? '')}</td>
+      <td class="gd num${r.gd > 0 ? ' pos-gd' : ''}">${N.has(r.gd) ? signedNum(r.gd, 0) : ''}</td>
+      <td class="pts num">${N.esc(r.points ?? '')}</td>
+      <td class="l wide basic-only">${formPips(r.form)}</td>
+      <td class="wide basic-only num">${signedNum(r.xg_diff, 2)}</td>
+      <td class="adv num">${N.has(r.xpts) ? r.xpts.toFixed(1) : ''}${xpd}</td>
+      <td class="adv num">${N.has(r.xg) ? r.xg.toFixed(2) : ''}</td><td class="adv num">${N.has(r.xga) ? r.xga.toFixed(2) : ''}</td>
+      <td class="adv num">${N.has(r.elo) ? Math.round(r.elo) : ''}</td>
+      <td class="adv num" title="Points per game at home">${ppg(r.home)}</td><td class="adv num" title="Points per game away">${ppg(r.away)}</td>
+      <td class="l next wide basic-only">${nextCell(r.next)}</td>
+    </tr>`;
+    const above = zones.find(z => z.from === 1 && z.to === r.position && rows[i + 1]);
+    if (above) body += zoneRow({key: above.key, label: `Above: ${above.label}`}, cols);
+  });
+  const head = `<thead><tr>
+    <th scope="col"><span class="sr-only">Position</span></th><th class="l club" scope="col">Club</th><th scope="col" title="Played">P</th>
+    <th class="adv adv-start" scope="col" title="Won">W</th><th class="adv" scope="col" title="Drawn">D</th><th class="adv" scope="col" title="Lost">L</th>
+    <th class="adv" scope="col" title="Goals for">GF</th><th class="adv" scope="col" title="Goals against">GA</th>
+    <th scope="col" title="Goal difference">GD</th><th scope="col">Pts</th>
+    <th class="l wide basic-only" scope="col">Last five</th><th class="wide basic-only" scope="col" title="Expected goals for minus against, per match">xG diff</th>
+    <th class="adv" scope="col" title="Expected points, and points above or below them">xPts</th>
+    <th class="adv" scope="col" title="Expected goals per match">xG</th><th class="adv" scope="col" title="Expected goals against per match">xGA</th>
+    <th class="adv" scope="col">Elo</th><th class="adv" scope="col" title="Points per game at home">Home</th><th class="adv" scope="col" title="Points per game away">Away</th>
+    <th class="l wide basic-only" scope="col">Next</th></tr></thead>`;
+  N.patch(box, `<table class="lg-table">${head}<tbody>${body}</tbody></table>`);
+
+  const lead = rows[0], second = rows[1];
+  const gap = lead && second && N.has(lead.points) && N.has(second.points) ? lead.points - second.points : null;
+  N.patch(N.$('#lg-sub'), lead
+    ? `${N.has(d.matchweek) ? `Matchweek ${N.esc(d.matchweek)} of 38. ` : ''}<b>${N.esc(lead.team)}</b> ${gap === 0 ? `top the table on goal difference over ${N.esc(second.team)}` : gap ? `lead by ${gap} point${gap === 1 ? '' : 's'}` : 'top the table'}.`
+    : '');
+  N.patch(N.$('#lg-table-note'), `${rows.length} clubs, ${N.esc(d.season || '')}. Each club opens its page.`);
+  N.patch(N.$('#lg-table-foot'), 'Table and goals from the match record. xG is our own shot model; xPts and Elo are the feature build\'s. Next is each club\'s earliest fixture still to play, Italy time.');
+}
+function toggleAdvanced() {
+  LG.adv = !LG.adv;
+  localStorage.setItem('lg-adv', LG.adv ? '1' : '0');
+  N.$('#lg-adv').setAttribute('aria-pressed', String(LG.adv));
+  N.$('#lg-table').classList.toggle('lg-adv', LG.adv);
+}
+
+// ---------------------------------------------------------------- Results
+function roundState(r) { return r.played === r.count ? 'done' : r.played ? 'part' : 'future'; }
+function roundDays(r) {
+  const a = N.time.ms(r.first), b = N.time.ms(r.last);
+  if (Number.isNaN(a)) return '';
+  const da = N.time.day(a).replace(/^\w+ /, ''), db = N.time.day(b).replace(/^\w+ /, '');
+  return da === db ? da : `${da.split(' ')[0]}–${db}`;
+}
+function renderRail(d) {
+  const rail = N.$('#lg-rail');
+  const tiles = (d.rounds || []).map(r => {
+    const pips = Array.from({length: Math.max(r.count, 10)}, (_, i) => `<i class="${i < r.played ? 'on' : ''}"></i>`).join('');
+    return `<button class="lg-mw" type="button" data-round="${r.round}" data-state="${roundState(r)}" aria-pressed="${r.round === LG.round}"
+      aria-label="Matchweek ${r.round}, ${r.played} of ${r.count} played"><b>${r.round}</b><small>${N.esc(roundDays(r))}</small><span class="pips" aria-hidden="true">${pips}</span></button>`;
+  }).join('');
+  const keep = rail.scrollLeft;
+  if (N.patch(rail, tiles)) rail.scrollLeft = keep;
+  if (!LG.railDone) { centerRound(false); LG.railDone = true; }
+}
+function centerRound(smooth) {
+  const rail = N.$('#lg-rail'), tile = rail.querySelector(`[data-round="${LG.round}"]`);
+  if (!tile) return;
+  const left = tile.offsetLeft - rail.clientWidth / 2 + tile.clientWidth / 2;
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  rail.scrollTo({left, behavior: smooth && !reduce ? 'smooth' : 'auto'});
+}
+function scorerLines(m, side) {
+  return (m.scorers || []).filter(s => s.side === side).map(s =>
+    `<div class="${side === 'away' ? 'a' : ''}">${N.esc(s.name)}${s.goals > 1 ? ` ×${s.goals}` : ''}${N.has(s.minute) ? ` ${s.minute}′` : ''}</div>`).join('');
+}
+function gameCard(m, art) {
+  const ha = art[m.home] || {}, aa = art[m.away] || {};
+  const t = N.time.ms(m.kickoff_utc);
+  let mid;
+  if (m.score) {
+    const xg = m.xg && N.has(m.xg[0]) && N.has(m.xg[1]) ? `<span class="xg">xG ${m.xg[0].toFixed(2)} – ${m.xg[1].toFixed(2)}</span>` : '';
+    mid = `<span class="score num" aria-label="${m.score[0]} to ${m.score[1]}">${m.score[0]}<span>–</span>${m.score[1]}</span>${xg}${m.score_source === 'calendar' ? '<span class="xg" title="The calendar has the score; the match record has not taken it in yet">record pending</span>' : ''}`;
+  } else if (m.status === 'postponed' || m.status === 'canceled') {
+    mid = `<span class="tag">${m.status === 'postponed' ? 'Postponed' : 'Cancelled'}</span>`;
+  } else if (m.status === 'awaiting') {
+    mid = `<span class="tag live">Kicked off ${Number.isNaN(t) ? '' : N.esc(N.time.hm(t))}</span><span class="xg">no result on file yet</span>`;
+  } else {
+    const soon = !Number.isNaN(t) && t - Date.now() < 48 * 3600e3;
+    mid = Number.isNaN(t) ? '<span class="day">Date to be set</span>'
+      : `<span class="ko num">${N.esc(N.time.hm(t))}</span><span class="day">${N.esc(N.time.day(t))}</span>${soon ? `<span class="tag">in <span data-until="${N.esc(m.kickoff_utc)}"></span></span>` : ''}`;
+  }
+  const goals = m.score && (m.scorers || []).length ? `<div class="goals"><div>${scorerLines(m, 'home')}</div><div class="a">${scorerLines(m, 'away')}</div></div>` : '';
+  return `<article class="lg-game" style="${kitStyle(ha.color, 'hk')};${kitStyle(aa.color, 'ak')}">
+    <a class="cover" href="${N.url.match(m.slug)}" aria-label="${N.esc(m.home + ' v ' + m.away)}"></a>
+    <div class="side">${N.plate({name: m.home, crest: ha.crest}, 60)}<span class="nm">${N.esc(m.home)}</span></div>
+    <div class="mid">${mid}</div>
+    <div class="side">${N.plate({name: m.away, crest: aa.crest}, 60)}<span class="nm">${N.esc(m.away)}</span></div>
+    ${goals}</article>`;
+}
+function renderRound(d) {
+  const r = (d.rounds || []).find(x => x.round === LG.round);
+  if (!r) { N.patch(N.$('#lg-games'), `<div class="n-state">${N.esc(d.problem || 'No calendar on file for this season.')}</div>`); return; }
+  N.patch(N.$('#lg-round-t'), `Matchweek ${r.round}`);
+  const left = r.count - r.played;
+  N.patch(N.$('#lg-round-s'), `${N.esc(roundDays(r))}. ${r.played === r.count ? 'Every match played.' : r.played ? `${r.played} played, ${left} to play.` : 'Still to play. Kickoffs in Italy time.'}`);
+  N.patch(N.$('#lg-games'), r.matches.map(m => gameCard(m, d.art || {})).join(''));
+  N.$('#lg-mw-prev').disabled = r.round <= (d.rounds[0] || {}).round;
+  N.$('#lg-mw-next').disabled = r.round >= (d.rounds[d.rounds.length - 1] || {}).round;
+}
+function renderResults(d) {
+  if (LG.round === null) LG.round = d.current;
+  renderRail(d);
+  renderRound(d);
+}
+function pickRound(n) {
+  const d = LG.live.results && LG.live.results.data;
+  if (!d || !(d.rounds || []).some(r => r.round === n)) return;
+  LG.round = n;
+  for (const b of N.$$('.lg-mw')) b.setAttribute('aria-pressed', String(+b.dataset.round === n));
+  renderRound(d);
+  centerRound(true);
+}
+
+// ---------------------------------------------------------------- Window
+const KINDS = [['all', 'All'], ['transfer', 'Paid'], ['loan', 'Loans'], ['free', 'Free'], ['loan_end', 'Loan returns']];
+const KIND_WORD = {transfer: 'Transfer', loan: 'Loan', loan_end: 'End of loan', free: 'Free transfer', unknown: 'Fee not stated'};
+function routeHtml(m, art, size) {
+  const end = name => {
+    const a = art[name];
+    return a && a.league ? `<a class="c sa" href="${clubHref(name)}">${N.plate({name, crest: a.crest}, size)}<span>${N.esc(name)}</span></a>`
+      : a ? `<span class="c">${N.plate({name, crest: a.crest}, size)}<span>${N.esc(name)}</span></span>`
+      : `<span class="c"><i class="lg-dot" aria-hidden="true" style="width:${size}px;height:${size}px"></i><span>${N.esc(name || 'Unknown club')}</span></span>`;
+  };
+  return `<div class="lg-route">${end(m.from)}${N.icon('right', 14)}${end(m.to)}</div>`;
+}
+function whoHtml(m) {
+  const bits = [m.position, N.has(m.age) ? `${m.age}` : ''].filter(Boolean).join(', ');
+  return `<div class="who"><b>${N.esc(m.player)}</b><small>${N.esc(bits)}</small></div>`;
+}
+function renderWindow(d) {
+  LG.window = d;
+  const top = d.top || [];
+  N.patch(N.$('#lg-win-sub'), `${N.esc(d.count)} moves this window${d.season ? ` (${N.esc(d.season)})` : ''}, ranked here by the fee Transfermarkt lists.`);
+  const art = d.art || {};
+  N.patch(N.$('#lg-pod'), top.slice(0, 3).map((m, i) => {
+    const sa = art[m.to] ? m.to : m.from, a = art[sa] || {};
+    return `<article class="lg-pc" style="${kitStyle(a.color, 'kit')}"><span class="rk">${['Biggest fee', 'Second', 'Third'][i]}</span>
+      <span class="lg-crest">${N.plate({name: sa, crest: a.crest}, 64)}</span>
+      <span class="fee num">${feeText(m.fee)}</span><span class="nm">${N.esc(m.player)}<small>${N.esc([m.position, m.age].filter(N.has).join(', '))}</small></span>
+      ${routeHtml(m, art, 26)}</article>`;
+  }).join(''));
+  N.patch(N.$('#lg-top'), top.length > 3 ? top.slice(3).map((m, i) => `<li>
+      <span class="rk num">${i + 4}</span>${whoHtml(m)}${routeHtml(m, d.art || {}, 30)}<span class="fee num">${feeText(m.fee)}</span></li>`).join('')
+    : top.length ? '' : '<li><div class="n-state">No paid transfer on file for this window.</div></li>');
+  N.patch(N.$('#lg-kinds'), KINDS.map(([k, label]) => {
+    const n = k === 'all' ? (d.moves || []).length : (d.moves || []).filter(m => m.kind === k).length;
+    return `<button class="n-chip" type="button" data-kind="${k}" aria-pressed="${LG.kind === k}">${label} <span class="muted num">${n}</span></button>`;
+  }).join(''));
+  renderMoves();
+}
+function matchesQuery(m, q) {
+  if (!q) return true;
+  const hay = fold(`${m.player} ${m.from || ''} ${m.to || ''} ${m.position || ''}`);
+  return q.split(' ').every(w => hay.includes(w));
+}
+function renderMoves() {
+  const d = LG.window;
+  if (!d) return;
+  const q = fold(LG.q.trim());
+  if (!q && LG.kind === 'all') {
+    N.patch(N.$('#lg-count'), '');
+    N.patch(N.$('#lg-moves'), `<div class="n-state">Type a player or a club, or pick a kind of move above to browse all ${N.esc((d.moves || []).length)}.</div>`);
+    N.$('#lg-more').hidden = true;
+    return;
+  }
+  const hits = (d.moves || []).filter(m => (LG.kind === 'all' || m.kind === LG.kind) && matchesQuery(m, q));
+  const shown = hits.slice(0, LG.shown);
+  N.patch(N.$('#lg-count'), hits.length ? `${hits.length} move${hits.length === 1 ? '' : 's'}${hits.length > shown.length ? `, showing ${shown.length}` : ''}. Biggest fee first.` : '');
+  N.patch(N.$('#lg-moves'), shown.length ? shown.map(m => `<div class="lg-mv">${whoHtml(m)}${routeHtml(m, d.art || {}, 24)}
+      <span class="kind">${N.esc(KIND_WORD[m.kind] || '')}</span><span class="amt">${m.fee ? feeText(m.fee) : ''}</span></div>`).join('')
+    : `<div class="n-state">No move matches "${N.esc(LG.q.trim())}". Try a surname or a club name.</div>`);
+  N.$('#lg-more').hidden = hits.length <= shown.length;
+}
+
+// ---------------------------------------------------------------- tabs
+const FEEDS = {
+  table: ['/api/league/table', renderTable, 'The table'],
+  results: ['/api/league/results', renderResults, 'The results'],
+  window: ['/api/league/window', renderWindow, 'The transfer list'],
+};
+const PANEL_ERR = {table: '#lg-table-box', results: '#lg-games', window: '#lg-top'};
+function startFeed(tab) {
+  if (LG.live[tab]) return;
+  const [url, render, what] = FEEDS[tab];
+  LG.live[tab] = N.live({url, render, onError: (e, had) => {
+    if (!had) N.patch(N.$(PANEL_ERR[tab]), failBox(e, what));
+  }});
+}
+function showTab(tab, push) {
+  LG.tab = tab;
+  for (const a of N.$$('.lg-tabs a')) {
+    if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  }
+  for (const k of Object.keys(FEEDS)) N.$(`#lg-${k}`).hidden = k !== tab;
+  if (push) history.pushState({tab}, '', tab === 'table' ? '/league' : `/league/${tab}`);
+  startFeed(tab);
+  if (tab !== 'table' && LG.live.table && LG.live.table.data) renderTable(LG.live.table.data);
+}
+
+N.$('#lg-adv').setAttribute('aria-pressed', String(LG.adv));
+N.$('#lg-table').classList.toggle('lg-adv', LG.adv);
+N.$('#lg-adv').addEventListener('click', toggleAdvanced);
+N.$('.lg-tabs').addEventListener('click', e => {
+  const a = e.target.closest('a[data-tab]');
+  if (!a || e.metaKey || e.ctrlKey || e.shiftKey) return;
+  e.preventDefault();
+  if (a.dataset.tab !== LG.tab) showTab(a.dataset.tab, true);
+});
+addEventListener('popstate', e => showTab((e.state && e.state.tab) || (location.pathname.split('/')[2] || 'table'), false));
+N.$('#lg-rail').addEventListener('click', e => { const b = e.target.closest('.lg-mw'); if (b) pickRound(+b.dataset.round); });
+N.$('#lg-mw-prev').addEventListener('click', () => pickRound(LG.round - 1));
+N.$('#lg-mw-next').addEventListener('click', () => pickRound(LG.round + 1));
+N.$('#lg-rail').addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); pickRound(LG.round + (e.key === 'ArrowLeft' ? -1 : 1)); N.$(`.lg-mw[data-round="${LG.round}"]`)?.focus(); }
+});
+N.$('#lg-q').addEventListener('input', e => { LG.q = e.target.value; LG.shown = 40; renderMoves(); });
+N.$('#lg-kinds').addEventListener('click', e => {
+  const b = e.target.closest('[data-kind]');
+  if (!b) return;
+  LG.kind = b.dataset.kind; LG.shown = 40;
+  for (const c of N.$$('#lg-kinds [data-kind]')) c.setAttribute('aria-pressed', String(c === b));
+  renderMoves();
+});
+N.$('#lg-more').addEventListener('click', () => { LG.shown += 40; renderMoves(); });
+history.replaceState({tab: LG.tab}, '');
+startFeed('table');
+showTab(LG.tab, false);
+</script>
+{% endblock %}

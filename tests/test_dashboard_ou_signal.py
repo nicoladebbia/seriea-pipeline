@@ -4,6 +4,8 @@
 row-level block: which line, model vs market Over probability, and the slip's
 verdict (selected / near-miss / none / gated / no odds / no model).
 """
+from pathlib import Path
+
 import pytest
 
 from web.app import _ou_signal
@@ -122,13 +124,98 @@ def test_endpoint_survives_null_lists_in_slip_and_candidates(monkeypatch):
                ("none", "gated", "no_odds", "no_model") for m in d["matches"])
 
 
-def test_factor_veto_is_its_own_status_not_a_near_miss():
-    """The engine records the cold_home / away_fav_ref veto as a near-miss row
-    with reason veto_factor:*; the pill must not call that NEAR."""
+def test_a_rejection_at_a_negative_edge_is_not_called_near():
+    """The slip files every post-edge rejection under near_misses; on 2026-12-05
+    all nine rows read "NEAR O2.5" with edges down to -20.9% against a 4.5% bar."""
+    nm = {"match": "Frosinone vs Inter", "market": "O/U 2.5", "selection": "Over 2.5",
+          "edge_pct": -20.9, "min_edge": 4.5, "max_edge": 12.0, "gap_pp": 25.4,
+          "reason": "below_min_edge", "best_odds": 1.3}
+    s = _ou_signal("Frosinone vs Inter", "serie_a", GP, TOTALS, None, nm, True)
+    assert s["bet"]["status"] == "no_edge"
+    assert s["bet"]["edge_pct"] == -20.9 and s["bet"]["min_edge"] == 4.5, "the gate's own numbers stay on the pill"
+
+    level = dict(nm, edge_pct=0.0)
+    assert _ou_signal("Frosinone vs Inter", "serie_a", GP, TOTALS, None, level, True)["bet"]["status"] == "no_edge"
+    short = dict(nm, edge_pct=0.4, gap_pp=4.1)
+    assert _ou_signal("Frosinone vs Inter", "serie_a", GP, TOTALS, None, short, True)["bet"]["status"] == "near_miss"
+
+
+def test_a_rejection_inside_the_band_is_a_near_miss_with_the_gates_reason():
+    """A positive edge the gate priced and refused is NEAR whatever refused it,
+    and carries the gate's own reason. There is no "vetoed" tier: the factor
+    veto that had one is gone (2026-12-06) and no page knows the word."""
+    import re
+    from pathlib import Path
+
+    import web.app as wa
+
     nm = {"match": "Atalanta vs Cagliari", "market": "O/U 2.5", "selection": "Over 2.5",
           "edge_pct": 7.5, "min_edge": 7.0, "max_edge": 10.0, "gap_pp": 0.0,
-          "reason": "veto_factor:away_fav_ref", "best_odds": 2.02}
+          "reason": "no_pinnacle_reference", "best_odds": 2.02}
     s = _ou_signal("Atalanta vs Cagliari", "serie_a", GP, TOTALS, None, nm, True)
-    assert s["bet"]["status"] == "vetoed"
-    assert s["bet"]["reason"] == "veto_factor:away_fav_ref"
+    assert s["bet"]["status"] == "near_miss"
+    assert s["bet"]["reason"] == "no_pinnacle_reference"
     assert s["bet"]["edge_pct"] == 7.5
+    templates = Path(wa.__file__).parent / "templates"
+    for page in sorted(templates.glob("*.html")):
+        # the word, not the letters: a chart's ctx.moveTo( holds them too
+        assert not re.search(r"\bveto(ed|_factor)?\b", page.read_text(), re.IGNORECASE), page.name
+
+
+def test_importing_the_web_app_in_a_test_starts_no_background_writer():
+    """The market-analysis loop writes the real tree and acts on its first tick
+    whenever odds_full.json is on disk."""
+    import web.app as appmod
+
+    assert appmod._in_test_process() is True
+    assert appmod._market_maint_thread is None
+
+
+def test_the_web_process_runs_no_settlement_loop():
+    """A thread in the dashboard settled the journal every five minutes beside
+    the launchd job that does the same, armed for good by twelve superseded rows
+    (63 runs in one day's log) and with a shorter list of steps than the job.
+    The job settles; POST /api/settle stays as the button for a person."""
+    import web.app as appmod
+
+    source = Path(appmod.__file__).read_text()
+    for gone in ("_auto_settle_loop", "start_auto_settle", "_has_unsettled_past_bets"):
+        assert gone not in source, f"web/app.py carries {gone} again"
+    rules = {rule.rule for rule in appmod.app.url_map.iter_rules()}
+    assert "/api/settle/scheduler" not in rules and "/api/settle" in rules
+
+
+def test_the_web_process_runs_no_schedule_of_its_own():
+    """A second scheduler lived in the dashboard, one click on /system away:
+    the full pipeline at 07:00 and 19:00 inside a process that runs the code it
+    was started with, the per-event markets twice a day (the page's own
+    estimate: ~504 credits a run, on a plan of 500 a month), an odds snapshot
+    every 15 minutes and a settlement every 30 through the Sofascore-era
+    matchday updater, beside the launchd jobs that do each once. launchd is the
+    one schedule; the page reports it and starts nothing."""
+    import web.app as appmod
+
+    source = Path(appmod.__file__).read_text()
+    for gone in ("_scheduler_loop", "_scheduler_thread", "_scheduler_config", "scheduler_config.json",
+                 "full_pipeline_times", "snapshot_interval_min"):
+        assert gone not in source, f"web/app.py carries {gone} again"
+    rules = {rule.rule for rule in appmod.app.url_map.iter_rules()}
+    assert not {"/api/scheduler/toggle", "/api/scheduler/config"} & rules
+    assert "/api/scheduler/status" in rules
+
+    with appmod.app.test_client() as client:
+        body = client.get("/api/scheduler/status").get_json()
+    assert {"launchd_jobs", "automations", "match_windows", "match_clock_error"} <= set(body)
+    assert not {"active", "config", "next_runs", "log"} & set(body)
+
+    page = (Path(appmod.__file__).parent / "templates" / "system.html").read_text()
+    for gone in ("toggleScheduler", "applyPreset", "updateSchedulerConfig", "/api/scheduler/toggle",
+                 "/api/scheduler/config", "sched-toggle", "cfg-pipeline-times"):
+        assert gone not in page, f"the system page carries {gone} again"
+    # every element the page's renderers write into is still on the page
+    import re
+
+    elements = set(re.findall(r"N\.\$\('#([\w-]+)'\)", page))
+    assert {"s-jobs", "s-clock", "s-autos"} <= elements
+    for element in elements:
+        assert f'id="{element}"' in page, f"the system page writes into #{element}, which it no longer has"

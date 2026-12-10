@@ -31,10 +31,11 @@ def t30(monkeypatch, tmp_path):
     upcoming.mkdir()
     monkeypatch.setattr(rfp, "DATA_DIR", tmp_path)
     calls = {"engine": 0, "failures": [], "tickets": 0, "windows": {k: "imminent" for k in ODDS},
-             "step4_writes": True, "step4_raises": None}
+             "step4_writes": True, "step4_raises": None, "odds_problem": None}
 
     import scripts.data.odds_fetcher as odds_fetcher
-    monkeypatch.setattr(odds_fetcher, "fetch_and_save_odds", lambda use_cache=True: dict(ODDS))
+    # Step 1 is the commit-price fetch: (odds, why there are no fresh prices | None)
+    monkeypatch.setattr(odds_fetcher, "fetch_commit_odds", lambda: (dict(ODDS), calls["odds_problem"]))
     monkeypatch.setattr(odds_fetcher, "fetch_pick_markets", lambda hours_ahead=6.5: {"events": {}})
     import scripts.utils.match_timing as match_timing
     # classify is called with commence_time; map it back through the odds entries
@@ -66,9 +67,6 @@ def t30(monkeypatch, tmp_path):
                         lambda *a, **k: calls.__setitem__("tickets", calls["tickets"] + 1))
     monkeypatch.setattr(rfp, "_notify_t30_failure",
                         lambda stage, reason: calls["failures"].append((stage, reason)))
-    monkeypatch.setattr(rfp, "_nag_vpn_for_betfair", lambda: None)
-    import scripts.data.betfair_feed as betfair_feed
-    monkeypatch.setattr(betfair_feed, "fetch_match_odds", lambda *a, **k: 0)
 
     _write(upcoming / "goal_predictions.json", list(ODDS))  # morning artifact, may be old
     calls["upcoming"] = upcoming
@@ -148,6 +146,71 @@ def test_no_serie_a_match_in_play_means_no_contract(t30):
     _age(t30["upcoming"] / "predictions.json", 600)
     rfp.run_pre_kickoff(1000.0)
     assert t30["engine"] == 1 and t30["failures"] == []
+
+
+def test_no_fresh_commit_prices_aborts_before_the_engine(t30):
+    """The slot capture is the only fresh price the lean profile buys before a
+    commit. When it did not land, the odds on disk are the morning call at
+    best, with no O/U 1.5 line for this slot: a bet journaled on them records
+    a price nobody could take."""
+    t30["odds_problem"] = "HARD STOP: 9 credits remaining"
+    rfp.run_pre_kickoff(1000.0)
+    assert t30["engine"] == 0 and t30["tickets"] == 0
+    (stage, reason), = t30["failures"]
+    assert stage == "aborted before Step 5"
+    assert reason == "no fresh commit prices (HARD STOP: 9 credits remaining)"
+
+
+def test_a_serie_a_match_merely_approaching_is_held_to_the_same_price_contract(t30):
+    t30["windows"][SA] = "approaching"
+    t30["odds_problem"] = "the Odds API answered 401"
+    rfp.run_pre_kickoff(1000.0)
+    assert t30["engine"] == 0
+    (_, reason), = t30["failures"]
+    assert reason.startswith("no fresh commit prices (the Odds API answered 401)")
+
+
+def test_missing_commit_prices_with_no_serie_a_match_near_is_not_a_failure(t30):
+    # Nothing Step 5 could commit for Serie A: the price problem flips no decision.
+    t30["windows"][SA] = "distant"
+    t30["odds_problem"] = "the bulk odds request returned nothing"
+    rfp.run_pre_kickoff(1000.0)
+    assert t30["engine"] == 1 and t30["failures"] == []
+
+
+def test_a_commit_price_fetch_that_raises_is_a_failure_card_not_a_quiet_exit(t30, monkeypatch):
+    """Step 1 swallowed its exception, left no odds, and the run ended on
+    "nothing to update": a T-30 that could not price its kickoff, in silence."""
+    import scripts.data.odds_fetcher as odds_fetcher
+
+    def boom():
+        raise RuntimeError("lean state unreadable")
+    monkeypatch.setattr(odds_fetcher, "fetch_commit_odds", boom)
+    rfp.run_pre_kickoff(1000.0)
+    assert t30["engine"] == 0 and t30["tickets"] == 0
+    (stage, reason), = t30["failures"]
+    assert stage == "aborted at Step 1"
+    assert reason == "no commit prices (the commit-price fetch raised RuntimeError: lean state unreadable)"
+
+
+def test_a_failed_capture_with_nothing_on_disk_is_a_failure_card_too(t30, monkeypatch):
+    # No odds to classify AND a reason there are none: fired for a kickoff it could not price.
+    import scripts.data.odds_fetcher as odds_fetcher
+    monkeypatch.setattr(odds_fetcher, "fetch_commit_odds", lambda: ({}, "HARD STOP: 9 credits remaining"))
+    rfp.run_pre_kickoff(1000.0)
+    assert t30["engine"] == 0
+    (stage, reason), = t30["failures"]
+    assert stage == "aborted at Step 1" and reason == "no commit prices (HARD STOP: 9 credits remaining)"
+
+
+def test_no_kickoff_inside_the_commit_window_is_a_quiet_exit(t30, monkeypatch):
+    """fetch_commit_odds answers ({}, None) when the T-30 was fired with no
+    kickoff of the league inside its window (another league's match, a run by
+    hand): nothing was bought, nothing is committed, nothing went wrong."""
+    import scripts.data.odds_fetcher as odds_fetcher
+    monkeypatch.setattr(odds_fetcher, "fetch_commit_odds", lambda: ({}, None))
+    rfp.run_pre_kickoff(1000.0)
+    assert t30["engine"] == 0 and t30["tickets"] == 0 and t30["failures"] == []
 
 
 def test_engine_failure_sends_the_failure_card_not_the_no_action_ticket(t30, monkeypatch):

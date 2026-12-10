@@ -249,12 +249,16 @@ def test_the_scheduler_stays_bounded_when_the_file_holds_a_whole_season(tmp_path
 def test_the_weather_fetcher_only_forecasts_inside_the_horizon(tmp_path, monkeypatch):
     """The measured bug: wiring weather to the shared reader asked for 740
     forecasts running into May 2027. Count the real calls, don't grep the source."""
+    import config.settings
     from scripts.prediction import weather_integration
     from scripts.utils import match_timing
 
     now = datetime.now(timezone.utc)
     files = _season_file(tmp_path, now, [1, 5, 30, 200])
     monkeypatch.setattr(match_timing, "_sofascore_fixture_files", lambda: files)
+    # the fetcher resolves DATA_DIR at call time and ends by writing
+    # <DATA_DIR>/upcoming/weather.json: here, not in the live upcoming/ folder
+    monkeypatch.setattr(config.settings, "DATA_DIR", tmp_path / "data")
 
     asked = []
     monkeypatch.setattr(
@@ -264,6 +268,7 @@ def test_the_weather_fetcher_only_forecasts_inside_the_horizon(tmp_path, monkeyp
     )
     weather_integration.fetch_all_match_weather()
     assert len(asked) == 2, f"forecast requests not bounded: {len(asked)}"
+    assert (tmp_path / "data" / "upcoming" / "weather.json").exists()
 
 
 def test_the_scheduler_dedups_rows_that_carry_no_team_names(tmp_path, monkeypatch):
@@ -322,7 +327,7 @@ def _matches_parquet(tmp_path, dates):
 def _model_dir(tmp_path, mtime):
     md = tmp_path / "models" / "universal"
     md.mkdir(parents=True, exist_ok=True)
-    f = md / "catboost_latest.cbm"
+    f = md / "catboost_no_odds.cbm"
     f.write_bytes(b"x")
     import os
 
@@ -336,7 +341,7 @@ def _freshness(tmp_path, monkeypatch, match_dates, model_mtime):
     _matches_parquet(tmp_path, match_dates)
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
     monkeypatch.setattr(hc, "MODELS_DIR", _model_dir(tmp_path, model_mtime))
-    return hc.check_model_freshness()["catboost_latest"]
+    return hc.check_model_freshness()["catboost_no_odds"]
 
 
 def test_an_old_model_with_no_new_results_is_not_stale(tmp_path, monkeypatch):
@@ -381,7 +386,7 @@ def test_an_unmeasurable_model_fails_loud_not_quiet(tmp_path, monkeypatch):
     trained = datetime(2026, 6, 1, tzinfo=timezone.utc)
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)          # no parsed/matches.parquet
     monkeypatch.setattr(hc, "MODELS_DIR", _model_dir(tmp_path, trained.timestamp()))
-    got = hc.check_model_freshness()["catboost_latest"]
+    got = hc.check_model_freshness()["catboost_no_odds"]
     assert got["status"] == "STALE"
     assert "unseen_matches" not in got
 
@@ -403,7 +408,7 @@ def test_a_corrupt_matches_parquet_does_not_crash_the_monitor(tmp_path, monkeypa
     monkeypatch.setattr(hc, "DATA_DIR", tmp_path)
     monkeypatch.setattr(hc, "MODELS_DIR", _model_dir(tmp_path, trained.timestamp()))
 
-    got = hc.check_model_freshness()["catboost_latest"]
+    got = hc.check_model_freshness()["catboost_no_odds"]
     assert got["status"] == "STALE"
     assert "unseen_matches" not in got
 
@@ -433,7 +438,7 @@ def test_the_training_instant_is_read_as_utc_not_local_time(tmp_path, monkeypatc
         monkeypatch.setattr(
             hc, "MODELS_DIR", _model_dir(tmp_path, trained.timestamp())
         )
-        got = hc.check_model_freshness()["catboost_latest"]
+        got = hc.check_model_freshness()["catboost_no_odds"]
     finally:
         if old_tz is None:
             os.environ.pop("TZ", None)
@@ -444,91 +449,6 @@ def test_the_training_instant_is_read_as_utc_not_local_time(tmp_path, monkeypatc
     assert got["unseen_matches"] == 0, (
         "the training day was read in local time and slid into the previous day"
     )
-
-
-# --- team validation must cover both leagues AND survive promotion ----------
-#
-# validate_team_name checked a hand-typed 20-name Serie A set: frozen on the
-# previous season and EPL-blind. It rejected 13 of the 20 live fixtures — the
-# season-rollover trap and the league-parity trap in one function.
-
-def test_promoted_clubs_validate():
-    """Venezia / Frosinone / Monza came up for 2026-27."""
-    from scripts.utils.error_handling import validate_team_name
-
-    for team in ("Venezia", "Frosinone", "Monza"):
-        assert validate_team_name(team), f"{team} rejected — list frozen on last season"
-
-
-def test_premier_league_clubs_validate():
-    """The league-parity rule: every team-keyed lookup must know both leagues."""
-    from scripts.utils.error_handling import validate_team_name
-
-    for team in ("Crystal Palace", "Man City", "Arsenal", "Coventry City", "Liverpool FC"):
-        assert validate_team_name(team), f"{team} rejected — EPL-blind"
-
-
-def test_validation_still_rejects_what_it_should():
-    """Deriving the set from the canonical map must not make it accept anything."""
-    from scripts.utils.error_handling import validate_team_name
-
-    for bad in ("", "Not A Team", "Real Madrid FC XI", None, 42):
-        assert not validate_team_name(bad), f"{bad!r} wrongly accepted"
-
-
-def test_validation_rejects_clubs_from_other_leagues():
-    """The scope is the two ACTIVE leagues, not every club the map can spell.
-
-    ``TEAM_NAME_MAP`` is the union of five leagues (406 entries), so deriving
-    the whitelist from it wholesale let "Real Madrid", "Bayern Munich" and
-    "PSG" validate clean — an out-of-league row could then reach the pipeline
-    through ``safe_load_matches``. These names are all genuinely IN the map, so
-    this fails against that version; a name the map simply cannot spell would
-    not have caught it.
-    """
-    from config.team_names import TEAM_NAME_MAP
-    from scripts.utils.error_handling import validate_team_name
-
-    foreign = ("Real Madrid", "Barcelona", "Bayern Munich", "PSG")
-    for team in foreign:
-        assert team in TEAM_NAME_MAP, f"{team} not in the map — test proves nothing"
-        assert not validate_team_name(team), f"{team} wrongly accepted (wrong league)"
-
-
-def test_validation_rejects_relegated_clubs():
-    """A club the map knows but that is not in either 2026-27 roster.
-
-    ``safe_load_matches`` validates UPCOMING fixtures only, so a club that is
-    not in this season's league cannot legitimately appear in one.
-    """
-    from config.team_names import (
-        PREMIER_LEAGUE_2026_27,
-        SERIE_A_2026_27,
-        TEAM_NAME_MAP,
-    )
-    from scripts.utils.error_handling import validate_team_name
-
-    active = set(SERIE_A_2026_27) | set(PREMIER_LEAGUE_2026_27)
-    gone = [c for c in ("Southampton", "Blackpool", "Charlton") if c in TEAM_NAME_MAP]
-    assert gone, "no known-inactive club available to test with"
-    for team in gone:
-        assert team not in active
-        assert not validate_team_name(team), f"{team} wrongly accepted (not this season)"
-
-
-def test_every_live_fixture_passes_validation():
-    """The end-to-end claim: 13 of 20 real fixtures used to fail here."""
-    from scripts.utils.error_handling import validate_match_data
-    from scripts.utils.match_timing import _load_sofascore_fixtures
-
-    fixtures = _load_sofascore_fixtures(datetime.now(timezone.utc))
-    if not fixtures:
-        import pytest
-
-        pytest.skip("no upcoming fixtures on disk")
-    bad = [(m["home_team"], m["away_team"], errs)
-           for m in fixtures for ok, errs in [validate_match_data(m)] if not ok]
-    assert not bad, f"live fixtures failed validation: {bad}"
 
 
 def test_epl_fixture_never_enters_the_serie_a_loader(monkeypatch):

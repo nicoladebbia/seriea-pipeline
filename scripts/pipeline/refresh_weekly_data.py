@@ -1,392 +1,310 @@
-"""Weekly data refresh orchestrator — runs every Monday at 04:00.
+"""Weekly data refresh (launchd ``weekly-data-refresh``, Monday 05:00).
 
-Refreshes all external data sources that feed the feature pipeline:
-  1. Download any missing FBref match report HTMLs
-  2. Re-parse FBref HTMLs into player_stats, lineups, events, goalkeeper_stats, shots
-  3. Refresh Sofascore scrapes
-  4. Refresh Understat scrapes
-  5. Refresh referee assignments
-  6. Backfill weather for new matches
+A second, independent pass over every table the feature frame is built from,
+plus the one table nothing else writes:
 
-All steps are offline (no Odds API cost). On failure for one source, other
-sources still run (independent try/except per step).
+  1. espn_record     fetch what ESPN published and parse it: the call the daily
+                     ingest makes (``build_espn_record.refresh``)
+  2. football_data   the season's results-and-prices file from
+                     football-data.co.uk, asked for whatever its age
+  3. weather         measured weather for every played match that has none.
+                     This job is its only writer: the daily pipeline fetches
+                     forecasts for fixtures, the archive is ~5 days behind
+  4. id_mapping      every match of the record is in match_id_mapping.parquet
+                     (a check; step 1 wrote the file)
+  5. player_floors   the player markets scored again on the record as it now
+                     stands (``player_predictions.validate`` and
+                     ``validate_halves``): the two files the match page reads a
+                     player row's tier from. Nothing else writes them
+  6. lineup_gate     the line-up predictor scored again, walk-forward
+                     (``lineup_predictor.validate``): the gate file that decides
+                     whether a start probability is written. Nothing else
+                     writes it
+  7. who_makes_more  "who makes more corners / fouls / shots on target" scored
+                     again, walk-forward (``comparative_markets.validate``): the
+                     gate file the projections page reads before it shows one
+                     of those rows. Nothing else writes it
+  8. goal_timing     the goal-timing simulator's files taken again
+                     (``goal_process.retake``): the profile and the red-card
+                     multipliers on every season of the record, the rare-event
+                     table, and the gate on the row a page is served. The
+                     matchweek retrain takes the gate after a release; nothing
+                     else writes the other three
+  9. count_totals    corners and cards over / under scored again, walk-forward
+                     (``count_totals.validate``): the gate file the match page
+                     reads before it shows one of those lines. Nothing else
+                     writes it
+
+No Odds API call. Each step is independent: one failing does not stop the
+others, and the exit code is 1 when any of them failed.
+
+**Every step here can succeed from this machine**, and that is the rule for
+adding one. Until 2026-12-05 this job ran the pre-rebuild schedule: FBref
+downloads and five FBref parsers, a Sofascore scrape, a shot-level rebuild
+from the Sofascore cache, Understat, the worldfootball referee scrape and a
+Sofascore-to-FBref fill. All five sources refuse this machine, so the job
+could only exit 1; and the day Sofascore answered, its scrape would have
+written Sofascore-shaped rows into tables that are ESPN's since the rebuild
+(``data/external/sofascore/*.parquet`` keep the old paths, every row is
+``source="espn"``). A step that cannot succeed decides nothing about the
+exit code except that it is always 1.
 """
+
 from __future__ import annotations
 
 import logging
-import subprocess
 import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(PROJECT))
 
-from config.settings import get_current_season  # noqa: E402  (needs sys.path above)
-from scripts.utils.match_timing import now_local
+from config.settings import DATA_DIR  # noqa: E402  (needs sys.path above)
+from scripts.utils.match_timing import now_local  # noqa: E402
 
 log = logging.getLogger(__name__)
 
-# Derived, not written down — this is a SCRAPE target, so the calendar season is
-# correct even before matchweek 1. It used to be a hardcoded string with a
-# "update this at the start of each new season" comment, which is exactly the
-# kind of instruction that gets missed: the job keeps running and silently
-# re-scrapes a finished season. If you need the season to ANALYSE rather than
-# fetch, use latest_season_with_results() instead.
-CURRENT_SEASON = get_current_season()
+LOG_PATH = PROJECT / "logs" / "weekly-data-refresh.log"
 
 
-def run(cmd: list[str], step: str, timeout: int = 3600) -> bool:
-    """Run a subprocess; log on success/failure; return True if exit 0."""
-    log.info("=== %s ===", step)
-    log.info("  cmd: %s", " ".join(cmd))
-    try:
-        result = subprocess.run(
-            cmd, cwd=str(PROJECT), capture_output=True, text=True, timeout=timeout,
-        )
-        if result.returncode == 0:
-            # Print last few lines of stdout for context
-            tail = "\n".join(result.stdout.strip().splitlines()[-5:])
-            log.info("  ✓ OK\n%s", tail)
-            return True
-        log.error("  ✗ FAILED (exit %d)\n%s", result.returncode, result.stderr[-2000:])
-        return False
-    except subprocess.TimeoutExpired:
-        log.error("  ✗ TIMEOUT after 3600s")
-        return False
-    except Exception as e:
-        log.error("  ✗ EXCEPTION: %s", e)
-        return False
+@dataclass(frozen=True)
+class StepResult:
+    ok: bool
+    detail: str
 
 
-def step_watch_fbref_shots(py: str) -> bool:
-    """Run the shots parser as a WATCH for good news, not as a required step.
+def step_espn_record() -> StepResult:
+    """The match record: scoreboards, new summaries, every table, the id mapping."""
+    from scripts.data.build_espn_record import refresh
 
-    FBref removed the ``shots_all`` table from its match reports starting with
-    2025-26. Confirmed source-side 2026-07-16 (absent from all 380 cached
-    2025-26 reports, present in 2024-25, and a scrolled re-fetch came back
-    larger and still lacked it), and re-measured 2026-08-25 against all 8
-    cached 2026-27 reports: still absent. The parser itself is healthy —
-    ``--season 2024-2025`` exits 0 on the same code path.
+    out = refresh()
+    record = out.get("record") or {}
+    if out.get("fetch_error"):
+        return StepResult(False, f"ESPN could not be read: {out['fetch_error']}")
+    if not record.get("seasons"):
+        return StepResult(False, "no ESPN archive on disk")
+    unknown = (record.get("matches_parquet") or {}).get("unknown_teams")
+    if unknown:
+        return StepResult(False, f"club name(s) not in config/team_names.py: {', '.join(unknown)}")
+    return StepResult(True, f"{record.get('finished', 0)} matches on record, {out.get('new_matches', 0)} new")
 
-    It used to sit in the Step 3 loop, so this job exited 1 EVERY week on a
-    dead upstream it can do nothing about. A permanently red signal is worse
-    than no signal: it trains you to ignore the one week a real step breaks,
-    because the failure looks identical. The exit code now reflects only the
-    steps that can actually succeed.
 
-    Nothing downstream is lost by not parsing it. ``parsed/shots.parquet`` has
-    no live reader (DATA_CATALOG.md, "data/parsed/shots.parquet") — every shot
-    feature reads ``all_shots_with_xg.parquet``, which Step 4b rebuilds from
-    the Sofascore cache. What 2025-26+ genuinely loses is FBref's
-    shot-creating-action chain and ``psxg_shot``, neither of which any current
-    feature consumes.
+def step_football_data() -> StepResult:
+    """The season in play's football-data.co.uk file, asked for now."""
+    from scraper.odds import refresh_season_file
 
-    Returns True when the table is BACK, which is why this runs at all: it is
-    cheap (reads already-cached HTML, no network) and it is the only thing
-    that would ever tell us the upstream recovered. Logged loudly on purpose —
-    a True here means go re-wire the shot-creation features.
-    """
-    ok = run(
-        [py, "-m", "scripts.data.parse_all_shots", "--season", CURRENT_SEASON, "--append"],
-        "Parse shots (watch — FBref dropped shots_all in 2025-26)",
+    report = refresh_season_file(max_age_hours=0)
+    if report["status"] not in ("updated", "unchanged"):
+        return StepResult(False, f"{report['status']}: {report.get('error') or 'no file'}")
+    return StepResult(True, f"{report['status']}, {report['rows_after']} matches with prices")
+
+
+def step_weather() -> StepResult:
+    """Measured weather for played matches that have none yet."""
+    import pandas as pd
+
+    from scraper import weather as wx
+
+    matches = pd.read_parquet(DATA_DIR / "parsed" / "matches.parquet")
+    played = matches[matches["home_score"].notna()]
+    wx.fetch_weather_for_matches(played)
+    stats = dict(wx.LAST_RUN_STATS)
+    detail = (
+        f"{stats.get('written', 0)} written, {stats.get('deferred_archive_lag', 0)} waiting on the archive "
+        f"(~{wx.ARCHIVE_LAG_DAYS} days behind)"
     )
-    if ok:
-        log.warning(
-            "  !! FBref shots_all appears to be BACK for %s — parsed/shots.parquet "
-            "wrote rows. This has been dead since 2025-26; re-check whether the "
-            "shot-creating-action features are worth re-wiring.", CURRENT_SEASON,
-        )
-    else:
-        log.info(
-            "  (expected) no shots_all table in %s reports — FBref removed it in "
-            "2025-26. Not counted as a failure; shot features read "
-            "all_shots_with_xg.parquet, rebuilt in Step 4b.", CURRENT_SEASON,
-        )
-    return ok
+    failed = stats.get("fetch_failed", 0)
+    no_city = stats.get("unresolved_city", 0)
+    if failed or no_city:
+        problems = [f"{failed} request(s) failed"] if failed else []
+        problems += [f"{no_city} match(es) at a ground with no coordinates"] if no_city else []
+        return StepResult(False, f"{'; '.join(problems)} ({detail})")
+    return StepResult(True, detail)
 
 
-def step_refresh_fbref_fixtures() -> bool:
-    """Refresh fbref fixtures.html so scrape_fbref_missing sees the latest match list."""
-    log.info("=== FBref fixtures.html refresh ===")
-    try:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("refresh_fixtures", PROJECT / "scripts" / "pipeline" / "_refresh_fbref_fixtures.py")
-        # If that file doesn't exist, skip (we store it under scripts/pipeline/)
-        if spec is None or not (PROJECT / "scripts" / "pipeline" / "_refresh_fbref_fixtures.py").exists():
-            log.info("  skipped (no refresher script)")
-            return True
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        mod.main(CURRENT_SEASON)
-        log.info("  ✓ OK")
-        return True
-    except Exception as e:
-        msg = str(e)
-        if "Page too small" in msg:
-            # The fetcher already runs headless=False (the Jul-16 fix), so
-            # this firing means Turnstile turned away the VISIBLE fetch too —
-            # under launchd the mechanism is unverified (no interactive
-            # display context?). Non-fatal because gap detection is covered
-            # by the sofascore_fallback step, but keep it at WARNING and do
-            # not call it the known headless-only block: it isn't.
-            log.warning("  FBref fixtures fetch blocked by Turnstile despite "
-                        "headless=False: %s — sofascore_fallback covers gap "
-                        "detection; a manual interactive-session run may "
-                        "still work.", msg)
-            return True
-        log.error("  ✗ %s", e)
-        return False
+def step_id_mapping() -> StepResult:
+    """Every match of the record reaches the features (see health_check._mapping_coverage)."""
+    from scripts.pipeline.health_check import _mapping_coverage
+
+    found = _mapping_coverage(
+        DATA_DIR / "parsed" / "match_id_mapping.parquet", DATA_DIR / "external" / "espn" / "matches.parquet"
+    )
+    if found["status"] != "OK":
+        return StepResult(False, "; ".join(found.get("issues") or []) or found.get("error") or found["status"])
+    return StepResult(True, f"{found.get('with_event_id', 0)} matches joined to the record")
+
+
+def step_player_floors() -> StepResult:
+    """Walk-forward score of every player market, per role, and of the per-half split."""
+    from scripts.betting import player_predictions as floors
+
+    feat = floors.build_player_features(floors.load_player_data())
+    full = floors.validate(pms=feat)
+    halves = floors.validate_halves(pms=feat)
+    if not full["markets"].get(floors.STARTER):
+        return StepResult(False, "no season of the record had enough rated starters to score a market")
+    passed = {role: sorted(k for k, g in by.items() if g["passed"]) for role, by in full["gate"].items()}
+    halves_passed = sorted(k for k, g in halves["gate"].items() if g["passed"])
+    return StepResult(
+        True,
+        f"seasons {full['test_seasons'][0]} to {full['test_seasons'][-1]}: "
+        f"{len(passed[floors.STARTER])}/{len(full['gate'][floors.STARTER])} markets pass for a starter, "
+        f"{len(passed.get(floors.SUB, []))}/{len(full['gate'].get(floors.SUB, {}))} for a substitute, "
+        f"{len(halves_passed)}/{len(halves['gate'])} per half",
+    )
+
+
+def step_lineup_gate() -> StepResult:
+    """Walk-forward score of the line-up predictor at both horizons. The gate
+    it writes decides whether a start probability goes into the line-up file;
+    a gate that fails is a measurement, not a failed step."""
+    from scripts.prediction import lineup_predictor
+
+    result = lineup_predictor.validate()
+    said = []
+    for horizon, gate in result["gate"].items():
+        block = result["horizons"].get(horizon, {})
+        if not block.get("n"):
+            continue
+        said.append(
+            f"horizon {horizon}: {block['eleven_right']} of 11 right against {block['last_eleven_right']} for the "
+            f"last eleven, skill {gate['skill']}, z {gate['z']}, {'passed' if gate['passed'] else 'NOT passed'}"
+        )
+    if not said:
+        return StepResult(False, "no season of the record could be scored")
+    press = result.get("press") or {}
+    if press.get("club_matches"):
+        # the model that reads the press is served only at the distances from the kickoff that ship by themselves
+        by_lead = press.get("by_lead")
+        leads = [name for name, band in (by_lead if isinstance(by_lead, dict) else {}).items() if band.get("ships")]
+        used = f"in use at {', '.join(leads)} before a kickoff" if leads else "in use at no distance from the kickoff"
+        said.append(
+            f"with the press: {press['eleven_right']} of 11 right against {press['record_model_eleven_right']} for "
+            f"the record's model on {press['club_matches']} club-matches, z {press.get('z_vs_record_model')}, "
+            f"{used if press.get('ships') else 'NOT in use'}"
+        )
+    return StepResult(True, "; ".join(said))
+
+
+def step_who_makes_more() -> StepResult:
+    """Walk-forward score of the who-makes-more rows. A stat that does not pass
+    is a measurement (its row is not shown), not a failed step."""
+    from scripts.prediction import comparative_markets
+
+    result = comparative_markets.validate()
+    scored = {stat: gate for stat, gate in result["gate"].items() if gate.get("n")}
+    if not scored:
+        return StepResult(False, "no match of the record could be scored")
+    return StepResult(
+        True,
+        "; ".join(
+            f"{stat}: skill {gate['skill']}, z {gate['z']} on {gate['n']} matches, "
+            f"{'shown' if gate['passed'] else 'NOT shown'}"
+            for stat, gate in scored.items()
+        ),
+    )
+
+
+def step_count_totals() -> StepResult:
+    """Walk-forward score of the corners / cards over-under lines. A line that
+    does not pass is a measurement (not shown), not a failed step."""
+    from scripts.prediction import count_totals
+
+    result = count_totals.validate()
+    scored = {mid: gate for mid, gate in result["gate"].items() if gate.get("n")}
+    if not scored:
+        return StepResult(False, "no match of the record could be scored")
+    shown = [mid for mid, gate in scored.items() if gate["passed"]]
+    return StepResult(True, f"{len(shown)} of {len(scored)} lines shown: {', '.join(shown) or 'none'}")
+
+
+def step_goal_timing() -> StepResult:
+    """The simulator's profile, red-card multipliers, rare-event table and
+    gate. A market that does not pass is a measurement; a gate that could not
+    be taken at all (a model in use with no out-of-fold file) is a failed step:
+    every simulator row is then shown unmeasured."""
+    from scripts.models import goal_process
+
+    out = goal_process.retake()
+    gate = out["gate"]
+    if gate.get("unmeasured"):
+        return StepResult(False, f"the gate could not be taken: {gate['unmeasured']}")
+    passed = sum(1 for verdict in gate["gate"].values() if verdict.get("passed"))
+    return StepResult(
+        True,
+        f"profile on {out['profile_matches']} matches, red cards on {out['red_card_matches']}, "
+        f"{out['rare_events']} rare-event rates; {passed} of {len(gate['gate'])} markets pass "
+        f"on {gate['n_matches']} matches",
+    )
+
+
+#: In order. A new step must be one that can succeed from this machine (module docstring).
+STEPS: tuple[tuple[str, Callable[[], StepResult]], ...] = (
+    ("espn_record", step_espn_record),
+    ("football_data", step_football_data),
+    ("weather", step_weather),
+    ("id_mapping", step_id_mapping),
+    ("player_floors", step_player_floors),
+    ("lineup_gate", step_lineup_gate),
+    ("who_makes_more", step_who_makes_more),
+    ("goal_timing", step_goal_timing),
+    ("count_totals", step_count_totals),
+)
+
+
+def run_steps() -> dict[str, StepResult]:
+    """Run every step; a step that raises has failed and the next one still runs."""
+    results: dict[str, StepResult] = {}
+    for name, step in STEPS:
+        log.info("=== %s ===", name)
+        try:
+            results[name] = step()
+        except Exception as exc:  # noqa: BLE001 - one source failing must not stop the others
+            results[name] = StepResult(False, f"{type(exc).__name__}: {exc}")
+        log.log(
+            logging.INFO if results[name].ok else logging.ERROR,
+            "  %s %s",
+            "OK" if results[name].ok else "FAILED",
+            results[name].detail,
+        )
+    return results
 
 
 def main() -> int:
-    import time as _t
-    _t0 = _t.time()
-    log_path = PROJECT / "logs" / "weekly-data-refresh.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=[logging.FileHandler(log_path, mode="a"), logging.StreamHandler()],
+        handlers=[logging.FileHandler(LOG_PATH, mode="a"), logging.StreamHandler()],
     )
-
-    log.info("")
-    log.info("=" * 70)
     log.info("WEEKLY DATA REFRESH — %s", now_local().strftime("%Y-%m-%d %H:%M:%S"))
-    log.info("=" * 70)
 
-    results = {}
-    # Observations that must NOT gate the exit code — see step_watch_fbref_shots.
-    watches: dict[str, bool] = {}
-    py = sys.executable
+    results = run_steps()
+    failed = [name for name, result in results.items() if not result.ok]
+    n_ok = len(results) - len(failed)
+    log.info("%d/%d steps OK", n_ok, len(results))
 
-    # --- Step 1: Refresh FBref fixtures.html (so we discover new matches) ---
-    results["fbref_fixtures"] = step_refresh_fbref_fixtures()
-
-    # --- Step 2: Download any new FBref match HTMLs (headless) — a WATCH ---
-    # 300s, not the default 3600: FBref is Cloudflare-blocked weekly and this
-    # step otherwise hangs the full hour for nothing. Fail fast, move on.
-    # Since 2026-08-26 the fetcher exits 1 when it recovers nothing while
-    # reports are missing, so a wall shows up HERE, once, with the visible-
-    # browser recovery command in its stderr — not as five "No match HTMLs"
-    # parse failures downstream. Sofascore covers results/scores only; the
-    # four FBref parquets below have no other source.
-    # 2026-09-07: FBref has been headless-blocked on every run since April
-    # (AUGUST_RUNBOOK: "every logged weekly run shows ✗ fbref_htmls"), so this
-    # step made the job exit 1 EVERY Monday — the same permanently-red signal
-    # step_watch_fbref_shots was taken out of the exit code for, and the one
-    # `health_check.check_launchd_plists` now reports as "last exit 1". It is
-    # a watch: run, logged, in the Monday card, never in the exit code. The
-    # week FBref answers again the watch reads "!!" and the parquets refill.
-    watches["fbref_htmls_downloaded"] = run(
-        [py, "-m", "scripts.data.scrape_fbref_missing", "--season", CURRENT_SEASON, "--headless"],
-        "FBref match HTML download (watch: headless-blocked since 2026-07)",
-        timeout=300,
-    )
-
-    # --- Step 3: Re-parse FBref into 4 parquets (all append current season) ---
-    # parse_all_shots is deliberately NOT here — see step_watch_fbref_shots().
-    for parser_name, label in [
-        ("parse_all_player_stats", "player_stats"),
-        ("parse_all_lineups", "lineups"),
-        ("parse_all_events", "events"),
-        ("parse_all_goalkeeper_stats", "goalkeeper_stats"),
-    ]:
-        results[f"parse_{label}"] = run(
-            [py, "-m", f"scripts.data.{parser_name}", "--season", CURRENT_SEASON, "--append"],
-            f"Parse {label}",
-        )
-
-    # --- Step 3b: shots — a WATCH, not a required step ---
-    watches["shots_all_restored"] = step_watch_fbref_shots(py)
-
-    # --- Step 4: Sofascore refresh (per active league) ---
-    from config.leagues import ACTIVE_LEAGUES
-    sofascore_results = {}
-    for _league in ACTIVE_LEAGUES:
-        sofascore_results[_league] = run(
-            [py, "-m", "scripts.data.scrape_sofascore", "--league", _league, "--season", CURRENT_SEASON],
-            f"Sofascore refresh ({_league})",
-        )
-    results["sofascore"] = all(sofascore_results.values())
-
-    # --- Step 4b: Shot-level xG (re-derive all_shots_with_xg from the Sofascore cache) ---
-    # Step 4 fetches every match's full shotmap but only persists the per-team AGGREGATE
-    # (shotmap_stats.parquet). This rebuilds the shot-LEVEL file that features/shot_level_xg
-    # and features/situational_xg read. Its original one-shot writer stopped in Feb 2026,
-    # freezing 2025-26 coverage at 206/380 and sending 64 shot features to ~46% NaN — this
-    # step keeps it current. Zero network: it reads the json Step 4 just cached.
-    # Both leagues since 2026-09-06: every shot-level reader goes through
-    # features._utils.load_shot_level_xg, which concatenates all_shots_with_xg.parquet
-    # (Serie A) with all_shots_with_xg_premier_league.parquet (Sofascore ids are
-    # disjoint across the leagues). Before that the EPL file was never built and the
-    # EPL feature frame had no shot-level columns at all.
-    shot_results = {}
-    for _league in ACTIVE_LEAGUES:
-        shot_results[_league] = run(
-            [py, "-m", "scripts.data.write_shot_level_xg", "--league", _league, "--season", CURRENT_SEASON],
-            f"Shot-level xG rebuild ({_league})",
-        )
-    results["shot_level_xg"] = all(shot_results.values())
-
-    # --- Step 5: Understat refresh (best-effort — scraper may fail on schema changes) ---
-    try:
-        import pandas as pd
-
-        from scraper.understat_scraper import scrape_understat_xg
-        df = scrape_understat_xg()
-        if df is not None and len(df) > 0:
-            for col in df.columns:
-                try:
-                    df[[col]].to_parquet("/dev/null")
-                except Exception:
-                    df = df.drop(columns=[col])
-            df.to_parquet(PROJECT / "data" / "external" / "understat" / "matches_xg.parquet", index=False)
-            log.info("  ✓ Understat: %d rows", len(df))
-            results["understat"] = True
-        else:
-            log.warning("  Understat: no data returned")
-            results["understat"] = False
-    except Exception as e:
-        log.error("  ✗ Understat: %s", e)
-        results["understat"] = False
-
-    # --- Step 6: Referee refresh (per active league; SA has scraper, EPL falls back) ---
-    try:
-        import pandas as pd
-
-        from scraper.referee import _get_season_id, scrape_all_referee_assignments
-        ref_dfs = []
-        unpublished = []
-        for _league in ACTIVE_LEAGUES:
-            cache = PROJECT / "data" / "external" / "referee" / f"referee_assignments_{_league}.parquet"
-            # Force-refresh, but RESTORABLY: the old unconditional unlink()
-            # destroyed the cache before knowing the scrape would succeed —
-            # a failed season (worldfootball publishes late) lost the data.
-            backup = cache.with_suffix(".parquet.bak")
-            if cache.exists():
-                cache.rename(backup)
-            try:
-                new_df = scrape_all_referee_assignments(seasons=[CURRENT_SEASON], league=_league)
-                if len(new_df) > 0:
-                    ref_dfs.append(new_df)
-                    log.info("  ✓ Referees (%s): %d rows", _league, len(new_df))
-                    backup.unlink(missing_ok=True)
-                else:
-                    if backup.exists():
-                        backup.rename(cache)
-                    if _get_season_id(_league, CURRENT_SEASON) is None:
-                        # Verified 2026-09-01: the 2026-27 all_matches page
-                        # 404s and the competition hub has 0 mentions of the
-                        # season — the SOURCE hasn't published it yet. An
-                        # expected early-season condition, self-healing on
-                        # the first run after WF publishes.
-                        unpublished.append(_league)
-                        log.info("  (expected) Referees (%s): worldfootball "
-                                 "has not published %s yet — keeping "
-                                 "existing data", _league, CURRENT_SEASON)
-                    else:
-                        log.warning("  ✗ Referees (%s): scrape returned 0 rows", _league)
-            except Exception as e:
-                if backup.exists():
-                    backup.rename(cache)
-                log.warning("  ✗ Referees (%s): %s", _league, e)
-        if ref_dfs:
-            combined_path = PROJECT / "data" / "external" / "referee" / "referee_assignments.parquet"
-            new_combined = pd.concat(ref_dfs, ignore_index=True)
-            if combined_path.exists():
-                old = pd.read_parquet(combined_path)
-                other = old[old["season"] != CURRENT_SEASON] if "season" in old.columns else old
-                combined = pd.concat([other, new_combined], ignore_index=True)
-            else:
-                combined = new_combined
-            combined.to_parquet(combined_path, index=False)
-            log.info("  ✓ Referees: %d rows total", len(combined))
-            results["referees"] = True
-        elif unpublished and len(unpublished) == len(ACTIVE_LEAGUES):
-            # Source hasn't published the season anywhere — not our failure.
-            results["referees"] = True
-        else:
-            results["referees"] = False
-    except Exception as e:
-        log.error("  ✗ Referees: %s", e)
-        results["referees"] = False
-
-    # --- Step 7: Weather backfill ---
-    try:
-        import pandas as pd
-
-        from scraper.weather import fetch_weather_for_matches
-        m = pd.read_parquet(PROJECT / "data" / "parsed" / "matches.parquet")
-        m = m[m["league"].isin(ACTIVE_LEAGUES) & (m["season"] == CURRENT_SEASON)]
-        w_path = PROJECT / "data" / "external" / "weather.parquet"
-        w = pd.read_parquet(w_path) if w_path.exists() else pd.DataFrame()
-        existing_ids = set(w["match_id"]) if len(w) else set()
-        to_fetch = m[~m["match_id"].isin(existing_ids)]
-        if len(to_fetch) > 0:
-            log.info("  Weather: fetching %d new matches", len(to_fetch))
-            new_w = fetch_weather_for_matches(to_fetch)
-            if new_w is not None and len(new_w) > 0:
-                combined = pd.concat([w, new_w], ignore_index=True).drop_duplicates(subset=["match_id"], keep="last")
-                combined.to_parquet(w_path, index=False)
-                log.info("  ✓ Weather: %d → %d rows", len(w), len(combined))
-                results["weather"] = True
-            else:
-                results["weather"] = False
-        else:
-            log.info("  Weather: already up to date")
-            results["weather"] = True
-    except Exception as e:
-        log.error("  ✗ Weather: %s", e)
-        results["weather"] = False
-
-    # --- Step 8: Rebuild match_id_mapping (derived, depends on Sofascore/Understat refresh) ---
-    results["match_id_mapping"] = run(
-        [py, "-m", "scripts.data.build_match_id_mapping"],
-        "match_id_mapping rebuild",
-    )
-
-    # --- Step 9: Sofascore → FBref fallback (fills gaps when FBref is Cloudflare-blocked) ---
-    # Runs AFTER mapping rebuild so sofa_id → canonical lookup is fresh.
-    results["sofascore_fallback"] = run(
-        [py, "-m", "scripts.data.fallback_sofascore_to_fbref", "--season", CURRENT_SEASON],
-        "Sofascore → FBref fallback fill",
-    )
-
-    # --- Summary ---
-    log.info("")
-    log.info("=" * 70)
-    log.info("SUMMARY")
-    log.info("=" * 70)
-    for step, ok in results.items():
-        log.info("  %s %s", "✓" if ok else "✗", step)
-    n_ok = sum(results.values())
-    n_total = len(results)
-    log.info("  %d/%d steps OK", n_ok, n_total)
-    # Printed, never counted: a watch firing false is the expected state.
-    for name, fired in watches.items():
-        log.info("  %s watch: %s", "!!" if fired else "--", name)
-
-    # --- Scheduler notification ---
     try:
         from scripts.pipeline.notify import notify_scheduler_run
-        failed_steps = [k for k, v in results.items() if not v]
-        details = {"Steps OK": f"{n_ok}/{n_total}"}
-        if failed_steps:
-            details["Failed"] = ", ".join(failed_steps)
-        if not watches.get("fbref_htmls_downloaded", True):
-            details["FBref"] = "headless-blocked (watch, not gating)"
-        status = "success" if n_ok == n_total else ("warn" if n_ok > 0 else "fail")
+
+        details = {"Steps OK": f"{n_ok}/{len(results)}"}
+        for name in failed:
+            details[name] = results[name].detail
         notify_scheduler_run(
             name="weekly-data-refresh",
-            status=status,
-            duration_sec=_t.time() - _t0,
+            status="success" if not failed else ("warn" if n_ok else "fail"),
+            duration_sec=time.time() - started,
             details=details,
-            error=None if n_ok == n_total else f"{n_total - n_ok} step(s) failed",
+            error=None if not failed else f"{len(failed)} step(s) failed: {', '.join(failed)}",
         )
-    except Exception as e:
-        log.debug("Notify failed: %s", e)
+    except Exception as exc:  # noqa: BLE001 - the card is not the job
+        log.debug("Notify failed: %s", exc)
 
-    return 0 if n_ok == n_total else 1
+    return 0 if not failed else 1
 
 
 if __name__ == "__main__":

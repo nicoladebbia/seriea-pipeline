@@ -243,50 +243,66 @@ def _add_scoring_efficiency(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _slope(window: np.ndarray) -> float:
+    """Least-squares slope of the window against 0..n-1."""
+    return float(np.polyfit(np.arange(len(window)), window, 1)[0])
+
+
+def _before_each_row(after: pd.Series, played: pd.Series) -> np.ndarray:
+    """One club's rows in date order: the value standing after the last match
+    PLAYED before each row (NaN before its first). ``after`` holds one value per
+    played row, ``played`` one flag per row."""
+    done = played.to_numpy(dtype=bool)
+    before = np.concatenate([[0], np.cumsum(done)[:-1]])   # matches played before each row
+    values = after.to_numpy(dtype=float)
+    if not len(values):
+        return np.full(len(done), np.nan)
+    return np.where(before > 0, values[np.clip(before - 1, 0, None)], np.nan)
+
+
 def _add_momentum_sequences(df: pd.DataFrame) -> pd.DataFrame:
     """Momentum sequence features: gradient, EWMA, and form acceleration.
 
     Captures DIRECTION of form changes, not just current level:
-      momentum_gradient  — linear slope of form_points over last 5 matches
+      momentum_gradient  — linear slope of points over the last 5 matches played
                            (positive = improving, negative = declining)
       ewma_form          — exponentially weighted form (alpha=0.3, recent = 3x older)
-      last3_vs_prev3     — form_points_3 minus the 3 before that (acceleration)
+      last3_vs_prev3     — points in the last 3 minus the 3 before that (acceleration)
 
-    All shifted by 1 to prevent leakage.
+    Every row reads the matches PLAYED before it. An unplayed fixture row is not
+    a result: left in the window it made the gradient of the club's next row
+    blank and its last-three sum one match short (read as a defeat).
     """
     if "points" not in df.columns:
         # Need match points (3=win, 1=draw, 0=loss) for form computations
         if "result" in df.columns:
-            df["_pts"] = df["result"].map({"W": 3, "D": 1, "L": 0}).fillna(0)
+            df["_pts"] = df["result"].map({"W": 3, "D": 1, "L": 0})
         elif "goals_scored" in df.columns and "goals_conceded" in df.columns:
             gs, gc = df["goals_scored"], df["goals_conceded"]
-            df["_pts"] = np.where(gs > gc, 3, np.where(gs == gc, 1, 0))
+            df["_pts"] = pd.Series(np.where(gs > gc, 3.0, np.where(gs == gc, 1.0, 0.0)), index=df.index).where(
+                gs.notna() & gc.notna()
+            )
         else:
             return df
     else:
         df["_pts"] = df["points"]
 
-    for team, grp in df.groupby("team"):
+    for _team, grp in df.groupby("team"):
         idx = grp.index
-        pts = grp["_pts"].shift(1)  # Previous match only
+        played = grp["_pts"].notna()
+        pts = grp.loc[played, "_pts"].astype(float)
 
-        # 1. Momentum gradient: slope of form over last 5 matches
-        # Use simple linear regression slope: cov(x,y)/var(x) where x=0..4
-        rolling_vals = pts.rolling(5, min_periods=3)
-        slopes = rolling_vals.apply(
-            lambda w: np.polyfit(range(len(w)), w, 1)[0] if len(w) >= 3 else np.nan,
-            raw=False,
-        )
-        df.loc[idx, "momentum_gradient"] = slopes
+        # 1. Momentum gradient: slope of the last five results (all five needed)
+        gradient = pts.rolling(5, min_periods=5).apply(_slope, raw=True)
+        df.loc[idx, "momentum_gradient"] = _before_each_row(gradient, played)
 
-        # 2. EWMA form: exponentially weighted moving average (alpha=0.3)
-        # Recent matches matter ~3x more than 5 matches ago
-        df.loc[idx, "ewma_form"] = pts.ewm(alpha=0.3, min_periods=3).mean()
+        # 2. EWMA form: recent matches matter ~3x more than 5 matches ago
+        df.loc[idx, "ewma_form"] = _before_each_row(pts.ewm(alpha=0.3, min_periods=3).mean(), played)
 
         # 3. Last 3 vs previous 3: form acceleration
         last3 = pts.rolling(3, min_periods=2).sum()
         prev3 = pts.shift(3).rolling(3, min_periods=2).sum()
-        df.loc[idx, "last3_vs_prev3"] = last3 - prev3
+        df.loc[idx, "last3_vs_prev3"] = _before_each_row(last3 - prev3, played)
 
     df.drop(columns=["_pts"], inplace=True, errors="ignore")
     return df

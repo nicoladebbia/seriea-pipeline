@@ -16,12 +16,12 @@ the helper is broken for its actual job.
 from __future__ import annotations
 
 import datetime as _dt
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
-from config.leagues import PROMOTED_TEAMS
-from config.settings import get_current_season, latest_season_with_results
+from config.settings import get_current_season, latest_season_with_results, transfer_season
 
 
 # --------------------------------------------------------------------------
@@ -46,6 +46,37 @@ def test_current_season_rolls_on_august_first(monkeypatch, today, expected):
 
     monkeypatch.setattr("config.settings.date", _FrozenDate)
     assert get_current_season() == expected
+
+
+# --------------------------------------------------------------------------
+# transfer_season — the season the market works on
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "today,expected",
+    [
+        (_dt.date(2027, 1, 20), "2026-2027"),   # winter window: the season being played
+        (_dt.date(2027, 5, 31), "2026-2027"),   # the day before the summer window
+        (_dt.date(2027, 6, 1), "2027-2028"),    # it opens: the season about to start
+        (_dt.date(2027, 7, 31), "2027-2028"),   # get_current_season() still says 2026-2027
+        (_dt.date(2027, 8, 1), "2027-2028"),
+        (_dt.date(2027, 12, 31), "2027-2028"),
+    ],
+)
+def test_the_transfer_season_turns_when_the_summer_window_opens(today, expected):
+    """Every `season` default on the transfer path was the literal "2026-2027":
+    right for one year, then last season's squads for ever."""
+    assert transfer_season(today) == expected
+
+
+def test_the_transfer_season_is_the_current_one_once_it_has_started(monkeypatch):
+    for day in (_dt.date(2026, 8, 1), _dt.date(2026, 12, 6), _dt.date(2027, 5, 31)):
+        class _FrozenDate(_dt.date):
+            @classmethod
+            def today(cls, _day=day):
+                return _day
+
+        monkeypatch.setattr("config.settings.date", _FrozenDate)
+        assert transfer_season() == get_current_season() == "2026-2027"
 
 
 # --------------------------------------------------------------------------
@@ -118,28 +149,12 @@ def test_season_ordering_is_lexicographic_safe():
 
 
 # --------------------------------------------------------------------------
-# The promoted-club data that has to be refreshed alongside the season
-# --------------------------------------------------------------------------
-@pytest.mark.parametrize("league", ["serie_a", "premier_league"])
-def test_active_leagues_have_promotions_for_the_current_season(league):
-    """A missing entry here silently treats promoted clubs as ordinary ones."""
-    season = get_current_season()
-    assert season in PROMOTED_TEAMS[league], (
-        f"{league} has no PROMOTED_TEAMS entry for {season} — promoted clubs "
-        f"will be scored as if they had league history"
-    )
-    assert len(PROMOTED_TEAMS[league][season]) == 3, "leagues are 3-up-3-down"
-
-
-def test_promoted_clubs_are_not_also_last_seasons_clubs():
-    """Catches the copy-paste failure of duplicating last season's promotions."""
-    for league in ("serie_a", "premier_league"):
-        seasons = sorted(PROMOTED_TEAMS[league])
-        assert PROMOTED_TEAMS[league][seasons[-1]] != PROMOTED_TEAMS[league][seasons[-2]]
-
-
-# --------------------------------------------------------------------------
-# Weather coverage for the clubs that changed division this summer.
+# Who was promoted is not typed any more (features.creative_factors reads it
+# from the frame; tests/test_creative_factors.py). The table that stood in
+# config.leagues had two tests here: one failed on the first suite run after a
+# rollover until somebody typed the new line, which no scheduled job runs.
+#
+# Weather coverage for the clubs of the season being played.
 #
 # AUGUST_RUNBOOK.md lists TEAM_TO_CITY under "promoted teams — BEFORE first
 # pipeline run", with the note "the EPL lesson: missing city = 0 weather rows".
@@ -147,17 +162,31 @@ def test_promoted_clubs_are_not_also_last_seasons_clubs():
 # London (~290 km away, different coast) as a deliberate degrade because the
 # coord table had no Hull entry. A missing city yields a visible NaN; a wrong
 # city yields plausible weather for the wrong place and is invisible.
+#
+# Since 2026-12-06 a club with no city line is asked for at its ground
+# (features.venue, the table health_check.check_stadiums_on_file asks for), so
+# this test is the second guard, not the only one: it failed on the first
+# suite run after a rollover, which no scheduled job runs.
 # --------------------------------------------------------------------------
 
-def test_every_promoted_club_has_real_weather_coordinates():
-    from scraper.weather import TEAM_TO_CITY, VENUE_COORDS
+def test_every_club_of_the_season_has_real_weather_coordinates():
+    """Every club of the record's latest season, the promoted ones included."""
+    from scraper.weather import _extract_city_from_team, _get_coords
 
-    season = get_current_season()
-    for league in ("serie_a", "premier_league"):
-        for club in PROMOTED_TEAMS[league].get(season, set()):
-            city = TEAM_TO_CITY.get(club)
-            assert city, f"{club} promoted for {season} but absent from TEAM_TO_CITY"
-            assert VENUE_COORDS.get(city), f"{club} -> {city} has no coordinates"
+    record = Path(__file__).resolve().parent.parent / "data" / "parsed" / "matches.parquet"
+    if not record.exists():
+        pytest.skip("no match record on this machine")
+    matches = pd.read_parquet(record, columns=["season", "home_team", "away_team"])
+    latest = matches[matches["season"] == matches["season"].max()]
+    clubs = set(latest["home_team"]) | set(latest["away_team"])
+    assert len(clubs) >= 18, clubs
+    for club in sorted(clubs):
+        place = _extract_city_from_team(club)
+        assert place, f"{club} plays this season and has neither a city line (scraper.weather) nor a ground (features.venue)"
+        coords = _get_coords(place)
+        assert coords, f"{club} -> {place} has no coordinates"
+        # in Italy, not a default: a wrong place is invisible
+        assert 35.0 < coords[0] < 47.5 and 6.0 < coords[1] < 19.0, f"{club} -> {place} at {coords}"
 
 
 def test_english_clubs_are_not_silently_mapped_to_a_distant_city():
@@ -179,3 +208,152 @@ def test_english_cities_use_the_london_timezone():
     for club in ("Hull", "Coventry City", "Ipswich"):
         city = TEAM_TO_CITY[club]
         assert _CITY_TIMEZONE.get(city) == "Europe/London", city
+
+
+# --------------------------------------------------------------------------
+# The clubs of a season are read from the calendar and the match table.
+#
+# config.team_names kept two lists typed per season (SERIE_A_2026_27,
+# PREMIER_LEAGUE_2026_27: "Roll BOTH lists every August"); the chat advisor
+# resolved a club's name against them, so a promoted club nobody had typed had
+# no name in the chat. The injury fetch asked the match table alone, which is
+# empty between 1 August and the first match. And the Wikipedia cross-check of
+# the transfer job had no club list at all when Transfermarkt named none.
+# --------------------------------------------------------------------------
+
+def _season_on_file(tmp_path, monkeypatch):
+    import json
+
+    from scripts.utils import match_timing
+
+    monkeypatch.setattr(match_timing, "DATA_DIR", tmp_path)
+    (tmp_path / "external" / "sofascore").mkdir(parents=True)
+    (tmp_path / "parsed").mkdir()
+    calendar = [
+        {"homeTeam": {"name": "Inter"}, "awayTeam": {"name": "Juve Stabia"}, "startTimestamp": 1},
+        {"homeTeam": {"name": "Milan"}, "awayTeam": {"name": "Inter"}, "startTimestamp": 2},
+    ]
+    (tmp_path / "external" / "sofascore" / "fixtures_2027_2028.json").write_text(json.dumps(calendar))
+    pd.DataFrame(
+        {
+            "season": ["2027-2028", "2026-2027"],
+            "league": ["serie_a", "serie_a"],
+            "home_team": ["Roma", "Empoli"],
+            "away_team": ["Inter", "Lecce"],
+        }
+    ).to_parquet(tmp_path / "parsed" / "matches.parquet")
+    return match_timing
+
+
+def test_the_clubs_of_a_season_are_the_calendars_and_the_tables(tmp_path, monkeypatch):
+    match_timing = _season_on_file(tmp_path, monkeypatch)
+    # the calendar names a club before it has played; the table one the calendar file lost
+    assert match_timing.clubs_of_season("2027-2028") == {"Inter", "Juve Stabia", "Milan", "Roma"}
+    assert match_timing.clubs_of_season("2026-2027") == {"Empoli", "Lecce"}
+    # a season nothing on file holds: cannot tell, never last season's clubs
+    assert match_timing.clubs_of_season("2028-2029") == set()
+    monkeypatch.setattr(match_timing, "get_current_season", lambda: "2027-2028")
+    assert "Juve Stabia" in match_timing.clubs_of_season()
+
+
+def test_a_calendar_that_could_not_be_read_is_asked_again(tmp_path, monkeypatch):
+    """The answer is kept per pair of files. A read that failed was kept too:
+    an empty league until the file next changed, which for a calendar nobody
+    rewrites is days. And a row that is not a fixture is passed over."""
+    import json
+
+    match_timing = _season_on_file(tmp_path, monkeypatch)
+    calendar = tmp_path / "external" / "sofascore" / "fixtures_2027_2028.json"
+    whole = calendar.read_text()
+    real = type(calendar).read_text
+
+    def refused(self, *args, **kwargs):
+        if self == calendar:
+            raise PermissionError("the volume is not mounted yet")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(calendar), "read_text", refused)
+    assert match_timing.clubs_of_season("2027-2028") == {"Roma", "Inter"}, "the table's clubs alone"
+    monkeypatch.setattr(type(calendar), "read_text", real)
+    assert match_timing.clubs_of_season("2027-2028") == {"Inter", "Juve Stabia", "Milan", "Roma"}
+
+    rows = json.loads(whole) + [{"homeTeam": "Pisa", "awayTeam": None}, "not a row", {"homeTeam": {"name": " "}}]
+    calendar.write_text(json.dumps(rows))
+    assert match_timing.clubs_of_season("2027-2028") == {"Inter", "Juve Stabia", "Milan", "Roma"}
+
+
+def test_the_injury_fetch_knows_the_clubs_of_a_season_nobody_has_played_yet(tmp_path, monkeypatch):
+    """Between 1 August and the first match the table holds no row of the season:
+    the fetch scraped the whole id table, four relegated clubs included."""
+    from scraper import injuries
+
+    match_timing = _season_on_file(tmp_path, monkeypatch)
+    monkeypatch.setattr(match_timing, "get_current_season", lambda: "2027-2028")
+    assert injuries.clubs_this_season() == {"Inter", "Juve Stabia", "Milan", "Roma"}
+
+
+def test_the_chat_resolves_a_club_nobody_typed(tmp_path, monkeypatch):
+    from web import advisor
+
+    match_timing = _season_on_file(tmp_path, monkeypatch)
+    monkeypatch.setattr(match_timing, "get_current_season", lambda: "2027-2028")
+    assert advisor._resolve_team("Juve Stabia") == "Juve Stabia"
+    assert advisor._resolve_team("stabia") == "Juve Stabia"
+    assert advisor._resolve_team("juve") == "Juve Stabia", "Juventus is not in this league"
+    assert advisor._resolve_team("Empoli") is None, "not in this season's league"
+    assert advisor._resolve_team("") is None and advisor._resolve_team("zzz") is None
+
+
+def test_with_no_season_on_file_the_chat_still_knows_a_club_by_its_name(tmp_path, monkeypatch, caplog):
+    """"Cannot tell which clubs play this season" (neither file readable, or
+    the first days of August) is not "nobody plays": every team tool answered
+    "Team 'Inter' not found". Found by review, 2026-12-06: the tests of the
+    advisor passed only while the live tree held the season."""
+    import logging
+
+    from scripts.utils import match_timing
+    from web import advisor
+
+    monkeypatch.setattr(match_timing, "DATA_DIR", tmp_path)  # holds no calendar and no match table
+    monkeypatch.setattr(advisor, "_SEASON_CLUBS_UNKNOWN_SAID", False)
+    assert match_timing.clubs_of_season() == set()
+    with caplog.at_level(logging.WARNING, logger=advisor.log.name):
+        assert advisor._resolve_team("Inter") == "Inter"
+        assert advisor._resolve_team("inter milan") == "Inter"
+        assert advisor._resolve_team("viola") == "Fiorentina"
+        assert advisor._resolve_team("zzz") is None
+    said = [r for r in caplog.records if "names this season's clubs" in r.getMessage()]
+    assert len(said) == 1, "said once, not at every name"
+
+    # and the season's clubs are the pool again the moment a file names them
+    match_timing = _season_on_file(tmp_path, monkeypatch)
+    monkeypatch.setattr(match_timing, "get_current_season", lambda: "2027-2028")
+    assert advisor._resolve_team("Empoli") is None, "not in this season's league"
+    assert advisor._SEASON_CLUBS_UNKNOWN_SAID is False
+
+
+def test_a_name_that_fits_two_clubs_is_nobodys(monkeypatch):
+    """The old loop walked a set and answered with whichever club came first:
+    "ven" was Venezia or Juventus, by the order of a hash."""
+    from web import advisor
+
+    clubs = {"Juventus", "Juve Stabia", "Venezia", "Inter", "Torino", "Fiorentina", "Roma", "Verona"}
+    monkeypatch.setattr(advisor, "_season_clubs", lambda: set(clubs))
+    assert advisor._resolve_team("juve") == "Juventus", "what everybody calls Juventus"
+    assert advisor._resolve_team("ven") == "Venezia", "the one club that begins with it"
+    assert advisor._resolve_team("stabia") == "Juve Stabia"
+    assert advisor._resolve_team("in") == "Inter"
+    assert advisor._resolve_team("ve") is None, "Venezia and Verona both begin with it"
+    assert advisor._resolve_team("ju") is None
+    assert advisor._resolve_team("or") is None, "Torino and Fiorentina both hold it"
+    assert advisor._resolve_team("tina") == "Fiorentina", "the one club that holds it"
+    assert advisor._resolve_team("AS Roma") == "Roma"
+    assert advisor._resolve_team("viola") == "Fiorentina"
+    assert advisor._resolve_team("samp") is None, "a nickname of a club not in the league"
+
+
+def test_no_list_of_clubs_is_typed_for_a_season():
+    import config.team_names as names
+
+    stamped = [n for n in vars(names) if __import__("re").search(r"20\d\d_(?:20)?\d\d", n)]
+    assert stamped == [], f"a name stamped with a season is rolled by hand every August: {stamped}"

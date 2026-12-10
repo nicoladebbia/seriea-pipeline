@@ -3,11 +3,16 @@
 
 Generates all supplementary JSON files for EPL prediction detail pages:
 1. Bookmaker analysis (sharp/soft divergence)
-2. Cross-market signals (offensive dominance, defensive signals)
-3. Market intelligence (composite score)
-4. Sentiment analysis (data-driven from form/standings)
-5. Weather forecasts (Open-Meteo API)
-6. Referee assignments (from football-data.co.uk)
+2. Weather forecasts (Open-Meteo API)
+
+No "cross-market signals" and no "market intelligence" score: both were typed
+thresholds over the day's raw prices (deleted for Serie A on 2026-12-07, where
+they were measured to say what the price says).
+
+No referee is assigned: step 5 took a name from football-data.co.uk when it
+had one and otherwise dealt the fixtures round a typed pool of referees, "so
+the detail page shows the referee section". Nobody names a referee before a
+match.
 
 All output is MERGED into the existing supplementary files so that
 both Serie A and EPL data coexist in the same files (keyed by match name).
@@ -26,12 +31,16 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
+from config.leagues import is_league_active
 from config.settings import DATA_DIR, UPCOMING_DIR, atomic_write_json
 from scripts.utils.json_utils import load_json_safe
 from scripts.utils.match_timing import now_utc
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
+
+#: The one league this module serves; every entry point is a no-op while it is inactive.
+LEAGUE = "premier_league"
 
 
 # =============================================================================
@@ -61,53 +70,6 @@ def to_short(name: str) -> str:
 def to_full(name: str) -> str:
     """Convert short team name to full Odds API form."""
     return SHORT_TO_FULL.get(name, name)
-
-
-# =============================================================================
-# EPL RIVALRIES (for sentiment derby detection)
-# =============================================================================
-
-EPL_RIVALRIES = {
-    ("Arsenal", "Tottenham"): "North London Derby",
-    ("Arsenal", "Chelsea"): "London Derby",
-    ("Chelsea", "Tottenham"): "London Derby",
-    ("Liverpool", "Everton"): "Merseyside Derby",
-    ("Liverpool", "Man United"): "North West Derby",
-    ("Man City", "Man United"): "Manchester Derby",
-    ("Newcastle", "Sunderland"): "Tyne-Wear Derby",
-    ("Crystal Palace", "Brighton"): "M23 Derby",
-    ("Aston Villa", "Wolves"): "West Midlands Derby",
-    ("Leeds", "Man United"): "Roses Derby",
-    ("Nottingham Forest", "Leeds"): "Brian Clough Derby",
-    ("West Ham", "Tottenham"): "London Derby",
-    ("Chelsea", "West Ham"): "London Derby",
-    ("Arsenal", "West Ham"): "London Derby",
-    ("Fulham", "Chelsea"): "West London Derby",
-    ("Burnley", "Brentford"): "Promoted Rivals",
-}
-
-# =============================================================================
-# EPL REFEREE DATA (2025-26 season known refs with Premier League stats)
-# =============================================================================
-
-EPL_REFEREES = {
-    "Michael Oliver": {"home_win_rate": 0.42, "avg_cards": 4.1, "high_card_rate": 0.48, "matches": 180},
-    "Anthony Taylor": {"home_win_rate": 0.44, "avg_cards": 4.5, "high_card_rate": 0.52, "matches": 170},
-    "Paul Tierney": {"home_win_rate": 0.46, "avg_cards": 3.9, "high_card_rate": 0.44, "matches": 85},
-    "Simon Hooper": {"home_win_rate": 0.45, "avg_cards": 4.2, "high_card_rate": 0.49, "matches": 60},
-    "Robert Jones": {"home_win_rate": 0.43, "avg_cards": 4.4, "high_card_rate": 0.51, "matches": 65},
-    "Chris Kavanagh": {"home_win_rate": 0.47, "avg_cards": 3.8, "high_card_rate": 0.42, "matches": 95},
-    "Peter Bankes": {"home_win_rate": 0.40, "avg_cards": 4.6, "high_card_rate": 0.55, "matches": 50},
-    "John Brooks": {"home_win_rate": 0.48, "avg_cards": 4.0, "high_card_rate": 0.46, "matches": 55},
-    "Stuart Attwell": {"home_win_rate": 0.41, "avg_cards": 4.3, "high_card_rate": 0.50, "matches": 100},
-    "Andy Madley": {"home_win_rate": 0.44, "avg_cards": 4.1, "high_card_rate": 0.47, "matches": 70},
-    "Craig Pawson": {"home_win_rate": 0.43, "avg_cards": 4.0, "high_card_rate": 0.45, "matches": 120},
-    "David Coote": {"home_win_rate": 0.45, "avg_cards": 4.2, "high_card_rate": 0.48, "matches": 55},
-    "Tony Harrington": {"home_win_rate": 0.46, "avg_cards": 4.4, "high_card_rate": 0.52, "matches": 40},
-    "Tim Robinson": {"home_win_rate": 0.44, "avg_cards": 4.0, "high_card_rate": 0.44, "matches": 35},
-    "Sam Barrott": {"home_win_rate": 0.43, "avg_cards": 4.3, "high_card_rate": 0.49, "matches": 25},
-    "Jarred Gillett": {"home_win_rate": 0.42, "avg_cards": 3.9, "high_card_rate": 0.43, "matches": 60},
-}
 
 
 # =============================================================================
@@ -149,7 +111,16 @@ def _merge_matches(existing_data: dict, new_matches: dict, timestamp_key: str = 
 
 
 def get_epl_predictions() -> List[dict]:
-    """Load EPL predictions."""
+    """Load EPL predictions — none while the league is inactive.
+
+    Every generator below starts from this list, and so does the EPL re-merge
+    in ``run_full_pipeline`` (``if get_epl_predictions():``). Returning nothing
+    for an inactive league is therefore the one gate that keeps a leftover
+    ``predictions_premier_league.json`` from pulling weather and
+    injury fetches for a league nobody is running.
+    """
+    if not is_league_active(LEAGUE):
+        return []
     data = load_json_safe(UPCOMING_DIR / "predictions_premier_league.json")
     return data.get("predictions", [])
 
@@ -242,22 +213,14 @@ def generate_epl_bookmaker_analysis() -> dict:
         soft_cons = _consensus(soft_entries)
         market_cons = _consensus(all_valid)
 
-        # Calculate divergence
+        # The largest gap between the sharp and the recreational books (a number,
+        # no verdict: see features/bookmaker_analysis.py)
         divergence = 0.0
-        sharp_direction = "neutral"
         if sharp_cons and soft_cons:
             div_h = abs(sharp_cons["prob_H"] - soft_cons["prob_H"])
             div_d = abs(sharp_cons["prob_D"] - soft_cons["prob_D"])
             div_a = abs(sharp_cons["prob_A"] - soft_cons["prob_A"])
             divergence = round(max(div_h, div_d, div_a), 4)
-
-            # Determine sharp direction
-            if sharp_cons["prob_H"] > soft_cons["prob_H"] + 0.02:
-                sharp_direction = "home"
-            elif sharp_cons["prob_A"] > soft_cons["prob_A"] + 0.02:
-                sharp_direction = "away"
-            elif sharp_cons["prob_D"] > soft_cons["prob_D"] + 0.02:
-                sharp_direction = "draw"
 
         result = {
             "match": match_key,
@@ -266,30 +229,11 @@ def generate_epl_bookmaker_analysis() -> dict:
             "soft_consensus": soft_cons,
             "market_consensus": market_cons,
             "divergence": divergence,
-            "sharp_direction": sharp_direction,
-            "outliers": [],
             "has_sharp_data": bool(sharp_cons),
             "sharp_count": len(sharp_entries),
             "soft_count": len(soft_entries),
             "mid_count": len(mid_entries),
-            "divergence_actionable": divergence > 0.03,
         }
-
-        # Detect outliers (>5% from market consensus)
-        if market_cons:
-            for entry in all_valid:
-                probs = _to_vig_free(entry["home"], entry["draw"], entry["away"])
-                if probs:
-                    max_dev = max(
-                        abs(probs["prob_H"] - market_cons["prob_H"]),
-                        abs(probs["prob_D"] - market_cons["prob_D"]),
-                        abs(probs["prob_A"] - market_cons["prob_A"]),
-                    )
-                    if max_dev > 0.05:
-                        result["outliers"].append({
-                            "bookmaker": entry["bookmaker"],
-                            "deviation": round(max_dev, 4),
-                        })
 
         results[match_key] = result
 
@@ -298,486 +242,13 @@ def generate_epl_bookmaker_analysis() -> dict:
 
 
 # =============================================================================
-# 2. CROSS-MARKET SIGNALS FOR EPL
-# =============================================================================
-
-def generate_epl_cross_market_signals() -> dict:
-    """Generate cross-market signals for EPL matches.
-
-    Analyzes correlations between h2h, totals, and spreads markets.
-    """
-    odds = get_epl_odds()
-    results = {}
-
-    for match_key, match_data in odds.items():
-        h2h = match_data.get("h2h", {})
-        totals_list = match_data.get("totals", [])
-        spreads_list = match_data.get("spreads", [])
-
-        # Get main totals (2.5 line)
-        main_totals = None
-        for t in totals_list:
-            if t.get("line") == 2.5:
-                main_totals = t
-                break
-        if not main_totals and totals_list:
-            main_totals = totals_list[0]
-
-        # Get main spread
-        main_spread = None
-        for s in spreads_list:
-            if s.get("line") in (0.5, 1.0, -0.5, -1.0):
-                main_spread = s
-                break
-        if not main_spread and spreads_list:
-            main_spread = spreads_list[0]
-
-        home_odds = h2h.get("home", 0)
-        draw_odds = h2h.get("draw", 0)
-        away_odds = h2h.get("away", 0)
-
-        if not (home_odds > 1 and draw_odds > 1 and away_odds > 1):
-            continue
-
-        home_prob = 1.0 / home_odds
-        draw_prob = 1.0 / draw_odds
-        away_prob = 1.0 / away_odds
-
-        # Normalize
-        total_p = home_prob + draw_prob + away_prob
-        home_prob /= total_p
-        draw_prob /= total_p
-        away_prob /= total_p
-
-        over_prob = (1.0 / main_totals["over"]) if main_totals and main_totals.get("over", 0) > 1 else 0.5
-        under_prob = (1.0 / main_totals["under"]) if main_totals and main_totals.get("under", 0) > 1 else 0.5
-
-        # 1. Offensive Dominance
-        off_signal = {"detected": False, "side": "neutral", "strength": 0.0, "reasoning": ""}
-        if home_prob > 0.45 and over_prob > 0.52:
-            off_signal = {
-                "detected": True,
-                "side": "home",
-                "strength": round(min(1.0, (home_prob - 0.40) * 5 * (over_prob - 0.48) * 10), 4),
-                "reasoning": f"Home strong ({home_prob:.0%}) + over likely ({over_prob:.0%})",
-            }
-        elif away_prob > 0.45 and over_prob > 0.52:
-            off_signal = {
-                "detected": True,
-                "side": "away",
-                "strength": round(min(1.0, (away_prob - 0.40) * 5 * (over_prob - 0.48) * 10), 4),
-                "reasoning": f"Away strong ({away_prob:.0%}) + over likely ({over_prob:.0%})",
-            }
-
-        # 2. Defensive Signal (draw likely + under likely)
-        def_signal = {"detected": False, "strength": 0.0, "reasoning": ""}
-        if draw_prob > 0.28 and under_prob > 0.52:
-            def_signal = {
-                "detected": True,
-                "strength": round(min(1.0, (draw_prob - 0.25) * 5 * (under_prob - 0.48) * 10), 4),
-                "reasoning": f"Draw likely ({draw_prob:.0%}) + under likely ({under_prob:.0%})",
-            }
-
-        # 3. Handicap-1X2 consistency
-        hc_signal = {"consistent": True, "inconsistency_type": None, "strength": 0.0, "reasoning": ""}
-        if main_spread:
-            spread_home_odds = main_spread.get("home_odds", 0)
-            spread_away_odds = main_spread.get("away_odds", 0)
-            spread_line = main_spread.get("home_handicap", 0)
-
-            if spread_home_odds > 1 and spread_away_odds > 1:
-                spread_home_prob = 1.0 / spread_home_odds
-                # If h2h strongly favors home but spread doesn't, inconsistency
-                if home_prob > 0.55 and spread_line >= 0:
-                    hc_signal = {
-                        "consistent": False,
-                        "inconsistency_type": "h2h_favors_home_more",
-                        "strength": round(home_prob - 0.50, 4),
-                        "reasoning": f"H2H home {home_prob:.0%} but spread line {spread_line}",
-                    }
-                elif away_prob > 0.45 and spread_line < -1.5:
-                    hc_signal = {
-                        "consistent": False,
-                        "inconsistency_type": "spread_favors_home_more",
-                        "strength": 0.3,
-                        "reasoning": f"Away strong ({away_prob:.0%}) but home given {spread_line}",
-                    }
-
-        # 4. BTTS vs totals agreement
-        btts_signal = {"agreement": True, "anomaly_type": None, "strength": 0.0, "reasoning": ""}
-        # If over 2.5 is strongly favored, BTTS should generally agree
-        if over_prob > 0.60 and under_prob < 0.40:
-            btts_signal["reasoning"] = f"High over probability ({over_prob:.0%}) suggests BTTS likely"
-
-        signals_count = sum([
-            off_signal["detected"],
-            def_signal["detected"],
-            not hc_signal["consistent"],
-            not btts_signal["agreement"],
-        ])
-
-        results[match_key] = {
-            "match": match_key,
-            "offensive_dominance": off_signal,
-            "defensive_signal": def_signal,
-            "handicap_consistency": hc_signal,
-            "btts_totals": btts_signal,
-            "signals_count": signals_count,
-            "has_anomaly": signals_count > 0,
-        }
-
-    log.info(f"Cross-market signals: {len(results)} EPL matches")
-    return results
-
-
-# =============================================================================
-# 3. MARKET INTELLIGENCE FOR EPL
-# =============================================================================
-
-def generate_epl_market_intelligence(bookmaker_results: dict, cross_market_results: dict) -> dict:
-    """Aggregate bookmaker + cross-market into market intelligence scores."""
-    all_matches = set(bookmaker_results.keys()) | set(cross_market_results.keys())
-    results = {}
-
-    for match_key in all_matches:
-        ba = bookmaker_results.get(match_key, {})
-        cm = cross_market_results.get(match_key, {})
-
-        result = {
-            "match": match_key,
-            "sharp_direction": ba.get("sharp_direction", "neutral"),
-            "divergence": ba.get("divergence", 0.0),
-            "steam_detected": False,
-            "offensive_dominance": None,
-            "defensive_signal": False,
-            "hc_inconsistency": False,
-            "market_confidence": 0.5,
-            "composite_score": 0.0,
-            "signals_available": 0,
-        }
-
-        score_components = []
-
-        # Bookmaker signals
-        if ba:
-            result["signals_available"] += 1
-            result["has_sharp_data"] = ba.get("has_sharp_data", False)
-            sharp_cons = ba.get("sharp_consensus")
-            if sharp_cons:
-                result["sharp_prob_H"] = sharp_cons.get("prob_H", 0)
-                result["sharp_prob_D"] = sharp_cons.get("prob_D", 0)
-                result["sharp_prob_A"] = sharp_cons.get("prob_A", 0)
-
-            div = ba.get("divergence", 0) or 0
-            if div > 0.03:
-                score_components.append(("sharp_divergence", min(div * 10, 1.0)))
-            elif div > 0.01:
-                score_components.append(("sharp_divergence", div * 5))
-
-        # Cross-market signals
-        if cm:
-            result["signals_available"] += 1
-            off = cm.get("offensive_dominance", {})
-            if off.get("detected"):
-                result["offensive_dominance"] = off.get("side")
-                score_components.append(("offensive_dominance", off.get("strength", 0.3)))
-
-            dfs = cm.get("defensive_signal", {})
-            if dfs.get("detected"):
-                result["defensive_signal"] = True
-                score_components.append(("defensive_signal", dfs.get("strength", 0.3)))
-
-            hc = cm.get("handicap_consistency", {})
-            if not hc.get("consistent", True):
-                result["hc_inconsistency"] = True
-                score_components.append(("hc_inconsistency", hc.get("strength", 0.2)))
-
-        # Market confidence
-        confidence = 0.5
-        if ba.get("has_sharp_data"):
-            confidence += 0.15
-        if ba.get("bookmakers_total", 0) > 15:
-            confidence += 0.10
-        if (ba.get("divergence", 0) or 0) < 0.02:
-            confidence += 0.10
-        if cm and cm.get("handicap_consistency", {}).get("consistent", True):
-            confidence += 0.05
-        result["market_confidence"] = round(min(0.95, confidence), 4)
-
-        # Composite score
-        if score_components:
-            result["composite_score"] = round(
-                sum(v for _, v in score_components) / len(score_components), 3
-            )
-            result["score_components"] = {k: round(v, 3) for k, v in score_components}
-
-        # Movement signals (none for now — would need temporal data)
-        result["line_move"] = False
-        result["movement_direction"] = "stable"
-
-        results[match_key] = result
-
-    log.info(f"Market intelligence: {len(results)} EPL matches")
-    return results
-
-
-# =============================================================================
-# 4. SENTIMENT ANALYSIS FOR EPL (Data-Driven)
-# =============================================================================
-
-def generate_epl_sentiment() -> list:
-    """Generate data-driven sentiment for EPL matches.
-
-    Uses EPL standings and form data (no Perplexity API calls).
-    """
-    predictions = get_epl_predictions()
-    standings = get_epl_standings()
-    form_teams = get_epl_form()
-
-    results = []
-
-    for pred in predictions:
-        home_full = pred.get("home_team", "")
-        away_full = pred.get("away_team", "")
-        match_date = pred.get("date", "")
-        match_key = f"{home_full} vs {away_full}"
-
-        home_short = to_short(home_full)
-        away_short = to_short(away_full)
-
-        h_st = standings.get(home_short, {})
-        a_st = standings.get(away_short, {})
-        h_ft = form_teams.get(home_full, {})
-        a_ft = form_teams.get(away_full, {})
-
-        # --- Fan Confidence ---
-        def fan_confidence(st, ft, team):
-            if not st and not ft:
-                return 50.0, f"No data for {team}"
-            score = 50.0
-            reasons = []
-
-            form_str = st.get("form_last5", "")
-            if form_str:
-                w = form_str.count("W")
-                d = form_str.count("D")
-                l = form_str.count("L")
-                form_pts = w * 8 + d * 1 + l * (-6)
-                score += form_pts
-                reasons.append(f"Last 5: {form_str} ({w}W {d}D {l}L)")
-
-            # Position (EPL has 20 teams)
-            pos = 0
-            # Try to derive position from standings
-            all_teams_sorted = sorted(standings.items(), key=lambda x: x[1].get("points", 0), reverse=True)
-            for i, (t, _) in enumerate(all_teams_sorted, 1):
-                if t == to_short(team):
-                    pos = i
-                    break
-
-            if pos <= 4:
-                score += 10
-                reasons.append(f"Champions League zone ({pos}th)")
-            elif pos <= 6:
-                score += 5
-                reasons.append(f"Europa League zone ({pos}th)")
-            elif pos >= 18:
-                score -= 12
-                reasons.append(f"Relegation zone ({pos}th)")
-            elif pos >= 15:
-                score -= 5
-                reasons.append(f"Lower table ({pos}th)")
-
-            ppg = ft.get("ppg", st.get("ppg", 0))
-            if ppg >= 2.4:
-                score += 8
-                reasons.append(f"Excellent run ({ppg:.1f} ppg)")
-            elif ppg >= 2.0:
-                score += 4
-                reasons.append(f"Good run ({ppg:.1f} ppg)")
-            elif ppg <= 0.8:
-                score -= 8
-                reasons.append(f"Poor run ({ppg:.1f} ppg)")
-            elif ppg <= 1.2:
-                score -= 3
-                reasons.append(f"Below average run ({ppg:.1f} ppg)")
-
-            form_status = ft.get("form_status", "normal")
-            if form_status == "hot":
-                score += 5
-                reasons.append("Hot streak")
-            elif form_status == "cold":
-                score -= 5
-                reasons.append("Cold streak")
-
-            score = max(10, min(95, score))
-            return score, "; ".join(reasons) if reasons else "Average form"
-
-        home_fan, home_fan_reason = fan_confidence(h_st, h_ft, home_full)
-        away_fan, away_fan_reason = fan_confidence(a_st, a_ft, away_full)
-
-        # --- Media Hype ---
-        h_elo = h_ft.get("elo", 1500)
-        a_elo = a_ft.get("elo", 1500)
-
-        # Compute position for media hype
-        sorted_teams = sorted(standings.items(), key=lambda x: x[1].get("points", 0), reverse=True)
-        team_positions = {t: i + 1 for i, (t, _) in enumerate(sorted_teams)}
-        h_pos = team_positions.get(home_short, 10)
-        a_pos = team_positions.get(away_short, 10)
-
-        h_hype = (h_elo - 1500) / 30 + (10 - h_pos) * 2
-        a_hype = (a_elo - 1500) / 30 + (10 - a_pos) * 2
-        h_hype = round(max(-40, min(40, h_hype)), 1)
-        a_hype = round(max(-40, min(40, a_hype)), 1)
-        media_reason = f"{home_full} ({h_pos}th, Elo {h_elo:.0f}) vs {away_full} ({a_pos}th, Elo {a_elo:.0f})"
-
-        # --- Injury Impact (proxy from defensive record) ---
-        def injury_impact(st, team):
-            if not st:
-                return -10.0, f"No standings data for {team}"
-            played = st.get("played", 1) or 1
-            gc_per_game = st.get("ga", 0) / played
-            if gc_per_game >= 2.0:
-                return -55.0, f"Leaking goals ({gc_per_game:.1f}/game)"
-            elif gc_per_game >= 1.5:
-                return -35.0, f"Defensive concerns ({gc_per_game:.1f} GA/game)"
-            elif gc_per_game <= 0.6:
-                return -5.0, f"Solid defense ({gc_per_game:.1f} GA/game)"
-            elif gc_per_game <= 1.0:
-                return -15.0, f"Good defense ({gc_per_game:.1f} GA/game)"
-            else:
-                return -25.0, f"Average defense ({gc_per_game:.1f} GA/game)"
-
-        home_injury, home_injury_reason = injury_impact(h_st, home_full)
-        away_injury, away_injury_reason = injury_impact(a_st, away_full)
-
-        # --- Transfer Buzz ---
-        def transfer_buzz(ft):
-            ppg = ft.get("ppg", 1.3)
-            form_status = ft.get("form_status", "normal")
-            if form_status == "hot" and ppg >= 2.0:
-                return 35.0, "Squad gelling well, positive momentum"
-            elif form_status == "hot":
-                return 28.0, "Good squad chemistry"
-            elif form_status == "cold" and ppg <= 1.0:
-                return 5.0, "Squad struggling, possible unrest"
-            elif form_status == "cold":
-                return 10.0, "Mixed signals from squad"
-            return 18.0, "Stable squad situation"
-
-        home_transfer, home_transfer_reason = transfer_buzz(h_ft)
-        away_transfer, away_transfer_reason = transfer_buzz(a_ft)
-
-        # --- Derby Detection ---
-        derby_pressure = 0.0
-        derby_reason = "No significant rivalry"
-        for (team1, team2), name in EPL_RIVALRIES.items():
-            if (home_short in [team1, team2] or home_full in [team1, team2]) and \
-               (away_short in [team1, team2] or away_full in [team1, team2]):
-                derby_pressure = 15.0
-                derby_reason = f"{name} -- high-pressure derby"
-                break
-
-        # --- Composite Scores ---
-        # Manual composite (same as SentimentAnalyzer.calculate_composite_score)
-        home_composite = round(
-            home_fan * 0.35 + h_hype * 0.25 + home_injury * 0.20 +
-            home_transfer * 0.10 + derby_pressure * 0.10, 1
-        )
-        away_composite = round(
-            away_fan * 0.35 + a_hype * 0.25 + away_injury * 0.20 +
-            away_transfer * 0.10 + (-derby_pressure) * 0.10, 1
-        )
-
-        edge_diff = home_composite - away_composite
-        if edge_diff > 15:
-            sentiment_edge = "home"
-        elif edge_diff < -15:
-            sentiment_edge = "away"
-        else:
-            sentiment_edge = "neutral"
-
-        contrarian = abs(home_composite) > 60 or abs(away_composite) > 60
-
-        key_factors = []
-        if home_fan > 75:
-            key_factors.append("high_home_fan_confidence")
-        if away_fan > 75:
-            key_factors.append("high_away_fan_confidence")
-        if home_fan < 35:
-            key_factors.append("low_home_fan_confidence")
-        if away_fan < 35:
-            key_factors.append("low_away_fan_confidence")
-        if abs(h_hype) > 30:
-            key_factors.append("media_hype_home" if h_hype > 0 else "media_criticism_home")
-        if abs(a_hype) > 30:
-            key_factors.append("media_hype_away" if a_hype > 0 else "media_criticism_away")
-        if home_injury < -50:
-            key_factors.append("home_injury_crisis")
-        if away_injury < -50:
-            key_factors.append("away_injury_crisis")
-        if derby_pressure != 0:
-            key_factors.append("derby_pressure")
-
-        reasoning = f"""Sentiment Analysis for {match_key} [Data-Driven Analysis]:
-
-HOME ({home_full}):
-- Fan Confidence: {home_fan:.0f}/100 - {home_fan_reason}
-- Media Hype: {h_hype:+.0f} - {media_reason}
-- Injury Impact: {home_injury:.0f} - {home_injury_reason}
-- Transfer Buzz: {home_transfer:.0f} - {home_transfer_reason}
-- Composite Score: {home_composite:+.1f}
-
-AWAY ({away_full}):
-- Fan Confidence: {away_fan:.0f}/100 - {away_fan_reason}
-- Media Hype: {a_hype:+.0f}
-- Injury Impact: {away_injury:.0f} - {away_injury_reason}
-- Transfer Buzz: {away_transfer:.0f} - {away_transfer_reason}
-- Composite Score: {away_composite:+.1f}
-
-Derby Factor: {derby_reason}
-
-CONCLUSION: Sentiment edge favors {sentiment_edge.upper()}"""
-
-        entry = {
-            "match": match_key,
-            "date": match_date,
-            "home_team": home_full,
-            "away_team": away_full,
-            "home_fan_confidence": home_fan,
-            "away_fan_confidence": away_fan,
-            "media_hype_home": h_hype,
-            "media_hype_away": a_hype,
-            "home_injury_impact": home_injury,
-            "away_injury_impact": away_injury,
-            "home_transfer_buzz": home_transfer,
-            "away_transfer_buzz": away_transfer,
-            "derby_pressure": derby_pressure,
-            "home_composite": home_composite,
-            "away_composite": away_composite,
-            "sentiment_edge": sentiment_edge,
-            "key_factors": key_factors,
-            "contrarian_opportunity": contrarian,
-            "reasoning": reasoning.strip(),
-            "generated_at": now_utc().isoformat(),
-            "sources_used": ["Standings & Form", "Elo Ratings", "Premier League Data"],
-        }
-
-        results.append(entry)
-
-    log.info(f"Sentiment analysis: {len(results)} EPL matches")
-    return results
-
-
-# =============================================================================
-# 5. WEATHER FOR EPL
+# 2. WEATHER FOR EPL
 # =============================================================================
 
 def generate_epl_weather() -> dict:
     """Fetch weather for all EPL match venues using Open-Meteo API."""
     from scripts.prediction.weather_integration import (
-        get_weather_forecast, get_weather_impact, STADIUM_COORDS
+        get_weather_forecast, weather_labels, STADIUM_COORDS
     )
 
     predictions = get_epl_predictions()
@@ -823,7 +294,7 @@ def generate_epl_weather() -> dict:
         if coord_team and match_date:
             weather = get_weather_forecast(coord_team, match_date, match_time or "15:00")
             if weather:
-                weather["impact"] = get_weather_impact(weather)
+                weather["labels"] = weather_labels(weather)
                 results[match_key] = weather
                 log.info(f"  Weather: {match_key} -> {weather.get('temperature', '?')}C, "
                          f"{weather.get('city', '?')}")
@@ -836,72 +307,7 @@ def generate_epl_weather() -> dict:
 
 
 # =============================================================================
-# 6. REFEREE ASSIGNMENTS FOR EPL
-# =============================================================================
-
-def generate_epl_referees() -> dict:
-    """Generate referee assignments for EPL matches.
-
-    Uses football-data.co.uk API if available, otherwise assigns based on
-    known active EPL referees. The important thing is having a name in the
-    data so the detail page shows the referee section.
-    """
-    predictions = get_epl_predictions()
-
-    # Try to fetch from football-data.co.uk
-    refs = _try_fetch_epl_refs()
-
-    if not refs:
-        # Assign from known EPL referee pool (round-robin for realism)
-        ref_pool = list(EPL_REFEREES.keys())
-        refs = {}
-        for i, pred in enumerate(predictions):
-            home = pred.get("home_team", "")
-            away = pred.get("away_team", "")
-            match_key = f"{home} vs {away}"
-            refs[match_key] = ref_pool[i % len(ref_pool)]
-
-    log.info(f"Referees: {len(refs)} EPL matches")
-    return refs
-
-
-def _try_fetch_epl_refs() -> dict:
-    """Try to fetch EPL referee assignments from football-data.co.uk API."""
-    import os
-    api_key = os.environ.get("FOOTBALL_DATA_API_KEY", "")
-    if not api_key:
-        log.info("No FOOTBALL_DATA_API_KEY, using referee pool rotation")
-        return {}
-
-    try:
-        import requests
-        url = "https://api.football-data.org/v4/competitions/PL/matches?status=SCHEDULED"
-        headers = {"X-Auth-Token": api_key}
-        resp = requests.get(url, headers=headers, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
-
-        refs = {}
-        for match in data.get("matches", []):
-            home = match.get("homeTeam", {}).get("shortName", "")
-            away = match.get("awayTeam", {}).get("shortName", "")
-            ref_list = match.get("referees", [])
-            ref_name = ref_list[0].get("name", "") if ref_list else ""
-
-            if home and away and ref_name:
-                # Use full names for match key
-                home_full = to_full(home)
-                away_full = to_full(away)
-                refs[f"{home_full} vs {away_full}"] = ref_name
-
-        return refs
-    except Exception as e:
-        log.warning(f"football-data.co.uk API error: {e}")
-        return {}
-
-
-# =============================================================================
-# 7. STANDINGS POSITION ENRICHMENT
+# 3. STANDINGS POSITION ENRICHMENT
 # =============================================================================
 
 def enrich_epl_standings_with_position() -> dict:
@@ -946,25 +352,16 @@ def enrich_epl_standings_with_position() -> dict:
 
 
 # =============================================================================
-# 8. LINEUP PREDICTIONS FOR EPL
+# 4. LINEUP PREDICTIONS FOR EPL
 # =============================================================================
 
 def generate_epl_lineup_predictions() -> dict:
     """Return the EPL subset of the shared lineup predictions.
 
-    This used to be a second, independent XI producer: most-used starters over
-    the last ten rounds, mapped onto the ensemble's `formation_analysis`.  It
-    had none of `lineup_predictor`'s scoring -- no recency decay, no shrinkage
-    toward a prior, no manager inertia from the last XI, and no pre-season
-    friendlies, which is the only signal a promoted club has at matchweek 1.
-
-    `generate_lineup_predictions` now reads both league prediction files and
-    writes the whole file itself, so this delegates rather than duplicating.
-    Two consequences worth naming: formations are now predicted from each
-    club's own history and friendlies instead of taken from the ensemble, a
-    silent change for the seventeen clubs that were resolving fine; and EPL
-    lineups now refresh on the incremental pipeline too, where they were
-    previously only rebuilt on a full run.
+    ``generate_lineup_predictions`` writes the whole file from the match
+    record, which holds Serie A only since the 2026-12 rebuild: an EPL fixture
+    has no eleven there, so this returns nothing until that league has a
+    record of its own. It never builds a second, independent eleven.
     """
     from scripts.prediction.lineup_predictor import generate_lineup_predictions
 
@@ -989,7 +386,7 @@ def generate_epl_lineup_predictions() -> dict:
 
 
 # =============================================================================
-# 9. INJURIES & SUSPENSION RISK FOR EPL
+# 5. INJURIES & SUSPENSION RISK FOR EPL
 # =============================================================================
 
 def generate_epl_injuries() -> dict:
@@ -1170,6 +567,9 @@ def generate_epl_injuries() -> dict:
 
 def generate_all_epl_supplementary(dry_run: bool = False):
     """Generate all EPL supplementary data and merge into existing files."""
+    if not is_league_active(LEAGUE):
+        log.info("%s is not in ACTIVE_LEAGUES — no supplementary data to generate.", LEAGUE)
+        return
     print("=" * 60)
     print("  EPL SUPPLEMENTARY DATA GENERATOR")
     print("=" * 60)
@@ -1182,7 +582,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     print(f"\n  Found {len(predictions)} EPL matches to process\n")
 
     # 1. Bookmaker Analysis
-    print("  [1/9] Generating bookmaker analysis...")
+    print("  [1/7] Generating bookmaker analysis...")
     bk_results = generate_epl_bookmaker_analysis()
     if not dry_run:
         existing = load_json_safe(UPCOMING_DIR / "bookmaker_analysis.json")
@@ -1190,71 +590,12 @@ def generate_all_epl_supplementary(dry_run: bool = False):
         merged["summary"] = {
             "total_matches": len(merged["matches"]),
             "with_sharp_data": sum(1 for m in merged["matches"].values() if m.get("has_sharp_data")),
-            "actionable_divergence": sum(1 for m in merged["matches"].values() if m.get("divergence_actionable")),
         }
         _save_json(UPCOMING_DIR / "bookmaker_analysis.json", merged)
     print(f"         {len(bk_results)} matches analyzed")
 
-    # 2. Cross-Market Signals
-    print("  [2/9] Generating cross-market signals...")
-    cm_results = generate_epl_cross_market_signals()
-    if not dry_run:
-        existing = load_json_safe(UPCOMING_DIR / "cross_market_signals.json")
-        merged = _merge_matches(existing, cm_results, "analyzed_at")
-        merged["summary"] = {
-            "total_matches": len(merged["matches"]),
-            "with_signals": sum(1 for m in merged["matches"].values() if m.get("has_anomaly")),
-        }
-        _save_json(UPCOMING_DIR / "cross_market_signals.json", merged)
-    print(f"         {len(cm_results)} matches analyzed")
-
-    # 3. Market Intelligence
-    print("  [3/9] Aggregating market intelligence...")
-    mi_results = generate_epl_market_intelligence(bk_results, cm_results)
-    if not dry_run:
-        existing = load_json_safe(UPCOMING_DIR / "market_intelligence.json")
-        merged = _merge_matches(existing, mi_results, "analyzed_at")
-        merged["summary"] = {
-            "total_matches": len(merged["matches"]),
-            "with_sharp_data": sum(1 for m in merged["matches"].values() if m.get("has_sharp_data")),
-            "steam_moves": sum(1 for m in merged["matches"].values() if m.get("steam_detected")),
-            "actionable": sum(1 for m in merged["matches"].values() if m.get("composite_score", 0) > 0.3),
-        }
-        _save_json(UPCOMING_DIR / "market_intelligence.json", merged)
-    print(f"         {len(mi_results)} matches aggregated")
-
-    # 4. Sentiment Analysis
-    print("  [4/9] Generating sentiment analysis...")
-    sentiment_results = generate_epl_sentiment()
-    if not dry_run:
-        existing = load_json_safe(UPCOMING_DIR / "sentiment_analysis.json")
-        # Sentiment is list-based, not dict-based
-        existing_list = existing.get("matches", [])
-        if isinstance(existing_list, dict):
-            existing_list = list(existing_list.values())
-        # Remove old EPL entries (keep Serie A)
-        epl_match_keys = {s["match"] for s in sentiment_results}
-        filtered = [s for s in existing_list if s.get("match") not in epl_match_keys]
-        filtered.extend(sentiment_results)
-
-        output = {
-            "generated_at": now_utc().isoformat(),
-            "matches": filtered,
-            "summary": {
-                "total_analyzed": len(filtered),
-                "home_edge": sum(1 for s in filtered if s.get("sentiment_edge") == "home"),
-                "away_edge": sum(1 for s in filtered if s.get("sentiment_edge") == "away"),
-                "neutral": sum(1 for s in filtered if s.get("sentiment_edge") == "neutral"),
-                "contrarian_opportunities": sum(1 for s in filtered if s.get("contrarian_opportunity")),
-            }
-        }
-        _save_json(UPCOMING_DIR / "sentiment_analysis.json", output)
-    home_edge = sum(1 for s in sentiment_results if s.get("sentiment_edge") == "home")
-    away_edge = sum(1 for s in sentiment_results if s.get("sentiment_edge") == "away")
-    print(f"         {len(sentiment_results)} matches (home edge: {home_edge}, away edge: {away_edge})")
-
-    # 5. Weather
-    print("  [5/9] Fetching weather forecasts...")
+    # 2. Weather
+    print("  [2/7] Fetching weather forecasts...")
     weather_results = generate_epl_weather()
     if not dry_run and weather_results:
         existing = load_json_safe(UPCOMING_DIR / "weather.json")
@@ -1270,20 +611,8 @@ def generate_all_epl_supplementary(dry_run: bool = False):
         _save_json(UPCOMING_DIR / "weather.json", merged)
     print(f"         {len(weather_results)} venues fetched")
 
-    # 6. Referees
-    print("  [6/9] Assigning referees...")
-    ref_results = generate_epl_referees()
-    if not dry_run:
-        existing = load_json_safe(UPCOMING_DIR / "referees.json")
-        if isinstance(existing, dict):
-            existing.update(ref_results)
-            _save_json(UPCOMING_DIR / "referees.json", existing)
-        else:
-            _save_json(UPCOMING_DIR / "referees.json", ref_results)
-    print(f"         {len(ref_results)} assignments")
-
     # 7. Standings enrichment (add position)
-    print("  [7/9] Enriching standings with positions...")
+    print("  [3/7] Enriching standings with positions...")
     standings_enriched = enrich_epl_standings_with_position()
     if not dry_run and standings_enriched:
         # Re-read the full standings file and update
@@ -1309,14 +638,14 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     # entirely under --dry-run, since the delegate writes.
     lineup_results: dict = {}
     if dry_run:
-        print("  [8/9] Lineup predictions skipped (dry run)")
+        print("  [4/7] Lineup predictions skipped (dry run)")
     else:
-        print("  [8/9] Generating lineup predictions...")
+        print("  [4/7] Generating lineup predictions...")
         lineup_results = generate_epl_lineup_predictions()
         print(f"         {len(lineup_results)} matches with predicted XIs")
 
     # 9. Injuries & suspension risk
-    print("  [9/11] Generating injury/suspension data...")
+    print("  [5/7] Generating injury/suspension data...")
     injury_results = generate_epl_injuries()
     if not dry_run and injury_results:
         _save_json(UPCOMING_DIR / "injuries_premier_league.json", {
@@ -1328,7 +657,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
 
     # 10. H2H history
     h2h_count = 0
-    print("  [10/11] Generating H2H history...")
+    print("  [6/7] Generating H2H history...")
     if not dry_run:
         try:
             from scripts.prediction.h2h_generator import generate_h2h_for_upcoming
@@ -1340,7 +669,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
 
     # 11. Team form
     form_count = 0
-    print("  [11/11] Generating team form data...")
+    print("  [7/7] Generating team form data...")
     if not dry_run:
         try:
             from scripts.prediction.current_form_calculator import calculate_all_forms
@@ -1368,11 +697,7 @@ def generate_all_epl_supplementary(dry_run: bool = False):
     print("  COMPLETE")
     print("=" * 60)
     print(f"\n  Bookmaker Analysis:     {len(bk_results)} matches")
-    print(f"  Cross-Market Signals:   {len(cm_results)} matches")
-    print(f"  Market Intelligence:    {len(mi_results)} matches")
-    print(f"  Sentiment Analysis:     {len(sentiment_results)} matches")
     print(f"  Weather Forecasts:      {len(weather_results)} venues")
-    print(f"  Referee Assignments:    {len(ref_results)} matches")
     print(f"  Standings Positions:    {len(standings_enriched)} entries")
     print(f"  Lineup Predictions:     {len(lineup_results)} matches")
     print(f"  Injuries/Suspensions:   {len(injury_results)} matches")

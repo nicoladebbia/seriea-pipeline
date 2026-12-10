@@ -146,7 +146,7 @@ def run_predictions_for_league(league: str = "serie_a") -> Dict:
 
     # --- Route all leagues through the ensemble engine ---
     from scripts.prediction.ensemble_prediction_engine import run_ensemble_predictions
-    result = run_ensemble_predictions(use_ensemble=True, league=league)
+    result = run_ensemble_predictions(league=league)
     return {
         "predictions": result.get("predictions", []),
         "league": league,
@@ -388,11 +388,6 @@ def _predict_match(model, match_key: str, match_data: Dict, league: str) -> Opti
         "home_factors": home_factors,
         "away_factors": away_factors,
         "neutral_factors": [],
-        "draw_analysis": {
-            "probability": round(prob_d, 4),
-            "market_probability": round(market_d, 4),
-        },
-        "betting_recommendation": f"{'Back ' + home_team if predicted == 'H' else 'Back ' + away_team if predicted == 'A' else 'Draw'} ({conf.lower()} confidence)" if abs(edge) > 0.03 else "",
         "model_source": "league_model",
         "generated_at": now_utc().isoformat(),
     }

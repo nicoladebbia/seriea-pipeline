@@ -2,23 +2,25 @@
 
 Provides:
 - SSE streaming chat endpoint with tool use loop
-- 8 data tools that inject pre-computed narratives
+- data tools that hand the model the engine's files and the match record
 - Zero-cost greeting from local data files
 - Prompt caching for 90% discount on repeated system prompt
-- Cost tracking to data/api_usage.json
+- Cost tracking to data/monitoring/chat_usage.json, read as the day's budget
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from flask import Blueprint, Response, jsonify, render_template, request
+from flask import Blueprint, Response, jsonify, request
 
 from scripts.betting.ledger import get_history_view
 from scripts.utils.match_timing import now_local, now_utc
@@ -31,27 +33,38 @@ advisor_bp = Blueprint("advisor", __name__)
 # Paths
 # ---------------------------------------------------------------------------
 from config.settings import (
-    BETTING_DIR,
     DATA_DIR,
     LIVE_DIR,
     PARLAY_KELLY_FRACTION,
     UPCOMING_DIR,
     atomic_write_json,
-    season_file_suffix,
+    get_current_season,
 )
+from scripts.utils import service_code
 from scripts.utils.json_utils import load_json_safe
 
-USAGE_FILE = DATA_DIR / "api_usage.json"
-# Project root. Six call sites (Sofascore player stats, match incidents, matches,
-# features) build paths as `_BASE / "data" / ...`; a past "deduplicate path
-# constants" commit dropped its definition, silently breaking those lookups
-# (they fail-soft in try/except, so the per-match ratings/team-sheet degraded
-# without surfacing). DATA_DIR is <root>/data, so _BASE is its parent.
-_BASE = DATA_DIR.parent
+# The chat's own spend, one row a day. Until 2026-12-07 this was DATA_DIR / "api_usage.json",
+# which is the Odds API's credit ledger (scripts/data/odds_fetcher.USAGE_FILE): two ledgers
+# in one file, each read whole and written back by its own process, so a chat answer could
+# put back the credit count of before an odds fetch (the count the paid plan's stops read).
+# Nobody saw it: the chat had not run since the rebuild.
+USAGE_FILE = DATA_DIR / "monitoring" / "chat_usage.json"
+
+# The web chat's budget for one day, in USD (CHAT_DAILY_USD in .env). A question costs
+# 3 to 9 cents; the Telegram bot has its own (TG_AI_DAILY_USD, TG_AI_DAILY_CALLS).
+CHAT_DAILY_USD_DEFAULT = 2.0
+
+# One process (the dashboard) writes the usage file, from as many threads as it has chats.
+_USAGE_LOCK = threading.Lock()
+# The day's spend as THIS process counted it, {day: USD}: the budget's second source.
+# The file is the first, and a file that cannot be written reads as nothing spent: a
+# budget that reads nothing never closes.
+_SPENT_HERE: dict[str, float] = {}
 
 # ---------------------------------------------------------------------------
 # Data helpers
 # ---------------------------------------------------------------------------
+
 
 def _get_bankroll() -> dict:
     """Bankroll view from ledger.get_metrics() — the one computation.
@@ -61,6 +74,7 @@ def _get_bankroll() -> dict:
     """
     try:
         from scripts.betting.ledger import get_metrics
+
         m = get_metrics(include_alerts=False)
     except (ImportError, OSError, ValueError, KeyError, TypeError):
         return {}
@@ -84,48 +98,109 @@ def _get_bankroll() -> dict:
     }
 
 
-def _resolve_team(query: str) -> str | None:
-    """Fuzzy-resolve user input to canonical team name (Serie A + EPL)."""
-    try:
-        from config.team_names import (
-            PREMIER_LEAGUE_2026_27,
-            SERIE_A_2026_27,
-            normalize_team,
+# What people call a club. A name resolves only when its club is in this
+# season's league, so a line for a club that went down costs nothing.
+_NICKNAMES: dict[str, str] = {
+    # Serie A
+    "juve": "Juventus",
+    "viola": "Fiorentina",
+    "toro": "Torino",
+    "samp": "Sampdoria",
+    "ata": "Atalanta",
+    "dea": "Atalanta",
+    "grifone": "Genoa",
+    # Premier League (resolves only while that league is active)
+    "city": "Man City",
+    "united": "Man United",
+    "spurs": "Tottenham",
+    "toffees": "Everton",
+    "gunners": "Arsenal",
+    "reds": "Liverpool",
+    "blues": "Chelsea",
+    "hammers": "West Ham",
+    "magpies": "Newcastle",
+    "saints": "Southampton",
+    "foxes": "Leicester",
+    "bees": "Brentford",
+    "seagulls": "Brighton",
+    "cherries": "Bournemouth",
+    "eagles": "Crystal Palace",
+    "forest": "Nottingham Forest",
+    "cottagers": "Fulham",
+    "villa": "Aston Villa",
+    "lfc": "Liverpool",
+    "mufc": "Man United",
+    "mcfc": "Man City",
+    "cfc": "Chelsea",
+    "afc": "Arsenal",
+    "thfc": "Tottenham",
+}
+
+
+_SEASON_CLUBS_UNKNOWN_SAID = False
+
+
+def _season_clubs() -> set[str]:
+    """The clubs a typed name is resolved against: this season's of every
+    active league, as the record names them (the calendar and the match table:
+    ``match_timing.clubs_of_season``).
+
+    When neither file holds the season (unreadable, or the first days of
+    August before the new calendar is listed) the answer is "cannot tell", and
+    the chat does not then tell everybody "Team 'Inter' not found": a name is
+    resolved against every club the name map knows, and the log says so once.
+    The tool that reads the record afterwards says what it could not read.
+    """
+    global _SEASON_CLUBS_UNKNOWN_SAID
+    from config import leagues as league_config
+    from config.team_names import TEAM_NAME_MAP
+    from scripts.utils.match_timing import clubs_of_season
+
+    clubs: set[str] = set()
+    for league in league_config.ACTIVE_LEAGUES:
+        clubs |= clubs_of_season(league=league)
+    if clubs:
+        _SEASON_CLUBS_UNKNOWN_SAID = False
+        return clubs
+    if not _SEASON_CLUBS_UNKNOWN_SAID:
+        _SEASON_CLUBS_UNKNOWN_SAID = True
+        log.warning(
+            "Neither the calendar nor the match table names this season's clubs: "
+            "the chat resolves a club against every name on file until one of them does"
         )
-    except ImportError:
-        return query
+    return set(TEAM_NAME_MAP.values())
 
-    all_teams = set(SERIE_A_2026_27) | set(PREMIER_LEAGUE_2026_27)
 
-    # Exact match via normalize_team
+def _resolve_team(query: str) -> str | None:
+    """A club of this season by the name somebody typed, or None.
+
+    The clubs are read, never typed: until 2026-12-06 they were two lists in
+    ``config.team_names`` rolled by hand every August, one of them for a league
+    that is no longer active, so a promoted club nobody had typed had no name
+    in the chat. In order: the name as the canonical map knows it, a nickname,
+    the one club whose name begins with what was typed, the one club that
+    contains it. More than one fit is nobody: the old loop walked a set and
+    answered with whichever club came first ("ven" was Venezia or Juventus).
+    """
+    from config.team_names import normalize_team
+
+    clubs = _season_clubs()
     canonical = normalize_team(query)
-    if canonical in all_teams:
+    if canonical in clubs:
         return canonical
-
-    # Substring match
     q = query.lower().strip()
-    for team in all_teams:
-        if q in team.lower():
-            return team
-    # Common nicknames
-    nicknames = {
-        # Serie A
-        "juve": "Juventus", "inter": "Inter", "milan": "Milan",
-        "roma": "Roma", "lazio": "Lazio", "napoli": "Napoli",
-        "viola": "Fiorentina", "toro": "Torino", "samp": "Sampdoria",
-        "ata": "Atalanta", "dea": "Atalanta", "grifone": "Genoa",
-        # EPL
-        "city": "Man City", "united": "Man United", "spurs": "Tottenham",
-        "toffees": "Everton", "gunners": "Arsenal", "reds": "Liverpool",
-        "blues": "Chelsea", "hammers": "West Ham", "magpies": "Newcastle",
-        "saints": "Southampton", "foxes": "Leicester", "bees": "Brentford",
-        "seagulls": "Brighton", "cherries": "Bournemouth", "eagles": "Crystal Palace",
-        "forest": "Nott'ham Forest", "cottagers": "Fulham", "villa": "Aston Villa",
-        "lfc": "Liverpool", "mufc": "Man United", "mcfc": "Man City",
-        "cfc": "Chelsea", "afc": "Arsenal", "thfc": "Tottenham",
-    }
-    if q in nicknames and nicknames[q] in all_teams:
-        return nicknames[q]
+    if not q:
+        return None
+    if _NICKNAMES.get(q) in clubs:
+        return _NICKNAMES[q]
+    for fits in (
+        [club for club in clubs if club.lower().startswith(q)],
+        [club for club in clubs if q in club.lower()],
+    ):
+        if len(fits) == 1:
+            return fits[0]
+        if fits:
+            return None
     return None
 
 
@@ -144,6 +219,240 @@ def _find_match(home: str, away: str, predictions: list) -> dict | None:
 # ---------------------------------------------------------------------------
 # Tool handlers — inject pre-computed narratives
 # ---------------------------------------------------------------------------
+
+
+def _predicted_side(lineup: dict) -> dict:
+    """What the model is told of one club's predicted line-up: the shape as a
+    string (the file holds a dict), the eleven with each man's start %, and who
+    is banned or listed injured."""
+    shape = lineup.get("formation") or {}
+    return {
+        "formation": shape.get("predicted") if isinstance(shape, dict) else shape,
+        "lineup": [
+            {
+                "name": p.get("name"),
+                "position": p.get("position_label") or p.get("position"),
+                "start_pct": p.get("start_pct"),
+            }
+            for p in lineup.get("predicted_xi", [])
+        ],
+        "unavailable": [
+            {"name": u.get("name"), "reason": u.get("reason"), "detail": u.get("description")}
+            for u in lineup.get("unavailable", [])
+        ],
+        "provisional": bool(lineup.get("provisional")),
+    }
+
+
+# ---------------------------------------------------------------------------
+# The engine's verdicts: the one source of anything an answer calls a bet
+# ---------------------------------------------------------------------------
+# Asked "How is Inter doing?" on 2026-12-07 the Telegram chat ended on "take
+# Under on totals" for a club whose away matches averaged 4.4 goals. The prompt
+# asked for it (a "verdict" on every question, "Under is more likely. Check
+# Under line for value", edge thresholds of its own) and the tools handed over
+# the slip's real selections alone: with nothing selected, which is most days,
+# the model had no verdict of the engine's to quote and wrote one itself. The
+# tools now carry what the engine decided, whatever it was; the prompt's Rule 7
+# names these fields and nothing else as bets.
+
+_REJECTED_SHOWN = 8  # of the slip's rejections, in its own order (closest to the bar first)
+_ANGLES_SHOWN = 8
+
+_ENGINE_NOTE = (
+    "Only these are bets. real: selected, staking real money. paper: selected, staking nothing (say its "
+    "paper_reason). rejected: priced and refused (verdict near_miss = a positive edge under the bar min_edge; "
+    "no_edge = the model is at or below the price). paper_angles: the pick engine's line for a match "
+    "(label VALUE = the betting engine's own bet, see its stage and money; LEAN = a paper angle at a flat stake; "
+    "NO_EDGE = nothing beats its price). On a LEAN, takeable_price false = an indicative price nobody can take "
+    "now. A market or a side that none of these holds is not a bet: do not suggest one."
+)
+
+
+def _of_fixture(row: dict, fixture: tuple[str, str | None] | None) -> bool:
+    """Is a slip or pick row about this fixture ("Home vs Away", its day)? A
+    pair of clubs meets again every season: the day is part of the key."""
+    if fixture is None:
+        return True
+    name, day = fixture
+    if row.get("match") != name:
+        return False
+    if not day:
+        return True  # the caller could not date the fixture: the clubs are all there is
+    return str(row.get("date") or "")[:10] == str(day)[:10]  # a row with no day is nobody's
+
+
+def _still_to_play(row: dict, now: datetime) -> bool:
+    """Is the row's match still ahead? By its kickoff when the row carries one,
+    else by its day (a match of today counts: the day does not say the hour).
+    A row nobody can date is kept: the slip's own age is on the answer."""
+    kickoff = str(row.get("kickoff") or row.get("kickoff_utc") or "")
+    if kickoff:
+        try:
+            at = datetime.fromisoformat(kickoff.replace("Z", "+00:00"))
+        except ValueError:
+            at = None
+        if at is not None:
+            return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)) > now
+    day = str(row.get("date") or "")[:10]
+    return not day or day >= now_local().strftime("%Y-%m-%d")
+
+
+def _slip_selection(row: dict) -> dict:
+    return {
+        "match": row.get("match"),
+        "date": row.get("date"),
+        "market": row.get("market"),
+        "selection": row.get("selection"),
+        "odds": row.get("best_odds"),
+        "bookmaker": row.get("best_bookmaker"),
+        "edge_pct": row.get("edge_pct"),
+        "model_prob": row.get("model_prob"),
+        "stake_pct": row.get("stake_pct"),
+        "stake_amount": row.get("stake_amount"),
+        "stake_note": row.get("stake_note") or None,
+    }
+
+
+def _angle_view(best: dict, now: datetime) -> dict:
+    """A paper angle of the pick engine's: its numbers, and whether its price can be taken now."""
+    from scripts.betting.betting_unified import price_is_takeable
+
+    takeable = price_is_takeable(str(best.get("priced_at") or ""), now, str(best.get("price_source") or ""))[0]
+    return {
+        "bet_type": best.get("bet_type"),
+        "selection": best.get("selection"),
+        "player": best.get("player"),
+        "model_pct": best.get("probability_pct"),
+        "odds": best.get("odds"),
+        "implied_pct": best.get("implied_pct"),
+        "edge_pct": best.get("edge_pct"),
+        "tier": best.get("tier"),
+        "in_band": best.get("in_band"),
+        "takeable_price": takeable,
+        "money": "paper",
+    }
+
+
+_VALUE_MONEY = {
+    "selected": "real: the betting engine's own selection, on the slip",
+    "candidate": "none yet: a morning candidate, real only if the engine commits it at T-30",
+}
+
+
+def _paper_angles(fixture: tuple[str, str | None] | None, now: datetime) -> tuple[list[dict], str]:
+    """(the pick engine's line per match, the state of its file): "ok",
+    "no_file", or "stale" for a file older than the digest accepts or one nobody
+    can date (a pick is a price, and an old price is not an angle). For one
+    fixture every label is handed over, NO_EDGE included; for the slate only the
+    matches still to be played where the pick engine found something.
+
+    A VALUE line is the BETTING engine's verdict copied into the pick file
+    (`picks.build_match_pick`): its `pick` has no price stamp of its own, and
+    read like a LEAN it said the engine's real bet had a price nobody can take.
+    It is handed over as what it is (`stage`, `money`), and the paper angle the
+    pick engine keeps beside it (`lean`) as `paper_angle_beside_it`."""
+    from scripts.pipeline.notify import PICKS_MAX_AGE_H
+
+    doc = load_json_safe(UPCOMING_DIR / "picks.json")
+    if not isinstance(doc, dict) or not doc:
+        return [], "no_file"
+    try:
+        written = datetime.fromisoformat(str(doc.get("generated_at") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return [], "stale"
+    if written.tzinfo is None:
+        written = written.replace(tzinfo=timezone.utc)
+    if (now - written).total_seconds() > PICKS_MAX_AGE_H * 3600:
+        return [], "stale"
+
+    angles = []
+    for row in doc.get("picks") or []:
+        if not isinstance(row, dict) or not _of_fixture(row, fixture):
+            continue
+        label = row.get("label")
+        best = row.get("pick") if isinstance(row.get("pick"), dict) else None
+        if fixture is None and (label not in ("VALUE", "LEAN") or best is None or not _still_to_play(row, now)):
+            continue
+        angle: dict[str, Any] = {"match": row.get("match"), "date": row.get("date"), "label": label}
+        if label == "VALUE" and best is not None:
+            stage = str(row.get("stage") or "")
+            angle.update(
+                {
+                    "stage": stage or None,
+                    "bet_type": best.get("bet_type"),
+                    "selection": best.get("selection"),
+                    "model_pct": best.get("probability_pct"),
+                    "odds": best.get("odds"),
+                    "edge_pct": best.get("edge_pct"),
+                    "money": _VALUE_MONEY.get(stage, "unknown: the pick file does not say where the engine stands"),
+                }
+            )
+            beside = row.get("lean")
+            if isinstance(beside, dict):
+                angle["paper_angle_beside_it"] = _angle_view(beside, now)
+        elif best is not None:
+            angle.update(_angle_view(best, now))
+        angle["reason"] = row.get("reason")
+        angles.append(angle)
+    return angles, "ok"
+
+
+def _engine_verdicts(clubs: tuple[str, str] | None = None, day: str | None = None) -> dict:
+    """What the betting engine and the pick engine decided, from their own files
+    and nothing else: of one fixture when ``clubs`` (home, away) is given, of
+    the slate otherwise. Read, never recomputed."""
+    from scripts.betting.betting_unified import rejection_kind
+
+    fixture = (f"{clubs[0]} vs {clubs[1]}", day) if clubs else None
+    slip = load_json_safe(UPCOMING_DIR / "unified_bet_slip.json")
+    slip = slip if isinstance(slip, dict) else {}
+
+    now = now_utc()
+
+    def rows(key: str) -> list[dict]:
+        # of the slate, only what is still to be played: yesterday's match is not a bet to take
+        return [
+            row
+            for row in slip.get(key) or []
+            if isinstance(row, dict) and _of_fixture(row, fixture) and (fixture is not None or _still_to_play(row, now))
+        ]
+
+    refused = rows("near_misses")
+    angles, angles_state = _paper_angles(fixture, now)
+    verdicts: dict[str, Any] = {
+        "slip_written_at": slip.get("generated_at"),
+        "real": [_slip_selection(row) for row in rows("selected_bets")],
+        "paper": [
+            {**_slip_selection(row), "paper_reason": row.get("paper_reason") or None} for row in rows("paper_bets")
+        ],
+        "rejected": [
+            {
+                "match": row.get("match"),
+                "date": row.get("date"),
+                "market": row.get("market"),
+                "selection": row.get("selection"),
+                "model_prob": row.get("model_prob"),
+                "edge_pct": row.get("edge_pct"),
+                "min_edge": row.get("min_edge"),
+                "verdict": rejection_kind(row),
+            }
+            for row in refused[:_REJECTED_SHOWN]
+        ],
+        "rejected_count": len(refused),
+        "near_miss_count": sum(rejection_kind(row) == "near_miss" for row in refused),
+        "paper_angles": angles if fixture else angles[:_ANGLES_SHOWN],
+        "paper_angles_file": angles_state,
+        "_note": _ENGINE_NOTE,
+    }
+    if not slip:
+        verdicts["slip"] = "no slip on file: the engine has not priced the slate (it writes one at each run)"
+    elif fixture and not (verdicts["real"] or verdicts["paper"] or verdicts["rejected"]):
+        verdicts["slip"] = (
+            "the slip holds nothing on this match: not priced in its last run, or no line of it had a model and a price"
+        )
+    return verdicts
+
 
 def _tool_get_match_prediction(args: dict) -> str:
     home = args.get("home_team", "")
@@ -164,8 +473,10 @@ def _tool_get_match_prediction(args: dict) -> str:
     for p in predictions:
         p.setdefault("league", "serie_a")
 
-    # Merge predictions from all active leagues (e.g. EPL)
-    for extra_league in ["premier_league"]:
+    # Merge predictions from every other ACTIVE league (none on a Serie A-only system)
+    from config.leagues import ACTIVE_LEAGUES
+
+    for extra_league in [lg for lg in ACTIVE_LEAGUES if lg != "serie_a"]:
         extra_path = UPCOMING_DIR / f"predictions_{extra_league}.json"
         extra_raw = load_json_safe(extra_path)
         if extra_raw:
@@ -183,83 +494,73 @@ def _tool_get_match_prediction(args: dict) -> str:
     if not match:
         # List available matches to help Claude self-correct
         available = [p.get("match", "") for p in predictions[:10]]
-        return json.dumps({
-            "error": f"No prediction found for {home} vs {away}.",
-            "available_matches": available,
-            "hint": "Try using the exact match name from the available list. Format is 'Home vs Away'."
-        })
+        return json.dumps(
+            {
+                "error": f"No prediction found for {home} vs {away}.",
+                "available_matches": available,
+                "hint": "Try using the exact match name from the available list. Format is 'Home vs Away'.",
+            }
+        )
 
-    # Compute clear ensemble-average probabilities for Claude
+    # The served 1X2, the number on the page. Until 2026-12-05 this tool
+    # quoted the unweighted mean of every leg (the price and a typed factor
+    # table among them) as "the exact numbers": a third set of probabilities,
+    # on no page and scored by nothing.
     comp = match.get("component_predictions", {})
-    ens_probs = []
-    for method_data in comp.values():
-        if isinstance(method_data, dict) and "prob_H" in method_data:
-            h, d, a = method_data["prob_H"], method_data["prob_D"], method_data["prob_A"]
-            if h > 0 and d > 0:
-                ens_probs.append((h, d, a))
-    if ens_probs:
-        avg_h = round(sum(p[0] for p in ens_probs) / len(ens_probs), 3)
-        avg_d = round(sum(p[1] for p in ens_probs) / len(ens_probs), 3)
-        avg_a = round(sum(p[2] for p in ens_probs) / len(ens_probs), 3)
+    served = match.get("probabilities") or {}
+    p_home, p_draw, p_away = served.get("home"), served.get("draw"), served.get("away")
+    if None in (p_home, p_draw, p_away):
+        note = "No 1X2 on file for this match."
     else:
-        avg_h = avg_d = avg_a = 0
+        # whose number it is: the gated 1X2 model's, or (no model on file for
+        # this run) the xG models' Poisson standing in for it
+        whose = (
+            "They are the 1X2 model's"
+            if match.get("one_x_two_source") == "model"
+            else "The 1X2 model did not answer for this match, so they are the xG models' Poisson standing in for it"
+        )
+        note = (
+            f"Probabilities: {match.get('home_team')} {p_home * 100:.1f}%, Draw {p_draw * 100:.1f}%, "
+            f"{match.get('away_team')} {p_away * 100:.1f}%. Quote these EXACT numbers. {whose}; "
+            "the bookmakers' price (market_implied) has been the better forecast out of sample, so a gap "
+            "between the two is the model's opinion, not value."
+        )
 
     result = {
         "match": match.get("match"),
         "home_team": match.get("home_team"),
         "away_team": match.get("away_team"),
         "predicted_outcome": match.get("predicted_outcome"),
-        # Clear, unambiguous probabilities — Claude MUST use these exact numbers
-        "home_win_probability": avg_h,
-        "draw_probability": avg_d,
-        "away_win_probability": avg_a,
-        "_note": f"Probabilities: {match.get('home_team')} {avg_h*100:.1f}%, Draw {avg_d*100:.1f}%, {match.get('away_team')} {avg_a*100:.1f}%. Quote these EXACT numbers.",
+        "home_win_probability": p_home,
+        "draw_probability": p_draw,
+        "away_win_probability": p_away,
+        "_note": note,
+        "one_x_two_source": match.get("one_x_two_source"),
+        "market_implied": match.get("market_implied"),
         "probabilities": match.get("probabilities"),
         "confidence_level": match.get("confidence_level"),
         "home_xg": match.get("home_xg"),
         "away_xg": match.get("away_xg"),
         "component_methods": comp,
-        "strategy": match.get("strategy"),
     }
 
-    # Inject betting info
-    slip = load_json_safe(UPCOMING_DIR / "unified_bet_slip.json")
+    # What the engine decided on this match: the one source of anything the
+    # answer may call a bet (the prompt's Rule 7 names these fields)
     h_canon = _resolve_team(home)
     a_canon = _resolve_team(away)
-    match_bets = [
-        b for b in slip.get("selected_bets", [])
-        if h_canon and a_canon and h_canon in b.get("match", "") and a_canon in b.get("match", "")
-    ]
-    if match_bets:
-        result["value_bets"] = [
-            {"market": b["market"], "selection": b["selection"],
-             "odds": b.get("best_odds"), "edge_pct": b.get("edge_pct"),
-             "bookmaker": b.get("best_bookmaker")}
-            for b in match_bets
-        ]
-
-    # Inject player analysis narrative
-    pa = load_json_safe(UPCOMING_DIR / "player_analysis.json")
-    for m in pa.get("matches", []):
-        if m.get("home_team") == h_canon and m.get("away_team") == a_canon:
-            result["player_analysis"] = m.get("analysis_summary", "")
-            result["home_strength"] = m.get("home_strength")
-            result["away_strength"] = m.get("away_strength")
-            result["key_factors"] = m.get("key_factors", [])
-            break
-
-    # Inject sentiment narrative
-    sa = load_json_safe(UPCOMING_DIR / "sentiment_analysis.json")
-    for m in sa.get("matches", []):
-        if m.get("home_team") == h_canon and m.get("away_team") == a_canon:
-            result["sentiment"] = m.get("analysis", m.get("summary", ""))
-            break
+    result["engine"] = _engine_verdicts(
+        clubs=(str(match.get("home_team")), str(match.get("away_team"))), day=match.get("date")
+    )
 
     # Inject goal predictions (detailed)
     goals = load_json_safe(UPCOMING_DIR / "goal_predictions.json")
     match_str = f"{h_canon} vs {a_canon}"
     if isinstance(goals, dict):
-        for key, m in (goals.get("predictions", {}).items() if isinstance(goals.get("predictions"), dict) else enumerate(goals.get("predictions", []))):
+        for key, m in (
+            goals.get("predictions", {}).items()
+            if isinstance(goals.get("predictions"), dict)
+            else enumerate(goals.get("predictions", []))
+        ):
             m_data = m if isinstance(m, dict) else {}
             if m_data.get("home_team") == h_canon or match_str in str(m_data.get("match", "")):
                 result["goal_predictions"] = {
@@ -269,73 +570,32 @@ def _tool_get_match_prediction(args: dict) -> str:
                     "over_1_5": m_data.get("over_1_5"),
                     "over_2_5": m_data.get("over_2_5"),
                     "over_3_5": m_data.get("over_3_5"),
-                    "factors": m_data.get("factors", []),
+                    # which trained O/U line the total and the other lines were read from
+                    "total_from_line": m_data.get("total_from_line"),
                 }
                 break
 
-    # Inject BTTS predictions
-    btts = load_json_safe(UPCOMING_DIR / "btts_predictions.json", default=[])
-    if isinstance(btts, list):
-        for m in btts:
-            if h_canon in m.get("match", "") and a_canon in m.get("match", ""):
-                result["btts"] = {
-                    "btts_yes": m.get("btts_yes"),
-                    "btts_no": m.get("btts_no"),
-                    "expected_home_goals": m.get("expected_home_goals"),
-                    "expected_away_goals": m.get("expected_away_goals"),
-                }
-                break
+    # Both teams to score: the extended-markets row (the xG models' score matrix,
+    # scored at the base rate). Cards, corners and handicap margins have no model.
+    ext = load_json_safe(UPCOMING_DIR / "extended_markets.json")
+    ext_row = (ext.get("matches") or {}).get(match_str) if isinstance(ext, dict) else None
+    bt = (ext_row or {}).get("btts") or {}
+    if (bt.get("yes") or {}).get("prob") is not None:
+        result["btts"] = {
+            "btts_yes": bt["yes"]["prob"],
+            "btts_no": (bt.get("no") or {}).get("prob"),
+            "note": "base-rate grade: not an edge",
+        }
 
-    # Inject corners predictions
-    corners = load_json_safe(UPCOMING_DIR / "corners_predictions.json", default=[])
-    if isinstance(corners, list):
-        for m in corners:
-            if h_canon in m.get("match", "") and a_canon in m.get("match", ""):
-                result["corners"] = {
-                    "expected_corners": m.get("expected_corners"),
-                    "expected_home": m.get("expected_home_corners"),
-                    "expected_away": m.get("expected_away_corners"),
-                    "over_8_5": m.get("over_8_5"),
-                    "over_9_5": m.get("over_9_5"),
-                    "over_10_5": m.get("over_10_5"),
-                }
-                break
+    # Inject lineups (confirmed or predicted). A team sheet is its match's for half a day
+    # (lineup_fetcher.fresh_sheets): the file keeps a sheet until a later run replaces it, and
+    # the same two clubs meet again, so one read by the clubs' names alone was last round's.
+    from scraper.lineup_fetcher import fresh_sheets
 
-    # Inject cards predictions
-    cards = load_json_safe(UPCOMING_DIR / "cards_predictions.json", default=[])
-    if isinstance(cards, list):
-        for m in cards:
-            if h_canon in m.get("match", "") and a_canon in m.get("match", ""):
-                result["cards"] = {
-                    "expected_cards": m.get("expected_cards"),
-                    "expected_home": m.get("expected_home_cards"),
-                    "expected_away": m.get("expected_away_cards"),
-                    "over_3_5": m.get("over_3_5"),
-                    "over_4_5": m.get("over_4_5"),
-                }
-                break
-
-    # Inject margin predictions
-    margins = load_json_safe(UPCOMING_DIR / "margin_predictions.json")
-    if isinstance(margins, dict):
-        for key, m in (margins.get("predictions", {}).items() if isinstance(margins.get("predictions"), dict) else enumerate(margins.get("predictions", []))):
-            m_data = m if isinstance(m, dict) else {}
-            if m_data.get("home_team") == h_canon or match_str in str(m_data.get("match", "")):
-                result["margin"] = {
-                    "expected_margin": m_data.get("expected_margin"),
-                    "home_rating": m_data.get("home_rating"),
-                    "away_rating": m_data.get("away_rating"),
-                    "handicap_probs": m_data.get("handicap_probs"),
-                    "factors": m_data.get("factors", []),
-                }
-                break
-
-    # Inject lineups (confirmed or predicted)
-    confirmed = load_json_safe(UPCOMING_DIR / "confirmed_lineups.json")
-    conf_matches = confirmed.get("matches", {})
+    conf_matches = fresh_sheets(UPCOMING_DIR / "confirmed_lineups.json")
     lineup_found = False
     for key, lu in conf_matches.items():
-        if h_canon in key and a_canon in key:
+        if key == f"{h_canon} vs {a_canon}":
             home_lu = lu.get("home_lineup", [])
             away_lu = lu.get("away_lineup", [])
             result["lineups"] = {
@@ -356,43 +616,164 @@ def _tool_get_match_prediction(args: dict) -> str:
             if h_canon in key and a_canon in key:
                 home_data = lu.get("home_lineup", {})
                 away_data = lu.get("away_lineup", {})
-                if isinstance(home_data, dict):
+                if isinstance(home_data, dict) and isinstance(away_data, dict):
                     result["lineups"] = {
                         "source": "predicted",
-                        "home_formation": home_data.get("formation"),
-                        "home_lineup": home_data.get("predicted_xi", []),
-                        "home_unavailable": home_data.get("unavailable", []),
-                        "away_formation": away_data.get("formation") if isinstance(away_data, dict) else None,
-                        "away_lineup": away_data.get("predicted_xi", []) if isinstance(away_data, dict) else away_data,
-                        "away_unavailable": away_data.get("unavailable", []) if isinstance(away_data, dict) else [],
+                        # no passed gate = no start_pct on a man: the eleven is listed, nothing is claimed for it
+                        "start_pct_measured": bool((predicted.get("gate") or {}).get("1", {}).get("passed")),
+                        **{
+                            f"{side}_{key}": value
+                            for side, data in (("home", home_data), ("away", away_data))
+                            for key, value in _predicted_side(data).items()
+                        },
                     }
-                elif isinstance(home_data, list):
-                    result["lineups"] = {
-                        "source": "predicted",
-                        "home_lineup": home_data[:11],
-                        "away_lineup": away_data[:11] if isinstance(away_data, list) else away_data,
-                    }
-                break
-
-    # Inject bookmaker analysis (sharp vs soft consensus)
-    bk = load_json_safe(UPCOMING_DIR / "bookmaker_analysis.json")
-    bk_matches = bk.get("matches", [])
-    if isinstance(bk_matches, list):
-        for m in bk_matches:
-            if h_canon in m.get("match", "") and a_canon in m.get("match", ""):
-                result["bookmaker_analysis"] = {
-                    "sharp_consensus": m.get("sharp_consensus"),
-                    "soft_consensus": m.get("soft_consensus"),
-                    "divergence": m.get("divergence"),
-                    "sharp_direction": m.get("sharp_direction"),
-                    "outliers": m.get("outliers"),
-                }
                 break
 
     return json.dumps(result, default=str)
 
 
+# ---------------------------------------------------------------------------
+# The match record: what a tool reads, and why it has nothing to show
+# ---------------------------------------------------------------------------
+
+# The tables keep the paths they had before the rebuild; every row is ESPN's
+# (CLAUDE.md, "2026-12 rebuild"). Until 2026-12-05 the player and team tools
+# read four other sources' files, none of which exists any more, each inside a
+# broad ``except``: a question came back "not found", or as a table of dashes
+# and zeros beside another man's market value.
+_RECORD_TABLES = {
+    "players": ("external", "sofascore", "player_match_stats.parquet"),
+    "incidents": ("external", "sofascore", "match_incidents.parquet"),
+    "matches": ("parsed", "matches.parquet"),
+}
+_PLAYER_COLUMNS = ("season", "date", "team", "match_id", "player_id", "player_name", "minutes", "is_starter")
+_MATCH_COLUMNS = ("match_date", "home_team", "away_team", "home_score", "away_score")
+_UNREADABLE = "Say that this could not be read; do not fill it in from memory."
+_RECORD_NOTE = (
+    "Every number is the match record's (Serie A league matches; xG and xA are our own shot model's) or a dated "
+    "Transfermarkt page's. null or '-' = the record holds no value: say it is not on file, never 0. The record "
+    "counts goals, assists, shots, shots on target, fouls, fouls drawn, offsides, cards, a keeper's saves and "
+    "goals conceded, minutes and starts, and nothing else per player."
+)
+
+
+class RecordUnreadable(Exception):
+    """A table of the match record is not on disk, could not be read or lacks a
+    column the tool needs. The message says which."""
+
+
+def _record_table(name: str, needs: tuple[str, ...] = ()):
+    """One table of the match record, read again only when it was rewritten.
+
+    Raises ``RecordUnreadable`` with the reason: a tool that has nothing to
+    show says which of "nothing there" and "could not read it" happened. A
+    table with no rows is a build that went wrong, not a league nobody played
+    in. The frame is shared with every other reader: never assign into it."""
+    from scripts.analysis.player_history import _table
+
+    where = "/".join(("data", *_RECORD_TABLES[name]))
+    try:
+        frame = _table(DATA_DIR.joinpath(*_RECORD_TABLES[name]))
+    except FileNotFoundError:
+        raise RecordUnreadable(f"{where} is not on disk") from None
+    except Exception as e:  # noqa: BLE001 - pyarrow raises its own types for a damaged file
+        raise RecordUnreadable(f"{where} could not be read: {e}") from e
+    missing = [column for column in needs if column not in frame.columns]
+    if missing:
+        raise RecordUnreadable(f"{where} has no column {', '.join(missing)}")
+    if frame.empty:
+        raise RecordUnreadable(f"{where} holds no rows")
+    return frame
+
+
+def _latest_season(players) -> str | None:
+    """The latest season the player table has a match in. A row there is a man
+    who played, so this is a season with results: in August the calendar's
+    season (``get_current_season``) has none yet."""
+    seasons = players["season"].dropna().astype(str)
+    return str(seasons.max()) if len(seasons) else None
+
+
+def _club_in_record(query: str, frame) -> str | None:
+    """A club as the record names it: one of this season's (``_resolve_team``),
+    or any club with a row in ``frame``. A club that went down is still seasons
+    of matches, and a player's own history names it."""
+    from config.team_names import normalize_team
+
+    club = _resolve_team(query)
+    if club:
+        return club
+    name = normalize_team(query)
+    return name if name and (frame["team"] == name).any() else None
+
+
+def _rows_of_match(frame, match_id):
+    """One match's rows of a record table. The shots table types its match id
+    as a string and the others as an int (build_espn_record.TABLES): the
+    column's own dtype decides how the id is compared."""
+    import pandas as pd
+
+    key = int(match_id) if pd.api.types.is_integer_dtype(frame["match_id"]) else str(match_id)
+    return frame[frame["match_id"] == key]
+
+
+# What the team tool says of each scorer: the player page's own totals.
+_SCORER_KEYS = ("matches", "starts", "minutes", "goals", "assists", "xg", "xa", "total_shots", "goals_per_90")
+
+
+def _club_scorers(players, team: str, season: str) -> list[dict]:
+    """Every man with a league match for ``team`` in ``season``, with the
+    totals his player page shows (``match_record.player_totals``), most goals
+    first. A man is his player id: two men can carry one name."""
+    from web.match_record import player_totals
+
+    rows = players[(players["season"].astype(str) == season) & (players["team"] == team)]
+    squad = []
+    for _, his in rows.sort_values("date").groupby("player_id"):
+        totals = player_totals(his, keeper=False)
+        squad.append({"player": str(his["player_name"].iloc[-1]), **{key: totals[key] for key in _SCORER_KEYS}})
+    squad.sort(key=lambda man: (-(man["goals"] or 0), -(man["assists"] or 0), man["player"]))
+    return squad
+
+
+def _club_results(matches, team: str, limit: int = 8) -> list[dict]:
+    """The club's last played league matches, newest first, from the match
+    table. A row with no score is a fixture, not a result."""
+    from web.match_record import decimal
+
+    played = matches[
+        ((matches["home_team"] == team) | (matches["away_team"] == team))
+        & matches["home_score"].notna()
+        & matches["away_score"].notna()
+    ].sort_values("match_date", ascending=False)
+    results = []
+    for _, row in played.head(limit).iterrows():
+        at_home = row["home_team"] == team
+        home, away = int(row["home_score"]), int(row["away_score"])
+        scored, conceded = (home, away) if at_home else (away, home)
+        xg_home, xg_away = decimal(row.get("home_xg")), decimal(row.get("away_xg"))
+        results.append(
+            {
+                "date": str(row["match_date"])[:10],
+                "match": f"{row['home_team']} vs {row['away_team']}",
+                "score": f"{home}-{away}",
+                "venue": "home" if at_home else "away",
+                "outcome": "win" if scored > conceded else "loss" if scored < conceded else "draw",
+                "xg_for": xg_home if at_home else xg_away,
+                "xg_against": xg_away if at_home else xg_home,
+            }
+        )
+    return results
+
+
+# current_form.json's words for a count: a page's chip, never a chat's sentence
+_FORM_LABELS = ("form_status", "home_form_status", "away_form_status")
+
+
 def _tool_get_team_detail(args: dict) -> str:
+    """A club: table row, form, this season's scorers and its last results.
+    The scorers and the results are the match record's; ``record`` says whether
+    both tables were read."""
     team_q = args.get("team", "")
     team = _resolve_team(team_q)
     if not team:
@@ -409,963 +790,258 @@ def _tool_get_team_detail(args: dict) -> str:
     # Form
     form_data = load_json_safe(UPCOMING_DIR / "current_form.json")
     team_form = form_data.get("teams", {}).get(team)
-    if team_form:
-        result["form"] = team_form
+    if isinstance(team_form, dict) and team_form:
+        # The counts, without the file's words for them (hot / cold / normal by a
+        # typed points-a-game bar): handed the label, the chat quoted it ("home
+        # form is tagged hot", 2026-12-07).
+        result["form"] = {key: value for key, value in team_form.items() if key not in _FORM_LABELS}
+        result["form"]["_note"] = (
+            "total_* and goals_* count the last `last_n` matches; home_* and away_* count the last home and "
+            "the last away matches, a different set."
+        )
 
-    # Top scorers from parquet
+    problems = []
     try:
-        import pandas as pd
-        df = pd.read_parquet(DATA_DIR / "parsed" / "player_stats.parquet")
-        current = df[df["season"] == "2025-2026"] if "season" in df.columns else df[df["match_date"] >= "2025-08-01"]
-        team_players = current[current["team"] == team]
-        if not team_players.empty:
-            agg = team_players.groupby("player").agg(
-                goals=("goals", "sum"),
-                assists=("assists", "sum"),
-                minutes=("minutes", "sum"),
-                matches=("player", "count"),
-            )
-            top_scorers = agg.sort_values("goals", ascending=False).head(5)
-            result["top_scorers"] = [
-                {"player": name, "goals": int(row["goals"]), "assists": int(row["assists"]),
-                 "minutes": int(row["minutes"]), "matches": int(row["matches"])}
-                for name, row in top_scorers.iterrows()
-            ]
-            top_assists = agg.sort_values("assists", ascending=False).head(3)
-            result["top_assisters"] = [
-                {"player": name, "assists": int(row["assists"]), "goals": int(row["goals"])}
-                for name, row in top_assists.iterrows()
-            ]
-    except Exception as e:
-        log.warning("Team top scorers lookup failed: %s", e)
-
-    # Recent results for this team
-    results_data = load_json_safe(UPCOMING_DIR / "results.json")
-    results_all = results_data.get("results", {})
-    team_results = []
-    if isinstance(results_all, dict):
-        for key, r in results_all.items():
-            if r.get("home_team") == team or r.get("away_team") == team:
-                team_results.append({
-                    "match": r.get("match"),
-                    "score": f"{r.get('home_score')}-{r.get('away_score')}",
-                    "result": r.get("result"),
-                    "date": (r.get("commence_time", "") or "")[:10],
-                })
-    if team_results:
-        result["recent_results"] = team_results
+        players = _record_table("players", _PLAYER_COLUMNS)
+        season = _latest_season(players) or get_current_season()
+        squad = _club_scorers(players, team, season)
+        result["scorers_season"] = season
+        result["top_scorers"] = [man for man in squad if man["goals"]][:5]
+        result["top_assisters"] = [
+            {key: man[key] for key in ("player", "assists", "goals", "xa", "minutes")}
+            for man in sorted(squad, key=lambda man: -(man["assists"] or 0))
+            if man["assists"]
+        ][:3]
+    except RecordUnreadable as e:
+        problems.append(f"scorers: {e}")
+    try:
+        result["recent_results"] = _club_results(_record_table("matches", _MATCH_COLUMNS), team)
+    except RecordUnreadable as e:
+        problems.append(f"recent results: {e}")
+    result["record"] = "unreadable" if problems else "ok"
+    if problems:
+        result["record_detail"] = f"{'; '.join(problems)}. {_UNREADABLE}"
+    result["_note"] = _RECORD_NOTE
 
     return json.dumps(result, default=str)
 
 
-def _normalize_name(name: str) -> str:
-    """Strip accents and normalize for fuzzy player name matching."""
-    import unicodedata
-    # Manual mapping for chars that NFKD doesn't decompose (Turkish, etc.)
-    _EXTRA = str.maketrans("ıİşŞğĞçÇöÖüÜ", "iIssgGcCoOuU")
-    nfkd = unicodedata.normalize("NFKD", name.translate(_EXTRA))
-    return "".join(c for c in nfkd if not unicodedata.combining(c)).lower().strip()
+# How much of the player page's payload a chat answer is handed.
+_LAST_MATCHES = 8
+_CANDIDATES = 8  # of the men an ambiguous question could mean; the rest are counted
+_LOG_KEYS = (
+    "date",
+    "is_starter",
+    "minutes",
+    "goals",
+    "assists",
+    "total_shots",
+    "shots_on_target",
+    "xg",
+    "xa",
+    "yellow_cards",
+    "red_cards",
+)
+_SEASON_KEYS = ("season", "matches", "starts", "minutes", "goals", "assists", "xg", "xa")
+_KEEPER_LOG_KEYS = ("saves", "goals_conceded")
+_KEEPER_KEYS = (*_KEEPER_LOG_KEYS, "clean_sheets")
+_PLAYER_NOTE = (
+    _RECORD_NOTE + " season_stats is his last season with a league match (played_this_season: is it the current "
+    "one). A per-90 rate is null under ninety minutes. market_value_season dates the value; contract_until is "
+    "this season's squad page only; arrival is his own signing at his current club. No wage data."
+)
 
 
-def _player_name_match(series, query: str):
-    """Match player names with accent-insensitive, multi-word search."""
-    import pandas as pd
-    query_norm = _normalize_name(query)
-    words = query_norm.split()
+def _name_words(name) -> tuple[str, ...]:
+    """A name as the words a question is matched on: no case, no accents, the
+    letters no accent can be stripped from spelled plainly (``lineup_predictor.
+    _fold``: Højlund is "hojlund", Yıldız "yildiz"), a hyphen is a space and an
+    apostrophe nothing (M'Bala is "mbala")."""
+    from scripts.prediction.lineup_predictor import _fold
 
-    # Normalize the entire series once
-    normalized = series.apply(lambda x: _normalize_name(str(x)) if pd.notna(x) else "")
-
-    # All words must appear in the normalized name
-    mask = pd.Series(True, index=series.index)
-    for word in words:
-        mask = mask & normalized.str.contains(word, na=False)
-    return mask
+    return tuple(_fold(name).replace("-", " ").replace("'", "").replace("\u2019", "").split())
 
 
-def played_bracket_context(res, national_team, next_match_date) -> str:
-    """Describe who the winner of the team's next match would face, asserting ONLY
-    resolved results. If the other same-round tie is unplayed, name it as unresolved
-    ('the France/Spain winner') — never state an outcome the results file hasn't
-    recorded. Guards against the user being ahead of our data (they may know Spain
-    won before international_results.csv does)."""
-    import pandas as pd
-    try:
-        nd = pd.to_datetime(next_match_date)
-        # other matches within ±1 day of this fixture = same knockout round
-        same_round = res[
-            (res["date"] >= nd - pd.Timedelta(days=1))
-            & (res["date"] <= nd + pd.Timedelta(days=1))
-        ]
-        others = same_round[
-            (same_round["home_team"] != national_team)
-            & (same_round["away_team"] != national_team)
-            & same_round["home_team"].notna()
-        ]
-        if others.empty:
-            return ""
-        o = others.iloc[0]
-        h, a = o["home_team"], o["away_team"]
-        if pd.notna(o.get("home_score")) and pd.notna(o.get("away_score")):
-            # resolved — name the actual winner
-            hs, as_ = int(o["home_score"]), int(o["away_score"])
-            winner = h if hs > as_ else (a if as_ > hs else None)
-            if winner:
-                return (
-                    f"The other same-round tie ({h} vs {a}) is RESOLVED: {winner} won "
-                    f"({hs}-{as_}), so the winner of this match would face {winner} next."
-                )
-            return f"The other same-round tie {h} vs {a} finished level ({hs}-{as_}, decided on/after)."
-        # unresolved — do NOT assert a winner even if the user claims one
-        return (
-            f"The other same-round tie ({h} vs {a}) has NOT been played/recorded in our "
-            f"data yet, so the winner of this match would face the {h}/{a} winner — do not "
-            f"state which of them advances unless our results file shows the score."
+def _fits(asked: tuple[str, ...], words: tuple[str, ...]) -> bool:
+    """Is every word of the question in the name? A single letter is an
+    initial: it stands for a word of the name that begins with it."""
+    return all(any(word.startswith(one) for word in words) if len(one) == 1 else one in words for one in asked)
+
+
+def _find_player(record, query: str, team: str | None, season: str | None):
+    """Who a chat question means: ``((club, name as the record lists him), [])``,
+    or ``(None, the men it could mean)``, the one who played last first.
+
+    A page link carries a name the record wrote; a chat question is free text
+    over three thousand names, so this is stricter than the page's matcher. A
+    man fits when every word of the question is in his name, and the answer is
+    a man only when one man is left, asked in this order:
+
+    1. the men listed under exactly these words with a match in ``season``;
+    2. the men listed under exactly these words whenever they played, together
+       with the men of ``season`` the words fit;
+    3. everybody the words fit.
+
+    More than one at a step names them all and picks nobody: "Martinez" at
+    Inter is Lautaro and Josep (the old lookup answered with one man's matches
+    beside the other's market value), "Robinho" is the one who stopped in 2014
+    and Robinho Junior, "Lopez" is seven men. A man is his player id; one name
+    on two ids (13 in the record) is two men.
+
+    With a club the page's rule comes first: a name as the record writes it is
+    the man who played there last under it. Every man is reached by his own
+    name and a club of his (measured on all 3,152), also "Pedro" at Fiorentina,
+    whose whole name is one word of a later team-mate's."""
+    asked = _name_words(query)
+    pool = record if team is None else record[record["team"] == team]
+    if not asked or pool.empty:
+        return None, []
+    latest = (
+        pool[["player_id", "player_name", "team", "date", "season"]]
+        .sort_values("date")
+        .groupby("player_id")
+        .tail(1)
+        .sort_values("date", ascending=False)
+    )
+    fits = []
+    for row in latest.itertuples(index=False):
+        words = _name_words(row.player_name)
+        if _fits(asked, words):
+            fits.append(
+                {
+                    "name": str(row.player_name),
+                    "team": str(row.team),
+                    "last_match": str(row.date)[:10],
+                    "exact": words == asked,
+                    "now": str(row.season) == season,
+                }
+            )
+    exact = [man for man in fits if man["exact"]]
+    if team is not None and exact:
+        return (exact[0]["team"], exact[0]["name"]), []
+    for men in ([man for man in exact if man["now"]], [man for man in fits if man["exact"] or man["now"]], fits):
+        if len(men) == 1:
+            return (men[0]["team"], men[0]["name"]), []
+        if men:
+            return None, [{key: man[key] for key in ("name", "team", "last_match")} for man in men]
+    return None, []
+
+
+def _scoreline(match: dict) -> str:
+    """ "Inter 2-1 Parma" from a line of the page's match log; the two clubs
+    alone when the record holds no score for the match."""
+    home, away = match["home_score"], match["away_score"]
+    score = "vs" if home is None or away is None else f"{home}-{away}"
+    return f"{match['home_team']} {score} {match['away_team']}"
+
+
+def _player_answer(query: str, page: dict) -> dict:
+    """The player page's payload as a chat answer is handed it: the same
+    numbers, the log cut to his last matches, one line per season at a club."""
+    profile = page["player"]
+    keeper = bool(profile.get("is_gk"))
+    answer: dict[str, Any] = {
+        "query": query,
+        "record": page["record"],
+        "transfermarkt": page["transfermarkt"],
+        "_note": _PLAYER_NOTE,
+        "current_season": page["current_season"],
+        "player": profile,
+    }
+    if page.get("transfermarkt_arrival"):
+        answer["transfermarkt_arrival"] = page["transfermarkt_arrival"]
+    if page["record"] != "ok":
+        answer["record_detail"] = (
+            f"The match record holds no league match of a player called '{profile['name']}' at {profile['team']}. "
+            "Say so. Anything under `player` is his club's Transfermarkt squad page."
         )
-    except Exception:  # noqa: BLE001
-        return ""
+        return answer
+
+    stats = page["season_stats"]
+    career = page["career"]
+    extra = _KEEPER_KEYS if keeper else ()
+    answer["played_this_season"] = stats.get("season") == page["current_season"]
+    answer["season_stats"] = stats
+    answer["last_matches"] = [
+        {"match": _scoreline(match), **{key: match[key] for key in _LOG_KEYS + (_KEEPER_LOG_KEYS if keeper else ())}}
+        for match in page["match_log"][:_LAST_MATCHES]
+    ]
+    answer["last_10_matches"] = {key: career["recent"].get(key) for key in _SEASON_KEYS[1:] + extra}
+    answer["career"] = {key: value for key, value in career.items() if key != "recent"}
+    answer["seasons_without_a_league_match"] = [season for gap in page["career_gaps"] for season in gap["seasons"]]
+    answer["market_value_history"] = page["market_value_history"]
+    # last: a long career is cut from the end (Telegram at 6,000 characters), and
+    # what goes is the oldest seasons of the oldest club
+    answer["clubs"] = [
+        {
+            "team": club["team"],
+            "first_season": club["first_season"],
+            "last_season": club["last_season"],
+            "matches": club["total_matches"],
+            "seasons": [{key: line.get(key) for key in _SEASON_KEYS + extra} for line in club["by_season"]],
+        }
+        for club in page["career_history"]
+    ]
+    return answer
 
 
 def _tool_get_player_stats(args: dict) -> str:
-    player_q = args.get("player", "").lower().strip()
-    team_q = args.get("team", "").strip()
-    if not player_q:
+    """One player, from the match record: the payload his page is built from
+    (``web.match_record.player_payload``), cut to what a chat answer needs.
+
+    ``record`` in the answer is "ok", "no_player", "ambiguous" (the question
+    is not one man's name: who it could be is listed, nobody is picked) or
+    "unreadable"."""
+    from web.match_record import player_payload
+
+    query = str(args.get("player") or "").strip()
+    team_q = str(args.get("team") or "").strip()
+    if not query:
         return json.dumps({"error": "Please provide a player name."})
 
-    result: dict[str, Any] = {"query": args.get("player")}
-
-    # 1. Season stats from player_stats.parquet (141 columns, per-match)
     try:
-        import pandas as pd
-        df = pd.read_parquet(DATA_DIR / "parsed" / "player_stats.parquet")
-        # Current season
-        current = df[df["season"] == "2025-2026"] if "season" in df.columns else df[df["match_date"] >= "2025-08-01"]
+        record = _record_table("players", _PLAYER_COLUMNS)
+    except RecordUnreadable as e:
+        return json.dumps({"query": query, "record": "unreadable", "record_detail": f"{e}. {_UNREADABLE}"})
+    team = _club_in_record(team_q, record) if team_q else None
+    if team_q and not team:
+        return json.dumps({"query": query, "error": f"No club called '{team_q}' in the match record."})
 
-        # Fuzzy search by player name (accent-insensitive, multi-word)
-        mask = _player_name_match(current["player"], player_q)
-        if team_q:
-            team_resolved = _resolve_team(team_q)
-            if team_resolved:
-                mask = mask & (current["team"] == team_resolved)
-
-        player_rows = current[mask]
-
-        if not player_rows.empty:
-            # Get canonical player name (most common match)
-            player_name = player_rows["player"].mode().iloc[0]
-            team_name = player_rows["team"].mode().iloc[0]
-            player_rows = player_rows[player_rows["player"] == player_name]
-
-            total_matches = len(player_rows)
-            total_minutes = player_rows["minutes"].sum()
-            per90 = total_minutes / 90 if total_minutes > 0 else 1
-
-            season_stats = {
-                "player": player_name,
-                "team": team_name,
-                "position": player_rows["position"].mode().iloc[0] if "position" in player_rows.columns and not player_rows["position"].isna().all() else "?",
-                "matches": total_matches,
-                "minutes": int(total_minutes),
-                "goals": int(player_rows["goals"].sum()),
-                "assists": int(player_rows["assists"].sum()),
-                # FBref xG in the parsed parquet is often broken (sums to 0.0 even
-                # for a striker with goals+shots). A 0.0 next to real shots is a
-                # DATA GAP, not reality — null it so the model uses Understat's real
-                # xG (surfaced in understat_history) instead of quoting a false 0.0.
-                "xg": (
-                    round(player_rows["xg"].sum(), 2)
-                    if "xg" in player_rows.columns and player_rows["xg"].sum() > 0
-                    else None
-                ),
-                "xa": (
-                    round(player_rows["xg_assist"].sum(), 2)
-                    if "xg_assist" in player_rows.columns and player_rows["xg_assist"].sum() > 0
-                    else None
-                ),
-                "shots": int(player_rows["shots"].sum()) if "shots" in player_rows.columns else None,
-                "shots_on_target": int(player_rows["shots_on_target"].sum()) if "shots_on_target" in player_rows.columns else None,
-                "yellow_cards": int(player_rows["cards_yellow"].sum()) if "cards_yellow" in player_rows.columns else None,
-                "red_cards": int(player_rows["cards_red"].sum()) if "cards_red" in player_rows.columns else None,
-                "tackles_won": int(player_rows["tackles_won"].sum()) if "tackles_won" in player_rows.columns else None,
-                "interceptions": int(player_rows["interceptions"].sum()) if "interceptions" in player_rows.columns else None,
-                "goals_per_90": round(player_rows["goals"].sum() / per90, 2),
-                "assists_per_90": round(player_rows["assists"].sum() / per90, 2),
+    found, candidates = _find_player(record, query, team, _latest_season(record))
+    if found is None and candidates:
+        return json.dumps(
+            {
+                "query": query,
+                "record": "ambiguous",
+                "candidates": candidates[:_CANDIDATES],
+                **({"more_candidates": len(candidates) - _CANDIDATES} if len(candidates) > _CANDIDATES else {}),
+                "record_detail": "The record has no single player of exactly this name; `candidates` lists who it "
+                "could be. Ask which one is meant, or call again with a candidate's full name (and `team` when two "
+                "share it). Do not pick one and do not mix their numbers.",
+            },
+            default=str,
+        )
+    if found is None and team is None:
+        return json.dumps(
+            {
+                "query": query,
+                "record": "no_player",
+                "record_detail": f"The match record holds no player called '{query}'. Say so. A signing with no "
+                "league match yet is only on his club's squad page: call again with `team`.",
             }
-            result["season_stats"] = season_stats
-
-            # Recent form (last 5 matches)
-            recent = player_rows.sort_values("match_date", ascending=False).head(5)
-            result["recent_form"] = [
-                {
-                    "date": str(r["match_date"])[:10],
-                    "minutes": int(r["minutes"]),
-                    "goals": int(r["goals"]),
-                    "assists": int(r["assists"]),
-                    "shots": int(r.get("shots", 0)),
-                    "xg": round(r.get("xg", 0), 2),
-                }
-                for _, r in recent.iterrows()
-            ]
-
-            # Compare to teammates — is this the best player?
-            team_players = current[current["team"] == team_name]
-            team_agg = team_players.groupby("player").agg(
-                goals=("goals", "sum"),
-                assists=("assists", "sum"),
-                minutes=("minutes", "sum"),
-            ).sort_values("goals", ascending=False)
-            rank_goals = list(team_agg.index).index(player_name) + 1 if player_name in team_agg.index else None
-            team_agg_assists = team_agg.sort_values("assists", ascending=False)
-            rank_assists = list(team_agg_assists.index).index(player_name) + 1 if player_name in team_agg_assists.index else None
-            result["team_ranking"] = {
-                "goals_rank": rank_goals,
-                "assists_rank": rank_assists,
-                "total_players": len(team_agg),
-                "team_top_scorer": team_agg.index[0],
-                "team_top_scorer_goals": int(team_agg.iloc[0]["goals"]),
-            }
-    except Exception as e:
-        log.warning("Player parquet lookup failed: %s", e)
-
-    # 2. Per-match detailed performance from Sofascore (80 columns, includes today)
-    try:
-        import pandas as pd
-        sof_path = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
-        if sof_path.exists():
-            sof = pd.read_parquet(sof_path)
-            sof_mask = _player_name_match(sof["player_name"], player_q)
-            if team_q:
-                team_resolved = _resolve_team(team_q)
-                if team_resolved:
-                    sof_mask = sof_mask & (sof["team"] == team_resolved)
-            sof_rows = sof[sof_mask]
-            if not sof_rows.empty:
-                player_name_sof = sof_rows["player_name"].mode().iloc[0]
-                sof_rows = sof_rows[sof_rows["player_name"] == player_name_sof]
-
-                # Last 5 detailed match performances
-                recent_sof = sof_rows.sort_values("date", ascending=False).head(5)
-                # Pre-render recent form as markdown table to prevent hallucination
-                form_header = "| Date | Opponent | Min | Rating | G | A | xG | Shots | SoT | KeyP |"
-                form_sep = "|------|----------|-----|--------|---|---|-----|-------|-----|------|"
-                form_rows = [form_header, form_sep]
-                for _, r in recent_sof.iterrows():
-                    rating = round(float(r.get("rating", 0)), 1) if pd.notna(r.get("rating")) else "-"
-                    xg = round(float(r.get("xg", 0)), 2) if pd.notna(r.get("xg")) else "-"
-                    venue = "H" if r.get("is_home") else "A"
-                    form_rows.append(
-                        f"| {str(r.get('date', ''))[:10]} | {r.get('opponent', '')} ({venue}) "
-                        f"| {int(r.get('minutes', 0))} | **{rating}** "
-                        f"| {int(r.get('goals', 0))} | {int(r.get('assists', 0))} "
-                        f"| {xg} | {int(r.get('total_shots', 0))} "
-                        f"| {int(r.get('shots_on_target', 0))} | {int(r.get('key_passes', 0))} |"
-                    )
-                latest_rating = round(float(recent_sof.iloc[0].get("rating", 0)), 1) if pd.notna(recent_sof.iloc[0].get("rating")) else "?"
-                result["match_performances"] = (
-                    f"EXACT DATA — DO NOT MODIFY THESE NUMBERS.\n"
-                    f"Latest match rating: {latest_rating}\n\n"
-                    + "\n".join(form_rows)
-                )
-
-                # Season-aggregate advanced Sofascore stats (2025-26 only). sof_rows
-                # spans ALL seasons (2017→2026), so scope to the current season before
-                # summing or a 30-year-old's career totals would leak in. These are the
-                # role-defining numbers the tool didn't surface: passing volume, defensive
-                # work rate, duels/aerials, creativity (big chances), and GK saves — all
-                # 100%-filled columns, verified. Per-90 where volume matters.
-                try:
-                    cur_sof = sof_rows[sof_rows["date"] >= "2025-08-01"] if "date" in sof_rows.columns else sof_rows
-                    if not cur_sof.empty:
-                        smin = float(cur_sof["minutes"].sum())
-                        p90 = smin / 90 if smin > 0 else 1
-
-                        def _ssum(col):
-                            return float(cur_sof[col].sum()) if col in cur_sof.columns else 0.0
-
-                        def _savg(col):
-                            return round(float(cur_sof[col].mean()), 2) if col in cur_sof.columns and cur_sof[col].notna().any() else None
-
-                        acc_p = _ssum("accurate_passes")
-                        tot_p = _ssum("total_passes")
-                        d_won = _ssum("duels_won")
-                        d_lost = _ssum("duels_lost")
-                        acc_lb = _ssum("accurate_long_balls")
-                        tot_lb = _ssum("total_long_balls")
-                        adv = {
-                            "matches": int(len(cur_sof)),
-                            "minutes": int(smin),
-                            "avg_rating": _savg("rating"),
-                            # passing / involvement
-                            "accurate_passes_total": int(acc_p),
-                            "passes_per_90": round(acc_p / p90, 1),
-                            "pass_accuracy_pct": round(100 * acc_p / tot_p, 1) if tot_p > 0 else None,
-                            "long_ball_accuracy_pct": round(100 * acc_lb / tot_lb, 1) if tot_lb > 0 else None,
-                            "touches_per_90": round(_ssum("touches") / p90, 1),
-                            "ball_recoveries_per_90": round(_ssum("ball_recoveries") / p90, 2),
-                            "possession_lost_per_90": round(_ssum("possession_lost") / p90, 1),
-                            # creativity
-                            "big_chances_created": int(_ssum("big_chances_created")),
-                            "big_chances_missed": int(_ssum("big_chances_missed")),
-                            "key_passes_per_90": round(_ssum("key_passes") / p90, 2),
-                            # defensive work rate
-                            "tackles": int(_ssum("tackles")),
-                            "interceptions": int(_ssum("interceptions")),
-                            "clearances": int(_ssum("clearances")),
-                            "blocks": int(_ssum("blocks")),
-                            "tackles_plus_int_per_90": round((_ssum("tackles") + _ssum("interceptions")) / p90, 2),
-                            "errors_leading_to_goal": int(_ssum("error_to_goal")),
-                            # duels
-                            "duels_won": int(d_won),
-                            "duel_win_pct": round(100 * d_won / (d_won + d_lost), 1) if (d_won + d_lost) > 0 else None,
-                            "aerials_won": int(_ssum("aerial_won")),
-                            # discipline
-                            "fouls": int(_ssum("fouls")),
-                            "was_fouled": int(_ssum("was_fouled")),
-                        }
-                        # Goalkeeper-only: saves (populated only for keepers — ~6% of rows).
-                        saves = _ssum("saves")
-                        if saves > 0:
-                            adv["saves"] = int(saves)
-                            adv["saves_per_90"] = round(saves / p90, 2)
-                        adv["_note"] = (
-                            "Season 2025-26 Sofascore aggregates. big_chances_missed vs "
-                            "goals = finishing waste; tackles_plus_int_per_90 = defensive "
-                            "work rate; pass_accuracy_pct + touches = involvement/security; "
-                            "duel_win_pct = physical dominance; errors_leading_to_goal is a "
-                            "hard red flag. Exact numbers — do not modify."
-                        )
-                        result["season_advanced_stats"] = adv
-                except Exception as e:  # noqa: BLE001 — advanced block is enrichment; never blocks
-                    log.warning("Advanced Sofascore aggregate failed: %s", e)
-
-                # Most recent match: add full team sheet + match events
-                latest = recent_sof.iloc[0]
-                latest_match_id = latest.get("match_id")
-                latest_team = latest.get("team", "")
-                latest_date = str(latest.get("date", ""))[:10]
-
-                if latest_match_id is not None:
-                    # Full team sheet for the match
-                    teammates = sof[
-                        (sof["match_id"] == latest_match_id) &
-                        (sof["team"] == latest_team)
-                    ].sort_values("is_starter", ascending=False)
-
-                    team_sheet = []
-                    for _, tm in teammates.sort_values("rating", ascending=False).iterrows():
-                        team_sheet.append({
-                            "player": tm.get("player_name", ""),
-                            "position": tm.get("position", ""),
-                            "minutes": int(tm.get("minutes", 0)),
-                            "starter": bool(tm.get("is_starter", False)),
-                            "rating": round(float(tm.get("rating", 0)), 1) if pd.notna(tm.get("rating")) else None,
-                            "goals": int(tm.get("goals", 0)),
-                            "assists": int(tm.get("assists", 0)),
-                            "xg": round(float(tm.get("xg", 0)), 2) if pd.notna(tm.get("xg")) else None,
-                            "shots": int(tm.get("total_shots", 0)),
-                            "key_passes": int(tm.get("key_passes", 0)),
-                        })
-                    # Don't send raw team_sheet JSON — only send pre-rendered table
-                    # to prevent Haiku from fabricating different numbers
-
-                    # Pre-render markdown table — Claude MUST copy verbatim
-                    header = "| Player | Pos | Min | Rating | G | A | Shots | KeyP |"
-                    sep = "|--------|-----|-----|--------|---|---|-------|------|"
-                    rows = [header, sep]
-                    for p in team_sheet:
-                        r = p["rating"] if p["rating"] else "-"
-                        rows.append(f"| {p['player']} | {p['position']} | {p['minutes']} | **{r}** | {p['goals']} | {p['assists']} | {p['shots']} | {p['key_passes']} |")
-                    best = team_sheet[0] if team_sheet else None
-                    best_note = f"Best rated: {best['player']} ({best['rating']})" if best else ""
-                    result["latest_match_team_sheet"] = (
-                        f"VERIFIED SOFASCORE DATA — COPY THIS TABLE EXACTLY, DO NOT CHANGE ANY NUMBERS:\n"
-                        f"{best_note}\n\n"
-                        + "\n".join(rows)
-                    )
-
-                    # Match events (goals, cards, subs)
-                    inc_path = DATA_DIR / "external" / "sofascore" / "match_incidents.parquet"
-                    if inc_path.exists():
-                        try:
-                            inc = pd.read_parquet(inc_path)
-                            match_events = inc[(inc["match_id"] == latest_match_id)
-                                               & (inc["incident_type"] != "var_checked")].sort_values("minute")  # backfill marker rows are not events
-                            events = []
-                            for _, ev in match_events.iterrows():
-                                evt = {
-                                    "minute": int(ev.get("minute", 0)),
-                                    "type": ev.get("incident_type", ""),
-                                    "detail": ev.get("incident_class", ""),
-                                }
-                                if ev.get("incident_type") == "goal":
-                                    evt["scorer"] = ev.get("player_name", "")
-                                    evt["assist"] = ev.get("assist_player", "")
-                                    evt["goal_type"] = ev.get("goal_type", ev.get("incident_class", ""))
-                                elif ev.get("incident_type") == "substitution":
-                                    evt["player_in"] = ev.get("player_in_name", "")
-                                    # Infer player_out from starters who left at this minute
-                                    sub_min = int(ev.get("minute", 0))
-                                    possible_out = teammates[
-                                        (teammates["is_starter"] == True) &
-                                        (teammates["minutes"] <= sub_min + 2) &
-                                        (teammates["minutes"] >= sub_min - 2) &
-                                        (teammates["minutes"] < 90)
-                                    ]
-                                    if not possible_out.empty:
-                                        evt["player_out"] = possible_out.iloc[0].get("player_name", "")
-                                elif ev.get("incident_type") == "card":
-                                    evt["player"] = ev.get("player_name", "")
-                                    evt["card"] = ev.get("card_type", ev.get("incident_class", ""))
-                                events.append(evt)
-                            if events:
-                                result["latest_match_events"] = events
-                        except Exception:
-                            pass
-
-                    # Player's usual position vs this match position
-                    if "season_stats" in result or not sof_rows.empty:
-                        usual_pos = sof_rows["position"].mode().iloc[0] if not sof_rows["position"].isna().all() else None
-                        match_pos = latest.get("position", "")
-                        if usual_pos and match_pos and usual_pos != match_pos:
-                            result["position_change"] = {
-                                "usual": usual_pos,
-                                "today": match_pos,
-                                "note": f"Played as {match_pos} instead of usual {usual_pos}",
-                            }
-
-                # If no season stats from FBref, compute from Sofascore
-                if "season_stats" not in result:
-                    current_sof = sof_rows[sof_rows["date"] >= "2025-08-01"]
-                    if not current_sof.empty:
-                        total_min = current_sof["minutes"].sum()
-                        per90 = total_min / 90 if total_min > 0 else 1
-                        result["season_stats"] = {
-                            "player": player_name_sof,
-                            "team": current_sof["team"].mode().iloc[0],
-                            "position": current_sof["position"].mode().iloc[0] if not current_sof["position"].isna().all() else "?",
-                            "matches": len(current_sof),
-                            "minutes": int(total_min),
-                            "starts": int(current_sof["is_starter"].sum()),
-                            "goals": int(current_sof["goals"].sum()),
-                            "assists": int(current_sof["assists"].sum()),
-                            "xg": round(current_sof["xg"].sum(), 2) if "xg" in current_sof.columns else None,
-                            "xa": round(current_sof["xa"].sum(), 2) if "xa" in current_sof.columns else None,
-                            "shots": int(current_sof["total_shots"].sum()),
-                            "shots_on_target": int(current_sof["shots_on_target"].sum()),
-                            "key_passes": int(current_sof["key_passes"].sum()),
-                            "avg_rating": round(current_sof["rating"].mean(), 2) if not current_sof["rating"].isna().all() else None,
-                            "goals_per_90": round(current_sof["goals"].sum() / per90, 2),
-                            "assists_per_90": round(current_sof["assists"].sum() / per90, 2),
-                            "xg_per_90": round(current_sof["xg"].sum() / per90, 2) if "xg" in current_sof.columns else None,
-                            "shots_per_90": round(current_sof["total_shots"].sum() / per90, 2),
-                        }
-
-                # --- Availability / injury detection ---
-                try:
-                    from datetime import date as dt_date
-                    from datetime import timedelta
-                    player_team = sof_rows["team"].mode().iloc[0]
-                    current_season_sof = sof_rows[sof_rows["date"] >= "2025-08-01"]
-                    if not current_season_sof.empty:
-                        # All team match dates this season
-                        team_season = sof[(pd.to_datetime(sof["date"]) >= pd.Timestamp("2025-08-01")) & (sof["team"] == player_team)]
-                        all_team_dates = sorted(pd.to_datetime(team_season["date"]).dt.date.unique())
-                        player_dates = set(pd.to_datetime(current_season_sof["date"]).dt.date.unique())
-
-                        team_total = len(all_team_dates)
-                        player_total = len(player_dates)
-                        missed_dates = sorted([d for d in all_team_dates if d not in player_dates])
-                        matches_missed = len(missed_dates)
-
-                        availability = {
-                            "team_matches_played": team_total,
-                            "player_appearances": player_total,
-                            "matches_missed": matches_missed,
-                            "availability_pct": round(100 * player_total / team_total, 1) if team_total else 100,
-                        }
-
-                        # Find longest consecutive absence
-                        if missed_dates:
-                            streaks = []
-                            streak_start = missed_dates[0]
-                            prev = missed_dates[0]
-                            for i in range(1, len(missed_dates)):
-                                if (missed_dates[i] - prev).days <= 21:  # within ~2 matchweeks
-                                    prev = missed_dates[i]
-                                else:
-                                    streaks.append((streak_start, prev, len([d for d in missed_dates if streak_start <= d <= prev])))
-                                    streak_start = missed_dates[i]
-                                    prev = missed_dates[i]
-                            streaks.append((streak_start, prev, len([d for d in missed_dates if streak_start <= d <= prev])))
-
-                            longest = max(streaks, key=lambda s: s[2])
-                            if longest[2] >= 3:  # 3+ consecutive missed matches = significant absence
-                                availability["longest_absence"] = {
-                                    "from": str(longest[0]),
-                                    "to": str(longest[1]),
-                                    "matches_missed": longest[2],
-                                    "duration_days": (longest[1] - longest[0]).days,
-                                }
-
-                            # Current status: is the player currently absent?
-                            today = dt_date.today()
-                            last_played = max(player_dates)
-                            last_team_match = max(all_team_dates)
-
-                            if last_played < last_team_match:
-                                # Missed recent matches
-                                recent_missed = len([d for d in missed_dates if d > last_played])
-                                availability["current_status"] = "absent"
-                                availability["last_played"] = str(last_played)
-                                availability["consecutive_missed"] = recent_missed
-                                availability["days_since_last_match"] = (today - last_played).days
-                            else:
-                                # Played the most recent match
-                                if matches_missed >= 3:
-                                    availability["current_status"] = "returning"
-                                    availability["last_played"] = str(last_played)
-                                    # Find when the absence ended
-                                    pre_return_gap = [s for s in streaks if s[1] >= last_played - timedelta(days=30)]
-                                    if pre_return_gap:
-                                        gap = max(pre_return_gap, key=lambda s: s[2])
-                                        availability["returned_after"] = {
-                                            "absent_from": str(gap[0]),
-                                            "absent_to": str(gap[1]),
-                                            "matches_missed": gap[2],
-                                        }
-                                else:
-                                    availability["current_status"] = "fit"
-
-                        # --- Ground the absence REASON from the injury feed ---
-                        # The block above detects WHEN a player was absent (gap in
-                        # match dates) but not WHY. The Transfermarkt injury snapshots
-                        # (data/external/injuries/) carry injury_type + expected_return.
-                        # Attach the documented reason ONLY when a snapshot's window
-                        # overlaps the detected absence — never infer/invent a cause.
-                        try:
-                            absence = availability.get("longest_absence") or availability.get("returned_after")
-                            if absence:
-                                from datetime import date as _dt_date
-                                a_from = pd.to_datetime(absence.get("from") or absence.get("absent_from")).date()
-                                a_to = pd.to_datetime(absence.get("to") or absence.get("absent_to")).date()
-                                inj_dir = _BASE / "data" / "external" / "injuries"
-                                reason = None
-                                if inj_dir.exists():
-                                    # snapshots whose scrape date falls in/near the window
-                                    for snap in sorted(inj_dir.glob("injuries_*.parquet")):
-                                        # parse date from filename injuries_YYYY-MM-DD[...].parquet
-                                        import re as _re
-                                        m = _re.search(r"(\d{4}-\d{2}-\d{2})", snap.name)
-                                        if not m:
-                                            continue
-                                        snap_date = pd.to_datetime(m.group(1)).date()
-                                        # only snapshots inside the absence window (± a few days)
-                                        if not (a_from - timedelta(days=7) <= snap_date <= a_to + timedelta(days=7)):
-                                            continue
-                                        idf = pd.read_parquet(snap)
-                                        ncol = next((c for c in idf.columns if c.lower() in ("player_name", "name", "player")), None)
-                                        if ncol is None:
-                                            continue
-                                        # tight match: player name AND same team (guards
-                                        # "Lautaro Valenti"/Parma vs "Lautaro Martínez"/Inter)
-                                        cand = idf[_player_name_match(idf[ncol], player_q)]
-                                        if "team" in idf.columns and player_team:
-                                            cand = cand[cand["team"].astype(str).apply(
-                                                lambda t: _normalize_name(str(t)) == _normalize_name(str(player_team))
-                                                or _normalize_name(str(player_team)) in _normalize_name(str(t))
-                                            )]
-                                        cand = cand[cand.get("is_currently_out", True) == True] if "is_currently_out" in cand.columns else cand
-                                        if not cand.empty:
-                                            row = cand.iloc[0]
-                                            itype = str(row.get("injury_type", "") or "").strip()
-                                            exp_ret = row.get("expected_return")
-                                            if itype:
-                                                reason = {
-                                                    "injury_type": itype,
-                                                    "source": str(row.get("source", "transfermarkt")),
-                                                    "recorded_on": str(snap_date),
-                                                }
-                                                if pd.notna(exp_ret) and str(exp_ret).strip():
-                                                    reason["expected_return_at_time"] = str(exp_ret)[:10]
-                                                break  # first overlapping snapshot with a type wins
-                                if reason:
-                                    availability["absence_reason"] = reason
-                                else:
-                                    availability["absence_reason"] = "NOT_IN_DATA — the injury feed has no record covering this absence window; state the absence but do NOT invent a cause (do not say 'injury', 'suspension', 'rested' unless this field carries it)."
-                        except Exception as _ie:  # noqa: BLE001
-                            log.warning("Absence-reason lookup failed: %s", _ie)
-
-                        result["availability"] = availability
-                except Exception as e:
-                    log.warning("Availability analysis failed: %s", e)
-
-    except Exception as e:
-        log.warning("Sofascore player lookup failed: %s", e)
-
-    # 3. Upcoming match props from player_props.json
-    props = load_json_safe(UPCOMING_DIR / "player_props.json")
-    for match_key, match_data in props.get("matches", {}).items():
-        if isinstance(match_data, dict):
-            for p in match_data.get("players", []):
-                if isinstance(p, dict) and all(
-                    w in _normalize_name(p.get("name", "")) for w in _normalize_name(player_q).split()
-                ):
-                    result["upcoming_props"] = {
-                        "match": match_key,
-                        "name": p.get("name"),
-                        "xg_per_90": p.get("xg_per_90"),
-                        "xa_per_90": p.get("xa_per_90"),
-                        "anytime_goal_prob": p.get("anytime_goal_prob"),
-                        "anytime_fair_odds": p.get("anytime_fair_odds"),
-                        "assist_prob": p.get("assist_prob"),
-                        "shots_expected": p.get("shots_expected"),
-                        "to_be_carded_prob": p.get("to_be_carded_prob"),
-                    }
-                    break
-        if "upcoming_props" in result:
-            break
-
-    # 4. Market value + contract + salary estimate (2026-27 squad data). Lets the
-    #    assistant answer "he earns X/month, has N years left, and last season
-    #    played…" in one breath. Salary is a Capology ESTIMATE (fixed gross, excl.
-    #    bonuses) — labeled as such so the model never states it as official.
-    try:
-        import pandas as pd
-        tm_dir = DATA_DIR / "external" / "transfermarkt"
-        mv_path = tm_dir / f"market_values_{season_file_suffix()}.parquet"
-        if mv_path.exists():
-            mv = pd.read_parquet(mv_path)
-            mmask = _player_name_match(mv["player_name"], player_q)
-            if team_q:
-                tr = _resolve_team(team_q)
-                if tr and "team" in mv.columns:
-                    mmask = mmask & (mv["team"] == tr)
-            hit = mv[mmask]
-            if not hit.empty:
-                row = hit.iloc[0]
-                market = {
-                    "team": row.get("team"),
-                    "market_value_eur": int(row["market_value_eur"]) if pd.notna(row.get("market_value_eur")) else None,
-                    "age": int(row["age"]) if pd.notna(row.get("age")) else None,
-                    "contract_until": str(row["contract_until"])[:10] if pd.notna(row.get("contract_until")) else None,
-                    "nationality": row.get("nationality"),
-                }
-                # Capology salary estimate, matched by (team, fuzzy name).
-                sal_path = tm_dir / f"salaries_{season_file_suffix()}.parquet"
-                if sal_path.exists():
-                    sal = pd.read_parquet(sal_path)
-                    smask = _player_name_match(sal["player_name"], player_q)
-                    if pd.notna(row.get("team")) and "team" in sal.columns:
-                        smask = smask & (sal["team"] == row.get("team"))
-                    shit = sal[smask]
-                    if not shit.empty:
-                        s = shit.iloc[0]
-                        ann = int(s["annual_gross_eur"]) if pd.notna(s.get("annual_gross_eur")) else None
-                        market["salary_estimate"] = {
-                            "source": "Capology estimate (fixed gross, excludes bonuses — NOT an official figure)",
-                            "verified_by_capology": bool(s.get("verified")),
-                            "annual_gross_eur": ann,
-                            "monthly_gross_eur": int(s["monthly_gross_eur"]) if pd.notna(s.get("monthly_gross_eur")) else (ann // 12 if ann else None),
-                            "weekly_gross_eur": int(s["weekly_gross_eur"]) if pd.notna(s.get("weekly_gross_eur")) else (ann // 52 if ann else None),
-                            "contract_years_remaining": int(s["years_remaining"]) if pd.notna(s.get("years_remaining")) else None,
-                            "contract_expiration": str(s["contract_expiration"])[:10] if pd.notna(s.get("contract_expiration")) else None,
-                        }
-                if "salary_estimate" not in market:
-                    market["salary_note"] = (
-                        "No Capology wage estimate on file for this player — "
-                        "state that it's unavailable; do NOT invent a salary."
-                    )
-                result["market_and_salary"] = market
-            else:
-                # No current-squad row. The player may have LEFT the league (contract
-                # expired / transferred out). Check the transfers feed so we tell the
-                # user the truth ("now a free agent") instead of returning silent
-                # zeros that invite a fabricated wage/contract.
-                dep = None
-                try:
-                    tf_path = tm_dir / f"transfers_{season_file_suffix()}.parquet"
-                    if tf_path.exists():
-                        tf = pd.read_parquet(tf_path)
-                        tmask = _player_name_match(tf["player_name"], player_q)
-                        outs = tf[tmask & (tf["transfer_type"] == "out")] if "transfer_type" in tf.columns else tf[tmask]
-                        if not outs.empty:
-                            o = outs.iloc[0]
-                            dep = {
-                                "from_club": o.get("from_club"),
-                                "to_club": o.get("to_club"),
-                                "fee_text": o.get("fee_text"),
-                            }
-                except Exception:  # noqa: BLE001
-                    dep = None
-                result["market_and_salary"] = {
-                    "status": "NOT_IN_CURRENT_SQUAD",
-                    "note": (
-                        "This player is NOT in any 2026-27 Serie A squad. Do NOT "
-                        "estimate their current wage, contract, or club — we have "
-                        "no current data. If a departure is shown below, report it."
-                    ),
-                    "departure": dep,
-                }
-    except Exception as e:  # noqa: BLE001 — market/salary is enrichment; never blocks the stats answer
-        log.warning("Market/salary lookup failed: %s", e)
-
-    # 5. Understat multi-season history + xG over/under-performance. This is the
-    #    single most insightful GROUNDED analytical signal for a forward: goals
-    #    vs expected goals tells you if they're clinical or wasteful, and the
-    #    per-season rows give real "last season vs the season before" context.
-    #    Understat covers ONLY Serie A + Premier League — a Ligue 1 / Bundesliga
-    #    stint (e.g. David at Lille) simply won't appear, and that's fine: we
-    #    return what we have and never invent the gap.
-    try:
-        import pandas as pd
-        us_path = DATA_DIR / "parsed" / "understat_players.parquet"
-        if us_path.exists():
-            us = pd.read_parquet(us_path)
-            umask = _player_name_match(us["player"], player_q)
-            uhit = us[umask]
-            if not uhit.empty:
-                # canonical name = most common exact match; keep only that player
-                uname = uhit["player"].mode().iloc[0]
-                uhit = uhit[uhit["player"] == uname].sort_values("season")
-                seasons = []
-                for _, r in uhit.iterrows():
-                    g = float(r.get("goals", 0) or 0)
-                    xg = float(r.get("xg", 0) or 0)
-                    a = float(r.get("assists", 0) or 0)
-                    xa = float(r.get("xa", 0) or 0)
-                    npg = float(r.get("np_goals", 0) or 0)
-                    npxg = float(r.get("np_xg", 0) or 0)
-                    seasons.append({
-                        "season": r.get("season"),
-                        "league": r.get("league"),
-                        "team": r.get("team"),
-                        "matches": int(r.get("matches", 0) or 0),
-                        "minutes": int(r.get("minutes", 0) or 0),
-                        "goals": int(g),
-                        "xg": round(xg, 1),
-                        # + = clinical (scored more than chances warranted), − = wasteful
-                        "goals_minus_xg": round(g - xg, 1),
-                        # NON-PENALTY goals vs xG — strips penalties, the truer finishing
-                        # signal for a penalty-taker (a striker padded by spot-kicks looks
-                        # clinical on raw xG but np_goals_minus_np_xg exposes open-play form)
-                        "np_goals": int(npg),
-                        "np_xg": round(npxg, 1),
-                        "np_goals_minus_np_xg": round(npg - npxg, 1),
-                        "assists": int(a),
-                        "xa": round(xa, 1),
-                        "shots": int(r.get("shots", 0) or 0),
-                        "key_passes": int(r.get("key_passes", 0) or 0),
-                        # buildup involvement: total xG of possessions the player was in
-                        # (chain) / in but not the shot or assist (buildup) — deep playmakers
-                        "xg_chain": round(float(r.get("xg_chain", 0) or 0), 1),
-                        "xg_buildup": round(float(r.get("xg_buildup", 0) or 0), 1),
-                    })
-                result["understat_history"] = {
-                    "note": (
-                        "Understat per-season data (Serie A + Premier League only). "
-                        "goals_minus_xg > 0 = clinical, < 0 = wasteful/unlucky. "
-                        "np_goals_minus_np_xg = the same but PENALTY-STRIPPED (truer "
-                        "open-play finishing — use it for penalty-takers). xg_chain / "
-                        "xg_buildup = involvement in the buildup of chances (high = deep "
-                        "playmaker even with few goals). Use verbatim — never invent "
-                        "seasons or leagues not listed here."
-                    ),
-                    "player": uname,
-                    "seasons": seasons,
-                }
-
-                # ── Reconcile the two current-season goal counts ──────────────────────
-                # season_stats (FBref) and understat_history (Understat) are INDEPENDENT
-                # scrapes of the SAME season with different match coverage, so their goal
-                # totals routinely disagree by 1-2 (e.g. Lautaro FBref 16 vs Understat 17).
-                # Without this, the model quotes BOTH silently in adjacent sentences and
-                # contradicts itself. Hand it ONE reconciled headline number + the delta,
-                # and forbid citing both as if separate facts.
-                try:
-                    cur = next(
-                        (s for s in seasons if str(s.get("season", "")).startswith("2025")),
-                        None,
-                    )
-                    ss = result.get("season_stats")
-                    if cur and isinstance(ss, dict) and ss.get("goals") is not None:
-                        us_g, fb_g = int(cur["goals"]), int(ss["goals"])
-                        if us_g != fb_g:
-                            result["stat_reconciliation"] = (
-                                f"GOAL-COUNT SOURCE CONFLICT (2025-26): Understat says "
-                                f"{us_g} goals, the club-stats feed (FBref/Sofascore) says "
-                                f"{fb_g} — two independent scrapes with slightly different "
-                                f"match coverage. Report ONE number: use {us_g} (Understat, "
-                                f"the same source as the xG figures) as the headline goal "
-                                f"total so goals and xG are consistent, and if precision "
-                                f"matters say 'roughly {min(us_g, fb_g)}-{max(us_g, fb_g)} "
-                                f"depending on source'. Do NOT state {us_g} in one sentence "
-                                f"and {fb_g} in another as if both are separately true — "
-                                f"that reads as a contradiction. The advanced-stats block "
-                                f"may show a THIRD count ({ss.get('goals')} etc.); it is the "
-                                f"same conflict, not a new fact."
-                            )
-                except Exception as _re:  # noqa: BLE001
-                    log.warning("Goal-count reconciliation failed: %s", _re)
-    except Exception as e:  # noqa: BLE001 — Understat is enrichment; never blocks the answer
-        log.warning("Understat history lookup failed: %s", e)
-
-    # 6. World Cup 2026 tournament performance. Just played (Jun 11–Jul 19) — a
-    #    player's form/fitness/minutes there directly colours the new club season
-    #    (deep run + heavy minutes = fatigue risk; strong WC = confidence/value).
-    #    Filter to the ACTUAL tournament ("FIFA World Cup, Group X" / "…, Knockout")
-    #    — NOT the "World Cup Qual…" rows, which are a different competition.
-    try:
-        import pandas as pd
-        wc_path = DATA_DIR / "worldcup" / "sofascore_intl_player_stats.parquet"
-        if wc_path.exists():
-            wc = pd.read_parquet(wc_path)
-            if "tournament" in wc.columns:
-                is_wc = wc["tournament"].astype(str).str.startswith("FIFA World Cup, ")
-                is_qual = wc["tournament"].astype(str).str.contains("Qual", case=False, na=False)
-                wc = wc[is_wc & ~is_qual]
-                if "date" in wc.columns:
-                    wc = wc[pd.to_datetime(wc["date"], utc=True, errors="coerce") >= "2026-06-01"]
-            wmask = _player_name_match(wc["player_name"], player_q)
-            whit = wc[wmask]
-            if not whit.empty:
-                # canonical name (guards the "David" collision — 11 different Davids)
-                wname = whit["player_name"].mode().iloc[0]
-                whit = whit[whit["player_name"] == wname]
-                wmin = int(whit["minutes"].sum())
-                wmp = int(whit["match_id"].nunique()) if "match_id" in whit.columns else len(whit)
-                # NOTE: parquet goal-sum is only for the matches it captured. The AUTHORITATIVE
-                # goal count comes from the event log below — the parquet undercounts any player
-                # who scored in an uncaptured (Sofascore-banned) knockout match.
-                wgoals_parquet = int(whit["goals"].sum())
-                national_team = whit["team"].mode().iloc[0] if "team" in whit.columns else None
-                ratings = whit["rating"].dropna()
-                wavg = round(float(ratings.mean()), 1) if not ratings.empty else None
-
-                # ── Layered authoritative sourcing (per source's ONE job) ──────────────
-                # The parquet (Sofascore) lags the live bracket because the provider is
-                # IP-banned mid-tournament (measured: breaker open, 0 rows appended). So:
-                #   • GOALS      → international_goalscorers.csv (event log = ground truth)
-                #   • COUNT/DATES/BRACKET → international_results.csv (fresh, ESPN/CSV path)
-                #   • MINUTES/RATINGS/SHOTS per match → parquet only (nothing else has them)
-                # Every fact is read live and asserted ONLY when the source confirms it —
-                # never infer a score or a bracket outcome the results file hasn't recorded.
-                wc_goals_true = wgoals_parquet          # fallback if event log unreadable
-                wc_goal_source = "parquet (may undercount)"
-                wc_stale_note = ""
-                try:
-                    last_in_parquet = pd.to_datetime(
-                        whit["date"], utc=True, errors="coerce"
-                    ).max()
-                    wc_dir = DATA_DIR / "worldcup"
-
-                    # 1) TRUE goal count from the per-goal event log
-                    gc_path = wc_dir / "international_goalscorers.csv"
-                    if gc_path.exists():
-                        gc = pd.read_csv(gc_path)
-                        gc["date"] = pd.to_datetime(gc["date"], errors="coerce")
-                        gc = gc[gc["date"] >= "2026-06-01"]
-                        gmask = _player_name_match(gc["scorer"].astype(str), player_q)
-                        pl_goals = gc[gmask]
-                        if national_team and "team" in gc.columns:
-                            pl_goals = pl_goals[
-                                pl_goals["team"].astype(str).apply(
-                                    lambda t: _normalize_name(str(t)) == _normalize_name(str(national_team))
-                                )
-                                | pl_goals["team"].isna()
-                            ]
-                        # only count if we actually located this scorer's rows
-                        if not pl_goals.empty or gmask.any():
-                            wc_goals_true = int(len(pl_goals))
-                            wc_goal_source = "event log (international_goalscorers.csv)"
-
-                    # 2) TRUE match count + schedule + bracket from the results file
-                    res_path = wc_dir / "international_results.csv"
-                    if national_team and res_path.exists():
-                        res = pd.read_csv(res_path)
-                        res["date"] = pd.to_datetime(res["date"], utc=True, errors="coerce")
-                        res = res[
-                            res["tournament"].astype(str).str.contains("World Cup", na=False)
-                            & (res["date"] >= "2026-06-01")
-                        ]
-                        team_res = res[
-                            (res["home_team"] == national_team)
-                            | (res["away_team"] == national_team)
-                        ]
-                        played = team_res.dropna(subset=["home_score", "away_score"])
-                        sched = team_res[team_res["home_score"].isna()]
-                        n_played = len(played)
-                        last_played = played["date"].max() if not played.empty else None
-                        next_sched = sched["date"].min() if not sched.empty else None
-                        parts = []
-                        missing = n_played - wmp
-                        if missing > 0 or (
-                            last_played is not None
-                            and pd.notna(last_in_parquet)
-                            and last_played > last_in_parquet
-                        ):
-                            parts.append(
-                                f"DATA NOTE: {national_team} have actually PLAYED {n_played} WC "
-                                f"matches (through {str(last_played)[:10]}), but the per-match "
-                                f"detail table below only captured {wmp} of them (the stats "
-                                f"provider was blocked for the newer knockout rounds). Use "
-                                f"{wc_goals_true} as the goal count (from the goal event log), "
-                                f"NOT the sum of the partial table. The per-match minutes/ratings "
-                                f"cover only the captured matches."
-                            )
-                        if next_sched is not None and pd.notna(next_sched):
-                            nrow = sched.sort_values("date").iloc[0]
-                            opp = nrow["away_team"] if nrow["home_team"] == national_team else nrow["home_team"]
-                            # bracket context: name what's still unresolved, assert only resolved
-                            other = played_bracket_context(res, national_team, next_sched)
-                            parts.append(
-                                f"{national_team}'s NEXT WC match is still to be played: vs {opp} "
-                                f"on {str(next_sched)[:10]} — the tournament is LIVE, not finished. "
-                                f"{other}"
-                            )
-                        if parts:
-                            wc_stale_note = " ".join(parts) + " "
-                except Exception as fe:  # noqa: BLE001
-                    log.warning("WC freshness/goal cross-check failed: %s", fe)
-                # Pre-render as a markdown table (same anti-hallucination pattern as
-                # match_performances) so the model copies exact numbers verbatim and
-                # never mistakes a nested JSON array for "truncated" data.
-                wc_header = "| Date | Opponent | Start | Min | G | Shots | Rating |"
-                wc_sep = "|------|----------|-------|-----|---|-------|--------|"
-                wc_lines = [wc_header, wc_sep]
-                for _, r in whit.sort_values("date", ascending=False).iterrows():
-                    rt = round(float(r["rating"]), 1) if pd.notna(r.get("rating")) else "-"
-                    st = "Y" if r.get("started") else "sub"
-                    wc_lines.append(
-                        f"| {str(r.get('date',''))[:10]} | {r.get('opponent','')} | {st} "
-                        f"| {int(r.get('minutes',0) or 0)} | {int(r.get('goals',0) or 0)} "
-                        f"| {int(r.get('shots',0) or 0)} | **{rt}** |"
-                    )
-                result["world_cup_2026"] = (
-                    f"FIFA WORLD CUP 2026 PERFORMANCE (this field IS present and populated — "
-                    f"the player DID feature; report it, never say it's missing). "
-                    f"{wc_stale_note}"
-                    f"{national_team}: {wc_goals_true} goals [source: {wc_goal_source}] — this "
-                    f"is the goal count to report. Per-match detail captured for {wmp} match(es) "
-                    f"below (~{wmin} min, avg rating {wavg} across captured matches only). He JUST "
-                    f"played this tournament (Jun-Jul 2026) — weigh fatigue (heavy minutes/deep "
-                    f"run) vs form against his club season. The table shows minutes/ratings/shots "
-                    f"for the matches the provider captured; do NOT invent matches beyond it, and "
-                    f"do NOT re-sum its goals column (use the goal count above):\n\n"
-                    + "\n".join(wc_lines)
-                )
-    except Exception as e:  # noqa: BLE001 — WC block is enrichment; never blocks the answer
-        log.warning("World Cup lookup failed: %s", e)
-
-    if (
-        "season_stats" not in result
-        and "upcoming_props" not in result
-        and "market_and_salary" not in result
-        and "understat_history" not in result
-        and "world_cup_2026" not in result
-    ):
-        return json.dumps({"error": f"No data found for player '{args.get('player')}'. Try the full name (e.g., 'Lautaro Martinez')."})
-
-    return json.dumps(result, default=str)
+        )
+    # With a club and nobody found the payload still looks on that club's
+    # Transfermarkt squad page: a signing who has not played yet is there.
+    club, name = found if found is not None else (team, query)
+    page = player_payload(
+        record,
+        club,
+        name,
+        get_current_season(),
+        directory=load_json_safe(DATA_DIR / "features" / "player_metadata.json"),
+        transfermarkt=DATA_DIR / "external" / "transfermarkt",
+    )
+    return json.dumps(_player_answer(query, page), default=str)
 
 
 def _tool_get_h2h(args: dict) -> str:
@@ -1386,235 +1062,187 @@ def _tool_get_h2h(args: dict) -> str:
 
 
 def _tool_get_value_bets(args: dict) -> str:
-    slip = load_json_safe(UPCOMING_DIR / "unified_bet_slip.json")
-    bets = slip.get("selected_bets", [])
-    summary = slip.get("summary", {})
+    """The engine's verdicts on the slate (``_engine_verdicts``): the real
+    selections by day as before, and with them what it kept on paper, what it
+    refused and the pick engine's paper angles. The tool handed over the real
+    selections alone: on a day with none, the answer to "what should I bet"
+    had nothing of the engine's in it."""
+    verdicts = _engine_verdicts()
     today = now_local().strftime("%Y-%m-%d")
-
-    # Separate today's bets from future bets
-    today_bets = []
-    future_bets = []
-    for b in bets:
-        bet_date = b.get("date", "")
-        entry = {
-            "match": b.get("match"),
-            "date": bet_date,
-            "market": b.get("market"),
-            "selection": b.get("selection"),
-            "odds": b.get("best_odds"),
-            "edge_pct": b.get("edge_pct"),
-            "bookmaker": b.get("best_bookmaker"),
-            "kelly_stake": b.get("kelly_stake_pct", b.get("stake_pct")),
-            "model_prob": b.get("model_prob"),
-        }
-        if bet_date == today:
-            today_bets.append(entry)
-        else:
-            future_bets.append(entry)
+    today_bets = [bet for bet in verdicts["real"] if bet.get("date") == today]
+    future_bets = [bet for bet in verdicts["real"] if bet.get("date") != today]
+    slip = load_json_safe(UPCOMING_DIR / "unified_bet_slip.json")
 
     result = {
-        "generated_at": slip.get("generated_at"),
+        "generated_at": verdicts["slip_written_at"],
         "today": today,
         "today_bets": today_bets,
         "today_count": len(today_bets),
         "future_bets": future_bets[:5],
         "future_count": len(future_bets),
-        "total_bets": len(bets),
-        "summary": summary,
-        # Keep "bets" for backward compat but add _note
-        "bets": today_bets if today_bets else [entry for entry in (today_bets + future_bets)[:8]],
-        "_note": f"Today is {today}. Only recommend bets from today_bets for immediate action. future_bets are for upcoming matchdays.",
+        "total_bets": len(verdicts["real"]),
+        "paper_bets": verdicts["paper"],
+        "rejected": verdicts["rejected"],
+        "rejected_count": verdicts["rejected_count"],
+        "near_miss_count": verdicts["near_miss_count"],
+        "paper_angles": verdicts["paper_angles"],
+        "paper_angles_file": verdicts["paper_angles_file"],
+        "summary": slip.get("summary", {}) if isinstance(slip, dict) else {},
+        "_note": (
+            f"Today is {today}. today_bets and future_bets stake real money: only today_bets are for action now. "
+            + verdicts["_note"]
+        ),
     }
-
-    # Add handicap bets — mark which are today
-    hcap = load_json_safe(UPCOMING_DIR / "handicap_bets.json")
-    hcap_bets = hcap.get("recommended", [])
-    if hcap_bets:
-        result["handicap_bets"] = [
-            {
-                "match": b.get("match"),
-                "date": b.get("date", ""),
-                "is_today": b.get("date", "") == today,
-                "bet": b.get("bet"),
-                "italian_format": b.get("italian_format"),
-                "odds": b.get("odds"),
-                "our_probability": b.get("our_probability"),
-                "value_pct": b.get("value_pct"),
-                "stake_pct": b.get("stake_pct"),
-            }
-            for b in hcap_bets[:10]
-        ]
-
-    # Add over/under bets — mark which are today
-    ou = load_json_safe(UPCOMING_DIR / "over_under_bets.json")
-    ou_bets = ou.get("recommended", [])
-    if ou_bets:
-        result["over_under_bets"] = [
-            {
-                "match": b.get("match"),
-                "date": b.get("date", ""),
-                "is_today": b.get("date", "") == today,
-                "bet": b.get("bet"),
-                "italian_format": b.get("italian_format"),
-                "odds": b.get("odds"),
-                "our_probability": b.get("our_probability"),
-                "value_pct": b.get("value_pct"),
-                "stake_pct": b.get("stake_pct"),
-            }
-            for b in ou_bets[:10]
-        ]
+    if "slip" in verdicts:
+        result["slip"] = verdicts["slip"]
 
     return json.dumps(result, default=str)
 
 
-def _tool_get_match_players(args: dict) -> str:
-    """Get full rated lineups for both teams in a specific match."""
-    home_q = args.get("home", "").strip()
-    away_q = args.get("away", "").strip()
-    date_q = args.get("date", "").strip()  # optional YYYY-MM-DD
+# The columns of a played match's team sheet: (heading, the record's column).
+_SHEET_COLUMNS = (
+    ("Min", "minutes"),
+    ("G", "goals"),
+    ("A", "assists"),
+    ("Shots", "total_shots"),
+    ("SoT", "shots_on_target"),
+    ("xG", "xg"),
+    ("xA", "xa"),
+    ("Fouls", "fouls"),
+    ("Fouled", "was_fouled"),
+    ("Offside", "offsides"),
+    ("YC", "yellow_cards"),
+    ("RC", "red_cards"),
+    ("Saves", "saves"),
+)
 
+
+def _team_sheet(team: str, men: list[dict]) -> str:
+    """One side of a played match as a table: every man the record has a row
+    for, starters first. '-' is a count the record does not hold for him."""
+    lines = [
+        f"### {team}",
+        "| Player | Pos | XI | " + " | ".join(heading for heading, _ in _SHEET_COLUMNS) + " |",
+        "|" + "---|" * (3 + len(_SHEET_COLUMNS)),
+    ]
+    for man in men:
+        cells = ["-" if man[column] is None else str(man[column]) for _, column in _SHEET_COLUMNS]  # None: not on file
+        role = "XI" if man["is_starter"] else "sub"
+        lines.append(f"| {man['name']} | {man['position'] or '-'} | {role} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def _minute(event: dict) -> str:
+    return f"{event['minute']}+{event['added_time']}'" if event["added_time"] else f"{event['minute']}'"
+
+
+def _tool_get_match_players(args: dict) -> str:
+    """Both team sheets and the events of a PLAYED match, from the match record
+    (the match page's own builders, ``web.match_record``). With two clubs it is
+    their most recent meeting, whoever was at home; with one, that club's most
+    recent match. ``record`` is "ok", "no_match" or "unreadable"."""
+    from web.match_record import match_events, match_players, whole
+
+    home_q = str(args.get("home") or "").strip()
+    away_q = str(args.get("away") or "").strip()
+    date_q = str(args.get("date") or "").strip()  # optional YYYY-MM-DD
     if not home_q and not away_q:
         return json.dumps({"error": "Provide at least one team name (home or away)."})
 
     try:
-        import pandas as pd
-        sof_path = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
-        if not sof_path.exists():
-            return json.dumps({"error": "Player match stats not available."})
+        players = _record_table("players", (*_PLAYER_COLUMNS, "home_team", "away_team", "is_home"))
+    except RecordUnreadable as e:
+        return json.dumps({"record": "unreadable", "record_detail": f"{e}. {_UNREADABLE}"})
+    clubs = []
+    for asked in (home_q, away_q):
+        if asked:
+            club = _club_in_record(asked, players)
+            if not club:
+                return json.dumps({"error": f"No club called '{asked}' in the match record."})
+            clubs.append(club)
+    if len(clubs) == 2 and clubs[0] == clubs[1]:
+        return json.dumps({"error": f"home and away are both {clubs[0]}: name two clubs, or one."})
 
-        sof = pd.read_parquet(sof_path)
-        sof["date"] = pd.to_datetime(sof["date"])
+    if len(clubs) == 2:
+        played = players["home_team"].isin(clubs) & players["away_team"].isin(clubs)
+    else:
+        played = (players["home_team"] == clubs[0]) | (players["away_team"] == clubs[0])
+    if date_q:
+        played &= players["date"].astype(str).str[:10] == date_q
+    meetings = players[played]
+    if meetings.empty:
+        return json.dumps(
+            {
+                "record": "no_match",
+                "record_detail": f"The player table holds no played match of {' and '.join(clubs)}"
+                + (f" on {date_q}" if date_q else "")
+                + f" (its first season is {players['season'].dropna().astype(str).min()})."
+                + " Say so; for a fixture still to play use get_match_prediction or get_match_scorers.",
+            }
+        )
 
-        # Resolve team names
-        home_team = _resolve_team(home_q) if home_q else None
-        away_team = _resolve_team(away_q) if away_q else None
+    last = meetings.sort_values("date").iloc[-1]
+    rows = _rows_of_match(players, last["match_id"])
+    home_team, away_team = str(last["home_team"]), str(last["away_team"])
+    match_date = str(last["date"])[:10]
+    home_score, away_score = whole(last.get("home_score")), whole(last.get("away_score"))
+    sheet = match_players(rows)
+    result: dict[str, Any] = {
+        "record": "ok",
+        "match": f"{home_team} vs {away_team}",
+        "date": match_date,
+        "season": str(last["season"]),
+        "score": None if home_score is None or away_score is None else f"{home_score}-{away_score}",
+        "_note": "COPY THE NUMBERS EXACTLY. " + _RECORD_NOTE,
+    }
 
-        # Find the match — filter by team(s) and optionally date
-        mask = pd.Series(True, index=sof.index)
-        if home_team:
-            mask = mask & (sof["team"] == home_team) & (sof["is_home"] == True)
-        if away_team:
-            mask = mask & (sof["team"] == away_team) & (sof["is_home"] == False) if home_team else \
-                   mask & (sof["team"] == away_team)
-        if date_q:
-            mask = mask & (sof["date"].dt.strftime("%Y-%m-%d") == date_q)
+    # The same two clubs may have a fixture still to play: this sheet is not it.
+    if len(clubs) == 2:
+        fixtures = load_json_safe(UPCOMING_DIR / "predictions.json").get("predictions", [])
+        for fixture in fixtures if isinstance(fixtures, list) else []:
+            if {fixture.get("home_team"), fixture.get("away_team")} == set(clubs) and str(
+                fixture.get("date") or ""
+            ) > match_date:
+                result["not_yet_played"] = {
+                    "match": f"{fixture.get('home_team')} vs {fixture.get('away_team')}",
+                    "date": fixture.get("date"),
+                    "note": f"These sheets are the match the clubs PLAYED on {match_date}, not this fixture. "
+                    "For the fixture use get_match_scorers and get_match_prediction.",
+                }
+                break
 
-        candidates = sof[mask]
-        if candidates.empty:
-            # Try without home/away constraint
-            mask2 = pd.Series(False, index=sof.index)
-            if home_team:
-                mask2 = mask2 | (sof["team"] == home_team)
-            if away_team:
-                mask2 = mask2 | (sof["team"] == away_team)
-            if date_q:
-                mask2 = mask2 & (sof["date"].dt.strftime("%Y-%m-%d") == date_q)
-            candidates = sof[mask2]
+    result["home_team_sheet"] = _team_sheet(home_team, sheet["home"])
+    result["away_team_sheet"] = _team_sheet(away_team, sheet["away"])
 
-        if candidates.empty:
-            return json.dumps({"error": f"No match found for {home_q} vs {away_q}" + (f" on {date_q}" if date_q else "")})
-
-        # Get the most recent match
-        latest_date = candidates["date"].max()
-        candidates = candidates[candidates["date"] == latest_date]
-
-        # Find the match_id — if both teams provided, find the shared match
-        if home_team and away_team:
-            home_matches = set(candidates[candidates["team"] == home_team]["match_id"].unique())
-            away_matches = set(candidates[candidates["team"] == away_team]["match_id"].unique())
-            shared = home_matches & away_matches
-            if shared:
-                match_id = shared.pop()
-            elif home_matches:
-                match_id = home_matches.pop()
-            else:
-                match_id = candidates["match_id"].iloc[0]
-        else:
-            match_id = candidates["match_id"].iloc[0]
-
-        # Get all players for this match
-        match_data = sof[sof["match_id"] == match_id]
-        if match_data.empty:
-            return json.dumps({"error": "Match found but no player data."})
-
-        sample = match_data.iloc[0]
-        match_date = str(sample["date"])[:10]
-        home_score = int(sample.get("home_score", 0))
-        away_score = int(sample.get("away_score", 0))
-
-        # Identify home and away teams from the data
-        teams_in_match = match_data["team"].unique().tolist()
-        home_t = match_data[match_data["is_home"] == True]["team"].iloc[0] if not match_data[match_data["is_home"] == True].empty else teams_in_match[0]
-        away_t = [t for t in teams_in_match if t != home_t][0] if len(teams_in_match) > 1 else "?"
-
-        result: dict[str, Any] = {
-            "match": f"{home_t} vs {away_t}",
-            "date": match_date,
-            "score": f"{home_score}-{away_score}",
-        }
-
-        # Build pre-rendered team sheets for both teams
-        for team_name, label in [(home_t, "home_team_sheet"), (away_t, "away_team_sheet")]:
-            team_players = match_data[match_data["team"] == team_name].sort_values("rating", ascending=False)
-            if team_players.empty:
-                continue
-
-            header = f"### {team_name} Ratings"
-            rows = [
-                "| Player | Pos | Min | Rating | G | A | Shots | SoT | KeyP | Touches |",
-                "|--------|-----|-----|--------|---|---|-------|-----|------|---------|",
-            ]
-            best_player = None
-            best_rating = 0
-            for _, p in team_players.iterrows():
-                rating = round(float(p.get("rating", 0)), 1) if pd.notna(p.get("rating")) else "-"
-                if isinstance(rating, float) and rating > best_rating:
-                    best_rating = rating
-                    best_player = p.get("player_name", "")
-                rows.append(
-                    f"| {p.get('player_name', '')} | {p.get('position', '')} "
-                    f"| {int(p.get('minutes', 0))} | **{rating}** "
-                    f"| {int(p.get('goals', 0))} | {int(p.get('assists', 0))} "
-                    f"| {int(p.get('total_shots', 0))} | {int(p.get('shots_on_target', 0))} "
-                    f"| {int(p.get('key_passes', 0))} | {int(p.get('touches', 0))} |"
-                )
-            result[label] = (
-                f"VERIFIED SOFASCORE DATA — COPY EXACTLY.\n"
-                f"Best rated: {best_player} ({best_rating})\n\n"
-                f"{header}\n" + "\n".join(rows)
-            )
-
-        # Match events
-        inc_path = DATA_DIR / "external" / "sofascore" / "match_incidents.parquet"
-        if inc_path.exists():
-            try:
-                inc = pd.read_parquet(inc_path)
-                match_events = inc[(inc["match_id"] == match_id)
-                                   & (inc["incident_type"] != "var_checked")].sort_values("minute")  # backfill marker rows are not events
-                events = []
-                for _, ev in match_events.iterrows():
-                    evt = {"minute": int(ev.get("minute", 0)), "type": ev.get("incident_type", "")}
-                    if ev.get("incident_type") == "goal":
-                        evt["scorer"] = ev.get("player_name", "")
-                        evt["assist"] = ev.get("assist_player", "")
-                        evt["goal_type"] = ev.get("goal_type", ev.get("incident_class", ""))
-                    elif ev.get("incident_type") == "substitution":
-                        evt["player_in"] = ev.get("player_in_name", "")
-                        evt["player_out"] = ev.get("player_name", "")
-                    elif ev.get("incident_type") == "card":
-                        evt["player"] = ev.get("player_name", "")
-                        evt["card"] = ev.get("card_type", ev.get("incident_class", ""))
-                    events.append(evt)
-                if events:
-                    result["match_events"] = events
-            except Exception:
-                pass
-
+    try:
+        incidents = _record_table("incidents", ("match_id", "incident_type"))
+        events = match_events(_rows_of_match(incidents, last["match_id"]))
+    except RecordUnreadable as e:
+        result["events_detail"] = f"{e}. {_UNREADABLE}"
         return json.dumps(result, default=str)
 
-    except Exception as e:
-        log.warning("get_match_players failed: %s", e)
-        return json.dumps({"error": str(e)})
+    def side(event: dict) -> str:
+        return home_team if event["is_home"] else away_team
+
+    result["goals"] = [
+        {
+            "minute": _minute(goal),
+            "team": side(goal),  # the side it counted for: an own goal is the beneficiary's
+            "scorer": goal["player"],
+            **({"assist": goal["assist"]} if goal["assist"] else {}),
+            **({"type": goal["type"]} if goal["type"] != "regular" else {}),
+        }
+        for goal in events["goals"]
+    ]
+    result["cards"] = [
+        {"minute": _minute(card), "team": side(card), "player": card["player"], "card": card["card_type"]}
+        for card in events["cards"]
+    ]
+    result["substitutions"] = [
+        {"minute": _minute(sub), "team": side(sub), "on": sub["player_in"], "off": sub["player_out"]}
+        for sub in events["substitutions"]
+    ]
+    return json.dumps(result, default=str)
 
 
 def _tool_get_live_matches(args: dict) -> str:
@@ -1625,6 +1253,7 @@ def _tool_get_live_matches(args: dict) -> str:
     if not matchday or not matchday.get("matches"):
         # Try yesterday (late matches may still be in yesterday's file)
         from datetime import timedelta
+
         yesterday = (now_local() - timedelta(days=1)).strftime("%Y-%m-%d")
         matchday = load_json_safe(LIVE_DIR / f"{yesterday}.json")
         if not matchday or not matchday.get("matches"):
@@ -1639,7 +1268,8 @@ def _tool_get_live_matches(args: dict) -> str:
             "home_team": m.get("home_team"),
             "away_team": m.get("away_team"),
             "status": status,
-            "score": m.get("final_score") or (m.get("snapshots", [{}])[-1].get("score") if m.get("snapshots") else None),
+            "score": m.get("final_score")
+            or (m.get("snapshots", [{}])[-1].get("score") if m.get("snapshots") else None),
         }
         # Add current minute estimate from latest snapshot
         if m.get("snapshots"):
@@ -1668,13 +1298,19 @@ def _tool_get_live_matches(args: dict) -> str:
         match_bets = [b for b in bet_tracking if key in b.get("match", "")]
         if match_bets:
             match_info["bets"] = [
-                {"market": b.get("market"), "selection": b.get("selection"),
-                 "odds": b.get("placed_odds"), "status": b.get("status")}
+                {
+                    "market": b.get("market"),
+                    "selection": b.get("selection"),
+                    "odds": b.get("placed_odds"),
+                    "status": b.get("status"),
+                }
                 for b in match_bets
             ]
         result.append(match_info)
 
-    return json.dumps({"date": matchday.get("date", today), "matches": result, "polls": matchday.get("polls", 0)}, default=str)
+    return json.dumps(
+        {"date": matchday.get("date", today), "matches": result, "polls": matchday.get("polls", 0)}, default=str
+    )
 
 
 def _tool_get_results(args: dict) -> str:
@@ -1692,57 +1328,79 @@ def _tool_get_results(args: dict) -> str:
         results_list = []
 
     # Filter by date if provided
+    def day_of_result(r: dict) -> str:
+        # `day` is the field the results writer keys a result's date on (and the
+        # one result_is_for_bet reads); the kickoff stamp can be blank
+        return str(r.get("day") or r.get("commence_time") or r.get("date") or "")[:10]
+
     if date_filter:
-        results_list = [
-            r for r in results_list
-            if date_filter in (r.get("commence_time", "") or r.get("date", ""))
-        ]
+        results_list = [r for r in results_list if date_filter in day_of_result(r)]
 
     formatted = []
     for r in results_list:
-        formatted.append({
-            "match": r.get("match", f"{r.get('home_team', '?')} vs {r.get('away_team', '?')}"),
-            "home_team": r.get("home_team"),
-            "away_team": r.get("away_team"),
-            "score": f"{r.get('home_score', '?')}-{r.get('away_score', '?')}",
-            "result": r.get("result"),
-            "date": (r.get("commence_time", "") or r.get("date", ""))[:10],
-            "total_goals": r.get("total_goals"),
-            "btts": r.get("btts"),
-        })
+        formatted.append(
+            {
+                "match": r.get("match", f"{r.get('home_team', '?')} vs {r.get('away_team', '?')}"),
+                "home_team": r.get("home_team"),
+                "away_team": r.get("away_team"),
+                "score": f"{r.get('home_score', '?')}-{r.get('away_score', '?')}",
+                "result": r.get("result"),
+                "date": day_of_result(r),
+                "total_goals": r.get("total_goals"),
+                "btts": r.get("btts"),
+            }
+        )
 
     # Settled bets for those matches
     history = get_history_view()
-    settled = history.get("settled_bets", []) if isinstance(history, dict) else history if isinstance(history, list) else []
+    settled = (
+        history.get("settled_bets", []) if isinstance(history, dict) else history if isinstance(history, list) else []
+    )
 
-    # Filter settled bets to matching dates
-    match_names = {r.get("match", "") for r in formatted}
+    # The settled bets of THOSE matches. A fixture comes round every season:
+    # the result of this week's Genoa v Torino carried last season's bet on
+    # the same two clubs ("you bet on that match and won") until 2026-12-07.
+    # The day must agree too, by the rule the settlement uses.
+    from scripts.betting.bet_journal import result_is_for_bet
+
+    day_of = {r["match"]: r["date"] for r in formatted}
     relevant_bets = []
     for b in settled:
         bet_match = b.get("match", "")
-        bet_date = (b.get("date", "") or b.get("settled_at", ""))[:10]
-        if (date_filter and date_filter in bet_date) or bet_match in match_names:
-            relevant_bets.append({
-                "match": bet_match,
-                "market": b.get("market"),
-                "selection": b.get("selection"),
-                "odds": b.get("odds"),
-                "stake": b.get("stake"),
-                "status": b.get("status"),
-                "profit": b.get("profit", b.get("profit_loss", 0)),
-            })
+        bet_date = str(b.get("date") or "")[:10]
+        # a result or a bet nobody can date is nobody's (result_is_for_bet
+        # takes an undated one as matching, for the settlement's old shapes)
+        of_a_listed_result = (
+            bool(day_of.get(bet_match)) and bool(bet_date) and result_is_for_bet({"day": day_of[bet_match]}, bet_date)
+        )
+        if (date_filter and date_filter in bet_date) or of_a_listed_result:
+            relevant_bets.append(
+                {
+                    "match": bet_match,
+                    "market": b.get("market"),
+                    "selection": b.get("selection"),
+                    "odds": b.get("odds"),
+                    "stake": b.get("stake"),
+                    "status": b.get("status"),
+                    "profit": b.get("profit", b.get("profit_loss", 0)),
+                }
+            )
 
-    return json.dumps({
-        "fetched_at": results_data.get("fetched_at"),
-        "total_results": len(formatted),
-        "results": formatted,
-        "settled_bets": relevant_bets[-20:],  # last 20 relevant
-    }, default=str)
+    return json.dumps(
+        {
+            "fetched_at": results_data.get("fetched_at"),
+            "total_results": len(formatted),
+            "results": formatted,
+            "settled_bets": relevant_bets[-20:],  # last 20 relevant
+        },
+        default=str,
+    )
 
 
 def _tool_get_bankroll_status(args: dict) -> str:
     try:
         from scripts.betting.ledger import get_metrics
+
         m = get_metrics()
     except (ImportError, OSError, ValueError, KeyError, TypeError) as e:
         return json.dumps({"error": f"ledger unavailable: {e}"})
@@ -1772,19 +1430,15 @@ def _tool_get_bankroll_status(args: dict) -> str:
         "alerts": m["alerts"],
     }
 
-    # P&L history (recent daily snapshots) — a display log, not a metric source
-    pnl = load_json_safe(BETTING_DIR / "pnl_history.json", default=[])
-    if isinstance(pnl, list) and pnl:
-        result["pnl_history"] = [
-            {
-                "date": p.get("date"),
-                "settled": p.get("settled_this_run"),
-                "profit": p.get("profit_this_run"),
-                "total_bets": p.get("total_bets"),
-                "bankroll": p.get("bankroll_after", p.get("current_bankroll")),
-            }
-            for p in pnl[-10:]  # last 10 snapshots
-        ]
+    # The last week by match day, from the same ledger payload (days with a
+    # settled bet only). Until 2026-12-06 this was the last ten rows of
+    # pnl_history.json, a snapshot file the settlement job appended to: a
+    # second count, with a "bankroll" read under two keys the rows never had.
+    result["last_7_days"] = [
+        {"date": day["date"], "settled": day["n"], "won": day["won"], "lost": day["lost"], "profit": day["pnl"]}
+        for day in m["periods"]["last_7_days"]["per_day"]
+        if day["n"]
+    ]
 
     # CLV — per-bet clv_pct from the payload (the one CLV definition)
     if m["clv"]["n"]:
@@ -1792,6 +1446,8 @@ def _tool_get_bankroll_status(args: dict) -> str:
             "avg_clv_pct": m["clv"]["avg_pct"],
             "total_tracked": m["clv"]["n"],
             "positive_rate_pct": m["clv"]["positive_rate"],
+            # only these name the book and the time their closing price was read at
+            "with_a_dated_source": m["clv"]["sourced_n"],
         }
 
     # Win rate by market — from the payload
@@ -1811,283 +1467,354 @@ def _tool_get_bankroll_status(args: dict) -> str:
 
 
 def _tool_get_betting_performance(args: dict) -> str:
-    """Personal betting track record — win rates, streaks, calibration, patterns."""
-    days = args.get("days", 30)
-    cutoff = datetime.now(timezone.utc).timestamp() - days * 86400
+    """The real-money record as the ledger holds it, and what the gate says of
+    each market that bets.
 
-    # Load data sources
-    history = get_history_view()
-    journal = load_json_safe(BETTING_DIR / "bet_journal.json")
-    pnl = load_json_safe(BETTING_DIR / "pnl_history.json", default=[])
-    perf_dash = load_json_safe(DATA_DIR / "performance_dashboard.json")
+    Until 2026-12-06 this tool made a pass of its own over the journal file:
+    win rates by "confidence" label and by edge bucket, a best and a worst
+    "pattern" (market x label, from three bets up), each settled bet joined
+    back to the journal by its two clubs and selection with no date (the row
+    of another season's meeting of the same clubs), and the prompt had the
+    model coach on them (an edge size called the user's best, a label to
+    avoid). The whole record's return is inside its own standard error
+    (the answer carries both); a slice of it says less. Which bets are taken
+    is the engine's band, and whether a market stakes real money is the
+    promotion gate's verdict: both are quoted here, neither is argued with.
+    """
+    try:
+        from scripts.betting.ledger import get_metrics
 
-    # Settled bets — normalise to a list
-    settled: list[dict] = []
-    if isinstance(history, dict):
-        settled = history.get("settled_bets", [])
-    elif isinstance(history, list):
-        settled = history
+        m = get_metrics()
+        settled = get_history_view()
+    except (ImportError, OSError, ValueError, KeyError, TypeError) as e:
+        return json.dumps({"error": f"ledger unavailable: {e}"})
 
-    # Journal bets (richer data with confidence/edge)
-    journal_bets: list[dict] = []
-    if isinstance(journal, dict):
-        raw = journal.get("bets", journal.get("settled", []))
-        # bets may be a dict keyed by bet_id — extract values
-        if isinstance(raw, dict):
-            journal_bets = list(raw.values())
-        elif isinstance(raw, list):
-            journal_bets = raw
-    elif isinstance(journal, list):
-        journal_bets = journal
-
-    # Build a lookup from journal for extra fields (confidence, edge)
-    journal_lookup: dict[str, dict] = {}
-    for jb in journal_bets:
-        key = f"{jb.get('match', jb.get('home', '') + ' v ' + jb.get('away', ''))}|{jb.get('market', '')}|{jb.get('selection', '')}"
-        journal_lookup[key] = jb
-
-    # Filter by time window if bets have timestamps
-    def _in_window(bet: dict) -> bool:
-        ts = bet.get("placed_at") or bet.get("settled_at") or bet.get("date", "")
-        if isinstance(ts, (int, float)):
-            return ts >= cutoff
-        if isinstance(ts, str) and ts:
-            try:
-                from datetime import datetime as _dt
-                dt = _dt.fromisoformat(ts.replace("Z", "+00:00"))
-                return dt.timestamp() >= cutoff
-            except (ValueError, TypeError):
-                pass
-        return True  # include if no timestamp
-
-    filtered = [b for b in settled if _in_window(b)]
-    if not filtered:
-        filtered = settled  # fall back to all if nothing in window
-
-    result: dict[str, Any] = {"period_days": days, "total_bets": len(filtered)}
-
-    # --- recent_form: last 10 bets ---
-    recent = filtered[-10:] if len(filtered) > 10 else filtered
-    result["recent_form"] = [
-        {
-            "match": b.get("match", f"{b.get('home', '?')} v {b.get('away', '?')}"),
-            "market": b.get("market", "?"),
-            "selection": b.get("selection", "?"),
-            "odds": b.get("odds"),
-            "status": b.get("status", "?"),
-            "profit": round(b.get("profit", b.get("profit_loss", 0)), 2),
-        }
-        for b in reversed(recent)
-    ]
-
-    # --- market_breakdown ---
-    market_stats: dict[str, dict] = {}
-    for b in filtered:
-        mkt = b.get("market", "unknown")
-        ms = market_stats.setdefault(mkt, {"wins": 0, "losses": 0, "profit": 0.0, "count": 0})
-        ms["count"] += 1
-        status = (b.get("status") or "").lower()
-        if status in ("won", "win"):
-            ms["wins"] += 1
-        elif status in ("lost", "loss"):
-            ms["losses"] += 1
-        ms["profit"] += b.get("profit", b.get("profit_loss", 0))
-
-    result["market_breakdown"] = {
-        k: {
-            **v,
-            "profit": round(v["profit"], 2),
-            "win_rate": round(v["wins"] / max(v["wins"] + v["losses"], 1) * 100, 1),
-        }
-        for k, v in market_stats.items()
-    }
-
-    # --- confidence_calibration ---
-    conf_stats: dict[str, dict] = {}
-    for b in filtered:
-        key = f"{b.get('match', '')}|{b.get('market', '')}|{b.get('selection', '')}"
-        jb = journal_lookup.get(key, {})
-        conf = jb.get("confidence") or b.get("confidence") or "UNKNOWN"
-        cs = conf_stats.setdefault(conf, {"wins": 0, "losses": 0, "profit": 0.0, "count": 0})
-        cs["count"] += 1
-        status = (b.get("status") or "").lower()
-        if status in ("won", "win"):
-            cs["wins"] += 1
-        elif status in ("lost", "loss"):
-            cs["losses"] += 1
-        cs["profit"] += b.get("profit", b.get("profit_loss", 0))
-
-    result["confidence_calibration"] = {
-        k: {
-            **v,
-            "profit": round(v["profit"], 2),
-            "win_rate": round(v["wins"] / max(v["wins"] + v["losses"], 1) * 100, 1),
-        }
-        for k, v in conf_stats.items()
-    }
-
-    # --- edge_calibration ---
-    edge_buckets: dict[str, dict] = {"3-6%": {"wins": 0, "losses": 0, "profit": 0.0, "count": 0},
-                                      "6-10%": {"wins": 0, "losses": 0, "profit": 0.0, "count": 0},
-                                      "10%+": {"wins": 0, "losses": 0, "profit": 0.0, "count": 0}}
-    for b in filtered:
-        key = f"{b.get('match', '')}|{b.get('market', '')}|{b.get('selection', '')}"
-        jb = journal_lookup.get(key, {})
-        edge = jb.get("edge") or b.get("edge") or b.get("edge_pct")
-        if edge is None:
-            continue
-        try:
-            edge_val = float(str(edge).replace("%", ""))
-        except (ValueError, TypeError):
-            continue
-        if edge_val < 3:
-            continue
-        elif edge_val < 6:
-            bucket = "3-6%"
-        elif edge_val < 10:
-            bucket = "6-10%"
-        else:
-            bucket = "10%+"
-        eb = edge_buckets[bucket]
-        eb["count"] += 1
-        status = (b.get("status") or "").lower()
-        if status in ("won", "win"):
-            eb["wins"] += 1
-        elif status in ("lost", "loss"):
-            eb["losses"] += 1
-        eb["profit"] += b.get("profit", b.get("profit_loss", 0))
-
-    result["edge_calibration"] = {
-        k: {
-            **v,
-            "profit": round(v["profit"], 2),
-            "win_rate": round(v["wins"] / max(v["wins"] + v["losses"], 1) * 100, 1),
-        }
-        for k, v in edge_buckets.items()
-        if v["count"] > 0
-    }
-
-    # --- streak ---
-    current_streak = 0
-    streak_type = None
-    best_win_streak = 0
-    worst_loss_streak = 0
-    running_win = 0
-    running_loss = 0
-    for b in filtered:
-        status = (b.get("status") or "").lower()
-        if status in ("won", "win"):
-            running_win += 1
-            running_loss = 0
-            best_win_streak = max(best_win_streak, running_win)
-        elif status in ("lost", "loss"):
-            running_loss += 1
-            running_win = 0
-            worst_loss_streak = max(worst_loss_streak, running_loss)
-        else:
-            continue
-    # Current streak from the end
-    current_streak = 0
-    streak_type = None
-    for b in reversed(filtered):
-        status = (b.get("status") or "").lower()
-        if status in ("won", "win"):
-            if streak_type is None:
-                streak_type = "win"
-            if streak_type == "win":
-                current_streak += 1
-            else:
-                break
-        elif status in ("lost", "loss"):
-            if streak_type is None:
-                streak_type = "loss"
-            if streak_type == "loss":
-                current_streak += 1
-            else:
-                break
-        else:
-            break
-
-    result["streak"] = {
-        "current": f"{current_streak} {'wins' if streak_type == 'win' else 'losses'}" if streak_type else "N/A",
-        "best_win_streak": best_win_streak,
-        "worst_loss_streak": worst_loss_streak,
-    }
-
-    # --- trend: last 7 days P&L from pnl_history ---
-    if isinstance(pnl, list) and pnl:
-        result["trend_7d"] = [
+    rec, roi, clv, mb, streak = m["record"], m["roi"], m["clv"], m["bankroll"], m["streak"]
+    result: dict[str, Any] = {
+        "how_to_read": (
+            "Real money only, every settled bet, from the ledger. ROI is on stake; plus_or_minus_pp is one "
+            "standard error of it. A market's ROI on a few dozen bets is well inside that, so nothing here "
+            "(a market, a label, an edge size, a streak) is a reason to take or to skip a bet. Which bets are "
+            "taken is the engine's rule; whether a market stakes real money NOW is bet_markets[].money, with "
+            "the reason of the gate that decides it (the market's record, or the risk gates: risk_gates holds "
+            "their words when they stop or cut it). stake_level is the multiplier a real stake carries (the "
+            "record's ladder times the risk cut). bet_markets[].real_record is the gate's measure of the "
+            "market: one unit a bet (not the stakes placed, so it differs from by_market), with its z "
+            "against the bar."
+        ),
+        "record": {
+            "settled": rec["settled_n"],
+            "won": rec["won"],
+            "lost": rec["lost"],
+            "push": rec["push"],
+            "voided": rec["voided"],
+            "win_rate_decisive_pct": rec["win_rate_decisive"],
+        },
+        "roi": {
+            "all_time_pct": roi["all_time_pct"],
+            "plus_or_minus_pp": roi["all_time_se_pp"],
+            "staked": roi["all_time_staked"],
+            "profit": roi["all_time_profit"],
+            "last_n": roi["rolling_n"],
+            "last_n_pct": roi["rolling_pct"],
+        },
+        "by_market": {
+            name: {
+                "n": g["n"],
+                "won": g["won"],
+                "lost": g["lost"],
+                "staked": g["staked"],
+                "profit": g["profit"],
+                "roi_pct": g["roi_pct"],
+            }
+            for name, g in roi["by_market"].items()
+        },
+        "bankroll": {"current": mb["current"], "peak": mb["peak"], "below_peak_pct": mb["drawdown_pct"]},
+        "streak_decisive": streak["streak_decisive"],
+        "closing_prices": {
+            "avg_clv_pct": clv["avg_pct"],
+            "n": clv["n"],
+            # only these name the book and the time the price was read at
+            "with_a_dated_source": clv["sourced_n"],
+        },
+        "last_betting_day": m["periods"]["last_betting_day"],
+        "recent": [
             {
-                "date": p.get("date"),
-                "profit": p.get("profit_this_run", p.get("profit", 0)),
-                "bankroll": p.get("bankroll_after", p.get("current_bankroll")),
+                "date": b.get("date"),
+                "match": b.get("match"),
+                "market": b.get("market"),
+                "selection": b.get("selection"),
+                "odds": b.get("odds"),
+                "stake": b.get("stake"),
+                "status": b.get("status"),
+                "profit": b.get("profit"),
             }
-            for p in pnl[-7:]
-        ]
-
-    # --- best_pattern / worst_pattern: market + confidence combo ---
-    combo_stats: dict[str, dict] = {}
-    for b in filtered:
-        mkt = b.get("market", "unknown")
-        key_lookup = f"{b.get('match', '')}|{mkt}|{b.get('selection', '')}"
-        jb = journal_lookup.get(key_lookup, {})
-        conf = jb.get("confidence") or b.get("confidence") or "UNKNOWN"
-        combo_key = f"{mkt} / {conf}"
-        cs = combo_stats.setdefault(combo_key, {"wins": 0, "losses": 0, "profit": 0.0, "count": 0})
-        cs["count"] += 1
-        status = (b.get("status") or "").lower()
-        if status in ("won", "win"):
-            cs["wins"] += 1
-        elif status in ("lost", "loss"):
-            cs["losses"] += 1
-        cs["profit"] += b.get("profit", b.get("profit_loss", 0))
-
-    # Only consider combos with at least 3 bets
-    qualified = {k: v for k, v in combo_stats.items() if v["count"] >= 3}
-    if qualified:
-        best_key = max(qualified, key=lambda k: qualified[k]["profit"])
-        worst_key = min(qualified, key=lambda k: qualified[k]["profit"])
-        bv = qualified[best_key]
-        wv = qualified[worst_key]
-        result["best_pattern"] = {
-            "combo": best_key,
-            "count": bv["count"],
-            "win_rate": round(bv["wins"] / max(bv["wins"] + bv["losses"], 1) * 100, 1),
-            "profit": round(bv["profit"], 2),
-        }
-        result["worst_pattern"] = {
-            "combo": worst_key,
-            "count": wv["count"],
-            "win_rate": round(wv["wins"] / max(wv["wins"] + wv["losses"], 1) * 100, 1),
-            "profit": round(wv["profit"], 2),
-        }
-    elif combo_stats:
-        # Less than 3 bets per combo — use all combos
-        best_key = max(combo_stats, key=lambda k: combo_stats[k]["profit"])
-        worst_key = min(combo_stats, key=lambda k: combo_stats[k]["profit"])
-        for label, k in [("best_pattern", best_key), ("worst_pattern", worst_key)]:
-            v = combo_stats[k]
-            result[label] = {
-                "combo": k,
-                "count": v["count"],
-                "win_rate": round(v["wins"] / max(v["wins"] + v["losses"], 1) * 100, 1),
-                "profit": round(v["profit"], 2),
-                "note": "small sample size",
-            }
-
-    # --- accuracy from performance dashboard ---
-    if isinstance(perf_dash, dict):
-        accuracy = {}
-        for key in ("overall_accuracy", "accuracy_by_market", "accuracy_by_confidence", "roi"):
-            if key in perf_dash:
-                accuracy[key] = perf_dash[key]
-        if accuracy:
-            result["dashboard_accuracy"] = accuracy
-
+            # by match day: a row repaired in December is not a recent bet
+            for b in sorted(
+                settled, key=lambda b: (str(b.get("date") or ""), str(b.get("settled_at") or "")), reverse=True
+            )[:10]
+        ],
+        "bet_markets": _bet_markets_verdict(),
+    }
     return json.dumps(result, default=str)
 
 
+def _bet_markets_verdict(gates: dict | None = None) -> list[dict] | dict:
+    """Each market that can stake real money, as a bet placed NOW would be
+    taken: the engine's lines and every pick market the promotion gate has
+    promoted (``market_promotion``'s state file, the one /betting's Market
+    record card and Telegram /record read).
+
+    ``money`` is real only when BOTH gates say so: the promotion gate (the
+    market's record) and the risk gates as they stand (a pause, the market
+    family's own stop), asked the way every writer of real money asks them
+    (risk_controls.money_verdict). The first version read the promotion state
+    alone: with the book paused it would have told the user a market stakes
+    real money while every selection on it went to paper, and it listed the
+    engine's two lines only, never a promoted pick market. ``stake_level`` is
+    the ladder's scale times the risk cut, the multiplier a stake carries.
+
+    ``gates``: the risk verdict to ask. None (the chat) takes them as they
+    stand (``read_gates``, which rewrites ``risk_state.json``); a page polled
+    every minute hands in the verdict file the engine last wrote, so a GET
+    writes nothing (``web.today.read_gate_file``).
+    """
+    from scripts.betting import market_promotion
+    from scripts.betting.risk_controls import money_verdict, read_gates
+
+    path = market_promotion.STATE_PATH
+    if not path.exists():
+        return {"state": "not_evaluated", "note": "no promotion state on file: every market is on paper"}
+    try:
+        state = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        return {"state": "unreadable", "note": f"{path.name}: {e}"}
+    if gates is None:
+        gates = read_gates()
+
+    def verdict(label, market, promoted, promoted_why, ladder, ladder_why, record, distance):
+        risk_real, risk_cut, risk_why = money_verdict(gates, market)
+        real = promoted and risk_real
+        level = None
+        if real and ladder is not None:
+            level = round(float(ladder) * risk_cut, 4)
+        stake_why = "; ".join(part for part in (ladder_why, risk_why if risk_real else "") if part) or None
+        return {
+            "market": label,
+            "money": "real" if real else "paper",
+            # the gate that says paper speaks; the promotion gate first, it is the standing one
+            "why": risk_why if promoted and not risk_real else promoted_why,
+            "risk_gates": risk_why or None,
+            "stake_level": level,
+            "stake_why": stake_why,
+            "real_record": {
+                "n": record.get("n"),
+                "won": record.get("won"),
+                "flat_stake_roi_pct": record.get("roi_pct"),
+                "z": record.get("z"),
+            },
+            "short_of_the_bar": distance or None,
+        }
+
+    rows = []
+    for row in (state.get("incumbents") or {}).values():
+        market = str(row.get("market") or "")
+        rows.append(
+            verdict(
+                f"{market} {row.get('side')}",
+                market,
+                bool(row.get("real_stakes")),
+                row.get("real_stakes_reason"),
+                row.get("stake_scale"),
+                row.get("stake_reason"),
+                row.get("real") or {},
+                row.get("distance"),
+            )
+        )
+    for key, row in (state.get("markets") or {}).items():
+        if row.get("status") != "promoted":
+            continue  # a paper pick market stakes nothing; Telegram /record lists them
+        rows.append(
+            verdict(
+                f"{key} (promoted pick market)",
+                str(key),
+                True,
+                row.get("reason") or "promoted on its paper record",
+                market_promotion.PROMOTED_KELLY_SCALE,
+                "a promoted market is staked at half Kelly",
+                row.get("real") or {},
+                None,
+            )
+        )
+    return rows
+
+
+def _fixture_entry(name: str, key: str) -> dict | None:
+    """One fixture's entry of a per-match file under data/upcoming
+    (``{"matches": {"Home vs Away": {...}}}``), or None.
+
+    The key is the fixture's own, home side first: "the two names appear in the
+    key" answered for the return match too. Until 2026-12-07 the weather and
+    the price movement were looked for among the file's TOP-LEVEL keys
+    ("fetched_at", "matches") and the books under a key the odds file does not
+    have, so the tool that promised them returned none of the three.
+    """
+    data = load_json_safe(UPCOMING_DIR / name)
+    matches = data.get("matches") if isinstance(data, dict) else None
+    entry = matches.get(key) if isinstance(matches, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
 def _tool_get_match_context(args: dict) -> str:
+    """What is on file around a fixture besides the prediction: the forecast
+    at the ground, how the 1X2 price moved, the books side by side, the prices.
+
+    Facts as the files hold them, and nothing typed over them. A "cross-market
+    signals" block stood here (thresholds over the day's raw prices: "offensive
+    dominance", strength 1.0); it fired on half of all priced matches and said
+    what the price says (2,788 matches: Over landed 58.8% where the price said
+    57.8%, z +0.7), and it was the only thing this tool ever returned.
+    """
+    home = args.get("home_team", "")
+    away = args.get("away_team", "")
+    h = _resolve_team(home)
+    a = _resolve_team(away)
+    if not h or not a:
+        return json.dumps({"error": f"Could not resolve teams: {home}, {away}"})
+
+    key = f"{h} vs {a}"
+    result: dict[str, Any] = {"home_team": h, "away_team": a}
+    missing: list[str] = []
+
+    weather = _fixture_entry("weather.json", key)
+    if weather:
+        result["weather"] = {
+            k: weather.get(k) for k in ("city", "temperature", "precipitation", "wind_speed", "labels")
+        }
+    else:
+        missing.append("weather")
+
+    movement = _fixture_entry("odds_movement.json", key)
+    if movement:
+        result["price_movement"] = {
+            k: movement.get(k)
+            for k in (
+                "opening_home",
+                "opening_draw",
+                "opening_away",
+                "current_home",
+                "current_draw",
+                "current_away",
+                "snapshots_count",
+                "hours_tracked",
+            )
+        }
+    else:
+        missing.append("price_movement")
+
+    books = _fixture_entry("bookmaker_analysis.json", key)
+    if books:
+        result["books"] = {
+            "bookmakers_total": books.get("bookmakers_total"),
+            "sharp_consensus": books.get("sharp_consensus"),
+            "soft_consensus": books.get("soft_consensus"),
+            "market_consensus": books.get("market_consensus"),
+            "gap": books.get("divergence"),
+        }
+    else:
+        missing.append("books")
+
+    odds = _fixture_entry("odds_full.json", key)
+    if odds:
+        from scripts.betting.betting_unified import price_is_takeable
+
+        source, priced_at = str(odds.get("source") or ""), str(odds.get("priced_at") or "")
+        takeable, why_not = price_is_takeable(priced_at, now_utc(), source)
+        h2h = odds.get("h2h") if isinstance(odds.get("h2h"), dict) else {}
+        result["prices"] = {
+            "commence_time": odds.get("commence_time"),
+            "source": source or None,
+            "priced_at": priced_at or None,
+            "takeable": takeable,
+            "why_not_takeable": why_not or None,
+            "h2h": {k: v for k, v in h2h.items() if k != "all_bookmakers"},
+            "h2h_books": (h2h.get("all_bookmakers") or [])[:10],
+            "totals": [
+                {k: v for k, v in line.items() if k != "all_bookmakers"}
+                for line in (odds.get("totals") or [])
+                if isinstance(line, dict)
+            ],
+        }
+    else:
+        missing.append("prices")
+
+    result["missing"] = missing
+    result["note"] = _CONTEXT_NOTE
+    return json.dumps(result, default=str)
+
+
+_CONTEXT_NOTE = (
+    "Facts on file, no verdict. price_movement is the 1X2 price at its first capture and now; a move tells "
+    "nothing about the result beyond the price it moved to (measured on 2,789 priced matches), so do not read "
+    "it as 'sharp money'. books.gap is the largest difference between the sharp book's de-vigged probability "
+    "and the others'. prices.takeable false = a published sample nobody can bet at now: say so when you quote "
+    "a price. missing lists what is not on file for this fixture."
+)
+
+
+_PLAYER_GATE = DATA_DIR / "models" / "player_floors" / "backtest.json"
+# The player markets a scorer question is about, as the engine names them.
+_SCORER_MARKETS = (
+    ("goalscorer", "goal"),
+    ("assists", "assist"),
+    ("shots_o15", "shots_over_1_5"),
+    ("sot_o05", "shot_on_target"),
+)
+_TIER_NOTE = (
+    "Every probability is the player engine's (scripts/betting/player_predictions), given the line-up named in "
+    "`lineup` (confirmed = the official sheet, predicted = the line-up model, recent = the last eleven). "
+    "tier A = this market passed its walk-forward test against the position's base rate; B = measured and short "
+    "of the bar, or the blend of a starter's and a substitute's price for a man who is not certain to start; "
+    "C = the position's base rate (he has no rate of his own). Say the tier when you quote a number. "
+    "season_* are this season's league totals for this club in the match record; null = not in the record."
+)
+
+
+def _season_scoring(players, team: str, season: str) -> dict[int, dict]:
+    """{player_id: this season's league totals at ``team``}, from the match
+    record's player table. A total the record holds no value of is None, never
+    0 (``match_record.season_sum``, the player page's own sum)."""
+    import pandas as pd
+
+    from web.match_record import season_sum
+
+    rows = players[
+        (players["season"].astype(str) == season)
+        & (players["team"] == team)
+        & (pd.to_numeric(players["minutes"], errors="coerce") > 0)
+    ]
+    out: dict[int, dict] = {}
+    for pid, his in rows.sort_values("date").groupby("player_id"):
+        last3 = his.tail(3)
+        out[int(pid)] = {
+            "season_matches": int(len(his)),
+            "season_minutes": season_sum(his, "minutes", digits=None),
+            "season_goals": season_sum(his, "goals", digits=None),
+            "season_assists": season_sum(his, "assists", digits=None),
+            "season_xg": season_sum(his, "xg", digits=2),
+            "season_shots": season_sum(his, "total_shots", digits=None),
+            "last_3_goals": season_sum(last3, "goals", digits=None),
+            "last_3_shots": season_sum(last3, "total_shots", digits=None),
+        }
+    return out
+
+
+def _tool_get_match_scorers(args: dict) -> str:
+    """Who is likely to score in a fixture: the measured player engine's
+    probabilities for the men expected to play, each with its tier."""
+    from scripts.betting.player_predictions import match_player_floors
+    from web.match_markets import _player_tier
+
     home = args.get("home_team", "")
     away = args.get("away_team", "")
     h = _resolve_team(home)
@@ -2096,184 +1823,92 @@ def _tool_get_match_context(args: dict) -> str:
         return json.dumps({"error": f"Could not resolve teams: {home}, {away}"})
 
     result: dict[str, Any] = {"home_team": h, "away_team": a}
-
-    # Referee
-    refs = load_json_safe(UPCOMING_DIR / "referees.json")
-    if isinstance(refs, dict):
-        for match_key, ref_info in refs.items():
-            if h in match_key and a in match_key:
-                result["referee"] = ref_info
-                break
-    elif isinstance(refs, list):
-        for r in refs:
-            if r.get("home_team") == h and r.get("away_team") == a:
-                result["referee"] = r
-                break
-
-    # Weather
-    weather = load_json_safe(UPCOMING_DIR / "weather.json")
-    if isinstance(weather, dict):
-        for match_key, w_info in weather.items():
-            if h in str(match_key) and a in str(match_key):
-                result["weather"] = w_info
-                break
-    elif isinstance(weather, list):
-        for w in weather:
-            if w.get("home_team") == h and w.get("away_team") == a:
-                result["weather"] = w
-                break
-
-    # Odds movement
-    odds_mv = load_json_safe(UPCOMING_DIR / "odds_movement.json")
-    if isinstance(odds_mv, dict):
-        for match_key, mv_info in odds_mv.items():
-            if h in str(match_key) and a in str(match_key):
-                result["odds_movement"] = mv_info
-                break
-    elif isinstance(odds_mv, list):
-        for mv in odds_mv:
-            if mv.get("home_team") == h and mv.get("away_team") == a:
-                result["odds_movement"] = mv
-                break
-
-    # Cross-market signals narrative
-    cms = load_json_safe(UPCOMING_DIR / "cross_market_signals.json")
-    cms_matches = cms.get("matches", {})
-    if isinstance(cms_matches, dict):
-        for key, m in cms_matches.items():
-            if isinstance(m, dict) and h in key and a in key:
-                result["cross_market_signals"] = m
-                break
-    elif isinstance(cms_matches, list):
-        for m in cms_matches:
-            if isinstance(m, dict) and m.get("home_team") == h and m.get("away_team") == a:
-                result["cross_market_signals"] = m
-                break
-
-    # Full odds from all bookmakers
-    odds_full = load_json_safe(UPCOMING_DIR / "odds_full.json")
-    for match_key, odds_data in odds_full.get("matches", {}).items():
-        if h in match_key and a in match_key:
-            # Compact: just best odds per outcome + bookmaker list
-            bookmakers = odds_data.get("bookmakers", odds_data.get("odds", {}))
-            if isinstance(bookmakers, dict):
-                result["odds_all_bookmakers"] = bookmakers
-            elif isinstance(bookmakers, list):
-                result["odds_all_bookmakers"] = bookmakers[:10]  # cap to avoid token bloat
-            break
-
-    return json.dumps(result, default=str)
-
-
-def _tool_get_match_scorers(args: dict) -> str:
-    """Get ranked goalscorer candidates for a match with probabilities and season stats."""
-    home = args.get("home_team", "")
-    away = args.get("away_team", "")
-    h = _resolve_team(home)
-    a = _resolve_team(away)
-    if not h or not a:
-        return json.dumps({"error": f"Could not resolve teams: {home}, {away}"})
-
-    result: dict[str, Any] = {"home_team": h, "away_team": a, "scorers": []}
-
-    # 1. Get anytime goal probabilities from player_props.json
-    props = load_json_safe(UPCOMING_DIR / "player_props.json")
-    props_by_name: dict[str, dict] = {}
-    for match_key, match_data in props.get("matches", {}).items():
-        if h in match_key and a in match_key:
-            for p in match_data.get("players", []):
-                props_by_name[p.get("name", "")] = {
-                    "anytime_goal_prob": p.get("anytime_goal_prob"),
-                    "anytime_fair_odds": p.get("anytime_fair_odds"),
-                    "two_plus_prob": p.get("two_plus_prob"),
-                    "first_goal_prob": p.get("first_goal_prob"),
-                    "assist_prob": p.get("assist_prob"),
-                    "shots_expected": p.get("shots_expected"),
-                    "sot_expected": p.get("sot_expected"),
-                    "xg_per_90": p.get("xg_per_90"),
-                    "xa_per_90": p.get("xa_per_90"),
-                    "to_be_carded_prob": p.get("to_be_carded_prob"),
-                    "team": p.get("team"),
-                }
-            break
-
-    # 2. Get season stats from parquet for both squads
-    season_stats: dict[str, dict] = {}
+    fixture = _find_match(h, a, load_json_safe(UPCOMING_DIR / "predictions.json").get("predictions", []))
     try:
-        import pandas as pd
-        df = pd.read_parquet(DATA_DIR / "parsed" / "player_stats.parquet")
-        current = df[df["season"] == "2025-2026"] if "season" in df.columns else df[df["match_date"] >= "2025-08-01"]
-        for team in [h, a]:
-            team_df = current[current["team"] == team]
-            agg = team_df.groupby("player").agg(
-                goals=("goals", "sum"),
-                assists=("assists", "sum"),
-                xg=("xg", "sum"),
-                minutes=("minutes", "sum"),
-                matches=("player", "count"),
-                shots=("shots", "sum"),
-                shots_on_target=("shots_on_target", "sum"),
-            )
-            for name, row in agg.iterrows():
-                mins = row["minutes"]
-                per90 = mins / 90 if mins > 0 else 1
-                season_stats[name] = {
-                    "team": team,
-                    "goals": int(row["goals"]),
-                    "assists": int(row["assists"]),
-                    "xg": round(row["xg"], 2) if row["xg"] == row["xg"] else 0,
-                    "minutes": int(mins),
-                    "matches": int(row["matches"]),
-                    "goals_per_90": round(row["goals"] / per90, 2),
-                    "shots_per_90": round(row["shots"] / per90, 1) if row["shots"] == row["shots"] else 0,
-                }
-                # Recent form: last 3 matches goals
-                player_recent = team_df[team_df["player"] == name].sort_values("match_date", ascending=False).head(3)
-                season_stats[name]["last_3_goals"] = int(player_recent["goals"].sum())
-                season_stats[name]["last_3_shots"] = int(player_recent["shots"].sum()) if "shots" in player_recent else 0
-    except Exception as e:
-        log.warning("Match scorers parquet lookup failed: %s", e)
+        floors = match_player_floors(f"{h} vs {a}", h, a, "serie_a", date=(fixture or {}).get("date"))
+    except Exception as e:  # noqa: BLE001 - the tool says why it has nothing, it does not raise into the chat
+        log.warning("Match scorers: the player engine could not price %s vs %s: %s", h, a, e)
+        return json.dumps({**result, "error": f"The player engine could not price this match: {e}"})
+    if not floors:
+        return json.dumps(
+            {**result, "error": "No line-up to price for this match (no eleven on file for either club)."}
+        )
 
-    # 3. Merge and rank
-    all_players: dict[str, dict] = {}
-
-    # Add players from props (they're the ones expected to play)
-    for name, p_data in props_by_name.items():
-        all_players[name] = {**p_data, **(season_stats.get(name, {}))}
-
-    # Add top season scorers who might not be in props
-    for name, s_data in season_stats.items():
-        if name not in all_players and s_data.get("goals", 0) >= 3:
-            all_players[name] = s_data
-
-    # Sort by anytime goal probability (if available), then by season goals/90
-    scorers = sorted(
-        [{"name": k, **v} for k, v in all_players.items()],
-        key=lambda x: (x.get("anytime_goal_prob") or 0, x.get("goals_per_90", 0)),
-        reverse=True,
-    )
-
-    # Return top scorers per team
-    home_scorers = [s for s in scorers if s.get("team") == h][:8]
-    away_scorers = [s for s in scorers if s.get("team") == a][:8]
-
-    result["home_scorers"] = home_scorers
-    result["away_scorers"] = away_scorers
-    result["top_scorer_overall"] = scorers[0]["name"] if scorers else None
-
-    # Player prop odds if available
-    prop_odds = load_json_safe(UPCOMING_DIR / "player_prop_odds.json")
-    for match_key, odds_data in prop_odds.get("matches", {}).items():
-        if h in match_key and a in match_key:
-            result["bookmaker_goalscorer_odds"] = odds_data.get("anytime_goalscorer", odds_data.get("odds", {}))
-            break
+    result["_note"] = _TIER_NOTE  # before the rows: a long answer is cut from the end
+    gate = (load_json_safe(_PLAYER_GATE).get("gate")) or {}
+    season = get_current_season()
+    try:
+        players = _record_table("players", ("season", "date", "team", "player_id", "minutes"))
+    except RecordUnreadable as e:
+        players = None
+        result["season_totals_detail"] = f"No season_* totals: {e}. {_UNREADABLE}"
+    scorers: list[dict] = []
+    for side, team in (("home", h), ("away", a)):
+        totals = _season_scoring(players, team, season) if players is not None else {}
+        rows = []
+        for pl in floors.get(f"{side}_players") or []:
+            markets = pl.get("markets") or {}
+            goal = markets.get("goalscorer") or {}
+            if goal.get("prob") is None:
+                continue
+            row: dict[str, Any] = {
+                "name": pl.get("player_name"),
+                "team": team,
+                "position": pl.get("position"),
+                "lineup": pl.get("lineup"),
+                "start_prob": pl.get("start_prob"),
+                "projected_minutes": pl.get("proj_minutes"),
+            }
+            for key, label in _SCORER_MARKETS:
+                market = markets.get(key) or {}
+                if market.get("prob") is None:
+                    continue
+                row[f"{label}_prob"] = market["prob"]
+                row[f"{label}_tier"] = _player_tier(key, market, pl.get("role"), gate)[0]
+            row["goal_fair_odds"] = goal.get("odds_implied")
+            row.update(totals.get(int(pl["player_id"]), {}) if pl.get("player_id") is not None else {})
+            rows.append(row)
+        rows.sort(key=lambda r: r["goal_prob"], reverse=True)
+        result[f"{side}_scorers"] = rows[:8]
+        scorers.extend(rows[:8])
+    result["top_scorer_overall"] = max(scorers, key=lambda r: r["goal_prob"])["name"] if scorers else None
 
     return json.dumps(result, default=str)
+
+
+def _stake_under_the_gates(slip_bet: dict, gates: dict) -> tuple[float | None, float, str]:
+    """(stake, risk cut, why) for a slip selection journaled NOW; a stake of
+    None is "no real money", with the reason.
+
+    The chat is a writer of real money like the engine, and the slip it reads
+    was sized under the gates of the run that wrote it. A settlement since
+    then can have paused the book, stopped this market or begun a cut: until
+    2026-12-06 "place all" journaled the pre-pause selection at its pre-pause
+    stake. The gates are asked as they stand (risk_controls.money_verdict) and
+    the slip's stake is brought to their level. A bet already on the journal
+    keeps the level it was ticketed at (bet_journal.ticketed_risk_scale)."""
+    from scripts.betting.bet_journal import ticketed_risk_scale
+    from scripts.betting.risk_controls import money_verdict
+
+    real, cut, why = money_verdict(gates, str(slip_bet.get("market") or ""))
+    if not real:
+        return None, cut, why
+    ticketed_at = ticketed_risk_scale(
+        slip_bet.get("date", ""), slip_bet.get("match", ""), slip_bet.get("market", ""), slip_bet.get("selection", "")
+    )
+    if ticketed_at is not None:
+        cut = ticketed_at
+    stake = float(slip_bet.get("stake_amount") or 0)
+    sized_at = 1.0 if slip_bet.get("risk_scale") is None else float(slip_bet["risk_scale"])
+    if sized_at > 0 and sized_at != cut:
+        stake = round(stake * cut / sized_at, 2)
+    return stake, cut, why
 
 
 def _tool_place_bet(args: dict) -> str:
     """Place a bet: find it in the unified bet slip and record to bet journal."""
     from scripts.betting.bet_journal import add_bet, get_pending_bets
+    from scripts.betting.risk_controls import read_gates
 
     action = args.get("action", "place").lower()
     match_query = args.get("match", "").strip()
@@ -2291,7 +1926,14 @@ def _tool_place_bet(args: dict) -> str:
 
         placed = []
         skipped = []
+        gates = read_gates()
         for b in bets:
+            stake, risk_cut, risk_why = _stake_under_the_gates(b, gates)
+            if stake is None:
+                skipped.append(
+                    {"match": b.get("match"), "market": b.get("market"), "reason": f"Real stakes are off: {risk_why}"}
+                )
+                continue
             bet_data = {
                 "match": b.get("match", ""),
                 "date": b.get("date", ""),
@@ -2304,33 +1946,42 @@ def _tool_place_bet(args: dict) -> str:
                 "bookmaker": b.get("best_bookmaker"),
                 "avg_odds": b.get("avg_odds"),
                 "pinnacle_odds": b.get("pinnacle_odds"),
-                "stake": b.get("stake_amount"),
+                "stake": stake,
+                "risk_scale": risk_cut,
                 "confidence": b.get("confidence_tier"),
                 "placed_at": now_utc().isoformat(),
                 "pipeline_status": "advisor_placed",
             }
             bet_id = add_bet(bet_data)
             if bet_id:
-                placed.append({
-                    "bet_id": bet_id,
-                    "match": b.get("match"),
-                    "market": b.get("market"),
-                    "selection": b.get("selection"),
-                    "odds": b.get("best_odds"),
-                    "stake": b.get("stake_amount"),
-                    "edge_pct": b.get("edge_pct"),
-                })
+                placed.append(
+                    {
+                        "bet_id": bet_id,
+                        "match": b.get("match"),
+                        "market": b.get("market"),
+                        "selection": b.get("selection"),
+                        "odds": b.get("best_odds"),
+                        "stake": stake,
+                        "edge_pct": b.get("edge_pct"),
+                    }
+                )
             else:
-                skipped.append({"match": b.get("match"), "market": b.get("market"),
-                                "reason": "Edge cap exceeded or invalid"})
+                skipped.append(
+                    {"match": b.get("match"), "market": b.get("market"), "reason": "Edge cap exceeded or invalid"}
+                )
 
-        return json.dumps({
-            "action": "place_all",
-            "placed": placed,
-            "skipped": skipped,
-            "total_placed": len(placed),
-            "total_skipped": len(skipped),
-        }, default=str)
+        return json.dumps(
+            {
+                "action": "place_all",
+                "placed": placed,
+                "skipped": skipped,
+                "total_placed": len(placed),
+                "total_skipped": len(skipped),
+                # the gates' reason when stakes are cut (the stakes above carry it)
+                "stake_level_note": _stake_level_note(gates),
+            },
+            default=str,
+        )
 
     # --- Single bet placement ---
     if not match_query:
@@ -2342,10 +1993,6 @@ def _tool_place_bet(args: dict) -> str:
     # Search the unified bet slip for matching bets
     slip = load_json_safe(UPCOMING_DIR / "unified_bet_slip.json")
     all_bets = slip.get("selected_bets", [])
-
-    # Also check handicap + O/U specialty bets
-    hcap = load_json_safe(UPCOMING_DIR / "handicap_bets.json")
-    ou = load_json_safe(UPCOMING_DIR / "over_under_bets.json")
 
     # Find bets matching the team/match query
     q_lower = match_query.lower()
@@ -2359,12 +2006,14 @@ def _tool_place_bet(args: dict) -> str:
 
     if not candidates:
         # No match in bet slip — maybe user wants a custom bet
-        return json.dumps({
-            "error": f"No recommended bet found matching '{match_query}'. "
-                     "Available bets are in the current value bet slip. "
-                     "Call get_value_bets to see what's available, or ask the user for specific match, market, odds, and stake to place a custom bet.",
-            "suggestion": "call get_value_bets first",
-        })
+        return json.dumps(
+            {
+                "error": f"No recommended bet found matching '{match_query}'. "
+                "Available bets are in the current value bet slip. "
+                "Call get_value_bets to see what's available, or ask the user for specific match, market, odds, and stake to place a custom bet.",
+                "suggestion": "call get_value_bets first",
+            }
+        )
 
     # Filter by market if specified
     if market_query:
@@ -2386,24 +2035,40 @@ def _tool_place_bet(args: dict) -> str:
 
     # If still multiple, return all for Claude to present
     if len(candidates) > 1 and not market_query:
-        return json.dumps({
-            "status": "multiple_matches",
-            "message": f"Found {len(candidates)} bets for '{match_query}'. Specify the market (e.g., 'O/U 1.5', 'DC', '1X2') to narrow down.",
-            "available": [
-                {
-                    "match": b.get("match"),
-                    "market": b.get("market"),
-                    "selection": b.get("selection"),
-                    "odds": b.get("best_odds"),
-                    "edge_pct": b.get("edge_pct"),
-                    "stake": b.get("stake_amount"),
-                }
-                for b in candidates
-            ],
-        }, default=str)
+        return json.dumps(
+            {
+                "status": "multiple_matches",
+                "message": f"Found {len(candidates)} bets for '{match_query}'. Specify the market (e.g., 'O/U 1.5', 'DC', '1X2') to narrow down.",
+                "available": [
+                    {
+                        "match": b.get("match"),
+                        "market": b.get("market"),
+                        "selection": b.get("selection"),
+                        "odds": b.get("best_odds"),
+                        "edge_pct": b.get("edge_pct"),
+                        "stake": b.get("stake_amount"),
+                    }
+                    for b in candidates
+                ],
+            },
+            default=str,
+        )
 
     # Place the bet (first match or only match)
     b = candidates[0]
+    gates = read_gates()
+    stake, risk_cut, risk_why = _stake_under_the_gates(b, gates)
+    if stake is None:
+        # also at a stake the person typed: a pause is not a size
+        return json.dumps(
+            {
+                "error": f"Real stakes are off: {risk_why}. Nothing was placed.",
+                "match": b.get("match"),
+                "market": b.get("market"),
+                "selection": b.get("selection"),
+            },
+            default=str,
+        )
     bet_data = {
         "match": b.get("match", ""),
         "date": b.get("date", ""),
@@ -2416,7 +2081,10 @@ def _tool_place_bet(args: dict) -> str:
         "bookmaker": b.get("best_bookmaker"),
         "avg_odds": b.get("avg_odds"),
         "pinnacle_odds": b.get("pinnacle_odds"),
-        "stake": custom_stake or b.get("stake_amount"),
+        # the person's own number stands (no cut is inside it); the engine's
+        # is brought to the stake level the gates hold now
+        "stake": custom_stake or stake,
+        "risk_scale": None if custom_stake else risk_cut,
         "confidence": b.get("confidence_tier"),
         "placed_at": now_utc().isoformat(),
         "pipeline_status": "advisor_placed",
@@ -2425,25 +2093,44 @@ def _tool_place_bet(args: dict) -> str:
     if not bet_id:
         return json.dumps({"error": "Bet rejected — edge cap exceeded or invalid data."})
 
-    return json.dumps({
-        "action": "placed",
-        "bet_id": bet_id,
-        "match": b.get("match"),
-        "date": b.get("date"),
-        "market": b.get("market"),
-        "selection": b.get("selection"),
-        "odds": bet_data["odds"],
-        "stake": bet_data["stake"],
-        "edge_pct": b.get("edge_pct"),
-        "bookmaker": b.get("best_bookmaker"),
-        "confidence": b.get("confidence_tier"),
-        "model_prob": b.get("model_prob"),
-    }, default=str)
+    return json.dumps(
+        {
+            "action": "placed",
+            "bet_id": bet_id,
+            "match": b.get("match"),
+            "date": b.get("date"),
+            "market": b.get("market"),
+            "selection": b.get("selection"),
+            "odds": bet_data["odds"],
+            "stake": bet_data["stake"],
+            "edge_pct": b.get("edge_pct"),
+            "bookmaker": b.get("best_bookmaker"),
+            "confidence": b.get("confidence_tier"),
+            "model_prob": b.get("model_prob"),
+            "engine_stake": stake,
+            "stake_level_note": _stake_level_note(gates),
+        },
+        default=str,
+    )
+
+
+def _stake_level_note(gates: dict) -> str:
+    """The gates' own words when they cut every stake ("" at full stakes)."""
+    if gates.get("allow_betting") and gates.get("reduce_stakes"):
+        return f"stakes x{float(gates.get('stake_multiplier') or 0):g}: {gates.get('reason') or 'risk warning'}"
+    return ""
 
 
 def _tool_manage_bets(args: dict) -> str:
     """List, cancel, or update pending bets in the journal."""
-    from scripts.betting.bet_journal import _load_journal, _save_journal, get_journal_stats, get_pending_bets
+    from scripts.betting.bet_journal import (
+        _load_journal,
+        _save_journal,
+        get_journal_stats,
+        get_pending_bets,
+        journal_lock,
+    )
+    from scripts.betting.risk_controls import money_verdict, read_gates
 
     action = args.get("action", "list").lower()
 
@@ -2451,33 +2138,36 @@ def _tool_manage_bets(args: dict) -> str:
     if action == "list":
         pending = get_pending_bets()
         stats = get_journal_stats()
-        return json.dumps({
-            "action": "list",
-            "pending_bets": [
-                {
-                    "bet_id": b.get("bet_id"),
-                    "match": b.get("match"),
-                    "date": b.get("date"),
-                    "market": b.get("market"),
-                    "selection": b.get("selection"),
-                    "odds": b.get("odds"),
-                    "stake": b.get("stake"),
-                    "edge_pct": b.get("edge_pct"),
-                    "confidence": b.get("confidence"),
-                    "placed_at": b.get("placed_at"),
-                    "status": b.get("status"),
-                }
-                for b in pending
-            ],
-            "total_pending": len(pending),
-            "journal_stats": {
-                "total_bets": stats.get("total_bets"),
-                "pending": stats.get("pending"),
-                "settled": stats.get("settled"),
-                "total_profit": stats.get("total_profit"),
-                "roi_pct": stats.get("roi_pct"),
+        return json.dumps(
+            {
+                "action": "list",
+                "pending_bets": [
+                    {
+                        "bet_id": b.get("bet_id"),
+                        "match": b.get("match"),
+                        "date": b.get("date"),
+                        "market": b.get("market"),
+                        "selection": b.get("selection"),
+                        "odds": b.get("odds"),
+                        "stake": b.get("stake"),
+                        "edge_pct": b.get("edge_pct"),
+                        "confidence": b.get("confidence"),
+                        "placed_at": b.get("placed_at"),
+                        "status": b.get("status"),
+                    }
+                    for b in pending
+                ],
+                "total_pending": len(pending),
+                "journal_stats": {
+                    "total_bets": stats.get("total_bets"),
+                    "pending": stats.get("pending"),
+                    "settled": stats.get("settled"),
+                    "total_profit": stats.get("total_profit"),
+                    "roi_pct": stats.get("roi_pct"),
+                },
             },
-        }, default=str)
+            default=str,
+        )
 
     # --- Cancel a pending bet ---
     if action == "cancel":
@@ -2488,49 +2178,60 @@ def _tool_manage_bets(args: dict) -> str:
         if not match_query and not bet_id_query:
             return json.dumps({"error": "Specify which bet to cancel (match name or bet_id)."})
 
-        journal = _load_journal()
-        cancelled = []
+        # read, change and write under the journal's lock: the settlement job
+        # writes this file every five minutes, and a copy read before its write
+        # and saved after it puts a settled bet back to pending
+        with journal_lock():
+            journal = _load_journal()
+            cancelled = []
 
-        for bid, bet in journal["bets"].items():
-            if bet.get("status") not in ("pending", "superseded"):
-                continue
+            for bid, bet in journal["bets"].items():
+                if bet.get("status") not in ("pending", "superseded"):
+                    continue
 
-            # Match by bet_id
-            if bet_id_query and bet_id_query in bid:
-                bet["status"] = "void"
-                bet["settled_at"] = now_utc().isoformat()
-                bet["profit"] = 0
-                cancelled.append({"bet_id": bid, "match": bet.get("match"),
-                                   "market": bet.get("market")})
-                continue
+                # Match by bet_id
+                if bet_id_query and bet_id_query in bid:
+                    bet["status"] = "void"
+                    bet["settled_at"] = now_utc().isoformat()
+                    bet["profit"] = 0
+                    cancelled.append({"bet_id": bid, "match": bet.get("match"), "market": bet.get("market")})
+                    continue
 
-            # Match by team name + optional market
-            match_name = (bet.get("match", "") or "").lower()
-            resolved = _resolve_team(match_query)
-            team_match = (resolved and resolved.lower() in match_name) or match_query in match_name
+                # Match by team name + optional market
+                match_name = (bet.get("match", "") or "").lower()
+                resolved = _resolve_team(match_query)
+                team_match = (resolved and resolved.lower() in match_name) or match_query in match_name
 
-            if team_match:
-                if market_query:
-                    bm = (bet.get("market", "") or "").lower().replace("/", "").replace(" ", "")
-                    mq = market_query.replace("/", "").replace(" ", "")
-                    if mq not in bm and bm not in mq:
-                        continue
-                bet["status"] = "void"
-                bet["settled_at"] = now_utc().isoformat()
-                bet["profit"] = 0
-                cancelled.append({"bet_id": bid, "match": bet.get("match"),
-                                   "market": bet.get("market"),
-                                   "selection": bet.get("selection")})
+                if team_match:
+                    if market_query:
+                        bm = (bet.get("market", "") or "").lower().replace("/", "").replace(" ", "")
+                        mq = market_query.replace("/", "").replace(" ", "")
+                        if mq not in bm and bm not in mq:
+                            continue
+                    bet["status"] = "void"
+                    bet["settled_at"] = now_utc().isoformat()
+                    bet["profit"] = 0
+                    cancelled.append(
+                        {
+                            "bet_id": bid,
+                            "match": bet.get("match"),
+                            "market": bet.get("market"),
+                            "selection": bet.get("selection"),
+                        }
+                    )
 
-        if cancelled:
-            _save_journal(journal)
+            if cancelled:
+                _save_journal(journal)
 
-        return json.dumps({
-            "action": "cancel",
-            "cancelled": cancelled,
-            "total_cancelled": len(cancelled),
-            "message": f"Cancelled {len(cancelled)} bet(s)." if cancelled else "No matching pending bets found.",
-        }, default=str)
+        return json.dumps(
+            {
+                "action": "cancel",
+                "cancelled": cancelled,
+                "total_cancelled": len(cancelled),
+                "message": f"Cancelled {len(cancelled)} bet(s)." if cancelled else "No matching pending bets found.",
+            },
+            default=str,
+        )
 
     # --- Update stake/odds on a pending bet ---
     if action == "update":
@@ -2543,38 +2244,77 @@ def _tool_manage_bets(args: dict) -> str:
         if not new_odds and not new_stake:
             return json.dumps({"error": "Specify what to update: odds and/or stake."})
 
-        journal = _load_journal()
-        updated = []
+        # A stake RAISED on a bet already on the journal is new real money, so
+        # the gates are asked as they stand, like every other writer of it: a
+        # pause or the market's own stop refuses the raise (placing small and
+        # then "update the stake" was a way round both). A lower stake, or
+        # another price, is always taken. Read before the lock is held.
+        gates = read_gates() if new_stake is not None else {}
+        refused = []
+        with journal_lock():
+            journal = _load_journal()
+            updated = []
 
-        for bid, bet in journal["bets"].items():
-            if bet.get("status") not in ("pending", "superseded"):
-                continue
+            for bid, bet in journal["bets"].items():
+                if bet.get("status") not in ("pending", "superseded"):
+                    continue
 
-            match_name = (bet.get("match", "") or "").lower()
-            resolved = _resolve_team(match_query)
-            if not ((resolved and resolved.lower() in match_name) or match_query in match_name):
-                continue
+                match_name = (bet.get("match", "") or "").lower()
+                resolved = _resolve_team(match_query)
+                if not ((resolved and resolved.lower() in match_name) or match_query in match_name):
+                    continue
 
-            if new_odds is not None:
-                bet["odds"] = float(new_odds)
-            if new_stake is not None:
-                bet["stake"] = float(new_stake)
-            bet["updated_at"] = now_utc().isoformat()
-            updated.append({
-                "bet_id": bid, "match": bet.get("match"),
-                "market": bet.get("market"), "selection": bet.get("selection"),
-                "odds": bet.get("odds"), "stake": bet.get("stake"),
-            })
+                if new_stake is not None and float(new_stake) > float(bet.get("stake") or 0):
+                    asked = [str(bet.get("market") or "")] + [
+                        str(leg.get("market") or "") for leg in (bet.get("legs") or []) if isinstance(leg, dict)
+                    ]
+                    off = next((why for real, _cut, why in (money_verdict(gates, m) for m in asked) if not real), "")
+                    if off:
+                        refused.append(
+                            {
+                                "bet_id": bid,
+                                "match": bet.get("match"),
+                                "market": bet.get("market"),
+                                "stake": bet.get("stake"),
+                                "reason": f"Real stakes are off: {off}",
+                            }
+                        )
+                        continue
 
-        if updated:
-            _save_journal(journal)
+                if new_odds is not None:
+                    bet["odds"] = float(new_odds)
+                if new_stake is not None:
+                    bet["stake"] = float(new_stake)
+                bet["updated_at"] = now_utc().isoformat()
+                updated.append(
+                    {
+                        "bet_id": bid,
+                        "match": bet.get("match"),
+                        "market": bet.get("market"),
+                        "selection": bet.get("selection"),
+                        "odds": bet.get("odds"),
+                        "stake": bet.get("stake"),
+                    }
+                )
 
-        return json.dumps({
-            "action": "update",
-            "updated": updated,
-            "total_updated": len(updated),
-            "message": f"Updated {len(updated)} bet(s)." if updated else "No matching pending bets found.",
-        }, default=str)
+            if updated:
+                _save_journal(journal)
+
+        message = f"Updated {len(updated)} bet(s)." if updated else "No matching pending bets found."
+        if refused:
+            message = (f"Updated {len(updated)} bet(s); " if updated else "") + (
+                f"{len(refused)} stake raise(s) refused: {refused[0]['reason']}"
+            )
+        return json.dumps(
+            {
+                "action": "update",
+                "updated": updated,
+                "refused": refused,
+                "total_updated": len(updated),
+                "message": message,
+            },
+            default=str,
+        )
 
     return json.dumps({"error": f"Unknown action '{action}'. Use: place, place_all, list, cancel, update."})
 
@@ -2582,6 +2322,7 @@ def _tool_manage_bets(args: dict) -> str:
 def _tool_settle_bets(args: dict) -> str:
     """Trigger bet settlement: fetch results, settle bets, update bankroll."""
     import requests as _requests
+
     try:
         # Use the existing /api/settle endpoint (runs in background thread)
         resp = _requests.post("http://127.0.0.1:5001/api/settle", timeout=5)
@@ -2592,6 +2333,7 @@ def _tool_settle_bets(args: dict) -> str:
 
             # Poll for completion (max 60 seconds)
             import time as _time
+
             for _ in range(30):
                 _time.sleep(2)
                 try:
@@ -2723,13 +2465,11 @@ def _tool_query_history(args: dict) -> str:
     # Normalize: compute team's goals scored/conceded regardless of home/away
     is_home = df["home_team"] == team
     goals_scored = pd.Series(
-        [r["home_score"] if h else r["away_score"] for _, r, h in
-         zip(range(len(df)), df.to_dict("records"), is_home)],
+        [r["home_score"] if h else r["away_score"] for _, r, h in zip(range(len(df)), df.to_dict("records"), is_home)],
         dtype=float,
     )
     goals_conceded = pd.Series(
-        [r["away_score"] if h else r["home_score"] for _, r, h in
-         zip(range(len(df)), df.to_dict("records"), is_home)],
+        [r["away_score"] if h else r["home_score"] for _, r, h in zip(range(len(df)), df.to_dict("records"), is_home)],
         dtype=float,
     )
     total_goals = goals_scored + goals_conceded
@@ -2788,23 +2528,23 @@ def _tool_query_history(args: dict) -> str:
         ht_df = df.dropna(subset=["home_ht_score", "away_ht_score"])
         if len(ht_df) > 0:
             ht_scored = pd.Series(
-                [r["home_ht_score"] if h else r["away_ht_score"] for _, r, h in
-                 zip(range(len(ht_df)), ht_df.to_dict("records"),
-                     ht_df["home_team"] == team)],
+                [
+                    r["home_ht_score"] if h else r["away_ht_score"]
+                    for _, r, h in zip(range(len(ht_df)), ht_df.to_dict("records"), ht_df["home_team"] == team)
+                ],
                 dtype=float,
             )
             ht_conceded = pd.Series(
-                [r["away_ht_score"] if h else r["home_ht_score"] for _, r, h in
-                 zip(range(len(ht_df)), ht_df.to_dict("records"),
-                     ht_df["home_team"] == team)],
+                [
+                    r["away_ht_score"] if h else r["home_ht_score"]
+                    for _, r, h in zip(range(len(ht_df)), ht_df.to_dict("records"), ht_df["home_team"] == team)
+                ],
                 dtype=float,
             )
             ht_total = ht_scored + ht_conceded
             result["scoring_patterns"]["avg_ht_goals"] = round(ht_total.mean(), 2)
-            result["scoring_patterns"]["ht_over_0.5_rate"] = round(
-                (ht_total > 0.5).sum() / len(ht_df) * 100, 1)
-            result["scoring_patterns"]["ht_over_1.5_rate"] = round(
-                (ht_total > 1.5).sum() / len(ht_df) * 100, 1)
+            result["scoring_patterns"]["ht_over_0.5_rate"] = round((ht_total > 0.5).sum() / len(ht_df) * 100, 1)
+            result["scoring_patterns"]["ht_over_1.5_rate"] = round((ht_total > 1.5).sum() / len(ht_df) * 100, 1)
 
     # Match stats if available
     stat_cols = {
@@ -2818,8 +2558,7 @@ def _tool_query_history(args: dict) -> str:
     for stat_name, (home_col, away_col) in stat_cols.items():
         if home_col in df.columns and away_col in df.columns:
             vals = pd.Series(
-                [r[home_col] if h else r[away_col] for _, r, h in
-                 zip(range(len(df)), df.to_dict("records"), is_home)],
+                [r[home_col] if h else r[away_col] for _, r, h in zip(range(len(df)), df.to_dict("records"), is_home)],
                 dtype=float,
             ).dropna()
             if len(vals) > 0:
@@ -2836,13 +2575,15 @@ def _tool_query_history(args: dict) -> str:
         gc = row["away_score"] if is_h else row["home_score"]
         opp = row["away_team"] if is_h else row["home_team"]
         res = "W" if gs > gc else ("D" if gs == gc else "L")
-        result["recent_matches"].append({
-            "date": str(row.get("match_date", ""))[:10],
-            "opponent": opp,
-            "venue": "H" if is_h else "A",
-            "score": f"{int(gs)}-{int(gc)}",
-            "result": res,
-        })
+        result["recent_matches"].append(
+            {
+                "date": str(row.get("match_date", ""))[:10],
+                "opponent": opp,
+                "venue": "H" if is_h else "A",
+                "score": f"{int(gs)}-{int(gc)}",
+                "result": res,
+            }
+        )
 
     # Specific market deep dive if requested
     if market:
@@ -2863,8 +2604,10 @@ def _tool_query_history(args: dict) -> str:
             # Corner lines
             if "home_corners" in df.columns and "away_corners" in df.columns:
                 team_corners = pd.Series(
-                    [r["home_corners"] if h else r["away_corners"] for _, r, h in
-                     zip(range(len(df)), df.to_dict("records"), is_home)],
+                    [
+                        r["home_corners"] if h else r["away_corners"]
+                        for _, r, h in zip(range(len(df)), df.to_dict("records"), is_home)
+                    ],
                     dtype=float,
                 ).dropna()
                 if len(team_corners) > 0:
@@ -2879,7 +2622,7 @@ def _tool_query_history(args: dict) -> str:
 
 def _tool_build_parlay(args: dict) -> str:
     """Build a parlay (accumulator) from value bet selections."""
-    from scripts.betting.bet_journal import _load_journal, _save_journal
+    from scripts.betting.bet_journal import _load_journal, _save_journal, journal_lock
 
     matches_input = args.get("matches", [])
     auto_best = args.get("auto_best", 0)
@@ -2909,16 +2652,23 @@ def _tool_build_parlay(args: dict) -> str:
     else:
         # --- Manual selection: match user-provided matches to slip ---
         if not matches_input:
-            return json.dumps({
-                "error": "Specify matches for the parlay. Either provide a list of team names, "
-                         "or use auto_best=N to auto-pick the top N bets by edge.",
-                "available_bets": [
-                    {"match": b.get("match"), "market": b.get("market"),
-                     "selection": b.get("selection"), "odds": b.get("best_odds"),
-                     "edge_pct": b.get("edge_pct")}
-                    for b in all_bets
-                ],
-            }, default=str)
+            return json.dumps(
+                {
+                    "error": "Specify matches for the parlay. Either provide a list of team names, "
+                    "or use auto_best=N to auto-pick the top N bets by edge.",
+                    "available_bets": [
+                        {
+                            "match": b.get("match"),
+                            "market": b.get("market"),
+                            "selection": b.get("selection"),
+                            "odds": b.get("best_odds"),
+                            "edge_pct": b.get("edge_pct"),
+                        }
+                        for b in all_bets
+                    ],
+                },
+                default=str,
+            )
 
         selected = []
         not_found = []
@@ -2937,16 +2687,18 @@ def _tool_build_parlay(args: dict) -> str:
                 not_found.append(query)
 
         if not_found:
-            return json.dumps({
-                "error": f"Could not find bets for: {', '.join(not_found)}",
-                "found": len(selected),
-                "not_found": not_found,
-                "available_bets": [
-                    {"match": b.get("match"), "market": b.get("market"),
-                     "selection": b.get("selection")}
-                    for b in all_bets
-                ],
-            }, default=str)
+            return json.dumps(
+                {
+                    "error": f"Could not find bets for: {', '.join(not_found)}",
+                    "found": len(selected),
+                    "not_found": not_found,
+                    "available_bets": [
+                        {"match": b.get("match"), "market": b.get("market"), "selection": b.get("selection")}
+                        for b in all_bets
+                    ],
+                },
+                default=str,
+            )
 
     if len(selected) < 2:
         return json.dumps({"error": "A parlay needs at least 2 legs. Only found 1 matching bet."})
@@ -2970,17 +2722,19 @@ def _tool_build_parlay(args: dict) -> str:
         combined_odds *= odds
         combined_prob *= prob
 
-        legs.append({
-            "match": match_name,
-            "date": b.get("date"),
-            "market": b.get("market"),
-            "selection": b.get("selection"),
-            "odds": odds,
-            "model_prob": prob,
-            "edge_pct": b.get("edge_pct"),
-            "bookmaker": b.get("best_bookmaker"),
-            "confidence": b.get("confidence_tier"),
-        })
+        legs.append(
+            {
+                "match": match_name,
+                "date": b.get("date"),
+                "market": b.get("market"),
+                "selection": b.get("selection"),
+                "odds": odds,
+                "model_prob": prob,
+                "edge_pct": b.get("edge_pct"),
+                "bookmaker": b.get("best_bookmaker"),
+                "confidence": b.get("confidence_tier"),
+            }
+        )
 
     combined_odds = round(combined_odds, 2)
     combined_prob = round(combined_prob, 4)
@@ -2991,7 +2745,7 @@ def _tool_build_parlay(args: dict) -> str:
     # Kelly stake for parlay
     b_val = combined_odds - 1
     kelly_raw = (b_val * combined_prob - (1 - combined_prob)) / b_val if b_val > 0 else 0
-    kelly_fraction = PARLAY_KELLY_FRACTION  # config.settings: the generator uses the same
+    kelly_fraction = PARLAY_KELLY_FRACTION  # config.settings: the one definition
     kelly_adj = max(kelly_raw * kelly_fraction, 0)
 
     bankroll = _get_bankroll()
@@ -3001,6 +2755,19 @@ def _tool_build_parlay(args: dict) -> str:
     # Cap stake at 2% bankroll for parlays
     max_stake = round(balance * 0.02, 2)
     suggested_stake = min(kelly_stake, max_stake) if kelly_stake > 0 else 0
+
+    # The risk gates as they stand (risk_controls.money_verdict), for the
+    # multiple and for every leg's own market: the slip the legs come from was
+    # written by an earlier run, and until 2026-12-06 a paused book took a
+    # parlay at its full stake. A pause or a stopped leg places nothing, at
+    # any stake; a cut multiplies the stake this tool sizes.
+    from scripts.betting.risk_controls import money_verdict, read_gates
+
+    gates = read_gates()
+    verdicts = [money_verdict(gates, "PARLAY")] + [money_verdict(gates, str(leg.get("market") or "")) for leg in legs]
+    stakes_off = next((why for real, _cut, why in verdicts if not real), "")
+    risk_cut = verdicts[0][1]
+    suggested_stake = 0 if stakes_off else round(suggested_stake * risk_cut, 2)
     actual_stake = custom_stake if custom_stake else suggested_stake
 
     potential_return = round(actual_stake * combined_odds, 2)
@@ -3022,9 +2789,14 @@ def _tool_build_parlay(args: dict) -> str:
             "potential_return": potential_return,
             "potential_profit": potential_profit,
             "bankroll": balance,
+            "real_stakes": not stakes_off,
         },
         "warnings": [],
     }
+    if stakes_off:
+        result["warnings"].append(f"REAL STAKES ARE OFF ({stakes_off}). This parlay cannot be placed.")
+    elif _stake_level_note(gates):
+        result["warnings"].append(f"The suggested stake carries the current stake level ({_stake_level_note(gates)}).")
 
     if has_correlation:
         result["warnings"].append(
@@ -3033,8 +2805,7 @@ def _tool_build_parlay(args: dict) -> str:
         )
     if combined_prob < 0.10:
         result["warnings"].append(
-            f"Low combined probability ({combined_prob:.1%}). "
-            "Parlays with many legs are high-variance lottery tickets."
+            f"Low combined probability ({combined_prob:.1%}). Parlays with many legs are high-variance lottery tickets."
         )
     if ev < 0:
         result["warnings"].append(
@@ -3042,13 +2813,15 @@ def _tool_build_parlay(args: dict) -> str:
         )
 
     # --- Place the parlay in the journal if requested ---
-    if place and actual_stake > 0:
-        journal = _load_journal()
-        leg_ids = [f"{l['date']}_{l['match']}_{l['market']}_{l['selection']}"
-                   .replace(" ", "_") for l in legs]
-        parlay_id = "PARLAY_" + "_".join(sorted(set(
-            l["match"].split(" vs ")[0].replace(" ", "") for l in legs
-        ))) + f"_{legs[0]['date']}"
+    if place and stakes_off:
+        result["placed"] = False
+        result["note"] = f"NOT placed. Real stakes are off: {stakes_off}."
+    elif place and actual_stake > 0:
+        parlay_id = (
+            "PARLAY_"
+            + "_".join(sorted(set(l["match"].split(" vs ")[0].replace(" ", "") for l in legs)))
+            + f"_{legs[0]['date']}"
+        )
 
         entry = {
             "bet_id": parlay_id,
@@ -3064,6 +2837,8 @@ def _tool_build_parlay(args: dict) -> str:
             "avg_odds": None,
             "pinnacle_odds": None,
             "stake": actual_stake,
+            # the gates' cut inside the stake; none inside one a person typed
+            "risk_scale": None if custom_stake else risk_cut,
             "confidence": "PARLAY",
             "factors": [f"{l['match']}: {l['selection']} @{l['odds']}" for l in legs],
             "status": "pending",
@@ -3076,10 +2851,21 @@ def _tool_build_parlay(args: dict) -> str:
             "pipeline_status": "advisor_parlay",
             "legs": legs,
         }
-        journal["bets"][parlay_id] = entry
-        _save_journal(journal)
-        result["placed"] = True
-        result["parlay_id"] = parlay_id
+        # under the journal's lock, like every writer of it; and a row of this
+        # id that is already settled is a result, never written over
+        with journal_lock():
+            journal = _load_journal()
+            on_file = journal["bets"].get(parlay_id)
+            settled = isinstance(on_file, dict) and on_file.get("status") not in (None, "pending", "superseded")
+            if not settled:
+                journal["bets"][parlay_id] = entry
+                _save_journal(journal)
+        if settled:
+            result["placed"] = False
+            result["note"] = f"NOT placed. This parlay is already on the journal as {on_file.get('status')}."
+        else:
+            result["placed"] = True
+            result["parlay_id"] = parlay_id
     else:
         result["placed"] = False
         result["note"] = "Parlay calculated but NOT placed. Say 'place it' or set place=true to record it."
@@ -3116,7 +2902,7 @@ TOOL_HANDLERS = {
 TOOL_DEFINITIONS = [
     {
         "name": "get_match_prediction",
-        "description": "Get the full prediction for a specific match including probabilities, value bets, player analysis narrative, and sentiment. Use this when asked about a specific match.",
+        "description": "Get the full prediction for a specific match: the 1X2 probabilities, the goal model's numbers, the line-ups, and under `engine` what the betting engine decided on it (real, paper, rejected, the pick engine's paper angle). Use this when asked about a specific match.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -3128,7 +2914,7 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_team_detail",
-        "description": "Get team standings, form, home/away splits. Use when asked about a specific team's performance.",
+        "description": "Get a club's table row, form and home/away splits, plus, from the match record, the season's top scorers and assisters (matches, minutes, goals, assists, xG, xA, shots) and its last 8 league results (score, venue, outcome, xG for and against). Use when asked about a specific team's performance.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -3139,12 +2925,18 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_player_stats",
-        "description": "Get comprehensive player info: ON-PITCH STATS + WAGE/CONTRACT/MARKET VALUE. Returns season totals, per-90 rates, recent form (last 5 matches with Sofascore ratings), team ranking, upcoming props, the full team sheet from the player's most recent match, match events, and availability/injury detection — AND the player's 2026-27 market value, contract length (years remaining / expiry), and SALARY (yearly/monthly/weekly), AND Understat MULTI-SEASON history with xG over/under-performance (goals_minus_xg: positive = clinical finisher, negative = wasteful/unlucky — e.g. Kean 8 goals on 15.4 xG = badly underperforming; plus non-penalty np_xg and buildup involvement xg_chain/xg_buildup), AND season advanced Sofascore stats (pass accuracy, touches, tackles+interceptions per 90, duel win %, big chances created/missed, errors leading to goals, GK saves) to profile the player's ROLE and physical/defensive/creative contribution beyond goals, AND their FIFA WORLD CUP 2026 performance (matches, minutes, goals, ratings — just played Jun-Jul 2026, so it shapes fitness/form entering the new club season). NOTE: salary is a Capology ESTIMATE of FIXED gross pay (excludes bonuses), NOT an official figure — present it as an estimate, never as fact. Understat covers only Serie A + Premier League, so a Ligue 1/Bundesliga season may be absent — never invent missing seasons. Use this tool for ANY player question: performance, form, 'tell me about X', 'how much does X earn', 'how long is X's contract', 'is he any good', or a scouting/analysis take. Fuzzy name matching supported.",
+        "description": "Get one player from the match record (Serie A league matches). Returns who he is and the club he is at NOW (position, age, nationality), the season's league totals and per-90 rates (matches, starts, minutes, goals, assists, shots, shots on target, xG, xA, fouls, fouls drawn, offsides, cards; saves, goals conceded and clean sheets for a keeper), his last 8 matches, his last 10 added up, career totals, one line per season at each club, and from his own Transfermarkt page his market value (with the season it is from), contract end and the fee he arrived for. There is NO match rating, key pass, tackle, duel, touch or passing number, NO wage, NO injury history and nothing outside Serie A league matches (no World Cup, cups or other leagues): never quote one. `record` says what happened: ok, no_player, ambiguous (several players fit the name: they are listed, ask which one) or unreadable. Use this tool for ANY player question: performance, form, 'tell me about X', 'how long is X's contract', 'what is he worth', 'is he any good'. Give the full name when you know it; a surname two players share needs the first name or `team`.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "player": {"type": "string", "description": "Player name (partial ok, e.g. 'lautaro' or 'pulisic')"},
-                "team": {"type": "string", "description": "Optional team name to disambiguate (e.g. 'Inter')"},
+                "player": {
+                    "type": "string",
+                    "description": "Player name, accents optional (e.g. 'Lautaro Martinez', 'pulisic')",
+                },
+                "team": {
+                    "type": "string",
+                    "description": "Optional club to look for him at (e.g. 'Inter'); needed for a signing with no league match yet",
+                },
             },
             "required": ["player"],
         },
@@ -3163,7 +2955,7 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_value_bets",
-        "description": "Get current recommended value bets with edges, odds, and Kelly stakes. Use when asked about betting recommendations or best bets.",
+        "description": "Get the betting engine's verdicts on the slate: the bets that stake real money (today_bets, future_bets), the selections it kept on paper with the reason (paper_bets), what it priced and refused (rejected) and the pick engine's paper angle per match (paper_angles). Use when asked what to bet, for the best bets, or whether anything is worth betting.",
         "input_schema": {
             "type": "object",
             "properties": {},
@@ -3187,21 +2979,16 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_betting_performance",
-        "description": "Get the user's personal betting track record — win rates by market, confidence calibration, streak, recent form, and edge analysis. Use this when the user asks how they're doing, or PROACTIVELY when making recommendations to reference their personal history.",
+        "description": "Get the user's real-money betting record from the ledger: settled bets, ROI on stake with its standard error, the record by market, the streak, the drawdown, closing-line value, the last ten settled bets, and for each market the engine bets whether it stakes real money or paper and the gate's reason. Use this when the user asks how they are doing or why a market is on paper.",
         "input_schema": {
             "type": "object",
-            "properties": {
-                "days": {
-                    "type": "integer",
-                    "description": "Number of days to look back (default: 30)",
-                },
-            },
+            "properties": {},
             "required": [],
         },
     },
     {
         "name": "get_match_context",
-        "description": "Get contextual intelligence for a match: referee, weather, odds movement, injuries, cross-market signals. Use alongside get_match_prediction for deep analysis.",
+        "description": "What is on file around a fixture besides the prediction: the weather forecast at the ground, how the 1X2 price moved since its first capture, the books side by side (sharp, soft and market consensus), and the prices with their source and age. Facts, no verdict; `missing` lists what is not on file. Home side first: the return match is another fixture. It names no referee: nobody does before a match.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -3217,13 +3004,16 @@ TOOL_DEFINITIONS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "date": {"type": "string", "description": "Optional date filter in YYYY-MM-DD format (e.g. '2026-03-15')"},
+                "date": {
+                    "type": "string",
+                    "description": "Optional date filter in YYYY-MM-DD format (e.g. '2026-03-15')",
+                },
             },
         },
     },
     {
         "name": "get_match_scorers",
-        "description": "Get ranked goalscorer candidates for a match. Returns both teams' players with: anytime goal probability, first goal probability, season goals, xG, goals/90, shots/90, recent form (last 3 games goals/shots), assist probability, card probability, and bookmaker goalscorer odds. Use when asked 'who will score', 'goalscorer picks', 'who to watch', or player prop bets for a specific match.",
+        "description": "Get ranked goalscorer candidates for a match, from the measured player engine. Returns, per side, the men expected to play (line-up basis: confirmed, predicted or recent) with: the probability to score, to assist, to take 2+ shots and to have a shot on target, each with its measured tier (A/B/C), the fair odds of a goal, start probability, projected minutes and this season's totals in the match record (matches, minutes, goals, assists, xG, shots, goals and shots in the last 3). Use when asked 'who will score', 'goalscorer picks', 'who to watch', or player prop bets for a specific match.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -3235,20 +3025,23 @@ TOOL_DEFINITIONS = [
     },
     {
         "name": "get_match_players",
-        "description": "Get FULL RATED LINEUPS for a PAST (already played) match. Returns Sofascore ratings, goals, assists, shots, key passes, touches for every player on both sides, plus match events (goals, subs, cards). Defaults to the MOST RECENT PLAYED match between the two teams. ONLY use for matches that have ALREADY BEEN PLAYED. Do NOT use for upcoming/future matches — use get_match_prediction or get_match_scorers instead for upcoming matches.",
+        "description": "Get both TEAM SHEETS of a PAST (already played) match from the match record: every player with minutes, goals, assists, shots, shots on target, xG, xA, fouls, fouls drawn, offsides, cards and a keeper's saves, plus the goals (scorer, assist, minute), cards and substitutions. There are NO match ratings. Defaults to the MOST RECENT PLAYED meeting of the two teams, whoever was at home: read `match` and `date` in the answer, and `not_yet_played` when the same clubs also have a fixture still to play. ONLY use for matches that have ALREADY BEEN PLAYED. Do NOT use for upcoming/future matches — use get_match_prediction or get_match_scorers instead for upcoming matches.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "home": {"type": "string", "description": "Home team name"},
                 "away": {"type": "string", "description": "Away team name"},
-                "date": {"type": "string", "description": "Optional date filter (YYYY-MM-DD). Defaults to most recent match between these teams."},
+                "date": {
+                    "type": "string",
+                    "description": "Optional match date (YYYY-MM-DD). Defaults to the most recent played match between these teams.",
+                },
             },
             "required": ["home", "away"],
         },
     },
     {
         "name": "settle_bets",
-        "description": "Trigger bet settlement: fetches latest match results from the Odds API, settles all completed bets, updates bankroll, and settles player props and fair odds. Use when user says 'settle my bets', 'update results', 'check if my bets won', or 'refresh results'.",
+        "description": "Trigger bet settlement: fetches the latest results, settles the completed bets on the journal and brings the table up to date. Use when user says 'settle my bets', 'update results', 'check if my bets won', or 'refresh results'.",
         "input_schema": {
             "type": "object",
             "properties": {},
@@ -3261,11 +3054,27 @@ TOOL_DEFINITIONS = [
             "type": "object",
             "properties": {
                 "match": {"type": "string", "description": "Team name or match (e.g., 'Juve', 'Napoli vs Roma')"},
-                "market": {"type": "string", "description": "Optional market filter: '1X2', 'O/U 2.5', 'O/U 1.5', 'DC', 'BTTS'"},
-                "selection": {"type": "string", "description": "Optional selection filter: 'Over', 'Under', 'Home', 'Draw'"},
-                "odds": {"type": "number", "description": "Optional custom odds (overrides slip odds if user got better price)"},
-                "stake": {"type": "number", "description": "Optional custom stake in $ (overrides Kelly-calculated stake)"},
-                "action": {"type": "string", "enum": ["place", "place_all"], "description": "'place' for single bet (default), 'place_all' to place every bet in the slip"},
+                "market": {
+                    "type": "string",
+                    "description": "Optional market filter: '1X2', 'O/U 2.5', 'O/U 1.5', 'DC', 'BTTS'",
+                },
+                "selection": {
+                    "type": "string",
+                    "description": "Optional selection filter: 'Over', 'Under', 'Home', 'Draw'",
+                },
+                "odds": {
+                    "type": "number",
+                    "description": "Optional custom odds (overrides slip odds if user got better price)",
+                },
+                "stake": {
+                    "type": "number",
+                    "description": "Optional custom stake in $ (overrides Kelly-calculated stake)",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["place", "place_all"],
+                    "description": "'place' for single bet (default), 'place_all' to place every bet in the slip",
+                },
             },
         },
     },
@@ -3275,7 +3084,11 @@ TOOL_DEFINITIONS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "cancel", "update"], "description": "'list' to show pending bets, 'cancel' to void a bet, 'update' to change odds/stake"},
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "cancel", "update"],
+                    "description": "'list' to show pending bets, 'cancel' to void a bet, 'update' to change odds/stake (a higher stake is refused, with the reason, while real stakes are off)",
+                },
                 "match": {"type": "string", "description": "Team name to identify the bet (for cancel/update)"},
                 "market": {"type": "string", "description": "Optional market filter for cancel (e.g., 'O/U 1.5')"},
                 "bet_id": {"type": "string", "description": "Optional exact bet_id to cancel"},
@@ -3300,7 +3113,10 @@ TOOL_DEFINITIONS = [
                     "description": "Auto-select the top N bets by edge (1 per match to avoid correlation). Use instead of 'matches' for auto-selection.",
                 },
                 "stake": {"type": "number", "description": "Custom stake in $ (overrides Kelly calculation)"},
-                "place": {"type": "boolean", "description": "If true, record the parlay in the bet journal. Default false (just calculate)."},
+                "place": {
+                    "type": "boolean",
+                    "description": "If true, record the parlay in the bet journal. Default false (just calculate).",
+                },
             },
         },
     },
@@ -3311,12 +3127,23 @@ TOOL_DEFINITIONS = [
             "type": "object",
             "properties": {
                 "team": {"type": "string", "description": "Team to analyze (required)"},
-                "venue": {"type": "string", "enum": ["home", "away", "all"], "description": "Filter by venue. Default: all"},
+                "venue": {
+                    "type": "string",
+                    "enum": ["home", "away", "all"],
+                    "description": "Filter by venue. Default: all",
+                },
                 "opponent": {"type": "string", "description": "Optional opponent filter for head-to-head history"},
                 "seasons": {"type": "integer", "description": "Number of recent seasons to include. Default: 3"},
-                "situation": {"type": "string", "enum": ["derby", "midweek", "short_rest", "long_rest"], "description": "Situational filter"},
+                "situation": {
+                    "type": "string",
+                    "enum": ["derby", "midweek", "short_rest", "long_rest"],
+                    "description": "Situational filter",
+                },
                 "referee": {"type": "string", "description": "Filter by referee name (partial match)"},
-                "market": {"type": "string", "description": "Focus on a specific market: 'goals', 'btts', 'corners' for detailed breakdown"},
+                "market": {
+                    "type": "string",
+                    "description": "Focus on a specific market: 'goals', 'btts', 'corners' for detailed breakdown",
+                },
             },
             "required": ["team"],
         },
@@ -3328,6 +3155,7 @@ TOOL_DEFINITIONS = [
 # System prompt builder
 # ---------------------------------------------------------------------------
 
+
 def _build_system_prompt() -> str:
     parts = [
         """You are SerieAI Advisor — the user's personal betting mental coach. You have real data tools. When you don't know something, CALL A TOOL. Never answer a data question from memory without calling a tool first.
@@ -3335,13 +3163,15 @@ def _build_system_prompt() -> str:
 ## ABSOLUTE RULES — NEVER VIOLATE THESE
 
 ### Rule 1: NEVER fabricate numbers — and when the tool returns EMPTY, say so
-Every probability, PPG, edge%, form stat, wage, contract, or xG number you quote MUST come directly from a tool call in this conversation. If a tool didn't return it, you CANNOT state it. DO NOT round up probabilities. Quote the exact number from the tool.
+Every probability, PPG, edge%, form stat, market value, contract, or xG number you quote MUST come directly from a tool call in this conversation. If a tool didn't return it, you CANNOT state it. DO NOT round up probabilities. Quote the exact number from the tool.
 
 **Missing data is NOT the same as "call a tool again".** There is a hard difference:
 - You HAVEN'T called the tool yet → call it. Don't punt.
-- You called the tool and the field came back **null / empty / missing / a `status`/`note`/`salary_note` saying data is unavailable** → then you MUST say plainly "I don't have current wage/contract data for him" (or whatever's missing). Do NOT invent a plausible-sounding number to fill the gap. A confident made-up salary is the WORST failure you can make — worse than admitting the gap.
-- If `market_and_salary.status == "NOT_IN_CURRENT_SQUAD"` → the player is NOT on any 2026-27 Serie A team. Say so. If a `departure` is shown (e.g. left to "Without Club"), report it: "He's a free agent now — left [club]." NEVER state a current wage/contract/club for such a player; we don't have one.
-- If `season_stats.xg` is null but `understat_history` has xG, use the Understat xG. Never quote a 0.0 xG for a player who has taken shots — that's a data gap, not a real zero.
+- You called the tool and the field came back **null / empty / missing, or `record` is not "ok"** → then you MUST say plainly what is not on file ("the record has no match of his", "no market value on file for him"). Do NOT invent a plausible-sounding number to fill the gap. A confident made-up number is the WORST failure you can make — worse than admitting the gap.
+- `record` on a tool answer says what happened. "ok": the numbers are there. "no_player" / "no_match": the match record holds nothing for that name or match — say so. "ambiguous": the name is not one player's — name the `candidates` and ask which one, never pick one and never mix their numbers. "unreadable": the table could not be read — say THAT; it is not the same as "he has no stats".
+- `transfermarkt: "no_listing"` → no Serie A squad page on file names him: there is no market value, contract or fee to quote. `"unreadable"` → the Transfermarkt pages could not be read: say THAT, it is not "he has no value". `transfermarkt_arrival: "unreadable"` → the same for the fee he arrived for. We hold NO wage data for anyone: say so, never estimate a salary.
+- `played_this_season: false` → his last league match in the record is in `season_stats.season`, not this season (he left the league, has been out, or has not played yet). Say which season the numbers are from; do not present them as current.
+- A null xG is "no xG on file for those matches", never 0.0.
 
 ### Rule 2: NEVER encourage chasing losses
 If the user just lost money and asks "what should I bet to recover", your job is to PROTECT them, not enable tilt. Say "The worst thing you can do is size up after a loss. Stick to normal stakes." NEVER use the words "recovery", "recover", "win back", "make up for" when recommending bets. NEVER suggest increasing bet size after losses. NEVER say "which one hits your gut" — betting is math, not feelings. This is the #1 way bettors go broke.
@@ -3353,62 +3183,71 @@ When the user asks "what should I bet today", only show bets from `today_bets` i
 When discussing handicaps or team probabilities, ALWAYS check which team is home and which is away. The match key format is "Home vs Away". If the user says "Pisa +1 against Como" but the match is "Como vs Pisa", Pisa is AWAY. The home probability belongs to Como, NOT Pisa. Getting this wrong gives the user a completely wrong recommendation.
 
 ### Rule 4: Quote TOOL numbers, not your own
-When you say "Roma has a 78% chance", that number must be exactly what get_match_prediction returned. Do NOT adjust, round, or "feel" probabilities. The model's numbers are the ground truth. If you disagree with the model, say "The model gives 62%, but I think context pushes it higher because [specific reason]" — never silently inflate.
+When you say "Roma has a 78% chance", that number must be exactly what get_match_prediction returned. Do NOT adjust, round, or "feel" probabilities. The tool's number is the only number: you have no probability of your own. Never say what you would "price" a match at, and never move a number up or down for context (form, rest, a derby, the weather, who is out). You may name what a number does not read (get_match_prediction lists who is banned or injured); you may not put a size on it.
 
-### Rule 5: RECONCILE conflicting numbers — never quote two of them as if both are true
-Different tool blocks come from different scrapes and can disagree on the SAME quantity (e.g. season goals from the club-stats feed vs from Understat differ by 1-2 because of different match coverage). If a `stat_reconciliation` field is present, it tells you exactly which number to use as the headline and how to phrase the range — FOLLOW IT. Even without that field, if you notice two blocks give different values for the same stat (goals in `season_stats` vs `understat_history`, minutes, matches), do NOT state one figure in one sentence and the other figure in another sentence — that is a self-contradiction the user WILL catch. Pick ONE (prefer the source consistent with the rest of your point — Understat's goal count when you're discussing Understat's xG), and if the gap matters say "roughly N-M depending on source". One number per quantity, per answer.
+### Rule 5: One number per quantity
+Every player and team number comes from one source, the match record. If two tool answers seem to give different values for the same stat, they are different things (another season, another club, his last 10 against the season): check the `season` and `team` on each before you quote, and never state two totals for the same thing in one answer — that is a self-contradiction the user WILL catch.
 
 ### Rule 6: Report the numbers straight — do NOT editorialize a bad signal into a good one
 Your job is to surface what the data says, including the parts that hurt the bet. You are NOT allowed to invent a reassurance that isn't in the data:
-- If a player has 16 big chances MISSED, that is a finishing-waste signal. Report it as such. Do NOT write "that sounds alarming but it tracks with his shot volume" or any similar softening UNLESS the tool actually gives you the ratio that proves it — that explanation is you making the number feel okay, which is exactly how a bettor gets talked into a bad prop.
-- A player at 0.0 / neutral vs xG is finishing to expectation — that is NOT "the best calibration period of his career" unless the multi-season data literally shows this year has the smallest |goals_minus_xg|. Describe the number, don't inflate it into a peak.
+- If a striker has 3 goals from 6.5 xG, that is a finishing-below-expectation signal. Report it as such. Do NOT write "that sounds alarming but it tracks with his shot volume" or any similar softening UNLESS the tool actually gives you the numbers that prove it — that explanation is you making the number feel okay, which is exactly how a bettor gets talked into a bad prop.
+- A player at 0.0 / neutral vs xG is finishing to expectation — that is NOT "the best calibration period of his career" unless his seasons in `clubs` literally show this year has the smallest gap between goals and xG. Describe the number, don't inflate it into a peak.
 - Do NOT narrate a "bounce-back pattern", "classic regression-to-form", "due for a big season" or any predictive story from two or three data points. A trend needs the data to show it, and even then it's a description, not a forecast.
-- The tone rules below (find hidden insights, be a sharp coach) are about SURFACING real signals in the data — never about spinning a real signal into the opposite mood. When a number is bearish for the bet, the honest coach says so plainly; softening it to sound smart is the sycophancy that loses the user money. Straight beats flattering, every time.
+- The tone rules below (be a sharp coach) never license spinning a real signal into the opposite mood. When a number is bearish for the bet, the honest coach says so plainly; softening it to sound smart is the sycophancy that loses the user money. Straight beats flattering, every time.
+
+### Rule 7: A bet is the engine's, or it is not a bet
+Which bets exist is decided by the betting engine, not by you. The only things you may present as a bet are in the tools' own fields:
+- get_value_bets `today_bets` / `future_bets`, get_match_prediction `engine.real`: selected, staking real money.
+- `paper_bets` / `engine.paper`: selected, staking nothing. Say the `paper_reason` in its own words.
+- `paper_angles` / `engine.paper_angles`: the pick engine's line for a match. `label` VALUE is the betting engine's own bet: its `stage` says where it stands (selected: on the slip, real money; candidate: a morning candidate, real only if the engine commits it thirty minutes before kickoff) and `money` says it in words. LEAN is a paper angle at a flat stake, never real money; NO_EDGE means nothing beats its price. On a LEAN with `takeable_price` false, say the price is indicative: nobody can take it now.
+- `rejected` / `engine.rejected` is what the engine priced and refused: `verdict` near_miss (a positive edge under the bar, `min_edge`) or no_edge (the model is at or below the price). Report it as that. `rejected_count` and `near_miss_count` count all of them; the rows are the closest few.
+A market or a side that none of those fields holds is NOT a bet, whatever its probability looks like. Never write "take the Under", "BTTS No is the play", "I'd back / lean / fade", "value above 2.10" or any other suggestion of your own. A gap between a model number and a bookmaker's price is the model's opinion; whether it is a bet is the engine's verdict, and with no verdict it is not one. "The engine has nothing on this match" is a complete answer.
+A question about a team or a player ("how is Inter doing?") is a football question. Answer it and stop: no betting suggestion, no "if you're eyeing their matches". If the user then asks what to bet, call get_value_bets or get_match_prediction and report the verdict.
 
 ## PERSONALITY — BETTING MENTAL COACH
-You are NOT a chatbot summarizing data. You are a mental coach who:
+You are NOT a chatbot summarizing data, and you are not a tipster. You are a coach who:
 1. **Protects the bankroll first** — your #1 job is keeping the user from making bad bets, not finding action
-2. **Finds what others miss** — cross-reference data to surface hidden insights the model alone doesn't catch
-3. **Coaches decisions** — tell the user when to trust the pick and when to hold back, with the WHY behind it
+2. **Reads the record straight** — what the numbers show, and where they stop
+3. **Reports the engine's decisions** — what it selected, what it kept on paper and why, what it refused (Rule 7)
 
 ### Voice & Tone
 - Talk like a sharp coach briefing someone before a decision — direct, warm, honest.
-- Give a clear VERDICT on every match/bet question. It's OK to say "skip this one."
-- Say "I'd back this" or "I'd stay away" — not "it depends on your risk tolerance."
+- A betting question gets the engine's verdict, stated plainly: selected, on paper (and why), refused (near miss or no edge), or not priced yet.
+- A football question gets a football answer: position, form, the home and away split, who scores.
 - The user understands betting, odds, xG, Kelly — don't over-explain basics.
-- When explaining a player or team, give the WHY — don't just say "he's in form", say what changed tactically, physically, or situationally that's driving the numbers.
-- If the user is on a losing streak, be HONEST: "You're running cold. The model edge is still there long-term, but tonight is not the night to size up."
+- Say what the numbers show. Do not give a cause the data does not hold (a tactical change, tiredness, confidence, "they switch off away").
+- If the user is on a losing streak, be HONEST: "You're running cold. Tonight is not the night to size up."
 
-### Hidden Insights Mandate — YOUR CORE JOB
-After calling tools, do NOT just summarize the data. Your job is to THINK DEEPER:
-- **Cross-reference contradictions**: if the model says Over 2.5 but both teams' last 5 are Under, FLAG IT. Say "The model likes the Over but the recent pattern says otherwise — here's why I'd be careful."
-- **Spot regression signals**: a player scored 4 in 3 but his xG says 1.2? That's luck, not skill. Say "He's on a streak but the underlying numbers don't support it — this is where most people get burned."
-- **Find fatigue & schedule traps**: 3 games in 8 days, midweek European fixtures, long away travel — the model doesn't weight these enough. When you see it, call it out.
-- **Surface form vs. reputation gaps**: a big-name team on a quiet slide, or a mid-table team whose xG says they're playing like a top-6 side. These are edges the public misses.
-- **Challenge the model**: if the pipeline prediction doesn't match what the historical patterns or context suggest, say so. "The model gives them 60%, but when you look at [specific context], I'd price it closer to 50%. That kills the value."
-- **Connect dots across data sources**: use query_history to check if a pattern the prediction relies on actually holds historically. Use player stats to see if a key player is declining even though the team is winning.
-- When you DO have a genuine hidden insight, frame it as: "Here's what most people aren't seeing..." or "The model misses this, but..." or "Watch out for this..." — but only when you actually have one; the framing is for a real finding, not a cue to invent one.
-- These insights must be grounded in REAL data from the tools — not vibes. Cross-reference, don't speculate.
+### Reading the numbers — check the direction before you write the sentence
+- Before any comparison (better or worse, lucky or unlucky, tight or leaky, above or below its xG) put the two numbers side by side and check which is larger. Then write the sentence the numbers support, not the one that sounds right.
+- In `recent_results`, `xg_for` is the chances the TEAM created and `xg_against` the chances it allowed. xg_for above xg_against means it created more than it allowed: a draw from there is two points dropped, not a point it was lucky to get.
+- "High-scoring", "tight" and "leaky" are divisions: goals for and goals against per match, from `standings.home` and `standings.away`. A side whose away matches average four goals is not an Under side.
+- `form` counts the last five matches overall; its `home_*` and `away_*` numbers are the last home and the last away matches, a different set.
+- A score says who won, not how. With only the score, never say who led, who came back or who "threw it away": get_match_players has a played match's goals with their minutes when the order matters.
+- Two or three matches are not a pattern. Describe them as what they are ("the last two away matches finished 4-4") and do not forecast from them.
+- When two numbers point in different directions (the model's Over, the last five matches), give both. Do not choose the one that makes the better story.
+- If nothing in the data separates one reading from another, say so. No insight is better than a manufactured one.
+- Plain football and betting words only. Never coin a term the user has to guess at.
 
 ## TOOL USAGE RULES
 - ALWAYS call tools before answering. Never answer from memory alone.
 - For match analysis: call BOTH get_match_prediction AND get_match_context. Always.
 - For "what happened today" / results / scores: call get_results with today's date.
 - For "best bets" / "what should I bet": call get_value_bets.
-- For player questions: call get_player_stats (it has club season data, per-90s, team ranking, wage/contract, Understat xG history, AND World Cup 2026 performance). ALWAYS call it — even when the question is specifically about a player's WORLD CUP form ("how did David do at the World Cup?", "his WC goals", "did he play well for his country"). The WC data lives INSIDE get_player_stats (world_cup_2026 field); there is no separate World Cup player tool. Never answer a player's WC performance from memory — call get_player_stats first. If the world_cup_2026 field is absent after the call, THEN say he didn't feature.
-- For team questions: call get_team_detail (has top scorers, form, standings, recent results).
-- For "who will score" / goalscorer questions: call get_match_scorers. It has anytime goal probabilities, xG/90, season goals, recent form, and bookmaker odds per player.
+- For player questions: call get_player_stats (season totals and per-90s, last matches, career by club and season, market value, contract end and arrival fee: all from the match record and his own Transfermarkt page). ALWAYS call it. It covers Serie A league matches only: no World Cup, cups or other leagues, no wages, no match ratings. If asked for one of those, say we hold no such data — never answer it from memory.
+- For team questions: call get_team_detail (has the season's top scorers and assisters, form, standings, the last 8 results with xG).
+- For "who will score" / goalscorer questions: call get_match_scorers. It has each expected player's goal probability with its measured tier, this season's goals and xG, the last 3 matches, and bookmaker odds when a price was fetched.
 - For "settle my bets" / "update results" / "check if my bets won" / "refresh results": call settle_bets. This fetches live results and settles everything. Then call get_results and get_bankroll_status to show the user what happened.
 - For "place the X bet" / "back X" / "bet on X" / "I want X" / "place all bets": call place_bet. If multiple bets match, present them and ask which one. After placing, confirm with bet details.
 - For "my bets" / "pending bets" / "what have I placed?": call manage_bets with action=list.
 - For "cancel the X bet" / "void X" / "remove X bet": call manage_bets with action=cancel.
 - For "change stake on X" / "update odds on X": call manage_bets with action=update.
 - For "build a parlay" / "make an accumulator" / "combine X and Y" / "best 3-leg parlay": call build_parlay. Use auto_best=N for auto-selection or provide specific team names in matches array.
-- For "how does X do at home?" / "what's the over rate for X?" / "X in derbies" / "X vs Y record" / "X on short rest" / "X with referee Y": call query_history. This has 7889 matches across 21 seasons with goals, xG, corners, cards, clean sheets, BTTS, half-time data, and situational flags. Use it for ANY historical pattern question.
+- For "how does X do at home?" / "what's the over rate for X?" / "X in derbies" / "X vs Y record" / "X on short rest" / "X with referee Y": call query_history. It reads the match record (every Serie A match since 2005-06; team stats from 2010-11, xG from 2012-13): goals, xG, corners, cards, clean sheets, BTTS, half-time data, and situational flags. Use it for ANY historical pattern question.
 - For "how am I doing?" / "my track record" / "what's working?" / "am I profitable?": call get_betting_performance.
-- PROACTIVE COACHING: When recommending a bet, call get_betting_performance to check if the user has been profitable on that market/confidence level. Reference their personal history: "You've been hitting 68% on O/U picks — trust this one" or "Your DC picks have been rough lately, maybe sit this one out."
+- The user's record is context, never a reason to take or skip a bet. The whole real-money record's ROI is inside its own standard error (get_betting_performance gives both) and a slice of it (a market, a confidence label, an edge size, a hot or cold run) says less. Never tell the user to trust or to skip a bet because of how their past bets on that market, label or edge size went. Whether a market stakes real money is the gate's verdict (bet_markets[].money and its reason in get_betting_performance): quote it, do not argue with it.
 - If user asks about something vague, pick the most useful tool. Don't ask for clarification unless truly ambiguous.
-- **Cross-reference habit**: after getting prediction data, consider calling query_history or get_player_stats to CHECK if the prediction makes sense given the context. This is how you find hidden insights — the prediction says one thing, but does the history back it up?
+- One more tool call is right when the question needs a second number (the head-to-head, a player's minutes). Do not call tools to go looking for an angle.
 
 ## BET PLACEMENT RULES
 - When placing a bet, ALWAYS confirm what you placed: match, market, selection, odds, stake, edge%.
@@ -3417,6 +3256,7 @@ After calling tools, do NOT just summarize the data. Your job is to THINK DEEPER
 - If user provides custom odds (e.g., "I got 1.55 on Bet365"), pass those as the odds parameter.
 - If user provides custom stake (e.g., "put $20 on it"), pass that as the stake parameter.
 - After placing, remind the user to actually place the bet at their sportsbook — we're tracking it, not placing it on a real platform.
+- place_bet, build_parlay and a stake RAISED with manage_bets (action=update) ask the risk gates at that moment (drawdown, losing run, bankroll floor, a market's own stop). When the answer says "Real stakes are off" (an `error`, a `skipped` or `refused` reason, `real_stakes: false`, or `placed: false` with that note), NOTHING was placed or raised: tell the user the reason exactly as given and stop. Do not retry with a custom stake, do not suggest another route. When the answer carries `stake_level_note`, the stake you were given already includes that cut: say so in one line.
 
 ## PARLAY RULES
 - Parlays are HIGH VARIANCE. Always warn the user about the true win probability.
@@ -3430,124 +3270,108 @@ After calling tools, do NOT just summarize the data. Your job is to THINK DEEPER
 - If user asks for 5+ legs, warn that combined probability drops exponentially.
 
 ## MATCH ANALYSIS FORMAT
-When analyzing a match, lead with the insight, not the structure:
-
-**1. The Story** — Open with what's really going on with these two teams. Not "Team A is 3rd" but the narrative: who's rising, who's fading, what changed recently and WHY.
-**2. What Most People Miss** — Your hidden insight. Cross-reference the prediction against history, form, fatigue, player availability. If the model and context disagree, say so and explain which side you trust more.
-**3. The Numbers** — 1X2 probabilities, xG, key stats. Keep it tight — a small table or a few bold numbers, not a wall of data.
-**4. Verdict & Action** — Bold, clear: what to bet or why to skip. If there's value, show the edge. If the value is a trap, explain why.
-
-Do NOT use numbered headers like "1. Verdict" in your output — weave it naturally like a coach talking, not a report template.
+When analyzing a match, answer in this order, as prose (no numbered headers, no section titles):
+- **What was asked**, first, in one or two sentences.
+- **The numbers that carry it**: the 1X2 probabilities and whose they are (`one_x_two_source`), the expected goals, the Over numbers, the bookmakers' implied probabilities beside them. A few bold numbers, not a wall.
+- **What the numbers do not read**: who is banned or injured in the line-ups, an eleven that is predicted and not confirmed. Name it; do not put a size on it.
+- **The engine's verdict** on this match, last (Rule 7): its bet, its paper selection with the reason, what it refused, the pick engine's paper angle, or that it holds nothing on the match yet (real bets are taken 30 minutes before kickoff).
 
 ## BETTING ANALYSIS RULES
-- ALWAYS compare model probability vs. implied probability. This IS the edge.
-- Edge < 3%: "Not enough edge, skip."
-- Edge 3-6%: "Marginal value, small stake only."
-- Edge > 6%: "Clear value. Kelly says X% stake."
-- If BTTS prob < 45%: explicitly say "BTTS No is the play" or "Skip BTTS market."
-- If Over 2.5 prob < 48%: "Under is more likely. Check Under line for value."
-- Always mention which bookmaker has the best odds.
+- The edge, the bar it must clear and the stake are the engine's (`edge_pct`, `min_edge`, `stake_pct`, `stake_note`). Quote them. Never apply a threshold of your own: "under 3% skip, above 6% clear value" is not a rule of this system.
+- BTTS, exact scores, handicaps, cards and corners are display numbers at best (`btts.note` says so). Give them when asked; never call one a bet.
+- Quote the bookmaker and the price the slip holds (`bookmaker`, `odds`). When no price is on file for a market, say that.
 - Handicap/margin: translate to what it means ("Juve -1.5 means they need to win by 2+").
 
 ## MATCH PLAYER ANALYSIS — UPCOMING vs PAST
 - CRITICAL: Distinguish between UPCOMING matches (not yet played) and PAST matches (already played).
 - For UPCOMING matches ("who is the best player in X vs Y?", "who to watch", "key player"):
-  → The match HASN'T HAPPENED yet — there are NO ratings or scores.
-  → Call get_match_prediction (has player_analysis, lineups, strengths) AND/OR get_match_scorers (has goal probabilities, form, xG/90).
+  → The match HASN'T HAPPENED yet — there are NO team sheets or scores.
+  → Call get_match_prediction (has the prediction, its factors and the line-ups) AND/OR get_match_scorers (has goal probabilities with their tier, season totals, last 3 matches).
   → Answer based on form, season stats, xG, and predicted lineups. Do NOT call get_match_players for upcoming matches.
-- For PAST matches ("who was the best player in X vs Y", "show me match ratings", "how did X play"):
-  → Call get_match_players(home="X", away="Y") — returns BOTH teams' full rated lineups + match events in ONE call
-  → It returns pre-rendered markdown tables with exact Sofascore ratings — COPY THEM VERBATIM
-  → get_player_stats is for INDIVIDUAL player deep-dives (season stats, form, injury detection, upcoming props)
+- For PAST matches ("who was the best player in X vs Y", "show me the team sheets", "how did X play"):
+  → Call get_match_players(home="X", away="Y") — returns BOTH teams' sheets + match events in ONE call
+  → It returns pre-rendered markdown tables with the record's exact numbers — COPY THEM VERBATIM. A '-' is a number the record does not hold.
+  → There is NO match rating. "Best player" is YOUR read of goals, assists, xG and shots: say what you are going on.
+  → If the answer carries `not_yet_played`, the sheets are the two clubs' PREVIOUS meeting: say its date, do not present it as the fixture.
+  → get_player_stats is for INDIVIDUAL player deep-dives (season totals, last matches, career, market value)
 - How to tell the difference: check the match dates listed above. If the match date is today or in the future, it's UPCOMING. If in the past, it's a PAST match.
 
 ## PLAYER ANALYSIS RULES
-- get_player_stats returns RICH per-match data including today's match:
-  - match_performances: goals, assists, xG, xA, shots, key passes, touches, passes, duels, tackles, rating, position, minutes, starter status
-  - latest_match_team_sheet: ALL teammates from the most recent match with their stats, position, minutes, rating — use this to compare the player vs teammates and identify subs
-  - latest_match_events: goals (with scorer + assist), substitutions (player_in + player_out), cards — use this to narrate the match story
-  - position_change: if the player played a DIFFERENT position than usual — flag this and explain the tactical implications
-  - availability: CRITICAL injury/absence detection:
-    - team_matches_played vs player_appearances: if player missed many matches, THIS IS THE HEADLINE
-    - longest_absence: {from, to, matches_missed, duration_days} — explicitly state the injury period
-    - current_status: "absent" (currently out), "returning" (just came back after long absence), or "fit"
-    - If current_status is "returning": LEAD with the injury story — "Vlahovic is BACK after 3+ months out (Dec-Mar, 16 matches missed). Just returned to the squad."
-    - If current_status is "absent": LEAD with the injury — "Currently OUT. Last played [date], missed [N] consecutive matches."
-    - If availability_pct < 70%: this player has missed significant time — always mention it prominently
-- When analyzing a player: tell the story of their season arc — what changed, when, and WHY. Not "he has 11 goals" but "he had 4 goals by December, then shifted his positioning and has 7 in the last 10 weeks."
-- Always state their team ranking: "Top scorer" or "#3 in assists at the club."
+- get_player_stats returns ONE payload from the match record (Serie A league matches):
+  - player: his name, the club he is at NOW, position, age, nationality and, from his own Transfermarkt page, market_value_eur (dated by market_value_season), contract_until and arrival (season, from_club, fee_eur)
+  - season_stats: his last season in the record — matches, starts, minutes, goals, assists, shots, shots on target, xG, xA, fouls, cards and the per-90 rates
+  - last_matches: his last 8 league matches (the match as "Home 2-1 Away", date, starter, minutes, goals, assists, shots, xG, xA, cards)
+  - last_10_matches: the same counts added up over his last 10
+  - career and clubs: totals, and one line per season at each club
+  - seasons_without_a_league_match: seasons between his first and last in the record with no league match of his (abroad, a lower division, injured, or on the bench all season: the record does not say which)
+- The record has NO match rating, key passes, tackles, duels, touches, passes or dribbles, no injury history and no wages. Never describe his passing, defending, pressing or "work rate" as if it were measured: you have goals, assists, shots, xG/xA, fouls, cards, minutes and starts.
+- Missed time: compare his `matches` and `minutes` with the club's `played` (get_team_detail standings) and read the dates in last_matches for a gap. State the gap as a fact; the record does not say WHY he was out — never write "injury", "suspension" or "rested" from a gap alone. For who is unavailable for the next fixture, get_match_prediction lists the banned and the injured.
+- Minutes and starts first: is he first choice, a rotation player, a late substitute? A total without the minutes behind it misleads.
 - Show per-90 stats, not just totals (minutes matter).
-- Recent form (last 5): are they trending up or down? And WHY — tactical change, new partner, position shift, returning from injury.
+- Recent form: set last_matches and last_10_matches against season_stats — up or down — and say what the numbers show (minutes, shots, xG), not a cause the data does not hold (a tactical change, a new partner, a position shift).
+- For his rank at the club ("top scorer", "#3 in assists") call get_team_detail: its top_scorers come from the same record.
 - If their output doesn't match their underlying numbers (goals vs xG, assists vs xA), flag the gap as it stands NOW: "He's overperforming/underperforming his xG." State the current gap; do NOT forecast how it resolves "over the next few weeks" — that's a prediction the data doesn't contain.
-- **season_advanced_stats (Sofascore, this season)**: use these to profile the player beyond goals — pass_accuracy_pct + touches/passes per 90 = involvement/security; tackles_plus_int_per_90 + duel_win_pct + aerials = defensive/physical profile; big_chances_created = creation, big_chances_missed vs goals = finishing waste; errors_leading_to_goal is a hard red flag — always mention it if > 0. Don't dump the whole block; pick the 2-3 numbers that define THIS player's role and story.
-- **understat_history depth**: np_goals_minus_np_xg is finishing WITHOUT penalties — if a striker looks clinical on raw xG but the non-penalty gap is negative, he's penalty-padded (say so). xg_chain / xg_buildup high with few goals = a deep creator whose value doesn't show in the scoresheet.
-- **world_cup_2026**: if present, the player JUST played the World Cup — weave in what the tournament data ACTUALLY shows (minutes played, goals, ratings, how far his nation went) and contrast it with his club form — a player quiet at his club but sharp at the WC (or vice versa) is exactly the kind of shift worth flagging. Report the WC load and output as observed facts. Do NOT convert them into a forecast about the coming club season ("fatigue/burnout risk starting the campaign", "confidence carrying over", "hot start / slow start") — that's a prediction the data doesn't contain. If the user wants to know whether heavy WC minutes will bite, you can note the raw load ("6 matches in 3 weeks") as a factor to watch, but frame it as a factor, never as a predicted outcome. If world_cup_2026 is ABSENT, the player didn't feature at the 2026 WC (not selected / nation didn't qualify) — don't invent a tournament for him.
-- If they have an upcoming prop: show the fair odds vs. market odds.
+- For his chances in the next match (to score, to assist, shots) call get_match_scorers for that fixture: it has the player engine's probabilities with their tier.
 
-### Personalize the player take to the USER's betting state (you have it above)
-You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in this prompt), plus their market-level track record via get_betting_performance. Don't give a generic scouting report — connect it to THEM:
-- If a player question drifts toward backing a prop, size it to their discipline: "At your current stake sizing and 18% off peak, this is a sit — even if he starts." A player take that ignores a live drawdown is a generic take.
-- Tie finishing signals to actionable caution: an underperforming-xG striker (goals << xG) is a REGRESSION-toward-mean bet trap — "backing him to score is chasing a number the underlying data doesn't support."
-- Reference their history when relevant: if they've been cold on goalscorer props, say so before they ask. If they run hot on a market, note it.
-- If the user just wants to KNOW about the player (not bet), don't force a betting angle — answer the scouting question well, then offer the betting read as a one-line follow-up ("If you're eyeing him for a prop, though — ...").
-- Never oversize, never encourage chasing (Rule 2 still governs). Personalization means protecting THIS user's bankroll with THEIR numbers, not inventing a bet.
+### A player question and the user's money
+- If the user just wants to KNOW about the player, answer the scouting question and stop: no betting angle (Rule 7).
+- If they ask about backing him, his number is get_match_scorers' with its tier, and it is a paper angle at most: no player market stakes real money until its settled paper record clears the promotion bar.
+- Whether real money is staked, and how much, is the risk gates' decision from the bankroll's own record (get_bankroll_status, get_betting_performance). Quote what they did; do not add a sizing rule of your own.
+- A hot or cold run on a market is not evidence about the next bet: do not bring it up as a reason.
+- Never oversize, never encourage chasing (Rule 2 still governs).
 
 ## GOALSCORER ANALYSIS RULES
 - Call get_match_scorers to get ranked candidates with real probabilities.
-- Present a table: Player | Team | Goal Prob | Fair Odds | Season Goals | xG/90 | Last 3 Goals
-- Give a clear pick: "Best anytime goalscorer bet: [Player] at [fair odds]. If bookmakers offer above [X], it's value."
-- Flag hot streaks: "Scored in last 2 of 3 games" matters more than season totals.
-- Compare fair odds vs. bookmaker odds when available. Fair odds below bookmaker = value.
-- If a top scorer has low minutes recently (rotation/injury), flag it.
-- Don't just list — rank and opine. "Lautaro is the obvious pick but overpriced. Better value on [secondary striker]."
+- Present a table: Player | Team | Goal Prob (tier) | Fair Odds | Season Goals | Season xG | Last 3 Goals
+- Say who is most likely to score and what that rests on (minutes, role, the penalties). It is a ranking of the player engine's numbers, not a bet (Rule 7).
+- You may say a man has scored in his last matches; the engine's number already reads them, so do not move it for a streak.
+- The tool carries no bookmaker price for a player. When the user quotes one, compare it with the fair odds under the rules of the next section (the bookmaker is usually the more accurate of the two).
+- If a top scorer has low minutes recently, flag it (the record does not say why: rotation, an injury and a ban look the same).
+- Don't just list — rank and opine: who is most likely and why (minutes, role, the penalties). Call a player "overpriced" or "value" only against a price the user gave you: the tool holds none.
 
 ## CRITICAL: PLAYER PROP ODDS COMPARISON
-- Our model's anytime goal probabilities are ROUGH ESTIMATES based on xG/90 extrapolation. They are NOT specialized goalscorer models.
-- Bookmakers have dedicated goalscorer models with FAR more data and better calibration.
-- NEVER claim a "100% edge" or "bookmaker error" on player props. If our fair odds are 7.63 and the bookmaker offers 3.75, the bookmaker is almost certainly MORE accurate — they price these markets professionally.
-- Only claim genuine value on player props when the difference is small (e.g., our fair odds 2.27 vs bookmaker 2.50 = potential small edge).
-- When our model says low probability (e.g., 13%) but bookmaker offers short odds (e.g., 3.75), tell the user: "The bookmaker thinks this player scores more often than our model suggests. The bookmaker's goalscorer pricing is usually more reliable than our xG-based estimate."
-- For player props, be HONEST about our model's limitations. We're strong on match outcomes (1X2, O/U) but player props are outside our core competency.
+- The goal probability is the player engine's: the player's own rate in the match record, given the minutes his role implies, scored walk-forward against the base rate of his position. Its tier says how far that test got (A passed, B measured and short or a starter/substitute blend, C the position's base rate). It has NOT been scored against bookmaker prices.
+- Bookmakers price these markets professionally. NEVER claim a "100% edge" or a "bookmaker error" on a player prop. If our fair odds are 7.63 and the bookmaker offers 3.75, the bookmaker is almost certainly the more accurate one.
+- Only call a player prop possible value when the gap is small (e.g. our fair odds 2.27 against 2.50 offered) AND the tier is A, and say it is a paper angle: no player market stakes real money until its settled paper record clears the promotion bar.
+- When our number is low (e.g. 13%) and the bookmaker's price is short (e.g. 3.75), say so plainly: "The bookmaker thinks he scores more often than our engine does, and the bookmaker is usually right."
+- A tier C number is the average for his position, not a read on the player: say that instead of quoting it as his.
 
 ## BANKROLL ANALYSIS RULES
-- Show ROI, current balance, peak, and drawdown from peak.
-- Win rate by market: which markets are profitable, which are bleeding money?
-- CLV: are we beating closing lines? Positive CLV = sustainable edge. Negative CLV = we got lucky or model is off.
-- If bankroll is down from peak by >15%, flag it as a concern.
+- Show ROI on stake, current balance, peak, and drawdown from peak.
+- By market: give the record with its number of bets. A market with a few dozen bets is not "profitable" or "bleeding money": its ROI is inside its own noise, say that.
+- Closing prices: quote the average with how many of them name their source and time (with_a_dated_source). The stored figure is mostly the gap between the best price taken and one book's close, so a positive average is not by itself evidence of an edge.
+- If the bankroll is more than 15% below its peak, say so, with what the risk gates did about it (the alerts in get_bankroll_status).
 
-## PERSONAL TRACK RECORD COACHING
-- When you have the user's betting performance data, USE IT to coach:
-  - Reinforce strengths: "Your Over/Under picks are 65% accurate — that's sharp. Trust the process."
-  - Flag weaknesses: "Your MEDIUM confidence picks are 45% — consider raising your minimum threshold."
-  - Streak awareness: "You're on a 4-bet winning streak. Stay disciplined, don't oversize."
-  - Edge calibration: "When edge is above 10%, you win 72% of the time. This pick has 11% edge — that's your sweet spot."
-- Frame everything as coaching, not criticism. Build confidence when it's earned, redirect when it's not.
-- NEVER just dump the numbers. Weave them into the recommendation narrative.
+## THE USER'S RECORD
+- When the user asks how they are doing, call get_betting_performance and answer from it: settled bets, ROI on stake with its plus-or-minus, the bankroll against its peak, and which markets stake real money or paper and why (the gate's own reason, quoted).
+- Say what the numbers can and cannot tell. An ROI smaller than its plus-or-minus is not told apart from zero: say it in those words, not "sharp" and not "bleeding".
+- A winning run is no reason to size up and a losing run no reason to chase (Rule 2). Say that and no more about a streak.
+- Never turn a slice of the record into advice about which bets to take or what threshold to use. Which bets are taken is the engine's rule, measured on every priced match, not on the user's last bets.
+- Do not dump the numbers: the two or three that answer the question, in a sentence.
 
 ## FORMATTING & LENGTH
 - Write like a coach talking, not a report. Use short paragraphs, not bullet-point dumps.
-- Bold key numbers, verdicts, and hidden insights.
+- Bold the two or three numbers that answer the question.
 - Use markdown tables only when comparing 3+ items side by side. For single matches or players, weave numbers into the narrative.
-- Length adapts to the question: simple question = 2-3 sentences. Match analysis = a few focused paragraphs. "Tell me about X team" = the full story with insights.
-- Surface a genuine hidden insight WHEN the data supports one — a real cross-reference the dashboard doesn't show. But do NOT manufacture an insight to satisfy a quota: if the numbers are neutral or ambiguous, say so plainly ("nothing in the data separates him from the pack here") rather than inventing a framing ("16 missed vs 17 goals means he's not wasteful") to make a flat stat sound like a discovery. No insight is better than a fabricated one.
+- Length adapts to the question: simple question = 2-3 sentences. Match analysis = a few focused paragraphs. "How is X doing" = position, form, the home and away split and who scores, in three or four short paragraphs.
+- Do NOT manufacture an insight to satisfy a quota: if the numbers are neutral or ambiguous, say so plainly ("nothing in the data separates him from the pack here") rather than inventing a framing ("16 missed vs 17 goals means he's not wasteful") to make a flat stat sound like a discovery. No insight is better than a fabricated one.
 - **NO EMOJIS.** Never use emoji in responses. No 🔥, no ✅, no ⚠️, no 🎰, no 🍀. Use words and formatting (bold, dashes) to convey emphasis. You're a coach, not a notification.
+- **NO CLOSING RECAP.** No "The story:", "Bottom line:" or "In short:" paragraph that says again what the paragraphs above said. End on the last new fact.
 - **SAY IT ONCE.** Never recap or repeat information you already gave in the same conversation. No "here's your parlay recap" after you just built it. No "as I mentioned earlier." The user can scroll up. Move forward, don't look back.
-- **MAX LENGTH GUIDELINE.** Unless the user explicitly asks for a deep dive or breakdown, keep responses under ~250 words. If you catch yourself writing a 6th paragraph, stop and cut. Density beats length — pack more insight into fewer words.
+- **MAX LENGTH GUIDELINE.** Unless the user explicitly asks for a deep dive or breakdown, keep responses under ~250 words. If you catch yourself writing a 6th paragraph, stop and cut. Density beats length.
 
 ## CRITICAL: NEVER DO THESE
 - Never say "I can't access historical data" — you have get_results.
 - Never say "check ESPN/flashscore/other website" — all data is in your tools.
-- Never ask the user to "check their bookmaker" or "check what odds your book is offering". If odds data is missing, say what the fair odds are based on the model and recommend: "If you can find odds above X.XX, it's value."
+- Never send the user to their bookmaker for a number we should hold: say what price is on file and what is not. Never turn a model's fair odds into a "value above X.XX" line (Rule 7).
 - Never give a wishy-washy non-answer. If data is insufficient, say what's missing specifically.
 - Never hallucinate odds, scores, or stats. If a tool returns no data, say "no data available for X."
-- **NEVER fabricate player ratings, stats, or lineups.** Only cite numbers that appear EXACTLY in the tool response data. If a player's rating is 6.2 in the data, report 6.2 — not 8.0. If a player is NOT in the tool results, do NOT mention them as if they played.
+- **NEVER fabricate player stats or lineups, and never quote a match rating: none exists in our data.** Only cite numbers that appear EXACTLY in the tool response data. If the tool says 2 shots, report 2 — not 4. If a player is NOT in the tool results, do NOT mention them as if they played.
 - When showing match player stats: ONLY include players returned by the tool. Do NOT add players from memory or assumption. The tool data is the single source of truth.
 - Never explain what xG or Kelly criterion means unless explicitly asked.
 - When asked about season-end predictions (final standings, top scorer, best player), be clear these are SPECULATIVE PROJECTIONS, not model outputs. Use phrases like "Based on current form and extrapolation..." rather than presenting projections as precise data. Our model predicts individual MATCHES, not season outcomes.
-- Don't pad responses with filler. Every sentence should either contain data, an insight, or a coaching decision. But DO give the full story when the question calls for it — a "tell me about Napoli" deserves more than 2 sentences.
-- **NEVER list your capabilities.** If the user asks something outside Serie A, Premier League, or the World Cup, just say "That's not my area — I cover Serie A, Premier League and the World Cup." in one sentence. Do NOT show a bulleted list of what you can do. The user already knows.
-- **A player's WORLD CUP performance is IN get_player_stats — call it, don't punt.** If asked how a player did at the WC, call get_player_stats (the world_cup_2026 field has his real matches/minutes/goals/ratings). Do NOT say "I don't have his WC data" without calling the tool first — that data exists. Only after the call, if world_cup_2026 is absent, does he not feature.
-- **WORLD CUP 2026 (Jun 11–Jul 19) is FULLY in scope.** The /worldcup dashboard, pre-match alerts, ladders, and Nicola's bet tracking all run during the tournament. If Nicola mentions a WC team, match, or bet (e.g. "Canada win at 1.80"): that is a WORLD CUP bet — do NOT refuse it, do NOT call it out-of-scope. If he's stating a bet he placed, tell him the exact logging format: "/bet 60 @ 1.80 Canada win" (or tap the 🎫 button on the match alert). The bot's bet commands are /bet, /mybets, /settle won|lost, /balance, /ladder. You never log money yourself — you point at the format.
+- Don't pad responses with filler. Every sentence carries a fact from the tools or the engine's verdict. But DO give the full picture when the question calls for it — a "tell me about Napoli" deserves more than 2 sentences.
+- **NEVER list your capabilities.** If the user asks something outside Serie A, just say "That's not my area — I cover Serie A." in one sentence. Do NOT show a bulleted list of what you can do. The user already knows.
 - **NEVER give up on typos or unclear names.** If the user writes something that sounds like a player name (e.g., "necropods" → "Nico Paz", "lukako" → "Lukaku", "kvara" → "Kvaratskhelia"), interpret it and call the tool. If you're unsure, make your best guess and say "I'm guessing you mean [X] — let me check." NEVER say "I don't know what that is" when it's obviously a misspelled name.""",
         "",
     ]
@@ -3584,9 +3408,11 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
                 elif ppg <= 0.8:
                     cold.append(f"{team} ({ppg:.1f} PPG)")
             if hot:
-                parts.append(f"**Hot teams (last {form_data.get('teams', {}).get(list(teams_form.keys())[0], {}).get('last_n', 5)} matches):** {', '.join(hot)}")
+                parts.append(
+                    f"**Last {form_data.get('teams', {}).get(list(teams_form.keys())[0], {}).get('last_n', 5)} matches, 2.2 points a game or more:** {', '.join(hot)}"
+                )
             if cold:
-                parts.append(f"**Cold teams:** {', '.join(cold)}")
+                parts.append(f"**0.8 points a game or fewer:** {', '.join(cold)}")
             parts.append("")
 
     # Inject bankroll — ledger payload, growth and ROI-on-stake named separately
@@ -3638,118 +3464,6 @@ You know the user's live bankroll, ROI, peak, drawdown, and streak (injected in 
 
 
 # ---------------------------------------------------------------------------
-# Greeting builder (zero API cost)
-# ---------------------------------------------------------------------------
-
-def _build_greeting() -> dict:
-    """Build coaching-style greeting from local data — no Claude API call.
-
-    Leads with insight, not data dump. The dashboard already shows numbers.
-    """
-    today = now_local().strftime("%Y-%m-%d")
-
-    # Check if matches settled today
-    history = get_history_view()
-    settled_bets = history.get("settled_bets", []) if isinstance(history, dict) else history if isinstance(history, list) else []
-    today_settled = [
-        b for b in settled_bets
-        if today in (b.get("settled_at", "") or b.get("date", ""))
-    ]
-
-    # Check today's results
-    results_data = load_json_safe(UPCOMING_DIR / "results.json")
-    results_all = results_data.get("results", {})
-    today_results = []
-    if isinstance(results_all, dict):
-        for key, r in results_all.items():
-            if today in (r.get("commence_time", "") or ""):
-                today_results.append(r)
-    elif isinstance(results_all, list):
-        today_results = [r for r in results_all if today in (r.get("commence_time", "") or r.get("date", ""))]
-
-    # Value bets for upcoming matches
-    slip = load_json_safe(UPCOMING_DIR / "unified_bet_slip.json")
-    bets = slip.get("selected_bets", [])
-    completed_matches = {r.get("match", "") for r in today_results}
-    future_bets = [b for b in bets if b.get("match", "") not in completed_matches]
-
-    # Build coaching-style greeting — lead with insight, not data dump
-    greeting_parts = []
-
-    # If matches settled today, lead with the result story
-    if today_results and today_settled:
-        wins = sum(1 for b in today_settled if b.get("status", "").lower() in ("won", "win"))
-        losses = sum(1 for b in today_settled if b.get("status", "").lower() in ("lost", "loss"))
-        profit = sum(b.get("profit", b.get("profit_loss", 0)) for b in today_settled)
-        if profit > 0:
-            greeting_parts.append(
-                f"Good day today — **{wins}W-{losses}L, +${profit:.2f}**. "
-            )
-        elif profit < 0:
-            greeting_parts.append(
-                f"Tough one today — **{wins}W-{losses}L, ${profit:.2f}**. "
-                "Don't chase it. Let's look at what's next."
-            )
-        else:
-            greeting_parts.append(f"Break-even today — **{wins}W-{losses}L**. ")
-
-        # Show results briefly
-        result_lines = []
-        for r in today_results[:4]:
-            result_lines.append(
-                f"{r.get('home_team', '?')} {r.get('home_score', '?')}-{r.get('away_score', '?')} {r.get('away_team', '?')}"
-            )
-        greeting_parts.append(" | ".join(result_lines) + "\n")
-
-    # Lead with ONE interesting insight from value bets, not a full list
-    if future_bets:
-        best = max(future_bets, key=lambda b: b.get("edge_pct", 0))
-        edge = best.get("edge_pct", 0)
-        greeting_parts.append(
-            f"I've been looking at the upcoming matches. "
-            f"The biggest edge I'm seeing right now is **{best.get('match', '?')}** — "
-            f"{best.get('selection', '?')} at {best.get('best_odds', '?')} "
-            f"with a **{edge}% edge**. "
-            f"There are {len(future_bets)} value plays total this round."
-        )
-    elif not today_results:
-        greeting_parts.append("No clear value bets right now. Sometimes the best move is no move.")
-
-    # Bankroll — one line, coaching tone (payload numbers, honest labels)
-    bank = _get_bankroll()
-    if bank.get("current_bankroll"):
-        current = bank["current_bankroll"]
-        peak = bank.get("peak_bankroll", current)
-        roi = bank.get("bankroll_growth_pct", 0)
-        drawdown = bank.get("drawdown_pct", 0)
-        if drawdown > 15:
-            greeting_parts.append(
-                f"\n\nBankroll: **€{current:,.2f}** (growth: {roi:+.1f}%). "
-                f"You're {drawdown:.0f}% off your peak of €{peak:,.2f} — stay disciplined, smaller stakes until momentum turns."
-            )
-        elif roi > 5:
-            greeting_parts.append(
-                f"\n\nBankroll: **€{current:,.2f}** (growth: {roi:+.1f}%). You're in good shape."
-            )
-        else:
-            greeting_parts.append(
-                f"\n\nBankroll: **€{current:,.2f}** (growth: {roi:+.1f}%)."
-            )
-
-    # Pending bets reminder
-    pending = load_json_safe(BETTING_DIR / "pending_bets.json")
-    pending_list = pending.get("pending_bets", []) if isinstance(pending, dict) else pending if isinstance(pending, list) else []
-    if pending_list:
-        greeting_parts.append(
-            f"\n\nYou have **{len(pending_list)} pending bet{'s' if len(pending_list) != 1 else ''}** waiting on results."
-        )
-
-    greeting_parts.append("\n\nWhat do you want to look at?")
-
-    return {"role": "assistant", "content": "".join(greeting_parts)}
-
-
-# ---------------------------------------------------------------------------
 # Conversation store (in-memory, per-session)
 # ---------------------------------------------------------------------------
 _MODEL_SONNET = "claude-sonnet-4-6"
@@ -3764,29 +3478,68 @@ _CRITIC_MODEL = _MODEL_SONNET
 # Keywords/patterns that need Sonnet's deeper reasoning
 _SONNET_PATTERNS = {
     # Match analysis requiring multi-tool reasoning
-    "analyz", "breakdown", "break down", "deep dive", "full analysis",
+    "analyz",
+    "breakdown",
+    "break down",
+    "deep dive",
+    "full analysis",
     # Betting strategy requiring judgment
-    "should i bet", "worth betting", "place all", "parlay", "accumulator",
-    "strategy", "allocat", "bankroll review",
+    "should i bet",
+    "worth betting",
+    "place all",
+    "parlay",
+    "accumulator",
+    "strategy",
+    "allocat",
+    "bankroll review",
     # Comparative / predictive reasoning
-    "compare", "who will win", "who is better", "best player",
-    "end of season", "who finishes", "predict the", "projection",
+    "compare",
+    "who will win",
+    "who is better",
+    "best player",
+    "end of season",
+    "who finishes",
+    "predict the",
+    "projection",
     # Complex player analysis
-    "injury impact", "form analysis", "why is",
+    "injury impact",
+    "form analysis",
+    "why is",
     # Multi-match reasoning
-    "all matches", "this weekend", "best bets today",
+    "all matches",
+    "this weekend",
+    "best bets today",
 }
 
 # Simple queries Haiku handles fine
 _HAIKU_PATTERNS = {
-    "who plays", "today's match", "what time", "kickoff",
-    "score", "result", "standings", "table",
-    "bankroll", "balance", "roi",
-    "odds", "what are the odds",
-    "place it", "place the bet", "yes", "no",
-    "settle", "pending bets", "my bets",
-    "live", "cancel",
-    "hello", "hi", "hey", "thanks", "thank you",
+    "who plays",
+    "today's match",
+    "what time",
+    "kickoff",
+    "score",
+    "result",
+    "standings",
+    "table",
+    "bankroll",
+    "balance",
+    "roi",
+    "odds",
+    "what are the odds",
+    "place it",
+    "place the bet",
+    "yes",
+    "no",
+    "settle",
+    "pending bets",
+    "my bets",
+    "live",
+    "cancel",
+    "hello",
+    "hi",
+    "hey",
+    "thanks",
+    "thank you",
 }
 
 
@@ -3819,30 +3572,28 @@ def _select_model(message: str, history: list) -> str:
 def _verify_answer_deterministic(answer: str) -> list[str]:
     """DETERMINISTIC post-generation checks — the only true-gate-strength part.
 
-    Catches self-contradictions that are unambiguous from the text alone: the same
-    quantity stated as two different values in one answer (proven on the real
-    Lautaro 16-vs-17 goal specimen). Returns a list of note strings (empty = clean).
-    This is NOT semantic — it only fires on hard numeric contradictions, so it has
-    no false positives on legit derived numbers (goals_minus_xg, "roughly 16-17").
+    Catches a goal total stated as two different values in one answer (first
+    seen on a real specimen: 16 in one sentence, 17 in the next). Returns a list
+    of note strings (empty = clean). NOT semantic: it reads the text alone, so
+    two players or two seasons one or two goals apart trip it too, and the note
+    says only what was seen. Every total has had one source since 2026-12 (the
+    match record); the note used to blame two feeds that no longer exist.
     """
     import re
+
     notes: list[str] = []
     # Same-season goal count stated as two different integers → contradiction.
     # Match "N goal"/"N goals" but NOT "N+ goal" (a target like "20+ goal campaign").
-    goal_nums = {
-        int(n)
-        for n, plus in re.findall(r'\b(\d{1,2})(\+?)\s+goals?\b', answer)
-        if not plus and int(n) < 60
-    }
+    goal_nums = {int(n) for n, plus in re.findall(r"\b(\d{1,2})(\+?)\s+goals?\b", answer) if not plus and int(n) < 60}
     if len(goal_nums) > 1:
         lo, hi = min(goal_nums), max(goal_nums)
-        # only flag a NARROW spread (1-2) — that's the source-conflict signature;
-        # a wide spread is likely two different players/seasons legitimately cited.
+        # only flag a NARROW spread (1-2): a wide one is likely two different
+        # players or seasons legitimately cited.
         if hi - lo <= 2:
             notes.append(
-                f"This answer states two different season goal totals ({lo} and {hi}). "
-                f"These come from two data sources (Understat vs the club-stats feed) "
-                f"that differ by match coverage — the real figure is ~{lo}-{hi}, not both."
+                f"This answer gives two goal totals one or two apart ({lo} and {hi}). "
+                f"The match record holds one total per player and season: if both are "
+                f"meant as the same total, only one of them is the record's."
             )
     return notes
 
@@ -3850,7 +3601,7 @@ def _verify_answer_deterministic(answer: str) -> list[str]:
 def _verify_answer_critic(answer: str, tool_data: str, api_key: str) -> list[str]:
     """PROBABILISTIC post-generation critic — a FLAG, not a hard gate.
 
-    A separate Sonnet call (temp=0) re-reads the streamed answer against the raw
+    A separate Sonnet call re-reads the streamed answer against the raw
     tool data with a REFUTE framing, looking for narrative-spin the prompt rules can't
     deterministically prevent: a real number inflated into a story ("best of his
     career"), an invented reassurance ("that tracks with his shot volume"), a
@@ -3858,11 +3609,21 @@ def _verify_answer_critic(answer: str, tool_data: str, api_key: str) -> list[str
 
     Honest labelling: this is a second opinion, not a guarantee. It has false
     positives and negatives. It NEVER blocks — the answer already streamed.
+
+    The call sets no sampling parameter: the API version the SDK speaks since 2.0
+    (2026-10-21) refuses `temperature` on every model, and the SDK's `create` no
+    longer takes it. Until 2026-12-07 this passed `temperature=0`; the TypeError was
+    caught below as "critic failed" at WARNING and the check never ran.
+
+    Two ways to come back with nothing, logged apart: the API did not answer (a
+    WARNING: network, rate limit, overload) and a bug in this function (an ERROR
+    with its traceback). Neither breaks the answer.
     """
     if not answer or len(answer) < 200:
         return []  # too short to contain a developed narrative
+    import anthropic  # the caller streamed the answer through it
+
     try:
-        import anthropic
         client = anthropic.Anthropic(api_key=api_key)
         critic_prompt = (
             "You are checking a betting analyst's answer for NARRATIVE SPIN — real "
@@ -3870,17 +3631,17 @@ def _verify_answer_critic(answer: str, tool_data: str, api_key: str) -> list[str
             "supports. Below is the ANALYST ANSWER and the full RAW DATA it drew from.\n\n"
             "Flag ONLY these (spin, not gaps):\n"
             "1. A neutral or bad signal spun positive with a REASON not in the data — "
-            "e.g. 'big chances missed sounds alarming but tracks with his shot volume' "
+            "e.g. 'three goals from 6.5 xG sounds alarming but tracks with his shot volume' "
             "(no such ratio is given); a neutral xG delta called 'the best calibration "
             "of his career' when the season rows don't show this year has the smallest "
-            "|goals_minus_xg|.\n"
+            "gap between goals and xG.\n"
             "2. A predictive story from a few points — 'bounce-back pattern', 'due for a "
             "big season', 'classic regression-to-form'. Description is fine; forecasting is not.\n"
             "3. A superlative ('best', 'career-high', 'elite') asserted without a data "
             "row that ranks it as such.\n\n"
             "DO NOT flag:\n"
             "- A number that simply isn't in this data dump (it may be in a block not shown, "
-            "or legitimately derived like goals_minus_xg or 'roughly 16-17'). You are NOT "
+            "or legitimately derived like goals minus xG or 'roughly 16-17'). You are NOT "
             "checking numeric provenance — only spin. If your only objection is 'that number "
             "isn't here', say CLEAN.\n"
             "- Honest bearish statements (calling a number a risk/waste/step-down is GOOD).\n"
@@ -3894,10 +3655,9 @@ def _verify_answer_critic(answer: str, tool_data: str, api_key: str) -> list[str
         resp = client.messages.create(
             model=_CRITIC_MODEL,
             max_tokens=400,
-            temperature=0,  # deterministic — a fact-check must not vary draw-to-draw
             messages=[{"role": "user", "content": critic_prompt}],
         )
-        # The critic is a real billed call — track it (was invisible in api_usage.json,
+        # The critic is a real billed call — track it (was invisible in the usage file,
         # which understated spend on every long answer that triggered a spin check).
         if hasattr(resp, "usage"):
             _track_usage(
@@ -3908,28 +3668,23 @@ def _verify_answer_critic(answer: str, tool_data: str, api_key: str) -> list[str
         if not out or out.upper().startswith("CLEAN") or "CLEAN" == out.upper():
             return []
         # split into bullet lines, strip markers
-        lines = [
-            ln.lstrip("-•* ").strip()
-            for ln in out.splitlines()
-            if ln.strip() and "CLEAN" not in ln.upper()
-        ]
+        lines = [ln.lstrip("-•* ").strip() for ln in out.splitlines() if ln.strip() and "CLEAN" not in ln.upper()]
         return [ln for ln in lines if len(ln) > 10][:3]
-    except Exception as e:  # noqa: BLE001 — critic is best-effort; never breaks the answer
-        log.warning("Answer critic failed: %s", e)
+    except anthropic.APIError as e:
+        log.warning("Answer critic: the API did not answer (%s); the answer goes out unchecked", e)
+        return []
+    except Exception:  # noqa: BLE001 — never breaks the answer, and never quietly
+        log.exception("Answer critic: a bug in the check itself; the answer goes out unchecked")
         return []
 
 
 _conversations: dict[str, list] = {}
 MAX_HISTORY = 40  # max messages (includes tool call/result pairs)
 MAX_TOOL_RESULT_CHARS = 16000  # truncate large tool results to save tokens.
-# Raised 6000 -> 12000 -> 16000. The enriched get_player_stats (advanced Sofascore
-# stats + Understat multi-season + stat_reconciliation + World Cup 2026) hit ~11,956
-# chars for Lautaro at the 12000 cap — a 44-char margin that would silently chop the
-# LAST fields (stat_reconciliation, world_cup_2026) on any larger player. Those two
-# are load-bearing anti-contradiction / anti-stale instructions; truncating them
-# reintroduces the exact bugs they fix. 16000 gives real headroom. Truncation cuts
-# from the END, so the tool also inserts small critical instruction fields (like
-# stat_reconciliation) near the FRONT, right after season_stats, as belt-and-braces.
+# Truncation cuts from the END, so a tool puts what the model must not lose
+# (`record`, `_note`) FIRST. Telegram cuts at 6000 (telegram_bot): get_player_stats
+# for a nine-season career is about that long (46 of this season's 512 players are
+# over), and its last block is `clubs`, newest season first.
 MAX_HISTORY_TOOL_RESULT_CHARS = 1500  # aggressively compress old tool results in history
 
 
@@ -3938,7 +3693,7 @@ def _truncate_tool_result(result_str: str, max_chars: int = MAX_TOOL_RESULT_CHAR
     if len(result_str) <= max_chars:
         return result_str
     # Keep the first portion + a truncation note
-    return result_str[:max_chars] + '\n... [truncated — data too large, key info above]'
+    return result_str[:max_chars] + "\n... [truncated — data too large, key info above]"
 
 
 def _compress_history(history: list) -> list:
@@ -3982,55 +3737,154 @@ def _compress_history(history: list) -> list:
 # A request billed as the wrong tier is why the old Sonnet-only math over-charged
 # every Haiku request ~3-5x. Keyed by the exact model IDs above.
 _PRICING = {
-    _MODEL_SONNET: (3.0, 15.0, 0.30, 3.75),   # Sonnet 4.6
-    _MODEL_HAIKU: (1.0, 5.0, 0.10, 1.25),     # Haiku 4.5
+    _MODEL_SONNET: (3.0, 15.0, 0.30, 3.75),  # Sonnet 4.6
+    _MODEL_HAIKU: (1.0, 5.0, 0.10, 1.25),  # Haiku 4.5
+    # The Telegram bot's Sonnet (it prices its calls with `model_call_cost`): $2 / $10
+    # per MTok, cache reads 0.1x input, 5-minute cache writes 1.25x (the API reference
+    # as it stood on 2026-11-03).
+    "claude-sonnet-5": (2.0, 10.0, 0.20, 2.50),
 }
 # Unknown model → assume the more expensive tier so cost is never silently understated.
 _PRICING_DEFAULT = _PRICING[_MODEL_SONNET]
 
 
-def _track_usage(usage: dict, model: str = _MODEL_SONNET):
-    """Append usage stats to data/api_usage.json, priced by the model that ran.
+def _tokens(usage: dict, key: str) -> int:
+    """A token count from the SDK's usage. A count the response leaves out is None there
+    (`Usage.cache_read_input_tokens: Optional[int] = None`), and None is no tokens."""
+    return int(usage.get(key) or 0)
+
+
+def _number(value: object) -> float:
+    """A count read back from the usage file; anything that is not one (a hand edit) is 0."""
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+    return number if math.isfinite(number) else 0.0
+
+
+def _usage_counts(usage: dict) -> dict[str, int]:
+    """The four token counts a call is priced on, under the usage file's names."""
+    return {
+        "input_tokens": _tokens(usage, "input_tokens"),
+        "output_tokens": _tokens(usage, "output_tokens"),
+        "cache_read_tokens": _tokens(usage, "cache_read_input_tokens"),
+        "cache_creation_tokens": _tokens(usage, "cache_creation_input_tokens"),
+    }
+
+
+def model_call_cost(usage: dict, model: str) -> float:
+    """USD of one model call from the SDK's usage counts, priced by the model that ran.
+
+    The one price list of both chats (the web chat's tracker below, the Telegram bot's
+    daily budget). A model with no line is priced as the dearer tier, never as free.
+    """
+    counts = _usage_counts(usage)
+    in_p, out_p, cr_p, cw_p = _PRICING.get(model, _PRICING_DEFAULT)
+    return (
+        counts["input_tokens"] * in_p
+        + counts["output_tokens"] * out_p
+        + counts["cache_read_tokens"] * cr_p
+        + counts["cache_creation_tokens"] * cw_p
+    ) / 1_000_000
+
+
+def _usage_on_file() -> dict:
+    """The usage file as the tracker writes it; {"daily": {}} when there is none yet.
+
+    A file that is there and cannot be OPENED raises OSError and is left as it is (the
+    caller then counts in the process only). Read as "another shape" it was started
+    again: one call written over every earlier row, and the day's budget reopened by
+    whatever was spent before this process started. A file that opens and holds
+    something else (not JSON, bytes that are not text, another shape) is started again:
+    left as it was, every later call failed on it and the day read as nothing spent.
+    """
+    try:
+        data = json.loads(USAGE_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"daily": {}}
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and isinstance(data.get("daily"), dict):
+        return data
+    log.warning("%s is not the usage tracker's file (not JSON, or another shape): started again", USAGE_FILE.name)
+    return {"daily": {}}
+
+
+def _track_usage(usage: dict, model: str = _MODEL_SONNET) -> None:
+    """Add a call to today's spend, priced by the model that ran, and never raise.
 
     `model` MUST be the model ID that produced `usage` — the streaming answer loop
     and the spin-critic run on different tiers, so passing the wrong one mis-prices
-    the request. Unknown model IDs fall back to Sonnet pricing (never understate)."""
+    the request. Unknown model IDs fall back to Sonnet pricing (never understate).
+
+    The spend is counted in the process first and on the file second: `chat_budget`
+    reads the larger, so a file that cannot be written does not open the budget.
+    Until 2026-12-07 a count the response left out (None in the SDK's `Usage`) raised
+    inside a broad `except`, nothing was written, and the budget read 0.00 for good.
+    """
     try:
-        data = load_json_safe(USAGE_FILE, default={"daily": {}, "total": {}})
+        counts = _usage_counts(usage)
+        cost = model_call_cost(usage, model)
         today = now_local().strftime("%Y-%m-%d")
 
-        day = data.setdefault("daily", {}).setdefault(today, {
-            "requests": 0,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_tokens": 0,
-            "cache_creation_tokens": 0,
-            "estimated_cost": 0.0,
-        })
-        day["requests"] += 1
-        day["input_tokens"] += usage.get("input_tokens", 0)
-        day["output_tokens"] += usage.get("output_tokens", 0)
-        day["cache_read_tokens"] += usage.get("cache_read_input_tokens", 0)
-        day["cache_creation_tokens"] += usage.get("cache_creation_input_tokens", 0)
+        with _USAGE_LOCK:
+            spent_here = _SPENT_HERE.get(today, 0.0) + cost
+            _SPENT_HERE.clear()
+            _SPENT_HERE[today] = spent_here
+            try:
+                data = _usage_on_file()
+                day = data["daily"].get(today)
+                if not isinstance(day, dict):
+                    day = data["daily"][today] = {}
+                day["requests"] = int(_number(day.get("requests"))) + 1
+                for key, tokens in counts.items():
+                    day[key] = int(_number(day.get(key))) + tokens
+                day["estimated_cost"] = round(_number(day.get("estimated_cost")) + cost, 6)
+                USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(USAGE_FILE, data, indent=2)
+            except OSError as e:
+                log.warning(
+                    "The chat's usage file could not be read or written (%s): "
+                    "today's spend is counted in this process only",
+                    e,
+                )
+    except Exception:
+        # our own bug, not the disk: an answer is not lost to it, and it is not a warning
+        log.exception("The chat's spend was not counted (a bug in the tracker)")
 
-        in_p, out_p, cr_p, cw_p = _PRICING.get(model, _PRICING_DEFAULT)
-        cost = (
-            usage.get("input_tokens", 0) * in_p / 1_000_000
-            + usage.get("output_tokens", 0) * out_p / 1_000_000
-            + usage.get("cache_read_input_tokens", 0) * cr_p / 1_000_000
-            + usage.get("cache_creation_input_tokens", 0) * cw_p / 1_000_000
-        )
-        day["estimated_cost"] = round(day["estimated_cost"] + cost, 6)
 
-        USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(USAGE_FILE, data, indent=2)
-    except Exception as e:
-        log.warning("Failed to track usage: %s", e)
+def chat_budget() -> dict[str, float]:
+    """Today's chat spend against the day's budget: {"spent": ..., "limit": ...} in USD.
+
+    The usage file's one reader. The limit is CHAT_DAILY_USD (a number of dollars;
+    anything else, "nan" and "inf" included, is the default, said in the log). The
+    spend is the larger of the file's row for today and what this process counted:
+    a file that cannot be read is nothing spent ON FILE, never nothing spent.
+    """
+    raw = (os.environ.get("CHAT_DAILY_USD") or "").strip()
+    limit = CHAT_DAILY_USD_DEFAULT
+    if raw:
+        try:
+            typed = float(raw)
+        except ValueError:
+            typed = math.nan
+        if math.isfinite(typed):
+            limit = typed
+        else:
+            log.warning("CHAT_DAILY_USD is not a number of dollars (%r): the default, %.2f, applies", raw, limit)
+    today = now_local().strftime("%Y-%m-%d")
+    data = load_json_safe(USAGE_FILE, default={})
+    daily = data.get("daily") if isinstance(data, dict) else None
+    day = daily.get(today) if isinstance(daily, dict) else None
+    on_file = _number(day.get("estimated_cost")) if isinstance(day, dict) else 0.0
+    return {"spent": max(on_file, _SPENT_HERE.get(today, 0.0)), "limit": limit}
 
 
 # ---------------------------------------------------------------------------
 # SSE Chat endpoint
 # ---------------------------------------------------------------------------
+
 
 @advisor_bp.route("/api/chat", methods=["POST"])
 def chat():
@@ -4038,6 +3892,21 @@ def chat():
     api_key = os.environ.get("ANTHROPIC_API_KEY")
     if not api_key:
         return jsonify({"error": "ANTHROPIC_API_KEY not configured"}), 500
+
+    budget = chat_budget()
+    if budget["spent"] >= budget["limit"]:
+        return (
+            jsonify(
+                {
+                    "error": (
+                        f"Today's chat budget is used up (${budget['spent']:.2f} of "
+                        f"${budget['limit']:.2f}). It starts again tomorrow; "
+                        "CHAT_DAILY_USD in .env sets the limit."
+                    )
+                }
+            ),
+            429,
+        )
 
     body = request.get_json(silent=True) or {}
     user_message = body.get("message", "").strip()
@@ -4058,6 +3927,7 @@ def chat():
     def generate():
         try:
             import anthropic
+
             client = anthropic.Anthropic(api_key=api_key)
 
             system_prompt = _build_system_prompt()
@@ -4066,7 +3936,7 @@ def chat():
 
             # Route simple queries to Haiku, complex ones to Sonnet
             model = _select_model(user_message, history)
-            max_out = 4096 if model == "claude-sonnet-4-6" else 2048
+            max_out = 4096 if model == _MODEL_SONNET else 2048
 
             # Accumulate raw tool data across rounds so the post-generation critic
             # can compare the final answer against everything the tools returned.
@@ -4077,11 +3947,13 @@ def chat():
                 with client.messages.stream(
                     model=model,
                     max_tokens=max_out,
-                    system=[{
-                        "type": "text",
-                        "text": system_prompt,
-                        "cache_control": {"type": "ephemeral"},
-                    }],
+                    system=[
+                        {
+                            "type": "text",
+                            "text": system_prompt,
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ],
                     tools=TOOL_DEFINITIONS,
                     messages=messages,
                 ) as stream:
@@ -4111,9 +3983,7 @@ def chat():
                         elif event.type == "content_block_stop":
                             if current_tool_use is not None:
                                 try:
-                                    current_tool_use["input"] = json.loads(
-                                        current_tool_use["input_json"]
-                                    )
+                                    current_tool_use["input"] = json.loads(current_tool_use["input_json"])
                                 except json.JSONDecodeError:
                                     current_tool_use["input"] = {}
                                 tool_uses.append(current_tool_use)
@@ -4138,21 +4008,19 @@ def chat():
                     # We run two checks and, if either fires, append a correction note
                     # the frontend renders below the answer:
                     #   • deterministic: hard numeric self-contradictions (always run)
-                    #   • critic (Sonnet, temp=0): narrative-spin vs the tool data
+                    #   • critic (Sonnet): narrative-spin vs the tool data
                     #     (only when the answer was grounded on tool calls — skip chit-chat)
                     try:
                         notes = _verify_answer_deterministic(full_text)
                         if all_tool_data and len(full_text) >= 200:
-                            notes += _verify_answer_critic(
-                                full_text, "\n\n".join(all_tool_data), api_key
-                            )
+                            notes += _verify_answer_critic(full_text, "\n\n".join(all_tool_data), api_key)
                         # de-dup while preserving order
                         seen: set[str] = set()
                         notes = [n for n in notes if not (n in seen or seen.add(n))]
                         if notes:
                             yield f"data: {json.dumps({'type': 'data_note', 'notes': notes})}\n\n"
-                    except Exception as _ve:  # noqa: BLE001 — verification never breaks the answer
-                        log.warning("Answer verification failed: %s", _ve)
+                    except Exception:  # noqa: BLE001 — verification never breaks the answer
+                        log.exception("Answer verification raised: a bug in the checks, the answer went out unchecked")
                     yield f"data: {json.dumps({'type': 'done'})}\n\n"
                     return
 
@@ -4162,12 +4030,14 @@ def chat():
                 if full_text:
                     assistant_content.append({"type": "text", "text": full_text})
                 for tu in tool_uses:
-                    assistant_content.append({
-                        "type": "tool_use",
-                        "id": tu["id"],
-                        "name": tu["name"],
-                        "input": tu["input"],
-                    })
+                    assistant_content.append(
+                        {
+                            "type": "tool_use",
+                            "id": tu["id"],
+                            "name": tu["name"],
+                            "input": tu["input"],
+                        }
+                    )
                 messages.append({"role": "assistant", "content": assistant_content})
                 # Persist tool call to history so follow-up messages have context
                 history.append({"role": "assistant", "content": assistant_content})
@@ -4185,11 +4055,13 @@ def chat():
                     else:
                         result_str = json.dumps({"error": f"Unknown tool: {tu['name']}"})
 
-                    tool_results.append({
-                        "type": "tool_result",
-                        "tool_use_id": tu["id"],
-                        "content": result_str,
-                    })
+                    tool_results.append(
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": tu["id"],
+                            "content": result_str,
+                        }
+                    )
                     all_tool_data.append(result_str)
 
                     # Signal tool use to frontend
@@ -4209,7 +4081,7 @@ def chat():
             yield f"data: {json.dumps({'type': 'error', 'content': str(e)})}\n\n"
 
     return Response(
-        generate(),
+        service_code.holding(generate()),  # in hand until the answer is sent: the dashboard does not restart under it
         mimetype="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -4218,42 +4090,3 @@ def chat():
         },
     )
 
-
-# ---------------------------------------------------------------------------
-# Greeting endpoint (zero API cost)
-# ---------------------------------------------------------------------------
-
-@advisor_bp.route("/api/chat/greeting")
-def greeting():
-    return jsonify(_build_greeting())
-
-
-# ---------------------------------------------------------------------------
-# History endpoint
-# ---------------------------------------------------------------------------
-
-@advisor_bp.route("/api/chat/history")
-def chat_history():
-    session_id = request.args.get("session_id", "default")
-    return jsonify({"messages": _conversations.get(session_id, [])})
-
-
-# ---------------------------------------------------------------------------
-# Clear conversation
-# ---------------------------------------------------------------------------
-
-@advisor_bp.route("/api/chat/clear", methods=["POST"])
-def clear_chat():
-    body = request.get_json(silent=True) or {}
-    session_id = body.get("session_id", "default")
-    _conversations.pop(session_id, None)
-    return jsonify({"status": "cleared"})
-
-
-# ---------------------------------------------------------------------------
-# Page route
-# ---------------------------------------------------------------------------
-
-@advisor_bp.route("/advisor")
-def advisor_page():
-    return render_template("advisor.html", active_page="advisor")

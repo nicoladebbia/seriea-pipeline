@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """LIVE MATCH MONITOR — Real-time score + odds tracking during matchday.
 
-Polls the Odds API every 15 minutes (2 API calls per poll):
-  1. /scores — live scores for all Serie A matches
-  2. /odds (h2h,totals,spreads combined in one call) — live odds from all bookmakers
+Full Odds API profile — two API calls per poll, per league with a match in play:
+  1. /scores (daysFrom=1) — live scores                                  2 credits
+  2. /odds (h2h,totals,spreads in one call, one region) — live odds      3 credits
+
+Lean Odds API profile — no Odds API call at all: scores come from ESPN's free
+scoreboard, there are no in-play prices, and the in-play paper engine says so
+(`inplay_note`) instead of pricing. Goal pings ride the ESPN fast tick in both.
 
 Builds a minute-by-minute timeline of how odds shift during live play,
 detects early bet settlement, and archives everything for analysis.
-
-Cost: ~3 credits per poll × ~8 polls per matchday = ~24 credits/matchday.
 
 Usage:
     python scripts/live_monitor.py --once          # Single poll
@@ -33,9 +35,10 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-from config.leagues import infer_league
-from config.settings import DATA_DIR, atomic_write_json
+from config.leagues import ACTIVE_LEAGUES, infer_league
+from config.settings import DATA_DIR, atomic_write_json, env_value
 from config.team_names import normalize_team
+from scripts.utils import service_code
 
 try:
     import requests
@@ -55,12 +58,6 @@ API_BASE = "https://api.the-odds-api.com/v4"
 SPORT_KEY = "soccer_italy_serie_a"  # legacy default; prefer SPORT_KEYS_BY_LEAGUE
 POLL_INTERVAL_SECONDS = 15 * 60  # 15 minutes
 
-# Multi-league sport keys (all leagues we actively monitor for live events)
-SPORT_KEYS_BY_LEAGUE = {
-    "serie_a": "soccer_italy_serie_a",
-    "premier_league": "soccer_epl",
-}
-
 LIVE_DIR = DATA_DIR / "live"
 
 # Sharp bookmakers we want to track individually
@@ -69,55 +66,82 @@ SHARP_BOOKS = {"pinnacle", "betfair_ex_eu", "matchbook", "betcris"}
 # ─── API Layer ────────────────────────────────────────────────────────────────
 
 from config.api_keys import get_odds_api_key
+from scripts.data.odds_fetcher import (
+    LIVE_SCORES_COST,
+    MARKETS,
+    ODDS_API_LEAGUE_KEYS,
+    REGIONS,
+    _track_response,
+    is_lean,
+)
+
+def sport_keys_for(leagues: List[str]) -> Dict[str, str]:
+    """league -> Odds API sport key for the leagues given, in their order."""
+    return {league: ODDS_API_LEAGUE_KEYS[league] for league in leagues if league in ODDS_API_LEAGUE_KEYS}
 
 
-def _track_credits(response, endpoint: str = "live_monitor"):
-    """Track API credits from response headers (delta-based, see odds_fetcher.track_api_call)."""
-    try:
-        from scripts.data.odds_fetcher import REGIONS, track_api_call
-        remaining_hdr = response.headers.get("x-requests-remaining")
-        remaining = int(remaining_hdr) if remaining_hdr is not None else None
-        # Estimate: regions × 1 market (live_monitor fetches one market at a time)
-        est = len(REGIONS.split(","))
-        track_api_call(credits_remaining=remaining, estimated_cost=est, endpoint=endpoint)
-    except Exception as e:
-        log.debug(f"Failed to track API credits: {e}")
+# The leagues the live monitor follows: the ACTIVE ones, nothing else. This was a
+# literal pair until 2026-12, so a league taken out of ACTIVE_LEAGUES kept being
+# polled (and billed) here.
+SPORT_KEYS_BY_LEAGUE = sport_keys_for(ACTIVE_LEAGUES)
+
+LEAN_LIVE_NOTE = "no live prices on the lean Odds API profile"
+_LIVE_ODDS_MARKETS = ",".join(MARKETS)
+# What a live poll bills per league with a match in play (markets x regions).
+LIVE_ODDS_COST = len(MARKETS) * len(REGIONS.split(","))
 
 
 def fetch_live_scores(api_key: str, sport_key: str = SPORT_KEY) -> List[Dict]:
     """Call /scores endpoint. Returns list of events with scores.
 
-    Cost: 2 credits (with daysFrom). Per league.
+    Cost: LIVE_SCORES_COST credits (2: the call carries daysFrom). Per league.
     """
     url = f"{API_BASE}/sports/{sport_key}/scores/"
     params = {"apiKey": api_key, "daysFrom": 1}
 
     resp = requests.get(url, params=params, timeout=30)
     resp.raise_for_status()
-    _track_credits(resp, endpoint=f"live_monitor:{sport_key}:scores")
+    _track_response(resp, LIVE_SCORES_COST, f"live_monitor:{sport_key}:scores")
 
     return resp.json()
 
 
 def fetch_live_odds(api_key: str, sport_key: str = SPORT_KEY) -> List[Dict]:
-    """Call /odds endpoint for h2h,totals,spreads markets, eu region.
+    """Call /odds endpoint for h2h,totals,spreads markets, one region.
 
-    Combines all three markets in a single API call for efficiency.
-    Cost: 1 credit. Per league.
+    One request for the three markets; the API bills markets x regions, so
+    LIVE_ODDS_COST credits (3), not 1. Per league.
     """
     url = f"{API_BASE}/sports/{sport_key}/odds/"
     params = {
         "apiKey": api_key,
-        "regions": "eu",
-        "markets": "h2h,totals,spreads",
+        "regions": REGIONS,
+        "markets": _LIVE_ODDS_MARKETS,
         "oddsFormat": "decimal",
     }
 
     resp = requests.get(url, params=params, timeout=30)
     resp.raise_for_status()
-    _track_credits(resp, endpoint=f"live_monitor:{sport_key}:odds")
+    _track_response(resp, LIVE_ODDS_COST, f"live_monitor:{sport_key}:odds")
 
     return resp.json()
+
+
+def espn_scores_all_leagues(now: datetime) -> Tuple[List[Dict], bool]:
+    """Today's scores for the active leagues from ESPN's free scoreboard, in the
+    /scores shape poll_once reads. Returns (events, answered): `answered` is
+    False when ESPN gave no scoreboard at all, so the caller can fall back."""
+    from scripts.data import live_espn
+
+    out: List[Dict] = []
+    answered = False
+    for league in SPORT_KEYS_BY_LEAGUE:
+        events = live_espn.scores_events(league, now.strftime("%Y%m%d"))
+        if events is None:
+            continue
+        answered = True
+        out.extend(events)
+    return out, answered
 
 
 def _leagues_with_active_matches(window_min: int = 180) -> set[str]:
@@ -162,7 +186,7 @@ def fetch_live_scores_all_leagues(api_key: str, leagues: set[str] | None = None)
     leagues that actually have a match in the live window — saves credits when
     one league has no matches today.
 
-    Cost: 2 credits per league called.
+    Cost: LIVE_SCORES_COST credits per league called.
     """
     target = leagues if leagues is not None else _leagues_with_active_matches()
     if not target:
@@ -185,7 +209,7 @@ def fetch_live_scores_all_leagues(api_key: str, leagues: set[str] | None = None)
 
 
 def fetch_live_odds_all_leagues(api_key: str, leagues: set[str] | None = None) -> List[Dict]:
-    """Pull /odds for active leagues only. Cost: 1 credit per league called."""
+    """Pull /odds for active leagues only. Cost: LIVE_ODDS_COST credits per league called."""
     target = leagues if leagues is not None else _leagues_with_active_matches()
     if not target:
         return []
@@ -445,13 +469,65 @@ def save_matchday(data: Dict):
 
 
 def _load_active_bets() -> List[Dict]:
-    """Load pending bets from the bet journal (single source of truth)."""
+    """The journal's open bets. A superseded row is not one (withdrawn before
+    kickoff, no stake, never settled): the cards and /live "Your Bets" read
+    the same rows the ledger will settle."""
     try:
         from scripts.betting.bet_journal import get_pending_bets
-        return get_pending_bets()
+        return get_pending_bets(include_superseded=False)
     except Exception as e:
         log.warning("Failed to load pending bets from journal: %s", e)
         return []
+
+
+def _journal_bets_of_record() -> List[Dict]:
+    """Every journal bet a tracked row may stand on: open, or settled (a row
+    stays on /live after the settlement job has graded the bet it follows).
+
+    Raises JournalUnreadable for a journal that cannot be parsed. The plain
+    readers answer "no bets" for one, and the cut below took that as "no row
+    has a bet behind it": the first version dropped every row on /live, with
+    the minute and the score each bet was decided at, at the first poll after
+    a damaged write (its test stubbed a reader that raised; the real one
+    never did)."""
+    from scripts.betting.bet_journal import get_pending_bets, get_settled_bets
+
+    return get_pending_bets(include_superseded=False, strict=True) + get_settled_bets(strict=True)
+
+
+def _drop_rows_of_other_fixtures(matchday: Dict, norm_map: Dict, fuzzy_key, on_this_fixture) -> int:
+    """Keep in ``bet_tracking`` only the rows a journal bet ON THIS FIXTURE
+    stands behind (open, or settled since kickoff).
+
+    The list was append-only: a row written for last season's bet on the same
+    two clubs (the weekend of 5-6 December 2026: three matches) stayed on
+    /live, in the chat's live answer and on Telegram /live for the rest of the
+    day, whatever the loop learnt afterwards, and so did the row of a bet the
+    engine withdrew before kickoff. A journal that cannot be read drops
+    nothing: the rows on file are the last thing known.
+    """
+    rows = matchday.get("bet_tracking") or []
+    if not rows:
+        return 0
+    try:
+        journal_rows = _journal_bets_of_record()
+    except (OSError, ValueError) as exc:  # JournalUnreadable is a ValueError: not "no bets"
+        log.warning("Bet tracking left as it is: %s", exc)
+        return 0
+    backed = set()
+    for bet in journal_rows:
+        mk = norm_map.get(fuzzy_key(bet.get("match", "")))
+        if mk and on_this_fixture(bet, mk, _fixture_day(matchday["matches"][mk])):
+            backed.add((mk, bet.get("market", ""), bet.get("selection", "")))
+    kept = [
+        row for row in rows
+        if (norm_map.get(fuzzy_key(row.get("match", ""))), row.get("market", ""), row.get("selection", "")) in backed
+    ]
+    dropped = len(rows) - len(kept)
+    if dropped:
+        log.info("Bet tracking: %d row(s) dropped, no bet of this fixture behind them", dropped)
+        matchday["bet_tracking"] = kept
+    return dropped
 
 
 def _pre_match_key(home: str, away: str) -> str:
@@ -590,16 +666,9 @@ from scraper.footballdata_lineups import _normalize_fd_team  # noqa: E402
 
 
 def _get_footballdata_key() -> str:
-    """Read FOOTBALLDATA_KEY from env or .env file."""
-    key = os.environ.get("FOOTBALLDATA_KEY", "")
-    if not key:
-        env_path = Path(__file__).parent.parent.parent / ".env"
-        if env_path.exists():
-            for line in env_path.read_text().splitlines():
-                line = line.strip()
-                if line.startswith("FOOTBALLDATA_KEY="):
-                    key = line.split("=", 1)[1].strip()
-    return key
+    """FOOTBALLDATA_KEY from the environment, else from the .env file as it stands now
+    (`config.settings.env_value`: the one rule, never the file in a test)."""
+    return env_value("FOOTBALLDATA_KEY")
 
 
 def _fetch_footballdata_scores() -> Dict[str, Dict]:
@@ -707,16 +776,24 @@ def _make_event_key(event: Dict) -> str:
     return f"{etype}:{minute}:{player}"
 
 
+def _fixture_day(match_data: Dict | None) -> str | None:
+    """A tracked match's kickoff as its entry holds it, for telling this
+    meeting of two clubs from last season's (``live_bet_context.on_this_fixture``).
+    None when the entry does not say (a score from the backup feed): the bet
+    context then takes the match for one of today's."""
+    return (match_data or {}).get("commence_time") or None
+
+
 def _get_bet_context(match_key: str, home_score: int = 0, away_score: int = 0,
                      minute: int = None,
-                     player_stats: dict = None) -> Dict | None:
+                     player_stats: dict = None, match_day: str | None = None) -> Dict | None:
     """Get bet context for a match, or None if unavailable."""
     try:
         from scripts.betting.live_bet_context import get_match_bet_context
         return get_match_bet_context(match_key, home_score, away_score, minute,
-                                     player_stats=player_stats)
+                                     player_stats=player_stats, match_day=match_day)
     except Exception as e:
-        log.debug("Failed to get bet context for %s: %s", match_key, e)
+        log.warning("Failed to get bet context for %s: %s", match_key, e)
         return None
 
 
@@ -782,7 +859,7 @@ def live_pings_allowed(mode: str, match_key: str, match_data: Dict | None,
 
 def _send_live_event_notifications(match_key: str, match_data: Dict,
                                     old_events: List, new_events: List):
-    """Compare old vs new Sofascore events and send coaching-style notifications."""
+    """Compare old vs new feed events and send coaching-style notifications."""
     try:
         from scripts.pipeline.notify import (PRIORITY_URGENT, notify,
                                              notify_goal)
@@ -833,7 +910,8 @@ def _send_live_event_notifications(match_key: str, match_data: Dict,
     elif new_other_events:
         latest_minute = max(e.get("minute", 0) for e in new_other_events)
     bet_ctx = _get_bet_context(match_key, h_score, a_score, latest_minute,
-                               player_stats=match_data.get("live_player_stats"))
+                               player_stats=match_data.get("live_player_stats"),
+                               match_day=_fixture_day(match_data))
 
     # Goal/red-card pings: "all" (every tracked match — Nicola's 2026-09-05
     # ask, now that the events arrive via ESPN within seconds) or "bets"
@@ -928,46 +1006,18 @@ def _send_live_event_notifications(match_key: str, match_data: Dict,
 # ─── Core Poll Logic ──────────────────────────────────────────────────────────
 
 LIVE_STATUSES = ("first_half", "half_time", "second_half")
-# How long an ESPN fast-loop write counts as "fresh": while it is, the slow
-# Sofascore cycle leaves events/stats alone (no source flicker every minute)
-# and only contributes what ESPN cannot — per-player stats.
-FAST_FRESH_S = 60
-
-
-def _stamp_age_s(stamp: str | None) -> float:
-    if not stamp:
-        return float("inf")
-    try:
-        return (datetime.now(UTC) - datetime.fromisoformat(stamp)).total_seconds()
-    except (TypeError, ValueError):
-        return float("inf")
-
-
-def _fast_is_fresh(entry: Dict, now: datetime | None = None) -> bool:
-    stamp = entry.get("live_fast_at")
-    if not stamp:
-        return False
-    try:
-        age = ((now or datetime.now(UTC)) - datetime.fromisoformat(stamp)).total_seconds()
-    except (TypeError, ValueError):
-        return False
-    return 0 <= age < FAST_FRESH_S
 
 
 def _apply_live_data(mk: str, entry: Dict, live_data: Dict, fast: bool = False) -> None:
-    """Merge one source's payload into a matchday entry and fire event pings.
+    """Merge one feed payload into a matchday entry and fire event pings.
 
-    A field is overwritten only when its source ANSWERED this cycle (legacy
-    payloads without flags count as answered): a 403 on one endpoint must not
-    blank last good data. On the slow cycle, a Sofascore payload does not
-    overwrite events/stats that the fast ESPN loop refreshed within
-    FAST_FRESH_S — it only adds player stats.
+    A field is overwritten only when the feed ANSWERED for it this cycle (a
+    payload without flags counts as answered): a refused request must not
+    blank last good data. Both the fast tick and the slow cycle read ESPN
+    (``live_espn``); the Sofascore leg and its precedence rules are gone.
     """
     flags = dict(live_data.get("fetched") or {"events": True, "statistics": True, "player_stats": True})
-    source = live_data.get("source", "sofascore")
-    if not fast and source != "espn" and _fast_is_fresh(entry):
-        flags["events"] = False
-        flags["statistics"] = False
+    source = live_data.get("source", "espn")
     old_events = entry.get("live_events", [])
     new_events = live_data.get("events", []) if flags.get("events") else old_events
     if flags.get("events"):
@@ -975,16 +1025,8 @@ def _apply_live_data(mk: str, entry: Dict, live_data: Dict, fast: bool = False) 
     if flags.get("statistics"):
         entry["live_stats"] = live_data.get("statistics", {})
     if flags.get("player_stats"):
-        # Sofascore's per-player stats are richer (minutes, passes, tackles,
-        # rating); while a Sofascore read is recent the fast ESPN roster does
-        # not replace it. When Sofascore is blocked, ESPN's roster is the data.
-        sofa_fresh = (entry.get("live_player_source") == "sofascore"
-                      and _stamp_age_s(entry.get("sofascore_fetched_at")) < 180)
-        if not (fast and source == "espn" and sofa_fresh):
-            entry["live_player_stats"] = live_data.get("player_stats", {})
-            entry["live_player_source"] = source
-    if live_data.get("sofascore_id"):
-        entry["sofascore_id"] = live_data["sofascore_id"]
+        entry["live_player_stats"] = live_data.get("player_stats", {})
+        entry["live_player_source"] = source
     if fast:
         entry["live_fast_at"] = live_data.get("fetched_at", "")
         if live_data.get("score") is not None:
@@ -1003,7 +1045,7 @@ def _apply_live_data(mk: str, entry: Dict, live_data: Dict, fast: bool = False) 
         elif live_data.get("clock") == "HT" and entry.get("status") in ("first_half", "second_half"):
             entry["status"] = "half_time"
     elif flags.get("events") or flags.get("statistics"):
-        entry["sofascore_fetched_at"] = live_data.get("fetched_at", "")
+        entry["live_fetched_at"] = live_data.get("fetched_at", "")
         entry["live_source"] = source
     entry.pop("live_fetch_error", None)
 
@@ -1016,8 +1058,8 @@ PLAYER_BACKFILL_TRIES = 3
 
 def backfill_completed_players(matchday: Dict) -> int:
     """One ESPN roster read for every completed match that has no per-player
-    stats (a match that finished before the fast tick could read it, or with
-    Sofascore blocked all evening). Writes player stats ONLY — never events,
+    stats (a match that finished before the fast tick could read it). Writes
+    player stats ONLY — never events,
     so no goal ping can re-fire for a finished match. Returns entries filled.
     """
     from scripts.data import live_espn
@@ -1094,8 +1136,7 @@ def _status_after_poll(prev_status: str, polled_status: str) -> str:
 def refresh_live_fast() -> Dict:
     """The fast live tick: ESPN events + stats + score for every match on the pitch.
 
-    Costs no Odds API credits and never touches Sofascore (a 5s loop there is
-    how the June ban was earned). Runs on the auto-poll thread between two
+    Costs no Odds API credits. Runs on the auto-poll thread between two
     Odds API polls, so it never races poll_once on the matchday file.
     """
     from scripts.data import live_espn
@@ -1126,14 +1167,115 @@ def refresh_live_fast() -> Dict:
     return {"has_live_matches": True, "refreshed": refreshed, "live": len(live)}
 
 
-def poll_once() -> Dict:
-    """Execute one poll cycle: fetch scores + odds + Sofascore events/stats.
+def _track_bets(matchday: Dict, now: datetime) -> List[tuple]:
+    """Bring ``bet_tracking`` up to this poll: every journal bet on a tracked
+    match has a row updated EVERY poll (status, score, live commentary), not
+    only when decided (2026-08-31). Feeds /live "Your Bets". Returns the bets
+    this poll decided, as (match, selection, status)."""
+    active_bets = _load_active_bets()
+    bet_updates = []
+    norm_map = None
+    try:
+        from scripts.betting.live_bet_context import (
+            _check_winning,
+            _fuzzy_match_key,
+            _generate_commentary,
+            on_this_fixture,
+        )
+        norm_map = {_fuzzy_match_key(k): k for k in matchday["matches"]}
+    except ImportError as e:
+        log.warning("live_bet_context unavailable (%s) — bet tracking skipped", e)
 
-    Makes 2 Odds API calls + 2 Sofascore calls per live match.
+    if norm_map is not None:
+        _drop_rows_of_other_fixtures(matchday, norm_map, _fuzzy_match_key, on_this_fixture)
+
+    for bet in (active_bets if norm_map is not None else []):
+        match_name = bet.get("match", "")
+        mk_resolved = norm_map.get(_fuzzy_match_key(match_name))
+        if not mk_resolved:
+            continue
+        match_entry = matchday["matches"][mk_resolved]
+        if not on_this_fixture(bet, mk_resolved, _fixture_day(match_entry)):
+            continue  # a row of another season's meeting of the same two clubs
+
+        last_snap = match_entry["snapshots"][-1] if match_entry["snapshots"] else None
+        if not last_snap:
+            continue
+
+        hs, aws = last_snap["score"]
+        minute = last_snap.get("min")
+        completed = match_entry["status"] == "completed"
+
+        new_status = check_bet_settlement(bet, hs, aws, minute, completed) or "open"
+        market = bet.get("market", "")
+        selection = bet.get("selection", "")
+        commentary = _generate_commentary(
+            market, selection, hs, aws, minute,
+            player_stats=match_entry.get("live_player_stats"))
+        is_winning = _check_winning(market, selection, hs, aws)
+
+        placed_odds = bet.get("odds", 0)
+        placed_stake = bet.get("stake", 0)
+        if new_status == "half_won":
+            profit = round(placed_stake / 2 * (placed_odds - 1), 2)
+        elif new_status == "half_lost":
+            profit = round(-placed_stake / 2, 2)
+        elif "won" in new_status:
+            profit = round(placed_stake * (placed_odds - 1), 2)
+        elif "lost" in new_status:
+            profit = -placed_stake
+        else:  # open / push
+            profit = 0.0
+
+        existing = None
+        for bt in matchday["bet_tracking"]:
+            if (bt.get("match") in (mk_resolved, match_name) and
+                    bt.get("market") == market and
+                    bt.get("selection") == selection):
+                existing = bt
+                break
+        if existing is None:
+            existing = {
+                "match": mk_resolved,
+                "market": market,
+                "selection": selection,
+                "placed_odds": placed_odds,
+                "placed_stake": placed_stake,
+                "status": "open",
+            }
+            matchday["bet_tracking"].append(existing)
+
+        prev_status = existing.get("status", "open")
+        existing.update({
+            "match": mk_resolved,
+            "status": new_status,
+            "score": [hs, aws],
+            "minute": minute,
+            "commentary": commentary,
+            "is_winning": is_winning,
+            "potential_profit": profit,
+            "updated_at": now.isoformat(),
+        })
+        if new_status != "open" and prev_status != new_status:
+            existing.setdefault("decided_at_minute", minute)
+            existing.setdefault("decided_at_ts", now.isoformat())
+            existing["score_when_decided"] = [hs, aws]
+            bet_updates.append((mk_resolved, selection, new_status))
+    return bet_updates
+
+
+def poll_once() -> Dict:
+    """Execute one poll cycle: fetch scores + odds + ESPN events/stats.
+
+    Full profile: 2 Odds API calls per league with a match in play
+    (LIVE_SCORES_COST + LIVE_ODDS_COST credits) + one ESPN summary per live match.
+    Lean profile: no Odds API call and no key needed — scores from ESPN, no
+    in-play prices; the summary carries `live_prices: False` and the reason.
     Returns summary dict.
     """
+    lean = is_lean()
     api_key = get_odds_api_key()
-    if not api_key:
+    if not api_key and not lean:
         log.error("ODDS_API_KEY not set")
         return {"error": "no_api_key"}
 
@@ -1141,15 +1283,20 @@ def poll_once() -> Dict:
     today = now.strftime("%Y-%m-%d")
     matchday = load_matchday(today)
 
-    # ── API Call 1: Scores (Odds API — primary) for ALL active leagues ──
-    log.info("Fetching live scores (all leagues)...")
+    # ── Scores: the Odds API on the full profile, ESPN's free scoreboard on lean ──
     scores_data = []
     odds_api_scores_failed = False
-    try:
-        scores_data = fetch_live_scores_all_leagues(api_key)
-    except Exception as e:
-        log.warning("Odds API scores fetch failed: %s", e)
-        odds_api_scores_failed = True
+    if lean:
+        log.info("Fetching live scores from ESPN (lean profile: no Odds API call)...")
+        scores_data, answered = espn_scores_all_leagues(now)
+        odds_api_scores_failed = not answered  # lets the Football-Data backup step in
+    else:
+        log.info("Fetching live scores (all leagues)...")
+        try:
+            scores_data = fetch_live_scores_all_leagues(api_key)
+        except Exception as e:
+            log.warning("Odds API scores fetch failed: %s", e)
+            odds_api_scores_failed = True
 
     # ── Backup: Football-Data.org scores ──
     fd_scores = {}
@@ -1179,13 +1326,21 @@ def poll_once() -> Dict:
             })
 
     # ── API Call 2: Odds (h2h + totals + spreads combined) for active leagues only ──
-    active = _leagues_with_active_matches()
-    log.info("Fetching live odds (h2h,totals,spreads — eu); active leagues: %s",
-             sorted(active) or "none")
-    odds_data = fetch_live_odds_all_leagues(api_key, leagues=active)
+    if lean:
+        # In-play prices are not bought on the lean plan: no request, and every
+        # live entry below says why the in-play engine has nothing to price.
+        active: set[str] = set()
+        odds_data: List[Dict] = []
+        matchday["live_prices_note"] = LEAN_LIVE_NOTE
+    else:
+        active = _leagues_with_active_matches()
+        log.info("Fetching live odds (%s — %s); active leagues: %s",
+                 _LIVE_ODDS_MARKETS, REGIONS, sorted(active) or "none")
+        odds_data = fetch_live_odds_all_leagues(api_key, leagues=active)
+        matchday.pop("live_prices_note", None)
 
     matchday["polls"] += 1
-    # 2 calls per league with an active match (scores + odds = 2 calls)
+    # 2 calls per league with an active match (scores + odds = 2 calls); none on lean
     matchday["api_calls"] += 2 * len(active)
 
     # Build odds lookup: match_key → bookmaker odds (h2h + totals + spreads)
@@ -1344,7 +1499,7 @@ def poll_once() -> Dict:
     live_count = 0
     completed_count = 0
     summary_lines = []
-    live_match_keys = []  # track which matches are live for Sofascore fetch
+    live_match_keys = []  # the matches on the pitch, for the events/stats fetch
 
     for event in scores_data:
         home = event.get("home_team", "")
@@ -1372,6 +1527,11 @@ def poll_once() -> Dict:
         if score_source == "football_data":
             status = event.get("_fd_status", "first_half")
             minute = event.get("_fd_minute")
+        elif score_source == "espn":
+            # ESPN names the phase itself; an event that is over without a final
+            # (postponed, abandoned) has no status and is not a live match.
+            status = event.get("_espn_status") or "pre_match"
+            minute = event.get("_espn_minute")
         else:
             status = classify_match_status(commence, completed, raw_scores)
             minute = estimate_match_minute(commence)
@@ -1453,6 +1613,8 @@ def poll_once() -> Dict:
         status = _status_after_poll(prev_status, status)
         match_entry["status"] = status
         match_entry["snapshots"].append(snapshot)
+        if lean and status in LIVE_STATUSES:
+            match_entry["inplay_note"] = LEAN_LIVE_NOTE
         if status in LIVE_STATUSES and snapshot.get("avg_odds"):
             # In-play paper engine: fair price for this state, paper pick
             # after a score change. Never money, never sinks the poll.
@@ -1463,11 +1625,11 @@ def poll_once() -> Dict:
                 log.warning("in-play pricing failed for %s: %s", mk, exc)
 
         # ── Score-change goal alert (Odds-API-only fallback) ──
-        # When Sofascore is blocked we don't know who scored, but we DO know
-        # the score changed (Odds API /scores/ endpoint gives home_score and
-        # away_score). Send a basic "Pisa score!" notification with team name
-        # only — the rich Sofascore-based notification adds player+minute and
-        # supersedes this when Sofascore comes back.
+        # With no events from the feed we don't know who scored, but we DO know
+        # the score changed (the scores source gives home_score and away_score).
+        # Send a basic "Pisa score!" notification with the team name only; the
+        # event-based notification adds player and minute and owns the ping
+        # whenever the feed has events.
         if status in ("first_half", "second_half", "extra_time", "live"):
             prev_h = match_entry.get("_last_home_score")
             prev_a = match_entry.get("_last_away_score")
@@ -1478,9 +1640,10 @@ def poll_once() -> Dict:
                 if home_score > prev_h or away_score > prev_a:
                     scoring_team = home if home_score > prev_h else away
                     # Bet-games only (2026-08-31): fires ONLY when a journal
-                    # bet rides on this match, and ONLY while Sofascore events
+                    # bet rides on this match, and ONLY while the feed's events
                     # are absent (the rich path owns the ping otherwise).
-                    bet_ctx = _get_bet_context(mk, home_score, away_score, minute)
+                    bet_ctx = _get_bet_context(mk, home_score, away_score, minute,
+                                               match_day=_fixture_day(match_entry))
                     if (bet_ctx and bet_ctx.get("has_bets")
                             and not match_entry.get("live_events")):
                         try:
@@ -1511,7 +1674,7 @@ def poll_once() -> Dict:
                         except Exception as e:
                             log.debug("Score-change goal alert failed: %s", e)
                     else:
-                        log.info("Goal on %s (%d-%d) — no bets or Sofascore owns it, alert suppressed",
+                        log.info("Goal on %s (%d-%d) — no bets or the event feed owns it, alert suppressed",
                                  mk, home_score, away_score)
         # Update score baseline for next tick
         match_entry["_last_home_score"] = home_score
@@ -1578,22 +1741,21 @@ def poll_once() -> Dict:
             f"  [{status_icon} {min_str:>4}] {mk}: {home_score}-{away_score}  {odds_str}{totals_str}{spreads_str}{shift_str}"
         )
 
-    # ── Sofascore: Fetch rich live data (events, stats) for live matches ──
+    # ── Events, team stats and player stats of the matches on the pitch (ESPN) ──
     if live_match_keys:
         try:
-            from scripts.data.live_sofascore import LAST_ERRORS, fetch_live_data_for_matches
-            ss_data = fetch_live_data_for_matches(live_match_keys)
-            for mk, live_data in ss_data.items():
+            from scripts.data import live_espn
+            feed_data = live_espn.fetch_live_data_for_matches(live_match_keys)
+            for mk, live_data in feed_data.items():
                 if mk in matchday["matches"]:
                     _apply_live_data(mk, matchday["matches"][mk], live_data)
-            for mk, why in LAST_ERRORS.items():
+            for mk, why in live_espn.LAST_ERRORS.items():
                 if mk in matchday["matches"]:
                     matchday["matches"][mk]["live_fetch_error"] = why
-            if ss_data:
-                sources = sorted({d.get("source", "sofascore") for d in ss_data.values()})
-                log.info("Live data for %d/%d match(es) via %s", len(ss_data), len(live_match_keys), "+".join(sources))
+            if feed_data:
+                log.info("Live data for %d/%d match(es) via ESPN", len(feed_data), len(live_match_keys))
         except Exception as e:
-            log.warning("Sofascore live data fetch failed: %s", e)
+            log.warning("Live data fetch failed: %s", e)
 
     # ── Full-time notifications for completed matches ──
     for mk, mdata in matchday.get("matches", {}).items():
@@ -1601,7 +1763,7 @@ def poll_once() -> Dict:
             fs = mdata.get("final_score") or (mdata["snapshots"][-1]["score"] if mdata.get("snapshots") else None)
             if fs:
                 # Get full bet context with final score for P&L
-                bet_ctx = _get_bet_context(mk, fs[0], fs[1], 90)
+                bet_ctx = _get_bet_context(mk, fs[0], fs[1], 90, match_day=_fixture_day(mdata))
                 # Same gate as the goal path — the FT card had none at all, so a
                 # gated-league match still posted a result card. Latch the flag
                 # either way: a suppressed card must not be retried every cycle.
@@ -1629,106 +1791,28 @@ def poll_once() -> Dict:
         if reconciliation_discrepancies > 0:
             log.warning("Reconciliation: %d discrepancy(ies) found", reconciliation_discrepancies)
         else:
-            log.info("Reconciliation: all sources agree")
+            log.info("Reconciliation: every score fits its goal events")
     except Exception as e:
         log.warning("Reconciliation check failed (non-blocking): %s", e)
 
-    # ── Track bets — continuous (2026-08-31): every journal bet on a
-    #    tracked match gets an entry updated EVERY poll (status, score,
-    #    live commentary), not only when decided. Feeds /live "Your Bets".
-    active_bets = _load_active_bets()
-    bet_updates = []
-    norm_map = None
+    # ── Track bets, settle the in-play paper picks, save ──
+    # The save is in a ``finally``: the cards this poll sent are latched on the
+    # matchday in memory (_kickoff_notified, _ht_notified, _ft_notified) and
+    # reach the disk only here. A tracker that raised lost the save, so every
+    # later poll loaded the matchday of before the cards and sent them again,
+    # for as long as it went on raising (found by the review of 2026-12-07 on
+    # a journal that parsed into the wrong shape). The error still ends the
+    # poll: the loop logs it.
     try:
-        from scripts.betting.live_bet_context import (
-            _check_winning,
-            _fuzzy_match_key,
-            _generate_commentary,
-        )
-        norm_map = {_fuzzy_match_key(k): k for k in matchday["matches"]}
-    except ImportError as e:
-        log.warning("live_bet_context unavailable (%s) — bet tracking skipped", e)
+        bet_updates = _track_bets(matchday, now)
 
-    for bet in (active_bets if norm_map is not None else []):
-        match_name = bet.get("match", "")
-        mk_resolved = norm_map.get(_fuzzy_match_key(match_name))
-        if not mk_resolved:
-            continue
-        match_entry = matchday["matches"][mk_resolved]
-
-        last_snap = match_entry["snapshots"][-1] if match_entry["snapshots"] else None
-        if not last_snap:
-            continue
-
-        hs, aws = last_snap["score"]
-        minute = last_snap.get("min")
-        completed = match_entry["status"] == "completed"
-
-        new_status = check_bet_settlement(bet, hs, aws, minute, completed) or "open"
-        market = bet.get("market", "")
-        selection = bet.get("selection", "")
-        commentary = _generate_commentary(
-            market, selection, hs, aws, minute,
-            player_stats=match_entry.get("live_player_stats"))
-        is_winning = _check_winning(market, selection, hs, aws)
-
-        placed_odds = bet.get("odds", 0)
-        placed_stake = bet.get("stake", 0)
-        if new_status == "half_won":
-            profit = round(placed_stake / 2 * (placed_odds - 1), 2)
-        elif new_status == "half_lost":
-            profit = round(-placed_stake / 2, 2)
-        elif "won" in new_status:
-            profit = round(placed_stake * (placed_odds - 1), 2)
-        elif "lost" in new_status:
-            profit = -placed_stake
-        else:  # open / push
-            profit = 0.0
-
-        existing = None
-        for bt in matchday["bet_tracking"]:
-            if (bt.get("match") in (mk_resolved, match_name) and
-                    bt.get("market") == market and
-                    bt.get("selection") == selection):
-                existing = bt
-                break
-        if existing is None:
-            existing = {
-                "match": mk_resolved,
-                "market": market,
-                "selection": selection,
-                "placed_odds": placed_odds,
-                "placed_stake": placed_stake,
-                "status": "open",
-            }
-            matchday["bet_tracking"].append(existing)
-
-        prev_status = existing.get("status", "open")
-        existing.update({
-            "match": mk_resolved,
-            "status": new_status,
-            "score": [hs, aws],
-            "minute": minute,
-            "commentary": commentary,
-            "is_winning": is_winning,
-            "potential_profit": profit,
-            "updated_at": now.isoformat(),
-        })
-        if new_status != "open" and prev_status != new_status:
-            existing.setdefault("decided_at_minute", minute)
-            existing.setdefault("decided_at_ts", now.isoformat())
-            existing["score_when_decided"] = [hs, aws]
-            bet_updates.append((mk_resolved, selection, new_status))
-
-    # ── In-play paper picks: settle the ones whose match finished ──
-    try:
-        from scripts.betting import inplay
-        inplay.settle_for_matchday(matchday)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("in-play settlement failed: %s", exc)
-
-    # ── Save ──
-    save_matchday(matchday)
+        try:
+            from scripts.betting import inplay
+            inplay.settle_for_matchday(matchday)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("in-play settlement failed: %s", exc)
+    finally:
+        save_matchday(matchday)
 
     # ── Print Summary ──
     print(f"\n{'='*70}")
@@ -1777,7 +1861,7 @@ def poll_once() -> Dict:
                 for d in discs:
                     print(f"      - {d.get('message', d.get('type', '?'))}")
     elif live_count > 0 or completed_count > 0:
-        print(f"\n  RECONCILIATION: all sources agree")
+        print("\n  RECONCILIATION: every score fits its goal events")
 
     print(f"\n  Data saved to: {_matchday_path(today)}")
     print(f"{'='*70}\n")
@@ -1789,6 +1873,8 @@ def poll_once() -> Dict:
         "bet_updates": len(bet_updates),
         "has_live_matches": live_count > 0,
         "reconciliation_discrepancies": reconciliation_discrepancies,
+        "live_prices": not lean,
+        **({"live_prices_note": LEAN_LIVE_NOTE} if lean else {}),
     }
 
 
@@ -2079,7 +2165,8 @@ def live_window_open(now=None, kickoffs=None, stopped_at: float = 0.0) -> bool:
     off less than LIVE_ARM_AFTER_MIN ago AND the loop has not already stopped
     for lack of live matches after that fixture's LIVE_OVER_MIN mark (a stop at
     +100' says the match is over; re-arming would poll the tail of the window
-    for nothing, ~5 credits a minute). The ONE gate for arming the live loop."""
+    for nothing — LIVE_SCORES_COST + LIVE_ODDS_COST credits a poll on the full
+    profile). The ONE gate for arming the live loop."""
     try:
         if kickoffs is None:
             from scripts.pipeline.scheduler import get_kickoff_times
@@ -2119,6 +2206,29 @@ def _read_request() -> dict | None:
         return None
 
 
+REQUEST_FRESH_S = 120
+
+
+def _request_of_the_last_process(now: float) -> str:
+    """The timestamp of the request on file when the process starts, unless it
+    was made in the last REQUEST_FRESH_S (pressed while the loop was between
+    two processes: still to be taken).
+
+    A request is consumed once, by its timestamp, and the timestamp lived in
+    memory: every start of the process took the last "start" pressed on /live
+    as new (a month old, the match long over), armed and polled
+    EMPTY_POLLS_TO_STOP times. Rare while the loop ran for days; it ends itself
+    for new code now."""
+    at = str((_read_request() or {}).get("at") or "")
+    if not at:
+        return ""
+    try:
+        age = now - datetime.fromisoformat(at).timestamp()
+    except ValueError:
+        return at       # a request nobody can date is not a new one
+    return "" if 0 <= age < REQUEST_FRESH_S else at
+
+
 def read_live_loop_status(now: float | None = None) -> dict:
     """What the web app and the health check see. `alive` is a heartbeat
     inside LIVE_LOOP_STALE_SEC; a missing file is a loop that never ran."""
@@ -2131,7 +2241,8 @@ def read_live_loop_status(now: float | None = None) -> dict:
     age = (now - hb) if hb else None
     out = {"active": False, "interval": load_live_poll_interval(), "next_at": 0.0,
            "fast_interval": load_live_fast_interval(), "fast_at": 0.0, "fast_refreshed": 0,
-           "has_live": False, "stopped_at": 0.0, "heartbeat": hb, "pid": None}
+           "has_live": False, "stopped_at": 0.0, "heartbeat": hb, "pid": None,
+           "live_prices": not is_lean(), "live_prices_note": LEAN_LIVE_NOTE if is_lean() else ""}
     out.update({k: v for k, v in data.items() if k in out})
     out["heartbeat_age_s"] = int(age) if age is not None else None
     out["alive"] = bool(age is not None and age < LIVE_LOOP_STALE_SEC)
@@ -2181,8 +2292,9 @@ class LiveLoopState:
 
 def live_loop_step(st: LiveLoopState, now: float, *, poll=None, fast=None, window=None) -> LiveLoopState:
     """One tick of the loop, pure in `now`. Order: web request, self-arming on
-    the kickoff window, the Odds API poll when due, the free ESPN fast tick
-    when due. Collaborators default to the real ones."""
+    the kickoff window, the poll when due (Odds API scores + odds on the full
+    profile, ESPN scores and no prices on lean), the free ESPN fast tick when
+    due. Collaborators default to the real ones."""
     poll = poll or poll_once
     fast = fast or refresh_live_fast
     window = window or live_window_open
@@ -2254,23 +2366,63 @@ def write_live_loop_status(st: LiveLoopState, now: float) -> None:
         "fast_interval": st.fast_interval, "fast_at": st.fast_at if st.active else 0.0,
         "fast_refreshed": st.fast_refreshed, "has_live": st.has_live, "stopped_at": st.stopped_at,
         "polls": st.polls, "heartbeat": now, "pid": os.getpid(),
+        "live_prices": not is_lean(), "live_prices_note": LEAN_LIVE_NOTE if is_lean() else "",
     }, indent=None)
     st.last_heartbeat = now
 
 
-def run_live_loop(*, sleep=time.sleep, clock=time.time, max_ticks: int | None = None) -> LiveLoopState:
+def _last_stop_on_file() -> float:
+    """When the loop last stopped because its matches were over, from the
+    status file. The loop carried it in memory only: a process started again
+    in the tail of a kickoff window (launchd after a crash, or the loop ending
+    itself for new code) armed for a match it had already seen finish and
+    polled four more times for nothing."""
+    try:
+        stopped = float(json.loads(LIVE_LOOP_STATUS_FILE.read_text()).get("stopped_at") or 0.0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0
+    return stopped if 0.0 < stopped <= time.time() else 0.0
+
+
+def run_live_loop(*, sleep=time.sleep, clock=time.time, max_ticks: int | None = None,
+                  code_behind=None, restarts=None, ending=None, engine=None) -> LiveLoopState:
     """The process entry: tick every second, write the status file on every
-    state change and every LIVE_LOOP_HEARTBEAT_SEC."""
+    state change and every LIVE_LOOP_HEARTBEAT_SEC.
+
+    The process runs the code it was started with, for days. Once a minute it
+    asks which of its modules changed on disk since (``service_code.report``);
+    with any, and no match in hand, it returns: the process ends and launchd
+    (KeepAlive) starts it on the code on disk. While it is polling it goes on,
+    and ends at the first idle minute. It stays up when ``service_code.ending``
+    says so (files still being written or not committed, code that does not
+    import, a restart that cured nothing). Started by hand it only says so.
+
+    ``engine`` (``live_engine.LiveEngine``; the process entry passes one, a
+    test none) runs while the loop is armed: the score feeds, the exchanges'
+    books and the exact fair price, per match, in a thread of its own."""
+    code_behind = code_behind or (lambda: service_code.report("live-loop"))
+    restarts = restarts or service_code.restarts_by_itself
+    ending = ending or (lambda behind: service_code.ending("live-loop", behind))
     st = LiveLoopState()
+    st.stopped_at = _last_stop_on_file()
     log.info("Live loop process started (pid %d, poll %ss, fast %ss)", os.getpid(), st.interval, st.fast_interval)
     ticks = 0
     prev = None
+    next_code_check = 0.0
+    said = ""
     while max_ticks is None or ticks < max_ticks:
         now = clock()
+        if ticks == 0:
+            st.last_request_at = _request_of_the_last_process(now)
         try:
             live_loop_step(st, now)
         except Exception as e:  # noqa: BLE001 - the loop must outlive any one tick
             log.error("Live loop tick failed: %s", e)
+        if engine is not None:
+            try:
+                engine.control(st.active)
+            except Exception as e:  # noqa: BLE001 - nor any trouble of the in-play engine
+                log.error("Live engine control failed: %s", e)
         snap = st.snapshot()
         if snap != prev or now - st.last_heartbeat >= LIVE_LOOP_HEARTBEAT_SEC:
             try:
@@ -2278,16 +2430,47 @@ def run_live_loop(*, sleep=time.sleep, clock=time.time, max_ticks: int | None = 
             except Exception as e:  # noqa: BLE001
                 log.warning("live loop status not written: %s", e)
             prev = snap
+        if now >= next_code_check:
+            next_code_check = now + service_code.CHECK_EVERY_S
+            try:
+                behind = code_behind()
+            except Exception as e:  # noqa: BLE001 - a check of the code never stops the loop
+                log.warning("live loop could not check its code against the disk: %s", e)
+                behind = []
+            state = ""
+            if behind and not restarts():
+                state = "by_hand"
+            elif behind and st.active:
+                state = "busy"
+            elif behind:
+                try:
+                    state = ending(behind)
+                except Exception as e:  # noqa: BLE001 - nor does the question of ending
+                    log.warning("live loop could not decide whether to end for new code: %s", e)
+                    state = "busy"
+                if state == service_code.END:
+                    log.info("Live loop ending to be started again on the code on disk (changed since it "
+                             "started: %s)", service_code.named(behind))
+                    if engine is not None:
+                        engine.control(False)
+                    return st
+            level = service_code.said_how(state) if state else None
+            if state != said and level is not None:
+                # one line per state that lasts, not one a minute
+                log.log(level, "Live loop runs code older than the disk (%s): %s", service_code.named(behind), {
+                    "by_hand": "not started by launchd, restart it by hand",
+                    "busy": "it ends at the first minute with no match in hand",
+                }.get(state) or service_code.why_it_stays("live-loop", state))
+            said = state
         ticks += 1
         sleep(1)
     return st
 
 
-
 def main():
     parser = argparse.ArgumentParser(description="Live Match Monitor")
     parser.add_argument("--once", action="store_true",
-                       help="Single poll (2 API calls)")
+                       help="Single poll (2 Odds API calls per live league; none on the lean profile)")
     parser.add_argument("--watch", action="store_true",
                        help="Continuous polling every 15 min")
     parser.add_argument("--status", action="store_true",
@@ -2301,7 +2484,9 @@ def main():
 
     if args.loop:
         logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-        run_live_loop()
+        from scripts.data.live_engine import LiveEngine
+
+        run_live_loop(engine=LiveEngine())
     elif args.history:
         show_history(args.history)
     elif args.status:

@@ -79,6 +79,7 @@ SERIE_A_NAMES: dict[str, str] = {
     "Chievo": "Chievo",
     "ChievoVerona": "Chievo",
     "AC ChievoVerona": "Chievo",
+    "Chievo Verona": "Chievo",  # ESPN
     # Older Serie A teams (2005-2017)
     "Catania": "Catania",
     "Calcio Catania": "Catania",
@@ -455,68 +456,12 @@ TEAM_NAME_MAP.update(LIGUE_1_NAMES)
 for _canon in set(TEAM_NAME_MAP.values()):
     TEAM_NAME_MAP.setdefault(_canon, _canon)
 
-# ---------------------------------------------------------------------------
-# Current season canonical team lists (update each season)
-# ---------------------------------------------------------------------------
-# These are the 20 canonical team names for the active season.
-# All data sources (FBref, Sofascore, Transfermarkt, Understat, Odds API)
-# MUST normalize to these exact names via normalize_team().
-#
-# When promoted/relegated teams change between seasons, update this list
-# and verify all scrapers produce the correct canonical names.
-SERIE_A_2026_27: list[str] = [
-    "Atalanta",
-    "Bologna",
-    "Cagliari",
-    "Como",
-    "Fiorentina",
-    "Frosinone",    # promoted from Serie B (last in Serie A 2023-24)
-    "Genoa",
-    "Inter",
-    "Juventus",
-    "Lazio",
-    "Lecce",
-    "Milan",
-    "Monza",        # promoted from Serie B (last in Serie A 2024-25)
-    "Napoli",
-    "Parma",
-    "Roma",
-    "Sassuolo",
-    "Torino",
-    "Udinese",
-    "Venezia",      # promoted from Serie B (last in Serie A 2024-25)
-]
-# Relegated after 2025-26: Cremonese, Pisa, Verona. They keep their
-# normalize_team() aliases above — historical rows still need resolving.
-
-# The CURRENT-season Premier League 20. Derived from the Sofascore season
-# fixture file (380 matches, primary source), not hand-typed: this list sat
-# at 2025-26 while SERIE_A_2026_27 beside it had already rolled over, so the
-# only EPL consumer resolved names against four relegated clubs and knew
-# nothing of the four promoted ones. Roll BOTH lists every August.
-PREMIER_LEAGUE_2026_27: list[str] = [
-    "Arsenal",
-    "Aston Villa",
-    "Bournemouth",
-    "Brentford",
-    "Brighton",
-    "Chelsea",
-    "Coventry",
-    "Crystal Palace",
-    "Everton",
-    "Fulham",
-    "Hull",
-    "Ipswich",
-    "Leeds",
-    "Liverpool",
-    "Man City",
-    "Man United",
-    "Newcastle",
-    "Nottingham Forest",
-    "Sunderland",
-    "Tottenham",
-]
-
+# The clubs of a season are not listed here. They are read from the season's
+# calendar and the match table (scripts.utils.match_timing.clubs_of_season):
+# two lists typed per season stood in this place until 2026-12-06 ("roll BOTH
+# lists every August"), and the one reader they had left, the chat, knew no
+# promoted club until somebody typed it. A club relegated long ago keeps its
+# normalize_team() aliases above: historical rows still need resolving.
 
 # Pre-built case-insensitive lookup: lowered variant -> canonical name.
 # Covers sources that send lowercase names (Understat, Sofascore).

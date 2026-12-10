@@ -78,17 +78,15 @@ def test_settle_grades_each_component(monkeypatch, tmp_path):
 
 
 def _settled_ledger(n, good="market", bad="ml"):
-    """n settled rows where `good` nails the outcome and `bad` is noise."""
+    """n settled rows where `good` nails the outcome and every other leg is noise."""
     matches = {}
     for i in range(n):
         out = "HDA"[i % 3]
         probs_good = {"prob_H": 0.1, "prob_D": 0.1, "prob_A": 0.1}
         probs_good["prob_" + out] = 0.8
-        comps = {bad: {"prob_H": 0.34, "prob_D": 0.33, "prob_A": 0.33},
-                 good: probs_good,
-                 "xg": {"prob_H": 0.34, "prob_D": 0.33, "prob_A": 0.33},
-                 "player_xg": {"prob_H": 0.34, "prob_D": 0.33, "prob_A": 0.33},
-                 "factor": {"prob_H": 0.34, "prob_D": 0.33, "prob_A": 0.33}}
+        comps = {name: {"prob_H": 0.34, "prob_D": 0.33, "prob_A": 0.33}
+                 for name in {bad, "ml", "xg", "player_xg", "market"}}
+        comps[good] = probs_good
         matches[f"2026-01-{i:02d}_H{i}_A{i}"] = {
             "date": f"2026-01-{i % 28 + 1:02d}", "home": f"H{i}", "away": f"A{i}",
             "settled_at": "x", "outcome": out, "components": comps,
@@ -105,16 +103,55 @@ def test_refit_below_floor_is_report_only(monkeypatch, tmp_path):
     assert not cl.WEIGHTS_OVERRIDE.exists()
 
 
-def test_refit_shifts_weight_to_the_better_component_and_gates(monkeypatch, tmp_path):
+def test_refit_gives_a_share_to_the_leg_that_earned_it(monkeypatch, tmp_path):
+    """The model alone is what is in use; the xG leg nails every outcome here."""
     _patch(monkeypatch, tmp_path)
-    cl.LEDGER.write_text(json.dumps(_settled_ledger(150)))
+    cl.LEDGER.write_text(json.dumps(_settled_ledger(150, good="xg", bad="ml")))
     rep = cl.refit_weights()
     assert rep["status"] == "deployed"
+    assert rep["weights_current"] == cl.DEFAULT_WEIGHTS
     w = json.loads(cl.WEIGHTS_OVERRIDE.read_text())["weights"]
-    assert w["market"] > 0.205                 # weight moved TOWARD the good leg
-    assert w["ml"] < 0.605                     # and away from the noise leg
+    assert set(w) == set(cl.MIX)
+    assert w["xg"] > 0.2                       # weight moved TOWARD the good leg
+    assert w["ml"] < 0.8                       # and away from the noise leg
     assert abs(sum(w.values()) - 1.0) < 1e-6
     assert rep["holdout_ll_new"] < rep["holdout_ll_current"]
+    assert rep["holdout_z"] >= cl.REFIT_Z
+
+
+def test_the_price_being_the_best_forecast_gives_it_no_share(monkeypatch, tmp_path):
+    """It is graded beside the legs and is the bar they are held to, not an
+    ingredient: until 2026-12-05 a refit moved the served number toward it."""
+    _patch(monkeypatch, tmp_path)
+    cl.LEDGER.write_text(json.dumps(_settled_ledger(150, good="market", bad="ml")))
+    rep = cl.refit_weights()
+    assert rep["status"] == "gated-fail"
+    assert "market" not in rep["weights_fitted"] and "factor" not in rep["weights_fitted"]
+    assert rep["weights_fitted"] == cl.DEFAULT_WEIGHTS
+    assert not cl.WEIGHTS_OVERRIDE.exists()
+
+
+def test_a_row_frozen_with_the_old_legs_still_counts(monkeypatch, tmp_path):
+    """Rows frozen before 2026-12-05 hold a factor leg; the refit reads the mix legs."""
+    _patch(monkeypatch, tmp_path)
+    led = _settled_ledger(150, good="xg", bad="ml")
+    for row in led["matches"].values():
+        row["components"]["factor"] = {"prob_H": 0.34, "prob_D": 0.33, "prob_A": 0.33}
+    cl.LEDGER.write_text(json.dumps(led))
+    assert cl.refit_weights()["n"] == 150
+
+
+def test_a_snapshot_keeps_the_legs_that_are_graded_and_no_other(monkeypatch, tmp_path):
+    _patch(monkeypatch, tmp_path)
+    monkeypatch.setattr(cl, "_kickoff_by_pair", lambda: {("Genoa", "Como"): 2_000_000.0})
+    row = _pred_row()
+    row["component_predictions"]["xg"] = {"prob_H": 0.4, "prob_D": 0.3, "prob_A": 0.3}
+    row["component_predictions"]["factor"] = {"prob_H": 0.6, "prob_D": 0.2, "prob_A": 0.2}
+    row["component_predictions"]["xg_details"] = {"home_xg": 1.4, "away_xg": 1.1}
+    cl.PREDICTIONS.write_text(json.dumps({"predictions": [row]}))
+    assert cl.snapshot(now_ts=1_000_000.0)["stored"] == 1
+    kept = json.loads(cl.LEDGER.read_text())["matches"]["2026-09-10_Genoa_Como"]["components"]
+    assert set(kept) == {"ml", "xg", "market"}
 
 
 def test_rot_alarm_fires_once_and_clears(monkeypatch, tmp_path):
@@ -129,27 +166,6 @@ def test_rot_alarm_fires_once_and_clears(monkeypatch, tmp_path):
     first = cl.rot_alarm()
     assert first and "ml" in first
     assert cl.rot_alarm() is None              # change-gated: no repeat
-
-def test_engine_loader_validates_and_loads(monkeypatch, tmp_path):
-    import scripts.prediction.ensemble_prediction_engine as eng
-    monkeypatch.setattr(eng, "DATA_DIR", tmp_path)
-    (tmp_path / "models").mkdir()
-    path = tmp_path / "models" / "ensemble_weights.json"
-    load = eng.EnsemblePredictor._load_ledger_weights
-
-    assert load() is None                                    # no file
-    good = {"factor": 0.05, "xg": 0.15, "ml": 0.5, "player_xg": 0.05,
-            "market": 0.25}
-    path.write_text(json.dumps({"weights": good, "n_settled": 120}))
-    assert load() == good                                    # valid file loads
-    path.write_text(json.dumps({"weights": {**good, "deep": 0.0}}))
-    assert load() is None                                    # wrong keys
-    path.write_text(json.dumps({"weights": {**good, "ml": 0.97, "market": 0.0,
-                                            "xg": 0.0, "player_xg": 0.0,
-                                            "factor": 0.03}}))
-    assert load() is None                                    # weight > 0.95
-    path.write_text(json.dumps({"weights": {k: v * 2 for k, v in good.items()}}))
-    assert load() is None                                    # sum != 1
 
 def test_drift_alarm_fires_on_skewed_upcoming_row_and_clears(monkeypatch, tmp_path):
     _patch(monkeypatch, tmp_path)
@@ -304,13 +320,28 @@ def test_refit_ou_blend_below_floor_is_report_only(monkeypatch, tmp_path):
 def test_refit_ou_blend_deploys_toward_the_informative_leg(monkeypatch, tmp_path):
     _patch_ou(monkeypatch, tmp_path)
     _seed_ou_ledger(cl.LEDGER, 100)                     # ML informative throughout
-    rep = cl.refit_ou_blend()
+    rep = cl.refit_ou_blend(current={"2.5": 0.3})       # a deployed weight that leans on noise
     r = rep["lines"]["2.5"]
-    assert rep["status"] == "deployed" and r["fitted_raw"] > 0.65
-    assert 0.65 < r["fitted"] <= 0.65 + 0.5 * (1.0 - 0.65) + 1e-9   # shrunk halfway
+    assert rep["status"] == "deployed" and r["fitted_raw"] > 0.3
+    assert 0.3 < r["fitted"] <= 0.3 + 0.5 * (1.0 - 0.3) + 1e-9      # shrunk halfway
     assert r["holdout_ll_new"] < r["holdout_ll_current"]
+    assert r["holdout_z"] >= cl.REFIT_Z
     w = json.loads(cl.OU_WEIGHTS_OVERRIDE.read_text())["weights"]
     assert w["2.5"] == r["fitted"] and "1.5" not in w   # 1.5 had no rows → untouched
+
+
+def test_the_served_weight_is_the_trained_model_until_a_refit_earns_otherwise(monkeypatch, tmp_path):
+    """Default 1.0 in both modules; with the model leg informative the fit asks
+    for nothing else, so nothing is deployed."""
+    from scripts.models import over_under_model as oum
+
+    assert cl.OU_DEFAULT_ML_WEIGHT == oum.DEFAULT_ML_BLEND_WEIGHT == 1.0
+    _patch_ou(monkeypatch, tmp_path)
+    _seed_ou_ledger(cl.LEDGER, 100)
+    rep = cl.refit_ou_blend()
+    r = rep["lines"]["2.5"]
+    assert r["current"] == 1.0 and r["fitted"] == 1.0
+    assert rep["status"] == "gated-fail" and not cl.OU_WEIGHTS_OVERRIDE.exists()
 
 
 def test_refit_ou_blend_refuses_when_the_holdout_disagrees(monkeypatch, tmp_path):
@@ -318,12 +349,46 @@ def test_refit_ou_blend_refuses_when_the_holdout_disagrees(monkeypatch, tmp_path
     # ML informative on the older 80 rows, anti-informative on the newest 20
     # (the holdout): the train fit WANTS to move toward ML, the gate must refuse.
     _seed_ou_ledger(cl.LEDGER, 100, ml_good_until=80)
-    rep = cl.refit_ou_blend()
+    rep = cl.refit_ou_blend(current={"2.5": 0.3})
     r = rep["lines"]["2.5"]
     assert r["fitted"] != r["current"]                  # true positive: it would have moved
     assert rep["status"] == "gated-fail" and r["status"] == "gated-fail"
     assert r["holdout_ll_new"] >= r["holdout_ll_current"]
     assert not cl.OU_WEIGHTS_OVERRIDE.exists()
+
+
+def test_a_better_mean_on_the_holdout_is_not_enough_to_deploy(monkeypatch, tmp_path):
+    """Ledgers with no signal in either leg: whichever weight the older rows
+    prefer is a hair better or worse on the newest twenty by chance. Measured
+    on 400 of them: "lower mean log-loss" deployed a new weight on 48.5%, a
+    paired z of REFIT_Z on 0.8%."""
+    import random
+    from datetime import date, timedelta
+
+    _patch_ou(monkeypatch, tmp_path)
+    ledgers, better_mean, deployed = 150, 0, 0
+    for seed in range(ledgers):
+        rng = random.Random(seed)  # noqa: S311 - test fixture
+        matches = {}
+        for i in range(100):
+            d = (date(2026, 1, 1) + timedelta(days=i)).isoformat()
+            over = rng.random() < 0.5
+            matches[f"{d}_A{i}_B{i}"] = {
+                "date": d, "home": f"A{i}", "away": f"B{i}", "settled_at": "x",
+                "outcome": "H", "components": {}, "grades": {},
+                "ou": {"2.5": {"ml": round(0.5 + rng.uniform(-0.08, 0.08), 3),
+                               "poisson": round(0.5 + rng.uniform(-0.08, 0.08), 3),
+                               "served": 0.5, "w": 0.5}},
+                "total_goals": 3 if over else 2,
+            }
+        cl.LEDGER.write_text(json.dumps({"matches": matches, "alarm_state": {}}))
+        cl.OU_WEIGHTS_OVERRIDE.unlink(missing_ok=True)
+        r = cl.refit_ou_blend(current={"2.5": 0.5})["lines"]["2.5"]
+        better_mean += r["fitted"] != r["current"] and r["holdout_ll_new"] < r["holdout_ll_current"]
+        deployed += r["status"] == "deployed"
+        assert (r["status"] == "deployed") == (r["fitted"] != r["current"] and r["holdout_z"] >= cl.REFIT_Z)
+    assert better_mean > 0.35 * ledgers      # what the old rule would have deployed
+    assert deployed <= 0.03 * ledgers
 
 
 def test_run_reports_ou_blend_status(monkeypatch, tmp_path):

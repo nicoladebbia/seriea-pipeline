@@ -1,0 +1,34 @@
+[
+{
+"recv_ms": 1796679411730,
+"raw": "{\"gameId\":90111242,\"leagueAbbreviation\":\"sea\",\"homeTeam\":\"ACF Fiorentina\",\"awayTeam\":\"Cagliari Calcio\",\"status\":\"InProgress\",\"score\":\"2-1\",\"elapsed\":\"88\",\"period\":\"2H\",\"live\":true,\"ended\":false}"
+},
+{
+"recv_ms": 1796679455892,
+"raw": "{\"gameId\":90111242,\"leagueAbbreviation\":\"sea\",\"homeTeam\":\"ACF Fiorentina\",\"awayTeam\":\"Cagliari Calcio\",\"status\":\"InProgress\",\"score\":\"2-1\",\"elapsed\":\"89\",\"period\":\"2H\",\"live\":true,\"ended\":false}"
+},
+{
+"recv_ms": 1796679527138,
+"raw": "{\"gameId\":90111242,\"leagueAbbreviation\":\"sea\",\"homeTeam\":\"ACF Fiorentina\",\"awayTeam\":\"Cagliari Calcio\",\"status\":\"InProgress\",\"score\":\"2-1\",\"elapsed\":\"90\",\"period\":\"2H\",\"live\":true,\"ended\":false}"
+},
+{
+"recv_ms": 1796679775977,
+"raw": "{\"gameId\":90111242,\"leagueAbbreviation\":\"sea\",\"homeTeam\":\"ACF Fiorentina\",\"awayTeam\":\"Cagliari Calcio\",\"status\":\"InProgress\",\"score\":\"3-1\",\"elapsed\":\"90\",\"period\":\"2H\",\"live\":true,\"ended\":false}"
+},
+{
+"recv_ms": 1796679925983,
+"raw": "{\"gameId\":90111242,\"leagueAbbreviation\":\"sea\",\"homeTeam\":\"ACF Fiorentina\",\"awayTeam\":\"Cagliari Calcio\",\"status\":\"Final\",\"score\":\"3-1\",\"elapsed\":\"\",\"period\":\"FT\",\"live\":false,\"ended\":true,\"finishedTimestamp\":\"2026-12-07T21:45:25.880176284Z\"}"
+},
+{
+"recv_ms": 1796679659277,
+"raw": "{\"gameId\":90111242,\"leagueAbbreviation\":\"sea\",\"homeTeam\":\"ACF Fiorentina\",\"awayTeam\":\"Cagliari Calcio\",\"status\":\"InProgress\",\"score\":\"2-1\",\"elapsed\":\"90\",\"period\":\"2H\",\"live\":true,\"ended\":false}"
+},
+{
+"recv_ms": 1796679776006,
+"raw": "{\"gameId\":90111242,\"leagueAbbreviation\":\"sea\",\"homeTeam\":\"ACF Fiorentina\",\"awayTeam\":\"Cagliari Calcio\",\"status\":\"InProgress\",\"score\":\"3-1\",\"elapsed\":\"90\",\"period\":\"2H\",\"live\":true,\"ended\":false}"
+},
+{
+"recv_ms": 1796679926015,
+"raw": "{\"gameId\":90111242,\"leagueAbbreviation\":\"sea\",\"homeTeam\":\"ACF Fiorentina\",\"awayTeam\":\"Cagliari Calcio\",\"status\":\"Final\",\"score\":\"3-1\",\"elapsed\":\"\",\"period\":\"FT\",\"live\":false,\"ended\":true,\"finishedTimestamp\":\"2026-12-07T21:45:25.880176284Z\"}"
+}
+]

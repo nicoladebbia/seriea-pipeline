@@ -253,7 +253,6 @@ class PlayerXGDatabase:
 
         self.loaded = True
         log.info(f"Built {len(self.profiles)} player profiles for {len(self.team_profiles)} teams")
-        self.validate_against_squads()
         return True
 
     def get_team_top_contributors(self, team: str, n: int = 5, metric: str = "xg_xa_per_90") -> List[Tuple[str, float]]:
@@ -275,11 +274,6 @@ class PlayerXGDatabase:
 
         return sorted(scored, key=lambda x: x[1], reverse=True)[:n]
 
-    def get_team_total_xg_capacity(self, team: str) -> float:
-        """Get total team xG capacity (sum of all player xG/90)."""
-        team_players = self.team_profiles.get(team, {})
-        return sum(p.xg_per_90 for p in team_players.values() if p.total_minutes >= 180)
-
     def save(self, path: Path = None):
         """Save profiles to JSON."""
         if path is None:
@@ -290,8 +284,7 @@ class PlayerXGDatabase:
             for key, profile in self.profiles.items()
         }
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(path, data, indent=2)
+        atomic_write_json(path, data, indent=2)  # makes the parent directory itself
         log.info(f"Saved {len(data)} player profiles to {path}")
 
     def load(self, path: Path = None) -> bool:
@@ -319,26 +312,26 @@ class PlayerXGDatabase:
 
         self.loaded = True
         log.info(f"Loaded {len(self.profiles)} player profiles")
-        self.validate_against_squads()
         return True
 
 
     def build_from_sofascore(self, sofascore_path: Path = None) -> bool:
-        """Build/enrich profiles from SofaScore per-match player stats.
+        """Build the profiles from the match record's player rows.
 
-        SofaScore has much better xG coverage for recent seasons (2022+)
-        and provides position data (G/D/M/F), xG, xA, shots, rating.
-        This enriches the FBref-based profiles with more recent/complete data.
+        The table keeps its Sofascore-era path and this method its name, but
+        every row is ESPN's since the 2026-12 rebuild (``source="espn"``):
+        position group, minutes, goals, assists, shots, and xG / xA from our
+        own shot model. No rating and no key passes: the record holds none.
         """
         if sofascore_path is None:
             sofascore_path = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
 
         if not sofascore_path.exists():
-            log.warning("SofaScore data not found: %s", sofascore_path)
+            log.warning("Match record player table not found: %s", sofascore_path)
             return False
 
         df = pd.read_parquet(sofascore_path)
-        log.info("Enriching player profiles from %d SofaScore records", len(df))
+        log.info("Building player profiles from %d player rows of the match record", len(df))
 
         # Convert numeric columns
         for col in ["minutes", "goals", "assists", "xg", "xa", "total_shots",
@@ -386,219 +379,154 @@ class PlayerXGDatabase:
                 })
                 added += 1
 
-        log.info("Added %d SofaScore match records to player profiles "
+        log.info("Added %d player rows of the match record to player profiles "
                  "(%d total profiles, %d teams)",
                  added, len(self.profiles), len(self.team_profiles))
         self.loaded = True
         return True
 
-    def validate_against_squads(self, squads_path: Path = None) -> int:
-        """Remove profiles for players no longer at their listed team.
-
-        Cross-references current squad rosters to prune departed players.
-
-        Args:
-            squads_path: Path to current_squads.json. Uses default if None.
-
-        Returns:
-            Number of profiles removed.
-        """
-        if squads_path is None:
-            squads_path = DATA_DIR / "squads" / "current_squads.json"
-
-        if not squads_path.exists():
-            return 0
-
-        try:
-            with open(squads_path) as f:
-                squad_data = json.load(f)
-        except Exception:
-            return 0
-
-        teams = squad_data.get("teams", {})
-        if not teams:
-            return 0
-
-        # Build set of (normalized_name, team) for current players
-        current_players = set()
-        for team_name, team_data in teams.items():
-            for player in team_data.get("players", []):
-                norm = normalize_player_name(player.get("name", ""))
-                if norm:
-                    current_players.add((norm, team_name))
-
-        # Find profiles to remove
-        to_remove = []
-        for key, profile in self.profiles.items():
-            team = profile.team
-            # Only validate teams that appear in squad data
-            if team not in teams:
-                continue
-            norm = normalize_player_name(profile.player_name)
-            if (norm, team) not in current_players:
-                to_remove.append(key)
-
-        # Remove departed players
-        for key in to_remove:
-            profile = self.profiles.pop(key)
-            team_dict = self.team_profiles.get(profile.team, {})
-            team_dict.pop(profile.player_name, None)
-
-        if to_remove:
-            log.info(f"Removed {len(to_remove)} departed player profiles from xG database")
-
-        return len(to_remove)
-
 
 class LineupXGPredictor:
-    """Predicts team xG based on expected lineup.
+    """Predicts a team's expected goals from the players expected to start.
 
-    Improvements over v1:
-    - Learned team-level scaling factor (replaces hardcoded 0.65)
-    - Understat xG_chain integration (captures build-up play, not just finishing)
-    - Opponent defensive strength adjustment
+    Everything comes from the ESPN match record (shot-model xG): the players'
+    xG per 90, the team's recent xG for and against, the league average and
+    the home / away split. Until 2026-12-04 the team half read Understat
+    files that no longer exist, so every team fell back to a hand-set 0.65
+    scale over the eleven best xG+xA rates the club had EVER had (ten seasons
+    of forwards in one line-up): Inter were priced at the 3.5 cap.
+
+    Measured walk-forward on 3,949 team-matches, 2021-22 onwards, actual
+    starters with the rates they had before kickoff (Poisson log-loss on goals,
+    league home/away mean = 1.4797):
+
+    * starters' summed xG/90, scaled to eleven, equals the team's xG per match
+      (ratio 1.004) - no scale factor;
+    * half line-up, half team rate is the flat optimum (1.4156 at 0.4,
+      1.4161 at 0.6; line-up alone 1.4232, team alone 1.4205);
+    * the opponent's xG conceded, relative to the league, is worth the most
+      (1.4357 -> 1.4156); the home / away split a little (1.4190 -> 1.4156).
     """
 
-    # Understat team_id -> our team_name mapping
-    UNDERSTAT_TEAM_MAP = {
-        111: "Milan", 107: "Atalanta", 222: "Benevento", 97: "Bologna",
-        242: "Brescia", 116: "Cagliari", 109: "Chievo", 286: "Como",
-        272: "Cremonese", 115: "Crotone", 108: "Empoli", 110: "Fiorentina",
-        112: "Frosinone", 101: "Genoa", 106: "Inter", 98: "Juventus",
-        96: "Lazio", 243: "Lecce", 271: "Monza", 105: "Napoli",
-        230: "Parma", 95: "Roma", 221: "SPAL", 264: "Salernitana",
-        102: "Sampdoria", 104: "Sassuolo", 260: "Spezia", 113: "Torino",
-        99: "Udinese", 265: "Venezia", 94: "Verona",
-    }
+    TEAM_WINDOW = 19        # league matches behind a team's for / against rates
+    TEAM_MIN_MATCHES = 5    # fewer than this in the window: no team rate
+    XI_WINDOW = 5           # matches behind the default (most-used) eleven
+    XI_WEIGHT = 0.5         # line-up share of the blend (see the measurement above)
+    LEAGUE_AVG_SEED = 1.38  # used only when the match record cannot be read
 
     def __init__(self, player_db: PlayerXGDatabase):
         self.player_db = player_db
-        self.team_scaling_factors: Dict[str, float] = {}
-        self.team_xg_chain_per_90: Dict[str, float] = {}
+        self.team_xg_per_match: Dict[str, float] = {}
         self.team_xg_conceded_per_90: Dict[str, float] = {}
-        self.league_avg_xg_per_90 = 1.38  # Serie A average
+        self.league_avg_xg_per_90 = self.LEAGUE_AVG_SEED
+        self.home_mult = 1.0
+        self.away_mult = 1.0
+        self.recent_xi: Dict[str, List[str]] = {}
 
-        self._load_understat_data()
-        self._compute_team_scaling_factors()
+        self._load_team_rates()
+        self._load_recent_xi()
 
-    def _load_understat_data(self):
-        """Load understat xG_chain data and team defensive stats."""
+    def _load_team_rates(self, matches_path: Optional[Path] = None) -> None:
+        """Team xG for / against per match, league average and home / away
+        split, from the last two seasons of the match record."""
+        path = matches_path or parsed_path("matches")
         try:
-            us_path = DATA_DIR / "understat" / "all_player_stats.parquet"
-            if not us_path.exists():
+            if not path.exists():
+                log.warning("Lineup xG: no match record at %s, team rates unavailable", path)
                 return
-
-            df = pd.read_parquet(us_path)
-            # Use most recent season available
-            latest_season = df["season_code"].max()
-            season_df = df[df["season_code"] == latest_season].copy()
-
-            # Map team_id -> team_name (UNDERSTAT_TEAM_MAP is already id->name)
-            id_to_name = self.UNDERSTAT_TEAM_MAP
-
-            # --- Load actual team xG and xG conceded from schedules ---
-            # (xG_chain sums across players double-count because multiple
-            #  players participate in each possession chain, inflating by ~3x.
-            #  Use actual team xG from schedules instead.)
-            sched_path = DATA_DIR / "understat" / "all_schedules.parquet"
-            if sched_path.exists():
-                sched = pd.read_parquet(sched_path)
-                sched_season = sched[sched["season_code"] == latest_season]
-                for raw_name in sched_season["home_team"].unique():
-                    team_name = normalize_team(raw_name)
-                    home_matches = sched_season[sched_season["home_team"] == raw_name]
-                    away_matches = sched_season[sched_season["away_team"] == raw_name]
-                    n_matches = len(home_matches) + len(away_matches)
-                    if n_matches > 0:
-                        total_xg_for = home_matches["home_xg"].sum() + away_matches["away_xg"].sum()
-                        self.team_xg_chain_per_90[team_name] = total_xg_for / n_matches
-                        total_conceded = home_matches["away_xg"].sum() + away_matches["home_xg"].sum()
-                        self.team_xg_conceded_per_90[team_name] = total_conceded / n_matches
-
-            if self.team_xg_chain_per_90:
-                log.info(f"Loaded understat xG_chain for {len(self.team_xg_chain_per_90)} teams")
-
+            m = pd.read_parquet(
+                path, columns=["season", "match_date", "home_team", "away_team", "home_xg", "away_xg"])
         except Exception as e:
-            log.debug(f"Could not load understat data: {e}")
+            log.warning("Lineup xG: could not read the match record: %s", e)
+            return
+        m = m.dropna(subset=["home_xg", "away_xg"])
+        if m.empty:
+            return
+        # a promoted side's last top-flight spell can be years old: only the
+        # two newest seasons describe the team that plays this weekend
+        seasons = sorted(m["season"].dropna().unique())[-2:]
+        m = m[m["season"].isin(seasons)].copy()
+        m["match_date"] = pd.to_datetime(m["match_date"], errors="coerce")
+        home = pd.DataFrame({
+            "team": m["home_team"].map(normalize_team), "date": m["match_date"],
+            "xg_for": m["home_xg"].astype(float), "xg_against": m["away_xg"].astype(float), "home": True})
+        away = pd.DataFrame({
+            "team": m["away_team"].map(normalize_team), "date": m["match_date"],
+            "xg_for": m["away_xg"].astype(float), "xg_against": m["home_xg"].astype(float), "home": False})
+        long = pd.concat([home, away], ignore_index=True).sort_values("date")
 
-    def _compute_team_scaling_factors(self):
-        """Compute learned team-level xG scaling factors.
+        league_avg = float(long["xg_for"].mean())
+        if league_avg > 0:
+            self.league_avg_xg_per_90 = league_avg
+            self.home_mult = float(long.loc[long["home"], "xg_for"].mean()) / league_avg
+            self.away_mult = float(long.loc[~long["home"], "xg_for"].mean()) / league_avg
 
-        For each team: actual_team_xg_per_match / sum_of_player_xg_per_90
-        This replaces the hardcoded 0.65 with team-specific values.
-        """
+        for team, rows in long.groupby("team"):
+            last = rows.tail(self.TEAM_WINDOW)
+            if len(last) < self.TEAM_MIN_MATCHES:
+                continue
+            self.team_xg_per_match[str(team)] = float(last["xg_for"].mean())
+            self.team_xg_conceded_per_90[str(team)] = float(last["xg_against"].mean())
+
+        log.info("Lineup xG: team rates for %d teams (league %.2f xG per side, home x%.3f, away x%.3f)",
+                 len(self.team_xg_per_match), self.league_avg_xg_per_90, self.home_mult, self.away_mult)
+
+    def _load_recent_xi(self, player_stats_path: Optional[Path] = None) -> None:
+        """Each team's most-used eleven over its last XI_WINDOW matches: the
+        line-up priced when no sheet (confirmed or predicted) is passed in."""
+        path = player_stats_path or (DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet")
         try:
-            sched_path = DATA_DIR / "understat" / "all_schedules.parquet"
-            if not sched_path.exists():
+            if not path.exists():
                 return
-
-            sched = pd.read_parquet(sched_path)
-            latest_season = sched["season_code"].max()
-            season_sched = sched[sched["season_code"] == latest_season]
-
-            for raw_name in season_sched["home_team"].unique():
-                team_name = normalize_team(raw_name)
-                # Actual team xG per match
-                home_xg = season_sched[season_sched["home_team"] == raw_name]["home_xg"].sum()
-                away_xg = season_sched[season_sched["away_team"] == raw_name]["away_xg"].sum()
-                n_matches = len(season_sched[season_sched["home_team"] == raw_name]) + \
-                            len(season_sched[season_sched["away_team"] == raw_name])
-                if n_matches == 0:
-                    continue
-                actual_xg_per_match = (home_xg + away_xg) / n_matches
-
-                # Sum of player xG/90 from our database
-                player_sum = self.player_db.get_team_total_xg_capacity(team_name)
-                if player_sum > 0.5:  # Need meaningful player data
-                    factor = actual_xg_per_match / player_sum
-                    # Clamp to reasonable range (0.3 to 1.2)
-                    self.team_scaling_factors[team_name] = max(0.3, min(1.2, factor))
-
-            if self.team_scaling_factors:
-                avg = np.mean(list(self.team_scaling_factors.values()))
-                log.info(f"Computed scaling factors for {len(self.team_scaling_factors)} teams "
-                         f"(avg={avg:.3f}, range={min(self.team_scaling_factors.values()):.3f}-"
-                         f"{max(self.team_scaling_factors.values()):.3f})")
-
+            df = pd.read_parquet(path, columns=["date", "team", "player_name", "minutes", "is_starter"])
         except Exception as e:
-            log.debug(f"Could not compute scaling factors: {e}")
+            log.warning("Lineup xG: could not read player stats for the default eleven: %s", e)
+            return
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+        df = df.dropna(subset=["date", "team", "player_name"])
+        if df.empty:
+            return
+        df["minutes"] = pd.to_numeric(df["minutes"], errors="coerce").fillna(0.0)
+        df["is_starter"] = pd.to_numeric(df["is_starter"], errors="coerce").fillna(0.0)
+        df["team"] = df["team"].map(normalize_team)
+        # only clubs seen in the last year: a relegated side has no "recent" eleven
+        cutoff = df["date"].max() - pd.Timedelta(365, unit="D")
+        for team, rows in df[df["date"] >= cutoff].groupby("team"):
+            dates = sorted(rows["date"].unique())[-self.XI_WINDOW:]
+            recent = rows[rows["date"].isin(dates)]
+            usage = recent.groupby("player_name").agg(
+                starts=("is_starter", "sum"), minutes=("minutes", "sum"))
+            usage = usage.sort_values(["starts", "minutes"], ascending=False)
+            self.recent_xi[str(team)] = [str(p) for p in usage.index[:11]]
 
     def predict_team_xg(
         self,
         team: str,
-        lineup: List[str] = None,
-        missing_players: List[str] = None,
+        lineup: Optional[List[str]] = None,
+        missing_players: Optional[List[str]] = None,
         use_form: bool = True,
-        opponent: str = None,
+        opponent: Optional[str] = None,
+        is_home: Optional[bool] = None,
     ) -> Dict:
         """Predict team xG based on lineup.
 
         Args:
             team: Team name
-            lineup: List of player names in expected lineup (11 players)
+            lineup: List of player names in expected lineup (11 players);
+                None prices the team's most-used recent eleven
             missing_players: List of players known to be unavailable
             use_form: Use recent form instead of career averages
             opponent: Opponent team name (for defensive strength adjustment)
+            is_home: True / False applies the league's home / away split;
+                None leaves the venue out
 
         Returns:
             Dict with predicted_xg, predicted_xa, player_contributions, etc.
         """
-        team_players = self.player_db.team_profiles.get(team, {})
+        team_rate = self.team_xg_per_match.get(team)
 
-        if not team_players:
-            return {
-                "predicted_xg": 1.4,
-                "predicted_xa": 0.4,
-                "confidence": "low",
-                "method": "league_average",
-            }
-
-        # Get top contributors if no lineup provided
         if lineup is None:
-            top_players = self.player_db.get_team_top_contributors(team, n=11)
-            lineup = [p[0] for p in top_players]
-
-        # Remove missing players
+            lineup = list(self.recent_xi.get(team, []))
         if missing_players:
             lineup = [p for p in lineup if p not in missing_players]
 
@@ -626,23 +554,31 @@ class LineupXGPredictor:
                     "xa_90": round(xa, 3),
                 })
 
-        if len(player_contributions) >= 7:
-            # Use learned team-specific scaling factor (fallback to 0.65)
-            scale_factor = self.team_scaling_factors.get(team, 0.65)
-            predicted_xg = total_xg * scale_factor
-            predicted_xa = total_xa * scale_factor
+        n_known = len(player_contributions)
+        lineup_xg: Optional[float] = None
+        predicted_xa = 0.4
+        if n_known >= 7:
+            # a starter with no history at the club is priced as the average
+            # of the ones that have it: scale the known players to eleven
+            lineup_xg = total_xg * 11.0 / n_known
+            predicted_xa = total_xa * 11.0 / n_known
 
-            # Blend with xG_chain signal (60% player xG/90, 40% xG_chain)
-            xg_chain = self.team_xg_chain_per_90.get(team)
-            if xg_chain is not None:
-                predicted_xg = 0.6 * predicted_xg + 0.4 * xg_chain
-
-            confidence = "high" if len(player_contributions) >= 10 else "medium"
-        else:
-            team_avg = self._get_team_historical_avg(team)
-            predicted_xg = team_avg.get("xg", 1.4)
-            predicted_xa = team_avg.get("xa", 0.4)
+        if lineup_xg is not None and team_rate is not None:
+            predicted_xg = self.XI_WEIGHT * lineup_xg + (1.0 - self.XI_WEIGHT) * team_rate
+            confidence = "high" if n_known >= 10 else "medium"
+            method = "lineup_based"
+        elif lineup_xg is not None:
+            predicted_xg = lineup_xg
+            confidence = "medium"
+            method = "lineup_based"
+        elif team_rate is not None:
+            predicted_xg = team_rate
             confidence = "low"
+            method = "team_rate"
+        else:
+            predicted_xg = self.league_avg_xg_per_90
+            confidence = "low"
+            method = "league_average"
 
         # Opponent strength adjustment
         if opponent and self.team_xg_conceded_per_90:
@@ -653,8 +589,11 @@ class LineupXGPredictor:
                 opp_def_strength = max(0.7, min(1.4, opp_def_strength))
                 predicted_xg *= opp_def_strength
 
+        if is_home is not None:
+            predicted_xg *= self.home_mult if is_home else self.away_mult
+
         # Clip to reasonable ranges
-        predicted_xg = max(0.5, min(3.5, predicted_xg))
+        predicted_xg = max(0.3, min(3.5, predicted_xg))
         predicted_xa = max(0.1, min(1.5, predicted_xa))
 
         return {
@@ -662,9 +601,9 @@ class LineupXGPredictor:
             "predicted_xa": round(predicted_xa, 2),
             "total_raw_xg": round(total_xg, 2),
             "total_raw_xa": round(total_xa, 2),
-            "players_used": len(player_contributions),
+            "players_used": n_known,
             "confidence": confidence,
-            "method": "lineup_based",
+            "method": method,
             "top_contributors": sorted(
                 player_contributions,
                 key=lambda x: x["xg_90"] + x["xa_90"],
@@ -689,7 +628,9 @@ class LineupXGPredictor:
         total_xa_loss = 0.0
         player_impacts = []
 
-        team_total = self.player_db.get_team_total_xg_capacity(team)
+        # share of what the team creates in a match (the old denominator summed
+        # every player the club had fielded in ten seasons)
+        team_total = self.team_xg_per_match.get(team) or self.league_avg_xg_per_90
 
         for player in missing_players:
             profile = self.player_db.get_profile(player, team)
@@ -725,24 +666,6 @@ class LineupXGPredictor:
             "impact_level": impact_level,
             "missing_players": player_impacts,
         }
-
-    def _get_team_historical_avg(self, team: str) -> Dict:
-        """Get team's historical average xG."""
-        team_players = self.player_db.team_profiles.get(team, {})
-        if not team_players:
-            return {"xg": 1.4, "xa": 0.4}
-
-        total_xg = sum(p.total_xg for p in team_players.values())
-        total_mins = sum(p.total_minutes for p in team_players.values())
-
-        if total_mins < 900:  # Less than 10 matches worth
-            return {"xg": 1.4, "xa": 0.4}
-
-        # Approximate team xG per match
-        matches_approx = total_mins / (11 * 90)
-        avg_xg = total_xg / matches_approx if matches_approx > 0 else 1.4
-
-        return {"xg": round(avg_xg, 2), "xa": 0.4}
 
 
 if __name__ == "__main__":

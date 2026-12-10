@@ -256,7 +256,7 @@ class WeightedAverageEnsemble:
         context_df: pd.DataFrame | None = None,
         raw_oof: np.ndarray | None = None,
     ) -> None:
-        """Save OOF predictions + context features for the correction layer.
+        """Save OOF predictions + context features.
 
         Writes to data/models/{variant}/cv_predictions.parquet with columns:
         prob_H, prob_D, prob_A and raw_prob_H/D/A (identical by contract — both
@@ -278,7 +278,7 @@ class WeightedAverageEnsemble:
                 "prob_A": blended_oof[:, 2],
                 "actual": oof_y.values,
             })
-            # Persist raw (pre-calibration) OOF for the correction layer
+            # Persist raw (pre-calibration) OOF
             if raw_oof is not None:
                 oof_df["raw_prob_H"] = raw_oof[:, 0]
                 oof_df["raw_prob_D"] = raw_oof[:, 1]
@@ -288,7 +288,6 @@ class WeightedAverageEnsemble:
             X_oof = X[joint_ok].reset_index(drop=True)
 
             # Context columns — try X first, then fall back to context_df.
-            # Names are mapped to match CONTEXT_FEATURE_NAMES in correction_layer.py.
             context_cols = {
                 "home_elo": "home_elo",
                 "away_elo": "away_elo",
@@ -318,7 +317,7 @@ class WeightedAverageEnsemble:
                         if src_col in ctx_oof.columns:
                             oof_df[tgt_col] = ctx_oof[src_col].values
 
-            # Compute derived context features used by the correction layer
+            # Derived context features
             if "home_elo" in oof_df.columns and "away_elo" in oof_df.columns:
                 oof_df["elo_gap"] = oof_df["home_elo"].fillna(1500) - oof_df["away_elo"].fillna(1500)
             if "home_form_points_5" in oof_df.columns and "away_form_points_5" in oof_df.columns:

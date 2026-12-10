@@ -1,14 +1,15 @@
-"""Reconcile our scraped 2026-27 transfers against Transfermarkt's own rosters.
+"""Reconcile our scraped transfers against Transfermarkt's own rosters.
 
-For each of the 20 Serie A 2026-27 clubs this fetches TWO squad snapshots from
-Transfermarkt — ``saison_id/2025`` (the 25/26 rosa) and ``saison_id/2026`` (the
-26/27 rosa) — and set-diffs them by player id:
+For each Serie A club of the season the market is working on
+(``config.settings.transfer_season``; 2026-27 in the examples) this fetches
+TWO squad snapshots from Transfermarkt — ``saison_id/2025`` (the 25/26 rosa)
+and ``saison_id/2026`` (the 26/27 rosa) — and set-diffs them by player id:
 
     reality_in  = in 26/27 rosa, NOT in 25/26 rosa   → TM's real arrivals
     reality_out = in 25/26 rosa, NOT in 26/27 rosa   → TM's real departures
 
 That set-diff is the ground truth (as-of-today) of who actually moved. It is
-then compared to our ``transfers_2026_2027.parquet`` IN/OUT list to flag:
+then compared to our ``transfers_<season>.parquet`` IN/OUT list to flag:
 
     missing_signing    reality says arrived, our scrape has no IN row
     missing_departure  reality says left,   our scrape has no OUT row
@@ -47,7 +48,7 @@ from pathlib import Path
 import pandas as pd
 import requests
 
-from config.settings import atomic_write_json, season_file_suffix
+from config.settings import DATA_DIR, atomic_write_json, season_file_suffix, transfer_season
 from features.transfer_impact_analysis import _normalize_name
 from scraper.transfermarkt import (
     SERIE_A_TEAMS_TM,
@@ -57,13 +58,18 @@ from scraper.transfermarkt import (
     current_league_teams,
 )
 
-# saison_id the TWO rosters key to (verified via page <title>):
+# One season names all four: the two rosters, our transfers file and the
+# report. They were two typed ids (2025, 2026) and a typed "2026-2027" beside
+# two derived filenames: after a rollover, last season's rosters diffed against
+# this season's file.
+# saison_id is the season's first year (verified via page <title>):
 #   2025 -> "Detailed squad 25/26"   (last season, the OUT baseline)
 #   2026 -> "Detailed squad 26/27"   (this season, the current rosa)
-PREV_SEASON_ID = 2025
-CURR_SEASON_ID = 2026
-TRANSFERS_FILE = TM_DIR / f"transfers_{season_file_suffix()}.parquet"
-OUT_JSON = Path(f"data/analysis/roster_reconciliation_{season_file_suffix()}.json")
+SEASON = transfer_season()
+CURR_SEASON_ID = int(SEASON[:4])
+PREV_SEASON_ID = CURR_SEASON_ID - 1
+TRANSFERS_FILE = TM_DIR / f"transfers_{season_file_suffix(SEASON)}.parquet"
+OUT_JSON = DATA_DIR / "analysis" / f"roster_reconciliation_{season_file_suffix(SEASON)}.json"
 REQUEST_GAP_S = 2.0
 
 # player-profile anchor: /profil/spieler/{id}"> Name </a>  (verified specimen)
@@ -153,13 +159,13 @@ def reconcile_club(team: str, slug: str, verein_id: int, transfers: pd.DataFrame
 
 def main() -> int:
     if not TRANSFERS_FILE.exists():
-        _log(f"FATAL: {TRANSFERS_FILE} missing — scrape 2026-27 transfers first.")
+        _log(f"FATAL: {TRANSFERS_FILE} missing — scrape the {SEASON} transfers first.")
         return 1
     transfers = pd.read_parquet(TRANSFERS_FILE)
 
-    # the 20 clubs actually in Serie A 2026-27 (from the live TM competition page,
+    # the clubs actually in Serie A this season (from the live TM competition page,
     # falling back to whatever teams our transfers file covers)
-    live = current_league_teams("2026-2027", "serie_a")
+    live = current_league_teams(SEASON, "serie_a")
     clubs = sorted(live) if live else sorted(transfers["team"].unique())
     _log(f"=== roster reconciliation start: {len(clubs)} clubs ===")
 

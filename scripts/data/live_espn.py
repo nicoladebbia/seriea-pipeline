@@ -11,7 +11,7 @@ target, blocked shots, corners, fouls, saves, tackles, clearances and cards —
 every stat the /live card renders — plus goals, cards and substitutions as
 ``keyEvents``.
 
-Output is in the SAME shape ``scripts.data.live_sofascore`` produces
+Output is in the shape the monitor's ``_apply_live_data`` reads (the one the Sofascore feed had)
 (``events`` newest-first, ``statistics`` keyed ``{"home": v, "away": v}``), so
 ``live_monitor`` and the /live template need no branching. ``player_stats``
 comes from the summary ``rosters`` (shots, on target, goals, assists, fouls
@@ -41,7 +41,11 @@ Verified on 2026-08/09 specimens (14-day sweep of both leagues):
   goal is stored with ``is_home`` flipped to the scorer's side.
 * ``penalty---scored``: a goal, ``team`` = scoring team. ``penalty---missed``
   is not a goal and is dropped.
-* ``red-card``: ``card_type=red``. VAR incidents are dropped (no slug seen).
+* ``red-card``: ``card_type=red``, and ``yellowRed`` when the event's text
+  opens "Second yellow card to ...": a sending-off for two cautions has the
+  same slug as a straight red and only the wording tells them apart (340 of
+  778 red cards from 2017-18 on, every one with its text). VAR incidents are
+  dropped (no slug seen).
 
 The header score can trail the ``keyEvents`` feed by a tick; ``score`` is
 therefore the per-side max of the header and the score derived from goal
@@ -186,6 +190,94 @@ def find_event(home: str, away: str, scoreboard: dict[str, Any]) -> dict[str, An
     return None
 
 
+def _odds_api_time(espn_date: Any) -> str:
+    """ESPN's "2026-11-29T11:30Z" as the Odds API writes it ("...T11:30:00Z")."""
+    try:
+        kickoff = datetime.fromisoformat(str(espn_date).replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if kickoff.tzinfo is None:
+        kickoff = kickoff.replace(tzinfo=UTC)
+    return kickoff.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _monitor_status(state: str, status: dict[str, Any]) -> str | None:
+    """live_monitor's status word for an ESPN event, None for one that is over
+    without having been played to the end."""
+    stype = status.get("type") or {}
+    if state == "pre":
+        return "pre_match"
+    if state == "post":
+        return "completed" if stype.get("completed") else None
+    if state != "in":
+        return None
+    if stype.get("name") == "STATUS_HALFTIME" or "HT" in (stype.get("detail"), stype.get("shortDetail")):
+        return "half_time"
+    try:
+        period = int(status.get("period") or 1)
+    except (TypeError, ValueError):
+        period = 1
+    return "second_half" if period >= 2 else "first_half"
+
+
+def scores_events(league: str, day: str) -> list[dict[str, Any]] | None:
+    """One day's scoreboard for a league in The Odds API ``/scores`` event shape
+    (``completed``, ``home_team``, ``away_team``, ``scores: [{name, score}]``,
+    ``commence_time``), so the settlement grader (results_fetcher.parse_scores)
+    and the live monitor read ESPN without a second code path.
+
+    ``day`` is YYYY-MM-DD or YYYYMMDD. ONE request per (league, day), cached
+    60s: the date-RANGE form of this endpoint answered HTTP 400 when probed on
+    2026-12-04, so a range is never asked. Returns None when the league has no
+    ESPN slug or ESPN did not answer — None, not [], so the caller can tell
+    "no answer" from "no match that day".
+
+    Specimens: tests/fixtures/espn/scoreboard_ita1_2026-11-29.json (four
+    finished matches) and scoreboard_ita1_2026-09-05.json (two finished, one in
+    play). Names are canonical (normalize_team: "AS Roma" -> "Roma",
+    "Internazionale" -> "Inter"). ``completed`` is ESPN's own
+    ``status.type.completed`` on a ``post`` event. A ``post`` event that is NOT
+    completed (postponed / abandoned — no specimen of either on disk yet) comes
+    back with ``completed`` False and ``_espn_status`` None: never a result and
+    never a live match. A match that has not kicked off carries ``scores: None``,
+    as the Odds API does.
+    """
+    slug = LEAGUE_SLUGS.get(league)
+    if not slug:
+        return None
+    board = _scoreboard(slug, str(day).replace("-", ""))
+    if board is None:
+        return None
+    out: list[dict[str, Any]] = []
+    for event in board.get("events") or []:
+        comp = (event.get("competitions") or [{}])[0]
+        home, away = _sides(comp.get("competitors") or [])
+        home_name = normalize_team((home.get("team") or {}).get("displayName") or "")
+        away_name = normalize_team((away.get("team") or {}).get("displayName") or "")
+        if not home_name or not away_name:
+            continue
+        score, _clock, state = _score_and_clock(comp)
+        status = comp.get("status") or {}
+        clock = _CLOCK_RE.search(str(status.get("displayClock") or ""))
+        scores = None
+        if score is not None and state in ("in", "post"):
+            scores = [{"name": home_name, "score": str(score[0])},
+                      {"name": away_name, "score": str(score[1])}]
+        out.append({
+            "id": f"espn:{event.get('id', '')}",
+            "commence_time": _odds_api_time(event.get("date")),
+            "completed": state == "post" and bool((status.get("type") or {}).get("completed")),
+            "home_team": home_name,
+            "away_team": away_name,
+            "scores": scores,
+            "_league": league,
+            "_score_source": "espn",
+            "_espn_status": _monitor_status(state, status),
+            "_espn_minute": min(int(clock.group(1)), 90) if clock else None,
+        })
+    return out
+
+
 def referee_from_summary(summary: dict[str, Any] | None) -> str | None:
     """The match referee's full name from a summary payload, else None.
 
@@ -194,10 +286,23 @@ def referee_from_summary(summary: dict[str, Any] | None) -> str | None:
     ``{"fullName": "Davide Massa", "position": {"name": "Referee"}}`` once the
     match is ``post`` and is EMPTY pre-kickoff. Full names, the same space as
     nine seasons of ``matches.parquet`` ("Davide Massa", not "D Massa").
+
+    Summaries of matches played before 2026-27 use an older shape (archive
+    specimen: Inter 2024-25, ``{"fullName": "Maria Ferrieri Caputi",
+    "order": 1}``): the referee alone, no ``position``. So when NO official
+    carries a position, the one with ``order`` 1 is the referee; a list that
+    names positions and has no "Referee" among them still answers None.
     """
-    for official in ((summary or {}).get("gameInfo") or {}).get("officials") or []:
+    officials = ((summary or {}).get("gameInfo") or {}).get("officials") or []
+    for official in officials:
         role = ((official.get("position") or {}).get("name") or "").strip().lower()
         if role == "referee":
+            name = (official.get("fullName") or official.get("displayName") or "").strip()
+            return name or None
+    if any(official.get("position") for official in officials):
+        return None
+    for official in officials:
+        if official.get("order") == 1:
             name = (official.get("fullName") or official.get("displayName") or "").strip()
             return name or None
     return None
@@ -331,31 +436,49 @@ def incident_rows_from_summary(summary: dict[str, Any] | None, match_id: int) ->
             continue
         is_home = ev.get("is_home")
         row: dict[str, Any] = {
-            "match_id": int(match_id), "incident_type": kind, "incident_class": "",
-            "minute": int(ev.get("minute") or 0), "added_time": int(ev.get("added_time") or 0),
-            "player_name": "", "player_id": "", "is_home": is_home,
-            "player_in_name": None, "player_in_id": None, "card_type": None,
-            "goal_type": None, "assist_player": None, "confirmed": None, "source": "espn",
+            "match_id": int(match_id),
+            "incident_type": kind,
+            "incident_class": "",
+            "minute": int(ev.get("minute") or 0),
+            "added_time": int(ev.get("added_time") or 0),
+            "player_name": "",
+            "player_id": "",
+            "is_home": is_home,
+            "player_in_name": None,
+            "player_in_id": None,
+            "card_type": None,
+            "goal_type": None,
+            "assist_player": None,
+            "confirmed": None,
+            "source": "espn",
         }
         if kind == "goal":
             goal_type = ev.get("goal_type") or "regular"
             if goal_type == "ownGoal" and is_home is not None:
                 row["is_home"] = not is_home
-            row.update(incident_class=goal_type, goal_type=goal_type,
-                       player_name=ev.get("player") or "",
-                       player_id=_pseudo_player_id(ev.get("player") or ""),
-                       assist_player=ev.get("assist") or "")
+            row.update(
+                incident_class=goal_type,
+                goal_type=goal_type,
+                player_name=ev.get("player") or "",
+                player_id=_pseudo_player_id(ev.get("player") or ""),
+                assist_player=ev.get("assist") or "",
+            )
         elif kind == "card":
             card_type = ev.get("card_type") or "yellow"
-            row.update(incident_class=card_type, card_type=card_type,
-                       player_name=ev.get("player") or "",
-                       player_id=_pseudo_player_id(ev.get("player") or ""))
+            row.update(
+                incident_class=card_type,
+                card_type=card_type,
+                player_name=ev.get("player") or "",
+                player_id=_pseudo_player_id(ev.get("player") or ""),
+            )
         else:
-            row.update(incident_class="regular",
-                       player_name=ev.get("player_out") or "",
-                       player_id=_pseudo_player_id(ev.get("player_out") or ""),
-                       player_in_name=ev.get("player_in") or "",
-                       player_in_id=_pseudo_player_id(ev.get("player_in") or ""))
+            row.update(
+                incident_class="regular",
+                player_name=ev.get("player_out") or "",
+                player_id=_pseudo_player_id(ev.get("player_out") or ""),
+                player_in_name=ev.get("player_in") or "",
+                player_in_id=_pseudo_player_id(ev.get("player_in") or ""),
+            )
         rows.append(row)
     return rows
 
@@ -371,7 +494,13 @@ def half_time_from_summary(summary: dict[str, Any] | None) -> tuple[int, int] | 
         parts = []
         for side in (home_side, away_side):
             first = (side.get("linescores") or [])[0]
-            parts.append(int(float(first.get("displayValue") if first.get("displayValue") not in (None, "") else first.get("value"))))
+            parts.append(
+                int(
+                    float(
+                        first.get("displayValue") if first.get("displayValue") not in (None, "") else first.get("value")
+                    )
+                )
+            )
         return parts[0], parts[1]
     except (IndexError, TypeError, ValueError):
         return first_half_from_summary(summary)
@@ -406,6 +535,11 @@ def _participant(event: dict[str, Any], idx: int) -> str:
     return ""
 
 
+def _is_second_yellow(ke: dict[str, Any]) -> bool:
+    """A sending-off for two cautions, by the event's own wording."""
+    return str(ke.get("text") or "").lstrip().lower().startswith("second yellow")
+
+
 def _parse_key_event(ke: dict[str, Any], home_id: str) -> dict[str, Any] | None:
     slug = ((ke.get("type") or {}).get("type") or "").lower()
     minute, added = _minute(ke.get("clock"))
@@ -420,9 +554,7 @@ def _parse_key_event(ke: dict[str, Any], home_id: str) -> dict[str, Any] | None:
         base["type"] = "goal"
         base["player"] = _participant(ke, 0)
         base["assist"] = _participant(ke, 1)
-        base["goal_type"] = (
-            "ownGoal" if "own" in slug else "penalty" if "penalty" in slug else "regular"
-        )
+        base["goal_type"] = "ownGoal" if "own" in slug else "penalty" if "penalty" in slug else "regular"
         if base["goal_type"] == "ownGoal" and base["is_home"] is not None:
             # ESPN credits the beneficiary; we store the scorer's side (see docstring)
             base["is_home"] = not base["is_home"]
@@ -430,7 +562,7 @@ def _parse_key_event(ke: dict[str, Any], home_id: str) -> dict[str, Any] | None:
     if "card" in slug:
         base["type"] = "card"
         base["player"] = _participant(ke, 0)
-        if "yellow" in slug and "red" in slug:
+        if "red" in slug and ("yellow" in slug or _is_second_yellow(ke)):
             base["card_type"] = "yellowRed"
         elif "red" in slug:
             base["card_type"] = "red"
@@ -498,7 +630,8 @@ def _minutes_played(player: dict[str, Any], events: list[dict[str, Any]], clock_
     # A sent-off player's clock stops at the card.
     end = clock_minute
     for e in events:
-        if e.get("type") == "card" and e.get("card_type") == "red" and _fold(e.get("player", "")) == me:
+        sent_off = e.get("type") == "card" and e.get("card_type") in ("red", "yellowRed")
+        if sent_off and _fold(e.get("player", "")) == me:
             end = min(end, int(e.get("minute") or clock_minute))
     if player["subbed_in"]:
         for e in events:
@@ -515,8 +648,9 @@ def _minutes_played(player: dict[str, Any], events: list[dict[str, Any]], clock_
     return end
 
 
-def parse_rosters(rosters: list[dict[str, Any]], events: list[dict[str, Any]] | None = None,
-                  clock_minute: int | None = None) -> dict[str, list[dict[str, Any]]]:
+def parse_rosters(
+    rosters: list[dict[str, Any]], events: list[dict[str, Any]] | None = None, clock_minute: int | None = None
+) -> dict[str, list[dict[str, Any]]]:
     """live_player_stats for one match: {"home": [...], "away": [...]}."""
     out: dict[str, list[dict[str, Any]]] = {"home": [], "away": []}
     for team in rosters or []:
@@ -578,10 +712,13 @@ def parse_boxscore(boxscore: dict[str, Any]) -> dict[str, dict[str, Any]]:
 def fetch_live_data_for_match(home: str, away: str, date: str | None = None) -> dict[str, Any] | None:
     """Events + team stats for one fixture, or None when ESPN has no such match.
 
-    The league is not needed: every configured league's scoreboard (cached 60s)
-    is searched by normalised team names.
+    The league is not needed: every ACTIVE league's scoreboard (cached 60s)
+    is searched by normalised team names. An inactive league's board is not
+    fetched: a miss on Serie A used to cost a Premier League request too.
     """
-    for slug in LEAGUE_SLUGS.values():
+    from config.leagues import ACTIVE_LEAGUES
+
+    for slug in [LEAGUE_SLUGS[lg] for lg in ACTIVE_LEAGUES if lg in LEAGUE_SLUGS]:
         board = _scoreboard(slug, date)
         if not board:
             continue
@@ -602,8 +739,14 @@ def fetch_live_data_for_match(home: str, away: str, date: str | None = None) -> 
         elif derived != score:
             merged = [max(score[0], derived[0]), max(score[1], derived[1])]
             if merged != score:
-                log.info("ESPN header score %s trails goal events %s for %s vs %s — using %s",
-                         score, derived, home, away, merged)
+                log.info(
+                    "ESPN header score %s trails goal events %s for %s vs %s — using %s",
+                    score,
+                    derived,
+                    home,
+                    away,
+                    merged,
+                )
             score = merged
         clock_minute, _ = _minute({"displayValue": clock})
         if state == "post":
@@ -626,3 +769,43 @@ def fetch_live_data_for_match(home: str, away: str, date: str | None = None) -> 
             "fetched_at": datetime.now(UTC).isoformat(),
         }
     return None
+
+
+# match key -> why this cycle produced nothing (read by live_monitor for the card)
+LAST_ERRORS: dict[str, str] = {}
+
+
+def fetch_live_data_for_matches(match_keys: list[str]) -> dict[str, dict[str, Any]]:
+    """Live data keyed by "Home vs Away", for the monitor's slow cycle.
+
+    A match is in the result only when ESPN answered for it this cycle: the
+    monitor overwrites a match's events and stats only for keys present here,
+    so an omission keeps its last good data instead of blanking it, and
+    ``LAST_ERRORS`` says why.
+
+    Until 2026-12-05 this cycle asked Sofascore first and ESPN second. Since
+    the rebuild every match id on file is ESPN's, so the first request was
+    ``api.sofascore.com/event/<ESPN id>/incidents``: another match or none had
+    Sofascore answered, and from this machine a 403 that parked the client for
+    an hour on every live window.
+    """
+    LAST_ERRORS.clear()
+    out: dict[str, dict[str, Any]] = {}
+    for match_key in match_keys:
+        parts = match_key.split(" vs ", 1)
+        if len(parts) != 2:
+            LAST_ERRORS[match_key] = "not a 'Home vs Away' key"
+            continue
+        try:
+            data = fetch_live_data_for_match(parts[0].strip(), parts[1].strip())
+        except Exception as exc:  # noqa: BLE001 - one bad match must not sink the cycle
+            log.warning("ESPN live fetch failed for %s: %s", match_key, exc)
+            LAST_ERRORS[match_key] = f"ESPN error: {str(exc)[:60]}"
+            continue
+        if data is None:
+            why = "ESPN paused after a refusal" if time.monotonic() < _backoff_until else "ESPN: no such match today"
+            LAST_ERRORS[match_key] = why
+            log.warning("No live data for %s this cycle (%s): keeping the last good", match_key, why)
+            continue
+        out[match_key] = data
+    return out

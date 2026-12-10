@@ -1,2462 +1,2478 @@
 #!/usr/bin/env python3
-"""Lineup and formation prediction engine.
+"""Who starts: a start probability for every squad member, from the match record.
 
-Predicts the most likely starting XI and formation for each team in upcoming
-matches. Uses Sofascore historical match data (player_match_stats.parquet,
-match JSONs) to determine:
+Writes ``data/upcoming/lineup_predictions.json``: for each club with a fixture,
+the eleven most likely to start its next match, the bench behind them, the
+formation and who is banned or listed injured. The pages, the Telegram cards
+and the player-prop engine read that file (a predicted starter is priced
+P(starts) x starter + (1 - P(starts)) x substitute).
 
-1. Most likely formation (weighted by recency)
-2. Predicted starting XI based on start frequency & minutes
-3. Suspension risk (yellow card accumulation — 5 yellows = 1-match ban in Serie A)
-4. Injury/absence info from latest match JSON missing_players
-5. Replacement logic when a regular starter is unavailable
+It reads tables that are already on disk and opens no site itself:
 
-Output: data/upcoming/lineup_predictions.json
+- the match record (``scripts/data/build_espn_record.py``): the league's
+  matchday squads with who started, in which formation and where
+  (``data/external/espn/lineups.parquet``) and the minutes and cards of the
+  player table;
+- the same clubs' sheets OUTSIDE the league (``cup_lineups.parquet``, built
+  by the same job from ESPN's summaries: Coppa Italia, the UEFA cups, the
+  Supercoppa, friendlies). Who was rested on Wednesday, who the manager played
+  in August: the league's own sheets cannot say either;
+- the press's probable line-ups (``data/external/gazzetta/press_lineups.parquet``,
+  ``scripts/data/press_lineups.py``: La Gazzetta's page as captured before
+  each round, every name joined to a player id of the record). The one source
+  that knows what is not in any record yet: a knock in training, a choice the
+  manager announced.
+
+The predictor this replaces (2,600 lines) read one Sofascore JSON per match,
+which no longer exist: no line-up had been predicted since the 2026-12
+rebuild, and its start% was overconfident in every bucket the one time it was
+measured (a predicted eleven at 92% started 74% of the time).
+
+The model
+---------
+One gradient-boosted classifier on what was known BEFORE the match
+(``ClubHistory.rows``, the one row builder for a played match and a fixture):
+
+- habits: how often and how long the man played in the club's last ten league
+  matches and its last thirty (recent ones weigh more), whether he started the
+  last one and the one before, how many squads in a row he has missed, his
+  share of the club's starts at his line, his line;
+- the last match in detail: a red card or a caution that carries a ban
+  (``is_ban_count``), taken off early, came on, the days since;
+- the matches outside the league since the last league match (started,
+  minutes, rested on the bench), the minutes of the last 7 and 14 days in
+  every competition, the days since he last started anywhere;
+- the pre-season, in a season's first weeks: who started the friendlies, the
+  later ones weighing more. A man the club has named only there is a candidate
+  (a new signing has no league sheet at the club).
+
+It is fitted at run time on every played match since 2017-18: no model file,
+nothing to go stale. An input is BLANK where its source is silent (a season
+with no sheet outside the league on file is not a season without a tie), and an
+input blank on every training row is left out of the fit (``StartModel``).
+
+A second model reads the press on top of those inputs (``PRESS_FEATURES``: in
+the page's eleven, on its bench, listed as out, the share of a place two men
+contest, how long before the kickoff the page was read). It is trained at
+several distances from the kickoff and served at the newest capture, and only
+while the backtest says it beats the record's own model on the same
+club-matches (``press.ships`` in the gate file, ``read_press_gate``). Until
+then the page's eleven is listed beside ours in the file and moves nothing. A
+man the page lists as unavailable or banned is left out only while the same
+file says such men do not start and that leaving them out costs no eleven
+(``press.out_rule``).
+
+A club's SECOND upcoming fixture has an unplayed match in front of it. It gets
+its own model (``AFTER``): history up to the last played match, no ban (it is
+served in the match between), marked ``provisional`` in the file. So is an
+eleven with a cup tie still to play before its fixture (``ties_before``): the
+tie's sheet is one of the inputs, and the file is made again once it is played.
+
+Measured, not assumed (``validate``; read ``data/models/lineup/backtest.json``,
+never a number written here): walk-forward, fitted on the seasons before each
+test season, scored against "the eleven that started last time start again".
+The gate is the repo's own (skill >= 0.02 and a paired z >= 2.5 with the
+club-match as the unit). **No passed gate, no start probability in the file**:
+the eleven is still listed, and the prop engine prices it as it prices the last
+eleven.
+
+What is a rule and not a measurement, and says so on every row it touches: a
+player on Transfermarkt's injury list (the daily snapshot under
+``data/external/injuries/``, at most ``INJURY_MAX_AGE_DAYS`` old) is left out
+of the eleven with the list's own reason. The pitch slot of a predicted starter
+(``position_label``) is the place he most often held, for display; nobody
+scores it.
+
+Run:  python -m scripts.prediction.lineup_predictor            (predict)
+      python -m scripts.prediction.lineup_predictor --validate (backtest)
 """
 
+from __future__ import annotations
+
 import json
+import logging
 import math
-import sys
-from collections import Counter, defaultdict
-from collections.abc import Iterable
-from datetime import datetime
+import unicodedata
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
+import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
-sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from config.settings import DATA_DIR, atomic_write_json
-from config.team_names import normalize_team
-from scripts.utils.match_timing import now_local, now_utc
+from scripts.utils.match_timing import now_utc
 
-# Serie A suspension thresholds
-YELLOW_SUSPENSION_THRESHOLD = 5  # 5 yellows = 1-match ban
-YELLOW_RESET_AFTER = None  # No mid-season reset in Serie A 2025-2026
+log = logging.getLogger(__name__)
 
-SOFASCORE_DIR = DATA_DIR / ".." / "data" / "external" / "sofascore"
-MATCH_JSON_DIR = SOFASCORE_DIR / "matches"
+LINEUPS_PATH = DATA_DIR / "external" / "espn" / "lineups.parquet"
+PLAYER_STATS_PATH = DATA_DIR / "external" / "sofascore" / "player_match_stats.parquet"
+PLAYERS_PATH = DATA_DIR / "external" / "espn" / "players.parquet"
+CUP_LINEUPS_PATH = DATA_DIR / "external" / "espn" / "cup_lineups.parquet"
+PRESS_PATH = DATA_DIR / "external" / "gazzetta" / "press_lineups.parquet"
+INJURIES_DIR = DATA_DIR / "external" / "injuries"
+FIXTURES_PATH = DATA_DIR / "upcoming" / "predictions.json"
+OUT_PATH = DATA_DIR / "upcoming" / "lineup_predictions.json"
+ARCHIVE_DIR = DATA_DIR / "lineup_history"
+# a match the fixture list no longer holds keeps its entry on its day and the day after
+KEEP_SAID_DAYS = 1
+BACKTEST_PATH = DATA_DIR / "models" / "lineup" / "backtest.json"
 
-# Position mapping: Sofascore position codes → generic labels (fallback only)
-POSITION_MAP = {"G": "GK", "D": "DEF", "M": "MID", "F": "FWD"}
+WINDOW = 10  # club matches a man's habits are read from
+DECAY = 0.75  # weight of a match relative to the one after it
+TRAIN_FROM = "2017-2018"
+# The cautions of a season that carry a one-match ban, and every one after the
+# last (Codice di Giustizia Sportiva, art. 19). The record agrees where it has
+# cases (``validate`` writes them under ``bans``): after a 5th or 10th caution
+# a man starts the next match 1-3% of the time and after a 14th 2 times in 7,
+# against 75-90% after any other; nobody in it has reached a 17th. "Every
+# fifth" was the first reading and put the third ban at 15.
+# The two cautions of a sending-off do NOT count (``second_yellow``): counted,
+# the men who had one started 40% of the matches after their "5th"; left out, 3%.
+YELLOW_BAN_COUNTS = (5, 10, 14, 17, 19)
+SHORT_REST_DAYS = 4
+LONG_GAP_DAYS = 60
+REST_CAP_DAYS = 30
+SLOT_WINDOW = 20  # club matches a man's usual place is read from
+BENCH_SIZE = 12
+OUT_OF_LINE = 0.25  # weight of a man's probability in a place of a line he has not started in
+INJURY_MAX_AGE_DAYS = 2  # an older list says nothing about today
+SKILL_GATE = 0.02
+Z_GATE = 2.5
+MIN_GATE_MATCHES = 200
 
-# Formation → tactical position labels per slot group.
-# Within each group, labels are ordered by display position (R→L for defense/midfield).
-# Key = full formation string, Value = dict of position group → ordered labels.
-FORMATION_TACTICAL_SLOTS = {
-    # === 3-back ===
-    "3-5-2":   {"G": ["GK"], "D": ["RCB", "CB", "LCB"], "M": ["RWB", "RCM", "CM", "LCM", "LWB"], "F": ["RS", "LS"]},
-    "3-4-3":   {"G": ["GK"], "D": ["RCB", "CB", "LCB"], "M": ["RWB", "RCM", "LCM", "LWB"], "F": ["RW", "ST", "LW"]},
-    "3-4-2-1": {"G": ["GK"], "D": ["RCB", "CB", "LCB"], "M": ["RWB", "RCM", "LCM", "LWB", "RAM", "LAM"], "F": ["ST"]},
-    "3-4-1-2": {"G": ["GK"], "D": ["RCB", "CB", "LCB"], "M": ["RWB", "CM", "CM", "LWB", "CAM"], "F": ["RS", "LS"]},
-    "3-1-4-2": {"G": ["GK"], "D": ["RCB", "CB", "LCB"], "M": ["CDM", "RM", "RCM", "LCM", "LM"], "F": ["RS", "LS"]},
-    "3-5-1-1": {"G": ["GK"], "D": ["RCB", "CB", "LCB"], "M": ["RWB", "RCM", "CM", "LCM", "LWB", "SS"], "F": ["ST"]},
-    # === 4-back ===
-    "4-3-3":   {"G": ["GK"], "D": ["RB", "RCB", "LCB", "LB"], "M": ["RCM", "CM", "LCM"], "F": ["RW", "ST", "LW"]},
-    "4-4-2":   {"G": ["GK"], "D": ["RB", "RCB", "LCB", "LB"], "M": ["RM", "RCM", "LCM", "LM"], "F": ["RS", "LS"]},
-    "4-2-3-1": {"G": ["GK"], "D": ["RB", "RCB", "LCB", "LB"], "M": ["RDM", "LDM", "RAM", "CAM", "LAM"], "F": ["ST"]},
-    "4-3-1-2": {"G": ["GK"], "D": ["RB", "RCB", "LCB", "LB"], "M": ["RCM", "CM", "LCM", "CAM"], "F": ["RS", "LS"]},
-    "4-1-4-1": {"G": ["GK"], "D": ["RB", "RCB", "LCB", "LB"], "M": ["CDM", "RM", "RCM", "LCM", "LM"], "F": ["ST"]},
-    "4-5-1":   {"G": ["GK"], "D": ["RB", "RCB", "LCB", "LB"], "M": ["RM", "RCM", "CM", "LCM", "LM"], "F": ["ST"]},
-    "4-4-1-1": {"G": ["GK"], "D": ["RB", "RCB", "LCB", "LB"], "M": ["RM", "RCM", "LCM", "LM", "SS"], "F": ["ST"]},
-    "4-1-3-2": {"G": ["GK"], "D": ["RB", "RCB", "LCB", "LB"], "M": ["CDM", "RCM", "CM", "LCM"], "F": ["RS", "LS"]},
-    "4-3-2-1": {"G": ["GK"], "D": ["RB", "RCB", "LCB", "LB"], "M": ["RCM", "CM", "LCM", "RAM", "LAM"], "F": ["ST"]},
-    "4-2-4-0": {"G": ["GK"], "D": ["RB", "RCB", "LCB", "LB"], "M": ["RDM", "LDM", "RW", "RAM", "LAM", "LW"], "F": []},
-    "4-1-2-3": {"G": ["GK"], "D": ["RB", "RCB", "LCB", "LB"], "M": ["CDM", "RCM", "LCM"], "F": ["RW", "ST", "LW"]},
-    "4-2-2-2": {"G": ["GK"], "D": ["RB", "RCB", "LCB", "LB"], "M": ["RDM", "LDM", "RAM", "LAM"], "F": ["RS", "LS"]},
-    # === 5-back ===
-    "5-3-2":   {"G": ["GK"], "D": ["RWB", "RCB", "CB", "LCB", "LWB"], "M": ["RCM", "CM", "LCM"], "F": ["RS", "LS"]},
-    "5-4-1":   {"G": ["GK"], "D": ["RWB", "RCB", "CB", "LCB", "LWB"], "M": ["RM", "RCM", "LCM", "LM"], "F": ["ST"]},
-    "5-2-3":   {"G": ["GK"], "D": ["RWB", "RCB", "CB", "LCB", "LWB"], "M": ["RCM", "LCM"], "F": ["RW", "ST", "LW"]},
+SLOW_WINDOW = 30  # club matches of the slower average
+SLOW_DECAY = 0.93
+CUP_LOOKBACK_DAYS = 70  # how far back a sheet outside the league is read
+CUP_CANDIDATE_DAYS = 45  # a man the club named outside the league this lately is a candidate
+ALL_COMPS_LEAGUE = 6  # league matches merged with the cup ties for "the last days, every competition"
+PRESEASON_GAP_DAYS = 40  # a longer gap since the club's last league match is a summer
+PRESEASON_DAYS = 50  # friendlies this close to the opener are the pre-season
+PRESEASON_DECAY = 0.8
+NO_START_DAYS = 60  # "has not started lately" is capped here
+PRESS_MIN_IDENTIFIED = 9  # of the page's eleven, the men the record can name; fewer and the capture is not used
+PRESS_LEAD_CAP_H = 192.0
+# of a match's captures, the newest in each of these bands of hours before the kickoff is a training row
+PRESS_LEAD_BANDS_H = ((1.5, 18.0), (18.0, 42.0), (42.0, 90.0), (90.0, PRESS_LEAD_CAP_H))
+PRESS_OUT_RULE_MAX = 0.05  # the page's "unavailable" is a rule only while this few of them started
+PRESS_OUT_RULE_MIN_N = 100
+
+NEXT, AFTER = 1, 2  # horizons: the club's next match, and the one after it
+
+_HABITS = [
+    "ew_start",
+    "ew_squad",
+    "ew_min",
+    "last_start",
+    "last_squad",
+    "last_min",
+    "start2",
+    "absent",
+    "rest_days",
+    "short_rest",
+    "long_gap",
+    "prev_share",
+    "k_hist",
+    "gk",
+    "line_d",
+    "line_m",
+    "line_f",
+]
+# a longer memory than the last ten: the season so far, a slow average, runs
+_MEMORY = [
+    "seas_k",
+    "seas_start",
+    "seas_squad",
+    "slow_start",
+    "slow_squad",
+    "start_when_named",
+    "starts3",
+    "starts5",
+    "streak_start",
+    "streak_bench",
+    "min_when_started",
+]
+# what he did in the club's last league match
+_LAST = ["last_goals", "last_sub_on", "last_unused", "last_off_early", "xg10"]
+# the sheets outside the league (cup, Europe): who played the tie since the last league match
+_CUPS = [
+    "mid_n",
+    "mid_start",
+    "mid_min",
+    "mid_named",
+    "mid_any_start",
+    "min_7d",
+    "min_14d",
+    "starts_all3",
+    "named_all3",
+    "days_since_start",
+    "days_since_played",
+]
+# the friendlies before a season's first matches
+_PRESEASON = ["pre_n", "pre_start", "pre_min", "pre_named", "pre_last_start"]
+# what the press's probable line-up said of him, and how long before the kickoff
+_PRESS = ["pr_xi", "pr_bench", "pr_out", "pr_listed", "pr_share", "pr_lead_h"]
+_RECORD = _HABITS + _MEMORY + _LAST + _CUPS + _PRESEASON
+FEATURES: dict[int, list[str]] = {
+    NEXT: _RECORD + ["red_last", "red_before", "yel_ban"],
+    # the ban is served in the match between, and that match is not played yet
+    AFTER: _RECORD,
 }
+# the same row with the press beside it: a second model, served only while its own gate passes.
+# Tried 2026-12-07 on the 236 club-matches the gate scored that day (fitted on 200 with a capture):
+# weighting the press rows x5 or x25, or a small model stacked on the record model's number, were not
+# told apart from this one (best +0.085 of the eleven, z 2.2); fitting on the press rows alone was worse
+# (z -2.8). ``eleven_vs_own`` in the gate file is this model's eleven beside the page's own: the number
+# to watch, not a gate.
+PRESS_FEATURES = FEATURES[NEXT] + _PRESS
+
+_LINE_CODE = {"G": 1, "D": 2, "M": 3, "F": 4}
+_CODE_LINE = {v: k for k, v in _LINE_CODE.items()}
+# ESPN's place in the formation -> the pitch label the pages draw (web/templates/team.html PITCH_POSITIONS)
+_SLOT_LABEL = {
+    "G": "GK",
+    "CD-L": "LCB",
+    "CD-R": "RCB",
+    "CD": "CB",
+    "SW": "CB",
+    "LB": "LB",
+    "RB": "RB",
+    "LM": "LM",
+    "RM": "RM",
+    "CM-L": "LCM",
+    "CM-R": "RCM",
+    "CM": "CM",
+    "DM": "CDM",
+    "AM": "CAM",
+    "AM-L": "LAM",
+    "AM-R": "RAM",
+    "F": "ST",
+    "CF": "ST",
+    "CF-L": "LS",
+    "CF-R": "RS",
+    "LCF": "LS",
+    "RCF": "RS",
+    "LF": "LW",
+    "RF": "RW",
+}
+_SLOT_LINE = {
+    "G": "G",
+    "CD-L": "D",
+    "CD-R": "D",
+    "CD": "D",
+    "SW": "D",
+    "LB": "D",
+    "RB": "D",
+    "LM": "M",
+    "RM": "M",
+    "CM-L": "M",
+    "CM-R": "M",
+    "CM": "M",
+    "DM": "M",
+    "AM": "M",
+    "AM-L": "M",
+    "AM-R": "M",
+    "F": "F",
+    "CF": "F",
+    "CF-L": "F",
+    "CF-R": "F",
+    "LCF": "F",
+    "RCF": "F",
+    "LF": "F",
+    "RF": "F",
+}
+_LINE_LABEL = {"G": "GK", "D": "DEF", "M": "MID", "F": "FWD"}
 
 
-def _get_tactical_labels(formation: str, slots: dict) -> dict:
-    """Map formation string + slot counts to tactical position labels.
-
-    Uses FORMATION_TACTICAL_SLOTS for known formations. Falls back to
-    generic positional labels derived from slot counts for unknown ones.
-    """
-    known = FORMATION_TACTICAL_SLOTS.get(formation)
-    if known:
-        return known
-
-    labels = {"G": ["GK"]}
-
-    n_def = slots.get("D", 4)
-    if n_def == 2:
-        labels["D"] = ["RCB", "LCB"]
-    elif n_def == 3:
-        labels["D"] = ["RCB", "CB", "LCB"]
-    elif n_def == 4:
-        labels["D"] = ["RB", "RCB", "LCB", "LB"]
-    elif n_def == 5:
-        labels["D"] = ["RWB", "RCB", "CB", "LCB", "LWB"]
-    else:
-        labels["D"] = [f"DEF{i+1}" for i in range(n_def)]
-
-    n_mid = slots.get("M", 3)
-    if n_mid == 1:
-        labels["M"] = ["CM"]
-    elif n_mid == 2:
-        labels["M"] = ["RCM", "LCM"]
-    elif n_mid == 3:
-        labels["M"] = ["RCM", "CM", "LCM"]
-    elif n_mid == 4:
-        labels["M"] = ["RM", "RCM", "LCM", "LM"]
-    elif n_mid == 5:
-        labels["M"] = ["RM", "RCM", "CM", "LCM", "LM"]
-    elif n_mid == 6:
-        labels["M"] = ["RDM", "LDM", "RM", "RCM", "LCM", "LM"]
-    else:
-        labels["M"] = [f"MID{i+1}" for i in range(n_mid)]
-
-    n_fwd = slots.get("F", 3)
-    if n_fwd == 0:
-        labels["F"] = []
-    elif n_fwd == 1:
-        labels["F"] = ["ST"]
-    elif n_fwd == 2:
-        labels["F"] = ["RS", "LS"]
-    elif n_fwd == 3:
-        labels["F"] = ["RW", "ST", "LW"]
-    else:
-        labels["F"] = [f"FWD{i+1}" for i in range(n_fwd)]
-
-    return labels
+class LineupRecordUnusable(ValueError):
+    """The match record cannot be read as matchday squads; the message says why."""
 
 
-#: Both league variants of the Sofascore player-stats parquet.  Reading only the
-#: first is failure mode #1 in the project's "EPL data missing where SA has it"
-#: catalogue: 18 Premier League clubs had pre-season friendly data and no XI
-#: prediction path at all, purely because this loader opened one file.
-#: Safe to concatenate: the two files share ZERO team names (verified
-#: 2026-08-01, 32 SA vs 33 EPL clubs, empty intersection), and every lookup
-#: downstream keys on `team`.  `player_id` DOES overlap (229 players appear in
-#: both, correctly -- it is a global Sofascore id), which is why nothing may key
-#: on player_id alone across leagues.
-_PLAYER_STATS_FILES = ("player_match_stats.parquet",
-                       "player_match_stats_premier_league.parquet")
+# Letters with no accent to strip: NFKD leaves them whole, and the two feeds
+# spell them differently (Transfermarkt "Yıldız", ESPN "Yildiz").
+_PLAIN = str.maketrans({"ı": "i", "İ": "I", "ø": "o", "Ø": "O", "ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ß": "ss", "æ": "ae", "Æ": "AE", "œ": "oe"})  # fmt: skip
 
 
-def _load_current_season_stats() -> pd.DataFrame:
-    """Load player match stats for the current season, ALL tracked leagues.
-
-    Each league is filtered to its OWN latest season before concatenating --
-    a global `season.max()` would silently drop a league that is a season
-    behind (mid-transition, or a source that lags).
-    """
-    frames = []
-    for name in _PLAYER_STATS_FILES:
-        path = SOFASCORE_DIR / name
-        if not path.exists():
-            continue
-        part = pd.read_parquet(path)
-        if part.empty:
-            continue
-        if "season" in part.columns:
-            part = part[part["season"] == part["season"].max()]
-        frames.append(part)
-    if not frames:
-        return pd.DataFrame()
-    df = pd.concat(frames, ignore_index=True)
-    # Ensure proper types
-    for col in ["minutes", "is_starter", "round"]:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-    df["date"] = pd.to_datetime(df["date"], errors="coerce")
-    return df.sort_values("date")
+def _fold(name: Any) -> str:
+    text = unicodedata.normalize("NFKD", str(name or "").translate(_PLAIN))
+    return " ".join("".join(c for c in text if not unicodedata.combining(c)).lower().replace(".", " ").split())
 
 
-def _friendlies_frame(season: str | None = None) -> pd.DataFrame:
-    """Every scraped club friendly for ONE pre-season, our clubs only.
-
-    Shared by `load_preseason_signal` and `preseason_club_names` so the two can
-    never disagree about which pre-season is current or which rows count as
-    ours -- a club routed in off one answer and handed nothing by the other
-    would be worse than not routing it at all.
-
-    Returns an empty frame (never raises) when there is no data: a fresh
-    checkout, a scraper that has not run yet, and a corrupt parquet must all
-    degrade to "no signal", which every caller already handles.
-    """
-    files = sorted(SOFASCORE_DIR.glob("friendlies_*.parquet"))
-    if not files:
-        return pd.DataFrame()
+def _follows(season: str, earlier: str) -> bool:
+    """Is ``season`` the one straight after ``earlier``?"""
     try:
-        df = pd.concat([pd.read_parquet(p) for p in files], ignore_index=True)
-    except (OSError, ValueError):
-        return pd.DataFrame()
-    if df.empty or "is_our_club" not in df.columns:
-        return pd.DataFrame()
-    df = df[df["season"] == (season or df["season"].max())]
-    return df[df["is_our_club"]]
+        return int(str(season)[:4]) == int(str(earlier)[:4]) + 1
+    except ValueError:
+        return False
 
 
-def preseason_club_names(season: str | None = None) -> set[str]:
-    """Clubs with at least one scraped friendly in that pre-season.
-
-    Used to route a club that has no league history at all -- see
-    `_resolve_team_name`.
-    """
-    df = _friendlies_frame(season)
-    if df.empty or "club" not in df.columns:
-        return set()
-    return {str(c) for c in df["club"].dropna().unique()}
+def _each(frame: pd.DataFrame) -> Iterator[Any]:
+    """The frame's rows as named tuples."""
+    return frame.itertuples()
 
 
-def _resolve_team_name(team: str, league_teams: "set[str] | Iterable[str]",
-                       preseason_clubs: "set[str] | Iterable[str] | None" = None,
-                       ) -> tuple[str | None, str | None]:
-    """Map a prediction's club name onto the name our data files use.
-
-    Returns `(resolved_name, source)` where source is "league", "preseason" or
-    None.  The ladder, strictest first: exact league name, normalised league
-    name, substring league name (last resort), then -- only when the club has
-    no league presence whatsoever -- exact or normalised PRE-SEASON name.
-
-    The pre-season rung exists because `_load_current_season_stats` filters to
-    `season.max()`, which at matchweek 1 is still LAST season: a newly promoted
-    club has zero rows there, resolved to None on every league rung, and was
-    dropped with a warning -- no XI at all.  Measured 2026-08-02 against the
-    live files, all six promoted clubs across both leagues were being dropped
-    while holding 25-29 friendly players and a real formation on disk, and
-    `predict_team_lineup` returns a full 11-man XI when handed one of them.
-    Those clubs are exactly what the pre-season signal was built for: with no
-    league history, friendlies are the ONLY evidence of who is at the club.
-
-    Substring matching is deliberately NOT offered on the pre-season rung.  On
-    the league rung a bad match degrades an XI that would otherwise be built
-    from real data; here it would invent an entire lineup out of another
-    squad's players, and every club plays friendlies, so the map it searches
-    contains the whole league.
-    """
-    league_teams = set(league_teams)
-    if team in league_teams:
-        return team, "league"
-    norm_to_raw = {normalize_team(t): t for t in league_teams}
-    if normalize_team(team) in norm_to_raw:
-        return norm_to_raw[normalize_team(team)], "league"
-    for t in league_teams:
-        if team.lower() in t.lower() or t.lower() in team.lower():
-            return t, "league"
-
-    pre = set(preseason_clubs or ())
-    if team in pre:
-        return team, "preseason"
-    pre_norm = {normalize_team(c): c for c in pre}
-    if normalize_team(team) in pre_norm:
-        return pre_norm[normalize_team(team)], "preseason"
-    return None, None
+def _season_of(day: pd.Timestamp) -> str:
+    year = day.year if day.month >= 7 else day.year - 1
+    return f"{year}-{year + 1}"
 
 
-def load_preseason_signal(team: str, season: str | None = None,
-                          before: "str | pd.Timestamp | None" = None) -> dict:
-    """Pre-season friendly participation for one club.
+# =============================================================================
+# THE RECORD AS MATCHDAY SQUADS
+# =============================================================================
 
-    Args:
-        season: which pre-season to read.  Defaults to the newest on disk,
-            which is what production wants.  The backtest passes an explicit
-            past season to replay a historical matchweek -- without it, a
-            2024-25 replay would be handed 2026-27 friendlies, which is
-            look-ahead leakage and would fake a good result.
-        before: drop friendlies played on/after this date.  Season-scoping
-            ALONE is not leak-free: `sofascore_friendlies._season_for` files
-            anything from June onward under the season that starts in August,
-            so a friendly played in **March 2025** is stamped `2024-2025` and
-            would reach a replay of 2024-25 matchweek 1 -- seven months of
-            look-ahead.  Production leaves this None (there is no future to
-            leak); the backtest passes the club's first league fixture of the
-            season, which is also what "PRE-season" means literally.
+_SQUAD_COLS = (
+    "match_id",
+    "season",
+    "date",
+    "team",
+    "formation",
+    "player_id",
+    "player_name",
+    "shirt_number",
+    "role",
+    "position",
+    "position_detail",
+    "formation_place",
+)
 
-    Why this exists: `_load_current_season_stats` filters to `season.max()`, so
-    between May and the first league matchweek the predictor is reasoning off
-    LAST season's completed table.  Measured 2026-08-01 across 17 Serie A clubs:
-    194 players who featured in a pre-season friendly have ZERO rows in that
-    table (summer arrivals, promoted youth) and therefore cannot appear in a
-    predicted XI at all, while 72 players with >=5/10 starts last season
-    appeared in no friendly whatsoever (departed, sold, long-term injured) and
-    are still ranked as nailed-on starters.
 
-    Friendlies are a weak signal about ABILITY -- managers rotate freely and the
-    opposition is uneven -- but a strong one about AVAILABILITY, which is
-    exactly what the XI predictor gets wrong at this point in the calendar.
+_STAT_KEYS = ("match_id", "team", "player_id")
+_STAT_COLS = ("minutes", "goals", "xg", "yellow_cards", "red_cards", "second_yellow")
 
-    Returns {"players": {player_id: {...}}, "club_friendlies": int}.  An empty
-    dict means "no signal", and every caller must degrade to prior behaviour.
-    """
-    df = _friendlies_frame(season)
-    if df.empty:
-        return {}
-    df = df[df["club"] == team]
-    if before is not None and "match_date" in df.columns:
-        df = df[pd.to_datetime(df["match_date"], errors="coerce")
-                < pd.to_datetime(before)]
-    if df.empty:
-        return {}
 
-    club_friendlies = int(df["sofascore_event_id"].nunique())
-    # Shapes trialled in pre-season, most recent first. For a promoted club this
-    # is the only formation evidence that exists, and the alternative is a
-    # hardcoded 4-3-3.
-    formations = [
-        str(f) for f in df.sort_values("match_date", ascending=False)
-        .drop_duplicates("sofascore_event_id")["formation"].dropna().tolist()
-    ] if "formation" in df.columns and "match_date" in df.columns else []
-    players: dict[int, dict] = {}
-    for pid, grp in df.groupby("player_id"):
-        # `appearances` counts SQUAD PRESENCE, not minutes: an unused sub is
-        # still evidence the player is at the club, which is the whole point of
-        # the absent-from-pre-season signal below.
-        appearances = int(len(grp))
-        starts = int(grp["is_starter"].sum())
-        players[int(pid)] = {
-            "starts": starts,
-            "appearances": appearances,
-            "minutes": int(pd.to_numeric(grp["minutes_played"], errors="coerce").fillna(0).sum()),
-            "start_pct": round(starts / appearances * 100, 1) if appearances else 0.0,
-            "name": grp["player"].iloc[0],
-            "position": grp["position"].mode().iloc[0] if len(grp["position"].mode()) else "?",
-            "shirt_number": grp["shirt_number"].mode().iloc[0] if len(grp["shirt_number"].mode()) else None,
+def is_ban_count(count: Any) -> Any:
+    """Does the caution that made a man's season count ``count`` carry a ban?
+    A number or an array of them."""
+    return np.isin(count, YELLOW_BAN_COUNTS) | (np.asarray(count) > YELLOW_BAN_COUNTS[-1])
+
+
+def cautions_to_ban(count: int) -> int:
+    """How many more cautions until the next one that carries a ban."""
+    return next((c for c in YELLOW_BAN_COUNTS if c > count), count + 1) - count
+
+
+def load_squads(
+    lineups_path: Path | None = None, stats_path: Path | None = None, players_path: Path | None = None
+) -> pd.DataFrame:
+    """One row per man per matchday squad: started or on the bench, where, for
+    how long, with which cards. A man named on the sheet who never came on has
+    no row in the player table: zero minutes, no card."""
+    lineups_path, stats_path = lineups_path or LINEUPS_PATH, stats_path or PLAYER_STATS_PATH
+    players_path = players_path or PLAYERS_PATH
+    for path in (lineups_path, stats_path):
+        if not path.exists():
+            raise LineupRecordUnusable(f"{path.name} is not on disk (run scripts.data.build_espn_record)")
+    squads = pd.read_parquet(lineups_path)
+    missing = [c for c in _SQUAD_COLS if c not in squads.columns]
+    if missing:
+        raise LineupRecordUnusable(f"{lineups_path.name} has no column {', '.join(missing)}")
+    # a column the file does not have is named here, not left to "no predicted eleven"
+    have = set(pq.read_schema(stats_path).names)
+    gone = [c for c in _STAT_KEYS + _STAT_COLS if c not in have]
+    if gone:
+        raise LineupRecordUnusable(
+            f"{stats_path.name} has no column {', '.join(gone)} (run scripts.data.build_espn_record --full)"
+        )
+    stats = pd.read_parquet(stats_path, columns=list(_STAT_KEYS + _STAT_COLS))
+    listed = None
+    if players_path.exists():
+        try:
+            listed = pd.read_parquet(players_path, columns=["player_id", "listed_position"])
+        except (OSError, ValueError, KeyError) as exc:
+            log.warning("line-ups: %s is unreadable (%s): a man no sheet gives a line has none", players_path.name, exc)
+    return squads_frame(squads, stats, listed)
+
+
+def squads_frame(squads: pd.DataFrame, stats: pd.DataFrame, listed: pd.DataFrame | None = None) -> pd.DataFrame:
+    """``listed``: the line each man's profile gives him (player_id,
+    listed_position). One sheet row in nine of a substitute has no line (ESPN
+    writes "SUB"); a man every sheet lists that way, a third keeper above all,
+    takes his profile's."""
+    squads = squads[list(_SQUAD_COLS)].drop_duplicates(["match_id", "team", "player_id"]).copy()
+    if listed is not None and len(listed):
+        profile = listed.drop_duplicates("player_id").set_index("player_id")["listed_position"]
+        squads["listed_position"] = squads["player_id"].map(profile)
+    else:
+        squads["listed_position"] = None
+    squads["date"] = pd.to_datetime(squads["date"])
+    squads["started"] = (squads["role"] == "starter").astype(float)
+    stats = stats.drop_duplicates(["match_id", "team", "player_id"])
+    squads = squads.merge(stats, on=["match_id", "team", "player_id"], how="left")
+    for col in _STAT_COLS:
+        # a blank ``second_yellow`` (a match with no key events) leaves the caution counted
+        squads[col] = pd.to_numeric(squads[col], errors="coerce").fillna(0.0)
+    # A caution that counts toward the ban, and the man's running count of them in
+    # the season, that match included. The count is HIS, not the club's: a man who
+    # changes club in January keeps it (29 bans since 2017-18 fell on a count a
+    # club-by-club tally had lower, and none of those men started the next match).
+    squads["caution"] = np.where(squads["second_yellow"] > 0, 0.0, squads["yellow_cards"])
+    in_order = squads.sort_values(["date", "match_id"], kind="stable")
+    squads["season_cautions"] = in_order.groupby(["season", "player_id"])["caution"].cumsum()
+    sides = squads.drop_duplicates(["match_id", "team"])[["match_id", "team"]]
+    pairs = sides.merge(sides, on="match_id", suffixes=("", "_other"))
+    pairs = pairs[pairs["team"] != pairs["team_other"]].rename(columns={"team_other": "opponent"})
+    return squads.merge(pairs.drop_duplicates(["match_id", "team"]), on=["match_id", "team"], how="left")
+
+
+_CUP_COLS = (
+    "match_id",
+    "season",
+    "date",
+    "competition",
+    "team",
+    "player_id",
+    "player_name",
+    "shirt_number",
+    "role",
+    "position",
+    "minutes",
+)
+
+
+def is_competitive(competition: Any) -> bool:
+    """A cup tie or a European night, as against a friendly or a summer
+    tournament: an eleven is rotated around the first, and the second only
+    says who the club has."""
+    slug = str(competition or "")
+    return slug.startswith(("uefa.", "fifa.")) or slug in ("ita.coppa_italia", "ita.super_cup")
+
+
+def load_cup_sheets(path: Path | None = None, players_path: Path | None = None) -> pd.DataFrame | None:
+    """One row per man per squad of a match outside the league (cup, Europe,
+    friendly), from ``cup_lineups.parquet``. None when the table cannot be
+    read: the cup inputs of every row are then blank, and the log says why."""
+    path, players_path = path or CUP_LINEUPS_PATH, players_path or PLAYERS_PATH
+    if not path.exists():
+        log.warning("line-ups: %s is not on disk: no sheet outside the league is read", path.name)
+        return None
+    try:
+        cups = pd.read_parquet(path)
+    except (OSError, ValueError) as exc:
+        log.warning("line-ups: %s is unreadable (%s): no sheet outside the league is read", path.name, exc)
+        return None
+    missing = [c for c in _CUP_COLS if c not in cups.columns]
+    if missing:
+        log.warning("line-ups: %s has no column %s: no sheet outside the league is read", path.name, ", ".join(missing))
+        return None
+    listed = None
+    if players_path.exists():
+        try:
+            listed = pd.read_parquet(players_path, columns=["player_id", "listed_position"])
+        except (OSError, ValueError, KeyError):
+            listed = None
+    return cup_frame(cups, listed)
+
+
+def cup_frame(cups: pd.DataFrame, listed: pd.DataFrame | None = None) -> pd.DataFrame:
+    cups = cups.loc[cups["player_id"].notna() & cups["team"].notna(), list(_CUP_COLS)].copy()
+    cups["player_id"] = cups["player_id"].astype("int64")
+    cups = cups.drop_duplicates(["match_id", "team", "player_id"])
+    cups["date"] = pd.to_datetime(cups["date"])
+    cups["started"] = (cups["role"] == "starter").astype(float)
+    cups["minutes"] = pd.to_numeric(cups["minutes"], errors="coerce").fillna(0.0)
+    cups["friendly"] = ~cups["competition"].map(is_competitive).astype(bool)
+    if listed is not None and len(listed):
+        profile = listed.drop_duplicates("player_id").set_index("player_id")["listed_position"]
+        cups["listed_position"] = cups["player_id"].map(profile)
+    else:
+        cups["listed_position"] = None
+    return cups
+
+
+@dataclass
+class PressSheet:
+    """What one capture of the press's probable line-ups said of one club's
+    match: each man's role on the page and, where two men were given a share of
+    one place, his share of it."""
+
+    captured_at: pd.Timestamp
+    lead_h: float  # hours from the capture to the kickoff
+    formation: str | None
+    roles: dict[int, tuple[str, float | None]]  # player id -> (starter / bench / out / banned / other, his share)
+    eleven: list[
+        dict[str, Any]
+    ]  # the page's eleven as written: name, number, player_id (None when the record cannot name him)
+
+    @property
+    def identified(self) -> int:
+        return sum(1 for man in self.eleven if man.get("player_id") is not None)
+
+
+class PressIndex:
+    """The press table by match and club (``scripts/data/press_lineups.py``).
+
+    A capture is used only when the record can name at least
+    ``PRESS_MIN_IDENTIFIED`` of its eleven: half an eleven read as a whole one
+    says the other half was dropped."""
+
+    def __init__(self, table: pd.DataFrame) -> None:
+        table = table.sort_values("captured_at", kind="stable").reset_index(drop=True)
+        self._table = table
+        self._at: dict[tuple[int, str], dict[Any, np.ndarray]] = {}
+        for key, idx in table.groupby(["match_id", "team", "captured_at"], sort=False).indices.items():
+            pair: Any = key
+            self._at.setdefault((int(pair[0]), str(pair[1])), {})[pair[2]] = np.asarray(idx)
+        kick = table.drop_duplicates(["match_id", "team"])
+        self._kickoff = {(int(r.match_id), str(r.team)): r.kickoff_utc for r in _each(kick)}
+        # the distances from the kickoff each club-match was read at (the gate scores each band on its own)
+        self._bands: dict[tuple[int, str], set[tuple[float, float]]] = {}
+        for r in _each(table.drop_duplicates(["match_id", "team", "captured_at"])):
+            band = _band_of(float(r.lead_h))
+            if band is not None:
+                self._bands.setdefault((int(r.match_id), str(r.team)), set()).add(band)
+        self._made: dict[tuple[int, str, Any], PressSheet | None] = {}
+
+    def __len__(self) -> int:
+        return len(self._at)
+
+    @property
+    def club_matches(self) -> list[tuple[int, str]]:
+        return list(self._at)
+
+    def played(self, now: Any = None) -> int:
+        """The readings a backtest can score or learn from: one per played
+        club-match per distance from the kickoff it was read at
+        (``PRESS_LEAD_BANDS_H``). A page of the eve recovered for a match that
+        already had one of three days out is a reading more: the eve's verdict
+        is counted on it. A fixture still to play is none."""
+        at = pd.Timestamp(now_utc() if now is None else now)
+        at = at.tz_localize("UTC") if at.tzinfo is None else at.tz_convert("UTC")
+        return sum(len(self._bands.get(key, ())) for key, kickoff in self._kickoff.items() if pd.Timestamp(kickoff) < at)
+
+    def _sheet(self, match_id: int, team: str, stamp: Any) -> PressSheet | None:
+        key = (match_id, team, stamp)
+        if key not in self._made:
+            rows = self._table.iloc[self._at[(match_id, team)][stamp]]
+            roles: dict[int, tuple[str, float | None]] = {}
+            eleven = []
+            for r in _each(rows):
+                pid = None if pd.isna(r.player_id) else int(r.player_id)
+                if r.role == "starter":
+                    eleven.append(
+                        {"name": r.name, "number": None if pd.isna(r.number) else int(r.number), "player_id": pid}
+                    )
+                if pid is not None and pid not in roles:
+                    roles[pid] = (str(r.role), None if pd.isna(r.ballot_pct) else float(r.ballot_pct) / 100.0)
+            sheet = PressSheet(
+                captured_at=pd.Timestamp(stamp),
+                lead_h=float(cast(float, rows["lead_h"].iat[0])),
+                formation=(lambda f: str(f) if isinstance(f, str) and f else None)(rows["formation"].iat[0]),
+                roles=roles,
+                eleven=eleven,
+            )
+            self._made[key] = sheet if len(eleven) == 11 and sheet.identified >= PRESS_MIN_IDENTIFIED else None
+        return self._made[key]
+
+    def sheets(self, match_id: int, team: str) -> list[PressSheet]:
+        """Every usable capture of the club's match, oldest first."""
+        stamps = self._at.get((int(match_id), str(team)), {})
+        made = (self._sheet(int(match_id), str(team), stamp) for stamp in stamps)
+        return [sheet for sheet in made if sheet is not None]
+
+    def latest(self, match_id: int, team: str, before: Any = None) -> PressSheet | None:
+        """The newest usable capture (taken before ``before``, when given)."""
+        usable = [s for s in self.sheets(match_id, team) if before is None or s.captured_at < before]
+        return usable[-1] if usable else None
+
+    def for_training(self, match_id: int, team: str) -> list[PressSheet]:
+        """Of the match's captures, the newest in each band of
+        ``PRESS_LEAD_BANDS_H``, newest first: a fixture is served days ahead on
+        an early capture and on the eve on a late one, and both are trained."""
+        usable = self.sheets(match_id, team)
+        out = []
+        for lo, hi in PRESS_LEAD_BANDS_H:
+            inside = [s for s in usable if lo <= s.lead_h < hi]
+            if inside:
+                out.append(inside[-1])
+        return out
+
+    def for_fixture(self, team: str, day: pd.Timestamp, now: pd.Timestamp | None = None) -> PressSheet | None:
+        """The newest usable capture of the club's fixture on ``day``."""
+        for (match_id, club), kickoff in self._kickoff.items():
+            if club == team and abs((pd.Timestamp(kickoff).tz_convert(None).normalize() - day.normalize()).days) <= 1:
+                return self.latest(match_id, club, before=now)
+        return None
+
+
+def load_press(path: Path | None = None) -> PressIndex | None:
+    """The press table as an index, or None when it is not on disk or cannot
+    be read (the log says which)."""
+    path = path or PRESS_PATH
+    if not path.exists():
+        return None
+    try:
+        table = pd.read_parquet(path)
+    except (OSError, ValueError) as exc:
+        log.warning("line-ups: %s is unreadable (%s): the press is not read", path.name, exc)
+        return None
+    need = ("captured_at", "match_id", "kickoff_utc", "lead_h", "team", "formation", "name", "number", "player_id", "role", "ballot_pct")  # fmt: skip
+    missing = [c for c in need if c not in table.columns]
+    if missing:
+        log.warning("line-ups: %s has no column %s: the press is not read", path.name, ", ".join(missing))
+        return None
+    return PressIndex(table) if len(table) else None
+
+
+@dataclass
+class ClubHistory:
+    """One club's squads as matrices, matches down and men across, in date order."""
+
+    team: str
+    matches: pd.DataFrame  # match_id, date, season, formation, opponent
+    players: np.ndarray  # player ids, one per column
+    names: dict[int, str]
+    shirts: dict[int, float]
+    started: np.ndarray
+    in_squad: np.ndarray
+    minutes: np.ndarray  # raw minutes
+    goals: np.ndarray
+    xg: np.ndarray
+    red: np.ndarray
+    yellow: np.ndarray  # a caution that counts toward the ban (not one of a sending-off's two)
+    season_yellows: np.ndarray  # the man's running count of those in the season (any club), that match included
+    line_before: np.ndarray  # (n + 1) x men: his line as last listed BEFORE that match (his profile's until a sheet gives one)
+    slot: np.ndarray  # where he started (ESPN's place), "" when he did not
+    # the club's matches outside the league, in date order (none on file: no rows)
+    cup_days: np.ndarray  # datetime64[D]
+    cup_friendly: np.ndarray  # a friendly or a summer tournament
+    cup_started: np.ndarray  # ties x men
+    cup_named: np.ndarray
+    cup_minutes: np.ndarray
+    cup_seasons: frozenset[str]  # the seasons the sheets on file cover, any club: a row of another has blank cup inputs
+
+    def __post_init__(self) -> None:
+        self.column: dict[int, int] = {int(p): j for j, p in enumerate(self.players)}
+        self.index_of: dict[int, int] = {int(m): i for i, m in enumerate(self.matches["match_id"])}
+
+    @classmethod
+    def build(
+        cls,
+        team: str,
+        rows: pd.DataFrame,
+        cups: pd.DataFrame | None = None,
+        cup_seasons: frozenset[str] = frozenset(),
+    ) -> ClubHistory:
+        matches = (
+            rows.groupby("match_id", as_index=False)
+            .agg(
+                date=("date", "first"),
+                season=("season", "first"),
+                formation=("formation", "first"),
+                opponent=("opponent", "first"),
+            )
+            .sort_values(["date", "match_id"])
+            .reset_index(drop=True)
+        )
+        players = rows["player_id"].unique()
+        if cups is not None and len(cups):
+            # a man the club has named only outside the league so far (a signing in his first friendlies)
+            players = np.concatenate([players, np.setdiff1d(cups["player_id"].unique(), players)])
+        column = {p: j for j, p in enumerate(players)}
+        r = rows["match_id"].map({m: i for i, m in enumerate(matches["match_id"])}).to_numpy()
+        c = rows["player_id"].map(column).to_numpy()
+        n, m = len(matches), len(players)
+
+        def grid(values: np.ndarray, dtype: Any = float) -> np.ndarray:
+            out = np.zeros((n, m), dtype=dtype)
+            out[r, c] = values
+            return out
+
+        yellow = grid(rows["caution"].to_numpy())
+        season_yellows = grid(rows["season_cautions"].to_numpy())
+        seasons = matches["season"].to_numpy()
+        for season in pd.unique(seasons):
+            # a match he was not named for carries the count he had (it never falls within a season)
+            idx = np.flatnonzero(seasons == season)
+            season_yellows[idx] = np.maximum.accumulate(season_yellows[idx], axis=0)
+        line = grid(rows["position"].map(_LINE_CODE).fillna(0).to_numpy(int), dtype=int)
+        line_before = np.zeros((n + 1, m), dtype=int)
+        for i in range(n):
+            line_before[i + 1] = np.where(line[i] > 0, line[i], line_before[i])
+        slot = np.full((n, m), "", dtype=object)
+        slot[r, c] = np.where(rows["started"].to_numpy() > 0, rows["position_detail"].fillna("").to_numpy(), "")
+        latest = rows.sort_values("date").drop_duplicates("player_id", keep="last").set_index("player_id")
+        names = {int(r.Index): str(r.player_name) for r in _each(latest)}
+        shirts = {int(r.Index): float(r.shirt_number) for r in _each(latest)}
+        if "listed_position" in latest.columns:
+            profile = latest["listed_position"].reindex(players).map(_LINE_CODE).fillna(0).to_numpy(int)
+            line_before = np.where(line_before > 0, line_before, profile[None, :])
+        cup_days = np.array([], dtype="datetime64[D]")
+        cup_friendly = np.array([], dtype=bool)
+        cup_started = cup_named = cup_minutes = np.zeros((0, m))
+        if cups is not None and len(cups):
+            ties = (
+                cups.groupby("match_id", as_index=False)
+                .agg(date=("date", "first"), friendly=("friendly", "first"))
+                .sort_values(["date", "match_id"])
+                .reset_index(drop=True)
+            )
+            cr = cups["match_id"].map({t: i for i, t in enumerate(ties["match_id"])}).to_numpy()
+            cc = cups["player_id"].map(column).to_numpy()
+            cup_started, cup_named, cup_minutes = (np.zeros((len(ties), m)) for _ in range(3))
+            cup_started[cr, cc] = cups["started"].to_numpy()
+            cup_named[cr, cc] = 1.0
+            cup_minutes[cr, cc] = cups["minutes"].to_numpy()
+            cup_days = ties["date"].to_numpy().astype("datetime64[D]")
+            cup_friendly = ties["friendly"].to_numpy(bool)
+            newest = cups.sort_values("date").drop_duplicates("player_id", keep="last").set_index("player_id")
+            for row in _each(newest):
+                pid = int(row.Index)
+                if pid in names:
+                    continue
+                names[pid] = str(row.player_name)
+                shirts[pid] = float(row.shirt_number) if pd.notna(row.shirt_number) else float("nan")
+            # the line of a man no league sheet has listed: his profile's, else the one his last sheet outside it gave
+            theirs = newest["listed_position"].where(newest["listed_position"].notna(), newest["position"])
+            fallback = theirs.reindex(players).map(_LINE_CODE).fillna(0).to_numpy(int)
+            line_before = np.where(line_before > 0, line_before, fallback[None, :])
+        return cls(
+            team=team,
+            matches=matches,
+            players=players,
+            names=names,
+            shirts=shirts,
+            started=grid(rows["started"].to_numpy()),
+            in_squad=grid(np.ones(len(rows))),
+            minutes=grid(rows["minutes"].to_numpy()),
+            goals=grid(rows["goals"].to_numpy()),
+            xg=grid(rows["xg"].to_numpy()),
+            red=grid((rows["red_cards"].to_numpy() > 0).astype(float)),
+            yellow=yellow,
+            season_yellows=season_yellows,
+            line_before=line_before,
+            slot=slot,
+            cup_days=cup_days,
+            cup_friendly=cup_friendly,
+            cup_started=cup_started,
+            cup_named=cup_named,
+            cup_minutes=cup_minutes,
+            cup_seasons=cup_seasons,
+        )
+
+    def rows(
+        self,
+        hist_end: int,
+        *,
+        season: str,
+        rest_days: float,
+        labels_at: int | None = None,
+        day: Any = None,
+        known_before: Any = None,
+        press: PressSheet | None = None,
+    ) -> pd.DataFrame:
+        """A row per candidate for the club's fixture on ``day``, built on the
+        club's matches before ``hist_end`` and on nothing later.
+
+        The candidates are the men the club named in its last ``WINDOW`` league
+        matches, the men it named outside the league in the last
+        ``CUP_CANDIDATE_DAYS`` (a signing in his first friendlies), and the men
+        the press names who have been on a sheet of the club's before.
+
+        The match being predicted is ``labels_at`` when it has been played (its
+        sheet is the label and nothing else of it is read) and not in the
+        record at all when served. ``season`` and ``rest_days`` are the
+        fixture's own: its season, and the days from the club's previous
+        fixture to it. A sheet outside the league is read when it is dated
+        before ``known_before`` (the fixture's day by default; for the match
+        after next, the day of the match between, which is not played yet).
+        With no ``day`` the cup inputs are blank; with no ``press`` the press
+        inputs are."""
+        lo = max(0, hist_end - WINDOW)
+        if hist_end <= lo:
+            return pd.DataFrame()
+        weights = DECAY ** np.arange(hist_end - 1 - lo, -1, -1.0)
+        total = weights.sum()
+        named = self.in_squad[lo:hist_end]
+        is_candidate = named.any(axis=0)
+        target = cutoff = None
+        if day is not None:
+            target = np.datetime64(pd.Timestamp(day), "D")
+            cutoff = np.datetime64(pd.Timestamp(known_before), "D") if known_before is not None else target
+            lately = (self.cup_days < cutoff) & (self.cup_days >= target - np.timedelta64(CUP_CANDIDATE_DAYS, "D"))
+            if lately.any():
+                is_candidate = is_candidate | (self.cup_named[lately].sum(axis=0) > 0)
+        if press is not None:
+            seen = self.in_squad[:hist_end].sum(axis=0) > 0
+            if cutoff is not None and len(self.cup_days):
+                seen = seen | (self.cup_named[self.cup_days < cutoff].sum(axis=0) > 0)
+            for pid, (role, _share) in press.roles.items():
+                j = self.column.get(pid)
+                if j is not None and seen[j] and role in ("starter", "bench"):
+                    is_candidate[j] = True
+        cand = np.flatnonzero(is_candidate)
+        if not len(cand):
+            return pd.DataFrame()
+        w = weights[:, None]
+        last = hist_end - 1
+        seasons = self.matches["season"].to_numpy()
+        started, minutes = self.started, self.minutes
+        # A ban is served in the club's next match, and the one earned in the last
+        # round is served in the next season's first (34 cautions and 18 red cards
+        # since 2017-18, none started the opener: `into_next_season` in the gate
+        # file; the first version dropped the caution's ban at the season's end and
+        # kept the red card's). A club back after a season elsewhere served it there.
+        carries = float(seasons[last] == season or _follows(season, seasons[last]))
+        line = self.line_before[hist_end, cand]
+        in_window = named[:, cand]
+        ever_named = in_window.any(axis=0)
+        named_weight = (w * in_window).sum(0)
+        this_season = np.flatnonzero(seasons[:hist_end] == season)
+        slow_lo = max(0, hist_end - SLOW_WINDOW)
+        slow = SLOW_DECAY ** np.arange(hist_end - 1 - slow_lo, -1, -1.0)
+        newest_first = started[lo:hist_end, cand][::-1] > 0
+        on_bench = (in_window[::-1] > 0) & ~newest_first
+        when_started = started[lo:hist_end, cand] > 0
+        played_as_starter = np.where(when_started, np.clip(minutes[lo:hist_end, cand], 0, 90), 0.0).sum(0)
+        times_started = when_started.sum(0)
+        out = pd.DataFrame(
+            {
+                "team": self.team,
+                "player_id": self.players[cand],
+                "ew_start": (w * started[lo:hist_end, cand]).sum(0) / total,
+                "ew_squad": named_weight / total,
+                "ew_min": (w * np.clip(minutes[lo:hist_end, cand], 0, 90) / 90.0).sum(0) / total,
+                "last_start": started[last, cand],
+                "last_squad": self.in_squad[last, cand],
+                "last_min": np.clip(minutes[last, cand], 0, 90) / 90.0,
+                "start2": started[last - 1, cand] if last >= 1 else 0.0,
+                # squads in a row he has just missed: all of them for a man named only outside the league
+                "absent": np.where(ever_named, in_window[::-1].argmax(axis=0), len(in_window)).astype(float),
+                "rest_days": float(min(max(rest_days, 0.0), REST_CAP_DAYS)),
+                "short_rest": float(rest_days <= SHORT_REST_DAYS),
+                "long_gap": float(rest_days > LONG_GAP_DAYS),
+                "prev_share": float((weights * (seasons[lo:hist_end] != season)).sum() / total),
+                "k_hist": float(hist_end - lo),
+                "gk": (line == 1).astype(float),
+                "line_d": (line == 2).astype(float),
+                "line_m": (line == 3).astype(float),
+                "line_f": (line == 4).astype(float),
+                "red_last": self.red[last, cand] * carries,
+                "red_before": self.red[last - 1, cand] if last >= 1 else 0.0,
+                "yel_ban": ((self.yellow[last, cand] > 0) & is_ban_count(self.season_yellows[last, cand])) * carries,
+                # the season so far, a slower average, runs
+                "seas_k": float(len(this_season)),
+                "seas_start": started[this_season][:, cand].mean(0) if len(this_season) else np.nan,
+                "seas_squad": self.in_squad[this_season][:, cand].mean(0) if len(this_season) else np.nan,
+                "slow_start": (slow[:, None] * started[slow_lo:hist_end, cand]).sum(0) / slow.sum(),
+                "slow_squad": (slow[:, None] * self.in_squad[slow_lo:hist_end, cand]).sum(0) / slow.sum(),
+                "start_when_named": np.where(
+                    ever_named, (w * started[lo:hist_end, cand]).sum(0) / np.maximum(named_weight, 1e-9), np.nan
+                ),
+                "starts3": started[max(0, hist_end - 3) : hist_end, cand].sum(0),
+                "starts5": started[max(0, hist_end - 5) : hist_end, cand].sum(0),
+                "streak_start": np.where(newest_first.all(0), len(newest_first), (~newest_first).argmax(0)).astype(
+                    float
+                ),
+                "streak_bench": np.where(on_bench.all(0), len(on_bench), (~on_bench).argmax(0)).astype(float),
+                "min_when_started": np.where(
+                    times_started > 0, played_as_starter / np.maximum(times_started, 1) / 90.0, np.nan
+                ),
+                # the club's last league match
+                "last_goals": self.goals[last, cand],
+                "last_sub_on": (
+                    (self.in_squad[last, cand] > 0) & (started[last, cand] == 0) & (minutes[last, cand] > 0)
+                ).astype(float),
+                "last_unused": ((self.in_squad[last, cand] > 0) & (minutes[last, cand] == 0)).astype(float),
+                "last_off_early": ((started[last, cand] > 0) & (minutes[last, cand] < 46)).astype(float),
+                "xg10": self.xg[lo:hist_end, cand].sum(0),
+            }
+        )
+        for name, values in self._cup_inputs(cand, hist_end, season, target, cutoff).items():
+            out[name] = values
+        for name, values in self._press_inputs(cand, press).items():
+            out[name] = values
+        if labels_at is not None:
+            out["y"] = self.started[labels_at, cand]
+        return out
+
+    def _cup_inputs(
+        self, cand: np.ndarray, hist_end: int, season: str, target: Any, cutoff: Any
+    ) -> dict[str, np.ndarray]:
+        """Who played the club's matches outside the league before ``cutoff``.
+
+        Blank for a season the sheets on file do not cover: no cup tie and "no
+        sheet on file" are different things. The pre-season inputs are blank
+        outside a summer."""
+        out = {name: np.full(len(cand), np.nan) for name in _CUPS + _PRESEASON}
+        if target is None or season not in self.cup_seasons:
+            return out
+        dates = self.matches["date"].to_numpy().astype("datetime64[D]")
+        last_league = dates[hist_end - 1]
+        read = np.flatnonzero(
+            (self.cup_days < cutoff) & (self.cup_days >= target - np.timedelta64(CUP_LOOKBACK_DAYS, "D"))
+        )
+        ties = read[~self.cup_friendly[read]]
+        tie_days = self.cup_days[ties]
+        tie_start = self.cup_started[ties][:, cand]
+        tie_min = np.clip(self.cup_minutes[ties][:, cand], 0, 120)
+        tie_named = self.cup_named[ties][:, cand]
+        between = np.flatnonzero(tie_days > last_league)
+        out["mid_n"][:] = float(len(between))
+        if len(between):
+            newest = between[-1]
+            out["mid_start"] = tie_start[newest]
+            out["mid_min"] = tie_min[newest] / 90.0
+            out["mid_named"] = tie_named[newest]
+            out["mid_any_start"] = tie_start[between].max(0)
+        # every competition together: the last league matches and the ties, in date order
+        lo = max(0, hist_end - ALL_COMPS_LEAGUE)
+        days = np.concatenate([dates[lo:hist_end], tie_days])
+        order = np.argsort(days, kind="stable")
+        days = days[order]
+        all_start = np.vstack([self.started[lo:hist_end, cand], tie_start])[order]
+        all_min = np.vstack([np.clip(self.minutes[lo:hist_end, cand], 0, 120), tie_min])[order]
+        all_named = np.vstack([self.in_squad[lo:hist_end, cand], tie_named])[order]
+        age = (target - days).astype(int)
+        out["min_7d"] = all_min[age <= 7].sum(0) / 90.0
+        out["min_14d"] = all_min[age <= 14].sum(0) / 90.0
+        out["starts_all3"] = all_start[-3:].sum(0)
+        out["named_all3"] = all_named[-3:].sum(0)
+
+        def days_since(happened: np.ndarray) -> np.ndarray:
+            newest_at = len(age) - 1 - happened[::-1].argmax(0)
+            return np.minimum(np.where(happened.any(0), age[newest_at], NO_START_DAYS), NO_START_DAYS).astype(float)
+
+        out["days_since_start"] = days_since(all_start > 0)
+        out["days_since_played"] = days_since(all_min > 0)
+        if (target - last_league).astype(int) > PRESEASON_GAP_DAYS:
+            summer = read[self.cup_friendly[read] & ((target - self.cup_days[read]).astype(int) <= PRESEASON_DAYS)]
+            out["pre_n"][:] = float(len(summer))
+            if len(summer):
+                weight = PRESEASON_DECAY ** np.arange(len(summer) - 1, -1, -1.0)
+                share = weight[:, None] / weight.sum()
+                out["pre_start"] = (share * self.cup_started[summer][:, cand]).sum(0)
+                out["pre_min"] = (share * np.clip(self.cup_minutes[summer][:, cand], 0, 120)).sum(0) / 90.0
+                out["pre_named"] = (share * self.cup_named[summer][:, cand]).sum(0)
+                out["pre_last_start"] = self.cup_started[summer[-1], cand]
+        return out
+
+    def _press_inputs(self, cand: np.ndarray, press: PressSheet | None) -> dict[str, np.ndarray]:
+        """What the page said of each candidate; blank with no capture."""
+        out = {name: np.full(len(cand), np.nan) for name in _PRESS}
+        if press is None:
+            return out
+        for name in _PRESS:
+            out[name][:] = 0.0
+        out["pr_lead_h"][:] = float(min(max(press.lead_h, 0.0), PRESS_LEAD_CAP_H))
+        for a, pid in enumerate(self.players[cand]):
+            said = press.roles.get(int(pid))
+            if said is None:
+                continue
+            role, share = said
+            out["pr_listed"][a] = 1.0
+            if role == "starter":
+                out["pr_xi"][a] = 1.0
+                out["pr_share"][a] = 1.0 if share is None else share
+            elif role == "bench":
+                out["pr_bench"][a] = 1.0
+                out["pr_share"][a] = 0.0 if share is None else share
+            elif role in ("out", "banned"):
+                out["pr_out"][a] = 1.0
+        return out
+
+
+def cup_seasons_on_file(cups: pd.DataFrame | None) -> frozenset[str]:
+    return (
+        frozenset(str(s) for s in cups["season"].dropna().unique()) if cups is not None and len(cups) else frozenset()
+    )
+
+
+def club_histories(squads: pd.DataFrame, cups: pd.DataFrame | None = None) -> dict[str, ClubHistory]:
+    """``cups``: the sheets outside the league (``load_cup_sheets``); without
+    them every cup input is blank."""
+    covered = cup_seasons_on_file(cups)
+    theirs = dict(iter(cups.groupby("team"))) if cups is not None and len(cups) else {}
+    return {
+        str(team): ClubHistory.build(str(team), rows, theirs.get(str(team)), covered)
+        for team, rows in squads.groupby("team")
+    }
+
+
+def training_rows(
+    histories: dict[str, ClubHistory],
+    horizon: int = NEXT,
+    train_from: str = TRAIN_FROM,
+    press: PressIndex | None = None,
+) -> pd.DataFrame:
+    """Every played club-match from ``train_from`` on as the rows it would have
+    been served on: for ``AFTER``, with the match before it not yet played.
+
+    With ``press`` (the next match only: the page lists one round), a
+    club-match the press was captured for is one set of rows per capture kept
+    (``PressIndex.for_training``), each weighing ``w`` = one over their number;
+    ``capture`` is 0 for the newest, the row the last run before a kickoff
+    serves, and blank for a club-match with no capture."""
+    parts = []
+    for hist in histories.values():
+        dates = hist.matches["date"].to_numpy()
+        seasons = hist.matches["season"].to_numpy()
+        ids = hist.matches["match_id"].to_numpy()
+        for i in range(horizon, len(ids)):
+            if seasons[i] < train_from:
+                continue
+            rest = (dates[i] - dates[i - 1]) / np.timedelta64(1, "D")
+            sheets: list[PressSheet | None] = [None]
+            if press is not None and horizon == NEXT:
+                sheets = [*press.for_training(int(ids[i]), hist.team)] or [None]
+            for rank, sheet in enumerate(sheets):
+                rows = hist.rows(
+                    i - (horizon - 1),
+                    season=seasons[i],
+                    rest_days=float(rest),
+                    labels_at=i,
+                    day=dates[i],
+                    known_before=dates[i - (horizon - 1)],
+                    press=sheet,
+                )
+                if len(rows):
+                    rows["match_id"], rows["season"] = ids[i], seasons[i]
+                    rows["w"] = 1.0 / len(sheets)
+                    rows["capture"] = float(rank) if sheet is not None else np.nan
+                    parts.append(rows)
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
+class StartModel:
+    """The fitted classifier, with the inputs it could be fitted on: one that
+    is blank on every training row (no sheet outside the league on file, say)
+    has nothing to split on and is left out."""
+
+    def __init__(self, model: Any, keep: np.ndarray) -> None:
+        self.model, self.keep = model, keep
+
+    def predict_proba(self, x: np.ndarray) -> np.ndarray:
+        return self.model.predict_proba(x[:, self.keep])
+
+
+def fit_start_model(rows: pd.DataFrame, horizon: int = NEXT, features: list[str] | None = None) -> StartModel:
+    from sklearn.ensemble import HistGradientBoostingClassifier
+
+    x = rows[features or FEATURES[horizon]].to_numpy(float)
+    keep = ~np.isnan(x).all(axis=0)
+    model = HistGradientBoostingClassifier(max_depth=6, max_iter=400, learning_rate=0.04, random_state=0)
+    weight = rows["w"].to_numpy(float) if "w" in rows.columns else None
+    return StartModel(model.fit(x[:, keep], rows["y"].to_numpy(int), sample_weight=weight), keep)
+
+
+def start_probabilities(
+    model, rows: pd.DataFrame, horizon: int = NEXT, features: list[str] | None = None
+) -> np.ndarray:
+    return model.predict_proba(rows[features or FEATURES[horizon]].to_numpy(float))[:, 1]
+
+
+def pick_eleven(rows: pd.DataFrame, prob: str = "p") -> pd.DataFrame:
+    """The likeliest keeper and the ten likeliest others, whatever their lines:
+    the pick when the club's shape has no eleven places on file."""
+    keeper = rows[rows["gk"] == 1].nlargest(1, prob)
+    return pd.concat([keeper, rows[rows["gk"] != 1].nlargest(11 - len(keeper), prob)])
+
+
+def _formation_slots(hist: ClubHistory, formation: str | None, before: int) -> list[str]:
+    """The eleven places of the club's latest match in that shape before
+    ``before``, keeper first."""
+    if not formation:
+        return []
+    for i in range(before - 1, -1, -1):
+        if hist.matches["formation"].iat[i] != formation:
+            continue
+        slots = [s for s in hist.slot[i] if s]
+        if len(slots) == 11:
+            order = {"G": 0, "D": 1, "M": 2, "F": 3}
+            return sorted(slots, key=lambda s: order.get(_SLOT_LINE.get(s, "M"), 2))
+    return []
+
+
+def choose_eleven(hist: ClubHistory, before: int, rows: pd.DataFrame, formation: str | None) -> dict[int, str | None]:
+    """{player id: his place}: the eleven that fill the shape's places with the
+    most start probability, one man a place, each in a line he has started in
+    lately (his listed line when he has not started).
+
+    The likeliest keeper and ten likeliest others often make no team: four
+    centre-backs for a back three, and one of them drawn at centre-forward.
+    Measured walk-forward on 1,784 club-matches, of the eleven that started:
+    8.63 right picking freely, 8.62 holding every man to his lines, 8.41 when
+    "his line" was the one ESPN listed last (a wing-back is D one week and M
+    the next). A place nobody fits goes to the likeliest man left, at
+    ``OUT_OF_LINE`` of his probability. Among men who fit, the place is the
+    one each held most often."""
+    slots = _formation_slots(hist, formation, before)
+    ids = rows["player_id"].to_numpy()
+    if len(slots) != 11 or len(ids) < 11:
+        return {int(pid): None for pid in pick_eleven(rows)["player_id"]}
+    from scipy.optimize import linear_sum_assignment
+
+    prob = rows["p"].to_numpy(float)
+    held = hist.slot[max(0, before - SLOT_WINDOW) : before]
+    value = np.zeros((len(ids), 11))
+    for a, pid in enumerate(ids):
+        j = hist.column[int(pid)]
+        his = [s for s in held[:, j] if s]
+        listed = _CODE_LINE.get(int(hist.line_before[before, j]))
+        lines: set[str | None] = {_SLOT_LINE.get(s, "M") for s in his} or {listed}
+        for b, slot in enumerate(slots):
+            if (listed == "G") != (slot == "G"):
+                value[a, b] = -10.0  # the keeper is in goal and nobody else is
+                continue
+            fits = _SLOT_LINE.get(slot, "M") in lines
+            value[a, b] = prob[a] * (1.0 if fits else OUT_OF_LINE) + 0.01 * his.count(slot) / max(len(held), 1)
+    men, places = linear_sum_assignment(-value)
+    return {int(ids[a]): slots[b] for a, b in zip(men, places)}
+
+
+# =============================================================================
+# THE BACKTEST
+# =============================================================================
+
+
+def _clustered_z(diff: np.ndarray, clusters: np.ndarray) -> float | None:
+    """z of a mean per-row difference with the club-match as the unit: the men
+    of one squad compete for the same eleven places."""
+    per = pd.Series(diff).groupby(pd.Series(clusters).to_numpy()).sum()
+    if len(per) < 2:
+        return None
+    sd = float(per.std(ddof=1))
+    return float(per.mean() / (sd / math.sqrt(len(per)))) if sd > 0 else None
+
+
+def _elevens_right(test: pd.DataFrame, histories: dict[str, ClubHistory], horizon: int) -> pd.Series:
+    """Of the eleven the predictor would have listed for each club-match, how
+    many started; indexed by (match_id, team)."""
+    right: dict[tuple[int, str], float] = {}
+    for key, club in test.groupby(["match_id", "team"], sort=False):
+        pair: Any = key  # (match_id, team)
+        hist = histories[str(pair[1])]
+        before = hist.index_of[int(pair[0])] - (horizon - 1)  # the last match the row was built on, plus one
+        eleven = choose_eleven(hist, before, club, predict_formation(hist, before)["predicted"])
+        right[(int(pair[0]), str(pair[1]))] = float(club.loc[club["player_id"].isin(list(eleven)), "y"].sum())
+    return pd.Series(right, dtype=float)
+
+
+def _paired_z(diff: pd.Series) -> float | None:
+    """z of a mean difference per club-match."""
+    if len(diff) < 2:
+        return None
+    sd = float(diff.std(ddof=1))
+    return float(diff.mean() / (sd / math.sqrt(len(diff)))) if sd > 0 else None
+
+
+def _score(test: pd.DataFrame, histories: dict[str, ClubHistory], horizon: int) -> dict:
+    y = test["y"].to_numpy()
+    p = test["p"].to_numpy()
+    again = test["last_start"].to_numpy()  # "the eleven that started last time start again"
+    brier, brier_last = float(((p - y) ** 2).mean()), float(((again - y) ** 2).mean())
+    brier_base = float(((test["base"].to_numpy() - y) ** 2).mean())
+    unit = (test["match_id"].astype(str) + "|" + test["team"]).to_numpy()
+    by_match = test.groupby(["match_id", "team"], sort=False)
+    right = _elevens_right(test, histories, horizon).tolist()
+    right_last = pd.Series([float(pick_eleven(club, "last_start")["y"].sum()) for _, club in by_match])
+    edges = [0.0, 0.02, 0.05, 0.15, 0.3, 0.5, 0.7, 0.85, 0.95, 1.0]
+    buckets = []
+    for lo, hi in zip(edges, edges[1:]):
+        inside = (p > lo) & (p <= hi) if lo > 0 else (p <= hi)
+        if inside.any():
+            buckets.append(
+                {
+                    "lo": lo,
+                    "hi": hi,
+                    "n": int(inside.sum()),
+                    "said": round(float(p[inside].mean()), 3),
+                    "started": round(float(y[inside].mean()), 3),
+                }
+            )
+    return {
+        "n": int(len(test)),
+        "club_matches": int(len(right)),
+        "base_rate": round(float(y.mean()), 4),
+        "brier": round(brier, 4),
+        "brier_last_eleven": round(brier_last, 4),
+        "brier_base": round(brier_base, 4),
+        "skill_vs_last_eleven": round(1 - brier / brier_last, 4) if brier_last > 0 else None,
+        "z_vs_last_eleven": (lambda z: round(z, 2) if z is not None else None)(
+            _clustered_z((again - y) ** 2 - (p - y) ** 2, unit)
+        ),
+        "eleven_right": round(float(np.mean(right)), 3),
+        "last_eleven_right": round(float(right_last.mean()), 3),
+        "sum_of_probabilities": round(float(by_match["p"].sum().mean()), 2),
+        "buckets": buckets,
+    }
+
+
+def _measured_bans(histories: dict[str, ClubHistory], train_from: str) -> dict:
+    """Of the men who started and were sent off, or took the caution that made
+    their season's count N, the share who started the club's next match of that
+    season. What ``YELLOW_BAN_COUNTS`` is held against: a count with five cases
+    or more is listed, so a ban the rule names and the record has not seen yet
+    is absent here, not confirmed."""
+    red: list[float] = []
+    by_count: dict[int, list[float]] = {}
+    carried: list[float] = []  # banned in a season's last round: did he start the next season's first match?
+    for hist in histories.values():
+        seasons = hist.matches["season"].to_numpy()
+        for i in range(len(seasons) - 1):
+            if seasons[i] < train_from:
+                continue
+            starters = hist.started[i] > 0
+            booked = starters & (hist.yellow[i] > 0) & (hist.red[i] == 0)
+            if seasons[i + 1] != seasons[i]:
+                if _follows(seasons[i + 1], seasons[i]):
+                    banned = starters & (hist.red[i] > 0) | booked & is_ban_count(hist.season_yellows[i])
+                    carried.extend(hist.started[i + 1, np.flatnonzero(banned)].tolist())
+                continue
+            for j in np.flatnonzero(starters & (hist.red[i] > 0)):
+                red.append(hist.started[i + 1, j])
+            for j in np.flatnonzero(booked):
+                by_count.setdefault(int(hist.season_yellows[i, j]), []).append(hist.started[i + 1, j])
+    return {
+        "red_card": {"n": len(red), "started_next": round(float(np.mean(red)), 3) if red else None},
+        "into_next_season": {
+            "n": len(carried),
+            "started_next": round(float(np.mean(carried)), 3) if carried else None,
+        },
+        "yellow_count": {
+            str(k): {"n": len(v), "started_next": round(float(np.mean(v)), 3)}
+            for k, v in sorted(by_count.items())
+            if len(v) >= 5
+        },
+        "ban_counts": [*YELLOW_BAN_COUNTS, f"every one after {YELLOW_BAN_COUNTS[-1]}"],
+    }
+
+
+def _formation_hit_rate(histories: dict[str, ClubHistory], train_from: str, press: PressIndex | None = None) -> dict:
+    """How often the rule names the shape the club lined up in; and, on the
+    club-matches the press was captured for, how often the page did, beside the
+    rule on the same matches."""
+    hits = n = 0
+    said = rule_same = page = 0
+    for hist in histories.values():
+        seasons = hist.matches["season"].to_numpy()
+        ids = hist.matches["match_id"].to_numpy()
+        for i in range(5, len(seasons)):
+            actual = hist.matches["formation"].iat[i]
+            if seasons[i] < train_from or not actual:
+                continue
+            n += 1
+            hit = int(predict_formation(hist, i)["predicted"] == actual)
+            hits += hit
+            sheet = press.latest(int(ids[i]), hist.team) if press is not None else None
+            if sheet is not None and sheet.formation:
+                said += 1
+                rule_same += hit
+                page += int(sheet.formation == actual)
+    out: dict[str, Any] = {"n": n, "hit_rate": round(hits / n, 4) if n else None}
+    if said:
+        out["press"] = {
+            "n": said,
+            "hit_rate": round(page / said, 4),
+            "rule_hit_rate_same_matches": round(rule_same / said, 4),
         }
-    return {"players": players, "club_friendlies": club_friendlies,
-            "season": str(df["season"].iloc[0]), "formations": formations}
+    return out
 
 
-def _load_season_incidents() -> pd.DataFrame:
-    """Load all match incidents (cards, goals, subs) for the current season."""
-    path = SOFASCORE_DIR / "match_incidents.parquet"
-    if not path.exists():
-        return pd.DataFrame()
-    df = pd.read_parquet(path)
-    return df
+PRESS_MIN_TRAIN_MATCHES = 200  # club-matches with a capture to learn the press from before a season is scored
+PRESS_REGATE_MORE = 20  # readings of played club-matches beyond what the gate measured: taken again
+PRESS_MIN_BAND_MATCHES = 100  # ... and scored at one distance from the kickoff before that distance has a verdict
 
 
-def _get_match_json(match_id: int) -> dict:
-    """Load a single match JSON file."""
-    season = "2025-2026"
-    path = MATCH_JSON_DIR / season / f"{match_id}.json"
-    if not path.exists():
-        # Try other season dirs
-        for d in MATCH_JSON_DIR.iterdir():
-            p = d / f"{match_id}.json"
-            if p.exists():
-                path = p
-                break
-        else:
-            return {}
-    with open(path) as f:
-        return json.load(f)
+def _press_own_elevens(
+    histories: dict[str, ClubHistory], press: PressIndex, keys: list[tuple[int, str]]
+) -> tuple[pd.Series, dict[str, list[float]]]:
+    """How the page did by itself on those club-matches, at its newest capture:
+    how many of its eleven started (a man the record cannot name counts as
+    wrong), and whether the men it listed in each role started."""
+    right: dict[tuple[int, str], float] = {}
+    by_role: dict[str, list[float]] = {"starter": [], "bench": [], "out": [], "banned": [], "other": []}
+    for match_id, team in keys:
+        hist = histories.get(team)
+        sheet = press.latest(match_id, team)
+        if hist is None or sheet is None or match_id not in hist.index_of:
+            continue
+        started = _who_started(hist, match_id)
+        right[(match_id, team)] = _page_right(sheet, started)
+        for pid, (role, _share) in sheet.roles.items():
+            by_role.setdefault(role, []).append(float(pid in started))
+    return pd.Series(right, dtype=float), by_role
 
 
-def _get_latest_match_ids(stats_df: pd.DataFrame, n: int = 1) -> dict:
-    """Get the latest n match_ids for each team.
+def _who_started(hist: ClubHistory, match_id: int) -> set[int]:
+    return {int(p) for p in hist.players[hist.started[hist.index_of[match_id]] > 0]}
 
-    Returns: {team: [match_id1, match_id2, ...]} ordered most recent first.
-    When n=1, returns {team: match_id} for backward compatibility.
-    """
-    if stats_df.empty:
+
+def _page_right(sheet: PressSheet, started: set[int]) -> float:
+    """How many of a capture's eleven started (a man the record cannot name counts as wrong)."""
+    return float(sum(1 for man in sheet.eleven if man["player_id"] in started))
+
+
+def _band_of(lead_h: float) -> tuple[float, float] | None:
+    return next((band for band in PRESS_LEAD_BANDS_H if band[0] <= lead_h < band[1]), None)
+
+
+def _press_by_lead(
+    histories: dict[str, ClubHistory], press: PressIndex, captures: pd.DataFrame, record_scored: pd.DataFrame
+) -> dict:
+    """The model that reads the press beside the record's at each distance from
+    the kickoff: every scored club-match on its newest capture INSIDE the band,
+    the row a run at that distance serves. A round's page is up four days out,
+    so most runs before a match read a capture older than its last one; the
+    whole-sample verdict scores the last one alone. A band ``ships`` on the
+    whole's own terms, with ``PRESS_MIN_BAND_MATCHES`` club-matches."""
+    out: dict[str, dict] = {}
+    for lo, hi in PRESS_LEAD_BANDS_H:
+        block: dict[str, Any] = {"lo": lo, "hi": hi, "club_matches": 0, "ships": False}
+        out[f"{lo:g}-{hi:g}h"] = block
+        part = captures[(captures["pr_lead_h"] >= lo) & (captures["pr_lead_h"] < hi)]
+        if not len(part):
+            continue
+        same = record_scored.merge(part[["match_id", "team"]].drop_duplicates(), on=["match_id", "team"])
+        both = part.merge(
+            same[["match_id", "team", "player_id", "p"]].rename(columns={"p": "p_record"}),
+            on=["match_id", "team", "player_id"],
+        )
+        if not len(both):
+            continue
+        y = both["y"].to_numpy()
+        unit = (both["match_id"].astype(str) + "|" + both["team"]).to_numpy()
+        with_press, record = (both["p"].to_numpy() - y) ** 2, (both["p_record"].to_numpy() - y) ** 2
+        z = _clustered_z(record - with_press, unit)
+        right, right_record = _elevens_right(part, histories, NEXT), _elevens_right(same, histories, NEXT)
+        own = []
+        for match_id, team in right.index:
+            sheet = next((s for s in press.for_training(match_id, team) if _band_of(s.lead_h) == (lo, hi)), None)
+            if sheet is not None:
+                own.append(_page_right(sheet, _who_started(histories[team], match_id)))
+        block.update(
+            {
+                "club_matches": len(right),
+                "eleven_right": round(float(right.mean()), 3),
+                "record_model_eleven_right": round(float(right_record.mean()), 3),
+                "own_eleven_right": round(float(np.mean(own)), 3) if own else None,
+                "brier": round(float(with_press.mean()), 4),
+                "record_model_brier": round(float(record.mean()), 4),
+                "z_vs_record_model": round(z, 2) if z is not None else None,
+                "ships": bool(
+                    z is not None
+                    and z >= Z_GATE
+                    and len(right) >= PRESS_MIN_BAND_MATCHES
+                    and float(right.mean()) > float(right_record.mean())
+                ),
+            }
+        )
+    return out
+
+
+def _listed_out_by_lead(histories: dict[str, ClubHistory], press: PressIndex, keys: list[tuple[int, str]]) -> dict:
+    """Whether the men a capture listed as unavailable or banned started, by
+    how long before the kickoff the page was read (the newest capture in each
+    band of ``PRESS_LEAD_BANDS_H``). A list read four days out is not a list
+    read on the eve: each distance holds, or does not, on its own men."""
+    by_band: dict[tuple[float, float], list[float]] = {band: [] for band in PRESS_LEAD_BANDS_H}
+    for match_id, team in keys:
+        hist = histories.get(team)
+        if hist is None or match_id not in hist.index_of:
+            continue
+        started = _who_started(hist, match_id)
+        for sheet in press.for_training(match_id, team):
+            band = _band_of(sheet.lead_h)
+            if band is not None:
+                by_band[band] += [
+                    float(pid in started) for pid, (role, _share) in sheet.roles.items() if role in ("out", "banned")
+                ]
+    return {
+        f"{lo:g}-{hi:g}h": {
+            "lo": lo,
+            "hi": hi,
+            "n": len(men),
+            "started": round(float(np.mean(men)), 4) if men else None,
+            "holds": bool(len(men) >= PRESS_OUT_RULE_MIN_N and float(np.mean(men)) <= PRESS_OUT_RULE_MAX),
+        }
+        for (lo, hi), men in by_band.items()
+    }
+
+
+def _out_rule_leg(histories: dict[str, ClubHistory], record_scored: pd.DataFrame, sheet_of: Any) -> dict:
+    """The record's model's eleven with and without the men a capture listed
+    as unavailable or banned, on the scored club-matches ``sheet_of`` has a
+    capture for. The rule fits nothing, so every such club-match is out of
+    sample for it."""
+    gone = []
+    for key in record_scored[["match_id", "team"]].drop_duplicates().itertuples(index=False, name=None):
+        sheet = sheet_of(int(key[0]), str(key[1]))
+        if sheet is not None:
+            listed = [pid for pid, (role, _share) in sheet.roles.items() if role in ("out", "banned")]
+            gone.append({"match_id": int(key[0]), "team": str(key[1]), "out": listed})
+    if not gone:
         return {}
-    result = {}
-    for team, grp in stats_df.groupby("team"):
-        match_dates = grp.groupby("match_id")["date"].first().sort_values(ascending=False)
-        ids = [int(mid) for mid in match_dates.head(n).index]
-        result[team] = ids[0] if n == 1 else ids
+    captured = record_scored.merge(pd.DataFrame(gone), on=["match_id", "team"])
+    listed_out = np.array([pid in out for pid, out in zip(captured["player_id"], captured["out"])], dtype=bool)
+    asis = _elevens_right(captured, histories, NEXT)
+    ruled = _elevens_right(captured[~listed_out], histories, NEXT)
+    gain = (ruled - asis).dropna()
+    z = _paired_z(gain)
+    return {
+        "club_matches": len(asis),
+        "elevens_changed": int((gain != 0).sum()),
+        "eleven_right": round(float(ruled.mean()), 3),
+        "eleven_right_without_the_rule": round(float(asis.mean()), 3),
+        "eleven_gain": round(float(gain.mean()), 4),
+        "z_eleven": round(z, 2) if z is not None else None,
+    }
+
+
+def _out_rule_elevens(histories: dict[str, ClubHistory], press: PressIndex, record_scored: pd.DataFrame) -> dict:
+    """What the out rule does to the eleven that is served: at a match's
+    newest capture, and (``by_lead``) at its newest capture inside each
+    distance from the kickoff, the list a run at that distance reads. A list
+    read four days out names men who are back by the match: whether leaving
+    them out costs the eleven is asked of each distance's own list."""
+    whole = _out_rule_leg(histories, record_scored, press.latest)
+    if not whole:
+        return {}
+
+    def in_band(band: tuple[float, float]) -> Any:
+        return lambda match_id, team: next(
+            (sheet for sheet in press.for_training(match_id, team) if _band_of(sheet.lead_h) == band), None
+        )
+
+    return whole | {
+        "by_lead": {
+            f"{lo:g}-{hi:g}h": _out_rule_leg(histories, record_scored, in_band((lo, hi)))
+            for lo, hi in PRESS_LEAD_BANDS_H
+        }
+    }
+
+
+def _press_backtest(
+    histories: dict[str, ClubHistory],
+    press: PressIndex | None,
+    record_scored: pd.DataFrame | None,
+    train_from: str,
+) -> dict:
+    """The press inputs against the record's own model on the same club-matches.
+
+    Walk-forward like the rest: a season's club-matches that have a capture are
+    predicted by a model fitted on the seasons before it, press inputs
+    included, at their newest capture (the row the last run before a kickoff
+    serves). ``ships`` is what ``generate_lineup_predictions`` reads before it
+    hands a fixture to that model: a paired z >= ``Z_GATE`` on the Brier score
+    over the record's model, more of the eleven right, ``MIN_GATE_MATCHES``
+    club-matches. ``by_lead`` is the same comparison at each distance from the
+    kickoff, every club-match on its newest capture inside that distance: a
+    fixture is handed to the model only at a distance that ships by itself
+    (``press_model_applies``). ``out_rule`` is the page's "unavailable" and "banned" lists
+    held against who started: it holds while such men all but never start
+    (``PRESS_OUT_RULE_MAX`` of at least ``PRESS_OUT_RULE_MIN_N``) and leaving
+    them out does not cost the record's model any of its eleven on the scored
+    club-matches that have a capture. Its own ``by_lead`` holds both at each
+    distance from the kickoff, on the list a run at that distance reads: a
+    capture's list is used only at a distance that holds by itself
+    (``out_rule_applies``)."""
+    if press is None or not len(press):
+        return {"ships": False, "reason": "no press capture on file", "club_matches": 0}
+    keys = [k for k in press.club_matches if k[1] in histories and k[0] in histories[k[1]].index_of]
+    own, by_role = _press_own_elevens(histories, press, keys)
+    listed_out = by_role["out"] + by_role["banned"]
+    out_by_lead = _listed_out_by_lead(histories, press, keys)
+    out_rule: dict[str, Any] = {
+        "n": len(listed_out),
+        "started": round(float(np.mean(listed_out)), 4) if listed_out else None,
+        "holds": bool(len(listed_out) >= PRESS_OUT_RULE_MIN_N and float(np.mean(listed_out)) <= PRESS_OUT_RULE_MAX),
+        "by_lead": out_by_lead,
+    }
+    result: dict[str, Any] = {
+        "ships": False,
+        "source": "gazzetta.it probable line-ups",
+        "club_matches_with_a_capture": len(own),
+        "own_eleven_right": round(float(own.mean()), 3) if len(own) else None,
+        "started_by_role": {
+            role: {"n": len(v), "started": round(float(np.mean(v)), 4)} for role, v in by_role.items() if v
+        },
+        "out_rule": out_rule,
+    }
+    if record_scored is None or not len(record_scored):
+        return result | {"reason": "the record's model has nothing scored to compare with", "club_matches": 0}
+    served = _out_rule_elevens(histories, press, record_scored)
+    if served:
+        legs = served.pop("by_lead")
+        out_rule.update(served)
+        out_rule["holds"] = bool(out_rule["holds"] and served["eleven_gain"] >= 0)
+        # each distance holds on both legs of its own list: its men do not start, and leaving them out
+        # does not cost the eleven (a distance with no scored club-match has not been asked: it does not hold)
+        for name, band in out_by_lead.items():
+            leg = legs.get(name) or {}
+            band["club_matches"] = leg.get("club_matches", 0)
+            band["eleven_gain"] = leg.get("eleven_gain")
+            band["z_eleven"] = leg.get("z_eleven")
+            band["holds"] = bool(band["holds"] and leg.get("eleven_gain") is not None and leg["eleven_gain"] >= 0)
+    rows = training_rows(histories, NEXT, train_from, press=press)
+    scored = []
+    for season in sorted(record_scored["season"].unique()):
+        train = rows[rows["season"] < season]
+        test = rows[(rows["season"] == season) & rows["capture"].notna()].copy()  # every capture kept
+        learnt_from = train.loc[train["capture"] == 0, ["match_id", "team"]].drop_duplicates()
+        if not len(test) or len(learnt_from) < PRESS_MIN_TRAIN_MATCHES or train["y"].nunique() < 2:
+            continue
+        model = fit_start_model(train, NEXT, PRESS_FEATURES)
+        test["p"] = start_probabilities(model, test, NEXT, PRESS_FEATURES)
+        test["base"] = float(train["y"].mean())
+        scored.append(test)
+    if not scored:
+        return result | {
+            "reason": f"no season with captures to score after {PRESS_MIN_TRAIN_MATCHES} club-matches to learn from",
+            "club_matches": 0,
+        }
+    captures = pd.concat(scored, ignore_index=True)
+    every = captures[captures["capture"] == 0].reset_index(drop=True)  # the newest: the last run before a kickoff
+    same = record_scored.merge(every[["match_id", "team"]].drop_duplicates(), on=["match_id", "team"])
+    with_press, record = _score(every, histories, NEXT), _score(same, histories, NEXT)
+    both = every.merge(
+        same[["match_id", "team", "player_id", "p"]].rename(columns={"p": "p_record"}),
+        on=["match_id", "team", "player_id"],
+    )
+    y = both["y"].to_numpy()
+    unit = (both["match_id"].astype(str) + "|" + both["team"]).to_numpy()
+    z = _clustered_z((both["p_record"].to_numpy() - y) ** 2 - (both["p"].to_numpy() - y) ** 2, unit)
+    right, right_record = _elevens_right(every, histories, NEXT), _elevens_right(same, histories, NEXT)
+    gain = (right - right_record).dropna()
+    against_page = (right - own.reindex(right.index)).dropna()
+    by_lead = _press_by_lead(histories, press, captures, record_scored)
+    ships = bool(
+        z is not None
+        and z >= Z_GATE
+        and with_press["club_matches"] >= MIN_GATE_MATCHES
+        and with_press["eleven_right"] > record["eleven_right"]
+    )
+    return result | {
+        "ships": ships,
+        "club_matches": with_press["club_matches"],
+        "test_seasons": [str(s) for s in every["season"].unique()],
+        "eleven_right": with_press["eleven_right"],
+        "record_model_eleven_right": record["eleven_right"],
+        "own_eleven_right_same_matches": round(float(own.reindex(right.index).mean()), 3),
+        # the model's eleven against the page's own: not a gate, the number to watch
+        "eleven_vs_own": round(float(against_page.mean()), 3) if len(against_page) else None,
+        "z_eleven_vs_own": (lambda v: round(v, 2) if v is not None else None)(_paired_z(against_page)),
+        "eleven_gain": round(float(gain.mean()), 3) if len(gain) else None,
+        "z_eleven_vs_record_model": (lambda v: round(v, 2) if v is not None else None)(_paired_z(gain)),
+        "brier": with_press["brier"],
+        "record_model_brier": record["brier"],
+        "z_vs_record_model": round(z, 2) if z is not None else None,
+        "by_lead": by_lead,
+        "buckets": with_press["buckets"],
+    }
+
+
+def load_desks() -> dict[str, pd.DataFrame]:
+    """The other desks' kept readings joined to the record, one table a desk
+    (``press_lineups.desk_table``). A desk whose table cannot be built is left
+    out and said: the gate's own numbers do not wait for it."""
+    from scripts.data import press_lineups
+
+    tables = {}
+    for desk in press_lineups.DESKS:
+        try:
+            tables[desk] = press_lineups.desk_table(desk)
+        except Exception as exc:  # noqa: BLE001 - a number to watch never costs the gate
+            log.warning("line-ups: the %s readings could not be joined (%s: %s)", desk, type(exc).__name__, exc)
+    return tables
+
+
+def desks_record(
+    histories: dict[str, ClubHistory], desks: dict[str, pd.DataFrame] | None, press: PressIndex | None = None
+) -> dict[str, dict]:
+    """How many of each other desk's eleven started, on the club-matches played
+    since its readings are kept: each on the desk's newest reading before the
+    kickoff, and by distance from it on the newest reading inside the band
+    (``PRESS_LEAD_BANDS_H``). ``press_eleven_right`` is the press's own eleven
+    on the same club-matches where it has a capture too.
+
+    Numbers to watch, not a gate: nothing served reads a desk. A desk becomes
+    an input of the model through ``ClubHistory.rows`` and a walk-forward of
+    its own, once its readings span enough played club-matches to fit on."""
+    out: dict[str, dict] = {}
+    for desk, table in (desks or {}).items():
+        block: dict[str, Any] = {
+            "readings": int(table["captured_at"].nunique()) if len(table) else 0,
+            "since": pd.Timestamp(table["captured_at"].min()).isoformat() if len(table) else None,
+            "club_matches": 0,
+            "eleven_right": None,
+            "press_eleven_right": None,
+            "press_club_matches": 0,
+            "by_lead": {},
+        }
+        out[desk] = block
+        if not len(table):
+            continue
+        index = PressIndex(table)
+        played = [
+            (match_id, team)
+            for match_id, team in index.club_matches
+            if team in histories and match_id in histories[team].index_of
+        ]
+        right, beside = [], []
+        by_band: dict[tuple[float, float], list[float]] = {band: [] for band in PRESS_LEAD_BANDS_H}
+        for match_id, team in played:
+            started = _who_started(histories[team], match_id)
+            newest = index.latest(match_id, team)
+            if newest is None:
+                continue  # no reading of it names enough of its eleven
+            right.append(_page_right(newest, started))
+            page = press.latest(match_id, team) if press is not None else None
+            if page is not None:
+                beside.append(_page_right(page, started))
+            for sheet in index.for_training(match_id, team):
+                band = _band_of(sheet.lead_h)
+                if band is not None:
+                    by_band[band].append(_page_right(sheet, started))
+        block["club_matches"] = len(right)
+        block["eleven_right"] = round(float(np.mean(right)), 3) if right else None
+        block["press_club_matches"] = len(beside)
+        block["press_eleven_right"] = round(float(np.mean(beside)), 3) if beside else None
+        block["by_lead"] = {
+            f"{lo:g}-{hi:g}h": {"club_matches": len(hits), "eleven_right": round(float(np.mean(hits)), 3)}
+            for (lo, hi), hits in by_band.items()
+            if hits
+        }
+    return out
+
+
+def validate(
+    squads: pd.DataFrame | None = None,
+    *,
+    cups: pd.DataFrame | None = None,
+    press: PressIndex | None = None,
+    desks: dict[str, pd.DataFrame] | None = None,
+    test_seasons: tuple[str, ...] | None = None,
+    train_from: str = TRAIN_FROM,
+    out_path: Path | None = None,
+    write: bool = True,
+) -> dict:
+    """Walk-forward score of both horizons, written to ``backtest.json``.
+
+    For each test season the model is fitted on the seasons before it (from
+    ``train_from``). ``gate[horizon].passed`` is what ``generate_lineup_predictions``
+    reads before it writes a start probability, and ``press.ships`` before it
+    hands a fixture to the model that reads the press. With no ``squads`` the
+    record, the sheets outside the league, the press table and the other
+    desks' readings are read from disk; with ``squads``, ``cups``, ``press``
+    and ``desks`` are what the caller passes.
+    """
+    if squads is None:
+        squads, cups, press, desks = load_squads(), load_cup_sheets(), load_press(), load_desks()
+    histories = club_histories(squads, cups)
+    result: dict[str, Any] = {
+        "generated_at": now_utc().isoformat(),
+        "train_from": train_from,
+        "window": WINDOW,
+        "decay": DECAY,
+        "inputs": {
+            "cup_sheets": {
+                "seasons": sorted(cup_seasons_on_file(cups)),
+                "matches": int(cups["match_id"].nunique()) if cups is not None and len(cups) else 0,
+            },
+            "press_club_matches": len(press) if press is not None else 0,
+            # ... of which already played: ``gate_behind_the_press`` holds the table on disk to this
+            "press_played_readings": press.played() if press is not None else 0,
+        },
+        "horizons": {},
+        "gate": {},
+    }
+    record_scored: pd.DataFrame | None = None
+    for horizon in (NEXT, AFTER):
+        rows = training_rows(histories, horizon, train_from)
+        seasons = sorted(rows["season"].unique()) if len(rows) else []
+        tests = tuple(test_seasons) if test_seasons else tuple(seasons[1:][-4:])
+        scored = []
+        for season in tests:
+            train = rows[rows["season"] < season]
+            test = rows[rows["season"] == season].copy()
+            if not len(train) or not len(test) or train["y"].nunique() < 2:
+                continue
+            test["p"] = start_probabilities(fit_start_model(train, horizon), test, horizon)
+            test["base"] = float(train["y"].mean())
+            scored.append(test)
+        if not scored:
+            result["horizons"][str(horizon)] = {"n": 0}
+            result["gate"][str(horizon)] = {"passed": False, "skill": None, "z": None, "reason": "nothing to score"}
+            continue
+        every = pd.concat(scored, ignore_index=True)
+        if horizon == NEXT:
+            record_scored = every
+        total = _score(every, histories, horizon)
+        total["test_seasons"] = [str(s) for s in every["season"].unique()]
+        total["by_season"] = {
+            str(s): {k: v for k, v in _score(g, histories, horizon).items() if k != "buckets"}
+            for s, g in every.groupby("season")
+        }
+        # where the eleven is hardest to call: a season's first weeks, and the league match after a cup tie
+        for name, part in (
+            ("first_weeks_of_a_season", every[every["prev_share"] > 0.5]),
+            ("after_a_cup_tie", every[every["mid_n"] > 0]),
+        ):
+            if len(part):
+                total[name] = {k: v for k, v in _score(part, histories, horizon).items() if k != "buckets"}
+        skill, z = total["skill_vs_last_eleven"], total["z_vs_last_eleven"]
+        passed = bool(
+            skill is not None
+            and z is not None
+            and skill >= SKILL_GATE
+            and z >= Z_GATE
+            and total["club_matches"] >= MIN_GATE_MATCHES
+        )
+        result["horizons"][str(horizon)] = total
+        result["gate"][str(horizon)] = {
+            "passed": passed,
+            "skill": skill,
+            "z": z,
+            "eleven_right": total["eleven_right"],
+            "last_eleven_right": total["last_eleven_right"],
+            "club_matches": total["club_matches"],
+            "test_seasons": total["test_seasons"],
+        }
+    result["press"] = _press_backtest(histories, press, record_scored, train_from)
+    try:
+        result["desks"] = desks_record(histories, desks, press)
+    except Exception as exc:  # noqa: BLE001 - two other sites' tables never cost the gate file
+        log.warning("lineup gate: the other desks could not be scored (%s: %s)", type(exc).__name__, exc)
+        result["desks"] = {"error": f"{type(exc).__name__}: {exc}"}
+    result["bans"] = _measured_bans(histories, train_from)
+    result["formation"] = _formation_hit_rate(histories, train_from, press)
+    if write:
+        out_path = out_path or BACKTEST_PATH
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(out_path, result, indent=2)
     return result
 
 
-def get_formation_patterns(stats_df: pd.DataFrame, team: str,
-                           n_matches: int = 10) -> list:
-    """Get formation history for a team from match JSONs.
+def gate_behind_the_press(path: Path | None = None, press: PressIndex | None = None) -> dict | None:
+    """Has the press table grown past what the gate file measured? The answer
+    when it has (``measured_on``, ``on_file``), else None.
 
-    Returns list of dicts: [{formation, date, match_id, opponent, round}, ...]
-    sorted by date descending (most recent first).
-    """
-    if stats_df.empty:
-        return []
-
-    team_matches = stats_df[stats_df["team"] == team]
-    if team_matches.empty:
-        return []
-
-    # Get unique matches for this team, sorted by date desc
-    match_info = (
-        team_matches.groupby("match_id")
-        .first()[["date", "home_team", "away_team", "is_home", "round"]]
-        .reset_index()
-        .sort_values("date", ascending=False)
-        .head(n_matches)
-    )
-
-    formations = []
-    for _, row in match_info.iterrows():
-        mid = int(row["match_id"])
-        match_data = _get_match_json(mid)
-        if not match_data:
-            continue
-
-        is_home = bool(row["is_home"])
-        side = "home_lineup" if is_home else "away_lineup"
-        lineup = match_data.get(side, {})
-        formation = lineup.get("formation")
-        if formation:
-            opponent = row["away_team"] if is_home else row["home_team"]
-            formations.append({
-                "formation": formation,
-                "date": str(row["date"].date()) if hasattr(row["date"], "date") else str(row["date"])[:10],
-                "match_id": mid,
-                "opponent": opponent,
-                "round": int(row["round"]) if pd.notna(row["round"]) else None,
-                "is_home": is_home,
-            })
-
-    return formations
+    The press model is fitted at every run on all the captures on disk; its
+    verdict (which distances from the kickoff it is served at) is the gate
+    file's. Captures recovered from the archive land for days after a gate was
+    taken, and a distance one round short of its hundred club-matches stayed
+    on the record's model until the weekly job. ``PRESS_REGATE_MORE`` readings
+    of played club-matches more than the gate saw (one round's page; a reading
+    is a club-match at one distance from its kickoff, ``PressIndex.played``) is
+    a gate to take again. A gate file that is absent or unreadable is not this rule's to mend
+    (the weekly job writes it; ``check_lineup_predictions`` names it)."""
+    try:
+        data = json.loads((path or BACKTEST_PATH).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    press = load_press() if press is None else press
+    if press is None:
+        return None
+    inputs = data.get("inputs")
+    measured = inputs.get("press_played_readings") if isinstance(inputs, dict) else None
+    on_file = press.played()
+    # a gate taken before the count was kept measured nobody knows how many: taken again once
+    if isinstance(measured, bool) or not isinstance(measured, int):
+        return {"measured_on": None, "on_file": on_file}
+    if on_file - measured < PRESS_REGATE_MORE:
+        return None
+    return {"measured_on": measured, "on_file": on_file}
 
 
-def predict_formation(formation_history: list) -> dict:
-    """Predict most likely formation based on recent history.
+def read_gate(path: Path | None = None) -> dict[int, dict]:
+    """{horizon: {"passed", "skill", "z"}} from the backtest file; a horizon the
+    file does not hold (or no file) has not passed."""
+    try:
+        doc = json.loads((path or BACKTEST_PATH).read_text())
+    except (OSError, ValueError):
+        doc = {}
+    gate = doc.get("gate") if isinstance(doc, dict) else None
+    out = {}
+    for horizon in (NEXT, AFTER):
+        g = (gate or {}).get(str(horizon))
+        out[horizon] = g if isinstance(g, dict) else {"passed": False, "skill": None, "z": None}
+    return out
 
-    Uses recency-weighted voting: more recent matches count more.
-    Returns: {predicted: str, confidence: float, alternatives: [{formation, pct}]}
-    """
-    if not formation_history:
-        # Must carry the SAME keys as the populated return: predict_team_lineup
-        # reads formation_pred["last_used"] unconditionally, so a club with no
-        # league history (a promoted side at MW1) raised KeyError and took the
-        # whole lineup step down with it.
-        return {"predicted": "4-3-3", "confidence": 0.0, "alternatives": [],
-                "based_on_matches": 0, "last_used": None}
 
-    # Weight by recency: most recent match gets weight N, oldest gets 1
-    n = len(formation_history)
-    weighted_counts = Counter()
-    for i, fh in enumerate(formation_history):
-        weight = n - i  # Most recent = highest weight
-        weighted_counts[fh["formation"]] += weight
+def read_press_gate(path: Path | None = None) -> dict:
+    """The backtest file's ``press`` block: ``ships`` (the model that reads
+    the press is served) with ``ships_leads``, the distances from the kickoff,
+    in hours, at which it is; ``out_rule.holds`` (a man the page lists as
+    unavailable is left out) with ``out_rule_leads``. ``measured_by_lead`` is
+    what the model measured at each distance it is served at (the headline
+    numbers beside it score every match on its LAST capture, most of them on
+    the eve). No file, or no block: neither. A block that names no distance
+    applies at none."""
+    try:
+        doc = json.loads((path or BACKTEST_PATH).read_text())
+    except (OSError, ValueError):
+        doc = {}
+    found = doc.get("press") if isinstance(doc, dict) else None
+    block: dict[str, Any] = found if isinstance(found, dict) else {}
+    held = block.get("out_rule")
+    rule: dict[str, Any] = held if isinstance(held, dict) else {}
 
-    total_weight = sum(weighted_counts.values())
-    # Sort by weight desc
-    ranked = weighted_counts.most_common()
+    def leads(bands: Any, verdict: str) -> list[list[float]]:
+        return [
+            [float(band["lo"]), float(band["hi"])]
+            for band in (bands.values() if isinstance(bands, dict) else [])
+            if isinstance(band, dict) and band.get(verdict) is True and "lo" in band and "hi" in band
+        ]
 
-    predicted = ranked[0][0]
-    confidence = ranked[0][1] / total_weight
+    by_lead = block.get("by_lead") if block.get("ships") else None
+    return {
+        "ships": bool(block.get("ships")),
+        "ships_leads": leads(by_lead, "ships"),
+        "measured_by_lead": [
+            {
+                "lo": float(band["lo"]),
+                "hi": float(band["hi"]),
+                "club_matches": band.get("club_matches"),
+                "eleven_right": band.get("eleven_right"),
+                "record_model_eleven_right": band.get("record_model_eleven_right"),
+            }
+            for band in (by_lead.values() if isinstance(by_lead, dict) else [])
+            if isinstance(band, dict) and band.get("ships") is True and "lo" in band and "hi" in band
+        ],
+        "out_rule": bool(rule.get("holds")),
+        "out_rule_leads": leads(rule.get("by_lead"), "holds"),
+        "eleven_right": block.get("eleven_right"),
+        "record_model_eleven_right": block.get("record_model_eleven_right"),
+        "club_matches": block.get("club_matches"),
+    }
 
-    alternatives = []
-    for formation, weight in ranked:
-        alternatives.append({
-            "formation": formation,
-            "pct": round(weight / total_weight * 100, 1),
-            "count": sum(1 for fh in formation_history if fh["formation"] == formation),
-        })
 
+def _at_this_distance(leads: Any, sheet: PressSheet) -> bool:
+    """A verdict that names no distances (a caller's own) is taken as given; the file's always names them."""
+    if leads is None:
+        return True
+    return any(float(lo) <= sheet.lead_h < float(hi) for lo, hi in leads)
+
+
+def out_rule_applies(press_gate: dict, sheet: PressSheet | None) -> bool:
+    """Whether a capture's "unavailable" list is used: the rule holds, and it
+    holds at this capture's distance from the kickoff."""
+    if sheet is None or not press_gate.get("out_rule"):
+        return False
+    return _at_this_distance(press_gate.get("out_rule_leads"), sheet)
+
+
+def press_model_applies(press_gate: dict, sheet: PressSheet | None) -> bool:
+    """Whether a fixture is handed to the model that reads the press: it ships,
+    and it ships at this capture's distance from the kickoff. The gate's
+    headline scores each match on its last capture; a run four days out serves
+    the first one."""
+    if sheet is None or not press_gate.get("ships"):
+        return False
+    return _at_this_distance(press_gate.get("ships_leads"), sheet)
+
+
+def press_measured_at(press_gate: dict, sheet: PressSheet | None) -> dict | None:
+    """What the model that reads the press measured at this capture's distance
+    from the kickoff: the numbers a page may quote beside an eleven that model
+    made. None when the gate holds no measurement at this distance."""
+    if sheet is None:
+        return None
+    for band in press_gate.get("measured_by_lead") or []:
+        if float(band["lo"]) <= sheet.lead_h < float(band["hi"]):
+            return {
+                "hours": [float(band["lo"]), float(band["hi"])],
+                "club_matches": band.get("club_matches"),
+                "eleven_right": band.get("eleven_right"),
+                "record_model_eleven_right": band.get("record_model_eleven_right"),
+            }
+    return None
+
+
+# =============================================================================
+# ONE CLUB'S NEXT ELEVEN
+# =============================================================================
+
+
+def predict_formation(hist: ClubHistory, before: int | None = None) -> dict:
+    """The shape the club used most in its last five matches (the latest of
+    them on a tie). ``confidence`` is the share of its last ten in that shape:
+    a count, not a probability. The rule's hit rate is in the backtest file."""
+    before = len(hist.matches) if before is None else before
+    recent = hist.matches.iloc[max(0, before - WINDOW) : before]
+    shapes = [f for f in recent["formation"].tolist() if f]
+    if not shapes:
+        return {
+            "predicted": None,
+            "confidence": None,
+            "based_on_matches": 0,
+            "alternatives": [],
+            "last_used": None,
+            "history": [],
+        }
+    last_five = shapes[-5:]
+    top = max(last_five.count(f) for f in set(last_five))
+    predicted = next(f for f in reversed(last_five) if last_five.count(f) == top)
+    counts = sorted(((shapes.count(f), f) for f in set(shapes)), reverse=True)
     return {
         "predicted": predicted,
-        "confidence": round(confidence, 3),
-        "alternatives": alternatives,
-        "based_on_matches": n,
-        "last_used": formation_history[0]["formation"] if formation_history else None,
-    }
-
-
-def _compute_form_scores(stats_df: pd.DataFrame, team: str,
-                         form_window: int = 3) -> dict:
-    """Compute form scores for all players on a team.
-
-    Compares each player's average rating over the last `form_window` matches
-    to their full-season average. The deviation is normalized by the player's
-    own standard deviation, producing a z-score-like metric:
-
-      form_z = (recent_avg - season_avg) / max(season_std, 0.3)
-
-    This is bounded to [-2, +2] and scaled to a small percentage adjustment
-    (max ±3%) that only matters for contested positions.
-
-    Why z-score instead of raw diff: a 0.3 diff means different things for a
-    consistent player (std=0.2, very unusual) vs a volatile one (std=0.7,
-    normal variance). The z-score normalizes for this.
-
-    Returns: {player_id: {"form_z": float, "form_trend": str,
-              "recent_avg": float, "season_avg": float, "form_bonus": float}}
-    """
-    team_data = stats_df[stats_df["team"] == team].copy()
-    if team_data.empty or "rating" not in team_data.columns:
-        return {}
-
-    # Get sorted match dates for recency ordering
-    match_dates = (
-        team_data.groupby("match_id")["date"]
-        .first()
-        .sort_values(ascending=False)
-    )
-    recent_match_ids = set(match_dates.head(form_window).index)
-
-    result = {}
-    for pid, grp in team_data.groupby("player_id"):
-        ratings = grp["rating"].dropna()
-        if len(ratings) < 3:
-            continue  # Not enough data for meaningful form
-
-        season_avg = ratings.mean()
-        season_std = ratings.std()
-        if pd.isna(season_std) or season_std < 0.3:
-            season_std = 0.3  # Floor to avoid dividing by near-zero
-
-        # Recent ratings (last form_window matches this player appeared in)
-        recent = grp[grp["match_id"].isin(recent_match_ids)]["rating"].dropna()
-        if len(recent) == 0:
-            continue
-
-        recent_avg = recent.mean()
-        form_z = (recent_avg - season_avg) / season_std
-        form_z = max(-2.0, min(2.0, form_z))  # Clamp to [-2, +2]
-
-        # Form bonus: scale z-score to ±3% adjustment
-        # Only significant form shifts matter: |z| < 0.5 → negligible bonus
-        FORM_MAX_BONUS = 3.0  # max percentage points
-        form_bonus = round(form_z * (FORM_MAX_BONUS / 2.0), 1)
-
-        # Trend label for display
-        if form_z >= 1.0:
-            trend = "hot"
-        elif form_z >= 0.5:
-            trend = "good"
-        elif form_z <= -1.0:
-            trend = "cold"
-        elif form_z <= -0.5:
-            trend = "poor"
-        else:
-            trend = "stable"
-
-        result[int(pid)] = {
-            "form_z": round(form_z, 2),
-            "form_trend": trend,
-            "recent_avg": round(recent_avg, 2),
-            "season_avg": round(season_avg, 2),
-            "form_bonus": form_bonus,
-        }
-
-    return result
-
-
-def _compute_recent_stats(stats_df: pd.DataFrame, team: str,
-                          window: int = 5) -> dict:
-    """Compute recent performance stats for all players on a team.
-
-    Aggregates key metrics from the last `window` matches each player appeared
-    in. Returns per-player dicts with totals and per-90 rates useful for
-    dashboard display.
-
-    Returns: {player_id: {"goals": int, "assists": int, "xg": float,
-              "key_passes": float, "shots": float, "minutes": int}}
-    """
-    team_data = stats_df[stats_df["team"] == team].copy()
-    if team_data.empty:
-        return {}
-
-    result = {}
-    for pid, grp in team_data.groupby("player_id"):
-        recent = grp.sort_values("date", ascending=False).head(window)
-        mins = recent["minutes"].sum()
-        result[int(pid)] = {
-            "goals": int(recent["goals"].sum()) if "goals" in recent.columns else 0,
-            "assists": int(recent["assists"].sum()) if "assists" in recent.columns else 0,
-            "xg": round(float(recent["xg"].sum()), 2) if "xg" in recent.columns else 0,
-            "key_passes": round(float(recent["key_passes"].mean()), 1) if "key_passes" in recent.columns else 0,
-            "shots_per_game": round(float(recent["total_shots"].mean()), 1) if "total_shots" in recent.columns else 0,
-            "minutes": int(mins),
-            "matches": len(recent),
-        }
-    return result
-
-
-#: Pre-season wiring constants.  All three effects are inert when `preseason`
-#: is None, so the historical code path is bit-for-bit unchanged.
-#: A friendly is worth less than a league match (free rotation, uneven
-#: opposition), so it informs the PRIOR RATE but does not raise PRIOR_STRENGTH:
-#: a 10-appearance regular still keeps ~83% observed weight.
-PRESEASON_ONLY_PRIOR = 40.0      # unproven player: below a coin flip, not at it
-PRESEASON_PRIOR_SHRINK = 2.0     # friendly start-rate is itself shrunk toward 50
-# 5 -> 3 on 2026-08-02.  The pre-season signal is worth +11.02pp at matchweek 1
-# and -0.21pp across rounds 2+ (controlled, same fixtures both arms, on the two
-# seasons with friendly coverage): once real league data exists the pre-season
-# prior is stale noise.  A fade of 5 keeps it alive through rounds where it
-# costs accuracy, which is why every sweep preferred a shorter one and why fade
-# interacts violently with the penalty above -- a -80 penalty over 5 matches
-# measures -0.829pp while the same penalty over 2 measures +0.568pp.  Measured
-# saturated at <=3 (3, 2 and 1 are indistinguishable), so 3 is the shallowest
-# value that captures the whole effect.
-PRESEASON_FADE_MATCHES = 3.0     # league matches that fully retire the signal
-
-
-def _preseason_entries(preseason: dict | None, known_ids: set, total_matches: int,
-                       fade: float) -> list:
-    """Candidate entries for players who exist ONLY in pre-season.
-
-    Summer arrivals and promoted youth have no rows in the league table, so the
-    frequency loop never sees them and they cannot be picked no matter how
-    obviously they are starting. Same Bayesian form as the league path, with
-    zero league appearances and a deliberately pessimistic prior -- friendly
-    minutes are evidence of presence, not of a guaranteed shirt.
-
-    Shared by both callers on purpose: a PROMOTED club has no league rows at
-    all, so `get_starter_frequency` returned an empty pool for it while holding
-    25-28 friendly players. Venezia, Frosinone and Monza all hit that path.
-    """
-    if not preseason or fade <= 0:
-        return []
-
-    out = []
-    for pid, ps in preseason.get("players", {}).items():
-        if int(pid) in known_ids or ps["appearances"] <= 0:
-            continue
-        PRIOR_STRENGTH = 2
-        shrunk = (
-            (ps["start_pct"] * ps["appearances"] + PRESEASON_ONLY_PRIOR * PRIOR_STRENGTH)
-            / (ps["appearances"] + PRIOR_STRENGTH)
-        )
-        shirt = ps.get("shirt_number")
-        out.append({
-            "player_id": int(pid),
-            "name": ps["name"],
-            "position": ps["position"],
-            "position_label": POSITION_MAP.get(ps["position"], ps["position"]),
-            "shirt_number": int(shirt) if pd.notna(shirt) else None,
-            "starts": ps["starts"],
-            "appearances": 0,          # zero LEAGUE appearances, by definition
-            "total_matches": total_matches,
-            # Scaled by fade: once league matches exist, having played none of
-            # them is itself evidence against starting, so a player known only
-            # from July must not stay parked at 80%.
-            "start_pct": round(max(0, min(100, shrunk * fade)), 1),
-            "total_minutes": 0,
-            "avg_minutes": 0.0,
-            "avg_rating": 0,
-            "is_new_signing": True,
-            "start_streak": 0,
-            "preseason_only": True,
-            "preseason_starts": ps["starts"],
-            "preseason_appearances": ps["appearances"],
-            "preseason_minutes": ps["minutes"],
-        })
-    return out
-# -15 -> -30 on 2026-08-02, jointly with SHRINK_PRIOR_STRENGTH below.  These two
-# are COUPLED and must not be moved independently: strength scales how hard the
-# INFORMED pre-season prior is pulled toward the uninformed rate, while this
-# penalty is a FLAT additive term that does not scale with it.
-#
-# ⚠️ THE LEGAL RANGE FOR THIS CONSTANT DEPENDS ON SHRINK_PRIOR_STRENGTH.
-# Two semantic invariants bound it from opposite directions, so it is a WINDOW,
-# not a direction:
-#
-#   A  a player who appeared in pre-season as an UNUSED SUBSTITUTE must outrank
-#      one who did not appear at all -- squad presence is the entire reason this
-#      penalty exists.  Violated when the penalty is too SHALLOW.
-#   B  an established league regular who missed the friendlies (rested, injured,
-#      international duty) must still outrank a fringe player who played in
-#      them.  Violated when the penalty is too DEEP.
-#
-# Both are closed-form: a player with no league history is untouched by
-# shrinkage (a flat 25.70 in the fixtures), and the absent score is exactly
-# base(strength) + penalty.  Solving them gives:
-#
-#     strength    legal penalty        width
-#            2    -66.0 .. -5.0         61.0
-#            8    -52.1 .. -13.4        38.7
-#           16    -43.5 .. -18.4        25.1   <- shipped: -30, near the midpoint
-#           32    -36.2 .. -22.9        13.3
-#           64    -31.1 .. -26.0         5.1
-#
-# The window NARROWS monotonically as strength rises, which is the real ceiling
-# on strength -- raise it far enough and no penalty satisfies both.  If you
-# change either constant, re-solve this table first; the boundaries are not
-# where sampling a few round numbers suggests they are.  PRESEASON_FADE_MATCHES
-# was checked against this and does NOT move the window (identical bounds at
-# fade 1/2/3/5/8), so it is a genuinely independent axis.
-#
-# Why -30 and not the -45 an earlier joint sweep recommended: -45 is outside the
-# strength-16 window (it violates B by 1.5pp) and buys nothing, because on real
-# data -45 and -30 produce BYTE-IDENTICAL matchweek-1 XIs at every club in both
-# seasons with friendly coverage.  The penalty is inert on real predictions
-# anywhere inside the window; only the semantics differ.  Both invariants were
-# found by the test suite, not by any sweep -- every sweep varied one constant
-# with the others held at production, which cannot see an interaction.
-PRESEASON_ABSENT_PENALTY = -30.0  # league regular who featured in zero friendlies
-PRESEASON_ABSENT_MIN_MATCHES = 3  # below this, absence carries no information
-
-# --- XI scoring components -------------------------------------------------
-# Promoted from function-locals 2026-08-01 so they can be ABLATED by the
-# backtest.  Values are unchanged; this refactor is behaviour-identical and was
-# verified by re-running the replay and getting byte-identical hit rates.
-#
-# ⚠️ All of these were tuned on MID-SEASON matchweeks, where "the most recent
-# match" is last week.  At matchweek 1 the most recent match is the FINAL match
-# of LAST season -- routinely a dead rubber with a rotated XI -- and the replay
-# measures the model scoring 47.6% there against 48.8% for raw start-counts.
-# See scripts/analysis/backtest_preseason_signal.py --ablate.
-RECENCY_DECAY = 0.85          # exponential weight per match of age
-# 2 -> 16 on 2026-08-02, jointly with PRESEASON_ABSENT_PENALTY above.
-#
-# ⚠️ RAISING THIS NARROWS THE LEGAL RANGE OF PRESEASON_ABSENT_PENALTY -- see the
-# window table above and re-solve it before changing this value.  Moving this
-# alone ships an inverted ordering; the suite catches it, no sweep does.
-#
-# Swept on the arm production runs (pre-season signal ON).  An earlier sweep on
-# the OFF arm picked (32, rate 25), which loses -0.51pp across rounds 2+, i.e.
-# 80% of fixtures -- a reminder that the objective must match production.
-#
-# Full three-constant change vs true production, paired per fixture, n=1570:
-#
-#     matchweek 1 (n=316)   52.532% -> 54.747%   +2.215pp   <- the whole gain
-#     rounds 2+   (n=1254)  78.991% -> 79.000%   +0.007pp   <- untouched
-#     overall               73.706% -> 74.158%   +0.452pp
-#
-# CI [+0.279, +0.628], 7/8 seasons positive, and leave-one-season-out over the
-# LEGAL cells only beats production in 7/8 (mean +0.437pp).
-#
-# 16 rather than the raw argmax, for two separate reasons.  The accuracy surface
-# is flat between 16 and 64 and turns at 128, so the argmax is not meaningful:
-# every legal cell at strength 16 or 32 lands between +0.446 and +0.463pp, a
-# spread of 0.017pp against CIs ~0.35pp wide.  And the raw argmax (32, -20) is
-# DISQUALIFIED on invariant A, while LOSO's pick (32, -25) is legal but clears
-# that invariant by only 2.10pp against 11.60pp here -- it buys +0.011pp for a
-# 5.5x thinner margin to an inversion.  LOSO optimises hit rate and cannot see
-# the constraint geometry, so among statistically tied cells the tiebreak is
-# distance from the window edges, not the third decimal of a hit rate.
-#
-# Why it only moves matchweek 1: there every per-player rate comes off a table a
-# summer stale with tiny effective samples, and shrinking unreliable estimates
-# toward a prior is the standard response.  By round 3 each player has enough
-# current-season appearances that the prior's weight vanishes.
-# Evidence: .plans/xi-constant-tuning-findings.md, data/analysis/overnight{9,10}_results.json
-SHRINK_PRIOR_STRENGTH = 16    # virtual matches at SHRINK_PRIOR_RATE
-SHRINK_PRIOR_RATE = 50.0      # uninformed prior when there is no friendly signal
-LAST_MATCH_STARTED_BONUS = 25.0    # started the most recent match
-LAST_MATCH_BENCHED_PENALTY = -5.0  # in the squad, not selected
-LAST_MATCH_ABSENT_PENALTY = -10.0  # not in the squad at all
-
-# Manager inertia is REGIME-DEPENDENT, and this is the fix for the matchweek-1
-# regression. Measured by --ablate over 2024-25 + 2025-26:
-#
-#   component disabled        MW1     MW3     MW4     MW5
-#   nothing (baseline)       48.3%   81.5%   76.6%   77.0%
-#   no last-match bonus      49.5%   78.4%   71.2%   70.7%
-#   -- naive floor --        48.6%   78.3%   71.4%   72.8%
-#
-# The bonus is simultaneously the model's MOST valuable component in-season
-# (removing it collapses MW3-5 to the naive floor) and the ONLY component whose
-# removal helps at MW1 -- where it drags the model BELOW raw start-counts.
-#
-# Why: "he started the most recent match" is strong evidence when that match was
-# last week. At matchweek 1 the most recent match is the final round of a
-# FINISHED season -- routinely a dead rubber with a rotated XI, played before a
-# transfer window, by players who may no longer be at the club.
-#
-# So scale the bonus rather than delete it, and only when the table predates the
-# window. 0.0 = ignore inertia entirely at MW1.
-#
-# HONEST SCOPE -- re-measured over EIGHT seasons (2018-19..2025-26, n=316 MW1
-# fixtures; the `off` arm never touches friendlies, so it is not limited to the
-# two backfilled pre-seasons):
-#
-#     naive floor   50.00%
-#     off BEFORE    48.68%   <- the defect generalises across all 8 seasons
-#     off AFTER     49.74%   <- +1.06pp, paired t=2.08 (82 better, 69 worse)
-#
-# This is a PARTIAL repair, not a solution. The gate recovers about a point and
-# the direction is corroborated independently by the ablation, but the model is
-# STILL below raw start-counts at matchweek 1. On the 2-season sample it looked
-# like it cleared the floor (49.5 vs 48.6); the 8-season sample says otherwise.
-# Do not cite the 2-season figure. MW1 remains an open problem.
-LAST_MATCH_STALE_SCALE = 0.0
-
-
-def get_starter_frequency(stats_df: pd.DataFrame, team: str,
-                          n_matches: int = 10,
-                          preseason: dict | None = None,
-                          target_season: str | None = None) -> list:
-    """Get starter frequency for each player in the team.
-
-    target_season: the season being PREDICTED.  Supplying it is what lets the
-        manager-inertia bonus know whether "the most recent match" was last week
-        or the final round of a season that has since ended.  See
-        LAST_MATCH_STALE_SCALE.  When None, falls back to the pre-season-based
-        detection, which only works when `preseason` is also supplied.
-
-    Uses recency-weighted start percentage: more recent matches count more.
-    Decay factor 0.85 means the most recent match has ~5x the weight of
-    the 10th-most-recent match. This ensures players on current hot streaks
-    (like starting the last 5 straight) rank above players with the same
-    raw count but more spread-out starts.
-
-    Form adjustment: players with significantly above/below-average recent
-    ratings get a small start_pct bonus/penalty (max ±3%). This only matters
-    for contested positions where the margin between starter and bench is thin.
-
-    Returns list of player dicts sorted by start_pct desc.
-    """
-    # A club with NO league history at all -- a promoted side, or an empty table
-    # before the first scrape -- still has friendlies, and they are then the only
-    # evidence in existence. Returning [] here silently produced an empty XI for
-    # Venezia, Frosinone and Monza while 25-28 friendly players sat unused.
-    team_data = stats_df[stats_df["team"] == team].copy() if not stats_df.empty else stats_df
-    if stats_df.empty or team_data.empty:
-        entries = _preseason_entries(preseason, set(), 0, 1.0)
-        entries.sort(key=lambda p: (p["start_pct"], p["avg_minutes"]), reverse=True)
-        return entries
-
-    # Compute form scores (recent rating vs season average)
-    form_scores = _compute_form_scores(stats_df, team)
-
-    # Compute recent performance stats (goals, assists, xG, etc.)
-    recent_stats = _compute_recent_stats(stats_df, team)
-
-    # Get the last n_matches match_ids for this team, ordered most recent first
-    match_dates = (
-        team_data.groupby("match_id")["date"]
-        .first()
-        .sort_values(ascending=False)
-        .head(n_matches)
-    )
-    match_ids = match_dates.index.tolist()  # Most recent first
-    most_recent_match_id = match_ids[0] if match_ids else None
-    recent = team_data[team_data["match_id"].isin(match_ids)]
-    total_matches = len(match_ids)
-
-    # How much should the pre-season signal still count?
-    #
-    # It must EXPIRE once the league season is under way, or it inverts into the
-    # very error it was built to fix: simulated at 8 matchweeks played, the
-    # un-faded signal injected 32 players at 80% who had not played a league
-    # minute all season, and permanently docked every regular who missed July.
-    #
-    # Match COUNT alone cannot decide this -- during pre-season the 10-match
-    # window is full of LAST season's matches, so any "fade by matches played"
-    # rule would silence the signal exactly when it is the only evidence there
-    # is. The discriminator is whether the league table has caught up to the
-    # friendlies' own season. If it has, the season has started and every league
-    # match played is direct evidence that supersedes a July friendly.
-    _fade = 1.0
-    # FAIL-SAFE DEFAULT. Assume the table is CURRENT unless we can POSITIVELY
-    # establish it is not. This flag now gates manager inertia, which the
-    # ablation showed is the model's most valuable in-season component -- so
-    # defaulting to "predates" would disable it for every club with no friendly
-    # data, and for the ENTIRE league if the friendlies parquet ever goes
-    # missing, silently collapsing MW3-5 to the naive floor (-3 to -6pp).
-    # `target_season` is authoritative and needs no preseason dict; the
-    # preseason comparison is the fallback for callers that supply neither.
-    _table_predates_window = False
-    _table_season = (str(team_data["season"].iloc[0])
-                     if "season" in team_data.columns and len(team_data) else None)
-    if _table_season is not None:
-        if target_season is not None:
-            _table_predates_window = _table_season != str(target_season)
-        elif preseason and preseason.get("season"):
-            _table_predates_window = _table_season != str(preseason["season"])
-    if preseason and _table_season is not None:
-        if _table_season == str(preseason.get("season")):
-            # The table is from the SAME season as the friendlies, so the most
-            # recent league match was played after the transfer window, not
-            # before it.  (This block no longer sets `_table_predates_window`:
-            # the positive detection above already yields False in exactly this
-            # case, and re-setting it here silently OVERRODE an explicit
-            # `target_season`, which is authoritative.)
-            _fade = max(0.0, 1.0 - total_matches / PRESEASON_FADE_MATCHES)
-
-    # Build match recency rank: 0 = most recent, 1 = 2nd most recent, ...
-    match_recency = {mid: rank for rank, mid in enumerate(match_ids)}
-
-    # Recency weights: exponential decay (RECENCY_DECAY^rank)
-    # Per-player max_weight only counts matches where the player was in the squad,
-    # so players absent due to injury aren't penalized for those matches.
-    DECAY = RECENCY_DECAY
-
-    players = []
-    for (pid, pname), grp in recent.groupby(["player_id", "player_name"]):
-        starts = int(grp["is_starter"].sum())
-        appearances = len(grp)
-        total_mins = int(grp["minutes"].sum())
-        avg_mins = round(grp["minutes"].mean(), 1)
-        _raw_rating = grp["rating"].mean() if "rating" in grp.columns else 0
-        avg_rating = round(_raw_rating, 2) if pd.notna(_raw_rating) else 0
-        position = grp["position"].mode().iloc[0] if len(grp["position"].mode()) > 0 else "?"
-        shirt = grp["shirt_number"].mode().iloc[0] if "shirt_number" in grp.columns and len(grp["shirt_number"].mode()) > 0 else None
-
-        # Per-player max_weight: only matches this player was in the squad
-        player_match_ids = set(grp["match_id"])
-        player_max_weight = sum(
-            DECAY ** match_recency[mid]
-            for mid in player_match_ids
-            if mid in match_recency
-        )
-
-        # Recency-weighted start percentage
-        weighted_starts = 0.0
-        for _, row in grp.iterrows():
-            if row["is_starter"]:
-                rank = match_recency.get(row["match_id"], total_matches)
-                weighted_starts += DECAY ** rank
-        raw_weighted_pct = weighted_starts / player_max_weight * 100 if player_max_weight > 0 else 0
-
-        # Bayesian shrinkage: blend observed rate toward 50% prior based on
-        # sample size. With few appearances, we're less confident → pull toward
-        # 50%. With many appearances, the observed rate dominates.
-        # k = strength of prior (equivalent to k "virtual" matches at 50%)
-        # k=2: 10-app player barely affected (~92%), 2-app player corrected (83%)
-        PRIOR_STRENGTH = SHRINK_PRIOR_STRENGTH  # virtual matches of uncertainty
-        PRIOR_RATE = SHRINK_PRIOR_RATE
-        # Effect (a): an INFORMED prior. When we watched this player through
-        # pre-season, "what we believed before seeing league data" is his
-        # friendly start rate, not a coin flip. Strength is deliberately NOT
-        # raised — see PRESEASON_ONLY_PRIOR note above.
-        # The informed prior is ITSELF an estimate off a small sample, so it is
-        # shrunk toward 50 by its own friendly count. Without this, one
-        # unused-sub appearance in a club's only friendly drove a player's
-        # prior to 0% and cost him 23 points (measured on Milan/Odogu).
-        _ps = (preseason or {}).get("players", {}).get(int(pid))
-        if _ps and _ps["appearances"] > 0 and _fade > 0:
-            _fr_n = _ps["appearances"]
-            _informed = ((_ps["start_pct"] * _fr_n + 50.0 * PRESEASON_PRIOR_SHRINK)
-                         / (_fr_n + PRESEASON_PRIOR_SHRINK))
-            PRIOR_RATE = 50.0 + (_informed - 50.0) * _fade
-        shrunk_pct = (raw_weighted_pct * appearances + PRIOR_RATE * PRIOR_STRENGTH) / (appearances + PRIOR_STRENGTH)
-
-        # Recent-start momentum: consecutive starts from the most recent match.
-        sorted_by_date = grp.sort_values("date", ascending=False)
-        sorted_starts = sorted_by_date["is_starter"].values
-        start_streak = 0
-        for s in sorted_starts:
-            if s:
-                start_streak += 1
-            else:
-                break
-
-        # Last-match-started bonus: managers show strong inertia — a player
-        # who started the previous match has ~75% chance of starting the next.
-        # The "repeat last XI" baseline achieves 8.2/11 by just re-selecting
-        # whoever started last time. This bonus ensures the model respects
-        # that signal rather than diluting it across the 10-match window.
-        #
-        # Three tiers based on player's status in the team's most recent match:
-        #   Started → +25% (strong anchor toward repeating last XI)
-        #   Benched → -5%  (in squad but not selected; moderate signal)
-        #   Absent  → -10% (not in squad at all; strong negative signal)
-        #
-        # Calibrated via parametric backtest over 81 team-matches:
-        #   +8/-3/0  → 8.04/11 (original)
-        #   +25/-5/-10 → 8.32/11 (selected — beats repeat baseline 8.2)
-        #   +30/-10/-15 → 8.37/11 (marginal gain, too aggressive)
-        #
-        # Graduated absent penalty (-3 for 1-match, -10 for 2+) was tested
-        # and performed slightly worse (8.20 vs 8.23 on 5-match backtest).
-        # The 10-match weighted average already handles tactical rest: a
-        # regular with 9/10 starts minus -10 penalty still ranks ~75%.
-        last_match_bonus = 0.0
-        if most_recent_match_id is not None and len(sorted_by_date) > 0:
-            player_last_match_id = sorted_by_date.iloc[0]["match_id"]
-            player_started_last = bool(sorted_by_date.iloc[0]["is_starter"])
-            if player_last_match_id == most_recent_match_id:
-                # Player was in the squad for the most recent match
-                if player_started_last:
-                    last_match_bonus = LAST_MATCH_STARTED_BONUS
-                else:
-                    last_match_bonus = LAST_MATCH_BENCHED_PENALTY   # benched
-            else:
-                # Player's last appearance was NOT the most recent match
-                # (absent from squad — injury, rest, dropped, etc.)
-                last_match_bonus = LAST_MATCH_ABSENT_PENALTY
-
-        # Manager inertia does not survive a summer. See LAST_MATCH_STALE_SCALE.
-        if _table_predates_window:
-            last_match_bonus *= LAST_MATCH_STALE_SCALE
-
-        # Form adjustment: apply a small bonus/penalty from recent rating trends.
-        # Max ±3% — only matters for contested positions where margins are thin.
-        form_data = form_scores.get(int(pid), {})
-        form_bonus = form_data.get("form_bonus", 0)
-        # Effect (c): a last-season regular who featured in ZERO friendlies
-        # while his club played several has most likely left, been sold, or is
-        # long-term injured. Squad presence counts, so an unused sub is safe.
-        preseason_bonus = 0.0
-        if (preseason
-                and _fade > 0
-                and preseason.get("club_friendlies", 0) >= PRESEASON_ABSENT_MIN_MATCHES
-                and int(pid) not in preseason.get("players", {})):
-            preseason_bonus = PRESEASON_ABSENT_PENALTY * _fade
-            # Drop the manager-inertia bonus as well. "+25 because he started
-            # the last league match" is an argument about squad continuity, and
-            # it does not survive a transfer window: without this, a 10/10
-            # regular sat at shrunk 91.7 + 25 = clipped 100, so the penalty was
-            # invisible for precisely the players a summer sale matters most for.
-            # Only drop the inertia bonus when the "last match" predates the
-            # transfer window. Once the new season is under way, "he started
-            # last week" is current-season proof and must survive: scaling it
-            # by the fade made the MW1 penalty (-32) HARSHER than pre-season
-            # (-23), penalising a player for missing July right after he
-            # started the opening fixture.
-            if _table_predates_window:
-                last_match_bonus = 0.0
-
-        adjusted_pct = shrunk_pct + form_bonus + last_match_bonus + preseason_bonus
-        weighted_pct = round(max(0, min(100, adjusted_pct)), 1)
-
-        # Detect new signings: player appeared in last n_matches but not before
-        all_player_matches = team_data[team_data["player_id"] == pid]
-        oldest_in_window = match_dates.iloc[-1] if len(match_dates) > 0 else None
-        is_new_signing = False
-        if oldest_in_window is not None:
-            pre_window = all_player_matches[all_player_matches["date"] < oldest_in_window]
-            if len(pre_window) == 0 and appearances <= 5:
-                is_new_signing = True
-
-        player_entry = {
-            "player_id": int(pid),
-            "name": pname,
-            "position": position,
-            "position_label": POSITION_MAP.get(position, position),
-            "shirt_number": int(shirt) if pd.notna(shirt) else None,
-            "starts": starts,
-            "appearances": appearances,
-            "total_matches": total_matches,
-            "start_pct": weighted_pct,
-            "total_minutes": total_mins,
-            "avg_minutes": avg_mins,
-            "avg_rating": avg_rating,
-            "is_new_signing": is_new_signing,
-            "start_streak": start_streak,
-        }
-        # Add form data if available
-        if form_data:
-            player_entry["form_trend"] = form_data.get("form_trend", "stable")
-            player_entry["form_z"] = form_data.get("form_z", 0)
-            player_entry["recent_rating"] = form_data.get("recent_avg", avg_rating)
-        # Add recent performance stats
-        perf = recent_stats.get(int(pid), {})
-        if perf:
-            player_entry["recent_goals"] = perf["goals"]
-            player_entry["recent_assists"] = perf["assists"]
-            player_entry["recent_xg"] = perf["xg"]
-            player_entry["recent_key_passes"] = perf["key_passes"]
-            player_entry["recent_shots_pg"] = perf["shots_per_game"]
-        players.append(player_entry)
-
-    # Effect (b): players who exist ONLY in pre-season. Summer arrivals and
-    # promoted youth have no rows in last season's league table, so the loop
-    # above never sees them and they cannot be picked no matter how obviously
-    # they are starting. Same Bayesian form, with zero league appearances and a
-    # deliberately pessimistic prior — friendly minutes are evidence of
-    # presence, not of a guaranteed shirt.
-    players.extend(_preseason_entries(
-        preseason, {p["player_id"] for p in players}, total_matches, _fade))
-
-    players.sort(key=lambda p: (p["start_pct"], p["avg_minutes"]), reverse=True)
-    return players
-
-
-def compute_suspensions(incidents_df: pd.DataFrame, stats_df: pd.DataFrame,
-                        team: str) -> dict:
-    """Compute suspensions from yellow card accumulation AND red cards.
-
-    Serie A rules:
-    - 5 yellow cards = 1-match ban
-    - Direct red card = 1-match ban (minimum)
-    - Second yellow (yellowRed) = 1-match ban + counts toward yellow tally
-
-    Returns: {player_id: {name, yellows, suspended, suspension_reason, risk_level, ...}}
-    """
-    if incidents_df.empty or stats_df.empty:
-        return {}
-
-    # Get all match_ids for this team in current season
-    team_matches = stats_df[stats_df["team"] == team]
-    team_match_ids = set(team_matches["match_id"].unique())
-    max_round = int(team_matches["round"].max()) if len(team_matches) > 0 else 0
-
-    # Build match_id -> is_home mapping and match_id -> round mapping
-    match_sides = {}
-    match_rounds = {}
-    for mid, grp in team_matches.groupby("match_id"):
-        row = grp.iloc[0]
-        match_sides[mid] = bool(row["is_home"])
-        match_rounds[mid] = int(row["round"])
-
-    # Get ALL cards (yellow, yellowRed, red) for this team
-    all_cards = incidents_df[
-        (incidents_df["match_id"].isin(team_match_ids))
-        & (incidents_df["incident_type"] == "card")
-        & (incidents_df["card_type"].isin(["yellow", "yellowRed", "red"]))
-    ].copy()
-
-    # Filter to only this team's cards (using is_home flag)
-    team_cards = []
-    for _, card in all_cards.iterrows():
-        mid = card["match_id"]
-        if mid in match_sides:
-            card_is_home = bool(card["is_home"])
-            team_is_home = match_sides[mid]
-            if card_is_home == team_is_home:
-                team_cards.append(card)
-
-    if not team_cards:
-        return {}
-
-    cards_df = pd.DataFrame(team_cards)
-
-    result = {}
-    for pid, grp in cards_df.groupby("player_id"):
-        pid_int = int(pid) if str(pid).isdigit() else pid
-        name = grp["player_name"].iloc[0]
-
-        # Separate card types
-        yellow_cards = grp[grp["card_type"] == "yellow"]
-        yellow_red_cards = grp[grp["card_type"] == "yellowRed"]
-        direct_red_cards = grp[grp["card_type"] == "red"]
-
-        # Yellow count: yellows + yellowReds (second yellow counts toward tally)
-        yellow_count = len(yellow_cards) + len(yellow_red_cards)
-
-        # Determine rounds for each card type
-        def get_rounds(card_grp):
-            rounds = []
-            for _, row in card_grp.iterrows():
-                r = match_rounds.get(row["match_id"])
-                if r is not None:
-                    rounds.append(r)
-            return sorted(rounds)
-
-        yellow_rounds = get_rounds(pd.concat([yellow_cards, yellow_red_cards]) if len(yellow_red_cards) > 0 else yellow_cards)
-        red_rounds = get_rounds(direct_red_cards)
-        yellow_red_rounds = get_rounds(yellow_red_cards)
-
-        last_yellow_round = max(yellow_rounds) if yellow_rounds else None
-
-        # --- Suspension logic ---
-        suspended = False
-        suspension_reason = None
-
-        # 1. Check direct red card in latest round
-        if red_rounds and red_rounds[-1] == max_round:
-            suspended = True
-            suspension_reason = f"Direct red card (round {red_rounds[-1]})"
-
-        # 2. Check second yellow (yellowRed) in latest round
-        if yellow_red_rounds and yellow_red_rounds[-1] == max_round:
-            suspended = True
-            suspension_reason = f"Second yellow / red card (round {yellow_red_rounds[-1]})"
-
-        # 3. Check yellow accumulation (5 yellows)
-        if yellow_count >= YELLOW_SUSPENSION_THRESHOLD and yellow_count % YELLOW_SUSPENSION_THRESHOLD == 0:
-            # Check if suspension was already served: did they play after the 5th yellow?
-            threshold_round = yellow_rounds[YELLOW_SUSPENSION_THRESHOLD - 1] if len(yellow_rounds) >= YELLOW_SUSPENSION_THRESHOLD else None
-            if threshold_round is not None:
-                # Check if player appeared after the threshold round
-                player_matches = team_matches[team_matches["player_id"] == pid_int]
-                if len(player_matches) > 0:
-                    player_rounds = set(player_matches["round"].astype(int))
-                    played_after = any(r > threshold_round for r in player_rounds)
-                    if not played_after:
-                        suspended = True
-                        suspension_reason = f"Yellow card accumulation ({yellow_count} yellows)"
-
-        # Risk level
-        risk_level = "none"
-        remainder = yellow_count % YELLOW_SUSPENSION_THRESHOLD
-        if suspended:
-            risk_level = "suspended"
-        elif remainder == YELLOW_SUSPENSION_THRESHOLD - 1:
-            risk_level = "high"  # One yellow away from ban
-        elif remainder == YELLOW_SUSPENSION_THRESHOLD - 2:
-            risk_level = "medium"
-        elif yellow_count >= YELLOW_SUSPENSION_THRESHOLD:
-            risk_level = "served"
-
-        result[str(pid_int)] = {
-            "name": name,
-            "yellows": yellow_count,
-            "reds": len(direct_red_cards),
-            "yellow_reds": len(yellow_red_cards),
-            "suspended": suspended,
-            "suspension_reason": suspension_reason,
-            "risk_level": risk_level,
-            "last_yellow_round": last_yellow_round,
-            "last_red_round": red_rounds[-1] if red_rounds else None,
-            "yellow_rounds": yellow_rounds,
-        }
-
-    return result
-
-
-def get_missing_players(stats_df: pd.DataFrame, team: str) -> list:
-    """Get missing/injured/suspended players by aggregating the last 3 match JSONs.
-
-    Aggregating across multiple matches catches:
-    - Persistent injuries (listed in 2+ matches → high confidence still out)
-    - New injuries (listed in latest match only → might be fresh)
-    - Recovered players (listed in older match but not the latest → likely back)
-
-    The most recent match's data wins for conflicting info. Players listed as
-    missing only in older matches (not the latest) are filtered unless the
-    expected return date is still in the future.
-
-    Filters out players whose expected return date has passed by >2 days
-    (grace period for match-day-only updates).
-
-    Returns list of {name, position, reason, description, expected_return}.
-    """
-    recent_ids = _get_latest_match_ids(stats_df, n=3)
-    match_ids = recent_ids.get(team, [])
-    if not match_ids:
-        return []
-
-    today = now_local().date()
-    reason_map = {1: "Injury", 2: "Suspension", 3: "National Team",
-                  4: "Personal", 13: "Suspension", 5: "Other"}
-
-    # Collect missing players from each match, keyed by player_id
-    # Most recent match = index 0 (highest priority)
-    seen_players = {}  # player_id -> {entry, match_index, appearances}
-
-    for match_idx, match_id in enumerate(match_ids):
-        match_data = _get_match_json(match_id)
-        if not match_data:
-            continue
-
-        team_matches = stats_df[
-            (stats_df["team"] == team) & (stats_df["match_id"] == match_id)
-        ]
-        if team_matches.empty:
-            continue
-
-        is_home = bool(team_matches.iloc[0]["is_home"])
-        side = "home_lineup" if is_home else "away_lineup"
-        lineup = match_data.get(side, {})
-        missing = lineup.get("missing_players", [])
-
-        for mp in missing:
-            player = mp.get("player", {})
-            pid = player.get("id")
-            if not pid:
-                continue
-
-            expected_return = mp.get("expectedEndDate")
-            reason_code = mp.get("reason", 0)
-
-            entry = {
-                "name": player.get("name", "Unknown"),
-                "short_name": player.get("shortName", ""),
-                "position": POSITION_MAP.get(player.get("position", ""), player.get("position", "")),
-                "reason": reason_map.get(reason_code, f"Code {reason_code}"),
-                "reason_code": reason_code,
-                "description": mp.get("description", ""),
-                "type": mp.get("type", "missing"),
-                "expected_return": expected_return,
-                "player_id": pid,
+        "confidence": round(shapes.count(predicted) / len(shapes), 2),
+        "based_on_matches": len(shapes),
+        "alternatives": [{"formation": f, "count": n, "pct": round(100 * n / len(shapes))} for n, f in counts],
+        "last_used": shapes[-1],
+        "history": [
+            {
+                "formation": row.formation,
+                "date": row.date.strftime("%Y-%m-%d"),
+                "opponent": row.opponent,
+                "match_id": int(row.match_id),
             }
-
-            if pid not in seen_players:
-                seen_players[pid] = {
-                    "entry": entry,
-                    "first_match_idx": match_idx,
-                    "appearances": 1,
-                    "in_latest": match_idx == 0,
-                }
-            else:
-                seen_players[pid]["appearances"] += 1
-                # Most recent data wins (lower index = more recent)
-                if match_idx < seen_players[pid]["first_match_idx"]:
-                    seen_players[pid]["entry"] = entry
-                    seen_players[pid]["first_match_idx"] = match_idx
-                if match_idx == 0:
-                    seen_players[pid]["in_latest"] = True
-
-    # Filter and build result
-    result = []
-    for pid, info in seen_players.items():
-        entry = info["entry"]
-        expected_return = entry.get("expected_return")
-
-        # If player was NOT in latest match's missing list, they may have recovered.
-        # Only keep if expected return date is still in the future.
-        if not info["in_latest"]:
-            if expected_return:
-                try:
-                    ret_date = datetime.fromisoformat(expected_return.replace("Z", "+00:00")).date()
-                    if ret_date < today:
-                        continue  # Not in latest missing list AND return date passed → recovered
-                except (ValueError, TypeError):
-                    pass
-            else:
-                continue  # Not in latest missing list, no return date → likely recovered
-
-        # Filter stale injuries (return date well past)
-        if expected_return:
-            try:
-                ret_date = datetime.fromisoformat(expected_return.replace("Z", "+00:00")).date()
-                days_past = (today - ret_date).days
-                if days_past > 2:
-                    desc_lower = (entry.get("description", "") or "").lower()
-                    long_term_keywords = ["acl", "ligament", "cruciate", "meniscus", "achilles", "fracture"]
-                    if not any(kw in desc_lower for kw in long_term_keywords):
-                        continue  # Likely recovered, skip
-            except (ValueError, TypeError):
-                pass
-
-        # Enrich with persistence info
-        entry["missing_in_matches"] = info["appearances"]
-        result.append(entry)
-
-    return result
-
-
-# Role families: positions that are "close" to each other on the pitch.
-# Used to score how well a player fits a slot they haven't played exactly.
-_ROLE_FAMILIES = {
-    # Centre-back family
-    "RCB": "CB", "CB": "CB", "LCB": "CB",
-    # Fullback family
-    "RB": "FB", "LB": "FB",
-    # Wing-back family
-    "RWB": "WB", "LWB": "WB",
-    # Central midfield family
-    "RCM": "CM", "CM": "CM", "LCM": "CM", "CDM": "CM", "RDM": "CM", "LDM": "CM",
-    # Attacking midfield family
-    "CAM": "AM", "RAM": "AM", "LAM": "AM", "SS": "AM",
-    # Wide midfield family
-    "RM": "WM", "LM": "WM",
-    # Winger family
-    "RW": "W", "LW": "W",
-    # Striker family
-    "ST": "ST", "RS": "ST", "LS": "ST",
-    # Goalkeeper
-    "GK": "GK",
-}
-
-
-def _same_role_family(label_a: str, label_b: str) -> bool:
-    """Check if two tactical labels belong to the same role family."""
-    return _ROLE_FAMILIES.get(label_a, label_a) == _ROLE_FAMILIES.get(label_b, label_b)
-
-
-def _assign_players_to_slots(players: list, slot_labels: list,
-                              position_map: dict) -> list:
-    """Assign players to formation slots using historical position data.
-
-    Uses a greedy algorithm: for each slot (in order), pick the unassigned
-    player with the highest score for that specific slot. Score = number of
-    times the player has played that exact position + related positions.
-
-    Falls back to start_pct ordering if no position history is available.
-
-    Returns: list of (player, slot_label) tuples in slot order.
-    """
-    if len(players) != len(slot_labels):
-        # Mismatch — fall back to sequential
-        return list(zip(players, slot_labels[:len(players)]))
-
-    n = len(players)
-
-    # Build score matrix: score[i][j] = how well player i fits slot j
-    scores = []
-    for player in players:
-        pid = player["player_id"]
-        pos_data = position_map.get(pid, {})
-        counts = pos_data.get("position_counts", {})
-        row = []
-        for slot_label in slot_labels:
-            exact = counts.get(slot_label, 0)
-            related = sum(
-                cnt for pos, cnt in counts.items()
-                if _same_role_family(slot_label.upper(), pos.upper()) and pos != slot_label
-            )
-            # Score: exact matches weighted 10x, related 1x, start_pct as tiebreaker
-            score = exact * 10 + related + player["start_pct"] / 1000
-            row.append(score)
-        scores.append(row)
-
-    # Greedy assignment: iterate slots, pick best unassigned player
-    assigned_players = set()
-    result = [None] * n  # (player, slot_label) indexed by slot position
-
-    # Process slots that have the most decisive data first (highest max score)
-    slot_order = sorted(range(n), key=lambda j: max(scores[i][j] for i in range(n)), reverse=True)
-
-    for j in slot_order:
-        best_i = None
-        best_score = -1
-        for i in range(n):
-            if i in assigned_players:
-                continue
-            if scores[i][j] > best_score:
-                best_score = scores[i][j]
-                best_i = i
-        if best_i is not None:
-            result[j] = (players[best_i], slot_labels[j])
-            assigned_players.add(best_i)
-
-    # Sanity check — fill any None entries (shouldn't happen)
-    unassigned = [i for i in range(n) if i not in assigned_players]
-    empty_slots = [j for j in range(n) if result[j] is None]
-    for i, j in zip(unassigned, empty_slots):
-        result[j] = (players[i], slot_labels[j])
-
-    return result
-
-
-def predict_starting_xi(starter_freq: list, formation: str,
-                        missing_players: list, yellow_cards: dict,
-                        player_position_map: dict = None) -> dict:
-    """Predict the starting XI given formation, availability, and history.
-
-    Logic:
-    1. Parse formation into positional slots (e.g., 4-3-3 → 1 GK, 4 DEF, 3 MID, 3 FWD)
-    2. Fill each slot with the highest-frequency starter for that position
-    3. Use player_position_map (from Sofascore match history) to assign players
-       to the correct tactical slot (e.g., RCB vs LCB) based on where they
-       actually play, not just by start_pct ordering
-    4. If a regular starter is suspended/injured, promote the next-best
-    5. Flag uncertainties
-
-    Args:
-        player_position_map: Dict mapping player_id → {primary_position, position_counts, ...}
-            from player_positions.extract_positions_from_matches(). If None, falls back to
-            sequential slot assignment.
-
-    Returns: {
-        starters: [{name, position, position_label, shirt_number, start_pct, status}],
-        bench: [{name, position, position_label, start_pct}],
-        unavailable: [{name, reason}],
-        changes_from_last: [{out, in, reason}]
+            for row in _each(recent.iloc[::-1].head(5))
+            if row.formation
+        ],
     }
-    """
-    if player_position_map is None:
-        player_position_map = {}
-    # Parse formation: e.g., "3-5-2" → [3, 5, 2]
+
+
+def _label(slot: str | None, line: str | None, formation: str | None) -> str:
+    """The pitch label the pages draw for ESPN's place. Its LM / RM is the wide
+    man of whatever midfield the shape has: a wing-back beside a back three, an
+    inside midfielder in a midfield three, a wide midfielder otherwise."""
+    if slot in ("LM", "RM"):
+        parts = str(formation or "").split("-")
+        if parts[0] in ("3", "5"):
+            return "LWB" if slot == "LM" else "RWB"
+        if len(parts) > 1 and parts[1] == "3":
+            return "LCM" if slot == "LM" else "RCM"
+    return _SLOT_LABEL.get(slot or "", _LINE_LABEL.get(line or "", ""))
+
+
+def status_of(prob: float) -> str:
+    """The page's colour bands on the measured probability (the % is beside it)."""
+    return "certain" if prob >= 0.90 else "likely" if prob >= 0.70 else "rotation"
+
+
+def newest_injury_list(injuries_dir: Path | None = None) -> tuple[Path | None, pd.Timestamp | None]:
+    """(file, the day it was taken) of the newest daily injury snapshot, or
+    (None, None). The day is the file's name: `injuries_2026-12-05.parquet`."""
+    injuries_dir = injuries_dir or INJURIES_DIR
+    best: tuple[Path | None, pd.Timestamp | None] = (None, None)
+    for path in injuries_dir.glob("injuries_*.parquet") if injuries_dir.exists() else []:
+        taken = pd.to_datetime(path.stem.split("_", 1)[1], format="%Y-%m-%d", errors="coerce")
+        if pd.notna(taken) and (best[1] is None or taken > best[1]):
+            best = (path, taken)
+    return best
+
+
+def listed_out(
+    team: str,
+    fixture_day: pd.Timestamp,
+    names: dict[int, str],
+    *,
+    today: pd.Timestamp | None = None,
+    injuries_dir: Path | None = None,
+) -> dict[int, dict]:
+    """{player id: the injury list's entry} for the club's men Transfermarkt
+    lists as out on the fixture's day, from the newest daily snapshot when it is
+    at most ``INJURY_MAX_AGE_DAYS`` old. A name the squad does not hold, or
+    holds twice, matches nobody."""
+    today = today if today is not None else pd.Timestamp(now_utc().date())
+    newest, taken = newest_injury_list(injuries_dir)
+    if newest is None or taken is None or (today - taken).days > INJURY_MAX_AGE_DAYS:
+        return {}
     try:
-        parts = [int(x) for x in formation.split("-")]
-    except (ValueError, AttributeError):
-        parts = [4, 3, 3]  # fallback
-
-    # Map formation parts to position categories
-    # Always: 1 GK + formation parts distributed as DEF, MID, FWD
-    slots = {"G": 1}
-    if len(parts) == 3:
-        slots["D"] = parts[0]
-        slots["M"] = parts[1]
-        slots["F"] = parts[2]
-    elif len(parts) == 4:
-        # e.g., 4-1-4-1 or 3-4-2-1
-        slots["D"] = parts[0]
-        slots["M"] = parts[1] + parts[2]
-        slots["F"] = parts[3]
-    elif len(parts) == 5:
-        slots["D"] = parts[0]
-        slots["M"] = parts[1] + parts[2] + parts[3]
-        slots["F"] = parts[4]
-    else:
-        slots["D"] = 4
-        slots["M"] = 3
-        slots["F"] = 3
-
-    # Build unavailable set — merge injury data + yellow card suspensions,
-    # deduplicating by player name
-    unavailable_names = set()
-    unavailable_ids = set()
-    unavailable_by_name = {}  # name_lower -> entry (for dedup)
-
-    # Build a player_id -> name/position lookup from starter_freq
-    id_to_info = {}
-    for p in starter_freq:
-        id_to_info[p["player_id"]] = {
-            "name": p["name"],
-            "position_label": p["position_label"],
-            "start_pct": p["start_pct"],
-        }
-
-    for mp in missing_players:
-        name_lower = mp["name"].lower()
-        unavailable_names.add(name_lower)
-        if mp.get("player_id"):
-            unavailable_ids.add(mp["player_id"])
-        unavailable_by_name[name_lower] = {
-            "name": mp["name"],
-            "short_name": mp.get("short_name", ""),
-            "position": mp["position"],
-            "reason": mp.get("reason", "Unknown"),
-            "reason_code": mp.get("reason_code"),
-            "description": mp.get("description", ""),
-            "type": mp.get("type", "missing"),
-            "expected_return": mp.get("expected_return"),
-            "player_id": mp.get("player_id"),
-        }
-
-    # Check for suspended players from card tracking (yellows + reds)
-    for pid, yc in yellow_cards.items():
-        if yc["suspended"]:
-            name_lower = yc["name"].lower()
-            susp_desc = yc.get("suspension_reason") or f"Yellow card accumulation ({yc['yellows']} yellows)"
-            if name_lower in unavailable_by_name:
-                # Already listed (e.g., from match JSON missing_players with reason=2)
-                # Enrich with suspension detail
-                existing = unavailable_by_name[name_lower]
-                existing["description"] = existing["description"] or susp_desc
-                existing["type"] = "suspended"
-                existing["yellows"] = yc["yellows"]
-                if yc.get("reds"):
-                    existing["reds"] = yc["reds"]
-            else:
-                # Not in match JSON missing_players — add as suspended
-                unavailable_names.add(name_lower)
-                # Try to resolve position from starter_freq
-                info = id_to_info.get(int(pid), {}) if str(pid).isdigit() else {}
-                entry = {
-                    "name": info.get("name", yc["name"]),
-                    "short_name": "",
-                    "position": info.get("position_label", "?"),
-                    "reason": "Suspension",
-                    "reason_code": 2 if not yc.get("reds") else 13,
-                    "description": susp_desc,
-                    "type": "suspended",
-                    "expected_return": None,
-                    "player_id": int(pid) if str(pid).isdigit() else None,
-                    "yellows": yc["yellows"],
-                    "start_pct": info.get("start_pct"),
-                }
-                if yc.get("reds"):
-                    entry["reds"] = yc["reds"]
-                unavailable_by_name[name_lower] = entry
-
-    unavailable_list = [v for v in unavailable_by_name.values() if v["name"]]
-
-    # --- Tactical position reclassification ---
-    # Sofascore labels players as G/D/M/F, but many players' ACTUAL tactical role
-    # doesn't match. E.g., Conceição (F) plays RAM, Koopmeiners (M) plays LCB.
-    # Use player_position_map to reclassify based on where they actually play.
-    # This is critical for formations with attacking midfield (RAM/LAM/CAM) where
-    # forwards compete for too few FWD slots while MID slots go unfilled.
-    TACTICAL_TO_GROUP = {
-        # Goal
-        "GK": "G",
-        # Defense
-        "RB": "D", "LB": "D", "CB": "D", "RCB": "D", "LCB": "D",
-        "RWB": "D", "LWB": "D",
-        # Midfield (includes defensive, central, and attacking mid)
-        "CDM": "M", "RDM": "M", "LDM": "M",
-        "CM": "M", "RCM": "M", "LCM": "M",
-        "RM": "M", "LM": "M",
-        "CAM": "M", "RAM": "M", "LAM": "M",
-        "SS": "M",  # second striker / trequartista plays behind ST
-        # Attack
-        "ST": "F", "RS": "F", "LS": "F",
-        "RW": "F", "LW": "F",
-    }
-
-    # Which tactical slots does this formation actually have?
-    formation_tactical = _get_tactical_labels(formation, slots)
-    formation_mid_slots = set(formation_tactical.get("M", []))
-    formation_fwd_slots = set(formation_tactical.get("F", []))
-    # Attacking mid slots: RAM, LAM, CAM, SS within mid
-    attacking_mid_slots = formation_mid_slots & {"RAM", "LAM", "CAM", "SS"}
-    # Defensive positions within the formation
-    formation_def_slots = set(formation_tactical.get("D", []))
-
-    def _effective_position(player, sofascore_pos):
-        """Determine effective formation group using tactical history.
-
-        Conservative reclassification: only move F→M when a forward primarily
-        plays attacking midfield (RAM/LAM/CAM/SS) and the formation has those
-        slots. Other cross-group moves (M→D, D→M) cause more harm than good
-        because wing-back/defensive-mid roles are ambiguous and already handled
-        by the formation slot system.
-
-        Requires ≥5 appearances AND ≥50% of total apps in the role.
-        """
-        pid = player["player_id"]
-        pos_data = player_position_map.get(pid, {})
-        counts = pos_data.get("position_counts", {})
-        if not counts:
-            return sofascore_pos
-
-        primary = pos_data.get("primary_position", "")
-        primary_group = TACTICAL_TO_GROUP.get(primary, sofascore_pos)
-        primary_count = counts.get(primary, 0)
-
-        # Only reclassify with strong evidence
-        total_apps = sum(counts.values())
-        if primary_count < 5 or primary_count < total_apps * 0.5:
-            return sofascore_pos
-
-        # F → M: forward who mostly plays attacking mid (RAM/LAM/CAM/SS)
-        # Only reclassify if the formation HAS attacking mid slots
-        if sofascore_pos == "F" and primary_group == "M" and attacking_mid_slots:
-            return "M"
-
-        return sofascore_pos
-
-    # Separate available players by effective position
-    available_by_pos = defaultdict(list)
-    for p in starter_freq:
-        name_lower = p["name"].lower()
-        pid = p["player_id"]
-        if name_lower in unavailable_names or pid in unavailable_ids:
-            # Mark the unavailable player's position
-            for u in unavailable_list:
-                if u["name"].lower() == name_lower:
-                    u["position"] = p["position_label"]
-                    u["start_pct"] = p["start_pct"]
+        table = pd.read_parquet(newest)
+    except (OSError, ValueError):
+        return {}
+    table = table[(table["team"] == team) & (table["is_currently_out"] == True)]  # noqa: E712
+    by_name: dict[str, list[int]] = {}
+    by_surname: dict[str, list[int]] = {}
+    for pid, name in names.items():
+        folded = _fold(name)
+        by_name.setdefault(folded, []).append(pid)
+        if folded:
+            by_surname.setdefault(folded.split()[-1], []).append(pid)
+    out: dict[int, dict] = {}
+    for row in _each(table):
+        back = pd.to_datetime(row.expected_return, errors="coerce")
+        if pd.notna(back) and back <= fixture_day:
             continue
-        effective_pos = _effective_position(p, p["position"]) if player_position_map else p["position"]
-        p["_effective_position"] = effective_pos
-        available_by_pos[effective_pos].append(p)
-
-    # Get tactical position labels for this formation
-    tactical_labels = _get_tactical_labels(formation, slots)
-
-    # Fill starting XI
-    starters = []
-    bench = []
-    changes = []
-
-    # Sort candidates within each position group by start_pct.
-    # GK: Bayesian shrinkage + last-match bonus now correctly handle backup GKs
-    # (low appearances → shrunk toward 50%, benched → -5 penalty). Use start_pct
-    # as primary like outfield players, with appearances as tiebreaker only.
-    for pos in available_by_pos:
-        if pos == "G":
-            available_by_pos[pos].sort(
-                key=lambda c: (c["start_pct"], c["appearances"], c["avg_minutes"]),
-                reverse=True,
-            )
-        else:
-            # Primary: start_pct, tiebreaker: start_streak (recent momentum),
-            # then avg_minutes. Streak only matters when start_pct is close.
-            available_by_pos[pos].sort(
-                key=lambda c: (c["start_pct"], c.get("start_streak", 0), c["avg_minutes"]),
-                reverse=True,
-            )
-
-    # Track who's been selected to avoid duplicates
-    selected_ids = set()
-
-    def _pick(candidates, count, min_pct=10.0):
-        """Pick top `count` from candidates not already selected.
-
-        Players below `min_pct` start_pct are deferred — left as a deficit
-        to be filled from adjacent positions rather than selecting a player
-        who essentially never starts. Pass min_pct=0 to disable.
-        """
-        picked = []
-        deferred = []
-        rest = []
-        for c in candidates:
-            if c["player_id"] in selected_ids:
-                continue
-            if len(picked) < count:
-                if c["start_pct"] >= min_pct:
-                    picked.append(c)
-                    selected_ids.add(c["player_id"])
-                else:
-                    deferred.append(c)
-            else:
-                rest.append(c)
-        # Put deferred candidates back into rest for potential adjacency fill
-        rest = deferred + rest
-        return picked, rest
-
-    def _slot_score(player, slot_label):
-        """Score how well a player fits a specific tactical slot.
-
-        Uses position_counts from historical match data. Higher = better fit.
-        Returns (exact_match_count, related_match_count, start_pct) for sorting.
-        """
-        pid = player["player_id"]
-        pos_data = player_position_map.get(pid, {})
-        counts = pos_data.get("position_counts", {})
-
-        # Exact match: how many times this player has played this exact slot
-        exact = counts.get(slot_label, 0)
-
-        # Related match: similar positions (e.g., RCB counts for CB, LCB)
-        # Group labels by role similarity
-        related = 0
-        label_upper = slot_label.upper()
-        for played_pos, cnt in counts.items():
-            pu = played_pos.upper()
-            # Same if they share the base role (CB family, CM family, etc.)
-            if _same_role_family(label_upper, pu):
-                related += cnt
-
-        return (exact, related, player["start_pct"])
-
-    # Global display order counter — ensures correct sort after fill
-    display_order = 0
-
-    # Fill each position slot; if not enough at a position, borrow from adjacent
-    deficits = {}
-    remaining_by_pos = {}
-
-    for pos, count in slots.items():
-        candidates = available_by_pos.get(pos, [])
-        selected, remaining = _pick(candidates, count)
-
-        pos_labels = tactical_labels.get(pos, [])
-
-        # Smart slot assignment: match players to their best-fitting slot
-        # using historical position data
-        if player_position_map and len(selected) > 1 and len(pos_labels) == len(selected):
-            assigned = _assign_players_to_slots(selected, pos_labels, player_position_map)
-        else:
-            # Fallback: sequential assignment (first player → first slot)
-            assigned = list(zip(selected, pos_labels[:len(selected)]))
-            # Fill any remaining with generic labels
-            for i in range(len(pos_labels), len(selected)):
-                assigned.append((selected[i], POSITION_MAP.get(pos, pos)))
-
-        for player, tact_label in assigned:
-            status = "likely"
-            if player["start_pct"] >= 80:
-                status = "certain"
-            elif player["start_pct"] >= 50:
-                status = "likely"
-            elif player["start_pct"] >= 30:
-                status = "rotation"
-            else:
-                status = "unlikely"
-
-            entry = {
-                "name": player["name"],
-                "position": player["position"],
-                "position_label": tact_label,
-                "shirt_number": player["shirt_number"],
-                "start_pct": player["start_pct"],
-                "avg_rating": player["avg_rating"],
-                "avg_minutes": player["avg_minutes"],
-                "status": status,
-                "_display_order": display_order,
-                "_formation_slot": pos,
-            }
-            if player.get("is_new_signing"):
-                entry["is_new_signing"] = True
-            # A player with NO league history at all is picked purely off
-            # pre-season minutes. Carry that through so the UI can say so
-            # rather than presenting him with the same confidence as a regular.
-            if player.get("preseason_only"):
-                entry["preseason_only"] = True
-                entry["preseason_starts"] = player.get("preseason_starts", 0)
-                entry["preseason_appearances"] = player.get("preseason_appearances", 0)
-            if player.get("form_trend"):
-                entry["form_trend"] = player["form_trend"]
-                entry["form_z"] = player.get("form_z", 0)
-                entry["recent_rating"] = player.get("recent_rating", player["avg_rating"])
-            # Performance stats
-            for stat_key in ("recent_goals", "recent_assists", "recent_xg",
-                             "recent_key_passes", "recent_shots_pg", "start_streak"):
-                if player.get(stat_key) is not None:
-                    entry[stat_key] = player[stat_key]
-            starters.append(entry)
-            display_order += 1
-
-        remaining_by_pos[pos] = remaining
-        if len(selected) < count:
-            deficits[pos] = count - len(selected)
-
-    # Handle deficits: borrow from adjacent positions
-    # FWD deficit → borrow from MID; MID deficit → borrow from DEF or FWD;
-    # DEF deficit → borrow from MID
-    adjacency = {"F": ["M"], "M": ["F", "D"], "D": ["M"], "G": []}
-    slot_counters = {pos: sum(1 for s in starters if s.get("_formation_slot") == pos)
-                     for pos in slots}
-
-    def _fill_deficit(pos, deficit, label="fill-in"):
-        """Try to fill deficit slots from adjacent positions, then fall back."""
-        nonlocal display_order
-        for adj_pos in adjacency.get(pos, []):
-            if deficit <= 0:
-                break
-            extras = remaining_by_pos.get(adj_pos, [])
-            borrowed, remaining_by_pos[adj_pos] = _pick(extras, deficit, min_pct=10.0)
-            pos_labels = tactical_labels.get(pos, [])
-            for b in borrowed:
-                idx = slot_counters.get(pos, 0)
-                tact_label = pos_labels[idx] if idx < len(pos_labels) else POSITION_MAP.get(pos, pos)
-                slot_counters[pos] = idx + 1
-
-                starters.append({
-                    "name": b["name"],
-                    "position": b["position"],
-                    "position_label": tact_label,
-                    "shirt_number": b["shirt_number"],
-                    "start_pct": b["start_pct"],
-                    "avg_rating": b["avg_rating"],
-                    "avg_minutes": b["avg_minutes"],
-                    "status": label,
-                    "_display_order": display_order,
-                    "_formation_slot": pos,
-                })
-                display_order += 1
-                deficit -= 1
-        return deficit
-
-    for pos, deficit in deficits.items():
-        deficit = _fill_deficit(pos, deficit, label="fill-in")
-
-    # Second pass: if still unfilled slots, accept ANY remaining player (no min_pct)
-    # Recalculate deficits
-    remaining_deficits = {}
-    for pos, count in slots.items():
-        filled = sum(1 for s in starters if s.get("_formation_slot") == pos)
-        if filled < count:
-            remaining_deficits[pos] = count - filled
-
-    if remaining_deficits:
-        for pos, deficit in remaining_deficits.items():
-            # Try own position group first (was deferred earlier)
-            own_remaining = remaining_by_pos.get(pos, [])
-            fallback, remaining_by_pos[pos] = _pick(own_remaining, deficit, min_pct=0)
-            pos_labels = tactical_labels.get(pos, [])
-            for fb in fallback:
-                idx = slot_counters.get(pos, 0)
-                tact_label = pos_labels[idx] if idx < len(pos_labels) else POSITION_MAP.get(pos, pos)
-                slot_counters[pos] = idx + 1
-                starters.append({
-                    "name": fb["name"],
-                    "position": fb["position"],
-                    "position_label": tact_label,
-                    "shirt_number": fb["shirt_number"],
-                    "start_pct": fb["start_pct"],
-                    "avg_rating": fb["avg_rating"],
-                    "avg_minutes": fb["avg_minutes"],
-                    "status": "fill-in",
-                    "_display_order": display_order,
-                    "_formation_slot": pos,
-                })
-                display_order += 1
-                deficit -= 1
-            # Still not enough? Try adjacent with no threshold
-            if deficit > 0:
-                _fill_deficit(pos, deficit, label="fill-in")
-
-    # Quality swap: replace weak starters with strong unused players from
-    # adjacent positions. E.g., if a MID slot is filled by a 35% player but
-    # an 80% FWD is sitting unused, swap them. Only swap when the gap is large
-    # (>25%) and the starter is weak (<40%), to avoid false positives.
-    SWAP_THRESHOLD = 40.0   # only consider swapping starters below this %
-    SWAP_MARGIN = 25.0      # replacement must be this many % points better
-    swapped = True
-    while swapped:
-        swapped = False
-        for i, s in enumerate(starters):
-            if s["start_pct"] >= SWAP_THRESHOLD:
-                continue
-            s_pos = s.get("_formation_slot", "")
-            # Check adjacent positions for better candidates
-            for adj_pos in adjacency.get(s_pos, []):
-                candidates = remaining_by_pos.get(adj_pos, [])
-                for j, cand in enumerate(candidates):
-                    if cand["player_id"] in selected_ids:
-                        continue
-                    if cand["start_pct"] > s["start_pct"] + SWAP_MARGIN:
-                        # Swap: demote starter to remaining, promote candidate
-                        pos_labels = tactical_labels.get(s_pos, [])
-                        idx = slot_counters.get(s_pos, 0)
-                        tact_label = s.get("position_label", POSITION_MAP.get(s_pos, s_pos))
-
-                        new_starter = {
-                            "name": cand["name"],
-                            "position": cand["position"],
-                            "position_label": tact_label,
-                            "shirt_number": cand["shirt_number"],
-                            "start_pct": cand["start_pct"],
-                            "avg_rating": cand["avg_rating"],
-                            "avg_minutes": cand["avg_minutes"],
-                            "status": "quality-swap",
-                            "_display_order": s.get("_display_order", display_order),
-                            "_formation_slot": s_pos,
-                        }
-                        if cand.get("form_trend"):
-                            new_starter["form_trend"] = cand["form_trend"]
-                            new_starter["form_z"] = cand.get("form_z", 0)
-                            new_starter["recent_rating"] = cand.get("recent_rating", cand["avg_rating"])
-                        for stat_key in ("recent_goals", "recent_assists", "recent_xg",
-                                         "recent_key_passes", "recent_shots_pg", "start_streak"):
-                            if cand.get(stat_key) is not None:
-                                new_starter[stat_key] = cand[stat_key]
-
-                        # Return old starter to its position group
-                        old_pid = None
-                        for sf in starter_freq:
-                            if sf["name"] == s["name"]:
-                                old_pid = sf["player_id"]
-                                remaining_by_pos.setdefault(s_pos, []).append(sf)
-                                selected_ids.discard(old_pid)
-                                break
-
-                        selected_ids.add(cand["player_id"])
-                        candidates.pop(j)
-                        starters[i] = new_starter
-                        swapped = True
-                        break
-                if swapped:
-                    break
-
-    # Build bench from remaining players across all positions
-    # Use player_position_map for tactical labels (e.g., RCB instead of DEF)
-    for pos in ["G", "D", "M", "F"]:
-        for r in remaining_by_pos.get(pos, []):
-            if r["player_id"] not in selected_ids:
-                # Try to get tactical position from historical data
-                pos_label = r["position_label"]  # fallback: generic DEF/MID/FWD
-                if player_position_map:
-                    pos_data = player_position_map.get(r["player_id"], {})
-                    primary = pos_data.get("primary_position")
-                    if primary:
-                        pos_label = primary
-                bench_entry = {
-                    "name": r["name"],
-                    "position": r["position"],
-                    "position_label": pos_label,
-                    "shirt_number": r["shirt_number"],
-                    "start_pct": r["start_pct"],
-                    "avg_rating": r["avg_rating"],
-                }
-                if r.get("form_trend"):
-                    bench_entry["form_trend"] = r["form_trend"]
-                    bench_entry["form_z"] = r.get("form_z", 0)
-                    bench_entry["recent_rating"] = r.get("recent_rating", r["avg_rating"])
-                for stat_key in ("recent_goals", "recent_assists", "recent_xg",
-                                 "recent_key_passes", "recent_shots_pg", "start_streak"):
-                    if r.get(stat_key) is not None:
-                        bench_entry[stat_key] = r[stat_key]
-                bench.append(bench_entry)
-
-    # Sort bench by start_pct descending so truncation keeps the most
-    # likely alternatives regardless of position group
-    bench.sort(key=lambda b: b["start_pct"], reverse=True)
-
-    # Close-call indicators: flag positions where starter and top bench
-    # player are within 15 percentage points of each other
-    for s in starters:
-        pos = s.get("position")  # G, D, M, F
-        s_pct = s["start_pct"]
-        # Find best bench player at same position
-        best_bench_pct = 0
-        best_bench_name = None
-        for b in bench:
-            if b["position"] == pos:
-                if b["start_pct"] > best_bench_pct:
-                    best_bench_pct = b["start_pct"]
-                    best_bench_name = b["name"]
-        margin = round(s_pct - best_bench_pct, 1)
-        if best_bench_name and margin < 15:
-            s["contested"] = True
-            s["margin"] = margin
-            s["rival"] = best_bench_name
-
-    # Detect changes: compare predicted XI to last match starters
-    # (A starter who usually starts but is now unavailable → replacement flagged)
-    for u in unavailable_list:
-        if (u.get("start_pct") or 0) >= 50:
-            # This was a regular starter — find their replacement
-            pos = u.get("position", "")
-            pos_code = next((k for k, v in POSITION_MAP.items() if v == pos), "")
-            replacement = None
-            for b in bench:
-                if b["position"] == pos_code:
-                    replacement = b["name"]
-                    break
-            changes.append({
-                "out": u["name"],
-                "in": replacement or "Unknown",
-                "reason": u.get("description") or u.get("reason", "Unavailable"),
-            })
-
-    # Sort starters by formation display order (GK → DEF → MID → FWD, in slot order)
-    starters.sort(key=lambda s: s.get("_display_order", 99))
-
-    # Strip internal fields from output
-    for s in starters:
-        s.pop("_display_order", None)
-        s.pop("_formation_slot", None)
-
-    return {
-        "starters": starters,
-        "bench": bench[:7],  # Top 7 bench players
-        "unavailable": unavailable_list,
-        "changes_from_last": changes,
-        "formation": formation,
-        "total_available": sum(len(v) for v in available_by_pos.values()),
-    }
+        folded = _fold(row.player_name)
+        hit = by_name.get(folded) or (by_surname.get(folded.split()[-1]) if folded else None) or []
+        if len(hit) != 1:
+            continue
+        out[hit[0]] = {
+            "reason": "Injury",
+            "description": row.injury_type if isinstance(row.injury_type, str) else "",
+            "type": "missing",
+            "expected_return": back.strftime("%Y-%m-%d") if pd.notna(back) else None,
+            "source": f"transfermarkt {taken.strftime('%Y-%m-%d')}",
+        }
+    return out
 
 
-def get_fitness_concerns(stats_df: pd.DataFrame, team: str) -> list:
-    """Detect fitness concerns from the latest match.
+def predict_club(
+    hist: ClubHistory,
+    model,
+    *,
+    fixture_day: pd.Timestamp,
+    horizon: int = NEXT,
+    rest_days: float | None = None,
+    write_probabilities: bool = True,
+    out: dict[int, dict] | None = None,
+    known_before: pd.Timestamp | None = None,
+    press: PressSheet | None = None,
+    press_in_model: bool = False,
+    press_out_rule: bool = False,
+    press_measured: dict | None = None,
+    ties_before: list[dict] | None = None,
+) -> dict:
+    """The club's predicted eleven for a fixture on ``fixture_day``, from every
+    match it has in the record. ``out``: men left out by the injury list.
 
-    Flags starters who were subbed off unusually early (before 60 min), which
-    could indicate injury, illness, or tactical issues. A halftime sub (45 min)
-    is particularly suspicious.
-
-    Also detects starters who played significantly fewer minutes than their
-    recent average, suggesting managed fitness.
-
-    Returns list of {player_id, name, minutes_played, concern_type, note}.
-    """
-    team_data = stats_df[stats_df["team"] == team].copy()
-    if team_data.empty:
-        return []
-
-    # Get latest match
-    latest_date = team_data["date"].max()
-    latest_match = team_data[team_data["date"] == latest_date]
-    latest_match_id = latest_match["match_id"].iloc[0]
-
-    # Get starters who played < 60 minutes
-    starters = latest_match[latest_match["is_starter"] == True]
-    concerns = []
-
-    for _, row in starters.iterrows():
-        mins = int(row["minutes"])
-        if mins >= 65:
-            continue  # Normal full-ish match
-
-        concern_type = "early_sub"
-        if mins <= 46:
-            note = f"Subbed at halftime ({mins}min) — possible injury or illness"
-            concern_type = "halftime_sub"
-        else:
-            note = f"Subbed early ({mins}min) — fitness or tactical"
-
-        concerns.append({
-            "player_id": int(row["player_id"]),
-            "name": row["player_name"],
-            "position": row["position"],
-            "minutes_played": mins,
-            "concern_type": concern_type,
-            "note": note,
-            "match_id": int(latest_match_id),
-            "match_date": str(latest_date),
-        })
-
-    return concerns
-
-
-def predict_team_lineup(stats_df: pd.DataFrame, incidents_df: pd.DataFrame,
-                        team: str, player_position_map: dict = None) -> dict:
-    """Full lineup prediction for a single team.
-
-    Combines formation prediction, starter frequency, yellow card tracking,
-    missing player info, fitness concerns, and starting XI prediction.
-
-    Args:
-        player_position_map: Dict mapping player_id → detailed position info
-            from player_positions.extract_positions_from_matches(). Enables
-            tactical slot assignment (CB vs RB vs LWB).
-    """
-    # 1. Formation history & prediction
-    preseason = load_preseason_signal(team)
-    formation_history = get_formation_patterns(stats_df, team, n_matches=10)
-    if not formation_history and preseason.get("formations"):
-        # Promoted club: no league history at all, so the shapes trialled in
-        # pre-season beat falling back to a hardcoded 4-3-3.
-        formation_history = [{"formation": f} for f in preseason["formations"]]
-    formation_pred = predict_formation(formation_history)
-
-    # 2. Starter frequency
-    starter_freq = get_starter_frequency(stats_df, team, n_matches=10,
-                                         preseason=preseason)
-
-    # 3. Suspension tracking (yellow accumulation + red cards)
-    yellow_cards = compute_suspensions(incidents_df, stats_df, team)
-
-    # 4. Missing players (injuries/suspensions from last 3 matches)
-    missing_players = get_missing_players(stats_df, team)
-
-    # 5. Fitness concerns (early subs in latest match)
-    fitness_concerns = get_fitness_concerns(stats_df, team)
-
-    # 6. Predict starting XI
-    predicted_formation = formation_pred["predicted"]
-    xi_prediction = predict_starting_xi(
-        starter_freq, predicted_formation, missing_players, yellow_cards,
-        player_position_map=player_position_map,
+    ``press``: the newest capture of the press's probable line-up for this
+    fixture. It is listed beside the eleven as what it is; it is an input of
+    the eleven only with ``press_in_model`` (``model`` is then the one fitted
+    on ``PRESS_FEATURES``), and the men it lists as unavailable or banned are
+    left out only with ``press_out_rule``. Both are the backtest file's
+    verdicts (``read_press_gate``), never the caller's opinion;
+    ``press_measured`` is what that file measured at this capture's distance
+    from the kickoff, written beside an eleven the press model made.
+    ``ties_before``: the club's cup ties still to be played before the fixture
+    (who plays them is not known yet: the eleven is provisional)."""
+    n = len(hist.matches)
+    season = _season_of(fixture_day)
+    last_day: pd.Timestamp = hist.matches["date"].max()
+    if rest_days is None:
+        rest_days = float((fixture_day - last_day).days)
+    reads_press = press is not None and press_in_model
+    rows = hist.rows(
+        n,
+        season=season,
+        rest_days=rest_days,
+        day=fixture_day,
+        known_before=known_before,
+        press=press if reads_press else None,
     )
+    if not len(rows):
+        return {}
+    rows["p"] = start_probabilities(model, rows, horizon, PRESS_FEATURES if reads_press else None)
+    out = dict(out or {})
+    if press is not None and press_out_rule:
+        for pid, (role, _share) in press.roles.items():
+            if role in ("out", "banned") and pid not in out:
+                out[pid] = {
+                    "reason": "Suspension" if role == "banned" else "Unavailable",
+                    "description": "listed by the press",
+                    "type": "suspended" if role == "banned" else "missing",
+                    "expected_return": None,
+                    "source": f"gazzetta {press.captured_at.strftime('%Y-%m-%d')}",
+                }
+    rows["out"] = rows["player_id"].isin(list(out))
+    last = n - 1
+    col = hist.column
+    in_season = hist.matches["season"].to_numpy() == season
 
-    # 7. Annotate starters with fitness concerns
-    concern_ids = {c["player_id"] for c in fitness_concerns}
-    concern_map = {c["player_id"]: c for c in fitness_concerns}
-    for starter in xi_prediction["starters"]:
-        pid = starter.get("player_id")
-        if not pid:
-            # Try to match by name from starter_freq
-            for sf in starter_freq:
-                if sf["name"] == starter["name"]:
-                    pid = sf["player_id"]
-                    break
-        if pid and pid in concern_ids:
-            starter["fitness_concern"] = concern_map[pid]["note"]
+    def cautions(j: int) -> int:
+        """His count this season as of the club's last match (0 before its first)."""
+        return int(hist.season_yellows[last, j]) if in_season[last] else 0
 
-    # 8. Suspension risk players (4 yellows = next yellow means ban)
-    suspension_risk = []
-    for pid, yc in yellow_cards.items():
-        if yc["risk_level"] == "high":
-            suspension_risk.append({
-                "name": yc["name"],
-                "yellows": yc["yellows"],
-                "last_yellow_round": yc["last_yellow_round"],
-            })
+    lines = {int(r.player_id): _CODE_LINE.get(int(hist.line_before[n, col[r.player_id]])) for r in _each(rows)}
+    banned = {
+        int(r.player_id): (
+            "Red card" if r.red_last else f"Yellow card no. {int(hist.season_yellows[last, col[r.player_id]])}"
+        )
+        for r in _each(rows)
+        if horizon == NEXT and (r.red_last or r.yel_ban)
+    }
 
-    return {
-        "team": team,
-        "formation": {
-            "predicted": formation_pred["predicted"],
-            "confidence": formation_pred["confidence"],
-            "alternatives": formation_pred["alternatives"],
-            "last_used": formation_pred["last_used"],
-            "history": formation_history[:5],  # Last 5 for display
-        },
-        "predicted_xi": xi_prediction["starters"],
-        "bench": xi_prediction["bench"],
-        "unavailable": xi_prediction["unavailable"],
-        "changes": xi_prediction["changes_from_last"],
-        "fitness_concerns": fitness_concerns,
-        "suspension_risk": suspension_risk,
-        "yellow_cards": {
-            pid: {
-                "name": yc["name"],
-                "yellows": yc["yellows"],
-                "reds": yc.get("reds", 0),
-                "risk_level": yc["risk_level"],
+    formation = predict_formation(hist)
+    free = rows[~rows["out"] & ~rows["player_id"].isin(list(banned))]
+    placed = choose_eleven(hist, n, free, formation["predicted"])
+    eleven_ids = list(placed)
+    eleven = rows[rows["player_id"].isin(eleven_ids)]
+    slots = _formation_slots(hist, formation["predicted"], n)
+    last_eleven = {int(p) for p in hist.players[hist.started[last] > 0]}
+
+    def entry(r: Any, slot: str | None) -> dict:
+        pid = int(r.player_id)
+        j = col[r.player_id]
+        minutes = float(hist.minutes[in_season, j].sum())
+        shirt = hist.shirts.get(pid)
+        return {
+            "name": hist.names.get(pid, ""),
+            "player_id": pid,
+            "position": lines.get(pid),
+            "position_label": _label(slot, lines.get(pid), formation["predicted"]),
+            "shirt_number": int(shirt) if shirt is not None and not pd.isna(shirt) else None,
+            # no passed gate, no probability: the eleven is listed and nothing is claimed for it
+            "start_pct": round(100 * float(r.p), 1) if write_probabilities else None,
+            "status": status_of(float(r.p)) if write_probabilities else None,
+            "started_last": pid in last_eleven,
+            "starts_last_5": int(hist.started[max(0, n - 5) :, j].sum()),
+            "season_minutes": int(minutes),
+            "season_goals": int(hist.goals[in_season, j].sum()),
+            "season_yellows": cautions(j),
+            "xg_per90": round(float(hist.xg[in_season, j].sum()) * 90 / minutes, 2) if minutes >= 270 else None,
+        }
+
+    order = {s: i for i, s in reversed(list(enumerate(slots)))}
+    xi = sorted(
+        (entry(r, placed.get(int(r.player_id))) | {"_slot": placed.get(int(r.player_id))} for r in _each(eleven)),
+        key=lambda e: (order.get(e["_slot"], 99), -(e["start_pct"] or 0)),
+    )
+    for e in xi:
+        e.pop("_slot")
+    # behind them: the men of the last squads, of the cup tie since, and the ones the page puts on the bench
+    around = (rows["absent"] <= 1) | (rows["mid_named"].fillna(0) > 0) | (rows["pr_bench"].fillna(0) > 0)
+    behind = rows[
+        ~rows["player_id"].isin(eleven_ids) & ~rows["out"] & ~rows["player_id"].isin(list(banned)) & around
+    ].nlargest(BENCH_SIZE, "p")
+    bench = [entry(r, None) for r in _each(behind)]
+
+    unavailable = []
+    for pid, why in banned.items():
+        unavailable.append(
+            {
+                "name": hist.names.get(pid, ""),
+                "player_id": pid,
+                "position": lines.get(pid),
+                "reason": "Suspension",
+                "description": f"{why} v {hist.matches['opponent'].iat[last]}",
+                "type": "suspended",  # the pages colour a ban apart from an injury ("missing")
+                "expected_return": None,
+                "source": "match record",
             }
-            for pid, yc in yellow_cards.items()
-            if yc["yellows"] >= 3 or yc.get("reds", 0) > 0
-        },
+        )
+    candidates = set(rows["player_id"])
+    for pid, info in out.items():
+        # a man the page lists as out is shown even when he has been gone too long to be a candidate
+        if pid in col and (pid in candidates or str(info.get("source", "")).startswith("gazzetta")):
+            line = lines.get(pid) or _CODE_LINE.get(int(hist.line_before[n, col[pid]]))
+            unavailable.append({"name": hist.names.get(pid, ""), "player_id": pid, "position": line, **info})
+
+    season_cards = {}
+    for r in _each(rows):
+        j = col[r.player_id]
+        yellows, reds = cautions(j), int(hist.red[in_season, j].sum())
+        if yellows >= 3 or reds:
+            to_ban = cautions_to_ban(yellows)
+            season_cards[str(int(r.player_id))] = {
+                "name": hist.names.get(int(r.player_id), ""),
+                "yellows": yellows,
+                "reds": reds,
+                "next_ban_at": yellows + to_ban,
+                "risk_level": "high" if to_ban == 1 else "medium" if to_ban == 2 else "low",
+            }
+    at_risk = [{"name": c["name"], "yellows": c["yellows"]} for c in season_cards.values() if c["risk_level"] == "high"]
+
+    names_in = [e["name"] for e in xi if e["player_id"] not in last_eleven]
+    gone = [pid for pid in last_eleven if pid not in eleven_ids]
+    changes = []
+    for i, pid in enumerate(gone):
+        why = (
+            "suspended"
+            if pid in banned
+            else f"listed out ({out[pid]['source']})"
+            if pid in out
+            else "less likely to start"
+        )
+        changes.append(
+            {"out": hist.names.get(pid, ""), "in": names_in[i] if i < len(names_in) else None, "reason": why}
+        )
+
+    said = None
+    if press is not None:
+
+        def written(man: dict) -> str:
+            name = str(man.get("name") or "")
+            return hist.names.get(man["player_id"], name) if man["player_id"] is not None else name.title()
+
+        said = {
+            "source": "gazzetta.it",
+            "captured_at": press.captured_at.isoformat(),
+            "hours_before_kickoff": round(float(press.lead_h), 1),
+            "formation": press.formation,
+            "eleven": [
+                {"name": written(man), "player_id": man["player_id"], "in_predicted": man["player_id"] in eleven_ids}
+                for man in press.eleven
+            ],
+            "same_as_predicted": sum(1 for man in press.eleven if man["player_id"] in eleven_ids),
+            "in_the_model": bool(reads_press),
+            "measured": press_measured if reads_press else None,
+            "out_rule": bool(press_out_rule),
+        }
+    return {
+        "team": hist.team,
+        "formation": formation,
+        "predicted_xi": xi,
+        "bench": bench,
+        "unavailable": unavailable,
+        "changes": changes,
+        "suspension_risk": at_risk,
+        "yellow_cards": season_cards,
+        "horizon": horizon,
+        # the match between is not played yet, or a cup tie is: who plays it is an input of this eleven
+        "provisional": horizon != NEXT or bool(ties_before),
+        "ties_before": list(ties_before or []),
+        "press": said,
+        "record_through": last_day.strftime("%Y-%m-%d"),
     }
 
 
-def generate_lineup_predictions() -> dict:
-    """Main entry point: generate lineup predictions for all upcoming matches.
+# =============================================================================
+# THE FILE
+# =============================================================================
 
-    Reads the match list from BOTH league prediction files, then generates
-    lineup predictions for both teams in each match.
 
-    The Premier League used to be served by a separate, cruder producer in
-    `generate_epl_supplementary` (most-used starters over the last ten rounds,
-    no recency decay, no shrinkage, no manager inertia, no pre-season
-    friendlies).  Everything this module learned therefore reached one league
-    out of two, and EPL lineups refreshed only on the full pipeline while
-    Serie A refreshed on every incremental run.  The stats loader and the
-    pre-season club map were already dual-league; the input file was the only
-    single-league thing left, so this is a routing change, not a port.
-    """
-    predictions: list[dict] = []
-    seen_keys: set[str] = set()
-    for fname in ("predictions.json", "predictions_premier_league.json"):
-        pred_path = DATA_DIR / "upcoming" / fname
-        if not pred_path.exists():
-            continue
-        try:
-            with open(pred_path) as f:
-                pred_data = json.load(f)
-        except (OSError, ValueError) as e:
-            print(f"  Warning: could not read {fname}: {e}")
-            continue
-        for p in pred_data.get("predictions", []):
-            # The two files are written independently and could name the same
-            # fixture; build it once.
-            key = p.get("match") or f"{p.get('home_team','')} vs {p.get('away_team','')}"
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            predictions.append(p)
+def _fixtures(path: Path) -> list[dict]:
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    rows = doc.get("predictions") if isinstance(doc, dict) else None
+    out = []
+    for p in rows or []:
+        day = pd.to_datetime(str(p.get("date") or "")[:10], errors="coerce")
+        if p.get("home_team") and p.get("away_team") and pd.notna(day):
+            out.append(
+                {
+                    "match": p.get("match") or f"{p['home_team']} vs {p['away_team']}",
+                    "home_team": p["home_team"],
+                    "away_team": p["away_team"],
+                    "day": day,
+                }
+            )
+    return sorted(out, key=lambda f: f["day"])
 
-    if not predictions:
-        print("No upcoming predictions")
+
+def ties_to_play(today: pd.Timestamp | None = None) -> dict[str, list[dict]]:
+    """{club: [{"date", "competition"}]} of the matches each club's calendar
+    lists as still to play from today on, every competition, the league's own
+    included (the caller knows those). A calendar that cannot be read is no
+    tie, and the log says so."""
+    from config.settings import get_current_season
+    from scripts.data.build_espn_record import club_matches
+
+    today = today if today is not None else pd.Timestamp(now_utc().date())
+    try:
+        calendars = club_matches(get_current_season())
+    except (OSError, ValueError) as exc:
+        log.warning("line-ups: the club calendars are unreadable (%s): no cup tie to play is named", exc)
         return {}
+    out: dict[str, list[dict]] = {}
+    for club, block in calendars.items():
+        for match in block.get("matches") or []:
+            day = pd.Timestamp(match["ts"], unit="s", tz="UTC").tz_convert("Europe/Rome").tz_localize(None).normalize()
+            if not match.get("played") and day >= today:
+                out.setdefault(club, []).append({"date": day.strftime("%Y-%m-%d"), "competition": match["competition"]})
+    return out
 
-    # Load data sources
-    print("Loading player match stats...")
-    stats_df = _load_current_season_stats()
-    if stats_df.empty:
-        print("No player match stats available")
-        return {}
 
-    print("Loading match incidents...")
-    incidents_df = _load_season_incidents()
+def _is_played(hist: ClubHistory | None, opponent: str, day: pd.Timestamp) -> bool:
+    if hist is None:
+        return False
+    near = (hist.matches["date"] - day).abs() <= pd.Timedelta(1, "D")
+    return bool((near & (hist.matches["opponent"] == opponent)).any())
 
-    # Build detailed player position map from match history
-    print("Building player position map from match history...")
-    from scripts.prediction.player_positions import build_player_position_map
-    player_position_map = build_player_position_map()
 
-    # Get unique teams from predictions
-    teams = set()
-    for p in predictions:
-        teams.add(p.get("home_team", ""))
-        teams.add(p.get("away_team", ""))
-    teams.discard("")
-
-    # Map prediction team names to Sofascore team names.  Both should now use
-    # canonical names via normalize_team(), but as a safety net the ladder in
-    # `_resolve_team_name` also normalises and partial-matches -- and falls
-    # back to the pre-season friendlies for a club with no league history at
-    # all, which is every promoted club at matchweek 1.
-    sofascore_teams = set(stats_df["team"].unique())
-    preseason_clubs = preseason_club_names()
-    team_map = {}
-    team_source = {}
-    for t in teams:
-        resolved, source = _resolve_team_name(t, sofascore_teams, preseason_clubs)
-        if resolved:
-            team_map[t] = resolved
-            team_source[t] = source
-
-    print(f"Generating lineup predictions for {len(teams)} teams...")
-
-    # Generate predictions per team (cache to avoid recomputing)
-    team_predictions = {}
-    for team in sorted(teams):
-        ss_team = team_map.get(team)
-        if not ss_team:
-            print(f"  Warning: No Sofascore data for {team}")
-            continue
-        if team_source.get(team) == "preseason":
-            print(f"  Processing {team} (Sofascore: {ss_team}) — "
-                  "no league history, pre-season friendlies only...")
-        else:
-            print(f"  Processing {team} (Sofascore: {ss_team})...")
-        team_predictions[team] = predict_team_lineup(
-            stats_df, incidents_df, ss_team,
-            player_position_map=player_position_map,
+def is_stale(
+    out_path: Path | None = None,
+    *,
+    max_age_hours: float = 12.0,
+    sources: tuple[Path, ...] | None = None,
+) -> bool:
+    """Is the file behind what it is built from? Absent, older than
+    ``max_age_hours`` (the injury list moves daily), or older than the record's
+    squads or the fixture list: a match ingested or a round added since it was
+    written changes every eleven it holds."""
+    out_path = out_path or OUT_PATH
+    try:
+        written = out_path.stat().st_mtime
+    except OSError:
+        return True
+    if now_utc().timestamp() - written > max_age_hours * 3600:
+        return True
+    # the gate file too (a start % must not outlive a gate that stopped passing),
+    # and the day's injury list: a man listed out this morning is not in the eleven
+    if sources is None:
+        injury_list, _taken = newest_injury_list()
+        sources = (
+            LINEUPS_PATH,
+            PLAYER_STATS_PATH,
+            FIXTURES_PATH,
+            BACKTEST_PATH,
+            CUP_LINEUPS_PATH,  # a cup tie played since: who was rested for it
+            PRESS_PATH,  # a new capture of the press's probable line-ups
+            *([injury_list] if injury_list else []),
         )
-        # Fix team name back to canonical
-        team_predictions[team]["team"] = team
+    for source in sources:
+        try:
+            if source.stat().st_mtime > written:
+                return True
+        except OSError:
+            continue
+    return False
 
-    # Build match-level predictions
-    match_predictions = {}
-    for pred in predictions:
-        home = pred.get("home_team", "")
-        away = pred.get("away_team", "")
-        match_key = pred.get("match", f"{home} vs {away}")
 
-        match_predictions[match_key] = {
-            "match": match_key,
-            "home_team": home,
-            "away_team": away,
-            "home_lineup": team_predictions.get(home, {}),
-            "away_lineup": team_predictions.get(away, {}),
+def generate_lineup_predictions(
+    *,
+    fixtures_path: Path | None = None,
+    out_path: Path | None = None,
+    archive_dir: Path | None = None,
+    squads: pd.DataFrame | None = None,
+    cups: pd.DataFrame | None = None,
+    press: PressIndex | None = None,
+    gate: dict[int, dict] | None = None,
+    press_gate: dict | None = None,
+    ties: dict[str, list[dict]] | None = None,
+    today: pd.Timestamp | None = None,
+) -> dict:
+    """Predict every club's next eleven (and, provisionally, the one after) and
+    write the file. A fixture the record already holds keeps the entry it had:
+    what was predicted for a played match is not rewritten after it, and stays
+    on file through the day after it when the fixture list has let it go
+    (``KEEP_SAID_DAYS``).
+
+    With no ``squads`` everything is read from disk (the record, the sheets
+    outside the league, the press table, the cup ties still to play); with
+    ``squads``, the other inputs are what the caller passes."""
+    fixtures_path, out_path = fixtures_path or FIXTURES_PATH, out_path or OUT_PATH
+    fixtures = _fixtures(fixtures_path)
+    if not fixtures:
+        log.info("lineup predictions: no upcoming fixture on file")
+        return {}
+    from_disk = squads is None
+    if squads is None:
+        squads, cups, press = load_squads(), load_cup_sheets(), load_press()
+        ties = ties_to_play() if ties is None else ties
+    ties = ties or {}
+    histories = club_histories(squads, cups)
+    gate = read_gate() if gate is None else gate
+    if press_gate is None:
+        # the file's verdict when everything is read from disk; a caller that hands the inputs over hands this too
+        press_gate = read_press_gate() if from_disk else {"ships": False, "out_rule": False}
+    now = pd.Timestamp(now_utc())
+    if today is not None:
+        now = pd.Timestamp(today).tz_localize("UTC") + pd.Timedelta(1, "D")
+    try:
+        before = json.loads(out_path.read_text()).get("matches") or {}
+    except (OSError, ValueError, AttributeError):
+        before = {}
+
+    models: dict[int, Any] = {}
+
+    def model_for(horizon: int):
+        if horizon not in models:
+            models[horizon] = fit_start_model(training_rows(histories, horizon), horizon)
+        return models[horizon]
+
+    def press_model():
+        if 0 not in models:
+            models[0] = fit_start_model(training_rows(histories, NEXT, press=press), NEXT, PRESS_FEATURES)
+        return models[0]
+
+    ahead: dict[str, list[pd.Timestamp]] = {}  # club -> the days of its unplayed fixtures so far
+    teams: dict[str, dict] = {}
+    matches: dict[str, dict] = {}
+    for fx in fixtures:
+        sides: dict[str, dict] = {}
+        played = _is_played(histories.get(fx["home_team"]), fx["away_team"], fx["day"])
+        if played:
+            if fx["match"] in before:
+                matches[fx["match"]] = before[fx["match"]]
+            continue
+        for side, team, _opp in (
+            ("home", fx["home_team"], fx["away_team"]),
+            ("away", fx["away_team"], fx["home_team"]),
+        ):
+            hist = histories.get(team)
+            if hist is None or not len(hist.matches):
+                log.warning("lineup predictions: %s has no match in the record", team)
+                sides[side] = {}
+                continue
+            earlier = ahead.get(team, [])
+            horizon = len(earlier) + 1
+            if horizon > AFTER or (earlier and (fx["day"] - earlier[-1]).days <= 0):
+                sides[side] = {}  # two unplayed matches before it: nothing is said yet
+                continue
+            sheet = press.for_fixture(team, fx["day"], now) if press is not None and horizon == NEXT else None
+            reads_press = press_model_applies(press_gate, sheet)
+            # a calendar entry dated on or before the last sheet on file is a match already played, whatever
+            # the calendar says of it until it is listed again: its sheet is an input, not a tie to wait for
+            on_file = max(
+                [hist.matches["date"].max(), *([pd.Timestamp(hist.cup_days.max())] if len(hist.cup_days) else [])]
+            ).strftime("%Y-%m-%d")
+            between = [
+                tie
+                for tie in ties.get(team, [])
+                if on_file < tie["date"] < fx["day"].strftime("%Y-%m-%d")
+                and tie["date"] not in {d.strftime("%Y-%m-%d") for d in earlier}
+            ]
+            lineup = predict_club(
+                hist,
+                press_model() if reads_press else model_for(horizon),
+                fixture_day=fx["day"],
+                horizon=horizon,
+                rest_days=float((fx["day"] - earlier[-1]).days) if earlier else None,
+                write_probabilities=bool(gate.get(horizon, {}).get("passed")),
+                out=listed_out(team, fx["day"], hist.names, today=today),
+                known_before=earlier[-1] if earlier else None,
+                press=sheet,
+                press_in_model=reads_press,
+                press_out_rule=out_rule_applies(press_gate, sheet),
+                press_measured=press_measured_at(press_gate, sheet),
+                ties_before=between,
+            )
+            sides[side] = lineup
+            if horizon == NEXT and lineup:
+                teams[team] = lineup
+        for team in (fx["home_team"], fx["away_team"]):
+            ahead.setdefault(team, []).append(fx["day"])
+        matches[fx["match"]] = {
+            "match": fx["match"],
+            "home_team": fx["home_team"],
+            "away_team": fx["away_team"],
+            "date": fx["day"].strftime("%Y-%m-%d"),
+            "home_lineup": sides.get("home", {}),
+            "away_lineup": sides.get("away", {}),
         }
+
+    # What was said before a match stays on file through the day after it: the
+    # fixture list drops a match once it has kicked off, and the club page
+    # grades the prediction against the official sheet for half a day
+    # (lineup_fetcher.SHEET_KEEP_HOURS). An entry nobody can date is not kept.
+    day0 = pd.Timestamp(today).normalize() if today is not None else now.tz_localize(None).normalize()
+    kept_days = {(day0 - pd.Timedelta(back, "D")).strftime("%Y-%m-%d") for back in range(KEEP_SAID_DAYS + 1)}
+    for name, entry in before.items():
+        if name not in matches and isinstance(entry, dict) and str(entry.get("date") or "")[:10] in kept_days:
+            matches[name] = entry
 
     output = {
         "generated_at": now_utc().isoformat(),
-        "match_count": len(match_predictions),
-        "team_count": len(team_predictions),
-        "matches": match_predictions,
-        "teams": team_predictions,
+        "source": "match record",
+        "gate": {str(h): gate.get(h, {}) for h in (NEXT, AFTER)},
+        "press_gate": press_gate,
+        "inputs": {
+            "cup_sheets": bool(cups is not None and len(cups)),
+            "press_club_matches": len(press) if press is not None else 0,
+        },
+        "match_count": len(matches),
+        "team_count": len(teams),
+        "matches": matches,
+        "teams": teams,
     }
-
-    out_path = DATA_DIR / "upcoming" / "lineup_predictions.json"
-    atomic_write_json(out_path, output, indent=2, default=str)
-
-    # Archive a copy so predictions aren't lost when re-generated.
-    # Each archive is keyed by generation date. After the matches are played,
-    # evaluate_past_predictions() compares these against actual Sofascore data.
-    archive_dir = DATA_DIR / "lineup_history"
+    atomic_write_json(out_path, output, indent=2)
+    # one copy a day: what was said before each match stays on file after it
+    archive_dir = archive_dir or ARCHIVE_DIR
     archive_dir.mkdir(parents=True, exist_ok=True)
-    archive_name = f"predictions_{now_local().strftime('%Y%m%d_%H%M%S')}.json"
-    atomic_write_json(archive_dir / archive_name, output, indent=2, default=str)
-
-    print(f"Generated lineup predictions for {len(match_predictions)} matches → {out_path}")
-    print(f"Archived → {archive_dir / archive_name}")
+    atomic_write_json(archive_dir / f"predictions_{now_utc().strftime('%Y%m%d')}.json", output, indent=1)
+    log.info("lineup predictions: %d matches, %d clubs -> %s", len(matches), len(teams), out_path)
     return output
 
 
-def evaluate_past_predictions(verbose: bool = True) -> dict:
-    """Compare archived lineup predictions against actual lineups from Sofascore.
-
-    Reads archived predictions from data/lineup_history/ and checks each
-    predicted XI against the actual starters in player_match_stats.parquet.
-    Produces per-match and per-team accuracy reports, and stores results
-    back into data/lineup_history/evaluation.json for tracking over time.
-
-    Returns dict with overall accuracy and per-team breakdown.
-    """
-    archive_dir = DATA_DIR / "lineup_history"
-    eval_path = archive_dir / "evaluation.json"
-
-    # Load existing evaluations (avoid re-evaluating already-scored matches)
-    existing_eval = {}
-    if eval_path.exists():
-        with open(eval_path) as f:
-            existing_eval = json.load(f)
-    already_scored = set(existing_eval.get("scored_keys", []))
-
-    # Load actual starters from Sofascore -- BOTH leagues.  Grading only the
-    # Serie A file would silently score every EPL prediction as a miss (no
-    # actual starters found), which reads as a model failure rather than a
-    # missing input.  All seasons are kept here on purpose: this grades archived
-    # predictions, which may be older than the current season.
-    frames = []
-    for name in _PLAYER_STATS_FILES:
-        p = DATA_DIR / "external" / "sofascore" / name
-        if p.exists():
-            frames.append(pd.read_parquet(p))
-    if not frames:
-        print(f"No player-stats parquet ({', '.join(_PLAYER_STATS_FILES)}) — cannot evaluate")
-        return {}
-
-    stats_df = pd.concat(frames, ignore_index=True)
-    stats_df["team"] = stats_df["team"].apply(normalize_team)
-
-    # Build actual starters lookup: (date, team) → set of player names
-    actual_starters = {}
-    for (mid, team), grp in stats_df[stats_df["is_starter"] == True].groupby(["match_id", "team"]):
-        date_val = grp["date"].iloc[0]
-        date_str = str(date_val)[:10]
-        actual_starters[(date_str, team)] = set(grp["player_name"].values)
-
-    # Scan all archived prediction files
-    if not archive_dir.exists():
-        print("No lineup_history directory — generate predictions first")
-        return {}
-
-    archive_files = sorted(archive_dir.glob("predictions_*.json"))
-    if not archive_files:
-        print("No archived predictions found")
-        return {}
-
-    new_results = []
-    for archive_file in archive_files:
-        with open(archive_file) as f:
-            pred_data = json.load(f)
-
-        generated_at = pred_data.get("generated_at", "")
-
-        for match_key, match_pred in pred_data.get("matches", {}).items():
-            for side in ("home", "away"):
-                lineup_data = match_pred.get(f"{side}_lineup", {})
-                predicted_xi = lineup_data.get("predicted_xi", [])
-                if not predicted_xi:
-                    continue
-
-                team = match_pred.get(f"{side}_team", "")
-                if not team:
-                    continue
-
-                # Find the actual match date from predictions.json context
-                # Match key format: "TeamA vs TeamB"
-                # We need to find this match in actual data by team + approximate date
-                pred_names = {p["name"] for p in predicted_xi}
-
-                # Search for the actual match within a reasonable date window
-                # Use the archive timestamp as approximate match date
-                best_match = None
-                best_date = None
-                for (date_str, act_team), starters in actual_starters.items():
-                    if act_team != team:
-                        continue
-                    # Check if this match was already scored
-                    score_key = f"{date_str}:{team}"
-                    if score_key in already_scored:
-                        continue
-
-                    # Skip if the match date is before the prediction was generated
-                    if generated_at and date_str < generated_at[:10]:
-                        continue
-
-                    # This could be the match — check if date is reasonable
-                    # (within 14 days of prediction)
-                    if generated_at:
-                        from datetime import timedelta
-                        gen_date = datetime.fromisoformat(generated_at[:10])
-                        match_date = datetime.fromisoformat(date_str)
-                        if match_date - gen_date > timedelta(days=14):
-                            continue
-                        if match_date < gen_date:
-                            continue
-
-                    if len(starters) >= 11:
-                        best_match = starters
-                        best_date = date_str
-                        break  # Take the first valid match
-
-                if best_match is None:
-                    continue
-
-                score_key = f"{best_date}:{team}"
-                if score_key in already_scored:
-                    continue
-
-                overlap = len(pred_names & best_match)
-                missed = best_match - pred_names
-                wrong = pred_names - best_match
-
-                result = {
-                    "date": best_date,
-                    "team": team,
-                    "match": match_key,
-                    "overlap": overlap,
-                    "predicted_count": len(pred_names),
-                    "actual_count": len(best_match),
-                    "missed": sorted(missed),
-                    "wrong": sorted(wrong),
-                    "generated_at": generated_at,
-                    "archive_file": archive_file.name,
-                }
-                new_results.append(result)
-                already_scored.add(score_key)
-
-                if verbose:
-                    status = "✓" if overlap >= 9 else "~" if overlap >= 7 else "✗"
-                    print(f"  {status} {best_date} {team:>15s}: {overlap}/11"
-                          f"{'  missed: ' + ', '.join(sorted(missed)) if missed else ''}")
-
-    # Merge with existing results
-    all_results = existing_eval.get("results", []) + new_results
-
-    # Compute summary stats
-    if all_results:
-        overlaps = [r["overlap"] for r in all_results]
-        overall_avg = round(sum(overlaps) / len(overlaps), 2)
-
-        # Per-team averages
-        from collections import defaultdict
-        team_overlaps = defaultdict(list)
-        for r in all_results:
-            team_overlaps[r["team"]].append(r["overlap"])
-        team_avgs = {
-            team: round(sum(ovs) / len(ovs), 1)
-            for team, ovs in sorted(team_overlaps.items())
-        }
-    else:
-        overall_avg = 0
-        team_avgs = {}
-
-    evaluation = {
-        "last_evaluated": now_utc().isoformat(),
-        "total_evaluations": len(all_results),
-        "new_evaluations": len(new_results),
-        "overall_avg_overlap": overall_avg,
-        "team_averages": team_avgs,
-        "scored_keys": sorted(already_scored),
-        "results": all_results,
-    }
-
-    # Save
-    atomic_write_json(eval_path, evaluation, indent=2, default=str)
-
-    if verbose:
-        print(f"\n{'='*50}")
-        print(f"Lineup Prediction Accuracy: {overall_avg}/11 "
-              f"({len(all_results)} evaluations)")
-        if team_avgs:
-            print(f"\nPer-team:")
-            for team, avg in sorted(team_avgs.items(), key=lambda x: x[1]):
-                print(f"  {team:>15s}: {avg}/11")
-
-    return evaluation
+# =============================================================================
+# THE OFFICIAL SHEET AGAINST THE PREDICTED ONE
+# =============================================================================
 
 
 def assess_lineup_impact(
     predicted_names: list[str],
     confirmed_names: list[str],
     team: str,
-    player_xg_map: dict = None,
+    player_xg_map: dict | None = None,
 ) -> dict:
     """Compare predicted vs confirmed lineup and assess the impact.
 
@@ -2499,7 +2515,7 @@ def assess_lineup_impact(
             name_matches[c_orig] = pred_norm[cn]
             continue
         # Fuzzy match
-        best_ratio = 0
+        best_ratio = 0.0
         best_pn = None
         for pn, p_orig in pred_norm.items():
             if pn in matched_pred:
@@ -2546,19 +2562,23 @@ def assess_lineup_impact(
         for name in surprise_out:
             xg = xg_norm.get(_norm(name), 0)
             if xg > 0.2:  # notable xG contributor
-                key_changes.append({
-                    "player": name,
-                    "direction": "out",
-                    "xg_per90": round(xg, 2),
-                })
+                key_changes.append(
+                    {
+                        "player": name,
+                        "direction": "out",
+                        "xg_per90": round(xg, 2),
+                    }
+                )
         for name in surprise_in:
             xg = xg_norm.get(_norm(name), 0)
             if xg > 0.2:
-                key_changes.append({
-                    "player": name,
-                    "direction": "in",
-                    "xg_per90": round(xg, 2),
-                })
+                key_changes.append(
+                    {
+                        "player": name,
+                        "direction": "in",
+                        "xg_per90": round(xg, 2),
+                    }
+                )
         key_changes.sort(key=lambda c: c["xg_per90"], reverse=True)
 
     # Verdict
@@ -2601,17 +2621,25 @@ def assess_lineup_impact(
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="Lineup prediction and evaluation")
-    parser.add_argument("--evaluate", action="store_true",
-                        help="Evaluate past predictions against actual lineups")
-    parser.add_argument("--predict", action="store_true",
-                        help="Generate lineup predictions for upcoming matches")
-    args = parser.parse_args()
 
-    if args.evaluate:
-        evaluate_past_predictions()
-    elif args.predict:
-        generate_lineup_predictions()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    parser = argparse.ArgumentParser(description="Predicted line-ups from the match record")
+    parser.add_argument("--validate", action="store_true", help="walk-forward backtest, written to the gate file")
+    args = parser.parse_args()
+    if args.validate:
+        res = validate()
+        for horizon, block in res["horizons"].items():
+            if not block.get("n"):
+                continue
+            print(
+                f"horizon {horizon}: n={block['n']} club-matches={block['club_matches']} brier={block['brier']} "
+                f"last eleven={block['brier_last_eleven']} base={block['brier_base']} "
+                f"skill={block['skill_vs_last_eleven']} z={block['z_vs_last_eleven']} "
+                f"eleven right {block['eleven_right']} v {block['last_eleven_right']} "
+                f"{'PASS' if res['gate'][horizon]['passed'] else '-'}"
+            )
+        print("bans:", json.dumps(res["bans"]))
+        print("formation:", res["formation"])
     else:
-        # Default: generate predictions
-        generate_lineup_predictions()
+        out = generate_lineup_predictions()
+        print(f"{out.get('match_count', 0)} matches, {out.get('team_count', 0)} clubs")

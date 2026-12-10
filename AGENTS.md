@@ -29,10 +29,10 @@ prices; a Flask dashboard and a Telegram bot render the outputs; launchd runs ev
 There is NO bookmaker execution integration anywhere in the code: a "real" bet is a
 journal row at the sized stake; placing it is a human act.
 
-- Python ≥ 3.11 (`pyproject.toml`; launchd runs 3.13). pandas, pyarrow, numpy, scipy,
+- Python ≥ 3.12 (`pyproject.toml`; launchd runs 3.13). pandas, pyarrow, numpy, scipy,
   scikit-learn, xgboost, lightgbm, catboost, optuna, flask, requests, curl_cffi, duckdb.
-- Env var NAMES (`.env.example`, values never in the repo): `ODDS_API_KEY`, `GROQ_API_KEY`,
-  `OPENAI_API_KEY`, `GOOGLE_GEMINI_KEY`, `ANTHROPIC_API_KEY`, `APIFOOTBALL_KEY`,
+- Env var NAMES (`.env.example`, values never in the repo): `ODDS_API_KEY`,
+  `ANTHROPIC_API_KEY`, `APIFOOTBALL_KEY`,
   `FOOTBALLDATA_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `PORT`.
 - League keys `serie_a`, `premier_league` (`config/leagues.py`). Season strings
   `"YYYY-YYYY"`. Odds API sport keys `soccer_italy_serie_a`, `soccer_epl`; region `eu`.
@@ -43,26 +43,31 @@ Layout:
 - `cli.py` — CLI entry for pipeline steps
 - `config/` — settings (note `config/settings.py:SEASONS`, §4)
 - `features/` — feature engineering; `features/build.py` is the plugin pipeline
-  (52 plugins, topologically ordered by declared dependencies; NO step cache since
-  2026-09-06 — every build is a fresh ~23-min run; `build_upcoming_features()` runs
-  fixture rows through it)
+  (38 steps since 2026-12-05, topologically ordered by declared dependencies; no step
+  cache, every build is a fresh run of well under a minute on the ESPN record;
+  `build_upcoming_feature_rows()` runs the fixture rows through the same pipeline)
 - `ml/` — training config (`ml/config.py`: `time_decay_per_season = 0.90`, fold
-  recency weighting), correction layer, walk-forward helpers
-- `scripts/models/` — `train_walkforward.py` (1X2), `train_over_under.py` (O/U:
-  `TimeSeriesSplitter` season folds, XGBoost-importance feature selection, CatBoost
-  early stop 150 rounds, isotonic calibration, artifacts in
-  `data/models/universal/over_under/`), `goal_process.py` (minute-resolved simulator)
-- `scripts/prediction/ensemble_prediction_engine.py` — 1X2 ensemble. Default weights
-  `factor 0.035, xg 0.124, ml 0.605, player_xg 0.032, market 0.205`; overridable by
-  `data/models/ensemble_weights.json` / `optimized_weights.json` written by the
-  component ledger's gated refit. Appends every live prediction to
-  `data/predictions/prediction_ledger.jsonl` (§6).
+  recency weighting), walk-forward helpers
+- `scripts/models/` — the three served trainers, each with its own release gate:
+  `retrain_no_odds_catboost.py` (1X2), `train_xg.py` (the two xG regressors),
+  `train_over_under.py` (O/U 1.5 / 2.5: season folds, an input list chosen per fold
+  from XGBoost importance on that fold's training seasons, CatBoost early stop 150
+  rounds, artifacts and out-of-fold predictions in `data/models/universal/over_under/`);
+  `goal_process.py` (minute-resolved simulator). `scripts/pipeline/weekly_retrain.py`
+  runs the three. `train_league.py` is the dormant second-league trainer: it writes
+  nothing a Serie A prediction reads
+- `scripts/prediction/ensemble_prediction_engine.py` — the prediction engine. The served
+  1X2 is the no-odds CatBoost alone, through its measured class bias (`ENSEMBLE_WEIGHTS`
+  = `{"ml": 1.0, ...}` since 2026-12-05; the typed blend, the factor lifts and the price
+  inside it are gone). The xG, line-up xG and price legs are computed beside it and
+  graded; a leg gets a share only from `data/models/ensemble_weights.json`, written by the
+  component ledger's gated refit (paired z >= 2.5), the price never.
 - `scripts/betting/` — `betting_unified.py` (real-money engine), `picks.py` (per-match
   line + paper journal), `inplay.py` (paper in-play engine), `market_promotion.py`
-  (paper→real gate), `bet_journal.py` (the ledger), `fair_odds_tracker.py`
-  (`record_predictions`), `player_predictions.py`, `betfair_*` (exchange odds, read-only)
+  (paper→real gate), `bet_journal.py` (the ledger), `player_predictions.py`,
+  `betfair_*` (exchange odds, read-only)
 - `scripts/data/` — `odds_fetcher.py`, `odds_tracker.py`, `matchday_updater.py`,
-  `live_espn.py`, `live_sofascore.py`, `results_fetcher.py`
+  `live_espn.py`, `results_fetcher.py`
 - `scripts/pipeline/` — `run_full_pipeline.py` (the driver), `scheduler.py` (match-clock
   stages + settlement), `health_check.py`, `telegram_bot.py`
 - `web/app.py` — Flask app (~11k lines, two background threads; never import it to
@@ -70,7 +75,7 @@ Layout:
   `/track-record`, `/value-bets`, `/prediction/<slug>`, `/rosters`, `/fantacalcio`,
   API: `/api/dashboard`, `/api/live`, `/api/data-freshness`,
   `/api/standings/<league>`, `/api/projections`, `/api/match-markets/<slug>`,
-  `/api/match/<date>/<home>/<away>`, `/api/best-bets`, `/api/players`.
+  `/api/match/<date>/<home>/<away>`, `/api/players`.
 - `tests/` — 109 files. `conftest.py` autouse `_promotion_state_isolated` redirects the
   promotion state file to tmp; there is no autouse redirect for the journals or
   bankroll — a test that imports a module-level PATH constant and writes through it
@@ -81,8 +86,9 @@ Layout:
 plist scan (generated 2026-06-01; files added since are not in it). Its import/liveness
 facts are mechanical. Its per-file quality GRADES are opinion; ignore them.
 `DATA_CATALOG.md` is the per-file, per-column data reference with fill rates, dtypes,
-join recipes and provenance per pipeline step. Its column audit is mechanical. Its
-"broken / partial" section and "fallback rating" are dated claims; check the file dates.
+join recipes and provenance per pipeline step. Its per-file audit is generated from the
+files on disk (`python -m scripts.diagnostics.data_catalog_audit`) and says when it was
+taken; a number in a hand-written section is of the day named beside it.
 
 ## 2. Run surface
 
@@ -95,21 +101,21 @@ python3 -m scripts.betting.inplay --backtest          # rewrites data/models/inp
 python3 -m scripts.models.goal_process --backtest     # rewrites data/models/goal_process/backtest.json
 python3 -m scripts.betting.market_promotion           # gate state from the journals, no write
 python3 -m scripts.betting.market_promotion --null-sim   # the bar's behaviour on a zero-edge market (§3)
-python3 scripts/analysis/backtest_unified.py --mode {accuracy,betting,value,ml-walkforward,all} --season 2024-2025
 ```
 
-Entry points are 21 launchd plists in `~/Library/LaunchAgents/com.seriea-pipeline.*.plist`
+Entry points are 15 launchd jobs, vendored as templates in `config/launchd/` and installed
+into `~/Library/LaunchAgents/` by `python -m scripts.utils.install_launchd`
 (morning, evening, pre-kickoff-monitor, settlement, matchweek-retrain, health-monitor,
-telegram-bot, web-dashboard, odds-edge-scanner, odds-line-movement, sofascore-watcher,
-weekly-data-refresh, weekly-monitor, daily-digest, refresh-understat, scrape-epl-current,
-transfer-refresh, friendlies-refresh, fanta-tracker, state-backup) plus
+telegram-bot, web-dashboard, live-loop, odds-line-movement,
+weekly-data-refresh, daily-digest, transfer-refresh, fanta-tracker,
+state-backup; `install_launchd.RETIRED_JOBS` lists the six that are gone and why) plus
 `web/app.py` on port 5001 and `cli.py`. `launchctl list | grep seriea-pipeline` shows what
 is loaded; `-` as PID means an interval job between runs, not a dead job. Morning and
 evening plists have `RunAtLoad: true`: a Mac wake or `launchctl reload` fires both at once,
 which is why odds fetches are cache-gated (§3).
 
 **Match clock** (`scheduler.py:MATCH_CLOCK_STAGES`, driven by the pre-kickoff monitor,
-`StartInterval 900`): `odds_T72h`, `odds_T24h`, `odds_T6h`, `odds_T3h`, `player_props_T60`,
+`StartInterval 900`): `odds_T72h`, `odds_T24h`, `odds_T6h`, `odds_T3h`,
 `lineup_fetch` (T-55, retried every cycle to T-5), `prediction_update` (T-30: re-predict on
 the XI, commit bets, build picks), `fill_nudge_T10`, `odds_T5m` (closing snapshot,
 `use_cache=False`), `fill_verify_close`, `settlement_check` (T+120). The monitor spawns
@@ -120,9 +126,8 @@ code each run, so an edit to the betting modules takes effect at the next cycle.
 **Settlement** (`scheduler.py settle`, `StartInterval 300`): fetch scores → settle the real
 journal → settle the gated-league paper journal → `settle_picks` (paper picks; then
 `evaluate_promotions`) → in-play settle + backtest rerun → P&L snapshot → bankroll from
-journal → parlays → 1X2 prediction scoring → correction-layer rolling update → rolling
-metrics → drift check. Note the order: the promotion gate is re-evaluated on EVERY
-settlement run.
+journal → rolling metrics → drift check. Note the order: the promotion gate is
+re-evaluated on EVERY settlement run.
 
 Logs: `logs/pipeline.log`, `logs/launchd-<job>-err.log`. Tests also log to
 `pipeline.log` when run from the repo, so a burst of identical lines within one second
@@ -135,18 +140,21 @@ Check: `for p in ~/Library/LaunchAgents/com.seriea-pipeline.*.plist; do head -c 
 ## 3. Current configuration state (what IS, as of 2026-09-06)
 
 **Real-money engine** (`scripts/betting/betting_unified.py`, `BettingConfig`):
-- Enabled markets: `O/U_Over` and `Alt_OU`, `allowed_lines [1.5, 2.5]`. Everything else
+- Enabled market: `O/U_Over`, `allowed_lines [1.5, 2.5]` (the 1.5 line arrives in the
+  alternate-totals feed and is merged into the same scan). Everything else
   in `market_rules` is `enabled: False` (1X2 and variants, O/U_Under, AH, DC, DNB, BTTS,
   Corners, Cards).
 - Edge band `O/U_Over`: `min_edge_pct 5.0`, `max_edge_pct 7.0`; line 2.5 overrides to
   `[7.0, 10.0]`; line 1.5 `line_shrinkage 0.6` (model 60% / market 40% before the edge
-  is computed), line 2.5 unshrunk. `Alt_OU` same bands, no shrinkage.
-- Selection rules applied in order: situational veto (`_veto_applies`, 1X2/DC/DNB only);
-  odds dead zone, best price in [1.5, 2.0) rejected; `confidence_edge_tiers` adjust the
-  minimum edge by model probability (floor 2%); reject below min edge, above max edge,
-  raw edge < 2%; `min_odds 1.10`, `max_odds 500`; a Pinnacle price is REQUIRED and the
-  best price must be ≤ Pinnacle × 1.05; best price in [2.0, 2.5] lowers the minimum edge
-  by 0.5. Situational adjustments keyed `tag__market__selection` shift the threshold.
+  is computed), line 2.5 unshrunk. `BettingConfig.band_of` is the one reader of the band
+  (bet builder, /betting market table, open-bets card, T-30 ticket floor).
+- Selection rules applied in order:
+  reject below min edge, above max edge, raw edge < 2%; `min_odds 1.25`, `max_odds 4.0`;
+  a Pinnacle price is REQUIRED and the best price must be ≤ Pinnacle × 1.05; EV > 0.
+  Nothing else moves the bar or the stake: the situational table, the 1.5-2.0 "dead
+  zone", the Monday / Friday refusal, the confidence tiers and the edge-bucket stake
+  multiplier were deleted 2026-12-05 (measured, CLAUDE.md 2026-12 section). When a cap
+  binds, bets are taken in order of expected profit.
 - Stake: `kelly_fraction 0.15`, `max_stake_pct 2.5`, bankroll from the journal
   (start 1000.0). Three places must agree or `_make_bet` silently rescales:
   `BettingConfig.kelly_fraction`, `_LEAGUE_KELLY_DEFAULTS["serie_a"]`,
@@ -213,11 +221,11 @@ total from a regression on the base rate, rescaled to the O/U model's P(over 2.5
 file at request time. Never serves full-time 1X2 or Over 2.5 (`NOT_SERVED`). Red-card
 multipliers in `profile.json` are measured from incidents, refit with `--measure-red`.
 
-**Lineups**: Sofascore API → ESPN (`scraper/espn_lineups.py`) → predicted XI.
+**Lineups**: ESPN (`scraper/espn_lineups.py`) → predicted XI.
 `lineup_chain_status.json` records each source's outcome per run. Rows carry
-`lineup: confirmed|predicted|recent`; a predicted starter is priced as a mixture of start
-and 20-minute sub via isotonic knots in `data/models/player_floors/start_calibration.json`
-(fitted from `data/lineup_history/`, refit with `player_predictions calibrate-start`).
+`lineup: confirmed|predicted|recent`; a man of a predicted squad is priced as a mixture of start
+and 20-minute sub at the line-up predictor's own start probability, which is on file only while
+its walk-forward gate passes (`data/models/lineup/backtest.json`, re-taken by the weekly job).
 
 **Odds API** (`scripts/data/odds_fetcher.py`): `CACHE_DURATION_MINUTES 60`, gated on
 `use_cache` not `critical`; T-5 closing passes `use_cache=False`. Budget pacing tiers:
@@ -226,10 +234,9 @@ and 20-minute sub via isotonic knots in `data/models/player_floors/start_calibra
 markets cost 10 credits per event, 45-minute refresh, `PRIORITY_EXTRAS`; the per-cycle
 result is archived to `data/odds_snapshots/pick_markets_<ts>.json.gz` (since 2026-09-06).
 
-**Other**: sentiment off unless `RUN_SENTIMENT=1`, `GROQ_DAILY_BUDGET_USD` caps calls.
-Telegram dedups by issue signature with numbers collapsed; quiet hours 23:00–07:00 drop
+**Other**: Telegram dedups by issue signature with numbers collapsed; quiet hours 23:00–07:00 drop
 routine messages. `data/notification_history.jsonl` logs the macOS fallback text, not what
-Telegram rendered. Bot commands: `/today /picks /record /bets /bankroll /live /parlays
+Telegram rendered. Bot commands: `/today /picks /record /bets /bankroll /live
 /xi /formazioni /sfide /help`.
 
 ## 4. Identity keys and things that fail silently
@@ -274,20 +281,21 @@ Telegram rendered. Bot commands: `/today /picks /record /bets /bankroll /live /p
   against what is on disk. A row that exists with NaN stats is "present" to that diff.
   `heal_from_espn` refills NaN cells from ESPN and stamps `source="espn"` /
   `data_source="espn"`; such rows are stand-ins, replaced when Sofascore answers.
-- **Serving skew**: `ensemble_prediction_engine.FeatureBuilder` used to build upcoming rows
-  from a per-team cache (one match stale, wrong opponent). Now `build_upcoming_features`
-  runs fixtures through the pipeline daily into `data/features/upcoming_features_{league}.
-  parquet` and `_load_prebuilt` serves that row; any fallback to the cache is stamped
-  `last_feature_source` and scales the ML weight by `ML_CACHE_FALLBACK_SCALE`. The parity
+- **Serving skew**: the engine used to put every upcoming row together from each club's
+  last played match (one match stale, wrong opponent). Now `build_upcoming_features` runs
+  the fixtures through the pipeline into `data/features/upcoming_features_{league}.parquet`
+  and the engine reads that row and nothing else (`FixtureRows`, 2026-12-06): a fixture
+  with no row has no prediction, is named in `predictions.json` (`no_row`) and by
+  `health_check.check_served_1x2`, and makes the rows stale so that it is built. The parity
   test is the exact-match rate per feature between the served row and the training row
   for the same match, after the match is played. A set of standings-derived training
   features still carry same-matchweek values.
-- **Retrain early-stopping**: the trainer early-stops on a ≥ 200-match season and refuses
-  to save a model with < 20 trees or a flat output, because a 10-match current season once
-  produced a 1-tree draw detector.
+- **Retrain early-stopping**: a trainer early-stops and gates on a ≥ 200-match season
+  (`ml.evaluation.MIN_GATE_TEST_MATCHES`), because a 10-match current season once produced
+  a 1-tree draw detector. That detector was deleted 2026-12-05 (it added nothing to the
+  served 1X2, z +0.2 on 1,274 walk-forward matches); the rule stays for every trainer.
 - **Timestamps**: stored timestamps are meant to be UTC-aware ISO strings and readers
-  compare against `datetime.now(timezone.utc)`. Exceptions exist: `prediction_ledger.jsonl`
-  timestamps are naive local time. A naive/aware subtraction is caught and returned as −1
+  compare against `datetime.now(timezone.utc)`. A naive/aware subtraction is caught and returned as −1
   in at least one age helper.
 - **Freshness state**: `data/pipeline_state.json` fields like `last_odds_fetch` drive the
   monitors; a writer that saves a file without bumping its state field looks stale forever.
@@ -312,8 +320,8 @@ Detection: `python3 -c "from curl_cffi import requests as r; x=r.get('https://ww
 Rapid retries give `CurlError (7)` connection refusals: throttling, not a ban; back off
 ~20 s. Page tiers: tournament hub pages are ISR-rendered fresh; daily-schedule pages are
 stale prerenders; match pages carry `incidents` in `__NEXT_DATA__` (measured 2026-09-05)
-but no statistics and no lineups. `live_sofascore` trips a 10-minute breaker after a
-cycle where every endpoint 403'd. Sentinels: the Serie A standings page must contain
+but no statistics and no lineups. No scheduled path asks Sofascore since 2026-12-05 (the
+live loop and the team-sheet chain read ESPN; every match id on file is ESPN's). Sentinels: the Serie A standings page must contain
 `Inter`, the EPL page `Arsenal`.
 
 **ESPN** (`site.api.espn.com`, key-free). The DEFAULT python-requests user agent gets 200; a
@@ -338,35 +346,35 @@ first snapshot after a goal already carries the repriced line); Pinnacle does no
 in-play through it; the `totals` lines in an in-play snapshot are the PRE-MATCH lines
 carried along, not live prices. In-play snapshots are stored under `data/live/`.
 
-**Others.** `football-data.co.uk` serves results as CSV (a working third source when
-Sofascore is denied). worldfootball publishes referee assignments weeks late; an empty
-frame must never be written as a cache. FBref: a visible browser gets the page, headless
-and `curl_cffi` get 403 (Turnstile); `shots_all` tables are gone from 2025-26 HTMLs.
-football-data.org free tier carries no lineup field; API-Football free plan refuses the
-2026 season. Betfair exchange odds: session token dies within 24h, fetch is manual.
+**Others.** `football-data.co.uk` serves each season's results and closing prices as CSV
+(the results spine and the price history) and a free `fixtures.csv` with prices for the
+next round (the keyless price source). Refused from this machine: Sofascore (403), FotMob
+(401), FBref (403), worldfootball (403), Understat (maintenance page). football-data.org's
+free tier carries no lineup field; API-Football's free plan refuses the 2026 season. No
+Betfair feed is read (deleted 2026-12-06).
 
 ## 6. Data substrate (where the evidence is)
 
 | What | Path | Notes |
 |---|---|---|
-| Ground truth | `data/parsed/matches.parquet` | both leagues, canonical id, score, HT, team stats, referee, `data_source` |
-| Features | `data/features/features_{serie_a,premier_league}.parquet` | ~1,000 cols; provenance per step in DATA_CATALOG §13 |
+| Ground truth | `data/parsed/matches.parquet` | Serie A, canonical id, score, HT, team stats, referee, xG (our shot model), `result`, `data_source` |
+| Features | `data/features/features_serie_a.parquet` | ~960 cols; the step table is DATA_CATALOG §2 |
 | Upcoming rows | `data/features/upcoming_features_{league}.parquet` | pipeline-built serving rows |
-| Goal timeline | `data/parsed/goal_timeline.parquet` | minute-stamped goals, both leagues |
-| Incidents | `data/external/sofascore/match_incidents*.parquet` | goals/cards/subs/VAR; `source` column |
-| Player match stats | `data/external/sofascore/player_match_stats*.parquet` | no card column; no minute stamps for fouls/tackles/passes |
+| Goal timeline | `data/parsed/goal_timeline.parquet` | minute-stamped goals from the record's incidents |
+| Incidents | `data/external/sofascore/match_incidents.parquet` | ESPN rows under the old path: goals, cards (`yellowRed` = second yellow), substitutions; no VAR rows |
+| Player match stats | `data/external/sofascore/player_match_stats.parquet` | ESPN rows: minutes, goals, assists, shots, SoT, fouls, cards, saves, `xg` / `xa`; no passes, tackles, duels or ratings |
 | Odds snapshots | `data/odds_snapshots/{bookmakers,odds,extra}_<ts>.json` | one triple per fetch (§6a) |
 | Pick-market snapshots | `data/odds_snapshots/pick_markets_<ts>.json.gz` | per-event props/1H/HT-FT/CS prices, per fetch cycle, from 2026-09-06 |
 | Current odds | `data/upcoming/odds_full.json`, `odds_extra_markets.json`, `pick_markets_raw.json` | merged both leagues; overwritten |
 | Predictions (current) | `data/upcoming/predictions*.json`, `goal_predictions.json`, `picks.json` | goal_predictions has NO league field; overwritten |
-| 1X2 prediction ledger | `data/predictions/prediction_ledger.jsonl` | append-only, one row per live ensemble call: home, away, match_date, prob_H/D/A, predicted, confidence, timestamp (naive local); ~4% of rows have empty match_date |
-| Fair-odds ledger | `data/betting/fair_odds_ledger.json` | one row per fixture keyed (match, date): model probs, market h2h at prediction time, actual outcome once settled |
+| 1X2 prediction ledger (retired 2026-12-05) | `data/predictions/prediction_ledger.jsonl` | no writer and no reader, not on disk; the per-leg record is `data/predictions/component_ledger.json` |
+| Fair-odds ledger (retired 2026-12-05) | `data/betting/fair_odds_ledger.json` | no writer and no reader: it fed a 5-point home-win correction that was never measured; predictions are graded from the archive by `feedback_analyzer` |
 | Real journal | `data/betting/bet_journal.json` | §3 schema |
 | Paper journals | `data/betting/paper_journal.json` (gated leagues), `picks_journal.json`, `inplay_journal.json` | same schema + `extra` |
-| CLV history | `data/betting/clv_history.json` | per settled bet: bet_odds, closing_odds, clv, market, placed_at |
+| Closing prices | on each journal row (`closing_odds`, `closing_source`, `clv_pct`, `clv_move_pct`) | written before kickoff by `clv_capture`, for the bet's own match only; `clv_history.json` and the settlement-time `clv_tracker` are retired (2026-12-05) |
 | Lineup archive | `data/lineup_history/predictions_*.json` | every predicted-XI run |
 | Models | `data/models/universal/*.cbm`, `over_under/*.cbm`, `walkforward/`, `goal_process/profile.json` | metadata/backtest JSONs withheld |
-| Fixture calendar | `data/external/sofascore/fixtures_<season>*.json` | list of Sofascore event dicts: `startTimestamp` (epoch UTC), `homeTeam.name`, `status.type` |
+| Fixture calendar | `data/external/sofascore/fixtures_<season>.json` | ESPN's calendar in the old event-dict shape: `startTimestamp` (epoch UTC), `homeTeam.name`, `status.type`, `roundInfo.round` |
 | Pipeline state | `data/pipeline_state.json` | derived |
 
 **6a. Snapshot schemas.** `bookmakers_<ts>.json` = `{timestamp, matches: {"Home vs Away":
@@ -383,8 +391,7 @@ rows placed 2026-02-06 → 2026-05-11, statuses won 101 / lost 82 / superseded 1
 voided 1; by market O/U 2.5 49, O/U 1.5 49, DC 45, 1X2 29, BTTS 5, O/U 3.5 5, others ≤ 3;
 `match_kickoff_at`, `placed_at`, `closing_odds` present, so hours-to-kickoff is
 derivable per bet. Zero real rows placed since 2026-08-27. `paper_journal.json`: 1 row.
-`picks_journal.json` / `inplay_journal.json`: not yet on disk. Prediction ledger: 23,197
-rows from 2026-03-03.
+`picks_journal.json` / `inplay_journal.json`: not yet on disk.
 
 **6c. Grading semantics.** VAR incidents: `incident_class` is the ON-FIELD decision under
 review and `confirmed=False` means it was overturned (goalAwarded+False = goal
@@ -425,9 +432,8 @@ regenerate by running the check).
    promotes at the first crossing. Run `--null-sim` and decide whether the bar, the
    evaluation cadence and the demotion bar are adequate controls, and what real-money
    exposure a zero-edge market gets before demotion.
-5. Does the O/U selection path (Pinnacle reference, shrinkage, per-line band, dead zone,
-   confidence tiers) select the bets its own settled record supports, when the record is
-   re-derived by you?
+5. Does the O/U selection path (Pinnacle reference, shrinkage, per-line band) select the
+   bets its own settled record supports, when the record is re-derived by you?
 6. Is the in-play fair price compared to the in-play market on equal information, and
    would the comparison survive a different baseline choice?
 7. Pick three feature modules, edit one value, rebuild, and confirm the parquet changed.
@@ -437,17 +443,17 @@ regenerate by running the check).
 Withheld because it carries conclusions: `CLAUDE.md` (project; also a stray copy under
 `data/upcoming/`), `README.md` (its opening paragraph asserts the result),
 `MODEL_STATUS.md`, `CLEANUP_PLAN.md`, `AUGUST_RUNBOOK.md`, `.plans/`, `docs/*.md`,
-`.aider*`, `.claude/`, `.codesight/`, `logs/`, `scripts/analysis/FEATURE_AUDIT_REPORT.md`,
+`.aider*`, `.claude/`, `.codesight/`, `logs/`,
 `data/models/**/draw_specialist_report.md`, the git history (commit subjects are
 arguments), the maintainer's memory directory (per-path, not in the repo), and under
 `data/`: every `*_metadata.json`, `backtest.json`, `rare_events.json`,
-`halves_backtest.json`, `start_calibration.json`, `walkforward/**/summary.json`,
+`halves_backtest.json`, `walkforward/**/summary.json`,
 `market_promotion.json`, `data/betting/*report*.json`, `*summary*.json`, `*stats.json`,
 `pnl_history.json`, `data/upcoming/backtest_results.json`, `data/monitoring/`, and the
 directories of stored analyses and LLM narratives: `data/ai_reasoning_cache/`,
 `data/analysis/`, `data/diagnostics/`, `data/experiments/`, `data/feedback/`,
 `data/optimization/`, `data/quality/`, `data/pipeline/proof_of_edge_state.json`,
-`data/upcoming/{match_reasoning,sentiment_analysis,bookmaker_analysis,player_analysis}.json`.
+`data/upcoming/bookmaker_analysis.json`.
 
 Cannot be withheld: the code's structure encodes the decisions; test names, docstrings and
 the ROI comments beside thresholds carry rationale. A repo-level read can re-verify
@@ -468,10 +474,10 @@ tar -czf ../seriea-cold-pack.tgz \
   --exclude=data/cache --exclude=data/monitoring --exclude=data/models/universal/archive \
   --exclude=data/ai_reasoning_cache --exclude=data/analysis --exclude=data/diagnostics \
   --exclude=data/experiments --exclude=data/feedback --exclude=data/optimization --exclude=data/quality \
-  --exclude=proof_of_edge_state.json --exclude=match_reasoning.json --exclude=sentiment_analysis.json \
-  --exclude=bookmaker_analysis.json --exclude=player_analysis.json \
+  --exclude=proof_of_edge_state.json \
+  --exclude=bookmaker_analysis.json \
   --exclude='*_metadata.json' --exclude='backtest.json' --exclude='backtest_results.json' \
-  --exclude='rare_events.json' --exclude='halves_backtest.json' --exclude='start_calibration.json' \
+  --exclude='rare_events.json' --exclude='halves_backtest.json' \
   --exclude='summary.json' --exclude='market_promotion.json' --exclude='*report*.json' \
   --exclude='*summary*.json' --exclude='*stats.json' --exclude='pnl_history.json' \
   --exclude='*_report.md' --exclude='*_REPORT.md' \

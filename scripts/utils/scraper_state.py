@@ -1,7 +1,6 @@
 """Shared helpers for tracking failed scraper downloads.
 
-Used by scrape_sofascore, scrape_understat_matches
-to persist/load a JSON dict of failed URLs for retry.
+Used by scrape_sofascore to persist/load a JSON dict of failed URLs for retry.
 """
 
 from __future__ import annotations

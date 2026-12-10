@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Bankroll Loader — staking config + thin shim over scripts.betting.ledger.
+"""Bankroll Loader — thin shim over scripts.betting.ledger, plus the risk
+limits of config/bankroll.yaml.
 
 Balance numbers come from ledger.get_metrics() (bet_journal.json is the
-truth). This module only adds config/bankroll.yaml staking parameters.
+truth). The yaml holds the starting balance and the risk limits
+(risk_controls reads them); Kelly and the stake cap are config/settings.py.
 
 Usage:
     from scripts.betting.bankroll_loader import get_effective_bankroll
@@ -21,9 +23,6 @@ _CONFIG_PATH = _PROJECT_ROOT / "config" / "bankroll.yaml"
 # Hardcoded defaults (fallback if YAML missing)
 _DEFAULTS = {
     "initial_balance": 1000.0,
-    "kelly_fraction": 0.10,
-    "max_stake_pct": 2.5,
-    "min_stake_pct": 0.5,
     "max_drawdown_pct": 25.0,
     "warning_drawdown_pct": 15.0,
     "max_consecutive_losses": 8,
@@ -31,23 +30,40 @@ _DEFAULTS = {
     "recovery_wins_to_reset": 2,
     "min_bankroll_pct": 50.0,
     "stress_stake_multiplier": 0.5,
+    "market_kill_min_bets": 10,
+    "market_kill_roi_threshold": -20.0,
 }
 
 
-def load_bankroll_config() -> Dict:
-    """Read config/bankroll.yaml, fall back to hardcoded defaults."""
-    if _CONFIG_PATH.exists():
-        try:
-            import yaml
-            with open(_CONFIG_PATH) as f:
-                cfg = yaml.safe_load(f) or {}
-            merged = {**_DEFAULTS, **cfg}
-            return merged
-        except ImportError:
-            log.debug("PyYAML not installed, using defaults")
-        except Exception as e:
-            log.warning("Failed to load bankroll.yaml: %s — using defaults", e)
-    return dict(_DEFAULTS)
+def load_bankroll_config(strict: bool = False) -> Dict:
+    """config/bankroll.yaml over the hardcoded copy of it.
+
+    No file is the hardcoded copy. A file that is on disk and cannot be read
+    (no PyYAML, a syntax error, not a mapping) is the hardcoded copy too, with
+    a WARNING, for a caller that only wants the starting balance; with
+    ``strict`` it raises, naming the file. The risk gates read it strictly:
+    limits somebody set and nobody can read are not the shipped limits, and
+    the gates close on them (risk_controls.read_gates).
+    """
+    if not _CONFIG_PATH.exists():
+        return dict(_DEFAULTS)
+    try:
+        import yaml
+        with open(_CONFIG_PATH) as f:
+            cfg = yaml.safe_load(f) or {}
+        if not isinstance(cfg, dict):
+            raise ValueError(f"holds a {type(cfg).__name__}, not a table of limits")
+    except ImportError:
+        if strict:
+            raise
+        log.warning("PyYAML is not installed: %s not read, using the hardcoded limits", _CONFIG_PATH.name)
+        return dict(_DEFAULTS)
+    except Exception as e:
+        if strict:
+            raise ValueError(f"{_CONFIG_PATH} cannot be read: {type(e).__name__}: {e}") from e
+        log.warning("Failed to load bankroll.yaml: %s — using defaults", e)
+        return dict(_DEFAULTS)
+    return {**_DEFAULTS, **cfg}
 
 
 def compute_current_bankroll(config: Dict = None) -> Dict:

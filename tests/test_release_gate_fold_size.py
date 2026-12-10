@@ -106,10 +106,10 @@ def test_the_threshold_is_large_enough_that_a_fold_cannot_swing_the_decision():
 
 
 # ---------------------------------------------------------------------------
-# The isotonic calibrator ships to inference — it must never be fit on a
-# handful of matches. Isotonic on ten points is a step function that collapses
-# most inputs onto a few outputs; that saturated curve would then be applied to
-# every live prediction via lean_calibrators.pkl.
+# What the model is served through ships to inference: it must never be fitted
+# on, or decided by, the handful of matches a new season starts with. (Until
+# 2026-12-05 this was three isotonic curves; see ml.calibration for what that
+# measured. The rule outlived them.)
 # ---------------------------------------------------------------------------
 
 
@@ -134,59 +134,39 @@ def _synthetic_seasons() -> tuple:
     return X, y, y_str
 
 
-def test_the_shipped_calibrator_is_not_fit_on_the_new_seasons_first_ten_matches():
+def test_the_shipped_correction_is_not_fitted_or_decided_on_the_new_seasons_first_ten_matches():
+    from ml.calibration import CLASS_BIAS_MIN_FIT, class_bias_walk_forward
     from scripts.models.retrain_no_odds_catboost import walk_forward_validate
 
     X, y, y_str = _synthetic_seasons()
 
     # True positive: the final fold really is the ten-match season, so a
-    # last-fold rule would genuinely calibrate on ten predictions.
+    # last-fold rule would genuinely fit on ten predictions.
     assert (X["_season"] == "2026-2027").sum() == 10
     assert sorted(X["_season"].unique())[-1] == "2026-2027"
 
-    _cv, model, proba, y_cal = walk_forward_validate(
+    _cv, model, oof = walk_forward_validate(
         X, y, y_str,
         params={"iterations": 5, "depth": 2, "verbose": False, "allow_writing_files": False},
         return_last_fold_model=True,
-        return_last_fold_cal_data=True,
+        return_oof=True,
     )
 
-    assert proba is not None and y_cal is not None
-    assert len(proba) >= MIN_GATE_TEST_MATCHES
-    assert len(proba) != 10
+    # The out-of-fold predictions come back in time order, the ten-match fold last.
+    assert [len(f["y"]) for f in oof] == [250, 10]
+    assert oof[-1]["test"] == "2026-2027"
+    assert all(f["proba"].shape == (len(f["y"]), 3) for f in oof)
+
+    verdict = class_bias_walk_forward(oof)
+
+    # Fitted on everything out of fold, never on the ten alone ...
+    assert verdict["n_fit"] == 260 >= MIN_GATE_TEST_MATCHES
+    # ... and the only fold with enough before it to be scored is the ten-match
+    # one, which decides nothing: the raw model is served.
+    assert verdict["walk_forward"]["n"] == 10 < CLASS_BIAS_MIN_FIT
+    assert verdict["ships"] is False
+    assert "under the" in verdict["reason"]
 
     # The shipped MODEL still comes from the final fold, so it has never seen
-    # the season it will predict. Only the calibration source moved.
+    # the season it will predict.
     assert model is not None
-
-
-def test_calibrating_on_ten_matches_leaves_the_classes_disagreeing():
-    """Pins the MEASURED harm, which is not saturation.
-
-    On the real 2026-2027 fold, two of three classes had under five positives,
-    so they fell back to the exact identity map while the third was fit on ten
-    points. At inference all three are applied together and renormalised, so one
-    class is pulled toward a ten-sample curve while the others pass through
-    untouched. The `binary.sum() < 5` guard does not prevent that — it creates it.
-    """
-    import numpy as np
-
-    from scripts.models.retrain_no_odds_catboost import fit_isotonic_calibrators
-
-    # Ten matches: one H, one D, eight A — the class imbalance a handful of
-    # opening fixtures actually produces.
-    y = np.array(["H"] + ["D"] + ["A"] * 8)
-    rng = np.random.default_rng(1)
-    proba = rng.dirichlet([2, 2, 2], size=10)
-
-    cal = fit_isotonic_calibrators(y, proba)
-    grid = np.linspace(0.05, 0.95, 19)
-
-    # Precondition: H and D really are below the guard, A really is above it.
-    assert (y == "H").sum() < 5 and (y == "D").sum() < 5
-    assert (y == "A").sum() >= 5
-
-    passthrough = {c: np.allclose(cal[c].predict(grid), grid) for c in range(3)}
-
-    assert passthrough[0] and passthrough[1], "sparse classes should hit the identity fallback"
-    assert not passthrough[2], "the populated class is genuinely fit, so it disagrees"

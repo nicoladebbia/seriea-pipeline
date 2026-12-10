@@ -20,6 +20,7 @@ The shotmap has been the biggest unused data gold mine in the repo
 (see .plans/data-gap-research.md §A2). Historical coverage: 2017-2025
 at 100% Sofascore coverage; 2025-26 partial via shotmap_stats.parquet.
 """
+
 from __future__ import annotations
 
 import logging
@@ -40,6 +41,7 @@ MAPPING_PATH = PROJECT_ROOT / "data" / "parsed" / "match_id_mapping.parquet"
 # ---------------------------------------------------------------------------
 # Low-level aggregation
 # ---------------------------------------------------------------------------
+
 
 def _load_shots() -> pd.DataFrame | None:
     shots = load_shot_level_xg()
@@ -78,18 +80,22 @@ def _aggregate_per_match_team(shots: pd.DataFrame) -> pd.DataFrame:
     s["__bigchance"] = s["xg"] > 0.3
     s["__close"] = s["distance"] < 14.0
 
-    grouped = s.groupby(["match_id", "is_home"], observed=True).agg(
-        n_shots=("xg", "size"),
-        shot_xg_total=("xg", "sum"),
-        shot_xg_mean=("xg", "mean"),
-        shot_dist_mean=("distance", "mean"),
-        openplay_xg=("xg", lambda x: float(x[s.loc[x.index, "__openplay"]].sum())),
-        setpiece_xg=("xg", lambda x: float(x[s.loc[x.index, "is_set_piece"]].sum())),
-        counter_xg=("xg", lambda x: float(x[s.loc[x.index, "is_fast_break"]].sum())),
-        penalty_xg=("xg", lambda x: float(x[s.loc[x.index, "is_penalty"]].sum())),
-        bigchance_count=("__bigchance", "sum"),
-        close_count=("__close", "sum"),
-    ).reset_index()
+    grouped = (
+        s.groupby(["match_id", "is_home"], observed=True)
+        .agg(
+            n_shots=("xg", "size"),
+            shot_xg_total=("xg", "sum"),
+            shot_xg_mean=("xg", "mean"),
+            shot_dist_mean=("distance", "mean"),
+            openplay_xg=("xg", lambda x: float(x[s.loc[x.index, "__openplay"]].sum())),
+            setpiece_xg=("xg", lambda x: float(x[s.loc[x.index, "is_set_piece"]].sum())),
+            counter_xg=("xg", lambda x: float(x[s.loc[x.index, "is_fast_break"]].sum())),
+            penalty_xg=("xg", lambda x: float(x[s.loc[x.index, "is_penalty"]].sum())),
+            bigchance_count=("__bigchance", "sum"),
+            close_count=("__close", "sum"),
+        )
+        .reset_index()
+    )
     grouped["bigchance_rate"] = grouped["bigchance_count"] / grouped["n_shots"].where(grouped["n_shots"] > 0, 1)
     grouped["close_rate"] = grouped["close_count"] / grouped["n_shots"].where(grouped["n_shots"] > 0, 1)
     grouped.drop(columns=["bigchance_count", "close_count"], inplace=True)
@@ -114,6 +120,30 @@ def _map_to_canonical(match_team_shots: pd.DataFrame, mapping: pd.DataFrame, mat
     return joined
 
 
+def fixture_team_rows(feature_df: pd.DataFrame, covered: set[str]) -> pd.DataFrame:
+    """Two stat-less team rows (home, away) for every UNPLAYED match in the
+    frame that the shot data does not cover.
+
+    The rolling values below are computed on team-match rows built FROM the
+    shots, so a fixture, which has none, had no row and came back NaN after
+    the left merge: 64 columns that are filled for every played match of the
+    season were empty on exactly the rows that get served (measured 2026-12-05
+    on the upcoming frame: 5 of the 1X2 model's 39 inputs, 9 of O/U 2.5's 47).
+    A placeholder row with NaN stats sits last in its team's history, and
+    ``shift(1).rolling(N, min_periods=1)`` gives it the team's last N played
+    matches. Played matches with no shot data are left alone: their NaN says
+    the source has nothing, which is true.
+    """
+    cols = ["match_id", "home_team", "away_team", "match_date", "season", "league"]
+    if "home_score" not in feature_df.columns:
+        return pd.DataFrame(columns=[*cols, "is_home", "team", "opponent"])
+    todo = feature_df.loc[feature_df["home_score"].isna(), cols].drop_duplicates(subset=["match_id"])
+    todo = todo[~todo["match_id"].astype(str).isin(covered)]
+    home = todo.assign(is_home=True, team=todo["home_team"], opponent=todo["away_team"])
+    away = todo.assign(is_home=False, team=todo["away_team"], opponent=todo["home_team"])
+    return pd.concat([home, away], ignore_index=True)
+
+
 def _rolling_per_team(team_match_rows: pd.DataFrame, windows: tuple[int, ...] = (5, 10)) -> pd.DataFrame:
     """Compute shift(1).rolling(N) per team over time.
 
@@ -122,16 +152,20 @@ def _rolling_per_team(team_match_rows: pd.DataFrame, windows: tuple[int, ...] = 
     """
     df = team_match_rows.sort_values(["team", "match_date", "match_id"]).copy()
     STAT_COLS = [
-        "shot_xg_mean", "shot_dist_mean",
-        "openplay_xg", "setpiece_xg", "counter_xg", "penalty_xg",
-        "bigchance_rate", "close_rate",
+        "shot_xg_mean",
+        "shot_dist_mean",
+        "openplay_xg",
+        "setpiece_xg",
+        "counter_xg",
+        "penalty_xg",
+        "bigchance_rate",
+        "close_rate",
     ]
     for N in windows:
         for c in STAT_COLS:
             colname = f"shot_{c}_roll_{N}"
-            df[colname] = (
-                df.groupby("team", observed=True)[c]
-                .transform(lambda s: s.shift(1).rolling(N, min_periods=1).mean())
+            df[colname] = df.groupby("team", observed=True)[c].transform(
+                lambda s: s.shift(1).rolling(N, min_periods=1).mean()
             )
     return df
 
@@ -139,16 +173,25 @@ def _rolling_per_team(team_match_rows: pd.DataFrame, windows: tuple[int, ...] = 
 def _pivot_home_away(rolled: pd.DataFrame, windows: tuple[int, ...] = (5, 10)) -> pd.DataFrame:
     """Pivot team-level rolling rows into home_X / away_X match-level columns."""
     STAT_COLS = [
-        "shot_xg_mean", "shot_dist_mean",
-        "openplay_xg", "setpiege_xg".replace("ge_xg", "ce_xg"),  # noqa: keep consistent
-        "counter_xg", "penalty_xg",
-        "bigchance_rate", "close_rate",
+        "shot_xg_mean",
+        "shot_dist_mean",
+        "openplay_xg",
+        "setpiece_xg",
+        "counter_xg",
+        "penalty_xg",
+        "bigchance_rate",
+        "close_rate",
     ]
     # Fix the typo-safe version:
     STAT_COLS = [
-        "shot_xg_mean", "shot_dist_mean",
-        "openplay_xg", "setpiece_xg", "counter_xg", "penalty_xg",
-        "bigchance_rate", "close_rate",
+        "shot_xg_mean",
+        "shot_dist_mean",
+        "openplay_xg",
+        "setpiece_xg",
+        "counter_xg",
+        "penalty_xg",
+        "bigchance_rate",
+        "close_rate",
     ]
     records = []
     for mk_id, group in rolled.groupby("match_id", observed=True):
@@ -158,8 +201,12 @@ def _pivot_home_away(rolled: pd.DataFrame, windows: tuple[int, ...] = (5, 10)) -
         for N in windows:
             for c in STAT_COLS:
                 src = f"shot_{c}_roll_{N}"
-                rec[f"home_shot_{c}_roll_{N}"] = float(home_row[src].iloc[0]) if len(home_row) and pd.notna(home_row[src].iloc[0]) else np.nan
-                rec[f"away_shot_{c}_roll_{N}"] = float(away_row[src].iloc[0]) if len(away_row) and pd.notna(away_row[src].iloc[0]) else np.nan
+                rec[f"home_shot_{c}_roll_{N}"] = (
+                    float(home_row[src].iloc[0]) if len(home_row) and pd.notna(home_row[src].iloc[0]) else np.nan
+                )
+                rec[f"away_shot_{c}_roll_{N}"] = (
+                    float(away_row[src].iloc[0]) if len(away_row) and pd.notna(away_row[src].iloc[0]) else np.nan
+                )
         records.append(rec)
     return pd.DataFrame(records)
 
@@ -167,6 +214,7 @@ def _pivot_home_away(rolled: pd.DataFrame, windows: tuple[int, ...] = (5, 10)) -
 # ---------------------------------------------------------------------------
 # Plugin entry point — called by Step39ShotLevelXg in features/build.py
 # ---------------------------------------------------------------------------
+
 
 def add_shot_level_features(feature_df: pd.DataFrame) -> pd.DataFrame:
     """Add shot-level rolling features to the feature table.
@@ -195,6 +243,11 @@ def add_shot_level_features(feature_df: pd.DataFrame) -> pd.DataFrame:
     if len(with_match) == 0:
         log.warning("Shot-level: no matches matched between shotmap and feature_df")
         return feature_df
+
+    fixtures = fixture_team_rows(feature_df, set(with_match["match_id"].astype(str)))
+    if len(fixtures):
+        with_match = pd.concat([with_match, fixtures.drop(columns=["opponent"])], ignore_index=True)
+        log.info("Shot-level: %d unplayed team rows take their team's last matches", len(fixtures))
 
     rolled = _rolling_per_team(with_match)
     pivoted = _pivot_home_away(rolled)

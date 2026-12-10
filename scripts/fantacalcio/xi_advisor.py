@@ -30,13 +30,14 @@ the fielded XI earns, not the ceiling after substitutions.
 from __future__ import annotations
 
 import json
+import logging
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 
-from config.settings import atomic_write_json
+from config.settings import atomic_write_json, get_current_season
 
 from config.team_names import normalize_team as NT
 from scripts.fantacalcio.probabili import (
@@ -57,14 +58,16 @@ from scripts.fantacalcio.probabili import (
 from scripts.fantacalcio.player_rates import load_rates, p_from_lam
 from scripts.fantacalcio.pred_ledger import exp_bias as ledger_exp_bias
 from scripts.fantacalcio.pred_ledger import frozen_entry
+from scripts.fantacalcio.live_scores import fanta_season
 from scripts.fantacalcio.tracker import (
     LEVEL_K,
     MODULES,
     PORTA_INVIOLATA,
-    SEASON,
     _modifier,
     discipline_status,
 )
+
+log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[2]
 BOARD = ROOT / "data" / "fantacalcio" / "auction_board.json"
@@ -94,23 +97,41 @@ SD_K = 17.0
 
 
 _HISTORY: dict | None = None
+# What _HISTORY is a read of: the season and every round file as it stood.
+_HISTORY_OF: tuple | None = None
+
+
+def _history_stamp(cur_tag: str) -> tuple:
+    files = []
+    for f in sorted(VOTI_DIR.glob("round_*.parquet")):
+        try:
+            files.append((f.name, f.stat().st_mtime_ns))
+        except OSError:
+            continue
+    return (cur_tag, tuple(files))
 
 
 def _history() -> dict:
     """One read of every round parquet: per-pid voti history, both seasons.
+
+    Kept until a round file is added or rewritten, or the season turns. It was
+    kept for the life of the process: the dashboard and the Telegram bot run
+    for days, and a round published after they started was not in a player's
+    live level until somebody restarted them.
 
     Returns {"sd": pid->shrunk fantavoto sd, "live": pid->{n, fv, voto} for the
     CURRENT season, "rounds_elapsed": current-season rounds on disk}. The round
     parquets are league-wide (every Serie A player), which is what makes rival
     squads scoreable with the same formulas as mine.
     """
-    global _HISTORY
-    if _HISTORY is not None:
+    global _HISTORY, _HISTORY_OF
+    # The season being played, from the calendar: never a literal (the
+    # annual-fuse trap this repo keeps paying for, see CLAUDE.md).
+    cur_tag = "round_" + fanta_season().replace("-", "_")
+    stamp = _history_stamp(cur_tag)
+    if _HISTORY is not None and stamp == _HISTORY_OF:
         return _HISTORY
     import pandas as pd
-    # Derived from SEASON, never a literal — a hardcoded season tag is the
-    # annual-fuse trap this repo keeps paying for (see CLAUDE.md).
-    cur_tag = "round_" + SEASON.replace("-", "_")
     frames, cur_frames = [], []
     by_tag: dict[str, list] = {}
     for f in sorted(VOTI_DIR.glob("round_*.parquet")):
@@ -161,6 +182,7 @@ def _history() -> dict:
                               "voto": float(grp.voto.mean())}
     _HISTORY = {"sd": sd, "voto_sd": voto_sd, "live": live, "prev": prev,
                 "rounds_elapsed": len(list(VOTI_DIR.glob(f"{cur_tag}_*.parquet")))}
+    _HISTORY_OF = stamp
     return _HISTORY
 
 
@@ -865,8 +887,7 @@ def build_round_context() -> dict | None:
                     "p_away": bp.get("away"),
                     "xg_home": r.get("home_xg"), "xg_away": r.get("away_xg"),
                     "confidence": r.get("confidence"),
-                    "market": bool((r.get("market_implied") or {}).get("home")),
-                    "draw_score": (r.get("draw_analysis") or {}).get("draw_score")}
+                    "market": bool((r.get("market_implied") or {}).get("home"))}
         out_fx.append({**f, "hub": card,
                        "mine": mine.get(f["home"], []) + mine.get(f["away"], [])})
     payload = {"round": rnd, "generated_at": datetime.now(UTC).isoformat(),
@@ -946,89 +967,73 @@ def build_advice(fresh: bool = False,
             **adv}
 
 
-CONGESTION_CACHE = ROOT / "data" / "fantacalcio" / "club_congestion.json"
-CONGESTION_TTL_H = 12.0
 SHORT_REST_D = 4.0
+# A club calendar is listed again once a day (scraper.espn_archive.
+# SCHEDULE_TTL_H). Past two listings a tie drawn or moved since may be missing
+# from it, and "seven days of rest" would be a guess.
+CALENDAR_MAX_AGE_H = 48.0
 
 
-def _congestion_from_events(events: list[dict], next_ts: float) -> dict | None:
-    """Latest finished match before next_ts -> rest context. Pure, testable."""
-    past = [e for e in events
-            if (e.get("status") or {}).get("type") == "finished"
-            and (e.get("startTimestamp") or 0) < next_ts]
+def _rest_before(matches: list[dict], next_ts: float) -> dict | None:
+    """The last match before next_ts, played or still to play -> rest context.
+    Pure, testable. ``matches``: [{"ts": kickoff epoch, "competition": name}].
+    Wednesday's cup tie is the rest before Saturday's match on Monday too."""
+    past = [m for m in matches if (m.get("ts") or 0) < next_ts]
     if not past:
         return None
-    last = max(past, key=lambda e: e["startTimestamp"])
-    rest_d = round((next_ts - last["startTimestamp"]) / 86400.0, 1)
-    return {"last_ts": last["startTimestamp"],
-            "last_comp": (last.get("tournament") or {}).get("name"),
+    last = max(past, key=lambda m: m["ts"])
+    rest_d = round((next_ts - last["ts"]) / 86400.0, 1)
+    return {"last_ts": last["ts"], "last_comp": last.get("competition"),
             "rest_d": rest_d, "congested": rest_d <= SHORT_REST_D}
 
 
-def _club_congestion(fixtures: dict) -> dict:
+def _club_congestion(fixtures: dict, now: datetime | None = None) -> dict:
     """Serie A club -> rest context before ITS next fixture, ALL competitions.
 
-    Sofascore team/events/last sees Coppa Italia and Europe, which the Serie A
-    parquets cannot (probed live 2026-09-02: Sassuolo's Wednesday Coppa win is
-    there). Measured on 2025-26 the fantavoto cost of short rest is -0.06 +-
-    0.08 — statistically ZERO — so this is CONTEXT ONLY, never a coefficient:
-    the real channel is rotation, and probabili already prices that. Cached
-    12h, stale-on-failure, 3-strike breaker (ban discipline)."""
-    cached = None
-    try:
-        cached = json.loads(CONGESTION_CACHE.read_text())
-    except (OSError, ValueError):
-        pass
-    if cached:
-        try:
-            age_h = (datetime.now(UTC) - datetime.fromisoformat(
-                cached["fetched_at"])).total_seconds() / 3600
-            if age_h < CONGESTION_TTL_H:
-                return cached.get("clubs", {})
-        except (KeyError, ValueError):
-            pass
-    # team name -> sofascore id from the fixtures file we already parse
-    try:
-        raw = json.loads(_fixtures_path().read_text())
-    except (OSError, ValueError, StopIteration):
-        return (cached or {}).get("clubs", {})
-    ids: dict[str, int] = {}
-    for x in raw:
-        for side in ("homeTeam", "awayTeam"):
-            t = x.get(side) or {}
-            name = NT(t.get("name", "")) or ""
-            if name and t.get("id"):
-                ids[name] = int(t["id"])
-    clubs: dict[str, dict] = {}
-    failures = 0
-    try:
-        import time
+    Read from the ESPN club calendars the match record keeps on file
+    (scripts.data.build_espn_record.club_matches): the league, Coppa Italia
+    and Europe, played and still to play, which the Serie A tables alone
+    cannot see. No request
+    is made here. Until 2026-12-05 this asked Sofascore for every club's last
+    events on each call past a 12h cache: twenty refused requests, a parked
+    client and a cache last written on 28 September.
 
-        from scraper import sofascore_client as _sofa
-        for name, fx in fixtures.items():
-            tid, next_ts = ids.get(name), fx.get("ts")
-            if not tid or not next_ts:
-                continue
-            if failures >= 3:      # breaker: do not grind a banned endpoint
-                break
-            try:
-                payload = _sofa.get_json(f"{_sofa.API_BASE}/team/{tid}/events/last/0", timeout=15)
-                if payload is None:
-                    failures += 1
-                    continue
-                info = _congestion_from_events(payload.get("events", []), next_ts)
-                if info:
-                    clubs[name] = info
-                failures = 0
-                time.sleep(0.4)
-            except Exception:
-                failures += 1
-    except ImportError:
-        pass
-    if clubs:
-        atomic_write_json(CONGESTION_CACHE, {"fetched_at": datetime.now(UTC).isoformat(), "clubs": clubs}, indent=1, ensure_ascii=False)
-        return clubs
-    return (cached or {}).get("clubs", {})
+    A club whose calendar is not on file, or was listed more than
+    CALENDAR_MAX_AGE_H ago, has no entry: a tie drawn since would not be in
+    it. Measured on 2025-26 the fantavoto cost of short rest is -0.06 +-
+    0.08, statistically ZERO, so this is CONTEXT ONLY, never a coefficient:
+    the real channel is rotation, and probabili already prices that."""
+    try:
+        from config.settings import get_current_season
+        from scripts.data.build_espn_record import club_matches
+        calendars = club_matches(get_current_season())
+    except Exception as exc:  # noqa: BLE001 - context only; the advice is built without it
+        log.warning("club rest context not read: %s: %s", type(exc).__name__, exc)
+        return {}
+    now = now or datetime.now(UTC)
+    clubs: dict[str, dict] = {}
+    old: list[str] = []
+    for name, fx in fixtures.items():
+        calendar, next_ts = calendars.get(name), fx.get("ts")
+        if not calendar or not next_ts:
+            continue
+        try:
+            listed = datetime.fromisoformat(str(calendar.get("listed")))
+        except ValueError:
+            old.append(name)
+            continue
+        if listed.tzinfo is None:
+            listed = listed.replace(tzinfo=UTC)
+        if (now - listed).total_seconds() / 3600 > CALENDAR_MAX_AGE_H:
+            old.append(name)
+            continue
+        info = _rest_before(calendar["matches"], next_ts)
+        if info:
+            clubs[name] = info
+    if old:
+        log.warning("club rest context left out for %d club(s) whose calendar was not listed in the last %.0fh: %s",
+                    len(old), CALENDAR_MAX_AGE_H, ", ".join(sorted(old)))
+    return clubs
 
 
 def _deaccent(t: str) -> str:
@@ -1244,7 +1249,8 @@ def build_scorer_edges() -> dict | None:
     """scorer_odds_raw.json -> scorer_edges.json (pid-keyed, advisor-ready).
 
     All fragile work happens HERE, once per fetch, inspectable in the
-    artifact: market full name -> board pid and -> understat rate, both via
+    artifact: market full name -> board pid and -> the player's own scoring
+    record at the club (the match record, this season and the last), both via
     the same 3-tier folded-name ladder (_avail_lookup) scoped to the event's
     two clubs. Ambiguity fails open — an unmatched price is dropped, never
     guessed."""
@@ -1257,12 +1263,7 @@ def build_scorer_edges() -> dict | None:
     for pl in board["players"]:
         if pl.get("status") != "DEPARTED":
             brows_by_team.setdefault(NT(pl["team"]), []).append(pl)
-    us = pd.read_parquet(ROOT / "data" / "parsed" / "understat_players.parquet",
-                         columns=["league", "season", "team", "player",
-                                  "matches", "goals"])
-    us = us[(us.league == "ITA-Serie A")
-            & (us.season.isin(_us_seasons()))].copy()
-    us["tnorm"] = [NT(t) for t in us.team]
+    us = _scoring_record()
     by_pid: dict = {}
     matches_out = []
     for eid, ev in (raw.get("events") or {}).items():
@@ -1342,20 +1343,60 @@ def build_scorer_edges() -> dict | None:
     return out
 
 
-def _us_seasons() -> list[str]:
-    """Current + previous season tags in understat format, derived from
-    SEASON ('2026-27' -> ['2025-2026', '2026-2027']) — never a literal."""
-    y1 = int("20" + SEASON.split("-")[0][-2:]) if len(SEASON.split("-")[0]) == 2 \
-        else int(SEASON.split("-")[0])
+def _record_seasons() -> list[str]:
+    """Last season and the one being played as the match record writes them
+    (['2025-2026', '2026-2027']), from the calendar: never a literal."""
+    y1 = int(get_current_season()[:4])
     return [f"{y1 - 1}-{y1}", f"{y1}-{y1 + 1}"]
 
 
-def _scorer_by_pid() -> dict[int, dict]:
+def _scoring_record() -> pd.DataFrame:
+    """One row per player per club: matches played and goals scored for that
+    club this season and the last, from the match record (tnorm, player,
+    matches, goals). A man listed in a squad who did not come on has not
+    played a match.
+
+    Until 2026-12-05 this was Understat's season table, a file that has not
+    existed since the rebuild: every build raised FileNotFoundError inside the
+    scheduler's guard and the edges on file stayed the ones of 20 September."""
+    rows = pd.read_parquet(
+        ROOT / "data" / "external" / "sofascore" / "player_match_stats.parquet",
+        columns=["season", "team", "player_name", "minutes", "goals"])
+    rows = rows[rows.season.isin(_record_seasons()) & (rows.minutes.fillna(0) > 0)]
+    out = (rows.assign(tnorm=[NT(t) for t in rows.team])
+           .groupby(["tnorm", "player_name"], as_index=False)
+           .agg(matches=("minutes", "size"), goals=("goals", "sum")))
+    return out.rename(columns={"player_name": "player"})
+
+
+# An edge is the price of ONE match: it stands until that match has been played.
+SCORER_MATCH_H = 3.0
+
+
+def _scorer_by_pid(now: datetime | None = None) -> dict[int, dict]:
+    """The edges of the matches still to be played, by board pid.
+
+    The file is rebuilt when a price is fetched and kept until the next one.
+    Read whole, it put the price of a September match on this week's row (the
+    tilt, the market's goal rate, and the penalty premium dropped) for as long
+    as no newer price arrived: two and a half months without an Odds API key."""
     try:
         d = json.loads(SCORER_EDGES.read_text())
-        return {int(k): v for k, v in (d.get("by_pid") or {}).items()}
     except (OSError, ValueError):
         return {}
+    now = now or datetime.now(UTC)
+    to_play: set[str] = set()
+    for match in d.get("matches") or []:
+        try:
+            kickoff = datetime.fromisoformat(str(match.get("commence")).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if kickoff.tzinfo is None:
+            kickoff = kickoff.replace(tzinfo=UTC)
+        if now < kickoff + timedelta(hours=SCORER_MATCH_H):
+            to_play |= {NT(match.get("home") or ""), NT(match.get("away") or "")}
+    return {int(k): v for k, v in (d.get("by_pid") or {}).items()
+            if NT(v.get("team") or "") in to_play}
 
 
 def _scorer_age_h() -> float | None:

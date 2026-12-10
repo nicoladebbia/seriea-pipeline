@@ -159,6 +159,11 @@ def add_situational_xg_features(feature_df: pd.DataFrame) -> pd.DataFrame:
     if len(matrix) == 0:
         log.warning("Situational xG: no matches joined")
         return feature_df
+    # unplayed fixtures have no shots, so no row to roll onto: see fixture_team_rows
+    from features.shot_level_xg import fixture_team_rows
+    fixtures = fixture_team_rows(feature_df, set(matrix["match_id"].astype(str)))
+    if len(fixtures):
+        matrix = pd.concat([matrix, fixtures], ignore_index=True)
     rolled = _rolling_team_shares(matrix)
     pivoted = _pivot_home_away(rolled)
     before = len(feature_df.columns)

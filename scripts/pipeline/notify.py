@@ -32,6 +32,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -43,7 +44,7 @@ from scripts.utils.match_timing import now_local, now_utc, to_utc
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 
-from config.settings import atomic_write_json
+from config.settings import atomic_write_json, env_value
 
 log = logging.getLogger("notify")
 
@@ -65,7 +66,7 @@ VALID_CATEGORIES = {"system", "betting", "live", "retrain", "alert"}
 # Controls delivery behavior: sound, batching, quiet hours bypass.
 
 PRIORITY_URGENT = "urgent"    # Goal on active bet, drawdown, critical error
-PRIORITY_NORMAL = "normal"    # Settlements, value bets, parlays, retrain
+PRIORITY_NORMAL = "normal"    # Settlements, value bets, retrain
 PRIORITY_LOW = "low"          # Pipeline status, odds snapshots, system info
 
 # Map (category, level) -> priority. Specific overrides in notification functions.
@@ -128,12 +129,12 @@ class TgMsg:
 
     Usage:
         msg = (TgMsg()
-            .title("Parlays Ready")
-            .line("3 new picks generated")
+            .title("Bet slip")
+            .line("1 bet selected")
             .sep()
-            .card("Pick #1", ["Milan DC X2 @3.15", "Roma Away +1 @2.02"])
-            .kv("Combined", "6.84x")
-            .kv("Hit rate", "30.7%")
+            .card("Inter vs Torino", ["Over 2.5 @2.02", "edge +7.4%"])
+            .kv("Stake", "EUR 10")
+            .kv("Book", "Pinnacle")
             .build())
     """
 
@@ -360,20 +361,9 @@ def _sending_suppressed() -> bool:
 
 
 def _load_env_key(name: str) -> str:
-    """Load a key from os.environ or .env file."""
-    val = os.environ.get(name)
-    if val:
-        return val
-    env_file = PROJECT_ROOT / ".env"
-    if env_file.exists():
-        with open(env_file) as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, _, v = line.partition("=")
-                    if k.strip() == name:
-                        return v.strip()
-    return ""
+    """A key from the environment, else from the .env file as it stands now
+    (`config.settings.env_value`: the one rule, never the file in a test)."""
+    return env_value(name)
 
 
 # ---------------------------------------------------------------------------
@@ -650,6 +640,21 @@ def _telegram_configured() -> bool:
     return bool(_load_env_key("TELEGRAM_BOT_TOKEN") and _load_env_key("TELEGRAM_CHAT_ID"))
 
 
+# Why the last Telegram send failed, as one phrase; "" when nothing failed.
+# Telegram's own words (401 Unauthorized, 400 chat not found), never the request:
+# the URL holds the token.
+_LAST_TELEGRAM_FAILURE = ""
+
+
+def _telegram_refusal(code: int, body: str) -> str:
+    """What Telegram said when it refused a send."""
+    try:
+        said = json.loads(body).get("description", "")
+    except (ValueError, AttributeError):
+        said = ""
+    return f"Telegram answered {code}" + (f": {said}" if said else "")
+
+
 def _notify_telegram(message: str, title: str, level: str = "info",
                      priority: str = PRIORITY_NORMAL,
                      html: bool = False,
@@ -667,6 +672,7 @@ def _notify_telegram(message: str, title: str, level: str = "info",
 
     Silently skips if TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID are not set.
     """
+    global _LAST_TELEGRAM_FAILURE
     if _sending_suppressed():
         return False
     token = _load_env_key("TELEGRAM_BOT_TOKEN")
@@ -674,6 +680,7 @@ def _notify_telegram(message: str, title: str, level: str = "info",
 
     if not token or not chat_id:
         return False
+    _LAST_TELEGRAM_FAILURE = ""
 
     emoji = _LEVEL_EMOJI.get(level, _LEVEL_EMOJI["info"])
 
@@ -737,6 +744,7 @@ def _notify_telegram(message: str, title: str, level: str = "info",
                         chunk_ok = True
                         break
                     log.warning("Telegram returned HTTP %d (attempt %d)", resp.status, attempt + 1)
+                    _LAST_TELEGRAM_FAILURE = f"Telegram answered {resp.status}"
             except urllib.error.HTTPError as e:
                 body = ""
                 try:
@@ -744,13 +752,16 @@ def _notify_telegram(message: str, title: str, level: str = "info",
                 except Exception:
                     pass
                 log.warning("Telegram HTTP error %d (attempt %d): %s", e.code, attempt + 1, body)
+                _LAST_TELEGRAM_FAILURE = _telegram_refusal(e.code, body)
                 if e.code == 429:
                     _time.sleep(5)
                     continue
             except urllib.error.URLError as e:
                 log.warning("Telegram connection error (attempt %d): %s", attempt + 1, e.reason)
+                _LAST_TELEGRAM_FAILURE = f"Telegram could not be reached ({e.reason})"
             except Exception as e:
                 log.warning("Telegram notification failed (attempt %d): %s", attempt + 1, e)
+                _LAST_TELEGRAM_FAILURE = f"the send raised {type(e).__name__}"
 
             if attempt < 2:
                 _time.sleep(2 ** attempt)
@@ -857,8 +868,82 @@ def notify(message: str, title: str = "SerieAI", level: str = "info",
     return results
 
 
-def notify_status() -> dict:
-    """Return configuration status for each notification channel."""
+TEST_TITLE = "SerieAI Test"
+
+# Why a test card did or did not go out on a channel, in a person's words.
+_TEST_OUTCOMES = {
+    "sent": "sent",
+    "not_configured": "not set up: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID go in .env",
+    "muted": "not sent: every notification is muted in the notification settings",
+    "channel_off": "not sent: this channel is switched off in the notification settings",
+    "failed": "the send failed: the log has the reason",
+    "suppressed": "not sent: sending is switched off in this process (NOTIFY_DISABLED, or a test run)",
+}
+
+
+def send_test(message: str) -> dict:
+    """One card on every channel, for a person asking whether a card can arrive.
+
+    Per channel: ``configured``, ``sent``, ``why`` (a key of ``_TEST_OUTCOMES``)
+    and ``detail`` (the sentence; for a refused Telegram send, Telegram's words).
+
+    Until 2026-12-07 the test was an ordinary ``notify()`` in the ``system``
+    category, which is off on Telegram by default: on a default install it could
+    not reach Telegram at all. The command line then said "the message failed to
+    send, check your token" over a token that worked, and the dashboard's button
+    said "Sent!" whatever came back. A test asks no category and no quiet hours
+    (the person is at the screen). The global mute and a channel switched off
+    are the person's own settings: they hold, and are given as the reason.
+    """
+    global _LAST_TELEGRAM_FAILURE
+    _LAST_TELEGRAM_FAILURE = ""     # the reason given below is this send's, never an earlier card's
+    suppressed = _sending_suppressed()
+    prefs = load_preferences()
+    configured = {"macos": True, "telegram": _telegram_configured()}
+    senders = {
+        "macos": lambda: _notify_macos(message, TEST_TITLE),
+        "telegram": lambda: _notify_telegram(message, TEST_TITLE, "info", priority=PRIORITY_NORMAL),
+    }
+    out: dict = {}
+    for channel, send in senders.items():
+        detail = ""
+        if suppressed:
+            why = "suppressed"
+        elif not configured[channel]:
+            why = "not_configured"
+        elif prefs.get("mute_all", False):
+            why = "muted"
+        elif not prefs.get("channels", {}).get(channel, True):
+            why = "channel_off"
+        elif send():
+            why = "sent"
+        else:
+            why = "failed"
+            if channel == "telegram" and _LAST_TELEGRAM_FAILURE:
+                detail = f"the send failed: {_LAST_TELEGRAM_FAILURE}"
+        out[channel] = {
+            "configured": configured[channel],
+            "sent": why == "sent",
+            "why": why,
+            "detail": detail or _TEST_OUTCOMES[why],
+        }
+    if not suppressed:
+        try:
+            _record_history(TEST_TITLE, message, "info", "system",
+                            {channel: result["sent"] for channel, result in out.items()})
+        except Exception as exc:
+            log.warning("The test card is not in the notification history: %s", exc)
+    return out
+
+
+def notify_status(check_connection: bool = False) -> dict:
+    """Return configuration status for each notification channel.
+
+    Configuration only (is a token and a chat id set, when did a card last go)
+    unless ``check_connection``: that asks Telegram's ``getMe``, another site, and
+    is the person's button on the System page. The page polls this every minute
+    and a poll opens no site (the dashboard's rule), so the default never does.
+    """
     tg_info: dict = {
         "configured": _telegram_configured(),
         "detail": (
@@ -867,22 +952,25 @@ def notify_status() -> dict:
         ),
     }
 
-    # Enrich Telegram status with bot username via getMe
     if _telegram_configured():
-        try:
-            token = _load_env_key("TELEGRAM_BOT_TOKEN")
-            url = f"https://api.telegram.org/bot{token}/getMe"
-            req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                if data.get("ok"):
-                    bot = data.get("result", {})
-                    tg_info["bot_username"] = bot.get("username", "")
-                    tg_info["connection"] = "ok"
-                else:
-                    tg_info["connection"] = "error"
-        except Exception:
-            tg_info["connection"] = "unreachable"
+        if check_connection:
+            # the bot's username and whether Telegram answers, via getMe
+            try:
+                token = _load_env_key("TELEGRAM_BOT_TOKEN")
+                url = f"https://api.telegram.org/bot{token}/getMe"
+                req = urllib.request.Request(url, method="GET")
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    if data.get("ok"):
+                        bot = data.get("result", {})
+                        tg_info["bot_username"] = bot.get("username", "")
+                        tg_info["connection"] = "ok"
+                    else:
+                        tg_info["connection"] = "error"
+            except Exception:
+                tg_info["connection"] = "unreachable"
+        else:
+            tg_info["connection"] = "not_checked"
 
         # Find last successful Telegram send from history
         try:
@@ -1029,7 +1117,6 @@ def _league_badge(match_or_bet: dict = None, match_key: str = "") -> str:
 
 
 
-_LEAGUE_ORDER = ("serie_a", "premier_league")
 _LEAGUE_BADGE_MAP = {
     "serie_a": "\U0001f1ee\U0001f1f9",  # 🇮🇹
     "premier_league": "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",  # 🏴󠁧󠁢󠁥󠁮󠁧󠁿
@@ -1389,27 +1476,40 @@ def notify_order_ticket(bets: list[dict]) -> dict:
     )
 
 
-def notify_no_action(matches: list[str]) -> dict:
-    """T-30 ran for these imminent matches and journaled nothing — say so.
+def notify_no_action(matches: list[str], on_paper: dict[str, list[str]] | None = None) -> dict:
+    """T-30 ran for these imminent matches and journaled no real bet: say so,
+    and say which of "nothing cleared the bar" and "selected, on paper" it was.
 
     Silence is indistinguishable from a dead chain; this one line is the
-    difference between trust and doubt at 20:15 on a match night.
+    difference between trust and doubt at 20:15 on a match night. ``on_paper``
+    is the engine's paper selections per match, each with its reason (the
+    market has not beaten the price, a price nobody can take, the risk gates):
+    until 2026-12-06 a match with a paper selection read "nothing cleared the
+    bar", which is what a paused book would have said as well.
     """
     if not matches:
         return {}
+    on_paper = {m: lines for m, lines in (on_paper or {}).items() if m in matches and lines}
     listed = ", ".join(matches[:4]) + (f" +{len(matches) - 4}" if len(matches) > 4 else "")
-    msg = f"T-30 ran for {listed}: no edge cleared the bar. No bets."
+    if on_paper:
+        n_paper = sum(len(lines) for lines in on_paper.values())
+        msg = f"T-30 ran for {listed}: no real bets, {n_paper} selection(s) on paper."
+    else:
+        msg = f"T-30 ran for {listed}: no edge cleared the bar. No bets."
 
     tg = TgMsg()
     tg.blank()          # header comes from _notify_telegram; see notify_market_promotion
-    tg.line("The chain ran. Nothing cleared the bar.")
+    tg.line("The chain ran. No real money on these." if on_paper else "The chain ran. Nothing cleared the bar.")
     tg.blank()
     for m in matches[:6]:
         tg.raw(f"  · {_html_escape(m)}")
+        for line in on_paper.get(m, [])[:3]:
+            tg.raw(f"      {_html_escape(line)}")
     if len(matches) > 6:
         tg.italic(f"  +{len(matches) - 6} more")
     tg.blank()
-    tg.italic("A quiet slate is a decision, not a failure.")
+    tg.italic("A paper selection is graded like a bet and stakes nothing." if on_paper
+              else "A quiet slate is a decision, not a failure.")
 
     return notify(msg, title="T-30: no bets", level="info", category="betting",
                   priority=PRIORITY_NORMAL, tg_html=tg.build())
@@ -1453,15 +1553,17 @@ def notify_market_promotion(transitions: list[dict]) -> dict:
     CLAUDE.md calls the gate "the product" and it pushed nothing until now.
 
     Each transition: {kind, market, reason, n, roi_pct, z}. `kind` is one of
-    "promoted" | "demoted" | "stake_up" | "stake_down".
+    "promoted" | "demoted" | "stake_up" | "stake_down" | "to_real" | "to_paper".
     """
     if not transitions:
         return {}
 
     icons = {"promoted": "\U0001f7e2", "demoted": "\U0001f534",
-             "stake_up": "⬆️", "stake_down": "⬇️"}
+             "stake_up": "⬆️", "stake_down": "⬇️",
+             "to_real": "💶", "to_paper": "📝"}
     words = {"promoted": "PROMOTED to real stakes", "demoted": "DEMOTED to paper",
-             "stake_up": "full stake unlocked", "stake_down": "stake halved"}
+             "stake_up": "full stake unlocked", "stake_down": "stake halved",
+             "to_real": "real stakes on", "to_paper": "back to paper"}
 
     head = ", ".join(f"{t['market']} {words.get(t['kind'], t['kind'])}" for t in transitions[:3])
     msg = f"Market gate moved: {head}"
@@ -1486,7 +1588,7 @@ def notify_market_promotion(transitions: list[dict]) -> dict:
         tg.blank()
     tg.italic("The gate decided this from the settled record. Nobody edited a number.")
 
-    level = "warning" if any(t.get("kind") in ("demoted", "stake_down") for t in transitions) else "success"
+    level = "warning" if any(t.get("kind") in ("demoted", "stake_down", "to_paper") for t in transitions) else "success"
     return notify(msg[:250], title="Market gate moved", level=level,
                   category="alert", priority=PRIORITY_URGENT, tg_html=tg.build())
 
@@ -1804,11 +1906,6 @@ def notify_goal(match_key: str, scorer: str, team: str,
                 if commentary:
                     tg.raw(f"   {_html_escape(commentary)}")
 
-            # Parlay tracking
-            for pl in b.get("parlay_legs", []):
-                tg.raw(f"   \u2514 {_html_escape(pl['parlay_id'])} "
-                       f"leg {pl['leg_index']+1}/{pl['total_legs']}")
-
     elif has_bet:
         tg.blank()
         if "over" in bet_selection.lower():
@@ -1860,14 +1957,13 @@ def notify_goal(match_key: str, scorer: str, team: str,
 def notify_full_time(match_key: str, home_score: int, away_score: int,
                      had_bet: bool = False, bet_won: bool | None = None,
                      bet_profit: float = 0, bet_context: dict = None) -> dict:
-    """Send a rich full-time notification with per-bet P&L and parlay tracking."""
+    """Send a rich full-time notification with per-bet P&L."""
 
     has_bets = (bet_context and bet_context.get("has_bets")) or had_bet
 
     if bet_context and bet_context.get("has_bets"):
         net = 0.0
         any_won = any_lost = False
-        parlay_outcomes = {}
 
         tg = TgMsg()
 
@@ -1880,14 +1976,6 @@ def notify_full_time(match_key: str, home_score: int, away_score: int,
             elif won is False:
                 any_lost = True
                 net -= b["stake"]
-            for pl in b.get("parlay_legs", []):
-                pid = pl["parlay_id"]
-                if pid not in parlay_outcomes:
-                    parlay_outcomes[pid] = {"cat": pl["category"], "won": 0, "lost": 0, "total": pl["total_legs"]}
-                if won is True:
-                    parlay_outcomes[pid]["won"] += 1
-                elif won is False:
-                    parlay_outcomes[pid]["lost"] += 1
 
         if any_won and not any_lost:
             opener = "Full time \u2014 bets won."
@@ -1915,17 +2003,6 @@ def notify_full_time(match_key: str, home_score: int, away_score: int,
 
         tg.blank()
         tg.pnl(net, label="Match P&L")
-
-        # Parlay impact
-        for pid, po in parlay_outcomes.items():
-            if po["lost"] > 0:
-                tg.raw(f"\n\U0001f4a5 <b>{_html_escape(pid)}</b>: leg lost \u2192 <b>parlay busted</b>")
-            elif po["won"] > 0:
-                remaining = po["total"] - po["won"]
-                if remaining == 0:
-                    tg.raw(f"\n\U0001f389 <b>{_html_escape(pid)}</b>: all legs hit \u2192 <b>PARLAY WON!</b>")
-                else:
-                    tg.raw(f"\n\u2705 <b>{_html_escape(pid)}</b>: leg hit \u2192 {remaining} leg{'s' if remaining > 1 else ''} remaining")
 
         mac_msg = f"{opener} {match_key} {home_score}-{away_score} | {'+' if net >= 0 else ''}\u20ac{net:.2f}"
 
@@ -1964,55 +2041,64 @@ def notify_full_time(match_key: str, home_score: int, away_score: int,
                   priority=PRIORITY_URGENT if had_bet else PRIORITY_NORMAL)
 
 
-def notify_retrain(mode: str, matchweek: int, promoted: bool,
-                   old_ll: float = 0, new_ll: float = 0, reason: str = "") -> dict:
-    """Send a coaching-style retrain notification."""
-    if promoted:
-        improved = new_ll < old_ll - 0.005
-        if improved:
-            msg = f"MW {matchweek} data is in. Retrained the model and it got sharper.\n\n"
-            msg += f"Log-loss: {old_ll:.4f} -> {new_ll:.4f} ({reason})\n"
-            msg += "Next matchweek's predictions will use the upgraded model."
-        else:
-            msg = f"MW {matchweek} done. Retrained the model — performance is steady.\n\n"
-            msg += f"Log-loss: {new_ll:.4f} ({reason})\n"
-            msg += "Model promoted. Predictions are fresh."
+_RETRAIN_MODEL_NAMES = (
+    ("no_odds", "1X2 model"),
+    ("xg", "Goal models (xG)"),
+    ("over_under", "Over/Under models"),
+)
+
+
+def _retrain_verdict(key: str, model: dict) -> tuple[str, str]:
+    """(verdict, why) of one model of the matchweek retrain, in plain words."""
+    if model.get("error"):
+        return "FAILED", str(model["error"])[:160]
+    if key == "over_under" and model.get("lines"):
+        words = {"promoted": "new model in use", "held": "kept the current one",
+                 "would_promote": "would be replaced (dry run)", "would_hold": "would be kept (dry run)"}
+        return ", ".join(f"{line}: {words.get(v, v)}" for line, v in model["lines"].items()), ""
+    if model.get("promoted"):
+        return "new model in use", str(model.get("reason") or "")
+    if model.get("would_promote"):
+        return "would be replaced (dry run)", str(model.get("reason") or "")
+    if model.get("held"):
+        return "kept the current one", str(model.get("reason") or "")
+    return "unchanged", str(model.get("reason") or "")
+
+
+def notify_retrain(matchweek: int, models: dict, error: str | None = None, dry_run: bool = False) -> dict:
+    """The matchweek retrain's card: what happened to each of the three served models.
+
+    ``models`` is weekly_retrain's per-model result (``promoted`` / ``held`` +
+    ``reason`` / ``error``). A model whose candidate was held is the gate
+    working, not a problem; the card is a warning only when a trainer failed.
+    """
+    rows = [(label, *_retrain_verdict(key, models[key])) for key, label in _RETRAIN_MODEL_NAMES if key in models]
+    failed = [label for label, verdict, _ in rows if verdict == "FAILED"]
+    released = any(m.get("promoted") for m in models.values())
+    if failed or (error and not rows):
+        headline = "A model could not be retrained: " + (", ".join(failed) or str(error)) + "."
+        level = "error"
+    elif released:
+        headline = "Retrained on the finished matchweek. Predictions now use the new models."
         level = "success"
     else:
-        msg = f"MW {matchweek} retrain ran but the new model wasn't better.\n\n"
-        msg += f"{reason}\n"
-        msg += "Keeping the current model. No action needed."
-        level = "warning"
+        headline = "Retrained on the finished matchweek. No candidate beat what is in use: nothing changed."
+        level = "info"
+    if dry_run:
+        headline = "Dry run: nothing was replaced. " + headline
 
-    title = f"Retrain: MW {matchweek} {'upgraded' if promoted else 'unchanged'}"
-
+    msg = headline + "\n" + "\n".join(
+        f"{label}: {verdict}" + (f" ({why})" if why else "") for label, verdict, why in rows
+    )
     tg = TgMsg()
-    if promoted:
-        tg.title(f"MW {matchweek} — model promoted", emoji="\U0001f504")
+    tg.line(headline)
+    if rows:
         tg.blank()
-        if new_ll < old_ll - 0.005:
-            tg.line("Retrained and it got sharper.")
-            tg.blank()
-            tg.kv("Log-loss", f"{old_ll:.4f} → {new_ll:.4f}")
-        else:
-            tg.line("Retrained — performance is steady.")
-            tg.blank()
-            tg.kv("Log-loss", f"{new_ll:.4f}")
-        if reason:
-            tg.kv("Reason", reason)
-        tg.blank()
-        tg.italic("Next matchweek's predictions use the upgraded model.")
-    else:
-        tg.title(f"MW {matchweek} — model unchanged", emoji="\U0001f7e1")
-        tg.blank()
-        tg.line("Retrain ran. The new model wasn't better.")
-        if reason:
-            tg.blank()
-            tg.kv("Reason", reason)
-        tg.blank()
-        tg.italic("Keeping the current model. No action needed.")
-
-    return notify(msg, title=title, level=level, category="retrain",
+    for label, verdict, why in rows:
+        tg.kv(label, verdict)
+        if why:
+            tg.italic(why[:200])
+    return notify(msg, title=f"Retrain: matchweek {matchweek}", level=level, category="retrain",
                   tg_html=tg.build())
 
 
@@ -2056,6 +2142,78 @@ def _chain_armed_check() -> list:
     return checks
 
 
+PICKS_MAX_AGE_H = 48
+
+
+def pick_headlines(doc, day: str, limit: int = 6, now: datetime | None = None) -> list[str]:
+    """The digest's "best angles" lines for ``day``: the pick engine's headline
+    of each match (picks.json: a VALUE or a LEAN whose edge is inside the band),
+    in the engine's own order. Empty for a file older than PICKS_MAX_AGE_H or
+    one nobody can date: a pick is a price, and an old price is not an angle.
+
+    Until 2026-12-05 these lines came from a second ranking inside the betting
+    engine (best edge against the best price on offer over every line of the
+    goal ladder, each called "validated"); the pick engine reads the measured
+    tier of every row and is the one /picks shows.
+    """
+    if not isinstance(doc, dict):
+        return []
+    try:
+        gen = datetime.fromisoformat(str(doc.get("generated_at") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return []
+    if gen.tzinfo is None:
+        gen = gen.replace(tzinfo=UTC)
+    at = now or datetime.now(UTC)
+    if (at - gen).total_seconds() > PICKS_MAX_AGE_H * 3600:
+        return []
+    from scripts.betting.betting_unified import price_is_takeable
+
+    rows = []
+    for pk in doc.get("picks") or []:
+        best = pk.get("pick") if isinstance(pk, dict) else None
+        if not isinstance(best, dict) or not str(pk.get("date") or "").startswith(day):
+            continue
+        # A VALUE pick is the betting engine's own selection: its band was the
+        # engine's to check and the row carries no ``in_band`` (the first
+        # version asked every pick for it and so dropped exactly the real bets).
+        if pk.get("label") != "VALUE" and not (pk.get("label") == "LEAN" and best.get("in_band")):
+            continue
+        who = f"{best['player']} " if best.get("player") else ""
+        edge = best.get("edge_pct")
+        tail = f" (edge {edge:+.1f}%)" if isinstance(edge, int | float) else ""
+        money = "" if pk.get("label") == "VALUE" else " · paper"
+        if money and not price_is_takeable(str(best.get("priced_at") or ""), at, str(best.get("price_source") or ""))[0]:
+            # a sample published a day ago, or a price nobody dated (the gate's
+            # own rule, the one the /picks card asks at every render)
+            money += ", indicative price"
+        rows.append(
+            f"    • {_html_escape(str(pk.get('match')))}: {_html_escape(who)}"
+            f"{_html_escape(str(best.get('bet_type')))} {_html_escape(str(best.get('selection')))}"
+            f" @ {best.get('odds')}{tail}{money}"
+        )
+    if not rows:
+        return []
+    return ["  <b>\U0001f3af Best angles</b> (/picks for all):", *rows[:limit]]
+
+
+def _digest_slip() -> dict:
+    """The engine's slip (data/upcoming/unified_bet_slip.json), its selected
+    bets under ``recommended_singles`` as the digest reads them.
+
+    Until 2026-12-06 the digest took "the freshest" of that file and
+    data/betting/betting_slip.json, a slip of an engine deleted long ago whose
+    last copy was written on 2026-02-09: a unified slip that carried no
+    ``generated_at`` (or could not be read) had the digest list February's
+    bets as tomorrow's. One engine writes a slip; there is no second to read.
+    """
+    loaded = _load_json_safe(DATA_DIR / "upcoming" / "unified_bet_slip.json", {})
+    slip = dict(loaded) if isinstance(loaded, dict) else {}
+    if "recommended_singles" not in slip and "selected_bets" in slip:
+        slip["recommended_singles"] = slip["selected_bets"]
+    return slip
+
+
 def notify_daily_digest() -> dict:
     """Generate and send end-of-day betting summary.
 
@@ -2066,7 +2224,7 @@ def notify_daily_digest() -> dict:
       - Rolling ROI (last 50 settled) <- history.json sorted by settled_at
       - Tomorrow's matches       <- upcoming/predictions.json (Serie A)
                                     + upcoming/predictions_premier_league.json
-      - Tomorrow's value bets    <- betting/betting_slip.json .recommended_singles
+      - Tomorrow's value bets    <- upcoming/unified_bet_slip.json .selected_bets (the engine's slip)
       - Was today a match day?   <- parsed/matches.parquet + matches_epl.parquet
       - Systems block            <- monitoring/scheduler_state.json,
                                     monitoring/health_status.json
@@ -2102,37 +2260,15 @@ def notify_daily_digest() -> dict:
     except Exception as e:
         log.warning("ledger.get_history_view failed, falling back to file: %s", e)
         history = _load_json(DATA_DIR / "betting" / "history.json", default=[])
-    predictions_sa = _load_json(DATA_DIR / "upcoming" / "predictions.json")
-    predictions_epl = _load_json(DATA_DIR / "upcoming" / "predictions_premier_league.json")
-    # Prefer the unified slip (refreshed every morning by the pipeline) over the
-    # legacy betting_slip.json which can sit stale for weeks. Normalize the
-    # picks list under `recommended_singles` so the rest of the digest works
-    # without further changes.
-    unified_slip_path = DATA_DIR / "upcoming" / "unified_bet_slip.json"
-    legacy_slip_path = DATA_DIR / "betting" / "betting_slip.json"
-    slip_unified = _load_json(unified_slip_path) if unified_slip_path.exists() else {}
-    slip_legacy = _load_json(legacy_slip_path) if legacy_slip_path.exists() else {}
+    # One predictions file per ACTIVE league (Serie A owns the bare name). An
+    # inactive league's leftover file never reaches the digest.
+    from config.leagues import ACTIVE_LEAGUES, active_league_files
 
-    def _slip_age_h(s):
-        gen = (s.get("generated_at") if isinstance(s, dict) else None) or ""
-        if not gen:
-            return float("inf")
-        try:
-            dt = datetime.fromisoformat(str(gen).replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=UTC)
-            return (datetime.now(UTC) - dt).total_seconds() / 3600
-        except Exception:
-            return float("inf")
-
-    # Pick the freshest slip
-    if _slip_age_h(slip_unified) <= _slip_age_h(slip_legacy):
-        slip = dict(slip_unified)
-        # Unified file uses `selected_bets`; alias to `recommended_singles`
-        if "recommended_singles" not in slip and "selected_bets" in slip:
-            slip["recommended_singles"] = slip["selected_bets"]
-    else:
-        slip = slip_legacy
+    prediction_sources = [
+        (_load_json(DATA_DIR / "upcoming" / fname), league_key)
+        for league_key, fname in zip(ACTIVE_LEAGUES, active_league_files("predictions"))
+    ]
+    slip = _digest_slip()
 
     # ---------- Bankroll (ledger is the single source of truth) ----------
     _br = _get_bankroll_context()
@@ -2178,10 +2314,7 @@ def notify_daily_digest() -> dict:
     # NOT parsed/matches.parquet — that's PAST-only and lags by days.
     today_matches: list[dict] = []
     seen_keys: set = set()  # dedup across sources
-    for src, league_tag in (
-        (predictions_sa, "serie_a"),
-        (predictions_epl, "premier_league"),
-    ):
+    for src, league_tag in prediction_sources:
         for p in (src.get("predictions", []) if isinstance(src, dict) else []):
             if (p.get("date") or "").startswith(today_str):
                 key = (p.get("home_team", ""), p.get("away_team", ""))
@@ -2266,12 +2399,12 @@ def notify_daily_digest() -> dict:
 
     # ---------- Tomorrow's matches (SA + EPL merged) ----------
     tomorrow_matches: list[dict] = []
-    for src, league_tag in ((predictions_sa, "serie_a"), (predictions_epl, "premier_league")):
+    for src, league_tag in prediction_sources:
         for p in (src.get("predictions", []) if isinstance(src, dict) else []):
             if (p.get("date") or "").startswith(tomorrow_str):
                 tomorrow_matches.append({**p, "league": p.get("league", league_tag)})
 
-    # Tomorrow's value bets from betting_slip.json (recommended_singles is authoritative)
+    # Tomorrow's value bets: the engine's slip (see _digest_slip)
     slip_rec = slip.get("recommended_singles", []) if isinstance(slip, dict) else []
     # Slip staleness: compute age of the last slip write. >48h = show warning
     # instead of pretending entries are current (matters when the pipeline
@@ -2456,23 +2589,10 @@ def notify_daily_digest() -> dict:
         # tomorrow's candidates don't exist until tomorrow's morning run.
         tg.raw("  <i>Candidates generate tomorrow morning; selections arrive "
                "on the T-30 ticket.</i>")
-        # Best angle per tomorrow match — the edge-ranked advisory the slip
-        # carries (in-band only; real money still commits at T-30, edge-gated).
-        try:
-            _bp = (slip.get("best_picks") or []) if isinstance(slip, dict) else []
-            _bp_tmrw = [pk for pk in _bp
-                        if (pk.get("date") or "").startswith(tomorrow_str)
-                        and (pk.get("best") or {}).get("in_band")]
-            if _bp_tmrw and not slip_is_stale:
-                tg.raw("  <b>\U0001f3af Best angles</b> (advisory — /picks for all):")
-                for pk in _bp_tmrw[:6]:
-                    b = pk["best"]
-                    tg.raw(f"    • {_html_escape(str(pk.get('match')))}: "
-                           f"{_html_escape(str(b.get('market')))} "
-                           f"{_html_escape(str(b.get('selection')))} @ {b.get('odds')} "
-                           f"(edge {b.get('edge_pct', 0):+.1f}%)")
-        except Exception as e:
-            log.debug("Digest best-picks section failed: %s", e)
+        # Best angle per tomorrow match: the pick engine's own headline
+        # (picks.json, in band only). Paper; real money commits at T-30.
+        for line in pick_headlines(_load_json(DATA_DIR / "upcoming" / "picks.json"), tomorrow_str):
+            tg.raw(line)
     elif next_bet_date:
         tg.raw(f"\n\U0001f4c5 <b>Next card:</b> {_html_escape(next_bet_date)}")
     else:
@@ -2570,8 +2690,11 @@ def notify_daily_digest() -> dict:
 # CLI: test mode
 # ---------------------------------------------------------------------------
 
-def _test():
-    """Send a test notification on all channels and print results."""
+def _test() -> int:
+    """Send a test notification on all channels and print results.
+
+    The exit code is 1 when a channel that is set up did not take the card.
+    """
     import argparse
 
     parser = argparse.ArgumentParser(description="Test notification channels")
@@ -2592,7 +2715,7 @@ def _test():
         for channel, ok in results.items():
             icon = "OK" if ok else "SKIP"
             print(f"  [{icon}] {channel}")
-        return
+        return 0
 
     print("Notification channel status:")
     status = notify_status()
@@ -2602,25 +2725,20 @@ def _test():
     print()
 
     print(f"Sending test notification: \"{args.message}\"")
-    results = notify(args.message, title="SerieAI Test", level="info")
+    results = send_test(args.message)
     print()
     print("Results:")
-    for channel, ok in results.items():
-        icon = "OK" if ok else "SKIP"
-        print(f"  [{icon}] {channel}")
+    for channel, result in results.items():
+        icon = "OK" if result["sent"] else "--"
+        print(f"  [{icon}] {channel}: {result['detail']}")
 
-    if results.get("telegram"):
-        print("\nTelegram message sent -- check your Telegram app.")
-    elif _telegram_configured():
-        print("\nTelegram is configured but the message failed to send.")
-        print("Check your TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env")
-    else:
-        print("\nTelegram not configured. To enable:")
-        print("  1. Create a bot via @BotFather on Telegram")
-        print("  2. Get your chat ID via @userinfobot")
-        print("  3. Add to .env:")
-        print("     TELEGRAM_BOT_TOKEN=your_bot_token")
-        print("     TELEGRAM_CHAT_ID=your_chat_id")
+    if results["telegram"]["why"] == "not_configured":
+        print("\nTo set Telegram up:")
+        print("  1. In Telegram: @BotFather > /mybots (or /newbot) > API Token")
+        print("  2. Put it in .env as TELEGRAM_BOT_TOKEN=..., then send your bot any message")
+        print("  3. TELEGRAM_CHAT_ID=... is your own id (@userinfobot shows it)")
+    # a channel that is set up and did not take the card is a failed test
+    return 0 if all(r["sent"] for r in results.values() if r["configured"]) else 1
 
 
 # ---------------------------------------------------------------------------
@@ -2684,56 +2802,6 @@ def notify_loss_streak(streak_count: int, total_loss: float = 0,
         category="alert",
         tg_html=tg.build(),
         priority=PRIORITY_URGENT if severe else PRIORITY_NORMAL,
-    )
-
-
-def notify_clv_degradation(current_clv: float, previous_clv: float,
-                           period: str = "2 weeks",
-                           markets_at_risk: list = None) -> dict:
-    """Alert when CLV edge is declining — early warning for model staleness.
-
-    Fires when rolling CLV drops significantly between periods.
-    """
-    drop = previous_clv - current_clv
-    if drop < 1.5:  # Less than 1.5pp drop — not worth alerting
-        return {}
-
-    if current_clv < 1.0:
-        severity = "critical"
-        coaching = ("CLV near zero — the model's edge over closing lines is almost gone. "
-                    "Consider pausing high-stakes bets until next retrain.")
-    elif drop > 3.0:
-        severity = "warning"
-        coaching = (f"CLV dropped {drop:.1f}pp in {period}. Edge is narrowing. "
-                    "Market may be adapting. Monitor closely.")
-    else:
-        severity = "info"
-        coaching = f"CLV eased {drop:.1f}pp. Normal fluctuation if within {period}."
-
-    mac_msg = (f"CLV Alert: {current_clv:+.1f}% (was {previous_clv:+.1f}%) | "
-               f"Drop: {drop:.1f}pp | {coaching[:60]}")
-
-    tg = TgMsg()
-    tg.title("CLV Edge Degradation", emoji="\U0001f4c9")
-    tg.blank()
-    tg.raw(f"Current: <b>{current_clv:+.2f}%</b> (was {previous_clv:+.2f}%)")
-    tg.raw(f"Drop: <b>{drop:.1f}pp</b> over {_html_escape(period)}")
-    tg.blank()
-    tg.italic(coaching)
-
-    if markets_at_risk:
-        tg.blank()
-        tg.bold("Markets losing edge:")
-        for m in markets_at_risk[:5]:
-            tg.raw(f"  \u26a0\ufe0f {_html_escape(m)}")
-
-    return notify(
-        message=mac_msg,
-        title=f"CLV Drop: {drop:.1f}pp",
-        level="warning" if severity == "warning" else "info",
-        category="alert",
-        tg_html=tg.build(),
-        priority=PRIORITY_URGENT if severity == "critical" else PRIORITY_NORMAL,
     )
 
 
@@ -2926,14 +2994,10 @@ _SCHEDULER_BADGE = {
     "morning":              ("☀️", "Morning Pipeline"),
     "evening":              ("\U0001f30c", "Evening Pipeline"),
     "settlement":           ("\U0001f9fe", "Settlement Run"),
-    "odds-refresh":         ("\U0001f4b1", "Odds Refresh"),
     "health-monitor":       ("\U0001fa7a", "Health Monitor"),
     "pre-kickoff-monitor":  ("⏰", "Pre-Kickoff Watch"),
     "weekly-data-refresh":  ("\U0001f4e6", "Weekly Data Refresh"),
-    "weekly-monitor":       ("\U0001f9ea", "Weekly Monitor"),
     "matchweek-retrain":    ("\U0001f501", "Matchweek Retrain"),
-    "sunday-retrain":       ("\U0001f501", "Sunday Retrain"),
-    "monthly-retrain":      ("\U0001f3af", "Monthly Retrain"),
     "daily-digest":         ("\U0001f4ca", "Daily Digest"),
 }
 
@@ -3314,4 +3378,4 @@ def notify_scheduler_failure(name: str, error: str, attempt: int | None = None,
 
 
 if __name__ == "__main__":
-    _test()
+    sys.exit(_test())

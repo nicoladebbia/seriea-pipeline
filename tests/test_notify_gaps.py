@@ -86,7 +86,7 @@ def test_save_bet_slip_pushes_on_rejection():
     """The WARNING existed; the push did not."""
     src = Path("scripts/betting/betting_unified.py").read_text(encoding="utf-8")
     block = src[src.index("Journal: %d of %d bets NOT recorded"):]
-    block = block[:block.index("Journal: recorded %d of %d bets")]
+    block = block[:block.index("Journal: recorded %d of %d bet(s) due now")]
     assert "notify_journal_rejected" in block
 
 
@@ -277,13 +277,43 @@ def test_builders_send_html_not_the_macos_body(monkeypatch, fn, args):
         f"{fn} ships no HTML markup at all"
 
 
-@pytest.mark.parametrize("promoted", [True, False])
-def test_retrain_card_has_html(monkeypatch, promoted):
+_RETRAIN_MODELS = {
+    "no_odds": {"model": "catboost_no_odds", "promoted": True, "reason": "passed the release gate"},
+    "xg": {"model": "xg_home/xg_away", "promoted": False, "held": True, "reason": "worse than the regressors on file"},
+    "over_under": {"model": "over_under", "promoted": True, "lines": {"1.5": "promoted", "2.5": "held"}},
+}
+
+
+def test_retrain_card_says_what_happened_to_each_served_model(monkeypatch):
+    sent: list[tuple] = []
+    monkeypatch.setattr(N, "notify", lambda *a, **k: sent.append((a, k)) or {})
+    N.notify_retrain(matchweek=3, models=_RETRAIN_MODELS)
+    args, kwargs = sent[0]
+    html = kwargs["tg_html"]
+    assert kwargs["title"] == "Retrain: matchweek 3" and kwargs["level"] == "success"
+    assert "1X2 model" in html and "new model in use" in html
+    assert "kept the current one" in html and "worse than the regressors on file" in html
+    assert "1.5: new model in use" in html and "2.5: kept the current one" in html
+    assert re.search(r"</?(b|i|code)>", html)
+
+
+def test_a_retrain_that_holds_every_candidate_is_not_a_warning(monkeypatch):
+    """A held candidate is the gate working: the card says nothing changed, at info."""
     sent: list[dict] = []
     monkeypatch.setattr(N, "notify", lambda *a, **k: sent.append(k) or {})
-    N.notify_retrain("quick", 3, promoted, old_ll=0.99, new_ll=0.97, reason="better")
-    assert sent[0].get("tg_html")
-    assert "MW 3" in sent[0]["tg_html"]
+    held = {k: {"promoted": False, "held": True, "reason": "level with the incumbent"} for k in ("no_odds", "xg")}
+    N.notify_retrain(matchweek=3, models=held)
+    assert sent[0]["level"] == "info"
+    assert "nothing changed" in sent[0]["tg_html"]
+
+
+def test_a_trainer_that_crashed_makes_the_retrain_card_an_error(monkeypatch):
+    sent: list[dict] = []
+    monkeypatch.setattr(N, "notify", lambda *a, **k: sent.append(k) or {})
+    models = dict(_RETRAIN_MODELS, xg={"model": "xg_home/xg_away", "promoted": False, "error": "KeyError: 'match_id'"})
+    N.notify_retrain(matchweek=3, models=models, error="xg: KeyError: 'match_id'")
+    assert sent[0]["level"] == "error"
+    assert "Goal models (xG)" in sent[0]["tg_html"] and "FAILED" in sent[0]["tg_html"]
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +369,9 @@ def test_a_blocked_bet_actually_pushes_from_save_bet_slip(tmp_path, monkeypatch)
         edge_pct=7.0, raw_edge=7.0, best_odds=1.40, best_bookmaker="Pinnacle",
         avg_odds=1.38, pinnacle_odds=1.40, odds_count=5, stake_amount=10.0,
     )
+    # the T-30 of its own match: a bet is journaled only inside its kickoff window
+    from datetime import UTC, datetime, timedelta
+    bet.kickoff = (datetime.now(UTC) + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     slip = BU.BetSlip(bets=[bet], total_stake=10.0, generated_at="2026-09-13T18:00:00+00:00",
                       bankroll=1000.0, n_matches=1)
 
@@ -390,16 +423,23 @@ _TG_TAGS = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del",
 _NASTY = 'Roma <b>& "Milan" <not-a-tag> 5>3 & <i'
 
 
-def _telegram_payloads(monkeypatch, transports, build, tmp_path=None) -> list[str]:
+def _telegram_payloads(monkeypatch, transports, build, tmp_path) -> list[str]:
     """The exact `text` the bot would POST, with delivery made impossible.
 
     Goes through the REAL `_notify_telegram` — conftest's tripwire yields the
     originals precisely so a test of the transport itself can ask for them —
     with `urllib.request.urlopen` replaced, so the bytes are the production
     bytes and not one of them leaves the process.
+
+    Delivery fails on purpose, and notify() reacts to that on disk: a critical
+    card no channel took is appended to logs/emergency_alerts.log, and the
+    scheduler cards persist their job state. Both go to tmp_path — the live
+    scheduler_state.json carried a job named `_NASTY` after one suite run.
     """
     import urllib.request
 
+    monkeypatch.setattr(N, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(N, "_SCHEDULER_STATE_PATH", tmp_path / "scheduler_state.json")
     real_telegram, _ = transports
     seen: list[dict] = []
 
@@ -486,11 +526,16 @@ def _build_health_state_change(monkeypatch, tmp_path):
 
 _CARD_BUILDERS = [
     ("no_action", lambda mp, tp: N.notify_no_action([_NASTY, "Roma vs Lecce"])),
+    ("no_action_on_paper", lambda mp, tp: N.notify_no_action(
+        [_NASTY, "Roma vs Lecce"],
+        on_paper={_NASTY: ["Over 2.5 @ 2.45: risk pause: risk gates unreadable (<class 'OSError'> & co)"]})),
     ("journal_rejected", lambda mp, tp: N.notify_journal_rejected([f"{_NASTY} OVER 1.5 -> old"], 3)),
     ("market_promotion", lambda mp, tp: N.notify_market_promotion([
         {"kind": "promoted", "market": _NASTY, "reason": "bar cleared",
          "n": 52, "roi_pct": 4.1, "z": 2.7}])),
-    ("retrain", lambda mp, tp: N.notify_retrain("quick", 3, True, old_ll=0.99, new_ll=0.97, reason=_NASTY)),
+    ("retrain", lambda mp, tp: N.notify_retrain(matchweek=3, models={
+        "no_odds": {"promoted": True, "reason": _NASTY},
+        "xg": {"promoted": False, "error": "<class 'KeyError'>: 'x' & more"}}, error=_NASTY)),
     ("goal_with_bet", lambda mp, tp: N.notify_goal(
         _NASTY, "Dybala <10>", "AS Roma & Co", 1, 0, 30, True,
         bet_context={"has_bets": True, "bets": [{"selection": "OVER 1.5 <x>", "odds": 1.8,
@@ -511,7 +556,6 @@ _CARD_BUILDERS = [
     ("loss_streak", lambda mp, tp: N.notify_loss_streak(
         4, 120.0, [{"match": _NASTY, "selection": "Over 1.5 <x>", "odds": 1.9,
                     "stake": 10.0, "clv": -1.2}])),
-    ("clv_degradation", lambda mp, tp: N.notify_clv_degradation(0.5, 4.0, "2 weeks", [_NASTY])),
     ("matchweek_summary", _build_matchweek_summary),
     ("health_state_change", _build_health_state_change),
 ]
@@ -548,3 +592,160 @@ def test_no_card_prints_its_own_title_twice(monkeypatch, tmp_path, label, build,
             f"{label}: the body repeats the header {title!r} — drop the "
             f"tg.title() call, _notify_telegram already writes that line"
         )
+
+
+# ---- the digest reads the engine's slip, and no other ------------------------
+
+
+def test_the_digest_lists_the_engines_slip_and_never_a_slip_of_another_file(tmp_path, monkeypatch):
+    """The digest took "the freshest" of the engine's slip and
+    data/betting/betting_slip.json, the slip of an engine deleted long ago
+    (last written 2026-02-09). An engine slip with no `generated_at`, or one
+    that could not be read, had February's bets listed as tomorrow's."""
+    import json
+
+    from scripts.pipeline import notify
+
+    monkeypatch.setattr(notify, "DATA_DIR", tmp_path)
+    (tmp_path / "upcoming").mkdir()
+    (tmp_path / "betting").mkdir()
+    (tmp_path / "betting" / "betting_slip.json").write_text(json.dumps({
+        "generated_at": "2099-01-01T00:00:00+00:00",          # "fresher" than anything
+        "recommended_singles": [{"match": "Chievo vs Palermo"}],
+    }))
+
+    # no engine slip: nothing to list, whatever else is on disk
+    assert notify._digest_slip() == {}
+
+    # an engine slip with no stamp of its own is still the slip
+    (tmp_path / "upcoming" / "unified_bet_slip.json").write_text(json.dumps({
+        "selected_bets": [{"match": "Inter vs Torino"}],
+    }))
+    slip = notify._digest_slip()
+    assert slip["recommended_singles"] == [{"match": "Inter vs Torino"}]
+
+    # one that cannot be read lists nothing
+    (tmp_path / "upcoming" / "unified_bet_slip.json").write_text('{"selected_bets": [')
+    assert notify._digest_slip() == {}
+
+    source = Path(notify.__file__).read_text()
+    assert 'DATA_DIR / "betting" / "betting_slip.json"' not in source
+
+
+# ---------------------------------------------------------------------------
+# The test card a person asks for (2026-12-07)
+# ---------------------------------------------------------------------------
+
+def _send_test(monkeypatch, tmp_path, *, prefs=None, env="x", telegram=True, macos=True):
+    """`send_test` on stand-in transports: (what it answered, the channels it tried)."""
+    tried: list[str] = []
+    monkeypatch.setattr(N, "_sending_suppressed", lambda: False)
+    monkeypatch.setattr(N, "_PREFS_PATH", tmp_path / "prefs.json")
+    monkeypatch.setattr(N, "_HISTORY_PATH", tmp_path / "history.jsonl")
+    if prefs is not None:
+        (tmp_path / "prefs.json").write_text(json.dumps(prefs))
+    monkeypatch.setattr(N, "_load_env_key", lambda k: env if str(k).startswith("TELEGRAM_") else "")
+    monkeypatch.setattr(N, "_notify_macos", lambda message, title: tried.append("macos") or macos)
+
+    def _telegram(message, title, level="info", **kwargs):
+        tried.append("telegram")
+        return telegram
+
+    monkeypatch.setattr(N, "_notify_telegram", _telegram)
+    return N.send_test("hello"), tried
+
+
+def test_a_test_card_reaches_telegram_on_the_default_preferences(monkeypatch, tmp_path):
+    """The test was an ordinary `notify()` in the `system` category, which is
+    off on Telegram by default: with a working token the command line said "the
+    message failed to send, check your token" and nothing had been tried."""
+    answer, tried = _send_test(monkeypatch, tmp_path)
+
+    assert not N._should_send("telegram", "system"), "the category the test used to be sent under"
+    assert tried == ["macos", "telegram"]
+    assert answer["telegram"] == {"configured": True, "sent": True, "why": "sent", "detail": "sent"}
+    assert answer["macos"]["sent"]
+    row = json.loads((tmp_path / "history.jsonl").read_text().splitlines()[-1])
+    assert row["title"] == N.TEST_TITLE and row["channels"] == {"macos": True, "telegram": True}
+
+
+@pytest.mark.parametrize("setup, why, tried", [
+    ({"env": ""}, "not_configured", ["macos"]),
+    ({"prefs": {"mute_all": True}}, "muted", []),
+    ({"prefs": {"channels": {"telegram": False}}}, "channel_off", ["macos"]),
+    ({"telegram": False}, "failed", ["macos", "telegram"]),
+    # the person is at the screen: quiet hours and the category switches are not asked
+    ({"prefs": {"quiet_hours": {"enabled": True, "start": "00:00", "end": "23:59"},
+                "categories": {"system": {"telegram": False}, "alert": {"telegram": False}}}},
+     "sent", ["macos", "telegram"]),
+])
+def test_a_test_card_that_did_not_go_says_why(monkeypatch, tmp_path, setup, why, tried):
+    answer, was_tried = _send_test(monkeypatch, tmp_path, **setup)
+
+    assert answer["telegram"]["why"] == why and answer["telegram"]["sent"] == (why == "sent")
+    assert answer["telegram"]["detail"] == N._TEST_OUTCOMES[why]
+    assert answer["telegram"]["configured"] == (why != "not_configured")
+    assert was_tried == tried
+
+
+def test_a_refused_test_card_carries_telegrams_own_words(monkeypatch, tmp_path, _no_real_notifications):
+    """A wrong token and a wrong chat id are told apart by what Telegram said,
+    and the answer never holds the request (its URL is the token)."""
+    import io
+    import time
+    import urllib.error
+    import urllib.request
+
+    real_telegram, _ = _no_real_notifications
+    token = "1234567890:AAH-the-token-that-must-not-be-shown"  # noqa: S105 (a stand-in, not a credential)
+
+    def _refuse(req, timeout=None):
+        body = json.dumps({"ok": False, "error_code": 400, "description": "Bad Request: chat not found"})
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", None, io.BytesIO(body.encode()))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _refuse)
+    monkeypatch.setattr(time, "sleep", lambda *a, **k: None)
+    monkeypatch.setattr(N, "_sending_suppressed", lambda: False)
+    monkeypatch.setattr(N, "_PREFS_PATH", tmp_path / "prefs.json")
+    monkeypatch.setattr(N, "_HISTORY_PATH", tmp_path / "history.jsonl")
+    monkeypatch.setattr(N, "_load_env_key", lambda k: token if str(k).startswith("TELEGRAM_") else "")
+    monkeypatch.setattr(N, "_notify_macos", lambda message, title: True)
+    monkeypatch.setattr(N, "_notify_telegram", real_telegram)
+
+    answer = N.send_test("hello")
+
+    assert answer["telegram"]["why"] == "failed" and not answer["telegram"]["sent"]
+    assert answer["telegram"]["detail"] == "the send failed: Telegram answered 400: Bad Request: chat not found"
+    assert token not in json.dumps(answer)
+
+
+def test_nothing_is_sent_and_nothing_recorded_under_the_test_guard(monkeypatch, tmp_path):
+    """Under pytest (or NOTIFY_DISABLED) the test card is suppressed like every other."""
+    monkeypatch.setattr(N, "_HISTORY_PATH", tmp_path / "history.jsonl")
+    monkeypatch.setattr(N, "_load_env_key", lambda k: "x")
+
+    answer = N.send_test("hello")       # the conftest tripwire fails this test on any send
+
+    assert {r["why"] for r in answer.values()} == {"suppressed"}
+    assert not (tmp_path / "history.jsonl").exists()
+
+
+@pytest.mark.parametrize("channels, code", [
+    ({"macos": ("sent", True), "telegram": ("sent", True)}, 0),
+    ({"macos": ("sent", True), "telegram": ("failed", True)}, 1),
+    ({"macos": ("sent", True), "telegram": ("channel_off", True)}, 1),
+    # a channel that was never set up is not a failed test of the ones that are
+    ({"macos": ("sent", True), "telegram": ("not_configured", False)}, 0),
+])
+def test_the_command_lines_exit_code_is_the_tests_verdict(monkeypatch, capsys, channels, code):
+    answer = {ch: {"configured": configured, "sent": why == "sent", "why": why, "detail": N._TEST_OUTCOMES[why]}
+              for ch, (why, configured) in channels.items()}
+    monkeypatch.setattr(N, "send_test", lambda message: answer)
+    monkeypatch.setattr(N, "notify_status", lambda: {})
+    monkeypatch.setattr("sys.argv", ["notify.py", "--test"])
+
+    assert N._test() == code
+    printed = capsys.readouterr().out
+    for ch, (why, _) in channels.items():
+        assert f"{ch}: {N._TEST_OUTCOMES[why]}" in printed
+    assert "check your" not in printed.lower()

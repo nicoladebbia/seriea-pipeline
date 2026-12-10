@@ -224,9 +224,7 @@ def test_missing_initial_bankroll_is_a_visible_alert(no_external_alerts):
 def test_ensure_initial_bankroll_metadata_writes_once(monkeypatch, tmp_path):
     jp = tmp_path / "bet_journal.json"
     jp.write_text(json.dumps(_journal([_bet(1, "won", odds=2.0)], initial=None)))
-    monkeypatch.setattr(L, "JOURNAL_PATH", jp)
-    import scripts.betting.bet_journal as J
-    monkeypatch.setattr(J, "_JOURNAL_LOCK_PATH", tmp_path / ".lock")
+    monkeypatch.setattr(L, "JOURNAL_PATH", jp)  # both locks follow the journal
     assert L.ensure_initial_bankroll_metadata(default=1000.0) is True
     assert json.loads(jp.read_text())["metadata"]["initial_bankroll"] == 1000.0
     assert L.ensure_initial_bankroll_metadata(default=999.0) is False  # already set, untouched
@@ -272,26 +270,3 @@ def test_health_issues_flow_into_alerts(monkeypatch, tmp_path, no_external_alert
     m = L.get_metrics(journal=_journal([]), now=NOW)
     h = [a for a in m["alerts"] if a["source"] == "health"]
     assert h == [{"level": "WARNING", "source": "health", "message": "[health_check] Disk space low: 18% free"}]
-
-
-# ---------------------------------------------------------------------------
-# Invariants: state.json drift is now caught
-# ---------------------------------------------------------------------------
-
-def test_verify_invariants_catches_state_json_drift(monkeypatch, tmp_path):
-    rows = [_bet(1, "won", stake=100, odds=2.0)]
-    j = _journal(rows)
-    (tmp_path / "bet_journal.json").write_text(json.dumps(j))
-    monkeypatch.setattr(L, "JOURNAL_PATH", tmp_path / "bet_journal.json")
-    monkeypatch.setattr(L, "BANKROLL_PATH", tmp_path / "bankroll.json")
-    monkeypatch.setattr(L, "HISTORY_PATH", tmp_path / "history.json")
-    monkeypatch.setattr(L, "STATE_JSON_PATH", tmp_path / "state.json")
-    import scripts.betting.bet_journal as J
-    monkeypatch.setattr(J, "_JOURNAL_LOCK_PATH", tmp_path / ".lock")
-    monkeypatch.setattr(L, "_LEDGER_LOCK_PATH", tmp_path / ".ledger.lock")
-    L.rebuild_caches()
-    assert L.verify_invariants()["ok"] is True
-    (tmp_path / "state.json").write_text(json.dumps({"current_bankroll": 1015.35, "peak_bankroll": 1278.06}))
-    v = L.verify_invariants()
-    assert v["ok"] is False
-    assert any("state.json" in x and "1278.06" in x for x in v["violations"]), v["violations"]

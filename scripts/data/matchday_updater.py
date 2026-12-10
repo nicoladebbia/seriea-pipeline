@@ -880,9 +880,10 @@ def _espn_post_summary(league: str, match_date: str, home: str, away: str) -> di
 
 def _espn_stat_values(summary: dict) -> dict[str, float | None]:
     """{matches.parquet column: value} from the post-match boxscore, plus the
-    derived passing accuracy. Absent stats are absent, not zero."""
-    from scripts.data.live_espn import boxscore_by_side
-    sides = boxscore_by_side(summary.get("boxscore") or {})
+    derived passing accuracy. Absent stats are absent, not zero, and so is a
+    side whose boxscore ESPN served without filling it in (every stat 0)."""
+    from scripts.data.espn_record import boxscore
+    sides = boxscore(summary)
     out: dict[str, float | None] = {}
     for espn_key, stems in _ESPN_STAT_STEMS.items():
         for side in ("home", "away"):
@@ -908,7 +909,7 @@ def _fixture_row_index(gt: pd.DataFrame, league: str, match_date: str, home: str
 
 
 def heal_from_espn(season: str | None = None, league: str = "serie_a",
-                   dry_run: bool = False) -> dict:
+                   dry_run: bool = False, now: float | None = None) -> dict:
     """Fill what the Sofascore ingest left empty, from ESPN's post-match summary.
 
     Two gaps, one cause: with the Sofascore API tier challenged (2026-09-05),
@@ -931,7 +932,9 @@ def heal_from_espn(season: str | None = None, league: str = "serie_a",
         "espn". Only NaN cells are written. xG is not on ESPN and stays NaN.
     Idempotent: a healed match is not a candidate on the next call. A match
     ESPN cannot serve (not ``post``, not found) is counted and retried next run.
-    Never raises past the caller's try.
+    Never raises past the caller's try. ``now`` (epoch seconds) is the clock
+    that decides which fixtures have kicked off; the real one unless a test
+    pins it.
     """
     from scraper.sofascore_events import _save_incidents, incident_rows_from_espn, sofascore_covered_ids
     from scripts.data.live_espn import half_time_from_summary
@@ -940,7 +943,7 @@ def heal_from_espn(season: str | None = None, league: str = "serie_a",
         season = get_current_season()
     summary = {"league": league, "season": season, "candidates": 0, "incidents_matches": 0,
                "incident_rows": 0, "stats_rows": 0, "unreachable": 0}
-    now_ts = datetime.now(UTC).timestamp()
+    now_ts = datetime.now(UTC).timestamp() if now is None else now
     # A fixture counts as played when the cached list says "finished" OR when it
     # kicked off more than three hours ago: under a Sofascore API challenge the
     # fixture cache cannot refresh, so the status never flips and the three
@@ -1256,19 +1259,31 @@ def _player_meta_needs_refresh(path: Path, matches_fetched: int | None) -> bool:
     return age_days > PLAYER_META_MAX_AGE_DAYS
 
 
+# Serie A's match record is built from ESPN since 2026-12 (scraper/espn_archive
+# + scripts/data/build_espn_record): Sofascore, FotMob, FBref and worldfootball
+# all refuse this machine, ESPN needs no key and carries line-ups, team and
+# player stats and shot coordinates back to 2013-14.
+ESPN_RECORD_LEAGUE = "serie_a"
+
+
 def _should_rebuild_features(summary: dict) -> bool:
     """Rebuild features only when this run actually changed the data on disk.
 
-    build_features() is a ~23-minute full rebuild, not the
-    "~30s" the old log line claimed. The settlement tick calls this every
-    5 minutes on matchdays, so an unconditional rebuild saturated the box
-    all afternoon on 2026-08-28 and starved the T-30 pre-kickoff run into
-    its subprocess timeout. Zero rows ingested == features provably
-    unchanged == rebuild is pure waste.
+    The settlement tick calls this every 5 minutes, so an unconditional
+    rebuild saturated the box all afternoon on 2026-08-28 and starved the
+    T-30 pre-kickoff run into its subprocess timeout. Nothing ingested and
+    nothing changed == features provably unchanged == rebuild is pure waste.
+
+    A cell changed in a row already on file counts too
+    (``matches_parquet_changed``): the frame is built from the match table,
+    and a table corrected with no new match (the xG of a shot model fitted
+    again, 10,880 cells on 2026-12-06) left the frame on the old numbers
+    until the next result came in.
     """
     added = summary.get("matches_parquet_added", 0) or 0
     fetched = summary.get("matches_fetched", 0) or 0
-    return (added + fetched) > 0
+    changed = summary.get("matches_parquet_changed", 0) or 0
+    return (added + fetched + changed) > 0
 
 
 def run_matchday_update(
@@ -1291,7 +1306,7 @@ def run_matchday_update(
         settle_bets: If True, run results_fetcher.fetch_and_settle().
         dry_run: If True, only detect new matches without fetching.
         force_refresh: If True, force refresh fixtures cache.
-        leagues: List of league keys to update. Defaults to ["serie_a", "premier_league"].
+        leagues: List of league keys to update. Defaults to config.leagues.ACTIVE_LEAGUES.
 
     Returns:
         Summary dict with counts and timings.
@@ -1314,6 +1329,48 @@ def run_matchday_update(
 
     for league in leagues:
         league_name = get_league_config(league).name
+
+        if league == ESPN_RECORD_LEAGUE:
+            # The ESPN record owns Serie A (see ESPN_RECORD_LEAGUE): one call
+            # fetches what was published since the last run and parses it. The
+            # Sofascore detector, its results.json fallback and the ESPN / FotMob
+            # "heal" passes below exist to patch a Sofascore-shaped table and
+            # must not run over these, which carry ``source="espn"`` on every row.
+            log.info("=" * 60)
+            log.info("MATCHDAY UPDATER — %s %s (ESPN record)", league_name, season)
+            log.info("=" * 60)
+            if dry_run:
+                log.info("[%s] dry run: the ESPN record is not fetched", league)
+                continue
+            # The season's football-data.co.uk file carries the closing prices
+            # the feature frame scores every model against. Asked for at most
+            # once in SEASON_FILE_MAX_AGE_H, however often this runs, and
+            # whatever ESPN answers below.
+            try:
+                from scraper.odds import refresh_season_file
+                summary["football_data"] = refresh_season_file(season, league=league)
+            except Exception as e:  # noqa: BLE001 - reported, the ESPN ingest still runs
+                log.warning("[%s] football-data.co.uk refresh failed: %s", league, e)
+                summary["football_data"] = {"status": "failed", "error": f"{type(e).__name__}: {e}"}
+            try:
+                from scripts.data.build_espn_record import refresh as refresh_espn_record
+                espn = refresh_espn_record(season=season)
+            except Exception as e:  # noqa: BLE001 - reported, the downstream steps still run
+                log.error("[%s] ESPN record refresh failed: %s", league, e)
+                summary["espn_record"] = {"error": f"{type(e).__name__}: {e}"}
+                continue
+            summary["espn_record"] = {
+                k: espn.get(k) for k in ("new_matches", "matches_added", "cells_changed", "fetch_error")
+            }
+            summary["new_matches_detected"] += espn["new_matches"]
+            summary["matches_fetched"] += espn["new_matches"]
+            summary["matches_parquet_added"] = summary.get("matches_parquet_added", 0) + espn["matches_added"]
+            summary["matches_parquet_changed"] = summary.get("matches_parquet_changed", 0) + int(
+                espn.get("cells_changed") or 0
+            )
+            if espn.get("fetch_error"):
+                log.warning("[%s] ESPN could not be read this run: %s", league, espn["fetch_error"])
+            continue
 
         # Step 1: Detect new matches
         log.info("=" * 60)
@@ -1421,7 +1478,7 @@ def run_matchday_update(
             from scripts.prediction.standings_generator import generate_current_standings
             standings = generate_current_standings()
             summary["standings_regenerated"] = bool(standings)
-            log.info("Standings regenerated: %d teams", len(standings))
+            log.info("Standings regenerated: %d teams", len((standings or {}).get("standings") or {}))
         except Exception as e:
             log.error("Failed to regenerate standings: %s", e)
             summary["standings_regenerated"] = False
@@ -1452,10 +1509,9 @@ def run_matchday_update(
             summary["bets_settled"] = None
 
     # Step 6d: refresh the player bio metadata the player detail page reads.
-    # Cheap (~6s, no network — it re-walks the match JSONs just fetched above)
-    # and it must run here: this file previously had no writer at all and sat
-    # frozen from 2026-02-17, leaving every bio on /player stale and every
-    # player who arrived after that date with no bio at all.
+    # Cheap (no network: it reads the ESPN player directory the record build
+    # above just wrote) and it must run here: this file once had no writer at
+    # all and sat frozen from 2026-02-17, every bio on /player a birthday stale.
     if _player_meta_needs_refresh(
         DATA_DIR / "features" / "player_metadata.json",
         summary.get("matches_fetched"),
@@ -1557,6 +1613,8 @@ Examples:
     regenerate_standings = not args.no_standings
 
     # Parse leagues
+    from config.leagues import ACTIVE_LEAGUES
+
     leagues = None
     if args.league:
         leagues = [l.strip() for l in args.league.split(",") if l.strip()]
@@ -1564,7 +1622,7 @@ Examples:
     if args.backfill_referees:
         results = [
             backfill_referees(season=args.season, league=lg, dry_run=args.dry_run)
-            for lg in (leagues or ["serie_a", "premier_league"])
+            for lg in (leagues or list(ACTIVE_LEAGUES))
         ]
         print(json.dumps(results, indent=2, default=str))
         return
@@ -1573,7 +1631,7 @@ Examples:
         from scripts.data.match_record_chain import heal_missing
         results = [
             heal_missing(season=args.season, league=lg, dry_run=args.dry_run)
-            for lg in (leagues or ["serie_a", "premier_league"])
+            for lg in (leagues or list(ACTIVE_LEAGUES))
         ]
         print(json.dumps(results, indent=2, default=str))
         return
@@ -1581,7 +1639,7 @@ Examples:
     if args.heal_espn:
         results = [
             heal_from_espn(season=args.season, league=lg, dry_run=args.dry_run)
-            for lg in (leagues or ["serie_a", "premier_league"])
+            for lg in (leagues or list(ACTIVE_LEAGUES))
         ]
         print(json.dumps(results, indent=2, default=str))
         return
@@ -1589,7 +1647,7 @@ Examples:
     if args.backfill:
         results = [
             backfill_matches_parquet(season=args.season, league=lg, dry_run=args.dry_run)
-            for lg in (leagues or ["serie_a", "premier_league"])
+            for lg in (leagues or list(ACTIVE_LEAGUES))
         ]
         print(json.dumps(results, indent=2, default=str))
         return

@@ -32,7 +32,7 @@ import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 
-from config.settings import DATA_DIR, HEADERS
+from config.settings import DATA_DIR, HEADERS, atomic_write_parquet, get_current_season
 
 log = logging.getLogger(__name__)
 
@@ -96,18 +96,29 @@ EPL_TEAMS_TM: dict[str, tuple[str, int]] = {
     "Reading": ("fc-reading", 1032),
 }
 
-# All Serie A team IDs on Transfermarkt (team_name -> (slug, verein_id))
-# Includes historical teams from 2017-2025
+# All Serie A team IDs on Transfermarkt (team_name -> (slug, verein_id)).
+# Every Serie A club of 2005-06 .. 2026-27, with the id and slug TM's own
+# competition page uses (competition_clubs()). Checked 2026-12-04: for each of
+# the 22 seasons the ids on IT1/saison_id/<year> resolve to exactly that
+# season's home teams in matches.parquet, and no club has two ids.
+# Seven entries used to carry ids that are on no Serie A competition page
+# (Chievo 1045, Brescia 1006, Crotone 2566, SPAL 3522, Spezia 3775,
+# Cremonese 3898, Pisa 1029); 3522 is in fact Spezia's. Fixed from the pages.
 SERIE_A_TEAMS_TM: dict[str, tuple[str, int]] = {
+    "Ascoli": ("ascoli-calcio", 408),
     "Atalanta": ("atalanta-bc", 800),
+    "Bari": ("ssc-bari", 332),
     "Benevento": ("benevento-calcio", 4171),
     "Bologna": ("fc-bologna", 1025),
-    "Brescia": ("brescia-calcio", 1006),
+    "Brescia": ("brescia-calcio", 19),
     "Cagliari": ("cagliari-calcio", 1390),
-    "Chievo": ("chievo-verona", 1045),
+    "Carpi": ("carpi-fc-1909", 4102),
+    "Catania": ("catania-calcio", 1627),
+    "Cesena": ("cesena-fc", 1429),
+    "Chievo": ("chievo-verona", 862),
     "Como": ("como-1907", 1047),
-    "Cremonese": ("us-cremonese", 3898),
-    "Crotone": ("fc-crotone", 2566),
+    "Cremonese": ("us-cremonese", 2239),
+    "Crotone": ("fc-crotone", 4083),
     "Empoli": ("fc-empoli", 749),
     "Fiorentina": ("acf-fiorentina", 430),
     "Frosinone": ("frosinone-calcio", 8970),
@@ -116,18 +127,26 @@ SERIE_A_TEAMS_TM: dict[str, tuple[str, int]] = {
     "Juventus": ("juventus-fc", 506),
     "Lazio": ("ss-lazio", 398),
     "Lecce": ("us-lecce", 1005),
+    "Livorno": ("as-livorno", 1210),
+    "Messina": ("acr-messina", 1104),
     "Milan": ("ac-milan", 5),
     "Monza": ("ac-monza", 2919),
     "Napoli": ("ssc-napoli", 6195),
+    "Novara": ("novara-calcio", 6692),
+    "Palermo": ("palermo-fc", 458),
     "Parma": ("parma-calcio-1913", 130),
-    "Pisa": ("ac-pisa-1909", 1029),
+    "Pescara": ("delfino-pescara-1936", 2921),
+    "Pisa": ("ac-pisa-1909", 4172),
+    "Reggina": ("reggina-1914", 1386),
     "Roma": ("as-roma", 12),
     "Salernitana": ("us-salernitana-1919", 380),
     "Sampdoria": ("uc-sampdoria", 1038),
     "Sassuolo": ("us-sassuolo-calcio", 6574),
-    "SPAL": ("spal-2013", 3522),
-    "Spezia": ("spezia-calcio", 3775),
+    "Siena": ("acn-siena-1904", 1387),
+    "SPAL": ("spal", 2722),
+    "Spezia": ("spezia-calcio", 3522),
     "Torino": ("torino-fc", 416),
+    "Treviso": ("acd-treviso", 2251),
     "Udinese": ("udinese-calcio", 410),
     "Venezia": ("venezia-fc", 607),
     "Verona": ("hellas-verona", 276),
@@ -143,6 +162,33 @@ TM_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
+# Transfermarkt bans scrapers that keep going after it says no. Every request in
+# this module goes through _get_page(), which turns the first 403/429/503 or
+# challenge page into TransfermarktBlocked instead of retrying or moving on to
+# the next club. Callers save what they already have before letting it propagate.
+_BLOCK_STATUSES = (403, 429, 503)
+_BLOCK_MARKERS = ("captcha", "access denied", "unusual traffic", "just a moment", "cf-chl")
+
+
+class TransfermarktBlocked(RuntimeError):
+    """Transfermarkt refused (403/429/503) or served a challenge page: stop, do not retry."""
+
+
+def _get_page(url: str) -> str:
+    """GET one Transfermarkt page. Raises TransfermarktBlocked on a refusal,
+    requests.RequestException on any other transport/HTTP failure."""
+    resp = requests.get(url, headers=TM_HEADERS, timeout=30)
+    status = getattr(resp, "status_code", 200)
+    if status in _BLOCK_STATUSES:
+        raise TransfermarktBlocked(f"HTTP {status} from {url}")
+    resp.raise_for_status()
+    text = resp.text
+    low = text.lower()
+    if any(marker in low for marker in _BLOCK_MARKERS):
+        raise TransfermarktBlocked(f"challenge page served for {url}")
+    return text
+
+
 # League -> team dict lookup
 LEAGUE_TEAMS_TM: dict[str, dict[str, tuple[str, int]]] = {
     "serie_a": SERIE_A_TEAMS_TM,
@@ -154,14 +200,42 @@ def _get_league_teams(league: str) -> dict[str, tuple[str, int]]:
     """Return the team dict for a league key. Defaults to Serie A."""
     teams = LEAGUE_TEAMS_TM.get(league)
     if teams is None:
-        raise ValueError(
-            f"No Transfermarkt team mapping for league '{league}'. "
-            f"Available: {sorted(LEAGUE_TEAMS_TM)}"
-        )
+        raise ValueError(f"No Transfermarkt team mapping for league '{league}'. Available: {sorted(LEAGUE_TEAMS_TM)}")
     return teams
 
 
 _COMPETITION_IDS: dict[str, str] = {"serie_a": "IT1", "premier_league": "GB1"}
+
+
+def competition_clubs(season: str, league: str = "serie_a") -> dict[int, tuple[str, str]]:
+    """The clubs TM lists in a league's competition page for a season.
+
+    Returns {verein_id: (slug, display name)} using the slug TM itself links to
+    for that season. Raises TransfermarktBlocked on a refusal and
+    requests.RequestException on any other failure; returns {} when the page
+    parses to no club (layout change).
+    """
+    comp = _COMPETITION_IDS.get(league)
+    if comp is None:
+        return {}
+    tm_season = season.split("-")[0]
+    html = _get_page(f"{TM_BASE}/x/startseite/wettbewerb/{comp}/saison_id/{tm_season}")
+    soup = BeautifulSoup(html, "lxml")
+    clubs: dict[int, tuple[str, str]] = {}
+    # The league table is the first table.items; club links elsewhere on the page
+    # (sidebars) are not members, so anchor on its rows and fall back to every
+    # season-stamped club link only if the table is absent.
+    table = soup.select_one("table.items")
+    anchors = (
+        table.select("td.hauptlink a[href*='/startseite/verein/']")
+        if table is not None
+        else soup.select("a[href*='/startseite/verein/']")
+    )
+    for a in anchors:
+        m = re.match(rf"^/([^/]+)/startseite/verein/(\d+)/saison_id/{tm_season}", a.get("href", ""))
+        if m:
+            clubs.setdefault(int(m.group(2)), (m.group(1), (a.get("title") or a.get_text(strip=True)).strip()))
+    return clubs
 
 
 def current_league_teams(season: str, league: str = "serie_a") -> set[str] | None:
@@ -172,27 +246,15 @@ def current_league_teams(season: str, league: str = "serie_a") -> set[str] | Non
     page against the map. Returns None on any failure so callers fall back to
     the full map rather than silently scraping nothing.
     """
-    comp = _COMPETITION_IDS.get(league)
-    if comp is None:
-        return None
-    tm_season = season.split("-")[0]
-    url = f"{TM_BASE}/x/startseite/wettbewerb/{comp}/saison_id/{tm_season}"
     try:
-        resp = requests.get(url, headers=TM_HEADERS, timeout=30)
-        resp.raise_for_status()
-    except requests.RequestException as e:
-        log.warning("Could not fetch %s %s competition page (%s) — using full map",
-                    league, season, e)
+        clubs = competition_clubs(season, league)
+    except (requests.RequestException, TransfermarktBlocked) as e:
+        log.warning("Could not fetch %s %s competition page (%s) — using full map", league, season, e)
         return None
-    ids_on_page = {
-        int(cid)
-        for cid in re.findall(rf"/startseite/verein/(\d+)/saison_id/{tm_season}", resp.text)
-    }
-    if not ids_on_page:
+    if not clubs:
         log.warning("No club IDs parsed from %s competition page — using full map", league)
         return None
-    names = {name for name, (_slug, cid) in _get_league_teams(league).items()
-             if cid in ids_on_page}
+    names = {name for name, (_slug, cid) in _get_league_teams(league).items() if cid in clubs}
     return names or None
 
 
@@ -227,13 +289,46 @@ def _prune_to_league(df: pd.DataFrame, league_teams: dict, only_teams: set | Non
     keep = set(league_teams.keys())
     dropped = set(df["team"].unique()) - keep
     if dropped:
-        log.info("Pruning %d club(s) no longer in the league: %s",
-                 len(dropped), ", ".join(sorted(dropped)))
+        log.info("Pruning %d club(s) no longer in the league: %s", len(dropped), ", ".join(sorted(dropped)))
     return df[df["team"].isin(keep)].reset_index(drop=True)
 
 
+def _is_current_or_future(season: str) -> bool:
+    """True for the live season (squads still move), False for any finished one."""
+    return int(season.split("-")[0]) >= int(get_current_season().split("-")[0])
+
+
+def _replace_club_rows(df: pd.DataFrame | None, new_rows: list[dict], team: str) -> pd.DataFrame:
+    """Swap one club's rows into the cache frame (never appends a club twice)."""
+    new_df = pd.DataFrame(new_rows)
+    if df is None or df.empty:
+        return new_df
+    if "team" in df.columns:
+        df = df[df["team"] != team]
+    return pd.concat([df, new_df], ignore_index=True)
+
+
+def _write_cache(path, df: pd.DataFrame) -> None:
+    """Persist atomically. Called after EVERY club so a ban or a crash mid-season
+    keeps everything fetched so far (the cache resumes by clubs present)."""
+    TM_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write_parquet(path, df, index=False)
+
+
+def _drop_future_joined(players: list[dict], season: str) -> None:
+    """A past squad page's "Joined" is the player's CURRENT stint at that club
+    (Buffon's 2011-12 row says 2019-07-04, his return from PSG), so any date after
+    the season ended is information the season did not have: blank it."""
+    end_year = int(season.split("-")[-1])
+    cutoff = f"{end_year}-06-30"
+    for p in players:
+        jd = p.get("joined_date")
+        if jd and jd > cutoff:
+            p["joined_date"] = None
+
+
 def scrape_squad_market_values(
-    season: str = "2024-2025",
+    season: str,
     league: str = "serie_a",
     only_teams: set[str] | None = None,
 ) -> pd.DataFrame:
@@ -262,9 +357,12 @@ def scrape_squad_market_values(
         all_teams = set(league_teams.keys())
         missing = all_teams - cached_teams
         age_h = (time.time() - cache_path.stat().st_mtime) / 3600
-        if not missing and age_h < SQUAD_CACHE_MAX_AGE_HOURS:
-            log.info("Loading cached market values from %s (%d teams, %.0fh old)",
-                     cache_path, len(cached_teams), age_h)
+        # The 24h TTL is for the squad that is still moving. A finished season's
+        # file is final: without this an interrupted historical backfill would
+        # re-scrape every completed season on the next day's resume.
+        fresh_enough = age_h < SQUAD_CACHE_MAX_AGE_HOURS or not _is_current_or_future(season)
+        if not missing and fresh_enough:
+            log.info("Loading cached market values from %s (%d teams, %.0fh old)", cache_path, len(cached_teams), age_h)
             pruned = _prune_to_league(cached_df, league_teams, only_teams)
             if len(pruned) != len(cached_df):
                 # Persist it. Every consumer of this data — /api/rosters most
@@ -277,8 +375,12 @@ def scrape_squad_market_values(
             # this returned here unconditionally, so a squad file froze the day
             # it was first completed: it never re-scraped, through a whole
             # transfer window, and /rosters served whatever roster existed then.
-            log.info("Cache complete but %.0fh old (> %dh) — re-scraping all %d clubs",
-                     age_h, SQUAD_CACHE_MAX_AGE_HOURS, len(league_teams))
+            log.info(
+                "Cache complete but %.0fh old (> %dh) — re-scraping all %d clubs",
+                age_h,
+                SQUAD_CACHE_MAX_AGE_HOURS,
+                len(league_teams),
+            )
         else:
             # Only scrape the missing teams
             log.info("Cache exists but missing %d teams: %s — scraping those", len(missing), missing)
@@ -286,55 +388,121 @@ def scrape_squad_market_values(
 
     league_name = league.replace("_", " ").title()
     log.info("Scraping market values for %d %s teams (%s)", len(teams_to_scrape), league_name, season)
-    all_rows = []
-
     # Convert season to TM format: "2024-2025" -> "2024"
     tm_season = season.split("-")[0]
+    df = cached_df
 
     for team_name, (slug, verein_id) in teams_to_scrape.items():
         url = f"{TM_BASE}/{slug}/kader/verein/{verein_id}/saison_id/{tm_season}/plus/1"
         log.info("Fetching %s market values: %s", team_name, url)
 
+        # A block (403/429/challenge) propagates at once: whatever earlier clubs
+        # fetched is already on disk (checkpointed below), and retrying or moving
+        # on to the next club is how scrapers get banned.
         try:
-            resp = requests.get(url, headers=TM_HEADERS, timeout=30)
-            resp.raise_for_status()
+            html = _get_page(url)
         except requests.RequestException as e:
             log.warning("Failed to fetch %s: %s", team_name, e)
             time.sleep(5)
             continue
 
-        players = _parse_squad_page(resp.text, team_name)
-        all_rows.extend(players)
+        players = _parse_squad_page(html, team_name)
+        if not players:
+            raise TransfermarktBlocked(
+                f"{team_name} {season}: squad page parsed to 0 players (challenge page or layout change) — {url}"
+            )
+        if not _is_current_or_future(season):
+            _drop_future_joined(players, season)
+
+        # REPLACE the rows for the club just scraped rather than appending: a
+        # bare concat doubled every squad on the first TTL refresh.
+        df = _replace_club_rows(df, players, team_name)
+        _write_cache(cache_path, _prune_to_league(df, league_teams, only_teams))
         time.sleep(4)  # Respectful delay
 
-    new_df = pd.DataFrame(all_rows)
-
-    # Merge with cached data. REPLACE the rows for clubs we just scraped rather
-    # than appending them: this used a bare concat, which was safe only because
-    # the early return above meant a re-scrape of an already-cached club could
-    # never happen. With a TTL it happens every day, and appending would double
-    # every squad on the first refresh.
-    if cached_df is not None and not new_df.empty:
-        rescraped = set(new_df["team"].unique())
-        kept = cached_df[~cached_df["team"].isin(rescraped)]
-        df = pd.concat([kept, new_df], ignore_index=True)
-    elif cached_df is not None:
-        df = cached_df
-    else:
-        df = new_df
-
+    if df is None:
+        df = pd.DataFrame()
     df = _prune_to_league(df, league_teams, only_teams)
 
-    TM_DIR.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(cache_path, index=False)
+    if not df.empty or cached_df is not None:
+        _write_cache(cache_path, df)
     log.info("Saved %d player market values to %s", len(df), cache_path)
     return df
+
+
+def prior_season_squads_path(season: str, league: str = "serie_a"):
+    return TM_DIR / f"{_league_cache_prefix(league)}prior_season_squads_{season.replace('-', '_')}.parquet"
+
+
+def scrape_prior_season_squads(season: str, league: str = "serie_a") -> pd.DataFrame:
+    """The squad pages of the season BEFORE ``season`` for the clubs whose
+    previous season is not on disk: the promoted clubs (they were in Serie B, so
+    last season's league file does not hold them) and every club of the first
+    season on disk.
+
+    A past squad page shows each player's value at the END of that season,
+    which is the value known when the next one starts. The squad-value
+    features price a season's matches from it (the season's own file carries
+    values from its end, i.e. the season's outcome). Without this file a
+    promoted club's pre-season value is known for under half its squad.
+
+    One request per club, checkpointed per club, resumable; a finished season
+    never changes, so a complete file is never fetched again.
+    """
+    prefix = _league_cache_prefix(league)
+    start = int(season.split("-")[0])
+    this_path = TM_DIR / f"{prefix}market_values_{season.replace('-', '_')}.parquet"
+    out_path = prior_season_squads_path(season, league)
+    if not this_path.exists():
+        log.info("No squad file for %s yet: no prior-season squads to fetch", season)
+        return pd.DataFrame()
+    clubs = set(pd.read_parquet(this_path, columns=["team"])["team"].dropna().unique())
+    prev_path = TM_DIR / f"{prefix}market_values_{start - 1}_{start}.parquet"
+    if prev_path.exists():
+        clubs -= set(pd.read_parquet(prev_path, columns=["team"])["team"].dropna().unique())
+    df = pd.read_parquet(out_path) if out_path.exists() else None
+    done = set(df["team"].unique()) if df is not None and "team" in df.columns else set()
+    league_teams = _get_league_teams(league)
+    todo = sorted(c for c in clubs - done if c in league_teams)
+    for unknown in sorted(clubs - done - set(league_teams)):
+        log.warning("No Transfermarkt id for %s: its %d-%d squad is not fetched", unknown, start - 1, start)
+    if not todo:
+        return df if df is not None else pd.DataFrame()
+
+    prev_season = f"{start - 1}-{start}"
+    log.info("Fetching %s squads of %d club(s) new to %s: %s", prev_season, len(todo), season, ", ".join(todo))
+    for team_name in todo:
+        slug, verein_id = league_teams[team_name]
+        url = f"{TM_BASE}/{slug}/kader/verein/{verein_id}/saison_id/{start - 1}/plus/1"
+        try:
+            html = _get_page(url)
+        except requests.RequestException as e:
+            log.warning("Failed to fetch %s %s: %s", team_name, prev_season, e)
+            time.sleep(5)
+            continue
+        players = _parse_squad_page(html, team_name)
+        if not players:
+            raise TransfermarktBlocked(
+                f"{team_name} {prev_season}: squad page parsed to 0 players (challenge page or layout change) — {url}"
+            )
+        _drop_future_joined(players, prev_season)
+        df = _replace_club_rows(df, players, team_name)
+        _write_cache(out_path, df)
+        time.sleep(4)  # Respectful delay
+    return df if df is not None else pd.DataFrame()
 
 
 def _parse_squad_page(html: str, team_name: str) -> list[dict]:
     """Parse a Transfermarkt squad page for player market values."""
     soup = BeautifulSoup(html, "lxml")
     rows = []
+
+    # A past season's squad page has NO "Contract" column (TM only shows it for
+    # the live squad): its last bare-date cell is the JOINED date. Reading it as
+    # contract_until (the positional rule below) gave Del Piero a contract that
+    # ends in 1993. Decide from the header, not from the cell position.
+    headers = [th.get_text(strip=True).lower() for th in soup.select("table.items thead th")]
+    has_contract_col = (not headers) or any("contract" in h for h in headers)
 
     # Find player rows in the squad table
     for row in soup.select("table.items tbody tr"):
@@ -390,17 +558,17 @@ def _parse_squad_page(html: str, team_name: str) -> list[dict]:
             t = td.get_text(strip=True)
             if re.fullmatch(r"\d{2}/\d{2}/\d{4}", t):  # bare date, no "(age)"
                 date_cells.append(t)
-        if date_cells:
+        if date_cells and has_contract_col:
             player_data["contract_until"] = _tm_date_iso(date_cells[-1])
             if len(date_cells) >= 2:
                 player_data["joined_date"] = _tm_date_iso(date_cells[-2])
+        elif date_cells:
+            player_data["joined_date"] = _tm_date_iso(date_cells[-1])
 
         # Market value (last cell typically)
         mv_cell = row.select_one("td.rechts.hauptlink")
         if mv_cell:
-            player_data["market_value_eur"] = _parse_market_value(
-                mv_cell.get_text(strip=True)
-            )
+            player_data["market_value_eur"] = _parse_market_value(mv_cell.get_text(strip=True))
 
         # Nationality
         flag_imgs = row.select("td.zentriert img.flaggenrahmen")
@@ -422,7 +590,7 @@ def _tm_date_iso(text: str) -> Optional[str]:
 
 
 def scrape_transfers(
-    season: str = "2024-2025",
+    season: str,
     league: str = "serie_a",
     only_teams: set[str] | None = None,
     window: str = "both",
@@ -483,7 +651,6 @@ def scrape_transfers(
 
     league_name = league.replace("_", " ").title()
     log.info("Scraping transfers for %d %s teams (%s)", len(teams_to_scrape), league_name, season)
-    all_rows = []
     tm_season = season.split("-")[0]
 
     # (window label, w_s query value) pairs to fetch. TM's w_s param filters the
@@ -498,39 +665,53 @@ def scrape_transfers(
     else:
         raise ValueError(f"window must be 'both'/'summer'/'winter', got {window!r}")
 
+    df = cached_df
+    empty_streak = 0
     for team_name, (slug, verein_id) in teams_to_scrape.items():
+        club_rows: list[dict] = []
         n_in = n_out = 0
+        complete = True
         for win_label, ws in windows:
             url = (
-                f"{TM_BASE}/{slug}/transfers/verein/{verein_id}/saison_id/{tm_season}"
-                f"/pos//detailpos/0/w_s/{ws}/plus/1"
+                f"{TM_BASE}/{slug}/transfers/verein/{verein_id}/saison_id/{tm_season}/pos//detailpos/0/w_s/{ws}/plus/1"
             )
+            # TransfermarktBlocked propagates: the clubs finished before this one
+            # are already on disk, and this club's half-fetched windows are
+            # dropped so a resume redoes it whole.
             try:
-                resp = requests.get(url, headers=TM_HEADERS, timeout=30)
-                resp.raise_for_status()
+                html = _get_page(url)
             except requests.RequestException as e:
                 log.warning("Failed to fetch %s %s transfers: %s", team_name, win_label, e)
                 time.sleep(5)
+                complete = False
                 continue
 
-            arrivals, departures = _parse_transfers_page(resp.text, team_name)
+            arrivals, departures = _parse_transfers_page(html, team_name)
             for r in arrivals + departures:
                 r["window"] = win_label
-            all_rows.extend(arrivals)
-            all_rows.extend(departures)
+            club_rows.extend(arrivals)
+            club_rows.extend(departures)
             n_in += len(arrivals)
             n_out += len(departures)
             time.sleep(4)
         log.info("  %s: %d arrivals, %d departures", team_name, n_in, n_out)
+        # Every Serie A club has transfers in a season; two clubs in a row whose
+        # pages parse to nothing is a block served as a normal-looking page.
+        empty_streak = empty_streak + 1 if (complete and not club_rows) else 0
+        if empty_streak >= 2:
+            raise TransfermarktBlocked(
+                f"{season}: transfer pages of {empty_streak} consecutive clubs parsed to 0 rows "
+                "(challenge page or layout change)"
+            )
+        if not complete or not club_rows:
+            # A club is cached by having rows, so a half-failed one is simply
+            # retried next run; an empty club is not a result worth caching.
+            continue
+        df = _replace_club_rows(df, club_rows, team_name)
+        _write_cache(cache_path, _prune_to_league(df, league_teams, only_teams))
 
-    new_df = pd.DataFrame(all_rows)
-
-    if cached_df is not None and not new_df.empty:
-        df = pd.concat([cached_df, new_df], ignore_index=True)
-    elif cached_df is not None:
-        df = cached_df
-    else:
-        df = new_df
+    if df is None:
+        df = pd.DataFrame()
 
     # Same two ingredients as the squad cache: a team map that is a historical
     # superset and an append-only merge. scrape_squad_market_values got this
@@ -540,14 +721,14 @@ def scrape_transfers(
     # Empoli, Pisa and Verona, a third of the /transfers page.
     df = _prune_to_league(df, league_teams, only_teams)
 
-    TM_DIR.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(cache_path, index=False)
+    if not df.empty or cached_df is not None:
+        _write_cache(cache_path, df)
     log.info("Saved %d transfers to %s", len(df), cache_path)
     return df
 
 
 def scrape_rumors(
-    season: str = "2026-2027",
+    season: str,
     league: str = "serie_a",
     only_teams: set[str] | None = None,
     coverage: dict[str, str] | None = None,
@@ -635,9 +816,7 @@ def _parse_rumors_page(html: str, team_name: str) -> list[dict]:
             continue
         # TM renders a spacer/detail sub-row per player that also carries a
         # hauptlink; it has no age cell. Skip it to avoid duplicate all-NaN rows.
-        has_age = any(
-            re.match(r"^\d{1,2}$", td.get_text(strip=True)) for td in tr.find_all("td")
-        )
+        has_age = any(re.match(r"^\d{1,2}$", td.get_text(strip=True)) for td in tr.find_all("td"))
         if not has_age:
             continue
         rumor: dict = {"team": team_name, "player_name": player}
@@ -840,90 +1019,227 @@ def _parse_market_value(text: str) -> Optional[float]:
         return None
 
 
-def compute_squad_value_features(
-    matches: pd.DataFrame, market_values: pd.DataFrame
-) -> pd.DataFrame:
-    """Add squad market value features to the match table.
+# ────────────────────────────────────────────────────────────────────────────
+#  Manager history
+# ────────────────────────────────────────────────────────────────────────────
+# Who was in charge of a club on a given day, dated to the day, for every club
+# of the record. config/managers.py reads the file; until 2026-12-05 it read a
+# table typed into itself (wrong man on 639 team-matches, nobody on 591).
+#
+# Specimens verified 2026-12-05 (Udinese): a club's staff-history page is one
+# `table.items`, seven cells a row, name in `td.hauptlink a`, appointed and
+# end-of-post in cells 3 and 4 as dd/mm/yyyy, end blank while in post. The page
+# lists caretakers with the managers: the caretaker-only view (`/personalie_id/10`)
+# was fetched for all 45 clubs that day and each of its 80 rows was already on
+# the default page, so it is not requested. The league's managers page names
+# each club's current manager, one row a club, with the club's
+# `/startseite/verein/<id>` link.
 
-    Columns added:
-      home_squad_value, away_squad_value, squad_value_ratio,
-      home_avg_player_value, away_avg_player_value
+
+_COMPETITION_SLUGS = {"serie_a": "serie-a", "premier_league": "premier-league"}
+
+
+def _parse_manager_history(html: str) -> list[dict]:
+    """The tenures on one club's staff-history page, newest first as the page
+    has them: ``manager``, ``start_date``, ``end_date`` (None while in post).
+    A row with no appointment date cannot be placed in time and is left out."""
+    table = BeautifulSoup(html, "lxml").select_one("table.items")
+    body = table.find("tbody") if table is not None else None
+    if body is None:
+        return []
+    tenures: list[dict] = []
+    for tr in body.find_all("tr", recursive=False):
+        cells = tr.find_all("td", recursive=False)
+        name = tr.select_one("td.hauptlink a")
+        if name is None or len(cells) < 4:
+            continue
+        start = _tm_date_iso(cells[2].get_text(strip=True))
+        if not start:
+            continue
+        row = {
+            "manager": name.get_text(strip=True),
+            "start_date": start,
+            "end_date": _tm_date_iso(cells[3].get_text(strip=True)),
+        }
+        if row not in tenures:  # two co-caretakers of one name are listed twice
+            tenures.append(row)
+    return tenures
+
+
+def _parse_current_managers(html: str) -> dict[int, str]:
+    """{verein id: manager} from the league's managers page."""
+    table = BeautifulSoup(html, "lxml").select_one("table.items")
+    body = table.find("tbody") if table is not None else None
+    if body is None:
+        return {}
+    current: dict[int, str] = {}
+    for tr in body.find_all("tr", recursive=False):
+        name = tr.select_one("td.hauptlink a")
+        club = tr.select_one("a[href*='/startseite/verein/']")
+        m = re.search(r"/startseite/verein/(\d+)", club.get("href", "")) if club is not None else None
+        if name is not None and m:
+            current[int(m.group(1))] = name.get_text(strip=True)
+    return current
+
+
+def _manager_key(name: object) -> str:
+    """Accent- and case-folded name: "Kosta Runjaić" and "Kosta Runjaic" are one man."""
+    from config.managers import manager_name
+
+    return manager_name(name).lower()
+
+
+def refresh_manager_history(league: str = "serie_a", *, members: set[str] | None = None, full: bool = False,
+                            delay: float = 4.0) -> dict:
+    """Keep ``manager_history_{league}.parquet`` current. Returns what it did.
+
+    It reads the league's managers page (one request) and then a club's own
+    page only when there is a reason to:
+
+    * the league's page names a manager the file does not have in post there;
+    * the file has no rows for the club (so a missing file is rebuilt whole by
+      the scheduled job, not left holding this season's twenty);
+    * the club is one of this season's (``members``, from
+      ``current_league_teams``; asked for when not given) and the league's page
+      does not list it. That page is one row per club that HAS a manager, so a
+      sacking with nobody appointed yet is a row that disappears: without this
+      the sacked man stayed in post on file and the run confirmed it.
+
+    ``full=True`` re-reads every club of the record (45 for Serie A, one page
+    each): a re-take by hand.
+
+    What is on disk is never made worse: a refusal stops the run with
+    everything fetched so far saved; a page that parses to nothing, or (outside
+    a re-take) to fewer tenures than the file holds for the club, leaves the
+    club's rows alone; a page that cannot be fetched is skipped and the run
+    goes on to the next club; an empty table is never written.
+
+    Every run writes its summary beside the file (``config.managers
+    .manager_history_status``); health_check reads ``confirmed_at`` from it, and
+    that moves only on a run that left nothing open (``config.managers
+    .MANAGER_OPEN_ENDS``):
+
+    * ``missing``: a club of the record with no rows on file;
+    * ``unparsed``: a club whose page gave nothing usable;
+    * ``unread``: a club whose page could not be fetched;
+    * ``unconfirmed``: a club whose own page and the league's page disagree
+      about who is in post (the two are edited at different times): the
+      league's page names a man the club's does not have, or lists nobody
+      where the club's still has one;
+    * ``unmapped``: a club on the league's page that is not in the team map;
+    * ``unknown_members``: this season's clubs could not be read, so a club
+      missing from the league's page could not be noticed.
     """
-    if market_values.empty:
-        return matches
+    from config import managers as _managers
+    from scripts.utils.match_timing import now_utc
 
-    # Aggregate per team
-    team_values = (
-        market_values.groupby("team")["market_value_eur"]
-        .agg(["sum", "mean", "median", "max", "count"])
-        .rename(columns={
-            "sum": "squad_total_value",
-            "mean": "avg_player_value",
-            "median": "median_player_value",
-            "max": "max_player_value",
-            "count": "squad_size",
-        })
-        .reset_index()
-    )
+    teams = _get_league_teams(league)
+    by_id = {cid: name for name, (_slug, cid) in teams.items()}
+    path = _managers.manager_history_file(league)
+    df = pd.read_parquet(path) if path.exists() else None
+    summary: dict = {"fetched": [], "changed": [], "absent": [], "missing": [], "unparsed": [], "unread": [],
+                     "unconfirmed": [], "unmapped": [], "unknown_members": False,
+                     "rows": 0 if df is None else len(df), "blocked": False, "error": None, "confirmed": False}
 
-    df = matches.copy()
-    for prefix, team_col in [("home", "home_team"), ("away", "away_team")]:
-        tv = team_values.copy()
-        tv = tv.rename(columns={
-            c: f"{prefix}_{c}" for c in tv.columns if c != "team"
-        })
-        tv = tv.rename(columns={"team": team_col})
-        df = df.merge(tv, on=team_col, how="left")
+    def on_file(team: str) -> int:
+        return 0 if df is None or df.empty else int((df["team"] == team).sum())
 
-    # Ratio
-    if "home_squad_total_value" in df.columns and "away_squad_total_value" in df.columns:
-        h = pd.to_numeric(df["home_squad_total_value"], errors="coerce")
-        a = pd.to_numeric(df["away_squad_total_value"], errors="coerce")
-        df["squad_value_ratio"] = h / a.replace(0, float("nan"))
+    def in_post(team: str) -> set[str]:
+        if df is None or df.empty:
+            return set()
+        rows = df[(df["team"] == team) & df["end_date"].isna()]
+        return {_manager_key(m) for m in rows["manager"]}
 
-    return df
+    named: dict[str, str] = {}  # club -> the man the league's page has in post
+    absent: set[str] = set()  # this season's clubs the league's page does not list
+    try:
+        current = _parse_current_managers(_get_page(
+            f"{TM_BASE}/{_COMPETITION_SLUGS[league]}/trainer/pokalwettbewerb/{_COMPETITION_IDS[league]}"))
+        if not current:
+            summary["error"] = "the league's managers page parsed to no club (layout change?)"
+            log.warning("Manager history: %s", summary["error"])
+            if not full:
+                return _record_manager_refresh(league, summary)
+        else:
+            summary["unmapped"] = sorted(f"verein {cid} ({manager})" for cid, manager in current.items()
+                                         if cid not in by_id)
+            named = {by_id[cid]: manager for cid, manager in current.items() if cid in by_id}
+            if members is None:
+                time.sleep(delay)
+                members = current_league_teams(get_current_season(), league)
+            if members is None:
+                summary["unknown_members"] = True
+                log.warning("Manager history: this season's clubs could not be read, so a club the league's page "
+                            "does not list would go unnoticed; the run confirms nothing")
+            else:
+                absent = set(members) - set(named)
+                summary["absent"] = sorted(absent)
+        wanted = sorted(teams) if full else sorted(
+            {team for team, manager in named.items() if _manager_key(manager) not in in_post(team)}
+            | {team for team in teams if not on_file(team)}
+            | absent)
+        if wanted:
+            time.sleep(delay)
+        for i, team in enumerate(wanted):
+            slug, cid = teams[team]
+            try:
+                tenures = _parse_manager_history(_get_page(f"{TM_BASE}/{slug}/mitarbeiterhistorie/verein/{cid}"))
+            except requests.RequestException as e:  # not a refusal: this club's page only
+                summary["unread"].append(team)
+                log.warning("Manager history: %s's page could not be fetched (%s: %s); its rows on file are kept",
+                            team, type(e).__name__, e)
+                time.sleep(delay)
+                continue
+            time.sleep(delay)
+            summary["fetched"].append(team)
+            held = on_file(team)
+            if not tenures or (not full and len(tenures) < held):
+                summary["unparsed"].append(team)
+                log.warning("Manager history: %s's page parsed to %d tenure(s) where the file holds %d; "
+                            "its rows on file are kept", team, len(tenures), held)
+                continue
+            before = in_post(team)
+            stamp = now_utc().isoformat(timespec="seconds")
+            df = _replace_club_rows(df, [{"team": team, **t, "tm_club_id": cid, "source": "transfermarkt",
+                                          "fetched_at": stamp} for t in tenures], team)
+            _write_cache(path, df)
+            if in_post(team) != before:
+                summary["changed"].append(team)
+            if team in named and _manager_key(named[team]) not in in_post(team):
+                summary["unconfirmed"].append(team)
+                log.warning("Manager history: the league's page has %s at %s, the club's own page does not yet",
+                            named[team], team)
+            elif team in absent and in_post(team):
+                summary["unconfirmed"].append(team)
+                log.warning("Manager history: the league's page lists nobody at %s, the club's own page still has "
+                            "somebody in post", team)
+            if len(wanted) > 10 and (i + 1) % 10 == 0:
+                log.info("Manager history: %d/%d clubs", i + 1, len(wanted))
+    except TransfermarktBlocked as e:
+        summary["blocked"], summary["error"] = True, str(e)
+        log.warning("Manager history: Transfermarkt refused (%s); %d club(s) fetched before it", e, len(summary["fetched"]))
+    except requests.RequestException as e:  # the league's page itself
+        summary["error"] = f"the league's managers page could not be read ({type(e).__name__}: {e})"
+        log.warning("Manager history: %s", summary["error"])
+    summary["rows"] = 0 if df is None else len(df)
+    summary["missing"] = sorted(team for team in teams if not on_file(team))
+    summary["confirmed"] = (not summary["blocked"] and not summary["error"] and path.exists()
+                            and not _managers.manager_open_ends(summary))
+    return _record_manager_refresh(league, summary)
 
 
-def compute_transfer_features(
-    matches: pd.DataFrame, transfers: pd.DataFrame
-) -> pd.DataFrame:
-    """Add transfer activity features to the match table.
+def _record_manager_refresh(league: str, summary: dict) -> dict:
+    """Write the run's summary beside the history; ``confirmed_at`` is this
+    run's time when it confirmed the file, else the last time one did."""
+    from config import managers as _managers
+    from config.settings import atomic_write_json
+    from scripts.utils.match_timing import now_utc
 
-    Columns added:
-      home_transfer_spend, away_transfer_spend,
-      home_transfer_income, away_transfer_income,
-      home_net_spend, away_net_spend,
-      home_new_signings, away_new_signings
-    """
-    if transfers.empty:
-        return matches
-
-    df = matches.copy()
-
-    for prefix, team_col in [("home", "home_team"), ("away", "away_team")]:
-        for direction, label in [("in", "spend"), ("out", "income")]:
-            t = transfers[transfers["transfer_type"] == direction].copy()
-            team_spend = (
-                t.groupby("team")["fee_eur"]
-                .agg(["sum", "count"])
-                .rename(columns={"sum": f"transfer_{label}", "count": f"transfers_{direction}"})
-                .reset_index()
-                .rename(columns={"team": team_col})
-            )
-            col_map = {
-                c: f"{prefix}_{c}" for c in team_spend.columns if c != team_col
-            }
-            team_spend = team_spend.rename(columns=col_map)
-            df = df.merge(team_spend, on=team_col, how="left")
-
-    # Net spend
-    for prefix in ("home", "away"):
-        spend_col = f"{prefix}_transfer_spend"
-        income_col = f"{prefix}_transfer_income"
-        if spend_col in df.columns and income_col in df.columns:
-            df[f"{prefix}_net_spend"] = (
-                pd.to_numeric(df[spend_col], errors="coerce").fillna(0)
-                - pd.to_numeric(df[income_col], errors="coerce").fillna(0)
-            )
-
-    return df
+    now = now_utc().isoformat(timespec="seconds")
+    last = _managers.manager_history_status(league).get("confirmed_at")
+    status = {**summary, "checked_at": now, "confirmed_at": now if summary["confirmed"] else last}
+    try:
+        atomic_write_json(_managers.manager_history_status_file(league), status)
+    except OSError as e:
+        log.warning("Manager history: the refresh status could not be written (%s)", e)
+    return summary

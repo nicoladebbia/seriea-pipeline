@@ -6,53 +6,64 @@ Validates that:
 2. xG models produce realistic goal expectations
 3. ML classifier integrates properly
 4. Ensemble combines predictions correctly
-5. Historical backtesting shows improvement over factor-only
 
-Run with: python tests/test_ensemble_predictions.py
+These run the real engine over the models and the fixture rows on disk; a
+checkout with neither skips them. A fixture is scored on the row the feature
+build made for it and on nothing else, so every match used here is one of the
+rows on file (``_fixtures_on_file``): until 2026-12-06 the tests named a match
+by hand and the engine put a row together for it from each club's last one.
 """
 
 import sys
 from pathlib import Path
 
+import pytest
+
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-import json
-import numpy as np
-import pandas as pd
-from datetime import datetime
+from config.settings import DATA_DIR
+
+# every EnsemblePredictor built here writes as it loads, and each predict() appends to the ledger
+pytestmark = [
+    pytest.mark.usefixtures("engine_artifacts_in_tmp"),
+    pytest.mark.skipif(
+        not (DATA_DIR / "features" / "features_serie_a.parquet").exists()
+        or not (DATA_DIR / "models" / "universal" / "catboost_no_odds.cbm").exists(),
+        reason="no feature frame or trained models on disk",
+    ),
+]
 
 
 class Results:
-    def __init__(self):
-        self.passed = 0
-        self.failed = 0
-        self.errors = []
+    """What a check in this file reports. A failed one fails the test: until
+    2026-12-05 it was printed and counted, and the test passed."""
 
-    def add_pass(self, test_name: str, details: str = ""):
-        self.passed += 1
-        print(f"  [PASS] {test_name}")
-        if details:
-            print(f"         {details}")
+    def add_pass(self, test_name: str, details: str = "") -> None:
+        print(f"  [PASS] {test_name}" + (f": {details}" if details else ""))
 
-    def add_fail(self, test_name: str, error: str):
-        self.failed += 1
-        self.errors.append((test_name, error))
-        print(f"  [FAIL] {test_name}")
-        print(f"         {error}")
-
-    def summary(self):
-        total = self.passed + self.failed
-        print(f"\n{'=' * 70}")
-        print(f"ENSEMBLE TEST RESULTS: {self.passed}/{total} tests passed")
-        if self.errors:
-            print(f"\nFailed tests:")
-            for name, error in self.errors:
-                print(f"  - {name}: {error}")
-        return self.failed == 0
+    def add_fail(self, test_name: str, error: str = "") -> None:
+        pytest.fail(f"{test_name}: {error}")
 
 
 results = Results()
+
+
+def _fixtures_on_file() -> list[dict]:
+    """The fixtures the feature build has a row for, as the engine is handed them."""
+    import pandas as pd
+
+    path = DATA_DIR / "features" / "upcoming_features_serie_a.parquet"
+    if not path.exists():
+        pytest.skip("no fixture rows on file")
+    rows = pd.read_parquet(path, columns=["home_team", "away_team", "match_date"])
+    if rows.empty:
+        pytest.skip("the fixture rows file holds no fixture (a break in the calendar)")
+    days = pd.to_datetime(rows["match_date"]).dt.strftime("%Y-%m-%d")
+    return [
+        {"home_team": str(home), "away_team": str(away), "date": str(day)}
+        for home, away, day in zip(rows["home_team"], rows["away_team"], days)
+    ]
 
 
 def test_xg_predictor_loads():
@@ -77,47 +88,17 @@ def test_xg_predictor_loads():
 
 
 def test_xg_poisson_conversion():
-    """Test Poisson probability conversion."""
-    print("\n=== Testing Poisson Conversion ===")
+    """The xG legs' 1X2 is the plain Poisson of the two numbers (``ml.poisson``):
+    the engine's own copy, with a typed draw table on top, is gone."""
+    from ml.poisson import poisson_win_prob
 
-    try:
-        from scripts.prediction.ensemble_prediction_engine import XGPredictor
+    probs = poisson_win_prob(1.5, 1.0)
+    assert probs["H"] > probs["A"], "home xG 1.5 v away 1.0 should favour home"
+    assert abs(probs["H"] + probs["D"] + probs["A"] - 1.0) < 0.001
 
-        predictor = XGPredictor()
-
-        # Test with typical xG values
-        probs = predictor._poisson_win_prob(1.5, 1.0)
-
-        # Home win should be most likely when home_xg > away_xg
-        if probs["H"] > probs["A"]:
-            results.add_pass("Poisson: Higher xG -> higher win prob",
-                           f"H={probs['H']:.1%}, A={probs['A']:.1%}")
-        else:
-            results.add_fail("Poisson conversion", "Home xG 1.5 vs Away 1.0 should favor home")
-
-        # Probabilities should sum to 1
-        total = probs["H"] + probs["D"] + probs["A"]
-        if abs(total - 1.0) < 0.001:
-            results.add_pass("Poisson probabilities sum to 1", f"Total: {total:.4f}")
-        else:
-            results.add_fail("Poisson normalization", f"Total: {total}")
-
-        # Test equal xG -> roughly equal H/A
-        equal_probs = predictor._poisson_win_prob(1.5, 1.5)
-        if abs(equal_probs["H"] - equal_probs["A"]) < 0.05:
-            results.add_pass("Equal xG -> equal win probs",
-                           f"H={equal_probs['H']:.1%}, A={equal_probs['A']:.1%}")
-        else:
-            results.add_fail("Equal xG test", "Should have similar H and A probabilities")
-
-        # Draw should be significant with equal xG
-        if equal_probs["D"] > 0.20:
-            results.add_pass("Draw probability reasonable", f"D={equal_probs['D']:.1%}")
-        else:
-            results.add_fail("Draw probability", f"Too low: {equal_probs['D']:.1%}")
-
-    except Exception as e:
-        results.add_fail("Poisson conversion test", str(e)[:80])
+    equal = poisson_win_prob(1.5, 1.5)
+    assert abs(equal["H"] - equal["A"]) < 1e-9
+    assert equal["D"] > 0.20
 
 
 def test_ml_classifier_loads():
@@ -141,42 +122,17 @@ def test_ml_classifier_loads():
         results.add_fail("ML classifier import", str(e)[:80])
 
 
-def test_feature_builder():
-    """Test feature builder creates valid features."""
-    print("\n=== Testing Feature Builder ===")
+def test_the_fixture_rows_load_and_hold_a_row_for_every_fixture_on_file():
+    from scripts.prediction.ensemble_prediction_engine import FixtureRows
 
-    try:
-        from scripts.prediction.ensemble_prediction_engine import FeatureBuilder
-
-        builder = FeatureBuilder()
-        loaded = builder.load_historical()
-
-        if loaded:
-            results.add_pass("Historical data loaded",
-                           f"{len(builder.df)} matches, {len(builder.team_features)} team caches")
-
-            # Test building features for a match
-            features = builder.build_match_features("Inter", "Milan")
-
-            if features is not None and len(features) > 0:
-                results.add_pass("Features built for Inter vs Milan",
-                               f"{len(features.columns)} features")
-
-                # Check key features exist
-                if "elo_diff" in features.columns:
-                    results.add_pass("elo_diff feature exists", f"Value: {features['elo_diff'].iloc[0]:.1f}")
-                else:
-                    results.add_fail("elo_diff feature", "Missing")
-
-                if "home_elo" in features.columns:
-                    results.add_pass("home_elo feature exists", f"Value: {features['home_elo'].iloc[0]:.1f}")
-            else:
-                results.add_fail("Feature building", "No features returned")
-        else:
-            results.add_fail("Historical data load", "Failed to load features.parquet")
-
-    except Exception as e:
-        results.add_fail("Feature builder test", str(e)[:80])
+    fixtures = _fixtures_on_file()
+    rows = FixtureRows()
+    assert rows.load()
+    for fixture in fixtures:
+        row = rows.row_for(fixture["home_team"], fixture["away_team"], fixture["date"])
+        assert row is not None and len(row) == 1, fixture
+        assert len(row.columns) > 500 and {"home_elo", "away_elo"} <= set(row.columns)
+        assert 1000 < row["home_elo"].iloc[0] < 2200
 
 
 def test_ensemble_predictor():
@@ -201,22 +157,8 @@ def test_ensemble_predictor():
                 results.add_fail("Ensemble weights", f"Sum: {total_weight}")
 
             # Test prediction
-            test_match = {
-                "home_team": "Roma",
-                "away_team": "Cagliari",
-                "date": "2026-02-09",
-            }
-            test_factors = {
-                "home_factors": ["home_favorite"],
-                "away_factors": [],
-                "neutral_factors": [],
-                "home_lift": 0.12,
-                "away_lift": 0,
-                "n_home_factors": 1,
-                "n_away_factors": 0,
-            }
-
-            pred = ensemble.predict(test_match, test_factors, {}, include_components=True)
+            test_match = _fixtures_on_file()[0]
+            pred = ensemble.predict(test_match, include_components=True)
 
             if pred:
                 results.add_pass("Ensemble prediction generated")
@@ -233,7 +175,7 @@ def test_ensemble_predictor():
                 # Check component predictions exist
                 components = pred.get("component_predictions", {})
                 if "factor" in components:
-                    results.add_pass("Factor component included")
+                    results.add_fail("Factor leg", "the typed factor leg is back among the components")
                 if "xg" in components:
                     results.add_pass("xG component included",
                                    f"H={components['xg']['prob_H']:.1%}")
@@ -252,227 +194,52 @@ def test_ensemble_predictor():
 
 
 def test_xg_predictions_realistic():
-    """Test that xG predictions are in realistic ranges."""
-    print("\n=== Testing xG Prediction Realism ===")
+    """The regressors' two numbers on every fixture row on file are goals a
+    Serie A side can expect, and not the same number for every match."""
+    from scripts.prediction.ensemble_prediction_engine import FixtureRows, XGPredictor
 
-    try:
-        from scripts.prediction.ensemble_prediction_engine import XGPredictor, FeatureBuilder
+    fixtures = _fixtures_on_file()
+    predictor = XGPredictor()
+    if not predictor.load_models():
+        pytest.skip("no xG models on disk")
+    rows = FixtureRows()
+    assert rows.load()
 
-        predictor = XGPredictor()
-        builder = FeatureBuilder()
-
-        if not predictor.load_models():
-            results.add_fail("xG models not available", "Skip realism test")
-            return
-
-        if not builder.load_historical():
-            results.add_fail("Historical data not available", "Skip realism test")
-            return
-
-        # Test with strong vs weak team
-        features = builder.build_match_features("Inter", "Lecce")
-        if features is None:
-            results.add_fail("Feature building failed", "Inter vs Lecce")
-            return
-
-        result = predictor.predict(features)
-
-        if result:
-            home_xg = result["home_xg"]
-            away_xg = result["away_xg"]
-
-            # xG should be between 0.5 and 4.0 typically
-            if 0.5 <= home_xg <= 4.0:
-                results.add_pass(f"Home xG in range: {home_xg:.2f}")
-            else:
-                results.add_fail("Home xG out of range", f"xG={home_xg}")
-
-            if 0.5 <= away_xg <= 4.0:
-                results.add_pass(f"Away xG in range: {away_xg:.2f}")
-            else:
-                results.add_fail("Away xG out of range", f"xG={away_xg}")
-
-            # Strong home team should have higher xG
-            if home_xg > away_xg:
-                results.add_pass("Strong team has higher xG",
-                               f"Inter {home_xg:.2f} vs Lecce {away_xg:.2f}")
-            else:
-                results.add_fail("xG logic", f"Inter should > Lecce ({home_xg:.2f} vs {away_xg:.2f})")
-        else:
-            results.add_fail("xG prediction failed", "No result returned")
-
-    except Exception as e:
-        results.add_fail("xG realism test", str(e)[:80])
+    numbers = []
+    for fixture in fixtures:
+        result = predictor.predict(rows.row_for(fixture["home_team"], fixture["away_team"], fixture["date"]))
+        assert result, fixture
+        for side in ("home_xg", "away_xg"):
+            assert 0.2 <= result[side] <= 4.0, (fixture, side, result[side])
+        assert abs(result["prob_H"] + result["prob_D"] + result["prob_A"] - 1.0) < 0.001
+        numbers.append((round(result["home_xg"], 3), round(result["away_xg"], 3)))
+    if len(fixtures) >= 4:
+        assert len(set(numbers)) > 1, "every fixture got the same expected goals"
 
 
-def test_ensemble_vs_factor_only():
-    """Test that ensemble provides different predictions than factor-only."""
-    print("\n=== Testing Ensemble vs Factor-Only ===")
+def test_the_served_1x2_is_the_models_component():
+    """With the real models loaded: the number on the row is the 1X2 model's
+    own (through the class bias its walk-forward measured), to the rounding."""
+    from config.settings import DATA_DIR, MODELS_DIR
+    from scripts.prediction.ensemble_prediction_engine import EnsemblePredictor
 
-    try:
-        from scripts.prediction.ensemble_prediction_engine import EnsemblePredictor
+    if not (MODELS_DIR / "universal" / "catboost_no_odds.cbm").exists():
+        pytest.skip("no 1X2 model on disk")
+    if not (DATA_DIR / "features" / "features_serie_a.parquet").exists():
+        pytest.skip("no feature frame on disk")
+    ensemble = EnsemblePredictor()
+    assert ensemble.initialize()
+    assert "ml" in ensemble.available_methods, "the 1X2 model is on disk and did not load"
 
-        ensemble = EnsemblePredictor()
-        if not ensemble.initialize():
-            results.add_fail("Ensemble not initialized", "Skip comparison test")
-            return
-
-        test_cases = [
-            ("Roma", "Cagliari"),
-            ("Inter", "Lecce"),
-            ("Juventus", "Lazio"),
-        ]
-
-        differences = []
-        for home, away in test_cases:
-            match = {"home_team": home, "away_team": away}
-            factors = {
-                "home_factors": ["home_favorite"],
-                "away_factors": [],
-                "neutral_factors": [],
-                "home_lift": 0.12,
-                "away_lift": 0,
-                "n_home_factors": 1,
-                "n_away_factors": 0,
-            }
-
-            pred = ensemble.predict(match, factors, {}, include_components=True)
-            if pred and "component_predictions" in pred:
-                factor_h = pred["component_predictions"].get("factor", {}).get("prob_H", 0)
-                ensemble_h = pred["probabilities"]["home"]
-                diff = abs(ensemble_h - factor_h)
-                differences.append(diff)
-
-        if differences:
-            avg_diff = np.mean(differences)
-            if avg_diff > 0.01:  # At least 1% difference on average
-                results.add_pass("Ensemble differs from factor-only",
-                               f"Avg difference: {avg_diff:.1%}")
-            else:
-                results.add_fail("Ensemble too similar", f"Avg diff: {avg_diff:.1%}")
-        else:
-            results.add_fail("No predictions generated", "Comparison failed")
-
-    except Exception as e:
-        results.add_fail("Ensemble vs factor test", str(e)[:80])
-
-
-def test_historical_backtest():
-    """Test ensemble on historical data to verify improvement."""
-    print("\n=== Testing Historical Backtest ===")
-
-    try:
-        from config.settings import DATA_DIR
-
-        cv_path = DATA_DIR / "models" / "universal" / "cv_predictions.parquet"
-
-        if not cv_path.exists():
-            results.add_fail("CV predictions not found", "Run training first")
-            return
-
-        df = pd.read_parquet(cv_path)
-
-        # Check ML model accuracy from CV
-        if "predicted" in df.columns and "actual" in df.columns:
-            ml_accuracy = (df["predicted"] == df["actual"]).mean()
-            results.add_pass(f"ML model CV accuracy: {ml_accuracy:.1%}")
-
-            if ml_accuracy > 0.50:
-                results.add_pass("ML beats random baseline",
-                               f"{ml_accuracy:.1%} > 50%")
-            else:
-                results.add_fail("ML performance", f"Only {ml_accuracy:.1%}")
-
-            # Check high confidence accuracy
-            if "confidence" in df.columns:
-                high_conf = df[df["confidence"] > 0.55]
-                if len(high_conf) > 100:
-                    high_acc = (high_conf["predicted"] == high_conf["actual"]).mean()
-                    results.add_pass(f"High conf accuracy: {high_acc:.1%}",
-                                   f"({len(high_conf)} samples)")
-                else:
-                    results.add_pass("High conf sample size limited",
-                                   f"Only {len(high_conf)} samples")
-
-        else:
-            results.add_fail("CV predictions format", "Missing predicted/actual columns")
-
-    except Exception as e:
-        results.add_fail("Historical backtest", str(e)[:80])
-
-
-def test_predictions_output():
-    """Test that the prediction output is valid."""
-    print("\n=== Testing Predictions Output ===")
-
-    try:
-        from config.settings import DATA_DIR
-
-        pred_path = DATA_DIR / "upcoming" / "predictions.json"
-
-        if not pred_path.exists():
-            results.add_fail("Predictions file not found", "Run ensemble first")
-            return
-
-        with open(pred_path) as f:
-            data = json.load(f)
-
-        # Check structure
-        if "predictions" in data:
-            results.add_pass("Predictions key exists",
-                           f"{len(data['predictions'])} predictions")
-        else:
-            results.add_fail("Predictions structure", "Missing 'predictions' key")
-            return
-
-        if "ensemble_enabled" in data:
-            results.add_pass(f"Ensemble enabled: {data['ensemble_enabled']}")
-
-        if "methods_available" in data:
-            results.add_pass(f"Methods: {data['methods_available']}")
-
-        # Check individual predictions
-        for pred in data["predictions"][:2]:  # Check first 2
-            match = pred.get("match", "Unknown")
-
-            if "probabilities" in pred:
-                probs = pred["probabilities"]
-                total = probs["home"] + probs["draw"] + probs["away"]
-                if abs(total - 1.0) < 0.01:
-                    results.add_pass(f"{match}: Valid probabilities")
-                else:
-                    results.add_fail(f"{match}: Invalid probabilities", f"Sum={total}")
-
-            if "component_predictions" in pred:
-                components = pred["component_predictions"]
-                if "xg_details" in components:
-                    xg = components["xg_details"]
-                    results.add_pass(f"{match}: xG predictions",
-                                   f"H={xg['home_xg']:.2f} A={xg['away_xg']:.2f}")
-
-    except Exception as e:
-        results.add_fail("Predictions output test", str(e)[:80])
-
-
-def main():
-    print("=" * 70)
-    print("ENSEMBLE PREDICTION SYSTEM TESTS")
-    print(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print("=" * 70)
-
-    test_xg_predictor_loads()
-    test_xg_poisson_conversion()
-    test_ml_classifier_loads()
-    test_feature_builder()
-    test_ensemble_predictor()
-    test_xg_predictions_realistic()
-    test_ensemble_vs_factor_only()
-    test_historical_backtest()
-    test_predictions_output()
-
-    success = results.summary()
-    return 0 if success else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+    scored = 0
+    for fixture in _fixtures_on_file()[:3]:
+        home, away = fixture["home_team"], fixture["away_team"]
+        pred = ensemble.predict(fixture, include_components=True)
+        assert pred is not None, f"{home} v {away}: no prediction"
+        model = pred["component_predictions"]["ml"]
+        assert pred["weights_applied"] == {"ml": 1.0} and pred["one_x_two_source"] == "model"
+        for side, key in (("home", "prob_H"), ("draw", "prob_D"), ("away", "prob_A")):
+            assert pred["probabilities"][side] == pytest.approx(model[key], abs=0.0006)
+            assert pred["betting_probabilities"][side] == pytest.approx(model[key], abs=0.0001)
+        scored += 1
+    assert scored >= 1

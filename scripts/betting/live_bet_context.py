@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Live Bet Context — answers 'what bets/parlays does the user have on this match?'
+"""Live Bet Context — answers 'what bets does the user have on this match?'
 
-Central module that ties pending bets + parlays to live match events,
+Central module that ties the journal's bets to live match events,
 generating human-readable commentary for each market type.
 
 Handles the REAL journal shapes (verified 2026-08-31 against bet_journal.json):
@@ -19,29 +19,51 @@ tackles) via live Sofascore player stats, for the day those are activated.
 
 Usage:
     from scripts.betting.live_bet_context import get_match_bet_context
-    ctx = get_match_bet_context("Cagliari vs Napoli", home_score=0, away_score=1, minute=34)
+    ctx = get_match_bet_context("Cagliari vs Napoli", home_score=0, away_score=1, minute=34,
+                                match_day="2026-12-06")
 """
 
-import json
 import logging
 import math
 import re
-from pathlib import Path
 from typing import Dict, List
 
+from scripts.utils.match_timing import now_utc
 from scripts.utils.parsing import extract_line
 
 log = logging.getLogger(__name__)
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-DATA_DIR = _PROJECT_ROOT / "data"
-PARLAY_REPORT_PATH = DATA_DIR / "betting" / "parlay_report.json"
+
+def on_this_fixture(bet: Dict, match_key: str, match_day=None) -> bool:
+    """A journal row is a bet on THIS match: the same two clubs AND the
+    match's own day.
+
+    A Serie A fixture comes round every season. Until 2026-12-06 the live
+    cards asked for the clubs alone, over every row the journal has ever
+    held: with no bet placed since the rebuild, the weekend of 5-6 December
+    was told "You have 3 bet(s) on this match" (Lazio v Atalanta), "Full
+    time, bets won, +EUR 60.26" (Genoa v Torino) and "bets lost, EUR -9.43"
+    (Milan v Parma), each a bet of last season's meeting, at the priority of
+    a match with money on it. The fourth lookup by the clubs alone (the
+    journal's dedup, the projections' "played" flag, the closing prices).
+
+    ``match_day`` is the kickoff as the caller knows it (an ISO time or a
+    "YYYY-MM-DD"); with none, the match is one being played now, so today's.
+    The day rule is the closing-price capture's (``is_the_bets_fixture``): a
+    row with no date cannot be shown to be this match and is not.
+    """
+    from scripts.betting.clv_capture import is_the_bets_fixture
+
+    if _fuzzy_match_key(bet.get("match", "")) != _fuzzy_match_key(match_key):
+        return False
+    kickoff = match_day or now_utc().isoformat()
+    return is_the_bets_fixture(bet, {"commence_time": str(kickoff)})
 
 
 def get_match_bet_context(match_key: str, home_score: int = 0,
                           away_score: int = 0, minute: int = None,
-                          player_stats: dict = None) -> dict:
-    """Build full bet context for a match: pending bets, parlay legs, commentary.
+                          player_stats: dict = None, match_day=None) -> dict:
+    """Build full bet context for a match: the journal's bets and their commentary.
 
     Args:
         match_key: "Home vs Away" format
@@ -50,20 +72,18 @@ def get_match_bet_context(match_key: str, home_score: int = 0,
         minute: current match minute (None if pre-kickoff)
         player_stats: live Sofascore player stats {"home": [...], "away": [...]}
             (optional — enables live commentary on player-prop bets)
+        match_day: the match's kickoff or day (``on_this_fixture``)
 
     Returns:
         Dict with match, has_bets, total_stake, and per-bet details including
-        parlay involvement and human-readable commentary.
+        human-readable commentary.
     """
-    pending = _load_pending_bets()
-    parlay_map = _load_parlay_map()
-
-    match_bets = _find_match_bets(match_key, pending)
+    match_bets = [bet for bet in _load_pending_bets() if on_this_fixture(bet, match_key, match_day)]
 
     # If no pending bets found, check settled bets too (FT notification
     # fires after auto-settle has already marked them as won/lost)
     if not match_bets:
-        match_bets = _load_match_bets_including_settled(match_key)
+        match_bets = [bet for bet in _load_settled_bets() if on_this_fixture(bet, match_key, match_day)]
 
     bets_out = []
     total_stake = 0.0
@@ -90,8 +110,6 @@ def get_match_bet_context(match_key: str, home_score: int = 0,
         else:
             is_winning = _check_winning(market, selection, home_score, away_score)
 
-        parlay_legs = _match_bet_to_parlays(bet, parlay_map, match_key)
-
         bets_out.append({
             "market": market,
             "selection": selection,
@@ -100,7 +118,6 @@ def get_match_bet_context(match_key: str, home_score: int = 0,
             "confidence": confidence,
             "commentary": commentary,
             "is_winning": is_winning,
-            "parlay_legs": parlay_legs,
         })
 
     return {
@@ -114,112 +131,29 @@ def get_match_bet_context(match_key: str, home_score: int = 0,
 # ─── Internal helpers ────────────────────────────────────────────────────────
 
 def _load_pending_bets() -> List[Dict]:
-    """Load pending bets from the bet journal (single source of truth)."""
+    """The journal's open bets. A superseded row is not one: the engine
+    withdrew it before kickoff, it carries no stake and is never settled, so a
+    card that counted it said "You have 2 bets" over one ticket and added a
+    stake the ledger does not hold to the full-time P&L."""
     try:
         from scripts.betting.bet_journal import get_pending_bets
-        return get_pending_bets()
+        return get_pending_bets(include_superseded=False)
     except Exception as e:
         log.warning("Failed to load pending bets from journal: %s", e)
         return []
 
 
-def _load_match_bets_including_settled(match_key: str) -> List[Dict]:
-    """Load ALL bets for a match — pending AND recently settled.
-
-    At full-time, bets may already be settled by auto-settle before the
-    FT notification fires. We need to include them to show correct P&L.
-    """
+def _load_settled_bets() -> List[Dict]:
+    """The journal's settled bets. At full time the settlement job may have
+    marked a bet won or lost before the full-time card is built: the card
+    needs it for the P&L. Read through the journal (it opened the file itself,
+    at a path of its own)."""
     try:
-        journal_path = DATA_DIR / "betting" / "bet_journal.json"
-        if not journal_path.exists():
-            return []
-        with open(journal_path) as f:
-            journal = json.load(f)
-        bets = journal.get("bets", {})
-        if isinstance(bets, dict):
-            bets = list(bets.values())
-
-        norm_target = _fuzzy_match_key(match_key)
-        matched = []
-        for b in bets:
-            if b.get("status") in ("pending", "won", "lost", "push", "voided", "void"):
-                if _fuzzy_match_key(b.get("match", "")) == norm_target:
-                    matched.append(b)
-        return matched
+        from scripts.betting.bet_journal import get_settled_bets
+        return get_settled_bets()
     except Exception as e:
-        log.warning("Failed to load match bets: %s", e)
+        log.warning("Failed to load settled bets from journal: %s", e)
         return []
-
-
-def _load_parlay_map() -> Dict[str, List[dict]]:
-    """Build reverse index: normalized match key -> list of parlay leg info."""
-    if not PARLAY_REPORT_PATH.exists():
-        return {}
-    try:
-        with open(PARLAY_REPORT_PATH) as f:
-            report = json.load(f)
-    except Exception as e:
-        log.warning("Failed to load parlay report: %s", e)
-        return {}
-
-    result: Dict[str, List[dict]] = {}
-    categories = report.get("categories", {})
-    for cat_name, parlays in categories.items():
-        for parlay in parlays:
-            parlay_id = parlay.get("id", "???")
-            legs = parlay.get("legs", [])
-            combined_odds = parlay.get("combined_odds", 0)
-            for i, leg in enumerate(legs):
-                leg_match = leg.get("match", "")
-                norm_key = _fuzzy_match_key(leg_match)
-                entry = {
-                    "parlay_id": parlay_id,
-                    "category": cat_name,
-                    "leg_index": i,
-                    "total_legs": len(legs),
-                    "combined_odds": combined_odds,
-                    "leg_market": leg.get("market", ""),
-                    "leg_selection": leg.get("selection", ""),
-                }
-                result.setdefault(norm_key, []).append(entry)
-    return result
-
-
-def _find_match_bets(match_key: str, pending: List[Dict]) -> List[Dict]:
-    """Find all pending bets for a given match using fuzzy name matching."""
-    norm_target = _fuzzy_match_key(match_key)
-    matched = []
-    for bet in pending:
-        bet_match = bet.get("match", "")
-        if _fuzzy_match_key(bet_match) == norm_target:
-            matched.append(bet)
-    return matched
-
-
-def _match_bet_to_parlays(bet: dict, parlay_map: dict,
-                          match_key: str) -> List[dict]:
-    """Find parlay legs that include this bet (by match + market + selection)."""
-    norm_key = _fuzzy_match_key(match_key)
-    candidates = parlay_map.get(norm_key, [])
-    if not candidates:
-        return []
-
-    bet_market = _normalize_market(bet.get("market", ""))
-    bet_selection = bet.get("selection", "").lower().strip()
-
-    matched = []
-    for leg in candidates:
-        leg_market = _normalize_market(leg.get("leg_market", ""))
-        leg_selection = leg.get("leg_selection", "").lower().strip()
-        if leg_market == bet_market and leg_selection == bet_selection:
-            matched.append({
-                "parlay_id": leg["parlay_id"],
-                "category": leg["category"],
-                "leg_index": leg["leg_index"],
-                "total_legs": leg["total_legs"],
-                "combined_odds": leg["combined_odds"],
-            })
-    return matched
 
 
 # ─── Line / side resolution ──────────────────────────────────────────────────

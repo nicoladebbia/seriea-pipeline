@@ -1,0 +1,651 @@
+{% extends "shell.html" %}
+{#- Money: "What is my money doing, and what is allowed to bet?"
+    Data: /api/money only (web/money_page.py). Never format with prettier. -#}
+{% block title %}Money · SerieAI{% endblock %}
+{% block head %}
+<style>
+/* START HERE: what is staked, and whether real money is allowed */
+.m-verdict { padding: 56px 0 44px; display: grid; grid-template-columns: minmax(0, 1fr) 392px; gap: 48px; align-items: end; min-height: 300px; }
+.m-verdict h1 { font-family: var(--display); font-weight: 900; font-size: var(--fs-h1); line-height: .92; text-wrap: balance; max-width: 13ch; }
+.m-verdict p { margin-top: 18px; font-size: var(--fs-lead); line-height: 1.5; color: var(--flood-2); max-width: 60ch; text-wrap: pretty; }
+.m-verdict p b { color: var(--flood); font-weight: 600; }
+.m-problem { margin-top: 14px; font-size: 13px; color: var(--edge-neg); }
+
+/* the one stake level, its two factors named */
+.m-stake { padding: 22px 24px 20px; border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); }
+.m-stake .k { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 13px; color: var(--mist); font-weight: 600; }
+.m-stake .v { margin-top: 10px; font-family: var(--display); font-weight: 900; font-size: 64px; line-height: .9; }
+.m-stake .v.is-word { font-size: 40px; line-height: 1; }
+.m-stake .v small { font-family: var(--text); font-size: 14px; font-weight: 600; color: var(--flood-2); margin-left: 8px; letter-spacing: 0; }
+.m-stake .lead { margin-top: 8px; font-size: 13px; color: var(--flood-2); line-height: 1.5; }
+.m-stake .lead b { color: var(--flood); }
+.m-factor { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 12px; padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--chalk); font-size: 13px; }
+.m-factor .x { grid-row: span 2; font-family: var(--display); font-weight: 800; font-size: 28px; line-height: 1; color: var(--sodium); min-width: 2.4ch; }
+.m-factor .n { color: var(--flood); font-weight: 600; }
+.m-factor .w { color: var(--mist); font-size: 12px; line-height: 1.45; }
+
+/* section heads */
+.m-head { display: flex; align-items: baseline; gap: 16px; margin: 72px 0 20px; }
+.m-head:first-child { margin-top: 0; }
+.m-head h2 { font-family: var(--display); font-weight: 800; font-size: var(--fs-h2); line-height: 1; }
+.m-head .sub { color: var(--mist); font-size: 14px; }
+.m-head .n-btn { margin-left: auto; align-self: center; }
+
+/* on the table: the tickets */
+.m-tickets { display: grid; gap: 10px; }
+.m-ticket { display: grid; grid-template-columns: 150px minmax(0, 1fr) 120px 140px auto 28px; align-items: center; gap: 20px; width: 100%;
+  padding: 18px 22px; border-radius: 20px; background: var(--turf); border: 1px solid var(--chalk); color: inherit; font: inherit; text-align: left; cursor: pointer;
+  transition: border-color .15s ease, transform .16s var(--ease); }
+.m-ticket:active { transform: scale(.99); }
+@media (hover: hover) and (pointer: fine) { .m-ticket:hover { border-color: var(--chalk-2); } }
+.m-ticket[data-kind="candidate"] { background: transparent; border-style: dashed; border-color: rgba(242, 169, 59, .45); }
+.m-ticket .when b { display: block; font-family: var(--display); font-weight: 800; font-size: 26px; line-height: 1; }
+.m-ticket .when small, .m-ticket .amt small, .m-ticket .px small { display: block; color: var(--mist); font-size: 12px; margin-top: 4px; font-weight: 500; }
+.m-ticket .sel { font-family: var(--display); font-weight: 800; font-size: 26px; line-height: 1; }
+.m-ticket .match { display: block; color: var(--flood-2); font-size: 14px; margin-top: 4px; }
+.m-ticket .px, .m-ticket .amt { font-weight: 700; font-size: 17px; }
+.m-ticket .flags { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.m-ticket .early { font-size: 12px; font-weight: 700; color: var(--sodium); border: 1px solid currentColor; border-radius: var(--r-pill); padding: 3px 9px; }
+.m-ticket .go { color: var(--mist); display: grid; place-items: center; }
+.m-empty { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; padding: 22px 24px; border-radius: 20px; border: 1px dashed var(--chalk-2); color: var(--flood-2); font-size: 15px; line-height: 1.5; }
+.m-empty b { color: var(--flood); font-weight: 700; font-size: 17px; }
+.m-why { list-style: none; padding: 0; }
+.m-why li { padding: 10px 0; border-top: 1px solid var(--chalk); line-height: 1.55; color: var(--flood-2); font-size: 14px; }
+.m-why li:first-child { border-top: 0; }
+.m-kv { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+.m-kv div { padding: 12px 14px; border-radius: 14px; background: var(--turf-2); }
+.m-kv span { display: block; font-size: 12px; color: var(--mist); }
+.m-kv b { font-family: var(--display); font-weight: 800; font-size: 26px; }
+
+/* the bankroll: the art of this page. Its zones are the gates' own limits. */
+.m-bank { position: relative; border-radius: var(--r-poster); border: 1px solid var(--chalk); overflow: hidden; isolation: isolate;
+  background: radial-gradient(ellipse 70% 90% at 22% -10%, rgba(255, 246, 214, .10), transparent 60%), linear-gradient(180deg, var(--turf), var(--night)); }
+.m-bank::after { content: ""; position: absolute; inset: 0; z-index: -1; opacity: .12; mix-blend-mode: overlay; pointer-events: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E"); }
+.m-bank-top { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 32px; align-items: end; padding: 40px 48px 8px; }
+.m-big { font-family: var(--display); font-weight: 900; font-size: var(--fs-hero); line-height: .8; }
+.m-big span { font-size: 54px; color: var(--flood-2); }
+.m-bank-top p { margin-top: 18px; font-size: 15px; color: var(--flood-2); line-height: 1.5; max-width: 56ch; }
+.m-bank-top p b { color: var(--flood); font-weight: 600; }
+.m-marks { display: grid; grid-template-columns: auto auto; gap: 8px 22px; font-size: 13px; align-items: baseline; }
+.m-marks dt { color: var(--mist); }
+.m-marks dd { text-align: right; font-weight: 700; }
+.m-marks .warn { color: var(--sodium); }
+.m-marks .stop { color: var(--edge-neg); }
+.m-chart { position: relative; height: 330px; margin: 20px 48px 0; touch-action: pan-y; }
+.m-chart svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.m-zl { position: absolute; right: 0; transform: translateY(-50%); font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: var(--r-pill); background: var(--night); white-space: nowrap; }
+.m-zl.peak { color: var(--flood-2); border: 1px solid var(--chalk-2); }
+.m-zl.warn { color: var(--sodium); border: 1px solid rgba(242, 169, 59, .5); }
+.m-zl.stop { color: var(--edge-neg); border: 1px solid rgba(224, 122, 106, .5); }
+.m-dot { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; background: var(--flood); box-shadow: 0 0 0 5px rgba(236, 232, 218, .16); pointer-events: none; }
+.m-dot.peak { width: 8px; height: 8px; margin: -4px 0 0 -4px; background: var(--flood-2); box-shadow: none; }
+.m-rule { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--chalk-2); pointer-events: none; display: none; }
+.m-tip { position: absolute; top: 0; transform: translateX(-50%); padding: 8px 12px; border-radius: 12px; background: var(--turf-3); border: 1px solid var(--chalk-2);
+  font-size: 12px; line-height: 1.45; white-space: nowrap; pointer-events: none; display: none; z-index: 2; }
+.m-tip b { font-size: 14px; }
+.m-chart.is-hover .m-rule, .m-chart.is-hover .m-tip { display: block; }
+.m-axis { display: flex; justify-content: space-between; gap: 16px; padding: 14px 48px 28px; font-size: 12px; color: var(--mist); }
+
+/* the bet lines and their way to real money */
+.m-lines { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.m-line { padding: 26px 28px; border-radius: var(--r-card); background: var(--turf); border: 1px solid var(--chalk); }
+.m-line[data-money="real"] { border-color: rgba(95, 211, 148, .45); }
+.m-line header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.m-line h3 { font-family: var(--display); font-weight: 900; font-size: 52px; line-height: .9; }
+.m-line .why { margin-top: 12px; color: var(--flood-2); font-size: 15px; line-height: 1.5; min-height: 3em; text-wrap: pretty; }
+.m-meters { margin-top: 18px; display: grid; gap: 14px; list-style: none; padding: 0; }
+.m-meter .row { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
+.m-meter .row span { color: var(--mist); }
+.m-meter .row b { font-weight: 700; }
+.m-bar { position: relative; height: 6px; margin-top: 7px; border-radius: var(--r-pill); background: var(--turf-3); overflow: hidden; }
+.m-bar i { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--sodium); }
+.m-line[data-money="real"] .m-bar i { background: var(--real); }
+.m-line footer { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--chalk); font-size: 12px; color: var(--mist); line-height: 1.5; }
+
+/* everything else: quiet folds */
+.m-folds { margin-top: 72px; border-top: 1px solid var(--chalk); }
+.m-fold { border-bottom: 1px solid var(--chalk); }
+.m-fold > summary { display: grid; grid-template-columns: minmax(0, 1fr) auto 24px; align-items: baseline; gap: 16px; padding: 22px 4px; cursor: pointer; list-style: none; border-radius: 12px; }
+.m-fold > summary::-webkit-details-marker { display: none; }
+.m-fold > summary .t { font-family: var(--display); font-weight: 800; font-size: var(--fs-h3); line-height: 1; }
+.m-fold > summary .s { color: var(--mist); font-size: 14px; text-align: right; }
+.m-fold > summary svg { align-self: center; color: var(--mist); transition: transform .2s var(--ease); }
+.m-fold[open] > summary svg { transform: rotate(90deg); }
+@media (hover: hover) and (pointer: fine) { .m-fold > summary:hover .t { color: #fff; } }
+.m-body { padding: 4px 4px 32px; }
+.m-note { font-size: 13px; color: var(--mist); line-height: 1.55; max-width: 76ch; margin-top: 14px; }
+.m-note b { color: var(--flood-2); }
+.m-hero { display: flex; align-items: flex-end; gap: 14px; flex-wrap: wrap; }
+.m-hero .big { font-family: var(--display); font-weight: 900; font-size: 76px; line-height: .8; }
+.m-hero .pm { font-family: var(--display); font-weight: 800; font-size: 30px; color: var(--flood-2); }
+.m-hero .cap { font-size: 14px; color: var(--flood-2); line-height: 1.45; padding-bottom: 2px; }
+.m-table { width: 100%; border-collapse: collapse; margin-top: 22px; font-size: 14px; }
+.m-table th { text-align: right; font-weight: 600; font-size: 12px; color: var(--mist); padding: 8px 10px; border-bottom: 1px solid var(--chalk); }
+.m-table td { text-align: right; padding: 11px 10px; border-bottom: 1px solid var(--chalk); }
+.m-table th:first-child, .m-table td:first-child { text-align: left; padding-left: 0; }
+.m-table tr.total td { font-weight: 700; border-bottom: 0; }
+.m-table td small { color: var(--mist); font-size: 12px; margin-left: 6px; }
+.m-table .off { color: var(--mist); }
+.m-pos { color: var(--real); }
+.m-neg { color: var(--edge-neg); }
+.m-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+.m-chips .n-chip[aria-pressed="true"] { background: var(--flood); color: var(--night); border-color: var(--flood); }
+.m-paper { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) 90px 70px; gap: 6px 20px; align-items: center; padding: 14px 0; border-top: 1px solid var(--chalk); font-size: 14px; }
+.m-paper:first-of-type { border-top: 0; }
+.m-paper .nm { font-weight: 600; }
+.m-paper .nm small { display: block; color: var(--mist); font-weight: 500; font-size: 12px; margin-top: 2px; }
+.m-paper .num { text-align: right; }
+.m-hist { display: grid; grid-template-columns: 96px minmax(0, 1fr) 70px 80px 92px 84px; gap: 4px 16px; align-items: baseline; padding: 12px 0; border-top: 1px solid var(--chalk); font-size: 14px; }
+.m-hist .d { color: var(--mist); font-size: 13px; }
+.m-hist .w small { display: block; color: var(--mist); font-size: 12px; margin-top: 2px; }
+.m-hist .r { text-align: right; }
+.m-st { font-size: 12px; font-weight: 700; }
+.m-st[data-s="won"] { color: var(--real); }
+.m-st[data-s="lost"] { color: var(--edge-neg); }
+.m-st[data-s="push"], .m-st[data-s="voided"] { color: var(--mist); }
+.m-more { margin-top: 18px; display: flex; gap: 10px; flex-wrap: wrap; }
+.m-asof { margin-top: 40px; font-size: 12px; line-height: 1.7; color: var(--mist); max-width: 96ch; }
+
+/* loading placeholders reserve the real heights */
+.m-skel-h1 { height: 150px; max-width: 560px; }
+.m-skel-stake { height: 236px; border-radius: var(--r-card); }
+.m-skel-row { height: 76px; border-radius: 20px; }
+.m-skel-bank { height: 560px; border-radius: var(--r-poster); }
+
+@media (max-width: 1100px) {
+  .m-verdict { grid-template-columns: 1fr; align-items: start; }
+  .m-stake { max-width: 520px; }
+  .m-ticket { grid-template-columns: 130px minmax(0, 1fr) 110px 120px 28px; }
+  .m-ticket .flags { display: none; }
+}
+@media (max-width: 760px) {
+  .m-verdict { padding: 28px 0 24px; gap: 22px; min-height: 0; }
+  .m-verdict h1 { font-size: 48px; }
+  .m-verdict p { font-size: 15px; margin-top: 12px; }
+  .m-stake .v { font-size: 52px; }
+  .m-head { margin-top: 48px; flex-wrap: wrap; gap: 4px 12px; }
+  .m-head h2 { font-size: 28px; }
+  .m-head .sub { flex-basis: 100%; order: 3; }
+  .m-head .n-btn { padding: 8px 14px; font-size: 13px; }
+  .m-ticket { grid-template-columns: minmax(0, 1fr) auto; gap: 10px 14px; padding: 16px 18px; }
+  .m-ticket .when { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 8px; }
+  .m-ticket .when b { font-size: 22px; display: inline; }
+  .m-ticket .when small { display: inline; margin: 0; }
+  .m-ticket .px { grid-column: 1; }
+  .m-ticket .amt { grid-column: 2; text-align: right; }
+  .m-ticket .go { display: none; }
+  .m-bank { border-radius: 24px; }
+  .m-bank-top { grid-template-columns: 1fr; padding: 26px 18px 0; gap: 18px; }
+  .m-big { font-size: 84px; }
+  .m-big span { font-size: 38px; }
+  .m-marks { grid-template-columns: auto auto; }
+  .m-chart { height: 220px; margin: 18px 18px 0; }
+  .m-axis { padding: 12px 18px 20px; }
+  .m-axis span:nth-child(2) { display: none; }
+  .m-lines { grid-template-columns: 1fr; }
+  .m-line { padding: 22px 20px; }
+  .m-line h3 { font-size: 42px; }
+  .m-line .why { min-height: 0; }
+  .m-folds { margin-top: 48px; }
+  .m-fold > summary { grid-template-columns: minmax(0, 1fr) 20px; padding: 18px 2px; }
+  .m-fold > summary .s { grid-column: 1; grid-row: 2; text-align: left; font-size: 13px; }
+  .m-fold > summary svg { grid-column: 2; grid-row: 1 / span 2; }
+  .m-fold > summary .t { font-size: 24px; }
+  .m-kv { grid-template-columns: 1fr 1fr; }
+  .m-table { font-size: 13px; }
+  .m-table .wide { display: none; }
+  .m-paper { grid-template-columns: minmax(0, 1fr) 64px 56px; }
+  .m-paper .bar { grid-column: 1 / -1; grid-row: 2; }
+  .m-hist { grid-template-columns: minmax(0, 1fr) auto; }
+  .m-hist .d { grid-column: 1 / -1; }
+  .m-hist .o, .m-hist .c { display: none; }
+  .m-skel-bank { height: 460px; }
+}
+@media (prefers-reduced-motion: reduce) { .m-fold > summary svg, .m-ticket { transition: none; } }
+</style>
+{% endblock %}
+
+{% block content %}
+<div id="money" aria-busy="true">
+  <section class="m-verdict" aria-labelledby="m-h">
+    <div>
+      <h1 id="m-h"><span class="n-skel m-skel-h1" style="display:block"></span><span class="sr-only">Loading money</span></h1>
+      <p id="m-body"></p>
+      <div id="m-problems"></div>
+    </div>
+    <div id="m-stake"><div class="n-skel m-skel-stake"></div></div>
+  </section>
+
+  <div class="m-head"><h2 id="m-table-h">On the table</h2><span class="sub" id="m-table-sub"></span>
+    <button class="n-btn" type="button" id="m-settle">Settle finished matches</button></div>
+  <div class="m-tickets" id="m-table" role="list" aria-labelledby="m-table-h"><div class="n-skel m-skel-row"></div></div>
+
+  <div class="m-head"><h2 id="m-bank-h">Bankroll</h2><span class="sub" id="m-bank-sub"></span></div>
+  <section class="m-bank" id="m-bank" aria-labelledby="m-bank-h"><div class="n-skel m-skel-bank"></div></section>
+
+  <div class="m-head"><h2 id="m-lines-h">What can stake real money</h2><span class="sub">Each bet line earns real money by its own record, never by hand.</span></div>
+  <div class="m-lines" id="m-lines" aria-labelledby="m-lines-h"></div>
+
+  <div class="m-folds">
+    <details class="m-fold" id="f-record"><summary><span class="t">The record</span><span class="s" id="s-record"></span>{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'|safe }}</summary><div class="m-body" id="b-record"></div></details>
+    <details class="m-fold" id="f-paper"><summary><span class="t">Paper markets earning their way</span><span class="s" id="s-paper"></span>{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'|safe }}</summary><div class="m-body" id="b-paper"></div></details>
+    <details class="m-fold" id="f-clv"><summary><span class="t">Closing prices</span><span class="s" id="s-clv"></span>{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'|safe }}</summary><div class="m-body" id="b-clv"></div></details>
+    <details class="m-fold" id="f-history"><summary><span class="t">Settled bets</span><span class="s" id="s-history"></span>{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'|safe }}</summary><div class="m-body" id="b-history"></div></details>
+    <details class="m-fold" id="f-model"><summary><span class="t">Model record</span><span class="s" id="s-model"></span>{{ '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>'|safe }}</summary><div class="m-body" id="b-model"></div></details>
+  </div>
+  <p class="m-asof" id="m-asof"></p>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+N.shell({ownStatus: true});
+
+// ---------------------------------------------------------------- formatting
+function eur(x, sign = false) {
+  if (!N.has(x)) return '';
+  const s = '€' + Math.abs(x).toLocaleString('en-GB', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  return (x < 0 ? '−' : sign && x > 0 ? '+' : '') + s;
+}
+function pctSigned(x, d = 1) { return N.has(x) ? `${N.signed(x, d)}%` : ''; }
+function tone(x) { return !N.has(x) || x === 0 ? '' : x > 0 ? 'm-pos' : 'm-neg'; }
+function mult(x) { return N.has(x) ? `×${+Number(x).toFixed(3)}` : ''; }
+function shortMatch(m) { return String(m || '').replace(' vs ', ' v '); }
+function lineLabel(market) { const n = String(market || '').split(' ').pop(); return `Over ${n}`; }
+function noPaperPrefix(s) { const t = String(s || '').replace(/^paper:\s*/, ''); return t ? t.charAt(0).toUpperCase() + t.slice(1) : ''; }
+function dayOf(iso) { const t = N.time.ms(iso && iso.length === 10 ? `${iso}T12:00:00Z` : iso); return Number.isNaN(t) ? '' : N.time.day(t); }
+
+// ---------------------------------------------------------------- START HERE
+// Built from money_state and the open bets: the gates' own words, nothing decided here.
+function verdictText(d) {
+  const m = d.money_state || {}, open = d.open_bets || {}, lines = m.lines || [], prices = m.prices || {};
+  const paper = lines.filter(l => l.money !== 'real');
+  const reasons = paper.map(l => `${N.esc(l.label)}, because ${N.esc(String(l.why || 'the gate gave no reason').replace(/^paper:\s*/, '').split(';')[0])}`);
+  const pricesNote = prices.takeable ? '' : prices.priced_at
+    ? ` The prices on file are <span data-age="${N.esc(prices.priced_at)}"></span> old (${N.esc(prices.source || 'unknown source')}), so none of them <b>can be taken</b>.`
+    : ' There are no prices on file.';
+  const pause = m.risk && m.risk.allow_betting === false ? ` Real stakes are off: ${N.esc(m.risk.reason || 'the risk gates are closed')}.` : '';
+  // a journal that cannot be read is not "nothing staked": what is on the table is not known
+  if (d.open_bets === null) {
+    return {head: 'The bet journal could not be read.', body: `What is staked is not known, so nothing here can say it is zero.${pause}`};
+  }
+  if (open.count) {
+    const head = `${eur(open.total_stake)} on ${open.count === 1 ? 'one bet' : `${open.count} bets`}.`;
+    const first = (open.bets || [])[0] || {};
+    const ko = N.time.ms(first.kickoff_at);
+    const body = `${N.esc(first.selection || '')} in ${N.esc(shortMatch(first.match))} at ${N.esc(first.odds)}`
+      + (!Number.isNaN(ko) && ko > Date.now() ? `, kicks off in <b data-until="${N.esc(first.kickoff_at)}"></b>.` : '.')
+      + (N.has(open.total_to_win) ? ` Everything on the table wins <b>${eur(open.total_to_win)}</b> if it lands.` : '') + pause;
+    return {head, body};
+  }
+  if (m.any_real) {
+    const real = lines.filter(l => l.money === 'real').map(l => N.esc(l.label)).join(' and ');
+    return {head: 'Nothing staked yet.', body: `${real} can stake <b>real money</b>. The engine commits 30 minutes before a kickoff when a match clears its bar.${pricesNote}${pause}`};
+  }
+  const lead = paper.length === 2 ? 'Both bet lines are <b>on paper</b>: ' : paper.length ? 'On <b>paper</b>: ' : '';
+  return {head: 'No real money is on.', body: `${lead}${reasons.join('; ')}.${pause}${pricesNote}`};
+}
+
+function stakeCard(d) {
+  const s = d.stake_level || {}, lines = s.lines || [];
+  const real = N.has(s.applied);
+  const one = lines.find(l => N.has(l.would_be)) || {};
+  const factors = one.label ? `
+    <div class="m-factor"><span class="x num">${mult(one.ladder)}</span><span class="n">Ladder</span><span class="w">${N.esc(one.ladder_why || 'the line’s record since go-live')}</span></div>
+    <div class="m-factor"><span class="x num">${mult(one.cut)}</span><span class="n">Risk gates</span><span class="w">${N.esc(String(one.cut_why || 'no cut: the gates are clear').replace(/^stake x[\d.]+:\s*/, ''))}</span></div>` : '';
+  const value = real
+    ? `<div class="v num">${mult(s.applied)}<small>of the engine’s full stake</small></div><div class="lead">Applied to ${N.esc((s.applies_to || []).join(' and '))}: ladder × risk cut.</div>`
+    : `<div class="v is-word">No real stake</div><div class="lead">Nothing is staked with real money, so no level is applied. A real stake would carry <b>${mult(s.would_be)}</b>${lines.length > 1 && !N.has(s.would_be) ? ' (it differs by line)' : ''}:</div>`;
+  return `<div class="m-stake"><div class="k"><span>Stake level</span>${N.money(real ? 'real' : 'paper')}</div>${value}${factors}</div>`;
+}
+
+// ---------------------------------------------------------------- on the table
+function ticket(b, i, kind) {
+  const ko = N.time.ms(b.kickoff_at);
+  const future = !Number.isNaN(ko) && ko > Date.now();
+  const when = Number.isNaN(ko) ? `<b>${N.esc(dayOf(b.date))}</b><small>kickoff time not on file</small>`
+    : future ? `<b class="num" data-until="${N.esc(b.kickoff_at)}" title="${N.esc(N.time.local(ko))} your time"></b><small>${N.esc(N.time.when(ko))}</small>`
+    : `<b>Under way</b><small>${N.esc(N.time.when(ko))}</small>`;
+  const flags = kind === 'candidate' ? '<span class="early" title="On the slip, not on the journal yet">Commits at T-30</span>'
+    : `${N.money('real')}${b.early ? '<span class="early" title="Journaled more than 24h before kickoff">Early</span>' : ''}`;
+  return `<button type="button" class="m-ticket" role="listitem" data-kind="${kind}" data-i="${i}"
+    aria-label="${N.esc(b.selection)} in ${N.esc(shortMatch(b.match))}: why it is on the table">
+    <span class="when">${when}</span>
+    <span class="what"><span class="sel">${N.esc(b.selection)}</span><span class="match">${N.esc(shortMatch(b.match))}</span></span>
+    <span class="px num">@ ${N.esc(b.odds)}<small>${N.esc(b.bookmaker || '')}</small></span>
+    <span class="amt num">${eur(b.stake)}<small>${N.has(b.to_win) ? `to win ${eur(b.to_win)}` : N.has(b.stake_note) ? N.esc(b.stake_note) : ''}</small></span>
+    <span class="flags">${flags}</span>
+    <span class="go" aria-hidden="true">${N.icon('right', 18)}</span></button>`;
+}
+
+function tableBlock(d) {
+  if (d.open_bets === null) return `<div class="m-empty" role="listitem"><b>The bet journal could not be read.</b><span>What is on the table is not known; the reason is above.</span></div>`;
+  const open = d.open_bets || {}, bets = open.bets || [], cands = open.candidates || [];
+  const rows = bets.map((b, i) => ticket(b, i, 'bet')).concat(cands.map((c, i) => ticket(c, i, 'candidate')));
+  if (rows.length) return rows.join('');
+  const nk = d.next_kickoff, any = (d.money_state || {}).any_real;
+  const t30 = nk ? new Date(N.time.ms(nk.kickoff_utc) - 30 * 60000).toISOString() : null;
+  const next = nk && N.time.ms(t30) > Date.now()
+    ? `The engine looks again 30 minutes before ${N.esc(shortMatch(nk.match))}, in <b data-until="${N.esc(t30)}"></b> (${N.esc(N.time.hm(N.time.ms(t30)))}).`
+    : nk ? `${N.esc(shortMatch(nk.match))} is inside its last 30 minutes.` : 'No Serie A fixture is listed in the next ten days.';
+  const where = any ? '' : ' Both lines are on paper, so whatever it selects goes to the paper journal.';
+  return `<div class="m-empty" role="listitem"><b>Nothing on the table.</b><span>${next}${where}</span></div>`;
+}
+
+function whySheet(b, kind) {
+  const prob = (p) => N.has(p) ? `${(p * 100).toFixed(1)}%` : '';
+  const kv = `<div class="m-kv">
+    <div><span>Model</span><b class="num">${prob(b.model_prob)}</b></div>
+    <div><span>${kind === 'candidate' ? 'Edge' : 'Sharp price says'}</span><b class="num">${kind === 'candidate' ? pctSigned(b.edge_pct) : prob(b.sharp_implied_prob)}</b></div>
+    <div><span>Stake</span><b class="num">${eur(b.stake)}</b></div></div>`;
+  const why = (b.why || []).map(w => `<li>${N.esc(w)}</li>`).join('');
+  const extra = kind === 'candidate'
+    ? `<p class="m-note">On the engine’s slip, not on the journal yet: it is written at T-30, inside three hours of its kickoff.${b.stake_note ? ` ${N.esc(b.stake_note)}.` : ''}</p>`
+    : `<p class="m-note">${N.esc(b.origin || '')}${N.has(b.hours_before_kickoff) ? ` · journaled ${N.esc(b.hours_before_kickoff)}h before kickoff` : ''}${b.early ? ' · <b>early</b>: placed more than a day out, where the record is worst' : ''}.</p>`;
+  N.sheet({icon: 'spark', title: `${b.selection} · ${shortMatch(b.match)}`, sub: kind === 'candidate' ? 'Selected, commits at T-30' : 'Real money, on the journal',
+    body: kv + (why ? `<ol class="m-why">${why}</ol>` : '<p>The journal row carries no arithmetic.</p>') + extra,
+    actions: [{label: 'Close', kind: 'primary'}]});
+}
+
+// ---------------------------------------------------------------- the bankroll art
+// The curve is the ledger's balance after each settled bet; the bands are the gates' limits on today's peak.
+function bankTop(d) {
+  const b = d.bankroll || {};
+  if (!N.has(b.current)) return '<div class="m-bank-top"><div class="n-state"><b>No bankroll</b>The ledger could not be computed.</div></div>';
+  const whole = Math.trunc(b.current), cents = Math.round((Math.abs(b.current) % 1) * 100);
+  const off = N.has(b.drawdown_pct) && b.drawdown_pct > 0 ? `<b>${N.esc(b.drawdown_pct)}% below the peak</b> of ${eur(b.peak)}.` : '<b>At its peak.</b>';
+  const rule = N.has(b.warn_drawdown_pct) && N.has(b.pause_drawdown_pct)
+    ? ` The gates cut every stake to ${mult(b.stress_multiplier)} from ${N.esc(b.warn_drawdown_pct)}% off the peak and put every line on paper from ${N.esc(b.pause_drawdown_pct)}%.` : '';
+  const growth = N.has(b.growth_pct) ? ` ${b.growth_pct < 0 ? 'Down' : 'Up'} ${Math.abs(b.growth_pct).toFixed(1)}% on the ${eur(b.initial)} it started with.` : '';
+  return `<div class="m-bank-top"><div>
+      <div class="m-big num" aria-label="Bankroll ${eur(b.current)}">€${whole.toLocaleString('en-GB')}<span>.${String(cents).padStart(2, '0')}</span></div>
+      <p title="${N.esc(b.gate_message || '')}">${off}${rule}${growth}</p></div>
+    <dl class="m-marks">
+      <dt>Peak</dt><dd class="num">${eur(b.peak)}</dd>
+      ${N.has(b.warn_at) ? `<dt>Stakes ${mult(b.stress_multiplier)} below</dt><dd class="num warn">${eur(b.warn_at)}</dd>` : ''}
+      ${N.has(b.pause_at) ? `<dt>Real stakes off below</dt><dd class="num stop">${eur(b.pause_at)}</dd>` : ''}
+      ${N.has(b.floor_at) ? `<dt>Floor</dt><dd class="num">${eur(b.floor_at)}</dd>` : ''}
+    </dl></div>`;
+}
+
+function chartModel(d) {
+  const b = d.bankroll || {}, pts = d.curve || [];
+  if (pts.length < 2 || !N.has(b.initial)) return null;
+  const series = [b.initial].concat(pts.map(p => p.balance));
+  const marks = [b.peak, b.pause_at].filter(N.has);
+  let lo = Math.min(...series, ...marks), hi = Math.max(...series, ...marks);
+  const pad = (hi - lo) * .1; lo -= pad; hi += pad;
+  const n = series.length - 1;
+  return {series, n, lo, hi, X: i => i / n * 1000, Y: v => 320 - (v - lo) / (hi - lo) * 320};
+}
+
+function bankChart(d) {
+  const b = d.bankroll || {}, c = chartModel(d);
+  if (!c) return '<div class="n-state" style="margin:20px 48px 32px">No settled bet yet: the curve starts with the first.</div>';
+  const {series, n, X, Y} = c;
+  const line = series.map((v, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join('');
+  const area = `${line}L1000,320L0,320Z`;
+  const yPct = v => `${(Y(v) / 320 * 100).toFixed(2)}%`;
+  const zones = [];
+  if (N.has(b.warn_at) && N.has(b.pause_at)) zones.push(`<rect x="0" y="${Y(b.warn_at).toFixed(1)}" width="1000" height="${(Y(b.pause_at) - Y(b.warn_at)).toFixed(1)}" fill="url(#m-hatch)"/>`);
+  if (N.has(b.pause_at)) zones.push(`<rect x="0" y="${Y(b.pause_at).toFixed(1)}" width="1000" height="${(320 - Y(b.pause_at)).toFixed(1)}" fill="rgba(224,122,106,.10)"/>`,
+    `<line x1="0" x2="1000" y1="${Y(b.pause_at).toFixed(1)}" y2="${Y(b.pause_at).toFixed(1)}" stroke="rgba(224,122,106,.6)" stroke-width="1" vector-effect="non-scaling-stroke"/>`);
+  if (N.has(b.peak)) zones.push(`<line x1="0" x2="1000" y1="${Y(b.peak).toFixed(1)}" y2="${Y(b.peak).toFixed(1)}" stroke="rgba(236,232,218,.28)" stroke-dasharray="3 5" stroke-width="1" vector-effect="non-scaling-stroke"/>`);
+  const peakI = series.indexOf(Math.max(...series));
+  const labels = [
+    N.has(b.peak) ? `<span class="m-zl peak num" style="top:${yPct(b.peak)}">Peak ${eur(b.peak)}</span>` : '',
+    N.has(b.warn_at) ? `<span class="m-zl warn num" style="top:${yPct(b.warn_at)}">${mult(b.stress_multiplier)} below ${eur(b.warn_at)}</span>` : '',
+    N.has(b.pause_at) ? `<span class="m-zl stop num" style="top:${yPct(b.pause_at)}">Paper only below ${eur(b.pause_at)}</span>` : '',
+  ].join('');
+  return `<div class="m-chart" id="m-chart" role="img" aria-label="Bankroll after each of ${n} settled bets, from ${eur(b.initial)} to ${eur(b.current)}; peak ${eur(b.peak)}">
+    <svg viewBox="0 0 1000 320" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <pattern id="m-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="rgba(242,169,59,.07)"/><line x1="0" y1="0" x2="0" y2="8" stroke="rgba(242,169,59,.28)" stroke-width="2"/></pattern>
+        <linearGradient id="m-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ece8da" stop-opacity=".16"/><stop offset="1" stop-color="#ece8da" stop-opacity="0"/></linearGradient>
+      </defs>
+      ${zones.join('')}
+      <path d="${area}" fill="url(#m-fill)"/>
+      <path d="${line}" fill="none" stroke="#ece8da" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+    </svg>
+    ${labels}
+    <i class="m-dot peak" style="left:${(X(peakI) / 10).toFixed(2)}%;top:${yPct(series[peakI])}"></i>
+    <i class="m-dot" style="left:100%;top:${yPct(series[n])}"></i>
+    <i class="m-rule"></i><div class="m-tip" aria-hidden="true"></div>
+  </div>`;
+}
+
+function bankAxis(d) {
+  const pts = d.curve || [];
+  if (pts.length < 2) return '';
+  const days = pts.map(p => p.date).filter(Boolean).sort();
+  return `<div class="m-axis"><span>${N.esc(dayOf(days[0]))}</span><span>${pts.length} settled bets, in the order the ledger settled them</span><span>${N.esc(dayOf(days[days.length - 1]))}</span></div>`;
+}
+
+function chartHover(e) {
+  const el = e.currentTarget, d = lastData, c = d && chartModel(d);
+  if (!c) return;
+  const r = el.getBoundingClientRect();
+  const i = Math.max(1, Math.min(c.n, Math.round((e.clientX - r.left) / r.width * c.n)));
+  const p = d.curve[i - 1], x = c.X(i) / 1000 * r.width;
+  el.classList.add('is-hover');
+  el.querySelector('.m-rule').style.left = `${x}px`;
+  const tip = el.querySelector('.m-tip');
+  tip.style.left = `${Math.max(90, Math.min(r.width - 90, x))}px`;
+  tip.innerHTML = `<b class="num">${eur(p.balance)}</b> · ${N.esc(dayOf(p.date))}<br>${N.esc(p.selection || '')}, ${N.esc(shortMatch(p.match))}: <span class="${tone(p.profit)}">${N.esc(p.status)} ${eur(p.profit, true)}</span>`;
+}
+
+// ---------------------------------------------------------------- the bet lines
+function meter(label, value, frac) {
+  const w = N.has(frac) ? Math.max(0, Math.min(1, frac)) * 100 : 0;
+  return `<li class="m-meter"><div class="row"><span>${label}</span><b class="num">${value}</b></div><div class="m-bar" role="progressbar" aria-label="${N.esc(label)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${w.toFixed(0)}"><i style="width:${w.toFixed(1)}%"></i></div></li>`;
+}
+
+function lineCard(inc, d) {
+  const bars = d.bars || {}, bar = bars.bar || {}, full = bars.full_stake_bar || {};
+  const state = ((d.money_state || {}).lines || []).find(l => l.market === `${inc.market} ${inc.side}`) || {};
+  const money = state.money || (inc.real_stakes ? 'real' : 'paper');
+  const paper = inc.paper_since_live || {}, real = inc.real || {}, since = inc.real_since_live || {};
+  const liveFrom = N.time.ms(inc.live_from || bars.live_from);
+  const meters = [
+    meter('Paper record since go-live', `${N.esc(paper.n ?? '')} of ${N.esc(bar.min_settled)} settled`, N.has(paper.n) && bar.min_settled ? paper.n / bar.min_settled : null),
+    meter(`Real record against the bar, ${N.esc(real.n ?? 0)} bets`, N.has(real.z) && real.n ? `z ${N.esc(real.z)} of ${N.esc(bar.min_z)}` : 'no bets', real.n && N.has(real.z) && bar.min_z ? real.z / bar.min_z : null),
+    meter('Full stake: real bets since go-live', `${N.esc(since.n ?? '')} of ${N.esc(full.min_settled)}`, N.has(since.n) && full.min_settled ? since.n / full.min_settled : null),
+  ].join('');
+  const flat = N.has(real.roi_pct) && real.n ? `Real record ${real.won}/${real.n} won, ${pctSigned(real.roi_pct)} at a flat stake. ` : '';
+  return `<article class="m-line" data-money="${money}">
+    <header><h3>${N.esc(lineLabel(inc.market))}</h3>${N.money(money)}</header>
+    <p class="why">${N.esc(noPaperPrefix(state.why || inc.real_stakes_reason))}.</p>
+    <ul class="m-meters">${meters}</ul>
+    <footer>${flat}Ladder ${mult(inc.stake_scale)} (${N.esc(inc.stake_reason || '')}). Live since ${Number.isNaN(liveFrom) ? '' : N.esc(N.time.day(liveFrom))}.${inc.would_demote ? ` <b class="m-neg">Would be demoted: ${N.esc(inc.demotion_reason || '')}</b>` : ''}</footer>
+  </article>`;
+}
+
+// ---------------------------------------------------------------- folds
+let showAllMarkets = false, historyScope = 'bet', historyShown = 20;
+
+function recordBody(d) {
+  const r = d.record || {};
+  if (!N.has(r.roi_pct)) return '<div class="n-state">No settled bet in the ledger yet.</div>';
+  const inside = Math.abs(r.roi_pct) < (r.roi_se_pp || 0);
+  const rows = (r.by_market || []).filter(m => showAllMarkets || m.bet_market);
+  const total = {n: 0, won: 0, lost: 0, staked: 0, profit: 0};
+  for (const m of r.by_market || []) { total.n += m.n || 0; total.won += m.won || 0; total.lost += m.lost || 0; total.staked += m.staked || 0; total.profit += m.profit || 0; }
+  const tr = m => `<tr><td>${N.esc(m.market)}${m.bet_market ? '' : '<small>switched off</small>'}</td><td class="num">${N.esc(m.n)}</td>
+    <td class="num wide">${N.esc(m.won)}–${N.esc(m.lost)}</td><td class="num wide">${eur(m.staked)}</td><td class="num ${tone(m.profit)}">${eur(m.profit, true)}</td><td class="num">${pctSigned(m.roi_pct)}</td></tr>`;
+  const hidden = (r.by_market || []).length - rows.length;
+  const leagues = Object.entries(r.by_league || {}).map(([k, v]) => `${k === 'serie_a' ? 'Serie A' : k === 'premier_league' ? 'Premier League' : N.esc(k)} ${N.esc(v.n)}`).join(', ');
+  return `<div class="m-hero"><span class="big num">${pctSigned(r.roi_pct)}</span><span class="pm num">± ${N.esc(r.roi_se_pp)}</span>
+      <span class="cap">ROI on the stakes of ${N.esc(r.n)} settled real bets<br>${eur(r.staked)} staked, ${eur(r.profit, true)}</span></div>
+    <p class="m-note">${inside ? '<b>The return is smaller than its own error:</b> the record cannot tell it from zero. ' : ''}Won ${N.esc(r.won)}, lost ${N.esc(r.lost)}, ${N.esc(r.push)} pushed, ${N.esc(r.voided)} void.${N.has(r.rolling_pct) ? ` The last ${N.esc(r.rolling_n)}: ${pctSigned(r.rolling_pct)}.` : ''}${leagues ? ` By league: ${leagues}.` : ''}</p>
+    <table class="m-table"><thead><tr><th>Market</th><th>Bets</th><th class="wide">Won–lost</th><th class="wide">Staked</th><th>Profit</th><th>ROI</th></tr></thead>
+      <tbody>${rows.map(tr).join('')}${showAllMarkets ? `<tr class="total"><td>Every market</td><td class="num">${total.n}</td><td class="num wide">${total.won}–${total.lost}</td><td class="num wide">${eur(total.staked)}</td><td class="num ${tone(total.profit)}">${eur(total.profit, true)}</td><td></td></tr>` : ''}</tbody></table>
+    <div class="m-more">${hidden || showAllMarkets ? `<button class="n-chip" type="button" data-act="markets" aria-expanded="${showAllMarkets}">${showAllMarkets ? 'Only the bet lines' : `Show the ${hidden} other markets in the record`}</button>` : ''}
+      <a class="n-chip" href="/api/analytics/export" download>Download every settled bet (CSV)</a></div>`;
+}
+
+function paperBody(d) {
+  const bar = (d.bars || {}).bar || {}, rows = d.paper_markets || [];
+  const list = rows.map(m => {
+    const p = m.paper || {};
+    return `<div class="m-paper"><div class="nm">${N.esc(m.name)}<small>${N.esc(m.distance || (m.status === 'promoted' ? 'promoted: stakes real money' : ''))}</small></div>
+      <div class="bar"><div class="m-bar" role="progressbar" aria-label="${N.esc(m.name)}: settled paper bets" aria-valuenow="${N.esc(p.n || 0)}" aria-valuemax="${N.esc(bar.min_settled)}"><i style="width:${Math.min(100, (p.n || 0) / (bar.min_settled || 50) * 100).toFixed(1)}%"></i></div></div>
+      <div class="num">${N.esc(p.n ?? '')}/${N.esc(bar.min_settled)}</div><div class="num ${tone(p.roi_pct)}">${p.n ? pctSigned(p.roi_pct) : ''}</div></div>`;
+  }).join('');
+  return `${list || '<div class="n-state">No paper market on file.</div>'}
+    <p class="m-note">The pick engine journals these at €10 on paper. A market earns real stakes at ${N.esc(bar.min_settled)} settled with a positive return, z of ${N.esc(bar.min_z)} or more and a positive closing-line value once ${N.esc(bar.min_clv_n)} closes exist.${d.paper_markets_hidden_1x2 ? ` The ${d.paper_markets_hidden_1x2} 1X2 paper markets are not listed: the 1X2 is display-only.` : ''}</p>`;
+}
+
+function clvBody(d) {
+  const c = d.clv || {};
+  if (!c.n) return '<div class="n-state">No bet carries a closing price yet.</div>';
+  const per = Object.entries(c.by_market || {}).map(([k, v]) => `<tr><td>${N.esc(lineLabel(k))}</td><td class="num">${N.esc(v.n)}</td><td class="num">${pctSigned(v.avg_pct, 2)}</td></tr>`).join('');
+  return `<div class="m-hero"><span class="big num">${pctSigned(c.avg_pct, 2)}</span><span class="pm num">± ${N.esc(c.se_pp)}</span>
+      <span class="cap">average over ${N.esc(c.n)} closing prices<br>${N.esc(c.positive_n)} beat the close, ${N.esc(c.negative_n)} did not</span></div>
+    <p class="m-note"><b>Only ${N.esc(c.sourced_n)} of ${N.esc(c.n)} closing prices name their source.</b> The rest were read after the match by a tracker since deleted. The number is our price against one book’s close, so it holds the spread between books too; the gate reads how the line moved, not this.</p>
+    ${per ? `<table class="m-table"><thead><tr><th>Bet line</th><th>Closes</th><th>Average</th></tr></thead><tbody>${per}</tbody></table>` : ''}`;
+}
+
+function historyBody(d) {
+  const all = d.history || [];
+  if (!all.length) return '<div class="n-state">No settled bet yet.</div>';
+  const rows = historyScope === 'bet' ? all.filter(h => ['O/U 1.5', 'O/U 2.5'].includes(h.market) && String(h.selection || '').startsWith('Over')) : all;
+  const shown = rows.slice(0, historyShown).map(h => `<div class="m-hist">
+      <span class="d">${N.esc(dayOf(h.date))}</span>
+      <span class="w">${N.esc(h.selection)}${h.market && !String(h.selection || '').includes(String(h.market).split(' ').pop()) ? ` <small style="display:inline">${N.esc(h.market)}</small>` : ''}<small>${N.esc(shortMatch(h.match))}${h.result ? `, ${N.esc(h.result)}` : ''}</small></span>
+      <span class="o num">@ ${N.esc(h.odds)}</span>
+      <span class="c num" title="${N.esc(h.closing_source || 'the close names no source')}">${N.has(h.closing_odds) ? `close ${N.esc(h.closing_odds)}` : ''}</span>
+      <span class="r num">${eur(h.stake)}</span>
+      <span class="r"><span class="m-st" data-s="${N.esc(h.status)}">${N.esc(h.status)}</span> <span class="num ${tone(h.profit)}">${h.status === 'won' || h.status === 'lost' ? eur(h.profit, true) : ''}</span></span></div>`).join('');
+  return `<div class="m-chips" role="group" aria-label="Which bets">
+      <button class="n-chip" type="button" data-act="scope" data-v="bet" aria-pressed="${historyScope === 'bet'}">Bet lines</button>
+      <button class="n-chip" type="button" data-act="scope" data-v="all" aria-pressed="${historyScope === 'all'}">Every market (${all.length})</button></div>
+    <div style="margin-top:12px">${shown}</div>
+    ${rows.length > historyShown ? `<div class="m-more"><button class="n-chip" type="button" data-act="more">Show ${Math.min(20, rows.length - historyShown)} more of ${rows.length - historyShown}</button></div>` : ''}`;
+}
+
+function modelBody(d) {
+  const mr = d.model_record || {}, rows = mr.markets || [];
+  const tr = m => `<tr><td>${N.esc(m.market)}${m.note ? `<small title="${N.esc(m.note)}">not the betting model</small>` : ''}</td><td class="num">${N.esc(m.n)}</td>
+    <td class="num">${N.has(m.hit_rate) ? `${N.pct(m.hit_rate)}%` : ''}<small>± ${N.has(m.hit_rate_se) ? N.pct(m.hit_rate_se) : ''}</small></td><td class="num">${N.has(m.base_rate) ? `${N.pct(m.base_rate)}%` : ''}</td></tr>`;
+  return `<p class="m-note" style="margin-top:0">Display models, no money: archived pre-match predictions graded on ${N.esc(mr.n_matches ?? 0)} played matches. A market needs ${N.esc(mr.min_n)} before its hit rate means anything.${mr.hidden_1x2 ? ` The 1X2 rows (${mr.hidden_1x2}) are not shown here: the 1X2 is display-only.` : ''}</p>
+    ${rows.length ? `<table class="m-table"><thead><tr><th>Market</th><th>Graded</th><th>Hit rate</th><th>Base rate</th></tr></thead><tbody>${rows.map(tr).join('')}</tbody></table>` : '<div class="n-state">Nothing graded yet.</div>'}`;
+}
+
+function foldSummaries(d) {
+  const r = d.record || {}, c = d.clv || {}, bar = (d.bars || {}).bar || {}, p = d.paper_markets || [];
+  const best = p.reduce((a, m) => Math.max(a, (m.paper || {}).n || 0), 0);
+  const last = (d.history || [])[0];
+  return {
+    record: N.has(r.roi_pct) ? `${r.n} settled · ROI ${pctSigned(r.roi_pct)} ± ${r.roi_se_pp}` : 'nothing settled',
+    paper: p.length ? `${p.length} markets · closest ${best} of ${bar.min_settled}` : 'none on file',
+    clv: c.n ? `${pctSigned(c.avg_pct, 2)} over ${c.n} · ${c.sourced_n} name a source` : 'no closing price yet',
+    history: last ? `${(d.history || []).length} · last ${dayOf(last.date)}` : 'none yet',
+    model: `display only · ${(d.model_record || {}).n_matches ?? 0} matches graded`,
+  };
+}
+
+// ---------------------------------------------------------------- render
+let lastData = null;
+function renderMoney(d) {
+  lastData = d;
+  N.$('#money').setAttribute('aria-busy', 'false');
+  N.setStatus(d.status, d.next_kickoff);
+  const v = verdictText(d);
+  N.patch(N.$('#m-h'), N.esc(v.head));
+  N.patch(N.$('#m-body'), v.body);
+  const probs = Object.values(d.problems || {});
+  N.patch(N.$('#m-problems'), probs.map(p => `<p class="m-problem">${N.esc(p)}</p>`).join(''));
+  N.patch(N.$('#m-stake'), stakeCard(d));
+
+  const open = d.open_bets || {};
+  N.patch(N.$('#m-table-sub'), open.count ? `${open.count} real ${open.count === 1 ? 'bet' : 'bets'} · tap one for the arithmetic` : '');
+  N.patch(N.$('#m-table'), tableBlock(d));
+
+  N.patch(N.$('#m-bank-sub'), 'One pot, every league. The bands are the risk limits on today’s peak.');
+  N.patch(N.$('#m-bank'), bankTop(d) + bankChart(d) + bankAxis(d));
+  N.patch(N.$('#m-lines'), (d.lines || []).map(l => lineCard(l, d)).join('') || '<div class="n-state">No promotion state on file: both lines are on paper.</div>');
+
+  const s = foldSummaries(d);
+  for (const k of Object.keys(s)) N.patch(N.$(`#s-${k}`), N.esc(s[k]));
+  N.patch(N.$('#b-record'), recordBody(d));
+  N.patch(N.$('#b-paper'), paperBody(d));
+  N.patch(N.$('#b-clv'), clvBody(d));
+  N.patch(N.$('#b-history'), historyBody(d));
+  N.patch(N.$('#b-model'), modelBody(d));
+
+  const bars = d.bars || {};
+  N.patch(N.$('#m-asof'), `Times are Italy time (${N.esc(N.time.zone(Date.now()))}). Every count is the ledger’s`
+    + (d.computed_at ? `; ledger age <span data-age="${N.esc(d.computed_at)}"></span>` : '') + '. '
+    + (bars.updated_at ? `The promotion gate last scored the lines <span data-age="${N.esc(bars.updated_at)}"></span> ago. ` : '')
+    + 'The page re-reads every minute while it is open.');
+}
+
+function renderError(e, had) {
+  if (had) {
+    N.patch(N.$('#m-asof'), `Could not refresh (${N.esc(e.message)}); showing what was loaded <span data-age="${N.esc(new Date().toISOString())}"></span> ago. Retrying every minute.`);
+    return;
+  }
+  N.$('#money').setAttribute('aria-busy', 'false');
+  N.patch(N.$('#m-h'), 'Money could not be loaded.');
+  N.patch(N.$('#m-body'), `${N.esc(e.message)}. The page tries again every minute; System shows what is wrong.`);
+  N.patch(N.$('#m-stake'), '');
+  N.patch(N.$('#m-table'), '<div class="n-state" data-kind="error"><b>No data</b>/api/money did not answer.</div>');
+  N.patch(N.$('#m-bank'), '');
+  N.setStatus({level: 'unknown', headline: 'Money could not be loaded'}, null);
+}
+
+// ---------------------------------------------------------------- settle: confirm, then the real steps and a clock
+const SETTLE_STEPS = ['Fetch the latest scores', 'Settle the finished bets', 'Rebuild standings and features'];
+async function settleNow() {
+  const ok = await N.confirm({title: 'Settle finished matches?', icon: 'check', confirm: 'Settle now',
+    body: 'This fetches the latest scores from ESPN, settles every bet whose match has finished, then rebuilds the standings and the features. It costs no odds credits and can take a few minutes. The settlement job does the same every five minutes on its own.'});
+  if (!ok) return;
+  const w = N.wait({title: 'Settling', sub: 'Results, then the record', steps: SETTLE_STEPS});
+  let started;
+  try {
+    started = await fetch('/api/settle', {method: 'POST'}).then(r => r.json());
+  } catch (e) { w.finish(`The request failed: ${e.message}`, false); return; }
+  if (!started.ok) { w.finish(started.message || 'The settlement did not start.', false); return; }
+  w.step(0, 'running');
+  settlePoll(w);
+}
+
+async function settlePoll(w) {
+  let s;
+  try { s = await fetch('/api/settle/status').then(r => r.json()); } catch (e) { w.finish(`Lost track of the settlement: ${e.message}`, false); return; }
+  const step = (s.progress || {}).step || 0;
+  for (let i = 0; i < SETTLE_STEPS.length; i++) {
+    if (i < step - 1) w.step(i, 'done', i === 1 && N.has(s.settled) ? `${s.settled} settled` : '');
+    else if (i === step - 1 && s.running) w.step(i, 'running');
+  }
+  if (s.running) { setTimeout(() => settlePoll(w), 1500); return; }
+  if (s.status === 'error') { w.step(Math.max(0, step - 1), 'failed', s.error || ''); w.finish(`Settlement failed: ${s.error || 'no reason given'}`, false); return; }
+  for (let i = 0; i < SETTLE_STEPS.length; i++) w.step(i, 'done', i === 1 && N.has(s.settled) ? `${s.settled} settled` : '');
+  const md = s.matchday_update || {};
+  w.finish(`${N.has(s.settled) ? `${s.settled} ${s.settled === 1 ? 'bet' : 'bets'} settled` : 'Done'}${md.error ? `; the standings rebuild failed (${md.error})` : ''}.`, !md.error);
+  feed.reload();
+}
+
+// ---------------------------------------------------------------- events
+N.$('#m-settle').addEventListener('click', settleNow);
+N.$('#m-table').addEventListener('click', e => {
+  const t = e.target.closest('.m-ticket');
+  if (!t || !lastData) return;
+  const open = lastData.open_bets || {}, kind = t.dataset.kind;
+  const b = (kind === 'candidate' ? open.candidates : open.bets || [])[+t.dataset.i];
+  if (b) whySheet(b, kind);
+});
+N.$('#m-bank').addEventListener('pointermove', e => { if (e.target.closest('#m-chart') && e.pointerType === 'mouse') chartHover({currentTarget: N.$('#m-chart'), clientX: e.clientX}); });
+N.$('#m-bank').addEventListener('pointerleave', () => { const c = N.$('#m-chart'); if (c) c.classList.remove('is-hover'); });
+N.$('.m-folds').addEventListener('click', e => {
+  const b = e.target.closest('button[data-act]');
+  if (!b || !lastData) return;
+  if (b.dataset.act === 'markets') { showAllMarkets = !showAllMarkets; N.patch(N.$('#b-record'), recordBody(lastData)); }
+  if (b.dataset.act === 'scope') { historyScope = b.dataset.v; historyShown = 20; N.patch(N.$('#b-history'), historyBody(lastData)); }
+  if (b.dataset.act === 'more') { historyShown += 20; N.patch(N.$('#b-history'), historyBody(lastData)); }
+});
+
+const feed = N.live({url: '/api/money', render: renderMoney, onError: renderError});
+</script>
+{% endblock %}
