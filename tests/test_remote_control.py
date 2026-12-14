@@ -15,6 +15,8 @@ owner is elsewhere. What must hold:
   and started again in the same cycle, counted like any other start,
 * a session that has to be started cycle after cycle is ``failing`` and the
   health report says so; one good look resets the count,
+* what the session's program prints is kept, and a session that does not stay
+  up is reported in the program's own last words, not with a guess,
 * switched off, it starts nothing; with no tmux it says so,
 * the health check also names a keeper that stopped looking.
 
@@ -96,6 +98,14 @@ def state(tmp_path) -> Path:
     return tmp_path / "remote_control.json"
 
 
+@pytest.fixture(autouse=True)
+def words(tmp_path, monkeypatch) -> Path:
+    """The session's log, never the repo's ``logs/``."""
+    log = tmp_path / "logs" / "remote-control-session.log"
+    monkeypatch.setattr(rc, "SESSION_LOG", log)
+    return log
+
+
 def cycle(tmux: Tmux, state: Path, now: datetime = NOW, **kwargs) -> dict:
     return rc.run_cycle(now=now, run=tmux, tmux=TMUX, state_path=state, switch=kwargs.pop("switch", ""), **kwargs)
 
@@ -117,6 +127,8 @@ def test_a_missing_session_is_started_once_in_the_project_by_the_login_shell(sta
     ((argv, kwargs),) = tmux.starts
     assert argv[:9] == [TMUX, "-L", rc.SOCKET, "new-session", "-d", "-s", rc.SESSION, "-c", str(rc.REPO_ROOT)]
     assert argv[9] == "zsh -lic 'exec claude remote-control --name '\"'\"'SerieAI (Mac mini)'\"'\"' --spawn same-dir'"
+    # and, in the same call, what the program prints is piped into the session's log
+    assert argv[10:] == [";", "pipe-pane", "-t", f"={rc.SESSION}:", "-o", f"cat >> {rc.SESSION_LOG}"]
     # the next look finds it and starts nothing more
     assert cycle(tmux, state, NOW + timedelta(minutes=5))["state"] == rc.UP and len(tmux.starts) == 1
 
@@ -312,11 +324,16 @@ def private_server(tmp_path, monkeypatch):
         tmux_here("kill-server")
         if where.endswith(f"/{socket}"):
             Path(where).unlink(missing_ok=True)
+        # a server whose last session has ended is gone and answers nothing, and its socket file stays:
+        # tmux keeps its sockets in <TMUX_TMPDIR or /tmp>/tmux-<uid>/ (the cleaned environment names no TMUX_TMPDIR)
+        (Path("/tmp") / f"tmux-{os.getuid()}" / socket).unlink(missing_ok=True)
 
 
 def _stand_in(monkeypatch, command: str) -> None:
     real = rc.start_command
-    monkeypatch.setattr(rc, "start_command", lambda tmux, repo=rc.REPO_ROOT: real(tmux, repo, command=command))
+    monkeypatch.setattr(
+        rc, "start_command", lambda tmux, repo=rc.REPO_ROOT, log=None: real(tmux, repo, command=command, log=log)
+    )
 
 
 def _wait(until, seconds: float = 10.0) -> bool:  # noqa: ANN001
@@ -377,3 +394,81 @@ def test_with_a_real_tmux_a_session_whose_program_ended_is_started_again_and_the
     assert [f["state"] for f in states] == [rc.STARTED, rc.STARTED, rc.FAILING]
     assert "dead pane" in states[1]["detail"] and states[2]["starts_in_a_row"] == 3
     assert tmux_here("has-session", "-t", "=decoy").returncode == 0  # nobody else's session was touched
+
+
+# ── a session that does not stay up is reported in its program's own words ────
+
+SERVED = "Error: This folder is already served by a terminal `claude remote-control` on this device. Stop it first."
+
+
+def test_the_last_words_are_the_programs_error_line_in_plain_text(words):
+    assert rc.last_words() == ""  # no log yet
+    words.parent.mkdir(parents=True)
+    words.write_bytes(b"")
+    assert rc.last_words() == ""
+    # as a terminal receives it: colours, a carriage return, a cleared line, the shell's goodbye after the error
+    words.write_bytes(b"\x1b[2K\rStarting\x1b[0m\r\n\x04\x1b[0m\x1b[31m" + SERVED.encode() + b"\x1b[0m\r\n\x1b]0;title\x07[exited 69]\r\n")
+    assert rc.last_words() == SERVED
+    # with no error line it is the last line, cut to a card's length
+    words.write_bytes(("Connected\n" + "x" * 900 + "\n").encode())
+    assert rc.last_words() == "x" * rc.WORDS_MAX
+    # bytes that are no text at all are not an exception
+    words.write_bytes(b"\xff\xfe\x00\x1b[")
+    assert isinstance(rc.last_words(), str)
+
+
+def test_a_session_that_does_not_stay_up_is_reported_in_its_programs_own_words(state, words):
+    """Found the first time the job ran on the mini: the session ended at once
+    because a session started by hand still served the folder, and after three
+    cycles the keeper said "the usual cause is that Claude is signed out"."""
+    tmux = Tmux(there=False, stays=False)
+
+    def dies_saying(text: str) -> None:  # what the pipe would have written while the program ran
+        words.write_text(text)
+
+    first = cycle(tmux, state)
+    assert first["state"] == rc.STARTED and first["last_words"] == "" and "ended saying" not in first["detail"]
+    assert words.read_bytes() == b""  # emptied for the program just started
+    dies_saying(f"\x1b[31m{SERVED}\x1b[0m\n")
+    second = cycle(tmux, state, NOW + timedelta(minutes=5))
+    assert second["state"] == rc.STARTED and second["last_words"] == SERVED
+    assert second["detail"].endswith(f"The one before ended saying: “{SERVED}”")
+    assert words.read_bytes() == b""  # the next program's words are its own
+    dies_saying(SERVED + "\n")
+    third = cycle(tmux, state, NOW + timedelta(minutes=10))
+    assert third["state"] == rc.FAILING and SERVED in third["detail"] and "signed out" not in third["detail"]
+    verdict = hc.check_remote_control(now=NOW + timedelta(minutes=11), state_path=state)
+    assert verdict["status"] == "WARNING" and SERVED in verdict["detail"] and rc.look_command() in verdict["detail"]
+    # a program that printed nothing still gets the guess
+    fourth = cycle(tmux, state, NOW + timedelta(minutes=15))
+    assert fourth["state"] == rc.FAILING and "signed out" in fourth["detail"] and "printed nothing" in fourth["detail"]
+
+
+def test_the_first_start_after_a_reboot_explains_nothing_and_a_long_lived_log_is_cut(state, words):
+    words.parent.mkdir(parents=True)
+    words.write_text("space to show QR code\n")  # the screen of the session the reboot ended
+    tmux = Tmux(there=False)
+    found = cycle(tmux, state)
+    assert found["state"] == rc.STARTED and found["detail"] == "the session was not there and was started"
+    assert found["last_words"] == "space to show QR code"
+    # up for weeks, redrawing its screen into the log: emptied past the cap, left alone under it
+    words.write_bytes(b"x" * 500)
+    assert cycle(tmux, state, NOW + timedelta(minutes=5))["state"] == rc.UP and words.stat().st_size == 500
+    words.write_bytes(b"x" * (rc.LOG_KEEP_BYTES + 1))
+    assert cycle(tmux, state, NOW + timedelta(minutes=10))["state"] == rc.UP and words.stat().st_size == 0
+
+
+def test_with_a_real_tmux_a_program_that_ends_at_once_has_still_said_why(private_server, monkeypatch, state, words):
+    """The pipe is attached in the same tmux call that starts the session: a
+    program that prints one line and ends is quoted at the next cycle."""
+    tmux, _tmux_here = private_server
+    _stand_in(monkeypatch, "/bin/sh -c 'printf \"\\033[31mError: this folder is already served\\033[0m\\n\"; exit 69'")
+    states = []
+    for k in range(3):
+        states.append(rc.run_cycle(now=NOW + timedelta(minutes=5 * k), tmux=tmux, state_path=state, switch=""))
+        assert states[-1]["state"] in (rc.STARTED, rc.FAILING), states[-1]
+        assert _wait(lambda: "already served" in rc.last_words()), "the program's line never reached the log"
+    assert [f["state"] for f in states] == [rc.STARTED, rc.STARTED, rc.FAILING]
+    assert states[0]["last_words"] == ""
+    for later in states[1:]:
+        assert later["last_words"] == "Error: this folder is already served" and "already served" in later["detail"]

@@ -29,8 +29,14 @@ it is not. It never ends a live session and never touches one a person started.
   cycle, counted as a start like any other.
 * A session that has to be started again and again is not up: three starts in
   a row (``FAILING_STARTS``) is ``failing``, and ``health_check.check_remote_control``
-  says so with the usual cause (Claude is signed out on this machine: sign in
-  once at its keyboard, or over SSH after ``security unlock-keychain``).
+  says so **in the program's own words**: everything the session's program
+  prints is kept in ``SESSION_LOG`` (tmux ``pipe-pane``, emptied at every
+  start), and a start that follows another quotes the last line of the one
+  before (``last_words``). The first time this job ran on the mini the session
+  ended at once, three cycles running, on "This folder is already served by a
+  terminal `claude remote-control` on this device": a session started by hand
+  was still up, and the only hint the keeper had was a guess (signed out).
+  With nothing printed the guess is still given.
 * ``REMOTE_CONTROL=off`` in ``.env`` turns the keeper off (it then starts
   nothing and says so). A session already running is left alone.
 * An earlier version kept the session on the default server. Such a session is
@@ -48,6 +54,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -75,6 +82,12 @@ FAILING_STARTS = 3
 KEEP_STARTS = 10
 TMUX_TIMEOUT_S = 20
 TMUX_PLACES = ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux")
+#: Everything the session's program prints (tmux ``pipe-pane``), emptied at every start.
+SESSION_LOG = REPO_ROOT / "logs" / "remote-control-session.log"
+#: A session that stays up for weeks redraws its screen into the log: past this it is emptied.
+LOG_KEEP_BYTES = 1_000_000
+WORDS_MAX = 300
+_ESCAPES = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 #: What the session is started with, and nothing of the job's own environment.
 SESSION_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 PASSED_ON = ("HOME", "USER", "LOGNAME", "TMPDIR", "SSH_AUTH_SOCK", "LANG")
@@ -118,16 +131,50 @@ def look_hint() -> str:
     return f"To look at the session: `{look_command()}`"
 
 
-def start_command(tmux: str, repo: Path = REPO_ROOT, command: str | None = None) -> list[str]:
+def start_command(tmux: str, repo: Path = REPO_ROOT, command: str | None = None, log: Path | None = None) -> list[str]:
     """The tmux call that starts the session: detached, in the project's
     folder, the program run by the user's login shell (interactive, so the
-    profile that puts claude on the PATH is read; tmux is its terminal).
-    ``command`` is the shell command the session runs: Remote Control itself
-    unless a test puts a stand-in there."""
+    profile that puts claude on the PATH is read; tmux is its terminal), and
+    in the same call what it prints is piped into ``log``, so a program that
+    ends at once has still said why. ``command`` is the shell command the
+    session runs: Remote Control itself unless a test puts a stand-in there."""
     if command is None:
         program = f"exec claude remote-control --name {shlex.quote(NAME)} --spawn same-dir"
         command = f"zsh -lic {shlex.quote(program)}"
-    return tmux_call(tmux, "new-session", "-d", "-s", SESSION, "-c", str(repo), command)
+    keep = f"cat >> {shlex.quote(str(log or SESSION_LOG))}"
+    return tmux_call(tmux, "new-session", "-d", "-s", SESSION, "-c", str(repo), command,
+                     ";", "pipe-pane", "-t", f"={SESSION}:", "-o", keep)  # fmt: skip
+
+
+def last_words(log: Path | None = None) -> str:
+    """The last thing the session's program printed, as plain text: its last
+    line that says "error" when one of the last ten does, else its last line.
+    "" when it printed nothing or the log cannot be read."""
+    try:
+        with open(log or SESSION_LOG, "rb") as held:
+            held.seek(0, os.SEEK_END)
+            held.seek(max(0, held.tell() - 8192))
+            raw = held.read()
+    except OSError:
+        return ""
+    text = _ESCAPES.sub("", raw.decode("utf-8", "replace")).replace("\r", "\n")
+    text = "".join(ch for ch in text if ch == "\n" or ch.isprintable())
+    lines = [line.strip() for line in text.splitlines() if line.strip()][-10:]
+    if not lines:
+        return ""
+    said = next((line for line in reversed(lines) if "error" in line.lower()), lines[-1])
+    return said[:WORDS_MAX]
+
+
+def _empty(log: Path, only_over: int = 0) -> None:
+    """Empty the session's log (the pipe appends, so the file can be cut under it)."""
+    try:
+        if only_over and log.stat().st_size <= only_over:
+            return
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_bytes(b"")
+    except OSError:
+        pass  # a session with no log is still a session
 
 
 def read_state(path: Path | None = None) -> dict[str, Any] | None:
@@ -146,11 +193,13 @@ def run_cycle(
     tmux: str | None = None,
     state_path: Path | None = None,
     switch: str | None = None,
+    session_log: Path | None = None,
 ) -> dict[str, Any]:
     """One look at the session, one start when it is not there. Returns what
     was put on file: ``state`` up / started / failing / no_tmux / off / error."""
     now = now or datetime.now(UTC)
     path = state_path or STATE_PATH
+    words = session_log or SESSION_LOG
     before = read_state(path) or {}
     in_a_row = int(before.get("starts_in_a_row") or 0)
     starts = [s for s in (before.get("starts") or []) if isinstance(s, str)]
@@ -186,6 +235,7 @@ def run_cycle(
             panes = ask("list-panes", "-t", f"{exact}:", "-F", "#{pane_dead}")
             if panes.returncode == 0 and "0" in panes.stdout.split():
                 in_a_row = 0
+                _empty(words, only_over=LOG_KEEP_BYTES)
                 return put(UP, "the session is up")
             if panes.returncode == 0:
                 # tmux keeps the pane of a program that ended (remain-on-exit): it is the
@@ -198,26 +248,31 @@ def run_cycle(
     except (OSError, subprocess.SubprocessError) as exc:
         return put(ERROR, f"tmux could not be asked: {type(exc).__name__}: {exc}")
 
+    said = last_words(words)  # of the program that is gone, before its log is emptied for the next
+    _empty(words)
     try:
-        made = run(start_command(tmux), capture_output=True, text=True, timeout=TMUX_TIMEOUT_S, env=env)
+        made = run(start_command(tmux, log=words), capture_output=True, text=True, timeout=TMUX_TIMEOUT_S, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         return put(ERROR, f"the session could not be started: {type(exc).__name__}: {exc}")
     if made.returncode != 0:
         return put(ERROR, f"tmux refused to start the session: {(made.stderr or made.stdout or '').strip()[:200]}")
     in_a_row += 1
     starts.append(now.isoformat())
+    quoted = f"The one before ended saying: “{said}”" if said else ""
     if in_a_row >= FAILING_STARTS:
-        log.warning("the Remote Control session was started %d cycles in a row: it does not stay up", in_a_row)
-        return put(
-            FAILING,
-            f"the session does not stay up: started {in_a_row} cycles in a row. The usual cause is that Claude is "
-            "signed out on this machine: run `claude` once at its keyboard (over SSH, after "
-            f"`security unlock-keychain ~/Library/Keychains/login.keychain-db`). {look_hint()}",
-        )
+        log.warning("the Remote Control session was started %d cycles in a row: it does not stay up%s",
+                    in_a_row, f" ({said})" if said else "")  # fmt: skip
+        why = (f"{quoted}." if said else
+               "Its program printed nothing; the usual cause is that Claude is signed out on this machine: run "
+               "`claude` once at its keyboard (over SSH, after "
+               "`security unlock-keychain ~/Library/Keychains/login.keychain-db`).")  # fmt: skip
+        return put(FAILING, f"the session does not stay up: started {in_a_row} cycles in a row. {why} {look_hint()}",
+                   last_words=said)  # fmt: skip
     log.info("the Remote Control session was not there: started")
+    again = f". {quoted}" if said and in_a_row > 1 else ""  # a first start may follow a reboot: nothing to explain
     if ended:
-        return put(STARTED, f"the session was there but {ended}started again")
-    return put(STARTED, "the session was not there and was started")
+        return put(STARTED, f"the session was there but {ended}started again{again}", last_words=said)
+    return put(STARTED, f"the session was not there and was started{again}", last_words=said)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
