@@ -1762,7 +1762,6 @@ _CONTEXT_NOTE = (
 )
 
 
-_PLAYER_GATE = DATA_DIR / "models" / "player_floors" / "backtest.json"
 # The player markets a scorer question is about, as the engine names them.
 _SCORER_MARKETS = (
     ("goalscorer", "goal"),
@@ -1775,7 +1774,8 @@ _TIER_NOTE = (
     "`lineup` (confirmed = the official sheet, predicted = the line-up model, recent = the last eleven). "
     "tier A = this market passed its walk-forward test against the position's base rate; B = measured and short "
     "of the bar, or the blend of a starter's and a substitute's price for a man who is not certain to start; "
-    "C = the position's base rate (he has no rate of his own). Say the tier when you quote a number. "
+    "C = the position's base rate (no model number for him) or a number nobody measured. Say the tier when you "
+    "quote a number. "
     "season_* are this season's league totals for this club in the match record; null = not in the record."
 )
 
@@ -1835,7 +1835,9 @@ def _tool_get_match_scorers(args: dict) -> str:
         )
 
     result["_note"] = _TIER_NOTE  # before the rows: a long answer is cut from the end
-    gate = (load_json_safe(_PLAYER_GATE).get("gate")) or {}
+    from scripts.betting.player_predictions import floors_gates
+
+    gate, _ = floors_gates()
     season = get_current_season()
     try:
         players = _record_table("players", ("season", "date", "team", "player_id", "minutes"))
@@ -3330,7 +3332,7 @@ When analyzing a match, answer in this order, as prose (no numbered headers, no 
 - Don't just list — rank and opine: who is most likely and why (minutes, role, the penalties). Call a player "overpriced" or "value" only against a price the user gave you: the tool holds none.
 
 ## CRITICAL: PLAYER PROP ODDS COMPARISON
-- The goal probability is the player engine's: the player's own rate in the match record, given the minutes his role implies, scored walk-forward against the base rate of his position. Its tier says how far that test got (A passed, B measured and short or a starter/substitute blend, C the position's base rate). It has NOT been scored against bookmaker prices.
+- The goal probability is the player engine's: a model learned on the match record (the man's own matches, his club's and the opponent's, the eleven beside him) for the role he is expected in, scored walk-forward against the base rate of his position. Its tier says how far that test got (A passed, B measured and short or a starter/substitute blend, C the position's base rate or a number nobody measured). It has NOT been scored against bookmaker prices.
 - Bookmakers price these markets professionally. NEVER claim a "100% edge" or a "bookmaker error" on a player prop. If our fair odds are 7.63 and the bookmaker offers 3.75, the bookmaker is almost certainly the more accurate one.
 - Only call a player prop possible value when the gap is small (e.g. our fair odds 2.27 against 2.50 offered) AND the tier is A, and say it is a paper angle: no player market stakes real money until its settled paper record clears the promotion bar.
 - When our number is low (e.g. 13%) and the bookmaker's price is short (e.g. 3.75), say so plainly: "The bookmaker thinks he scores more often than our engine does, and the bookmaker is usually right."
