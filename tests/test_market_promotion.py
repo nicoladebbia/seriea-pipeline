@@ -989,3 +989,99 @@ def test_a_price_nobody_can_take_any_more_is_never_real_money(tmp_path):
     assert entry["extra"]["price_source"] == "football-data.co.uk" and entry["extra"]["takeable_price"] is False
     assert 45.9 < entry["extra"]["price_age_h"] < 46.1
     assert not MP.counts_toward_price_evidence(entry)
+
+
+# ---- the z has the fixture as its unit ----------------------------------------
+def _on_fixtures(market, outcomes, per_fixture, odds=2.0, stake=10.0):
+    """``per_fixture`` paper picks on each of ``outcomes`` matches ("won" /
+    "lost"), all of one match settled the same way: one player's afternoon."""
+    out = []
+    for i, status in enumerate(outcomes):
+        day = (datetime(2026, 12, 6, tzinfo=UTC) + timedelta(days=i)).date().isoformat()
+        for j in range(per_fixture):
+            out.append({"market": market, "status": status, "stake": stake, "odds": odds, "match": "Inter vs Torino",
+                        "date": day, "selection": f"Player {j} Over 0.5",
+                        "profit": round(stake * (odds - 1), 2) if status == "won" else -stake,
+                        "placed_at": f"{day}T17:00:00+00:00", "extra": {"takeable_price": True}})
+    return out
+
+
+def test_a_match_is_one_piece_of_evidence_however_many_bets_were_on_it():
+    """Sixty winning-looking paper bets on TEN matches. Per bet (each taken as
+    an independent draw) the z is 3.4 and the market would stake real money;
+    seven good afternoons of ten are a z of 1.4."""
+    ten = ["won"] * 7 + ["lost"] * 3
+    bets = _on_fixtures("player_shots", ten, per_fixture=6)
+    rec = MP.market_record(bets)["player_shots"]
+    assert (rec["n"], rec["won"], rec["n_fixtures"], rec["roi_pct"]) == (60, 42, 10, 40.0)
+    assert rec["z_per_bet"] == pytest.approx(0.4 / ((1 - 0.4 ** 2) ** 0.5 / 60 ** 0.5), abs=0.01) == 3.38
+    assert rec["z"] == pytest.approx(0.4 / ((1 - 0.4 ** 2) ** 0.5 / 10 ** 0.5), abs=0.01) == 1.38
+    assert MP.passes_bar(rec) == (False, "z 1.38 (needs >= 2.5)")
+    row = MP.evaluate_promotions(bets, [], now=datetime(2026, 12, 20, 12, 0, tzinfo=UTC))["markets"]["player_shots"]
+    assert row["status"] == "paper" and row["distance"].startswith("z 1.38")
+    assert not MP.is_promoted("player_shots")
+
+    # the same sixty results on sixty matches are sixty pieces of evidence: both numbers agree
+    spread = _on_fixtures("player_shots", ["won"] * 42 + ["lost"] * 18, per_fixture=1)
+    rec = MP.market_record(spread)["player_shots"]
+    assert rec["n_fixtures"] == 60 and rec["z"] == rec["z_per_bet"] == 3.38
+    assert MP.passes_bar(rec) == (True, "bar cleared")
+
+    # the bar itself did not move
+    assert MP.PROMOTION_BAR == {"min_settled": 50, "min_roi_pct": 0.0, "min_z": 2.5, "min_clv_pct": 0.0,
+                                "min_clv_n": 20}
+
+
+def test_the_fixture_is_the_clubs_and_the_day_and_a_row_that_names_neither_stands_alone():
+    won = {"market": "m", "status": "won", "stake": 10.0, "profit": 10.0}
+    lost = {"market": "m", "status": "lost", "stake": 10.0, "profit": -10.0}
+    assert MP.fixture_of({"match": "Inter vs Torino", "date": "2026-12-13T19:45:00Z"}) == ("2026-12-13",
+                                                                                           "Inter vs Torino")
+    assert MP.fixture_of({"match": "Inter vs Torino"}) is None and MP.fixture_of({"date": "2026-12-13"}) is None
+
+    # the same pairing a season apart is two matches
+    two = [dict(won, match="Inter vs Torino", date="2026-12-13"), dict(won, match="Inter vs Torino", date="2026-12-13"),
+           dict(lost, match="Inter vs Torino", date="2025-12-14"), dict(lost, match="Inter vs Torino", date="2025-12-14")]
+    assert MP.market_record(two)["m"]["n_fixtures"] == 2
+
+    # rows written with no match or day (every record pinned above) are one cluster each: the per-bet z exactly
+    legacy = _settled("m", 35, 25)
+    rec = MP.market_record(legacy)["m"]
+    assert rec["n_fixtures"] == rec["n"] == 60 and rec["z"] == rec["z_per_bet"] > 1.0
+
+    # the arithmetic: sum per cluster, then mean / (pstdev / sqrt(clusters))
+    z, clusters = MP.clustered_z([1.0, 1.0, -1.0, 1.0, -1.0, -1.0], ["a", "a", "a", "b", "b", None])
+    assert clusters == 3 and MP.cluster_sums([1.0, 1.0, -1.0, 1.0, -1.0, -1.0], ["a", "a", "a", "b", "b", None]) == [
+        1.0, 0.0, -1.0]
+    assert z == 0.0, "a mean of zero"
+    assert MP.clustered_z([1.0, 1.0], ["a", "a"]) == (0.0, 1), "one match cannot say how much matches differ"
+    assert MP.z_of_clusters([2.0, 2.0, 2.0]) == 0.0, "no spread: no z, as before"
+    assert MP.z_of_clusters([3.0, 1.0]) == pytest.approx(2.0 / (1.0 / 2 ** 0.5))
+
+
+def test_the_record_card_says_both_numbers_where_they_differ():
+    ten = MP.market_record(_on_fixtures("player_shots", ["won"] * 7 + ["lost"] * 3, per_fixture=6))["player_shots"]
+    one_each = MP.market_record(_on_fixtures("btts_h1", ["won"] * 7 + ["lost"] * 3, per_fixture=1))["btts_h1"]
+    card = MP.record_card({"markets": {
+        "player_shots": {"status": "paper", "paper": ten, "distance": "z 1.38 (needs >= 2.5)"},
+        "btts_h1": {"status": "paper", "paper": one_each, "distance": "10/50 settled"}}}, html=False)
+    shots, btts = (next(line for line in card.split("\n") if name in line) for name in ("Tiri totali", "Goal 1"))
+    assert "z +1.38 su 10 partite (per scommessa +3.38)" in shots
+    assert "per scommessa" not in btts and "partite" not in btts, "one bet a match: one number, not said twice"
+
+
+def test_a_demotion_reads_the_real_record_by_the_match_too():
+    """The same unit on the way down. 240 real bets at -8% on ten matches, six
+    of them bad afternoons: per bet the z is -1.10 (under the demotion bar's
+    -1), by the match it is -0.22. Six bad afternoons of ten demote nothing;
+    a ROI under the floor still does, whatever the z."""
+    real = [dict(b, pipeline_status=MP.PIPELINE_STATUS)
+            for b in _on_fixtures("player_shots", ["won"] * 4 + ["lost"] * 6, per_fixture=24, odds=2.3)]
+    rec = MP.market_record(real)["player_shots"]
+    assert (rec["n"], rec["n_fixtures"], rec["roi_pct"]) == (240, 10, -8.0)
+    assert rec["z_per_bet"] == pytest.approx(-1.10, abs=0.01) and rec["z"] == pytest.approx(-0.22, abs=0.01)
+    assert rec["z_per_bet"] < MP.DEMOTION_BAR["max_z"] < rec["z"]
+    assert MP.should_demote(rec) == (False, "")
+    worse = MP.market_record([dict(b, pipeline_status=MP.PIPELINE_STATUS) for b in _on_fixtures(
+        "player_shots", ["won"] * 2 + ["lost"] * 3, per_fixture=6)])["player_shots"]
+    assert MP.should_demote(worse) == (True, "real ROI -20.0% on 30 bets")

@@ -442,6 +442,15 @@ def run(
                             settle_picks(completed)
                         except Exception as e:
                             log.warning("Picks settle failed: %s", e)
+                        # The priced-row record: every row the pick engine
+                        # priced at T-30, graded by the pick journal's grader.
+                        # An unreadable table is an ERROR (nothing is graded
+                        # until it is mended) and never stops the settlement.
+                        try:
+                            from scripts.betting.priced_rows import grade_pending
+                            grade_pending(completed)
+                        except Exception as e:
+                            log.error("Priced rows were not graded: %s", e, exc_info=True)
                         # In-play paper engine: the walk-forward backtest
                         # (gate, shrink weight the live hook reads) refreshes
                         # from the newly settled matchdays.

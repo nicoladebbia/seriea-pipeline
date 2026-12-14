@@ -22,7 +22,8 @@ Flow
 
 The bar (PROMOTION_BAR) is per market key (player_shots_on_target,
 double_chance_h1, ...): >= 50 settled paper bets, ROI > 0, z-score of the
-per-bet return >= 1.0, and CLV > 0 when >= 20 real closing prices exist
+return >= 2.5 with the FIXTURE as the unit (clustered_z: a match's bets share
+one match), and CLV > 0 when >= 20 real closing prices exist
 (props have no Pinnacle; CLV comes from the last pre-kickoff refresh, so it
 is often unmeasurable and then not required). Demotion: a promoted market
 with >= 30 settled REAL bets and real ROI < -10% or z < -1 goes back to
@@ -148,6 +149,7 @@ MARKET_NAMES_IT = {
     "double_chance_h1": "Doppia chance 1° tempo", "halftime_fulltime": "Primo tempo / Finale",
     "correct_score": "Risultato esatto", "h2h": "1x2 finale", "totals": "Under/over",
     "double_chance": "Doppia chance", "btts": "Goal",
+    "draw_no_bet": "Pareggio rimborsato", "spreads": "Handicap",
 }
 
 
@@ -234,18 +236,63 @@ def _null_sim_report(args: list[str]) -> int:
 # ---------------------------------------------------------------------------
 # Records
 # ---------------------------------------------------------------------------
-def _unit_returns(bets: list[dict]) -> list[float]:
+def fixture_of(bet: dict) -> tuple[str, str] | None:
+    """(day, match) of a journal row: its clubs AND its day, the pairing being
+    played again every season. None for a row that does not say both."""
+    match, day = bet.get("match"), str(bet.get("date") or "")[:10]
+    return (day, str(match)) if match and day else None
+
+
+def _returns_by_fixture(bets: list[dict]) -> list[tuple[float, tuple[str, str] | None]]:
     out = []
     for b in bets:
         stake = float(b.get("stake") or 0)
         if stake > 0 and b.get("status") in ("won", "lost", "push"):
-            out.append(float(b.get("profit") or 0) / stake)
+            out.append((float(b.get("profit") or 0) / stake, fixture_of(b)))
     return out
+
+
+def clustered_z(returns: list[float], clusters: list) -> tuple[float, int]:
+    """(z of the return, number of clusters) when the returns inside one
+    cluster are not independent draws: sum them per cluster, then the mean of
+    those sums over its standard error (pstdev / sqrt of the clusters, the
+    formula the per-bet z always used). A return whose cluster is None stands
+    alone, so a record of one bet per cluster gives the per-bet z exactly.
+
+    The cluster here is the FIXTURE. Six paper bets on one match are won and
+    lost by one ninety minutes: a striker who has the game of his season wins
+    his shots, his shots on target and his goal together, and the lines of one
+    count (over 0.5 and over 1.5) are the same event twice. Counted as six
+    draws, one good afternoon is six pieces of evidence; the z of a market that
+    journals several rows a match then grows with the rows, not with the
+    matches. 0.0 with fewer than two clusters or no spread."""
+    sums = cluster_sums(returns, clusters)
+    return z_of_clusters(sums), len(sums)
+
+
+def cluster_sums(returns: list[float], clusters: list) -> list[float]:
+    """The returns added up per cluster; one whose cluster is None stands alone."""
+    sums: dict = {}
+    for i, (r, cluster) in enumerate(zip(returns, clusters, strict=True)):
+        key = ("alone", i) if cluster is None else cluster
+        sums[key] = sums.get(key, 0.0) + r
+    return list(sums.values())
+
+
+def z_of_clusters(sums: list[float]) -> float:
+    """Mean of the cluster sums over its standard error (pstdev / sqrt F)."""
+    f = len(sums)
+    sd = pstdev(sums) if f > 1 else 0.0
+    return (mean(sums) / (sd / f ** 0.5)) if f > 1 and sd > 0 else 0.0
 
 
 def market_record(bets: list[dict], since: str | None = None) -> dict[str, dict]:
     """Per market key: n settled (won/lost/push; voids excluded), won, ROI,
-    z-score of the per-bet return (mean / (std / sqrt n)), mean CLV and its n.
+    the z-score of the return, mean CLV and its n. ``z`` is the one the bars
+    read and has the fixture as its unit (``clustered_z``; ``n_fixtures`` says
+    how many); ``z_per_bet`` is the number this was until 2026-12-14 (mean /
+    (std / sqrt n) over the bets, each taken as independent), kept so a card
+    can show both. They are equal when a market has one bet a match.
     `since` (ISO) keeps only bets placed at or after it — the fresh record a
     demoted market must build."""
     by: dict[str, dict] = {}
@@ -262,11 +309,13 @@ def market_record(bets: list[dict], since: str | None = None) -> dict[str, dict]
             m["move"].append(float(b["clv_move_pct"]))
     out: dict[str, dict] = {}
     for mk, m in by.items():
-        r = _unit_returns(m["bets"])
+        pairs = _returns_by_fixture(m["bets"])
+        r = [ret for ret, _fixture in pairs]
         n = len(r)
         mu = mean(r) if r else 0.0
         sd = pstdev(r) if n > 1 else 0.0
-        z = (mu / (sd / n ** 0.5)) if n > 1 and sd > 0 else 0.0
+        z_per_bet = (mu / (sd / n ** 0.5)) if n > 1 and sd > 0 else 0.0
+        z, n_fixtures = clustered_z(r, [fixture for _ret, fixture in pairs])
         # Beat-the-close and the sharp line's MOVEMENT both get the return's
         # t-statistic, and the ladder reads the second one. Measured 2026-09-08
         # by decomposing the live journal: of O/U 1.5 Over's +2.61% CLV, +2.07%
@@ -282,6 +331,7 @@ def market_record(bets: list[dict], since: str | None = None) -> dict[str, dict]
         move_z = (mean(m["move"]) / (sdm / nm ** 0.5)) if nm > 1 and sdm > 0 else 0.0
         out[mk] = {"n": n, "won": sum(b.get("status") == "won" for b in m["bets"]),
                    "roi_pct": round(mu * 100, 1), "z": round(z, 2),
+                   "z_per_bet": round(z_per_bet, 2), "n_fixtures": n_fixtures,
                    "profit": round(sum(float(b.get("profit") or 0) for b in m["bets"]), 2),
                    "mean_clv_pct": round(mean(m["clv"]), 2) if m["clv"] else None,
                    "n_clv": nc, "clv_z": round(clv_z, 2),
@@ -346,7 +396,7 @@ def full_stake_misses(rec: dict, bar: dict = INCUMBENT_FULL_STAKE_BAR) -> list[s
     return out
 
 
-_EMPTY_REC = {"n": 0, "won": 0, "roi_pct": 0.0, "z": 0.0, "profit": 0.0,
+_EMPTY_REC = {"n": 0, "won": 0, "roi_pct": 0.0, "z": 0.0, "z_per_bet": 0.0, "n_fixtures": 0, "profit": 0.0,
               "mean_clv_pct": None, "n_clv": 0, "clv_z": 0.0,
               "mean_clv_move_pct": None, "n_clv_move": 0, "clv_move_z": 0.0}
 
@@ -774,6 +824,16 @@ def settle_linked(picks_bet_id: str, outcome: str, *, result_score: str | None =
 # ---------------------------------------------------------------------------
 # Card
 # ---------------------------------------------------------------------------
+def _z_words(rec: dict) -> str:
+    """The z of a record for the card: the fixture's (the one the bar reads),
+    and beside it the per-bet one where a record that holds both says they
+    differ (several bets on one match)."""
+    z, per_bet = rec.get("z") or 0, rec.get("z_per_bet")
+    if per_bet is None or per_bet == z or not rec.get("n_fixtures"):
+        return f"z {z:+.2f}"
+    return f"z {z:+.2f} su {rec['n_fixtures']} partite (per scommessa {per_bet:+.2f})"
+
+
 def record_card(state: dict | None = None, *, html: bool = True) -> str:
     """Per market: paper n / ROI / CLV, distance to the bar, real record when
     promoted. Italian, one line per market, promoted first."""
@@ -800,7 +860,7 @@ def record_card(state: dict | None = None, *, html: bool = True) -> str:
                  else f"puntata ×{r.get('stake_scale')} finché {INCUMBENT_FULL_STAKE_MIN_N} vere dal go-live "
                       f"hanno ROI > 0 e movimento linea z ≥ {INCUMBENT_FULL_STAKE_BAR['min_clv_move_z']:.1f}")
         lines.append(f"🏦 {b[0]}{MARKET_NAMES_IT.get(mk, mk)}{b[1]} vera n={rr.get('n', 0)} ROI {rr.get('roi_pct', 0):+.0f}% "
-                     f"z {rr.get('z', 0):+.2f}{clv} · {i[0]}{bar}{i[1]} · dal go-live n={sl.get('n', 0)} · {stake}")
+                     f"{_z_words(rr)}{clv} · {i[0]}{bar}{i[1]} · dal go-live n={sl.get('n', 0)} · {stake}")
     if not rows:
         lines.append(f"📝 {i[0]}nessuna scelta carta ancora liquidata{i[1]}")
     for mk, r in sorted(rows.items(), key=lambda kv: (order.get(kv[1].get("status"), 2), -(kv[1].get("paper") or {}).get("n", 0))):
@@ -812,7 +872,8 @@ def record_card(state: dict | None = None, *, html: bool = True) -> str:
             real = (f" · vera n={rr['n']} ROI {rr['roi_pct']:+.0f}%" if rr else " · vera: nessuna ancora")
             lines.append(f"💰 {b[0]}{name}{b[1]} carta n={p.get('n', 0)} ROI {p.get('roi_pct', 0):+.0f}%{clv}{real}")
         else:
-            lines.append(f"📝 {name} n={p.get('n', 0)} ROI {p.get('roi_pct', 0):+.0f}%{clv} · {i[0]}{r.get('distance', '')}{i[1]}")
+            both = f" · {_z_words(p)}" if p.get("n_fixtures") and p.get("z_per_bet") != p.get("z") else ""
+            lines.append(f"📝 {name} n={p.get('n', 0)} ROI {p.get('roi_pct', 0):+.0f}%{clv}{both} · {i[0]}{r.get('distance', '')}{i[1]}")
     lines.append(f"{i[0]}💰 = puntata vera (Kelly dimezzato, max {PROMOTED_MAX_STAKE_PCT:.1f}%) · 📝 = carta €10 · "
                  f"un mercato torna carta con ≥{DEMOTION_BAR['min_real_bets']} vere sotto {DEMOTION_BAR['max_roi_pct']:.0f}%"
                  + (" · 🏦 = titolare: punta vero da prima della barra, senza averla passata; "

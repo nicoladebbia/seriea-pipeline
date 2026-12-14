@@ -892,3 +892,213 @@ def test_journal_candidates_dedup_and_band_rule():
     got = P._journal_candidates(line, lean)
     assert [c["market_key"] for c in got] == ["h2h", "h2h_h1", "totals"]
     assert P._journal_candidates({"alternatives": [], "exotic": []}, None) == []
+
+
+# ---------------------------------------------------------------------------
+# A player line quoted at a whole number (William Hill, shots on target)
+# ---------------------------------------------------------------------------
+def _sot_cut() -> dict:
+    """The real capture of 2026-12-13/14: four events, William Hill's whole
+    lines beside 1xBet's half lines, every outcome as the feed returned it."""
+    import json
+    from pathlib import Path
+    path = Path(__file__).parent / "fixtures" / "odds_api" / "event_player_sot_whole_lines_20261213.json"
+    return json.loads(path.read_text())["events"]
+
+
+def _sot_overs(event: dict, book: str) -> dict[str, dict[float, float]]:
+    out: dict[str, dict[float, float]] = {}
+    for bm in event["bookmakers"]:
+        if bm["title"] != book:
+            continue
+        for market in bm["markets"]:
+            assert market["key"] == "player_shots_on_target"
+            for o in market["outcomes"]:
+                assert o["name"] == "Over"
+                out.setdefault(o["description"], {})[float(o["point"])] = float(o["price"])
+    return out
+
+
+def test_what_a_whole_william_hill_line_means_is_read_off_the_prices():
+    """The evidence behind ``WHOLE_LINE_MEANS``, taken again from the cut.
+    Three readings of William Hill's "Over 1.0" and what each predicts against
+    1xBet's half-line ladder for the same player in the same capture."""
+    from math import log
+    from statistics import mean, pstdev
+
+    own_ratio: list[float] = []
+    gap: dict[str, list[float]] = {k: [] for k in (
+        "0.5 v 0.5", "1.0 v 0.5", "1.0 v 1.5", "1.0 v refund", "2.0 v 2.5", "2.0 v refund",
+        "3.0 v 3.5", "3.0 v refund")}
+    for event in _sot_cut().values():
+        wh, xb = _sot_overs(event, "William Hill"), _sot_overs(event, "1xBet")
+        assert {line for lines in wh.values() for line in lines} <= {0.5, 1.0, 2.0, 3.0}
+        assert all(line % 1 == 0.5 for lines in xb.values() for line in lines)
+        for player in set(wh) & set(xb):
+            w, x = wh[player], xb[player]
+            own_ratio.append(w[1.0] / w[0.5])
+            if w[0.5] > 1.60:
+                continue  # a man who rarely shoots: every reading gives a long price, nothing tells them apart
+
+            def refund(n: float) -> float:
+                # more than n, stake back on exactly n: 1 + P(under n) / P(over n), on 1xBet's ladder
+                return 1 + (1 - 1 / x[n - 0.5]) * x[n + 0.5]
+
+            gap["0.5 v 0.5"].append(log(w[0.5] / x[0.5]))
+            gap["1.0 v 0.5"].append(log(w[1.0] / x[0.5]))
+            gap["1.0 v 1.5"].append(log(w[1.0] / x[1.5]))
+            gap["1.0 v refund"].append(log(w[1.0] / refund(1.0)))
+            gap["2.0 v 2.5"].append(log(w[2.0] / x[2.5]))
+            gap["2.0 v refund"].append(log(w[2.0] / refund(2.0)))
+            gap["3.0 v 3.5"].append(log(w[3.0] / x[3.5]))
+            gap["3.0 v refund"].append(log(w[3.0] / refund(3.0)))
+
+    assert len(own_ratio) == 114 and len(gap["1.0 v 1.5"]) == 26
+    # the two books agree where both quote the same bet: the yardstick holds
+    assert abs(mean(gap["0.5 v 0.5"])) < 0.03 and pstdev(gap["0.5 v 0.5"]) < 0.08
+    # "1 or more" would be the bet it already quotes at 0.5: never closer than 1.5x, and twice 1xBet's price
+    assert min(own_ratio) > 1.5 and mean(gap["1.0 v 0.5"]) > 0.7
+    # "more than 1, stake back on 1": William Hill would be paying 60% over what the bet is worth
+    assert mean(gap["1.0 v refund"]) > 0.4
+    # "more than 1" = Over 1.5: the same price, as close as the two books' Over 0.5
+    assert abs(mean(gap["1.0 v 1.5"])) < 0.06 and pstdev(gap["1.0 v 1.5"]) < 0.2
+    # 2.0: Over 2.5 fits, the refund reading pays 19% over fair
+    assert abs(mean(gap["2.0 v 2.5"])) < 0.07 < 0.15 < mean(gap["2.0 v refund"])
+    # 3.0 pays well under BOTH readings: the prices do not say which bet it is, so it is not mapped
+    assert mean(gap["3.0 v 3.5"]) < -0.3 and mean(gap["3.0 v refund"]) < -0.2
+    assert P.WHOLE_LINE_MEANS == {("William Hill", "player_shots_on_target"): {1.0: 1.5, 2.0: 2.5}}
+
+
+def test_a_whole_line_prices_the_half_line_it_means_and_nothing_else():
+    event = next(ev for ev in _sot_cut().values() if ev["home"] == "Lazio")
+    book = P.build_price_book(None, None, event)
+    sot = "player_shots_on_target"
+
+    # Zaccagni: William Hill 0.5 @1.70, 1.0 @3.80, 2.0 @9.00, 3.0 @19.0; 1xBet 0.5 @1.57, 1.5 @3.75, 2.5 @10.0
+    half = book[(sot, "over", 0.5, "mattia zaccagni")]
+    assert (half["odds"], half["book"], half["n_books"]) == (1.7, "William Hill", 2)
+    one_and_a_half = book[(sot, "over", 1.5, "mattia zaccagni")]
+    assert (one_and_a_half["odds"], one_and_a_half["book"], one_and_a_half["n_books"]) == (3.8, "William Hill", 2)
+    two_and_a_half = book[(sot, "over", 2.5, "mattia zaccagni")]
+    assert (two_and_a_half["odds"], two_and_a_half["book"], two_and_a_half["n_books"]) == (10.0, "1xBet", 2)
+    assert two_and_a_half["avg"] == pytest.approx((9.0 + 10.0) / 2)
+    # no key is left at 1.0 or 2.0 (the grader's refund-on-the-line never meets one) ...
+    assert not [k for k in book if k[0] == sot and k[2] in (1.0, 2.0)]
+    # ... and 3.0 keeps its own key, which no model row maps to: never priced
+    assert book[(sot, "over", 3.0, "mattia zaccagni")]["odds"] == 19.0
+    assert book[(sot, "over", 3.5, "mattia zaccagni")]["n_books"] == 1, "1xBet's alone"
+
+    rows = [{"group": "Giocatori", "bet_type": "Tiri in porta", "selection": f"Over {line}", "player": "Mattia Zaccagni",
+             "team": "Lazio", "probability_pct": 20.0, "tier": "A"} for line in (0.5, 1.5, 2.5, 3.5)]
+    priced = {c["selection"]: c for c in P.price_rows(rows, book)}
+    assert {s: c["odds"] for s, c in priced.items()} == {"Over 0.5": 1.7, "Over 1.5": 3.8, "Over 2.5": 10.0,
+                                                          "Over 3.5": 36.0}
+
+    # another book's whole line, or William Hill's in another market, means nothing we know
+    other = {**event, "bookmakers": [
+        {"title": "Some Book", "markets": [{"key": sot, "outcomes": [
+            {"name": "Over", "description": "Mattia Zaccagni", "point": 1.0, "price": 3.0}]}]},
+        {"title": "William Hill", "markets": [{"key": "player_shots", "outcomes": [
+            {"name": "Over", "description": "Mattia Zaccagni", "point": 1.0, "price": 1.5}]}]}]}
+    assert set(P.build_price_book(None, None, other)) == {(sot, "over", 1.0, "mattia zaccagni"),
+                                                           ("player_shots", "over", 1.0, "mattia zaccagni")}
+
+
+# ---------------------------------------------------------------------------
+# The paper journal reads the whole ranked list, and a count once
+# ---------------------------------------------------------------------------
+def _angle(market_key, selection, player=None, in_band=True, **kw):
+    return {"market_key": market_key, "selection": selection, "player": player, "in_band": in_band, **kw}
+
+
+def test_the_journal_reads_the_whole_ranked_list_not_the_cards_lists():
+    lean = _angle("h2h", "1", in_band=False)
+    shown = _angle("totals", "Over 2.5")
+    exotic = _angle("h2h_h1", "1")
+    line = {"alternatives": [shown], "exotic": [exotic]}
+    ranked = [lean, shown, exotic,
+              _angle("player_shots", "Over 1.5", "Lautaro Martínez"),      # in band, on no list of the card
+              _angle("player_shots", "Over 0.5", "Lautaro Martinez"),      # the same count again (and the same man)
+              _angle("player_shots", "Under 2.5", "Lautaro Martínez"),     # the other direction is another outcome
+              _angle("player_shots_on_target", "Over 0.5", "Lautaro Martínez"),   # another count
+              _angle("player_shots", "Over 0.5", "Marcus Thuram"),         # another man
+              _angle("totals", "Over 1.5"),                                # the match's goals already have a line
+              _angle("spreads", "Casa -0.5"), _angle("spreads", "Casa -1.0"), _angle("spreads", "Ospite +1.5"),
+              _angle("player_goal_scorer_anytime", "Sì", "Marcus Thuram"),
+              _angle("btts", "Sì", in_band=False)]
+    got = [(c["market_key"], c["selection"], c["player"]) for c in P._journal_candidates(line, lean, ranked)]
+    assert got == [("h2h", "1", None), ("h2h_h1", "1", None), ("totals", "Over 2.5", None),
+                   ("player_shots", "Over 1.5", "Lautaro Martínez"),
+                   ("player_shots", "Under 2.5", "Lautaro Martínez"),
+                   ("player_shots_on_target", "Over 0.5", "Lautaro Martínez"),
+                   ("player_shots", "Over 0.5", "Marcus Thuram"),
+                   ("spreads", "Casa -0.5", None), ("spreads", "Ospite +1.5", None),
+                   ("player_goal_scorer_anytime", "Sì", "Marcus Thuram")]
+    # an older caller hands no list: the card's lists, as before
+    assert len(P._journal_candidates(line, lean)) == 3
+    # the headline's own count is taken once too, whatever ranks behind it
+    head = _angle("player_shots", "Over 0.5", "Marcus Thuram", in_band=False)
+    assert P._journal_candidates({"alternatives": [], "exotic": []}, head,
+                                 [head, _angle("player_shots", "Over 1.5", "Marcus Thuram")]) == [head]
+
+
+@pytest.mark.parametrize("market,selection,player,family", [
+    ("player_shots", "Over 1.5", "Lautaro Martínez", ("player_shots", "lautaro martinez", "over")),
+    ("player_shots", "Under 1.5", "Lautaro Martínez", ("player_shots", "lautaro martinez", "under")),
+    ("player_assists", "Sì", "Federico Dimarco", ("player_assists", "federico dimarco", "over")),
+    ("totals", "Over 2.5", None, ("totals", "", "over")),
+    ("spreads", "Ospite +1.5", None, ("spreads", "", "away")),
+    ("h2h", "X", None, ("h2h", "", "X")),
+    ("halftime_fulltime", "H/D", None, ("halftime_fulltime", "", "H/D")),
+])
+def test_the_lines_of_one_count_in_one_direction_are_one_outcome_family(market, selection, player, family):
+    assert P.outcome_family(market, selection, player) == family
+
+
+# ---------------------------------------------------------------------------
+# Grading: a blank count, a goalless match
+# ---------------------------------------------------------------------------
+def test_a_count_the_record_does_not_hold_is_not_a_zero():
+    """It was ``int(x or 0)``: a blank graded as no shots (a lost Over, a won
+    Under) and a NaN raised and ended the settling run."""
+    bet = {"market": "player_shots", "selection": "Lautaro Martínez Over 0.5",
+           "extra": {"player": "Lautaro Martínez", "side": "over", "line": 0.5}}
+    for blank in (None, float("nan")):
+        assert P.grade(bet, None, None, {"total_shots": blank, "minutes": 90}) == (None, None)
+    assert P.grade(bet, None, None, {"total_shots": 0, "minutes": 90}) == ("lost", "0")
+    assert P.grade(bet, None, None, {"total_shots": 3.0, "minutes": 90}) == ("won", "3")
+    assert P.grade(bet, None, None, {"_did_not_play": True}) == ("void", "did not play")
+    assert P.grade({**bet, "market": "player_tackles"}, None, None, {"total_shots": 3}) == (None, None)
+    # what a match bet was graded on: the score, the half, or both
+    res = {"home_score": 2, "away_score": 1}
+    assert P.grade({"market": "h2h", "selection": "1"}, res, None, None) == ("won", "2-1")
+    assert P.grade({"market": "h2h_h1", "selection": "X"}, res, (0, 0), None) == ("won", "0-0")
+    assert P.grade({"market": "halftime_fulltime", "selection": "D/H"}, res, (0, 0), None) == ("won", "0-0 / 2-1")
+    assert P.grade({"market": "h2h_h1", "selection": "X"}, res, None, None) == (None, None)
+
+
+def test_a_goalless_match_is_in_the_timeline_by_its_universe_file(tmp_path, monkeypatch):
+    """A 0-0 has no goal row. The first-half pick of Cagliari v Venezia
+    (2026-12-12) was "not in the timeline" for good; the universe file written
+    beside the timeline lists every match it covers."""
+    import pandas as pd
+    monkeypatch.setattr(P, "GOAL_TIMELINE", tmp_path / "goal_timeline.parquet")
+    monkeypatch.setattr(P, "PMS_PATH", tmp_path / "none.parquet")
+    pd.DataFrame([{"match_id": "2026-12-12_Inter_Torino", "side": "home", "half": 1},
+                  {"match_id": "2026-12-12_Inter_Torino", "side": "away", "half": 2}]).to_parquet(P.GOAL_TIMELINE)
+    bet = {"match": "Cagliari vs Venezia", "date": "2026-12-12", "league": "serie_a", "market": "h2h_h1",
+           "selection": "X", "extra": {}}
+    results = {"Cagliari vs Venezia": {"home_score": 0, "away_score": 0, "day": "2026-12-12"}}
+    assert P.SettlingRun(results).graded(bet) is None, "no universe file: the match is not known to be covered"
+
+    pd.DataFrame([{"match_id": "2026-12-12_Inter_Torino", "season": "2026-2027", "league": "serie_a"},
+                  {"match_id": "2026-12-12_Cagliari_Venezia", "season": "2026-2027", "league": "serie_a"}]
+                 ).to_parquet(tmp_path / "goal_timeline_universe.parquet")
+    run = P.SettlingRun(results)
+    assert run.graded(bet) == {"outcome": "won", "actual": "0-0", "score": "0-0", "kickoff": None}
+    assert run.graded({**bet, "selection": "1"})["outcome"] == "lost"
+    inter = {**bet, "match": "Inter vs Torino", "selection": "1"}
+    assert P.SettlingRun({"Inter vs Torino": {"home_score": 1, "away_score": 1, "day": "2026-12-12"}}
+                         ).graded(inter)["actual"] == "1-0"
+    # last season's 0-0 of the same pairing is not this bet's match
+    assert P.SettlingRun(results).graded({**bet, "date": "2025-12-14"}) is None

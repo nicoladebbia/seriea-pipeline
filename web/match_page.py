@@ -204,9 +204,12 @@ def _angle_kind(row: dict) -> str:
 
 def paper_angles(entry: dict | None, now: datetime) -> list[dict]:
     """The pick engine's practice book for this match: its headline, then
-    every in-band alternative and exotic. Each is PAPER, with the price's day
-    and whether it can be taken now. O/U first, the 1X2 last and labelled as
-    the display model's."""
+    what the T-30 run journals on paper (``paper`` on the line:
+    ``picks.paper_candidates`` over the whole ranked list, one line per player
+    and count). A line built before that key existed is read as it was: every
+    in-band alternative and exotic. Each is PAPER, with the price's day and
+    whether it can be taken now. O/U first, the 1X2 last and labelled as the
+    display model's."""
     from scripts.betting.betting_unified import price_is_takeable
 
     if not entry:
@@ -214,10 +217,13 @@ def paper_angles(entry: dict | None, now: datetime) -> list[dict]:
     rows: list[tuple[str, dict]] = []
     if entry.get("pick"):
         rows.append(("headline", entry["pick"]))
-    for kind in ("alternatives", "exotic"):
-        for a in entry.get(kind) or []:
-            if isinstance(a, dict) and a.get("in_band"):
-                rows.append((kind, a))
+    if isinstance(entry.get("paper"), list):
+        rows.extend(("paper", a) for a in entry["paper"] if isinstance(a, dict))
+    else:
+        for kind in ("alternatives", "exotic"):
+            for a in entry.get(kind) or []:
+                if isinstance(a, dict) and a.get("in_band"):
+                    rows.append((kind, a))
     out, seen = [], set()
     for role, a in rows:
         key = (a.get("bet_type"), a.get("selection"), a.get("player"))

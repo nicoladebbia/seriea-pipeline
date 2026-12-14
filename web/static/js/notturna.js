@@ -340,7 +340,8 @@
     if (!p || !N.has(p.odds))
       return '<span class="n-price muted">No price yet</span>';
     const bits = [`<b class="num">@ ${N.esc(p.odds)}</b>`];
-    if (N.has(p.books)) bits.push(`best of ${N.esc(p.books)} books`);
+    if (N.has(p.books))
+      bits.push(p.books === 1 ? "1 book" : `best of ${N.esc(p.books)} books`);
     if (p.source) bits.push(N.esc(p.source));
     if (p.priced_at)
       bits.push(`<span data-age="${N.esc(p.priced_at)}"></span> old`);
