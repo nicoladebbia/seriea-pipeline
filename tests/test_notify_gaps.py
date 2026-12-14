@@ -533,6 +533,18 @@ _CARD_BUILDERS = [
     ("market_promotion", lambda mp, tp: N.notify_market_promotion([
         {"kind": "promoted", "market": _NASTY, "reason": "bar cleared",
          "n": 52, "roi_pct": 4.1, "z": 2.7}])),
+    # Quiet hours pinned off: inside them the live card is held back, and a card
+    # that builds nothing is a card this list checked zero bytes of.
+    ("code_live", lambda mp, tp: (
+        mp.setattr(N, "_is_quiet_hours", lambda prefs: False),
+        N.notify_code_live(commits=8, subjects=[_NASTY, "second <change>"] + [f"change {i}" for i in range(6)],
+                           test_seconds=455.4, packages_updated=True))),
+    ("code_not_applied", lambda mp, tp: N.notify_code_not_applied(
+        subject=_NASTY, author_date="2026-12-14T15:02:11+01:00",
+        failing=[f"tests/test_x.py::test_{i}[{_NASTY}]" for i in range(10)], at_least=False)),
+    ("code_not_applied_no_test_named", lambda mp, tp: N.notify_code_not_applied(
+        subject=_NASTY, author_date="", failing=[],
+        output_tail=f"E   ImportError: <class 'KeyError'> & {_NASTY}\n!!! Interrupted: 1 error during collection !!!")),
     ("retrain", lambda mp, tp: N.notify_retrain(matchweek=3, models={
         "no_odds": {"promoted": True, "reason": _NASTY},
         "xg": {"promoted": False, "error": "<class 'KeyError'>: 'x' & more"}}, error=_NASTY)),

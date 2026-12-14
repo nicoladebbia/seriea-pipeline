@@ -29,6 +29,7 @@ PREFIX = "com.seriea-pipeline."
 
 #: Every scheduled job, by name. Adding or retiring a job is an edit HERE too.
 EXPECTED_JOBS = {
+    "code-sync",
     "daily-digest",
     "evening",
     "fanta-tracker",

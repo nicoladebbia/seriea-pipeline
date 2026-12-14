@@ -250,6 +250,7 @@ module = [
     "scraper.odds",
     "scripts.betting.verify_invariants",
     "scripts.fantacalcio.scorer_check",
+    "scripts.pipeline.code_sync",
     "scripts.utils.json_utils",
     "scripts.utils.parsing",
     "scripts.utils.state_backup",

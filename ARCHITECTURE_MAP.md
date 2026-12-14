@@ -11,7 +11,7 @@
 - **Recount 2026-12-06:** 178 code entries and 13 test entries below; every section heading's file count is recomputed from its entries, and every non-test module on disk has one. The liveness and quality tallies above are from the June audit and were not recounted. On 2026-12-06 the entries of 59 files were removed with the files: the FBref parsers and scrapers (`parser/`, six `scraper/` modules), the old blend's backtests and analysis scripts, the shadow simulator (`models/`), a second bankroll manager nothing imported (see CLEANUP_PLAN.md section 8). Entries written in December carry their date.
 
 ## Entry points — what actually runs the system
-15 launchd jobs, vendored as templates in `config/launchd/` and installed by
+16 launchd jobs, vendored as templates in `config/launchd/` and installed by
 `scripts/utils/install_launchd.py` (re-count with `ls config/launchd/*.plist | wc -l`, never trust this
 number) + the Flask web app + cli.py. This is the entire command/subscription surface. Retired, with
 the reason beside each name: `install_launchd.RETIRED_JOBS` (the EPL FBref scrape, the EPL Sofascore
@@ -34,6 +34,7 @@ the weekly CLV alert).
 | fanta-tracker | `scripts.fantacalcio.tracker` | `scripts/fantacalcio/tracker.py` |
 | transfer-refresh | `refresh_transfers` | `scripts/data/refresh_transfers.py` |
 | state-backup | `state_backup` | `scripts/utils/state_backup.py` |
+| code-sync | `scripts.pipeline.code_sync` | `scripts/pipeline/code_sync.py` (added 2026-12-14: every 5 min, brings a push to `origin/main` here once its tests pass in a worktree of its own) |
 
 **External subscriptions/APIs:** Odds API (h2h/totals/spreads bulk + per-event markets), OpenAI (bet reasoning, optional), Anthropic (advisor free text, optional), Telegram Bot API. Key env vars: `ODDS_API_KEY`, `TELEGRAM_BOT_TOKEN`.
 
@@ -637,12 +638,19 @@ Pages: Today `/`, Money `/money`, League `/league` (+ `/league/<club>`, `/league
 - **To change a market's label or group, the file is this one (`_PLAYER_MARKET_IT` for player markets; a test keeps it equal to the floor engine's `TARGETS`).** A player row's tier is `_player_tier`, read from `backtest.json` at request time.
 - **Quality signals:** `tests/test_match_markets.py`, `tests/test_picks.py`, `tests/test_player_floors.py`. The 1X2 row's tier is read from the release record (`_one_x_two_tier`), like the player and simulator tiers.
 
-### `scripts/pipeline/` — 10 files
+### `scripts/pipeline/` — 11 files
 
 #### ⚫ `scripts/pipeline/__init__.py` — grade C · keep
 - **Does:** Package marker with module documentation defining the pipeline orchestration, scheduling, state management, and monitoring scope.
 - **Talks to:** No imports or exporters.
 - **Quality signals:** Empty module package — only docstring present. Serves as documentation of module scope but no code.
+
+#### 🟢 `scripts/pipeline/code_sync.py` — grade A · keep (2026-12-14)
+- **Does:** Brings a push to `origin/main` to this machine once its tests pass here. `run_cycle(repo)` is one whole cycle and returns the verdict it put on file: fetch; `up_to_date` / `ahead` / `held` (not on `main`, or work in hand, or a file the push adds is already on disk and untracked, `in_the_way`) / `diverged`; else the fetched commit in a temporary worktree (`candidate_worktree`), the suite there (`run_suite`, in `suite_environment` with the start-up hook of `write_site_hook`, which takes the interpreter's editable install of another checkout off the import system; `imported_from_elsewhere` then asks where every top-level package and every module the push deletes, `deleted_modules`, would come from), then `fast_forward` to the tested sha when the checkout is still the one the cycle began on (asked after the tests and again after a package install; `_Stop` holds a SIGTERM off from the first change to production until the verdict is on file; `unfinished` is on file for the same stretch, and `_settle_unfinished` has the next cycle say and finish what a cycle that died in it left). `tests_failed` remembers the sha; `moved` / `merge_failed` / `install_failed` / `test_error` are a commit that passed, or could not be tested, and is not in production. `UvDependencies` is the `pyproject.toml` path (throwaway venv, then the same pins in production; put back when the merge does not follow, `packages_left` when that fails). `cycle_running` asks the lock whether a cycle is running (the health check's question). `forget_failures` is `--retry`.
+- **Talks to:** imports `config/settings.py` (`atomic_write_json`, `in_test_process`), `scripts/pipeline/notify.py` (`notify_code_live`, `notify_code_not_applied`; loaded before any merge on purpose). imported_by: `scripts/pipeline/health_check.py` (`check_code_sync`). Runs `git` and, for a changed `pyproject.toml`, `uv`, each found by `find_tool` (launchd's PATH is short).
+- **Liveness / State:** live, a launchd root (`com.seriea-pipeline.code-sync`, `StartInterval` 300, no RunAtLoad, `python -m scripts.pipeline.code_sync`). Writes `data/pipeline/code_sync_state.json`; holds `data/pipeline/.code_sync.lock` for a cycle (a second start answers `busy` and writes nothing).
+- **To change what a cycle does, the file is this one; the thresholds the health report holds it to are `CODE_SYNC_*` in `health_check.py`.** The checkout is touched in one place, `fast_forward`.
+- **Quality signals:** `tests/test_code_sync.py` (every verdict on real repositories in `tmp_path`, the cards, the health check). mypy strict.
 
 #### 🟢 `scripts/pipeline/health_check.py` — grade A · keep
 - **Does:** Production health check system that validates system-wide integrity in seconds: data freshness, model staleness, betting performance, and missing dependencies.

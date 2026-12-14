@@ -795,7 +795,8 @@ def _notify_telegram(message: str, title: str, level: str = "info",
 
 def notify(message: str, title: str = "SerieAI", level: str = "info",
            category: str = "system", priority: str = "",
-           tg_html: str = "", tg_reply_markup: dict = None) -> dict:
+           tg_html: str = "", tg_reply_markup: dict = None,
+           channels: tuple[str, ...] | None = None) -> dict:
     """Send notification via configured channels, respecting category preferences.
 
     Args:
@@ -808,6 +809,11 @@ def notify(message: str, title: str = "SerieAI", level: str = "info",
                  plain-text message. Allows different formatting per channel.
         tg_reply_markup: Optional Telegram inline keyboard markup dict for
                          quick-action buttons (e.g., "Place Bet" / "Skip").
+        channels: Only these channels ("macos", "telegram") are asked; the
+                  others answer False. For a card offered AGAIN because one
+                  channel did not take it: the channel that has it is not
+                  sent it twice, and a try that sent nothing leaves no row
+                  in the history. None (every caller but that one): all.
 
     Returns:
         Dict with channel results, e.g. {"macos": True, "telegram": True}.
@@ -823,14 +829,17 @@ def notify(message: str, title: str = "SerieAI", level: str = "info",
 
     results = {}
 
+    def asked(channel: str) -> bool:
+        return channels is None or channel in channels
+
     # macOS — always plain text (256 char limit handled by _notify_macos)
-    if _should_send("macos", category, priority):
+    if asked("macos") and _should_send("macos", category, priority):
         results["macos"] = _notify_macos(message, title)
     else:
         results["macos"] = False
 
     # Telegram — prefer rich HTML if provided, else plain text
-    if _should_send("telegram", category, priority):
+    if asked("telegram") and _should_send("telegram", category, priority):
         if tg_html:
             results["telegram"] = _notify_telegram(
                 tg_html, title, level, priority=priority, html=True,
@@ -841,6 +850,9 @@ def notify(message: str, title: str = "SerieAI", level: str = "info",
                 reply_markup=tg_reply_markup)
     else:
         results["telegram"] = False
+
+    if channels is not None and not any(v is True for v in results.values()):
+        return results      # a repeat try that sent nothing: no fallback, no second history row
 
     # Fallback: if Telegram failed on critical/error messages, ensure macOS is sent
     if not results.get("telegram") and level in ("critical", "error") and not results.get("macos"):
@@ -2100,6 +2112,125 @@ def notify_retrain(matchweek: int, models: dict, error: str | None = None, dry_r
             tg.italic(why[:200])
     return notify(msg, title=f"Retrain: matchweek {matchweek}", level=level, category="retrain",
                   tg_html=tg.build())
+
+
+# ---------------------------------------------------------------------------
+# Code sync (scripts/pipeline/code_sync.py): a push that reached this machine,
+# and one that did not
+# ---------------------------------------------------------------------------
+
+def _telegram_wanted(category: str) -> bool:
+    """Is Telegram a channel a card of `category` is meant for on this machine:
+    the bot is set up, the channel and the category are switched on, nothing is
+    muted. The quiet hours are not asked: they end by themselves."""
+    if _sending_suppressed() or not _telegram_configured():
+        return False
+    prefs = load_preferences()
+    if prefs.get("mute_all", False) or not prefs.get("channels", {}).get("telegram", True):
+        return False
+    return bool(prefs.get("categories", {}).get(category, {}).get("telegram", True))
+
+
+def _minutes_seconds(seconds: float) -> str:
+    minutes, rest = divmod(int(round(seconds)), 60)
+    return f"{minutes}m {rest:02d}s" if minutes else f"{rest}s"
+
+
+def _commit_day(author_date: str) -> str:
+    """A commit's author date as its author's own clock read it ("14 Dec, 15:02"); "" when it is not a date."""
+    try:
+        when = datetime.fromisoformat(author_date)
+    except (TypeError, ValueError):
+        return ""
+    return f"{when.day} {when:%b}, {when:%H:%M}"
+
+
+def notify_code_live(commits: int, subjects: list[str], test_seconds: float | None = None,
+                     packages_updated: bool = False, telegram_only: bool = False) -> dict:
+    """Code pushed to GitHub is now what this machine runs: one card per sync.
+
+    The reader pushed from another machine and is not at this one. The card
+    never breaks the quiet hours and is not lost to them either: inside them
+    it answers ``{"deferred": True}`` and sends nothing on any channel, and
+    the code-sync job offers it again every cycle until they end. Outside
+    them, ``telegram_owed`` says Telegram was meant to take it and did not;
+    the job then offers it again with ``telegram_only`` (the desktop has it).
+    """
+    category = "retrain"  # what the machine runs changed; held by the quiet hours, never silent by day
+    wanted = _telegram_wanted(category)
+    if wanted and _is_quiet_hours(load_preferences()):
+        return {"deferred": True}
+
+    n = max(int(commits), len(subjects))
+    headline = (f"{n} changes from GitHub are now running on the Mac mini." if n != 1
+                else "1 change from GitHub is now running on the Mac mini.")
+    shown = subjects[:6]
+    tested = ("All tests passed" + (f" ({_minutes_seconds(test_seconds)})" if test_seconds is not None else "")
+              + " before it went live.")
+
+    tg = TgMsg()
+    tg.line(headline)
+    if shown:
+        tg.blank()
+    for subject in shown:
+        tg.raw(f"• {_html_escape(subject)}")
+    if n > len(shown):
+        tg.italic(f"and {n - len(shown)} more")
+    tg.blank()
+    tg.line(tested)
+    if packages_updated:
+        tg.line("New Python packages were installed with it.")
+
+    result = notify(f"{headline} {tested}"[:250], title="New code is live", level="success",
+                    category=category, tg_html=tg.build(), channels=("telegram",) if telegram_only else None)
+    result["telegram_owed"] = wanted and not result.get("telegram")
+    return result
+
+
+def notify_code_not_applied(subject: str, author_date: str, failing: list[str],
+                            timed_out_after_s: float | None = None, output_tail: str = "",
+                            at_least: bool = False, telegram_only: bool = False) -> dict:
+    """A push to GitHub failed its tests on this machine and was NOT applied:
+    one card per commit. category="alert": the owner is waiting for the change
+    to go live, and a mute or the quiet hours would leave him waiting.
+
+    ``failing`` is the first test ids of the run (``at_least``: the run was
+    stopped at that many); with none, the last lines of the run stand in.
+    ``telegram_only``: the card is offered again because Telegram did not take it.
+    """
+    category = "alert"
+    wanted = _telegram_wanted(category)
+    what = f"“{subject}”" if subject else "The latest change"
+    when = _commit_day(author_date)
+    what += f" ({when})" if when else ""
+    if timed_out_after_s is not None:
+        headline = (f"{what} did not finish its tests on the Mac mini: stopped after "
+                    f"{_minutes_seconds(timed_out_after_s)}.")
+    else:
+        headline = f"{what} did not pass its tests on the Mac mini."
+    kept = "The Mac mini keeps running the previous version."
+
+    shown = failing[:8]
+    tg = TgMsg()
+    tg.line(headline)
+    if shown:
+        tg.blank()
+        tg.line("The first tests that failed:" if len(failing) > 1 else "The test that failed:")
+        tg.raw("<code>" + _html_escape("\n".join(shown)) + "</code>")
+        if len(failing) > len(shown):
+            tg.italic(f"and {'at least ' if at_least else ''}{len(failing) - len(shown)} more")
+    elif output_tail.strip() and timed_out_after_s is None:
+        last = [line for line in output_tail.splitlines() if line.strip()][-6:]
+        tg.blank()
+        tg.line("The last lines of the test run:")
+        tg.raw("<code>" + _html_escape("\n".join(last)[-700:]) + "</code>")
+    tg.blank()
+    tg.line(f"{kept} Push a fix and it is tested again by itself.")
+
+    result = notify(f"{headline} {kept}"[:250], title="A code change was NOT applied", level="warning",
+                    category=category, tg_html=tg.build(), channels=("telegram",) if telegram_only else None)
+    result["telegram_owed"] = wanted and not result.get("telegram")
+    return result
 
 
 
