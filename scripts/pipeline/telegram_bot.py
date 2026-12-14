@@ -489,6 +489,9 @@ _COMMANDS: list[dict] = [
     {"command": "record", "menu": "📊 Record mercati: chi ha guadagnato la puntata vera",
      "help": "record per mercato: chi ha guadagnato la puntata vera",
      "group": _GROUP_BETTING, "in_menu": True, "aliases": ["storico"]},
+    {"command": "props", "menu": "🧾 Props: righe aperte ora e record su carta",
+     "help": "props aperte ora (margine positivo) + record su carta di ogni mercato giocatore",
+     "group": _GROUP_BETTING, "in_menu": True},
     {"command": "today", "menu": "📅 Partite di oggi + previsioni",
      "help": "partite di oggi + previsioni",
      "group": _GROUP_BETTING, "in_menu": True, "aliases": ["matches"]},
@@ -2449,7 +2452,10 @@ def _handle_picks(max_matches: int = 20) -> str:
             more = f" · {len(paper) - len(shown)} altre" if len(paper) > len(shown) else ""
             block.append(f"📝 <i>carta €10 l'una · {len(paper)} · {when}{more}</i>")
             for i, a in enumerate(shown):
-                note = _engine_note_it(a.get("engine_note")) if a is lean else ""
+                # by what the bet is, not by the object: the paper list holds
+                # copies of the line's candidates (`a is lean` was never true
+                # for one, and the engine's reason left the card)
+                note = _engine_note_it(a.get("engine_note")) if lean and key(a) == key(lean) else ""
                 line = _bet_line("📝", a, home, away, note)
                 if i == 0:
                     line = f"📝 <b>{_bet_line('', a, home, away).strip()}</b>{note}"
@@ -2511,16 +2517,21 @@ def _paper_price_note(paper: list[dict], now: datetime | None = None) -> str:
 
 
 def _paper_bets(p: dict, lean: dict | None) -> list[dict]:
-    """The paper bets of one match, in journal order: mirrors
-    picks._journal_candidates (headline lean, best exotic, then every other
-    alternative / exotic inside the band). A candidate without `in_band` (older
-    files, fixtures) counts as in band; one flagged below it is dropped — the
-    card must show what gets journaled, nothing that does not."""
+    """The paper bets of one match, in journal order: the line's own `paper`
+    list (picks.paper_candidates: what the T-30 run journals, from the whole
+    ranked list, one line per player and count). A slate file written before
+    that key existed is read as it was: headline lean, best exotic, then every
+    other alternative / exotic inside the band, a candidate without `in_band`
+    counting as in band. The card must show what gets journaled, nothing that
+    does not."""
     out: list[dict] = []
     seen: set = set()
-    head = [lean, (p.get("exotic") or [None])[0]]
-    rest = [c for c in (p.get("alternatives") or []) + (p.get("exotic") or []) if c.get("in_band", True)]
-    for c in head + rest:
+    if isinstance(p.get("paper"), list):
+        pool = [c for c in p["paper"] if isinstance(c, dict)]
+    else:
+        head = [lean, (p.get("exotic") or [None])[0]]
+        pool = head + [c for c in (p.get("alternatives") or []) + (p.get("exotic") or []) if c.get("in_band", True)]
+    for c in pool:
         if not c or not isinstance(c.get("odds"), int | float):
             continue
         if isinstance(c.get("edge_pct"), int | float) and c["edge_pct"] < 0:
@@ -2542,6 +2553,21 @@ def _handle_record() -> str:
         return record_card(load_state(), html=True)
     except Exception as e:  # noqa: BLE001
         return f"Record non disponibile: {e}"
+
+
+def _handle_props() -> str:
+    """/props — the priced-row board (scripts/betting/priced_rows.py): the
+    player rows open now with a positive edge, then each player market's graded
+    rows beside its paper record against the promotion bar. The Money page's
+    "Every priced row, graded" fold reads the same function; nothing is
+    computed here."""
+    from scripts.betting import priced_rows
+
+    try:
+        return priced_rows.board_card(html=True)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        log.error("The /props card could not be built: %s", e, exc_info=True)
+        return f"Props non disponibili: {type(e).__name__}"
 
 
 def _handle_league(args: str, conversation: ConversationManager) -> str:
@@ -3445,6 +3471,8 @@ def run_bot():
                 elif cmd in ("/picks", "/angoli"):
                     _tg_send_typing(token, chat_id)
                     response_text = _handle_picks()
+                elif cmd == "/props":
+                    response_text = _handle_props()
                 elif cmd in ("/record", "/storico"):
                     response_text = _handle_record()
                 elif cmd in ("/formazioni", "/avversario"):

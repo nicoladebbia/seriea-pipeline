@@ -280,6 +280,9 @@ def test_the_money_endpoint_composes_the_readers_and_writes_nothing(tmp_path, mo
     assert d["stake_level"]["applied"] is None and d["stake_level"]["would_be"] == 0.25
     assert d["record"]["roi_pct"] is None and d["curve"] == [] and d["history"] == []
     assert {r["label"] for r in d["money_state"]["lines"]} == {"Over 1.5"}
+    # no priced row on file yet: an empty board, not a problem and not a zero record
+    board = d["paper_board"]
+    assert (board["problem"], board["table"], board["open"], board["markets"]) == (None, None, [], [])
 
 
 def test_a_journal_that_cannot_be_read_is_not_an_empty_table(tmp_path, monkeypatch, ledger_in_tmp):

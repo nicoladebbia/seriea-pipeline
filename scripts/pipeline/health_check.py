@@ -1218,6 +1218,54 @@ def check_picks_journal_activity(now: datetime | None = None) -> Dict:
             "detail": f"{n} paper pick(s) journaled for {len(due)} Serie A match(es) on {', '.join(dates)}"}
 
 
+PRICED_ROWS_PENDING_H = 38.0        # a two-hour match that finished 36 hours ago
+PRICED_ROWS_LOOKBACK_DAYS = 14.0    # an old fixture nobody can grade is not said for ever
+
+
+def check_priced_rows(now: datetime | None = None) -> Dict:
+    """Is the priced-row record (scripts/betting/priced_rows.py) being kept
+    and graded? Its two writers run inside other jobs (the T-30 child process
+    records, the settlement job grades), each behind a guard that logs and goes
+    on, so a step that raises or never runs shows nowhere else. WARNING when:
+    the table cannot be read (nothing is recorded or graded until it is moved
+    aside); a Serie A match kicked off in the last 24h with per-event prices on
+    file and no row recorded for it; player rows of a match that finished 36h
+    ago can be graded from the player table and are still pending."""
+    from scripts.betting import priced_rows
+
+    now = now or datetime.now(UTC)
+    table, problem = priced_rows.read_table()
+    if problem:
+        return {"status": "WARNING", "unreadable": problem,
+                "detail": f"the priced-row table cannot be read ({problem}): no row is recorded or graded until "
+                          f"{priced_rows.PRICED_ROWS_PATH.name} is moved aside"}
+    try:
+        unrecorded = sorted(
+            e["match"] for e in priced_rows.events_priced_on_file()
+            if 0 <= (now - e["kickoff"]).total_seconds() <= 24 * 3600
+            and not priced_rows.holds_fixture(table, e["match"], e["kickoff"]))
+        overdue = priced_rows.overdue_player_rows(table, now, older_than_h=PRICED_ROWS_PENDING_H,
+                                                  newer_than_days=PRICED_ROWS_LOOKBACK_DAYS)
+    except Exception as e:  # noqa: BLE001 - a check that cannot run says so (run_health_check reads ERROR)
+        return {"status": "ERROR", "error": f"{type(e).__name__}: {e}"}
+    said = []
+    if unrecorded:
+        said.append(f"{len(unrecorded)} Serie A match(es) kicked off with per-event prices on file and no priced row "
+                    f"recorded ({'; '.join(unrecorded)}): grep logs/pipeline.log for 'Priced row' around T-30")
+    if overdue["gradable"]:
+        said.append(f"{overdue['gradable']} player row(s) of {len(overdue['matches'])} match(es) that finished more "
+                    f"than 36h ago can be graded and are still pending ({'; '.join(overdue['matches'])}): the "
+                    "settlement job's priced-row step is not running (grep logs for 'Priced rows')")
+    n_rows = 0 if table is None else int(len(table))
+    out = {"n_rows": n_rows, "unrecorded": unrecorded, "overdue_gradable": overdue["gradable"],
+           "overdue_waiting": overdue["waiting"]}
+    if said:
+        return {"status": "WARNING", **out, "detail": "; ".join(said)}
+    return {"status": "OK", **out,
+            "detail": f"{n_rows} priced rows on file; every fixture with prices was recorded and nothing gradable "
+                      "is overdue"}
+
+
 def check_match_record_completeness(now: datetime | None = None) -> Dict:
     """Does every Serie A match finished more than STATS_GRACE_HOURS ago (last
     7 days) have incident rows AND team stats on its ground-truth row? Under
@@ -3289,6 +3337,7 @@ def run_health_check() -> Dict:
         "lineup_sources": check_lineup_sources(),
         "player_stats_coverage": check_player_stats_coverage(),
         "picks_journal_activity": check_picks_journal_activity(),
+        "priced_rows": check_priced_rows(),
         "referee_coverage": check_referee_coverage(),
         "launchd_plists": check_launchd_plists(),
         "live_loop": check_live_loop(),
@@ -3388,6 +3437,9 @@ def run_health_check() -> Dict:
     pj = result.get("picks_journal_activity", {})
     if pj.get("status") == "WARNING":
         issues.append(("WARNING", f"Picks journal: {pj.get('detail')}"))
+    pr = result.get("priced_rows", {})
+    if pr.get("status") == "WARNING":
+        issues.append(("WARNING", f"Priced rows: {pr.get('detail')}"))
     rc = result.get("referee_coverage", {})
     if rc.get("status") == "WARNING":
         issues.append(("WARNING", f"Referees: {rc.get('detail')}"))

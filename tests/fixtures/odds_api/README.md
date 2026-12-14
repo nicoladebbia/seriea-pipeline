@@ -30,3 +30,18 @@ fixtures exist (mid-August). See AUGUST_RUNBOOK.md.
 
 Re-capture from a live `/events` call once the key is active, rather than
 hand-editing this file.
+
+
+## The whole-number player lines (`event_player_sot_whole_lines_20261213.json`)
+
+A real cut, not a mock: the four events of `data/odds_snapshots/pick_markets_*.json.gz`
+(13 and 14 December 2026) in which both William Hill and 1xBet price
+`player_shots_on_target`, with those two books and that one market only, every outcome as the
+feed returned it. William Hill quotes the line at 0.5, 1.0, 2.0 and 3.0; 1xBet at 0.5, 1.5, 2.5,
+3.5.
+
+It is the evidence behind `picks.WHOLE_LINE_MEANS` (William Hill's "Over 1.0" is the model's
+Over 1.5, "Over 2.0" its Over 2.5, "Over 3.0" is not mapped): `tests/test_picks.py` takes the
+three readings of a whole line again from this file, and `tests/test_priced_rows.py` prices
+Lazio v Roma from it. Four matches, one book: cut it again from newer snapshots before adding a
+book or a market to the table.

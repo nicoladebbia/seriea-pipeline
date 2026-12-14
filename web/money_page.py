@@ -24,6 +24,10 @@ those pages already use and decides nothing:
   it. The 1X2 paper markets (``h2h``, ``h2h_h1``) are left out: the 1X2 is
   display-only and never appears on Money.
 - model_record: ``/api/track-record`` without its 1X2 rows.
+- paper_board: ``priced_rows.board`` (every row the pick engine priced at T-30,
+  graded: the player rows open now, each market's graded rows and policy
+  returns beside its paper record against the bar), counted from the table at
+  this request with the promotion state read above. No 1X2 market.
 
 A GET writes nothing: the risk gates are the file the engine last wrote
 (``today.read_gate_file``), never re-taken (``read_gates`` rewrites
@@ -265,6 +269,23 @@ def model_record(track: dict | None) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def paper_board(market_record: dict, now: datetime) -> tuple[dict | None, str | None]:
+    """(board, problem). The board is ``priced_rows.board`` over the table on
+    disk, with the promotion rows this request already holds (one reader of the
+    state per request). A table that cannot be read is a board with ``problem``
+    set and no rows, never an empty record."""
+    from scripts.betting import priced_rows
+
+    promo = {m["key"]: m for m in market_record.get("markets") or [] if isinstance(m, dict) and m.get("key")}
+    try:
+        board = priced_rows.board(now, promo_markets=promo, hide=ONE_X_TWO_MARKETS)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        log.error("The priced-row board could not be built: %s", e, exc_info=True)
+        return None, f"the priced-row board could not be built ({type(e).__name__})"
+    problem = f"the priced-row table could not be read ({board['problem']})" if board.get("problem") else None
+    return board, problem
+
+
 def _json_of(view) -> tuple[dict | None, str | None]:
     """A route's JSON (the route is the one reader of its file), or why not."""
     try:
@@ -339,6 +360,10 @@ def api_money():
     if problem:
         problems["open_bets"] = problem
 
+    board, problem = paper_board(market_record, now)
+    if problem:
+        problems["paper_board"] = problem
+
     return jsonify(
         {
             "generated_at": now.isoformat(),
@@ -366,6 +391,7 @@ def api_money():
             },
             "paper_markets": papers,
             "paper_markets_hidden_1x2": hidden,
+            "paper_board": board,
             "history": [
                 {k: b.get(k) for k in HISTORY_FIELDS}
                 for b in sorted(
