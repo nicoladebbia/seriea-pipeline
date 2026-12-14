@@ -11,7 +11,8 @@ itself (``picks.build_picks(journal=True)``) from two real price captures:
 - Lazio v Roma: the shots-on-target prices of the cut of 2026-12-13
   (``event_player_sot_whole_lines_20261213.json``: William Hill's whole lines
   beside 1xBet's), under player rows of the shape the model serves (group, bet
-  type, selection, player, tier, skill, role, line-up basis).
+  type, selection, player, tier, skill, role, line-up basis, the basis of the
+  number and the short-record flag: ``web.match_markets.build_match_markets``).
 """
 
 from __future__ import annotations
@@ -101,7 +102,8 @@ def _sot(player: str, team: str, line: float, pct: float, **kw) -> dict:
         "tier": "A",
         "skill": 0.0377,
         "source": "player_floors",
-        "basis": "player",
+        "basis": "model",
+        "thin_history": False,
         "role": "starter",
         "lineup": "confirmed",
     }
@@ -126,8 +128,10 @@ LAZIO_PLAYERS = [
     _sot("Danilo Cataldi", "Lazio", 0.5, 36.0),  # 2.95 -> +6.2
     _sot("Luca Pellegrini", "Lazio", 0.5, 25.0),  # 4.20 -> +5.0
     _sot("Danilho Doekhi", "Roma", 0.5, 28.0),  # 3.75 -> +5.0
-    _sot("Adam Marusic", "Lazio", 0.5, 24.0),  # 4.40 -> +5.6
+    _sot("Adam Marusic", "Lazio", 0.5, 24.0, thin_history=True),  # 4.40 -> +5.6
 ]
+# the player model in use, as its pointer names it (player_model.read_pointer)
+FIT = "2026-12-14T08:00:00+00:00"
 PAYLOADS = {UDINESE: UDINESE_PAYLOAD, LAZIO: {"markets": [], "players": LAZIO_PLAYERS}}
 
 # what each man did (shots on target); Noslin never entered
@@ -168,6 +172,9 @@ def slate(tmp_path, monkeypatch):
     monkeypatch.setattr(P, "GOAL_TIMELINE", tmp_path / "goal_timeline.parquet")
     monkeypatch.setattr(P, "_read", lambda path, default: files.get(getattr(path, "name", ""), default))
     monkeypatch.setattr(mm, "assemble_market_inputs", lambda *a, **k: {})
+    from scripts.betting import player_model
+
+    monkeypatch.setattr(player_model, "read_pointer", lambda model_dir=None: {"current": {"trained_at": FIT}})
     monkeypatch.setattr(mm, "build_match_markets", lambda match_key, **k: copy.deepcopy(PAYLOADS[match_key]))
     return files
 
@@ -261,7 +268,8 @@ def test_the_t30_build_keeps_every_priced_row_of_the_fixtures_in_its_window(slat
     assert table["takeable"].all() and (table["price_source"] == P.LIVE_PICK_SOURCE).all()
     assert (table["priced_at"] == "2026-12-11T19:05:00+00:00").all()
     assert (table["recorded_at"] == UDINESE_T30.isoformat()).all()
-    assert table["model_stamp"].isna().all(), "no row says which model made it: blank, not a typed name"
+    assert table["model_stamp"].isna().all(), "no match row says which model made it: blank, not a typed name"
+    assert table["thin_history"].isna().all(), "a match row has no man's history: blank, not False"
     assert table["player"].isna().all() and table["start_prob"].isna().all()
 
 
@@ -282,6 +290,14 @@ def test_player_rows_carry_what_the_model_said_of_the_man(slate):
     assert noslin["price_player"] == "tijani noslin" and noslin["team"] == "Lazio"
     taylor = _by(table, player="Kenneth Taylor")
     assert (taylor["tier"], taylor["basis"]) == ("C", "position_base") and pd.isna(taylor["skill"])
+
+    # a number the learned model made is stamped with the fit in use; the
+    # position's base rate is no fit's number
+    assert pd.isna(taylor["model_stamp"])
+    modelled = table[table["basis"] == "model"]
+    assert len(modelled) == len(table) - 1 and (modelled["model_stamp"] == FIT).all()
+    assert list(table[table["thin_history"] == True]["player"]) == ["Adam Marusic"]  # noqa: E712
+    assert table["thin_history"].notna().all()
 
     # a player's line is priced on one side only: no margin is taken off by a guess
     assert table["fair_prob"].isna().all() and table["other_odds"].isna().all()
@@ -564,8 +580,13 @@ def test_the_report_adds_up_to_the_table(slate):
         assert block["won"] + block["lost"] + block["push"] + block["void"] == block["rows"] == len(rows)
         decided = rows[rows["status"].isin(["won", "lost"])]
         assert block["hit_rate"] == pytest.approx((decided["status"] == "won").mean(), abs=1e-4)
-        for split in ("by_tier", "by_role", "by_lineup"):
-            held = rows[split.replace("by_", "")].notna().sum()
+        for split, column in (
+            ("by_tier", "tier"),
+            ("by_role", "role"),
+            ("by_lineup", "lineup"),
+            ("by_fit", "model_stamp"),
+        ):
+            held = rows[column].notna().sum()
             assert sum(b["rows"] for b in blocks[split].values()) == held, (market, split)
         for name, mask in [
             ("edge_ge_0", rows["edge_pct"] >= 0),

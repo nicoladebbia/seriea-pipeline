@@ -55,9 +55,12 @@ PRICED_ROWS_PATH = DATA_DIR / "betting" / "priced_rows.parquet"
 REPORT_PATH = DATA_DIR / "betting" / "priced_rows_report.json"
 _LOCK_NAME = ".priced_rows.lock"
 
-# A row says which model made its number when it carries one of these keys.
-# No row does today (2026-12-14): the column is blank until a model stamps its rows.
+# A row says which model made its number when it carries one of these keys. No
+# row does today (2026-12-14). A player row the learned model priced
+# (``basis`` "model") is stamped with the fit in use (``_fit_in_use``); every
+# other row's stamp is blank until its model stamps its rows.
 MODEL_STAMP_KEYS = ("model_stamp", "model_version", "trained_at")
+PLAYER_MODEL_BASIS = "model"
 
 GRADED = ("won", "lost", "push", "void")
 
@@ -97,6 +100,7 @@ COLUMNS: dict[str, str] = {
     "lineup": "str",
     "start_pct": "float",
     "start_prob": "float",
+    "thin_history": "bool",
     "model_stamp": "str",
     # the price
     "odds": "float",
@@ -332,9 +336,24 @@ def fixture_id_of(match: str, date: str) -> str:
     return f"{str(date)[:10]}_{home}_{away}"
 
 
-def _row(fixture: dict, row: dict, rank: int, feed: dict[str, list[str]], now: datetime) -> dict | None:
+def _fit_in_use() -> str | None:
+    """``trained_at`` of the player model in use: the fit that prices a fixture
+    (``player_model.model_for``), read from the pointer the gates are held to
+    (``player_predictions.floors_gates``). None with no fit on file. A record
+    of rows is of the fit that made them: a market's graded rows are not one
+    record across two fits."""
+    from scripts.betting import player_model
+
+    stamp = (player_model.read_pointer().get("current") or {}).get("trained_at")
+    return str(stamp) if stamp else None
+
+
+def _row(
+    fixture: dict, row: dict, rank: int, feed: dict[str, list[str]], now: datetime, fit: str | None = None
+) -> dict | None:
     """One annotated pick-engine row in the table's shape, or None for a row
-    whose key cannot be rebuilt (it would have no price either)."""
+    whose key cannot be rebuilt (it would have no price either). ``fit``: the
+    player model in use, the stamp of a player row that model priced."""
     from scripts.betting import picks
     from scripts.betting.betting_unified import price_is_takeable
 
@@ -349,6 +368,9 @@ def _row(fixture: dict, row: dict, rank: int, feed: dict[str, list[str]], now: d
     other, fair = fair_price(book, book_key)
     takeable, why = price_is_takeable(str(row.get("priced_at") or ""), now, str(row.get("price_source") or ""))
     fixture_id = fixture_id_of(fixture["match"], fixture["date"])
+    stamp = next((str(row[k]) for k in MODEL_STAMP_KEYS if row.get(k)), None)
+    if stamp is None and row.get("player") and row.get("basis") == PLAYER_MODEL_BASIS:
+        stamp = fit
     return {
         "row_key": "|".join([fixture_id, market, str(sel), "" if point is None else f"{point:g}", player or ""]),
         "fixture_id": fixture_id,
@@ -380,7 +402,9 @@ def _row(fixture: dict, row: dict, rank: int, feed: dict[str, list[str]], now: d
         "lineup": row.get("lineup"),
         "start_pct": row.get("start_pct"),
         "start_prob": row.get("start_prob"),
-        "model_stamp": next((str(row[k]) for k in MODEL_STAMP_KEYS if row.get(k)), None),
+        # the model's own flag: scored among men with a short record (its tier is that gate's)
+        "thin_history": None if row.get("thin_history") is None else bool(row["thin_history"]),
+        "model_stamp": stamp,
         "odds": row.get("odds"),
         "book": row.get("book"),
         "n_books": row.get("n_books"),
@@ -413,9 +437,10 @@ def _rows_of(fixture: dict, now: datetime) -> list[dict]:
     from scripts.betting import picks
 
     feed = picks._feed_players(fixture.get("book") or {})
+    fit = _fit_in_use()
     out: dict[str, dict] = {}
     for rank, row in enumerate(fixture.get("rows") or []):
-        built = _row(fixture, row, rank, feed, now)
+        built = _row(fixture, row, rank, feed, now, fit)
         if built is not None:
             out.setdefault(built["row_key"], built)
     return list(out.values())
@@ -875,7 +900,8 @@ def report(table=None, *, now: datetime | None = None) -> dict:
     """What the graded rows say, from the table alone (``table``: the frame of
     ``load_table``; read from disk when not given).
 
-    Per market, and per market by tier, role and line-up basis: the hit rate
+    Per market, and per market by tier, role, line-up basis and the fit that
+    made the number (``by_fit``: a player row's ``model_stamp``): the hit rate
     beside the model's and the price's probability, Brier and log-loss of the
     model against the price on the same rows, and the three ``POLICIES`` at one
     unit a row. Every z has the fixture as its unit. A superseded row and a
@@ -895,6 +921,7 @@ def report(table=None, *, now: datetime | None = None) -> dict:
             "by_tier": _split(sub, "tier"),
             "by_role": _split(sub, "role"),
             "by_lineup": _split(sub, "lineup"),
+            "by_fit": _split(sub, "model_stamp"),
         }
     return {
         "generated_at": now.isoformat(),
